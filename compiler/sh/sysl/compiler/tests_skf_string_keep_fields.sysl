@@ -1,0 +1,529 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A callee handed a struct keeps the parts of it its body keeps, and no more**
+// (`escape.sysl`'s `let_out`, `strings_get_out` and `keeps_a_slice`; `reference/traits.md § A method
+// borrows what it is handed`). A `Pair` holds a `[]const int` and a `string`; the callee stores the
+// string. The slice was only read, so the array under it stays in its frame, and an implementation of
+// a trait's method that does this has kept no slice and is not refused for one.
+//
+// The table is how the call is made by what the argument is:
+//
+// | the call               | `Pair(a[..], "hi")` | `Pair(a[..], str_alias(b[..]))` | a named `Pair` of both |
+// |------------------------|---------------------|---------------------------------|------------------------|
+// | through a trait object | nothing moves       | `b` moves                       | `a` and `b` move       |
+// | on the concrete type   | nothing moves       | `b` moves                       | `a` and `b` move       |
+// | through a generic bound| nothing moves       | `b` moves                       | `a` and `b` move       |
+// | a free function        | nothing moves       | `b` moves                       | `a` and `b` move       |
+//
+// with the first two columns under `@no_alloc` through an object and a free function (accepted, and
+// refused for `b` alone), the implementations that do keep a slice (the field, a string laid over a
+// `[]u8` field, the whole struct, an element of a `[]string`) refused, and the callee shapes beside
+// the plain store: a field of a field, a copy in a local, handed on, the string's `.bytes`, a struct
+// of two slices, of a string alone and of a slice alone.
+//
+// Skipped: a `&Fn` or a function pointer handed the struct -- no body is in sight and nothing is
+// checked to borrow, so the whole argument leaves, which `tests_sve_string_view_escape.sysl` pins
+// (`ref_fn`); an `extern` -- a struct holding a `string` is not a type C has.
+
+private var skf_library_cache: Buf[Program] = buf()
+private var skf_library_read: bool = false
+
+private skf_library() -> Buf[Program]
+    if skf_library_read then return skf_library_cache
+
+    skf_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> skf_library_cache = units
+
+    skf_library_cache
+end skf_library
+
+private skf_no_library() -> bool
+    if skf_library().is_empty()
+        print("skipped: the standard module's source is not on this machine")
+        return true
+
+    false
+end skf_no_library
+
+// The `skf_` arrays the program's bodies move to the heap, in the order they are met, or `refused: `
+// and the first refusal.
+private skf_moved(text: string) -> string
+    val parsed = parse(source_of("test.sysl", text))
+
+    if !parsed.ok() then return "refused: " + parsed.report.at(0).message
+
+    var units: Buf[Program] = buf()
+
+    for item in skf_library()
+        units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+
+    if !done.reported.is_empty() then return "refused: " + done.reported[0].diag.message
+
+    val moved = post_analysis_checks(done.an, program_of(done, ""), buf())
+    val said = errors_of(done.an.diagnostics())
+
+    if !said.is_empty() then return "refused: " + said[0].diag.message
+
+    var out = ""
+
+    for item in moved.by_func
+        for name in item.1
+            if name.starts_with("skf_") then out = if out == "" then name else out + " " + name
+
+    out
+end skf_moved
+
+// What a program prints, built and run at the level named.
+private skf_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-skf").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end skf_ran
+
+// The struct of a slice and a string, and the callees that keep its string: an implementation of a
+// trait's method, and a free function.
+private skf_pair() -> string = s"""
+    import sysl.raw.str_alias
+
+    struct Pair
+        nums: []const int
+        name: string
+
+    struct KeepName
+        held: string
+
+    trait Taker
+        take(*self, p: Pair)
+
+    impl Taker for KeepName
+        take(*self, p: Pair)
+            self.held = p.name
+
+    keep_name(k: *KeepName, p: Pair) = k.held = p.name
+
+    """
+
+// One frame with an array of each kind, written under `head` with `mark` above it, and its call.
+private skf_frame(mark: string, head: string, body: string) -> string =
+    s"$mark\n$head\n    var skf_a: [4]int = [1, 2, 3, 4]\n    var skf_b: [4]u8 = [111, 107, 0, 0]\n\n" +
+    s"    skf_b[1] = 107\n$body\n\nvar k = KeepName(\"\")\n\nskf_f(&k)\n"
+
+private skf_literal() -> string = "Pair(skf_a[0..<2], \"hi\")"
+
+private skf_view() -> string = "Pair(skf_a[0..<2], str_alias(skf_b[0..<2]))"
+
+// The four ways the call is made, each handing on `what`: the head of the frame and its statement.
+private skf_calls(what: string) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    out.push(("skf_f(t: *Taker)", s"    t.take($what)"))
+    out.push(("skf_f(t: *KeepName)", s"    t.take($what)"))
+    out.push(("skf_f[T: Taker](t: *T)", s"    t.take($what)"))
+    out.push(("skf_f(t: *KeepName)", s"    keep_name(t, $what)"))
+    out
+end skf_calls
+
+private skf_no_alloc_refusal(how: string) -> string =
+    s"refused: this view of 'skf_b' $how, so the array would move to the heap to outlive the frame — " +
+    "and 'skf_f' declared '@no_alloc', so there is nothing to move it into. Keep the view inside the " +
+    "frame, or take the storage from a caller as a '[]T' parameter, which is already wherever its " +
+    "owner put it"
+
+private skf_borrow_refusal(who: string, param: string) -> string =
+    s"refused: '$who' keeps what it is passed as '$param', but a method of 'Taker' borrows its " +
+    "parameters for the call — a call through an object sees no body, so it may hand this a view of " +
+    "the caller's stack. Copy what this needs into storage of its own"
+
+@test("skf a callee that keeps the string of a struct built at the call moves nothing its slice views")
+skf_literal_name_moves_nothing()
+    if skf_no_library() then return
+
+    for call in skf_calls(skf_literal())
+        assert_eq(skf_moved(skf_pair() + skf_frame("", call.0, call.1)), "")
+end skf_literal_name_moves_nothing
+
+@test("skf the kept string's own array moves, and the slice's beside it stays")
+skf_view_name_moves_its_array()
+    if skf_no_library() then return
+
+    for call in skf_calls(skf_view())
+        assert_eq(skf_moved(skf_pair() + skf_frame("", call.0, call.1)), "skf_b")
+end skf_view_name_moves_its_array
+
+@test("skf a named struct is one value: handing it on moves everything it views")
+skf_named_moves_both()
+    if skf_no_library() then return
+
+    for call in skf_calls("pr")
+        assert_eq(skf_moved(skf_pair() + skf_frame("", call.0, s"    val pr = ${skf_view()}\n\n${call.1}")),
+                  "skf_a skf_b")
+end skf_named_moves_both
+
+@test("skf under '@no_alloc' the slice beside a kept literal is lent, through an object and a function")
+skf_literal_name_is_no_alloc()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_pair() + skf_frame("@no_alloc", "skf_f(t: *Taker)", s"    t.take(${skf_literal()})")), "")
+    assert_eq(skf_moved(skf_pair() + skf_frame("@no_alloc", "skf_f(t: *KeepName)",
+                                               s"    keep_name(t, ${skf_literal()})")), "")
+end skf_literal_name_is_no_alloc
+
+@test("skf under '@no_alloc' a kept string over the frame is refused for its own array alone")
+skf_view_name_is_refused_no_alloc()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_pair() + skf_frame("@no_alloc", "skf_f(t: *Taker)", s"    t.take(${skf_view()})")),
+              skf_no_alloc_refusal("is passed through a trait object, which may hold on to it"))
+    assert_eq(skf_moved(skf_pair() + skf_frame("@no_alloc", "skf_f(t: *KeepName)",
+                                               s"    keep_name(t, ${skf_view()})")),
+              skf_no_alloc_refusal("is passed to 'keep_name', which holds on to it"))
+end skf_view_name_is_refused_no_alloc
+
+@test("skf an implementation that keeps the slice of the struct is refused")
+skf_keeps_slice_is_refused()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        struct Pair
+            nums: []const int
+            name: string
+
+        struct KeepNums
+            held: []const int
+
+        trait Taker
+            take(*self, p: Pair)
+
+        impl Taker for KeepNums
+            take(*self, p: Pair)
+                self.held = p.nums
+
+        skf_f(t: *Taker)
+            var skf_a: [4]int = [1, 2, 3, 4]
+            t.take(Pair(skf_a[0..<2], "hi"))
+
+        var k: KeepNums
+
+        skf_f(&k)
+        """), skf_borrow_refusal("KeepNums.take", "p"))
+end skf_keeps_slice_is_refused
+
+@test("skf the same implementation called on its own type moves the slice's array")
+skf_keeps_slice_direct_moves()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        struct Pair
+            nums: []const int
+            name: string
+
+        struct KeepNums
+            held: []const int
+
+            take(*self, p: Pair)
+                self.held = p.nums
+
+        skf_f(t: *KeepNums)
+            var skf_a: [4]int = [1, 2, 3, 4]
+            t.take(Pair(skf_a[0..<2], "hi"))
+
+        var k: KeepNums
+
+        skf_f(&k)
+        """), "skf_a")
+end skf_keeps_slice_direct_moves
+
+@test("skf an implementation that keeps a string it laid over a slice of the struct is refused")
+skf_keeps_string_over_slice_is_refused()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        import sysl.raw.str_alias
+
+        struct Raw
+            bytes: []u8
+            name: string
+
+        struct KeepName
+            held: string
+
+        trait Taker
+            take(*self, p: Raw)
+
+        impl Taker for KeepName
+            take(*self, p: Raw)
+                self.held = str_alias(p.bytes)
+
+        skf_f(t: *Taker)
+            var skf_b: [4]u8 = [111, 107, 0, 0]
+            t.take(Raw(skf_b[0..<2], "hi"))
+
+        var k = KeepName("")
+
+        skf_f(&k)
+        """), skf_borrow_refusal("KeepName.take", "p"))
+end skf_keeps_string_over_slice_is_refused
+
+@test("skf an implementation that keeps the whole struct is refused")
+skf_keeps_whole_is_refused()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        struct Pair
+            nums: []const int
+            name: string
+
+        struct KeepPair
+            held: Pair
+
+        trait Taker
+            take(*self, p: Pair)
+
+        impl Taker for KeepPair
+            take(*self, p: Pair)
+                self.held = p
+
+        skf_f(t: *Taker)
+            var skf_a: [4]int = [1, 2, 3, 4]
+            t.take(Pair(skf_a[0..<2], "hi"))
+
+        var k: KeepPair
+
+        skf_f(&k)
+        """), skf_borrow_refusal("KeepPair.take", "p"))
+end skf_keeps_whole_is_refused
+
+@test("skf an implementation that keeps a string out of a slice of them is refused: the slice is lent whole")
+skf_keeps_element_is_refused()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        struct KeepName
+            held: string
+
+        trait Taker
+            take(*self, names: []const string)
+
+        impl Taker for KeepName
+            take(*self, names: []const string)
+                self.held = names[0]
+
+        skf_f(t: *Taker)
+            var skf_n: [1]string = ["hi"]
+            t.take(skf_n[0..<1])
+
+        var k = KeepName("")
+
+        skf_f(&k)
+        """), skf_borrow_refusal("KeepName.take", "names"))
+end skf_keeps_element_is_refused
+
+@test("skf a free function that keeps the whole struct moves everything it views")
+skf_whole_kept_moves_both()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_pair() + "struct KeepPair\n    held: Pair\n\n" +
+                        "keep_pair(h: *KeepPair, p: Pair) = h.held = p\n\nvar whole: KeepPair\n" +
+                        skf_frame("", "skf_f(t: *KeepName)", s"    keep_pair(&whole, ${skf_view()})")),
+              "skf_a skf_b")
+end skf_whole_kept_moves_both
+
+@test("skf the string of a struct inside a struct, both built at the call, is followed to its array")
+skf_nested_name_moves_its_array()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_pair() + "struct Outer\n    inner: Pair\n    n: int\n\n" +
+                        "keep_inner(k: *KeepName, o: Outer) = k.held = o.inner.name\n" +
+                        skf_frame("", "skf_f(t: *KeepName)", s"    keep_inner(t, Outer(${skf_view()}, 1))")),
+              "skf_b")
+end skf_nested_name_moves_its_array
+
+@test("skf a callee that copies the struct to a local, or hands it on, still keeps only the string")
+skf_copied_and_onward_keep_the_string()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_pair() + "keep_copy(k: *KeepName, p: Pair)\n    val q = p\n\n    k.held = q.name\n" +
+                        skf_frame("", "skf_f(t: *KeepName)", s"    keep_copy(t, ${skf_view()})")),
+              "skf_b")
+    assert_eq(skf_moved(skf_pair() + "keep_on(k: *KeepName, p: Pair) = keep_name(k, p)\n" +
+                        skf_frame("", "skf_f(t: *KeepName)", s"    keep_on(t, ${skf_view()})")),
+              "skf_b")
+end skf_copied_and_onward_keep_the_string
+
+@test("skf an implementation that keeps the bytes of the struct's string keeps the string")
+skf_keeps_bytes_of_name()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        import sysl.raw.str_alias
+
+        struct Pair
+            nums: []const int
+            name: string
+
+        struct KeepBytes
+            held: []const u8
+
+        trait Taker
+            take(*self, p: Pair)
+
+        impl Taker for KeepBytes
+            take(*self, p: Pair)
+                self.held = p.name.bytes
+
+        skf_f(t: *Taker)
+            var skf_a: [4]int = [1, 2, 3, 4]
+            var skf_b: [4]u8 = [111, 107, 0, 0]
+            t.take(Pair(skf_a[0..<2], str_alias(skf_b[0..<2])))
+
+        var k: KeepBytes
+
+        skf_f(&k)
+        """), "skf_b")
+end skf_keeps_bytes_of_name
+
+@test("skf a callee that keeps one slice of a struct of two moves that slice's array alone")
+skf_one_slice_of_two()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        struct Two
+            xs: []const int
+            ys: []const int
+
+        struct KeepNums
+            held: []const int
+
+        keep_ys(k: *KeepNums, t: Two) = k.held = t.ys
+
+        skf_f(k: *KeepNums)
+            var skf_a: [4]int = [1, 2, 3, 4]
+            var skf_c: [4]int = [5, 6, 7, 8]
+            keep_ys(k, Two(skf_a[0..<2], skf_c[0..<2]))
+
+        var k: KeepNums
+
+        skf_f(&k)
+        """), "skf_c")
+end skf_one_slice_of_two
+
+@test("skf a struct of a string alone through an object moves its array; of a slice alone, nothing")
+skf_single_field_structs()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        import sysl.raw.str_alias
+
+        struct Name
+            name: string
+
+        struct KeepName
+            held: string
+
+        trait Taker
+            take(*self, p: Name)
+
+        impl Taker for KeepName
+            take(*self, p: Name)
+                self.held = p.name
+
+        skf_f(t: *Taker)
+            var skf_b: [4]u8 = [111, 107, 0, 0]
+            t.take(Name(str_alias(skf_b[0..<2])))
+
+        var k = KeepName("")
+
+        skf_f(&k)
+        """), "skf_b")
+    assert_eq(skf_moved(s"""
+        struct Nums
+            nums: []const int
+
+        struct Count
+            n: usize
+
+        trait Taker
+            take(*self, p: Nums)
+
+        impl Taker for Count
+            take(*self, p: Nums)
+                self.n = p.nums.len
+
+        skf_f(t: *Taker)
+            var skf_a: [4]int = [1, 2, 3, 4]
+            t.take(Nums(skf_a[0..<2]))
+
+        var k = Count(0)
+
+        skf_f(&k)
+        """), "")
+end skf_single_field_structs
+
+@test("skf the kept strings outlive their frames, at the default level and optimized")
+skf_kept_runs()
+    if skf_no_library() || !clang_available() then return
+
+    val text = skf_pair() + s"""
+        deeper(n: int) -> int
+            var pad: [64]u8 = [33; 64]
+            if n == 0 then int(pad[0]) else deeper(n - 1) + int(pad[1]) - 33
+        end deeper
+
+        through(t: *Taker) -> int
+            var a: [4]int = [1, 2, 3, 4]
+            var b: [4]u8 = [111, 107, 0, 0]
+
+            t.take(Pair(a[0..<2], str_alias(b[0..<2])))
+            a[0]
+        end through
+
+        direct(t: *KeepName) -> int
+            var a: [4]int = [5, 6, 7, 8]
+            var b: [4]u8 = [104, 105, 0, 0]
+
+            keep_name(t, Pair(a[0..<2], str_alias(b[0..<2])))
+            a[0]
+        end direct
+
+        var k1 = KeepName("")
+        var k2 = KeepName("")
+        val n = through(&k1) + direct(&k2)
+
+        print(deeper(8), n, k1.held, k2.held)
+        """
+
+    assert_eq(skf_ran(text, DefaultOptimization), "33 6 ok hi\n")
+    assert_eq(skf_ran(text, "3"), "33 6 ok hi\n")
+end skf_kept_runs
