@@ -6,8 +6,8 @@ import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.process.{capture, Status, Var}
 import sysl.text.Search
 
-// **`sysl.container.Inline[T, N]` as whole programs**: what the library's own tests
-// (`library/sysl/container/inline_tests.sysl`) cannot see from inside one process -- a program
+// **`sysl.container.ring.Inline[T, N]` as whole programs**: what the library's own tests
+// (`library/sysl/container/ring/inline_buf_tests.sysl`) cannot see from inside one process -- a program
 // stopped by a push onto a full buffer or by an index past the length and what it said, a counted
 // heap that was never asked for a byte, the build for a bare Thumb machine from a module that gave the
 // allocator up, and the declaration the compiler refuses.
@@ -74,7 +74,7 @@ private ilb_main(body: string, level: string = DefaultOptimization, counted: boo
     ilb_run(files[..], level, counted)
 end ilb_main
 
-private val IlbHead: string = "import sysl.container.{Inline, inline}\n\n"
+private val IlbHead: string = "import sysl.container.ring.{Inline, inline}\n\n"
 
 // A buffer of three slots holding 10 and 20.
 private val IlbTwo: string =
@@ -227,7 +227,7 @@ ilb_other_module()
 
     var files: [3](string, string) = [
         ("package.hocon", "package {\n  name = \"probe\"\n}\n"),
-        ("tree/tree.sysl", "module tree\n\nimport sysl.container.{Inline, inline}\n\n" +
+        ("tree/tree.sysl", "module tree\n\nimport sysl.container.ring.{Inline, inline}\n\n" +
                            "struct Inner[K, const B: usize]\n    keys: Inline[K, B]\n    kids: Inline[usize, B + 1]\n\n" +
                            "inner[K, const B: usize]() -> Inner[K, B] = Inner(inline(), inline())\n"),
         ("main.sysl", "import tree.{Inner, inner}\n\nvar n = inner[string, 2]()\n\nn.keys.push(\"a\" + \"b\")\n" +
@@ -259,6 +259,43 @@ ilb_plain_declaration()
     assert_eq(made.out, "1\ndrop 1\n")
 end ilb_plain_declaration
 
+@test("sysl.container.ring is where Inline and inline are, by a named import and by the module's own name")
+ilb_ring_declares_it()
+    if !ilb_ready() then return
+
+    val named = ilb_main("import sysl.container.ring.{Inline, inline, InlineRing, inline_ring}\n\n" +
+                         "var b: Inline[int, 2] = inline()\nvar r: InlineRing[int, 2] = inline_ring()\n\n" +
+                         "b.push(4)\nr.push_back(5)\nprint(b[0], r[0])\n")
+
+    assert_eq(named.err, "")
+    assert_eq(named.out, "4 5\n")
+
+    val whole = ilb_main("import sysl.container.ring\n\nvar b: ring.Inline[int, 2] = ring.inline()\n\n" +
+                         "b.push(6)\nprint(b.len(), b.capacity())\n")
+
+    assert_eq(whole.err, "")
+    assert_eq(whole.out, "1 2\n")
+end ilb_ring_declares_it
+
+@test("sysl.container declares no Inline and no inline, and says so at the import")
+ilb_container_declares_none()
+    if !ilb_ready() then return
+
+    val ran = ilb_main("import sysl.container.{Inline, inline}\n\nvar b = inline[int, 3]()\nprint(b.len())\n")
+
+    assert(ran.err.contains("'sysl.container' declares no 'Inline' — there is no 'sysl.container.Inline'"), ran.err)
+    assert(ran.err.contains("'sysl.container' declares no 'inline' — there is no 'sysl.container.inline'"), ran.err)
+    assert_eq(ran.out, "")
+
+    // The module's other types are still its own, beside one from the ring module.
+    val both = ilb_main("import sysl.container.{Deque, deque}\nimport sysl.container.ring.{Inline, inline}\n\n" +
+                        "var d: Deque[int] = deque()\nvar b: Inline[int, 2] = inline()\n\n" +
+                        "d.push_back(1)\nb.push(2)\nprint(d.len(), b.len())\n")
+
+    assert_eq(both.err, "")
+    assert_eq(both.out, "1 1\n")
+end ilb_container_declares_none
+
 // -- a bare machine -----------------------------------------------------------------------------------
 
 // The archive `build-c` makes for `target`, and what `nm -u` lists as still wanted by it.
@@ -289,14 +326,14 @@ private ilb_build_c(text: string, target: string) -> (int, string, string)
     (code, text_out, wanted)
 end ilb_build_c
 
-@test("a module that gave the allocator up imports sysl.container's Inline and builds for a bare Thumb machine, wanting no heap")
+@test("a module that gave the allocator up imports Inline from sysl.container.ring, itself @no_alloc, and builds for a bare Thumb machine, wanting no heap")
 ilb_builds_on_thumb()
     if !ilb_ready() then return
 
     val (code, said, wanted) = ilb_build_c(raw"""
         @no_alloc
 
-        import sysl.container.{Inline, inline}
+        import sysl.container.ring.{Inline, inline}
 
         struct Node[const B: usize]
             keys: Inline[u32, B]
