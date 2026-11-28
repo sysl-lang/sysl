@@ -277,7 +277,18 @@ analyze_produced(written: Buf[Program], t: Target, producing: Buf[string],
                 check_condition_subjects(a, home, qualified_name(m.name), m.tparams, m.bounds,
                                          self_ty.unwrap())
 
-            if kept_out_by_condition(a, home, m, terms) then continue
+            // **Kept out of a type that is not generic, it is read here once with the condition taken
+            // as given** -- there is no other reading of it, and a mistake in the body is told where
+            // the body is. A generic type's member was read that way at its definition, and a
+            // default's copy at the trait.
+            if kept_out_by_condition(a, home, m, terms)
+                if self_ty.is_some() && only_self(terms) && !a.tables.members.default_origin.has(m.name) &&
+                   condition_subjects_known(a, m.tparams, m.bounds, self_ty.unwrap()) &&
+                   !from_library(a, home) && !skips_bodies_of(a, home.src.name) then
+                    check_abstract_body(a, home, m, false, true)
+
+                continue
+            end if
         end if
 
         // A `Debug` the compiler supplied is held on the same terms: it cannot be wrong, and every
@@ -958,6 +969,15 @@ private condition_names_hold(a: &Analysis, scope: Scope, td: TraitDecl, m: Metho
                                                   m.bounds, self_ty.unwrap())
 end condition_names_hold
 
+// Whether the terms a member was lowered under settle nothing but its own type, which is what tells
+// a member of a type that is not generic from one instantiation of a generic type's.
+private only_self(terms: Buf[Binding]) -> bool
+    for item in terms
+        if item.name != "Self" then return false
+
+    true
+end only_self
+
 // Whether a member lowered for one type is kept out of it by its own condition: the type, or the
 // associated type the condition names, does not implement what the member asked, so no call reaches
 // the body and it is not read there. A subject that is no type at all was refused at the
@@ -1050,7 +1070,12 @@ end trait_default_decl
 // **A trait's default is read with `keep` off**: the two records below are about a *declaration* the
 // program holds, and a default is one body the implementing types carry copies of -- so filing the
 // trait's reading beside them would put a function in the tables under a name nothing lowers.
-private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool = true)
+//
+// **`every` keeps each complaint the reading made**, not only the kept ones: it is the reading of a
+// concrete type's member that nothing else will ever read (one its own condition keeps out of the
+// type), so there is no instantiation to raise them again.
+private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool = true,
+                            every: bool = false)
     if d.body.is_empty() then return
 
     val reaching = enter_reaching(a, d)
@@ -1079,17 +1104,21 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
     // On a generic type `Self` is the type applied to its own parameters, which is what the members
     // of one are read under.
     val written = a.tables.members.generic_self.get(d.name)
+    val before_self = joined_bindings(subst, buf())
 
     if written.is_some() then subst.push(Binding("Self", resolve_type(a, scope, written.unwrap(),
                                                                       subst)))
 
-    subst = with_derive_param(a, d.name, subst)
+    // **A member's own condition is what its body may assume**, as a trait's default assumes its
+    // own (`trait_default_decl`): `where Self::Item: Ord` on a member of `Wrap[T]` is true of some
+    // `T` and not of others, no call reaches the body without meeting it, and so the body is read
+    // here once with the condition taken as given -- which is what makes a mistake in one a mistake
+    // at its declaration, whether or not anything calls it.
+    val assumed_before = a.assumed.len()
+    var assuming = false
 
-    // **A member whose own condition its type's parameters do not promise is not read here.** The
-    // body may assume the condition, and with the parameters standing for themselves nothing says
-    // it holds -- `where Self::Item: Ord` on a member of `Wrap[T]` is true of some `T` and not of
-    // others. Each call is held to the condition, and the instantiation it asks for reads the body
-    // at a type that met it.
+    defer a.assumed.truncate(assumed_before)
+
     if has_member_condition(d.tparams, d.bounds)
         val self_ty = bound_type(subst, "Self")
 
@@ -1097,14 +1126,37 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
             check_condition_subjects(a, scope, qualified_name(d.name), d.tparams, d.bounds,
                                      self_ty.unwrap(), true)
 
-        if kept_out_by_condition(a, scope, d, subst)
+        // A subject that is no type at all was refused just above, and reading a body under it
+        // would say the same thing again from inside.
+        if self_ty.is_some() && !condition_subjects_known(a, d.tparams, d.bounds, self_ty.unwrap())
             a.settled = settled_before
             a.release(trial)
             a.restore_complaints(mark)
             rewind_instantiations(a, queued, tables, structs, enums, constrained)
             return
         end if
+
+        if self_ty.is_some()
+            val given = terms_assuming(before_self,
+                                       conditions_to_assume(a, scope, d.tparams, d.bounds, subst,
+                                                            self_ty.unwrap()))
+
+            if given.rebound
+                subst = given.terms
+                a.settled = joined_bindings(subst, buf())
+
+                if written.is_some() then
+                    subst.push(Binding("Self", resolve_type(a, scope, written.unwrap(), subst)))
+            end if
+
+            for item in given.rest
+                a.assumed.push(item)
+
+            assuming = !given.rest.is_empty()
+        end if
     end if
+
+    subst = with_derive_param(a, d.name, subst)
 
     val cx = analyzer_for(a, scope)
 
@@ -1171,7 +1223,8 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
 
     a.settled = settled_before
     a.release(trial)
-    a.restore_complaints(mark)
+
+    if !every then a.restore_complaints(mark)
 
     // **A refusal waiting on a call's answer is a complaint not yet said**, so it goes with the
     // complaints above: told once every body is typed, it would say of a parameter's type what only
@@ -1199,7 +1252,10 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
     // instantiations the rewind took back out are names these trees mention and nobody emits.
     //
     // Recorded after the rewind so that neither the entry nor the file it names can be taken back.
-    if !keep then return
+    //
+    // A body read under an assumption about a type that is no parameter is not filed either: its
+    // tree calls through a bound on a type that has no such implementation.
+    if !keep || assuming then return
 
     // A generic `const` function's signature is answered for once, here, as its body is: a type
     // parameter stands for whatever an instantiation picks, and what it is made of is checked there.

@@ -22,6 +22,11 @@ lookup_trait_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, ar
 
     if cx.at_definition then note_receiver_site(cx, span, rty, name)
 
+    // A type the body may assume a trait of reads that trait's property as a parameter bounded by
+    // it would, where it has no member of the name itself.
+    if !cx.an.assumed.is_empty() && assumed_member(cx, rty, name) then
+        return read_bound_property(cx, span, receiver, rty, name, assumed_bounds(cx.an, rty))
+
     rty match
         // A parameter standing in for itself, during the walk that checks a generic body once at its
         // own definition: what it can promise is exactly what its bounds promise.
@@ -143,6 +148,10 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
     ty match
         Abstract(_, bounds) -> return Some(call_bound_associated(cx, span, ty, name, bounds, args, targs))
         _ -> ()
+
+    // And so does a type the body may assume a trait of, for what the type does not declare itself.
+    if !cx.an.assumed.is_empty() && assumed_member(cx, ty, name) then
+        return Some(call_bound_associated(cx, span, ty, name, assumed_bounds(cx.an, ty), args, targs))
 
     // **`Colour.try(n)` is the checked cast that answers rather than traps**, which is what a
     // program reading a number off a wire wants: `Colour(n)` is the same conversion and stops the
@@ -1018,6 +1027,13 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
     // rule's (`reference/traits.md § What is shown by rule`).
     if name == "debug" && debug_by_rule(rty) then return rule_debug(cx, span, receiver, args)
 
+    // **A type the body may assume a trait of is called through that trait**, as a parameter bounded
+    // by it is: inside a member conditional on `Self: Back`, `self.back()` is `Back`'s, whichever
+    // implementation a call that met the condition has. A member the type declares itself is still
+    // the one a call names.
+    if !cx.an.assumed.is_empty() && assumed_member(cx, rty, name) then
+        return call_bound_method(cx, span, receiver, rty, name, assumed_bounds(cx.an, rty), args, targs)
+
     rty match
         // A parameter standing in for itself: the call is checked against the *trait's* signature,
         // which is what lets one walk stand in for every instantiation.
@@ -1270,6 +1286,21 @@ private address_member(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, n
     cx.an.uses(key.unwrap())
     TExpr(span, TCall(key.unwrap(), call_args, word, false))
 end address_member
+
+// Whether a member of that name is one the body may assume of the type: a trait its conditional
+// member's condition names declares it (`Analysis.assumed`). It answers ahead of the type's own
+// tables, which may hold the trait's implementation under a condition of its own (`impl[T: Ord]
+// Back for Wrap[T]`) that the type as written does not meet and a call meeting this one does.
+private assumed_member(cx: &Analyzer, rty: Type, name: string) -> bool
+    rty match
+        Abstract(_, _) -> return false
+        Unknown -> return false
+        _ -> ()
+
+    val given = assumed_bounds(cx.an, rty)
+
+    !given.is_empty() && bound_member(cx.an, rty, given, name).is_some()
+end assumed_member
 
 // Whether a member of that name is the type's own -- declared for it, supplied by a trait it
 // implements, or promised by a bound -- which then wins over the one every value has.

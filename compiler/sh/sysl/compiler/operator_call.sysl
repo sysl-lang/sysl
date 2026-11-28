@@ -201,7 +201,13 @@ end op_bound
 private written_operand_bound(a: &Analysis, tr_name: string, subject: Type, selector: Buf[Type],
                               d: TraitDecl) -> Option[Bound] = subject match
     Abstract(_, bounds) -> bound_at_operand(a, tr_name, subject, bounds, selector, d)
-    _ -> impl_by_operand(a, tr_name, subject, selector, d)
+    _ ->
+        val found = impl_by_operand(a, tr_name, subject, selector, d)
+
+        // A type the body may assume the trait of answers as a parameter bounded by it would.
+        if found.is_none() && !a.assumed.is_empty() then
+            bound_at_operand(a, tr_name, subject, assumed_bounds(a, subject), selector, d)
+        else found
 
 // `[T: Mul[T, real]]` is what tells a body multiplying two `T`s that it gets a `real`. The defaults
 // fill in for a parameter whose bound named no arguments, which keeps a bare `[T: Mul]` the
@@ -337,6 +343,11 @@ private dispatch_for(cx: &Analyzer, span: Span, spelling: string, op: string, ty
 
             return Some(TDispatch(s"$tr_name.$method", derived.0, derived.1))
         _ -> ()
+
+    // A type the body may assume the trait of has no member to name, as a parameter has none: the
+    // trait's own method stands for whichever implementation a call that met the condition has.
+    if !cx.an.assumed.is_empty() && assumed_promises(cx.an, tr, ty) then
+        return Some(TDispatch(s"$tr_name.$method", derived.0, derived.1))
 
     // **AN OPERATOR IS A CALL, AND THE BODY IT DISPATCHES TO IS REACHED.** Nothing in the source
     // names that member, so a library type whose only use is `a == b` would otherwise leave a
@@ -495,6 +506,19 @@ private impl_heads(a: &Analysis, tr_name: string, subject: Type, d: TraitDecl) -
 
     heads
 end impl_heads
+
+// The right-hand types an implementation was written at, then the ones the body may assume.
+private joined_heads(written: Buf[Type], assumed: Buf[Type]) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    for t in written
+        out.push(t)
+
+    for t in assumed
+        out.push(t)
+
+    out
+end joined_heads
 
 // The right-hand types a type parameter's own bounds name for a trait.
 private bound_heads(a: &Analysis, tr_name: string, subject: Type, bounds: Buf[Bound],
@@ -690,7 +714,10 @@ widened_operand(cx: &Analyzer, span: Span, op: string, subject: Type, t: TExpr,
     val got = texpr_type(t)
     val heads = subject match
         Abstract(_, bounds) -> bound_heads(a, tr_name, subject, bounds, d.unwrap())
-        _ -> impl_heads(a, tr_name, subject, d.unwrap())
+        _ ->
+            if a.assumed.is_empty() then impl_heads(a, tr_name, subject, d.unwrap())
+            else joined_heads(impl_heads(a, tr_name, subject, d.unwrap()),
+                              bound_heads(a, tr_name, subject, assumed_bounds(a, subject), d.unwrap()))
     // Arithmetic over literals is the literal it comes to (`literal_arith_default`): `b + 60 * 52` is
     // read at whichever implementation `b + 3120` is, and refused alike where that is ambiguous -- and
     // so is an untyped constant (`const_arith_default`): `b + K` at `const K = 3120` is `b + 3120`.

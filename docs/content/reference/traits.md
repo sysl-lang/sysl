@@ -2512,6 +2512,76 @@ The same clause may be written on a type's own member and on a member of an `imp
 of a trait may repeat the condition the trait wrote on a member or leave it off, and may not add one:
 a bound on the trait already licenses the member under the trait's conditions.
 
+**A type's own conditional member is read once, at its definition, with the condition taken as
+given**, as a trait's provided member is. Its body may use what the condition grants, and where the
+condition holds the member runs:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Stack[T]
+    top: T
+    left: int
+
+impl[T] Walk for Stack[T]
+    type Item = T
+    next(*self) -> Option[T]
+        if self.left == 0 then return None
+        self.left -= 1
+        Some(self.top)
+
+impl[T: Integer] WalkBack for Stack[T]
+    next_back(*self) -> Option[T] = self.next()
+
+impl[T] Stack[T]
+    peek_back(self) -> Option[T] where Self: WalkBack
+        var s = self
+        s.next_back()
+
+    over(self, x: T) -> bool where Self::Item: Ord = self.top > x
+
+print(Stack(7, 1).peek_back().unwrap())
+print(Stack("b", 1).over("a"))
+```
+
+```output
+7
+true
+```
+
+A mistake in the body is refused where it is written, whether or not anything calls the member —
+on a type that does not meet the condition too, which has the member and no call to reach it:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Flags
+    left: int
+
+impl Walk for Flags
+    type Item = int
+    next(*self) -> Option[int] = None
+
+impl Flags
+    back_count(self) -> int where Self: WalkBack = self.left + "one"
+
+print(Flags(2).left)
+```
+
+```error
+'+' needs matching types, got int and string
+```
+
 A condition has to name something that exists. What follows the `:` is a trait, and the associated
 type is one the member's type has:
 

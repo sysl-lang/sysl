@@ -1543,7 +1543,33 @@ this declaration has no type parameter 'U', so a 'where' clause has nothing to b
 The one other thing a clause may name is `Self`, on a **member**: `where Self: Trait` and `where
 Self::Item: Trait` are the member's own
 [condition](/reference/traits/#a-member-may-carry-a-condition-of-its-own), which says where it may be
-called rather than bounding a parameter.
+called rather than bounding a parameter. On a generic type's member the body is read once, at its
+definition, with the condition taken as given: `where Self::Item: Ord` on a member of `Stack[T]`
+whose `Item` is `T` reads the body as `[T: Ord]` would. What the condition does not grant is refused
+there, whether or not anything calls the member:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+struct Stack[T]
+    top: T
+
+impl[T] Walk for Stack[T]
+    type Item = T
+    next(*self) -> Option[T] = Some(self.top)
+
+impl[T] Stack[T]
+    over(self, x: T) -> bool where Self::Item: Ord = self.top > x
+    doubled(self) -> T where Self::Item: Ord = self.top + self.top
+
+print(Stack(3).over(2))
+```
+
+```error
+'+' needs 'T: Add'
+```
 
 A **value** parameter cannot be bounded. `[const N: usize]` already states a type, and that type is
 what the argument must *be*, not a statement about what it implements. A value implements no trait,

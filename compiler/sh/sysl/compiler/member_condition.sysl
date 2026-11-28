@@ -89,6 +89,99 @@ late_condition_unmet(a: &Analysis, scope: Scope, m: MethodDecl, seed: Buf[Bindin
                            bound_type(seed, "Self").unwrap_or(self_ty))
 end late_condition_unmet
 
+// Every condition of a member its type does not meet as the member is written: the type each is
+// about, and the bound that type is not known to meet. They are what the member's body may assume,
+// since no call reaches the body without meeting them.
+//
+// The member's own type parameters stand for themselves here, as they do in the body.
+conditions_to_assume(a: &Analysis, scope: Scope, tparams: Buf[string], bounds: Buf[NamedBounds],
+                     terms: Buf[Binding], self_ty: Type) -> Buf[Assumed]
+    var out: Buf[Assumed] = buf()
+    val under = joined_bindings(self_binding(self_ty), terms)
+
+    for nb in bounds
+        if !is_condition_of(tparams, nb.name) then continue
+
+        val subject = condition_subject(a, self_ty, nb.name)
+
+        if subject.is_none() || subject.unwrap() == Unknown then continue
+
+        var wanted: Buf[Bound] = buf()
+
+        for want in nb.bounds
+            val tr = bound_on(a, scope, want, under, subject.unwrap())
+
+            if !satisfies(a, tr, subject.unwrap()) then wanted.push(tr)
+
+        if !wanted.is_empty() then out.push(Assumed(subject.unwrap(), wanted))
+    end for
+
+    out
+end conditions_to_assume
+
+// The terms a member's body is read under with those conditions taken as given.
+//
+// **A condition about one of the type's own parameters is a bound on that parameter** -- `where
+// Self::Item: Ord` on a member of `Wrap[T]` whose `Item` is `T` reads the body as `[T: Ord]` would --
+// so the parameter is bound again carrying it, and everything the body reads off it follows. A
+// condition about any other type (`where Self: Back`, or an `Item` that is `Buf[T]`) has no
+// parameter to carry it and is left in `rest` for the analysis to hold (`Analysis.assumed`).
+struct AssumedTerms
+    terms: Buf[Binding]
+    rest: Buf[Assumed]
+    rebound: bool
+end AssumedTerms
+
+terms_assuming(terms: Buf[Binding], conditions: Buf[Assumed]) -> AssumedTerms
+    var out = joined_bindings(terms, buf())
+    var rest: Buf[Assumed] = buf()
+    var rebound = false
+
+    for c in conditions
+        var slot: Option[usize] = None
+
+        c.subject match
+            Abstract(n, _) ->
+                for i in 0..<out.len()
+                    if out[i].name == n && type_eq(out[i].ty, c.subject) then slot = Some(i)
+            _ -> ()
+
+        if slot.is_none()
+            rest.push(c)
+            continue
+        end if
+
+        out[slot.unwrap()].ty match
+            Abstract(n, held) ->
+                var all: Buf[Bound] = buf()
+
+                for b in held
+                    all.push(b)
+
+                for b in c.bounds
+                    all.push(b)
+
+                out[slot.unwrap()] = Binding(n, Abstract(n, all))
+                rebound = true
+            _ -> rest.push(c)
+    end for
+
+    AssumedTerms(out, rest, rebound)
+end terms_assuming
+
+// What the body being read may assume of a type beyond what the type itself says. Asked only where
+// something is assumed at all, which is inside a conditional member's body at its definition.
+assumed_bounds(a: &Analysis, t: Type) -> Buf[Bound]
+    var out: Buf[Bound] = buf()
+
+    for item in a.assumed
+        if type_eq(item.subject, t)
+            for b in item.bounds
+                out.push(b)
+
+    out
+end assumed_bounds
+
 // Whether every condition's subject is a type at all, asked quietly.
 condition_subjects_known(a: &Analysis, tparams: Buf[string], bounds: Buf[NamedBounds],
                          self_ty: Type) -> bool
