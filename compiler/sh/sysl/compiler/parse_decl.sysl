@@ -633,13 +633,17 @@ end parse_result_type
 //
 // **A clause naming a parameter the declaration does not have is refused here**, where the list of
 // the ones it does have is still in hand.
-parse_where_on(p: *Parser, tp: TypeParams) -> TypeParams
+//
+// **A member's clause may also condition the member itself** (`member`): `where Self: Back` and
+// `where Self::Item: Ord` bound the type the member belongs to, or one associated type of it, and are
+// kept among the bounds under that spelling -- a name no parameter can have (`is_member_condition`).
+parse_where_on(p: *Parser, tp: TypeParams, member: bool = false) -> TypeParams
     val at = p.here()
 
     if !p.accept_word("where") then return tp
 
     var out = tp
-    val clause = parse_where_bounds(p)
+    val clause = parse_where_bounds(p, member)
 
     // A clause's refusals sit where the clause ends -- the token after it -- as the reference puts
     // them, having read the whole clause before asking what it names.
@@ -648,7 +652,13 @@ parse_where_on(p: *Parser, tp: TypeParams) -> TypeParams
     for i in 0..<clause.len()
         val w = clause[i]
 
-        if holds_value_param(out, w.name)
+        if member && is_member_condition(w.name) && !holds_type_param(out, w.name)
+            if condition_depth(w.name) > 1 then
+                p.fault(after, s"a member's 'where' clause conditions on 'Self' or on one associated " +
+                        s"type of it, as 'where Self::Item: Ord', and '${w.name}' reaches further")
+            else
+                add_bounds(&out, w.name, w.bounds)
+        elif holds_value_param(out, w.name)
             p.fault(after, s"'${w.name}' stands for a value rather than a type, and a value implements no trait — its 'const' declaration is where the type its argument must have is written")
         elif !holds_type_param(out, w.name)
             p.fault(after, s"this declaration has no type parameter '${w.name}', so a 'where' clause has nothing to bound — ${takes_text(out)}")

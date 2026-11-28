@@ -1540,6 +1540,11 @@ print(show(1))
 this declaration has no type parameter 'U', so a 'where' clause has nothing to bound — it takes 'T'
 ```
 
+The one other thing a clause may name is `Self`, on a **member**: `where Self: Trait` and `where
+Self::Item: Trait` are the member's own
+[condition](/reference/traits/#a-member-may-carry-a-condition-of-its-own), which says where it may be
+called rather than bounding a parameter.
+
 A **value** parameter cannot be bounded. `[const N: usize]` already states a type, and that type is
 what the argument must *be*, not a statement about what it implements. A value implements no trait,
 so there is nothing for a clause to add:

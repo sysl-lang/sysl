@@ -266,6 +266,20 @@ analyze_produced(written: Buf[Program], t: Target, producing: Buf[string],
         // copies would say it once per implementing type, in terms the reader never wrote.
         if refused_default(a, m.name) then continue
 
+        // **Nor is a member its own condition keeps out of this type**: no call reaches it here, and
+        // its body assumes what this type does not offer. A condition naming an associated type the
+        // type lacks is told once, where the member was written rather than at a default's copy.
+        if has_member_condition(m.tparams, m.bounds)
+            val terms = a.tables.members.selves.get(m.name).unwrap_or(buf())
+            val self_ty = bound_type(terms, "Self")
+
+            if self_ty.is_some() && !a.tables.members.default_origin.has(m.name) then
+                check_condition_subjects(a, home, qualified_name(m.name), m.tparams, m.bounds,
+                                         self_ty.unwrap())
+
+            if kept_out_by_condition(a, home, m, terms) then continue
+        end if
+
         // A `Debug` the compiler supplied is held on the same terms: it cannot be wrong, and every
         // struct and enum has one.
         // A member written from a `derive` body belongs to the type that asked for it, wherever the
@@ -906,6 +920,11 @@ end check_trait_default_bodies
 // One trait's, each in the terms of the file that wrote it.
 private check_defaults_of(a: &Analysis, scope: Scope, key: string, td: TraitDecl)
     for m in td.methods
+        // A condition about an associated type the trait does not have is told here, a required
+        // member's included, and a body is not read under a condition that names nothing.
+        if has_member_condition(m.tparams, m.bounds) && !condition_names_hold(a, scope, td, m) then
+            continue
+
         // A static property carrying one is refused where the trait is hoisted, and reading the body
         // would say a second thing about a declaration that is already wrong.
         if m.body.is_empty() || (m.recv_mode().is_none() && m.is_static) then continue
@@ -916,6 +935,43 @@ private check_defaults_of(a: &Analysis, scope: Scope, key: string, td: TraitDecl
 
         if a.kept.len() > said then a.tables.members.bad_defaults.push(s"$key.${m.name}")
 end check_defaults_of
+
+// Whether the associated types a trait member's conditions name are ones the trait has, asked of
+// `Self` as the trait alone bounds it.
+private condition_names_hold(a: &Analysis, scope: Scope, td: TraitDecl, m: MethodDecl) -> bool
+    var plain = m
+
+    plain.bounds = without_conditions(m.tparams, m.bounds)
+
+    // What a condition names after its ':' is a trait, as any bound's is.
+    val said = a.complaints()
+
+    check_bound_names(a, scope, s"${td.name}.${m.name}", conditions_alone(m.tparams, m.bounds))
+
+    if a.complaints() > said then return false
+
+    val d = trait_default_decl(td, plain)
+    val self_ty = bound_type(abstract_subst(a, scope, d.tparams, d.bounds, d.tvalues, d.tpacks, buf()),
+                             "Self")
+
+    self_ty.is_none() || check_condition_subjects(a, scope, s"${td.name}.${m.name}", m.tparams,
+                                                  m.bounds, self_ty.unwrap())
+end condition_names_hold
+
+// Whether a member lowered for one type is kept out of it by its own condition: the type, or the
+// associated type the condition names, does not implement what the member asked, so no call reaches
+// the body and it is not read there. A subject that is no type at all was refused at the
+// declaration, and reading a body under it would say the same thing again from inside.
+private kept_out_by_condition(a: &Analysis, scope: Scope, d: FuncDecl, terms: Buf[Binding]) -> bool
+    if !has_member_condition(d.tparams, d.bounds) then return false
+
+    val self_ty = bound_type(terms, "Self")
+
+    if self_ty.is_none() then return false
+
+    !condition_subjects_known(a, d.tparams, d.bounds, self_ty.unwrap()) ||
+        member_condition_unmet(a, scope, d.tparams, d.bounds, terms, self_ty.unwrap()).is_some()
+end kept_out_by_condition
 
 // The function a trait's default reads as: the receiver becomes a `self` at `Self`, and `Self` is a
 // type parameter in front of the trait's own, bounded by the trait at those parameters.
@@ -945,19 +1001,43 @@ trait_default_decl(td: TraitDecl, m: MethodDecl) -> FuncDecl
     for tparam in td.tparams
         args.push(named_type(m.span, tparam))
 
+    // **The member's own condition is what its body may assume**, so it joins what `Self` is bounded
+    // by: `where Self: Back` as one more bound, and `where Self::Item: Ord` as the trait's own bound
+    // asking that of the associated type (`It[Item: Ord]`), which is what a projection off `Self`
+    // then carries.
     var on_self: Buf[BoundRef] = buf()
+    var beside: Buf[BoundRef] = buf()
+    var bounds: Buf[NamedBounds] = buf()
+
+    for item in m.bounds
+        if !is_member_condition(item.name)
+            bounds.push(item)
+            continue
+        end if
+
+        condition_member(item.name) match
+            Some(member) -> args.push(type_ref(m.span, AssocBoundArgType(member, item.bounds)))
+            None ->
+                for b in item.bounds
+                    beside.push(b)
+    end for
 
     on_self.push(BoundRef(m.span, td.name, args))
 
-    var bounds: Buf[NamedBounds] = buf()
+    for b in beside
+        on_self.push(b)
 
-    bounds.push(NamedBounds("Self", on_self))
+    var all: Buf[NamedBounds] = buf()
+
+    all.push(NamedBounds("Self", on_self))
 
     for item in td.bounds
-        bounds.push(item)
+        all.push(item)
 
-    for item in m.bounds
-        bounds.push(item)
+    for item in bounds
+        all.push(item)
+
+    bounds = all
 
     FuncDecl(s"${td.name}.${m.name}", tparams, params, m.ret_type, m.body, bounds, m.variadic, File,
              buf(), joined_values(td.tvalues, m.tvalues), m.tpacks, None, None, None, false, false,
@@ -1004,6 +1084,27 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
                                                                       subst)))
 
     subst = with_derive_param(a, d.name, subst)
+
+    // **A member whose own condition its type's parameters do not promise is not read here.** The
+    // body may assume the condition, and with the parameters standing for themselves nothing says
+    // it holds -- `where Self::Item: Ord` on a member of `Wrap[T]` is true of some `T` and not of
+    // others. Each call is held to the condition, and the instantiation it asks for reads the body
+    // at a type that met it.
+    if has_member_condition(d.tparams, d.bounds)
+        val self_ty = bound_type(subst, "Self")
+
+        if self_ty.is_some() then
+            check_condition_subjects(a, scope, qualified_name(d.name), d.tparams, d.bounds,
+                                     self_ty.unwrap(), true)
+
+        if kept_out_by_condition(a, scope, d, subst)
+            a.settled = settled_before
+            a.release(trial)
+            a.restore_complaints(mark)
+            rewind_instantiations(a, queued, tables, structs, enums, constrained)
+            return
+        end if
+    end if
 
     val cx = analyzer_for(a, scope)
 

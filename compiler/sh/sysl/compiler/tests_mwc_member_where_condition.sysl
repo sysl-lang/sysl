@@ -1,0 +1,736 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A member may carry a condition of its own** (`member_condition.sysl`): `where Self: Trait` and
+// `where Self::Item: Trait` say what the member's type, or one associated type of it, must implement
+// for the member to be callable there. Every implementing type has the member; a call is held to
+// the condition, and the body assumes it.
+//
+// The cells: the subject `Self` and `Self::Item`; one bound and several joined with `+`; a provided
+// member and a required one; a trait's member, a type's own, an inherent `impl` block's and a
+// generic `impl` block's; a member with a receiver and an associated function; the condition beside
+// a bound on the member's own type parameter, and a condition naming that parameter; a call on a
+// concrete type, through a bound that promises the condition (instantiated at two types), through
+// one that does not, from another default of the trait, and by address; an implementing type that
+// meets the condition and one that does not, whose copy of the body is never read and which still
+// implements the trait and still erases. Each refusal is pinned: the call, on a type and through a
+// bound; a condition naming no trait, no associated type, or a projection of a projection; an
+// `impl` adding a condition the trait did not write; a member with a condition reached through a
+// trait object.
+//
+// Not here: what a trait object does with a provided member beyond having no slot for it (the
+// object's own reading of a default body is another piece of work); a REQUIRED member on a type
+// that fails its condition, which the implementation here still supplies; a trait in a `--lib` root,
+// whose conditions are read by the same function in the same terms; a bare-metal target, the
+// condition emitting nothing.
+
+// What a one-file program prints, or what stopped it.
+private mwc_ran(text: string) -> string
+    val root = azd_temp("sysl-mwc")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end mwc_ran
+
+// The program is refused with this message at this line and column of `main.sysl`.
+private mwc_refused(text: string, message: string, at: string)
+    val out = mwc_ran(text)
+
+    assert(out.index_of(s"error: $message\n").is_some(), s"expected 'error: $message', got: $out")
+    assert(out.index_of(s"main.sysl:$at\n").is_some(), s"expected it at main.sysl:$at, got: $out")
+end mwc_refused
+
+// Eighty-one lines: what follows it in a program starts at line 82.
+private const MwcIt: string = raw"""
+    trait It
+        type Item
+        next(*self) -> Option[Self::Item]
+
+        max(self) -> Option[Self::Item] where Self::Item: Ord
+            var cur = self
+            var best: Option[Self::Item] = None
+            loop
+                cur.next() match
+                    Some(x) ->
+                        best match
+                            Some(b) -> if b < x then best = Some(x)
+                            None -> best = Some(x)
+                    None -> break
+            best
+        end max
+
+        sum(self) -> Self::Item where Self::Item: Add + Zero
+            var cur = self
+            var acc = Self::Item.zero()
+            loop
+                cur.next() match
+                    Some(x) -> acc = acc + x
+                    None -> break
+            acc
+        end sum
+
+        rev(self) -> RevIt[Self] where Self: Back = RevIt(self)
+
+        eq_iter[J: It[Item = Self::Item]](self, other: J) -> bool where Self::Item: Eq
+            var a = self
+            var b = other
+            loop
+                a.next() match
+                    Some(x) ->
+                        b.next() match
+                            Some(y) -> if !(x == y) then return false
+                            None -> return false
+                    None -> return b.next().is_none()
+        end eq_iter
+
+    trait Back: It
+        next_back(*self) -> Option[Self::Item]
+
+    struct RevIt[I]
+        inner: I
+
+    impl[I: Back] It for RevIt[I]
+        type Item = I::Item
+        next(*self) -> Option[I::Item] = self.inner.next_back()
+
+    struct Count
+        n: int
+        stop: int
+
+    impl It for Count
+        type Item = int
+        next(*self) -> Option[int]
+            if self.n >= self.stop then return None
+            self.n += 1
+            Some(self.n - 1)
+
+    impl Back for Count
+        next_back(*self) -> Option[int]
+            if self.n >= self.stop then return None
+            self.stop -= 1
+            Some(self.stop)
+
+    struct Flag
+        on: bool
+
+    struct Flags
+        left: int
+
+    impl It for Flags
+        type Item = Flag
+        next(*self) -> Option[Flag]
+            if self.left == 0 then return None
+            self.left -= 1
+            Some(Flag(true))
+
+    """
+
+@test("max, sum, rev and eq_iter under their conditions, on a type that meets them")
+mwc_shapes_on_a_type()
+    if !azd_ready() then return
+
+    assert_eq(mwc_ran(MwcIt + raw"""
+        main()
+            print(Count(0, 4).max().unwrap())
+            print(Count(1, 5).sum())
+            var r = Count(0, 3).rev()
+            print(r.next().unwrap())
+            print(Count(0, 3).rev().max().unwrap())
+            print(Count(0, 3).eq_iter(Count(0, 3)))
+            print(Count(0, 3).eq_iter(Count(0, 4)))
+            var f = Flags(2)
+            print(f.next().unwrap().on)
+        """), "3\n10\n2\n2\ntrue\nfalse\ntrue\n")
+end mwc_shapes_on_a_type
+
+@test("the same four through bounds that promise the conditions, each made real at two types")
+mwc_shapes_through_a_bound()
+    if !azd_ready() then return
+
+    assert_eq(mwc_ran(MwcIt + raw"""
+        largest[I: It[Item: Ord]](it: I) -> Option[I::Item] = it.max()
+        total[I: It[Item: Add + Zero]](it: I) -> I::Item = it.sum()
+        last[I: Back](it: I) -> Option[I::Item]
+            var r = it.rev()
+            r.next()
+        end last
+        same[I: It[Item: Eq], J: It[Item = I::Item]](a: I, b: J) -> bool = a.eq_iter(b)
+
+        main()
+            print(largest(Count(2, 7)).unwrap())
+            print(largest(RevIt(Count(2, 9))).unwrap())
+            print(total(Count(0, 4)))
+            print(total(RevIt(Count(0, 5))))
+            print(last(Count(0, 9)).unwrap())
+            print(same(Count(0, 3), Count(0, 3)))
+            print(same(RevIt(Count(0, 3)), Count(0, 3)))
+        """), "6\n8\n6\n10\n8\ntrue\nfalse\n")
+end mwc_shapes_through_a_bound
+
+@test("a call on a type whose associated type fails the condition is refused")
+mwc_item_fails_on_a_type()
+    if !azd_ready() then return
+
+    mwc_refused(MwcIt + raw"""
+        main()
+            print(Flags(2).max().is_some())
+        """, "'max' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' " +
+             "is Flag here, which does not implement 'Ord'", "83:20")
+end mwc_item_fails_on_a_type
+
+@test("the first of several joined bounds a type fails is the one named")
+mwc_joined_bounds_fail()
+    if !azd_ready() then return
+
+    mwc_refused(MwcIt + raw"""
+        main()
+            print(Flags(2).sum().on)
+        """, "'sum' is callable only where its condition 'Self::Item: Add[Flag, Flag]' holds, and " +
+             "'Self::Item' is Flag here, which does not implement 'Add[Flag, Flag]'", "83:20")
+
+    // The first is met and the second is not.
+    mwc_refused(MwcIt + raw"""
+        impl Add for Flag
+            add(self, rhs: Flag) -> Flag = Flag(self.on || rhs.on)
+
+        main()
+            print(Flags(2).sum().on)
+        """, "'sum' is callable only where its condition 'Self::Item: Zero' holds, and " +
+             "'Self::Item' is Flag here, which does not implement 'Zero'", "86:20")
+end mwc_joined_bounds_fail
+
+@test("a call on a type that fails a condition on Self is refused")
+mwc_self_fails_on_a_type()
+    if !azd_ready() then return
+
+    mwc_refused(MwcIt + raw"""
+        main()
+            var r = Flags(2).rev()
+            print(r.next().is_some())
+        """, "'rev' is callable only where its condition 'Self: Back' holds, and Flags does not " +
+             "implement 'Back'", "83:22")
+end mwc_self_fails_on_a_type
+
+@test("a condition beside a bound on the member's own parameter is asked of the receiver")
+mwc_condition_beside_own_bound()
+    if !azd_ready() then return
+
+    mwc_refused(MwcIt + raw"""
+        main()
+            print(Flags(1).eq_iter(Flags(1)))
+        """, "'eq_iter' is callable only where its condition 'Self::Item: Eq' holds, and " +
+             "'Self::Item' is Flag here, which does not implement 'Eq'", "83:20")
+end mwc_condition_beside_own_bound
+
+@test("through a bound that does not promise the condition the call is refused at the definition")
+mwc_bound_does_not_promise()
+    if !azd_ready() then return
+
+    // Nothing calls either function: the refusal is the definition's.
+    mwc_refused(MwcIt + raw"""
+        largest[I: It](it: I) -> Option[I::Item] = it.max()
+
+        main()
+            print(1)
+        """, "'max' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' " +
+             "is I::Item here, which nothing here bounds by 'Ord'", "82:47")
+
+    mwc_refused(MwcIt + raw"""
+        back[I: It](it: I) -> RevIt[I] = it.rev()
+
+        main()
+            print(1)
+        """, "'rev' is callable only where its condition 'Self: Back' holds, and nothing here " +
+             "bounds I by 'Back'", "82:37")
+
+    // A bound promising something else about the associated type is not the promise asked for.
+    mwc_refused(MwcIt + raw"""
+        largest[I: It[Item: Eq]](it: I) -> Option[I::Item] = it.max()
+
+        main()
+            print(1)
+        """, "'max' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' " +
+             "is I::Item here, which nothing here bounds by 'Ord'", "82:57")
+end mwc_bound_does_not_promise
+
+@test("a default calling a conditional member needs the condition itself")
+mwc_default_calls_conditional()
+    if !azd_ready() then return
+
+    val head = raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            best(self) -> Option[Self::Item] where Self::Item: Ord
+                var cur = self
+                cur.next()
+            end best
+
+        """
+    val tail = raw"""
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+
+        main()
+            print(Count(3).also().unwrap())
+        """
+
+    assert_eq(mwc_ran(head + raw"""
+            also(self) -> Option[Self::Item] where Self::Item: Ord = self.best()
+        """ + tail), "3\n")
+
+    mwc_refused(head + raw"""
+            also(self) -> Option[Self::Item] = self.best()
+        """ + tail, "'best' is callable only where its condition 'Self::Item: Ord' holds, and " +
+                    "'Self::Item' is Self::Item here, which nothing here bounds by 'Ord'", "10:45")
+end mwc_default_calls_conditional
+
+@test("a required member with a condition: each implementation supplies it, each call is held to it")
+mwc_required_member()
+    if !azd_ready() then return
+
+    val text = raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            least(self) -> Option[Self::Item] where Self::Item: Ord
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+
+            least(self) -> Option[int] = Some(self.n)
+
+        struct Pair
+            n: int
+
+        impl It for Pair
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+
+            least(self) -> Option[Self::Item] where Self::Item: Ord = Some(self.n - 1)
+
+        low[I: It[Item: Ord]](it: I) -> Option[I::Item] = it.least()
+
+        """
+
+    assert_eq(mwc_ran(text + raw"""
+        main()
+            print(Count(4).least().unwrap())
+            print(Pair(4).least().unwrap())
+            print(low(Count(6)).unwrap())
+            print(low(Pair(6)).unwrap())
+        """), "4\n3\n6\n5\n")
+
+    mwc_refused(text + raw"""
+        lower[I: It](it: I) -> Option[I::Item] = it.least()
+
+        main()
+            print(1)
+        """, "'least' is callable only where its condition 'Self::Item: Ord' holds, and " +
+             "'Self::Item' is I::Item here, which nothing here bounds by 'Ord'", "27:45")
+end mwc_required_member
+
+@test("an impl may not add a condition the trait's member does not carry")
+mwc_impl_adds_a_condition()
+    if !azd_ready() then return
+
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+            size(self) -> int
+            least(self) -> int where Self::Item: Ord
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+            size(self) -> int where Self::Item: Ord = 1
+            least(self) -> int where Self::Item: Eq = 2
+
+        main()
+            print(Count(1).size())
+        """, "'size' is callable on every type implementing 'It' that meets the trait's own " +
+             "condition, so this 'impl' cannot add 'Self::Item: Ord' — a condition on a trait's " +
+             "member is written on the trait", "13:41")
+end mwc_impl_adds_a_condition
+
+@test("a type's own member, an inherent impl's, a generic impl's and an associated function")
+mwc_own_members()
+    if !azd_ready() then return
+
+    val text = MwcIt + raw"""
+        struct Wrap[T]
+            v: T
+            left: int
+
+            held(self) -> T where Self: It = self.v
+
+        impl[T] It for Wrap[T]
+            type Item = T
+            next(*self) -> Option[T]
+                if self.left == 0 then return None
+                self.left -= 1
+                Some(self.v)
+
+        impl[T] Wrap[T]
+            top(self) -> T where Self::Item: Ord
+                val m = self.max()
+                m.unwrap()
+            end top
+
+            twice(self) -> T where Self: Back = self.v
+
+        impl Count
+            span(self) -> int where Self: Back = self.stop - self.n
+            made() -> Count where Self: Back = Count(0, 1)
+
+        impl Flags
+            gone(self) -> int where Self: Back = self.left + "never read"
+            made() -> Flags where Self: Back = Flags(1)
+
+        """
+
+    // `Flags.gone` has a body that is wrong, under a condition `Flags` does not meet: it is not read.
+    assert_eq(mwc_ran(text + raw"""
+        main()
+            print(Wrap(7, 2).top())
+            print(Wrap(u8('b'), 1).top())
+            print(Wrap(5, 1).held())
+            print(Count(2, 9).span())
+            print(Count.made().stop)
+            print(Wrap(Flag(true), 1).v.on)
+        """), "7\n98\n5\n7\n1\ntrue\n")
+
+    mwc_refused(text + raw"""
+        main()
+            print(Wrap(Flag(true), 1).top().on)
+        """, "'top' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' " +
+             "is Flag here, which does not implement 'Ord'", "112:31")
+
+    mwc_refused(text + raw"""
+        main()
+            print(Wrap(7, 1).twice())
+        """, "'twice' is callable only where its condition 'Self: Back' holds, and Wrap[int] does " +
+             "not implement 'Back'", "112:22")
+
+    mwc_refused(text + raw"""
+        main()
+            print(Flags(3).gone())
+        """, "'gone' is callable only where its condition 'Self: Back' holds, and Flags does not " +
+             "implement 'Back'", "112:20")
+
+    mwc_refused(text + raw"""
+        main()
+            print(Flags.made().left)
+        """, "'made' is callable only where its condition 'Self: Back' holds, and Flags does not " +
+             "implement 'Back'", "112:17")
+end mwc_own_members
+
+@test("a condition naming the member's own type parameter is asked once the call settles it")
+mwc_condition_over_own_parameter()
+    if !azd_ready() then return
+
+    val text = raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            plus[R](self, r: R) -> int where Self::Item: Add[R, int]
+                var cur = self
+                cur.next().unwrap() + r
+            end plus
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+
+        through[I: It, R](it: I, r: R) -> int = it.plus(r)
+
+        """
+
+    assert_eq(mwc_ran(text + raw"""
+        main()
+            print(Count(3).plus(4))
+            print(through(Count(1), 2))
+        """), "7\n3\n")
+
+    mwc_refused(text + raw"""
+        main()
+            print(Count(3).plus("x"))
+        """, "'plus' is callable only where its condition 'Self::Item: Add[string, int]' holds, " +
+             "and 'Self::Item' is int here, which does not implement 'Add[string, int]'", "20:20")
+
+    // Through a bound the parameter is open at the definition, so each instantiation's call asks.
+    mwc_refused(text + raw"""
+        main()
+            print(through(Count(1), "y"))
+        """, "'plus' is callable only where its condition 'Self::Item: Add[string, int]' holds, " +
+             "and 'Self::Item' is int here, which does not implement 'Add[string, int]'", "17:44")
+end mwc_condition_over_own_parameter
+
+@test("a condition names a trait, and an associated type the member's type has")
+mwc_condition_names_nothing()
+    if !azd_ready() then return
+
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            a(self) -> int where Self::Item: Nope = 1
+
+        main()
+            print(1)
+        """, "the bound on 'Self::Item' in 'It.a' names 'Nope', which is not a trait", "5:38")
+
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            a(self) -> int where Self: Nope
+
+        main()
+            print(1)
+        """, "the bound on 'Self' in 'It.a' names 'Nope', which is not a trait", "5:32")
+
+    // A provided member and a required one, each told once.
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            a(self) -> int where Self::Elem: Ord = 1
+            b(self) -> int where Self::Elem: Ord
+
+        main()
+            print(1)
+        """, "the condition on 'It.b' is about 'Self::Elem', and Self has no associated type 'Elem'",
+        "6:38")
+
+    mwc_refused(MwcIt + raw"""
+        impl Flags
+            lost(self) -> int where Self::Thing: Ord = 1
+
+        main()
+            print(1)
+        """, "the condition on 'Flags.lost' is about 'Self::Thing', and Flags has no associated " +
+             "type 'Thing'", "83:42")
+
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            c(self) -> int where Self::Item::Deep: Ord = 1
+
+        main()
+            print(1)
+        """, "a member's 'where' clause conditions on 'Self' or on one associated type of it, as " +
+             "'where Self::Item: Ord', and 'Self::Item::Deep' reaches further", "5:48")
+end mwc_condition_names_nothing
+
+@test("a function that is no member still has no Self for a where clause to name")
+mwc_free_function_has_no_self()
+    if !azd_ready() then return
+
+    mwc_refused(raw"""
+        free(x: int) -> int where Self: Ord = x
+
+        main()
+            print(free(1))
+        """, "this declaration has no type parameter 'Self', so a 'where' clause has nothing to " +
+             "bound — it takes none", "1:37")
+
+    mwc_refused(raw"""
+        free(x: int) -> int where Self::Item: Ord = x
+
+        main()
+            print(free(1))
+        """, "a 'where' clause names a type parameter and what it must implement, as 'where T: " +
+             "Display' — the ':' is what separates the two", "1:31")
+end mwc_free_function_has_no_self
+
+@test("the address of a member its condition keeps out of the type is refused")
+mwc_address_of_kept_out_member()
+    if !azd_ready() then return
+
+    mwc_refused(MwcIt + raw"""
+        main()
+            val g = &Flags.max
+        """, "'max' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' " +
+             "is Flag here, which does not implement 'Ord'", "83:13")
+end mwc_address_of_kept_out_member
+
+private const MwcErased: string = raw"""
+    trait It
+        type Item
+        next(*self) -> Option[Self::Item]
+
+        count_up(*self) -> int where Self::Item: Ord
+            var n = 0
+            loop
+                self.next() match
+                    Some(_) -> n += 1
+                    None -> break
+            n
+        end count_up
+
+    struct Count
+        n: int
+        stop: int
+
+    impl It for Count
+        type Item = int
+        next(*self) -> Option[int]
+            if self.n >= self.stop then return None
+            self.n += 1
+            Some(self.n - 1)
+
+    struct Flag
+        on: bool
+
+    struct Flags
+        left: int
+
+    impl It for Flags
+        type Item = Flag
+        next(*self) -> Option[Flag]
+            if self.left == 0 then return None
+            self.left -= 1
+            Some(Flag(true))
+
+    """
+
+@test("a type its condition keeps a member out of still erases, and the object is asked the condition")
+mwc_erased_types_still_form()
+    if !azd_ready() then return
+
+    // The member has no slot: `Flags` has no `count_up` for one to point at. A provided member is
+    // the default read with `Self` the object, whose `Item` the object fixed.
+    assert_eq(mwc_ran(MwcErased + raw"""
+        counted[I: It[Item: Ord]](it: I) -> int
+            var cur = it
+            cur.count_up()
+        end counted
+
+        main()
+            val o: &It[Item = Flag] = Flags(2)
+            val p: &It[Item = int] = Count(0, 3)
+            print(o.next().is_some())
+            print(p.next().unwrap())
+            print(p.count_up())
+            var c = Count(0, 3)
+            print(c.count_up())
+            val q: &It[Item = int] = Count(0, 4)
+            print(counted(q))
+        """), "true\n0\n2\n3\n4\n")
+
+    mwc_refused(MwcErased + raw"""
+        main()
+            val o: &It[Item = Flag] = Flags(2)
+            print(o.count_up())
+        """, "'count_up' is callable only where its condition 'Self::Item: Ord' holds, and " +
+             "'Self::Item' is Flag here, which does not implement 'Ord'", "40:13")
+end mwc_erased_types_still_form
+
+@test("a required member with a condition has no slot, and an object says so")
+mwc_required_member_on_an_object()
+    if !azd_ready() then return
+
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+            least(*self) -> int where Self::Item: Ord
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+            least(*self) -> int = self.n
+
+        main()
+            val p: &It[Item = int] = Count(3)
+            print(p.next().unwrap())
+            print(p.least())
+        """, "'least' of 'It' is callable only where its 'where' condition holds, which a table " +
+             "shared by every type behind a &It[Item = int] cannot promise, so no slot points at it " +
+             "— reach it through a bound, where the type is known", "17:13")
+end mwc_required_member_on_an_object
+
+@test("a condition on Self is asked of the object, which implements what its trait reaches")
+mwc_self_condition_on_an_object()
+    if !azd_ready() then return
+
+    val text = raw"""
+        trait Named
+            name(self) -> string
+
+        trait It
+            next(*self) -> Option[int]
+
+            tagged(*self) -> int where Self: Named = self.next().unwrap_or(0)
+
+        struct Count
+            n: int
+
+        impl It for Count
+            next(*self) -> Option[int] = Some(self.n)
+
+        impl Named for Count
+            name(self) -> string = "count"
+
+        """
+
+    assert_eq(mwc_ran(text + raw"""
+        main()
+            var c = Count(5)
+            print(c.tagged())
+        """), "5\n")
+
+    mwc_refused(text + raw"""
+        main()
+            val o: &It = Count(5)
+            print(o.tagged())
+        """, "'tagged' is callable only where its condition 'Self: Named' holds, and &It does not " +
+             "implement 'Named'", "20:13")
+end mwc_self_condition_on_an_object

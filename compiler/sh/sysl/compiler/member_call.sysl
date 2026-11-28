@@ -1709,6 +1709,12 @@ private call_generic_member(cx: &Analyzer, span: Span, receiver: Option[TExpr], 
     if !check_param_bounds(cx.an, home, span, fd.name, m.tparams, m.bounds, own, seed,
                            "type parameter", cx.scope) then return bad_expr(span)
 
+    // And what the member's own condition asks in terms of them, now that they are settled.
+    val late = late_condition_unmet(cx.an, home, m, seed, own, rty)
+
+    if late.is_some() then
+        return cx.err(span, condition_refusal(source_member_name(m.name), late.unwrap()))
+
     if !stand_ins_hold(cx.an, home, cx.scope, span, fd.name, fd, m.tparams, own) then
         return bad_expr(span)
 
@@ -3057,7 +3063,7 @@ end method_written
 private check_impl_condition(cx: &Analyzer, span: Span, rty: Type, base: string, filed: string) -> bool
     val unmet = impl_condition_unmet(cx.an, rty, base, filed)
 
-    if unmet.is_none() then return true
+    if unmet.is_none() then return check_member_condition(cx, span, rty, base, filed)
 
     // **A receiver whose own type was refused has been told so already**: `Bag(1.5)` over a
     // `struct Bag[K: Hash]` with an `impl[K: Hash] Tag for Bag[K]` fails the block's condition for
@@ -3071,6 +3077,57 @@ private check_impl_condition(cx: &Analyzer, span: Span, rty: Type, base: string,
              s"and ${unmet.unwrap()}")
     false
 end check_impl_condition
+
+// Whether the receiver meets the member's OWN condition (`max(self) where Self::Item: Ord`), asked
+// where the block's is and for the same reason: the member is filed under its type whether or not
+// the type meets the condition, and a call is what has a type in hand to ask it of.
+private check_member_condition(cx: &Analyzer, span: Span, rty: Type, base: string, filed: string) -> bool
+    val unmet = member_condition_unmet_at(cx.an, cx.scope, rty, base, filed)
+
+    if unmet.is_none() then return true
+
+    cx.fault(span, condition_refusal(source_member_name(unsuffixed_member(filed)), unmet.unwrap()))
+    false
+end check_member_condition
+
+// The first of a filed member's own conditions this receiver does not meet. The condition is read
+// in the terms of the file that wrote the member, with the type's parameters at the arguments the
+// receiver was made with.
+member_condition_unmet_at(a: &Analysis, here: Scope, rty: Type, base: string,
+                          filed: string) -> Option[(string, Type, Bound)]
+    val m = member_at(a, base, filed)
+
+    if m.is_none() || !has_member_condition(m.unwrap().tparams, m.unwrap().bounds) then return None
+
+    val key = member_key_of(base, filed)
+    val generic = a.tables.members.generic.get(key)
+    val lowered = if generic.is_some() then Some(generic.unwrap().name) else a.tables.members.funcs.get(key)
+
+    if lowered.is_none() then return None
+
+    val scope = a.tables.members.decl_scope.get(lowered.unwrap()).unwrap_or(here)
+    var terms = a.tables.members.selves.get(lowered.unwrap()).unwrap_or(buf())
+
+    if generic.is_some()
+        // A default an object reaches is lowered with `Self` first among its parameters and the
+        // trait's own after it (`object_defaults.sysl`); any other member's are its type's.
+        val owner = if is_object_home(base)
+                    then object_default_args(rty, trait_bound_of(erased_trait(rty).unwrap_or(rty)))
+                    else member_key(a, rty, filed).1
+        var settled: Buf[Binding] = buf()
+
+        for i in 0..<owner.len()
+            if i < generic.unwrap().tparams.len() then
+                settled.push(Binding(generic.unwrap().tparams[i], owner[i]))
+
+        terms = joined_bindings(settled, terms)
+    end if
+
+    // A condition over the member's own parameters waits for the call to settle them
+    // (`late_condition_unmet`).
+    member_condition_unmet(a, scope, m.unwrap().tparams, m.unwrap().bounds, terms,
+                           bound_type(terms, "Self").unwrap_or(rty), m.unwrap().tparams)
+end member_condition_unmet_at
 
 // Whether a struct or an enum was made at arguments that fail what its own declaration asked of
 // them -- asked quietly, the refusal being the application's, made where it was written.
@@ -3480,6 +3537,14 @@ private call_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
         // that exists and reached it the one way that cannot work.
         val unslotted = unslotted_member(cx, rty, name)
 
+        // **A member with a condition of its own has no slot either**: the types that do not meet
+        // the condition have no such function for a table to point at, and one table serves them all.
+        if unslotted && conditional_member(cx, rty, name) then
+            return cx.err(span, s"'$name' of '${trait_bound_of(rty).name}' is callable only where " +
+                          "its 'where' condition holds, which a table shared by every type behind " +
+                          s"a ${type_show(texpr_type(receiver))} cannot promise, so no slot points " +
+                          "at it — reach it through a bound, where the type is known")
+
         if unslotted then
             return cx.err(span, s"'$name' of '${trait_bound_of(rty).name}' declares type parameters " +
                           "of its own, so it is not a function until a call names them and no slot " +
@@ -3714,6 +3779,18 @@ private unslotted_member(cx: &Analyzer, rty: Type, name: string) -> bool
     false
 end unslotted_member
 
+// Whether the member of that name an object's trait declares carries a condition of its own, and
+// declares no type parameters -- which is the other reason a member has no slot, said first.
+private conditional_member(cx: &Analyzer, rty: Type, name: string) -> bool
+    val all = trait_members(cx.an, trait_bound_of(rty), self_binding(rty))
+
+    for item in all
+        if item.1.name == name then
+            return item.1.tparams.is_empty() && has_member_condition(item.1.tparams, item.1.bounds)
+
+    false
+end conditional_member
+
 // The members a table lays out for its trait, as a message lists them -- without the `debug` every
 // table carries, which is not what the reader is looking for.
 private slot_names(cx: &Analyzer, rty: Type) -> string
@@ -3722,7 +3799,7 @@ private slot_names(cx: &Analyzer, rty: Type) -> string
     var n = 0
 
     for item in members
-        if item.1.tparams.is_empty()
+        if takes_a_slot(item.1)
             if n > 0 then b.push("', '")
 
             b.push(item.1.name)
