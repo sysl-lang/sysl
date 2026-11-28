@@ -4310,6 +4310,52 @@ keeps what it is passed as 'bytes', but a method of 'Sink' borrows its parameter
 Reading from the view is not keeping it. The check distinguishes the two by what the body *does*,
 not by how it is written.
 
+**A parameter is held to the rule part by part, and a `string` is not a part it covers.** A method
+may keep a string it is handed, and the call pays for that instead: a call through an object takes
+each string an argument holds to be kept, and moves an array one was laid over
+([`strings.md § A string that shares a buffer`](/reference/strings/#a-string-that-shares-a-buffer)).
+So an implementation handed a struct of a slice and a string that stores the string and only reads the
+slice has kept no view, and the caller's array stays in its frame:
+
+```sysl
+struct Entry
+    nums: []const int
+    name: string
+
+trait Taker
+    take(*self, e: Entry)
+
+struct Last
+    name: string
+    total: int
+
+impl Taker for Last
+    take(*self, e: Entry)
+        self.name = e.name
+
+        for n in e.nums
+            self.total += n
+
+@no_alloc
+feed(t: *Taker)
+    var nums: [3]int = [1, 2, 3]
+
+    t.take(Entry(nums[0..<3], "three"))
+
+var last = Last("", 0)
+
+feed(&last)
+print(last.name, last.total)
+```
+
+```output
+three 6
+```
+
+Storing `e.nums`, or `e` whole, is refused as above. A struct **built where it is passed** is followed
+field by field; one bound to a name first is a single value, and handing it on lets out everything
+it views.
+
 **A raw pointer parameter is held to the rule the same way.** An implementation that stores the
 pointer, or keeps one it derived from it (`&n.field`, or the field of a struct parameter that holds
 one), is refused at the place it lets the pointer go; one that only reads and writes through it, or

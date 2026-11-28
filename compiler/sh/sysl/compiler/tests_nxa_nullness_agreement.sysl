@@ -401,7 +401,8 @@ nxa_two_modules_null_traps()
         assert_eq(out.0, 0, out.1)
         assert_eq(out.3, 133, out.2)
         tnn_says(out.2, "2 5 true\n")
-        tnn_says(out.2, "C handed null to a '*nonnull' parameter of 'nxa_len'")
+        tnn_says(out.2, "'nxa_len' was handed null for a '*nonnull' parameter")
+        tnn_lacks(out.2, "C handed")
 end nxa_two_modules_null_traps
 
 @test("in two modules: the extern promising more than the export is refused, naming the other module's extern")
@@ -434,8 +435,45 @@ nxa_one_file_null_traps()
 
     assert_eq(out.1, 133, out.0)
     tnn_says(out.0, "7\n")
-    tnn_says(out.0, "C handed null to a '*nonnull' parameter of 'nxa_read'")
+    tnn_says(out.0, "'nxa_read' was handed null for a '*nonnull' parameter")
+    tnn_lacks(out.0, "C handed")
 end nxa_one_file_null_traps
+
+@test("the entry trap says the same of a null from C and of one from sysl through a looser extern")
+nxa_entry_report_blames_no_caller()
+    if !tnn_ready() then return
+
+    val from_sysl = tnn_outcome(raw"""
+        extern "nxa_first" first_of(p: *i32) -> i32
+
+        @export("nxa_first")
+        first(p: *nonnull i32) -> i32 = *p
+
+        var absent: *i32 = null
+
+        print(first_of(absent))
+        """, "")
+
+    val from_c = tnn_outcome(raw"""
+        extern nxa_call_null() -> i32
+
+        @export("nxa_first")
+        first(p: *nonnull i32) -> i32 = *p
+
+        print(nxa_call_null())
+        """, raw"""
+        #include <stdint.h>
+        #include <stddef.h>
+
+        int32_t nxa_first(int32_t *p);
+        int32_t nxa_call_null(void) { return nxa_first(NULL); }
+        """)
+
+    assert_eq(from_sysl.1, 133, from_sysl.0)
+    assert_eq(from_c.1, 133, from_c.0)
+    tnn_says(from_sysl.0, "'nxa_first' was handed null for a '*nonnull' parameter")
+    assert_eq(from_sysl.0, from_c.0)
+end nxa_entry_report_blames_no_caller
 
 @test("an extern stricter than the export passes what the export accepts, and the looser answer is read")
 nxa_stricter_extern_runs()

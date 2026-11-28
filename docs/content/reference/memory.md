@@ -1408,8 +1408,12 @@ A view of a local array **escapes** when it is returned (directly or inside a st
 passed to a parameter the callee keeps, captured by a closure that escapes, or assigned into a local
 that escapes (resolved as a fixed point over the function's locals). Indexing, iterating, sub-slicing
 into a local that stays local, comparing and passing to a callee that only reads allocate nothing.
-Field by field: a callee storing `s.a` lets out the view in `s.a` and not the one in `s.b`, and a
-result whose type cannot hold a view is not taken for one. A call with no body — through a trait
+Field by field: a callee storing `s.a` lets out the view in `s.a` and not the one in `s.b` — of a
+struct built where it is passed (`keep(Pair(xs[0..<2], ys[0..<2]))`), since one bound to a name first
+is a single value that lets out everything it views — and a
+result whose type cannot hold a view is not taken for one. An element read out of a view is a copy:
+a callee that keeps the strings of a `[]string`, or answers one of them, lets out what those strings
+view and not the array the slice was taken from, unless an element holds an array of its own in place. A call with no body — through a trait
 object, an `extern`, a `&Fn`, a function pointer, or an `async` call whose task is not awaited where it
 is made — lets out what its declaration says, and a view handed to a callable is promoted, since no
 type says a view is only borrowed.
