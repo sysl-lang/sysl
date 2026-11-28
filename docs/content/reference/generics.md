@@ -2958,6 +2958,259 @@ A pack is a compile-time list of *types*. C's ellipsis is a run-time walk over u
 cannot be spread into a call's arguments, and `(..A, int)` cannot append to one. The unrolled loop
 takes the place of expansion, in the one direction the catalog needs.
 
+## A parameter may stand for a kind of count
+
+**`[count K]` declares a parameter that stands for how a reference is counted**: ordinary, as a
+[`&T`](/reference/memory/#t-counted-references) is, or atomic, as a
+[`&sync T`](/reference/memory/#sync-t-t-and-t) is. The two are distinct types and a field names one of
+them, so without it a tree node that serves both a one-thread collection and a shared one is written
+twice. `count` is a marker, as `const` and `..` are: `K` is neither a type nor a value, and takes no
+bound.
+
+```sysl
+struct Node[T, count K]
+    item: T
+    kids: [2]Option[&K Node[T, K]]
+
+depth[T, count K](n: &K Node[T, K]) -> int = n.kids[0] match
+    Some(k) -> 1 + depth(k)
+    None    -> 1
+
+val a: &Node[int, plain] = Node(1, [None, None])
+val b: &sync Node[int, sync] = Node(2, [None, None])
+val c: &sync Node[int, sync] = Node(3, [Some(b), None])
+
+print(depth(a), depth(c), depth[int, sync](b))
+```
+
+```output
+1 2 1
+```
+
+- **The reference is `&K T`**, written wherever `&sync T` may be: a field, a parameter, a result, a
+  local's annotation, a type argument, and a receiver, **`&K self`**. `K` is written in three places
+  only: after `&`, as the argument of another declaration's count parameter (`Node[T, K]`), and in a
+  default.
+- **The two arguments are `plain` and `sync`**, read as those words only where a count is expected.
+  At `plain`, `&K T` *is* `&T`, and at `sync` it *is* `&sync T`: the same type, not a third kind.
+  `Node[int, plain]` and `Node[int, sync]` are two types, each lowered as the declaration written out
+  by hand with that reference would be.
+- **A call infers it** as it infers a type: a `&sync X` argument at a `&K Y` parameter settles
+  `K = sync`, a `&X` settles `plain`, and a member written `[count K](&K self)` reads it off its
+  receiver. A construction with nothing expected of it cannot settle `K` and is refused, as one that
+  cannot settle `T` is.
+- **A struct, an enum, an alias, a function, an `impl`, a member and a nested function may declare
+  one.** A trait may not, yet; a generic type implements an ordinary trait once for both kinds
+  (`impl[T, count K] Show for Node[T, K]`), and a trait's *member* may declare one, as it may declare
+  any parameter of its own.
+- **A default is written, never implied**: `struct PVec[T, count K = plain]` makes `PVec[int]` the
+  one-thread kind, and a default may hand on a count written before it (`[count K, count J = K]`). A
+  function's parameters are solved from its arguments, so a function's takes none.
+- **`count`, `plain` and `sync` remain ordinary names** everywhere else. A count parameter sits
+  beside type and `const` parameters in any order.
+
+### A body generic in `K` does what both kinds allow
+
+**A `&K T` is checked once, where the generic is written, as the intersection of the two kinds**:
+read-only as a `&sync T` is, and bound to its domain as a `&T` is.
+
+| through a `&K T`, in a body generic in `K` | |
+|---|---|
+| read a field, index, compare, hold in an `Option`, copy, store, return | yes |
+| construct one: a position expecting `&K T` allocates with the instance's kind | yes |
+| call a `self` member, or a `&K self` member of the same `K` | yes |
+| `is_unique()`, `into_raw()` | yes, each instance its own |
+| call a `&self` or a `&sync self` member | refused: each is one kind's |
+| pass it as a `&T`, a `&sync T`, or another parameter's `&J T` | refused: distinct types |
+| write a field, call a `*self` member | refused as through `&sync T`, with [its exceptions](/reference/memory/#sync-t-t-and-t): an `Atomic`, a `@guards` field, an `@unchecked(Share)` type |
+| capture it in a `&sync Fn`, hand it to a `@crossing` parameter, meet `Send` or `Share` | refused: a `&T` may not cross |
+| `weak K T`, or weakening one | refused: an atomic reference has no weak form |
+| erase a closure into a `&K Fn(…)` | refused, yet; one handed in may be held, called and passed on |
+| `if const K == sync` | refused, yet: one body serves both kinds |
+
+```sysl
+struct Cell
+    n: int
+
+bump[count K](c: &K Cell)
+    c.n += 1
+
+val a: &Cell = Cell(1)
+
+bump(a)
+```
+
+```error
+this '+=' writes a field reached through a '&K Cell', which is a '&sync Cell' where 'K' is 'sync' and so read-only
+```
+
+```sysl
+struct Cell
+    n: int
+
+impl Cell
+    get(&self) -> int = self.n
+
+peek[count K](c: &K Cell) -> int = c.get()
+
+val a: &Cell = Cell(1)
+
+print(peek(a))
+```
+
+```error
+'get' takes '&self', and this receiver is a '&K Cell', whose count is ordinary in one instance and atomic in another — a body generic in 'K' may do only what both kinds allow. Declare 'get' with '&K self' where its type declares 'K', or with 'self' where it only reads
+```
+
+**Code that crosses a thread names the kind.** The crossing rule is asked of each instance, where it
+is written: a function over `&sync Node[int, sync]` is ordinary code and may capture, send and share
+it, and a `sync` instance holding an ordinary count is refused where it is spelled.
+
+```sysl
+struct Cell
+    n: int
+
+run(f: &sync Fn() -> int) -> int = f()
+
+go[count K](c: &K Cell) -> int = run(() -> c.n)
+
+val a: &sync Cell = Cell(1)
+
+print(go(a))
+```
+
+```error
+the 'c' it captures reaches a '&K Cell', whose count is ordinary where 'K' is 'plain'. Name the kind: '&sync Cell'
+```
+
+```sysl
+struct Cell
+    n: int
+
+struct Node[T, count K]
+    item: T
+    next: Option[&K Node[T, K]]
+
+val c: &Cell = Cell(1)
+val fine: &Node[&Cell, plain] = Node(c, None)
+val shared: &sync Node[&Cell, sync] = Node(c, None)
+```
+
+```error
+'&sync Node[&Cell, sync]' may be reached from two domains at once, so every count inside it has to be atomic — but its 'item' reaches a '&Cell', whose count is not
+```
+
+### One destructor, one trait implementation, both kinds
+
+**An `impl` generic in `K` is one body for both instances.** A type with a destructor stays a
+reference type, held as `&Res[T, plain]`, `&sync Res[T, sync]` or `&K Res[T, K]`:
+
+```sysl
+struct Res[T, count K]
+    item: T
+    next: Option[&K Res[T, K]]
+
+impl[T: Display, count K] Drop for Res[T, K]
+    drop(*self)
+        print(s"drop ${self.item}")
+
+impl[T, count K] Res[T, K]
+    first(&K self) -> T = self.item
+
+chain[count K](tail: Option[&K Res[int, K]]) -> &K Res[int, K] = Res(2, Some(Res(1, tail)))
+
+one()
+    val a: &Res[int, plain] = chain(None)
+
+    print(a.first())
+
+two()
+    val a: &sync Res[int, sync] = chain(None)
+
+    print(a.first())
+
+one()
+two()
+```
+
+```output
+2
+drop 2
+drop 1
+2
+drop 2
+drop 1
+```
+
+### What a count parameter refuses
+
+```sysl
+trait Walk[count K]
+    step(self) -> int
+```
+
+```error
+a trait takes no count parameter yet — 'count K' belongs on a struct, an enum, a function or an 'impl'
+```
+
+```sysl
+struct Cell[count K]
+    v: int
+    up: weak K Cell[K]
+```
+
+```error
+a weak reference has no atomic kind, so it cannot follow a count parameter
+```
+
+```sysl
+make[count K](n: int) -> int
+    val f: &K Fn(int) -> int = x -> x + n
+
+    f(2)
+
+print(make[plain](1))
+```
+
+```error
+a closure is not erased into a '&K Fn(int) -> int' yet — whether its captures may be shared depends on 'K'
+```
+
+```sysl
+which[count K]() -> int
+    if const K == sync
+        return 1
+
+    0
+
+print(which[sync]())
+```
+
+```error
+'K' is a count parameter, and an 'if const' does not read one yet
+```
+
+```sysl
+struct Cell[count K]
+    v: K
+```
+
+```error
+'K' is a count parameter: it is written after '&', as '&K T', or handed to another count parameter, and is not a type
+```
+
+```sysl
+struct Cell[count K]
+    v: int
+    next: Option[&K Cell[K]]
+
+val a: &Cell[int] = Cell(1, None)
+```
+
+```error
+'K' of 'Cell' takes a count — 'plain', the ordinary count of a '&T', or 'sync', the atomic count of a '&sync T' — but 'int' was given
+```
+
 ## What is deliberately not here
 
 | absent | why, and what to write instead |

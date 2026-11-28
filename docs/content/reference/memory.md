@@ -409,6 +409,11 @@ for a field reached through a reference, a capture, `self` inside another method
 generic, and a trait object's slot alike, and `@unchecked(Share)` does not lift it, since it promises
 the writes, not the counts. A method that only reads is written `self`, which either kind reaches.
 
+**One declaration may be written for both kinds**: a `count K` parameter makes `&K T` a reference
+whose count each instance chooses, `&T` at `plain` and `&sync T` at `sync`
+([generics](/reference/generics/#a-parameter-may-stand-for-a-kind-of-count)). Code generic in `K` may
+do only what both kinds allow, so it neither writes through a `&K T` nor hands one to another domain.
+
 ```sysl
 struct Cell
     n: int
