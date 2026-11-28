@@ -74,6 +74,8 @@ program_lines(src: Source) -> Result[Buf[bool], Diagnostic]
     var fence_at: usize = 0
     var list_margin: usize = 0
     var in_list = false
+    var list_content: usize = 0
+    var list_para = false
 
     for line in 1..src.line_count()
         val text = from_utf8_unchecked(src.line_text(line))
@@ -103,9 +105,21 @@ program_lines(src: Source) -> Result[Buf[bool], Diagnostic]
 
         // An open list item ends at the first line with content no further in than the marker was. A
         // blank line does not end one -- a list may be written with air between its items.
-        if in_list && bare != "" && margin <= list_margin then in_list = false
+        //
+        // **Nor does it outlast a line short of the column its own text began at**, which is where
+        // Markdown ends it: such a line is outside the item unless it carries on the item's
+        // paragraph, and it can only do that from directly under a line of that paragraph. Left
+        // open, the list would claim every indented block below it and the program would be
+        // missing them in silence. A marker short of that column opens a sibling item, whose text
+        // begins at a column of its own.
+        val short = margin < list_content && (!list_para || (margin < LiterateIndent && is_marker(bare)))
+
+        if in_list && bare != "" && (margin <= list_margin || short) then in_list = false
 
         if in_list
+            // What the next shallow line may carry on is a line of the item's text: not a blank
+            // line, and not a block indented four columns past that text, which is the item's code.
+            list_para = bare != "" && (list_para || margin < list_content + LiterateIndent)
             out.push(false)
             continue
         end if
@@ -128,6 +142,8 @@ program_lines(src: Source) -> Result[Buf[bool], Diagnostic]
         if is_marker(bare)
             in_list = true
             list_margin = margin
+            list_content = margin + marker_width(bare)
+            list_para = true
         end if
 
         out.push(false)
@@ -227,3 +243,27 @@ private is_marker(bare: string) -> bool
 
     bs[digits + 1] == u8(' ')
 end is_marker
+
+// How far past a list marker's first column its item's text begins: the marker and the blanks after
+// it. An item that opens with more than four blanks, or with nothing at all, is counted as opening
+// with one, which is Markdown's rule -- the rest of such a line is an indented block of the item's.
+private marker_width(bare: string) -> usize
+    val bs = bare.bytes
+    var mark: usize = 0
+
+    loop
+        if mark >= bs.len || bs[mark] == u8(' ') then break
+
+        mark += 1
+
+    var blanks: usize = 0
+
+    loop
+        if mark + blanks >= bs.len || bs[mark + blanks] != u8(' ') then break
+
+        blanks += 1
+
+    if mark + blanks >= bs.len || blanks > LiterateIndent then return mark + 1
+
+    mark + blanks
+end marker_width

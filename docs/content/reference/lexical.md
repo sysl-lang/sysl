@@ -85,6 +85,62 @@ fenced.
 list may hold examples without any of them entering the program. An executable block therefore never
 sits directly under a list; a line of prose separates the two.
 
+### Where a list ends
+
+**An item reaches as far as the lines indented to the column its own text began at** — two columns
+for `- item`, three for `1. item`, counted from the marker's own column — and blank lines do not end
+it. The first line with content short of that column is outside the item, and the list is over.
+This is Markdown's rule, so the list a renderer shows is the list the compiler skipped.
+
+**The one exception is a line directly under the item's text**, with no blank line between them.
+Indented past the marker's column, it carries the item's paragraph on, and the list stays open. A
+line at the marker's column or left of it always ends the item, and a marker there opens the next
+one.
+
+````text
+Three things this program relies on:
+
+- The total is kept in an `int`.
+
+      total: i8      (what an earlier version said; an example, and not compiled)
+
+- Nothing is read from the user.
+
+1. Numbered items work the same way,
+
+   and this paragraph, three columns in, is still the item.
+
+  Two columns in is short of that, so this line ends the list.
+
+    var total = 0
+
+    for n in 1..4 do total += n
+
+Prose at the margin ends a list as well:
+
+- one last remark
+
+and the program picks up again.
+
+    print(total)
+````
+
+The program that file holds is the three lines outside the lists:
+
+```sysl
+var total = 0
+
+for n in 1..4 do total += n
+
+print(total)
+```
+
+```output
+10
+```
+
+`sysl tangle` shows which reading a file got.
+
 ### Source positions are preserved
 
 **Prose is blanked, not removed.** The text handed to the lexer has exactly as many lines as the
