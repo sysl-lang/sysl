@@ -2690,7 +2690,8 @@ while an older declaration of the same symbol elsewhere in the program, the stan
 included, still says `*u8`. The parameter is safe to loosen because of
 [the entry check](#a-pointer-c-never-makes-null): a call through the looser declaration is a call of
 the symbol, as a C caller's is, and a null stops there, in a debug build and a release build alike.
-The report words the caller as C, whichever language made the call:
+The report names the export and not the caller, whichever language made the call — here
+`'app_first' was handed null for a '*nonnull' parameter`:
 
 ```sysl
 extern "app_first" first_of(p: *int) -> int
