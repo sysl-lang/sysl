@@ -1,0 +1,180 @@
+module sh.sysl.compiler
+@tests
+
+// A pinned name -- `` `LO` `` -- as either bound of a range pattern, after `is` and in a `match` arm,
+// read as the expression it spells exactly as a literal bound is. Before, the pattern ended at the
+// quoted name, so `c is `LO`..`HI`` read as `(c is `LO`)..`HI`` and an arm wanted its '->' at the `..`.
+
+@test("a pinned bound after 'is': on the left, the right and both sides, with '..' and '..<'")
+pnb_is_every_side_and_operator()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        val LO = 2
+        val HI = 5
+
+        main()
+            val c = 3
+            print(c is `LO`..`HI`, c is `LO`..<3, c is 0..<`HI`, c is `LO`..9, c is 0..`HI`)
+            print(c is `LO`..<`HI`, 5 is `LO`..<`HI`, 5 is `LO`..`HI`, 1 is `LO`..`HI`)
+            print(c is not `LO`..`HI`, 6 is not `LO`..`HI`)
+        """), "true false true true true\ntrue false true false\nfalse true\n")
+
+@test("a pinned bound beside a type's bound or a converted literal")
+pnb_mixed_with_paths_and_conversions()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        val LO: i8 = -3
+        val HI: u8 = 100
+
+        main()
+            val a: i8 = 50
+            val b: u8 = 7
+            print(a is `LO`..i8::Max, a is i8::Min..<`LO`, b is u8('a')..`HI`, b is u8(5)..`HI`)
+        """), "true false false true\n")
+
+@test("a pinned bound in a 'match' arm, on each side, with '..' and '..<'")
+pnb_match_arms()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        val LO = 2
+        val HI = 5
+
+        f(n: int) -> string = n match
+            `LO`..<`HI` -> "both"
+            `HI`..9     -> "left"
+            10..<`HI`   -> "never"
+            0..`LO`     -> "right"
+            else "out"
+
+        main()
+            print(f(0), f(2), f(4), f(5), f(9), f(12))
+        """), "right both both left left out\n")
+
+@test("char bounds, and constant bounds read at the scrutinee's type")
+pnb_char_and_constant_bounds()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        val A = 'a'
+        val Z = 'z'
+        const CL = 1
+        const CH = 3
+
+        letter(c: char) -> bool = c is `A`..`Z`
+
+        g(b: u8) -> string = b match
+            `CL`..`CH` -> "low"
+            else "other"
+
+        main()
+            val word = 'q' match
+                `A`..<`Z` -> "letter"
+                else "not"
+
+            print(letter('m'), letter('Z'), word, g(2), g(9))
+        """), "true false letter low other\n")
+
+@test("a parameter or a local as a bound is read when the match runs, as a literal bound would be")
+pnb_run_time_bounds()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        within(n: int, lo: int, hi: int) -> bool = n is `lo`..<`hi`
+
+        main()
+            var top = 4
+            val n = 4
+            val before = n is 0..`top`
+
+            top = 3
+
+            print(within(3, 3, 4), within(4, 3, 4), before, n is 0..`top`)
+        """), "true false true false\n")
+
+@test("a pinned bound inside a variant's payload, and under a binding")
+pnb_inside_a_payload()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        val LO = 2
+        val HI = 5
+
+        show(o: Option[int]) -> string = o match
+            Some(k @ `LO`..`HI`) -> s"in $k"
+            Some(_) -> "out"
+            None -> "none"
+
+        main()
+            print(Some(4) is Some(`LO`..`HI`), Some(7) is Some(`LO`..<`HI`), show(Some(3)), show(Some(8)),
+                  show(None))
+        """), "true false in 3 out none\n")
+
+@test("a pinned bound of the wrong type is refused as a literal of that type would be")
+pnb_wrong_type()
+    if !enm_ready() then return
+
+    for (src, at) in [
+        ("val B = true\n\nf(n: int) -> bool = n is `B`..5\n\nmain()\n    print(f(1))\n", "3:26"),
+        ("val B = true\n\nf(n: int) -> int = n match\n    0..`B` -> 1\n    else 2\n\nmain()\n    print(f(1))\n",
+         "4:5")]
+        val said = enm_err(src)
+
+        assert(said.contains("range pattern must match the int value"), said)
+        assert(said.contains(at), s"$at\n$said")
+end pnb_wrong_type
+
+@test("a range over a 'val' covers nothing: the match still needs its 'else', and no later arm is dead")
+pnb_exhaustiveness()
+    if !enm_ready() then return
+
+    val said = enm_err("val ZERO: u8 = 0\n\ng(n: u8) -> int = n match\n    `ZERO`..255 -> 1\n\nmain()\n" +
+                       "    print(g(1))\n")
+
+    assert(said.contains("a 'match' that yields a value must be exhaustive"), said)
+
+    // A constant still folds to its literal, so the same range over one covers the type.
+    assert_eq(enm_err("const ZERO = 0\n\ng(n: u8) -> int = n match\n    `ZERO`..255 -> 1\n\nmain()\n" +
+                      "    print(g(1))\n"), "")
+
+    assert_eq(enm_ran(raw"""
+        val LO = 2
+        val HI = 5
+
+        f(n: int) -> int = n match
+            `LO`..`HI` -> 1
+            3 -> 2
+            else 3
+
+        main()
+            print(f(3), f(7))
+        """), "1 3\n")
+end pnb_exhaustiveness
+
+@test("'is' with a range still binds tighter than '&&' and '||'")
+pnb_precedence_with_and_or()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        val LO = 2
+        val HI = 5
+
+        main()
+            val c = 3
+            val d = false
+            print(c is 2..5 && d, c is `LO`..`HI` && d, c is `LO`..`HI` || d, c is 6..9 || d)
+            print(d || c is `LO`..<`HI`, d && c is `LO`..`HI`, c is `LO` && !d, c is `LO`..`HI` && !d)
+        """), "false false true false\ntrue false false true\n")
+
+@test("a generic body takes pinned bounds in every copy")
+pnb_generic_copies()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        within[T: Integer](x: T, lo: T, hi: T) -> bool = x is `lo`..`hi`
+
+        main()
+            print(within(3, 1, 4), within(u8(9), u8(1), u8(4)), within(i64(-2), i64(-5), i64(0)))
+        """), "true false true\n")
