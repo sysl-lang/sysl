@@ -1006,8 +1006,13 @@ private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) 
                                   s"is passed to '$name', which holds on to it")
             end if
 
-            if views(p, keeps, w, args[i]).non_empty() && (kept_by(p, keeps, name, i) || tasked)
-                gets_out(p, keeps, w, args[i], s"is passed to '$name', which holds on to it")
+            if tasked
+                if views(p, keeps, w, args[i]).non_empty()
+                    gets_out(p, keeps, w, args[i], s"is passed to '$name', which holds on to it")
+            else if kept_by(p, keeps, name, i)
+                let_out(p, keeps, w, args[i], kept_paths(keeps, name, i),
+                        s"is passed to '$name', which holds on to it")
+            end if
 
     // Which body a trait object's call reaches is decided at run time, so there is no one summary to
     // consult. **A trait's method borrows its parameters for the call** -- every implementation of one
@@ -1027,17 +1032,20 @@ private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) 
         for i in 0..<args.len()
             // **A string is not among what a trait's method is checked to borrow** (`refuse_borrowed`
             // holds every implementation to its slices only), and which body the call reaches is not
-            // known here, so an argument holding one is kept.
-            val borrowed = all_borrowed && !object_declares_kept(keeps.an, texpr_type(recv), slot, i + 1) &&
-                !carries_string(texpr_type(args[i]))
+            // known here, so the strings an argument holds are kept, and its slices are lent as ever.
+            val lent = all_borrowed && !object_declares_kept(keeps.an, texpr_type(recv), slot, i + 1)
+            val borrowed = lent && !carries_string(texpr_type(args[i]))
 
             if frames && literal_argument(args[i])
                 frame_literal(w, args[i], !borrowed || (strung && table_answers(p, keeps, slot, i + 1)),
                               "is passed through a trait object, which may hold on to it")
 
-            if !borrowed && views(p, keeps, w, args[i]).non_empty()
+            if lent
+                strings_get_out(p, keeps, w, args[i], "is passed through a trait object, which may hold on to it")
+            else if views(p, keeps, w, args[i]).non_empty()
                 gets_out(p, keeps, w, args[i],
                          "is passed through a trait object, which may hold on to it")
+            end if
 
     // Every literal met is counted, whatever its parent, so that `settled_frames` can tell a span one
     // call framed from a span two literals share.
@@ -1099,6 +1107,117 @@ private gets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, at: TExpr, how
             "Declare it as a '[]T', which makes a buffer of its own and owns it, or as a '&[N]T' " +
             "where the length is fixed"))
 end gets_out
+
+// The paths of its parameter `i` a callee lets out: its summary's, and the whole value where no body
+// answers.
+private kept_paths(keeps: &KeptParams, name: string, i: usize) -> Buf[Buf[FStep]]
+    if keeps.index.has(name) then return fpa_let_out_paths(keeps.fx, name, i)
+
+    var out: Buf[Buf[FStep]] = buf()
+    val whole: Buf[FStep] = buf()
+
+    out.push(whole)
+    out
+end kept_paths
+
+// **An argument a callee keeps part of has left the frame by that part.** A struct built where it is
+// passed is its fields side by side, so each kept path is followed into the field it enters, and a
+// field no path enters stays lent: `take(Pair(nums[0..<2], name))` to a callee that stores the name
+// moves nothing the slice views. Any other argument is one value -- a named struct's views are joined
+// where it is bound -- and leaves whole, as does one a path keeps whole.
+private let_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, arg: TExpr, paths: Buf[Buf[FStep]], how: string)
+    var fields: Buf[TExpr] = buf()
+
+    *arg.kind match
+        TStructNew(decl, given) -> if given.len() == decl.fields.len() then fields = given
+        _ -> ()
+
+    var apart = !fields.is_empty()
+
+    for path in paths
+        if fpa_path_field(path, fields.len()).is_none() then apart = false
+
+    if !apart
+        if paths.is_empty() then return
+
+        // What is kept only from behind the view is a copy of an element, so it is what the elements
+        // view that leaves, and the array they sit in stays.
+        var reached = true
+
+        for path in paths
+            if !fpa_path_reaches(path) then reached = false
+
+        val out = if reached then elements_of(arg).unwrap_or(arg) else arg
+
+        if views(p, keeps, w, out).non_empty() then gets_out(p, keeps, w, out, how)
+
+        return
+    end if
+
+    for k in 0..<fields.len()
+        var into: Buf[Buf[FStep]] = buf()
+
+        for path in paths
+            if fpa_path_field(path, fields.len()).unwrap() == k then into.push(fpa_path_rest(path))
+
+        if !into.is_empty() then let_out(p, keeps, w, fields[k], into, how)
+    end for
+end let_out
+
+// **The frame array whose elements a view hands over**, where the view is a slice of one: a callee
+// that keeps or answers only what the view reaches has a copy of an element, which views what the
+// array's elements view and nothing of the array itself -- `flags[..]` handed to a callee that pushes
+// each string of it into a buffer leaves `flags` where it is. An element that holds an array in place
+// is the exception, since a slice of that array is a view into the storage, so such a view is not
+// taken apart.
+private elements_of(e: TExpr) -> Option[TExpr] = *e.kind match
+    TSlice(base, _, _, _, _) ->
+        if is_place(base) && spine_root(base).is_none() && elements_copy(texpr_type(base)) then Some(base)
+        else None
+    TConstView(r) -> elements_of(r)
+    _ -> None
+
+private elements_copy(t: Type) -> bool = t match
+    Array(_, elem, _) -> !holds_array(*elem)
+    _ -> false
+
+// Whether a value of this type holds an array in place.
+private holds_array(t: Type) -> bool = t match
+    Array(_, _, _) -> true
+    Struct(d) -> fields_hold_array(d.fields)
+    Enum(d) ->
+        for item in d.variants
+            if fields_hold_array(item.fields) then return true
+
+        false
+    _ -> false
+
+private fields_hold_array(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if holds_array(item.1) then return true
+
+    false
+end fields_hold_array
+
+// **What a call through a trait object lets out of an argument: the strings it holds in place.** Every
+// implementation is held to borrowing the slices (`keeps_a_slice`), so only a string can be kept, and
+// a struct built where it is passed is followed to its string fields. Any other argument holding a
+// string leaves whole.
+private strings_get_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, arg: TExpr, how: string)
+    if !carries_string(texpr_type(arg)) then return
+
+    *arg.kind match
+        TStructNew(decl, given) ->
+            if given.len() == decl.fields.len()
+                for item in given
+                    strings_get_out(p, keeps, w, item, how)
+
+                return
+            end if
+        _ -> ()
+
+    if views(p, keeps, w, arg).non_empty() then gets_out(p, keeps, w, arg, how)
+end strings_get_out
 
 private holds_temp_span(temps: Buf[(Span, string)], at: Span) -> bool
     for temp in temps
@@ -1179,7 +1298,15 @@ private string_answer_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, nam
     var out = no_view()
 
     for i in 0..<args.len()
-        if answered_by(keeps, name, i) then out = join_views(out, views(p, keeps, w, args[i]))
+        if !answered_by(keeps, name, i) then continue
+
+        // An answer made only of what the argument reaches -- the string `find` reads out of a
+        // `[]string` -- views what the elements view, never the array they were read from.
+        val reached = keeps.index.has(name) && !fpa_answers_in_place(keeps.fx, name, i)
+        val from = if reached then elements_of(args[i]).unwrap_or(args[i]) else args[i]
+
+        out = join_views(out, views(p, keeps, w, from))
+    end for
 
     out
 end string_answer_views
@@ -2175,7 +2302,9 @@ private refuse_borrowed(a: &Analysis, p: TProgram, keeps: &KeptParams)
             // The receiver is the object itself, which is a box of its own rather than the caller's. A
             // parameter the trait declares `@keeps` may be kept: every call is held to that instead.
             for at in 1..<f.params.len()
-                if !carries_slice(f.params[at].1) || !kept_by(p, keeps, slot.target, at) then continue
+                if !carries_slice(f.params[at].1) || !keeps_a_slice(keeps, slot.target, at, f.params[at].1)
+                    continue
+
                 if table_declares_kept(a, vt, int(s), at) then continue
 
                 val pname = f.params[at].0
@@ -2194,6 +2323,23 @@ private refuse_borrowed(a: &Analysis, p: TProgram, keeps: &KeptParams)
                     "call — a call through an object sees no body, so it may hand this a view of the " +
                     "caller's stack. Copy what this needs into storage of its own")
 end refuse_borrowed
+
+// **Whether `name` lets out a part of its parameter `i`, of type `t`, that can carry a `[]T`.** The
+// rule is about slices, so a parameter is held to it part by part: an implementation handed a struct
+// of a `[]T` and a `string` that keeps the string has kept no slice. Only a part held in place whose
+// type carries no slice is let go -- a string, which the call site takes to be kept (`strings_get_out`)
+// -- so what is kept from behind a view (an element of a `[]string`) still counts, since the call site
+// lends a slice whole.
+private keeps_a_slice(keeps: &KeptParams, name: string, i: usize, t: Type) -> bool
+    for path in fpa_let_out_paths(keeps.fx, name, i)
+        fpa_in_place_types(keeps.fx, t, path) match
+            None -> return true
+            Some(found) ->
+                for item in found
+                    if carries_slice(item) then return true
+
+    false
+end keeps_a_slice
 
 // Whether a call through an object of this type borrows its arguments: every trait's does but a call
 // trait's, whose object is a closure that may keep what it is handed.

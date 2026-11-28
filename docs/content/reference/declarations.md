@@ -661,9 +661,32 @@ filled 2
 ```
 
 `c` is never read, so `noisy(3)` never runs: an initializer is a value to compute, not a place to put
-work the program depends on. **A check in a dropped initializer does not run either** — an
-`invariant`, a constrained type's range, a `require` — so a value that would break one traps only
-where something reads its storage:
+work the program depends on. **A check only a run can make is dropped with its initializer** — an
+`invariant`, a constrained type's range, a `require`, over a value worked out by a call nobody
+marked `const` — so a value that would break one traps only where something reads its storage:
+
+```sysl
+struct Tag
+    name: string
+    invariant name.len > 0
+
+blank() -> string = ""
+
+static val t: Tag = Tag(blank())
+
+print("t is never read")
+```
+
+```output
+t is never read
+```
+
+**A check the compiler runs itself is not dropped: it is refused where it is written, read or
+not.** An initializer built from constants is worked out while compiling, before anything has asked
+what reads the storage, so a constant that breaks a check is an error in the program's text rather
+than a trap waiting for its first reader. That holds for each of the three — a struct's `invariant`
+over constant fields
+([`reference/errors.md`](/reference/errors/#a-module-value-built-from-constants-is-checked-while-compiling)):
 
 ```sysl
 struct Tag
@@ -675,8 +698,38 @@ static val t: Tag = Tag("")
 print("t is never read")
 ```
 
-```output
-t is never read
+```error
+'t' traps while it is being compiled: the 'invariant' of 'Tag' does not hold for Tag(""): clause 'name.len > 0' at main.sysl:3:15 (main.sysl:5:21)
+```
+
+a constant converted to a type with a range:
+
+```sysl
+type Digit = int within 0..9
+
+static val d: Digit = Digit(200)
+
+print("d is never read")
+```
+
+```error
+200 is not a value 'Digit' admits
+```
+
+and a `require` of a `const` function, which is run where it is called:
+
+```sysl
+const need(n: int) -> int
+    require n > 0
+    n
+
+static val r: int = need(0)
+
+print("r is never read")
+```
+
+```error
+'r' traps while it is being compiled: a 'require' of 'need' failed
 ```
 
 Storage something outside the program names is kept however little the
