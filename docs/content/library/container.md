@@ -1,12 +1,12 @@
 ---
 title: The container module
-summary: "`sysl.container` — `Map` and `Set` over one flat probe table, `Deque` for a queue at both ends, `Heap` for a priority queue, an immutable `List` that shares its tail, and `Inline`, a fixed-capacity sequence held inside its owner."
+summary: "`sysl.container` — `Map` and `Set` over one flat probe table, `Deque` for a queue at both ends, `Heap` for a priority queue, an immutable `List` that shares its tail; and `sysl.container.ring`'s `Inline`, a fixed-capacity sequence held inside its owner."
 weight: 32
 ---
 
 **Every declaration in `sysl.container`, with its signature:** [the generated API page](/api/sysl-container/#index). This page is the argument — what the module is for, and how its pieces fit; that one is the list.
 
-One module, `sysl.container`, holding six types. A program names the ones it wants and gets nothing
+One module, `sysl.container`, holding five types. A program names the ones it wants and gets nothing
 else — what a program does not import, it does not link.
 
 | type | is |
@@ -16,20 +16,19 @@ else — what a program does not import, it does not link.
 | [`Deque[T]`](#the-queue-at-both-ends) | a sequence cheap to take from at either end |
 | [`Heap[T: Ord]`](#the-priority-queue) | smallest out first |
 | [`List[T]`](#the-immutable-list) | never modified, shares its tail |
-| [`Inline[T, const N: usize]`](#the-sequence-held-inline) | up to `N` values inside its owner, no heap |
 
 None of them is a type the compiler knows. Each is ordinary sysl over a `[]T` or a
 [`Buf[T]`](/library/buf/), in files a program could have written — which is the same thing worth
 saying about `Buf` itself, and it stays true as the containers get more interesting.
 
 **There is one more thing in this namespace and it is a module rather than a type**:
-[`sysl.container.ring`](/library/ring/), holding `Ring[T]` — the queue of a **fixed** capacity, laid
-over storage the caller supplies. It sits below this module rather than inside it because it declares
-`@no_alloc` and [a capability is a property of the whole
-module](/reference/modules/#capabilities-are-a-module-property), which this module cannot claim: five
-of its six types grow. **`Inline` is the one that does not**, and a program that has given the
-allocator up may import it from here all the same — the heap is asked of what a module *calls*, not of
-what it imports, and no member of `Inline` allocates.
+[`sysl.container.ring`](/library/ring/), holding the containers of a **fixed** capacity: `Ring[T]`, a
+queue laid over storage the caller supplies, `InlineRing[T, N]`, the same queue carrying its own, and
+[`Inline[T, const N: usize]`](#the-sequence-held-inline), up to `N` values inside its owner. It sits
+below this module rather than inside it because it declares `@no_alloc` and [a capability is a
+property of the whole module](/reference/modules/#capabilities-are-a-module-property), which this
+module cannot claim: all five of its types grow. `Inline` is described on this page, beside the
+sequences it is chosen against, and imported from `sysl.container.ring`.
 
 ## One flat table, and why that is the whole design
 
@@ -439,10 +438,11 @@ parent's path plus a step. All three share almost everything and would copy almo
 `Inline[T, const N: usize]` is up to `N` values **inside the value that holds it**: an `[N]T` and a
 length, of which the first `len()` slots hold a value and the rest hold nothing. There is no storage
 behind it to allocate, so a struct holding one is a single piece of memory — which is what a tree's
-node wants, and what a board with no heap can afford.
+node wants, and what a board with no heap can afford. **It lives in `sysl.container.ring`, a module
+that is `@no_alloc`**, so the compiler checks that no member of it allocates.
 
 ```sysl
-import sysl.container.{Inline, inline}
+import sysl.container.ring.{Inline, inline}
 
 struct Leaf[K, const B: usize]
     keys: Inline[K, B]
@@ -490,11 +490,11 @@ one](/reference/generics/#what-may-be-written-with-n), as `B + 1` is above.
   returning one copy all `N` of them, and `for x in b` walks a copy made when the walk began. `view()`
   and `view_mut()` do not copy: they are slices of the buffer they were taken from. A large capacity
   belongs in a box or a `static var`, not on a small stack.
-- **It allocates nothing and builds for a bare machine**: a `@no_alloc` module may import it, and a
-  struct holding one compiles for `thumb-freestanding-softfp` with no heap.
+- **It allocates nothing and builds for a bare machine**: its module is `@no_alloc`, a `@no_alloc`
+  module may import it, and a struct holding one compiles for `thumb-freestanding-softfp` with no heap.
 
 ```sysl
-import sysl.container.{Inline, inline}
+import sysl.container.ring.{Inline, inline}
 
 struct Res
     n: int
