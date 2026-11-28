@@ -27,6 +27,12 @@ import sysl.process.capture
 // the plain store: a field of a field, a copy in a local, handed on, the string's `.bytes`, a struct
 // of two slices, of a string alone and of a slice alone.
 //
+// **An element read out of a view is a copy** (`elements_of`): a callee that keeps the strings of a
+// `[]const string`, or answers one, lets out what the strings view and not the array the slice was
+// taken from -- an array nobody can move (a loop variable's, a by-value parameter's) is lent, a
+// named one stays while the bytes a string was laid over move, and an element holding an array in
+// place is still storage.
+//
 // Skipped: a `&Fn` or a function pointer handed the struct -- no body is in sight and nothing is
 // checked to borrow, so the whole argument leaves, which `tests_sve_string_view_escape.sysl` pins
 // (`ref_fn`); an `extern` -- a struct holding a `string` is not a type C has.
@@ -490,6 +496,118 @@ skf_single_field_structs()
         skf_f(&k)
         """), "")
 end skf_single_field_structs
+
+// A callee that keeps each string of a slice of them, and one that answers the first.
+private skf_elements() -> string = s"""
+    import sysl.raw.str_alias
+    import sysl.buf.{Buf, buf}
+
+    var all: Buf[string] = buf()
+
+    keep_all(flags: []const string)
+        for f in flags
+            all.push(f)
+
+    first(xs: []const string) -> Option[string] = if xs.len > 0 then Some(xs[0]) else None
+
+    """
+
+@test("skf a callee that keeps the strings of a slice keeps copies: an array nobody can move is lent")
+skf_kept_elements_leave_the_array()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_elements() + s"""
+        skf_f()
+            for within in [["a", "b"], ["c", "d"]]
+                keep_all(within)
+
+        skf_g(names: [2]string) = keep_all(names[..])
+
+        skf_f()
+        skf_g(["e", "f"])
+        """), "")
+end skf_kept_elements_leave_the_array
+
+@test("skf the bytes a kept element was laid over move, and the array of strings stays")
+skf_kept_element_moves_its_bytes()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_elements() + s"""
+        skf_f()
+            var skf_b: [4]u8 = [111, 107, 0, 0]
+            var skf_n: [1]string = [str_alias(skf_b[0..<2])]
+
+            keep_all(skf_n[0..<1])
+
+        skf_f()
+        """), "skf_b")
+end skf_kept_element_moves_its_bytes
+
+@test("skf a string answered out of a slice of an array is a copy: the array is not returned with it")
+skf_answered_element_leaves_the_array()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(skf_elements() + s"""
+        skf_f(names: [2]string) -> Option[string] = first(names[..])
+
+        skf_g() -> Option[string]
+            var skf_b: [4]u8 = [111, 107, 0, 0]
+            var skf_n: [1]string = [str_alias(skf_b[0..<2])]
+
+            first(skf_n[0..<1])
+        end skf_g
+
+        print(skf_f(["a", "b"]).unwrap(), skf_g().unwrap())
+        """), "skf_b")
+end skf_answered_element_leaves_the_array
+
+@test("skf an element that holds an array in place is storage: a kept slice of one moves the array")
+skf_kept_slice_of_element_moves()
+    if skf_no_library() then return
+
+    assert_eq(skf_moved(s"""
+        struct KeepNums
+            held: []const int
+
+        var k: KeepNums
+
+        keep_row(rows: []const [2]int) = k.held = rows[0][..]
+
+        skf_f()
+            var skf_r: [2][2]int = [[1, 2], [3, 4]]
+
+            keep_row(skf_r[0..<2])
+
+        skf_f()
+        """), "skf_r")
+end skf_kept_slice_of_element_moves
+
+@test("skf the strings kept out of a slice outlive the frame whose bytes they were laid over")
+skf_kept_elements_run()
+    if skf_no_library() || !clang_available() then return
+
+    val text = skf_elements() + s"""
+        deeper(n: int) -> int
+            var pad: [64]u8 = [33; 64]
+            if n == 0 then int(pad[0]) else deeper(n - 1) + int(pad[1]) - 33
+        end deeper
+
+        listed() -> string
+            var b: [4]u8 = [121, 101, 115, 0]
+            var n: [1]string = [str_alias(b[0..<3])]
+
+            keep_all(n[0..<1])
+            first(n[0..<1]).unwrap()
+        end listed
+
+        val got = listed()
+
+        print(deeper(8), got, all[0])
+        """
+
+    assert_eq(skf_ran(text, DefaultOptimization), "33 yes yes\n")
+    assert_eq(skf_ran(text, "3"), "33 yes yes\n")
+end skf_kept_elements_run
 
 @test("skf the kept strings outlive their frames, at the default level and optimized")
 skf_kept_runs()
