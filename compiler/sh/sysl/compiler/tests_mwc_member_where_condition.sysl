@@ -638,25 +638,99 @@ private const MwcErased: string = raw"""
 
     """
 
-@test("a type its condition keeps a member out of still erases, the member having no slot")
+@test("a type its condition keeps a member out of still erases, and the object is asked the condition")
 mwc_erased_types_still_form()
     if !azd_ready() then return
 
+    // The member has no slot: `Flags` has no `count_up` for one to point at. A provided member is
+    // the default read with `Self` the object, whose `Item` the object fixed.
     assert_eq(mwc_ran(MwcErased + raw"""
+        counted[I: It[Item: Ord]](it: I) -> int
+            var cur = it
+            cur.count_up()
+        end counted
+
         main()
             val o: &It[Item = Flag] = Flags(2)
             val p: &It[Item = int] = Count(0, 3)
             print(o.next().is_some())
             print(p.next().unwrap())
+            print(p.count_up())
             var c = Count(0, 3)
             print(c.count_up())
-        """), "true\n0\n3\n")
+            val q: &It[Item = int] = Count(0, 4)
+            print(counted(q))
+        """), "true\n0\n2\n3\n4\n")
 
     mwc_refused(MwcErased + raw"""
         main()
-            val p: &It[Item = int] = Count(0, 3)
-            print(p.count_up())
-        """, "'count_up' of 'It' is callable only where its 'where' condition holds, which a table " +
-             "shared by every type behind a &It[Item = int] cannot promise, so no slot points at it " +
-             "— reach it through a bound, where the type is known", "40:13")
+            val o: &It[Item = Flag] = Flags(2)
+            print(o.count_up())
+        """, "'count_up' is callable only where its condition 'Self::Item: Ord' holds, and " +
+             "'Self::Item' is Flag here, which does not implement 'Ord'", "40:13")
 end mwc_erased_types_still_form
+
+@test("a required member with a condition has no slot, and an object says so")
+mwc_required_member_on_an_object()
+    if !azd_ready() then return
+
+    mwc_refused(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+            least(*self) -> int where Self::Item: Ord
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+            least(*self) -> int = self.n
+
+        main()
+            val p: &It[Item = int] = Count(3)
+            print(p.next().unwrap())
+            print(p.least())
+        """, "'least' of 'It' is callable only where its 'where' condition holds, which a table " +
+             "shared by every type behind a &It[Item = int] cannot promise, so no slot points at it " +
+             "— reach it through a bound, where the type is known", "17:13")
+end mwc_required_member_on_an_object
+
+@test("a condition on Self is asked of the object, which implements what its trait reaches")
+mwc_self_condition_on_an_object()
+    if !azd_ready() then return
+
+    val text = raw"""
+        trait Named
+            name(self) -> string
+
+        trait It
+            next(*self) -> Option[int]
+
+            tagged(*self) -> int where Self: Named = self.next().unwrap_or(0)
+
+        struct Count
+            n: int
+
+        impl It for Count
+            next(*self) -> Option[int] = Some(self.n)
+
+        impl Named for Count
+            name(self) -> string = "count"
+
+        """
+
+    assert_eq(mwc_ran(text + raw"""
+        main()
+            var c = Count(5)
+            print(c.tagged())
+        """), "5\n")
+
+    mwc_refused(text + raw"""
+        main()
+            val o: &It = Count(5)
+            print(o.tagged())
+        """, "'tagged' is callable only where its condition 'Self: Named' holds, and &It does not " +
+             "implement 'Named'", "20:13")
+end mwc_self_condition_on_an_object
