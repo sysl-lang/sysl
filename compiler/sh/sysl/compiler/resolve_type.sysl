@@ -1363,6 +1363,14 @@ private resolve_named(a: &Analysis, scope: Scope, span: Span, name: string, args
             return Unknown
         end if
 
+        // **A count parameter is not a type**, in its declaration or in any instance: it is written
+        // after a `&` or handed on, and names nothing a field could hold.
+        if count_binding(stood_for).is_some()
+            a.fault(scope, span, s"'$name' is a count parameter: it is written after '&', as '&$name T', " +
+                    "or handed to another count parameter, and is not a type")
+            return Unknown
+        end if
+
         if stood_for.is_some() then return substituted(a, scope, span, stood_for.unwrap())
 
     if name == "never"
@@ -1951,7 +1959,18 @@ private declared_values(a: &Analysis, key: string) -> (Buf[string], Buf[TypeBind
             StructOf(sd) -> (sd.tparams, sd.tvalues)
             EnumOf(ed) -> (ed.tparams, ed.tvalues)
             TraitOf(td) -> (td.tparams, td.tvalues)
+            // An alias's arguments are read as written (`resolve_type_arg` folds a value among them)
+            // -- but a **count** is a word only its parameter's place gives a meaning, so an alias
+            // declaring one has its arguments read against its list, as a struct's are.
+            TypeOf(td) -> if declares_count(td.tp.values) then (td.tp.names, td.tp.values) else (buf(), buf())
             _ -> (buf(), buf())
+
+private declares_count(values: Buf[TypeBinding]) -> bool
+    for v in values
+        if is_count_param(v.typ) then return true
+
+    false
+end declares_count
 
 // The name a generic type was declared with, as a refusal of one of its arguments names it.
 generic_type_name(a: &Analysis, key: string) -> string =
@@ -1961,6 +1980,7 @@ generic_type_name(a: &Analysis, key: string) -> string =
             StructOf(sd) -> sd.name
             EnumOf(ed) -> ed.name
             TraitOf(td) -> td.name
+            TypeOf(td) -> td.name
             _ -> key
 
 // A type that takes no arguments, told so where any were written.

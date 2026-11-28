@@ -827,7 +827,8 @@ private read_generic_alias(a: &Analysis, scope: Scope, span: Span, d: TypeDecl)
     val structs = a.tables.struct_insts.len()
     val enums = a.tables.enum_insts.len()
     val constrained = a.tables.constrained_insts.len()
-    val subst = abstract_subst(a, scope, d.tp.names, d.tp.bounds, d.tp.values, d.tp.packs, buf())
+    val subst = counts_standing(a, scope, d.tp.names, d.tp.values,
+                                abstract_subst(a, scope, d.tp.names, d.tp.bounds, d.tp.values, d.tp.packs, buf()))
     val before = a.settled
 
     a.settled = subst
@@ -1122,6 +1123,26 @@ stand_ins(a: &Analysis, scope: Scope, tparams: Buf[string],
 
     out
 end stand_ins
+
+// A declaration's stand-ins with each **count** parameter standing as the count it was declared as,
+// which is what a right-hand side written `&K T` or `Node[T, K]` is read against.
+private counts_standing(a: &Analysis, scope: Scope, tparams: Buf[string], tvalues: Buf[TypeBinding],
+                        stood: Buf[Binding]) -> Buf[Binding]
+    val counts = stand_ins(a, scope, tparams, tvalues)
+    var out: Buf[Binding] = buf()
+
+    for item in stood
+        val count = bound_type(counts, item.name) match
+            Some(ConstArg(v, ty, stood_in, term)) ->
+                if is_count_kind(*ty) && holds_string(tparams, item.name) then Some(ConstArg(v, *ty, stood_in, term))
+                else None
+            _ -> None
+
+        out.push(if count.is_some() then Binding(item.name, count.unwrap()) else item)
+    end for
+
+    out
+end counts_standing
 
 // A value parameter's symbol is its place among the declaration's value parameters, `index`, so a
 // form does not depend on how the parameter is spelled.

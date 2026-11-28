@@ -1,0 +1,828 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// A count-kind parameter (`reference/generics.md § A parameter may stand for a kind of count`): one
+// declaration written `[count K]`, instantiated with ordinary (`plain`) or atomic (`sync`) counts,
+// its references written `&K T` and its receiver `&K self`.
+//
+// The axes, and the cells:
+// - **who declares one**: a struct, an enum, an alias, a function, an `impl`, a member, a nested
+//   function -- each built and run at both kinds, in debug and in release, on a counted heap.
+// - **beside what**: a type parameter and a `const` one in every order, a default, a default naming
+//   an earlier count parameter, a nested generic handed `K`, a member generic over its own.
+// - **what a body generic in `K` may do**: every row of the page's table, accepted with its output
+//   or refused with its diagnostic.
+// - **ownership**: destructors counted at both kinds (each object dropped once), the heap's net
+//   count zero in every accepted program.
+// - **the words**: `count`, `plain` and `sync` stay ordinary names everywhere else.
+//
+// Skipped: a `.syslib` boundary (an instance is made where it is named, as every generic's is, and
+// `gss_`/`blg_` hold that); a bare-metal build (nothing is emitted that `&T` and `&sync T` do not
+// already emit).
+
+private var ckp_library_cache: Buf[Program] = buf()
+private var ckp_library_read: bool = false
+
+private ckp_library() -> Buf[Program]
+    if ckp_library_read then return ckp_library_cache
+
+    ckp_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> ckp_library_cache = units
+
+    ckp_library_cache
+end ckp_library
+
+private ckp_ready() -> bool
+    if ckp_library().is_empty()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end ckp_ready
+
+// The program built in one mode on a counted heap and run: what it printed, with anything it said
+// on standard error -- a block never given back among it -- after it.
+private ckp_built(text: string, mode: string) -> string
+    val root = make_temp_dir("sysl-count-kind").unwrap()
+    val exe = s"$root/built"
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("build")
+    args.push(s"$root/main.sysl")
+    args.push("-o")
+    args.push(exe)
+    args.push(mode)
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+
+    force_alloc_counting(true)
+
+    val code = run_cli(args.view(), line -> sink.push(line))
+
+    force_alloc_counting(false)
+
+    if code != 0
+        remove_dir_all(root).unwrap_or(())
+        return s"refused: ${join(lines.view(), "\n")}"
+    end if
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(o) ->
+            if !o.status.ok() then s"failed: ${o.text}${o.err.unwrap_or("")}"
+            else s"${o.text}${o.err.unwrap_or("")}"
+end ckp_built
+
+// Both modes answer the same, and give back every block.
+private ckp_runs(text: string, want: string)
+    assert_eq(ckp_built(text, "--debug"), want)
+    assert_eq(ckp_built(text, "--release"), want)
+end ckp_runs
+
+// The report, or the LLVM text where there is nothing to report.
+private ckp_emit(text: string) -> string
+    val root = make_temp_dir("sysl-count-kind").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end ckp_emit
+
+private ckp_count(text: string, part: string) -> int
+    var rest = text
+    var n = 0
+
+    loop
+        rest.index_of(part) match
+            None -> break
+            Some(at) ->
+                n += 1
+                rest = rest[at + part.bytes.len..<rest.bytes.len]
+
+    n
+end ckp_count
+
+// One refusal, saying `part`, and nothing else reported.
+private ckp_refused(text: string, part: string)
+    val said = ckp_emit(text)
+
+    assert(said.index_of(part).is_some(), said)
+    assert_eq(ckp_count(said, "main.sysl:"), 1, said)
+end ckp_refused
+
+private const ckp_cell: string = "struct Cell\n    n: int\n"
+
+// -- the surface -----------------------------------------------------------------------------------
+
+@test("one node type and one function serve both kinds, the kind inferred or written")
+ckp_surface()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        struct Node[T, count K]
+            item: T
+            kids: [2]Option[&K Node[T, K]]
+
+        depth[T, count K](n: &K Node[T, K]) -> int = n.kids[0] match
+            Some(k) -> 1 + depth(k)
+            None    -> 1
+
+        val a: &Node[int, plain] = Node(1, [None, None])
+        val b: &sync Node[int, sync] = Node(1, [None, None])
+        val c: &sync Node[int, sync] = Node(2, [Some(b), None])
+        print(depth(a), depth(b), depth(c), depth[int, sync](c))
+        """, "1 1 2 2\n")
+
+@test("a count parameter sits beside type and value parameters in any order, with a default or one naming an earlier count")
+ckp_orders_and_defaults()
+    if !ckp_ready() then return
+
+    ckp_runs(ckp_cell + raw"""
+        struct PVec[T, count K = plain]
+            item: T
+            next: Option[&K PVec[T, K]]
+
+        struct Grid[const N: usize, count K, T]
+            cells: [N]T
+            link: Option[&K Grid[N, K, T]]
+
+        struct Pair[count K, T, const N: usize]
+            a: [N]T
+            other: Option[&K Pair[K, T, N]]
+
+        struct Two[count K, count J = K]
+            a: &K Cell
+            b: &J Cell
+
+        val v: &PVec[int] = PVec(1, None)
+        val w: &PVec[int, plain] = v
+        val s: &sync PVec[int, sync] = PVec(2, None)
+        val g: &sync Grid[2, sync, int] = Grid([1, 2], None)
+        val h: &Grid[3, plain, int] = Grid([1, 2, 3], None)
+        val q: &Pair[plain, int, 2] = Pair([4, 5], None)
+        val c: &Cell = Cell(6)
+        val d: &sync Cell = Cell(7)
+        val t: Two[plain] = Two(c, c)
+        val u: Two[sync, plain] = Two(d, c)
+        val x: Two[sync] = Two(d, d)
+        print(w.item, s.item, g.cells[1], h.cells[2], q.a[0], t.b.n, u.a.n, u.b.n, x.b.n)
+        """, "1 2 2 3 4 6 7 6 7\n")
+
+@test("a nested generic is handed K, an impl and its members read it, and a member declares its own")
+ckp_nested_and_members()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Leaf[T, count K]
+            item: T
+            next: Option[&K Leaf[T, K]]
+
+        struct Tree[T, count K]
+            root: &K Leaf[T, K]
+            size: int
+
+        impl[T, count K] Tree[T, K]
+            first(self) -> T = self.root.item
+            count(&K self) -> int = self.size
+            with_front(self, x: T) -> Tree[T, K] = Tree(Leaf(x, Some(self.root)), self.size + 1)
+            walk[count J](self, other: &J Leaf[T, J]) -> T = other.item
+
+        len[T, count K](l: &K Leaf[T, K]) -> int
+            var n = 1
+            var at = l
+            loop
+                at.next match
+                    Some(x) -> at = x
+                    None -> break
+                n += 1
+            n
+
+        val t: Tree[int, plain] = Tree(Leaf(1, None), 1)
+        val u = t.with_front(2).with_front(3)
+        val ts: Tree[int, sync] = Tree(Leaf(7, None), 1)
+        val us = ts.with_front(8)
+        val sl: &sync Leaf[int, sync] = Leaf(40, None)
+        val all: Buf[Tree[int, sync]] = buf()
+        all.push(ts)
+        all.push(us)
+        val boxed: &Tree[int, plain] = u
+        val sboxed: &sync Tree[int, sync] = us
+        print(u.first(), len(u.root), us.first(), len(us.root), u.walk(sl), us.walk(t.root),
+              all[1].first(), boxed.count(), sboxed.count())
+        """, "3 3 8 2 40 1 8 3 2\n")
+
+@test("a member generic over its own count reads it off its receiver")
+ckp_member_own_count_on_receiver()
+    if !ckp_ready() then return
+
+    ckp_runs(ckp_cell + raw"""
+        impl Cell
+            twice[count K](&K self) -> int = self.n * 2
+            same[count K](&K self, o: &K Cell) -> bool = self.n == o.n
+
+        relay[count K](c: &K Cell) -> int = c.twice()
+
+        val c: &Cell = Cell(4)
+        val d: &sync Cell = Cell(5)
+        print(c.twice(), d.twice(), c.same(c), d.same(d), relay(c), relay(d), d.twice[sync]())
+        """, "8 10 true true 8 10 10\n")
+
+@test("an enum, an alias, a callable, a trait object, an atomic field and a nested function at both kinds")
+ckp_every_declarer()
+    if !ckp_ready() then return
+
+    ckp_runs(ckp_cell + raw"""
+        import sysl.sync.Atomic
+
+        trait Named
+            name(self) -> int
+
+        impl Named for Cell
+            name(self) -> int = self.n
+
+        struct Counter
+            hits: Atomic[int]
+
+        enum List[T, count K]
+            Nil
+            Cons(head: T, tail: &K List[T, K])
+
+        type Chain[count K] = List[int, K]
+
+        sum[count K](l: &K Chain[K]) -> int = *l match
+            Nil -> 0
+            Cons(h, t) -> h + sum(t)
+
+        call[count K](f: &K Fn(int) -> int, x: int) -> int = f(x)
+        twice[count K](f: &K Fn(int) -> int, x: int) -> int = call(f, call(f, x))
+        ask[count K](o: &K Named) -> int = o.name()
+        up[count K](c: &K Cell) -> int
+            val o: &K Named = c
+            ask(o)
+        hit[count K](c: &K Counter) -> int
+            c.hits.add(1)
+            c.hits.load()
+        outer[count K](c: &K Cell) -> int
+            inner[count J](d: &J Cell) -> int = d.n * 2
+            inner(c)
+
+        val p: &List[int, plain] = Cons(1, Cons(2, Nil))
+        val s: &sync List[int, sync] = Cons(3, Cons(4, Nil))
+        val f: &Fn(int) -> int = x -> x + 1
+        val g: &sync Fn(int) -> int = x -> x * 2
+        val c: &Cell = Cell(5)
+        val d: &sync Cell = Cell(6)
+        val k: &Counter = Counter(Atomic(0))
+        val ks: &sync Counter = Counter(Atomic(10))
+        print(sum(p), sum(s), twice(f, 1), twice(g, 1), ask(c), ask(d), up(c), up(d), hit(k), hit(ks),
+              outer(c), outer(d))
+        """, "3 7 3 4 5 6 5 6 1 11 10 12\n")
+
+@test("an alias declares a count beside a value parameter, with a default, and a value-only alias reads as before")
+ckp_alias()
+    if !ckp_ready() then return
+
+    ckp_runs(ckp_cell + raw"""
+        type Row[const N: usize, count K] = [N]&K Cell
+        type Held[count K = sync] = &K Cell
+        type Line[const N: usize] = [N]int
+
+        val c: &Cell = Cell(1)
+        val d: &sync Cell = Cell(2)
+        val r: Row[2, plain] = [c, c]
+        val h: Held = d
+        val g: Held[plain] = c
+        val l: Line[3] = [7, 8, 9]
+        print(r[1].n, h.n, g.n, l[2])
+        """, "1 2 1 9\n")
+
+@test("a trait is implemented once for both kinds, a kind sits before an array, and a Buf holds the references")
+ckp_trait_impl_array_and_buf()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        import sysl.buf.{Buf, buf}
+
+        trait Show
+            show(self) -> string
+
+        struct Node[T, count K]
+            item: T
+            next: Option[&K Node[T, K]]
+
+        impl[T: Display, count K] Show for Node[T, K]
+            show(self) -> string = s"<${self.item}>"
+
+        struct Arr[count K]
+            a: &K [4]int
+            b: Option[&K Arr[K]]
+
+        gather[T, count K](n: &K Node[T, K]) -> Buf[&K Node[T, K]]
+            val out: Buf[&K Node[T, K]] = buf()
+            var at = Some(n)
+            loop
+                at match
+                    Some(x) ->
+                        out.push(x)
+                        at = x.next
+                    None -> break
+            out
+
+        shown[count K](s: &K Show) -> string = s.show()
+
+        val n: &Node[int, plain] = Node(1, Some(Node(2, None)))
+        val m: &sync Node[int, sync] = Node(3, Some(Node(4, Some(Node(5, None)))))
+        val a: Arr[sync] = Arr([1, 2, 3, 4], None)
+        print(gather(n).len(), gather(m).len(), gather(m)[2].item, n.show(), m.show(), shown(n), shown(m), a.a[3])
+        """, "2 3 5 <1> <3> <1> <3> 4\n")
+
+@test("a frozen buffer is held by the instance's kind")
+ckp_frozen()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        import sysl.buf.{Buf, buf, Frozen}
+
+        struct Run[T, count K]
+            items: &K Frozen[T]
+            next: Option[&K Run[T, K]]
+
+        first[T, count K](r: &K Run[T, K]) -> T = r.items[0]
+
+        val b: Buf[int] = buf()
+        b.push(4)
+        val c: Buf[int] = buf()
+        c.push(9)
+        val p: &Run[int, plain] = Run(b.freeze(), None)
+        val s: &sync Run[int, sync] = Run(c.freeze(), None)
+        print(first(p), first(s))
+        """, "4 9\n")
+
+// -- ownership -------------------------------------------------------------------------------------
+
+@test("one destructor serves both kinds: every object is dropped once, and nothing is left on the heap")
+ckp_drops_counted()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        static var drops: int = 0
+
+        struct Res[T, count K]
+            item: T
+            next: Option[&K Res[T, K]]
+
+        impl[T, count K] Drop for Res[T, K]
+            drop(*self)
+                drops += 1
+
+        chain[count K](n: int, tail: Option[&K Res[int, K]]) -> &K Res[int, K]
+            var at: &K Res[int, K] = Res(0, tail)
+            for i in 1..<n
+                at = Res(i, Some(at))
+            at
+
+        run_plain()
+            val a: &Res[int, plain] = chain(5, None)
+            val b = a
+            print(b.item)
+
+        run_sync()
+            val a: &sync Res[int, sync] = chain(7, None)
+            val b = a
+            val shared = chain(2, Some(b))
+            print(b.item, shared.item)
+
+        run_plain()
+        print(drops)
+        run_sync()
+        print(drops)
+        """, "4\n5\n6 1\n14\n")
+
+// -- what a body generic in K may do ----------------------------------------------------------------
+
+@test("a write through '&K T' is refused as through '&sync', and so is a '*self' member")
+ckp_write_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(ckp_cell + raw"""
+        bump[count K](c: &K Cell)
+            c.n += 1
+        val a: &Cell = Cell(1)
+        bump(a)
+        """, "this '+=' writes a field reached through a '&K Cell', which is a '&sync Cell' where 'K' is 'sync' and so read-only")
+
+    ckp_refused(ckp_cell + raw"""
+        impl Cell
+            set(*self, n: int)
+                self.n = n
+        poke[count K](c: &K Cell)
+            c.set(3)
+        val a: &Cell = Cell(1)
+        poke(a)
+        """, "'set' takes '*self', so it writes a field reached through a '&K Cell', which is a '&sync Cell' where 'K' is 'sync'")
+
+@test("the write refusal is lifted by '@unchecked(Share)' and by '@guards', in both kinds")
+ckp_write_lifted()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        import sysl.sync.SpinLock
+
+        @unchecked(Share)
+        struct Slot[count K]
+            private n: int
+            private next: Option[&K Slot[K]]
+
+            set(*self, n: int)
+                self.n = n
+            get(self) -> int = self.n
+
+        @guards(n)
+        struct Gate
+            lock: SpinLock
+            private n: int
+
+            bump(*self)
+                self.n += 1
+            get(self) -> int = self.n
+
+        put[count K](s: &K Slot[K], n: int)
+            s.set(n)
+        open[count K](g: &K Gate) -> int
+            g.bump()
+            g.get()
+
+        val p: &Slot[plain] = Slot(1, None)
+        val s: &sync Slot[sync] = Slot(2, None)
+        put(p, 10)
+        put(s, 20)
+        val g: &Gate = Gate(SpinLock(0), 0)
+        val gs: &sync Gate = Gate(SpinLock(0), 5)
+        print(p.get(), s.get(), open(g), open(gs))
+        """, "10 20 1 6\n")
+
+@test("a '&self' member and a '&sync self' member are each one kind's, so neither is called on a '&K T'")
+ckp_fixed_kind_member_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(ckp_cell + raw"""
+        impl Cell
+            get(&self) -> int = self.n
+        peek[count K](c: &K Cell) -> int = c.get()
+        """, "'get' takes '&self', and this receiver is a '&K Cell', whose count is ordinary in one instance and atomic in another — a body generic in 'K' may do only what both kinds allow. Declare 'get' with '&K self'")
+
+    ckp_refused(ckp_cell + raw"""
+        impl Cell
+            theirs(&sync self) -> int = self.n
+        peek[count K](c: &K Cell) -> int = c.theirs()
+        """, "'theirs' takes '&sync self', and this receiver is a '&K Cell'")
+
+@test("a '&K self' member takes its instance's kind and no other")
+ckp_kind_member_at_each_instance()
+    if !ckp_ready() then return
+
+    val said = ckp_emit(raw"""
+        struct Cell[count K]
+            v: int
+            n: Option[&K Cell[K]]
+        impl[count K] Cell[K]
+            me(&K self) -> int = self.v
+            mine(&self) -> int = self.v
+        val p: &Cell[plain] = Cell(1, None)
+        val s: &sync Cell[sync] = Cell(2, None)
+        print(p.me(), s.me(), p.mine())
+        print(s.mine())
+        """)
+
+    assert(said.index_of("'mine' takes '&self', and this receiver is a '&sync Cell[sync]'").is_some(), said)
+    assert_eq(ckp_count(said, "main.sysl:"), 1, said)
+
+@test("a '&K T' is neither '&T' nor '&sync T' nor another parameter's '&J T'")
+ckp_distinct_types()
+    if !ckp_ready() then return
+
+    val fixed = ckp_emit(ckp_cell + raw"""
+        want(c: &sync Cell) -> int = c.n
+        pass[count K](c: &K Cell) -> int = want(c)
+        """)
+
+    assert(fixed.index_of("'c' of 'want' is &sync Cell, but &K Cell was given — 'K' is a count parameter, ordinary in one instance and atomic in another, so '&K Cell' is neither '&Cell' nor '&sync Cell'").is_some(), fixed)
+    assert_eq(ckp_count(fixed, "main.sysl:"), 1, fixed)
+
+    ckp_refused(ckp_cell + raw"""
+        two[count K, count J](a: &K Cell, b: &J Cell) -> int
+            val x: &J Cell = a
+            x.n
+        """, "declared &J Cell but the value is &K Cell — 'K' and 'J' are different count parameters")
+
+@test("a '&K T' does not cross: a '@crossing' parameter, a shared closure and 'Send' each name the kind to write")
+ckp_crossing_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(ckp_cell + raw"""
+        @crossing(c)
+        relay[count J](c: &J Cell) -> int = c.n
+        go[count K](c: &K Cell) -> int = relay(c)
+        """, "'c' of 'relay' reaches another concurrency domain, so every count inside it has to be atomic — but it is a '&K Cell', whose count is ordinary where 'K' is 'plain'. Name the kind: '&sync Cell'")
+
+    ckp_refused(ckp_cell + raw"""
+        run(f: &sync Fn() -> int) -> int = f()
+        go[count K](c: &K Cell) -> int = run(() -> c.n)
+        """, "the 'c' it captures reaches a '&K Cell', whose count is ordinary where 'K' is 'plain'. Name the kind: '&sync Cell'")
+
+    ckp_refused(ckp_cell + raw"""
+        post[T: Send](x: T) -> int = 1
+        send[count K](c: &K Cell) -> int = post(c)
+        """, "but it is a '&K Cell', whose count is ordinary where 'K' is 'plain'. Name the kind: '&sync Cell'")
+
+@test("the crossing rule is asked of each instance: 'sync' crosses, 'plain' is refused where it is written")
+ckp_crossing_at_the_instance()
+    if !ckp_ready() then return
+
+    ckp_runs(ckp_cell + raw"""
+        struct Node[count K]
+            c: &K Cell
+            next: Option[&K Node[K]]
+
+        @crossing(c)
+        relay[count J](c: &J Cell) -> int = c.n
+        publish(v: &sync Node[sync]) -> int = v.c.n
+        run(f: &sync Fn() -> int) -> int = f()
+
+        val c: &sync Cell = Cell(4)
+        val n: &sync Node[sync] = Node(c, None)
+        print(relay(c), publish(n), run(() -> n.c.n))
+        """, "4 4 4\n")
+
+    ckp_refused(ckp_cell + raw"""
+        @crossing(c)
+        relay[count J](c: &J Cell) -> int = c.n
+        val a: &Cell = Cell(1)
+        print(relay(a))
+        """, "'c' of 'relay' reaches another concurrency domain, so every count inside it has to be atomic — but it is a '&Cell', whose count is not")
+
+@test("an instance at 'sync' holding an ordinary count is refused where it is written, and the 'plain' one is fine")
+ckp_share_walk_at_the_instance()
+    if !ckp_ready() then return
+
+    val said = ckp_emit(ckp_cell + raw"""
+        struct Node[T, count K]
+            item: T
+            next: Option[&K Node[T, K]]
+        val c: &Cell = Cell(1)
+        val ok: &Node[&Cell, plain] = Node(c, None)
+        val bad: &sync Node[&Cell, sync] = Node(c, None)
+        """)
+
+    assert(said.index_of("'&sync Node[&Cell, sync]' may be reached from two domains at once, so every count inside it has to be atomic — but its 'item' reaches a '&Cell', whose count is not").is_some(), said)
+    assert(said.index_of("Node[&Cell, plain]").is_none(), said)
+
+@test("a weak reference follows no count parameter, written or made")
+ckp_weak_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(raw"""
+        struct Cell[count K]
+            v: int
+            up: weak K Cell[K]
+        """, "a weak reference has no atomic kind, so it cannot follow a count parameter — 'weak K T' would have to be 'weak sync T' in one instance")
+
+    ckp_refused(ckp_cell + raw"""
+        weaken[count K](c: &K Cell) -> int
+            val w: weak Cell = c
+            1
+        """, "a '&K Cell' has no weak form — 'K' is 'sync' in one instance, and an atomic reference cannot be weakened")
+
+@test("a closure is not erased into a '&K Fn', which may still be held, called and handed on")
+ckp_closure_erasure_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(raw"""
+        make[count K](n: int) -> int
+            val f: &K Fn(int) -> int = x -> x + n
+            f(2)
+        """, "a closure is not erased into a '&K Fn(int) -> int' yet — whether its captures may be shared depends on 'K', which is 'plain' in one instance and 'sync' in another. Name the kind where the closure is made: a '&Fn(int) -> int' or a '&sync Fn(int) -> int'")
+
+@test("an 'if const' does not read a count parameter")
+ckp_no_kind_arms()
+    if !ckp_ready() then return
+
+    ckp_refused(raw"""
+        which[count K]() -> int
+            if const K == sync
+                return 1
+            0
+        """, "'K' is a count parameter, and an 'if const' does not read one yet — a body generic in a count is one body for both kinds")
+
+// -- the declaration ---------------------------------------------------------------------------------
+
+@test("a trait declares no count parameter, and a count parameter takes no bound")
+ckp_trait_and_bound_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(raw"""
+        trait Walk[count K]
+            step(self) -> int
+        """, "a trait takes no count parameter yet — 'count K' belongs on a struct, an enum, a function or an 'impl'")
+
+    ckp_refused(raw"""
+        struct Cell[count K: Eq]
+            v: int
+        """, "a count parameter takes no bound — it stands for 'plain' or 'sync', and nothing else can be asked of it")
+
+@test("a trait's member generic over a count is a generic member: called through the type, not through an object")
+ckp_trait_member_count()
+    if !ckp_ready() then return
+
+    val src = ckp_cell + raw"""
+        trait Reader
+            read[count K](self, c: &K Cell) -> int
+        struct R
+            k: int
+        impl Reader for R
+            read[count K](self, c: &K Cell) -> int = c.n + self.k
+        val c: &sync Cell = Cell(1)
+        val d: &Cell = Cell(5)
+        val r = R(2)
+        print(r.read(c), r.read(d))
+        """
+
+    ckp_runs(src, "3 7\n")
+
+    ckp_refused(src + raw"""
+        val o: &Reader = R(3)
+        print(o.read(c))
+        """, "'read' of 'Reader' declares type parameters of its own")
+
+@test("a function's count parameter takes no default, as its other parameters take none")
+ckp_function_default_refused()
+    if !ckp_ready() then return
+
+    ckp_refused(ckp_cell + raw"""
+        get[count K = plain](c: &K Cell) -> int = c.n
+        """, "'K' is a value parameter of the function 'get', whose type parameters are solved from what it is given")
+
+@test("the parameter's name is no type and no value, and '&K' wants a count parameter")
+ckp_name_misused()
+    if !ckp_ready() then return
+
+    ckp_refused(raw"""
+        struct Cell[count K]
+            v: K
+        """, "'K' is a count parameter: it is written after '&', as '&K T', or handed to another count parameter, and is not a type")
+
+    ckp_refused(ckp_cell + raw"""
+        show[count K](c: &K Cell) -> int
+            val k = K
+            1
+        """, "'K' is a count parameter: it is written after '&', as '&K T', or handed to another count parameter, and it is no value a body reads")
+
+    ckp_refused(ckp_cell + raw"""
+        peek(c: &K Cell) -> int = c.n
+        """, "'K' is not a count parameter, and '&K' is how a reference is written whose count a count parameter chooses — declare it in the list, as '[count K]', or write '&' or '&sync'")
+
+// -- the argument ------------------------------------------------------------------------------------
+
+@test("a count argument is 'plain' or 'sync': a type, a number and the wrong kind are each refused")
+ckp_argument_refused()
+    if !ckp_ready() then return
+
+    val typed = ckp_emit(raw"""
+        struct Cell[count K]
+            v: int
+            n: Option[&K Cell[K]]
+        val a: &Cell[int] = Cell(1, None)
+        """)
+
+    assert(typed.index_of("'K' of 'Cell' takes a count — 'plain', the ordinary count of a '&T', or 'sync', the atomic count of a '&sync T' — but 'int' was given").is_some(), typed)
+
+    ckp_refused(ckp_cell + raw"""
+        struct Node[count K]
+            c: &K Cell
+        val c: &Cell = Cell(1)
+        val d: Node[1] = Node(c)
+        """, "'K' of 'Node' takes a count")
+
+    ckp_refused(ckp_cell + raw"""
+        get[count K](c: &K Cell) -> int = c.n
+        val c: &Cell = Cell(1)
+        print(get[int](c))
+        """, "'K' of 'get' takes a count — 'plain', the ordinary count of a '&T', or 'sync', the atomic count of a '&sync T' — but 'int' was given")
+
+    ckp_refused(ckp_cell + raw"""
+        get[count K](c: &K Cell) -> int = c.n
+        val c: &Cell = Cell(1)
+        print(get[sync](c))
+        """, "'&Cell' and '&sync Cell' are distinct types, and neither converts to the other")
+
+    ckp_refused(ckp_cell + raw"""
+        struct Node[count K]
+            c: &K Cell
+        val c: &Cell = Cell(1)
+        val a: Node[sync] = Node(c)
+        """, "'&Cell' and '&sync Cell' are distinct types, and neither converts to the other")
+
+@test("two instances are two types, two arguments that disagree are refused, and a kind nothing settles is asked for")
+ckp_instances_and_inference()
+    if !ckp_ready() then return
+
+    ckp_refused(raw"""
+        struct Node[T, count K]
+            item: T
+            next: Option[&K Node[T, K]]
+        val n: &Node[int, plain] = Node(1, None)
+        val m: &sync Node[int, sync] = n
+        """, "cannot initialize 'm': declared &sync Node[int, sync] but the value is &Node[int, plain]")
+
+    ckp_refused(ckp_cell + raw"""
+        both[count K](a: &K Cell, b: &K Cell) -> int = a.n + b.n
+        val p: &Cell = Cell(1)
+        val s: &sync Cell = Cell(2)
+        print(both(p, s))
+        """, "'&Cell' and '&sync Cell' are distinct types, and neither converts to the other")
+
+    ckp_refused(raw"""
+        struct Tag[count K]
+            v: int
+        val a = Tag(1)
+        """, "cannot infer the type argument 'K' of 'Tag' here — annotate the expected type")
+
+// -- the words ---------------------------------------------------------------------------------------
+
+@test("'count', 'plain' and 'sync' stay ordinary names: a type, a value, a type parameter")
+ckp_soft_words()
+    if !ckp_ready() then return
+
+    ckp_runs(raw"""
+        struct sync
+            n: int
+        struct Box[T]
+            v: T
+        struct Tag[count K]
+            n: int
+
+        val plain = 3
+        val count = 4
+        val b: Box[sync] = Box(sync(1))
+        val r: &sync sync = sync(2)
+        val t: Tag[sync] = Tag(5)
+        val u: Tag[plain] = Tag(6)
+
+        total[count](xs: [2]count) -> count = xs[0]
+
+        print(plain, count, b.v.n, r.n, t.n, u.n, total([7, 8]))
+        """, "3 4 1 2 5 6 7\n")
+
+@test("a count parameter is printed as it is written")
+ckp_printed()
+    if !ckp_ready() then return
+
+    val said = ckp_emit(raw"""
+        struct Node[T, count K]
+            item: T
+            next: Option[&K Node[T, K]]
+        impl[T, count K] Node[T, K]
+            get(&self) -> T = self.item
+        show[T, count K](n: &K Node[T, K]) -> T = n.get()
+        val s: &sync Node[int, sync] = Node(1, None)
+        val y: int = s
+        """)
+
+    assert(said.index_of("this receiver is a '&K Node[T, K]'").is_some(), said)
+    assert(said.index_of("declared int but the value is &sync Node[int, sync]").is_some(), said)

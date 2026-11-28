@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.from_int
 
 // A type parameter's default, checked where it is **written** (`reference/generics.md § A parameter
 // may carry a default`).
@@ -215,8 +216,16 @@ private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key:
         val tp = tparams[i]
         val written = binding_named(tdefaults, tp)
 
+        // **A count parameter stands in as the count it is**, so a later default handing it on --
+        // `[count K, count J = K]` -- reads it as one.
         if written.is_none()
-            known.push(Binding(tp, Abstract(tp, buf())))
+            val counted = binding_named(tvalues, tp)
+
+            if counted.is_some() && is_count_param(counted.unwrap())
+                known.push(Binding(tp, ConstArg(from_int(0), count_kind_type(a), true,
+                                                term_param(values_before(tparams, tvalues, i), tp))))
+            else known.push(Binding(tp, Abstract(tp, buf())))
+
             continue
         end if
 
@@ -252,6 +261,17 @@ private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key:
 
         known.push(Binding(tp, if v.is_some() then v.unwrap() else Abstract(tp, buf())))
 end read_declared
+
+// How many value parameters a list declares before its parameter `at`, which is that parameter's
+// symbol as `stand_ins` numbers them.
+private values_before(tparams: Buf[string], tvalues: Buf[TypeBinding], at: usize) -> int
+    var n = 0
+
+    for i in 0..<at
+        if binding_named(tvalues, tparams[i]).is_some() then n += 1
+
+    n
+end values_before
 
 private one_name(name: string) -> Buf[string]
     var out: Buf[string] = buf()
