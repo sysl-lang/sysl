@@ -1,0 +1,166 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// A member's own condition: `max(self) -> Option[Self::Item] where Self::Item: Ord`.
+//
+// The clause bounds no parameter. It says what the type the member belongs to -- or one associated
+// type of it -- must implement for the member to be CALLABLE there. The member is declared for every
+// type either way: a trait's implementations all inherit it, and the question is asked of the
+// receiver at each call, exactly as an `impl` block's condition is asked of the arguments its
+// receiver was made with. Inside the body the condition holds, since nothing reaches the body
+// except a call that met it.
+//
+// The parser files the clause among the member's bounds under the subject's own spelling, `Self` or
+// `Self::Item` (`is_member_condition`), which no parameter can be named.
+
+// Whether a declaration's bounds hold a condition. `Self` is a parameter of the function a trait's
+// default is read as (`trait_default_decl`), and there it is the parameter that is bounded.
+has_member_condition(tparams: Buf[string], bounds: Buf[NamedBounds]) -> bool
+    for nb in bounds
+        if is_condition_of(tparams, nb.name) then return true
+
+    false
+end has_member_condition
+
+private is_condition_of(tparams: Buf[string], name: string) -> bool =
+    is_member_condition(name) && !holds_string(tparams, name)
+
+// The type a condition is about, with the member's type standing at `self_ty`: the type itself, or
+// what it answers for the associated type the condition named. Nothing where it has no such
+// associated type, which is the declaration's mistake and is told there.
+condition_subject(a: &Analysis, self_ty: Type, name: string) -> Option[Type] =
+    condition_member(name) match
+        None -> Some(self_ty)
+        Some(member) -> assoc_type_opt(a, self_ty, member)
+
+// The first of a member's conditions its type does not meet: the subject as it was written, the
+// type that stands there, and the bound that type fails.
+//
+// The bounds are read in the terms of the file that wrote the member (`scope`), under whatever the
+// receiver settled (`terms`). A `Self` the bound writes is the member's type; the arguments a bound
+// leaves to its trait's defaults are filled from the subject, as a bound's are from whatever it is
+// written on.
+//
+// **A condition may name the member's own type parameters** (`where Self::Item: Add[R]`), which a
+// call settles only once its arguments are read. `open` are the ones not settled yet: a bound that
+// mentions one is passed over, and asked again by whoever has them (`late_condition_unmet`).
+member_condition_unmet(a: &Analysis, scope: Scope, tparams: Buf[string], bounds: Buf[NamedBounds],
+                       terms: Buf[Binding], self_ty: Type,
+                       open: Buf[string] = buf()) -> Option[(string, Type, Bound)]
+    var under = self_binding(self_ty)
+
+    for name in open
+        under.push(Binding(name, Unknown))
+
+    under = joined_bindings(under, terms)
+
+    for nb in bounds
+        if !is_condition_of(tparams, nb.name) then continue
+
+        val subject = condition_subject(a, self_ty, nb.name)
+
+        if subject.is_none() || subject.unwrap() == Unknown then continue
+
+        for want in nb.bounds
+            if !open.is_empty() && any_ref_mentions(want.args, open) then continue
+
+            val tr = bound_on(a, scope, want, under, subject.unwrap())
+
+            if !satisfies(a, tr, subject.unwrap()) then return Some((nb.name, subject.unwrap(), tr))
+    end for
+
+    None
+end member_condition_unmet
+
+// The same question once a call has settled the member's own parameters at `own`, so that a
+// condition naming one is no longer passed over. `seed` is what the receiver settled.
+late_condition_unmet(a: &Analysis, scope: Scope, m: MethodDecl, seed: Buf[Binding], own: Buf[Type],
+                     self_ty: Type) -> Option[(string, Type, Bound)]
+    if !has_member_condition(m.tparams, m.bounds) then return None
+
+    var settled: Buf[Binding] = buf()
+
+    for i in 0..<m.tparams.len()
+        if i < own.len() then settled.push(Binding(m.tparams[i], own[i]))
+
+    member_condition_unmet(a, scope, m.tparams, m.bounds, joined_bindings(settled, seed),
+                           bound_type(seed, "Self").unwrap_or(self_ty))
+end late_condition_unmet
+
+// Whether every condition's subject is a type at all, asked quietly.
+condition_subjects_known(a: &Analysis, tparams: Buf[string], bounds: Buf[NamedBounds],
+                         self_ty: Type) -> bool
+    for nb in bounds
+        if is_condition_of(tparams, nb.name) && condition_subject(a, self_ty, nb.name).is_none() then
+            return false
+
+    true
+end condition_subjects_known
+
+// The refusal of a call the member's condition keeps out. A parameter does not fail a bound the way
+// a type does -- nothing says it implements the trait, and a bound on it would.
+condition_refusal(member: string, unmet: (string, Type, Bound)) -> string
+    val (subject, got, tr) = unmet
+    val head = s"'$member' is callable only where its condition '$subject: ${tr.show()}' holds, and "
+    val open = got match
+        Abstract(_, _) -> true
+        _ -> false
+
+    if subject == "Self" then
+        return if open then s"${head}nothing here bounds ${type_show(got)} by '${tr.show()}'"
+               else s"$head${type_show(got)} does not implement '${tr.show()}'"
+
+    val about = s"$head'$subject' is ${type_show(got)} here, which "
+
+    if open then s"${about}nothing here bounds by '${tr.show()}'"
+    else s"${about}does not implement '${tr.show()}'"
+end condition_refusal
+
+// A condition naming an associated type the member's type does not have, told at the declaration.
+// Whether what it names after the `:` is a trait is `check_bound_names`'s to say, as of any bound.
+check_condition_subjects(a: &Analysis, scope: Scope, what: string, tparams: Buf[string],
+                         bounds: Buf[NamedBounds], self_ty: Type, kept: bool = false) -> bool
+    var known = true
+
+    for nb in bounds
+        if !is_condition_of(tparams, nb.name) || nb.bounds.is_empty() then continue
+
+        if condition_subject(a, self_ty, nb.name).is_none()
+            val said = s"the condition on '$what' is about '${nb.name}', and " +
+                       s"${type_show(self_ty)} has no associated type " +
+                       s"'${condition_member(nb.name).unwrap_or("")}'"
+
+            // A complaint made while a generic body is read is rewound with the reading unless it
+            // is one the reading keeps.
+            if kept
+                a.bound_fault(scope, nb.bounds[0].span, said)
+            else
+                a.fault(scope, nb.bounds[0].span, said)
+
+            known = false
+        end if
+
+    known
+end check_condition_subjects
+
+// A member's conditions without what it asks of its own parameters.
+conditions_alone(tparams: Buf[string], bounds: Buf[NamedBounds]) -> Buf[NamedBounds]
+    var out: Buf[NamedBounds] = buf()
+
+    for nb in bounds
+        if is_condition_of(tparams, nb.name) then out.push(nb)
+
+    out
+end conditions_alone
+
+// A member's bounds without its conditions: what it asks of its own parameters.
+without_conditions(tparams: Buf[string], bounds: Buf[NamedBounds]) -> Buf[NamedBounds]
+    var out: Buf[NamedBounds] = buf()
+
+    for nb in bounds
+        if !is_condition_of(tparams, nb.name) then out.push(nb)
+
+    out
+end without_conditions

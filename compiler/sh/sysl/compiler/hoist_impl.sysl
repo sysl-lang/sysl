@@ -542,6 +542,7 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
         if trait_method(tr, item.name).is_none() then continue
 
         refuse_impl_defaults(a, scope, block.trait_name, item)
+        refuse_added_condition(a, scope, block.trait_name, tr, item)
         supplied.push(with_trait_marks(tr, with_trait_defaults(tr, item)))
 
     for item in inherited
@@ -1920,6 +1921,34 @@ private refuse_impl_defaults(a: &Analysis, scope: Scope, trait_name: string, m: 
                     "is, so there is no implementation to read one off. Declare it on trait " +
                     s"'${qualified_name(trait_name)}', where every implementation shares it")
 end refuse_impl_defaults
+
+// **An `impl`'s member may not ask more of its type than the trait's member does.** A bound on the
+// trait licenses every member under the trait's conditions, so a `where Self: Back` the block added
+// would keep the member out of a type a generic body was already promised it on. The block may
+// repeat the trait's condition or leave it off; anything else is refused where it is written.
+private refuse_added_condition(a: &Analysis, scope: Scope, trait_name: string, tr: TraitDecl,
+                               im: MethodDecl)
+    val tm = trait_method(tr, im.name)
+
+    if tm.is_none() then return
+
+    for nb in im.bounds
+        if !is_member_condition(nb.name) then continue
+
+        for b in nb.bounds
+            var declared = false
+
+            for theirs in tm.unwrap().bounds
+                if theirs.name == nb.name
+                    for tb in theirs.bounds
+                        if bound_text(tb) == bound_text(b) then declared = true
+
+            if !declared then
+                a.fault(scope, b.span, s"'${im.name}' is callable on every type implementing " +
+                        s"'${qualified_name(trait_name)}' that meets the trait's own condition, so " +
+                        s"this 'impl' cannot add '${nb.name}: ${bound_text(b)}' — a condition on " +
+                        "a trait's member is written on the trait")
+end refuse_added_condition
 
 // One of an `impl` block's methods, carrying whatever defaults the trait declared for it.
 //

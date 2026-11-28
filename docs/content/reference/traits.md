@@ -2371,6 +2371,168 @@ call, since it monomorphizes and puts no closure on the heap. It is the member's
 `N`, not the projection, that keeps `over`
 [out of the table](#a-member-with-its-own-type-parameters-leaves-the-table-not-the-trait).
 
+### A member may carry a condition of its own
+
+Some members only make sense for some of the types that implement a trait: the largest element needs
+elements that are ordered, a sum needs elements that add, walking backwards needs a cursor that can.
+A member says so with a `where` clause about `Self` or about one associated type of `Self`:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Item: Ord
+        var cur = self
+        var best: Option[Self::Item] = None
+        loop
+            cur.next() match
+                Some(x) ->
+                    best match
+                        Some(b) -> if b < x then best = Some(x)
+                        None -> best = Some(x)
+                None -> break
+        best
+    end largest
+
+    total(self) -> Self::Item where Self::Item: Add + Zero
+        var cur = self
+        var acc = Self::Item.zero()
+        loop
+            cur.next() match
+                Some(x) -> acc = acc + x
+                None -> break
+        acc
+    end total
+
+    backwards(self) -> Reversed[Self] where Self: WalkBack = Reversed(self)
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Reversed[W]
+    inner: W
+
+impl[W: WalkBack] Walk for Reversed[W]
+    type Item = W::Item
+    next(*self) -> Option[W::Item] = self.inner.next_back()
+
+struct Upto
+    at: int
+    stop: int
+
+impl Walk for Upto
+    type Item = int
+    next(*self) -> Option[int]
+        if self.at >= self.stop then return None
+        self.at += 1
+        Some(self.at - 1)
+
+impl WalkBack for Upto
+    next_back(*self) -> Option[int]
+        if self.at >= self.stop then return None
+        self.stop -= 1
+        Some(self.stop)
+
+highest[W: Walk[Item: Ord]](w: W) -> Option[W::Item] = w.largest()
+
+print(Upto(0, 5).largest().unwrap())
+print(Upto(1, 5).total())
+print(Upto(0, 5).backwards().largest().unwrap())
+print(highest(Upto(3, 9)).unwrap())
+```
+
+```output
+4
+10
+4
+8
+```
+
+**Every implementing type has the member, and it is callable only where the condition holds.** The
+body may assume the condition, which is why `largest` compares two `Self::Item`s and `backwards`
+hands `self` to something that asks `WalkBack`. Bounds are joined with `+`, the clause may sit beside
+bounds on the member's own type parameters, and a member with no body may carry one as well. The
+subject is `Self` or `Self::Name` for an associated type the trait or one it requires declares.
+
+A call on a type that does not meet the condition is refused at the call, naming the member, the
+condition and the type that fails it:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Item: Ord
+        var cur = self
+        cur.next()
+    end largest
+
+struct Flag
+    on: bool
+
+struct Flags
+    left: int
+
+impl Walk for Flags
+    type Item = Flag
+    next(*self) -> Option[Flag] = None
+
+print(Flags(2).largest().is_some())
+```
+
+```error
+'largest' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' is Flag here, which does not implement 'Ord'
+```
+
+`Flags` still implements `Walk`, and `largest`'s body is simply never read for it. Through a type
+parameter the bound has to promise the condition, as `highest` does above with `Walk[Item: Ord]`. A
+bare `[W: Walk]` promises less than the member asks:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Item: Ord
+        var cur = self
+        cur.next()
+    end largest
+
+highest[W: Walk](w: W) -> Option[W::Item] = w.largest()
+
+print(1)
+```
+
+```error
+'largest' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' is W::Item here, which nothing here bounds by 'Ord'
+```
+
+The same clause may be written on a type's own member and on a member of an `impl` block. An `impl`
+of a trait may repeat the condition the trait wrote on a member or leave it off, and may not add one:
+a bound on the trait already licenses the member under the trait's conditions.
+
+A condition has to name something that exists. What follows the `:` is a trait, and the associated
+type is one the member's type has:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Elem: Ord
+
+print(1)
+```
+
+```error
+the condition on 'Walk.largest' is about 'Self::Elem', and Self has no associated type 'Elem'
+```
+
+**A member with a condition has no slot in a trait object's table**, since one table serves every
+type behind the object and the types that fail the condition have no such function. The object still
+forms; the member is reached through a bound, where the type is known.
+
 ### `some Trait` — the result read off the body
 
 The type an implementation chooses is often one nobody wants to write. A tree of nested containers is
