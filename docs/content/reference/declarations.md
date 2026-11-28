@@ -661,16 +661,21 @@ filled 2
 ```
 
 `c` is never read, so `noisy(3)` never runs: an initializer is a value to compute, not a place to put
-work the program depends on. **A check in a dropped initializer does not run either** — an
-`invariant`, a constrained type's range, a `require` — so a value that would break one traps only
-where something reads its storage:
+work the program depends on. **A check only a run can make is dropped with its initializer** — an
+`invariant`, a constrained type's range or a `require` over a value the compiler cannot compute — so
+a value that would break one traps only where something reads its storage. A check the compiler runs
+over constants is a different matter: a constant that breaks an `invariant`, a constrained type's
+range or the `require` of a `const` function is refused where it is written, read or not
+([errors](/reference/errors/#a-module-value-built-from-constants-is-checked-while-compiling)).
 
 ```sysl
 struct Tag
     name: string
     invariant name.len > 0
 
-static val t: Tag = Tag("")
+blank() -> string = ""
+
+static val t: Tag = Tag(blank())
 
 print("t is never read")
 ```

@@ -1,0 +1,147 @@
+module sh.sysl.compiler
+@tests
+
+// A generic construction settles a type parameter at the closure it is given, which it reads once
+// with no context and then again against what the first reading came to. A parameter with no type
+// written has none after either reading, so `W(x -> x * 10)` is refused where the parameter is --
+// at a struct, a variant, either of two closures, a nested construction, a generic function, a
+// method of a generic type and a capturing closure. Beside each: the spellings that do say what the
+// closure takes, which build and run.
+
+// What a refused program said, or nothing where it built.
+private ucg_refusal(text: string) -> string
+    rng_ran(text) match
+        Err(why) -> why
+        Ok(_) -> ""
+
+// The complaint a parameter no context gives a type to is told.
+private ucg_untyped(name: string) -> string =
+    s"'$name' has no type here — nothing says what this closure takes, so write it: '($name: …) -> …'"
+
+// `text` is refused with exactly one complaint, and that complaint is `message`.
+private ucg_refused(text: string, message: string)
+    if !rng_ready() then return
+
+    val said = ucg_refusal(text)
+
+    assert(said.contains(s"error: $message\n"), s"no '$message' in:\n$said")
+
+    val first = said.index_of("error: ").unwrap() + 7
+
+    assert(!said[first..<said.bytes.len].contains("error: "), s"more than one complaint in:\n$said")
+end ucg_refused
+
+private const UcgW: string = "struct W[F]\n    f: F\n\n"
+
+private const UcgE: string = "enum E[F]\n    Held(f: F)\n    Empty\n\n"
+
+@test("a generic struct built from a closure whose parameter has no type is refused at the parameter")
+ucg_struct_refused()
+    ucg_refused(UcgW + "val w = W(x -> x * 10)\n\nprint(1)\n", ucg_untyped("x"))
+
+@test("and so is one whose field is then called")
+ucg_struct_called_refused()
+    ucg_refused(UcgW + "val w = W(x -> x * 10)\n\nprint(w.f(4))\n", ucg_untyped("x"))
+
+@test("a library variant built from one is refused")
+ucg_some_refused()
+    ucg_refused("val a = Some(x -> x * 10)\n\nprint(1)\n", ucg_untyped("x"))
+
+@test("and a user enum's variant")
+ucg_variant_refused()
+    ucg_refused(UcgE + "val b = Held(y -> y + 1)\n\nprint(1)\n", ucg_untyped("y"))
+
+@test("two untyped closures in one construction: the first is the one told")
+ucg_two_closures_refused()
+    ucg_refused("struct Two[F, G]\n    f: F\n    g: G\n\nval t = Two(x -> x * 10, y -> y + 1)\n\nprint(1)\n",
+                ucg_untyped("x"))
+
+@test("a typed closure beside an untyped one: the untyped one is told")
+ucg_typed_beside_untyped_refused()
+    ucg_refused("struct Two[F, G]\n    f: F\n    g: G\n\n" +
+                "val t = Two((x: int) -> x * 10, y -> y + 1)\n\nprint(t.f(2))\n", ucg_untyped("y"))
+end ucg_typed_beside_untyped_refused
+
+@test("one parameter typed and one not: the one that is not is told")
+ucg_half_typed_refused()
+    ucg_refused(UcgW + "val a = W((x: int, y) -> x * y)\n\nprint(1)\n", ucg_untyped("y"))
+
+@test("a placeholder closure is told in the placeholder's words")
+ucg_placeholder_refused()
+    ucg_refused(UcgW + "val b = W(_ * 10)\n\nprint(1)\n",
+                "this '_' has no type here — nothing says what the closure it stands in takes, so " +
+                "write that closure with a named parameter: '(x: …) -> …'")
+end ucg_placeholder_refused
+
+@test("nested: a variant of one inside a struct")
+ucg_nested_variant_in_struct_refused()
+    ucg_refused(UcgW + "val a = W(Some(x -> x * 10))\n\nprint(1)\n", ucg_untyped("x"))
+
+@test("nested: a struct of one inside a variant")
+ucg_nested_struct_in_variant_refused()
+    ucg_refused(UcgW + "val b = Some(W(y -> y + 1))\n\nprint(1)\n", ucg_untyped("y"))
+
+@test("inside a generic function instantiated twice, it is refused once and never reaches clang")
+ucg_in_generic_function_refused()
+    ucg_refused(UcgW + "g[T](a: T) -> T\n    val w = W(x -> x * 10)\n\n    w.f(a)\n\n" +
+                "print(g(1))\nprint(g(2u8))\n", ucg_untyped("x"))
+end ucg_in_generic_function_refused
+
+@test("inside a method of a generic type")
+ucg_in_generic_method_refused()
+    ucg_refused(UcgW + "struct Box[T]\n    item: T\n\n    wrapped(self) -> int\n" +
+                "        val w = W(x -> x * 10)\n\n        1\n\nprint(Box(3).wrapped())\n",
+                ucg_untyped("x"))
+end ucg_in_generic_method_refused
+
+@test("a capturing closure is refused the same")
+ucg_capturing_refused()
+    ucg_refused(UcgW + "val n = 5\nval a = W(x -> x * 10 + n)\n\nprint(1)\n", ucg_untyped("x"))
+
+@test("a typed parameter, no parameter at all and two typed ones build, capturing or not")
+ucg_typed_builds()
+    if !rng_ready() then return
+
+    rng_prints(UcgW + "val n = 5\nval a = W((x: int) -> x * 10 + n)\nval f = W(() -> n)\n" +
+               "val g = Some((x: int, y: int) -> x + y)\n\n" +
+               "print(a.f(1))\nprint(f.f())\nprint(g.unwrap()(1, 2))\n", "15\n5\n3\n")
+end ucg_typed_builds
+
+@test("an annotated binding says what the closure takes: &Fn and &sync Fn, struct and variants")
+ucg_annotated_binding_builds()
+    if !rng_ready() then return
+
+    rng_prints(UcgW + UcgE + "val n = 5\nval b: W[&Fn(int) -> int] = W(x -> x * 10 + n)\n" +
+               "val c: W[&sync Fn(int) -> int] = W(x -> x * 10 + n)\n" +
+               "val d: Option[&Fn(int) -> int] = Some(x -> x + n)\n" +
+               "val e: E[&Fn(int) -> int] = Held(x -> x - n)\n\n" +
+               "print(b.f(1))\nprint(c.f(1))\nprint(d.unwrap()(1))\n" +
+               "e match\n    Held(h) -> print(h(1))\n    Empty -> print(0)\n", "15\n15\n6\n-4\n")
+end ucg_annotated_binding_builds
+
+@test("a parameter's type and a result's type say it too")
+ucg_expected_position_builds()
+    if !rng_ready() then return
+
+    rng_prints(UcgW + "take(w: W[&Fn(int) -> int]) -> int = w.f(3)\n\n" +
+               "made() -> W[&Fn(int) -> int] = W(x -> x + 100)\n\n" +
+               "print(take(W(x -> x * 10)))\nprint(made().f(1))\n", "30\n101\n")
+end ucg_expected_position_builds
+
+@test("a field that is a callable type says it: concrete &Fn, &sync Fn, and one over the type parameter")
+ucg_callable_field_builds()
+    if !rng_ready() then return
+
+    rng_prints("struct P[T]\n    v: T\n    f: &Fn(T) -> T\n\nstruct C\n    f: &Fn(int) -> int\n\n" +
+               "struct S\n    f: &sync Fn(int) -> int\n\n" +
+               "val p = P(4, x -> x + 1)\nval c = C(x -> x * 2)\nval s = S(x -> x * 3)\n\n" +
+               "print(p.f(p.v))\nprint(c.f(1))\nprint(s.f(1))\n", "5\n2\n3\n")
+end ucg_callable_field_builds
+
+@test("a second closure assigned over a typed first is read against the first, as before")
+ucg_reassigned_reads_the_first()
+    ucg_refused("var o = Some((x: int) -> x)\no = Some(y -> y)\n",
+                "'value' of 'Some' is a closure, but a closure was given — each closure literal is a " +
+                "type of its own, so this one is not the '(int) -> int' the type was made from; to hold " +
+                "either, write the type as '&Fn(int) -> int'")
+end ucg_reassigned_reads_the_first

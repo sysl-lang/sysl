@@ -1,0 +1,340 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{Search, str_builder}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A branch that never runs keeps no reader from being lent its caller's storage**
+// (`borrowing.sysl`'s `dead_kinds`). An instance of a generic that chooses by `sizeof(T)` holds both
+// branches of the choice and runs one, the condition being two literals once the instance is typed.
+// `sysl.fmt.hex` of a `u32` names the renderer of an integer wider than 128 bits beside the one it
+// calls, and that renderer fills a `[]u32` its caller hands it: judged as a write, it had every reader
+// of a struct holding a `u32` that formats a number in hex handed a whole-struct snapshot on every call.
+//
+// The cells: the branch that is dead (`then`, `else`), what it holds (a call that writes, a write, an
+// `if` of its own), how the condition is settled (two `sizeof` literals compared, a `false`), and the
+// same generic instantiated where the branch is live, which must still be lent a snapshot -- as must
+// a condition only run time settles. Left out: a `while` or a `match` over a constant, an `is`, and a
+// condition of several terms, none of which is judged; they stay a snapshot, which is always sound.
+
+private nrb_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end nrb_ready
+
+private nrb_ir(text: string) -> string
+    val root = make_temp_dir("sysl-nrb").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, forms_imported(text)).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end nrb_ir
+
+// One function's text, from its `define` to the brace that closes it.
+private nrb_body(out: string, name: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && line.contains("@" + name + "(") then inside = true
+
+        if inside
+            if line == "}" then return b.finish()
+
+            b.push(line)
+            b.push_char('\n')
+
+    s"no definition of '$name' in:\n$out"
+end nrb_body
+
+// How many copies of a whole struct of `bytes` bytes a function's text makes.
+private nrb_copies(body: string, bytes: int) -> int
+    var n = 0
+
+    for line in lines_of(body)
+        if line.contains("llvm.memcpy") && line.contains(s" $bytes,") then n += 1
+
+    n
+end nrb_copies
+
+private nrb_prints_at(text: string, expected: string, level: string)
+    if !nrb_ready() then return
+
+    val root = make_temp_dir("sysl-nrb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    if built.is_err()
+        remove_dir_all(root).unwrap_or(())
+        assert(false, failure_text(built.unwrap_err()))
+        return
+    end if
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> assert(false, "the program that was built could not be run")
+        Ok(out) ->
+            assert_eq(out.text, expected)
+            assert(out.status.ok(), "the program printed what was expected and did not exit cleanly")
+            assert(!out.err.unwrap_or("").contains("still live"), out.err.unwrap_or(""))
+end nrb_prints_at
+
+// -- the library's own chooser ---------------------------------------------------------------------
+
+// `Chip` is 328 bytes and holds a `u32`, the type the wide renderer's limbs are.
+private nrb_formats() -> string = raw"""
+    import sysl.fmt.{hex, binary, octal}
+
+    struct Chip
+        mem: [40]i64
+        held: u32
+        mask: u32
+
+        @noinline
+        in_hex(self, a: u32) -> string = if self.held & a != 0 then hex(a, 8) else "free"
+
+        @noinline
+        in_binary(self, a: u32) -> string = if self.held & a != 0 then binary(a, 4) else "free"
+
+        @noinline
+        in_octal(self, a: u8) -> string = if self.held & u32(a) != 0 then octal(a) else "free"
+
+        @noinline
+        in_wide(self, a: u256) -> string = if self.held != 0 then hex(a) else "free"
+
+    struct Board
+        chip: Chip
+
+        @noinline
+        hex_of(*self) -> string = self.chip.in_hex(3)
+
+        @noinline
+        binary_of(*self) -> string = self.chip.in_binary(3)
+
+        @noinline
+        octal_of(*self) -> string = self.chip.in_octal(9)
+
+        @noinline
+        wide_of(*self) -> string = self.chip.in_wide((u256(1) << 200) + 0xabc)
+
+    main()
+        var b = Board(Chip([3; 40], 1, 0))
+        print(b.hex_of(), b.binary_of(), b.octal_of(), b.wide_of())
+    """
+
+// guards: hex, binary and octal of a narrow integer leave a reader lent
+@test("a reader that formats a number with hex, binary or octal is lent its caller's storage")
+nrb_formatting_reader_is_lent()
+    if !nrb_ready() then return
+
+    val out = nrb_ir(nrb_formats())
+
+    for name in ["Board.hex_of", "Board.binary_of", "Board.octal_of"]
+        val body = nrb_body(out, name)
+
+        assert(nrb_copies(body, 328) == 0, s"$name copies the receiver:\n$body")
+        assert(!body.contains("alloca %struct.Chip"), s"$name stages a snapshot:\n$body")
+end nrb_formatting_reader_is_lent
+
+// The wide renderer does fill a `[]u32`, and a `Chip` holds two: where it runs, the snapshot stands.
+@test("and one that formats an integer wider than 128 bits is still lent a snapshot")
+nrb_wide_formatting_reader_is_snapshot()
+    if !nrb_ready() then return
+
+    val body = nrb_body(nrb_ir(nrb_formats()), "Board.wide_of")
+
+    assert(nrb_copies(body, 328) == 1, s"Board.wide_of lends a receiver the wide renderer could write:\n$body")
+end nrb_wide_formatting_reader_is_snapshot
+
+@test("and each of them prints what it did, at both ends of the optimizer")
+nrb_formatting_reader_prints()
+    val expected = "00000003 0011 11 100000000000000000000000000000000000000000000000abc\n"
+
+    nrb_prints_at(nrb_formats(), expected, "0")
+    nrb_prints_at(nrb_formats(), expected, "2")
+end nrb_formatting_reader_prints
+
+// -- a program's own chooser -----------------------------------------------------------------------
+
+// Each reader is handed `g` by value beside a view of `g`'s own `regs`, and reads `regs[0]` after the
+// call that may fill it: 1 where it holds a snapshot or nothing was written, 9 where it was lent
+// storage that was then written -- which no cell may print.
+private nrb_choosers() -> string = raw"""
+    import sysl.Integer
+
+    struct Big
+        cells: [40]i64
+        regs: [4]u32
+
+    var g = Big([1; 40], [1, 2, 3, 4])
+
+    @noinline
+    fill(out: []u32) = out[0] = 9
+
+    @noinline
+    by_then[T: Integer](v: T, out: []u32) -> u32
+        if sizeof(T) > 4 then fill(out)
+        u32(sizeof(T))
+
+    @noinline
+    by_else[T: Integer](v: T, out: []u32) -> u32
+        var n: u32 = 0
+
+        if sizeof(T) <= 4 then n = u32(sizeof(T)) else fill(out)
+        n
+
+    @noinline
+    direct[T: Integer](v: T, out: []u32) -> u32
+        if sizeof(T) != 4 then out[0] = 9
+        u32(sizeof(T))
+
+    @noinline
+    nested[T: Integer](v: T, out: []u32, n: u32) -> u32
+        if sizeof(T) >= 8
+            if n > 0 then fill(out)
+
+        u32(sizeof(T))
+
+    @noinline
+    at_run(n: usize, out: []u32) -> u32
+        if n > 4 then fill(out)
+        u32(n)
+
+    @noinline
+    never(out: []u32) -> u32
+        if false then fill(out)
+        4
+
+    @noinline
+    then_narrow(b: Big, out: []u32) -> u32 = by_then(b.regs[0], out) * 100 + b.regs[0]
+
+    @noinline
+    then_wide(b: Big, out: []u32) -> u32 = by_then(u64(b.regs[0]), out) * 100 + b.regs[0]
+
+    @noinline
+    else_narrow(b: Big, out: []u32) -> u32 = by_else(b.regs[0], out) * 100 + b.regs[0]
+
+    @noinline
+    else_wide(b: Big, out: []u32) -> u32 = by_else(u64(b.regs[0]), out) * 100 + b.regs[0]
+
+    @noinline
+    direct_narrow(b: Big, out: []u32) -> u32 = direct(b.regs[0], out) * 100 + b.regs[0]
+
+    @noinline
+    direct_wide(b: Big, out: []u32) -> u32 = direct(u64(b.regs[0]), out) * 100 + b.regs[0]
+
+    @noinline
+    nested_narrow(b: Big, out: []u32) -> u32 = nested(b.regs[0], out, 1) * 100 + b.regs[0]
+
+    @noinline
+    nested_wide(b: Big, out: []u32) -> u32 = nested(u64(b.regs[0]), out, 1) * 100 + b.regs[0]
+
+    @noinline
+    run_time(b: Big, out: []u32) -> u32 = at_run(8, out) * 100 + b.regs[0]
+
+    @noinline
+    literal(b: Big, out: []u32) -> u32 = never(out) * 100 + b.regs[0]
+
+    @noinline
+    call_then_narrow() -> u32 = then_narrow(g, g.regs[..])
+
+    @noinline
+    call_then_wide() -> u32 = then_wide(g, g.regs[..])
+
+    @noinline
+    call_else_narrow() -> u32 = else_narrow(g, g.regs[..])
+
+    @noinline
+    call_else_wide() -> u32 = else_wide(g, g.regs[..])
+
+    @noinline
+    call_direct_narrow() -> u32 = direct_narrow(g, g.regs[..])
+
+    @noinline
+    call_direct_wide() -> u32 = direct_wide(g, g.regs[..])
+
+    @noinline
+    call_nested_narrow() -> u32 = nested_narrow(g, g.regs[..])
+
+    @noinline
+    call_nested_wide() -> u32 = nested_wide(g, g.regs[..])
+
+    @noinline
+    call_run_time() -> u32 = run_time(g, g.regs[..])
+
+    @noinline
+    call_literal() -> u32 = literal(g, g.regs[..])
+
+    main()
+        print(call_then_narrow(), g.regs[0])
+        print(call_then_wide(), g.regs[0])
+        g.regs[0] = 1
+        print(call_else_narrow(), g.regs[0])
+        print(call_else_wide(), g.regs[0])
+        g.regs[0] = 1
+        print(call_direct_narrow(), g.regs[0])
+        print(call_direct_wide(), g.regs[0])
+        g.regs[0] = 1
+        print(call_nested_narrow(), g.regs[0])
+        print(call_nested_wide(), g.regs[0])
+        g.regs[0] = 1
+        print(call_run_time(), g.regs[0])
+        g.regs[0] = 1
+        print(call_literal(), g.regs[0])
+    """
+
+@test("a generic that chooses by sizeof lends where the writing branch never runs")
+nrb_dead_branch_lends()
+    if !nrb_ready() then return
+
+    val out = nrb_ir(nrb_choosers())
+
+    for name in ["call_then_narrow", "call_else_narrow", "call_direct_narrow", "call_nested_narrow", "call_literal"]
+        val body = nrb_body(out, name + "$$sysl")
+
+        assert(nrb_copies(body, 336) == 0, s"$name copies the argument:\n$body")
+end nrb_dead_branch_lends
+
+@test("and stages the snapshot where the same branch runs, or only run time says")
+nrb_live_branch_snapshots()
+    if !nrb_ready() then return
+
+    val out = nrb_ir(nrb_choosers())
+
+    for name in ["call_then_wide", "call_else_wide", "call_direct_wide", "call_nested_wide", "call_run_time"]
+        val body = nrb_body(out, name + "$$sysl")
+
+        assert(nrb_copies(body, 336) == 1, s"$name lends storage its callee writes:\n$body")
+end nrb_live_branch_snapshots
+
+@test("and every reader sees the value it was handed, at both ends of the optimizer")
+nrb_choosers_print()
+    val expected = "401 1\n801 9\n401 1\n1 9\n401 1\n801 9\n401 1\n801 9\n801 9\n401 1\n"
+
+    nrb_prints_at(nrb_choosers(), expected, "0")
+    nrb_prints_at(nrb_choosers(), expected, "2")
+end nrb_choosers_print
