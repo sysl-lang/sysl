@@ -1138,7 +1138,18 @@ private let_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, arg: TExpr, pat
         if fpa_path_field(path, fields.len()).is_none() then apart = false
 
     if !apart
-        if !paths.is_empty() && views(p, keeps, w, arg).non_empty() then gets_out(p, keeps, w, arg, how)
+        if paths.is_empty() then return
+
+        // What is kept only from behind the view is a copy of an element, so it is what the elements
+        // view that leaves, and the array they sit in stays.
+        var reached = true
+
+        for path in paths
+            if !fpa_path_reaches(path) then reached = false
+
+        val out = if reached then elements_of(arg).unwrap_or(arg) else arg
+
+        if views(p, keeps, w, out).non_empty() then gets_out(p, keeps, w, out, how)
 
         return
     end if
@@ -1152,6 +1163,41 @@ private let_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, arg: TExpr, pat
         if !into.is_empty() then let_out(p, keeps, w, fields[k], into, how)
     end for
 end let_out
+
+// **The frame array whose elements a view hands over**, where the view is a slice of one: a callee
+// that keeps or answers only what the view reaches has a copy of an element, which views what the
+// array's elements view and nothing of the array itself -- `flags[..]` handed to a callee that pushes
+// each string of it into a buffer leaves `flags` where it is. An element that holds an array in place
+// is the exception, since a slice of that array is a view into the storage, so such a view is not
+// taken apart.
+private elements_of(e: TExpr) -> Option[TExpr] = *e.kind match
+    TSlice(base, _, _, _, _) ->
+        if is_place(base) && spine_root(base).is_none() && elements_copy(texpr_type(base)) then Some(base)
+        else None
+    TConstView(r) -> elements_of(r)
+    _ -> None
+
+private elements_copy(t: Type) -> bool = t match
+    Array(_, elem, _) -> !holds_array(*elem)
+    _ -> false
+
+// Whether a value of this type holds an array in place.
+private holds_array(t: Type) -> bool = t match
+    Array(_, _, _) -> true
+    Struct(d) -> fields_hold_array(d.fields)
+    Enum(d) ->
+        for item in d.variants
+            if fields_hold_array(item.fields) then return true
+
+        false
+    _ -> false
+
+private fields_hold_array(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if holds_array(item.1) then return true
+
+    false
+end fields_hold_array
 
 // **What a call through a trait object lets out of an argument: the strings it holds in place.** Every
 // implementation is held to borrowing the slices (`keeps_a_slice`), so only a string can be kept, and
@@ -1252,7 +1298,15 @@ private string_answer_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, nam
     var out = no_view()
 
     for i in 0..<args.len()
-        if answered_by(keeps, name, i) then out = join_views(out, views(p, keeps, w, args[i]))
+        if !answered_by(keeps, name, i) then continue
+
+        // An answer made only of what the argument reaches -- the string `find` reads out of a
+        // `[]string` -- views what the elements view, never the array they were read from.
+        val reached = keeps.index.has(name) && !fpa_answers_in_place(keeps.fx, name, i)
+        val from = if reached then elements_of(args[i]).unwrap_or(args[i]) else args[i]
+
+        out = join_views(out, views(p, keeps, w, from))
+    end for
 
     out
 end string_answer_views
