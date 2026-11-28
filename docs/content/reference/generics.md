@@ -1046,7 +1046,8 @@ the reference does not, and the refusal says which:
   requires `PartialOrd` — since a pointer's arithmetic is its address's. A `&T` meets them through its
   referent, because [an operator sees through a reference](#operators-see-through-a-reference);
 - **a member naming `Self` away from its receiver**, such as `merge(self, other: Self)`, since `Self`
-  would be the reference in the body and the referent in the implementation;
+  would be the reference in the body and the referent in the implementation — **whether the trait
+  requires the member or provides it**, and whether or not the body calls it (below);
 - **an associated function or a static property**, which is reached through the type, and a
   reference's type has none of its referent's;
 - **through a `*T`, a member taking `&self`**, which needs the counted box a pointer does not carry;
@@ -1069,6 +1070,54 @@ main()
 ```error
 'least' requires its type parameter 'T' to implement 'Ord', but *N does not — N implements it, but 'PartialOrd' is an operator's, and an operator does not see through a pointer
 ```
+
+**A member the trait provides keeps a reference out as a required one does, though it keeps no trait
+object out.** An object is the very value its default body runs on, so `Self` in the default is the
+object ([traits]({{< ref "traits" >}}), § A provided member is read with `Self` the object). A
+reference only points at its referent, and a member call on it sees through to the referent, the
+default included: `twin` on a `&Counter` would answer a `Pair[Counter]` where a body written against
+`T` expects a `Pair[T]`, or work on a copy of the counter while the body says it works on the `T` it
+was handed. So the same trait forms an object and refuses the reference, at the bound, whether or not
+the body calls the member:
+
+```sysl
+struct Pair[T]
+    a: T
+    b: T
+
+trait Tick
+    tick(*self)
+    seen(self) -> int
+
+    twin(self) -> Pair[Self] = Pair(self, self)
+
+struct Counter
+    n: int
+
+impl Tick for Counter
+    tick(*self)
+        self.n += 1
+    seen(self) -> int = self.n
+
+twice[T: Tick](t: T) -> int
+    var u = t
+    u.tick()
+    u.tick()
+    u.seen()
+
+main()
+    val c: &Counter = Counter(0)
+    val o: &Tick = Counter(3)
+
+    print(twice(o))
+    print(twice(c))
+```
+
+```error
+'twice' requires its type parameter 'T' to implement 'Tick', but &Counter does not — Counter implements it, but 'twin' of 'Tick' mentions 'Self' away from its receiver, which would be the reference in the body and the referent in the implementation
+```
+
+Pass the value (`twice(*c)`), or bound the function on a trait without the member.
 
 `Display` and `Debug` are reached through, so `v.display(…)` on a `T` at `*P` is `P`'s. What
 `v.to_string()` and `s"${v}"` render is decided by the rule for showing a value, and a raw
