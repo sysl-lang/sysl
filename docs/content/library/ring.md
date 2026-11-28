@@ -319,3 +319,7 @@ between the two by changing the type and the line that makes it; the only differ
   slice and nothing to outlive. The flip side is size: `InlineRing[u8, 4096]` is 4 KiB wherever it is
   held, so a large capacity belongs in a `static var`, not on a small stack.
 - **A cursor from `for` walks a copy** of the ring as it was when the walk began.
+
+**The module's third type is `Inline[T, N]`**, the same storage with a length instead of a ring over
+it: a sequence with `Buf`'s members, held inside its owner. It is described [beside the other
+sequences](/library/container/#the-sequence-held-inline).
