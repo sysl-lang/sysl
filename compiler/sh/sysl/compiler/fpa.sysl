@@ -2648,6 +2648,62 @@ fpa_lets_out_whole(fx: &Fpa, name: string, i: usize) -> bool
     false
 end fpa_lets_out_whole
 
+// **Which paths of parameter `i` those are**: every one `fpa_lets_out_whole` counts, so the list is
+// empty exactly where that answers no. It is what lets the escape analysis follow an argument built in
+// place field by field (`escape.sysl`'s `let_out`), and hold a trait's implementation to the parts of
+// a parameter that can carry a view (`keeps_a_slice`), rather than to the parameter as one value. A
+// function with no summary lets out the whole value, which is the empty path.
+fpa_let_out_paths(fx: &Fpa, name: string, i: usize) -> Buf[Buf[FStep]]
+    var out: Buf[Buf[FStep]] = buf()
+    val fi = fx.index.get(name)
+
+    if fi.is_none()
+        val whole: Buf[FStep] = buf()
+
+        out.push(whole)
+        return out
+    end if
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if i < sum.kept.len()
+        for p in sum.kept[i]
+            if !has_box_step(p) then out.push(p)
+
+    if i < sum.lent.len()
+        for p in sum.lent[i]
+            if !has_box_step(p) then out.push(p)
+
+    for w in sum.writes
+        if w.1 == i && !has_box_step(w.2) then out.push(w.2)
+
+    if i < sum.answers.len()
+        for item in sum.answers[i]
+            if has_deref(item.1) && !has_box_step(item.0) then out.push(item.0)
+
+    out
+end fpa_let_out_paths
+
+// The field of a struct of `count` fields a path first steps into, where it does: a path that is
+// empty, or begins anywhere else, is of the whole value.
+fpa_path_field(path: Buf[FStep], count: usize) -> Option[usize]
+    if path.is_empty() then return None
+
+    for k in 0..<count
+        if path[0].s == s".$k" then return Some(k)
+
+    None
+end fpa_path_field
+
+// A path from its second step on: the same path, asked of the field its first step entered.
+fpa_path_rest(path: Buf[FStep]) -> Buf[FStep] = tail(path)
+
+// **The types a part of a value of type `t` held in place may have**, where `path` names one: a path
+// through a `*` is of what a pointer or a view reaches rather than of the value, and one the type
+// cannot be walked along names nothing that can be told, so neither has an answer.
+fpa_in_place_types(fx: &Fpa, t: Type, path: Buf[FStep]) -> Option[Buf[Type]] =
+    if has_deref(path) then None else types_along(fx, t, path)
+
 // Whether every one of these bodies has a summary.
 fpa_covers(fx: &Fpa, funcs: Buf[TFunc]) -> bool
     for f in funcs
