@@ -222,6 +222,13 @@ struct Manifest
     // **A dependency's holds its own functions**, and the root's every function nothing nearer speaks
     // for -- unless `--frame-limit` was given, which beats the root's.
     frame_limit: Option[long]
+
+    // The `binaries` block: each executable's name and the file that begins it, as a path from the
+    // package root in its normal form, in the order the block wrote them (`binaries.sysl`).
+    binaries: Buf[(string, string)]
+
+    // The `default_run` key: the binary a `sysl run` with no `--bin` runs.
+    default_run: Option[string]
 end Manifest
 
 // What a package's `test` block says about running its suite (`read_test_settings`). Each is a
@@ -258,7 +265,7 @@ empty_manifest() -> Manifest =
     Manifest("", "", "", "", buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), None,
              buf(), None, None, None, buf(), None, false, "", None, buf(), buf(), buf(), None, buf(),
              buf(), buf(), no_test_settings(), None, buf(), buf(), buf(), buf(), buf(), buf(), no_memory_map(),
-             None, None)
+             None, None, buf(), None)
 
 // The manifest a directory carries, or the empty one where it carries none -- with the `c`, `defines`
 // and `requires` the layers in force write (`c_layers.sysl`): those of the machine being built and of
@@ -774,6 +781,8 @@ read_manifest(text: string) -> Result[Manifest, string]
     val has_package = root.get("package").is_some()
     val workspace = read_workspace(root)?
     val exclude = read_exclude(root)?
+    val binaries = read_binaries(root)?
+    val default_run = read_default_run(root)?
     val memory = read_memory_map(root)?
 
     // **A workspace root with no `package` block compiles nothing of its own**, so a dependency
@@ -792,7 +801,8 @@ read_manifest(text: string) -> Result[Manifest, string]
                 optimization, link, lto, warnings, bounds_locations, has_package, repository, workspace,
                 images, codegen_read.0, target_codegen, codegen_read.2, target_extensions,
                 codegen_read.1, target_codegen_registers, tests, error_traces, options, feature_targets,
-                read.info, choices, layers, exclude, memory, checked_overflow, frame_limit)
+                read.info, choices, layers, exclude, memory, checked_overflow, frame_limit, binaries,
+                default_run)
 
     if read.long_form
         needs_floor_refusal(floor, "a feature block") match
@@ -1090,6 +1100,69 @@ private read_exclude(root: Value) -> Result[Buf[string], string]
 
     Ok(out)
 end read_exclude
+
+// The `binaries` block: each key an executable's name, each value the path of the file that begins
+// it, from the package root. A name reaches the filesystem as the executable's, so it is held to what
+// `package.name` is held to; a path is held to what an `exclude` entry is, and kept in the same
+// normal form. **The order is the block's**, since the first name in it is the one `sysl run` runs
+// where nothing else says (`binaries.sysl`).
+private read_binaries(root: Value) -> Result[Buf[(string, string)], string]
+    var out: Buf[(string, string)] = buf()
+
+    val block = root.get("binaries") match
+        None -> return Ok(out)
+        Some(b) -> b
+
+    val shape = "'binaries' is a block naming each executable and the file that begins it — it is " +
+        "written 'binaries { tool = \"tools/tool.sysl\" }', each path from the package root"
+
+    if text_of(block).is_some() || block.as_text_list().is_some() then return Err(shape)
+
+    for name in block.keys()
+        if names_a_path(name) || name == ""
+            return Err(s"'binaries' names '$name', which is what an executable is called, so it " +
+                "cannot name a path")
+
+        val written = text_of(block.get(name).unwrap()) match
+            Some(text) -> text
+            None -> return Err(s"'binaries.$name' is not a path — $shape")
+
+        var entry = written
+
+        while entry.starts_with("./")
+            entry = entry[2..]
+
+        if entry == "" || entry.ends_with("/")
+            return Err(s"'binaries.$name' is '$written', which names no file — it is the path of " +
+                "the '.sysl' file that begins the executable")
+
+        if entry.starts_with("/") || holds_dotdot(entry)
+            return Err(s"'binaries.$name' is '$written', which is not below this file — a path is " +
+                "written from the package root, with no '..' and not absolute")
+
+        if !is_sysl_file(entry)
+            return Err(s"'binaries.$name' is '$written', which is not a sysl file — the path names " +
+                "the '.sysl' file that begins the executable")
+
+        out.push((name, entry))
+
+    Ok(out)
+end read_binaries
+
+// The `default_run` key: the name of the binary a `sysl run` with no `--bin` runs. Whether it names
+// one is asked where the binaries are known (`binaries.sysl`), since a conventional one is a file
+// rather than anything this file says.
+private read_default_run(root: Value) -> Result[Option[string], string]
+    val value = root.get("default_run") match
+        None -> return Ok(None)
+        Some(v) -> v
+
+    text_of(value) match
+        Some("") -> Err("'default_run' is empty — it names the binary a 'sysl run' with no '--bin' runs")
+        Some(name) -> Ok(Some(name))
+        None -> Err("'default_run' is not a name — it is written 'default_run = \"tool\"', naming " +
+                    "the binary a 'sysl run' with no '--bin' runs")
+end read_default_run
 
 // Whether a path has a `..` segment.
 private holds_dotdot(entry: string) -> bool
@@ -2115,7 +2188,7 @@ val TopKeys: []const string = ["package", "dependencies", "dev_dependencies", "r
                                "targets", "allocator", "defines", "links", "features", "optimization",
                                "link", "lto", "bounds_locations", "error_traces", "checked_overflow", "workspace", "codegen",
                                "c", "test", "options", "choices", "config", "exclude", "memory", "sections",
-                               "symbols", "frame_limit"]
+                               "symbols", "frame_limit", "binaries", "default_run"]
 
 private known_package_key(key: string) -> bool = holds_key(PackageKeys, key)
 
