@@ -36,7 +36,13 @@ struct Promotions
     // expression position has none, and until this existed it was refused outright -- with a
     // sentence offering two explanations that are neither of them true of a temporary in the frame
     // that made it.
-    temporaries: Buf[Span]
+    //
+    // **Keyed by the body that made it**, as `framed` is, and the entry file's statements under
+    // `temporaries_main`. A span is two offsets into a file and names no file, so one body's
+    // temporary and another file's slice at the same offsets are the same span: read for the whole
+    // program, the second would be lowered as a promoted temporary too.
+    temporaries: Buf[(string, Buf[Span])]
+    temporaries_main: Buf[Span]
 
     // The **array literals laid in the frame** rather than in a buffer, per body: a literal written
     // where a `[]T` is expected and handed straight to a call that keeps nothing of it and whose
@@ -120,25 +126,29 @@ struct Promotions
         buf()
     end bytes_at_place_for
 
-    holds_temp(self, at: Span) -> bool
-        for temporarie in self.temporaries
-            if temporarie == at then return true
+    // The temporaries this body gives storage of their own, in the same terms.
+    temporaries_for(self, name: string) -> Buf[Span]
+        if name == "" then return self.temporaries_main
 
-        false
-    end holds_temp
+        for item in self.temporaries
+            if item.0 == name then return item.1
+
+        buf()
+    end temporaries_for
 end Promotions
 
 // The answer for a program nothing escapes out of.
 no_promotions() -> Promotions
     var by_func: Buf[(string, Buf[string])] = buf()
     var in_main: Buf[string] = buf()
-    var temporaries: Buf[Span] = buf()
+    var temporaries: Buf[(string, Buf[Span])] = buf()
+    var temporaries_main: Buf[Span] = buf()
     var notes: Buf[(string, string)] = buf()
     var framed: Buf[(string, Buf[Span])] = buf()
     var framed_main: Buf[Span] = buf()
 
-    Promotions(by_func, in_main, temporaries, framed, framed_main, notes, set(), map(), map(), buf(), buf(),
-               buf(), false)
+    Promotions(by_func, in_main, temporaries, temporaries_main, framed, framed_main, notes, set(), map(), map(),
+               buf(), buf(), buf(), false)
 end no_promotions
 
 // What one body's walk found: the arrays it must move, the temporaries it must give storage to,
@@ -373,9 +383,7 @@ check_escapes(a: &Analysis, p: TProgram) -> Promotions
 
         if !bytes.is_empty() then out.bytes_framed.push((f.name, bytes))
         if !w.at_place.is_empty() then out.bytes_at_place.push((f.name, w.at_place))
-
-        for temp in w.temps
-            out.temporaries.push(temp.0)
+        if !w.temps.is_empty() then out.temporaries.push((f.name, temp_spans(w)))
 
     var mw = walk_body(p, keeps, p.main, None)
 
@@ -408,9 +416,7 @@ check_escapes(a: &Analysis, p: TProgram) -> Promotions
     refuse_module_sync_roots(a, p)
     note_promotions(&out.notes, entry, mw)
 
-    for temp in mw.temps
-        out.temporaries.push(temp.0)
-
+    out.temporaries_main = temp_spans(mw)
     out.in_main = mw.promoted
     out.framed_closures = a.frame_closures
     out.place_answers = a.place_answers
@@ -1297,6 +1303,16 @@ private holds_temp_span(temps: Buf[(Span, string)], at: Span) -> bool
 
     false
 end holds_temp_span
+
+// The spans of the temporaries a walked body gives storage of their own.
+private temp_spans(w: EscapeWalk) -> Buf[Span]
+    var out: Buf[Span] = buf()
+
+    for temp in w.temps
+        out.push(temp.0)
+
+    out
+end temp_spans
 
 // **A raw pointer into the bytes of a string that may be short is refused where it would outlive
 // them** (`docs/design/short-strings.md § 5.4`). Those bytes are a slot of the frame that took the
