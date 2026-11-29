@@ -2725,6 +2725,47 @@ fpa_path_rest(path: Buf[FStep]) -> Buf[FStep] = tail(path)
 fpa_in_place_types(fx: &Fpa, t: Type, path: Buf[FStep]) -> Option[Buf[Type]] =
     if has_deref(path) then None else types_along(fx, t, path)
 
+// **The types a part read out of the elements of a view may have**, where `path` names one: it walks
+// a value of type `t` in place to a `[]T` it holds, steps once through that view to an element, and
+// walks the element in place from there -- `names[0]` of a `[]string`, `p.tags[i].name` of a struct
+// holding a `[]Tag`. What is read there is a copy of a part of an element, so it views what the
+// element viewed and nothing of the elements' storage. A path through a pointer, a box, or a second
+// view, or one cut short (`~`) before its view, has no answer.
+fpa_element_types(fx: &Fpa, t: Type, path: Buf[FStep]) -> Option[Buf[Type]]
+    var at: usize = 0
+
+    while at < path.len() && path[at].s != "*"
+        if path[at].s == "~" then return None
+
+        at += 1
+
+    if at == path.len() then return None
+
+    var rest: Buf[FStep] = buf()
+
+    for i in at + 1..<path.len()
+        rest.push(path[i])
+
+    if has_deref(rest) then return None
+
+    val views = types_along(fx, t, prefix_of(path, at))
+
+    if views.is_none() then return None
+
+    var out: Buf[Type] = buf()
+
+    for v in views.unwrap()
+        v match
+            Slice(elem, _) -> types_along(fx, *elem, rest) match
+                Some(found) ->
+                    for item in found
+                        out.push(item)
+                None -> return None
+            _ -> return None
+
+    Some(out)
+end fpa_element_types
+
 // Whether every one of these bodies has a summary.
 fpa_covers(fx: &Fpa, funcs: Buf[TFunc]) -> bool
     for f in funcs

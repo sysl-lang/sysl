@@ -1032,7 +1032,8 @@ private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) 
         for i in 0..<args.len()
             // **A string is not among what a trait's method is checked to borrow** (`refuse_borrowed`
             // holds every implementation to its slices only), and which body the call reaches is not
-            // known here, so the strings an argument holds are kept, and its slices are lent as ever.
+            // known here, so the strings an argument holds are kept -- in place, or in the elements of
+            // a view it holds -- and its slices are lent as ever.
             val lent = all_borrowed && !object_declares_kept(keeps.an, texpr_type(recv), slot, i + 1)
             val borrowed = lent && !carries_string(texpr_type(args[i]))
 
@@ -1123,14 +1124,11 @@ end kept_paths
 // **An argument a callee keeps part of has left the frame by that part.** A struct built where it is
 // passed is its fields side by side, so each kept path is followed into the field it enters, and a
 // field no path enters stays lent: `take(Pair(nums[0..<2], name))` to a callee that stores the name
-// moves nothing the slice views. Any other argument is one value -- a named struct's views are joined
-// where it is bound -- and leaves whole, as does one a path keeps whole.
+// moves nothing the slice views. A local bound once to such a struct and never stored into again is
+// the same value, and is followed the same way (`struct_parts`). Any other argument is one value -- a
+// named struct's views are joined where it is bound -- and leaves whole, as does one a path keeps whole.
 private let_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, arg: TExpr, paths: Buf[Buf[FStep]], how: string)
-    var fields: Buf[TExpr] = buf()
-
-    *arg.kind match
-        TStructNew(decl, given) -> if given.len() == decl.fields.len() then fields = given
-        _ -> ()
+    val fields = struct_parts(w, arg).unwrap_or(buf())
 
     var apart = !fields.is_empty()
 
@@ -1199,25 +1197,99 @@ private fields_hold_array(fields: Buf[(string, Type)]) -> bool
     false
 end fields_hold_array
 
-// **What a call through a trait object lets out of an argument: the strings it holds in place.** Every
-// implementation is held to borrowing the slices (`keeps_a_slice`), so only a string can be kept, and
-// a struct built where it is passed is followed to its string fields. Any other argument holding a
-// string leaves whole.
+// **What a call through a trait object lets out of an argument: the strings it holds, in place or in
+// the elements of a view it holds in place.** Every implementation is held to borrowing the slices
+// (`keeps_a_slice`), so only a string can be kept. A struct is followed to its fields where they can
+// be seen: built where it is passed, or bound once to a local that is never stored into again
+// (`struct_parts`). A view whose elements hold strings lets out what its elements view and keeps its
+// array where it is (`elements_of`); a literal's elements are followed one by one. Any other argument
+// holding a string leaves whole.
 private strings_get_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, arg: TExpr, how: string)
-    if !carries_string(texpr_type(arg)) then return
+    val t = texpr_type(arg)
 
-    *arg.kind match
-        TStructNew(decl, given) ->
-            if given.len() == decl.fields.len()
-                for item in given
-                    strings_get_out(p, keeps, w, item, how)
+    if !lends_strings(t) then return
 
-                return
-            end if
+    val parts = struct_parts(w, arg)
+
+    if parts.is_some()
+        for item in parts.unwrap()
+            strings_get_out(p, keeps, w, item, how)
+
+        return
+    end if
+
+    t match
+        Slice(_, _) ->
+            *arg.kind match
+                TBufLit(elems, _) ->
+                    for item in elems
+                        strings_get_out(p, keeps, w, item, how)
+
+                    return
+                _ -> ()
+
+            val out = elements_of(arg).unwrap_or(arg)
+
+            if views(p, keeps, w, out).non_empty() then gets_out(p, keeps, w, out, how)
+            return
         _ -> ()
 
     if views(p, keeps, w, arg).non_empty() then gets_out(p, keeps, w, arg, how)
 end strings_get_out
+
+// Whether an implementation held to its slices may still keep a string out of a value of this type:
+// one it holds in place, or one in the elements of a view it holds in place.
+private lends_strings(t: Type) -> bool = t match
+    Str -> true
+    Slice(elem, _) -> carries_string(*elem)
+    Array(_, elem, _) -> lends_strings(*elem)
+    Struct(d) -> fields_lend_strings(d.fields)
+    Enum(d) ->
+        for item in d.variants
+            if fields_lend_strings(item.fields) then return true
+
+        false
+    _ -> false
+
+private fields_lend_strings(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if lends_strings(item.1) then return true
+
+    false
+end fields_lend_strings
+
+// **The fields of a struct argument, where they can be seen**: one built where it is passed, or a
+// local bound once to one and never stored into or lent out by address again -- the same value either
+// way, so a call through an object judges `t.take(pr)` exactly as it judges `t.take(Pair(…))`. A store
+// into one of the local's fields is an escape of its own already (`escaping_one`), so what the fields
+// were built from is all the local can view.
+private struct_parts(w: &EscapeWalk, arg: TExpr) -> Option[Buf[TExpr]] = *arg.kind match
+    TStructNew(decl, given) -> if given.len() == decl.fields.len() then Some(given) else None
+    TLoad(name, _) ->
+        if ref_place(w, name).is_some() || holds_string(w.rebound, name) then return None
+
+        sole_init(w.body, name) match
+            Some(init) -> struct_parts(w, init)
+            None -> None
+    _ -> None
+
+// The value a local was declared with, where the body declares exactly one local of that name.
+private sole_init(body: Buf[TStmt], name: string) -> Option[TExpr]
+    val found: &InitList = InitList(buf())
+
+    walk_stmts(body, stmt_walk(false, s -> note_init(found, name, s)))
+
+    if found.items.len() == 1 then found.items[0] else None
+end sole_init
+
+struct InitList
+    items: Buf[Option[TExpr]]
+end InitList
+
+private note_init(found: &InitList, name: string, s: TStmt) = s match
+    TVarDecl(n, _, init, _) -> if n == name then found.items.push(Some(init))
+    TRefDecl(n, _, _) -> if n == name then found.items.push(None)
+    _ -> ()
 
 private holds_temp_span(temps: Buf[(Span, string)], at: Span) -> bool
     for temp in temps
@@ -2326,17 +2398,23 @@ end refuse_borrowed
 
 // **Whether `name` lets out a part of its parameter `i`, of type `t`, that can carry a `[]T`.** The
 // rule is about slices, so a parameter is held to it part by part: an implementation handed a struct
-// of a `[]T` and a `string` that keeps the string has kept no slice. Only a part held in place whose
-// type carries no slice is let go -- a string, which the call site takes to be kept (`strings_get_out`)
-// -- so what is kept from behind a view (an element of a `[]string`) still counts, since the call site
-// lends a slice whole.
+// of a `[]T` and a `string` that keeps the string has kept no slice. A part whose type carries no
+// slice is let go -- a string, which the call site takes to be kept (`strings_get_out`) -- whether it
+// is held in place or read out of the elements of a view held in place: `self.held = names[0]` of a
+// `[]string` keeps a copy of an element, which views what the element viewed and nothing of the
+// caller's array, and the call site lets out what the elements view. What is reached through a
+// pointer, a box or a second view still counts.
 private keeps_a_slice(keeps: &KeptParams, name: string, i: usize, t: Type) -> bool
     for path in fpa_let_out_paths(keeps.fx, name, i)
-        fpa_in_place_types(keeps.fx, t, path) match
-            None -> return true
-            Some(found) ->
-                for item in found
-                    if carries_slice(item) then return true
+        val found = fpa_in_place_types(keeps.fx, t, path) match
+            Some(x) -> Some(x)
+            None -> fpa_element_types(keeps.fx, t, path)
+
+        if found.is_none() then return true
+
+        for item in found.unwrap()
+            if carries_slice(item) then return true
+    end for
 
     false
 end keeps_a_slice
