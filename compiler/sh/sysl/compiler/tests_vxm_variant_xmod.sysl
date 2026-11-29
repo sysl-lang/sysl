@@ -9,7 +9,9 @@ import sysl.process.capture
 // enum`): an enum imported by name lends its bare variants to every position that expects it -- an
 // annotated binding, a result, a `return`, and a payload nested in `Err` or `Some` -- exactly as
 // they are lent in the enum's own module. A name the file already has for something else keeps its
-// meaning, and an enum the file never imported lends nothing.
+// meaning, and an enum the file never imported lends nothing to an expression. A pattern needs no
+// import (`reference/patterns.md § The bare-name rule`): its bare names are read against the
+// scrutinee's own enum, wherever that enum was declared.
 
 private vxm_ready() -> bool
     if std_root().is_err()
@@ -74,9 +76,21 @@ private vxm_lib() -> string = raw"""
         Empty
         Full
 
+    enum Shape
+        Dot
+        Ring(r: int)
+
     pick(w: Why) -> int = w match
         Empty -> 0
         Full -> 1
+
+    made(n: int) -> Why = if n == 0 then Empty else Full
+
+    checked(n: int) -> Result[int, Why] = if n == 0 then Err(Empty) else Ok(n)
+
+    found(n: int) -> Option[Why] = if n == 0 then Some(Full) else None
+
+    shaped(n: int) -> Shape = if n == 0 then Dot else Ring(n)
     """
 
 @test("an enum imported by name lends its bare variants to a binding and a result")
@@ -152,3 +166,129 @@ vxm_an_undeclared_variant_is_refused()
 
     assert(said.index_of("error: undefined name 'Gone'").is_some(), said)
     assert(said.index_of("main.sysl:4:18").is_some(), said)
+
+// The arms below are exhaustive with no catch-all: were `Empty` read as a binding, the `Full` arm
+// after it would be dead and the program refused.
+@test("a pattern reads a bare variant against the scrutinee's enum, which the file never imported")
+vxm_a_pattern_needs_no_import()
+    if !vxm_ready() then return
+
+    assert_eq(vxm_ran(raw"""
+        import lib.m.made
+
+        name(n: int) -> string = made(n) match
+            Empty -> "empty"
+            Full -> "full"
+
+        either(n: int) -> string = made(n) match
+            Empty | Full -> "either"
+
+        qualified(n: int) -> string = made(n) match
+            lib.m.Why.Empty -> "empty"
+            lib.m.Why.Full -> "full"
+
+        main()
+            print(name(0), name(1), either(0), qualified(1))
+        """), "empty full either full\n")
+
+@test("and inside an Err or a Some pattern, where the payload's enum is the expected type")
+vxm_a_nested_pattern_needs_no_import()
+    if !vxm_ready() then return
+
+    assert_eq(vxm_ran(raw"""
+        import lib.m.{checked, found}
+
+        why(n: int) -> string = checked(n) match
+            Err(Empty) -> "empty"
+            Err(Full) -> "full"
+            Ok(k) -> "ok " + k.to_string()
+
+        seen(n: int) -> string = found(n) match
+            Some(Full) -> "full"
+            Some(Empty) -> "empty"
+            None -> "none"
+
+        main()
+            print(why(0), why(4), seen(0), seen(1))
+        """), "empty ok 4 full none\n")
+
+@test("a data variant's pattern binds its payload with its enum unimported")
+vxm_a_data_variant_pattern_needs_no_import()
+    if !vxm_ready() then return
+
+    assert_eq(vxm_ran(raw"""
+        import lib.m.shaped
+
+        say(n: int) -> string = shaped(n) match
+            Dot -> "dot"
+            Ring(r) -> "ring " + r.to_string()
+
+        main()
+            print(say(0), say(3))
+        """), "dot ring 3\n")
+
+@test("an expression still needs the enum imported, where a pattern of the same file does not")
+vxm_an_expression_still_needs_the_import()
+    if !vxm_ready() then return
+
+    val said = vxm_err(raw"""
+        import lib.m.{made, pick}
+
+        main()
+            print(pick(Empty))
+            print(made(0) == Full)
+            val ok = made(0) match
+                Empty -> true
+                Full -> false
+            print(ok)
+        """)
+
+    assert(said.index_of("error: undefined name 'Empty'").is_some(), said)
+    assert(said.index_of("main.sysl:4:16").is_some(), said)
+    assert(said.index_of("error: undefined name 'Full'").is_some(), said)
+    assert(said.index_of("main.sysl:5:22").is_some(), said)
+    assert(said.index_of("main.sysl:7").is_none(), said)
+    assert(said.index_of("main.sysl:8").is_none(), said)
+
+@test("a constant of the variant's spelling is the constant in an expression and the variant in a pattern")
+vxm_a_constant_does_not_capture_the_pattern()
+    if !vxm_ready() then return
+
+    assert_eq(vxm_ran(raw"""
+        import lib.m.made
+
+        val Empty = 7
+
+        name(n: int) -> string = made(n) match
+            Empty -> "empty"
+            Full -> "full"
+
+        main()
+            print(name(0), name(1), Empty)
+        """), "empty full 7\n")
+
+@test("a standard enum's variant matches unimported, and is refused unimported in an expression")
+vxm_a_standard_enum_follows_the_same_split()
+    if !vxm_ready() then return
+
+    assert_eq(vxm_ran(raw"""
+        import sysl.fs.read_text
+
+        kind(at: string) -> string = read_text(at) match
+            Err(NotFound) -> "missing"
+            Err(_) -> "other"
+            Ok(_) -> "read"
+
+        main()
+            print(kind("/no/such/sysl-vxm/file"))
+        """), "missing\n")
+
+    val said = vxm_err(raw"""
+        import sysl.fs.read_text
+
+        main()
+            print(read_text("/no/such/sysl-vxm/file").unwrap_err() == NotFound)
+        """)
+
+    assert(said.index_of("error: undefined name 'NotFound'").is_some(), said)
+    assert(said.index_of("main.sysl:4:63").is_some(), said)

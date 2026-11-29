@@ -1787,7 +1787,9 @@ print(open_it(false).unwrap_err().code(), clash.code(), open_it(true).unwrap())
 
 A name the file already uses for something else — its own function `NotFound()`, say — keeps that
 meaning, and an enum the file has not imported contributes no bare names; `sysl.fs.IoError.NotFound`
-is the spelling that needs no import.
+is the spelling that needs no import. A pattern needs no import either: its bare names are read
+against the scrutinee's own enum by [the bare-name rule](/reference/patterns/#the-bare-name-rule), so
+`Err(NotFound) ->` matches what `read_text` answers in a file that imports only `read_text`.
 
 As in Rust, a variant is namespaced under its enum; unlike Rust, a use site does not need
 `Shape::Circle` or a `use Shape::*`.
