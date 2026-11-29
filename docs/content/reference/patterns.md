@@ -60,7 +60,7 @@ Two evaluation guarantees:
 | `else` arm | `else …` | anything; the catch-all spelling in tail position |
 | literal | `0`, `'a'`, `"hi"`, `true` | a value equal to the literal |
 | literal, converted | `u8(';')`, `i32(-1)`, `u16(0x41)` | a value equal to the literal, converted as the expression `u8(';')` would be |
-| range | `3..7`, `0..<10`, `'a'..'z'`, `u8('a')..u8('z')`, `i8::Min..-1` | a value in the range |
+| range | `3..7`, `0..<10`, `'a'..'z'`, `u8('a')..u8('z')`, `i8::Min..-1`, `` `LO`..`HI` `` | a value in the range |
 | bind | `r`, `other` | anything, and binds it to the name |
 | variant | `Circle(r)`, `Empty`, `Shape.Empty` | that variant, binding each sub-pattern to a field |
 | nested | `Wrap(Val(v))` | a variant whose payload itself matches a sub-pattern |
@@ -255,6 +255,27 @@ Three consequences follow. A quoted name that resolves to nothing is a diagnosti
 `const` still folds to its literal, so quoting one changes only how the arm reads. And a run-time
 equality contributes nothing to exhaustiveness, so an arm written this way never covers a case and a
 catch-all is still required.
+
+**A quoted name may stand as either bound of a range**, beside a literal or a type's bound, after
+`is` as in an arm. The bound is whatever the name holds when the match runs, so a range over a `val`
+covers nothing for exhaustiveness either:
+
+```sysl
+val LO = 2
+val HI = 5
+
+size(n: int) -> string = n match
+    `LO`..<`HI` -> "inside"
+    `HI`..9     -> "upper"
+    else "outside"
+
+main()
+    print(size(3), size(7), size(0), 4 is `LO`..`HI`)
+```
+
+```output
+inside upper outside true
+```
 
 It cannot appear in a binding, where there is no other arm to take when the value differs:
 
