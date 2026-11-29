@@ -1,0 +1,226 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// A body written `= value` whose function hands back `unit` by what its signature says -- a written
+// `-> unit`, a trait's member that writes no result, an `impl` member taking the `unit` of the trait
+// member it supplies -- must come to `unit` itself, since nothing would receive its value
+// (`reference/declarations.md § The result type`). A body that comes to `unit`, a block body whose
+// last line is a value, and a result read off the body are as they were.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private udv_ready() -> bool = std_root().is_ok() && clang_available()
+
+private udv_root(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-udv").unwrap(), "//", "/")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end udv_root
+
+// What the program prints, or the report it was refused with.
+private udv_ran(text: string) -> string
+    val root = udv_root(text)
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = replace_all(failure_text(why), s"$root/", "")
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end udv_ran
+
+private udv_prints(text: string, want: string)
+    if !udv_ready() then return
+
+    assert_eq(udv_ran(text), want)
+
+// Refused with exactly `message`, first and alone, at `main.sysl:<at>`.
+private udv_refused(text: string, message: string, at: string)
+    if !udv_ready() then return
+
+    val root = udv_root(text)
+
+    val said = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+
+    val out = replace_all(said, s"$root/", "")
+    val head = s"error: $message"
+    val place = s"--> main.sysl:$at\n"
+
+    assert(out.starts_with(head) && out.contains(place) &&
+           !out[head.bytes.len..<out.bytes.len].contains("error: "),
+           s"expected one report starting\n$head\nlocated at $place\ngot\n$out")
+end udv_refused
+
+private udv_trait_said(name: string, ty: string) -> string =
+    s"'Plain.$name' would discard the $ty its '=' body yields: a trait's member hands back only the " +
+        s"result it writes — write it, '$name(…) -> $ty'"
+
+private udv_written_said(name: string, short: string, ty: string) -> string =
+    s"'$name' would discard the $ty its '=' body yields: its result is written as 'unit' — write the " +
+        s"one it hands back, '$short(…) -> $ty', or write the body as a block"
+
+private udv_held_said(name: string, short: string, ty: string) -> string =
+    s"'$name' would discard the $ty its '=' body yields: it supplies a trait's member that hands " +
+        s"back 'unit' — write the result on the trait's member, '$short(…) -> $ty'"
+
+// -- a trait's member that writes no result ------------------------------------------------------
+
+@test("a generic trait default written = value with no result is refused, not run as unit")
+udv_generic_default() =
+    udv_refused("trait Plain\n    plain[U](self, u: U) = u\n\nstruct S\n    x: int\n\nimpl Plain for S\n\n" +
+                "print(S(1).plain(5))\n", udv_trait_said("plain", "U"), "2:5")
+
+@test("a non-generic trait default written = value with no result is refused")
+udv_plain_default() =
+    udv_refused("trait Plain\n    plain(self, u: int) = u\n\nstruct S\n    x: int\n\nimpl Plain for S\n\n" +
+                "print(S(1).plain(5))\n", udv_trait_said("plain", "int"), "2:5")
+
+@test("a trait default yielding a string is refused")
+udv_string_default() =
+    udv_refused("trait Plain\n    plain(self) = \"w\"\n\nstruct S\n    x: int\n\nimpl Plain for S\n\n" +
+                "print(S(1).plain())\n", udv_trait_said("plain", "string"), "2:5")
+
+@test("a trait default yielding a struct is refused")
+udv_struct_default() =
+    udv_refused("struct P\n    v: int\n\ntrait Plain\n    plain(self) = P(self.n())\n    n(self) -> int\n\n" +
+                "struct S\n    x: int\n\nimpl Plain for S\n    n(self) -> int = self.x\n\nprint(S(1).plain())\n",
+                udv_trait_said("plain", "P"), "5:5")
+
+@test("a trait default calling another default that hands back a value is refused")
+udv_default_calls_default() =
+    udv_refused("trait Plain\n    twice(self) -> int = 2\n    plain(self) = self.twice()\n\nstruct S\n    x: int\n\n" +
+                "impl Plain for S\n\nprint(S(1).plain())\n", udv_trait_said("plain", "int"), "3:5")
+
+@test("a trait default no type inherits is refused all the same")
+udv_default_uninherited() =
+    udv_refused("trait Plain\n    plain(self, u: int) = u\n\nprint(1)\n", udv_trait_said("plain", "int"), "2:5")
+
+@test("a trait default two types inherit is refused once, by the trait's name")
+udv_default_two_types() =
+    udv_refused("trait Plain\n    plain(self, u: int) = u\n\nstruct S\n    x: int\n\nstruct R\n    y: int\n\n" +
+                "impl Plain for S\nimpl Plain for R\n\nprint(S(1).plain(2), R(3).plain(4))\n",
+                udv_trait_said("plain", "int"), "2:5")
+
+@test("a trait default reached through a trait object is refused at its declaration")
+udv_default_through_object() =
+    udv_refused("trait Plain\n    plain(self, u: int) = u\n\nstruct S\n    x: int\n\nimpl Plain for S\n\n" +
+                "val p: &Plain = S(1)\n\nprint(p.plain(5))\n", udv_trait_said("plain", "int"), "2:5")
+
+// -- an `impl` member taking the trait's `unit` ---------------------------------------------------
+
+@test("an override of a unit default written = value is refused, the result belonging to the trait")
+udv_override() =
+    udv_refused("trait Plain\n    over[U](self, u: U) = print(1)\n\nstruct S\n    x: int\n\nimpl Plain for S\n" +
+                "    override over[U](self, u: U) = u\n\nS(1).over(7)\n", udv_held_said("S.over", "over", "U"),
+                "8:14")
+
+@test("an impl member supplying a required unit member with = value is refused")
+udv_supplied_required() =
+    udv_refused("trait Show\n    show(self)\n\nstruct S\n    v: int\n\nimpl Show for S\n    show(self) = self.v\n\n" +
+                "S(1).show()\n", udv_held_said("S.show", "show", "int"), "8:5")
+
+// -- a written `-> unit` --------------------------------------------------------------------------
+
+@test("a free function written -> unit whose = body yields an int is refused")
+udv_written_free() =
+    udv_refused("f(u: int) -> unit = u\n\nf(1)\n", udv_written_said("f", "f", "int"), "1:1")
+
+@test("a member written -> unit whose = body yields a field is refused")
+udv_written_member() =
+    udv_refused("struct S\n    x: int\n\n    m(self) -> unit = self.x\n\nS(1).m()\n",
+                udv_written_said("S.m", "m", "int"), "4:5")
+
+@test("a result written () is unit as -> unit is")
+udv_written_parens() =
+    udv_refused("f(u: int) -> () = u\n\nf(1)\n", udv_written_said("f", "f", "int"), "1:1")
+
+@test("a generic written -> unit is refused though nothing calls it")
+udv_written_generic() =
+    udv_refused("f[U](u: U) -> unit = u\n\nprint(1)\n", udv_written_said("f", "f", "U"), "1:1")
+
+@test("a block under = is the = form, and is refused as one")
+udv_written_block() =
+    udv_refused("f(u: int) -> unit =\n    val v = u + 1\n\n    v\n\nf(1)\n", udv_written_said("f", "f", "int"),
+                "1:1")
+
+@test("a written trait member result of unit is refused as a written -> unit")
+udv_written_trait_member() =
+    udv_refused("trait Plain\n    plain(self, u: int) -> unit = u\n\nprint(1)\n",
+                udv_written_said("Plain.plain", "plain", "int"), "2:5")
+
+@test("a function of a file that runs statements, reading the file's own var, is refused")
+udv_written_entry_storage() =
+    udv_refused("var n = 0\n\nbump() -> int = n := n + 1\n\ntick() -> unit = bump()\n\ntick()\n",
+                udv_written_said("tick", "tick", "int"), "5:1")
+
+@test("a nested function capturing a local of its frame is refused")
+udv_written_nested() =
+    udv_refused("main()\n    val k = 4\n\n    peek() -> unit = k\n\n    peek()\n",
+                udv_written_said("peek", "peek", "int"), "4:5")
+
+@test("a nested function whose = body is unit is accepted in its frame")
+udv_nested_unit() =
+    udv_prints("main()\n    var k = 4\n\n    bump() -> unit = k += 1\n    show() -> unit = print(k)\n\n" +
+               "    bump()\n    show()\n", "5\n")
+
+// -- what is as it was ----------------------------------------------------------------------------
+
+@test("a block body with no = whose last line is a value still discards it")
+udv_block_discards() =
+    udv_prints("f(u: int) -> unit\n    u\n\ng(u: int)\n    u + 1\n\nprint(f(1) == (), g(2) == ())\n", "true true\n")
+
+@test("a = body that comes to unit is accepted wherever the signature says unit")
+udv_unit_bodies() =
+    udv_prints("var n = 0\n\nf() -> unit = print(\"f\")\ng() -> unit = n += 1\nh() -> unit = ()\n" +
+               "k(b: bool) -> unit = if b then print(\"k\") else n += 10\n\n" +
+               "trait Plain\n    hi(self) = print(\"hi\")\n    calls(self) = self.hi()\n\nstruct S\n    x: int\n\n" +
+               "impl Plain for S\n\nf()\ng()\nh()\nk(true)\nk(false)\nS(1).calls()\nprint(n)\n",
+               "f\nk\nhi\n11\n")
+
+@test("a trait member writing its result hands back the body's value, generic and plain, through an object too")
+udv_written_result() =
+    udv_prints("struct P\n    v: int\n\ntrait Plain\n    plain[U](self, u: U) -> U = u\n    mono(self, u: int) -> int = u\n" +
+               "    word(self) -> string = \"w\"\n    pt(self) -> P = P(3)\n    calls[U](self, u: U) -> U = self.plain(u)\n\n" +
+               "struct S\n    x: int\n\nimpl Plain for S\n\nval s = S(1)\nval o: &Plain = S(2)\n\n" +
+               "print(s.plain(5), s.mono(6), s.word(), s.pt().v, s.calls(\"c\"), o.mono(7))\n",
+               "5 6 w 3 c 7\n")
+
+@test("a result read off the body is the body's, free, inherent and generic")
+udv_inferred_kept() =
+    udv_prints("free[U](u: U) = u\n\nstruct R\n    x: int\n\n    inh[U](self, u: U) = u\n    m(self) = self.x\n\n" +
+               "print(free(10), R(1).inh(11), R(12).m())\n", "10 11 12\n")
+
+@test("a written result that a type parameter fixes at unit hands back its body's value")
+udv_param_at_unit() =
+    udv_prints("ident[T](x: T) -> T = x\n\nstruct B[T]\n    v: T\n\n    get(self) -> T = self.v\n\n" +
+               "print(ident(()) == (), B(()).get() == (), ident(4))\n", "true true 4\n")
+
+@test("an impl member with no result supplying a trait's int member takes the trait's int")
+udv_supplied_int() =
+    udv_prints("trait Sized\n    size(self) -> u8\n\nstruct S\n    v: int\n\nimpl Sized for S\n    size(self) = 255\n\n" +
+               "print(S(1).size())\n", "255\n")
+
+@test("an override whose = body is unit keeps working")
+udv_override_unit() =
+    udv_prints("trait Plain\n    over(self) = print(1)\n\nstruct S\n    x: int\n\nimpl Plain for S\n" +
+               "    override over(self) = print(self.x)\n\nS(7).over()\n", "7\n")

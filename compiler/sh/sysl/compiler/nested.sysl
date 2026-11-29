@@ -515,7 +515,7 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
 
     // **The reading that is finding out what the body produces expects nothing of it**: that is the
     // question being asked (`nested_result_type`).
-    val own = is_inferred_result(d.ret_type) && a.results.for_body == fname
+    val own = (is_inferred_result(d.ret_type) || owes_unit_value(a, d)) && a.results.for_body == fname
     val written = if own then None else d.ret_type.map(w -> resolve_result(a, f.scope, w, subst))
     val ret = if own then Unknown else body_result(d, declared_result_type(written))
 
@@ -525,7 +525,13 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
     val split = contract_length(d.body)
     val contract = analyze_contract(inner, decl_anchor(d), d.body, split, ret, false)
     val rest = statements_from(d.body, split)
-    val block = if own then own_result_block(inner, rest) else typed_body(inner, d, rest, ret)
+
+    // A body owing `unit` by its signature is read for its value in its own frame, where what it
+    // captures is bound.
+    if !own && ret == Unit && owes_unit_value(a, d) then
+        refuse_discarded_value(inner, d, nested_result_type(a, f, fname, d, subst))
+
+    val block = if own then own_result_block(inner, rest) else typed_body(inner, d, rest, ret, true)
 
     // A write to a by-value parameter nothing reads afterwards (`lost_writes.sysl`).
     if !own then check_lost_writes(inner, params, block, contract.1)

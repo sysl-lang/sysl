@@ -1045,6 +1045,11 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
 
     val contract = analyze_contract(cx, decl_anchor(d), d.body, split, ret)
     val rest = statements_from(d.body, split)
+
+    // Told here too, and kept, so a default no type inherits and a generic nothing calls are held to
+    // it as well.
+    if ret == Unit && owes_unit_value(a, d) then refuse_discarded_value(cx, d, body_value_type(a, scope, d))
+
     val body = body_block(cx, rest, ret)
 
     // A generic body's lost writes are told here, once, as its dropped `Result`s are
@@ -1494,9 +1499,69 @@ end body_block
 
 // A declaration's body, read against its result -- or, where the result was to be read off the body
 // and could not be, read as that reading read it, so what stopped it is what the reader is told.
-typed_body(cx: &Analyzer, d: FuncDecl, rest: Buf[Stmt], ret: Type) -> TBlock =
-    if ret == Unknown && is_inferred_result(d.ret_type) then own_result_block(cx, rest)
-    else body_block(cx, rest, ret)
+//
+// `in_frame` is a nested function's body, whose value is read in its frame before it comes here
+// (`nested.sysl`).
+typed_body(cx: &Analyzer, d: FuncDecl, rest: Buf[Stmt], ret: Type, in_frame: bool = false) -> TBlock
+    if ret == Unknown && is_inferred_result(d.ret_type) then return own_result_block(cx, rest)
+
+    if !in_frame && ret == Unit && owes_unit_value(cx.an, d) then
+        refuse_discarded_value(cx, d, body_value_type(cx.an, cx.scope, d))
+
+    body_block(cx, rest, ret)
+end typed_body
+
+// Whether a body written `= value` hands back `unit` by what the signature says rather than by what
+// the body comes to: a written `-> unit`, a trait's member (which states its result, so writes
+// none for `unit`), or an `impl` member taking the `unit` of the trait member it supplies. A result
+// read off the body is `unit` only where the body is, and a `@test` function and a hook return nothing
+// whatever their body comes to.
+owes_unit_value(a: &Analysis, d: FuncDecl) -> bool
+    if !d.marks.equals_body || d.test.is_some() || d.hook.is_some() then return false
+
+    if d.ret_type.is_none() then return true
+    if is_inferred_result(d.ret_type) then return result_held(a, d.ret_type)
+
+    written_unit(d.ret_type.unwrap())
+end owes_unit_value
+
+// Whether a written result says `unit` itself -- `-> unit` or `-> ()` -- rather than being a type
+// parameter some instantiation fixes at `unit`: `unwrap_or(self, default: T) -> T = …` at
+// `Result[unit, E]` hands back the value its body yields.
+private written_unit(t: TypeRef) -> bool = *t.kind match
+    NamedType(name, args) -> name == "unit" && args.is_empty()
+    TupleType(parts, _) -> parts.is_empty()
+    _ -> false
+
+// **A body written `= value` whose function hands back `unit` must come to `unit`**: the value is
+// what `=` says the function is for, and with nothing to receive it, it would be dropped without a
+// word (`reference/declarations.md § The result type`). `got` is the body read for its value as a
+// result left to it would be, and taken back; the real reading follows, in statement position.
+// Anchored at the declaration, since the signature and the body disagreeing is the mistake. Read at a
+// generic's definition the complaint is kept, as no type argument could repair it.
+refuse_discarded_value(cx: &Analyzer, d: FuncDecl, got: Type)
+    if got == Unit || got == Never || mentions_unknown(got) then return
+
+    // A trait's default is told about by the trait's name, whichever type's copy is being read.
+    val name = cx.an.tables.members.default_origin.get(d.name).unwrap_or(d.name)
+    val short = name.last_index_of(".") match
+        Some(dot) -> name[dot + 1..<name.bytes.len]
+        None -> name
+    val shown = type_show(got)
+    val why = if d.ret_type.is_none() then
+        s"a trait's member hands back only the result it writes — write it, '$short(…) -> $shown'"
+    elif is_inferred_result(d.ret_type) then
+        s"it supplies a trait's member that hands back 'unit' — write the result on the trait's " +
+            s"member, '$short(…) -> $shown'"
+    else s"its result is written as 'unit' — write the one it hands back, '$short(…) -> $shown', " +
+        "or write the body as a block"
+    val message = s"'$name' would discard the $shown its '=' body yields: $why"
+    val at = decl_anchor(d)
+
+    if cx.at_definition then cx.an.bound_fault(cx.scope, at, message)
+
+    cx.fault(at, message)
+end refuse_discarded_value
 
 // What a function hands back: the tuple a result list lays out as, and `unit` where none was
 // written.
