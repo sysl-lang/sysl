@@ -29,6 +29,22 @@ whose subject is a generic type or a composed shape applied to them; a **member*
 over types of its own beyond its type's; and a **trait**, which is then a family of promises rather
 than one. All three are on [traits](/reference/traits/).
 
+**Every parameter in one list takes a name of its own**, whatever declaration writes the list and
+whatever kind each parameter is — a type, a [value](#a-parameter-may-stand-for-a-value) or a
+[pack](#a-parameter-may-stand-for-a-list-of-types). A member may not reuse a name its type's block
+already declares either. A function's ordinary parameter, `f[T](T: int)`, is in another namespace
+and may share a type parameter's name.
+
+```sysl
+twice[U, U](a: U) -> U = a
+
+print(twice(1))
+```
+
+```error
+'U' is already a parameter of this list
+```
+
 ## `[]` means type application in a type, indexing in an expression
 
 Square brackets are reused for two things, disambiguated by **position**, with no new token:
