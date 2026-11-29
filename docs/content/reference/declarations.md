@@ -1128,7 +1128,7 @@ print(S(1).plain(5))
 ```
 
 ```error
-'Plain.plain' would discard the U its '=' body yields: a trait's member hands back only the result it writes — write it, 'plain(…) -> U'
+'Plain.plain' would discard the U its '=' body yields: a trait's member hands back only the result it writes — write it, 'plain(…) -> U', or write the body as a block
 ```
 
 ```sysl
@@ -1148,6 +1148,47 @@ S(1).greet()
 ```output
 5
 hi
+```
+
+An `impl` member supplying a trait's `unit` member is held to the same rule. It is told to write the
+result on the trait's member only where the trait is the project's own; a trait of the standard
+library or of a dependency is not the reader's to change — and `Drop`'s member hands back `unit` in
+any case — so the advice is the block body:
+
+```sysl
+struct Handle
+    fd: int
+
+impl Drop for Handle
+    drop(*self) = self.fd
+
+val h = Handle(3)
+print(h.fd)
+```
+
+```error
+'Handle.drop' would discard the int its '=' body yields: it supplies a member of trait 'Drop' that hands back 'unit' — write the body as a block
+```
+
+```sysl
+struct Handle
+    fd: int
+
+impl Drop for Handle
+    drop(*self)
+        print("closing")
+        self.fd
+
+f()
+    val h = Handle(3)
+    print(h.fd)
+
+f()
+```
+
+```output
+3
+closing
 ```
 
 A written `-> unit` is held to the same rule; the block form keeps a value-yielding last line for its

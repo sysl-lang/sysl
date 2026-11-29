@@ -73,15 +73,53 @@ end udv_refused
 
 private udv_trait_said(name: string, ty: string) -> string =
     s"'Plain.$name' would discard the $ty its '=' body yields: a trait's member hands back only the " +
-        s"result it writes — write it, '$name(…) -> $ty'"
+        s"result it writes — write it, '$name(…) -> $ty', or write the body as a block"
 
 private udv_written_said(name: string, short: string, ty: string) -> string =
     s"'$name' would discard the $ty its '=' body yields: its result is written as 'unit' — write the " +
         s"one it hands back, '$short(…) -> $ty', or write the body as a block"
 
-private udv_held_said(name: string, short: string, ty: string) -> string =
-    s"'$name' would discard the $ty its '=' body yields: it supplies a trait's member that hands " +
-        s"back 'unit' — write the result on the trait's member, '$short(…) -> $ty'"
+// An `impl` member supplying a member of the project's own trait: the trait's member may be changed.
+private udv_held_said(name: string, trait_name: string, short: string, ty: string) -> string =
+    s"'$name' would discard the $ty its '=' body yields: it supplies a member of trait '$trait_name' " +
+        s"that hands back 'unit' — write the result on the trait's member, '$short(…) -> $ty', or " +
+        "write the body as a block"
+
+// One supplying a member of a trait the project does not declare -- the standard library's or a
+// dependency's -- which is not the reader's to change.
+private udv_foreign_said(name: string, trait_name: string, ty: string) -> string =
+    s"'$name' would discard the $ty its '=' body yields: it supplies a member of trait '$trait_name' " +
+        "that hands back 'unit' — write the body as a block"
+
+// A program depending by path on a package `lib` whose module `sh.x.lib` holds `decls`, refused with
+// exactly `message`, first and alone, at `main.sysl:<at>`.
+private udv_dep_refused(decls: string, program: string, message: string, at: string)
+    if !udv_ready() then return
+
+    val dep = replace_all(make_temp_dir("sysl-udv-dep").unwrap(), "//", "/")
+    val root = udv_root(program)
+
+    write_text(s"$dep/sysl.hocon", "package { name = \"lib\", version = \"0.1.0\" }\n").unwrap()
+    make_dir_all(s"$dep/sh/x/lib").unwrap()
+    write_text(s"$dep/sh/x/lib/lib.sysl", s"module sh.x.lib\n\n$decls").unwrap()
+    write_text(s"$root/sysl.hocon",
+               s"package { name = \"app\", version = \"0.1.0\" }\ndependencies { lib { path = \"$dep\" } }\n").unwrap()
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$root/built")) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> ""
+
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(dep).unwrap_or(())
+
+    val out = replace_all(said, s"$root/", "")
+    val head = s"error: $message"
+    val place = s"--> main.sysl:$at\n"
+
+    assert(out.starts_with(head) && out.contains(place) &&
+           !out[head.bytes.len..<out.bytes.len].contains("error: "),
+           s"expected one report starting\n$head\nlocated at $place\ngot\n$out")
+end udv_dep_refused
 
 // -- a trait's member that writes no result ------------------------------------------------------
 
@@ -131,13 +169,67 @@ udv_default_through_object() =
 @test("an override of a unit default written = value is refused, the result belonging to the trait")
 udv_override() =
     udv_refused("trait Plain\n    over[U](self, u: U) = print(1)\n\nstruct S\n    x: int\n\nimpl Plain for S\n" +
-                "    override over[U](self, u: U) = u\n\nS(1).over(7)\n", udv_held_said("S.over", "over", "U"),
-                "8:14")
+                "    override over[U](self, u: U) = u\n\nS(1).over(7)\n",
+                udv_held_said("S.over", "Plain", "over", "U"), "8:14")
 
 @test("an impl member supplying a required unit member with = value is refused")
 udv_supplied_required() =
     udv_refused("trait Show\n    show(self)\n\nstruct S\n    v: int\n\nimpl Show for S\n    show(self) = self.v\n\n" +
-                "S(1).show()\n", udv_held_said("S.show", "show", "int"), "8:5")
+                "S(1).show()\n", udv_held_said("S.show", "Show", "show", "int"), "8:5")
+
+@test("a member of the project's trait declared in another of its modules may still change the trait")
+udv_supplied_other_module()
+    if !udv_ready() then return
+
+    val root = udv_root("import shapes.Show\n\nstruct S\n    v: int\n\nimpl Show for S\n    show(self) = self.v\n\n" +
+                        "S(1).show()\n")
+
+    make_dir_all(s"$root/shapes").unwrap()
+    write_text(s"$root/shapes/shapes.sysl", "module shapes\n\ntrait Show\n    show(self)\n").unwrap()
+
+    val said = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+
+    val want = s"error: ${udv_held_said("S.show", "shapes.Show", "show", "int")}"
+
+    assert(replace_all(said, s"$root/", "").starts_with(want), s"expected\n$want\ngot\n$said")
+end udv_supplied_other_module
+
+@test("Drop's member supplied with = value is told to write a block, the trait being the library's")
+udv_supplied_drop() =
+    udv_refused("struct S\n    v: int\n\nimpl Drop for S\n    drop(*self) = self.v\n\nval s = S(1)\nprint(s.v)\n",
+                udv_foreign_said("S.drop", "Drop", "int"), "5:5")
+
+@test("Drop's member supplied with = value calling a C function that hands back a value is told the same")
+udv_supplied_drop_extern() =
+    udv_refused("extern \"abs\" c_abs(x: i32) -> i32\n\nstruct S\n    v: i32\n\nimpl Drop for S\n" +
+                "    drop(*self) = c_abs(self.v)\n\nval s = S(1)\nprint(s.v)\n",
+                udv_foreign_said("S.drop", "Drop", "int"), "7:5")
+
+@test("a library trait's unit member other than Drop's supplied with = value is told to write a block")
+udv_supplied_display() =
+    udv_refused("struct S\n    v: int\n\nimpl Display for S\n    display(self, out: *Writer, fmt: FormatSpec) = self.v\n\n" +
+                "print(S(1))\n", udv_foreign_said("S.display", "Display", "int"), "5:5")
+
+@test("Drop's member written as a block whose last line is a value is accepted, and runs")
+udv_drop_block() =
+    udv_prints("struct S\n    v: int\n\nimpl Drop for S\n    drop(*self)\n        print(\"dropped\")\n" +
+               "        self.v\n\nf()\n    val s = S(1)\n    print(s.v)\n\nf()\n", "1\ndropped\n")
+
+@test("a dependency's trait's unit member supplied with = value is told to write a block")
+udv_supplied_dependency() =
+    udv_dep_refused("trait Show\n    show(self)\n",
+                    "import sh.x.lib.Show\n\nstruct S\n    v: int\n\nimpl Show for S\n    show(self) = self.v\n\n" +
+                    "S(1).show()\n", udv_foreign_said("S.show", "Show", "int"), "7:5")
+
+@test("an override of a dependency's unit default with = value is told to write a block")
+udv_override_dependency() =
+    udv_dep_refused("trait Show\n    show(self) = print(1)\n",
+                    "import sh.x.lib.Show\n\nstruct S\n    v: int\n\nimpl Show for S\n    override show(self) = self.v\n\n" +
+                    "S(1).show()\n", udv_foreign_said("S.show", "Show", "int"), "7:14")
 
 // -- a written `-> unit` --------------------------------------------------------------------------
 
