@@ -2149,6 +2149,19 @@ dependencies {
 }
 ```
 
+**A dependency is a library, never a program**, whichever of the three names it, and a `dev_dependencies`
+entry included. A file at a project's root is in the anonymous root module, and one that begins a
+program — declaring `main`, exporting a function as `main`, or carrying statements that run — would
+be a second beginning in every program depending on it, so the package is refused when its tree is
+read:
+
+```text
+'emu' is a program (its main.sysl declares 'main'), so it cannot be a dependency — move what others need into a library package, and have the program depend on it too
+```
+
+A root file that only declares begins nothing and is no reason to refuse, and neither is a
+`main.sysl` under `testdata/`, which no build reads.
+
 `sysl build` fetches whatever the machine has not got, so adding a dependency is an edit to this file
 and nothing else. Fetched packages are cached under the machine's cache directory and shared by every
 project on it.

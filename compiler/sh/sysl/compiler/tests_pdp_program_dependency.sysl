@@ -1,0 +1,222 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// **A program is no dependency.** A package whose root holds a file that begins a program -- a `main`,
+// a function exported as `main`, statements that run -- is refused as a dependency, naming it, in
+// every way a dependency is reached: a workspace member, a member as a dev dependency, a path and a
+// coordinate. The axes are how the dependency is named (workspace, dev, path, coordinate) and how its
+// root file begins a program (`main`, an export as `main`, statements); the neighbours are a package
+// whose root file only declares, and a library carrying a `main.sysl` fixture under `testdata/`,
+// both of which are still dependencies.
+
+private pdp_ready() -> bool = std_root().is_ok() && clang_available()
+
+private pdp_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private pdp_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end pdp_write
+
+private pdp_package(name: string, rest: string) -> string =
+    s"package { name = \"$name\", version = \"0.1.0\" }\n$rest"
+
+// A package `tool` at `dir`: the module `tool` holding `double`, and beside it at the root `root_file`
+// holding `root_text`, where `root_file` is not empty.
+private pdp_tool(dir: string, root_file: string, root_text: string)
+    pdp_write(dir, "sysl.hocon", pdp_package("tool", ""))
+    pdp_write(dir, "tool/tool.sysl", "module tool\n\ndouble(n: int) -> int = n * 2\n")
+
+    if !root_file.is_empty() then pdp_write(dir, root_file, root_text)
+end pdp_tool
+
+// A program that prints `tool.double(21)`, depending on `tool` by `entry`.
+private pdp_app(dir: string, entry: string)
+    pdp_write(dir, "sysl.hocon", pdp_package("app", entry))
+    pdp_write(dir, "main.sysl", "print(tool.double(21))\n")
+end pdp_app
+
+// A workspace of `app` and `tool`, `app` naming `tool` in `block` (`dependencies` or
+// `dev_dependencies`), and `tool` a program by its `main.sysl`.
+private pdp_workspace(block: string, root_file: string, root_text: string) -> string
+    val ws = pdp_temp("sysl-pdp-ws")
+
+    pdp_write(ws, "sysl.hocon", "workspace = [\"app\", \"tool\"]\n")
+    pdp_tool(s"$ws/tool", root_file, root_text)
+    pdp_app(s"$ws/app", s"$block { tool { workspace = true } }\n")
+    ws
+end pdp_workspace
+
+private pdp_main_text() -> string = "main()\n    print(tool.double(1))\n"
+
+// What the program a build of `root` makes prints, or what stopped it.
+private pdp_run(root: string) -> string
+    val out_dir = pdp_temp("sysl-pdp-exe")
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    said
+end pdp_run
+
+// The whole driver: the status and every line said.
+private pdp_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end pdp_cli
+
+private pdp_refusal(file: string, begins: string) -> string =
+    s"'tool' is a program (its $file $begins), so it cannot be a dependency — move what others need " +
+    "into a library package, and have the program depend on it too"
+
+private pdp_refused_with(said: string, file: string, begins: string)
+    assert(said.index_of(pdp_refusal(file, begins)).is_some(), said)
+    assert(said.index_of("already declares it").is_none(), said)
+end pdp_refused_with
+
+@test("pdp: a workspace member that is a program is refused as a dependency, naming it")
+pdp_workspace_member()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "main.sysl", pdp_main_text())
+
+    pdp_refused_with(pdp_run(s"$ws/app"), "main.sysl", "declares 'main'")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_workspace_member
+
+@test("pdp: and as a dev dependency, by the test build that reads it")
+pdp_workspace_dev_member()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dev_dependencies", "main.sysl", pdp_main_text())
+    val (code, said) = pdp_cli(["sysl", "test", s"$ws/app"])
+
+    assert(code != Fine, said)
+    pdp_refused_with(said, "main.sysl", "declares 'main'")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_workspace_dev_member
+
+@test("pdp: a dev dependency on a program does not reach an ordinary build")
+pdp_dev_member_ordinary_build()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dev_dependencies", "main.sysl", pdp_main_text())
+
+    pdp_write(s"$ws/app", "main.sysl", "print(42)\n")
+    assert_eq(pdp_run(s"$ws/app"), "42\n")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_dev_member_ordinary_build
+
+@test("pdp: a path dependency on a program is refused")
+pdp_path_dependency()
+    if !pdp_ready() then return
+
+    val dir = pdp_temp("sysl-pdp-path")
+
+    pdp_tool(s"$dir/tool", "main.sysl", pdp_main_text())
+    pdp_app(s"$dir/app", "dependencies { tool { path = \"../tool\" } }\n")
+    pdp_refused_with(pdp_run(s"$dir/app"), "main.sysl", "declares 'main'")
+    remove_dir_all(dir).unwrap_or(())
+end pdp_path_dependency
+
+@test("pdp: a fetched package that is a program is refused")
+pdp_coordinate_dependency()
+    if !pdp_ready() then return
+
+    val app = pdp_temp("sysl-pdp-fetched")
+    val coordinate = "github.com/e/tool"
+    val at = s"$app/vendor/$coordinate/@v0.1.0"
+
+    pdp_tool(at, "main.sysl", pdp_main_text())
+    write_text(s"$at.hash", s"${tree_hash(at).unwrap()}\n").unwrap()
+    pdp_app(app, s"dependencies { tool { git = \"$coordinate\", version = \"0.1.0\" } }\n")
+    pdp_refused_with(pdp_run(app), "main.sysl", "declares 'main'")
+    remove_dir_all(app).unwrap_or(())
+end pdp_coordinate_dependency
+
+// A library has no beginning of its own for the dependency's to collide with, so its suite ran before
+// this refusal; every program depending on the library would have met the second `main` instead.
+@test("pdp: a library depending on a program is refused too, by its own suite")
+pdp_library_on_program()
+    if !pdp_ready() then return
+
+    val dir = pdp_temp("sysl-pdp-lib")
+
+    pdp_tool(s"$dir/tool", "main.sysl", pdp_main_text())
+    pdp_write(s"$dir/lib", "sysl.hocon", pdp_package("lib", "dependencies { tool { path = \"../tool\" } }\n"))
+    pdp_write(s"$dir/lib", "lib/lib.sysl",
+              "module lib\n\nfour() -> int = tool.double(2)\n\n@test(\"four\")\nfour_is_four()\n    assert(four() == 4)\n")
+
+    val (code, said) = pdp_cli(["sysl", "test", s"$dir/lib"])
+
+    assert(code != Fine, said)
+    pdp_refused_with(said, "main.sysl", "declares 'main'")
+    remove_dir_all(dir).unwrap_or(())
+end pdp_library_on_program
+
+@test("pdp: a root file of statements that run makes a program too")
+pdp_statements()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "run.sysl", "print(tool.double(1))\n")
+
+    pdp_refused_with(pdp_run(s"$ws/app"), "run.sysl", "carries statements that run")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_statements
+
+@test("pdp: and so does a function exported as main")
+pdp_exported_main()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "start.sysl", "@export(\"main\")\nstart() -> i32 = 0\n")
+
+    pdp_refused_with(pdp_run(s"$ws/app"), "start.sysl", "exports a function as 'main'")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_exported_main
+
+@test("pdp: a root file that only declares begins no program, and the package is still a dependency")
+pdp_declarations_only()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "helpers.sysl", "helper() -> int = 7\n")
+
+    // The root file is the package's root module, which its name reaches.
+    pdp_write(s"$ws/app", "main.sysl", "print(tool.helper() * 6)\n")
+    assert_eq(pdp_run(s"$ws/app"), "42\n")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_declarations_only
+
+@test("pdp: a library with a main.sysl fixture under testdata is still a dependency")
+pdp_testdata_fixture()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "testdata/main.sysl", pdp_main_text())
+
+    assert_eq(pdp_run(s"$ws/app"), "42\n")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_testdata_fixture
+
+@test("pdp: the program itself still builds and runs on its own")
+pdp_program_alone()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "main.sysl", pdp_main_text())
+
+    assert_eq(pdp_run(s"$ws/tool"), "2\n")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_program_alone
