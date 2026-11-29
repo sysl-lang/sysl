@@ -4417,8 +4417,45 @@ three 6
 ```
 
 Storing `e.nums`, or `e` whole, is refused as above. A struct **built where it is passed** is followed
-field by field; one bound to a name first is a single value, and handing it on lets out everything
-it views.
+field by field, and so is one bound to a local that is never assigned again or lent by address:
+`val e = Entry(nums[0..<3], "three")` then `t.take(e)` is the same call. A local that is assigned
+again is a single value, and handing it on lets out everything it views.
+
+**A string read out of the elements of a slice is a copy of an element, and may be kept too.** An
+implementation handed a `[]string` that stores `names[0]` keeps what that element viewed and nothing
+of the caller's array, so the array stays where it is, and the call lets out what the elements view
+instead:
+
+```sysl
+trait Namer
+    take(*self, names: []const string)
+
+struct First
+    name: string
+
+impl Namer for First
+    take(*self, names: []const string)
+        self.name = names[0]
+
+@no_alloc
+feed(t: *Namer, who: string)
+    var names: [2]string = [who, "second"]
+
+    t.take(names[0..<2])
+
+var first = First("")
+
+feed(&first, "ada")
+print(first.name)
+```
+
+```output
+ada
+```
+
+Storing `names` itself, or a part of it such as `names[0..<1]`, keeps the view and is refused. An
+element that holds a slice of its own is held to the rule as a slice, and what is read through a
+pointer, a box or a second slice still counts as kept from the caller.
 
 **A raw pointer parameter is held to the rule the same way.** An implementation that stores the
 pointer, or keeps one it derived from it (`&n.field`, or the field of a struct parameter that holds
