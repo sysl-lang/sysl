@@ -1145,7 +1145,13 @@ The rest of what a result read off the body is held to:
 - **A member of an `impl` block for a trait takes the trait's result.** The block is held to the
   trait's signature, so `size(self) = 255` supplying a trait's `size(self) -> u8` is a `u8`, and its
   body is read against it. A trait's own member states its result, since every implementation is held
-  to it: a default written `= value` with no `-> T` is `unit`.
+  to it: a default written `= value` with no `-> T` is `unit`, and so is the result of an `impl`
+  member supplying one.
+- **A `= value` body whose function hands back `unit` must come to `unit` itself** — where the
+  signature says so rather than the body: a written `-> unit`, a trait's member that writes no result,
+  and an `impl` member supplying one. `=` says the body's value is what the function is for, and
+  nothing would receive it, so a body that yields anything else is refused rather than dropped. A body
+  that is a block with no `=` is read for its effect, and its last line's value is discarded.
 - **A `@test` function and a hook return nothing** whatever their `= value` comes to.
 - **C reads what an `@export` or `@convention` function hands back**, so one whose body yields a value
   writes its result type; one whose body is `unit` need not.
@@ -1153,6 +1159,76 @@ The rest of what a result read off the body is held to:
   so the function writes `-> &Fn(…) -> R`.
 - An `async` function's task is of its body's type, and a `const` function's value folds as a written
   one's does.
+
+A trait's default that means to hand back its body's value writes the result; one that writes none
+and yields a value is told what to write:
+
+```sysl
+trait Plain
+    plain[U](self, u: U) = u
+
+struct S
+    x: int
+
+impl Plain for S
+
+print(S(1).plain(5))
+```
+
+```error
+'Plain.plain' would discard the U its '=' body yields: a trait's member hands back only the result it writes — write it, 'plain(…) -> U'
+```
+
+```sysl
+trait Plain
+    plain[U](self, u: U) -> U = u
+    greet(self) = print("hi")
+
+struct S
+    x: int
+
+impl Plain for S
+
+print(S(1).plain(5))
+S(1).greet()
+```
+
+```output
+5
+hi
+```
+
+A written `-> unit` is held to the same rule; the block form keeps a value-yielding last line for its
+effect:
+
+```sysl
+var n = 0
+
+bump() -> int = n := n + 1
+
+tick() -> unit = bump()
+```
+
+```error
+'tick' would discard the int its '=' body yields: its result is written as 'unit' — write the one it hands back, 'tick(…) -> int', or write the body as a block
+```
+
+```sysl
+var n = 0
+
+bump() -> int = n := n + 1
+
+tick()
+    bump()
+
+tick()
+tick()
+print(n)
+```
+
+```output
+2
+```
 
 ### Tail calls
 

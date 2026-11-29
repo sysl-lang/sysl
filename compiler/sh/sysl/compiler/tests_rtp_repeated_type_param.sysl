@@ -1,0 +1,207 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **One name twice in one type-parameter list is refused, whatever declaration writes the list**
+// (`parse_type.sysl`, `refuse_repeated_param`). A function's `twice[U, U]` once compiled and ran.
+//
+// The cells: a function, a struct, an enum, a trait, an `impl` block's own list, a member of a plain
+// block, a member of a generic block, a trait's required member and its provided (default) one; a
+// type parameter repeated as a `const` value parameter, a `count` parameter and a pack; the repeat
+// third in the list.
+// The neighbours that stay as they were: a member reusing its block's name (refused by its own
+// check), a function's ordinary parameter sharing a type parameter's name (accepted), and an
+// `impl` whose subject repeats one of its parameters (refused by the argument check).
+
+private rtp_ran(text: string) -> string
+    val root = azd_temp("sysl-rtp")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end rtp_ran
+
+private rtp_refused(text: string, name: string)
+    val out = rtp_ran(text)
+
+    assert(out.contains(s"'$name' is already a parameter of this list \u{2014} each parameter takes " +
+                        "a name of its own"), out)
+
+@test("a function declaring one type parameter twice is refused")
+rtp_function()
+    if !azd_ready() then return
+
+    rtp_refused("twice[U, U](a: U) -> U = a\n\nprint(twice(1))\n", "U")
+
+@test("a struct declaring one type parameter twice is refused by the list's own check")
+rtp_struct()
+    if !azd_ready() then return
+
+    rtp_refused("struct P[T, T]\n    a: T\n\nprint(1)\n", "T")
+
+@test("an enum declaring one type parameter twice is refused")
+rtp_enum()
+    if !azd_ready() then return
+
+    rtp_refused("enum E[T, T]\n    A(T)\n    B\n\nprint(1)\n", "T")
+
+@test("a trait declaring one type parameter twice is refused")
+rtp_trait()
+    if !azd_ready() then return
+
+    rtp_refused("trait Tr[T, T]\n    get(self) -> T\n\nprint(1)\n", "T")
+
+@test("an impl block declaring one parameter twice is refused by the list, not the argument check")
+rtp_impl()
+    if !azd_ready() then return
+
+    rtp_refused(raw"""
+        struct Box[T]
+            v: T
+
+        impl[T, T] Box[T]
+            get(self) -> T = self.v
+
+        print(Box(1).get())
+        """, "T")
+
+@test("a member of a plain block declaring one type parameter twice is refused")
+rtp_member()
+    if !azd_ready() then return
+
+    rtp_refused(raw"""
+        struct Box
+            v: int
+
+        impl Box
+            same[U, U](self, u: U) -> U = u
+
+        print(Box(1).same(2))
+        """, "U")
+
+@test("a member of a generic block declaring one type parameter twice is refused")
+rtp_member_of_generic_block()
+    if !azd_ready() then return
+
+    rtp_refused(raw"""
+        struct Box[T]
+            v: T
+
+        impl[T] Box[T]
+            same[U, U](self, u: U) -> U = u
+
+        print(Box(1).same(2))
+        """, "U")
+
+@test("a trait's required member declaring one type parameter twice is refused")
+rtp_trait_required_member()
+    if !azd_ready() then return
+
+    rtp_refused("trait Pick\n    pick[U, U](self, u: U) -> U\n\nprint(1)\n", "U")
+
+@test("a trait's provided member declaring one type parameter twice is refused")
+rtp_trait_default_member()
+    if !azd_ready() then return
+
+    rtp_refused(raw"""
+        trait Pick
+            pick[U, U](self, u: U) -> U = u
+
+        struct Box
+            v: int
+
+        impl Pick for Box
+
+        print(Box(1).pick(2))
+        """, "U")
+
+@test("a value parameter repeating a type parameter's name in one list is refused")
+rtp_const_after_type()
+    if !azd_ready() then return
+
+    rtp_refused("f[T, const T: int](a: T) -> T = a\n\nprint(f(1))\n", "T")
+
+@test("a pack repeating a type parameter's name in one list is refused")
+rtp_pack_after_type()
+    if !azd_ready() then return
+
+    rtp_refused("f[T, ..T](a: int) -> int = a\n\nprint(1)\n", "T")
+
+@test("a count parameter repeating a type parameter's name in one list is refused")
+rtp_count_after_type()
+    if !azd_ready() then return
+
+    rtp_refused("f[T, count T](a: int) -> int = a\n\nprint(f(1))\n", "T")
+
+@test("a repeat third in the list is named")
+rtp_third_repeats_first()
+    if !azd_ready() then return
+
+    rtp_refused("f[A, B, A](a: A, b: B) -> B = b\n\nprint(f(1, 2))\n", "A")
+
+@test("distinct names in one list are still accepted")
+rtp_distinct_accepted()
+    if !azd_ready() then return
+
+    assert_eq(rtp_ran("second[A, B](a: A, b: B) -> B = b\n\nprint(second(1, \"two\"))\n"), "two\n")
+
+@test("a member reusing its generic block's parameter name is refused by the outer-name check")
+rtp_member_shadowing_block()
+    if !azd_ready() then return
+
+    val out = rtp_ran(raw"""
+        struct Box[T]
+            v: T
+
+        impl[T] Box[T]
+            cast[T](self, u: T) -> T = u
+
+        print(Box(1).cast("x"))
+        """)
+
+    assert(out.contains("'Box' already declares a type parameter 'T', so member 'cast' cannot " +
+                        "declare one of that name"), out)
+    assert(!out.contains("is already a parameter of this list"), out)
+end rtp_member_shadowing_block
+
+@test("a function's ordinary parameter may share a type parameter's name")
+rtp_value_parameter_shares_name()
+    if !azd_ready() then return
+
+    assert_eq(rtp_ran("f[T](T: int, b: T) -> T = b\n\nprint(f(1, \"b\"))\n"), "b\n")
+
+@test("an impl subject repeating one parameter keeps the argument check's refusal")
+rtp_impl_subject_repeats()
+    if !azd_ready() then return
+
+    val out = rtp_ran(raw"""
+        struct Pair[A, B]
+            a: A
+            b: B
+
+        impl[T] Pair[T, T]
+            first(self) -> T = self.a
+
+        print(Pair(1, 2).first())
+        """)
+
+    assert(out.contains("each argument of 'Pair[T, T]' takes a type parameter of its own, and this " +
+                        "'impl' names 'T' twice"), out)
+end rtp_impl_subject_repeats
