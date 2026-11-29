@@ -1,0 +1,838 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// **A package builds several executables** (`binaries.sysl`, `reference/packages.md § A package may
+// build several executables`). The axes: where a binary comes from (the `bin/` convention, the
+// manifest's `binaries` block, a root `main.sysl`, and each pair of them); the command (`build`, `run`,
+// `test`, `build-lib`); how one is picked (`--bin`, `default_run`, the block's first, the only one,
+// none); where the package is used from (itself, a path dependency, a workspace member's dependency,
+// a workspace root); and the refusals (an unknown name, a bad `default_run`, a module in `bin/`, two
+// binaries of one name, a block path that is not a file, `-o` over several). The skipped cells: a
+// coordinate dependency is read by the same `package_sources` walk as a path one, which is the
+// cell pinned; a `.lsysl` binary is read by the same walk as a `.sysl` one.
+
+private mbn_ready() -> bool = std_root().is_ok() && clang_available()
+
+private mbn_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private mbn_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end mbn_write
+
+// The whole driver: the status, and every line said and every piece of the test report, in order.
+private mbn_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli_reported(args, (line) -> sink.push(line), (line) -> sink.push(line),
+                                (piece) -> sink.push(piece))
+
+    flush_report()
+    (code, join(lines.view(), "\n"))
+end mbn_cli
+
+private mbn_refused(why: string) -> string = s"sysl: error: $why"
+
+// A package `toolkit` at a fresh directory: its module `tool` holding `double`, and `rest` added to
+// its manifest.
+private mbn_package(rest: string) -> string
+    val dir = mbn_temp("sysl-mbn")
+
+    mbn_write(dir, "sysl.hocon", s"package { name = \"toolkit\", version = \"0.1.0\" }\n$rest")
+    mbn_write(dir, "tool/tool.sysl", "module tool\n\ndouble(n: int) -> int = n * 2\n")
+    dir
+end mbn_package
+
+// A program that says who it is and reaches the package's module.
+private mbn_program(label: string) -> string = s"print(\"$label\")\nprint(tool.double(21))\n"
+
+// The same, as a `main`.
+private mbn_main(label: string) -> string = s"main()\n    print(\"$label\")\n    print(tool.double(21))\n"
+
+// A program that writes its label to `marks/ran`, which is how a `sysl run` is seen from a test.
+private mbn_marking(label: string, marks: string) -> string =
+    s"import sysl.fs.write_text\n\nwrite_text(\"$marks/ran\", \"$label\").unwrap()\n"
+
+// What the executable at `exe` prints, or what stopped it.
+private mbn_output(exe: string) -> string =
+    capture(exe, [], "", [], true) match
+        Err(_) -> s"$exe could not be run"
+        Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+// What the last `sysl run` wrote to `marks/ran`, taken away.
+private mbn_ran(marks: string) -> string
+    val text = read_text(s"$marks/ran").unwrap_or("nothing ran")
+
+    remove_file(s"$marks/ran").unwrap_or(())
+    text
+end mbn_ran
+
+private mbn_drop(dirs: []const string)
+    for dir in dirs
+        remove_dir_all(dir).unwrap_or(())
+
+// --- the convention ---------------------------------------------------------------------------------
+
+@test("mbn: bin/<name>.sysl builds an executable called <name>, reaching the package's modules")
+mbn_one_conventional()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert(got.1.index_of(s"wrote $dir/asm").is_some(), got.1)
+    assert_eq(mbn_output(s"$dir/asm"), "asm\n42\n")
+    assert(!exists(s"$dir/toolkit"), "no root program was built")
+    mbn_drop([dir])
+end mbn_one_conventional
+
+@test("mbn: a binary declaring main builds as one of top-level statements does")
+mbn_conventional_main()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    mbn_write(dir, "bin/emu.sysl", mbn_main("emu"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/emu"), "emu\n42\n")
+    mbn_drop([dir])
+end mbn_conventional_main
+
+@test("mbn: the only binary is what a bare run runs")
+mbn_run_the_only_one()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+    val marks = mbn_temp("sysl-mbn-marks")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+
+    val got = mbn_cli(["sysl", "run", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_ran(marks), "asm")
+    mbn_drop([dir, marks])
+end mbn_run_the_only_one
+
+@test("mbn: a bare build builds every binary, each beside the root under its own name")
+mbn_several_built()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+    mbn_write(dir, "bin/ld.sysl", mbn_main("ld"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/asm"), "asm\n42\n")
+    assert_eq(mbn_output(s"$dir/ld"), "ld\n42\n")
+    mbn_drop([dir])
+end mbn_several_built
+
+@test("mbn: with several binaries and nothing saying which, a bare run is refused, listing them")
+mbn_several_run_refused()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+    val marks = mbn_temp("sysl-mbn-marks")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+    mbn_write(dir, "bin/ld.sysl", mbn_marking("ld", marks))
+
+    val got = mbn_cli(["sysl", "run", dir])
+
+    assert_eq(got.0, Failed, got.1)
+    assert_eq(got.1, mbn_refused("this project builds 2 binaries, so 'sysl run' needs to be told " +
+        "which — pick one with '--bin <name>' or set 'default_run' in sysl.hocon; its binaries are " +
+        "'asm', 'ld'"))
+    assert_eq(mbn_ran(marks), "nothing ran")
+
+    // `--bin` picks each, and each is the program it names.
+    assert_eq(mbn_cli(["sysl", "run", "--bin", "ld", dir]).0, Fine)
+    assert_eq(mbn_ran(marks), "ld")
+    assert_eq(mbn_cli(["sysl", "run", dir, "--bin", "asm"]).0, Fine)
+    assert_eq(mbn_ran(marks), "asm")
+    mbn_drop([dir, marks])
+end mbn_several_run_refused
+
+@test("mbn: default_run names what a bare run runs")
+mbn_default_run()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("default_run = \"ld\"\n")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+    mbn_write(dir, "bin/ld.sysl", mbn_marking("ld", marks))
+
+    val got = mbn_cli(["sysl", "run", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_ran(marks), "ld")
+
+    // `--bin` beats it.
+    assert_eq(mbn_cli(["sysl", "run", dir, "--bin", "asm"]).0, Fine)
+    assert_eq(mbn_ran(marks), "asm")
+    mbn_drop([dir, marks])
+end mbn_default_run
+
+@test("mbn: a default_run naming no binary is refused, listing them, by build and by run")
+mbn_bad_default_run()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("default_run = \"lnk\"\n")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+    mbn_write(dir, "bin/ld.sysl", mbn_program("ld"))
+
+    val want = mbn_refused("'default_run' names 'lnk', which is not a binary of this project — its " +
+        "binaries are 'asm', 'ld'")
+
+    for command in ["run", "build"]
+        val got = mbn_cli(["sysl", command, dir])
+
+        assert_eq(got.0, Failed, got.1)
+        assert_eq(got.1, want)
+
+    mbn_drop([dir])
+end mbn_bad_default_run
+
+@test("mbn: an unknown --bin is refused, listing the binaries there are, by build and by run")
+mbn_unknown_bin()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    mbn_write(dir, "main.sysl", mbn_program("root"))
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+
+    val want = mbn_refused("there is no binary called 'lnk' — its binaries are 'toolkit', 'asm'")
+
+    for command in ["run", "build"]
+        val got = mbn_cli(["sysl", command, "--bin", "lnk", dir])
+
+        assert_eq(got.0, Failed, got.1)
+        assert_eq(got.1, want)
+
+    // A project with nothing but its root program still answers `--bin` by its one name.
+    val plain = mbn_package("")
+
+    mbn_write(plain, "main.sysl", mbn_program("root"))
+    assert_eq(mbn_cli(["sysl", "build", "--bin", "nope", plain]).1,
+              mbn_refused("there is no binary called 'nope' — its binaries are 'toolkit'"))
+
+    val built = mbn_cli(["sysl", "build", "--bin", "toolkit", plain])
+
+    assert_eq(built.0, Fine, built.1)
+    assert_eq(mbn_output(s"$plain/toolkit"), "root\n42\n")
+    mbn_drop([dir, plain])
+end mbn_unknown_bin
+
+@test("mbn: --bin with nothing after it is a mistake in the command line")
+mbn_bin_missing_value()
+    val got = mbn_cli(["sysl", "build", ".", "--bin"])
+
+    assert_eq(got.0, Misused, got.1)
+    assert(got.1.starts_with("Error: Missing value after --bin\n"), got.1)
+
+    val ran = mbn_cli(["sysl", "run", ".", "--bin"])
+
+    assert_eq(ran.0, Misused, ran.1)
+    assert(ran.1.starts_with("Error: Missing value after --bin\n"), ran.1)
+end mbn_bin_missing_value
+
+@test("mbn: --bin on a single file is refused, a file being one program")
+mbn_bin_on_a_file()
+    if !mbn_ready() then return
+
+    val dir = mbn_temp("sysl-mbn-file")
+
+    mbn_write(dir, "hello.sysl", "print(1)\n")
+
+    val got = mbn_cli(["sysl", "build", "--bin", "hello", s"$dir/hello.sysl"])
+
+    assert_eq(got.0, Failed, got.1)
+    assert_eq(got.1, mbn_refused(s"'--bin' picks one of a project directory's binaries, and " +
+        s"'$dir/hello.sysl' is a file"))
+    mbn_drop([dir])
+end mbn_bin_on_a_file
+
+// --- the manifest -----------------------------------------------------------------------------------
+
+@test("mbn: a binaries block alone builds each binary at its path, outside bin/")
+mbn_manifest_only()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("binaries {\n  objdump = \"tools/objdump.sysl\"\n  ar = \"ar.sysl\"\n}\n")
+
+    mbn_write(dir, "tools/objdump.sysl", mbn_program("objdump"))
+    mbn_write(dir, "ar.sysl", mbn_main("ar"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/objdump"), "objdump\n42\n")
+    assert_eq(mbn_output(s"$dir/ar"), "ar\n42\n")
+
+    // A file the block names at the root is a binary and not the root program.
+    assert(!exists(s"$dir/toolkit"), got.1)
+    mbn_drop([dir])
+end mbn_manifest_only
+
+@test("mbn: with a binaries block, a bare run runs the block's first")
+mbn_manifest_first_runs()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("binaries {\n  ld = \"tools/ld.sysl\"\n  ar = \"tools/ar.sysl\"\n}\n")
+
+    mbn_write(dir, "tools/ld.sysl", mbn_marking("ld", marks))
+    mbn_write(dir, "tools/ar.sysl", mbn_marking("ar", marks))
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+
+    val got = mbn_cli(["sysl", "run", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_ran(marks), "ld")
+    mbn_drop([dir, marks])
+end mbn_manifest_first_runs
+
+@test("mbn: a name in the block replaces the bin/ file of that name, and renames the file it names")
+mbn_manifest_overrides()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("binaries {\n  asm = \"tools/asm2.sysl\"\n  link = \"bin/ld.sysl\"\n}\n")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_program("conventional asm"))
+    mbn_write(dir, "tools/asm2.sysl", mbn_program("named asm"))
+    mbn_write(dir, "bin/ld.sysl", mbn_program("ld renamed"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/asm"), "named asm\n42\n")
+    assert_eq(mbn_output(s"$dir/link"), "ld renamed\n42\n")
+    assert(!exists(s"$dir/ld"), "a file the block renamed is not also built under its own name")
+    mbn_drop([dir])
+end mbn_manifest_overrides
+
+@test("mbn: a block path that is no file is refused, naming it")
+mbn_manifest_missing_file()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("binaries { gone = \"tools/gone.sysl\" }\n")
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Failed, got.1)
+    assert_eq(got.1, mbn_refused(s"'binaries' names 'gone' at 'tools/gone.sysl', which is not a file " +
+        s"under '$dir'"))
+    mbn_drop([dir])
+end mbn_manifest_missing_file
+
+@test("mbn: the block's names and paths are held to what a name and a path may be")
+mbn_manifest_refusals()
+    val cases = [
+        ("binaries { a = \"../a.sysl\" }",
+         "'binaries.a' is '../a.sysl', which is not below this file — a path is written from the " +
+         "package root, with no '..' and not absolute"),
+        ("binaries { a = \"/abs/a.sysl\" }",
+         "'binaries.a' is '/abs/a.sysl', which is not below this file"),
+        ("binaries { a = \"tools/a.c\" }",
+         "'binaries.a' is 'tools/a.c', which is not a sysl file"),
+        ("binaries { a = \"tools/\" }",
+         "'binaries.a' is 'tools/', which names no file"),
+        ("binaries { a = [\"x.sysl\"] }",
+         "'binaries.a' is not a path"),
+        ("binaries = \"x.sysl\"",
+         "'binaries' is a block naming each executable and the file that begins it"),
+        ("binaries { \"a/b\" = \"x.sysl\" }",
+         "'binaries' names 'a/b', which is what an executable is called, so it cannot name a path"),
+        ("default_run = [\"a\"]",
+         "'default_run' is not a name — it is written 'default_run = \"tool\"'"),
+        ("default_run = \"\"",
+         "'default_run' is empty")]
+
+    for (text, want) in cases
+        read_manifest(text) match
+            Ok(_) -> assert(false, s"accepted: $text")
+            Err(why) -> assert(why.index_of(want).is_some(), s"$text: $why")
+
+    // Both keys are known, so neither draws the unknown-key warning.
+    val m = read_manifest("binaries { a = \"x.sysl\" }\ndefault_run = \"a\"\n").unwrap()
+
+    assert(m.warnings.is_empty(), join(m.warnings.view(), "; "))
+    assert_eq(m.binaries.len(), 1)
+    assert_eq(m.binaries[0].1, "x.sysl")
+    assert_eq(m.default_run.unwrap_or(""), "a")
+end mbn_manifest_refusals
+
+@test("mbn: the block keeps the order it was written in, which is the order a build lists them")
+mbn_manifest_order()
+    val m = read_manifest("binaries {\n  zed = \"z.sysl\"\n  alpha = \"./a.sysl\"\n}\n").unwrap()
+
+    assert_eq(m.binaries.len(), 2)
+    assert_eq(m.binaries[0].0, "zed")
+    assert_eq(m.binaries[1].0, "alpha")
+    assert_eq(m.binaries[1].1, "a.sysl")
+end mbn_manifest_order
+
+// --- the root program beside binaries ---------------------------------------------------------------
+
+@test("mbn: a root main.sysl is the binary named for the package, built beside the others")
+mbn_root_and_bins()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("")
+
+    mbn_write(dir, "main.sysl", mbn_program("root"))
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/toolkit"), "root\n42\n")
+    assert_eq(mbn_output(s"$dir/asm"), "asm\n42\n")
+
+    // Two binaries and nothing saying which: a bare run is refused; `--bin` names the root one too.
+    mbn_write(dir, "main.sysl", mbn_marking("root", marks))
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+
+    val ran = mbn_cli(["sysl", "run", dir])
+
+    assert_eq(ran.0, Failed, ran.1)
+    assert(ran.1.index_of("its binaries are 'toolkit', 'asm'").is_some(), ran.1)
+    assert_eq(mbn_cli(["sysl", "run", "--bin", "toolkit", dir]).0, Fine)
+    assert_eq(mbn_ran(marks), "root")
+    assert_eq(mbn_cli(["sysl", "run", "--bin", "asm", dir]).0, Fine)
+    assert_eq(mbn_ran(marks), "asm")
+    mbn_drop([dir, marks])
+end mbn_root_and_bins
+
+@test("mbn: a binary is the package's modules and its own file, and none of the root's files")
+mbn_root_files_stay_out()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    // The root program's helper declares `helper`, and so does the binary: neither sees the other's.
+    mbn_write(dir, "main.sysl", "print(helper())\n")
+    mbn_write(dir, "help.sysl", "helper() -> int = 1\n")
+    mbn_write(dir, "bin/asm.sysl", "helper() -> int = 2\n\nprint(helper())\n")
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/toolkit"), "1\n")
+    assert_eq(mbn_output(s"$dir/asm"), "2\n")
+    mbn_drop([dir])
+end mbn_root_files_stay_out
+
+@test("mbn: a bin/ file named for the package beside a root program is refused")
+mbn_root_name_clash()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    mbn_write(dir, "main.sysl", mbn_program("root"))
+    mbn_write(dir, "bin/toolkit.sysl", mbn_program("bin"))
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Failed, got.1)
+    assert_eq(got.1, mbn_refused("two binaries are called 'toolkit' — the root program, named for the " +
+        "package, and 'bin/toolkit.sysl'. Rename one"))
+    mbn_drop([dir])
+end mbn_root_name_clash
+
+@test("mbn: -o names one file, so it takes --bin where there are several")
+mbn_output_over_several()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+    val out = mbn_temp("sysl-mbn-out")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+    mbn_write(dir, "bin/ld.sysl", mbn_program("ld"))
+
+    val got = mbn_cli(["sysl", "build", dir, "-o", s"$out/x"])
+
+    assert_eq(got.0, Failed, got.1)
+    assert_eq(got.1, mbn_refused("'-o' names one file, and this project builds 2 binaries — pick one " +
+        "with '--bin <name>'"))
+
+    val one = mbn_cli(["sysl", "build", dir, "--bin", "ld", "-o", s"$out/x"])
+
+    assert_eq(one.0, Fine, one.1)
+    assert_eq(mbn_output(s"$out/x"), "ld\n42\n")
+    mbn_drop([dir, out])
+end mbn_output_over_several
+
+// --- bin/ is reserved -------------------------------------------------------------------------------
+
+@test("mbn: a file in bin/ declaring a module is refused, by build, run, test and build-lib")
+mbn_module_in_bin()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_program("asm"))
+    mbn_write(dir, "bin/util.sysl", "// helpers\n\nmodule util\n\nhalf(n: int) -> int = n / 2\n")
+
+    val want = "'bin/util.sysl' declares a module, but 'bin/' holds the package's programs, one " +
+        "executable to a file — move it to a module directory"
+
+    for command in ["build", "run", "test", "build-lib"]
+        val got = mbn_cli(["sysl", command, dir])
+
+        assert(got.0 != Fine, s"$command: ${got.1}")
+        assert(got.1.index_of(want).is_some(), s"$command: ${got.1}")
+
+    mbn_drop([dir])
+end mbn_module_in_bin
+
+@test("mbn: a module line further down a bin/ file, or a module directory named bin, is no refusal")
+mbn_module_word_elsewhere()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    // `module` first on a later line is code, not a header; `tool/bin/` is an ordinary module.
+    mbn_write(dir, "bin/asm.sysl", "val module_count = 1\n\nprint(tool.bin.triple(module_count))\n")
+    mbn_write(dir, "tool/bin/bin.sysl", "module tool.bin\n\ntriple(n: int) -> int = n * 3\n")
+
+    val got = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$dir/asm"), "3\n")
+    mbn_drop([dir])
+end mbn_module_word_elsewhere
+
+@test("mbn: build-lib checks the library and leaves bin/ alone")
+mbn_build_lib_ignores_bin()
+    if !mbn_ready() then return
+
+    val dir = mbn_package("")
+
+    // A binary that would not compile as part of the library: two entry points, and a name of its own.
+    mbn_write(dir, "bin/asm.sysl", mbn_main("asm"))
+    mbn_write(dir, "bin/ld.sysl", mbn_main("ld"))
+
+    build_library_of(dir, None) match
+        Err(why) -> assert(false, failure_text(why))
+        Ok(_) -> ()
+
+    mbn_drop([dir])
+end mbn_build_lib_ignores_bin
+
+@test("mbn: examples/ keeps working beside bin/, an example being no binary")
+mbn_examples_beside_bin()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+    mbn_write(dir, "examples/demo.sysl",
+        s"import sysl.fs.write_text\n\nif tool.double(2) == 4 then write_text(\"$marks/ran\", \"demo 4\").unwrap()\n")
+
+    val got = mbn_cli(["sysl", "run", s"$dir/examples/demo.sysl"])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_ran(marks), "demo 4")
+
+    // And the package's one binary is still the bare run's, the example not counted.
+    assert_eq(mbn_cli(["sysl", "run", dir]).0, Fine)
+    assert_eq(mbn_ran(marks), "asm")
+    mbn_drop([dir, marks])
+end mbn_examples_beside_bin
+
+// --- a binary's tests -------------------------------------------------------------------------------
+
+@test("mbn: a binary's @test functions run in a suite of their own, named for the binary")
+mbn_bin_tests_run()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("")
+
+    mbn_write(dir, "tool/tests.sysl", "module tool\n@tests\n\nimport sysl.fs.write_text\n\n" +
+        s"@test(\"the package's\")\npackage_marks()\n    write_text(\"$marks/pkg\", \"ran\").unwrap()\n")
+    mbn_write(dir, "bin/asm.sysl", "import sysl.fs.write_text\n\nprint(tool.double(1))\n\n" +
+        s"@test(\"asm reaches the module\")\nasm_marks()\n    assert_eq(tool.double(4), 8)\n" +
+        s"    write_text(\"$marks/asm\", \"ran\").unwrap()\n")
+    mbn_write(dir, "bin/ld.sysl", "print(2)\n")
+
+    val got = mbn_cli(["sysl", "test", dir])
+
+    assert_eq(got.0, Fine, got.1)
+    assert(exists(s"$marks/pkg"), got.1)
+    assert(exists(s"$marks/asm"), got.1)
+    assert(got.1.index_of("testing binary 'asm' (bin/asm.sysl)").is_some(), got.1)
+    assert(got.1.index_of("asm reaches the module").is_some(), got.1)
+
+    // A binary with no test is no suite.
+    assert(got.1.index_of("testing binary 'ld'").is_none(), got.1)
+
+    // The package's test runs once: in its own suite, not again in the binary's.
+    assert_eq(got.1.split("the package's").len, 2)
+    mbn_drop([dir, marks])
+end mbn_bin_tests_run
+
+@test("mbn: a failing binary test fails the run, and --file narrows to one binary's suite")
+mbn_bin_tests_fail_and_narrow()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("")
+
+    mbn_write(dir, "tool/tests.sysl", "module tool\n@tests\n\nimport sysl.fs.write_text\n\n" +
+        s"@test(\"the package's\")\npackage_marks()\n    write_text(\"$marks/pkg\", \"ran\").unwrap()\n")
+    mbn_write(dir, "bin/asm.sysl", "print(1)\n\n@test(\"asm fails\")\nasm_fails()\n    assert_eq(1, 2)\n")
+    mbn_write(dir, "bin/ld.sysl", "import sysl.fs.write_text\n\nprint(2)\n\n" +
+        s"@test(\"ld passes\")\nld_marks()\n    write_text(\"$marks/ld\", \"ran\").unwrap()\n")
+
+    val got = mbn_cli(["sysl", "test", dir])
+
+    assert_eq(got.0, Failed, got.1)
+    assert(exists(s"$marks/ld"), "the other binary's suite still ran")
+
+    remove_file(s"$marks/ld").unwrap_or(())
+    remove_file(s"$marks/pkg").unwrap_or(())
+
+    val one = mbn_cli(["sysl", "test", dir, "--file", "ld.sysl"])
+
+    assert_eq(one.0, Fine, one.1)
+    assert(exists(s"$marks/ld"), one.1)
+    assert(!exists(s"$marks/pkg"), "the package's suite is not what --file named")
+    assert(one.1.index_of("asm fails").is_none(), one.1)
+    mbn_drop([dir, marks])
+end mbn_bin_tests_fail_and_narrow
+
+@test("mbn: a package of nothing but binaries tests their tests, and has no suite of its own")
+mbn_bins_only_package()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_temp("sysl-mbn-bare")
+
+    mbn_write(dir, "sysl.hocon", "package { name = \"bare\", version = \"0.1.0\" }\n")
+    mbn_write(dir, "bin/one.sysl", "print(1)\n")
+
+    val none = mbn_cli(["sysl", "test", dir])
+
+    assert_eq(none.0, Fine, none.1)
+    assert_eq(none.1, s"no '@test' functions in $dir")
+
+    mbn_write(dir, "bin/two.sysl", "import sysl.fs.write_text\n\nprint(2)\n\n" +
+        s"@test(\"two marks\")\ntwo_marks()\n    write_text(\"$marks/two\", \"ran\").unwrap()\n")
+
+    val some = mbn_cli(["sysl", "test", dir])
+
+    assert_eq(some.0, Fine, some.1)
+    assert(exists(s"$marks/two"), some.1)
+    assert(some.1.index_of("holds no sysl source files").is_none(), some.1)
+    assert(some.1.index_of("no '@test' functions").is_none(), some.1)
+
+    val built = mbn_cli(["sysl", "build", dir])
+
+    assert_eq(built.0, Fine, built.1)
+    assert_eq(mbn_output(s"$dir/one"), "1\n")
+    assert_eq(mbn_output(s"$dir/two"), "2\n")
+    mbn_drop([dir, marks])
+end mbn_bins_only_package
+
+// --- the package used from elsewhere ----------------------------------------------------------------
+
+// A program `app` at `dir` printing `tool.double(21)`, naming the package by `entry`.
+private mbn_app(dir: string, entry: string)
+    mbn_write(dir, "sysl.hocon", s"package { name = \"app\", version = \"0.1.0\" }\n$entry")
+    mbn_write(dir, "main.sysl", "print(tool.double(21))\n")
+end mbn_app
+
+@test("mbn: a package carrying binaries is a library to a path dependency, its binaries not built")
+mbn_path_dependency()
+    if !mbn_ready() then return
+
+    val lib = mbn_package("binaries { objdump = \"tools/objdump.sysl\" }\n")
+    val app = mbn_temp("sysl-mbn-app")
+
+    mbn_write(lib, "bin/asm.sysl", mbn_main("asm"))
+    mbn_write(lib, "tools/objdump.sysl", mbn_main("objdump"))
+    mbn_app(app, s"dependencies { toolkit { path = \"$lib\" } }\n")
+
+    val got = mbn_cli(["sysl", "build", app])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$app/app"), "42\n")
+    assert(!exists(s"$lib/asm"), "a dependency's binary is not built for its consumer")
+
+    // A root main.sysl is still a program, and still refused as a dependency.
+    mbn_write(lib, "main.sysl", mbn_main("root"))
+
+    val refused = mbn_cli(["sysl", "build", app])
+
+    assert_eq(refused.0, Failed, refused.1)
+    assert(refused.1.index_of("'toolkit' is a program (its main.sysl declares 'main')").is_some(), refused.1)
+    mbn_drop([lib, app])
+end mbn_path_dependency
+
+// A workspace of `app` and `toolkit`, `app` depending on `toolkit` as a member, `toolkit` carrying
+// `bin/asm.sysl`; and a second member `other` with a binary of its own called `other_name`.
+private mbn_workspace(other_name: string, marks: string) -> string
+    val ws = mbn_temp("sysl-mbn-ws")
+
+    mbn_write(ws, "sysl.hocon", "workspace = [\"app\", \"toolkit\", \"other\"]\n")
+    mbn_write(ws, "toolkit/sysl.hocon", "package { name = \"toolkit\", version = \"0.1.0\" }\n")
+    mbn_write(ws, "toolkit/tool/tool.sysl", "module tool\n\ndouble(n: int) -> int = n * 2\n")
+    mbn_write(ws, "toolkit/bin/asm.sysl", mbn_marking("toolkit asm", marks) + "\n@test(\"toolkit asm test\")\n" +
+        s"asm_marks()\n    write_text(\"$marks/test\", \"ran\").unwrap()\n")
+    mbn_app(s"$ws/app", "dependencies { toolkit { workspace = true } }\n")
+    mbn_write(ws, "other/sysl.hocon", "package { name = \"other\", version = \"0.1.0\" }\n")
+    mbn_write(ws, s"other/bin/$other_name.sysl", mbn_marking(s"other $other_name", marks))
+    ws
+end mbn_workspace
+
+@test("mbn: a member carrying binaries is a library to the member depending on it")
+mbn_workspace_dependency()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val ws = mbn_workspace("ld", marks)
+    val got = mbn_cli(["sysl", "build", s"$ws/app"])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(mbn_output(s"$ws/app/app"), "42\n")
+    mbn_drop([ws, marks])
+end mbn_workspace_dependency
+
+@test("mbn: build at a workspace root builds every member's binaries")
+mbn_workspace_builds_all()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val ws = mbn_workspace("ld", marks)
+    val got = mbn_cli(["sysl", "build", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    assert(exists(s"$ws/app/app"), got.1)
+    assert(exists(s"$ws/toolkit/asm"), got.1)
+    assert(exists(s"$ws/other/ld"), got.1)
+    mbn_drop([ws, marks])
+end mbn_workspace_builds_all
+
+@test("mbn: --bin at a workspace root finds the one member that has it")
+mbn_workspace_bin_unique()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val ws = mbn_workspace("ld", marks)
+
+    val ran = mbn_cli(["sysl", "run", "--bin", "ld", ws])
+
+    assert_eq(ran.0, Fine, ran.1)
+    assert_eq(mbn_ran(marks), "other ld")
+
+    val built = mbn_cli(["sysl", "build", "--bin", "asm", ws])
+
+    assert_eq(built.0, Fine, built.1)
+    assert(exists(s"$ws/toolkit/asm"), built.1)
+    assert(!exists(s"$ws/other/ld"), "--bin built one binary")
+
+    val unknown = mbn_cli(["sysl", "run", "--bin", "zz", ws])
+
+    assert_eq(unknown.0, Failed, unknown.1)
+    assert_eq(unknown.1, mbn_refused("there is no binary called 'zz' in this workspace — its binaries " +
+        "are 'app', 'asm', 'ld'"))
+    mbn_drop([ws, marks])
+end mbn_workspace_bin_unique
+
+@test("mbn: --bin naming a binary two members have is refused, naming them")
+mbn_workspace_bin_ambiguous()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val ws = mbn_workspace("asm", marks)
+
+    for command in ["run", "build"]
+        val got = mbn_cli(["sysl", command, "--bin", "asm", ws])
+
+        assert_eq(got.0, Failed, got.1)
+        assert_eq(got.1, mbn_refused("more than one member has a binary called 'asm' — 'toolkit', " +
+            "'other'. Pick one with '-p <member>'"))
+
+    // `-p` settles it.
+    val picked = mbn_cli(["sysl", "run", "-p", "other", "--bin", "asm", ws])
+
+    assert_eq(picked.0, Fine, picked.1)
+    assert_eq(mbn_ran(marks), "other asm")
+    mbn_drop([ws, marks])
+end mbn_workspace_bin_ambiguous
+
+@test("mbn: test at a workspace root runs each member's binary tests")
+mbn_workspace_tests()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val ws = mbn_workspace("ld", marks)
+    val got = mbn_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    assert(exists(s"$marks/test"), got.1)
+    assert(got.1.index_of("testing binary 'asm' (bin/asm.sysl)").is_some(), got.1)
+    mbn_drop([ws, marks])
+end mbn_workspace_tests
+
+// --- the run cache ----------------------------------------------------------------------------------
+
+@test("mbn: each binary has its own run cache entry, and an edit to one is a miss for it")
+mbn_run_cache()
+    if !mbn_ready() then return
+
+    val marks = mbn_temp("sysl-mbn-marks")
+    val dir = mbn_package("")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm", marks))
+    mbn_write(dir, "bin/ld.sysl", mbn_marking("ld", marks))
+
+    for _ in 0..<2
+        assert_eq(mbn_cli(["sysl", "run", "--bin", "asm", dir]).0, Fine)
+        assert_eq(mbn_ran(marks), "asm")
+        assert_eq(mbn_cli(["sysl", "run", "--bin", "ld", dir]).0, Fine)
+        assert_eq(mbn_ran(marks), "ld")
+
+    mbn_write(dir, "bin/asm.sysl", mbn_marking("asm edited", marks))
+    assert_eq(mbn_cli(["sysl", "run", "--bin", "asm", dir]).0, Fine)
+    assert_eq(mbn_ran(marks), "asm edited")
+
+    assert(mbn_key(dir, "asm") != mbn_key(dir, "ld"), "two binaries share a key")
+    assert(mbn_key(dir, "asm") != run_cache_key_of("run", dir, host_target(), DefaultOptimization, None).unwrap_or(""),
+           "a binary shares the tree's key")
+    mbn_drop([dir, marks])
+end mbn_run_cache
+
+// The run cache's key for `sysl run --bin <name>` of the project at `dir`.
+private mbn_key(dir: string, name: string) -> string
+    choose_binary(Some(binary_named(binaries_of(dir).unwrap(), name).unwrap()))
+
+    val key = run_cache_key_of("run", dir, host_target(), DefaultOptimization, None).unwrap_or("")
+
+    choose_binary(None)
+    key
+end mbn_key

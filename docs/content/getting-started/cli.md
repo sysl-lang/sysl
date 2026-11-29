@@ -77,6 +77,15 @@ sysl run hello.sysl
 `run` parses and checks the source, emits textual LLVM IR, has `clang` assemble and link it, and
 runs the binary.
 
+**A project with several executables runs one**: the one `--bin <name>` names, else the one the
+manifest's `default_run` names, else the first its `binaries` block names, else the only one. With
+several and nothing saying which, `run` is refused, listing them
+([packages](/reference/packages/#picking-one)):
+
+```bash
+sysl run . --bin emu -- rom.bin
+```
+
 **The program does not outlive `run`.** Ctrl-C at a terminal reaches both, as it reaches every
 process in the foreground job. A signal sent to the runner alone — `kill` of a `sysl run p &`, a
 job scheduler giving up on it, even `SIGKILL` — ends the program too: a binary built for `run`
@@ -246,6 +255,15 @@ executable takes the file's name without its extension, in the current directory
 For a **directory**, the executable goes *inside* it, named after it. `sysl build .`,
 `sysl build fmt` and `sysl build ../fmt` name the same project, and all three write `fmt/fmt`, so
 the result does not depend on the directory you run the command from.
+
+**A project with several executables** — `bin/<name>.sysl` files, or a `binaries` block
+([packages](/reference/packages/#a-package-may-build-several-executables)) — has every one built by a
+bare `build`, each inside the project under its own name. `--bin <name>` builds one, and is what `-o`
+needs where there are several:
+
+```bash
+sysl build . --bin asm -o out/asm
+```
 
 **`--emit config` and `--emit config:<package>`** report the generated C configuration headers
 (`sysl/<package>.h`, see [packages](/reference/packages/)) the build wrote: one `wrote <path>` line each,
@@ -473,6 +491,11 @@ so most packages need these flags to run their tests.
 
 **`test` takes the [feature flags](#the-feature-flags) too**, and with none given it enables every
 feature the manifest declares, not only `default`.
+
+**`test` also runs the tests a project's executables carry.** Each binary whose `bin/` file (or file
+the `binaries` block names) holds a `@test` function is compiled into a suite of its own, with the
+package's modules and none of their tests, and run after the package's under a `testing binary
+'<name>' (<file>)` line ([packages](/reference/packages/#tests-in-a-binary)).
 
 **`test` also compiles each program in the root's `tests/refused/`**, one at a time with the
 package's modules in scope, and passes it only if the compiler refuses it with a diagnostic
