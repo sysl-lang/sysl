@@ -6,13 +6,14 @@ import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 import sysl.text.{join, Search}
 
-// **A program is no dependency.** A package whose root holds a file that begins a program -- a `main`,
-// a function exported as `main`, statements that run -- is refused as a dependency, naming it, in
-// every way a dependency is reached: a workspace member, a member as a dev dependency, a path and a
-// coordinate. The axes are how the dependency is named (workspace, dev, path, coordinate) and how its
-// root file begins a program (`main`, an export as `main`, statements); the neighbours are a package
-// whose root file only declares, and a library carrying a `main.sysl` fixture under `testdata/`,
-// both of which are still dependencies.
+// **Every file of a dependency is in a module, and a program is no dependency.** A package holding a
+// file that declares no module is refused as a dependency, naming it and the file, in every way a
+// dependency is reached: a workspace member, a member as a dev dependency, a path and a coordinate.
+// A file that begins a program -- a `main`, a function exported as `main`, statements that run -- is
+// told it is a program. The axes are how the dependency is named (workspace, dev, path, coordinate),
+// what the moduleless file holds (`main`, an export as `main`, statements, declarations only, nothing
+// once a feature is off) and where it sits (the root, or a module's directory); the neighbours still
+// allowed are a `main.sysl` under `testdata/` or `examples/`, which no build of the package reads.
 
 private pdp_ready() -> bool = std_root().is_ok() && clang_available()
 
@@ -88,6 +89,15 @@ private pdp_refused_with(said: string, file: string, begins: string)
     assert(said.index_of(pdp_refusal(file, begins)).is_some(), said)
     assert(said.index_of("already declares it").is_none(), said)
 end pdp_refused_with
+
+private pdp_moduleless(file: string) -> string =
+    s"'tool' is a dependency, and its $file declares no module — a library is reached by naming its " +
+    "modules, so each of its files belongs in a module's directory, under that directory's 'module' line"
+
+private pdp_moduleless_with(said: string, file: string)
+    assert(said.index_of(pdp_moduleless(file)).is_some(), said)
+    assert(said.index_of("is a program").is_none(), said)
+end pdp_moduleless_with
 
 @test("pdp: a workspace member that is a program is refused as a dependency, naming it")
 pdp_workspace_member()
@@ -189,17 +199,107 @@ pdp_exported_main()
     remove_dir_all(ws).unwrap_or(())
 end pdp_exported_main
 
-@test("pdp: a root file that only declares begins no program, and the package is still a dependency")
+// Accepted before, it made the package's name reach the anonymous root module rather than the module
+// `tool`, so `tool.double` was undefined in the consumer.
+@test("pdp: a root file that only declares is in no module, and is refused")
 pdp_declarations_only()
     if !pdp_ready() then return
 
     val ws = pdp_workspace("dependencies", "helpers.sysl", "helper() -> int = 7\n")
 
-    // The root file is the package's root module, which its name reaches.
-    pdp_write(s"$ws/app", "main.sysl", "print(tool.helper() * 6)\n")
-    assert_eq(pdp_run(s"$ws/app"), "42\n")
+    pdp_moduleless_with(pdp_run(s"$ws/app"), "helpers.sysl")
     remove_dir_all(ws).unwrap_or(())
 end pdp_declarations_only
+
+@test("pdp: and so is one reached as a dev dependency, by the test build")
+pdp_declarations_only_dev()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dev_dependencies", "helpers.sysl", "helper() -> int = 7\n")
+    val (code, said) = pdp_cli(["sysl", "test", s"$ws/app"])
+
+    assert(code != Fine, said)
+    pdp_moduleless_with(said, "helpers.sysl")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_declarations_only_dev
+
+@test("pdp: and by a path")
+pdp_declarations_only_path()
+    if !pdp_ready() then return
+
+    val dir = pdp_temp("sysl-pdp-path")
+
+    pdp_tool(s"$dir/tool", "helpers.sysl", "helper() -> int = 7\n")
+    pdp_app(s"$dir/app", "dependencies { tool { path = \"../tool\" } }\n")
+    pdp_moduleless_with(pdp_run(s"$dir/app"), "helpers.sysl")
+    remove_dir_all(dir).unwrap_or(())
+end pdp_declarations_only_path
+
+@test("pdp: and in a fetched package")
+pdp_declarations_only_coordinate()
+    if !pdp_ready() then return
+
+    val app = pdp_temp("sysl-pdp-fetched")
+    val coordinate = "github.com/e/tool"
+    val at = s"$app/vendor/$coordinate/@v0.1.0"
+
+    pdp_tool(at, "helpers.sysl", "helper() -> int = 7\n")
+    write_text(s"$at.hash", s"${tree_hash(at).unwrap()}\n").unwrap()
+    pdp_app(app, s"dependencies { tool { git = \"$coordinate\", version = \"0.1.0\" } }\n")
+    pdp_moduleless_with(pdp_run(app), "helpers.sysl")
+    remove_dir_all(app).unwrap_or(())
+end pdp_declarations_only_coordinate
+
+@test("pdp: a moduleless file in a module's directory is refused, named by its path in the package")
+pdp_nested_moduleless()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "tool/extra.sysl", "helper() -> int = 7\n")
+
+    pdp_moduleless_with(pdp_run(s"$ws/app"), "tool/extra.sysl")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_nested_moduleless
+
+// The package `tool` whose root `main.sysl` is a program only under its default feature `host`, and an
+// app depending on it with its default features `on` or off.
+private pdp_featured(on: bool) -> string
+    val ws = pdp_workspace("dependencies", "main.sysl", "#if feature_host\n" + pdp_main_text() + "#endif\n")
+    val defaults = if on then "" else ", default_features = false"
+
+    pdp_write(s"$ws/tool", "sysl.hocon", pdp_package("tool", "features { host { default = true } }\n"))
+    pdp_app(s"$ws/app", s"dependencies { tool { workspace = true$defaults } }\n")
+    ws
+end pdp_featured
+
+@test("pdp: a root program behind a feature is a program while the feature is on")
+pdp_featured_program_on()
+    if !pdp_ready() then return
+
+    val ws = pdp_featured(true)
+
+    pdp_refused_with(pdp_run(s"$ws/app"), "main.sysl", "declares 'main'")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_featured_program_on
+
+@test("pdp: and with the feature off the file is still in no module, and refused")
+pdp_featured_program_off()
+    if !pdp_ready() then return
+
+    val ws = pdp_featured(false)
+
+    pdp_moduleless_with(pdp_run(s"$ws/app"), "main.sysl")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_featured_program_off
+
+@test("pdp: a program under examples is no part of the package, which is still a dependency")
+pdp_examples_program()
+    if !pdp_ready() then return
+
+    val ws = pdp_workspace("dependencies", "examples/demo.sysl", "print(tool.double(4))\n")
+
+    assert_eq(pdp_run(s"$ws/app"), "42\n")
+    remove_dir_all(ws).unwrap_or(())
+end pdp_examples_program
 
 @test("pdp: a library with a main.sysl fixture under testdata is still a dependency")
 pdp_testdata_fixture()
