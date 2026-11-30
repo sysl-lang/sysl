@@ -1543,7 +1543,15 @@ width, which is defined behaviour.
 | `sysl run`, `sysl test` | debug |
 | `sysl build`, `build-lib`, `build-c`, `emit-llvm` and the rest | release |
 
-`--debug` or `--release` on any of them says otherwise; the last one written wins. **The mode is not
+`--debug` or `--release` on any of them says otherwise. **The two together are refused**, in either
+order, rather than the last one silently winning, with status 2 and the usage under the mistake:
+
+```text
+Error: --debug and --release cannot be given together — a build is debug or release, not both
+usage: sysl --version | --help | …
+```
+
+Either one given twice says the same thing twice and is not refused. **The mode is not
 the optimization level**: `sysl run -O2` is an optimized debug build and `sysl build -O0 --release`
 an unoptimized release one. Nothing else differs between them — bounds checks, contracts, invariants
 and a ranged type's checks are in every build ([traps](/reference/errors/#what-traps)) — and the
