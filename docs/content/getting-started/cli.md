@@ -468,6 +468,7 @@ sysl test <path>
 sysl test <path> --filter <text>
 sysl test <path> --file <name>
 sysl test <path> --fail-fast
+sysl test <path> --show-output
 sysl test <path> --jobs <n>
 sysl test <path> --build-jobs <n>
 sysl test <path> --timeout <seconds>
@@ -532,6 +533,29 @@ a failed `assert` appears, because `assert` prints and exits; **`returned, and w
 trap`**; and **`trapped, but printed nothing holding "…"`**, for a `@test(should_trap: "…")` whose
 run trapped without printing the expected text. Everything the run printed follows underneath,
 prefixed `>`.
+
+**A passing test's output is hidden**, whether it went to standard output or standard error, and so is
+a `@test(should_trap: "…")` test's that trapped as it promised; a failing test shows everything it
+printed, as above. **`--show-output` shows a passing test's output too**, under its row in the same
+`>` lines, so a test that prints a measurement can be read:
+
+```
+$ sysl test . --show-output
+running 2 tests
+
+size.sysl
+  ok    code size fits  3ms
+        > code size: 412 bytes
+  ok    is idempotent   2ms
+
+2 passed, 0 failed — 5ms
+```
+
+A test that printed nothing is its row alone. Each test's lines come after its own row, in the
+report's order, however many tests ran at once, and a failing row reads as it does without the flag.
+The flag shows the output of every suite the run reports — a workspace's members and a project's
+[binaries](/reference/packages/#tests-in-a-binary) — and of a passing `tests/refused/` program,
+whose output is the diagnostic the compiler refused it with.
 
 **[The hooks a module may write](/reference/attributes/#the-hooks-a-module-may-write) change what a
 `FAIL` line can report, without adding a fourth verdict.** A fault in `@setup` or `@setup_all`

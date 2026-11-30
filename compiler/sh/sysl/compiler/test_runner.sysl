@@ -43,12 +43,15 @@ import sysl.time.{millis, monotonic, sleep, whole_millis, Duration}
 // `filter` selects by substring against both the reported name and the key, so a module's tests can
 // be named by their module and one test by its own name. `fail_fast` stops at the first failure,
 // which is what someone iterating on one wants and the opposite of what someone reading a report
-// does -- hence a flag rather than a default either way. `jobs` is how many test processes may run
-// at once (`run_selected`); one is a run of one at a time. `alone` are the texts naming the tests that
-// run with nothing beside them (a manifest's `test.alone`), each read as `filter` is.
+// does -- hence a flag rather than a default either way. `show_output` (`--show-output`) prints what a
+// passing test printed under its row, as a failure's is; off, a pass shows only its row. `jobs` is how
+// many test processes may run at once (`run_selected`); one is a run of one at a time. `alone` are the
+// texts naming the tests that run with nothing beside them (a manifest's `test.alone`), each read as
+// `filter` is.
 struct TestOptions
     filter: Option[string]
     fail_fast: bool
+    show_output: bool
     jobs: usize
     alone: Buf[string]
 end TestOptions
@@ -143,7 +146,7 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
             run.rows[reported] match
                 Some(outcome) ->
                     done.push(outcome)
-                    show_outcome(outcome, width, &shown, &any_shown, emit)
+                    show_outcome(outcome, width, opts.show_output, &shown, &any_shown, emit)
                 None -> ()
 
             reported += 1
@@ -156,7 +159,7 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
         if run.stopped then break
 
         done.push(item)
-        show_outcome(item, width, &shown, &any_shown, emit)
+        show_outcome(item, width, opts.show_output, &shown, &any_shown, emit)
 
         if opts.fail_fast && !item.passed() then run.stopped = true
 
@@ -471,14 +474,14 @@ private enum FlightKind
     TeardownAll
 
 // One row, with its file's heading in front of it where this is the first row that file has had.
-private show_outcome(o: Outcome, width: usize, shown: *string, any_shown: *bool,
+private show_outcome(o: Outcome, width: usize, show_output: bool, shown: *string, any_shown: *bool,
                      emit: string -> unit)
     if !*any_shown || *shown != o.test.file
         emit(test_file_header(o.test.file))
         *shown = o.test.file
         *any_shown = true
 
-    emit(test_row(o, width))
+    emit(test_row(o, width, show_output))
 end show_outcome
 
 // Whether every test of a module's group is ignored, so nothing of the module runs.
@@ -827,12 +830,14 @@ test_file_header(file: string) -> string = s"\n$file\n"
 // One outcome's row, padded to `width` so every status column lines up regardless of which row's name
 // happens to be the widest. A failure's own line says what happened; anything the run printed follows
 // it, indented, and is shown **only** for a failure -- output from a test that passed is what the test
-// was doing, not something anyone asked to read.
+// was doing, not something anyone asked to read -- **unless `show_output` asks for it** (`sysl test
+// --show-output`): then a pass's output follows its row in the same `>` lines, and a pass that printed
+// nothing is its row alone. The row is one string, so a test's lines never interleave with another's.
 //
 // An ignored test's row carries its reason where the time would be: it has no run to time, and the
 // reason is the one thing its reader is owed. A test that skipped itself gets the same row with the
 // word that says which of the two it was: `ignored` is the annotation's, `skipped` the run's own.
-test_row(o: Outcome, width: usize) -> string
+test_row(o: Outcome, width: usize, show_output: bool = false) -> string
     val mark = if o.passed() then "ok  " else "FAIL"
     val pad = if o.test.display.len < width then repeat(" ", width - o.test.display.len) else ""
 
@@ -843,15 +848,13 @@ test_row(o: Outcome, width: usize) -> string
             _ -> s"  $mark  ${o.test.display}$pad  ${o.millis}ms\n"
 
     o.detail match
-        None -> ()
+        None -> if !show_output then return out
         Some(detail) ->
             out = out + s"        $detail\n"
             out = out + s"        at ${o.test.file}:${o.test.line}\n"
 
-            val lines = text_lines(o.output)
-
-            for item in lines
-                out = out + s"        > ${item}\n"
+    for item in text_lines(o.output)
+        out = out + s"        > ${item}\n"
 
     out
 end test_row
@@ -879,11 +882,12 @@ end tests_summary
 // The whole report as one string, for a caller that wants the finished list rather than a run to
 // watch. Given the same outcomes in the same order it is exactly what the concatenation of a live
 // run's `emit` calls comes to, because both are built from these same four pieces.
-tests_rendered(outcomes: Buf[Outcome], selected: usize, filtered: usize) -> string
+tests_rendered(outcomes: Buf[Outcome], selected: usize, filtered: usize,
+               show_output: bool = false) -> string
     var out = ""
     val sink = &out
 
-    tests_streamed(outcomes, selected, filtered, piece -> *sink = *sink + piece)
+    tests_streamed(outcomes, selected, filtered, piece -> *sink = *sink + piece, show_output)
     out
 end tests_rendered
 
@@ -893,7 +897,8 @@ end tests_rendered
 //
 // **The rows are grouped by the file each test was written in, the files in path order, and a file's
 // rows in source order** whatever order the outcomes arrived in: the file is where a reader goes next.
-tests_streamed(outcomes: Buf[Outcome], selected: usize, filtered: usize, emit: string -> unit)
+tests_streamed(outcomes: Buf[Outcome], selected: usize, filtered: usize, emit: string -> unit,
+               show_output: bool = false)
     var width: usize = 0
 
     for item in outcomes
@@ -909,7 +914,7 @@ tests_streamed(outcomes: Buf[Outcome], selected: usize, filtered: usize, emit: s
         val rows = rows_of_file(outcomes, item)
 
         for i in 0..<rows.len()
-            emit(test_row(outcomes[rows[i]], width))
+            emit(test_row(outcomes[rows[i]], width, show_output))
 
     emit(tests_summary(outcomes))
 end tests_streamed
