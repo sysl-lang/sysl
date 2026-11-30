@@ -408,6 +408,32 @@ true
 The second stream goes through a second file, on the same mechanism and for the same reason: two
 pipes is where the deadlock above gets *easier* to reach, and two files cannot deadlock at all.
 
+## Output that is not text
+
+A program owes nobody UTF-8 — a compressor, `cat` of an image, a tool printing a name in Latin-1. So
+`Output` carries what the child wrote twice: **`bytes` (and `err_bytes`) exactly as written**, and
+`text` (and `err`) read from them as UTF-8, with each ill-formed run in them made one U+FFFD as
+`sysl.text.from_utf8_lossy` does. Valid UTF-8 comes back as itself, NUL bytes included. A caller that
+must know whether the output was text asks the bytes, and `from_utf8` says where it stopped being.
+
+```sysl
+import sysl.process.capture
+import sysl.text.from_utf8
+
+val o = capture("printf", ["a\\377b"]).unwrap()
+
+print(o.bytes.len, o.bytes[1], o.text == "a\u{FFFD}b")
+print(from_utf8(o.bytes).unwrap_err().offset)
+```
+
+```output
+3 255 true
+1
+```
+
+**A capture file that cannot be read is an error, never an empty `text`**: an empty string would say
+the child wrote nothing when nobody knows what it wrote.
+
 ## A child that never ends
 
 "Runs a program and waits for it" says nothing about a program that does not finish, and a caller

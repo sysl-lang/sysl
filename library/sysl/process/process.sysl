@@ -2,12 +2,12 @@ module sysl.process
 @requires(posix)
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{File, IoError, NotOpen, create, from_status, read_text, remove_file}
+import sysl.fs.{File, IoError, NotOpen, create, from_status, read_bytes, remove_file}
 import sysl.sys.UNSUPPORTED
 import sysl.process.sys as psys
 import sysl.process.sys.Text
 import sysl.slices.{as_ptr, as_mut_ptr}
-import sysl.text.from_utf8
+import sysl.text.{from_utf8, from_utf8_lossy}
 import sysl.time.{Duration, micros}
 import sysl.fs.{adopted, open}
 
@@ -153,11 +153,21 @@ struct Var
  * nothing". A `string` alone could not tell a caller which of those it had, so a tool reporting why
  * a child failed would have had to guess between "it said nothing" and "nobody was listening" --
  * which is the whole reason this field is an `Option`.
+ *
+ * **`bytes` and `err_bytes` are exactly what the child wrote; `text` and `err` are those bytes read
+ * as UTF-8.** A program owes nobody text -- a compressor, `cat` of an image, a tool printing a file
+ * name in Latin-1 -- so where the bytes are not UTF-8, each ill-formed run in them becomes one
+ * U+FFFD in the text, as `sysl.text.from_utf8_lossy` does, and the text is still there to read and
+ * show. A caller that must know takes the bytes: `from_utf8(o.bytes)` refuses what the text
+ * repaired, at the offset where it went wrong. Valid UTF-8 comes back as itself, byte for byte, NUL
+ * bytes included. `err_bytes` is `None` exactly where `err` is.
  */
 struct Output
     status: Status
     text: string
     err: Option[string]
+    bytes: []u8
+    err_bytes: Option[[]u8]
 
 /** Where one of a child's streams goes, or comes from.
  *
@@ -513,6 +523,25 @@ capture(program: string, args: []const string = [], dir: string = "", env: []con
     child.wait()
 end capture
 
+/** The `Output` of a child that ended with `status`, read from the files its streams went to;
+ * `err_path` is empty where standard error was not asked for.
+ *
+ * A wait that failed answers its own error. Otherwise a file
+ * that cannot be read answers its own error -- **never an empty output**, which would say the child
+ * wrote nothing when nobody knows what it wrote.
+ */
+private[process] collected(status: Result[Status, IoError], out_path: string,
+                           err_path: string) -> Result[Output, IoError]
+    val s = status?
+    val bytes = read_bytes(out_path)?
+    val err_bytes: Option[[]u8] = if err_path.len == 0 then None else Some(read_bytes(err_path)?)
+    val err = err_bytes match
+        Some(b) -> Some(from_utf8_lossy(b))
+        None -> None
+
+    Ok(Output(s, from_utf8_lossy(bytes), err, bytes, err_bytes))
+end collected
+
 /** A child that has been started and not yet waited for.
  *
  * **It owns the child and the files its streams go to**, so it is only ever reached through a
@@ -586,18 +615,12 @@ struct Child
             None -> Ok(None)
     end try_wait
 
-    // What the child left, once it has ended: read and removed whatever happened, so that a failed
-    // child leaves nothing behind. The read is attempted first because a child that wrote something
-    // and then failed still wrote it.
+    // What the child left, once it has ended: removed whatever happened, so that a failed child
+    // leaves nothing behind, and kept as the answer every later wait gives.
     private finished(*self, status: Result[Status, IoError]) -> Result[Output, IoError]
-        val text = read_text(self.out_path)
-        val asked = self.err_path.len > 0
-        val errs = if asked then Some(read_text(self.err_path).unwrap_or("")) else None
+        val r = collected(status, self.out_path, self.err_path)
 
         self.release_files()
-
-        val r = status.map((s) -> Output(s, text.unwrap_or(""), errs))
-
         self.answer = Some(r)
         r
     end finished

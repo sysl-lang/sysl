@@ -1,0 +1,141 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{IoError, make_temp_dir, remove_dir_all, write_bytes}
+import sysl.path.join
+import sysl.text.from_utf8
+
+// What a child wrote comes back as the bytes it wrote, and as text read from them. A child owes
+// nobody UTF-8, so bytes that are not come back exactly in `bytes`/`err_bytes`, and as U+FFFD in
+// `text`/`err` -- never as an empty string, which would say the child wrote nothing. A capture file
+// that cannot be read is an error, never an empty output either.
+//
+// The bytes are written with `printf`'s octal escapes, which POSIX specifies, so `\377` is the one
+// byte 0xFF whatever the locale.
+
+private same(got: []const u8, want: []const u8)
+    assert_eq(got.len, want.len)
+    for i in 0..<got.len do assert_eq(got[i], want[i])
+
+@test("valid UTF-8 comes back as itself, in the text and in the bytes")
+pbx_valid_utf8()
+    val o = capture("printf", ["héllo ✓"]).unwrap()
+
+    assert_eq(o.text, "héllo ✓")
+    same(o.bytes, "héllo ✓".bytes)
+    assert(from_utf8(o.bytes).is_ok(), "valid bytes refused")
+
+@test("a lone 0xFF is its byte, and one U+FFFD in the text, not an empty string")
+pbx_lone_ff()
+    val o = capture("printf", ["\\377"]).unwrap()
+    val want: [1]u8 = [0xff]
+
+    same(o.bytes, want)
+    assert_eq(o.text, "\u{FFFD}")
+    assert_eq(from_utf8(o.bytes).unwrap_err().offset, 0)
+
+@test("bytes that are not UTF-8 in the middle keep the text around them")
+pbx_invalid_mid_stream()
+    // `E2 82` is a euro sign missing its last byte: one ill-formed run, one replacement.
+    val o = capture("printf", ["a\\377b ok\\342\\202 then"]).unwrap()
+    val want: [13]u8 = [0x61, 0xff, 0x62, 0x20, 0x6f, 0x6b, 0xe2, 0x82, 0x20, 0x74, 0x68, 0x65, 0x6e]
+
+    same(o.bytes, want)
+    assert_eq(o.text, "a\u{FFFD}b ok\u{FFFD} then")
+    assert_eq(from_utf8(o.bytes).unwrap_err().offset, 1)
+
+@test("a child that writes nothing answers no bytes and no text, and stderr asked for is Some of none")
+pbx_empty()
+    val o = capture("true", stderr = true).unwrap()
+
+    assert_eq(o.bytes.len, 0)
+    assert_eq(o.text, "")
+    assert_eq(o.err, Some(""))
+    assert_eq(o.err_bytes.unwrap().len, 0)
+
+@test("standard error that is not UTF-8 comes back exactly in err_bytes, repaired in err")
+pbx_stderr_invalid()
+    val o = capture("sh", ["-c", "printf 'x\\377' >&2; printf out"], stderr = true).unwrap()
+    val want: [2]u8 = [0x78, 0xff]
+
+    same(o.err_bytes.unwrap(), want)
+    assert_eq(o.err, Some("x\u{FFFD}"))
+    assert_eq(o.text, "out")
+    same(o.bytes, "out".bytes)
+
+@test("standard error not asked for is None in both err and err_bytes, and stdout is still read")
+pbx_stderr_not_asked()
+    val o = capture("sh", ["-c", "printf 'x\\377' >&2; printf '\\377'"]).unwrap()
+    val want: [1]u8 = [0xff]
+
+    assert_eq(o.err, None)
+    assert(o.err_bytes.is_none(), "err_bytes collected without being asked for")
+    same(o.bytes, want)
+
+@test("a NUL byte is a byte like any other, in the bytes and in the text")
+pbx_nul_byte()
+    val o = capture("printf", ["a\\000b"]).unwrap()
+    val want: [3]u8 = [0x61, 0, 0x62]
+
+    same(o.bytes, want)
+    same(o.text.bytes, want)
+    assert_eq(o.text.len, 3)
+
+@test("output larger than any one read comes back whole, every byte value in place")
+pbx_large_output()
+    val dir = make_temp_dir("sysl-pbx-").unwrap()
+    val f = join(dir, "all-bytes")
+    var b: Buf[u8] = buf()
+    for i in 0..<300000 do b.push(u8.wrap(i * 7))
+    write_bytes(f, b.view()).unwrap()
+
+    val o = capture("cat", [f]).unwrap()
+
+    same(o.bytes, b.view())
+    assert(o.text.len > 300000, "the text lost bytes it should have repaired")
+    remove_dir_all(dir).unwrap()
+end pbx_large_output
+
+@test("a child that runs out of time still hands over the bytes it wrote")
+pbx_timed_out_keeps_bytes()
+    val o = capture("sh", ["-c", "printf '\\377'; exec sleep 5"], timeout = 300).unwrap()
+    val want: [1]u8 = [0xff]
+
+    assert_eq(o.status, Status.TimedOut)
+    same(o.bytes, want)
+
+@test("waiting twice answers the same bytes, and try_wait after them the same again")
+pbx_wait_twice()
+    val c = start("printf", ["\\377z"]).unwrap()
+    val first = c.wait().unwrap()
+    val again = c.wait().unwrap()
+    val polled = c.try_wait().unwrap().unwrap()
+
+    same(first.bytes, again.bytes)
+    same(first.bytes, polled.bytes)
+    assert_eq(again.text, "\u{FFFD}z")
+
+@test("a capture file that cannot be read is its error, not an empty output")
+pbx_missing_capture_file()
+    val dir = make_temp_dir("sysl-pbx-").unwrap()
+    val out = join(dir, "out")
+    val none = join(dir, "not-there")
+    write_bytes(out, "x".bytes).unwrap()
+
+    assert_eq(collected(Ok(Status.Exited(0)), none, "").unwrap_err(), IoError.NotFound)
+    assert_eq(collected(Ok(Status.Exited(0)), out, none).unwrap_err(), IoError.NotFound)
+    assert_eq(collected(Ok(Status.Exited(0)), dir, "").unwrap_err(), IoError.IsADirectory)
+
+    val both = collected(Ok(Status.Exited(0)), out, out).unwrap()
+    assert_eq(both.text, "x")
+    assert_eq(both.err, Some("x"))
+    remove_dir_all(dir).unwrap()
+end pbx_missing_capture_file
+
+@test("a wait that failed is answered before the files are read, and the files are not asked for")
+pbx_failed_wait_wins()
+    val r = collected(Err(IoError.Interrupted), "/sysl-pbx-no-such-file", "")
+
+    assert_eq(r.unwrap_err(), IoError.Interrupted)

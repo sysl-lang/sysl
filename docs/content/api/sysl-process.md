@@ -590,6 +590,8 @@ struct Output
     status: Status
     text: string
     err: Option[string]
+    bytes: []u8
+    err_bytes: Option[[]u8]
 ```
 
 A child's output, and how it ended.
@@ -605,6 +607,14 @@ call did not collect standard error"; `Some("")` is "it was collected and the ch
 nothing". A `string` alone could not tell a caller which of those it had, so a tool reporting why
 a child failed would have had to guess between "it said nothing" and "nobody was listening" --
 which is the whole reason this field is an `Option`.
+
+**`bytes` and `err_bytes` are exactly what the child wrote; `text` and `err` are those bytes read
+as UTF-8.** A program owes nobody text -- a compressor, `cat` of an image, a tool printing a file
+name in Latin-1 -- so where the bytes are not UTF-8, each ill-formed run in them becomes one
+U+FFFD in the text, as `sysl.text.from_utf8_lossy` does, and the text is still there to read and
+show. A caller that must know takes the bytes: `from_utf8(o.bytes)` refuses what the text
+repaired, at the offset where it went wrong. Valid UTF-8 comes back as itself, byte for byte, NUL
+bytes included. `err_bytes` is `None` exactly where `err` is.
 
 ### `Spawned`
 
