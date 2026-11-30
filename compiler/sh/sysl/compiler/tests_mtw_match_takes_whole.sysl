@@ -1,0 +1,92 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// `x || y match …` is `(x || y) match …`: a `match` takes the whole expression to its left. The
+// precedence stays; what changes is what a refusal it causes says. A refusal of the scrutinee or of a
+// pattern, under a scrutinee that is an operator written without parentheses, also says what the
+// `match` took and how to hand it the last operand alone, in the reader's own text. A parenthesised
+// scrutinee, a scrutinee that is no operator, and a refusal in an arm's body say what they said before.
+//
+// Cells: the operator (`||`, `&&`, arithmetic, a comparison chain, a nested `a || b && c`); the
+// refusal (the scrutinee's operand, the pattern, an arm's body, the arms' disagreement); the
+// parentheses (none, around the whole, around each operand); the layout (one line, the scrutinee over
+// two). Skipped: a `match` in a generic body, which is read by the same `match_expr` per instantiation.
+
+private val MtwKind = "enum Kind\n    A\n    B\n\n"
+
+private mtw_said(text: string) -> Buf[string] = expr_diagnostics(MtwKind + text)
+
+private mtw_only(text: string) -> string
+    val ds = mtw_said(text)
+
+    assert_eq(ds.len(), 1, text)
+    ds[0]
+end mtw_only
+
+@test("mtw: bool || enum match, used as a condition, says the match took the whole ||")
+mtw_or_as_condition()
+    assert_eq(mtw_only("f(x: bool, y: Kind) -> bool\n    val r = x || y match\n        A -> true\n" +
+                       "        B -> false\n\n    if r then return true\n\n    false\n"),
+              "condition must be bool, got Kind — 'match' takes the whole expression to its left, so this " +
+              "matches on 'x || y'; to match on 'y' alone, write 'x || (y match …)'")
+
+@test("mtw: a && b match says the same of &&")
+mtw_and()
+    assert_eq(mtw_only("f(a: bool, b: Kind) -> bool = a && b match\n    A -> true\n    B -> false\n"),
+              "condition must be bool, got Kind — 'match' takes the whole expression to its left, so this " +
+              "matches on 'a && b'; to match on 'b' alone, write 'a && (b match …)'")
+
+@test("mtw: n + m match, the operands disagreeing, says it of +")
+mtw_arithmetic_operands()
+    assert_eq(mtw_only("f(n: int, m: Kind) -> int = n + m match\n    A -> 1\n    B -> 2\n"),
+              "'+' needs matching types, got int and Kind — 'match' takes the whole expression to its left, " +
+              "so this matches on 'n + m'; to match on 'm' alone, write 'n + (m match …)'")
+
+@test("mtw: n + m match, the arms' patterns refused, joins the pattern's own dash with a semicolon")
+mtw_arithmetic_patterns()
+    assert_eq(mtw_only("f(n: int, m: int) -> int = n + m match\n    Kind.A -> 1\n    Kind.B -> 2\n"),
+              "'Kind.A' names no variant of int and no constant, and a qualified name cannot bind — write the " +
+              "name a program can declare; 'match' takes the whole expression to its left, so this matches on " +
+              "'n + m'; to match on 'm' alone, write 'n + (m match …)'")
+
+@test("mtw: a comparison chain, and the last operand of a nested operator, are what is offered")
+mtw_compare_and_nested()
+    assert_eq(mtw_only("f(a: int, b: Kind) -> bool = a < b match\n    A -> 1\n    B -> 2\n"),
+              "cannot compare int with Kind — 'match' takes the whole expression to its left, so this matches " +
+              "on 'a < b'; to match on 'b' alone, write 'a < (b match …)'")
+    assert_eq(mtw_only("f(a: bool, b: bool, c: Kind) -> bool = a || b && c match\n    A -> true\n    B -> false\n"),
+              "condition must be bool, got Kind — 'match' takes the whole expression to its left, so this " +
+              "matches on 'a || b && c'; to match on 'c' alone, write 'a || b && (c match …)'")
+
+@test("mtw: parenthesised operands are still an unparenthesised operator, and are quoted as written")
+mtw_parenthesised_operands()
+    assert_eq(mtw_only("f(x: bool, y: Kind) -> bool = (x) || (y) match\n    A -> true\n    B -> false\n"),
+              "condition must be bool, got Kind — 'match' takes the whole expression to its left, so this " +
+              "matches on '(x) || (y)'; to match on 'y' alone, write '(x) || ((y) match …)'")
+
+@test("mtw: a scrutinee over two lines is quoted whole, and the advice gives the operand alone")
+mtw_two_lines()
+    assert_eq(mtw_only("f(x: bool, y: Kind) -> bool = x ||\n        y match\n    A -> true\n    B -> false\n"),
+              "condition must be bool, got Kind — 'match' takes the whole expression to its left, so this " +
+              "matches on 'x ||\n        y'; to match on 'y' alone, write '(y match …)'")
+
+@test("mtw: (x || y) match with a genuine error says what it said before")
+mtw_parenthesised_whole_unchanged()
+    assert_eq(mtw_only("f(x: bool, y: Kind) -> bool = (x || y) match\n    true -> true\n    false -> false\n"),
+              "condition must be bool, got Kind")
+
+@test("mtw: a match error with no operator in its scrutinee says what it said before")
+mtw_unrelated_unchanged()
+    assert_eq(mtw_only("f(y: Kind) -> int = y match\n    A -> 1\n    B -> \"two\"\n"),
+              "match arms have different types: int and string")
+
+@test("mtw: a refusal in an arm's body, under an operator scrutinee, gains nothing")
+mtw_arm_body_unchanged()
+    assert_eq(mtw_only("f(n: int, m: int) -> int = n + m match\n    0 -> nowhere\n    _ -> 1\n"),
+              "undefined name 'nowhere'")
+
+@test("mtw: a sound n + m match says nothing")
+mtw_sound()
+    assert(mtw_said("f(n: int, m: int) -> int = n + m match\n    0 -> 1\n    _ -> 2\n").is_empty(), "sound")

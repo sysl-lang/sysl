@@ -518,6 +518,7 @@ match_expr(cx: &Analyzer, span: Span, scrut: Expr, arms: Buf[MatchArm], expected
     // anything else with `v` says nothing about its type.
     if arms_yield_payload(arms) then want_payload(cx, expected)
 
+    val before = cx.an.complaints()
     val ts = type_expr_bare(cx, scrut)
 
     // A name an arm binds out of a borrowed view is borrowed from the same receiver.
@@ -546,10 +547,110 @@ match_expr(cx: &Analyzer, span: Span, scrut: Expr, arms: Buf[MatchArm], expected
     val met = arms_widened(tarms)
     val ty = match_result_type(cx, ts.span, texpr_type(ts), met)
 
+    if cx.an.complaints() > before then say_what_match_took(cx, before, scrut, arms)
+
     matched_through(ts, met) match
         Some(m) -> TExpr(span, TMatch(m.0, m.1, ty))
         None -> TExpr(span, TMatch(ts, met, ty))
 end match_expr
+
+// **`x || y match …` is `(x || y) match …`**: a `match` takes the whole expression to its left, so an
+// operand the reader meant to match on alone hands the arms the operator's result instead. What that
+// produces is refused for what it is -- a `bool` where an enum was matched on, an enum where `||`
+// wanted a `bool` -- which names the symptom and not the cause. So a refusal of the scrutinee or of a
+// pattern, under a scrutinee that is an operator written without parentheses, also says what the
+// `match` took and how to give it the last operand alone, in the reader's own text. A parenthesised
+// scrutinee says what it means and gains nothing, and neither does a refusal in an arm's body.
+private say_what_match_took(cx: &Analyzer, from: usize, scrut: Expr, arms: Buf[MatchArm])
+    if !is_operator_form(scrut) then return
+
+    val src = cx.scope.src
+    val text = src.bytes
+
+    // Written without parentheses, the scrutinee is followed by the `match` itself; written in them,
+    // by its own `)`.
+    var at = scrut.span.end
+
+    while at < text.len && (text[at] == u8(' ') || text[at] == u8('\n') || text[at] == u8('\r'))
+        at += 1
+
+    if !written_text(cx, Span(at, text.len)).starts_with("match") then return
+
+    // The operand the `match` was most likely meant for: the last one, through every operator that
+    // ends where the scrutinee does -- its own parentheses included, a parenthesised operand's span
+    // being inside them.
+    var node = scrut
+    var last = scrut.span
+
+    loop
+        val right = last_operand(node) match
+            Some(r) -> r
+            None -> break
+
+        val written = in_its_parentheses(text, right.span)
+
+        if written.end != scrut.span.end then break
+
+        node = right
+        last = written
+
+    val whole = written_text(cx, scrut.span)
+    val lead = written_text(cx, Span(scrut.span.start, last.start))
+    val own = written_text(cx, last)
+    val meant = if whole.contains("\n") then s"(${own} match …)" else s"$lead(${own} match …)"
+    val tail = s"'match' takes the whole expression to its left, so this matches on '${whole}'; " +
+        s"to match on '${own}' alone, write '${meant}'"
+
+    var spans: Buf[Span] = buf()
+
+    spans.push(scrut.span)
+
+    for arm in arms
+        for p in arm.patterns
+            spans.push(p.span)
+
+    cx.an.extend_complaints(from, src.name, s -> covered_by(spans, s), tail)
+end say_what_match_took
+
+private is_operator_form(e: Expr) -> bool = *e.kind match
+    Binary(_, _, _) -> true
+    Compare(_, _) -> true
+    _ -> false
+
+private last_operand(e: Expr) -> Option[Expr] = *e.kind match
+    Binary(_, _, r) -> Some(r)
+    Compare(operands, _) -> Some(operands[operands.len() - 1])
+    _ -> None
+
+// An operand's span widened over every pair of parentheses written around it.
+private in_its_parentheses(text: []const u8, at: Span) -> Span
+    var start = at.start
+    var end = at.end
+
+    loop
+        var before = start
+        var after = end
+
+        while before > 0 && text[before - 1] == u8(' ')
+            before -= 1
+
+        while after < text.len && text[after] == u8(' ')
+            after += 1
+
+        if before == 0 || after >= text.len || text[before - 1] != u8('(') || text[after] != u8(')') then break
+
+        start = before - 1
+        end = after + 1
+
+    Span(start, end)
+end in_its_parentheses
+
+private covered_by(spans: Buf[Span], s: Span) -> bool
+    for c in spans
+        if c.start <= s.start && s.end <= c.end then return true
+
+    false
+end covered_by
 
 // **A `match` whose every arm reaches through the reference it is handed is `*x match`**, and is
 // lowered as one: the referent read once, its tag switched on, and every analysis asked of the
