@@ -458,11 +458,13 @@ end wsp_dev_cycle_tests
 private wsp_second_copy_said(module_name: string, dir: string, body: string) -> string
     val ws = wsp_dev_cycle(module_name, dir)
 
-    wsp_write(ws, "harness/hx/token.sysl", s"module hx\n\nimport sysl.buf.{Buf, buf}\nimport $module_name.{compile, Token}\n\n" +
+    wsp_write(ws, s"cc/$dir/shape.sysl", s"module $module_name\n\nenum Shape\n    Circle(r: int)\n    Dot\n")
+    wsp_write(ws, "harness/hx/token.sysl", s"module hx\n\nimport sysl.buf.{Buf, buf}\nimport $module_name.{compile, Token, Shape}\n\n" +
         "token_of(n: int) -> Token = compile(n)\n\ntake_there(t: Token) -> int = t.n\n\n" +
-        "tokens_there() -> Buf[Token]\n    var b: Buf[Token] = buf()\n    b.push(compile(1))\n    b\n")
+        "tokens_there() -> Buf[Token]\n    var b: Buf[Token] = buf()\n    b.push(compile(1))\n    b\n\n" +
+        "shape_of() -> Shape = Shape.Circle(2)\n\nmaybe_token() -> Option[Token] = Some(compile(1))\n")
     wsp_write(ws, s"cc/$dir/tests_token.sysl", s"module $module_name\n@tests\n\n" +
-        "import sysl.buf.Buf\nimport hx.{token_of, take_there, tokens_there}\n\n" +
+        "import sysl.buf.Buf\nimport hx.{token_of, take_there, tokens_there, shape_of, maybe_token}\n\n" +
         s"@test(\"same type\")\nsame_type()\n$body\n")
 
     val got = wsp_cli(["sysl", "test", s"$ws/cc"])
@@ -521,6 +523,60 @@ wsp_dev_cycle_second_copy_short_module()
     assert(said.index_of("cannot initialize 't': declared cc.Token (from the package being built) " +
         "but the value is cc.Token (from the dependency 'cc')").is_some(), said)
 end wsp_dev_cycle_second_copy_short_module
+
+@test("wsp: and an enum variant's arm naming the other copy's enum names both enums")
+wsp_dev_cycle_second_copy_variant_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = shape_of() match\n        Shape.Circle(r) -> r\n        _ -> 0\n    assert_eq(k, 2)")
+
+    assert(said.index_of("pattern is sh.b8.cc.Shape (from the package being built) but the value is " +
+        "sh.b8.cc.Shape (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_variant_arm
+
+@test("wsp: and a struct's positional arm naming the other copy's struct names both")
+wsp_dev_cycle_second_copy_positional_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = token_of(1) match\n        Token(n) -> n\n    assert_eq(k, 2)")
+
+    assert(said.index_of("'Token(…)' is a pattern of sh.b8.cc.Token (from the package being built), but the " +
+        "value is a sh.b8.cc.Token (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_positional_arm
+
+@test("wsp: and so does a struct's arm by field name")
+wsp_dev_cycle_second_copy_named_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = token_of(1) match\n        Token { n } -> n\n    assert_eq(k, 2)")
+
+    assert(said.index_of("'Token{…}' is a pattern of sh.b8.cc.Token (from the package being built), but the " +
+        "value is a sh.b8.cc.Token (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_named_arm
+
+@test("wsp: and so does the struct's arm nested in an Option's")
+wsp_dev_cycle_second_copy_nested_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = maybe_token() match\n        Some(Token(n)) -> n\n        _ -> 0\n    assert_eq(k, 2)")
+
+    assert(said.index_of("'Token(…)' is a pattern of sh.b8.cc.Token (from the package being built), but the " +
+        "value is a sh.b8.cc.Token (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_nested_arm
+
+@test("wsp: and an arm naming a struct of another name is refused as before")
+wsp_dev_cycle_second_copy_other_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = token_of(1) match\n        Other(n) -> n\n    assert_eq(k, 2)\n\nstruct Other\n    n: int")
+
+    assert(said.index_of("'Other(…)' does not match a sh.b8.cc.Token value\n").is_some(), said)
+end wsp_dev_cycle_second_copy_other_arm
 
 @test("wsp: and a message whose names already differ says them as before")
 wsp_dev_cycle_second_copy_names_differ()
