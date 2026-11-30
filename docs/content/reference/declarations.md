@@ -3547,7 +3547,7 @@ print(r.perimeter())
 ```
 
 ```error
-'perimeter' is a property of 'R' — read it as 'value.perimeter', without '()'
+'perimeter' is a property of 'R': write 'r.perimeter'
 ```
 
 **That is what makes the choice a piece of documentation rather than a preference.** A property reads

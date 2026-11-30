@@ -359,7 +359,7 @@ print(b.len)
 ```
 
 ```error
-'len' is a method of 'Buf[int]' — call it with 'len(…)'
+'len' is a method of 'Buf[int]': write 'b.len()' — only arrays, slices and strings have the property '.len'
 ```
 
 A `for` walks a `Buf` directly. A `Buf` is not a cursor — it implements `Index`, not `Iterate` — but
