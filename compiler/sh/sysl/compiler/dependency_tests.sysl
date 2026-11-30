@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.text.from_utf8_unchecked
 
 // **What a dependency's `@tests` files hold, known only well enough to name them in a refusal.** A build
@@ -10,9 +11,9 @@ import sysl.text.from_utf8_unchecked
 // undeclared name is. The refusal is right and its wording was not: the package does declare the name,
 // in a file that is not its dependents'. These records are what let the refusal say so.
 //
-// **A `@tests` file is not parsed for this** -- it is the text of its header and of the lines that start
-// at the left margin, which is where a module's declarations begin, read only once an import has been
-// refused.
+// **A `@tests` file is read for this only once an import has been refused**, and then once: its header
+// gives the module it is in, and its parse gives the names it declares at the top level. A file that
+// does not parse says nothing, so the refusal keeps its plain wording.
 
 // One `@tests` file of a dependency: the module its header declares (canonical, as the compilation
 // names it), the file as the package's author knows it, and its text.
@@ -24,20 +25,29 @@ end WithheldTests
 
 private var held: Buf[WithheldTests] = buf()
 
+// What each held file declares at the top level, by the file's name as written; the answer for a file
+// that does not parse is the empty list, so it is asked once as well.
+private var declared: Map[string, Buf[string]] = map()
+
 // Sets the `@tests` files of this compilation's dependencies.
 use_withheld_tests(files: Buf[WithheldTests])
     held = files
+    declared = map()
 end use_withheld_tests
 
 // Forgets them, as each command line starts.
 forget_withheld_tests()
     held = buf()
+    declared = map()
 end forget_withheld_tests
 
 // The file of a dependency, said `@tests`, that declares `name` at the top level of module `home`.
-withheld_tests_declaring(home: string, name: string) -> Option[string]
+withheld_tests_declaring(home: string, name: string, t: Target) -> Option[string]
     for h in held
-        if h.module_path == home && declares_at_margin(h.src, name) then return Some(h.file)
+        if h.module_path != home then continue
+
+        for n in names_declared_by(h, t)
+            if n == name then return Some(h.file)
 
     None
 end withheld_tests_declaring
@@ -68,49 +78,41 @@ header_module(src: Source) -> Option[string]
     None
 end header_module
 
-// Whether a line that starts at the left margin declares `name`: the word is among those before the
-// line's first `(`, `=` or `:`, which is where a function, a binding, a struct, an enum or a trait
-// puts what it is called. A line indented, an annotation, a comment, an `import` and the `end` that
-// closes a declaration are not one.
-private declares_at_margin(src: Source, name: string) -> bool
-    val want = name.bytes
-    val lines = src.line_count()
+// The names a held file declares at the top level, parsed on first asking. The package's own `#if`
+// symbols are not held, so a declaration gated on one of them is not found.
+private names_declared_by(h: WithheldTests, t: Target) -> Buf[string]
+    declared.get(h.src.name) match
+        Some(names) -> return names
+        None -> ()
 
-    for i in 0..<lines
-        val hi = if i + 1 < lines then src.starts[i + 1] else src.bytes.len
-        val line = src.bytes[src.starts[i]..<hi]
+    var names: Buf[string] = buf()
+    val parsed = parse(h.src, t, buf(), buf())
 
-        if line.is_empty() || line[0] == u8(' ') || line[0] == u8('\t') || line[0] == u8('\n') ||
-           line[0] == u8('\r') || line[0] == u8('@') || line[0] == u8('/')
-            continue
+    if parsed.ok()
+        for s in parsed.program.body
+            top_level_names(s, &names)
 
-        if line.starts_with("end ".bytes) || line.starts_with("import ".bytes) ||
-           line.starts_with("module ".bytes)
-            continue
+    declared.put(h.src.name, names)
+    names
+end names_declared_by
 
-        var stop = line.len
-
-        for k in 0..<line.len
-            if line[k] == u8('(') || line[k] == u8('=') || line[k] == u8(':')
-                stop = k
-                break
-
-        if has_word(line[0..<stop], want) then return true
-
-    false
-end declares_at_margin
-
-// Whether `want` stands in `hay` as a whole word.
-private has_word(hay: []const u8, want: []const u8) -> bool
-    if want.len == 0 || want.len > hay.len then return false
-
-    for i in 0..<hay.len - want.len + 1
-        if !hay[i..<hay.len].starts_with(want) then continue
-
-        val before = i == 0 || !is_ident_cont(hay[i - 1])
-        val after = i + want.len == hay.len || !is_ident_cont(hay[i + want.len])
-
-        if before && after then return true
-
-    false
-end has_word
+// The names one top-level statement declares.
+private top_level_names(s: Stmt, out: *Buf[string])
+    *s.kind match
+        FuncDecl(d) -> out.push(d.name)
+        StructDecl(d) -> out.push(d.name)
+        EnumDecl(d) -> out.push(d.name)
+        TraitDecl(d) -> out.push(d.name)
+        TypeDecl(d) -> out.push(d.name)
+        ExternDecl(d) -> out.push(d.name)
+        ConstDecl(name, _, _, _, _) -> out.push(name)
+        ValDecl(name, _, _, _, _, _, _, _) -> out.push(name)
+        VarDecl(name, _, _, _, _, _, _, _) -> out.push(name)
+        ExternVarDecl(name, _, _, _, _) -> out.push(name)
+        MultiDecl(names, _, _, _) ->
+            for n in names
+                out.push(n)
+        StaticDecl(inner) -> top_level_names(inner, out)
+        CopiedDecl(_, inner) -> top_level_names(inner, out)
+        _ -> ()
+end top_level_names
