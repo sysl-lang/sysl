@@ -325,7 +325,8 @@ const char *sysl_fs_host_readdir(void *stream) {
 //   sysl side knows one number.
 // - **Anything else** answers `ENOSYS` from every call below.
 //
-// `sysl.fs` has already refused an absolute path and every `..` component before it gets here.
+// `sysl.fs` has already refused an absolute path and collapsed every `.` and `..` component away (a
+// `..` climbing above `dir` refused) before it gets here, so no path reaching these holds either.
 
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -360,7 +361,9 @@ static int sysl_fs_host_beneath(int dir, const char *rel, int how, mode_t mode) 
 #ifdef O_RESOLVE_BENEATH
     confine |= O_RESOLVE_BENEATH;
 #endif
-    int fd = openat(dir, rel, how | confine | O_CLOEXEC, mode);
+    /* Darwin refuses `O_NOFOLLOW` beside `O_NOFOLLOW_ANY` with `EINVAL`; the second already asks
+       everything the first does, so an open asking `nofollow` is answered by it alone. */
+    int fd = openat(dir, rel, (how & ~O_NOFOLLOW) | confine | O_CLOEXEC, mode);
 
 #ifdef ENOTCAPABLE
     if (fd < 0 && errno == ENOTCAPABLE) errno = EXDEV;
@@ -497,6 +500,54 @@ int sysl_fs_host_unlink_beneath(int dir, char *rel) {
 #endif
 }
 
+// `mkdirat` of `rel` beneath `dir`, born with the permission bits `mode`. A link as the last component
+// is something already there (`EEXIST`) and is never followed; a link above it is refused.
+int sysl_fs_host_mkdir_beneath(int dir, char *rel, unsigned mode) {
+#if defined(SYSL_FS_HOST_BENEATH)
+    const char *name;
+    int owned;
+    int at = sysl_fs_host_parent(dir, rel, &name, &owned);
+
+    if (at < 0) return -1;
+
+    int rc = mkdirat(at, name, (mode_t) mode);
+    int why = errno;
+
+    if (owned) close(at);
+
+    errno = why;
+    return rc;
+#else
+    (void) dir; (void) rel; (void) mode;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+// `unlinkat` with `AT_REMOVEDIR` of `rel` beneath `dir`: the empty directory there removed. A link as
+// the last component is not a directory (`ENOTDIR`) and is never followed; a link above it is refused.
+int sysl_fs_host_rmdir_beneath(int dir, char *rel) {
+#if defined(SYSL_FS_HOST_BENEATH)
+    const char *name;
+    int owned;
+    int at = sysl_fs_host_parent(dir, rel, &name, &owned);
+
+    if (at < 0) return -1;
+
+    int rc = unlinkat(at, name, AT_REMOVEDIR);
+    int why = errno;
+
+    if (owned) close(at);
+
+    errno = why;
+    return rc;
+#else
+    (void) dir; (void) rel;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 // -- a rename that never replaces -------------------------------------------------------------------
 //
 // `from` moved to `to` only where nothing is at `to`, the check and the move one operation in the
@@ -531,6 +582,70 @@ int sysl_fs_host_rename_no_replace(const char *from, const char *to) {
     return (int) syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1 /* RENAME_NOREPLACE */);
 #else
     (void) from; (void) to;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+// `from` moved to `to`, both beneath `dir`: each one's directory opened beneath `dir` as
+// `sysl_fs_host_parent` opens it, so a link or an escape above either last component is refused, and
+// the move made between the two descriptors. A link as either last component is the link itself,
+// moved or replaced, never what it names. `exclusive` asks for the move only where nothing is at
+// `to`, by the calls `sysl_fs_host_rename_no_replace` makes, at the two directories: `renameatx_np`
+// with `RENAME_EXCL` on Darwin (two names of one file answering `EEXIST`, as there), `renameat2` with
+// `RENAME_NOREPLACE` on Linux, `ENOSYS` anywhere else.
+int sysl_fs_host_rename_beneath(int dir, char *from, char *to, int exclusive) {
+#if defined(SYSL_FS_HOST_BENEATH)
+    const char *from_name;
+    const char *to_name;
+    int from_owned, to_owned;
+    int a = sysl_fs_host_parent(dir, from, &from_name, &from_owned);
+
+    if (a < 0) return -1;
+
+    int b = sysl_fs_host_parent(dir, to, &to_name, &to_owned);
+
+    if (b < 0) {
+        int why = errno;
+
+        if (from_owned) close(a);
+        errno = why;
+        return -1;
+    }
+
+    int rc;
+
+    if (!exclusive) {
+        rc = renameat(a, from_name, b, to_name);
+    } else {
+#if defined(__APPLE__) && defined(RENAME_EXCL)
+        struct stat sa, sb;
+
+        if (fstatat(a, from_name, &sa, AT_SYMLINK_NOFOLLOW) == 0 &&
+            fstatat(b, to_name, &sb, AT_SYMLINK_NOFOLLOW) == 0 &&
+            sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) {
+            errno = EEXIST;
+            rc = -1;
+        } else {
+            rc = renameatx_np(a, from_name, b, to_name, RENAME_EXCL);
+        }
+#elif defined(__linux__) && defined(SYS_renameat2)
+        rc = (int) syscall(SYS_renameat2, a, from_name, b, to_name, 1 /* RENAME_NOREPLACE */);
+#else
+        errno = ENOSYS;
+        rc = -1;
+#endif
+    }
+
+    int why = errno;
+
+    if (from_owned) close(a);
+    if (to_owned) close(b);
+
+    errno = why;
+    return rc;
+#else
+    (void) dir; (void) from; (void) to; (void) exclusive;
     errno = ENOSYS;
     return -1;
 #endif

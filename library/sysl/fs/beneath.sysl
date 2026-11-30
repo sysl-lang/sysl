@@ -1,9 +1,10 @@
 module sysl.fs
 @requires(os)
 
+import sysl.buf.{Buf, buf}
 import sysl.fs.sys as fsys
 import sysl.slices.as_ptr
-import sysl.text.from_utf8
+import sysl.text.{from_utf8, join as join_with}
 
 // A directory held open, and the files beneath it reached through it and through nothing else.
 //
@@ -11,8 +12,11 @@ import sysl.text.from_utf8
 // beneath it, and no symbolic link and no `..` may lead it out. Checking a path and then opening it is
 // a race -- a directory can be swapped for a link between the two -- so the refusing is done by the
 // kernel, in the call that opens (`sysl.fs.sys § beneath a directory`): `openat2` with
-// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux, `openat` with `O_NOFOLLOW_ANY` on macOS. What is
-// refused before the call -- an absolute path, a `..` -- is refused so that the error says why.
+// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux, `openat` with `O_NOFOLLOW_ANY` on macOS. A call
+// that makes, removes or moves a name opens the directory holding it that way, and makes its `*at`
+// call there on the last component alone. What is refused before the call -- an absolute path, a `..`
+// climbing above the directory -- is refused so that the error says why; a `..` that stays inside is
+// collapsed away before the kernel sees the path.
 
 /** `ELOOP`, which the kernel answers for a link it was told not to follow: 62 on a BSD, 40 on Linux.
  * `open_with` reads it too, for a file opened with `nofollow`.
@@ -31,10 +35,25 @@ private const exdev: int = 18
 /** A directory open for reaching what is beneath it, and only that.
  *
  * **Every path handed to it is relative to it and stays inside it.** A symbolic link at any component
- * is refused -- the last one or one above it, pointing out of the directory or back into it -- and so
- * is any `..` component, even one that would come back inside: between resolving `a` and resolving
- * `a/..` the directory `a` can be moved somewhere else, and its `..` with it. An absolute path is
- * refused too. Each refusal is an `IoError` that `refused_link()` or `escaped()` recognises; every
+ * is refused -- the last one or one above it, pointing out of the directory or back into it. An
+ * absolute path is refused too, and so is a `..` that would climb above the directory (`..`,
+ * `a/../..`).
+ *
+ * **A `..` that stays inside is accepted, by lexical collapse**: before the kernel is asked, every path
+ * -- both paths of a rename -- has its `.` components dropped and each `x/..` removed, so `a/b/../c`
+ * is `a/c`. This is sound only because links stay refused: with no link anywhere, `a/b/..` can only
+ * mean `a`, and the kernel never walks `b`, so nothing can be moved or swapped under the path between
+ * a check and the use. It differs from what the kernel would answer in one way: `a/missing/../c`
+ * reaches `a/c` instead of failing with `NotFound`. A path ending in `.` or `..` keeps a trailing `/`,
+ * so it must still name a directory; a path with neither component is handed on exactly as written,
+ * repeated and trailing separators included.
+ *
+ * **A path that collapses to nothing (`.`, `a/..`) names the directory itself.** `link_metadata` and
+ * `exists` describe it and `make_dir` answers `AlreadyExists`; every call that needs something beneath
+ * it -- an open of any kind, `remove_file`, `remove_dir`, either path of a rename -- refuses it with
+ * an error `names_itself()` recognises.
+ *
+ * Each refusal is an `IoError` that `refused_link()`, `escaped()` or `names_itself()` recognises; every
  * other failure is the ordinary one (`NotFound`, `PermissionDenied`, ...).
  *
  * **It closes itself** when its last reference goes. A `File` opened through it is a descriptor of its
@@ -65,6 +84,24 @@ struct Dir
     create_update(self, path: string, mode: u32 = file_mode) -> Result[File, IoError] =
         self.opened(path, fsys.open_read | fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
 
+    /** A file opened with exactly the options in `options`, as `sysl.fs.open_with` opens one and with
+     * the same errors -- `create_new`'s `AlreadyExists` and `truncate`'s `Other(22)` without `write`
+     * among them -- with `path` beneath this directory and refused exactly as `open` refuses it.
+     *
+     * **No option can loosen the confinement.** An option only adds to what the open asks for; the
+     * refusal of every link and every way out is added by the call beneath the directory whatever was
+     * asked, so `nofollow` is already true of every component and asking it changes nothing. A link at
+     * the last component is refused even by `create_new`, which never follows one: its answer there is
+     * `AlreadyExists` on Linux and macOS alike, as it is for `sysl.fs.open_with`.
+     */
+    open_with(self, path: string, options: OpenOptions) -> Result[File, IoError]
+        val flags = options.flags
+
+        if flags & fsys.open_truncate != 0 && flags & fsys.open_write == 0 then return Err(Other(22))
+
+        self.opened(path, flags, options.bits)
+    end open_with
+
     /** The whole-file functions, as `sysl.fs.read_bytes`, `read_text`, `write_bytes` and `write_text`
      * do them and with the same errors (the OS's reason for a failed write included), with `path`
      * beneath this directory and refused exactly as `open` and `create` refuse it. `write_bytes` and
@@ -90,10 +127,10 @@ struct Dir
      * component is reported as a link (`is_link()`), never followed. A link above it is refused.
      */
     link_metadata(self, path: string) -> Result[Meta, IoError]
-        confined(path)?
+        val p = confined(path)?
 
         var st = fsys.unread()
-        val code = fsys.stat_beneath(self.handle, as_ptr(path.bytes), path.bytes.len, &st)
+        val code = fsys.stat_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, &st)
 
         if code != 0 then return Err(refusal(code))
 
@@ -105,18 +142,59 @@ struct Dir
 
     /** Removes the file at `path`. A link there is the link removed, never what it names. */
     remove_file(self, path: string) -> Result[unit, IoError]
-        confined(path)?
+        val p = named(path)?
 
-        val code = fsys.unlink_beneath(self.handle, as_ptr(path.bytes), path.bytes.len)
+        refused(fsys.unlink_beneath(self.handle, as_ptr(p.bytes), p.bytes.len))
 
-        if code != 0 then Err(refusal(code)) else Ok(())
-    end remove_file
+    /** Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already.
+     * `mode` is the permission bits it is born with, `0o777` by default, narrowed by the umask. A link
+     * as the last component is something already there (`AlreadyExists`), never followed; the
+     * directory itself is `AlreadyExists` too.
+     */
+    make_dir(self, path: string, mode: u32 = dir_mode) -> Result[unit, IoError]
+        val p = confined(path)?
+
+        refused(fsys.mkdir_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, mode & 0o7777))
+
+    /** Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does:
+     * `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is
+     * never followed.
+     */
+    remove_dir(self, path: string) -> Result[unit, IoError]
+        val p = named(path)?
+
+        refused(fsys.rmdir_beneath(self.handle, as_ptr(p.bytes), p.bytes.len))
+
+    /** Moves `from` to `to`, **both beneath this directory**, replacing whatever was at `to`, as
+     * `sysl.fs.rename` does. Each path is refused exactly as `open` refuses one, so nothing moves into
+     * or out of the directory and no link above either last component is passed through. A link as
+     * either last component is the link itself, moved or replaced, never what it names.
+     */
+    rename(self, from: string, to: string) -> Result[unit, IoError]
+        val a = named(from)?
+        val b = named(to)?
+
+        refused(fsys.rename_beneath(self.handle, as_ptr(a.bytes), a.bytes.len, as_ptr(b.bytes), b.bytes.len))
+
+    /** `rename` **only where nothing is at `to`**, as `sysl.fs.rename_no_replace` does it: the check
+     * and the move one operation in the kernel (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2`
+     * with `RENAME_NOREPLACE` on Linux, each between the two paths' directories), `AlreadyExists`
+     * where anything is there -- a link, even a dangling one, and the file being moved itself -- with
+     * both left untouched, and "not supported on this target" where neither call exists.
+     */
+    rename_no_replace(self, from: string, to: string) -> Result[unit, IoError]
+        val a = named(from)?
+        val b = named(to)?
+
+        refused(fsys.rename_no_replace_beneath(self.handle, as_ptr(a.bytes), a.bytes.len, as_ptr(b.bytes),
+            b.bytes.len))
+    end rename_no_replace
 
     private opened(self, path: string, flags: u32, mode: u32 = file_mode) -> Result[File, IoError]
-        confined(path)?
+        val p = named(path)?
 
         var fd = 0
-        val code = fsys.open_beneath(self.handle, as_ptr(path.bytes), path.bytes.len, flags, mode & 0o7777, &fd)
+        val code = fsys.open_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, flags, mode & 0o7777, &fd)
 
         if code != 0 then return Err(refusal(code))
 
@@ -144,24 +222,60 @@ open_dir(path: string) -> Result[&Dir, IoError]
     Ok(Dir(fd))
 end open_dir
 
-/** `Ok` for a path that is relative and has no `..` component; the escape it would be otherwise. The
- * kernel refuses both as well -- this is what makes the error say so.
+/** `path` as the kernel is handed it, or the escape it would be: an absolute path, or a `..` that climbs
+ * above the directory. The kernel refuses both as well -- this is what makes the error say so.
+ *
+ * Otherwise its `.` and `..` components are collapsed by string surgery (`a/b/../c` is `a/c`), which
+ * `Dir`'s refusal of every link is what makes sound. A path holding neither is handed back as written.
+ * One ending in `.` or `..` keeps a trailing separator, since what it names must be a directory; one
+ * collapsing to nothing is `.`, the directory itself -- the one way `.` survives.
  */
-private confined(path: string) -> Result[unit, IoError]
+private confined(path: string) -> Result[string, IoError]
     val b = path.bytes
 
     if b.len > 0 && b[0] == u8('/') then return Err(Other(escape_code))
 
+    var kept: Buf[string] = buf()
+    var dotted = false
+    var last_dotted = false
     var start: usize = 0
 
     for i in 0..b.len
         if i == b.len || b[i] == u8('/')
-            if i - start == 2 && b[start] == u8('.') && b[start + 1] == u8('.') then return Err(Other(escape_code))
+            val part = path[start..<i]
 
             start = i + 1
 
-    Ok(())
+            if part == ".."
+                if kept.len() == 0 then return Err(Other(escape_code))
+
+                kept.truncate(kept.len() - 1)
+
+            if part == "." || part == ".."
+                dotted = true
+                last_dotted = true
+            elif part.len > 0
+                kept.push(part)
+                last_dotted = false
+
+    if !dotted then return Ok(path)
+    if kept.len() == 0 then return Ok(".")
+
+    val body = join_with(kept.view(), "/")
+
+    Ok(if last_dotted || b[b.len - 1] == u8('/') then body + "/" else body)
 end confined
+
+/** `confined`'s answer, where it names something beneath the directory; a path naming the directory
+ * itself refused, for a call that needs a name to act on.
+ */
+private named(path: string) -> Result[string, IoError]
+    val p = confined(path)?
+
+    if p == "." then Err(Other(itself_code)) else Ok(p)
+
+/** A status as the answer of a call that returns nothing, refusals read as `refusal` reads them. */
+private refused(status: int) -> Result[unit, IoError] = if status != 0 then Err(refusal(status)) else Ok(())
 
 /** A failure status as the error a caller sees: the kernel's link and escape refusals as the two
  * codes `refused_link` and `escaped` recognise, and everything else as it always is.

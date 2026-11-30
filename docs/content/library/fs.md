@@ -2108,10 +2108,11 @@ way to get atomicity from a filesystem.
 `open_dir` holds a directory open, and the `Dir` it answers reaches what is beneath it **and nothing
 else**. It is what a sandbox is built on: a script given one directory reads and writes through it,
 and no symbolic link and no `..` leads it out. Its calls are the module's own, with the path relative
-to the directory — `open`, `create`, `append`, `open_update`, `create_update`, `link_metadata`,
-`exists` and `remove_file`, and the whole-file `read_bytes`, `read_text`, `write_bytes` and
-`write_text`, which answer exactly what the module-level functions of those names answer (a failed
-write carries the OS's reason) and refuse a `..`, an absolute path or a link exactly as `open` does:
+to the directory — `open`, `create`, `append`, `open_update`, `create_update`, `open_with`,
+`link_metadata`, `exists`, `remove_file`, `make_dir`, `remove_dir`, `rename` and
+`rename_no_replace`, and the whole-file `read_bytes`, `read_text`, `write_bytes` and `write_text`,
+which answer exactly what the module-level functions of those names answer (a failed write carries
+the OS's reason) and refuse an escape, an absolute path or a link exactly as `open` does:
 
 ```sysl
 import sysl.fs.{open_dir, make_dir_all, remove_dir_all, write_text, read_text}
@@ -2150,10 +2151,9 @@ false
 ```
 
 **A symbolic link at any component is refused**: the last one or one above it, and one pointing back
-inside as firmly as one pointing out. **So is every `..`, and every absolute path** — even `a/../b`,
-which never leaves, because between looking up `a` and looking up its `..` the directory `a` can be
-moved somewhere else. Each refusal is an `IoError` that `refused_link()` or `escaped()` recognises,
-and everything else fails as it always does:
+inside as firmly as one pointing out. **So is every absolute path, and every `..` that would climb
+above the directory** (`..`, `a/../..`). Each refusal is an `IoError` that `refused_link()` or
+`escaped()` recognises, and everything else fails as it always does:
 
 ```sysl
 import sysl.fs.{open_dir, make_dir_all, remove_dir_all, write_text, symlink}
@@ -2186,9 +2186,107 @@ false false no such file or directory
 **The kernel does the refusing**, in the call that opens, because a check made first and an open made
 after it is a race a swapped link wins: `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on
 Linux, `openat` with `O_NOFOLLOW_ANY` (and `O_RESOLVE_BENEATH` where the SDK has it) on macOS. The
-absolute path and the `..` are refused before the call as well, so that the error says why. A
-platform that cannot confine a path reports `unsupported()` rather than opening one it did not
+absolute path and the climbing `..` are refused before the call as well, so that the error says why.
+A platform that cannot confine a path reports `unsupported()` rather than opening one it did not
 confine.
+
+**A `..` that stays inside is accepted, by lexical collapse.** Before the kernel is asked, every path
+— both paths of a rename — has its `.` components dropped and each `x/..` removed, so `a/b/../c` is
+`a/c`. That is sound only because links stay refused: with no link anywhere, `a/b/..` can only mean
+`a`, and the kernel never walks `b`, so nothing can be swapped under the path. The one difference
+from asking the kernel is that `a/missing/../c` reaches `a/c` instead of failing with `NotFound`. A
+path ending in `.` or `..` must still name a directory; a path with neither is handed on exactly as
+written. **A path that collapses to nothing (`.`, `a/..`) names the directory itself**:
+`link_metadata` and `exists` describe it and `make_dir` answers `AlreadyExists`, and every call that
+needs something beneath it — any open, `remove_file`, `remove_dir`, either path of a rename — refuses
+it with an error `names_itself()` recognises:
+
+```sysl
+import sysl.fs.{open_dir, make_dir_all, remove_dir_all, read_text}
+import sysl.process.pid
+
+var dir = s"/tmp/sysl-fs-doc-collapse-${pid()}"
+
+remove_dir_all(dir).unwrap()
+make_dir_all(dir + "/granted/notes").unwrap()
+
+val granted = open_dir(dir + "/granted").unwrap()
+
+granted.write_text("notes/../top", "collapsed").unwrap()
+print(read_text(dir + "/granted/top").unwrap())
+
+for name in ["notes/..", "notes/../..", "missing/../top"]
+    granted.open(name) match
+        Ok(_) -> print(s"$name: opened")
+        Err(e) -> print(s"$name: ${e.names_itself()} ${e.escaped()} $e")
+
+remove_dir_all(dir).unwrap()
+```
+
+```output
+collapsed
+notes/..: true false the path names the directory itself
+notes/../..: false true the path leads out of its directory
+missing/../top: opened
+```
+
+`make_dir`, `remove_dir`, `rename` and `rename_no_replace` act as their module-level namesakes do,
+with **both paths of a rename beneath the one directory**; `make_dir` takes the `mode` a new
+directory is born with, `0o777` by default, narrowed by the umask. Each opens the directory holding
+its last component beneath the `Dir`, refusing a link or an escape on the way, and makes its call
+there on that component alone: `mkdirat`, `unlinkat` with `AT_REMOVEDIR`, `renameat`, and for
+`rename_no_replace` `renameatx_np` with `RENAME_EXCL` on macOS and `renameat2` with
+`RENAME_NOREPLACE` on Linux. A link as a last component is never followed: `make_dir` finds
+something there, `remove_dir` finds no directory, and a rename moves or replaces the link itself.
+`open_with` takes the module's `OpenOptions`, and **no option loosens the confinement** — an option
+only adds to what the open asks, and the refusal of every link and escape is added beneath it
+whatever was asked:
+
+```sysl
+import sysl.fs.{open_dir, open_options, make_dir_all, remove_dir_all, read_text}
+import sysl.process.pid
+
+var dir = s"/tmp/sysl-fs-doc-beneath-moves-${pid()}"
+
+remove_dir_all(dir).unwrap()
+make_dir_all(dir + "/granted").unwrap()
+
+val granted = open_dir(dir + "/granted").unwrap()
+var f = granted.open_with("draft", open_options().write().create_new()).unwrap()
+
+f.write("first".bytes)
+f.close().unwrap()
+
+val again = granted.open_with("draft", open_options().write().create_new()).unwrap_err()
+
+print(s"$again")
+
+granted.make_dir("kept").unwrap()
+granted.write_text("kept/final", "older").unwrap()
+
+val kept = granted.rename_no_replace("draft", "kept/final").unwrap_err()
+
+print(s"$kept")
+
+granted.rename("draft", "kept/final").unwrap()
+
+print(read_text(dir + "/granted/kept/final").unwrap())
+
+val full = granted.remove_dir("kept").unwrap_err()
+
+print(s"$full")
+print(granted.rename("kept/final", "../outside").unwrap_err().escaped())
+
+remove_dir_all(dir).unwrap()
+```
+
+```output
+already exists
+already exists
+first
+directory not empty
+true
+```
 
 `link_metadata` describes a link as the last component instead of following it, and `remove_file`
 there removes the link and never what it names; a link above the last component is refused by both.
@@ -2202,7 +2300,9 @@ and outlives it; the `Dir`'s descriptor is closed when its last reference goes.
 `extern` per call — `sysl_fs_open`, `_read`, `_write`, `_pread`, `_pwrite`, `_sync`, `_close`, `_seek`, `_fstat`, `_ftruncate`, `_map`, `_unmap`, `_advise` and `_page_size` (the last two asked only by a program that advises a mapping; `_page_size` answers `usize`, zero meaning 4096; `_sync_data`, `_full_sync`, `_map_shared` and `_msync` asked only by a program that calls `sync_data`, `full_sync`, `map_mut` or a flush; `_lock`, which may wait, asked only by `File.lock`, and `_lock_now`, which may not, by `try_lock` and `unlock`, both taking `how` as `sysl.fs.sys`'s `lock_shared`, `lock_exclusive` or `lock_release`; and the `open` flags carry an uncached bit and, from `open_with`, an exclusive, a sync, a dsync and a nofollow bit),
 `_stat`, `_truncate`, `_mkdir`, `_rmdir`, `_unlink`, `_rename`, `_rename_no_replace` (asked only by a program that calls `rename_no_replace`), `_access`, `_chmod`, `_fchmod` (asked only by a program that calls `File.set_permissions`), `_chown`, `_lchown` and `_space` (asked only by a program that calls `set_link_owner` or `space`), `_opendir`,
 `_readdir`, `_closedir`, `_getcwd`, `_chdir`, `_temp_root`, `_temp_dir`, `_temp_file`, `_symlink`, `_link`, `_readlink` and
-`_realpath`, and for a `Dir` `_dir_open`, `_open_beneath`, `_stat_beneath` and `_unlink_beneath`,
+`_realpath`, and for a `Dir` `_dir_open`, `_open_beneath`, `_stat_beneath`, `_unlink_beneath`,
+`_mkdir_beneath`, `_rmdir_beneath`, `_rename_beneath` and `_rename_no_replace_beneath` (asked only by
+a program that calls `Dir.rename_no_replace`),
 which refuse a link with `ELOOP` and an escape with `EXDEV`, and for the extended attributes `_getxattr`, `_setxattr`,
 `_removexattr` and `_listxattr`, each taking a `follow` flag (non-zero follows a link) and the two that answer bytes asked
 first with no room for the size they would take, then with room for the bytes, answering `-34`, `ERANGE`, where it grew in

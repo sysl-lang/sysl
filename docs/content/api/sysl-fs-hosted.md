@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { os }"
 
 ## Index
 
-[`supply_access`](#supply_access) [`supply_advise`](#supply_advise) [`supply_chdir`](#supply_chdir) [`supply_chmod`](#supply_chmod) [`supply_chown`](#supply_chown) [`supply_close`](#supply_close) [`supply_closedir`](#supply_closedir) [`supply_dir_open`](#supply_dir_open) [`supply_fchmod`](#supply_fchmod) [`supply_fstat`](#supply_fstat) [`supply_ftruncate`](#supply_ftruncate) [`supply_full_sync`](#supply_full_sync) [`supply_getcwd`](#supply_getcwd) [`supply_getxattr`](#supply_getxattr) [`supply_lchown`](#supply_lchown) [`supply_link`](#supply_link) [`supply_listxattr`](#supply_listxattr) [`supply_lock`](#supply_lock) [`supply_lock_now`](#supply_lock_now) [`supply_map`](#supply_map) [`supply_map_shared`](#supply_map_shared) [`supply_mkdir`](#supply_mkdir) [`supply_msync`](#supply_msync) [`supply_open`](#supply_open) [`supply_open_beneath`](#supply_open_beneath) [`supply_opendir`](#supply_opendir) [`supply_page_size`](#supply_page_size) [`supply_pread`](#supply_pread) [`supply_pwrite`](#supply_pwrite) [`supply_read`](#supply_read) [`supply_readdir`](#supply_readdir) [`supply_readlink`](#supply_readlink) [`supply_realpath`](#supply_realpath) [`supply_removexattr`](#supply_removexattr) [`supply_rename`](#supply_rename) [`supply_rename_no_replace`](#supply_rename_no_replace) [`supply_rmdir`](#supply_rmdir) [`supply_seek`](#supply_seek) [`supply_set_modified`](#supply_set_modified) [`supply_set_times`](#supply_set_times) [`supply_setxattr`](#supply_setxattr) [`supply_space`](#supply_space) [`supply_stat`](#supply_stat) [`supply_stat_beneath`](#supply_stat_beneath) [`supply_symlink`](#supply_symlink) [`supply_sync`](#supply_sync) [`supply_sync_data`](#supply_sync_data) [`supply_temp_dir`](#supply_temp_dir) [`supply_temp_file`](#supply_temp_file) [`supply_temp_root`](#supply_temp_root) [`supply_truncate`](#supply_truncate) [`supply_unlink`](#supply_unlink) [`supply_unlink_beneath`](#supply_unlink_beneath) [`supply_unmap`](#supply_unmap) [`supply_watch_add`](#supply_watch_add) [`supply_watch_close`](#supply_watch_close) [`supply_watch_open`](#supply_watch_open) [`supply_watch_read`](#supply_watch_read) [`supply_watch_remove`](#supply_watch_remove) [`supply_write`](#supply_write)
+[`supply_access`](#supply_access) [`supply_advise`](#supply_advise) [`supply_chdir`](#supply_chdir) [`supply_chmod`](#supply_chmod) [`supply_chown`](#supply_chown) [`supply_close`](#supply_close) [`supply_closedir`](#supply_closedir) [`supply_dir_open`](#supply_dir_open) [`supply_fchmod`](#supply_fchmod) [`supply_fstat`](#supply_fstat) [`supply_ftruncate`](#supply_ftruncate) [`supply_full_sync`](#supply_full_sync) [`supply_getcwd`](#supply_getcwd) [`supply_getxattr`](#supply_getxattr) [`supply_lchown`](#supply_lchown) [`supply_link`](#supply_link) [`supply_listxattr`](#supply_listxattr) [`supply_lock`](#supply_lock) [`supply_lock_now`](#supply_lock_now) [`supply_map`](#supply_map) [`supply_map_shared`](#supply_map_shared) [`supply_mkdir`](#supply_mkdir) [`supply_mkdir_beneath`](#supply_mkdir_beneath) [`supply_msync`](#supply_msync) [`supply_open`](#supply_open) [`supply_open_beneath`](#supply_open_beneath) [`supply_opendir`](#supply_opendir) [`supply_page_size`](#supply_page_size) [`supply_pread`](#supply_pread) [`supply_pwrite`](#supply_pwrite) [`supply_read`](#supply_read) [`supply_readdir`](#supply_readdir) [`supply_readlink`](#supply_readlink) [`supply_realpath`](#supply_realpath) [`supply_removexattr`](#supply_removexattr) [`supply_rename`](#supply_rename) [`supply_rename_beneath`](#supply_rename_beneath) [`supply_rename_no_replace`](#supply_rename_no_replace) [`supply_rename_no_replace_beneath`](#supply_rename_no_replace_beneath) [`supply_rmdir`](#supply_rmdir) [`supply_rmdir_beneath`](#supply_rmdir_beneath) [`supply_seek`](#supply_seek) [`supply_set_modified`](#supply_set_modified) [`supply_set_times`](#supply_set_times) [`supply_setxattr`](#supply_setxattr) [`supply_space`](#supply_space) [`supply_stat`](#supply_stat) [`supply_stat_beneath`](#supply_stat_beneath) [`supply_symlink`](#supply_symlink) [`supply_sync`](#supply_sync) [`supply_sync_data`](#supply_sync_data) [`supply_temp_dir`](#supply_temp_dir) [`supply_temp_file`](#supply_temp_file) [`supply_temp_root`](#supply_temp_root) [`supply_truncate`](#supply_truncate) [`supply_unlink`](#supply_unlink) [`supply_unlink_beneath`](#supply_unlink_beneath) [`supply_unmap`](#supply_unmap) [`supply_watch_add`](#supply_watch_add) [`supply_watch_close`](#supply_watch_close) [`supply_watch_open`](#supply_watch_open) [`supply_watch_read`](#supply_watch_read) [`supply_watch_remove`](#supply_watch_remove) [`supply_write`](#supply_write)
 
 ## Functions
 
@@ -145,6 +145,12 @@ supply_map_shared(fd: int, len: usize, at: **u8) -> int
 supply_mkdir(path: *u8, len: usize, mode: u32) -> int
 ```
 
+### `supply_mkdir_beneath`
+
+```sysl
+supply_mkdir_beneath(dir: int, path: *u8, len: usize, mode: u32) -> int
+```
+
 ### `supply_msync`
 
 ```sysl
@@ -223,16 +229,34 @@ supply_removexattr(path: *u8, len: usize, name: *u8, name_len: usize, follow: in
 supply_rename(from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
 ```
 
+### `supply_rename_beneath`
+
+```sysl
+supply_rename_beneath(dir: int, from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
+```
+
 ### `supply_rename_no_replace`
 
 ```sysl
 supply_rename_no_replace(from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
 ```
 
+### `supply_rename_no_replace_beneath`
+
+```sysl
+supply_rename_no_replace_beneath(dir: int, from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
+```
+
 ### `supply_rmdir`
 
 ```sysl
 supply_rmdir(path: *u8, len: usize) -> int
+```
+
+### `supply_rmdir_beneath`
+
+```sysl
+supply_rmdir_beneath(dir: int, path: *u8, len: usize) -> int
 ```
 
 ### `supply_seek`

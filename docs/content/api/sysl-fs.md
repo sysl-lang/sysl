@@ -1047,10 +1047,25 @@ struct Dir
 A directory open for reaching what is beneath it, and only that.
 
 **Every path handed to it is relative to it and stays inside it.** A symbolic link at any component
-is refused -- the last one or one above it, pointing out of the directory or back into it -- and so
-is any `..` component, even one that would come back inside: between resolving `a` and resolving
-`a/..` the directory `a` can be moved somewhere else, and its `..` with it. An absolute path is
-refused too. Each refusal is an `IoError` that `refused_link()` or `escaped()` recognises; every
+is refused -- the last one or one above it, pointing out of the directory or back into it. An
+absolute path is refused too, and so is a `..` that would climb above the directory (`..`,
+`a/../..`).
+
+**A `..` that stays inside is accepted, by lexical collapse**: before the kernel is asked, every path
+-- both paths of a rename -- has its `.` components dropped and each `x/..` removed, so `a/b/../c`
+is `a/c`. This is sound only because links stay refused: with no link anywhere, `a/b/..` can only
+mean `a`, and the kernel never walks `b`, so nothing can be moved or swapped under the path between
+a check and the use. It differs from what the kernel would answer in one way: `a/missing/../c`
+reaches `a/c` instead of failing with `NotFound`. A path ending in `.` or `..` keeps a trailing `/`,
+so it must still name a directory; a path with neither component is handed on exactly as written,
+repeated and trailing separators included.
+
+**A path that collapses to nothing (`.`, `a/..`) names the directory itself.** `link_metadata` and
+`exists` describe it and `make_dir` answers `AlreadyExists`; every call that needs something beneath
+it -- an open of any kind, `remove_file`, `remove_dir`, either path of a rename -- refuses it with
+an error `names_itself()` recognises.
+
+Each refusal is an `IoError` that `refused_link()`, `escaped()` or `names_itself()` recognises; every
 other failure is the ordinary one (`NotFound`, `PermissionDenied`, ...).
 
 **It closes itself** when its last reference goes. A `File` opened through it is a descriptor of its
@@ -1064,6 +1079,7 @@ own, and stays open after the directory is gone.
 | `append` | `append(self, path: string, mode: u32 = file_mode) -> Result[File, IoError]` |  |
 | `open_update` | `open_update(self, path: string) -> Result[File, IoError]` |  |
 | `create_update` | `create_update(self, path: string, mode: u32 = file_mode) -> Result[File, IoError]` |  |
+| `open_with` | `open_with(self, path: string, options: OpenOptions) -> Result[File, IoError]` | A file opened with exactly the options in `options`, as `sysl.fs.open_with` opens one and with the same errors -- `create_new`'s `AlreadyExists` and `truncate`'s `Other(22)` without `write` among them -- with `path` beneath this directory and refused exactly as `open` refuses it. |
 | `read_bytes` | `read_bytes(self, path: string) -> Result[[]u8, IoError]` | The whole-file functions, as `sysl.fs.read_bytes`, `read_text`, `write_bytes` and `write_text` do them and with the same errors (the OS's reason for a failed write included), with `path` beneath this directory and refused exactly as `open` and `create` refuse it. |
 | `read_text` | `read_text(self, path: string) -> Result[string, IoError]` |  |
 | `write_bytes` | `write_bytes(self, path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]` |  |
@@ -1071,6 +1087,10 @@ own, and stays open after the directory is gone.
 | `link_metadata` | `link_metadata(self, path: string) -> Result[Meta, IoError]` | What is at `path`, described as `sysl.fs.link_metadata` describes it: a link as the last component is reported as a link (`is_link()`), never followed. |
 | `exists` | `exists(self, path: string) -> bool` | Whether anything is at `path`, a link included. |
 | `remove_file` | `remove_file(self, path: string) -> Result[unit, IoError]` | Removes the file at `path`. |
+| `make_dir` | `make_dir(self, path: string, mode: u32 = dir_mode) -> Result[unit, IoError]` | Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already. |
+| `remove_dir` | `remove_dir(self, path: string) -> Result[unit, IoError]` | Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does: `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is never followed. |
+| `rename` | `rename(self, from: string, to: string) -> Result[unit, IoError]` | Moves `from` to `to`, **both beneath this directory**, replacing whatever was at `to`, as `sysl.fs.rename` does. |
+| `rename_no_replace` | `rename_no_replace(self, from: string, to: string) -> Result[unit, IoError]` | `rename` **only where nothing is at `to`**, as `sysl.fs.rename_no_replace` does it: the check and the move one operation in the kernel (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux, each between the two paths' directories), `AlreadyExists` where anything is there -- a link, even a dangling one, and the file being moved itself -- with both left untouched, and "not supported on this target" where neither call exists. |
 
 ### `Entry`
 
@@ -1197,6 +1217,7 @@ Why a filesystem operation did not happen.
 | `message` | `message(self) -> string` | A sentence, in the terms the operation was asked in rather than in C's. |
 | `refused_link` | `refused_link(self) -> bool` | Whether a `Dir` refused this path because a component of it is a symbolic link -- the last one or any above it, whether the link points inside the directory or out of it -- or `open_with` asked `nofollow` refused it because its last component is one. |
 | `escaped` | `escaped(self) -> bool` | Whether a `Dir` refused this path because it leads out of the directory: an absolute path, a `..` component, or the kernel finding a way out. |
+| `names_itself` | `names_itself(self) -> bool` | Whether a `Dir` refused this path because it names the directory itself -- `.`, or a path such as `a/..` that collapses to nothing -- where the call needs something beneath it: a file to open, a name to remove, or either end of a rename. |
 | `would_block` | `would_block(self) -> bool` | Whether the call would have had to wait -- what `File.try_lock` answers when another open file holds a lock that conflicts. |
 
 ### `Kind`
@@ -1348,8 +1369,8 @@ the library's resolution everywhere and is finer than any filesystem here record
 
 ```sysl
 struct OpenOptions
-    private flags: u32
-    private bits: u32
+    private[fs] flags: u32
+    private[fs] bits: u32
 ```
 
 What `open_with` is asked to do, said one option at a time: `open_options()` is the empty set, and
