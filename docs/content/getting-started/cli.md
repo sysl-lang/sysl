@@ -373,7 +373,7 @@ is module storage here and is refused by `emit-llvm`, `build` and `run`. It is t
 handed, carrying the target's `target datalayout` as well as its `target triple`, before any
 optimization: it is the same at every `-O` level and under `--lto`. The file is written before clang
 runs, so a module clang rejects can still be read; a directory that is not there is made, as it is for
-the archive and the header, and given twice the last `--emit-llvm` is the one written.
+the archive and the header. `--emit-llvm` given twice is refused, as `-o` given twice is.
 
 #### A shared library
 
@@ -579,9 +579,19 @@ the same way.
 
 **`--file` may be repeated**: `sysl test . --file clamp --file geom/lerp` runs the tests of both files
 in one invocation, each test once (naming a file twice, or by two spellings, does not run it twice).
-A name that reaches no file holding a test is refused, naming it, even when the others match. **`--filter`
-is not repeatable**: given twice, the last one counts. Both flags work with `--std` and with
-`SYSL_DOCS`, which they select among the tests the binary holds.
+A name that reaches no file holding a test is refused, naming it, even when the others match.
+
+**`--filter` may be repeated too, and the filters are OR'd**: `sysl test . --filter clamp --filter
+lerp` runs every test whose name or module contains either text, each test once however many filters
+match it. A filter that matches nothing beside one that does is not a mistake — the header's count
+says how many were kept — and when none of them matches, the run says so, naming each:
+
+```text
+no test matches 'clamp' or 'lerp' — 12 to choose from
+```
+
+Both flags work with `--std` and with `SYSL_DOCS`, which they select among the tests the binary
+holds.
 
 **`--file` also decides what is built.** The `@tests` files it names are compiled with every file
 that is not `@tests`, and of the other `@tests` files only those the named ones need: a file that
@@ -1483,7 +1493,18 @@ usage: sysl build [--target <name>] [--cc <path>] [-O<level>] [-o <exe>] …
 ```
 
 An option that needs a value and was given none is reported the same way, as
-`Error: Missing value after --target`. An option that one command takes and another does not, such
+`Error: Missing value after --target`. **An option that takes one value and is given twice is refused
+too**, on every command, rather than the last one silently counting — `--target`, `--cc`, `-o`,
+`--bin`, `-p`, `-O`, `--cpu`, `--lto`, `--keep-binary`, `--timeout` and every other single-valued
+flag, under any of its spellings (`-o a --output b`, `-O2 -O3`):
+
+```text
+Error: --target is given more than once ('aarch64-macos', then 'x86_64-macos') — it takes one value
+usage: sysl --version | --help | …
+```
+
+The options that say "may be given more than once" above add to each other instead, as do
+`--filter`, `--file`, `--features`, `--option` and `--emit`. An option that one command takes and another does not, such
 as `-o` on `test`, is unknown to the second. A lone `-` is a path, and everything after `--` in
 `run` belongs to the program, options included.
 

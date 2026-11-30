@@ -1,0 +1,101 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// **A flag that takes one value, given twice, is refused** -- by every command alike, before any of
+// them reads its own flags. Each command's reader keeps the last value it sees, so `--target a
+// --target b` built for `b` without a word, and a script that appended a flag to a line that already
+// had one changed what it built. The flags that DO accumulate (`--filter`, `--file`, `--features`,
+// `--option`, `--emit`, the search flags, `import-c`'s `-I` and `--follow`) are read past here, their
+// operands with them, so no operand is ever mistaken for a flag.
+
+// The flags taking exactly one value, each named by the spelling a refusal uses (`flag_name` maps the
+// other spellings onto it). Every command's single-valued flags are here, whichever command takes
+// them: a flag is spelled the same, and takes its value the same way, wherever it is read.
+private val SingleValued: []const string = [
+    "--target", "--cc", "-o", "--bin", "--keep-binary", "--timeout", "--jobs", "--build-jobs", "-p", "-O",
+    "--header", "--header-guard", "--emit-llvm", "--install-name", "--current-version",
+    "--compatibility-version", "--soname", "--version-script", "--cpu", "--link", "--const-steps",
+    "--frame-limit", "--stack-usage", "--error-limit", "--lto", "--profile-generate", "--profile-use",
+    "--overflow", "-C", "-t", "-n", "-w", "-V", "--site", "--prefix", "--module", "--link-lib",
+    "--include-as", "--shim"]
+
+// The spelling a flag is named by: a long spelling of a flag that has a short one, as the short one.
+private flag_name(arg: string) -> string
+    if arg == "--output" || arg == "--out" then return "-o"
+    if arg == "--package" then return "-p"
+    if arg == "--optimize" then return "-O"
+    if arg == "--title" then return "-t"
+    if arg == "--note" then return "-n"
+    if arg == "--weight" then return "-w"
+    if arg == "--docversion" then return "-V"
+
+    arg
+end flag_name
+
+// The flags whose reader also takes `--flag=<value>` as one argument.
+private val JoinedToo: []const string = ["--cpu", "--lto", "--profile-generate", "--profile-use", "--overflow"]
+
+// The flags that take a value and may be given again, each adding to what the others gave.
+private val Repeatable: []const string = [
+    "--filter", "--file", "--features", "--option", "--emit", "-D", "--define", "--include-path",
+    "--link-path", "--lib", "-I", "--follow", "--std-lib"]
+
+// One single-valued flag at `args[i]`: the group's name, its value, and how many arguments it took --
+// `1` joined (`-O2`, `--cpu=x`), `2` apart, `0` for a flag with nothing after it (the command's own
+// reader says so).
+private single_at(args: []const string, i: usize) -> Option[(string, string, usize)]
+    val arg = args[i]
+    val name = flag_name(arg)
+
+    for f in SingleValued
+        if name == f
+            if i + 1 >= args.len then return Some((f, "", 0))
+
+            return Some((f, args[i + 1], 2))
+        end if
+
+    for f in JoinedToo
+        if arg.starts_with(s"$f=") then return Some((f, arg[(f.len + 1)..<arg.len], 1))
+
+    // The joined level, as clang spells it; only a capital `O`, as `took_level` reads it.
+    if arg.len > 2 && arg.starts_with("-O") then return Some(("-O", arg[2..<arg.len], 1))
+
+    None
+end single_at
+
+private repeatable_at(arg: string) -> bool
+    for f in Repeatable
+        if arg == f then return true
+
+    false
+end repeatable_at
+
+// The refusal for the first single-valued flag a command line gives twice, or nothing. Arguments after
+// a `--` are the program's and are not looked at.
+repeated_flag_refusal(args: []const string) -> Option[string]
+    var seen: Buf[(string, string)] = buf()
+    var i: usize = 0
+
+    while i < args.len
+        if args[i] == "--" then return None
+
+        single_at(args, i) match
+            Some(found) ->
+                if found.2 == 0 then return None
+
+                for earlier in seen
+                    if earlier.0 == found.0 then return Some(repeated_flag(found.0, earlier.1, found.1))
+
+                seen.push((found.0, found.1))
+                i += found.2
+            None ->
+                i += if repeatable_at(args[i]) && i + 1 < args.len then 2 else 1
+
+    None
+end repeated_flag_refusal
+
+// How a flag given twice is said: which flag, both values, and why only one can stand.
+repeated_flag(name: string, first: string, second: string) -> string =
+    s"$name is given more than once ('$first', then '$second') — it takes one value"
