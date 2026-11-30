@@ -385,12 +385,204 @@ wsp_member_cycle()
 
     wsp_write(ws, "sysl.hocon", "workspace = [\"a\", \"b\"]\n")
     wsp_write(ws, "a/sysl.hocon", wsp_package("a", wsp_deps("b { workspace = true }")))
-    wsp_write(ws, "b/sysl.hocon", wsp_package("b", "dev_dependencies { a { workspace = true } }\n"))
+    wsp_write(ws, "b/sysl.hocon", wsp_package("b", wsp_deps("a { workspace = true }")))
 
     assert_eq(wsp_refused(ws), "workspace members depend on each other in a cycle: a -> b -> a — a " +
         "member is compiled into the one that depends on it, so one of these edges has to go")
     wsp_drop([ws])
 end wsp_member_cycle
+
+@test("wsp: and a cycle of three, every edge a dependency, is named whole")
+wsp_member_cycle_of_three()
+    val ws = wsp_temp("sysl-wsp-cycle3")
+
+    wsp_write(ws, "sysl.hocon", "workspace = [\"a\", \"b\", \"c\"]\n")
+    wsp_write(ws, "a/sysl.hocon", wsp_package("a", wsp_deps("b { workspace = true }")))
+    wsp_write(ws, "b/sysl.hocon", wsp_package("b", wsp_deps("c { workspace = true }")))
+    wsp_write(ws, "c/sysl.hocon", wsp_package("c", wsp_deps("a { workspace = true }")))
+
+    assert_eq(wsp_refused(ws), "workspace members depend on each other in a cycle: a -> b -> c -> a — " +
+        "a member is compiled into the one that depends on it, so one of these edges has to go")
+    wsp_drop([ws])
+end wsp_member_cycle_of_three
+
+// **A cycle with a `dev_dependencies` edge in it is no cycle, as in Cargo**: the dev edge is read
+// only by the test build of the member declaring it, and there the member reached back to is a
+// package of its own -- a second compilation, named by the member's prefix -- whose own dev
+// dependencies are not read.
+
+private wsp_dev_dependency(label: string) -> string = s"dev_dependencies { $label { workspace = true } }\n"
+
+// `cc` with a test that calls `harness`, and `harness` calling back into `cc`; `cc`'s module is
+// `module_name`, in the directory `dir`, and the test asserts what `harness` got from it.
+private wsp_dev_cycle(module_name: string, dir: string) -> string
+    val ws = wsp_temp("sysl-wsp-devcycle")
+
+    wsp_write(ws, "sysl.hocon", "workspace = [\"cc\", \"harness\"]\n")
+    wsp_write(ws, "cc/sysl.hocon", wsp_package("cc", wsp_dev_dependency("harness")))
+    wsp_write(ws, s"cc/$dir/cc.sysl", s"module $module_name\n\nstruct Token\n    n: int\n\n" +
+        "compile(n: int) -> Token = Token(n * 2)\n\nvar counter = 0\n\n" +
+        "bump() -> int\n    counter += 1\n    counter\n")
+    wsp_write(ws, s"cc/$dir/tests_cc.sysl", s"module $module_name\n@tests\n\n" +
+        "import hx.{run_it, bump_there}\n\n" +
+        "@test(\"harness calls into cc\")\nharness_calls()\n    assert_eq(run_it(21), 42)\n\n" +
+        "@test(\"each cc has its own state\")\nown_state()\n    assert_eq(bump(), 1)\n" +
+        "    assert_eq(bump_there(), 1)\n    assert_eq(bump(), 2)\n")
+    wsp_write(ws, "harness/sysl.hocon", wsp_package("harness", wsp_deps("cc { workspace = true }")))
+    wsp_write(ws, "harness/hx/hx.sysl", s"module hx\n\nimport $module_name.{compile, bump}\n\n" +
+        "run_it(n: int) -> int = compile(n).n\n\nbump_there() -> int = bump()\n")
+    ws
+end wsp_dev_cycle
+
+@test("wsp: a cycle closed by a dev dependency is allowed, and the test reaches through it")
+wsp_dev_cycle_tests()
+    if !wsp_ready() then return
+
+    // The two shapes reach the dependency's copy of `cc` by different readings: a reverse-DNS module
+    // by its mount alone, and a module named as the member is by a path that the module under test
+    // answers as written, which a dependency's file must not take.
+    for shape in [("sh.b8.cc", "sh/b8/cc"), ("cc", "cc")]
+        val ws = wsp_dev_cycle(shape.0, shape.1)
+
+        assert_eq(wsp_refused(ws), "")
+
+        val got = wsp_cli(["sysl", "test", s"$ws/cc"])
+
+        assert_eq(got.0, Fine, got.1)
+        wsp_drop([ws])
+end wsp_dev_cycle_tests
+
+@test("wsp: and the dependency's copy is a package of its own, its types not the test's")
+wsp_dev_cycle_second_copy()
+    if !wsp_ready() then return
+
+    val ws = wsp_dev_cycle("sh.b8.cc", "sh/b8/cc")
+
+    wsp_write(ws, "harness/hx/token.sysl", "module hx\n\nimport sh.b8.cc.{compile, Token}\n\n" +
+        "token_of(n: int) -> Token = compile(n)\n")
+    wsp_write(ws, "cc/sh/b8/cc/tests_token.sysl", "module sh.b8.cc\n@tests\n\nimport hx.token_of\n\n" +
+        "@test(\"same type\")\nsame_type()\n    val t: Token = token_of(4)\n    assert_eq(t.n, 8)\n")
+
+    val got = wsp_cli(["sysl", "test", s"$ws/cc"])
+
+    assert_eq(got.0, Failed, got.1)
+    assert(got.1.index_of("cannot initialize 't': declared sh.b8.cc.Token but the value is " +
+        "sh.b8.cc.Token").is_some(), got.1)
+    wsp_drop([ws])
+end wsp_dev_cycle_second_copy
+
+@test("wsp: and an exported symbol of the member is defined twice, and refused")
+wsp_dev_cycle_export_twice()
+    if !wsp_ready() then return
+
+    val ws = wsp_dev_cycle("sh.b8.cc", "sh/b8/cc")
+
+    wsp_write(ws, "cc/sh/b8/cc/export.sysl", "module sh.b8.cc\n\n@export(\"b8_cc_answer\")\n" +
+        "answer() -> i32 = 42\n")
+
+    val got = wsp_cli(["sysl", "test", s"$ws/cc"])
+
+    assert_eq(got.0, Failed, got.1)
+    assert(got.1.index_of("'b8_cc_answer' is exported by 'sh.b8.cc.answer' and 'sh.b8.cc.answer' — one " +
+        "symbol is one definition, and the linker has no way to tell which was meant").is_some(), got.1)
+    wsp_drop([ws])
+end wsp_dev_cycle_export_twice
+
+@test("wsp: a cycle of three with one dev edge is allowed, and tests through it")
+wsp_dev_cycle_of_three()
+    if !wsp_ready() then return
+
+    val ws = wsp_temp("sysl-wsp-devcycle3")
+
+    wsp_write(ws, "sysl.hocon", "workspace = [\"a\", \"b\", \"c\"]\n")
+    wsp_write(ws, "a/sysl.hocon", wsp_package("a", wsp_dev_dependency("b")))
+    wsp_write(ws, "a/pa/pa.sysl", "module pa\n\nseven() -> int = 7\n")
+    wsp_write(ws, "a/pa/tests_pa.sysl", "module pa\n@tests\n\nimport pb.via_c\n\n" +
+        "@test(\"round\")\nround()\n    assert_eq(via_c(), 14)\n")
+    wsp_write(ws, "b/sysl.hocon", wsp_package("b", wsp_deps("c { workspace = true }")))
+    wsp_write(ws, "b/pb/pb.sysl", "module pb\n\nimport pc.twice_seven\n\nvia_c() -> int = twice_seven()\n")
+    wsp_write(ws, "c/sysl.hocon", wsp_package("c", wsp_deps("a { workspace = true }")))
+    wsp_write(ws, "c/pc/pc.sysl", "module pc\n\nimport pa.seven\n\ntwice_seven() -> int = seven() * 2\n")
+
+    assert_eq(wsp_refused(ws), "")
+
+    val got = wsp_cli(["sysl", "test", s"$ws/a"])
+
+    assert_eq(got.0, Fine, got.1)
+    wsp_drop([ws])
+end wsp_dev_cycle_of_three
+
+@test("wsp: a dev edge closing a cycle in a dependency is not read by its dependent")
+wsp_dev_cycle_in_a_dependency()
+    if !wsp_ready() then return
+
+    // `app` depends on `cc`, whose dev dependency `harness` depends on `cc` again; `harness` is
+    // broken, so a build of `app` that read it would fail.
+    val ws = wsp_dev_cycle("sh.b8.cc", "sh/b8/cc")
+
+    wsp_write(ws, "sysl.hocon", "workspace = [\"app\", \"cc\", \"harness\"]\n")
+    wsp_write(ws, "harness/hx/broken.sysl", "module hx\n\nbroken() -> int = \"not an int\"\n")
+    wsp_write(ws, "app/sysl.hocon", wsp_package("app", wsp_deps("cc { workspace = true }")))
+    wsp_write(ws, "app/main.sysl", "import sh.b8.cc.compile\n\nprint(compile(21).n)\n")
+    wsp_write(ws, "app/appx/tests_appx.sysl", "module appx\n@tests\n\nimport sh.b8.cc.compile\n\n" +
+        "@test(\"app\")\napp()\n    assert_eq(compile(1).n, 2)\n")
+
+    assert_eq(wsp_run(s"$ws/app"), "42\n")
+
+    val got = wsp_cli(["sysl", "test", s"$ws/app"])
+
+    assert_eq(got.0, Fine, got.1)
+    wsp_drop([ws])
+end wsp_dev_cycle_in_a_dependency
+
+@test("wsp: a build of the member declaring the dev edge never reads the other end")
+wsp_dev_cycle_build()
+    if !wsp_ready() then return
+
+    val ws = wsp_dev_cycle("sh.b8.cc", "sh/b8/cc")
+    val marks = wsp_temp("sysl-wsp-devcycle-marks")
+
+    wsp_write(ws, "harness/hx/broken.sysl", "module hx\n\nbroken() -> int = \"not an int\"\n")
+    wsp_write(ws, "cc/bin/tool.sysl", "import sh.b8.cc.compile\nimport sysl.fs.write_text\n\n" +
+        "write_text(\"" + marks + "/tool\", s\"${compile(4).n}\").unwrap()\n")
+
+    val built = wsp_cli(["sysl", "run", "--bin", "tool", s"$ws/cc"])
+
+    assert_eq(built.0, Fine, built.1)
+    assert_eq(read_text(s"$marks/tool").unwrap_or("no mark"), "8")
+
+    val made = wsp_cli(["sysl", "build", s"$ws/cc", "-o", s"$marks/built"])
+
+    assert_eq(made.0, Fine, made.1)
+    assert(is_file(s"$marks/built"))
+
+    // The test build does read it, and says so.
+    val tested = wsp_cli(["sysl", "test", s"$ws/cc"])
+
+    assert_eq(tested.0, Failed, tested.1)
+    assert(tested.1.index_of("broken.sysl").is_some(), tested.1)
+    wsp_drop([ws, marks])
+end wsp_dev_cycle_build
+
+@test("wsp: a test of the whole workspace, and of one file, through a dev cycle")
+wsp_dev_cycle_whole_workspace()
+    if !wsp_ready() then return
+
+    val ws = wsp_dev_cycle("sh.b8.cc", "sh/b8/cc")
+
+    wsp_write(ws, "harness/hx/tests_hx.sysl", "module hx\n@tests\n\n" +
+        "@test(\"harness\")\nharness()\n    assert_eq(run_it(1), 2)\n")
+
+    val all = wsp_cli(["sysl", "test", ws])
+
+    assert_eq(all.0, Fine, all.1)
+    assert(all.1.index_of("workspace: 2 members tested, every one passed").is_some(), all.1)
+
+    val one = wsp_cli(["sysl", "test", s"$ws/cc", "--file", "tests_cc"])
+
+    assert_eq(one.0, Fine, one.1)
+    wsp_drop([ws])
+end wsp_dev_cycle_whole_workspace
 
 @test("wsp: a workspace dependency outside any workspace is refused")
 wsp_member_dependency_without_workspace()

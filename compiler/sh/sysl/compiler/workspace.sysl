@@ -340,10 +340,24 @@ private not_a_member(who: string, named: string, members: &Buf[WorkspaceMember])
     s"'$who' names '$named' as a workspace dependency, and no member of the workspace is called " +
     s"'$named' — the members are ${member_names(members)}"
 
+// The members `m` names in `dependencies` -- the edges every build of it, and of anything above it,
+// compiles in.
+private member_build_edges(m: &Manifest) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for dependencie in m.dependencies
+        if is_member_dependency(dependencie) then out.push(dependencie.label)
+
+    out
+end member_build_edges
+
 // **Members depend on each other as packages do, so the edges have to be a tree a build can climb**:
 // each is compiled into the one that names it, and a member reached from itself is a program that
-// contains itself. `dev_dependencies` count, since a test build compiles them in exactly as it does
-// `dependencies`.
+// contains itself. **A `dev_dependencies` edge closes no cycle**, as in Cargo: only the test build of
+// the member declaring it reads it, and there the member under test is the root while the package
+// the dev dependency reaches back to is that member as an ordinary dependency -- a separate package,
+// named by the member's prefix, whose own `dev_dependencies` are not read. So the cycle refused is
+// one made of `dependencies` alone.
 private no_member_cycle(members: &Buf[WorkspaceMember]) -> Result[unit, string]
     for i in 0..<members.len()
         var trail: Buf[string] = buf()
@@ -359,7 +373,7 @@ private cycle_through(members: &Buf[WorkspaceMember], at: string, trail: *Buf[st
     var edges: Buf[string] = buf()
 
     for item in members
-        if item.name == at then edges = member_edges(item.manifest)
+        if item.name == at then edges = member_build_edges(item.manifest)
 
     for i in 0..<edges.len()
         val next = edges[i]

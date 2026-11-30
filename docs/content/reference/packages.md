@@ -3611,12 +3611,41 @@ workspace member 'a' declares a workspace of its own — workspaces do not nest,
 'geom' is a workspace dependency, and '/…/app' is in no workspace — 'workspace = true' names a member of the workspace this project is listed in
 ```
 
-**Members depending on each other in a cycle** are refused, `dev_dependencies` counting, since a test
-build compiles them in exactly as it does `dependencies`:
+**Members depending on each other in a cycle** are refused, where every edge of the cycle is a
+`dependencies` entry:
 
 ```text
 workspace members depend on each other in a cycle: a -> b -> a — a member is compiled into the one that depends on it, so one of these edges has to go
 ```
+
+**A cycle with a `dev_dependencies` edge in it is allowed**, as Cargo allows it. The usual shape is a
+library whose suite runs its output through a harness, where the harness is a library of its own that
+depends on the one under test:
+
+```hocon
+// cc/sysl.hocon
+package { name = "cc", version = "0.1.0" }
+dev_dependencies { harness { workspace = true } }
+
+// harness/sysl.hocon
+package { name = "harness", version = "0.1.0" }
+dependencies { cc { workspace = true } }
+```
+
+Only `sysl test` of `cc` reads the dev edge ([what a test alone
+needs](#dependencies-a-test-alone-needs)); `sysl build`, `sysl run` and every dependent of `cc` never
+read `harness` at all. In that test build **the `cc` that `harness` depends on is a second package,
+compiled separately from the `cc` under test** — named by the member's prefix, as any member a member
+depends on is, and with its own `dev_dependencies` unread, which is what ends the walk. So, exactly as
+with Cargo:
+
+- a test calls `harness`, `harness` calls `cc`, and the call reaches `cc`'s code;
+- module state is two copies: a `var` the test bumps is not the one `harness` sees;
+- a type is two types. A `Token` from `harness`'s `cc` is not the test's `Token`, and the two print
+  alike, `declared sh.b8.cc.Token but the value is sh.b8.cc.Token` — a harness meant to hand values
+  back to the test takes and returns what both sides share (integers, strings, the standard module's
+  types);
+- an `@export`ed symbol is defined twice and refused, as one symbol with two definitions.
 
 From the command line:
 
