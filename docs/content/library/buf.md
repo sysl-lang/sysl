@@ -555,6 +555,60 @@ true false true
 That is not a rule about buffers — it is true of every `&T` whose referent is `Eq`. A `&Buf` is
 seldom worth writing now, a `Buf` being shared without one (below), but it still means what it says.
 
+## Asking what it holds
+
+A buffer whose element type has `==` answers the questions [`sysl.slices`](/library/slices/) asks of
+a slice by equality — `contains`, `index_of`, `last_index_of`, `starts_with` and `ends_with` — as
+members, so `b.contains(x)` needs neither an import nor a `.view()`:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+var b: Buf[string] = buf()
+
+for name in ["ada", "grace", "ada", "edsger"] do b.push(name)
+
+print(b.contains("grace"), b.contains("alan"))
+print(b.index_of("ada"), b.last_index_of("ada"), b.index_of("alan"))
+print(b.starts_with(["ada", "grace"]), b.ends_with(["edsger"]))
+
+b.truncate(1)
+
+print(b.contains("grace"))
+```
+
+```output
+true false
+Some(0) Some(2) None
+true true
+false
+```
+
+Each one is the slice function of the same name asked of `view()`, so it searches **the elements the
+buffer has**, never the slots past `len()` — the last line is false though `"grace"` is still in the
+storage `truncate` kept. The element's own `==` is the comparison, so a type with an `impl Eq` of its
+own is searched by that. A type with no `==` is refused the member, naming the bound:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Opaque
+    n: int
+
+var b: Buf[Opaque] = buf()
+
+print(b.contains(Opaque(1)))
+```
+
+```error
+'sysl.buf.Buf.contains' requires its type parameter 'T' to implement 'Eq', but Opaque does not
+```
+
+The questions that order or add — `min_index`, `max_index`, `sum`, `dot` — and the forms that resume
+from an index (`index_of_from`, `last_index_of_from`) stay free functions over `b.view()`. So do the
+questions asked by a predicate rather than by a value, which [`sysl.seq`](/library/seq/) answers for a
+`Buf` as for a slice: `b.position(p)`, `b.any(p)`, `b.count_where(p)`.
+
 ## How a push is seen follows from how the `Buf` is held
 
 It does not, any more — **a `Buf` is a reference, so every way of holding one holds the same buffer:**
