@@ -516,16 +516,16 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
         val instance = instance_holding(a, home.key, m.name)
 
         if instance.is_some()
-            a.fault(home.scope, m.span, s"'${instance.unwrap()}' already has a member named " +
-                    s"'$written' of its own, so '${home.label}' cannot declare one for every " +
-                    "instantiation")
+            member_fault_again(a, home.scope, m.span, s"'${instance.unwrap().1}' already has a member named " +
+                               s"'$written' of its own, so '${home.label}' cannot declare one for every " +
+                               "instantiation", instance.unwrap().0, m.name)
             continue
         end if
 
         if has_member_at(a, home.key, filed)
             if is_setter_name(m.name)
-                a.fault(home.scope, m.span, s"type '${home.label}' already has a setter for " +
-                        s"'$written'")
+                member_fault_again(a, home.scope, m.span, s"type '${home.label}' already has a setter for " +
+                                   s"'$written'", home.key, filed)
                 // Left out, not filed over the first: both lower to one function, so the second's
                 // parameters would be what the first body is read against.
                 continue
@@ -536,13 +536,13 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
                 // own that the written name reaches, as a second implementation's members are.
                 val clash = member_clash(a, home, m, filed, in_impl)
 
-                if clash == ""
+                if clash.0 == ""
                     val slot = overload_slot(a, home.key, filed)
 
                     at.alt = home.alt + slot
                     filed = filed + slot
                 else
-                    a.fault(home.scope, m.span, clash)
+                    member_fault_again(a, home.scope, m.span, clash.0, home.key, clash.1)
                     // Left out, not filed over the first, so the first body is never read against
                     // the second's parameters.
                     continue
@@ -551,8 +551,11 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
         // A supplied `Debug` moved aside (`hoist_impl.sysl`'s `supplied_aside`) is filed under a name
         // of its own, so a field it shares its written name with is no collision.
         if holds_string(home.taken, m.name) && !(home.alt != "" && supplied_debug(m.params)) then
-            a.fault(home.scope, m.span, s"type '${home.label}' has both a ${home.noun} and a member " +
-                    s"named '$written'")
+            val both = s"type '${home.label}' has both a ${home.noun} and a member named '$written'"
+
+            part_declared_at(a, home.key, m.name) match
+                Some(part) -> a.fault_redeclared(home.scope, m.span, both, part.0, part.1)
+                None -> a.fault(home.scope, m.span, both)
 
         check_namespace_share(a, at, m, written)
         check_hides_builtin(a, at, m)
@@ -604,6 +607,7 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
         // A member is filed under the type it belongs to, which an `impl` in another module may have
         // named -- and an inherited default's body is the trait's source, wherever the trait is.
         a.tables.members.decl_scope.put(fd.name, written_in)
+        a.tables.members.homes.put(member_key_of(home.key, filed), written_in)
         // Declared here, though: the copy is this block's member, whichever module wrote its body.
         a.tables.members.decl_owner.put(fd.name, home.scope.module_name)
         a.tables.members.decl_spans.put(fd.name, method_anchor(m))
@@ -757,15 +761,17 @@ private check_namespace_share(a: &Analysis, home: MemberHome, m: MethodDecl, wri
         val other = a.tables.members.composed.get(member_key_of(h, m.name))
 
         if other.is_some() then
-            a.fault(home.scope, m.span, s"'${other.unwrap()}' already has a member named " +
-                    s"'${m.name}', and this 'impl' would give ${every_shape(h)} one — a call on a " +
-                    s"'${other.unwrap()}' could mean either")
+            val held = other.unwrap()
+
+            a.fault_redeclared(home.scope, m.span, s"'${held.0}' already has a member named " +
+                               s"'${m.name}', and this 'impl' would give ${every_shape(h)} one — a call on a " +
+                               s"'${held.0}' could mean either", held.1, held.2)
     else
         if has_member_at(a, h, m.name) then
-            a.fault(home.scope, m.span, s"${every_shape(h)} already has a member named " +
-                    s"'${m.name}', so '${home.label}' cannot declare one of its own")
+            member_fault_again(a, home.scope, m.span, s"${every_shape(h)} already has a member named " +
+                               s"'${m.name}', so '${home.label}' cannot declare one of its own", h, m.name)
 
-        a.tables.members.composed.put(member_key_of(h, m.name), home.label)
+        a.tables.members.composed.put(member_key_of(h, m.name), (home.label, home.scope, m.span))
 end check_namespace_share
 
 // A built-in's catalog methods are the compiler's, and member lookup would find a member of the same
@@ -1071,11 +1077,14 @@ end receiver_param
 // counts, and two collide where those ranges meet and the parameters up to there are written alike.
 // A property or a setter is one value of its type rather than a set of calls, so it shares its name
 // with nothing; nor does a member of a trait's block, whose names are the trait's to give.
+//
+// The answer is the complaint and the name the member it collides with is filed under, which is
+// where the complaint's note points.
 private member_clash(a: &Analysis, home: MemberHome, m: MethodDecl, filed: string,
-                     in_impl: bool) -> string
+                     in_impl: bool) -> (string, string)
     val plain = s"type '${home.label}' already has a member named '${m.name}'"
 
-    if m.is_property || in_impl || home.from_trait.is_some() then return plain
+    if m.is_property || in_impl || home.from_trait.is_some() then return (plain, filed)
 
     var names: Buf[string] = buf()
 
@@ -1091,14 +1100,14 @@ private member_clash(a: &Analysis, home: MemberHome, m: MethodDecl, filed: strin
         if other.is_some()
             val o = other.unwrap()
 
-            if o.is_property then return plain
+            if o.is_property then return (plain, name)
 
             if overlapping_lists(m.params, m.variadic, o.params, o.variadic)
-                return s"$plain with parameters this one could not be told from — " +
-                       indistinguishable_tail(m.params, o.params)
+                return (s"$plain with parameters this one could not be told from — " +
+                        indistinguishable_tail(m.params, o.params), name)
         end if
 
-    ""
+    ("", "")
 end member_clash
 
 // The suffix the next overload of a member is filed under: `.2` and up, the first free one. A second

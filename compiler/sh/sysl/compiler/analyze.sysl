@@ -227,11 +227,18 @@ private check_imports(a: &Analysis, scope: Scope, body: Buf[Stmt])
                 val said = import_refusals(a, scope, item.span, d, &taken)
 
                 for k in 0..<said.len()
-                    a.fault(scope, said[k].0, said[k].1)
+                    import_fault(a, scope, said[k])
             _ -> ()
 
-// Everything one `import` is refused for, each with the place to point at, and the names it bound
-// added to `taken`.
+// One refusal of an import, recorded -- with the note saying where the declaration it collides with
+// is, where it collides with one.
+import_fault(a: &Analysis, scope: Scope, said: (Span, string, Option[(Scope, Span)]))
+    said.2 match
+        Some(prior) -> a.fault_redeclared(scope, said.0, said.1, prior.0, prior.1)
+        None -> a.fault(scope, said.0, said.1)
+
+// Everything one `import` is refused for, each with the place to point at and where the declaration
+// it collides with was written, if it collides with one; and the names it bound added to `taken`.
 //
 // **An import never grants access**: everything it names is reachable by its full path already, so
 // what is decided here is which shorter spellings mean what -- and which would mean two things.
@@ -240,8 +247,8 @@ private check_imports(a: &Analysis, scope: Scope, body: Buf[Stmt])
 // layer, so a file of a fetched package writes its own short names and a consumer writes the name
 // its manifest gave the package.
 import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
-                taken: *Buf[string]) -> Buf[(Span, string)]
-    var out: Buf[(Span, string)] = buf()
+                taken: *Buf[string]) -> Buf[(Span, string, Option[(Scope, Span)])]
+    var out: Buf[(Span, string, Option[(Scope, Span)])] = buf()
     val written = joined(d.path, ".")
     val path = in_package(a, scope.pkg, written)
 
@@ -249,7 +256,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     // IS a dependency, whether or not anything below it names what was brought in.
     if d.wildcard
         if a.tables.has_module(path) then depends_on_module(a, scope, path, span, true)
-        else out.push((span, s"no module is called '$written'${scope.pkg.absent}"))
+        else out.push((span, s"no module is called '$written'${scope.pkg.absent}", None))
 
         return out
 
@@ -258,7 +265,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     // and each selector is a module beneath it or a member of it.
     if !d.selectors.is_empty()
         if !names_module(a, path)
-            out.push((span, s"no module is called '$written'${scope.pkg.absent}"))
+            out.push((span, s"no module is called '$written'${scope.pkg.absent}", None))
             return out
 
         for s in d.selectors
@@ -281,7 +288,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     val home = if cut.is_some() then in_package(a, scope.pkg, written[0..<cut.unwrap()]) else ""
 
     if cut.is_none() || !a.tables.has_module(home)
-        out.push((span, s"no module is called '$written', and nothing declares it${scope.pkg.absent}"))
+        out.push((span, s"no module is called '$written', and nothing declares it${scope.pkg.absent}", None))
         return out
 
     import_name(a, scope, span, import_bound(d), home, written[cut.unwrap() + 1..<written.bytes.len],
@@ -295,7 +302,7 @@ end import_refusals
 // dependency labelled with its own module's name files `zstd` as `zstd.zstd`, and `import zstd`
 // restates it.
 private import_module(a: &Analysis, scope: Scope, at: Span, bound: string, home: string,
-                      taken: *Buf[string], out: *Buf[(Span, string)])
+                      taken: *Buf[string], out: *Buf[(Span, string, Option[(Scope, Span)])])
     depends_on_module(a, scope, home, at, true)
 
     if bound != home && in_package(a, scope.pkg, bound) != home
@@ -306,7 +313,7 @@ private import_module(a: &Analysis, scope: Scope, at: Span, bound: string, home:
 // **A declaration another file keeps to itself is refused where the import is written**, rather than
 // at whatever later names it: the clause is the mistake, and it is the line a reader has to change.
 private import_name(a: &Analysis, scope: Scope, at: Span, bound: string, home: string, name: string,
-                    taken: *Buf[string], out: *Buf[(Span, string)])
+                    taken: *Buf[string], out: *Buf[(Span, string, Option[(Scope, Span)])])
     depends_on_module(a, scope, home, at, true)
 
     if !import_name_free(a, scope, at, bound, taken, out) then return
@@ -318,28 +325,57 @@ private import_name(a: &Analysis, scope: Scope, at: Span, bound: string, home: s
     // declares it: the binding is the whole of what the clause does. A name the importing module
     // declares itself would mean two things, as it would for any import.
     if !declares(a, key) && form_home.is_some() && form_home.unwrap() == home
-        if own_declaration(a, scope, bound).is_some() then
-            out.push((at, two_meanings(scope, bound, home, name)))
+        val own = own_declaration(a, scope, bound)
+
+        if own.is_some() then
+            out.push((at, two_meanings(scope, bound, home, name), declaration_at(a, own.unwrap())))
     elif !declares(a, key) && form_home.is_some()
         out.push((at, s"'$home' declares no '$name' — '$name' is in ${form_home.unwrap()}: import " +
-                      s"${form_home.unwrap()}.$name"))
+                      s"${form_home.unwrap()}.$name", None))
     elif !declares(a, key) && imports_a_form(name)
         out.push((at, s"'$name' is a built-in form rather than a member of any module — it is in scope " +
-                      "everywhere and needs no import"))
+                      "everywhere and needs no import", None))
     elif !declares(a, key) && a.tables.tombstones.has(key)
-        out.push((at, tombstone_refusal(a.tables.tombstones.get(key).unwrap())))
+        out.push((at, tombstone_refusal(a.tables.tombstones.get(key).unwrap()), None))
     elif !declares(a, key)
         withheld_for(a, home) match
-            Some(cap) -> out.push((at, withheld_refusal(a, home, name, cap)))
-            None -> out.push((at, s"'$home' declares no '$name' — there is no '$home.$name'"))
-    elif !reachable_key(a, key, scope) then out.push((at, out_of_reach(a, key)))
+            Some(cap) -> out.push((at, withheld_refusal(a, home, name, cap), None))
+            None -> out.push((at, s"'$home' declares no '$name' — there is no '$home.$name'", None))
+    elif !reachable_key(a, key, scope) then out.push((at, out_of_reach(a, key), None))
     else
         val own = own_declaration(a, scope, bound)
 
         if own.is_some() && reexported(a, own.unwrap()) != reexported(a, key) then
-            out.push((at, two_meanings(scope, bound, home, name)))
+            out.push((at, two_meanings(scope, bound, home, name), declaration_at(a, own.unwrap())))
     end if
 end import_name
+
+// Where the declaration filed under a key was written, as a note names it: a type, a value, an
+// `extern` or the first function of the name's set.
+private declaration_at(a: &Analysis, key: string) -> Option[(Scope, Span)]
+    val t = a.tables.types.get(key)
+
+    if t.is_some() then return Some((t.unwrap().scope, t.unwrap().span))
+
+    val v = value_decl_of(a, key)
+
+    if v.is_some() then return Some((v.unwrap().scope, v.unwrap().span))
+
+    val e = a.tables.extern_scopes.get(key)
+
+    if e.is_some() then return Some((e.unwrap().scope, e.unwrap().span))
+
+    for item in overload_keys(a, key)
+        val f = a.tables.funcs.get(item)
+
+        if f.is_some() then return Some((f.unwrap().scope, f.unwrap().span))
+
+    val f = a.tables.funcs.get(key)
+
+    if f.is_some() then return Some((f.unwrap().scope, f.unwrap().span))
+
+    None
+end declaration_at
 
 // What an import is refused with where the importing module declares the bound name itself.
 private two_meanings(scope: Scope, bound: string, home: string, name: string) -> string
@@ -410,14 +446,14 @@ private imports_a_form(name: string) -> bool =
 // answers. What may not be hidden is a path the importing file could have WRITTEN (`writes_module`),
 // never a canonical prefix: a `path` dependency's is its label, which looks like a module's head.
 private import_name_free(a: &Analysis, scope: Scope, at: Span, bound: string, taken: *Buf[string],
-                         out: *Buf[(Span, string)]) -> bool
+                         out: *Buf[(Span, string, Option[(Scope, Span)])]) -> bool
     if writes_module(a, scope.pkg, scope.src.name.starts_with(s"$StdPrefix/"), bound)
         out.push((at, s"'$bound' is a module, so importing something else under that name would hide " +
-                      "it — import it as another name with 'as'"))
+                      "it — import it as another name with 'as'", None))
         return false
 
     if holds_string(*taken, bound)
-        out.push((at, s"'$bound' is already imported"))
+        out.push((at, s"'$bound' is already imported", None))
         return false
 
     taken.push(bound)
