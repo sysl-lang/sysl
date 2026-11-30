@@ -1,0 +1,347 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{join, replace_all, split}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.{Stdio, capture}
+import sysl.rand.{Rng, rng}
+import sysl.testing.skip
+
+// A bare x86-64 or WebAssembly machine has no binary16 conversion instruction at the baseline sysl
+// builds for, so LLVM calls `__extendhfsf2`, `__truncsfhf2` and `__truncdfhf2` for every `f16`, and
+// `sysl.softfloat.binary64` answers them there: in `xmm0` on x86-64, where LLVM passes a `half`, and
+// as the encoding in an `i32` on WebAssembly, where it passes the libcall's half as an integer. Each
+// conversion is run on the machine it is built for and compared bit for bit with the host's own.
+
+// The program's conversions, each reading and answering encodings, so the runner passes integers.
+private val fhc_program: string = raw"""
+    @export("h2s")
+    h2s(b: u16) -> u32 = f32(f16.from_bits(b)).bits()
+
+    @export("h2d")
+    h2d(b: u16) -> u64 = real(f16.from_bits(b)).bits()
+
+    @export("s2h")
+    s2h(b: u32) -> u16 = f16(f32.from_bits(b)).bits()
+
+    @export("d2h")
+    d2h(b: u64) -> u16 = f16(real.from_bits(b)).bits()
+    """
+
+// `sysl build-c` of `text` for `target` into a fresh directory, the IR kept beside the archive: the
+// directory, or what was said where it failed.
+private fhc_built(text: string, target: string) -> Result[string, string]
+    val root = replace_all(make_temp_dir("sysl-fhc").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "build-c", root, "--target", target, "-o", s"$root/app.a", "--emit-llvm",
+                        s"$root/app.ll"], (line) -> sink.push(line))
+
+    if code != Fine
+        remove_dir_all(root).unwrap_or(())
+        return Err(s"$target: " + replace_all(join(lines.view(), "\n"), root, "@"))
+
+    Ok(root)
+end fhc_built
+
+private fhc_ir(text: string, target: string) -> string = fhc_built(text, target) match
+    Err(why) -> why
+    Ok(root) ->
+        val ir = read_text(s"$root/app.ll").unwrap()
+        remove_dir_all(root).unwrap_or(())
+        ir
+
+private val fhc_names: []string = ["@__extendhfsf2(", "@__truncsfhf2(", "@__truncdfhf2("]
+
+// Whether `ir` defines a function whose `define` line holds `shape`.
+private fhc_defines(ir: string, shape: string) -> bool
+    for line in split(ir, "\n")
+        if line.starts_with("define") && line.contains(shape) then return true
+
+    false
+
+// Whether `program` runs here and says so.
+private fhc_runs(program: string, args: []const string) -> bool =
+    capture(program, args).map((o) -> o.status.ok()).unwrap_or(false)
+
+// What the host itself answers, the oracle every machine is held to.
+private fhc_host(kind: string, x: u64) -> u64 = kind match
+    "h" -> u64(f32(f16.from_bits(u16(x))).bits())
+    "H" -> real(f16.from_bits(u16(x))).bits()
+    "s" -> u64(f16(f32.from_bits(u32(x))).bits())
+    _ -> u64(f16(real.from_bits(x)).bits())
+
+// -- the inputs ---------------------------------------------------------------------------------------
+
+// `f32` encodings at every edge of binary16: the signed zeros and infinities, quiet and signalling
+// NaNs with payloads, the largest half and the overflow threshold either side, the smallest normal,
+// the largest subnormal and the tie between them, the smallest subnormal, half of it and either side,
+// ties to even in both directions among the subnormals and the normals, and an `f32` too small for
+// any half.
+private val fhc_singles: []u64 = [0x00000000, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000,
+    0x7FC12345, 0x7F800001, 0x7FA00000, 0xFFA00000, 0x7FBFFFFF, 0x477FE000, 0xC77FE000, 0x477FEFFF,
+    0xC77FEFFF, 0x477FF000, 0xC77FF000, 0x477FF001, 0x7F7FFFFF, 0xFF7FFFFF, 0x38800000, 0xB8800000,
+    0x387FC000, 0x387FE000, 0x387FDFFF, 0x387FFFFF, 0x33800000, 0xB3800000, 0x33000000, 0xB3000000,
+    0x33000001, 0x32FFFFFF, 0x33C00000, 0x34200000, 0xB4200000, 0x00000001, 0x80000001, 0x00800000,
+    0x3F801000, 0x3F803000, 0x3F801001, 0x3F800FFF, 0xBF801000, 0xBF803000, 0x45001000, 0x45003000,
+    0x3F800000, 0x3EAAAAAB]
+
+// The same edges as doubles, with a double far outside any half's range at either end.
+private val fhc_doubles: []u64 = [0x0000000000000000, 0x8000000000000000, 0x7FF0000000000000,
+    0xFFF0000000000000, 0x7FF8000000000000, 0xFFF8000000000000, 0x7FF4000000000000, 0x7FF0000000000001,
+    0x7FF8000012345678, 0x40EFFC0000000000, 0xC0EFFC0000000000, 0x40EFFE0000000000, 0xC0EFFE0000000000,
+    0x40EFFDFFFFFFFFFF, 0x7FEFFFFFFFFFFFFF, 0x7E37E43C8800759C, 0x3F10000000000000, 0xBF10000000000000,
+    0x3F0FF80000000000, 0x3F0FFC0000000000, 0x3F0FFBFFFFFFFFFF, 0x3E70000000000000, 0xBE70000000000000,
+    0x3E60000000000000, 0xBE60000000000000, 0x3E60000000000001, 0x3E5FFFFFFFFFFFFF, 0x3E78000000000000,
+    0x3E84000000000000, 0x0000000000000001, 0x8000000000000001, 0x3810000000000000, 0x01A56E1FC2F8F359,
+    0x3FF0020000000000, 0x3FF0060000000000, 0xBFF0020000000000, 0x3FF0000000000000]
+
+// **The doubles that a rounding through `f32` gets wrong**: each rounds to an `f32` that sits exactly
+// on a binary16 tie, which then goes to even, where the double itself lies to one side of the tie --
+// just over one above 1 and among the subnormals, just under one above 1, among the subnormals and at
+// the overflow threshold.
+private val fhc_traps: []u64 = [0x3FF0020000001000, 0xBFF0020000001000, 0x3E60000000020000, 0xBE60000000020000,
+    0x3FF005FFFFFFF000, 0x3E77FFFFFFF00000, 0x40EFFDFFFFFE0000, 0xC0EFFDFFFFFE0000]
+
+// Every half, the edges above and the traps, then random encodings: anywhere, and with the exponent
+// in a half's range and the bits below a half's last one near a tie.
+private fhc_inputs(with_double_widening: bool) -> Buf[(string, u64)]
+    var out: Buf[(string, u64)] = buf()
+
+    for i in 0..<65536
+        out.push(("h", u64(i)))
+
+        // WebAssembly widens a half to a double through an `f32` it promotes, and a NaN's promotion is
+        // the engine's to choose, so only the numbers are held to the host there.
+        val h = f16.from_bits(u16(i))
+        if with_double_widening && h == h then out.push(("H", u64(i)))
+
+    for x in fhc_singles
+        out.push(("s", x))
+
+    for x in fhc_doubles
+        out.push(("d", x))
+
+    for x in fhc_traps
+        out.push(("d", x))
+
+    var g = rng(191, 7)
+
+    for step in 0..<3000
+        val sign = g.below(2)
+        val tail = g.next_u64() >> (g.below(40) + 24)
+
+        out.push(("s", g.next_u64() >> 32))
+        out.push(("d", g.next_u64()))
+
+        // An exponent from below the smallest subnormal's to above the largest normal's.
+        val single_exp = g.below(44) + 101
+        val single_tie = if g.below(2) == 0 then u64(0x1000) | (tail & 0xFFF) else u64(0xFFF) - (tail & 0xFFF)
+        out.push(("s", (sign << 31) | (single_exp << 23) | (g.below(1024) << 13) | single_tie))
+
+        val double_exp = g.below(44) + 997
+        val below_tie: u64 = (1 << 41) - 1
+        val double_tie = if g.below(2) == 0 then (below_tie + 1) | (tail & below_tie) else below_tie - (tail & below_tie)
+        out.push(("d", (sign << 63) | (double_exp << 52) | (g.below(1024) << 42) | double_tie))
+    end for
+
+    out
+end fhc_inputs
+
+private fhc_lines(inputs: Buf[(string, u64)]) -> string
+    var text: Buf[string] = buf()
+
+    for item in inputs
+        text.push(s"${item.0} ${item.1}")
+
+    join(text.view(), "\n") + "\n"
+
+// The first answer the machine gave that the host does not, or nothing.
+private fhc_mismatch(target: string, inputs: Buf[(string, u64)], said: string) -> Option[string]
+    val answers = split(said, "\n")
+
+    for i in 0..<inputs.len()
+        val item = inputs[i]
+        val want = fhc_host(item.0, item.1)
+
+        if i >= answers.len then return Some(s"$target answered ${answers.len} of ${inputs.len()}")
+        if answers[i].trim() != s"$want"
+            return Some(s"$target: ${item.0} ${item.1} gave ${answers[i].trim()}, the host $want")
+
+    None
+end fhc_mismatch
+
+// -- the tests ----------------------------------------------------------------------------------------
+
+@test("the traps are traps: through an f32 each rounds differently from the double rounded once")
+fhc_traps_are_traps()
+    for x in fhc_traps
+        val d = real.from_bits(x)
+
+        assert(f16(f32(d)).bits() != f16(d).bits(), s"$x rounds alike either way")
+
+@test("x86-64 freestanding defines the three conversions, the half in a floating register")
+fhc_x86_64_signatures()
+    if std_root().is_err() || !clang_available() then return
+
+    val ir = fhc_ir(fhc_program, "x86_64-freestanding")
+
+    assert(fhc_defines(ir, " float @__extendhfsf2(half "), ir)
+    assert(fhc_defines(ir, " half @__truncsfhf2(float "), ir)
+    assert(fhc_defines(ir, " half @__truncdfhf2(double "), ir)
+
+@test("wasm32 freestanding defines them with the half as an i16, LLVM's signature for the calls")
+fhc_wasm32_signatures()
+    if std_root().is_err() || !clang_available() then return
+
+    val ir = fhc_ir(fhc_program, "wasm32-freestanding")
+
+    assert(fhc_defines(ir, " float @__extendhfsf2(i16 zeroext "), ir)
+    assert(fhc_defines(ir, " zeroext i16 @__truncsfhf2(float "), ir)
+    assert(fhc_defines(ir, " zeroext i16 @__truncdfhf2(double "), ir)
+
+@test("no other machine's build defines them: hosted ones have a runtime, and the rest an instruction")
+fhc_elsewhere_none()
+    if std_root().is_err() || !clang_available() then return
+
+    for target in ["x86_64-linux", "wasm32-wasi", "aarch64-freestanding", "aarch64-linux"]
+        // Lowered in process, so a hosted machine needs no C library of its own here.
+        val ir = cab_ir_for(target, fhc_program)
+
+        assert(fhc_defines(ir, "@h2s("), s"$target: $ir")
+
+        for name in fhc_names
+            assert(!fhc_defines(ir, name), s"$target defines $name")
+    end for
+end fhc_elsewhere_none
+
+@test("a program with no float keeps none of them on either machine")
+fhc_no_float_none()
+    if std_root().is_err() || !clang_available() then return
+
+    for target in ["x86_64-freestanding", "wasm32-freestanding"]
+        val ir = fhc_ir("@export(\"n\")\nn(x: int) -> int = x + 1\n", target)
+
+        assert(fhc_defines(ir, "@n("), s"$target: $ir")
+
+        for name in fhc_names
+            assert(!fhc_defines(ir, name), s"$target keeps $name")
+    end for
+end fhc_no_float_none
+
+@test("on wasm32, every conversion of every edge, run under node, answers as the host does")
+fhc_wasm32_runs()
+    if std_root().is_err() || !clang_available() then return
+
+    if !fhc_runs("wasm-ld", ["--version"]) || !fhc_runs("node", ["--version"])
+        skip("this machine has no wasm-ld or no node to run a WebAssembly module with")
+
+    val root = fhc_built(fhc_program, "wasm32-freestanding").unwrap()
+    val linked = capture("wasm-ld", ["--fatal-warnings", "--no-entry", "--export=h2s", "--export=h2d",
+                                     "--export=s2h", "--export=d2h", s"$root/app.a", "-o", s"$root/app.wasm"],
+                         stderr = true).unwrap()
+
+    assert(linked.status.ok(), linked.text)
+
+    write_text(s"$root/run.js", raw"""
+        const fs = require("fs");
+        const m = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;
+        const out = [];
+        for (const line of fs.readFileSync(0, "utf8").split("\n")) {
+            if (!line) continue;
+            const [k, v] = line.split(" ");
+            if (k === "h") out.push(String(m.h2s(Number(v)) >>> 0));
+            else if (k === "H") out.push(BigInt.asUintN(64, m.h2d(Number(v))).toString());
+            else if (k === "s") out.push(String(m.s2h(Number(v) | 0)));
+            else out.push(String(m.d2h(BigInt.asIntN(64, BigInt(v)))));
+        }
+        process.stdout.write(out.join("\n") + "\n");
+        """).unwrap()
+
+    val inputs = fhc_inputs(true)
+
+    write_text(s"$root/inputs", fhc_lines(inputs)).unwrap()
+
+    val ran = capture("node", [s"$root/run.js", s"$root/app.wasm"], stderr = true,
+                      stdin = Stdio.FromPath(s"$root/inputs")).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+
+    assert(ran.status.ok(), ran.text)
+    fhc_mismatch("wasm32", inputs, ran.text) match
+        Some(why) -> assert(false, why)
+        None -> ()
+end fhc_wasm32_runs
+
+@test("on x86-64, the three routines called as C calls them, under Rosetta, answer as the host does")
+fhc_x86_64_runs()
+    if std_root().is_err() || !clang_available() then return
+
+    if !fhc_runs("/usr/bin/arch", ["-x86_64", "/usr/bin/true"])
+        skip("this machine cannot run an x86-64 program")
+
+    // The freestanding build's own IR, compiled for an x86-64 Mac: the conventions are System V's on
+    // both, and a `_Float16` is passed in `xmm0`, as LLVM passes the libcall's `half`. Only the three
+    // routines are called; the Mac's own calls for the program's conversions take another convention.
+    val root = fhc_built(fhc_program, "x86_64-freestanding").unwrap()
+    val mac = "x86_64-apple-macos11"
+
+    write_text(s"$root/drive.c", raw"""
+        #include <stdint.h>
+        #include <stdio.h>
+        #include <string.h>
+
+        float ext(_Float16) __asm__("___extendhfsf2");
+        _Float16 trs(float) __asm__("___truncsfhf2");
+        _Float16 trd(double) __asm__("___truncdfhf2");
+
+        int main(void) {
+            char kind[8];
+            unsigned long long x;
+            while (scanf("%7s %llu", kind, &x) == 2) {
+                unsigned long long r = 0;
+                if (kind[0] == 'h') {
+                    uint16_t b = (uint16_t)x; _Float16 h; memcpy(&h, &b, 2);
+                    float f = ext(h); uint32_t o; memcpy(&o, &f, 4); r = o;
+                } else if (kind[0] == 's') {
+                    uint32_t b = (uint32_t)x; float f; memcpy(&f, &b, 4);
+                    _Float16 h = trs(f); uint16_t o; memcpy(&o, &h, 2); r = o;
+                } else {
+                    uint64_t b = (uint64_t)x; double d; memcpy(&d, &b, 8);
+                    _Float16 h = trd(d); uint16_t o; memcpy(&o, &h, 2); r = o;
+                }
+                printf("%llu\n", r);
+            }
+            return 0;
+        }
+        """).unwrap()
+
+    val compiled = capture("clang", ["-target", mac, "-Wno-override-module", "-c", s"$root/app.ll", "-o",
+                                     s"$root/app.o"], stderr = true).unwrap()
+
+    assert(compiled.status.ok(), compiled.text)
+
+    val linked = capture("clang", ["-target", mac, s"$root/drive.c", s"$root/app.o", "-o", s"$root/drive"],
+                         stderr = true).unwrap()
+
+    assert(linked.status.ok(), linked.text)
+
+    val inputs = fhc_inputs(false)
+
+    write_text(s"$root/inputs", fhc_lines(inputs)).unwrap()
+
+    val ran = capture("/usr/bin/arch", ["-x86_64", s"$root/drive"], stderr = true,
+                      stdin = Stdio.FromPath(s"$root/inputs")).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+
+    assert(ran.status.ok(), ran.text)
+    fhc_mismatch("x86-64", inputs, ran.text) match
+        Some(why) -> assert(false, why)
+        None -> ()
+end fhc_x86_64_runs

@@ -646,6 +646,18 @@ from its board but `memcpy` and `memset`:
 mix(a: f32, b: f32, t: f32) -> f32 = a + (b - a) * t
 ```
 
+**An `f16` on bare x86-64 or WebAssembly** is computed in `f32` and converted at every store, and
+neither machine has a binary16 conversion instruction at the baseline sysl builds for, so each
+conversion is a call: `__extendhfsf2`, `__truncsfhf2`, and `__truncdfhf2` from a `real`. The same
+module provides these three there. Narrowing rounds once, to nearest with ties to even, so an `f64`
+is never rounded through an `f32` first, and the results are bit for bit what the conversion
+instructions of an Arm core give. This archive for a bare x86-64 needs nothing from its machine:
+
+```sysl build=c target=x86_64-freestanding
+@export("blend")
+blend(a: f16, b: f16, t: real) -> f16 = a + (b - a) * f16(t)
+```
+
 **`print`, `str` and a plain interpolation hole write an `f128` in the fewest digits that read back as
 it**, positionally, as every float prints. It is never narrowed to a `real`, which would print a
 different number. A format specifier renders the exact value's digits, correctly rounded at the
