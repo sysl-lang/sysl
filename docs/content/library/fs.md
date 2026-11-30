@@ -2197,9 +2197,11 @@ confine.
 from asking the kernel is that `a/missing/../c` reaches `a/c` instead of failing with `NotFound`. A
 path ending in `.` or `..` must still name a directory; a path with neither is handed on exactly as
 written. **A path that collapses to nothing (`.`, `a/..`) names the directory itself**:
-`link_metadata` and `exists` describe it and `make_dir` answers `AlreadyExists`, and every call that
-needs something beneath it — any open, `remove_file`, `remove_dir`, either path of a rename — refuses
-it with an error `names_itself()` recognises:
+`link_metadata` and `exists` describe it, `make_dir` answers `AlreadyExists`, and `open` and
+`open_with` asking only to read hand back a read-only handle on the directory (an open asking to
+write or create gets the kernel's answer for a directory, `IsADirectory`). The calls that need a name
+beneath it — `remove_file`, `remove_dir`, either path of a rename — refuse it with an error
+`names_itself()` recognises:
 
 ```sysl
 import sysl.fs.{open_dir, make_dir_all, remove_dir_all, read_text}
@@ -2216,9 +2218,11 @@ granted.write_text("notes/../top", "collapsed").unwrap()
 print(read_text(dir + "/granted/top").unwrap())
 
 for name in ["notes/..", "notes/../..", "missing/../top"]
-    granted.open(name) match
-        Ok(_) -> print(s"$name: opened")
+    granted.remove_dir(name) match
+        Ok(_) -> print(s"$name: removed")
         Err(e) -> print(s"$name: ${e.names_itself()} ${e.escaped()} $e")
+
+print(granted.open("notes/..").is_ok(), granted.link_metadata("missing/../top").unwrap().size)
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2227,12 +2231,12 @@ remove_dir_all(dir).unwrap()
 collapsed
 notes/..: true false the path names the directory itself
 notes/../..: false true the path leads out of its directory
-missing/../top: opened
+missing/../top: false false not a directory
+true 9
 ```
 
 `make_dir`, `remove_dir`, `rename` and `rename_no_replace` act as their module-level namesakes do,
-with **both paths of a rename beneath the one directory**; `make_dir` takes the `mode` a new
-directory is born with, `0o777` by default, narrowed by the umask. Each opens the directory holding
+with **both paths of a rename beneath the one directory**. Each opens the directory holding
 its last component beneath the `Dir`, refusing a link or an escape on the way, and makes its call
 there on that component alone: `mkdirat`, `unlinkat` with `AT_REMOVEDIR`, `renameat`, and for
 `rename_no_replace` `renameatx_np` with `RENAME_EXCL` on macOS and `renameat2` with

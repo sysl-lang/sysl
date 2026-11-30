@@ -49,9 +49,11 @@ private const exdev: int = 18
  * repeated and trailing separators included.
  *
  * **A path that collapses to nothing (`.`, `a/..`) names the directory itself.** `link_metadata` and
- * `exists` describe it and `make_dir` answers `AlreadyExists`; every call that needs something beneath
- * it -- an open of any kind, `remove_file`, `remove_dir`, either path of a rename -- refuses it with
- * an error `names_itself()` recognises.
+ * `exists` describe it, `make_dir` answers `AlreadyExists`, and `open` and `open_with` asking only to
+ * read hand back a read-only handle on the directory; an open asking to write or create answers
+ * whatever the kernel answers for a directory (`IsADirectory`). The calls that need a name beneath
+ * it -- `remove_file`, `remove_dir`, either path of a rename -- refuse it with an error
+ * `names_itself()` recognises.
  *
  * Each refusal is an `IoError` that `refused_link()`, `escaped()` or `names_itself()` recognises; every
  * other failure is the ordinary one (`NotFound`, `PermissionDenied`, ...).
@@ -146,15 +148,14 @@ struct Dir
 
         refused(fsys.unlink_beneath(self.handle, as_ptr(p.bytes), p.bytes.len))
 
-    /** Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already.
-     * `mode` is the permission bits it is born with, `0o777` by default, narrowed by the umask. A link
-     * as the last component is something already there (`AlreadyExists`), never followed; the
-     * directory itself is `AlreadyExists` too.
+    /** Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already,
+     * and it is born with `0o777` narrowed by the umask. A link as the last component is something
+     * already there (`AlreadyExists`), never followed; the directory itself is `AlreadyExists` too.
      */
-    make_dir(self, path: string, mode: u32 = dir_mode) -> Result[unit, IoError]
+    make_dir(self, path: string) -> Result[unit, IoError]
         val p = confined(path)?
 
-        refused(fsys.mkdir_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, mode & 0o7777))
+        refused(fsys.mkdir_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, dir_mode))
 
     /** Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does:
      * `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is
@@ -191,7 +192,7 @@ struct Dir
     end rename_no_replace
 
     private opened(self, path: string, flags: u32, mode: u32 = file_mode) -> Result[File, IoError]
-        val p = named(path)?
+        val p = confined(path)?
 
         var fd = 0
         val code = fsys.open_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, flags, mode & 0o7777, &fd)

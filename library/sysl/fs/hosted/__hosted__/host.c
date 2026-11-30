@@ -565,9 +565,8 @@ int sysl_fs_host_rmdir_beneath(int dir, char *rel) {
 // - **Anything else** answers `ENOSYS` -- never a check followed by a plain `rename`, which is a race
 //   that replaces what appears between the two.
 
-#if defined(__APPLE__)
+/* `renameat` (POSIX) and Darwin's `renamex_np` / `renameatx_np` are declared here. */
 #include <stdio.h>
-#endif
 
 int sysl_fs_host_rename_no_replace(const char *from, const char *to) {
 #if defined(__APPLE__) && defined(RENAME_EXCL)

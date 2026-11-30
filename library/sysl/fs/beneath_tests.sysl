@@ -464,20 +464,35 @@ oat_collapse()
     assert(d.open("top/").unwrap_err() == NotADirectory)
     oat_done(root)
 
-@test("oat_ a path collapsing to nothing names the directory itself: described, never opened or moved")
+// Whether `r` is a file open on a directory: what `fstat` says of its descriptor.
+private oat_dir_handle(r: Result[File, IoError]) -> bool
+    var f = r.unwrap()
+    var st = fsys.unread()
+
+    fsys.fstat(f.fd().unwrap(), &st) == 0 && meta_of(st).is_dir()
+end oat_dir_handle
+
+@test("oat_ a path collapsing to nothing names the directory itself: described and read, never removed or moved")
 oat_itself()
     val root = oat_tree()
     val d = open_dir(s"$root/inside").unwrap()
 
     for p in [".", "./", "sub/..", "sub/./..", "./sub/../."]
-        assert(d.open(p).unwrap_err().names_itself())
-        assert(d.create(p).unwrap_err().names_itself())
-        assert(d.append(p).unwrap_err().names_itself())
-        assert(d.open_update(p).unwrap_err().names_itself())
-        assert(d.create_update(p).unwrap_err().names_itself())
-        assert(d.open_with(p, open_options()).unwrap_err().names_itself())
-        assert(d.read_text(p).unwrap_err().names_itself())
-        assert(d.write_text(p, "x").unwrap_err().names_itself())
+        // Opened to read, as `.` always was: a read-only handle on the directory.
+        assert(oat_dir_handle(d.open(p)))
+        assert(oat_dir_handle(d.open_with(p, open_options())))
+        assert(oat_dir_handle(d.open_with(p, open_options().read().nofollow())))
+
+        // Asked to write or create, the kernel's answer for a directory.
+        assert(d.create(p).unwrap_err() == IsADirectory)
+        assert(d.append(p).unwrap_err() == IsADirectory)
+        assert(d.open_update(p).unwrap_err() == IsADirectory)
+        assert(d.create_update(p).unwrap_err() == IsADirectory)
+        assert(d.write_text(p, "x").unwrap_err() == IsADirectory)
+        assert(d.open_with(p, open_options().write()).unwrap_err() == IsADirectory)
+        assert(d.open_with(p, open_options().write().create_new()).unwrap_err() == AlreadyExists)
+        assert(d.read_text(p).unwrap_err() == IsADirectory)
+
         assert(d.remove_file(p).unwrap_err().names_itself())
         assert(d.remove_dir(p).unwrap_err().names_itself())
         assert(d.rename(p, "moved").unwrap_err().names_itself())
@@ -488,10 +503,10 @@ oat_itself()
         assert(d.exists(p))
         assert(d.make_dir(p).unwrap_err() == AlreadyExists)
 
-    val e = d.open(".").unwrap_err()
+    val e = d.remove_dir(".").unwrap_err()
 
     assert(!e.escaped() && !e.refused_link() && e.code() < 0)
-    assert(!d.open("..").unwrap_err().names_itself())
+    assert(!d.remove_dir("..").unwrap_err().names_itself())
     assert_eq(e.message(), "the path names the directory itself")
     assert(!NotFound.names_itself() && !Other(41).names_itself())
     assert(exists(s"$root/inside/sub/f.txt") && !exists(s"$root/inside/moved"))
@@ -644,10 +659,13 @@ oat_make_dir()
     assert(!exists(s"$root/outside/new"))
     assert(d.link_metadata("out").unwrap().is_link())
 
-    // The mode it is born with, and a `..` collapsed.
-    d.make_dir("sub/../locked", 0o700).unwrap()
+    // A `..` collapsed, and the bits `sysl.fs.make_dir` gives a new directory.
+    d.make_dir("sub/../made").unwrap()
+    make_dir(s"$root/inside/twin").unwrap()
 
-    assert_eq(metadata(s"$root/inside/locked").unwrap().permissions(), 0o700)
+    assert(metadata(s"$root/inside/made").unwrap().is_dir())
+    assert_eq(metadata(s"$root/inside/made").unwrap().permissions(),
+        metadata(s"$root/inside/twin").unwrap().permissions())
     oat_done(root)
 
 @test("oat_ remove_dir removes an empty directory, and refuses a full one, a file, a link and an escape")

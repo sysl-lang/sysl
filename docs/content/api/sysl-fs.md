@@ -1061,9 +1061,11 @@ so it must still name a directory; a path with neither component is handed on ex
 repeated and trailing separators included.
 
 **A path that collapses to nothing (`.`, `a/..`) names the directory itself.** `link_metadata` and
-`exists` describe it and `make_dir` answers `AlreadyExists`; every call that needs something beneath
-it -- an open of any kind, `remove_file`, `remove_dir`, either path of a rename -- refuses it with
-an error `names_itself()` recognises.
+`exists` describe it, `make_dir` answers `AlreadyExists`, and `open` and `open_with` asking only to
+read hand back a read-only handle on the directory; an open asking to write or create answers
+whatever the kernel answers for a directory (`IsADirectory`). The calls that need a name beneath
+it -- `remove_file`, `remove_dir`, either path of a rename -- refuse it with an error
+`names_itself()` recognises.
 
 Each refusal is an `IoError` that `refused_link()`, `escaped()` or `names_itself()` recognises; every
 other failure is the ordinary one (`NotFound`, `PermissionDenied`, ...).
@@ -1087,7 +1089,7 @@ own, and stays open after the directory is gone.
 | `link_metadata` | `link_metadata(self, path: string) -> Result[Meta, IoError]` | What is at `path`, described as `sysl.fs.link_metadata` describes it: a link as the last component is reported as a link (`is_link()`), never followed. |
 | `exists` | `exists(self, path: string) -> bool` | Whether anything is at `path`, a link included. |
 | `remove_file` | `remove_file(self, path: string) -> Result[unit, IoError]` | Removes the file at `path`. |
-| `make_dir` | `make_dir(self, path: string, mode: u32 = dir_mode) -> Result[unit, IoError]` | Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already. |
+| `make_dir` | `make_dir(self, path: string) -> Result[unit, IoError]` | Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already, and it is born with `0o777` narrowed by the umask. |
 | `remove_dir` | `remove_dir(self, path: string) -> Result[unit, IoError]` | Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does: `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is never followed. |
 | `rename` | `rename(self, from: string, to: string) -> Result[unit, IoError]` | Moves `from` to `to`, **both beneath this directory**, replacing whatever was at `to`, as `sysl.fs.rename` does. |
 | `rename_no_replace` | `rename_no_replace(self, from: string, to: string) -> Result[unit, IoError]` | `rename` **only where nothing is at `to`**, as `sysl.fs.rename_no_replace` does it: the check and the move one operation in the kernel (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux, each between the two paths' directories), `AlreadyExists` where anything is there -- a link, even a dangling one, and the file being moved itself -- with both left untouched, and "not supported on this target" where neither call exists. |
@@ -1217,7 +1219,7 @@ Why a filesystem operation did not happen.
 | `message` | `message(self) -> string` | A sentence, in the terms the operation was asked in rather than in C's. |
 | `refused_link` | `refused_link(self) -> bool` | Whether a `Dir` refused this path because a component of it is a symbolic link -- the last one or any above it, whether the link points inside the directory or out of it -- or `open_with` asked `nofollow` refused it because its last component is one. |
 | `escaped` | `escaped(self) -> bool` | Whether a `Dir` refused this path because it leads out of the directory: an absolute path, a `..` component, or the kernel finding a way out. |
-| `names_itself` | `names_itself(self) -> bool` | Whether a `Dir` refused this path because it names the directory itself -- `.`, or a path such as `a/..` that collapses to nothing -- where the call needs something beneath it: a file to open, a name to remove, or either end of a rename. |
+| `names_itself` | `names_itself(self) -> bool` | Whether a `Dir` refused this path because it names the directory itself -- `.`, or a path such as `a/..` that collapses to nothing -- where the call needs a name beneath it: a name to remove, or either end of a rename. |
 | `would_block` | `would_block(self) -> bool` | Whether the call would have had to wait -- what `File.try_lock` answers when another open file holds a lock that conflicts. |
 
 ### `Kind`
