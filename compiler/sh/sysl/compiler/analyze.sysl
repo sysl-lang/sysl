@@ -249,7 +249,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     // IS a dependency, whether or not anything below it names what was brought in.
     if d.wildcard
         if a.tables.has_module(path) then depends_on_module(a, scope, path, span, true)
-        else out.push((span, s"no module is called '$written'${scope.pkg.absent}"))
+        else out.push((span, no_module_said(path, written, "", scope)))
 
         return out
 
@@ -258,7 +258,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     // and each selector is a module beneath it or a member of it.
     if !d.selectors.is_empty()
         if !names_module(a, path)
-            out.push((span, s"no module is called '$written'${scope.pkg.absent}"))
+            out.push((span, no_module_said(path, written, "", scope)))
             return out
 
         for s in d.selectors
@@ -281,7 +281,13 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     val home = if cut.is_some() then in_package(a, scope.pkg, written[0..<cut.unwrap()]) else ""
 
     if cut.is_none() || !a.tables.has_module(home)
-        out.push((span, s"no module is called '$written', and nothing declares it${scope.pkg.absent}"))
+        // A path whose head is a module of `@tests` files alone names that module, not the nothing the
+        // whole of it leads to.
+        if cut.is_some() && withheld_tests_module(home).is_some()
+            out.push((span, no_module_said(home, written[0..<cut.unwrap()], "", scope)))
+            return out
+
+        out.push((span, no_module_said(path, written, ", and nothing declares it", scope)))
         return out
 
     import_name(a, scope, span, import_bound(d), home, written[cut.unwrap() + 1..<written.bytes.len],
@@ -331,7 +337,11 @@ private import_name(a: &Analysis, scope: Scope, at: Span, bound: string, home: s
     elif !declares(a, key)
         withheld_for(a, home) match
             Some(cap) -> out.push((at, withheld_refusal(a, home, name, cap)))
-            None -> out.push((at, s"'$home' declares no '$name' — there is no '$home.$name'"))
+            None -> withheld_tests_declaring(home, name) match
+                Some(file) -> out.push((at, tests_member_refusal(home, name, file)))
+                None -> withheld_tests_module(s"$home.$name") match
+                    Some(file) -> out.push((at, tests_module_refusal(s"$home.$name", file)))
+                    None -> out.push((at, s"'$home' declares no '$name' — there is no '$home.$name'"))
     elif !reachable_key(a, key, scope) then out.push((at, out_of_reach(a, key)))
     else
         val own = own_declaration(a, scope, bound)
@@ -368,6 +378,29 @@ private withheld_refusal(a: &Analysis, home: string, name: string, cap: string) 
         s"which '$machine' does not provide, so it declares nothing here — there is no '$home.$name' " +
         "on this machine"
 end withheld_refusal
+
+// **A name a dependency declares only in a `@tests` file is not one it declares for anybody else**: a
+// package's `@tests` files are its own `sysl test`'s, and the build that depends on it never reads them.
+// What is meant to be imported is ordinary code that ships.
+private tests_member_refusal(home: string, name: string, file: string) -> string =
+    s"'$name' is declared in '$file', a '@tests' file of '$home', and a dependent never sees a " +
+    s"package's '@tests' files — they are its own tests' — so there is no '$home.$name' to import. " +
+    "A helper meant to be imported belongs in ordinary code that ships, in a module of its own or " +
+    "a test-support package"
+
+// The refusal for a path that leads to no module: the `@tests` one where a dependency's `@tests` file
+// is what declares the module, and otherwise the plain one.
+private no_module_said(path: string, written: string, tail: string, scope: Scope) -> string =
+    withheld_tests_module(path) match
+        Some(file) -> tests_module_refusal(written, file)
+        None -> s"no module is called '$written'$tail${scope.pkg.absent}"
+
+// The same for a module whose files are all `@tests` files.
+private tests_module_refusal(written: string, file: string) -> string =
+    s"'$written' is a module of '@tests' files ('$file'), and a dependent never sees a package's " +
+    "'@tests' files — they are its own tests' — so there is no such module to import. A helper " +
+    "meant to be imported belongs in ordinary code that ships, in a module of its own or a " +
+    "test-support package"
 
 // The declaration of a spelling the importing file's own module makes and the file could write bare:
 // its own file-private one first, then the module's. **A sibling file's file-private declaration is

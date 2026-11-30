@@ -1,0 +1,116 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8_unchecked
+
+// **What a dependency's `@tests` files hold, known only well enough to name them in a refusal.** A build
+// that depends on a package never reads its `@tests` files (`reference/attributes.md § @tests`), so
+// nothing they declare is in the compilation, and an import of one of those names is refused as any
+// undeclared name is. The refusal is right and its wording was not: the package does declare the name,
+// in a file that is not its dependents'. These records are what let the refusal say so.
+//
+// **A `@tests` file is not parsed for this** -- it is the text of its header and of the lines that start
+// at the left margin, which is where a module's declarations begin, read only once an import has been
+// refused.
+
+// One `@tests` file of a dependency: the module its header declares (canonical, as the compilation
+// names it), the file as the package's author knows it, and its text.
+struct WithheldTests
+    module_path: string
+    file: string
+    src: Source
+end WithheldTests
+
+private var held: Buf[WithheldTests] = buf()
+
+// Sets the `@tests` files of this compilation's dependencies.
+use_withheld_tests(files: Buf[WithheldTests])
+    held = files
+end use_withheld_tests
+
+// Forgets them, as each command line starts.
+forget_withheld_tests()
+    held = buf()
+end forget_withheld_tests
+
+// The file of a dependency, said `@tests`, that declares `name` at the top level of module `home`.
+withheld_tests_declaring(home: string, name: string) -> Option[string]
+    for h in held
+        if h.module_path == home && declares_at_margin(h.src, name) then return Some(h.file)
+
+    None
+end withheld_tests_declaring
+
+// A file of a dependency, said `@tests`, in module `path`: for a module that exists only as scaffolding.
+withheld_tests_module(path: string) -> Option[string]
+    for h in held
+        if h.module_path == path then return Some(h.file)
+
+    None
+end withheld_tests_module
+
+// The module a file's header declares, asked of its text alone, as `header_says_tests` is.
+header_module(src: Source) -> Option[string]
+    val lines = src.line_count()
+
+    for i in 0..<lines
+        val hi = if i + 1 < lines then src.starts[i + 1] else src.bytes.len
+        val line = src.bytes[src.starts[i]..<hi].trim()
+
+        if line.is_empty() || line.starts_with("//".bytes) then continue
+
+        if line.starts_with("module ".bytes)
+            return Some(from_utf8_unchecked(line[7..<line.len]).trim())
+
+        if line[0] != u8('@') then return None
+
+    None
+end header_module
+
+// Whether a line that starts at the left margin declares `name`: the word is among those before the
+// line's first `(`, `=` or `:`, which is where a function, a binding, a struct, an enum or a trait
+// puts what it is called. A line indented, an annotation, a comment, an `import` and the `end` that
+// closes a declaration are not one.
+private declares_at_margin(src: Source, name: string) -> bool
+    val want = name.bytes
+    val lines = src.line_count()
+
+    for i in 0..<lines
+        val hi = if i + 1 < lines then src.starts[i + 1] else src.bytes.len
+        val line = src.bytes[src.starts[i]..<hi]
+
+        if line.is_empty() || line[0] == u8(' ') || line[0] == u8('\t') || line[0] == u8('\n') ||
+           line[0] == u8('\r') || line[0] == u8('@') || line[0] == u8('/')
+            continue
+
+        if line.starts_with("end ".bytes) || line.starts_with("import ".bytes) ||
+           line.starts_with("module ".bytes)
+            continue
+
+        var stop = line.len
+
+        for k in 0..<line.len
+            if line[k] == u8('(') || line[k] == u8('=') || line[k] == u8(':')
+                stop = k
+                break
+
+        if has_word(line[0..<stop], want) then return true
+
+    false
+end declares_at_margin
+
+// Whether `want` stands in `hay` as a whole word.
+private has_word(hay: []const u8, want: []const u8) -> bool
+    if want.len == 0 || want.len > hay.len then return false
+
+    for i in 0..<hay.len - want.len + 1
+        if !hay[i..<hay.len].starts_with(want) then continue
+
+        val before = i == 0 || !is_ident_cont(hay[i - 1])
+        val after = i + want.len == hay.len || !is_ident_cont(hay[i + want.len])
+
+        if before && after then return true
+
+    false
+end has_word
