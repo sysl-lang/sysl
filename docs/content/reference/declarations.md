@@ -174,8 +174,10 @@ print(Limit)
 
 ### A literal binding takes its type from its first use
 
-A local `var` or `val` with no type written whose value is a bare number — `0`, `-1`, `2.5`, or an
-[untyped constant](/reference/modules/#untyped-and-typed-constants), the number it stands for — takes
+A local `var` or `val` with no type written whose value is a bare number — `0`, `-1`, `2.5`, an
+[untyped constant](/reference/modules/#untyped-and-typed-constants), the number it stands for, or
+arithmetic over nothing else (`1 + 2`, `0xF0 | 0x0F`, `-(1 << 4)`, `1.5 * 2`, `N * 2`), the number
+it folds to — takes
 its type from its **first use that fixes one**: a comparison or arithmetic with an operand that has
 a type of its own, an assignment of such a value or into a typed place, an argument, a `return` or
 the body's result. A counter compared with a length is a `usize`, and an index read with it needs no
@@ -365,6 +367,41 @@ print(narrow(i))
 
 ```error
 'n' of 'narrow' is u8, but usize was given
+```
+
+**A value of arithmetic over literals is the number it folds to**, so `val mask = 0xF0 | 0x0F` is
+as open as `val mask = 0xFF`, and is held to the type a use fixes as that literal would be. **Each
+part of a tuple of such values is open on its own**, in `val (lo, hi) = (1 + 1, 2.5)` as in `val lo,
+hi = 1 + 1, 2.5`:
+
+```sysl
+take(b: u8) -> u8 = b
+half(x: f32) -> f32 = x / 2
+
+val b: u8 = 200
+val mask = 0xF0 | 0x0F
+val (lo, hi) = (1 + 1, 2.5)
+val total = 1000 * 1000
+
+print(b & mask, take(lo), half(hi), total)
+```
+
+```output
+200 2 1.25 1000000
+```
+
+A value the fixed type cannot hold is refused where it is written, beside a typed operand as a
+literal is:
+
+```sysl
+val b: u8 = 1
+var s = 200 + 100
+
+print(s + b)
+```
+
+```error
+the value 300 does not fit byte
 ```
 
 **A `for` over a range whose bounds are both bare literals follows the same rule.** In `for s in

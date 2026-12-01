@@ -574,7 +574,8 @@ reads like sysl from sysl that reads like C with different punctuation.
 
 - **No literal suffix where the position gives the type.** `if xs.len > 1`, not `1usize`; `b[0]`, not
   `b[0usize]`. Arithmetic propagates it, and a `match` or an `if` takes it from the sibling arm.
-- A `var i = 0` or a `for s in 1..3` takes its type from its first use that fixes one (an argument,
+- A `var i = 0`, a `val mask = 0xF0 | 0x0F`, each part of `val (a, b) = (1, 2.5)` or a `for s in
+  1..3` takes its type from its first use that fixes one (an argument,
   a comparison, arithmetic with a typed operand, an assignment, a result), so `wide(s)` makes `s` a
   `u64`, `n += s` makes `s` the `n`'s type and `sum + b` makes `sum` the `b`'s. The one place to say it is
   a binding no use fixes, which is `int`. Better still, reach for `for i in 0..<xs.len`, which needs
