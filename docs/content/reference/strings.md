@@ -1375,7 +1375,7 @@ because the compiler names it by key rather than by resolving the word.
 
 Named at the call site, and so imported: `from_utf8`, `char_from_u32`, `str_builder`, `cstring`,
 `char_indices`, `is_char_boundary`, the `parse_*` family, the text operations `split`, `fields`,
-`join`, `repeat`, `replace_all`, `to_upper` and `to_lower`, the `Search` and `Ascii` traits, and the
+`join`, `repeat`, `replace_all`, `replace_first`, `to_upper` and `to_lower`, the `Search` and `Ascii` traits, and the
 types `Utf8Error`, `ParseError`, `Chars`, `CharIndices`, `StrBuilder` and `CString`. This is the
 division the [modules page](/reference/modules/) describes: what every program needs is available
 without an import, and everything else is imported by name.

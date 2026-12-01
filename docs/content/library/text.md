@@ -47,7 +47,7 @@ The module is seven files, and the boundaries between them are arguments rather 
 | `utf8.sysl` | `from_utf8`, `from_utf8_lossy`, `is_utf8`, `validate_utf8`, `Utf8Error`, `char_from_u32`, `from_cstring`, `is_char_boundary`, `Chars`, `CharIndices` | the validity seam — what turns bytes into text |
 | `ascii.sysl` | trait `Ascii`, implemented for `u8` **and** `char` | classification, **named for the range it answers over** |
 | `find.sysl` | trait `Search`, implemented for `string` **and** `[]const u8` | everything that makes **no new bytes** |
-| `edit.sysl` | `split`, `fields`, `lines`, `join` (and trait `Join`, the same as a member of `[]const string`), `repeat`, `replace_all`, `to_upper`, `to_lower` | everything that **does** — so it needs an allocator |
+| `edit.sysl` | `split`, `fields`, `lines`, `join` (and trait `Join`, the same as a member of `[]const string`), `repeat`, `replace_all`, `replace_first`, `to_upper`, `to_lower` | everything that **does** — so it needs an allocator |
 | `parse.sysl` | `ParseError`, `parse_bool`/`int`/`long`/`uint`/`ulong`/`real` and the `_base` forms, each over a `string` and over a `[]const u8` | the direction `x.to_string()` does not go |
 | `build.sysl` | `StrBuilder`, `CString`, `str_builder_with_capacity` | gathering text, and the copy C reads |
 | `width.sysl` | `char_columns`, `columns` | **data, not algorithm** — 499 ranges of the Unicode Character Database |
@@ -593,7 +593,7 @@ locale-sensitive in any case; casing is where that bites, and `to_upper` says so
 
 ## The half that allocates
 
-`split`, `fields`, `lines`, `join`, `repeat`, `replace_all`, `to_upper` and `to_lower` are free functions over
+`split`, `fields`, `lines`, `join`, `repeat`, `replace_all`, `replace_first`, `to_upper` and `to_lower` are free functions over
 `string`, not members of `Search`. **A trait default cannot write them** — it would have to build a
 `Self` out of new bytes, and there is no way for a trait to say how. That is the honest boundary of
 the write-it-once trick, and it falls exactly where the allocator does.
@@ -623,7 +623,7 @@ HÉLLO héllo
 
 **Every one of them but `join` is also a member of `string`**, through the `Text` trait, which is in
 scope without an import like `Search`: `s.split(",")`, `s.fields()`, `s.lines()`, `s.repeat(n)`,
-`s.replace_all(old, new)`, `s.to_upper()`, `s.to_lower()`, and the `_fold` family as `s.eq_fold(t)`,
+`s.replace_all(old, new)`, `s.replace_first(old, new)`, `s.to_upper()`, `s.to_lower()`, and the `_fold` family as `s.eq_fold(t)`,
 `s.starts_with_fold(p)`, `s.ends_with_fold(p)`, `s.contains_fold(n)`. A method answers what its free
 function answers, the free functions stay, and the calls chain. A program's own `split` function, or
 its own trait's `split` on `string`, is unaffected: a free function is not a member, and a trait the
@@ -645,6 +645,26 @@ print("xx a,b yy"[3..<6].split(",").join("+"))
 one|two
 ABAB true
 a+b
+```
+
+**`replace_first` replaces only the first occurrence**, the one `index_of` finds and the first
+`replace_all` would replace; the rest of the string is left as it was. The name says *first* because
+a bare `replace` beside `replace_all` reads, as it does in Rust and Python, as all of them. Where the
+pattern does not occur the string comes back unchanged, and an empty pattern matches nowhere, as it
+does for `replace_all`:
+
+```sysl
+print("aXbX".replace_first("X", "-"), "aXbX".replace_all("X", "-"))
+print("aaa".replace_first("aa", "b"))
+print("wörld ö".replace_first("ö", "o"))
+print("abc".replace_first("z", "-"), "abc".replace_first("", "-"))
+```
+
+```output
+a-bX a-b-
+ba
+world ö
+abc abc
 ```
 
 **`join` is a member of any slice, array or `Buf` of printable elements**, through the `Join` trait,
