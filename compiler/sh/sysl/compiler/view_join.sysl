@@ -1,0 +1,177 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// `a + b` over two views: the elements of `a` and then those of `b`, in a buffer of their own
+// (`reference/arrays.md § Joining two views`). Either side may be a `[]E`, a `[]const E`, an `[N]E`
+// or a `b"…"`, and the two must agree on `E` exactly, as the two sides of a string's `+` must both be
+// strings.
+//
+// **What the join makes is what the slice literal of its elements would be.** Where both sides are
+// constant data -- literals, byte strings, a module `val` over one, a join of those -- the elements
+// are known while compiling and the join IS that literal: read-only data laid down once where no
+// writable view is asked for, a fresh buffer where a `[]E` is, the array where an `[N]E` is. Where
+// either side is known only while running, the join copies at run time into a fresh buffer that is
+// the caller's to write, a `[]E`, as `Sequence.filter` answers one.
+
+// The element type a side of a join holds: a view's or an array's.
+joined_element(t: Type) -> Option[Type] = underlying(t) match
+    Slice(e, _) -> Some(*e)
+    Array(_, e, _) -> Some(*e)
+    _ -> None
+
+// Whether a type is the library's growable buffer, held by value or by reference.
+private is_growable(t: Type) -> bool = unqualified(t) match
+    Ref(inner, _, _) -> is_growable(*inner)
+    _ -> underlying(t) match
+        Struct(d) -> d.base == module_qualify("sysl.buf", "Buf")
+        _ -> false
+
+// `+` over two operands at least one of which is a view, an array or a buffer: the join, or its
+// refusal. `None` where neither side is one, which leaves the pair to arithmetic, and where only one
+// side is and the other is not a string or a buffer, which leaves it to arithmetic's own refusal.
+view_join(cx: &Analyzer, span: Span, op: string, tl: TExpr, tr: TExpr,
+          expected: Option[Type]) -> Option[TExpr]
+    if op != "+" then return None
+
+    val a = texpr_type(tl)
+    val b = texpr_type(tr)
+    val ea = joined_element(a)
+    val eb = joined_element(b)
+
+    if is_growable(a) || is_growable(b)
+        if ea.is_none() && eb.is_none() && !(is_growable(a) && is_growable(b)) then return None
+
+        val held = if is_growable(a) then a else b
+
+        return Some(cx.err(span, s"operator '+' is not defined for ${type_show(held)} — '.view()' is its " +
+                           "elements as a slice, which '+' joins"))
+    end if
+
+    if ea.is_none() && eb.is_none() then return None
+
+    // A string's `+` takes a string on both sides (`reference/strings.md § Concatenation`), and a
+    // view's takes a view: bytes and text meet only where one is spelled as the other.
+    if underlying(a) == Str || underlying(b) == Str
+        val bytes = if underlying(a) == Str then b else a
+
+        return Some(cx.err(span, s"'+' joins a string only to a string, and ${type_show(bytes)} is not " +
+                           "one — '.bytes' is a string's bytes as a slice, which '+' joins to another"))
+    end if
+
+    if ea.is_none() || eb.is_none() then return None
+
+    if !type_eq(ea.unwrap(), eb.unwrap())
+        return Some(cx.err(span, s"'+' joins two slices of one element type, got ${type_show(a)} and " +
+                           s"${type_show(b)}"))
+
+    val elem = ea.unwrap()
+    val ka = constant_elements(cx, tl)
+    val kb = constant_elements(cx, tr)
+
+    if ka.is_some() && kb.is_some()
+        var all: Buf[TExpr] = buf()
+
+        for x in ka.unwrap()
+            all.push(x)
+
+        for x in kb.unwrap()
+            all.push(x)
+
+        return Some(joined_literal(span, all, elem, expected))
+    end if
+
+    val view = Slice(elem, true)
+
+    Some(TExpr(span, TBinary("+", coerce(cx, read_only_side(tl), view), coerce(cx, read_only_side(tr), view),
+                             Slice(elem, false))))
+end view_join
+
+// **`s += t` over a view slot is `s = s + t`**: the type an update's join leaves in the slot, which is
+// the slot's own, or the refusal of a pair `+` does not join. `None` where the update is not a join.
+// A string slot given a view is refused here too, pointing at `.bytes`, as the operator is.
+update_join_type(cx: &Analyzer, span: Span, op: string, place: Type, value: Type) -> Option[Type]
+    if op != "+" then return None
+
+    val ev = joined_element(value)
+
+    if ev.is_none() then return None
+
+    if underlying(place) == Str
+        cx.fault(span, s"'+' joins a string only to a string, and ${type_show(value)} is not one — " +
+                 "'.bytes' is a string's bytes as a slice, which '+' joins to another")
+
+        return Some(Unknown)
+    end if
+
+    val ep = underlying(place) match
+        Slice(e, _) -> *e
+        _ -> return None
+
+    if !type_eq(ep, ev.unwrap())
+        cx.fault(span, s"'+' joins two slices of one element type, got ${type_show(place)} and " +
+                 s"${type_show(value)}")
+
+        return Some(Unknown)
+    end if
+
+    Some(place)
+end update_join_type
+
+// The value an update joins onto its slot, as the read-only view the join reads: an array or a
+// writable view becomes one; anything else is left as it is.
+update_join_operand(cx: &Analyzer, op: string, place: Type, value: TExpr) -> TExpr
+    if op != "+" && op != "+=" then return value
+
+    val ep = underlying(place) match
+        Slice(e, _) -> *e
+        _ -> return value
+
+    val ev = joined_element(texpr_type(value))
+
+    if ev.is_none() || !type_eq(ep, ev.unwrap()) then return value
+
+    coerce(cx, read_only_side(value), Slice(ep, true))
+end update_join_operand
+
+// The literal a join of constants is, at what the position asks for: an array where an array of its
+// length is wanted, a fresh buffer where a writable view is, and read-only data anywhere else.
+private joined_literal(span: Span, elems: Buf[TExpr], elem: Type, expected: Option[Type]) -> TExpr
+    if expected.is_some()
+        repr(expected.unwrap()) match
+            Array(n, e, term) ->
+                if term.is_empty() && n == int(elems.len()) && type_eq(*e, elem) then
+                    return TExpr(span, TArrayLit(elems, Array(n, elem, buf())))
+            Slice(_, read_only) -> if !read_only then return TExpr(span, TBufLit(elems, Slice(elem, false)))
+            _ -> ()
+    end if
+
+    TExpr(span, TBufLit(elems, Slice(elem, true)))
+end joined_literal
+
+// A side the join only reads: a literal written where a writable view was asked for is the same
+// elements as read-only data, which costs no buffer of its own.
+private read_only_side(t: TExpr) -> TExpr = *t.kind match
+    TBufLit(elems, Slice(e, false)) ->
+        if !elems.is_empty() && all_laid_down(elems) then TExpr(t.span, TBufLit(elems, Slice(*e, true))) else t
+    _ -> t
+
+// The elements of a side that is constant data, as the literals they are; `None` where any of them is
+// known only while running. A literal and a byte string are read as written, a whole view of one as
+// the one, and a module `val` as the data it is laid down as.
+private constant_elements(cx: &Analyzer, t: TExpr) -> Option[Buf[TExpr]] = *t.kind match
+    TBufLit(elems, _) -> if all_laid_down(elems) then Some(elems) else None
+    TArrayLit(elems, _) -> if all_laid_down(elems) then Some(elems) else None
+    TConstView(inner) -> constant_elements(cx, inner)
+    TSlice(base, None, None, _, _) -> constant_elements(cx, base)
+    TGlobal(_, _, writable) ->
+        if writable then return None
+
+        constant_literal(cx, t) match
+            Some(lit) -> *lit.kind match
+                TBufLit(_, _) -> constant_elements(cx, lit)
+                TArrayLit(_, _) -> constant_elements(cx, lit)
+                _ -> None
+            None -> None
+    _ -> None
