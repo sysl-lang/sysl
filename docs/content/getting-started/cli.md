@@ -1551,7 +1551,11 @@ Error: --debug and --release cannot be given together — a build is debug or re
 usage: sysl --version | --help | …
 ```
 
-Either one given twice says the same thing twice and is not refused. **The mode is not
+Either one given twice says the same thing twice and is not refused. **No other flag sets the
+mode**: `--overflow` belongs to [`sysl prove`](/reference/verification/) alone, where it chooses
+whether overflow is a proof obligation (`check` or `ignore`), and every command that builds refuses
+it as an unknown option beside either mode, in either order. On `sysl prove` it stands beside
+`--debug` or `--release` and changes nothing about the mode. **The mode is not
 the optimization level**: `sysl run -O2` is an optimized debug build and `sysl build -O0 --release`
 an unoptimized release one. Nothing else differs between them — bounds checks, contracts, invariants
 and a ranged type's checks are in every build ([traps](/reference/errors/#what-traps)) — and the
