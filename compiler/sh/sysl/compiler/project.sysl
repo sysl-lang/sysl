@@ -166,7 +166,16 @@ collect(root: string, os: Option[Os]) -> Result[Buf[Found], Selection]
     // it was declared, into a diagnostic -- and a relative one names a place only the directory the
     // command happened to be run from can find. Naming a single file is the other case and keeps
     // what the reader wrote, because there the path IS what they typed.
-    walk_tree(root, excluded_dirs(root), absolute_path(root), buf(), os, None, &out)?
+    //
+    // **A binary's file is no file of the tree**: the `bin/` directory is left out with the
+    // excluded ones, and a file the manifest's `binaries` names elsewhere is passed over by name, so
+    // each is compiled only as the beginning of its own executable (`binaries.sysl`).
+    bin_module_refusal(root) match
+        Some(why) -> return Err(Selection(why))
+        None -> ()
+
+    walk_tree(root, excluded_dirs(root), named_binary_files(root), absolute_path(root), buf(), os, None,
+              &out)?
 
     Ok(out)
 end collect
@@ -240,12 +249,12 @@ end missing_manifest
 // One directory of the project: its own sysl files, then the sub-directories under it. A directory
 // holding no source is not a module and contributes nothing; it is still walked, since modules
 // further down are reached through it.
-private walk_tree(root: string, excluded: Buf[string], path: string, dir: Buf[string], os: Option[Os],
-                  within: Option[string], out: *Buf[Found]) -> Result[unit, Selection]
+private walk_tree(root: string, excluded: Buf[string], skipped: Buf[string], path: string, dir: Buf[string],
+                  os: Option[Os], within: Option[string], out: *Buf[Found]) -> Result[unit, Selection]
     val here = contents(root, path, os, within)?
 
     for file in here.files
-        if is_sysl_file(file)
+        if is_sysl_file(file) && (skipped.is_empty() || !holds_string(skipped, absolute_path(file)))
             editor_text(file) match
                 Some(text) -> out.push(Found(source(file, text.bytes), dir))
                 None ->
@@ -266,7 +275,7 @@ private walk_tree(root: string, excluded: Buf[string], path: string, dir: Buf[st
                 below.push(dir[k])
 
             below.push(basename(sub.0))
-            walk_tree(root, excluded, sub.0, below, os, sub.1, out)?
+            walk_tree(root, excluded, skipped, sub.0, below, os, sub.1, out)?
         end if
 
     Ok(())
@@ -414,13 +423,19 @@ private excluded_by_manifest(dir: Buf[string], sub: string, excluded: Buf[string
 end excluded_by_manifest
 
 // The directories below a project root that no walk of it enters, other than the fixed ones
-// (`skipped_at_root`): what its manifest's `exclude` lists, as paths from the root. Where the manifest
+// (`skipped_at_root`): what its manifest's `exclude` lists, as paths from the root, and the package's
+// `bin/`, whose files are its programs and none of its modules (`binaries.sysl`). Where the manifest
 // cannot be read the list is empty, since whatever needed the manifest has already refused.
 excluded_dirs(root: string) -> Buf[string]
     if !is_directory(root) then return buf()
 
     manifest_read_at(root) match
-        Ok(m) -> m.exclude
+        Ok(m) ->
+            var out = m.exclude.copy()
+
+            if !holds_string(out, BinDir) then out.push(BinDir)
+
+            out
         Err(_) -> buf()
 end excluded_dirs
 
@@ -429,7 +444,13 @@ end excluded_dirs
 exclude_warnings(root: string) -> Buf[string]
     var out: Buf[string] = buf()
 
-    for item in excluded_dirs(root)
+    if !is_directory(root) then return out
+
+    val written = manifest_read_at(root) match
+        Ok(m) -> m.exclude
+        Err(_) -> buf()
+
+    for item in written
         if !is_directory(join_path(absolute_path(root), item))
             out.push(s"'exclude' names '$item', which is not a directory under '${absolute_path(root)}', so it leaves nothing out")
 

@@ -1,0 +1,250 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// **A second declaration of a name says where the first one is**: every "already declared" refusal,
+// and the ones that say the same thing in other words ("already has a member named", "has both a
+// field and a member", "already implements", an import a declaration contends with), carries a
+// note naming the earlier declaration's file, line and column -- in whichever file of the module
+// it sits, whichever of the two files was read first, and in a `@tests` file as in any other.
+//
+// The cells: what is declared twice (a function, a `val`, a constant, a `val` against a function, a
+// type, a trait, an `extern` against an `extern`, a function and an `extern` either way round, an
+// overload a call could not tell apart, `main`, a member twice, a member against a field, a trait's
+// member against a type's own, an implementation twice, an import against a declaration, a nested
+// function), crossed with where the first one is (the same file, a sibling file read before, a
+// sibling file read after, a `@tests` file). Skipped: a setter written twice and a member every
+// instantiation has against one instance's (the same `member_fault_again` as a member twice, which
+// is pinned); file-private declarations in two files (no clash at all, unchanged).
+
+// Files of a program, analyzed together in the order given, and everything said about them, rendered.
+private rdn_report(files: []const (string, string)) -> string
+    var units: Buf[Program] = buf()
+
+    for f in files
+        val p = parse(source_of(f.0, f.1))
+
+        if !p.ok() then return s"${f.0} did not parse"
+
+        units.push(p.program)
+
+    analysis_report(analyze_bodies(units, host_target()).reported)
+end rdn_report
+
+// That the report holds the refusal `message` at `at`, and that the note under it -- before the next
+// complaint, if there is one -- names `prior`.
+private rdn_says(said: string, message: string, at: string, prior: string)
+    val head = s"error: $message\n --> $at\n"
+    val i = said.index_of(head)
+
+    assert(i.is_some(), s"expected '$head' in: $said")
+
+    val rest = said[i.unwrap() + head.bytes.len..<said.bytes.len]
+    val next = rest.index_of("\nerror: ")
+    val own = if next.is_some() then rest[0..<next.unwrap()] else rest
+
+    val note = s"\n  = note: previously declared at $prior"
+
+    assert(own.contains(note + "\n") || own.ends_with(note), s"expected the note at $prior in: $said")
+end rdn_says
+
+// The end every refusal of two declarations a call could not tell apart shares.
+private rdn_by_arguments() -> string = ", and which declaration a call means is decided by its arguments " +
+    "and never by what it returns. Two declarations of one name have to differ in a way a call site can show"
+
+// -- the whole rendering --------------------------------------------------------------------------
+
+@test("the note is a line of its own under the quoted declaration, naming the first one's file")
+rdn_the_whole_rendering()
+    val said = rdn_report([("host.sysl", "module m\n\nexit_s() -> int = 1\n"),
+                           ("rt.sysl", "module m\n\nexit_s() -> int = 2\n")])
+
+    assert(said == "error: function 'exit_s' is already declared\n --> rt.sysl:3:1\n  |\n" +
+                   "3 | exit_s() -> int = 2\n  | ^^^^^^^^^^^^^^^^^^^\n  |\n  = note: previously declared at " +
+                   "host.sysl:3:1", said)
+
+@test("a name nothing declared before is told no note")
+rdn_no_note_without_a_first()
+    val said = rdn_report([("a.sysl", "module m\n\nstruct int\n    x: bool\n")])
+
+    assert(said.contains("error: type 'int' is already declared\n"), said)
+    assert(!said.contains("= note:"), said)
+
+// -- functions ------------------------------------------------------------------------------------
+
+@test("a function declared twice in one file")
+rdn_function_same_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nf() -> int = 1\nf() -> int = 2\n")]),
+             "function 'f' is already declared", "a.sysl:4:1", "a.sysl:3:1")
+
+@test("a function declared again in a file read after the first")
+rdn_function_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nf() -> int = 1\n"), ("b.sysl", "module m\n\nf() -> int = 2\n")]),
+             "function 'f' is already declared", "b.sysl:3:1", "a.sysl:3:1")
+
+@test("and in a file read before it, the note names the file that was read first")
+rdn_function_read_in_the_other_order()
+    rdn_says(rdn_report([("b.sysl", "module m\n\n\n\nf() -> int = 1\n"), ("a.sysl", "module m\n\nf() -> int = 2\n")]),
+             "function 'f' is already declared", "a.sysl:3:1", "b.sysl:5:1")
+
+@test("an overload no call could tell from the first")
+rdn_indistinguishable_overload()
+    val said = rdn_report([("a.sysl", "module m\n\nf(x: int) -> int = x\n"),
+                           ("b.sysl", "module m\n\nf(x: int, y: int = 0) -> int = x + y\n")])
+
+    rdn_says(said, "'m.f' is already declared with parameters this one could not be told from — " +
+             "a call passing 1 argument would fit both" + rdn_by_arguments(), "b.sysl:3:1", "a.sysl:3:1")
+
+@test("a second 'main'")
+rdn_second_main()
+    rdn_says(rdn_report([("a.sysl", "main()\n    ()\n\nmain(n: int)\n    ()\n")]),
+             "'main' is where a program starts, so there is one — a second declaration of it would " +
+             "overload the name, and a program has one beginning rather than a set of them",
+             "a.sysl:4:1", "a.sysl:1:1")
+
+// -- values ---------------------------------------------------------------------------------------
+
+@test("a 'val' declared twice in one file")
+rdn_val_same_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nval v: int = 1\nval v: int = 2\n")]),
+             "'v' is already declared", "a.sysl:4:1", "a.sysl:3:1")
+
+@test("a 'val' declared again in another file")
+rdn_val_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nval v: int = 1\n"), ("b.sysl", "module m\n\nval v: int = 2\n")]),
+             "'v' is already declared", "b.sysl:3:1", "a.sysl:3:1")
+
+@test("a constant declared twice in one file")
+rdn_const_same_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nconst C: int = 1\nconst C: int = 2\n")]),
+             "constant 'C' is already declared", "a.sysl:4:1", "a.sysl:3:1")
+
+@test("a constant declared again in another file")
+rdn_const_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nconst C: int = 1\n"), ("b.sysl", "module m\n\nconst C: int = 2\n")]),
+             "constant 'C' is already declared", "b.sysl:3:1", "a.sysl:3:1")
+
+@test("a constant over a 'val' of another file")
+rdn_const_over_val()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nval n: int = 1\n"), ("b.sysl", "module m\n\nconst n: int = 2\n")]),
+             "'n' is already used by a 'val'", "b.sysl:3:1", "a.sysl:3:1")
+
+@test("a function over a 'val' of another file")
+rdn_function_over_val()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nval n: int = 1\n"), ("b.sysl", "module m\n\nn() -> int = 2\n")]),
+             "'n' is already declared as a 'val'", "b.sysl:3:1", "a.sysl:3:1")
+
+// -- types ----------------------------------------------------------------------------------------
+
+@test("a type declared twice in one file")
+rdn_type_same_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nstruct P\n    x: int\n\nstruct P\n    y: int\n")]),
+             "type 'P' is already declared", "a.sysl:6:1", "a.sysl:3:1")
+
+@test("a type declared again in another file")
+rdn_type_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nstruct P\n    x: int\n"),
+                         ("b.sysl", "module m\n\nenum P\n    A\n")]),
+             "type 'P' is already declared", "b.sysl:3:1", "a.sysl:3:1")
+
+@test("a trait's name taken in another file")
+rdn_trait_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nstruct T\n    x: int\n"),
+                         ("b.sysl", "module m\n\ntrait T\n    t(self) -> int\n")]),
+             "the name 'T' is already declared", "b.sysl:3:1", "a.sysl:3:1")
+
+// -- externs --------------------------------------------------------------------------------------
+
+@test("an 'extern' for one symbol twice in one file")
+rdn_extern_twice()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nextern e() -> int\nextern e() -> int\n")]),
+             "'e' is already declared as an 'extern' for the symbol 'e' — two declarations of one name " +
+             "are two functions, and one C function cannot be two. Overloads of an 'extern' are told " +
+             "apart by the symbol each names, so give this one a symbol of its own or take its address " +
+             "and 'ptr_cast' it where the other signature is wanted", "a.sysl:4:1", "a.sysl:3:1")
+
+@test("a function over an 'extern' of another file")
+rdn_function_over_extern()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nextern x() -> int\n"), ("b.sysl", "module m\n\nx() -> int = 2\n")]),
+             "'x' is already declared as an 'extern', which this would overload — what tells overloads " +
+             "of an 'extern' apart is the symbol each names, and a sysl function declares no symbol",
+             "b.sysl:3:1", "a.sysl:3:1")
+
+@test("an 'extern' over a function of another file")
+rdn_extern_over_function()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nx() -> int = 2\n"), ("b.sysl", "module m\n\nextern x() -> int\n")]),
+             "'x' is already declared as a function, so this 'extern' would overload it — what tells " +
+             "overloads of an 'extern' apart is the symbol each names, and a sysl function declares no " +
+             "symbol", "b.sysl:3:1", "a.sysl:3:1")
+
+// -- members --------------------------------------------------------------------------------------
+
+@test("a member written again in an 'impl' of another file")
+rdn_member_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nstruct P\n    x: int\n\n    show(self) -> int = 1\n"),
+                         ("b.sysl", "module m\n\nimpl P\n    show(self) -> int = 2\n")]),
+             "type 'm.P' already has a member named 'show' with parameters this one could not be told " +
+             "from — a call passing 0 arguments would fit both" + rdn_by_arguments(), "b.sysl:4:5", "a.sysl:6:5")
+
+@test("a member written twice in one type's body")
+rdn_member_same_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nstruct P\n    x: int\n\n    show(self) -> int = 1\n" +
+                                    "    show(self) -> int = 2\n")]),
+             "type 'm.P' already has a member named 'show' with parameters this one could not be told " +
+             "from — a call passing 0 arguments would fit both" + rdn_by_arguments(), "a.sysl:7:5", "a.sysl:6:5")
+
+@test("a member named as a field of the type's own declaration in another file")
+rdn_member_over_field()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nstruct T\n    n: int\n"),
+                         ("b.sysl", "module m\n\nimpl T\n    n(self) -> int = 1\n")]),
+             "type 'm.T' has both a field and a member named 'n'", "b.sysl:4:5", "a.sysl:4:5")
+
+@test("a trait's member against the type's own, in another file")
+rdn_trait_member_cross_file()
+    rdn_says(rdn_report([("a.sysl", "module m\n\ntrait Show\n    show(self) -> int\n\nstruct R\n    n: int\n\n" +
+                                    "    show(self) -> int = 1\n"),
+                         ("b.sysl", "module m\n\nimpl Show for R\n    show(self) -> int = 2\n")]),
+             "type 'm.R' already has a member named 'show'", "b.sysl:4:5", "a.sysl:9:5")
+
+@test("an implementation written again in another file")
+rdn_impl_cross_file()
+    val said = rdn_report([("a.sysl", "module m\n\ntrait Show\n    show(self) -> int\n\nstruct R\n    n: int\n\n" +
+                                      "impl Show for R\n    show(self) -> int = 1\n"),
+                           ("b.sysl", "module m\n\nimpl Show for R\n    show(self) -> int = 2\n")])
+
+    rdn_says(said, "'m.R' already implements 'm.Show'", "b.sysl:3:1", "a.sysl:9:1")
+
+// -- imports --------------------------------------------------------------------------------------
+
+@test("an import of a name the module declares in another file")
+rdn_import_against_declaration()
+    rdn_says(rdn_report([("ma.sysl", "module m\n\nf() -> int = 1\n"),
+                         ("qa.sysl", "module q\n\n\nf() -> int = 2\n"),
+                         ("qb.sysl", "module q\n\nimport m.f\n\ng() -> int = 3\n")]),
+             "'f' is declared by this module as 'q.f', so importing 'm.f' under that name would mean two " +
+             "things — import it as another name with 'as', or write its path", "qb.sysl:3:1", "qa.sysl:4:1")
+
+// -- a block --------------------------------------------------------------------------------------
+
+@test("a nested function declared twice in one block is refused at the second, noting the first")
+rdn_nested_function()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nouter() -> int\n    go() -> int = 1\n    go() -> int = 2\n\n" +
+                                    "    go()\n")]),
+             "'go' is already declared in this block", "a.sysl:5:5", "a.sysl:4:5")
+
+// -- a '@tests' file ------------------------------------------------------------------------------
+
+@test("a declaration in a '@tests' file read first is the one the note names")
+rdn_tests_file_first()
+    rdn_says(rdn_report([("t.sysl", "module m\n@tests\n\nhelper() -> int = 1\n"),
+                         ("a.sysl", "module m\n\nhelper() -> int = 2\n")]),
+             "function 'helper' is already declared", "a.sysl:3:1", "t.sysl:4:1")
+
+@test("and one in a '@tests' file read second is refused there, noting the ordinary file")
+rdn_tests_file_second()
+    rdn_says(rdn_report([("a.sysl", "module m\n\nval helper: int = 2\n"),
+                         ("t.sysl", "module m\n@tests\n\nval helper: int = 1\n")]),
+             "'helper' is already declared", "t.sysl:4:1", "a.sysl:3:1")

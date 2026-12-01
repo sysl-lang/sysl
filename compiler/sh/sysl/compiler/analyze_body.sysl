@@ -277,7 +277,18 @@ analyze_produced(written: Buf[Program], t: Target, producing: Buf[string],
                 check_condition_subjects(a, home, qualified_name(m.name), m.tparams, m.bounds,
                                          self_ty.unwrap())
 
-            if kept_out_by_condition(a, home, m, terms) then continue
+            // **Kept out of a type that is not generic, it is read here once with the condition taken
+            // as given** -- there is no other reading of it, and a mistake in the body is told where
+            // the body is. A generic type's member was read that way at its definition, and a
+            // default's copy at the trait.
+            if kept_out_by_condition(a, home, m, terms)
+                if self_ty.is_some() && only_self(terms) && !a.tables.members.default_origin.has(m.name) &&
+                   condition_subjects_known(a, m.tparams, m.bounds, self_ty.unwrap()) &&
+                   !from_library(a, home) && !skips_bodies_of(a, home.src.name) then
+                    check_abstract_body(a, home, m, false, true)
+
+                continue
+            end if
         end if
 
         // A `Debug` the compiler supplied is held on the same terms: it cannot be wrong, and every
@@ -958,6 +969,15 @@ private condition_names_hold(a: &Analysis, scope: Scope, td: TraitDecl, m: Metho
                                                   m.bounds, self_ty.unwrap())
 end condition_names_hold
 
+// Whether the terms a member was lowered under settle nothing but its own type, which is what tells
+// a member of a type that is not generic from one instantiation of a generic type's.
+private only_self(terms: Buf[Binding]) -> bool
+    for item in terms
+        if item.name != "Self" then return false
+
+    true
+end only_self
+
 // Whether a member lowered for one type is kept out of it by its own condition: the type, or the
 // associated type the condition names, does not implement what the member asked, so no call reaches
 // the body and it is not read there. A subject that is no type at all was refused at the
@@ -1050,7 +1070,12 @@ end trait_default_decl
 // **A trait's default is read with `keep` off**: the two records below are about a *declaration* the
 // program holds, and a default is one body the implementing types carry copies of -- so filing the
 // trait's reading beside them would put a function in the tables under a name nothing lowers.
-private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool = true)
+//
+// **`every` keeps each complaint the reading made**, not only the kept ones: it is the reading of a
+// concrete type's member that nothing else will ever read (one its own condition keeps out of the
+// type), so there is no instantiation to raise them again.
+private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool = true,
+                            every: bool = false)
     if d.body.is_empty() then return
 
     val reaching = enter_reaching(a, d)
@@ -1079,17 +1104,21 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
     // On a generic type `Self` is the type applied to its own parameters, which is what the members
     // of one are read under.
     val written = a.tables.members.generic_self.get(d.name)
+    val before_self = joined_bindings(subst, buf())
 
     if written.is_some() then subst.push(Binding("Self", resolve_type(a, scope, written.unwrap(),
                                                                       subst)))
 
-    subst = with_derive_param(a, d.name, subst)
+    // **A member's own condition is what its body may assume**, as a trait's default assumes its
+    // own (`trait_default_decl`): `where Self::Item: Ord` on a member of `Wrap[T]` is true of some
+    // `T` and not of others, no call reaches the body without meeting it, and so the body is read
+    // here once with the condition taken as given -- which is what makes a mistake in one a mistake
+    // at its declaration, whether or not anything calls it.
+    val assumed_before = a.assumed.len()
+    var assuming = false
 
-    // **A member whose own condition its type's parameters do not promise is not read here.** The
-    // body may assume the condition, and with the parameters standing for themselves nothing says
-    // it holds -- `where Self::Item: Ord` on a member of `Wrap[T]` is true of some `T` and not of
-    // others. Each call is held to the condition, and the instantiation it asks for reads the body
-    // at a type that met it.
+    defer a.assumed.truncate(assumed_before)
+
     if has_member_condition(d.tparams, d.bounds)
         val self_ty = bound_type(subst, "Self")
 
@@ -1097,14 +1126,37 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
             check_condition_subjects(a, scope, qualified_name(d.name), d.tparams, d.bounds,
                                      self_ty.unwrap(), true)
 
-        if kept_out_by_condition(a, scope, d, subst)
+        // A subject that is no type at all was refused just above, and reading a body under it
+        // would say the same thing again from inside.
+        if self_ty.is_some() && !condition_subjects_known(a, d.tparams, d.bounds, self_ty.unwrap())
             a.settled = settled_before
             a.release(trial)
             a.restore_complaints(mark)
             rewind_instantiations(a, queued, tables, structs, enums, constrained)
             return
         end if
+
+        if self_ty.is_some()
+            val given = terms_assuming(before_self,
+                                       conditions_to_assume(a, scope, d.tparams, d.bounds, subst,
+                                                            self_ty.unwrap()))
+
+            if given.rebound
+                subst = given.terms
+                a.settled = joined_bindings(subst, buf())
+
+                if written.is_some() then
+                    subst.push(Binding("Self", resolve_type(a, scope, written.unwrap(), subst)))
+            end if
+
+            for item in given.rest
+                a.assumed.push(item)
+
+            assuming = !given.rest.is_empty()
+        end if
     end if
+
+    subst = with_derive_param(a, d.name, subst)
 
     val cx = analyzer_for(a, scope)
 
@@ -1146,6 +1198,11 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
 
     val contract = analyze_contract(cx, decl_anchor(d), d.body, split, ret)
     val rest = statements_from(d.body, split)
+
+    // Told here too, and kept, so a default no type inherits and a generic nothing calls are held to
+    // it as well.
+    if ret == Unit && owes_unit_value(a, d) then refuse_discarded_value(cx, d, body_value_type(a, scope, d))
+
     val body = body_block(cx, rest, ret)
 
     // A generic body's lost writes are told here, once, as its dropped `Result`s are
@@ -1171,7 +1228,8 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
 
     a.settled = settled_before
     a.release(trial)
-    a.restore_complaints(mark)
+
+    if !every then a.restore_complaints(mark)
 
     // **A refusal waiting on a call's answer is a complaint not yet said**, so it goes with the
     // complaints above: told once every body is typed, it would say of a parameter's type what only
@@ -1199,7 +1257,10 @@ private check_abstract_body(a: &Analysis, scope: Scope, d: FuncDecl, keep: bool 
     // instantiations the rewind took back out are names these trees mention and nobody emits.
     //
     // Recorded after the rewind so that neither the entry nor the file it names can be taken back.
-    if !keep then return
+    //
+    // A body read under an assumption about a type that is no parameter is not filed either: its
+    // tree calls through a bound on a type that has no such implementation.
+    if !keep || assuming then return
 
     // A generic `const` function's signature is answered for once, here, as its body is: a type
     // parameter stands for whatever an instantiation picks, and what it is made of is checked there.
@@ -1595,9 +1656,82 @@ end body_block
 
 // A declaration's body, read against its result -- or, where the result was to be read off the body
 // and could not be, read as that reading read it, so what stopped it is what the reader is told.
-typed_body(cx: &Analyzer, d: FuncDecl, rest: Buf[Stmt], ret: Type) -> TBlock =
-    if ret == Unknown && is_inferred_result(d.ret_type) then own_result_block(cx, rest)
-    else body_block(cx, rest, ret)
+//
+// `in_frame` is a nested function's body, whose value is read in its frame before it comes here
+// (`nested.sysl`).
+typed_body(cx: &Analyzer, d: FuncDecl, rest: Buf[Stmt], ret: Type, in_frame: bool = false) -> TBlock
+    if ret == Unknown && is_inferred_result(d.ret_type) then return own_result_block(cx, rest)
+
+    if !in_frame && ret == Unit && owes_unit_value(cx.an, d) then
+        refuse_discarded_value(cx, d, body_value_type(cx.an, cx.scope, d))
+
+    body_block(cx, rest, ret)
+end typed_body
+
+// Whether a body written `= value` hands back `unit` by what the signature says rather than by what
+// the body comes to: a written `-> unit`, a trait's member (which states its result, so writes
+// none for `unit`), or an `impl` member taking the `unit` of the trait member it supplies. A result
+// read off the body is `unit` only where the body is, and a `@test` function and a hook return nothing
+// whatever their body comes to.
+owes_unit_value(a: &Analysis, d: FuncDecl) -> bool
+    if !d.marks.equals_body || d.test.is_some() || d.hook.is_some() then return false
+
+    if d.ret_type.is_none() then return true
+    if is_inferred_result(d.ret_type) then return result_held(a, d.ret_type)
+
+    written_unit(d.ret_type.unwrap())
+end owes_unit_value
+
+// Whether a written result says `unit` itself -- `-> unit` or `-> ()` -- rather than being a type
+// parameter some instantiation fixes at `unit`: `unwrap_or(self, default: T) -> T = …` at
+// `Result[unit, E]` hands back the value its body yields.
+private written_unit(t: TypeRef) -> bool = *t.kind match
+    NamedType(name, args) -> name == "unit" && args.is_empty()
+    TupleType(parts, _) -> parts.is_empty()
+    _ -> false
+
+// **A body written `= value` whose function hands back `unit` must come to `unit`**: the value is
+// what `=` says the function is for, and with nothing to receive it, it would be dropped without a
+// word (`reference/declarations.md § The result type`). `got` is the body read for its value as a
+// result left to it would be, and taken back; the real reading follows, in statement position.
+// Anchored at the declaration, since the signature and the body disagreeing is the mistake. Read at a
+// generic's definition the complaint is kept, as no type argument could repair it.
+refuse_discarded_value(cx: &Analyzer, d: FuncDecl, got: Type)
+    if got == Unit || got == Never || mentions_unknown(got) then return
+
+    // A trait's default is told about by the trait's name, whichever type's copy is being read.
+    val name = cx.an.tables.members.default_origin.get(d.name).unwrap_or(d.name)
+    val short = name.last_index_of(".") match
+        Some(dot) -> name[dot + 1..<name.bytes.len]
+        None -> name
+    val shown = type_show(got)
+    val why = if d.ret_type.is_none() then
+        s"a trait's member hands back only the result it writes — write it, '$short(…) -> $shown', " +
+            "or write the body as a block"
+    elif is_inferred_result(d.ret_type) then supplied_unit_advice(cx.an, d.name, short, shown)
+    else s"its result is written as 'unit' — write the one it hands back, '$short(…) -> $shown', " +
+        "or write the body as a block"
+    val message = s"'$name' would discard the $shown its '=' body yields: $why"
+    val at = decl_anchor(d)
+
+    if cx.at_definition then cx.an.bound_fault(cx.scope, at, message)
+
+    cx.fault(at, message)
+end refuse_discarded_value
+
+// What an `impl` member supplying a trait's `unit` member is told to do with the value its `= value`
+// body yields. Writing the result on the trait's member is advice only for a trait the project
+// declares: the standard library's (`Drop`, whose member must hand back `unit` in any case) and a
+// dependency's are not the reader's to change, so the block body is all that is left to them.
+private supplied_unit_advice(a: &Analysis, site: string, short: string, shown: string) -> string
+    val key = a.results.supplied.get(site).unwrap_or("")
+    val head = s"it supplies a member of trait '${module_show(key)}' that hands back 'unit' — "
+
+    if !holds_string(a.tables.project_modules, trait_scope_of(a, key).module_name) then
+        return head + "write the body as a block"
+
+    head + s"write the result on the trait's member, '$short(…) -> $shown', or write the body as a block"
+end supplied_unit_advice
 
 // What a function hands back: the tuple a result list lays out as, and `unit` where none was
 // written.

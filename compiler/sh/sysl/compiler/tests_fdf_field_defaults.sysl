@@ -1,0 +1,794 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A field's default (`reference/declarations.md § Structs`). A struct's constructor is its name
+// applied to its fields, so a field's default is a parameter's: the same suffix rule, read in the
+// declaring module's terms with nothing local in scope, evaluated at each construction that leaves the
+// field out, held to the declaration's reach, and read at the type arguments the construction fixed.
+// A variant's payload fields are a parameter list the same way. Most of these are RUNS: a default
+// really evaluated per construction is a claim about what a program means.
+//
+// The axes: the declaration (plain, generic, `@export`, holding a bitfield, an anonymous member, a
+// union, a variant's payload, a generic variant's), how the construction is written (positional,
+// named, all left out, a module `val`, another module), what the default is (a literal, a call with
+// an effect, a private function, a type-parameter-mentioning value, the type itself), and what the
+// value meets after (an invariant, `with`, a destructor, a pattern, `derives`, `sysl doc`, a bare-metal
+// archive). Cells not written: a default in an anonymous UNION's field (refused with every union
+// field, `fdf_union_field_refused`); `@pinned` (a construction of one is unchanged by where its
+// values came from).
+
+private var fdf_library_cache: Buf[Program] = buf()
+private var fdf_library_read: bool = false
+
+private fdf_library() -> Buf[Program]
+    if fdf_library_read then return fdf_library_cache
+
+    fdf_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> fdf_library_cache = units
+
+    fdf_library_cache
+end fdf_library
+
+private fdf_ready() -> bool
+    if fdf_library().is_empty()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end fdf_ready
+
+private fdf_build_run(root: string, entry: string) -> string
+    val exe = s"$root/built"
+
+    build_native_program(entry, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> if out.status.ok() then out.text else s"${out.text}[trapped]"
+end fdf_build_run
+
+// What a program prints; a run that did not exit cleanly ends `[trapped]`.
+private fdf_ran(text: string) -> string
+    val root = make_temp_dir("sysl-fdf").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    fdf_build_run(root, s"$root/main.sysl")
+
+// What a program of two files prints: module `lib` in a directory of its own.
+private fdf_ran_of(module_text: string, main_text: string) -> string
+    val root = make_temp_dir("sysl-fdf").unwrap()
+
+    make_dir_all(s"$root/lib").unwrap()
+    write_text(s"$root/lib/lib.sysl", module_text).unwrap()
+    write_text(s"$root/main.sysl", main_text).unwrap()
+    fdf_build_run(root, root)
+
+private fdf_err(text: string) -> string
+    val root = make_temp_dir("sysl-fdf").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end fdf_err
+
+private fdf_err_of(module_text: string, main_text: string) -> string
+    val root = make_temp_dir("sysl-fdf").unwrap()
+
+    make_dir_all(s"$root/lib").unwrap()
+    write_text(s"$root/lib/lib.sysl", module_text).unwrap()
+    write_text(s"$root/main.sysl", main_text).unwrap()
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end fdf_err_of
+
+private fdf_refuses(text: string, part: string)
+    val said = fdf_err(text)
+
+    assert(said.index_of(part).is_some(), s"expected '$part', got: $said")
+
+// -- the construction ---------------------------------------------------------------------------------
+
+@test("a defaulted field may be left out by position or by name, and written either way")
+fdf_left_out_or_written()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            val a = Options(3)
+            val b = Options(3, debug = true)
+            val c = Options(speed = 4)
+            val d = Options(5, true)
+            val e = Options(debug = true, speed = 6)
+            print(s"${a.speed} ${a.debug} ${b.debug} ${c.speed} ${c.debug} ${d.debug} ${e.speed} ${e.debug}")
+        """), "3 false true 4 false true 6 true\n")
+
+@test("every field may have a default, and an empty construction takes them all")
+fdf_every_field_defaulted()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct P
+            x: int = 1
+            y: int = 2
+
+        main()
+            print(s"${P().x} ${P().y} ${P(y = 9).x} ${P(y = 9).y}")
+        """), "1 2 1 9\n")
+
+@test("a field's default is evaluated at each construction that leaves it out, and only there")
+fdf_evaluated_per_construction()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        var issued = 0
+
+        next_id() -> int
+            issued += 1
+            issued
+
+        struct Ticket
+            name: string
+            id: int = next_id()
+
+        main()
+            val a = Ticket("a")
+            val b = Ticket("b")
+            val c = Ticket("c", 100)
+            val d = Ticket("d")
+            print(s"${a.id} ${b.id} ${c.id} ${d.id} $issued")
+        """), "1 2 100 3 3\n")
+
+@test("a field's default of '__LINE__' names the construction's line, as a parameter's does")
+fdf_line_is_the_constructions()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct At
+            line: int = __LINE__
+
+        main()
+            val a = At()
+            print(a.line)
+        """), "5\n")
+
+// -- what a default may refer to --------------------------------------------------------------------
+
+@test("a default is read in the declaring module, so it names what that module sees")
+fdf_read_in_the_declaring_module()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran_of(raw"""
+        module lib
+
+        private base() -> int = 40
+
+        helper() -> int = base() + 2
+
+        struct Config
+            size: int = helper()
+            name: string = "lib"
+        """, raw"""
+        import lib.Config
+
+        main()
+            val c = Config()
+            print(s"${c.size} ${c.name} ${Config(1).size}")
+        """), "42 lib 1\n")
+
+@test("a public struct's default naming a module-private function is refused, the module reaching less far")
+fdf_module_private_default_leaks()
+    if !fdf_ready() then return
+
+    val said = fdf_err_of(raw"""
+        module lib
+
+        private[lib] helper() -> int = 2
+
+        struct Config
+            size: int = helper()
+        """, raw"""
+        import lib.Config
+
+        main()
+            print(Config().size)
+        """)
+
+    assert(said.contains("the default for 'size' names 'lib.helper', which does not reach as far as " +
+                         "lib.Config does"), said)
+
+@test("a public struct's default may not name something that reaches less far, as a public function's may not")
+fdf_public_default_may_not_leak()
+    if !fdf_ready() then return
+
+    val said = fdf_err_of(raw"""
+        module lib
+
+        private secret() -> int = 7
+
+        struct Config
+            size: int = secret()
+        """, raw"""
+        import lib.Config
+
+        main()
+            print(Config().size)
+        """)
+
+    assert(said.contains("the default for 'size' names 'lib.secret', which does not reach as far as " +
+                         "lib.Config does — a caller that leaves the argument out would be given " +
+                         "something they could not have written"), said)
+
+// The control: without it the test above would pass for a rule that refused every default.
+@test("a private struct's default naming a private function is no leak")
+fdf_private_default_is_no_leak()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        private secret() -> int = 7
+
+        private struct Config
+            size: int = secret()
+
+        main()
+            print(Config().size)
+        """), "7\n")
+
+@test("a default sees nothing local to the construction")
+fdf_default_sees_nothing_local()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct P
+            x: int = local
+
+        main()
+            val local = 3
+            print(P().x)
+        """, "'local'")
+
+@test("a default that builds its own type leaving the same field out is refused, not followed for ever")
+fdf_default_asks_for_itself()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct A
+            n: int = A().n + 1
+
+        main()
+            print(A().n)
+        """, "filling this default calls something that asks for it again")
+
+// -- the refusals ------------------------------------------------------------------------------------
+
+@test("a field with no default after one with a default is refused, as a parameter is")
+fdf_suffix_rule()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Point
+            x: int = 0
+            y: int
+
+        main()
+            print(Point(1, 2).x)
+        """, "'y' has no default and comes after 'x', which has one — a call writes its arguments " +
+        "in order, so nothing could leave out 'x' and still supply 'y'")
+
+@test("a construction that leaves out a field with no default names it, by position as by name")
+fdf_missing_field_named()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            print(Options().debug)
+        """, "struct 'Options' was given no value for 'speed', and that field declares no default")
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            print(Options(debug = true).debug)
+        """, "struct 'Options' was given no value for 'speed', and that field declares no default")
+
+// The control: where nothing is optional, a positional construction is told the count, as before.
+@test("a struct with no defaults is still told the count")
+fdf_no_defaults_counts()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool
+
+        main()
+            print(Options(3).debug)
+        """, "struct 'Options' has 2 fields, but 1 value was given")
+
+@test("a default of the wrong type is refused where it is written, whether or not a construction takes it")
+fdf_wrong_typed_default()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool = 3
+
+        main()
+            print(Options(1, true).speed)
+        """, "the default for 'debug' is int, and the field is bool")
+
+@test("a field given twice and a field the struct does not declare are refused as before")
+fdf_given_twice_and_unknown()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            print(Options(3, speed = 4).speed)
+        """, "'speed' is given twice")
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            print(Options(3, quiet = true).speed)
+        """, "struct 'Options' declares no parameter named 'quiet' — it takes 'speed' and 'debug'")
+
+@test("too many values is still told the count")
+fdf_too_many()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            print(Options(3, true, 4).speed)
+        """, "struct 'Options' has 2 fields, but 3 values were given")
+
+@test("a union's field declares no default")
+fdf_union_field_refused()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        union Bits
+            all: u64 = 0
+            half: u32
+
+        main()
+            print(Bits(half = 1).half)
+        """, "a union's field declares no default — a union is built from the one field a construction " +
+        "names, so there is no field left out for a default to stand in for")
+
+// -- generic structs ---------------------------------------------------------------------------------
+
+@test("a generic struct's default is read at the type arguments the construction fixed")
+fdf_generic()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Box[T]
+            value: T
+            count: int = 0
+            spare: Option[T] = None
+
+        main()
+            val a = Box(5)
+            val b = Box(2.5, 3)
+            val c: Box[i64] = Box(7, spare = Some(i64(1)))
+            print(s"${a.value} ${a.count} ${a.spare.is_none()}")
+            print(s"${b.value} ${b.count} ${b.spare.is_none()}")
+            print(s"${c.value} ${c.spare.unwrap()}")
+        """), "5 0 true\n2.5 3 true\n7 1\n")
+
+// A default is held to its declaration's bounds, as a parameter's is: `T.zero()` needs `T: Zero`.
+@test("a generic struct's default is held to what the bounds promise")
+fdf_generic_default_bounds()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct Box[T]
+            value: T
+            zero: T = T.zero()
+
+        main()
+            print(Box(5).value)
+        """, "'zero' needs 'T: Zero'")
+
+@test("a generic default this construction's type cannot take is refused at the default")
+fdf_generic_default_unreadable()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        struct G[T]
+            value: T
+            other: T = 1
+
+        main()
+            print(G("a").value)
+        """, "'other' of struct 'G[string]' was left to its default, and the default cannot be read at " +
+        "string, the type the field has at this construction")
+
+@test("a type parameter only a defaulted field mentions is not inferred from the default")
+fdf_generic_not_inferred_from_default()
+    if !fdf_ready() then return
+
+    val said = fdf_err(raw"""
+        struct H[T]
+            n: int
+            spare: Option[T] = None
+
+        main()
+            print(H(1).n)
+        """)
+
+    assert(said.contains("'T'"), said)
+
+// -- what a defaulted value meets ---------------------------------------------------------------------
+
+@test("an invariant is checked against a defaulted value")
+fdf_invariant()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Range
+            lo: int
+            hi: int = 10
+            invariant lo <= hi
+
+        main()
+            print(Range(3).hi)
+            print(Range(20).hi)
+        """).ends_with("[trapped]"), true)
+    assert_eq(fdf_ran(raw"""
+        struct Range
+            lo: int
+            hi: int = 10
+            invariant lo <= hi
+
+        main()
+            print(Range(3).hi)
+            print(Range(20, 30).hi)
+        """), "10\n30\n")
+
+@test("'with' copies a value built with defaults")
+fdf_with()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+            name: string = "o"
+
+        main()
+            val a = Options(3)
+            val b = a with { debug = true }
+            print(s"${b.speed} ${b.debug} ${b.name} ${a.debug}")
+        """), "3 true o false\n")
+
+@test("a default holding a type with a destructor builds one per construction, and each is dropped once")
+fdf_drop()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        var made = 0
+        var dropped = 0
+
+        struct Res
+            n: int
+
+        impl Drop for Res
+            drop(*self)
+                dropped += 1
+
+        fresh() -> &Res
+            made += 1
+            Res(made)
+
+        struct Holder
+            tag: int
+            res: &Res = fresh()
+
+        run()
+            val a = Holder(1)
+            val b = Holder(2)
+            print(s"${a.res.n} ${b.res.n}")
+
+        main()
+            run()
+            print(s"$made $dropped")
+        """), "1 2\n2 2\n")
+
+@test("a pattern still names every field of a struct built with defaults")
+fdf_pattern()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Options
+            speed: int
+            debug: bool = false
+
+        main()
+            Options(3) match
+                Options(s, d) -> print(s"$s $d")
+        """), "3 false\n")
+
+@test("derived Eq, Hash and Display see a defaulted field as any other")
+fdf_derives()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Options derives Eq, Hash, Display
+            speed: int
+            debug: bool = false
+
+        main()
+            print(Options(3) == Options(3, false))
+            print(Options(3) == Options(3, true))
+            print(Options(3).hash() == Options(3, false).hash())
+            print(Options(3))
+        """), "true\nfalse\ntrue\nOptions(3, false)\n")
+
+@test("an exported struct's layout does not change for a default")
+fdf_export_layout()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        @export("fdf_with")
+        struct With
+            a: u8
+            b: u32 = 7
+            c: u16 = 1
+
+        @export("fdf_without")
+        struct Without
+            a: u8
+            b: u32
+            c: u16
+
+        main()
+            print(s"${sizeof(With)} ${sizeof(Without)} ${With(1).b}")
+        """), "12 12 7\n")
+
+@test("a C bitfield may declare a default after its storage")
+fdf_bitfield()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Flags
+            on: u1 in u8
+            level: u3 in u8 = 5
+
+        main()
+            val f = Flags(1)
+            print(s"${f.on} ${f.level} ${Flags(0, 2).level}")
+        """), "1 5 2\n")
+
+@test("a struct holding an anonymous member fills a field it was not given from its default")
+fdf_anonymous_member()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Packet
+            tag: u8 = 9
+            union
+                word: u32
+                level: f32
+            len: u16 = 4
+
+        main()
+            val p = Packet(word = 3)
+            print(s"${p.tag} ${p.word} ${p.len}")
+        """), "9 3 4\n")
+
+@test("a module 'val' built with defaults still folds")
+fdf_module_val_folds()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        struct Options
+            speed: int
+            debug: bool = true
+
+        val DEFAULTS = Options(3)
+        const FAST = Options(9).speed
+
+        main()
+            print(s"${DEFAULTS.speed} ${DEFAULTS.debug} $FAST")
+        """), "3 true 9\n")
+
+@test("a module 'val' built with defaults builds for a freestanding thumb archive, laid down as data")
+fdf_bare_metal()
+    if !fdf_ready() then return
+
+    val out = fdf_archive(raw"""
+        struct Options
+            speed: i32
+            debug: bool = true
+
+        val DEFAULTS = Options(3)
+
+        @export("probe")
+        probe() -> i32 = if DEFAULTS.debug then DEFAULTS.speed else 0
+        """)
+
+    assert(out.contains("@probe("), out)
+    assert(out.contains("@DEFAULTS = private constant %struct.Options { i32 3, i1 1 }"), out)
+
+private fdf_first_of(said: Buf[Placed]) -> string
+    for item in said
+        if !item.src.name.starts_with("library/") then return item.diag.message
+
+    ""
+end fdf_first_of
+
+// A C archive for the freestanding thumb target, as `build-c` makes one: the first thing the
+// compilation had to say, or the LLVM text it lowered to.
+private fdf_archive(text: string) -> string
+    val t = target_named("thumb-freestanding-softfp").unwrap()
+    var units: Buf[Program] = buf()
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, t) match
+            Err(_) -> ()
+            Ok(found) -> units = found
+
+    val parsed = parse(source_of("main.sysl", text), t)
+
+    if !parsed.ok() then return parsed.report.at(0).message
+
+    units.push(parsed.program)
+
+    val done = analyze_produced(units, t, buf(), false)
+    val early = fdf_first_of(done.reported)
+
+    if early != "" then return early
+
+    val whole = program_of(done, done.main_module) with { entry_point = false, c_artifact = true }
+    var own: Buf[string] = buf()
+
+    own.push("")
+
+    val pr = post_analysis_checks(done.an, whole, own)
+    val late = fdf_first_of(done.an.diagnostics())
+
+    if late != "" then return late
+
+    ir_print_module(codegen_with_gaps(prune(strip_tests(whole), own), t, pr).0)
+end fdf_archive
+
+@test("'sysl doc' shows a field's default")
+fdf_doc_shows_default()
+    val parsed = parse(source_of("main.sysl", "struct Options\n    speed: int\n    debug: bool = false\n"),
+                       host_target())
+
+    assert(parsed.ok(), "parsed")
+
+    var shown = ""
+
+    for s in parsed.program.body
+        *s.kind match
+            StructDecl(d) -> shown = doc_struct(d)
+            _ -> ()
+
+    assert_eq(shown, "struct Options\n    speed: int\n    debug: bool = false")
+
+// -- variants ----------------------------------------------------------------------------------------
+
+@test("a variant's payload field may declare a default, as a parameter may")
+fdf_variant()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        enum Shape
+            Circle(r: int, filled: bool = false)
+            Dot
+
+        show(s: Shape) -> string = s match
+            Circle(r, f) -> s"circle $r $f"
+            Dot -> "dot"
+
+        main()
+            print(show(Shape.Circle(2)))
+            print(show(Shape.Circle(2, true)))
+            print(show(Shape.Circle(r = 3)))
+            print(show(Shape.Circle(filled = true, r = 4)))
+        """), "circle 2 false\ncircle 2 true\ncircle 3 false\ncircle 4 true\n")
+
+@test("a generic variant's default is read at the arguments the written values settled")
+fdf_generic_variant()
+    if !fdf_ready() then return
+
+    assert_eq(fdf_ran(raw"""
+        enum Got[T]
+            One(value: T, times: int = 1, spare: Option[T] = None)
+            Nothing
+
+        main()
+            Got.One(5) match
+                One(v, n, s) -> print(s"$v $n ${s.is_none()}")
+                Nothing -> print("none")
+            Got.One("a", 2) match
+                One(v, n, s) -> print(s"$v $n ${s.is_none()}")
+                Nothing -> print("none")
+        """), "5 1 true\na 2 true\n")
+
+@test("a variant's refusals are a parameter list's")
+fdf_variant_refusals()
+    if !fdf_ready() then return
+
+    fdf_refuses(raw"""
+        enum Shape
+            Circle(r: int, filled: bool = false)
+
+        main()
+            val c = Shape.Circle()
+        """, "variant 'Circle' was given no value for 'r', and that field declares no default")
+    fdf_refuses(raw"""
+        enum Shape
+            Circle(r: int = 1, filled: bool)
+
+        main()
+            val c = Shape.Circle(1, true)
+        """, "'filled' has no default and comes after 'r', which has one")
+    fdf_refuses(raw"""
+        enum Shape
+            Circle(r: int, filled: bool = 2)
+
+        main()
+            val c = Shape.Circle(1)
+        """, "the default for 'filled' is int, and the field is bool")

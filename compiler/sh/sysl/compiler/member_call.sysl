@@ -12,6 +12,64 @@ import sysl.text.{from_utf8_unchecked, str_builder, Search, StrBuilder}
 // only question here is which function. The receiver is passed as the first argument, in whatever
 // memory mode the member's `self` asked for.
 
+// The receiver as the reader wrote it, for a message that names the exact replacement; `value` where
+// the text is not one short line.
+receiver_written(cx: &Analyzer, span: Span) -> string
+    // A typed node's span is only its last part (a field's name, a call's callee), so the receiver is
+    // read back from the dot before the member's name: names, dots and balanced brackets.
+    if span.start < 2 then return "value"
+
+    val before = cx.scope.src.text(Span(0, span.start))
+    val stop = before.len - 1
+
+    if before[stop] != u8('.') then return "value"
+
+    var lo = stop
+    var depth = 0
+    var going = true
+
+    while going && lo > 0
+        val c = before[lo - 1]
+
+        if c == u8(')') || c == u8(']')
+            depth += 1
+            lo -= 1
+        else if c == u8('(') || c == u8('[')
+            if depth == 0 then going = false else
+                depth -= 1
+                lo -= 1
+        else if depth > 0 || c >= 0x80 || c == u8('`') || c == u8('.') || c == u8('_') ||
+                (c >= u8('a') && c <= u8('z')) ||
+                (c >= u8('A') && c <= u8('Z')) || (c >= u8('0') && c <= u8('9'))
+            lo -= 1
+        else
+            going = false
+    end while
+
+    val text = from_utf8_unchecked(before[lo..<stop])
+
+    if text.len == 0 || text.len > 40 || text.contains("\n") || text.bytes[0] == u8('.') then "value" else text
+end receiver_written
+
+// A method named where its value was wanted: the rule says what to write, and for `len` why a type
+// written in sysl does not answer the way an array does.
+method_read_message(cx: &Analyzer, span: Span, of: string, name: string) -> string
+    val head = s"'$name' is a method of '$of': write '${receiver_written(cx, span)}.$name()'"
+
+    if name == "len" then s"$head — only arrays, slices and strings have the property '.len'" else head
+end method_read_message
+
+// A property called as if it were a method: the exact read that answers, and where the compiler
+// provides the property (`len` of an array, a slice or a string) the rule that makes it one.
+property_call_message(cx: &Analyzer, span: Span, of: string, name: string,
+                      provided: bool) -> string
+    val head = s"'$name' is a property of '$of': write '${receiver_written(cx, span)}.$name'"
+
+    if provided && name == "len"
+        s"$head — arrays, slices and strings carry their length; types written in sysl answer 'len()'"
+    else head
+end property_call_message
+
 // `value.member` -- a property read, or a member named without the parentheses it needs.
 //
 // The reader wrote no parentheses, so what answers is a property; everything else is told what it is
@@ -21,6 +79,11 @@ lookup_trait_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, ar
     val rty = receiver_type(texpr_type(receiver))
 
     if cx.at_definition then note_receiver_site(cx, span, rty, name)
+
+    // A type the body may assume a trait of reads that trait's property as a parameter bounded by
+    // it would, where it has no member of the name itself.
+    if !cx.an.assumed.is_empty() && assumed_member(cx, rty, name) then
+        return read_bound_property(cx, span, receiver, rty, name, assumed_bounds(cx.an, rty))
 
     rty match
         // A parameter standing in for itself, during the walk that checks a generic body once at its
@@ -49,7 +112,7 @@ lookup_trait_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, ar
                              cx.an.tables.members.from_trait.get(member_key_of(found.0, name)).is_none() &&
                              cx.an.tables.members.alts.has(member_key_of(found.0, name))
             val chosen = if overloaded then Some(name) else
-                chosen_member(cx, rty, found.0, name, span, buf(), reach)
+                chosen_member(cx, rty, found, name, span, buf(), reach)
 
             if chosen.is_none() then return bad_expr(span)
 
@@ -69,12 +132,11 @@ lookup_trait_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, ar
                               s"than of a value of it — read it as '${module_bare(found.0)}.$name'")
 
             if decl.is_property then
-                return member_dispatch(cx, span, receiver, rty, found.0, chosen.unwrap(), decl,
+                return member_dispatch(cx, span, receiver, rty, found, chosen.unwrap(), decl,
                                        buf(), expected, name, reach)
 
             if decl.recv_mode().is_some() then
-                return cx.err(span, s"'$name' is a method of '${type_show(rty)}' — call it " +
-                              s"with '$name(…)'")
+                return cx.err(span, method_read_message(cx, span, type_show(rty), name))
 
             cx.err(span, s"'$name' is an associated function of '${qualified_name(found.0)}' — call it " +
                    s"with '${qualified_name(found.0)}.$name(…)'")
@@ -144,6 +206,10 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
         Abstract(_, bounds) -> return Some(call_bound_associated(cx, span, ty, name, bounds, args, targs))
         _ -> ()
 
+    // And so does a type the body may assume a trait of, for what the type does not declare itself.
+    if !cx.an.assumed.is_empty() && assumed_member(cx, ty, name) then
+        return Some(call_bound_associated(cx, span, ty, name, assumed_bounds(cx.an, ty), args, targs))
+
     // **`Colour.try(n)` is the checked cast that answers rather than traps**, which is what a
     // program reading a number off a wire wants: `Colour(n)` is the same conversion and stops the
     // program where the value is not a discriminant.
@@ -186,7 +252,7 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
     // receiver asks it.
     if !by_bound && (member_at(cx.an, found.0, name).is_some() ||
                      cx.an.tables.members.alts.has(member_key_of(found.0, name)))
-        val chosen = chosen_member(cx, ty, found.0, name, span, args, via)
+        val chosen = chosen_member(cx, ty, found, name, span, args, via)
 
         if chosen.is_none() then return Some(bad_expr(span))
 
@@ -1018,6 +1084,13 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
     // rule's (`reference/traits.md § What is shown by rule`).
     if name == "debug" && debug_by_rule(rty) then return rule_debug(cx, span, receiver, args)
 
+    // **A type the body may assume a trait of is called through that trait**, as a parameter bounded
+    // by it is: inside a member conditional on `Self: Back`, `self.back()` is `Back`'s, whichever
+    // implementation a call that met the condition has. A member the type declares itself is still
+    // the one a call names.
+    if !cx.an.assumed.is_empty() && assumed_member(cx, rty, name) then
+        return call_bound_method(cx, span, receiver, rty, name, assumed_bounds(cx.an, rty), args, targs)
+
     rty match
         // A parameter standing in for itself: the call is checked against the *trait's* signature,
         // which is what lets one walk stand in for every instantiation.
@@ -1271,6 +1344,21 @@ private address_member(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, n
     TExpr(span, TCall(key.unwrap(), call_args, word, false))
 end address_member
 
+// Whether a member of that name is one the body may assume of the type: a trait its conditional
+// member's condition names declares it (`Analysis.assumed`). It answers ahead of the type's own
+// tables, which may hold the trait's implementation under a condition of its own (`impl[T: Ord]
+// Back for Wrap[T]`) that the type as written does not meet and a call meeting this one does.
+private assumed_member(cx: &Analyzer, rty: Type, name: string) -> bool
+    rty match
+        Abstract(_, _) -> return false
+        Unknown -> return false
+        _ -> ()
+
+    val given = assumed_bounds(cx.an, rty)
+
+    !given.is_empty() && bound_member(cx.an, rty, given, name).is_some()
+end assumed_member
+
 // Whether a member of that name is the type's own -- declared for it, supplied by a trait it
 // implements, or promised by a bound -- which then wins over the one every value has.
 private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
@@ -1301,7 +1389,22 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
                       via: Buf[string] = no_bound_traits(),
                       targs: Buf[Expr] = no_written_members()) -> TExpr
     val promised = promised_member(cx, span, rty, name, via)
-    val found = if promised.is_some() then promised.unwrap().found else member_key(cx.an, rty, name)
+    var found = if promised.is_some() then promised.unwrap().found else member_key(cx.an, rty, name)
+
+    // **A shape's members and a written-out type's are one set**, so where both give the receiver this
+    // name, the arguments say which owner the call is for before that owner's own candidates are
+    // weighed. A bound has already said which member it means, and a derivation reaches its own trait.
+    if promised.is_none() && derived_trait_key(cx, name).is_none()
+        val owners = member_owners(cx.an, rty, name)
+
+        if owners.len() > 1
+            val picked = owner_for_call(cx, span, rty, name, owners, args, via, Some(receiver))
+
+            if picked.is_none() then return bad_expr(span)
+
+            found = picked.unwrap()
+        end if
+    end if
 
     // Inside a derivation, a member the derived trait declares is reached through that trait alone,
     // as a bound would have it: the trait narrows the candidates, and a member of the name that some
@@ -1347,7 +1450,7 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
     val provided = declaring.is_some() && core_member(declaring.unwrap(), rty) && deriving.is_none()
     if refuse_bound_clash(cx, rty, found.0, name, span, via) then return bad_expr(span)
 
-    val chosen = chosen_member(cx, rty, found.0, name, span, args, through, provided, Some(receiver))
+    val chosen = chosen_member(cx, rty, found, name, span, args, through, provided, Some(receiver))
 
     if chosen.is_none() then return bad_expr(span)
 
@@ -1361,8 +1464,8 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
     // same mistake: a property is this call with the parentheses dropped, an associated function is
     // not reached through a value at all.
     if decl.is_property then
-        return cx.err(span, s"'$name' is a property of '${member_home_shown(cx, found.0, chosen.unwrap())}' — " +
-                      s"read it as 'value.$name', without '()'")
+        return cx.err(span, property_call_message(cx, span, member_home_shown(cx, found.0, chosen.unwrap()),
+                                                  name, false))
 
     if decl.recv_mode().is_none()
         val home = member_home_shown(cx, found.0, chosen.unwrap())
@@ -1398,7 +1501,7 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
                       s"write — the call is '$name(…)'. The arguments of ${type_show(rty)} are the " +
                       "receiver's and are already settled by the value it is read off")
 
-    member_dispatch(cx, span, receiver, rty, found.0, chosen.unwrap(), decl, args, expected, name,
+    member_dispatch(cx, span, receiver, rty, found, chosen.unwrap(), decl, args, expected, name,
                     reach)
 end call_declared
 
@@ -1831,10 +1934,12 @@ private member_subject(cx: &Analyzer, rty: Type, name: string) -> string =
 // The call itself, once the member is known: the receiver in the mode its `self` asked for, the
 // arguments bound and checked against the instantiated signature, and a call to the function the
 // member was lowered to.
-private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, base: string,
+private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, found: (string, Buf[Type]),
                         chosen: string, m: MethodDecl, args: Buf[Expr], expected: Option[Type],
                         written: string, via: Buf[string] = no_bound_traits(),
                         filed_at: Option[(string, Buf[Type])] = None) -> TExpr
+    val base = found.0
+
     check_member_visible(cx, span, base, chosen, m, via)
 
     if !check_impl_condition(cx, span, rty, base, chosen) then return bad_expr(span)
@@ -1847,9 +1952,12 @@ private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, b
     // A frozen buffer's member is the one its count calls for (`frozen_count.sysl`).
     val routed = counted_member(cx, base, chosen, texpr_type(receiver), expected)
     // `filed_at` is where the member was already found, with the arguments it is made real at -- an
-    // object's default, which no climb from the receiver's own key reaches.
+    // object's default, which no climb from the receiver's own key reaches. An owner a call's
+    // arguments chose past the first the lookup climbs to is named outright too, as a blanket's is:
+    // climbing again would find the first.
     val fname = if filed_at.is_some() then member_func_at(cx, span, rty, chosen, filed_at.unwrap())
                 else if cx.an.tables.members.blankets.has(base) then member_func_at(cx, span, rty, chosen, (base, receiver_args))
+                else if member_key(cx.an, rty, routed).0 != base then member_func_at(cx, span, rty, routed, found)
                 else member_func_name(cx, span, rty, routed)
 
     if fname == "" then return bad_expr(span)
@@ -2308,6 +2416,137 @@ instantiation_scope(cx: &Analyzer, name: string) -> Scope
     cx.an.tables.members.generic_scope.get(name).unwrap_or(cx.scope)
 end instantiation_scope
 
+// Each argument's own type, read as a trial and put back -- or nothing, where it has none until its
+// parameter gives it one.
+private trial_arg_types(cx: &Analyzer, args: Buf[Expr]) -> Buf[Option[Type]]
+    var out: Buf[Option[Type]] = buf()
+
+    for arg in args
+        val tried = begin_trial(cx)
+        val t = type_expr(cx, arg, None)
+
+        discard_trial(cx, tried)
+
+        if texpr_type(t) == Unknown then out.push(None) else out.push(Some(texpr_type(t)))
+
+    out
+end trial_arg_types
+
+// Which owner a call means, where a written-out type and a shape it is of both gave the receiver a
+// member of the name (`reference/traits.md § A shape and a type of that shape`). The candidates of
+// every owner are one overload set, weighed by the rule an overload set is weighed by, with one rule
+// ahead of it: **at the same parameter types, the nearer owner's member hides the farther's**, the
+// written-out type being the more specific -- so `impl Search for []const u8`'s `starts_with` keeps
+// the byte search on a `[]const u8` while every other slice reaches the element-wise one.
+//
+// Where nothing takes the arguments the first owner answers, and the refusal is that owner's own, as
+// it was when it was the only one. Nothing where the call is ambiguous between owners, said here.
+private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
+                       owners: Buf[(string, Buf[Type])], args: Buf[Expr], via: Buf[string],
+                       receiver: Option[TExpr]) -> Option[(string, Buf[Type])]
+    for arg in args
+        *arg.kind match
+            NamedArg(_, _) -> return Some(owners[0])
+            _ -> ()
+
+    val arg_tys = trial_arg_types(cx, args)
+    var at: Buf[usize] = buf()
+    var names: Buf[string] = buf()
+    var fitted: Buf[Buf[Type]] = buf()
+    var declared: Buf[usize] = buf()
+    var generic: Buf[bool] = buf()
+
+    for o in 0..<owners.len()
+        val base = owners[o].0
+        val alts = cx.an.tables.members.alts.get(member_key_of(base, mname))
+        var cands: Buf[string] = buf()
+
+        if alts.is_some() then cands = alts.unwrap() else cands.push(mname)
+
+        for cand in cands
+            if !member_reachable(cx, base, cand, via) && !member_reachable(cx, base, cand, via, implicit = true) then
+                continue
+
+            val params = member_accepts(cx, rty, owners[o], cand, args, arg_tys, receiver)
+
+            if params.is_none() then continue
+
+            // **The tie rule**: a farther owner's candidate at the parameter types a nearer one's
+            // already takes is hidden by it, and is no candidate at all.
+            var hidden = false
+
+            for i in 0..<fitted.len()
+                if at[i] != o && same_types(fitted[i], params.unwrap()) then hidden = true
+
+            if hidden then continue
+
+            at.push(o)
+            names.push(cand)
+            fitted.push(params.unwrap())
+            declared.push(member_at(cx.an, base, cand).unwrap().params.len())
+            generic.push(cx.an.tables.members.generic.get(member_key_of(base, cand)).is_some())
+        end for
+    end for
+
+    if fitted.is_empty() then return Some(owners[0])
+
+    var one = true
+
+    for o in at
+        if o != at[0] then one = false
+
+    if one then return Some(owners[at[0]])
+
+    val chosen = narrowed_at(cx, declared, generic, fitted, args, arg_tys)
+
+    if chosen.len() == 1 then return Some(owners[at[chosen[0]]])
+
+    var tied: Buf[usize] = buf()
+
+    if chosen.is_empty()
+        for i in 0..<at.len()
+            tied.push(i)
+    else
+        tied = chosen
+    end if
+
+    val subject = type_show(rty)
+    var b = str_builder()
+
+    for i in 0..<tied.len()
+        val k = tied[i]
+        val d = member_at(cx.an, owners[at[k]].0, names[k]).unwrap()
+
+        b.push(s"\n    ${owner_shown(owners[at[k]].0)}: $subject.$mname(")
+
+        for j in 0..<d.params.len()
+            if j > 0 then b.push(", ")
+
+            b.push(s"${d.params[j].name}: ${type_text(d.params[j].typ)}")
+
+        b.push(")")
+    end for
+
+    cx.fault(span, s"'$subject.$mname' is ambiguous here — ${tied.len()} members of that name, given " +
+             s"by different owners, take these arguments:${b.finish()}\nAnnotate an argument, or name " +
+             "the type a literal is meant at")
+    None
+end owner_for_call
+
+// How a refusal names an owner a member came from: a shape as every type of it, a type as itself.
+private owner_shown(key: string) -> string =
+    if key == SliceShape || key == ArrayShape || is_elements_shape(key) then every_shape(key)
+    else s"'$key'"
+
+private same_types(a: Buf[Type], b: Buf[Type]) -> bool
+    if a.len() != b.len() then return false
+
+    for i in 0..<a.len()
+        if !type_eq(a[i], b[i]) then return false
+
+    true
+end same_types
+
 // Which of a type's members a written name means, where more than one thing gave the type a member
 // of that name.
 //
@@ -2331,9 +2570,10 @@ end instantiation_scope
 // that block is the one candidate and takes every call, including the ones the machine has an
 // instruction for. The plain name coming back is what reaches the instruction, nothing being filed
 // under it.
-private chosen_member(cx: &Analyzer, rty: Type, base: string, mname: string, span: Span,
+private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mname: string, span: Span,
                       args: Buf[Expr], via: Buf[string] = no_bound_traits(),
                       provided: bool = false, receiver: Option[TExpr] = None) -> Option[string]
+    val base = found.0
     val alts = cx.an.tables.members.alts.get(member_key_of(base, mname))
     val subject = type_show(rty)
 
@@ -2399,15 +2639,7 @@ private chosen_member(cx: &Analyzer, rty: Type, base: string, mname: string, spa
 
     if cands.len() == 1 && !provided then return Some(cands[0])
 
-    var arg_tys: Buf[Option[Type]] = buf()
-
-    for arg in args
-        val tried = begin_trial(cx)
-        val t = type_expr(cx, arg, None)
-
-        discard_trial(cx, tried)
-
-        if texpr_type(t) == Unknown then arg_tys.push(None) else arg_tys.push(Some(texpr_type(t)))
+    val arg_tys = trial_arg_types(cx, args)
 
     // **A type's own overloads are an overload set**, and are refused in the words a function's are;
     // the members of several implementations of one trait are the other case.
@@ -2444,7 +2676,7 @@ private chosen_member(cx: &Analyzer, rty: Type, base: string, mname: string, spa
     var generic: Buf[bool] = buf()
 
     for cand in cands
-        val params = member_accepts(cx, rty, base, cand, args, arg_tys, receiver)
+        val params = member_accepts(cx, rty, found, cand, args, arg_tys, receiver)
 
         if params.is_some()
             fits.push(cand)
@@ -2613,10 +2845,10 @@ end out_of_scope
 // A candidate that takes a `...` is answered for by its declared parameters alone: the tail stands at
 // none, so what it may be told apart by stops where they do. A default widens the same count
 // downwards, and for the same reason -- a call may stop where the defaults begin.
-private member_accepts(cx: &Analyzer, rty: Type, base: string, filed: string,
+private member_accepts(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), filed: string,
                        args: Buf[Expr], arg_tys: Buf[Option[Type]],
                        receiver: Option[TExpr]) -> Option[Buf[Type]]
-    val m = member_at(cx.an, base, filed)
+    val m = member_at(cx.an, found.0, filed)
 
     if m.is_none() then return None
 
@@ -2624,7 +2856,6 @@ private member_accepts(cx: &Analyzer, rty: Type, base: string, filed: string,
     // generic free function is: nothing about the receiver says what those parameters are, so it
     // has no signature to compare until the arguments have solved them. The reading is a trial and
     // is put back; what it solved is the signature the tie-breaks compare.
-    val found = member_key(cx.an, rty, filed)
     val generic = cx.an.tables.members.generic.get(member_key_of(found.0, filed))
 
     if generic.is_some() && generic.unwrap().tparams.len() > found.1.len() &&
@@ -2636,7 +2867,7 @@ private member_accepts(cx: &Analyzer, rty: Type, base: string, filed: string,
     // a conditional block's body read at a type its condition was written to keep out, refused
     // inside the block. The chosen one is made real again by the call that goes through it.
     val tried = begin_trial(cx)
-    val fname = member_func_name_quiet(cx, rty, filed)
+    val fname = member_func_name_quiet(cx, rty, filed, found)
     val sig = if fname == "" then None else cx.an.tables.members.func_insts.get(fname)
 
     discard_trial(cx, tried)
@@ -2737,9 +2968,9 @@ end reads_at
 // The lowered name a candidate goes under, with nothing said where it has none: this is asked while
 // candidates are being weighed, and a complaint about one that was not chosen is one nobody asked
 // for.
-private member_func_name_quiet(cx: &Analyzer, rty: Type, filed: string) -> string
+private member_func_name_quiet(cx: &Analyzer, rty: Type, filed: string, found: (string, Buf[Type])) -> string
     val mark = cx.an.complaints()
-    val name = member_func_name(cx, span_zero(), rty, filed)
+    val name = member_func_at(cx, span_zero(), rty, filed, found)
 
     cx.an.restore_complaints(mark)
     name
@@ -3362,8 +3593,7 @@ private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
 
     // A member the compiler provides, written with parentheses it does not take.
     if builtin_member(rty, name) then
-        return cx.err(span, s"'$name' is a property the compiler provides for " +
-                      s"'$base' — read it as 'value.$name', without '()'")
+        return cx.err(span, property_call_message(cx, span, base, name, true))
 
     // `abs` and `signum` asked of an unsigned integer or fixed-point type: the member exists, and
     // the type is the reason it is not this one's.
@@ -3437,7 +3667,7 @@ private instance_only(cx: &Analyzer, rty: Type, name: string) -> string
 
     if holder.is_none() then return ""
 
-    val alone = s" — '$name' belongs to '${holder.unwrap()}' alone"
+    val alone = s" — '$name' belongs to '${holder.unwrap().1}' alone"
 
     if !open_arguments(rty) then return alone
 
@@ -3558,8 +3788,7 @@ private call_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
     val m = slot.unwrap().1
 
     if m.is_property then
-        return cx.err(span, s"'$name' is a property of '${trait_bound_of(rty).name}' — read it as " +
-                      s"'value.$name', without '()'")
+        return cx.err(span, property_call_message(cx, span, trait_bound_of(rty).name, name, false))
 
     erased_call(cx, span, receiver, rty, slot.unwrap().0, slot.unwrap().2, m, args)
 end call_erased
@@ -3618,7 +3847,7 @@ private call_object_default(cx: &Analyzer, span: Span, receiver: TExpr, from: Bo
         return cx.err(span, s"'$name' is not generic, so it has no type arguments to write — the " +
                       s"call is '$name(…)'")
 
-    member_dispatch(cx, span, receiver, obj, base, name, decl.unwrap(), args, expected, name,
+    member_dispatch(cx, span, receiver, obj, (base, owner_args), name, decl.unwrap(), args, expected, name,
                     no_bound_traits(), Some((base, owner_args)))
 end call_object_default
 
@@ -3760,8 +3989,7 @@ private read_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
     val m = slot.unwrap().1
 
     if !m.is_property then
-        return cx.err(span, s"'$name' is a method of '${trait_bound_of(rty).name}' — call it with " +
-                      s"'$name(…)'")
+        return cx.err(span, method_read_message(cx, span, trait_bound_of(rty).name, name))
 
     erased_call(cx, span, receiver, rty, slot.unwrap().0, slot.unwrap().2, m, buf())
 end read_erased

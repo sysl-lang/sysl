@@ -994,6 +994,47 @@ fixsfsi(x: u32) -> int = int(to_signed(widen_single(x), 32))
 @export("__fixunssfsi")
 fixunssfsi(x: u32) -> uint = uint(to_unsigned(widen_single(x), 32))
 
+#elif freestanding && x86_64
+
+// A bare x86-64 or WebAssembly machine computes in binary32 and binary64 itself, but an `f16` is
+// widened to an `f32` and narrowed back at every store, and neither has an instruction for that at
+// the baseline sysl builds for: LLVM calls compiler-rt's three conversions, which no freestanding
+// image has. They are the only routines of this module such a machine asks for.
+//
+// **On x86-64 the binary16 travels in `xmm0`**, as LLVM passes a `half` and as a `_Float16` is
+// passed, so these take and answer the floating types and read their bits, as `fma` does.
+
+/** An `f16` widened to an `f32`, exactly. */
+@export("__extendhfsf2")
+extendhfsf2(x: f16) -> f32 = f32.from_bits(narrow_single(widen_half(x.bits())))
+
+/** An `f32` rounded to an `f16`, once: widening to a double is exact. */
+@export("__truncsfhf2")
+truncsfhf2(x: f32) -> f16 = f16.from_bits(narrow_half(widen_single(x.bits())))
+
+/** A double rounded to an `f16`, once, never through an `f32`. */
+@export("__truncdfhf2")
+truncdfhf2(x: real) -> f16 = f16.from_bits(narrow_half(x.bits()))
+
+#elif freestanding && wasm32
+
+// **On WebAssembly the binary16 travels as its encoding in an `i32`**, the signature LLVM gives the
+// three calls (`(i32) -> f32`, `(f32) -> i32`, `(f64) -> i32`) where a program's own `half` is passed
+// as an `f32`; a function of another signature under the name would not link. So the half is a `u16`
+// here and the wider float is the floating type.
+
+/** An `f16` widened to an `f32`, exactly. */
+@export("__extendhfsf2")
+extendhfsf2(x: u16) -> f32 = f32.from_bits(narrow_single(widen_half(x)))
+
+/** An `f32` rounded to an `f16`, once: widening to a double is exact. */
+@export("__truncsfhf2")
+truncsfhf2(x: f32) -> u16 = narrow_half(widen_single(x.bits()))
+
+/** A double rounded to an `f16`, once, never through an `f32`. */
+@export("__truncdfhf2")
+truncdfhf2(x: real) -> u16 = narrow_half(x.bits())
+
 #endif
 
 #if thumb || riscv32

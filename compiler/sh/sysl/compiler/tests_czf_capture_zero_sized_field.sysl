@@ -1,0 +1,291 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A closure's read of a capture names the DECLARED field, as every other field read does.** The
+// emitter turns a `TField`'s index into a stored slot itself, skipping each field that takes no room,
+// but a closure body read its captures at the stored slot already -- so a capture behind one that
+// takes no room was mapped twice and read a field before its own. A callable parameter is such a
+// capture once the generic body it sits in is instantiated at a closure with no captures of its own:
+// `line -> say(if prefix then file else line)` read `file` out of `prefix`'s field, printing
+// `: ok` at -O2, exiting 137 at -O0, growing without bound, or faulting on an address it did not own.
+// A nested function's environment was read the same way.
+//
+// Axes: the capture that takes no room (a callable parameter, a callable local, an empty struct `val`)
+// and where it stands among the captures (first, between two, last); how the closure holds the rest
+// (by reference -- it does not escape -- or by value -- it is returned); the reading shape (an `if`,
+// a `match`, `&&` in the condition, plain interpolation); the captured `var`'s type (a string, an
+// int, a struct); when it is written (before the closure is made, after, both, in a loop); one
+// closure or two sharing the `var`; a closure or a nested function; -O0 and -O2. The counted heap and
+// other targets are skipped: the defect was which field a read addressed, which a run shows directly.
+
+private czf_skipped() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return true
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return true
+
+    false
+end czf_skipped
+
+// Builds and runs the program at each of -O0 and -O2, and checks it printed exactly `printed` and
+// exited cleanly.
+private czf_prints(text: string, printed: string)
+    if czf_skipped() then return
+
+    for level in ["0", "2"]
+        val root = make_temp_dir("sysl-czf").unwrap()
+
+        make_dir_all(root).unwrap()
+        write_text(s"$root/main.sysl", text).unwrap()
+
+        val exe = s"$root/built"
+
+        build_native_program(root, None, None, level, Some(exe)) match
+            Err(why) ->
+                remove_dir_all(root).unwrap_or(())
+                assert_eq(s"did not build at -O$level: ${failure_text(why)}", printed)
+                return
+            Ok(_) -> ()
+
+        val said = capture(exe, [], "", [], true)
+
+        remove_dir_all(root).unwrap_or(())
+
+        said match
+            Err(_) -> assert(false, s"the program built at -O$level could not be run")
+            Ok(out) ->
+                assert_eq(s"-O$level: ${out.text}", s"-O$level: $printed")
+                assert_eq(shell_status(out.status), 0)
+    end for
+end czf_prints
+
+@test("a closure reads a reassigned var through an if beside a captured callable parameter")
+czf_reported()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val out: &Fn(string) -> unit = line -> say(if prefix then s"$file: $line" else line)
+            file = "a"
+            out("ok")
+
+        main()
+            run(true, s -> print(s))
+        """, "a: ok\n")
+
+@test("the condition taking '&& line != \"\"' reads the reassigned var")
+czf_and_condition()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val out: &Fn(string) -> unit = line -> say(if prefix && line != "" then s"$file: $line" else line)
+            file = "a"
+            out("ok")
+            out("")
+
+        main()
+            run(true, s -> print(s))
+        """, "a: ok\n\n")
+
+@test("the closure called in a loop that reassigns the var reads each value")
+czf_loop()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val out: &Fn(string) -> unit = line -> say(if prefix then s"$file: $line" else line)
+
+            for name in ["a", "b", "c"]
+                file = name
+                out("ok")
+
+        main()
+            run(true, s -> print(s))
+        """, "a: ok\nb: ok\nc: ok\n")
+
+@test("the branch reading the var bare, with no interpolation")
+czf_bare_branch()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val out: &Fn(string) -> unit = line -> say(if prefix then file else line)
+            file = "a"
+            out("ok")
+
+        main()
+            run(true, s -> print(s))
+            run(false, s -> print(s))
+        """, "a\nok\n")
+
+@test("a match in place of the if reads the reassigned var")
+czf_match()
+    czf_prints(raw"""
+        run(mode: int, say: string -> unit)
+            var file = ""
+            val out: &Fn(string) -> unit = line -> say(mode match
+                0 -> line
+                _ -> s"$file: $line")
+            file = "a"
+            out("ok")
+
+        main()
+            run(1, s -> print(s))
+            run(0, s -> print(s))
+        """, "a: ok\nok\n")
+
+@test("an int var captured beside the callable is read at call time")
+czf_int_var()
+    czf_prints(raw"""
+        run(prefix: bool, say: int -> unit)
+            var n = 1
+            val out: &Fn(int) -> unit = k -> say(if prefix then n + k else k)
+            n = 40
+            out(2)
+
+        main()
+            run(true, v -> print(v))
+        """, "42\n")
+
+@test("a struct var captured beside the callable is read at call time")
+czf_struct_var()
+    czf_prints(raw"""
+        struct P
+            x: int
+            y: int
+
+        run(prefix: bool, say: int -> unit)
+            var p = P(1, 2)
+            val out: &Fn(int) -> unit = k -> say(if prefix then p.x * 10 + p.y + k else k)
+            p = P(3, 4)
+            p.y = 5
+            out(100)
+
+        main()
+            run(true, v -> print(v))
+        """, "135\n")
+
+@test("a var written both before and after the closure is made reads the last write")
+czf_before_and_after()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = "x"
+            file = "y"
+            val out: &Fn(string) -> unit = line -> say(if prefix then s"$file: $line" else line)
+            out("one")
+            file = "z"
+            out("two")
+
+        main()
+            run(true, s -> print(s))
+        """, "y: one\nz: two\n")
+
+@test("two closures sharing the var both read its value at call time")
+czf_two_closures()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val a: &Fn(string) -> unit = line -> say(if prefix then s"$file: $line" else line)
+            val b: &Fn(string) -> unit = line -> say(if prefix then s"$line@$file" else line)
+            file = "f"
+            a("1")
+            b("2")
+            file = "g"
+            b("3")
+            a("4")
+
+        main()
+            run(true, s -> print(s))
+        """, "f: 1\n2@f\n3@g\ng: 4\n")
+
+@test("a captured callable that is a local rather than a parameter")
+czf_local_callable()
+    czf_prints(raw"""
+        run(prefix: bool)
+            val say = (s: string) -> print(s)
+            var file = ""
+            val out: &Fn(string) -> unit = line -> say(if prefix then s"$file: $line" else line)
+            file = "a"
+            out("ok")
+
+        main()
+            run(true)
+        """, "a: ok\n")
+
+@test("the callable captured between two other captures")
+czf_callable_between()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val out: &Fn(string) -> unit = line ->
+                if prefix then say(s"$file: $line") else say(line)
+            file = "a"
+            out("ok")
+
+        main()
+            run(true, s -> print(s))
+        """, "a: ok\n")
+
+@test("an empty struct val captured ahead of the var")
+czf_empty_struct_first()
+    czf_prints(raw"""
+        struct Nothing
+        end Nothing
+
+        label(n: Nothing, s: string) -> string = s"[$s]"
+
+        run(prefix: bool)
+            val none = Nothing()
+            var file = ""
+            val out: &Fn(string) -> unit = line -> print(label(none, if prefix then s"$file: $line" else line))
+            file = "a"
+            out("ok")
+
+        main()
+            run(true)
+        """, "[a: ok]\n")
+
+@test("a closure that escapes holds the captures after the callable by value and reads each")
+czf_by_value()
+    czf_prints(raw"""
+        make(say: string -> unit, tag: string, n: int) -> &Fn(string) -> unit =
+            line -> say(if n > 0 then s"$tag $n $line" else line)
+
+        main()
+            val f = make(s -> print(s), "t", 7)
+            f("ok")
+        """, "t 7 ok\n")
+
+@test("a nested function reads a reassigned var beside a captured callable parameter")
+czf_nested_function()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+
+            out(line: string)
+                say(if prefix then s"$file: $line" else line)
+
+            file = "a"
+            out("ok")
+
+        main()
+            run(true, s -> print(s))
+        """, "a: ok\n")
+
+@test("plain interpolation with no if, and print in place of the callable, stay right")
+czf_controls()
+    czf_prints(raw"""
+        run(prefix: bool, say: string -> unit)
+            var file = ""
+            val plain: &Fn(string) -> unit = line -> say(s"$file: $line")
+            val direct: &Fn(string) -> unit = line -> print(if prefix then s"$file: $line" else line)
+            file = "a"
+            plain("one")
+            direct("two")
+
+        main()
+            run(true, s -> print(s))
+        """, "a: one\na: two\n")

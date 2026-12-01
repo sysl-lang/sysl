@@ -25,6 +25,12 @@ import sysl.text.from_utf8_unchecked
 // (`sysl.buf.Buf.set_len`) and is left as written, and so is a path an `import` the message
 // suggests spells out, since that one has to be pasted whole.
 //
+// **Two things said alike are told apart by where they came from.** A package reached twice -- the
+// package under test reached again through its own dev dependency, or two majors of one package --
+// declares one path twice, and with the prefix gone both read `sh.b8.cc.Token`. Where a message would
+// say one spelling for two different declarations, each is followed by the package it came from
+// (`origin_of`); a message whose names already differ reads as it did.
+//
 // The rewrite is on the finished sentence rather than inside `type_show`, because `type_show` is
 // also what a symbol, a reflected type name and the typed tree's printer are spelled with, and none
 // of them is said somewhere a reader stands.
@@ -34,29 +40,80 @@ names_shown(t: &Tables, scope: Scope, message: string) -> string
     if runs.is_empty() then return message
 
     val bytes = message.bytes
-    var out: Buf[u8] = buf()
-    var at: usize = 0
+    var saids: Buf[string] = buf()
 
     for run in runs
         val said = if shortened(t, scope, runs, run) then run.name else run.kept
 
-        if said.is_empty() then continue
+        saids.push(if said.is_empty() then from_utf8_unchecked(bytes[run.from..<run.to]) else said)
+
+    var out: Buf[u8] = buf()
+    var at: usize = 0
+    var changed = false
+
+    for i in 0..<runs.len()
+        val run = runs[i]
+        val origin = if said_twice(t, runs, saids, i) then s" (${origin_of(t, run)})" else ""
+        val written = from_utf8_unchecked(bytes[run.from..<run.to])
+
+        if saids[i] == written && origin.is_empty() then continue
+
+        // A quoted name keeps its quotes around the name alone.
+        val quoted = !origin.is_empty() && run.to < bytes.len && bytes[run.to] == u8('\'')
+        val upto = if quoted then run.to + 1 else run.to
 
         out.extend(bytes[at..<run.from])
-        out.extend(said.bytes)
-        at = run.to
+        out.extend(saids[i].bytes)
 
-    if at == 0 then return message
+        if quoted then out.push(u8('\''))
+
+        out.extend(origin.bytes)
+        at = upto
+        changed = true
+    end for
+
+    if !changed then return message
 
     out.extend(bytes[at..<bytes.len])
     from_utf8_unchecked(out.view())
 end names_shown
 
+// Whether the path at `i` is said exactly as another path of the message that names something else,
+// and the two came from places `origin_of` tells apart.
+private said_twice(t: &Tables, runs: Buf[TypePath], saids: Buf[string], i: usize) -> bool
+    for j in 0..<runs.len()
+        if j == i || saids[j] != saids[i] || runs[j].whole == runs[i].whole then continue
+        if origin_of(t, runs[j]) != origin_of(t, runs[i]) then return true
+
+    false
+end said_twice
+
+// Whether two different declarations, each by its full path with dots, are said alike once their
+// package prefixes are off -- which a message naming only one of them by path cannot show, so the
+// message names both and `names_shown` tells them apart.
+said_alike(t: &Tables, a: string, b: string) -> bool = a != b && without_package(t, a) == without_package(t, b)
+
+private without_package(t: &Tables, path: string) -> string
+    val p = package_of_home(t, path)
+
+    if p.is_empty() then path else path[p.bytes.len + 1..<path.bytes.len]
+end without_package
+
+// Where a declaration a message names came from: the dependency by its prefix, or the package being
+// built, a source root handed over with `--lib`, or the standard library.
+private origin_of(t: &Tables, run: TypePath) -> string =
+    if !run.package.is_empty() then s"from the dependency '${run.package}'"
+    else if holds_string(t.handed_root_modules, run.home) then "from a '--lib' source root"
+    else if starts_with_module(run.home, AutoImportedModule) then "from the standard library"
+    else "from the package being built"
+
 // One qualified path in a message that ends at a type: where it is, the simple name it ends in, the
 // key of the type it names, whether it is one this rewrite may shorten -- the library's or a
 // dependency's, and not spelled out for an `import` -- and what it is said as where it is not
 // shortened, empty for as written. The rest are kept because they are what a shortened name would be
-// mistaken for.
+// mistaken for. A path that names no type is a run too, with an empty key and never shortened, so
+// that two of them said alike can be told apart. Each run carries the path as written with every
+// separator a dot, the module it sits in, and the package prefix it arrived under.
 private struct TypePath
     from: usize
     to: usize
@@ -64,6 +121,9 @@ private struct TypePath
     key: string
     library: bool
     kept: string
+    whole: string
+    home: string
+    package: string
 end TypePath
 
 // Every qualified path in a message that ends at a declared type, in the order they are written.
@@ -104,14 +164,16 @@ private type_paths(t: &Tables, message: string) -> Buf[TypePath]
         val name = from_utf8_unchecked(b[last..<i])
         val home = from_utf8_unchecked(b[from..<last - 1])
         val key = module_qualify(home, name)
+        val whole = module_show(from_utf8_unchecked(b[from..<i]))
 
         // **No file writes a package prefix, before a type or anything else**: a dependency's
         // function (`github.com.e.geo-kit.sh.e.geo.area`) is said by the path its package's files
         // declare it under (`sh.e.geo.area`), as a type that keeps its path is.
         if !upper(b[last]) || !t.types.has(key)
-            if !prefix.is_empty() && last > from + prefix.bytes.len
-                runs.push(TypePath(from, i, name, "", false, from_utf8_unchecked(b[from + prefix.bytes.len + 1..<i])))
+            val stripped = !prefix.is_empty() && last > from + prefix.bytes.len
+            val kept = if stripped then from_utf8_unchecked(b[from + prefix.bytes.len + 1..<i]) else ""
 
+            runs.push(TypePath(from, i, name, "", false, kept, whole, home, if stripped then prefix else ""))
             continue
         end if
 
@@ -120,7 +182,7 @@ private type_paths(t: &Tables, message: string) -> Buf[TypePath]
                       holds_string(t.handed_root_modules, home)
         val kept = if package == "" then "" else s"${home[package.bytes.len + 1..<home.bytes.len]}.$name"
 
-        runs.push(TypePath(from, i, name, key, library && !imported_after(b, from), kept))
+        runs.push(TypePath(from, i, name, key, library && !imported_after(b, from), kept, whole, home, package))
 
     runs
 end type_paths
@@ -156,6 +218,8 @@ private shortened(t: &Tables, scope: Scope, runs: Buf[TypePath], run: TypePath) 
     if !run.library then return false
 
     for other in runs
+        // A path naming no type, as written, is not what a shortened name would be mistaken for.
+        if other.key.is_empty() && other.kept.is_empty() then continue
         if other.name == run.name && other.key != run.key then return false
 
     !another_in_scope(t, scope, run.name, run.key)

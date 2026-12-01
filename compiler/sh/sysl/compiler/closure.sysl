@@ -136,7 +136,7 @@ closure_expr(cx: &Analyzer, span: Span, written: Buf[LambdaParam], body: Buf[Stm
 
             ptypes.push(pty)
             spells.push(spelling_of(p.typ.unwrap(), pty, tparams))
-        else if want.is_some() && i < want.unwrap().0.len()
+        else if want.is_some() && i < want.unwrap().0.len() && !echoes_untyped(expected, want.unwrap().0[i])
             ptypes.push(want.unwrap().0[i])
             spells.push(if i < told.len() then Some(told[i]) else None)
         // A position whose own type was refused has already said what is wrong, and the closure at
@@ -409,6 +409,14 @@ private closure_shape(a: &Analysis, t: Type) -> string
     b.push(type_show(sig.unwrap().ret))
     b.finish()
 end closure_shape
+
+// Whether what a position asks a parameter to be is nothing but this closure's own earlier reading
+// handed back: a generic construction settles a type parameter at the closure it was given
+// (`W(x -> x * 10)` at `struct W[F]`), read with no context, and then reads the closure again against
+// that. A parameter the first reading had no type for is still one nothing fixed, and is refused as
+// such rather than lowered at no type.
+private echoes_untyped(expected: Option[Type], asked: Type) -> bool =
+    asked == Unknown && expected.is_some() && is_closure_literal(behind_ref(expected.unwrap()))
 
 // What a parameter with no type of its own and no context is told.
 //
@@ -932,7 +940,7 @@ private scan_copy_writes(a: &Analysis, st: &StructType, n: usize, body: TBlock, 
     val scan: &CopyScan = CopyScan(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), carried)
 
     for i in 0..<n
-        scan.slots.push(int(st.slot(i)))
+        scan.slots.push(int(i))
         scan.uses.push(0)
         scan.writes.push(0)
         scan.direct.push(0)
@@ -1124,7 +1132,7 @@ private note_inner_writes(a: &Analysis, scan: &CopyScan, st: &StructType, args: 
 
     for j in 0..<args.len()
         carrier(scan, args[j]) match
-            Some((_, reach)) -> carried.push(CopyLocal("", int(st.slot(j)), reach))
+            Some((_, reach)) -> carried.push(CopyLocal("", int(j), reach))
             None -> ()
     end for
 
@@ -1461,7 +1469,7 @@ private note_env_writes(a: &Analysis, st: &StructType, n: usize, body: TBlock)
     var slots: Buf[int] = buf()
 
     for i in 0..<n
-        slots.push(int(st.slot(i)))
+        slots.push(int(i))
 
     val seen = &at
 
@@ -1505,7 +1513,7 @@ private note_write_keys(cx: &Analyzer, st: &StructType, args: Buf[TExpr], body: 
         if slot.is_none() then continue
 
         for i in 0..<args.len()
-            if int(st.slot(i)) != slot.unwrap() || out.captures[i] == "" then continue
+            if int(i) != slot.unwrap() || out.captures[i] == "" then continue
 
             val steps = if copy_root(place).is_some() then copy_steps(place) else ""
             val key = if steps == "" then out.captures[i] else s"${out.captures[i]}/$steps"
@@ -1657,10 +1665,13 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         if cx.reading_registrar && names.len() == 1 && type_eq(ptypes[i], waker_type(cx))
             inner.wakers.push(unique)
 
+    // A `TField` names the DECLARED field, as every other one does: the emitter turns it into a stored
+    // slot itself, skipping what takes no room. A capture that takes none (a callable with no
+    // captures of its own, once its generic body is instantiated) still has a field.
     for i in 0..<captured.len()
         val stored = st.fields[i].1
         val read = TExpr(span, TField(TExpr(span, TDeref(TExpr(span, TLoad("self", self_ty)),
-                                                         Struct(st))), int(st.slot(i)), stored))
+                                                         Struct(st))), int(i), stored))
 
         val outer = cx.lookup(captured[i])
         val unique = bind_capture(inner, outer, captured[i], stored)

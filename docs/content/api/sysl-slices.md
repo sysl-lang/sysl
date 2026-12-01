@@ -28,7 +28,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max_index`](#max_index) [`min_index`](#min_index) [`reverse`](#reverse) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max_index`](#max_index) [`min_index`](#min_index) [`reverse`](#reverse) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
 
 ## Constants
 
@@ -503,3 +503,53 @@ this writes.
 It costs one store per element, which is what makes it unremovable; it is not a fast way to clear
 memory that holds nothing secret -- that is `fill`. It says nothing about copies the program made
 elsewhere, a register that still holds a value, or a page the system swapped out.
+
+## Traits
+
+### `Elements`
+
+```sysl
+trait Elements[T]
+    contains(self, x: T) -> bool
+    index_of(self, x: T) -> Option[usize]
+    last_index_of(self, x: T) -> Option[usize]
+    starts_with(self, prefix: []const T) -> bool
+    ends_with(self, suffix: []const T) -> bool
+```
+
+The questions a slice or an array answers about the values it holds, for an element type with
+`==` -- the functions above, asked as members: `xs.contains(x)` is `contains(xs, x)`. A `Buf` answers
+the same five under the same names, so a buffer and the view it holds read alike.
+
+**On a `[]const u8` these join `sysl.text`'s `Search`**, which searches for a run of bytes: a
+type's members are one set whoever wrote them (`reference/traits.md § A shape and a type of that
+shape`), so `bytes.contains(u8('b'))` reaches the element and `bytes.contains("bc".bytes)` the run.
+`starts_with` and `ends_with` take the same `[]const u8` from both, and there the byte search's own
+members answer, the written-out type hiding the shape at the same parameters.
+
+| Member | Signature | Description |
+|---|---|---|
+| `contains` | `contains(self, x: T) -> bool` | Whether `x` is one of the elements. |
+| `index_of` | `index_of(self, x: T) -> Option[usize]` | The index of the first element equal to `x`, or `None` when there is none. |
+| `last_index_of` | `last_index_of(self, x: T) -> Option[usize]` | The index of the last element equal to `x`, or `None` when there is none. |
+| `starts_with` | `starts_with(self, prefix: []const T) -> bool` | Whether the elements begin with `prefix`. |
+| `ends_with` | `ends_with(self, suffix: []const T) -> bool` | Whether the elements end with `suffix`. |
+
+## Implementations
+
+### Elements for []const E
+
+```sysl
+impl[E: Eq] Elements[E] for []const E
+```
+
+Written for `[]const E`, so a `[]E` reaches it too: a writable view is accepted wherever a
+read-only one is wanted, and nothing here writes.
+
+### Elements for [N]E
+
+```sysl
+impl[const N: usize, E: Eq] Elements[E] for [N]E
+```
+
+An array answers through the view of its whole length, as `Sequence` does.

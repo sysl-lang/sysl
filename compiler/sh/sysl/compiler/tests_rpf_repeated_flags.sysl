@@ -1,0 +1,295 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.{join, Search}
+
+// A flag given twice. `--filter` repeats and its filters are OR'd, as Cargo's are: a test runs when
+// any of them matches it, once however many do. Every flag that takes ONE value is refused when it is
+// given twice, on every command, rather than the last one silently winning -- which is how `sysl test
+// --filter a --filter b` ran only `b` and looked green. The selection is checked through its own
+// functions, the refusal through `repeated_flag_refusal` for every flag, and both through the command
+// line: one package, `--file` beside the filters, a refused program, and a workspace.
+
+private rpf_test(name: string, file: string) -> TTest = TTest(name, name, false, None, file, 1, no_hooks(), None, None)
+
+private rpf_tests() -> Buf[TTest]
+    var out: Buf[TTest] = buf()
+
+    out.push(rpf_test("alpha", "x/tests_one.sysl"))
+    out.push(rpf_test("bravo", "x/tests_one.sysl"))
+    out.push(rpf_test("carol", "x/tests_two.sysl"))
+    out.push(rpf_test("alpha_too", "x/tests_two.sysl"))
+    out
+end rpf_tests
+
+private rpf_names(tests: Buf[TTest]) -> string
+    var out = ""
+
+    for t in tests
+        out = out + t.display + " "
+
+    out
+end rpf_names
+
+// -- the selection ------------------------------------------------------------------------------------
+
+@test("rpf: two filters each matching different tests keep both, in the run's order")
+rpf_two_filters_keep_both()
+    assert_eq(rpf_names(selected_tests(rpf_tests(), filters_of(["carol", "bravo"]))), "bravo carol ")
+    assert_eq(rpf_names(selected_tests(rpf_tests(), filters_of(["bravo", "carol"]))), "bravo carol ")
+
+@test("rpf: overlapping filters keep a test once")
+rpf_overlapping_filters_keep_once()
+    assert_eq(rpf_names(selected_tests(rpf_tests(), filters_of(["alpha", "alp", "alpha_too"]))), "alpha alpha_too ")
+    assert_eq(rpf_names(selected_tests(rpf_tests(), filters_of(["bravo", "bravo"]))), "bravo ")
+
+@test("rpf: a filter matching nothing beside one that matches keeps what the other matches")
+rpf_a_dead_filter_beside_a_live_one()
+    assert_eq(rpf_names(selected_tests(rpf_tests(), filters_of(["zzz", "carol"]))), "carol ")
+    assert(selected_tests(rpf_tests(), filters_of(["zzz", "yyy"])).is_empty(), "two filters matching nothing")
+
+@test("rpf: no filter keeps every test, and one filter keeps what it did")
+rpf_none_and_one()
+    assert_eq(selected_tests(rpf_tests(), buf()).len(), 4)
+    assert_eq(rpf_names(selected_tests(rpf_tests(), filters_of(["alpha"]))), "alpha alpha_too ")
+
+@test("rpf: filters are OR'd with each other and AND'd with --file")
+rpf_filters_and_files()
+    var within: Buf[string] = buf()
+
+    within.push("tests_two")
+    assert_eq(rpf_names(selected_in(rpf_tests(), filters_of(["alpha", "carol"]), within)), "carol alpha_too ")
+    assert_eq(rpf_names(selected_in(rpf_tests(), filters_of(["bravo", "carol"]), within)), "carol ")
+    assert(selected_in(rpf_tests(), filters_of(["bravo"]), within).is_empty(), "bravo is not in tests_two")
+
+@test("rpf: a refused program is kept by any of the filters, once")
+rpf_refused_programs_take_every_filter()
+    var files: Buf[string] = buf()
+
+    files.push("/r/tests/refused/one.sysl")
+    files.push("/r/tests/refused/two.sysl")
+    files.push("/r/tests/refused/three.sysl")
+
+    assert_eq(selected_refused(files, filters_of(["one", "three"])).len(), 2)
+    assert_eq(selected_refused(files, filters_of(["thr", "three", "two"])).len(), 2)
+    assert_eq(selected_refused(files, filters_of(["refused/", "two"])).len(), 3)
+    assert_eq(selected_refused(files, filters_of(["zzz", "two"]))[0], "/r/tests/refused/two.sysl")
+    assert_eq(selected_refused(files, buf()).len(), 3)
+    assert(selected_refused(files, filters_of(["zzz"])).is_empty(), "nothing")
+
+@test("rpf: test_matches still reads one pattern, and matches_any any of several")
+rpf_matches_any()
+    val t = rpf_test("alpha", "x/tests_one.sysl")
+
+    assert(matches_any(t, buf()), "no filter")
+    assert(matches_any(t, filters_of(["zzz", "lph"])), "the second")
+    assert(!matches_any(t, filters_of(["zzz", "yyy"])), "neither")
+    assert(test_matches(t, None), "no pattern")
+
+// -- the refusal --------------------------------------------------------------------------------------
+
+private rpf_refusal(args: []const string) -> string = repeated_flag_refusal(args).unwrap_or("")
+
+@test("rpf: every flag taking one value is refused when given twice, naming it and both values")
+rpf_every_single_flag()
+    for flag in ["--target", "--cc", "-o", "--bin", "--keep-binary", "--timeout", "--jobs", "--build-jobs",
+                 "-p", "-O", "--header", "--header-guard", "--emit-llvm", "--install-name",
+                 "--current-version", "--compatibility-version", "--soname", "--version-script", "--cpu",
+                 "--link", "--const-steps", "--frame-limit", "--stack-usage", "--error-limit", "--lto",
+                 "--profile-generate", "--profile-use", "--overflow", "-C", "-t", "-n", "-w", "-V", "--site",
+                 "--prefix", "--module", "--link-lib", "--include-as", "--shim"]
+        assert_eq(rpf_refusal([flag, "a", ".", flag, "b"]),
+                  s"$flag is given more than once ('a', then 'b') — it takes one value", flag)
+        assert_eq(rpf_refusal([flag, "a", "."]), "", s"$flag once")
+
+@test("rpf: two spellings of one flag are one flag, named by its short spelling")
+rpf_spellings_are_one_flag()
+    assert_eq(rpf_refusal(["-o", "x", "--output", "y"]), "-o is given more than once ('x', then 'y') — it takes one value")
+    assert_eq(rpf_refusal(["--out", "x", "-o", "y"]), "-o is given more than once ('x', then 'y') — it takes one value")
+    assert_eq(rpf_refusal(["--package", "a", "-p", "b"]), "-p is given more than once ('a', then 'b') — it takes one value")
+    assert_eq(rpf_refusal(["--title", "a", "-t", "b"]), "-t is given more than once ('a', then 'b') — it takes one value")
+    assert_eq(rpf_refusal(["-V", "1", "--docversion", "2"]), "-V is given more than once ('1', then '2') — it takes one value")
+
+@test("rpf: a joined spelling counts as the flag: -O2 -O3, --cpu=x --cpu y, --lto=thin --lto=full")
+rpf_joined_spellings()
+    assert_eq(rpf_refusal(["-O2", ".", "-O3"]), "-O is given more than once ('2', then '3') — it takes one value")
+    assert_eq(rpf_refusal(["-O2", "--optimize", "3"]), "-O is given more than once ('2', then '3') — it takes one value")
+    assert_eq(rpf_refusal(["-O", "1", "-Oz"]), "-O is given more than once ('1', then 'z') — it takes one value")
+    assert_eq(rpf_refusal(["--cpu=m1", "--cpu", "m2"]), "--cpu is given more than once ('m1', then 'm2') — it takes one value")
+    assert_eq(rpf_refusal(["--lto=thin", "--lto=full"]), "--lto is given more than once ('thin', then 'full') — it takes one value")
+    assert_eq(rpf_refusal(["--overflow=wrap", "--overflow", "trap"]),
+              "--overflow is given more than once ('wrap', then 'trap') — it takes one value")
+    assert_eq(rpf_refusal(["-O2", "-o", "x"]), "", "a level and an output are two flags")
+
+@test("rpf: the flags that accumulate may be given again")
+rpf_repeatable_flags_pass()
+    for flag in ["--filter", "--file", "--features", "--option", "--emit", "-D", "--define", "--include-path",
+                 "--link-path", "--lib", "-I", "--follow"]
+        assert_eq(rpf_refusal([flag, "a", ".", flag, "b"]), "", flag)
+
+    assert_eq(rpf_refusal(["-DA", "-DB", "--no-std-lib", "--debug", "--debug"]), "", "switches and joined defines")
+
+@test("rpf: an operand that spells a flag is the operand, not the flag")
+rpf_operands_are_not_flags()
+    assert_eq(rpf_refusal(["--filter", "-o", "-o", "x"]), "", "a filter for '-o', then one -o")
+    assert_eq(rpf_refusal(["-o", "--target", "--target", "a"]), "", "an output named '--target', then one --target")
+    assert_eq(rpf_refusal(["--filter", "--target", "--target", "a", "--target", "b"]),
+              "--target is given more than once ('a', then 'b') — it takes one value")
+
+@test("rpf: a program's own arguments after -- are not looked at")
+rpf_program_arguments_are_its_own()
+    assert_eq(rpf_refusal(["app.sysl", "--", "-o", "a", "-o", "b"]), "")
+    assert_eq(rpf_refusal(["-o", "a", "--", "-o", "b"]), "")
+
+@test("rpf: a flag with nothing after it is left to the command, which says so")
+rpf_a_missing_value_is_the_commands()
+    assert_eq(rpf_refusal(["--target", "a", "--target"]), "")
+
+// -- through the command line -------------------------------------------------------------------------
+
+// The status; standard output with every `Nms` made `Nms`; and standard error.
+private rpf_cli(args: []const string) -> (int, string, string)
+    var err: Buf[string] = buf()
+    var pieces: Buf[string] = buf()
+    val e = &err
+    val p = &pieces
+    val code = run_cli_reported(args, (line) -> p.push(line + "\n"), (line) -> e.push(line), (piece) -> p.push(piece))
+
+    flush_report()
+    (code, runner_timeless(join(pieces.view(), "")), join(err.view(), "\n"))
+end rpf_cli
+
+private rpf_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end rpf_write
+
+// A package of three tests in one file, names of one length so the rows line up the same however many
+// are kept.
+private rpf_package() -> string
+    val root = absolute_path(make_temp_dir("sysl-rpf").unwrap())
+
+    rpf_write(root, "sysl.hocon", "package { name = \"three\", version = \"0.1.0\" }\n")
+    rpf_write(root, "t.sysl", "@test\nalpha() = 0\n\n@test\nbravo() = 0\n\n@test\ncarol() = 0\n")
+    root
+end rpf_package
+
+@test("rpf: sysl test with two filters runs the tests of both, and the header counts them")
+rpf_cli_two_filters()
+    if !clx_ready() then return
+
+    val root = rpf_package()
+    val (code, out, err) = rpf_cli(["sysl", "test", root, "--filter", "carol", "--filter", "alpha"])
+
+    assert_eq(code, Fine, out + err)
+    assert_eq(out, s"running 2 tests of 3\n\n$root/t.sysl\n  ok    alpha  Nms\n  ok    carol  Nms\n\n2 passed, 0 failed — Nms\n")
+    remove_dir_all(root).unwrap_or(())
+end rpf_cli_two_filters
+
+@test("rpf: overlapping filters run a test once")
+rpf_cli_overlapping_filters()
+    if !clx_ready() then return
+
+    val root = rpf_package()
+    val (code, out, err) = rpf_cli(["sysl", "test", root, "--filter", "bravo", "--filter", "brav", "--filter", "o"])
+
+    assert_eq(code, Fine, out + err)
+    assert_eq(out, s"running 2 tests of 3\n\n$root/t.sysl\n  ok    bravo  Nms\n  ok    carol  Nms\n\n2 passed, 0 failed — Nms\n")
+    remove_dir_all(root).unwrap_or(())
+end rpf_cli_overlapping_filters
+
+@test("rpf: a filter matching nothing beside one that matches runs what the other matches")
+rpf_cli_dead_filter()
+    if !clx_ready() then return
+
+    val root = rpf_package()
+    val (code, out, err) = rpf_cli(["sysl", "test", root, "--filter", "zzz", "--filter", "bravo"])
+
+    assert_eq(code, Fine, out + err)
+    assert_eq(out, s"running 1 test of 3\n\n$root/t.sysl\n  ok    bravo  Nms\n\n1 passed, 0 failed — Nms\n")
+    assert_eq(err, "")
+
+    val (none, quiet, said) = rpf_cli(["sysl", "test", root, "--filter", "zzz", "--filter", "yyy"])
+
+    assert_eq(none, Fine, quiet + said)
+    assert_eq(said, "no test matches 'zzz' or 'yyy' — 3 to choose from")
+
+    val (named, _, in_file) = rpf_cli(["sysl", "test", root, "--filter", "zzz", "--filter", "yyy", "--file", "t"])
+
+    assert_eq(named, Fine, in_file)
+    assert_eq(in_file, "no test matches 'zzz' or 'yyy' in file 't' — 3 to choose from")
+    remove_dir_all(root).unwrap_or(())
+end rpf_cli_dead_filter
+
+@test("rpf: a refused program is run when any of the filters names it")
+rpf_cli_refused_program()
+    if !clx_ready() then return
+
+    val root = rpf_package()
+
+    rpf_write(root, "tests/refused/bad_call.sysl", "// error: nope\ncalls() -> int = nope()\n")
+
+    val (code, out, err) = rpf_cli(["sysl", "test", root, "--filter", "bad_call", "--filter", "alpha"])
+
+    assert_eq(code, Fine, out + err)
+    assert(out.starts_with("running 2 tests of 4\n"), out)
+    assert(out.contains("  ok    alpha"), out)
+    assert(out.contains("bad_call"), out)
+    assert(!out.contains("bravo"), out)
+    remove_dir_all(root).unwrap_or(())
+end rpf_cli_refused_program
+
+@test("rpf: at a workspace root, two filters run each member's tests that either names")
+rpf_cli_workspace()
+    if !clx_ready() then return
+
+    val ws = absolute_path(make_temp_dir("sysl-rpf-ws").unwrap())
+
+    rpf_write(ws, "sysl.hocon", "workspace = [\"a\", \"b\"]\n")
+
+    for name in ["a", "b"]
+        rpf_write(ws, s"$name/sysl.hocon", s"package { name = \"$name\", version = \"0.1.0\" }\n")
+        rpf_write(ws, s"$name/t.sysl", s"@test\nkeep_$name() = 0\n\n@test\ndrop_$name() = 0\n")
+
+    val (code, out, err) = rpf_cli(["sysl", "test", ws, "--filter", "keep_a", "--filter", "keep_b"])
+
+    assert_eq(code, Fine, out + err)
+    assert(out.contains("  ok    keep_a"), out)
+    assert(out.contains("  ok    keep_b"), out)
+    assert(!out.contains("drop_"), out)
+    remove_dir_all(ws).unwrap_or(())
+end rpf_cli_workspace
+
+// One command line refused for `flag` given as `first`, then `second`: the status, nothing on standard
+// output, and the mistake with the usage under it on standard error.
+private rpf_refused(args: []const string, flag: string, first: string, second: string)
+    val (code, out, err) = rpf_cli(args)
+
+    assert_eq(code, Misused, flag)
+    assert_eq(out, "", flag)
+    assert(err.starts_with(s"Error: $flag is given more than once ('$first', then '$second') — it takes one value\nusage: "),
+           err)
+end rpf_refused
+
+@test("rpf: a repeated one-value flag is refused on every command, before anything is built")
+rpf_cli_refused_on_every_command()
+    rpf_refused(["sysl", "test", ".", "--target", "aarch64-macos", "--target", "x86_64-macos"], "--target", "aarch64-macos",
+                "x86_64-macos")
+    rpf_refused(["sysl", "test", ".", "--keep-binary", "/k/a", "--keep-binary", "/k/b"], "--keep-binary", "/k/a", "/k/b")
+    rpf_refused(["sysl", "test", ".", "--timeout", "5", "--timeout", "6"], "--timeout", "5", "6")
+    rpf_refused(["sysl", "test", ".", "-p", "a", "-p", "b", "--filter", "x", "--filter", "y"], "-p", "a", "b")
+    rpf_refused(["sysl", "build", ".", "-o", "/o/a", "--output", "/o/b"], "-o", "/o/a", "/o/b")
+    rpf_refused(["sysl", "build", ".", "--bin", "a", "--bin", "b"], "--bin", "a", "b")
+    rpf_refused(["sysl", "build", ".", "-O1", "-O2"], "-O", "1", "2")
+    rpf_refused(["sysl", "run", ".", "--cc", "clang", "--cc", "gcc", "--", "-o"], "--cc", "clang", "gcc")
+    rpf_refused(["sysl", "build-c", ".", "--header", "a.h", "--header", "b.h"], "--header", "a.h", "b.h")
+    rpf_refused(["sysl", "build-lib", ".", "-o", "one", "--output", "two"], "-o", "one", "two")
+    rpf_refused(["sysl", "emit-llvm", ".", "--target", "a", "--target", "b"], "--target", "a", "b")
+    rpf_refused(["sysl", "doc", ".", "--title", "A", "-t", "B"], "-t", "A", "B")
+    rpf_refused(["sysl", "prove", ".", "--overflow=wrap", "--overflow", "trap"], "--overflow", "wrap", "trap")
+    rpf_refused(["sysl", "import-c", "x.h", "--prefix", "a_", "--prefix", "b_"], "--prefix", "a_", "b_")
+end rpf_cli_refused_on_every_command
