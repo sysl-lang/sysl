@@ -489,6 +489,31 @@ print(b.view(), squares(4))
 [1, 20] [0, 1, 4, 9]
 ```
 
+### A range of a `Buf` is a range of its view
+
+**`b[lo..<hi]` is `b.view()[lo..<hi]`**, in every range form a slice takes. It is the same
+`[]const T`, keeps the same storage alive past a push, and traps past the count with the same words:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+var b: Buf[int] = buf()
+
+for i in 0..<5 do b.push(i * 10)
+
+val head = b[..<2]
+
+for i in 0..<20 do b.push(i)
+
+print(head, b[1..2], b[3..].len, b[..][4])
+```
+
+```output
+[0, 10] [10, 20] 22 40
+```
+
+[Arrays § Slicing](/reference/arrays/#slicing) gives the rule for a type of your own.
+
 ## It compares and renders as the sequence it holds
 
 A `Buf[T]` is the growable form of a `[]T`, so it answers `==` and `print` the way one does — both
