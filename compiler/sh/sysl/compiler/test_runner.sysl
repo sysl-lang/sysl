@@ -40,16 +40,17 @@ import sysl.time.{millis, monotonic, sleep, whole_millis, Duration}
 
 // What was asked of a run, beyond which tree to run.
 //
-// `filter` selects by substring against both the reported name and the key, so a module's tests can
-// be named by their module and one test by its own name. `fail_fast` stops at the first failure,
+// `filters` select by substring against both the reported name and the key, so a module's tests can
+// be named by their module and one test by its own name; a test any of them matches is run, and none
+// at all runs everything (`--filter`, repeatable, as Cargo's are). `fail_fast` stops at the first failure,
 // which is what someone iterating on one wants and the opposite of what someone reading a report
 // does -- hence a flag rather than a default either way. `show_output` (`--show-output`) prints what a
 // passing test printed under its row, as a failure's is; off, a pass shows only its row. `jobs` is how
 // many test processes may run at once (`run_selected`); one is a run of one at a time. `alone` are the
 // texts naming the tests that run with nothing beside them (a manifest's `test.alone`), each read as
-// `filter` is.
+// one of `filters` is.
 struct TestOptions
-    filter: Option[string]
+    filters: Buf[string]
     fail_fast: bool
     show_output: bool
     jobs: usize
@@ -774,8 +775,29 @@ test_matches(t: TTest, filter: Option[string]) -> bool = filter match
     None -> true
     Some(f) -> t.display.contains(f) || module_show(t.func).contains(f)
 
-// Those of a run's tests the filter keeps.
-selected_tests(tests: Buf[TTest], filter: Option[string]) -> Buf[TTest] = selected_in(tests, filter, buf())
+// Whether any of a run's filters keeps a test, where no filter at all keeps every test: repeated
+// `--filter`s are OR'd.
+matches_any(t: TTest, filters: Buf[string]) -> bool
+    if filters.is_empty() then return true
+
+    for f in filters
+        if test_matches(t, Some(f)) then return true
+
+    false
+end matches_any
+
+// The filters a run is given, as written: `filters_of(["a", "b"])` is `--filter a --filter b`.
+filters_of(texts: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in texts
+        out.push(item)
+
+    out
+end filters_of
+
+// Those of a run's tests the filters keep.
+selected_tests(tests: Buf[TTest], filters: Buf[string]) -> Buf[TTest] = selected_in(tests, filters, buf())
 
 // Whether `file` is any of the files `--file` named; no name at all means every file.
 file_in(file: string, within: Buf[string]) -> bool
@@ -800,13 +822,13 @@ file_named(file: string, named: string) -> bool
     false
 end file_named
 
-// Those of a run's tests the filter keeps, and, where `--file` named any, that were written in one of
-// them. A test is chosen once however many names reach its file.
-selected_in(tests: Buf[TTest], filter: Option[string], within: Buf[string]) -> Buf[TTest]
+// Those of a run's tests the filters keep, and, where `--file` named any, that were written in one of
+// them. A test is chosen once however many names or filters reach it.
+selected_in(tests: Buf[TTest], filters: Buf[string], within: Buf[string]) -> Buf[TTest]
     var out: Buf[TTest] = buf()
 
     for item in tests
-        if file_in(item.file, within) && test_matches(item, filter) then out.push(item)
+        if file_in(item.file, within) && matches_any(item, filters) then out.push(item)
 
     out
 end selected_in

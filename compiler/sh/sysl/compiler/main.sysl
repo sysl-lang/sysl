@@ -108,6 +108,14 @@ private run_cli_command(args: []const string, say: string -> unit, note: string 
             return Misused
         None -> ()
 
+    // And a flag that takes one value, given twice: the last one silently winning is how a run built
+    // or tested something other than what its line said (`repeated_flags.sysl`).
+    repeated_flag_refusal(args[2..<args.len]) match
+        Some(why) ->
+            note(OptionLead + why + "\n" + usage())
+            return Misused
+        None -> ()
+
     // `--help` and `--version` are options of every command, as the reference's parser has them,
     // answered wherever they are written up to a `--`, past which a program's own arguments start.
     // `doc` keeps its own `--help`, which prints its own usage.
@@ -952,7 +960,8 @@ private build_c_command(args: []const string, note: string -> unit) -> int
 
             i += 1
 
-            // Each of these is a value, so the last one given is the one taken, as `-o` twice is.
+            // Each of these takes one value; one given twice was refused before this command ran
+            // (`repeated_flag_refusal`).
             if flag == "--target" then named = Some(args[i])
             else if flag == "--cc" then cc = Some(args[i])
             else if flag == "--header" then header = Some(args[i])
@@ -1314,7 +1323,8 @@ private emit_typed_usage() -> string =
 // [--timeout <seconds>] [--target <name>] [--cc <path>] [-O<level>] <path>` --
 // the `@test` functions of a tree, built into one binary and run one process each, `--jobs` of them at
 // once, with `--build-jobs` of the build's compiles at once (`settled_build_jobs`). `--file` keeps the
-// tests written in the one file it names (`file_named`), beside whatever `--filter` keeps.
+// tests written in the one file it names (`file_named`), beside whatever `--filter` keeps. Both
+// repeat: a test runs when it is in any file named and any filter given matches it (`selected_in`).
 // `--show-output` prints what each passing test printed under its row (`test_row`).
 //
 // **The report is written as the run goes rather than at the end**, which is why it does not go
@@ -1326,7 +1336,7 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
                      report: string -> unit) -> int
     var named: Option[string] = None
     var cc: Option[string] = None
-    var filter: Option[string] = None
+    var filters: Buf[string] = buf()
     var within: Buf[string] = buf()
     var keep: Option[string] = None
     var fail_fast = false
@@ -1411,7 +1421,7 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
             else if flag == "--cc" then cc = Some(args[i])
             else if flag == "--file" then within.push(args[i])
             else if flag == "--keep-binary" then keep = Some(args[i])
-            else filter = Some(args[i])
+            else filters.push(args[i])
         else if args[i] == "--fail-fast"
             fail_fast = true
         else if args[i] == "--show-output"
@@ -1472,7 +1482,7 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
     remember_test_args(args)
 
     // `jobs` and the limit are settled per project, where its manifest is read (`test_project`).
-    val opts = TestOptions(filter, fail_fast, show_output, 0, buf())
+    val opts = TestOptions(filters, fail_fast, show_output, 0, buf())
     val asked = TestAsked(jobs, seconds, build_jobs)
 
     // A build child builds the one project the runner named: a workspace's members are the runner's
@@ -1732,7 +1742,7 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     compiling_started(file)
 
     val seconds =asked.seconds.unwrap_or(settings.timeout.unwrap_or(DefaultTestSeconds))
-    val opts = TestOptions(given.filter, given.fail_fast, given.show_output,
+    val opts = TestOptions(given.filters, given.fail_fast, given.show_output,
                            asked.jobs.unwrap_or(settings.jobs.unwrap_or(cpu_count())), settings.alone)
 
     // The link's clangs are held to `--build-jobs` (`settled_build_jobs`), and to the tests' count where
@@ -1801,12 +1811,12 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     end if
 
     // Asked before anything is linked, so a tree with nothing to run pays for no toolchain.
-    nothing_to_run(file, build.tests, run.files, opts.filter, within, note) match
+    nothing_to_run(file, build.tests, run.files, opts.filters, within, note) match
         Some(code) -> return code
         None -> ()
 
-    // Refused programs and no `@test` function the filter keeps: there is no binary to link.
-    if selected_in(build.tests, opts.filter, within).is_empty()
+    // Refused programs and no `@test` function the filters keep: there is no binary to link.
+    if selected_in(build.tests, opts.filters, within).is_empty()
         return tests_run(file, "", build.tests, opts, seconds, false, run, note, report, within, keep)
 
     // **A build child links nothing itself**: it hands the compiled suite to a fresh child and exits
@@ -1852,11 +1862,14 @@ end RefusedRun
 // Neither is a failure: a program is allowed to have no tests. A refused program is a test here.
 // `--file` naming no file that has a test is the same mistake as a filter matching nothing, and is
 // said the same way, with the file named.
-private nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filter: Option[string],
+//
+// **A filter matching nothing beside one that matches is no mistake**: repeated filters are OR'd, as
+// Cargo's are, and the header's count says how many were kept.
+private nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Buf[string],
                        within: Buf[string], note: string -> unit) -> Option[int]
     // **A binary's suite that has nothing chosen says nothing**: the filter was the whole command's,
     // and the package's suite has answered for it.
-    if chosen_binary_for(file).is_some() && selected_in(all, filter, within).is_empty()
+    if chosen_binary_for(file).is_some() && selected_in(all, filters, within).is_empty()
         return Some(Fine)
 
     if all.is_empty() && programs.is_empty()
@@ -1865,11 +1878,12 @@ private nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], fil
         return Some(Fine)
     end if
 
-    if selected_in(all, filter, within).is_empty() && selected_refused(programs, filter, within).is_empty()
+    if selected_in(all, filters, within).is_empty() && selected_refused(programs, filters, within).is_empty()
         val named = join(within.view(), "', '")
-        val asked = if within.is_empty() then s"'${filter.unwrap_or("")}'"
-                    else if filter.is_none() then s"in file '$named'"
-                    else s"'${filter.unwrap()}' in file '$named'"
+        val patterns = s"'${join(filters.view(), "' or '")}'"
+        val asked = if within.is_empty() then patterns
+                    else if filters.is_empty() then s"in file '$named'"
+                    else s"$patterns in file '$named'"
 
         note(s"no test matches $asked — ${all.len() + programs.len()} to choose from")
         return Some(Fine)
@@ -1901,7 +1915,7 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
                   within: Buf[string], keep: Option[string]) -> int
     compiling_done()
 
-    nothing_to_run(file, all, run.files, opts.filter, within, note) match
+    nothing_to_run(file, all, run.files, opts.filters, within, note) match
         Some(code) -> return code
         None -> ()
 
@@ -1927,8 +1941,8 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
             None -> ()
     end if
 
-    val chosen = selected_in(all, opts.filter, within)
-    val picked = selected_refused(run.files, opts.filter, within)
+    val chosen = selected_in(all, opts.filters, within)
+    val picked = selected_refused(run.files, opts.filters, within)
     var judged: Buf[Outcome] = buf()
 
     for item in picked
