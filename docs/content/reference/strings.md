@@ -1409,6 +1409,39 @@ one direction and free in the other.
 | NUL-terminated | no | privately | no | no |
 | usable without an allocator | no | no | `&str` yes | yes |
 
+## Bytes that are not text
+
+Because a `string` is always well-formed UTF-8, a string literal cannot hold a byte that is not part
+of a character: its `\xNN` stops at `\x7F`, and above that the refusal names the form that can.
+
+```sysl
+val input = "a\xFFb"
+```
+
+```error
+'\xFF' is not UTF-8 — a string holds well-formed UTF-8; write b"\xFF" for bytes
+```
+
+That form is the [byte string](/reference/lexical/#byte-strings), `b"…"`: a `[]const u8` of exactly
+the bytes written, laid down as constant data and viewed in place like a string literal. It is the
+literal for a decoder's malformed input, a file's magic number or a protocol frame, and it compares
+with bytes made at run time as any two views do:
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+var got: Buf[u8] = buf()
+
+got.push(0x7F)
+got.push('E')
+print(got.view() == b"\x7FE", from_utf8(b"a\xFFb").is_err(), from_utf8(b"caf\xC3\xA9").unwrap())
+```
+
+```output
+true true café
+```
+
 ---
 
 Next: [traits](/reference/traits/).

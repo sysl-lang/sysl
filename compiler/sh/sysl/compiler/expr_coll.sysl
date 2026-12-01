@@ -28,11 +28,12 @@ private length_fault(cx: &Analyzer, span: Span, message: string, symbolic: bool)
     cx.fault(span, message)
 end length_fault
 
-// A string literal where a `[N]u8` is wanted: the literal's UTF-8 bytes, one element each, as the
-// array literal they spell. It is an array literal from here on, so it folds to constant data
-// wherever one of byte literals does. `None` when the position does not want a byte array, and the
-// literal stays a `string`.
-bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type]) -> Option[TExpr]
+// A string literal, or a byte string, where a `[N]u8` is wanted: the literal's bytes, one element
+// each, as the array literal they spell. It is an array literal from here on, so it folds to
+// constant data wherever one of byte literals does. `None` when the position does not want a byte
+// array, and the literal stays what it was. `what` names the literal in a refusal.
+bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type],
+              what: string) -> Option[TExpr]
     if expected.is_none() then return None
 
     val want = expected.unwrap()
@@ -44,9 +45,11 @@ bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type]) -
             val bytes = text.bytes
 
             if !extents_agree(int(bytes.len), buf(), n, term)
-                length_fault(cx, span, s"this string literal is ${bytes.len} bytes and " +
-                             s"${type_show(want)} holds ${extent_text(n, term)} — a string literal " +
-                             "fills a byte array only when its UTF-8 length is exactly the array's",
+                val length = if what == "string literal" then "UTF-8 length" else "length"
+
+                length_fault(cx, span, s"this ${what} is ${bytes.len} bytes and " +
+                             s"${type_show(want)} holds ${extent_text(n, term)} — a ${what} " +
+                             s"fills a byte array only when its ${length} is exactly the array's",
                              !term.is_empty())
                 return Some(bad_expr(span))
             end if
@@ -59,6 +62,24 @@ bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type]) -
             Some(TExpr(span, TArrayLit(ts, Array(int(bytes.len), *elem, buf()))))
         _ -> None
 end bytes_literal
+
+// `b"..."` -- its bytes as a read-only view, `[]const u8`, the type `"...".bytes` reads as. The
+// elements are constants and the view is read-only, so the array is laid down once as constant data
+// and viewed in place: nothing is allocated and nothing is dropped (`emit_expr.sysl`'s
+// `read_only_literal`), and a module `val` folds to data. Where a `[N]u8` is wanted it fills the
+// array, as a string literal does.
+byte_string(cx: &Analyzer, span: Span, bytes: string, expected: Option[Type]) -> TExpr
+    bytes_literal(cx, span, bytes, expected, "byte string") match
+        Some(filled) -> return filled
+        None -> ()
+
+    var ts: Buf[TExpr] = buf()
+
+    for b in bytes.bytes
+        ts.push(TExpr(span, TIntLit(from_int(long(b)), byte_type())))
+
+    TExpr(span, TBufLit(ts, Slice(byte_type(), true)))
+end byte_string
 
 array_literal(cx: &Analyzer, span: Span, elems: Buf[Expr], expected: Option[Type]) -> TExpr
     // **An element of `volatile T` is storage, and what goes into it is a `T` value**, so the

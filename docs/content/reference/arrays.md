@@ -344,6 +344,19 @@ print(e[0], e[1], nl[0], nl[1])
 data: on a bare-metal target it is laid into `.rodata` or `.data` with nothing run before the first
 statement, exactly as `[77, 83, …]` would be.
 
+A field whose bytes are not text — a magic number with a byte above 0x7F — is written as a
+[byte string](/reference/lexical/#byte-strings), which fills a `[N]u8` by the same rule:
+
+```sysl
+val magic: [4]u8 = b"\x89PNG"
+
+print(magic[0], magic[1])
+```
+
+```output
+137 80
+```
+
 **The length has to match exactly, either way.** A shorter literal is not padded, because what the
 rest should hold — spaces, NULs — is the format's to say, not the language's:
 

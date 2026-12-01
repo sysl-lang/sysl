@@ -4,7 +4,7 @@ import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.math.bigint.{from_int, to_string, to_string_radix}
 import sysl.slices.contains
-import sysl.text.{from_utf8_unchecked, join}
+import sysl.text.{from_utf8_unchecked, join, str_builder}
 
 // A declaration written back out as the source line a reader of an API reference wants to see --
 // the signature `sysl doc` prints above each symbol's prose.
@@ -107,6 +107,7 @@ doc_expr_text(e: Expr) -> string = *e.kind match
     FloatLit(text, suffix) -> s"${text}${suffix}"
     BoolLit(v) -> if v then "true" else "false"
     StrLit(v) -> doc_string_text(v)
+    BytesLit(v) -> doc_bytes_text(v)
     CharLit(c) -> s"'${doc_char_text(c)}'"
     NullLit -> "null"
     UnitLit -> "()"
@@ -177,6 +178,28 @@ doc_string_text(v: string) -> string
 
     out + v[from..<b.len] + "\""
 end doc_string_text
+
+// A byte string as it would have to be written in source: `b"a\xFF\n"`. Every byte from 0x80 up is
+// a `\xNN`, since the bytes need not be UTF-8 and a run of them copied out could make text that is
+// not; below that, the escapes a string default takes.
+doc_bytes_text(v: string) -> string
+    var out = str_builder()
+
+    out.push("b\"")
+
+    for c in v.bytes
+        if c >= 0x80 then
+            out.push(f"\\x${c}%02X")
+        elif c == u8('"') then
+            out.push("\\\"")
+        else
+            doc_escaped_char(char(c)) match
+                Some(e) -> out.push(e)
+                None -> out.push_char(char(c))
+
+    out.push_char('"')
+    out.finish()
+end doc_bytes_text
 
 // The escape shared by a character and a string literal, or `None` where the character stands for
 // itself. The quote each form closes on is the caller's business.
