@@ -766,7 +766,9 @@ private hoist_type_name(a: &Analysis, scope: Scope, span: Span, name: string, vi
     val key = decl_key(a, scope, plain, vis)
 
     if type_name_taken(a, key, name) && type_contested(a, scope, vis, key) then
-        a.fault(scope, span, type_taken_message(kind, name))
+        a.tables.types.get(key) match
+            Some(prior) -> a.fault_redeclared(scope, span, type_taken_message(kind, name), prior.scope, prior.span)
+            None -> a.fault(scope, span, type_taken_message(kind, name))
         return
 
     kind match
@@ -846,7 +848,9 @@ private hoist_value(a: &Analysis, scope: Scope, span: Span, name: string, typ: O
     // A second constant of one name is the duplicate it is, and said the way a second type is; a
     // constant meeting a name something else holds is told what holds it.
     if holder.is_some() then
-        a.fault(scope, span, value_taken_message(a, key, name, what))
+        val prior = value_decl_of(a, key).unwrap()
+
+        a.fault_redeclared(scope, span, value_taken_message(a, key, name, what), prior.scope, prior.span)
         return
     end if
 
@@ -896,13 +900,16 @@ private contested(a: &Analysis, scope: Scope, vis: Visibility, key: string) -> b
     !(is_file_private(vis) && is_file_private(value_vis_of(a, key)))
 end contested
 
-private value_scope_of(a: &Analysis, key: string) -> Option[Scope]
-    if a.tables.consts.has(key) then return Some(a.tables.consts.get(key).unwrap().scope)
-    if a.tables.vals.has(key) then return Some(a.tables.vals.get(key).unwrap().scope)
-    if a.tables.extern_vars.has(key) then return Some(a.tables.extern_vars.get(key).unwrap().scope)
+private value_scope_of(a: &Analysis, key: string) -> Option[Scope] = value_decl_of(a, key).map(d -> d.scope)
+
+// The declaration that holds a name standing for storage, where one does.
+value_decl_of(a: &Analysis, key: string) -> Option[ValueDecl]
+    if a.tables.consts.has(key) then return a.tables.consts.get(key)
+    if a.tables.vals.has(key) then return a.tables.vals.get(key)
+    if a.tables.extern_vars.has(key) then return a.tables.extern_vars.get(key)
 
     None
-end value_scope_of
+end value_decl_of
 
 private value_vis_of(a: &Analysis, key: string) -> Visibility
     if a.tables.consts.has(key) then return a.tables.consts.get(key).unwrap().vis
@@ -935,9 +942,11 @@ private hoist_extern(a: &Analysis, scope: Scope, span: Span, d: ExternDecl)
         return
 
     if a.tables.funcs.has(base) then
-        a.fault(scope, span, s"'${d.name}' is already declared as a function, so this 'extern' " +
+        val first = a.tables.funcs.get(base).unwrap()
+
+        a.fault_redeclared(scope, span, s"'${d.name}' is already declared as a function, so this 'extern' " +
                 "would overload it — what tells overloads of an 'extern' apart is the symbol each " +
-                "names, and a sysl function declares no symbol")
+                "names, and a sysl function declares no symbol", first.scope, first.span)
 
         // **And it is still the ordinary duplicate** where the two lists cannot be told apart, the
         // one namespace being shared -- said after the extern's own account of why, as the
@@ -948,14 +957,18 @@ private hoist_extern(a: &Analysis, scope: Scope, span: Span, d: ExternDecl)
             val other = a.tables.funcs.get(funcs[i])
 
             if other.is_some() && same_params(d.params, other.unwrap().decl.params) then
-                a.fault(scope, span, s"function '${d.name}' is already declared" +
-                        differing_results(d.ret_type, other.unwrap().decl.ret_type))
+                a.fault_redeclared(scope, span, s"function '${d.name}' is already declared" +
+                                   differing_results(d.ret_type, other.unwrap().decl.ret_type),
+                                   other.unwrap().scope, other.unwrap().span)
                 return
 
         return
 
     if a.tables.extern_vars.has(base) then
-        a.fault(scope, span, s"'${d.name}' is already declared as an 'extern' variable")
+        val held = a.tables.extern_vars.get(base).unwrap()
+
+        a.fault_redeclared(scope, span, s"'${d.name}' is already declared as an 'extern' variable", held.scope,
+                           held.span)
         return
 
     // **Two `extern`s of one name are two functions exactly when they name two symbols**, and then
@@ -967,24 +980,27 @@ private hoist_extern(a: &Analysis, scope: Scope, span: Span, d: ExternDecl)
 
     for item in siblings
         val other = a.tables.externs.get(item).unwrap()
+        val home = a.tables.extern_scopes.get(item).unwrap()
 
         if !clash && extern_symbol(other) == extern_symbol(d) then
-            a.fault(scope, span, s"'${d.name}' is already declared as an 'extern' for the symbol " +
+            a.fault_redeclared(scope, span, s"'${d.name}' is already declared as an 'extern' for the symbol " +
                     s"'${extern_symbol(other)}' — two declarations of one name are two functions, " +
                     "and one C function cannot be two. Overloads of an 'extern' are told apart by " +
                     "the symbol each names, so give this one a symbol of its own or take its " +
-                    "address and 'ptr_cast' it where the other signature is wanted")
+                    "address and 'ptr_cast' it where the other signature is wanted", home.scope, home.span)
             clash = true
 
     for item in siblings
         val other = a.tables.externs.get(item).unwrap()
+        val home = a.tables.extern_scopes.get(item).unwrap()
 
         if same_params(d.params, other.params) then
-            a.fault(scope, span, s"function '${d.name}' is already declared" +
-                    differing_results(d.ret_type, other.ret_type))
+            a.fault_redeclared(scope, span, s"function '${d.name}' is already declared" +
+                               differing_results(d.ret_type, other.ret_type), home.scope, home.span)
             clash = true
         else if overlapping_lists(d.params, d.variadic, other.params, other.variadic) then
-            a.fault(scope, span, indistinguishable_lists(base, d.params, other.params))
+            a.fault_redeclared(scope, span, indistinguishable_lists(base, d.params, other.params), home.scope,
+                               home.span)
             clash = true
 
     if clash then return
@@ -1333,13 +1349,18 @@ private hoist_func(a: &Analysis, scope: Scope, span: Span, d: FuncDecl)
     val holder = value_name_holder(a, base)
 
     if holder.is_some() then
-        a.fault(scope, span, s"'${d.name}' is already declared as ${holder.unwrap()}")
+        val held = value_decl_of(a, base).unwrap()
+
+        a.fault_redeclared(scope, span, s"'${d.name}' is already declared as ${holder.unwrap()}", held.scope,
+                           held.span)
         return
 
     if a.tables.externs.has(base) then
-        a.fault(scope, span, s"'${d.name}' is already declared as an 'extern', which this would " +
+        val home = a.tables.extern_scopes.get(base).unwrap()
+
+        a.fault_redeclared(scope, span, s"'${d.name}' is already declared as an 'extern', which this would " +
                 "overload — what tells overloads of an 'extern' apart is the symbol each names, " +
-                "and a sysl function declares no symbol")
+                "and a sysl function declares no symbol", home.scope, home.span)
         return
 
     // **Every declaration already in the set is one some call site sees beside this one**: a
@@ -1352,9 +1373,12 @@ private hoist_func(a: &Analysis, scope: Scope, span: Span, d: FuncDecl)
     // and a second would be filed under a key of its own and silently never run. Asked before the
     // pair is compared, since whichever way the two differ the answer is the same.
     if d.name == "main" && !siblings.is_empty()
-        a.fault(scope, span, "'main' is where a program starts, so there is one — a second " +
-                "declaration of it would overload the name, and a program has one beginning rather " +
-                "than a set of them")
+        val message = "'main' is where a program starts, so there is one — a second declaration of it " +
+            "would overload the name, and a program has one beginning rather than a set of them"
+
+        a.tables.funcs.get(siblings[0]) match
+            Some(first) -> a.fault_redeclared(scope, span, message, first.scope, first.span)
+            None -> a.fault(scope, span, message)
         return
 
     var clash = false
@@ -1363,12 +1387,14 @@ private hoist_func(a: &Analysis, scope: Scope, span: Span, d: FuncDecl)
         val other = a.tables.funcs.get(item)
 
         if other.is_some() then
-            if same_params(d.params, other.unwrap().decl.params) then
-                a.fault(scope, span, s"function '${d.name}' is already declared" +
-                        differing_result(d, other.unwrap().decl))
+            val first = other.unwrap()
+
+            if same_params(d.params, first.decl.params) then
+                a.fault_redeclared(scope, span, s"function '${d.name}' is already declared" +
+                                   differing_result(d, first.decl), first.scope, first.span)
                 clash = true
-            else if overlapping(d, other.unwrap().decl) then
-                a.fault(scope, span, indistinguishable(plain, d, other.unwrap().decl))
+            else if overlapping(d, first.decl) then
+                a.fault_redeclared(scope, span, indistinguishable(plain, d, first.decl), first.scope, first.span)
                 clash = true
 
     if clash then return
