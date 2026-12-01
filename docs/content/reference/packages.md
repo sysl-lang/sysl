@@ -3641,10 +3641,11 @@ with Cargo:
 
 - a test calls `harness`, `harness` calls `cc`, and the call reaches `cc`'s code;
 - module state is two copies: a `var` the test bumps is not the one `harness` sees;
-- a type is two types. A `Token` from `harness`'s `cc` is not the test's `Token`, and the two print
-  alike, `declared sh.b8.cc.Token but the value is sh.b8.cc.Token` — a harness meant to hand values
-  back to the test takes and returns what both sides share (integers, strings, the standard module's
-  types);
+- a type is two types. A `Token` from `harness`'s `cc` is not the test's `Token`, and since the two
+  are spelled alike a diagnostic says where each came from: `declared sh.b8.cc.Token (from the package
+  being built) but the value is sh.b8.cc.Token (from the dependency 'cc')`. A harness meant to hand
+  values back to the test takes and returns what both sides share (integers, strings, the standard
+  module's types);
 - an `@export`ed symbol is defined twice and refused, as one symbol with two definitions.
 
 From the command line:

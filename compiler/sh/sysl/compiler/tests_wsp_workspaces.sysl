@@ -452,24 +452,140 @@ wsp_dev_cycle_tests()
         wsp_drop([ws])
 end wsp_dev_cycle_tests
 
-@test("wsp: and the dependency's copy is a package of its own, its types not the test's")
-wsp_dev_cycle_second_copy()
-    if !wsp_ready() then return
+// The dev cycle with `harness` handing back its own copy's `Token` three ways, and a test file of `cc`
+// whose body is `body`: what `sysl test` of `cc` says, asserted to have failed. **The two copies'
+// names print alike**, so each diagnostic naming both says which package each came from.
+private wsp_second_copy_said(module_name: string, dir: string, body: string) -> string
+    val ws = wsp_dev_cycle(module_name, dir)
 
-    val ws = wsp_dev_cycle("sh.b8.cc", "sh/b8/cc")
-
-    wsp_write(ws, "harness/hx/token.sysl", "module hx\n\nimport sh.b8.cc.{compile, Token}\n\n" +
-        "token_of(n: int) -> Token = compile(n)\n")
-    wsp_write(ws, "cc/sh/b8/cc/tests_token.sysl", "module sh.b8.cc\n@tests\n\nimport hx.token_of\n\n" +
-        "@test(\"same type\")\nsame_type()\n    val t: Token = token_of(4)\n    assert_eq(t.n, 8)\n")
+    wsp_write(ws, s"cc/$dir/shape.sysl", s"module $module_name\n\nenum Shape\n    Circle(r: int)\n    Dot\n")
+    wsp_write(ws, "harness/hx/token.sysl", s"module hx\n\nimport sysl.buf.{Buf, buf}\nimport $module_name.{compile, Token, Shape}\n\n" +
+        "token_of(n: int) -> Token = compile(n)\n\ntake_there(t: Token) -> int = t.n\n\n" +
+        "tokens_there() -> Buf[Token]\n    var b: Buf[Token] = buf()\n    b.push(compile(1))\n    b\n\n" +
+        "shape_of() -> Shape = Shape.Circle(2)\n\nmaybe_token() -> Option[Token] = Some(compile(1))\n")
+    wsp_write(ws, s"cc/$dir/tests_token.sysl", s"module $module_name\n@tests\n\n" +
+        "import sysl.buf.Buf\nimport hx.{token_of, take_there, tokens_there, shape_of, maybe_token}\n\n" +
+        s"@test(\"same type\")\nsame_type()\n$body\n")
 
     val got = wsp_cli(["sysl", "test", s"$ws/cc"])
 
     assert_eq(got.0, Failed, got.1)
-    assert(got.1.index_of("cannot initialize 't': declared sh.b8.cc.Token but the value is " +
-        "sh.b8.cc.Token").is_some(), got.1)
     wsp_drop([ws])
+    got.1
+end wsp_second_copy_said
+
+@test("wsp: and the dependency's copy is a package of its own, its types not the test's")
+wsp_dev_cycle_second_copy()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc", "    val t: Token = token_of(4)\n    assert_eq(t.n, 8)")
+
+    assert(said.index_of("cannot initialize 't': declared sh.b8.cc.Token (from the package being built) " +
+        "but the value is sh.b8.cc.Token (from the dependency 'cc')").is_some(), said)
 end wsp_dev_cycle_second_copy
+
+@test("wsp: and an argument of the other copy's type says which package each came from")
+wsp_dev_cycle_second_copy_argument()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc", "    assert_eq(take_there(Token(3)), 3)")
+
+    assert(said.index_of("'t' of 'hx.take_there' is sh.b8.cc.Token (from the dependency 'cc'), but " +
+        "sh.b8.cc.Token (from the package being built) was given").is_some(), said)
+end wsp_dev_cycle_second_copy_argument
+
+@test("wsp: and so does a function returning the other copy's type")
+wsp_dev_cycle_second_copy_return()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc", "    assert_eq(mine().n, 8)\n\nmine() -> Token = token_of(4)")
+
+    assert(said.index_of("function 'sh.b8.cc.mine' should return sh.b8.cc.Token (from the package being " +
+        "built), but its body yields sh.b8.cc.Token (from the dependency 'cc')").is_some(), said)
+end wsp_dev_cycle_second_copy_return
+
+@test("wsp: and so does a generic type whose argument is the twice-declared one")
+wsp_dev_cycle_second_copy_generic()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc", "    val b: Buf[Token] = tokens_there()\n    assert_eq(b.len(), 1)")
+
+    assert(said.index_of("cannot initialize 'b': declared Buf[sh.b8.cc.Token (from the package being built)] " +
+        "but the value is Buf[sh.b8.cc.Token (from the dependency 'cc')]").is_some(), said)
+end wsp_dev_cycle_second_copy_generic
+
+@test("wsp: and a module named as the member is, its two copies told apart the same way")
+wsp_dev_cycle_second_copy_short_module()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("cc", "cc", "    val t: Token = token_of(4)\n    assert_eq(t.n, 8)")
+
+    assert(said.index_of("cannot initialize 't': declared cc.Token (from the package being built) " +
+        "but the value is cc.Token (from the dependency 'cc')").is_some(), said)
+end wsp_dev_cycle_second_copy_short_module
+
+@test("wsp: and an enum variant's arm naming the other copy's enum names both enums")
+wsp_dev_cycle_second_copy_variant_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = shape_of() match\n        Shape.Circle(r) -> r\n        _ -> 0\n    assert_eq(k, 2)")
+
+    assert(said.index_of("pattern is sh.b8.cc.Shape (from the package being built) but the value is " +
+        "sh.b8.cc.Shape (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_variant_arm
+
+@test("wsp: and a struct's positional arm naming the other copy's struct names both")
+wsp_dev_cycle_second_copy_positional_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = token_of(1) match\n        Token(n) -> n\n    assert_eq(k, 2)")
+
+    assert(said.index_of("'Token(…)' is a pattern of sh.b8.cc.Token (from the package being built), but the " +
+        "value is a sh.b8.cc.Token (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_positional_arm
+
+@test("wsp: and so does a struct's arm by field name")
+wsp_dev_cycle_second_copy_named_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = token_of(1) match\n        Token { n } -> n\n    assert_eq(k, 2)")
+
+    assert(said.index_of("'Token{…}' is a pattern of sh.b8.cc.Token (from the package being built), but the " +
+        "value is a sh.b8.cc.Token (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_named_arm
+
+@test("wsp: and so does the struct's arm nested in an Option's")
+wsp_dev_cycle_second_copy_nested_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = maybe_token() match\n        Some(Token(n)) -> n\n        _ -> 0\n    assert_eq(k, 2)")
+
+    assert(said.index_of("'Token(…)' is a pattern of sh.b8.cc.Token (from the package being built), but the " +
+        "value is a sh.b8.cc.Token (from the dependency 'cc')\n").is_some(), said)
+end wsp_dev_cycle_second_copy_nested_arm
+
+@test("wsp: and an arm naming a struct of another name is refused as before")
+wsp_dev_cycle_second_copy_other_arm()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc",
+        "    val k = token_of(1) match\n        Other(n) -> n\n    assert_eq(k, 2)\n\nstruct Other\n    n: int")
+
+    assert(said.index_of("'Other(…)' does not match a sh.b8.cc.Token value\n").is_some(), said)
+end wsp_dev_cycle_second_copy_other_arm
+
+@test("wsp: and a message whose names already differ says them as before")
+wsp_dev_cycle_second_copy_names_differ()
+    if !wsp_ready() then return
+
+    val said = wsp_second_copy_said("sh.b8.cc", "sh/b8/cc", "    val x: int = token_of(1)\n    assert_eq(x, 2)")
+
+    assert(said.index_of("cannot initialize 'x': declared int but the value is sh.b8.cc.Token\n").is_some(), said)
+end wsp_dev_cycle_second_copy_names_differ
 
 @test("wsp: and an exported symbol of the member is defined twice, and refused")
 wsp_dev_cycle_export_twice()
@@ -483,8 +599,9 @@ wsp_dev_cycle_export_twice()
     val got = wsp_cli(["sysl", "test", s"$ws/cc"])
 
     assert_eq(got.0, Failed, got.1)
-    assert(got.1.index_of("'b8_cc_answer' is exported by 'sh.b8.cc.answer' and 'sh.b8.cc.answer' — one " +
-        "symbol is one definition, and the linker has no way to tell which was meant").is_some(), got.1)
+    assert(got.1.index_of("'b8_cc_answer' is exported by 'sh.b8.cc.answer' (from the dependency 'cc') and " +
+        "'sh.b8.cc.answer' (from the package being built) — one symbol is one definition, and the linker " +
+        "has no way to tell which was meant").is_some(), got.1)
     wsp_drop([ws])
 end wsp_dev_cycle_export_twice
 
@@ -780,6 +897,27 @@ wsp_same_symbol_member_or_fetched()
     assert_eq(symbol, wsp_double_symbol(as_fetched.1))
     wsp_drop([ws, alone])
 end wsp_same_symbol_member_or_fetched
+
+@test("wsp: two majors of one package declare one path twice, and a diagnostic names each major")
+wsp_two_majors_told_apart()
+    if !wsp_ready() then return
+
+    val ws = wsp_temp("sysl-wsp-majors")
+    val text = "struct Token\n    n: int\n\nmake(n: int) -> Token = Token(n)"
+
+    wsp_write(ws, "sysl.hocon", wsp_package("app", wsp_deps(s"${wsp_git("json", "github.com/e/json", "1.0.0")}, " +
+        "json2 { git = \"github.com/e/json/v2\", version = \"2.0.0\", mount = \"json2\" }")))
+    wsp_write(ws, "main.sysl", "val t: json.Token = json2.json.make(1)\nprint(t.n)\n")
+    wsp_vendored(ws, "github.com/e/json", "1.0.0", "json", text)
+    wsp_vendored(ws, "github.com/e/json/v2", "2.0.0", "json", text)
+
+    val got = wsp_cli(["sysl", "build", ws, "-o", s"$ws/app"])
+
+    assert_eq(got.0, Failed, got.1)
+    assert(got.1.index_of("cannot initialize 't': declared json.Token (from the dependency 'github.com.e.json') " +
+        "but the value is json.Token (from the dependency 'github.com.e.json.v2')").is_some(), got.1)
+    wsp_drop([ws])
+end wsp_two_majors_told_apart
 
 // -- the commands ---------------------------------------------------------------------------------
 
