@@ -92,6 +92,64 @@ true
 **An offset past the end answers `None` rather than trapping**, which is what makes the loop above
 safe: at the last element `k + 1` is the length, and beyond it is anything at all.
 
+### Element queries
+
+The five questions asked by equality are members too, through the trait `Elements[T]`: every slice
+and every array answers `contains(x)`, `index_of(x)` and `last_index_of(x)` for one element, and
+`starts_with(prefix)` and `ends_with(suffix)` for a run of them — the same five a
+[`Buf`](/library/buf/) answers, under the same names, so a buffer and the view it holds read alike.
+No import is needed, and a writable `[]T` reaches them through its read-only view:
+
+```sysl
+struct Point derives Eq
+    x: int
+    y: int
+
+val xs = [3, 1, 3, 2]
+var store = [5, 6]
+val ys: []int = store[..]
+val ps: []const Point = [Point(0, 0), Point(1, 2)]
+
+print(xs.contains(2), xs.index_of(3), xs.last_index_of(3), xs.index_of(9))
+print(xs.starts_with([3, 1]), xs.ends_with([2]), ys.contains(6), ps.contains(Point(1, 2)))
+```
+
+```output
+true Some(0) Some(2) None
+true true true true
+```
+
+**A `[]const u8` has both kinds of search.** `sysl.text`'s `Search` gives it `contains`, `index_of`
+and `last_index_of` that look for a **run** of bytes, and these give it the ones that look for one
+byte. A type's members are one set whoever wrote them
+([`reference/traits.md`](/reference/traits/#a-shape-and-a-type-of-that-shape)), so each call reaches
+the one its argument is for — a bare integer literal is a byte, and `[]` is the empty run. Where both
+take the same `[]const u8`, as `starts_with` and `ends_with` do, the byte search answers:
+
+```sysl
+val b = "abcb".bytes
+
+print(b.contains(u8('c')), b.contains(100), b.index_of(98), b.last_index_of(u8('b')))
+print(b.contains("cb".bytes), b.index_of("cb".bytes), b.starts_with("ab".bytes), b.contains([]))
+```
+
+```output
+true false Some(1) Some(3)
+true Some(2) true true
+```
+
+A generic body bounded by `Eq` reaches the element search at every element type, `u8` included:
+
+```sysl
+holds[T: Eq](xs: []const T, x: T) -> bool = xs.contains(x)
+
+print(holds("abc".bytes, u8('c')), holds([4, 5], 6))
+```
+
+```output
+true false
+```
+
 ## Comparing and rearranging
 
 ```sysl

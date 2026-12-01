@@ -77,6 +77,15 @@ sysl run hello.sysl
 `run` parses and checks the source, emits textual LLVM IR, has `clang` assemble and link it, and
 runs the binary.
 
+**A project with several executables runs one**: the one `--bin <name>` names, else the one the
+manifest's `default_run` names, else the first its `binaries` block names, else the only one. With
+several and nothing saying which, `run` is refused, listing them
+([packages](/reference/packages/#picking-one)):
+
+```bash
+sysl run . --bin emu -- rom.bin
+```
+
 **The program does not outlive `run`.** Ctrl-C at a terminal reaches both, as it reaches every
 process in the foreground job. A signal sent to the runner alone — `kill` of a `sysl run p &`, a
 job scheduler giving up on it, even `SIGKILL` — ends the program too: a binary built for `run`
@@ -247,6 +256,15 @@ For a **directory**, the executable goes *inside* it, named after it. `sysl buil
 `sysl build fmt` and `sysl build ../fmt` name the same project, and all three write `fmt/fmt`, so
 the result does not depend on the directory you run the command from.
 
+**A project with several executables** — `bin/<name>.sysl` files, or a `binaries` block
+([packages](/reference/packages/#a-package-may-build-several-executables)) — has every one built by a
+bare `build`, each inside the project under its own name. `--bin <name>` builds one, and is what `-o`
+needs where there are several:
+
+```bash
+sysl build . --bin asm -o out/asm
+```
+
 **`--emit config` and `--emit config:<package>`** report the generated C configuration headers
 (`sysl/<package>.h`, see [packages](/reference/packages/)) the build wrote: one `wrote <path>` line each,
 on stderr, after the build has run, so what is shown is what it used. They accept a comma-separated
@@ -355,7 +373,7 @@ is module storage here and is refused by `emit-llvm`, `build` and `run`. It is t
 handed, carrying the target's `target datalayout` as well as its `target triple`, before any
 optimization: it is the same at every `-O` level and under `--lto`. The file is written before clang
 runs, so a module clang rejects can still be read; a directory that is not there is made, as it is for
-the archive and the header, and given twice the last `--emit-llvm` is the one written.
+the archive and the header. `--emit-llvm` given twice is refused, as `-o` given twice is.
 
 #### A shared library
 
@@ -450,6 +468,7 @@ sysl test <path>
 sysl test <path> --filter <text>
 sysl test <path> --file <name>
 sysl test <path> --fail-fast
+sysl test <path> --show-output
 sysl test <path> --jobs <n>
 sysl test <path> --build-jobs <n>
 sysl test <path> --timeout <seconds>
@@ -473,6 +492,11 @@ so most packages need these flags to run their tests.
 
 **`test` takes the [feature flags](#the-feature-flags) too**, and with none given it enables every
 feature the manifest declares, not only `default`.
+
+**`test` also runs the tests a project's executables carry.** Each binary whose `bin/` file (or file
+the `binaries` block names) holds a `@test` function is compiled into a suite of its own, with the
+package's modules and none of their tests, and run after the package's under a `testing binary
+'<name>' (<file>)` line ([packages](/reference/packages/#tests-in-a-binary)).
 
 **`test` also compiles each program in the root's `tests/refused/`**, one at a time with the
 package's modules in scope, and passes it only if the compiler refuses it with a diagnostic
@@ -510,6 +534,29 @@ trap`**; and **`trapped, but printed nothing holding "…"`**, for a `@test(shou
 run trapped without printing the expected text. Everything the run printed follows underneath,
 prefixed `>`.
 
+**A passing test's output is hidden**, whether it went to standard output or standard error, and so is
+a `@test(should_trap: "…")` test's that trapped as it promised; a failing test shows everything it
+printed, as above. **`--show-output` shows a passing test's output too**, under its row in the same
+`>` lines, so a test that prints a measurement can be read:
+
+```
+$ sysl test . --show-output
+running 2 tests
+
+size.sysl
+  ok    code size fits  3ms
+        > code size: 412 bytes
+  ok    is idempotent   2ms
+
+2 passed, 0 failed — 5ms
+```
+
+A test that printed nothing is its row alone. Each test's lines come after its own row, in the
+report's order, however many tests ran at once, and a failing row reads as it does without the flag.
+The flag shows the output of every suite the run reports — a workspace's members and a project's
+[binaries](/reference/packages/#tests-in-a-binary) — and of a passing `tests/refused/` program,
+whose output is the diagnostic the compiler refused it with.
+
 **[The hooks a module may write](/reference/attributes/#the-hooks-a-module-may-write) change what a
 `FAIL` line can report, without adding a fourth verdict.** A fault in `@setup` or `@setup_all`
 means the test it guards never runs, so there is no assertion to report; the test's `FAIL` line
@@ -532,9 +579,19 @@ the same way.
 
 **`--file` may be repeated**: `sysl test . --file clamp --file geom/lerp` runs the tests of both files
 in one invocation, each test once (naming a file twice, or by two spellings, does not run it twice).
-A name that reaches no file holding a test is refused, naming it, even when the others match. **`--filter`
-is not repeatable**: given twice, the last one counts. Both flags work with `--std` and with
-`SYSL_DOCS`, which they select among the tests the binary holds.
+A name that reaches no file holding a test is refused, naming it, even when the others match.
+
+**`--filter` may be repeated too, and the filters are OR'd**: `sysl test . --filter clamp --filter
+lerp` runs every test whose name or module contains either text, each test once however many filters
+match it. A filter that matches nothing beside one that does is not a mistake — the header's count
+says how many were kept — and when none of them matches, the run says so, naming each:
+
+```text
+no test matches 'clamp' or 'lerp' — 12 to choose from
+```
+
+Both flags work with `--std` and with `SYSL_DOCS`, which they select among the tests the binary
+holds.
 
 **`--file` also decides what is built.** The `@tests` files it names are compiled with every file
 that is not `@tests`, and of the other `@tests` files only those the named ones need: a file that
@@ -1436,7 +1493,18 @@ usage: sysl build [--target <name>] [--cc <path>] [-O<level>] [-o <exe>] …
 ```
 
 An option that needs a value and was given none is reported the same way, as
-`Error: Missing value after --target`. An option that one command takes and another does not, such
+`Error: Missing value after --target`. **An option that takes one value and is given twice is refused
+too**, on every command, rather than the last one silently counting — `--target`, `--cc`, `-o`,
+`--bin`, `-p`, `-O`, `--cpu`, `--lto`, `--keep-binary`, `--timeout` and every other single-valued
+flag, under any of its spellings (`-o a --output b`, `-O2 -O3`):
+
+```text
+Error: --target is given more than once ('aarch64-macos', then 'x86_64-macos') — it takes one value
+usage: sysl --version | --help | …
+```
+
+The options that say "may be given more than once" above add to each other instead, as do
+`--filter`, `--file`, `--features`, `--option` and `--emit`. An option that one command takes and another does not, such
 as `-o` on `test`, is unknown to the second. A lone `-` is a path, and everything after `--` in
 `run` belongs to the program, options included.
 
@@ -1475,7 +1543,19 @@ width, which is defined behaviour.
 | `sysl run`, `sysl test` | debug |
 | `sysl build`, `build-lib`, `build-c`, `emit-llvm` and the rest | release |
 
-`--debug` or `--release` on any of them says otherwise; the last one written wins. **The mode is not
+`--debug` or `--release` on any of them says otherwise. **The two together are refused**, in either
+order, rather than the last one silently winning, with status 2 and the usage under the mistake:
+
+```text
+Error: --debug and --release cannot be given together — a build is debug or release, not both
+usage: sysl --version | --help | …
+```
+
+Either one given twice says the same thing twice and is not refused. **No other flag sets the
+mode**: `--overflow` belongs to [`sysl prove`](/reference/verification/) alone, where it chooses
+whether overflow is a proof obligation (`check` or `ignore`), and every command that builds refuses
+it as an unknown option beside either mode, in either order. On `sysl prove` it stands beside
+`--debug` or `--release` and changes nothing about the mode. **The mode is not
 the optimization level**: `sysl run -O2` is an optimized debug build and `sysl build -O0 --release`
 an unoptimized release one. Nothing else differs between them — bounds checks, contracts, invariants
 and a ranged type's checks are in every build ([traps](/reference/errors/#what-traps)) — and the

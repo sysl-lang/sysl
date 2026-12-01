@@ -1,0 +1,137 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.text.{StrBuilder, str_builder, from_utf8_unchecked}
+
+// Where a list in a `.lsysl` file ends. What is under a bullet is prose, so a list left open claims
+// every indented block below it and the program is silently missing them; a list closed too soon
+// compiles the example a bullet was about. The rule is Markdown's: an item reaches as far as the
+// lines indented to the column its own text began at, and a shallower line is outside it unless it
+// carries on the item's paragraph from directly under it.
+//
+// Every case asserts the tangle: the program lines that survive, in order, with `|` between them.
+
+private lle_code(text: string) -> string
+    val program = from_utf8_unchecked(tangle(source_of("list.lsysl", text)).unwrap().bytes)
+    var out = str_builder()
+    var from: usize = 0
+    var any = false
+
+    for k in 0..program.bytes.len
+        if k == program.bytes.len || program.bytes[k] == u8('\n')
+            if k > from
+                if any then out.push_char('|')
+
+                out.push(program[from..<k])
+                any = true
+            end if
+
+            from = k + 1
+        end if
+
+    out.finish()
+end lle_code
+
+@test("a line one column in, after a blank line, is outside a bullet whose text began at column two")
+lle_bullet_ended_by_a_shallow_line()
+    assert_eq(lle_code("- item\n\n prose\n\n    print(1)\n"), "print(1)")
+
+@test("a numbered item's text begins a column further in, so two columns is outside it")
+lle_numbered_ended_by_a_shallow_line()
+    assert_eq(lle_code("1. item\n\n  prose\n\n    print(2)\n"), "print(2)")
+    assert_eq(lle_code("1. item\n\n prose\n\n    print(2)\n"), "print(2)")
+    assert_eq(lle_code("10) item\n\n   prose\n\n    print(2)\n"), "print(2)")
+
+@test("a line at the column the item's text began at is still the item")
+lle_a_line_at_the_text_column_is_the_item()
+    assert_eq(lle_code("- item\n\n  more of it\n\n    not sysl at all\n"), "")
+    assert_eq(lle_code("1. item\n\n   more of it\n\n    not sysl at all\n"), "")
+
+@test("a list ended by prose at the margin, with or without a blank line above it")
+lle_ended_at_the_margin()
+    assert_eq(lle_code("- item\n\nprose\n\n    print(3)\n"), "print(3)")
+    assert_eq(lle_code("- item\nprose\n\n    print(3)\n"), "print(3)")
+
+@test("a shallow line directly under the item's text carries the paragraph on, and the list stays open")
+lle_a_lazy_line_keeps_the_list_open()
+    assert_eq(lle_code("- item\n prose\n\n    not sysl at all\n"), "")
+    assert_eq(lle_code("1. item\n  prose\n\n    not sysl at all\n"), "")
+
+@test("a second shallow line, after a blank one, ends what the first carried on")
+lle_a_lazy_line_then_a_shallow_one()
+    assert_eq(lle_code("- item\n prose\n\n more\n\n    print(4)\n"), "print(4)")
+
+@test("a second paragraph of the item, then a shallow line")
+lle_second_paragraph_then_shallow()
+    assert_eq(lle_code("- a\n\n  still the item\n\n prose\n\n    print(5)\n"), "print(5)")
+
+@test("the item's own indented block is not compiled, and the block after the list's end is")
+lle_item_code_then_the_end()
+    assert_eq(lle_code("- a\n\n      not sysl at all\n\n prose\n\n    print(6)\n"), "print(6)")
+
+@test("a shallow line directly under the item's own block cannot carry a paragraph on")
+lle_shallow_line_under_item_code()
+    assert_eq(lle_code("- a\n\n      not sysl at all\n prose\n\n    print(7)\n"), "print(7)")
+
+@test("a nested item ends with the list that holds it")
+lle_nested()
+    assert_eq(lle_code("- a\n  - b\n\n prose\n\n    print(8)\n"), "print(8)")
+
+@test("a line at the outer item's text column, after a nested item, is still the outer item")
+lle_nested_back_to_the_outer_item()
+    assert_eq(lle_code("- a\n  - b\n\n  prose\n\n    not sysl at all\n"), "")
+
+@test("a marker short of the text column opens a sibling, whose text begins at its own column")
+lle_sibling_marker()
+    assert_eq(lle_code("- a\n - b\n\n  prose\n\n    print(9)\n"), "print(9)")
+    assert_eq(lle_code("- a\n - b\n\n   more of b\n\n    not sysl at all\n"), "")
+    assert_eq(lle_code("- a\n\n - b\n\n  prose\n\n    print(9)\n"), "print(9)")
+
+@test("an indented marker's item ends short of its own text column")
+lle_indented_marker()
+    assert_eq(lle_code(" - a\n\n  prose\n\n    print(10)\n"), "print(10)")
+    assert_eq(lle_code(" - a\n\n   more of a\n\n    not sysl at all\n"), "")
+
+// The block is four columns in and short of the text of the item above it, so it is outside the
+// item and is program text; what is left of its indent stays on the line.
+@test("an indented block short of a wide marker's text column is the program")
+lle_wide_marker()
+    assert_eq(lle_code("   10. x\n\n     print(11)\n"), " print(11)")
+    assert_eq(lle_code("   10. x\n\n       not sysl at all\n"), "")
+
+@test("more than four blanks after a marker count as one: the text column is the first of them")
+lle_marker_followed_by_a_block()
+    assert_eq(lle_code("-     shown\n\n   more\n\n    not sysl at all\n"), "")
+    assert_eq(lle_code("-     shown\n\n prose\n\n    print(12)\n"), "print(12)")
+    assert_eq(lle_code("-   three blanks\n\n   prose\n\n    print(12)\n"), "print(12)")
+
+@test("a list ended by a heading or a rule at the margin")
+lle_ended_by_a_heading_or_a_rule()
+    assert_eq(lle_code("- a\n# Heading\n\n    print(13)\n"), "print(13)")
+    assert_eq(lle_code("- a\n\n## Heading\n\n    print(13)\n"), "print(13)")
+    assert_eq(lle_code("- a\n\n***\n\n    print(13)\n"), "print(13)")
+    assert_eq(lle_code("- a\n---\n\n    print(13)\n"), "print(13)")
+
+@test("a list that runs to the end of the file leaves no program")
+lle_ended_by_the_end_of_the_file()
+    assert_eq(lle_code("- a\n\n      not sysl at all\n"), "")
+    assert_eq(lle_code("- a\n\n prose\n"), "")
+    assert_eq(lle_code("- a"), "")
+
+@test("a list opened after another has ended holds its own block")
+lle_a_second_list()
+    assert_eq(lle_code("- a\n\n prose\n\n    print(14)\n\n- b\n\n      not sysl\n\n    nor this\n\n text\n\n    print(15)\n"),
+        "print(14)|print(15)")
+
+@test("a tab in the indent of the line that would end a list is refused, not read as shallow")
+lle_a_tab_is_refused_inside_a_list()
+    assert(tangle(source_of("list.lsysl", "- a\n\n\tprose\n\n    print(1)\n")).is_err())
+    assert(tangle(source_of("list.lsysl", "- a\n\n \tprose\n\n    print(1)\n")).is_err())
+    assert(tangle(source_of("list.lsysl", "- a\n \t  more\n")).is_err())
+
+@test("every line of the document is still a line of the program")
+lle_lines_are_kept()
+    val program = from_utf8_unchecked(tangle(source_of("list.lsysl", "- a\n\n prose\n\n    print(1)\n")).unwrap().bytes)
+
+    assert(program.starts_with("\n\n\n\nprint(1)"))

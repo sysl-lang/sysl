@@ -1,0 +1,85 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{join, Search}
+
+// `--debug` and `--release` on one command line. They set one thing, the build mode, so the two
+// together are refused on every command that takes them, in either order, rather than the last one
+// silently winning. Each alone sets the mode as before, and either one given twice says the same thing
+// twice and stands.
+
+private dbr_cli(args: []const string) -> (int, string, string)
+    var err: Buf[string] = buf()
+    var pieces: Buf[string] = buf()
+    val e = &err
+    val p = &pieces
+    val code = run_cli_reported(args, (line) -> p.push(line + "\n"), (line) -> e.push(line), (piece) -> p.push(piece))
+
+    flush_report()
+    (code, join(pieces.view(), ""), join(err.view(), "\n"))
+end dbr_cli
+
+// One command line refused for both modes, written `first` then `second`: the status, nothing on
+// standard output, and the mistake with the usage under it on standard error.
+private dbr_refused(args: []const string, first: string, second: string)
+    val (code, out, err) = dbr_cli(args)
+    val line = join(args, " ")
+
+    assert_eq(code, Misused, line)
+    assert_eq(out, "", line)
+    assert(err.starts_with(s"Error: $first and $second cannot be given together — a build is debug or release, " +
+                           "not both\nusage: "), err)
+end dbr_refused
+
+@test("dbr: both modes are refused in either order, on every command that takes them")
+dbr_both_refused_everywhere()
+    for command in ["build", "run", "test", "build-c", "build-lib", "emit-llvm"]
+        dbr_refused(["sysl", command, ".", "--debug", "--release"], "--debug", "--release")
+        dbr_refused(["sysl", command, ".", "--release", "--debug"], "--release", "--debug")
+
+@test("dbr: other flags between the two do not hide them, and a repeated one-value flag is still said first")
+dbr_both_among_other_flags()
+    dbr_refused(["sysl", "build", ".", "--release", "-O2", "--target", "aarch64-macos", "--debug"], "--release",
+                "--debug")
+    dbr_refused(["sysl", "run", ".", "--debug", "--release", "--", "--debug"], "--debug", "--release")
+
+    val (code, _, err) = dbr_cli(["sysl", "build", ".", "-o", "a", "-o", "b", "--debug", "--release"])
+
+    assert_eq(code, Misused)
+    assert(err.starts_with("Error: -o is given more than once ('a', then 'b') — it takes one value\n"), err)
+
+@test("dbr: each mode alone, or given twice, is not refused")
+dbr_one_mode_stands()
+    assert_eq(repeated_flag_refusal(["--debug"]), None)
+    assert_eq(repeated_flag_refusal(["--release"]), None)
+    assert_eq(repeated_flag_refusal(["--debug", "--debug"]), None)
+    assert_eq(repeated_flag_refusal(["--release", "-O2", "--release"]), None)
+
+@test("dbr: a mode flag that is an operand, or the program's own argument, is not a mode")
+dbr_operands_are_not_modes()
+    assert_eq(repeated_flag_refusal(["-o", "--debug", "--release"]), None)
+    assert_eq(repeated_flag_refusal(["--filter", "--release", "--debug"]), None)
+    assert_eq(repeated_flag_refusal(["--release", "--", "--debug"]), None)
+    assert_eq(repeated_flag_refusal(["--debug", "--release"]),
+              Some("--debug and --release cannot be given together — a build is debug or release, not both"))
+
+// `--overflow` is `sysl prove`'s policy for the proof obligations, not a spelling of the build mode:
+// no command that builds takes it, whichever mode flag stands beside it and in whichever order.
+private dbr_unknown(args: []const string, said: string)
+    val (code, out, err) = dbr_cli(args)
+    val line = join(args, " ")
+
+    assert_eq(code, Misused, line)
+    assert_eq(out, "", line)
+    assert(err.starts_with(s"Error: Unknown option $said\nusage: "), line + ": " + err)
+end dbr_unknown
+
+@test("dbr: --overflow is not a build-mode flag -- the building commands refuse it beside either mode, in either order")
+dbr_overflow_is_not_a_mode()
+    for command in ["build", "run", "test", "build-c", "build-lib", "emit-llvm"]
+        for mode in ["--debug", "--release"]
+            dbr_unknown(["sysl", command, ".", mode, "--overflow", "wrap"], "--overflow")
+            dbr_unknown(["sysl", command, ".", "--overflow", "wrap", mode], "--overflow")
+            dbr_unknown(["sysl", command, ".", mode, "--overflow=wrap"], "--overflow=wrap")
+            dbr_unknown(["sysl", command, ".", "--overflow=wrap", mode], "--overflow=wrap")

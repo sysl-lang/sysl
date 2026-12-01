@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map, Set, set}
+import sysl.math.bigint.{BigInt, cmp}
 
 // Who is holding a count for a by-value argument while the call it was passed to runs.
 //
@@ -641,6 +642,71 @@ private exit_run(sink: &KindSink, stmts: Buf[TStmt], result: Option[TExpr])
         mark_calls(sink, stmts[j])
 end exit_run
 
+// -- the branches that never run -------------------------------------------------------------------
+
+// The nodes of a body inside a branch of an `if` whose condition is settled while compiling, on the
+// side it never takes, by the identity of their node -- a write by its place's.
+//
+// **An instance of a generic that chooses by `sizeof(T)` holds both branches, and runs one**: the
+// condition is two literals by the time the instance is typed. `hex` of a `u32` names the renderer
+// of an integer wider than 128 bits beside the one it calls, and that renderer fills a `[]u32` of its
+// caller's -- a write that, judged, would have every reader of a struct holding a `u32` that formats
+// a number handed a snapshot. What never runs writes nothing, calls nothing and lets go of nothing,
+// so `untouched_summary` reads none of it.
+private dead_kinds(b: TBlock) -> &KindSink
+    val sink: &KindSink = KindSink(buf())
+
+    walk_block_stmts(b, expr_walk(true, x -> dead_node(sink, x)))
+    sink
+end dead_kinds
+
+private dead_node(sink: &KindSink, x: TExpr) = *x.kind match
+    TIf(cond, then_block, else_block, _) -> settled(cond) match
+        Some(true) -> if else_block.is_some() then mark_dead(sink, else_block.unwrap())
+        Some(false) -> mark_dead(sink, then_block)
+        None -> ()
+    _ -> ()
+
+private mark_dead(sink: &KindSink, b: TBlock) =
+    walk_block_stmts(b, TWalk(true, x -> sink.add(x.kind), w -> sink.add(w.place.kind), s -> ()))
+
+// What a condition comes to where it is one test of a literal, or of two integer literals compared.
+private settled(cond: Buf[TCondTerm]) -> Option[bool]
+    if cond.len() != 1 then return None
+
+    cond[0] match
+        TCondTest(c) -> settled_test(c)
+        TCondIs(_, _, _) -> None
+end settled
+
+private settled_test(c: TExpr) -> Option[bool] = *c.kind match
+    TBoolLit(b) -> Some(b)
+    TCompare(operands, cmps) ->
+        if operands.len() != 2 || cmps.len() != 1 || cmps[0].dispatch.is_some() then return None
+
+        val l = literal_int(operands[0])
+        val r = literal_int(operands[1])
+
+        if l.is_none() || r.is_none() then return None
+
+        val sign = cmp(l.unwrap(), r.unwrap())
+
+        cmps[0].op match
+            "==" -> Some(sign == 0)
+            "!=" -> Some(sign != 0)
+            "<" -> Some(sign < 0)
+            "<=" -> Some(sign <= 0)
+            ">" -> Some(sign > 0)
+            ">=" -> Some(sign >= 0)
+            _ -> None
+    _ -> None
+
+private literal_int(x: TExpr) -> Option[BigInt] = *x.kind match
+    TIntLit(n, ty) -> underlying(ty) match
+        Integer(_, _, _, _) -> Some(n)
+        _ -> None
+    _ -> None
+
 private ends_program(s: TStmt) -> bool = s match
     TExprStmt(e) -> exit_call(e)
     _ -> false
@@ -1260,9 +1326,13 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
         for item in f.params
             reach.release(item.1, dropping)
 
-        val walk = TWalk(true, x -> touch_node(v, calls, exits, ending, roots, gives, own, reach, dropping,
-                                               locals, tables, x, aliases, fills),
-                         w -> touch_write(v, calls, roots, gives, locals, w, reach, aliases, fills),
+        val dead = dead_kinds(f.body)
+
+        val walk = TWalk(true, x -> if !dead.has(x.kind) then touch_node(v, calls, exits, ending, roots, gives, own,
+                                                                         reach, dropping, locals, tables, x,
+                                                                         aliases, fills),
+                         w -> if !dead.has(w.place.kind) then touch_write(v, calls, roots, gives, locals, w, reach,
+                                                                          aliases, fills),
                          s -> touch_statement(v, reach, s))
 
         walk_block_stmts(f.body, walk)

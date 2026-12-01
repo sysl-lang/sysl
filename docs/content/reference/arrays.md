@@ -344,6 +344,19 @@ print(e[0], e[1], nl[0], nl[1])
 data: on a bare-metal target it is laid into `.rodata` or `.data` with nothing run before the first
 statement, exactly as `[77, 83, …]` would be.
 
+A field whose bytes are not text — a magic number with a byte above 0x7F — is written as a
+[byte string](/reference/lexical/#byte-strings), which fills a `[N]u8` by the same rule:
+
+```sysl
+val magic: [4]u8 = b"\x89PNG"
+
+print(magic[0], magic[1])
+```
+
+```output
+137 80
+```
+
 **The length has to match exactly, either way.** A shorter literal is not padded, because what the
 rest should hold — spaces, NULs — is the format's to say, not the language's:
 
@@ -1251,6 +1264,56 @@ print(total(boxed), boxed[2], boxed.len)
 ```
 
 The call passes `boxed` itself rather than `boxed[..]`; the next section explains why that works.
+
+**A type read by a subscript through `Index` or `IndexPlace` is sliced through its view.** Where it
+has a `view` answering its elements as a slice, `c[lo..<hi]` means `c.view()[lo..<hi]`, with that
+slice's type, bounds trap and lifetime. A range is never the index the trait is asked for. A
+[`Buf`](/library/buf/#a-range-of-a-buf-is-a-range-of-its-view) is sliced this way, and so is a
+`Frozen`. A type of your own gets the same by writing the member:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Scores
+    all: Buf[int]
+
+impl Index[usize, int] for Scores
+    index(self, i: usize) -> int = self.all[i]
+
+impl Scores
+    view(self) -> []const int = self.all.view()
+
+var all: Buf[int] = buf()
+
+for x in [70, 85, 92] do all.push(x)
+
+val s = Scores(all)
+
+print(s[1], s[1..], s[..<1].len)
+```
+
+```output
+85 [85, 92] 1
+```
+
+Without a `view`, the slice is refused, and the refusal names the member that is missing:
+
+```sysl
+struct Pair
+    a: int
+    b: int
+
+impl Index[usize, int] for Pair
+    index(self, i: usize) -> int = if i == 0 then self.a else self.b
+
+val p = Pair(1, 2)
+
+print(p[0..<2])
+```
+
+```error
+cannot slice Pair: a type read by a subscript through 'Index' is sliced through its 'view()', which answers its elements as a slice, and it has no 'view'
+```
 
 ## An array where a view is asked for
 

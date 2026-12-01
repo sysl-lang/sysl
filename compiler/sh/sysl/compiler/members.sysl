@@ -92,6 +92,10 @@ struct MemberTables
     // associated functions all live here; each is also lowered to an ordinary function.
     decls: &Table[MethodDecl]
 
+    // The file each of those was written in, keyed the same way, so a second member of one name can
+    // be told where the first one is (`previously_declared`).
+    homes: &Table[Scope]
+
     // Which trait a member came from, for the members an `impl` block brought. A type's **own**
     // members are absent, which is what tells the two apart at a lookup: a member is reachable only
     // where the trait that declared it can be named, so an entry here is a question to ask of the
@@ -121,8 +125,9 @@ struct MemberTables
     generic_self: &Table[TypeRef]
     generic_scope: &Table[Scope]
 
-    // Which composed type already has a member of a name its shape shares a namespace with.
-    composed: &Table[string]
+    // Which composed type already has a member of a name its shape also gives it, as a diagnostic
+    // shows it, where that member was written, and whether it is a property.
+    composed: &Table[(string, Scope, Span, bool)]
 
     // Every `impl Trait for Type` for one (trait name, owner key), in the order the source wrote
     // them. A trait that takes arguments is a family of promises rather than one, and a type may
@@ -351,7 +356,7 @@ end DeferredBound
 
 // Empty member tables.
 member_tables() -> &MemberTables =
-    MemberTables(table(), table(), table(), table(), table(), table(), table(), table(), table(),
+    MemberTables(table(), table(), table(), table(), table(), table(), table(), table(), table(), table(),
                  table(), table(), table(), table(), table(), table(), table(), table(), table(),
                  buf(),
                  buf(), table(), false, buf(), buf(), table(), table(), table(), buf(), table(), buf(),
@@ -384,6 +389,51 @@ has_member_at(a: &Analysis, owner: string, mname: string) -> bool =
 // The member filed for an owner, where one is.
 member_at(a: &Analysis, owner: string, mname: string) -> Option[MethodDecl] =
     a.tables.members.decls.get(member_key_of(owner, mname))
+
+// Where the member an owner has under a name was written -- its file and its place -- where it is
+// one hoisted from source. A name filed only through `alts` answers the first member it reaches.
+member_declared_at(a: &Analysis, owner: string, mname: string) -> Option[(Scope, Span)]
+    var filed = mname
+    val alts = a.tables.members.alts.get(member_key_of(owner, mname))
+
+    if !has_member_at(a, owner, mname) && alts.is_some() && !alts.unwrap().is_empty() then
+        filed = alts.unwrap()[0]
+
+    val key = member_key_of(owner, filed)
+    val m = a.tables.members.decls.get(key)
+    val home = a.tables.members.homes.get(key)
+
+    if m.is_none() || home.is_none() then return None
+
+    Some((home.unwrap(), m.unwrap().span))
+end member_declared_at
+
+// Where a struct's field or an enum's variant of a name was written, in the type's own declaration.
+part_declared_at(a: &Analysis, owner: string, name: string) -> Option[(Scope, Span)]
+    val d = a.tables.types.get(owner)
+
+    if d.is_none() then return None
+
+    val at = d.unwrap()
+
+    at.kind match
+        StructOf(s) ->
+            for f in s.fields
+                if f.name == name then return Some((at.scope, f.span))
+        EnumOf(e) ->
+            for v in e.variants
+                if v.name == name then return Some((at.scope, v.span))
+        _ -> ()
+
+    None
+end part_declared_at
+
+// Records a complaint about a member whose name the owner already has under `mname`, with the note
+// saying where that one was written wherever that is known.
+member_fault_again(a: &Analysis, scope: Scope, span: Span, message: string, owner: string, mname: string)
+    member_declared_at(a, owner, mname) match
+        Some(at) -> a.fault_redeclared(scope, span, message, at.0, at.1)
+        None -> a.fault(scope, span, message)
 
 // Every implementation of a trait for one owner key, in source order.
 impls_of(a: &Analysis, trait_name: string, owner: string) -> Buf[TraitImpl] =

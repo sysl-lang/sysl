@@ -22,7 +22,7 @@ val Misused: int = 2
 
 // What `sysl --version` answers. Written here as well as in `package.hocon`, because a program is
 // handed nothing about its own manifest; the test beside this file keeps the two in step.
-const Version: string = "0.14.1"
+const Version: string = "0.14.6"
 
 // The answer to a command line: the lines to say, and the status to exit with. What
 // `--explain-escapes` reports is said on the same channel, in the order it was found.
@@ -78,6 +78,7 @@ private run_cli_command(args: []const string, say: string -> unit, note: string 
     use_command_mode(args[1])
     forget_written_conversions()
     forget_checked()
+    forget_withheld_tests()
     set_explain_sink(note)
     reset_feature_request()
     clear_files_read()
@@ -102,6 +103,14 @@ private run_cli_command(args: []const string, say: string -> unit, note: string 
     // So is an `--lto` mode clang does not have, and both ends of the profile workflow at once -- the
     // command line's mistakes, said as the reference's option parser says them, the usage under them.
     pipeline_flag_refusal(args[1..<args.len]) match
+        Some(why) ->
+            note(OptionLead + why + "\n" + usage())
+            return Misused
+        None -> ()
+
+    // And a flag that takes one value, given twice: the last one silently winning is how a run built
+    // or tested something other than what its line said (`repeated_flags.sysl`).
+    repeated_flag_refusal(args[2..<args.len]) match
         Some(why) ->
             note(OptionLead + why + "\n" + usage())
             return Misused
@@ -509,6 +518,7 @@ private build_command(args: []const string, note: string -> unit) -> int
     var out: Option[string] = None
     var level: Option[string] = None
     var picked: Option[string] = None
+    var bin: Option[string] = None
     var file = ""
     var mistakes: Buf[string] = buf()
     var i: usize = 2
@@ -519,6 +529,17 @@ private build_command(args: []const string, note: string -> unit) -> int
         if took == 0
             mistakes.push(missing_value(args[i]))
             break
+        end if
+
+        if args[i] == "--bin"
+            if i + 1 >= args.len
+                mistakes.push(missing_value(args[i]))
+                break
+            end if
+
+            bin = Some(args[i + 1])
+            i += 2
+            continue
         end if
 
         val featured = took_feature_flag(args, i)
@@ -612,8 +633,17 @@ private build_command(args: []const string, note: string -> unit) -> int
         Ok(found) -> found
 
     projects match
-        None -> build_project(file, named, cc, level, out, note)
+        None -> build_binaries(file, bin, named, cc, level, out, note)
         Some(members) ->
+            // **`--bin` across a workspace names one binary of one member**, found by its name.
+            if bin.is_some() && members.len() > 1
+                return workspace_binary(members, bin.unwrap()) match
+                    Err(why) ->
+                        note(refused(why))
+                        Failed
+                    Ok(found) -> build_binaries(found.0, bin, named, cc, level, out, note)
+            end if
+
             if out.is_some() && members.len() > 1
                 note(refused(s"'-o' names one file, and this workspace builds ${members.len()} " +
                     "members — pick one with '-p <member>'"))
@@ -621,12 +651,97 @@ private build_command(args: []const string, note: string -> unit) -> int
             end if
 
             for item in members
-                val code = build_project(item.dir, named, cc, level, out, note)
+                val code = build_binaries(item.dir, bin, named, cc, level, out, note)
 
                 if code != Fine then return code
 
             Fine
 end build_command
+
+// One project's executables (`binaries.sysl`): the one `--bin` names, or every one it has. A project
+// with nothing but its root program is built exactly as it always was.
+private build_binaries(file: string, bin: Option[string], named: Option[string], cc: Option[string],
+                       level: Option[string], out: Option[string], note: string -> unit) -> int
+    if !is_directory(file)
+        if bin.is_some()
+            note(refused(s"'--bin' picks one of a project directory's binaries, and '$file' is a file"))
+            return Failed
+        end if
+
+        return build_project(file, named, cc, level, out, note)
+    end if
+
+    val found = binaries_of(file) match
+        Err(why) ->
+            note(refused(why))
+            return Failed
+        Ok(all) -> all
+
+    if bin.is_some()
+        return binary_named(found, bin.unwrap()) match
+            Err(why) ->
+                note(refused(why))
+                Failed
+            Ok(one) -> build_binary(file, one, named, cc, level, out, note)
+    end if
+
+    if !has_binaries(found) then return build_project(file, named, cc, level, out, note)
+
+    if out.is_some() && found.len() > 1
+        note(refused(s"'-o' names one file, and this project builds ${found.len()} binaries — pick " +
+            "one with '--bin <name>'"))
+        return Failed
+    end if
+
+    for one in found
+        val code = build_binary(file, one, named, cc, level, out, note)
+
+        if code != Fine then return code
+
+    Fine
+end build_binaries
+
+// One binary's build: the project compiled for it, and the choice let go however the build ended.
+private build_binary(file: string, one: Binary, named: Option[string], cc: Option[string],
+                     level: Option[string], out: Option[string], note: string -> unit) -> int
+    choose_binary(Some(one))
+
+    val code = build_project(file, named, cc, level, out, note)
+
+    choose_binary(None)
+    code
+end build_binary
+
+// The member of a workspace holding the binary `name`, and the binary: **one member, or a refusal** --
+// naming every member that has one where several do, and every binary there is where none does.
+private workspace_binary(members: Buf[WorkspaceMember], name: string) -> Result[(string, Binary), string]
+    var holders: Buf[(string, Binary)] = buf()
+    var who: Buf[string] = buf()
+    var every: Buf[string] = buf()
+
+    for mb in members
+        val found = binaries_of(mb.dir)?
+
+        for b in found
+            every.push(s"'${b.name}'")
+
+            if b.name == name
+                holders.push((mb.dir, b))
+                who.push(s"'${mb.name}'")
+            end if
+
+    if holders.len() == 1 then return Ok(holders[0])
+
+    if holders.is_empty()
+        val listed = if every.is_empty() then "it builds none"
+                     else s"its binaries are ${join(every.view(), ", ")}"
+
+        return Err(s"there is no binary called '$name' in this workspace — $listed")
+    end if
+
+    Err(s"more than one member has a binary called '$name' — ${join(who.view(), ", ")}. Pick one with " +
+        "'-p <member>'")
+end workspace_binary
 
 // One project's build, once the command line has been read.
 private build_project(file: string, named: Option[string], cc: Option[string], level: Option[string],
@@ -763,7 +878,7 @@ took_level(args: []const string, i: usize) -> (int, string)
 end took_level
 
 private build_usage() -> string =
-    "usage: sysl build [--target <name>] [--cc <path>] [-O<level>] [-o <exe>] [-p <member>] " +
+    "usage: sysl build [--target <name>] [--cc <path>] [-O<level>] [-o <exe>] [-p <member>] [--bin <name>] " +
     where_flags() + " " + feature_flags() + " " + pipeline_usage() + " [--emit config|config:<package>|link|all[,...]] [<path>]"
 
 // What a build may ask of LLVM beyond the level (`pipeline.sysl`), which `build`, `run` and `test` say.
@@ -845,7 +960,8 @@ private build_c_command(args: []const string, note: string -> unit) -> int
 
             i += 1
 
-            // Each of these is a value, so the last one given is the one taken, as `-o` twice is.
+            // Each of these takes one value; one given twice was refused before this command ran
+            // (`repeated_flag_refusal`).
             if flag == "--target" then named = Some(args[i])
             else if flag == "--cc" then cc = Some(args[i])
             else if flag == "--header" then header = Some(args[i])
@@ -1028,6 +1144,7 @@ private run_command(args: []const string, note: string -> unit) -> int
     var cc: Option[string] = None
     var level: Option[string] = None
     var picked: Option[string] = None
+    var bin: Option[string] = None
     var file = ""
     var forwarding = false
     var program_args: Buf[string] = buf()
@@ -1039,6 +1156,14 @@ private run_command(args: []const string, note: string -> unit) -> int
             program_args.push(args[i])
         else if args[i] == "--"
             forwarding = true
+        else if args[i] == "--bin"
+            if i + 1 >= args.len
+                mistakes.push(missing_value(args[i]))
+                break
+            end if
+
+            i += 1
+            bin = Some(args[i])
         else
             val took = took_search_flag(args, i)
 
@@ -1116,7 +1241,50 @@ private run_command(args: []const string, note: string -> unit) -> int
                 return Failed
             Ok(found) -> found.unwrap()[0].dir
 
+    // **`--bin` at a workspace root names a binary of whichever member has it.**
+    if picked.is_none() && bin.is_some()
+        workspace_projects(file, None) match
+            Err(why) ->
+                note(refused(why))
+                return Failed
+            Ok(found) -> found match
+                Some(members) ->
+                    file = workspace_binary(members, bin.unwrap()) match
+                        Err(why) ->
+                            note(refused(why))
+                            return Failed
+                        Ok(held) -> held.0
+                None -> ()
+    end if
+
     if refused_features(note) then return Failed
+
+    // Which binary runs (`binaries.sysl`): the one `--bin` names, else the project's default. A
+    // project with nothing but its root program runs it, as it always has.
+    var one: Option[Binary] = None
+
+    if bin.is_some() && !is_directory(file)
+        note(refused(s"'--bin' picks one of a project directory's binaries, and '$file' is a file"))
+        return Failed
+    end if
+
+    if is_directory(file)
+        val found = binaries_of(file) match
+            Err(why) ->
+                note(refused(why))
+                return Failed
+            Ok(all) -> all
+
+        if bin.is_some() || has_binaries(found)
+            val chosen = if bin.is_some() then binary_named(found, bin.unwrap()) else run_default(file, found)
+
+            chosen match
+                Ok(b) -> one = Some(b)
+                Err(why) ->
+                    note(refused(why))
+                    return Failed
+        end if
+    end if
 
     val at = build_level(file, level) match
         Err(why) ->
@@ -1124,7 +1292,13 @@ private run_command(args: []const string, note: string -> unit) -> int
             return Failed
         Ok(resolved) -> resolved
 
-    run_native_program(file, named, cc, at, program_args) match
+    choose_binary(one)
+
+    val ran = run_native_program(file, named, cc, at, program_args)
+
+    choose_binary(None)
+
+    ran match
         Err(why) ->
             say_failure(why, note)
             Failed
@@ -1132,7 +1306,7 @@ private run_command(args: []const string, note: string -> unit) -> int
 end run_command
 
 private run_usage() -> string =
-    "usage: sysl run [--target <name>] [--cc <path>] [-O<level>] [-p <member>] " + where_flags() +
+    "usage: sysl run [--target <name>] [--cc <path>] [-O<level>] [-p <member>] [--bin <name>] " + where_flags() +
     " " + feature_flags() + " " + pipeline_usage() + " [<path>] [-- <args>]"
 
 // The flags every command that compiles a program takes, written once so that seven usage lines
@@ -1145,11 +1319,13 @@ where_flags() -> string =
 private emit_typed_usage() -> string =
     "usage: sysl emit-typed [--no-spans] [--tables] [--target <name>] " + where_flags() + " <path>"
 
-// `sysl test [--filter <text>] [--file <name>] [--fail-fast] [--jobs <n>] [--build-jobs <n>]
+// `sysl test [--filter <text>] [--file <name>] [--fail-fast] [--show-output] [--jobs <n>] [--build-jobs <n>]
 // [--timeout <seconds>] [--target <name>] [--cc <path>] [-O<level>] <path>` --
 // the `@test` functions of a tree, built into one binary and run one process each, `--jobs` of them at
 // once, with `--build-jobs` of the build's compiles at once (`settled_build_jobs`). `--file` keeps the
-// tests written in the one file it names (`file_named`), beside whatever `--filter` keeps.
+// tests written in the one file it names (`file_named`), beside whatever `--filter` keeps. Both
+// repeat: a test runs when it is in any file named and any filter given matches it (`selected_in`).
+// `--show-output` prints what each passing test printed under its row (`test_row`).
 //
 // **The report is written as the run goes rather than at the end**, which is why it does not go
 // through `say`: a suite that takes half an hour is watched from a log file while it runs, and a run
@@ -1160,10 +1336,11 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
                      report: string -> unit) -> int
     var named: Option[string] = None
     var cc: Option[string] = None
-    var filter: Option[string] = None
+    var filters: Buf[string] = buf()
     var within: Buf[string] = buf()
     var keep: Option[string] = None
     var fail_fast = false
+    var show_output = false
     var std = false
     var seconds: Option[int] = None
     var jobs: Option[usize] = None
@@ -1244,9 +1421,11 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
             else if flag == "--cc" then cc = Some(args[i])
             else if flag == "--file" then within.push(args[i])
             else if flag == "--keep-binary" then keep = Some(args[i])
-            else filter = Some(args[i])
+            else filters.push(args[i])
         else if args[i] == "--fail-fast"
             fail_fast = true
+        else if args[i] == "--show-output"
+            show_output = true
         else if args[i] == "--std"
             std = true
         else if took_level(args, i).0 != 0
@@ -1303,7 +1482,7 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
     remember_test_args(args)
 
     // `jobs` and the limit are settled per project, where its manifest is read (`test_project`).
-    val opts = TestOptions(filter, fail_fast, 0, buf())
+    val opts = TestOptions(filters, fail_fast, show_output, 0, buf())
     val asked = TestAsked(jobs, seconds, build_jobs)
 
     // A build child builds the one project the runner named: a workspace's members are the runner's
@@ -1423,10 +1602,122 @@ private test_members(members: Buf[WorkspaceMember], named: Option[string], cc: O
     if failed.is_empty() then Fine else Failed
 end test_members
 
-// One project's suite, once the command line has been read.
+// One project's suites, once the command line has been read: the package's own, then one for each
+// binary whose file holds a `@test` function (`binaries.sysl`) -- each binary is a program of its own,
+// so its tests are compiled into its own suite, with the package's modules and none of their tests.
 private test_project(file: string, named: Option[string], cc: Option[string], given: TestOptions,
                      asked: TestAsked, std: bool, named_level: Option[string], note: string -> unit,
                      report: string -> unit, within: Buf[string], keep: Option[string]) -> int
+    // A build child builds the one suite its runner named.
+    if std || !is_directory(file)
+        return test_suite(file, named, cc, given, asked, std, named_level, note, report, within, keep)
+
+    val found = binaries_of(file) match
+        Err(why) ->
+            note(refused(why))
+            return Failed
+        Ok(all) -> all
+
+    var tested: Buf[Binary] = buf()
+
+    for b in found
+        if binary_has_tests(b) then tested.push(b)
+
+    // **`--file` names files wherever they are**: a name a binary's file answers goes to that binary's
+    // suite, and the package's suite runs where a name is left for it -- or where none was given.
+    var left: Buf[string] = buf()
+
+    for item in within
+        var taken = false
+
+        for b in tested
+            if file_named(b.file, item) then taken = true
+
+        if !taken then left.push(item)
+
+    // A build child builds the one suite its runner named, with the names that suite was handed.
+    if test_build_child().is_some()
+        val name = test_child_binary()
+
+        if name == ""
+            return test_suite(file, named, cc, given, asked, std, named_level, note, report, left, keep)
+
+        val one = binary_named(found, name) match
+            Err(why) ->
+                note(refused(why))
+                return Failed
+            Ok(b) -> b
+
+        return binary_suite(file, one, named, cc, given, asked, named_level, note, report,
+                            names_for(one, within), keep)
+    end if
+
+    // **A package of nothing but binaries has no suite of its own**: its tree, the binaries left out,
+    // holds no source to compile one from.
+    val bare = has_binaries(found) && collect(file, None).map((f) -> f.is_empty()).unwrap_or(false)
+
+    if tested.is_empty()
+        if bare
+            note(s"no '@test' functions in $file")
+            return Fine
+        end if
+
+        return test_suite(file, named, cc, given, asked, std, named_level, note, report, within, keep)
+    end if
+
+    var failed = false
+
+    if !bare && (within.is_empty() || !left.is_empty())
+        if test_suite(file, named, cc, given, asked, std, named_level, note, report, left, keep) != Fine
+            failed = true
+
+            if given.fail_fast then return Failed
+        end if
+    end if
+
+    for b in tested
+        val mine = names_for(b, within)
+
+        if !within.is_empty() && mine.is_empty() then continue
+
+        report(s"testing binary '${b.name}' (${b.shown})\n")
+
+        if binary_suite(file, b, named, cc, given, asked, named_level, note, report, mine, keep) != Fine
+            failed = true
+
+            if given.fail_fast then return Failed
+        end if
+
+    if failed then Failed else Fine
+end test_project
+
+// The names `--file` gave that a binary's file answers.
+private names_for(b: Binary, within: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in within
+        if file_named(b.file, item) then out.push(item)
+
+    out
+end names_for
+
+// One binary's suite: the project compiled for it, and the choice let go however the suite ended.
+private binary_suite(file: string, one: Binary, named: Option[string], cc: Option[string],
+                     given: TestOptions, asked: TestAsked, named_level: Option[string],
+                     note: string -> unit, report: string -> unit, within: Buf[string],
+                     keep: Option[string]) -> int
+    choose_binary(Some(one))
+
+    val code = test_suite(file, named, cc, given, asked, false, named_level, note, report, within, keep)
+
+    choose_binary(None)
+    code
+end binary_suite
+
+// One suite of a project: the package's own, or the binary `choose_binary` named.
+private test_suite(file: string, named: Option[string], cc: Option[string], given: TestOptions,
+                   asked: TestAsked, std: bool, named_level: Option[string], note: string -> unit,
+                   report: string -> unit, within: Buf[string], keep: Option[string]) -> int
     // Built in a child, which does everything below up to the first test (`test_child.sysl`).
     if tests_build_in_child() then return tested_in_child(file, note, report)
 
@@ -1451,7 +1742,7 @@ private test_project(file: string, named: Option[string], cc: Option[string], gi
     compiling_started(file)
 
     val seconds =asked.seconds.unwrap_or(settings.timeout.unwrap_or(DefaultTestSeconds))
-    val opts = TestOptions(given.filter, given.fail_fast,
+    val opts = TestOptions(given.filters, given.fail_fast, given.show_output,
                            asked.jobs.unwrap_or(settings.jobs.unwrap_or(cpu_count())), settings.alone)
 
     // The link's clangs are held to `--build-jobs` (`settled_build_jobs`), and to the tests' count where
@@ -1479,7 +1770,9 @@ private test_project(file: string, named: Option[string], cc: Option[string], gi
 
     // The package's `tests/refused/` programs: never cached, since what each comes to is a
     // compilation of its own, and that compilation is the whole of what it tests.
-    val run = RefusedRun(if std then buf() else refused_files(file), named, level)
+    // A binary's suite is its own file's tests, and they are the package's suite's (`binaries.sysl`).
+    val run = RefusedRun(if std || chosen_binary_for(file).is_some() then buf() else refused_files(file),
+                         named, level)
 
     // A cached suite was compiled without the report being asked for, so one that wants
     // `--explain-escapes` or `--explain-borrows` compiles again, as `run` does.
@@ -1518,12 +1811,12 @@ private test_project(file: string, named: Option[string], cc: Option[string], gi
     end if
 
     // Asked before anything is linked, so a tree with nothing to run pays for no toolchain.
-    nothing_to_run(file, build.tests, run.files, opts.filter, within, note) match
+    nothing_to_run(file, build.tests, run.files, opts.filters, within, note) match
         Some(code) -> return code
         None -> ()
 
-    // Refused programs and no `@test` function the filter keeps: there is no binary to link.
-    if selected_in(build.tests, opts.filter, within).is_empty()
+    // Refused programs and no `@test` function the filters keep: there is no binary to link.
+    if selected_in(build.tests, opts.filters, within).is_empty()
         return tests_run(file, "", build.tests, opts, seconds, false, run, note, report, within, keep)
 
     // **A build child links nothing itself**: it hands the compiled suite to a fresh child and exits
@@ -1551,7 +1844,7 @@ private test_project(file: string, named: Option[string], cc: Option[string], gi
     if made.1 then write_test_list_at(made.0, build.tests)
 
     tests_run(file, made.0, build.tests, opts, seconds, !made.1, run, note, report, within, keep)
-end test_project
+end test_suite
 
 // One run-cache key standing for both of `test_project`'s, where there is no narrowed build.
 private twice(key: Option[string]) -> (Option[string], Option[string]) = (key, key)
@@ -1569,18 +1862,28 @@ end RefusedRun
 // Neither is a failure: a program is allowed to have no tests. A refused program is a test here.
 // `--file` naming no file that has a test is the same mistake as a filter matching nothing, and is
 // said the same way, with the file named.
-private nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filter: Option[string],
+//
+// **A filter matching nothing beside one that matches is no mistake**: repeated filters are OR'd, as
+// Cargo's are, and the header's count says how many were kept.
+private nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Buf[string],
                        within: Buf[string], note: string -> unit) -> Option[int]
+    // **A binary's suite that has nothing chosen says nothing**: the filter was the whole command's,
+    // and the package's suite has answered for it.
+    if chosen_binary_for(file).is_some() && selected_in(all, filters, within).is_empty()
+        return Some(Fine)
+
     if all.is_empty() && programs.is_empty()
-        note(s"no '@test' functions in $file")
+        // Where a binary's file holds tests, the package having none of its own is no news.
+        if !binaries_tested(file) then note(s"no '@test' functions in $file")
         return Some(Fine)
     end if
 
-    if selected_in(all, filter, within).is_empty() && selected_refused(programs, filter, within).is_empty()
+    if selected_in(all, filters, within).is_empty() && selected_refused(programs, filters, within).is_empty()
         val named = join(within.view(), "', '")
-        val asked = if within.is_empty() then s"'${filter.unwrap_or("")}'"
-                    else if filter.is_none() then s"in file '$named'"
-                    else s"'${filter.unwrap()}' in file '$named'"
+        val patterns = s"'${join(filters.view(), "' or '")}'"
+        val asked = if within.is_empty() then patterns
+                    else if filters.is_empty() then s"in file '$named'"
+                    else s"$patterns in file '$named'"
 
         note(s"no test matches $asked — ${all.len() + programs.len()} to choose from")
         return Some(Fine)
@@ -1612,7 +1915,7 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
                   within: Buf[string], keep: Option[string]) -> int
     compiling_done()
 
-    nothing_to_run(file, all, run.files, opts.filter, within, note) match
+    nothing_to_run(file, all, run.files, opts.filters, within, note) match
         Some(code) -> return code
         None -> ()
 
@@ -1638,8 +1941,8 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
             None -> ()
     end if
 
-    val chosen = selected_in(all, opts.filter, within)
-    val picked = selected_refused(run.files, opts.filter, within)
+    val chosen = selected_in(all, opts.filters, within)
+    val picked = selected_refused(run.files, opts.filters, within)
     var judged: Buf[Outcome] = buf()
 
     for item in picked
@@ -1654,7 +1957,7 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
         None -> plan_run(plan, report)
 end tests_run
 
-private test_usage() -> string = "usage: sysl test [--filter <text>] [--file <name>] [--keep-binary <dir>] [--fail-fast] [--jobs <n>] [--build-jobs <n>] [--timeout <seconds>] [--std] " +
+private test_usage() -> string = "usage: sysl test [--filter <text>] [--file <name>] [--keep-binary <dir>] [--fail-fast] [--show-output] [--jobs <n>] [--build-jobs <n>] [--timeout <seconds>] [--std] " +
     "[-p <member>] [--target <name>] [--cc <path>] [-O<level>] " + where_flags() + " " + feature_flags() + " " +
     "[--option <name=value>] " + pipeline_usage() + " [<path>]"
 
@@ -1921,7 +2224,7 @@ usage() -> string = "usage: sysl --version | --help | emit-ast [--no-spans] <fil
     "build-c [--target <name>] [--cc <path>] [-O<level>] [-o <archive>] [--header <path>] " +
     "[--emit-llvm <out.ll>] [--lto thin|full] [--shared] <path> | emit-header [--target <name>] <path> | " +
     "run [--target <name>] [--cc <path>] [-O<level>] <path> [-- <args>] | " +
-    "test [--filter <text>] [--file <name>] [--fail-fast] [--jobs <n>] [--build-jobs <n>] [--timeout <seconds>] [--target <name>] [--cc <path>] [-O<level>] <path> | " +
+    "test [--filter <text>] [--file <name>] [--fail-fast] [--show-output] [--jobs <n>] [--build-jobs <n>] [--timeout <seconds>] [--target <name>] [--cc <path>] [-O<level>] <path> | " +
     "add <coordinate>[@<version>] [<path>] | config <command> [--dry-run] [-C <dir>] | deps <path> | vendor <path> | tidy [--check] [<path>] | init [<dir>] | " +
     "weave [-o <path>] <path> | tangle [-o <path>] <path> | prove [--emit-whyml] [--overflow check|ignore] [--target <name>] <path> | " +
     "doc [-o <dir>] [-t <title>] [-n <note>] [-w <n>] [-V <version>] [--private] [--check] [<dir>] | " +

@@ -6,7 +6,7 @@ import sysl.process.capture
 import sysl.text.Search
 
 // `sysl.text` gives `string` the members `split`, `fields`, `lines`, `repeat`, `replace_all`,
-// `to_upper`, `to_lower` and the `_fold` family, with no import. A program that already had a
+// `replace_first`, `to_upper`, `to_lower` and the `_fold` family, with no import. A program that already had a
 // `split` of its own must be unaffected: the lookup names the traits the file can name first (its
 // own module's and its imports), and a free function is not a member at all. Each cell builds a
 // whole program, files and manifest included, and compares what it prints.
@@ -15,8 +15,9 @@ private tmm_other() -> string =
     "module other\n\n" +
     "trait Splitter\n    split(self, n: int) -> int\n    fields(self) -> int\n\n" +
     "impl Splitter for string\n    split(self, n: int) -> int = n * 10\n    fields(self) -> int = 99\n\n" +
-    "trait Hidden\n    to_upper(self) -> string\n\n" +
-    "impl Hidden for string\n    to_upper(self) -> string = \"hidden\"\n"
+    "trait Hidden\n    to_upper(self) -> string\n    replace_first(self, a: string, b: string) -> string\n\n" +
+    "impl Hidden for string\n    to_upper(self) -> string = \"hidden\"\n" +
+    "    replace_first(self, a: string, b: string) -> string = \"hidden\"\n"
 
 // What a program prints, or why it did not build or run. `other` is a sibling module's text.
 private tmm_run(main: string, other: string) -> string
@@ -92,3 +93,54 @@ tmm_unnamed_trait_is_ambiguous()
         assert(got.contains("to_upper"), got)
         assert(got.contains("other.Hidden"), got)
         assert(got.contains("import the one that was meant"), got)
+
+// `replace_first` joined the library's members later than the rest, so a program that already gave
+// `string` a member of that name is the one it could have broken. A trait in any module of the
+// package is visible to the call, so the cells that mean the library's alone run beside a sibling
+// module declaring no such trait.
+private tmm_ran_plain(main: string, expected: string)
+    val got = tmm_run(main, "module other\n\nanswer() -> int = 42\n")
+
+    if got != "skipped" then assert_eq(got, expected)
+
+@test("text methods: replace_first is the library's when the program declares none")
+tmm_replace_first_library()
+    tmm_ran_plain("print(\"aXbX\".replace_first(\"X\", \"-\"))\n", "a-bX\n")
+
+@test("text methods: a program's own trait's replace_first on string wins over the library's")
+tmm_replace_first_own_trait()
+    tmm_ran(
+        "trait Rf\n    replace_first(self, a: string, b: string) -> string\n\n" +
+        "impl Rf for string\n    replace_first(self, a: string, b: string) -> string = \"mine\"\n\n" +
+        "print(\"abc\".replace_first(\"a\", \"z\"), \"abc\".replace_all(\"a\", \"z\"))\n",
+        "mine zbc\n")
+
+@test("text methods: an own free function named replace_first leaves the method")
+tmm_replace_first_own_function()
+    tmm_ran_plain(
+        "replace_first(s: string, a: string, b: string) -> string = \"mine\"\n\n" +
+        "print(replace_first(\"abc\", \"a\", \"z\"), \"abc\".replace_first(\"a\", \"z\"))\n",
+        "mine zbc\n")
+
+@test("text methods: an imported module's trait giving string replace_first is ambiguous unless named")
+tmm_replace_first_unnamed_trait()
+    val got = tmm_run("import other.Splitter\n\nprint(\"abc\".replace_first(\"a\", \"z\"))\n", tmm_other())
+
+    if got != "skipped"
+        assert(got.contains("error: 'replace_first' on string comes from Text and other.Hidden, and this " +
+                            "file names none of them — nothing in the call says which was meant; import " +
+                            "the one that was meant"), got)
+
+// The program that ran on 0.14.4, answering `other.Hidden`'s member, and is refused from 0.14.5: the
+// sibling module is imported from not at all.
+@test("text methods: a sibling module's trait giving string replace_first is ambiguous with no import")
+tmm_replace_first_sibling_unimported()
+    val got = tmm_run("print(\"abc\".replace_first(\"a\", \"z\"))\n", tmm_other())
+
+    if got != "skipped"
+        assert(got.contains("error: 'replace_first' on string comes from Text and other.Hidden, and this " +
+                            "file names none of them"), got)
+
+@test("text methods: naming that trait takes its replace_first")
+tmm_replace_first_named_trait()
+    tmm_ran("import other.Hidden\n\nprint(\"abc\".replace_first(\"a\", \"z\"))\n", "hidden\n")

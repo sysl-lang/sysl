@@ -2098,13 +2098,10 @@ Where the candidates take an `f32` and a `real`, a bare literal fits both and ta
 type, `real`. Beyond that nothing ranks candidates: picking the nearest one would be a specialization
 rule, which the language does not have.
 
-Two limits follow from distinguishing several implementations inside one namespace:
-
-- **a property has no arguments**, so when two implementations both supply one there is nothing to
-  select with, and reading it is refused;
-- **a shape and a type of that shape** are recorded under two different owner keys, and a member
-  lookup uses one or the other, never both, so a second implementation split across that boundary
-  could not be reached by any call.
+One limit follows from distinguishing several implementations inside one namespace: **a property
+has no arguments**, so when two implementations both supply one there is nothing to select with, and
+reading it is refused. The same set takes in what a block for a whole shape gives a type of that
+shape — see [A shape and a type of that shape](#a-shape-and-a-type-of-that-shape).
 
 **A generic block may write its own parameter as a trait argument**: `impl[T] Index[usize, T] for
 Buf[T]` says a `Buf[int]` implements `Index[usize, int]` and nothing else. This lets a container
@@ -2134,6 +2131,121 @@ print(1)
 ```error
 whose arguments default names the type it is written for
 ```
+
+### A shape and a type of that shape
+
+A type's members are **one set, whatever wrote them**. A block written for a shape (`impl[E] … for
+[]const E`, every slice) and a block written for one type of that shape (`impl … for []const int`)
+may each give that type a member of one name, and a call weighs every candidate from both as one
+overload set, by the rules above:
+
+```sysl
+trait Every[T]
+    tag(self, x: T) -> string
+
+impl[E] Every[E] for []const E
+    tag(self, x: E) -> string = "an element"
+
+trait Named
+    tag(self, x: string) -> string
+
+impl Named for []const int
+    tag(self, x: string) -> string = "a name"
+
+val xs: []const int = [1, 2]
+val bs: []const u8 = [1]
+
+print(xs.tag(3), xs.tag("n"), bs.tag(u8(3)))
+```
+
+```output
+an element a name an element
+```
+
+**At the same parameter types, the written-out type's member hides the shape's.** It is the more
+specific of the two, so it answers for that one type and the shape's answers for every other — in
+whichever order the two blocks are written:
+
+```sysl
+trait Show
+    show(self) -> string
+
+trait Count
+    show(self) -> int
+
+impl[T] Show for []T
+    show(self) -> string = "every slice"
+
+impl Count for []int
+    show(self) -> int = 1
+
+var store = [1, 2]
+val ints: []int = store[..]
+val words: []string = ["a"]
+
+print(ints.show(), words.show())
+```
+
+```output
+1 every slice
+```
+
+This is what lets the library's [`Elements`](/library/slices/#element-queries) give every slice
+`contains(x)` while a `[]const u8` keeps `sysl.text`'s `Search`, whose `contains` looks for a run of
+bytes: `bytes.contains(u8('b'))` and `bytes.contains("bc".bytes)` each reach their own, and the
+`starts_with` both write at a `[]const u8` is the byte search's.
+
+A call both owners take at different parameter types, and that nothing narrows, is ambiguous, and the
+refusal names each owner:
+
+```sysl
+trait Every[T]
+    f(self, x: T) -> string
+
+impl[E] Every[E] for []const E
+    f(self, x: E) -> string = "every slice"
+
+trait Wide
+    f(self, x: u16) -> string
+
+impl Wide for []const u8
+    f(self, x: u16) -> string = "bytes"
+
+val bs: []const u8 = [1]
+
+print(bs.f(3))
+```
+
+```error
+'[]const byte.f' is ambiguous here — 2 members of that name, given by different owners, take these arguments:
+```
+
+A **property** is the exception, as it is inside one type: it is read with no arguments, so a shape
+and a type of it may not both have one of a name, nor a property beside a method:
+
+```sysl
+trait Sized
+    size -> int
+
+trait Measure
+    size(self, x: int) -> int
+
+impl Measure for []int
+    size(self, x: int) -> int = x
+
+impl[T] Sized for []T
+    size -> int = 2
+
+print(1)
+```
+
+```error
+'[]int' already has a member named 'size', and this 'impl' would give every slice one — a property is read with no arguments to tell the two apart
+```
+
+The set is the written-out type's and its **nearest** shape's — the slice shape for a slice, the
+shape of its length for an array. Two shapes of one array (`[N]int` and `[N]E`), or a written-out
+array and the every-array shape, keep the rule they always had: the nearer one's member answers.
 
 ## A trait may declare an associated type
 
@@ -2511,6 +2623,76 @@ print(1)
 The same clause may be written on a type's own member and on a member of an `impl` block. An `impl`
 of a trait may repeat the condition the trait wrote on a member or leave it off, and may not add one:
 a bound on the trait already licenses the member under the trait's conditions.
+
+**A type's own conditional member is read once, at its definition, with the condition taken as
+given**, as a trait's provided member is. Its body may use what the condition grants, and where the
+condition holds the member runs:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Stack[T]
+    top: T
+    left: int
+
+impl[T] Walk for Stack[T]
+    type Item = T
+    next(*self) -> Option[T]
+        if self.left == 0 then return None
+        self.left -= 1
+        Some(self.top)
+
+impl[T: Integer] WalkBack for Stack[T]
+    next_back(*self) -> Option[T] = self.next()
+
+impl[T] Stack[T]
+    peek_back(self) -> Option[T] where Self: WalkBack
+        var s = self
+        s.next_back()
+
+    over(self, x: T) -> bool where Self::Item: Ord = self.top > x
+
+print(Stack(7, 1).peek_back().unwrap())
+print(Stack("b", 1).over("a"))
+```
+
+```output
+7
+true
+```
+
+A mistake in the body is refused where it is written, whether or not anything calls the member —
+on a type that does not meet the condition too, which has the member and no call to reach it:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Flags
+    left: int
+
+impl Walk for Flags
+    type Item = int
+    next(*self) -> Option[int] = None
+
+impl Flags
+    back_count(self) -> int where Self: WalkBack = self.left + "one"
+
+print(Flags(2).left)
+```
+
+```error
+'+' needs matching types, got int and string
+```
 
 A condition has to name something that exists. What follows the `:` is a trait, and the associated
 type is one the member's type has:
@@ -4347,8 +4529,45 @@ three 6
 ```
 
 Storing `e.nums`, or `e` whole, is refused as above. A struct **built where it is passed** is followed
-field by field; one bound to a name first is a single value, and handing it on lets out everything
-it views.
+field by field, and so is one bound to a local that is never assigned again or lent by address:
+`val e = Entry(nums[0..<3], "three")` then `t.take(e)` is the same call. A local that is assigned
+again is a single value, and handing it on lets out everything it views.
+
+**A string read out of the elements of a slice is a copy of an element, and may be kept too.** An
+implementation handed a `[]string` that stores `names[0]` keeps what that element viewed and nothing
+of the caller's array, so the array stays where it is, and the call lets out what the elements view
+instead:
+
+```sysl
+trait Namer
+    take(*self, names: []const string)
+
+struct First
+    name: string
+
+impl Namer for First
+    take(*self, names: []const string)
+        self.name = names[0]
+
+@no_alloc
+feed(t: *Namer, who: string)
+    var names: [2]string = [who, "second"]
+
+    t.take(names[0..<2])
+
+var first = First("")
+
+feed(&first, "ada")
+print(first.name)
+```
+
+```output
+ada
+```
+
+Storing `names` itself, or a part of it such as `names[0..<1]`, keeps the view and is refused. An
+element that holds a slice of its own is held to the rule as a slice, and what is read through a
+pointer, a box or a second slice still counts as kept from the caller.
 
 **A raw pointer parameter is held to the rule the same way.** An implementation that stores the
 pointer, or keeps one it derived from it (`&n.field`, or the field of a struct parameter that holds

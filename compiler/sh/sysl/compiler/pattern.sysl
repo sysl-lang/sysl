@@ -485,7 +485,12 @@ private enum_path_mismatch(cx: &Analyzer, span: Span, written: string, name: str
                     _ -> ()
 
             if target != d.base
-                cx.fault(span, s"pattern is $prefix but the value is ${type_show(ty)}")
+                // Written as it was, unless the two enums are said alike: then by its path, so the
+                // diagnostic can say which package each came from.
+                val alike = said_alike(cx.an.tables, module_show(target), module_show(d.base))
+                val shown = if alike then module_show(target) else prefix
+
+                cx.fault(span, s"pattern is $shown but the value is ${type_show(ty)}")
 
                 return true
             end if
@@ -576,8 +581,7 @@ private variant_pattern(cx: &Analyzer, span: Span, written: string, args: Buf[Pa
             cx.fault(span, union_pattern_refusal(d))
             TWildPattern(ty)
         Struct(d) ->
-            if !names_this_type(cx, written, d) then
-                cx.fault(span, s"'$written(…)' does not match a ${type_show(Struct(d))} value")
+            if !names_this_type(cx, written, d) then cx.fault(span, struct_mismatch(cx, s"$written(…)", written, d))
 
             // An unnamed bitfield has no part to write: a `_` stands in for it (`c_bitfields.sysl`).
             val parts = with_unnamed_wild(d, args)
@@ -654,8 +658,7 @@ private struct_pattern(cx: &Analyzer, span: Span, name: string, fields: Buf[Fiel
             cx.fault(span, union_pattern_refusal(d))
             TWildPattern(ty)
         Struct(d) ->
-            if !names_this_type(cx, name, d) then
-                cx.fault(span, s"'$name{…}' does not match a ${type_show(Struct(d))} value")
+            if !names_this_type(cx, name, d) then cx.fault(span, struct_mismatch(cx, s"$name{…}", name, d))
 
             for i in 0..<fields.len()
                 val f = fields[i]
@@ -787,6 +790,19 @@ private[compiler] names_this_type(cx: &Analyzer, written: string, d: &StructType
                 _ -> false
         _ -> false
 end names_this_type
+
+// What a pattern `form` naming the struct `written` is refused with against a `d` value. **Where
+// the struct it names and the value's are two declarations said alike** -- a package's own `Token`
+// and its copy reached through a dev dependency -- the refusal names both, which `names_shown`
+// then tells apart; otherwise it names the value's alone.
+private[compiler] struct_mismatch(cx: &Analyzer, form: string, written: string, d: &StructType) -> string
+    val key = lookup_type_key(cx.an, cx.scope, written)
+
+    if key.is_some() && said_alike(cx.an.tables, module_show(key.unwrap()), module_show(d.base))
+        return s"'$form' is a pattern of ${module_show(key.unwrap())}, but the value is a ${type_show(Struct(d))}"
+
+    s"'$form' does not match a ${type_show(Struct(d))} value"
+end struct_mismatch
 
 // Every field of a positional form has to be visible, since naming them all is reading them all.
 every_field_visible(cx: &Analyzer, span: Span, d: &StructType, form: string, advice: string)

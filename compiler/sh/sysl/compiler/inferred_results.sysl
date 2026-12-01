@@ -55,6 +55,8 @@ struct ResultSite
     // The type whose own body (or inherent `impl`) declares this member, whose reach the member's
     // starts from; empty for a free function and for a member supplying a trait's.
     owner: string
+    // The result is the trait's, taken by an `impl` member supplying one, not read off the body.
+    held: bool
 end ResultSite
 
 // Every result read off a body, and the reading under way.
@@ -67,6 +69,9 @@ struct ResultSites
     reading: Buf[string]
     // The result an `impl` member takes from the trait it supplies, by member key.
     held: &Table[Type]
+    // The trait an `impl` member supplies a member of, by site key: a refusal of its result tells the
+    // trait's own package's author to change the trait's member, and nobody else.
+    supplied: &Table[string]
     // The nested function whose body `nested_body_in` is reading for that function's own result.
     for_body: string
     // A generic declaration's result read at one instantiation, where its own parameters standing for
@@ -76,7 +81,7 @@ struct ResultSites
     instance_reading: Buf[string]
 end ResultSites
 
-result_sites() -> &ResultSites = ResultSites(false, table(), buf(), table(), "", table(), buf())
+result_sites() -> &ResultSites = ResultSites(false, table(), buf(), table(), table(), "", table(), buf())
 
 // A declaration filed: its slot is pointed at it, and it waits to be asked -- or, where the result is
 // settled already (`held`), it is that.
@@ -92,7 +97,7 @@ note_result_site(a: &Analysis, key: string, label: string, scope: Scope, span: S
     val state = if held.is_some() then 2 else 0
     val site = ResultSite(key, label, scope, span, d, d.vis, frame, outer, state,
                           held.unwrap_or(Unknown), false, false, false, buf(), false,
-                          from_library(a, scope), member, property, owner)
+                          from_library(a, scope), member, property, owner, held.is_some())
 
     a.results.sites.put(key, site)
 end note_result_site
@@ -338,6 +343,23 @@ private body_result_type(a: &Analysis, scope: Scope, written: FuncDecl,
 
     if clean then body.ty else Unknown
 end body_result_type
+
+// What a body comes to read as a result left to it would be -- in value position, nothing expected,
+// at the declaration's own terms -- and taken back, for a body whose function hands back `unit`
+// whatever it comes to. `Unknown` where the body did not read cleanly.
+body_value_type(a: &Analysis, scope: Scope, d: FuncDecl) -> Type = body_result_type(a, scope, d)
+
+// Whether a declaration's result was taken from the trait member it supplies rather than read off its
+// body (`hold_trait_result`).
+result_held(a: &Analysis, written: Option[TypeRef]) -> bool
+    val slot = result_slot_of(written)
+
+    if slot.is_none() then return false
+
+    val site = a.results.sites.get(slot.unwrap().site)
+
+    site.is_some() && site.unwrap().held
+end result_held
 
 // Each of a declaration's parameters standing for itself, and its type's where it is a member.
 private abstract_terms(a: &Analysis, scope: Scope, d: FuncDecl) -> Buf[Binding]

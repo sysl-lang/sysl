@@ -1,0 +1,326 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{Var, capture}
+import sysl.text.{Search, str_builder}
+
+// The byte string `b"..."` and the `\xNN` escape (`reference/lexical.md § Byte strings`,
+// `reference/strings.md § Bytes that are not text`).
+//
+// The axes, and the cells taken:
+// - the quote form: `"..."`, `c"..."`, `'c'`, `s"..."`, `b"..."`, `b"""..."""`, `raw"..."` -- each
+//   asked the escape, the in-range `\x41`, the over-range `\xFF` and the malformed shapes;
+// - what is written inside a byte string: every byte 00-FF, a named escape, `\u{...}`, a non-ASCII
+//   character, nothing at all;
+// - the position it stands in: no expected type (`[]const u8`), a `[N]u8` (filled, and refused at a
+//   wrong length), a `[]u8` and a `string` (refused), a `[]const u8` parameter, a generic `[]const T`
+//   parameter, a C `extern` through `as_ptr`, a result;
+// - its storage: a local, a module `val` on the host, a module `val` on a Cortex-M4 (laid down as
+//   data), a loop body run many times (no allocation, the counted heap net 0);
+// - what is done with it: `.len`, an index, a slice, a `for`, `==` against bytes built at run time;
+// - the name `b`: a variable, `b "x"` with a space, a name ending in `b`;
+// - the printers: `sysl doc`'s default value, and the tree printer.
+//
+// Skipped, with the reason:
+// - separate compilation (a `--lib` root, `.syslib`): the literal is a read-only slice literal from
+//   the analyzer on, a form whose crossing of those seams is already the slice literal's own tests';
+// - layout, control flow and the soundness axes: a byte string holds no reference, takes no part in
+//   a "before return" rule and promises nothing a path could break -- it is constant data;
+// - `bs"..."` interpolation: not a form (interpolation makes a `string`), so there is no cell.
+
+// The bytes a source's one byte-string token holds, as decimal numbers, or what the lexer said.
+private bys_lexed(text: string) -> string
+    val ts = bare(text)
+
+    if ts.len() != 1 then return s"${ts.len()} tokens"
+
+    ts[0] match
+        BytesLit(v) ->
+            var out = str_builder()
+
+            for i in 0..<v.bytes.len
+                if i > 0 then out.push_char(' ')
+
+                out.push_uint(ulong(v.bytes[i]))
+
+            out.finish()
+        other -> s"not a byte string: ${other}"
+end bys_lexed
+
+private bys_says(out: string, part: string)
+    assert(out.contains(part), out)
+
+// -- the lexer ------------------------------------------------------------------------------------
+
+@test("a byte string takes \\xNN for every byte, in either case, beside the named escapes")
+bys_lex_hex_escapes()
+    assert_eq(bys_lexed("b\"a\\xFFb\\x00\""), "97 255 98 0")
+    assert_eq(bys_lexed("b\"\\x80\\x7f\\xaB\\x0A\""), "128 127 171 10")
+    assert_eq(bys_lexed("b\"\\n\\t\\r\\0\\\\\\\"\\'\""), "10 9 13 0 92 34 39")
+
+@test("\\u{...} and a written non-ASCII character are their UTF-8 bytes")
+bys_lex_unicode_is_utf8()
+    assert_eq(bys_lexed("b\"\\u{e9}\""), "195 169")
+    assert_eq(bys_lexed("b\"é\""), "195 169")
+    assert_eq(bys_lexed("b\"\\x41\\n\\u{e9}é\""), "65 10 195 169 195 169")
+    assert_eq(bys_lexed("b\"\\u{1F600}\""), "240 159 152 128")
+
+@test("\\xNN takes exactly two digits, so a third hex digit is the next character")
+bys_lex_two_digits_exactly()
+    assert_eq(bys_lexed("b\"\\x41B\""), "65 66")
+    assert_eq(bare("\"\\x41B\""), of([StrLit("AB")]))
+
+@test("an empty byte string is a token with no bytes")
+bys_lex_empty()
+    assert_eq(bys_lexed("b\"\""), "")
+
+@test("a byte text block reads \\xNN under the text block's line rules")
+bys_lex_text_block()
+    assert_eq(bys_lexed(s"b${Q}\n    a\\xFF\n    b\n    ${Q}"), "97 255 10 98 10")
+
+@test("a malformed \\x is refused in a byte string, at the literal")
+bys_lex_malformed_in_bytes()
+    assert_eq(bad("b\"\\x\""), "expected two hex digits after \\x")
+    assert_eq(bad("b\"\\xG1\""), "expected two hex digits after \\x")
+    assert_eq(bad("b\"\\x4\""), "'\\x4' has one hex digit — \\x takes exactly two, as in '\\x04'")
+    assert_eq(bad("b\"\\x4G\""), "'\\x4' has one hex digit — \\x takes exactly two, as in '\\x04'")
+    assert_eq(bad("b\"\\x"), "expected two hex digits after \\x")
+    assert_eq(bad_at("x = b\"\\x4\""), 4)
+
+@test("a byte string refuses an escape the table does not name")
+bys_lex_unknown_in_bytes()
+    assert_eq(bad("b\"\\q\""), "unknown escape sequence '\\q'")
+
+@test("a string, a C string, an interpolation and a character take \\xNN up to \\x7F")
+bys_lex_hex_in_text()
+    assert_eq(bare("\"tab\\x09here\""), of([StrLit("tab\there")]))
+    assert_eq(bare("\"\\x00\\x7F\""), of([StrLit("\u{0}\u{7f}")]))
+    assert_eq(bare("c\"\\x41\""), of([CStrLit("A")]))
+    assert_eq(bare("'\\x41'"), of([CharLit('A')]))
+    assert_eq(s"${bare("s\"\\x41\"")}", "[StrInterp([A], [], [], [], [], [])]")
+    assert_eq(bare(s"${Q}\n    \\x41\n    ${Q}"), of([StrLit("A\n")]))
+
+@test("over \\x7F, a string and a C string point at b\"...\"")
+bys_lex_over_range_in_text()
+    assert_eq(bad("\"a\\xFFb\""),
+              "'\\xFF' is not UTF-8 — a string holds well-formed UTF-8; write b\"\\xFF\" for bytes")
+    assert_eq(bad("c\"\\x80\""),
+              "'\\x80' is not UTF-8 — a string holds well-formed UTF-8; write b\"\\x80\" for bytes")
+    assert_eq(bad("s\"\\xff\""),
+              "'\\xff' is not UTF-8 — a string holds well-formed UTF-8; write b\"\\xff\" for bytes")
+    assert_eq(bad_at("x = \"\\xFF\""), 4)
+
+@test("over \\x7F, a character literal points at \\u{...}")
+bys_lex_over_range_in_char()
+    assert_eq(bad("'\\xE9'"),
+              "'\\xE9' is past \\x7F — in a character literal \\xNN names an ASCII character; " +
+              "write '\\u{E9}' for that character")
+
+@test("a malformed \\x is refused in a string and a character too")
+bys_lex_malformed_in_text()
+    assert_eq(bad("\"\\x\""), "expected two hex digits after \\x")
+    assert_eq(bad("\"\\x7\""), "'\\x7' has one hex digit — \\x takes exactly two, as in '\\x07'")
+    assert_eq(bad("'\\xZ'"), "expected two hex digits after \\x")
+
+@test("raw leaves \\x alone")
+bys_lex_raw()
+    assert_eq(bare("raw\"\\xFF\""), of([StrLit("\\xFF")]))
+
+@test("b is an ordinary name unless a quote is against it")
+bys_lex_b_is_a_name()
+    assert_eq(bare("b + 1"), of([Ident("b"), Keyword("+"), IntLit("1", 10, "")]))
+    assert_eq(bare("b \"x\""), of([Ident("b"), StrLit("x")]))
+    assert_eq(bare("ab\"x\""), of([Ident("ab"), StrLit("x")]))
+
+// -- the printers ---------------------------------------------------------------------------------
+
+@test("a byte string prints as it would be written, every byte from 0x80 up as \\xNN")
+bys_doc_text()
+    assert_eq(doc_bytes_text(""), "b\"\"")
+    assert_eq(doc_bytes_text("a\"\\\n"), "b\"a\\\"\\\\\\n\"")
+    assert_eq(doc_bytes_text("é"), "b\"\\xC3\\xA9\"")
+
+@test("sysl doc shows a byte-string default as written")
+bys_doc_default()
+    val parsed = parse(source_of("d.sysl", "f(x: []const u8 = b\"a\\xFF\") -> usize = x.len\n"))
+
+    assert(parsed.ok(), parse_report(parsed))
+
+    *parsed.program.body[0].kind match
+        FuncDecl(d) -> assert_eq(doc_expr_text(d.params[0].default.unwrap()), "b\"a\\xFF\"")
+        _ -> assert(false, "not a function")
+end bys_doc_default
+
+// -- whole programs -------------------------------------------------------------------------------
+
+@test("every byte 00-FF round-trips through b\"...\", compared against a loop")
+bys_every_byte()
+    if !enm_ready() then return
+
+    var lit = str_builder()
+
+    lit.push("val all = b\"")
+
+    for i in 0..<256
+        lit.push(f"\\x${i}%02X")
+
+    lit.push("\"\n\nvar bad = 0\n\nfor i in 0..<256\n    if int(all[i]) != i then bad += 1\n\n" +
+             "print(all.len, bad)\n")
+
+    assert_eq(enm_ran(lit.finish()), "256 0\n")
+end bys_every_byte
+
+@test("len, an index, a slice and a for over a byte string")
+bys_reads()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("val raw = b\"a\\xFFb\\x00\"\nval mid = raw[1..<3]\nvar sum = 0\n\n" +
+                      "for c in raw\n    sum += int(c)\n\n" +
+                      "print(raw.len, raw[1], mid.len, mid[1], sum)\n"),
+              "4 255 2 98 450\n")
+
+@test("mixed escapes, \\u{...} and a written character give the same bytes in a program")
+bys_mixed()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("val m = b\"\\x41\\n\\u{e9}é\"\n\n" +
+                      "print(m.len, m[0], m[1], m[2], m[3], m[4], m[5])\n"),
+              "6 65 10 195 169 195 169\n")
+
+@test("an empty byte string has no bytes")
+bys_empty()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("val e = b\"\"\n\nprint(e.len)\n"), "0\n")
+
+@test("a byte string equals the same bytes built at run time, and not different ones")
+bys_equals_run_time_bytes()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("import sysl.buf.{Buf, buf}\n\n" +
+                      "var made: Buf[u8] = buf()\n\nmade.push(97)\nmade.push(255)\nmade.push(98)\n\n" +
+                      "print(made.view() == b\"a\\xFFb\", made.view() == b\"a\\xFEb\", " +
+                      "b\"a\\xFFb\" == made.view())\n"),
+              "true false true\n")
+
+@test("a byte string is a []const u8 argument, a generic []const T argument and a result")
+bys_positions()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("takes(b: []const u8) -> usize = b.len\n\n" +
+                      "first[T](xs: []const T) -> T = xs[0]\n\n" +
+                      "magic() -> []const u8 = b\"\\x7FELF\"\n\n" +
+                      "print(takes(b\"\\x01\\x02\"), first(b\"\\xFE\"), magic()[0], magic()[1])\n"),
+              "2 254 127 69\n")
+
+@test("a byte string reaches a C function through as_ptr")
+bys_extern()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("import sysl.slices.as_ptr\n\n" +
+                      "extern memcmp(a: *const u8, b: *const u8, n: usize) -> i32\n\n" +
+                      "val x = b\"a\\xFFb\"\nval y = b\"a\\xFFb\"\nval z = b\"a\\x00b\"\n\n" +
+                      "print(memcmp(as_ptr(x), as_ptr(y), 3), memcmp(as_ptr(x), as_ptr(z), 3) > 0)\n"),
+              "0 true\n")
+
+@test("a byte string fills a [N]u8 of its length, and is refused at another")
+bys_fills_an_array()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("val arr: [3]u8 = b\"x\\xFFy\"\n\nprint(arr[1], arr.len)\n"), "255 3\n")
+    bys_says(enm_err("val arr: [2]u8 = b\"x\\xFFy\"\n"),
+             "this byte string is 3 bytes and [2]byte holds 2 — a byte string fills a byte array " +
+             "only when its length is exactly the array's")
+
+@test("a byte string is read-only, and is not a string")
+bys_refused_positions()
+    if !enm_ready() then return
+
+    bys_says(enm_err("val w: []u8 = b\"x\"\n"),
+             "a '[]const byte' views elements it may not write, and a '[]byte' is a licence to " +
+             "write them — so the one does not become the other")
+    bys_says(enm_err("val s: string = b\"x\"\n"),
+             "cannot initialize 's': declared string but the value is []const byte")
+    bys_says(enm_err("val raw = b\"xy\"\n\nraw[0] = 1\n"),
+             "this element belongs to a '[]const byte', which views elements it may not write, so " +
+             "there is nothing to assign through")
+
+@test("a module val holds a byte string on the host")
+bys_module_val()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("val RAW = b\"a\\xFFb\\x00\"\n\nshow() = print(RAW.len, RAW[1])\n\nshow()\n"),
+              "4 255\n")
+
+// guards: a module val spelled by a byte string is laid down as data on Cortex-M4
+@test("a module val spelled by a byte string is laid down as data on a Cortex-M4")
+bys_laid_down_on_bare_metal()
+    if ctb_skip() then return
+
+    val out = ctb_freestanding("val RAW = b\"a\\xFFb\"\n\n" +
+                               "@export(\"peek\")\npeek(i: int) -> i32 = i32(RAW[i & 1]) + i32(RAW.len)\n")
+
+    ctb_laid_down(out, "@RAW = private constant { ptr, ptr, i32 } { ptr null, ptr @.view1, i32 3 }")
+    bys_says(out, "@.view1 = private constant [3 x i8] [i8 97, i8 255, i8 98]")
+
+@test("b is an ordinary name in a program, and b \"x\" is not a byte string")
+bys_b_as_a_name()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("val b = 1\n\nprint(b + 1)\n"), "2\n")
+    bys_says(enm_err("val b = 1\nval x = b \"x\"\n"), "newline expected")
+
+// -- no allocation --------------------------------------------------------------------------------
+
+// The program built on the counted heap and run asked for its byte total: (status ok, stdout, the
+// net count, the bytes asked for in all).
+private bys_counted(text: string) -> (bool, string, long, long)
+    val root = make_temp_dir("sysl-bys").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                     Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (false, failure_text(why), 0, 0)
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [Var(alloc_bytes_variable(), "1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> (false, "could not be started", 0, 0)
+        Ok(o) ->
+            val err = o.err.unwrap_or("")
+
+            (o.status.ok(), o.text, alloc_count_reported(err), alloc_bytes_reported(err))
+end bys_counted
+
+// A loop that makes `made` a thousand times and reads it each time.
+private bys_loop(made: string) -> string =
+    s"var sum = 0\n\nfor i in 0..<1000\n    val raw = ${made}\n    sum += int(raw[i % 3])\n\nprint(sum)\n"
+
+@test("a byte string made a thousand times allocates nothing, and the counted heap ends at zero")
+bys_no_allocation()
+    if !enm_ready() then return
+
+    val bytes = bys_counted(bys_loop("b\"a\\xFFb\""))
+    val none = bys_counted(bys_loop("[97u8, 255, 98]"))
+
+    assert(bytes.0, bytes.1)
+    assert(none.0, none.1)
+    assert_eq(bytes.1, "149947\n")
+    assert_eq(bytes.2, 0)
+    assert_eq(bytes.3, none.3)
+end bys_no_allocation

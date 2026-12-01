@@ -148,6 +148,62 @@ compiler reads it the same way; the blank line before `print(2)` is what makes i
 continuation lines are prose while they follow one another directly, and a blank line inside it ends
 the paragraph, after which an indented line is program text here and a code block in a renderer.
 
+### Where a list ends
+
+**An item reaches as far as the lines indented to the column its own text began at** — two columns
+for `- item`, three for `1. item`, counted from the marker's own column — and blank lines do not end
+it. The first line with content short of that column is outside the item, and the list is over.
+This is Markdown's rule, so the list a renderer shows is the list the compiler skipped.
+
+**The one exception is a line directly under the item's text**, with no blank line between them.
+Indented past the marker's column, it carries the item's paragraph on, and the list stays open. A
+line at the marker's column or left of it always ends the item, and a marker there opens the next
+one.
+
+````text
+Three things this program relies on:
+
+- The total is kept in an `int`.
+
+      total: i8      (what an earlier version said; an example, and not compiled)
+
+- Nothing is read from the user.
+
+1. Numbered items work the same way,
+
+   and this paragraph, three columns in, is still the item.
+
+  Two columns in is short of that, so this line ends the list.
+
+    var total = 0
+
+    for n in 1..4 do total += n
+
+Prose at the margin ends a list as well:
+
+- one last remark
+
+and the program picks up again.
+
+    print(total)
+````
+
+The program that file holds is the three lines outside the lists:
+
+```sysl
+var total = 0
+
+for n in 1..4 do total += n
+
+print(total)
+```
+
+```output
+10
+```
+
+`sysl tangle` shows which reading a file got.
+
 ### Source positions are preserved
 
 **Prose is blanked, not removed.** The text handed to the lexer has exactly as many lines as the
@@ -903,8 +959,9 @@ expected adopts it, converted exactly from its digits; outside the range it is a
 
 ### Characters
 
-A `char` literal is one Unicode scalar value in single quotes. Nine escapes are named, and anything
-else is written with the braced `\u{...}` form.
+A `char` literal is one Unicode scalar value in single quotes. Nine escapes are named, an ASCII
+character may be written by number as `\xNN`, and anything else is written with the braced `\u{...}`
+form.
 
 | escape | meaning |
 |---|---|
@@ -917,6 +974,7 @@ else is written with the braced `\u{...}` form.
 | `\\` | backslash |
 | `\'` | single quote |
 | `\"` | double quote |
+| `\xHH` | exactly two hex digits, `\x00` to `\x7F` — an ASCII character |
 | `\u{H…}` | one to six hex digits, any Unicode scalar value |
 
 ```sysl
@@ -948,6 +1006,54 @@ unknown escape sequence '\e'
 
 `\u{...}` is braced rather than a fixed four hex digits because a scalar value may need up to six.
 sysl's `char` is a scalar value rather than a UTF-16 code unit, so there are no surrogate pairs.
+
+**`\xNN` takes exactly two hex digits**, in either case, so `"\x41B"` is `AB`: what follows never
+changes how many digits the escape reads. It stops at `\x7F` in a character and in every string form,
+because a byte from 0x80 up is not a character — in UTF-8 it is one piece of a longer sequence. A
+character above that is written `\u{...}`; bytes that are not text are written in a
+[byte string](#byte-strings), whose `\xNN` reaches `\xFF`:
+
+```sysl
+print("tab\x09here".len, '\x41', "\x41B")
+```
+
+```output
+8 A AB
+```
+
+```sysl
+val s = "a\xFFb"
+```
+
+```error
+'\xFF' is not UTF-8 — a string holds well-formed UTF-8; write b"\xFF" for bytes
+```
+
+```sysl
+val c = '\xE9'
+```
+
+```error
+'\xE9' is past \x7F — in a character literal \xNN names an ASCII character; write '\u{E9}' for that character
+```
+
+A `\x` with fewer than two hex digits after it is refused, naming what it found:
+
+```sysl
+val s = "\x4"
+```
+
+```error
+'\x4' has one hex digit — \x takes exactly two, as in '\x04'
+```
+
+```sysl
+val s = "\xG1"
+```
+
+```error
+expected two hex digits after \x
+```
 
 ### Byte literals
 
@@ -1037,6 +1143,7 @@ There are several other quote forms, each marked by a prefix on the opening quot
 |---|---|
 | `"…"` | a `string` — validated UTF-8, with escapes decoded |
 | `c"…"` | a C string — the same value with the terminator C expects, read as `*u8` |
+| `b"…"` | a [byte string](#byte-strings) — bytes that need not be UTF-8, read as `[]const u8` |
 | `s"…"` | interpolated: `${expr}` holes rendered with `str` |
 | `f"…"` | interpolated with a printf specifier allowed after each hole |
 | `raw"…"` | left exactly alone — no escapes decoded and no `${…}` read |
@@ -1073,6 +1180,44 @@ fn main() {
 The output is byte for byte what was written, with the block's common indentation stripped. **A
 single-line `raw"…"` cannot contain a `"`**, since the first one ends it and there is no escape;
 use the tripled form instead.
+
+### Byte strings
+
+`b"…"` is a **byte string**: a `[]const u8` of the bytes written, which need not be UTF-8. It takes
+every escape a string does, and its `\xNN` reaches every byte, `\x00` to `\xFF`. A character written
+in it, or named by `\u{...}`, is its UTF-8 bytes. It is the form for test inputs, magic numbers and
+protocol bytes — the data a [`string`](/reference/strings/#bytes-that-are-not-text) cannot hold.
+
+```sysl
+val raw = b"a\xFFb\x00"
+val mixed = b"\x41\u{e9}é"
+
+print(raw.len, raw[1], raw[3], mixed.len, mixed[1], mixed[3])
+```
+
+```output
+4 255 0 5 195 195
+```
+
+It is constant data, like a string literal: the bytes are laid down once and viewed in place, so
+making one allocates nothing and there is nothing to drop, and a module `val` holding one is data in
+the image on a bare-metal target too. Where a `[N]u8` is wanted it fills the array, as a
+[string literal does](/reference/arrays/#a-byte-array-from-a-string-literal). It is read-only:
+
+```sysl
+val raw = b"xy"
+
+raw[0] = 1
+```
+
+```error
+this element belongs to a '[]const byte', which views elements it may not write
+```
+
+The prefix is the whole word, against the quote: `b` is an ordinary name otherwise, and `b "x"` is
+the name `b` followed by a string. A byte string may be tripled into a text block, `b"""…"""`, with a
+text block's rules. There is no raw or interpolated byte string: `raw"…"` already holds whatever a
+source file can, and an interpolation makes a `string`.
 
 ### Loop labels
 
