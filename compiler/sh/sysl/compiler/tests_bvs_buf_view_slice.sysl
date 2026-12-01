@@ -1,0 +1,362 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A type read by a subscript through a trait is sliced through its view**: `b[lo..<hi]` on a `Buf`
+// is `b.view()[lo..<hi]`, and so on any type a program writes with an `Index` or an `IndexPlace` and
+// a `view` answering a slice. Each program here is built and run on the counted heap, so a share
+// the view takes and does not give back is a failure; a refusal is matched by its text.
+//
+// The axes: the range form (`a..<b`, `a..b`, `a..`, `..<b`, `..b`, `..`); the element (a byte, a
+// counted `string`, a struct); how the buffer is held (`var`, `val`, `&Buf`, a field through `self`,
+// a `*Buf` dereferenced, an element's field through `IndexPlace`); what the slice is used for (an
+// argument, a `for`, `.len`, a second slice, a generic body's result); the trait (`Index`,
+// `IndexPlace`); and what the view is (`Buf`'s, `Frozen`'s, a program's own, none, one answering no
+// slice). Writing through the slice is the view's answer, and a range assignment the slice's.
+//
+// Not covered: a parameter bounded by `Index` (`[C: Index[usize, int]](c: C) c[0..<1]`) -- a bound
+// promises no `view`, so it is still refused as a slice of `C`; and the thumb target, where nothing
+// is lowered differently -- the slice is an ordinary call of `view` and an ordinary slice of what it
+// answers.
+
+private bvs_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end bvs_ready
+
+// What a program said on the counted heap -- its stdout, then its stderr -- and whether it exited
+// zero. A refusal is the build's failure text.
+private bvs_outcome(text: string) -> (string, bool)
+    val root = make_temp_dir("sysl-bvs").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", "import sysl.buf.*\n\n" + text).unwrap()
+
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), false)
+        Ok(_) -> ()
+
+    val said = capture("/bin/sh", ["-c", s"'$exe' < /dev/null"], "", [], true, 60000)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", false)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), out.status.ok())
+end bvs_outcome
+
+// Printed exactly `expected`, exited zero, and gave every allocation back.
+private bvs_prints(text: string, expected: string)
+    if !bvs_ready() then return
+
+    val out = bvs_outcome(text)
+
+    assert(out.1, out.0)
+    assert_eq(out.0, expected)
+
+private bvs_refused(text: string, part: string)
+    if !bvs_ready() then return
+
+    val out = bvs_outcome(text)
+
+    assert(!out.1, s"it built and ran: ${out.0}")
+    assert(out.0.contains(part), out.0)
+    assert(!out.0.contains("slicing through the trait is not built"), out.0)
+
+// -- every range form ----------------------------------------------------------------------------
+
+@test("every range form slices a Buf as it slices the Buf's view")
+bvs_every_range_form()
+    bvs_prints(raw"""
+        main()
+            var b: Buf[u8] = buf()
+            for i in 0..<5 do b.push(u8(i + 10))
+            print(b[1..<3], b[1..2], b[3..], b[..<2], b[..1], b[..])
+            print(b[1..<3] == b.view()[1..<3], b[5..].len, b[2..2].len)
+        """, "[11, 12] [11, 12] [13, 14] [10, 11] [10, 11] [10, 11, 12, 13, 14]\ntrue 0 1\n")
+
+@test("an open end is still written 'lo..' on a Buf")
+bvs_open_end_spelling()
+    bvs_refused(raw"""
+        main()
+            var b: Buf[u8] = buf()
+            b.push(1)
+            print(b[0..<].len)
+        """, "an open-ended slice is written 'a[lo..]'")
+
+// -- the element ---------------------------------------------------------------------------------
+
+// A slice views the storage the elements are in, as the view does: `clear` keeps that storage, so
+// the slot a later push fills is the one the slice reads.
+@test("a slice of a Buf of strings shares each string and gives every share back")
+bvs_counted_strings()
+    bvs_prints(raw"""
+        keep(xs: []const string) -> string = xs[xs.len - 1]
+
+        main()
+            var b: Buf[string] = buf()
+            for i in 0..<4 do b.push(s"s$i")
+            val head = b[..<2]
+            val viewed = b.view()[..<2]
+            val tail = b[2..]
+            b.clear()
+            b.push("new")
+            print(head, viewed, tail, keep(tail), b[..])
+        """, "[new, s1] [new, s1] [s2, s3] s3 [new]\n")
+
+@test("a slice of a Buf of structs reads fields of its elements")
+bvs_struct_elements()
+    bvs_prints(raw"""
+        struct Pt
+            x: int
+            y: int
+
+        main()
+            var ps: Buf[Pt] = buf()
+            ps.push(Pt(1, 2))
+            ps.push(Pt(3, 4))
+            ps.push(Pt(5, 6))
+            print(ps[1..][0].x, ps[..<2][1].y, ps[1..2].len)
+        """, "3 4 2\n")
+
+// -- how the buffer is held ----------------------------------------------------------------------
+
+@test("a val Buf, a &Buf, a dereferenced *Buf and a Buf field through self are each sliced")
+bvs_how_it_is_held()
+    bvs_prints(raw"""
+        struct Log
+            lines: Buf[string]
+
+        impl Log
+            head(self, n: usize) -> []const string = self.lines[..<n]
+
+            show(self)
+                for l in self.lines[1..] do print(l)
+
+        made() -> Buf[int]
+            var b: Buf[int] = buf()
+            b.push(7)
+            b.push(8)
+            b
+
+        main()
+            val v = made()
+            var r: &Buf[int] = buf()
+            r.push(1)
+            r.push(2)
+            var p = &r
+            print(v[1..], r[..<1], (*p)[1..])
+            var l = Log(buf())
+            l.lines.push("a")
+            l.lines.push("b")
+            l.lines.push("c")
+            print(l.head(2))
+            l.show()
+        """, "[8] [1] [2]\n[a, b]\nb\nc\n")
+
+// -- what the slice is used for ------------------------------------------------------------------
+
+@test("the slice is passed, walked, measured and sliced again")
+bvs_used_as_a_slice()
+    bvs_prints(raw"""
+        total(xs: []const int) -> int
+            var t = 0
+            for x in xs do t += x
+            t
+
+        main()
+            var b: Buf[int] = buf()
+            for i in 1..4 do b.push(i)
+            var n = 0
+            for x in b[1..] do n += x
+            print(total(b[..<3]), n, b[1..].len, b[1..][0..<1], b[..][2..][0])
+        """, "6 9 3 [2] 3\n")
+
+@test("a generic body slices a Buf of its parameter")
+bvs_generic_body()
+    bvs_prints(raw"""
+        struct Pt
+            x: int
+
+        first_two[T](b: Buf[T]) -> []const T = b[0..<2]
+
+        main()
+            var s: Buf[string] = buf()
+            s.push("a")
+            s.push("b" + "c")
+            s.push("d")
+            var p: Buf[Pt] = buf()
+            p.push(Pt(1))
+            p.push(Pt(2))
+            print(first_two(s), first_two(p)[1].x)
+        """, "[a, bc] 2\n")
+
+// -- what the slice is ---------------------------------------------------------------------------
+
+@test("the slice keeps the storage it was taken from past a push that moves the buffer")
+bvs_outlives_a_push()
+    bvs_prints(raw"""
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            b.push(2)
+            val s = b[..]
+            for i in 0..<20 do b.push(i)
+            b[0] = 99
+            print(s, s.len, b[0])
+        """, "[1, 2] 2 99\n")
+
+@test("a slice past the end traps as the view's does")
+bvs_out_of_bounds_traps()
+    if !bvs_ready() then return
+
+    val sliced = bvs_outcome(raw"""
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            print(b[0..<3].len)
+        """)
+
+    val viewed = bvs_outcome(raw"""
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            print(b.view()[0..<3].len)
+        """)
+
+    assert(!sliced.1, sliced.0)
+    assert(!viewed.1, viewed.0)
+    assert(sliced.0.contains("range 0..<3 out of bounds for length 1 (main.sysl:"), sliced.0)
+    assert(viewed.0.contains("range 0..<3 out of bounds for length 1 (main.sysl:"), viewed.0)
+
+@test("a Buf's slice is read-only, as its view is: an element is not assigned through it")
+bvs_read_only_element()
+    bvs_refused(raw"""
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            b[0..<1][0] = 7
+        """, "this element belongs to a '[]const int', which views elements it may not write")
+
+@test("and it is not handed to a parameter that may write")
+bvs_read_only_argument()
+    bvs_refused(raw"""
+        fill(xs: []int)
+            xs[0] = 1
+
+        main()
+            var b: Buf[int] = buf()
+            b.push(5)
+            fill(b[..])
+        """, "a '[]const int' views elements it may not write, and a '[]int' is a licence to write them")
+
+@test("a range of a Buf is not assigned, as a range of a slice is not")
+bvs_range_assignment()
+    bvs_refused(raw"""
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            b.push(2)
+            b[0..<2] = [7, 8]
+        """, "assignment needs a variable, a field, an element, or a dereference — something with an address")
+
+// -- other views ---------------------------------------------------------------------------------
+
+@test("a Frozen is sliced through its view, held plainly or shared")
+bvs_frozen()
+    bvs_prints(raw"""
+        main()
+            var b: Buf[int] = buf()
+            var c: Buf[int] = buf()
+            for i in 0..<4 do b.push(i)
+            for i in 0..<4 do c.push(i)
+            val f = b.freeze()
+            val g: &sync Frozen[int] = c.freeze()
+            print(f[1..<3], g[2..])
+        """, "[1, 2] [2, 3]\n")
+
+@test("a program's own type with Index and a view, or IndexPlace and a view, is sliced through it")
+bvs_own_type_with_a_view()
+    bvs_prints(raw"""
+        struct Row
+            cells: Buf[int]
+
+        impl Index[usize, int] for Row
+            index(self, i: usize) -> int = self.cells[i]
+
+        impl Row
+            view(self) -> []const int = self.cells.view()
+
+        struct Ring
+            cells: Buf[int]
+
+        impl IndexPlace[usize, int] for Ring
+            index_place(*self, i: usize) -> *int = self.cells.index_place(i)
+
+        impl Ring
+            @views(self)
+            view(self) -> []int = self.cells.view_mut()
+
+        main()
+            var c: Buf[int] = buf()
+            c.push(1)
+            c.push(2)
+            c.push(3)
+            val r = Row(c)
+            var g = Ring(c)
+            g[..][0] = 10
+            print(r[1..], g[..<2], g[1..2].len)
+        """, "[2, 3] [10, 2] 2\n")
+
+@test("a type indexed through IndexPlace with no view is refused, naming the view it lacks")
+bvs_place_without_a_view()
+    bvs_refused(raw"""
+        struct Ring
+            cells: [4]int
+
+        impl IndexPlace[usize, int] for Ring
+            index_place(*self, i: usize) -> *int = &self.cells[i]
+
+        main()
+            var g = Ring([1, 2, 3, 4])
+            print(g[1..].len)
+        """, "cannot slice Ring: a type read by a subscript through 'IndexPlace' is sliced through " +
+             "its 'view()', which answers its elements as a slice, and it has no 'view'")
+
+@test("a view answering something other than a slice is refused as such")
+bvs_view_not_a_slice()
+    bvs_refused(raw"""
+        struct Row
+            a: int
+
+        impl Index[usize, int] for Row
+            index(self, i: usize) -> int = self.a
+
+        impl Row
+            view(self) -> int = self.a
+
+        main()
+            val r = Row(1)
+            print(r[0..<1])
+        """, "cannot slice Row: a type read by a subscript through 'Index' is sliced through its " +
+             "'view()', which answers its elements as a slice, and its 'view()' does not answer a slice")
