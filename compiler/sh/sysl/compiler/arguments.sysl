@@ -136,18 +136,29 @@ thunked(params: Buf[Param], slots: Buf[Option[Expr]]) -> Buf[Option[Expr]]
 end thunked
 
 // A variant's payload fields, which a call may name as it names a function's parameters: the
-// arguments put back into the order the fields were declared in. **A field nothing filled is NAMED**,
-// as a function's parameter is where the arguments chose their own slots — a count would not say
-// which one was left out. Where arguments also ran past the end, the count the caller checks next is
-// what answers.
+// arguments put back into the order the fields were declared in, with nothing in the slot of a field
+// the call left out. **A field nothing filled is NAMED** where it declares no default (`defaulted`
+// lists those that do), as a function's parameter is where the arguments chose their own slots — a
+// count would not say which one was left out. Where arguments also ran past the end, the count the
+// caller checks next is what answers.
 by_field_name(cx: &Analyzer, span: Span, subject: string, fields: Buf[(string, Type)],
-              args: Buf[Expr]) -> Option[Buf[Expr]]
+              args: Buf[Expr], defaulted: Buf[string]) -> Option[Buf[Option[Expr]]]
     var any = false
 
     for item in args
         if is_named(item) then any = true
 
-    if !any then return Some(args)
+    var out: Buf[Option[Expr]] = buf()
+
+    if !any
+        for item in args
+            out.push(Some(item))
+
+        while out.len() < fields.len()
+            out.push(None)
+
+        return Some(out)
+    end if
 
     var names: Buf[string] = buf()
 
@@ -160,20 +171,21 @@ by_field_name(cx: &Analyzer, span: Span, subject: string, fields: Buf[(string, T
 
     if extra.is_none() then return None
 
-    if extra.unwrap() == 0
-        for i in 0..<slots.len()
-            if slots[i].is_none()
-                cx.fault(span, s"$subject was given no value for '${names[i]}', and that parameter " +
-                         "declares no default")
-                return None
+    if extra.unwrap() > 0
+        for item in slots
+            if item.is_some() then out.push(item)
+
+        return Some(out)
     end if
 
-    var out: Buf[Expr] = buf()
+    for i in 0..<slots.len()
+        if slots[i].is_none() && !holds_string(defaulted, names[i])
+            cx.fault(span, s"$subject was given no value for '${names[i]}', and that field " +
+                     "declares no default")
+            return None
+        end if
 
-    for item in slots
-        if item.is_some() then out.push(item.unwrap())
-
-    Some(out)
+    Some(slots)
 end by_field_name
 
 // Places each argument at the parameter it fills: the positional ones in order, then each named one
@@ -355,6 +367,39 @@ default_at(inner: &Analyzer, e: Expr, want: Type) -> Option[TExpr]
     keep_trial(inner)
     Some(t)
 end default_at
+
+// A field's default -- a struct's or a variant's -- at a construction that left the field out. The
+// constructor is the type's name applied to its fields, so this is `default_reader` and `default_at`
+// for it: read in the declaration's own terms with nothing local in scope, under `subst`, the
+// declaration's type parameters standing for what this construction fixed them to. **A default this
+// construction's types cannot take is refused as a default**, at the default, in the words a
+// parameter's is. `owner` is held while it is read, as `fill_default` holds a function: a default
+// that builds its own type leaving the same field out would otherwise never finish being read.
+field_default_read(cx: &Analyzer, span: Span, owner: string, scope: Scope, subst: Buf[Binding],
+                   bounds: Buf[NamedBounds], shown: string, e: Expr, want: Type) -> TExpr
+    if holds_string(cx.an.defaults_filling, owner)
+        cx.fault(span, "filling this default calls something that asks for it again — a default " +
+                 "cannot stand in for an argument that is still being worked out")
+        return bad_expr(span)
+    end if
+
+    val inner = analyzer_for(cx.an, scope)
+
+    inner.here = Some(call_site(cx, span))
+    inner.subst = subst
+    inner.tbounds = bounds
+    cx.an.defaults_filling.push(owner)
+
+    val read = if subst.is_empty() then Some(type_expr(inner, e, Some(want))) else default_at(inner, e, want)
+
+    cx.an.defaults_filling.truncate(cx.an.defaults_filling.len() - 1)
+
+    if read.is_some() && (texpr_type(read.unwrap()) == Unknown || !disagree(texpr_type(read.unwrap()), want)) then
+        return read.unwrap()
+
+    cx.err(e.span, s"$shown was left to its default, and the default cannot be read at " +
+           s"${type_show(want)}, the type the field has at this construction")
+end field_default_read
 
 private fill_default_in(cx: &Analyzer, span: Span, owner: string, scope: Scope, p: Param, want: Type,
                         carry: bool) -> TExpr

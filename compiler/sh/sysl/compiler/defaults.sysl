@@ -54,7 +54,13 @@ check_value_defaults(a: &Analysis)
     // only here is a `T` with no `Zero` among its bounds held to the bound it is missing.
     val types = a.tables.types
 
+    //
+    // **A field's default is a parameter's**, the constructor being the type's name applied to its
+    // fields: the same suffix rule, read where it is written in the declaration's terms, and held to
+    // the declaration's reach. A union is built from the one field a construction names, so there is
+    // no field left out for a default to stand in for.
     for i in 0..<types.len()
+        val key = types.key_at(i)
         val decl = types.at(i)
 
         decl.kind match
@@ -64,8 +70,43 @@ check_value_defaults(a: &Analysis)
 
                     read_defaults(a, decl.scope, module_show(d.name), None, d.tparams, d.bounds,
                                   d.tvalues, d.tpacks, m.params, buf())
+            StructOf(sd) ->
+                if sd.union_layout
+                    for f in sd.fields
+                        if f.default.is_some() then
+                            a.fault(decl.scope, f.default.unwrap().span, "a union's field declares no " +
+                                    "default — a union is built from the one field a construction " +
+                                    "names, so there is no field left out for a default to stand in for")
+                else
+                    val fields = written_fields(sd.fields)
+
+                    // A struct holding an anonymous member is built by naming its fields, never by
+                    // position, so the order a default sits in leaves nothing unreachable.
+                    if sd.anon.is_empty() then
+                        check_default_shape(a, decl.scope, module_show(key), fields, false)
+                    read_defaults(a, decl.scope, module_show(key), a.tables.access.get(key), sd.tparams,
+                                  sd.bounds, sd.tvalues, buf(), fields, buf(), "field")
+                end if
+            EnumOf(ed) ->
+                for v in ed.variants
+                    val shown = module_show(s"$key.${v.name}")
+
+                    check_default_shape(a, decl.scope, shown, v.fields, false)
+                    read_defaults(a, decl.scope, shown, a.tables.access.get(key), ed.tparams, ed.bounds,
+                                  ed.tvalues, buf(), v.fields, buf(), "field")
             _ -> ()
 end check_value_defaults
+
+// The fields a construction writes: an unnamed bitfield holds zero and is written by no one, and an
+// anonymous member's field (`#<n>`) is written through the names it holds.
+private written_fields(fields: Buf[Param]) -> Buf[Param]
+    var out: Buf[Param] = buf()
+
+    for f in fields
+        if f.name != "_" && !is_anonymous_field(f.name) then out.push(f)
+
+    out
+end written_fields
 
 // The type a lowered member belongs to: its name up to the last dot.
 private member_owner(name: string) -> string
@@ -119,7 +160,8 @@ end check_default_shape
 // bound promises and to nothing more.
 private read_defaults(a: &Analysis, scope: Scope, shown: string, reach: Option[Access],
                       tparams: Buf[string], bounds: Buf[NamedBounds], tvalues: Buf[TypeBinding],
-                      tpacks: Buf[string], params: Buf[Param], outer: Buf[Binding])
+                      tpacks: Buf[string], params: Buf[Param], outer: Buf[Binding],
+                      what: string = "parameter")
     var any = false
 
     for item in params
@@ -167,7 +209,7 @@ private read_defaults(a: &Analysis, scope: Scope, shown: string, reach: Option[A
         // struct that closure became, which is what an instantiation *solves* `$F0` to.
         if !mentions_abstract(want) && disagree(texpr_type(t), want) then
             a.fault(scope, d.span, s"the default for '${p.name}' is ${type_show(texpr_type(t))}, " +
-                    s"and the parameter is ${type_show(want)}")
+                    s"and the $what is ${type_show(want)}")
 
         if reach.is_some() then exposed_default(a, scope, shown, reach.unwrap(), p.name, t)
 

@@ -1807,7 +1807,8 @@ private struct_call(cx: &Analyzer, span: Span, key: string, written: string, arg
 
             if d.union_layout then return union_call(cx, span, key, d, args)
 
-            val slots = bind_field_args(cx, span, qualified_name(key), d, args)
+            val home = struct_decl_of(cx, key)
+            val slots = bind_field_args(cx, span, qualified_name(key), d, args, defaulted_fields(home))
 
             if slots.is_none() then return bad_expr(span)
 
@@ -1832,11 +1833,21 @@ private struct_call(cx: &Analyzer, span: Span, key: string, written: string, arg
             val before = cx.an.complaints()
             var given: Buf[Expr] = buf()
 
-            // An unnamed bitfield is written by no one, and holds zero (`c_bitfields.sysl`).
+            // An unnamed bitfield is written by no one, and holds zero (`c_bitfields.sysl`). A field
+            // the construction left out is given its default.
             for i in 0..<d.fields.len()
-                given.push(slots.unwrap()[i].unwrap_or(expr(span, IntLit("0", 10, ""))))
-                ts.push(if unnamed_c_bit(d, i) then unnamed_zero(span, d.fields[i].1)
-                        else type_expr(cx, given[i], Some(d.fields[i].1)))
+                val slot = slots.unwrap()[i]
+
+                if slot.is_none() && !unnamed_c_bit(d, i)
+                    val filled = field_default(cx, span, d, home, i).unwrap()
+
+                    given.push(filled.0)
+                    ts.push(filled.1)
+                else
+                    given.push(slot.unwrap_or(expr(span, IntLit("0", 10, ""))))
+                    ts.push(if unnamed_c_bit(d, i) then unnamed_zero(span, d.fields[i].1)
+                            else type_expr(cx, given[i], Some(d.fields[i].1)))
+                end if
 
             val refused = refused_field(cx, span, built, d.fields, given, ts, before, Some(d))
 
@@ -1981,9 +1992,18 @@ private anonymous_new(cx: &Analyzer, span: Span, written: string, d: &StructType
                     NamedArg(name, v) -> if name == f.0 then value = Some(v)
                     _ -> ()
 
+            val left = if value.is_none() && !unnamed_c_bit(d, i) && !d.union_layout
+                       then field_default(cx, span, d, struct_decl_of(cx, d.base), i) else None
+
             if value.is_none() && unnamed_c_bit(d, i)
                 // An unnamed bitfield is written by no one, and holds zero (`c_bitfields.sysl`).
                 ts.push(unnamed_zero(span, f.1))
+            else if left.is_some()
+                // A field the construction left out is given its default.
+                fields.push(f)
+                given.push(left.unwrap().0)
+                checked.push(left.unwrap().1)
+                ts.push(left.unwrap().1)
             else if value.is_none()
                 if !d.union_layout then
                     return cx.err(span, s"struct '$written' is built naming every field, and '${f.0}' is missing")
@@ -2035,10 +2055,11 @@ private expects_struct(expected: Option[Type], key: string) -> bool = expected m
 // Which written value fills which field. The rule is the parameter list's, read over a record: a
 // name chooses its slot, everything else takes the next one, and a field is filled once.
 //
-// **Every field is required**, a field having no default to fall back on, so the count message is
-// what a construction that named nothing is told -- it says the whole of what is wrong.
+// **A field with a default may be left out**, exactly as a parameter with one may (`defaulted` says
+// which do). The refusals are `arity_refusal`'s: a count where nothing is optional and every value was
+// positional, and otherwise the empty field NAMED, since a count cannot say which one was left out.
 private bind_field_args(cx: &Analyzer, span: Span, written: string, d: &StructType,
-                        args: Buf[Expr]) -> Option[Buf[Option[Expr]]]
+                        args: Buf[Expr], defaulted: Buf[string]) -> Option[Buf[Option[Expr]]]
     var slots: Buf[Option[Expr]] = buf()
 
     for i in 0..<d.fields.len()
@@ -2078,12 +2099,13 @@ private bind_field_args(cx: &Analyzer, span: Span, written: string, d: &StructTy
     var missing_at: int = -1
 
     for i in 0..<d.fields.len()
-        if missing_at < 0 && slots[i].is_none() && !unnamed_c_bit(d, i) then missing_at = int(i)
+        if missing_at < 0 && slots[i].is_none() && !unnamed_c_bit(d, i) &&
+           !holds_string(defaulted, d.fields[i].0) then missing_at = int(i)
 
     if extra > 0 || missing_at >= 0
-        if named_seen && extra == 0
+        if (named_seen || !defaulted.is_empty()) && extra == 0
             cx.fault(span, s"struct '$written' was given no value for " +
-                     s"'${d.fields[usize(missing_at)].0}', and that parameter declares no " +
+                     s"'${d.fields[usize(missing_at)].0}', and that field declares no " +
                      "default")
         else
             cx.fault(span, s"struct '$written' has ${quantity(named_field_count(d), "field")}, but " +
@@ -2095,6 +2117,55 @@ private bind_field_args(cx: &Analyzer, span: Span, written: string, d: &StructTy
 
     Some(slots)
 end bind_field_args
+
+// The declaration a struct type was made from, and the scope it was written in -- which is where its
+// fields' defaults are read.
+private struct_decl_of(cx: &Analyzer, key: string) -> Option[(StructDecl, Scope)]
+    val decl = cx.an.tables.types.get(key)
+
+    if decl.is_none() then return None
+
+    decl.unwrap().kind match
+        StructOf(sd) -> Some((sd, decl.unwrap().scope))
+        _ -> None
+end struct_decl_of
+
+// The fields of a declaration that carry a default, by name.
+private defaulted_fields(home: Option[(StructDecl, Scope)]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if home.is_some() then
+        for f in home.unwrap().0.fields
+            if f.default.is_some() then out.push(f.name)
+
+    out
+end defaulted_fields
+
+// What a construction that left field `i` out is given: the field's default, read as a parameter's is
+// at a call (`arguments.sysl`'s `field_default_read`) -- in the declaration's own terms, with its type
+// parameters standing for what this construction fixed them to. The default's own expression comes
+// back beside its reading, for the refusals that quote where a value was written. Nothing where the
+// field declares no default.
+private field_default(cx: &Analyzer, span: Span, d: &StructType, home: Option[(StructDecl, Scope)],
+                      i: usize) -> Option[(Expr, TExpr)]
+    if home.is_none() then return None
+
+    val sd = home.unwrap().0
+    val name = d.fields[i].0
+
+    for f in sd.fields
+        if f.name == name && f.default.is_some()
+            val e = f.default.unwrap()
+            val read = field_default_read(cx, span, d.base, home.unwrap().1,
+                                          bindings_for(sd.tparams, d.targs), sd.bounds,
+                                          s"'$name' of struct '${qualified(qualified_name(d.base), d.targs)}'",
+                                          e, d.fields[i].1)
+
+            return Some((e, read))
+        end if
+
+    None
+end field_default
 
 // The fields of a record, as a refusal lists them.
 private field_name_list(d: &StructType) -> string
@@ -2873,7 +2944,7 @@ end subtype_from
 // Whether constructing the variant `v` of `en` from these values is a reading that stands alone --
 // the count, the field names and every value's type -- tried and thrown away whole.
 private payload_fits(cx: &Analyzer, span: Span, en: Type, v: EnumVariant, written: Buf[Expr]) -> bool
-    if written.len() != v.fields.len() then return false
+    if written.len() > v.fields.len() then return false
 
     val tried = begin_trial(cx)
 
@@ -2895,23 +2966,55 @@ private variant_call(cx: &Analyzer, span: Span, en: Type, v: EnumVariant,
                       s"its own — drop the parentheses and the ${quantity(written.len(), "argument")} " +
                       "inside them")
 
-    // A payload's fields may be named, as a constructor's are.
-    val placed = by_field_name(cx, span, s"variant '${v.name}'", v.fields, written)
+    // A payload's fields may be named, as a constructor's are, and one with a default left out.
+    val home = variant_home(cx, en, v.name)
+    var defaulted: Buf[string] = buf()
+
+    if home.is_some() then
+        for f in home.unwrap().0.fields
+            if f.default.is_some() then defaulted.push(f.name)
+
+    val placed = by_field_name(cx, span, s"variant '${v.name}'", v.fields, written, defaulted)
 
     if placed.is_none() then return bad_expr(span)
 
-    val args = placed.unwrap()
+    val slots = placed.unwrap()
 
-    if args.len() != v.fields.len() then
+    if slots.len() != v.fields.len() then
         return cx.err(span, s"variant '${v.name}' has ${quantity(v.fields.len(), "field")}, but " +
-                      s"${quantity(args.len(), "value")} " +
-                      s"${if args.len() == 1 then "was" else "were"} given")
+                      s"${quantity(slots.len(), "value")} " +
+                      s"${if slots.len() == 1 then "was" else "were"} given")
+
+    // Only positional values reach here short: a named one that left a field out was told where it
+    // was placed. A count says it where nothing is optional, and the field is named where one is.
+    for i in 0..<slots.len()
+        if slots[i].is_none() && !holds_string(defaulted, v.fields[i].0)
+            if !defaulted.is_empty() then
+                return cx.err(span, s"variant '${v.name}' was given no value for '${v.fields[i].0}', " +
+                              "and that field declares no default")
+
+            return cx.err(span, s"variant '${v.name}' has ${quantity(v.fields.len(), "field")}, but " +
+                          s"${quantity(written.len(), "value")} " +
+                          s"${if written.len() == 1 then "was" else "were"} given")
+        end if
 
     val before = cx.an.complaints()
     var ts: Buf[TExpr] = buf()
+    var args: Buf[Expr] = buf()
 
-    for i in 0..<args.len()
-        ts.push(type_expr(cx, args[i], Some(v.fields[i].1)))
+    for i in 0..<slots.len()
+        if slots[i].is_some()
+            args.push(slots[i].unwrap())
+            ts.push(type_expr(cx, args[i], Some(v.fields[i].1)))
+        else
+            val h = home.unwrap()
+            val e = default_named(h.0.fields, v.fields[i].0)
+
+            args.push(e)
+            ts.push(field_default_read(cx, span, h.4, h.1, h.2, h.3,
+                                       s"'${v.fields[i].0}' of variant '${v.name}'", e,
+                                       v.fields[i].1))
+        end if
 
     val refused = refused_field(cx, span, v.name, v.fields, args, ts, before)
 
@@ -2919,6 +3022,38 @@ private variant_call(cx: &Analyzer, span: Span, en: Type, v: EnumVariant,
 
     TExpr(span, TEnumNew(en, v, ts))
 end variant_call
+
+// Where a variant of `en` was declared, for reading its fields' defaults: the declaration, the scope
+// it was written in, its enum's type parameters standing for what `en` fixed them to, their bounds,
+// and the name a default being read is held under.
+private variant_home(cx: &Analyzer, en: Type,
+                     name: string) -> Option[(EnumVariantDecl, Scope, Buf[Binding], Buf[NamedBounds], string)]
+    val d = en match
+        Enum(d) -> d
+        _ -> return None
+
+    val decl = cx.an.tables.types.get(d.base)
+
+    if decl.is_none() then return None
+
+    decl.unwrap().kind match
+        EnumOf(ed) ->
+            val vd = variant_decl_named(ed, name)
+
+            if vd.is_none() then return None
+
+            Some((vd.unwrap(), decl.unwrap().scope, bindings_for(ed.tparams, d.targs), ed.bounds,
+                  s"${d.base}.$name"))
+        _ -> None
+end variant_home
+
+// The default the field of this name declares; asked only of one that declares it.
+private default_named(fields: Buf[Param], name: string) -> Expr
+    for f in fields
+        if f.name == name then return f.default.unwrap()
+
+    panic("a defaulted field is in its declaration")
+end default_named
 
 // The same as `refused_argument`, for the values a constructor or a variant was given: `None` where
 // every one is what its field declared, and otherwise the node with no type to disagree with.
@@ -3019,11 +3154,16 @@ end variant_decl_named
 private variant_instance(cx: &Analyzer, span: Span, named_at: Span, key: string, home: Scope,
                          ed: EnumDecl, vd: EnumVariantDecl, args: Buf[Expr],
                          known: Buf[Binding]) -> VariantSolve
-    if args.len() != vd.fields.len() then return VsNone
+    // The fields a construction may leave out are the defaulted ones at the end, which settle
+    // nothing: a default never poisons the solve, only written values do.
+    if args.len() > vd.fields.len() then return VsNone
+
+    for i in args.len()..<vd.fields.len()
+        if vd.fields[i].default.is_none() then return VsNone
 
     var field_refs: Buf[TypeRef] = buf()
 
-    for i in 0..<vd.fields.len()
+    for i in 0..<args.len()
         field_refs.push(vd.fields[i].typ)
 
     var prov: Buf[Type] = buf()
