@@ -114,6 +114,102 @@ that walked upward would make a build depend on directories above the one it was
 **The exclusion is at the root and nowhere else.** `sh/sysl/mypkg/examples/` is an ordinary module
 named `sh.sysl.mypkg.examples`, so a package that wants the word still has it.
 
+## A package may build several executables
+
+**`bin/<name>.sysl` at a project root builds an executable called `<name>`.** A toolchain — an
+assembler, a linker, an emulator — is one package with one binary per tool, all of them sharing the
+package's modules, rather than a workspace member per tool:
+
+```
+bitty/sysl.hocon
+bitty/sh/bitty/isa/isa.sysl     the library the tools share
+bitty/bin/asm.sysl              ->  bitty/asm
+bitty/bin/ld.sysl               ->  bitty/ld
+bitty/bin/emu.sysl              ->  bitty/emu
+```
+
+Each file in `bin/` is a program: it declares `main` or has statements at the top, as a root
+`main.sysl` may, and it reaches the package's modules exactly as a root `main.sysl` does. **A binary
+is compiled as the package's modules and its own file** — not the root's own files, which are the
+root program's, and not another binary's — so two binaries may each declare a function of the same
+name.
+
+**A root `main.sysl` is still the executable named for the package**
+([what a project is called](#what-a-project-is-called)), built beside the others. Every executable is
+written where `sysl build` writes the root one — at the project root, under its own name.
+
+**A `binaries` block in `sysl.hocon` names more, or renames one.** Each key is an executable's name
+and each value the path of the file that begins it, from the package root:
+
+```hocon
+binaries {
+  objdump = "tools/objdump.sysl"
+  asm     = "tools/asm2.sysl"
+}
+```
+
+A name the block lists replaces the `bin/` file of that name, and a `bin/` file the block names under
+another name is built only under that one. A path is held to what an [`exclude`](#directories-a-walk-leaves-out-testdata-and-exclude)
+entry is held to — below the root, no `..`, not absolute — and must name a `.sysl` file that is
+there; a name is held to what `package.name` is. A file the block names is no module of the package,
+wherever it sits.
+
+### Picking one
+
+`sysl build` with no flag builds every executable; `--bin <name>` builds one, and `-o` with several is
+refused. `sysl run` runs one: the one `--bin` names; else the one `default_run` names; else, where
+there is a `binaries` block, the first name in it; else the only one; else none, and it says how to
+pick:
+
+```hocon
+default_run = "emu"
+```
+
+```text
+sysl: error: this project builds 3 binaries, so 'sysl run' needs to be told which — pick one with '--bin <name>' or set 'default_run' in sysl.hocon; its binaries are 'asm', 'emu', 'ld'
+```
+
+An unknown name is refused with the list (`there is no binary called 'lnk' — its binaries are 'asm',
+'emu', 'ld'`), and so is a `default_run` naming no binary, by every command that builds one. Two
+binaries of one name — a `bin/` file named for the package beside a root `main.sysl` — are refused
+rather than one written over the other.
+
+**At a workspace root**, `sysl build` builds every member's executables, and `--bin` finds the one
+member with a binary of that name; where several have one, it is refused naming them, and `-p
+<member>` picks.
+
+### Tests in a binary
+
+**`sysl test` compiles each binary whose file holds a `@test` function into a suite of its own**, run
+after the package's, under a line naming it:
+
+```text
+testing binary 'asm' (bin/asm.sysl)
+```
+
+A binary's suite holds that file's tests and none of the package's, so each test runs once.
+`--file asm.sysl` narrows to that binary's suite; a binary with no tests costs nothing.
+
+### `bin/` holds programs, and nothing else
+
+**A file in `bin/` declaring a module is refused**, by every command that reads the package, since
+`bin/` is no part of the tree a module could be found in:
+
+```text
+sysl: error: 'bin/util.sysl' declares a module, but 'bin/' holds the package's programs, one executable to a file — move it to a module directory
+```
+
+As with `examples/`, the rule is about the root's `bin/` only: `sh/sysl/mypkg/bin/` is an ordinary
+module. A file the block names elsewhere declaring a module is refused the same way.
+
+### A package with binaries is a library to its consumers
+
+**A dependency's binaries are not built for the package depending on it**: its `bin/` and the files its
+block names are left out of the walk, so a package carrying tools beside its modules is an ordinary
+library to a path dependency, a coordinate or a workspace member that names it. A root `main.sysl`
+is another matter — it is a program, and a package holding one is still
+[refused as a dependency](#dependencies), naming the file. `sysl build-lib` checks the library and leaves `bin/` alone.
+
 ## The root's `.sysl/` is a working directory, not source
 
 **`.sysl/` at a project root is left out of the tree** on the same terms as `examples/`: out of the
@@ -2168,8 +2264,9 @@ statements that run — would be a second beginning in every program depending o
 
 The file is asked about as the dependency's features leave it, but a file emptied by a feature that
 is off is still a file in no module, and still refused. A program that belongs beside a library goes
-in `examples/` or in a workspace member of its own; `examples/` and `testdata/` are no part of the
-package's tree, so what they hold is never asked about.
+in `bin/` ([several executables](#a-package-may-build-several-executables)), in `examples/`, or in a
+workspace member of its own; `bin/`, `examples/` and `testdata/` are no part of the package's tree,
+so what they hold is never asked about.
 
 `sysl build` fetches whatever the machine has not got, so adding a dependency is an edit to this file
 and nothing else. Fetched packages are cached under the machine's cache directory and shared by every
@@ -3514,12 +3611,42 @@ workspace member 'a' declares a workspace of its own — workspaces do not nest,
 'geom' is a workspace dependency, and '/…/app' is in no workspace — 'workspace = true' names a member of the workspace this project is listed in
 ```
 
-**Members depending on each other in a cycle** are refused, `dev_dependencies` counting, since a test
-build compiles them in exactly as it does `dependencies`:
+**Members depending on each other in a cycle** are refused, where every edge of the cycle is a
+`dependencies` entry:
 
 ```text
 workspace members depend on each other in a cycle: a -> b -> a — a member is compiled into the one that depends on it, so one of these edges has to go
 ```
+
+**A cycle with a `dev_dependencies` edge in it is allowed**, as Cargo allows it. The usual shape is a
+library whose suite runs its output through a harness, where the harness is a library of its own that
+depends on the one under test:
+
+```hocon
+// cc/sysl.hocon
+package { name = "cc", version = "0.1.0" }
+dev_dependencies { harness { workspace = true } }
+
+// harness/sysl.hocon
+package { name = "harness", version = "0.1.0" }
+dependencies { cc { workspace = true } }
+```
+
+Only `sysl test` of `cc` reads the dev edge ([what a test alone
+needs](#dependencies-a-test-alone-needs)); `sysl build`, `sysl run` and every dependent of `cc` never
+read `harness` at all. In that test build **the `cc` that `harness` depends on is a second package,
+compiled separately from the `cc` under test** — named by the member's prefix, as any member a member
+depends on is, and with its own `dev_dependencies` unread, which is what ends the walk. So, exactly as
+with Cargo:
+
+- a test calls `harness`, `harness` calls `cc`, and the call reaches `cc`'s code;
+- module state is two copies: a `var` the test bumps is not the one `harness` sees;
+- a type is two types. A `Token` from `harness`'s `cc` is not the test's `Token`, and since the two
+  are spelled alike a diagnostic says where each came from: `declared sh.b8.cc.Token (from the package
+  being built) but the value is sh.b8.cc.Token (from the dependency 'cc')`. A harness meant to hand
+  values back to the test takes and returns what both sides share (integers, strings, the standard
+  module's types);
+- an `@export`ed symbol is defined twice and refused, as one symbol with two definitions.
 
 From the command line:
 

@@ -1706,10 +1706,9 @@ refuse_discarded_value(cx: &Analyzer, d: FuncDecl, got: Type)
         None -> name
     val shown = type_show(got)
     val why = if d.ret_type.is_none() then
-        s"a trait's member hands back only the result it writes — write it, '$short(…) -> $shown'"
-    elif is_inferred_result(d.ret_type) then
-        s"it supplies a trait's member that hands back 'unit' — write the result on the trait's " +
-            s"member, '$short(…) -> $shown'"
+        s"a trait's member hands back only the result it writes — write it, '$short(…) -> $shown', " +
+            "or write the body as a block"
+    elif is_inferred_result(d.ret_type) then supplied_unit_advice(cx.an, d.name, short, shown)
     else s"its result is written as 'unit' — write the one it hands back, '$short(…) -> $shown', " +
         "or write the body as a block"
     val message = s"'$name' would discard the $shown its '=' body yields: $why"
@@ -1719,6 +1718,20 @@ refuse_discarded_value(cx: &Analyzer, d: FuncDecl, got: Type)
 
     cx.fault(at, message)
 end refuse_discarded_value
+
+// What an `impl` member supplying a trait's `unit` member is told to do with the value its `= value`
+// body yields. Writing the result on the trait's member is advice only for a trait the project
+// declares: the standard library's (`Drop`, whose member must hand back `unit` in any case) and a
+// dependency's are not the reader's to change, so the block body is all that is left to them.
+private supplied_unit_advice(a: &Analysis, site: string, short: string, shown: string) -> string
+    val key = a.results.supplied.get(site).unwrap_or("")
+    val head = s"it supplies a member of trait '${module_show(key)}' that hands back 'unit' — "
+
+    if !holds_string(a.tables.project_modules, trait_scope_of(a, key).module_name) then
+        return head + "write the body as a block"
+
+    head + s"write the result on the trait's member, '$short(…) -> $shown', or write the body as a block"
+end supplied_unit_advice
 
 // What a function hands back: the tuple a result list lays out as, and `unit` where none was
 // written.

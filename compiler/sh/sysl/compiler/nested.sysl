@@ -78,8 +78,8 @@ lower_nested_group(cx: &Analyzer, span: Span, group: Buf[FuncDecl]) -> Buf[TStmt
     // declaration, so a group holding one is not a group: binding the names anyway would report the
     // one mistake and then everything that followed from a body nothing could analyze. The names are
     // remembered instead, so a call to one says nothing more than the refusal already did.
-    for item in group
-        if refuse_nested_shape(cx, span, item, names)
+    for i in 0..<group.len()
+        if refuse_nested_shape(cx, span, group, i)
             for j in 0..<names.len()
                 cx.refused_nested.push(names[j])
 
@@ -283,26 +283,28 @@ end entry_slot_of
 // declaration was written.
 //
 // Each is reported on the function's own line rather than at `span`, which is where the group is
-// lowered -- after the last binding it reads, and so a line that is not this declaration at all.
-private refuse_nested_shape(cx: &Analyzer, lowered_at: Span, d: FuncDecl, names: Buf[string]) -> bool
-    val span = if d.at.end > d.at.start then d.at else lowered_at
+// lowered -- after the last binding it reads, and so a line that is not this declaration at all. **A
+// second declaration of a name is the one refused**, with a note at the first, as at module level.
+private refuse_nested_shape(cx: &Analyzer, lowered_at: Span, group: Buf[FuncDecl], i: usize) -> bool
+    val d = group[i]
+    val span = nested_line(d, lowered_at)
 
     if file_local(d.vis)
         cx.fault(span, s"'${d.name}' is declared inside a function body, so nothing outside can " +
                  "name it and there is nothing for a visibility modifier to restrict")
         return true
 
-    var seen = 0
-
-    for item in names
-        if item == d.name then seen += 1
-
-    if seen > 1
-        cx.fault(span, s"'${d.name}' is already declared in this block")
-        return true
+    for j in 0..<i
+        if group[j].name == d.name
+            cx.an.fault_redeclared(cx.scope, span, s"'${d.name}' is already declared in this block", cx.scope,
+                                   nested_line(group[j], lowered_at))
+            return true
 
     false
 end refuse_nested_shape
+
+// Where a nested function is reported: its own line, or where its group is lowered if it has none.
+private nested_line(d: FuncDecl, lowered_at: Span) -> Span = if d.at.end > d.at.start then d.at else lowered_at
 
 // What the group reads from **this** block, whether or not it has been bound yet.
 //

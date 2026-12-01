@@ -12,6 +12,64 @@ import sysl.text.{from_utf8_unchecked, str_builder, Search, StrBuilder}
 // only question here is which function. The receiver is passed as the first argument, in whatever
 // memory mode the member's `self` asked for.
 
+// The receiver as the reader wrote it, for a message that names the exact replacement; `value` where
+// the text is not one short line.
+receiver_written(cx: &Analyzer, span: Span) -> string
+    // A typed node's span is only its last part (a field's name, a call's callee), so the receiver is
+    // read back from the dot before the member's name: names, dots and balanced brackets.
+    if span.start < 2 then return "value"
+
+    val before = cx.scope.src.text(Span(0, span.start))
+    val stop = before.len - 1
+
+    if before[stop] != u8('.') then return "value"
+
+    var lo = stop
+    var depth = 0
+    var going = true
+
+    while going && lo > 0
+        val c = before[lo - 1]
+
+        if c == u8(')') || c == u8(']')
+            depth += 1
+            lo -= 1
+        else if c == u8('(') || c == u8('[')
+            if depth == 0 then going = false else
+                depth -= 1
+                lo -= 1
+        else if depth > 0 || c >= 0x80 || c == u8('`') || c == u8('.') || c == u8('_') ||
+                (c >= u8('a') && c <= u8('z')) ||
+                (c >= u8('A') && c <= u8('Z')) || (c >= u8('0') && c <= u8('9'))
+            lo -= 1
+        else
+            going = false
+    end while
+
+    val text = from_utf8_unchecked(before[lo..<stop])
+
+    if text.len == 0 || text.len > 40 || text.contains("\n") || text.bytes[0] == u8('.') then "value" else text
+end receiver_written
+
+// A method named where its value was wanted: the rule says what to write, and for `len` why a type
+// written in sysl does not answer the way an array does.
+method_read_message(cx: &Analyzer, span: Span, of: string, name: string) -> string
+    val head = s"'$name' is a method of '$of': write '${receiver_written(cx, span)}.$name()'"
+
+    if name == "len" then s"$head — only arrays, slices and strings have the property '.len'" else head
+end method_read_message
+
+// A property called as if it were a method: the exact read that answers, and where the compiler
+// provides the property (`len` of an array, a slice or a string) the rule that makes it one.
+property_call_message(cx: &Analyzer, span: Span, of: string, name: string,
+                      provided: bool) -> string
+    val head = s"'$name' is a property of '$of': write '${receiver_written(cx, span)}.$name'"
+
+    if provided && name == "len"
+        s"$head — arrays, slices and strings carry their length; types written in sysl answer 'len()'"
+    else head
+end property_call_message
+
 // `value.member` -- a property read, or a member named without the parentheses it needs.
 //
 // The reader wrote no parentheses, so what answers is a property; everything else is told what it is
@@ -78,8 +136,7 @@ lookup_trait_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, ar
                                        buf(), expected, name, reach)
 
             if decl.recv_mode().is_some() then
-                return cx.err(span, s"'$name' is a method of '${type_show(rty)}' — call it " +
-                              s"with '$name(…)'")
+                return cx.err(span, method_read_message(cx, span, type_show(rty), name))
 
             cx.err(span, s"'$name' is an associated function of '${qualified_name(found.0)}' — call it " +
                    s"with '${qualified_name(found.0)}.$name(…)'")
@@ -1392,8 +1449,8 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
     // same mistake: a property is this call with the parentheses dropped, an associated function is
     // not reached through a value at all.
     if decl.is_property then
-        return cx.err(span, s"'$name' is a property of '${member_home_shown(cx, found.0, chosen.unwrap())}' — " +
-                      s"read it as 'value.$name', without '()'")
+        return cx.err(span, property_call_message(cx, span, member_home_shown(cx, found.0, chosen.unwrap()),
+                                                  name, false))
 
     if decl.recv_mode().is_none()
         val home = member_home_shown(cx, found.0, chosen.unwrap())
@@ -3393,8 +3450,7 @@ private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
 
     // A member the compiler provides, written with parentheses it does not take.
     if builtin_member(rty, name) then
-        return cx.err(span, s"'$name' is a property the compiler provides for " +
-                      s"'$base' — read it as 'value.$name', without '()'")
+        return cx.err(span, property_call_message(cx, span, base, name, true))
 
     // `abs` and `signum` asked of an unsigned integer or fixed-point type: the member exists, and
     // the type is the reason it is not this one's.
@@ -3468,7 +3524,7 @@ private instance_only(cx: &Analyzer, rty: Type, name: string) -> string
 
     if holder.is_none() then return ""
 
-    val alone = s" — '$name' belongs to '${holder.unwrap()}' alone"
+    val alone = s" — '$name' belongs to '${holder.unwrap().1}' alone"
 
     if !open_arguments(rty) then return alone
 
@@ -3589,8 +3645,7 @@ private call_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
     val m = slot.unwrap().1
 
     if m.is_property then
-        return cx.err(span, s"'$name' is a property of '${trait_bound_of(rty).name}' — read it as " +
-                      s"'value.$name', without '()'")
+        return cx.err(span, property_call_message(cx, span, trait_bound_of(rty).name, name, false))
 
     erased_call(cx, span, receiver, rty, slot.unwrap().0, slot.unwrap().2, m, args)
 end call_erased
@@ -3791,8 +3846,7 @@ private read_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
     val m = slot.unwrap().1
 
     if !m.is_property then
-        return cx.err(span, s"'$name' is a method of '${trait_bound_of(rty).name}' — call it with " +
-                      s"'$name(…)'")
+        return cx.err(span, method_read_message(cx, span, trait_bound_of(rty).name, name))
 
     erased_call(cx, span, receiver, rty, slot.unwrap().0, slot.unwrap().2, m, buf())
 end read_erased

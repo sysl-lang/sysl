@@ -1,0 +1,118 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8_unchecked
+
+// **What a dependency's `@tests` files hold, known only well enough to name them in a refusal.** A build
+// that depends on a package never reads its `@tests` files (`reference/attributes.md § @tests`), so
+// nothing they declare is in the compilation, and an import of one of those names is refused as any
+// undeclared name is. The refusal is right and its wording was not: the package does declare the name,
+// in a file that is not its dependents'. These records are what let the refusal say so.
+//
+// **A `@tests` file is read for this only once an import has been refused**, and then once: its header
+// gives the module it is in, and its parse gives the names it declares at the top level. A file that
+// does not parse says nothing, so the refusal keeps its plain wording.
+
+// One `@tests` file of a dependency: the module its header declares (canonical, as the compilation
+// names it), the file as the package's author knows it, and its text.
+struct WithheldTests
+    module_path: string
+    file: string
+    src: Source
+end WithheldTests
+
+private var held: Buf[WithheldTests] = buf()
+
+// What each held file declares at the top level, by the file's name as written; the answer for a file
+// that does not parse is the empty list, so it is asked once as well.
+private var declared: Map[string, Buf[string]] = map()
+
+// Sets the `@tests` files of this compilation's dependencies.
+use_withheld_tests(files: Buf[WithheldTests])
+    held = files
+    declared = map()
+end use_withheld_tests
+
+// Forgets them, as each command line starts.
+forget_withheld_tests()
+    held = buf()
+    declared = map()
+end forget_withheld_tests
+
+// The file of a dependency, said `@tests`, that declares `name` at the top level of module `home`.
+withheld_tests_declaring(home: string, name: string, t: Target) -> Option[string]
+    for h in held
+        if h.module_path != home then continue
+
+        for n in names_declared_by(h, t)
+            if n == name then return Some(h.file)
+
+    None
+end withheld_tests_declaring
+
+// A file of a dependency, said `@tests`, in module `path`: for a module that exists only as scaffolding.
+withheld_tests_module(path: string) -> Option[string]
+    for h in held
+        if h.module_path == path then return Some(h.file)
+
+    None
+end withheld_tests_module
+
+// The module a file's header declares, asked of its text alone, as `header_says_tests` is.
+header_module(src: Source) -> Option[string]
+    val lines = src.line_count()
+
+    for i in 0..<lines
+        val hi = if i + 1 < lines then src.starts[i + 1] else src.bytes.len
+        val line = src.bytes[src.starts[i]..<hi].trim()
+
+        if line.is_empty() || line.starts_with("//".bytes) then continue
+
+        if line.starts_with("module ".bytes)
+            return Some(from_utf8_unchecked(line[7..<line.len]).trim())
+
+        if line[0] != u8('@') then return None
+
+    None
+end header_module
+
+// The names a held file declares at the top level, parsed on first asking. The package's own `#if`
+// symbols are not held, so a declaration gated on one of them is not found.
+private names_declared_by(h: WithheldTests, t: Target) -> Buf[string]
+    declared.get(h.src.name) match
+        Some(names) -> return names
+        None -> ()
+
+    var names: Buf[string] = buf()
+    val parsed = parse(h.src, t, buf(), buf())
+
+    if parsed.ok()
+        for s in parsed.program.body
+            top_level_names(s, &names)
+
+    declared.put(h.src.name, names)
+    names
+end names_declared_by
+
+// The names one top-level statement declares.
+private top_level_names(s: Stmt, out: *Buf[string])
+    *s.kind match
+        FuncDecl(d) -> out.push(d.name)
+        StructDecl(d) -> out.push(d.name)
+        EnumDecl(d) -> out.push(d.name)
+        TraitDecl(d) -> out.push(d.name)
+        TypeDecl(d) -> out.push(d.name)
+        ExternDecl(d) -> out.push(d.name)
+        ConstDecl(name, _, _, _, _) -> out.push(name)
+        ValDecl(name, _, _, _, _, _, _, _) -> out.push(name)
+        VarDecl(name, _, _, _, _, _, _, _) -> out.push(name)
+        ExternVarDecl(name, _, _, _, _) -> out.push(name)
+        MultiDecl(names, _, _, _) ->
+            for n in names
+                out.push(n)
+        StaticDecl(inner) -> top_level_names(inner, out)
+        CopiedDecl(_, inner) -> top_level_names(inner, out)
+        _ -> ()
+end top_level_names

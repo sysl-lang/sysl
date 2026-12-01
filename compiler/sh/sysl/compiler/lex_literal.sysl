@@ -19,6 +19,11 @@ enum Quoted
     // `c"..."` -- the same value, laid down with the terminator C expects.
     CStr
 
+    // `b"..."` -- bytes rather than text: every escape a string takes, plus `\xNN` for any byte at
+    // all, so what it holds need not be UTF-8. A character written in it, or named by `\u{...}`, is
+    // its UTF-8 bytes.
+    Bytes
+
     // `raw"..."` -- left exactly alone: no escapes and no holes.
     //
     // **`raw` means raw, which is one rule rather than two thirds of one.** Scala's `raw` is an
@@ -33,6 +38,7 @@ end Quoted
 private str_token(kind: Quoted, value: string) -> Tok =
     kind match
         CStr -> CStrLit(value)
+        Bytes -> BytesLit(value)
         _ -> StrLit(value)
 
 // -- numbers --------------------------------------------------------------------------------------
@@ -318,7 +324,7 @@ private scan_char(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize) -> Result[unit
         s.bump()
         return Err(error(point(m), "empty character literal"))
 
-    val cp = read_one_char(s, m)?
+    val cp = read_one_char(s, m, true)?
 
     if s.accept(u8('\''))
         out.push(Spanned(CharLit(cp), s.span_from(m)))
@@ -330,9 +336,10 @@ private scan_char(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize) -> Result[unit
 end scan_char
 
 // One character of a character or string literal beginning at `m`: an escape sequence, or the
-// character itself.
-private read_one_char(s: *Scanner, m: usize) -> Result[char, Diagnostic]
-    if s.peek() == Some(u8('\\')) then return read_escape_char(s, m)
+// character itself. `in_char` says which of the two it is, which only a refused `\xNN` words
+// differently.
+private read_one_char(s: *Scanner, m: usize, in_char: bool) -> Result[char, Diagnostic]
+    if s.peek() == Some(u8('\\')) then return read_escape_char(s, m, in_char)
 
     s.next_char() match
         Some(c) -> Ok(c)
@@ -340,7 +347,12 @@ private read_one_char(s: *Scanner, m: usize) -> Result[char, Diagnostic]
 end read_one_char
 
 // The escapes a character or string literal accepts: `\n` `\t` `\r` `\b` `\f` `\0` `\\` `\'` `\"`,
-// and `\u{...}` for anything else.
+// `\xNN` for an ASCII character by its two hex digits, and `\u{...}` for anything else.
+//
+// **`\xNN` stops at `\x7F` here because a byte above it is not a character.** In UTF-8 a byte from
+// 0x80 up is one piece of a longer sequence, so `"\xFF"` would make a `string` that is not text --
+// which a `string` never is. Such bytes are written in a byte string, `b"\xFF"`, whose scan reads
+// `\xNN` itself (`read_one_into`), and the refusal here says so.
 //
 // **The named ones are the set C fixed and every language since has carried**, so a programmer
 // arriving from one of them finds what they reach for -- and it is deliberately no larger. The
@@ -351,7 +363,7 @@ end read_one_char
 // **A bad escape is reported at the literal's first character `m`**, not at the backslash, which is
 // where the reference points: the complaint is about the literal, and a caret under its opening quote
 // is what a reader sees there.
-private read_escape_char(s: *Scanner, m: usize) -> Result[char, Diagnostic]
+private read_escape_char(s: *Scanner, m: usize, in_char: bool) -> Result[char, Diagnostic]
     s.bump()
 
     if s.at_end() then return Err(error(point(m), "incomplete escape sequence"))
@@ -384,6 +396,21 @@ private read_escape_char(s: *Scanner, m: usize) -> Result[char, Diagnostic]
     elif c == u8('u') then
         s.bump()
         read_braced_codepoint(s, m)
+    elif c == u8('x') then
+        s.bump()
+
+        val digits_at = s.offset
+        val v = read_hex_byte(s, m)?
+        val hex = from_utf8_unchecked(s.text_from(digits_at))
+
+        if v <= 0x7F then return Ok(char(u32(v)))
+
+        if in_char
+            return Err(error(point(m), s"'\\x${hex}' is past \\x7F — in a character literal \\xNN " +
+                             s"names an ASCII character; write '\\u{${hex}}' for that character"))
+
+        Err(error(point(m), s"'\\x${hex}' is not UTF-8 — a string holds well-formed UTF-8; " +
+                  s"write b\"\\x${hex}\" for bytes"))
     else
         val written = s.next_char() match
             Some(ch) -> ch
@@ -420,6 +447,60 @@ private read_braced_codepoint(s: *Scanner, start: usize) -> Result[char, Diagnos
         None -> Err(error(point(start), f"U+${v}%04X is not a Unicode scalar value"))
 end read_braced_codepoint
 
+// The two hex digits of a `\xNN`, the cursor just past the `x`.
+//
+// **Exactly two, never fewer**, which is what keeps `"\x41B"` the two characters `AB` -- a digit
+// count decided by what follows would make the next character's meaning depend on whether it
+// happens to be a hex digit. Rust and Python read it the same way; C's open-ended `\x` is the
+// mistake they both declined.
+private read_hex_byte(s: *Scanner, start: usize) -> Result[u8, Diagnostic]
+    val digits_at = s.offset
+    var v: u8 = 0
+    var n = 0
+
+    while n < 2
+        val d = s.peek() match
+            Some(b) -> b.digit_value(16)
+            None -> None
+
+        if d.is_none() then break
+
+        v = v * 16 + u8(d.unwrap())
+        s.bump()
+        n += 1
+    end while
+
+    if n == 0 then return Err(error(point(start), "expected two hex digits after \\x"))
+
+    if n == 1
+        val one = from_utf8_unchecked(s.text_from(digits_at))
+
+        return Err(error(point(start), s"'\\x${one}' has one hex digit — \\x takes exactly two, as " +
+                         s"in '\\x0${one}'"))
+
+    Ok(v)
+end read_hex_byte
+
+// One character of a quoted literal, or under `b"..."` one byte, added to the value being built.
+//
+// **Only a byte string reads `\xNN` here**, since only its value may hold a byte that is not part
+// of a character; every other form reads it as a character escape (`read_escape_char`).
+private read_one_into(s: *Scanner, m: usize, kind: Quoted, b: *Buf[u8]) -> Result[unit, Diagnostic]
+    if kind == Quoted.Bytes && s.peek() == Some(u8('\\')) && s.peek_at(1) == Some(u8('x'))
+        s.skip(2)
+        b.push(read_hex_byte(s, m)?)
+        return Ok(())
+
+    push_utf8(b, read_one_char(s, m, false)?)
+    Ok(())
+end read_one_into
+
+// A character's UTF-8 bytes onto `b`.
+private push_utf8(b: *Buf[u8], c: char)
+    var tmp: [4]u8
+
+    b.extend(tmp[0..<encode_utf8(c, tmp[0..<4])])
+
 // -- strings --------------------------------------------------------------------------------------
 
 // Whether the `"` under the cursor begins a **text block**, `"""`. Asked at the opening quote of
@@ -446,7 +527,8 @@ scan_string(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize, kind: Quoted) -> Res
 
     s.bump()
 
-    var b = str_builder()
+    // Bytes rather than a `StrBuilder`, because a byte string's value need not be UTF-8.
+    var b: Buf[u8] = buf()
 
     loop
         if s.at_end() || s.at_line_end() then return Err(error(point(m), "unterminated string literal"))
@@ -456,14 +538,14 @@ scan_string(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize, kind: Quoted) -> Res
             break
 
         if escapes then
-            b.push_char(read_one_char(s, m)?)
+            read_one_into(s, m, kind, &b)?
         else
             s.next_char() match
-                Some(c) -> b.push_char(c)
+                Some(c) -> push_utf8(&b, c)
                 None -> return Err(error(point(s.offset), "illegal character"))
     end loop
 
-    out.push(Spanned(str_token(kind, b.finish()), s.span_from(m)))
+    out.push(Spanned(str_token(kind, from_utf8_unchecked(b.view())), s.span_from(m)))
     Ok(())
 end scan_string
 
@@ -488,7 +570,7 @@ private scan_text_block(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize, kind: Qu
 
     val strip = block_indent(s, escapes, m)?
 
-    var b = str_builder()
+    var b: Buf[u8] = buf()
     var pending = str_builder()
 
     after_indent(s, strip)
@@ -502,7 +584,7 @@ private scan_text_block(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize, kind: Qu
 
         if s.peek() == Some(u8('\n'))
             pending.clear()
-            b.push_char('\n')
+            b.push(u8('\n'))
             s.bump()
             after_indent(s, strip)
             continue
@@ -517,18 +599,18 @@ private scan_text_block(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize, kind: Qu
             after_indent(s, strip)
             continue
 
-        b.push(pending.finish())
+        b.extend(pending.as_bytes)
         pending.clear()
 
         if escapes then
-            b.push_char(read_one_char(s, m)?)
+            read_one_into(s, m, kind, &b)?
         else
             s.next_char() match
-                Some(c) -> b.push_char(c)
+                Some(c) -> push_utf8(&b, c)
                 None -> return Err(error(point(s.offset), "illegal character"))
     end loop
 
-    out.push(Spanned(str_token(kind, b.finish()), s.span_from(m)))
+    out.push(Spanned(str_token(kind, from_utf8_unchecked(b.view())), s.span_from(m)))
     Ok(())
 end scan_text_block
 
@@ -752,7 +834,7 @@ scan_interpolated(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize,
 
         part.push(pending.finish())
         pending.clear()
-        part.push_char(read_one_char(s, m)?)
+        part.push_char(read_one_char(s, m, false)?)
     end loop
 
     out.push(Spanned(StrInterp(parts, exprs, specs, starts, spec_exprs, spec_starts), s.span_from(m)))

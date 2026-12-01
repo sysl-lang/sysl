@@ -294,7 +294,7 @@ oat_link_itself()
     assert_eq(read_text(s"$root/outside/secret").unwrap(), "outside")
     oat_done(root)
 
-@test("oat_ every .. component is refused as an escape, whether it would leave the directory or not")
+@test("oat_ a .. that would climb above the directory is refused as an escape")
 oat_dot_dot()
     val root = oat_tree()
     val d = open_dir(s"$root/inside").unwrap()
@@ -302,10 +302,9 @@ oat_dot_dot()
     assert(oat_escape_refused(d.open("../outside/secret")))
     assert(oat_escape_refused(d.open("..")))
     assert(oat_escape_refused(d.open("sub/../../outside/secret")))
-
-    // Inside all the way, and still refused: `sub` could be moved out between the two lookups.
-    assert(oat_escape_refused(d.open("sub/../sub/f.txt")))
-    assert(oat_escape_refused(d.open("sub/..")))
+    assert(oat_escape_refused(d.open("sub/../..")))
+    assert(oat_escape_refused(d.open("sub/../../x")))
+    assert(oat_escape_refused(d.open("./..")))
     assert(oat_escape_refused(d.create("../outside/fresh")))
     assert(!exists(s"$root/outside/fresh"))
     assert(d.link_metadata("../outside/secret").unwrap_err().escaped())
@@ -434,4 +433,332 @@ oat_distinguishable()
     // Not a refusal: the other platform-numbered errors keep their own words.
     assert(!NotFound.refused_link() && !NotFound.escaped())
     assert(!Other(18).escaped() && !Other(40).refused_link() && !Other(62).refused_link())
+    oat_done(root)
+
+@test("oat_ a .. that stays inside is collapsed away, and . components are dropped")
+oat_collapse()
+    val root = oat_tree()
+    val d = open_dir(s"$root/inside").unwrap()
+
+    write_text(s"$root/inside/top", "top").unwrap()
+
+    assert_eq(oat_text(d.open("sub/../sub/f.txt")), "inside")
+    assert_eq(oat_text(d.open("sub/../top")), "top")
+    assert_eq(oat_text(d.open("./top")), "top")
+    assert_eq(oat_text(d.open("sub/./f.txt")), "inside")
+    assert_eq(oat_text(d.open("sub//.//f.txt")), "inside")
+
+    // The one difference from asking the kernel: a directory cancelled by its `..` is never looked up.
+    assert_eq(oat_text(d.open("missing/../top")), "top")
+    assert(d.link_metadata("sub/../sub").unwrap().is_dir())
+    assert(d.exists("sub/x/../f.txt"))
+    assert(!d.exists("sub/x/../g.txt"))
+
+    d.write_text("sub/../made", "m").unwrap()
+
+    assert_eq(read_text(s"$root/inside/made").unwrap(), "m")
+
+    // A path ending in `.` or `..` must still name a directory, as it did before the collapse.
+    assert(d.open("top/.").unwrap_err() == NotADirectory)
+    assert(d.open("top/x/..").unwrap_err() == NotADirectory)
+    assert(d.open("top/").unwrap_err() == NotADirectory)
+    oat_done(root)
+
+// Whether `r` is a file open on a directory: what `fstat` says of its descriptor.
+private oat_dir_handle(r: Result[File, IoError]) -> bool
+    var f = r.unwrap()
+    var st = fsys.unread()
+
+    fsys.fstat(f.fd().unwrap(), &st) == 0 && meta_of(st).is_dir()
+end oat_dir_handle
+
+@test("oat_ a path collapsing to nothing names the directory itself: described and read, never removed or moved")
+oat_itself()
+    val root = oat_tree()
+    val d = open_dir(s"$root/inside").unwrap()
+
+    for p in [".", "./", "sub/..", "sub/./..", "./sub/../."]
+        // Opened to read, as `.` always was: a read-only handle on the directory.
+        assert(oat_dir_handle(d.open(p)))
+        assert(oat_dir_handle(d.open_with(p, open_options())))
+        assert(oat_dir_handle(d.open_with(p, open_options().read().nofollow())))
+
+        // Asked to write or create, the kernel's answer for a directory.
+        assert(d.create(p).unwrap_err() == IsADirectory)
+        assert(d.append(p).unwrap_err() == IsADirectory)
+        assert(d.open_update(p).unwrap_err() == IsADirectory)
+        assert(d.create_update(p).unwrap_err() == IsADirectory)
+        assert(d.write_text(p, "x").unwrap_err() == IsADirectory)
+        assert(d.open_with(p, open_options().write()).unwrap_err() == IsADirectory)
+        assert(d.open_with(p, open_options().write().create_new()).unwrap_err() == AlreadyExists)
+        assert(d.read_text(p).unwrap_err() == IsADirectory)
+
+        assert(d.remove_file(p).unwrap_err().names_itself())
+        assert(d.remove_dir(p).unwrap_err().names_itself())
+        assert(d.rename(p, "moved").unwrap_err().names_itself())
+        assert(d.rename("sub", p).unwrap_err().names_itself())
+        assert(d.rename_no_replace(p, "moved").unwrap_err().names_itself())
+        assert(d.rename_no_replace("sub", p).unwrap_err().names_itself())
+        assert(d.link_metadata(p).unwrap().is_dir())
+        assert(d.exists(p))
+        assert(d.make_dir(p).unwrap_err() == AlreadyExists)
+
+    val e = d.remove_dir(".").unwrap_err()
+
+    assert(!e.escaped() && !e.refused_link() && e.code() < 0)
+    assert(!d.remove_dir("..").unwrap_err().names_itself())
+    assert_eq(e.message(), "the path names the directory itself")
+    assert(!NotFound.names_itself() && !Other(41).names_itself())
+    assert(exists(s"$root/inside/sub/f.txt") && !exists(s"$root/inside/moved"))
+
+    // The empty path is not collapsed: it is the kernel's `NotFound`, as before.
+    assert(d.open("").unwrap_err() == NotFound)
+    oat_done(root)
+
+@test("oat_ rename moves a file and a directory beneath the directory")
+oat_rename()
+    val root = oat_tree()
+    val d = open_dir(s"$root/inside").unwrap()
+
+    d.write_text("a", "A").unwrap()
+    d.rename("a", "sub/b").unwrap()
+
+    assert(!exists(s"$root/inside/a"))
+    assert_eq(read_text(s"$root/inside/sub/b").unwrap(), "A")
+
+    d.make_dir("tree").unwrap()
+    d.write_text("tree/x", "x").unwrap()
+    d.rename("tree", "sub/moved").unwrap()
+
+    assert(!exists(s"$root/inside/tree"))
+    assert_eq(read_text(s"$root/inside/sub/moved/x").unwrap(), "x")
+
+    // A `..` collapsed in either path.
+    d.rename("sub/../sub/b", "sub/x/../../c").unwrap()
+
+    assert_eq(read_text(s"$root/inside/c").unwrap(), "A")
+
+    d.rename_no_replace("./c", "sub/moved/../d").unwrap()
+
+    assert_eq(read_text(s"$root/inside/sub/d").unwrap(), "A")
+    assert(d.rename("missing", "e").unwrap_err() == NotFound)
+    oat_done(root)
+
+@test("oat_ rename replaces what is at the destination; rename_no_replace refuses and leaves both")
+oat_rename_replace()
+    val root = oat_tree()
+    val d = open_dir(s"$root/inside").unwrap()
+
+    d.write_text("a", "A").unwrap()
+    d.write_text("b", "B").unwrap()
+
+    assert(d.rename_no_replace("a", "b").unwrap_err() == AlreadyExists)
+    assert(d.rename_no_replace("a", "sub").unwrap_err() == AlreadyExists)
+    assert_eq(read_text(s"$root/inside/a").unwrap(), "A")
+    assert_eq(read_text(s"$root/inside/b").unwrap(), "B")
+
+    d.rename("a", "b").unwrap()
+
+    assert(!exists(s"$root/inside/a"))
+    assert_eq(read_text(s"$root/inside/b").unwrap(), "A")
+
+    d.rename_no_replace("b", "c").unwrap()
+
+    assert_eq(read_text(s"$root/inside/c").unwrap(), "A")
+
+    // The file itself, by the same path or a hard link: `AlreadyExists`, as `sysl.fs.rename_no_replace`.
+    assert(d.rename_no_replace("c", "c").unwrap_err() == AlreadyExists)
+    hard_link(s"$root/inside/c", s"$root/inside/c2").unwrap()
+    assert(d.rename_no_replace("c", "c2").unwrap_err() == AlreadyExists)
+    assert(exists(s"$root/inside/c") && exists(s"$root/inside/c2"))
+
+    // A dangling link at the destination is something there, and is not followed.
+    symlink(s"$root/outside/fresh", s"$root/inside/dangling").unwrap()
+    assert(d.rename_no_replace("c", "dangling").unwrap_err() == AlreadyExists)
+    assert(!exists(s"$root/outside/fresh"))
+    assert_eq(read_text(s"$root/inside/c").unwrap(), "A")
+    oat_done(root)
+
+// Both renames' answer for `from` to `to`, which must be the same.
+private oat_rename_err(d: &Dir, from: string, to: string) -> IoError
+    val e = d.rename(from, to).unwrap_err()
+
+    assert(d.rename_no_replace(from, to).unwrap_err() == e)
+    e
+
+@test("oat_ rename refuses .., an absolute path and a link above the last component in either path")
+oat_rename_confined()
+    val root = oat_tree()
+
+    symlink(s"$root/outside", s"$root/inside/away").unwrap()
+    symlink("sub", s"$root/inside/alias").unwrap()
+
+    val d = open_dir(s"$root/inside").unwrap()
+
+    d.write_text("a", "A").unwrap()
+
+    for from in ["../outside/secret", "sub/../../outside/secret", s"$root/outside/secret", s"$root/inside/a"]
+        assert(oat_rename_err(d, from, "got").escaped())
+
+    for to in ["../outside/a", "sub/../../outside/a", "..", s"$root/outside/a", s"$root/inside/b"]
+        assert(oat_rename_err(d, "a", to).escaped())
+
+    // Through a link, pointing out or back in, and through one a collapsed `..` leads into.
+    for from in ["away/secret", "alias/f.txt", "sub/../alias/f.txt", "sub/../away/secret"]
+        assert(oat_rename_err(d, from, "got").refused_link())
+
+    for to in ["away/a", "alias/a", "sub/../alias/a", "sub/../away/a"]
+        assert(oat_rename_err(d, "a", to).refused_link())
+
+    assert_eq(read_text(s"$root/inside/a").unwrap(), "A")
+    assert_eq(read_text(s"$root/outside/secret").unwrap(), "outside")
+    assert_eq(read_text(s"$root/inside/sub/f.txt").unwrap(), "inside")
+    assert(!exists(s"$root/outside/a") && !exists(s"$root/inside/got") && !exists(s"$root/inside/sub/a"))
+    oat_done(root)
+
+@test("oat_ a link as either last component of a rename is the link itself, moved or replaced")
+oat_rename_link_itself()
+    val root = oat_tree()
+
+    symlink(s"$root/outside/secret", s"$root/inside/out").unwrap()
+
+    val d = open_dir(s"$root/inside").unwrap()
+
+    d.rename("out", "sub/out2").unwrap()
+
+    assert(d.link_metadata("sub/out2").unwrap().is_link())
+    assert(!d.exists("out"))
+
+    d.write_text("a", "A").unwrap()
+    d.rename("a", "sub/out2").unwrap()
+
+    assert(d.link_metadata("sub/out2").unwrap().is_file())
+    assert_eq(d.read_text("sub/out2").unwrap(), "A")
+    assert_eq(read_text(s"$root/outside/secret").unwrap(), "outside")
+    oat_done(root)
+
+@test("oat_ make_dir makes one directory, and refuses what is there, a missing parent, a link and an escape")
+oat_make_dir()
+    val root = oat_tree()
+
+    symlink(s"$root/outside", s"$root/inside/away").unwrap()
+    symlink(s"$root/outside/secret", s"$root/inside/out").unwrap()
+
+    val d = open_dir(s"$root/inside").unwrap()
+
+    d.make_dir("new").unwrap()
+
+    assert(metadata(s"$root/inside/new").unwrap().is_dir())
+    assert(d.make_dir("new").unwrap_err() == AlreadyExists)
+    assert(d.make_dir("sub/f.txt").unwrap_err() == AlreadyExists)
+    assert(d.make_dir("missing/new").unwrap_err() == NotFound)
+    assert(d.make_dir("away/new").unwrap_err().refused_link())
+    assert(d.make_dir("out").unwrap_err() == AlreadyExists)
+    assert(d.make_dir("../outside/new").unwrap_err().escaped())
+    assert(d.make_dir(s"$root/outside/new").unwrap_err().escaped())
+    assert(!exists(s"$root/outside/new"))
+    assert(d.link_metadata("out").unwrap().is_link())
+
+    // A `..` collapsed, and the bits `sysl.fs.make_dir` gives a new directory.
+    d.make_dir("sub/../made").unwrap()
+    make_dir(s"$root/inside/twin").unwrap()
+
+    assert(metadata(s"$root/inside/made").unwrap().is_dir())
+    assert_eq(metadata(s"$root/inside/made").unwrap().permissions(),
+        metadata(s"$root/inside/twin").unwrap().permissions())
+    oat_done(root)
+
+@test("oat_ remove_dir removes an empty directory, and refuses a full one, a file, a link and an escape")
+oat_remove_dir()
+    val root = oat_tree()
+
+    make_dir(s"$root/outside/empty").unwrap()
+    symlink(s"$root/outside", s"$root/inside/away").unwrap()
+    symlink(s"$root/outside/empty", s"$root/inside/to_empty").unwrap()
+
+    val d = open_dir(s"$root/inside").unwrap()
+
+    d.make_dir("empty").unwrap()
+    d.remove_dir("empty").unwrap()
+
+    assert(!exists(s"$root/inside/empty"))
+    assert(d.remove_dir("sub").unwrap_err() == DirectoryNotEmpty)
+    assert(d.remove_dir("sub/f.txt").unwrap_err() == NotADirectory)
+    assert(d.remove_dir("missing").unwrap_err() == NotFound)
+    assert(d.remove_dir("away/empty").unwrap_err().refused_link())
+    assert(d.remove_dir("to_empty").unwrap_err() == NotADirectory)
+    assert(d.remove_dir("../outside/empty").unwrap_err().escaped())
+    assert(d.remove_dir(s"$root/outside/empty").unwrap_err().escaped())
+    assert(exists(s"$root/outside/empty"))
+    assert(d.link_metadata("to_empty").unwrap().is_link())
+
+    d.make_dir("sub/gone").unwrap()
+    d.remove_dir("sub/gone/../gone").unwrap()
+
+    assert(!exists(s"$root/inside/sub/gone"))
+    oat_done(root)
+
+@test("oat_ open_with beneath a directory honours create_new, truncate, append and mode")
+oat_open_with()
+    val root = oat_tree()
+    val d = open_dir(s"$root/inside").unwrap()
+    var f = d.open_with("new", open_options().write().create_new()).unwrap()
+
+    f.write("one".bytes)
+    f.close().unwrap()
+
+    assert(d.open_with("new", open_options().write().create_new()).unwrap_err() == AlreadyExists)
+    assert_eq(read_text(s"$root/inside/new").unwrap(), "one")
+
+    var t = d.open_with("new", open_options().write().truncate()).unwrap()
+
+    t.write("2".bytes)
+    t.close().unwrap()
+
+    assert_eq(read_text(s"$root/inside/new").unwrap(), "2")
+
+    var a = d.open_with("new", open_options().append()).unwrap()
+
+    a.write("3".bytes)
+    a.close().unwrap()
+
+    assert_eq(read_text(s"$root/inside/new").unwrap(), "23")
+    assert(d.open_with("new", open_options().truncate()).unwrap_err() == Other(22))
+    assert(d.open_with("missing", open_options()).unwrap_err() == NotFound)
+    assert_eq(oat_text(d.open_with("sub/../new", open_options().read())), "23")
+
+    // `nofollow` beside the confinement's own refusal of links, a pair macOS refuses with `EINVAL`.
+    assert_eq(oat_text(d.open_with("new", open_options().nofollow())), "23")
+    assert_eq(oat_text(d.open_with("sub/f.txt", open_options().read().nofollow().sync())), "inside")
+
+    var p = d.open_with("private", open_options().write().create_new().mode(0o600)).unwrap()
+
+    p.close().unwrap()
+
+    assert_eq(metadata(s"$root/inside/private").unwrap().permissions(), 0o600)
+    oat_done(root)
+
+@test("oat_ no open_with option loosens the confinement: links and escapes are refused whatever is asked")
+oat_open_with_confined()
+    val root = oat_tree()
+
+    symlink(s"$root/outside/secret", s"$root/inside/out").unwrap()
+    symlink(s"$root/outside/fresh", s"$root/inside/dangling").unwrap()
+    symlink(s"$root/outside", s"$root/inside/away").unwrap()
+
+    val d = open_dir(s"$root/inside").unwrap()
+
+    assert(oat_link_refused(d.open_with("out", open_options())))
+    assert(oat_link_refused(d.open_with("out", open_options().nofollow())))
+    assert(oat_link_refused(d.open_with("out", open_options().write().truncate())))
+    assert(oat_link_refused(d.open_with("dangling", open_options().write().create())))
+    assert(oat_link_refused(d.open_with("away/fresh", open_options().write().create_new())))
+    assert(oat_escape_refused(d.open_with("../outside/fresh", open_options().write().create_new())))
+    assert(oat_escape_refused(d.open_with(s"$root/outside/fresh", open_options().write().create())))
+
+    // `create_new` never follows a link, and a link at the last component is something there.
+    assert(d.open_with("out", open_options().write().create_new()).unwrap_err() == AlreadyExists)
+    assert(d.open_with("dangling", open_options().write().create_new()).unwrap_err() == AlreadyExists)
+    assert(!exists(s"$root/outside/fresh"))
+    assert_eq(read_text(s"$root/outside/secret").unwrap(), "outside")
     oat_done(root)

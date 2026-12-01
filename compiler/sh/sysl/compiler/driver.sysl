@@ -342,6 +342,26 @@ packaged_compilation_of(path: string, t: Target, keep_tests: bool = true,
         Err(e) -> return Err(said(Refusal(e.message)))
         Ok(f) -> f
 
+    // **A binary is the package's modules and its own file** (`binaries.sysl`): the root's files are
+    // the root program's, so they are left out, and the binary's file is read as the root in their
+    // place -- which is how it reaches the package's modules exactly as a root `main.sysl` does.
+    val binary = chosen_binary_for(root)
+
+    if binary.is_some()
+        var kept: Buf[Found] = buf()
+
+        for item in mine
+            if !item.dir.is_empty() then kept.push(item)
+
+        mine = kept
+
+        collect(binary.unwrap().file, Some(t.os)) match
+            Err(e) -> return Err(said(Refusal(e.message)))
+            Ok(f) ->
+                for item in f
+                    mine.push(item)
+    end if
+
     extra match
         None -> ()
         Some(file) ->
@@ -389,6 +409,7 @@ packaged_compilation_of(path: string, t: Target, keep_tests: bool = true,
 
     use_location_roots(location_roots_of(root, fetched.roots))
     use_checked_packages(checked_roots_of(root, manifest, fetched.roots))
+    use_withheld_tests(fetched.withheld_tests)
 
     var theirs: Buf[Program] = buf()
 
@@ -446,6 +467,21 @@ packaged_compilation_of(path: string, t: Target, keep_tests: bool = true,
     // it -- and before the first name is resolved, so a test's import of a dev dependency (which only
     // `sysl test` fetches) or of anything else is never read.
     if !keep_tests then mine_units = without_tests(mine_units)
+
+    // **A binary's suite is its own file's tests**: the package's run in the package's suite, so here
+    // they go as a dependency's do, and each test is run once however many binaries there are.
+    if keep_tests && binary.is_some()
+        var others: Buf[Program] = buf()
+        var its: Buf[Program] = buf()
+
+        for unit in mine_units
+            if unit.src.name == binary.unwrap().file then its.push(unit) else others.push(unit)
+
+        mine_units = without_tests(others)
+
+        for unit in its
+            mine_units.push(unit)
+    end if
 
     // **Before the analysis, because it is about what a CONSUMER would compile.** A dev dependency
     // is in scope for the whole of a test build, so an ordinary module importing one type-checks
@@ -2748,6 +2784,11 @@ discard_test_binary(exe: string)
 // fallback where the manifest named nothing, since a directory with no manifest still has a name.
 default_executable(path: string) -> string
     if is_directory(path)
+        // A binary of the package is written beside the root program, under its own name.
+        chosen_binary_for(path) match
+            Some(b) -> return s"$path/${b.name}"
+            None -> ()
+
         val named = manifest_at(path) match
             Ok(m) -> m.name
             Err(_) -> ""

@@ -1756,6 +1756,11 @@ A build that depends on a package does not read that package's `@tests` files at
 analyzed, not even parsed, the header being enough to know one. One written for a newer compiler, or
 against a dev dependency the consumer never fetches, stops nothing but that package's own `sysl test`.
 
+An `import` of a name, or of a whole module, that only such a file declares is refused for what it
+is: the message names the `@tests` file and says a dependent never sees a package's `@tests` files,
+rather than that the package declares no such name. What is meant to be imported goes in ordinary
+code that ships.
+
 ### The runner
 
 ```bash

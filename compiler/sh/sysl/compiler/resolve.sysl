@@ -1348,11 +1348,15 @@ struct PackageSources
     // as `lib_features` is (`options.sysl`).
     root_options: Buf[string]
     lib_options: Buf[(string, Buf[string])]
+
+    // Each `@tests` file of a dependency, left unread, so that an import of a name only one declares
+    // is told so (`dependency_tests.sysl`).
+    withheld_tests: Buf[WithheldTests]
 end PackageSources
 
 // A project that depends on nothing, which is what an empty `dependencies` block means.
 no_package_sources() -> PackageSources =
-    PackageSources(buf(), buf(), buf(), buf(), buf(), buf(), "", buf(), buf())
+    PackageSources(buf(), buf(), buf(), buf(), buf(), buf(), "", buf(), buf(), buf())
 
 // The option declarations one `--lib` root's files are read with.
 lib_option_lines(s: &PackageSources, dir: string) -> Buf[string]
@@ -1602,7 +1606,18 @@ package_sources(root: string, m: &Manifest, t: Target) -> Result[PackageSources,
         for j in 0..<found.len()
             val src = found[j].src
 
-            if header_says_tests(src) then continue
+            if header_says_tests(src)
+                val written = header_module(src)
+
+                if written.is_some()
+                    var shown = basename(src.name)
+
+                    if !found[j].dir.is_empty() then shown = s"${joined(found[j].dir, "/")}/$shown"
+
+                    out.withheld_tests.push(WithheldTests(package_qualify(p.canonical, written.unwrap()),
+                                                          shown, src))
+
+                continue
 
             val parsed = parse_kept(src, t, gated, valued)
 

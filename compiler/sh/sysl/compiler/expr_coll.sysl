@@ -28,11 +28,12 @@ private length_fault(cx: &Analyzer, span: Span, message: string, symbolic: bool)
     cx.fault(span, message)
 end length_fault
 
-// A string literal where a `[N]u8` is wanted: the literal's UTF-8 bytes, one element each, as the
-// array literal they spell. It is an array literal from here on, so it folds to constant data
-// wherever one of byte literals does. `None` when the position does not want a byte array, and the
-// literal stays a `string`.
-bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type]) -> Option[TExpr]
+// A string literal, or a byte string, where a `[N]u8` is wanted: the literal's bytes, one element
+// each, as the array literal they spell. It is an array literal from here on, so it folds to
+// constant data wherever one of byte literals does. `None` when the position does not want a byte
+// array, and the literal stays what it was. `what` names the literal in a refusal.
+bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type],
+              what: string) -> Option[TExpr]
     if expected.is_none() then return None
 
     val want = expected.unwrap()
@@ -44,9 +45,11 @@ bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type]) -
             val bytes = text.bytes
 
             if !extents_agree(int(bytes.len), buf(), n, term)
-                length_fault(cx, span, s"this string literal is ${bytes.len} bytes and " +
-                             s"${type_show(want)} holds ${extent_text(n, term)} — a string literal " +
-                             "fills a byte array only when its UTF-8 length is exactly the array's",
+                val length = if what == "string literal" then "UTF-8 length" else "length"
+
+                length_fault(cx, span, s"this ${what} is ${bytes.len} bytes and " +
+                             s"${type_show(want)} holds ${extent_text(n, term)} — a ${what} " +
+                             s"fills a byte array only when its ${length} is exactly the array's",
                              !term.is_empty())
                 return Some(bad_expr(span))
             end if
@@ -59,6 +62,24 @@ bytes_literal(cx: &Analyzer, span: Span, text: string, expected: Option[Type]) -
             Some(TExpr(span, TArrayLit(ts, Array(int(bytes.len), *elem, buf()))))
         _ -> None
 end bytes_literal
+
+// `b"..."` -- its bytes as a read-only view, `[]const u8`, the type `"...".bytes` reads as. The
+// elements are constants and the view is read-only, so the array is laid down once as constant data
+// and viewed in place: nothing is allocated and nothing is dropped (`emit_expr.sysl`'s
+// `read_only_literal`), and a module `val` folds to data. Where a `[N]u8` is wanted it fills the
+// array, as a string literal does.
+byte_string(cx: &Analyzer, span: Span, bytes: string, expected: Option[Type]) -> TExpr
+    bytes_literal(cx, span, bytes, expected, "byte string") match
+        Some(filled) -> return filled
+        None -> ()
+
+    var ts: Buf[TExpr] = buf()
+
+    for b in bytes.bytes
+        ts.push(TExpr(span, TIntLit(from_int(long(b)), byte_type())))
+
+    TExpr(span, TBufLit(ts, Slice(byte_type(), true)))
+end byte_string
 
 array_literal(cx: &Analyzer, span: Span, elems: Buf[Expr], expected: Option[Type]) -> TExpr
     // **An element of `volatile T` is storage, and what goes into it is a `T` value**, so the
@@ -768,7 +789,7 @@ private slice_expr(cx: &Analyzer, span: Span, receiver: Expr, lo: Option[Expr], 
     // **An array literal is the one receiver with no type of its own**, so a view of one is the one
     // place the view's expectation has to reach through to the elements.
     val hint = elem_hint(receiver, expected)
-    val tr = type_expr(cx, viewed_through_storage(cx, receiver).unwrap_or(receiver), hint)
+    val tr = sliced_receiver(cx, viewed_through_storage(cx, receiver).unwrap_or(receiver), hint)
     val rt = texpr_type(tr)
 
     if rt == Unknown
@@ -802,6 +823,60 @@ private slice_expr(cx: &Analyzer, span: Span, receiver: Expr, lo: Option[Expr], 
     TExpr(span, TSlice(tr, lo.map(b -> slice_bound(cx, b)), hi.map(b -> slice_bound(cx, b)),
                        inclusive, view_ty))
 end slice_expr
+
+// **A type read by a subscript through a trait is sliced through the view it offers of itself**:
+// `b[lo..<hi]` is `b.view()[lo..<hi]`, for a `Buf` and for any type a program writes with an `Index`
+// or an `IndexPlace` and a `view` answering its elements as a slice. A range is never the index the
+// trait is asked for -- a range subscript is a slice wherever it is written -- so the view is the one
+// road to a run of the elements, and reading through it gives the slice exactly what a written
+// `.view()` gives: its type, its bounds trap, and the share of the storage that keeps it valid past a
+// push. The receiver is read on trial first, since the view's call reads it again.
+private sliced_receiver(cx: &Analyzer, receiver: Expr, hint: Option[Type]) -> TExpr
+    val tried = begin_trial(cx)
+    val first = type_expr(cx, receiver, hint)
+
+    if slicing_trait(cx, texpr_type(first)).is_none()
+        keep_trial(cx)
+        return first
+
+    discard_trial(cx, tried)
+
+    var none: Buf[Expr] = buf()
+    val call = expr(receiver.span, Call(expr(receiver.span, Field(receiver, "view", receiver.span)), none))
+    val again = begin_trial(cx)
+    val viewed = type_expr_bare(cx, call)
+
+    repr(texpr_type(viewed)) match
+        Slice(_, _) ->
+            keep_trial(cx)
+            return viewed
+        _ -> ()
+
+    // No view, or one answering something else: the receiver is read as written, and `slice_elem`
+    // says which.
+    discard_trial(cx, again)
+    type_expr(cx, receiver, hint)
+end sliced_receiver
+
+// The trait a subscript of this type is read through, where a view of the type could stand in for it
+// in a slice: `Index` or `IndexPlace`, on the type or through the one reference in front of it. A raw
+// pointer never: `p[a..<b]` views the region `p` points at, whatever the elements there are.
+private slicing_trait(cx: &Analyzer, rt: Type) -> Option[string]
+    val ty = repr(rt) match
+        Ptr(_, _, _) -> return None
+        Ref(inner, _, _) -> *inner
+        _ -> rt
+
+    val read = catalog_key(cx.an, "Index")
+
+    if read.is_some() && indexes_through(cx.an, read.unwrap(), ty) then return read
+
+    val place = catalog_key(cx.an, "IndexPlace")
+
+    if place.is_some() && indexes_through(cx.an, place.unwrap(), ty) then return place
+
+    None
+end slicing_trait
 
 // **A view of part of an element of a container someone wrote is taken through the container's
 // `index_view`**: `c[i][..]` is read as `c.index_view(i)[0][..]`, so the element is an element of a
@@ -997,17 +1072,21 @@ private slice_elem(cx: &Analyzer, span: Span, rt: Type, hi: Option[Expr]) -> Opt
                     return Some(*inner)
         _ -> ()
 
-    // A type read by a subscript through `Index` cannot be **sliced** through it: the index would
-    // have to be a range, and a range is not yet a type a program can name, so there is nothing for
-    // the trait's argument to be. Somebody who has written an `Index` and is reaching for the
-    // neighbouring form is owed that rather than "cannot slice", which reads as though their type
-    // were the wrong shape for an operation that exists.
-    val key = catalog_key(cx.an, "Index")
+    // A type read by a subscript through a trait is sliced through its view (`sliced_receiver`), so
+    // one reaching here offers none that answers a slice. Somebody who has written an `Index` and is
+    // reaching for the neighbouring form is owed what is missing rather than a bare "cannot slice",
+    // which reads as though their type were the wrong shape for an operation that exists.
+    val through = slicing_trait(cx, rt)
 
-    if key.is_some() && indexes_through(cx.an, key.unwrap(), rt)
-        cx.fault(span, s"${type_show(rt)} is read by a subscript through " +
-                 s"'${qualified_name(key.unwrap())}', but slicing through the trait is not built: the " +
-                 "index would have to be a range, and a range is not yet a type a program can name")
+    if through.is_some()
+        val missing = if has_member(cx.an, receiver_type(rt), "view") then
+            "its 'view()' does not answer a slice"
+        else
+            "it has no 'view'"
+
+        cx.fault(span, s"cannot slice ${type_show(rt)}: a type read by a subscript through " +
+                 s"'${qualified_name(through.unwrap())}' is sliced through its 'view()', which " +
+                 s"answers its elements as a slice, and $missing")
         return None
     end if
 

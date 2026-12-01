@@ -1,0 +1,329 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, is_file, read_bytes}
+import sysl.text.{from_utf8_unchecked, join, Search}
+
+// A package's executables (`reference/packages.md § A package may build several executables`).
+//
+// **`bin/<name>.sysl` at the root begins an executable called `<name>`**, a manifest's `binaries`
+// block names more or renames one, and a root `main.sysl` is the executable named for the package, as
+// it always was. Each binary is compiled as the package's modules plus its own file read at the root
+// (`packaged_compilation_of`), so it reaches them exactly as a root `main.sysl` does, and no walk of the
+// tree takes its file as a module: `bin/` is among the excluded directories (`excluded_dirs`), and a
+// file the block names elsewhere is passed over by name (`collect`). A package carrying binaries beside
+// its modules is therefore a library to whoever depends on it, its programs never compiled there.
+//
+// **Which binary a compilation is for is set around the command that builds it** (`choose_binary`)
+// rather than threaded through the forty signatures between the command line and the walk, exactly
+// as an editor's unsaved text is: it is a fact about this invocation, and every reader that asks --
+// the compilation, the run cache's key -- asks it of the project root it is reading.
+
+// The root directory whose files are the package's programs.
+val BinDir: string = "bin"
+
+// One executable of a package.
+struct Binary
+    // What the executable is called: the file's name without its suffix, the `binaries` key, or the
+    // package's name for the root program.
+    name: string
+
+    // The file that begins it, absolute. Empty for the root program, which is the root's own files.
+    file: string
+
+    // That file as a reader names it, from the package root -- what a report or a refusal shows.
+    shown: string
+
+    // The package root it belongs to, absolute.
+    root: string
+end Binary
+
+// Whether a binary is the root program rather than a file of its own.
+is_root_program(b: Binary) -> bool = b.file == ""
+
+// The binary the compilation of `root` is for, where one was chosen.
+private var chosen: Option[Binary] = None
+
+// Compile `b` from now on wherever its root is compiled, or the root program again with `None`.
+choose_binary(b: Option[Binary])
+    chosen = b match
+        Some(one) -> if is_root_program(one) then None else Some(one)
+        None -> None
+end choose_binary
+
+// The binary chosen for the project at `root`, where one was.
+chosen_binary_for(root: string) -> Option[Binary] = chosen match
+    Some(b) -> if b.root == absolute_path(root) then Some(b) else None
+    None -> None
+
+// The files directly in a root's `bin/` that are sysl, in name order, absolute.
+private bin_files(root: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val dir = join_path(absolute_path(root), BinDir)
+
+    if !is_directory(dir) then return out
+
+    val names = entries(dir) match
+        Ok(found) -> found
+        Err(_) -> return out
+
+    for name in sort_names(names)
+        val file = join_path(dir, name)
+
+        if is_sysl_file(name) && is_file(file) then out.push(file)
+
+    out
+end bin_files
+
+// A file's name without the suffix that makes it sysl.
+private stem_of(file: string) -> string
+    val name = basename(file)
+
+    if name.ends_with(".lsysl") then return name[0..<name.len - 6]
+    if name.ends_with(".sysl") then return name[0..<name.len - 5]
+
+    name
+end stem_of
+
+// Whether a file's header declares a module, asked of its text alone: the first line that is neither
+// blank nor a comment begins `module` or it does not.
+private declares_module(file: string) -> bool
+    val bytes = read_bytes(file) match
+        Ok(b) -> b
+        Err(_) -> return false
+
+    for line in lines_of(bytes.view())
+        if line.is_empty() || line.starts_with("//") then continue
+
+        return line == "module" || line.starts_with("module ") || line.starts_with("module\t")
+
+    false
+end declares_module
+
+// Whether a file declares a `@test` function, asked of its text alone, so that a binary with none
+// costs its package's suite no compilation.
+binary_has_tests(b: Binary) -> bool
+    if is_root_program(b) then return false
+
+    val bytes = read_bytes(b.file) match
+        Ok(got) -> got
+        Err(_) -> return false
+
+    for line in lines_of(bytes.view())
+        if line.starts_with("@test") && !line.starts_with("@tests") then return true
+
+    false
+end binary_has_tests
+
+// Whether any binary of the project at `dir` has a suite of its own.
+binaries_tested(dir: string) -> bool
+    if !is_directory(dir) then return false
+
+    binaries_of(dir) match
+        Err(_) -> false
+        Ok(found) ->
+            for b in found
+                if binary_has_tests(b) then return true
+
+            false
+end binaries_tested
+
+// A file's lines, each with the blanks around it trimmed away.
+private lines_of(bytes: []const u8) -> Buf[string]
+    var out: Buf[string] = buf()
+    var start: usize = 0
+
+    for i in 0..<bytes.len
+        if bytes[i] == u8('\n')
+            out.push(from_utf8_unchecked(bytes[start..<i].trim()))
+            start = i + 1
+        end if
+
+    out.push(from_utf8_unchecked(bytes[start..].trim()))
+    out
+end lines_of
+
+// **A file in `bin/` is a program, so one declaring a module is refused**: left to the walk it would
+// be a module nobody can reach, its directory being left out of every one.
+bin_module_refusal(root: string) -> Option[string]
+    for file in bin_files(root)
+        if declares_module(file)
+            return Some(s"'$BinDir/${basename(file)}' declares a module, but '$BinDir/' holds the " +
+                "package's programs, one executable to a file — move it to a module directory")
+
+    None
+end bin_module_refusal
+
+// The files the manifest's `binaries` block names, absolute -- what the walk of the tree passes over.
+named_binary_files(root: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if !is_directory(root) then return out
+
+    manifest_read_at(root) match
+        Ok(m) ->
+            for item in m.binaries
+                out.push(join_path(absolute_path(root), item.1))
+        Err(_) -> ()
+
+    out
+end named_binary_files
+
+// Whether the root holds a program of its own: a file directly in it that is sysl, is not a
+// `@tests` file, and is not a binary the manifest names.
+private root_has_program(root: string, named: Buf[string]) -> bool
+    val names = entries(root) match
+        Ok(found) -> found
+        Err(_) -> return false
+
+    for name in names
+        val file = join_path(root, name)
+
+        if !is_sysl_file(name) || !is_file(file) || holds_string(named, file) then continue
+
+        if !says_tests(file) then return true
+
+    false
+end root_has_program
+
+// Whether a file's header says `@tests`.
+private says_tests(file: string) -> bool
+    val bytes = read_bytes(file) match
+        Ok(b) -> b
+        Err(_) -> return false
+
+    for line in lines_of(bytes.view())
+        if line.is_empty() || line.starts_with("//") || line.starts_with("module ") then continue
+        if !line.starts_with("@") then return false
+        if line == "@tests" || line.starts_with("@tests ") || line.starts_with("@tests/") then return true
+
+    false
+end says_tests
+
+// Every executable a project directory builds, in the order a bare `sysl build` builds them: the
+// root program where the root holds one, then the `binaries` block's in its order, then each
+// `bin/` file the block did not name or rename.
+//
+// **Asked of a directory only**; a file named on its own is one program and has no binaries.
+binaries_of(dir: string) -> Result[Buf[Binary], string]
+    var out: Buf[Binary] = buf()
+    val root = absolute_path(dir)
+
+    val m = manifest_read_at(root) match
+        Ok(read) -> read
+        Err(why) -> return Err(why.message)
+
+    bin_module_refusal(root) match
+        Some(why) -> return Err(why)
+        None -> ()
+
+    val named = named_binary_files(root)
+
+    if root_has_program(root, named)
+        val name = if m.name != "" then m.name else directory_name(root)
+
+        out.push(Binary(name, "", ".", root))
+    end if
+
+    for item in m.binaries
+        val file = join_path(root, item.1)
+
+        if !is_file(file)
+            return Err(s"'binaries' names '${item.0}' at '${item.1}', which is not a file under '$root'")
+
+        if declares_module(file)
+            return Err(s"'${item.1}' is the binary '${item.0}', and it declares a module — a binary " +
+                "is a program, so its file declares none")
+
+        clash(out, item.0, item.1)?
+        out.push(Binary(item.0, file, item.1, root))
+
+    for file in bin_files(root)
+        val name = stem_of(file)
+        var renamed = holds_string(named, file)
+
+        for item in m.binaries
+            if item.0 == name then renamed = true
+
+        if renamed then continue
+
+        val shown = s"$BinDir/${basename(file)}"
+
+        clash(out, name, shown)?
+        out.push(Binary(name, file, shown, root))
+
+    m.default_run match
+        Some(name) ->
+            if !names_one(out, name)
+                return Err(s"'default_run' names '$name', which is not a binary of this project — " +
+                    known_binaries(out))
+        None -> ()
+
+    Ok(out)
+end binaries_of
+
+// Two binaries of one name would be written over each other.
+private clash(found: Buf[Binary], name: string, shown: string) -> Result[unit, string]
+    for b in found
+        if b.name == name
+            val first = if is_root_program(b) then "the root program, named for the package"
+                        else s"'${b.shown}'"
+
+            return Err(s"two binaries are called '$name' — $first, and '$shown'. Rename one")
+
+    Ok(())
+end clash
+
+private names_one(found: Buf[Binary], name: string) -> bool
+    for b in found
+        if b.name == name then return true
+
+    false
+end names_one
+
+// The names a refusal lists, in the order they are built.
+known_binaries(found: Buf[Binary]) -> string
+    if found.is_empty() then return "it builds none"
+
+    var names: Buf[string] = buf()
+
+    for b in found
+        names.push(s"'${b.name}'")
+
+    s"its binaries are ${join(names.view(), ", ")}"
+end known_binaries
+
+// Whether a project builds anything but its root program -- the one case the commands below change.
+has_binaries(found: Buf[Binary]) -> bool
+    for b in found
+        if !is_root_program(b) then return true
+
+    false
+end has_binaries
+
+// The binary `--bin <name>` picks, or the refusal listing the ones there are.
+binary_named(found: Buf[Binary], name: string) -> Result[Binary, string]
+    for b in found
+        if b.name == name then return Ok(b)
+
+    Err(s"there is no binary called '$name' — ${known_binaries(found)}")
+end binary_named
+
+// The binary a `sysl run` with no `--bin` runs: the one `default_run` names; else the first the
+// `binaries` block names; else the only one; else none, and the refusal says how to pick.
+run_default(dir: string, found: Buf[Binary]) -> Result[Binary, string]
+    val m = manifest_read_at(dir) match
+        Ok(read) -> read
+        Err(why) -> return Err(why.message)
+
+    m.default_run match
+        Some(name) -> return binary_named(found, name)
+        None -> ()
+
+    if !m.binaries.is_empty() then return binary_named(found, m.binaries[0].0)
+
+    if found.len() == 1 then return Ok(found[0])
+
+    Err(s"this project builds ${found.len()} binaries, so 'sysl run' needs to be told which — pick " +
+        s"one with '--bin <name>' or set 'default_run' in $ManifestName; ${known_binaries(found)}")
+end run_default

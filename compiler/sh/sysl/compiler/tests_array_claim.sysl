@@ -141,7 +141,8 @@ acl_on_a_fixed_array()
 
     val out = acl_err("var a = [1, 2, 3]\nprint(a.len())")
 
-    assert(acl_says(out, "error: 'len' is a property the compiler provides for '[3]int' — read it as 'value.len', without '()'"), out)
+    assert(acl_says(out, "error: 'len' is a property of '[3]int': write 'a.len' — arrays, slices and strings " +
+                         "carry their length; types written in sysl answer 'len()'"), out)
     assert(!acl_says(out, "has no method"), out)
 
 @test("on a slice, whose length is its third word")
@@ -149,23 +150,25 @@ acl_on_a_slice()
     if !acl_ready() then return
 
     acl_refused("var xs: []int = [1, 2, 3]\nprint(xs.len())",
-        "'len' is a property the compiler provides for '[]int' — read it as 'value.len', without '()'")
+        "'len' is a property of '[]int': write 'xs.len' — arrays, slices and strings carry their length; " +
+        "types written in sysl answer 'len()'")
 
 @test("on a string, of which everything the chapter says about a slice is true")
 acl_on_a_string()
     if !acl_ready() then return
 
     acl_refused("var s = \"hello\"\nprint(s.len())",
-        "'len' is a property the compiler provides for 'string' — read it as 'value.len', without '()'")
+        "'len' is a property of 'string': write 's.len' — arrays, slices and strings carry their length; " +
+        "types written in sysl answer 'len()'")
 
 @test("and on the other two a string provides")
 acl_on_the_other_two_a_string_provides()
     if !acl_ready() then return
 
     acl_refused("var s = \"hello\"\nprint(s.bytes())",
-        "'bytes' is a property the compiler provides for 'string' — read it as 'value.bytes', without '()'")
+        "'bytes' is a property of 'string': write 's.bytes'")
     acl_refused("var s = \"hello\"\nprint(s.chars())",
-        "'chars' is a property the compiler provides for 'string' — read it as 'value.chars', without '()'")
+        "'chars' is a property of 'string': write 's.chars'")
 
 @test("while the provided members that really are called keep working")
 acl_provided_members_that_are_called_keep_working()
@@ -191,7 +194,7 @@ acl_a_declared_property_is_answered_the_same_way()
     if !acl_ready() then return
 
     acl_refused("struct Box\n    v: int\n\n    doubled -> int = self.v * 2\nvar b = Box(21)\nprint(b.doubled())",
-        "error: 'doubled' is a property of 'Box' — read it as 'value.doubled', without '()'")
+        "error: 'doubled' is a property of 'Box': write 'b.doubled'")
 
 @test("reading it without the parentheses is what the paragraph asks for")
 acl_reading_it_without_the_parentheses()
@@ -879,3 +882,119 @@ acl_iterating_a_string_directly_is_refused()
 
     acl_refused("for c in \"ab\" do print(c)",
         "error: a string is iterated as 's.bytes' or 's.chars', since a string has bytes and characters both")
+
+// -- the `len` rule, and the exact fix in the reader's own receiver text -----------------------------
+
+private acl_buf_prelude() -> string = "import sysl.buf.{Buf, buf}\nimport sysl.container.{Deque, deque}\n"
+
+private acl_method_rule() -> string = " — only arrays, slices and strings have the property '.len'"
+
+private acl_property_rule() -> string =
+    " — arrays, slices and strings carry their length; types written in sysl answer 'len()'"
+
+@test("a library type's length is a method, and the message writes the call")
+acl_a_buf_len_read_as_a_property()
+    if !acl_ready() then return
+
+    acl_refused(acl_buf_prelude() + "var b: Buf[int] = buf()\nprint(b.len)",
+        "error: 'len' is a method of 'Buf[int]': write 'b.len()'" + acl_method_rule())
+
+@test("a Deque answers the same way")
+acl_a_deque_len_read_as_a_property()
+    if !acl_ready() then return
+
+    acl_refused(acl_buf_prelude() + "var d: Deque[int] = deque()\nprint(d.len)",
+        "error: 'len' is a method of 'Deque[int]': write 'd.len()'" + acl_method_rule())
+
+@test("a receiver reached through a reference is written as the reader wrote it")
+acl_len_through_a_buf_reference()
+    if !acl_ready() then return
+
+    acl_refused(acl_buf_prelude() + "var r: &Buf[int] = buf()\nprint(r.len)",
+        "error: 'len' is a method of 'Buf[int]': write 'r.len()'" + acl_method_rule())
+
+@test("a receiver that is a field chain or a call is written whole")
+acl_len_on_a_longer_receiver()
+    if !acl_ready() then return
+
+    acl_refused(acl_buf_prelude() + "struct W\n    b: Buf[int]\nvar w = W(buf())\nprint(w.b.len)",
+        "error: 'len' is a method of 'Buf[int]': write 'w.b.len()'" + acl_method_rule())
+    acl_refused(acl_buf_prelude() + "mk() -> Buf[int] = buf()\nprint(mk().len)",
+        "error: 'len' is a method of 'Buf[int]': write 'mk().len()'" + acl_method_rule())
+    acl_refused("struct W\n    s: string\nvar w = W(\"ab\")\nprint(w.s.len())",
+        "error: 'len' is a property of 'string': write 'w.s.len'" + acl_property_rule())
+
+@test("a slice, a string and an array called with parentheses are told to drop them")
+acl_len_called_on_each_provided_type()
+    if !acl_ready() then return
+
+    acl_refused("var f: []string = [\"a\"]\nprint(f.len())",
+        "error: 'len' is a property of '[]string': write 'f.len'" + acl_property_rule())
+    acl_refused("var s = \"hello\"\nprint(s.len())",
+        "error: 'len' is a property of 'string': write 's.len'" + acl_property_rule())
+    acl_refused("var a = [1, 2, 3]\nprint(a.len())",
+        "error: 'len' is a property of '[3]int': write 'a.len'" + acl_property_rule())
+
+@test("a method of a program's own type read without parentheses names the call")
+acl_a_user_method_read_without_parentheses()
+    if !acl_ready() then return
+
+    acl_refused("struct S\n    v: int\n    get(self) -> int = self.v\nvar s = S(1)\nprint(s.get)",
+        "error: 'get' is a method of 'S': write 's.get()'")
+    acl_refused("struct S\n    v: int\n    len(self) -> int = self.v\nvar s = S(1)\nprint(s.len)",
+        "error: 'len' is a method of 'S': write 's.len()'" + acl_method_rule())
+
+@test("a property of a program's own type called with parentheses gets no rule about len")
+acl_a_user_property_called_with_parentheses()
+    if !acl_ready() then return
+
+    acl_refused("struct S\n    v: int\n    twice -> int = self.v * 2\nvar s = S(1)\nprint(s.twice())",
+        "error: 'twice' is a property of 'S': write 's.twice'")
+
+    val out = acl_err("struct S\n    v: int\n    len -> int = self.v\nvar s = S(1)\nprint(s.len())")
+
+    assert(acl_says(out, "error: 'len' is a property of 'S': write 's.len'"), out)
+    assert(!acl_says(out, "carry their length"), out)
+
+@test("a field called with parentheses is told the type has no such method")
+acl_a_field_called_with_parentheses()
+    if !acl_ready() then return
+
+    acl_refused("struct S\n    v: int\nvar s = S(1)\nprint(s.v())", "error: type 'S' has no method 'v'")
+
+@test("another library method read without parentheses shows the fix but not the len rule")
+acl_another_library_method_read_without_parentheses()
+    if !acl_ready() then return
+
+    val out = acl_err(acl_buf_prelude() + "var b: Buf[int] = buf()\nprint(b.is_empty)")
+
+    assert(acl_says(out, "error: 'is_empty' is a method of 'Buf[int]': write 'b.is_empty()'"), out)
+    assert(!acl_says(out, "only arrays, slices and strings"), out)
+
+@test("a receiver named with non-ASCII letters is written whole")
+acl_len_on_a_unicode_receiver()
+    if !acl_ready() then return
+
+    acl_refused(acl_buf_prelude() + "var café: Buf[int] = buf()\nprint(café.len)",
+        "error: 'len' is a method of 'Buf[int]': write 'café.len()'" + acl_method_rule())
+    acl_refused(acl_buf_prelude() + "var naïve_x: Buf[int] = buf()\nprint(naïve_x.len)",
+        "error: 'len' is a method of 'Buf[int]': write 'naïve_x.len()'" + acl_method_rule())
+    acl_refused("var naïve_x = \"ab\"\nprint(naïve_x.len())",
+        "error: 'len' is a property of 'string': write 'naïve_x.len'" + acl_property_rule())
+
+@test("a receiver that is a literal or ends in '?' is written as 'value'")
+acl_len_on_a_receiver_the_scan_does_not_read()
+    if !acl_ready() then return
+
+    acl_refused("print(\"ab\".len())",
+        "error: 'len' is a property of 'string': write 'value.len'" + acl_property_rule())
+    acl_refused(acl_buf_prelude() + "mk() -> Result[Buf[int], string] = Ok(buf())\n" +
+                "f() -> Result[int, string]\n    val r = mk()\n    print(r?.len)\n    Ok(1)\n",
+        "error: 'len' is a method of 'Buf[int]': write 'value.len()'" + acl_method_rule())
+
+@test("a receiver written in backticks keeps them")
+acl_len_on_a_backticked_receiver()
+    if !acl_ready() then return
+
+    acl_refused(acl_buf_prelude() + "var `ref`: Buf[int] = buf()\nprint(`ref`.len)",
+        "error: 'len' is a method of 'Buf[int]': write '`ref`.len()'" + acl_method_rule())
