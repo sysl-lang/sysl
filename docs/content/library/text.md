@@ -948,7 +948,7 @@ print(b.len())
 ```
 
 ```error
-'len' is a property of 'StrBuilder' — read it as 'value.len', without '()'
+'len' is a property of 'StrBuilder': write 'b.len'
 ```
 
 ### When the heap may refuse
