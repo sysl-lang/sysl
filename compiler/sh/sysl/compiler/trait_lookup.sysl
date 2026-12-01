@@ -267,6 +267,50 @@ member_key(a: &Analysis, t: Type, mname: string) -> (string, Buf[Type])
     own
 end member_key
 
+// The keys a member of that name is filed under for a type that a CALL weighs together, in the order
+// `member_key` climbs them: the type's own (or its instance's) or else the read-only view it widens
+// to, then its nearest shape.
+//
+// **A type's members are one set, whatever wrote them** (`reference/traits.md § A shape and a type of
+// that shape`): `impl Search for []const u8` and `impl[E: Eq] Elems[E] for []const E` both give a
+// `[]const u8` a `contains`, and a call reaches whichever its arguments are for. `member_key` answers the
+// first of these, which is where a name with no arguments to weigh -- a property, a function value --
+// is found; a call weighs them all (`member_call.sysl`'s `owner_for_call`).
+member_owners(a: &Analysis, t: Type, mname: string) -> Buf[(string, Buf[Type])]
+    var out: Buf[(string, Buf[Type])] = buf()
+    val instance = instance_owner(t)
+
+    if instance.is_some() && has_member_at(a, instance.unwrap(), mname) then out.push((instance.unwrap(), buf()))
+
+    val own = member_owner(t)
+
+    if has_member_at(a, own.0, mname) then out.push(own)
+
+    // **The read-only view's member is reached only where the type has none of its own**, as it always
+    // was: a `[]T` and its `[]const T` are two written-out types, and a block for each may share a name
+    // without either being refused, so the nearer one hides the other whatever the arguments.
+    val wide = if out.is_empty() then widened_type(t) else None
+
+    if wide.is_some()
+        val w = member_owner(wide.unwrap())
+
+        if has_member_at(a, w.0, mname) then out.push(w)
+    end if
+
+    // **Only the NEAREST shape joins, and only a written-out owner's set**: that is the pair
+    // `hoist_members.sysl`'s `check_namespace_share` asks about (a written-out block's head is its
+    // first shape). Two shapes -- `[N]int` and `[N]E` -- were never asked about and have always
+    // answered first-found, and a blanket's members are a bound's to decide (`promised_member`), so
+    // neither is weighed here, and what such a call meant before it still means.
+    if out.is_empty() then return out
+
+    val shapes = shape_owners(t)
+
+    if !shapes.is_empty() && has_member_at(a, shapes[0].0, mname) then out.push(shapes[0])
+
+    out
+end member_owners
+
 // The type a member of that name was actually found at -- the receiver's own, or the read-only view
 // it widened to.
 //
