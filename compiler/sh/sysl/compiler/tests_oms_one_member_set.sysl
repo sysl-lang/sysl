@@ -1,0 +1,354 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+
+// A type's members are ONE SET, whatever wrote them (`reference/traits.md § A shape and a type of that
+// shape`): a block written for a shape (`impl[E] … for []const E`) and one written for a type of that
+// shape (`impl … for []const u8`) may give it members of one name, a call weighs both owners'
+// candidates as one overload set, and at the same parameter types the written-out type's member hides
+// the shape's. The library's `sysl.slices.Elements` is the case that asked for it: every slice and
+// array answers `contains(x)`, `index_of(x)`, `last_index_of(x)`, `starts_with(p)` and `ends_with(s)`,
+// and a `[]const u8` keeps `Search`'s byte-run members beside the element ones.
+//
+// The axes: the receiver (`[]T`, `[]const T`, `[N]T`, through a `&`, a field); the element (`u8`,
+// `int`, a struct deriving `Eq`, `string`); the answer (found, missing, first, last, empty); the
+// reader (concrete, generic at `u8` and at `int`, a bound naming the trait); the owners (shape and
+// written-out at different parameters, at identical ones, in either order; a struct's two traits
+// unchanged); and the ambiguity cells. Skipped: a trait object `&Elements[int]` -- a slice is no
+// trait object's subject anywhere in the library, so there is no erased use to keep; and a separate
+// compilation cell, since owners are chosen at the call site from the tables a `.syslib` carries
+// as it carries any member.
+
+private oms_ran(src: string) -> string = xvr_ran([("main.sysl", src)])
+
+// -- the library's element queries ------------------------------------------------------------------
+
+@test("one member set: every query on a read-only slice of int, found, missing, first, last, empty")
+oms_const_slice_of_int()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        val xs: []const int = [3, 1, 3, 2]
+        val none: []const int = []
+        print(xs.contains(1), xs.contains(9), none.contains(1))
+        print(xs.index_of(3), xs.last_index_of(3), xs.index_of(9), none.index_of(1))
+        print(xs.last_index_of(9), none.last_index_of(1))
+        print(xs.starts_with([3, 1]), xs.starts_with([1]), xs.starts_with([]), none.starts_with([]))
+        print(xs.ends_with([3, 2]), xs.ends_with([3]), none.ends_with([1]))
+        """), "true false false\nSome(0) Some(2) None None\nNone None\n" +
+              "true false true true\ntrue false false\n")
+
+@test("one member set: a writable slice reaches them through its read-only view")
+oms_writable_slice()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        var store = [5, 6, 5]
+        val xs: []int = store[..]
+        val none: []int = store[0..<0]
+        print(xs.contains(6), xs.contains(7), none.contains(5))
+        print(xs.index_of(5), xs.last_index_of(5), xs.index_of(7))
+        print(xs.starts_with([5, 6]), xs.ends_with([6, 5]), xs.ends_with([5, 6]))
+        """), "true false false\nSome(0) Some(2) None\ntrue true false\n")
+
+@test("one member set: an array answers them through the view of its whole length")
+oms_array()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        val a = [7, 8, 7]
+        val empty: [0]int = []
+        print(a.contains(8), a.contains(1), empty.contains(1))
+        print(a.index_of(7), a.last_index_of(7), a.last_index_of(1))
+        print(a.starts_with([7, 8]), a.ends_with([8, 7]), a.starts_with([8]))
+        """), "true false false\nSome(0) Some(2) None\ntrue true false\n")
+
+@test("one member set: a struct deriving Eq and a string are elements like any other")
+oms_struct_and_string_elements()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        struct P derives Eq
+            x: int
+
+        val ps: []const P = [P(1), P(2), P(1)]
+        val ss = ["a", "bc", "a"]
+        print(ps.contains(P(2)), ps.contains(P(3)), ps.last_index_of(P(1)))
+        print(ss.index_of("bc"), ss.last_index_of("a"), ss.contains("z"), ss.ends_with(["a"]))
+        """), "true false Some(2)\nSome(1) Some(2) false true\n")
+
+// -- a `[]const u8`: the byte-run members unchanged, the element members new ------------------------
+
+@test("one member set: a byte view keeps the run search and gains the element one")
+oms_bytes_both_forms()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        val b = "abcb".bytes
+        print(b.contains("bc".bytes), b.contains("cc".bytes), b.index_of("cb".bytes))
+        print(b.contains(u8('b')), b.contains(u8('z')), b.index_of(u8('b')), b.last_index_of(u8('b')))
+        print(b.starts_with("ab".bytes), b.ends_with("cb".bytes), b.last_index_of("b".bytes))
+        """), "true false Some(2)\ntrue false Some(1) Some(3)\ntrue true Some(3)\n")
+
+@test("one member set: an integer literal on a byte view is an element")
+oms_literal_on_bytes_is_an_element()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        val b = "abc".bytes
+        print(b.contains(98), b.index_of(99), b.contains(100))
+        """), "true Some(2) false\n")
+
+@test("one member set: an empty array literal on a byte view is the run, which every view contains")
+oms_empty_literal_on_bytes_is_the_run()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        val b = "abc".bytes
+        print(b.contains([]), b.starts_with([]), b.index_of([]))
+        """), "true true Some(0)\n")
+
+@test("one member set: a writable byte slice reaches both owners")
+oms_writable_bytes()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        var store: [3]u8 = [120, 121, 122]
+        val b: []u8 = store[..]
+        print(b.contains(u8('y')), b.contains("yz".bytes), b.index_of(122))
+        """), "true true Some(2)\n")
+
+@test("one member set: a slice of byte slices searched with a byte slice is the element")
+oms_slice_of_byte_slices()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        var x: [2]u8 = [1, 2]
+        var y: [2]u8 = [3, 4]
+        val nested: [][]u8 = [x[..], y[..]]
+        print(nested.contains(y[..]), nested.index_of(x[..]), nested.contains(x[0..<1]))
+        """), "true Some(0) false\n")
+
+// -- readers ---------------------------------------------------------------------------------------
+
+@test("one member set: a generic body reaches the element member at u8, where the byte members are, and at int")
+oms_generic_reader()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        has[T: Eq](xs: []const T, x: T) -> bool = xs.contains(x)
+        first[T: Eq](xs: []const T, x: T) -> Option[usize] = xs.index_of(x)
+
+        print(has("abc".bytes, u8('c')), has("abc".bytes, u8('z')), first("abc".bytes, u8('b')))
+        val ns: []const int = [4, 5]
+        print(has(ns, 5), has(ns, 6), first(ns, 5))
+        """), "true false Some(1)\ntrue false Some(1)\n")
+
+@test("one member set: a bound naming the trait reaches it")
+oms_bound_naming_the_trait()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        import sysl.slices.Elements
+
+        holds[S: Elements[int]](s: S, x: int) -> bool = s.contains(x)
+
+        val ns: []const int = [4, 5]
+        print(holds(ns, 5), holds([1, 2, 3], 3), holds([1, 2, 3], 9))
+        """), "true true false\n")
+
+@test("one member set: through a reference and through a field")
+oms_through_ref_and_field()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        struct Bag
+            xs: []const int
+            bytes: []const u8
+
+            has(self, x: int) -> bool = self.xs.contains(x)
+
+        var v: []const int = [1, 2]
+        val r = &v
+        val bag = Bag([7, 8], "hey".bytes)
+        print(r.contains(2), r.index_of(1), bag.has(8), bag.xs.last_index_of(7))
+        print(bag.bytes.contains(u8('e')), bag.bytes.contains("ey".bytes))
+        """), "true Some(0) true Some(0)\ntrue true\n")
+
+// -- owners a program writes ------------------------------------------------------------------------
+
+private oms_two_owners(shape_first: bool) -> string
+    val shape = "impl[E] Every[E] for []const E\n    tag(self, x: E) -> string = \"shape\"\n" +
+                "    same(self, x: int) -> string = \"shape\"\n"
+    val written = "impl Mine for []const int\n    tag(self, x: string) -> string = \"written\"\n" +
+                  "    same(self, x: int) -> string = \"written\"\n"
+
+    "trait Every[T]\n    tag(self, x: T) -> string\n    same(self, x: int) -> string\n" +
+        "trait Mine\n    tag(self, x: string) -> string\n    same(self, x: int) -> string\n" +
+        (if shape_first then shape + written else written + shape) +
+        "val v: []const int = [1]\nval w: []const u8 = [1]\n" +
+        "print(v.tag(3), v.tag(\"s\"), v.same(1), w.same(1), w.tag(u8(1)))\n"
+end oms_two_owners
+
+@test("one member set: a shape and a written-out type at different parameters each take their own calls")
+oms_different_parameters_overload()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(oms_two_owners(true)), "shape written written shape shape\n")
+
+@test("one member set: and the written-out type written first is the same set")
+oms_written_first()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(oms_two_owners(false)), "shape written written shape shape\n")
+
+@test("one member set: at identical parameters the written-out type's member runs, and a mutable view reaches it")
+oms_identical_parameters_hide()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        trait Show
+            show(self) -> string
+        trait Other
+            show(self) -> int
+
+        impl[T] Show for []T
+            show(self) -> string = "every"
+        impl Other for []int
+            show(self) -> int = 1
+
+        var store = [1, 2]
+        val ints: []int = store[..]
+        val strs: []string = ["a"]
+        print(ints.show(), strs.show())
+        """), "1 every\n")
+
+@test("one member set: two traits giving a struct one name still overload by parameter type")
+oms_struct_unchanged()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        trait A
+            f(self, x: int) -> string
+        trait B
+            f(self, x: string) -> string
+
+        struct S
+            n: int
+
+        impl A for S
+            f(self, x: int) -> string = "int"
+        impl B for S
+            f(self, x: string) -> string = "string"
+
+        val s = S(1)
+        print(s.f(1), s.f("x"))
+        """), "int string\n")
+
+// These pairs always compiled, and the nearer owner answered every call; that is what they still do.
+@test("one member set: two shapes of one array still answer first-found, as they always did")
+oms_two_shapes_unchanged()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        trait X
+            f(self, x: long) -> string
+        trait Y[T]
+            f(self, x: T) -> string
+
+        impl[const N: usize] X for [N]int
+            f(self, x: long) -> string = "elements"
+        impl[const N: usize, E] Y[E] for [N]E
+            f(self, x: E) -> string = "every"
+
+        val a = [1, 2]
+        print(a.f(3))
+        """), "elements\n")
+
+@test("one member set: and a written-out array beside a shape that is not its nearest is unchanged too")
+oms_far_shape_unchanged()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        trait X
+            f(self, x: long) -> string
+        trait Y[T]
+            f(self, x: T) -> string
+
+        impl X for [2]int
+            f(self, x: long) -> string = "written"
+        impl[const N: usize, E] Y[E] for [N]E
+            f(self, x: E) -> string = "every"
+
+        val a = [1, 2]
+        print(a.f(3))
+        """), "written\n")
+
+@test("one member set: a call both owners take at different parameters is ambiguous, naming both")
+oms_truly_ambiguous()
+    if xvr_no_library() then return
+
+    val said = oms_ran(raw"""
+        trait Every[T]
+            f(self, x: T) -> string
+        impl[E] Every[E] for []const E
+            f(self, x: E) -> string = "shape"
+
+        trait Mine
+            f(self, x: u16) -> string
+        impl Mine for []const u8
+            f(self, x: u16) -> string = "written"
+
+        val w: []const u8 = [1]
+        print(w.f(3), w.f(u8(3)), w.f(u16(3)))
+        """)
+
+    assert(said.contains("'[]const byte.f' is ambiguous here — 2 members of that name, given by " +
+                         "different owners, take these arguments:\n" +
+                         "    '[]const byte': []const byte.f(x: u16)\n" +
+                         "    every slice: []const byte.f(x: E)\n" +
+                         "Annotate an argument, or name the type a literal is meant at"), said)
+    // Only the literal is ambiguous; each annotated call has one owner that takes it.
+    assert_eq(xvr_count(said, "is ambiguous here"), 1)
+
+@test("one member set: an annotated argument settles the call the literal left ambiguous")
+oms_annotated_settles()
+    if xvr_no_library() then return
+
+    assert_eq(oms_ran(raw"""
+        trait Every[T]
+            f(self, x: T) -> string
+        impl[E] Every[E] for []const E
+            f(self, x: E) -> string = "shape"
+
+        trait Mine
+            f(self, x: u16) -> string
+        impl Mine for []const u8
+            f(self, x: u16) -> string = "written"
+
+        val w: []const u8 = [1]
+        print(w.f(u8(3)), w.f(u16(3)))
+        """), "shape written\n")
+
+@test("one member set: a property shared across the two owners is still refused")
+oms_property_refused()
+    if xvr_no_library() then return
+
+    val said = oms_ran(raw"""
+        trait Sized
+            size -> int
+        trait Other
+            size(self, x: int) -> int
+
+        impl Other for []int
+            size(self, x: int) -> int = x
+        impl[T] Sized for []T
+            size -> int = 2
+
+        print(1)
+        """)
+
+    assert(said.contains("'[]int' already has a member named 'size', and this 'impl' would give " +
+                         "every slice one — a property is read with no arguments to tell the two " +
+                         "apart"), said)

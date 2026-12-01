@@ -431,6 +431,27 @@ print(from_utf8(o.bytes).unwrap_err().offset)
 1
 ```
 
+**An `Output` built by hand may leave the byte fields out**: `bytes` defaults to empty and `err_bytes`
+to `None`, so `Output(status, text, err)` is a whole value. Its `bytes` are not read from its `text`; a
+program that builds one and reads `bytes` writes both. What `capture` and `wait` return has all five
+filled in.
+
+```sysl
+import sysl.process.{Output, Status}
+
+val o = Output(Status.Exited(0), "hi", None)
+var raw = [u8(104), 105]
+val p = Output(Status.Exited(0), "hi", None, raw[0..<2])
+
+print(o.text, o.bytes.len, o.err_bytes.is_none())
+print(p.bytes.len)
+```
+
+```output
+hi 0 true
+2
+```
+
 **A capture file that cannot be read is an error, never an empty `text`**: an empty string would say
 the child wrote nothing when nobody knows what it wrote.
 

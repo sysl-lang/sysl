@@ -751,13 +751,16 @@ check_bound_names(a: &Analysis, scope: Scope, what: string, bounds: Buf[NamedBou
                     check_trait_arity_at(a, scope, written.span, written.name, d.unwrap(), unknown)
 end check_bound_names
 
-// A composed type's members and its shape's are one namespace, so that a name reaches one member
-// however the type came by it. Both directions are asked, since a file may write the shape before the
-// types it covers or after them.
+// A composed type's members and its shape's are ONE SET (`reference/traits.md § A shape and a type of
+// that shape`): a call weighs both owners' candidates as one overload set, and at the same parameter
+// types the written-out type's member hides the shape's (`member_call.sysl`'s `owner_for_call`). So
+// sharing a name is no collision -- except for a **property**, which is read with no arguments to tell
+// two apart, and which a method of its name would leave unreadable. Both directions are asked, since a
+// file may write the shape before the types it covers or after them.
 //
 // A second implementation's members are left out: the name they are filed under is one no other block
-// can have written. An **override** is left out too, and it is the one case where sharing the name is
-// the point -- it supplies the same trait's members for one type of the shape.
+// can have written. An **override** is left out too: it supplies the same trait's members for one type
+// of the shape, at the parameters the shape's have.
 private check_namespace_share(a: &Analysis, home: MemberHome, m: MethodDecl, written: string)
     if home.head.is_none() || home.alt != "" || home.overrides then return
 
@@ -766,18 +769,22 @@ private check_namespace_share(a: &Analysis, home: MemberHome, m: MethodDecl, wri
     if home.shaped()
         val other = a.tables.members.composed.get(member_key_of(h, m.name))
 
-        if other.is_some() then
+        if other.is_some() && (m.is_property || other.unwrap().3) then
             val held = other.unwrap()
 
             a.fault_redeclared(home.scope, m.span, s"'${held.0}' already has a member named " +
-                               s"'${m.name}', and this 'impl' would give ${every_shape(h)} one — a call on a " +
-                               s"'${held.0}' could mean either", held.1, held.2)
+                               s"'${m.name}', and this 'impl' would give ${every_shape(h)} one — a property " +
+                               "is read with no arguments to tell the two apart", held.1, held.2)
     else
-        if has_member_at(a, h, m.name) then
-            member_fault_again(a, home.scope, m.span, s"${every_shape(h)} already has a member named " +
-                               s"'${m.name}', so '${home.label}' cannot declare one of its own", h, m.name)
+        val theirs = member_at(a, h, m.name)
 
-        a.tables.members.composed.put(member_key_of(h, m.name), (home.label, home.scope, m.span))
+        if theirs.is_some() && (m.is_property || theirs.unwrap().is_property) then
+            member_fault_again(a, home.scope, m.span, s"${every_shape(h)} already has a member named " +
+                               s"'${m.name}', so '${home.label}' cannot declare one of its own — a " +
+                               "property is read with no arguments to tell the two apart", h, m.name)
+
+        a.tables.members.composed.put(member_key_of(h, m.name), (home.label, home.scope, m.span,
+                                                                  m.is_property))
 end check_namespace_share
 
 // A built-in's catalog methods are the compiler's, and member lookup would find a member of the same
