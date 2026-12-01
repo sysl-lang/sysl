@@ -418,12 +418,12 @@ mwc_own_members()
             made() -> Count where Self: Back = Count(0, 1)
 
         impl Flags
-            gone(self) -> int where Self: Back = self.left + "never read"
+            gone(self) -> int where Self: Back = self.left
             made() -> Flags where Self: Back = Flags(1)
 
         """
 
-    // `Flags.gone` has a body that is wrong, under a condition `Flags` does not meet: it is not read.
+    // `Flags.gone` is under a condition `Flags` does not meet: its body is read, and nothing calls it.
     assert_eq(mwc_ran(text + raw"""
         main()
             print(Wrap(7, 2).top())
@@ -458,6 +458,198 @@ mwc_own_members()
         """, "'made' is callable only where its condition 'Self: Back' holds, and Flags does not " +
              "implement 'Back'", "112:17")
 end mwc_own_members
+
+// **A type's own conditional member is read once at its definition with the condition taken as
+// given**, as a trait's default is: what the condition grants, the body may use, and a mistake in it
+// is refused where it is written, whether or not anything calls it.
+//
+// The cells: a generic type and a concrete one, each under `Self: Trait` and `Self::Item: Trait`; a
+// condition about a type parameter (`Self::Item` is `T`) and about a type built from one (`Self::Item`
+// is `Wrap[T]`); a body using what the condition grants through a method, a generic function's bound,
+// an operator and another conditional member, run where the condition holds; an associated function;
+// a body wrong under its condition; a body wrong only without it; a conditional member calling one
+// whose condition its own does not grant.
+//
+// Not here: a mistake in a generic body that no bound settles (`self.next() + 1`), which waits for an
+// instantiation as in any generic member; a type in a `--lib` root, whose bodies are not read.
+private const MwcBodies: string = raw"""
+    struct Wrap[T]
+        v: T
+        left: int
+
+    impl[T] It for Wrap[T]
+        type Item = T
+        next(*self) -> Option[T]
+            if self.left == 0 then return None
+            self.left -= 1
+            Some(self.v)
+
+    impl[T: Integer] Back for Wrap[T]
+        next_back(*self) -> Option[T] = self.next()
+
+    struct Nest[T]
+        inner: Wrap[T]
+
+    impl[T] It for Nest[T]
+        type Item = Wrap[T]
+        next(*self) -> Option[Wrap[T]] = Some(self.inner)
+
+    count_back[B: Back](b: B) -> int
+        var c = b
+        var n = 0
+        loop
+            c.next_back() match
+                Some(_) -> n += 1
+                None -> break
+        n
+    end count_back
+
+    impl[T] Wrap[T]
+        ends(self) -> int where Self: Back
+            var c = self
+            var n = 0
+            loop
+                c.next_back() match
+                    Some(_) -> n += 1
+                    None -> break
+            n
+        end ends
+
+        via(self) -> int where Self: Back = count_back(self)
+        both(self) -> int where Self: Back = self.ends() + self.via() + self.rev().inner.left
+        below(self, x: T) -> bool where Self::Item: Ord = self.v < x
+        made(v: T) -> int where Self: Back = count_back(Wrap(v, 2))
+
+    impl[T] Nest[T]
+        backs(self) -> int where Self::Item: Back = self.inner.via() + count_back(self.inner)
+
+    impl Count
+        least(self) -> bool where Self::Item: Ord = self.n < self.stop
+
+    impl Flags
+        ordered(self) -> bool where Self::Item: Ord
+            var c = self
+            val a = c.next().unwrap()
+            a < c.next().unwrap()
+        end ordered
+
+        backs(self) -> int where Self: Back = count_back(self) + self.rev().inner.left
+
+    """
+
+@test("a conditional member's body is read at its definition with its condition taken as given")
+mwc_body_under_condition()
+    if !azd_ready() then return
+
+    val text = MwcIt + MwcBodies
+
+    // `Flags.ordered` and `Flags.backs` are read under conditions `Flags` does not meet, and compile.
+    assert_eq(mwc_ran(text + raw"""
+        main()
+            print(Wrap(4, 3).ends())
+            print(Wrap(4, 3).via())
+            print(Wrap(4, 3).both())
+            print(Wrap(4, 3).below(5))
+            print(Wrap("b", 1).below("a"))
+            print(Nest(Wrap(u8(1), 2)).backs())
+            print(Count(1, 3).least())
+            print(Wrap[i16].made(7))
+            print(Wrap("s", 1).left)
+        """), "3\n3\n9\ntrue\nfalse\n4\ntrue\n2\n1\n")
+
+    mwc_refused(text + raw"""
+        main()
+            print(Nest(Wrap("s", 2)).backs())
+        """, "'backs' is callable only where its condition 'Self::Item: Back' holds, and 'Self::Item' " +
+             "is Wrap[string] here, which does not implement 'Back'", "145:30")
+end mwc_body_under_condition
+
+@test("a conditional member's body wrong under its condition is refused, generic and concrete")
+mwc_body_wrong_under_condition()
+    if !azd_ready() then return
+
+    val text = MwcIt + MwcBodies
+
+    mwc_refused(text + raw"""
+        impl[T] Wrap[T]
+            w1(self) -> int where Self: Back = self.v + "x"
+
+        main()
+            print(1)
+        """, "'+' needs 'T: Add[string]'", "145:40")
+
+    // `Ord` is what the condition grants, and it is not `Add`.
+    mwc_refused(text + raw"""
+        impl[T] Wrap[T]
+            w2(self) -> T where Self::Item: Ord = self.v + self.v
+
+        main()
+            print(1)
+        """, "'+' needs 'T: Add'", "145:43")
+
+    mwc_refused(text + raw"""
+        impl[T] Wrap[T]
+            w6() -> T where Self: Back = T.zero()
+
+        main()
+            print(1)
+        """, "'zero' needs 'T: Zero'", "145:36")
+
+    // Nothing calls it and nothing could: it is refused where it is written.
+    mwc_refused(text + raw"""
+        impl Flags
+            w9(self) -> int where Self: Back = self.left + "never read"
+
+        main()
+            print(1)
+        """, "'+' needs matching types, got int and string", "145:52")
+
+    mwc_refused(text + raw"""
+        impl Flags
+            w10(self) -> Flag where Self::Item: Ord
+                var c = self
+                c.next().unwrap() + c.next().unwrap()
+
+        main()
+            print(1)
+        """, "operator '+' is not defined for Flag", "147:9")
+end mwc_body_wrong_under_condition
+
+@test("a body right only under a condition its member does not carry is refused")
+mwc_body_needs_its_own_condition()
+    if !azd_ready() then return
+
+    val text = MwcIt + MwcBodies
+
+    // `Flags.backs` passes `self` to `count_back` under `Self: Back`; under `Self: Eq` it may not.
+    mwc_refused(text + raw"""
+        impl Flags
+            w11(self) -> int where Self: Eq = count_back(self)
+
+        main()
+            print(1)
+        """, "'count_back' requires its type parameter 'B' to implement 'Back', but Flags does not",
+             "145:39")
+
+    // A conditional member calling another needs the other's condition, granted by its own.
+    mwc_refused(text + raw"""
+        impl Flags
+            w12(self) -> int where Self: Eq = self.backs()
+
+        main()
+            print(1)
+        """, "'backs' is callable only where its condition 'Self: Back' holds, and Flags does not " +
+             "implement 'Back'", "145:44")
+
+    mwc_refused(text + raw"""
+        impl Flags
+            w13(self) -> int where Self: Back = self.ordered()
+
+        main()
+            print(1)
+        """, "'ordered' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' " +
+             "is Flag here, which does not implement 'Ord'", "145:46")
+end mwc_body_needs_its_own_condition
 
 @test("a condition naming the member's own type parameter is asked once the call settles it")
 mwc_condition_over_own_parameter()

@@ -714,6 +714,10 @@ end parse_bounds
 // value, `count` (a soft word, before a name) makes it a count kind, `..` makes it a pack, and
 // anything else is a type. What each may carry differs, and the refusals below are where that is
 // said rather than left to a parse error.
+//
+// **Every parameter takes a name of its own, whatever its kind**: `[T, T]`, `[T, const T: int]`,
+// `[T, count T]` and `[T, ..T]` are each refused here, so every declaration writing a list -- a
+// function, member, type, trait, `impl` -- is held to it in one place.
 parse_type_params(p: *Parser) -> TypeParams
     var out = no_type_params()
 
@@ -725,7 +729,10 @@ parse_type_params(p: *Parser) -> TypeParams
     end if
 
     loop
+        val at = p.here()
+
         parse_one_type_param(p, &out)
+        refuse_repeated_param(p, at.to(p.just_taken()), out.names)
 
         if !p.accept_kw(",") then break
         if p.at_kw("]") then break
@@ -737,6 +744,22 @@ parse_type_params(p: *Parser) -> TypeParams
 
     out
 end parse_type_params
+
+// The parameter just read is the list's last name; it may not repeat one written before it.
+private refuse_repeated_param(p: *Parser, at: Span, names: Buf[string])
+    if names.is_empty() then return
+
+    val last = names.len() - 1
+    val n = names[last]
+
+    if n == "" then return
+
+    for i in 0..<last
+        if names[i] == n
+            p.fault(at, s"'$n' is already a parameter of this list \u{2014} each parameter takes a " +
+                    "name of its own")
+            return
+end refuse_repeated_param
 
 private parse_one_type_param(p: *Parser, out: *TypeParams)
     // `const N: usize` -- a parameter standing for a value rather than for a type.

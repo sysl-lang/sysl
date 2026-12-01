@@ -1,0 +1,345 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.{cstring, join, Search}
+
+// `sysl test --show-output`: a passing test's output, shown under its row. Without the flag a pass
+// shows its row alone and a failure everything it printed; with it a pass shows what it printed in
+// the same `>` lines, a pass that printed nothing is still its row alone, and a failure reads as it
+// did. The rows below are the report's own functions; the runs after them go through the command
+// line, across what a run can be -- one file, `--file`, `--filter`, a binary's suite, a workspace,
+// `--keep-binary`, an ASan build, tests run at once, a `tests/refused/` program.
+
+private extern "setenv" tso_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" tso_c_unsetenv(name: *u8) -> int
+
+private tso_test(display: string, file: string, line: int) -> TTest =
+    TTest(module_qualify("m", display), display, false, None, file, line, no_hooks(), None, None)
+
+// -- a row --------------------------------------------------------------------------------------------
+
+@test("tso: with the flag, a passing row is followed by what the test printed")
+tso_a_pass_shows_its_output()
+    val o = Outcome(tso_test("sizes", "t.sysl", 3), None, "code size: 412 bytes\n\nend\n", 2, None)
+
+    assert_eq(test_row(o, 5, true), "  ok    sizes  2ms\n        > code size: 412 bytes\n        > \n        > end\n")
+    assert_eq(test_row(o, 5, false), "  ok    sizes  2ms\n")
+    assert_eq(test_row(o, 5), "  ok    sizes  2ms\n")
+
+@test("tso: with the flag, a passing row that printed nothing is the row alone")
+tso_a_quiet_pass_is_its_row()
+    val o = Outcome(tso_test("quiet", "t.sysl", 3), None, "", 2, None)
+
+    assert_eq(test_row(o, 5, true), "  ok    quiet  2ms\n")
+
+@test("tso: output without a final newline still ends its last line")
+tso_an_unterminated_line()
+    val o = Outcome(tso_test("x", "t.sysl", 3), None, "no newline", 1, None)
+
+    assert_eq(test_row(o, 1, true), "  ok    x  1ms\n        > no newline\n")
+
+@test("tso: a failing row reads the same with the flag as without it")
+tso_a_failure_is_unchanged()
+    val o = Outcome(tso_test("fails", "t.sysl", 9), Some("did not return — exit status 134"), "before\npanic: down\n",
+                    1, None)
+    val want = "  FAIL  fails  1ms\n        did not return — exit status 134\n        at t.sysl:9\n" +
+               "        > before\n        > panic: down\n"
+
+    assert_eq(test_row(o, 5, true), want)
+    assert_eq(test_row(o, 5, false), want)
+
+@test("tso: an ignored row has nothing to show, and a skipped one shows what it printed before it skipped")
+tso_ignored_and_skipped_rows()
+    val ignored = Outcome(TTest("m.waits", "waits", false, None, "t.sysl", 4, no_hooks(), Some("not yet"), None), None,
+                          "", 0, None)
+
+    assert_eq(test_row(ignored, 5, true), "  skip  waits  ignored: not yet\n")
+
+    val skipped = Outcome(tso_test("probe", "t.sysl", 5), None, "looked for why3\n", 3, Some("no why3"))
+
+    assert_eq(test_row(skipped, 5, true), "  skip  probe  skipped: no why3\n        > looked for why3\n")
+    assert_eq(test_row(skipped, 5, false), "  skip  probe  skipped: no why3\n")
+
+@test("tso: the finished report and the streamed one agree with the flag on")
+tso_rendered_matches_streamed()
+    var outcomes: Buf[Outcome] = buf()
+
+    outcomes.push(Outcome(tso_test("b", "z.sysl", 2), None, "from b\n", 1, None))
+    outcomes.push(Outcome(tso_test("a", "a.sysl", 1), None, "", 1, None))
+    outcomes.push(Outcome(tso_test("c", "z.sysl", 1), Some("why"), "from c\n", 1, None))
+
+    var pieces: Buf[string] = buf()
+    val sink = &pieces
+
+    tests_streamed(outcomes, 3, 0, piece -> sink.push(piece), true)
+
+    val text = tests_rendered(outcomes, 3, 0, true)
+
+    assert_eq(join(pieces.view(), ""), text)
+    assert_eq(text,
+              "running 3 tests\n\na.sysl\n  ok    a  1ms\n\nz.sysl\n" +
+              "  FAIL  c  1ms\n        why\n        at z.sysl:1\n        > from c\n" +
+              "  ok    b  1ms\n        > from b\n\n2 passed, 1 failed — 3ms\n")
+    assert(!tests_rendered(outcomes, 3, 0).contains("from b"), "off by default")
+
+// -- through the command line -------------------------------------------------------------------------
+
+// The status; standard output -- the report's pieces and every line said, in the order they came --
+// with every `Nms` made `Nms`; and what was said on standard error.
+private tso_cli(args: []const string) -> (int, string, string)
+    var err: Buf[string] = buf()
+    var pieces: Buf[string] = buf()
+    val e = &err
+    val p = &pieces
+    val code = run_cli_reported(args, (line) -> p.push(line + "\n"), (line) -> e.push(line), (piece) -> p.push(piece))
+
+    flush_report()
+    (code, runner_timeless(join(pieces.view(), "")), join(err.view(), "\n"))
+end tso_cli
+
+private tso_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private tso_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end tso_write
+
+private tso_package(name: string) -> string
+    val root = tso_temp("sysl-tso")
+
+    tso_write(root, "sysl.hocon", s"package { name = \"$name\", version = \"0.1.0\" }\n")
+    root
+end tso_package
+
+// Four tests covering the shapes a pass can take: one printing on standard output, one on standard
+// error, one printing nothing, one that traps as it promised -- and a failure beside them.
+private tso_shapes() -> string =
+    "@test\nloud() =\n    print(\"code size: 412 bytes\")\n    print(\"second line\")\n\n" +
+    "@test\nto_stderr() =\n    eprints(\"on standard error\\n\")\n\n" +
+    "@test\nquiet() = assert(true, \"up\")\n\n" +
+    "@test\nfails() =\n    print(\"before the failure\")\n    assert(false, \"down\")\n\n" +
+    "@test(should_trap: \"out of bounds\")\ntraps() =\n    print(\"before the trap\")\n" +
+    "    val xs = [1, 2, 3]\n    var i = 3\n    print(xs[i])\n"
+
+@test("tso: one file -- every passing shape shows its output, on either stream, and the failure is unchanged")
+tso_cli_every_shape()
+    if !clx_ready() then return
+
+    val root = tso_package("shapes")
+
+    tso_write(root, "s.sysl", tso_shapes())
+
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--show-output"])
+
+    assert_eq(code, Failed, out + err)
+    assert_eq(out,
+              s"running 5 tests\n\n$root/s.sysl\n" +
+              "  ok    loud       Nms\n        > code size: 412 bytes\n        > second line\n" +
+              "  ok    to_stderr  Nms\n        > on standard error\n" +
+              "  ok    quiet      Nms\n" +
+              "  FAIL  fails      Nms\n        did not return — exit status 134\n" +
+              s"        at $root/s.sysl:13\n        > before the failure\n        > panic: down (s.sysl:16)\n" +
+              "  ok    traps      Nms\n        > before the trap\n" +
+              "        > index 3 out of bounds for length 3 (s.sysl:23:13)\n" +
+              "\n4 passed, 1 failed — Nms\n")
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_every_shape
+
+@test("tso: without the flag the same run shows a passing test's row alone")
+tso_cli_default_hides()
+    if !clx_ready() then return
+
+    val root = tso_package("shapes")
+
+    tso_write(root, "s.sysl", tso_shapes())
+
+    val (code, out, err) = tso_cli(["sysl", "test", root])
+
+    assert_eq(code, Failed, out + err)
+    assert_eq(out,
+              s"running 5 tests\n\n$root/s.sysl\n" +
+              "  ok    loud       Nms\n  ok    to_stderr  Nms\n  ok    quiet      Nms\n" +
+              "  FAIL  fails      Nms\n        did not return — exit status 134\n" +
+              s"        at $root/s.sysl:13\n        > before the failure\n        > panic: down (s.sysl:16)\n" +
+              "  ok    traps      Nms\n\n4 passed, 1 failed — Nms\n")
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_default_hides
+
+// Two files of printing tests, for `--file` and `--filter`.
+private tso_two_files() -> string
+    val root = tso_package("two")
+
+    tso_write(root, "a.sysl", "@test\nfrom_a() = print(\"said by a\")\n")
+    tso_write(root, "b.sysl", "@test\nfrom_b() = print(\"said by b\")\n")
+    root
+end tso_two_files
+
+@test("tso: --file keeps one file's tests and shows what they printed, the flag before the path or after")
+tso_cli_file()
+    if !clx_ready() then return
+
+    val root = tso_two_files()
+    val want = s"running 1 test of 2\n\n$root/b.sysl\n  ok    from_b  Nms\n        > said by b\n\n1 passed, 0 failed — Nms\n"
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--file", "b.sysl", "--show-output"])
+
+    assert_eq(code, Fine, out + err)
+    assert_eq(out, want)
+
+    val (again, before, _) = tso_cli(["sysl", "test", "--show-output", "--file", "b.sysl", root])
+
+    assert_eq(again, Fine, before)
+    assert_eq(before, want)
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_file
+
+@test("tso: --filter keeps what it names, and only what was kept is shown")
+tso_cli_filter()
+    if !clx_ready() then return
+
+    val root = tso_two_files()
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--filter", "from_a", "--show-output"])
+
+    assert_eq(code, Fine, out + err)
+    assert_eq(out, s"running 1 test of 2\n\n$root/a.sysl\n  ok    from_a  Nms\n        > said by a\n\n1 passed, 0 failed — Nms\n")
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_filter
+
+@test("tso: a binary's suite shows its passing tests' output as the package's does")
+tso_cli_bin()
+    if !clx_ready() then return
+
+    val root = tso_package("toolkit")
+
+    tso_write(root, "tool/tool.sysl", "module tool\n\ndouble(n: int) -> int = n * 2\n\n" +
+              "@test\npackage_says() = print(\"the package's own\")\n")
+    tso_write(root, "bin/asm.sysl", "print(tool.double(1))\n\n" +
+              "@test\nasm_says() = print(s\"asm doubles 4 to ${tool.double(4)}\")\n")
+
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--show-output"])
+
+    assert_eq(code, Fine, out + err)
+    assert(out.contains("  ok    package_says  Nms\n        > the package's own\n"), out)
+    assert(out.contains("  ok    asm_says  Nms\n        > asm doubles 4 to 8\n"), out)
+    assert(out.contains("testing binary 'asm' (bin/asm.sysl)"), out)
+    assert(out.index_of("the package's own").unwrap() < out.index_of("testing binary 'asm'").unwrap(), out)
+    assert(out.index_of("asm doubles 4 to 8").unwrap() > out.index_of("testing binary 'asm'").unwrap(), out)
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_bin
+
+@test("tso: at a workspace root, every member's passing tests show their output under that member")
+tso_cli_workspace()
+    if !clx_ready() then return
+
+    val ws = tso_temp("sysl-tso-ws")
+
+    tso_write(ws, "sysl.hocon", "workspace = [\"a\", \"b\"]\n")
+
+    for name in ["a", "b"]
+        tso_write(ws, s"$name/sysl.hocon", s"package { name = \"$name\", version = \"0.1.0\" }\n")
+        tso_write(ws, s"$name/t.sysl", s"@test\nsays_$name() = print(\"member $name\")\n")
+
+    val (code, out, err) = tso_cli(["sysl", "test", ws, "--show-output"])
+
+    assert_eq(code, Fine, out + err)
+
+    val a = out.index_of("  ok    says_a  Nms\n        > member a\n")
+    val b = out.index_of("  ok    says_b  Nms\n        > member b\n")
+
+    assert(a.is_some() && b.is_some(), out)
+    assert(a.unwrap() < out.index_of(s"testing b ($ws/b)").unwrap(), out)
+    assert(b.unwrap() > out.index_of(s"testing b ($ws/b)").unwrap(), out)
+    remove_dir_all(ws).unwrap_or(())
+end tso_cli_workspace
+
+@test("tso: --keep-binary still keeps the binary, and the report still shows the output")
+tso_cli_keep_binary()
+    if !clx_ready() then return
+
+    val root = tso_two_files()
+    val keep = tso_temp("sysl-tso-keep")
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--keep-binary", keep, "--show-output", "--file", "a.sysl"])
+
+    assert_eq(code, Fine, out + err)
+    assert(out.contains(s"kept: $keep/"), out)
+    assert(out.contains(s"$root/a.sysl\n  ok    from_a  Nms\n        > said by a\n"), out)
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(keep).unwrap_or(())
+end tso_cli_keep_binary
+
+@test("tso: under -fsanitize=address the run is instrumented and still shows a pass's output")
+tso_cli_asan()
+    if !clx_ready() then return
+
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val value = cstring("-fsanitize=address")
+
+    tso_c_setenv(name.ptr, value.ptr, 1)
+
+    val root = tso_two_files()
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--show-output"])
+
+    tso_c_unsetenv(name.ptr)
+    assert_eq(code, Fine, out + err)
+    assert(out.contains("instrumented: address (1 binary)"), out + err)
+    assert(out.contains("  ok    from_a  Nms\n        > said by a\n"), out)
+    assert(out.contains("  ok    from_b  Nms\n        > said by b\n"), out)
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_asan
+
+// Tests that print several lines each, finishing in the reverse of the order they are written in, so a
+// run of four at once lands them out of order: each test's lines still come after its own row, whole,
+// in source order.
+@test("tso: tests run at once never interleave their output, and the report reads as a run of one")
+tso_cli_parallel()
+    if !clx_ready() then return
+
+    val root = tso_package("many")
+    var text = "import sysl.time.{millis, sleep}\n"
+    var want = ""
+
+    for i in 0..<6
+        text = text + s"\n@test\nt$i()\n    sleep(millis(${(6 - i) * 40}))\n"
+        want = want + s"  ok    t$i  Nms\n"
+
+        for k in 0..<3
+            text = text + s"    print(\"t$i line $k\")\n"
+            want = want + s"        > t$i line $k\n"
+
+    tso_write(root, "p.sysl", text)
+
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--show-output", "--jobs", "4"])
+
+    assert_eq(code, Fine, out + err)
+    assert_eq(out, s"running 6 tests\n\n$root/p.sysl\n$want\n6 passed, 0 failed — Nms\n")
+
+    val (one, serial, _) = tso_cli(["sysl", "test", root, "--show-output", "--jobs", "1"])
+
+    assert_eq(one, Fine, serial)
+    assert_eq(serial, out)
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_parallel
+
+@test("tso: a passing tests/refused/ program shows the diagnostic it was refused with")
+tso_cli_refused()
+    if !clx_ready() then return
+
+    val root = tso_package("refusing")
+
+    tso_write(root, "lib.sysl", "@test\nfine() = assert(true, \"up\")\n")
+    tso_write(root, "tests/refused/undefined.sysl", "// error: undefined name 'nowhere'\nmain()\n    print(nowhere)\n")
+
+    val (code, out, err) = tso_cli(["sysl", "test", root, "--show-output"])
+
+    assert_eq(code, Fine, out + err)
+    assert(out.contains("  ok    tests/refused/undefined.sysl  Nms\n        > "), out)
+    assert(out.contains("undefined name 'nowhere'"), out)
+
+    val (_, hidden, _) = tso_cli(["sysl", "test", root])
+
+    assert(!hidden.contains("undefined name 'nowhere'"), hidden)
+    remove_dir_all(root).unwrap_or(())
+end tso_cli_refused

@@ -2422,6 +2422,37 @@ print(twice, inc(41))
 A closure's parameter declares **no default**. A call reaches a closure through the `Fn` traits,
 which carry types and not names, so there would be nothing at the call to fill one from.
 
+**A parameter's type is its annotation, or else what the position the closure is written at says it
+takes** — a parameter, a field or an annotated binding whose type is a callable. A generic
+construction whose type parameter the closure alone would settle says nothing about what the closure
+takes: the closure's own type is what is being worked out. There the parameter's type is written, or
+the binding says what is being built.
+
+```sysl
+struct W[F]
+    f: F
+
+val a = W((x: int) -> x * 10)
+val b: W[&Fn(int) -> int] = W(x -> x + 1)
+
+print(a.f(4), b.f(4))
+```
+
+```output
+40 5
+```
+
+```sysl
+struct W[F]
+    f: F
+
+val w = W(x -> x * 10)
+```
+
+```error
+'x' has no type here — nothing says what this closure takes, so write it: '(x: …) -> …'
+```
+
 **A closure's result is what its context says, or else what its body yields**, as for a function
 written `= …` with no result. A value it `return`s early is held to that result like any other
 function's: one that fits is taken, a narrower integer widens, and one that does not is refused. A

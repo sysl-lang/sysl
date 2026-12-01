@@ -1145,7 +1145,13 @@ The rest of what a result read off the body is held to:
 - **A member of an `impl` block for a trait takes the trait's result.** The block is held to the
   trait's signature, so `size(self) = 255` supplying a trait's `size(self) -> u8` is a `u8`, and its
   body is read against it. A trait's own member states its result, since every implementation is held
-  to it: a default written `= value` with no `-> T` is `unit`.
+  to it: a default written `= value` with no `-> T` is `unit`, and so is the result of an `impl`
+  member supplying one.
+- **A `= value` body whose function hands back `unit` must come to `unit` itself** — where the
+  signature says so rather than the body: a written `-> unit`, a trait's member that writes no result,
+  and an `impl` member supplying one. `=` says the body's value is what the function is for, and
+  nothing would receive it, so a body that yields anything else is refused rather than dropped. A body
+  that is a block with no `=` is read for its effect, and its last line's value is discarded.
 - **A `@test` function and a hook return nothing** whatever their `= value` comes to.
 - **C reads what an `@export` or `@convention` function hands back**, so one whose body yields a value
   writes its result type; one whose body is `unit` need not.
@@ -1153,6 +1159,117 @@ The rest of what a result read off the body is held to:
   so the function writes `-> &Fn(…) -> R`.
 - An `async` function's task is of its body's type, and a `const` function's value folds as a written
   one's does.
+
+A trait's default that means to hand back its body's value writes the result; one that writes none
+and yields a value is told what to write:
+
+```sysl
+trait Plain
+    plain[U](self, u: U) = u
+
+struct S
+    x: int
+
+impl Plain for S
+
+print(S(1).plain(5))
+```
+
+```error
+'Plain.plain' would discard the U its '=' body yields: a trait's member hands back only the result it writes — write it, 'plain(…) -> U', or write the body as a block
+```
+
+```sysl
+trait Plain
+    plain[U](self, u: U) -> U = u
+    greet(self) = print("hi")
+
+struct S
+    x: int
+
+impl Plain for S
+
+print(S(1).plain(5))
+S(1).greet()
+```
+
+```output
+5
+hi
+```
+
+An `impl` member supplying a trait's `unit` member is held to the same rule. It is told to write the
+result on the trait's member only where the trait is the project's own; a trait of the standard
+library or of a dependency is not the reader's to change — and `Drop`'s member hands back `unit` in
+any case — so the advice is the block body:
+
+```sysl
+struct Handle
+    fd: int
+
+impl Drop for Handle
+    drop(*self) = self.fd
+
+val h = Handle(3)
+print(h.fd)
+```
+
+```error
+'Handle.drop' would discard the int its '=' body yields: it supplies a member of trait 'Drop' that hands back 'unit' — write the body as a block
+```
+
+```sysl
+struct Handle
+    fd: int
+
+impl Drop for Handle
+    drop(*self)
+        print("closing")
+        self.fd
+
+f()
+    val h = Handle(3)
+    print(h.fd)
+
+f()
+```
+
+```output
+3
+closing
+```
+
+A written `-> unit` is held to the same rule; the block form keeps a value-yielding last line for its
+effect:
+
+```sysl
+var n = 0
+
+bump() -> int = n := n + 1
+
+tick() -> unit = bump()
+```
+
+```error
+'tick' would discard the int its '=' body yields: its result is written as 'unit' — write the one it hands back, 'tick(…) -> int', or write the body as a block
+```
+
+```sysl
+var n = 0
+
+bump() -> int = n := n + 1
+
+tick()
+    bump()
+
+tick()
+tick()
+print(n)
+```
+
+```output
+2
+```
 
 ### Tail calls
 
@@ -3435,9 +3552,65 @@ Four things are on display there.
 **A constructor is the struct's name applied to its fields**, in declaration order. There is no
 separate constructor declaration to write or to keep in step.
 
-**A field declares no default.** What an unwritten field gets is decided by the constructor that
-builds the value, not by the field — and the compiler says so rather than leaving a `= v` after a
-field to fail as whatever the grammar happened to want there.
+### A field's default
+
+**The constructor is a function whose parameters are the fields, so a field may declare a default
+exactly as a parameter does** ([Default parameters and named arguments](#default-parameters-and-named-arguments)).
+A construction may leave the field out, by position at the end or by naming the fields it writes,
+and may name any field it does write:
+
+```sysl
+struct Options
+    speed: int
+    debug: bool = false
+    name: string = "fast"
+
+val a = Options(3)
+val b = Options(3, debug = true)
+val c = Options(speed = 4, name = "slow")
+
+print(a.speed, a.debug, a.name)
+print(b.debug, c.speed, c.debug, c.name)
+```
+
+```output
+3 false fast
+true 4 false slow
+```
+
+Every rule is the parameter's:
+
+- **A default is evaluated at each construction that leaves the field out**, not once — a default
+  that calls a function calls it every time.
+- **It is read in the declaring module's terms, with nothing local in scope**, so it means the same
+  from every module that builds the struct, and a default of `__LINE__` names the construction's line.
+  What it names must reach as far as the struct does: a public struct's default may not call a
+  private function.
+- **Once one field has a default, every field after it has one**, since positional values fill the
+  fields in order.
+- **A generic struct's default is read at the type arguments the construction fixed** (`count: int =
+  0`, `spare: Option[T] = None`), and a type parameter is never inferred from a default — only from
+  the values written.
+- **A variant's payload fields take defaults the same way** (`Circle(r: int, filled: bool = false)`
+  is built as `Circle(2)`). A union's fields do not: a union is built from the one field a
+  construction names, so there is no field left out for a default to stand in for.
+
+What a construction cannot leave out is named, as a call's missing argument is:
+
+```sysl
+struct Options
+    speed: int
+    debug: bool = false
+
+val a = Options(debug = true)
+```
+
+```error
+struct 'Options' was given no value for 'speed', and that field declares no default
+```
+
+A pattern still names every field (`Options(s, d)`); a default is about building a value, not about
+taking one apart.
 
 ### A property
 
@@ -3478,7 +3651,7 @@ print(r.perimeter())
 ```
 
 ```error
-'perimeter' is a property of 'R' — read it as 'value.perimeter', without '()'
+'perimeter' is a property of 'R': write 'r.perimeter'
 ```
 
 **That is what makes the choice a piece of documentation rather than a preference.** A property reads

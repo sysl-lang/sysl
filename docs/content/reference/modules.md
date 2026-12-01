@@ -183,6 +183,11 @@ constant 'Limit' is already declared
 ```
 
 — and two public declarations of one spelling anywhere in the module, which every file may write.
+**The refusal points at the second and names the first**: a note under it says where that one is,
+as `= note: previously declared at host.sysl:3:1`, in whichever file of the module it was written.
+Every refusal of a name declared twice carries it — a member, a field, an implementation, an import
+the module's own declaration contends with — since the earlier one may be in a file the reader does
+not have open.
 
 **An enum's variant is not a declaration of its spelling here, so a private struct does not shadow
 one.** A struct and a variant of one name never contended — they coexist in one file, and at each use

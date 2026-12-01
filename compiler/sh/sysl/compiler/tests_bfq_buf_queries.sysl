@@ -1,0 +1,239 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+
+// **The questions a `Buf` answers about its elements** -- `contains`, `index_of`, `last_index_of`,
+// `starts_with` and `ends_with`, given to a buffer whose element type has `==` and answered by the
+// `sysl.slices` function of the same name over `view()`. `library/buf.md § Asking what it holds` is
+// the spec. Each claim is a whole program built against the library, run at -O0 and at the default
+// level, with what it printed and its status both asserted.
+
+private bfq_ready() -> bool = std_root().is_ok() && clang_available()
+
+private bfq_run(text: string, level: string) -> (Status, string, string)
+    val root = make_temp_dir("sysl-bfq").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (Status.Exited(-1), "", failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> (Status.Exited(-1), "", "the program that was built could not be run")
+        Ok(out) -> (out.status, out.text, out.err.unwrap_or(""))
+end bfq_run
+
+private bfq_prints(text: string, printed: string)
+    if !bfq_ready() then return
+
+    for level in ["0", DefaultOptimization]
+        val (state, out, err) = bfq_run("import sysl.buf.{Buf, buf}\n\n" + text, level)
+
+        assert_eq(err, "")
+        assert_eq(out, printed)
+        assert(state == Status.Exited(0), s"-O$level stopped with $state")
+end bfq_prints
+
+// `line` counts the import and the blank line `bfq_prints` would have put above the program, which
+// this one puts there too.
+private bfq_refused(text: string, message: string, line: int, col: int)
+    if !bfq_ready() then return
+
+    val (_, _, err) = bfq_run("import sysl.buf.{Buf, buf}\n\n" + text, "0")
+    val head = s"error: $message\n"
+    val at = s"/main.sysl:$line:$col\n"
+
+    assert(err.contains(head), s"expected\n$head\nin\n$err")
+    assert(err.contains(at), s"expected\n$at\nin\n$err")
+    assert_eq(err.count_of("error: "), 1)
+end bfq_refused
+
+// -- contains -------------------------------------------------------------------------------------
+
+@test("Buf.contains finds an element at the front, the middle and the back")
+bfq_contains_hit()
+    bfq_prints(raw"""
+        var b: Buf[int] = buf()
+        for i in 1..5 do b.push(i * 10)
+        print(b.contains(10), b.contains(30), b.contains(50))
+        """, "true true true\n")
+
+@test("Buf.contains answers false for a value it does not hold")
+bfq_contains_miss()
+    bfq_prints(raw"""
+        var b: Buf[int] = buf()
+        for i in 1..5 do b.push(i * 10)
+        print(b.contains(0), b.contains(35), b.contains(60))
+        """, "false false false\n")
+
+@test("Buf.contains on an empty buffer is false")
+bfq_contains_empty()
+    bfq_prints(raw"""
+        var b: Buf[int] = buf()
+        print(b.contains(0))
+        b.push(7)
+        b.clear()
+        print(b.contains(7))
+        """, "false\nfalse\n")
+
+@test("Buf.contains on a buffer in zeroed storage, never given any, is false")
+bfq_contains_never_given_storage()
+    bfq_prints(raw"""
+        import sysl.raw.ptr_cast
+
+        extern "calloc" c_calloc(n: usize, size: usize) -> *u8
+        extern "free" c_free(p: *u8)
+
+        struct Holder
+            items: Buf[int]
+
+        val h: *Holder = ptr_cast(c_calloc(1, sizeof(Holder)))
+        print(h.items.contains(0), h.items.index_of(0), h.items.starts_with([]))
+        c_free(ptr_cast(h))
+        """, "false None true\n")
+
+@test("Buf.contains searches the count, not the storage: a truncated element is not found")
+bfq_contains_past_the_count()
+    bfq_prints(raw"""
+        var b: Buf[int] = buf()
+        for i in 1..4 do b.push(i)
+        b.truncate(2)
+        print(b.contains(2), b.contains(3), b.contains(4), b.cap() >= 4)
+        """, "true false false true\n")
+
+@test("Buf.contains over strings compares their text, not their addresses")
+bfq_contains_strings()
+    bfq_prints(raw"""
+        import sysl.text.join
+
+        var b: Buf[string] = buf()
+        b.push("ada")
+        b.push(join(["gr", "ace"], ""))
+        val wanted = "lovelace grace"
+        print(b.contains("grace"), b.contains(wanted[9..<14]), b.contains("Ada"), b.contains(""))
+        """, "true true false false\n")
+
+@test("Buf.contains over a user struct goes through its own impl Eq")
+bfq_contains_user_eq()
+    bfq_prints(raw"""
+        struct Key
+            name: string
+            hits: int
+
+        // Two keys are the same key whatever their counts say.
+        impl Eq for Key
+            eq(self, rhs: Key) -> bool = self.name == rhs.name
+
+        var b: Buf[Key] = buf()
+        b.push(Key("a", 1))
+        b.push(Key("b", 2))
+        print(b.contains(Key("b", 99)), b.contains(Key("c", 2)))
+        """, "true false\n")
+
+@test("Buf.contains over a bare enum uses the == it already has")
+bfq_contains_bare_enum()
+    bfq_prints(raw"""
+        enum Color
+            Red
+            Green
+            Blue
+
+        var b: Buf[Color] = buf()
+        b.push(Color.Red)
+        b.push(Color.Blue)
+        print(b.contains(Color.Blue), b.contains(Color.Green))
+        """, "true false\n")
+
+@test("Buf.contains through a &Buf and from a generic function bounded by Eq")
+bfq_contains_generic_and_shared()
+    bfq_prints(raw"""
+        holds[T: Eq](b: Buf[T], x: T) -> bool = b.contains(x)
+        holds_shared[T: Eq](b: &Buf[T], x: T) -> bool = b.contains(x)
+
+        val b: &Buf[int] = buf()
+        b.push(4)
+        val s: Buf[string] = buf()
+        s.push("x")
+        print(b.contains(4), holds_shared(b, 4), holds_shared(b, 5), holds(s, "x"), holds(s, "y"))
+        """, "true true false true false\n")
+
+@test("Buf.contains and the sysl.slices free function of the same name live side by side")
+bfq_contains_beside_the_free_function()
+    bfq_prints(raw"""
+        import sysl.slices.contains
+
+        var b: Buf[int] = buf()
+        b.push(3)
+        print(b.contains(3), contains(b.view(), 3), contains([1, 2], 3))
+        """, "true true false\n")
+
+// -- index_of and last_index_of -------------------------------------------------------------------
+
+@test("Buf.index_of and last_index_of: the first and the last of a repeated value")
+bfq_index_of_repeated()
+    bfq_prints(raw"""
+        var b: Buf[int] = buf()
+        for x in [5, 1, 5, 2, 5] do b.push(x)
+        print(b.index_of(5), b.last_index_of(5), b.index_of(2), b.last_index_of(2))
+        """, "Some(0) Some(4) Some(3) Some(3)\n")
+
+@test("Buf.index_of and last_index_of answer None for a miss and on an empty buffer")
+bfq_index_of_none()
+    bfq_prints(raw"""
+        var b: Buf[string] = buf()
+        print(b.index_of("a"), b.last_index_of("a"))
+        b.push("a")
+        print(b.index_of("b"), b.last_index_of("b"), b.index_of("a"))
+        """, "None None\nNone None Some(0)\n")
+
+// -- starts_with and ends_with --------------------------------------------------------------------
+
+@test("Buf.starts_with and ends_with: a hit, a miss, an empty affix and one longer than the buffer")
+bfq_affixes()
+    bfq_prints(raw"""
+        var b: Buf[int] = buf()
+        for i in 1..4 do b.push(i)
+        print(b.starts_with([1, 2]), b.starts_with([2]), b.ends_with([3, 4]), b.ends_with([3]))
+        print(b.starts_with([]), b.ends_with([]), b.starts_with([1, 2, 3, 4, 5]), b.ends_with([0, 1, 2, 3, 4]))
+        print(b.starts_with(b.view()), b.ends_with(b.view()))
+        """, "true false true false\ntrue true false false\ntrue true\n")
+
+@test("Buf.starts_with on an empty buffer: only an empty prefix")
+bfq_affixes_empty()
+    bfq_prints(raw"""
+        var b: Buf[string] = buf()
+        print(b.starts_with([]), b.starts_with(["a"]), b.ends_with([]), b.ends_with(["a"]))
+        """, "true false true false\n")
+
+// -- what has no == -------------------------------------------------------------------------------
+
+@test("a Buf of a type with no == is refused contains, naming the bound")
+bfq_contains_refused()
+    bfq_refused("struct Opaque\n    n: int\n\nvar b: Buf[Opaque] = buf()\nprint(b.contains(Opaque(1)))\n",
+                "'sysl.buf.Buf.contains' requires its type parameter 'T' to implement 'Eq', but Opaque does not",
+                7, 9)
+
+@test("a Buf of a type with no == is refused starts_with too, each member naming itself")
+bfq_starts_with_refused()
+    bfq_refused("struct Opaque\n    n: int\n\nvar b: Buf[Opaque] = buf()\nprint(b.starts_with([]))\n",
+                "'sysl.buf.Buf.starts_with' requires its type parameter 'T' to implement 'Eq', but Opaque does not",
+                7, 9)
+
+// A trait of the program's own may not give a `Buf` a member these already are: a trait member may
+// not collide with an inherent one (`reference/declarations.md`). This compiled before the members existed.
+@test("a program's own trait member named contains is refused on a Buf, which has one")
+bfq_trait_member_collides()
+    bfq_refused("trait Has[E]\n    contains(self, x: E) -> bool\n\nimpl[T] Has[T] for Buf[T]\n" +
+                "    contains(self, x: T) -> bool = self.len() == 7\n\nvar b: Buf[int] = buf()\nprint(b.contains(1))\n",
+                "type 'Buf' already has a member named 'contains'", 7, 5)

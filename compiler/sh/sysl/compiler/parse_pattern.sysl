@@ -206,14 +206,19 @@ private parse_named_pattern(p: *Parser, start: Span) -> Buf[Pattern]
     var quoted = false
     var dotted = false
 
+    // The name as the expression it spells, which is what a pinned name opening a range stands for.
+    var path = expr(start, Bad)
+
     loop
         p.peek() match
             Ident(n) ->
                 p.bump()
+                path = extend_path(path, name == "", n, start, p.just_taken())
                 name = if name == "" then n else name + "." + n
                 quoted = false
             QuotedIdent(n) ->
                 p.bump()
+                path = extend_path(path, name == "", n, start, p.just_taken())
                 name = if name == "" then n else name + "." + n
                 quoted = true
             _ -> break
@@ -270,11 +275,7 @@ private parse_named_pattern(p: *Parser, start: Span) -> Buf[Pattern]
         if one_lit.is_some() && !dotted
             parse_range_op(p) match
                 Some(inclusive) ->
-                    val hi = parse_pattern_lit(p) match
-                        Some(e) -> e
-                        None ->
-                            p.want("expression")
-                            expr(p.here(), Bad)
+                    val hi = parse_range_hi(p)
 
                     return one(pattern_of(start.to(p.just_taken()),
                                           RangePattern(conversion_of(name, one_lit.unwrap(), start), hi,
@@ -299,11 +300,7 @@ private parse_named_pattern(p: *Parser, start: Span) -> Buf[Pattern]
         return parse_range_op(p) match
             None -> one(pattern_of(start.to(p.just_taken()), LitPattern(lo)))
             Some(inclusive) ->
-                val hi = parse_pattern_lit(p) match
-                    Some(e) -> e
-                    None ->
-                        p.want("expression")
-                        expr(p.here(), Bad)
+                val hi = parse_range_hi(p)
 
                 one(pattern_of(start.to(p.just_taken()), RangePattern(lo, hi, inclusive)))
     end if
@@ -338,6 +335,17 @@ private parse_named_pattern(p: *Parser, start: Span) -> Buf[Pattern]
             out.push(pattern_of(at, StructPattern(name, fields)))
 
         return out
+    end if
+
+    // `` `LO`..`HI` `` -- a pinned name opening a range: the value it holds is the bound, read as the
+    // expression it spells, exactly as a literal bound is.
+    if quoted
+        parse_range_op(p) match
+            Some(inclusive) ->
+                val hi = parse_range_hi(p)
+
+                return one(pattern_of(start.to(p.just_taken()), RangePattern(path, hi, inclusive)))
+            None -> ()
     end if
 
     val at = start.to(p.just_taken())
@@ -399,14 +407,64 @@ private parse_literal_pattern(p: *Parser, start: Span) -> Pattern
     parse_range_op(p) match
         None -> pattern_of(start.to(p.just_taken()), LitPattern(lo))
         Some(inclusive) ->
-            val hi = parse_pattern_lit(p) match
-                Some(e) -> e
-                None ->
-                    p.want("expression")
-                    expr(p.here(), Bad)
+            // The far bound is read before the span is taken, so the pattern covers it.
+            val hi = parse_range_hi(p)
 
             pattern_of(start.to(p.just_taken()), RangePattern(lo, hi, inclusive))
 end parse_literal_pattern
+
+// The far end of a range, after its `..` or `..<`: a pinned name, or a literal.
+private parse_range_hi(p: *Parser) -> Expr
+    val pinned = parse_pinned_bound(p)
+
+    if pinned.is_some() then return pinned.unwrap()
+
+    parse_pattern_lit(p) match
+        Some(e) -> e
+        None ->
+            p.want("expression")
+            expr(p.here(), Bad)
+end parse_range_hi
+
+// `` `HI` `` or `` m.`HI` `` -- a name whose last part is quoted, as the expression it spells. `None`,
+// taking nothing, where what stands here is not one.
+private parse_pinned_bound(p: *Parser) -> Option[Expr]
+    var last: usize = 0
+
+    loop
+        if !names_a_name(p.peek_at(last)) then return None
+        if !p.kw_at(last + 1, ".") || !names_a_name(p.peek_at(last + 2)) then break
+
+        last += 2
+
+    p.peek_at(last) match
+        QuotedIdent(_) -> ()
+        _ -> return None
+
+    val start = p.here()
+    var path = expr(start, Bad)
+    var i: usize = 0
+
+    loop
+        val n = p.peek() match
+            Ident(x) -> x
+            QuotedIdent(x) -> x
+            _ -> ""
+
+        p.bump()
+        path = extend_path(path, i == 0, n, start, p.just_taken())
+
+        if i == last then break
+
+        p.bump()
+        i += 2
+
+    Some(path)
+end parse_pinned_bound
+
+// One more part of a dotted name, as the expression the name so far spells.
+private extend_path(path: Expr, first: bool, n: string, start: Span, at: Span) -> Expr =
+    if first then expr(at, Ident(n)) else expr(start.to(at), Field(path, n, at))
 
 // The literal a one-part pattern holds, where it is one.
 literal_of(p: Pattern) -> Option[Expr] = *p.kind match

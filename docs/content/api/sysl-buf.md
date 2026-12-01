@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for Frozen[T]](#display-for-frozent) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for Frozen[T]](#display-for-frozent) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -300,6 +300,25 @@ buffers are refused the call at compile time.
 |---|---|---|
 | `spare` | `spare(self) -> []T` | The slots past `len()`, as a slice of `cap() - len()` -- the room a writer may fill. |
 | `set_len` | `set_len(self, n: usize)` | The length set to `n`, taking the slots between the old length and `n` as the elements they already hold. |
+
+### Buf[T]
+
+```sysl
+impl[T: Eq] Buf[T]
+```
+
+The questions a buffer answers about the values it holds, for an element type with `==`. Each is
+the `sysl.slices` function of the same name asked of `view()`, so a `Buf` and
+the slice it holds answer alike, and only the live elements are searched -- never the slots past
+`len()` the storage still has.
+
+| Member | Signature | Description |
+|---|---|---|
+| `contains` | `const contains(self, x: T) -> bool` | Whether `x` is one of the elements. |
+| `index_of` | `const index_of(self, x: T) -> Option[usize]` | The index of the first element equal to `x`, or `None` when there is none. |
+| `last_index_of` | `const last_index_of(self, x: T) -> Option[usize]` | The index of the last element equal to `x`, or `None` when there is none. |
+| `starts_with` | `const starts_with(self, prefix: []const T) -> bool` | Whether the elements begin with `prefix`. |
+| `ends_with` | `const ends_with(self, suffix: []const T) -> bool` | Whether the elements end with `suffix`. |
 
 ### Debug for Buf[T]
 

@@ -1348,11 +1348,15 @@ struct PackageSources
     // as `lib_features` is (`options.sysl`).
     root_options: Buf[string]
     lib_options: Buf[(string, Buf[string])]
+
+    // Each `@tests` file of a dependency, left unread, so that an import of a name only one declares
+    // is told so (`dependency_tests.sysl`).
+    withheld_tests: Buf[WithheldTests]
 end PackageSources
 
 // A project that depends on nothing, which is what an empty `dependencies` block means.
 no_package_sources() -> PackageSources =
-    PackageSources(buf(), buf(), buf(), buf(), buf(), buf(), "", buf(), buf())
+    PackageSources(buf(), buf(), buf(), buf(), buf(), buf(), "", buf(), buf(), buf())
 
 // The option declarations one `--lib` root's files are read with.
 lib_option_lines(s: &PackageSources, dir: string) -> Buf[string]
@@ -1602,7 +1606,18 @@ package_sources(root: string, m: &Manifest, t: Target) -> Result[PackageSources,
         for j in 0..<found.len()
             val src = found[j].src
 
-            if header_says_tests(src) then continue
+            if header_says_tests(src)
+                val written = header_module(src)
+
+                if written.is_some()
+                    var shown = basename(src.name)
+
+                    if !found[j].dir.is_empty() then shown = s"${joined(found[j].dir, "/")}/$shown"
+
+                    out.withheld_tests.push(WithheldTests(package_qualify(p.canonical, written.unwrap()),
+                                                          shown, src))
+
+                continue
 
             val parsed = parse_kept(src, t, gated, valued)
 
@@ -1611,11 +1626,40 @@ package_sources(root: string, m: &Manifest, t: Target) -> Result[PackageSources,
 
             var unit = parsed.program
 
+            // **A dependency is reached by naming its modules, so every file of it is in one**, as
+            // `build-lib` holds a library's own tree to. A file declaring none is in the anonymous root
+            // module, which no consumer can name and whose names would be the consumer's own; one that
+            // begins a program is told so, being a second beginning in every program depending on it.
+            if unit.module_name.is_none()
+                val shown = package_shown(p.manifest, p.canonical)
+                var file = basename(src.name)
+
+                if !found[j].dir.is_empty() then file = s"${joined(found[j].dir, "/")}/$file"
+
+                val begins = program_beginning(unit)
+
+                if !begins.is_empty()
+                    return Err(said(Refusal(program_dependency_refusal(shown, file, begins))))
+
+                return Err(said(Refusal(moduleless_dependency_refusal(shown, file))))
+            end if
+
             unit.pkg = theirs
             out.units.push(unit)
 
     Ok(out)
 end package_sources
+
+// The refusal for a dependency that is a program: which package, which of its files begins it and how.
+program_dependency_refusal(shown: string, file: string, begins: string) -> string =
+    s"'$shown' is a program (its $file $begins), so it cannot be a dependency — move what others " +
+    "need into a library package, and have the program depend on it too"
+
+// The refusal for a file of a dependency that declares no module.
+moduleless_dependency_refusal(shown: string, file: string) -> string =
+    s"'$shown' is a dependency, and its $file declares no module — a library is reached by naming " +
+    "its modules, so each of its files belongs in a module's directory, under that directory's " +
+    "'module' line"
 
 // Whether a file's header says `@tests`, asked of its text alone, so that a test file is known for one
 // before it is lexed. The header is a `module` line and the annotation lines under it, with blank lines

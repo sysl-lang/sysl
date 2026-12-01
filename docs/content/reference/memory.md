@@ -1409,7 +1409,8 @@ passed to a parameter the callee keeps, captured by a closure that escapes, or a
 that escapes (resolved as a fixed point over the function's locals). Indexing, iterating, sub-slicing
 into a local that stays local, comparing and passing to a callee that only reads allocate nothing.
 Field by field: a callee storing `s.a` lets out the view in `s.a` and not the one in `s.b` — of a
-struct built where it is passed (`keep(Pair(xs[0..<2], ys[0..<2]))`), since one bound to a name first
+struct built where it is passed (`keep(Pair(xs[0..<2], ys[0..<2]))`), or bound to a local never
+assigned again nor lent by address (`val pr = Pair(…)` then `keep(pr)`), since a local assigned again
 is a single value that lets out everything it views — and a
 result whose type cannot hold a view is not taken for one. An element read out of a view is a copy:
 a callee that keeps the strings of a `[]string`, or answers one of them, lets out what those strings

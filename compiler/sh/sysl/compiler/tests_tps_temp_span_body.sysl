@@ -1,0 +1,141 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.remove_dir_all
+import sysl.process.capture
+
+// **A promoted temporary belongs to the body that made it.** The escape analysis gives a temporary
+// array whose view outlives its statement storage of its own, and names it by its span -- two byte
+// offsets into a file, which name no file. Read for the whole program, a slice in another file at
+// the same offsets was lowered as that temporary too: the view it sliced was stored as the one
+// element of a counted buffer of length 0, and the slice trapped (`range 0..<3 out of bounds for
+// length 0`), or read garbage. Each case below puts a promoted temporary in one body and an ordinary
+// slice of a view at exactly the same offsets in another file, and runs the program.
+//
+// The cells: the slice a part (`[0..<3]`) or the whole (`[..]`); the two bodies in two modules or in
+// two files of one module. Beside them, the temporaries a body still promotes once the answer is per
+// body: the entry file's statements (settled under the empty name), a generic instantiated twice, a
+// closure, and a method. A collision inside ONE body (a default argument written in another file) is not
+// built: the lowering also asks that the slice's base be an array computed in place, which a view
+// never is.
+
+// What the program of these files prints, or what the build said.
+private tps_ran(files: Buf[(string, string, string)]) -> string
+    val root = im_write(files)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end tps_ran
+
+// A comment line of exactly `n` bytes, newline included (`n` at least 3).
+private tps_line(n: usize) -> string
+    var s = "//"
+
+    while s.len + 1 < n
+        s = s + "-"
+
+    s + "\n"
+end tps_line
+
+// The two prefixes, one padded with a comment line, so that each prefix and the text after it on
+// its last line end at the same offset: an expression written next on both is then the same span.
+private tps_aligned(pa: string, la: string, pb: string, lb: string) -> (string, string)
+    var a = pa
+    var b = pb
+
+    if a.len + la.len < b.len + lb.len && b.len + lb.len - a.len - la.len < 3 then b = b + tps_line(3)
+    if b.len + lb.len < a.len + la.len && a.len + la.len - b.len - lb.len < 3 then a = a + tps_line(3)
+    if a.len + la.len < b.len + lb.len then a = a + tps_line(b.len + lb.len - a.len - la.len)
+    if b.len + lb.len < a.len + la.len then b = b + tps_line(a.len + la.len - b.len - lb.len)
+
+    assert_eq(a.len + la.len, b.len + lb.len)
+    (a, b)
+end tps_aligned
+
+private tps_main() -> string =
+    "import sysl.buf.{Buf, buf}\nvar bbb: Buf[u8] = buf()\nfor i in 1..<5 do bbb.push(u8(i))\n"
+
+// `keep` in `ka` (file `fa`) promotes `three(bbb)<cut>`; `look` in `kb` (file `fb`) slices a view by
+// `bbb.view()<cut>` at the same offsets. Both cuts must be the same length.
+private tps_pair(ka: string, fa: string, kb: string, fb: string, cut: string, main: string) -> string
+    val lead = "    val out: []const u8 = "
+    val head_a = s"module $ka\nimport sysl.buf.Buf\n\nkeep(bbb: Buf[u8]) -> []const u8\n"
+    val head_b = s"module $kb\nimport sysl.buf.Buf\n\nlook(bbb: Buf[u8]) -> []const u8\n"
+    val heads = tps_aligned(head_a, lead, head_b, lead)
+    val a = heads.0 + lead + s"three(bbb)$cut\n    out\n\nthree(b: Buf[u8]) -> [3]u8 = [b[0], b[1], 9]\n"
+    val b = heads.1 + lead + s"bbb.view()$cut\n    out\n"
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", tps_main() + main))
+    fs.push((ka, fa, a))
+    fs.push((kb, fb, b))
+    tps_ran(fs)
+end tps_pair
+
+@test("tps: a slice of a view at the same offsets as another module's promoted temporary is a slice")
+tps_part_two_modules()
+    assert_eq(tps_pair("ma", "a.sysl", "mb", "b.sysl", "[0..<3]",
+                       "val k = ma.keep(bbb)\nval l = mb.look(bbb)\nprint(s\"${k[0]} ${k[2]} ${l.len} ${l[2]}\")\n"),
+              "1 9 3 3\n")
+
+@test("tps: a whole view sliced at the same offsets as another module's promoted temporary keeps its length")
+tps_whole_two_modules()
+    assert_eq(tps_pair("ma", "a.sysl", "mb", "b.sysl", "[..]",
+                       "val k = ma.keep(bbb)\nval l = mb.look(bbb)\nprint(s\"${k.len} ${k[1]} ${l.len} ${l[3]}\")\n"),
+              "3 2 4 4\n")
+
+@test("tps: two files of one module: one body's promoted temporary is not the other's slice")
+tps_part_one_module()
+    assert_eq(tps_pair("mm", "a.sysl", "mm", "b.sysl", "[0..<3]",
+                       "val k = mm.keep(bbb)\nval l = mm.look(bbb)\nprint(s\"${k[1]} ${l.len} ${l[0]}\")\n"),
+              "2 3 1\n")
+
+// The entry file's statements hand `mc.three(bbb)[..]` to `hold`, which keeps it in module storage;
+// `look` in `mc` slices a view at the same offsets. The entry's temporaries are settled under the
+// empty name (`temporaries_main`), and both answers must still read right.
+@test("tps: the entry file's kept temporary and a function's slice at the same offsets both read right")
+tps_entry_and_function()
+    val lead_m = "mc.hold("
+    val lead_c = "    val out: []const u8 = "
+    val head_c = "module mc\nimport sysl.buf.Buf\n\nlook(bbb: Buf[u8]) -> []const u8\n"
+    val heads = tps_aligned(tps_main(), lead_m, head_c, lead_c)
+    val main = heads.0 + lead_m + "mc.three(bbb)[..])\nval l = mc.look(bbb)\n" +
+        "print(s\"${mc.held.len} ${mc.held[2]} ${l.len} ${l[2]}\")\n"
+    val c = heads.1 + lead_c + "bbb.view()[0..<3]\n    out\n\nthree(b: Buf[u8]) -> [3]u8 = [b[0], b[1], 9]\n\n" +
+        "var held: []const u8 = []\n\nhold(s: []const u8)\n    held = s\n"
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", main))
+    fs.push(("mc", "c.sysl", c))
+    assert_eq(tps_ran(fs), "3 9 3 3\n")
+
+// The bodies that make a promoted temporary under names of their own: two instances of a generic, a
+// closure, and a method. Each answer is read after its body returned.
+@test("tps: a temporary promoted in a generic's instances, a closure and a method is read after return")
+tps_named_bodies()
+    val g = "module mg\n\npick[T](x: T) -> [2]T = [x, x]\n\nkeep_g[T](x: T) -> []const T\n" +
+        "    val out: []const T = pick(x)[..]\n    out\n\nvia_closure() -> []const int\n" +
+        "    val f = (n: int) -> pick(n)[..]\n    f(7)\n\nstruct Holder\n    n: int\n\n" +
+        "    get(self) -> []const int = pick(self.n)[..]\n\nvia_method() -> []const int = Holder(4).get()\n"
+    val main = "val g1 = mg.keep_g(5)\nval g2 = mg.keep_g(u8(3))\n" +
+        "print(s\"${g1[1]} ${g2[0]} ${g1.len} ${mg.via_closure()[1]} ${mg.via_method()[0]}\")\n"
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", main))
+    fs.push(("mg", "g.sysl", g))
+    assert_eq(tps_ran(fs), "5 3 2 7 4\n")
