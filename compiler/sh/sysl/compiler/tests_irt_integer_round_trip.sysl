@@ -14,7 +14,8 @@ import sysl.process.capture
 // after the frame has ended -- through module storage, an answer, a callee's store, an out-parameter,
 // a field through a parameter, arithmetic and a generic (built, never run: what a dead frame reads is
 // undefined); each pointer shape beside it refused; a `ptr_cast` of a pointer refused where it is
-// stored. Skipped: a function pointer through an integer, pinned in `tests_kso_keeps_sound.sysl`
+// stored; the integer passed through a system-call wrapper and through an inline assembly output
+// (run). Skipped: a function pointer through an integer, pinned in `tests_kso_keeps_sound.sysl`
 // (`kso_cast_function_pointer`); a nested function and a build-lib split, which change nothing a
 // rule that follows no integer reads.
 
@@ -269,3 +270,77 @@ irt_pointer_cast_keeps_provenance()
 
         mark()
         """, "a local of 'mark', and it is stored in 'top', which outlives 'mark'")
+
+// -- through a system-call wrapper and inline assembly --------------------------------------------
+
+// An inline assembly arm that copies `n` into `r`, on every host this suite runs on.
+private irt_copy() -> string = raw"""
+        asm
+            [x86_64]
+                "movq {n}, {r}"
+                in n : reg
+                out r : reg
+            [aarch64]
+                "mov {r}, {n}"
+                in n : reg
+                out r : reg
+            [thumb, riscv64, riscv32, craft, wasm32] unavailable "a host test"
+    """
+
+// cstd's shape: one wrapper every system call goes through, a frame's address handed to one call and
+// module storage's address turned back from another call's answer.
+@test("a frame's address handed to a system-call wrapper whose answer another caller turns back is accepted")
+irt_svc_wrapper_accepted()
+    irt_prints(raw"""
+        import sysl.raw.ptr_cast
+
+        var store: u64 = 41
+        var current: usize = 0
+
+        svc(nr: u64, a0: u64, n: u64) -> u64
+            var r: u64 = 0
+        """ + irt_copy() + raw"""
+            r
+
+        call(nr: u64, a0: u64 = 0, a1: u64 = 0) -> u64 = svc(nr, a0, a1)
+
+        brk(to: usize) -> usize = usize(call(214, 0, u64(to)))
+
+        peek() -> u64
+            val p: *u64 = ptr_cast(current)
+
+            *p
+
+        mask()
+            var bits: u64 = 1
+
+            call(135, u64(usize(&bits)))
+
+        main()
+            mask()
+            current = brk(usize(&store))
+            print(peek())
+        """, "41\n")
+
+@test("an inline assembly output copied from a frame's address and stored in module storage is accepted")
+irt_asm_output_accepted()
+    irt_prints(irt_stack() + raw"""
+        launder(n: usize) -> usize
+            var r: usize = 0
+        """ + irt_copy() + raw"""
+            r
+
+        record(n: usize)
+            top = launder(n)
+
+        mark()
+            var marker = 7
+
+            top = launder(usize(&marker))
+            record(usize(&marker))
+
+        main()
+            mark()
+            print(top > 0)
+            if top == 0 then print(peek())
+        """, "true\n")
