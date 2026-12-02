@@ -473,6 +473,30 @@ struct Embedded
 - **The order is the paths' bytes**, with `/` between their parts on every host — `B.c` before
   `a.c`, `sub-1.c` before `sub/x.c` — so the list is the same on every machine, whatever order a
   filesystem hands its entries out in.
+- **`files.find(path)` is the bytes of the entry whose path is exactly `path`**, as an
+  `Option[[]const u8]`: `None` for a path no entry has. The order above is what makes it a binary
+  search, with no allocation, so it runs on a bare target. A prefix (`sub` for `sub/x.c`)
+  and a path of another case are not matches. A list built some other way and not sorted by the path's
+  bytes gets an unspecified answer, which is the caller's own lookout.
+
+```sysl
+// lookup by path
+import sysl.raw.str_cast
+
+val files = embed_dir(".", glob = "*.sysl")
+
+files.find("main.sysl") match
+    Some(b) -> print(str_cast(b[3..<9]))
+    None -> print("missing")
+
+print(files.find("main").is_none())
+```
+
+```output
+lookup
+true
+```
+
 - **The pattern is [`sysl.path.matches`](/library/path/)'s**, read against that path: `*` stays in
   one directory and `**` crosses any number, so `glob = "*.c"` is the top level and
   `glob = "**/*.c"` is every depth. With no `glob`, every file at any depth is listed.
