@@ -2341,6 +2341,96 @@ print(halves())
 a closure lets its capture 'all' outlive the call (it is passed to 'spawn', where the scope that lent it holds it until the 'scope' call returns), and 'all' holds a view of 'v', a local of 'call' — a thread started on a scope may borrow only storage that outlives the 'scope' call, and 'v' does not; declare 'v' before 'scope'
 ```
 
+### A scoped thread may be lent a reference
+
+**A closure written where `scope`'s `spawn` takes it may capture a `&T`, a `Buf`, a `Map`, a view of
+references or strings, and a struct or tuple of them**, beside what it could capture before. It is
+not handed a `&sync` copy of any of it: it is **lent** what those reach, for as long as the closure is
+held, which is until the `scope` call that ran it returns.
+
+```sysl
+import sysl.container.{Map, map}
+import sysl.threads.scope
+
+struct Tables
+    names: Map[string, int]
+
+lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+
+val t: &Tables = Tables(map())
+t.names.put("f", 1)
+t.names.put("g", 2)
+
+val r: int = scope((s) ->
+    val a = s.spawn(() -> lookup(t, "f"))
+    val b = s.spawn(() -> lookup(t, "g"))
+    a.join() + b.join())
+
+print(r)
+```
+
+```output
+3
+```
+
+- **What is read may be kept.** A reference read out of a lent graph is an ordinary `&T`: a child may
+  push it into a `Buf` of its own, answer it from `join`, and the caller holds it after the scope with
+  its count right.
+- **Every count change on what a lend reaches is atomic while the lend lasts**, and plain again after
+  it: the objects the captures reach are marked when the child's closure is made and unmarked when it
+  is let go of, after the scope has joined the child. A lend inside a lend leaves the outer one's
+  marks alone. A program that lends nothing is compiled exactly as it was; one that lends compiles the
+  standard module's bodies itself, so that every one of them asks about the mark.
+- **What the lent graph reaches through a trait object or a closure is lent too**, and a `&Fn` in it
+  may be called. An `Atomic`, a `Mutex` or a `@guards` field it holds is written through its members
+  as it is in a `&sync T`.
+- **Nothing a lent reference reaches may be written while the scope runs** — by a child, by the scope's
+  body, or by anything either calls. The compiler does not refuse such a write yet; one is a data race.
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.threads.scope
+
+struct Node
+    name: string
+
+val all: Buf[&Node] = buf()
+all.push(Node("a"))
+all.push(Node("b"))
+
+val kept: Buf[&Node] = scope((s) -> s.spawn(() ->
+    val mine: Buf[&Node] = buf()
+    for n in all do if n.name == "b" then mine.push(n)
+    mine).join())
+
+all.push(Node("c"))
+print(kept.len(), kept[0].name, all.len())
+```
+
+```output
+1 b 3
+```
+
+**A lent value handed to C goes only through a parameter C cannot write through** — a `*const T` or a
+`[]const T`; anything else is refused, since C could change what the other threads are reading:
+
+```sysl
+import sysl.threads.scope
+
+extern memset(p: *u8, c: i32, n: usize) -> *u8
+
+struct Rec
+    data: [8]u8
+
+val r: &Rec = Rec([65; 8])
+
+scope((s) -> s.spawn(() -> memset(&r.data[0], 0, 8)).join())
+```
+
+```error
+'r' is lent to the threads of this scope, and the C function 'memset' is handed it through 'p', a '*byte' it may write through while they read it. Declare the parameter a '*const' pointer or a '[]const' view, or hand C a copy
+```
+
 ## A destructor
 
 **`impl Drop for T` says what a type does when the last reference to one of its values goes.** It

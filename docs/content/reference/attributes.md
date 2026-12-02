@@ -258,7 +258,7 @@ reads a field of it: every view in its own storage, at any depth, is stored with
 every other field is asked as anything a `&sync Fn` captures is. So a matrix — a view of its elements
 and the scalars that say how to read them — goes to a child as the bare view does, and the child's
 writes through it are the caller's once the scope closes. A `string` or a `&T` beside the view is
-still refused, by its field's name.
+lent with it ([memory](/reference/memory/#a-scoped-thread-may-be-lent-a-reference)).
 
 ```sysl
 import sysl.buf.{Buf, buf}
@@ -302,9 +302,13 @@ print(b.view()[0] + b.view()[3])
 50
 ```
 
-Only a closure written at the argument borrows; the same capture anywhere else — a `&sync Fn`
-parameter, a member that is only `@crossing`, a closure made earlier and handed in — is refused as it
-always was. So are a `&T`, a `string`, a `Buf`, and a view whose elements cannot be shared:
+**A `&T`, a `Buf`, a `Map`, a view of references or of strings, and a struct of them are lent** to a
+closure written at the argument: every count on what they reach changes atomically until the closure
+is let go of ([memory](/reference/memory/#a-scoped-thread-may-be-lent-a-reference)).
+
+Only a closure written at the argument borrows or is lent; the same capture anywhere else — a
+`&sync Fn` parameter, a member that is only `@crossing`, a closure made earlier and handed in — is
+refused as it always was:
 
 ```sysl
 import sysl.buf.{Buf, buf}
@@ -327,7 +331,9 @@ struct Runner
 
 first(ws: []string) -> int
     Runner(0).scope((s) ->
-        s.spawn(() -> print(ws[0]))
+        val f: &sync Fn() -> unit = () -> print(ws[0])
+
+        s.spawn(f)
         0)
 ```
 

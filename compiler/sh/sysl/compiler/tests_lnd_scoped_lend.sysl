@@ -1,0 +1,482 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.cstring
+
+// A scoped child lent a counted reference (`docs/design/scoped-lend.md`; `closure.sysl`'s
+// `lent_closure_base`, `emit_lend.sysl`, `arc_runtime.sysl`'s `arc_lend`). Every program here is built
+// and run, because what is tested is a count changed by two threads at once.
+//
+// The axes and their cells: what is lent (a `&T`, a `Buf`, a `Map`, a struct holding a string, a
+// `Buf[u8]` whose bodies the standard module's artifact would have held, a `weak T`, a trait object, a
+// closure, an `Atomic`, a `Mutex`); how deep (one lend, a lend inside a child of the same object, a
+// lend of the same object from the scope's body inside a scope); what a child does with what it read
+// (reads, keeps it past the scope, upgrades it while another thread lets go of it, calls it, writes
+// through an `Atomic` or a `Mutex`, hands it to C); how it is checked (the output, the counted heap net
+// zero, the counted shares atomic inside a lend, ThreadSanitizer, the emitted text). Skipped: a bare
+// target, where `sysl.threads` is not there to start a scoped child (`@requires(os)`); the short string
+// form, whose owner word a lend reads as every `_maybe` change does; the static check that nothing a
+// lend reaches is written in the scope, which is the design's second stage.
+
+private extern "setenv" lnd_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" lnd_c_unsetenv(name: *u8) -> int
+
+private struct LndRun
+    out: string
+    err: string
+    status: int
+    undefined: string
+
+// The program built -- with `flags` in `SYSL_EXTRA_CFLAGS`, counted where `counted` -- and run.
+private lnd_run(text: string, flags: string = "", counted: bool = true) -> LndRun
+    val root = make_temp_dir("sysl-lnd").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+    val value = cstring(flags)
+
+    if flags != "" then lnd_c_setenv(name.ptr, value.ptr, 1)
+
+    force_retain_counting(counted)
+    force_alloc_counting(counted)
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    force_retain_counting(false)
+    force_alloc_counting(false)
+
+    if flags != "" then lnd_c_unsetenv(name.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return LndRun(failure_text(why), "", -1, "")
+        Ok(_) -> ()
+
+    val undefined = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text
+        Err(_) -> ""
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> LndRun("the program that was built could not be run", "", -1, undefined)
+        Ok(o) -> LndRun(o.text, o.err.unwrap_or(""), shell_status(o.status), undefined)
+end lnd_run
+
+// The program prints `want`, exits 0, frees everything it allocated, and changed counts atomically --
+// which a program whose children touch no lent count would not.
+private lnd_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val run = lnd_run(text)
+
+    assert_eq(run.out, want)
+    assert_eq(run.status, 0, run.err)
+    assert(alloc_count_reported(run.err) == 0, run.err)
+
+    retain_count_reported(run.err) match
+        Some(c) -> assert(c.atomic_retains > 0, run.err)
+        None -> assert(false, s"no count was reported: '${run.err}'")
+end lnd_prints
+
+private lnd_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val run = lnd_run(text, "", false)
+
+    assert_eq(run.status, -1, run.out)
+    assert(run.out.contains(part), run.out)
+end lnd_refused
+
+// The shared declarations: a tree of named nodes, a table of them, and a builder.
+private lnd_tree() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+    import sysl.threads.scope
+
+    struct Ty
+        name: string
+        kids: Buf[&Ty]
+
+    struct Tables
+        types: Map[string, &Ty]
+        order: Buf[string]
+        label: string
+
+    size(t: &Ty) -> int
+        var n = 1
+        for k in t.kids do n += size(k)
+        n
+
+    mk(name: string, depth: int) -> &Ty
+        val t: &Ty = Ty(name, buf())
+        if depth > 0
+            for i in 0..<3 do t.kids.push(mk(s"$name.$i", depth - 1))
+        t
+
+    val tb: &Tables = Tables(map(), buf(), "tables")
+    tb.types.put("a", mk("a", 3))
+    tb.types.put("b", mk("b", 2))
+    tb.order.push("a")
+    tb.order.push("b")
+
+    """
+
+// -- what may be lent -----------------------------------------------------------------------------
+
+@test("lnd_ a '&T' holding a 'Map' is lent to two scoped children, which look it up")
+lnd_ref_of_map()
+    lnd_prints(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+
+        val t: &Tables = Tables(map())
+        t.names.put("f", 1)
+        t.names.put("g", 2)
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() -> lookup(t, "f"))
+            val b = s.spawn(() -> lookup(t, "g"))
+            a.join() + b.join())
+
+        print(r)
+        """, "3\n")
+
+@test("lnd_ a 'Buf' of references and a 'Map' are lent bare, and read by four children")
+lnd_buf_and_map_bare()
+    lnd_prints(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.container.{Map, map}
+        import sysl.threads.{scope, ScopedThread}
+
+        struct Node
+            v: int
+
+        sum(ns: Buf[&Node], m: Map[int, &Node]) -> int
+            scope((s) ->
+                var hs: Buf[ScopedThread[int]] = buf()
+                for k in 0..<4
+                    hs.push(s.spawn(() ->
+                        var t = 0
+                        for i in 0..<1000
+                            for n in ns do t += n.v
+                            t += m.get(k).unwrap().v
+                        t))
+                var all = 0
+                for h in hs do all += h.join()
+                all)
+
+        val ns: Buf[&Node] = buf()
+        val m: Map[int, &Node] = map()
+        for i in 0..<10
+            ns.push(Node(i))
+            m.put(i, ns[i])
+
+        print(sum(ns, m))
+        """, "186000\n")
+
+@test("lnd_ a struct holding a string, a 'Buf' and a 'Map' of trees is lent; one child walks it, one keeps what it read")
+lnd_struct_of_them()
+    lnd_prints(lnd_tree() + raw"""
+        val kept: Buf[&Ty] = scope((s) ->
+            val x = s.spawn(() ->
+                var total = 0
+                for i in 0..<500
+                    for nm in tb.order
+                        total += size(tb.types.get(nm).unwrap())
+                total)
+            val y = s.spawn(() ->
+                val out: Buf[&Ty] = buf()
+                for i in 0..<500
+                    if tb.types.get("a") is Some(t) then out.push(t)
+                out)
+            print(x.join(), tb.label)
+            y.join())
+
+        print(kept.len(), size(kept[0]), kept[499].name)
+        """, "26500 tables\n500 40 a\n")
+
+// What a `Buf[u8]`'s members do is compiled once into the standard module's artifact, with the plain
+// count change. A program that lends lowers those bodies itself (`set_lend_from_source`), so the core
+// two children iterate is counted atomically like everything else the lend reaches.
+@test("lnd_ a 'Buf[u8]', whose members the standard module's artifact holds, is iterated by two children")
+lnd_buf_of_bytes()
+    lnd_prints(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.scope
+
+        val b: Buf[u8] = buf()
+        for i in 0..<200 do b.push(u8(i))
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() ->
+                var t = 0
+                for _ in 0..<200
+                    for x in b do t += int(x)
+                t)
+            val c = s.spawn(() ->
+                var t = 0
+                for _ in 0..<200
+                    for x in b do t += int(x)
+                t)
+            a.join() + c.join())
+
+        print(r)
+        """, "7960000\n")
+
+// -- how deep ---------------------------------------------------------------------------------------
+
+@test("lnd_ a child lends the object its own lend reached to a scope of its own, and the body lends it again")
+lnd_nested_lends()
+    lnd_prints(lnd_tree() + raw"""
+        val n: int = scope((s) ->
+            val z = s.spawn(() ->
+                scope((s2) ->
+                    val w = s2.spawn(() -> tb.types.get("b").unwrap().kids.len())
+                    int(w.join()) + int(tb.label.len)))
+            val inner = scope((s3) -> s3.spawn(() -> size(tb.types.get("a").unwrap())).join())
+            z.join() + inner)
+
+        // The outer lend has ended: the table is written again, with the plain pair.
+        tb.types.put("c", mk("c", 1))
+        print(n, size(tb.types.get("c").unwrap()))
+        """, "49 4\n")
+
+@test("lnd_ what a child kept is counted right after the scope: dropped, rebuilt and let go of")
+lnd_kept_past_scope()
+    lnd_prints(lnd_tree() + raw"""
+        var kept: Buf[&Ty] = scope((s) ->
+            val y = s.spawn(() ->
+                val out: Buf[&Ty] = buf()
+                for i in 0..<100
+                    if tb.types.get("b") is Some(t) then out.push(t)
+                out)
+            y.join())
+
+        tb.types.remove("b")
+        print(kept.len(), kept[0].name, size(kept[99]))
+        kept.clear()
+        print(kept.len(), tb.types.get("b").is_none())
+        """, "100 b 13\n0 true\n")
+
+// -- what a lent graph holds ------------------------------------------------------------------------
+
+@test("lnd_ a trait object, a closure and a 'weak' in the lent graph are walked; the closure is called; an 'Atomic' and a 'Mutex' are written")
+lnd_erased_and_guarded()
+    lnd_prints(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.sync.Atomic
+        import sysl.threads.{scope, Mutex, ScopedThread}
+
+        trait Shape
+            area(self) -> int
+
+        struct Label
+            text: string
+
+        struct Sq
+            side: int
+            tag: &Label
+
+        impl Shape for Sq
+            area(self) -> int = self.side * self.side + int(self.tag.text.len)
+
+        struct Holder
+            shapes: Buf[&Shape]
+            f: &Fn(int) -> int
+            hits: Atomic[int]
+            log: Mutex[Buf[int]]
+            back: weak Label
+
+        val keep: &Label = Label("kept")
+        val lab: &Label = Label("xy")
+        val bonus = 10
+        val h: &Holder = Holder(buf(), (n) -> n + bonus + int(lab.text.len), Atomic(0), Mutex.new(buf()), keep)
+
+        h.shapes.push(Sq(3, lab))
+        h.shapes.push(Sq(4, lab))
+
+        val r: int = scope((s) ->
+            var hs: Buf[ScopedThread[int]] = buf()
+            for k in 0..<4
+                hs.push(s.spawn(() ->
+                    var t = 0
+                    for i in 0..<500
+                        for sh in h.shapes do t += sh.area()
+                        t += h.f(1)
+                        if h.back.get() is Some(l) then t += int(l.text.len)
+                        h.hits.add(1)
+                    h.log.with((b) -> b.push(k))
+                    t))
+            var sum = 0
+            for th in hs do sum += th.join()
+            sum)
+
+        print(r, h.hits.load(), h.log.with((b) -> b.len()), h.f(0))
+        """, "92000 2000 4 12\n")
+
+// `upgrade` of a marked object is a compare-and-swap (`arc_runtime.sysl`'s `arc_lend_weak`): four
+// children take and give back a share of one object through its weak reference at once.
+@test("lnd_ four children upgrade one weak reference and let the share go, racing each other")
+lnd_upgrade_races_release()
+    lnd_prints(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.{scope, ScopedThread}
+
+        struct Obj
+            v: int
+
+        struct Watch
+            w: weak Obj
+
+        val o: &Obj = Obj(5)
+        val wt: &Watch = Watch(o)
+
+        val r: int = scope((s) ->
+            var hs: Buf[ScopedThread[int]] = buf()
+            for _ in 0..<4
+                hs.push(s.spawn(() ->
+                    var t = 0
+                    for _ in 0..<5000
+                        if wt.w.get() is Some(x) then t += x.v
+                    t))
+            var sum = 0
+            for h in hs do sum += h.join()
+            sum)
+
+        print(r, wt.w.get().is_some())
+        """, "100000 true\n")
+
+// -- C --------------------------------------------------------------------------------------------
+
+@test("lnd_ a lent value handed to C through a pointer C may write is refused")
+lnd_extern_refused()
+    lnd_refused(raw"""
+        import sysl.threads.scope
+
+        extern memset(p: *u8, c: i32, n: usize) -> *u8
+
+        struct Rec
+            data: [8]u8
+
+        val r: &Rec = Rec([65; 8])
+
+        scope((s) -> s.spawn(() -> memset(&r.data[0], 0, 8)).join())
+        """, "'r' is lent to the threads of this scope, and the C function 'memset' is handed it through " +
+             "'p', a '*byte' it may write through while they read it. Declare the parameter a '*const' " +
+             "pointer or a '[]const' view, or hand C a copy")
+
+@test("lnd_ a lent value handed to C through a '*const' pointer is read")
+lnd_extern_const_accepted()
+    lnd_prints(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.scope
+
+        extern strnlen(p: *const u8, n: usize) -> usize
+
+        struct Rec
+            data: [8]u8
+            more: Buf[&Rec]
+
+        val r: &Rec = Rec([65; 8], buf())
+
+        val n: usize = scope((s) -> s.spawn(() -> strnlen(&r.data[0], 4) + usize(r.more.len())).join())
+
+        print(n)
+        """, "4\n")
+
+// -- under ThreadSanitizer --------------------------------------------------------------------------
+
+// The test that fails before lending exists: two children hammering lookups in one lent table, each
+// lookup a count change on a key string and an answer, and a third upgrading a weak reference.
+@test("lnd_ children hammering one lent table are a clean ThreadSanitizer run")
+lnd_tsan_is_clean()
+    if xvr_no_library() then return
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return
+    end if
+
+    val run = lnd_run(lnd_tree() + raw"""
+        struct Watch
+            w: weak Ty
+
+        val wt: &Watch = Watch(tb.types.get("a").unwrap())
+
+        val n: int = scope((s) ->
+            val x = s.spawn(() ->
+                var t = 0
+                for _ in 0..<300
+                    for nm in tb.order do t += size(tb.types.get(nm).unwrap())
+                t)
+            val y = s.spawn(() ->
+                var t = 0
+                for _ in 0..<300
+                    if tb.types.get("b") is Some(b) then t += int(b.name.len)
+                t)
+            val z = s.spawn(() ->
+                var t = 0
+                for _ in 0..<300
+                    if wt.w.get() is Some(a) then t += int(a.kids.len())
+                t)
+            x.join() + y.join() + z.join())
+
+        print(n)
+        """, "-fsanitize=thread -g", false)
+
+    assert(run.undefined.contains("__tsan_"), run.undefined)
+    assert_eq(run.out, "17100\n", run.err)
+    assert_eq(run.status, 0, run.err)
+
+// -- what is emitted --------------------------------------------------------------------------------
+
+@test("lnd_ a lent closure carries its record after its captures, and its box marks, drains and closes it")
+lnd_ir_lend_record()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir([("main.sysl", lnd_tree() + raw"""
+        print(scope((s) -> s.spawn(() -> size(tb.types.get("a").unwrap())).join()))
+        """)])
+
+    assert(ir.contains("%struct.$closure1lends = type { ptr, ptr }"), ir)
+    assert(ir.contains("call ptr @arc.lend.open()"), ir)
+    assert(ir.contains("call void @arc.lend.visit(ptr"), ir)
+    assert(ir.contains("call void @arc.lend.drain(ptr"), ir)
+    assert(ir.contains("call void @arc.lend.close(ptr"), ir)
+
+    // The table is lent, so its box keeps the whole header rather than the count alone.
+    assert(ir.contains("%arc.Tables = type { i64, ptr, i64,"), ir)
+
+    // `share.copy` still copies an owner a lend marked, and only one the lend did not.
+    assert(ir.contains("%lent = icmp eq i64 %lentbits, -4611686018427387904"), ir)
+
+@test("lnd_ a program that lends nothing carries none of the lend's runtime")
+lnd_ir_nothing_lent()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir([("main.sysl", raw"""
+        import sysl.threads.scope
+
+        var a = [1, 2, 3, 4]
+        val v = a[..]
+        val w = "hi"
+
+        print(scope((s) -> s.spawn(() -> v[0] + v[3] + int(w.len)).join()))
+        """)])
+
+    assert(!ir.contains("arc.lend"), ir)
+    assert(!ir.contains("lends"), ir)
+    assert(!ir.contains("%lentbits"), ir)

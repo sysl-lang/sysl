@@ -348,9 +348,23 @@ sce_closure_value_refused()
                 0)
         """, sce_head("'v' it captures reaches a '[]int'") + sce_view_tail())
 
-@test("a scoped child capturing a '&T' is refused as a '&sync Fn' is")
-sce_ref_refused()
-    sce_refused(sce_scope("@scoped(f)") + raw"""
+// A `&T`, a `Buf`, a view of references or of strings, and a struct of a view and a string are LENT to
+// a scoped child (`docs/design/scoped-lend.md`): what they reach is marked for the length of the lend.
+@test("a scoped child capturing a '&T' is lent it, and reads it")
+sce_ref_lent()
+    sce_prints(sce_scope("@scoped(f)") + raw"""
+        c(t: &Thing) -> int
+            Runner(0).scope((s) ->
+                s.spawn((u) -> print(t.n))
+                0)
+
+        print(c(Thing(7)))
+        """, "7\n0\n")
+
+// The same capture made at a parameter that is not `@scoped` is a `&sync Fn`'s, and is still refused.
+@test("a closure capturing a '&T' at a parameter that is not scoped is still refused")
+sce_ref_unscoped_refused()
+    sce_refused(sce_scope("") + raw"""
         c(t: &Thing) -> int
             Runner(0).scope((s) ->
                 s.spawn((u) -> print(t.n))
@@ -373,47 +387,60 @@ sce_string_shared()
         """, "x42! 42\n0\n")
 
 // A string beside a view in a struct the child borrows whole is borrowed with it, so nothing copies
-// it, and it is refused as a lent view's string elements are.
-@test("a scoped child capturing a struct of a view and a string is refused")
-sce_lent_struct_string_refused()
-    sce_refused(sce_scope("@scoped(f)") + raw"""
+// it: it is lent, its owner marked for the length of the lend.
+@test("a scoped child capturing a struct of a view and a string is lent both")
+sce_lent_struct_string()
+    sce_prints(sce_scope("@scoped(f)") + raw"""
         struct Pair
             v: []int
             w: string
 
         d(p: Pair) -> int
             Runner(0).scope((s) ->
-                s.spawn((u) -> print(p.w))
+                s.spawn((u) -> print(p.w, p.v[1]))
                 0)
-        """, sce_head("'p.w' it captures reaches a 'string', which owns its bytes through a count " +
-                      "that is not atomic, and nothing copies it on the way here"))
 
-@test("a scoped child capturing a Buf is refused")
-sce_buf_refused()
-    sce_refused(sce_scope("@scoped(f)") + raw"""
+        var a = [1, 2]
+        val n = 9
+        print(d(Pair(a[..], s"w$n")))
+        """, "w9 2\n0\n")
+
+@test("a scoped child capturing a Buf is lent it")
+sce_buf_lent()
+    sce_prints(sce_scope("@scoped(f)") + raw"""
         e(k: Buf[int]) -> int
             Runner(0).scope((s) ->
-                s.spawn((u) -> print(k.len()))
+                s.spawn((u) -> print(k.len(), k[2]))
                 0)
-        """, sce_head("'k' it captures is a 'Buf[int]', which is shared through a count " +
-                      "that is not atomic. Hold its elements as a '&sync Frozen[int]', built with " +
-                      "'.freeze()' (reference: memory, 'A frozen buffer crosses'), or guard the " +
-                      "buffer in a 'Mutex' ('06')"))
 
-@test("a scoped child capturing a view of references is refused")
-sce_view_of_refs_refused()
-    sce_refused(sce_scope("@scoped(f)") + raw"""
+        var b: Buf[int] = buf()
+        for i in 0..<5 do b.push(i * i)
+        print(e(b))
+        """, "5 4\n0\n")
+
+@test("a scoped child capturing a view of references is lent what they reach")
+sce_view_of_refs_lent()
+    sce_prints(sce_scope("@scoped(f)") + raw"""
         f(ts: []&Thing) -> int
             Runner(0).scope((s) ->
-                s.spawn((u) -> print(ts[0].n))
+                s.spawn((u) -> print(ts[0].n + ts[1].n))
                 0)
-        """, sce_head("'ts' it captures reaches a '[]&Thing'") + sce_view_tail())
 
-@test("a scoped child capturing a view of strings is refused")
-sce_view_of_strings_refused()
-    sce_refused(sce_scope("@scoped(f)") + raw"""
+        var b: Buf[&Thing] = buf()
+        b.push(Thing(3))
+        b.push(Thing(4))
+        print(f(b.view_mut()))
+        """, "7\n0\n")
+
+@test("a scoped child capturing a view of strings is lent their owners")
+sce_view_of_strings_lent()
+    sce_prints(sce_scope("@scoped(f)") + raw"""
         g(ws: []string) -> int
             Runner(0).scope((s) ->
-                s.spawn((u) -> print(ws[0]))
+                s.spawn((u) -> print(ws[0], ws[1]))
                 0)
-        """, sce_head("'ws' it captures reaches a '[]string'") + sce_view_tail())
+
+        var b: Buf[string] = buf()
+        for i in 0..<2 do b.push(s"s$i")
+        print(g(b.view_mut()))
+        """, "s0 s1\n0\n")

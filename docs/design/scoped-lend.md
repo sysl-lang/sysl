@@ -8,7 +8,8 @@ struct, a `Buf` or a `Map`.
 ## The design — one choice (decided, §8)
 
 **An implicit lend at a `@scoped` capture, read-only for the whole scope, keep-what-you-read, with
-counts made atomic for the lend's duration by a process-wide flag** (alternative D of §6). It is chosen
+counts made atomic for the lend's duration** — by a process-wide flag (alternative D of §6) or, as
+stage 0's measurement chose (Q1), by a per-object mark (C), which has D's surface exactly. It is chosen
 on language grounds only — soundness, the clarity of the rule, what it lets people write, and fit with
 sysl's ownership model; §6 gives each loser's reason on those grounds. It is **additive**, and it
 ships in 0.14.8 (§7, Q7).
@@ -431,6 +432,43 @@ already-lent object, are left alone; the walk reaches erased objects (trait obje
 environments) through a per-type mark hook beside the drop hook, which the header does not carry
 today. Weak `upgrade` and compact boxes as above.
 
+**Stage 1 — built (the runtime and the lowering; `emit_lend.sysl`, `arc_runtime.sysl`'s `arc_lend`).**
+
+- **The capture.** A closure written at a `@scoped` argument whose captures a `&sync Fn` would be
+  refused is filed `$closureNlends` (`closure.sysl`'s `lent_closure_base`) and crosses as it is
+  (`sharing.sysl`); a closure every capture of which crosses already is unchanged, so no program
+  accepted before changes. Its views are borrowed as a `borrows` closure's are. Its last field,
+  `$lend`, holds the lend's record. The only check of §5 built now is Q5: a lent capture handed to an
+  `extern` through anything but a `*const T` or a `[]const T` is refused (`refuse_lent_to_c`).
+- **The mark.** A lend's mark is the count's top two bits (`lend_mark`): the top one selects the
+  atomic path of the existing `arc.retain_maybe`/`release_maybe`; the second says the mark is a lend's,
+  so `share.copy` still copies such an owner (in a lending program only, `share_wanted` tests it), and
+  a marked count never equals the last share's, so nothing marked is torn down.
+- **The walk.** Where the closure's box is made (`emit_box.sysl`, heap or frame), `arc.lend.open`
+  makes a record, each capture is walked through its type (`lend_walk_at`) handing every counted
+  object to `arc.lend.visit` — which marks a live, unmarked one and records it with the walk of its
+  payload (`arc.lbox.<T>`) — and `arc.lend.drain` runs the recorded walks in order: the record is the
+  worklist, so depth costs record length, not stack, and a cycle stops at a marked object. An object
+  already marked (an outer lend's, or `share.copy`'s for ever) is not recorded. A `&sync`, a task and a
+  guarded field are not walked. A `Buf`'s core is walked over its live prefix only.
+- **The unmark.** The closure box's hook (and its frame form) calls `arc.lend.close` before letting go
+  of the captures: the scope has joined the child by the time the last share of the closure goes.
+- **Erased objects.** The box header is **unchanged** (`{ count, hook, weak }`): a trait object or a
+  closure in the lent graph is walked through the identity word its table begins with
+  (`arc.lend.erased`, one test per counted table of the program); an identity the program laid no
+  table for stops it. A mark hook beside the drop hook would have changed every program's boxes and
+  the precompiled code that makes them, which the byte-identical requirement rules out.
+- **The counts.** The lent closure (`note_lends`) is every box payload the lent captures reach, every
+  erased type where a trait object is reached; a count change on one is the `_maybe` pair, its weak
+  pair and `upgrade` the `_lent` forms (`upgrade` a compare-and-swap when marked). A lent type is never
+  compact.
+- **Precompiled bodies.** A program that lends links no precompiled half — the standard module's or a
+  root's — and lowers every body it reaches itself (`set_lend_from_source`): the artifact's bodies
+  change counts with the plain pair. A program that lends nothing links the artifact as before, and
+  its `emit-llvm` is byte-identical to 0.14.8's.
+- **Not built (stage 2):** the read-only check of §4.2 and the reassignment and `await` refusals of
+  §3. Until it lands a write to what a lend reaches is a data race the compiler does not refuse.
+
 **Stage 2 — the static half (~800–1200 lines + tests, plus the summary rewrite stage 0 found).**
 `sharing.sysl`'s `lent_walk`: the `Lent` classification. `scope.md`'s per-origin check extended with
 reference origins, using `EdgeWrites` with the type layer and the freshness layer (§4.2); the
@@ -465,10 +503,13 @@ the installed N−1).
 
 ## 8. The questions — DECIDED (chosen on language quality)
 
-- **Q1. Run-time flag (D) or per-object mark (C)? DECIDED: the flag, if stage 0 measures its serial
-  cost at ≤ 1 % on a self-build; otherwise the per-object mark.** Either is an implementation of the
-  same rule; the language a program sees is identical. **Stage 0 measured the flag at +4 %
-  instructions, so the mark** (§7, stage 0); the mark's own test measured +1.5 % / +1.06 % cycles.
+- **Q1. Run-time flag (D) or per-object mark (C)? DECIDED: the per-object mark** — the count's sign
+  bit tested at each count change of a lent-closure type. Either is an implementation of the same
+  rule; the language a program sees is identical. The director's ruling after stage 0: the flag
+  measured **+3.96 % instructions** (4 598.4 G against 4 423.2 G) and +2.3 % to +6.2 % cycles on the
+  compiler's own `emit-llvm`; the mark's test measured **+1.5 % instructions, +1.06 % cycles, +0.9 %
+  wall** — upper bounds, every count change tested. The mark is the cheaper choice, and a program that
+  never lends gets byte-identical IR. Stage 1 built it (§7).
 - **Q2. Keep what was read? DECIDED: children keep what they read.** The count is taken inside
   `Map.get` before the program keeps anything (§2), and stage D's summaries keep `&TFunc`s by design.
 - **Q3. Implicit lend or an explicit `s.lend(t)`? DECIDED: implicit; p2 compiles as written.** The

@@ -31,6 +31,25 @@ closure_base(n: usize) -> string = s"${ModuleSep}closure$n"
 // and none of those is handed anything but the type.
 lending_closure_base(n: usize) -> string = closure_base(n) + borrowing_closure_suffix()
 
+// The name a scoped child's closure is filed under where it is **lent** a counted reference: one
+// written at a `@scoped` parameter capturing something a `&sync Fn` could not -- a `&T`, a `Buf`, a
+// `Map`, a view of references, a struct holding one (`docs/design/scoped-lend.md`). What its captures
+// reach is marked when its box is made, so every count change on it is atomic until the box is let
+// go of, which is after the scope has joined the child (`emit_lend.sysl`). Its views are borrowed as a
+// borrowing closure's are.
+lent_closure_base(n: usize) -> string = closure_base(n) + lent_closure_suffix()
+
+// Whether a closure written at `span` with these captures is lent a reference: a scoped child some
+// capture of which a `&sync Fn` would be refused, read as a borrowing closure reads its captures.
+private lends_its_references(cx: &Analyzer, span: Span, fields: Buf[(string, Type)], borrows: bool) -> bool
+    if !cx.an.scoped_args.has(scoped_arg_key(cx, span)) then return false
+
+    val probe = StructType(if borrows then lending_closure_base(0) else closure_base(0), buf(), fields, false,
+                           None, None, false, None, buf(), false, buf(), buf(), false)
+
+    formed_unshareable(Struct(probe)).is_some()
+end lends_its_references
+
 // Where an argument was written, as `Analysis.scoped_args` holds it: the file and the two ends.
 scoped_arg_key(cx: &Analyzer, span: Span) -> string = s"${cx.scope.src.name}:${span.start}:${span.end}"
 
@@ -347,7 +366,7 @@ end any_names_closure_between
 // Whether a closure's name is one the counter gave out in `from..<upto`, in either of its two forms.
 private numbered_between(base: string, from: usize, upto: usize) -> bool
     for n in from..<upto
-        if base == closure_base(n) || base == lending_closure_base(n) then return true
+        if base == closure_base(n) || base == lending_closure_base(n) || base == lent_closure_base(n) then return true
 
     false
 end numbered_between
@@ -580,8 +599,18 @@ lower_closure(cx: &Analyzer, span: Span, names: Buf[string], ptypes: Buf[Type],
     for item in captured
         fields.push((item, cx.lookup(item).unwrap().ty))
 
-    val lends = borrows_its_views(cx, span, fields)
-    val base = if lends then lending_closure_base(cx.an.closure_count) else closure_base(cx.an.closure_count)
+    val borrows = borrows_its_views(cx, span, fields)
+    val lent = lends_its_references(cx, span, fields, borrows)
+    val lends = borrows || lent
+    val base = if lent then lent_closure_base(cx.an.closure_count)
+    else if borrows then lending_closure_base(cx.an.closure_count)
+    else closure_base(cx.an.closure_count)
+
+    // **A lent closure carries the record of what its lend marked**, after its captures, where no
+    // capture is bound (`emit_lend.sysl`). It starts null; the box it is made in fills it.
+    if lent
+        fields.push((lend_record_field(), Ptr(byte_type(), false, false)))
+        cx.an.lends = true
 
     cx.an.closure_count += 1
     cx.an.closure_keeps.put(base, kept)
@@ -626,6 +655,10 @@ lower_closure(cx: &Analyzer, span: Span, names: Buf[string], ptypes: Buf[Type],
     for item in captured
         args.push(capture_source(cx, span, item))
 
+    if lent
+        args.push(TExpr(span, TNullLit(Ptr(byte_type(), false, false))))
+        refuse_lent_to_c(cx, st, captured.len(), lowered.body)
+
     note_write_keys(cx, st, args, lowered.body)
 
     // Asked after the captures are read, so the closure's own reading of a name is not a read
@@ -634,6 +667,69 @@ lower_closure(cx: &Analyzer, span: Span, names: Buf[string], ptypes: Buf[Type],
 
     TExpr(span, TStructNew(st, args))
 end lower_closure
+
+// **What a scoped child is lent may not be handed to C through a parameter C could write through**
+// (`docs/design/scoped-lend.md` Q5): the lend promises the other threads of the scope that nothing
+// writes what they read, and a C function's body is out of the compiler's sight. A `*const T` or a
+// `[]const T` is read only, which is the promise the lend needs.
+private refuse_lent_to_c(cx: &Analyzer, st: &StructType, captures: usize, body: TBlock) =
+    walk_block_stmts(body, expr_walk(false, x -> lent_to_c(cx, st, captures, x)))
+
+private lent_to_c(cx: &Analyzer, st: &StructType, captures: usize, x: TExpr)
+    val (name, args) = *x.kind match
+        TCall(n, a, _, _) -> (n, a)
+        _ -> return
+
+    val d = cx.an.tables.externs.get(name)
+
+    if d.is_none() then return
+
+    val decl = d.unwrap()
+    val home = extern_home(cx.an, name)
+
+    for i in 0..<args.len()
+        if i >= decl.params.len() then return
+
+        val k = lent_root(args[i])
+
+        if k.is_none() || usize(k.unwrap()) >= captures then continue
+
+        val field = st.fields[usize(k.unwrap())]
+
+        if formed_unshareable(field.1).is_none() then continue
+
+        val pty = resolve_type(cx.an, home, decl.params[i].typ, no_bindings())
+
+        if read_through(pty) then continue
+
+        cx.fault(args[i].span, s"'${field.0}' is lent to the threads of this scope, and the C function " +
+                 s"'${decl.name}' is handed it through '${decl.params[i].name}', a '${type_show(pty)}' it may " +
+                 "write through while they read it. Declare the parameter a '*const' pointer or a " +
+                 "'[]const' view, or hand C a copy")
+end lent_to_c
+
+// Which capture an argument is read out of, through fields, elements, `&` and `*`: the index of the
+// closure's field, or nothing where it is not a capture's.
+private lent_root(x: TExpr) -> Option[int] = *x.kind match
+    TField(r, i, _) -> if reads_environment(r) then Some(i) else lent_root(r)
+    TAddrOf(p, _) -> lent_root(p)
+    TDeref(p, _) -> if reads_environment(x) then None else lent_root(p)
+    TIndex(r, _, _) -> lent_root(r)
+    _ -> None
+
+// Whether `x` is the closure's own environment, `*self`, which every capture is a field of.
+private reads_environment(x: TExpr) -> bool = *x.kind match
+    TDeref(p, _) -> *p.kind match
+        TLoad(n, _) -> n == "self"
+        _ -> false
+    _ -> false
+
+// Whether a C parameter is one C reads and does not write through.
+private read_through(t: Type) -> bool = t match
+    Ptr(_, read_only, _) -> read_only
+    Slice(_, read_only) -> read_only
+    Constrained(d) -> read_through(d.base)
+    _ -> false
 
 // **A closure's name may already have been given to one a thrown-away reading lowered**: a body read
 // to learn its result type (`main() =`), or an operand read to choose an operator, numbers its
