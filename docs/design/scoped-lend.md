@@ -5,16 +5,22 @@
 question Q3 of `scope.md`: a scoped child may borrow a view today, but not a `&T`, a `string` inside a
 struct, a `Buf` or a `Map`.
 
-## Decisions proposed
+## The design — one choice (decided, §8)
 
-| question | proposal | why |
+**An implicit lend at a `@scoped` capture, read-only for the whole scope, keep-what-you-read, with
+counts made atomic for the lend's duration by a process-wide flag** (alternative D of §6). It is chosen
+on language grounds only — soundness, the clarity of the rule, what it lets people write, and fit with
+sysl's ownership model; §6 gives each loser's reason on those grounds. It is **additive**, and it
+ships in 0.14.8 (§7, Q7).
+
+| question | the choice | why |
 |---|---|---|
 | the surface | **none new**: a `@scoped` closure (`Scope.spawn`'s `f`) may capture a `&T`, a `Buf`, a `Map`, a struct holding them, and the scope body may keep using them. Such a capture is **lent** | p2 — the program people write first — compiles as written. A program refused today becomes accepted; nothing accepted today changes |
 | what a lend forbids | **every write to what the lent value reaches, anywhere in the scope** — the body, every child, every function they call — until the scope returns | the counts are made safe by the runtime (below); the writes are the race no runtime can fix |
 | what a lend allows | **reading, and keeping what was read**: a `&Ty` read out of a lent `Map` may be pushed into the child's own `Buf`, returned as its answer, held after the scope | §2's probe: a count is taken inside `Map.get` and `Map.find` themselves, so a "never take a count" rule refuses the most basic read there is |
 | how the counts stay sound | **while any lend is live, a count change on a type a lend can reach is atomic**, chosen at run time by one process-wide counter, `@arc.lending`; outside a lend the same code takes the plain path | the counts are taken in library generics compiled once for every caller; only a run-time choice reaches them all without a second copy of every function |
 | where the cost lands | only in a program that lends, and only at count changes of the types a lend reaches | `arc_maybe` already sets the precedent: emitted only into a module that holds a view |
-| the patch line | additive; ships in 0.14.8 | §8 |
+| additive? | yes: only programs refused today change; ships in 0.14.8 (Q7) | §7 (reported, not a criterion) |
 
 The brief's starting direction — "inside, reads take no count; anything that would need a count is
 refused" — is **not** what this note proposes, and §2 is the evidence. Count-free reads stay what
@@ -325,21 +331,41 @@ one instead of a plain one. The hot-line contention pf2 worries about (every wor
 | **bare-metal targets** (`marks_shared` false, Armv6-M) | no indivisible word change: a lend is refused there with the board refusal's wording, as `share.copy` is today |
 | **the C boundary** | a lent value handed to an `extern` is refused unless the parameter is a const pointer or a view (Q5) |
 
-## 6. The alternatives weighed
+## 6. The alternatives, judged as language
 
-Costs are for the compiler's own stage D (pf2: about 75 s left in the checks after stage A, ~60 s
-saved at P = 8).
+Judged only on soundness, the clarity of the rule, what it lets people write, and fit with sysl's
+ownership model. Implementation size, compiler cost and how much code would change are not weighed.
 
-| alternative | what it costs the serial path | what it costs in parallel | what it costs to build | verdict |
-|---|---|---|---|---|
-| **A. Count-free borrow, keeping refused** (the brief's direction) | nothing | nothing | a lent mode of every library body a lent value reaches, a borrowed-answer `Map.get`, and still refuses keeping a `&TFunc` in a summary | refuses `t.types.get(name)` (§2); the compiler's summaries cannot be written. No |
-| **B. `&sync` everywhere** (pf2's rejected workaround) | every count in the compiler atomic, always, outside every scope | the same atomics, plus every `Mutex` around a `Buf`/`Map` | a rewrite of `Analysis` | the serial tax is permanent. No |
-| **C. Per-object mark** (the string sign bit, set by a walk) | none outside a lend beyond today's `retain_maybe` test | a walk of the lent graph at the start and the end of each scope: on a multi-GB `Analysis`, likely seconds per scope × three scopes | a typed mark walker per lent type, like the reaper's | sound, and cheaper per count change; the walk eats much of stage D's saving. Keep as the fallback if §8's stage-1 measurement says the flag test costs too much |
-| **D. Process-wide flag** (this note) | one global load and a predictable branch at count changes of lent types, in programs that lend | uncontended atomics on the children's own objects of lent types, contended ones only on the leftover counts of shared objects | §8: two stages | **proposed** |
-| **E. Rust's `thread::scope` + `&T: Sync`** | nothing: `&T` is uncounted | nothing | sysl's `&T` is counted, so this is A | the comparison that shows why sysl needs a runtime half: Rust's `&T` carries no count to protect. Its `Rc` is `!Sync` for exactly the reason p2 is refused |
-| **F. Swift borrows (`borrowing` parameters, `Sendable`)** | — | — | — | Swift refuses a non-`Sendable` class across `async let`/task groups; its answer to sharing a class graph read-only is "make it `Sendable` (immutable `let`s, `final`)", whose retains are atomic always — B with a type check |
-| **G. Per-worker copies** (copy `Analysis` into each worker's arena) | none | P copies of the graph: memory × P on a multi-GB heap, and the copy time | a deep-copy per type | No at the compiler's size |
-| **H. Fork** (pf2's G2) | none | copy-on-write: each retain dirties a page | pf2 § 4.4 | right for lowering, not for the checks (summaries would have to be serialised back) |
+| alternative | sound? | the rule a reader learns | what it lets people write | fit with sysl's model | verdict |
+|---|---|---|---|---|---|
+| **D. Implicit lend, read-only scope, keep-what-you-read, atomic-while-lent** | yes (§4.3) | one sentence: *what a scoped child borrows is read-only until the scope returns; anything read may be kept* | p2 as written; `Map.get`; keeping a `&TFunc` in a summary; answering it from `join` | the view lend of `scope.md` extended to references: same capture site, same per-origin whole-scope check, `&T` stays one counted reference, borrow inference stays an optimisation | **chosen** |
+| **A. Count-free borrow, keeping refused** (the brief's starting direction) | yes | "a lent reference may be read through but never copied" — but whether a read copies is decided inside library code the reader never sees (§2: `Map.get` copies) | not `t.types.get(name)`, not keeping anything read | makes an optimisation (+0) into a rule of the language, so a program's legality changes as the borrow inference gets better or worse | loses: refuses the basic read, and its rule is not visible in the source |
+| **A′. A `&const T` reference kind** (deep read-only, `[]const T`'s counterpart; reads through it answer `&const U`) | yes | local and type-checked — the clearest rule of all at a single site | p2 only after every library member is marked reading or writing and every generic answer is adapted (`Map[K, &V].get` on a `&const Map` answering `Option[&const V]`) | a second reference kind with const-polymorphism through every generic: the C++ `const`/overload burden. sysl's `&T` methods do not distinguish reading from writing today, and its ownership model is inferred, not annotated | loses: the price of the local rule is a permanent second spelling of every reference, for a guarantee that is only needed for the length of one scope |
+| **B. `&sync` everywhere** | yes | a type says "shared for ever" about data shared for one scope | p2 only with a `Mutex` around every `Buf`/`Map`, so reads go through locks | misstates the data: `&sync` means "reached from many domains at any time", and the read-only `&sync` field rule forbids building the graph | loses: wrong meaning for the data, and every count atomic for the program's life |
+| **C. Per-object mark (the string sign bit set by a walk)** | yes | identical to D's | identical to D's | identical surface; but a `scope` call costs a walk of everything lent, at entry and exit — a hidden cost proportional to the heap, at a call that reads as constant-time | loses to D on the cost model the language presents: D's cost is per count change, where the reader sees one |
+| **E. Rust: `thread::scope` + `&T: Sync`** | yes | `&T` is uncounted; `Rc` is `!Sync` | — | sysl's `&T` is counted, so a borrow here is A; Rust's own `Rc` is refused across threads for exactly p2's reason | not available to sysl's model; the comparison explains why a run-time half is needed |
+| **F. Swift: `Sendable` classes** | yes | a class crossing a task must be `Sendable` (immutable, `final`), retained atomically always | — | B with an immutability check | loses for B's reason |
+| **G. Copy into each worker** | yes | "a child gets a deep copy" | everything, but identity is lost — a `&TFunc` kept by a child is not the parent's `&TFunc` | contradicts sharing by reference | loses: changes what the program means (identity) |
+| **H. Fork** | yes | processes, not threads | nothing comes back without serialising it | outside the language's thread model | loses for this case; stays pf2's answer for lowering |
+
+### The two closest calls
+
+- **D against A′.** A′'s rule is checked where it is written; D's is checked over the scope's call tree,
+  so a refusal can name a write two calls deep. D is still the better language for sysl: the same
+  whole-scope check already governs views in `scope.md`, the same kind of inferred summary already
+  decides `keeps` and borrowing, and every refusal names the write, the lent value and the spawn.
+  A′ would add a reference kind every library type must learn to answer, to protect data that is
+  read-only only while one scope runs.
+- **Implicit against an explicit `s.lend(t)`.** Implicit: the capture already names the value, as it
+  does for a view lent today, and the first refusal names the lend. An explicit call would be a second
+  way to say what the capture already says.
+
+### Not weighed, reported
+
+The flag test costs the serial path of a lending program one global load and branch at count changes
+of lent types; the per-object mark would not. That is a performance fact, not a language one, and
+stage 0 measures it (§7). It does not change the choice: C has D's surface, so a switch later would
+change no program (Q1).
 
 ## 7. Implementation plan
 
