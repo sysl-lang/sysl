@@ -173,11 +173,31 @@ emf_many_files()
     assert_eq(said, s"${files.len()} true 0\n")
 end emf_many_files
 
-// TODO: un-ignore when a nested function called from a loop over an `embed_dir` list, and sharing
-// a variable with the entry body, compiles: it is refused with clang's "use of undefined value
-// '%$env0.addr'" (reduced on 0.14.8; the same program over an array literal is fine).
-@test(ignore: "a nested function capturing an entry-body var, called in a loop over embed_dir, emits an undefined env")
+@test("on a bare target a module val holding the answer is constant data, stored by no prologue")
+emf_bare_metal_module_val()
+    if !emf_ready() then return
+
+    val main =
+        "val files = embed_dir(\"d\")\nval hit = files.find(\"sub/x.c\")\n\n" +
+        "@export(\"main\")\ntotal() -> usize = hit match\n    Some(b) -> b.len\n    None -> 0\n"
+
+    val root = emf_project(main, emf_five())
+    val got = emf_llvm(root, Some("thumb-freestanding-softfp"))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, "")
+    assert(got.1.contains("@hit = private constant "), got.1)
+    assert(!got.1.contains("@hit = private global "), got.1)
+    assert(got.1.contains("ptrtoint (ptr @.embed."), got.1)
+end emf_bare_metal_module_val
+
+// A nested function sharing a `var` with the entry body that a later use fixes at `usize`: the body
+// is read twice, and the second reading once called the first reading's environment
+// (`tests_nfr_nested_fix_reread.sysl`).
+@test("a nested function capturing an entry-body var, called in a loop over embed_dir")
 emf_nested_capture_over_embed_dir()
+    if !emf_ready() then return
+
     val main =
         "val files = embed_dir(\"d\")\nvar hits = 0\n\n" +
         "check(p: string)\n    if p.len > 1 then hits += 1\n\n" +

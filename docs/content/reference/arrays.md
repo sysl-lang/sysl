@@ -475,7 +475,8 @@ struct Embedded
   filesystem hands its entries out in.
 - **`files.find(path)` is the bytes of the entry whose path is exactly `path`**, as an
   `Option[[]const u8]`: `None` for a path no entry has. The order above is what makes it a binary
-  search, with no allocation, so it runs on a bare target. A prefix (`sub` for `sub/x.c`)
+  search, with no allocation, so it runs on a bare target, and it runs while compiling: a module
+  `val` holding its answer is constant data, as the list is. A prefix (`sub` for `sub/x.c`)
   and a path of another case are not matches. A list built some other way and not sorted by the path's
   bytes gets an unspecified answer, which is the caller's own lookout.
 
@@ -508,7 +509,10 @@ true
   since the walk would never end.
 - **It is constant data**: the list, its paths and every file's bytes are laid down in the object
   file, with no allocation and no startup code, in a module `val` or inside a function, on a bare
-  target as on a host. `align = n` sets every file's boundary, as it does for `embed`.
+  target as on a host. So is a module `val` worked out from it — its `len`, an entry's `path` or
+  `bytes`, a `find`, a loop over it in a function it calls — and one that is the whole of a file's
+  bytes names the embedded file itself, on its boundary. `align = n` sets every file's boundary, as
+  it does for `embed`.
 - **The build depends on the listing as well as the bytes**: a file added, removed, renamed or edited
   is a different program to every cache that replays a build.
 - The path and the pattern are string literals for the reason `embed`'s path is, and `embed_dir` is a

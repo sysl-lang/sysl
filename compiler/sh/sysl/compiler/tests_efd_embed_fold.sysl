@@ -1,0 +1,173 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A module `val` worked out from an embedded file's bytes is constant data
+// (`reference/arrays.md § A directory's files, embedded`): the evaluator holds a `TEmbed` as a view
+// of its bytes (`const_eval.sysl`'s `embedded_bytes`), so `.len`, an element, `.path`, `.bytes`, a
+// `for` over the list and a call over it all run while compiling. Before, the evaluator refused a
+// `TEmbed`, and every such `val` was a zeroed global stored by `sysl.entry_prologue` -- which an
+// `@export("main")` on a bare target never runs, so it read 0. A value that is the whole of one
+// file's bytes is laid down as the embedded file itself (`embedded_image`), on the boundary the
+// embedding promised; a part of them is a copy, as any slice of constant data is.
+//
+// Axes: the form (`embed`, `embed_dir`); what the `val` reads (the length, an element's bytes, an
+// element's path, a `find`, a loop in a called function, a part of the bytes); where it runs (a bare
+// target's IR, a host program's output); the boundary (the default 16, `align = 64`). Skipped: a file
+// past the evaluator's step budget, which stays code as any too-long run does (`--const-steps`).
+
+private efd_ready() -> bool = std_root().is_ok() && clang_available()
+
+private efd_project(main: string) -> string
+    val root = runner_project("main.sysl", main)
+
+    make_dir_all(s"$root/d/sub").unwrap()
+    write_text(s"$root/d/a.txt", "alpha\n").unwrap()
+    write_text(s"$root/d/sub/b.txt", "beta!\n").unwrap()
+    root
+end efd_project
+
+private efd_bare_ir(main: string) -> string
+    val root = efd_project(main)
+
+    val text = emit_llvm_text(root, Some("thumb-freestanding-softfp")) match
+        Err(why) -> s"refused: ${why.message}"
+        Ok(made) -> if !made.report.is_empty() then s"refused: ${analysis_report(made.report)}" else made.text
+
+    remove_dir_all(root).unwrap_or(())
+    text
+end efd_bare_ir
+
+private efd_ran(main: string) -> string
+    val root = efd_project(main)
+    val out_dir = absolute_path(make_temp_dir("sysl-efd-exe").unwrap())
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    remove_dir_all(root).unwrap_or(())
+    said
+end efd_ran
+
+// Whether module storage `name` is laid down as a constant, with nothing stored into it at startup.
+private efd_constant(ir: string, name: string) -> bool
+    if !ir.contains(s"@$name = private constant ") || ir.contains(s"@$name = private global ") then return false
+
+    for line in ir.split("\n")
+        if line.trim_start().starts_with("store ") && line.ends_with(s", ptr @$name") then return false
+
+    true
+end efd_constant
+
+// The values the probes below read, on a bare target where only data reaches `main`.
+private efd_bare_main() -> string = raw"""
+    val files = embed_dir("d")
+    val one = embed("d/a.txt")
+    val n = files.len
+    val b = files[0].bytes
+    val p = files[1].path
+    val f = files.find("sub/b.txt")
+    val m = one.len
+    val part = one[1..<3]
+    val t = total()
+
+    total() -> usize
+        var sum: usize = 0
+
+        for e in files
+            sum += e.bytes.len
+
+        sum
+
+    @export("main")
+    run() -> usize
+        var k = n + b.len + p.len + m + part.len + t
+
+        f match
+            Some(x) -> k += x.len
+            None -> ()
+
+        k
+    """
+
+@test("on a bare target a val over embed_dir's length, an element, a path, a find and a loop is data")
+efd_bare_target_constants()
+    if !efd_ready() then return
+
+    val ir = efd_bare_ir(efd_bare_main())
+
+    for name in ["n", "b", "p", "f", "m", "part", "t"]
+        assert(efd_constant(ir, name), s"@$name is not constant data:\n$ir")
+
+    assert(ir.contains("@n = private constant i32 2"), ir)
+    assert(ir.contains("@m = private constant i32 6"), ir)
+    assert(ir.contains("@t = private constant i32 12"), ir)
+    assert(ir.contains("c\"sub/b.txt\\00\""), ir)
+end efd_bare_target_constants
+
+@test("the whole of a file's bytes is the embedded file itself; a part of them is a copy")
+efd_whole_bytes_are_the_embed()
+    if !efd_ready() then return
+
+    val ir = efd_bare_ir(efd_bare_main())
+
+    // `b` and `f` answer the same bytes `files` holds, so all three name one aligned global.
+    assert(ir.contains("@b = private constant { ptr, ptr, i32 } { ptr null, ptr @.embed."), ir)
+    assert(ir.contains("ptrtoint (ptr @.embed."), ir)
+    assert(ir.contains("c\"alpha\\0A\", align 16"), ir)
+    assert(ir.contains("[2 x i8] [i8 108, i8 112]"), ir)
+    assert(!ir.contains("@part = private constant { ptr, ptr, i32 } { ptr null, ptr @.embed."), ir)
+end efd_whole_bytes_are_the_embed
+
+@test("a folded val keeps the boundary align = n asked for")
+efd_align_kept()
+    if !efd_ready() then return
+
+    val ir = efd_bare_ir(raw"""
+        val files = embed_dir("d", align = 64)
+        val b = files[1].bytes
+
+        @export("main")
+        run() -> usize = b.len
+        """)
+
+    assert(efd_constant(ir, "b"), ir)
+    assert(ir.contains("c\"beta!\\0A\", align 64"), ir)
+    assert(ir.contains("@b = private constant { ptr, ptr, i32 } { ptr null, ptr @.embed."), ir)
+end efd_align_kept
+
+@test("on a host the folded values are the values the program reads")
+efd_host_values()
+    if !efd_ready() then return
+
+    assert_eq(efd_ran(raw"""
+        import sysl.raw.str_cast
+
+        val files = embed_dir("d")
+        val one = embed("d/sub/b.txt")
+        val n = files.len
+        val b = files[0].bytes
+        val p = files[1].path
+        val miss = files.find("sub")
+        val part = one[0..<4]
+        val t = longest()
+
+        longest() -> usize
+            var most: usize = 0
+
+            for e in files
+                if e.bytes.len > most then most = e.bytes.len
+
+            most
+
+        main()
+            print(n, str_cast(b), p, miss.is_none(), str_cast(part), t)
+        """), "2 alpha\n sub/b.txt true beta 6\n")
+end efd_host_values
