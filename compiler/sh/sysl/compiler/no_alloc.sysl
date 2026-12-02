@@ -105,11 +105,27 @@ allocates(a: &Analysis, e: TExpr) -> Option[string] = *e.kind match
     // Charged at the call, which is where a view was chosen to be handed over; the read in the body
     // that makes the copy is the callee's half of the same allocation.
     TCrossCopy(_, _, said, at_call) -> if at_call then Some(s"handing $said a copy of every view in it") else None
-    TBinary(_, _, _, ty) ->
-        ty match
-            Str -> Some("the string two strings join into")
-            _ -> None
+    TBinary(_, _, _, ty) -> joins_into(ty)
+    TUpdate(_, op, _, ty, dispatch, _, _) -> update_allocates(op, dispatch, ty)
     _ -> None
+
+// What a `+` over two values of `ty` makes, where it makes storage: a string from two strings, a buffer
+// from two views.
+private joins_into(ty: Type) -> Option[string] = underlying(ty) match
+    Str -> Some("the string two strings join into")
+    Slice(_, _) -> Some("the slice two slices join into")
+    _ -> None
+
+// **`s += t` makes what `s + t` makes**, over a string or a view slot, where no implementation of the
+// operator was called (whose body answers for itself).
+private update_allocates(op: string, dispatch: Option[TDispatch], ty: Type) -> Option[string] =
+    if op != "+=" || dispatch.is_some() then None else joins_into(ty)
+
+// The same of a write statement, `s += t` standing alone or as an arm of several.
+private write_allocates(w: TWrite) -> Option[string] = update_allocates(w.op, w.dispatch, texpr_type(w.place))
+
+// Where a write statement is reported: from its place to the end of its value.
+private write_span(w: TWrite) -> Span = Span(w.place.span.start, w.value.span.end)
 
 // Reports every construction that makes heap storage in a module that gave the allocator up, and
 // every call out of one that arrives somewhere that does.
@@ -402,7 +418,7 @@ check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], from: usize, wo
         val deferred: &Deferred = Deferred(buf(), true)
 
         if !blocking
-            walk_block_stmts(f.body, expr_walk(false, e -> scan_one(a, scope, skip, deferred, e, why)))
+            walk_block_stmts(f.body, scan_walk(a, scope, skip, deferred, why))
 
         walk_block_stmts(f.body, TWalk(false,
                                        e -> if !skip.covers(e.span) then blame_one(a, walk, scope, e, held, said),
@@ -488,7 +504,8 @@ end val_home
 private first_allocation(a: &Analysis, b: TBlock) -> Option[string]
     val found: &FirstMade = FirstMade(None, Deferred(buf(), true))
 
-    walk_block_stmts(b, expr_walk(false, e -> note_allocation(a, found, e)))
+    walk_block_stmts(b, TWalk(false, e -> note_allocation(a, found, e),
+                              w -> if found.what.is_none() then found.what = write_allocates(w), st -> ()))
     found.what
 end first_allocation
 
@@ -551,8 +568,25 @@ private scan_allocations(a: &Analysis, scope: Scope, b: TBlock, why: string)
     val skip: &Skipped = Skipped(buf())
     val deferred: &Deferred = Deferred(buf(), true)
 
-    walk_block_stmts(b, expr_walk(false, e -> scan_one(a, scope, skip, deferred, e, why)))
+    walk_block_stmts(b, scan_walk(a, scope, skip, deferred, why))
 end scan_allocations
+
+// The walk `scan_one` makes, over expressions and over write statements alike.
+private scan_walk(a: &Analysis, scope: Scope, skip: &Skipped, deferred: &Deferred, why: string) -> &TWalk =
+    TWalk(false, e -> scan_one(a, scope, skip, deferred, e, why), w -> scan_write(a, scope, skip, w, why),
+          st -> ())
+
+// A write statement that makes storage of its own, reported as an expression that does is.
+private scan_write(a: &Analysis, scope: Scope, skip: &Skipped, w: TWrite, why: string)
+    val what = write_allocates(w)
+    val at = write_span(w)
+
+    if what.is_none() || skip.covers(at) then return
+
+    skip.cover(at)
+    a.fault(scope, at, s"${what.unwrap()} needs an allocator, and $why — it may hold and release storage " +
+            "made elsewhere, and may make none of its own")
+end scan_write
 
 // The spans of everything inside a node that has already been reported, so that the pieces of one
 // expression are not each a message of their own.
