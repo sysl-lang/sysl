@@ -497,7 +497,9 @@ private bcs_many(n: int) -> string
     b.finish()
 end bcs_many
 
-@test("a summary naming more than its limit is widened to opaque, and an opaque one keeps no list")
+// A summary was once widened to opaque past 64 things, which made most of the compiler's own walks
+// opaque (`docs/design/scoped-lend.md` § 7, stage 0); an answer now names every edge however many.
+@test("a summary naming many edges keeps every one, and its callers carry them all")
 bcs_bounded()
     if bcs_no_library() then return
 
@@ -507,14 +509,13 @@ bcs_bounded()
 
     assert(w.opaque == "" && w.keys.len() == 11, bcs_says(w))
 
-    // More edges than the limit: widened, so neither it nor its callers carry them.
-    var many = bcs_summary(bcs_program(bcs_many(int(EdgeLimit) + 4)), true)
+    // Two hundred: past the old bound, still every edge, in the body and in its caller.
+    var many = bcs_summary(bcs_program(bcs_many(200)), true)
     val big = bcs_of(&many, "apply_big")
 
-    assert_eq(big.opaque, s"more than $EdgeLimit edges and types to follow", bcs_says(big))
-    assert(big.keys.is_empty() && big.within.is_empty() && big.counts.is_empty(), bcs_says(big))
-    assert_eq(bcs_of(&many, "outer").opaque, big.opaque, bcs_says(bcs_of(&many, "outer")))
-    assert(bcs_of(&many, "outer").keys.is_empty(), bcs_says(bcs_of(&many, "outer")))
+    assert(big.opaque == "" && big.keys.len() == 201, bcs_says(big))
+    assert_eq(bcs_of(&many, "outer").opaque, "", bcs_says(bcs_of(&many, "outer")))
+    assert_eq(bcs_of(&many, "outer").keys.len(), 201, bcs_says(bcs_of(&many, "outer")))
 
 @test("joining into an opaque summary adds nothing, and joining an opaque one empties the lists")
 bcs_opaque_absorbs()
@@ -544,14 +545,21 @@ private bcs_res() -> string = """
 
     """
 
-@test("a closure that captured a value with a destructor: letting go of one may run it")
+// Letting go of an object that may run a destructor was once opaque; it now writes what the
+// destructor's body does -- here a print, which writes no edge.
+@test("a closure that captured a value with a destructor: letting go of one runs it, and writes what it writes")
 bcs_drop_capture()
     if bcs_no_library() then return
 
     val text = bcs_closures("val r: &Res = Res(1)\n    apply(x -> print(x.v + r.id), n)") + bcs_res()
     var u = bcs_summary(bcs_program(text), true)
 
-    assert_eq(bcs_of(&u, "apply").opaque, "a destructor of '&Fn(&m.Node) -> unit'", bcs_says(bcs_of(&u, "apply")))
+    assert(bcs_of(&u, "apply").opaque == "" && bcs_of(&u, "apply").keys.is_empty(), bcs_says(bcs_of(&u, "apply")))
+
+    // Opened in a build that cannot see the closures, the environment may run any destructor.
+    var open = bcs_summary(bcs_program(text), false)
+
+    assert(bcs_of(&open, "apply").opaque != "", bcs_says(bcs_of(&open, "apply")))
 
 @test("a trait object one of whose implementations has a destructor may run it")
 bcs_drop_trait()
@@ -566,7 +574,7 @@ bcs_drop_trait()
         """
     var u = bcs_summary(bcs_program(text), true)
 
-    assert_eq(bcs_of(&u, "held").opaque, "a destructor of '&m.Step'", bcs_says(bcs_of(&u, "held")))
+    assert(bcs_of(&u, "held").opaque == "" && bcs_of(&u, "held").keys.is_empty(), bcs_says(bcs_of(&u, "held")))
 
 @test("a destructor behind a trait a closure captured is found; a cycle of types back to the closure ends")
 bcs_drop_nested()
@@ -585,7 +593,7 @@ bcs_drop_nested()
         """
     var u = bcs_summary(bcs_program(nested), true)
 
-    assert(bcs_of(&u, "apply").opaque.starts_with("a destructor of '"), bcs_says(bcs_of(&u, "apply")))
+    assert(bcs_of(&u, "apply").opaque == "" && bcs_of(&u, "apply").keys.is_empty(), bcs_says(bcs_of(&u, "apply")))
 
     // A closure capturing a holder of its own type: the walk ends, and finds nothing.
     val cyclic = bcs_head() + """
