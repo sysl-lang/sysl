@@ -1,8 +1,8 @@
 module sysl.process.sys
 
 // The calls `sysl.process` makes of whatever starts programs underneath it: start one, wait for it,
-// ask whether it has ended without waiting, send it a signal, become one in place of this program, name
-// a file nothing else holds for a captured stream to go into, make a pipe for one child's output to be
+// ask whether it has ended without waiting, send it a signal, become one in place of this program, copy
+// this program into a child and end one at once, name a file nothing else holds for a captured stream to go into, make a pipe for one child's output to be
 // another's input, say -- or change -- which user and group the program runs as, say -- or change --
 // which process group and session it is in, and which group its terminal is giving its keys to.
 //
@@ -23,8 +23,9 @@ module sysl.process.sys
 // **A hook answers one integer: what it did, or what went wrong** -- the contract of every `*.sys`
 // module (`sysl.fs.sys`, `sysl.io.sys`).
 // Zero or more is success: a process id for `spawn` and `setsid`, a length for `temp_path`, a user or
-// group id for `get_id`, one or zero for `poll` and `poll_usage`, zero for the others -- except `exec`, whose success is never seen, the program that would
-// have read it being gone.
+// group id for `get_id`, one or zero for `poll` and `poll_usage`, a process id or zero for `fork`, zero
+// for the others -- except `exec`, whose success is never seen, the program that would have read it
+// being gone, and `exit_now`, which answers nothing at all.
 // A negative answer is the code of the failure negated -- the `IoError` code `sysl.fs` uses, which on
 // a POSIX host is the `errno` -- so a kernel's system call that already answers a negative error
 // number is the hook as it stands. **A target that cannot perform a call at all answers `UNSUPPORTED`** (`sysl.sys`, -38 on every
@@ -215,6 +216,24 @@ private[sysl] extern "sysl_proc_set_id" set_id(which: int, id: u32) -> int
  */
 private[sysl] extern "sysl_proc_exec" exec(path: *u8, path_len: usize, argv: *Text, argc: usize,
                                            envp: *Text, envc: usize, inherit_env: int) -> int
+
+/** Copies this program into a new child process, and answers twice: in this program the child's
+ * process id, above zero, and in the child zero -- or, in this program alone, the failure's code
+ * negated, no child having been made. It is POSIX's `fork`.
+ *
+ * **Whatever this program has buffered on its way to a descriptor is written out first**, so the child
+ * starts with nothing of its parent's waiting to be written, and a child that writes out its own
+ * buffer -- at `exit_now` -- never writes its parent's a second time. Only the calling thread goes on
+ * in the child. A target that cannot copy a program answers `UNSUPPORTED`.
+ */
+private[sysl] extern "sysl_proc_fork" fork() -> i64
+
+/** Ends this program at once with exit status `code`: what it has buffered on its way to a descriptor
+ * is written out, and **nothing else runs** -- no `atexit` handler, no report a counted heap would
+ * make, no destructor. It is POSIX's `_exit` with the buffer written first, and the one way a child
+ * `fork` made ends without running what its parent registered. **A supplier never returns.**
+ */
+private[sysl] extern "sysl_proc_exit_now" exit_now(code: int) -> never
 
 /** The process group this program is in: its number, which is above zero, or the failure's code
  * negated. It is POSIX's `getpgrp`, which cannot fail; a target with no process groups answers

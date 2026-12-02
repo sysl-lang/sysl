@@ -441,6 +441,66 @@ print(embed(name).len)
 'embed' reads its file while compiling, and a build that is replayed has to know which files it read without compiling again — so the path is written as a string literal, not computed
 ```
 
+### A directory's files, embedded
+
+A firmware image with a few hundred C sources, a site with its templates, a game with its levels:
+listing each file in an `embed` line means editing the list whenever a file is added or moved.
+**`embed_dir("dir")` is every file under a directory, read while compiling, as a
+`[]const Embedded`** — each element the file's `path` below the directory and its `bytes`, laid down
+as `embed` lays one file down. `glob = "pattern"` keeps the files it matches. This program is
+`main.sysl`, alone in its directory, and lists the sources beside it:
+
+```sysl
+// the line every embedded copy starts with
+import sysl.raw.str_cast
+
+for e in embed_dir(".", glob = "*.sysl")
+    print(e.path, str_cast(e.bytes[3..<6]))
+```
+
+```output
+main.sysl the
+```
+
+`Embedded` is the standard module's own struct, named without an import:
+
+```
+struct Embedded
+    path: string
+    bytes: []const u8
+```
+
+- **The order is the paths' bytes**, with `/` between their parts on every host — `B.c` before
+  `a.c`, `sub-1.c` before `sub/x.c` — so the list is the same on every machine, whatever order a
+  filesystem hands its entries out in.
+- **The pattern is [`sysl.path.matches`](/library/path/)'s**, read against that path: `*` stays in
+  one directory and `**` crosses any number, so `glob = "*.c"` is the top level and
+  `glob = "**/*.c"` is every depth. With no `glob`, every file at any depth is listed.
+- **A hidden file or directory — one whose name begins with `.` — is left out unless the pattern
+  names its dot**: `glob = ".*"`, `glob = ".config/*"`. A `.git` beside the sources never ends up in
+  the program.
+- **A link is followed.** A link to a file is embedded under the link's own name, and a link to a
+  directory is walked as the directory. One that leads back to a directory holding it is refused,
+  since the walk would never end.
+- **It is constant data**: the list, its paths and every file's bytes are laid down in the object
+  file, with no allocation and no startup code, in a module `val` or inside a function, on a bare
+  target as on a host. `align = n` sets every file's boundary, as it does for `embed`.
+- **The build depends on the listing as well as the bytes**: a file added, removed, renamed or edited
+  is a different program to every cache that replays a build.
+- The path and the pattern are string literals for the reason `embed`'s path is, and `embed_dir` is a
+  form only where nothing else claims the name.
+
+**A match of nothing is refused**, since a mistyped pattern would otherwise embed nothing without a
+word:
+
+```sysl
+print(embed_dir(".", glob = "*.cc").len)
+```
+
+```error
+holds no file that 'glob = "*.cc"' matches — hidden files are left out unless the pattern names them, and a match of nothing is refused, since a mistyped pattern would otherwise embed nothing
+```
+
 ## Storage sized while running
 
 Every form so far fixes its length in the type, which a program reading a file cannot do: the size is

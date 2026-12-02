@@ -1,0 +1,515 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, rename, symlink,
+                write_text}
+import sysl.process.capture
+import sysl.text.{join, Search, split}
+
+// `embed_dir("dir")` (`embed.sysl`, `reference/arrays.md § A directory's files, embedded`): every
+// regular file under a directory, or those a `glob` matches, as a `[]const sysl.Embedded` sorted on
+// the path's bytes -- constant data everywhere, refused when it would be empty, and keyed into every
+// cache that replays a build by its listing as well as its bytes.
+//
+// Cells skipped, with the reason: a matched fifo or socket (`'…' is not a regular file`) -- the
+// library has no call that makes one, and the branch is one line beside the symlink cases; Windows
+// separators -- no Windows host builds this compiler; codegen units 1 vs 4 -- the list is one
+// constant the analyzer makes, below which nothing is new.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private emd_ready() -> bool = std_root().is_ok() && clang_available()
+
+// A project holding `main.sysl` and the other files named, each written under the root.
+private emd_project(main: string, files: []const (string, string)) -> string
+    val root = runner_project("main.sysl", main)
+
+    for i in 0..<files.len
+        emd_put(root, files[i].0, files[i].1)
+
+    root
+end emd_project
+
+private emd_put(root: string, name: string, text: string)
+    val at = s"$root/$name"
+
+    parent_of(at) match
+        Some(dir) -> make_dir_all(dir).unwrap()
+        None -> ()
+
+    write_text(at, text).unwrap()
+end emd_put
+
+// A directory of the files named, for the listing alone.
+private emd_tree(files: []const string) -> string
+    val root = absolute_path(make_temp_dir("sysl-emd-tree").unwrap())
+
+    for name in files
+        emd_put(root, name, name)
+
+    root
+end emd_tree
+
+// What `dir_listing` gives a directory and a pattern: the paths with a space between them, or the
+// refusal.
+private emd_listed(root: string, glob: string) -> string = dir_listing(root, glob) match
+    Ok(names) -> join(names.view(), " ")
+    Err(why) -> s"refused: $why"
+
+// What the program exits with, run through the run cache.
+private emd_ran(root: string) -> int = run_native_program(root, None, None, DefaultOptimization, buf()) match
+    Ok(code) -> code
+    Err(why) -> panic(s"the run was refused: ${failure_text(why)}")
+
+// What the program prints, built and run once.
+private emd_printed(root: string) -> string
+    val out_dir = absolute_path(make_temp_dir("sysl-emd-exe").unwrap())
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    said
+end emd_printed
+
+// The LLVM text of a project for a machine, or what it was refused with.
+private emd_llvm(root: string, machine: Option[string]) -> (string, string) =
+    emit_llvm_text(root, machine) match
+        Err(why) -> (why.message, "")
+        Ok(made) ->
+            if !made.report.is_empty() then (analysis_report(made.report), "")
+            else ("", made.text)
+
+// The refusal a project earns; empty where it compiled.
+private emd_refusal(main: string, files: []const (string, string)) -> string
+    val root = emd_project(main, files)
+    val got = emd_llvm(root, None)
+
+    remove_dir_all(root).unwrap_or(())
+    got.0
+end emd_refusal
+
+private emd_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end emd_cli
+
+// -- the listing ----------------------------------------------------------------------------------
+
+@test("with no glob every file at any depth is listed, hidden ones left out")
+emd_lists_every_file()
+    val root = emd_tree(["b.c", "sub/deep/x.c", ".hidden", ".git/config", "sub/.dot/y.c", "sub/z.h"])
+
+    assert_eq(emd_listed(root, ""), "b.c sub/deep/x.c sub/z.h")
+    remove_dir_all(root).unwrap_or(())
+end emd_lists_every_file
+
+@test("the order is the paths' bytes: capitals, punctuation and the separator among them")
+emd_order_is_bytes()
+    // '-' 0x2D < '.' 0x2E < '/' 0x2F < 'A' < '_' 0x5F < 'a': a filesystem's own order and a
+    // case-folding sort both disagree with this somewhere.
+    val root = emd_tree(["a.c", "_u.c", "B.c", "sub/x.c", "sub-1.c", "sub.c", "a", "ab"])
+
+    assert_eq(emd_listed(root, ""), "B.c _u.c a a.c ab sub-1.c sub.c sub/x.c")
+    remove_dir_all(root).unwrap_or(())
+end emd_order_is_bytes
+
+@test("a glob's star stays in one directory and a globstar crosses any number")
+emd_glob_depth()
+    val root = emd_tree(["top.c", "top.h", "a/one.c", "a/b/two.c", "a/b/two.h"])
+
+    assert_eq(emd_listed(root, "*.c"), "top.c")
+    assert_eq(emd_listed(root, "**/*.c"), "a/b/two.c a/one.c top.c")
+    assert_eq(emd_listed(root, "a/*"), "a/one.c")
+    assert_eq(emd_listed(root, "a/**"), "a/b/two.c a/b/two.h a/one.c")
+    assert_eq(emd_listed(root, "*/*/*.h"), "a/b/two.h")
+    assert_eq(emd_listed(root, "**"), emd_listed(root, ""))
+    remove_dir_all(root).unwrap_or(())
+end emd_glob_depth
+
+@test("a hidden file or directory is listed only where the glob names its dot")
+emd_hidden_named()
+    val root = emd_tree([".env", "a.c", ".git/config", "src/.keep"])
+
+    assert_eq(emd_listed(root, ".*"), ".env")
+    assert_eq(emd_listed(root, ".git/*"), ".git/config")
+    assert_eq(emd_listed(root, "**/.keep"), "src/.keep")
+    assert_eq(emd_listed(root, "*"), "a.c")
+    remove_dir_all(root).unwrap_or(())
+end emd_hidden_named
+
+@test("a link to a file is embedded under its own name, and one to a directory is walked")
+emd_links_are_followed()
+    val root = emd_tree(["real/a.c", "elsewhere/b.c"])
+
+    symlink(s"$root/real/a.c", s"$root/real/alias.c").unwrap()
+    symlink(s"$root/elsewhere", s"$root/real/linked").unwrap()
+
+    assert_eq(emd_listed(s"$root/real", ""), "a.c alias.c linked/b.c")
+    remove_dir_all(root).unwrap_or(())
+end emd_links_are_followed
+
+@test("a link back to a directory holding it is refused, since the walk would never end")
+emd_link_cycle_refused()
+    val root = emd_tree(["d/a.c"])
+
+    make_dir_all(s"$root/d/sub").unwrap()
+    symlink(s"$root/d", s"$root/d/sub/loop").unwrap()
+
+    val said = emd_listed(s"$root/d", "")
+
+    assert(said.contains("refused: cannot embed '"), said)
+    assert(said.contains("/d/sub/loop': it leads back to '"), said)
+    assert(said.contains("a directory that holds it, so the walk would never end"), said)
+
+    // A pattern that cannot reach below the top never walks into the loop at all.
+    assert_eq(emd_listed(s"$root/d", "*.c"), "a.c")
+    remove_dir_all(root).unwrap_or(())
+end emd_link_cycle_refused
+
+@test("a link to nothing is refused where the glob matches it, and passed over where it does not")
+emd_dangling_link()
+    val root = emd_tree(["a.c"])
+
+    symlink(s"$root/gone.h", s"$root/broken.h").unwrap()
+
+    val matched = emd_listed(root, "")
+
+    assert(matched.contains("refused: cannot embed '"), matched)
+    assert(matched.contains("/broken.h': "), matched)
+    assert_eq(emd_listed(root, "*.c"), "a.c")
+    remove_dir_all(root).unwrap_or(())
+end emd_dangling_link
+
+// -- the program ----------------------------------------------------------------------------------
+
+@test("embed_dir yields each file's path and every byte, through a module val, a function and a for")
+emd_the_files_arrive()
+    if !emd_ready() then return
+
+    val main =
+        "import sysl.raw.str_cast\n\n" +
+        "val all = embed_dir(\"data\")\n\n" +
+        "sources() -> []const Embedded = embed_dir(\"data\", glob = \"**/*.c\")\n\n" +
+        "for e in all\n    print(e.path, e.bytes.len)\n\n" +
+        "for e in sources()\n    print(e.path, str_cast(e.bytes))\n\n" +
+        "for e in embed_dir(\"data\", glob = \"*.h\")\n    print(\"inline\", e.path)\n"
+
+    val root = emd_project(main, [("data/b.c", "bee"), ("data/A.h", "aitch"), ("data/sub/x.c", "deep"),
+                                  ("data/.hidden", "no")])
+
+    val said = emd_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "A.h 5\nb.c 3\nsub/x.c 4\nb.c bee\nsub/x.c deep\ninline A.h\n")
+end emd_the_files_arrive
+
+@test("the list is constant data: no allocation, in a function as in a module val")
+emd_no_allocation()
+    if !emd_ready() then return
+
+    val main =
+        "local() -> []const Embedded = embed_dir(\"data\")\n\n" +
+        "val kept = embed_dir(\"data\")\n\n" +
+        "print(local().len + kept.len)\n"
+
+    val root = emd_project(main, [("data/a", "1"), ("data/b", "2")])
+    val text = emd_llvm(root, None).1
+
+    remove_dir_all(root).unwrap_or(())
+    assert(text.contains("x %struct.sysl$Embedded] [%struct.sysl$Embedded"), text)
+
+    val at = text.index_of("@local$$sysl()")
+
+    assert(at.is_some(), text)
+
+    val body = text[at.unwrap()..]
+    val end_ = body.index_of("\n}\n").unwrap_or(body.bytes.len)
+
+    assert(!body[0..<end_].contains("alloc"), body[0..<end_])
+    assert(body[0..<end_].contains("ret { ptr, ptr, i64 } { ptr null, ptr @.view"), body[0..<end_])
+end emd_no_allocation
+
+@test("on a bare target the list folds into data, with a 32-bit length on a 32-bit core")
+emd_bare_metal_fold()
+    if !emd_ready() then return
+
+    val main =
+        "val all = embed_dir(\"data\")\n\n" +
+        "@export(\"main\")\ntotal() -> usize\n    var n: usize = 0\n\n" +
+        "    for e in all\n        n += e.bytes.len\n\n    n\n"
+
+    val root = emd_project(main, [("data/a.bin", "abc")])
+    val got = emd_llvm(root, Some("thumb-freestanding-softfp"))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, "")
+    assert(got.1.contains("@all = private constant { ptr, ptr, i32 } { ptr null, ptr @.view"), got.1)
+    assert(got.1.contains("private constant [3 x i8] c\"abc\", align 16"), got.1)
+end emd_bare_metal_fold
+
+@test("every file's bytes start on the boundary align asks for")
+emd_the_boundary()
+    if !emd_ready() then return
+
+    val main =
+        "import sysl.slices.as_ptr\n\n" +
+        "var ok = true\n\n" +
+        "for e in embed_dir(\"data\", align = 4096)\n" +
+        "    if usize(as_ptr(e.bytes)) % 4096 != 0 then ok = false\n\n" +
+        "exit(if ok then 7 else 1)\n"
+
+    val root = emd_project(main, [("data/x", "x"), ("data/y", "yy")])
+    val text = emd_llvm(root, None).1
+    val code = emd_ran(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(code, 7)
+    assert(text.contains("c\"x\", align 4096"), text)
+    assert(text.contains("c\"yy\", align 4096"), text)
+end emd_the_boundary
+
+@test("a relative path is read beside the file that writes it, and an absolute one as written")
+emd_relative_and_absolute()
+    if !emd_ready() then return
+
+    val other = absolute_path(make_temp_dir("sysl-emd-abs").unwrap())
+
+    emd_put(other, "one", "1")
+    emd_put(other, "two", "2")
+
+    val root = emd_project(
+        s"import assets.files\n\nexit(int(files().len) * 10 + int(embed_dir(\"$other\").len))\n",
+        [("assets/assets.sysl", "module assets\n\nfiles() -> []const Embedded = embed_dir(\"d\")\n"),
+         ("assets/d/a", "a"), ("d/x", "x"), ("d/y", "y"), ("d/z", "z")])
+
+    val code = emd_ran(root)
+
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(other).unwrap_or(())
+    assert_eq(code, 12, "one file beside assets.sysl, not the root's three; two at the absolute path")
+end emd_relative_and_absolute
+
+@test("a function of the program's own called embed_dir is what a call reaches")
+emd_yields_to_a_declaration()
+    if !emd_ready() then return
+
+    val root = runner_project("main.sysl", "embed_dir(s: string) -> int = 9\n\nexit(embed_dir(\"nothing\"))\n")
+    val code = emd_ran(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(code, 9)
+end emd_yields_to_a_declaration
+
+// -- the cache ------------------------------------------------------------------------------------
+
+// Its exit code names the listing: how many files, the last one's first letter, and its first byte.
+private val emd_listing_program: string =
+    "val all = embed_dir(\"data\")\nval last = all[all.len - 1]\n\n" +
+    "exit(int(all.len) * 20 + int(last.path.bytes[0] - u8('a')) * 5 + int(last.bytes[0] - u8('0')))\n"
+
+@test("a file added, renamed, edited or removed is a different program to the run cache")
+emd_the_listing_is_keyed()
+    if !emd_ready() then return
+
+    val cache = make_temp_dir("sysl-emd-cache").unwrap()
+
+    use_run_cache_dir(Some(cache))
+
+    val root = emd_project(emd_listing_program, [("data/a", "1")])
+    val first = emd_ran(root)
+
+    emd_put(root, "data/b", "1")
+
+    val added = emd_ran(root)
+
+    rename(s"$root/data/b", s"$root/data/c").unwrap()
+
+    val renamed = emd_ran(root)
+
+    emd_put(root, "data/c", "3")
+
+    val edited = emd_ran(root)
+
+    remove_file(s"$root/data/a").unwrap()
+
+    val removed = emd_ran(root)
+
+    use_run_cache_dir(None)
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(cache).unwrap_or(())
+    assert_eq(first, 21)
+    assert_eq(added, 46, "an added file")
+    assert_eq(renamed, 51, "a renamed file")
+    assert_eq(edited, 53, "an edited file")
+    assert_eq(removed, 33, "a removed file")
+end emd_the_listing_is_keyed
+
+@test("the directories a source embeds are found in its text, with their glob, and keyed by listing")
+emd_inputs_are_found_in_the_text()
+    val dir = absolute_path(make_temp_dir("sysl-emd-inputs").unwrap())
+
+    emd_put(dir, "d/a.c", "a")
+    emd_put(dir, "d/b.h", "b")
+
+    val text =
+        "val a = embed_dir(\"d\")\n" +
+        "val b = embed_dir(\n    raw\"d\", align = 64, glob = \"*.c\")\n" +
+        "val c = embed_dir(\"d\", glob = s\"*.h\") // glob = \"*.x\"\n" +
+        "val e = embed_dir(\"missing\")\n" +
+        "val f = my_embed_dir(\"d\")\n"
+
+    val before = embedded_inputs(s"$dir/main.sysl", text.bytes)
+
+    emd_put(dir, "d/c.c", "c")
+
+    val after = embedded_inputs(s"$dir/main.sysl", text.bytes)
+
+    remove_dir_all(dir).unwrap_or(())
+    assert_eq(before.len(), 4)
+    assert_eq(before[0].0, s"embed_dir:$dir/d:")
+    assert_eq(before[1].0, s"embed_dir:$dir/d:*.c")
+    assert_eq(before[2].0, s"embed_dir:$dir/d:*.h")
+    assert_eq(before[3].0, s"embed_dir:$dir/missing:")
+    assert_eq(before[3].1, "absent")
+    assert(before[0].1 != after[0].1, "a file added under no glob changes the key")
+    assert(before[1].1 != after[1].1, "a file the glob matches changes the key")
+    assert_eq(before[2].1, after[2].1, "a file the glob does not match leaves the key")
+end emd_inputs_are_found_in_the_text
+
+// -- separate compilation and `sysl doc` -----------------------------------------------------------
+
+@test("a library that embeds a directory builds alone and serves a program, which sees a file added")
+emd_through_a_library()
+    if !emd_ready() then return
+
+    val ws = absolute_path(make_temp_dir("sysl-emd-ws").unwrap())
+    val cache = make_temp_dir("sysl-emd-ws-cache").unwrap()
+
+    emd_put(ws, "sysl.hocon", "package { name = \"lib\", version = \"0.1.0\" }\nworkspace = [\"app\"]\n")
+    emd_put(ws, "lib/lib.sysl", "module lib\n\nval files: []const Embedded = embed_dir(\"d\")\n\n" +
+            "count() -> int = int(files.len)\n")
+    emd_put(ws, "lib/d/a", "a")
+    emd_put(ws, "app/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" +
+            "dependencies { lib { workspace = true } }\n")
+    emd_put(ws, "app/main.sysl", "import lib.{count, files}\n\nexit(count() * 10 + int(files[0].bytes[0] - u8('a')))\n")
+
+    val checked = emd_cli(["sysl", "build-lib", ws])
+
+    use_run_cache_dir(Some(cache))
+
+    val first = emd_ran(s"$ws/app")
+
+    emd_put(ws, "lib/d/b", "b")
+
+    val second = emd_ran(s"$ws/app")
+
+    use_run_cache_dir(None)
+    remove_dir_all(ws).unwrap_or(())
+    remove_dir_all(cache).unwrap_or(())
+    assert_eq(checked.0, Fine, checked.1)
+    assert_eq(first, 10)
+    assert_eq(second, 20, "the library's listing is in the key the program is replayed by")
+end emd_through_a_library
+
+@test("sysl doc shows a val holding a directory embed as written")
+emd_doc_shows_it()
+    if !std_root().is_ok() then return
+
+    val root = absolute_path(make_temp_dir("sysl-emd-doc").unwrap())
+
+    emd_put(root, "a/a.sysl", "module demo.a\n\n/** Every file. */\nval assets = embed_dir(\"d\")\n\n" +
+            "/** The C only. */\nval sources: []const Embedded = embed_dir(\"d\", glob = \"*.c\")\n")
+    emd_put(root, "a/d/x.c", "x")
+
+    val out = s"$root/out"
+    val said = emd_cli(["sysl", "doc", "-o", out, root])
+    val page = read_text(s"$out/demo-a.md").unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said.0, Fine, said.1)
+    assert(page.contains("val assets = embed_dir(\"d\")\n"), page)
+    assert(page.contains("val sources: []const Embedded = embed_dir(\"d\", …)\n"), page)
+end emd_doc_shows_it
+
+// -- the refusals ---------------------------------------------------------------------------------
+
+@test("a match of nothing is refused, with the pattern and the hidden-file rule named")
+emd_refuses_an_empty_match()
+    if !emd_ready() then return
+
+    val typo = emd_refusal("print(embed_dir(\"d\", glob = \"*.cc\").len)\n", [("d/a.c", "a")])
+    val hidden = emd_refusal("print(embed_dir(\"d\").len)\n", [("d/.only", "a")])
+
+    assert(typo.contains("/d' holds no file that 'glob = \"*.cc\"' matches — hidden files are left " +
+                         "out unless the pattern names them, and a match of nothing is refused, since a " +
+                         "mistyped pattern would otherwise embed nothing"), typo)
+    assert(hidden.contains("/d' holds no file to embed — hidden files are left out"), hidden)
+end emd_refuses_an_empty_match
+
+@test("a directory that is not there, or a file, is refused, naming the path tried")
+emd_refuses_a_missing_dir_and_a_file()
+    if !emd_ready() then return
+
+    val missing = emd_refusal("print(embed_dir(\"nope\").len)\n", [])
+    val file = emd_refusal("print(embed_dir(\"x.bin\").len)\n", [("x.bin", "x")])
+    val dir = emd_refusal("print(embed(\"sub\").len)\n", [("sub/x.txt", "x")])
+
+    assert(missing.contains("cannot embed 'nope': there is no directory at '/"), missing)
+    assert(missing.contains("/nope' — a relative path is read from the directory of the file"), missing)
+    assert(file.contains("/x.bin' is a file, and 'embed_dir' takes a directory — embed(\"x.bin\") " +
+                         "embeds the one file"), file)
+    assert(dir.contains("/sub' is a directory, and 'embed' takes a file — embed_dir(\"sub\") embeds " +
+                        "every file in it"), dir)
+end emd_refuses_a_missing_dir_and_a_file
+
+@test("a path or a glob that is not a literal is refused, since a replayed build could not see it")
+emd_refuses_computed_arguments()
+    if !emd_ready() then return
+
+    val path = emd_refusal("val n = \"d\"\nprint(embed_dir(n).len)\n", [("d/a", "a")])
+    val glob = emd_refusal("val g = \"*\"\nprint(embed_dir(\"d\", glob = g).len)\n", [("d/a", "a")])
+
+    assert(path.contains("'embed_dir' reads its directory while compiling, and a build that is replayed " +
+                         "has to know which files it read without compiling again — so the path is " +
+                         "written as a string literal, not computed"), path)
+    assert(glob.contains("'glob' on 'embed_dir' is written as a string literal, not computed"), glob)
+end emd_refuses_computed_arguments
+
+@test("a malformed or empty glob is refused")
+emd_refuses_a_malformed_glob()
+    if !emd_ready() then return
+
+    val open = emd_refusal("print(embed_dir(\"d\", glob = \"[ab\").len)\n", [("d/a", "a")])
+    val empty = emd_refusal("print(embed_dir(\"d\", glob = \"\").len)\n", [("d/a", "a")])
+
+    assert(open.contains("'glob = \"[ab\"' is not a pattern 'embed_dir' can match — every '[' is " +
+                         "closed, no '\\' ends it, and it is not empty"), open)
+    assert(empty.contains("'glob = \"\"' is not a pattern 'embed_dir' can match"), empty)
+end emd_refuses_a_malformed_glob
+
+@test("embed_dir takes one path, and only glob and align beside it, each once")
+emd_refuses_other_arguments()
+    if !emd_ready() then return
+
+    val none = emd_refusal("print(embed_dir().len)\n", [])
+    val two = emd_refusal("print(embed_dir(\"a\", \"b\").len)\n", [])
+    val named = emd_refusal("print(embed_dir(\"a\", depth = 2).len)\n", [])
+    val twice = emd_refusal("print(embed_dir(\"a\", glob = \"*\", glob = \"*\").len)\n", [])
+    val three = emd_refusal("print(embed_dir(\"d\", align = 3).len)\n", [("d/a", "a")])
+
+    assert(none.contains("'embed_dir' takes the directory's path — embed_dir(\"src\")"), none)
+    assert(two.contains("'embed_dir' takes one path"), two)
+    assert(named.contains("'embed_dir' takes the directory's path and, optionally, 'glob = \"pattern\"' " +
+                          "and 'align = n' — there is no 'depth'"), named)
+    assert(twice.contains("there is no 'glob'"), twice)
+    assert(three.contains("'align = 3' is not an alignment"), three)
+end emd_refuses_other_arguments

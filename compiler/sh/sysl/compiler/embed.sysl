@@ -2,8 +2,10 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.fs.{exists, is_dir, read_bytes}
-import sysl.text.{from_utf8_unchecked, Search}
+import sysl.fs.{canonicalize, entries, exists, is_dir, metadata, read_bytes}
+import sysl.path.{is_valid_pattern, matches}
+import sysl.slices.sort_by
+import sysl.text.{from_utf8_unchecked, split, Search}
 
 // A file's bytes written into the program while compiling: `embed("hello.elf")` is a `[]const u8`
 // over a constant the object file carries, as Rust's `include_bytes!` and C23's `#embed` are.
@@ -27,13 +29,17 @@ import sysl.text.{from_utf8_unchecked, Search}
 // The boundary embedded bytes start on where the call asks for none.
 const EmbedAlign: usize = 16
 
-// Whether a name in call position is the form. Like the system-register forms, a function or a local
-// of the name is what a call reaches: `embed` is an ordinary enough word to be somebody's own.
+// Whether a name in call position is one of the two forms, `embed` or `embed_dir`. Like the
+// system-register forms, a function or a local of the name is what a call reaches: both are ordinary
+// enough words to be somebody's own.
 embed_form(cx: &Analyzer, name: string) -> bool =
-    name == "embed" && cx.lookup(name).is_none() && function_keys(cx, name).is_empty()
+    (name == "embed" || name == "embed_dir") && cx.lookup(name).is_none() &&
+    function_keys(cx, name).is_empty()
 
-// `embed("path")` or `embed("path", align = n)`, analyzed.
-embed_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
+// `embed("path")`, `embed("path", align = n)`, or `embed_dir(...)` where `name` says so.
+embed_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
+    if name == "embed_dir" then return embed_dir_call(cx, span, args)
+
     var written: Option[Expr] = None
     var align: Option[Expr] = None
 
@@ -62,14 +68,15 @@ embed_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
                           "replayed has to know which files it read without compiling again — so the " +
                           "path is written as a string literal, not computed: embed(\"logo.bin\")")
 
-    val boundary = embed_boundary(cx, align)
+    val boundary = embed_boundary(cx, "embed", align)
 
     if boundary == 0 then return bad_expr(span)
 
     val at = beside(cx.scope.src.name, rel)
 
     if is_dir(at)
-        return cx.err(arg.span, s"'$at' is a directory, and 'embed' takes a file")
+        return cx.err(arg.span, s"'$at' is a directory, and 'embed' takes a file — " +
+                      s"embed_dir(\"$rel\") embeds every file in it")
 
     if !exists(at)
         return cx.err(arg.span, s"cannot embed '$rel': there is no file at '$at' — a relative path " +
@@ -82,7 +89,7 @@ end embed_call
 
 // The boundary the bytes start on: 16 where the call names none, or the constant power of two it
 // names. Zero where that was refused.
-private embed_boundary(cx: &Analyzer, align: Option[Expr]) -> usize
+private embed_boundary(cx: &Analyzer, form: string, align: Option[Expr]) -> usize
     if align.is_none() then return EmbedAlign
 
     val x = align.unwrap()
@@ -90,7 +97,7 @@ private embed_boundary(cx: &Analyzer, align: Option[Expr]) -> usize
     val n = const_fold(cx, x) match
         Some(ConstInt(v)) -> v.to_long().unwrap_or(0)
         _ ->
-            cx.fault(x.span, "'align' on 'embed' needs a constant — the boundary is part of the " +
+            cx.fault(x.span, s"'align' on '$form' needs a constant — the boundary is part of the " +
                      "object file, so it is fixed while compiling")
             return 0
 
@@ -101,6 +108,222 @@ private embed_boundary(cx: &Analyzer, align: Option[Expr]) -> usize
 
     usize(n)
 end embed_boundary
+
+// -- `embed_dir` --------------------------------------------------------------------------------------
+
+// `embed_dir("dir")`, with `glob = "pattern"` and `align = n` beside it where wanted: every regular
+// file under the directory that the pattern matches, as a `[]const sysl.Embedded` -- each one's path
+// below the directory and its bytes, laid down as `embed` lays one file down.
+//
+// **The list is one constant**, a `TBufLit` of struct literals whose parts are a string literal and a
+// `TEmbed`: the shape a `[]const T` literal of constants already has, so it is data in a module `val`,
+// data in a function, and data on a bare target, with nothing new below the analyzer.
+//
+// **The order is the paths' bytes**, with `/` between the parts on every host, so a build lists the
+// same files in the same order on every machine whatever order its filesystem hands them out in. The
+// pattern is `sysl.path.matches`'s, read against that path: `*` stays in one directory and `**` crosses
+// any number, a leading `.` is reached only by writing it, and no pattern is `**`. A match of nothing
+// is refused, since a mistyped pattern would otherwise embed nothing without a word.
+//
+// **A link is followed**: a link to a file embeds the file under the link's own name, and a link to a
+// directory is walked as the directory -- except one that leads back to a directory holding it, which
+// would make the walk endless and is refused.
+//
+// The path and the pattern are string literals for the reason `embed`'s path is: `embedded_inputs`
+// reads both from the source text, and keys the listing they give as well as every file's bytes.
+private embed_dir_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
+    var written: Option[Expr] = None
+    var glob: Option[Expr] = None
+    var align: Option[Expr] = None
+
+    for item in args
+        *item.kind match
+            NamedArg(name, value) ->
+                if name == "align" && align.is_none() then align = Some(value)
+                else if name == "glob" && glob.is_none() then glob = Some(value)
+                else
+                    return cx.err(item.span, s"'embed_dir' takes the directory's path and, optionally, " +
+                                  s"'glob = \"pattern\"' and 'align = n' — there is no '$name' — " +
+                                  "embed_dir(\"src\", glob = \"**/*.c\")")
+            _ ->
+                if written.is_some()
+                    return cx.err(item.span, "'embed_dir' takes one path — embed_dir(\"src\")")
+
+                written = Some(item)
+
+    if written.is_none()
+        return cx.err(span, "'embed_dir' takes the directory's path — embed_dir(\"src\")")
+
+    val arg = written.unwrap()
+
+    val rel = *arg.kind match
+        StrLit(s) -> s
+        _ ->
+            return cx.err(arg.span, "'embed_dir' reads its directory while compiling, and a build that " +
+                          "is replayed has to know which files it read without compiling again — so " +
+                          "the path is written as a string literal, not computed: embed_dir(\"src\")")
+
+    var pattern = ""
+
+    if glob.is_some()
+        val g = glob.unwrap()
+
+        pattern = *g.kind match
+            StrLit(s) -> s
+            _ ->
+                return cx.err(g.span, "'glob' on 'embed_dir' is written as a string literal, not " +
+                              "computed, for the reason the path is — embed_dir(\"src\", glob = \"**/*.c\")")
+
+        if pattern == "" || !is_valid_pattern(pattern)
+            return cx.err(g.span, s"'glob = \"$pattern\"' is not a pattern 'embed_dir' can match — " +
+                          "every '[' is closed, no '\\' ends it, and it is not empty")
+    end if
+
+    val boundary = embed_boundary(cx, "embed_dir", align)
+
+    if boundary == 0 then return bad_expr(span)
+
+    val at = beside(cx.scope.src.name, rel)
+
+    if !exists(at)
+        return cx.err(arg.span, s"cannot embed '$rel': there is no directory at '$at' — a relative " +
+                      "path is read from the directory of the file that writes it")
+
+    if !is_dir(at)
+        return cx.err(arg.span, s"'$at' is a file, and 'embed_dir' takes a directory — " +
+                      s"embed(\"$rel\") embeds the one file")
+
+    val found = dir_listing(at, pattern) match
+        Ok(names) -> names
+        Err(why) -> return cx.err(arg.span, why)
+
+    if found.is_empty()
+        val what = if pattern == "" then "holds no file to embed"
+        else s"holds no file that 'glob = \"$pattern\"' matches"
+
+        return cx.err(arg.span, s"'$at' $what — hidden files are left out unless the pattern " +
+                      "names them, and a match of nothing is refused, since a mistyped pattern would " +
+                      "otherwise embed nothing")
+    end if
+
+    val item_ty = library_type(cx, span, "sysl.Embedded")
+
+    val fd = underlying(item_ty) match
+        Struct(f) -> f
+        _ -> return bad_expr(span)
+
+    var items: Buf[TExpr] = buf()
+
+    for name in found
+        val file = s"$at/$name"
+
+        val bytes = read_bytes(file) match
+            Ok(b) -> b
+            Err(why) -> return cx.err(arg.span, s"cannot embed '$file': ${why.message()}")
+
+        var parts: Buf[TExpr] = buf()
+
+        parts.push(TExpr(span, TStrLit(name)))
+        parts.push(TExpr(span, TEmbed(file, bytes, int(boundary))))
+        items.push(TExpr(span, TStructNew(fd, parts)))
+
+    TExpr(span, TBufLit(items, Slice(item_ty, true)))
+end embed_dir_call
+
+// The files under `dir` that `pattern` matches (every one not hidden where it is empty), each as its
+// path below `dir` with `/` between the parts, sorted on the path's bytes -- or why the walk failed.
+// The analyzer and `embedded_inputs` both list a directory through here, so the key a replayed build
+// is asked by is made of exactly the files the build embedded.
+dir_listing(dir: string, pattern: string) -> Result[Buf[string], string]
+    val glob = if pattern == "" then "**" else pattern
+    var out: Buf[string] = buf()
+    var above: Buf[string] = buf()
+
+    above.push(canonicalize(dir).unwrap_or(dir))
+    list_into(&out, &above, dir, "", glob, glob_depth(glob), dotted_part(glob))?
+    sort_by(out.view_mut(), (a, b) -> bytes_before(a.bytes, b.bytes))
+    Ok(out)
+end dir_listing
+
+// One directory's entries into `out`, the directories among them walked in turn. `above` holds the
+// real path of every directory the walk is inside, which is how a link back to one is seen.
+private list_into(out: *Buf[string], above: *Buf[string], dir: string, prefix: string, glob: string,
+                  depth: usize, dotted: bool) -> Result[unit, string]
+    val names = entries(dir) match
+        Ok(n) -> n
+        Err(why) -> return Err(s"cannot embed '$dir': ${why.message()}")
+
+    for name in names
+        val rel = if prefix == "" then name else s"$prefix/$name"
+        val full = s"$dir/$name"
+
+        val meta = metadata(full) match
+            Ok(m) -> m
+            Err(why) ->
+                if matches(glob, rel) then return Err(s"cannot embed '$full': ${why.message()}")
+
+                continue
+
+        if meta.is_dir()
+            // Below the depth a pattern without `**` reaches, and into a hidden directory a pattern
+            // never names, there is nothing to find.
+            if slashes(rel) + 1 >= depth then continue
+
+            if name.starts_with(".") && !dotted then continue
+
+            val real = canonicalize(full).unwrap_or(full)
+
+            for each in above.view()
+                if each == real
+                    return Err(s"cannot embed '$full': it leads back to '$real', a directory that " +
+                               "holds it, so the walk would never end")
+
+            above.push(real)
+            list_into(out, above, full, rel, glob, depth, dotted)?
+            above.pop()
+        else if matches(glob, rel)
+            if !meta.is_file()
+                return Err(s"'$full' is not a regular file, and 'embed_dir' embeds files")
+
+            out.push(rel)
+
+    Ok(())
+end list_into
+
+// How many parts deep a pattern reaches: its parts, or every depth where one of them is `**`.
+private glob_depth(glob: string) -> usize
+    for part in split(glob, "/")
+        if part == "**" then return usize::Max
+
+    slashes(glob) + 1
+end glob_depth
+
+// Whether a part of the pattern begins with a dot, which is what lets a hidden directory be walked.
+private dotted_part(glob: string) -> bool
+    for part in split(glob, "/")
+        if part.starts_with(".") then return true
+
+    false
+end dotted_part
+
+private slashes(s: string) -> usize
+    var n: usize = 0
+
+    for c in s.bytes
+        if c == u8('/') then n += 1
+
+    n
+end slashes
+
+// Whether `a` sorts before `b` byte by byte, a prefix first.
+private bytes_before(a: []const u8, b: []const u8) -> bool
+    val n = if a.len < b.len then a.len else b.len
+
+    for i in 0..<n
+        if a[i] != b[i] then return a[i] < b[i]
+
+    a.len < b.len
+end bytes_before
 
 // Where a path written in `file` names: from the root as written, or from the file's own directory.
 beside(file: string, written: string) -> string =
@@ -177,7 +400,7 @@ end incbin_path_in
 
 // The files a source's `embed("...")` calls and `.incbin "..."` lines read, each as its absolute path
 // and the fingerprint of its bytes -- or `absent`, which keys a build that was refused the same as
-// any other refusal. **Read from the text rather than from an analysis**, because a cache is asked
+// any other refusal -- and each `embed_dir("...")` as its directory, pattern and listing. **Read from the text rather than from an analysis**, because a cache is asked
 // before anything is analyzed; that is why the path has to be a literal. A word that only looks like
 // one -- `embed(` in a comment, a function of the user's own called `embed` -- adds a file the build
 // did not need to the key, which costs a rebuild when that file changes and never a stale replay.
@@ -188,7 +411,14 @@ embedded_inputs(file: string, text: []const u8) -> Buf[(string, string)]
     while i < text.len
         val c = text[i]
 
-        if c == u8('e') && word_at(text, i, "embed") && (i == 0 || !name_byte(text[i - 1]))
+        val starts = c == u8('e') && (i == 0 || !name_byte(text[i - 1]))
+
+        if starts && word_at(text, i, "embed_dir")
+            val lit = embed_literal(text, i + 9)
+
+            if lit.is_some()
+                push_dir_input(&out, file, lit.unwrap(), glob_literal(text, i + 9).unwrap_or(""))
+        else if starts && word_at(text, i, "embed")
             val lit = embed_literal(text, i + 5)
 
             if lit.is_some() then push_input(&out, file, lit.unwrap())
@@ -213,6 +443,79 @@ private push_input(out: *Buf[(string, string)], file: string, written: string)
     out.push((s"embed:$at", mark))
 end push_input
 
+// A directory embed keyed by its LISTING as well as its bytes: every file the pattern matches, by its
+// path below the directory and its own fingerprint, so a file added, removed or renamed is a different
+// key exactly as an edit to one is.
+private push_dir_input(out: *Buf[(string, string)], file: string, written: string, glob: string)
+    val at = beside(file, written)
+
+    val mark = if !is_dir(at) then "absent"
+    else dir_listing(at, glob) match
+        Ok(names) -> listing_fingerprint(at, names)
+        Err(_) -> "absent"
+
+    out.push((s"embed_dir:$at:$glob", mark))
+end push_dir_input
+
+private listing_fingerprint(at: string, names: Buf[string]) -> string
+    var all: Buf[u8] = buf()
+
+    for name in names
+        val mark = read_bytes(s"$at/$name") match
+            Ok(bytes) -> bytes_fingerprint(bytes)
+            Err(_) -> "absent"
+
+        all.extend(name.bytes)
+        all.push(0)
+        all.extend(mark.bytes)
+        all.push(u8('\n'))
+
+    bytes_fingerprint(all.view())
+end listing_fingerprint
+
+// The pattern of a `glob = "..."` among the arguments whose `(` begins at or after `start`, where one
+// is written as a literal before the call's own `)`.
+private glob_literal(b: []const u8, start: usize) -> Option[string]
+    var i = skip_space(b, start)
+
+    if i >= b.len || b[i] != u8('(') then return None
+
+    i += 1
+
+    var depth = 0
+
+    while i < b.len
+        val c = b[i]
+
+        if c == u8('"')
+            i += 1
+
+            while i < b.len && b[i] != u8('"')
+                i += if b[i] == u8('\\') then 2 else 1
+
+            i += 1
+            continue
+        end if
+
+        if c == u8('(') then depth += 1
+
+        if c == u8(')')
+            if depth == 0 then return None
+
+            depth -= 1
+
+        if c == u8('g') && word_at(b, i, "glob") && !name_byte(b[i - 1]) &&
+           (i + 4 >= b.len || !name_byte(b[i + 4]))
+            val eq = skip_space(b, i + 4)
+
+            if eq + 1 < b.len && b[eq] == u8('=') && b[eq + 1] != u8('=')
+                return literal_at(b, skip_space(b, eq + 1))
+
+        i += 1
+
+    None
+end glob_literal
+
 // The path in `embed(` + blanks + a string literal, as the literal decodes, where that is what
 // follows.
 private embed_literal(b: []const u8, start: usize) -> Option[string]
@@ -220,7 +523,12 @@ private embed_literal(b: []const u8, start: usize) -> Option[string]
 
     if i >= b.len || b[i] != u8('(') then return None
 
-    i = skip_space(b, i + 1)
+    literal_at(b, skip_space(b, i + 1))
+end embed_literal
+
+// A string literal starting at `start`, as it decodes, in any spelling that holds no hole.
+private literal_at(b: []const u8, start: usize) -> Option[string]
+    var i = start
 
     // `s"..."` with no hole is the plain literal it decodes to, and is taken as one.
     if word_at(b, i, "s\"") || word_at(b, i, "f\"") then i += 1
@@ -235,7 +543,7 @@ private embed_literal(b: []const u8, start: usize) -> Option[string]
         return if j < b.len then Some(from_utf8_unchecked(b[from..<j])) else None
 
     quoted_after(b, i)
-end embed_literal
+end literal_at
 
 // A path in quotes starting at `start`, on one line. Two spellings reach here: a sysl literal,
 // `"..."`, whose `\"` and `\\` are decoded; and an assembler's quotes written inside one, `\"...\"`,

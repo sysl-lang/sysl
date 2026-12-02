@@ -1,0 +1,256 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.File
+import sysl.io.read_all_text
+import sysl.posix.time.sleep
+import sysl.threads as th
+import sysl.time.millis
+
+// What `fork` and `exit_now` promise, asserted with real children: the parent is handed a `Spawned`
+// that waits and signals as one `spawn` started does, the child is `InChild` and ends with `exit_now`,
+// and the child sees the parent's memory as it stood at the call and nothing after.
+//
+// The cells: a child's exit code, its signal, a panic and a trap in it; a pipe the child writes and the
+// parent reads; several children at once, collected in the order they were made; the child's copy
+// changed without the parent seeing it; `kill`, `try_wait`, `wait_usage` and a drop without a wait on
+// the parent's handle; and a fork while another thread is allocating, the child allocating too.
+//
+// Skipped here, and where they are: what the child's `exit_now` does and does not write out, and that
+// it runs none of the parent's `atexit` handlers -- the counted heap's report among them -- need a
+// program's own standard output and exit, so they are `compiler/tests_frk_process_fork.sysl`'s, which
+// builds and runs one; the refusal on a target with no processes is there too.
+
+// Whether a pid still names a process -- a running child or a zombie -- asked of the kernel itself.
+private extern "kill" fk_signal(pid: i32, sig: int) -> int
+
+// Everything left to read on `f`, which is then closed.
+private fk_drained(f: File) -> string
+    var g = f
+    val text = read_all_text(&g).unwrap()
+
+    g.close().unwrap()
+    text
+end fk_drained
+
+// In a child: `text` written into `w`, closed, and the child ended with `code`. Nothing after a
+// `fork` in a child returns to the test runner.
+private fk_say_and_end(w: File, text: string, code: int) -> never
+    var g = w
+
+    g.write(text.bytes)
+    g.close().unwrap()
+    exit_now(code)
+end fk_say_and_end
+
+// `fk_say_and_end` after `turns` twentieths of a second.
+private fk_say_and_end_late(w: File, text: string, code: int, turns: int) -> never
+    sleep(millis(turns * 20))
+    fk_say_and_end(w, text, code)
+
+// A child that sleeps until it is stopped: never ending by itself inside a test's life.
+private fk_sleeper() -> &Spawned
+    fork().unwrap() match
+        InChild ->
+            loop
+                sleep(millis(50))
+        InParent(child) -> child
+end fk_sleeper
+
+// ## The two sides
+
+@test("fork answers the parent a child with a pid of its own, whose exit code the wait reports")
+fk_parent_waits_for_an_exit_code()
+    fork().unwrap() match
+        InChild -> exit_now(3)
+        InParent(child) ->
+            assert(child.pid() > 0, "the child's pid is not above zero")
+            assert(child.pid() != int(pid()), "the child has the parent's pid")
+            assert_eq(child.wait().unwrap(), Status.Exited(3))
+            assert_eq(child.wait().unwrap(), Status.Exited(3))
+
+@test("a child that exits zero is ok, and its group is the parent's")
+fk_child_exits_zero()
+    fork().unwrap() match
+        InChild -> exit_now(0)
+        InParent(child) ->
+            assert_eq(child.group(), process_group())
+            assert(child.wait().unwrap().ok(), "exit_now(0) was not ok")
+
+@test("a child writes into a pipe and the parent reads it, with the child's own pid")
+fk_child_writes_a_pipe()
+    val (r, w) = pipe().unwrap()
+
+    fork().unwrap() match
+        InChild -> fk_say_and_end(w, s"child ${pid()}", 0)
+        InParent(child) ->
+            var g = w
+
+            g.close().unwrap()
+            assert_eq(fk_drained(r), s"child ${child.pid()}")
+            assert_eq(child.wait().unwrap(), Status.Exited(0))
+
+@test("the child changes its copy of the parent's memory, and the parent never sees it")
+fk_child_has_its_own_copy()
+    var held: Buf[int] = buf()
+
+    for i in 1..<11
+        held.push(i)
+
+    val (r, w) = pipe().unwrap()
+
+    fork().unwrap() match
+        InChild ->
+            var sum = 0
+
+            for i in 0..<held.len()
+                held[i] = held[i] * 2
+                sum += held[i]
+
+            fk_say_and_end(w, s"$sum", 0)
+        InParent(child) ->
+            var g = w
+
+            g.close().unwrap()
+            assert_eq(fk_drained(r), "110")
+            assert_eq(child.wait().unwrap(), Status.Exited(0))
+
+            var mine = 0
+
+            for v in held
+                mine += v
+
+            assert_eq(mine, 55)
+
+@test("several children at once, each answering through its own pipe, are collected in the order made")
+fk_several_children_in_order()
+    var kids: Buf[&Spawned] = buf()
+    var ends: Buf[File] = buf()
+
+    for i in 0..<6
+        val (r, w) = pipe().unwrap()
+
+        fork().unwrap() match
+            InChild ->
+                // The last made answers first: a child that waited for none of its elders.
+                fk_say_and_end_late(w, s"${i * i}", i, 6 - i)
+            InParent(child) ->
+                var g = w
+
+                g.close().unwrap()
+                kids.push(child)
+                ends.push(r)
+
+    var said: Buf[string] = buf()
+
+    for i in 0..<6
+        said.push(fk_drained(ends[i]))
+        assert_eq(kids[i].wait().unwrap(), Status.Exited(i))
+
+    assert_eq(s"${said[0]} ${said[1]} ${said[2]} ${said[3]} ${said[4]} ${said[5]}", "0 1 4 9 16 25")
+
+// ## A child that does not end well
+
+@test("a child that panics is Signalled(6), the abort a panic ends with")
+fk_child_panics()
+    fork().unwrap() match
+        InChild -> panic("the forked child panics on purpose")
+        InParent(child) -> assert_eq(child.wait().unwrap(), Status.Signalled(6))
+
+private fk_index(xs: []const int, at: usize) -> int = xs[at]
+
+@test("a child that traps is Signalled, never an exit code")
+fk_child_traps()
+    fork().unwrap() match
+        InChild ->
+            val xs = [1, 2, 3]
+
+            exit_now(fk_index(xs, usize(pid() % 1 + 7)))
+        InParent(child) ->
+            child.wait().unwrap() match
+                Signalled(_) -> ()
+                other -> assert(false, s"a trapping child ended $other")
+
+@test("a forked child is killed through its handle and reported Signalled(9)")
+fk_child_killed()
+    val child = fk_sleeper()
+
+    child.kill(9).unwrap()
+    assert_eq(child.wait().unwrap(), Status.Signalled(9))
+
+@test("try_wait on a forked child is None while it runs, and wait_usage answers once it ends")
+fk_child_try_wait_then_usage()
+    val child = fk_sleeper()
+
+    assert(child.try_wait().unwrap().is_none(), "a sleeping child had ended")
+    child.kill(15).unwrap()
+
+    val (s, _) = child.wait_usage().unwrap()
+
+    assert_eq(s, Status.Signalled(15))
+    assert_eq(child.wait().unwrap(), Status.Signalled(15))
+
+@test("a forked child dropped unwaited is stopped and reaped, leaving no process behind")
+fk_dropped_child_is_reaped()
+    val id = fk_dropped_pid()
+
+    assert(fk_signal(i32(id), 0) != 0, s"pid $id still names a process after its handle was dropped")
+
+// The pid of a forked sleeper whose handle has gone out of scope.
+private fk_dropped_pid() -> int
+    val child = fk_sleeper()
+
+    child.pid()
+end fk_dropped_pid
+
+// ## A fork while another thread runs
+
+private struct FkWork
+    rounds: int
+    made: usize
+
+// Another thread's allocating, so the fork lands while the allocator is in use.
+private fk_churn(w: *FkWork) -> unit
+    for i in 0..<w.rounds
+        var b: Buf[string] = buf()
+
+        b.push(s"round $i")
+        w.made += b[0].len
+
+@test("a fork while another thread allocates: each child allocates freely and only its thread goes on")
+fk_fork_beside_a_thread()
+    val work: &FkWork = FkWork(200000, 0)
+    val t = th.spawn(&fk_churn, &*work)
+
+    assert(t.is_some(), "the allocating thread did not start")
+
+    var kids: Buf[&Spawned] = buf()
+    var ends: Buf[File] = buf()
+
+    for i in 0..<8
+        val (r, w) = pipe().unwrap()
+
+        fork().unwrap() match
+            InChild ->
+                var b: Buf[string] = buf()
+
+                for j in 0..<1000
+                    b.push(s"$i.$j")
+
+                fk_say_and_end(w, s"${b.len()} ${b[999]}", 0)
+            InParent(child) ->
+                var g = w
+
+                g.close().unwrap()
+                kids.push(child)
+                ends.push(r)
+
+    for i in 0..<8
+        assert_eq(fk_drained(ends[i]), s"1000 $i.999")
+        assert_eq(kids[i].wait().unwrap(), Status.Exited(0))
+
+    assert(t.unwrap().join(), "the allocating thread did not finish")
+    assert(work.made > 0, "the allocating thread did nothing")
+end fk_fork_beside_a_thread
