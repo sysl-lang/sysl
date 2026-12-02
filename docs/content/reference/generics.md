@@ -1587,6 +1587,26 @@ print(Stack(3).over(2))
 '+' needs 'T: Add'
 ```
 
+**`Self` inside a bound is the type the bound's member belongs to**, so it is written only in a
+member of a trait, an `impl` block or a type's body. On a free function, and in the header of a
+type, a trait or an `impl` block, it names nothing and is refused, in the brackets and in a `where`
+clause alike; the parameter is written by its own name:
+
+```sysl
+trait Scale[T]
+    scale(self, by: T) -> T
+
+struct Pair[T: Scale[Self]]
+    a: T
+    b: T
+
+print(1)
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
 A **value** parameter cannot be bounded. `[const N: usize]` already states a type, and that type is
 what the argument must *be*, not a statement about what it implements. A value implements no trait,
 so there is nothing for a clause to add:

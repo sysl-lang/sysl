@@ -3060,6 +3060,76 @@ print(Word("ab").apply((w: string) -> w.len))
 
 `[S: Source[Item = string]]` is the bound that makes `size` right.
 
+**Where no member encloses the bound, a written `Self` names nothing and is refused.** A free
+function belongs to no type, and the header of a struct, an enum, a trait or an `impl` block stands
+outside the body it opens, so a bound there has no `Self` to name. The parameter the bound is
+written on is spelled by its own name:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+impl Conv[int] for int
+    conv(self) -> int = self + 1
+
+twice[T: Conv[Self]](x: T) -> T = x.conv().conv()
+
+print(twice(1))
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
+The same holds in a `where` clause and in a header, where the members under it still have their
+`Self`:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+struct Box[T]
+    v: T
+
+impl[T] Box[T] where T: Conv[Self]
+    get(self) -> T = self.v.conv()
+
+print(Box(1).get())
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
+Written with the parameter's name, both are accepted, and a member's own bound goes on reading
+`Self` as its type:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+impl Conv[int] for int
+    conv(self) -> int = self + 1
+
+struct Box[T]
+    v: T
+
+impl Conv[Box[int]] for string
+    conv(self) -> Box[int] = Box(int(self.len))
+
+twice[T: Conv[T]](x: T) -> T = x.conv().conv()
+
+impl[T] Box[T] where T: Conv[T]
+    get(self) -> T = self.v.conv()
+    take[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
+
+print(twice(1), Box(1).get(), Box(1).take("abc").v)
+```
+
+```output
+3 2 3
+```
+
 **The bound is checked once every `impl` in the program is registered**, so the block that makes the
 supplied type implement the bound may be written below the block that chose it. A
 [required trait](#a-trait-may-require-another-trait) follows the same rule, for the same reason.
