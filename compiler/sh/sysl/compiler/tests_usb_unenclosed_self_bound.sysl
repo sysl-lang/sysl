@@ -1,0 +1,542 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A `Self` written in a bound names the type the bound's member belongs to** -- the implementing
+// type in a trait's member and an `impl` block's, the type itself in a type's own member -- and
+// where no member encloses the bound it names nothing and is refused (`refuse_unenclosed_self`).
+//
+// The cells. Where the bound is written: in the brackets and in a `where` clause. What it is
+// written on: a free function, a function nested in one, a struct's header, an enum's, a `type`
+// declaration's, a trait's, an inherent `impl` block's and a trait implementation's -- all refused
+// -- and a member of a trait, of a type's body (struct, enum, generic struct), of an inherent
+// `impl` block (plain and generic), of a trait implementation, an associated function with no
+// receiver, and a function nested in a member -- all accepted, with what they print. How `Self` is
+// written: as a trait's argument, inside another type (`Option[Self]`, `[]Self`, `*Self`, a tuple),
+// as the type an associated type is fixed to, in the bound an associated type is left open under,
+// as `Self::Item`, as a callable's parameter, on the second of two parameters, and twice in one
+// list. Beside them: a header refused while a member under it is not; the spelling the refusal asks
+// for, in each refused position; a bound that writes no `Self` and leaves it to the trait's default;
+// a supertrait's argument, which is no bound on a parameter; a member's bound still held at a call.
+//
+// Not here: `where Self: Trait` on a free function, which names no parameter and has its own
+// refusal (`mwc_free_function_has_no_self`); a `--lib` root and a `.syslib`, read by the same
+// parser; a bare-metal target, the refusal emitting nothing.
+
+// What a one-file program prints, or what stopped it.
+private usb_ran(text: string) -> string
+    val root = azd_temp("sysl-usb")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end usb_ran
+
+private usb_message(name: string) -> string =
+    "'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, " +
+    s"so there is no type for it to stand for — write the parameter's name, '$name'"
+
+// The program is refused for a `Self` in a bound on `name`, at this line and column of `main.sysl`.
+private usb_refused(text: string, name: string, at: string)
+    val out = usb_ran(text + UsbRest)
+    val message = usb_message(name)
+
+    assert(out.index_of(s"error: $message\n").is_some(), s"expected 'error: $message', got: $out")
+    assert(out.index_of(s"main.sysl:$at\n").is_some(), s"expected it at main.sysl:$at, got: $out")
+end usb_refused
+
+private usb_prints(text: string, expected: string)
+    val out = usb_ran(text + UsbRest)
+
+    assert(out == expected, s"expected '$expected', got: $out")
+end usb_prints
+
+// What every program here ends with, so that a declaration under test stands on line 1.
+private const UsbRest: string = raw"""
+
+    trait Conv[T]
+        conv(self) -> T
+
+    impl Conv[int] for int
+        conv(self) -> int = self + 1
+
+    struct P
+        n: int
+
+    impl Conv[P] for bool
+        conv(self) -> P = P(9)
+
+    trait Src
+        type Item
+        next(self) -> Self::Item
+
+    impl Src for int
+        type Item = int
+        next(self) -> int = self
+    """
+
+@test("a bare 'Self' in a free function's bound is refused, in the brackets and in a 'where' clause")
+usb_free_function()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        f[T: Conv[Self]](x: T) -> T = x.conv()
+
+        main()
+            print(f(1))
+        """, "T", "1:11")
+
+    usb_refused(raw"""
+        f[T](x: T) -> T where T: Conv[Self] = x.conv()
+
+        main()
+            print(f(1))
+        """, "T", "1:31")
+
+    // The second of two parameters is the one named.
+    usb_refused(raw"""
+        f[U, T: Conv[Self]](u: U, x: T) -> T = x.conv()
+
+        main()
+            print(f("s", 1))
+        """, "T", "1:14")
+end usb_free_function
+
+@test("a 'Self' inside another type, fixing or bounding an associated type, or projected, is refused the same")
+usb_free_function_shapes()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        f[T: Conv[Option[Self]]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:18")
+
+    usb_refused(raw"""
+        f[T: Conv[[]Self]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:13")
+
+    usb_refused(raw"""
+        f[T: Conv[*Self]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:12")
+
+    usb_refused(raw"""
+        f[T: Conv[(Self, int)]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:12")
+
+    usb_refused(raw"""
+        f[T: Src[Item = Self]](x: T) -> T = x.next()
+
+        main()
+            print(f(1))
+        """, "T", "1:17")
+
+    usb_refused(raw"""
+        f[T: Src[Item: Conv[Self]]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:21")
+
+    usb_refused(raw"""
+        f[T: Src, U: Conv[Self::Item]](x: T, u: U) -> int = 1
+
+        main()
+            print(f(1, 1))
+        """, "U", "1:19")
+
+    usb_refused(raw"""
+        f[F: Fn1[Self, int]](g: F) -> int = 1
+
+        main()
+            print(f((x: int) -> x))
+        """, "F", "1:10")
+end usb_free_function_shapes
+
+@test("a bound list that writes 'Self' twice is refused at the first, whichever bound holds it")
+usb_two_in_one_list()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        f[T: Conv[Self] + Src[Item = Self]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:11")
+
+    usb_refused(raw"""
+        f[T: Src + Conv[Self]](x: T) -> int = 1
+
+        main()
+            print(f(1))
+        """, "T", "1:17")
+end usb_two_in_one_list
+
+@test("a function nested in a free function has no 'Self' either")
+usb_nested_in_free_function()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        outer() -> int
+            inner[T: Conv[Self]](x: T) -> T = x.conv()
+            inner(1)
+
+        main()
+            print(outer())
+        """, "T", "2:19")
+end usb_nested_in_free_function
+
+@test("a type's header stands outside its body, so a 'Self' in a bound there is refused")
+usb_type_headers()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        struct Box[T: Conv[Self]]
+            v: T
+
+        main()
+            print(Box(1).v)
+        """, "T", "1:20")
+
+    usb_refused(raw"""
+        struct Box[T] where T: Conv[Self]
+            v: T
+
+        main()
+            print(Box(1).v)
+        """, "T", "1:29")
+
+    usb_refused(raw"""
+        enum Opt[T: Conv[Self]]
+            Has(v: T)
+            No
+
+        main()
+            val o: Opt[int] = Has(1)
+            print(1)
+        """, "T", "1:18")
+
+    usb_refused(raw"""
+        type Call[T: Conv[Self]] = &Fn(T) -> T
+
+        main()
+            print(1)
+        """, "T", "1:19")
+end usb_type_headers
+
+@test("an 'impl' block's header is refused a 'Self' in a bound, inherent and for a trait")
+usb_impl_headers()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        impl[T: Conv[Self]] Box[T]
+            get(self) -> T = self.v.conv()
+
+        struct Box[T]
+            v: T
+
+        main()
+            print(Box(1).get())
+        """, "T", "1:14")
+
+    usb_refused(raw"""
+        impl[T] Box[T] where T: Conv[Self]
+            get(self) -> T = self.v.conv()
+
+        struct Box[T]
+            v: T
+
+        main()
+            print(Box(1).get())
+        """, "T", "1:30")
+
+    usb_refused(raw"""
+        impl[T: Conv[Self]] Get for Box[T]
+            get(self) -> int = 5
+
+        struct Box[T]
+            v: T
+
+        trait Get
+            get(self) -> int
+
+        main()
+            print(Box(1).get())
+        """, "T", "1:14")
+
+    usb_refused(raw"""
+        impl[T] Get for Box[T] where T: Conv[Self]
+            get(self) -> int = 5
+
+        struct Box[T]
+            v: T
+
+        trait Get
+            get(self) -> int
+
+        main()
+            print(Box(1).get())
+        """, "T", "1:38")
+end usb_impl_headers
+
+@test("a trait's header is refused a 'Self' in a bound on its own parameter")
+usb_trait_headers()
+    if !azd_ready() then return
+
+    usb_refused(raw"""
+        trait Tr[T: Conv[Self]]
+            go(self, t: T) -> T = t.conv()
+
+        impl Tr[int] for P
+
+        main()
+            print(P(1).go(1))
+        """, "T", "1:18")
+
+    usb_refused(raw"""
+        trait Tr[T] where T: Conv[Self]
+            go(self, t: T) -> T = t.conv()
+
+        impl Tr[int] for P
+
+        main()
+            print(P(1).go(1))
+        """, "T", "1:27")
+end usb_trait_headers
+
+@test("a header is refused while the member under it keeps its 'Self'")
+usb_header_and_member()
+    if !azd_ready() then return
+
+    val text = raw"""
+        impl[T: Conv[Self]] Box[T]
+            go[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
+
+        struct Box[T]
+            v: T
+
+        main()
+            print(1)
+        """
+    val out = usb_ran(text + UsbRest)
+
+    usb_refused(text, "T", "1:14")
+    assert(out.index_of("main.sysl:2:").is_none(), s"the member's bound was refused too: $out")
+    assert(out.index_of(usb_message("U")).is_none(), s"the member's bound was refused too: $out")
+end usb_header_and_member
+
+@test("the parameter's own name, which the refusal asks for, is accepted in every refused position")
+usb_respelled()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        f[T: Conv[T]](x: T) -> T = x.conv()
+        g[T](x: T) -> T where T: Conv[T] = x.conv()
+
+        struct Box[T: Conv[T]]
+            v: T
+
+        enum Opt[T: Conv[T]]
+            Has(v: T)
+            No
+
+        impl[T: Conv[T]] Box[T]
+            get(self) -> T = self.v.conv()
+
+        trait Tr[T: Conv[T]]
+            go(self, t: T) -> T = t.conv()
+
+        impl Tr[int] for P
+
+        outer() -> int
+            inner[T: Conv[T]](x: T) -> T = x.conv()
+            inner(10)
+
+        main()
+            print(f(1), g(2), Box(3).get(), P(1).go(4), outer())
+        """, "2 3 4 5 11\n")
+end usb_respelled
+
+@test("a trait's member reads a 'Self' in its bound as the implementing type, in the brackets and in a 'where' clause")
+usb_trait_member()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        trait Tr
+            go[U: Conv[Self]](self, u: U) -> Self = u.conv()
+            wh[U](self, u: U) -> Self where U: Conv[Self] = u.conv()
+            need[U: Conv[Self]](self, u: U) -> Self
+            make[U: Conv[Self]](u: U) -> Self
+
+        impl Tr for P
+            need[U: Conv[Self]](self, u: U) -> P = u.conv()
+            make[U: Conv[Self]](u: U) -> P = u.conv()
+
+        main()
+            print(P(1).go(true).n, P(1).wh(true).n, P(1).need(true).n, P.make(true).n)
+        """, "9 9 9 9\n")
+end usb_trait_member
+
+@test("a member of an 'impl' block reads it as the block's type, with and without a receiver")
+usb_impl_member()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        impl P
+            go[U: Conv[Self]](self, u: U) -> P = u.conv()
+            wh[U](self, u: U) -> P where U: Conv[Self] = u.conv()
+            make[U: Conv[Self]](u: U) -> P = u.conv()
+
+        struct Box[T]
+            v: T
+
+        impl Conv[Box[int]] for string
+            conv(self) -> Box[int] = Box(4)
+
+        impl[T] Box[T]
+            go[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
+
+        main()
+            print(P(1).go(true).n, P(1).wh(true).n, P.make(true).n, Box(1).go("a").v)
+        """, "9 9 9 4\n")
+end usb_impl_member
+
+@test("a member in a type's own body reads it as the type, in a struct, an enum and a generic struct")
+usb_type_body_member()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        struct Q
+            n: int
+
+            go[U: Conv[Self]](self, u: U) -> Q = u.conv()
+            wh[U](self, u: U) -> Q where U: Conv[Self] = u.conv()
+
+        impl Conv[Q] for string
+            conv(self) -> Q = Q(11)
+
+        enum E
+            A
+            B
+
+            go[U: Conv[Self]](self, u: U) -> E = u.conv()
+
+        impl Conv[E] for u8
+            conv(self) -> E = B
+
+        struct Box[T]
+            v: T
+
+            go[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
+
+        impl Conv[Box[int]] for i16
+            conv(self) -> Box[int] = Box(4)
+
+        main()
+            print(Q(1).go("a").n, Q(1).wh("a").n, A.go(u8(1)) == B, Box(1).go(i16(1)).v)
+        """, "11 11 true 4\n")
+end usb_type_body_member
+
+@test("a function nested in a member reads 'Self' as the member does")
+usb_nested_in_member()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        impl P
+            outer(self) -> int
+                inner[U: Conv[Self]](u: U) -> P = u.conv()
+                inner(true).n
+
+        trait Tr
+            deep(self) -> int
+                inner[U: Conv[Self]](u: U) -> int = 6
+                inner(true)
+
+        impl Tr for P
+
+        main()
+            print(P(1).outer(), P(1).deep())
+        """, "9 6\n")
+end usb_nested_in_member
+
+@test("a member's bound over 'Self' is still held to the member's type at a call")
+usb_member_bound_held()
+    if !azd_ready() then return
+
+    val out = usb_ran(raw"""
+        impl P
+            go[U: Conv[Self]](self, u: U) -> int = 1
+
+        main()
+            print(P(1).go(1))
+        """ + UsbRest)
+    val message = "'P.go' requires its type parameter 'U' to implement 'Conv[P]', but int does not — " +
+                  "it implements 'Conv[int]'"
+
+    assert(out.index_of(s"error: $message\n").is_some(), s"expected 'error: $message', got: $out")
+    assert(out.index_of("main.sysl:5:16\n").is_some(), s"expected it at main.sysl:5:16, got: $out")
+end usb_member_bound_held
+
+@test("a bound that writes no 'Self' still takes the trait's default from the parameter it is on")
+usb_unwritten_default()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        trait Like[R = Self]
+            like(self, r: R) -> bool
+
+        impl Like for int
+            like(self, r: int) -> bool = self == r
+
+        f[T: Like](a: T, b: T) -> bool = a.like(b)
+
+        struct Two[T: Like]
+            a: T
+            b: T
+
+        main()
+            print(f(1, 1), f(1, 2), Two(3, 3).a.like(3))
+        """, "true false true\n")
+end usb_unwritten_default
+
+@test("a supertrait's argument is no bound on a parameter, and its 'Self' is the implementing type")
+usb_supertrait_argument()
+    if !azd_ready() then return
+
+    usb_prints(raw"""
+        trait Twice: Conv[Self]
+            twice(self) -> Self = self.conv().conv()
+
+        impl Twice for int
+
+        main()
+            print(1.twice())
+        """, "3\n")
+end usb_supertrait_argument

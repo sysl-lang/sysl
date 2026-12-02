@@ -653,6 +653,8 @@ parse_where_on(p: *Parser, tp: TypeParams, member: bool = false) -> TypeParams
     for i in 0..<clause.len()
         val w = clause[i]
 
+        refuse_unenclosed_self(p, w.name, w.bounds)
+
         if member && is_member_condition(w.name) && !holds_type_param(out, w.name)
             if condition_depth(w.name) > 1 then
                 p.fault(after, s"a member's 'where' clause conditions on 'Self' or on one associated " +
@@ -709,6 +711,68 @@ private add_bounds(tp: *TypeParams, name: string, bounds: Buf[BoundRef])
 
     tp.bounds.push(NamedBounds(name, bounds))
 end add_bounds
+
+// **A `Self` written in a bound names the type the bound's member belongs to, so it needs a member
+// to be written in.** Inside a member of a trait, an `impl` block or a type's body it is the
+// implementing type or the type itself. On a free function, and in the header of a type, a trait or
+// an `impl` block -- which stands outside the body it opens -- there is no such type, and the
+// spelling is refused here rather than read as the parameter the bound is written on, which would
+// make one word mean two things. `name` is that parameter, the one the refusal says to write.
+refuse_unenclosed_self(p: *Parser, name: string, bounds: Buf[BoundRef])
+    if p.self_named then return
+
+    for b in bounds
+        self_among(b.args) match
+            Some(at) -> p.fault(at, unenclosed_self_refusal(name))
+            None -> ()
+end refuse_unenclosed_self
+
+unenclosed_self_refusal(name: string) -> string =
+    "'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, " +
+    s"so there is no type for it to stand for — write the parameter's name, '$name'"
+
+// Where the first `Self` among these written types is, a `Self::Item` counting as one.
+private self_among(ts: Buf[TypeRef]) -> Option[Span]
+    for t in ts
+        val at = self_in_type(t)
+
+        if at.is_some() then return at
+
+    None
+end self_among
+
+private self_among_bounds(bs: Buf[BoundRef]) -> Option[Span]
+    for b in bs
+        val at = self_among(b.args)
+
+        if at.is_some() then return at
+
+    None
+end self_among_bounds
+
+private self_in_type(t: TypeRef) -> Option[Span] = *t.kind match
+    NamedType(n, args) -> if is_member_condition(n) then Some(t.span) else self_among(args)
+    PtrType(inner, _, _) -> self_in_type(inner)
+    RefType(inner, _, _) -> self_in_type(inner)
+    WeakType(inner) -> self_in_type(inner)
+    ArrayType(_, elem, _) -> self_in_type(elem)
+    VectorType(_, elem) -> self_in_type(elem)
+    VolatileType(inner) -> self_in_type(inner)
+    TupleType(parts, _) -> self_among(parts)
+    FnType(params, ret, _) ->
+        val at = self_among(params)
+
+        if at.is_some() then at else self_in_type(ret)
+    CFnType(params, ret, _, _) ->
+        val at = self_among(params)
+
+        if at.is_some() then at else self_in_type(ret)
+    AssocType(base, _) -> self_in_type(base)
+    AssocArgType(_, typ) -> self_in_type(typ)
+    AssocBoundArgType(_, bounds) -> self_among_bounds(bounds)
+    KeptParamType(typ, _) -> self_in_type(typ)
+    SomeType(bounds) -> self_among_bounds(bounds)
+    _ -> None
 
 // What a function declares it hands back, read before its body: the type written after `->`, or --
 // where none was and the body is `= value` -- a result read off that value, as a `val` written with
@@ -869,9 +933,11 @@ parse_type_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
 
     val name = parse_bound_name(p)
     var tp = no_type_params()
+    val around = header_opens(p)
 
     if p.at_kw("[") then tp = parse_type_params(p)
 
+    p.self_named = around
     p.expect_kw("=")
 
     val derived = p.accept_word("new")
