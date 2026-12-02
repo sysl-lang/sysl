@@ -381,6 +381,40 @@ Each stage is a branch with its own tests and reference text, landed by the trai
 - The leftover counts: `SYSL_COUNT_RETAINS=1` on the compiler's own build, with the checks phase
   bracketed (`force_retain_counting`), to size the atomic traffic stage D would add.
 
+**Stage 0 — measured (2026-12-02, installed 0.14.6 building this branch; marshal jobs 13287, 13305,
+13318, 13304).**
+
+- **The opacity census.** A stage 1 printing every `EdgeWrites` answer after the fixed point, built
+  over `compiler/` (24 224 functions, closed world; plus two 3 240-function solves of the library).
+  The three walks' call trees are one tree in practice — through the `TWalk` closures each reaches
+  ~12 450 functions — and **15 of the 16 walk roots are opaque** (`walk_block_stmts`, `walk_texpr`,
+  `touch_node`, `keeps_of`, `summary`, `walk_func`, `fpa_callees`, …; only `touch_statement` is
+  precise). 3 664 of the tree's functions are opaque. The causes, as they reach the tree's functions:
+  1. **the size cap, `EdgeLimit` = 64** — 1 952 functions, 1 668 of them widened inside an SCC with
+     no origin named. A cap, not a write: these answers would be precise with a larger or structured
+     summary;
+  2. **a store through a pointer a cast made** — 859 (16 origin bodies in the tree);
+  3. **every foreign call distrusted** — 798 (24 origins: `sysl_stdout_write`, `getenv`, …). The
+     whole program is solved in the distrusting mode because some C-entered function is not quiet,
+     so even a print is opaque;
+  4. **a release that may run a destructor** — 55 (43 origins).
+
+  So **stage 2 is a summary rewrite before it is a check**: the cap must become a structured answer
+  (per-type edge sets rather than a 64-item list), the distrust must be narrowed to the foreign calls
+  that can reach a C-entered writer, cast stores must be attributed to the types they cast to, and a
+  destructor's writes must be the destructor's summary (BI5). The check itself stays as §4.2 says.
+- **The serial cost of the flag** (emit-llvm of `compiler/` — the compiler's own work, no clang — by
+  two stage 2s from one source, one whose plain `arc.retain`/`arc.release` load a global and branch;
+  three interleaved runs each, medians): **+3.96 % instructions retired** (4 598.4 G against
+  4 423.2 G), **+2.3 % to +6.2 % cycles** per pair. Above 1 %: **Q1 selects the per-object mark.**
+  The same patch testing the count's own sign bit instead (the mark's test): **+1.5 % instructions,
+  +1.06 % cycles, +0.9 % wall** (medians). These are upper bounds — every count change tested, where
+  a lending program tests only the lent closure's — and in the compiler the lent closure is most types.
+- **Residual counts in the probe walk** (`walk.sysl`, 23 000 node visits over 1 000 lookups, three
+  kept): `2630 retains, 2817 releases (atomic 0/0, views 102/180)`; the node walk itself takes no
+  count (`--explain-borrows`: `get` needs no count). About two count changes per lookup and one per
+  kept reference, which is the traffic a lend makes atomic.
+
 **Stage 1 — the runtime half (~400 lines + tests).**
 `arc_runtime.sysl`: `@arc.lending`, `arc.retain_lent`/`release_lent`, the `retain_maybe` and weak
 changes. `emit_arc.sysl`: the lent closure (a `Set` of type keys computed in `codegen_into` from the
@@ -388,7 +422,16 @@ changes. `emit_arc.sysl`: the lent closure (a `Set` of type keys computed in `co
 exclusion. `scope.sysl`: raise and lower the flag (an `extern`-free intrinsic, as `Atomic` is).
 Inert until stage 2 lets a capture be lent; testable with an internal-only attribute.
 
-**Stage 2 — the static half (~800–1200 lines + tests).**
+**Stage 1 with the mark (what stage 0 selected).** The `_lent` pair is the existing
+`arc.retain_maybe`/`release_maybe`, emitted at count changes of lent-closure types. The new parts: a
+mark walk at the lend (set the top bit on each counted object the lent captures reach that is not
+already marked, recording each in a list) and an unmark walk of that list after the last join — only
+what this lend marked, so a string owner `share.copy` marked for ever, and a nested lend of an
+already-lent object, are left alone; the walk reaches erased objects (trait objects, closure
+environments) through a per-type mark hook beside the drop hook, which the header does not carry
+today. Weak `upgrade` and compact boxes as above.
+
+**Stage 2 — the static half (~800–1200 lines + tests, plus the summary rewrite stage 0 found).**
 `sharing.sysl`'s `lent_walk`: the `Lent` classification. `scope.md`'s per-origin check extended with
 reference origins, using `EdgeWrites` with the type layer and the freshness layer (§4.2); the
 freshness answer for parameters added to the summary. The diagnostics of §3, each pinned. The
@@ -424,7 +467,8 @@ the installed N−1).
 
 - **Q1. Run-time flag (D) or per-object mark (C)? DECIDED: the flag, if stage 0 measures its serial
   cost at ≤ 1 % on a self-build; otherwise the per-object mark.** Either is an implementation of the
-  same rule; the language a program sees is identical.
+  same rule; the language a program sees is identical. **Stage 0 measured the flag at +4 %
+  instructions, so the mark** (§7, stage 0); the mark's own test measured +1.5 % / +1.06 % cycles.
 - **Q2. Keep what was read? DECIDED: children keep what they read.** The count is taken inside
   `Map.get` before the program keeps anything (§2), and stage D's summaries keep `&TFunc`s by design.
 - **Q3. Implicit lend or an explicit `s.lend(t)`? DECIDED: implicit; p2 compiles as written.** The
