@@ -3,7 +3,7 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get as env_get
-import sysl.fs.{exists, is_file, make_dir_all, remove_dir_all, write_text}
+import sysl.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all, write_text}
 import sysl.process.capture
 import sysl.text.{cstring, join, Search}
 
@@ -334,6 +334,176 @@ tck_lib_root_seam()
     assert_eq(join(how.view(), " "), "miss miss hit")
     lbr_drop([root, lib, parent_of(fake).unwrap()])
 end tck_lib_root_seam
+
+// -- --cc reaches every clang a compilation asks -------------------------------------------------------
+//
+// No machine has a clang at `/nonexistent/clang`, so a message naming it proves the flag travelled
+// to the question asked, rather than that the search found something plausible.
+
+private const TckAbsent: string = "/nonexistent/clang"
+
+// A lowering builds the standard module first, which a clang that does not exist cannot, so the probes
+// inside the analysis are watched instead through a clang that writes down every command line it is
+// handed and then runs the real one. What one file lowered for `target` through it had to say, and
+// every command line it was handed.
+private tck_lowered_logged(text: string, target: Option[string]) -> (string, string)
+    val dir = lbr_temp("sysl-tck-log")
+    val cc = s"$dir/clang"
+
+    write_text(cc, "#!/bin/sh\necho \"$@\" >> " + s"$dir/log" + "\nexec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", cc], "", [], true).unwrap()
+    write_text(s"$dir/main.sysl", text).unwrap()
+
+    // The standard module this clang builds is kept in the case's own directory, not the machine's.
+    set_std_search(Some(s"$dir/std.syslib"))
+    name_cc(Some(cc))
+
+    val said = emit_llvm_text(s"$dir/main.sysl", target) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> analysis_report(made.report)
+
+    name_cc(None)
+    set_std_search(None)
+
+    val log = read_text(s"$dir/log").unwrap_or("")
+
+    lbr_drop([dir])
+    (said, log)
+end tck_lowered_logged
+
+@test("a c const block is measured by the clang --cc names")
+tck_cc_reaches_c_probe()
+    if !tck_ready() then return
+
+    val (said, log) = tck_lowered_logged("c const\n    N: i32 = \"3\"\n\nprint(N.to_string())\n", None)
+
+    assert_eq(said, "")
+    assert(log.contains("sysl-cprobe"), log)
+end tck_cc_reaches_c_probe
+
+@test("a system register's name is checked by the clang --cc names")
+tck_cc_reaches_sysreg()
+    if !tck_ready() then return
+
+    val (said, log) = tck_lowered_logged("print(read_sysreg(\"midr_el1\"))\n", Some("aarch64-freestanding"))
+
+    assert_eq(said, "")
+    assert(log.contains("sysl-sysreg"), log)
+end tck_cc_reaches_sysreg
+
+@test("import-c reads its header through the clang --cc names")
+tck_cc_reaches_import_c()
+    if !tck_ready() then return
+
+    val dir = lbr_temp("sysl-tck-h")
+
+    write_text(s"$dir/one.h", "int one(int x);\n").unwrap()
+    name_cc(Some(TckAbsent))
+
+    val got = import_c_generate(s"$dir/one.h", IcOptions("", "", "", "", None, buf(), ""))
+
+    name_cc(None)
+    lbr_drop([dir])
+
+    got match
+        Ok(_) -> assert(false, "read the header without the named clang")
+        Err(why) -> assert(why.contains(TckAbsent), why)
+end tck_cc_reaches_import_c
+
+private const TckIr: string = "define void @f() {\n  ret void\n}\n"
+
+@test("the stack report's frames come from the clang --cc names")
+tck_cc_reaches_stack_report()
+    if !tck_ready() then return
+
+    name_cc(Some(TckAbsent))
+
+    val got = stack_usage_of(TckIr, host_target(), "1")
+
+    name_cc(None)
+
+    got match
+        Ok(_) -> assert(false, "laid out frames without the named clang")
+        Err(why) -> assert(why.contains(TckAbsent), why)
+end tck_cc_reaches_stack_report
+
+@test("--explain-checks optimizes through the clang --cc names")
+tck_cc_reaches_explain_checks()
+    if !tck_ready() then return
+
+    name_cc(Some(TckAbsent))
+
+    val got = optimized_texts(TckIr, host_target(), "1")
+
+    name_cc(None)
+
+    got match
+        Ok(_) -> assert(false, "optimized without the named clang")
+        Err(why) -> assert(why.contains(TckAbsent), why)
+end tck_cc_reaches_explain_checks
+
+// -- a dialect answer is the clang's, not the name's ------------------------------------------------
+
+// A `clang` in a fresh directory that refuses the sret attributes and compiles a `-S` of anything into
+// a call of `llvm.va_start` by name -- an older LLVM in both respects -- and runs the real one otherwise.
+private tck_old_clang() -> string
+    val dir = lbr_temp("sysl-tck-old")
+    val at = s"$dir/clang"
+
+    write_text(at, "#!/bin/sh\n" +
+                   "if [ \"$1\" = --version ]; then echo 'clang version 18.0.0 (tck old)'; exit 0; fi\n" +
+                   "if [ \"$1\" = -S ]; then while [ $# -gt 0 ]; do " +
+                   "if [ \"$1\" = -o ]; then echo 'bl llvm.va_start' > \"$2\"; fi; shift; done; exit 0; fi\n" +
+                   "for a in \"$@\"; do case \"$a\" in *.ll) if grep -q 'dead_on_unwind writable' \"$a\"; " +
+                   "then exit 1; fi;; esac; done\n" +
+                   "exec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", at], "", [], true).unwrap()
+    at
+end tck_old_clang
+
+// What `in_clang_dialect` makes of `ir` for a bare `clang` under the PATH as it is, with the old clang's
+// directory first, and as it is again -- one process, as one build or one test run is.
+private tck_dialect_seam(ir: string) -> (string, string, string)
+    val old = tck_old_clang()
+    val search = env_get("PATH").unwrap_or("")
+    val first = in_clang_dialect("clang", ir)
+
+    tck_setenv("PATH", s"${parent_of(old).unwrap()}:$search")
+
+    val second = in_clang_dialect("clang", ir)
+
+    tck_setenv("PATH", search)
+
+    val third = in_clang_dialect("clang", ir)
+
+    lbr_drop([parent_of(old).unwrap()])
+    (first, second, third)
+end tck_dialect_seam
+
+@test("whether a clang reads the sret attributes is asked again when the PATH finds another clang")
+tck_sret_answer_per_clang()
+    if !tck_ready() then return
+
+    val ir = "define void @f(ptr noalias sret(i64) align 8 dead_on_unwind writable %o) {\n  ret void\n}\n"
+    val (first, second, third) = tck_dialect_seam(ir)
+
+    assert_eq(first, ir)
+    assert(!second.contains("dead_on_unwind"), second)
+    assert_eq(third, ir)
+end tck_sret_answer_per_clang
+
+@test("whether a clang lowers the overloaded va_start is asked again when the PATH finds another clang")
+tck_va_answer_per_clang()
+    if !tck_ready() then return
+
+    val ir = "define void @g(...) {\n  %v = alloca [64 x i8]\n  call void @llvm.va_start.p0(ptr %v)\n" +
+             "  ret void\n}\n\ndeclare void @llvm.va_start.p0(ptr)\n"
+    val (first, second, third) = tck_dialect_seam(ir)
+
+    assert_eq(first, ir)
+    assert(second.contains("@llvm.va_start(") && !second.contains("@llvm.va_start.p0("), second)
+    assert_eq(third, ir)
+end tck_va_answer_per_clang
 
 // The LLVM Homebrew installs beside Apple's clang, where it is one and says something else.
 private tck_second_llvm() -> Option[string]
