@@ -1,0 +1,151 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A parameter a bound's member hands back carries the parameter's own bounds** (`walk_bounded`).
+// A bound that names its own parameter, `[U: Conv[U]]`, is resolved with `U` standing bound-free,
+// and that stand-in used to be the type `x.conv()` answered, so a second call on it was refused
+// with "'conv' needs 'U: Conv'".
+//
+// The cells. How the result is reached: a method, a property, an associated function. What is done
+// with it: a member called on it at once, held in a `val` with no type first, handed to a function
+// that asks the same bound. Where the parameter is declared: a free function, a member of a generic
+// type's `impl` block. The result inside another type (`Option[U]`), unwrapped and then called on.
+// A parameter whose bound names a sibling (`[A: Conv[B], B: Show]`), whose result carries `B`'s
+// bounds. And the refusal kept: a result whose parameter has no bound licensing the member.
+//
+// Not here: a pack's member, whose bounds are a different walk (`bounded_pass`); a bare-metal
+// target, the change being one of typing alone.
+
+private brb_ran(text: string) -> string
+    val root = azd_temp("sysl-brb")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end brb_ran
+
+private brb_prints(text: string, expected: string)
+    val out = brb_ran(BrbConv + text)
+
+    assert(out == expected, s"expected '$expected', got: $out")
+
+private const BrbConv: string = raw"""
+    trait Conv[T]
+        conv(self) -> T
+        twin -> T
+        make(n: int) -> T
+        maybe(self) -> Option[T]
+
+    impl Conv[int] for int
+        conv(self) -> int = self + 1
+        twin -> int = self * 2
+        make(n: int) -> int = n
+        maybe(self) -> Option[int] = Some(self + 10)
+
+    """
+
+@test("a method's result through a bound on its own parameter licenses the bound's members")
+brb_method_chain()
+    if !azd_ready() then return
+
+    brb_prints(raw"""
+        twice[U: Conv[U]](x: U) -> U = x.conv().conv()
+
+        held[U: Conv[U]](x: U) -> U
+            val y = x.conv()
+            y.conv()
+
+        handed[U: Conv[U]](x: U) -> U = twice(x.conv())
+
+        main()
+            print(twice(1), held(1), handed(1))
+        """, "3 3 4\n")
+end brb_method_chain
+
+@test("a property's and an associated function's result carry the parameter's bounds too")
+brb_property_and_associated()
+    if !azd_ready() then return
+
+    brb_prints(raw"""
+        prop[U: Conv[U]](x: U) -> U = x.twin.twin
+        assoc[U: Conv[U]](x: U) -> U = U.make(5).conv()
+
+        main()
+            print(prop(3), assoc(0))
+        """, "12 6\n")
+end brb_property_and_associated
+
+@test("a result inside another type is unwrapped and called on")
+brb_inside_option()
+    if !azd_ready() then return
+
+    brb_prints(raw"""
+        opt[U: Conv[U]](x: U) -> U = x.maybe().unwrap().conv()
+
+        main()
+            print(opt(1))
+        """, "12\n")
+end brb_inside_option
+
+@test("a member of a generic type's impl block, and a sibling parameter's bounds")
+brb_member_and_sibling()
+    if !azd_ready() then return
+
+    brb_prints(raw"""
+        trait Show
+            show(self) -> string
+
+        impl Show for int
+            show(self) -> string = s"<$self>"
+
+        struct Cell[T]
+            v: T
+
+        impl[T: Conv[T]] Cell[T]
+            bump(self) -> T = self.v.conv().conv()
+
+        sib[A: Conv[B], B: Show](a: A, b: B) -> string = a.conv().show() + b.show()
+
+        main()
+            print(Cell(1).bump(), sib(1, 7))
+        """, "3 <2><7>\n")
+end brb_member_and_sibling
+
+@test("a result whose parameter has no bound licensing the member is still refused")
+brb_unlicensed_kept()
+    if !azd_ready() then return
+
+    val out = brb_ran(BrbConv + raw"""
+        trait Show
+            show(self) -> string
+
+        impl Show for int
+            show(self) -> string = "s"
+
+        f[A: Conv[B], B](a: A, b: B) -> string = a.conv().show()
+
+        main()
+            print(f(1, 7))
+        """)
+    val message = "'show' needs 'B: Show'"
+
+    assert(out.index_of(s"error: $message\n").is_some(), s"expected 'error: $message', got: $out")
+end brb_unlicensed_kept
