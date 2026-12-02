@@ -3970,6 +3970,12 @@ wherever the concrete type is known, and an object has forgotten which type that
 through one runs the default — an override may be faster than the default, and must not mean
 something else.
 
+**A reference is not an object, and such a member still keeps one out of a bound.** An object is the
+very value the default runs on; a `&T` or a `*T` only points at its referent, and a member call on it
+sees through to the referent, the default included, so `Self` would be the reference in the body and
+the referent in the default. The trait that forms an object is refused at a bound instantiated at a
+reference ([generics]({{< ref "generics" >}}), § A reference meets its referent's bounds).
+
 **This is what lets a trait carry a `map`.** A member choosing its own result type is what makes
 [`sysl.seq`](/library/seq/) possible (`map[U]` names `U` at the call and nowhere else), and it costs
 an erased value nothing: the adapter is built around the object.
