@@ -348,25 +348,31 @@ private misplaced_branch(branch: string, column: usize) -> string =
 
 // The refusal of a branch deeper than its statement's margin and lined up with none of the `if`s
 // still open on it, when there are several: which one it continues is what the column was for.
+//
+// Each is named by its word, `the one at` standing for a word just named.
 private ambiguous_branch(src: []const u8, branch: string, column: usize, heads: Buf[IfHead]) -> string
-    var where = s"the 'if' at ${position(src, heads[0].at)}"
+    var where = s"the '${heads[0].word}' at ${position(src, heads[0].at)}"
 
     for i in 1..<heads.len()
         val joint = if i + 1 == heads.len() then " or" else ","
+        val what = if heads[i].word == heads[i - 1].word then "one" else s"'${heads[i].word}'"
 
-        where = where + s"${joint} the one at ${position(src, heads[i].at)}"
+        where = where + s"${joint} the ${what} at ${position(src, heads[i].at)}"
 
     s"an '${branch}' indented ${column} columns could continue ${where} \u{2014} line it up under the one it belongs to"
 end ambiguous_branch
 
-// The refusal of a branch deeper than an `if` that begins its line: under it is the only place its
-// branches go, since anything deeper reads as the `then` block's.
-private branch_off_its_if(branch: string, column: usize, head: IfHead) -> string =
-    s"an '${branch}' indented ${column} columns continues an 'if' that begins its line, indented ${head.column} \u{2014} line it up under that 'if'"
+// `an 'if'` or `a 'while'`.
+private a_word(head: IfHead) -> string = if head.word == "if" then "an 'if'" else s"a '${head.word}'"
 
-// The refusal of a branch no deeper than the line holding the `if` it continues.
+// The refusal of a branch deeper than an `if` (or a loop) that begins its line: under it is the
+// only place its branches go, since anything deeper reads as the block's under it.
+private branch_off_its_if(branch: string, column: usize, head: IfHead) -> string =
+    s"an '${branch}' indented ${column} columns continues ${a_word(head)} that begins its line, indented ${head.column} \u{2014} line it up under that '${head.word}'"
+
+// The refusal of a branch no deeper than the line holding the `if` (or the loop) it continues.
 private branch_left_of_its_line(branch: string, column: usize, head: IfHead) -> string =
-    s"an '${branch}' indented ${column} columns continues an 'if' on a line indented ${head.indent} \u{2014} indent it deeper than that line, or under its 'if'"
+    s"an '${branch}' indented ${column} columns continues ${a_word(head)} on a line indented ${head.indent} \u{2014} indent it deeper than that line, or under its '${head.word}'"
 
 // Where an offset is, as `line:column` counted from 1, the way a diagnostic shows a position.
 private position(src: []const u8, offset: usize) -> string
@@ -390,9 +396,12 @@ enum BranchLine
     Closing(margin: usize)
 end BranchLine
 
-// An `if` of the statement a branch line would continue, still waiting for its `else`.
+// An `if` or a loop of the statement a branch line would continue, still waiting for its `else`.
 struct IfHead
-    // Where the `if` is, and its column.
+    // The word that opened it: `if`, `while`, `for`, `do` or `loop`.
+    word: string
+
+    // Where it is (a labelled loop's label), and its column.
     at: usize
     column: usize
 
@@ -403,7 +412,11 @@ struct IfHead
     // How many brackets of the statement were open where it stood.
     brackets: usize
 
-    // Whether its `then`, or the block it opens, has been read since the `if` or the last `elif`.
+    // Whether an `else` may follow it at all: not after a `loop`, a `for const` or a quantifier.
+    takes_else: bool
+
+    // Whether its `then`, `do` or body, or a `do` loop's `while`, has been read since it opened (or
+    // since an `if`'s last `elif`).
     headed: bool
 
     // The columns of the `then`s of it that began a line.
@@ -422,8 +435,9 @@ end IfHead
 //               else b
 //
 // Two open `if`s on that statement leave the reader to say which one, by lining the branch up under
-// it; an `if` that begins its line takes its branches under it, since anything deeper reads as its
-// `then` block's. Every refusal names the `if` it was about.
+// it, at the statement's margin as anywhere else; an `if` that begins its line takes its branches
+// under it, since anything deeper reads as its `then` block's. A loop that takes an `else` counts as
+// an `if` does. Every refusal names the `if` or loop it was about.
 private branch_line(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]], branches: *Branches,
                     column: usize) -> Result[BranchLine, Diagnostic]
     val is_else = word_ahead(s, "else")
@@ -442,10 +456,22 @@ private branch_line(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]], branches
     // An `else` among a `match`'s arms is the arm that takes what the others did not.
     if on_margin && opened_by_match(out, levels) then return Ok(Pass)
     if !on_margin && levels == 0 && last_token(out) == Some(Keyword("match")) then return Ok(Pass)
-    if on_margin && takes_a_branch(out, levels) then return Ok(Pass)
+    // At the margin of a statement that may take it, a branch continues that statement as it always
+    // has -- unless two or more of its `if`s and loops are open, when the column says which, as it
+    // does anywhere else.
+    if on_margin && takes_a_branch(out, levels)
+        val heads = open_ifs(s.src, out, statement_from(out, levels), branches, is_else)
+
+        if heads.len() > 1
+            lined_up(heads, column) match
+                Some(h) -> name_owner(branches, s.offset, h.at)
+                None -> return Err(error(point(s.offset), ambiguous_branch(s.src, branch, column, heads)))
+
+        return Ok(Pass)
+    end if
 
     if !on_margin && continues_an_if(s, out, levels, column)
-        val heads = open_ifs(s.src, out, statement_from(out, levels), branches)
+        val heads = open_ifs(s.src, out, statement_from(out, levels), branches, is_else)
 
         lined_up(heads, column) match
             Some(h) -> name_owner(branches, s.offset, h.at)
@@ -457,7 +483,7 @@ private branch_line(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]], branches
     val first = if on_margin then levels + 1 else levels
 
     for k in first..<n
-        val heads = open_ifs(s.src, out, statement_from(out, k), branches)
+        val heads = open_ifs(s.src, out, statement_from(out, k), branches, is_else)
 
         if heads.len() == 0 then continue
 
@@ -579,14 +605,17 @@ private takes_a_branch(out: *Buf[Spanned[Tok]], levels: usize) -> bool
     false
 end takes_a_branch
 
-// The `if`s of the statement beginning at `from` still waiting for a branch, outermost first -- only
-// those written on the statement's own lines and outside brackets, since a block or a bracket that
-// has closed has closed every `if` inside it.
+// The `if`s and loops of the statement beginning at `from` still waiting for a branch, outermost
+// first -- only those written on the statement's own lines and outside brackets, since a block or a
+// bracket that has closed has closed every one inside it. An `elif` can continue only an `if`; an
+// `else` can continue a loop that takes one (`while`, `for`, `do ... while`) once its body has begun.
 //
-// A `then`, or a block opened under the `if`, heads the innermost one; an `else` closes the one the
-// layout named for it, or the innermost headed one, and an `elif` takes that one back to waiting for
-// a `then`. An `if` met by a `->` before it was headed is an arm's guard, and takes no branch.
-private open_ifs(src: []const u8, out: *Buf[Spanned[Tok]], from: usize, branches: *Branches) -> Buf[IfHead]
+// A `then`, or a block opened under the `if`, heads the innermost `if`; a `do` or a block heads a
+// loop, and a `do ... while` is headed by its `while`. An `else` closes the one the layout named for
+// it, or the innermost headed one that takes an `else`, and an `elif` takes its `if` back to waiting
+// for a `then`. An `if` met by a `->` before it was headed is an arm's guard, and takes no branch.
+private open_ifs(src: []const u8, out: *Buf[Spanned[Tok]], from: usize, branches: *Branches,
+                 is_else: bool) -> Buf[IfHead]
     var stack: Buf[IfHead] = buf()
     var depth: usize = 0
     var brackets: usize = 0
@@ -596,26 +625,30 @@ private open_ifs(src: []const u8, out: *Buf[Spanned[Tok]], from: usize, branches
 
         t.value match
             Indent ->
-                if depth == 0 && stack.len() > 0 then stack[stack.len() - 1].headed = true
+                val n = stack.len()
+
+                if depth == 0 && n > 0 && stack[n - 1].word != "do" then stack[n - 1].headed = true
                 depth += 1
             Dedent -> if depth > 0 then depth -= 1
             Keyword(w) ->
-                if depth == 0 then read_head(src, &stack, &brackets, branches, w, t.span.start)
+                if depth == 0 then read_head(src, out, i, &stack, &brackets, branches, w)
             _ -> ()
 
     var open: Buf[IfHead] = buf()
 
     for h in stack.view()
-        if h.brackets == 0 then open.push(h)
+        if h.brackets == 0 && h.takes_else && (h.word == "if" || (is_else && h.headed)) then open.push(h)
 
     open
 end open_ifs
 
 // One word of a statement, as `open_ifs` reads it.
-private read_head(src: []const u8, stack: *Buf[IfHead], brackets: *usize, branches: *Branches,
-                  w: string, at: usize)
+private read_head(src: []const u8, out: *Buf[Spanned[Tok]], i: usize, stack: *Buf[IfHead], brackets: *usize,
+                  branches: *Branches, w: string)
+    val at = out[i].span.start
     val n = stack.len()
     val top_waits = n > 0 && stack[n - 1].brackets == *brackets && !stack[n - 1].headed
+    val top = if n > 0 then stack[n - 1].word else ""
 
     if w == "(" || w == "[" || w == "{"
         *brackets += 1
@@ -625,15 +658,29 @@ private read_head(src: []const u8, stack: *Buf[IfHead], brackets: *usize, branch
         while stack.len() > 0 && stack[stack.len() - 1].brackets > *brackets
             stack.pop()
     elif w == "if"
-        stack.push(IfHead(at, column_at(src, at), first_on_its_line(src, at), indent_of_line(src, at),
-                          *brackets, false, buf()))
+        stack.push(head_at(src, at, w, *brackets, true))
     elif w == "then"
-        if top_waits
+        if top_waits && top == "if"
             stack[n - 1].headed = true
 
             if first_on_its_line(src, at) then stack[n - 1].thens.push(column_at(src, at))
+    elif w == "do" && top_waits && (top == "while" || top == "for" || top == "loop")
+        stack[n - 1].headed = true
+    elif w == "while" && do_waiting(out, i, stack, *brackets) < n
+        // The tail of a `do` loop: whatever its inline body opened ended where the tail began.
+        val j = do_waiting(out, i, stack, *brackets)
+
+        while stack.len() > j + 1
+            stack.pop()
+
+        stack[j].headed = true
+    elif w == "while" || w == "for" || w == "do" || w == "loop"
+        // A labelled loop begins at its label, which is where its owner is said to stand.
+        val start = if i > 0 && is_label(out[i - 1].value) then out[i - 1].span.start else at
+
+        stack.push(head_at(src, start, w, *brackets, w != "loop" && !no_else_for(out, i)))
     elif w == "->"
-        if top_waits then stack.pop()
+        if top_waits && top == "if" then stack.pop()
     elif w == "else" || w == "elif"
         var j = n
 
@@ -646,7 +693,11 @@ private read_head(src: []const u8, stack: *Buf[IfHead], brackets: *usize, branch
 
                 while k > 0 && j == n
                     k -= 1
-                    if stack[k].brackets == *brackets && stack[k].headed then j = k
+
+                    val h = stack[k]
+
+                    if h.brackets == *brackets && h.headed && h.takes_else && (w == "else" || h.word == "if")
+                        j = k
 
         if j < n
             while stack.len() > j + 1
@@ -655,6 +706,48 @@ private read_head(src: []const u8, stack: *Buf[IfHead], brackets: *usize, branch
             if w == "else" then stack.pop() else stack[j].headed = false
     end if
 end read_head
+
+// The `do` loop the `while` at `i` is the tail of, as an index into the stack, or the stack's length
+// where it begins a loop of its own: straight after the `do` it is that loop's body, and otherwise it
+// ends the nearest `do` still waiting for its tail, past anything headed inside its body.
+private do_waiting(out: *Buf[Spanned[Tok]], i: usize, stack: *Buf[IfHead], brackets: usize) -> usize
+    val n = stack.len()
+
+    if i > 0 && out[i - 1].value == Keyword("do") then return n
+
+    var k = n
+
+    while k > 0
+        k -= 1
+
+        val h = stack[k]
+
+        if h.brackets != brackets then return n
+        if h.word == "do" && !h.headed then return k
+        if !h.headed then return n
+
+    n
+end do_waiting
+
+private head_at(src: []const u8, at: usize, word: string, brackets: usize, takes_else: bool) -> IfHead =
+    IfHead(word, at, column_at(src, at), first_on_its_line(src, at), indent_of_line(src, at), brackets,
+           takes_else, false, buf())
+
+private is_label(t: Tok) -> bool =
+    t match
+        Label(_) -> true
+        _ -> false
+
+// Whether the `for` at `i` is one that takes no `else`: a `for const`, or an `all` or `some`
+// quantifier.
+private no_else_for(out: *Buf[Spanned[Tok]], i: usize) -> bool
+    if out[i].value != Keyword("for") || i + 1 >= out.len() then return false
+
+    out[i + 1].value match
+        Keyword(k) -> k == "const"
+        Ident(q) -> (q == "all" || q == "some") && i + 3 < out.len() && out[i + 3].value == Keyword("in")
+        _ -> false
+end no_else_for
 
 // The indentation of the line an offset is on, in columns.
 private indent_of_line(src: []const u8, offset: usize) -> usize

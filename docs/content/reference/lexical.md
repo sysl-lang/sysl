@@ -1396,6 +1396,53 @@ pick(a: bool, b: bool) -> int
 an 'else' indented 14 columns could continue the 'if' at 2:13 or the one at 2:23 — line it up under the one it belongs to
 ```
 
+The statement's own margin is no exception: with one `if` open a branch there continues it, and with
+two it is refused unless it lines up under one of them:
+
+```sysl
+pick(a: bool, b: bool) -> int
+    val n = if a then if b then 1
+    else 2
+    n
+```
+
+```error
+an 'else' indented 4 columns could continue the 'if' at 2:13 or the one at 2:23 — line it up under the one it belongs to
+```
+
+**A loop that takes an `else` counts as an `if` does** (`while`, `for`, `do … while`; a `loop`
+takes none). Where a loop and an `if` are both open on a line, an `else` lined up under the loop is
+the loop's, one under the `if` is the `if`'s, and one under neither is refused naming both:
+
+```sysl
+find(n: int)
+    for i in 0..<n do if i == 9 then print("nine")
+    else print("no nine")
+
+each(n: int)
+    for i in 0..<n do if i == 1 then print("one")
+                      else print("not one")
+
+find(3)
+each(2)
+```
+
+```output
+no nine
+not one
+one
+```
+
+```sysl
+find(n: int)
+    for i in 0..<n do if i == 9 then print("nine")
+        else print("no nine")
+```
+
+```error
+an 'else' indented 8 columns could continue the 'for' at 2:5 or the 'if' at 2:23 — line it up under the one it belongs to
+```
+
 **An `if` that begins its line takes its branches under it.** Anything deeper reads as part of the
 `then` block, so it is refused, in the block style and the one-line style alike:
 

@@ -126,6 +126,56 @@ lse_ambiguous_after_an_arm()
     assert_eq(bad("n match\n    1 -> if a then if b then f()\n            else g()\n"),
               "an 'else' indented 12 columns could continue the 'if' at 2:10 or the one at 2:20 \u{2014} line it up under the one it belongs to")
 
+// -- at the statement's own margin ----------------------------------------------------------------
+
+@test("at the margin with one 'if' open, a branch continues it as it always has")
+lse_margin_one_open()
+    assert_eq(pf("val x = if a then 1\nelse 2\n"), pf("val x = if a then 1 else 2\n"))
+    assert_eq(pf("f()\n    val x = if a then 1\n    elif b then 2\n    else 3\n"),
+              pf("f()\n    val x = if a then 1 elif b then 2 else 3\n"))
+
+@test("at the margin with two 'if's open and under neither, the branch is refused, naming both")
+lse_margin_ambiguous()
+    assert_eq(bad("val x = if a then if b then 1\nelse 2\n"),
+              "an 'else' indented 0 columns could continue the 'if' at 1:9 or the one at 1:19 \u{2014} line it up under the one it belongs to")
+    assert_eq(bad("f()\n    val x = if a then if b then 1\n    elif c then 2\n"),
+              "an 'elif' indented 4 columns could continue the 'if' at 2:13 or the one at 2:23 \u{2014} line it up under the one it belongs to")
+
+@test("at the margin under an 'if' that begins its line, of two open, the branch is that 'if''s")
+lse_margin_under_the_outer_if()
+    assert_eq(pf("if a then if b then f()\nelse g()\n"), pf("if a then\n    if b then f()\nelse g()\n"))
+
+// -- a loop is an owner too -----------------------------------------------------------------------
+
+@test("under a loop sharing its line with an open 'if', an 'else' is the loop's")
+lse_under_the_loop()
+    assert_eq(pf("for i in xs do if p then f()\nelse g()\n"), pf("for i in xs\n    if p then f()\nelse g()\n"))
+    assert_eq(pf("while c do if p then f()\nelse g()\n"), pf("while c\n    if p then f()\nelse g()\n"))
+
+@test("under the 'if' it is the 'if''s")
+lse_under_the_if_beside_a_loop()
+    assert_eq(pf("for i in xs do if p then f()\n               else g()\n"), pf("for i in xs do if p then f() else g()\n"))
+
+@test("under neither it is refused, naming the loop and the 'if'")
+lse_loop_ambiguous()
+    assert_eq(bad("for i in xs do if p then f()\n    else g()\n"),
+              "an 'else' indented 4 columns could continue the 'for' at 1:1 or the 'if' at 1:16 \u{2014} line it up under the one it belongs to")
+    assert_eq(bad("n match\n    1 -> while c do if p then f()\n            else g()\n"),
+              "an 'else' indented 12 columns could continue the 'while' at 2:10 or the 'if' at 2:21 \u{2014} line it up under the one it belongs to")
+
+@test("an 'elif' continues no loop, so beside one it is the 'if''s alone")
+lse_elif_beside_a_loop()
+    assert_eq(pf("for i in xs do if p then f()\nelif q then g()\n"), pf("for i in xs do if p then f() elif q then g()\n"))
+
+@test("a deeper 'else' after a loop that begins its line is refused, naming the loop")
+lse_loop_begins_its_line()
+    assert_eq(bad("while c do f()\n    else g()\n"),
+              "an 'else' indented 4 columns continues a 'while' that begins its line, indented 0 \u{2014} line it up under that 'while'")
+
+@test("a 'loop' takes no 'else', so beside one an open 'if' is the only owner")
+lse_beside_a_plain_loop()
+    assert_eq(pf("loop do if p then f()\nelse g()\n"), pf("loop do if p then f() else g()\n"))
+
 // -- refused: an 'if' that begins its line --------------------------------------------------------
 
 @test("a deeper 'else' after an 'if' that begins its line is refused, block style")
@@ -310,6 +360,18 @@ lse_runs()
           else
             "small"
 
+        under_for(n: int)
+            for i in 0..<n do if i == 9 then print("nine")
+            else print("for done")
+
+        under_if(n: int)
+            for i in 0..<n do if i == 1 then print("one")
+                              else print("not one")
+
+        labelled(n: int)
+            'outer for i in 0..<n do if i == 9 then break 'outer
+            else print("labelled done")
+
         print(form_a(2), form_a(0), form_b(2), form_b(0), form_c(3), form_c(2), form_c(0), form_d(3), form_d(2), form_d(0))
         print(body_a(2), body_a(0), body_b(2), body_b(0), body_c(3), body_c(2), body_c(0), body_d(3), body_d(2), body_d(0))
 
@@ -324,6 +386,10 @@ lse_runs()
         arms(true, 5)
         arms(false, 1)
         loops(2)
-        """), "big small big small huge big small huge big small\n" +
+        under_for(2)
+        under_if(2)
+        labelled(2)
+        """),"big small big small huge big small huge big small\n" +
               "big small big small huge big small huge big small\n" +
-              "1 2 neg zero pos 3 4 10 7 10 20\nab\nnot a\nab\na not b\none\nother\ndone\n")
+              "1 2 neg zero pos 3 4 10 7 10 20\nab\nnot a\nab\na not b\none\nother\ndone\n" +
+              "for done\nnot one\none\nlabelled done\n")
