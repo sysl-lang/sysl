@@ -3031,6 +3031,35 @@ print(Count(1).same(Word("a")))
 'Count.same' requires its type parameter 'J' to implement 'Source[Item = int]', which says 'Item' is int, and Word supplies string for it
 ```
 
+Called through a bound, the member's `Self` is the bounded parameter, and `S::Item` is a type of its
+own that only `S`'s bounds can say more about. So the call is held where it is written, whether or not
+anything instantiates the generic and whatever type would:
+
+```sysl
+trait Source
+    type Item
+    next(self) -> Self::Item
+
+    apply[U, F: Fn1[Self::Item, U]](self, f: F) -> U = f(self.next())
+
+struct Word
+    w: string
+
+impl Source for Word
+    type Item = string
+    next(self) -> string = self.w
+
+size[S: Source](s: S) -> usize = s.apply((w: string) -> w.len)
+
+print(Word("ab").apply((w: string) -> w.len))
+```
+
+```error
+'Source.apply' requires its type parameter 'F' to implement 'Fn1[S::Item, usize]', but a closure does not — it implements 'Fn1[string, usize]'
+```
+
+`[S: Source[Item = string]]` is the bound that makes `size` right.
+
 **The bound is checked once every `impl` in the program is registered**, so the block that makes the
 supplied type implement the bound may be written below the block that chose it. A
 [required trait](#a-trait-may-require-another-trait) follows the same rule, for the same reason.

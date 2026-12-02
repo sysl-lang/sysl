@@ -479,15 +479,191 @@ smb_wrong_callable_refused()
              "does not — it implements 'Fn1[string, int]'", "15:20")
 end smb_wrong_callable_refused
 
-@test("the same callable through a bound is refused where the generic is made real")
+// **A call through a bound holds the member's own parameters to their bounds at the definition**,
+// with `Self` the bounded parameter: `I::Item` is a type of its own, so no closure declared over
+// `string` is a callable from it. Told once, at the definition, whether or not anything makes the
+// generic real -- before, an instantiation at `Count` said it about `int`, and one at a type whose
+// `Item` is `string` would have said nothing.
+@test("the same callable through a bound is refused at the definition, made real or not")
 smb_wrong_callable_through_a_bound_refused()
     if !azd_ready() then return
+
+    val said = "'It.apply' requires its type parameter 'F' to implement 'Fn1[I::Item, int]', but a " +
+               "closure does not — it implements 'Fn1[string, int]'"
 
     smb_refused(SmbApply + raw"""
         bad[I: It](it: I) -> bool = it.apply((s: string) -> 1).is_none()
 
         main()
             print(bad(Count(1)))
-        """, "'Count.apply' requires its type parameter 'F' to implement 'Fn1[int, int]', but a closure " +
-             "does not — it implements 'Fn1[string, int]'", "14:32")
+        """, said, "14:32")
+
+    val out = smb_ran(SmbApply + raw"""
+        bad[I: It](it: I) -> bool = it.apply((s: string) -> 1).is_none()
+
+        main()
+            print(Count(1).n)
+        """)
+
+    assert(out.index_of(s"error: $said\n").is_some(), s"expected 'error: $said', got: $out")
+    assert(out.index_of("'Count.apply'").is_none(), s"told again at the instantiation: $out")
 end smb_wrong_callable_through_a_bound_refused
+
+// The rest of the cells of the same rule: a type parameter handed on whose own bound is another
+// callable, a list written at the call, a bound taking `Self` as a trait argument on an associated
+// function reached through the type, and a bound fixing an associated type to `Self`'s.
+@test("a type parameter bounded by another callable is refused through a bound")
+smb_bounded_callable_through_a_bound_refused()
+    if !azd_ready() then return
+
+    smb_refused(SmbApply + raw"""
+        bad[I: It, F: Fn1[string, int]](it: I, f: F) -> bool = it.apply(f).is_none()
+
+        main()
+            print(Count(1).n)
+        """, "'It.apply' requires its type parameter 'F' to implement 'Fn1[I::Item, int]', but 'F' " +
+             "is not bounded by it", "14:59")
+end smb_bounded_callable_through_a_bound_refused
+
+@test("a written list through a bound fixing Item is held to what it fixed")
+smb_listed_callable_through_a_bound_refused()
+    if !azd_ready() then return
+
+    smb_refused(SmbApply + raw"""
+        bad[I: It[Item = int]](it: I) -> bool = it.apply[int]((s: string) -> 1).is_none()
+
+        main()
+            print(Count(1).n)
+        """, "'It.apply' requires its type parameter 'F' to implement 'Fn1[int, int]', but a closure " +
+             "does not — it implements 'Fn1[string, int]'", "14:49")
+end smb_listed_callable_through_a_bound_refused
+
+private const SmbConv: string = raw"""
+    trait Conv[T]
+        conv(self) -> T
+
+    trait Take
+        take[C: Conv[Self]](c: C) -> Self
+
+    struct Count
+        n: int
+
+    impl Take for Count
+        take[C: Conv[Self]](c: C) -> Count = c.conv()
+
+    impl Conv[Count] for int
+        conv(self) -> Count = Count(self)
+
+    """
+
+@test("an associated function through a type's bound holds its argument to Conv[Self] at the definition")
+smb_associated_through_a_bound_refused()
+    if !azd_ready() then return
+
+    // `int: Conv[Count]` holds, so the instantiation at `Count` used to compile and run; the body is
+    // wrong for every other `T`.
+    smb_refused(SmbConv + raw"""
+        taken[T: Take](x: int) -> T = T.take(x)
+
+        main()
+            val c: Count = taken(4)
+            print(c.n)
+        """, "'Take.take' requires its type parameter 'C' to implement 'Conv[T]', but int does not — " +
+             "it implements 'Conv[Count]'", "16:33")
+
+    assert_eq(smb_ran(SmbConv + raw"""
+        taken[T: Take, C: Conv[T]](c: C) -> T = T.take(c)
+        named[T: Take, C: Conv[T]](c: C) -> T = T.take[C](c)
+
+        main()
+            val a: Count = taken(4)
+            val b: Count = named(5)
+            print(a.n, b.n)
+        """), "4 5\n")
+end smb_associated_through_a_bound_refused
+
+private const SmbSame: string = raw"""
+    trait It
+        type Item
+        next(*self) -> Option[Self::Item]
+
+        same[G: It[Item = Self::Item]](self, g: G) -> bool = true
+
+    struct Count
+        n: int
+
+    impl It for Count
+        type Item = int
+        next(*self) -> Option[int] = Some(self.n)
+
+    struct Words
+        n: int
+
+    impl It for Words
+        type Item = string
+        next(*self) -> Option[string] = None
+
+    """
+
+@test("a bound fixing Item to Self's is held at the definition through a bound")
+smb_fixed_item_through_a_bound_refused()
+    if !azd_ready() then return
+
+    // Made real at `Words` alone, this compiled and ran: `Words` happens to agree with itself.
+    smb_refused(SmbSame + raw"""
+        bad[I: It](it: I) -> bool = it.same(Words(1))
+
+        main()
+            print(bad(Words(2)))
+        """, "'It.same' requires its type parameter 'G' to implement 'It[Item = I::Item]', which says " +
+             "'Item' is I::Item, and Words supplies string for it — a bound that fixes an associated " +
+             "type is met only by a type that chose the same one", "21:32")
+
+    assert_eq(smb_ran(SmbSame + raw"""
+        pair[I: It, J: It[Item = I::Item]](it: I, j: J) -> bool = it.same(j)
+        itself[I: It](it: I) -> bool = it.same(it)
+        words[I: It[Item = string]](it: I) -> bool = it.same(Words(1))
+
+        main()
+            print(pair(Count(1), Count(2)), itself(Words(1)), words(Words(3)))
+        """), "true true true\n")
+end smb_fixed_item_through_a_bound_refused
+
+@test("the callables a bound licenses still pass through it")
+smb_right_callables_through_a_bound()
+    if !azd_ready() then return
+
+    assert_eq(smb_ran(raw"""
+        trait It
+            type Item
+            next(*self) -> Option[Self::Item]
+
+            apply[U, F: Fn1[Self::Item, U]](self, f: F) -> Option[U]
+                var me = self
+                me.next() match
+                    Some(x) -> Some(f(x))
+                    None -> None
+
+        struct Count
+            n: int
+
+        impl It for Count
+            type Item = int
+            next(*self) -> Option[int] = Some(self.n)
+
+        struct Words
+            n: int
+
+        impl It for Words
+            type Item = string
+            next(*self) -> Option[string] = Some("w")
+
+        untyped[I: It](it: I) -> bool = it.apply(x -> 1).is_some()
+        fixed[I: It[Item = string]](it: I) -> usize = it.apply((s: string) -> s.len).unwrap()
+        pass_on[I: It, U, F: Fn1[I::Item, U]](it: I, f: F) -> Option[U] = it.apply(f)
+
+        main()
+            print(untyped(Count(4)), untyped(Words(1)), fixed(Words(1)))
+            print(pass_on(Count(5), (n: int) -> n * 2).unwrap())
+        """), "true true 1\n10\n")
+end smb_right_callables_through_a_bound
