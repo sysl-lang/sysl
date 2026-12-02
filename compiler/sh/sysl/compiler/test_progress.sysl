@@ -141,19 +141,26 @@ process_started(id: usize, file: string, name: string, pid: int)
     flying.push(InFlight(id, file, name, now_millis(), pid))
     guard.unlock()
 
-// The child building the suite (`tested_in_child`) is `pid`, which a stop kills with the tests; zero
-// where none is out.
-private var building_pid: int = 0
+// The children building the suite (`tested_in_child`), which a stop kills with the tests: one, or one
+// a shard where the suite is built in shards (`test_shards.sysl`).
+private var building_pids: Buf[int] = buf()
 
 builder_started(pid: int)
     guard.lock()
-    building_pid = pid
+    building_pids.push(pid)
     guard.unlock()
 
-builder_ended()
+builder_ended(pid: int)
     guard.lock()
-    building_pid = 0
+
+    var kept: Buf[int] = buf()
+
+    for item in building_pids
+        if item != pid then kept.push(item)
+
+    building_pids = kept
     guard.unlock()
+end builder_ended
 
 // The process `id` has ended.
 process_ended(id: usize)
@@ -211,7 +218,8 @@ private stopped(signal_name: string, code: int)
     for item in flying
         _ = send(-i64(item.pid), KILL)
 
-    if building_pid != 0 then _ = send(i64(building_pid), KILL)
+    for pid in building_pids
+        _ = send(i64(pid), KILL)
 
     exit(code)
 

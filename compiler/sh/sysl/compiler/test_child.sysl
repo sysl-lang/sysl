@@ -1,9 +1,10 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.env.get as env_var
 import sysl.fs.{is_file, make_temp_dir, read_text, remove_dir_all, write_text, write_text_atomic}
-import sysl.process.{spawn, Var}
+import sysl.process.{spawn, Spawned, Stdio, Var}
 import sysl.text.{str_builder, StrBuilder}
 
 // `sysl test` from the command line **builds in a child process of its own and runs the tests in
@@ -36,15 +37,15 @@ import sysl.text.{str_builder, StrBuilder}
 
 // The variables that make a `sysl test` the build child: where it writes the plan, and the project (a
 // workspace member, or the path the command line named) it builds.
-private const PlanVariable: string = "SYSL_TEST_PLAN"
-private const ProjectVariable: string = "SYSL_TEST_PROJECT"
+const PlanVariable: string = "SYSL_TEST_PLAN"
+const ProjectVariable: string = "SYSL_TEST_PROJECT"
 
 // And the one that makes it the LINK child: where the compiled suite it links is (`StashedBuild`).
-private const BuiltVariable: string = "SYSL_TEST_BUILT"
+const BuiltVariable: string = "SYSL_TEST_BUILT"
 
 // The binary whose suite a child builds (`binaries.sysl`), or empty for the package's own. Always set,
 // so a child never takes one from the environment its runner was started in.
-private const BinaryVariable: string = "SYSL_TEST_BINARY"
+const BinaryVariable: string = "SYSL_TEST_BINARY"
 
 // The binary a build child was started to build the suite of, or empty for the package's own.
 test_child_binary() -> string = env_var(BinaryVariable).unwrap_or("")
@@ -77,6 +78,7 @@ remember_test_args(args: []const string)
     last_builder = 0
     builders = buf()
     test_args = buf()
+    forget_shards()
 
     for i in 1..<args.len
         test_args.push(args[i])
@@ -115,8 +117,45 @@ plan_written(at: string, p: TestPlan, note: string -> unit) -> int =
             note(refused(s"cannot write the test plan at $at"))
             Failed
 
-// `file`'s suite built in a child, then run here.
-tested_in_child(file: string, note: string -> unit, report: string -> unit) -> int
+// A shard's plan (`test_shards.sysl`): every test of the tree, chosen or not, and the package's refused
+// programs as `programs` names them, written beside the plan before it -- the plan is written last, so
+// its being there is the shard's having finished.
+shard_plan_written(at: string, p: TestPlan, programs: Buf[string], note: string -> unit) -> int
+    var b = str_builder()
+
+    plan_list(&b, programs)
+
+    if write_text(s"$at.programs", b.finish()).is_err()
+        note(refused(s"cannot write the test plan at $at"))
+        return Failed
+    end if
+
+    plan_written(at, p, note)
+end shard_plan_written
+
+// A shard's plan and its programs read back, or none where either will not read.
+shard_plan_read(at: string) -> Option[(TestPlan, Buf[string])]
+    val p = decode_test_plan(read_text(at).ok()?)?
+    val listed = read_text(s"$at.programs").ok()?
+    var r = PlanReader(listed, 0, true)
+    val programs = r.fields()
+
+    if !r.ok || r.at != listed.bytes.len then return None
+
+    Some((p, programs))
+end shard_plan_read
+
+// `file`'s suite built in a child, then run here -- or built in `shards`, a child each, where there are
+// two or more (`test_shards.sysl`). A sharded build that cannot answer as one binary would is built
+// again as one, so what is said is always what one binary says. `within` is what `--file` named.
+tested_in_child(file: string, note: string -> unit, report: string -> unit,
+                within: Buf[string] = buf(), shards: Buf[Buf[string]] = buf(), at_once: usize = 1) -> int
+    if shards.len() > 1
+        tested_in_shards(file, shards, at_once, within, note, report) match
+            Some(code) -> return code
+            None -> ()
+    end if
+
     val dir = make_temp_dir("sysl-test-plan") match
         Err(_) ->
             note(refused("cannot make a directory for the test build"))
@@ -177,15 +216,28 @@ private child_ran(env: []const Var, note: string -> unit) -> int =
 
             val ended = child.wait()
 
-            builder_ended()
+            builder_ended(child.pid())
             ended match
                 Ok(state) -> shell_status(state)
                 Err(_) -> Failed
 
+// The runner's own command line started as a child with `env`, its standard output and error written to
+// `out` and `err`, and not waited for; none where it could not be started.
+started_child(env: []const Var, out: string, err: string) -> Option[&Spawned] =
+    spawn(test_builder, test_args.view(), "", env, stdout = Stdio.ToPath(out),
+          stderr = Stdio.ToPath(err)) match
+        Err(_) -> None
+        Ok(child) ->
+            last_builder = child.pid()
+            builders.push(child.pid())
+            builder_started(child.pid())
+            Some(child)
+
 // A plan, run and reported: the binary removed afterwards where it is not the cache's, and the run's
-// status from its verdicts.
-plan_run(p: TestPlan, report: string -> unit) -> int
-    val outcomes = run_selected(p.exe, p.tests, p.opts, p.filtered, report, p.seconds, p.refused)
+// status from its verdicts. `exes` names the binary each file's tests run in where that is not `p.exe`
+// (`test_shards.sysl`).
+plan_run(p: TestPlan, report: string -> unit, exes: Map[string, string] = map()) -> int
+    val outcomes = run_selected(p.exe, p.tests, p.opts, p.filtered, report, p.seconds, p.refused, exes)
 
     if p.discard then discard_test_binary(p.exe)
 
@@ -437,7 +489,7 @@ end StashedBuild
 
 // Where the build child writes the compiled suite: beside the plan, in the runner's directory, which
 // the runner takes away whatever happens.
-private stash_of(plan: string) -> string = plan + ".built"
+stash_of(plan: string) -> string = plan + ".built"
 
 // The compiled suite this process is to link, where it is the link child.
 test_build_stashed() -> Option[string]
