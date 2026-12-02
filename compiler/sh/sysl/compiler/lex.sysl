@@ -140,7 +140,44 @@ struct Lexed
     // comment exactly as it was written, delimiters included; stripping the margin and reading the
     // tags belongs to whatever generates the documentation.
     docs: Buf[Spanned[string]]
+
+    // Which `if` each `else` or `elif` beginning a line of its own continues, where the layout
+    // decided it.
+    branches: Branches
 end Lexed
+
+// The `if` each `else` or `elif` that began a line continues, by the offsets of the two words, in
+// the order the branches were read.
+//
+// **A branch lined up under an `if` belongs to that `if`**, which is not the one the grammar's own
+// rule would give it when another `if` written later on the same line is still open:
+//
+//     val x = if a then if b then 1
+//             else 2
+//
+// The `else` is the outer `if`'s. The layout knows that and the grammar cannot, so the layout says
+// it here and the parser asks before it lets an `if` take a branch.
+struct Branches
+    at: Buf[usize]
+    owner: Buf[usize]
+
+    // The offset of the `if` the branch at this offset continues, if the layout named one.
+    of(self, offset: usize) -> Option[usize]
+        var lo: usize = 0
+        var hi = self.at.len()
+
+        while lo < hi
+            val mid = lo + (hi - lo) / 2
+
+            if self.at[mid] == offset then return Some(self.owner[mid])
+            if self.at[mid] < offset then lo = mid + 1 else hi = mid
+
+        None
+    end of
+end Branches
+
+// No branch named, which is what a run of text that never begins a line with a branch has.
+no_branches() -> Branches = Branches(buf(), buf())
 
 // Read a whole source into tokens.
 //
@@ -167,6 +204,7 @@ private lex_from(start: Scanner) -> Result[Lexed, Diagnostic]
     var lay = layout()
     var out: Buf[Spanned[Tok]] = buf()
     var docs: Buf[Spanned[string]] = buf()
+    var branches = no_branches()
 
     // Whether the cursor is at the head of a line whose indentation has not been measured yet.
     var at_line_head = true
@@ -202,29 +240,24 @@ private lex_from(start: Scanner) -> Result[Lexed, Diagnostic]
                 return Err(error(point(margin),
                     "only tabs or spaces (but not both on a given line) may be used for indentation"))
 
-            // An `else` or `elif` lined up under an `if` on the line above, deeper than that line,
-            // goes on the line it continues: it opens no block, so the margins are left as they were.
-            if started && ind.columns > lay.margin()
-                if continues_an_if(&s, &out, 0, ind.columns)
-                    at_line_head = false
-                    continue
+            // An `else` or `elif` beginning a line goes on the statement it continues, either as the
+            // rest of the line above (it opens no block, so the margins are left as they were) or at
+            // that statement's own margin, closing the blocks between.
+            var column = ind.columns
 
-                // A branch can open no block, so one deeper than a statement holding an `if` and
-                // lined up with nothing it could continue is a layout mistake, named as one. Under a
-                // statement with no `if` the word is no branch at all (an enum's `else` variant), and
-                // the parser says what it is.
-                val branch = if word_ahead(&s, "else") then "else" else "elif"
-
-                if (word_ahead(&s, "else") || word_ahead(&s, "elif")) && statement_has_if(&out)
-                    return Err(error(point(s.offset), misplaced_branch(branch, ind.columns)))
+            if started
+                branch_line(&s, &lay, &out, &branches, ind.columns)? match
+                    Joined ->
+                        at_line_head = false
+                        continue
+                    Closing(margin) -> column = margin
+                    Pass -> ()
             end if
 
-            val dent = lay.line(ind.columns)
+            val dent = lay.line(column)
 
             dent match
-                Ragged(levels) ->
-                    if !continues_an_if(&s, &out, levels, ind.columns)
-                        return Err(error(point(s.offset), ragged_line(lay, ind.columns)))
+                Ragged(_) -> return Err(error(point(s.offset), ragged_line(lay, ind.columns)))
                 _ -> ()
 
             emit_dent(&out, dent, point(line_end), point(s.offset), started)
@@ -272,7 +305,7 @@ private lex_from(start: Scanner) -> Result[Lexed, Diagnostic]
         out.push(Spanned(Newline, eof))
 
     out.push(Spanned(Eof, eof))
-    Ok(Lexed(out, docs))
+    Ok(Lexed(out, docs, branches))
 end lex_from
 
 // Turn one line's indentation into the tokens that stand for it.
@@ -312,6 +345,331 @@ private ragged_line(lay: Layout, column: usize) -> string
 // neither the `if` nor a line-opening `then` of the statement it would continue.
 private misplaced_branch(branch: string, column: usize) -> string =
     s"an '${branch}' indented ${column} columns lines up with no 'if' it could continue \u{2014} put it under its 'if', or under a 'then' that begins a line"
+
+// The refusal of a branch deeper than its statement's margin and lined up with none of the `if`s
+// still open on it, when there are several: which one it continues is what the column was for.
+private ambiguous_branch(src: []const u8, branch: string, column: usize, heads: Buf[IfHead]) -> string
+    var where = s"the 'if' at ${position(src, heads[0].at)}"
+
+    for i in 1..<heads.len()
+        val joint = if i + 1 == heads.len() then " or" else ","
+
+        where = where + s"${joint} the one at ${position(src, heads[i].at)}"
+
+    s"an '${branch}' indented ${column} columns could continue ${where} \u{2014} line it up under the one it belongs to"
+end ambiguous_branch
+
+// The refusal of a branch deeper than an `if` that begins its line: under it is the only place its
+// branches go, since anything deeper reads as the `then` block's.
+private branch_off_its_if(branch: string, column: usize, head: IfHead) -> string =
+    s"an '${branch}' indented ${column} columns continues an 'if' that begins its line, indented ${head.column} \u{2014} line it up under that 'if'"
+
+// The refusal of a branch no deeper than the line holding the `if` it continues.
+private branch_left_of_its_line(branch: string, column: usize, head: IfHead) -> string =
+    s"an '${branch}' indented ${column} columns continues an 'if' on a line indented ${head.indent} \u{2014} indent it deeper than that line, or under its 'if'"
+
+// Where an offset is, as `line:column` counted from 1, the way a diagnostic shows a position.
+private position(src: []const u8, offset: usize) -> string
+    var line: usize = 1
+
+    for k in 0..<offset
+        if src[k] == u8('\n') then line += 1
+
+    s"${line}:${column_at(src, offset) + 1}"
+end position
+
+// What a line beginning with `else` or `elif` does to the layout.
+enum BranchLine
+    // It is no business of the branch rule's: the line is laid out as any other is.
+    Pass
+
+    // It goes on the end of the line above, opening and closing nothing.
+    Joined
+
+    // It closes the blocks deeper than this margin and continues the statement there.
+    Closing(margin: usize)
+end BranchLine
+
+// An `if` of the statement a branch line would continue, still waiting for its `else`.
+struct IfHead
+    // Where the `if` is, and its column.
+    at: usize
+    column: usize
+
+    // Whether only indentation stands before it on its line, and that line's indentation.
+    begins: bool
+    indent: usize
+
+    // How many brackets of the statement were open where it stood.
+    brackets: usize
+
+    // Whether its `then`, or the block it opens, has been read since the `if` or the last `elif`.
+    headed: bool
+
+    // The columns of the `then`s of it that began a line.
+    thens: Buf[usize]
+end IfHead
+
+// Where an `else` or `elif` that begins a line goes.
+//
+// **On a margin that is still open** it continues the statement there, as it always has, unless
+// that statement could take no branch at all. **Lined up under an `if` of the statement it is in, or
+// under a `then` of one that began a line**, it continues that `if`. Otherwise it continues the
+// nearest statement, going outward, that has an `if` still open on it, at any column deeper than the
+// line that `if` is on, provided the `if` is the only one open there and does not begin its own line:
+//
+//     val x = if c then a
+//               else b
+//
+// Two open `if`s on that statement leave the reader to say which one, by lining the branch up under
+// it; an `if` that begins its line takes its branches under it, since anything deeper reads as its
+// `then` block's. Every refusal names the `if` it was about.
+private branch_line(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]], branches: *Branches,
+                    column: usize) -> Result[BranchLine, Diagnostic]
+    val is_else = word_ahead(s, "else")
+
+    if !is_else && !word_ahead(s, "elif") then return Ok(Pass)
+
+    val branch = if is_else then "else" else "elif"
+    val n = lay.blocks.len()
+    var levels: usize = 0
+
+    while levels < n && lay.blocks[n - 1 - levels].column > column
+        levels += 1
+
+    val on_margin = levels < n && lay.blocks[n - 1 - levels].column == column
+
+    // An `else` among a `match`'s arms is the arm that takes what the others did not.
+    if on_margin && opened_by_match(out, levels) then return Ok(Pass)
+    if !on_margin && levels == 0 && last_token(out) == Some(Keyword("match")) then return Ok(Pass)
+    if on_margin && takes_a_branch(out, levels) then return Ok(Pass)
+
+    if !on_margin && continues_an_if(s, out, levels, column)
+        val heads = open_ifs(s.src, out, statement_from(out, levels), branches)
+
+        lined_up(heads, column) match
+            Some(h) -> name_owner(branches, s.offset, h.at)
+            None -> ()
+
+        return Ok(if levels == 0 then Joined else Closing(lay.blocks[n - 1 - levels].column))
+    end if
+
+    val first = if on_margin then levels + 1 else levels
+
+    for k in first..<n
+        val heads = open_ifs(s.src, out, statement_from(out, k), branches)
+
+        if heads.len() == 0 then continue
+
+        val owner = lined_up(heads, column) match
+            Some(h) -> h
+            None ->
+                if heads.len() > 1
+                    return Err(error(point(s.offset), ambiguous_branch(s.src, branch, column, heads)))
+
+                val h = heads[0]
+
+                if h.begins then return Err(error(point(s.offset), branch_off_its_if(branch, column, h)))
+
+                if column <= h.indent
+                    return Err(error(point(s.offset), branch_left_of_its_line(branch, column, h)))
+
+                h
+
+        name_owner(branches, s.offset, owner.at)
+        return Ok(if k == 0 then Joined else Closing(lay.blocks[n - 1 - k].column))
+    end for
+
+    // A branch can open no block, so one deeper than a statement holding an `if` and lined up with
+    // nothing it could continue is a layout mistake, named as one. Under a statement with no `if` the
+    // word is no branch at all (an enum's `else` variant), and the parser says what it is.
+    if !on_margin && levels == 0 && statement_has_if(out)
+        return Err(error(point(s.offset), misplaced_branch(branch, column)))
+
+    Ok(Pass)
+end branch_line
+
+private name_owner(branches: *Branches, at: usize, owner: usize)
+    branches.at.push(at)
+    branches.owner.push(owner)
+
+// The innermost of these `if`s that a branch at this column lines up under, itself or by a `then`
+// of it that began a line.
+private lined_up(heads: Buf[IfHead], column: usize) -> Option[IfHead]
+    var i = heads.len()
+
+    while i > 0
+        i -= 1
+
+        val h = heads[i]
+
+        if h.column == column then return Some(h)
+
+        for c in h.thens.view()
+            if c == column then return Some(h)
+
+    None
+end lined_up
+
+// Where the statement begins that holds the end of the tokens emitted so far, `levels` blocks out
+// from the innermost one open: the token after the newline that began it, or after the indent that
+// opened its block.
+private statement_from(out: *Buf[Spanned[Tok]], levels: usize) -> usize
+    var depth: usize = 0
+    var crossed: usize = 0
+    var i = out.len()
+
+    while i > 0
+        i -= 1
+
+        out[i].value match
+            Dedent -> depth += 1
+            Indent ->
+                if depth > 0
+                    depth -= 1
+                else
+                    crossed += 1
+                    if crossed > levels then return i + 1
+            Newline ->
+                if depth == 0 && crossed == levels && statement_boundary(out, i) then return i + 1
+            _ -> ()
+
+    0
+end statement_from
+
+// Whether the block `levels` out from the innermost one open was opened by a `match`, so that a line
+// at its margin is an arm.
+private opened_by_match(out: *Buf[Spanned[Tok]], levels: usize) -> bool
+    var depth: usize = 0
+    var crossed: usize = 0
+    var i = out.len()
+
+    while i > 0
+        i -= 1
+
+        out[i].value match
+            Dedent -> depth += 1
+            Indent ->
+                if depth > 0
+                    depth -= 1
+                else
+                    crossed += 1
+
+                    if crossed > levels
+                        var k = i
+
+                        while k > 0 && out[k - 1].value == Newline
+                            k -= 1
+
+                        return k > 0 && out[k - 1].value == Keyword("match")
+                    end if
+            _ -> ()
+
+    false
+end opened_by_match
+
+// Whether the statement at the margin a branch line sits on could take a branch: it holds an `if`,
+// or a loop whose `else` this may be.
+private takes_a_branch(out: *Buf[Spanned[Tok]], levels: usize) -> bool
+    for i in statement_from(out, levels)..<out.len()
+        out[i].value match
+            Keyword(w) -> if w == "if" || w == "while" || w == "for" then return true
+            _ -> ()
+
+    false
+end takes_a_branch
+
+// The `if`s of the statement beginning at `from` still waiting for a branch, outermost first -- only
+// those written on the statement's own lines and outside brackets, since a block or a bracket that
+// has closed has closed every `if` inside it.
+//
+// A `then`, or a block opened under the `if`, heads the innermost one; an `else` closes the one the
+// layout named for it, or the innermost headed one, and an `elif` takes that one back to waiting for
+// a `then`. An `if` met by a `->` before it was headed is an arm's guard, and takes no branch.
+private open_ifs(src: []const u8, out: *Buf[Spanned[Tok]], from: usize, branches: *Branches) -> Buf[IfHead]
+    var stack: Buf[IfHead] = buf()
+    var depth: usize = 0
+    var brackets: usize = 0
+
+    for i in from..<out.len()
+        val t = out[i]
+
+        t.value match
+            Indent ->
+                if depth == 0 && stack.len() > 0 then stack[stack.len() - 1].headed = true
+                depth += 1
+            Dedent -> if depth > 0 then depth -= 1
+            Keyword(w) ->
+                if depth == 0 then read_head(src, &stack, &brackets, branches, w, t.span.start)
+            _ -> ()
+
+    var open: Buf[IfHead] = buf()
+
+    for h in stack.view()
+        if h.brackets == 0 then open.push(h)
+
+    open
+end open_ifs
+
+// One word of a statement, as `open_ifs` reads it.
+private read_head(src: []const u8, stack: *Buf[IfHead], brackets: *usize, branches: *Branches,
+                  w: string, at: usize)
+    val n = stack.len()
+    val top_waits = n > 0 && stack[n - 1].brackets == *brackets && !stack[n - 1].headed
+
+    if w == "(" || w == "[" || w == "{"
+        *brackets += 1
+    elif w == ")" || w == "]" || w == "}"
+        if *brackets > 0 then *brackets -= 1
+
+        while stack.len() > 0 && stack[stack.len() - 1].brackets > *brackets
+            stack.pop()
+    elif w == "if"
+        stack.push(IfHead(at, column_at(src, at), first_on_its_line(src, at), indent_of_line(src, at),
+                          *brackets, false, buf()))
+    elif w == "then"
+        if top_waits
+            stack[n - 1].headed = true
+
+            if first_on_its_line(src, at) then stack[n - 1].thens.push(column_at(src, at))
+    elif w == "->"
+        if top_waits then stack.pop()
+    elif w == "else" || w == "elif"
+        var j = n
+
+        branches.of(at) match
+            Some(o) ->
+                for k in 0..<n
+                    if stack[k].at == o then j = k
+            None ->
+                var k = n
+
+                while k > 0 && j == n
+                    k -= 1
+                    if stack[k].brackets == *brackets && stack[k].headed then j = k
+
+        if j < n
+            while stack.len() > j + 1
+                stack.pop()
+
+            if w == "else" then stack.pop() else stack[j].headed = false
+    end if
+end read_head
+
+// The indentation of the line an offset is on, in columns.
+private indent_of_line(src: []const u8, offset: usize) -> usize
+    var start = offset
+
+    while start > 0 && src[start - 1] != u8('\n')
+        start -= 1
+
+    var k = start
+
+    while k < offset && (src[k] == u8(' ') || src[k] == u8('\t'))
+        k += 1
+
+    k - start
+end indent_of_line
 
 // Whether a ragged line is an `else` or an `elif` lined up exactly under the `if` it continues, or
 // under a `then` of that `if` which began a line of its own -- the one ragged line that is not

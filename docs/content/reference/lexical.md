@@ -1309,7 +1309,8 @@ It is refused rather than read at the nearer margin because the two readings are
 at column 8 the second `print` runs only for a positive `n`, and at column 4 it runs for every `n`.
 An `end` marker is a line like any other and follows the same rule. A tab counts as one column.
 
-**One exception: an `else` or `elif` lined up exactly under the `if` it continues.** An `if` written
+**One exception: an `else` or `elif` continuing an `if`** — lined up exactly under it, or, for an
+`if` in the middle of its line, anywhere deeper than that line (below). An `if` written
 to the right of a `=` sits at a column no block opened, and lining its branches up under it is the
 natural layout:
 
@@ -1332,22 +1333,97 @@ negative zero positive
 
 It is read exactly as the same branch written at the statement's margin. This holds for an
 `else if`, for an `if` nested in another's branch, and for a statement `if` after an arm's `->`. The
-`if` must be the one the line continues, in the same statement, and the column must be that of the
-`if` keyword itself, or of a `then` of it that begins a line
-([below](#an-unbracketed-line-continues-before-then)); an `else` at any other column that no block
-opened is refused as above:
+`if` must be the one the line continues, in the same statement, and the column is that of the `if`
+keyword itself, or of a `then` of it that begins a line
+([below](#an-unbracketed-line-continues-before-then)).
+
+**An `if` in the middle of its line may take its branches at any column deeper than that line.**
+When the `if` stands after a `=`, an arm's `->`, a closure's `->` or anything else on its line, and
+it is the only `if` still open there, an `else` or `elif` beginning a line belongs to it wherever it
+sits to the right of where that line begins — the same column for each branch or not, and whether the
+`then` branch is a block or stays on the `if`'s line:
 
 ```sysl
 sign(n: int) -> string
     val word = if n < 0 then
                    "negative"
-                 else "not negative"
+                 elif n == 0 then "zero"
+              else "positive"
 
     word
+
+twice(c: bool) -> int = if c then 2
+    else 1
+
+print(sign(-3), sign(0), sign(5), twice(true), twice(false))
+```
+
+```output
+negative zero positive 2 1
+```
+
+**Where two `if`s are open on that line, the column is what says which one a branch belongs to**, so
+it lines up under that `if`, and a branch under neither is refused with both named:
+
+```sysl
+outer(a: bool, b: bool)
+    if true then if a then if b then print("both")
+                 else print("not a")
+
+inner(a: bool, b: bool)
+    if true then if a then if b then print("both")
+                           else print("a, not b")
+
+outer(true, false)
+outer(false, true)
+inner(true, false)
+inner(false, true)
+```
+
+```output
+not a
+a, not b
+```
+
+```sysl
+pick(a: bool, b: bool) -> int
+    val n = if a then if b then 1
+              else 2
+    n
 ```
 
 ```error
-a line indented 17 columns lines up with no open block: it sits between the block indented 19 and the one indented 4 — indent it to one of the two
+an 'else' indented 14 columns could continue the 'if' at 2:13 or the one at 2:23 — line it up under the one it belongs to
+```
+
+**An `if` that begins its line takes its branches under it.** Anything deeper reads as part of the
+`then` block, so it is refused, in the block style and the one-line style alike:
+
+```sysl
+size(n: int) -> string
+    val s =
+        if n > 1 then "big"
+          else "small"
+    s
+```
+
+```error
+an 'else' indented 10 columns continues an 'if' that begins its line, indented 8 — line it up under that 'if'
+```
+
+A branch no deeper than the line holding its `if` is refused too, as is one less indented than the
+statement — that is a ragged line, as above:
+
+```sysl
+total(c: bool) -> int
+    val n = 1 +
+            2 + if c then 3
+        else 4
+    n
+```
+
+```error
+an 'else' indented 8 columns continues an 'if' on a line indented 12 — indent it deeper than that line, or under its 'if'
 ```
 
 The branch lined up under its `if` may also sit **deeper** than the line it continues, as happens when
@@ -1609,14 +1685,17 @@ print(pick(true), pick(false), word(-1), word(0), word(4))
 1 2 negative zero positive
 ```
 
-A branch opens no block, so an `else` or `elif` deeper than a statement holding an `if`, that lines
-up with neither, is refused, and the diagnostic says where it can go:
+The `if` here is in the middle of its line, so a branch deeper than that line belongs to it at any
+column ([above](#a-dedent-goes-back-to-a-margin-that-is-still-open)). A branch opens no block, so an
+`else` or `elif` deeper than a statement whose every `if` already has its `else`, lined up with none
+of them, is refused, and the diagnostic says where it can go:
 
 ```sysl
 pick(c: bool) -> int
     val n = if c
         then 1
-          else 2
+        else 2
+          else 3
     n
 ```
 

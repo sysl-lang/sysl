@@ -1,0 +1,329 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// An `else` or `elif` beginning a line continues the one `if` open in the middle of the line it
+// continues, at any column deeper than that line (`reference/lexical.md § A dedent goes back to a
+// margin that is still open`). Two `if`s open there leave the column to say which, and an `if` that
+// begins its own line takes its branches under it.
+//
+// The axes: where the `if` stands (after a `=`, a function's `=`, an arm's `->`, a closure's `->`,
+// at the head of its line); how far the branch is from it (one column deeper, many, between two
+// open blocks, on the `then` block's margin, deeper than that block, less indented than the line);
+// which branch (`else`, `elif`, `else if`, a chain with each at its own column); how many `if`s are
+// open (one, two, three, one closed by brackets or by its own `else`); what stands between (blank
+// lines, comment lines); and the indentation character (spaces, tabs). Cells not written: a branch
+// inside brackets, where layout is suspended and no line is measured; and `if const`, whose branches
+// the layout reads as it reads any other `if`'s.
+
+// -- accepted: one 'if' open in the middle of its line ---------------------------------------------
+
+@test("an 'else' one column deeper than the line it continues goes on that line")
+lse_deeper_by_one()
+    assert_eq(all("val x = if c then 1\n else 2\n"), all("val x = if c then 1 else 2\n"))
+
+@test("so does one many columns deeper, past the 'if' itself")
+lse_deeper_by_many()
+    assert_eq(all("val x = if c then 1\n                              else 2\n"), all("val x = if c then 1 else 2\n"))
+
+@test("an 'elif' and an 'else' after it may each sit at a column of their own")
+lse_a_chain_at_three_columns()
+    assert_eq(all("val x = if a then 1\n  elif b then 2\n      elif d then 3\n   else 4\n"),
+              all("val x = if a then 1 elif b then 2 elif d then 3 else 4\n"))
+
+@test("an 'else if' opens an 'if' in the middle of its line, and the 'else' after it continues that one")
+lse_else_if()
+    assert_eq(all("val x = if a then 1\n   else if b then 2\n     else 3\n"),
+              all("val x = if a then 1 else if b then 2 else 3\n"))
+
+@test("a function's body after '=' takes a deeper 'else'")
+lse_a_function_body()
+    assert_eq(all("f(c: bool) -> int = if c then 1\n    else 2\n"), all("f(c: bool) -> int = if c then 1 else 2\n"))
+
+@test("so does a closure's body after its arrow")
+lse_a_closure_body()
+    assert_eq(all("val f = (c: bool) -> if c then 1\n    else 2\n"), all("val f = (c: bool) -> if c then 1 else 2\n"))
+
+@test("so does a statement 'if' after an arm's arrow, the arm's line being the one it continues")
+lse_after_an_arm()
+    assert_eq(all("n match\n    1 -> if c then f()\n           else g()\n    _ -> h()\n"),
+              all("n match\n    1 -> if c then f() else g()\n    _ -> h()\n"))
+
+@test("a blank line and a comment line between change nothing")
+lse_across_trivia()
+    assert_eq(all("val x = if c then 1\n\n    // the other way\n\n      else 2\n"), all("val x = if c then 1 else 2\n"))
+
+@test("a tab counts one column, so a tab-indented 'else' is deeper too")
+lse_tabs()
+    assert_eq(all("val x = if c then 1\n\telse 2\n"), all("val x = if c then 1 else 2\n"))
+    assert_eq(all("f()\n\tval x = if c then 1\n\t\telse 2\n"), all("f()\n\tval x = if c then 1 else 2\n"))
+
+@test("between the 'then' block and the statement's margin it closes the block, as at the margin")
+lse_between_two_blocks()
+    assert_eq(all("val x = if c then\n        1\n   else 2\n"), all("val x = if c then\n        1\nelse 2\n"))
+
+@test("on the 'then' block's own margin, where no statement begins with it, it closes the block")
+lse_on_the_then_blocks_margin()
+    assert_eq(all("val x = if c then\n    f()\n    else 2\n"), all("val x = if c then\n    f()\nelse 2\n"))
+    assert_eq(all("val x = if c then\n    f()\n    elif d then 1\n    else 2\n"),
+              all("val x = if c then\n    f()\nelif d then 1 else 2\n"))
+
+@test("deeper than the 'then' block it closes that block too")
+lse_deeper_than_the_then_block()
+    assert_eq(all("val x = if c then\n    f()\n      else 2\n"), all("val x = if c then\n    f()\nelse 2\n"))
+
+@test("an 'if' in a block the line closes is no longer open, so one 'if' is left")
+lse_a_nested_if_in_a_closed_block()
+    assert_eq(all("val x = if a then\n    if b then 1\n  else 2\n"), all("val x = if a then\n    if b then 1\nelse 2\n"))
+
+@test("an 'if' closed by brackets on the line is not open, so the one outside them is the only one")
+lse_an_if_in_brackets()
+    assert_eq(all("val x = if a then f(if b then 1 else 2)\n    else 3\n"),
+              all("val x = if a then f(if b then 1 else 2) else 3\n"))
+
+@test("an 'if' closed by its own 'else' on the line is not open either")
+lse_an_inner_if_closed_by_its_else()
+    assert_eq(all("val x = if a then if b then 1 else 2\n    else 3\n"),
+              all("val x = if a then if b then 1 else 2 else 3\n"))
+
+@test("an arm's guard is no 'if' a branch continues")
+lse_a_guard()
+    assert_eq(all("o match\n    Some(k) if k > 0 -> if c then f()\n        else g()\n    _ -> h()\n"),
+              all("o match\n    Some(k) if k > 0 -> if c then f() else g()\n    _ -> h()\n"))
+
+// -- two 'if's open: the column says which --------------------------------------------------------
+
+@test("an 'else' under the outer of two open 'if's belongs to the outer one")
+lse_under_the_outer_if()
+    assert_eq(pf("val x = if a then if b then 1\n        else 2\n"), pf("val x = if a then\n    if b then 1\nelse 2\n"))
+
+@test("under the inner one it belongs to the inner one")
+lse_under_the_inner_if()
+    assert_eq(pf("val x = if a then if b then 1\n                  else 2\n"), pf("val x = if a then if b then 1 else 2\n"))
+
+@test("an 'elif' under the outer one continues the outer one's chain")
+lse_an_elif_under_the_outer_if()
+    assert_eq(pf("val x = if a then if b then 1\n        elif c then 2\n        else 3\n"),
+              pf("val x = if a then\n    if b then 1\nelif c then 2\nelse 3\n"))
+
+@test("under neither, the line is refused, naming both 'if's")
+lse_ambiguous()
+    val src = "val x = if a then if b then 1\n          else 2\n"
+
+    assert_eq(bad(src),
+              "an 'else' indented 10 columns could continue the 'if' at 1:9 or the one at 1:19 \u{2014} line it up under the one it belongs to")
+    assert_eq(bad_at(src), 40)
+
+@test("three open 'if's are all named")
+lse_ambiguous_three()
+    assert_eq(bad("f()\n    val x = if a then if b then if c then 1\n      elif d then 2\n"),
+              "an 'elif' indented 6 columns could continue the 'if' at 2:13, the one at 2:23 or the one at 2:33 \u{2014} line it up under the one it belongs to")
+
+@test("after an arm's arrow the two are named the same way")
+lse_ambiguous_after_an_arm()
+    assert_eq(bad("n match\n    1 -> if a then if b then f()\n            else g()\n"),
+              "an 'else' indented 12 columns could continue the 'if' at 2:10 or the one at 2:20 \u{2014} line it up under the one it belongs to")
+
+// -- refused: an 'if' that begins its line --------------------------------------------------------
+
+@test("a deeper 'else' after an 'if' that begins its line is refused, block style")
+lse_block_style_deeper()
+    // On the `then` block's margin, between the `if` and that margin, and deeper than it.
+    assert_eq(bad("val x =\n  if c\n    a\n    else\n    b\n"),
+              "an 'else' indented 4 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+    assert_eq(bad("val x =\n  if c\n    a\n   else\n    b\n"),
+              "an 'else' indented 3 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+    assert_eq(bad("val x =\n  if c\n    a\n      else\n        b\n"),
+              "an 'else' indented 6 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+
+@test("and one-line style")
+lse_one_line_style_deeper()
+    assert_eq(bad("val x =\n  if c then a\n    else b\n"),
+              "an 'else' indented 4 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+
+@test("an 'elif' deeper than such an 'if' is refused, in either style")
+lse_elif_deeper()
+    assert_eq(bad("val x =\n  if c then a\n    elif d then b\n  else e\n"),
+              "an 'elif' indented 4 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+    assert_eq(bad("val x =\n  if c\n    a\n    elif d\n    b\n  else\n    e\n"),
+              "an 'elif' indented 4 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+    // And an `else` deeper than an `elif` lined up under the `if`.
+    assert_eq(bad("val x =\n  if c then a\n  elif d then b\n    else e\n"),
+              "an 'else' indented 4 columns continues an 'if' that begins its line, indented 2 \u{2014} line it up under that 'if'")
+
+@test("a function body's 'if' at the head of its line is refused the same way")
+lse_function_body_deeper()
+    assert_eq(bad("f(c: bool) -> int\n    if c then 1\n      else 2\n"),
+              "an 'else' indented 6 columns continues an 'if' that begins its line, indented 4 \u{2014} line it up under that 'if'")
+    assert_eq(bad("f(c: bool) -> int\n    if c\n        1\n        else\n        2\n"),
+              "an 'else' indented 8 columns continues an 'if' that begins its line, indented 4 \u{2014} line it up under that 'if'")
+
+@test("so is a statement 'if' at the head of its line")
+lse_statement_deeper()
+    assert_eq(bad("if c then f()\n    else g()\n"),
+              "an 'else' indented 4 columns continues an 'if' that begins its line, indented 0 \u{2014} line it up under that 'if'")
+
+@test("the forms lined up under an 'if' that begins its line are what they were")
+lse_aligned_forms()
+    // What they mean is `lse_runs`'s; here, that the layout takes each.
+    assert_eq(pf_err("val x =\n  if c\n    a\n  else\n    b\n"), "")
+    assert_eq(pf_err("val x =\n  if c then a\n  else b\n"), "")
+    assert_eq(pf_err("val x =\n  if c then a\n  elif d then b\n  else e\n"), "")
+    assert_eq(pf_err("val x =\n  if c\n    a\n  elif d\n    b\n  else\n    e\n"), "")
+    assert_eq(pf_err("f(c: bool) -> int\n  if c\n    1\n  else\n    2\n"), "")
+    assert_eq(pf_err("f(c: bool) -> int\n  if c then 1\n  else 2\n"), "")
+
+// -- refused: not deeper than the line ------------------------------------------------------------
+
+@test("a branch no deeper than the line holding its 'if' is refused, naming that line")
+lse_left_of_its_line()
+    assert_eq(bad("val x = 1 +\n        f(0) + if c then 1\n    else 2\n"),
+              "an 'else' indented 4 columns continues an 'if' on a line indented 8 \u{2014} indent it deeper than that line, or under its 'if'")
+
+@test("a branch less indented than the statement holding the 'if' is ragged, as it was")
+lse_less_indented()
+    assert_eq(bad("f()\n    val x = if c then 1\n  else 2\n"),
+              "a line indented 2 columns lines up with no open block: it sits between the block indented 4 and the left margin \u{2014} indent it to one of the two")
+
+@test("a deeper 'else' after a statement whose every 'if' has its 'else' is refused as before")
+lse_no_if_open()
+    assert_eq(bad("val x = if c then 1 else 2\n    else 3\n"),
+              "an 'else' indented 4 columns lines up with no 'if' it could continue \u{2014} put it under its 'if', or under a 'then' that begins a line")
+
+// -- not branches ---------------------------------------------------------------------------------
+
+@test("an 'else' arm of a 'match' opened after an open 'if' is still the arm")
+lse_an_else_arm()
+    assert_eq(all("val y = if a then x match\n    1 -> 2\n    else 3\n"),
+              of([Keyword("val"), Ident("y"), Keyword("="), Keyword("if"), Ident("a"), Keyword("then"), Ident("x"),
+                  Keyword("match"), Newline,
+                  Indent, IntLit("1", 10, ""), Keyword("->"), IntLit("2", 10, ""), Newline,
+                  Keyword("else"), IntLit("3", 10, ""), Newline,
+                  Dedent, Newline]))
+
+// -- what the forms mean --------------------------------------------------------------------------
+
+@test("every loose form runs as it reads, and a column under one of two 'if's picks that one")
+lse_runs()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        mid(c: bool) -> int
+            val x = if c then 1
+                      else 2
+            x
+
+        chain(n: int) -> string
+            val w = if n < 0 then "neg"
+                elif n == 0 then "zero"
+                      else "pos"
+            w
+
+        body(c: bool) -> int = if c then 3
+            else 4
+
+        ragged(c: bool) -> int
+            val x = if c then
+                    val k = 5
+                    k * 2
+                else 7
+            x
+
+        owner(a: bool, b: bool)
+            val n = 0
+            n match
+                _ -> if a then if b then print("ab")
+                     else print("not a")
+
+        inner(a: bool, b: bool)
+            val n = 0
+            n match
+                _ -> if a then if b then print("ab")
+                               else print("a not b")
+
+        arms(a: bool, x: int)
+            if a then x match
+                1 -> print("one")
+                else print("other")
+
+        loops(n: int)
+            for i in 0..<n
+                if i == 9 then print("nine")
+            else print("done")
+
+        val f = (c: bool) -> if c then 10
+            else 20
+
+        form_a(n: int) -> string
+          val a =
+            if n > 1
+              "big"
+            else
+              "small"
+          a
+
+        form_b(n: int) -> string
+          val b =
+            if n > 1 then "big"
+            else "small"
+          b
+
+        form_c(n: int) -> string
+          val c =
+            if n > 2 then "huge"
+            elif n > 1 then "big"
+            else "small"
+          c
+
+        form_d(n: int) -> string
+          val d =
+            if n > 2
+              "huge"
+            elif n > 1
+              "big"
+            else
+              "small"
+          d
+
+        body_a(n: int) -> string
+          if n > 1
+            "big"
+          else
+            "small"
+
+        body_b(n: int) -> string
+          if n > 1 then "big"
+          else "small"
+
+        body_c(n: int) -> string
+          if n > 2 then "huge"
+          elif n > 1 then "big"
+          else "small"
+
+        body_d(n: int) -> string
+          if n > 2
+            "huge"
+          elif n > 1
+            "big"
+          else
+            "small"
+
+        print(form_a(2), form_a(0), form_b(2), form_b(0), form_c(3), form_c(2), form_c(0), form_d(3), form_d(2), form_d(0))
+        print(body_a(2), body_a(0), body_b(2), body_b(0), body_c(3), body_c(2), body_c(0), body_d(3), body_d(2), body_d(0))
+
+        print(mid(true), mid(false), chain(-1), chain(0), chain(1), body(true), body(false), ragged(true), ragged(false), f(true), f(false))
+        owner(true, true)
+        owner(true, false)
+        owner(false, true)
+        inner(true, true)
+        inner(true, false)
+        inner(false, false)
+        arms(true, 1)
+        arms(true, 5)
+        arms(false, 1)
+        loops(2)
+        """), "big small big small huge big small huge big small\n" +
+              "big small big small huge big small huge big small\n" +
+              "1 2 neg zero pos 3 4 10 7 10 20\nab\nnot a\nab\na not b\none\nother\ndone\n")
