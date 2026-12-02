@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.to_string
 
 // A local `var` or `val` whose initial value is a bare literal takes its type from its first use
 // that fixes one (`reference/declarations.md § A literal binding takes its type from its first
@@ -36,7 +37,8 @@ import sysl.buf.{Buf, buf}
 // fixes was when it was bound -- only a fix after that is about this reading of it. `counted` marks
 // the variable of a `for` over a range whose bounds are both bare literals: it is fixed only at an
 // integer type, and the bounds are read at that type, so one that does not fit is told at itself.
-// `fallback` is the type it has where no use fixes one, `int` or `real`.
+// `fallback` is the type it has where no use fixes one, `int` or `real`; `name` is the name as
+// written, which a note about it quotes.
 struct OpenVar
     unique: string
     at: usize
@@ -44,6 +46,7 @@ struct OpenVar
     since: usize
     counted: bool
     fallback: Type
+    name: string
 end OpenVar
 
 // How far a scope's bindings and imports reached when a reading began.
@@ -55,17 +58,26 @@ struct ScopeMark
     levels: usize
 
 // A use that fixed the type of the binding declared at `at`, whose type with no use to fix it is
-// `fallback`.
+// `fallback`. **One that `fits` nothing is a use that would have fixed it but could not hold its
+// value** -- `val x = 300; take(x)` over a `u8` -- and fixes nothing: it is filed only so that the
+// refusal at `use` can say why the binding stayed at its default, in `note`. A fix's `note` is the one
+// a refusal of its value at the fixed type carries.
 struct VarFix
     at: usize
     ty: Type
     fallback: Type
+    use: Span
+    fits: bool
+    note: string
+end VarFix
 
-// A type a block is being read again with, for the binding `name` declared at `at`.
+// A type a block is being read again with, for the binding `name` declared at `at`, and the note a
+// refusal of its value at that type carries: which use gave it the type.
 struct KnownFix
     name: string
     at: usize
     ty: Type
+    note: string
 
 // Reads a run of statements -- a block, a loop's body, an arm's -- once, and again for as long as a
 // reading finds a binding the run declares fixed by a use at something other than its default.
@@ -84,6 +96,7 @@ first_use_read[T](cx: &Analyzer, stmts: Buf[Stmt], read: () -> T) -> T
         cx.cut_open(open_mark)
 
         if found.is_empty()
+            note_unfitting(cx, tried.var_fixes, tried.said)
             keep_trial(cx)
             cx.var_fixes.truncate(known_mark)
 
@@ -178,14 +191,41 @@ private fixes_of(cx: &Analyzer, stmts: Buf[Stmt], from: usize) -> Buf[KnownFix]
     for k in from..<cx.var_fix_log.len()
         val f = cx.var_fix_log[k]
 
-        if type_eq(f.ty, f.fallback) then continue
+        if !f.fits || type_eq(f.ty, f.fallback) then continue
 
         for s in stmts
             val name = declared_at(s, f.at)
 
-            if name.is_some() then out.push(KnownFix(name.unwrap(), f.at, f.ty))
+            if name.is_some() then out.push(KnownFix(name.unwrap(), f.at, f.ty, f.note))
     out
 end fixes_of
+
+// **A refusal at a use that could not hold an open binding's value says why the binding stayed at
+// its default**: every complaint since the `said`th at the start of such a use, filed since the
+// `from`th fix, is given the fix's note -- `'x' stayed int: 300 does not fit byte`.
+private note_unfitting(cx: &Analyzer, from: usize, said: usize)
+    for k in from..<cx.var_fix_log.len()
+        val f = cx.var_fix_log[k]
+
+        if !f.fits then cx.an.note_complaints(said, cx.scope.src.name, s -> s.start == f.use.start, f.note)
+end note_unfitting
+
+// The note a refusal of a binding's value carries where a use fixed its type: which use that was.
+private took_note(cx: &Analyzer, name: string, ty: Type, use: Span) -> string =
+    s"'$name' took its type ${type_show(ty)} from its use at ${placed_at(cx.scope.src, error(use, "")).location()}"
+
+// Reads a binding's value at the type a use fixed, where one did, and gives every refusal of the
+// value there the note naming that use (`took_note`).
+noting_fix(cx: &Analyzer, value: Expr, fixed: Option[Type], note: string) -> TExpr
+    val said = cx.an.complaints()
+    val tv = type_expr(cx, value, fixed)
+
+    if fixed.is_some() && note != "" then
+        cx.an.note_complaints(said, cx.scope.src.name,
+                              s -> s.start >= value.span.start && s.end <= value.span.end, note)
+
+    tv
+end noting_fix
 
 // The name a statement binds that a fix filed under `at` is about: a single binding's, filed under
 // where the statement starts, or one name of several, filed under where its own value starts.
@@ -236,6 +276,15 @@ fixed_at(cx: &Analyzer, at: usize, name: string, init: Expr) -> Option[Type]
     None
 end fixed_at
 
+// The note a refusal of the value of the binding `name` filed under `at` carries, where a use fixed
+// its type: which use that was. Empty where none did.
+fixed_note(cx: &Analyzer, at: usize, name: string) -> string
+    for f in cx.var_fixes
+        if f.at == at && f.name == name then return f.note
+
+    ""
+end fixed_note
+
 private open_shaped(e: Expr) -> bool = *e.kind match
     IntLit(_, _, _) -> true
     FloatLit(_, _) -> true
@@ -247,16 +296,16 @@ private open_shaped(e: Expr) -> bool = *e.kind match
 
 // Records a binding just made as one waiting for its first use, where it is one: its value a bare
 // literal, an untyped constant or arithmetic over nothing else.
-open_binding(cx: &Analyzer, span: Span, typ: Option[TypeRef], init: Expr, unique: string)
-    if typ.is_none() then open_binding_at(cx, span.start, init, unique)
+open_binding(cx: &Analyzer, span: Span, name: string, typ: Option[TypeRef], init: Expr, unique: string)
+    if typ.is_none() then open_binding_at(cx, span.start, name, init, unique)
 
 // The same for a binding filed under `at`, one name of several.
-open_binding_at(cx: &Analyzer, at: usize, init: Expr, unique: string)
+open_binding_at(cx: &Analyzer, at: usize, name: string, init: Expr, unique: string)
     val fallback = const_arith_default(cx, init)
 
     if fallback.is_none() then return
 
-    cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, fallback.unwrap()))
+    cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, fallback.unwrap(), name))
 end open_binding_at
 
 // Whether a range's bounds are both bare integer literals, so the variable of a `for` over it is
@@ -283,7 +332,7 @@ counted_first_use_read[T](cx: &Analyzer, at: usize, read: Option[Type] -> T) -> 
     for k in tried.var_fixes..<cx.var_fix_log.len()
         val f = cx.var_fix_log[k]
 
-        if f.at == at && !type_eq(f.ty, int_type()) then fixed = Some(f.ty)
+        if f.at == at && f.fits && !type_eq(f.ty, int_type()) then fixed = Some(f.ty)
 
     cx.cut_open(open_mark)
 
@@ -300,7 +349,7 @@ end counted_first_use_read
 
 // Records a counted `for`'s variable, just bound at `int`, as one waiting for its first use.
 open_counted(cx: &Analyzer, at: usize, lo: Expr, unique: string) =
-    cx.push_open(OpenVar(unique, at, lo, cx.var_fix_log.len(), true, int_type()))
+    cx.push_open(OpenVar(unique, at, lo, cx.var_fix_log.len(), true, int_type(), ""))
 
 // A name read where a type is expected of it: the use that fixes an open binding's type, unless the
 // name is an operand.
@@ -308,7 +357,7 @@ fixed_by_position(cx: &Analyzer, span: Span, unique: string, ty: Type)
     for at in cx.not_fixing
         if at == span.start then return
 
-    note_var_fix(cx, unique, ty)
+    note_var_fix(cx, unique, ty, span)
 end fixed_by_position
 
 // Files a use as fixing a binding's type, where the binding is open, no use has fixed it yet, and
@@ -321,7 +370,10 @@ end fixed_by_position
 // **Arithmetic fixes the binding at the type it computes in**, which for a transparent subtype with
 // a range or predicate is its base (`reference/errors.md`): `var sum = 0; sum + i` with `i` a
 // `Prob` (`int within 0..<10`) makes `sum` an `int`, not a `Prob` that traps when the total passes 9.
-note_var_fix(cx: &Analyzer, unique: string, fixing: Type, beside: bool = false)
+//
+// `use` is where the use is: a refusal of the value at the type it fixed names it, and a refusal at a
+// use that could not hold the value says there why the binding stayed at its default.
+note_var_fix(cx: &Analyzer, unique: string, fixing: Type, use: Span, beside: bool = false)
     val ty = if beside then computed_in(fixing) else fixing
     val open = cx.open_named(unique)
 
@@ -334,14 +386,36 @@ note_var_fix(cx: &Analyzer, unique: string, fixing: Type, beside: bool = false)
     if o.counted && !integer_scalar(ty) then return
 
     for k in o.since..<cx.var_fix_log.len()
-        if cx.var_fix_log[k].at == o.at then return
+        val f = cx.var_fix_log[k]
+
+        if f.at == o.at && (f.fits || f.use.start == use.start) then return
 
     val unfitting_told = beside && type_eq(o.fallback, int_type()) && integer_scalar(ty)
 
-    if !o.counted && !literal_fits(cx, o.init, ty) && !unfitting_told then return
+    if !o.counted && !literal_fits(cx, o.init, ty) && !unfitting_told
+        val note = s"'${o.name}' stayed ${type_show(o.fallback)}: ${value_shown(cx, o)} does not fit ${type_show(ty)}"
 
-    cx.var_fix_log.push(VarFix(o.at, ty, o.fallback))
+        cx.var_fix_log.push(VarFix(o.at, ty, o.fallback, use, false, note))
+        return
+    end if
+
+    cx.var_fix_log.push(VarFix(o.at, ty, o.fallback, use, true, took_note(cx, o.name, ty, use)))
 end note_var_fix
+
+// An open binding's value as a note quotes it: the number arithmetic over literals folds to, read at
+// the binding's default, and the value as written otherwise.
+private value_shown(cx: &Analyzer, o: OpenVar) -> string
+    if literal_default(o.init).is_some() then return show_expr(o.init)
+
+    val tried = begin_trial(cx)
+    val t = type_expr(cx, o.init, Some(o.fallback))
+
+    discard_trial(cx, tried)
+
+    *t.kind match
+        TIntLit(v, _) -> to_string(v)
+        _ -> show_expr(o.init)
+end value_shown
 
 // The type arithmetic or a comparison on a `t` computes in: a transparent subtype that checks something is read at
 // its base, while a derived one, and one that is only a name, stays itself.
@@ -380,7 +454,7 @@ arith_fixed_by_position(cx: &Analyzer, e: Expr, expected: Option[Type])
         if s.start == e.span.start && s.end == e.span.end then return
 
     for unique in opens_of(cx, e)
-        note_var_fix(cx, unique, expected.unwrap())
+        note_var_fix(cx, unique, expected.unwrap(), e.span)
 end arith_fixed_by_position
 
 // The open bindings an expression's type waits on, where it is **undecided**: a literal, an open
@@ -458,7 +532,7 @@ private waiting_open(cx: &Analyzer, e: Expr) -> Option[OpenVar]
     val o = open.unwrap()
 
     for k in o.since..<cx.var_fix_log.len()
-        if cx.var_fix_log[k].at == o.at then return None
+        if cx.var_fix_log[k].at == o.at && cx.var_fix_log[k].fits then return None
 
     open
 end waiting_open
@@ -469,7 +543,7 @@ end waiting_open
 fix_open_argument(cx: &Analyzer, e: Expr, want: Type)
     val unique = open_name(cx, e)
 
-    if unique.is_some() then note_var_fix(cx, unique.unwrap(), want, true)
+    if unique.is_some() then note_var_fix(cx, unique.unwrap(), want, e.span, true)
 end fix_open_argument
 
 // **The literal an open binding stands for, where a call asks whether it can be read at a type**: a
@@ -535,7 +609,7 @@ compare_fixes(cx: &Analyzer, operands: Buf[Expr], own: Buf[Option[TExpr]], arith
                 Some(t) ->
                     if fixes_a_neighbour(cx, operands[j], t)
                         for unique in opens
-                            note_var_fix(cx, unique, computed_in(texpr_type(t)), arithmetic)
+                            note_var_fix(cx, unique, computed_in(texpr_type(t)), operands[i].span, arithmetic)
 
                         break
                     end if
@@ -553,7 +627,7 @@ compound_fixes(cx: &Analyzer, bin: string, target: Expr, place: TExpr, value: Ex
 
     if open_place.is_none()
         for unique in opens_of(cx, value)
-            note_var_fix(cx, unique, texpr_type(place), true)
+            note_var_fix(cx, unique, texpr_type(place), value.span, true)
 
         return
     end if
@@ -566,7 +640,7 @@ compound_fixes(cx: &Analyzer, bin: string, target: Expr, place: TExpr, value: Ex
 
     discard_trial(cx, tried)
 
-    if !refused && fixes_a_neighbour(cx, value, tv) then note_var_fix(cx, open_place.unwrap(), texpr_type(tv), true)
+    if !refused && fixes_a_neighbour(cx, value, tv) then note_var_fix(cx, open_place.unwrap(), texpr_type(tv), target.span, true)
 end compound_fixes
 
 // `n = v`: an open binding assigned a value of a type of its own is fixed at that type. The value is
@@ -584,7 +658,7 @@ assigned_fix(cx: &Analyzer, target: Expr, value: Expr)
 
     discard_trial(cx, tried)
 
-    if !refused && fixes_a_neighbour(cx, value, tv) then note_var_fix(cx, unique.unwrap(), texpr_type(tv))
+    if !refused && fixes_a_neighbour(cx, value, tv) then note_var_fix(cx, unique.unwrap(), texpr_type(tv), target.span)
 end assigned_fix
 
 // A closure's or a nested function's body reading a binding of the body around it that is still
@@ -592,4 +666,4 @@ end assigned_fix
 // The inner analyzer files its fixes in the outer's log.
 carry_open(outer: &Analyzer, inner: &Analyzer, outer_unique: string, inner_unique: string)
     for o in outer.open_vars
-        if o.unique == outer_unique then inner.push_open(OpenVar(inner_unique, o.at, o.init, o.since, o.counted, o.fallback))
+        if o.unique == outer_unique then inner.push_open(OpenVar(inner_unique, o.at, o.init, o.since, o.counted, o.fallback, o.name))

@@ -404,6 +404,11 @@ print(s + b)
 the value 300 does not fit byte
 ```
 
+The refusal carries a note naming the use that gave the binding its type — `'s' took its type byte
+from its use at main.sysl:4:7`. A use that cannot hold the value fixes nothing, and its refusal
+says why the binding kept its default: `val x = 300` handed to a `u8` is told `'b' of 'take' is u8,
+but int was given`, with the note `'x' stayed int: 300 does not fit byte`.
+
 **A `for` over a range whose bounds are both bare literals follows the same rule.** In `for s in
 1..3` the variable takes its type from its first use that fixes one, and the bounds are read at that
 type. Only an integer type fixes it. A loop with no such use, or with only an index or a float
