@@ -1125,12 +1125,15 @@ struct Untouched
     // through one can run, and what an object behind one can hold -- and each type's answer to `drops`.
     edge_tables: Option[TraitTables]
     drop_answers: Map[string, bool]
+
+    // What every question reads, by number (`plan_of`).
+    plan: Option[UntouchedPlan]
 end Untouched
 
 // An empty summary, for an emitter that has not read a program yet.
 untouched_none() -> Untouched =
     Untouched(buf(), buf(), buf(), buf(), buf(), no_casts(), buf(), map(), buf(), buf(), buf(), buf(), buf(), buf(),
-              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map())
+              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map(), None)
 
 // The functions one question to `untouched_by` cleared, as one bit a name over the summary's numbering.
 //
@@ -1180,6 +1183,7 @@ private struct ReachSink
     releases: Buf[Type]
     writes: &EdgeSink
     wcasts: &CastSink
+    memo: &DropMemo
 
     read(*self, symbol: string)
         self.reads.add(symbol)
@@ -1189,11 +1193,55 @@ private struct ReachSink
         self.opaque = true
         self.writes.hide(why)
 
-    release(*self, t: Type, dropping: Buf[Type])
-        if !has_type(self.releases, t) && may_run_drop(t, dropping) then self.releases.push(t)
+    release(*self, t: Type)
+        if !has_type(self.releases, t) && self.memo.runs_drop(t) then self.releases.push(t)
 end ReachSink
 
-private reach_sink() -> &ReachSink = ReachSink(set(), false, buf(), edge_sink(), cast_sink())
+private reach_sink(memo: &DropMemo) -> &ReachSink = ReachSink(set(), false, buf(), edge_sink(), cast_sink(), memo)
+
+// **What `holds_dropping` and `may_run_drop` answered of each type, over one list of dropping types.**
+// `untouched_summary` asks both of the type of every node of every body, and the same few hundred types
+// recur across tens of thousands of nodes; each answer walks the type's fields all the way down,
+// comparing every part against every dropping type. A type is filed under its mangled name, the name
+// `holds_dropping` already tells one type from another by; the list of dropping types is fixed for the
+// memo's life, so an answer never goes stale.
+private struct DropMemo
+    dropping: Buf[Type]
+    held: Map[string, bool]
+    runs: Map[string, bool]
+
+    // `holds_dropping` of `t`, from a fresh walk.
+    holds(*self, t: Type) -> bool = self.held_as(t, mangle(t))
+
+    // `may_run_drop` of `t`.
+    runs_drop(*self, t: Type) -> bool
+        val k = mangle(t)
+
+        self.runs.get(k) match
+            Some(known) -> return known
+            None -> ()
+
+        var opened: Set[string] = set()
+        val out = self.held_as(t, k) || holds_erased(t, &opened)
+
+        self.runs.put(k, out)
+        out
+    end runs_drop
+
+    private held_as(*self, t: Type, k: string) -> bool
+        self.held.get(k) match
+            Some(known) -> return known
+            None -> ()
+
+        var seen: Set[string] = set()
+        val out = holds_dropping(t, self.dropping, &seen)
+
+        self.held.put(k, out)
+        out
+    end held_as
+end DropMemo
+
+private drop_memo(dropping: Buf[Type]) -> &DropMemo = DropMemo(dropping, map(), map())
 
 // Whether a body that gives back the count of a value of type `given` -- the old value of a place it
 // overwrites -- leaves every value of type `t` it does not write where it was: nothing it lets go of
@@ -1208,12 +1256,105 @@ private reach_sink() -> &ReachSink = ReachSink(set(), false, buf(), edge_sink(),
 // `Node`s are held by `n.kids`, and a callee overwriting `n.kids` frees them under it while writing
 // nothing a tuple is part of. What a `t`'s referents themselves hold is reached through them at its
 // current value, so only the objects a `t` points at directly are asked about.
-private gives_back_clear(given: Type, t: Type, dropping: Buf[Type], laundered: Casts) -> bool
-    var seen: Buf[Type] = buf()
+//
+// **Everything but the last checks is the same whatever `t` is**, so what `given` may free is read
+// once for each given type (`given_frees`), and each question asks only those checks of what was
+// read. Walking every given type's referents again for every question was a third of the lowering of
+// a large program.
+private gives_back_clear(g: GivenFrees, q: Freed) -> bool
+    if g.fails then return false
+    if g.bytes && has_type(q.direct, byte_type()) then return false
+
+    for w in g.weak_allocs
+        if has_type(q.direct, w) then return false
+
+    for k in 0..<g.objects.len()
+        val u = g.objects[k]
+
+        if has_type(q.direct, u) || cast_reaches(q.laundered, u, q.t, q.parts) || has_type(g.insides[k], q.t) then
+            return false
+
+    true
+end gives_back_clear
+
+// What a value of a given type may free -- the counts it holds by value, each followed to the object
+// it could free, and on through what those hold -- with what depends on the question left out:
+// whether the walk fails whatever is asked (`fails`: a part with a destructor, a task, a part
+// or a referent whose type does not say what it holds), whether a string's bytes may be freed
+// (`bytes`), what each weak reference's allocation is (`weak_allocs`), and every object it may free
+// (`objects`) with that object's by-value parts (`insides`).
+struct GivenFrees
+    fails: bool
+    bytes: bool
+    weak_allocs: Buf[Type]
+    objects: Buf[Type]
+    insides: Buf[Buf[Type]]
+
+    // The counts held in `parts`, each followed to what it could free.
+    take(*self, parts: Buf[Type], dropping: Buf[Type])
+        for item in parts
+            if self.fails then return
+
+            if has_type(dropping, item)
+                self.fails = true
+                return
+            end if
+
+            item match
+                Ref(inner, _, _) -> self.object(*inner, dropping)
+                Slice(elem, _) -> self.object(*elem, dropping)
+                // A string's bytes, and a weak reference's allocation once the object is gone, are
+                // freed with nothing in them to follow.
+                Str -> self.bytes = true
+                Weak(inner) ->
+                    val alloc = underlying(*inner)
+
+                    if !has_type(self.weak_allocs, alloc) then self.weak_allocs.push(alloc)
+                Struct(d) -> if d.base == TaskBase then self.fails = true
+                Trait(_, _, _) -> self.fails = true
+                Abstract(_, _) -> self.fails = true
+                Unknown -> self.fails = true
+                _ -> ()
+    end take
+
+    // An object of type `x` that may be freed, read once however often it is reached.
+    object(*self, x: Type, dropping: Buf[Type])
+        val u = underlying(x)
+
+        if has_type(self.objects, u) then return
+
+        val known = u match
+            Trait(_, _, _) -> false
+            Abstract(_, _) -> false
+            Unknown -> false
+            _ -> true
+
+        if !known
+            self.fails = true
+            return
+        end if
+
+        var inside: Buf[Type] = buf()
+
+        by_value_parts(u, &inside)
+        self.objects.push(u)
+        self.insides.push(inside)
+        self.take(inside, dropping)
+    end object
+end GivenFrees
+
+private given_frees(given: Type, dropping: Buf[Type]) -> GivenFrees
+    var g = GivenFrees(false, false, buf(), buf(), buf())
     var parts: Buf[Type] = buf()
 
-    by_value_parts(t, &parts)
+    by_value_parts(given, &parts)
+    g.take(parts, dropping)
+    g
+end given_frees
 
+// What `gives_back_clear` asks of every given type about a `t` whose by-value parts are `parts`: the
+// same for every one, so a question makes it once.
+private freed_of(t: Type, parts: Buf[Type], laundered: Casts) -> Freed
     var direct: Buf[Type] = buf()
 
     for item in parts
@@ -1224,70 +1365,16 @@ private gives_back_clear(given: Type, t: Type, dropping: Buf[Type], laundered: C
             Str -> direct.push(byte_type())
             _ -> ()
 
-    frees_clear(given, Freed(underlying(t), parts, direct, dropping, laundered), &seen)
-end gives_back_clear
+    Freed(underlying(t), parts, direct, laundered)
+end freed_of
 
-// What `frees_clear` asks of every object it may free: whether it holds a `t` by value, is of a type a
-// `t` points at (`direct`), or could be storage a cast pointer reaches one through, and which types
-// have a destructor.
+// What `gives_back_clear` asks of every object it may free: whether it holds a `t` by value, is of a
+// type a `t` points at (`direct`), or could be storage a cast pointer reaches one through.
 private struct Freed
     t: Type
     parts: Buf[Type]
     direct: Buf[Type]
-    dropping: Buf[Type]
     laundered: Casts
-
-// The counts a value of type `w` holds, each followed to what it could free.
-private frees_clear(w: Type, q: Freed, seen: *Buf[Type]) -> bool
-    var parts: Buf[Type] = buf()
-
-    by_value_parts(w, &parts)
-
-    for item in parts
-        if has_type(q.dropping, item) then return false
-
-        val clear = item match
-            Ref(inner, _, _) -> freed_clear(*inner, q, seen)
-            Slice(elem, _) -> freed_clear(*elem, q, seen)
-            // A string's bytes, and a weak reference's allocation once the object is gone, are
-            // freed with nothing in them to follow.
-            Str -> !has_type(q.direct, byte_type())
-            Weak(inner) -> !has_type(q.direct, underlying(*inner))
-            Struct(d) -> d.base != TaskBase
-            Trait(_, _, _) -> false
-            Abstract(_, _) -> false
-            Unknown -> false
-            _ -> true
-
-        if !clear then return false
-
-    true
-end frees_clear
-
-// An object of type `x` that may be freed -- a referent, or the elements of a view's storage.
-private freed_clear(x: Type, q: Freed, seen: *Buf[Type]) -> bool
-    val u = underlying(x)
-
-    if has_type(*seen, u) then return true
-
-    seen.push(u)
-
-    val known = u match
-        Trait(_, _, _) -> false
-        Abstract(_, _) -> false
-        Unknown -> false
-        _ -> true
-
-    if !known || has_type(q.direct, u) || cast_reaches(q.laundered, u, q.t, q.parts) then return false
-
-    var inside: Buf[Type] = buf()
-
-    by_value_parts(u, &inside)
-
-    if has_type(inside, q.t) then return false
-
-    frees_clear(u, q, seen)
-end freed_clear
 
 // Every body of `p` summarised for `untouched_by`. `dropping` is the program's types with a destructor,
 // and `owning` the functions that give back a count they were handed (`inert_callees`).
@@ -1308,6 +1395,8 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
     u.dropping = dropping
     u.edge_tables = tables
 
+    val memo = drop_memo(dropping)
+
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
         val calls: &CallSink = CallSink(buf())
@@ -1318,13 +1407,13 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
         val ending = exit_kinds(f.body)
         val gives = type_sink()
         val own = cast_sink()
-        val reach = reach_sink()
+        val reach = reach_sink(memo)
         val aliases = ref_names(f)
         val fills = fills_of(f)
 
         // A parameter is let go of at the return, or handed on, whether or not the body names it.
         for item in f.params
-            reach.release(item.1, dropping)
+            reach.release(item.1)
 
         val dead = dead_kinds(f.body)
 
@@ -1436,6 +1525,8 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
 
     number_names(u)
 
+    val plan = plan_of(u)
+
     var parts: Buf[Type] = buf()
     by_value_parts(t, &parts)
 
@@ -1445,11 +1536,19 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
     for k in 0..<(u.id_count + 63) / 64
         bits.push(0)
 
-    // The same few root and given types recur across thousands of bodies, so each is judged once.
-    var root_hits: Map[string, bool] = map()
-    var given_clear: Map[string, bool] = map()
+    // The same few root and given types recur across thousands of bodies, so each is judged once: 0 is
+    // not judged yet, 1 is that it stops the body being cleared, 2 that it does not.
+    var root_hits: Buf[u8] = buf()
+    var given_clear: Buf[u8] = buf()
+
+    for k in 0..<plan.root_count
+        root_hits.push(0)
+
+    for k in 0..<plan.frees.len()
+        given_clear.push(0)
 
     val want = underlying(t)
+    val freed = freed_of(t, parts, u.laundered)
 
     for i in 0..<u.names.len()
         var ok = if answering then !u.open_answering[i] else !u.open[i]
@@ -1459,47 +1558,164 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
                 Some(m) -> if m == want then ok = false
                 None -> ()
 
-        for root in u.roots[i]
-            if ok
-                val k = mangle(root)
+        val roots = u.roots[i]
 
-                if !root_hits.has(k)
-                    if lent != Unknown && underlying(root) == lent
-                        root_hits.put(k, held_with(underlying(root), t, parts))
-                    else
-                        root_hits.put(k, overlaps(root, t, parts, u.laundered))
-                end if
+        for j in 0..<roots.len()
+            if !ok then break
 
-                if root_hits.get(k).unwrap() then ok = false
+            val k = plan.roots[i][j]
 
-        for given in u.gives[i]
-            if ok
-                val k = mangle(given)
+            if root_hits[k] == 0
+                val root = roots[j]
+                val lent_root = lent != Unknown && underlying(root) == lent
+                val hit = if lent_root then held_with(underlying(root), t, parts)
+                          else overlaps(root, t, parts, u.laundered)
 
-                if !given_clear.has(k) then given_clear.put(k, gives_back_clear(given, t, u.dropping, u.laundered))
-                if !given_clear.get(k).unwrap() then ok = false
+                root_hits[k] = if hit then 1 else 2
+            end if
+
+            if root_hits[k] == 1 then ok = false
+
+        val gives = u.gives[i]
+
+        for j in 0..<gives.len()
+            if !ok then break
+
+            val k = plan.gives[i][j]
+
+            if given_clear[k] == 0 then given_clear[k] = if gives_back_clear(plan.frees[k], freed) then 2 else 1
+            if given_clear[k] == 1 then ok = false
 
         alive.push(ok)
 
-        if ok then set_bit(bits, u.ids.get(u.names[i]).unwrap())
+        if ok then set_bit(bits, plan.ids[i])
 
-    var moved = true
+    // **The greatest set closed under the rule, from a worklist**: a body is not cleared once one of
+    // its callees is not, and a body that loses its bit is passed on to its own callers only then.
+    // Sweeping every body until nothing moved took a sweep per link of the longest chain of calls.
+    var lost: Buf[usize] = buf()
 
-    while moved
-        moved = false
+    for i in 0..<u.names.len()
+        if alive[i] && (plan.blind[i] || !callees_cleared(plan.calls[i], bits)) then lose(i, plan, alive, bits, &lost)
 
-        for i in 0..<u.names.len()
-            for item in u.calls[i]
-                if alive[i] && !holds_bit(u.ids, bits, item)
-                    alive[i] = false
-                    clear_bit(bits, u.ids.get(u.names[i]).unwrap())
-                    moved = true
+    while lost.len() > 0
+        val d = lost.pop().unwrap()
+
+        for c in plan.callers[d]
+            if alive[c] then lose(c, plan, alive, bits, &lost)
 
     val out = Cleared(u.ids, bits)
 
     u.answers.put(key, out)
     out
 end untouched_by
+
+// Whether every callee of a body still has its bit.
+private callees_cleared(calls: Buf[usize], bits: Buf[u64]) -> bool
+    for d in calls
+        if ((bits[d / 64] >> u64(d % 64)) & 1) == 0 then return false
+
+    true
+end callees_cleared
+
+// The body `i` is not cleared; where that takes its number's bit away, the number is passed on.
+private lose(i: usize, plan: UntouchedPlan, alive: Buf[bool], bits: Buf[u64], lost: *Buf[usize])
+    alive[i] = false
+
+    val d = plan.ids[i]
+
+    if ((bits[d / 64] >> u64(d % 64)) & 1) == 0 then return
+
+    clear_bit(bits, d)
+    lost.push(d)
+end lose
+
+// **What `untouched_by` reads of the summary on every question, laid out once by number**: each
+// body's own number, its callees' numbers, whether it calls a name the summary does not hold (`blind`:
+// such a callee is never cleared), the bodies calling each number, and each root and given type as an
+// index into the list of their mangled names, which is how a question judges each of them once, and
+// what each given type may free (`given_frees`), read once for every question. Every
+// question walks every body, so reading names and mangling types there was most of what the lowering
+// of a large program spent.
+struct UntouchedPlan
+    ids: Buf[usize]
+    calls: Buf[Buf[usize]]
+    blind: Buf[bool]
+    callers: Buf[Buf[usize]]
+    roots: Buf[Buf[usize]]
+    root_count: usize
+    gives: Buf[Buf[usize]]
+    frees: Buf[GivenFrees]
+end UntouchedPlan
+
+// The summary's plan, laid out on the first question and again only where a body was added since.
+private plan_of(u: *Untouched) -> UntouchedPlan
+    u.plan match
+        Some(made) -> if made.ids.len() == u.names.len() then return made
+        None -> ()
+
+    var ids: Buf[usize] = buf()
+    var calls: Buf[Buf[usize]] = buf()
+    var blind: Buf[bool] = buf()
+    var callers: Buf[Buf[usize]] = buf()
+
+    for k in 0..<u.id_count
+        callers.push(buf())
+
+    for i in 0..<u.names.len()
+        ids.push(u.ids.get(u.names[i]).unwrap())
+
+        var mine: Buf[usize] = buf()
+        var unheld = false
+
+        for item in u.calls[i]
+            u.ids.get(item) match
+                Some(d) ->
+                    mine.push(d)
+                    callers[d].push(i)
+                None -> unheld = true
+
+        calls.push(mine)
+        blind.push(unheld)
+
+    var root_types: Buf[Type] = buf()
+    var given_types: Buf[Type] = buf()
+    val roots = type_numbers(u.roots, &root_types)
+    val gives = type_numbers(u.gives, &given_types)
+    var frees: Buf[GivenFrees] = buf()
+
+    for item in given_types
+        frees.push(given_frees(item, u.dropping))
+
+    val made = UntouchedPlan(ids, calls, blind, callers, roots, root_types.len(), gives, frees)
+
+    u.plan = Some(made)
+    made
+end plan_of
+
+// Each type of each list as its number among the distinct mangled names, numbered as first met, and
+// the type each number was first met as (`firsts`).
+private type_numbers(lists: Buf[Buf[Type]], firsts: *Buf[Type]) -> Buf[Buf[usize]]
+    var names: Map[string, usize] = map()
+    var out: Buf[Buf[usize]] = buf()
+
+    for list in lists
+        var mine: Buf[usize] = buf()
+
+        for item in list
+            val k = mangle(item)
+
+            names.get(k) match
+                Some(n) -> mine.push(n)
+                None ->
+                    mine.push(firsts.len())
+                    names.put(k, firsts.len())
+                    firsts.push(item)
+
+        out.push(mine)
+
+    out
+end type_numbers
 
 // Whether a `@relocates` member of the program moves the storage behind a value of type `t`.
 relocated(u: *Untouched, t: Type) -> bool
@@ -1607,8 +1823,8 @@ private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &Kin
     note_laundered(laundered, x)
     edge_node(reach, aliases, fills, tables.is_some(), x)
 
-    if makes_dropping(x, dropping) then v.refuse()
-    reach.release(texpr_type(x), dropping)
+    if makes_dropping(x, dropping, reach.memo) then v.refuse()
+    reach.release(texpr_type(x))
 
     *x.kind match
         TGlobal(symbol, _, _) -> reach.read(symbol)
@@ -1850,7 +2066,7 @@ private cast_sink() -> &CastSink = CastSink(no_casts())
 // Whether this node makes a value that holds a type with a destructor -- one the body will let go,
 // so the destructor may run before it returns. Reading a value that is already somewhere makes
 // nothing.
-private makes_dropping(x: TExpr, dropping: Buf[Type]) -> bool
+private makes_dropping(x: TExpr, dropping: Buf[Type], memo: &DropMemo) -> bool
     if dropping.is_empty() then return false
 
     val reads = *x.kind match
@@ -1863,9 +2079,7 @@ private makes_dropping(x: TExpr, dropping: Buf[Type]) -> bool
 
     if reads then return false
 
-    var seen: Set[string] = set()
-
-    holds_dropping(texpr_type(x), dropping, &seen)
+    memo.holds(texpr_type(x))
 end makes_dropping
 
 // Whether a value of `t` holds, by value or through anything that keeps its object alive, a type
@@ -2585,8 +2799,12 @@ held_unless(e: *Emit, a: TExpr, written: Set[string]) -> bool = *a.kind match
     TMatch(_, _, _) -> true
     TBlockExpr(_) -> true
 
-    // A string `+` and a formatted hole each make a new string, registered the same way.
-    TBinary(_, _, _, ty) -> underlying(ty) == Str
+    // A string `+` and a formatted hole each make a new string, registered the same way, and a `+`
+    // of two views a new buffer.
+    TBinary(_, _, _, ty) -> underlying(ty) match
+        Str -> true
+        Slice(_, _) -> true
+        _ -> false
     TFormat(_, _, _) -> true
 
     // Building a value takes no count of its own, so what it stands on is what has to be held.

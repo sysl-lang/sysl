@@ -1214,6 +1214,19 @@ raw[0] = 1
 this element belongs to a '[]const byte', which views elements it may not write
 ```
 
+Byte strings [join with `+`](/reference/arrays/#joining-two-views) as any two views of bytes do, and
+two of them joined are constant data still, so a long constant may be written in pieces:
+
+```sysl
+val magic = b"\x7fELF" + b"\x02\x01"
+
+print(magic.len, magic[4])
+```
+
+```output
+6 2
+```
+
 The prefix is the whole word, against the quote: `b` is an ordinary name otherwise, and `b "x"` is
 the name `b` followed by a string. A byte string may be tripled into a text block, `b"""…"""`, with a
 text block's rules. There is no raw or interpolated byte string: `raw"…"` already holds whatever a

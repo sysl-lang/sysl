@@ -3031,6 +3031,105 @@ print(Count(1).same(Word("a")))
 'Count.same' requires its type parameter 'J' to implement 'Source[Item = int]', which says 'Item' is int, and Word supplies string for it
 ```
 
+Called through a bound, the member's `Self` is the bounded parameter, and `S::Item` is a type of its
+own that only `S`'s bounds can say more about. So the call is held where it is written, whether or not
+anything instantiates the generic and whatever type would:
+
+```sysl
+trait Source
+    type Item
+    next(self) -> Self::Item
+
+    apply[U, F: Fn1[Self::Item, U]](self, f: F) -> U = f(self.next())
+
+struct Word
+    w: string
+
+impl Source for Word
+    type Item = string
+    next(self) -> string = self.w
+
+size[S: Source](s: S) -> usize = s.apply((w: string) -> w.len)
+
+print(Word("ab").apply((w: string) -> w.len))
+```
+
+```error
+'Source.apply' requires its type parameter 'F' to implement 'Fn1[S::Item, usize]', but a closure does not — it implements 'Fn1[string, usize]'
+```
+
+`[S: Source[Item = string]]` is the bound that makes `size` right.
+
+**Where no member encloses the bound, a written `Self` names nothing and is refused.** A free
+function belongs to no type, and the header of a struct, an enum, a trait or an `impl` block stands
+outside the body it opens, so a bound there has no `Self` to name. The parameter the bound is
+written on is spelled by its own name:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+impl Conv[int] for int
+    conv(self) -> int = self + 1
+
+twice[T: Conv[Self]](x: T) -> T = x.conv().conv()
+
+print(twice(1))
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
+The same holds in a `where` clause and in a header, where the members under it still have their
+`Self`:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+struct Box[T]
+    v: T
+
+impl[T] Box[T] where T: Conv[Self]
+    get(self) -> T = self.v.conv()
+
+print(Box(1).get())
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
+Written with the parameter's name, both are accepted, and a member's own bound goes on reading
+`Self` as its type:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+impl Conv[int] for int
+    conv(self) -> int = self + 1
+
+struct Box[T]
+    v: T
+
+impl Conv[Box[int]] for string
+    conv(self) -> Box[int] = Box(int(self.len))
+
+twice[T: Conv[T]](x: T) -> T = x.conv().conv()
+
+impl[T] Box[T] where T: Conv[T]
+    get(self) -> T = self.v.conv()
+    take[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
+
+print(twice(1), Box(1).get(), Box(1).take("abc").v)
+```
+
+```output
+3 2 3
+```
+
 **The bound is checked once every `impl` in the program is registered**, so the block that makes the
 supplied type implement the bound may be written below the block that chose it. A
 [required trait](#a-trait-may-require-another-trait) follows the same rule, for the same reason.
@@ -3899,6 +3998,12 @@ is not in, so such a member is called on the value before it is erased.
 wherever the concrete type is known, and an object has forgotten which type that is, so a call
 through one runs the default — an override may be faster than the default, and must not mean
 something else.
+
+**A reference is not an object, and such a member still keeps one out of a bound.** An object is the
+very value the default runs on; a `&T` or a `*T` only points at its referent, and a member call on it
+sees through to the referent, the default included, so `Self` would be the reference in the body and
+the referent in the default. The trait that forms an object is refused at a bound instantiated at a
+reference ([generics]({{< ref "generics" >}}), § A reference meets its referent's bounds).
 
 **This is what lets a trait carry a `map`.** A member choosing its own result type is what makes
 [`sysl.seq`](/library/seq/) possible (`map[U]` names `U` at the call and nowhere else), and it costs

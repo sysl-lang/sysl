@@ -39,6 +39,7 @@ parse_struct_decl(p: *Parser, start: Span, vis: Visibility, opaque: bool,
     val name = parse_bound_name(p)
     val word = if union_layout then "union" else "struct"
     var tp = no_type_params()
+    val around = header_opens(p)
 
     if p.at_kw("[") then tp = parse_type_params(p)
 
@@ -47,6 +48,7 @@ parse_struct_decl(p: *Parser, start: Span, vis: Visibility, opaque: bool,
     refuse_packs(p, tp, s"a $word")
 
     tp = parse_where_on(p, tp)
+    p.self_named = around
 
     var decl = blank_struct(name)
 
@@ -383,6 +385,7 @@ parse_enum_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
 
     val name = parse_bound_name(p)
     var tp = no_type_params()
+    val around = header_opens(p)
 
     if p.at_kw("[") then tp = parse_type_params(p)
 
@@ -395,6 +398,7 @@ parse_enum_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
     refuse_packs(p, tp, "an enum")
 
     tp = parse_where_on(p, tp)
+    p.self_named = around
 
     var decl = blank_enum(name)
 
@@ -776,6 +780,7 @@ parse_trait_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
 
     val name = parse_bound_name(p)
     var tp = no_type_params()
+    val around = header_opens(p)
 
     if p.at_kw("[") then tp = parse_type_params(p)
 
@@ -787,6 +792,7 @@ parse_trait_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
     refuse_counts(p, start, tp)
 
     tp = parse_where_on(p, tp)
+    p.self_named = around
 
     var decl = blank_trait(name)
 
@@ -822,7 +828,13 @@ parse_trait_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
         if refuse_stray_member(p, first, InTrait) then ()
         elif at_assoc(p) then decl.assocs.push(parse_assoc_decl(p))
         elif at_derive_member(p)
-            parse_derive_member(p) match
+            p.self_named = true
+
+            val derived = parse_derive_member(p)
+
+            p.self_named = around
+
+            derived match
                 Some(d) -> decl.derives.push(d)
                 None -> ()
         else parse_member_line(p, &decl.methods, InTrait)
@@ -1147,6 +1159,7 @@ parse_impl_decl(p: *Parser, start: Span, overrides: bool) -> Stmt
     p.bump()
 
     var tp = no_type_params()
+    val around = header_opens(p)
 
     if p.at_kw("[") then tp = parse_type_params(p)
 
@@ -1187,6 +1200,7 @@ parse_impl_decl(p: *Parser, start: Span, overrides: bool) -> Stmt
     end if
 
     tp = parse_where_on(p, tp)
+    p.self_named = around
 
     var decl = blank_impl(trait_name, for_type)
 
@@ -1319,8 +1333,25 @@ enum MemberSite
     InOwnImpl
 end MemberSite
 
-// One line of a type's body that is neither a field, a variant nor an invariant.
+// A declaration's header begins: `Self` names nothing until its body opens, whatever is being read
+// around the declaration. Answers what to put back once the header has been read.
+header_opens(p: *Parser) -> bool
+    val around = p.self_named
+
+    p.self_named = false
+    around
+
+// One line of a type's body that is neither a field, a variant nor an invariant. Everything in it
+// is read with `Self` naming the type the body belongs to.
 parse_member_line(p: *Parser, out: *Buf[MethodDecl], site: MemberSite)
+    val around = p.self_named
+
+    p.self_named = true
+    parse_member_in(p, out, site)
+    p.self_named = around
+end parse_member_line
+
+private parse_member_in(p: *Parser, out: *Buf[MethodDecl], site: MemberSite)
     val start = p.here()
     var attrs: Buf[Attr] = buf()
 
@@ -1468,7 +1499,7 @@ parse_member_line(p: *Parser, out: *Buf[MethodDecl], site: MemberSite)
 
             out.push(member)
         None -> ()
-end parse_member_line
+end parse_member_in
 
 // `@views(self)` is a statement about a view a member hands back of its own receiver, so the member
 // needs both: a receiver, and a written result that is a view -- `[]T`, `[]const T` or a `string`.

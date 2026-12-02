@@ -273,14 +273,22 @@ check_param_bounds(a: &Analysis, scope: Scope, span: Span, what: string, tparams
     met
 end check_param_bounds
 
-private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: string, tr: Bound,
-                     arg: Type, noun: string)
+// `kept` says the refusal is made at a generic's definition about an argument a call through a bound
+// handed one of the member's own parameters (`abstract_member.sysl`'s `held_to_own_bounds`): nothing
+// will ask it again, so it is kept whatever the argument is.
+private[compiler] report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: string, tr: Bound,
+                               arg: Type, noun: string, kept: bool = false)
     // A bare-arrow parameter's bound is said as the callable the parameter wrote, never by the name
     // the sugar gave it.
     if is_call_bound(tp)
-        call_bound_unmet(a, scope, span, what, tr, arg, false)
+        call_bound_unmet(a, scope, span, what, tr, arg, kept)
         return
     end if
+
+    // A type parameter is asked during the walk over a generic body, which keeps what it says.
+    val keep = kept || (arg match
+        Abstract(_, _) -> true
+        _ -> false)
 
     // **The trait is implemented and an associated type it fixes is not the one chosen** -- said as
     // the object's erasure says it, since the bound promised the body that very type.
@@ -299,10 +307,7 @@ private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: s
             said = s"$head, and ${type_show(arg)} supplies ${type_show(got.unwrap())} for it — a bound " +
                    "that fixes an associated type is met only by a type that chose the same one"
 
-        // A type parameter is asked during the walk over a generic body, which keeps what it says.
-        arg match
-            Abstract(_, _) -> a.bound_fault(scope, span, said)
-            _ -> a.fault(scope, span, said)
+        if keep then a.bound_fault(scope, span, said) else a.fault(scope, span, said)
 
         return
     end if
@@ -319,9 +324,7 @@ private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: s
                    s"'${show_bound(a, want, got)}', and ${type_show(arg)} supplies " +
                    s"${type_show(got)} for it, which does not"
 
-        arg match
-            Abstract(_, _) -> a.bound_fault(scope, span, said)
-            _ -> a.fault(scope, span, said)
+        if keep then a.bound_fault(scope, span, said) else a.fault(scope, span, said)
 
         return
     end if
@@ -359,9 +362,10 @@ private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: s
             // is already written.
             val why = unmet_bound(a, tr, arg)
             val tail = if why.is_some() then s" — ${why.unwrap()}" else ""
+            val said = s"'${qualified_name(what)}' requires its $noun '$tp' to implement " +
+                       s"'${show_bound(a, tr, arg)}', but ${type_show(arg)} does not$tail"
 
-            a.fault(scope, span, s"'${qualified_name(what)}' requires its $noun '$tp' to implement " +
-                    s"'${show_bound(a, tr, arg)}', but ${type_show(arg)} does not$tail")
+            if keep then a.bound_fault(scope, span, said) else a.fault(scope, span, said)
 end report_unmet
 
 // The same, asked now if that can be answered and after the hoist if it cannot.

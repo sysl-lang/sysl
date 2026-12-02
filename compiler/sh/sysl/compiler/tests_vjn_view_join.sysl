@@ -1,0 +1,303 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{Var, capture}
+
+// `+` joining two views (`reference/arrays.md § Joining two views`, `view_join.sysl`).
+//
+// The axes, and the cells taken:
+// - the operand kinds, each against the others: a `[]E`, a `[]const E`, an `[N]E`, a `b"..."`, an
+//   empty slice, the `[]` literal, an untyped literal on either side;
+// - the element type: `u8`, `int`, a struct with a `Drop` held as `&T` (each element dropped once, the
+//   counted heap at zero), a `string`, a nested slice;
+// - constant against run-time sides, and mixed; a module `val` over a join, and a join over one; a
+//   `const` function's join run while compiling;
+// - the position: nothing asked, a `[]const E`, a `[]E` local, a `[]u8` parameter, an `[N]E`, a module
+//   `val`, a result of a function answering `[]u8` (fresh each call) and `[]const u8` (one datum);
+// - `+=` on a `var`, a chain `a + b + c`, a generic `[T]` join;
+// - escape: a join over a local array's view keeps the array in the frame; a join whose elements view
+//   a local array moves the array to the heap;
+// - allocation: a constant join in a loop takes no storage, under `@no_alloc` and on a Cortex-M4
+//   (`malloc` not referenced), where a run-time one is refused and does reference it;
+// - the refusals: two element types, a string and bytes either way and through `+=`, a `Buf` on
+//   either side, an `[N]E` of another element, a view and a number (arithmetic's own refusal);
+// - an `impl Add` for a slice type is the one a `+` of that type calls.
+//
+// Skipped, with the reason:
+// - a `const` of slice type: a constant is a scalar (`reference/modules.md § const — a value`), so
+//   there is no constant to fold a join into;
+// - separate compilation and codegen units: a join is a node of the function it is written in and a
+//   call to nothing, so no seam is crossed that an ordinary slice literal does not already cross;
+// - layout and control flow: a join holds nothing across a statement and promises nothing about a
+//   path.
+
+private vjn_says(out: string, part: string)
+    assert(out.contains(part), out)
+
+// -- the operand kinds ----------------------------------------------------------------------------
+
+@test("vjn: two byte strings join into one view of the bytes of each, in order")
+vjn_byte_strings()
+    if !enm_ready() then return
+    assert_eq(enm_ran("val j = b\"abc\" + b\"de\"\n\nprint(j, j.len)\n"), "[97, 98, 99, 100, 101] 5\n")
+
+@test("vjn: every operand kind joins every other")
+vjn_operand_kinds()
+    if !enm_ready() then return
+    assert_eq(enm_ran("var w: []int = [1, 2]\nval r: []const int = [3]\nvar a = [4, 5]\n" +
+                      "val e: []const int = []\n\n" +
+                      "print(w + r, r + w, w + a, a + r, a + a, r + e, e + e, [] + r, r + [])\n"),
+              "[1, 2, 3] [3, 1, 2] [1, 2, 4, 5] [4, 5, 3] [4, 5, 4, 5] [3] [] [3] [3]\n")
+    assert_eq(enm_ran("val s: []const u8 = b\"ab\"\nvar t: []u8 = [99]\nval arr = [100u8]\n\n" +
+                      "print(s + t, t + b\"z\", arr + b\"y\", b\"x\" + arr, b\"\" + b\"\")\n"),
+              "[97, 98, 99] [99, 122] [100, 121] [120, 100] []\n")
+
+@test("vjn: an untyped literal side takes its element type from the other side")
+vjn_untyped_literal_side()
+    if !enm_ready() then return
+    assert_eq(enm_ran("val a = b\"ab\" + [0]\nval b = [1] + b\"c\"\nval c = [1, 2] + [3]\n\n" +
+                      "print(a, b, c)\n"),
+              "[97, 98, 0] [1, 99] [1, 2, 3]\n")
+
+// -- the element types ----------------------------------------------------------------------------
+
+@test("vjn: strings and nested views join as elements")
+vjn_element_types()
+    if !enm_ready() then return
+    assert_eq(enm_ran("var who = \"bo\"\n\nwho += \"b\"\n\nval names = [\"al\"][..] + [who]\n" +
+                      "val rows: [][]const u8 = [b\"ab\"]\nval more = rows + [b\"c\"][..]\n\n" +
+                      "print(names, more.len, more[1])\n"),
+              "[al, bob] 2 [99]\n")
+
+@test("vjn: elements with a destructor are shared by the join and each dropped once")
+vjn_drop_elements()
+    if !enm_ready() then return
+    val got = vjn_counted("struct Cell\n    v: int\n\nimpl Drop for Cell\n    drop(self) = print(\"drop\", self.v)\n\n" +
+                          "main()\n    val a: []&Cell = [Cell(1), Cell(2)]\n    val b: []const &Cell = [Cell(3)]\n" +
+                          "    val c = a + b\n\n    print(c.len, c[0].v, c[2].v)\n")
+
+    assert(got.0, got.1)
+    assert_eq(got.1, "3 1 3\ndrop 3\ndrop 1\ndrop 2\n")
+    assert_eq(got.2, 0)
+end vjn_drop_elements
+
+// -- the position ---------------------------------------------------------------------------------
+
+@test("vjn: a join of constants where nothing asks is read-only data, and refuses a write")
+vjn_constant_is_read_only()
+    if !enm_ready() then return
+    vjn_says(enm_err("val j = b\"a\" + b\"b\"\n\nj[0] = 1\n"),
+             "this element belongs to a '[]const byte', which views elements it may not write")
+
+@test("vjn: a join where a writable view is asked for is a fresh buffer that may be written")
+vjn_writable_positions()
+    if !enm_ready() then return
+    assert_eq(enm_ran("fill(s: []u8) -> u8\n    s[0] = 90\n    s[0]\n\n" +
+                      "var w: []u8 = b\"a\" + b\"b\"\n\nw[1] = 89\n\nprint(w, fill(b\"c\" + b\"d\"))\n"),
+              "[97, 89] 90\n")
+
+@test("vjn: a function answering []u8 makes a fresh join each call; one answering []const u8 one datum")
+vjn_results()
+    if !enm_ready() then return
+    assert_eq(enm_ran("fresh() -> []u8 = b\"ab\" + b\"cd\"\n\nfixed() -> []const u8 = b\"ab\" + b\"cd\"\n\n" +
+                      "val one = fresh()\n\none[0] = 90\n\nprint(one, fresh(), fixed())\n"),
+              "[90, 98, 99, 100] [97, 98, 99, 100] [97, 98, 99, 100]\n")
+
+@test("vjn: a join of constants where an array of its length is asked for fills it")
+vjn_fills_an_array()
+    if !enm_ready() then return
+    assert_eq(enm_ran("var arr: [4]u8 = b\"ab\" + b\"cd\"\n\narr[0] = 65\n\nprint(arr, arr.len)\n"),
+              "[65, 98, 99, 100] 4\n")
+
+@test("vjn: a module val holds a join, and a join reads a module val, as constant data")
+vjn_module_vals()
+    if !enm_ready() then return
+    assert_eq(enm_ran("val magic = b\"\\x7fEL\" + [70u8]\nval tail = magic + b\"!\"\nval arr = [1u8, 2]\n\n" +
+                      "main()\n    print(tail, (arr + magic).len)\n"),
+              "[127, 69, 76, 70, 33] 6\n")
+
+// -- updates, chains, generics --------------------------------------------------------------------
+
+@test("vjn: += appends to a view slot, from a view, an array and a literal")
+vjn_update()
+    if !enm_ready() then return
+    assert_eq(enm_ran("var xs: []int = [1]\nval ys: []const int = [2]\nval arr = [3, 4]\n\n" +
+                      "xs += ys\nxs += arr\nxs += [5]\n\nvar ro: []const u8 = b\"a\"\n\nro += b\"b\"\n\n" +
+                      "print(xs, ro)\n"),
+              "[1, 2, 3, 4, 5] [97, 98]\n")
+
+@test("vjn: a chain joins left to right, constant and run-time sides mixed")
+vjn_chain()
+    if !enm_ready() then return
+    assert_eq(enm_ran("var n = [9]\n\nprint(b\"a\" + b\"b\" + b\"c\", [1] + n + [2] + n)\n"),
+              "[97, 98, 99] [1, 9, 2, 9]\n")
+
+@test("vjn: a generic function joins views of its type parameter")
+vjn_generic()
+    if !enm_ready() then return
+    assert_eq(enm_ran("join[T](a: []const T, b: []const T) -> []T = a + b\n\n" +
+                      "print(join([1][..], [2, 3][..]), join([\"x\"][..], [\"y\"][..]), join(b\"p\", b\"q\"))\n"),
+              "[1, 2, 3] [x, y] [112, 113]\n")
+
+@test("vjn: an impl Add for a slice type is what + over it calls")
+vjn_user_add_wins()
+    if !enm_ready() then return
+    assert_eq(enm_ran("struct Pt\n    x: int\n\nimpl Add for []const Pt\n" +
+                      "    add(self, other: []const Pt) -> []const Pt = [Pt(int(self.len + other.len) * 100)]\n\n" +
+                      "val p: []const Pt = [Pt(1), Pt(2)]\n\nprint((p + p).len, (p + p)[0].x)\n"),
+              "1 400\n")
+
+@test("vjn: a const function's join is run while compiling and laid down")
+vjn_const_function()
+    if !enm_ready() then return
+    assert_eq(enm_ran("const twice(s: []const u8) -> []const u8 = s + s\n\nval made = twice(b\"xy\")\n\n" +
+                      "main()\n    print(made)\n"),
+              "[120, 121, 120, 121]\n")
+
+// -- escape ---------------------------------------------------------------------------------------
+
+@test("vjn: a join copies a local array's elements, and copies a view of one where that is the element")
+vjn_escape()
+    if !enm_ready() then return
+    assert_eq(enm_ran("flat() -> []int\n    var a = [1, 2]\n\n    a + a[..]\n\n" +
+                      "nested() -> [][]u8\n    var cell = [7u8, 8]\n    val none: [][]u8 = []\n\n" +
+                      "    [cell[..]] + none\n\nmain()\n    val n = nested()\n\n    print(flat(), n[0])\n"),
+              "[1, 2, 1, 2] [7, 8]\n")
+
+// -- allocation -----------------------------------------------------------------------------------
+
+@test("vjn: a join of constants takes no allocator, and a join over a run-time view needs one")
+vjn_no_alloc()
+    if !enm_ready() then return
+    assert_eq(enm_ran("@no_alloc\n\nval magic = b\"\\x7fELF\" + [2u8, 1]\nval tail = magic + b\"!\"\n\n" +
+                      "total() -> int\n    var t = 0\n\n    for i in 0..<3\n" +
+                      "        val k = b\"ab\" + b\"c\" + tail\n\n        t += int(k.len) + int(k[0])\n\n    t\n\n" +
+                      "main()\n    print(total(), tail.len)\n"),
+              "321 7\n")
+    vjn_says(enm_err("@no_alloc\n\nf(s: []const u8) -> []u8 = s + b\"x\"\n"),
+             "the slice two slices join into needs an allocator, and this module declared '@no_alloc'")
+
+// guards: `s += t` over a string or a view slot was not seen by `@no_alloc`, and built on the heap
+@test("vjn: += on a string or a view slot needs an allocator, and @no_alloc refuses it")
+vjn_update_needs_an_allocator()
+    if !enm_ready() then return
+    val view = enm_err("@no_alloc\n\nf(s: []const u8) -> []const u8\n    var t = s\n\n    t += s\n    t\n")
+    val text = enm_err("@no_alloc\n\ng(s: string) -> string\n    var t = s\n\n    t += s\n    t\n")
+
+    vjn_says(view, "the slice two slices join into needs an allocator, and this module declared '@no_alloc'")
+    vjn_says(view, "t += s")
+    vjn_says(text, "the string two strings join into needs an allocator, and this module declared '@no_alloc'")
+    vjn_says(enm_err("@no_alloc\n\nf(s: string) -> string\n    var t = s\n\n    t += s\n    t\n\n" +
+                     "main()\n    print(f(\"x\"))\n"),
+             "this reaches 'f', which makes heap storage")
+    // Arithmetic in place takes nothing, and neither does an update through an implementation.
+    assert_eq(enm_err("@no_alloc\n\nf(n: int) -> int\n    var t = n\n\n    t += n\n    t\n"), "")
+    assert_eq(enm_err("@no_alloc\n\nstruct P\n    x: int\n\nimpl Add for P\n    add(self, o: P) -> P = P(self.x + o.x)\n\n" +
+                      "f(p: P) -> int\n    var t = p\n\n    t += p\n    t.x\n"), "")
+end vjn_update_needs_an_allocator
+
+@test("vjn: a join of constants in a loop allocates nothing; a run-time one allocates and gives it back")
+vjn_counted_loop()
+    if !enm_ready() then return
+    val folded = vjn_counted(vjn_loop("b\"a\\xFF\" + b\"b\""))
+    val literal = vjn_counted(vjn_loop("b\"a\\xFFb\""))
+    val run = vjn_counted("var n = [98u8]\n\n" + vjn_loop("b\"a\\xFF\" + n"))
+
+    assert(folded.0, folded.1)
+    assert(run.0, run.1)
+    assert_eq(folded.1, "149947\n")
+    assert_eq(run.1, "149947\n")
+    assert_eq(folded.2, 0)
+    assert_eq(run.2, 0)
+    assert_eq(folded.3, literal.3)
+    assert(run.3 > literal.3, s"${run.3} ${literal.3}")
+end vjn_counted_loop
+
+@test("vjn: a module val over a join is laid down as data on a Cortex-M4, with no allocator reached")
+vjn_laid_down_on_bare_metal()
+    if ctb_skip() then return
+    val out = ctb_freestanding("val RAW = b\"a\\xFF\" + b\"b\"\n\n" +
+                               "@export(\"peek\")\npeek(i: int) -> i32 = i32((b\"x\" + RAW)[i & 3]) + i32(RAW.len)\n")
+
+    ctb_laid_down(out, "@RAW = private constant { ptr, ptr, i32 } { ptr null, ptr @.view")
+    vjn_says(out, "constant [3 x i8] [i8 97, i8 255, i8 98]")
+    vjn_says(out, "constant [4 x i8] [i8 120, i8 97, i8 255, i8 98]")
+    assert(!out.contains("malloc"), out)
+
+    val run = ctb_freestanding("@export(\"peek\")\npeek(i: int) -> i32\n    var a = [1u8]\n\n" +
+                               "    a[0] = u8(i)\n\n    i32((a + b\"b\")[0])\n")
+
+    vjn_says(run, "malloc")
+end vjn_laid_down_on_bare_metal
+
+// -- the refusals ---------------------------------------------------------------------------------
+
+@test("vjn: two element types are refused, exactly, as a string and bytes are")
+vjn_refusals()
+    if !enm_ready() then return
+    vjn_says(enm_err("f(x: []u8, y: []i8) -> []u8 = x + y\n"),
+             "'+' joins two slices of one element type, got []byte and []i8")
+    vjn_says(enm_err("f(x: [2]int, y: [3]u8) = x + y\n"),
+             "'+' joins two slices of one element type, got [2]int and [3]byte")
+    vjn_says(enm_err("f(x: []int, y: []const long)\n    var z = x\n\n    z += y\n"),
+             "'+' joins two slices of one element type, got []int and []const long")
+    vjn_says(enm_err("f(x: []const u8, s: string) = x + s\n"),
+             "'+' joins a string only to a string, and []const byte is not one — '.bytes' is a " +
+             "string's bytes as a slice, which '+' joins to another")
+    vjn_says(enm_err("f(s: string, x: []const u8) = s + x\n"),
+             "'+' joins a string only to a string, and []const byte is not one")
+    vjn_says(enm_err("f(x: []const u8)\n    var s = \"hi\"\n\n    s += x\n"),
+             "'+' joins a string only to a string, and []const byte is not one")
+    vjn_says(enm_err("f(x: []int) -> []int = x + 1\n"), "'+' needs matching types, got []int and int")
+
+@test("vjn: a Buf is not joined, and the refusal names its view")
+vjn_buf_refused()
+    if !enm_ready() then return
+    val said = "operator '+' is not defined for Buf[byte] — '.view()' is its elements as a slice, which '+' joins"
+
+    vjn_says(enm_err("import sysl.buf.{Buf, buf}\n\nf(b: &Buf[u8], x: []const u8) = b + x\n"), said)
+    vjn_says(enm_err("import sysl.buf.{Buf, buf}\n\nf(b: &Buf[u8], x: []const u8) = x + b\n"), said)
+    vjn_says(enm_err("import sysl.buf.{Buf, buf}\n\nf(b: &Buf[u8], c: &Buf[u8]) = b + c\n"), said)
+
+@test("vjn: strings still join only strings")
+vjn_strings_unchanged()
+    if !enm_ready() then return
+    assert_eq(enm_ran("val s = \"ab\" + \"cd\"\n\nprint(s, (s.bytes + b\"e\").len)\n"), "abcd 5\n")
+
+// -- the counted heap -----------------------------------------------------------------------------
+
+// The program built on the counted heap and run: (status ok, stdout, the net count, the bytes asked
+// for in all).
+private vjn_counted(text: string) -> (bool, string, long, long)
+    val root = make_temp_dir("sysl-vjn").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                     Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (false, failure_text(why), 0, 0)
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [Var(alloc_bytes_variable(), "1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> (false, "could not be started", 0, 0)
+        Ok(o) ->
+            val err = o.err.unwrap_or("")
+            (o.status.ok(), o.text, alloc_count_reported(err), alloc_bytes_reported(err))
+end vjn_counted
+
+// A loop that makes `made` a thousand times and reads it each time.
+private vjn_loop(made: string) -> string =
+    s"var sum = 0\n\nfor i in 0..<1000\n    val raw = ${made}\n    sum += int(raw[i % 3])\n\nprint(sum)\n"

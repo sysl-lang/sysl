@@ -93,6 +93,56 @@ tmg_a_test_build_says_its_phases()
     assert_eq(named, "parse std,parse program,declarations,bodies,checks,prune,std,codegen,print,link,", text)
     assert(text.contains("1 passed, 0 failed"), text)
 
+// The codegen phase's whole-program analyses and its lowering each say their own line, in the order
+// they run, between the `std` phase's line and the `codegen` phase's -- which still counts all of them.
+@test("SYSL_TIMINGS=1 says each step of the codegen phase, in order, before the phase's own line")
+tmg_codegen_steps()
+    val binary = tmg_compiler() match
+        None ->
+            print("skipped: SYSL_STAGE2 names no compiler binary")
+            return
+        Some(b) -> b
+
+    for test in [false, true]
+        val (_, text) = tmg_phases(binary, true, test)
+        val lines = split(text, "\n")
+        var steps = ""
+        var after_std = false
+        var before_codegen = true
+
+        for line in lines
+            if line.starts_with("sysl: phase std ") then after_std = true
+            if line.starts_with("sysl: phase codegen ") then before_codegen = false
+
+            if line.starts_with("sysl:   step ")
+                assert(after_std && before_codegen, text)
+                assert(line.ends_with("ms"), line)
+
+                val words = split(line, " ")
+                var name = ""
+
+                for i in 4..<words.len - 1
+                    name = if name == "" then words[i] else name + " " + words[i]
+
+                steps = steps + name + ","
+            end if
+
+        assert_eq(steps, "shapes,stack boxes,compact boxes,owned parameters,place entries,untouched,in place," +
+                         "zero entries,before the bodies,bodies,after the bodies,", text)
+
+@test("without SYSL_TIMINGS no step of the codegen phase is said")
+tmg_no_codegen_steps()
+    val binary = tmg_compiler() match
+        None ->
+            print("skipped: SYSL_STAGE2 names no compiler binary")
+            return
+        Some(b) -> b
+
+    for test in [false, true]
+        val (_, text) = tmg_phases(binary, false, test)
+
+        assert(!text.contains("sysl:   step "), text)
+
 // Whether every phase line of `text` is followed -- past the checks' own lines -- by the line saying
 // what the process holds, with its resident megabytes and, on macOS, the megabytes in use. Answers
 // how many phases it found.
