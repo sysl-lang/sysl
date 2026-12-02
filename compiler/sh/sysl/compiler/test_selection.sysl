@@ -57,8 +57,43 @@ struct NarrowedTests
 end NarrowedTests
 
 // Whether a run naming `within` builds a narrowed binary at all.
-narrows_tests(within: Buf[string]) -> bool =
-    !within.is_empty() && env_var(EveryFile).unwrap_or("") == ""
+narrows_tests(within: Buf[string]) -> bool = !within.is_empty() && narrowing_allowed()
+
+// Whether `SYSL_TEST_EVERY_FILE` leaves the narrowing on.
+narrowing_allowed() -> bool = env_var(EveryFile).unwrap_or("") == ""
+
+// **A narrowed build's tests in the order the whole tree's build lists them**: the built ones and the
+// ones counted from the files left out, merged by where each file stands among the compilation's
+// `units`. Both lists are in that order already, so a test keeps its place among its own file's; a
+// file `units` does not hold goes last. The order is what lets the shards of one suite
+// (`test_shards.sysl`) be read back as one list.
+in_unit_order(units: Buf[Program], built: Buf[TTest], dropped: Buf[TTest]) -> Buf[TTest]
+    if dropped.is_empty() then return built
+
+    var rank: Map[string, usize] = map()
+
+    for i in 0..<units.len()
+        rank.put(units[i].src.name, i)
+
+    val last = units.len()
+    var out: Buf[TTest] = buf()
+    var i: usize = 0
+    var j: usize = 0
+
+    while i < built.len() || j < dropped.len()
+        val take_built = j >= dropped.len() ||
+            (i < built.len() && rank.get(built[i].file).unwrap_or(last) <= rank.get(dropped[j].file).unwrap_or(last))
+
+        if take_built
+            out.push(built[i])
+            i += 1
+        else
+            out.push(dropped[j])
+            j += 1
+        end if
+
+    out
+end in_unit_order
 
 // The run cache's command for a narrowed build: the command, then every name `--file` gave, sorted
 // and once each, so two spellings of one request share an entry.
