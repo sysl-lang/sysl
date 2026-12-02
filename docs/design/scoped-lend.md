@@ -1,6 +1,6 @@
 # Lending a read-only counted graph to scoped threads — design
 
-**Status: for the user's approval. Nothing here is built.** The gap is pf2's G1
+**Status: decided (§8); being built in stages (§7).** The gap is pf2's G1
 (`docs/design/parallel-front-end.md` on `pf2-parallel-front-end-design`, § 4.2), and it is the open
 question Q3 of `scope.md`: a scoped child may borrow a view today, but not a `&T`, a `string` inside a
 struct, a `Buf` or a `Map`.
@@ -14,7 +14,7 @@ struct, a `Buf` or a `Map`.
 | what a lend allows | **reading, and keeping what was read**: a `&Ty` read out of a lent `Map` may be pushed into the child's own `Buf`, returned as its answer, held after the scope | §2's probe: a count is taken inside `Map.get` and `Map.find` themselves, so a "never take a count" rule refuses the most basic read there is |
 | how the counts stay sound | **while any lend is live, a count change on a type a lend can reach is atomic**, chosen at run time by one process-wide counter, `@arc.lending`; outside a lend the same code takes the plain path | the counts are taken in library generics compiled once for every caller; only a run-time choice reaches them all without a second copy of every function |
 | where the cost lands | only in a program that lends, and only at count changes of the types a lend reaches | `arc_maybe` already sets the precedent: emitted only into a module that holds a view |
-| the patch line | additive; can ship in 0.14.x | §8 |
+| the patch line | additive; ships in 0.14.8 | §8 |
 
 The brief's starting direction — "inside, reads take no count; anything that would need a count is
 refused" — is **not** what this note proposes, and §2 is the evidence. Count-free reads stay what
@@ -214,8 +214,8 @@ this 'await' suspends a scope that lends 'tb', and another task on this thread c
 `sharing.sysl`'s `lent_walk` (line 204) already asks a `@scoped` closure's captures "as what they are:
 lent, not shared" — for views, whose owner word it nulls. The change: a `&T`, `Buf`, `Map`, `string`
 or a struct of them at a `@scoped` site is classified `Lent(origin)` instead of being sent to
-`share_walk`. A `&sync`, an `Atomic`, a scalar and a view keep their present answers. A `&Fn` capture
-stays refused (calling it runs code that is not checked here; open question Q4).
+`share_walk`. A `&sync`, an `Atomic`, a scalar and a view keep their present answers. A `&Fn` reached
+through a lent graph may be called; the call is checked like any other (Q4).
 
 ### 4.2 Nothing the lent value reaches is written in the scope
 
@@ -323,7 +323,7 @@ one instead of a plain one. The hot-line contention pf2 worries about (every wor
 | **`@unique` types** | a lend of a `@unique` value takes no share at all; nothing changes. A `@unique` reached through a lent graph is read in place |
 | **module storage** | a module `var` read in a child that reaches a lent graph is in the same check; a write to it is refused. A module-level `val` lent is lent like a local |
 | **bare-metal targets** (`marks_shared` false, Armv6-M) | no indivisible word change: a lend is refused there with the board refusal's wording, as `share.copy` is today |
-| **the C boundary** | a lent value handed to an `extern` is a write unless the `extern` is `@readonly`-style — today every `extern` with a reference argument is opaque → refused (open question Q5) |
+| **the C boundary** | a lent value handed to an `extern` is refused unless the parameter is a const pointer or a view (Q5) |
 
 ## 6. The alternatives weighed
 
@@ -394,26 +394,24 @@ two children hammering lookups — the test that fails before stage 1. `SYSL_COU
 `compiler/` can use it from the patch after the one that ships it (the gate builds `compiler/` with
 the installed N−1).
 
-## 8. Open questions — the user's, each with a recommendation
+## 8. The questions — DECIDED (chosen on language quality)
 
-- **Q1. Run-time flag (D) or per-object mark (C)?** Recommend **D**, with stage 0's serial-tax
-  measurement as the gate: if a global load and branch per count change costs the compiler's serial
-  path more than 1 %, switch to C and pay the walk per scope.
-- **Q2. Keep-what-you-read, or refuse keeping (the brief's direction)?** Recommend **keep**: §2 shows
-  the count is taken inside `Map.get` before the program keeps anything, and stage D's summaries keep
-  `&TFunc`s by design.
-- **Q3. Implicit lend (no syntax) or an explicit `s.lend(t)`?** Recommend **implicit**: the capture
-  already says which value; the read-only rule's diagnostic names the lend at its first refusal; p2
-  compiles as people write it. An explicit form would add a name to learn without adding a check.
-- **Q4. May a lent graph hold a `&Fn` the children call?** Recommend **not in the first cut**: a
-  closure value in the graph is opaque to the write check, so every call is refused anyway; allowing
-  the capture without the call adds nothing.
-- **Q5. `extern` with a lent argument?** Recommend refused unless the parameter is `*const`/a view of
-  `const` bytes, which cannot be written; a `@reads_only` attribute for C that promises it is a
-  separate item.
-- **Q6. One writer, no readers** (a child that is the only part of the scope reaching an origin may
-  write it, as `scope.md` allows for a view)? Recommend **not in the first cut**: it needs the
-  single-reacher proof for a whole graph, not one array, and stage D does not need it.
-- **Q7. Patch line (0.14.x) or 0.15?** Recommend **0.14.x after stage 0**, if stage 0 finds the
-  stage-D walks are not mostly `opaque`; if they are, the summary work is a minor-release item and
-  the lend waits for it.
+- **Q1. Run-time flag (D) or per-object mark (C)? DECIDED: the flag, if stage 0 measures its serial
+  cost at ≤ 1 % on a self-build; otherwise the per-object mark.** Either is an implementation of the
+  same rule; the language a program sees is identical.
+- **Q2. Keep what was read? DECIDED: children keep what they read.** The count is taken inside
+  `Map.get` before the program keeps anything (§2), and stage D's summaries keep `&TFunc`s by design.
+- **Q3. Implicit lend or an explicit `s.lend(t)`? DECIDED: implicit; p2 compiles as written.** The
+  capture already names the value, and an explicit form adds a name to learn without adding a check.
+- **Q4. May a lent graph hold a `&Fn` the children call? DECIDED: yes.** The call is checked like any
+  other call: the closure's captures and body must be read-only over lent origins, through the same
+  summary. A capture that could not be called would add nothing.
+- **Q5. A lent value passed to an `extern`? DECIDED: refused unless the parameter is a const pointer
+  or a view**, which C cannot write through; anything else may write what the value reaches.
+- **Q6. One writer, no readers** (an exclusive lend of a disjoint part)? **Out of scope: not part of
+  this feature.** It needs the single-reacher proof for a whole graph and is a separate design.
+- **Q7. Which release? DECIDED: 0.14.8, as an addition** — only programs refused today change.
+- **Q8. A coarse summary? DECIDED: no false refusals from one.** Where `EdgeWrites` /
+  `untouched_summary` widens to `opaque` for a read-only walk (closure-heavy walks included), the
+  summary is made precise as part of this feature. Stage 0 sizes that work; it does not decide whether
+  it is done.
