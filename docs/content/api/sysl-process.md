@@ -33,9 +33,14 @@ with this module.
 start one program and wait for it; `start` is `capture` with the wait taken out, answering a
 `Child` whose `wait` hands back exactly what `capture` would have. That is what a build tool
 running several compilers at once needs -- start them all, then collect them in whatever order
-suits it. A `Child` can be sent a signal, and that is the one piece of a *supervisor* here: no pid
-is handed out and no process group is made. A program that wants those wants a different surface
-and can have one under `sysl.posix` when something actually needs it.
+suits it. A `Child` can be sent a signal. A `Spawned` -- what `spawn` and `fork` answer -- also
+hands out its pid and can be started in a process group of its own, which is what a shell's job
+control needs. Watching and restarting children is *supervision*, and that is not here: a program
+that wants it wants a different surface, which can go under `sysl.posix` when something actually
+needs it.
+
+**`fork` copies this program into a child**, which ends with `exit_now`. It is how work goes to
+another processor when that work needs everything this program has already built.
 
 **A pipeline is `spawn` and `pipe`.** `spawn` starts a program with its three streams wherever the
 caller says and neither waits nor captures, answering a `Spawned` whose `wait` answers a `Status`
@@ -58,7 +63,7 @@ the vector as it is given, so a path is a path whatever is in it.
 
 ## Index
 
-[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`foreground_group`](#foreground_group) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_pid`](#wait_pid) [`Child`](#child) [`Group`](#group-1) [`Output`](#output) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Status](#eq-for-status)
+[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_pid`](#wait_pid) [`Child`](#child) [`Forked`](#forked) [`Group`](#group-1) [`Output`](#output) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Status](#eq-for-status)
 
 ## Functions
 
@@ -142,6 +147,20 @@ held -- an allocator's lock, a half-written buffer -- and every count of every s
 with it. Starting another program is `run`, `capture` or `start`; becoming one is this. A kernel's
 own runtime, which owns every thread and every count there is, is where a fork belongs.
 
+### `exit_now`
+
+```sysl
+exit_now(code: int) -> never
+```
+
+Ends this program at once, with exit status `code`, running nothing on the way out: no `atexit`
+handler, no counted heap's report, no destructor of anything still held. What it printed is written
+out first, so nothing a child said is lost.
+
+**It is how a child `fork` made ends** -- the parent's way out is the parent's, and runs only once,
+in the parent. A program that is not a child of `fork` ends with `exit`, which runs its handlers;
+this is for the one that must not.
+
 ### `foreground_group`
 
 ```sysl
@@ -153,6 +172,50 @@ The process group the controlling terminal gives its keys to -- the foreground j
 The controlling terminal is the one this program's session belongs to, whatever its standard
 streams have been pointed at. **A program with none -- started by a service manager, a test runner,
 anything not sitting at a terminal -- is an error**: `Other(6)` on a POSIX host, `ENXIO`.
+
+### `fork`
+
+```sysl
+fork() -> Result[Forked, IoError]
+```
+
+Copies this program into a child process, and answers in both: `InParent` with the child in this
+program, `InChild` in the copy.
+
+    fork()? match
+        InChild ->
+            print("in the child")
+            exit_now(0)
+        InParent(child) -> print(child.wait()?)
+
+The child starts with a copy of everything this program had at the call -- its memory, its open
+files, its environment and its directory -- and goes on from the `fork` with its own copy, so what
+either changes afterwards the other never sees. That is what makes it the way to give work to
+another processor that needs everything this program has already built: the child reads the
+parent's data as it stood, and nothing has to be sent to it. What the child makes goes back through
+a `pipe` or a file, and what it says about how it went through its exit status.
+
+**Only the thread that called `fork` goes on in the child.** Every other thread this program had is
+simply absent there, stopped wherever it was: a lock one of them held -- a `sysl.threads` mutex, a
+channel's -- stays held in the child for ever, and a value it was half-way through changing is
+half-changed. The allocator is the exception the C library makes, its locks taken before the copy
+and given back on both sides (`pthread_atfork` on glibc, libmalloc's own on macOS), so a child may
+allocate whatever the other threads were doing. A child that keeps to its own thread's data and the
+heap is safe; one that waits on another thread's lock waits for ever.
+
+**Whatever this program had buffered for its output is written out before the copy**, so the child
+does not start holding its parent's unwritten lines -- what `print` wrote, which C's buffer holds
+when standard output is not a terminal -- to write a second time.
+
+**The child ends with `exit_now`, not by returning.** Returning from the copy of `main` runs the
+parent's way out a second time, in the child: every `atexit` handler the parent registered -- a
+terminal's settings put back, a counted heap's report of what the *parent* still held -- runs again
+from the child. `exit_now` ends the child with nothing run but its own output written out.
+
+The error half is a child that could not be made -- `Other(11)` (`EAGAIN`) at the limit of
+processes, `Other(12)` (`ENOMEM`) -- and nothing was copied then. A child that ran and failed is a
+`Status` at the wait: an exit code it chose, or the signal that ended it -- `Signalled(6)` for a
+panic, which aborts.
 
 ### `group`
 
@@ -567,6 +630,21 @@ end on its own and `wait` reads what it wrote afterwards, in whatever order the 
 | `try_wait` | `try_wait(*self) -> Result[Option[Output], IoError]` | Whether the child has ended, **without waiting for it**: `Ok(None)` while it runs, and once it has ended, what `wait` would have answered -- the same `Output`, its files read and removed. |
 | `kill` | `kill(*self, signal: int = 15) -> Result[unit, IoError]` | Sends the child the signal numbered `signal` -- 15, the default, asks it to stop, and 9 makes it -- without waiting for it; `wait` then answers `Signalled` with the number, if the signal was what ended it. |
 
+### `Forked`
+
+```sysl
+enum Forked
+    InParent(child: &Spawned)
+    InChild
+```
+
+Which side of a `fork` a program is on.
+
+**Two cases rather than a number**, because the two answers are not the same kind of thing: the
+parent is handed a child to wait for, and the child is handed nothing -- POSIX's `0` is a pid that
+names no process, and a program that forgot to test for it would wait for, or signal, process group
+zero. A `match` with an arm for each side cannot forget either.
+
 ### `Group`
 
 ```sysl
@@ -590,8 +668,8 @@ struct Output
     status: Status
     text: string
     err: Option[string]
-    bytes: []u8
-    err_bytes: Option[[]u8]
+    bytes: []u8 = []
+    err_bytes: Option[[]u8] = None
 ```
 
 A child's output, and how it ended.
@@ -615,6 +693,11 @@ U+FFFD in the text, as `sysl.text.from_utf8_lossy` does, and the text is still t
 show. A caller that must know takes the bytes: `from_utf8(o.bytes)` refuses what the text
 repaired, at the offset where it went wrong. Valid UTF-8 comes back as itself, byte for byte, NUL
 bytes included. `err_bytes` is `None` exactly where `err` is.
+
+**`bytes` and `err_bytes` default to empty and `None`**, so an `Output` built by hand from the
+three values `status`, `text` and `err` is still an `Output`. Such a value's `bytes` are not read
+from its `text`: a program that builds one and also reads `bytes` writes both. Every `Output` that
+`capture` and `wait` hand back has all five filled in, and agreeing.
 
 ### `Spawned`
 

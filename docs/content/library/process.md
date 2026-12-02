@@ -828,6 +828,87 @@ hold have to be given back first. `exec` is the other kind: on success nothing o
 on at all, its memory going with its image the way an `exit`'s does, and on failure it returns like
 any call. Its result is `IoError` and not `never` for that reason.
 
+## Copying this program
+
+**`fork` copies this program into a child process and answers on both sides**: `InParent` with the
+child in this program, `InChild` in the copy. The child starts with everything this program had at the
+call — its memory, its open files, its directory — and goes on from there with its own copy, so it can
+work on data the parent has already built without anything being sent to it. The parent's `child` is a
+`Spawned`, waited for, polled and signalled as a child `spawn` started is, and a child dropped unwaited
+is stopped and reaped. **The child ends with `exit_now`**:
+
+```sysl
+import sysl.process.{InChild, InParent, exit_now, fork}
+
+print("before the fork")
+
+val squares = [1, 4, 9, 16]
+
+fork().unwrap() match
+    InChild ->
+        var sum = 0
+
+        for s in squares
+            sum += s
+
+        print("the child adds up", sum)
+        exit_now(3)
+    InParent(child) -> print("the child", child.wait().unwrap())
+```
+
+```output
+before the fork
+the child adds up 30
+the child exited 3
+```
+
+**The line printed before the fork is written once.** What a program prints waits in a buffer whenever
+standard output is not a terminal, and a copy of the program would be a copy of the buffer too, so
+`fork` writes it out first. `exit_now` writes out what the child itself printed and then ends the
+child **with nothing else run**: no `atexit` handler, no counted heap's report, no destructor. Returning
+from the child's copy of `main` — or calling `exit` — would run the parent's way out a second time, in
+the child: a terminal's settings put back while the parent still uses it, a leak report about what the
+parent holds.
+
+What the child makes comes back through a `pipe`, each end closed on the side that does not use it:
+
+```sysl
+import sysl.io.read_all_text
+import sysl.process.{InChild, InParent, exit_now, fork, pipe}
+
+val (r, w) = pipe().unwrap()
+
+fork().unwrap() match
+    InChild ->
+        var out = w
+
+        out.write("made in the child".bytes)
+        out.close().unwrap()
+        exit_now(0)
+    InParent(child) ->
+        var out = w
+
+        out.close().unwrap()
+
+        var back = r
+
+        print(read_all_text(&back).unwrap())
+        print(child.wait().unwrap())
+```
+
+```output
+made in the child
+exited
+```
+
+**Only the thread that called `fork` goes on in the child.** Every other thread is absent there,
+stopped wherever it was: a lock one of them held — a `sysl.threads` mutex, a channel's — stays held in
+the child for ever. The allocator is the exception the C library makes (`pthread_atfork` on glibc,
+libmalloc's own handlers on macOS), so a child may allocate whatever the other threads were doing; one
+that waits on another thread's lock waits for ever. A child that could not be made is the error half —
+`Other(11)`, `EAGAIN`, at the limit of processes — and a child that failed is a `Status` at the wait:
+its exit code, or the signal that ended it, `Signalled(6)` for a panic.
+
 ## Process groups and the terminal
 
 **A shell's job is a process group, and a terminal gives its keys to one group at a time.** Ctrl-C is
@@ -998,14 +1079,14 @@ true
 
 ## On a target with no C library
 
-Everything the module asks of the machine goes through sixteen hooks in `sysl.process.sys` — start a
+Everything the module asks of the machine goes through the hooks in `sysl.process.sys` — start a
 program, make a pipe, wait for it or ask whether it has ended (and what it cost), send it a signal, become one in place of
-this program, name a file for a captured stream, read or change who the program is, say which process
+this program, copy this program into a child and end one at once, name a file for a captured stream, read or change who the program is, say which process
 group it is in and which group has its terminal, and move it to a group or a session of its own. On a
 hosted POSIX target
 the library answers them; **on a target with no C library the program answers each one it reaches
 with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `start`, `spawn`,
-`pipe` and `exec` work unchanged above them:
+`pipe`, `exec` and `fork` work unchanged above them:
 
 | hook | what it answers |
 |---|---|
@@ -1024,6 +1105,8 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 | `sysl_proc_get_id(which) -> i64` | the id: `which` is `id_user` 0 or `id_group` 1 (effective), `id_real_user` 2 or `id_real_group` 3 |
 | `sysl_proc_set_id(which, id: u32) -> int` | zero, having made the program act as user or group `id` (`which` 0 or 1) |
 | `sysl_proc_exec(path, path_len, argv, argc, envp, envc, inherit_env) -> int` | only a failure: a success does not return |
+| `sysl_proc_fork() -> i64` | in this program the child's process id, in the child zero, having written out what was buffered first |
+| `sysl_proc_exit_now(code) -> never` | nothing: it writes out what was buffered and ends the program with `code`, running nothing else |
 | `sysl_proc_getpgrp() -> i64` | the program's process group |
 | `sysl_proc_tcgetpgrp() -> i64` | the controlling terminal's foreground group |
 | `sysl_proc_tcsetpgrp(pgid) -> int` | zero, having given the terminal to `pgid`, from the background too |
@@ -1067,14 +1150,6 @@ and nothing else: `Child`'s destructor, which waits for a child, stops one and r
 output was captured into, is kept only where the program makes a `Child`.
 
 ## What is not here
-
-**`fork`.** Rust's standard library has none and Go's offers only a fork that execs at once, for the
-same reason: a fork copies one thread of a program that may have several, mid-way through whatever
-the others held — an allocator's lock, a half-written buffer — together with every count of every
-shared value, and a reference-counted runtime has no way to make that copy safe. Starting another
-program is `run`, `capture` or `start`; becoming one is `exec`; and the two together cover what a
-fork is wanted for on a hosted system. **A kernel's own runtime keeps its fork** — keel's user
-runtime has one beside its `execve` — because it owns every thread and every count there is.
 
 **Process *supervision*.** A running child can be held — that is `start` — sent a signal, and started
 in a process group a shell can hand the terminal to, but no pid is handed out. That covers what a build

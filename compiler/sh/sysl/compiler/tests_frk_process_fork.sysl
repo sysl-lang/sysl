@@ -1,0 +1,287 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **What `sysl.process.fork` and `exit_now` promise about a whole program**, which only a program
+// built and run can show: its standard output written once and in order across the two sides, its
+// way out run by the parent alone -- a counted heap's report is an `atexit` handler, so it is the
+// witness -- and, on a target with no operating system, the two hooks answered by the program or the
+// program refused by name. The library's own `fork_tests.sysl` holds the cells a test process can
+// assert in itself: exit codes, signals, pipes, several children, a thread beside the fork.
+//
+// Skipped cells, and why: separate compilation and codegen units change nothing here, the two calls
+// being two externs and a constructor; a `.syslib` of `sysl.process` is what every cell links already.
+
+private struct FrkRun
+    out: string
+    err: string
+    ok: bool
+end FrkRun
+
+// The program built -- on the counted heap where `counted` -- and run with its standard output and
+// error captured, each a file, so standard output is fully buffered as it is in any log.
+private frk_run(text: string, counted: bool) -> FrkRun
+    val root = make_temp_dir("sysl-frk").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+    force_alloc_counting(counted)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                    Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return FrkRun(s"refused: ${failure_text(why)}", "", false)
+        Ok(_) -> ()
+
+    val ran = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> FrkRun("could not be started", "", false)
+        Ok(o) -> FrkRun(o.text, o.err.unwrap_or(""), o.status.ok())
+end frk_run
+
+// -- standard output across a fork --------------------------------------------------------------------
+
+private val frk_printing: string = raw"""
+    import sysl.process.{InChild, InParent, exit_now, fork}
+
+    print("before")
+
+    fork().unwrap() match
+        InChild ->
+            print("child")
+            exit_now(0)
+        InParent(child) ->
+            child.wait().unwrap()
+            print("after")
+    """
+
+@test("a line printed before a fork is written once, and the child's own line before the parent's next")
+frk_output_once_and_in_order()
+    if !lbr_ready() then return
+
+    val got = frk_run(frk_printing, false)
+
+    assert(got.ok, got.out + got.err)
+    assert_eq(got.out, "before\nchild\nafter\n")
+end frk_output_once_and_in_order
+
+@test("a child that prints and ends with exit_now loses nothing, its status its own")
+frk_exit_now_writes_the_child_out()
+    if !lbr_ready() then return
+
+    val got = frk_run(raw"""
+        import sysl.process.{InChild, InParent, exit_now, fork}
+
+        fork().unwrap() match
+            InChild ->
+                print("one")
+                print("two")
+                exit_now(4)
+            InParent(child) -> print(child.wait().unwrap())
+        """, false)
+
+    assert_eq(got.out, "one\ntwo\nexited 4\n")
+end frk_exit_now_writes_the_child_out
+
+@test("a program that never forks ends with exit_now just the same, its output written and its code kept")
+frk_exit_now_without_fork()
+    if !lbr_ready() then return
+
+    val got = frk_run(raw"""
+        import sysl.process.exit_now
+
+        print("alone")
+        exit_now(0)
+        """, false)
+
+    assert(got.ok, got.out + got.err)
+    assert_eq(got.out, "alone\n")
+end frk_exit_now_without_fork
+
+// -- the way out is the parent's ----------------------------------------------------------------------
+
+@test("on the counted heap, a child ending with exit_now makes no report of what its parent held")
+frk_counted_child_makes_no_report()
+    if !lbr_ready() then return
+
+    val got = frk_run(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.process.{InChild, InParent, exit_now, fork}
+
+        var held: Buf[string] = buf()
+
+        for i in 0..<5
+            held.push(s"item $i")
+
+        fork().unwrap() match
+            InChild ->
+                held.push("only in the child")
+                print(held.len())
+                exit_now(0)
+            InParent(child) ->
+                child.wait().unwrap()
+                print(held.len())
+        """, true)
+
+    assert(got.ok, got.out + got.err)
+    assert_eq(got.out, "6\n5\n")
+    assert_eq(got.err.count_of(alloc_count_said()), 0)
+end frk_counted_child_makes_no_report
+
+// The other way out, kept as the cell that shows the report is there to be seen: a child that leaves
+// by `exit` from a function holding the parent's data runs the parent's `atexit` handlers, and the
+// counted heap says what it still held.
+@test("on the counted heap, a child ending with exit instead runs the parent's handler and reports")
+frk_counted_child_exit_reports()
+    if !lbr_ready() then return
+
+    val got = frk_run(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.process.{InChild, InParent, fork}
+
+        leave(held: Buf[string]) -> never
+            print(held.len())
+            exit(0)
+
+        var held: Buf[string] = buf()
+
+        for i in 0..<5
+            held.push(s"item $i")
+
+        fork().unwrap() match
+            InChild -> leave(held)
+            InParent(child) ->
+                child.wait().unwrap()
+                print(held.len())
+        """, true)
+
+    assert_eq(got.out, "5\n5\n")
+    assert_eq(got.err.count_of(alloc_count_said()), 1)
+end frk_counted_child_exit_reports
+
+// -- the hooks on a hosted target ---------------------------------------------------------------------
+
+@test("on a hosted target the library answers sysl_proc_fork and sysl_proc_exit_now under weak exports")
+frk_hosted_answers_weakly()
+    if !lbr_ready() then return
+
+    val p = lbr_program(raw"""
+        import sysl.process.{InChild, InParent, exit_now, fork}
+
+        fork().unwrap() match
+            InChild -> exit_now(0)
+            InParent(child) -> print(child.wait().unwrap())
+        """)
+    val said = lbr_cli(["sysl", "emit-llvm", "--no-std-lib", "--target", "x86_64-linux", p])
+
+    lbr_drop([p])
+    assert(said.0 == 0, said.1)
+
+    for hook in ["sysl_proc_fork", "sysl_proc_exit_now"]
+        var defined = ""
+
+        for line in lines_of(said.1)
+            if line.starts_with("define ") && line.contains(s" @$hook(") then defined = line
+
+        assert(defined.starts_with("define weak "), s"$hook: $defined")
+
+    assert(said.1.contains("@fork("), "the hosted fork does not call fork")
+    assert(said.1.contains("@_exit("), "the hosted exit_now does not call _exit")
+    assert(said.1.contains("@fflush("), "neither hook writes out the buffered output")
+end frk_hosted_answers_weakly
+
+// -- a target with no C library -------------------------------------------------------------------
+
+private val frk_target: string = "aarch64-freestanding"
+
+private val frk_manifest: string =
+    "package { name = \"img\", version = \"0.0.1\" }\n" +
+    "allocator {\n  alloc = \"img_alloc\"\n  free  = \"img_free\"\n}\n"
+
+// A kernel's own program splitting in two, for an archive the kernel links.
+private val frk_program: string = raw"""
+    import sysl.process.{InChild, InParent, exit_now, fork}
+
+    @export("split")
+    split() -> int
+        fork() match
+            Ok(InChild) -> exit_now(0)
+            Ok(InParent(child)) -> if child.wait().is_ok() then 0 else 1
+            Err(_) -> 2
+
+    @export("img_alloc")
+    img_alloc(n: usize, a: usize) -> *u8 = ptr_cast(usize(0x4100_0000))
+
+    @export("img_free")
+    img_free(p: *u8, n: usize, a: usize) = ()
+    """
+
+// The four hooks `split` reaches, as a kernel would answer them: the two of this item, and the wait and
+// signal a `Spawned`'s destructor takes.
+private val frk_hooks: string = raw"""
+    @export("sysl_proc_fork")
+    k_fork() -> i64 = 7
+
+    @export("sysl_proc_exit_now")
+    k_exit_now(code: int) -> never
+        loop
+            ()
+
+    @export("sysl_proc_wait")
+    k_wait(pid: i64, started: i64, timeout_ms: i64, how: *int, value: *int) -> int = 0
+
+    @export("sysl_proc_kill")
+    k_kill(pid: i64, signal: int) -> int = 0
+    """
+
+private frk_build_c(program: string, manifest: string) -> (int, string)
+    val root = lbr_tree(lbr_two("main.sysl", program, "package.hocon", manifest))
+    val said = lbr_cli(["sysl", "build-c", "--target", frk_target, "-o", s"$root/img.a", root])
+
+    lbr_drop([root])
+    said
+end frk_build_c
+
+@test("a freestanding program that forks with no hook answered is refused, naming every hook it reached")
+frk_unanswered_hooks_are_refused()
+    if !lbr_ready() then return
+
+    val (code, said) = frk_build_c(frk_program, frk_manifest)
+
+    assert(code != 0, "built with the fork hooks unanswered")
+    assert(said.contains(s"error: this program reaches 'sysl.process', and '$frk_target' has no " +
+        "operating system under it for the standard library to answer a process or a user with, so " +
+        "the program answers it: define 'sysl_proc_exit_now', 'sysl_proc_fork', 'sysl_proc_kill', " +
+        "'sysl_proc_wait' with '@export'"), said)
+    assert(!said.contains("undefined symbol"), said)
+end frk_unanswered_hooks_are_refused
+
+@test("a freestanding program answering the fork hooks itself builds")
+frk_answered_hooks_build()
+    if !lbr_ready() then return
+
+    val (code, said) = frk_build_c(frk_program + frk_hooks, frk_manifest)
+
+    assert(code == 0, said)
+end frk_answered_hooks_build
+
+@test("fork is refused on a machine its manifest says is not POSIX, as the whole module is")
+frk_not_posix_is_refused()
+    if !lbr_ready() then return
+
+    val (code, said) = frk_build_c(frk_program + frk_hooks, frk_manifest +
+        s"targets {\n  $frk_target { capabilities { posix = false } }\n}\n")
+
+    assert(code != 0, "built fork on a machine declared not POSIX")
+    assert(said.contains("this reaches 'sysl.process', which requires 'posix'"), said)
+end frk_not_posix_is_refused
