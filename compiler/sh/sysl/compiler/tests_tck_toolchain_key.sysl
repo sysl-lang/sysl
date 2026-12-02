@@ -505,6 +505,69 @@ tck_va_answer_per_clang()
     assert_eq(third, ir)
 end tck_va_answer_per_clang
 
+// A `clang` in a fresh directory whose `-###` lists one feature, `+tck`, and whose `-emit-llvm` text
+// lays data out as `e-tck`; it runs the real one otherwise.
+private tck_feature_clang() -> string
+    val dir = lbr_temp("sysl-tck-feat")
+    val at = s"$dir/clang"
+
+    write_text(at, "#!/bin/sh\n" +
+                   "if [ \"$1\" = --version ]; then echo 'clang version 99.0.0 (tck features)'; exit 0; fi\n" +
+                   "for a in \"$@\"; do\n" +
+                   "  if [ \"$a\" = '-###' ]; then echo ' \"clang\" \"-cc1\" \"-target-feature\" \"+tck\"' >&2; exit 0; fi\n" +
+                   "  if [ \"$a\" = -emit-llvm ]; then echo 'target datalayout = \"e-tck\"'; exit 0; fi\n" +
+                   "done\n" +
+                   "exec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", at], "", [], true).unwrap()
+    at
+end tck_feature_clang
+
+@test("the processor's feature list is asked again when the PATH finds another clang")
+tck_features_per_clang()
+    if !tck_ready() then return
+
+    val fake = tck_feature_clang()
+    val search = env_get("PATH").unwrap_or("")
+    val t = host_target()
+    val first = processor_features(t).unwrap()
+
+    tck_setenv("PATH", s"${parent_of(fake).unwrap()}:$search")
+
+    val second = processor_features(t).unwrap()
+
+    tck_setenv("PATH", search)
+
+    val third = processor_features(t).unwrap()
+
+    lbr_drop([parent_of(fake).unwrap()])
+    assert(!join(first.view(), " ").contains("+tck"), "the real clang's list")
+    assert_eq(join(second.view(), " "), "+tck")
+    assert_eq(join(third.view(), " "), join(first.view(), " "))
+end tck_features_per_clang
+
+@test("the data layout is asked again when the PATH finds another clang")
+tck_layout_per_clang()
+    if !tck_ready() then return
+
+    val fake = tck_feature_clang()
+    val search = env_get("PATH").unwrap_or("")
+    val t = host_target()
+    val first = clang_layout("clang", t)
+
+    tck_setenv("PATH", s"${parent_of(fake).unwrap()}:$search")
+
+    val second = clang_layout("clang", t)
+
+    tck_setenv("PATH", search)
+
+    val third = clang_layout("clang", t)
+
+    lbr_drop([parent_of(fake).unwrap()])
+    assert(first.starts_with("target datalayout = ") && !first.contains("e-tck"), first)
+    assert_eq(second, "target datalayout = \"e-tck\"")
+    assert_eq(third, first)
+end tck_layout_per_clang
+
 // The LLVM Homebrew installs beside Apple's clang, where it is one and says something else.
 private tck_second_llvm() -> Option[string]
     val brew = "/opt/homebrew/opt/llvm/bin/clang"
