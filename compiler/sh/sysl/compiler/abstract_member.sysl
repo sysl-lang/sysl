@@ -307,7 +307,7 @@ call_bound_method(cx: &Analyzer, span: Span, receiver: TExpr, subject: Type, nam
             if i < own.len() && own[i] != Unknown then
                 solved = joined_bindings(solved, one_binding(m.tparams[i], own[i]))
 
-        held_to_call_bounds(cx, scope, span, s"${tr.name}.$name", m, solved)
+        held_to_own_bounds(cx, scope, span, s"${tr.name}.$name", m, solved)
     end if
 
     // **Each argument is held to its parameter once the member's own parameters are solved**, and
@@ -399,17 +399,21 @@ private is_own_pack(t: TypeRef, tpacks: Buf[string]) -> bool = *t.kind match
     PackType(n) -> holds_string(tpacks, n)
     _ -> false
 
-// One binding, as a list of one.
-// **A callable at a bare-arrow parameter is held to what the parameter wrote at the definition**,
-// once the call has settled the member's own parameters: `s.fold(0, (a: string, n) -> 1)` through
-// `[S: Sequence[int]]` is wrong whatever `S` turns out to be, since the trait alone says `fold` passes
-// an `A` there and the `0` said `A` is an `int`. Left to the instantiation it was told against the
-// concrete member instead, or -- for a generic nothing instantiates -- never.
+// **What a call through a bound hands the member's own parameters is held to their bounds at the
+// definition**, once the call has settled them, with `Self` -- and every projection of it -- standing
+// for the bounded parameter itself: `s.fold(0, (a: string, n) -> 1)` through `[S: Sequence[int]]` is
+// wrong whatever `S` turns out to be, since the trait alone says `fold` passes an `A` there and the
+// `0` said `A` is an `int`; and `it.apply((s: string) -> 1)` through `[I: It]`, against
+// `apply[U, F: Fn1[Self::Item, U]]`, is wrong because `I::Item` is a type of its own that no closure
+// declared over `string` takes. Left to the instantiation it was told against the concrete member
+// instead -- at the one type that happened to disagree, never at one that happened to agree -- or,
+// for a generic nothing instantiates, never.
 //
 // A bound still naming something the call did not settle is passed over: the instantiation, which
-// knows it, is where that is asked.
-private held_to_call_bounds(cx: &Analyzer, scope: Scope, span: Span, what: string, m: MethodDecl,
-                            solved: Buf[Binding])
+// knows it, is where that is asked. A member's condition (`where Self: …`) is not one of these; the
+// call asked it already (`bound_meets_condition`).
+private held_to_own_bounds(cx: &Analyzer, scope: Scope, span: Span, what: string, m: MethodDecl,
+                           solved: Buf[Binding])
     var terms = solved
 
     for tparam in m.tparams
@@ -417,11 +421,11 @@ private held_to_call_bounds(cx: &Analyzer, scope: Scope, span: Span, what: strin
             terms = joined_bindings(terms, one_binding(tparam, Unknown))
 
     for nb in m.bounds
-        if !is_call_bound(nb.name) then continue
+        if !holds_string(m.tparams, nb.name) then continue
 
         val arg = bound_type(terms, nb.name)
 
-        if arg.is_none() || arg.unwrap() == Unknown || stands_for_itself(arg.unwrap()) then continue
+        if arg.is_none() || mentions_unknown(arg.unwrap()) then continue
 
         for want in nb.bounds
             val tr = bound_on(cx.an, scope, want, terms, arg.unwrap())
@@ -430,9 +434,16 @@ private held_to_call_bounds(cx: &Analyzer, scope: Scope, span: Span, what: strin
             for t in tr.args
                 if mentions_unknown(t) then open = true
 
-            if !open && !satisfies(cx.an, tr, arg.unwrap()) then
-                call_bound_unmet(cx.an, cx.scope, span, what, tr, arg.unwrap(), true)
-end held_to_call_bounds
+            for item in tr.assocs
+                if mentions_unknown(item.1) then open = true
+
+            if open || satisfies(cx.an, tr, arg.unwrap()) then continue
+
+            if is_call_bound(nb.name) then call_bound_unmet(cx.an, cx.scope, span, what, tr, arg.unwrap(), true)
+            else report_unmet(cx.an, cx.scope, span, what, nb.name, tr, arg.unwrap(), "type parameter", true)
+        end for
+    end for
+end held_to_own_bounds
 
 private one_binding(name: string, t: Type) -> Buf[Binding]
     var out: Buf[Binding] = buf()
@@ -552,6 +563,22 @@ call_bound_associated(cx: &Analyzer, span: Span, subject: Type, name: string, bo
 
     for e in variadic_tail(m, args)
         ts.push(type_expr(cx, e, None))
+
+    // **The member's own parameters the list left open are read off what the arguments turned out to
+    // be**, and held to their bounds as a call through a value's bound holds them: `T.take(5)` against
+    // `take[C: Conv[Self]](c: C)` asks `int: Conv[T]`, which no `impl` for `int` answers.
+    if listed.len() < m.tparams.len()
+        var own: Buf[Binding] = buf()
+
+        for item in listed
+            own.push(item)
+
+        for i in 0..<slots.len()
+            if slots[i].is_some() && !mentions_unknown(texpr_type(ts[i])) then
+                unify(cx.an, scope, m.params[i].typ, texpr_type(ts[i]), m.tparams, &own)
+
+        held_to_own_bounds(cx, scope, span, s"${tr.name}.$name", m, joined_bindings(own, subst))
+    end if
 
     val ret =
         if m.ret_type.is_some() then
