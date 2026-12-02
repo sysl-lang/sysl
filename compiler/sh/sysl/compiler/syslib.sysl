@@ -210,22 +210,14 @@ std_artifact_path(t: Target, fingerprint: string,
         s"-O$level${pipeline_key()}${extra_flags_key()}${bounds_locations_key()}${error_traces_key()}${build_mode_key()}${codegen_features_key()}${std_dialect_key(t)}${short_strings_key()}${retain_counting_key()}${oom_std_key()}/std$SyslibExtension"
     None -> std_artifact_local()
 
-private var std_dialect_asked: string = ""
-private var std_dialect_said: string = ""
-
-// What an artifact's key owes the clang it is built with (`clang_dialect_key`), asked once per target
-// and named compiler. No clang to ask, nothing to separate: nothing is built.
-private std_dialect_key(t: Target) -> string
-    val asking = s"${t.name} ${named_cc().unwrap_or("")}"
-
-    if std_dialect_asked == asking then return std_dialect_said
-
-    std_dialect_asked = asking
-    std_dialect_said = find_clang(t, named_cc()) match
-        Ok(cc) -> clang_dialect_key(cc)
-        Err(_) -> ""
-    std_dialect_said
-end std_dialect_key
+// What an artifact's key owes the clang it is built with: the dialect it reads (`clang_dialect_key`)
+// and **which clang it is** (`toolchain_identity`, as a digest) -- an archive is bitcode under LTO, and
+// bitcode a newer LLVM wrote is unreadable to an older one's linker. No clang to ask, nothing to
+// separate: nothing is built. It is asked on every call rather than kept, since the PATH can change
+// under one process; the questions it asks of a clang are each asked once (`version_answer`).
+private std_dialect_key(t: Target) -> string = find_clang(t, named_cc()) match
+    Ok(cc) -> s"${clang_dialect_key(cc)}-cc${bytes_fingerprint(toolchain_identity(cc).bytes)}"
+    Err(_) -> ""
 
 // What `SYSL_EXTRA_CFLAGS` adds to an artifact's key: nothing where it names no flag, and a digest of
 // the flags as clang is handed them otherwise, so spacing alone does not make a second archive.

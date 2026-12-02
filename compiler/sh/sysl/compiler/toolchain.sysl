@@ -48,11 +48,83 @@ end clang_candidates
 // gate on this so they skip cleanly on a machine without a toolchain.
 clang_available() -> bool = clang_runs("clang")
 
-private clang_runs(path: string) -> bool
-    capture(path, ["--version"], "", [], true) match
-        Err(_) -> false
-        Ok(out) -> out.status.ok()
-end clang_runs
+private clang_runs(path: string) -> bool = version_answer(path).0
+
+// The file a tool name runs: a name holding a slash is that file, made absolute; a bare name is the
+// first file of that name in a PATH directory, as the shell finds it; a name found nowhere is itself.
+// No symlink is followed -- an upgrade behind a link changes what `--version` says, which is keyed
+// beside this.
+resolved_tool(name: string) -> string
+    if name.contains("/") then return absolute_path(name)
+
+    for dir in split(env_var("PATH").unwrap_or(""), ":")
+        if dir == "" then continue
+
+        val at = join_path(dir, name)
+
+        if is_file(at) then return absolute_path(at)
+
+    name
+end resolved_tool
+
+// **What a tool answered to `--version` and to `-print-targets`, asked once per process for each file**
+// (`resolved_tool`, so one name reached through two PATHs is two files and asked twice). Every clang
+// search, refusal and cache key reads these, so a build spawns each question once per clang rather than
+// once per search -- which is what lets every key carry the clang's identity for nothing.
+private var version_answers: Buf[(string, bool, string)] = buf()
+private var target_answers: Buf[(string, string)] = buf()
+
+// Forget every answer, as a new process would: a test that replaces a tool in place, the way an
+// upgrade does between two builds.
+forget_tool_answers()
+    version_answers = buf()
+    target_answers = buf()
+end forget_tool_answers
+
+// Whether the tool ran and exited cleanly when asked `--version`, and what it printed.
+private version_answer(path: string) -> (bool, string)
+    val at = resolved_tool(path)
+
+    for row in version_answers
+        if row.0 == at then return (row.1, row.2)
+
+    val answer = capture(path, ["--version"], "", [], true) match
+        Err(_) -> (false, "")
+        Ok(out) -> (out.status.ok(), out.text)
+
+    version_answers.push((at, answer.0, answer.1))
+    answer
+end version_answer
+
+// What a clang's `--version` printed, whole; empty where it could not be run.
+clang_version_text(path: string) -> string = version_answer(path).1
+
+// What `-print-targets` printed, or empty where it failed.
+private targets_answer(path: string) -> string
+    val at = resolved_tool(path)
+
+    for row in target_answers
+        if row.0 == at then return row.1
+
+    val said = capture(path, ["-print-targets"], "", [], true) match
+        Err(_) -> ""
+        Ok(got) -> if got.status.ok() then got.text else ""
+
+    target_answers.push((at, said))
+    said
+end targets_answer
+
+// **The C toolchain a cached artifact was made by**: the clang's file (`resolved_tool`) and the first
+// line of its `--version`, which names the release. Every cache holding bitcode or objects keys on it
+// (`toolchain_parts`, `std_artifact_path`, the C object cache): **bitcode is only readable by an LLVM
+// at least as new as the one that wrote it**, so an archive Homebrew's clang wrote, replayed to a build
+// that finds Apple's first on the PATH, fails at the link with `Unknown attribute kind`. A clang that
+// prints no version is keyed on its file alone -- still a key, and the build that follows fails or
+// succeeds on its own terms.
+//
+// The linker is not in it: what is cached is what clang made, never what the linker made of it, and
+// the linker a link uses is the one the clang drives, so a different clang is already a different key.
+toolchain_identity(cc: string) -> string = s"${resolved_tool(cc)}\n${clang_version_line(cc)}"
 
 // The back ends a clang has, as `-print-targets` lists them -- or nothing at all where it cannot be
 // run, which the caller tells apart by there being no candidate that answers.
@@ -60,18 +132,12 @@ end clang_runs
 // Each line is `    name  - Description`, and the name is the first word.
 clang_backends(path: string) -> Buf[string]
     var out: Buf[string] = buf()
+    val lines = lines_of(targets_answer(path))
 
-    capture(path, ["-print-targets"], "", [], true) match
-        Err(_) -> return out
-        Ok(got) ->
-            if !got.status.ok() then return out
+    for item in lines
+        val word = first_word(item)
 
-            val lines = lines_of(got.text)
-
-            for item in lines
-                val word = first_word(item)
-
-                if word != "" then out.push(word)
+        if word != "" then out.push(word)
 
     out
 end clang_backends
@@ -180,9 +246,7 @@ clang_too_old(path: string, said: string) -> Option[string]
 end clang_too_old
 
 // What a clang's `--version` said, first line only, or nothing where it could not be asked.
-clang_version_line(path: string) -> string = capture(path, ["--version"], "", [], true) match
-    Err(_) -> ""
-    Ok(out) -> first_line(out.text)
+clang_version_line(path: string) -> string = first_line(clang_version_text(path))
 
 private first_line(text: string) -> string
     val lines = lines_of(text)
@@ -190,20 +254,8 @@ private first_line(text: string) -> string
     if lines.is_empty() then "" else lines[0]
 end first_line
 
-private var old_answers: Buf[(string, Option[string])] = buf()
-
-// The refusal of this clang, asked once per path.
-private refusal_of(path: string) -> Option[string]
-    for row in old_answers
-        if row.0 == path then return row.1
-
-    val answer = capture(path, ["--version"], "", [], true) match
-        Err(_) -> None
-        Ok(out) -> clang_too_old(path, out.text)
-
-    old_answers.push((path, answer))
-    answer
-end refusal_of
+// The refusal of this clang, read off the one `--version` asked of it.
+private refusal_of(path: string) -> Option[string] = clang_too_old(path, clang_version_text(path))
 
 private not_too_old(path: string) -> Result[string, string] = refusal_of(path) match
     Some(why) -> Err(why)

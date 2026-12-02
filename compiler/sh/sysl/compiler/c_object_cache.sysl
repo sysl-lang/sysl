@@ -4,7 +4,6 @@ import sysl.buf.{Buf, buf}
 import sysl.container.{Set, set}
 import sysl.env.get as env_var
 import sysl.slices.sort
-import sysl.process.capture
 import sysl.fs.{current_dir, make_dir_all, read_bytes, read_text, remove_file, write_bytes,
                 write_bytes_atomic, write_text_atomic}
 import sysl.text.{from_utf8_unchecked, join, split, Search}
@@ -23,8 +22,8 @@ import sysl.text.{from_utf8_unchecked, join, split, Search}
 // **A wrong key is a stale object linked into a program, which is worse than a slow build**, so
 // everything that can reach the bytes is in it:
 //
-//   - the **C compiler**: the path it was run as and what its `--version` says, which names the
-//     release and the directory it was installed in. `--cc`, and the NDK or wasi-sdk clang the
+//   - the **C compiler**: the path it was run as, the file that path finds on the PATH, and what its
+//     `--version` says, which names the release and the directory it was installed in. `--cc`, and the NDK or wasi-sdk clang the
 //     environment chose, are therefore both here without being named.
 //   - **every argument it was given**: the target triple, the optimization level, the machine flags,
 //     `SYSL_EXTRA_CFLAGS`, the headers and macros the command line supplied, a `pkg-config` probe's
@@ -74,11 +73,6 @@ private var c_object_home: string = ""
 // last cleared -- what a test observes rather than a clock.
 private var c_object_hits: int = 0
 private var c_object_compiled: int = 0
-
-// The last C compiler asked for its version, and what it said -- one question per compiler per
-// process, a build compiling many files with one clang.
-private var cc_asked: string = ""
-private var cc_said: string = ""
 
 // Keep the cache's objects under `dir` rather than the machine's cache directory, or go back to the
 // machine's with `None`.
@@ -285,7 +279,7 @@ unit_object_key(cc: string, ir: string, args: Buf[string]) -> string
 
     parts.push(UnitFormat)
     parts.push(cc)
-    parts.push(cc_version(cc))
+    parts.push(cc_part(cc))
     parts.push(build_environment())
     parts.push(join(args.view(), "\0"))
 
@@ -453,7 +447,7 @@ private first_key(cc: string, src: string, args: Buf[string]) -> string
 
     parts.push(Format)
     parts.push(cc)
-    parts.push(cc_version(cc))
+    parts.push(cc_part(cc))
     parts.push(build_environment())
     parts.push(src)
     parts.push(join(args.view(), "\0"))
@@ -502,17 +496,11 @@ private file_digest(f: string) -> string = read_bytes(f) match
     Ok(bytes) -> s"${bytes.len}:${bytes_fingerprint(bytes)}"
     Err(_) -> ""
 
-// What the C compiler says it is. A compiler that will not say is keyed on its path alone, which is
-// still a key: the compilation that follows fails in its own words.
-private cc_version(cc: string) -> string
-    if cc_asked == cc then return cc_said
-
-    cc_said = capture(cc, ["--version"], "", [], true) match
-        Ok(out) -> out.text
-        Err(_) -> ""
-    cc_asked = cc
-    cc_said
-end cc_version
+// The C compiler: the file it runs (`resolved_tool`, so a bare `clang` is the one the PATH finds) and
+// all its `--version` says, asked once per process (`clang_version_text`). A compiler that will not
+// say is keyed on its file alone, which is still a key: the compilation that follows fails in its own
+// words.
+private cc_part(cc: string) -> string = s"${resolved_tool(cc)}\n${clang_version_text(cc)}"
 
 // Whether any argument names a directory or file relative to the working directory.
 names_relative_directory(args: Buf[string]) -> bool

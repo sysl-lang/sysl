@@ -99,6 +99,10 @@ everything that can affect its bytes:
 
 - the compiler's build, the target, what the target provides, the allocator, the optimization level
   and `--cc`;
+- **the clang the build uses** — the file it runs, as the `PATH` finds it, and the first line of its
+  `--version` — so another clang first on the `PATH`, another named by `--cc`, or one upgraded in place
+  is another key. The standard module's artifact and the C object cache are keyed on it too: bitcode
+  one LLVM wrote under `--lto` is never handed to a link through an older one;
 - every source file of the program, of every package and of every `--lib` root, the C and headers
   beside them, and where each tree is;
 - **every file the build's C read, wherever it is** — a header in an `--include-path` directory,
@@ -137,7 +141,8 @@ rather than run.
 (`sysl run p -- a` and `sysl run p -- b` run one binary twice), `-o`, `-v`, `--explain-escapes`,
 `--explain-borrows` and `--explain-checks` (a run that asks for a report compiles again), `SYSL_TIMINGS`, `SYSL_CODEGEN_UNITS` (how many pieces the
 program is compiled in, not what it is), and where the caches and the library are (`HOME`,
-`XDG_CACHE_HOME`, `PATH`, the spelling of `SYSL_LIB` — the library's contents are keyed).
+`XDG_CACHE_HOME`, `PATH`, the spelling of `SYSL_LIB` — the library's contents are keyed, and so is
+the clang a `PATH` finds).
 
 **What the key does not watch is the toolchain's own installation**: a library added to the
 linker's built-in directories ahead of another one there. That is an install of the toolchain or the
