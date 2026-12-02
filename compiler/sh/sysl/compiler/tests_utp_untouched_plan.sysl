@@ -1,0 +1,283 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// What `untouched_by` answers is read off a plan laid out once per summary (`plan_of`): each body's
+// callees and callers by number, each root and given type by its number among their mangled names, and
+// what each given type may free (`given_frees`), read once for every question. A question then
+// clears the bodies from a worklist rather than sweeping all of them until nothing moves, and the
+// types of a body's nodes are judged through a memo (`DropMemo`). Every answer must be the one the
+// sweep and the walks gave, so each cell here is a call made while a view is live (`checks.sysl`'s
+// `ref_call`), accepted or refused on what the callee may let go of:
+//
+// - how far a write is from the call: the callee itself, or the end of a chain of thirty calls, so
+//   losing the bit has to travel the whole chain back;
+// - a cycle of calls: none of its members writes (the greatest fixed point keeps them all cleared),
+//   or one does (every member loses);
+// - two questions in one program about two types, asked in both orders, each over a callee that
+//   writes only the other type: an answer judged for one question must not leak into the next;
+// - what a given count frees: an object behind a reference holding the type by value, the same two
+//   references deep, an object holding nothing of it, and a string, whose bytes hold nothing.
+//
+// A write through a `*Vm` is a write of a place holding everything a `Vm` holds, which is never
+// cleared for a view of anything a `Vm` holds, so every accepted cell's callee is handed a holder of
+// nothing the view reads.
+//
+// Not here: a callee the summary does not hold (a foreign function the program declares), which the
+// check reads apart from the summary before asking it -- `tests_mwr_may_write.sysl` has those.
+
+private utp_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end utp_ready
+
+private utp_head() -> string = """
+    import sysl.buf.{Buf, buf}
+
+    struct Cell
+        xs: Buf[int]
+
+    struct Count
+        n: int
+
+    struct Outer
+        inner: &Cell
+
+    struct Nums
+        xs: Buf[int]
+
+    struct Labels
+        names: Buf[string]
+
+    struct Holder
+        count: &Count
+        name: string
+
+    struct State
+        xs: Buf[int]
+
+    struct Vm
+        state: State
+        labels: Buf[string]
+        cell: &Cell
+        count: &Count
+        outer: &Outer
+        name: string
+
+    find(vm: *Vm) -> Option[*Vm] = if vm.state.xs.len() > 0 then Some(vm) else None
+
+    total(s: []const int) -> int
+        var t = 0
+
+        for x in s
+            t += x
+
+        t
+
+    three() -> Buf[int]
+        var out = buf[int]()
+
+        out.push(1)
+        out.push(2)
+        out.push(3)
+        out
+
+    words() -> Buf[string]
+        var out = buf[string]()
+
+        out.push("a")
+        out.push("b")
+        out
+
+    fresh_vm() -> Vm = Vm(State(three()), words(), Cell(three()), Count(1), Outer(Cell(three())), "vm")
+
+    """
+
+private utp_program(body: string) -> string = utp_head() + body + "\nmain()\n    run()\n"
+
+private utp_root(text: string) -> string
+    val root = make_temp_dir("sysl-utp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+
+// What analysing a program said, all of it.
+private utp_said(text: string) -> string
+    val root = utp_root(text)
+
+    val out = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end utp_said
+
+// What a program printed at `-O0`, with what the counted heap said on stderr.
+private utp_ran(text: string) -> string
+    val root = utp_root(text)
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, "0", Some(exe))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text + out.err.unwrap_or("")
+end utp_ran
+
+private utp_accepted(body: string, printed: string)
+    val text = utp_program(body)
+    val out = utp_said(text)
+
+    assert(!out.contains("error"), s"expected no complaint, got: $out")
+    assert_eq(utp_ran(text), printed)
+
+private utp_refused(body: string, callee: string, written: string)
+    val out = utp_said(utp_program(body))
+    val said = s"and '$callee' may write a '$written'"
+
+    assert(out.contains(said), s"expected '$said' in: $out")
+
+// A view of `vm.state.xs`, live to the end of `run`, with the call between its taking and its use.
+private utp_xs_view(call: string) -> string =
+    "run()\n    var vm = fresh_vm()\n    val p = find(&vm).unwrap()\n    val v = p.state.xs.view_mut()\n" +
+    s"    $call\n    v[0] = 4\n    print(total(v))\n"
+
+// `c1` calling `c2` ... calling `c<n>`, whose body is `last`.
+private utp_chain(n: int, last: string) -> string
+    var out = ""
+
+    for i in 1..<n
+        out = out + s"c$i(vm: *Vm)\n    c${i + 1}(vm)\n\n"
+
+    out + s"c$n(vm: *Vm)\n$last\n"
+end utp_chain
+
+// The same over a `&Count`, which holds nothing of the viewed type, ending in a read of it.
+private utp_counted_chain(n: int) -> string
+    var out = ""
+
+    for i in 1..<n
+        out = out + s"c$i(c: &Count)\n    c${i + 1}(c)\n\n"
+
+    out + s"c$n(c: &Count)\n    if c.n > 5 then panic(\"big\")\n"
+end utp_counted_chain
+
+// -- how far the write is ---------------------------------------------------------------------------
+
+@test("a call whose callee writes the buffer's type is refused, directly and thirty calls down")
+utp_chain_refused()
+    if !utp_ready() then return
+
+    utp_refused(utp_chain(1, "    vm.state.xs = buf()\n") + utp_xs_view("c1(p)"), "c1", "Buf[int]")
+    utp_refused(utp_chain(30, "    vm.state.xs = buf()\n") + utp_xs_view("c1(p)"), "c1", "Buf[int]")
+
+@test("a call whose chain of thirty calls ends in a read is accepted, from every link")
+utp_chain_accepted()
+    if !utp_ready() then return
+
+    val chain = utp_counted_chain(30)
+
+    utp_accepted(chain + utp_xs_view("c1(p.count)"), "9\n")
+    utp_accepted(chain + utp_xs_view("c17(p.count)"), "9\n")
+
+// -- a cycle ------------------------------------------------------------------------------------------
+
+private utp_cycle(writes: bool) -> string =
+    "ping(vm: *Vm, n: int)\n    if n > 0 then pong(vm, n - 1)\n\n" +
+    "pong(vm: *Vm, n: int)\n" + (if writes then "    if n == 99 then vm.state.xs = buf()\n" else "") +
+    "    if n > 0 then ping(vm, n - 1)\n\n"
+
+@test("a cycle of calls none of which writes the buffer's type is accepted")
+utp_cycle_accepted()
+    if !utp_ready() then return
+
+    utp_accepted(utp_cycle(false) + utp_xs_view("ping(p, 6)"), "9\n")
+    utp_accepted(utp_cycle(false) + utp_xs_view("pong(p, 6)"), "9\n")
+
+@test("a cycle of calls one of which writes the buffer's type is refused, from every member")
+utp_cycle_refused()
+    if !utp_ready() then return
+
+    utp_refused(utp_cycle(true) + utp_xs_view("ping(p, 6)"), "ping", "Buf[int]")
+    utp_refused(utp_cycle(true) + utp_xs_view("pong(p, 6)"), "pong", "Buf[int]")
+
+// -- two questions in one program -----------------------------------------------------------------
+
+// Each writer is handed a holder of one type alone.
+private utp_two_writers() -> string =
+    "relabel(l: *Labels)\n    l.names = words()\n\nrefill(n: *Nums)\n    n.xs = three()\n\n" +
+    "run()\n    var nums = Nums(three())\n    var labels = Labels(words())\n"
+
+private utp_xs_across(call: string) -> string =
+    s"    val v = nums.xs.view_mut()\n    $call\n    v[0] = 4\n    print(total(v))\n"
+
+private utp_names_across(call: string) -> string =
+    s"    val w = labels.names.view_mut()\n    $call\n    print(w.len)\n"
+
+@test("two views of two types, each across a callee writing only the other, are accepted in either order")
+utp_two_questions()
+    if !utp_ready() then return
+
+    // A view lives to the end of its block, so each is taken in a function of its own; the questions
+    // are asked in the order the functions are declared.
+    val writers = "relabel(l: *Labels)\n    l.names = words()\n\nrefill(n: *Nums)\n    n.xs = three()\n\n"
+    val xs = "look_xs(nums: *Nums, labels: *Labels)\n" + utp_xs_across("relabel(labels)") + "\n"
+    val names = "look_names(nums: *Nums, labels: *Labels)\n" + utp_names_across("refill(nums)") + "\n"
+    val run = "run()\n    var nums = Nums(three())\n    var labels = Labels(words())\n\n" +
+              "    look_xs(&nums, &labels)\n    look_names(&nums, &labels)\n"
+
+    utp_accepted(writers + xs + names + run, "9\n2\n")
+    utp_accepted(writers + names + xs + run, "9\n2\n")
+
+@test("each of the two callees is still refused across a view of the type it writes")
+utp_two_questions_refused()
+    if !utp_ready() then return
+
+    utp_refused(utp_two_writers() + utp_xs_across("refill(&nums)"), "refill", "Buf[int]")
+    utp_refused(utp_two_writers() + utp_names_across("relabel(&labels)"), "relabel", "Buf[string]")
+
+// -- what a given count frees ---------------------------------------------------------------------
+
+@test("overwriting a reference whose object holds the buffer's type is refused, one and two references deep")
+utp_given_reaches_refused()
+    if !utp_ready() then return
+
+    utp_refused("swap_cell(vm: *Vm)\n    vm.cell = Cell(three())\n\n" + utp_xs_view("swap_cell(p)"),
+                "swap_cell", "Buf[int]")
+    utp_refused("swap_outer(vm: *Vm)\n    vm.outer = Outer(Cell(three()))\n\n" + utp_xs_view("swap_outer(p)"),
+                "swap_outer", "Buf[int]")
+
+@test("overwriting a reference whose object holds nothing of the buffer's type, or a string, is accepted")
+utp_given_clear_accepted()
+    if !utp_ready() then return
+
+    val head = "swap_count(h: *Holder)\n    h.count = Count(2)\n\nrename(h: *Holder)\n    h.name = \"other\"\n\n" +
+               "run()\n    var nums = Nums(three())\n    var holder = Holder(Count(1), \"h\")\n"
+
+    utp_accepted(head + utp_xs_across("swap_count(&holder)"), "9\n")
+    utp_accepted(head + utp_xs_across("rename(&holder)"), "9\n")
