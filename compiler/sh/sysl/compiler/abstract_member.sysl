@@ -343,7 +343,8 @@ call_bound_method(cx: &Analyzer, span: Span, receiver: TExpr, subject: Type, nam
             None -> ts[i + 1] = bound_default(cx, span, scope, settled, m, i, want)
 
     val ret =
-        if m.ret_type.is_some() then declared_result_type(Some(resolve_result(cx.an, scope, m.ret_type.unwrap(), solved)))
+        if m.ret_type.is_some() then
+            declared_result_type(Some(walk_bounded(cx, resolve_result(cx.an, scope, m.ret_type.unwrap(), solved))))
         else Unit
 
     cx.an.uses(fname)
@@ -553,12 +554,21 @@ call_bound_associated(cx: &Analyzer, span: Span, subject: Type, name: string, bo
         ts.push(type_expr(cx, e, None))
 
     val ret =
-        if m.ret_type.is_some() then declared_result_type(Some(resolve_result(cx.an, scope, m.ret_type.unwrap(), terms)))
+        if m.ret_type.is_some() then
+            declared_result_type(Some(walk_bounded(cx, resolve_result(cx.an, scope, m.ret_type.unwrap(), terms))))
         else Unit
 
     cx.an.uses(s"${tr.name}.$name")
     TExpr(span, TCall(s"${tr.name}.$name", ts, ret, false))
 end call_bound_associated
+
+// **A parameter a bound's result hands back carries the parameter's own bounds**, as the parameter
+// does everywhere else in the walk. A bound that names its own parameter -- `[U: Conv[U]]` -- was
+// resolved with that parameter standing bound-free, which is what stops the resolution going round,
+// so `x.conv()` would answer a `U` that licenses nothing and `x.conv().conv()` would be refused. The
+// walk's own binding of each parameter is put back in.
+private walk_bounded(cx: &Analyzer, t: Type) -> Type =
+    if mentions_abstract(t) then subst_params(cx.an, t, cx.subst) else t
 
 // `T.f` -- a member selected from a type **parameter's own name**, where the parameter stands for
 // itself. What a bound licenses under the type's name is an associated function, so the parentheses
@@ -614,7 +624,8 @@ read_bound_property(cx: &Analyzer, span: Span, receiver: TExpr, subject: Type, n
 
     val scope = trait_scope_of(cx.an, tr.name)
     val ret =
-        if m.ret_type.is_some() then declared_result_type(Some(resolve_result(cx.an, scope, m.ret_type.unwrap(), subst)))
+        if m.ret_type.is_some() then
+            declared_result_type(Some(walk_bounded(cx, resolve_result(cx.an, scope, m.ret_type.unwrap(), subst))))
         else Unit
 
     var ts: Buf[TExpr] = buf()
