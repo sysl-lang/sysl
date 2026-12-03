@@ -270,12 +270,58 @@ end lfa_a_closure_inside_an_uninstantiated_generic_is_dropped
 
 // A name keyed under a module other than the library's: a built-in type's member over none of its types
 // names none, and one over a library type (`constslice.sysl$Embedded.find`) or a blanket
-// implementation's (`bound.`) names the library's (`symbol_module`).
+// implementation's (`bound.`) names the library's (`lfa_symbol_module`).
 private lfa_keyed_elsewhere(name: string) -> bool
-    val m = symbol_module(name)
+    val m = lfa_symbol_module(name)
 
     m != "" && m != "sysl" && !m.starts_with("sysl.")
 end lfa_keyed_elsewhere
+
+// The module a symbol of the STANDARD module's half is under: `module_of` after a blanket
+// implementation's `bound.` and each built-in type's word (`type_show.sysl`'s `mangle`) are taken off.
+// It reads only the standard module's names, none of whose modules begins with such a word; a
+// package's may (`ptr.sysl`), which is why the compiler never reads a module back out of a symbol.
+private lfa_symbol_module(name: string) -> string
+    var rest = if name.starts_with("bound.") then name[6..<name.bytes.len] else name
+
+    loop
+        val word = lfa_type_word(rest)
+
+        if word == 0 then return module_of(rest)
+
+        rest = rest[word..<rest.bytes.len]
+end lfa_symbol_module
+
+// How many bytes of `name` a type constructor's word and its dot take, or 0 where it starts with none.
+private lfa_type_word(name: string) -> usize
+    for word in ["constslice.", "slice.", "constnnptr.", "nnptr.", "constptr.", "ptr.", "sync.", "ref.", "weak.",
+                 "volatile."]
+        if name.starts_with(word) then return word.bytes.len
+
+    // `arr<n>.` and `vec<n>.`: an array's or a vector's length, in digits.
+    if !name.starts_with("arr") && !name.starts_with("vec") then return 0
+
+    val b = name.bytes
+    var i = 3usize
+
+    while i < b.len && b[i] >= u8('0') && b[i] <= u8('9')
+        i += 1
+
+    if i > 3 && i < b.len && b[i] == u8('.') then i + 1 else 0
+end lfa_type_word
+
+@test("a standard module symbol is read as its module through a blanket word and a built-in type's")
+lfa_a_std_symbol_reads_as_its_module()
+    assert_eq(lfa_symbol_module("sysl.buf$Buf.int.push"), "sysl.buf")
+    assert_eq(lfa_symbol_module("bound.sysl$Integer.debug.long"), "sysl")
+    assert_eq(lfa_symbol_module("constslice.sysl$Embedded.find"), "sysl")
+    assert_eq(lfa_symbol_module("slice.sysl.buf$Buf.int.first"), "sysl.buf")
+    assert_eq(lfa_symbol_module("constnnptr.ref.weak.sysl$Node.next"), "sysl")
+    assert_eq(lfa_symbol_module("arr16.vec4.sysl$Lane.sum"), "sysl")
+    // Over no declared type, and a C function: no module at all.
+    assert_eq(lfa_symbol_module("constslice.int.contains"), "")
+    assert_eq(lfa_symbol_module("sysl_stdout_write"), "")
+end lfa_a_std_symbol_reads_as_its_module
 
 // Every symbol is one of the library's own modules', a built-in type's member is the library's too,
 // a closure's key is never here, and more than one module contributed.

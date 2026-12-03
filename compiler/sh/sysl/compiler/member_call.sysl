@@ -2138,10 +2138,15 @@ bind_member_args(cx: &Analyzer, span: Span, shown: string, m: MethodDecl,
     Some(thunked(m.params, slots))
 end bind_member_args
 
-// Whether a parameter's type is written `&sync …`.
-private sync_ref_written(t: TypeRef) -> bool = *t.kind match
+// Whether a parameter's type means `&sync …`: written so, or reached through an alias, which the
+// declaration's check recorded (`Analysis.sync_bounded`).
+private sync_ref_param(cx: &Analyzer, p: Param) -> bool = *p.typ.kind match
     RefType(_, sync, _) -> sync
-    _ -> false
+    _ -> cx.an.sync_bounded.has(bounded_param_key(p))
+
+// A `@bounded` parameter as `Analysis.sync_bounded` names it: where it is written, its name and its
+// spelling, which is the same in every lowered copy of the declaration.
+bounded_param_key(p: Param) -> string = s"${p.span.start}:${p.span.end}:${p.name}:${type_text(p.typ)}"
 
 // Records where each argument at one of a callee's `@scoped` or `@bounded` parameters was written,
 // before any of them is read: the closure literal written there is lowered while it is read, and that
@@ -2168,9 +2173,9 @@ note_scoped_args(cx: &Analyzer, marks: FuncMarks, params: Buf[Param], slots: Buf
             cx.an.scoped_args.add(key)
 
             // A closure there is lent only where it may run in another domain: at a `@scoped` parameter,
-            // which implies `@crossing`, and at a `@bounded` one written `&sync`. Any other `@bounded`
-            // parameter runs where the call runs.
-            if holds_string(marks.scoped, name) || sync_ref_written(params[i].typ)
+            // which implies `@crossing`, and at a `@bounded` one that is `&sync`, however it is spelled.
+            // Any other `@bounded` parameter runs where the call runs.
+            if holds_string(marks.scoped, name) || sync_ref_param(cx, params[i])
                 cx.an.crossing_args.add(key)
             else cx.an.crossing_args.remove(key)
         else

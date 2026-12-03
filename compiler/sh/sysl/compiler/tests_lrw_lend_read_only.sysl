@@ -333,7 +333,7 @@ lrw_written_elements()
         scope((s) -> s.spawn(() ->
             b[0] = 2
             b[0]).join())
-        """, "this '=' writes memory a raw pointer leads to that 'b' reaches, and 'b' is lent to the threads")
+        """, "this '=' writes 'b[0]', which 'b' reaches, and 'b' is lent to the threads")
 
 @test("lrw_ a string field of a lent struct, assigned in a child, is refused")
 lrw_string_field()
@@ -346,7 +346,7 @@ lrw_string_field()
         val l: &Label = Label("a")
 
         scope((s) -> s.spawn(() -> l.text = "b").join())
-        """, lrw_child_tail("'='", "a field of a 'Label'", "l", "a 'Label'"))
+        """, lrw_child_tail("'='", "'l.text', a field of a 'Label'", "l", "a 'Label'"))
 
 // The view itself is a borrowed origin, written under `docs/design/scope.md`'s rule as before; what its
 // references reach is lent.
@@ -358,7 +358,7 @@ lrw_view_of_references()
         val refs: []&Ty = held.view_mut()
 
         scope((s) -> s.spawn(() -> refs[0].name = "n").join())
-        """, lrw_child_tail("'='", "a field of a 'Ty'", "refs", "a 'Ty'"))
+        """, lrw_child_tail("'='", "'refs[0].name', a field of a 'Ty'", "refs", "a 'Ty'"))
 
     // Storage behind a reference is lent: the slots of a lent buffer's core.
     lrw_refused(lrw_tree() + raw"""
@@ -376,7 +376,7 @@ lrw_view_beside_ref()
         val p = Pair(nums[..], tb.types.get("a").unwrap())
 
         scope((s) -> s.spawn(() -> p.ty.name = "w").join())
-        """, lrw_child_tail("'='", "a field of a 'Ty'", "p", "a 'Ty'"))
+        """, lrw_child_tail("'='", "'p.ty.name', a field of a 'Ty'", "p", "a 'Ty'"))
 
 @test("lrw_ an implementation behind a lent trait object, or a lent closure, that writes the graph is refused")
 lrw_erased_writes()
@@ -494,7 +494,10 @@ lrw_build_modes()
     if xvr_no_library() || !clang_available() then return
 
     // A library's type is shown with its module.
-    val said = "Node' that 'n' reaches, which this scope lends to the thread spawned at"
+    val said = "Node' that 'n' reaches and which this scope lends to the thread spawned at"
+
+    // Named by the place written, in every mode.
+    val place = "this '+=' writes 'n.v', a field of a '"
 
     // A test build.
     var tested = lrw_main(lrw_lending_lib() + "@export(\"lrw_bump\")\nexported(n: &Node) -> int = bump(n)\n")
@@ -505,7 +508,7 @@ lrw_build_modes()
     val in_test = lrw_cli(["sysl", "test", t])
 
     remove_dir_all(t).unwrap_or(())
-    assert(in_test.0 != 0 && in_test.1.contains(said), in_test.1)
+    assert(in_test.0 != 0 && in_test.1.contains(said) && in_test.1.contains(place), in_test.1)
 
     // A library.
     val l = replace_all(make_temp_dir("sysl-lrw").unwrap(), "//", "/")
@@ -516,14 +519,14 @@ lrw_build_modes()
     val in_lib = lrw_cli(["sysl", "build-lib", l])
 
     remove_dir_all(l).unwrap_or(())
-    assert(in_lib.0 != 0 && in_lib.1.contains(said), in_lib.1)
+    assert(in_lib.0 != 0 && in_lib.1.contains(said) && in_lib.1.contains(place), in_lib.1)
 
     // A C archive.
     val c = lrw_root(lrw_main(lrw_lending_lib() + "@export(\"lrw_bump\")\nexported(n: &Node) -> int = bump(n)\n"))
     val in_c = lrw_cli(["sysl", "build-c", c, "-o", s"$c/app.a"])
 
     remove_dir_all(c).unwrap_or(())
-    assert(in_c.0 != 0 && in_c.1.contains(said), in_c.1)
+    assert(in_c.0 != 0 && in_c.1.contains(said) && in_c.1.contains(place), in_c.1)
 
 @test("lrw_ in a library, a call through a lent trait object is one the check cannot see into")
 lrw_open_world()
@@ -667,3 +670,315 @@ lrw_scoped_function_lend_refuses_inside()
                 1)
             print(a)
         """, "'t' is lent to the threads of this scope")
+
+// A call to a `@bounded` function is followed into the function itself, not redirected to the closures it
+// is handed as a `@scoped` call is: its call through the parameter reaches every closure of that type the
+// program makes. That reads more than the call runs, never less, so a write the lent closure reaches --
+// in it, in its callee, in a closure it hands to a function of its own, or after the `@bounded` function
+// hands it on -- is refused at the call.
+
+private lrw_bounded_each() -> string = raw"""
+    import sysl.container.{Map, map}
+    import sysl.threads.scope
+
+    struct Tables
+        names: Map[string, int]
+
+    @bounded(job)
+    each(job: &sync Fn(usize) -> int) -> int
+        scope((s) ->
+            val h = s.spawn(() -> job(1))
+            job(0) + h.join())
+
+    lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+    """
+
+private lrw_bounded_written(rest: string)
+    lrw_refused(lrw_bounded_each() + rest, "writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lrw_ a '&sync' closure at a '@bounded' function writing what it is lent is refused at the call")
+lrw_bounded_closure_writes()
+    lrw_bounded_written(raw"""
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                t.names.put("g", int(i))
+                1)
+            print(r, t.names.len())
+        """)
+
+@test("lrw_ a callee of a closure lent at a '@bounded' function writing what it is lent is refused")
+lrw_bounded_callee_writes()
+    lrw_bounded_written(raw"""
+        store(t: &Tables, i: usize) -> int
+            t.names.put("g", int(i))
+            1
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            print(each((i) -> store(t, i)), t.names.len())
+        """)
+
+@test("lrw_ a '@bounded' function handing its closure on to one that runs it on two threads: a write is refused")
+lrw_bounded_handed_on_writes()
+    lrw_refused(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        run_both(job: &sync Fn(usize) -> int) -> int
+            scope((s) ->
+                val h = s.spawn(() -> job(1))
+                job(0) + h.join())
+
+        @bounded(job)
+        each(job: &sync Fn(usize) -> int) -> int = run_both(job)
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                t.names.put("g", int(i))
+                1)
+            print(r, t.names.len())
+        """, "writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lrw_ a lent closure handing a plain arrow or a '&sync' closure to a '@bounded' function of its own: a write there is refused")
+lrw_bounded_nested_writes()
+    lrw_bounded_written(raw"""
+        @bounded(body)
+        once(body: () -> int) -> int = body()
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                once(() ->
+                    t.names.put("g", int(i))
+                    1))
+            print(r, t.names.len())
+        """)
+    lrw_bounded_written(raw"""
+        @bounded(body)
+        inner(body: &sync Fn(usize) -> int) -> int = body(7)
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                inner((k) ->
+                    t.names.put("g", int(k + i))
+                    1))
+            print(r, t.names.len())
+        """)
+
+@test("lrw_ lent closures nested at a '@bounded' function read, and a closure of the same type elsewhere writes its own")
+lrw_bounded_reads_compile()
+    lrw_prints(lrw_bounded_each() + raw"""
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                val w = each((j) -> lookup(t, "f") + int(j))
+                w + lookup(t, "f") + int(i))
+            t.names.put("g", 2)
+            print(r, t.names.len())
+        """, "9 2\n")
+    lrw_prints(lrw_bounded_each() + raw"""
+        apply(job: &sync Fn(usize) -> int) -> int = job(3)
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) -> lookup(t, "f") + int(i))
+            val w = apply((i) ->
+                val u: &Tables = Tables(map())
+                u.names.put("g", int(i))
+                int(u.names.len()))
+            print(r, w, t.names.len())
+        """, "3 1 1\n")
+    lrw_prints(lrw_bounded_each() + raw"""
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                val m: &Tables = Tables(map())
+                m.names.put("own", int(i))
+                lookup(t, "f") + int(m.names.len()))
+            print(r, t.names.len())
+        """, "4 1\n")
+
+// -- a `&sync` callable spelled through an alias ------------------------------------------------------
+//
+// Whether a `@bounded` parameter may run in another domain is asked of what its type means, not of how it
+// is spelled: `job: Job` with `type Job = &sync Fn(usize) -> int` is lent for the call exactly as
+// `job: &sync Fn(usize) -> int` is -- through an alias of an alias and a generic alias too -- and an alias
+// of a plain `&Fn` lends nothing. `@bounded` and `@scoped` accept the aliased spelling as a call.
+
+private lrw_aliased_each(alias: string, param: string) -> string = replace_all(replace_all(raw"""
+    import sysl.container.{Map, map}
+    import sysl.threads.scope
+
+    struct Tables
+        names: Map[string, int]
+
+    ALIAS
+
+    @bounded(job)
+    each(job: PARAM) -> int
+        scope((s) ->
+            val h = s.spawn(() -> job(1))
+            job(0) + h.join())
+
+    lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+
+    main()
+        val t: &Tables = Tables(map())
+        t.names.put("f", 1)
+    """, "ALIAS", alias), "PARAM", param)
+
+private lrw_aliased_reads(alias: string, param: string)
+    lrw_prints(lrw_aliased_each(alias, param) + raw"""
+            val r = each((i) -> lookup(t, "f") + int(i))
+            t.names.put("g", 2)
+            print(r, t.names.len())
+        """, "3 2\n")
+
+@test("lrw_ a '@bounded' '&sync' callable spelled through an alias is lent for the call")
+lrw_bounded_sync_alias_lends()
+    lrw_aliased_reads("type Job = &sync Fn(usize) -> int", "Job")
+
+@test("lrw_ a '@bounded' '&sync' callable spelled through an alias of an alias is lent for the call")
+lrw_bounded_sync_alias_of_alias_lends()
+    lrw_aliased_reads("type Job = &sync Fn(usize) -> int\ntype Work = Job", "Work")
+
+@test("lrw_ a '@bounded' '&sync' callable spelled through a generic alias is lent for the call")
+lrw_bounded_sync_generic_alias_lends()
+    lrw_aliased_reads("type JobOf[T] = &sync Fn(T) -> int\ntype Same[T] = T", "Same[JobOf[usize]]")
+
+@test("lrw_ the unaliased '@bounded' '&sync' callable is lent for the call as before")
+lrw_bounded_sync_unaliased_lends()
+    lrw_aliased_reads("", "&sync Fn(usize) -> int")
+
+@test("lrw_ a '&sync' closure at an aliased '@bounded' parameter writing what it is lent is refused at the call")
+lrw_bounded_sync_alias_writes()
+    lrw_refused(lrw_aliased_each("type Job = &sync Fn(usize) -> int", "Job") + raw"""
+            val r = each((i) ->
+                t.names.put("g", int(i))
+                1)
+            print(r, t.names.len())
+        """, "writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lrw_ a '@bounded' parameter whose alias is a plain '&Fn' lends nothing, and writes its captures")
+lrw_bounded_plain_alias_lends_nothing()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        import sysl.buf.{Buf, buf}
+
+        type Each = &Fn(usize) -> unit
+        type Visit = Each
+
+        @bounded(f)
+        each(f: Visit)
+            f(0)
+            f(1)
+
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            b.push(2)
+            each((i) -> b.view_mut()[i] = 10)
+            b.push(5)
+            print(b.view()[0], b.view()[1], b.len())
+        """
+
+    assert_eq(lrw_run(text).0, "10 10 3\n")
+end lrw_bounded_plain_alias_lends_nothing
+
+@test("lrw_ a '@scoped' method whose callable is spelled through an alias is lent, and refuses a write")
+lrw_scoped_sync_alias_refuses()
+    lrw_refused(raw"""
+        import sysl.container.{Map, map}
+
+        struct Tables
+            names: Map[string, int]
+
+        type Body = &sync Fn() -> int
+
+        struct Chan
+            open: bool
+
+            @scoped(f)
+            run(*self, f: Body) -> int = f()
+
+        main()
+            var c = Chan(true)
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val a = c.run(() ->
+                t.names.put("g", 2)
+                1)
+            print(a)
+        """, "'t' is lent to the threads of this scope")
+
+@test("lrw_ '@bounded' naming a parameter whose alias is not a call is still refused")
+lrw_bounded_alias_not_a_call()
+    lrw_refused(raw"""
+        type Count = &int
+
+        @bounded(n)
+        each(n: Count) -> int = *n
+
+        main()
+            print(each(&3))
+        """, "'@bounded' names 'n', which is not a call")
+
+// -- a refused write names the place the program wrote ----------------------------------------------
+
+private lrw_place_written(body: string, part: string)
+    lrw_refused(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.scope
+
+        struct Pt
+            x: int
+
+        main()
+            var b: Buf[int] = buf()
+            b.push(1)
+            val ps: Buf[&Pt] = buf()
+            ps.push(Pt(1))
+            val p: &Pt = Pt(2)
+            val i = 0usize
+            scope((sc) ->
+                val h = sc.spawn(() -> b[0] + ps[0].x + p.x)
+        """ + body + raw"""
+                h.join())
+            print(b[0], i)
+        """, part)
+
+@test("lrw_ the scope's body writing an element of a lent 'Buf' is told 'b[0]', read off 'b'")
+lrw_body_writes_element_named()
+    lrw_place_written("        b[0] = 2\n",
+                      "this '=' writes 'b[0]', which 'b' reaches and which this scope lends to the thread spawned at")
+
+@test("lrw_ the scope's body writing a field of a lent reference is told 'p.x'")
+lrw_body_writes_field_named()
+    lrw_place_written("        p.x = 3\n",
+                      "this '=' writes 'p.x', a field of a 'Pt' that 'p' reaches and which this scope lends to the thread")
+
+@test("lrw_ the scope's body writing a field of an element of a lent 'Buf' is told 'ps[i].x'")
+lrw_body_writes_element_field_named()
+    lrw_place_written("        ps[i].x += 1\n",
+                      "this '+=' writes 'ps[i].x', a field of a 'Pt' that 'ps' reaches and which this scope lends")
+
+@test("lrw_ the scope's body writing through a view of a lent 'Buf' is told the view's element")
+lrw_body_writes_view_named()
+    lrw_place_written("        val v = b.view_mut()\n        v[0] = 4\n",
+                      "this '=' writes 'v[0]', an element of a '[]int' that 'b' reaches and which this scope lends to " +
+                      "the thread spawned at")

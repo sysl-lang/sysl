@@ -2435,7 +2435,7 @@ scope((s) -> s.spawn(() -> all[0].name = "x").join())
 ```
 
 ```error
-this '=' writes a field of a 'Node' that 'all' reaches, and 'all' is lent to the threads of this scope, which may be reading it at the same moment. Make the change after the scope returns, or build a 'Node' of the child's own and write that
+this '=' writes 'all[0].name', a field of a 'Node' that 'all' reaches, and 'all' is lent to the threads of this scope, which may be reading it at the same moment. Make the change after the scope returns, or build a 'Node' of the child's own and write that
 ```
 
 and in the scope's body, which runs beside its children, through whatever it calls:
@@ -2488,8 +2488,11 @@ val r: int = scope((s) ->
 a trait object in a library, which can be handed one whose body it never saw; a call through a
 function pointer; inline assembly that writes memory. A program sees every closure and every table it
 made, so there such a call is judged by the bodies it may run. A foreign call writes what it is handed
-a writable pointer to, and what C can call back into. An Armv6-M board, which cannot change a count
-indivisibly, cannot lend at all.
+a writable pointer to, and what C can call back into — except where it cannot call back: a symbol the
+program exports itself runs only that function, and the standard library's output (every `print`
+and `eprints`) and a scoped thread's join and lock waits run no code of the program's, so a child that
+prints beside a lend is not refused for what some other function writes. An Armv6-M board, which
+cannot change a count indivisibly, cannot lend at all.
 
 **A lent value handed to C goes only through a parameter C cannot write through** — a `*const T` or a
 `[]const T`; anything else is refused, since C could change what the other threads are reading:

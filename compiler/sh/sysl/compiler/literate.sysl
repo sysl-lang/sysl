@@ -76,13 +76,20 @@ program_lines(src: Source) -> Result[Buf[bool], Diagnostic]
     var fence_at: usize = 0
     var list_margin: usize = 0
     var in_list = false
-    var list_content: usize = 0
     var list_para = false
 
     // Whether the line above left a paragraph of prose open. **An indented line under an open
     // paragraph continues it** -- Markdown's lazy continuation, under which an indented code block
     // cannot interrupt a paragraph -- so it is prose, as a renderer shows it.
     var in_paragraph = false
+
+    // The column each open item's text begins at, the outermost item first. A line keeps the items
+    // it reaches and closes the rest, so a nested item's end is not the list's.
+    var items: Buf[usize] = buf()
+
+    // An illustration fenced inside an item, and the column of the item that holds it.
+    var item_fence = ""
+    var fence_floor: usize = 0
 
     for line in 1..src.line_count()
         val text = from_utf8_unchecked(src.line_text(line))
@@ -120,14 +127,62 @@ program_lines(src: Source) -> Result[Buf[bool], Diagnostic]
         // open, the list would claim every indented block below it and the program would be
         // missing them in silence. A marker short of that column opens a sibling item, whose text
         // begins at a column of its own.
-        val short = margin < list_content && (!list_para || (margin < LiterateIndent && is_marker(bare)))
+        //
+        // **A line that begins a block of its own carries nothing on**: a heading, a rule, a fence
+        // and a quote may each interrupt a paragraph, so one short of an item's text closes the
+        // item even straight under that text, and a fenced block inside an item ends with it.
+        if in_list && item_fence != ""
+            if bare == "" || margin >= fence_floor
+                if closes_fence(text, item_fence) then item_fence = ""
 
-        if in_list && !blank && (margin <= list_margin || short) then in_list = false
+                out.push(false)
+                continue
+            end if
+
+            item_fence = ""
+            list_para = false
+        end if
+
+        if in_list && !blank
+            val kept = items_within(items, margin)
+            val base: usize = if kept == 0 then 0 else items[kept - 1]
+            val starts = margin < base + LiterateIndent && (is_marker(bare) || interrupts_paragraph(bare))
+
+            if margin <= list_margin
+                in_list = false
+            else if kept < items.len() && (!list_para || starts)
+                items.truncate(kept)
+                in_list = kept > 0
+            end if
+        end if
 
         if in_list
+            val inner = items[items.len() - 1]
+            val own = bare != "" && margin >= inner && margin < inner + LiterateIndent
+
+            if own && opens_fence(bare)
+                item_fence = fence_run(bare)
+                fence_floor = inner
+                list_para = false
+                out.push(false)
+                continue
+            end if
+
+            if own && !is_thematic_break(bare) && is_marker(bare)
+                val text_at = margin + marker_width(bare)
+
+                items.push(text_at)
+                item_fence = item_opens(bare, text_at - margin)
+                fence_floor = text_at
+                list_para = item_fence == "" && !heads_a_block(bare[text_at - margin..<bare.len])
+                out.push(false)
+                continue
+            end if
+
             // What the next shallow line may carry on is a line of the item's text: not a blank
-            // line, and not a block indented four columns past that text, which is the item's code.
-            list_para = !blank &&(list_para || margin < list_content + LiterateIndent)
+            // line, not a heading or a rule, and not a block indented four columns past that text,
+            // which is the item's code.
+            list_para = !blank && !(own && heads_a_block(bare)) && (list_para || margin < inner + LiterateIndent)
             out.push(false)
             continue
         end if
@@ -159,8 +214,11 @@ program_lines(src: Source) -> Result[Buf[bool], Diagnostic]
         if !is_thematic_break(bare) && is_marker(bare)
             in_list = true
             list_margin = margin
-            list_content = margin + marker_width(bare)
-            list_para = true
+            items.clear()
+            items.push(margin + marker_width(bare))
+            item_fence = item_opens(bare, marker_width(bare))
+            fence_floor = margin + marker_width(bare)
+            list_para = item_fence == "" && !heads_a_block(bare[marker_width(bare)..<bare.len])
             in_paragraph = false
         else
             in_paragraph = leaves_paragraph_open(bare, in_paragraph)
@@ -276,6 +334,35 @@ private is_setext_underline(bare: string) -> bool
 
     true
 end is_setext_underline
+
+// Whether a line begins a block Markdown lets interrupt a paragraph, other than a list item: a
+// heading, a rule, a fence or a quote. Such a line is never the next line of the paragraph above it.
+private interrupts_paragraph(bare: string) -> bool
+    is_atx_heading(bare) || is_thematic_break(bare) || opens_fence(bare) || bare.starts_with(">")
+
+// Whether a line of an item's text is a heading or a rule, which is a block complete in its line and
+// leaves no paragraph open below it. A line opening with a blank is an item's indented code instead.
+private heads_a_block(text: string) -> bool
+    !text.starts_with(" ") && (is_atx_heading(text) || is_thematic_break(text))
+
+// The fence a marker's line opens inside its item, where the item's text is one (`- ````), or "".
+private item_opens(bare: string, text_at: usize) -> string
+    val rest = bare[text_at..<bare.len]
+
+    if opens_fence(rest) then fence_run(rest) else ""
+
+// How many of the open items a line at this column is inside: those whose text begins at or before
+// it. The columns rise from the outermost item in, so the answer is a count from the front.
+private items_within(items: Buf[usize], margin: usize) -> usize
+    var n: usize = 0
+
+    loop
+        if n >= items.len() || items[n] > margin then break
+
+        n += 1
+
+    n
+end items_within
 
 private opens_fence(bare: string) -> bool = bare.starts_with("```") || bare.starts_with("~~~")
 

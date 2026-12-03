@@ -3661,6 +3661,53 @@ names_in_header(d: TypeDecl) -> bool =
 // generated header reads, or a measured `c type`, whose name rides on the scalar for the widening.
 transparent_alias(d: TypeDecl) -> bool = is_plain_alias(d) || names_in_header(d) || is_measured(d)
 
+// **The written type an alias stands for**, through every layer -- an alias of an alias, a generic one
+// applied to its arguments -- with the scope its outermost form is read in: a question about the
+// shape of a type (is it a `&sync Fn`?) asked of what it means, not of how it was spelled. Only the
+// head is put in terms of the arguments: a generic alias that is one of its own parameters answers
+// that argument, read where the argument was written. A name that is not a transparent alias, or one
+// refused as a cycle, is its own answer.
+written_through_aliases(a: &Analysis, scope: Scope, t: TypeRef) -> (TypeRef, Scope)
+    var at = t
+    var home = scope
+
+    for _ in 0..<64
+        *at.kind match
+            NamedType(name, args) ->
+                val key = lookup_type_key(a, home, name)
+
+                if key.is_none() || holds_string(a.tables.cyclic_aliases, key.unwrap()) then break
+
+                val decl = a.tables.types.get(key.unwrap())
+
+                if decl.is_none() then break
+
+                decl.unwrap().kind match
+                    TypeOf(d) ->
+                        if !transparent_alias(d) then break
+
+                        var param: Option[usize] = None
+
+                        *d.base.kind match
+                            NamedType(n, inner) ->
+                                if inner.is_empty()
+                                    for i in 0..<d.tp.names.len()
+                                        if d.tp.names[i] == n && i < args.len() then param = Some(i)
+                            _ -> ()
+
+                        if param.is_some()
+                            at = args[param.unwrap()]
+                        else
+                            at = d.base
+                            home = decl.unwrap().scope
+                        end if
+                    _ -> break
+            _ -> break
+    end for
+
+    (at, home)
+end written_through_aliases
+
 // Whether a declaration is a measured `c type`: the scalar C said a name is, and nothing more. The
 // analysis reads it as that scalar with the name on it (`Type.Integer`'s `measured`); only a
 // generated header reads the declaration itself, to spell the C name.
