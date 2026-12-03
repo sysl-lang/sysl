@@ -1,0 +1,215 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, replace_all}
+
+// A print inside a scope that lends something (`lend_check.sysl`'s `foreign_sum`, `borrowing.sysl`'s
+// `c_sink`). A foreign call is read as writing whatever C can call back into writes; the standard
+// library's output sinks (`write`, `putchar`, `sysl_stdout_write`) call back into nothing but a
+// function exported under their own symbol, so a print is read as writing only that.
+//
+// The axes and their cells:
+// - what else writes the lent type: a sibling child writing what is lent (the one refusal, said once,
+//   at the write), a function whose address is taken and which runs after the scope (nothing: the
+//   program compiles and runs), nothing at all;
+// - how the child reaches C: `print` (stdout's `sysl_stdout_write`), `eprints` (`write`), an `extern`
+//   the program declares under the sink's own symbol (not trusted), an `extern` handed a callback
+//   (`qsort`: not trusted);
+// - what C can call: a function whose address is taken, and one the program exports under the sink's
+//   symbol (`@export("write")`: reached through `eprints`, refused).
+// Skipped: a board's `@export("putchar")`, since a scoped child needs `sysl.threads` (`@requires(os)`),
+// which no board target has; the `@export("write")` cell is the same path on the host.
+
+private lsk_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end lsk_cli
+
+// `text` as a project's `main.sysl`, built: the exit code and every line said; and where it was
+// built, what the program printed.
+private lsk_build(text: string) -> (int, string, string)
+    val root = replace_all(make_temp_dir("sysl-lsk").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/sysl.hocon", "").unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val got = lsk_cli(["sysl", "build", s"$root/main.sysl", "-o", s"$root/built"])
+    var out = ""
+
+    if got.0 == 0
+        out = capture(s"$root/built", [], "", [], true) match
+            Ok(o) -> o.text
+            Err(_) -> "the program that was built could not be run"
+    end if
+
+    remove_dir_all(root).unwrap_or(())
+    (got.0, got.1, out)
+end lsk_build
+
+private lsk_count(text: string, part: string) -> usize
+    val t = text.bytes
+    val p = part.bytes
+    var n = 0usize
+
+    for i in 0..<t.len
+        var same = i + p.len <= t.len
+
+        for j in 0..<p.len
+            if same && t[i + j] != p[j] then same = false
+
+        if same then n += 1
+
+    n
+end lsk_count
+
+// Refused with exactly one error, saying `part`.
+private lsk_refused_once(text: string, part: string)
+    if xvr_no_library() then return
+
+    val got = lsk_build(text)
+
+    assert(got.0 != 0, "the program was built")
+    assert(got.1.contains(part), got.1)
+    assert_eq(lsk_count(got.1, "error:"), 1, got.1)
+end lsk_refused_once
+
+private lsk_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val got = lsk_build(text)
+
+    assert_eq(got.0, 0, got.1)
+    assert_eq(got.2, want)
+end lsk_prints
+
+// A table, and a function writing one whose address is taken after the scope, with `child` the
+// second child's body and `extra` declarations above `main`.
+private lsk_addressed(extra: string, child: string) -> string = replace_all(replace_all(raw"""
+    import sysl.container.{Map, map}
+    import sysl.threads.scope
+
+    struct Tables
+        names: Map[string, int]
+
+    bump(t: &Tables) = t.names.put("g", 2)
+    EXTRA
+    main()
+        val t: &Tables = Tables(map())
+        t.names.put("f", 1)
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() -> t.names.get("f").unwrap_or(0))
+            val b = s.spawn(() ->
+                CHILD
+                2)
+            a.join() + b.join())
+
+        val p = &bump
+        print(r, usize(p) != 0)
+    """, "EXTRA", extra), "CHILD", child)
+
+@test("lsk_ a child that prints beside one writing what is lent: only the write is refused")
+lsk_print_beside_writer()
+    lsk_refused_once(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        val t: &Tables = Tables(map())
+        t.names.put("f", 1)
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() ->
+                t.names.put("g", 2)
+                1)
+            val b = s.spawn(() ->
+                print("hi")
+                eprints("there")
+                2)
+            a.join() + b.join())
+
+        print(r)
+        """, "this 'put' writes through 't.names'")
+
+@test("lsk_ a child prints while a function whose address is taken writes the lent type after the scope")
+lsk_print_with_addressed_writer()
+    lsk_prints(lsk_addressed("", "print(\"hi\")"), "hi\n3 true\n")
+
+@test("lsk_ a child writes to standard error while a function whose address is taken writes the lent type")
+lsk_eprint_with_addressed_writer()
+    lsk_prints(lsk_addressed("", "eprints(\"hi\")"), "3 true\n")
+
+@test("lsk_ a scope whose children read and print, with nothing writing the lent type, compiles")
+lsk_print_alone()
+    lsk_prints(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        val t: &Tables = Tables(map())
+        t.names.put("f", 1)
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() -> t.names.get("f").unwrap_or(0))
+            val b = s.spawn(() ->
+                print("hi")
+                2)
+            a.join() + b.join())
+
+        print(r)
+        """, "hi\n3\n")
+
+@test("lsk_ an extern the program declares under the sink's own symbol still reaches what C can call")
+lsk_own_extern_not_a_sink()
+    lsk_refused_once(lsk_addressed("\nprivate extern \"write\" my_write(fd: int, p: *u8, n: usize) -> isize\n",
+                                   "my_write(2, &\"hi\".bytes[0], 2)"),
+                     "this 'my_write' writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lsk_ an extern handed a callback still reaches what C can call")
+lsk_callback_extern()
+    lsk_refused_once(lsk_addressed(raw"""
+
+        extern qsort(base: *int, n: usize, size: usize, cmp: *extern(*int, *int) -> i32)
+
+        same(a: *int, b: *int) -> i32 = 0
+        """, "var xs = [3, 1]\n            qsort(&xs[0], 2, 8, &same)"),
+                     "this 'qsort' writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lsk_ a function the program exports under the sink's symbol is what a print to standard error reaches")
+lsk_exported_under_sink()
+    lsk_refused_once(raw"""
+        import sysl.container.{Map, map}
+        import sysl.raw.ptr_cast
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        @export("write")
+        my_write(fd: int, p: *u8, n: usize) -> isize
+            val tp: *Tables = ptr_cast(p)
+            tp.names.put("w", 3)
+            isize(n)
+
+        main()
+            val t: &Tables = Tables(map())
+            val r: int = scope((s) ->
+                val a = s.spawn(() -> t.names.get("f").unwrap_or(0))
+                val b = s.spawn(() ->
+                    eprints("hi")
+                    2)
+                a.join() + b.join())
+
+            print(r)
+        """, "this 'eprints' writes a 'MapCore[string, int]' that 't' reaches")

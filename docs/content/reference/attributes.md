@@ -306,7 +306,8 @@ print(b.view()[0] + b.view()[3])
 closure written at the argument: every count on what they reach changes atomically until the closure
 is let go of ([memory](/reference/memory/#a-scoped-thread-may-be-lent-a-reference)). They are lent
 where the closure may run in another domain, which is where such a capture was refused before — a
-`@scoped` parameter, and a `@bounded` one written `&sync`. A `@bounded` parameter that is a bare
+`@scoped` parameter, and a `@bounded` one whose type is a `&sync` callable, written so or through an
+alias (`type Job = &sync Fn(usize) -> int`, then `job: Job`). A `@bounded` parameter that is a bare
 arrow or a plain `Fn` runs where the call runs, takes its captures' shares as any closure does, and
 may write them. **A lend at a `@bounded` parameter lasts
 that call**: the caller writes what it lent before the call and after it. One at a `@scoped` parameter

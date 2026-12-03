@@ -7725,7 +7725,7 @@ check_scoped_names(a: &Analysis, scope: Scope, span: Span, d: FuncDecl, shown: s
     var calls = false
 
     for item in ps
-        if holds_string(ss, item.name) && (callable_param(d, item) || erased_call(item)) then calls = true
+        if holds_string(ss, item.name) && (callable_param(d, item) || erased_call(a, scope, item)) then calls = true
 
     if calls && !method
         a.fault(scope, span, scoped_on_free_function())
@@ -7764,7 +7764,7 @@ check_scoped_names(a: &Analysis, scope: Scope, span: Span, d: FuncDecl, shown: s
             a.fault(scope, span, s"'@scoped' names '${ss[i]}' twice, and a parameter is waited " +
                     "for or it is not — the second says nothing the first does not")
         else if !param_is_pointer(found.unwrap()) && !callable_param(d, found.unwrap()) &&
-                !erased_call(found.unwrap())
+                !erased_call(a, scope, found.unwrap())
             a.fault(scope, span, s"'@scoped' names '${ss[i]}', which is neither a call nor a " +
                     "pointer — what it promises is that a body a member runs in another domain " +
                     "finishes before the scope does, written '" + ss[i] + ": &sync Fn() -> R', " +
@@ -7810,15 +7810,24 @@ check_bounded_names(a: &Analysis, scope: Scope, span: Span, d: FuncDecl, shown: 
             a.fault(scope, span, s"'@bounded' names '${bs[i]}', which '@scoped' names too — '@scoped' " +
                     "says its runs finish before the scope that lent the receiver closes, '@bounded' before " +
                     "this call returns, and a parameter keeps one promise; write the one that is true")
-        else if !callable_param(d, found.unwrap()) && !erased_call(found.unwrap()) && !c_callable(found.unwrap())
+        else if !callable_param(d, found.unwrap()) && !erased_call(a, scope, found.unwrap()) &&
+                !c_callable(a, scope, found.unwrap())
             a.fault(scope, span, s"'@bounded' names '${bs[i]}', which is not a call — what it promises " +
                     "is that every run of a callable the function is handed finishes before the call " +
                     s"returns, written '${bs[i]}: &sync Fn() -> R', '${bs[i]}: &Fn() -> R' or " +
                     s"'${bs[i]}: *extern() -> R'")
+        else
+            // **A `&sync` callable may run in another domain whatever it is spelled**: one reached
+            // through an alias is recorded here, where the alias can be read, for the call that lends
+            // a closure there (`member_call.sysl`'s `note_scoped_args`).
+            val p = found.unwrap()
+
+            if erased_call_ref(a, scope, p.typ).unwrap_or(false) then a.sync_bounded.add(bounded_param_key(p))
+        end if
     end for
 end check_bounded_names
 
-private c_callable(p: Param) -> bool = *p.typ.kind match
+private c_callable(a: &Analysis, scope: Scope, p: Param) -> bool = *written_through_aliases(a, scope, p.typ).0.kind match
     CFnType(_, _, _, _) -> true
     _ -> false
 
@@ -7838,12 +7847,21 @@ private scoped_receiver(ps: Buf[Param]) -> string
 end scoped_receiver
 
 // A call behind a reference, `&Fn(…)` or `&sync Fn(…)`: one body chosen at run time, which is what a
-// member that hands its parameter to another domain usually holds.
-private erased_call(p: Param) -> bool = *p.typ.kind match
-    RefType(inner, _) -> *inner.kind match
-        FnType(_, _, _) -> true
-        _ -> false
-    _ -> false
+// member that hands its parameter to another domain usually holds. Asked of what the type means, so an
+// alias of one -- at any depth, of the reference or of the call behind it -- is one.
+private erased_call(a: &Analysis, scope: Scope, p: Param) -> bool = erased_call_ref(a, scope, p.typ).is_some()
+
+// Whether a written type means `&Fn(…)` or `&sync Fn(…)` -- `Some` of whether it is `&sync` -- read
+// through every alias.
+erased_call_ref(a: &Analysis, scope: Scope, t: TypeRef) -> Option[bool]
+    val outer = written_through_aliases(a, scope, t)
+
+    *outer.0.kind match
+        RefType(inner, sync) -> *written_through_aliases(a, outer.1, inner).0.kind match
+            FnType(_, _, _) -> Some(sync)
+            _ -> None
+        _ -> None
+end erased_call_ref
 
 // A bare arrow, before the declaration's rewrite or after it: a type parameter of this declaration
 // bounded by a call trait.
