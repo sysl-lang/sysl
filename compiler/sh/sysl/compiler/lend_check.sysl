@@ -189,7 +189,7 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
         walk_block_stmts(f.body, expr_walk(true, e -> note_scope_body(bodies, e)))
 
     var covered: Set[string] = set()
-    var regions: Buf[(string, Buf[LendSite])] = buf()
+    var regions: Buf[(string, Buf[LendSite], Option[Span])] = buf()
     var wanted: Set[string] = set()
 
     for body in bodies.names
@@ -202,7 +202,7 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
                 covered.add(s.call)
 
         if !mine.is_empty()
-            regions.push((body, mine))
+            regions.push((body, mine, None))
 
             for item in tree
                 wanted.add(item)
@@ -214,7 +214,11 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
         var one: Buf[LendSite] = buf()
 
         one.push(s)
-        regions.push((s.home, one))
+        // **The scope of a lend at a `@bounded` parameter is the call it is written at**: the closure is
+        // made there and every run of it finishes before the call returns, so what the body does before
+        // the call or after it is not while anything is lent. A `@scoped` parameter's runs last until
+        // the scope that lent the receiver returns, so its lend keeps the whole body.
+        regions.push((s.home, one, lending_call(cx, s)))
 
         for item in lend_tree(cx, s.home)
             wanted.add(item)
@@ -246,8 +250,56 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
     lend_solve(cx, reached, entered)
 
     for item in regions
-        check_region(cx, item.0, item.1)
+        check_region(cx, item.0, item.1, item.2)
 end check_lends
+
+private struct Narrowest
+    at: Option[Span]
+end Narrowest
+
+// The narrowest call in the body a lend was written in that holds the closure the lend made: the call
+// whose `@bounded` parameter the closure is handed to. `None` where there is none -- a `@scoped`
+// parameter's lend -- and the whole body is then the scope.
+private lending_call(cx: &LendCx, s: LendSite) -> Option[Span]
+    val f = cx.funcs.get(s.home) match
+        None -> return None
+        Some(found) -> found
+
+    val best: &Narrowest = Narrowest(None)
+
+    walk_block_stmts(f.body, expr_walk(true, e -> narrower_call(cx, best, s.at, e)))
+    best.at
+end lending_call
+
+private narrower_call(cx: &LendCx, best: &Narrowest, at: Span, e: TExpr) = *e.kind match
+    TCall(name, args, _, _) ->
+        // A call's own span may name only its callee, so its extent is that and its arguments'.
+        var whole = e.span
+        var holds = false
+
+        for i in 0..<args.len()
+            val item = args[i]
+
+            whole = Span(if item.span.start < whole.start then item.span.start else whole.start,
+                         if item.span.end > whole.end then item.span.end else whole.end)
+
+            if within(at, item.span) && bounded_at(cx, name, i) then holds = true
+
+        if holds
+            best.at match
+                Some(b) -> if within(whole, b) then best.at = Some(whole)
+                None -> best.at = Some(whole)
+    _ -> ()
+
+// Whether argument `i` of a call to `name` is at a `@bounded` parameter, whose every run finishes
+// before the call returns. A `@scoped` one runs until the scope that lent the receiver returns, which
+// the call does not bound.
+private bounded_at(cx: &LendCx, name: string, i: usize) -> bool = cx.funcs.get(name) match
+    Some(f) -> i < f.params.len() && !f.marks.bounded.is_empty() && holds_string(f.marks.bounded, f.params[i].0)
+    None -> false
+
+// Whether `inner` lies inside `outer`.
+private within(inner: Span, outer: Span) -> bool = outer.start <= inner.start && inner.end <= outer.end
 
 // A lent closure's construction: its captures, each with the object types it reaches.
 private note_lend_site(cx: &LendCx, out: &SiteSink, home: string, e: TExpr) = *e.kind match
@@ -1199,7 +1251,7 @@ end Said
 // where it is written; what a callee does is its answer. A root's parameters are what it was handed
 // from outside the scope -- the captures of the frame that opened it -- so nothing reached from them
 // is made.
-private check_region(cx: &LendCx, body: string, sites: Buf[LendSite])
+private check_region(cx: &LendCx, body: string, sites: Buf[LendSite], window: Option[Span])
     var keys: Map[string, (string, usize)] = map()
 
     for j in 0..<sites.len()
@@ -1234,11 +1286,15 @@ private check_region(cx: &LendCx, body: string, sites: Buf[LendSite])
 
         i += 1
 
+        // In the body, only the closures run inside the window: one a later scoped call runs is not
+        // running while this lend lasts.
+        val inside = if i == 1 then window else None
+
         cx.funcs.get(name) match
             Some(f) ->
                 val run = lend_names()
 
-                walk_block_stmts(f.body, expr_walk(true, e -> note_run(cx, run, e)))
+                walk_block_stmts(f.body, expr_walk(true, e -> note_run_in(cx, run, inside, e)))
 
                 for item in run.names
                     roots.add(item)
@@ -1251,13 +1307,13 @@ private check_region(cx: &LendCx, body: string, sites: Buf[LendSite])
 
     for j in 1..<roots.names.len()
         cx.funcs.get(roots.names[j]) match
-            Some(f) -> refused = check_root(cx, f, lent, false) || refused
+            Some(f) -> refused = check_root(cx, f, lent, false, None) || refused
             None -> ()
 
     if refused then return
 
     cx.funcs.get(body) match
-        Some(f) -> if check_root(cx, f, lent, true) then return
+        Some(f) -> if check_root(cx, f, lent, true, window) then return
         None -> ()
 end check_region
 
@@ -1270,14 +1326,30 @@ private note_run(cx: &LendCx, out: &LendNames, e: TExpr) = *e.kind match
         None -> ()
     _ -> ()
 
-// One body of the scope checked; whether it was refused.
-private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool) -> bool
+private note_run_in(cx: &LendCx, out: &LendNames, window: Option[Span], e: TExpr) =
+    if in_window(window, e.span) then note_run(cx, out, e)
+
+// Whether a node at `at` is judged: everywhere when there is no window, and inside it when there is.
+private in_window(window: Option[Span], at: Span) -> bool = window match
+    None -> true
+    Some(w) -> within(at, w)
+
+private judge_node_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said,
+                      window: Option[Span], e: TExpr) =
+    if in_window(window, e.span) then judge_node(cx, r, lent, is_body, scope, said, e)
+
+private judge_write_in(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said,
+                       window: Option[Span], w: TWrite) =
+    if in_window(window, w.place.span) then judge_write(cx, r, lent, is_body, scope, said, w.place, w.op)
+
+// One body of the scope checked, only inside `window` where there is one; whether it was refused.
+private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool, window: Option[Span]) -> bool
     val r = read_function(cx, f)
     val scope = func_home(cx.a, f.name)
     val said: &Said = Said(false)
 
-    walk_block_stmts(f.body, TWalk(true, e -> judge_node(cx, r, lent, is_body, scope, said, e),
-                                   w -> judge_write(cx, r, lent, is_body, scope, said, w.place, w.op),
+    walk_block_stmts(f.body, TWalk(true, e -> judge_node_in(cx, r, lent, is_body, scope, said, window, e),
+                                   w -> judge_write_in(cx, r, lent, is_body, scope, said, window, w),
                                    s -> ()))
     said.done
 end check_root
