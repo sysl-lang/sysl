@@ -744,11 +744,20 @@ emit_llvm_text(path: string, named_target: Option[string],
 
     phase_done("parse program")
 
-    val roots = if linking then roots_linked(program, path, level) else no_roots_linked()
+    set_lend_from_source(false)
+
+    val asked_roots = if linking then roots_linked(program, path, level) else no_roots_linked()
     val root = if is_directory(path) then path else parent_of(path).unwrap_or(".")
     val done = analyze_bodies(program.units, program.target, also_auto_imported, image_entry_named(root, t))
 
     phase_done("bodies")
+
+    // **A program that lends a scoped child a reference links no precompiled half** -- the library's
+    // or a root's -- and lowers every body it reaches itself (`search_paths.sysl`'s
+    // `set_lend_from_source`).
+    set_lend_from_source(done.an.lends)
+
+    val roots = if done.an.lends then no_roots_linked() else asked_roots
 
     // Everything a program is held to on the way to being lowered runs on the **unpruned** tree: a
     // declaration nothing can reach is still one the program declared, and checking it is what makes
@@ -816,7 +825,7 @@ emit_llvm_text(path: string, named_target: Option[string],
     var linked = StdArtifact(buf(), "")
 
     against match
-        Some(names) -> linked = StdArtifact(names, "")
+        Some(names) -> if !done.an.lends then linked = StdArtifact(names, "")
         None ->
             std_linked(t, level, !t.builds_with_clang()) match
                 Err(why) -> return Err(said(Refusal(why)))
@@ -2625,8 +2634,16 @@ private test_build_from(program: Compilation, standalone: bool, level: string,
 
     // A test binary links the roots' kept halves as a program does. A root whose own tests this build
     // runs is one the project declares into, which is exactly a root that is compiled from source.
-    val roots = if standalone then no_roots_linked() else roots_linked(program, project, level)
+    set_lend_from_source(false)
+
+    val asked_roots = if standalone then no_roots_linked() else roots_linked(program, project, level)
     val ready = tests_analyzed(program, standalone, project, warns)
+
+    // A test build that lends a scoped child a reference lowers every body itself, as a program does
+    // (`emit_llvm_text`).
+    set_lend_from_source(ready.an.lends)
+
+    val roots = if ready.an.lends then no_roots_linked() else asked_roots
 
     var precompiled: Buf[string] = buf()
 

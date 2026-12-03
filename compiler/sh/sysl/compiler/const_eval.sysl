@@ -143,12 +143,22 @@ struct ConstEvaluation
     // Whether a run is being watched for the declarations it reads, and the ones it has read.
     watching: bool
     touched: Buf[string]
+
+    // Every embedded file a run has read the bytes of (`embedded_bytes`), each read once.
+    embedded: Buf[EmbeddedCells]
 end ConstEvaluation
+
+// An embedded file's bytes as the evaluator holds them, beside the `TEmbed` that laid them down.
+struct EmbeddedCells
+    file: string
+    align: int
+    cells: Buf[Const]
+    image: TExpr
 
 // An evaluator that has evaluated nothing.
 const_evaluation() -> &ConstEvaluation =
     ConstEvaluation(false, map(), map(), map(), map(), buf(), buf(), "", map(), map(), map(), 0, map(), 0,
-                    decl_answers(), false, buf(), buf(), false, buf())
+                    decl_answers(), false, buf(), buf(), false, buf(), buf())
 
 // -- the seams ---------------------------------------------------------------------------------------
 
@@ -448,7 +458,7 @@ const_val_image(cx: &Analyzer, name: string, init: TExpr) -> Option[TExpr] = con
 // is not known until the program runs; nothing is refused here.
 constant_literal(cx: &Analyzer, t: TExpr) -> Option[TExpr] =
     evaluate(cx.an, cx.scope, "the operand", t, no_fuse_here(cx)) match
-        EvValue(Some(v)) -> value_literal(t.span, v, texpr_type(t))
+        EvValue(Some(v)) -> value_literal(cx.an.evaluation, t.span, v, texpr_type(t))
         _ -> None
 
 // The same, telling a trap -- already refused at the initializer -- from an evaluation that stopped
@@ -481,7 +491,7 @@ const_val_run(cx: &Analyzer, name: string, init: TExpr) -> Result[Option[TExpr],
                 return Ok(None)
             end if
 
-            val image = value_literal(init.span, v, texpr_type(init))
+            val image = value_literal(cx.an.evaluation, init.span, v, texpr_type(init))
 
             if image.is_some() && payloads_laid(cx.an.tables.layout, image.unwrap()) then return Ok(image)
 
@@ -607,7 +617,7 @@ const_local_image(cx: &Analyzer, name: string, init: TExpr) -> Result[TExpr, str
 
             if refused.is_some() then return Err(s"$subject ${refused.unwrap()}")
 
-            value_literal(init.span, v, texpr_type(init)) match
+            value_literal(cx.an.evaluation, init.span, v, texpr_type(init)) match
                 Some(image) -> Ok(image)
                 None -> Err(s"$subject came to a value with no form as a literal, so there is nothing " +
                             "for a use of the name to be")
@@ -650,7 +660,7 @@ annotation_image(cx: &Analyzer, written: string, call: Expr, ty: Type, about: st
     evaluate(cx.an, cx.scope, s"'@$written'", init, no_fuse_here(cx)) match
         EvValue(Some(v)) ->
             val image = if answer_refusal(v, texpr_type(init)).is_some() then None
-                        else value_literal(call.span, v, texpr_type(init))
+                        else value_literal(cx.an.evaluation, call.span, v, texpr_type(init))
 
             if image.is_none() then cx.fault(call.span, stopped)
 
@@ -1454,7 +1464,7 @@ private folded_form(v: Const, t: Type) -> Const = v match
     _ -> v
 
 // A value as the literal it is laid down as.
-private value_literal(span: Span, v: Const, t: Type) -> Option[TExpr] = v match
+private value_literal(ev: &ConstEvaluation, span: Span, v: Const, t: Type) -> Option[TExpr] = v match
     ConstInt(n) -> Some(TExpr(span, TIntLit(n, t)))
     ConstBool(b) -> Some(TExpr(span, TBoolLit(b)))
     // A string is laid down as the literal it came to: its bytes are constant data, owned by nothing.
@@ -1463,35 +1473,39 @@ private value_literal(span: Span, v: Const, t: Type) -> Option[TExpr] = v match
     ConstQuad(hi, lo) -> Some(TExpr(span, TQuadLit(hi, lo, underlying(t))))
     ConstUnit -> Some(TExpr(span, TUnitLit))
     ConstArray(xs) -> underlying(t) match
-        Vector(_, _, _) -> vector_literal(span, xs, t)
-        _ -> array_literal(span, xs, t)
-    ConstRecord(variant, fields) -> record_literal(span, variant, fields, t)
+        Vector(_, _, _) -> vector_literal(ev, span, xs, t)
+        _ -> array_literal(ev, span, xs, t)
+    ConstRecord(variant, fields) -> record_literal(ev, span, variant, fields, t)
     // An address is laid down as the relocation it is: the folded place's address, or the function's.
     ConstLink(image) -> Some(image)
     // Storage the run made, frozen (`answer_refusal` says which may be): a slice's elements as an
     // array of their own, a box as the box, and a pointer into fresh elements -- a frozen buffer's --
-    // as the address of the first of an array laid down for them.
-    ConstView(xs, lo, n, _) -> frozen_view(span, viewed(xs, lo, n), t)
+    // as the address of the first of an array laid down for them. The whole of an embedded file's
+    // bytes is laid down as the embedded file itself, on the boundary its embedding promised.
+    ConstView(xs, lo, n, _) ->
+        val whole = embedded_image(ev, xs, lo, n)
+
+        if whole.is_some() then whole else frozen_view(ev, span, viewed(xs, lo, n), t)
     ConstPtr(cells, at, _, _) -> underlying(t) match
-        Ref(inner, _, _) -> value_literal(span, cells[at], *inner).map(lit -> TExpr(span, TBox(lit, t)))
+        Ref(inner, _, _) -> value_literal(ev, span, cells[at], *inner).map(lit -> TExpr(span, TBox(lit, t)))
         Ptr(inner, _, _) ->
             var rest: Buf[Const] = buf()
 
             for i in at..<cells.len()
                 rest.push(cells[i])
 
-            array_literal(span, rest, Array(int(rest.len()), inner, buf())).map(arr ->
+            array_literal(ev, span, rest, Array(int(rest.len()), inner, buf())).map(arr ->
                 TExpr(span, TAddrOf(TExpr(span, TIndex(arr, TExpr(span, TIntLit(from_int(0), int_type())), *inner)), t)))
         _ -> None
     _ -> None
 
 // A slice's elements, laid down as the literal of a slice over constant data.
-private frozen_view(span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
+private frozen_view(ev: &ConstEvaluation, span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
     val elem = element_type(t)
     var items: Buf[TExpr] = buf()
 
     for x in xs
-        val lit = value_literal(span, x, elem)
+        val lit = value_literal(ev, span, x, elem)
 
         if lit.is_none() then return None
 
@@ -1499,6 +1513,17 @@ private frozen_view(span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
 
     Some(TExpr(span, TBufLit(items, t)))
 end frozen_view
+
+// The `TEmbed` whose bytes a view is the whole of, where it is one -- the cells `embedded_bytes` read
+// them into, from the first to the last. A part of them is laid down as a copy, as any slice is.
+private embedded_image(ev: &ConstEvaluation, xs: Buf[Const], lo: usize, n: usize) -> Option[TExpr]
+    if lo != 0 || n == 0 then return None
+
+    for held in ev.embedded
+        if held.cells.len() == n && usize(&held.cells.elems[0]) == usize(&xs.elems[0]) then return Some(held.image)
+
+    None
+end embedded_image
 
 // **Why a value a run came to is not laid into the object file**, or nothing where it is. What the
 // run made on its heap is frozen there, and the object file's copy is read by every use, so it may be
@@ -1620,7 +1645,7 @@ end short_name
 // A variant's payload is laid down as bytes (`payload_image.sysl`); where one has no byte image the
 // value stays code, and `const_val_run` says why.
 @noinline
-private record_literal(span: Span, variant: int, fields: Buf[Const], t: Type) -> Option[TExpr]
+private record_literal(ev: &ConstEvaluation, span: Span, variant: int, fields: Buf[Const], t: Type) -> Option[TExpr]
     val (_, types) = record_shape(if variant <= -2 then -1 else variant, t)
     var args: Buf[TExpr] = buf()
 
@@ -1631,7 +1656,7 @@ private record_literal(span: Span, variant: int, fields: Buf[Const], t: Type) ->
             continue
         end if
 
-        val lit = value_literal(span, fields[i], types[i].1)
+        val lit = value_literal(ev, span, fields[i], types[i].1)
 
         if lit.is_none() then return None
 
@@ -1648,12 +1673,12 @@ end record_literal
 
 // A vector as the literal of its lanes it is laid down as.
 @noinline
-private vector_literal(span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
+private vector_literal(ev: &ConstEvaluation, span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
     val lane = element_type(t)
     var lits: Buf[TExpr] = buf()
 
     for x in xs
-        val lit = value_literal(span, x, lane)
+        val lit = value_literal(ev, span, x, lane)
 
         if lit.is_none() then return None
 
@@ -1664,12 +1689,12 @@ end vector_literal
 
 // A table as the array literal it is laid down as, every element a literal at the element type.
 @noinline
-private array_literal(span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
+private array_literal(ev: &ConstEvaluation, span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
     val elem = element_type(t)
     var lits: Buf[TExpr] = buf()
 
     for x in xs
-        val lit = value_literal(span, x, elem)
+        val lit = value_literal(ev, span, x, elem)
 
         if lit.is_none() then return None
 
@@ -1922,6 +1947,7 @@ private eval_rest(r: &EvRun, e: TExpr) -> Flow
             quantifier(r, e.span, universal, name, lo, hi, inclusive, pred)
         TSeq(exprs) -> seq(r, exprs)
         TStrLit(s) -> EvGave(ConstStr(s))
+        TEmbed(file, bytes, align) -> embedded_bytes(r, e, file, bytes, align)
         TStr(arg) -> rendered(r, e.span, arg)
         TRender(value, method, spec, slot) -> render(r, e.span, value, method, spec, slot)
         TVCall(receiver, slot, args, _, results) -> dispatched(r, e.span, receiver, slot, args, results)
@@ -3138,6 +3164,27 @@ private bytes_of(r: &EvRun, receiver: TExpr) -> Flow
 
     EvGave(ConstView(out, 0, b.len, -1))
 end bytes_of
+
+// An embedded file's bytes (`embed`, and each file of `embed_dir`): constant data, held as a string's
+// bytes are, as a view of them that outlives every call. A file is read into cells once in a
+// compilation and every later run shares them, so a value that comes to the whole of them is laid
+// down as the embedded file itself (`embedded_image`) rather than as a copy of its bytes.
+private embedded_bytes(r: &EvRun, e: TExpr, file: string, bytes: []u8, align: int) -> Flow
+    val ev = r.a.evaluation
+
+    for held in ev.embedded
+        if held.file == file && held.align == align then return EvGave(ConstView(held.cells, 0, held.cells.len(), -1))
+
+    if !charged(r, e.span, long(bytes.len), s"an embedded file of ${bytes.len} bytes") then return EvStop
+
+    var out: Buf[Const] = buf()
+
+    for x in bytes
+        out.push(ConstInt(from_int(long(x))))
+
+    ev.embedded.push(EmbeddedCells(file, align, out, e))
+    EvGave(ConstView(out, 0, bytes.len, -1))
+end embedded_bytes
 
 // `a[lo..<hi]` and its other spellings: a view of an array or of a slice, or the string between two
 // byte positions. A range outside what it slices traps, and so does a string's that does not fall

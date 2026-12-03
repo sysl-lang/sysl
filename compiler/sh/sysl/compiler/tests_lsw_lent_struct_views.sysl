@@ -334,23 +334,46 @@ lsw_threads_write_halves()
         print(b.view_mut()[49] * 10 + b.view_mut()[50])
         """, "0\n150\n12\n")
 
-// -- what is still refused ------------------------------------------------------------------------
+// -- what is lent beside the view (`docs/design/scoped-lend.md`) -----------------------------------
 
-@test("a lent struct with a string beside its view is refused, naming the string")
-lsw_string_field_refused()
-    lsw_refused(lsw_scope() + raw"""
+// A string, a plain reference or a view of references beside the view is lent with the struct: what
+// it reaches is marked while the child runs (`emit_lend.sysl`), so the child reads it.
+@test("a lent struct with a string beside its view is lent whole, and the child reads both")
+lsw_string_field_lent()
+    lsw_prints(lsw_scope() + raw"""
         struct Named
             data: []int
             name: string
 
         show(x: Named) -> int
             Runner(0).scope((s) ->
-                s.spawn(() -> print(x.data[0]))
+                s.spawn(() -> print(x.data[0], x.name))
                 0)
-        """, lsw_head("'x.name' it captures reaches a 'string'"))
 
-@test("a lent struct with a plain reference beside its view is refused, naming the reference")
-lsw_ref_field_refused()
+        var b = numbers(3)
+        val n = 3
+        print(show(Named(b.view_mut(), s"m$n")))
+        """, "1 m3\n0\n")
+
+@test("a lent struct with a plain reference beside its view is lent whole, and the child reads both")
+lsw_ref_field_lent()
+    lsw_prints(lsw_scope() + raw"""
+        struct Owned
+            data: []int
+            owner: &Thing
+
+        show(x: Owned) -> int
+            Runner(0).scope((s) ->
+                s.spawn(() -> print(x.data[0] + x.owner.n))
+                0)
+
+        var b = numbers(3)
+        print(show(Owned(b.view_mut(), Thing(40))))
+        """, "41\n0\n")
+
+// The view beside it stays a borrowed origin (`scope.md`); the reference's object is lent, read-only.
+@test("a lent struct's plain reference, written by the child, is refused")
+lsw_ref_field_written()
     lsw_refused(lsw_scope() + raw"""
         struct Owned
             data: []int
@@ -358,12 +381,30 @@ lsw_ref_field_refused()
 
         show(x: Owned) -> int
             Runner(0).scope((s) ->
-                s.spawn(() -> print(x.data[0]))
+                s.spawn(() -> x.owner.n = 1)
                 0)
-        """, lsw_head("'x.owner' it captures reaches a '&Thing', whose count is not"))
+        """, "this '=' writes a field of a 'Thing' that 'x' reaches, and 'x' is lent to the threads of this scope")
 
-@test("a lent struct whose view holds references is refused, naming the view")
-lsw_view_of_refs_refused()
+@test("a lent struct whose view holds references is lent whole, and the child reads through them")
+lsw_view_of_refs_lent()
+    lsw_prints(lsw_scope() + raw"""
+        struct Things
+            items: []&Thing
+            n: int
+
+        show(x: Things) -> int
+            Runner(0).scope((s) ->
+                s.spawn(() -> print(x.items[0].n + x.items[1].n))
+                0)
+
+        var ts: Buf[&Thing] = buf()
+        ts.push(Thing(5))
+        ts.push(Thing(6))
+        print(show(Things(ts.view_mut(), 2)))
+        """, "11\n0\n")
+
+@test("a lent struct's view of references, written through by the child, is refused")
+lsw_view_of_refs_written()
     lsw_refused(lsw_scope() + raw"""
         struct Things
             items: []&Thing
@@ -371,9 +412,9 @@ lsw_view_of_refs_refused()
 
         show(x: Things) -> int
             Runner(0).scope((s) ->
-                s.spawn(() -> print(x.items[0].n))
+                s.spawn(() -> x.items[1].n += 1)
                 0)
-        """, lsw_head("'x.items' it captures reaches a '[]&Thing'"))
+        """, "writes a field of a 'Thing' that 'x' reaches, and 'x' is lent to the threads of this scope")
 
 @test("the same struct captured for a plain '&sync Fn' parameter is still refused")
 lsw_unscoped_refused()

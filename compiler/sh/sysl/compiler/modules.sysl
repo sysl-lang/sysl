@@ -36,6 +36,42 @@ end module_split
 // The module half of a key.
 module_of(key: string) -> string = module_split(key).0
 
+// **The module whose code a symbol is**: `module_of` after what a symbol puts in front of its owner's
+// key is taken off. A blanket implementation's member is named `bound.` and then its module
+// (`hoist_impl.sysl`); a member of a built-in type is named under the type as `mangle` spells it, so
+// `impl … for []const Embedded` gives `constslice.sysl$Embedded.find` -- the standard module's code,
+// whose text before the separator is not a module. A member of a built-in type over no declared type
+// (`constslice.int.contains`) has no separator, so it is under no module, as a C function is.
+symbol_module(name: string) -> string
+    var rest = if name.starts_with("bound.") then name[6..<name.bytes.len] else name
+
+    loop
+        val word = mangled_type_word(rest)
+
+        if word == 0 then return module_of(rest)
+
+        rest = rest[word..<rest.bytes.len]
+end symbol_module
+
+// How many bytes of `name` a type constructor's word and its dot take (`type_show.sysl`'s `mangle`),
+// or 0 where it does not start with one.
+private mangled_type_word(name: string) -> usize
+    for word in ["constslice.", "slice.", "constnnptr.", "nnptr.", "constptr.", "ptr.", "sync.", "ref.", "weak.",
+                 "volatile."]
+        if name.starts_with(word) then return word.bytes.len
+
+    // `arr<n>.` and `vec<n>.`: an array's or a vector's length, in digits.
+    if !name.starts_with("arr") && !name.starts_with("vec") then return 0
+
+    val b = name.bytes
+    var i = 3usize
+
+    while i < b.len && b[i] >= u8('0') && b[i] <= u8('9')
+        i += 1
+
+    if i > 3 && i < b.len && b[i] == u8('.') then i + 1 else 0
+end mangled_type_word
+
 // How a refusal about a call names the function it is about.
 //
 // **The DECLARATION is quoted, not the spelling** — `'b' of 'sysl.text.from_utf8'` where the call

@@ -1,0 +1,604 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_get
+import sysl.fs.{exists, is_file, make_dir_all, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, join, Search}
+
+// **Every cache holding what a clang made is keyed on which clang made it** (`toolchain_identity`): the
+// run cache and a root's artifact through `toolchain_parts`, the standard module's artifact through its
+// path, and the C object and codegen-unit caches through `cc_part`. An archive Homebrew's LLVM wrote as
+// bitcode, replayed to a build that finds Apple's clang first, failed at the link with "Unknown
+// attribute kind (105) (Producer: 'LLVM23.1.6' Reader: 'LLVM APPLE_…')".
+//
+// A machine has one clang to hand, so a second one is a script answering `--version` with a line of its
+// own and running the real clang for everything else -- which builds exactly what the real one builds,
+// and so tells a key that moved from bytes that moved.
+
+private extern "setenv" tck_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+
+private tck_setenv(name: string, value: string)
+    val n = cstring(name)
+    val v = cstring(value)
+
+    tck_c_setenv(n.ptr, v.ptr, 1)
+end tck_setenv
+
+private tck_ready() -> bool = std_root().is_ok() && clang_available()
+
+// The clang a build here finds by itself, as a file.
+private tck_real() -> string = resolved_tool(find_clang(host_target(), None).unwrap())
+
+// A `clang` in `dir` whose `--version` prints `version` (nothing at all where it is empty) and which
+// runs the real clang for everything else.
+private tck_clang_in(dir: string, version: string) -> string
+    val at = s"$dir/clang"
+    val says = if version == "" then "" else s"echo '$version'; "
+
+    write_text(at, "#!/bin/sh\n" +
+                   "if [ \"$1\" = --version ]; then " + says + "exit 0; fi\n" +
+                   "exec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", at], "", [], true).unwrap()
+    at
+end tck_clang_in
+
+private tck_clang(version: string) -> string = tck_clang_in(lbr_temp("sysl-tck-cc"), version)
+
+// A project whose program writes 7 to `out.txt` beside it.
+private tck_project() -> string
+    val root = lbr_temp("sysl-tck")
+
+    write_text(s"$root/package.hocon", "package { name = \"app\", version = \"1.0.0\" }\n").unwrap()
+    write_text(s"$root/main.sysl", s"import sysl.fs.write_text\n\nwrite_text(\"$root/out.txt\", \"7\").unwrap_or(())\n").unwrap()
+    root
+end tck_project
+
+private tck_key(root: string, target: Option[string], cc: Option[string]) -> string =
+    run_cache_key_for("run", root, target, DefaultOptimization, cc).unwrap_or("no key")
+
+// The standard module's artifact path for the host with `cc` named, as a build naming it would look.
+private tck_std_path(cc: Option[string]) -> string
+    val t = host_target()
+
+    name_cc(cc)
+
+    val got = std_artifact_path(t, std_fingerprint(std_root().unwrap(), t).unwrap())
+
+    name_cc(None)
+    got
+end tck_std_path
+
+// The run key and the standard module's path under the PATH as it is, under `dir` put first, and as it
+// is again: `differs back-same` is the answer of a PATH that finds another clang.
+private tck_path_seam(root: string, dir: string) -> string
+    val search = env_get("PATH").unwrap_or("")
+    val key = tck_key(root, None, None)
+    val std = tck_std_path(None)
+
+    tck_setenv("PATH", s"$dir:$search")
+
+    val moved_key = tck_key(root, None, None)
+    val moved_std = tck_std_path(None)
+
+    tck_setenv("PATH", search)
+
+    val back_key = tck_key(root, None, None)
+    val back_std = tck_std_path(None)
+    val first = if moved_key != key && moved_std != std then "differs" else "same"
+    val second = if back_key == key && back_std == std then "back-same" else "back-differs"
+
+    s"$first $second"
+end tck_path_seam
+
+@test("nothing changed is the same key: asked twice, and asked again by a process that forgot every answer")
+tck_nothing_changed()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val key = tck_key(root, None, None)
+    val std = tck_std_path(None)
+    val identity = toolchain_identity(tck_real())
+
+    assert(key != "no key", "a host build has a key")
+    assert_eq(tck_key(root, None, None), key)
+    assert_eq(tck_std_path(None), std)
+    forget_tool_answers()
+    assert_eq(tck_key(root, None, None), key)
+    assert_eq(tck_std_path(None), std)
+    assert_eq(toolchain_identity(tck_real()), identity)
+    lbr_drop([root])
+end tck_nothing_changed
+
+@test("the identity is the clang's file and its version line")
+tck_identity_format()
+    if !tck_ready() then return
+
+    val fake = tck_clang("clang version 99.1.2 (tck)")
+
+    assert_eq(toolchain_identity(fake), s"$fake\nclang version 99.1.2 (tck)")
+    assert_eq(toolchain_part(host_target(), Some(fake)), s"clang:$fake\nclang version 99.1.2 (tck)")
+    lbr_drop([parent_of(fake).unwrap()])
+end tck_identity_format
+
+@test("a --cc naming another clang is another run key and another standard module, and naming none again is the first")
+tck_named_clang()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val fake = tck_clang("clang version 99.0.0 (tck)")
+    val key = tck_key(root, None, None)
+    val std = tck_std_path(None)
+
+    assert(tck_key(root, None, Some(fake)) != key, "the run key did not move")
+    assert(tck_std_path(Some(fake)) != std, "the standard module's path did not move")
+    assert_eq(tck_key(root, None, None), key)
+    assert_eq(tck_std_path(None), std)
+    lbr_drop([root, parent_of(fake).unwrap()])
+end tck_named_clang
+
+@test("a --cc naming the clang the search finds, by its file, is that clang's identity")
+tck_named_same_file()
+    if !tck_ready() then return
+
+    assert_eq(toolchain_part(host_target(), Some(tck_real())), toolchain_part(host_target(), None))
+end tck_named_same_file
+
+@test("another clang first on the PATH is another key, and the PATH put back is the first")
+tck_path_clang()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val fake = tck_clang("clang version 99.0.0 (tck)")
+
+    assert_eq(tck_path_seam(root, parent_of(fake).unwrap()), "differs back-same")
+    lbr_drop([root, parent_of(fake).unwrap()])
+end tck_path_clang
+
+@test("a PATH whose new first directory holds no clang finds the same clang, and is the same key")
+tck_path_without_clang()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val empty = lbr_temp("sysl-tck-empty")
+
+    assert_eq(tck_path_seam(root, empty), "same back-same")
+    lbr_drop([root, empty])
+end tck_path_without_clang
+
+@test("a clang upgraded in place, at the same file, is another key; put back, it is the first")
+tck_upgraded_in_place()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val dir = lbr_temp("sysl-tck-cc")
+    val fake = tck_clang_in(dir, "clang version 90.0.0 (tck)")
+    val key = tck_key(root, None, Some(fake))
+    val std = tck_std_path(Some(fake))
+
+    tck_clang_in(dir, "clang version 91.0.0 (tck)")
+    forget_tool_answers()
+
+    val upgraded = tck_key(root, None, Some(fake))
+    val upgraded_std = tck_std_path(Some(fake))
+
+    tck_clang_in(dir, "clang version 90.0.0 (tck)")
+    forget_tool_answers()
+    assert(upgraded != key, "the run key did not move")
+    assert(upgraded_std != std, "the standard module's path did not move")
+    assert_eq(tck_key(root, None, Some(fake)), key)
+    assert_eq(tck_std_path(Some(fake)), std)
+    lbr_drop([root, dir])
+end tck_upgraded_in_place
+
+@test("a clang that prints no version is keyed on its file alone, and is still a key")
+tck_no_version()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val one = tck_clang("")
+    val other = tck_clang("")
+
+    assert_eq(toolchain_identity(one), s"$one\n")
+    assert(tck_key(root, None, Some(one)) != "no key", "a silent clang still has a key")
+    assert(tck_key(root, None, Some(one)) != tck_key(root, None, Some(other)), "two files, one key")
+    assert_eq(tck_key(root, None, Some(one)), tck_key(root, None, Some(one)))
+    lbr_drop([root, parent_of(one).unwrap(), parent_of(other).unwrap()])
+end tck_no_version
+
+@test("a --target cross build keys on the clang it builds with too")
+tck_cross_target()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val fake = tck_clang("clang version 99.0.0 (tck)")
+    val cross = Some("thumb-freestanding-softfp")
+    val key = tck_key(root, cross, None)
+
+    assert(key != "no key", "a cross build has a key")
+    assert(tck_key(root, cross, Some(fake)) != key, "the cross key did not move")
+    assert(tck_key(root, cross, None) != tck_key(root, None, None), "two machines, one key")
+    assert_eq(tck_key(root, cross, None), key)
+    lbr_drop([root, parent_of(fake).unwrap()])
+end tck_cross_target
+
+@test("a tool is found as the shell finds it: a bare name on the PATH, a path made absolute, a name found nowhere as itself")
+tck_resolved_tool()
+    if !tck_ready() then return
+
+    val fake = tck_clang("clang version 99.0.0 (tck)")
+    val dir = parent_of(fake).unwrap()
+    val search = env_get("PATH").unwrap_or("")
+
+    tck_setenv("PATH", s"/nonexistent-tck::$dir:$search")
+
+    val found = resolved_tool("clang")
+
+    tck_setenv("PATH", search)
+    assert_eq(found, fake)
+    assert_eq(resolved_tool(s"$dir/./clang"), fake)
+    assert_eq(resolved_tool("no-such-tool-tck"), "no-such-tool-tck")
+    assert(resolved_tool("clang").starts_with("/"), "the PATH's clang is a file")
+    lbr_drop([dir])
+end tck_resolved_tool
+
+// -- through the command line ---------------------------------------------------------------------
+
+private tck_cli(args: []const string) -> int = run_cli(args, piece -> ())
+
+private tck_caches() -> string
+    val cache = lbr_temp("sysl-tck-cache")
+
+    use_run_cache_dir(Some(cache))
+    use_root_cache_dir(Some(cache))
+    use_c_object_cache_dir(Some(cache))
+    set_std_search(Some(s"$cache/std.syslib"))
+    clear_run_cache_counts()
+    clear_root_artifact_counts()
+    cache
+end tck_caches
+
+private tck_done(cache: string)
+    use_run_cache_dir(None)
+    use_root_cache_dir(None)
+    use_c_object_cache_dir(None)
+    set_std_search(None)
+    reset_search_paths()
+    remove_dir_all(cache).unwrap_or(())
+end tck_done
+
+@test("sysl run through the real clang, another on the PATH, and the real one again: a miss, a rebuild, a hit")
+tck_run_seam()
+    if !tck_ready() then return
+
+    val root = tck_project()
+    val fake = tck_clang("clang version 99.0.0 (tck)")
+    val search = env_get("PATH").unwrap_or("")
+    val cache = tck_caches()
+    var how: Buf[string] = buf()
+
+    for step in 0..<3
+        tck_setenv("PATH", if step == 1 then s"${parent_of(fake).unwrap()}:$search" else search)
+
+        val before = run_cache_counts()
+        val code = tck_cli(["sysl", "run", root])
+        val after = run_cache_counts()
+
+        how.push(if code != 0 then "refused" else if after.1 > before.1 then "miss"
+                 else if after.0 > before.0 then "hit" else "none")
+
+    tck_setenv("PATH", search)
+    tck_done(cache)
+    assert_eq(join(how.view(), " "), "miss miss hit")
+    lbr_drop([root, parent_of(fake).unwrap()])
+end tck_run_seam
+
+@test("a --lib root's artifact through the real clang, another named, and the real one again: a miss, a rebuild, a hit")
+tck_lib_root_seam()
+    if !tck_ready() then return
+
+    val lib = lbr_temp("sysl-tck-lib")
+
+    make_dir_all(s"$lib/geo").unwrap()
+    write_text(s"$lib/geo/geo.sysl", "module geo\n\nvalue() -> int = 3\n").unwrap()
+
+    val root = lbr_temp("sysl-tck")
+
+    write_text(s"$root/package.hocon", "package { name = \"app\", version = \"1.0.0\" }\n").unwrap()
+    write_text(s"$root/main.sysl", "import geo\n\nprint(geo.value())\n").unwrap()
+
+    val fake = tck_clang("clang version 99.0.0 (tck)")
+    val cache = tck_caches()
+    var how: Buf[string] = buf()
+
+    for step in 0..<3
+        val named = if step == 1 then s"--cc $fake" else ""
+        val before = root_artifact_counts()
+        var args: Buf[string] = buf()
+
+        for word in ["sysl", "build", root, "-o", s"$cache/program", "--lib", lib]
+            args.push(word)
+
+        if step == 1
+            args.push("--cc")
+            args.push(fake)
+
+        val code = tck_cli(args.view())
+        val after = root_artifact_counts()
+
+        how.push(if code != 0 then s"refused$named" else if after.0 > before.0 then "hit"
+                 else if after.1 > before.1 then "miss" else "none")
+
+    tck_done(cache)
+    assert_eq(join(how.view(), " "), "miss miss hit")
+    lbr_drop([root, lib, parent_of(fake).unwrap()])
+end tck_lib_root_seam
+
+// -- --cc reaches every clang a compilation asks -------------------------------------------------------
+//
+// No machine has a clang at `/nonexistent/clang`, so a message naming it proves the flag travelled
+// to the question asked, rather than that the search found something plausible.
+
+private const TckAbsent: string = "/nonexistent/clang"
+
+// A lowering builds the standard module first, which a clang that does not exist cannot, so the probes
+// inside the analysis are watched instead through a clang that writes down every command line it is
+// handed and then runs the real one. What one file lowered for `target` through it had to say, and
+// every command line it was handed.
+private tck_lowered_logged(text: string, target: Option[string]) -> (string, string)
+    val dir = lbr_temp("sysl-tck-log")
+    val cc = s"$dir/clang"
+
+    write_text(cc, "#!/bin/sh\necho \"$@\" >> " + s"$dir/log" + "\nexec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", cc], "", [], true).unwrap()
+    write_text(s"$dir/main.sysl", text).unwrap()
+
+    // The standard module this clang builds is kept in the case's own directory, not the machine's.
+    set_std_search(Some(s"$dir/std.syslib"))
+    name_cc(Some(cc))
+
+    val said = emit_llvm_text(s"$dir/main.sysl", target) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> analysis_report(made.report)
+
+    name_cc(None)
+    set_std_search(None)
+
+    val log = read_text(s"$dir/log").unwrap_or("")
+
+    lbr_drop([dir])
+    (said, log)
+end tck_lowered_logged
+
+@test("a c const block is measured by the clang --cc names")
+tck_cc_reaches_c_probe()
+    if !tck_ready() then return
+
+    val (said, log) = tck_lowered_logged("c const\n    N: i32 = \"3\"\n\nprint(N.to_string())\n", None)
+
+    assert_eq(said, "")
+    assert(log.contains("sysl-cprobe"), log)
+end tck_cc_reaches_c_probe
+
+@test("a system register's name is checked by the clang --cc names")
+tck_cc_reaches_sysreg()
+    if !tck_ready() then return
+
+    val (said, log) = tck_lowered_logged("print(read_sysreg(\"midr_el1\"))\n", Some("aarch64-freestanding"))
+
+    assert_eq(said, "")
+    assert(log.contains("sysl-sysreg"), log)
+end tck_cc_reaches_sysreg
+
+@test("import-c reads its header through the clang --cc names")
+tck_cc_reaches_import_c()
+    if !tck_ready() then return
+
+    val dir = lbr_temp("sysl-tck-h")
+
+    write_text(s"$dir/one.h", "int one(int x);\n").unwrap()
+    name_cc(Some(TckAbsent))
+
+    val got = import_c_generate(s"$dir/one.h", IcOptions("", "", "", "", None, buf(), ""))
+
+    name_cc(None)
+    lbr_drop([dir])
+
+    got match
+        Ok(_) -> assert(false, "read the header without the named clang")
+        Err(why) -> assert(why.contains(TckAbsent), why)
+end tck_cc_reaches_import_c
+
+private const TckIr: string = "define void @f() {\n  ret void\n}\n"
+
+@test("the stack report's frames come from the clang --cc names")
+tck_cc_reaches_stack_report()
+    if !tck_ready() then return
+
+    name_cc(Some(TckAbsent))
+
+    val got = stack_usage_of(TckIr, host_target(), "1")
+
+    name_cc(None)
+
+    got match
+        Ok(_) -> assert(false, "laid out frames without the named clang")
+        Err(why) -> assert(why.contains(TckAbsent), why)
+end tck_cc_reaches_stack_report
+
+@test("--explain-checks optimizes through the clang --cc names")
+tck_cc_reaches_explain_checks()
+    if !tck_ready() then return
+
+    name_cc(Some(TckAbsent))
+
+    val got = optimized_texts(TckIr, host_target(), "1")
+
+    name_cc(None)
+
+    got match
+        Ok(_) -> assert(false, "optimized without the named clang")
+        Err(why) -> assert(why.contains(TckAbsent), why)
+end tck_cc_reaches_explain_checks
+
+// -- a dialect answer is the clang's, not the name's ------------------------------------------------
+
+// A `clang` in a fresh directory that refuses the sret attributes and compiles a `-S` of anything into
+// a call of `llvm.va_start` by name -- an older LLVM in both respects -- and runs the real one otherwise.
+private tck_old_clang() -> string
+    val dir = lbr_temp("sysl-tck-old")
+    val at = s"$dir/clang"
+
+    write_text(at, "#!/bin/sh\n" +
+                   "if [ \"$1\" = --version ]; then echo 'clang version 18.0.0 (tck old)'; exit 0; fi\n" +
+                   "if [ \"$1\" = -S ]; then while [ $# -gt 0 ]; do " +
+                   "if [ \"$1\" = -o ]; then echo 'bl llvm.va_start' > \"$2\"; fi; shift; done; exit 0; fi\n" +
+                   "for a in \"$@\"; do case \"$a\" in *.ll) if grep -q 'dead_on_unwind writable' \"$a\"; " +
+                   "then exit 1; fi;; esac; done\n" +
+                   "exec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", at], "", [], true).unwrap()
+    at
+end tck_old_clang
+
+// What `in_clang_dialect` makes of `ir` for a bare `clang` under the PATH as it is, with the old clang's
+// directory first, and as it is again -- one process, as one build or one test run is.
+private tck_dialect_seam(ir: string) -> (string, string, string)
+    val old = tck_old_clang()
+    val search = env_get("PATH").unwrap_or("")
+    val first = in_clang_dialect("clang", ir)
+
+    tck_setenv("PATH", s"${parent_of(old).unwrap()}:$search")
+
+    val second = in_clang_dialect("clang", ir)
+
+    tck_setenv("PATH", search)
+
+    val third = in_clang_dialect("clang", ir)
+
+    lbr_drop([parent_of(old).unwrap()])
+    (first, second, third)
+end tck_dialect_seam
+
+@test("whether a clang reads the sret attributes is asked again when the PATH finds another clang")
+tck_sret_answer_per_clang()
+    if !tck_ready() then return
+
+    val ir = "define void @f(ptr noalias sret(i64) align 8 dead_on_unwind writable %o) {\n  ret void\n}\n"
+    val (first, second, third) = tck_dialect_seam(ir)
+
+    assert_eq(first, ir)
+    assert(!second.contains("dead_on_unwind"), second)
+    assert_eq(third, ir)
+end tck_sret_answer_per_clang
+
+@test("whether a clang lowers the overloaded va_start is asked again when the PATH finds another clang")
+tck_va_answer_per_clang()
+    if !tck_ready() then return
+
+    val ir = "define void @g(...) {\n  %v = alloca [64 x i8]\n  call void @llvm.va_start.p0(ptr %v)\n" +
+             "  ret void\n}\n\ndeclare void @llvm.va_start.p0(ptr)\n"
+    val (first, second, third) = tck_dialect_seam(ir)
+
+    assert_eq(first, ir)
+    assert(second.contains("@llvm.va_start(") && !second.contains("@llvm.va_start.p0("), second)
+    assert_eq(third, ir)
+end tck_va_answer_per_clang
+
+// A `clang` in a fresh directory whose `-###` lists one feature, `+tck`, and whose `-emit-llvm` text
+// lays data out as `e-tck`; it runs the real one otherwise.
+private tck_feature_clang() -> string
+    val dir = lbr_temp("sysl-tck-feat")
+    val at = s"$dir/clang"
+
+    write_text(at, "#!/bin/sh\n" +
+                   "if [ \"$1\" = --version ]; then echo 'clang version 99.0.0 (tck features)'; exit 0; fi\n" +
+                   "for a in \"$@\"; do\n" +
+                   "  if [ \"$a\" = '-###' ]; then echo ' \"clang\" \"-cc1\" \"-target-feature\" \"+tck\"' >&2; exit 0; fi\n" +
+                   "  if [ \"$a\" = -emit-llvm ]; then echo 'target datalayout = \"e-tck\"'; exit 0; fi\n" +
+                   "done\n" +
+                   "exec " + tck_real() + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", at], "", [], true).unwrap()
+    at
+end tck_feature_clang
+
+@test("the processor's feature list is asked again when the PATH finds another clang")
+tck_features_per_clang()
+    if !tck_ready() then return
+
+    val fake = tck_feature_clang()
+    val search = env_get("PATH").unwrap_or("")
+    val t = host_target()
+    val first = processor_features(t).unwrap()
+
+    tck_setenv("PATH", s"${parent_of(fake).unwrap()}:$search")
+
+    val second = processor_features(t).unwrap()
+
+    tck_setenv("PATH", search)
+
+    val third = processor_features(t).unwrap()
+
+    lbr_drop([parent_of(fake).unwrap()])
+    assert(!join(first.view(), " ").contains("+tck"), "the real clang's list")
+    assert_eq(join(second.view(), " "), "+tck")
+    assert_eq(join(third.view(), " "), join(first.view(), " "))
+end tck_features_per_clang
+
+@test("the data layout is asked again when the PATH finds another clang")
+tck_layout_per_clang()
+    if !tck_ready() then return
+
+    val fake = tck_feature_clang()
+    val search = env_get("PATH").unwrap_or("")
+    val t = host_target()
+    val first = clang_layout("clang", t)
+
+    tck_setenv("PATH", s"${parent_of(fake).unwrap()}:$search")
+
+    val second = clang_layout("clang", t)
+
+    tck_setenv("PATH", search)
+
+    val third = clang_layout("clang", t)
+
+    lbr_drop([parent_of(fake).unwrap()])
+    assert(first.starts_with("target datalayout = ") && !first.contains("e-tck"), first)
+    assert_eq(second, "target datalayout = \"e-tck\"")
+    assert_eq(third, first)
+end tck_layout_per_clang
+
+// The LLVM Homebrew installs beside Apple's clang, where it is one and says something else.
+private tck_second_llvm() -> Option[string]
+    val brew = "/opt/homebrew/opt/llvm/bin/clang"
+
+    if !is_file(brew) then return None
+
+    if clang_version_line(brew) == clang_version_line(tck_real()) then None else Some(brew)
+end tck_second_llvm
+
+@test("the standard module LTO-built by one LLVM is not handed to a build through another (needs a second LLVM)")
+tck_lto_across_llvms()
+    if !tck_ready() then return
+
+    val brew = tck_second_llvm() match
+        None -> return
+        Some(found) -> found
+
+    // The machine's own caches, moved to a home of the case's own, are what the failure went through.
+    val home = lbr_temp("sysl-tck-home")
+    val saved = env_get("HOME").unwrap_or("")
+    val root = tck_project()
+
+    tck_setenv("HOME", home)
+
+    val first = tck_cli(["sysl", "build", root, "-o", s"$home/one", "--lto", "thin", "--cc", brew])
+    val second = tck_cli(["sysl", "build", root, "-o", s"$home/two", "--lto", "thin"])
+
+    tck_setenv("HOME", saved)
+    reset_search_paths()
+    assert_eq(s"$first $second", "0 0")
+    assert(exists(s"$home/two"), "the second build linked nothing")
+    remove_dir_all(home).unwrap_or(())
+    lbr_drop([root])
+end tck_lto_across_llvms

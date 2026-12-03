@@ -79,9 +79,15 @@ private arc_value(e: *Emit, ty: Type, v: Val, retain: bool) = ty match
 
         val subject = if is_trait(*inner) then erased_box(e, v) else v
 
+        // **A box a scoped child's lend may reach changes its count through the view owners' pair**,
+        // which is atomic while the box is marked (`emit_lend.sysl`). It is never compact, and its
+        // release inside a drain goes through `arc.reap`, which queues it on the same slot.
+        if !sync && lent_payload(e, *inner)
+            e.maybe_heap = true
+            arc_call(e, s"arc.${if retain then "retain" else "release"}_maybe", subject)
         // **A compact box is let go of through its own type's release**, wherever that happens: it
         // has no hook for the drain to call, so it is never queued on the drain's slot.
-        if !retain && !sync && is_compact(e, *inner)
+        else if !retain && !sync && is_compact(e, *inner)
             release_compact(e, *inner, subject)
         else if e.draining && !retain && !sync
             push_ref(e, *inner, subject)
@@ -99,7 +105,11 @@ private arc_value(e: *Emit, ty: Type, v: Val, retain: bool) = ty match
 
         val subject = if is_trait(*inner) then erased_box(e, v) else v
 
-        arc_call(e, s"arc.weak_${if retain then "retain" else "release"}", subject)
+        // A weak count of a box a lend may reach is changed atomically while the box is marked.
+        if lent_payload(e, *inner)
+            e.lend_heap = true
+            arc_call(e, s"arc.weak_${if retain then "retain" else "release"}_lent", subject)
+        else arc_call(e, s"arc.weak_${if retain then "retain" else "release"}", subject)
     Slice(_, _) ->
         arc_call(e, s"arc.${if retain then "retain" else "release"}_maybe", view_owner(e, ty, v))
     Str ->
@@ -1139,6 +1149,8 @@ gen_helper(e: *Emit, what: HelperReq, name: string) -> Option[IrFunc]
         HrCallerShim(target) -> caller_shim_sig(e, name, target)
         HrPlace(target) -> place_entry_sig(e, name, target)
         HrZeroAdapter(_, slot) -> adapter_sig(e, name, slot)
+        HrLendBox(_) -> helper_sig(name, lend_box_params())
+        HrLendErased -> helper_sig(name, lend_erased_params())
 
     what match
         HrValue(ty, retain) ->
@@ -1170,6 +1182,8 @@ gen_helper(e: *Emit, what: HelperReq, name: string) -> Option[IrFunc]
         HrCallerShim(target) -> gen_caller_shim(e, target)
         HrPlace(target) -> gen_place_entry(e, target)
         HrZeroAdapter(table, slot) -> gen_zero_adapter(e, table, slot)
+        HrLendBox(payload) -> gen_lend_box(e, payload)
+        HrLendErased -> gen_lend_erased(e)
 
     if has_gap(e) then return None
 
@@ -1197,6 +1211,11 @@ private gen_drop_hook(e: *Emit, payload: Type, frees: bool)
 
     emit_term(e, InCondBr(VReg("storage"), give, over))
     emit_label(e, over)
+
+    // **A scoped child's closure that was lent references unmarks what its lend marked** before it
+    // lets go of them: the scope has joined every thread that could reach them by the time the last
+    // share of the closure goes (`emit_lend.sysl`).
+    close_lend_record(e, payload, VReg("p"))
 
     // A payload holding nothing is here only because the aligned pair made it: nothing to walk.
     if !owns_value(e, payload) && destructor_of(e, payload).is_none()
@@ -1254,6 +1273,7 @@ private gen_frame_down(e: *Emit, payload: Type)
         return
     end if
 
+    close_lend_record(e, payload, VReg("p"))
     let_go_of_payload(e, payload, payload_of(e, payload, VReg("p")), false)
     emit_term(e, InRet(None, None))
 end gen_frame_down

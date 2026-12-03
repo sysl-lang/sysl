@@ -12,7 +12,9 @@ import sysl.text.{str_builder, Search}
 //
 // **The clang itself is asked, by handing it each form.** A version number would need a table from
 // Apple's numbering to LLVM's, which Apple does not publish and which is not a line: Apple clang 15 has
-// parts of two LLVM releases. The answer is kept per path, for the process.
+// parts of two LLVM releases. The answer is kept per clang for the process -- per `toolchain_identity`,
+// the file a name runs and its version line, so a bare `clang` reached through another PATH is asked
+// again rather than answered for the first one.
 //
 // **A clang that reads everything gets the text untouched**, byte for byte.
 
@@ -39,8 +41,10 @@ private var va_answers: Buf[(string, bool)] = buf()
 // of a back end**; the probe is about the words. A clang that cannot be run at all is said to read
 // them, leaving the sentence about that to the step that goes on to need it.
 private clang_reads_sret(cc: string) -> bool
+    val asking = toolchain_identity(cc)
+
     for row in sret_answers
-        if row.0 == cc then return row.1
+        if row.0 == asking then return row.1
 
     var answer = true
     val dir = make_temp_dir("sysl-dialect")
@@ -56,15 +60,17 @@ private clang_reads_sret(cc: string) -> bool
 
         remove_dir_all(d).unwrap_or(())
 
-    sret_answers.push((cc, answer))
+    sret_answers.push((asking, answer))
     answer
 end clang_reads_sret
 
 // Whether a call of the overloaded `llvm.va_start` comes out of this clang as anything but a call of
 // a function by that name.
 private clang_lowers_va(cc: string) -> bool
+    val asking = toolchain_identity(cc)
+
     for row in va_answers
-        if row.0 == cc then return row.1
+        if row.0 == asking then return row.1
 
     var answer = true
     val dir = make_temp_dir("sysl-dialect")
@@ -80,7 +86,7 @@ private clang_lowers_va(cc: string) -> bool
 
         remove_dir_all(d).unwrap_or(())
 
-    va_answers.push((cc, answer))
+    va_answers.push((asking, answer))
     answer
 end clang_lowers_va
 
@@ -119,12 +125,13 @@ private var bfloat_answers: Buf[(string, bool)] = buf()
 // one (`soft_bf16.sysl`). **A clang known to be recent is not asked**, since this one takes an object
 // out of the back end, on the way to every program's lowering. No clang at all has no back end to fail.
 clang_lacks_bfloat(t: Target) -> bool
-    val asking = s"${t.triple} ${named_cc().unwrap_or("")}"
+    val found = find_clang(t, named_cc())
+    val asking = s"${t.triple} ${toolchain_part(t, named_cc())}"
 
     for row in bfloat_answers
         if row.0 == asking then return row.1
 
-    val answer = find_clang(t, named_cc()) match
+    val answer = found match
         Err(_) -> false
         Ok(cc) -> !clang_known_recent(cc) && !clang_lowers_bfloat(cc, t)
 

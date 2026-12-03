@@ -1128,12 +1128,18 @@ struct Untouched
 
     // What every question reads, by number (`plan_of`).
     plan: Option[UntouchedPlan]
+
+    // **A destructor's writes are its body's** (`drop_bodies`): for each body, the destructors the
+    // values it lets go of may run, which the edge-write summary joins as it joins a callee's; and each
+    // type's answer, `None` where a destructor may run that no name says.
+    edge_drops: Buf[Buf[string]]
+    drop_named: Map[string, Option[Buf[string]]]
 end Untouched
 
 // An empty summary, for an emitter that has not read a program yet.
 untouched_none() -> Untouched =
     Untouched(buf(), buf(), buf(), buf(), buf(), no_casts(), buf(), map(), buf(), buf(), buf(), buf(), buf(), buf(),
-              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map(), None)
+              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map(), None, buf(), map())
 
 // The functions one question to `untouched_by` cleared, as one bit a name over the summary's numbering.
 //
@@ -1396,6 +1402,10 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
     u.edge_tables = tables
 
     val memo = drop_memo(dropping)
+    var dtors: Map[string, string] = map()
+
+    for item in p.destructors
+        dtors.put(item.0, item.1)
 
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
@@ -1457,15 +1467,19 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
         u.opaque.push(reach.opaque)
         u.releases.push(reach.releases)
 
-        // **A release that may run a destructor runs code this summary does not read** (BI5 refines it
-        // to the destructor bodies' own summaries). Where the program sees every table, an object
-        // behind a trait or a closure's environment runs one only where a type erased into it holds
-        // one (`drops`).
+        // **A release that may run a destructor writes what that destructor's body writes**: the
+        // destructors it may run are joined as callees are (`drop_bodies`). Where the program sees
+        // every table, an object behind a trait or a closure's environment runs one only where a type
+        // erased into it holds one (`drops`). One no name says -- behind a trait a library cannot open,
+        // in a type not settled -- runs code this summary cannot read.
+        var dropped: Buf[string] = buf()
+
         for item in reach.releases
-            if drops(&u, item)
+            if drops(&u, item) && !drop_bodies(&u, item, dtors, &dropped)
                 reach.writes.hide(s"a destructor of '${type_show(item)}'")
                 break
 
+        u.edge_drops.push(dropped)
         u.edge_own.push(reach.writes.w)
 
         for item in reach.wcasts.c.anywhere
@@ -2215,6 +2229,88 @@ drops(u: *Untouched, t: Type) -> bool
     out
 end drops
 
+// The destructors letting go of a value of `t` may run, added to `out` by the name of their bodies
+// (`dtors`, each type's from `TProgram.destructors`); false where one may run that no name says.
+private drop_bodies(u: *Untouched, t: Type, dtors: Map[string, string], out: *Buf[string]) -> bool
+    val k = mangle(t)
+    val known = u.drop_named.get(k) match
+        Some(x) -> x
+        None ->
+            var names: Buf[string] = buf()
+            var seen: Set[string] = set()
+            val found: Option[Buf[string]] =
+                if drop_walk(t, u.dropping, u.edge_tables, dtors, &names, &seen) then Some(names) else None
+
+            u.drop_named.put(k, found)
+            found
+
+    if known.is_none() then return false
+
+    for item in known.unwrap()
+        out.push(item)
+
+    true
+end drop_bodies
+
+// Every destructor a value of `t` holds, by value or through what keeps its object alive -- as
+// `holds_dropping` finds one -- with a trait object opened into the types its tables were built for
+// where every table is known (`closed_erased`). False at what no table opens: a trait object in a
+// build that cannot see every table, a closure's environment there, a type not settled, and a type with
+// a destructor whose body has no name.
+private drop_walk(t: Type, dropping: Buf[Type], tables: Option[TraitTables], dtors: Map[string, string],
+                  out: *Buf[string], seen: *Set[string]) -> bool
+    if has_type(dropping, t)
+        dtors.get(mangle(t)) match
+            Some(name) -> out.push(name)
+            None -> return false
+
+    t match
+        Trait(_, _, _) ->
+            if tables.is_none() then return false
+            if !seen.add(s"trait ${mangle(t)}") then return true
+
+            for vt in trait_tables(tables.unwrap(), t)
+                if !drop_walk(vt.for_type, dropping, tables, dtors, out, seen) then return false
+
+            true
+        Abstract(_, _) -> false
+        Unknown -> false
+        Array(_, elem, _) -> drop_walk(*elem, dropping, tables, dtors, out, seen)
+        Ref(inner, _, _) -> drop_walk(*inner, dropping, tables, dtors, out, seen)
+        Slice(elem, _) -> drop_walk(*elem, dropping, tables, dtors, out, seen)
+        Constrained(d) -> drop_walk(d.base, dropping, tables, dtors, out, seen)
+        Volatile(inner) -> drop_walk(*inner, dropping, tables, dtors, out, seen)
+        Pack(elems) ->
+            for item in elems
+                if !drop_walk(item, dropping, tables, dtors, out, seen) then return false
+
+            true
+        Results(parts) -> drop_walk(Struct(parts), dropping, tables, dtors, out, seen)
+        Struct(d) ->
+            if !seen.add(mangle(t)) then return true
+            if tables.is_none() && is_closure_literal(t) then return false
+
+            for item in d.fields
+                if !drop_walk(item.1, dropping, tables, dtors, out, seen) then return false
+
+            for item in d.targs
+                if !drop_walk(item, dropping, tables, dtors, out, seen) then return false
+
+            true
+        Enum(d) ->
+            if !seen.add(mangle(t)) then return true
+
+            for item in d.variants
+                for field in item.fields
+                    if !drop_walk(field.1, dropping, tables, dtors, out, seen) then return false
+
+            for item in d.targs
+                if !drop_walk(item, dropping, tables, dtors, out, seen) then return false
+
+            true
+        _ -> true
+end drop_walk
+
 // `holds_erased` where every table is known: a trait object is opened into the types its tables were
 // built for, each judged as a value of it is, and a closure's environment into its captures.
 private closed_erased(t: Type, dropping: Buf[Type], tables: TraitTables, seen: *Set[string]) -> bool = t match
@@ -2918,11 +3014,14 @@ edge_text(k: EdgeKey) -> string =
 // walked the list made the solve cubic in the types a body writes.
 //
 // **Opaque is the top, and it absorbs**: an opaque summary may write every edge and read every count,
-// so it keeps no list -- they are let go of when it becomes opaque, and nothing is added after. **A
-// summary that would name more than `EdgeLimit` things is widened to opaque**, which bounds both what
-// each function's answer holds and how many times the fixed point can grow it: a call through a
-// closure of a type the whole program makes many closures at (the compiler's own walks) reaches most
-// of the program, and following every edge all of that writes is worth nothing to a caller anyway.
+// so it keeps no list -- they are let go of when it becomes opaque, and nothing is added after.
+//
+// **An answer is never widened for its size**: it is a set per kind -- edges by owner type and field,
+// types written through, types whose count is read -- each found by its spelling, so a body reaching
+// most of the program (a call through a closure the compiler's own walks make many of) still answers
+// which edges, and a caller can tell a walk that only reads from one that writes. What bounds the solve
+// is that each call is joined once (`edge_solve`), and a body that adds nothing shares its callee's
+// answer rather than copying it (`edge_component`).
 struct EdgeWrites
     keys: Buf[EdgeKey]
     named: Set[string]
@@ -2938,7 +3037,7 @@ struct EdgeWrites
 
         self.named.add(k.text)
         self.keys.push(k)
-        self.bound()
+        true
 
     inside(*self, t: Type) -> bool
         val u = underlying(t)
@@ -2952,7 +3051,7 @@ struct EdgeWrites
 
         self.within_at.add(spelled, self.within.len())
         self.within.push(u)
-        self.bound()
+        true
 
     count(*self, t: Type) -> bool
         val u = underlying(t)
@@ -2966,7 +3065,7 @@ struct EdgeWrites
 
         self.counts_at.add(spelled, self.counts.len())
         self.counts.push(u)
-        self.bound()
+        true
 
     // Whether a value of `t` may have its count read.
     has_count(self, t: Type) -> bool
@@ -2988,13 +3087,6 @@ struct EdgeWrites
         self.counts = buf()
         self.within_at = type_index()
         self.counts_at = type_index()
-        true
-
-    // Something was added: widened to opaque where it now names more than `EdgeLimit` things.
-    bound(*self) -> bool
-        if self.keys.len() + self.within.len() + self.counts.len() > EdgeLimit
-            self.hide(s"more than $EdgeLimit edges and types to follow", "")
-
         true
 
     // Adds what `other` may write; whether anything was new.
@@ -3051,10 +3143,6 @@ struct TypeIndex
 end TypeIndex
 
 type_index() -> TypeIndex = TypeIndex(buf(), map(), buf())
-
-// The most edges, written-through types and count-read types one summary names before it is widened
-// to opaque.
-const EdgeLimit: usize = 64
 
 // Whether a summary may overwrite edge `k`: it is opaque, names it, or writes through a pointer a value
 // of a type the edge's value lays out by value.
@@ -3366,10 +3454,10 @@ private note_wcast(out: &CastSink, x: TExpr) = *x.kind match
         _ -> ()
     _ -> ()
 
-// A body's own writes, judged against the program's writable casts: a write through a pointer to a type
-// a cast made from anything may land anywhere, so it is opaque; one to a type made from the address of
-// a named object lands in that object, whose counted edges it may then overwrite; and the rest is kept
-// where the type holds a count, since only then can it change an edge.
+// A body's own writes, judged against the program's writable casts: **a write through a pointer a cast
+// made is a write of the type it stores**, as any write through a pointer is -- so one through a cast
+// from an unnamed source is kept where that type holds a count, like the rest; one to a type made from
+// the address of a named object lands in that object, whose counted edges it may then overwrite.
 edge_finish(own: EdgeWrites, casts: Casts) -> EdgeWrites
     var out = edge_writes_none()
     val sink = edge_sink()
@@ -3383,8 +3471,6 @@ edge_finish(own: EdgeWrites, casts: Casts) -> EdgeWrites
         out.count(item)
 
     for item in own.within
-        if has_type(casts.anywhere, item) then out.hide("a store through a pointer a cast made", own.opaque_in)
-
         casts.froms.get(mangle(item)) match
             Some(objs) ->
                 for obj in objs
@@ -3419,10 +3505,12 @@ private unseen_edges(name: string) -> EdgeWrites
     w
 end unseen_edges
 
-// **A foreign function is trusted as a program trusts it on a path that ends** (`quiet_callees`): only
-// in a program, and only while every sysl function C can call (`c_entered`) writes no edge and reads
-// no count, so nothing C can call back into changes one. Otherwise the summary is solved again with
-// every foreign call opaque.
+// **A foreign call in a program writes what it is handed, and what C can call back into**: every sysl
+// function C can call (`c_entered`) is reached from every foreign call, through one node that calls
+// them all (`edge_solve`'s `back`) -- so a program whose callbacks write nothing trusts every foreign
+// call, and one whose callbacks write some edges finds exactly those behind each one, not everything. A
+// library cannot see what C calls, since the program it is linked into may hand C anything: there every
+// foreign call is opaque.
 private edge_fixpoint(u: *Untouched)
     val p = u.edge_program.unwrap()
 
@@ -3437,24 +3525,21 @@ private edge_fixpoint(u: *Untouched)
     for item in p.externs
         if item.abandons then abandoning.add(item.name)
 
-    var trusting = p.entry_point
-
-    if trusting
-        u.edge_foreign = foreign_edges(p, u.edge_casts, "")
-        u.edge_fix = edge_solve(u, abandoning)
-
-        for item in c_entered(p)
-            u.edge_index.get(item) match
-                Some(i) -> if !edge_quiet(u.edge_fix[i]) then trusting = false
-                None -> ()
+    if !p.entry_point
+        u.edge_foreign = foreign_edges(p, u.edge_casts, "a library cannot see what C calls")
+        u.edge_fix = edge_solve(u, abandoning, None)
+        return
     end if
 
-    if trusting then return
+    var back: Buf[usize] = buf()
 
-    val why = if p.entry_point then "C can call back into code that writes one" else "a library cannot see what C calls"
+    for item in c_entered(p)
+        u.edge_index.get(item) match
+            Some(i) -> back.push(i)
+            None -> ()
 
-    u.edge_foreign = foreign_edges(p, u.edge_casts, why)
-    u.edge_fix = edge_solve(u, abandoning)
+    u.edge_foreign = foreign_edges(p, u.edge_casts, "")
+    u.edge_fix = edge_solve(u, abandoning, Some(back))
 end edge_fixpoint
 
 private edge_quiet(w: EdgeWrites) -> bool =
@@ -3502,9 +3587,13 @@ private foreign_into(sink: &EdgeSink, name: string, elem: Type, read_only: bool)
 // callees first, so a body's callees are settled before it is, and the bodies of one cycle -- which all
 // reach one another, so all write the same -- share one answer, made once. Joining a callee's answer
 // into its callers again each time it grew joined the program's largest answers thousands of times.
-private edge_solve(u: *Untouched, abandoning: Set[string]) -> Buf[EdgeWrites]
+//
+// **`back`, where given, is what C can call**: one node past the bodies calls each of them, and every
+// call to a foreign function calls that node too.
+private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usize]]) -> Buf[EdgeWrites]
     var fix: Buf[EdgeWrites] = buf()
     var callees: Buf[Buf[usize]] = buf()
+    val hub = u.names.len()
 
     for i in 0..<u.names.len()
         var w = edge_finish(u.edge_own[i], u.edge_casts)
@@ -3513,6 +3602,10 @@ private edge_solve(u: *Untouched, abandoning: Set[string]) -> Buf[EdgeWrites]
 
         fix.push(w)
         callees.push(buf())
+
+    if back.is_some()
+        fix.push(edge_writes_none())
+        callees.push(back.unwrap())
 
     // Each callee once: a call through a closure names every closure of its type, at every such call.
     for i in 0..<u.names.len()
@@ -3529,19 +3622,33 @@ private edge_solve(u: *Untouched, abandoning: Set[string]) -> Buf[EdgeWrites]
                 named.add(item)
                 called.push(item)
 
+        for item in u.edge_drops[i]
+            if !named.has(item)
+                named.add(item)
+                called.push(item)
+
+        var foreign = false
+
         for item in called
             u.edge_index.get(item) match
                 Some(j) -> if j != i then callees[i].push(j)
                 None ->
                     var w = fix[i]
-                    var other = u.edge_foreign.get(item).unwrap_or(unseen_edges(item))
+                    val known = u.edge_foreign.get(item)
+                    var other = known.unwrap_or(unseen_edges(item))
 
                     if other.opaque != "" && other.opaque_in == "" then other.opaque_in = u.names[i]
 
                     w.join(other)
                     fix[i] = w
+                    foreign = foreign || known.is_some()
+
+        if foreign && back.is_some() then callees[i].push(hub)
 
     edge_scc(&fix, callees)
+
+    if back.is_some() then fix.pop()
+
     fix
 end edge_solve
 
@@ -3632,6 +3739,12 @@ private edge_component(fix: *Buf[EdgeWrites], callees: Buf[Buf[usize]], comp: Bu
         val f = members[0]
         var w = (*fix)[f]
 
+        // **A body that writes nothing itself and calls one body answers that body's answer**, the
+        // same lists rather than a copy of them: no answer is changed once its component is closed.
+        if edge_quiet(w) && callees[f].len() == 1
+            (*fix)[f] = (*fix)[callees[f][0]]
+            return
+
         for j in callees[f]
             w.join((*fix)[j])
 
@@ -3648,9 +3761,7 @@ private edge_component(fix: *Buf[EdgeWrites], callees: Buf[Buf[usize]], comp: Bu
         for j in callees[members[members.len() - 1 - k]]
             if comp[j] != at then all.join((*fix)[j])
 
+    // The bodies of one cycle share one answer -- but one opaque for a reason of its own keeps it.
     for f in members
-        var w = (*fix)[f]
-
-        w.join(all)
-        (*fix)[f] = w
+        if (*fix)[f].opaque == "" then (*fix)[f] = all
 end edge_component

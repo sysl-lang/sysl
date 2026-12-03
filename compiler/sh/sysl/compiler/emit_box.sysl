@@ -57,6 +57,7 @@ gen_box(e: *Emit, value: TExpr, ref_ty: Type) -> Val
         emit(e, InStore(lty(e, inner), v, slot, AccPlain, None))
 
     shared_box_payload(e, ref_ty, inner, slot)
+    lend_box_payload(e, inner, slot)
     own_temp(e, opened.0, ref_ty)
 end gen_box
 
@@ -211,6 +212,7 @@ private gen_frame_box(e: *Emit, value: TExpr, ref_ty: Type, at: Option[Val]) -> 
     end if
 
     shared_box_payload(e, ref_ty, inner, slot)
+    lend_box_payload(e, inner, slot)
     own_temp(e, p, ref_ty)
 end gen_frame_box
 
@@ -1089,7 +1091,13 @@ gen_upgrade(e: *Emit, value: TExpr, opt_ty: Type, some: EnumVariant, none: EnumV
     var args: Buf[IrArg] = buf()
 
     args.push(ir_arg(LPtr, addr))
-    emit(e, ir_call(Some(got), LPtr, VGlobal("arc.upgrade"), args))
+
+    // An object a lend may reach is upgraded with a compare-and-swap while it is marked.
+    val lent = weak_inner(texpr_type(value)).map((t) -> lent_payload(e, t)).unwrap_or(false)
+
+    if lent then e.lend_heap = true
+
+    emit(e, ir_call(Some(got), LPtr, VGlobal(if lent then "arc.upgrade_lent" else "arc.upgrade"), args))
 
     val live = fresh_reg(e)
 

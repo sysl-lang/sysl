@@ -266,7 +266,9 @@ bls_alias_store()
     assert(!writes_edge(g, bls_field(bls_program(text), "m.Node", "next")), bls_says(g))
     assert(g.opaque == "" && g.within.is_empty(), bls_says(g))
 
-@test("a store through a pointer a cast made from another type is opaque; a read-only view is not")
+// A store through a cast pointer was once opaque, and made every byte write of the program opaque with
+// it (`docs/design/scoped-lend.md` § 7, stage 0); it is now a write of the type it stores.
+@test("a store through a pointer a cast made is a write of the type it stores; a counted one names its edges")
 bls_laundered_store()
     if bls_no_library() then return
 
@@ -285,10 +287,27 @@ bls_laundered_store()
     var u = bls_summary(bls_program(text))
     val w = bls_of(&u, "scribble")
 
-    assert_eq(w.opaque, "a store through a pointer a cast made", bls_says(w))
+    // A byte holds no count: no edge, and no opaque answer to spread.
+    assert(bls_quiet(w), bls_says(w))
+    assert(bls_quiet(bls_of(&u, "fill")), bls_says(bls_of(&u, "fill")))
 
-    // Every byte write in that program is now suspect: a `*u8` may lay over a `Node`.
-    assert_eq(bls_of(&u, "fill").opaque, "a store through a pointer a cast made", bls_says(bls_of(&u, "fill")))
+    // A cast to a pointer to something counted writes within that type, and every edge holding one.
+    val counted = bls_head() + """
+        import sysl.raw.ptr_cast
+
+        struct Cell
+            n: Option[&Node]
+
+        scribble(p: *u8)
+            val c: *Cell = ptr_cast(p)
+
+            c.n = None
+
+        """
+    var cu = bls_summary(bls_program(counted))
+    val cw = bls_of(&cu, "scribble")
+
+    assert(cw.opaque == "" && cw.within.len() == 1 && type_show(cw.within[0]) == "m.Cell", bls_says(cw))
 
     // Without the cast, the byte write changes no edge.
     var v = bls_summary(bls_program(bls_head() + "fill(b: []u8)\n    b[0] = 1\n\nlook(n: &Node) -> int = n.v\n"))
@@ -434,7 +453,9 @@ bls_foreign_call()
               bls_says(bls_of(&u, "poke")))
     assert_eq(bls_of(&u, "dots").opaque, "a foreign call to 'm.c_dots'", bls_says(bls_of(&u, "dots")))
 
-@test("no foreign call is trusted where C can call back into a function that writes an edge")
+// Every foreign call was once opaque wherever any callback wrote anything, which made each print of
+// the compiler opaque (`docs/design/scoped-lend.md` § 7, stage 0); it now writes what the callbacks do.
+@test("a foreign call writes what C can call back into: that edge, and nothing else")
 bls_foreign_call_back()
     if bls_no_library() then return
 
@@ -450,7 +471,24 @@ bls_foreign_call_back()
         """
     val w = bls_writes(text, "plain")
 
-    assert_eq(w.opaque, "a foreign call to 'm.c_labs' (C can call back into code that writes one)", bls_says(w))
+    assert_eq(bls_keys(w), "sysl.Option[&m.Node].Some.value, m.Node.next", bls_says(w))
+    assert(w.opaque == "" && w.within.is_empty() && w.counts.is_empty(), bls_says(w))
+
+    // A callback that is itself opaque makes every foreign call so, and says where.
+    val hidden = bls_head() + """
+        extern "labs" c_labs(x: long) -> long
+
+        @export("bls_back")
+        back(f: &Fn() -> unit) = f()
+
+        plain(n: &Node) -> long = c_labs(long(n.v))
+
+        """
+    var hp = bls_program(hidden)
+    var hu = untouched_summary(hp, bls_dropping(hp), set(), false)
+    val hw = bls_of(&hu, "plain")
+
+    assert(hw.opaque == "a call through a closure" && hw.opaque_in == bls_key("back"), bls_says(hw))
 
 // A program erasing a `Look` and doing `cut_with` to a `Cut` (`go(&a, n)` erases it too).
 private bls_tables(cut_with: string) -> string = bls_head() + s"""
@@ -581,7 +619,9 @@ bls_library_build()
 
 // -- releases and counts ---------------------------------------------------------------------------
 
-@test("a release that may run a destructor is opaque, and the type is named")
+// A release that may run a destructor was once opaque (`docs/design/scoped-lend.md` § 7, stage 0); it
+// now writes what the destructor's body writes.
+@test("a release that may run a destructor writes what the destructor writes, and only that")
 bls_destructor()
     if bls_no_library() then return
 
@@ -592,19 +632,61 @@ bls_destructor()
         impl Drop for Res
             drop(self) = print("gone", self.id)
 
+        struct Cutter
+            at: &Node
+
+        impl Drop for Cutter
+            drop(self)
+                self.at.next = None
+
         make(n: &Node) -> int
-            val r = Res(n.v)
+            val r: &Res = Res(n.v)
 
             r.id
+
+        cut(n: &Node) -> int
+            val c: &Cutter = Cutter(n)
+
+            c.at.v
 
         look(n: &Node) -> int = n.v
 
         """
     var u = bls_summary(bls_program(text))
-    val w = bls_of(&u, "make")
 
-    assert(w.opaque.starts_with("a destructor of '") && w.opaque.contains("Res"), bls_says(w))
+    assert(bls_quiet(bls_of(&u, "make")), bls_says(bls_of(&u, "make")))
+    assert_eq(bls_keys(bls_of(&u, "cut")), "sysl.Option[&m.Node].Some.value, m.Node.next", bls_says(bls_of(&u, "cut")))
+    assert_eq(bls_of(&u, "cut").opaque, "", bls_says(bls_of(&u, "cut")))
     assert(bls_quiet(bls_of(&u, "look")), bls_says(bls_of(&u, "look")))
+
+    // In a build that cannot see every table, a destructor behind a trait has no name: opaque.
+    val erased = bls_head() + """
+        trait Thing
+            id(self) -> int
+
+        struct Res
+            id: int
+
+        impl Drop for Res
+            drop(self) = print("gone", self.id)
+
+        impl Thing for Res
+            id(self) -> int = self.id
+
+        held(t: &Thing) -> int = 1
+
+        make() -> int = held(Res(1))
+
+        """
+    var ep = bls_program(erased)
+    var eu = untouched_summary(ep, bls_dropping(ep), set(), false)
+
+    assert_eq(bls_of(&eu, "held").opaque, "a destructor of '&m.Thing'", bls_says(bls_of(&eu, "held")))
+
+    // Where every table is in sight the object behind the trait is a `Res`, whose destructor is read.
+    var cu = untouched_summary(ep, bls_dropping(ep), set(), true)
+
+    assert(bls_quiet(bls_of(&cu, "held")), bls_says(bls_of(&cu, "held")))
 
 private bls_buffers() -> string = bls_head() + """
     import sysl.buf.{Buf, buf}
