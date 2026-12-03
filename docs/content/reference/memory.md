@@ -2450,6 +2450,8 @@ val r: int = scope((s) ->
     val a = s.spawn(() -> lookup(t, "f"))
     t.names.put("h", 3)
     a.join())
+
+print(r)
 ```
 
 ```error

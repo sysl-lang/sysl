@@ -137,6 +137,11 @@ private struct LendCx
     dtors: Map[string, (string, bool)]
     shown: Map[string, string]
     grew: bool
+
+    // Each type's destructors (`lend_drops`, `None` where one has no name), and each foreign
+    // function's answer against the current `back` -- both asked at every call.
+    drops: Map[string, Option[Buf[(string, bool)]]]
+    foreign_sums: Map[string, &LendSum]
 end LendCx
 
 // -- the check ------------------------------------------------------------------------------------
@@ -163,7 +168,7 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
 
     val tables: Option[TraitTables] = if a.closed then Some(tables_by_trait(vtables)) else None
     val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0), dtors,
-                             map(), false)
+                             map(), false, map(), map())
     val found: &SiteSink = SiteSink(buf())
 
     for f in funcs
@@ -174,7 +179,6 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
     if sites.is_empty() then return
 
     refuse_unmarkable(a, sites)
-    lend_solve(cx, funcs, vtables, externs)
 
     // Each scope's body that reaches a lend is checked whole, with every lend it reaches; a lend no
     // scope's body reaches -- one at a `@scoped` function of the program's own -- is checked from the
@@ -185,6 +189,8 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
         walk_block_stmts(f.body, expr_walk(true, e -> note_scope_body(bodies, e)))
 
     var covered: Set[string] = set()
+    var regions: Buf[(string, Buf[LendSite])] = buf()
+    var wanted: Set[string] = set()
 
     for body in bodies.names
         val tree = lend_tree(cx, body)
@@ -195,7 +201,12 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
                 mine.push(s)
                 covered.add(s.call)
 
-        if !mine.is_empty() then check_region(cx, body, mine)
+        if !mine.is_empty()
+            regions.push((body, mine))
+
+            for item in tree
+                wanted.add(item)
+        end if
 
     for s in sites
         if covered.has(s.call) then continue
@@ -203,7 +214,39 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
         var one: Buf[LendSite] = buf()
 
         one.push(s)
-        check_region(cx, s.home, one)
+        regions.push((s.home, one))
+
+        for item in lend_tree(cx, s.home)
+            wanted.add(item)
+
+    // **Only what a scope runs is read**: an object made inside a scope is written, while the scope
+    // runs, only by the bodies the scope reaches -- with what C can call back into during a foreign
+    // call, and the destructors a release may run.
+    val p = TProgram(buf(), buf(), vtables, externs, buf(), funcs, buf(), None, buf(), true, false, buf(), buf(), "",
+                     buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, buf(), false, false, false, true, map(),
+                     buf(), false)
+    val entered = c_entered(p)
+    var extra: Buf[string] = buf()
+
+    for item in entered
+        extra.push(item)
+
+    for item in destructors_of(a)
+        extra.push(item.1)
+
+    for root in extra
+        for item in lend_tree(cx, root)
+            wanted.add(item)
+
+    var reached: Buf[TFunc] = buf()
+
+    for f in funcs
+        if wanted.has(f.name) then reached.push(f)
+
+    lend_solve(cx, reached, entered)
+
+    for item in regions
+        check_region(cx, item.0, item.1)
 end check_lends
 
 // A lent closure's construction: its captures, each with the object types it reaches.
@@ -428,12 +471,7 @@ end table_callees
 // **Every answer only grows** -- a field is only ever found stale, a set only gains keys -- so the
 // program is read again until a reading changes nothing. A body not read yet answers nothing, which
 // is where the solve starts.
-private lend_solve(cx: &LendCx, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf[TExtern])
-    val p = TProgram(buf(), buf(), vtables, externs, buf(), funcs, buf(), None, buf(), true, false, buf(), buf(), "",
-                     buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, buf(), false, false, false, true, map(),
-                     buf(), false)
-    val entered = c_entered(p)
-
+private lend_solve(cx: &LendCx, funcs: Buf[TFunc], entered: Buf[string])
     loop
         cx.grew = false
 
@@ -442,6 +480,9 @@ private lend_solve(cx: &LendCx, funcs: Buf[TFunc], vtables: Buf[TVtable], extern
             val before = cx.sums.get(f.name)
 
             if before.is_none() || !same_sum(before.unwrap(), now) then cx.grew = true
+
+            // Once opaque, a body keeps the reason it was first given.
+            if before.is_some() && before.unwrap().opaque != "" then now.opaque = before.unwrap().opaque
 
             cx.sums.put(f.name, now)
 
@@ -456,12 +497,16 @@ private lend_solve(cx: &LendCx, funcs: Buf[TFunc], vtables: Buf[TVtable], extern
         if !same_sum(cx.back, back) then cx.grew = true
 
         cx.back = back
+        cx.foreign_sums = map()
 
         if !cx.grew then return
 end lend_solve
 
+// Whether a reading added nothing. **Only whether a body is opaque is compared**, not why: the reason
+// is the first one a walk meets, which may move from callee to callee as they are read, while being
+// opaque only ever starts.
 private same_sum(a: &LendSum, b: &LendSum) -> bool
-    if a.opaque != b.opaque || a.lends != b.lends || !fact_same(a.answer, b.answer) then return false
+    if (a.opaque == "") != (b.opaque == "") || a.lends != b.lends || !fact_same(a.answer, b.answer) then return false
     if a.other.len() != b.other.len() || a.glob.len() != b.glob.len() || a.top.len() != b.top.len() then return false
 
     for i in 0..<a.top.len()
@@ -499,8 +544,16 @@ private callee_sum(cx: &LendCx, name: string) -> &LendSum
         Some(f) -> return lend_sum_none(f.params.len())
         None -> ()
 
+    cx.foreign_sums.get(name) match
+        Some(s) -> return s
+        None -> ()
+
     cx.externs.get(name) match
-        Some(x) -> return foreign_sum(cx, x)
+        Some(x) ->
+            val s = foreign_sum(cx, x)
+
+            cx.foreign_sums.put(name, s)
+            return s
         None -> ()
 
     val s = lend_sum_none(0)
@@ -742,6 +795,13 @@ private early_locals(sink: &DefSink) -> Set[string]
         if d.decl && d.at < first then before.add(d.name)
 
     var tainted: Set[string] = set()
+    var froms: Buf[Buf[string]] = buf()
+
+    for d in sink.defs
+        var from: Buf[string] = buf()
+
+        mentioned(d.value, &from)
+        froms.push(from)
 
     tainted.add("$lend")
 
@@ -758,13 +818,9 @@ private early_locals(sink: &DefSink) -> Set[string]
                 for item in g
                     if tainted.add(item) then grew = true
 
-        for d in sink.defs
-            if tainted.has(d.name)
-                var from: Buf[string] = buf()
-
-                mentioned(d.value, &from)
-
-                for item in from
+        for i in 0..<sink.defs.len()
+            if tainted.has(sink.defs[i].name)
+                for item in froms[i]
                     if tainted.add(item) then grew = true
 
         if !grew then break
@@ -1046,16 +1102,24 @@ end take_call
 private read_release(cx: &LendCx, r: &FnRead, t: Type)
     if cx.dtors.is_empty() || plain_value(t) then return
 
-    var names: Buf[(string, bool)] = buf()
-    var seen: Set[string] = set()
+    val k = mangle(t)
+    val known = cx.drops.get(k) match
+        Some(x) -> x
+        None ->
+            var names: Buf[(string, bool)] = buf()
+            var seen: Set[string] = set()
+            val found: Option[Buf[(string, bool)]] = if lend_drops(cx, t, &names, &seen) then Some(names) else None
 
-    if !lend_drops(cx, t, &names, &seen)
+            cx.drops.put(k, found)
+            found
+
+    if known.is_none()
         if r.sum.opaque == "" then r.sum.opaque = s"letting go of a '${type_show(t)}' may run a destructor no table names"
 
         return
     end if
 
-    for item in names
+    for item in known.unwrap()
         val s = callee_sum(cx, item.0)
 
         if s.opaque != "" && r.sum.opaque == "" then r.sum.opaque = s.opaque

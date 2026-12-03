@@ -213,7 +213,9 @@ lrw_guarded_writes()
         print(n, h.hits.load(), h.log.with((b) -> b.len()))
         """, "2 3 2\n")
 
-@test("lrw_ a 'Frozen' buffer, a view of references and a struct of a view and a '&T' are lent and read")
+// A view of references held across the scope is refused by the view rule before any lend
+// (`tests_sce_scoped_emission.sysl`'s `sce_view_of_refs_lent` reads one handed in as a parameter).
+@test("lrw_ a 'Frozen' buffer and a struct of a view and a '&T' are lent and read")
 lrw_frozen()
     lrw_prints(lrw_tree() + raw"""
         struct Pair
@@ -224,18 +226,16 @@ lrw_frozen()
         fb.push(mk("f", 1))
 
         val fz = fb.freeze()
-        val akids = tb.types.get("a").unwrap().kids
-        val refs: []&Ty = akids.view_mut()
         var nums = [1, 2, 3]
         val p = Pair(nums[..], tb.types.get("a").unwrap())
 
         val n: int = scope((s) ->
-            val a = s.spawn(() -> int(fz.len()) + int(fz[0].kids.len()) + int(refs[0].kids.len()))
+            val a = s.spawn(() -> int(fz.len()) + int(fz[0].kids.len()))
             val b = s.spawn(() -> p.view[2] + int(p.ty.kids.len()))
             a.join() + b.join())
 
         print(n)
-        """, "10\n")
+        """, "8\n")
 
 @test("lrw_ a count read inside a lend is atomic; the same reads with no lend are plain")
 lrw_counts_outside()
@@ -321,7 +321,7 @@ lrw_written_elements()
 
     lrw_refused(lrw_tree() + raw"""
         scope((s) -> s.spawn(() -> tb.types.get("a").unwrap().kids.clear()).join())
-        """, lrw_child_tail("'clear'", "a 'sysl.buf.BufCore[&Ty]'", "tb", "a 'sysl.buf.BufCore[&Ty]'"))
+        """, "this 'clear' writes through 'kids', which reaches what 'tb' does, and 'tb' is lent to the threads")
 
     lrw_refused(raw"""
         import sysl.buf.{Buf, buf}
@@ -333,7 +333,7 @@ lrw_written_elements()
         scope((s) -> s.spawn(() ->
             b[0] = 2
             b[0]).join())
-        """, "writes through 'b'")
+        """, "this '=' writes memory a raw pointer leads to that 'b' reaches, and 'b' is lent to the threads")
 
 @test("lrw_ a string field of a lent struct, assigned in a child, is refused")
 lrw_string_field()
@@ -353,8 +353,9 @@ lrw_string_field()
 @test("lrw_ an object a lent view of references reaches, written in a child, is refused")
 lrw_view_of_references()
     lrw_refused(lrw_tree() + raw"""
-        val akids = tb.types.get("a").unwrap().kids
-        val refs: []&Ty = akids.view_mut()
+        var held: Buf[&Ty] = buf()
+        held.push(mk("h", 0))
+        val refs: []&Ty = held.view_mut()
 
         scope((s) -> s.spawn(() -> refs[0].name = "n").join())
         """, lrw_child_tail("'='", "a field of a 'Ty'", "refs", "a 'Ty'"))
@@ -423,7 +424,7 @@ lrw_erased_writes()
             n.v)
 
         scope((s) -> s.spawn(() -> h.f(1)).join())
-        """, "writes a 'Node' that 'h' reaches")
+        """, "this 'h.f' writes through 'h.f', which reaches what 'h' does, and 'h' is lent to the threads")
 
 @test("lrw_ the lent local, assigned in the scope's body, is refused")
 lrw_reassigned()
