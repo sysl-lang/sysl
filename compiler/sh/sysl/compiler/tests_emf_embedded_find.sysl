@@ -1,0 +1,212 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `files.find(path)` (`library/sysl/embedded.sysl`, `reference/arrays.md § A directory's files,
+// embedded`): the bytes of the entry of an `embed_dir` list whose path is exactly the one asked
+// for, by a binary search over the list's byte order.
+//
+// Axes: found / missing; position (first, last, middle); path shape (nested, case, punctuation,
+// empty, a prefix, a longer neighbour); list size (one, five, many); where it runs (a function, a
+// module `val`, a bare target). Cells skipped: a list not built by `embed_dir` -- its order is the
+// caller's and the answer for it is documented as unspecified.
+
+private emf_ready() -> bool = std_root().is_ok() && clang_available()
+
+private emf_project(main: string, files: []const (string, string)) -> string
+    val root = runner_project("main.sysl", main)
+
+    for i in 0..<files.len
+        val at = s"$root/${files[i].0}"
+
+        parent_of(at) match
+            Some(dir) -> make_dir_all(dir).unwrap()
+            None -> ()
+
+        write_text(at, files[i].1).unwrap()
+
+    root
+end emf_project
+
+// What the program prints, built and run once.
+private emf_printed(root: string) -> string
+    val out_dir = absolute_path(make_temp_dir("sysl-emf-exe").unwrap())
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    said
+end emf_printed
+
+private emf_llvm(root: string, machine: Option[string]) -> (string, string) =
+    emit_llvm_text(root, machine) match
+        Err(why) -> (why.message, "")
+        Ok(made) ->
+            if !made.report.is_empty() then (analysis_report(made.report), "")
+            else ("", made.text)
+
+// A program that asks `files` for each name and prints the answers, one per line: the file's text,
+// or `-` where there is none.
+private emf_asking(dir: string, names: []const string) -> string
+    var asks = ""
+
+    for n in names
+        asks += s"print(show(files.find(\"$n\")))\n"
+
+    "import sysl.raw.str_cast\n\n" +
+    s"val files = embed_dir(\"$dir\")\n\n" +
+    "show(f: Option[[]const u8]) -> string = f match\n    Some(b) -> str_cast(b)\n    None -> \"-\"\n\n" +
+    asks
+
+private emf_five() -> []const (string, string)
+    [("d/a.c", "lower"), ("d/B.c", "upper"), ("d/sub-1.c", "dash"), ("d/sub/x.c", "nested"),
+     ("d/_u.c", "under")]
+
+@test("found and missing, first, last and middle, nested, case and punctuation neighbours")
+emf_found_and_missing()
+    if !emf_ready() then return
+
+    // Sorted: B.c _u.c a.c sub-1.c sub/x.c.
+    val names = ["B.c", "_u.c", "a.c", "sub-1.c", "sub/x.c", "b.c", "A.c", "sub-1", "sub/x", "sub-2.c",
+                 "zzz", "", "a.cc", "B", "sub.c"]
+
+    val root = emf_project(emf_asking("d", names), emf_five())
+    val said = emf_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "upper\nunder\nlower\ndash\nnested\n-\n-\n-\n-\n-\n-\n-\n-\n-\n-\n")
+end emf_found_and_missing
+
+@test("a prefix of a real path is no match, the empty path is none, and the real path is")
+emf_prefix_and_empty()
+    if !emf_ready() then return
+
+    val root = emf_project(emf_asking("d", ["sub", "sub/", "sub/x.c", "sub/x.", "", "d/a.c"]), emf_five())
+    val said = emf_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "-\n-\nnested\n-\n-\n-\n")
+end emf_prefix_and_empty
+
+@test("a list of one file: its path found, anything above, below or sharing a prefix not")
+emf_one_file()
+    if !emf_ready() then return
+
+    val root = emf_project(emf_asking("d", ["m.c", "a", "z", "m.", "m.cc", ""]), [("d/m.c", "only")])
+    val said = emf_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "only\n-\n-\n-\n-\n-\n")
+end emf_one_file
+
+@test("a module val holds the answer, and a function reaches it through a second list")
+emf_in_a_module_val()
+    if !emf_ready() then return
+
+    val main =
+        "import sysl.raw.str_cast\n\n" +
+        "val files = embed_dir(\"d\")\nval hit = files.find(\"sub/x.c\")\nval miss = files.find(\"sub\")\n\n" +
+        "named(p: string) -> int = embed_dir(\"d\").find(p) match\n    Some(b) -> int(b.len)\n    None -> -1\n\n" +
+        "hit match\n    Some(b) -> print(str_cast(b))\n    None -> print(\"-\")\n\n" +
+        "print(miss.is_none(), named(\"a.c\"), named(\"nope\"))\n"
+
+    val root = emf_project(main, emf_five())
+    val said = emf_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "nested\ntrue 5 -1\n")
+end emf_in_a_module_val
+
+@test("on a bare target the lookup is code over constant data, with no allocator")
+emf_bare_metal_fold()
+    if !emf_ready() then return
+
+    val main =
+        "@export(\"main\")\ntotal() -> usize\n    embed_dir(\"d\").find(\"sub/x.c\") match\n        Some(b) -> b.len\n        None -> 0\n"
+
+    val root = emf_project(main, emf_five())
+    val got = emf_llvm(root, Some("thumb-freestanding-softfp"))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, "")
+    assert(got.1.contains("c\"nested\""), got.1)
+    assert(!got.1.contains("call ptr @malloc"), got.1)
+end emf_bare_metal_fold
+
+@test("over many files the binary search agrees with a linear scan on every name and its neighbours")
+emf_many_files()
+    if !emf_ready() then return
+
+    var files: Buf[(string, string)] = buf()
+    val dirs = ["", "a/", "a-b/", "a/b/", "B/", "_/", "z/", "a.d/"]
+    val stems = ["x", "q", "x-1", "x.1", "x_1", "x1", "xx", "y", "~"]
+
+    for d in dirs
+        for s in stems
+            files.push((s"d/$d$s.c", s"$d$s"))
+
+    val main =
+        "import sysl.raw.str_cast\n\n" +
+        "val files = embed_dir(\"d\")\n\n" +
+        "linear(fs: []const Embedded, p: string) -> int\n    for i in 0..<fs.len\n        if fs[i].path == p then return int(i)\n\n    -1\n\n" +
+        "binary(fs: []const Embedded, p: string) -> string = fs.find(p) match\n    Some(b) -> str_cast(b) + \".c\"\n    None -> \"\"\n\n" +
+        "mismatch(fs: []const Embedded, p: string) -> int\n    val want = linear(fs, p)\n    val got = binary(fs, p)\n\n" +
+        "    if want >= 0 then (if got == fs[usize(want)].path then 0 else 1) else (if got == \"\" then 0 else 1)\n\n" +
+        "var bad = 0\nvar hits = 0\n\n" +
+        "for e in files\n    val p = e.path\n\n" +
+        "    for q in [p, p + \"!\", p + \"~\", \"!\" + p, p[0..<p.len - 1], p[0..<p.len - 3], p[1..<p.len], \"\", \"d\", \"zzzz\"]\n" +
+        "        bad += mismatch(files, q)\n\n        if linear(files, q) >= 0 then hits += 1\n\n" +
+        "print(files.len, hits >= files.len, bad)\n"
+
+    val root = emf_project(main, files.view())
+    val said = emf_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, s"${files.len()} true 0\n")
+end emf_many_files
+
+@test("on a bare target a module val holding the answer is constant data, stored by no prologue")
+emf_bare_metal_module_val()
+    if !emf_ready() then return
+
+    val main =
+        "val files = embed_dir(\"d\")\nval hit = files.find(\"sub/x.c\")\n\n" +
+        "@export(\"main\")\ntotal() -> usize = hit match\n    Some(b) -> b.len\n    None -> 0\n"
+
+    val root = emf_project(main, emf_five())
+    val got = emf_llvm(root, Some("thumb-freestanding-softfp"))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, "")
+    assert(got.1.contains("@hit = private constant "), got.1)
+    assert(!got.1.contains("@hit = private global "), got.1)
+    assert(got.1.contains("ptrtoint (ptr @.embed."), got.1)
+end emf_bare_metal_module_val
+
+// A nested function sharing a `var` with the entry body that a later use fixes at `usize`: the body
+// is read twice, and the second reading once called the first reading's environment
+// (`tests_nfr_nested_fix_reread.sysl`).
+@test("a nested function capturing an entry-body var, called in a loop over embed_dir")
+emf_nested_capture_over_embed_dir()
+    if !emf_ready() then return
+
+    val main =
+        "val files = embed_dir(\"d\")\nvar hits = 0\n\n" +
+        "check(p: string)\n    if p.len > 1 then hits += 1\n\n" +
+        "for e in files\n    check(e.path)\n\n" +
+        "print(hits >= files.len)\n"
+
+    val root = emf_project(main, emf_five())
+    val said = emf_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "true\n")
+end emf_nested_capture_over_embed_dir

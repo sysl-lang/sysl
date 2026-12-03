@@ -1,0 +1,204 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A nested function in a body read twice. A literal binding with no type written (`var hits = 0`)
+// takes its type from its first fixing use (`var_first_use.sysl`), which reads the body again where
+// that use fixes it at another type -- `hits >= xs.len` makes it a `usize`. The first reading is a
+// trial thrown away, and the nested functions it filed went with it only once `discard_trial` cut
+// `Analyzer.nested` back: before, the second reading found the first one's group (`$env0.check`)
+// while the body built the second's environment (`$env1`), and clang refused "use of undefined value
+// '%$env0.addr'". `Analyzer.nested_of` answers the innermost group's function of a name too, as every
+// other local name resolves (`reference/modules.md`: resolution is innermost-first).
+//
+// Axes: where the body is (the entry file, a function); what the loop runs over (an `embed_dir` list,
+// an `embed` file's bytes, a slice literal, nothing -- a plain call); the loop (`for`, `while`, a loop
+// inside a loop); a `match` in the nested body; a closure in place of the nested function; a `static`
+// list vs a local one; a nested function of the same name in an inner block. Skipped: a generic
+// nested function, whose body is read per instantiation through `nested_generics`, not `nested`.
+
+private nfr_ready() -> bool = std_root().is_ok() && clang_available()
+
+// What a program prints, built and run beside a directory `d` of two files.
+private nfr_ran(main: string) -> string
+    val root = runner_project("main.sysl", main)
+
+    make_dir_all(s"$root/d").unwrap()
+    write_text(s"$root/d/a.txt", "alpha").unwrap()
+    write_text(s"$root/d/b.txt", "beta").unwrap()
+
+    val out_dir = absolute_path(make_temp_dir("sysl-nfr-exe").unwrap())
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    remove_dir_all(root).unwrap_or(())
+    said
+end nfr_ran
+
+@test("the entry file: a nested function writing a var a later use fixes, called once")
+nfr_entry_plain_call()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        val n: usize = 3
+        var hits = 0
+
+        check() =
+            hits += 1
+
+        check()
+        print(hits >= n, hits)
+        """), "false 1\n")
+end nfr_entry_plain_call
+
+@test("the entry file: called from a for over an embed_dir list, the var fixed by the list's length")
+nfr_entry_for_embed_dir()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        val files = embed_dir("d")
+        var hits = 0
+
+        check(p: string) =
+            hits += 1
+
+        for e in files
+            check(e.path)
+
+        print(hits >= files.len, hits)
+        """), "true 2\n")
+end nfr_entry_for_embed_dir
+
+@test("the entry file: a static embed_dir list, read by a nested function in a loop inside a loop")
+nfr_entry_static_nested_loop()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        static val rows = embed_dir("d")
+        var total = 0
+
+        count(p: string) =
+            if p.len == rows[0].path.len then total += 1
+
+        for r in rows
+            for q in rows
+                count(q.path)
+
+        print(total == rows.len * rows.len)
+        """), "true\n")
+end nfr_entry_static_nested_loop
+
+@test("the entry file: over an embed file's bytes, and over a slice literal")
+nfr_entry_embed_and_slice()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        val bytes = embed("d/a.txt")
+        val xs: []const int = [1, 2, 3]
+        var seen = 0
+        var odd = 0
+
+        look(b: u8) =
+            seen += 1
+
+        tally(x: int) =
+            if x % 2 == 1 then odd += 1
+
+        for b in bytes
+            look(b)
+
+        for x in xs
+            tally(x)
+
+        print(seen == bytes.len, odd < xs.len, seen, odd)
+        """), "true true 5 2\n")
+end nfr_entry_embed_and_slice
+
+@test("a function body: a while loop over an embed_dir list, and a match in the nested body")
+nfr_function_while_match()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        main()
+            val files = embed_dir("d")
+            var hits = 0
+            var i = 0
+
+            check(p: string) =
+                p match
+                    "a.txt" -> hits += 10
+                    _ -> hits += 1
+
+            while i < files.len
+                check(files[i].path)
+                i += 1
+
+            print(hits > files.len, hits)
+        """), "true 11\n")
+end nfr_function_while_match
+
+@test("a closure in place of the nested function, its capture fixed by a later use")
+nfr_closure_capture()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        main()
+            val files = embed_dir("d")
+            val k = 2
+            val f = (p: string) -> p.len + k
+
+            for e in files
+                print(f(e.path))
+
+            print(k < files.len)
+        """), "7\n7\nfalse\n")
+end nfr_closure_capture
+
+@test("a nested function of an inner block shadows the outer block's of the same name")
+nfr_inner_group_shadows()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        main()
+            say() =
+                print("outer")
+
+            if true
+                say() =
+                    print("inner")
+
+                say()
+
+            say()
+        """), "inner\nouter\n")
+end nfr_inner_group_shadows
+
+@test("an inner block's nested function shadowing, in a body read again for a fixing use")
+nfr_inner_group_shadows_reread()
+    if !nfr_ready() then return
+
+    assert_eq(nfr_ran(raw"""
+        val files = embed_dir("d")
+        var hits = 0
+
+        say(p: string) =
+            print("outer", p)
+
+        for e in files
+            say(p: string) =
+                hits += 1
+
+            say(e.path)
+
+        say("end")
+        print(hits >= files.len)
+        """), "outer end\ntrue\n")
+end nfr_inner_group_shadows_reread
