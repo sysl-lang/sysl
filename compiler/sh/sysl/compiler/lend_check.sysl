@@ -1373,7 +1373,8 @@ private judge_write(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: S
     object_of(cx, r, place) match
         Some(o) ->
             if lent_hit(lent, o.0, o.1)
-                refuse_write(cx, lent, is_body, scope, place.span, op_shown(op), o.1, true)
+                refuse_write(cx, lent, is_body, scope, place.span, op_shown(op), o.1, true,
+                             place_written(cx, scope, place))
                 said.done = true
                 return
             end if
@@ -1581,24 +1582,75 @@ private write_object(cx: &LendCx, key: string, field: bool) -> string
     if key == "*" || !field || key.starts_with("[]") then shown else s"a field of $shown"
 end write_object
 
+// **A write is named by the place the program wrote** -- `b[0]`, `s.x`, `b[i].x` -- where it has one,
+// and then by what that place is: the object's type, or, for memory an element's address leads to,
+// nothing more than the lent name it is read off. A place read off a lent name is shown with that name
+// rather than the first one the scope lends that reaches an object of the type written.
 private refuse_write(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, at: Span, what: string, key: string,
-                     field: bool)
-    val o = hit_origin(lent, key)
+                     field: bool, written: Option[(string, string)] = None)
+    var o = hit_origin(lent, key)
+
+    if written.is_some() then o = lent_origin(lent, written.unwrap().1).unwrap_or(o)
+
     val object = write_object(cx, key, field)
+    val target = written match
+        Some(w) -> if key == "*" then s"'${w.0}', which '${o.0}' reaches" else s"'${w.0}', $object that '${o.0}' reaches"
+        None -> s"$object that '${o.0}' reaches"
 
     if is_body
-        cx.a.fault(scope, at, s"this $what writes $object that '${o.0}' reaches, which this scope lends to the " +
-                   s"thread spawned at ${spawned_at(cx, lent.sites[o.1])}, and that thread may be reading it at the " +
-                   "same moment. Make the change before the scope or after it returns")
+        val also = if written.is_some() then " and" else ","
+
+        cx.a.fault(scope, at, s"this $what writes $target$also which this scope lends to the thread spawned at " +
+                   s"${spawned_at(cx, lent.sites[o.1])}, and that thread may be reading it at the same moment. " +
+                   "Make the change before the scope or after it returns")
         return
     end if
 
     val own = if key.starts_with("[]") || key == "*" then "storage" else key_shown(cx, key)
 
-    cx.a.fault(scope, at, s"this $what writes $object that '${o.0}' reaches, and '${o.0}' is lent to the threads " +
-               "of this scope, which may be reading it at the same moment. Make the change after the scope " +
-               s"returns, or build $own of the child's own and write that")
+    cx.a.fault(scope, at, s"this $what writes $target, and '${o.0}' is lent to the threads of this scope, which " +
+               "may be reading it at the same moment. Make the change after the scope returns, or build " +
+               s"$own of the child's own and write that")
 end refuse_write
+
+// The lent name `root` is, and the site that lends it, where the scope lends a name of that spelling.
+private lent_origin(lent: Lent, root: string) -> Option[(string, usize)]
+    for i in 0..<lent.sites.len()
+        for n in lent.sites[i].names
+            if n == root then return Some((n, i))
+
+    None
+end lent_origin
+
+// The place a write lands in as the program wrote it, and the local it is read off: a local, a path of
+// fields, an element of an array, a view or a container whose subscript is `*c.index_place(i)`. A
+// closure's capture is shown by its own name. `None` where the place is not a path off a name.
+private place_written(cx: &LendCx, scope: Scope, e: TExpr) -> Option[(string, string)] = *e.kind match
+    TLoad(name, _) -> Some((local_shown(name), local_shown(name)))
+    TField(r, i, _) -> underlying(texpr_type(r)) match
+        Struct(d) ->
+            if i < 0 || usize(i) >= d.fields.len() then return None
+
+            val field = d.fields[usize(i)].0
+
+            if is_closure_literal(Struct(d)) then return Some((field, field))
+
+            place_written(cx, scope, r) match
+                Some(w) -> Some((s"${w.0}.$field", w.1))
+                None -> None
+        _ -> None
+    TIndex(r, i, _) -> place_written(cx, scope, r) match
+        Some(w) -> Some((s"${w.0}[${value_text(scope, i)}]", w.1))
+        None -> None
+    TDeref(inner, _) -> *inner.kind match
+        TCall(name, args, _, _) ->
+            if args.len() != 2 || !cx.a.tables.place_calls.has(name) then return None
+
+            place_written(cx, scope, args[0]) match
+                Some(w) -> Some((s"${w.0}[${value_text(scope, args[1])}]", w.1))
+                None -> None
+        _ -> place_written(cx, scope, inner)
+    _ -> None
 
 // A callee writing what an argument reaches, named by the argument where it has a name.
 private refuse_through(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, at: Span, shown: string,

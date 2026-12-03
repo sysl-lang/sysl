@@ -2430,7 +2430,7 @@ scope((s) -> s.spawn(() -> all[0].name = "x").join())
 ```
 
 ```error
-this '=' writes a field of a 'Node' that 'all' reaches, and 'all' is lent to the threads of this scope, which may be reading it at the same moment. Make the change after the scope returns, or build a 'Node' of the child's own and write that
+this '=' writes 'all[0].name', a field of a 'Node' that 'all' reaches, and 'all' is lent to the threads of this scope, which may be reading it at the same moment. Make the change after the scope returns, or build a 'Node' of the child's own and write that
 ```
 
 and in the scope's body, which runs beside its children, through whatever it calls:
