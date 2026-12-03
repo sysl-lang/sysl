@@ -1,0 +1,550 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, replace_all}
+
+// Nothing a scoped child is lent is written while the scope runs (`lend_check.sysl`;
+// `docs/design/scoped-lend.md` § 3, § 4.2). Every program here is built; those that compile are run.
+//
+// The axes and their cells:
+// - what is lent: a `&T` holding a `Map` (`lrw_reads`), a `Buf` and a `Map` bare (`lrw_written_elements`), a
+//   struct holding a string (`lrw_string_field`), a view of references (`lrw_view_of_references`), a struct
+//   of a view and a `&T` (`lrw_view_beside_ref`), a `Frozen` (`lrw_frozen`);
+// - where the write is: a child, the scope's body, a grandchild, a callee two deep, a generic instance, a
+//   trait object's implementation (closed and open), a closure held in the lent graph, C (stage 1's
+//   `lnd_` refusal, unchanged);
+// - what is written: a field, an element, `push`, `put`, a `*self` member, an `Atomic` and a `Mutex` (read
+//   as through `&sync`: allowed), an object the child made (allowed), a `Buf` of the lent element type the
+//   child made (allowed), the lent local itself (refused), across an `await` (not expressible: a scoped
+//   body is a closure, which cannot be `async`);
+// - the counts: kept into a `Buf`, answered from `join`, atomic inside a lend and plain outside;
+// - the target: the host, and an Armv6-M board, which refuses to lend at all;
+// - the build: a program, a test build, a `.syslib`, a C archive.
+// ThreadSanitizer over two children hammering lookups is `tests_lnd_scoped_lend.sysl`'s, which now
+// passes this check as well.
+
+private lrw_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end lrw_cli
+
+// A project of `files` in a fresh directory.
+private lrw_root(files: Buf[(string, string)]) -> string
+    val root = replace_all(make_temp_dir("sysl-lrw").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/sysl.hocon", "").unwrap()
+
+    for item in files
+        write_text(s"$root/${item.0}", item.1).unwrap()
+
+    root
+end lrw_root
+
+private lrw_main(text: string) -> Buf[(string, string)]
+    var files: Buf[(string, string)] = buf()
+
+    files.push(("main.sysl", text))
+    files
+end lrw_main
+
+// The program built and run, with its shares counted: what it printed, and how many were atomic.
+private lrw_run(text: string) -> (string, long)
+    val root = lrw_root(lrw_main(text))
+    val exe = s"$root/built"
+
+    force_retain_counting(true)
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    force_retain_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (s"refused: ${failure_text(why)}", -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(o) ->
+            val err = o.err.unwrap_or("")
+            val atomic = retain_count_reported(err) match
+                Some(c) -> c.atomic_retains
+                None -> -1
+
+            (o.text, atomic)
+end lrw_run
+
+// The program prints `want`, and changed some count atomically.
+private lrw_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val run = lrw_run(text)
+
+    assert_eq(run.0, want)
+    assert(run.1 > 0, s"atomic retains: ${run.1}")
+end lrw_prints
+
+// The program is refused, saying `part`.
+private lrw_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val root = lrw_root(lrw_main(text))
+    val got = lrw_cli(["sysl", "build", s"$root/main.sysl", "-o", s"$root/built"])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(got.0 != 0, "the program was built")
+    assert(got.1.contains(part), got.1)
+end lrw_refused
+
+// The shared declarations: a tree of named nodes and a table of them.
+private lrw_tree() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+    import sysl.threads.{scope, ScopedThread}
+
+    struct Ty
+        name: string
+        kids: Buf[&Ty]
+
+    struct Tables
+        types: Map[string, &Ty]
+        order: Buf[string]
+
+    mk(name: string, depth: int) -> &Ty
+        val t: &Ty = Ty(name, buf())
+        if depth > 0
+            for i in 0..<2 do t.kids.push(mk(s"$name.$i", depth - 1))
+        t
+
+    val tb: &Tables = Tables(map(), buf())
+    tb.types.put("a", mk("a", 2))
+    tb.order.push("a")
+
+    """
+
+private lrw_child_tail(what: string, object: string, origin: string, own: string) -> string =
+    s"this $what writes $object that '$origin' reaches, and '$origin' is lent to the threads of this scope, which " +
+    s"may be reading it at the same moment. Make the change after the scope returns, or build $own of the " +
+    "child's own and write that"
+
+// -- what compiles -----------------------------------------------------------------------------------
+
+@test("lrw_ two children look up a lent table; one keeps what it read; one builds and writes its own")
+lrw_reads()
+    lrw_prints(lrw_tree() + raw"""
+        val got: (int, Buf[&Ty], int) = scope((s) ->
+            val a = s.spawn(() -> int(tb.types.get("a").unwrap().kids.len()))
+            val b = s.spawn(() ->
+                val out: Buf[&Ty] = buf()
+                for k in tb.types.get("a").unwrap().kids do out.push(k)
+                out)
+            val c = s.spawn(() ->
+                val mine: &Ty = Ty("copy", buf())
+                for k in tb.types.get("a").unwrap().kids do mine.kids.push(k)
+                mine.name = "renamed"
+                int(mine.kids.len()) + int(mine.name.len))
+            (a.join(), b.join(), c.join()))
+
+        // The lend has ended: the table is written again.
+        tb.types.put("c", mk("c", 0))
+        print(got.0, got.1.len(), got.1[1].name, got.2, tb.types.len())
+        """, "2 2 a.1 9 2\n")
+
+@test("lrw_ a child fills a buffer of the type a lent buffer is, and one it got from a match and a '?'")
+lrw_own_buffer()
+    lrw_prints(lrw_tree() + raw"""
+        names(t: &Tables) -> Result[Buf[string], string]
+            val out: Buf[string] = buf()
+            for n in t.order do out.push(n)
+            Ok(out)
+
+        twice(t: &Tables) -> Result[int, string]
+            val got = names(t)?
+            got.push("again")
+            Ok(int(got.len()))
+
+        val n: int = scope((s) -> s.spawn(() ->
+            val mine: Buf[string] = buf()
+            for n in tb.order do mine.push(s"$n!")
+            var k = 0
+            if twice(tb) is Ok(c) then k = c
+            int(mine.len()) + k).join())
+
+        print(n, tb.order.len())
+        """, "3 1\n")
+
+@test("lrw_ an 'Atomic' and a 'Mutex' the lent graph holds are written, as through a '&sync T'")
+lrw_guarded_writes()
+    lrw_prints(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.sync.Atomic
+        import sysl.threads.{scope, Mutex}
+
+        struct Holder
+            label: string
+            hits: Atomic[int]
+            log: Mutex[Buf[int]]
+
+        val h: &Holder = Holder("h", Atomic(0), Mutex.new(buf()))
+
+        val n: int = scope((s) ->
+            val a = s.spawn(() ->
+                h.hits.add(1)
+                h.log.with((b) -> b.push(1))
+                int(h.label.len))
+            val b = s.spawn(() ->
+                h.hits.add(2)
+                h.log.with((b) -> b.push(2))
+                int(h.label.len))
+            a.join() + b.join())
+
+        print(n, h.hits.load(), h.log.with((b) -> b.len()))
+        """, "2 3 2\n")
+
+@test("lrw_ a 'Frozen' buffer, a view of references and a struct of a view and a '&T' are lent and read")
+lrw_frozen()
+    lrw_prints(lrw_tree() + raw"""
+        struct Pair
+            view: []int
+            ty: &Ty
+
+        val fb: Buf[&Ty] = buf()
+        fb.push(mk("f", 1))
+
+        val fz = fb.freeze()
+        val akids = tb.types.get("a").unwrap().kids
+        val refs: []&Ty = akids.view_mut()
+        var nums = [1, 2, 3]
+        val p = Pair(nums[..], tb.types.get("a").unwrap())
+
+        val n: int = scope((s) ->
+            val a = s.spawn(() -> int(fz.len()) + int(fz[0].kids.len()) + int(refs[0].kids.len()))
+            val b = s.spawn(() -> p.view[2] + int(p.ty.kids.len()))
+            a.join() + b.join())
+
+        print(n)
+        """, "10\n")
+
+@test("lrw_ a count read inside a lend is atomic; the same reads with no lend are plain")
+lrw_counts_outside()
+    if xvr_no_library() then return
+
+    val plain = lrw_run(lrw_tree() + raw"""
+        var t = 0
+        for _ in 0..<50
+            if tb.types.get("a") is Some(x) then t += int(x.kids.len())
+        print(t)
+        """)
+
+    assert_eq(plain.0, "100\n")
+    assert_eq(plain.1, 0)
+
+    val lent = lrw_run(lrw_tree() + raw"""
+        val t: int = scope((s) -> s.spawn(() ->
+            var t = 0
+            for _ in 0..<50
+                if tb.types.get("a") is Some(x) then t += int(x.kids.len())
+            t).join())
+        print(t)
+        """)
+
+    assert_eq(lent.0, "100\n")
+    assert(lent.1 > 0, s"atomic retains: ${lent.1}")
+
+// -- what is refused ---------------------------------------------------------------------------------
+
+@test("lrw_ a child writing a field of what the lend reaches is refused there")
+lrw_child_writes_a_field()
+    lrw_refused(lrw_tree() + raw"""
+        scope((s) -> s.spawn(() -> tb.types.get("a").unwrap().name = "x").join())
+        """, lrw_child_tail("'='", "a field of a 'Ty'", "tb", "a 'Ty'"))
+
+@test("lrw_ the scope's body writing what a child reads is refused, naming where the child was spawned")
+lrw_body_writes()
+    lrw_refused(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+
+        val t: &Tables = Tables(map())
+
+        val r: int = scope((s) ->
+            val a = s.spawn(() -> lookup(t, "f"))
+            t.names.put("h", 3)
+            a.join())
+
+        print(r)
+        """, "this 'put' writes through 't.names', which this scope lends to the thread spawned at 12:21, and that " +
+             "thread may be reading it at the same moment. Make the change before the scope or after it returns")
+
+@test("lrw_ a grandchild, a callee two deep and a generic instance writing what the lend reaches are refused")
+lrw_deeper_writes()
+    lrw_refused(lrw_tree() + raw"""
+        scope((s) -> s.spawn(() ->
+            scope((s2) -> s2.spawn(() -> tb.types.get("a").unwrap().name = "g").join())).join())
+        """, lrw_child_tail("'='", "a field of a 'Ty'", "tb", "a 'Ty'"))
+
+    lrw_refused(lrw_tree() + raw"""
+        rename(t: &Ty) = t.name = "r"
+        touch(t: &Ty) = rename(t)
+
+        scope((s) -> s.spawn(() -> touch(tb.types.get("a").unwrap())).join())
+        """, lrw_child_tail("'touch'", "a 'Ty'", "tb", "a 'Ty'"))
+
+    lrw_refused(lrw_tree() + raw"""
+        first[T](b: Buf[T], v: T) = b.push(v)
+
+        scope((s) -> s.spawn(() -> first(tb.order, "z")).join())
+        """, "this 'first' writes through 'tb.order', which reaches what 'tb' does, and 'tb' is lent to the threads")
+
+@test("lrw_ an element, a push and a '*self' member on what the lend reaches are refused")
+lrw_written_elements()
+    lrw_refused(lrw_tree() + raw"""
+        scope((s) -> s.spawn(() -> tb.order.push("q")).join())
+        """, "this 'push' writes through 'tb.order', which reaches what 'tb' does, and 'tb' is lent to the threads")
+
+    lrw_refused(lrw_tree() + raw"""
+        scope((s) -> s.spawn(() -> tb.types.get("a").unwrap().kids.clear()).join())
+        """, lrw_child_tail("'clear'", "a 'sysl.buf.BufCore[&Ty]'", "tb", "a 'sysl.buf.BufCore[&Ty]'"))
+
+    lrw_refused(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.scope
+
+        val b: Buf[int] = buf()
+        b.push(1)
+
+        scope((s) -> s.spawn(() ->
+            b[0] = 2
+            b[0]).join())
+        """, "writes through 'b'")
+
+@test("lrw_ a string field of a lent struct, assigned in a child, is refused")
+lrw_string_field()
+    lrw_refused(raw"""
+        import sysl.threads.scope
+
+        struct Label
+            text: string
+
+        val l: &Label = Label("a")
+
+        scope((s) -> s.spawn(() -> l.text = "b").join())
+        """, lrw_child_tail("'='", "a field of a 'Label'", "l", "a 'Label'"))
+
+// The view itself is a borrowed origin, written under `docs/design/scope.md`'s rule as before; what its
+// references reach is lent.
+@test("lrw_ an object a lent view of references reaches, written in a child, is refused")
+lrw_view_of_references()
+    lrw_refused(lrw_tree() + raw"""
+        val akids = tb.types.get("a").unwrap().kids
+        val refs: []&Ty = akids.view_mut()
+
+        scope((s) -> s.spawn(() -> refs[0].name = "n").join())
+        """, lrw_child_tail("'='", "a field of a 'Ty'", "refs", "a 'Ty'"))
+
+    // Storage behind a reference is lent: the slots of a lent buffer's core.
+    lrw_refused(lrw_tree() + raw"""
+        scope((s) -> s.spawn(() -> tb.types.get("a").unwrap().kids[0] = mk("n", 0)).join())
+        """, "that 'tb' reaches")
+
+@test("lrw_ a struct of a view and a '&T': the reference's object, written in a child, is refused")
+lrw_view_beside_ref()
+    lrw_refused(lrw_tree() + raw"""
+        struct Pair
+            view: []int
+            ty: &Ty
+
+        var nums = [1, 2, 3]
+        val p = Pair(nums[..], tb.types.get("a").unwrap())
+
+        scope((s) -> s.spawn(() -> p.ty.name = "w").join())
+        """, lrw_child_tail("'='", "a field of a 'Ty'", "p", "a 'Ty'"))
+
+@test("lrw_ an implementation behind a lent trait object, or a lent closure, that writes the graph is refused")
+lrw_erased_writes()
+    lrw_refused(raw"""
+        import sysl.buf.{Buf, buf}
+        import sysl.threads.scope
+
+        trait Shape
+            grow(self) -> int
+
+        struct Sq
+            side: int
+
+        impl Shape for Sq
+            grow(self) -> int = self.side + 1
+
+        struct Big
+            side: &Sq
+
+        impl Shape for Big
+            grow(self) -> int
+                self.side.side += 1
+                self.side.side
+
+        val shapes: Buf[&Shape] = buf()
+        shapes.push(Sq(1))
+        shapes.push(Big(Sq(2)))
+
+        scope((s) -> s.spawn(() -> shapes[1].grow()).join())
+        """, "writes a 'Sq' that 'shapes' reaches")
+
+    lrw_refused(raw"""
+        import sysl.threads.scope
+
+        struct Node
+            v: int
+
+        struct Holder
+            n: &Node
+            f: &Fn(int) -> int
+
+        val n: &Node = Node(1)
+        val h: &Holder = Holder(n, (k) ->
+            n.v += k
+            n.v)
+
+        scope((s) -> s.spawn(() -> h.f(1)).join())
+        """, "writes a 'Node' that 'h' reaches")
+
+@test("lrw_ the lent local, assigned in the scope's body, is refused")
+lrw_reassigned()
+    lrw_refused(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+
+        val r: int = scope((s) ->
+            var tb: &Tables = Tables(map())
+            val a = s.spawn(() -> lookup(tb, "f"))
+            tb = Tables(map())
+            a.join())
+
+        print(r)
+        """, "'tb' is lent to the threads of this scope, so it may not be assigned until the scope returns")
+
+// -- the target and the build ------------------------------------------------------------------------
+
+@test("lrw_ an Armv6-M board cannot change a count indivisibly, so a lend is refused there")
+lrw_board_refuses()
+    if xvr_no_library() || !clang_available() then return
+
+    val root = lrw_root(lrw_main(raw"""
+        struct Node
+            v: int
+
+        @scoped(f)
+        run(f: &sync Fn() -> int) -> int = f()
+
+        @export("lrw_go")
+        go(n: &Node) -> int = run(() -> n.v)
+        """))
+
+    write_text(s"$root/sysl.hocon", "targets {\n  default = \"thumbv6m-freestanding\"\n" +
+               "  thumbv6m-freestanding { capabilities { os = false, posix = false } }\n}\n").unwrap()
+
+    val got = lrw_cli(["sysl", "build-c", root, "--target", "thumbv6m-freestanding", "-o", s"$root/app.a"])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains("this closure is lent 'n' for a scoped thread, which changes the counts of what it " +
+                          "reaches from two threads at once, and 'thumbv6m-freestanding' has no instruction for " +
+                          "that"), got.1)
+
+// A lending function that writes what it lends, in each kind of build.
+private lrw_lending_lib() -> string = raw"""
+    import sysl.threads.scope
+
+    struct Node
+        v: int
+
+    bump(n: &Node) -> int
+        scope((s) ->
+            val a = s.spawn(() -> n.v)
+            n.v += 1
+            a.join())
+
+    """
+
+@test("lrw_ the check holds in a test build, a library's '.syslib' and a C archive")
+lrw_build_modes()
+    if xvr_no_library() || !clang_available() then return
+
+    // A library's type is shown with its module.
+    val said = "Node' that 'n' reaches, which this scope lends to the thread spawned at"
+
+    // A test build.
+    var tested = lrw_main(lrw_lending_lib() + "@export(\"lrw_bump\")\nexported(n: &Node) -> int = bump(n)\n")
+
+    tested.push(("tests.sysl", "@tests\n\n@test(\"bumps\")\nbumps()\n    assert(bump(Node(1)) == 1, \"one\")\n"))
+
+    val t = lrw_root(tested)
+    val in_test = lrw_cli(["sysl", "test", t])
+
+    remove_dir_all(t).unwrap_or(())
+    assert(in_test.0 != 0 && in_test.1.contains(said), in_test.1)
+
+    // A library.
+    val l = replace_all(make_temp_dir("sysl-lrw").unwrap(), "//", "/")
+
+    make_dir_all(s"$l/demo").unwrap()
+    write_text(s"$l/demo/demo.sysl", "module demo\n\n" + lrw_lending_lib()).unwrap()
+
+    val in_lib = lrw_cli(["sysl", "build-lib", l])
+
+    remove_dir_all(l).unwrap_or(())
+    assert(in_lib.0 != 0 && in_lib.1.contains(said), in_lib.1)
+
+    // A C archive.
+    val c = lrw_root(lrw_main(lrw_lending_lib() + "@export(\"lrw_bump\")\nexported(n: &Node) -> int = bump(n)\n"))
+    val in_c = lrw_cli(["sysl", "build-c", c, "-o", s"$c/app.a"])
+
+    remove_dir_all(c).unwrap_or(())
+    assert(in_c.0 != 0 && in_c.1.contains(said), in_c.1)
+
+@test("lrw_ in a library, a call through a lent trait object is one the check cannot see into")
+lrw_open_world()
+    if xvr_no_library() || !clang_available() then return
+
+    val l = replace_all(make_temp_dir("sysl-lrw").unwrap(), "//", "/")
+
+    make_dir_all(s"$l/demo").unwrap()
+    write_text(s"$l/demo/demo.sysl", raw"""
+        module demo
+
+        import sysl.threads.scope
+
+        trait Shape
+            area(self) -> int
+
+        total(shapes: &Shape) -> int = scope((s) -> s.spawn(() -> shapes.area()).join())
+        """).unwrap()
+
+    val got = lrw_cli(["sysl", "build-lib", l])
+
+    remove_dir_all(l).unwrap_or(())
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains("'shapes' may run code the compiler cannot see into -- a call through a trait " +
+                          "object's table -- so it may write what 'shapes' reaches"), got.1)

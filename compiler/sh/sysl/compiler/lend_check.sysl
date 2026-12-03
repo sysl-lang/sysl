@@ -1,0 +1,1505 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+
+// **Nothing a scoped child is lent is written while the scope runs** (`docs/design/scoped-lend.md`
+// § 3, § 4.2; `reference/memory.md § A scoped thread may be lent a reference`).
+//
+// A closure written at a `@scoped` parameter that captures a `&T`, a `Buf`, a `Map` or a struct of
+// them is lent what those reach (`closure.sysl`'s `lent_closure_base`), and the runtime makes every
+// count change on it atomic for the length of the lend (`emit_lend.sysl`). The writes are what no
+// runtime can make safe, so they are refused here, over **the whole scope**: the scope's body, every
+// child it starts, and every function either calls.
+//
+// **The check is by type, then by freshness.** What a lend reaches is the set of object types its
+// captures reach (`lend_keys`, which stops where the lend's own walk stops: at a `&sync`, a task and a
+// guarded field). A write to an object of a type outside that set is never refused. One inside it is
+// refused unless the object is **made** -- allocated during the call that writes it, and not before a
+// lend that call starts unless nothing of it flows into the lend (`early_locals`) -- which is what lets
+// a child build values of the lent types and fill a buffer of its own. Made-ness crosses calls in two
+// answers each function gives (`LendSum`): what it writes through each parameter, which its caller
+// judges by the argument, and what its answer may point at. It crosses fields by **freshness**: a field
+// of a made object is made where every value the program ever stores into that field is made where it
+// is stored (`field_fresh`).
+//
+// **A call the check cannot read is refused** where something is lent: a call through a closure or a
+// trait in a build that cannot see every table, a function pointer, inline assembly that writes memory,
+// a body not in the build. A foreign call writes what it is handed a writable pointer to, and what C
+// can call back into (`c_entered`).
+
+// What a value may point at: an object of unknown provenance, one reached from the function's
+// parameters -- `top` a parameter's own referent, `deep` anything reached from one through a field --
+// one reached from module storage (`global`), or one this body made before a lend took it (`lent`).
+// What is none of these is made.
+//
+// **Module storage is a provenance of its own** because the standard library writes its own -- the
+// output buffer a print or a panic fills -- and that buffer's type is the type of a buffer a program
+// lends. It is lent only where a lend's captures may come from module storage (`Lent.globals`), which
+// a capture the program made itself (`lent`) did not.
+struct Fact
+    unknown: bool
+    top: u64
+    deep: u64
+    global: bool
+    lent: bool
+end Fact
+
+private fact_clean() -> Fact = Fact(false, 0, 0, false, false)
+
+private fact_unknown() -> Fact = Fact(true, 0, 0, false, false)
+
+private fact_global() -> Fact = Fact(false, 0, 0, true, false)
+
+private fact_lent() -> Fact = Fact(false, 0, 0, false, true)
+
+private fact_param(i: usize) -> Fact =
+    if i < 64 then Fact(false, u64(1) << u64(i), 0, false, false) else fact_unknown()
+
+private fact_join(a: Fact, b: Fact) -> Fact =
+    Fact(a.unknown || b.unknown, a.top | b.top, a.deep | b.deep, a.global || b.global, a.lent || b.lent)
+
+private fact_deepen(a: Fact) -> Fact = Fact(a.unknown, 0, a.top | a.deep, a.global, a.lent)
+
+private fact_is_clean(a: Fact) -> bool = !a.unknown && a.top == 0 && a.deep == 0 && !a.global && !a.lent
+
+// Whether a value may come from anywhere at all: not only from this body or what it was lent.
+private fact_wild(a: Fact) -> bool = a.unknown || a.top != 0 || a.deep != 0 || a.global
+
+private fact_same(a: Fact, b: Fact) -> bool =
+    a.unknown == b.unknown && a.top == b.top && a.deep == b.deep && a.global == b.global && a.lent == b.lent
+
+// What one function and everything it calls may write, as its caller sees it: the object types it
+// writes that are not reached from a parameter (`other`), those reached from module storage (`glob`),
+// those it writes through each parameter (`top`, `deep` as in `Fact`), why it may write anything at all
+// (`opaque`, empty otherwise), what its answer may point at, and whether it or a callee starts a lend.
+struct LendSum
+    other: Set[string]
+    glob: Set[string]
+    top: Buf[Set[string]]
+    deep: Buf[Set[string]]
+    opaque: string
+    answer: Fact
+    lends: bool
+end LendSum
+
+private lend_sum_none(params: usize) -> &LendSum
+    var top: Buf[Set[string]] = buf()
+    var deep: Buf[Set[string]] = buf()
+
+    for _ in 0..<params
+        top.push(set())
+        deep.push(set())
+
+    val s: &LendSum = LendSum(set(), set(), top, deep, "", fact_clean(), false)
+
+    s
+end lend_sum_none
+
+// One lend: the closure's body, where it was written, its captures by name with the object types each
+// reaches and the expression captured, and the function it was written in.
+private struct LendSite
+    call: string
+    at: Span
+    names: Buf[string]
+    keys: Buf[Set[string]]
+    home: string
+    args: Buf[TExpr]
+end LendSite
+
+private struct SiteSink
+    sites: Buf[LendSite]
+end SiteSink
+
+// Names in the order first met, each once.
+private struct LendNames
+    names: Buf[string]
+    seen: Set[string]
+
+    add(*self, name: string)
+        if self.seen.add(name) then self.names.push(name)
+end LendNames
+
+private lend_names() -> &LendNames = LendNames(buf(), set())
+
+// Everything the check reads, and the answers it settles.
+private struct LendCx
+    a: &Analysis
+    funcs: Map[string, TFunc]
+    externs: Map[string, TExtern]
+    tables: Option[TraitTables]
+    boxed: Buf[Type]
+    stale: Set[string]
+    wild: Set[string]
+    sums: Map[string, &LendSum]
+    back: &LendSum
+    dtors: Map[string, (string, bool)]
+    shown: Map[string, string]
+    grew: bool
+end LendCx
+
+// -- the check ------------------------------------------------------------------------------------
+
+check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf[TExtern])
+    if !a.lends then return
+
+    var byname: Map[string, TFunc] = map()
+    var foreign: Map[string, TExtern] = map()
+    var dtors: Map[string, (string, bool)] = map()
+    var boxed: Buf[Type] = buf()
+
+    for vt in vtables
+        if vt.boxed then boxed.push(vt.for_type)
+
+    for f in funcs
+        byname.put(f.name, f)
+
+    for x in externs
+        foreign.put(x.name, x)
+
+    for item in destructors_of(a)
+        dtors.put(item.0, (item.1, item.2))
+
+    val tables: Option[TraitTables] = if a.closed then Some(tables_by_trait(vtables)) else None
+    val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0), dtors,
+                             map(), false)
+    val found: &SiteSink = SiteSink(buf())
+
+    for f in funcs
+        walk_block_stmts(f.body, expr_walk(true, e -> note_lend_site(cx, found, f.name, e)))
+
+    val sites = found.sites
+
+    if sites.is_empty() then return
+
+    refuse_unmarkable(a, sites)
+    lend_solve(cx, funcs, vtables, externs)
+
+    // Each scope's body that reaches a lend is checked whole, with every lend it reaches; a lend no
+    // scope's body reaches -- one at a `@scoped` function of the program's own -- is checked from the
+    // body it was written in.
+    val bodies = lend_names()
+
+    for f in funcs
+        walk_block_stmts(f.body, expr_walk(true, e -> note_scope_body(bodies, e)))
+
+    var covered: Set[string] = set()
+
+    for body in bodies.names
+        val tree = lend_tree(cx, body)
+        var mine: Buf[LendSite] = buf()
+
+        for s in sites
+            if tree.has(s.home)
+                mine.push(s)
+                covered.add(s.call)
+
+        if !mine.is_empty() then check_region(cx, body, mine)
+
+    for s in sites
+        if covered.has(s.call) then continue
+
+        var one: Buf[LendSite] = buf()
+
+        one.push(s)
+        check_region(cx, s.home, one)
+end check_lends
+
+// A lent closure's construction: its captures, each with the object types it reaches.
+private note_lend_site(cx: &LendCx, out: &SiteSink, home: string, e: TExpr) = *e.kind match
+    TStructNew(d, args) ->
+        if is_lent_closure(d)
+            var names: Buf[string] = buf()
+            var keys: Buf[Set[string]] = buf()
+
+            for item in d.fields
+                if item.0 == lend_record_field() then continue
+
+                var ks: Set[string] = set()
+                var seen: Set[string] = set()
+
+                lend_keys(cx, item.1, &ks, &seen)
+                names.push(item.0)
+                keys.push(ks)
+
+            out.sites.push(LendSite(s"${d.base}.call", e.span, names, keys, home, args))
+        end if
+    _ -> ()
+
+// The closures handed to `scope` and `scope_in` as their bodies.
+private note_scope_body(out: &LendNames, e: TExpr) = *e.kind match
+    TCall(name, args, _, _) ->
+        if scope_call(name)
+            for item in args
+                closure_made(item) match
+                    Some(d) -> out.add(s"${d.base}.call")
+                    None -> ()
+    _ -> ()
+
+// Whether `name` is an instance of `sysl.threads.scope` or `scope_in`, which runs its body closure
+// once on the calling thread and joins every child before it returns.
+private scope_call(name: string) -> bool =
+    name.starts_with(module_qualify("sysl.threads", "scope") + ".") ||
+        name.starts_with(module_qualify("sysl.threads", "scope_in") + ".")
+
+// The closure an argument makes on the spot, through the erasure and the box it is made in.
+private closure_made(x: TExpr) -> Option[&StructType] = *x.kind match
+    TErase(operand, _, _) -> closure_made(operand)
+    TBox(value, _) -> closure_made(value)
+    TCrossCopy(value, _, _, _) -> closure_made(value)
+    TCast(operand, _) -> closure_made(operand)
+    TStructNew(d, _) -> if is_closure_literal(Struct(d)) then Some(d) else None
+    _ -> None
+
+// **A board that cannot change a word indivisibly cannot lend**: the counts a lend makes atomic are
+// changed by two threads at once, and an Armv6-M core has no instruction for it (`arc_runtime.sysl`'s
+// `marks_shared`).
+private refuse_unmarkable(a: &Analysis, sites: Buf[LendSite])
+    val t = a.tables.target
+
+    if marks_shared(t) then return
+
+    for s in sites
+        val shown = if s.names.is_empty() then "a reference" else s"'${s.names[0]}'"
+
+        a.fault(func_home(a, s.home), s.at,
+                s"this closure is lent $shown for a scoped thread, which changes the counts of what it reaches " +
+                s"from two threads at once, and '${t.name}' has no instruction for that: an Armv6-M core reads " +
+                s"and writes a word indivisibly but cannot change one — ${rmw_alternatives()}")
+end refuse_unmarkable
+
+// -- what a lend reaches ------------------------------------------------------------------------------
+
+// The object types a value of `t` reaches, as a lend's walk reaches them: every struct and enum laid
+// out by value or behind a reference, and the storage behind every view reached through a reference
+// (`[]` and its element). It stops where the walk does: a `&sync`, a task, a guarded field.
+//
+// **A view captured as it is stays a borrowed origin** (`docs/design/scope.md` § 2): its storage is
+// the caller's frame's or a buffer the caller holds, written under that rule, and only what its
+// elements reach is lent (`docs/design/scoped-lend.md` § 5).
+private lend_keys(cx: &LendCx, t: Type, out: *Set[string], seen: *Set[string], held: bool = false)
+    if !seen.add(s"${mangle(t)}${if held then "@" else ""}") then return
+
+    t match
+        Constrained(d) -> lend_keys(cx, d.base, out, seen, held)
+        Ref(inner, sync) -> if !sync then lend_box(cx, *inner, out, seen)
+        Weak(inner) -> lend_box(cx, *inner, out, seen)
+        Slice(elem, _) ->
+            if held then out.add(slots_key(cx, *elem))
+
+            lend_keys(cx, *elem, out, seen, held)
+        Array(_, elem, _) -> lend_keys(cx, *elem, out, seen, held)
+        Struct(d) ->
+            if d.base == TaskBase then return
+
+            out.add(object_key(cx, t))
+
+            for item in d.fields
+                if !holds_string(d.guarded, item.0) then lend_keys(cx, item.1, out, seen, held)
+        Enum(d) ->
+            out.add(object_key(cx, t))
+
+            for variant in d.variants
+                for item in variant.fields
+                    lend_keys(cx, item.1, out, seen, held)
+        _ -> ()
+end lend_keys
+
+private lend_box(cx: &LendCx, payload: Type, out: *Set[string], seen: *Set[string])
+    if is_trait(payload)
+        for item in cx.boxed
+            lend_keys(cx, item, out, seen, true)
+    else
+        out.add(object_key(cx, payload))
+        lend_keys(cx, payload, out, seen, true)
+end lend_box
+
+// The key an object of type `t` is filed under, and how a reader is shown it.
+private object_key(cx: &LendCx, t: Type) -> string
+    val u = underlying(t)
+    val k = mangle(u)
+
+    if !cx.shown.has(k) then cx.shown.put(k, s"a '${type_show(u)}'")
+
+    k
+end object_key
+
+// The key the storage of a view of `elem` is filed under.
+private slots_key(cx: &LendCx, elem: Type) -> string
+    val u = underlying(elem)
+    val k = s"[]${mangle(u)}"
+
+    if !cx.shown.has(k) then cx.shown.put(k, s"an element of a '[]${type_show(u)}'")
+
+    k
+end slots_key
+
+// What a write through a raw pointer to anything but a struct or an enum lands in: any object, since
+// the pointer may lead into the middle of one.
+private any_key(cx: &LendCx) -> string
+    if !cx.shown.has("*") then cx.shown.put("*", "memory a raw pointer leads to")
+
+    "*"
+end any_key
+
+// -- the functions a scope reaches ------------------------------------------------------------------
+
+// Every function `root` reaches through its calls, `root` included, as `lend_edges` names them.
+private lend_tree(cx: &LendCx, root: string) -> Set[string]
+    var out: Set[string] = set()
+    var work: Buf[string] = buf()
+
+    out.add(root)
+    work.push(root)
+
+    while !work.is_empty()
+        val name = work.pop().unwrap()
+
+        cx.funcs.get(name) match
+            Some(f) ->
+                for callee in lend_edges(cx, f)
+                    if out.add(callee) then work.push(callee)
+            None -> ()
+
+    out
+end lend_tree
+
+// The functions a body calls, a scope and a scoped call standing for the closures they run.
+private lend_edges(cx: &LendCx, f: TFunc) -> Buf[string]
+    val out = lend_names()
+
+    walk_block_stmts(f.body, expr_walk(true, e -> note_edge(cx, out, e)))
+    out.names
+end lend_edges
+
+private note_edge(cx: &LendCx, out: &LendNames, e: TExpr) = *e.kind match
+    TCall(name, args, _, _) -> redirected(cx, name, args) match
+        Some(run) ->
+            for item in run
+                out.add(item)
+        None -> out.add(name)
+    TVCall(recv, slot, _, _, _) -> table_callees(cx, recv, slot) match
+        Some(targets) ->
+            for item in targets
+                out.add(item)
+        None -> ()
+    _ -> ()
+
+// **A call to `scope`, `scope_in` or a `@scoped` function is a call to the closures it is handed**:
+// each runs once, before the call returns, on this thread or a child the call joins. Following the
+// function itself would reach every closure of the same type the program makes. `None` for any other
+// call.
+private redirected(cx: &LendCx, name: string, args: Buf[TExpr]) -> Option[Buf[string]]
+    val scoped = cx.funcs.get(name) match
+        Some(f) -> !f.marks.scoped.is_empty()
+        None -> false
+
+    if !scoped && !scope_call(name) then return None
+
+    var out: Buf[string] = buf()
+
+    for item in args
+        closure_made(item) match
+            Some(d) -> out.push(s"${d.base}.call")
+            None -> ()
+
+    Some(out)
+end redirected
+
+// The bodies a call through slot `slot` of `recv`'s table may run, where every table is in sight.
+private table_callees(cx: &LendCx, recv: TExpr, slot: int) -> Option[Buf[string]]
+    val tr = erased_trait(underlying(texpr_type(recv)))
+
+    if cx.tables.is_none() || tr.is_none() || slot < 0 then return None
+
+    var out: Buf[string] = buf()
+
+    for vt in trait_tables(cx.tables.unwrap(), tr.unwrap())
+        if usize(slot) >= vt.slots.len() then return None
+
+        out.push(vt.slots[usize(slot)].target)
+
+    Some(out)
+end table_callees
+
+// -- the answers, solved over the whole program ---------------------------------------------------
+
+// **Every answer only grows** -- a field is only ever found stale, a set only gains keys -- so the
+// program is read again until a reading changes nothing. A body not read yet answers nothing, which
+// is where the solve starts.
+private lend_solve(cx: &LendCx, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf[TExtern])
+    val p = TProgram(buf(), buf(), vtables, externs, buf(), funcs, buf(), None, buf(), true, false, buf(), buf(), "",
+                     buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, buf(), false, false, false, true, map(),
+                     buf(), false)
+    val entered = c_entered(p)
+
+    loop
+        cx.grew = false
+
+        for f in funcs
+            val now = read_function(cx, f).sum
+            val before = cx.sums.get(f.name)
+
+            if before.is_none() || !same_sum(before.unwrap(), now) then cx.grew = true
+
+            cx.sums.put(f.name, now)
+
+        // What C can call back into, as every foreign call writes it.
+        val back = lend_sum_none(0)
+
+        for name in entered
+            cx.sums.get(name) match
+                Some(s) -> join_whole(back, s)
+                None -> ()
+
+        if !same_sum(cx.back, back) then cx.grew = true
+
+        cx.back = back
+
+        if !cx.grew then return
+end lend_solve
+
+private same_sum(a: &LendSum, b: &LendSum) -> bool
+    if a.opaque != b.opaque || a.lends != b.lends || !fact_same(a.answer, b.answer) then return false
+    if a.other.len() != b.other.len() || a.glob.len() != b.glob.len() || a.top.len() != b.top.len() then return false
+
+    for i in 0..<a.top.len()
+        if a.top[i].len() != b.top[i].len() || a.deep[i].len() != b.deep[i].len() then return false
+
+    true
+end same_sum
+
+// Everything `s` writes, through its parameters or not, as writes of objects of unknown provenance.
+private join_whole(out: &LendSum, s: &LendSum)
+    if out.opaque == "" then out.opaque = s.opaque
+
+    for k in s.other
+        out.other.add(k)
+
+    for k in s.glob
+        out.glob.add(k)
+
+    for i in 0..<s.top.len()
+        for k in s.top[i]
+            out.other.add(k)
+
+        for k in s.deep[i]
+            out.other.add(k)
+end join_whole
+
+// What a callee answers: its body's reading so far, a foreign function's, or -- a name with no body
+// in the build -- that it may do anything.
+private callee_sum(cx: &LendCx, name: string) -> &LendSum
+    cx.sums.get(name) match
+        Some(s) -> return s
+        None -> ()
+
+    cx.funcs.get(name) match
+        Some(f) -> return lend_sum_none(f.params.len())
+        None -> ()
+
+    cx.externs.get(name) match
+        Some(x) -> return foreign_sum(cx, x)
+        None -> ()
+
+    val s = lend_sum_none(0)
+
+    s.opaque = "its body is not in this build"
+    s.answer = fact_unknown()
+    s
+end callee_sum
+
+// **A foreign function writes what it is handed a writable pointer or view to**, and what C can call
+// back into. It is opaque where it is variadic, returns twice, or is handed a writable pointer to
+// something holding a count, whose references C could change.
+private foreign_sum(cx: &LendCx, x: TExtern) -> &LendSum
+    val s = lend_sum_none(x.params.len())
+
+    s.answer = fact_unknown()
+    join_whole(s, cx.back)
+
+    if x.variadic || x.returns_twice
+        if s.opaque == "" then s.opaque = s"'${qualified_name(x.name)}' reads its arguments as C likes"
+
+        return s
+    end if
+
+    for i in 0..<x.params.len()
+        repr(x.params[i]) match
+            Ptr(inner, read_only, _) -> if !read_only then foreign_into(cx, s, x.name, i, *inner, false)
+            Slice(elem, read_only) -> if !read_only then foreign_into(cx, s, x.name, i, *elem, true)
+            _ -> ()
+
+    s
+end foreign_sum
+
+private foreign_into(cx: &LendCx, s: &LendSum, name: string, i: usize, t: Type, view: bool)
+    if contains_counted(t)
+        if s.opaque == "" then s.opaque = s"'${qualified_name(name)}' is handed a writable pointer to a '${type_show(t)}'"
+
+        return
+    end if
+
+    s.top[i].add(if view then slots_key(cx, t) else object_key(cx, t))
+end foreign_into
+
+// -- one function, read against the answers so far ------------------------------------------------
+
+// What a reading of one body settled: each local's fact, the `ref` names and the places they stand
+// for, and the body's answer.
+private struct FnRead
+    f: TFunc
+    locals: Map[string, Fact]
+    aliases: Map[string, TExpr]
+    sum: &LendSum
+end FnRead
+
+// One write of a local: the local, what is written into it, where, and whether it declares it. A
+// local bound by a pattern that takes a struct apart is `wild`: it holds a field, read past the
+// freshness its type's fields have.
+private struct LocalDef
+    name: string
+    value: TExpr
+    at: usize
+    decl: bool
+    wild: bool
+end LocalDef
+
+// What `early_locals` reads of a body: its locals' writes, its `ref` names, the locals one write or
+// call may put into one another, and where each lend the body starts is started.
+private struct DefSink
+    defs: Buf[LocalDef]
+    aliases: Map[string, TExpr]
+    groups: Buf[Buf[string]]
+    starts: Buf[usize]
+end DefSink
+
+// `plain` reads each local as what is written into it, early or not: where a capture came from.
+private read_function(cx: &LendCx, f: TFunc, plain: bool = false) -> &FnRead
+    val r: &FnRead = FnRead(f, map(), map(), lend_sum_none(f.params.len()))
+    val sink: &DefSink = DefSink(buf(), map(), buf(), buf())
+
+    walk_block_stmts(f.body, TWalk(true, e -> note_def_expr(cx, sink, e), w -> note_def_write(sink, w.place, w.value),
+                                   s -> note_def_stmt(sink, s)))
+
+    r.aliases = sink.aliases
+
+    for i in 0..<f.params.len()
+        r.locals.put(f.params[i].0, fact_param(i))
+
+    val early: Set[string] = if plain then set() else early_locals(sink)
+
+    for d in sink.defs
+        if !r.locals.has(d.name) then r.locals.put(d.name, fact_clean())
+
+    // Each local is everything written into it; one made before a lend this body starts, that flows
+    // into what the lend captures, is the lend's.
+    loop
+        var changed = false
+
+        for d in sink.defs
+            val old = r.locals.get(d.name).unwrap()
+            val got = if d.wild then fact_unknown() else eval(cx, r, d.value)
+            val now = fact_join(old, if early.has(d.name) then fact_join(got, fact_lent()) else got)
+
+            if !fact_same(now, old)
+                r.locals.put(d.name, now)
+                changed = true
+
+        if !changed then break
+
+    walk_block_stmts(f.body, TWalk(true, e -> read_node(cx, r, e), w -> read_write(cx, r, w.place, w.value),
+                                   s -> read_stmt(cx, r, s)))
+
+    if f.body.result.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, f.body.result.unwrap()))
+
+    for item in f.params
+        read_release(cx, r, item.1)
+
+    r
+end read_function
+
+private note_def_stmt(sink: &DefSink, s: TStmt) = s match
+    TVarDecl(name, _, init, _) -> sink.defs.push(LocalDef(name, init, init.span.start, true, false))
+    TRefDecl(name, _, place) -> sink.aliases.put(name, place)
+    _ -> ()
+
+private note_def_write(sink: &DefSink, place: TExpr, value: TExpr) = frame_root(place) match
+    Some(name) -> sink.defs.push(LocalDef(name, value, value.span.start, false, false))
+    None ->
+        // A write into an object: what it writes and where now travel together.
+        var group: Buf[string] = buf()
+
+        mentioned(place, &group)
+        mentioned(value, &group)
+        sink.groups.push(group)
+
+// The names a pattern binds, each holding what the subject holds -- an enum's payload, or the subject
+// itself -- or, under a pattern that takes a struct apart, a field of it (`wild`).
+private note_bindings(sink: &DefSink, p: TPattern, subject: TExpr, wild: bool) -> unit = p match
+    TBindPattern(name, _) -> sink.defs.push(LocalDef(name, subject, subject.span.start, false, wild))
+    TAtPattern(name, inner) ->
+        sink.defs.push(LocalDef(name, subject, subject.span.start, false, wild))
+        note_bindings(sink, *inner, subject, wild)
+    TVariantPattern(_, _, args) ->
+        for item in args
+            note_bindings(sink, item, subject, wild)
+    TStructPattern(_, args) ->
+        for item in args
+            note_bindings(sink, item, subject, true)
+    TDerefPattern(_, inner) -> note_bindings(sink, *inner, subject, true)
+    _ -> ()
+
+private note_cond_bindings(sink: &DefSink, cond: Buf[TCondTerm])
+    for item in cond
+        item match
+            TCondIs(subject, patterns, _) ->
+                for p in patterns
+                    note_bindings(sink, p, subject, false)
+            _ -> ()
+end note_cond_bindings
+
+private note_def_expr(cx: &LendCx, sink: &DefSink, e: TExpr) = *e.kind match
+    TMatch(scrutinee, arms, _) ->
+        for arm in arms
+            for p in arm.patterns
+                note_bindings(sink, p, scrutinee, false)
+    TIf(cond, _, _, _) -> note_cond_bindings(sink, cond)
+    TWhile(cond, _, _, _) -> note_cond_bindings(sink, cond)
+    TStore(place, value, _, _) -> note_def_write(sink, place, value)
+    TStructNew(d, args) ->
+        if is_lent_closure(d)
+            var group: Buf[string] = buf()
+
+            group.push("$lend")
+
+            for item in args
+                mentioned(item, &group)
+
+            sink.starts.push(e.span.start)
+            sink.groups.push(group)
+        end if
+    TCall(name, args, _, _) ->
+        // The arguments of one call may be put into one another.
+        var group: Buf[string] = buf()
+
+        for item in args
+            mentioned(item, &group)
+
+        if starts_lend(cx, name, args)
+            sink.starts.push(e.span.start)
+            group.push("$lend")
+
+        sink.groups.push(group)
+    _ -> ()
+
+// Whether a call starts a lend: its callee, or a closure it runs, makes a lent closure.
+private starts_lend(cx: &LendCx, name: string, args: Buf[TExpr]) -> bool
+    redirected(cx, name, args) match
+        Some(run) ->
+            for item in run
+                if callee_sum(cx, item).lends then return true
+
+            false
+        None -> callee_sum(cx, name).lends
+end starts_lend
+
+// The local a write lands in, where it lands in the frame: the local itself, or a part of it held by
+// value.
+private frame_root(place: TExpr) -> Option[string] = *place.kind match
+    TLoad(name, _) -> Some(name)
+    TField(r, _, _) -> frame_root(r)
+    TIndex(r, _, _) -> underlying(texpr_type(r)) match
+        Array(_, _, _) -> frame_root(r)
+        _ -> None
+    _ -> None
+
+// The locals an expression reads.
+private mentioned(x: TExpr, out: *Buf[string]) = walk_texpr(x, expr_walk(false, e -> note_mentioned(out, e)))
+
+private note_mentioned(out: *Buf[string], e: TExpr) = *e.kind match
+    TLoad(name, _) -> out.push(name)
+    _ -> ()
+
+// **The locals a lend may have captured**: those declared before the first lend this body starts that
+// flow into one -- named in a lent closure's captures or a lending call's arguments, or written into,
+// beside or out of something that is. Every other local the body makes is made after any lend began,
+// or never reaches one.
+private early_locals(sink: &DefSink) -> Set[string]
+    var out: Set[string] = set()
+
+    if sink.starts.is_empty() then return out
+
+    var first = sink.starts[0]
+
+    for item in sink.starts
+        if item < first then first = item
+
+    var before: Set[string] = set()
+
+    for d in sink.defs
+        if d.decl && d.at < first then before.add(d.name)
+
+    var tainted: Set[string] = set()
+
+    tainted.add("$lend")
+
+    loop
+        var grew = false
+
+        for g in sink.groups
+            var hit = false
+
+            for item in g
+                if tainted.has(item) then hit = true
+
+            if hit
+                for item in g
+                    if tainted.add(item) then grew = true
+
+        for d in sink.defs
+            if tainted.has(d.name)
+                var from: Buf[string] = buf()
+
+                mentioned(d.value, &from)
+
+                for item in from
+                    if tainted.add(item) then grew = true
+
+        if !grew then break
+
+    for item in tainted
+        if before.has(item) then out.add(item)
+
+    out
+end early_locals
+
+// -- what a value may point at ----------------------------------------------------------------------
+
+private ff_key(t: Type, i: int) -> string = s"${mangle(underlying(t))}#$i"
+
+// Whether every value the program stores into field `i` of a `t` is made where it is stored.
+private field_fresh(cx: &LendCx, t: Type, i: int) -> bool = !cx.stale.has(ff_key(t, i))
+
+// What a field holds where it is not fresh: what was lent, or -- where some store put something of
+// any other provenance there -- anything.
+private field_fact(cx: &LendCx, t: Type, i: int) -> Fact =
+    if field_fresh(cx, t, i) then fact_clean() else if cx.wild.has(ff_key(t, i)) then fact_unknown() else fact_lent()
+
+private stale_field(cx: &LendCx, t: Type, i: int, f: Fact)
+    if fact_is_clean(f) then return
+    if cx.stale.add(ff_key(t, i)) then cx.grew = true
+    if fact_wild(f) && cx.wild.add(ff_key(t, i)) then cx.grew = true
+
+// Whether a value of `t` is plain data, holding no address and no count.
+private plain_value(t: Type) -> bool = underlying(t) match
+    Integer(_, _, _, _) -> true
+    Floating(_, _, _) -> true
+    Fixed(_, _, _) -> true
+    Char -> true
+    Bool -> true
+    Unit -> true
+    Never -> true
+    _ -> false
+
+private eval(cx: &LendCx, r: &FnRead, x: TExpr) -> Fact = *x.kind match
+    TLoad(name, ty) -> r.aliases.get(name) match
+        Some(place) -> eval(cx, r, place)
+        None -> r.locals.get(name).unwrap_or(if plain_value(ty) then fact_clean() else fact_unknown())
+    TField(recv, i, _) ->
+        val base = *recv.kind match
+            TDeref(inner, _) -> fact_deepen(eval(cx, r, inner))
+            _ -> eval(cx, r, recv)
+
+        if field_fresh(cx, texpr_type(recv), i) then base else fact_join(base, field_fact(cx, texpr_type(recv), i))
+    TDeref(inner, _) -> eval(cx, r, inner)
+    TGlobal(_, ty, _) -> if plain_value(ty) then fact_clean() else fact_global()
+    TAddrOf(place, _) -> object_of(cx, r, place) match
+        Some(o) -> o.0
+        None -> fact_clean()
+    TTempAddr(_, _) -> fact_clean()
+    TCast(operand, _) -> eval(cx, r, operand)
+    TErase(operand, _, _) -> eval(cx, r, operand)
+    TConstView(arg) -> eval(cx, r, arg)
+    TStrView(arg) -> eval(cx, r, arg)
+    TViewAs(arg, _) -> eval(cx, r, arg)
+    TSlice(base, _, _, _, _) -> eval(cx, r, base)
+    TBox(_, _) -> fact_clean()
+    TStructNew(_, _) -> fact_clean()
+    TArrayLit(_, _) -> fact_clean()
+    TBufLit(_, _) -> fact_clean()
+    TBufFill(_, _, _) -> fact_clean()
+    TStrLit(_) -> fact_clean()
+    TSlots(op, _, _, _) -> if storage_form(op) || empty_form(op) || op == "try_heap" then fact_clean() else fact_unknown()
+    // An enum value holds what its payloads hold, and `?` answers the payload.
+    TEnumNew(_, _, args) ->
+        var out = fact_clean()
+
+        for item in args
+            out = fact_join(out, eval(cx, r, item))
+
+        out
+    TTry(operand, _, _, _, _, _, _) -> eval(cx, r, operand)
+    TCall(name, args, _, _) ->
+        if redirected(cx, name, args).is_some() then fact_unknown()
+        else answer_of(cx, r, callee_sum(cx, name).answer, args)
+    TIf(_, then_block, else_block, _) ->
+        val first = block_fact(cx, r, then_block)
+
+        if else_block.is_some() then fact_join(first, block_fact(cx, r, else_block.unwrap())) else first
+    TMatch(_, arms, _) ->
+        var out = fact_clean()
+
+        for arm in arms
+            out = fact_join(out, block_fact(cx, r, arm.body))
+
+        out
+    TBlockExpr(block) -> block_fact(cx, r, block)
+    TSeq(exprs) -> if exprs.is_empty() then fact_clean() else eval(cx, r, exprs[exprs.len() - 1])
+    _ -> if plain_value(texpr_type(x)) then fact_clean() else fact_unknown()
+
+private block_fact(cx: &LendCx, r: &FnRead, b: TBlock) -> Fact =
+    if b.result.is_some() then eval(cx, r, b.result.unwrap()) else fact_clean()
+
+// A callee's answer in the caller's terms: what reached its parameters is what the arguments are.
+private answer_of(cx: &LendCx, r: &FnRead, answer: Fact, args: Buf[TExpr]) -> Fact
+    var out = Fact(answer.unknown, 0, 0, answer.global, answer.lent)
+
+    for i in 0..<args.len()
+        if i >= 64 then break
+
+        val bit = u64(1) << u64(i)
+
+        if (answer.top & bit) != 0 then out = fact_join(out, eval(cx, r, args[i]))
+        if (answer.deep & bit) != 0 then out = fact_join(out, fact_deepen(eval(cx, r, args[i])))
+
+    out
+end answer_of
+
+// The object a place is in -- what may point at it, and the key of its type -- or `None` for the
+// frame's own storage and module storage, which no lend reaches.
+private object_of(cx: &LendCx, r: &FnRead, place: TExpr) -> Option[(Fact, string)] = *place.kind match
+    TLoad(name, _) -> r.aliases.get(name) match
+        Some(p) -> object_of(cx, r, p)
+        None -> None
+    TGlobal(_, _, _) -> None
+    TField(recv, _, _) -> *recv.kind match
+        TDeref(inner, ty) -> Some((eval(cx, r, inner), deref_key(cx, texpr_type(inner), ty)))
+        _ -> object_of(cx, r, recv)
+    TDeref(inner, ty) -> Some((eval(cx, r, inner), deref_key(cx, texpr_type(inner), ty)))
+    TIndex(recv, _, ty) -> underlying(texpr_type(recv)) match
+        Array(_, _, _) -> object_of(cx, r, recv)
+        Slice(elem, _) -> Some((eval(cx, r, recv), slots_key(cx, *elem)))
+        Ptr(_, _, _) -> Some((eval(cx, r, recv), deref_key(cx, texpr_type(recv), ty)))
+        _ -> Some((fact_unknown(), object_key(cx, ty)))
+    _ -> Some((fact_unknown(), object_key(cx, texpr_type(place))))
+
+// What a dereference lands in: the referent's type -- or, through a raw pointer to anything but a
+// struct or an enum, any object at all.
+private deref_key(cx: &LendCx, through: Type, ty: Type) -> string
+    val raw = underlying(through) match
+        Ptr(_, _, _) -> true
+        _ -> false
+
+    if !raw then return object_key(cx, ty)
+
+    underlying(ty) match
+        Struct(_) -> object_key(cx, ty)
+        Enum(_) -> object_key(cx, ty)
+        _ -> any_key(cx)
+end deref_key
+
+// -- what a body writes -----------------------------------------------------------------------------
+
+// A write of `key` into an object `fact` says may be reached from where, into the body's answer.
+private note_write(s: &LendSum, fact: Fact, key: string)
+    if fact.unknown || fact.lent then s.other.add(key)
+    if fact.global then s.glob.add(key)
+
+    for i in 0..<s.top.len()
+        if i >= 64 then break
+
+        val bit = u64(1) << u64(i)
+
+        if (fact.top & bit) != 0 then s.top[i].add(key)
+        if (fact.deep & bit) != 0 then s.deep[i].add(key)
+end note_write
+
+private read_write(cx: &LendCx, r: &FnRead, place: TExpr, value: TExpr)
+    // A field written with something not made is stale for the whole program.
+    *place.kind match
+        TField(recv, i, _) -> stale_field(cx, texpr_type(recv), i, eval(cx, r, value))
+        _ -> ()
+
+    object_of(cx, r, place) match
+        Some(o) -> note_write(r.sum, o.0, o.1)
+        None -> ()
+end read_write
+
+private read_stmt(cx: &LendCx, r: &FnRead, s: TStmt) = s match
+    TReturn(value) -> if value.is_some() then r.sum.answer = fact_join(r.sum.answer, eval(cx, r, value.unwrap()))
+    TVarDecl(_, ty, _, _) -> read_release(cx, r, ty)
+    TAsm(_, _, clobbers, _) ->
+        for item in clobbers
+            if item == "memory" && r.sum.opaque == "" then r.sum.opaque = "inline assembly may write any memory"
+    _ -> ()
+
+private read_node(cx: &LendCx, r: &FnRead, e: TExpr) = *e.kind match
+    TStore(place, value, _, _) -> read_write(cx, r, place, value)
+    TIncDec(place, _, _, _, _) -> read_write(cx, r, place, place)
+    TUpdate(place, _, value, _, _, _, _) -> read_write(cx, r, place, value)
+    TStructNew(d, args) ->
+        if is_lent_closure(d) then r.sum.lends = true
+
+        for i in 0..<args.len()
+            stale_field(cx, Struct(d), int(i), eval(cx, r, args[i]))
+    TSlots(op, args, elem, _) ->
+        if slot_writes(op) && !args.is_empty() then note_write(r.sum, eval(cx, r, args[0]), slots_key(cx, elem))
+    TVecStore(recv, _, _) -> note_write(r.sum, eval(cx, r, recv), any_key(cx))
+    TCall(name, args, ty, _) ->
+        if ends_program(cx, name, ty) then return
+
+        read_release(cx, r, ty)
+
+        redirected(cx, name, args) match
+            Some(run) ->
+                for item in run
+                    take_call(cx, r, callee_sum(cx, item), buf(), true)
+            None -> take_call(cx, r, callee_sum(cx, name), args, false)
+    TVCall(recv, slot, args, ty, _) ->
+        read_release(cx, r, ty)
+
+        val all = with_receiver(recv, args)
+
+        table_callees(cx, recv, slot) match
+            Some(targets) ->
+                for item in targets
+                    take_call(cx, r, callee_sum(cx, item), all, false)
+            None ->
+                if r.sum.opaque == ""
+                    r.sum.opaque = if closure_table(texpr_type(recv)) then "a call through a closure"
+                                   else "a call through a trait object's table"
+    TCallPtr(_, _, _, _) -> if r.sum.opaque == "" then r.sum.opaque = "a call through a function pointer"
+    _ -> ()
+
+// **A call that never returns, and does not go on in an earlier frame, ends the program**: what it
+// writes on the way -- a panic's message -- no thread of the scope reads after, as the edge-write
+// summary does not follow such a call either (`borrowing.sysl`'s `edge_writes`).
+private ends_program(cx: &LendCx, name: string, ty: Type) -> bool
+    val never = underlying(ty) match
+        Never -> true
+        _ -> false
+
+    if !never then return false
+
+    cx.funcs.get(name) match
+        Some(f) -> return !f.marks.abandons
+        None -> ()
+
+    cx.externs.get(name) match
+        Some(x) -> !x.abandons
+        None -> false
+end ends_program
+
+private with_receiver(recv: TExpr, args: Buf[TExpr]) -> Buf[TExpr]
+    var out: Buf[TExpr] = buf()
+
+    out.push(recv)
+
+    for item in args
+        out.push(item)
+
+    out
+end with_receiver
+
+// The slot forms that write the storage they are handed.
+private slot_writes(op: string) -> bool =
+    op == "slot_place" || op == "slot_place_run" || op == "slot_put" || op == "slot_take" || op == "slot_vacate"
+
+// A callee's writes in the caller's terms. A closure a scoped call runs (`made`) was made on the spot,
+// so what it writes through its own environment is what its captures reach, which the closure's
+// fields already say (`field_fresh`).
+private take_call(cx: &LendCx, r: &FnRead, s: &LendSum, args: Buf[TExpr], made: bool)
+    if s.opaque != "" && r.sum.opaque == "" then r.sum.opaque = s.opaque
+    if s.lends then r.sum.lends = true
+
+    for k in s.other
+        r.sum.other.add(k)
+
+    for k in s.glob
+        r.sum.glob.add(k)
+
+    for i in 0..<s.top.len()
+        val a = if made then fact_clean() else if i < args.len() then eval(cx, r, args[i]) else fact_unknown()
+
+        for k in s.top[i]
+            note_write(r.sum, a, k)
+
+        for k in s.deep[i]
+            note_write(r.sum, fact_deepen(a), k)
+end take_call
+
+// **Letting go of a value may run a destructor, which writes what its body writes**: through a
+// `*self` receiver only the object being torn down -- which no lend reaches, since nothing lent is let
+// go of while it is lent -- and anything else as an object of unknown provenance.
+private read_release(cx: &LendCx, r: &FnRead, t: Type)
+    if cx.dtors.is_empty() || plain_value(t) then return
+
+    var names: Buf[(string, bool)] = buf()
+    var seen: Set[string] = set()
+
+    if !lend_drops(cx, t, &names, &seen)
+        if r.sum.opaque == "" then r.sum.opaque = s"letting go of a '${type_show(t)}' may run a destructor no table names"
+
+        return
+    end if
+
+    for item in names
+        val s = callee_sum(cx, item.0)
+
+        if s.opaque != "" && r.sum.opaque == "" then r.sum.opaque = s.opaque
+
+        for k in s.other
+            r.sum.other.add(k)
+
+        for k in s.glob
+            r.sum.glob.add(k)
+
+        for i in 0..<s.top.len()
+            if i > 0 || !item.1
+                for k in s.top[i]
+                    r.sum.other.add(k)
+
+            for k in s.deep[i]
+                r.sum.other.add(k)
+end read_release
+
+// The destructors a value of `t` may run, as `borrowing.sysl`'s `drop_walk` finds them; false where
+// one may run that no table names.
+private lend_drops(cx: &LendCx, t: Type, out: *Buf[(string, bool)], seen: *Set[string]) -> bool
+    if !seen.add(mangle(t)) then return true
+
+    cx.dtors.get(mangle(t)) match
+        Some(d) -> out.push(d)
+        None -> ()
+
+    t match
+        Trait(_, _, _) ->
+            if cx.tables.is_none() then return false
+
+            for vt in trait_tables(cx.tables.unwrap(), t)
+                if !lend_drops(cx, vt.for_type, out, seen) then return false
+
+            true
+        Abstract(_, _) -> false
+        Array(_, elem, _) -> lend_drops(cx, *elem, out, seen)
+        Ref(inner, _) -> lend_drops(cx, *inner, out, seen)
+        Slice(elem, _) -> lend_drops(cx, *elem, out, seen)
+        Constrained(d) -> lend_drops(cx, d.base, out, seen)
+        Struct(d) ->
+            if cx.tables.is_none() && is_closure_literal(t) then return false
+
+            for item in d.fields
+                if !lend_drops(cx, item.1, out, seen) then return false
+
+            for item in d.targs
+                if !lend_drops(cx, item, out, seen) then return false
+
+            true
+        Enum(d) ->
+            for variant in d.variants
+                for item in variant.fields
+                    if !lend_drops(cx, item.1, out, seen) then return false
+
+            true
+        _ -> true
+end lend_drops
+
+// -- one scope, checked ------------------------------------------------------------------------------
+
+// What a scope's lends make read-only: each key, with the capture it is reached through and its lend,
+// and whether what module storage reaches is among it -- where some capture may have come from there.
+private struct Lent
+    keys: Map[string, (string, usize)]
+    sites: Buf[LendSite]
+    globals: bool
+end Lent
+
+// Whether a root has been refused already: one refusal a body, at its first offending write.
+private struct Said
+    done: bool
+end Said
+
+// **The scope's body and every child it starts are read node by node**, each write and call judged
+// where it is written; what a callee does is its answer. A root's parameters are what it was handed
+// from outside the scope -- the captures of the frame that opened it -- so nothing reached from them
+// is made.
+private check_region(cx: &LendCx, body: string, sites: Buf[LendSite])
+    var keys: Map[string, (string, usize)] = map()
+
+    for j in 0..<sites.len()
+        for i in 0..<sites[j].names.len()
+            for k in sites[j].keys[i]
+                if !keys.has(k) then keys.put(k, (sites[j].names[i], j))
+
+    // A capture read, before the lend took it, out of module storage or from somewhere unknown may be
+    // what module storage reaches too.
+    var globals = false
+
+    for s in sites
+        cx.funcs.get(s.home) match
+            Some(f) ->
+                val r = read_function(cx, f, true)
+
+                for item in s.args
+                    val got = eval(cx, r, item)
+
+                    if got.unknown || got.global then globals = true
+            None -> globals = true
+
+    val lent = Lent(keys, sites, globals)
+    val roots = lend_names()
+
+    roots.add(body)
+
+    var i = 0usize
+
+    while i < roots.names.len()
+        val name = roots.names[i]
+
+        i += 1
+
+        cx.funcs.get(name) match
+            Some(f) ->
+                val run = lend_names()
+
+                walk_block_stmts(f.body, expr_walk(true, e -> note_run(cx, run, e)))
+
+                for item in run.names
+                    roots.add(item)
+            None -> ()
+
+    // **The children are judged before the body**, and the body only where none was refused: a child's
+    // write reaches the body's foreign calls too, through what C can call back into, and is said once,
+    // where it is written.
+    var refused = false
+
+    for j in 1..<roots.names.len()
+        cx.funcs.get(roots.names[j]) match
+            Some(f) -> refused = check_root(cx, f, lent, false) || refused
+            None -> ()
+
+    if refused then return
+
+    cx.funcs.get(body) match
+        Some(f) -> if check_root(cx, f, lent, true) then return
+        None -> ()
+end check_region
+
+// The closures a scoped call or a scope runs, where it is written.
+private note_run(cx: &LendCx, out: &LendNames, e: TExpr) = *e.kind match
+    TCall(name, args, _, _) -> redirected(cx, name, args) match
+        Some(run) ->
+            for item in run
+                out.add(item)
+        None -> ()
+    _ -> ()
+
+// One body of the scope checked; whether it was refused.
+private check_root(cx: &LendCx, f: TFunc, lent: Lent, is_body: bool) -> bool
+    val r = read_function(cx, f)
+    val scope = func_home(cx.a, f.name)
+    val said: &Said = Said(false)
+
+    walk_block_stmts(f.body, TWalk(true, e -> judge_node(cx, r, lent, is_body, scope, said, e),
+                                   w -> judge_write(cx, r, lent, is_body, scope, said, w.place, w.op),
+                                   s -> ()))
+    said.done
+end check_root
+
+// Whether a write into `fact` of `key` may land in what the scope lends: the key is lent, and the
+// object is not one the body made.
+private lent_hit(lent: Lent, fact: Fact, key: string) -> bool =
+    (fact.unknown || fact.lent || fact.top != 0 || fact.deep != 0 || (fact.global && lent.globals)) &&
+        (lent.keys.has(key) || (key == "*" && !lent.keys.is_empty()))
+
+private hit_origin(lent: Lent, key: string) -> (string, usize) =
+    lent.keys.get(key).unwrap_or((if lent.sites[0].names.is_empty() then "?" else lent.sites[0].names[0], 0usize))
+
+private op_shown(op: string) -> string =
+    if op == "" || op == "=" then "'='" else if op.ends_with("=") || op == "++" || op == "--" then s"'$op'" else s"'$op='"
+
+private judge_write(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said, place: TExpr,
+                    op: string)
+    if said.done then return
+
+    object_of(cx, r, place) match
+        Some(o) ->
+            if lent_hit(lent, o.0, o.1)
+                refuse_write(cx, lent, is_body, scope, place.span, op_shown(op), o.1, true)
+                said.done = true
+                return
+            end if
+        None -> ()
+
+    refuse_reassigned(cx, r, lent, scope, said, place)
+end judge_write
+
+// The frame's own lent local, or the environment field it was captured from, assigned.
+private refuse_reassigned(cx: &LendCx, r: &FnRead, lent: Lent, scope: Scope, said: &Said, place: TExpr)
+    for s in lent.sites
+        if s.home != r.f.name then continue
+
+        for i in 0..<s.args.len()
+            if i >= s.names.len() then break
+
+            if same_place(s.args[i], place)
+                cx.a.fault(scope, place.span, s"'${s.names[i]}' is lent to the threads of this scope, so it may " +
+                           "not be assigned until the scope returns")
+                said.done = true
+                return
+end refuse_reassigned
+
+// Whether two places name the same storage, as a capture and an assignment spell it: a local, or a
+// field of the frame's own environment.
+private same_place(a: TExpr, b: TExpr) -> bool = *a.kind match
+    TLoad(x, _) -> *b.kind match
+        TLoad(y, _) -> x == y
+        _ -> false
+    TField(ra, i, _) -> *b.kind match
+        TField(rb, j, _) -> i == j && same_place(ra, rb)
+        _ -> false
+    TDeref(ia, _) -> *b.kind match
+        TDeref(ib, _) -> same_place(ia, ib)
+        _ -> false
+    _ -> false
+
+private judge_node(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said, e: TExpr)
+    // The closures a scoped call runs are roots of their own, judged where they are written.
+    *e.kind match
+        TCall(name, args, _, _) -> if redirected(cx, name, args).is_some() then return
+        _ -> ()
+
+    if said.done then return
+
+    *e.kind match
+        TStore(place, _, _, _) -> judge_write(cx, r, lent, is_body, scope, said, place, "")
+        TIncDec(place, op, _, _, _) -> judge_write(cx, r, lent, is_body, scope, said, place, op)
+        TUpdate(place, op, _, _, _, _, _) -> judge_write(cx, r, lent, is_body, scope, said, place, op)
+        TSlots(op, args, elem, _) ->
+            if slot_writes(op) && !args.is_empty()
+                val key = slots_key(cx, elem)
+
+                if lent_hit(lent, eval(cx, r, args[0]), key)
+                    refuse_write(cx, lent, is_body, scope, e.span, s"'$op'", key, true)
+                    said.done = true
+        TCall(name, args, ty, _) ->
+            if ends_program(cx, name, ty) then return
+
+            var sums: Buf[&LendSum] = buf()
+
+            sums.push(callee_sum(cx, name))
+            judge_call(cx, r, lent, is_body, scope, said, e.span, callee_shown(cx, name), sums, args)
+        TVCall(recv, slot, args, _, _) -> table_callees(cx, recv, slot) match
+            Some(targets) ->
+                var sums: Buf[&LendSum] = buf()
+
+                for item in targets
+                    sums.push(callee_sum(cx, item))
+
+                judge_call(cx, r, lent, is_body, scope, said, e.span, receiver_shown(recv), sums,
+                           with_receiver(recv, args))
+            None ->
+                val why = if closure_table(texpr_type(recv)) then "a call through a closure"
+                          else "a call through a trait object's table"
+
+                refuse_unseen(cx, lent, scope, e.span, receiver_shown(recv), why)
+                said.done = true
+        TCallPtr(callee, _, _, _) ->
+            refuse_unseen(cx, lent, scope, e.span, receiver_shown(callee), "a call through a function pointer")
+            said.done = true
+        TAwait(_, _) ->
+            if is_body
+                val o = hit_origin(lent, "")
+
+                cx.a.fault(scope, e.span, s"this 'await' suspends a scope that lends '${o.0}', and another task on " +
+                           "this thread could write what it reaches while the scope's threads read it. Finish the " +
+                           "scope before awaiting")
+                said.done = true
+            end if
+        _ -> ()
+end judge_node
+
+// A call judged by what its callees write, each through the arguments it is handed.
+private judge_call(cx: &LendCx, r: &FnRead, lent: Lent, is_body: bool, scope: Scope, said: &Said, at: Span,
+                   shown: string, sums: Buf[&LendSum], args: Buf[TExpr])
+    for s in sums
+        if s.opaque != ""
+            refuse_unseen(cx, lent, scope, at, shown, s.opaque)
+            said.done = true
+            return
+        end if
+
+        for k in s.other
+            if lent_hit(lent, fact_unknown(), k)
+                refuse_write(cx, lent, is_body, scope, at, s"'$shown'", k, false)
+                said.done = true
+                return
+
+        for k in s.glob
+            if lent_hit(lent, fact_global(), k)
+                refuse_write(cx, lent, is_body, scope, at, s"'$shown'", k, false)
+                said.done = true
+                return
+
+        for i in 0..<s.top.len()
+            val a = if i < args.len() then eval(cx, r, args[i]) else fact_unknown()
+
+            for k in s.top[i]
+                if lent_hit(lent, a, k)
+                    refuse_through(cx, lent, is_body, scope, at, shown, args, i, k)
+                    said.done = true
+                    return
+
+            for k in s.deep[i]
+                if lent_hit(lent, fact_deepen(a), k)
+                    refuse_through(cx, lent, is_body, scope, at, shown, args, i, k)
+                    said.done = true
+                    return
+end judge_call
+
+// The name a reader knows a callee by: its member or function name, without the module or an
+// instance's type arguments.
+private callee_shown(cx: &LendCx, name: string) -> string
+    val origin = cx.a.tables.members.func_origin.get(name).unwrap_or(name)
+    val bare = module_bare(origin)
+    val n = bare.bytes.len
+    var first = n
+
+    for i in 0..<n
+        if bare.bytes[i] == u8('.')
+            first = i
+            break
+
+    if first == n then return bare
+
+    // `Type.member`, and an instance's type arguments after it.
+    var second = n
+
+    for i in first + 1..<n
+        if bare.bytes[i] == u8('.')
+            second = i
+            break
+
+    bare[first + 1..<second]
+end callee_shown
+
+// A receiver or argument as the program wrote it: a local, or a path of fields read off one -- a
+// closure's capture shown by its own name.
+private receiver_shown(x: TExpr) -> string = *x.kind match
+    TLoad(name, _) -> local_shown(name)
+    TField(r, i, _) -> underlying(texpr_type(r)) match
+        Struct(d) ->
+            if i < 0 || usize(i) >= d.fields.len() then return "the callee"
+
+            val field = d.fields[usize(i)].0
+
+            if is_closure_literal(Struct(d)) then return field
+
+            val head = receiver_shown(r)
+
+            if head == "the callee" then field else s"$head.$field"
+        _ -> "the callee"
+    TDeref(inner, _) -> receiver_shown(inner)
+    TErase(operand, _, _) -> receiver_shown(operand)
+    TAddrOf(place, _) -> receiver_shown(place)
+    _ -> "the callee"
+
+// A local's name as the program wrote it, without what the compiler added to tell two apart.
+private local_shown(name: string) -> string
+    var n = 0usize
+
+    for b in name.bytes
+        if b == u8('$') || b == u8('#') || b == u8('%') || b == u8('@') then break
+
+        n += 1
+
+    name[0..<n]
+end local_shown
+
+// Where a lend's thread was spawned, as `line:column`.
+private spawned_at(cx: &LendCx, s: LendSite) -> string
+    val src = func_home(cx.a, s.home).src
+    val at = src.locate(s.at.start)
+
+    s"${at.line}:${at.col + literate_shift(src)}"
+end spawned_at
+
+private key_shown(cx: &LendCx, key: string) -> string = cx.shown.get(key).unwrap_or(s"'$key'")
+
+// The object a write lands in, as a reader is shown it: a field of an object, or an element of storage.
+private write_object(cx: &LendCx, key: string, field: bool) -> string
+    val shown = key_shown(cx, key)
+
+    if key == "*" || !field || key.starts_with("[]") then shown else s"a field of $shown"
+end write_object
+
+private refuse_write(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, at: Span, what: string, key: string,
+                     field: bool)
+    val o = hit_origin(lent, key)
+    val object = write_object(cx, key, field)
+
+    if is_body
+        cx.a.fault(scope, at, s"this $what writes $object that '${o.0}' reaches, which this scope lends to the " +
+                   s"thread spawned at ${spawned_at(cx, lent.sites[o.1])}, and that thread may be reading it at the " +
+                   "same moment. Make the change before the scope or after it returns")
+        return
+    end if
+
+    val own = if key.starts_with("[]") || key == "*" then "storage" else key_shown(cx, key)
+
+    cx.a.fault(scope, at, s"this $what writes $object that '${o.0}' reaches, and '${o.0}' is lent to the threads " +
+               "of this scope, which may be reading it at the same moment. Make the change after the scope " +
+               s"returns, or build $own of the child's own and write that")
+end refuse_write
+
+// A callee writing what an argument reaches, named by the argument where it has a name.
+private refuse_through(cx: &LendCx, lent: Lent, is_body: bool, scope: Scope, at: Span, shown: string,
+                       args: Buf[TExpr], i: usize, key: string)
+    val named = if i < args.len() then receiver_shown(args[i]) else "the callee"
+
+    if named == "the callee"
+        refuse_write(cx, lent, is_body, scope, at, s"'$shown'", key, false)
+        return
+    end if
+
+    val o = hit_origin(lent, key)
+
+    if is_body
+        cx.a.fault(scope, at, s"this '$shown' writes through '$named', which this scope lends to the thread spawned " +
+                   s"at ${spawned_at(cx, lent.sites[o.1])}, and that thread may be reading it at the same moment. " +
+                   "Make the change before the scope or after it returns")
+        return
+    end if
+
+    cx.a.fault(scope, at, s"this '$shown' writes through '$named', which reaches what '${o.0}' does, and '${o.0}' " +
+               "is lent to the threads of this scope, which may be reading it at the same moment. Make the change " +
+               "after the scope returns, or write a value of the child's own")
+end refuse_through
+
+// A call the check cannot see into, where something is lent.
+private refuse_unseen(cx: &LendCx, lent: Lent, scope: Scope, at: Span, shown: string, why: string)
+    val o = hit_origin(lent, "")
+
+    if why == "a call through a closure"
+        cx.a.fault(scope, at, s"'$shown' is called through a closure the compiler cannot see into, so it may write " +
+                   s"what '${o.0}' reaches, and '${o.0}' is lent to the threads of this scope. Call a function by " +
+                   s"name, or make sure no closure of this type writes what '${o.0}' reaches")
+        return
+    end if
+
+    cx.a.fault(scope, at, s"'$shown' may run code the compiler cannot see into -- $why -- so it may write what " +
+               s"'${o.0}' reaches, and '${o.0}' is lent to the threads of this scope. Make the change after the " +
+               "scope returns, or call something whose body the compiler can read")
+end refuse_unseen

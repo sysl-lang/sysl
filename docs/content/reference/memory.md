@@ -2385,7 +2385,10 @@ print(r)
   may be called. An `Atomic`, a `Mutex` or a `@guards` field it holds is written through its members
   as it is in a `&sync T`.
 - **Nothing a lent reference reaches may be written while the scope runs** — by a child, by the scope's
-  body, or by anything either calls. The compiler does not refuse such a write yet; one is a data race.
+  body, or by anything either calls. A field assigned, an element stored, a `push`, a `put`, a `*self`
+  member called on something it reaches: each is refused. What a child made itself — an object, a
+  `Buf` of the lent element type — it writes freely, and the lent graph is written again once the
+  scope returns.
 
 ```sysl
 import sysl.buf.{Buf, buf}
@@ -2410,6 +2413,76 @@ print(kept.len(), kept[0].name, all.len())
 ```output
 1 b 3
 ```
+
+**A write to what a lend reaches is refused where it is written**, in a child:
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.threads.scope
+
+struct Node
+    name: string
+
+val all: Buf[&Node] = buf()
+all.push(Node("a"))
+
+scope((s) -> s.spawn(() -> all[0].name = "x").join())
+```
+
+```error
+this '=' writes a field of a 'Node' that 'all' reaches, and 'all' is lent to the threads of this scope, which may be reading it at the same moment. Make the change after the scope returns, or build a 'Node' of the child's own and write that
+```
+
+and in the scope's body, which runs beside its children, through whatever it calls:
+
+```sysl
+import sysl.container.{Map, map}
+import sysl.threads.scope
+
+struct Tables
+    names: Map[string, int]
+
+lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+
+val t: &Tables = Tables(map())
+
+val r: int = scope((s) ->
+    val a = s.spawn(() -> lookup(t, "f"))
+    t.names.put("h", 3)
+    a.join())
+```
+
+```error
+this 'put' writes through 't.names', which this scope lends to the thread spawned at 12:21, and that thread may be reading it at the same moment. Make the change before the scope or after it returns
+```
+
+**The scope's frame holds what it lends still**: a lent local may not be assigned until the scope
+returns.
+
+```sysl
+import sysl.container.{Map, map}
+import sysl.threads.scope
+
+struct Tables
+    names: Map[string, int]
+
+val r: int = scope((s) ->
+    var tb: &Tables = Tables(map())
+    val a = s.spawn(() -> tb.names.len())
+    tb = Tables(map())
+    int(a.join()))
+```
+
+```error
+'tb' is lent to the threads of this scope, so it may not be assigned until the scope returns
+```
+
+**What the compiler cannot see into is refused where something is lent**: a call through a closure or
+a trait object in a library, which can be handed one whose body it never saw; a call through a
+function pointer; inline assembly that writes memory. A program sees every closure and every table it
+made, so there such a call is judged by the bodies it may run. A foreign call writes what it is handed
+a writable pointer to, and what C can call back into. An Armv6-M board, which cannot change a count
+indivisibly, cannot lend at all.
 
 **A lent value handed to C goes only through a parameter C cannot write through** — a `*const T` or a
 `[]const T`; anything else is refused, since C could change what the other threads are reading:

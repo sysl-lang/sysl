@@ -466,8 +466,20 @@ today. Weak `upgrade` and compact boxes as above.
   root's — and lowers every body it reaches itself (`set_lend_from_source`): the artifact's bodies
   change counts with the plain pair. A program that lends nothing links the artifact as before, and
   its `emit-llvm` is byte-identical to 0.14.8's.
-- **Not built (stage 2):** the read-only check of §4.2 and the reassignment and `await` refusals of
-  §3. Until it lands a write to what a lend reaches is a data race the compiler does not refuse.
+- **Built in stage 2** (`lend_check.sysl`, `tests_lrw_lend_read_only.sysl`): the read-only check of
+  §4.2 by type and by freshness, over each scope's body and every child it starts, and the
+  reassignment and Armv6-M refusals of §3 and §5. What a lend reaches is the object types its captures
+  reach (stopping at a `&sync`, a task, a guarded field); a view captured as it is stays `scope.md`'s
+  borrowed origin. A write is allowed into an object the writing call made after any lend it started
+  (`early_locals`), and the answer crosses calls as what each function writes through each parameter
+  and what its answer may point at, and crosses fields where every store into the field stores a
+  made value. Module storage is a provenance of its own, lent only where a capture may come from it.
+  A call that never returns is not followed. The `await` refusal is written but cannot be reached: a
+  scope's body is a closure, which cannot be `async`.
+- **The edge summary the check rests on** (stage 0's findings) no longer widens an answer for its
+  size, for a callback, for a cast store or for a destructor (`borrowing.sysl`). The check keeps its
+  own answers (`LendSum`) because it needs what `EdgeWrites` does not carry: every store, counted or
+  not, and the freshness of what a parameter and an answer point at.
 
 **Stage 2 — the static half (~800–1200 lines + tests, plus the summary rewrite stage 0 found).**
 `sharing.sysl`'s `lent_walk`: the `Lent` classification. `scope.md`'s per-origin check extended with
