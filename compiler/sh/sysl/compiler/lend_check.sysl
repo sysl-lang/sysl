@@ -27,7 +27,9 @@ import sysl.container.{Map, map, Set, set}
 // **A call the check cannot read is refused** where something is lent: a call through a closure or a
 // trait in a build that cannot see every table, a function pointer, inline assembly that writes memory,
 // a body not in the build. A foreign call writes what it is handed a writable pointer to, and what C
-// can call back into (`c_entered`).
+// can call back into (`c_entered`) -- but one the program answers runs only the function it exports
+// under that symbol, and one of the standard library's that runs no code but its own (`c_sink`: the
+// output, a thread's join and the futex) calls back into nothing.
 
 // What a value may point at: an object of unknown provenance, one reached from the function's
 // parameters -- `top` a parameter's own referent, `deep` anything reached from one through a field --
@@ -134,6 +136,7 @@ private struct LendCx
     wild: Set[string]
     sums: Map[string, &LendSum]
     back: &LendSum
+    exports: Map[string, Buf[string]]
     dtors: Map[string, (string, bool)]
     shown: Map[string, string]
     grew: bool
@@ -167,8 +170,8 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
         dtors.put(item.0, (item.1, item.2))
 
     val tables: Option[TraitTables] = if a.closed then Some(tables_by_trait(vtables)) else None
-    val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0), dtors,
-                             map(), false, map(), map())
+    val cx: &LendCx = LendCx(a, byname, foreign, tables, boxed, set(), set(), map(), lend_sum_none(0), map(),
+                             dtors, map(), false, map(), map())
     val found: &SiteSink = SiteSink(buf())
 
     for f in funcs
@@ -234,6 +237,17 @@ check_lends(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable], externs: Buf
 
     for item in entered
         extra.push(item)
+
+        // What a call to an `extern` the program itself answers runs: the function it exports under
+        // that symbol.
+        cx.funcs.get(item) match
+            Some(f) ->
+                if f.exported is Some(symbol)
+                    var names = cx.exports.get(symbol).unwrap_or(buf())
+
+                    names.push(f.name)
+                    cx.exports.put(symbol, names)
+            None -> ()
 
     for item in destructors_of(a)
         extra.push(item.1)
@@ -616,13 +630,21 @@ private callee_sum(cx: &LendCx, name: string) -> &LendSum
 end callee_sum
 
 // **A foreign function writes what it is handed a writable pointer or view to**, and what C can call
-// back into. It is opaque where it is variadic, returns twice, or is handed a writable pointer to
+// back into. **One whose symbol the program exports is that function**, and no C runs; one of the
+// standard library's that runs no code but its own (`c_sink`) calls back into nothing. It is opaque where it is variadic, returns twice, or is handed a writable pointer to
 // something holding a count, whose references C could change.
 private foreign_sum(cx: &LendCx, x: TExtern) -> &LendSum
     val s = lend_sum_none(x.params.len())
 
     s.answer = fact_unknown()
-    join_whole(s, cx.back)
+
+    cx.exports.get(x.symbol) match
+        Some(names) ->
+            for name in names
+                cx.sums.get(name) match
+                    Some(w) -> join_whole(s, w)
+                    None -> ()
+        None -> if !c_sink(x) then join_whole(s, cx.back)
 
     if x.variadic || x.returns_twice
         if s.opaque == "" then s.opaque = s"'${qualified_name(x.name)}' reads its arguments as C likes"
