@@ -139,6 +139,46 @@ print(total)
 10
 ```
 
+**A heading, a rule, a fence or a quote never carries a paragraph on.** Each begins a block of its
+own, which Markdown lets interrupt a paragraph, so one short of the item's text column ends the list
+even directly under the item's text. At that column it is the item's own, and it leaves no paragraph
+open, so the next line short of the column ends the item. A fenced block inside an item ends with
+the item. A rule drawn with spaced marks (`* * *`, `- - -`, `_ _ _`) is a rule, not a bullet.
+
+````text
+1. The steps are counted from one:
+
+   ```
+   steps = 1, 2, 3
+   ```
+  Two columns in, under the closing fence: nothing is open to carry on, so the list is over.
+
+    var steps = 0
+
+- Each step adds one.
+ ## Counting
+
+    for n in 1..3 do steps += 1
+
+* * *
+
+    print(steps)
+````
+
+That file's program is every indented block in it, since each list has ended before the next block:
+
+```sysl
+var steps = 0
+
+for n in 1..3 do steps += 1
+
+print(steps)
+```
+
+```output
+3
+```
+
 `sysl tangle` shows which reading a file got.
 
 ### Source positions are preserved

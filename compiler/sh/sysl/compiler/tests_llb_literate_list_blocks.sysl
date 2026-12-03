@@ -1,0 +1,181 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.text.{StrBuilder, str_builder, from_utf8_unchecked}
+
+// The blocks that end a list in a `.lsysl` file, or sit inside one. A rule, a heading, a fence and a
+// quote each begin a block of their own, which Markdown lets interrupt a paragraph, so none of them
+// carries an item's text on the way a shallow line of prose does: one short of the item's text
+// column ends the item, and one at that column is the item's and leaves no paragraph open below it.
+// A rule drawn with spaced marks (`* * *`) is a rule, not a bullet. The CommonMark examples each
+// case follows are named beside it.
+//
+// Every case asserts the tangle: the program lines that survive, in order, with `|` between them.
+
+private llb_code(text: string) -> string
+    val program = from_utf8_unchecked(tangle(source_of("list.lsysl", text)).unwrap().bytes)
+    var out = str_builder()
+    var from: usize = 0
+    var any = false
+
+    for k in 0..program.bytes.len
+        if k == program.bytes.len || program.bytes[k] == u8('\n')
+            if k > from
+                if any then out.push_char('|')
+
+                out.push(program[from..<k])
+                any = true
+            end if
+
+            from = k + 1
+        end if
+
+    out.finish()
+end llb_code
+
+// CommonMark 43, 51, 54: three or more of one mark, blanks between them allowed.
+@test("a rule drawn with spaced marks is a rule, not a bullet, and the block after it is the program")
+llb_a_spaced_rule_is_not_a_bullet()
+    assert_eq(llb_code("text\n\n* * *\n\n    print(1)\n"), "print(1)")
+    assert_eq(llb_code("text\n\n- - -\n\n    print(1)\n"), "print(1)")
+    assert_eq(llb_code("text\n\n_ _ _\n\n    print(1)\n"), "print(1)")
+    assert_eq(llb_code("text\n\n*  *  *  *\n\n    print(1)\n"), "print(1)")
+    assert_eq(llb_code("text\n\n - - -\n\n    print(1)\n"), "print(1)")
+
+@test("two spaced marks are a bullet holding one, and its block is the item's")
+llb_two_spaced_marks_are_a_bullet()
+    assert_eq(llb_code("* *\n\n      not sysl at all\n"), "")
+    assert_eq(llb_code("- -\n\n      not sysl at all\n"), "")
+
+// CommonMark 60: `* Foo` / `* * *` / `* Bar` is a list, a rule, and a second list.
+@test("a spaced rule at the margin ends a list")
+llb_a_spaced_rule_ends_a_list()
+    assert_eq(llb_code("* a\n* * *\n\n    print(2)\n"), "print(2)")
+    assert_eq(llb_code("- a\n\n- - -\n\n    print(2)\n"), "print(2)")
+
+// CommonMark 61: `- * * *` is an item whose content is a rule.
+@test("a bullet whose text is a spaced rule is still an item")
+llb_a_bullet_holding_a_rule()
+    assert_eq(llb_code("- * * *\n\n      not sysl at all\n"), "")
+    assert_eq(llb_code("- * * *\n\n prose\n\n    print(3)\n"), "print(3)")
+
+@test("a spaced rule four columns in is program text")
+llb_an_indented_spaced_rule_is_code()
+    assert_eq(llb_code("text\n\n    * * *\n"), "* * *")
+
+// CommonMark 57 and 60, one and two columns in: a rule interrupts the item's paragraph, so it is not
+// the item's next line.
+@test("a rule short of the item's text column ends the item, even straight under its text")
+llb_a_shallow_rule_ends_the_item()
+    assert_eq(llb_code("1. a\n  ***\n\n    print(4)\n"), "print(4)")
+    assert_eq(llb_code("1. a\n  ---\n\n    print(4)\n"), "print(4)")
+    assert_eq(llb_code("1. a\n _ _ _\n\n    print(4)\n"), "print(4)")
+    assert_eq(llb_code("- a\n * * *\n\n    print(4)\n"), "print(4)")
+
+@test("a rule at the item's text column is the item's, and the list stays open")
+llb_a_rule_in_the_item()
+    assert_eq(llb_code("1. a\n   ***\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- a\n\n  * * *\n\n    not sysl at all\n"), "")
+
+@test("a rule in the item leaves no paragraph for a shallow line to carry on")
+llb_a_rule_in_the_item_then_a_shallow_line()
+    assert_eq(llb_code("1. a\n   ***\n  prose\n\n    print(5)\n"), "print(5)")
+
+// CommonMark 300's `---` under item text is the item's own underline; a line of `=` short of the
+// text is a lazy line of the paragraph, since an underline cannot be lazy and `===` is no rule.
+@test("a line of = short of the item's text carries the paragraph on")
+llb_equals_short_of_the_text_is_lazy()
+    assert_eq(llb_code("1. a\n  ===\n\n    not sysl at all\n"), "")
+
+@test("a heading short of the item's text column ends the item, even straight under its text")
+llb_a_shallow_heading_ends_the_item()
+    assert_eq(llb_code("1. a\n  # Heading\n\n    print(6)\n"), "print(6)")
+    assert_eq(llb_code("- a\n ## Heading\n\n    print(6)\n"), "print(6)")
+    assert_eq(llb_code("10. a\n   ### Heading\n\n    print(6)\n"), "print(6)")
+    assert_eq(llb_code("1. a\n  #\n\n    print(6)\n"), "print(6)")
+
+// CommonMark 300: `- # Foo` and a heading at the item's text column are the item's headings.
+@test("a heading at the item's text column is the item's, and the list stays open")
+llb_a_heading_in_the_item()
+    assert_eq(llb_code("1. a\n   # Heading\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- # Heading\n\n      not sysl at all\n"), "")
+    assert_eq(llb_code("1. a\n    # Heading\n\n    not sysl at all\n"), "")
+
+@test("a heading in the item leaves no paragraph for a shallow line to carry on")
+llb_a_heading_in_the_item_then_a_shallow_line()
+    assert_eq(llb_code("1. a\n   # Heading\n  prose\n\n    print(7)\n"), "print(7)")
+    assert_eq(llb_code("- # Heading\n prose\n\n    print(7)\n"), "print(7)")
+
+@test("a hash with no blank after it is text, and carries the paragraph on")
+llb_a_hash_word_is_lazy()
+    assert_eq(llb_code("1. a\n  #hashtag\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("1. a\n  ####### seven\n\n    not sysl at all\n"), "")
+
+@test("a quote short of the item's text column ends the item")
+llb_a_shallow_quote_ends_the_item()
+    assert_eq(llb_code("1. a\n  > quoted\n\n    print(8)\n"), "print(8)")
+
+// CommonMark 263, 318, 321, 324: a fenced block is the item's where it is indented to the text.
+@test("a fence short of the item's text column ends the item, and its illustration is not compiled")
+llb_a_shallow_fence_ends_the_item()
+    assert_eq(llb_code("1. a\n  ```\n  x\n  ```\n\n    print(9)\n"), "print(9)")
+    assert_eq(llb_code("1. a\n  ~~~\n      not sysl\n  ~~~\n\n    print(9)\n"), "print(9)")
+
+@test("a fence in the item, closed, leaves no paragraph for a shallow line to carry on")
+llb_a_closed_fence_then_a_shallow_line()
+    assert_eq(llb_code("1. a\n\n   ```\n   x\n   ```\n  prose\n\n    print(10)\n"), "print(10)")
+    assert_eq(llb_code("- a\n  ~~~\n  x\n  ~~~\n prose\n\n    print(10)\n"), "print(10)")
+    assert_eq(llb_code("- a\n  ```\n  x\n  ```\n\n prose\n\n    print(10)\n"), "print(10)")
+
+@test("a fence in the item, closed, then a line at the item's text keeps the list open")
+llb_a_closed_fence_then_the_item()
+    assert_eq(llb_code("1. a\n\n   ```\n   x\n   ```\n   more\n\n    not sysl at all\n"), "")
+
+@test("a shallow line inside an item's fence ends the item and the fence")
+llb_a_shallow_line_ends_an_open_fence()
+    assert_eq(llb_code("1. a\n   ```\n   x\n  prose\n\n    print(11)\n"), "print(11)")
+    assert_eq(llb_code("- a\n  ```\nprose\n\n    print(11)\n"), "print(11)")
+
+@test("lines inside an item's fence are the illustration's, whatever they look like")
+llb_an_item_fence_holds_anything()
+    assert_eq(llb_code("- a\n  ```\n  - b\n\n  # not a heading\n      not sysl\n  ```\n\n  more\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- a\n  ````\n  ```\n  x\n  ````\n prose\n\n    print(12)\n"), "print(12)")
+
+// CommonMark 318: `- ```` opens the item's fence on the marker's own line.
+@test("a fence opened on the marker's line is the item's")
+llb_a_fence_on_the_marker_line()
+    assert_eq(llb_code("- ```\n  x\n  ```\n prose\n\n    print(18)\n"), "print(18)")
+    assert_eq(llb_code("- ```\n  # not a heading\n\n      not sysl\n  ```\n\n  more\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- a\n  - ~~~\n    x\nprose\n\n    print(18)\n"), "print(18)")
+
+@test("a fence four columns past the item's text is the item's code, not a fence")
+llb_an_indented_fence_is_item_code()
+    assert_eq(llb_code("- a\n\n      ```\n prose\n\n    print(13)\n"), "print(13)")
+
+@test("a heading between a nested item's text and the outer item's ends only the nested item")
+llb_nested_heading()
+    assert_eq(llb_code("- a\n  - b\n  # Heading\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- a\n  - b\n  # Heading\n prose\n\n    print(14)\n"), "print(14)")
+    assert_eq(llb_code("- a\n  - b\n # Heading\n\n    print(14)\n"), "print(14)")
+
+@test("a fence in a nested item, closed, then a shallow line")
+llb_nested_fence()
+    assert_eq(llb_code("- a\n  - b\n    ```\n    x\n    ```\n prose\n\n    print(15)\n"), "print(15)")
+    assert_eq(llb_code("- a\n  - b\n    ```\n    x\n    ```\n  more of a\n\n    not sysl at all\n"), "")
+
+@test("a line at the outer item's text ends a nested item's fence and opens a paragraph of the outer item")
+llb_nested_fence_ended_by_the_outer_item()
+    assert_eq(llb_code("- a\n  - b\n    ```\n  text\n more\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- a\n  - b\n    ```\n  text\n\n more\n\n    print(16)\n"), "print(16)")
+
+@test("a rule in a nested item, then lines of the outer item")
+llb_nested_rule()
+    assert_eq(llb_code("- a\n  - b\n    * * *\n  more of a\n\n    not sysl at all\n"), "")
+    assert_eq(llb_code("- a\n  - b\n    * * *\n prose\n\n    print(17)\n"), "print(17)")
+
+@test("every line of the document is still a line of the program")
+llb_lines_are_kept()
+    val program = from_utf8_unchecked(tangle(source_of("list.lsysl", "- a\n  ```\n  x\n  ```\n prose\n\n    print(1)\n")).unwrap().bytes)
+
+    assert(program.starts_with("\n\n\n\n\n\nprint(1)"))
