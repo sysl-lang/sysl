@@ -637,6 +637,41 @@ Forty-one words are reserved and may not be used as identifiers:
 | `true` | `type` | `val` | `var` | `weak` |
 | `while` | | | | |
 
+### A reserved word after a dot is a member's name
+
+**Straight after a `.`, a reserved word is read as a name** — a field, a method, a variant or a
+module path's part — because nothing the grammar spells with a reserved word can stand there. The
+member is still *declared* in backticks, since a declaration has no dot before its name; where it is
+used after a dot, the backticks may be left off, and `` o.`then`(p) `` and `o.then(p)` are one call:
+
+```sysl
+enum Kind
+    `type`
+    `match`
+
+struct Token
+    `type`: int
+    kind: Kind
+
+    `loop`(self) -> int = self.type * 2
+
+var t = Token(3, Kind.type)
+t.type += 1
+print(t.type, t.loop(), t.`loop`())
+print(t.kind match
+    Kind.type -> "type"
+    Kind.match -> "match")
+print(1.compare(2).then(Order.Greater))
+```
+```output
+4 8 8
+type
+Less
+```
+
+Everywhere else the word is still reserved: a bare `then`, a pattern's binding, a parameter, and
+every declared name keep their backticks.
+
 **`alloc`, `no` and `requires` are *not* among them**, though they read like keywords where they
 appear. A capability is written as an [attribute](/reference/attributes/) — `@no_alloc`,
 `@requires(os)` — and an attribute's words are matched as ordinary identifiers, so no word is

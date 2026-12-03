@@ -868,7 +868,7 @@ order, so the derived `Ord` has `Less < Equal < Greater`; `==` is a simple enum'
 | Member | Signature | Description |
 |---|---|---|
 | `reverse` | `reverse(self) -> Order` | The answer with its two ends exchanged: `a.compare(b).reverse()` is `b.compare(a)`. |
-| `then` | `then(self, next: Order) -> Order` | `self`, unless it is `Equal`, and then `next` -- the lexicographic chaining of two keys: ``a.x.compare(b.x).`then`(a.y.compare(b.y))``. |
+| `then` | `then(self, next: Order) -> Order` | `self`, unless it is `Equal`, and then `next` -- the lexicographic chaining of two keys: `a.x.compare(b.x).then(a.y.compare(b.y))`. |
 | `is_lt` | `is_lt(self) -> bool` | `Less`. |
 | `is_le` | `is_le(self) -> bool` | `Less` or `Equal`. |
 | `is_gt` | `is_gt(self) -> bool` | `Greater`. |

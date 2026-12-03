@@ -55,15 +55,14 @@ Less Greater
 
 Its members read the answer back: `reverse` exchanges the ends, `is_lt`, `is_le`, `is_gt`, `is_ge`,
 `is_eq` and `is_ne` ask it as the operators would against `Equal`, and `then` chains a second key
-behind a first — the first answer, unless it was `Equal`. `then` is a reserved word, so today the
-member is written and called in backticks:
+behind a first — the first answer, unless it was `Equal`:
 
 ```sysl
 struct Name
     last: string
     first: string
 
-by_name(a: Name, b: Name) -> Order = a.last.compare(b.last).`then`(a.first.compare(b.first))
+by_name(a: Name, b: Name) -> Order = a.last.compare(b.last).then(a.first.compare(b.first))
 
 print(by_name(Name("Ng", "Al"), Name("Ng", "Bo")), by_name(Name("Ab", "Zed"), Name("Ng", "Al")))
 print(Order.Less.reverse(), Order.Equal.is_le(), Order.Greater.is_lt())

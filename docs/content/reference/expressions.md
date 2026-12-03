@@ -3823,7 +3823,7 @@ struct Version
 impl Ord for Version
     lt(self, rhs: Self) -> bool = self.compare(rhs) == Order.Less
 
-    override compare(self, rhs: Self) -> Order = self.major.compare(rhs.major).`then`(self.minor.compare(rhs.minor))
+    override compare(self, rhs: Self) -> Order = self.major.compare(rhs.major).then(self.minor.compare(rhs.minor))
 
 print(Version(1, 2) < Version(1, 3), Version(2, 0).compare(Version(1, 9)), 4.compare(4), "a".compare("b"))
 ```

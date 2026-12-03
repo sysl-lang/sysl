@@ -1193,10 +1193,26 @@ private scan_word(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize) -> Result[unit
         if text == "f".bytes then return scan_interpolated(s, out, m, true)
 
     val name = from_utf8_unchecked(text)
+    val keyword = is_reserved(name) && !after_a_dot(out)
 
-    out.push(Spanned(if is_reserved(name) then Keyword(name) else Ident(name), s.span_from(m)))
+    out.push(Spanned(if keyword then Keyword(name) else Ident(name), s.span_from(m)))
     Ok(())
 end scan_word
+
+// Whether the token just written is a `.`, after which **a reserved word is a member's name**:
+// `o.then(p)`, `x.match`, `Kind.type`, `a.loop.b`. A `.` is only ever followed by a name or a tuple
+// index -- `..`, `..<`, `...` and `.*` are tokens of their own, and a number's point is inside the
+// number -- so nothing the grammar spells with a reserved word can stand there.
+//
+// **The word is an ordinary name rather than a quoted one**, so it reads exactly as `x.field` does
+// wherever the two differ: in a pattern `` Kind.`type` `` is a pinned value and `Kind.type` a variant.
+// Every layout question asked of the token sees a name too, so a line ending in `x.match` or `x.do`
+// can end an expression and opens no block. Only the use is widened: a declaration names its
+// member with no `.` before it, so `` `then`(self) `` still needs its backticks.
+private after_a_dot(out: *Buf[Spanned[Tok]]) -> bool =
+    last_token(out) match
+        Some(Keyword(w)) -> w == "."
+        _ -> false
 
 // `` `a name` `` -- everything up to the closing backtick, taken literally.
 //
