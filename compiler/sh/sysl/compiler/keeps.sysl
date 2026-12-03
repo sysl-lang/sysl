@@ -171,6 +171,11 @@ struct KeepsCx
     // what a call through a closure or a trait object may land in (`borrow_summary.sysl`'s `table_ans`).
     tables: TraitTables
 
+    // How many times the open answers' components were drawn (`settle_components`), and whether the
+    // rounds over everything settled them in the end (`settle_by_rounds`).
+    drawn: int
+    by_rounds: bool
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> None
@@ -209,7 +214,7 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsC
                                map(), map(), map(), map(), map(), map(), vtables,
                                map(), buf(), map(), map(), map(), map(), buf(), false, map(), false, map(),
                                0, false, buf(), map(), map(), map(), map(), map(),
-                               if a.closed then tables_by_trait(vtables) else map())
+                               if a.closed then tables_by_trait(vtables) else map(), 0, false)
 
     // Every method an `impl` of a trait brought, by the function it was lowered to, and every slot of
     // every table -- an instance of a generic one among them.
@@ -244,14 +249,18 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsC
 
     // The first round asks every question, and settles every answer that leaned on no assumption.
     // The ones it left open are settled a component at a time, callees first; a walk that strays
-    // outside its component -- it read an open answer the first round never saw it lean on -- sends
-    // the whole program back to rounds over everything.
+    // outside its component -- it read an open answer the first round never saw it lean on -- has the
+    // components drawn again (`settle_components`), and only a program that keeps straying goes back
+    // to rounds over everything.
     warm_callees_first(cx)
 
     if !round_settled(cx)
         settle_components(cx)
 
-        if cx.strayed then settle_by_rounds(cx)
+        if cx.strayed
+            cx.by_rounds = true
+            settle_by_rounds(cx)
+        end if
     end if
 
     cx
@@ -424,20 +433,42 @@ end next_round
 // Rounds over everything (`settle_by_rounds`) do the same work once per round for every answer that
 // leaned on any recursion anywhere below it -- most of a program, through its callers -- however far
 // away the recursion is.
+//
+// **A walk that strays -- it read an open answer outside its component, which the first round never saw
+// it lean on -- has found an edge the components were drawn without.** The walk filed that read among
+// its answer's `deps` as it ended, so the components are drawn again over the answers still open, and
+// settling goes on from there: every component settled before the stray leaned on nothing still open
+// and stays settled. Drawing again cannot go on for ever, but a program whose walks keep finding new
+// edges is handed to the rounds after `MaxRedraws` drawings.
 private settle_components(cx: &KeepsCx)
-    val comps = open_components(cx)
-
     cx.resolving = true
 
-    for comp in comps
-        settle_component(cx, comp)
+    loop
+        cx.strayed = false
+        cx.drawn += 1
 
-        if cx.strayed then break
+        for comp in open_components(cx)
+            settle_component(cx, comp)
+
+            if cx.strayed then break
+
+        if !cx.strayed || !redrawing || cx.drawn >= MaxRedraws then break
+    end loop
 
     cx.resolving = false
     cx.members = map()
     forget_leaning(cx)
 end settle_components
+
+// How many times the open answers' components may be drawn before the rounds take over.
+private val MaxRedraws = 64
+
+// Whether a stray draws the components again; off only for a test holding the answers to those of
+// the rounds (`keeps_redraw`).
+private var redrawing: bool = true
+
+keeps_redraw(on: bool)
+    redrawing = on
 
 // A component's answers, worked out again -- each one asked while it was still being worked out
 // answered with the last pass's -- until a pass changes none of them. A clear assumed of a recursive
