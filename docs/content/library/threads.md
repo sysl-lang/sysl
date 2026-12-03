@@ -885,8 +885,30 @@ print(halves(xs[..]))
 ([attributes § `@scoped(f)`](/reference/attributes/#scoped-f-a-member-that-finishes-what-it-starts-before-its-scope-closes)):
 scalars, arrays, `&sync T`, raw pointers, the scope itself, views, and strings — a string is not lent
 but [shared](/reference/memory/#a-string-crosses-into-a-shared-object), copied once into bytes with
-an atomic count. A `&T` or a `Buf` is refused by name, and so is a closure made earlier and handed in — only one written at the call
-borrows. Storing a borrowed view where it outlives the scope is refused the way module storage reached
+an atomic count. A `&T`, a `Buf`, a `Map`, a view of references, and a struct of them are
+[lent](/reference/memory/#a-scoped-thread-may-be-lent-a-reference): every count on what they reach
+changes atomically until the scope has joined the thread, and what a thread reads it may keep. What
+they reach is read-only until the scope returns — in every thread and in the scope's body — and a
+write to it is refused where it is written:
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.threads.scope
+
+val names: Buf[string] = buf()
+names.push("a")
+
+val n: int = scope((s) ->
+    val a = s.spawn(() -> int(names.len()))
+    names.push("b")
+    a.join())
+```
+
+```error
+this 'push' writes through 'names', which this scope lends to the thread spawned at 8:21
+```
+
+A closure made earlier and handed in is refused — only one written at the call borrows or is lent. Storing a borrowed view where it outlives the scope is refused the way module storage reached
 from another domain always is:
 
 ```sysl

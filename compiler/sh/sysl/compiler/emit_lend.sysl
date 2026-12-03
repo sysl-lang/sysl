@@ -1,0 +1,461 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+import sysl.math.bigint.{from_int, to_string}
+
+// **A scoped child's lend, lowered** (`docs/design/scoped-lend.md`).
+//
+// A closure written at a `@scoped` parameter may capture a `&T`, a `Buf`, a `Map`, a view of
+// references, or a struct of them (`closure.sysl`'s `lent_closure_base`). The child takes a share of
+// each, as any closure does, and the threads of the scope then change the counts of what those reach
+// from more than one thread at once. Every such change is made atomic for the length of the lend by a
+// **mark on the object itself**, the count's top two bits (`arc_runtime.sysl`'s `lend_mark`):
+//
+// - **where the box is made**, before anyone else can reach it, the captures are walked through their
+//   types and every counted object they reach that is live and unmarked is marked and recorded
+//   (`lend_box_payload`); the record is kept in the closure's last field;
+// - **while it is marked**, every count change on a type the lend may reach goes through
+//   `arc.retain_maybe` / `arc.release_maybe` (`emit_arc.sysl`'s `arc_value`), whose atomic path the
+//   mark selects -- the set of such types is the program's **lent closure** (`note_lends`), and a
+//   program that lends nothing has none, so its text is what it was before lending existed;
+// - **when the closure's box is let go of**, which is after the scope has joined every thread that
+//   ran it, the record's marks come off (`close_lend_record`).
+//
+// An object an outer lend marked, or one `share.copy` marked for ever, is not recorded, so a lend
+// unmarks only what it marked itself: a nested or reentrant lend leaves its outer lend's marks alone.
+//
+// **A trait object is walked through the table it carries**: the table's first word is the identity of
+// the type it was made from (`emit_vtable.sysl`), and `arc.lend.erased` picks that type's walk. The
+// box's header is unchanged -- a hook beside the drop hook would have changed every program's boxes,
+// and the precompiled code that makes them -- and a table this program did not lay out cannot be met,
+// because a program that lends links no precompiled half (`search_paths.sysl`'s
+// `set_lend_from_source`). Should one be met all the same, the walk stops the program rather than
+// guess at the object's layout.
+
+// Whether a count change on a box of `t` goes through the pair that asks about a lend's mark.
+lent_payload(e: *Emit, t: Type) -> bool = !e.lent.is_empty() && e.lent.has(mangle(t))
+
+// -- the lent closure -------------------------------------------------------------------------------
+
+// The types every lent closure's captures may reach, by the payload a count is taken on, and the
+// tables a trait object among them may carry.
+note_lends(e: *Emit, p: TProgram)
+    var roots: Buf[Type] = buf()
+
+    for t in p.structs
+        t match
+            Struct(d) ->
+                if is_lent_closure(d)
+                    for item in d.fields
+                        if item.0 != lend_record_field() then roots.push(item.1)
+            _ -> ()
+
+    if roots.is_empty() then return
+
+    var out: Set[string] = set()
+    var seen: Set[string] = set()
+    var erased: Buf[Type] = buf()
+
+    for vt in p.vtables
+        if vt.boxed
+            val payload = table_payload(vt.for_type)
+
+            e.lend_tables.push((vt.type_id, payload))
+            erased.push(payload)
+
+    for t in roots
+        lend_reach(t, &out, &seen, erased)
+
+    e.lent = out
+end note_lends
+
+// The payload of the box a counted table's object is.
+private table_payload(t: Type) -> Type = underlying(t) match
+    Ref(inner, _) -> *inner
+    _ -> t
+
+// Adds what `t` reaches to `out`: each box's payload, and -- where a trait object is reached -- every
+// type a counted table was made for, since the walk cannot tell which it will meet.
+private lend_reach(t: Type, out: *Set[string], seen: *Set[string], erased: Buf[Type])
+    if !seen.add(mangle(t)) then return
+
+    t match
+        Constrained(d) -> lend_reach(d.base, out, seen, erased)
+        Ref(inner, sync) -> if !sync then reach_box(*inner, out, seen, erased)
+        Weak(inner) -> reach_box(*inner, out, seen, erased)
+        Slice(elem, _) -> lend_reach(*elem, out, seen, erased)
+        Array(_, elem, _) -> lend_reach(*elem, out, seen, erased)
+        Struct(d) ->
+            if d.base == TaskBase then return
+
+            for item in d.fields
+                if !holds_string(d.guarded, item.0) then lend_reach(item.1, out, seen, erased)
+        Enum(d) ->
+            for variant in d.variants
+                for item in variant.fields
+                    lend_reach(item.1, out, seen, erased)
+        _ -> ()
+end lend_reach
+
+private reach_box(payload: Type, out: *Set[string], seen: *Set[string], erased: Buf[Type])
+    out.add(mangle(payload))
+
+    if is_trait(payload)
+        for item in erased
+            out.add(mangle(item))
+            lend_reach(item, out, seen, erased)
+    else lend_reach(payload, out, seen, erased)
+end reach_box
+
+// -- where a lend begins and ends ---------------------------------------------------------------------
+
+// **The lend of a closure made in a box at `slot`**: its captures walked and marked into a fresh record,
+// the record drained, and its address left in the closure's last field. Nothing for any other payload.
+lend_box_payload(e: *Emit, payload: Type, slot: Val)
+    val d = lent_closure_of(payload)
+
+    if d.is_none() then return
+
+    val st = d.unwrap()
+
+    e.lend_heap = true
+    e.traps = true
+
+    val record = fresh_reg(e)
+
+    emit(e, ir_call(Some(record), LPtr, VGlobal("arc.lend.open"), no_ir_args()))
+
+    for i in 0..<st.fields.len()
+        val fty = st.fields[i].1
+
+        if st.fields[i].0 == lend_record_field() || !contains_counted(fty) then continue
+
+        lend_walk_at(e, fty, field_at(e, st, slot, i), record)
+
+    var args: Buf[IrArg] = buf()
+
+    args.push(ir_arg(LPtr, record))
+    emit(e, ir_call(None, LVoid, VGlobal("arc.lend.drain"), args))
+    emit(e, InStore(LPtr, record, field_at(e, st, slot, st.fields.len() - 1), AccPlain, None))
+end lend_box_payload
+
+// **The end of a lend**: the record in the last field of the lent closure in the box at `p` closed,
+// which unmarks what it marked. Nothing for any other payload.
+close_lend_record(e: *Emit, payload: Type, p: Val)
+    val d = lent_closure_of(payload)
+
+    if d.is_none() then return
+
+    val st = d.unwrap()
+    val record = fresh_reg(e)
+
+    emit(e, InLoad(record, LPtr, field_at(e, st, box_payload_at(e, payload, p), st.fields.len() - 1),
+                   AccPlain, None))
+
+    var args: Buf[IrArg] = buf()
+
+    args.push(ir_arg(LPtr, record))
+    emit(e, ir_call(None, LVoid, VGlobal("arc.lend.close"), args))
+end close_lend_record
+
+private lent_closure_of(t: Type) -> Option[&StructType] = t match
+    Struct(d) -> if is_lent_closure(d) then Some(d) else None
+    _ -> None
+
+// The address of field `i` of the struct at `base`.
+private field_at(e: *Emit, d: &StructType, base: Val, i: usize) -> Val
+    val f = fresh_reg(e)
+
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(l_i32(), VInt(from_int(0))))
+    idx.push(ir_arg(l_i32(), VInt(from_int(long(llvm_index(struct_gaps(e.layout, d), field_slot(d.fields, i)))))))
+    emit(e, InGep(f, struct_lty(d), base, idx))
+    f
+end field_at
+
+// The address of the payload of the box of `payload` at `p`.
+private box_payload_at(e: *Emit, payload: Type, p: Val) -> Val
+    val pa = fresh_reg(e)
+
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(l_i32(), VInt(from_int(0))))
+    idx.push(ir_arg(l_i32(), VInt(from_int(long(box_payload_field(e, payload))))))
+    emit(e, InGep(pa, box_lty(e, payload), p, idx))
+    pa
+end box_payload_at
+
+// -- the walk ---------------------------------------------------------------------------------------
+
+// Every counted object the `ty` at `p` holds, handed to `arc.lend.visit` on the record `l` with the walk
+// of what it holds in turn. A box is visited and not walked here: its own walk runs when the record is
+// drained, so the depth of a structure costs a longer record and never a deeper stack.
+//
+// **A `&sync` is not visited**: its count is atomic already, and another domain may be changing it. Nor
+// is a task, whose count is always atomic, nor what a guarded field holds, which is reached only
+// through its lock (`reference/memory.md § A guarded value crosses with its lock`).
+private lend_walk_at(e: *Emit, ty: Type, p: Val, l: Val) -> unit = ty match
+    Constrained(d) -> lend_walk_at(e, d.base, p, l)
+    Ref(inner, sync) -> if !sync then lend_ref_at(e, *inner, p, l)
+    Weak(inner) -> lend_ref_at(e, *inner, p, l)
+    Str -> lend_owner_at(e, ty, p, l)
+    Slice(elem, _) ->
+        val v = lend_owner_at(e, ty, p, l)
+
+        if contains_counted(*elem)
+            val (data, n) = view_data(e, v, ty)
+
+            lend_each(e, *elem, data, n, l)
+    Array(n, elem, _) -> if contains_counted(*elem) then lend_each(e, *elem, p, VInt(from_int(long(n))), l)
+    Struct(d) ->
+        if d.base == TaskBase then return
+
+        if d.base == buf_core_base() && d.fields.len() == 2
+            lend_buf_core_at(e, d, p, l)
+            return
+        end if
+
+        for i in 0..<d.fields.len()
+            val fty = d.fields[i].1
+
+            if holds_string(d.guarded, d.fields[i].0) || !contains_counted(fty) then continue
+
+            lend_walk_at(e, fty, field_at(e, d, p, i), l)
+    Enum(d) -> if !d.simple then lend_enum_at(e, d, p, l)
+    _ -> ()
+
+// The library's buffer core (`library/sysl/buf/buf.sysl`): its storage and the count of it in use.
+private buf_core_base() -> string = module_qualify("sysl.buf", "BufCore")
+
+// **A buffer's core is walked over its live prefix only**: the room past `count` was taken from
+// `slot_storage` and holds nothing yet, so reading an element there would read whatever the allocator
+// left. The storage's owner is visited as any view's is.
+private lend_buf_core_at(e: *Emit, d: &StructType, p: Val, l: Val)
+    val sty = d.fields[0].1
+    val v = lend_owner_at(e, sty, field_at(e, d, p, 0), l)
+    val elem = underlying(sty) match
+        Slice(t, _) -> Some(*t)
+        _ -> None
+
+    if elem.is_none() || !contains_counted(elem.unwrap()) then return
+
+    val data = view_ptr(e, v, sty)
+    val n = fresh_reg(e)
+
+    emit(e, InLoad(n, word_lty(e), field_at(e, d, p, 1), AccPlain, None))
+    lend_each(e, elem.unwrap(), data, n, l)
+end lend_buf_core_at
+
+// A reference at `p` -- a trait object's table and box, or a box -- visited.
+private lend_ref_at(e: *Emit, inner: Type, p: Val, l: Val)
+    var args: Buf[IrArg] = buf()
+
+    if is_trait(inner)
+        val fat = fresh_reg(e)
+        val table = fresh_reg(e)
+        val box = fresh_reg(e)
+
+        emit(e, InLoad(fat, l_fat(), p, AccPlain, None))
+        emit(e, InExtract(table, l_fat(), fat, index_list(0)))
+        emit(e, InExtract(box, l_fat(), fat, index_list(1)))
+        args.push(ir_arg(LPtr, table))
+        args.push(ir_arg(LPtr, box))
+        args.push(ir_arg(LPtr, l))
+        emit(e, ir_call(None, LVoid, VGlobal(request_helper(e, "arc.lend.erased", HrLendErased)), args))
+        return
+    end if
+
+    val box = fresh_reg(e)
+
+    emit(e, InLoad(box, LPtr, p, AccPlain, None))
+    args.push(ir_arg(LPtr, box))
+    args.push(ir_arg(LPtr, box_walk(e, inner)))
+    args.push(ir_arg(LPtr, l))
+    emit(e, ir_call(None, LVoid, VGlobal("arc.lend.visit"), args))
+end lend_ref_at
+
+// The walk a box of `payload` is recorded with: none where the payload holds nothing counted.
+private box_walk(e: *Emit, payload: Type) -> Val =
+    if !contains_counted(payload) then VNull
+    else VGlobal(request_helper(e, s"arc.lbox.${mangle(payload)}", HrLendBox(payload)))
+
+// The owner of the view or string at `p` visited, with nothing to walk: a view's elements are walked
+// where the view is, and a string's bytes hold nothing. Answers the view's value.
+private lend_owner_at(e: *Emit, ty: Type, p: Val, l: Val) -> Val
+    val v = fresh_reg(e)
+    val owner = fresh_reg(e)
+
+    emit(e, InLoad(v, lty(e, ty), p, AccPlain, None))
+    emit(e, InExtract(owner, lty(e, ty), v, index_list(0)))
+
+    var args: Buf[IrArg] = buf()
+
+    args.push(ir_arg(LPtr, owner))
+    args.push(ir_arg(LPtr, VNull))
+    args.push(ir_arg(LPtr, l))
+    emit(e, ir_call(None, LVoid, VGlobal("arc.lend.visit"), args))
+    v
+end lend_owner_at
+
+// The `n` elements of `elem` at `data` walked, in a loop.
+private lend_each(e: *Emit, elem: Type, data: Val, n: Val, l: Val)
+    val i = alloca(e, fresh_reg(e), word_lty(e))
+
+    emit(e, InStore(word_lty(e), VInt(from_int(0)), i, AccPlain, None))
+
+    val cond_l = fresh_label(e, "lend.each")
+    val body_l = fresh_label(e, "lend.elem")
+    val end_l = fresh_label(e, "lend.done")
+
+    emit_term(e, InBr(cond_l))
+    emit_label(e, cond_l)
+
+    val iv = fresh_reg(e)
+    val more = fresh_reg(e)
+
+    emit(e, InLoad(iv, word_lty(e), i, AccPlain, None))
+    emit(e, InIntCmp(more, IUlt, word_lty(e), iv, n))
+    emit_term(e, InCondBr(more, body_l, end_l))
+    emit_label(e, body_l)
+
+    val ep = fresh_reg(e)
+
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(word_lty(e), iv))
+    emit(e, InGep(ep, lty(e, elem), data, idx))
+    lend_walk_at(e, elem, ep, l)
+
+    val nxt = fresh_reg(e)
+
+    emit(e, InBin(nxt, OpAdd, word_lty(e), iv, VInt(from_int(1))))
+    emit(e, InStore(word_lty(e), nxt, i, AccPlain, None))
+    emit_term(e, InBr(cond_l))
+    emit_label(e, end_l)
+end lend_each
+
+// A data enum at `p`: the variant its tag names walked, where that variant holds a count.
+private lend_enum_at(e: *Emit, d: &EnumType, p: Val, l: Val)
+    val tag = fresh_reg(e)
+    val end_l = fresh_label(e, "lend.done")
+
+    enum_tag_load(e, d, tag, p)
+
+    for variant in d.variants
+        if !fields_counted_somewhere(variant.fields) then continue
+
+        val hit_l = fresh_label(e, "lend.variant")
+        val next_l = fresh_label(e, "lend.next")
+        val is = fresh_reg(e)
+
+        emit(e, InIntCmp(is, IEq, l_i32(), tag, VInt(variant.tag)))
+        emit_term(e, InCondBr(is, hit_l, next_l))
+        emit_label(e, hit_l)
+
+        val base = payload_ptr(e, d, p)
+        val gaps = variant_gaps(e.layout, variant)
+
+        for i in 0..<variant.fields.len()
+            val fty = variant.fields[i].1
+
+            if !contains_counted(fty) then continue
+
+            val f = fresh_reg(e)
+
+            var idx: Buf[IrArg] = buf()
+
+            idx.push(ir_arg(l_i32(), VInt(from_int(0))))
+            idx.push(ir_arg(l_i32(), VInt(from_int(long(llvm_index(gaps, field_slot(variant.fields, i)))))))
+            emit(e, InGep(f, variant_lty(d, variant), base, idx))
+            lend_walk_at(e, fty, f, l)
+
+        emit_term(e, InBr(end_l))
+        emit_label(e, next_l)
+
+    emit_term(e, InBr(end_l))
+    emit_label(e, end_l)
+end lend_enum_at
+
+private fields_counted_somewhere(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if contains_counted(item.1) then return true
+
+    false
+end fields_counted_somewhere
+
+// -- the helpers ------------------------------------------------------------------------------------
+
+// What `arc.lbox.<T>` takes: the box, and the record.
+lend_box_params() -> Buf[(string, LType)]
+    var out: Buf[(string, LType)] = buf()
+
+    out.push(("p", LPtr))
+    out.push(("lend", LPtr))
+    out
+end lend_box_params
+
+// What `arc.lend.erased` takes: the table, the box, and the record.
+lend_erased_params() -> Buf[(string, LType)]
+    var out: Buf[(string, LType)] = buf()
+
+    out.push(("table", LPtr))
+    out.push(("box", LPtr))
+    out.push(("lend", LPtr))
+    out
+end lend_erased_params
+
+// `arc.lbox.<T>`: the payload of a box of `T` walked.
+gen_lend_box(e: *Emit, payload: Type)
+    lend_walk_at(e, payload, box_payload_at(e, payload, VReg("p")), VReg("lend"))
+    emit_term(e, InRet(None, None))
+end gen_lend_box
+
+// `arc.lend.erased`: the box visited with the walk of the type its table's identity names, one test per
+// counted table. **An identity this program laid out no table for stops the program**: its object's
+// layout is not one this walk knows, and marking it blind could corrupt what it holds.
+gen_lend_erased(e: *Emit)
+    val id = fresh_reg(e)
+    var done: Buf[string] = buf()
+
+    // A buffer's room past its count holds zeros, which is a trait object with no table.
+    val empty = fresh_reg(e)
+    val none_l = fresh_label(e, "lend.none")
+    val some_l = fresh_label(e, "lend.some")
+
+    emit(e, InIntCmp(empty, IEq, LPtr, VReg("box"), VNull))
+    emit_term(e, InCondBr(empty, none_l, some_l))
+    emit_label(e, none_l)
+    emit_term(e, InRet(None, None))
+    emit_label(e, some_l)
+    emit(e, InLoad(id, word_lty(e), VReg("table"), AccPlain, None))
+
+    for item in e.lend_tables
+        val key = to_string(item.0)
+
+        if holds_string(done, key) then continue
+
+        done.push(key)
+
+        val hit_l = fresh_label(e, "lend.table")
+        val next_l = fresh_label(e, "lend.other")
+        val is = fresh_reg(e)
+
+        emit(e, InIntCmp(is, IEq, word_lty(e), id, VInt(item.0)))
+        emit_term(e, InCondBr(is, hit_l, next_l))
+        emit_label(e, hit_l)
+
+        var args: Buf[IrArg] = buf()
+
+        args.push(ir_arg(LPtr, VReg("box")))
+        args.push(ir_arg(LPtr, box_walk(e, item.1)))
+        args.push(ir_arg(LPtr, VReg("lend")))
+        emit(e, ir_call(None, LVoid, VGlobal("arc.lend.visit"), args))
+        emit_term(e, InRet(None, None))
+        emit_label(e, next_l)
+
+    e.traps = true
+    emit(e, ir_call(None, LVoid, VGlobal(trap_symbol(e)), no_ir_args()))
+    emit_term(e, InUnreachable)
+end gen_lend_erased

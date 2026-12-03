@@ -372,7 +372,11 @@ end arc_atomic
 //
 // **Where the processor cannot change a word indivisibly (Armv6-M) nothing is ever marked**, so the
 // pair is the plain one and makes no call no board's runtime defines; `share.copy` still copies there.
-arc_maybe(t: Target, tsan: bool = thread_sanitized(extra_cflags())) -> string
+//
+// **In a program that lends (`emit_lend.sysl`) a count may also carry a lend's mark**, the top two bits
+// together, which a lend sets for its length and takes off again. Such an owner is not shared for
+// ever, so `share.copy` still copies it: a `&sync` object built inside the scope may outlive the lend.
+arc_maybe(t: Target, tsan: bool = thread_sanitized(extra_cflags()), lending: bool = false) -> string
     val word = word_llvm(t)
 
     if !marks_shared(t) then return arc_maybe_plain(word)
@@ -383,6 +387,18 @@ arc_maybe(t: Target, tsan: bool = thread_sanitized(extra_cflags())) -> string
     var acquire = "  fence acquire\n"
 
     if tsan then acquire = s"  %a = load atomic $word, ptr %p acquire, align $align\n"
+
+    // Wanted where the count is plain, or carries a lend's mark rather than the permanent one.
+    var wanted = s"  %plain = icmp sge $word %c, 0\n"
+
+    if lending
+        val lend = lend_mark(t.pointer_bits())
+
+        wanted = s"  %unmarked = icmp sge $word %c, 0\n" +
+                 s"  %lentbits = and $word %c, $lend\n" +
+                 s"  %lent = icmp eq $word %lentbits, $lend\n" +
+                 "  %plain = or i1 %unmarked, %lent\n"
+    end if
 
     "define private void @arc.retain_maybe(ptr %p) {\n" +
     "entry:\n" +
@@ -440,7 +456,7 @@ arc_maybe(t: Target, tsan: bool = thread_sanitized(extra_cflags())) -> string
     "  br i1 %null, label %no, label %live\n" +
     "live:\n" +
     s"  %c = load atomic $word, ptr %p unordered, align $align\n" +
-    s"  %plain = icmp sge $word %c, 0\n" +
+    wanted +
     "  ret i1 %plain\n" +
     "no:\n" +
     "  ret i1 false\n" +
@@ -517,3 +533,283 @@ private arc_maybe_plain(word: string) -> string =
 
 // The machine's word, as LLVM spells it.
 private word_llvm(t: Target) -> string = s"i${t.pointer_bits()}"
+
+// -- a scoped child's lend ---------------------------------------------------------------------------
+
+// **A lend's mark is the count's top two bits**: the top one is the bit every `_maybe` change already
+// tests, so a marked box's count changes atomically; the one below it says the mark is a lend's, set
+// for the length of one scope and taken off again, and not `share.copy`'s, which stays for the owner's
+// life. No count reaches the second bit, and a box marked this way never matches the last share's
+// count `release_maybe` compares against, so nothing a lend reaches is torn down while it is marked.
+lend_mark(bits: usize) -> string = bits match
+    16 -> "-16384"
+    32 -> "-1073741824"
+    _ -> "-4611686018427387904"
+
+// Every bit of a count but a lend's mark.
+private lend_keep(bits: usize) -> string = bits match
+    16 -> "16383"
+    32 -> "1073741823"
+    _ -> "4611686018427387903"
+
+// How many objects one block of a lend's record holds.
+private lend_chunk_slots() -> int = 63
+
+// **The runtime of a scoped child's lend** (`emit_lend.sysl`), emitted only into a module that lends:
+//
+// - `arc.lend.open` makes a record: a list of blocks, each a link and room for `lend_chunk_slots`
+//   objects with the walk of each;
+// - `arc.lend.visit` marks one object whose count is live and unmarked, and puts it on the record with
+//   its walk -- an object already marked (by an outer lend, by this one, or by `share.copy` for ever)
+//   is left as it is and not recorded, so this lend will not unmark it;
+// - `arc.lend.drain` runs each recorded object's walk in the order they were marked, which visits what
+//   that object holds -- the record is the worklist, so a long chain is walked in a loop and never by
+//   recursion, and a cycle stops at the first object met twice;
+// - `arc.lend.close` takes the mark off every recorded object and gives the record back;
+// - the weak pair and `upgrade` ask the mark as the strong pair's `_maybe` forms do, and upgrade a
+//   marked object with a compare-and-swap: two threads of the scope may race to take a share of it.
+//
+// The mark is set before the child that reads it is started and taken off after it has been joined,
+// so none of the four needs an ordering of its own; the start and the join are the edges.
+arc_lend(e: *Emit, t: Target) -> string
+    val word = word_llvm(t)
+    val align = t.pointer_bits() / 8
+    val p = int(align)
+    val mark = lend_mark(t.pointer_bits())
+    val keep = lend_keep(t.pointer_bits())
+    val k = lend_chunk_slots()
+    val chunk = s"{ ptr, [$k x { ptr, ptr }] }"
+    val chunk_size = s"${p + k * 2 * p}"
+    val record_size = s"${3 * p}"
+    val stop = s"  call void @${trap_symbol(e)}()\n  unreachable\n"
+
+    "%arc.lend = type { ptr, ptr, " + word + " }\n" +
+    s"%arc.lend.chunk = type $chunk\n" +
+    "\n" +
+    "define private ptr @arc.lend.open() {\n" +
+    "entry:\n" +
+    heap_take_text(e, "%r", record_size, align) +
+    "  %rnull = icmp eq ptr %r, null\n" +
+    "  br i1 %rnull, label %out, label %first\n" +
+    "first:\n" +
+    heap_take_text(e, "%c", chunk_size, align) +
+    "  %cnull = icmp eq ptr %c, null\n" +
+    "  br i1 %cnull, label %out, label %ready\n" +
+    "ready:\n" +
+    "  store ptr null, ptr %c\n" +
+    "  %head = getelementptr %arc.lend, ptr %r, i32 0, i32 0\n" +
+    "  store ptr %c, ptr %head\n" +
+    "  %tail = getelementptr %arc.lend, ptr %r, i32 0, i32 1\n" +
+    "  store ptr %c, ptr %tail\n" +
+    "  %used = getelementptr %arc.lend, ptr %r, i32 0, i32 2\n" +
+    s"  store $word 0, ptr %used\n" +
+    "  ret ptr %r\n" +
+    "out:\n" +
+    stop +
+    "}\n" +
+    "\n" +
+    "define private void @arc.lend.visit(ptr %o, ptr %w, ptr %l) {\n" +
+    "entry:\n" +
+    "  %null = icmp eq ptr %o, null\n" +
+    "  br i1 %null, label %done, label %live\n" +
+    "live:\n" +
+    s"  %c = load atomic $word, ptr %o monotonic, align $align\n" +
+    s"  %plain = icmp sgt $word %c, 0\n" +
+    "  br i1 %plain, label %mark, label %done\n" +
+    "mark:\n" +
+    s"  %m = or $word %c, $mark\n" +
+    s"  store atomic $word %m, ptr %o monotonic, align $align\n" +
+    "  %tailp = getelementptr %arc.lend, ptr %l, i32 0, i32 1\n" +
+    "  %tail = load ptr, ptr %tailp\n" +
+    "  %usedp = getelementptr %arc.lend, ptr %l, i32 0, i32 2\n" +
+    s"  %used = load $word, ptr %usedp\n" +
+    s"  %full = icmp eq $word %used, $k\n" +
+    "  br i1 %full, label %grow, label %put\n" +
+    "grow:\n" +
+    heap_take_text(e, "%n", chunk_size, align) +
+    "  %nnull = icmp eq ptr %n, null\n" +
+    "  br i1 %nnull, label %out, label %link\n" +
+    "link:\n" +
+    "  store ptr null, ptr %n\n" +
+    "  store ptr %n, ptr %tail\n" +
+    "  store ptr %n, ptr %tailp\n" +
+    "  br label %put\n" +
+    "put:\n" +
+    "  %at = phi ptr [ %tail, %mark ], [ %n, %link ]\n" +
+    s"  %u = phi $word [ %used, %mark ], [ 0, %link ]\n" +
+    s"  %so = getelementptr %arc.lend.chunk, ptr %at, i32 0, i32 1, $word %u, i32 0\n" +
+    "  store ptr %o, ptr %so\n" +
+    s"  %sw = getelementptr %arc.lend.chunk, ptr %at, i32 0, i32 1, $word %u, i32 1\n" +
+    "  store ptr %w, ptr %sw\n" +
+    s"  %u1 = add $word %u, 1\n" +
+    s"  store $word %u1, ptr %usedp\n" +
+    "  ret void\n" +
+    "done:\n" +
+    "  ret void\n" +
+    "out:\n" +
+    stop +
+    "}\n" +
+    "\n" +
+    "define private void @arc.lend.drain(ptr %l) {\n" +
+    "entry:\n" +
+    "  %headp = getelementptr %arc.lend, ptr %l, i32 0, i32 0\n" +
+    "  %head = load ptr, ptr %headp\n" +
+    "  %tailp = getelementptr %arc.lend, ptr %l, i32 0, i32 1\n" +
+    "  %usedp = getelementptr %arc.lend, ptr %l, i32 0, i32 2\n" +
+    "  br label %loop\n" +
+    "loop:\n" +
+    "  %c = phi ptr [ %head, %entry ], [ %c, %step ], [ %c, %walk ], [ %nx, %next ]\n" +
+    s"  %i = phi $word [ 0, %entry ], [ %i1, %step ], [ %i1, %walk ], [ 0, %next ]\n" +
+    "  %tail = load ptr, ptr %tailp\n" +
+    s"  %used = load $word, ptr %usedp\n" +
+    "  %attail = icmp eq ptr %c, %tail\n" +
+    s"  %atend = icmp eq $word %i, %used\n" +
+    "  %fin = and i1 %attail, %atend\n" +
+    "  br i1 %fin, label %done, label %more\n" +
+    "more:\n" +
+    s"  %full = icmp eq $word %i, $k\n" +
+    "  br i1 %full, label %next, label %step\n" +
+    "next:\n" +
+    "  %nx = load ptr, ptr %c\n" +
+    "  br label %loop\n" +
+    "step:\n" +
+    s"  %so = getelementptr %arc.lend.chunk, ptr %c, i32 0, i32 1, $word %i, i32 0\n" +
+    "  %o = load ptr, ptr %so\n" +
+    s"  %sw = getelementptr %arc.lend.chunk, ptr %c, i32 0, i32 1, $word %i, i32 1\n" +
+    "  %w = load ptr, ptr %sw\n" +
+    s"  %i1 = add $word %i, 1\n" +
+    "  %nowalk = icmp eq ptr %w, null\n" +
+    "  br i1 %nowalk, label %loop, label %walk\n" +
+    "walk:\n" +
+    "  call void %w(ptr %o, ptr %l)\n" +
+    "  br label %loop\n" +
+    "done:\n" +
+    "  ret void\n" +
+    "}\n" +
+    "\n" +
+    "define private void @arc.lend.close(ptr %l) {\n" +
+    "entry:\n" +
+    "  %none = icmp eq ptr %l, null\n" +
+    "  br i1 %none, label %gone, label %open\n" +
+    "open:\n" +
+    "  %headp = getelementptr %arc.lend, ptr %l, i32 0, i32 0\n" +
+    "  %head = load ptr, ptr %headp\n" +
+    "  %tailp = getelementptr %arc.lend, ptr %l, i32 0, i32 1\n" +
+    "  %tail = load ptr, ptr %tailp\n" +
+    "  %usedp = getelementptr %arc.lend, ptr %l, i32 0, i32 2\n" +
+    s"  %used = load $word, ptr %usedp\n" +
+    "  br label %block\n" +
+    "block:\n" +
+    "  %c = phi ptr [ %head, %open ], [ %nx, %freed ]\n" +
+    "  %end = icmp eq ptr %c, null\n" +
+    "  br i1 %end, label %record, label %count\n" +
+    "count:\n" +
+    "  %last = icmp eq ptr %c, %tail\n" +
+    s"  %n = select i1 %last, $word %used, $word $k\n" +
+    "  br label %each\n" +
+    "each:\n" +
+    s"  %i = phi $word [ 0, %count ], [ %i1, %body ]\n" +
+    s"  %more = icmp ult $word %i, %n\n" +
+    "  br i1 %more, label %body, label %free\n" +
+    "body:\n" +
+    s"  %so = getelementptr %arc.lend.chunk, ptr %c, i32 0, i32 1, $word %i, i32 0\n" +
+    "  %o = load ptr, ptr %so\n" +
+    s"  %k = load $word, ptr %o\n" +
+    s"  %u = and $word %k, $keep\n" +
+    s"  store $word %u, ptr %o\n" +
+    s"  %i1 = add $word %i, 1\n" +
+    "  br label %each\n" +
+    "free:\n" +
+    "  %nx = load ptr, ptr %c\n" +
+    heap_give_text(e, "%c", chunk_size, align) +
+    "  br label %freed\n" +
+    "freed:\n" +
+    "  br label %block\n" +
+    "record:\n" +
+    heap_give_text(e, "%l", record_size, align) +
+    "  ret void\n" +
+    "gone:\n" +
+    "  ret void\n" +
+    "}\n" +
+    "\n" +
+    (if e.weak_heap then arc_lend_weak(t) else "")
+end arc_lend
+
+// The weak pair and `upgrade` for a box a lend may reach: atomic where the strong count is marked, the
+// plain functions of `arc_weak` where it is not. A marked box is alive for the whole lend, so its weak
+// count, which the strong side holds one of, never comes down to zero under it.
+private arc_lend_weak(t: Target) -> string
+    val word = word_llvm(t)
+    val align = t.pointer_bits() / 8
+    val keep = lend_keep(t.pointer_bits())
+
+    "define private void @arc.weak_retain_lent(ptr %p) {\n" +
+    "entry:\n" +
+    "  %empty = icmp eq ptr %p, null\n" +
+    "  br i1 %empty, label %done, label %live\n" +
+    "live:\n" +
+    s"  %c = load atomic $word, ptr %p unordered, align $align\n" +
+    s"  %marked = icmp slt $word %c, 0\n" +
+    "  br i1 %marked, label %atomic, label %plain\n" +
+    "atomic:\n" +
+    "  %w = getelementptr %arc.header, ptr %p, i32 0, i32 2\n" +
+    s"  %o = atomicrmw add ptr %w, $word 1 monotonic\n" +
+    "  ret void\n" +
+    "plain:\n" +
+    "  call void @arc.weak_retain(ptr %p)\n" +
+    "  ret void\n" +
+    "done:\n" +
+    "  ret void\n" +
+    "}\n" +
+    "\n" +
+    "define private void @arc.weak_release_lent(ptr %p) {\n" +
+    "entry:\n" +
+    "  %empty = icmp eq ptr %p, null\n" +
+    "  br i1 %empty, label %done, label %live\n" +
+    "live:\n" +
+    s"  %c = load atomic $word, ptr %p unordered, align $align\n" +
+    s"  %marked = icmp slt $word %c, 0\n" +
+    "  br i1 %marked, label %atomic, label %plain\n" +
+    "atomic:\n" +
+    "  %w = getelementptr %arc.header, ptr %p, i32 0, i32 2\n" +
+    s"  %o = atomicrmw sub ptr %w, $word 1 release\n" +
+    "  ret void\n" +
+    "plain:\n" +
+    "  call void @arc.weak_release(ptr %p)\n" +
+    "  ret void\n" +
+    "done:\n" +
+    "  ret void\n" +
+    "}\n" +
+    "\n" +
+    "define private ptr @arc.upgrade_lent(ptr %p) {\n" +
+    "entry:\n" +
+    "  %empty = icmp eq ptr %p, null\n" +
+    "  br i1 %empty, label %gone, label %check\n" +
+    "check:\n" +
+    s"  %c = load atomic $word, ptr %p monotonic, align $align\n" +
+    s"  %marked = icmp slt $word %c, 0\n" +
+    "  br i1 %marked, label %race, label %plain\n" +
+    "plain:\n" +
+    "  %r = call ptr @arc.upgrade(ptr %p)\n" +
+    "  ret ptr %r\n" +
+    "race:\n" +
+    s"  %cur = phi $word [ %c, %check ], [ %seen, %retry ]\n" +
+    s"  %strong = and $word %cur, $keep\n" +
+    s"  %dead = icmp eq $word %strong, 0\n" +
+    "  br i1 %dead, label %gone, label %swap\n" +
+    "swap:\n" +
+    s"  %n = add $word %cur, 1\n" +
+    s"  %pair = cmpxchg ptr %p, $word %cur, $word %n monotonic monotonic\n" +
+    s"  %seen = extractvalue { $word, i1 } %pair, 0\n" +
+    "  %ok = extractvalue { " + word + ", i1 } %pair, 1\n" +
+    "  br i1 %ok, label %live, label %retry\n" +
+    "retry:\n" +
+    "  br label %race\n" +
+    "live:\n" +
+    retain_count_lines(word, [RetainAll, RetainAtomic]) +
+    "  ret ptr %p\n" +
+    "gone:\n" +
+    "  ret ptr null\n" +
+    "}\n" +
+    "\n"
+end arc_lend_weak

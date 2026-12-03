@@ -2057,6 +2057,11 @@ end bind_member_args
 // a `@scoped` `go` for one `S` and a `go` that keeps its closure for another. Left in, the first
 // reading's answer lent the second's closure a view with no count, which the kept closure read after
 // the buffer had gone.
+// Whether a parameter's type is written `&sync …`.
+private sync_ref_written(t: TypeRef) -> bool = *t.kind match
+    RefType(_, sync) -> sync
+    _ -> false
+
 note_scoped_args(cx: &Analyzer, marks: FuncMarks, params: Buf[Param], slots: Buf[Option[Expr]])
     if marks.scoped.is_empty() && marks.bounded.is_empty() && cx.an.scoped_args.is_empty() then return
 
@@ -2069,8 +2074,17 @@ note_scoped_args(cx: &Analyzer, marks: FuncMarks, params: Buf[Param], slots: Buf
         // A `@bounded` parameter lends the same way: what runs there finishes before the call returns.
         if holds_string(marks.scoped, name) || holds_string(marks.bounded, name)
             cx.an.scoped_args.add(key)
+
+            // A closure there is lent only where it may run in another domain: at a `@scoped` parameter,
+            // which implies `@crossing`, and at a `@bounded` one written `&sync`. Any other `@bounded`
+            // parameter runs where the call runs.
+            if holds_string(marks.scoped, name) || sync_ref_written(params[i].typ)
+                cx.an.crossing_args.add(key)
+            else cx.an.crossing_args.remove(key)
         else
             cx.an.scoped_args.remove(key)
+            cx.an.crossing_args.remove(key)
+        end if
     end for
 end note_scoped_args
 

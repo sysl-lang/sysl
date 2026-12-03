@@ -72,6 +72,8 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     val layout = e.layout
     val word_bits = int(t.pointer_bits())
 
+    // `SYSL_TIMINGS=1` says each whole-program analysis below, and the lowering, as a step of its own.
+    step_begin()
     record_symbols(e, p)
 
     // Which bodies an export answering out of memory can reach, which unwind a refused allocation
@@ -81,13 +83,20 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     note_struct_decls(e, p)
     e.framed_closures = pr.framed_closures
     note_type_shapes(e, p)
+    step_done("shapes")
 
     // Which boxes nothing keeps past their frame, which are laid in it (`stack_box.sysl`); their
     // payloads keep the full header, so they are settled before the compact ones.
     e.stack = stack_boxes(e, p)
+    step_done("stack boxes")
+
+    // What a scoped child's lend may reach, whose counts change through the pair that asks about the
+    // mark -- settled before the compact boxes, none of which may be one (`emit_lend.sysl`).
+    note_lends(e, p)
 
     // Which boxes carry the strong count alone, which every box's layout below is read from.
     e.compact = compact_boxes(e, p)
+    step_done("compact boxes")
 
     for v in p.vals
         if v.per_cpu then e.per_cpu.add(v.symbol)
@@ -110,12 +119,16 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     for name in e.inert
         e.inert_symbols.add(symbol_of(e, name))
 
+    step_done("owned parameters")
+
     // The functions read through a place entry where a call can (`place_entry.sysl`).
     place_entries(e, p, pr.place_answers)
+    step_done("place entries")
 
     e.address_taken = addressed_funcs(p)
     e.dropping = dropping_types(e, p)
     e.untouched = untouched_summary(p, e.dropping, e.owning_funcs, true)
+    step_done("untouched")
 
     for name in e.owning_funcs
         e.split_funcs.add(name)
@@ -144,9 +157,12 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
 
                 if !holds_string(promoted, n) then e.in_place.add(f.name + "\n" + n)
 
+    step_done("in place")
+
     // The functions whose answer a call takes with no count of the callee's (`zero_entry.sysl`),
     // once it is known which parameters cross by address.
     zero_entries(e, p, pr.zero_answers, pr.closed)
+    step_done("zero entries")
 
     // A factory whose parameter crosses by address has no frame entry, and its calls stay heap boxes.
     e.stack = drop_unentered(e, p, e.stack)
@@ -210,6 +226,8 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     // (`emit_vtable.sysl`'s `split_self`). A precompiled function's copy is left whole: the
     // artifact's table is the one that reaches its body.
     val self_bodies = self_forms(e, p)
+
+    step_done("before the bodies")
 
     // **A build that wants only the text prints each body as soon as it is built and lets go of its
     // blocks** (`compact`): held as instructions, the compiler's own suite was 12.6 GB of the 18.7 GB
@@ -317,6 +335,8 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         if compact then bodies[i] = heading
 
     if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls)
+
+    step_done("bodies")
 
     // What is written from here on -- the thunks, the entry point, the helpers -- runs where its
     // caller does, and the caller's body is the one that checked.
@@ -552,6 +572,8 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
                      entry, used_of(e, p, funcs), init, asm_lines,
                      if sealing.is_empty() then "" else SealedSource)
 
+    step_done("after the bodies")
+
     (if bf16_as_bits(t) then soft_bf16_lower(m) else m, gaps)
 end codegen_into
 
@@ -685,8 +707,9 @@ private runtime_bundles(e: *Emit, t: Target, bounds_overridden: bool, trap_overr
         out.push(RtTemplate("arc.core", arc_core(t, reaper_overridden, switches)))
     end if
     if e.sync_heap then out.push(RtTemplate("arc.atomic", arc_atomic(t)))
-    if e.maybe_heap then out.push(RtTemplate("arc.maybe", arc_maybe(t)))
+    if e.maybe_heap then out.push(RtTemplate("arc.maybe", arc_maybe(t, thread_sanitized(extra_cflags()), !e.lent.is_empty())))
     if e.weak_heap then out.push(RtTemplate("arc.weak", arc_weak(t)))
+    if e.lend_heap then out.push(RtTemplate("arc.lend", arc_lend(e, t)))
 
     // The counters a counted build's runtime adds into (`retain_count.sysl`), wherever any of it is,
     // or the report reads them.
