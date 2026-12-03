@@ -667,3 +667,144 @@ lrw_scoped_function_lend_refuses_inside()
                 1)
             print(a)
         """, "'t' is lent to the threads of this scope")
+
+// A call to a `@bounded` function is followed into the function itself, not redirected to the closures it
+// is handed as a `@scoped` call is: its call through the parameter reaches every closure of that type the
+// program makes. That reads more than the call runs, never less, so a write the lent closure reaches --
+// in it, in its callee, in a closure it hands to a function of its own, or after the `@bounded` function
+// hands it on -- is refused at the call.
+
+private lrw_bounded_each() -> string = raw"""
+    import sysl.container.{Map, map}
+    import sysl.threads.scope
+
+    struct Tables
+        names: Map[string, int]
+
+    @bounded(job)
+    each(job: &sync Fn(usize) -> int) -> int
+        scope((s) ->
+            val h = s.spawn(() -> job(1))
+            job(0) + h.join())
+
+    lookup(t: &Tables, name: string) -> int = t.names.get(name).unwrap_or(-1)
+    """
+
+private lrw_bounded_written(rest: string)
+    lrw_refused(lrw_bounded_each() + rest, "writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lrw_ a '&sync' closure at a '@bounded' function writing what it is lent is refused at the call")
+lrw_bounded_closure_writes()
+    lrw_bounded_written(raw"""
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                t.names.put("g", int(i))
+                1)
+            print(r, t.names.len())
+        """)
+
+@test("lrw_ a callee of a closure lent at a '@bounded' function writing what it is lent is refused")
+lrw_bounded_callee_writes()
+    lrw_bounded_written(raw"""
+        store(t: &Tables, i: usize) -> int
+            t.names.put("g", int(i))
+            1
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            print(each((i) -> store(t, i)), t.names.len())
+        """)
+
+@test("lrw_ a '@bounded' function handing its closure on to one that runs it on two threads: a write is refused")
+lrw_bounded_handed_on_writes()
+    lrw_refused(raw"""
+        import sysl.container.{Map, map}
+        import sysl.threads.scope
+
+        struct Tables
+            names: Map[string, int]
+
+        run_both(job: &sync Fn(usize) -> int) -> int
+            scope((s) ->
+                val h = s.spawn(() -> job(1))
+                job(0) + h.join())
+
+        @bounded(job)
+        each(job: &sync Fn(usize) -> int) -> int = run_both(job)
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                t.names.put("g", int(i))
+                1)
+            print(r, t.names.len())
+        """, "writes a 'MapCore[string, int]' that 't' reaches")
+
+@test("lrw_ a lent closure handing a plain arrow or a '&sync' closure to a '@bounded' function of its own: a write there is refused")
+lrw_bounded_nested_writes()
+    lrw_bounded_written(raw"""
+        @bounded(body)
+        once(body: () -> int) -> int = body()
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                once(() ->
+                    t.names.put("g", int(i))
+                    1))
+            print(r, t.names.len())
+        """)
+    lrw_bounded_written(raw"""
+        @bounded(body)
+        inner(body: &sync Fn(usize) -> int) -> int = body(7)
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                inner((k) ->
+                    t.names.put("g", int(k + i))
+                    1))
+            print(r, t.names.len())
+        """)
+
+@test("lrw_ lent closures nested at a '@bounded' function read, and a closure of the same type elsewhere writes its own")
+lrw_bounded_reads_compile()
+    lrw_prints(lrw_bounded_each() + raw"""
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                val w = each((j) -> lookup(t, "f") + int(j))
+                w + lookup(t, "f") + int(i))
+            t.names.put("g", 2)
+            print(r, t.names.len())
+        """, "9 2\n")
+    lrw_prints(lrw_bounded_each() + raw"""
+        apply(job: &sync Fn(usize) -> int) -> int = job(3)
+
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) -> lookup(t, "f") + int(i))
+            val w = apply((i) ->
+                val u: &Tables = Tables(map())
+                u.names.put("g", int(i))
+                int(u.names.len()))
+            print(r, w, t.names.len())
+        """, "3 1 1\n")
+    lrw_prints(lrw_bounded_each() + raw"""
+        main()
+            val t: &Tables = Tables(map())
+            t.names.put("f", 1)
+            val r = each((i) ->
+                val m: &Tables = Tables(map())
+                m.names.put("own", int(i))
+                lookup(t, "f") + int(m.names.len()))
+            print(r, t.names.len())
+        """, "4 1\n")
