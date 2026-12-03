@@ -550,10 +550,12 @@ end expand_joined_derives
 // -- a total order written as one block ----------------------------------------------------------
 //
 // **`impl Ord for T` with an `lt` in it is `T`'s `PartialOrd` as well**, which is what keeps every
-// total order one method long: `Ord` declares nothing, so the block's members are moved to a
-// `PartialOrd` block beside it -- same subject, same parameters, same bounds -- whose `le` is the
-// trait's default, `!rhs.lt(self)`, the one reading a total order allows. The `Ord` block stays,
-// empty, as the promise. An empty `impl Ord` is that promise alone and is left as it is.
+// total order one method long: the block's comparisons, `lt` and `le`, are moved to a `PartialOrd`
+// block beside it -- same subject, same parameters, same bounds -- whose `le`, unless written, is the
+// trait's default, `!rhs.lt(self)`, the one reading a total order allows. The `Ord` block stays as
+// the promise, keeping what is `Ord`'s own (an `override compare`). An `impl Ord` with no `lt` or
+// `le` -- empty, or replacing `compare` alone -- is left as it is, over a `PartialOrd` written or
+// derived elsewhere.
 //
 // **A block written for `PartialOrd` by hand must write `le`**: the default is the total order's,
 // and a partial order answering by it would call a NaN at most a number. So the default is reached
@@ -587,14 +589,22 @@ expand_total_orders(a: &Analysis)
             continue
         end if
 
-        if key.unwrap() != ord_key.unwrap() || im.decl.methods.is_empty() then continue
+        if key.unwrap() != ord_key.unwrap() then continue
+
+        var comparisons: Buf[MethodDecl] = buf()
+        var own: Buf[MethodDecl] = buf()
+
+        for m in im.decl.methods
+            if m.name == "lt" || m.name == "le" then comparisons.push(m) else own.push(m)
+
+        if comparisons.is_empty() then continue
 
         val named = subject_key(a, im)
         val beside = if named.is_some() then impl_for(a, partial_key.unwrap(), named.unwrap()) else None
 
         if beside.is_some()
             a.fault(im.scope, im.span, s"'impl ${im.decl.trait_name} for $subject' writes " +
-                    s"'${im.decl.methods[0].name}', which makes it $subject's 'PartialOrd' too, and " +
+                    s"'${comparisons[0].name}', which makes it $subject's 'PartialOrd' too, and " +
                     s"$subject already implements 'PartialOrd' — a type has one implementation of a " +
                     s"trait. Leave 'impl Ord for $subject' empty: with the comparisons written " +
                     "elsewhere, it is the promise that they are total")
@@ -605,7 +615,8 @@ expand_total_orders(a: &Analysis)
         var total = im.decl
 
         partial.trait_name = partial_key.unwrap()
-        total.methods = buf()
+        partial.methods = comparisons
+        total.methods = own
         a.tables.impls[i] = Impl(total, im.span, im.scope, im.joined)
         a.tables.impls.push(Impl(partial, im.span, im.scope, true))
 end expand_total_orders

@@ -343,7 +343,8 @@ report (`index 5 out of bounds for length 3`) and no location ([`Buf`](/library/
 
 A binary heap over a `Buf`, and a **min**-heap: the three things a priority queue is actually reached
 for — a scheduler ordered by deadline, a shortest path ordered by distance, an event loop ordered by
-time — all want the smallest first.
+time — all want the smallest first. The largest first is a heap of
+[`sysl.cmp.Rev`](/library/cmp/#rev-turns-an-order-round): `Heap[Rev[int]]`.
 
 A tuple is ordered when its parts are, so a `(priority, payload)` queue needs no wrapper type:
 

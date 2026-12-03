@@ -18,6 +18,7 @@ These pages are generated from the library's own doc comments: every declaration
 | [`sysl.buf`](sysl-buf/) | The growable sequence and the sink built on it. |
 | [`sysl.c`](sysl-c/) | The C variadic forms: `va_start`, `va_arg`, `va_copy` and `va_end`. |
 | [`sysl.checksum`](sysl-checksum/) | Checksums that detect accidental corruption, and a fast hash for tables -- nothing an attacker cannot forge. |
+| [`sysl.cmp`](sysl-cmp/) | The wrapper orders: `Rev`, which turns an order round, and `Total`, which gives a float the total order IEEE 754 defines. |
 | [`sysl.codec`](sysl-codec/) | Turning a value into a format and back, written once for every type and every format. |
 | [`sysl.container`](sysl-container/) | Five containers, each with a shape a slice and a `Buf` cannot give you. |
 | [`sysl.container.ring`](sysl-container-ring/) | A queue of a **fixed** capacity, laid over storage the caller supplies, cheap to take from at either end and needing no allocator at all. |

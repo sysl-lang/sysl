@@ -1,0 +1,233 @@
+module sysl.cmp
+@tests
+@requires(heap)
+
+import sysl.container.{Heap, heap}
+import sysl.math.bigint.from_int
+import sysl.math.decimal.parse as dec
+import sysl.math.rational.ratio
+import sysl.slices.sort
+
+// What the module claims: `Order`'s members over all three answers; `compare` agreeing with `lt`
+// over every pair of a small domain, by default and through each of the library's overrides; `Rev`
+// turning an order round and `Rev[Rev[T]]` turning it back; `Total` ordering floats exactly as the
+// IEEE 754 totalOrder predicate does, which is the oracle -- the encodings below are listed in the
+// standard's order, not computed from `total_lt`; and both wrappers through a generic body bounded
+// by `Ord`, a heap and a sort.
+
+private val orders = [Order.Less, Order.Equal, Order.Greater]
+
+// The answer `lt` gives, as an `Order`: the oracle every `compare` is held to.
+private by_lt[T: Ord](a: T, b: T) -> Order = if a < b then Order.Less elif b < a then Order.Greater else Order.Equal
+
+private largest[T: Ord](xs: []T) -> T
+    var best = xs[0]
+
+    for x in xs[1..]
+        if x.compare(best).is_gt() then best = x
+
+    best
+
+@test("reverse exchanges the ends and is its own inverse")
+cmo_order_reverse()
+    assert(Order.Less.reverse() == Order.Greater)
+    assert(Order.Equal.reverse() == Order.Equal)
+    assert(Order.Greater.reverse() == Order.Less)
+
+    for o in orders
+        assert(o.reverse().reverse() == o)
+
+@test("then keeps a decided answer and defers an Equal one, over all nine pairs")
+cmo_order_then()
+    for a in orders
+        for b in orders
+            val want = if a == Order.Equal then b else a
+            assert(a.`then`(b) == want)
+
+    // Lexicographic chaining over two keys.
+    assert(1.compare(1).`then`("a".compare("b")) == Order.Less)
+    assert(2.compare(1).`then`("a".compare("b")) == Order.Greater)
+
+@test("the six predicates answer as the comparison operators would against Equal")
+cmo_order_predicates()
+    for o in orders
+        assert(o.is_lt() == (o < Order.Equal))
+        assert(o.is_le() == (o <= Order.Equal))
+        assert(o.is_gt() == (o > Order.Equal))
+        assert(o.is_ge() == (o >= Order.Equal))
+        assert(o.is_eq() == (o == Order.Equal))
+        assert(o.is_ne() == (o != Order.Equal))
+
+    assert(Order.Less.is_lt() && Order.Less.is_le() && !Order.Less.is_ge() && Order.Less.is_ne())
+    assert(Order.Greater.is_gt() && Order.Greater.is_ge() && !Order.Greater.is_le())
+    assert(Order.Equal.is_eq() && Order.Equal.is_le() && Order.Equal.is_ge() && !Order.Equal.is_lt())
+
+@test("Order is ordered Less, Equal, Greater, hashes each apart, and prints its name")
+cmo_order_derived()
+    assert(Order.Less < Order.Equal && Order.Equal < Order.Greater)
+    assert(Order.Less.compare(Order.Greater) == Order.Less)
+    assert(Order.Greater.compare(Order.Greater) == Order.Equal)
+    assert(Order.Less.hash() != Order.Equal.hash() && Order.Equal.hash() != Order.Greater.hash())
+    assert_eq(s"${Order.Less} ${Order.Equal} ${Order.Greater}", "Less Equal Greater")
+
+    // Through a trait object: `Ord` itself is unerasable, and `Display` and `Hash` are not.
+    val d: &Display = Order.Greater
+    val h: &Hash = Order.Equal
+    assert_eq(s"$d", "Greater")
+    assert(h.hash() == Order.Equal.hash())
+
+@test("the default compare agrees with lt over every pair of integers, strings and tuples")
+cmo_default_compare()
+    for i in -3..3
+        for j in -3..3
+            assert(i.compare(j) == by_lt(i, j))
+            assert(s"$i".compare(s"$j") == by_lt(s"$i", s"$j"))
+            assert((i, j).compare((j, i)) == by_lt((i, j), (j, i)))
+
+@test("the slice's and the array's own compare agree with lt, the lengths deciding a tie")
+cmo_slice_compare()
+    val xs = [[0, 0, 0], [0, 1, 2], [1, 0, 0], [2, 2, 2], [0, 0, 1]]
+
+    for a in xs
+        for b in xs
+            assert(a.compare(b) == by_lt(a, b))
+
+            for n in 0..3
+                for m in 0..3
+                    assert(a[..<n].compare(b[..<m]) == by_lt(a[..<n], b[..<m]))
+
+    assert([1, 2][..].compare([1, 2, 3][..]) == Order.Less)
+    assert([1, 2, 3][..].compare([1, 2][..]) == Order.Greater)
+    assert([1, 3][..].compare([1, 2, 3][..]) == Order.Greater)
+
+@test("BigInt, Decimal and Rational answer compare as their lt does, signs and magnitudes alike")
+cmo_library_overrides()
+    val bs = [from_int(-5), from_int(-1), from_int(0), from_int(1), from_int(7), from_int(1).shl(100)]
+
+    for a in bs
+        for b in bs
+            assert(a.compare(b) == by_lt(a, b))
+
+    val ds = [dec("-1.5").unwrap(), dec("-1.50").unwrap(), dec("0").unwrap(), dec("1.999").unwrap(),
+              dec("2").unwrap(), dec("2.000").unwrap()]
+
+    for a in ds
+        for b in ds
+            assert(a.compare(b) == by_lt(a, b))
+
+    assert(ds[0].compare(ds[1]) == Order.Equal)
+
+    val rs = [ratio(-3, 2), ratio(-1, 3), ratio(0, 1), ratio(1, 3), ratio(2, 6), ratio(5, 4)]
+
+    for a in rs
+        for b in rs
+            assert(a.compare(b) == by_lt(a, b))
+
+    assert(rs[3].compare(rs[4]) == Order.Equal)
+
+@test("Rev turns the order round, and Rev of Rev turns it back")
+cmo_rev_order()
+    for i in -3..3
+        for j in -3..3
+            assert((Rev(i) < Rev(j)) == (j < i))
+            assert((Rev(i) <= Rev(j)) == (j <= i))
+            assert(Rev(i).compare(Rev(j)) == j.compare(i))
+            assert(Rev(i).compare(Rev(j)) == by_lt(Rev(i), Rev(j)))
+            assert((Rev(Rev(i)) < Rev(Rev(j))) == (i < j))
+            assert(Rev(Rev(i)).compare(Rev(Rev(j))) == i.compare(j))
+
+    assert(Rev("b") < Rev("a"))
+    assert(Rev([1, 2][..]).compare(Rev([1, 2, 3][..])) == Order.Greater)
+
+@test("Rev's equality, hash and text are its value's")
+cmo_rev_value()
+    assert(Rev(3) == Rev(3) && Rev(3) != Rev(4))
+    assert(Rev(3).hash() == 3.hash())
+    assert(Rev("k").hash() == "k".hash())
+    assert_eq(s"${Rev(3)} ${Rev("x")} ${Rev(Rev(2.5))}", "3 x 2.5")
+
+@test("a heap of Rev pops the largest first, and a sort of Rev sorts descending")
+cmo_rev_heap_and_sort()
+    var h: Heap[Rev[int]] = heap()
+
+    for x in [3, 9, 1, 7]
+        h.push(Rev(x))
+
+    assert_eq(h.pop().unwrap().v, 9)
+    assert_eq(h.pop().unwrap().v, 7)
+
+    var xs = [Rev(2), Rev(5), Rev(-1), Rev(5)]
+    sort(xs[..])
+    assert(xs[0].v == 5 && xs[1].v == 5 && xs[2].v == 2 && xs[3].v == -1)
+
+    var ys = [Rev(Rev(2)), Rev(Rev(5)), Rev(Rev(-1))]
+    sort(ys[..])
+    assert(ys[0].v.v == -1 && ys[2].v.v == 5)
+
+// The IEEE 754 totalOrder, encoding by encoding, lowest first: the negative NaNs (the larger
+// payload the lower), -inf, the negative normals and subnormals, -0, +0, and up again to the
+// positive NaNs (the larger payload the higher).
+private val total_bits64: [16]u64 = [
+    0xffffffffffffffff, 0xfff8000000000000, 0xfff0000000000001, 0xfff0000000000000,
+    0xffefffffffffffff, 0xbff0000000000000, 0x8000000000000001, 0x8000000000000000,
+    0x0000000000000000, 0x0000000000000001, 0x3ff0000000000000, 0x7fefffffffffffff,
+    0x7ff0000000000000, 0x7ff0000000000001, 0x7ff8000000000000, 0x7fffffffffffffff]
+
+private val total_bits32: [16]u32 = [
+    0xffffffff, 0xffc00000, 0xff800001, 0xff800000, 0xff7fffff, 0xbf800000, 0x80000001, 0x80000000,
+    0x00000000, 0x00000001, 0x3f800000, 0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fc00000, 0x7fffffff]
+
+@test("Total orders every real encoding as IEEE totalOrder does, NaNs, signed zeros and infinities")
+cmo_total_real()
+    for i in 0..<16
+        for j in 0..<16
+            val a = Total(real.from_bits(total_bits64[i]))
+            val b = Total(real.from_bits(total_bits64[j]))
+
+            assert((a < b) == (i < j))
+            assert((a <= b) == (i <= j))
+            assert(a.compare(b) == i.compare(j))
+            assert((a == b) == (i == j))
+            assert((a.hash() == b.hash()) == (i == j))
+
+@test("Total orders every f32 encoding as IEEE totalOrder does")
+cmo_total_f32()
+    for i in 0..<16
+        for j in 0..<16
+            val a = Total(f32.from_bits(total_bits32[i]))
+            val b = Total(f32.from_bits(total_bits32[j]))
+
+            assert((a < b) == (i < j))
+            assert(a.compare(b) == i.compare(j))
+            assert((a == b) == (i == j))
+
+@test("Total names the cases a float's own operators get wrong")
+cmo_total_cases()
+    val nan = real.nan()
+
+    assert(Total(nan) == Total(nan) && nan != nan)
+    assert(Total(-0.0) != Total(0.0) && -0.0 == 0.0)
+    assert(Total(-0.0) < Total(0.0) && Total(-0.0).hash() != Total(0.0).hash())
+    assert(Total(real.infinity()) < Total(nan) && Total(-nan) < Total(-real.infinity()))
+    assert(Total(1.0).compare(Total(1.0)) == Order.Equal)
+    assert_eq(s"${Total(2.5)} ${Total(-0.0)}", "2.5 -0")
+
+@test("one generic body bounded by Ord takes Rev, Total and both nested")
+cmo_generic_over_wrappers()
+    assert_eq(largest([3, 9, 1][..]), 9)
+    assert_eq(largest([Rev(3), Rev(9), Rev(1)][..]).v, 1)
+    assert_eq(largest([Rev(Rev(3)), Rev(Rev(9)), Rev(Rev(1))][..]).v.v, 9)
+    assert(largest([Total(1.0), Total(real.nan()), Total(real.infinity())][..]).v.is_nan())
+    assert_eq(largest([Rev(Total(1.0)), Rev(Total(-real.infinity())), Rev(Total(0.0))][..]).v.v,
+              -real.infinity())
+
+@test("a sort of Total puts every NaN at its own end and the zeros in sign order")
+cmo_total_sort()
+    var xs = [Total(2.5), Total(real.nan()), Total(0.0), Total(-real.nan()), Total(-0.0), Total(-1.0)]
+    sort(xs[..])
+
+    assert(xs[0].v.is_nan() && xs[0].v.bits() >> 63 == 1)
+    assert(xs[1].v == -1.0)
+    assert(xs[2].v.bits() == (-0.0).bits() && xs[3].v.bits() == 0.0.bits())
+    assert(xs[4].v == 2.5)
+    assert(xs[5].v.is_nan() && xs[5].v.bits() >> 63 == 0)

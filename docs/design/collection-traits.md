@@ -1,6 +1,8 @@
 # The trait and algorithm layer over collections — design (0.15)
 
-**Status: PHASE 1, a proposal for approval. Nothing here is implemented.** Probes are in
+**Status: approved; every §9 question is decided as recommended, with Q6 amended.** G1–G3 compile
+on dev as Q1–Q3 decide, and §2's ordering layer (`Order`, `Ord.compare`, `sysl.cmp.Rev`/`Total`) is
+built (`library/cmp.md`); §3–§5 are not yet. Probes are in
 `collection-traits-probes/`, one directory each (`zsh run.zsh [<dev sysl> <its library>] [-- p03 …]`;
 `gen34.zsh` writes and times the long chains). Every result quoted below was produced by the installed
 `sysl` 0.13.7 **and** dev's compiler at `b8a9f22`; the two agreed on every probe.
@@ -544,6 +546,13 @@ lands.
 **Q6. Names**: `Order` for the three-way enum (`Ordering` is `sysl.sync`'s), the order wrapper as
 `sysl.cmp.Rev`, and the iterator adapter as `sysl.iter.Rev`? **Recommend yes**, with `Order`, `Rev`
 (order) and `Total` in a new `sysl.cmp` module, and the adapter structs in `sysl.iter`.
+
+**Amended (2026-12-03): `Order` is in the standard module `sysl`, beside `Ord`; `Rev` and `Total`
+are in `sysl.cmp`.** `Ord.compare` answers an `Order`, and `Ord` is the root module's, so `Order` in
+`sysl.cmp` would make the root depend on a module that depends on it: `'sysl' depends on 'sysl.cmp',
+which depends on 'sysl' — modules may not depend on each other, directly or through a chain`
+(`reference/modules.md § The module graph is acyclic`). So `Order` needs no import, as `Option`
+needs none, and a program's own `Order` still wins in its own files.
 
 **Q7. Should `Ord` require `Eq`?** **Recommend no**: equality under an order is `compare == Equal`,
 and requiring `Eq` breaks every `impl Ord` that has none.

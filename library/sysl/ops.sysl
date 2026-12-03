@@ -208,8 +208,8 @@ trait PartialOrd
     end le
 
 /** A **total** order: every two values compare, so of `a < b`, `a == b` and `a > b` exactly one
- * holds, and `a <= b` is `!(b < a)`. It declares nothing of its own -- the comparisons are
- * `PartialOrd`'s -- and is the promise a sort, a search, a heap and `sysl.math.max` need, since each
+ * holds, and `a <= b` is `!(b < a)`. It declares no comparison of its own -- those are
+ * `PartialOrd`'s, and `compare` below is built from them -- and is the promise a sort, a search, a heap and `sysl.math.max` need, since each
  * of those goes wrong on a pair that is not ordered.
  *
  * **`impl Ord for T` with `lt` in it is the whole implementation**: the compiler files the block's
@@ -217,9 +217,64 @@ trait PartialOrd
  * total order allows. An empty `impl Ord for T` is the promise alone, for a type whose `PartialOrd`
  * is written or derived separately. `derives Ord` derives `PartialOrd` and refuses a field whose
  * type is not `Ord` itself -- a float above all -- naming it.
+ *
+ * **`Ord` does not require `Eq`**: equality under an order is equivalence, `compare` answering
+ * `Equal`, and no sort or search asks for more.
  */
 trait Ord: PartialOrd
+    /** `Less`, `Equal` or `Greater` as `self` is below, equivalent to, or above `rhs`.
+     *
+     * Two `lt`s by default. A type with a cheaper three-way answer -- a slice, `BigInt`, `Decimal`,
+     * `Rational` -- writes `override compare`, and an ordered search makes one call per key instead
+     * of two.
+     */
+    compare(self, rhs: Self) -> Order = if self < rhs then Order.Less elif rhs < self then Order.Greater else Order.Equal
 end Ord
+
+/** The answer of a three-way comparison: `a.compare(b)` is `Less`, `Equal` or `Greater` as `a` is
+ * below, equivalent to, or above `b`. It is here, beside `Ord`, because `Ord.compare` answers it,
+ * and so a program has it without an import, as it has `Option`; a program's own `Order` still wins
+ * in its own files.
+ *
+ * Not `Ordering`: that name is `sysl.sync`'s memory order. The variants are declared in ascending
+ * order, so the derived `Ord` has `Less < Equal < Greater`; `==` is a simple enum's own.
+ */
+enum Order derives Ord, Hash, Display
+    Less
+    Equal
+    Greater
+
+    /** The answer with its two ends exchanged: `a.compare(b).reverse()` is `b.compare(a)`. */
+    reverse(self) -> Order = self match
+        Less -> Greater
+        Equal -> Equal
+        Greater -> Less
+
+    /** `self`, unless it is `Equal`, and then `next` -- the lexicographic chaining of two keys:
+     * ``a.x.compare(b.x).`then`(a.y.compare(b.y))``. Both are evaluated; the second is a value, not
+     * a closure. `then` is a reserved word, so today the name takes backticks where it is written
+     * and where it is called.
+     */
+    `then`(self, next: Order) -> Order = if self == Equal then next else self
+
+    /** `Less`. */
+    is_lt(self) -> bool = self == Less
+
+    /** `Less` or `Equal`. */
+    is_le(self) -> bool = self != Greater
+
+    /** `Greater`. */
+    is_gt(self) -> bool = self == Greater
+
+    /** `Greater` or `Equal`. */
+    is_ge(self) -> bool = self != Less
+
+    /** `Equal`: the two compared values are equivalent under the order, which is not to say `==`. */
+    is_eq(self) -> bool = self == Equal
+
+    /** Not `Equal`. */
+    is_ne(self) -> bool = self != Equal
+end Order
 
 // A tuple is comparable, hashable and printable exactly when its parts are, which is what these
 // rows say: the membership is *structural*, so nothing has to be written per tuple type.
@@ -461,6 +516,18 @@ impl[T: PartialOrd] PartialOrd for []T
     end le
 
 impl[T: Ord] Ord for []T
+    /** One pass, one `compare` per position: the first position that is not `Equal` decides, and
+     * all-tied falls through to the lengths, exactly as `lt` reads them.
+     */
+    override compare(self, rhs: Self) -> Order
+        val n = if self.len < rhs.len then self.len else rhs.len
+
+        for i in 0..<n
+            val o = self[i].compare(rhs[i])
+            if o != Order.Equal then return o
+
+        if self.len < rhs.len then Order.Less elif rhs.len < self.len then Order.Greater else Order.Equal
+    end compare
 
 /** Every array of an orderable element, delegating to the slice exactly as `Eq` does. Two arrays of
  * one type have one length, so the length test the slice ends on can never decide here.
@@ -470,6 +537,7 @@ impl[const N: usize, T: PartialOrd] PartialOrd for [N]T
     le(self, rhs: Self) -> bool = self[..] <= rhs[..]
 
 impl[const N: usize, T: Ord] Ord for [N]T
+    override compare(self, rhs: Self) -> Order = self[..].compare(rhs[..])
 
 /** Mixed with the same FNV prime the tuple's hash uses, so that position matters: `[1, 2]` and
  * `[2, 1]` are different keys, where a plain XOR would make them one. **The length is mixed in

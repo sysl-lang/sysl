@@ -3506,7 +3506,8 @@ print(n * Point(1, 2))
 The two prefix rows take no result parameter: negation and complement are closed operations on the
 type they are written for. `Eq` and `PartialOrd` stay homogeneous for a different reason: a comparison
 across two types would have no defined promise about reflexivity and transitivity. `Ord`, the total
-order, is no operator's trait: it declares nothing and is the promise a sort or a `max` asks for.
+order, is no operator's trait: it is the promise a sort or a `max` asks for, and declares one member
+of its own with a default, `compare`.
 
 **Two more traits sit beside these and have no operator**: [`Zero`](/library/math/) and `One`, each
 declaring a single member with no receiver — `zero() -> Self` and `one() -> Self`. They are here
@@ -3742,7 +3743,7 @@ by the rule that a result is not a selector.
 
 **Ordering is two traits, as in Rust.** `PartialOrd` declares `lt` and `le`, and the four ordering
 operators call them: `a < b` is `lt(a, b)`, `a > b` is `lt(b, a)`, `a <= b` is `le(a, b)` and
-`a >= b` is `le(b, a)`. `Ord: PartialOrd` declares nothing; it is the promise that the order is
+`a >= b` is `le(b, a)`. `Ord: PartialOrd` adds no comparison; it is the promise that the order is
 **total** — of `a < b`, `a == b` and `a > b`, exactly one holds — which is what a sort, a binary
 search, a heap and the free `max` need, since each goes wrong on a pair that is not ordered.
 
@@ -3806,6 +3807,29 @@ print(Reading(1.0) <= Reading(1.0), hole <= Reading(1.0), hole >= Reading(1.0))
 
 ```output
 true false false
+```
+
+**`Ord` provides `compare`, the three-way answer**: an [`Order`](/library/cmp/) — `Less`, `Equal` or
+`Greater` — from two `lt`s by default. Every `Ord` type has it, the built-ins included, and a type
+with a cheaper answer writes `override compare` in the same `impl Ord` block as its `lt`: the block's
+`lt` and `le` are filed as its `PartialOrd`, and what is `Ord`'s own stays on `Ord`. A block holding
+`compare` alone stands over a `PartialOrd` written or derived beside it.
+
+```sysl
+struct Version
+    major: int
+    minor: int
+
+impl Ord for Version
+    lt(self, rhs: Self) -> bool = self.compare(rhs) == Order.Less
+
+    override compare(self, rhs: Self) -> Order = self.major.compare(rhs.major).`then`(self.minor.compare(rhs.minor))
+
+print(Version(1, 2) < Version(1, 3), Version(2, 0).compare(Version(1, 9)), 4.compare(4), "a".compare("b"))
+```
+
+```output
+true Greater Equal Less
 ```
 
 `a != b` is `!eq(a, b)`; **no ordering is a negation**, which is what keeps a partial order right.
