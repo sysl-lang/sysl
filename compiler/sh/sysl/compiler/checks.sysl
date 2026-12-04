@@ -876,6 +876,13 @@ private ref_call(a: &Analysis, u: *Untouched, reach: &Reacher, known: Set[string
 
         val written = if closures.is_empty() then None else closure_writes_under(a, closures, w.keys)
 
+        if written.is_some() && w.over != ""
+            a.fault(scope, e.span, asked_binding_said(w) + s"this call runs a closure that writes " +
+                    s"'${written.unwrap()}'" + asked_binding_advice())
+            a.ref_refusals.push(e.span.start)
+            return
+        end if
+
         if written.is_some()
             a.fault(scope, e.span, s"'${w.name}' is a 'ref' standing on storage this call could " +
                     s"release, since a closure it runs writes '${written.unwrap()}' — so the name could " +
@@ -932,6 +939,12 @@ private ref_call(a: &Analysis, u: *Untouched, reach: &Reacher, known: Set[string
                     what = s"'${qualified_name(origin)}' may write a '${type_show(t)}'"
                 end if
 
+                if w.over != ""
+                    a.fault(scope, e.span, asked_binding_said(w) + s"it lies in a '${type_show(t)}', and " +
+                            what + asked_binding_advice())
+                    return
+                end if
+
                 if w.view_of != ""
                     a.fault(scope, e.span, s"'${w.name}' is a view borrowed from '${w.view_of}', " +
                             s"held in a '${type_show(t)}', and $what — which could free what " +
@@ -947,6 +960,17 @@ private ref_call(a: &Analysis, u: *Untouched, reach: &Reacher, known: Set[string
                 return
             end if
 end ref_call
+
+// How a refusal for a name a pattern over a place bound and asked `is_unique` begins and ends
+// (`place.sysl`'s `watch_binding`): the answer is about the reference in the place, so nothing between
+// the match and the question may put another one there.
+private asked_binding_said(w: RefWatch) -> string =
+    s"'${w.name}' names what '${w.over}' holds and is asked whether it is the only reference, so " +
+    "nothing before the question may write the place; "
+
+private asked_binding_advice() -> string =
+    " — so the place might hold another reference by the time it is asked. Ask before the call, or " +
+    "make the call before the match"
 
 private only_body(name: string) -> Buf[string]
     var out: Buf[string] = buf()

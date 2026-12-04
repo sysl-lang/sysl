@@ -823,6 +823,10 @@ struct RefWatch
     // body never lets that out. Empty, and `Unknown`, otherwise.
     slot: string
     slot_ty: Type
+
+    // Where the name is not a `ref` but one a pattern over a place bound and asked `is_unique`
+    // (`watch_binding`): the place as a diagnostic spells it, which a refusal names. Empty otherwise.
+    over: string
 end RefWatch
 
 // Files a `ref` just bound, where anything another name could reach holds the storage it stands in.
@@ -860,7 +864,7 @@ watch_ref(cx: &Analyzer, span: Span, name: string, place: TExpr)
     if types.is_empty() then return
 
     cx.an.ref_watches.push(RefWatch(cx.watch_key(), name, types, span.end, None, cx.locals.len() - 1,
-                                    "", ref_hazards(cx, place), "", Unknown, buf(), slot, slot_ty))
+                                    "", ref_hazards(cx, place), "", Unknown, buf(), slot, slot_ty, ""))
 end watch_ref
 
 // The types whose values hold the owning steps a `ref` over `place` goes through: for a field the
@@ -1093,8 +1097,84 @@ note_counted_address(cx: &Analyzer, span: Span, place: TExpr)
         through_call = placed_by(cx, step).is_some()
         at = step_before(cx, step)
 
-    cx.ptr_addrs.push(PtrAddr(span, hazards, strands))
+    cx.ptr_addrs.push(PtrAddr(span, hazards, strands, "", ""))
 end note_counted_address
+
+// The address a name a pattern bound out of `over` is followed as (`place_binding.sysl`): the name
+// names what the place holds, so the place itself is a step it stands through, and replacing it --
+// or a step it lies in by value, down to the first pointer -- lets go of what the name names. A place
+// nothing can write -- a `val`, a parameter, with no owning step on its path -- answers nothing,
+// unless `inherited`, where the place lies in one an outer pattern bound and the caller adds that
+// place's steps.
+binding_addr(cx: &Analyzer, over: TExpr, binding: string, shown: string, inherited: bool) -> Option[PtrAddr]
+    var hazards = ref_hazards(cx, over)
+
+    if !inherited && hazards.is_empty() && read_only_storage(cx, over) then return None
+
+    val own = place_key(cx, over)
+
+    if own.is_some() && !holds_string(hazards, own.unwrap()) then hazards.push(own.unwrap())
+
+    var strands = hazards.copy()
+    var below = true
+    var at: Option[TExpr] = Some(over)
+    var through_call = false
+
+    while at.is_some()
+        val step = at.unwrap()
+        val ty = texpr_type(step)
+        val pointer = repr(ty) match
+            Ptr(_, _, _) -> true
+            _ -> false
+
+        if pointer
+            below = false
+        else
+            val k = place_key(cx, step)
+
+            if below && k.is_some() && !holds_string(strands, k.unwrap()) then strands.push(k.unwrap())
+            if owning_step(ty) || (through_call && holds_storage(ty)) then below = true
+        end if
+
+        through_call = placed_by(cx, step).is_some()
+        at = step_before(cx, step)
+
+    if hazards.is_empty() && strands.is_empty() then return None
+
+    Some(PtrAddr(over.span, hazards, strands, binding, shown))
+end binding_addr
+
+// Files a name a pattern bound out of `over` and asked `is_unique` as a `ref` over the place is
+// filed (`watch_ref`), live over `start..<last`: a call there that may write a value the place lies in
+// by another name is refused, so the place still holds the reference wherever the name is asked about
+// it. The place's own slot is among what it stands through.
+watch_binding(cx: &Analyzer, name: string, shown: string, over: TExpr, keys: Buf[string], start: usize,
+              last: usize)
+    var types = ref_holders(cx, over)
+    val holder = step_holder(cx, over)
+    var slot = ""
+    var slot_ty = Unknown
+
+    if holder.is_some() then add_type(&types, holder.unwrap())
+
+    *over.kind match
+        TDeref(operand, _) -> repr(texpr_type(operand)) match
+            Ptr(_, _, _) -> add_type(&types, underlying(texpr_type(over)))
+            _ -> ()
+        TGlobal(_, ty, _) -> add_type(&types, underlying(ty))
+        TLoad(local, ty) ->
+            if !holders_have(types, underlying(ty))
+                slot = local
+                slot_ty = underlying(ty)
+
+            add_type(&types, underlying(ty))
+        _ -> ()
+
+    if types.is_empty() then return
+
+    cx.an.ref_watches.push(RefWatch(cx.watch_key(), name, types, start, Some(last), cx.locals.len(), "", keys,
+                                    "", Unknown, buf(), slot, slot_ty, shown))
+end watch_binding
 
 // Files a call on a receiver (`kind` 0 for a `@relocates` member, 1 for a `*self` one) or an
 // assignment (2), by the place it acts on.

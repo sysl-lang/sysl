@@ -1,0 +1,303 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+
+// **A name a pattern binds out of a place names what that place holds** (`reference/memory.md § A
+// pattern over a place names what it holds`). `self.slot match Some(r) -> …` lends `r` the reference
+// in `self.slot` rather than making it a second holder: `r.is_unique()` asks about the reference in
+// the slot, and the match takes no count of its own wherever the count elisions can see that nothing
+// lets go of it (`plus0_locals.sysl`).
+//
+// The place is a local, module storage, a field or an element of one, or what a pointer points at --
+// what an assignment could name. A pattern over a value made for the match (a call's answer, a
+// temporary) binds names that hold their own counts, as every other local does.
+//
+// Three checks read what this file finds:
+//
+// - **the place may not be written while the name is still used after the write**
+//   (`counted_pointers.sysl`): the name is followed as a `*T` taken by `&` is, from the match to its
+//   last use on every path, and an assignment to the place or to a step it lies in, a `*self` call on
+//   one, or a `@relocates` call on the container it lies in is refused before such a use;
+// - **`r.is_unique()` is asked of the place** (`unique_place.sysl`): a binding out of a parameter is
+//   lent through that parameter and refused, as the parameter is;
+// - **nothing between the match and the question may write the place by another name**
+//   (`place.sysl`'s `watch_binding`, asked by `checks.sysl`'s `check_ref_calls` as a `ref` is), so the
+//   place still holds the reference wherever it is asked, and the answer counts the place's share and
+//   the name's own where the name took one (`emit_box.sysl`'s `gen_is_unique`).
+
+// Whether `x` names storage: a local, module storage, what a pointer or a place call points at, or a
+// field or an element of one of those.
+names_a_place(x: TExpr) -> bool = *x.kind match
+    TLoad(_, _) -> true
+    TGlobal(_, _, _) -> true
+    TDeref(_, _) -> true
+    TField(r, _, _) -> names_a_place(r)
+    TIndex(r, _, _) -> names_a_place(r)
+    _ -> false
+
+// Every name a pattern binds, with its type, nested patterns and `@` names included.
+pattern_bindings(p: TPattern, out: *Buf[(string, Type)]) -> unit = p match
+    TBindPattern(name, ty) -> out.push((name, ty))
+    TAtPattern(name, inner) ->
+        out.push((name, tpattern_type(*inner)))
+        pattern_bindings(*inner, out)
+    TVariantPattern(_, _, args) ->
+        for item in args
+            pattern_bindings(item, out)
+    TStructPattern(_, args) ->
+        for item in args
+            pattern_bindings(item, out)
+    TDerefPattern(_, inner) -> pattern_bindings(*inner, out)
+    _ -> ()
+
+private struct BoundSink
+    over: Map[string, TExpr]
+    names: Set[string]
+end BoundSink
+
+private bound_sink(body: TBlock) -> &BoundSink
+    val out: &BoundSink = BoundSink(map(), set())
+
+    walk_block_stmts(body, expr_walk(true, x -> note_bound(out, x)))
+    out
+end bound_sink
+
+// Each name a pattern over a place binds in `body`, with the place it was matched against.
+place_bindings_of(body: TBlock) -> Map[string, TExpr] = bound_sink(body).over
+
+// The names alone, which is what the lowering asks.
+place_bound_set(body: TBlock) -> Set[string] = bound_sink(body).names
+
+private note_bound(out: &BoundSink, x: TExpr) = *x.kind match
+    TMatch(scrutinee, arms, _) ->
+        if names_a_place(scrutinee)
+            for arm in arms
+                for p in arm.patterns
+                    note_names(out, p, scrutinee)
+    TIf(cond, _, _, _) -> note_terms(out, cond)
+    TWhile(cond, _, _, _) -> note_terms(out, cond)
+    _ -> ()
+
+private note_terms(out: &BoundSink, cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, patterns, _) ->
+                if names_a_place(subject)
+                    for p in patterns
+                        note_names(out, p, subject)
+            TCondTest(_) -> ()
+end note_terms
+
+private note_names(out: &BoundSink, p: TPattern, over: TExpr)
+    var names: Buf[(string, Type)] = buf()
+
+    pattern_bindings(p, &names)
+
+    for item in names
+        out.over.put(item.0, over)
+        out.names.add(item.0)
+end note_names
+
+// A place as a diagnostic spells it: `self.slot`, `o`, `*head`, `b[…]`.
+shown_place(x: TExpr) -> string = *x.kind match
+    TLoad(name, _) -> shown_local(name)
+    TGlobal(symbol, _, _) -> last_segment(qualified_name(symbol))
+    TDeref(operand, _) -> *operand.kind match
+        TCall(_, args, _, _) ->
+            if args.is_empty() then "the element" else *args[0].kind match
+                TAddrOf(inner, _) -> s"${shown_place(inner)}[…]"
+                _ -> s"${shown_place(args[0])}[…]"
+        _ -> s"*${shown_place(operand)}"
+    TField(r, i, _) -> s"${shown_receiver(r)}.${field_named(texpr_type(r), i)}"
+    TIndex(r, _, _) -> s"${shown_place(r)}[…]"
+    _ -> "the place matched"
+
+// A receiver a field is read through is written without its `*`: `self.slot`, not `(*self).slot`,
+// whether it is a pointer or a reference.
+private shown_receiver(r: TExpr) -> string = *r.kind match
+    TDeref(operand, _) -> *operand.kind match
+        TCall(_, _, _, _) -> shown_place(r)
+        _ -> shown_place(operand)
+    _ -> shown_place(r)
+
+private field_named(t: Type, i: int) -> string = object_type(t) match
+    Struct(d) -> if i >= 0 && usize(i) < d.fields.len() then d.fields[usize(i)].0 else s"$i"
+    _ -> s"$i"
+
+// -- the addresses the pointer check follows --------------------------------------------------------
+
+// What one stretch of a body asks of the names a pattern bound: the first position it reaches, each
+// `is_unique` asked of one of `names`, and every loop in it.
+private struct RegionScan
+    names: Buf[string]
+    seen: bool
+    first: usize
+    asks: Buf[(string, Span)]
+    loops: Buf[Span]
+end RegionScan
+
+private struct AddrSink
+    cx: &Analyzer
+    addrs: Buf[PtrAddr]
+    index: Map[string, usize]
+end AddrSink
+
+// Files every name a pattern over a place binds in `block` as an address the pointer check follows
+// (`counted_pointers.sysl`), appended to `addrs`, and answers each name's index among them. A name
+// asked `is_unique` is also watched from its arm's first position to its last question
+// (`watch_binding`).
+place_binding_addrs(cx: &Analyzer, block: TBlock, addrs: Buf[PtrAddr]) -> Map[string, usize]
+    val sink: &AddrSink = AddrSink(cx, addrs, map())
+
+    walk_block_stmts(block, expr_walk(false, x -> note_addrs(sink, x)))
+    sink.index
+end place_binding_addrs
+
+private note_addrs(sink: &AddrSink, x: TExpr) = *x.kind match
+    TMatch(scrutinee, arms, _) ->
+        if names_a_place(scrutinee)
+            for arm in arms
+                val scan = region_scan(arm_names(sink, arm.patterns))
+
+                if scan.names.is_empty() then continue
+
+                val v = scan_walk(scan)
+
+                if arm.guard.is_some() then walk_texpr(arm.guard.unwrap(), v)
+
+                walk_block_stmts(arm.body, v)
+                file_names(sink, scrutinee, scan)
+            end for
+        end if
+    TIf(cond, then_block, _, _) -> addr_terms(sink, cond, then_block.stmts, then_block.result)
+    TWhile(cond, body, _, _) -> addr_terms(sink, cond, body, None)
+    _ -> ()
+
+private addr_terms(sink: &AddrSink, cond: Buf[TCondTerm], stmts: Buf[TStmt], result: Option[TExpr])
+    for k in 0..<cond.len()
+        cond[k] match
+            TCondIs(subject, patterns, _) ->
+                if !names_a_place(subject) then continue
+
+                val scan = region_scan(arm_names(sink, patterns))
+
+                if scan.names.is_empty() then continue
+
+                val v = scan_walk(scan)
+
+                for j in k + 1..<cond.len()
+                    cond[j] match
+                        TCondTest(c) -> walk_texpr(c, v)
+                        TCondIs(s, _, _) -> walk_texpr(s, v)
+
+                walk_stmts(stmts, v)
+
+                if result.is_some() then walk_texpr(result.unwrap(), v)
+
+                file_names(sink, subject, scan)
+            TCondTest(_) -> ()
+end addr_terms
+
+// The names the patterns bind whose values hold a count: a name holding none frees nothing.
+private arm_names(sink: &AddrSink, patterns: Buf[TPattern]) -> Buf[string]
+    var all: Buf[(string, Type)] = buf()
+
+    for p in patterns
+        pattern_bindings(p, &all)
+
+    var out: Buf[string] = buf()
+
+    for item in all
+        if contains_counted(underlying(item.1)) && !holds_string(out, item.0) then out.push(item.0)
+
+    out
+end arm_names
+
+private region_scan(names: Buf[string]) -> &RegionScan = RegionScan(names, false, 0, buf(), buf())
+
+private scan_walk(scan: &RegionScan) -> &TWalk = expr_walk(false, x -> scan_node(scan, x))
+
+private scan_node(scan: &RegionScan, x: TExpr)
+    if !scan.seen || x.span.start < scan.first
+        scan.seen = true
+        scan.first = x.span.start
+
+    *x.kind match
+        TIsUnique(value) -> *value.kind match
+            TLoad(name, _) -> if holds_string(scan.names, name) then scan.asks.push((name, x.span))
+            _ -> ()
+        TWhile(_, _, _, _) -> scan.loops.push(x.span)
+        TDoWhile(_, _, _, _) -> scan.loops.push(x.span)
+        TLoop(_, _) -> scan.loops.push(x.span)
+        TFor(_, _, _, _, _, _, _, _) -> scan.loops.push(x.span)
+        TCFor(_, _, _, _, _, _) -> scan.loops.push(x.span)
+        TForEach(_, _, _, _, _, _) -> scan.loops.push(x.span)
+        TIterate(_, _, _, _, _, _, _, _) -> scan.loops.push(x.span)
+        _ -> ()
+end scan_node
+
+// Files each name of `scan` as an address into `over`. A place reached from a name an outer pattern
+// bound out of a place lies in that place too, so it inherits the outer place's steps.
+private file_names(sink: &AddrSink, over: TExpr, scan: &RegionScan)
+    val shown = shown_place(over)
+    val root = root_binding(over)
+    val outer = if root.is_some() then sink.index.get(root.unwrap()) else None
+
+    for name in scan.names
+        var made = binding_addr(sink.cx, over, name, shown, outer.is_some())
+
+        if outer.is_some()
+            val o = sink.addrs[outer.unwrap()]
+            var hazards: Buf[string] = buf()
+            var strands: Buf[string] = buf()
+
+            if made.is_some()
+                hazards = made.unwrap().hazards.copy()
+                strands = made.unwrap().strands.copy()
+
+            for h in o.hazards
+                if !holds_string(hazards, h) then hazards.push(h)
+
+            for s in o.strands
+                if !holds_string(strands, s) then strands.push(s)
+
+            made = Some(PtrAddr(over.span, hazards, strands, name, o.over))
+        end if
+
+        if made.is_none() then continue
+
+        sink.index.put(name, sink.addrs.len())
+        sink.addrs.push(made.unwrap())
+        watch_asked(sink, over, made.unwrap(), name, scan)
+end file_names
+
+// The local a place is reached from, through fields, elements and dereferences.
+private root_binding(x: TExpr) -> Option[string] = *x.kind match
+    TLoad(name, _) -> Some(name)
+    TField(r, _, _) -> root_binding(r)
+    TIndex(r, _, _) -> root_binding(r)
+    TDeref(r, _) -> root_binding(r)
+    _ -> None
+
+// A name asked `is_unique` holds the place still from its arm's first position to the end of its last
+// question -- or of the loop around a question, which comes round to it again.
+private watch_asked(sink: &AddrSink, over: TExpr, a: PtrAddr, name: string, scan: &RegionScan)
+    var last: usize = 0
+
+    for ask in scan.asks
+        if ask.0 != name then continue
+
+        var upto = ask.1.end
+
+        for l in scan.loops
+            if l.start <= ask.1.start && ask.1.end <= l.end && l.end > upto then upto = l.end
+
+        if upto > last then last = upto
+    end for
+
+    if last == 0 then return
+
+    watch_binding(sink.cx, shown_local(name), a.over, over, a.hazards, scan.first, last)
+end watch_asked

@@ -34,16 +34,25 @@ import sysl.container.{Map, map}
 // One `&place` whose path goes through storage that can move or be let go of: where it was written,
 // the steps a `@relocates` or `*self` call on which strands it (`hazards`), and the places whose
 // overwriting or release strands it (`strands`).
+//
+// **A name a pattern over a place bound is followed the same way** (`place_binding.sysl`): it names
+// what the place holds, so what would strand a pointer into the place leaves the name naming freed
+// memory. `binding` is that name and `over` the place as a diagnostic spells it; both are empty for
+// an `&`. Every read of the name is a use of it, and a copy of it is a holder of its own.
 struct PtrAddr
     span: Span
     hazards: Buf[string]
     strands: Buf[string]
+    binding: string
+    over: string
 end PtrAddr
 
 // Something that can strand a pointer: a call on a receiver (`kind` 0 for a `@relocates` member,
 // 1 for a `*self` one), an assignment (2), the end of the block a local was declared in (3), or a
 // call handing the place to a function that may move it (4: `member` is the callee and `arg` the
-// position it is handed at, and whether it strands anything is asked once every body is typed).
+// position it is handed at, and whether it strands anything is asked once every body is typed), or a
+// `*self` call on a receiver that is already a pointer (5), which strands only a name a pattern over
+// a place bound.
 // `key` is the place it acts on, spelled as `place_key` spells it.
 struct PtrMove
     span: Span
@@ -102,6 +111,9 @@ private struct PtrWalk
     // Whether a struct or an enum with no type arguments may hold a pointer, by `<depth>|<name>`
     // (`holds_pointer_at`).
     holds: Map[string, bool]
+
+    // Each name a pattern over a place bound, by its index among `addrs`.
+    bound: Map[string, usize]
 end PtrWalk
 
 // What an expression comes to: the state after it, the pointers its value may be, and the pointers
@@ -114,9 +126,12 @@ end PtrVal
 
 // Every use of a stranded pointer in one body, refused once each.
 check_counted_pointers(cx: &Analyzer, block: TBlock)
-    if cx.ptr_addrs.is_empty() then return
+    val addrs = cx.ptr_addrs.copy()
+    val bound = place_binding_addrs(cx, block, addrs)
 
-    val w: &PtrWalk = PtrWalk(cx.ptr_addrs, cx.ptr_moves, buf(), buf(), buf(), 0, buf(), buf(), cx, map())
+    if addrs.is_empty() then return
+
+    val w: &PtrWalk = PtrWalk(addrs, cx.ptr_moves, buf(), buf(), buf(), 0, buf(), buf(), cx, map(), bound)
 
     seq_flow(w, block.stmts, block.result, live_flow())
 end check_counted_pointers
@@ -315,6 +330,14 @@ private apply_move(w: &PtrWalk, f: PtrFlow, m: PtrMove) -> PtrFlow
             if gone_of(f, x).is_some() || has_fact_gone(gone, x) || !strands(w.addrs[x / 2], m) then
                 continue
 
+            // A callee handed the place is asked only about pointers: a name a pattern bound keeps
+            // the count the lowering gives it there (`plus0_locals.sysl`).
+            if m.kind == 4 && w.addrs[x / 2].binding != "" then continue
+
+            // A `*self` call through a pointer receiver strands only what a pattern bound: a pointer
+            // or a `ref` into the storage holds no owning step that call could replace.
+            if m.kind == 5 && w.addrs[x / 2].binding == "" then continue
+
             if m.kind == 4
                 if !has_maybe(maybe, x, m)
                     maybe.push((x, m))
@@ -342,7 +365,7 @@ end has_fact_gone
 // place to a callee -- moves what lies in it, so a step at or inside it is reached; an assignment and
 // a release reach only what replacing that one place lets go of.
 private strands(a: PtrAddr, m: PtrMove) -> bool
-    if m.kind <= 1 || m.kind == 4
+    if m.kind <= 1 || m.kind == 4 || m.kind == 5
         val inside = s"${m.key}/"
 
         for h in a.hazards
@@ -367,7 +390,7 @@ private use_facts(w: &PtrWalk, at: Span, facts: Buf[(usize, string)], f: PtrFlow
         val g = gone_of(f, item.0)
 
         if g.is_some()
-            tell(w, at, item.1, g.unwrap())
+            tell(w, at, item.1, g.unwrap(), w.addrs[item.0 / 2])
             continue
         end if
 
@@ -402,13 +425,17 @@ private pointer_said(via: string, holds: bool, into: string) -> string
     if holds then s"$name holds a pointer $into" else s"$name is a pointer $into"
 end pointer_said
 
-private tell(w: &PtrWalk, at: Span, via: string, m: PtrMove)
+private tell(w: &PtrWalk, at: Span, via: string, m: PtrMove, a: PtrAddr)
     val where = if m.kind == 3 then at else m.span
 
     for s in w.told
         if s.start == where.start && s.end == where.end then return
 
     w.told.push(where)
+
+    if a.binding != ""
+        tell_binding(w, where, m, a)
+        return
 
     val holds = holds_one(w, via)
     val owner = shown_local(m.key)
@@ -437,8 +464,24 @@ private tell(w: &PtrWalk, at: Span, via: string, m: PtrMove)
                        s"block, or declare '$owner' in a block that holds the pointer's uses too")
 end tell
 
+// A name a pattern over a place bound, used after what it names could have been let go of. The
+// refusal stands on the write, and names the binding and the place.
+private tell_binding(w: &PtrWalk, where: Span, m: PtrMove, a: PtrAddr)
+    val name = shown_local(a.binding)
+    val head = s"'$name' was bound by a pattern over '${a.over}' and names what it holds, and "
+    val tail = s", while '$name' is used after it — so '$name' would name freed memory. Finish with " +
+               s"'$name' first, or give it a reference of its own before: 'val kept = $name'"
+
+    m.kind match
+        0 -> w.cx.fault(where, head + s"'${m.member}' could move or give up the storage it lies in, " +
+                        "since it is '@relocates'" + tail)
+        2 -> w.cx.fault(where, head + "this assignment would release it" + tail)
+        _ -> w.cx.fault(where, head + "this call could release it, since a '*self' method may write " +
+                        "its receiver" + tail)
+end tell_binding
+
 // A local's name as written: a unique name is the name, or the name and a `.` and a number.
-private shown_local(unique: string) -> string
+shown_local(unique: string) -> string
     val b = unique.bytes
     var i = b.len
 
@@ -765,7 +808,7 @@ private addr_at(w: &PtrWalk, e: TExpr) -> Option[usize]
     for i in 0..<w.addrs.len()
         val a = w.addrs[i]
 
-        if a.span.start == e.span.start && a.span.end == e.span.end then return Some(i)
+        if a.binding == "" && a.span.start == e.span.start && a.span.end == e.span.end then return Some(i)
 
     None
 end addr_at
@@ -781,7 +824,7 @@ private call_moves(w: &PtrWalk, e: TExpr, f: PtrFlow) -> PtrFlow
     var g = f
 
     for m in w.moves
-        if m.kind <= 1 && m.span.start == e.span.start && m.span.end == e.span.end then
+        if (m.kind <= 1 || m.kind == 5) && m.span.start == e.span.start && m.span.end == e.span.end then
             g = apply_move(w, g, m)
 
     g
@@ -791,9 +834,14 @@ private expr_flow(w: &PtrWalk, e: TExpr, f: PtrFlow) -> PtrVal
     val out = *e.kind match
         TLoad(unique, ty) ->
             var facts: Buf[(usize, string)] = buf()
+            var named: Buf[(usize, string)] = buf()
 
+            // A name a pattern over a place bound is used wherever it is read, and what it is copied
+            // into holds a count of its own, so its own address goes no further.
             for x in held_of(f, unique)
-                facts.push((x, unique))
+                if w.addrs[x / 2].binding == unique then named.push((x, unique)) else facts.push((x, unique))
+
+            if !named.is_empty() then use_facts(w, e.span, named, f)
 
             if is_pointer(ty) then return val_of(f, facts)
 
@@ -1012,7 +1060,7 @@ private term_flow(w: &PtrWalk, term: TCondTerm, f: PtrFlow) -> PtrFlow = term ma
         for p in patterns
             pattern_names(p, &names)
 
-        bind_names(v.flow, names, all_facts(v))
+        bind_places(w, bind_names(v.flow, names, all_facts(v)), names)
 
 // The branch not taken is left from wherever a condition failed, which is after any of its terms.
 private if_flow(w: &PtrWalk, cond: Buf[TCondTerm], then_block: TBlock, else_block: Option[TBlock],
@@ -1058,7 +1106,7 @@ private match_flow(w: &PtrWalk, scrutinee: TExpr, arms: Buf[TArm], f: PtrFlow) -
         for p in arm.patterns
             pattern_names(p, &names)
 
-        var a = bind_names(into, names, bound)
+        var a = bind_places(w, bind_names(into, names, bound), names)
 
         if arm.guard.is_some()
             a = use_value(w, arm.guard.unwrap(), a)
@@ -1087,6 +1135,30 @@ private bind_names(f: PtrFlow, names: Buf[string], facts: Buf[(usize, string)]) 
 
     g
 end bind_names
+
+// Each of `names` a pattern over a place bound names what the place holds from here on: a fresh
+// address, whatever an earlier turn's binding of it came to.
+private bind_places(w: &PtrWalk, f: PtrFlow, names: Buf[string]) -> PtrFlow
+    var g = f
+
+    for n in names
+        val i = w.bound.get(n)
+
+        if i.is_none() then continue
+
+        g = refresh(g, i.unwrap())
+
+        var mine: Buf[(usize, string)] = buf()
+
+        for x in held_of(g, n)
+            if x / 2 != i.unwrap() then mine.push((x, n))
+
+        mine.push((2 * i.unwrap(), n))
+        g = set_held(g, n, mine)
+    end for
+
+    g
+end bind_places
 
 // A run of statements in a scope of its own that also holds `names`, let go of where it ends.
 private scoped_flow(w: &PtrWalk, names: Buf[string], stmts: Buf[TStmt], result: Option[TExpr],

@@ -1,5 +1,7 @@
 module sh.sysl.compiler
 
+import sysl.container.Map
+
 // **Which places `r.is_unique()` may be asked of** (`memory.md § Asking whether a reference is the only
 // one`).
 //
@@ -10,8 +12,9 @@ module sh.sysl.compiler
 // still read afterwards. A true answer there would let the callee write an object its caller still
 // reads. So the question is asked of a **place that holds a count of its own**, never of a lent value:
 //
-// - a local -- a `var`, a `val`, a `ref`, a name a pattern or a `for` bound -- and anything reached
-//   from one through fields, elements and references;
+// - a local -- a `var`, a `val`, a `ref`, a name a `for` or a pattern over a value bound -- and
+//   anything reached from one through fields, elements and references;
+// - a name a pattern over a place bound, which is asked as that place (`place_binding.sysl`);
 // - module storage, and anything reached from it;
 // - anything reached through a raw pointer or a view, at any depth: a field through `*self`, the
 //   place a `*&T` parameter points at, an element of a `Buf`. The pointer says where the place is,
@@ -36,13 +39,19 @@ private check_unique_in(a: &Analysis, f: TFunc)
     val scope = func_home(a, f.name)
     val an = a
     val fn = f
+    val over = place_bindings_of(f.body)
 
-    walk_block_stmts(f.body, expr_walk(true, x -> one_unique(an, fn, scope, x)))
+    walk_block_stmts(f.body, expr_walk(true, x -> one_unique(an, fn, over, scope, x)))
 end check_unique_in
 
-private one_unique(a: &Analysis, f: TFunc, scope: Scope, x: TExpr) = *x.kind match
-    TIsUnique(place) -> asked_of(f, place) match
-        AskedLent(name) -> a.fault(scope, x.span, unique_of_lent(name))
+private one_unique(a: &Analysis, f: TFunc, over: Map[string, TExpr], scope: Scope, x: TExpr) = *x.kind match
+    TIsUnique(place) -> asked_of(f, over, place) match
+        AskedLent(name) ->
+            val bound = *place.kind match
+                TLoad(b, _) -> if over.has(b) then shown_local(b) else ""
+                _ -> ""
+
+            a.fault(scope, x.span, if bound == "" then unique_of_lent(name) else unique_of_lent_bound(bound, name))
         AskedValue -> a.fault(scope, x.span, unique_of_value())
         AskedPlace -> ()
     _ -> ()
@@ -55,20 +64,24 @@ private enum Asked
     AskedValue
 end Asked
 
-private asked_of(f: TFunc, x: TExpr) -> Asked = *x.kind match
-    TLoad(name, _) -> if is_parameter(f, name) then AskedLent(name) else AskedPlace
+// **A name a pattern over a place bound is asked as that place** (`place_binding.sysl`): it names what
+// the place holds, so one bound out of a parameter is lent through the parameter.
+private asked_of(f: TFunc, over: Map[string, TExpr], x: TExpr) -> Asked = *x.kind match
+    TLoad(name, _) -> over.get(name) match
+        Some(place) -> asked_of(f, over, place)
+        None -> if is_parameter(f, name) then AskedLent(name) else AskedPlace
     TGlobal(_, _, _) -> AskedPlace
-    TField(r, _, _) -> asked_through(f, r)
-    TIndex(r, _, _) -> asked_through(f, r)
-    TDeref(r, _) -> asked_through(f, r)
+    TField(r, _, _) -> asked_through(f, over, r)
+    TIndex(r, _, _) -> asked_through(f, over, r)
+    TDeref(r, _) -> asked_through(f, over, r)
     _ -> AskedValue
 
 // A step from `r` to a part of it or to what it points at. Storage reached through a raw pointer or
 // a view is a place of its own, whoever holds the pointer.
-private asked_through(f: TFunc, r: TExpr) -> Asked = repr(texpr_type(r)) match
+private asked_through(f: TFunc, over: Map[string, TExpr], r: TExpr) -> Asked = repr(texpr_type(r)) match
     Ptr(_, _, _) -> AskedPlace
     Slice(_, _) -> AskedPlace
-    _ -> asked_of(f, r)
+    _ -> asked_of(f, over, r)
 
 private is_parameter(f: TFunc, name: string) -> bool
     for item in f.params
@@ -83,6 +96,14 @@ unique_of_lent(name: string) -> string =
     "takes no count, so the reference its caller holds would not be counted. Ask a place that holds " +
     "a count of its own: a field reached through '*self' or through a pointer to the place, or a " +
     "'var' the reference is copied into"
+
+// What asking a name a pattern bound out of a parameter is told.
+unique_of_lent_bound(bound: string, name: string) -> string =
+    s"'is_unique' counts the references to an object, and '$bound' was bound by a pattern over what the " +
+    s"parameter '$name' holds, so it names what the parameter holds — lent, with no count of its own, " +
+    "so the reference its caller holds would not be counted. Ask a place that holds a count of its own: " +
+    "a field reached through '*self' or through a pointer to the place, or a 'var' the reference is " +
+    "copied into"
 
 // What asking a value in no place is told.
 unique_of_value() -> string =

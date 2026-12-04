@@ -5355,8 +5355,10 @@ print(s.top.n, t.top.n)
 
 The places that may be asked:
 
-- **a local** — a `val`, a `var`, a `ref`, a name a pattern or a `for` bound, a closure's capture —
-  and a field or an element reached from one;
+- **a local** — a `val`, a `var`, a `ref`, a name a `for` bound, a closure's capture — and a field or
+  an element reached from one;
+- **a name a pattern over a place bound**, which asks that place
+  ([below](#a-pattern-over-a-place-names-what-it-holds));
 - **module storage**, and what is reached from it;
 - **anything reached through a `*T` or a view**, at any depth: a field through `*self`, the place a
   `*&T` parameter points at, an element of a `Buf` or of a `[]&T`. The pointer says where the place
@@ -5415,7 +5417,8 @@ What counts as another holder:
   it into a second holder.
 - **A view into the object** — a slice of an array it holds in place — owns a share of it, and makes
   the answer `false`.
-- **A lent name does not**: an argument a callee is reading, a `ref`, a pointer into the object. A
+- **A lent name does not**: an argument a callee is reading, a `ref`, a pointer into the object, a
+  name a pattern over a place bound. A
   `true` answer says nothing else *holds* the object, which is what makes writing it in place safe
   for every other holder there could have been.
 
@@ -5428,6 +5431,150 @@ never lent across threads without a count, and nothing weakens one.
 heap does, and stays in the frame when it is asked; a count that would otherwise
 [not be taken](#a-count-that-would-be-taken-and-given-straight-back-is-not-taken) is taken where the
 question could see the difference, so the answer is the same at every optimization level.
+
+### A pattern over a place names what it holds
+
+**A name a pattern binds out of a place is lent what the place holds, not a holder of its own.** The
+place is anything an assignment could name: a local, a field through `*self` or through a pointer, an
+element, module storage, what a `*T` points at. `self.slot match Some(r) -> …` takes no count for `r`,
+so `r.is_unique()` asks about the reference in `self.slot`. Every enum and struct pattern does this, at
+any depth, and so do `is` tests and `while … is` loops:
+
+```sysl
+struct Node
+    n: int
+
+struct Holder
+    slot: Option[&Node]
+
+    only(*self) -> bool = self.slot match
+        Some(r) -> r.is_unique()
+        None -> false
+
+var h = Holder(Some(Node(1)))
+
+print(h.only())
+
+val other = h.slot
+
+print(h.only(), other.is_some())
+```
+
+```output
+true
+false true
+```
+
+A pattern over a value in no place — a call's answer, a value built for the match — binds names that
+hold counts of their own, as before.
+
+**While the name is still used, the place it names may not be written.** An assignment to the place,
+or to a place it lies in, a `*self` call on its owner, and a `@relocates` call on the container it is
+an element of could each let go of what the name names, so each is refused where the name is read
+after it, on any path — a later turn of a loop included:
+
+```sysl
+struct Node
+    n: int
+    next: Option[&Node]
+
+struct Stack
+    top: Option[&Node]
+
+    pop(*self) -> int = self.top match
+        Some(r) ->
+            self.top = r.next
+            r.n
+        None -> 0
+
+var s = Stack(Some(Node(1, None)))
+
+print(s.pop())
+```
+
+```error
+'r' was bound by a pattern over 'self.top' and names what it holds, and this assignment would release it, while 'r' is used after it
+```
+
+A write after the name's last use is free, and a read inside the write's own value comes before it: the
+same `pop` reading `r.n` first, or keeping a reference of its own with `val kept = r`, is accepted. Only
+the name the pattern bound is held to the rule; a copy of it is a holder.
+
+```sysl
+struct Node
+    n: int
+    next: Option[&Node]
+
+struct Stack
+    top: Option[&Node]
+
+    pop(*self) -> int = self.top match
+        Some(r) ->
+            val n = r.n
+
+            self.top = r.next
+            n
+        None -> 0
+
+var s = Stack(Some(Node(1, Some(Node(2, None)))))
+
+print(s.pop(), s.pop(), s.pop())
+```
+
+```output
+1 2 0
+```
+
+**Where the name escapes — stored, answered, captured by a closure that outlives the match, pushed
+into a buffer — that place takes a share of its own**, as for any lent name.
+
+**A name asked `is_unique` holds its place still up to the question**, so the answer is about the
+reference the place holds when it is asked: a call before it that may write a value of the type the
+place lies in, by any name, is refused as it would be for a [`ref`](#the-one-rule-what-may-move-underneath-it)
+standing there.
+
+```sysl
+struct Node
+    n: int
+
+struct Holder
+    slot: Option[&Node]
+
+clear(h: *Holder) = h.slot = None
+
+asked(h: *Holder, other: *Holder) -> bool = h.slot match
+    Some(r) ->
+        clear(other)
+        r.is_unique()
+    None -> false
+
+var a = Holder(Some(Node(1)))
+var b = Holder(Some(Node(2)))
+
+print(asked(&a, &b))
+```
+
+```error
+'r' names what 'h.slot' holds and is asked whether it is the only reference, so nothing before the question may write the place
+```
+
+A name bound out of a parameter names what the parameter holds, which is lent, so asking it is refused
+as asking the parameter is:
+
+```sysl
+struct Node
+    n: int
+
+asked(o: Option[&Node]) -> bool = o match
+    Some(r) -> r.is_unique()
+    None -> false
+
+print(asked(Some(Node(1))))
+```
+
+```error
+'r' was bound by a pattern over what the parameter 'o' holds, so it names what the parameter holds — lent
+```
 
 ## Edge cases
 

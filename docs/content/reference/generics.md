@@ -448,6 +448,37 @@ e match
 none
 ```
 
+**A binding with no type written waits for its first use that fixes one**
+([declarations](/reference/declarations/#a-generic-value-takes-its-type-arguments-from-its-first-use)):
+`val e = empty()` is read again at the type of the first `return`, argument or typed place it meets,
+so the expected type may come several lines later. A use at a type the value cannot take fixes
+nothing; with no use that fixes it, the value is refused where it stands.
+
+```sysl
+empty[T]() -> Option[T] = None
+total(o: Option[real]) -> real = o.unwrap_or(0.5)
+
+val e = empty()
+
+print(total(e))
+```
+
+```output
+0.5
+```
+
+```sysl
+empty[T]() -> Option[T] = None
+
+val e = empty()
+
+print(e.is_some())
+```
+
+```error
+cannot infer the type argument 'T' of 'empty' here — annotate the expected type
+```
+
 **A bare result standing where a `&T` is wanted is the `&T`**, whether the position is a `&T`
 parameter or a binding declared `&T`, so the call hands back the reference it was given rather than
 a box of a copy. An argument that settles the parameter first still wins, and where the parameter's
