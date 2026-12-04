@@ -102,10 +102,11 @@ private share_walk(t: Type, path: Buf[string], holder: Option[Type],
     // element type in place of the fields, and nothing about the storage.
     //
     // **A struct that promises to cross is taken at its word** (`@unchecked(Send)`,
-    // `@unchecked(Share)`, `promises.sysl`): the promise is the program's, made where the fields are
-    // declared, and it stands for every one of them.
+    // `@unchecked(Share)`, `promises.sysl`) about what its author could see: the fields' own
+    // structure. A type an instance puts where a field mentions a type parameter is its user's, so
+    // it is asked what the promise asks of that parameter, at that field.
     Struct(d) ->
-        if promised_crossing(d.promised, copied) then None
+        if promised_crossing(d.promised, copied) then promise_asks_walk(d, path, t, laid, named)
         else if d.base == frozen_base() && d.targs.len() == 1 then share_walk(d.targs[0], path, Some(t), laid, false, named)
         // **A scoped child lent a reference crosses as it is**: what its captures reach is marked for
         // the length of the lend, so every count change on it is atomic until the scope has joined it
@@ -138,6 +139,21 @@ end bound_promises_crossing
 // Whether a struct's `@unchecked(...)` promise answers what the walk asks, by the same rule.
 promised_crossing(promised: Buf[string], copied: bool) -> bool
     holds_string(promised, "Share") || (copied && holds_string(promised, "Send"))
+
+// What a promised struct asks of its instance's type arguments, each asked its own question:
+// `Share` strictly, `Send` as a value handed over is. **Neither is asked as a `&sync` being formed
+// is**: the strings a promised struct holds are not put in atomically counted bytes as the box is
+// filled (`emit_cross.sysl`'s `walks_into`), so a string reached there is in the way.
+private promise_asks_walk(d: &StructType, path: Buf[string], holder: Type,
+                          laid: bool, named: bool) -> Option[Unshareable]
+    for ask in d.promise_asks
+        val found = share_walk(ask.ty, extended_path(path, ask.field), Some(holder), laid,
+                               ask.word == "Send", named)
+
+        if found.is_some() then return found
+
+    None
+end promise_asks_walk
 
 private share_walk_each(ts: Buf[Type], path: Buf[string], holder: Option[Type],
                         laid: bool, copied: bool, named: bool, formed: bool) -> Option[Unshareable]

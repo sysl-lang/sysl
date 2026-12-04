@@ -315,6 +315,10 @@ every depth, and the receiver is handed bytes nothing on the sending side still 
 (`reference/memory.md § Crossing a concurrency domain`). The sender may go on writing to what it
 sent. The copy allocates, so a module that gave the allocator up sends values with no view in them.
 
+**So a channel may be shared whatever it carries, so long as that may be handed over**: no two
+domains ever reach one value in it at once, so `T` is asked to be `Send`, not `Share`, and a
+`&sync Channel[[]u8]` or `&sync Channel[string]` is shared as freely as one of `int`.
+
 | Member | Signature | Description |
 |---|---|---|
 | `capacity` | `capacity(*self) -> usize` | How many values the channel can hold at once, which is the storage it was given. |
