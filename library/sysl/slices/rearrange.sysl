@@ -1,0 +1,93 @@
+module sysl.slices
+@no_alloc
+
+// Moving a slice's elements around within it: splitting by a predicate, dropping repeats, turning
+// it around a point. Every one works in the storage it was given and allocates nothing, as the rest
+// of the module does, and every one moves elements by exchanging them -- so the slice holds the same
+// elements afterwards, only in another order, and a counted element is neither copied nor lost.
+
+// -- Partitioning ---------------------------------------------------------------------------------
+
+/** The elements for which `p` answers `true` moved before those for which it answers `false`, in
+ * place, answering how many answered `true` -- the index of the split. **Unstable**: neither side
+ * keeps the order it had. `p` is asked once per element.
+ */
+const partition[T](xs: []T, p: T -> bool) -> usize
+    var split: usize = 0
+
+    for i in 0..<xs.len
+        if p(xs[i])
+            if i != split then swap(xs, split, i)
+            split += 1
+
+    split
+
+/** Whether every element for which `p` answers `true` comes before every element for which it
+ * answers `false` -- what `partition` leaves, and what `partition_point` asks of its slice. An empty
+ * slice is partitioned, and so is one whose elements all answer alike.
+ */
+const is_partitioned[T](xs: []const T, p: T -> bool) -> bool
+    var i: usize = 0
+
+    while i < xs.len && p(xs[i])
+        i += 1
+
+    while i < xs.len
+        if p(xs[i]) then return false
+        i += 1
+
+    true
+end is_partitioned
+
+// -- Removing repeats -----------------------------------------------------------------------------
+
+/** Each run of equal adjacent elements cut to its first, in place, answering the new length: the
+ * elements kept are `xs[..<n]`, in the order they had. On a sorted slice that leaves each value
+ * once. **The slots from `n` on hold the elements taken out**, in no particular order -- a caller
+ * that owns the storage drops them (`Buf.dedup()` truncates to `n`).
+ */
+const dedup[T: Eq](xs: []T) -> usize = dedup_by(xs, (a, b) -> a == b)
+
+/** `dedup` with `same` saying whether two elements are repeats. It is asked of the last element
+ * kept and the next one along, in that order, so a run is measured against its first element.
+ */
+const dedup_by[T](xs: []T, same: (T, T) -> bool) -> usize
+    if xs.len < 2 then return xs.len
+
+    var kept: usize = 1
+
+    for i in 1..<xs.len
+        if !same(xs[kept - 1], xs[i])
+            if i != kept then swap(xs, kept, i)
+            kept += 1
+
+    kept
+
+/** `dedup` of the runs whose elements have equal keys. */
+const dedup_by_key[T, K: Eq](xs: []T, key: T -> K) -> usize = dedup_by(xs, (a, b) -> key(a) == key(b))
+
+// -- Rotating -------------------------------------------------------------------------------------
+
+/** The elements turned `k` places toward the front, in place: what was at `k` is at 0, and the first
+ * `k` elements are at the end in the order they had. `k` may be 0 or `xs.len`, which change nothing;
+ * a `k` past the length traps, as a subscript past the end does.
+ *
+ * **Three reversals**: each half turned around, then the whole. Every element is written twice and
+ * nothing needs storage of its own.
+ */
+const rotate_left[T](xs: []T, k: usize)
+    reverse(xs[..<k])
+    reverse(xs[k..])
+    reverse(xs)
+
+/** The elements turned `k` places toward the back: what was at `xs.len - k` is at 0, and the last
+ * `k` elements are at the front in the order they had. `k` past the length traps, as in
+ * `rotate_left`. The same three reversals, the whole first.
+ */
+const rotate_right[T](xs: []T, k: usize)
+    // Taken before anything moves, so a `k` past the length traps with the slice as it was.
+    val front = xs[..<k]
+
+    reverse(xs)
+    reverse(front)
+    reverse(xs[k..])

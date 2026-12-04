@@ -56,6 +56,10 @@ const is_sorted_by[T](xs: []const T, lt: (T, T) -> bool) -> bool
 
     true
 
+/** Whether the elements' keys are in order: no key less than the one before it. */
+const is_sorted_by_key[T, K: Ord](xs: []const T, key: T -> K) -> bool =
+    is_sorted_by(xs, (a, b) -> key(a) < key(b))
+
 // -- The unstable sort ----------------------------------------------------------------------------
 
 /** The slice in order, in place, using no extra storage.
@@ -73,6 +77,12 @@ const sort[T: Ord](xs: []T) = sort_by(xs, (a, b) -> a < b)
 
 const sort_by[T](xs: []T, lt: (T, T) -> bool)
     if xs.len > 1 then intro_sort(xs, lt, depth_limit(xs.len))
+
+/** The slice in order of each element's `key`, in place and unstable, as `sort` is. The key is
+ * worked out at every comparison rather than once per element: nothing here may allocate the room a
+ * table of keys would take, so a key that is costly to compute wants `sort_by` over stored keys.
+ */
+const sort_by_key[T, K: Ord](xs: []T, key: T -> K) = sort_by(xs, (a, b) -> key(a) < key(b))
 
 /** Twice the base-two logarithm of the length, which is the depth a healthy quicksort reaches. Past
  * it, the pivots have been bad enough for long enough that the input is presumed adversarial and
@@ -109,7 +119,7 @@ private intro_sort[T](xs: []T, lt: (T, T) -> bool, limit: u32)
 
         d -= 1
 
-        val p = partition(s, lt)
+        val p = quick_partition(s, lt)
         val left = p
         val right = s.len - p - 1
 
@@ -128,7 +138,7 @@ private intro_sort[T](xs: []T, lt: (T, T) -> bool, limit: u32)
  * already sorted, or sorted backwards, is the input that makes a first-or-last pivot quadratic, and
  * those two are far and away the most common shapes a real program hands a sort.
  */
-private partition[T](xs: []T, lt: (T, T) -> bool) -> usize
+private quick_partition[T](xs: []T, lt: (T, T) -> bool) -> usize
     val last = xs.len - 1
     val mid = xs.len / 2
 
@@ -233,9 +243,9 @@ const sort_stable_by[T](xs: []T, scratch: []T, lt: (T, T) -> bool) -> bool
             val hi = if i + 2 * width < n then i + 2 * width else n
 
             if in_scratch then
-                merge(scratch, xs, i, mid, hi, lt)
+                merge_runs(scratch, xs, i, mid, hi, lt)
             else
-                merge(xs, scratch, i, mid, hi, lt)
+                merge_runs(xs, scratch, i, mid, hi, lt)
 
             i = i + 2 * width
 
@@ -248,6 +258,52 @@ const sort_stable_by[T](xs: []T, scratch: []T, lt: (T, T) -> bool) -> bool
 
     true
 
+/** `sort_stable` in order of each element's `key`: elements whose keys tie keep the order they were
+ * given in. `false`, with nothing changed, when `scratch` is shorter than `xs`.
+ */
+const sort_stable_by_key[T, K: Ord](xs: []T, scratch: []T, key: T -> K) -> bool =
+    sort_stable_by(xs, scratch, (a, b) -> key(a) < key(b))
+
+/** Two sorted slices merged into `out`, which the caller supplies: every element of both, in order,
+ * written to `out[0..<a.len + b.len]`. **Where an element of `a` and one of `b` tie, `a`'s comes
+ * first**, so merging two runs of a stable sort keeps it stable.
+ *
+ * Answers `false` and writes nothing when `out` is shorter than `a.len + b.len`; slots past that
+ * length are left as they were. `out` must not overlap `a` or `b`.
+ */
+const merge[T: Ord](a: []const T, b: []const T, out: []T) -> bool = merge_by(a, b, out, (x, y) -> x < y)
+
+/** `merge` under the order `lt`. */
+const merge_by[T](a: []const T, b: []const T, out: []T, lt: (T, T) -> bool) -> bool
+    if out.len < a.len || out.len - a.len < b.len then return false
+
+    var i: usize = 0
+    var j: usize = 0
+    var k: usize = 0
+
+    while i < a.len && j < b.len
+        if lt(b[j], a[i])
+            out[k] = b[j]
+            j += 1
+        else
+            out[k] = a[i]
+            i += 1
+
+        k += 1
+
+    while i < a.len
+        out[k] = a[i]
+        i += 1
+        k += 1
+
+    while j < b.len
+        out[k] = b[j]
+        j += 1
+        k += 1
+
+    true
+end merge_by
+
 /** Two adjacent sorted runs, `[lo, mid)` and `[mid, hi)`, merged into the same span of `dst`.
  *
  * **The tie goes to the left run, and that single choice is the whole of stability.** Written
@@ -255,7 +311,7 @@ const sort_stable_by[T](xs: []T, scratch: []T, lt: (T, T) -> bool) -> bool
  * elements keep the order they arrived in. Written the other way round it would sort just as
  * correctly and would not be stable, and no test of the ordering alone would notice.
  */
-private merge[T](src: []const T, dst: []T, lo: usize, mid: usize, hi: usize, lt: (T, T) -> bool)
+private merge_runs[T](src: []const T, dst: []T, lo: usize, mid: usize, hi: usize, lt: (T, T) -> bool)
     var i = lo
     var j = mid
     var k = lo
@@ -305,3 +361,29 @@ const binary_search_by[T](xs: []const T, x: T, lt: (T, T) -> bool) -> (bool, usi
     // `lo` is now that position. The value is there exactly when the element sitting at it is not
     // above `x` either -- two comparisons in total, and no equality operator required of `T`.
     if lo < xs.len && !lt(x, xs[lo]) then (true, lo) else (false, lo)
+
+/** `binary_search` of a slice sorted by each element's `key`, for the key `k`: whether an element
+ * has that key, and the index of the first that does or of where one would go.
+ */
+const binary_search_by_key[T, K: Ord](xs: []const T, k: K, key: T -> K) -> (bool, usize)
+    val at = partition_point(xs, x -> key(x) < k)
+
+    if at < xs.len && !(k < key(xs[at])) then (true, at) else (false, at)
+
+/** The index of the first element for which `p` is false, in a slice **partitioned** by `p`: every
+ * element answering `true` before every element answering `false`. That is the index of the split,
+ * `xs.len` when every element answers `true`, and 0 when none does. It asks `p` O(log n) times.
+ *
+ * `binary_search` is this with `p` asking "less than the value". Nothing checks that the slice is
+ * partitioned; the answer for one that is not is some index in `0..=xs.len`.
+ */
+const partition_point[T](xs: []const T, p: T -> bool) -> usize
+    var lo: usize = 0
+    var hi = xs.len
+
+    while lo < hi
+        val mid = lo + (hi - lo) / 2
+
+        if p(xs[mid]) then lo = mid + 1 else hi = mid
+
+    lo
