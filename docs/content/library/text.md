@@ -971,6 +971,27 @@ print(b.len())
 'len' is a property of 'StrBuilder': write 'b.len'
 ```
 
+**A builder renders as the text it holds.** `b.to_string()`, an interpolation and `print(b)` all show
+the text gathered so far and leave the builder as it was, so it may go on being appended to; `finish`
+is the spelling that takes the text out as a `string` of its own.
+
+```sysl
+import sysl.text.str_builder
+
+var b = str_builder()
+
+b.push("hello")
+print(b)
+
+b.push(", world")
+print(s"[$b]", b.to_string() == b.finish())
+```
+
+```output
+hello
+[hello, world] true
+```
+
 ### When the heap may refuse
 
 Every way into a builder that may grow it traps when the heap answers null, as every allocation does
