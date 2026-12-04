@@ -1536,13 +1536,16 @@ impl Display for MappedMut
 impl Display for Matching
 ```
 
+A filtered walk shows as its name and its pattern, quoted: `Matching("*.c")`.
+
 ### Display for Walk
 
 ```sysl
 impl Display for Walk
 ```
 
-A walk shows as its name: its stack of open directories is the walk's own bookkeeping.
+A walk shows as its name and the root it walks, quoted: `Walk("src")`. Its stack of open
+directories is the walk's own bookkeeping.
 
 ### Drop for Dir
 

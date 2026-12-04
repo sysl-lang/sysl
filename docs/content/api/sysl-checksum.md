@@ -16,7 +16,7 @@ and RocksDB put on a page or a log record.
 
 ## Index
 
-[`crc32_poly`](#crc32_poly) [`crc32c_poly`](#crc32c_poly) [`crc32_table`](#crc32_table) [`crc32c_tables`](#crc32c_tables) [`crc32`](#crc32) [`crc32c`](#crc32c) [`hash64`](#hash64) [`make_crc32_table`](#make_crc32_table) [`make_crc32c_tables`](#make_crc32c_tables) [`new_crc32`](#new_crc32) [`new_crc32c`](#new_crc32c) [`Crc32`](#crc32-1) [`Crc32c`](#crc32c-1)
+[`crc32_poly`](#crc32_poly) [`crc32c_poly`](#crc32c_poly) [`crc32_table`](#crc32_table) [`crc32c_tables`](#crc32c_tables) [`crc32`](#crc32) [`crc32c`](#crc32c) [`hash64`](#hash64) [`make_crc32_table`](#make_crc32_table) [`make_crc32c_tables`](#make_crc32c_tables) [`new_crc32`](#new_crc32) [`new_crc32c`](#new_crc32c) [`Crc32`](#crc32-1) [`Crc32c`](#crc32c-1) [Display for Crc32](#display-for-crc32) [Display for Crc32c](#display-for-crc32c)
 
 ## Constants
 
@@ -155,3 +155,23 @@ point, and `finish` answers the checksum so far without ending anything.
 |---|---|---|
 | `update` | `update(*self, data: []const u8)` |  |
 | `finish` | `finish(self) -> u32` |  |
+
+## Implementations
+
+### Display for Crc32
+
+```sysl
+impl Display for Crc32
+```
+
+A CRC-32 shows as the checksum `finish` would answer now, `Crc32(0xcbf43926)`: eight lowercase hex
+digits. Showing it reads the state and changes nothing.
+
+### Display for Crc32c
+
+```sysl
+impl Display for Crc32c
+```
+
+A CRC-32C shows as the checksum `finish` would answer now, `Crc32c(0xe3069283)`: eight lowercase
+hex digits. Showing it reads the state and changes nothing.
