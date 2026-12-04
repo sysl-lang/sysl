@@ -118,6 +118,109 @@ private[sysl] display_fact(name: string, label: string, n: ulong, out: *Writer, 
     if fmt.left then display_fill(out, 32, pad)
 end display_fact
 
+/** The elements a cursor yields between brackets, `[1, 2, 3]` -- what a sequence container whose
+ * storage is not one run of memory renders as, with the bytes and the padding of `[]T`'s own
+ * rendering: each element gets a plain specifier, and a width is measured against the whole.
+ */
+private[sysl] display_seq[T: Display, I: Iterate[Item = T]](it: I, out: *Writer, fmt: FormatSpec)
+    var pad = 0
+
+    if fmt.width > 0
+        var count = Counting(0)
+        var sink: *Writer = &count
+
+        write_seq[T, I](it, sink)
+        pad = fmt.width - int(count.n)
+
+        if pad < 0 then pad = 0
+
+    if !fmt.left then display_fill(out, 32, pad)
+
+    write_seq[T, I](it, out)
+
+    if fmt.left then display_fill(out, 32, pad)
+end display_seq
+
+private write_seq[T: Display, I: Iterate[Item = T]](it: I, out: *Writer)
+    var cur = it
+    var first = true
+
+    out.write("[".bytes)
+
+    loop
+        cur.next() match
+            None -> break
+            Some(x) ->
+                if !first then out.write(", ".bytes)
+
+                first = false
+                x.display(out, FormatSpec(0, -1, false))
+
+    out.write("]".bytes)
+end write_seq
+
+/** `name("text")`, or `name("text", label n)` when `label` is not empty: a type whose one fact is a
+ * string, shown with the string quoted and escaped the way a string field of a derived rendering is.
+ */
+private[sysl] display_quoted(name: string, text: string, label: string, n: ulong, out: *Writer, fmt: FormatSpec)
+    var pad = 0
+
+    if fmt.width > 0
+        var count = Counting(0)
+        var sink: *Writer = &count
+
+        write_quoted_fact(name, text, label, n, sink)
+        pad = fmt.width - int(count.n)
+
+        if pad < 0 then pad = 0
+
+    if !fmt.left then display_fill(out, 32, pad)
+
+    write_quoted_fact(name, text, label, n, out)
+
+    if fmt.left then display_fill(out, 32, pad)
+end display_quoted
+
+/** `name(0x1c291ca3)`: a 32-bit value as eight lowercase hex digits, the form a checksum is quoted in. */
+private[sysl] display_hex32(name: string, v: u32, out: *Writer, fmt: FormatSpec)
+    var digits: [8]u8
+    var i = 0
+
+    while i < 8
+        val nib = u8((v >> u32(28 - 4 * i)) & 15)
+
+        digits[i] = if nib < 10 then 48 + nib else 87 + nib
+        i += 1
+
+    var pad = fmt.width - int(name.len + 11)
+
+    if pad < 0 then pad = 0
+    if !fmt.left then display_fill(out, 32, pad)
+
+    out.write(name.bytes)
+    out.write("(0x".bytes)
+    out.write(digits[0..<8])
+    out.write(")".bytes)
+
+    if fmt.left then display_fill(out, 32, pad)
+end display_hex32
+
+private write_quoted_fact(name: string, text: string, label: string, n: ulong, out: *Writer)
+    out.write(name.bytes)
+    out.write("(".bytes)
+    text.debug(out, FormatSpec(0, -1, false))
+
+    if label.len > 0
+        var buf: [24]u8
+        val at = digits_ulong(n, buf[0..<24])
+
+        out.write(", ".bytes)
+        out.write(label.bytes)
+        out.write(buf[at..<24])
+
+    out.write(")".bytes)
+end write_quoted_fact
+
 /** A `ulong`'s decimal digits, written backward so that they end where `into` ends, answering the
  * index they start at. Twenty bytes always suffice, and twenty-one with the sign `digits_long` adds.
  *
