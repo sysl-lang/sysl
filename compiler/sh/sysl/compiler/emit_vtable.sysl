@@ -503,7 +503,13 @@ end adapter_snapshot
 // operand already had, which is what makes `f(&T)` and `f(&Trait)` the same handover. An operand that
 // is a temporary of the statement -- a closure or a box just made -- stays one under the type it now
 // has, so a destination taking the object takes that count over (`emit_moves.sysl`'s `retype_temp`).
+//
+// **A capture-free closure as a `*Fn` has no storage** (`erase.sysl`'s `capture_free_object`): its
+// call reads nothing through the address, so the data word is the table's own address -- never null,
+// lasting the run, and never read through.
 gen_erase(e: *Emit, operand: TExpr, vtable: string, ty: Type) -> Val
+    if capture_free_object(texpr_type(operand), ty) then return capture_free_erase(e, vtable)
+
     val d = gen_expr(e, operand)
     val a = fresh_reg(e)
 
@@ -515,6 +521,17 @@ gen_erase(e: *Emit, operand: TExpr, vtable: string, ty: Type) -> Val
     retype_temp(e, d, texpr_type(operand), b, ty)
     b
 end gen_erase
+
+private capture_free_erase(e: *Emit, vtable: string) -> Val
+    val a = fresh_reg(e)
+
+    emit(e, InInsert(a, l_fat(), VUndef, LPtr, VGlobal(vtable), index_list(0)))
+
+    val b = fresh_reg(e)
+
+    emit(e, InInsert(b, l_fat(), a, LPtr, VGlobal(vtable), index_list(1)))
+    b
+end capture_free_erase
 
 // A call whose callee is a word in the object's table rather than a name. The data word goes in front
 // of the declared arguments, which is the shape every slot was built to.
