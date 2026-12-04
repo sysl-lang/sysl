@@ -60,7 +60,7 @@ Some(16)
 **`iter()` is not `walk()`.** A `for` over a slice, an array or a `Buf` walks it by address, and a
 `Buf`'s `walk` answers its view so the loop stays an index: a method that answers an element found by
 such a loop answers a place of its receiver, and is called without a count
-([memory](/reference/memory/#a-methods-answer-borrowed-from-its-receiver)). Through a cursor the element
+([memory](/reference/memory/#a-method-s-answer-borrowed-from-its-receiver)). Through a cursor the element
 would come out of `next`, and that would no longer be followed. So `walk` is what a `for` uses, and
 `iter` is the cursor a chain starts from. **A slice is not itself an `Iterate`**, so the eager
 [`Sequence`](/library/seq/) members — `xs.map(f)` answering a slice — keep their names and answers
