@@ -911,6 +911,75 @@ differently.
 a **property** of that name. A property is behaviour, a trait may declare one, and reading it through
 a bound is as ordinary as calling a method.
 
+### A body is checked where it is written
+
+**A generic body is checked against its bounds at its definition, whether or not anything
+instantiates it.** A member reached on a type parameter must come from one of its bounds: a bound
+written on the parameter, on the enclosing `impl`, or in a `where` clause, a trait any of those
+requires, or the bound on an associated type (`[H: Holder[Item: Base]]`). The refusal names the
+bounds that were searched and the bound to add:
+
+```sysl
+trait Base
+    b(self) -> int
+
+count[T: Base](x: T) -> int = x.next().unwrap()
+
+print(1)
+```
+
+```error
+'next' needs 'T: Iterate' — 'T' is bounded by 'Base', and neither it nor a trait it requires declares 'next'; add 'T: Iterate'
+```
+
+The same rule refuses a member missing from a receiver whose type no instantiation can change —
+`Wrap[T]`, `Option[T]`, `int` — since it is missing at every instantiation. `w` below is never
+called, and is refused all the same:
+
+```sysl
+struct Wrap[T]
+    v: T
+
+impl[T] Wrap[T]
+    w(self) -> int = self.next() + 1
+
+print(1)
+```
+
+```error
+type 'Wrap' has no method 'next'
+```
+
+With the bound written, the body is accepted, and each instantiation is held to the bound where
+it is made:
+
+```sysl
+trait Base
+    b(self) -> int
+
+struct Two
+    n: int
+
+impl Base for Two
+    b(self) -> int = self.n * 2
+
+struct Wrap[T]
+    v: T
+
+impl[T: Base] Wrap[T]
+    w(self) -> int = self.v.b() + 1
+
+print(Wrap(Two(3)).w())
+```
+
+```output
+7
+```
+
+What depends on the type arguments is still asked where they are known: a member a conditional
+`impl` supplies (`impl[T: Base] Base for Wrap[T]`), a specialisation, and the `where` clauses a use
+site must meet.
+
 ### A bound is a trait, written `[T: Trait]`
 
 ```sysl
