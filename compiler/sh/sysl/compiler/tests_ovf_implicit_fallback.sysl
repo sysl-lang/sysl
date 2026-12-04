@@ -1,0 +1,274 @@
+module sh.sysl.compiler
+@tests
+
+// **The members a call naming no trait would reach are the fallback of its overload set**
+// (`reference/traits.md § A type's own member and a trait's share a name`, `member_call.sysl`'s
+// `chosen_member`): the candidates the file names are weighed first and a fitting one is the call's;
+// only where none fits do the members of traits the file does not name join, picked among by the
+// ordinary overload rule.
+//
+// The axes: the lexical side (the type's own member alone, own plus an imported trait's); how the
+// fallback answers (one fits, the tie-break picks one, two tie, none fits); the receiver (a value, a
+// generic type, a `&T` of a type with a destructor, a `*T`); the call's shape (a method, an associated
+// function on the type's name, a named argument, a closure argument); the fallback trait's reach
+// (public, file-private to its module). Not covered: operators, which reach their trait's impl by the
+// operator and never through a member name, and a bound, which narrows the set to its own traits
+// before scope is asked (`tests_ovm_own_and_trait_overloads`' `ovm_gmp_shape_through_a_bound`).
+
+private ovf_shapes() -> string = raw"""
+    module shapes
+
+    trait Area
+        area(self) -> int
+
+    trait Cube
+        area(self, a: int, b: int) -> int
+
+    private trait Hidden
+        area(self, a: int, b: int, c: int) -> int
+
+    trait Wide
+        widen(self, x: int) -> string
+
+    trait Build
+        make(n: int) -> Self
+
+    trait Call
+        apply(self) -> int
+
+    struct Sq
+        n: int
+
+        area(self, scale: int) -> int = self.n * self.n * scale
+        widen(self, x: long) -> string = "own long"
+        make() -> Sq = Sq(1)
+        apply(self, f: &Fn(int) -> int) -> int = f(self.n)
+
+    impl Area for Sq
+        area(self) -> int = self.n * self.n
+
+    impl Cube for Sq
+        area(self, a: int, b: int) -> int = self.n * a * b
+
+    impl Hidden for Sq
+        area(self, a: int, b: int, c: int) -> int = a + b + c
+
+    impl Wide for Sq
+        widen(self, x: int) -> string = "trait int"
+
+    impl Build for Sq
+        make(n: int) -> Sq = Sq(n)
+
+    impl Call for Sq
+        apply(self) -> int = 0
+    """
+
+private ovf_with(main: string) -> [](string, string, string) =
+    [("shapes", "shapes.sysl", ovf_shapes()), ("", "main.sysl", main)]
+
+@test("a call the type's own member does not take falls back to an unimported trait's")
+ovf_own_member_falls_back()
+    if !azb_ready() then return
+
+    azb_prints(ovf_with(raw"""
+        import shapes.Sq
+
+        print(Sq(3).area(), Sq(3).area(2), Sq(3).area(1, 2))
+        """), "9 18 6\n")
+
+@test("an imported trait's member that does not fit falls back too")
+ovf_imported_trait_falls_back()
+    if !azb_ready() then return
+
+    azb_prints(ovf_with(raw"""
+        import shapes.{Sq, Area}
+
+        print(Sq(3).area(), Sq(3).area(2), Sq(3).area(1, 2))
+        """), "9 18 6\n")
+
+@test("a fitting candidate the file names wins even where a fallback would fit it better")
+ovf_lexical_fit_wins()
+    if !azb_ready() then return
+
+    azb_prints(ovf_with(raw"""
+        import shapes.Sq
+
+        val i = 3
+        print(Sq(1).widen(3), Sq(1).widen(i), Sq(1).widen(long(3)))
+        """), "own long own long own long\n")
+
+    azb_prints(ovf_with(raw"""
+        import shapes.{Sq, Wide}
+
+        print(Sq(1).widen(3), Sq(1).widen(long(3)))
+        """), "trait int own long\n")
+
+@test("an associated function called on the type's name falls back the same way")
+ovf_associated_function()
+    if !azb_ready() then return
+
+    azb_prints(ovf_with(raw"""
+        import shapes.Sq
+
+        print(Sq.make().n, Sq.make(4).n)
+        """), "1 4\n")
+
+@test("a trait private to its module is no fallback, and a call nothing takes lists both levels")
+ovf_nothing_fits_lists_both_levels()
+    if !azb_ready() then return
+
+    azb_refused_without(ovf_with(raw"""
+        import shapes.Sq
+
+        print(Sq(3).area(1, 2, 3))
+        """), ["no 'shapes.Sq.area' takes these arguments — the declarations this file names are:\n" +
+               "    shapes.Sq.area(scale: int)\nand those it reaches through a trait it does not " +
+               "name, weighed once none of these fit:\n",
+               "    shapes.Sq.area() — from 'shapes.Area'",
+               "    shapes.Sq.area(a: int, b: int) — from 'shapes.Cube'"], ["c: int", "Hidden"])
+
+@test("an argument given by name keeps the candidate the file names")
+ovf_named_argument()
+    if !azb_ready() then return
+
+    azb_prints(ovf_with(raw"""
+        import shapes.Sq
+
+        print(Sq(3).area(scale = 2))
+        """), "18\n")
+
+    azb_refused_without(ovf_with(raw"""
+        import shapes.Sq
+
+        print(Sq(3).area(a = 1, b = 2))
+        """), ["area"], ["weighed once none of these fit"])
+
+@test("a closure argument weighs nothing, so the candidate the file names keeps it")
+ovf_closure_argument()
+    if !azb_ready() then return
+
+    azb_prints(ovf_with(raw"""
+        import shapes.Sq
+
+        print(Sq(3).apply(x -> x + 1), Sq(3).apply())
+        """), "4 0\n")
+
+@test("a generic type's own member falls back to its trait block's")
+ovf_generic_type()
+    if !azb_ready() then return
+
+    azb_prints([("boxes", "boxes.sysl", raw"""
+                     module boxes
+
+                     trait Pick
+                         get(self, i: int) -> int
+
+                     struct G[T]
+                         v: T
+
+                         get(self) -> T = self.v
+
+                     impl[T] Pick for G[T]
+                         get(self, i: int) -> int = i
+                     """),
+                ("", "main.sysl", raw"""
+                     import boxes.G
+
+                     print(G(5).get(), G("s").get(), G(5).get(7), G("s").get(8))
+                     """)], "5 s 7 8\n")
+
+@test("a &T receiver of a type with a destructor and a *T receiver fall back alike")
+ovf_reference_and_pointer_receivers()
+    if !azb_ready() then return
+
+    azb_prints([("lamps", "lamps.sysl", raw"""
+                     module lamps
+
+                     trait Bright
+                         glow(self, k: int) -> int
+
+                     struct Lamp
+                         n: int
+
+                         glow(self) -> int = self.n
+
+                     impl Drop for Lamp
+                         drop(self) = print("off", self.n)
+
+                     impl Bright for Lamp
+                         glow(self, k: int) -> int = self.n * k
+                     """),
+                ("", "main.sysl", raw"""
+                     import lamps.Lamp
+
+                     val l = Lamp(2)
+                     print(l.glow(), l.glow(5))
+                     """)], "2 10\noff 2\n")
+
+    azb_prints(ovf_with(raw"""
+        import shapes.Sq
+
+        var s = Sq(3)
+        val p = &s
+        print(p.area(), p.area(2), p.area(1, 2))
+        """), "9 18 6\n")
+
+// The fallback picks by the overload rule: the tie-breaks narrow two that fit to the one at the
+// argument's own type, and two no tie-break separates are the ambiguity a call naming neither trait
+// is refused with.
+private ovf_boxes(second: string) -> [](string, string, string) =
+    [("weigh", "weigh.sysl", raw"""
+          module weigh
+
+          import boxes.Box
+
+          trait Weigh
+              size(self, x: int) -> string
+
+          impl Weigh for Box
+              size(self, x: int) -> string = "weigh"
+          """),
+     ("measure", "measure.sysl", raw"""
+          module measure
+
+          import boxes.Box
+
+          trait Measure
+          """ + second),
+     ("boxes", "boxes.sysl", raw"""
+          module boxes
+
+          struct Box
+              n: int
+
+              size(self) -> string = "own"
+          """),
+     ("", "main.sysl", raw"""
+          import boxes.Box
+
+          print(Box(0).size(), Box(0).size(1), Box(0).size(2.5))
+          """)]
+
+@test("two fallbacks that fit go to the tie-breaks")
+ovf_fallbacks_narrowed()
+    if !azb_ready() then return
+
+    azb_prints(ovf_boxes(raw"""
+              size(self, x: real) -> string
+
+          impl Measure for Box
+              size(self, x: real) -> string = "measure"
+          """), "own weigh measure\n")
+
+@test("two fallbacks no tie-break separates are refused, naming each trait")
+ovf_fallbacks_ambiguous()
+    if !azb_ready() then return
+
+    azb_refused(ovf_boxes(raw"""
+              size(self, x: int) -> string
+
+          impl Measure for Box
+              size(self, x: int) -> string = "measure"
+          """),
+        ["'size' on boxes.Box comes from measure.Measure and weigh.Weigh, and this file names " +
+         "none of them — nothing in the call says which was meant; import the one that was meant"])
