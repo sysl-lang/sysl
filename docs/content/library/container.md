@@ -256,6 +256,13 @@ for (name, age) in ages
     print(name, age)
 ```
 
+Each cursor is an [`Iterate`](/library/iter/), so it starts a lazy chain — `m.walk().map(p -> p.1).sum()`
+— and the `Deque`'s is a [`Back`](/library/iter/#back-a-walk-from-either-end) too, walked from either
+end (`d.walk().rev()`). Every container here is also a
+[`FromIter`](/library/iter/#collect-and-fromiter), so a chain's `collect()` builds one: a `Map` from
+`(key, value)` pairs (the last value for a key wins), a `Set` keeping each key once, a `List` and a
+`Deque` in the walk's order, and a `Heap` heaped at once.
+
 **Nothing hands out a reference into the table**, and that is deliberate rather than an omission: a
 `&V` pointing into storage that a rehash replaces would be a pointer at freed memory the moment the
 map grew. The cost is that a value is updated by putting it back. The matching rule is that a map

@@ -276,9 +276,10 @@ end check_object_safe
 // type the implementation was written for. So the refusals are an object's, less the one an object
 // has and a reference does not -- an associated type is still known, being the referent's:
 //
-// - a member that names `Self` away from its receiver, since `Self` would be the reference in the
-//   body and the referent in the implementation (`merge(self, other: Self) -> Self`, `Ord`'s `lt`) --
-//   provided or required alike, where an object exempts a provided one (`names_self_away`);
+// - a REQUIRED member that names `Self` away from its receiver, since `Self` would be the reference
+//   in the body and the referent in the implementation (`merge(self, other: Self) -> Self`, `Ord`'s
+//   `lt`). A provided one is exempt, as an object's is, where its trait takes no parameters of its
+//   own (`names_self_away`);
 // - an associated function or a static property, which is reached through the *type*, and the type
 //   is the reference's, which has none;
 // - through a `*T`, a member taking `&self`, which needs the counted box a pointer does not carry.
@@ -343,7 +344,9 @@ through_reference_refusal(a: &Analysis, tr: Bound, raw: bool) -> Option[string]
             return Some(s"'${m.name}' of '$from' takes '&self', which needs the counted box a pointer " +
                         "does not carry — pass a '&' reference instead")
 
-        if names_self_away(m, selves, settled, false, buf()) then
+        // A provided member is the trait's default read at `Self` the reference -- for a trait with no
+        // parameters of its own, which is all such a call is made for (`default_through_reference`).
+        if names_self_away(m, selves, settled, item.0.args.is_empty(), settled) then
             return Some(s"'${m.name}' of '$from' mentions 'Self' away from its receiver, which would " +
                         "be the reference in the body and the referent in the implementation")
     end for
@@ -453,20 +456,19 @@ end off_table_default
 
 // **Whether a member names `Self` (or a trait parameter standing for it, `names`) away from its
 // receiver where that refuses** -- the one question an object (`check_object_safe`) and a reference
-// meeting a bound through its referent (`through_reference_refusal`) both ask, and the one place
-// their answers differ. `settled` are the associated types already fixed, which name nothing lost.
+// meeting a bound through its referent (`through_reference_refusal`) both ask. `settled` are the
+// associated types already fixed, which name nothing lost.
 //
-// **For an object (`as_object`), a member the trait PROVIDES in that shape refuses nothing**
-// (`off_table_default`, over `assocs`, the associated types of the traits reached): the object reaches
-// it as the default body read with `Self` the object, and the object IS the value the body runs on,
-// so there is one `Self` and nothing forgotten.
-//
-// **For a reference, a provided member refuses as a required one does.** A member call on a reference
-// sees through to its referent, the default included (and the referent's implementation may have
-// replaced it), so `twin(self) -> Pair[Self]` called on a `T` at `&Counter` answers `Pair[Counter]`
-// where the body was checked against `Pair[&Counter]`: the body would be refused at its
-// instantiation, or would quietly work on a copy of the referent. No reading of the default makes the
-// reference `Self`, as one makes the object `Self`, so the bound is refused instead.
+// **A member the trait PROVIDES in that shape refuses nothing** (`as_object`; `off_table_default`, over
+// `assocs`, the associated types of the traits reached). An object reaches it as the default body
+// read with `Self` the object, and the object IS the value the body runs on, so there is one `Self`
+// and nothing forgotten. **A reference reaches it the same way**: a call through a bound at `*C` or
+// `&C` runs the trait's default made real at `Self = *C` (`member_call.sysl`'s `call_member`), whose
+// calls of the required members see through to the referent's -- so `twin(self) -> Pair[Self]`
+// answers the `Pair[&Counter]` the body was checked against, and `it.take(2)` at `&up` walks `up`
+// itself rather than a copy (Rust's `by_ref`). A REQUIRED member has no default to read that way:
+// the referent's implementation is the only body, and its `Self` is the referent, so it still
+// refuses.
 private names_self_away(m: MethodDecl, names: Buf[string], settled: Buf[string], as_object: bool,
                         assocs: Buf[string]) -> bool
     if as_object && off_table_default(m, assocs) then return false

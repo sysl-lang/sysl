@@ -1,0 +1,64 @@
+module sysl
+
+/** Where a lazy chain over contiguous storage starts: `xs.iter()` on a slice or a `Buf`, and
+ * `arr[..].iter()` on an array.
+ *
+ * **It is not `walk()`, and a slice is not itself an `Iterate`.** A `for` walks a slice, an array and
+ * a `Buf` by address, and a `Buf`'s `walk` answers its view so the loop stays an index: a method that
+ * answers an element found by such a loop is then known to answer a place of its receiver, and is
+ * called without a count (`reference/memory.md § A method's answer borrowed from its receiver`).
+ * Through a cursor the element would come out of `next` and the borrow would no longer be followed.
+ * So `walk` stays what a `for` uses, and `iter` is the cursor a chain starts from.
+ *
+ * **An array has no `iter` of its own**: a member taking the array by value cannot answer a view of
+ * its copy, and one taking `*self` cannot be called on a `val`. `arr[..]` is the view, and its `iter`
+ * is the chain head.
+ */
+trait Iterable[E]
+    iter(self) -> SliceIter[E]
+
+impl[T] Iterable[T] for []const T
+    iter(self) -> SliceIter[T] = slice_iter(self)
+
+/** The cursor over all of `xs`. */
+slice_iter[T](xs: []const T) -> SliceIter[T] = SliceIter(xs, 0, xs.len)
+
+/** A cursor over a slice: what is left is `items[at..<stop]`, `next` taking from `at` and `next_back`
+ * from just below `stop`. It holds the view, and the view keeps its storage alive.
+ *
+ * **The view is never cut as the walk goes**: a step moves an index, where shortening the view would
+ * store a new view -- and a view carries its owner, so every step would be a share taken and one
+ * given back. Two indices are what keeps a chain over a slice a loop of loads.
+ */
+struct SliceIter[T]
+    private items: []const T
+    private at: usize
+    private stop: usize
+
+impl[T] Iterate for SliceIter[T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        if self.at >= self.stop then return None
+
+        // `at < stop <= items.len`: `slice_iter` starts `stop` at the length, and both only move
+        // toward each other, so the read needs no test of its own.
+        val v = self.items.get_unchecked(self.at)
+
+        self.at += 1
+        Some(v)
+
+    override size_hint(self) -> (usize, Option[usize]) = (self.stop - self.at, Some(self.stop - self.at))
+
+    override count(self) -> usize = self.stop - self.at
+
+    override nth(self, n: usize) -> Option[T] = if n < self.stop - self.at then Some(self.items[self.at + n]) else None
+
+    override last(self) -> Option[T] = if self.at >= self.stop then None else Some(self.items[self.stop - 1])
+
+impl[T] Back for SliceIter[T]
+    next_back(*self) -> Option[T]
+        if self.at >= self.stop then return None
+
+        self.stop -= 1
+        Some(self.items.get_unchecked(self.stop))

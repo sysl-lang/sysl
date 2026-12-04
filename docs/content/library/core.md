@@ -1638,6 +1638,11 @@ written straight into the header — those three the compiler walks directly. A 
 among them: `sysl.Range[T]` implements this trait like any other type, which is what makes a `for`
 over a named range the ordinary loop rather than a second kind of one.
 
+`next` is the one member an implementation writes. Everything else the trait has — `size_hint`, the
+lazy adapters (`map`, `filter`, `take`, `zip`, …) and the consumers (`fold`, `count`, `sum`,
+`collect`, …) — is provided, and [lazy iteration](/library/iter/) is their page, with `Back` (a
+cursor walked from either end) and `FromIter` (what `collect` builds) beside them.
+
 **The element is an [associated type](/reference/traits/#a-trait-may-declare-an-associated-type)
 rather than a parameter**, because a cursor walks one kind of thing and the choice is the cursor's.
 That is what lets a signature be generic over *what* it walks without naming what comes out:

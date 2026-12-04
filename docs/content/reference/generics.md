@@ -806,6 +806,31 @@ print(seed(bs).v)
 0
 ```
 
+**That is also how a composed type's associated function is reached.** A slice has no name a call
+could be written through, so `[]int.origin()` is no expression, but an `impl` of a trait for `[]T`
+may still supply a member with no receiver: a body bounded by the trait reaches it through its
+parameter, which is how `collect` builds a slice ([`FromIter`](/library/iter/)). A slice has no
+block of its own members to declare one in — `impl[T] []T` is no declaration — so a trait's is the
+only kind it can have.
+
+```sysl
+trait Origin
+    origin() -> Self
+
+impl[T] Origin for []T
+    origin() -> []T = []
+
+seed[T: Origin]() -> T = T.origin()
+
+val xs: []int = seed()
+
+print(xs.len)
+```
+
+```output
+0
+```
+
 `Self` inside the type's own body is the same case seen from inside, and needs no annotation either.
 A **bare** type name is different: `Box.origin()` applies `Box` to no arguments, so there the
 expected type alone settles them.
@@ -1061,9 +1086,10 @@ the reference does not, and the refusal says which:
 - **through a `*T`, an operator's trait** — `PartialOrd`, `Add` and the rest, and `Ord`, which
   requires `PartialOrd` — since a pointer's arithmetic is its address's. A `&T` meets them through its
   referent, because [an operator sees through a reference](#operators-see-through-a-reference);
-- **a member naming `Self` away from its receiver**, such as `merge(self, other: Self)`, since `Self`
-  would be the reference in the body and the referent in the implementation — **whether the trait
-  requires the member or provides it**, and whether or not the body calls it (below);
+- **a required member naming `Self` away from its receiver**, such as `merge(self, other: Self)`,
+  since `Self` would be the reference in the body and the referent in the implementation — whether
+  or not the body calls it. A member the trait **provides** in that shape is no refusal where the
+  trait takes no parameters of its own (below);
 - **an associated function or a static property**, which is reached through the type, and a
   reference's type has none of its referent's;
 - **through a `*T`, a member taking `&self`**, which needs the counted box a pointer does not carry;
@@ -1087,14 +1113,14 @@ main()
 'least' requires its type parameter 'T' to implement 'Ord', but *N does not — N implements it, but 'PartialOrd' is an operator's, and an operator does not see through a pointer
 ```
 
-**A member the trait provides keeps a reference out as a required one does, though it keeps no trait
-object out.** An object is the very value its default body runs on, so `Self` in the default is the
-object ([traits]({{< ref "traits" >}}), § A provided member is read with `Self` the object). A
-reference only points at its referent, and a member call on it sees through to the referent, the
-default included: `twin` on a `&Counter` would answer a `Pair[Counter]` where a body written against
-`T` expects a `Pair[T]`, or work on a copy of the counter while the body says it works on the `T` it
-was handed. So the same trait forms an object and refuses the reference, at the bound, whether or not
-the body calls the member:
+**A member the trait provides is read with `Self` the reference, as it is read with `Self` the
+object** ([traits]({{< ref "traits" >}}), § A provided member is read with `Self` the object). A
+call through the bound at `&C` or `*C` to a member the trait reaches only as its default runs the
+trait's default made real at `Self = &C`, and the required members it calls see through to the
+referent's. So `twin` at a `&Counter` answers the `Pair[&Counter]` a body written against `T`
+expects, two shares of the caller's counter, and a `tick` through either reaches the caller's
+counter rather than a copy — Rust's `by_ref`. It is the trait's default and never the referent's own,
+as on an object: an `impl` that replaced it wrote a body whose `Self` is the referent.
 
 ```sysl
 struct Pair[T]
@@ -1115,25 +1141,36 @@ impl Tick for Counter
         self.n += 1
     seen(self) -> int = self.n
 
-twice[T: Tick](t: T) -> int
-    var u = t
-    u.tick()
-    u.tick()
-    u.seen()
+both[T: Tick](t: T) -> int
+    val p = t.twin()
+    var x = p.a
+
+    x.tick()
+    x.seen() + p.b.seen()
 
 main()
     val c: &Counter = Counter(0)
     val o: &Tick = Counter(3)
+    var d = Counter(5)
 
-    print(twice(o))
-    print(twice(c))
+    print(both(o))
+    print(both(c), c.n)
+    print(both(&d), d.n)
+    print(both(d), d.n)
 ```
 
-```error
-'twice' requires its type parameter 'T' to implement 'Tick', but &Counter does not — Counter implements it, but 'twin' of 'Tick' mentions 'Self' away from its receiver, which would be the reference in the body and the referent in the implementation
+```output
+8
+2 1
+12 6
+13 6
 ```
 
-Pass the value (`twice(*c)`), or bound the function on a trait without the member.
+By value (`both(d)`) the pair holds two copies, and the tick reaches only the first.
+
+A trait **with parameters of its own** keeps the reference out for such a member still, as a required
+member does: the default would need the trait's arguments at the reference, and the call is not
+made for it.
 
 `Display` and `Debug` are reached through, so `v.display(…)` on a `T` at `*P` is `P`'s. What
 `v.to_string()` and `s"${v}"` render is decided by the rule for showing a value, and a raw

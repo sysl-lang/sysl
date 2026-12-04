@@ -21,12 +21,11 @@ result type at the call, so `U` belongs to the member and to nothing else.
 chain allocates once per stage. The lazy alternative is an adapter over `Iterate`, evaluated by
 whatever finally walks it.
 
-**What blocked it no longer does.** This paragraph reported that laziness needed a type a trait
-could name without spelling and that sysl had none; it has one, and `Iterate` uses it -- the
-element is `type Item`, and a cursor's own type is what an adapter would name the same way. What
-is still true is the second half: a slice is not an `Iterate` to begin with, since a `for` walks
-one by address, so a lazy chain over a slice starts by making a cursor for it. Swift makes the
-same trade and opts into laziness explicitly, and that is the shape this leaves room for.
+**The lazy layer is `Iterate`'s**, beside this one rather than instead of it: `xs.iter()` is a
+cursor over a slice or a `Buf` (`arr[..].iter()` over an array), and `xs.iter().map(f).filter(p)`
+runs nothing until a consumer -- `collect`, `fold`, `count` -- drains it, and allocates only what
+`collect` builds. A slice is not itself an `Iterate`, so the eager members here keep their names
+and their answers. Swift makes the same trade and opts into laziness explicitly.
 
 **The callable is taken by BARE ARROW, so nothing is boxed to make one of these calls.** A
 parameter written `f: T -> U` is a bounded type parameter (`reference/types.md § Function
@@ -48,15 +47,14 @@ to hand back**, and the seven that do not now allocate nothing at all.
 makes a sequence out of a count. It cannot be a member of anything -- a creator has no receiver --
 and it is here rather than in `sysl.buf` because the shape it has is `map`'s.
 
-**A range implements this trait too**, in `range.sysl` beside it, which is what makes
-`(0..<n).map(f)` the ordinary spelling and leaves `generate` the shorter of two ways to say one
-thing. What it still has that the range does not is the **length**: a count is a `usize` in hand,
-so `generate` gives its buffer the size the answer will be and grows once, where a range's `map`
-would have to work its length out generically from bounds the trait says only are integers.
+**A range does not implement this trait**: it is a cursor, so `(0..<n).map(f)` is `Iterate`'s lazy
+`map`, and `(0..<n).map(f).collect()` the eager answer. What `generate` has that the range does not
+is the **length**: a count is a `usize` in hand, so `generate` gives its buffer the size the answer
+will be and grows once.
 
 ## Index
 
-[`generate`](#generate) [`Sequence`](#sequence) [Sequence for []const E](#sequence-for-const-e) [Sequence for [N]E](#sequence-for-ne) [Sequence for Buf[E]](#sequence-for-bufe) [Sequence for Range[E]](#sequence-for-rangee)
+[`generate`](#generate) [`Sequence`](#sequence) [Sequence for []const E](#sequence-for-const-e) [Sequence for [N]E](#sequence-for-ne) [Sequence for Buf[E]](#sequence-for-bufe)
 
 ## Functions
 
@@ -73,7 +71,7 @@ creator has no receiver: there is nothing for `self` to be until the call has al
 work.
 
 It is in this module because the shape a caller wants is `map`'s -- an index goes in and an element
-comes out. **`(0..<n).map(f)` says the same thing now** and is what a reader reaches for first;
+comes out. **`(0..<n).map(f).collect()` says the same thing**, through `Iterate`'s lazy `map`;
 what this keeps is the allocation, since a count is a length and a range is two bounds.
 
 `f` is called exactly once for each index, in order, and the buffer is given the length the answer
@@ -161,26 +159,3 @@ is for and costs nothing -- the slice is the storage rather than a copy of it.
 **It is written out rather than left to the caller** so that a program holding a `Buf` reads the
 same as one holding a slice. Without it every call site would carry a `.view()` that says nothing
 about what it is doing.
-
-### Sequence for Range[E]
-
-```sysl
-impl[E: Integer + Add + One] Sequence[E] for Range[E]
-```
-
-A range is a sequence, which is the reason `Range` is a value at all.
-
-`(0..<n).map(f)` is what a caller reaches for first, and until a range could be named there was no
-receiver for it to be a method on -- `generate` in the file beside this one stands in for that one
-spelling, and the other nine members had no stand-in at all.
-
-**Every member walks the range and none of them subscripts it**, which is the difference from the
-slice implementation: there is no storage here, so a range answers a question about a million
-values without a million values existing. `any`, `all`, `find`, `position` and `count_where` stop
-as early as they would over a slice, so `(0..<1_000_000).any(p)` costs what the predicate costs
-and nothing else.
-
-**The three that build a sequence grow it as they go.** A range's length is arithmetic rather than
-a field, but working it out generically means a subtraction into a `usize` at a type the bound
-says only that it is an integer -- so the buffer doubles the way `filter`'s does everywhere else
-in this module, and the count a caller already knows is what `generate` is for.

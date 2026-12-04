@@ -253,28 +253,53 @@ deque_with_capacity[T](n: usize, fill: T) -> Deque[T]
     Deque(DequeCore(slots, 0, 0))
 end deque_with_capacity
 
+/** `collect` into a deque, front to back in the walk's order. */
+impl[T] FromIter[T] for Deque[T]
+    from_iter[I: Iterate[Item = T]](it: I) -> Deque[T]
+        var cur = it
+        val out: Deque[T] = deque()
+
+        loop
+            cur.next() match
+                Some(x) -> out.push_back(x)
+                None -> return out
+    end from_iter
+
 // ------------------------------------------------------------------------------------- walking
 
 /** A walk from the front to the back. It holds the storage rather than the deque, so pushing onto the
  * deque while a cursor is live leaves the cursor reading the ring it started on; an element the deque
  * gives up meanwhile is a slot that reads `None`, and the walk ends there.
+ *
+ * What is left is the positions `at..<stop` counted from the head: `next` takes from `at` and
+ * `next_back` from just below `stop`, so the two meet in the middle. (`stop` was once `count`, a name
+ * `Iterate.count` now has.)
  */
 struct DequeCursor[T]
     private elems: []Option[T]
     head: usize
-    count: usize
+    stop: usize
     at: usize
 
 impl[T] Iterate for DequeCursor[T]
     type Item = T
     next(*self) -> Option[T]
-        if self.at >= self.count then return None
+        if self.at >= self.stop then return None
 
         val v = self.elems[(self.head + self.at) & (self.elems.len - 1)]
 
         self.at += 1
         v
     end next
+
+    override size_hint(self) -> (usize, Option[usize]) = (0, Some(self.stop - self.at))
+
+impl[T] Back for DequeCursor[T]
+    next_back(*self) -> Option[T]
+        if self.at >= self.stop then return None
+
+        self.stop -= 1
+        self.elems[(self.head + self.stop) & (self.elems.len - 1)]
 
 /** A deque shows as the elements it holds, front to back, `[1, 2, 3]`, as a `Buf` does. */
 impl[T: Display] Display for Deque[T]
@@ -283,6 +308,6 @@ impl[T: Display] Display for Deque[T]
 /** A cursor shows as how many elements it has yet to yield, `DequeCursor(left: 2)`. */
 impl[T] Display for DequeCursor[T]
     display(self, out: *Writer, fmt: FormatSpec)
-        val left = if self.at < self.count then self.count - self.at else 0
+        val left = if self.at < self.stop then self.stop - self.at else 0
 
         display_fact("DequeCursor", "left: ", u64(left), out, fmt)

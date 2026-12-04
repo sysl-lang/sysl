@@ -340,8 +340,13 @@ trait Walk
   `iter(self) -> SliceIter[T]`, a cursor struct holding the view (the same `next`), which a `Buf`
   and an array reach through `Sequence` too, and `Walk.Walker` stays unbounded.
 - **The chain head**: a container's `walk()` for every cursor-walked container (`List`, `Map`, …),
-  `iter()` for slices, `Buf`s and arrays under Q4(b). `xs.iter().map(f).filter(p).collect()` reads
-  the same over all of them.
+  `iter()` for slices and `Buf`s, and `arr[..].iter()` for an array. `xs.iter().map(f).filter(p).collect()`
+  reads the same over all of them. **As shipped (0.15)**: `iter()` is the member of a root-module
+  trait `Iterable[E]`, implemented for `[]const T` (in `sysl`) and `Buf[T]` (in `sysl.buf`), rather
+  than of `Sequence`, because `Sequence` is implemented for arrays and an array's `iter` can answer
+  no view: `iter(self)` refuses (*"a slice of an array this frame owns is returned, so it would
+  outlive the array"*) and `iter(*self)` cannot be called on a `val`. `SliceIter[T]` holds the view
+  and two indices, so a step stores no view and takes no share.
 - **Ownership**: an adapter **owns its source by value**, as `self` (`map(self, …)`), and the `for`
   that drives it iterates a copy, as `Iterate`'s header already says. A container's cursor holds `&`
   handles (a `List` cell, a `Map` core), so copying a cursor shares storage under the count rather
@@ -400,7 +405,10 @@ adapter answers is public and named, so a function can return a chain, and `p33`
 
 **`FromIter` implementations**: `Buf`, `[]T` (through a `Buf`), `List` (built reversed, then
 reversed), `Deque`, `Heap` (`heap_of`'s linear heapify), `Set` and `Map` (Item `(K, V)`), `string`
-(Item `char`), and the new collections (§6).
+(Item `char`), and the new collections (§6). **As shipped**, `[]T`'s grows its own storage in the
+standard module (which cannot reach `sysl.buf`), and an `impl` of a trait for a composed type may
+supply a member with no receiver, since a body generic over the trait reaches it as `C.from_iter(it)`;
+a type's own receiverless member on `[]T` is still refused.
 
 ## 5. Generic algorithms
 
@@ -538,6 +546,15 @@ lazy). (c) Keep both, and let a program importing `sysl.seq` meet the ambiguity.
 0.15**: nothing eager breaks, `Range` is the one change, and (a) can follow once the lazy layer has
 shipped a release.
 
+**Amended (2026-12-03): (b), with the lazy head named `xs.iter()`, not `xs.walk()`.** `walk()` is
+unchanged. Making a `Buf`'s `walk` answer a cursor broke what a `for` over a buffer is: the loop walks
+the view by index, and `--explain-borrows` follows the element to the receiver
+(`'Table.find' answers +0 from 'self': self.items.walk()[_]`, so the call takes no count). Through a
+cursor the element comes out of `next` and the analysis answers `'Table.find' is not borrowed: 'it' is
+not followed` — a count a call where there was none, `tests_xbr`'s pin and `memory.md`'s and
+`cli.md`'s printed output changed, and `statements.md`'s "*A `Buf`, whose `walk` returns its view, is
+therefore walked by index*" contradicted. An array has no `iter`/`walk` of its own either way (§3).
+
 **Q5. `count` and the field namespace (F1).** (a) **Rust's names, `count` included**: rename the
 `count` fields of `DequeCursor`/`RingCursor`, make `Chars.count` an `override`, and sweep the org's
 cursors. (b) Avoid colliding names (`count_all`). **Recommend (a)**, with the sweep filed when this
@@ -553,6 +570,19 @@ are in `sysl.cmp`.** `Ord.compare` answers an `Order`, and `Ord` is the root mod
 which depends on 'sysl' — modules may not depend on each other, directly or through a chain`
 (`reference/modules.md § The module graph is acyclic`). So `Order` needs no import, as `Option`
 needs none, and a program's own `Order` still wins in its own files.
+
+**Amended (2026-12-03): the adapter structs, `FromIter`, `Back` and the cursor `RevIter` are in the
+standard module `sysl` too, each adapter with an `Iter` suffix** (`MapIter`, `FilterIter`,
+`FilterMapIter`, `TakeIter`, `SkipIter`, `TakeWhileIter`, `SkipWhileIter`, `StepByIter`,
+`EnumerateIter`, `ZipIter`, `ChainIter`, `FlatMapIter`, `FlattenIter`, `PeekableIter`,
+`InspectIter`, `RevIter`), with `SliceIter` and `Iterable` beside them. The cause is `Order`'s:
+`Iterate` is the root module's, its provided `map` answers a `MapIter` and its `collect` is bounded
+by `FromIter`, so a `sysl.iter` holding them is refused — `'sysl' depends on 'sysl.iter', which
+depends on 'sysl'`. `Back` and `RevIter` could have stood apart, but `Back`'s implementations for the
+root's adapters and `Range` sit with them, and `.rev()` then needs no import, as no other adapter
+does. **`sysl.iter` holds nothing and does not exist.** The suffix keeps the names off
+`sysl.container.Map` and `sysl.cmp.Rev` (a file's import beats the library, so an importer of either
+still gets the container or the order wrapper).
 
 **Q7. Should `Ord` require `Eq`?** **Recommend no**: equality under an order is `compare == Equal`,
 and requiring `Eq` breaks every `impl Ord` that has none.
