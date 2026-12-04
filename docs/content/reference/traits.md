@@ -660,7 +660,7 @@ print(f32(-2).magnitude(1, 2))
 no 'f32.magnitude' takes these arguments — the declarations this file names are:
     f32.magnitude(k: int)
 and those it reaches through a trait it does not name, weighed once none of these fit:
-    f32.magnitude() — from 'sysl.math.Magnitude'
+    f32.magnitude() — from 'Magnitude'
 ```
 
 An argument given by name, or a closure, weighs no candidate against another, so a call writing one
