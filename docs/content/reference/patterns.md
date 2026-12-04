@@ -290,6 +290,28 @@ print(b)
 a binding cannot test a value
 ```
 
+### Alternatives are separated by `|`
+
+Alternatives of one arm are joined with `|`. A comma between them is a tuple's, or the other
+languages' spelling of this, and where an arm's arrow is owed it is told which:
+
+```sysl
+enum E
+    A
+    B
+    C
+
+val n = E.A match
+    A, B -> 1
+    C -> 2
+
+print(n)
+```
+
+```error
+'->' expected — the alternatives of an arm are separated by '|'
+```
+
 ### Alternatives across lines
 
 A long list of alternatives may be written one to a line, with the `|` either ending the line above

@@ -256,7 +256,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     // IS a dependency, whether or not anything below it names what was brought in.
     if d.wildcard
         if a.tables.has_module(path) then depends_on_module(a, scope, path, span, true)
-        else out.push((span, no_module_said(path, written, "", scope), None))
+        else out.push((span, no_module_said(a, path, written, "", scope), None))
 
         return out
 
@@ -265,7 +265,7 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
     // and each selector is a module beneath it or a member of it.
     if !d.selectors.is_empty()
         if !names_module(a, path)
-            out.push((span, no_module_said(path, written, "", scope), None))
+            out.push((span, no_module_said(a, path, written, "", scope), None))
             return out
 
         for s in d.selectors
@@ -291,10 +291,10 @@ import_refusals(a: &Analysis, scope: Scope, span: Span, d: ImportDecl,
         // A path whose head is a module of `@tests` files alone names that module, not the nothing the
         // whole of it leads to.
         if cut.is_some() && withheld_tests_module(home).is_some()
-            out.push((span, no_module_said(home, written[0..<cut.unwrap()], "", scope), None))
+            out.push((span, no_module_said(a, home, written[0..<cut.unwrap()], "", scope), None))
             return out
 
-        out.push((span, no_module_said(path, written, ", and nothing declares it", scope), None))
+        out.push((span, no_module_said(a, path, written, ", and nothing declares it", scope), None))
         return out
 
     import_name(a, scope, span, import_bound(d), home, written[cut.unwrap() + 1..<written.bytes.len],
@@ -426,10 +426,27 @@ private tests_member_refusal(home: string, name: string, file: string) -> string
 
 // The refusal for a path that leads to no module: the `@tests` one where a dependency's `@tests` file
 // is what declares the module, and otherwise the plain one.
-private no_module_said(path: string, written: string, tail: string, scope: Scope) -> string =
+private no_module_said(a: &Analysis, path: string, written: string, tail: string, scope: Scope) -> string =
     withheld_tests_module(path) match
         Some(file) -> tests_module_refusal(written, file)
-        None -> s"no module is called '$written'$tail${scope.pkg.absent}"
+        None -> s"no module is called '$written'$tail${without_head_hint(a, scope, written)}${scope.pkg.absent}"
+
+// **A path written with its package's name in front is the workspace's spelling**, and a dependency's
+// modules are named by what they declare. Where the path without its first segment leads to a module
+// (or a member of one), that is what was meant.
+private without_head_hint(a: &Analysis, scope: Scope, written: string) -> string
+    val dot = written.index_of(".")
+
+    if dot.is_none() then return ""
+
+    val rest = written[dot.unwrap() + 1..<written.bytes.len]
+    var found = a.tables.has_module(in_package(a, scope.pkg, rest))
+    val cut = last_dot_in(rest)
+
+    if !found && cut.is_some() then found = a.tables.has_module(in_package(a, scope.pkg, rest[0..<cut.unwrap()]))
+
+    if found then s" — did you mean '$rest'?" else ""
+end without_head_hint
 
 // The same for a module whose files are all `@tests` files.
 private tests_module_refusal(written: string, file: string) -> string =

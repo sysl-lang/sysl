@@ -207,6 +207,10 @@ private derived_blocks(a: &Analysis, scope: Scope, s: Stmt) -> Buf[Stmt]
         val wrong = derives_problem(entry, simple, s)
 
         if wrong.is_some() then a.fault(scope, entry.span, wrong.unwrap())
+        else if redundant_eq(simple, s)
+            a.caution(scope, entry.span, "a simple enum is already 'Eq' — no variant of it carries " +
+                      "anything, so its value is its discriminant and '==' is that comparison. " +
+                      "Remove 'Eq' from the 'derives' clause; the other three are still worth deriving")
         else if holds_string(seen, simple)
             // Two entries naming one trait mean the reader believes something is happening twice.
             a.fault(scope, entry.span, s"'$simple' is named twice in this 'derives' clause, and " +
@@ -269,22 +273,19 @@ private derives_problem(entry: BoundRef, simple: string, s: Stmt) -> Option[stri
                             "that reads the field you know is there")
         _ -> ()
 
-    // A **simple** enum is already `Eq` by rule: every variant is dataless, so the value is its
-    // discriminant and there is one thing equality could mean. A derived block for one would be
-    // refused by that same rule, with a sentence telling the reader to delete a block they did not
-    // write.
-    if simple == "Eq"
-        *s.kind match
-            EnumDecl(d) ->
-                if simple_sum(d.variants) then
-                    return Some("a simple enum is already 'Eq' — no variant of it carries " +
-                                "anything, so its value is its discriminant and '==' is that " +
-                                "comparison. Remove 'Eq' from the 'derives' clause; the other " +
-                                "three are still worth deriving")
-            _ -> ()
-
     None
 end derives_problem
+
+// **A simple enum is already `Eq` by rule**: every variant is dataless, so the value is its
+// discriminant and there is one thing equality could mean. Naming `Eq` for one is redundant and
+// harmless, so the clause is told (a warning) and no block is written -- the enum is `Eq` anyway.
+private redundant_eq(simple: string, s: Stmt) -> bool
+    if simple != "Eq" then return false
+
+    *s.kind match
+        EnumDecl(d) -> simple_sum(d.variants)
+        _ -> false
+end redundant_eq
 
 // Whether no variant carries anything, which is what makes the value its own discriminant.
 private simple_sum(vs: Buf[EnumVariantDecl]) -> bool
