@@ -476,10 +476,10 @@ A cursor shows as its name: what it has yet to visit is the table's, not text of
 ### Display for Deque[T]
 
 ```sysl
-impl[T] Display for Deque[T]
+impl[T: Display] Display for Deque[T]
 ```
 
-A deque shows as its length, `Deque(len: 3)`, rather than as the ring of slots behind it.
+A deque shows as the elements it holds, front to back, `[1, 2, 3]`, as a `Buf` does.
 
 ### Display for DequeCursor[T]
 
@@ -501,10 +501,10 @@ reader can use.
 ### Display for List[T]
 
 ```sysl
-impl[T] Display for List[T]
+impl[T: Display] Display for List[T]
 ```
 
-A list shows as its length, `List(len: 3)`, rather than as the chain of cells it is built from.
+A list shows as the elements it holds, `[1, 2, 3]` in order, as a `Buf` does.
 
 ### Display for ListCursor[T]
 

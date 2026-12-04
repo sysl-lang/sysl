@@ -276,11 +276,11 @@ ring while a cursor is live leaves the cursor reading the run it started on.
 ### Display for Inline[T, N]
 
 ```sysl
-impl[T, const N: usize] Display for Inline[T, N]
+impl[T: Display, const N: usize] Display for Inline[T, N]
 ```
 
-A buffer shows as its length, `Inline(len: 3)`, rather than as every slot of its storage, the
-unused ones included.
+A buffer shows as the elements it holds, `[1, 2, 3]`, as a `Buf` does; the unused slots of its
+storage are not shown.
 
 ### Display for InlineCursor[T, N]
 
@@ -293,11 +293,11 @@ A cursor shows as how many elements it has yet to yield, `InlineCursor(left: 2)`
 ### Display for InlineRing[T, N]
 
 ```sysl
-impl[T, const N: usize] Display for InlineRing[T, N]
+impl[T: Display, const N: usize] Display for InlineRing[T, N]
 ```
 
-A ring shows as its length, `InlineRing(len: 3)`, rather than as every seat of its storage, the
-empty ones included.
+A ring shows as the elements it holds, oldest first, `[1, 2, 3]`, as a `Buf` does; the empty
+seats of its storage are not shown.
 
 ### Display for InlineRingCursor[T, N]
 
@@ -310,10 +310,10 @@ A cursor shows as how many elements it has yet to yield, `InlineRingCursor(left:
 ### Display for Ring[T]
 
 ```sysl
-impl[T] Display for Ring[T]
+impl[T: Display] Display for Ring[T]
 ```
 
-A ring shows as its length, `Ring(len: 3)`, rather than as the storage address and seats behind it.
+A ring shows as the elements it holds, oldest first, `[1, 2, 3]`, as a `Buf` does.
 
 ### Display for RingCursor[T]
 
