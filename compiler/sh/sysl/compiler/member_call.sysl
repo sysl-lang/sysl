@@ -1053,6 +1053,22 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
         if member.is_some() then return member.unwrap()
     end if
 
+    // **A default reached through a bound at a reference is read with `Self` the reference**: where a
+    // body bounded by a trait stands at `*C` or `&C`, a member the trait provides only as its default
+    // (`object_safety.sysl`'s `off_table_default`) runs that default made real at `Self = *C`, as an
+    // object's does, and the `next` it calls is the referent's -- so `it.take(2).count()` in a
+    // `[I: Iterate]` body at `&up` advances `up` itself, which is Rust's `by_ref`. Seeing through to
+    // the referent's copy of the default would answer a `TakeIter[C]` where the body was checked
+    // against a `TakeIter[I]`, and walk a copy.
+    if cx.at_definition then note_bound_site(cx, span, held)
+
+    if reads_through_any(held) && reached_through_bound(cx, span, held, name)
+        val from = default_through_reference(cx, held, name)
+
+        if from.is_some() then
+            return call_object_default(cx, span, receiver, from.unwrap(), name, args, expected, targs)
+    end if
+
     // **`into_raw` is every counted reference's** -- a generic `&T` and a trait object's included,
     // which reach no table of members -- unless the referent's own type has a member of the name.
     if name == "into_raw" && !owns_member(cx, rty, name)
@@ -1307,6 +1323,39 @@ private reached_through_bound(cx: &Analyzer, span: Span, held: Type, name: strin
 
     false
 end reached_through_bound
+
+// Whether a receiver is a reference or a pointer to a value that is not an object -- what a bound
+// met through its referent stands at.
+private reads_through_any(held: Type) -> bool = held match
+    Ptr(inner, _, _) -> !erased(*inner)
+    Ref(inner, _, _) -> !erased(*inner)
+    _ -> false
+
+// The trait whose default a member reached through a reference is, where the call should run that
+// default with `Self` the reference (`call_member`): a trait taking no parameters of its own, which
+// reaches the member only as its default (an object default is filed for it) and which the referent
+// implements. **It is the trait's default and never the referent's own**, as on an object: the
+// referent's `impl` may have replaced it, but that body's `Self` is the referent. Nothing otherwise,
+// and the call sees through to the referent as any other does.
+private default_through_reference(cx: &Analyzer, held: Type, name: string) -> Option[Bound]
+    val referent = held match
+        Ptr(inner, _, _) -> *inner
+        Ref(inner, _, _) -> *inner
+        _ -> return None
+
+    for i in 0..<cx.an.tables.types.len()
+        val key = cx.an.tables.types.key_at(i)
+
+        cx.an.tables.types.at(i).kind match
+            TraitOf(d) ->
+                if d.tparams.is_empty() && member_at(cx.an, object_home_key(key), name).is_some() &&
+                   satisfies(cx.an, plain_bound(key, buf()), referent) then
+                    return Some(plain_bound(key, buf()))
+            _ -> ()
+    end for
+
+    None
+end default_through_reference
 
 // Files a `hash`/`eq` call site read at its generic definition: through a bound exactly when the
 // receiver's type there is a type parameter standing for itself.

@@ -1,0 +1,235 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.{Join, Search}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `Iterate`'s adapters are free of cost (`library/iter.md § Lazy, and free of cost`): a chain built
+// and drained in one function is, at `-O2`, one function with no call, no allocation and no adapter
+// struct in memory -- every `next` inlined and the state in registers. The chain is the five stages
+// of the design's `p31` probe, and the hand loop beside it says what the same work costs written out.
+// An erased cursor keeps its one call through the table a turn, and nothing else.
+//
+// Axes: the chain's head (a range, a slice's `iter`); the stages (`map`, `filter`, `take`, `skip`,
+// `enumerate`, `zip`, `rev`); the consumer (`fold`, `sum`, `count`); the cursor erased or not.
+// Cells skipped, with the reason: a chain that ends in `collect` -- it allocates by design, and the
+// buffer's growth path is `tests_bfa`'s; `flat_map`/`flatten`, whose inner cursor is an `Option`
+// field that LLVM keeps in registers or not depending on the inner type, which pins LLVM rather than
+// the library.
+
+private var izc_library_cache: Buf[Program] = buf()
+private var izc_library_read: bool = false
+
+private izc_library() -> Buf[Program]
+    if izc_library_read then return izc_library_cache
+
+    izc_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> izc_library_cache = units
+
+    izc_library_cache
+end izc_library
+
+private izc_skip() -> bool
+    if izc_library().is_empty()
+        print("skipped: the standard module's source is not on this machine")
+        return true
+    end if
+
+    if !clang_available()
+        print("skipped: clang is not installed, so there is no optimizer to ask")
+        return true
+    end if
+
+    false
+end izc_skip
+
+// The LLVM text of the whole module a source lowers to.
+private izc_ir(text: string) -> string
+    val parsed = parse(source_of("t.sysl", forms_imported(text)))
+
+    if !parsed.ok() then panic(s"the fixture was refused: ${parsed.first().message}")
+
+    var units: Buf[Program] = buf()
+
+    for item in izc_library()
+        units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+
+    if !done.reported.is_empty() then panic(s"the fixture was refused: ${done.reported[0].diag.message}")
+
+    val whole = program_of(done, "")
+    val promotions = post_analysis_checks(done.an, whole, buf())
+    val said = errors_of(done.an.diagnostics())
+
+    if !said.is_empty() then panic(s"the fixture was refused: ${analysis_report(said)}")
+
+    val kept = prune(strip_tests(whole), program_own(units))
+
+    ir_print_module(codegen_with_gaps(kept, host_target(), promotions).0)
+end izc_ir
+
+// What clang's `-O2` leaves of a program.
+private izc_optimized(text: string) -> string
+    val dir = make_temp_dir("sysl-izc").unwrap()
+    val file = s"$dir/t.ll"
+
+    write_text(file, izc_ir(text)).unwrap()
+
+    val got = capture("clang", ["-O2", "-S", "-emit-llvm", "-o", "-", file], "", [], true).unwrap()
+
+    remove_dir_all(dir).unwrap_or(())
+    assert(got.status.ok(), s"clang refused the emitted IR:\n${got.err.unwrap_or("")}")
+    got.text
+end izc_optimized
+
+// The body of the function whose `define` line holds `name`.
+private izc_body(out: string, name: string) -> string
+    var body = ""
+    var inside = false
+
+    for l in lines_of(out)
+        if !inside && l.starts_with("define") && l.contains(name) then inside = true
+
+        if inside
+            if l == "}" then return body
+
+            body = body + l + "\n"
+        end if
+
+    assert(false, s"no function '$name' in:\n$out")
+    body
+end izc_body
+
+// The lines of a body that are calls, intrinsics aside: `llvm.*` is an instruction in a call's
+// clothes (`umin`, `smax`, a lifetime marker), never a call into the library.
+private izc_calls(body: string) -> Buf[string]
+    var found: Buf[string] = buf()
+
+    for l in lines_of(body)
+        if (l.contains(" call ") || l.contains("invoke ")) && !l.contains("@llvm.") then found.push(l)
+
+    found
+
+// No call, no allocation, no adapter struct in memory: an `alloca` of any kind is one, since every
+// stage's state is a scalar once it has been taken apart, and a struct loaded or stored whole is
+// another. (The adapters' names survive only in the labels of the blocks inlining left behind.)
+private izc_assert_free(body: string)
+    for c in izc_calls(body)
+        // A function handed a view it owns gives it back once, on the way out: that is the
+        // parameter's, not the chain's.
+        assert(c.contains("@arc.reap(ptr %xs.param"), body)
+
+    assert(!body.contains("alloca"), body)
+    assert(!body.contains("malloc"), body)
+    assert(!body.contains("load %\"struct"), body)
+    assert(!body.contains("store %\"struct"), body)
+
+// The fixture as a module, whose functions are named `demo$…` in the IR.
+private izc_program() -> string = "module demo\n\n" + izc_source()
+
+// clang quotes a name holding a `$`; a function taking a view is lowered as `….owned` beside its
+// borrowing twin, so the name is matched up to its quote or its suffix.
+private izc_fn(name: string) -> string = "@\"demo$" + name
+
+private izc_source() -> string = raw"""
+    chain(n: int, k: usize) -> int =
+        (0..<n).map(x -> x * 3).filter(x -> x % 2 == 0).map(x -> x + 1).take(k).fold(0, (a, x) -> a + x)
+
+    hand(n: int, k: usize) -> int
+        var acc = 0
+        var taken: usize = 0
+
+        for x in 0..<n
+            val y = x * 3
+
+            if y % 2 == 0
+                if taken == k then return acc
+                acc += y + 1
+                taken += 1
+
+        acc
+
+    sliced(xs: []const int) -> int = xs.iter().skip(1).enumerate().map(p -> int(p.0) * p.1).sum()
+
+    zipped(xs: []const int) -> int = int(xs.iter().zip(xs.iter().rev()).filter(p -> p.0 < p.1).count())
+
+    erased(o: *Iterate[int]) -> int = o.map(x -> x + 1).fold(0, (a, x) -> a + x)
+
+    main()
+        var r = 0..<4
+
+        if chain(100, 7) != 133 || hand(100, 7) != 133 then panic("chain and hand loop differ")
+        if sliced([1, 2, 3][..]) != 3 || zipped([1, 2, 3][..]) != 1 then panic("slice chains")
+        if erased(&r) != 10 then panic("erased")
+    """
+
+@test("the five-stage chain at -O2 is a function with no call, no allocation and no adapter in memory")
+izc_chain_is_free()
+    if izc_skip() then return
+
+    val out = izc_optimized(izc_program())
+
+    izc_assert_free(izc_body(out, izc_fn("chain\"")))
+    izc_assert_free(izc_body(out, izc_fn("hand\"")))
+
+@test("a slice's chain through skip, enumerate, map and sum is as free")
+izc_slice_chain_is_free()
+    if izc_skip() then return
+
+    izc_assert_free(izc_body(izc_optimized(izc_program()), izc_fn("sliced")))
+
+@test("zip against the same slice walked backwards is as free")
+izc_zip_rev_is_free()
+    if izc_skip() then return
+
+    izc_assert_free(izc_body(izc_optimized(izc_program()), izc_fn("zipped")))
+
+@test("an erased cursor keeps one call through its table a turn, and no other")
+izc_erased_one_call()
+    if izc_skip() then return
+
+    val calls = izc_calls(izc_body(izc_optimized(izc_program()), izc_fn("erased")))
+
+    // Loop rotation may leave the call at two sites, one before the loop and one in it; each is the
+    // table's `next`, through a pointer, and nothing else is called.
+    assert(!calls.is_empty())
+    assert(calls.len() <= 2, calls.join("\n"))
+
+    for c in calls
+        assert(!c.contains("@"), c)
+
+@test("the chain and the hand loop answer the same")
+izc_chain_answers_as_the_hand_loop()
+    if izc_skip() then return
+
+    val root = runner_project("main.sysl", forms_imported(izc_source()))
+    val cache = make_temp_dir("sysl-izc-cache").unwrap()
+
+    use_run_cache_dir(Some(cache))
+
+    var said: Buf[string] = buf()
+    val sink = &said
+    val code = run_cli(["sysl", "run", s"$root/main.sysl", "-O2"], piece -> sink.push(piece))
+
+    use_run_cache_dir(None)
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(cache).unwrap_or(())
+
+    var text = ""
+
+    for piece in said
+        text = text + piece
+
+    // The program checks its own answers and panics on a wrong one.
+    assert_eq(code, 0, text)

@@ -20,7 +20,7 @@ and when to reach for it instead of its neighbour.
 
 ## Index
 
-[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Display for Cursor[K, V]](#display-for-cursork-v) [Display for Deque[T]](#display-for-dequet) [Display for DequeCursor[T]](#display-for-dequecursort) [Display for Heap[T]](#display-for-heapt) [Display for List[T]](#display-for-listt) [Display for ListCursor[T]](#display-for-listcursort) [Display for Map[K, V]](#display-for-mapk-v) [Display for Set[K]](#display-for-setk) [Display for SetCursor[K]](#display-for-setcursork) [Index for Deque[T]](#index-for-dequet) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for Set[K]](#walk-for-setk)
+[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor[T]](#back-for-dequecursort) [Display for Cursor[K, V]](#display-for-cursork-v) [Display for Deque[T]](#display-for-dequet) [Display for DequeCursor[T]](#display-for-dequecursort) [Display for Heap[T]](#display-for-heapt) [Display for List[T]](#display-for-listt) [Display for ListCursor[T]](#display-for-listcursort) [Display for Map[K, V]](#display-for-mapk-v) [Display for Set[K]](#display-for-setk) [Display for SetCursor[K]](#display-for-setcursork) [FromIter for Deque[T]](#fromiter-for-dequet) [FromIter for Heap[T]](#fromiter-for-heapt) [FromIter for List[T]](#fromiter-for-listt) [FromIter for Map[K, V]](#fromiter-for-mapk-v) [FromIter for Set[K]](#fromiter-for-setk) [Index for Deque[T]](#index-for-dequet) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for Set[K]](#walk-for-setk)
 
 ## Functions
 
@@ -260,13 +260,17 @@ on purpose.
 struct DequeCursor[T]
     private elems: []Option[T]
     head: usize
-    count: usize
+    stop: usize
     at: usize
 ```
 
 A walk from the front to the back. It holds the storage rather than the deque, so pushing onto the
 deque while a cursor is live leaves the cursor reading the ring it started on; an element the deque
 gives up meanwhile is a slot that reads `None`, and the walk ends there.
+
+What is left is the positions `at..<stop` counted from the head: `next` takes from `at` and
+`next_back` from just below `stop`, so the two meet in the middle. (`stop` was once `count`, a name
+`Iterate.count` now has.)
 
 ### `Heap`
 
@@ -465,6 +469,12 @@ is still a list nothing has been hashed, and the field holds zero.
 
 ## Implementations
 
+### Back for DequeCursor[T]
+
+```sysl
+impl[T] Back for DequeCursor[T]
+```
+
 ### Display for Cursor[K, V]
 
 ```sysl
@@ -537,6 +547,49 @@ impl[K] Display for SetCursor[K]
 ```
 
 A cursor shows as its name: what it has yet to visit is the set's, not text of its own.
+
+### FromIter for Deque[T]
+
+```sysl
+impl[T] FromIter[T] for Deque[T]
+```
+
+`collect` into a deque, front to back in the walk's order.
+
+### FromIter for Heap[T]
+
+```sysl
+impl[T: Ord] FromIter[T] for Heap[T]
+```
+
+`collect` into a heap: every element gathered first and heaped at once, as `heap_of` does, so it
+is linear rather than a push an element.
+
+### FromIter for List[T]
+
+```sysl
+impl[T] FromIter[T] for List[T]
+```
+
+`collect` into a list: built on the front as the walk goes, so reversed, then reversed back -- a
+cursor cannot be walked from its end the way `list_of` walks a slice.
+
+### FromIter for Map[K, V]
+
+```sysl
+impl[K: Hash + Eq, V] FromIter[(K, V)] for Map[K, V]
+```
+
+`collect` into a map from a walk of `(key, value)` pairs. A key met twice keeps its **last**
+value, as a `put` of each pair in turn would; the room is the walk's lower size hint.
+
+### FromIter for Set[K]
+
+```sysl
+impl[K: Hash + Eq] FromIter[K] for Set[K]
+```
+
+`collect` into a set: each key once, however often the walk meets it.
 
 ### Index for Deque[T]
 

@@ -11,16 +11,17 @@ import sysl.text.Search
 // **Every output and diagnostic here was read out of the reference compiler (0.0.156)** by handing
 // the installed `sysl` the same program. The harness is `tests_enm_enum_run.sysl`'s.
 
-// A counter: the smallest thing that is a sequence without being storage.
+// A counter: the smallest thing that is a sequence without being storage. Its bound is `top`, not
+// `last`: `Iterate` provides `last`, and a field may not share a name with a member.
 private itt_upto(rest: string) -> string = raw"""
     struct Upto
         at: int
-        last: int
+        top: int
     end Upto
     impl Iterate for Upto
         type Item = int
         next(*self) -> Option[int]
-            if self.at > self.last then return None
+            if self.at > self.top then return None
             self.at += 1
             Some(self.at - 1)
         end next
@@ -55,6 +56,32 @@ itt_a_type_that_implements_iterate()
     if !enm_ready() then return
 
     assert_eq(enm_ran(itt_upto("for i in Upto(1, 4) do print(i)\n")), "1\n2\n3\n4\n")
+
+// `Iterate` provides `count`, `last`, `map` and the rest, so a cursor whose field or own member takes
+// one of those names collides with it -- the cursor that was written before they existed included.
+@test("a cursor's field may not take a name Iterate provides")
+itt_field_named_like_a_provided_member()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        struct Upto
+            at: int
+            last: int
+        end Upto
+        impl Iterate for Upto
+            type Item = int
+            next(*self) -> Option[int] = None
+        print(1)
+        """).0
+
+    assert(said.contains("error: type 'Upto' has both a field and a member named 'last'"), said)
+
+@test("and the provided members answer on a cursor a program wrote")
+itt_provided_members_on_a_program_cursor()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(itt_upto("print(Upto(1, 4).map(x -> x * 2).sum(), Upto(1, 4).count(), Upto(1, 4).last())\n")),
+              "20 4 Some(4)\n")
 
 // Two-, three- and four-byte encodings are all here, so a decoder that handled only the short forms
 // fails.

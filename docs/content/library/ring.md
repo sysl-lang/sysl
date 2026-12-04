@@ -198,7 +198,9 @@ the capacity being the caller's number rather than one this module chose: a prog
 six slots gets six. So wrapping is a compare and a subtract instead of a mask.
 
 **A cursor holds the storage rather than the ring**, so pushing while one is live leaves it reading
-the run it started on.
+the run it started on. It is an [`Iterate`](/library/iter/) and a
+[`Back`](/library/iter/#back-a-walk-from-either-end), so `r.walk().rev()` walks from the back to the
+front and `r.walk().map(f).sum()` is a lazy chain.
 
 ## A popped value is given up at the pop
 

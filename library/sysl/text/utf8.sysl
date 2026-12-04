@@ -403,26 +403,6 @@ struct Chars
         if self.at >= self.rest.len then return None
 
         Some(step_at(self.rest, self.at).0)
-
-    /** How many characters are left, which costs a walk of the remaining bytes -- there is nothing
-     * in the representation that knows it, since the whole point of UTF-8 is that the count and the
-     * byte length are different numbers. By value again, so counting does not consume.
-     *
-     * It reads how far each step reaches and skips, decoding nothing: what a count needs to know is
-     * where the characters start, not what they are. Bytes that are not text count as the one
-     * replacement character the walk would hand back for them, so this agrees with `next` rather
-     * than with the byte length.
-     */
-    count(self) -> usize
-        var n: usize = 0
-        var i = self.at
-
-        while i < self.rest.len
-            i += scan_at(self.rest, i).width()
-            n += 1
-
-        n
-    end count
 end Chars
 
 chars_of(b: []const u8) -> Chars = Chars(b, 0)
@@ -437,6 +417,33 @@ impl Iterate for Chars
         self.at += width
         Some(c)
     end next
+
+    /** How many characters are left, which costs a walk of the remaining bytes -- there is nothing
+     * in the representation that knows it, since the whole point of UTF-8 is that the count and the
+     * byte length are different numbers. By value, as every `Iterate` consumer is, so counting does
+     * not consume.
+     *
+     * It replaces `Iterate.count` because it reads how far each step reaches and skips, decoding
+     * nothing: what a count needs to know is where the characters start, not what they are. Bytes
+     * that are not text count as the one replacement character the walk would hand back for them, so
+     * this agrees with `next` rather than with the byte length.
+     */
+    override count(self) -> usize
+        var n: usize = 0
+        var i = self.at
+
+        while i < self.rest.len
+            i += scan_at(self.rest, i).width()
+            n += 1
+
+        n
+    end count
+
+    /** Each character is one to four bytes, so the bytes left bound the count from both sides. */
+    override size_hint(self) -> (usize, Option[usize])
+        val left = self.rest.len - self.at
+
+        ((left + 3) / 4, Some(left))
 
 /** The same walk, reporting where each character started as well as what it was.
  *
