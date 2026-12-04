@@ -101,6 +101,40 @@ test("errdefer is a keyword like defer", async () => {
     assert.ok((await scopesOf("defer cleanup()", "defer")).includes("keyword.control.sysl"))
 })
 
+const keywordScopes = ["keyword.control.sysl", "keyword.declaration.sysl", "storage.modifier.sysl", "keyword.other.sysl", "variable.language.self.sysl"]
+const isKeyword = (scopes: string[]) => scopes.some(s => keywordScopes.includes(s))
+
+test("a reserved word after a dot is a member, not a keyword", async () => {
+    const call = await scopesOf("o.then(p)", "then")
+    assert.ok(!isKeyword(call))
+    assert.ok(call.includes("entity.name.function.call.sysl"), "a member call is a call name, like o.go(p)")
+    assert.deepEqual(await scopesOf("o.go(p)", "go"), call.map(s => s))
+    const chain = await scopesOf("a.loop.b", "loop")
+    assert.ok(!isKeyword(chain))
+    assert.ok(!chain.includes("entity.name.function.call.sysl"))
+    assert.deepEqual(chain, await scopesOf("a.foo.b", "foo"))
+    assert.ok(!isKeyword(await scopesOf("x . match", "match")))
+    assert.ok(!isKeyword(await scopesOf("x.loop", "loop")))
+    assert.ok(!isKeyword(await scopesOf("x.val + 1", "val")))
+})
+
+test("a reserved word elsewhere stays a keyword around a member word", async () => {
+    assert.ok((await scopesOf("then", "then")).includes("keyword.control.sysl"))
+    assert.ok((await scopesOf("if a then b", "then")).includes("keyword.control.sysl"))
+    assert.ok((await scopesOf("if o.then(p) then b", "if")).includes("keyword.control.sysl"))
+    const lines = "if o.then(p) then b"
+    const at = lines.lastIndexOf("then")
+    const grammar = await registry.loadGrammar("source.sysl")
+    const { tokens } = grammar!.tokenizeLine(lines, vsctm.INITIAL)
+    assert.ok(tokens.find(t => t.startIndex <= at && at < t.endIndex)!.scopes.includes("keyword.control.sysl"))
+})
+
+test("a range dot does not make the next word a member", async () => {
+    assert.ok((await scopesOf("0..then", "then")).includes("keyword.control.sysl"))
+    assert.ok((await scopesOf("0..<then", "then")).includes("keyword.control.sysl"))
+    assert.ok((await scopesOf("for i in 0..loop", "loop")).includes("keyword.control.sysl"))
+})
+
 test("a contextual word is a keyword where it reads as one", async () => {
     assert.ok((await scopesOf("val x: some Shape = y", "some")).includes("keyword.other.sysl"))
 })
