@@ -712,7 +712,10 @@ a 'val' is written once, so assignment has nothing to write through
 
 **Read-only means read-only at every depth.** `k = …`, `k[0] = …`, `k[0] += 1` and `k[0]++` are all
 refused on a module-level `val`, and so is `&k[0]` — a `*T` is a licence to write, and handing one
-out would move the mistake one step away from where it could still be reported.
+out would move the mistake one step away from where it could still be reported. The one address a
+`val` hands out is a closure's, as a `*Fn`: that pointer is good only for calling, and a closure whose
+call writes nothing of itself is what a `val` may be called on anyway
+([closures](/reference/expressions/#a-fn-points-at-a-closure-stored-anywhere)).
 
 **Slicing is allowed, and yields a `[]const T`.** That is what lets a table be *read and passed*
 rather than only read: the read-only property travels with the view, through a name, through a call,

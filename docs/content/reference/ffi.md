@@ -2987,6 +2987,7 @@ be invisible. So the three are three:
 |---|---|---|
 | `A -> R` at a parameter | a bound over `Fn`, monomorphized and inlined | nothing |
 | `&Fn(A) -> R` | a heap-boxed callable, counted | two words |
+| `*Fn(A) -> R` | a closure stored somewhere else, and its call table | two words |
 | `*extern(A) -> R` | the address of code compiled to C's convention | one word |
 
 It is also **not `*T` of anything**. A raw pointer addresses a *value* — one that can be read
@@ -3015,6 +3016,23 @@ print(installed == null, &compare == null)
 
 ```output
 true false
+```
+
+### A sysl callable is not a C function pointer
+
+**A `*Fn` reads like a callback and is not one**: it is a closure's address beside its call table
+([closures](/reference/expressions/#a-fn-points-at-a-closure-stored-anywhere)), and a call through it
+hands the closure its own storage. C calls one word of code. So an `extern` or an `@export` whose
+parameter or result is a `*Fn` is refused, and the refusal names the `*extern` C calls — with what the
+callback reads besides its arguments handed over beside it, as C's own interfaces take a context
+pointer:
+
+```sysl
+extern on_tick(cb: *Fn(u32) -> unit)
+```
+
+```error
+'cb' of the 'extern' 'on_tick' is *Fn(uint) -> unit, which C has no way to spell. A '*Fn(uint) -> unit' is a sysl callable: the closure's address beside its call table, two words where C's function pointer is one, and a call through it hands the closure its own storage. C calls a '*extern(uint) -> unit'
 ```
 
 ### A generic function's address — the instantiation is read off the type

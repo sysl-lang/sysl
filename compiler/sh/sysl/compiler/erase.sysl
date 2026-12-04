@@ -48,6 +48,11 @@ erase_to(cx: &Analyzer, t: TExpr, want: Type) -> TExpr
                 if !conforms(cx.an, trait_bound_of(tr), inner)
                     return if near_miss(cx, tr, inner) then erase(cx, t, tr, inner, want, false) else by_rule(cx, t, tr, inner, want)
 
+                // **A closure that captured nothing has nothing to point at** -- a named function is
+                // one, and so is a literal reading no local -- so its `*Fn` is its table beside an
+                // address nothing reads, and it lasts the run as the function does.
+                if capture_free_object(inner, want) then return erase(cx, t, tr, inner, want, false)
+
                 // A concrete value where a *raw* object was expected has no address of its own to
                 // hand over, and taking one silently would be putting a pointer to a temporary in a
                 // program.
@@ -67,6 +72,19 @@ erase_to(cx: &Analyzer, t: TExpr, want: Type) -> TExpr
                 erase(cx, TExpr(t.span, TBox(t, Ref(inner, sync, kind))), tr, inner, want, true)
         _ -> t
 end erase_to
+
+// Whether a value going into a raw object is a closure that captured nothing: a named function, or a
+// literal that reads no local. Its call reads nothing through the object's address, so the object
+// needs no storage behind it (`emit_vtable.sysl`'s `gen_erase` points it at the table).
+capture_free_object(inner: Type, want: Type) -> bool
+    want match
+        Ptr(_, _, _) -> ()
+        _ -> return false
+
+    inner match
+        Struct(d) -> is_closure_literal(inner) && d.stored().is_empty()
+        _ -> false
+end capture_free_object
 
 // A concrete type that does not implement the object's trait, but comes close: it implements the
 // trait at other arguments, or an `impl` covers it on a condition it fails. Such a value is meant for

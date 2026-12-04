@@ -1952,6 +1952,22 @@ private all_carried(fields: Buf[(string, Type)]) -> bool
     true
 end all_carried
 
+// The C function pointer a `*Fn(A…) -> R` would be mistaken for, `*extern(A…) -> R`.
+c_callback_of(t: Type) -> Option[Type] = repr(t) match
+    Ptr(inner, _, _) -> repr(*inner) match
+        Trait(name, args, _) -> fn_parts(name, args) match
+            Some(parts) -> Some(CFn(parts.0, parts.1, buf()))
+            None -> None
+        _ -> None
+    _ -> None
+
+// Why a `*Fn` is not C's function pointer, and what C's is.
+callable_pointer_advice(t: Type) -> string =
+    s"A '${type_show(t)}' is a sysl callable: the closure's address beside its call table, two words " +
+    "where C's function pointer is one, and a call through it hands the closure its own storage. C " +
+    s"calls a '${type_show(c_callback_of(t).unwrap())}', with what it reads besides its arguments " +
+    "passed beside it"
+
 // The one line of help the refusal can honestly give, which differs by what was written. Anything
 // with no specific advice gets none rather than a guess.
 export_advice(t: Type) -> string = repr(t) match
@@ -1962,7 +1978,8 @@ export_advice(t: Type) -> string = repr(t) match
     Trait(_, _, _) -> "A trait object is a value and a method table together. Export one function " +
                       "per implementation, or take a function pointer"
     Ptr(_, _, _) ->
-        if erased(repr(t))
+        if c_callback_of(t).is_some() then callable_pointer_advice(t)
+        else if erased(repr(t))
             "A pointer to a trait is the value and its method table together, so it is two words " +
             "rather than the one every other pointer is. Point at the concrete type instead"
         else ""

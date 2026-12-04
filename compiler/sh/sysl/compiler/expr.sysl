@@ -2043,7 +2043,7 @@ private unary_expr(cx: &Analyzer, e: Expr, op: string, operand: Expr,
                               s"$box is put in one where it stands")
             _ -> ()
 
-        return address_expr(cx, e.span, operand, wants_non_null(expected))
+        return address_expr(cx, e.span, operand, wants_non_null(expected), expected)
     end if
     if op == "*" then return deref_expr(cx, e.span, operand)
 
@@ -2100,7 +2100,8 @@ end unary_expr
 // **An address is never null, so it is a `*nonnull T` where the position wants one** (`non_null`),
 // and the `*T` it has always been everywhere else: a `val p = &x` stays a pointer that may later be
 // set to `null`.
-private address_expr(cx: &Analyzer, span: Span, operand: Expr, non_null: bool) -> TExpr
+private address_expr(cx: &Analyzer, span: Span, operand: Expr, non_null: bool,
+                     expected: Option[Type] = None) -> TExpr
     // A nested function's environment is the frame it was declared in, and an address is a way of
     // carrying it out of that frame -- the same reason the name is not a value either.
     val named = nested_ident(operand)
@@ -2135,7 +2136,14 @@ private address_expr(cx: &Analyzer, span: Span, operand: Expr, non_null: bool) -
         // storage still has to be storage this program may write. `require_place` is where both
         // demands are worded, and it is the same demand an assignment target is held to: a `val` is
         // written once, and a string's bytes have no address to write through at all.
-        val place = require_place(cx, t, operand, "'&'", false, Some(span))
+        //
+        // **A closure's address erased into a `*Fn` is good only for calling it**, so it is asked
+        // what a call on the place is asked rather than what a write is: a `val` holding a closure
+        // whose call leaves it as it was hands out a `*Fn` (`refuse_callable_address`).
+        val called = callable_pointer_wanted(cx, expected, ty)
+        val place = require_place(cx, t, operand, "'&'", false, Some(span), called.is_some())
+
+        if called.is_some() then refuse_callable_address(cx, span, place, called.unwrap())
 
         // An alias is refused where its type would carry less than the storage does: a pointer into
         // a struct whose invariant reads the field names no such struct, and a pointer into a
@@ -2157,6 +2165,19 @@ private address_expr(cx: &Analyzer, span: Span, operand: Expr, non_null: bool) -
 
     TExpr(span, TTempAddr(t, Ptr(ty, false, non_null)))
 end address_expr
+
+// The `*Fn` or `*const Fn` a position wants where what `&` is taken of is a closure, which is the one
+// address handed out for calling and nothing else.
+private callable_pointer_wanted(cx: &Analyzer, expected: Option[Type], ty: Type) -> Option[Type]
+    if expected.is_none() || !is_closure_literal(ty) then return None
+
+    val want = nameless(expected.unwrap())
+
+    want match
+        Ptr(inner, _, _) ->
+            if is_trait(*inner) && callable_signature(cx.an, want).is_some() then Some(want) else None
+        _ -> None
+end callable_pointer_wanted
 
 // Whether a position wants a pointer that is never null: a `*nonnull T` or a `*const nonnull T`,
 // under whatever name it was written.

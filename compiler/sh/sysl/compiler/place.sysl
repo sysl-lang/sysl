@@ -36,8 +36,12 @@ analyze_place(cx: &Analyzer, target: Expr, what: string, whole: Span) -> TExpr =
 //
 // `anchor` is where a refusal is reported, where that is not the target itself: a `&` is refused at
 // the whole `&x`, which is the form that asked for the address.
+//
+// `called` is a `&` of a closure erased into a `*Fn`: the address is used for nothing but calling,
+// so a `val` is not refused here -- the caller asks the question a call on the `val` asks
+// (`refuse_callable_address`).
 require_place(cx: &Analyzer, t: TExpr, target: Expr, what: string, writes: bool,
-              anchor: Option[Span] = None) -> TExpr
+              anchor: Option[Span] = None, called: bool = false) -> TExpr
     if texpr_type(t) == Unknown then return t
 
     val at = anchor.unwrap_or(anchor_of(target))
@@ -58,7 +62,7 @@ require_place(cx: &Analyzer, t: TExpr, target: Expr, what: string, writes: bool,
             return t
         end if
 
-        if local.is_some() && local.unwrap().read_only
+        if local.is_some() && local.unwrap().read_only && !called
             cx.fault(at, written_once(local.unwrap(), what))
 
             return t
@@ -119,12 +123,12 @@ require_place(cx: &Analyzer, t: TExpr, target: Expr, what: string, writes: bool,
 
     val root = root_local(cx, t)
 
-    if root.is_some() && root.unwrap().read_only then
+    if root.is_some() && root.unwrap().read_only && !called then
         cx.fault(at, written_once(root.unwrap(), what))
 
     // Module storage bound by a `val` is written once for the same reason a local one is: the
     // promise is about the name, and the name is the module's.
-    if root.is_none() && global_written_once(cx, t) then
+    if root.is_none() && !called && global_written_once(cx, t) then
         cx.fault(at, s"a 'val' is written once, so $what has nothing to write through")
 
     // A field reached through a `&sync` is shared with every thread holding it (`sync_writes.sysl`).
@@ -271,6 +275,37 @@ refuse_written_once_receiver(cx: &Analyzer, span: Span, place: TExpr, member: st
 
     cx.fault(span, head + tail)
 end refuse_written_once_receiver
+
+// **`&f` erased into a `*Fn` is asked what a call on `f` is asked**, the pointer being good for
+// nothing but calling: a `val`, a module `val` and a place reached through a `*const` hold a closure
+// whose call leaves it as it was, and a `*const Fn` holds only such a closure, wherever it lives. A
+// closure whose writes all reach captures it may hold by reference is owed until its mode is known,
+// as its call is.
+refuse_callable_address(cx: &Analyzer, span: Span, place: TExpr, want: Type)
+    val base = texpr_type(place) match
+        Struct(st) -> st.base
+        _ -> return
+
+    if cx.an.read_only_closures.has(base) then return
+
+    refuse_written_once_receiver(cx, span, place, "call")
+
+    val read_only_want = want match
+        Ptr(_, ro, _) -> ro
+        _ -> false
+
+    if !read_only_want || written_once_place(cx, place) || global_written_once(cx, place) ||
+       const_pointer_of(cx, place).is_some() then
+        return
+
+    val head = s"calling this closure writes the copy it holds of what it captured, and a " +
+        s"'${type_show(want)}' may be read through and not written"
+    val tail = s" — hand it on as a '${type_show(Ptr(pointee_of(want), false, false))}'"
+
+    if owe_closure_call(cx, span, base, head, ", and this closure captures by value, since ", tail) then return
+
+    cx.fault(span, head + tail)
+end refuse_callable_address
 
 // A call of a closure whose writes all reach captures it may hold by reference, owed until its mode
 // is known: once for each capture it writes, said where any of them is held by value. **Without a
