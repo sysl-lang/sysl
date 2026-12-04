@@ -8,9 +8,11 @@ summary: "Five containers, each with a shape a slice and a `Buf` cannot give you
 ---
 
 `Map` and `Set` over one flat probe table, `Deque` for a queue cheap at both ends, `Heap` for a
-priority queue, and `List` — an immutable singly linked list that shares its tail. Every one of
-them owns its elements and grows, so every one of them needs an allocator; the fixed-capacity
-complement is `sysl.container.ring`, which needs none.
+priority queue, and `List` — an immutable singly linked list that shares its tail.
+
+**All five own their elements and grow, so all five need an allocator.** The containers of a
+fixed capacity, which need none, are `sysl.container.ring`'s: `Ring`, `InlineRing` and `Inline`,
+in a module that says `@no_alloc`.
 
 **A module rather than five**, because what a program wants from here is a data structure and the
 choice between them is the interesting part. Each file's own header says what its structure costs
@@ -279,8 +281,7 @@ A priority queue: the smallest element is always the next one out.
 queue is actually reached for -- a scheduler ordered by deadline, a shortest-path search ordered
 by distance, an event loop ordered by time -- all want the *smallest* first, and all three would
 otherwise have to negate their keys to get it. A max-heap is a min-heap over a reversed
-comparison, and reversing `Ord` needs a wrapper type the caller would have to declare, so
-whichever way round this goes one set of callers pays. It goes the way the common cases want.
+comparison: `Heap[sysl.cmp.Rev[T]]` pops the largest first, with nothing to declare.
 
 **The shape is a binary heap laid out in a `Buf`**, with no tree and no pointers: the children of
 the element at `i` are at `2i + 1` and `2i + 2`, and its parent is at `(i - 1) / 2`. So the whole

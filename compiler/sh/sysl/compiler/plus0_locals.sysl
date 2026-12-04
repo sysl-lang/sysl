@@ -530,6 +530,10 @@ private gather_node(e: *Emit, g: &Gather, x: TExpr) = *x.kind match
     TUpdate(place, _, _, _, _, _, _) -> bar_place(g, place)
     TIncDec(place, _, _, _, _) -> bar_place(g, place)
     TAddrOf(place, _) -> bar_place(g, place)
+
+    // A local asked whether it is the only reference holds a count of its own, so the answer counts
+    // it beside the storage it was read out of.
+    TIsUnique(place) -> bar_place(g, place)
     _ -> ()
 
 // The `is` bindings of a condition, each one's scope the terms after it and the body it guards (list
@@ -1084,6 +1088,21 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
 
             note_slots(es, op, elem)
             sink.events.push(Event(es.w, "", false, "", s"'$op'", x.span))
+        TIsUnique(value) ->
+            val es = edge_sink()
+
+            es.count(texpr_type(value))
+            sink.events.push(Event(es.w, "", false, "", "'is_unique'", x.span))
+
+            // A value still in a root's own slot is backed along no edge, so no count read meets it:
+            // the question is a use of the root it asks about, and a local read out of that root
+            // holds a count of its own for the answer to see.
+            place_base(value) match
+                Some(name) ->
+                    if root_name(name, params, tops) then
+                        sink.events.push(Event(edge_writes_none(), name, false, "",
+                                               s"'${shown(name)}' is asked whether it is the only reference", x.span))
+                None -> ()
         TAtomic(op, _, _, _, at, _) ->
             if op != "load"
                 val es = edge_sink()
@@ -1165,7 +1184,7 @@ private backing(g: &Gather, alive: Buf[bool], backs: Buf[Option[Back]], params: 
         if root_name(name, params, tops) then Some(back_root(name)) else None
     // Through a `&sync` another domain may write the chain, so nothing read through one is backed.
     TDeref(operand, _) -> underlying(texpr_type(operand)) match
-        Ref(_, sync) ->
+        Ref(_, sync, _) ->
             if sync then return None
 
             backing(g, alive, backs, params, tops, operand).map(b -> Back(b.roots, b.keys, b.named, false))
@@ -1543,7 +1562,7 @@ private arg_back(e: *Emit, w: &ArgWalk, x: TExpr) -> Option[Back] = *x.kind matc
     TLoad(name, _) ->
         if e.held_args.unrooted.has(name) || !held_unless(e, x, w.written) then None else Some(back_root(name))
     TDeref(operand, _) -> repr(texpr_type(operand)) match
-        Ref(_, sync) ->
+        Ref(_, sync, _) ->
             if sync then return None
 
             arg_back(e, w, operand).map(b -> Back(b.roots, b.keys, b.named, false))
@@ -1625,7 +1644,7 @@ private place_back(e: *Emit, x: TExpr, env: Buf[(string, Back)]) -> Option[Back]
         Array(_, _, _) -> place_back(e, r, env)
         _ -> None
     TDeref(operand, _) -> repr(texpr_type(operand)) match
-        Ref(_, sync) -> if sync then None else place_back(e, operand, env).map(b -> Back(b.roots, b.keys, b.named, false))
+        Ref(_, sync, _) -> if sync then None else place_back(e, operand, env).map(b -> Back(b.roots, b.keys, b.named, false))
         _ -> None
     TBlockExpr(b) -> if b.stmts.is_empty() && b.result.is_some() then place_back(e, b.result.unwrap(), env) else None
     TCall(name, args, _, _) ->
@@ -1803,7 +1822,7 @@ private type_reaches(from: Type, target: Type) -> bool
             if p == goal then return true
 
             p match
-                Ref(inner, _) -> todo.push(underlying(*inner))
+                Ref(inner, _, _) -> todo.push(underlying(*inner))
                 Ptr(inner, _, _) -> todo.push(underlying(*inner))
                 Weak(inner) -> todo.push(underlying(*inner))
                 Volatile(inner) -> todo.push(underlying(*inner))

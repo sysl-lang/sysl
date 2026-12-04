@@ -125,8 +125,8 @@ val z: int = b + 300
 the literal 300 does not fit u8
 ```
 
-**A binding given a bare literal takes its type from its first use that fixes one**, not from the
-literal: a comparison, an argument, a result, or arithmetic beside an operand of a type of its own.
+**A binding given a bare literal — or arithmetic over literals alone, `0xF0 | 0x0F`, or a tuple of
+them — takes its type from its first use that fixes one**, not from the literal: a comparison, an argument, a result, or arithmetic beside an operand of a type of its own.
 In `var sum = 250` followed by `sum + b` over a `u8`, `sum` is a `u8` — and `var s = 300` beside the
 same `b` is refused as `300` would be with `u8` written. A binding no use fixes is the literal's
 default, `int` or `real` ([declarations](/reference/declarations/#a-literal-binding-takes-its-type-from-its-first-use)).

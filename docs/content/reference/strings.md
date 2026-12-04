@@ -628,6 +628,10 @@ visible at the point it happens; a `+` that accepted "anything with a string for
 `+` is the only arithmetic operator a string defines. The rest are rejected as they are for any type
 that does not define them.
 
+Bytes join too, but as views: `+` over two slices of one element type is
+[a join of their elements](/reference/arrays/#joining-two-views), and a string meets one only
+through its `.bytes`, never as itself.
+
 ## Rendering a value
 
 `x.to_string()` is the written conversion from a value to its string form — the counterpart to the

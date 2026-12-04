@@ -453,6 +453,14 @@ const_val_image(cx: &Analyzer, name: string, init: TExpr) -> Option[TExpr] = con
     Ok(image) -> image
     Err(_) -> None
 
+// What a read of module storage comes to while compiling, as the literal it would be laid down as --
+// how a `+` joining two views reads a `val` that is constant data (`view_join.sysl`). `None` where it
+// is not known until the program runs; nothing is refused here.
+constant_literal(cx: &Analyzer, t: TExpr) -> Option[TExpr] =
+    evaluate(cx.an, cx.scope, "the operand", t, no_fuse_here(cx)) match
+        EvValue(Some(v)) -> value_literal(cx.an.evaluation, t.span, v, texpr_type(t))
+        _ -> None
+
 // The same, telling a trap -- already refused at the initializer -- from an evaluation that stopped
 // at something it does not hold, so a caller trying the parts next does not run, and refuse, the
 // same call twice.
@@ -1273,7 +1281,7 @@ private unheld_in(t: Type, seen: *Buf[string]) -> Option[string] = t match
     Ptr(_, _, _) -> None
     CFn(_, _, _) -> None
     // A reference to storage the evaluation owns (`ConstPtr`), or a trait object (`ConstErased`).
-    Ref(_, _) -> None
+    Ref(_, _, _) -> None
     _ -> unheld_other(t)
 
 private unheld_other(t: Type) -> Option[string] =
@@ -1479,7 +1487,7 @@ private value_literal(ev: &ConstEvaluation, span: Span, v: Const, t: Type) -> Op
 
         if whole.is_some() then whole else frozen_view(ev, span, viewed(xs, lo, n), t)
     ConstPtr(cells, at, _, _) -> underlying(t) match
-        Ref(inner, _) -> value_literal(ev, span, cells[at], *inner).map(lit -> TExpr(span, TBox(lit, t)))
+        Ref(inner, _, _) -> value_literal(ev, span, cells[at], *inner).map(lit -> TExpr(span, TBox(lit, t)))
         Ptr(inner, _, _) ->
             var rest: Buf[Const] = buf()
 
@@ -1551,7 +1559,7 @@ private answer_refusal_in(v: Const, t: Type, in_frozen: bool, laying: *Laying) -
             else elements_refusal(viewed(xs, lo, n), *elem, in_frozen, laying)
         _ -> None
     ConstPtr(cells, at, _, _) -> underlying(t) match
-        Ref(inner, _) ->
+        Ref(inner, _, _) ->
             if container_named(*inner) == "sysl.buf.Frozen" then answer_refusal_in(cells[at], *inner, true, laying)
             else if !laying.boxes then Some(s"holds a reference, ${laid_text()} — answer the value itself, or a " +
                                             "buffer's 'freeze()'")
@@ -1615,7 +1623,7 @@ private laid_text() -> string =
 
 // Whether a reference type is a frozen buffer's, `&Frozen[T]` or `&sync Frozen[T]`.
 frozen_box_type(t: Type) -> bool = underlying(t) match
-    Ref(inner, _) -> container_named(*inner) == "sysl.buf.Frozen"
+    Ref(inner, _, _) -> container_named(*inner) == "sysl.buf.Frozen"
     _ -> false
 
 // The library container a type is, by its generic's qualified name, or empty for anything else.
@@ -3960,6 +3968,7 @@ private binary(r: &EvRun, at: Span, op: string, l: TExpr, rt: TExpr, ty: Type) -
 
     underlying(texpr_type(l)) match
         Vector(_, _, _) -> return lanewise(r, at, op, texpr_type(l), texpr_type(rt), ty, x, y)
+        Slice(_, _) -> return joined_views(r, at, ty, x, y)
         _ -> ()
 
     if fixed_arith_op(op, texpr_type(l), texpr_type(rt), ty) then
@@ -3967,6 +3976,28 @@ private binary(r: &EvRun, at: Span, op: string, l: TExpr, rt: TExpr, ty: Type) -
 
     operate(r, at, op, texpr_type(l), x, y, checked_op(op, l, rt) || ev_checked(r, at, op))
 end binary
+
+// `a + b` over two views: a fresh buffer on the heap holding the elements of each in turn, as the
+// program's join is (`view_join.sysl`).
+@noinline
+private joined_views(r: &EvRun, at: Span, ty: Type, x: Const, y: Const) -> Flow
+    val why = unheld(ty)
+
+    if why.is_some() then return refuse_form(r, at, why.unwrap())
+
+    var out: Buf[Const] = buf()
+
+    (x, y) match
+        (ConstView(xs, xlo, xn, _), ConstView(ys, ylo, yn, _)) ->
+            for v in viewed(xs, xlo, xn)
+                out.push(copied(v))
+
+            for v in viewed(ys, ylo, yn)
+                out.push(copied(v))
+        (_, _) -> return refuse_form(r, at, "a '+' over views it does not hold")
+
+    EvGave(ConstView(out, 0, out.len(), -1))
+end joined_views
 
 // Whether a plain `+`, `-` or `*` written at `at` is inside a `@checked` region or a checked package's
 // file (`checked.sysl`): there an overflow traps while compiling, as it would when the program ran.

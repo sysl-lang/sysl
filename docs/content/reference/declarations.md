@@ -174,8 +174,10 @@ print(Limit)
 
 ### A literal binding takes its type from its first use
 
-A local `var` or `val` with no type written whose value is a bare number — `0`, `-1`, `2.5`, or an
-[untyped constant](/reference/modules/#untyped-and-typed-constants), the number it stands for — takes
+A local `var` or `val` with no type written whose value is a bare number — `0`, `-1`, `2.5`, an
+[untyped constant](/reference/modules/#untyped-and-typed-constants), the number it stands for, or
+arithmetic over nothing else (`1 + 2`, `0xF0 | 0x0F`, `-(1 << 4)`, `1.5 * 2`, `N * 2`), the number
+it folds to — takes
 its type from its **first use that fixes one**: a comparison or arithmetic with an operand that has
 a type of its own, an assignment of such a value or into a typed place, an argument, a `return` or
 the body's result. A counter compared with a length is a `usize`, and an index read with it needs no
@@ -366,6 +368,46 @@ print(narrow(i))
 ```error
 'n' of 'narrow' is u8, but usize was given
 ```
+
+**A value of arithmetic over literals is the number it folds to**, so `val mask = 0xF0 | 0x0F` is
+as open as `val mask = 0xFF`, and is held to the type a use fixes as that literal would be. **Each
+part of a tuple of such values is open on its own**, in `val (lo, hi) = (1 + 1, 2.5)` as in `val lo,
+hi = 1 + 1, 2.5`:
+
+```sysl
+take(b: u8) -> u8 = b
+half(x: f32) -> f32 = x / 2
+
+val b: u8 = 200
+val mask = 0xF0 | 0x0F
+val (lo, hi) = (1 + 1, 2.5)
+val total = 1000 * 1000
+
+print(b & mask, take(lo), half(hi), total)
+```
+
+```output
+200 2 1.25 1000000
+```
+
+A value the fixed type cannot hold is refused where it is written, beside a typed operand as a
+literal is:
+
+```sysl
+val b: u8 = 1
+var s = 200 + 100
+
+print(s + b)
+```
+
+```error
+the value 300 does not fit byte
+```
+
+The refusal carries a note naming the use that gave the binding its type — `'s' took its type byte
+from its use at main.sysl:4:7`. A use that cannot hold the value fixes nothing, and its refusal
+says why the binding kept its default: `val x = 300` handed to a `u8` is told `'b' of 'take' is u8,
+but int was given`, with the note `'x' stayed int: 300 does not fit byte`.
 
 **A `for` over a range whose bounds are both bare literals follows the same rule.** In `for s in
 1..3` the variable takes its type from its first use that fixes one, and the bounds are read at that
@@ -662,11 +704,8 @@ filled 2
 
 `c` is never read, so `noisy(3)` never runs: an initializer is a value to compute, not a place to put
 work the program depends on. **A check only a run can make is dropped with its initializer** — an
-`invariant`, a constrained type's range or a `require` over a value the compiler cannot compute — so
-a value that would break one traps only where something reads its storage. A check the compiler runs
-over constants is a different matter: a constant that breaks an `invariant`, a constrained type's
-range or the `require` of a `const` function is refused where it is written, read or not
-([errors](/reference/errors/#a-module-value-built-from-constants-is-checked-while-compiling)).
+`invariant`, a constrained type's range, a `require`, over a value worked out by a call nobody
+marked `const` — so a value that would break one traps only where something reads its storage:
 
 ```sysl
 struct Tag
@@ -682,6 +721,57 @@ print("t is never read")
 
 ```output
 t is never read
+```
+
+**A check the compiler runs itself is not dropped: it is refused where it is written, read or
+not.** An initializer built from constants is worked out while compiling, before anything has asked
+what reads the storage, so a constant that breaks a check is an error in the program's text rather
+than a trap waiting for its first reader. That holds for each of the three — a struct's `invariant`
+over constant fields
+([`reference/errors.md`](/reference/errors/#a-module-value-built-from-constants-is-checked-while-compiling)):
+
+```sysl
+struct Tag
+    name: string
+    invariant name.len > 0
+
+static val t: Tag = Tag("")
+
+print("t is never read")
+```
+
+```error
+'t' traps while it is being compiled: the 'invariant' of 'Tag' does not hold for Tag(""): clause 'name.len > 0' at main.sysl:3:15 (main.sysl:5:21)
+```
+
+a constant converted to a type with a range:
+
+```sysl
+type Digit = int within 0..9
+
+static val d: Digit = Digit(200)
+
+print("d is never read")
+```
+
+```error
+200 is not a value 'Digit' admits
+```
+
+and a `require` of a `const` function, which is run where it is called:
+
+```sysl
+const need(n: int) -> int
+    require n > 0
+    n
+
+static val r: int = need(0)
+
+print("r is never read")
+```
+
+```error
+'r' traps while it is being compiled: a 'require' of 'need' failed
 ```
 
 Storage something outside the program names is kept however little the

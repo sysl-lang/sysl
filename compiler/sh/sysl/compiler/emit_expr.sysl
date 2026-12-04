@@ -468,6 +468,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     TDowncast(value, id, ref_ty, opt_ty, some, none) -> gen_downcast(e, value, id, ref_ty, opt_ty, some, none)
     TIntoRaw(value, ptr_ty) -> gen_into_raw(e, value, ptr_ty)
     TFromRaw(ptr, ref_ty) -> gen_from_raw(e, ptr, ref_ty)
+    TIsUnique(value) -> gen_is_unique(e, value)
     TEnumAttr(kind, en, arg, _) -> gen_enum_attr(e, kind, en, arg)
     TIntOp(op, operand, amount, width, ty) -> gen_int_op(e, op, operand, amount, width, ty)
     TCarryOp(op, operands, width, ty) -> gen_carry_op(e, op, operands, width, ty)
@@ -711,6 +712,53 @@ private gen_buf_lit(e: *Emit, elems: Buf[TExpr], slice_ty: Type) -> Val
     buffer_view(e, slice_ty, made.0, made.1, n)
 end gen_buf_lit
 
+// **`a + b` over two views** (`view_join.sysl`): one fresh buffer sized to both, `a`'s elements and
+// then `b`'s copied into it, each taking a share for the buffer as a literal's elements do. Two empty
+// sides make the empty view and allocate nothing (`skip_if_empty`). The view is the statement's
+// temporary, as a string `+`'s is.
+gen_join(e: *Emit, slice_ty: Type, a: Val, a_ty: Type, b: Val, b_ty: Type) -> Val
+    val elem = element(underlying(slice_ty)).unwrap_or(int_type())
+    val (ap, an) = view_data(e, a, a_ty)
+    val (bp, bn) = view_data(e, b, b_ty)
+    val n = fresh_reg(e)
+
+    emit(e, InBin(n, OpAdd, word_lty(e), an, bn))
+
+    val skip = skip_if_empty(e, slice_ty, n)
+    val made = gen_buffer(e, elem, n)
+
+    copy_elements(e, elem, made.1, ap, an)
+
+    val tail = fresh_reg(e)
+
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(word_lty(e), an))
+    emit(e, InGep(tail, lty(e, elem), made.1, idx))
+    copy_elements(e, elem, tail, bp, bn)
+    join_unless_empty(e, slice_ty, skip, view_parts(e, slice_ty, made.0, made.1, n))
+end gen_join
+
+// `n` elements read from `src` and written to `dst`, each taking a share for where it now is.
+private copy_elements(e: *Emit, elem: Type, dst: Val, src: Val, n: Val)
+    if zero_sized(elem) then return
+
+    val ep = each_element_begin(e, elem, src, n)
+    val ev = fresh_reg(e)
+
+    emit(e, InLoad(ev, lty(e, elem), ep.0, AccPlain, None))
+    retain_value(e, elem, ev)
+
+    val dp = fresh_reg(e)
+
+    var idx: Buf[IrArg] = buf()
+
+    idx.push(ir_arg(word_lty(e), ep.2))
+    emit(e, InGep(dp, lty(e, elem), dst, idx))
+    emit(e, InStore(lty(e, elem), ev, dp, AccPlain, None))
+    each_element_end(e, ep.1, ep.2, ep.3)
+end copy_elements
+
 // A whole temporary array viewed where the view **escapes**: the storage is the buffer form's rather
 // than the frame's. Everything else about the node is unchanged -- it is the same elements at the
 // same slice type, laid somewhere that outlives the frame.
@@ -772,6 +820,18 @@ private gen_binary(e: *Emit, op: string, l: TExpr, r: TExpr, ty: Type, site: Spa
 
         return own_temp(e, str_concat(e, vs[0], vs[1]), Str)
     end if
+
+    underlying(ty) match
+        Slice(_, _) ->
+            var both: Buf[TExpr] = buf()
+
+            both.push(l)
+            both.push(r)
+
+            val vs = gen_parts(e, both)
+
+            return gen_join(e, ty, vs[0], texpr_type(l), vs[1], texpr_type(r))
+        _ -> ()
 
     val lt = underlying(texpr_type(l))
 
@@ -1368,6 +1428,10 @@ combine(e: *Emit, op: string, ty: Type, value_ty: Type, dispatch: Option[TDispat
     // A slot that holds a count builds a fresh value the slot will take a count for; a slot of
     // anything else is arithmetic.
     if underlying(ty) == Str then return own_temp(e, str_concat(e, cur, v), Str)
+
+    underlying(ty) match
+        Slice(_, _) -> return gen_join(e, ty, cur, ty, v, value_ty)
+        _ -> ()
 
     val bin = op[0..<(op.bytes.len - 1)]
 
@@ -2188,7 +2252,7 @@ convert(e: *Emit, from: Type, to: Type, v: Val) -> Val
         (CFn(_, _, _), Enum(d)) -> if null_niche(d) then address_as_option(e, ut, d, v) else gap_at(e, "a pointer read as an enum that is not its option")
         // Only `is_null` writes this one -- `ptr_cast` refuses a reference -- and it reads the address
         // to compare it with null, taking no share of what it names.
-        (Ref(_, _), Ptr(_, _, _)) -> v
+        (Ref(_, _, _), Ptr(_, _, _)) -> v
         (Ptr(_, _, _), Integer(_, _, _, _)) -> cast_to(e, CastPtrToInt, from, ut, v)
         (Integer(_, _, _, _), Ptr(_, _, _)) -> cast_to(e, CastIntToPtr, from, ut, v)
         (Ptr(_, _, _), CFn(_, _, _)) -> v
@@ -2287,7 +2351,7 @@ zero_of(e: *Emit, ty: Type) -> Val
         Char -> VInt(from_int(0))
         Bool -> VInt(from_int(0))
         Ptr(_, _, _) -> if erased(underlying(ty)) then VZero else VNull
-        Ref(_, _) -> if erased(underlying(ty)) then VZero else VNull
+        Ref(_, _, _) -> if erased(underlying(ty)) then VZero else VNull
         Weak(inner) -> if is_trait(*inner) then VZero else VNull
         CFn(_, _, _) -> VNull
         Struct(_) -> VZero

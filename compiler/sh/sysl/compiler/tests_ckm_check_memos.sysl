@@ -1,0 +1,158 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The whole-program checks' shortcuts hold their answers to the ones worked out the long way.
+//
+// - **The field-path analysis answers a call applied again to what it was last applied to from that
+//   application** (`fpa.sysl`'s `apply`), and follows an argument's paths once for both what is
+//   written through it and where (`FBody.rooted`). Every answer it gives of a program -- per function
+//   and parameter, what is kept, what answers, what is written and what is let out, and what the
+//   function answers -- is the same with the shortcut off (`fpa_reapply`).
+// - **The keeps analysis draws its components again where a walk strays** (`keeps.sysl`'s
+//   `settle_components`) rather than going back to rounds over everything. Every answer it gives is the
+//   same as the rounds' (`keeps_redraw`).
+//
+// The programs cross the shapes a summary is applied in -- a field held in place, a list walked to
+// its end, a tree walked by recursion, a store through a parameter, a callee keeping what it is handed
+// -- with how often a body is walked: once, again in its own walk (a loop carrying a local), and again
+// for a callee in a ring whose summary grows. The ring of `ckm_ring` is the worst case: its summary
+// grows a parameter at a time around the ring, so every body is walked again for each, and every walk
+// applies the calls whose arguments have not moved.
+
+private val ckm_decls: string = "var spare = 0\nvar held: *int = &spare\n\n" +
+    "struct S\n    a: *int\n    b: *int\n\n" +
+    "struct Node\n    next: *Node\n    v: *int\n\n" +
+    "struct Tree\n    left: *Tree\n    right: *Tree\n    v: *int\n\n"
+
+private val ckm_programs: []const string = [
+    "keep_a(s: S)\n    held = s.a\n\nwrapper(t: S)\n    keep_a(t)\n\nmain()\n    wrapper(S(&spare, &spare))\n",
+    "last_v(n: *Node)\n    var m = n\n    while m.next != null\n        m = m.next\n    held = m.v\n\n" +
+    "main()\n    var a = Node(null, &spare)\n    last_v(&a)\n",
+    "stash(t: *Tree)\n    if t == null then return\n    held = t.v\n    stash(t.left)\n    stash(t.right)\n\n" +
+    "main()\n    var a = Tree(null, null, &spare)\n    stash(&a)\n",
+    "put(d: **int, v: *int)\n    *d = v\n\nrelay(d: **int, v: *int, n: int)\n    if n > 0 then relay(d, v, n - 1)\n    put(d, v)\n\n" +
+    "main()\n    var p: *int = null\n    relay(&p, &spare, 3)\n",
+    "swap_keep(a: *int, b: *int)\n    var x = a\n    var y = b\n    var i = 0\n    while i < 3\n        val t = x\n" +
+    "        x = y\n        y = t\n        i += 1\n    held = y\n\nmain()\n    swap_keep(&spare, &spare)\n"]
+
+// A ring of `n` bodies, each handing its two pointers on to the next one crossed, so that what the
+// first keeps of its first parameter comes back round as the last's second; each also hands both to
+// a callee in the ring that keeps nothing new, whose call is applied again unmoved on every walk.
+private ckm_ring(n: int) -> string
+    var text = "quiet(a: *int, b: *int, k: int)\n    if k > 0 then ring0(a, b, k - 1)\n\n"
+
+    for i in 0..<n
+        val next = (i + 1) % n
+
+        text = text + s"ring$i(a: *int, b: *int, k: int)\n    quiet(a, b, k)\n    if k > 0 then ring$next(b, a, k - 1)\n"
+
+        if i == 0 then text = text + "    held = a\n"
+
+        text = text + "\n"
+    end for
+
+    text + "main()\n    ring0(&spare, &spare, 5)\n"
+end ckm_ring
+
+// Every answer the field-path analysis gives of `text`, with the shortcut on or off, and how many
+// applications it answered from the last one.
+private ckm_fpa(text: string, reapply: bool) -> (string, int)
+    fpa_reapply(reapply)
+
+    val done = typed_of(ckm_decls + text)
+
+    fpa_reapply(true)
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+
+    val fx = done.an.field_paths.unwrap()
+    var out = ""
+
+    for f in done.funcs
+        out = out + s"${f.name} answers ${fpa_result_text(fx, f.name)}\n"
+
+        for i in 0..<f.params.len()
+            out = out + s"  $i kept ${fpa_kept_text(fx, f.name, i)} answers ${fpa_answers_text(fx, f.name, i)}" +
+                s" writes ${fpa_writes(fx, f.name, i)} out ${fpa_lets_out(fx, f.name, i)}\n"
+    end for
+
+    (out, fpa_reapplied(fx))
+end ckm_fpa
+
+// Every answer the keeps analysis gives of `text`, drawing again on a stray or going to the rounds.
+private ckm_keeps(text: string, redraw: bool) -> string
+    val done = typed_of(ckm_decls + text)
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+    keeps_redraw(redraw)
+
+    val cx = settled_keeps(done.an, done.funcs, reached_vtables(done.an))
+    var out = ""
+
+    for f in done.funcs
+        out = out + s"${f.name} clears ${clears_of(cx, f.name).sig()}\n"
+
+        for i in 0..<f.params.len()
+            out = out + s"  $i keeps ${keeps_of(cx, f.name, i).sig()} answers ${answers_of(cx, f.name, i)}" +
+                s" raw ${raw_answers_of(cx, f.name, i)} borrow ${borrow_of(cx, f.name, i).sig()}" +
+                s" writes ${writes_of(cx, f.name, i)}\n"
+    end for
+
+    keeps_redraw(true)
+    out
+end ckm_keeps
+
+@test("ckm: the field-path analysis answers every program the same with applications answered again")
+ckm_fpa_same()
+    for text in ckm_programs
+        val (on, _) = ckm_fpa(text, true)
+        val (off, none) = ckm_fpa(text, false)
+
+        assert_eq(none, 0)
+        assert(on == off, s"answered again:\n$on\nworked out:\n$off")
+
+@test("ckm: a ring whose summary grows round it answers the same, and most of its applications are answered again")
+ckm_fpa_ring()
+    val (on, again) = ckm_fpa(ckm_ring(8), true)
+    val (off, _) = ckm_fpa(ckm_ring(8), false)
+
+    assert(on == off, s"answered again:\n$on\nworked out:\n$off")
+    assert(again > 0, on)
+
+    // What the first body keeps of its first parameter came round to the last's second.
+    assert(on.contains("ring7 answers \n  0 kept ε answers  writes false out true\n  1 kept ε"), on)
+
+@test("ckm: a loop carrying a local walks its body twice, and the second walk's calls are answered again")
+ckm_fpa_loop()
+    val text = "keep_it(p: *int)\n    held = p\n\nhop(a: *int, b: *int)\n    keep_it(a)\n    var x = a\n    var y = b\n" +
+        "    var i = 0\n    while i < 2\n        keep_it(x)\n        x = y\n        i += 1\n\nmain()\n    hop(&spare, &spare)\n"
+    val (on, again) = ckm_fpa(text, true)
+    val (off, _) = ckm_fpa(text, false)
+
+    assert(on == off, s"answered again:\n$on\nworked out:\n$off")
+
+    // The first call's argument never moves, so the second walk answers it again.
+    assert(again > 0, on)
+
+    // `b` reaches the call in the loop only on the second walk, through `x`: that call, whose argument
+    // moved, was worked out again.
+    assert(on.contains("  1 kept ε"), on)
+
+@test("ckm: a call handed the same address is worked out again once what the address points at has grown")
+ckm_fpa_pointee_grew()
+    // `keep_deref` is handed `&x` on both walks, but on the second `x` may also hold `b`.
+    val text = "keep_deref(pp: **int)\n    held = *pp\n\nhop(a: *int, b: *int)\n    var x = a\n    var i = 0\n" +
+        "    while i < 2\n        keep_deref(&x)\n        x = b\n        i += 1\n\nmain()\n    hop(&spare, &spare)\n"
+    val (on, _) = ckm_fpa(text, true)
+    val (off, _) = ckm_fpa(text, false)
+
+    assert(on == off, s"answered again:\n$on\nworked out:\n$off")
+    assert(on.contains("hop answers \n  0 kept ε answers  writes false out true\n  1 kept ε"), on)
+
+@test("ckm: the keeps analysis answers every program the same drawing its components again as in rounds")
+ckm_keeps_same()
+    for text in ckm_programs
+        assert_eq(ckm_keeps(text, true), ckm_keeps(text, false))
+
+    assert_eq(ckm_keeps(ckm_ring(8), true), ckm_keeps(ckm_ring(8), false))

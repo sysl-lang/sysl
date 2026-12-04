@@ -1,0 +1,226 @@
+module sh.sysl.compiler
+@tests
+
+// **`Ord` declares one member, `compare`, with a default** (`library/cmp.md`): two `lt`s answering a
+// standard `Order`. An `impl Ord for T` writing `lt` is still `T`'s `PartialOrd` as well, and now
+// keeps what is `Ord`'s own -- an `override compare` -- on the `Ord` block, so a type writes its
+// order and its cheaper three-way answer in one block.
+//
+// The axes: what the `impl Ord` block holds (`lt` alone, `lt` and `compare`, `compare` alone over a
+// derived or a hand `PartialOrd`, `compare` alone with no `PartialOrd`, `compare` without
+// `override`); the subject (a plain struct, a generic struct, a built-in scalar, a float); how a
+// caller reaches `compare` (directly, through a generic body bounded by `Ord`, through a slice and a
+// tuple of the type); and the refusals that block shape meets. Not covered here: `&Ord`, refused as
+// before (its members take `Self`), and the library's own overrides, which are
+// `library/sysl/cmp/tests.sysl`'s.
+
+@test("an impl Ord writing lt and override compare keeps compare and files lt as PartialOrd")
+cmo_one_block_holds_lt_and_compare()
+    if !azb_ready() then return
+
+    // `K`'s `compare` reads the last digit alone, so an answer that disagrees with `lt` can only have
+    // come from the override, never from the default's two `lt`s.
+    azb_prints(azb_main(raw"""
+        struct K
+            v: int
+
+        impl Ord for K
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+
+            override compare(self, rhs: Self) -> Order
+                val a = self.v % 10
+                val b = rhs.v % 10
+                if a < b then Order.Less elif a > b then Order.Greater else Order.Equal
+
+        struct G[T]
+            v: T
+
+        impl[T: Ord] Ord for G[T]
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+            override compare(self, rhs: Self) -> Order = rhs.v.compare(self.v)
+
+        three[T: Ord](a: T, b: T) -> Order = a.compare(b)
+
+        print(K(5) < K(12), K(12) <= K(12), K(13) > K(12), K(12) < K(5))
+        print(K(5).compare(K(12)), three(K(2), K(12)), [K(1), K(5)][..].compare([K(1), K(14)][..]),
+              [K(1), K(5)] < [K(1), K(14)])
+        print(G(1) < G(2), G(1).compare(G(2)), three(G("b"), G("a")))
+        """), "true true true false\n" +
+              "Greater Equal Greater true\n" +
+              "true Greater Less\n")
+end cmo_one_block_holds_lt_and_compare
+
+@test("an impl Ord with override compare alone stands over a derived or a hand-written PartialOrd")
+cmo_compare_alone_over_partial_order()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        struct D derives Eq, PartialOrd
+            v: int
+
+        impl Ord for D
+            override compare(self, rhs: Self) -> Order = self.v.compare(rhs.v).reverse().reverse()
+
+        struct W
+            v: int
+
+        impl PartialOrd for W
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+            le(self, rhs: Self) -> bool = self.v <= rhs.v
+
+        impl Ord for W
+            override compare(self, rhs: Self) -> Order = Order.Equal
+
+        top[T: Ord](a: T, b: T) -> T = if a.compare(b).is_lt() then b else a
+
+        print(D(1) < D(2), D(1).compare(D(2)), top(D(4), D(9)).v)
+        print(W(1) < W(2), W(1).compare(W(2)), top(W(4), W(9)).v)
+        """), "true Less 9\n" +
+              "true Equal 4\n")
+end cmo_compare_alone_over_partial_order
+
+@test("the default compare answers every pair of a built-in, a tuple, a derived enum and an impl Ord writing lt")
+cmo_default_compare_everywhere()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        enum Rank derives Eq, Ord
+            Low
+            High(n: int)
+
+        struct H
+            v: int
+
+        impl Ord for H
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+
+        agrees[T: Ord](a: T, b: T) -> bool
+            val o = a.compare(b)
+            if a < b then o == Order.Less elif b < a then o == Order.Greater else o == Order.Equal
+
+        var ok = true
+
+        for i in -2..2
+            for j in -2..2
+                ok = ok && agrees(i, j) && agrees(u8(i + 2), u8(j + 2)) && agrees(i512(i), i512(j))
+                ok = ok && agrees((i, "x"), (j, "x")) && agrees(H(i), H(j)) && agrees(High(i), High(j))
+                ok = ok && agrees([i, j][..], [j][..]) && agrees([i, 0], [j, 1])
+
+        print(ok, "ab".compare("b"), "b".compare("ab"), "".compare(""), Low.compare(High(0)))
+        print(().compare(()))
+        """), "true Less Greater Equal Less\n" +
+              "Equal\n")
+end cmo_default_compare_everywhere
+
+@test("a program's own Order wins in its files, and the standard one is still reached by its path")
+cmo_own_order_wins()
+    if !azb_ready() then return
+
+    // `Order` is the standard module's, needing no import; a program declaring one of its own keeps
+    // it, with its own variants, and `compare` still answers the library's.
+    azb_prints(azb_main(raw"""
+        enum Order
+            Placed
+            Shipped(n: int)
+
+        struct Line
+            o: Order
+
+        val l = Line(Shipped(3))
+        val c: sysl.Order = 1.compare(2)
+
+        print(l.o is Shipped(_), Order.Placed is Placed, c, c == sysl.Order.Less, c.then(sysl.Order.Greater))
+        """), "true true Less true Less\n")
+
+    // Generic over its own and the standard one in one file.
+    azb_prints(azb_main(raw"""
+        struct Order
+            id: int
+
+        impl Ord for Order
+            lt(self, rhs: Self) -> bool = self.id < rhs.id
+
+        val o = Order(1).compare(Order(2))
+
+        print(Order(5).id, o, o.reverse())
+        """), "5 Less Greater\n")
+end cmo_own_order_wins
+
+@test("compare is refused where the order is partial, unwritten, or written in the wrong block")
+cmo_compare_refusals()
+    if !azb_ready() then return
+
+    // A float is only `PartialOrd`, so `Ord`'s member is not its.
+    azb_refused(azb_main(raw"""
+        print(1.5.compare(2.5))
+        """), ["compare"])
+
+    // Nor can a block that writes `compare` alone make it `Ord`, and the program is told so once.
+    azb_refused_without(azb_main(raw"""
+        impl Ord for real
+            override compare(self, rhs: real) -> Order = Order.Equal
+
+        print(1)
+        """), ["'real' is only 'PartialOrd', and no block can make it 'Ord'"],
+              ["already implements 'PartialOrd'"])
+
+    // Replacing the default says `override`.
+    azb_refused(azb_main(raw"""
+        struct K
+            v: int
+
+        impl Ord for K
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+            compare(self, rhs: Self) -> Order = Order.Equal
+
+        print(K(1) < K(2))
+        """), ["say 'override compare'"])
+
+    // `compare` is `Ord`'s, so a `PartialOrd` block cannot hold it.
+    azb_refused(azb_main(raw"""
+        struct K
+            v: int
+
+        impl PartialOrd for K
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+            le(self, rhs: Self) -> bool = self.v <= rhs.v
+            override compare(self, rhs: Self) -> Order = Order.Equal
+
+        impl Ord for K
+
+        print(K(1) < K(2))
+        """), ["trait 'PartialOrd' declares no method 'compare'"])
+
+    // An `impl Ord` holding `compare` alone, with no `PartialOrd` anywhere, has no `<` to stand on.
+    azb_refused(azb_main(raw"""
+        struct K
+            v: int
+
+        impl Ord for K
+            override compare(self, rhs: Self) -> Order = Order.Equal
+
+        print(K(1).compare(K(2)))
+        """), ["PartialOrd"])
+
+    // `compare` is now `Ord`'s, so an ordered type's own member of that name collides with it.
+    azb_refused(azb_main(raw"""
+        struct V derives Eq, Ord
+            n: int
+
+            compare(self, other: V) -> int = self.n - other.n
+
+        print(V(3).compare(V(1)))
+        """), ["type 'V' already has a member named 'compare'"])
+
+    // A block writing `lt` beside a `PartialOrd` is still refused, naming `lt` whatever comes first.
+    azb_refused(azb_main(raw"""
+        struct K derives PartialOrd
+            v: int
+
+        impl Ord for K
+            override compare(self, rhs: Self) -> Order = Order.Equal
+            lt(self, rhs: Self) -> bool = self.v < rhs.v
+
+        print(K(1) < K(2))
+        """), ["'impl Ord for K' writes 'lt', which makes it K's 'PartialOrd' too"])
+end cmo_compare_refusals

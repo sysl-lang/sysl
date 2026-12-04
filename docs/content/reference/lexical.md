@@ -70,7 +70,9 @@ functions.
 ### The four rules
 
 **Four columns is the threshold**, which is Markdown's own, so what a renderer shows as a code block
-is exactly what the compiler reads.
+is exactly what the compiler reads. That includes Markdown's one exception: **an indented line
+directly under a line of a paragraph continues the paragraph**, and is prose
+([below](#an-indented-line-under-a-paragraph-is-prose)).
 
 **Consecutive indented blocks are one block.** A paragraph between two of them ends nothing, so a
 function body may be explained a step at a time: the prose dedents to column zero and the code
@@ -84,6 +86,67 @@ fenced.
 **What is under a bullet is prose.** An indented block inside a list item belongs to that item, so a
 list may hold examples without any of them entering the program. An executable block therefore never
 sits directly under a list; a line of prose separates the two.
+
+### An indented line under a paragraph is prose
+
+**An indented block cannot interrupt a paragraph.** That is Markdown's rule for an indented code
+block, and it is the rule here: a line indented four columns or more is program text only where no
+paragraph is open above it. Directly under a line of a paragraph it is that paragraph's next line,
+however far it is indented, and so is every indented line under it until the paragraph ends.
+
+````text
+The sum of the first terms is
+$$ s = a
+     + \frac{b}{2}
+     + \frac{c}{3} $$
+which the program prints,
+    for whole numbers.
+
+    print(6 + 6 / 2 + 6 / 3)
+````
+
+Lines three, four and six of that file are indented more than four columns and none is compiled:
+each continues the paragraph begun on line one. The program is its last line.
+
+```sysl
+print(6 + 6 / 2 + 6 / 3)
+```
+
+```output
+11
+```
+
+A paragraph is open after a line of ordinary prose, at any indentation under four columns, and
+after a line that continued one. It is **not** open, so an indented line is program text:
+
+- on the first line of the file;
+- after a **blank line**, which is the usual way to write a block and the way to make sure of one;
+- after a **heading** — a line opening with one to six `#` and a space, or a paragraph underlined
+  with `=` or `-`;
+- after a **rule** (`***`, `---`, `___`, with or without spaces between the marks);
+- after the line that **closes a fence**;
+- after another line of program text.
+
+A line of prose directly under program text opens a paragraph, with no blank line needed, and an
+indented line directly under *that* continues it. A quoted line (`>`) is read as what it quotes.
+What is under a bullet stays prose by the rule above, whatever it follows.
+
+**The consequence to remember is that a statement written directly under a sentence does not run.**
+
+````text
+This prints one:
+    print(1)
+
+    print(2)
+````
+
+That file's program is `print(2)`. A renderer shows line two as the rest of the sentence, and the
+compiler reads it the same way; the blank line before `print(2)` is what makes it a block.
+`sysl tangle` shows which lines were read as the program.
+
+**`$$` is not a block of Markdown's**, so a display formula is a paragraph like any other: its
+continuation lines are prose while they follow one another directly, and a blank line inside it ends
+the paragraph, after which an indented line is program text here and a code block in a renderer.
 
 ### Where a list ends
 
@@ -231,10 +294,14 @@ The two halves of a literate system are named for what they do to the source. Ev
 indent, a fence that is never closed — is refused with the same diagnostic, and the program it
 prints is the program a build compiles.
 
-*`weave` is not implemented in this compiler; it reports "is not a command this compiler can carry
-out yet".*
+**`weave` reads it the same way too**: the lines it sets as sysl code are exactly the lines the
+compiler takes as program text, and a file the compiler refuses is not woven. It writes one
+self-contained HTML document for each source — to standard output, to the file `-o` names, or into
+the directory `-o` names when the path holds several — with the code coloured and the mathematics
+(`$…$`, `$$…$$`) typeset.
 
-Both are covered under the [CLI](/getting-started/cli/). Weaving needs no target, no standard module
+Both are covered under the CLI, at [`weave`](/getting-started/cli/#weave) and
+[`tangle`](/getting-started/cli/#tangle). Weaving needs no target, no standard module
 and no library, so a package's documentation can be rendered on a machine that cannot build it.
 
 ## Comments
@@ -569,6 +636,41 @@ Forty-one words are reserved and may not be used as identifiers:
 | `sizeof` | `static` | `struct` | `then` | `trait` |
 | `true` | `type` | `val` | `var` | `weak` |
 | `while` | | | | |
+
+### A reserved word after a dot is a member's name
+
+**Straight after a `.`, a reserved word is read as a name** — a field, a method, a variant or a
+module path's part — because nothing the grammar spells with a reserved word can stand there. The
+member is still *declared* in backticks, since a declaration has no dot before its name; where it is
+used after a dot, the backticks may be left off, and `` o.`then`(p) `` and `o.then(p)` are one call:
+
+```sysl
+enum Kind
+    `type`
+    `match`
+
+struct Token
+    `type`: int
+    kind: Kind
+
+    `loop`(self) -> int = self.type * 2
+
+var t = Token(3, Kind.type)
+t.type += 1
+print(t.type, t.loop(), t.`loop`())
+print(t.kind match
+    Kind.type -> "type"
+    Kind.match -> "match")
+print(1.compare(2).then(Order.Greater))
+```
+```output
+4 8 8
+type
+Less
+```
+
+Everywhere else the word is still reserved: a bare `then`, a pattern's binding, a parameter, and
+every declared name keep their backticks.
 
 **`alloc`, `no` and `requires` are *not* among them**, though they read like keywords where they
 appear. A capability is written as an [attribute](/reference/attributes/) — `@no_alloc`,
@@ -1187,6 +1289,19 @@ raw[0] = 1
 this element belongs to a '[]const byte', which views elements it may not write
 ```
 
+Byte strings [join with `+`](/reference/arrays/#joining-two-views) as any two views of bytes do, and
+two of them joined are constant data still, so a long constant may be written in pieces:
+
+```sysl
+val magic = b"\x7fELF" + b"\x02\x01"
+
+print(magic.len, magic[4])
+```
+
+```output
+6 2
+```
+
 The prefix is the whole word, against the quote: `b` is an ordinary name otherwise, and `b "x"` is
 the name `b` followed by a string. A byte string may be tripled into a text block, `b"""…"""`, with a
 text block's rules. There is no raw or interpolated byte string: `raw"…"` already holds whatever a
@@ -1282,7 +1397,8 @@ It is refused rather than read at the nearer margin because the two readings are
 at column 8 the second `print` runs only for a positive `n`, and at column 4 it runs for every `n`.
 An `end` marker is a line like any other and follows the same rule. A tab counts as one column.
 
-**One exception: an `else` or `elif` lined up exactly under the `if` it continues.** An `if` written
+**One exception: an `else` or `elif` continuing an `if`** — lined up exactly under it, or, for an
+`if` in the middle of its line, anywhere deeper than that line (below). An `if` written
 to the right of a `=` sits at a column no block opened, and lining its branches up under it is the
 natural layout:
 
@@ -1305,22 +1421,144 @@ negative zero positive
 
 It is read exactly as the same branch written at the statement's margin. This holds for an
 `else if`, for an `if` nested in another's branch, and for a statement `if` after an arm's `->`. The
-`if` must be the one the line continues, in the same statement, and the column must be that of the
-`if` keyword itself, or of a `then` of it that begins a line
-([below](#an-unbracketed-line-continues-before-then)); an `else` at any other column that no block
-opened is refused as above:
+`if` must be the one the line continues, in the same statement, and the column is that of the `if`
+keyword itself, or of a `then` of it that begins a line
+([below](#an-unbracketed-line-continues-before-then)).
+
+**An `if` in the middle of its line may take its branches at any column deeper than that line.**
+When the `if` stands after a `=`, an arm's `->`, a closure's `->` or anything else on its line, and
+it is the only `if` still open there, an `else` or `elif` beginning a line belongs to it wherever it
+sits to the right of where that line begins — the same column for each branch or not, and whether the
+`then` branch is a block or stays on the `if`'s line:
 
 ```sysl
 sign(n: int) -> string
     val word = if n < 0 then
                    "negative"
-                 else "not negative"
+                 elif n == 0 then "zero"
+              else "positive"
 
     word
+
+twice(c: bool) -> int = if c then 2
+    else 1
+
+print(sign(-3), sign(0), sign(5), twice(true), twice(false))
+```
+
+```output
+negative zero positive 2 1
+```
+
+**Where two `if`s are open on that line, the column is what says which one a branch belongs to**, so
+it lines up under that `if`, and a branch under neither is refused with both named:
+
+```sysl
+outer(a: bool, b: bool)
+    if true then if a then if b then print("both")
+                 else print("not a")
+
+inner(a: bool, b: bool)
+    if true then if a then if b then print("both")
+                           else print("a, not b")
+
+outer(true, false)
+outer(false, true)
+inner(true, false)
+inner(false, true)
+```
+
+```output
+not a
+a, not b
+```
+
+```sysl
+pick(a: bool, b: bool) -> int
+    val n = if a then if b then 1
+              else 2
+    n
 ```
 
 ```error
-a line indented 17 columns lines up with no open block: it sits between the block indented 19 and the one indented 4 — indent it to one of the two
+an 'else' indented 14 columns could continue the 'if' at 2:13 or the one at 2:23 — line it up under the one it belongs to
+```
+
+The statement's own margin is no exception: with one `if` open a branch there continues it, and with
+two it is refused unless it lines up under one of them:
+
+```sysl
+pick(a: bool, b: bool) -> int
+    val n = if a then if b then 1
+    else 2
+    n
+```
+
+```error
+an 'else' indented 4 columns could continue the 'if' at 2:13 or the one at 2:23 — line it up under the one it belongs to
+```
+
+**A loop that takes an `else` counts as an `if` does** (`while`, `for`, `do … while`; a `loop`
+takes none). Where a loop and an `if` are both open on a line, an `else` lined up under the loop is
+the loop's, one under the `if` is the `if`'s, and one under neither is refused naming both:
+
+```sysl
+find(n: int)
+    for i in 0..<n do if i == 9 then print("nine")
+    else print("no nine")
+
+each(n: int)
+    for i in 0..<n do if i == 1 then print("one")
+                      else print("not one")
+
+find(3)
+each(2)
+```
+
+```output
+no nine
+not one
+one
+```
+
+```sysl
+find(n: int)
+    for i in 0..<n do if i == 9 then print("nine")
+        else print("no nine")
+```
+
+```error
+an 'else' indented 8 columns could continue the 'for' at 2:5 or the 'if' at 2:23 — line it up under the one it belongs to
+```
+
+**An `if` that begins its line takes its branches under it.** Anything deeper reads as part of the
+`then` block, so it is refused, in the block style and the one-line style alike:
+
+```sysl
+size(n: int) -> string
+    val s =
+        if n > 1 then "big"
+          else "small"
+    s
+```
+
+```error
+an 'else' indented 10 columns continues an 'if' that begins its line, indented 8 — line it up under that 'if'
+```
+
+A branch no deeper than the line holding its `if` is refused too, as is one less indented than the
+statement — that is a ragged line, as above:
+
+```sysl
+total(c: bool) -> int
+    val n = 1 +
+            2 + if c then 3
+        else 4
+    n
+```
+
+```error
+an 'else' indented 8 columns continues an 'if' on a line indented 12 — indent it deeper than that line, or under its 'if'
 ```
 
 The branch lined up under its `if` may also sit **deeper** than the line it continues, as happens when
@@ -1582,14 +1820,17 @@ print(pick(true), pick(false), word(-1), word(0), word(4))
 1 2 negative zero positive
 ```
 
-A branch opens no block, so an `else` or `elif` deeper than a statement holding an `if`, that lines
-up with neither, is refused, and the diagnostic says where it can go:
+The `if` here is in the middle of its line, so a branch deeper than that line belongs to it at any
+column ([above](#a-dedent-goes-back-to-a-margin-that-is-still-open)). A branch opens no block, so an
+`else` or `elif` deeper than a statement whose every `if` already has its `else`, lined up with none
+of them, is refused, and the diagnostic says where it can go:
 
 ```sysl
 pick(c: bool) -> int
     val n = if c
         then 1
-          else 2
+        else 2
+          else 3
     n
 ```
 

@@ -1,0 +1,220 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A reserved word straight after a `.` is a member's name (`reference/lexical.md § A reserved word
+// after a dot is a member's name`): `o.then(p)`, `x.match`, `Kind.type`, `import a.loop.b`.
+//
+// **Every word comes from the compiler's own table** (`reserved_words()`), so a word reserved later
+// is covered here without this file changing. The axes: the use (a field read, a field write, a
+// compound write, a method call, a variant in an expression and in a pattern, an implicit member, a
+// module path's part); the backticked spelling beside the bare one; what stands before the dot (a
+// name, a number, a call, a tuple index); the layout questions the lexer asks of the token (a line
+// ending in it, a chain continued under it, a multi-assignment, an `if` head); and the places a
+// `.` is not a member access at all (`..`, `..<`, a number's point), where the word stays reserved.
+//
+// Skipped: a separate-compilation cell, since the word is a name from the lexer on and nothing
+// after the parser sees how it was spelled.
+
+// -- tokens ------------------------------------------------------------------------------------------
+
+private kwm_tokens(text: string) -> Buf[Tok]
+    var out: Buf[Tok] = buf()
+
+    for t in lex(source_of("t.sysl", text)).unwrap().view()
+        if t.value != Eof && t.value != Newline && t.value != Indent && t.value != Dedent then out.push(t.value)
+
+    out
+end kwm_tokens
+
+private kwm_of(ts: []const Tok) -> Buf[Tok]
+    var out: Buf[Tok] = buf()
+
+    for t in ts
+        out.push(t)
+
+    out
+end kwm_of
+
+@test("every reserved word after a dot lexes as a name, and before one as the word it is")
+kwm_every_word_after_a_dot_is_a_name()
+    for w in reserved_words()
+        assert_eq(kwm_tokens(s"x.$w"), kwm_of([Ident("x"), Keyword("."), Ident(w)]))
+        assert_eq(kwm_tokens(s"x . $w"), kwm_of([Ident("x"), Keyword("."), Ident(w)]))
+        assert_eq(kwm_tokens(s"$w.x"), kwm_of([Keyword(w), Keyword("."), Ident("x")]))
+
+@test("a range's dots are not a member's, so the word after them stays reserved")
+kwm_a_range_keeps_the_word()
+    assert_eq(kwm_tokens("a..then"), kwm_of([Ident("a"), Keyword(".."), Keyword("then")]))
+    assert_eq(kwm_tokens("a..<then"), kwm_of([Ident("a"), Keyword("..<"), Keyword("then")]))
+    assert_eq(kwm_tokens("a...then"), kwm_of([Ident("a"), Keyword("..."), Keyword("then")]))
+
+@test("a number's point is inside the number, so a word after it is a member of the number")
+kwm_a_number_before_the_dot()
+    assert_eq(kwm_tokens("1.then"), kwm_of([IntLit("1", 10, ""), Keyword("."), Ident("then")]))
+    assert_eq(pe("1.then"), "(field 1 then)")
+    assert_eq(pe("1.5.type"), "(field 1.5 type)")
+    assert_eq(pe("x.0.match"), "(field (field x 0) match)")
+
+// -- the parser --------------------------------------------------------------------------------------
+
+@test("a member access, a call and a chain, bare and in backticks alike")
+kwm_member_shapes()
+    for w in reserved_words()
+        assert_eq(pe(s"o.$w(p)"), pe(s"o.`$w`(p)"))
+        assert_eq(pe(s"a.$w.b"), s"(field (field a $w) b)")
+        assert_eq(pe(s"f().$w"), s"(field (call f) $w)")
+        assert_eq(pe(s".$w"), pe(s".`$w`"))
+
+@test("the word is still reserved wherever no dot stands before it")
+kwm_no_dot_no_name()
+    assert(pe_err("then") != "", "a bare 'then' is no expression")
+    assert(pp_err("Some(loop)").contains("'loop' is a reserved word"), pp_err("Some(loop)"))
+
+@test("a word that opens a block opens none after a dot, so the line ends there")
+kwm_layout_sees_a_name()
+    assert_eq(pf("val y = x.match\nprint(y)"), pf("val y = x.`match`\nprint(y)"))
+    assert_eq(pf("val y = x.do\nprint(y)"), pf("val y = x.`do`\nprint(y)"))
+    assert_eq(pf("val y = x.and\nprint(y)"), pf("val y = x.`and`\nprint(y)"))
+    assert_eq(pf("val y = x.match\n    .then(1)"), pf("val y = x.`match`.`then`(1)"))
+
+// A trailing `.` ends its line outside brackets, so the word that begins the next is not after it;
+// inside brackets there is no line ending between them, and the word is the member.
+@test("a dot that ends a line is followed by the line's end, and inside brackets by the word")
+kwm_a_trailing_dot()
+    assert(pf_err("var a = x.\n    then").contains("tuple index expected"), pf_err("var a = x.\n    then"))
+    assert_eq(pe("f(x.\n    then)"), "(call f (field x then))")
+
+@test("an if head, a for head and a multi-assignment read the word as a name")
+kwm_heads_and_places()
+    assert_eq(pf("if a.then then b() else c()"), pf("if a.`then` then b() else c()"))
+    assert_eq(pf("for i in xs.in\n    f(i)"), pf("for i in xs.`in`\n    f(i)"))
+    assert_eq(pf("f.if, f.then = f.then, f.if"), pf("f.`if`, f.`then` = f.`then`, f.`if`"))
+    assert_eq(pf("print(s\"${t.type}\")"), pf("print(s\"${t.`type`}\")"))
+
+@test("in a pattern a dotted variant is a variant, and its backticked last part pins a value")
+kwm_patterns()
+    assert_eq(pp("Kind.type"), "Kind.type")
+    assert_eq(pp("Kind.`type`"), "`Kind.type`")
+    assert_eq(pp("Kind.Red"), "Kind.Red")
+
+@test("a module path's part after a dot is a name, and its first part is still reserved")
+kwm_module_paths()
+    assert_eq(pf_err("import tools.loop.{f}\nprint(f())"), "")
+    assert_eq(pf_err("module tools.type\nf() -> int = 1"), "")
+    assert(pf_err("import loop.x") != "", "a first part is not after a dot")
+
+@test("a declaration without its backticks is refused, the message naming them")
+kwm_declarations_still_refused()
+    assert_eq(pf_err("struct P\n    then(self) -> int = 1"),
+              "'then' is a reserved word, so it cannot stand as a member's name — write it '`then`' if that is the name you want, which is what the backticks are for: a quoted word is an ordinary name wherever one may be written")
+    assert_eq(pf_err("match() -> int = 1"),
+              "'match' is a reserved word, so it cannot stand as a function's name — write it '`match`' if that is the name you want, which is what the backticks are for: a quoted word is an ordinary name wherever one may be written")
+
+// -- whole programs ----------------------------------------------------------------------------------
+
+// A struct with a field for every reserved word, one with a method for each, and an enum with a
+// variant for each: every one read, written, compounded, called, compared and matched, bare.
+private kwm_program() -> string
+    val words = reserved_words()
+    var src = "struct F\n"
+
+    for w in words
+        src = src + s"    `$w`: int\n"
+
+    src = src + "\nstruct M\n    n: int\n\n"
+
+    for i in 0..<words.len
+        src = src + s"    `${words[i]}`(self) -> int = self.n + $i\n"
+
+    src = src + "\nenum K\n"
+
+    for w in words
+        src = src + s"    `$w`\n"
+
+    src = src + "\nname(k: K) -> string = k match\n"
+
+    for w in words
+        src = src + s"    K.$w -> \"$w\"\n"
+
+    src = src + "\nvar f = F("
+
+    for i in 0..<words.len
+        src = src + (if i > 0 then ", " else "") + i.to_string()
+
+    src = src + ")\nval m = M(1000)\n\n"
+
+    for w in words
+        src = src + s"f.$w = f.$w + 100\nf.$w += 1\nprint(f.$w, m.$w(), m.`$w`(), K.$w == K.`$w`, name(K.$w))\n"
+
+    src
+end kwm_program
+
+private kwm_expected() -> string
+    val words = reserved_words()
+    var out = ""
+
+    for i in 0..<words.len
+        out = out + s"${i + 101} ${i + 1000} ${i + 1000} true ${words[i]}\n"
+
+    out
+end kwm_expected
+
+@test("every reserved word as a field read and written, a method called and a variant matched")
+kwm_every_word_runs()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(kwm_program()), kwm_expected())
+
+@test("the downcast and a field spelled as stand side by side")
+kwm_as_beside_the_downcast()
+    if !enm_ready() then return
+
+    val src = "trait Shape\n    area(self) -> int\n\nstruct Sq\n    `as`: int\n\nimpl Shape for Sq\n    area(self) -> int = self.as * self.as\n\n" +
+        "val s: &Shape = Sq(3)\nif s.as[Sq]() is Some(q) then print(q.as, s.area())\n"
+
+    assert_eq(enm_ran(src), "3 9\n")
+
+@test("a library member named by a reserved word is called bare")
+kwm_order_then()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("print(1.compare(1).then(Order.Greater), 2.compare(1).then(Order.Less))\n"), "Greater Greater\n")
+
+// A program of several files, laid out under a fresh directory, and what it printed.
+private kwm_ran_in(files: []const (string, string)) -> string
+    val root = make_temp_dir("sysl-kwm").unwrap()
+
+    for i in 0..<files.len
+        val at = s"$root/${files[i].0}"
+
+        make_dir_all(parent_of(at).unwrap()).unwrap()
+        write_text(at, files[i].1).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end kwm_ran_in
+
+@test("a module whose directory is named by a reserved word is declared and imported through a dot")
+kwm_a_module_named_loop()
+    if !enm_ready() then return
+
+    assert_eq(kwm_ran_in([("tools/loop/loop.sysl", "module tools.loop\n\nf() -> int = 7\n"),
+                          ("main.sysl", "import tools.loop.{f}\n\nprint(f())\n")]), "7\n")

@@ -1,0 +1,579 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+import sysl.text.{cstring, from_utf8_unchecked, join, split, Search}
+
+// **A large suite is built as several binaries and reported as one** (`test_shards.sysl`). The pieces
+// are checked alone -- the hash a file is dealt by, the dealing, the weighing, the reading of a header,
+// the merging of the shards' lists -- and the whole through the command line, where a suite built in
+// three shards must say byte for byte what it says built as one: passes, a failure with its output, an
+// ignored test, a per-test hook, `--show-output`, a filter, `--file` across shards, a filter matching
+// nothing, refused programs, a build error in one shard's file and in a module every shard shares.
+//
+// The command line is the compiler under test (`SYSL`, which the runner hands every test); a run with
+// no such variable returns.
+
+private extern "setenv" shd_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" shd_c_unsetenv(name: *u8) -> int
+
+private shd_compiler() -> Option[string] = env_var("SYSL")
+
+private shd_ready() -> bool = std_root().is_ok() && clang_available() && shd_compiler().is_some()
+
+private shd_write(root: string, rel: string, text: string)
+    val slash = rel.last_index_of("/")
+
+    if slash.is_some() then make_dir_all(s"$root/${rel[0..<slash.unwrap()]}").unwrap()
+    write_text(s"$root/$rel", text).unwrap()
+end shd_write
+
+// A package of nine files with tests -- a program file and eight `@tests` files -- and a per-test hook:
+// passes, a failure that printed something, an ignored test. `broken` names a file written over with a
+// type error, where it is not empty.
+private shd_suite(tag: string, broken: string = "", refused: bool = false) -> string
+    val root = make_temp_dir(s"sysl-shd-$tag").unwrap()
+
+    shd_write(root, "sysl.hocon", "package { name = \"shd\", version = \"0.1.0\" }\n")
+    shd_write(root, "main.sysl", "twice(n: int) -> int = n * 2\n\n@test(\"main doubles\")\nmain_doubles()\n" +
+                                 "    assert_eq(twice(2), 4)\n")
+    shd_write(root, "hooks.sysl", "@tests\n\n@setup\nbefore_each() =\n    print(\"before\")\n")
+
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h"]
+        var text = s"@tests\n\n@test(\"$name adds\")\n${name}_adds()\n    assert_eq(twice(3), 6)\n"
+
+        if name == "c" || name == "f"
+            text = text + s"\n@test(\"$name says and fails\")\n${name}_fails()\n    print(\"$name was here\")\n" +
+                   "    assert_eq(twice(1), 3)\n"
+
+        if name == "b" || name == "g"
+            text = text + s"\n@test(ignore: \"$name is for later\")\n${name}_later()\n    assert_eq(1, 2)\n"
+
+        shd_write(root, s"tests_$name.sysl", text)
+
+    if broken != "" then shd_write(root, broken, "@tests\n\n@test\nbroken_one()\n    val x: int = \"no\"\n")
+
+    if refused
+        shd_write(root, "tests/refused/right.sysl", "// error: cannot initialize 'x'\nmain()\n    val x: int = \"no\"\n")
+
+    root
+end shd_suite
+
+// What a run said, with every time (`123ms`) made `Nms` and the standard module's rebuild note dropped.
+private shd_steady(text: string) -> string
+    var out = ""
+
+    for line in split(text, "\n")
+        if line.starts_with("building the standard module") then continue
+
+        out = out + shd_untimed(line) + "\n"
+
+    out
+end shd_steady
+
+private shd_untimed(line: string) -> string
+    val b = line.bytes
+    var out: Buf[u8] = buf()
+    var i: usize = 0
+
+    while i < b.len
+        var j = i
+
+        while j < b.len && b[j] >= u8('0') && b[j] <= u8('9')
+            j += 1
+
+        if j > i && j + 1 < b.len && b[j] == u8('m') && b[j + 1] == u8('s')
+            out.push(u8('N'))
+            i = j
+        else if j > i
+            for k in i..<j
+                out.push(b[k])
+
+            i = j
+        else
+            out.push(b[i])
+            i += 1
+        end if
+
+    from_utf8_unchecked(out.view())
+end shd_untimed
+
+private struct ShdAnswer
+    code: int
+    out: string
+    err: string
+
+// `sysl test <args>` as the command-line program, with `SYSL_TEST_SHARDS` set to `shards`.
+private shd_cli(args: []const string, shards: string) -> ShdAnswer
+    var line: Buf[string] = buf()
+
+    line.push("test")
+
+    for item in args
+        line.push(item)
+
+    val ran = capture(shd_compiler().unwrap(), line.view(), env = [Var("SYSL_TEST_SHARDS", shards)],
+                      stderr = true).unwrap()
+
+    ShdAnswer(shell_status(ran.status), shd_steady(ran.text), shd_steady(ran.err.unwrap_or("")))
+end shd_cli
+
+// The same command line built as one binary and as three; both answers must be the same, and the
+// three-shard one is answered.
+private shd_same(args: []const string, code: int) -> ShdAnswer
+    val one = shd_cli(args, "1")
+    val three = shd_cli(args, "3")
+
+    assert_eq(one.code, code)
+    assert_eq(three.code, one.code)
+    assert(three.out == one.out, s"standard output, three shards:\n${three.out}\nagainst one binary:\n${one.out}")
+    assert(three.err == one.err, s"standard error, three shards:\n${three.err}\nagainst one binary:\n${one.err}")
+    three
+end shd_same
+
+// The same command line built as one binary and as three, and the three-shard run answered by its
+// shards rather than built again as one -- a merge that silently fell back would also report the same.
+private shd_sharded(args: []const string, code: int) -> ShdAnswer
+    val got = shd_same(args, code)
+    val (here, _) = shd_children(args, "3")
+
+    assert_eq(here, code)
+    assert(shards_answered_last() > 1, s"answered by ${shards_answered_last()} shards")
+    got
+end shd_sharded
+
+// `args` run in process with the build children on and `SYSL_TEST_SHARDS` at `shards`: the status and
+// how many children were started.
+private shd_children(args: []const string, shards: string) -> (int, usize)
+    val k = cstring("SYSL_TEST_SHARDS")
+    val v = cstring(shards)
+    var line: Buf[string] = buf()
+
+    line.push("sysl")
+    line.push("test")
+
+    for item in args
+        line.push(item)
+
+    shd_c_setenv(k.ptr, v.ptr, 1)
+    build_tests_with(shd_compiler())
+
+    val code = run_cli_reported(line.view(), said -> (), said -> (), piece -> ())
+    val kids = test_builders()
+
+    build_tests_with(None)
+    shd_c_unsetenv(k.ptr)
+    (code, kids.len())
+end shd_children
+
+// How many shards `root`'s whole suite is dealt into at `shards`.
+private shd_dealt(root: string, shards: string) -> usize
+    val k = cstring("SYSL_TEST_SHARDS")
+    val v = cstring(shards)
+
+    shd_c_setenv(k.ptr, v.ptr, 1)
+
+    val got = suite_shards(root, buf(), 18)
+
+    shd_c_unsetenv(k.ptr)
+    got.unwrap().len()
+end shd_dealt
+
+// A shard's files as paths below `root`, joined.
+private shd_below(files: Buf[string], root: string) -> string
+    var out = ""
+
+    for f in files
+        out = out + f[root.bytes.len..<f.bytes.len] + ","
+
+    out
+end shd_below
+
+private shd_test(func: string, file: string) -> TTest = TTest(func, func, false, None, file, 1, no_hooks(), None, None)
+
+// --- the pieces -------------------------------------------------------------------------------------
+
+@test("shd: a file's shard is FNV-1a of its path, the same everywhere")
+shd_hash_is_pinned()
+    // FNV-1a/64 of "a" is af63dc4c8601ec8c, and of "foobar" 85944171f73967e8.
+    assert_eq(shard_of("a", 8), usize(4))
+    assert_eq(shard_of("a", 4), usize(0))
+    assert_eq(shard_of("foobar", 16), usize(8))
+    assert_eq(shard_of("tests_x.sysl", 1), usize(0))
+
+    for count in [2, 3, 5]
+        assert_eq(shard_of("dir/tests_y.sysl", usize(count)), shard_of("dir/tests_y.sysl", usize(count)))
+end shd_hash_is_pinned
+
+@test("shd: every file is dealt to exactly one shard, by its path below the root")
+shd_every_file_dealt_once()
+    var names: Buf[string] = buf()
+    var moved: Buf[string] = buf()
+
+    for i in 0..<40
+        names.push(s"/one/root/tests_$i.sysl")
+        moved.push(s"/another/place/tests_$i.sysl")
+
+    val here = dealt(names, "/one/root", 3)
+    val there = dealt(moved, "/another/place/", 3)
+    var seen: usize = 0
+
+    assert_eq(here.len(), usize(3))
+    assert_eq(there.len(), here.len())
+
+    for k in 0..<here.len()
+        assert_eq(here[k].len(), there[k].len())
+        seen += here[k].len()
+
+        for i in 0..<here[k].len()
+            assert(there[k][i].ends_with(here[k][i]["/one/root".bytes.len..<here[k][i].bytes.len]),
+                   s"${here[k][i]} and ${there[k][i]} dealt alike")
+
+    assert_eq(seen, usize(40))
+end shd_every_file_dealt_once
+
+@test("shd: one shard, or files that all land in one, is no sharding; empty shards are left out")
+shd_too_few_shards_is_none()
+    var names: Buf[string] = buf()
+
+    names.push("/r/tests_a.sysl")
+
+    assert(dealt(names, "/r", 1).is_empty(), "one shard")
+    assert(dealt(names, "/r", 4).is_empty(), "one file, so one non-empty shard")
+    assert(dealt(buf(), "/r", 4).is_empty(), "no files")
+
+    names.push("/r/a")
+    names.push("/r/foobar")
+
+    // "a" is shard 0 of 4, "foobar" shard 0 of 16 -- and of 4 -- so two shards of the four are empty.
+    val got = dealt(names, "/r", 4)
+
+    for list in got
+        assert(!list.is_empty(), "an empty shard was kept")
+end shd_too_few_shards_is_none
+
+@test("shd: a suite is sharded from enough @tests files and text, one shard a ShardBytes, within the bound")
+shd_weighing()
+    assert_eq(shards_for(ShardFromTestFiles - 1, 100 * ShardBytes, 18), usize(1))
+    assert_eq(shards_for(1000, ShardBytes - 1, 18), usize(1))
+    assert_eq(shards_for(1000, ShardBytes, 18), usize(1))
+    assert_eq(shards_for(1000, 2 * ShardBytes, 18), usize(2))
+    assert_eq(shards_for(1000, 100 * ShardBytes, 18), MostShards)
+    assert_eq(shards_for(1000, 100 * ShardBytes, 2), usize(2))
+    assert_eq(shards_for(1000, 100 * ShardBytes, 1), usize(1))
+    assert_eq(shards_for(1000, 100 * ShardBytes, 0), usize(1))
+end shd_weighing
+
+@test("shd: a @tests header is read as text -- module line or none, other clauses, comments")
+shd_reads_headers()
+    assert(looks_like_tests(source("x", "@tests\n\n@test\nt()\n    ()\n".bytes)), "bare")
+    assert(looks_like_tests(source("x", "module a.b\n@tests\n".bytes)), "after module")
+    assert(looks_like_tests(source("x", "// about\n\nmodule a\n@no_fuse\n  @tests  \r\nf() = 1\n".bytes)),
+           "after a comment and another clause")
+    assert(!looks_like_tests(source("x", "module a\n\nf() = 1\n@tests\n".bytes)), "past the header")
+    assert(!looks_like_tests(source("x", "@test\nt()\n    ()\n".bytes)), "a test function is no clause")
+    assert(!looks_like_tests(source("x", "module a\n@testsuite\n".bytes)), "another word")
+    assert(!looks_like_tests(source("x", "".bytes)), "empty")
+end shd_reads_headers
+
+@test("shd: a shard's link clangs are its share of the build's, at least one")
+shd_unit_jobs_shared()
+    assert_eq(shard_unit_jobs(None, 18), usize(18))
+    assert_eq(shard_unit_jobs(Some(TestShard(0, 4, buf())), 18), usize(5))
+    assert_eq(shard_unit_jobs(Some(TestShard(3, 4, buf())), 16), usize(4))
+    assert_eq(shard_unit_jobs(Some(TestShard(0, 4, buf())), 2), usize(1))
+    assert_eq(shard_unit_jobs(Some(TestShard(0, 1, buf())), 7), usize(7))
+end shd_unit_jobs_shared
+
+@test("shd: a shard builds its own files, of those --file named")
+shd_within()
+    var files: Buf[string] = buf()
+
+    files.push("/r/tests_a.sysl")
+    files.push("/r/sub/tests_b.sysl")
+    files.push("/r/main.sysl")
+
+    val s = TestShard(1, 2, files)
+
+    assert_eq(shard_within(s, buf()).len(), usize(3))
+
+    var named: Buf[string] = buf()
+
+    named.push("tests_b")
+    named.push("tests_z")
+
+    val got = shard_within(s, named)
+
+    assert_eq(got.len(), usize(1))
+    assert_eq(got[0], "/r/sub/tests_b.sysl")
+end shd_within
+
+@test("shd: the shards' lists merge into one, each test from the shard its file was dealt to")
+shd_merges_lists()
+    var shards: Buf[Buf[string]] = buf()
+    var s0: Buf[string] = buf()
+    var s1: Buf[string] = buf()
+
+    s0.push("/r/a.sysl")
+    s1.push("/r/b.sysl")
+    shards.push(s0)
+    shards.push(s1)
+
+    // As each shard lists them: its own built (a qualified name), the other's only counted.
+    var l0: Buf[TTest] = buf()
+    var l1: Buf[TTest] = buf()
+
+    l0.push(shd_test("m.a1", "/r/a.sysl"))
+    l0.push(shd_test("b1", "/r/b.sysl"))
+    l0.push(shd_test("c1", "/r/c.sysl"))
+    l0.push(shd_test("m.a2", "/r/a.sysl"))
+    l1.push(shd_test("a1", "/r/a.sysl"))
+    l1.push(shd_test("m.b1", "/r/b.sysl"))
+    l1.push(shd_test("c1", "/r/c.sysl"))
+    l1.push(shd_test("a2", "/r/a.sysl"))
+
+    var lists: Buf[Buf[TTest]] = buf()
+
+    lists.push(l0)
+    lists.push(l1)
+
+    val got = merged_shard_tests(shards, lists).unwrap()
+    var funcs: Buf[string] = buf()
+
+    for t in got
+        funcs.push(t.func)
+
+    assert_eq(join(funcs.view(), ","), "m.a1,m.b1,c1,m.a2")
+
+    // Lists that do not line up are no merge: a length, or a file at a place.
+    var short = l1.copy()
+
+    _ = short.pop()
+
+    var crossed: Buf[Buf[TTest]] = buf()
+
+    crossed.push(l0)
+    crossed.push(short)
+    assert(merged_shard_tests(shards, crossed).is_none(), "a shorter list")
+
+    var swapped: Buf[TTest] = buf()
+
+    swapped.push(l1[1])
+    swapped.push(l1[0])
+    swapped.push(l1[2])
+    swapped.push(l1[3])
+
+    var twisted: Buf[Buf[TTest]] = buf()
+
+    twisted.push(l0)
+    twisted.push(swapped)
+    assert(merged_shard_tests(shards, twisted).is_none(), "a file out of place")
+    assert(merged_shard_tests(shards, buf()).is_none(), "no lists")
+end shd_merges_lists
+
+// --- the whole, through the command line ------------------------------------------------------------
+
+@test("shd: SYSL_TEST_SHARDS=1 is one binary, two children, as before")
+shd_one_shard_is_one_binary()
+    if !shd_ready() then return
+
+    val root = shd_suite("one")
+
+    assert_eq(shd_dealt(root, "1"), usize(0))
+
+    val (code, kids) = shd_children([root, "--jobs", "2"], "1")
+
+    assert_eq(code, Failed)
+    assert_eq(kids, usize(2))
+    remove_dir_all(root).unwrap_or(())
+end shd_one_shard_is_one_binary
+
+@test("shd: a small suite stays one binary unless asked")
+shd_small_suite_unsharded()
+    if !shd_ready() then return
+
+    val root = shd_suite("small")
+    val k = cstring("SYSL_TEST_SHARDS")
+
+    shd_c_unsetenv(k.ptr)
+    assert(suite_shards(root, buf(), 18).unwrap().is_empty(), "nine small files are no reason to shard")
+
+    // Asked, it is: the nine files land in more than one of three shards.
+    assert(shd_dealt(root, "3") > 1, "asked for three")
+    remove_dir_all(root).unwrap_or(())
+end shd_small_suite_unsharded
+
+@test("shd: the dealing is the same on every run and in every copy of the tree")
+shd_partition_is_deterministic()
+    if !shd_ready() then return
+
+    val one = shd_suite("det-one")
+    val two = shd_suite("det-two")
+    val k = cstring("SYSL_TEST_SHARDS")
+    val v = cstring("3")
+
+    shd_c_setenv(k.ptr, v.ptr, 1)
+
+    val first = suite_shards(one, buf(), 18).unwrap()
+    val again = suite_shards(one, buf(), 18).unwrap()
+    val moved = suite_shards(two, buf(), 18).unwrap()
+
+    shd_c_unsetenv(k.ptr)
+    assert(first.len() > 1, "dealt")
+    assert_eq(again.len(), first.len())
+    assert_eq(moved.len(), first.len())
+
+    for i in 0..<first.len()
+        assert_eq(join(again[i].view(), ","), join(first[i].view(), ","))
+        assert_eq(shd_below(moved[i], two), shd_below(first[i], one))
+
+    remove_dir_all(one).unwrap_or(())
+    remove_dir_all(two).unwrap_or(())
+end shd_partition_is_deterministic
+
+@test("shd: three shards report exactly as one binary -- passes, a failure's output, ignored, a hook")
+shd_same_report()
+    if !shd_ready() then return
+
+    val root = shd_suite("same")
+    val got = shd_sharded([root], Failed)
+
+    assert(got.out.contains("9 passed, 2 failed, 2 ignored"), got.out)
+    assert(got.out.contains("> c was here"), got.out)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_report
+
+@test("shd: and with --show-output, where every test's hook output is shown from its own binary")
+shd_same_show_output()
+    if !shd_ready() then return
+
+    val root = shd_suite("show")
+    val got = shd_sharded([root, "--show-output"], Failed)
+
+    assert(got.out.contains("> before"), got.out)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_show_output
+
+@test("shd: and with a filter, one at a time with --fail-fast")
+shd_same_filtered()
+    if !shd_ready() then return
+
+    val root = shd_suite("filter")
+
+    _ = shd_sharded([root, "--filter", "adds"], Fine)
+    _ = shd_sharded([root, "--filter", "fails", "--jobs", "1", "--fail-fast"], Failed)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_filtered
+
+@test("shd: and a filter that matches nothing")
+shd_same_no_match()
+    if !shd_ready() then return
+
+    val root = shd_suite("nomatch")
+    val got = shd_sharded([root, "--filter", "nothing like this"], Fine)
+
+    assert(got.err.contains("no test matches"), got.err)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_no_match
+
+@test("shd: --file naming files of several shards runs them as one binary does, and a typo is the same misuse")
+shd_same_file_across_shards()
+    if !shd_ready() then return
+
+    val root = shd_suite("file")
+    val got = shd_sharded([root, "--file", "tests_a", "--file", "tests_c", "--file", "tests_f", "--file", "main"],
+                          Failed)
+
+    assert(got.out.contains("running 6 tests of 13"), got.out)
+    _ = shd_sharded([root, "--file", "tests_a", "--file", "tests_c", "--file", "tests_nowhere"], Misused)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_file_across_shards
+
+@test("shd: refused programs are judged once and reported after the tests, as one binary does")
+shd_same_refused()
+    if !shd_ready() then return
+
+    val root = shd_suite("refused", "", true)
+    val got = shd_sharded([root], Failed)
+
+    assert(got.out.contains("right"), got.out)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_refused
+
+@test("shd: a build error in one shard's file is reported as one binary reports it, naming the file")
+shd_same_error_in_one_shard()
+    if !shd_ready() then return
+
+    val root = shd_suite("broken", "tests_e.sysl")
+    val got = shd_same([root], Failed)
+
+    assert(got.err.contains("tests_e.sysl"), got.err)
+    assert(!got.out.contains("passed"), s"no shard's tests ran:\n${got.out}")
+
+    // The shards were built -- those without the file linked -- then the suite again as one binary,
+    // which said it.
+    val (code, kids) = shd_children([root], "3")
+
+    assert_eq(code, Failed)
+    assert(kids > shd_dealt(root, "3"), s"$kids children")
+    assert_eq(shards_answered_last(), usize(0))
+    remove_dir_all(root).unwrap_or(())
+end shd_same_error_in_one_shard
+
+@test("shd: a build error every shard shares is said once, with nothing built again")
+shd_same_error_shared()
+    if !shd_ready() then return
+
+    val root = shd_suite("shared")
+
+    shd_write(root, "main.sysl", "twice(n: int) -> int = \"no\"\n")
+
+    val got = shd_same([root], Failed)
+
+    assert(got.err.contains("main.sysl"), got.err)
+
+    val (code, kids) = shd_children([root], "3")
+
+    assert_eq(code, Failed)
+    assert_eq(kids, shd_dealt(root, "3"))
+    assert_eq(shards_answered_last(), kids)
+    remove_dir_all(root).unwrap_or(())
+end shd_same_error_shared
+
+@test("shd: an unchanged tree replays every shard from the cache, with nothing linked")
+shd_cache_replays_every_shard()
+    if !shd_ready() then return
+
+    // A run whose caches are off cannot replay, and says nothing about this.
+    if env_var("SYSL_NO_CACHE").unwrap_or("") == "1" then return
+
+    val root = shd_suite("cache")
+    val shards = shd_dealt(root, "3")
+    val (first, built) = shd_children([root], "3")
+    val (again, replayed) = shd_children([root], "3")
+
+    assert_eq(first, Failed)
+    assert_eq(again, Failed)
+    assert(built > shards, s"$built children for $shards shards: every shard with a test of its own links")
+    assert_eq(replayed, shards)
+    remove_dir_all(root).unwrap_or(())
+end shd_cache_replays_every_shard
+
+@test("shd: SYSL_TEST_SHARDS takes a whole number from one up, and is a misuse otherwise")
+shd_bad_count_refused()
+    if !shd_ready() then return
+
+    val root = shd_suite("bad")
+
+    for bad in ["0", "x", "-2"]
+        val got = shd_cli([root], bad)
+
+        assert_eq(got.code, Misused)
+        assert(got.err.contains(s"'SYSL_TEST_SHARDS' takes how many binaries"), got.err)
+
+    remove_dir_all(root).unwrap_or(())
+end shd_bad_count_refused

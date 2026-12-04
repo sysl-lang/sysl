@@ -40,6 +40,7 @@ print(maybe.unwrap_or(0), "— and not one import above this line")
 | a float's encoding | `FloatBits`: `bits`, `from_bits` | below |
 | destruction | `Drop` | [the memory model](/reference/memory/) |
 | operators | `Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg`, `Not`, `Eq`, `Ord` | [expressions](/reference/expressions/) |
+| a three-way comparison | `Order` (`Less`, `Equal`, `Greater`), which `Ord.compare` answers | [cmp](/library/cmp/) |
 | their identities | `Zero`, `One` | [expressions](/reference/expressions/), and [math](/library/math/) |
 | storage whose every bit pattern is a value | `AnyBits` | below |
 | crossing a concurrency domain | `Send`, `Share` | [the memory model](/reference/memory/#send-and-share-the-rule-given-a-name) |
@@ -1900,6 +1901,29 @@ print(M(1) == M(2))
 ```error
 '==' is not defined for M
 ```
+
+**`Ord` has one member of its own, `compare`**, with a default: the three-way answer, an `Order`,
+from two `lt`s. `Order` is in this module beside `Ord`, so it needs no import, as `Option` needs none.
+Equality under an order is `compare` answering `Equal`, which is why `Ord` asks for no `Eq`:
+
+```sysl
+struct M
+    v: int
+
+impl Ord for M
+    lt(self, rhs: M) -> bool = self.v < rhs.v
+
+print(M(1).compare(M(2)), M(2).compare(M(2)), "b".compare("a"))
+print(M(3).compare(M(3)) == Order.Equal)
+```
+
+```output
+Less Equal Greater
+true
+```
+
+The rest of the ordering story — `Order`'s members, the wrapper orders `Rev` and `Total`, and when a
+type writes `override compare` — is [the cmp page](/library/cmp/).
 
 ## Everything else is an import away
 

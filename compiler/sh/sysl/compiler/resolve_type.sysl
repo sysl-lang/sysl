@@ -68,11 +68,12 @@ resolve_type_arg(a: &Analysis, scope: Scope, t: TypeRef, subst: Buf[Binding]) ->
 
 // The type a written one means.
 resolve_type(a: &Analysis, scope: Scope, t: TypeRef, subst: Buf[Binding]) -> Type = *t.kind match
-    NamedType(name, args) -> resolve_named(a, scope, t.span, name, args, subst, "")
+    NamedType(name, args) ->
+        if name == CountParamType then count_kind_type(a) else resolve_named(a, scope, t.span, name, args, subst, "")
     // **A hop is what makes a cycle finite**, so the four forms that point rather than hold are
     // counted -- and the count is what a type reached again is judged against.
     PtrType(inner, read_only, non_null) -> resolve_ptr(a, scope, t.span, inner, read_only, non_null, subst)
-    RefType(inner, sync) -> resolve_ref(a, scope, t.span, inner, sync, subst)
+    RefType(inner, sync, kind) -> resolve_ref(a, scope, t.span, inner, sync, kind, subst)
     WeakType(inner) ->
         Weak(under_indirection(a, () -> resolve_pointee(a, scope, inner, subst, "weak")))
     // Everywhere but a field, an element and a pointee, what is being named is a **value** -- what a
@@ -372,7 +373,7 @@ end volatile_admits
 private volatile_refusal(t: Type, shown: string) -> string = t match
     Ptr(_, _, _) -> ""
     CFn(_, _, _) -> ""
-    Ref(_, _) -> volatile_counted()
+    Ref(_, _, _) -> volatile_counted()
     Weak(_) -> volatile_counted()
     Slice(_, _) -> volatile_counted()
     Str -> volatile_counted()
@@ -429,20 +430,103 @@ private volatile_constrains(t: Type) -> bool = t match
 // about everything the object holds (`reference/memory.md § Crossing a concurrency domain`). A trait
 // object is the one pointee whose contents are not known here -- the type it forgot is settled
 // where a value is erased into one, and that is where it is asked.
-private resolve_ref(a: &Analysis, scope: Scope, span: Span, inner: TypeRef, sync: bool,
+//
+// **`&K T` is settled by what `K` is bound to.** At an instance that is `plain` or `sync`, and the
+// reference is the `&T` or the `&sync T` a program writes by hand -- asked the same question about
+// what it shares, there. While the declaration is read in its own terms `K` is its own stand-in,
+// and the reference carries the parameter's form as its kind.
+private resolve_ref(a: &Analysis, scope: Scope, span: Span, inner: TypeRef, sync: bool, kind: string,
                     subst: Buf[Binding]) -> Type
     val ty = under_indirection(a, () -> resolve_pointee(a, scope, inner, subst, "&"))
 
     if check_object_written(a, scope, inner, ty, "&", subst) then return Unknown
 
-    if sync
+    var atomic = sync
+    var form: Buf[Mono] = buf()
+
+    if kind != ""
+        val bound = count_binding(bound_type(subst, kind))
+
+        if bound.is_none()
+            a.fault(scope, span, s"'$kind' is not a count parameter, and '&$kind' is how a reference is " +
+                    "written whose count a count parameter chooses \u{2014} declare it in the list, as " +
+                    s"'[count $kind]', or write '&' or '&sync'")
+            return Unknown
+        end if
+
+        atomic = bound.unwrap().0
+        form = bound.unwrap().1
+    end if
+
+    if atomic
         ty match
             Trait(_, _, _) -> ()
             _ -> check_shared(a, scope, span, ty)
     end if
 
-    Ref(ty, sync)
+    Ref(ty, atomic, form)
 end resolve_ref
+
+// The library's `sysl.CountKind`, the type a count parameter's argument has. Read in the declaring
+// module's own terms, as `type_reflect.sysl`'s `library_type` reads the types its answers are made
+// of, so the program's imports and its own names have no say in it.
+count_kind_type(a: &Analysis) -> Type =
+    resolve_type(a, Scope("sysl", no_imports(), source_of("", ""), no_packaging()),
+                 named_type(span_zero(), "sysl.CountKind"), no_bindings())
+
+// Whether a type is the one a count parameter's argument has.
+is_count_kind(t: Type) -> bool = t match
+    Enum(d) -> qualified_name(d.base) == "sysl.CountKind"
+    _ -> false
+
+// What a count parameter is bound to, read for the reference written with it: whether the count is
+// atomic, and the parameter's form where the binding is its own stand-in. Nothing where the name is
+// bound to no count at all.
+count_binding(bound: Option[Type]) -> Option[(bool, Buf[Mono])] = bound match
+    Some(ConstArg(v, ty, stood, term)) ->
+        if !is_count_kind(*ty) then None
+        else if stood then Some((false, term))
+        else Some((!v.is_zero(), buf()))
+    _ -> None
+
+// A reference of kind `kind` over `inner`, with whatever `subst` binds the kind's parameter to put in
+// for it: the `&T` or `&sync T` of an instance, or the reference as it stood where nothing binds it.
+settled_ref(inner: Type, sync: bool, kind: Buf[Mono], subst: Buf[Binding]) -> Type
+    if kind.is_empty() then return Ref(inner, sync, kind)
+
+    count_binding(bound_type(subst, term_text(kind))) match
+        Some((atomic, form)) -> Ref(inner, atomic, form)
+        None -> Ref(inner, sync, kind)
+end settled_ref
+
+// The argument written for a count parameter: `plain`, `sync`, or the name of a count parameter the
+// enclosing declaration has, which hands its own kind on. Both words are soft, read only here.
+private count_argument(a: &Analysis, scope: Scope, span: Span, e: Expr, ty: Type, subst: Buf[Binding],
+                       subject: string) -> Option[Type]
+    val name = *e.kind match
+        Ident(n) -> n
+        _ -> ""
+
+    val handed = bound_type(subst, name)
+
+    handed match
+        Some(ConstArg(_, held, _, _)) -> if is_count_kind(*held) then return handed
+        _ -> ()
+
+    if handed.is_none() && name == "plain" then return Some(ConstArg(from_int(0), ty, false, buf()))
+    if handed.is_none() && name == "sync" then return Some(ConstArg(from_int(1), ty, false, buf()))
+
+    val what = if subject == "" then "this argument" else subject
+    val given = if name == "" then "this was" else s"'$name' was"
+
+    a.fault(scope, e.span, s"$what takes a count \u{2014} 'plain', the ordinary count of a '&T', or " +
+            s"'sync', the atomic count of a '&sync T' \u{2014} but $given given")
+    None
+end count_argument
+
+// A count argument as an instance holds it: `plain` is the type's first value and `sync` its second.
+count_arg(a: &Analysis, sync: bool) -> Type =
+    ConstArg(from_int(if sync then 1 else 0), count_kind_type(a), false, buf())
 
 // `*T` — and where `T` is a trait, a raw object, asked about as the counted one is.
 private resolve_ptr(a: &Analysis, scope: Scope, span: Span, inner: TypeRef, read_only: bool,
@@ -595,7 +679,23 @@ private resolve_array(a: &Analysis, scope: Scope, span: Span, length: Option[Exp
     // The rule the declaration asks of a written length, asked again of the substitution -- which is
     // what reaches a length written inside a BODY, where the declaration-time walk never looks: a
     // name bound to a value may be the length but not be computed with.
-    length_arithmetic(a, scope, span, written, const_arg_names(subst), "length")
+    //
+    // **A type's own field is not asked** (`kids: [B + 1]Child`): nothing is solved from a field, so
+    // its length is the computation over the symbols, compared by its form as a struct's value
+    // argument written there is (`extent_term`), and each instantiation folds its own. A length
+    // written in a shape no form reads (a `match`) has nothing to be compared by, and is still asked.
+    val in_field = !a.resolving.is_empty() && length_has_form(written)
+
+    if !in_field then length_arithmetic(a, scope, span, written, const_arg_names(subst), "length")
+
+    // **A field's length the stand-in zero cannot fold to a count still has its form**: `[N - 1]T`
+    // is one below zero there and `[N / M]T` divides by `M`'s zero, neither a number anybody gave.
+    // The array stands at no elements for that walk, under the form it was written in.
+    if in_field && names_stand_in(written, subst) && !folds_to_count(a, scope, written, subst)
+        val term = extent_term(a, scope, written, subst)
+
+        if !term.is_empty() then return Array(0, e, term)
+    end if
 
     // A length over a type parameter has no value during the walk that checks the generic body
     // itself, there being no `T` yet — and that is not a mistake to report, since the body is
@@ -676,6 +776,52 @@ private length_is_type_param(a: &Analysis, scope: Scope, span: Span, len: Expr,
     a.const_refusals += 1
     true
 end length_is_type_param
+
+// Whether a written length is built only of what a value argument's form reads (`value_terms.sysl`'s
+// `term_of`): names and literals under operators, comparisons, calls and a two-armed `if`.
+private length_has_form(e: Expr) -> bool = *e.kind match
+    Unary(_, operand) -> length_has_form(operand)
+    Binary(_, l, r) -> length_has_form(l) && length_has_form(r)
+    Compare(operands, _) -> all_have_form(operands)
+    Call(_, args) -> all_have_form(args)
+    NamedArg(_, value) -> length_has_form(value)
+    IfExpr(cond, then_body, else_body, _) ->
+        else_body.is_some() && length_has_form(cond) && branch_has_form(then_body) &&
+            branch_has_form(else_body.unwrap())
+    ClausesExpr(_, _) -> false
+    MatchExpr(_, _) -> false
+    _ -> true
+
+private all_have_form(es: Buf[Expr]) -> bool
+    for e in es
+        if !length_has_form(e) then return false
+
+    true
+
+private branch_has_form(body: Buf[Stmt]) -> bool
+    for s in body
+        *s.kind match
+            ExprStmt(inner) -> if !length_has_form(inner) then return false
+            _ -> return false
+
+    true
+end branch_has_form
+
+// Whether a written length folds to a number an array can have, asked without leaving a complaint.
+private folds_to_count(a: &Analysis, scope: Scope, e: Expr, subst: Buf[Binding]) -> bool
+    val inner = analyzer_for(a, scope)
+
+    inner.subst = subst
+
+    val refusals = a.const_refusals
+    val mark = a.complaints()
+    val folded = const_int(inner, e)
+
+    a.restore_complaints(mark)
+    a.const_refusals = refusals
+
+    folded.is_some() && folded.unwrap() >= from_int(0) && !too_many_elements(folded.unwrap())
+end folds_to_count
 
 // The length a written one folds to, where that is below zero.
 private negative_extent(a: &Analysis, scope: Scope, e: Expr, subst: Buf[Binding]) -> Option[BigInt]
@@ -1279,6 +1425,14 @@ private resolve_named(a: &Analysis, scope: Scope, span: Span, name: string, args
             return Unknown
         end if
 
+        // **A count parameter is not a type**, in its declaration or in any instance: it is written
+        // after a `&` or handed on, and names nothing a field could hold.
+        if count_binding(stood_for).is_some()
+            a.fault(scope, span, s"'$name' is a count parameter: it is written after '&', as '&$name T', " +
+                    "or handed to another count parameter, and is not a type")
+            return Unknown
+        end if
+
         if stood_for.is_some() then return substituted(a, scope, span, stood_for.unwrap())
 
     if name == "never"
@@ -1560,6 +1714,13 @@ private value_arg(a: &Analysis, scope: Scope, span: Span, arg: TypeRef, ty: Type
         NamedType(n, targs) -> if targs.is_empty() then Some(expr(arg.span, Ident(n))) else None
         _ -> None
 
+    if written.is_none() && is_count_kind(ty)
+        a.fault(scope, arg.span, s"${if subject == "" then "this argument" else subject} takes a count " +
+                "\u{2014} 'plain', the ordinary count of a '&T', or 'sync', the atomic count of a " +
+                "'&sync T' \u{2014} but a type was given")
+        return None
+    end if
+
     if written.is_none()
         a.fault(scope, span, "this argument stands where the declaration wrote 'const', so a value " +
                 s"belongs here rather than a type — one of ${type_show(ty)}")
@@ -1567,6 +1728,9 @@ private value_arg(a: &Analysis, scope: Scope, span: Span, arg: TypeRef, ty: Type
     end if
 
     val e = written.unwrap()
+
+    // A count argument is one of two words, or a count parameter in reach handed on.
+    if is_count_kind(ty) then return count_argument(a, scope, span, e, ty, subst, subject)
 
     // A variant is read against the enum the parameter names before anything is folded: a bare
     // `High` is that enum's, whatever else the name might mean.
@@ -1857,7 +2021,18 @@ private declared_values(a: &Analysis, key: string) -> (Buf[string], Buf[TypeBind
             StructOf(sd) -> (sd.tparams, sd.tvalues)
             EnumOf(ed) -> (ed.tparams, ed.tvalues)
             TraitOf(td) -> (td.tparams, td.tvalues)
+            // An alias's arguments are read as written (`resolve_type_arg` folds a value among them)
+            // -- but a **count** is a word only its parameter's place gives a meaning, so an alias
+            // declaring one has its arguments read against its list, as a struct's are.
+            TypeOf(td) -> if declares_count(td.tp.values) then (td.tp.names, td.tp.values) else (buf(), buf())
             _ -> (buf(), buf())
+
+private declares_count(values: Buf[TypeBinding]) -> bool
+    for v in values
+        if is_count_param(v.typ) then return true
+
+    false
+end declares_count
 
 // The name a generic type was declared with, as a refusal of one of its arguments names it.
 generic_type_name(a: &Analysis, key: string) -> string =
@@ -1867,6 +2042,7 @@ generic_type_name(a: &Analysis, key: string) -> string =
             StructOf(sd) -> sd.name
             EnumOf(ed) -> ed.name
             TraitOf(td) -> td.name
+            TypeOf(td) -> td.name
             _ -> key
 
 // A type that takes no arguments, told so where any were written.

@@ -2483,6 +2483,277 @@ call, since it monomorphizes and puts no closure on the heap. It is the member's
 `N`, not the projection, that keeps `over`
 [out of the table](#a-member-with-its-own-type-parameters-leaves-the-table-not-the-trait).
 
+### A member may carry a condition of its own
+
+Some members only make sense for some of the types that implement a trait: the largest element needs
+elements that are ordered, a sum needs elements that add, walking backwards needs a cursor that can.
+A member says so with a `where` clause about `Self` or about one associated type of `Self`:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Item: Ord
+        var cur = self
+        var best: Option[Self::Item] = None
+        loop
+            cur.next() match
+                Some(x) ->
+                    best match
+                        Some(b) -> if b < x then best = Some(x)
+                        None -> best = Some(x)
+                None -> break
+        best
+    end largest
+
+    total(self) -> Self::Item where Self::Item: Add + Zero
+        var cur = self
+        var acc = Self::Item.zero()
+        loop
+            cur.next() match
+                Some(x) -> acc = acc + x
+                None -> break
+        acc
+    end total
+
+    backwards(self) -> Reversed[Self] where Self: WalkBack = Reversed(self)
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Reversed[W]
+    inner: W
+
+impl[W: WalkBack] Walk for Reversed[W]
+    type Item = W::Item
+    next(*self) -> Option[W::Item] = self.inner.next_back()
+
+struct Upto
+    at: int
+    stop: int
+
+impl Walk for Upto
+    type Item = int
+    next(*self) -> Option[int]
+        if self.at >= self.stop then return None
+        self.at += 1
+        Some(self.at - 1)
+
+impl WalkBack for Upto
+    next_back(*self) -> Option[int]
+        if self.at >= self.stop then return None
+        self.stop -= 1
+        Some(self.stop)
+
+highest[W: Walk[Item: Ord]](w: W) -> Option[W::Item] = w.largest()
+
+print(Upto(0, 5).largest().unwrap())
+print(Upto(1, 5).total())
+print(Upto(0, 5).backwards().largest().unwrap())
+print(highest(Upto(3, 9)).unwrap())
+```
+
+```output
+4
+10
+4
+8
+```
+
+**Every implementing type has the member, and it is callable only where the condition holds.** The
+body may assume the condition, which is why `largest` compares two `Self::Item`s and `backwards`
+hands `self` to something that asks `WalkBack`. Bounds are joined with `+`, the clause may sit beside
+bounds on the member's own type parameters, and a member with no body may carry one as well. The
+subject is `Self` or `Self::Name` for an associated type the trait or one it requires declares.
+
+A call on a type that does not meet the condition is refused at the call, naming the member, the
+condition and the type that fails it:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Item: Ord
+        var cur = self
+        cur.next()
+    end largest
+
+struct Flag
+    on: bool
+
+struct Flags
+    left: int
+
+impl Walk for Flags
+    type Item = Flag
+    next(*self) -> Option[Flag] = None
+
+print(Flags(2).largest().is_some())
+```
+
+```error
+'largest' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' is Flag here, which does not implement 'Ord'
+```
+
+`Flags` still implements `Walk`, and `largest`'s body is simply never read for it. Through a type
+parameter the bound has to promise the condition, as `highest` does above with `Walk[Item: Ord]`. A
+bare `[W: Walk]` promises less than the member asks:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Item: Ord
+        var cur = self
+        cur.next()
+    end largest
+
+highest[W: Walk](w: W) -> Option[W::Item] = w.largest()
+
+print(1)
+```
+
+```error
+'largest' is callable only where its condition 'Self::Item: Ord' holds, and 'Self::Item' is W::Item here, which nothing here bounds by 'Ord'
+```
+
+The same clause may be written on a type's own member and on a member of an `impl` block. An `impl`
+of a trait may repeat the condition the trait wrote on a member or leave it off, and may not add one:
+a bound on the trait already licenses the member under the trait's conditions.
+
+**A type's own conditional member is read once, at its definition, with the condition taken as
+given**, as a trait's provided member is. Its body may use what the condition grants, and where the
+condition holds the member runs:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Stack[T]
+    top: T
+    left: int
+
+impl[T] Walk for Stack[T]
+    type Item = T
+    next(*self) -> Option[T]
+        if self.left == 0 then return None
+        self.left -= 1
+        Some(self.top)
+
+impl[T: Integer] WalkBack for Stack[T]
+    next_back(*self) -> Option[T] = self.next()
+
+impl[T] Stack[T]
+    peek_back(self) -> Option[T] where Self: WalkBack
+        var s = self
+        s.next_back()
+
+    over(self, x: T) -> bool where Self::Item: Ord = self.top > x
+
+print(Stack(7, 1).peek_back().unwrap())
+print(Stack("b", 1).over("a"))
+```
+
+```output
+7
+true
+```
+
+A mistake in the body is refused where it is written, whether or not anything calls the member —
+on a type that does not meet the condition too, which has the member and no call to reach it:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+trait WalkBack: Walk
+    next_back(*self) -> Option[Self::Item]
+
+struct Flags
+    left: int
+
+impl Walk for Flags
+    type Item = int
+    next(*self) -> Option[int] = None
+
+impl Flags
+    back_count(self) -> int where Self: WalkBack = self.left + "one"
+
+print(Flags(2).left)
+```
+
+```error
+'+' needs matching types, got int and string
+```
+
+A condition has to name something that exists. What follows the `:` is a trait, and the associated
+type is one the member's type has:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    largest(self) -> Option[Self::Item] where Self::Elem: Ord
+
+print(1)
+```
+
+```error
+the condition on 'Walk.largest' is about 'Self::Elem', and Self has no associated type 'Elem'
+```
+
+**A member with a condition has no slot in a trait object's table**, since one table serves every
+type behind the object and the types that fail the condition have no such function. The object still
+forms. A member the trait provides is
+[read with `Self` the object](#a-provided-member-is-read-with-self-the-object), so its condition is
+asked of the object itself, which knows the associated types it fixed:
+
+```sysl
+trait Walk
+    type Item
+    next(*self) -> Option[Self::Item]
+
+    count_up(*self) -> int where Self::Item: Ord
+        var n = 0
+        loop
+            self.next() match
+                Some(_) -> n += 1
+                None -> break
+        n
+    end count_up
+
+struct Upto
+    at: int
+    stop: int
+
+impl Walk for Upto
+    type Item = int
+    next(*self) -> Option[int]
+        if self.at >= self.stop then return None
+        self.at += 1
+        Some(self.at - 1)
+
+val w: &Walk[Item = int] = Upto(0, 3)
+
+print(w.count_up())
+```
+
+```output
+3
+```
+
+A required member with a condition has no body to read that way, and is reached through a bound,
+where the type is known.
+
 ### `some Trait` — the result read off the body
 
 The type an implementation chooses is often one nobody wants to write. A tree of nested containers is
@@ -2681,8 +2952,183 @@ print(sum(N(21)))
 42
 ```
 
-This is how `Self` reads in a bound everywhere; it is stated here because an associated type is the
-one place where two types are in play and either would be a plausible reading.
+That is the reading of a `Self` nobody wrote, wherever a bound stands: an argument a bound leaves to
+its trait's defaults is filled from the type the bound is written on, so a bare `U: Add` on a
+member's own parameter is `Add[U, U]`, as `type W: Add` is `Add[W, W]`.
+
+**A `Self` written out in the bound of a member's own type parameter is the type the member belongs
+to**: the implementing type in a trait's member and in an `impl`'s, the type itself in a type's own
+member. It is the same `Self` the member's parameter list and result name, in the list's brackets
+and in the member's `where` clause alike, and `Self::Item` there is the implementing type's `Item`.
+That is what lets a member relate a parameter of its own to the type it is called on: a callable
+taking what the implementing type yields, or a second value whose associated type must be the same
+one.
+
+```sysl
+trait Source
+    type Item
+    next(self) -> Self::Item
+
+    apply[U, F: Fn1[Self::Item, U]](self, f: F) -> U = f(self.next())
+    other[J: Source[Item = Self::Item]](self, j: J) -> Self::Item = j.next()
+
+struct Count
+    n: int
+
+impl Source for Count
+    type Item = int
+    next(self) -> int = self.n
+
+struct Word
+    w: string
+
+impl Source for Word
+    type Item = string
+    next(self) -> string = self.w
+
+through[S: Source](s: S) -> S::Item = s.apply(x -> x)
+
+print(Count(4).apply(x -> x * 10))
+print(Word("ab").apply(s -> s.len))
+print(through(Word("cd")))
+print(Count(1).other(Count(2)))
+```
+
+```output
+40
+2
+cd
+2
+```
+
+The bound is held to the implementing type at each call, so a `Word` is no `J` for a `Count`:
+
+```sysl
+trait Source
+    type Item
+    next(self) -> Self::Item
+
+    same[J: Source[Item = Self::Item]](self, other: J) -> bool = true
+
+struct Count
+    n: int
+
+impl Source for Count
+    type Item = int
+    next(self) -> int = self.n
+
+struct Word
+    w: string
+
+impl Source for Word
+    type Item = string
+    next(self) -> string = self.w
+
+print(Count(1).same(Word("a")))
+```
+
+```error
+'Count.same' requires its type parameter 'J' to implement 'Source[Item = int]', which says 'Item' is int, and Word supplies string for it
+```
+
+Called through a bound, the member's `Self` is the bounded parameter, and `S::Item` is a type of its
+own that only `S`'s bounds can say more about. So the call is held where it is written, whether or not
+anything instantiates the generic and whatever type would:
+
+```sysl
+trait Source
+    type Item
+    next(self) -> Self::Item
+
+    apply[U, F: Fn1[Self::Item, U]](self, f: F) -> U = f(self.next())
+
+struct Word
+    w: string
+
+impl Source for Word
+    type Item = string
+    next(self) -> string = self.w
+
+size[S: Source](s: S) -> usize = s.apply((w: string) -> w.len)
+
+print(Word("ab").apply((w: string) -> w.len))
+```
+
+```error
+'Source.apply' requires its type parameter 'F' to implement 'Fn1[S::Item, usize]', but a closure does not — it implements 'Fn1[string, usize]'
+```
+
+`[S: Source[Item = string]]` is the bound that makes `size` right.
+
+**Where no member encloses the bound, a written `Self` names nothing and is refused.** A free
+function belongs to no type, and the header of a struct, an enum, a trait or an `impl` block stands
+outside the body it opens, so a bound there has no `Self` to name. The parameter the bound is
+written on is spelled by its own name:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+impl Conv[int] for int
+    conv(self) -> int = self + 1
+
+twice[T: Conv[Self]](x: T) -> T = x.conv().conv()
+
+print(twice(1))
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
+The same holds in a `where` clause and in a header, where the members under it still have their
+`Self`:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+struct Box[T]
+    v: T
+
+impl[T] Box[T] where T: Conv[Self]
+    get(self) -> T = self.v.conv()
+
+print(Box(1).get())
+```
+
+```error
+'Self' names nothing in this bound: no member of a 'trait', an 'impl' or a type encloses it, so there is no type for it to stand for — write the parameter's name, 'T'
+```
+
+Written with the parameter's name, both are accepted, and a member's own bound goes on reading
+`Self` as its type:
+
+```sysl
+trait Conv[T]
+    conv(self) -> T
+
+impl Conv[int] for int
+    conv(self) -> int = self + 1
+
+struct Box[T]
+    v: T
+
+impl Conv[Box[int]] for string
+    conv(self) -> Box[int] = Box(int(self.len))
+
+twice[T: Conv[T]](x: T) -> T = x.conv().conv()
+
+impl[T] Box[T] where T: Conv[T]
+    get(self) -> T = self.v.conv()
+    take[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
+
+print(twice(1), Box(1).get(), Box(1).take("abc").v)
+```
+
+```output
+3 2 3
+```
 
 **The bound is checked once every `impl` in the program is registered**, so the block that makes the
 supplied type implement the bound may be written below the block that chose it. A
@@ -3356,9 +3802,10 @@ depends on exactly the erased type) and when every member:
 - **has a receiver.** An associated function has nothing to dispatch on. A property does have one, by
   value and unwritten, so a trait requiring a property is as safe to erase as one requiring a
   method.
-- **mentions `Self` only in that receiver.** A second `Self` would have to be the *same* erased type
-  as the first, which is exactly what an object does not record, and a `Self` result has no known
-  size to return.
+- **mentions `Self` only in that receiver, where the trait leaves the member to the implementation.**
+  A second `Self` would have to be the *same* erased type as the first, which is exactly what an
+  object does not record, and a `Self` result has no known size to return. A member the trait
+  *provides* is another matter, [described below](#a-provided-member-is-read-with-self-the-object).
 - **does not take `&self`, for a `*Trait` only.** `&self` requires its receiver inside a box, and a
   raw object points directly at a value. A `&Trait` carries a box, so it accepts such a member.
 - **takes no `...`.** A call to a variadic names the callee's *whole* function type, because that is
@@ -3441,7 +3888,8 @@ print(reach(N(4)))
 
 Of the three ways to reach that member, only one is closed. On the value it is an ordinary call; a
 bound solves the member's own parameters at the instantiation, as `reach` does; the object cannot
-reach it, because it dispatches through a table:
+reach it, because it dispatches through a table and `apply` is **required** — the trait left its
+body to an implementation the object has forgotten:
 
 ```sysl
 trait Applies
@@ -3464,21 +3912,102 @@ print(o.apply(n -> s"<${n}>"))
 'apply' of 'Applies' declares type parameters of its own, so it is not a function until a call names them
 ```
 
-**The consequence for bounds**: an object does not satisfy a bound on such a trait, because a bound
-requires every member and the object reaches only its table
+**The consequence for bounds**: an object does not satisfy a bound on a trait that *requires* such a
+member, because a bound requires every member and the object has no way to reach that one
 ([generics](/reference/generics/#a-trait-object-satisfies-a-bound-on-the-trait-it-dispatches-through)).
 That is the one exception to an otherwise universal rule, and it is described there.
-
-**This is what lets a trait carry a `map`.** A member choosing its own result type is what makes
-[`sysl.seq`](/library/seq/) possible (`map[U]` names `U` at the call and nowhere else), and the cost
-is a member no object dispatches, borne only by traits that declare one.
 
 **A bare-arrow callable is the same case in different syntax**, and the most common one in traits.
 `f: T -> U` is shorthand for a type parameter bounded by `Fn(T) -> U`
 ([types](/reference/types/#function-types)), so a member written that way declares a type parameter
-and loses its slot. `sysl.seq` makes that trade deliberately: nothing is boxed at any call into it,
-and `&Sequence[int]` dispatches none of its members. The boxed form keeps the slot, so a trait meant
-to be erased uses it.
+and has no slot. The boxed form keeps the slot, so a *required* member meant to be called on an
+object uses it.
+
+#### A provided member is read with `Self` the object
+
+A member the trait **provides** — one with a default body — needs no slot at all. Its body is the
+trait's own, written against nothing but what the trait declares, and an object answers all of that
+through its table. So a provided member that declares type parameters of its own, or mentions `Self`
+away from its receiver, **leaves the table and stops nothing**: the object still forms, still meets a
+bound on the trait, and a call of the member on it is the default body read with `Self` standing for
+the object's own type. What the body asks of `self` dispatches through the table as any call on an
+object does.
+
+```sysl
+trait It[T]
+    next(*self) -> Option[T]
+
+    map[U](self, f: T -> U) -> Mapped[Self, T, U] = Mapped(self, f)
+
+    fold[A](self, init: A, f: &Fn(A, T) -> A) -> A
+        var acc = init
+        var cur = self
+        loop
+            cur.next() match
+                Some(x) -> acc = f(acc, x)
+                None -> break
+        acc
+    end fold
+
+struct Count
+    n: int
+    stop: int
+
+impl It[int] for Count
+    next(*self) -> Option[int]
+        if self.n >= self.stop then return None
+        val v = self.n
+        self.n += 1
+        Some(v)
+
+struct Mapped[I, X, U]
+    src: I
+    f: &Fn(X) -> U
+
+impl[I: It[X], X, U] It[U] for Mapped[I, X, U]
+    next(*self) -> Option[U]
+        self.src.next() match
+            Some(x) -> Some(self.f(x))
+            None -> None
+
+total[I: It[int]](it: I) -> int = it.fold(0, (a, x) -> a + x)
+
+pick(wide: bool) -> &It[int]
+    if wide then return Count(0, 5)
+    Count(0, 3)
+
+print(pick(false).map(x -> x * 10).fold(0, (a, x) -> a + x))
+print(total(pick(true)))
+```
+
+```output
+30
+10
+```
+
+`pick(false).map(…)` is a `Mapped[&It[int], int, int]`: `Self` in the result is the object, held by
+value as two words, and its `next` reaches the cursor behind it through the table. `total` takes the
+object where it takes a `Count`, because nothing in the bound is out of the object's reach.
+
+**The receiver is the object itself, in the mode the member wrote.** `self` is the object as it
+stands; `*self` is a pointer to where the object is held, so the call needs a place and a call
+through it reaches the object; `&self` asks for a counted box of its own, which an object — a value —
+is not in, so such a member is called on the value before it is erased.
+
+**Through an object it is always the trait's body.** An `impl` that overrides such a member is used
+wherever the concrete type is known, and an object has forgotten which type that is, so a call
+through one runs the default — an override may be faster than the default, and must not mean
+something else.
+
+**A reference is not an object, and such a member still keeps one out of a bound.** An object is the
+very value the default runs on; a `&T` or a `*T` only points at its referent, and a member call on it
+sees through to the referent, the default included, so `Self` would be the reference in the body and
+the referent in the default. The trait that forms an object is refused at a bound instantiated at a
+reference ([generics]({{< ref "generics" >}}), § A reference meets its referent's bounds).
+
+**This is what lets a trait carry a `map`.** A member choosing its own result type is what makes
+[`sysl.seq`](/library/seq/) possible (`map[U]` names `U` at the call and nowhere else), and it costs
+an erased value nothing: the adapter is built around the object.
 
 ### Forming and using one
 

@@ -1499,6 +1499,101 @@ hi
 true
 ```
 
+## Joining two views
+
+**`a + b` over two views is a view of `a`'s elements followed by `b`'s.** Either side may be a
+`[]T`, a `[]const T`, an `[N]T` or a [byte string](/reference/lexical/#byte-strings), and `s += t`
+on a view slot is `s = s + t`:
+
+```sysl
+val header = b"\x7fELF" + [2, 1]
+
+var xs: []int = [1, 2]
+val more = [3, 4]
+
+xs += more
+xs += [5]
+
+print(header, xs, xs + xs[..<1])
+```
+
+```output
+[127, 69, 76, 70, 2, 1] [1, 2, 3, 4, 5] [1, 2, 3, 4, 5, 1]
+```
+
+The elements are copied, not shared with the sides: a side may be a view of a frame's array, and the
+join outlives it. An element that counts — a string, a view, a `&T` — is shared by the join as it is
+by any other buffer holding it, and given back when the join is dropped. An untyped literal on one
+side takes its element type from the other, as `[2, 1]` above takes `u8`.
+
+**What the join is, is what the [slice literal](#an-empty-literal-is-a-view-of-nothing-and-needs-no-allocator)
+of its elements would be.** Where both sides are constant data — literals, byte strings, a module
+`val` over either, and joins of those — the elements are known while compiling, and the join is that
+literal: read-only data laid down once where no writable view is asked for, so it allocates nothing,
+a module `val` holding it is data on a bare-metal target, and a module declared `@no_alloc` may write
+it; a fresh buffer where a `[]T` is asked for; and the array itself where an `[N]T` of its length is.
+Where either side is known only while running, the join is a fresh buffer the caller may write, a
+`[]T`, as a sequence's `filter` answers one. So a function answering a `[]u8` makes a new buffer
+on every call, and one answering a `[]const u8` hands out the same data each time:
+
+```sysl
+fresh() -> []u8 = b"ab" + b"cd"
+fixed() -> []const u8 = b"ab" + b"cd"
+
+var ring: [4]u8 = b"ab" + b"cd"
+val first = fresh()
+
+first[0] = 90
+ring[3] = 33
+
+print(first, fresh(), fixed(), ring)
+```
+
+```output
+[90, 98, 99, 100] [97, 98, 99, 100] [97, 98, 99, 100] [97, 98, 99, 33]
+```
+
+**`+` is strict**, as it is on [strings](/reference/strings/#concatenation): the two sides hold one
+element type, and nothing converts to make them agree.
+
+```sysl
+join(a: []u8, b: []i8) -> []u8 = a + b
+```
+
+```error
+'+' joins two slices of one element type, got []byte and []i8
+```
+
+A string is not a view of bytes, so it joins neither way; its `.bytes` is one:
+
+```sysl
+tagged(s: string) -> []u8 = b"#" + s
+```
+
+```error
+'+' joins a string only to a string, and []const byte is not one — '.bytes' is a string's bytes as a slice, which '+' joins to another
+```
+
+A [`Buf`](#growing-one) is not a view either — it is ordinary library code, and joining is what
+its `push` and `extend` do in place — so it takes part through `.view()`:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+var b: Buf[u8] = buf()
+
+b.push(1)
+
+val both = b + b"x"
+```
+
+```error
+operator '+' is not defined for Buf[byte] — '.view()' is its elements as a slice, which '+' joins
+```
+
+An `impl Add` written for a slice type is what `+` over that type calls; the join is only the
+meaning `+` has where no implementation says otherwise.
+
 ## `[]const T` — a view that may not be written
 
 The `const` sits after the brackets, where `sync` sits after the `&`, and for the same reason: it is

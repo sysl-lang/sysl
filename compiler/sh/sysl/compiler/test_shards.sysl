@@ -1,0 +1,572 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Source
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+import sysl.env.get as env_var
+import sysl.fs.{is_file, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.{Spawned, Var}
+import sysl.text.{from_utf8_unchecked, join, split, Search}
+import sysl.time.{millis, sleep}
+
+// **A large suite is built as several binaries at once**, one a SHARD, and run as one.
+//
+// A test build is one compilation, and its lowering runs on one core: the compiler's own suite spent
+// minutes on it before anything went parallel (`codegen_units.sysl` splits only the module the lowering
+// has printed). So the runner deals the suite's files into shards and starts a build child for each
+// (`test_child.sysl`), all at once. Each child builds the files of its shard the way `--file` builds the
+// files it names (`test_selection.sysl`) -- every file that is not `@tests`, the `@tests` files dealt to
+// it, and those any of them needs -- links them, and hands the runner every test of the tree, built or
+// only counted. The runner reads the shards' lists as the one list a single binary would have given,
+// runs each test in the binary of the shard its file was dealt to, and reports as one run does.
+//
+// ==What decides it==
+//
+// A suite is sharded where its `@tests` files are at least `ShardFromTestFiles` and their text at least
+// `ShardBytes`, into one shard for every `ShardBytes` of it, at most `MostShards`, and never more than
+// the build's own clangs may number (`settled_build_jobs`): that is also how many shards are built at
+// once, and each shard's link takes its share of them. `SYSL_TEST_SHARDS=<n>` says how many, `1` being
+// one binary exactly as before. Which files are `@tests` is read off each file's header as text, which
+// only weighs the suite -- every file of the tree is dealt, so a misreading costs time, never a test.
+//
+// **A file's shard is a hash of its path below the project**, so it does not move when another file is
+// added, removed or edited, and each shard's binary is kept in the run cache under its own files
+// (`narrowed_test_command`); an unchanged tree replays every shard.
+//
+// ==What is never sharded==
+//
+// `--std`, a binary's suite, `--keep-binary` (one binary to keep), a sanitizer (whose `instrumented:`
+// line counts the binary), `--explain-*` (said by the compile, once), and `SYSL_TEST_EVERY_FILE`.
+//
+// ==What is said==
+//
+// Every shard writes what it says to files of its own. Where every shard said the same, it is said once
+// -- the warnings and notes of the shared modules. **Where they differ, or where a shard failed without
+// every shard failing the same way, the suite is built again as one binary**, which says exactly what a
+// one-binary run says: a build error in one `@tests` file is reported as it always was. `SYSL_TIMINGS=1`
+// says every shard's phases, one shard after another.
+
+// What makes a child a shard's: its index and the count, as `index/count`, and the file listing the
+// files dealt to it.
+private const ShardVariable: string = "SYSL_TEST_SHARD"
+private const ShardFilesVariable: string = "SYSL_TEST_SHARD_FILES"
+
+// How many shards a run asks for.
+private const ShardsVariable: string = "SYSL_TEST_SHARDS"
+
+// The least a suite is sharded at: `@tests` files, and bytes of their text; and one shard for every
+// `ShardBytes`, at most `MostShards`.
+//
+// **Every shard analyzes and lowers what its tests reach of the shared modules, and that is most of
+// the work**: measured on the compiler's own suite (18 MB of `@tests` text), one binary took 700 s to
+// its first test, and each of four shards still 475 s -- some 400 s of it the shared code, and 16 s for
+// every megabyte of tests. So a shard is worth its duplicated work only for 4 MB of tests or more, and
+// past four the shared floor leaves little to gain while each shard holds some 8 GB.
+const ShardFromTestFiles: usize = 64
+const ShardBytes: usize = 4000000
+const MostShards: usize = 4
+
+// The shard a build child was started for.
+struct TestShard
+    index: usize
+    count: usize
+    files: Buf[string]
+end TestShard
+
+// Where this process is a shard's build or link child: which shard, and its files.
+test_shard() -> Option[TestShard]
+    val spec = env_var(ShardVariable).unwrap_or("")
+
+    if spec == "" then return None
+
+    val slash = spec.last_index_of("/")?
+    val index = shard_number(spec[0..<slash])?
+    val count = shard_number(spec[slash + 1..<spec.bytes.len])?
+    val listed = read_text(env_var(ShardFilesVariable).unwrap_or("")).ok()?
+    var files: Buf[string] = buf()
+
+    for line in split(listed, "\n")
+        if line != "" then files.push(line)
+
+    Some(TestShard(index, count, files))
+end test_shard
+
+private shard_number(text: string) -> Option[usize]
+    if text.bytes.len == 0 || text.bytes.len > 6 then return None
+
+    var n: usize = 0
+
+    for c in text.bytes
+        if c < u8('0') || c > u8('9') then return None
+
+        n = n * 10 + usize(c - u8('0'))
+
+    Some(n)
+end shard_number
+
+// The files a shard builds: its own, of those `--file` named where it named any.
+shard_within(s: TestShard, within: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for f in s.files
+        if file_in(f, within) then out.push(f)
+
+    out
+end shard_within
+
+// How many of a shard's link clangs may run at once: its share of `jobs`, and at least one.
+shard_unit_jobs(shard: Option[TestShard], jobs: usize) -> usize = shard match
+    None -> jobs
+    Some(s) -> if s.count <= 1 then jobs else if jobs <= s.count then 1 else (jobs + s.count - 1) / s.count
+
+// Whether `SYSL_EXTRA_CFLAGS` asks for a sanitizer.
+sanitizing() -> bool = !sanitizers_asked(extra_cflags()).is_empty()
+
+// --- dealing the files ------------------------------------------------------------------------------
+
+private bad_shards(text: string) -> string =
+    s"'$ShardsVariable' takes how many binaries to build a suite as, a whole number from 1 up, and " +
+        s"'$text' is not one"
+
+// **The files of `file`'s tree dealt into shards**, those `--file` did not name left out; none where the
+// suite is built as one binary. `bound` is the most the build's clangs may number.
+suite_shards(file: string, within: Buf[string], bound: usize) -> Result[Buf[Buf[string]], string]
+    val asked = env_var(ShardsVariable).unwrap_or("")
+    var wanted: Option[usize] = None
+
+    if asked != ""
+        test_jobs(asked) match
+            None -> return Err(bad_shards(asked))
+            Some(n) -> wanted = Some(n)
+    end if
+
+    if wanted.unwrap_or(0) == 1 then return Ok(buf())
+
+    // A tree that cannot be read is the build's to say.
+    val found = collect(file, None) match
+        Err(_) -> return Ok(buf())
+        Ok(all) -> all
+
+    var names: Buf[string] = buf()
+    var test_files: usize = 0
+    var test_bytes: usize = 0
+
+    for f in found
+        if !file_in(f.src.name, within) then continue
+
+        names.push(f.src.name)
+
+        if looks_like_tests(f.src)
+            test_files += 1
+            test_bytes += f.src.bytes.len
+        end if
+
+    val count = wanted.unwrap_or(shards_for(test_files, test_bytes, bound))
+
+    Ok(dealt(names, absolute_path(file), count))
+end suite_shards
+
+// How many shards a suite of `files` `@tests` files and `bytes` of their text is built as.
+shards_for(files: usize, bytes: usize, bound: usize) -> usize
+    if files < ShardFromTestFiles || bytes < ShardBytes then return 1
+
+    var n = bytes / ShardBytes
+
+    if n > MostShards then n = MostShards
+    if n > files then n = files
+    if n > bound then n = bound
+
+    if n == 0 then 1 else n
+end shards_for
+
+// `names` dealt into `count` shards by `shard_of` their path below `root`, the empty ones left out --
+// none at all where fewer than two are left.
+dealt(names: Buf[string], root: string, count: usize) -> Buf[Buf[string]]
+    if count <= 1 then return buf()
+
+    val prefix = if root.ends_with("/") then root else root + "/"
+    var lists: Buf[Buf[string]] = buf()
+
+    for _ in 0..<count
+        lists.push(buf())
+
+    for name in names
+        val rel = if name.starts_with(prefix) then name[prefix.bytes.len..<name.bytes.len] else name
+        val k = shard_of(rel, count)
+        var list = lists[k]
+
+        list.push(name)
+        lists[k] = list
+
+    var out: Buf[Buf[string]] = buf()
+
+    for list in lists
+        if !list.is_empty() then out.push(list)
+
+    if out.len() < 2 then buf() else out
+end dealt
+
+// The shard a file below the project is dealt to: FNV-1a of its path, so the same on every machine and
+// in every checkout.
+shard_of(rel: string, count: usize) -> usize
+    var h = 14695981039346656037u64
+
+    for c in rel.bytes
+        h = (h ^ u64(c)) *% 1099511628211u64
+
+    usize(h % u64(count))
+end shard_of
+
+// Whether a file's header says `@tests`, read as text: past blank and comment lines, an optional
+// `module` line, then the lines beginning with `@` are its clauses.
+looks_like_tests(src: Source) -> bool
+    val b = src.bytes
+    var i: usize = 0
+    var moduled = false
+
+    while i < b.len
+        var j = i
+
+        while j < b.len && b[j] != u8('\n')
+            j += 1
+
+        var from = i
+        var to = j
+
+        i = j + 1
+
+        while from < to && (b[from] == u8(' ') || b[from] == u8('\t'))
+            from += 1
+
+        while to > from && (b[to - 1] == u8(' ') || b[to - 1] == u8('\t') || b[to - 1] == u8('\r'))
+            to -= 1
+
+        val line = from_utf8_unchecked(b[from..<to])
+
+        if line == "" || line.starts_with("//") then continue
+
+        if !moduled && line.starts_with("module ")
+            moduled = true
+            continue
+        end if
+
+        if line == "@tests" then return true
+        if !line.starts_with("@") then return false
+
+        moduled = true
+    end while
+
+    false
+end looks_like_tests
+
+// --- the run ----------------------------------------------------------------------------------------
+
+// How many shards answered the last suite this command line built in shards; zero where it was built
+// again as one binary, or in one from the start.
+private var answered_in: usize = 0
+
+shards_answered_last() -> usize = answered_in
+
+forget_shards()
+    answered_in = 0
+
+// **`file`'s suite built in `shards`, at most `at_once` children out together, and run as one**; none
+// where it is to be built again as one binary (see the top of this file). `within` is what `--file`
+// named.
+tested_in_shards(file: string, shards: Buf[Buf[string]], at_once: usize, within: Buf[string],
+                 note: string -> unit, report: string -> unit) -> Option[int]
+    answered_in = 0
+
+    val dir = make_temp_dir("sysl-test-shards") match
+        Err(_) -> return None
+        Ok(made) -> made
+
+    val answer = shards_answered(dir, file, shards, at_once, within, note, report)
+
+    if answer.is_some() then answered_in = shards.len()
+
+    // A suite to build again as one binary leaves no shard's binary behind.
+    if answer.is_none()
+        for k in 0..<shards.len()
+            shard_plan_read(s"$dir/$k.plan") match
+                Some(read) -> if read.0.discard && read.0.exe != "" then discard_test_binary(read.0.exe)
+                None -> ()
+    end if
+
+    remove_dir_all(dir).unwrap_or(())
+    answer
+end tested_in_shards
+
+private shards_answered(dir: string, file: string, shards: Buf[Buf[string]], at_once: usize,
+                        within: Buf[string], note: string -> unit, report: string -> unit) -> Option[int]
+    val count = shards.len()
+
+    for k in 0..<count
+        if write_text(s"$dir/$k.files", join(shards[k].view(), "\n") + "\n").is_err() then return None
+
+    // What this process holds is written before any child writes anything.
+    flush_report()
+    compiling_started(file)
+
+    val codes = shards_built(dir, file, count, if at_once == 0 then 1 else at_once)
+
+    compiling_done()
+
+    val timings = env_var("SYSL_TIMINGS").unwrap_or("") == "1"
+    var outs: Buf[string] = buf()
+    var errs: Buf[string] = buf()
+    var same = true
+    var failed = false
+
+    // The shard whose words are said: the first, or the first that built the standard module -- every
+    // shard may find it missing, and the one that built it says so where one binary would have.
+    var speaker: usize = 0
+    var std_said = false
+
+    for k in 0..<count
+        outs.push(said_by(s"$dir/$k.build.out") + said_by(s"$dir/$k.link.out"))
+        errs.push(said_by(s"$dir/$k.build.err") + said_by(s"$dir/$k.link.err"))
+
+        if !std_said && errs[k] != without_std_builds(errs[k])
+            speaker = k
+            std_said = true
+        end if
+
+        if outs[k] != outs[0] || without_std_builds(errs[k]) != without_std_builds(errs[0]) ||
+           codes[k] != codes[0]
+            same = false
+
+        if codes[k] != Fine || !is_file(s"$dir/$k.plan") then failed = true
+    end for
+
+    if failed
+        // Every shard failed alike: a shared module's mistake, said once.
+        if !same then return None
+
+        for k in 0..<count
+            if is_file(s"$dir/$k.plan") then return None
+
+        said_again(outs[speaker], errs[speaker])
+        return Some(codes[0])
+    end if
+
+    if !same && !timings then return None
+
+    var plans: Buf[TestPlan] = buf()
+    var lists: Buf[Buf[TTest]] = buf()
+    var programs: Buf[string] = buf()
+
+    for k in 0..<count
+        val read = shard_plan_read(s"$dir/$k.plan") match
+            None -> return None
+            Some(both) -> both
+
+        if k == 0 then programs = read.1
+
+        plans.push(read.0)
+        lists.push(read.0.tests)
+
+    val all = merged_shard_tests(shards, lists) match
+        None -> return None
+        Some(merged) -> merged
+
+    if timings
+        for k in 0..<count
+            said_again(outs[k], errs[k])
+    else
+        said_again(outs[speaker], errs[speaker])
+    end if
+
+    val code = shards_run(file, shards, plans, all, programs, within, note, report)
+    var gone: Set[string] = set()
+
+    for p in plans
+        if p.discard && p.exe != "" && !gone.has(p.exe)
+            discard_test_binary(p.exe)
+            gone.add(p.exe)
+        end if
+
+    Some(code)
+end shards_answered
+
+// A child's standard error without the lines saying it built the standard module (`std_artifact_at`).
+private without_std_builds(text: string) -> string
+    if !text.contains("building the standard module at ") then return text
+
+    var out = ""
+
+    for line in split(text, "\n")
+        if !line.starts_with("building the standard module at ") && line != "" then out = out + line + "\n"
+
+    out
+end without_std_builds
+
+// What a child wrote to one of its streams, or nothing where it wrote no file.
+private said_by(path: string) -> string = read_text(path).unwrap_or("")
+
+// A child's standard output and error, said again on this process's own.
+private said_again(out: string, err: string)
+    if out != ""
+        prints(out)
+        shard_flush(null)
+    end if
+
+    if err != "" then eprints(err)
+end said_again
+
+private extern "fflush" shard_flush(stream: *u8) -> int
+
+// Every shard built: a build child each, at most `at_once` out together, and a link child after each
+// build child that compiled a suite to link. The status each shard's last child ended with, or `Failed`
+// where one could not be started.
+private shards_built(dir: string, file: string, count: usize, at_once: usize) -> Buf[int]
+    var children: Buf[Option[&Spawned]] = buf()
+    var linking: Buf[bool] = buf()
+    var codes: Buf[int] = buf()
+    var done: Buf[bool] = buf()
+
+    for _ in 0..<count
+        children.push(None)
+        linking.push(false)
+        codes.push(Fine)
+        done.push(false)
+
+    var next: usize = 0
+    var out: usize = 0
+
+    loop
+        while out < at_once && next < count
+            val child = shard_child(dir, file, next, count, false)
+
+            if child.is_none()
+                codes[next] = Failed
+                done[next] = true
+            else
+                out += 1
+            end if
+
+            children[next] = child
+            next += 1
+
+        if out == 0 then break
+
+        var landed = false
+
+        for k in 0..<count
+            if done[k] then continue
+
+            val child = children[k] match
+                None -> continue
+                Some(c) -> c
+
+            val ended = child.try_wait() match
+                Ok(None) -> continue
+                Ok(Some(state)) -> shell_status(state)
+                Err(_) -> Failed
+
+            builder_ended(child.pid())
+            landed = true
+
+            val plan = s"$dir/$k.plan"
+
+            // A suite compiled and not yet linked is linked by a child that never held the compilation.
+            if !linking[k] && ended == Fine && !is_file(plan) && is_file(stash_of(plan))
+                linking[k] = true
+                children[k] = shard_child(dir, file, k, count, true)
+
+                if children[k].is_some() then continue
+
+                codes[k] = Failed
+            else
+                codes[k] = ended
+            end if
+
+            done[k] = true
+            children[k] = None
+            out -= 1
+        end for
+
+        if !landed then sleep(millis(20))
+    end loop
+
+    codes
+end shards_built
+
+// Shard `k`'s build child, or its link child where `link` says; its streams go to files of its own.
+private shard_child(dir: string, file: string, k: usize, count: usize, link: bool) -> Option[&Spawned]
+    val plan = s"$dir/$k.plan"
+    val step = if link then "link" else "build"
+    var env: Buf[Var] = buf()
+
+    env.push(Var(PlanVariable, plan))
+    env.push(Var(ProjectVariable, file))
+    env.push(Var(BinaryVariable, ""))
+    env.push(Var(ShardVariable, s"$k/$count"))
+    env.push(Var(ShardFilesVariable, s"$dir/$k.files"))
+
+    if link then env.push(Var(BuiltVariable, stash_of(plan)))
+
+    started_child(env.view(), s"$dir/$k.$step.out", s"$dir/$k.$step.err")
+end shard_child
+
+// **The shards' lists read as one**: every shard lists every test of the tree in the same order, and
+// each test is taken from the shard its file was dealt to, which built it; a file none was dealt
+// (`--file` did not name it) is taken from the first, whose entry is only counted. None where the
+// lists do not line up, which is a suite to build as one binary.
+merged_shard_tests(shards: Buf[Buf[string]], lists: Buf[Buf[TTest]]) -> Option[Buf[TTest]]
+    if lists.is_empty() then return None
+
+    var owner: Map[string, usize] = map()
+
+    for k in 0..<shards.len()
+        for f in shards[k]
+            owner.put(f, k)
+
+    val first = lists[0]
+
+    for list in lists
+        if list.len() != first.len() then return None
+
+    var out: Buf[TTest] = buf()
+
+    for i in 0..<first.len()
+        val f = first[i].file
+
+        for list in lists
+            if list[i].file != f then return None
+
+        val k = owner.get(f).unwrap_or(0)
+
+        out.push(if k < lists.len() then lists[k][i] else first[i])
+
+    Some(out)
+end merged_shard_tests
+
+// The merged suite chosen from, run and reported as one binary's: what `tests_run` does after a build,
+// with each file's tests in its shard's binary.
+private shards_run(file: string, shards: Buf[Buf[string]], plans: Buf[TestPlan], all: Buf[TTest],
+                   programs: Buf[string], within: Buf[string], note: string -> unit,
+                   report: string -> unit) -> int
+    val first = plans[0]
+
+    nothing_to_run(file, all, programs, first.opts.filters, within, note) match
+        Some(code) -> return code
+        None -> ()
+
+    var exes: Map[string, string] = map()
+    var exe = ""
+
+    for k in 0..<plans.len()
+        if plans[k].exe == "" then continue
+
+        if exe == "" then exe = plans[k].exe
+
+        for f in shards[k]
+            exes.put(f, plans[k].exe)
+
+    val chosen = selected_in(all, first.opts.filters, within)
+    val judged = first.refused
+    val filtered = all.len() - chosen.len() + programs.len() - judged.len()
+
+    plan_run(TestPlan(exe, false, first.opts, first.seconds, filtered, chosen, judged), report, exes)
+end shards_run

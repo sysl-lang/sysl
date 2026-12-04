@@ -50,9 +50,18 @@ was filled with, so a slot outside the live run is always an empty one.
 
 ## Index
 
-[`inline_ring`](#inline_ring) [`ring`](#ring) [`InlineRing`](#inlinering) [`InlineRingCursor`](#inlineringcursor) [`Ring`](#ring-1) [`RingCursor`](#ringcursor) [Index for InlineRing[T, N]](#index-for-inlineringt-n) [Index for Ring[T]](#index-for-ringt) [IndexSet for InlineRing[T, N]](#indexset-for-inlineringt-n) [IndexSet for Ring[T]](#indexset-for-ringt) [Iterate for InlineRingCursor[T, N]](#iterate-for-inlineringcursort-n) [Iterate for RingCursor[T]](#iterate-for-ringcursort) [Walk for InlineRing[T, N]](#walk-for-inlineringt-n) [Walk for Ring[T]](#walk-for-ringt)
+[`inline`](#inline) [`inline_ring`](#inline_ring) [`ring`](#ring) [`Inline`](#inline-1) [`InlineCursor`](#inlinecursor) [`InlineRing`](#inlinering) [`InlineRingCursor`](#inlineringcursor) [`Ring`](#ring-1) [`RingCursor`](#ringcursor) [Index for Inline[T, N]](#index-for-inlinet-n) [Index for InlineRing[T, N]](#index-for-inlineringt-n) [Index for Ring[T]](#index-for-ringt) [IndexSet for Inline[T, N]](#indexset-for-inlinet-n) [IndexSet for InlineRing[T, N]](#indexset-for-inlineringt-n) [IndexSet for Ring[T]](#indexset-for-ringt) [Iterate for InlineCursor[T, N]](#iterate-for-inlinecursort-n) [Iterate for InlineRingCursor[T, N]](#iterate-for-inlineringcursort-n) [Iterate for RingCursor[T]](#iterate-for-ringcursort) [Walk for Inline[T, N]](#walk-for-inlinet-n) [Walk for InlineRing[T, N]](#walk-for-inlineringt-n) [Walk for Ring[T]](#walk-for-ringt)
 
 ## Functions
+
+### `inline`
+
+```sysl
+inline[T, const N: usize]() -> Inline[T, N]
+```
+
+An empty buffer of capacity `N`: `inline[int, 8]()`, or `inline()` where the type is known. It
+is what makes one for a `T` with no zero value, which a plain declaration cannot.
 
 ### `inline_ring`
 
@@ -60,7 +69,8 @@ was filled with, so a slot outside the live run is always an empty one.
 inline_ring[T, const N: usize]() -> InlineRing[T, N]
 ```
 
-An empty ring of capacity `N`: `inline_ring[int, 8]()`.
+An empty ring of capacity `N`: `inline_ring[int, 8]()`. Its slots start as empty slots rather
+than as values, so `T` needs no zero value.
 
 ### `ring`
 
@@ -82,6 +92,81 @@ after it moves a value into a slot that holds nothing. Over storage of plain val
 at all.
 
 ## Types
+
+### `Inline`
+
+```sysl
+struct Inline[T, const N: usize]
+    private slots: [N]T
+    private live: usize
+```
+
+A sequence of **up to `N` values held inside its owner**: the `N` slots are an `[N]T` in the
+value itself, the first `len()` of them hold a value and the rest hold nothing. There is no heap
+behind it, so a struct that holds one is one piece of storage, wherever that struct lives.
+
+```
+struct Leaf[K, const B: usize]
+    keys: Inline[K, B]
+    kids: Inline[usize, B + 1]
+
+val leaf: Leaf[string, 4] = Leaf(inline(), inline())
+```
+
+**It is `Buf` with the storage moved inside and the growth taken away**, and its members have
+`Buf`'s names: `push`, `pop`, `insert`, `remove`, `swap_remove`, `truncate`, `clear`, `get`,
+`view`, `view_mut`, `b[i]`, and `for x in b`.
+
+**A slot past the length holds no value.** A value is moved into its slot and moved out again, so
+a removed element is let go of at the removal, an `Inline[&Handle, 8]` holding three handles keeps
+three alive, and when the buffer goes exactly the elements it still holds are let go of, in order.
+
+**A push onto a full buffer stops the program**, as an index past the length does, with a report
+naming the capacity; `try_push` and `try_insert` answer instead, handing the value back in `Err`.
+This is where it differs from `InlineRing`, whose `push_back` answers a `bool`: a ring is made to
+be full, and a full ring is a state its caller meets on every lap, while a buffer that is full
+when something pushes is a bound the program got wrong. Ask `is_full()` first, or use the `try_`
+form, where being full is expected.
+
+**A fresh one is `inline[T, N]()`.** A plain `var b: Inline[T, N]` is an empty buffer too wherever
+`T` has a zero value (an integer, a `string`, a struct of them). Where it has none -- a `&T`, an
+enum with no variant at zero -- that declaration is refused (*"has no zero value, so 'b' needs an
+initial value"*), and `inline()` is the initial value it needs.
+
+**A copy is its own buffer**, since the storage is part of the value: passing one, returning one
+and assigning one copy the `N` slots. `view()` and `view_mut()` are views of the buffer they were
+taken from, not copies, and may not outlive it.
+
+| Member | Signature | Description |
+|---|---|---|
+| `capacity` | `capacity(self) -> usize` | How many values it can hold, which is `N`. |
+| `len` | `len(self) -> usize` | How many values are in it. |
+| `is_empty` | `is_empty(self) -> bool` |  |
+| `is_full` | `is_full(self) -> bool` | Whether the next `push` would stop the program. |
+| `get` | `get[I: Integer](self, i: I) -> Option[T]` | The `i`th value, or nothing where there is no such value -- `i` at or past the length, or negative. |
+| `first` | `first(self) -> Option[T]` |  |
+| `last` | `last(self) -> Option[T]` |  |
+| `push` | `push(*self, v: T)` | Adds at the end. |
+| `try_push` | `try_push(*self, v: T) -> Result[unit, T]` | Adds at the end, or hands the value back in `Err` where the buffer is full, which is then left as it was. |
+| `pop` | `pop(*self) -> Option[T]` | The last value, moved out, its slot left holding nothing. |
+| `insert` | `insert(*self, i: usize, v: T)` | Puts `v` at `i`, moving every value from `i` on up one; `i` may be the length, which is a push. |
+| `try_insert` | `try_insert(*self, i: usize, v: T) -> Result[unit, T]` | `insert`, except that a full buffer hands the value back in `Err` and is left as it was. |
+| `remove` | `remove(*self, i: usize) -> T` | The value at `i`, moved out, every value after it moved down one. |
+| `swap_remove` | `swap_remove(*self, i: usize) -> T` | The value at `i`, moved out in constant time by moving the last value into its place. |
+| `truncate` | `truncate(*self, n: usize)` | The values from `n` on, let go of now, lowest index first. |
+| `clear` | `clear(*self)` | Every value let go of, there and then, lowest index first. |
+| `view` | `view(*self) -> []const T` | The values as a read-only slice of the buffer's own storage: the filled part and no more. |
+| `view_mut` | `view_mut(*self) -> []T` | The same slice, writable: a write through it is a write to the buffer. |
+
+### `InlineCursor`
+
+```sysl
+struct InlineCursor[T, const N: usize]
+    buffer: Inline[T, N]
+    at: usize
+```
+
+A walk in order over a copy of the buffer it started from.
 
 ### `InlineRing`
 
@@ -109,8 +194,10 @@ u.rx.push_back(1)
 past the end as an array's index does, and `for x in r` walks front to back. Code can move between the two by changing the
 type and the line that makes it.
 
-**A fresh one is `inline_ring[T, N]()`, or a plain `var r: InlineRing[T, N]`**: a zeroed slot is an
-empty slot, so no slot needs a value to be made, and a type with no default value can still be held.
+**A fresh one is `inline_ring[T, N]()`**, which needs no value to make its slots from, so a type
+with no zero value -- a `&T`, an enum with no variant at zero -- can be held. A plain `var r:
+InlineRing[T, N]` is an empty ring too wherever `T` has a zero value, a zeroed slot being an empty
+slot; where `T` has none that declaration is refused, and `inline_ring()` is its initial value.
 `N` need not be a power of two; wrapping is a compare and a subtract, as in `Ring`.
 
 A value is moved in and out of its slot with `slot_put` and `slot_take`, exactly as `Ring` does it.
@@ -186,6 +273,15 @@ ring while a cursor is live leaves the cursor reading the run it started on.
 
 ## Implementations
 
+### Index for Inline[T, N]
+
+```sysl
+impl[T, const N: usize] Index[usize, T] for Inline[T, N]
+```
+
+`b[i]` is the `i`th value, and traps at or past the length as an array's index does -- a slot
+past the length holds nothing to read.
+
 ### Index for InlineRing[T, N]
 
 ```sysl
@@ -201,6 +297,15 @@ impl[T] Index[usize, T] for Ring[T]
 Subscripting reaches the bounds-checked members rather than the storage, so `r[i]` counts from the
 **front** of the ring and cannot read a slot the ring is not currently using.
 
+### IndexSet for Inline[T, N]
+
+```sysl
+impl[T, const N: usize] IndexSet[usize, T] for Inline[T, N]
+```
+
+`b[i] = v` replaces the `i`th value, letting go of the one it held; it does not grow the buffer,
+and traps at or past the length.
+
 ### IndexSet for InlineRing[T, N]
 
 ```sysl
@@ -211,6 +316,12 @@ impl[T, const N: usize] IndexSet[usize, T] for InlineRing[T, N]
 
 ```sysl
 impl[T] IndexSet[usize, T] for Ring[T]
+```
+
+### Iterate for InlineCursor[T, N]
+
+```sysl
+impl[T, const N: usize] Iterate for InlineCursor[T, N]
 ```
 
 ### Iterate for InlineRingCursor[T, N]
@@ -224,6 +335,15 @@ impl[T, const N: usize] Iterate for InlineRingCursor[T, N]
 ```sysl
 impl[T] Iterate for RingCursor[T]
 ```
+
+### Walk for Inline[T, N]
+
+```sysl
+impl[T, const N: usize] Walk for Inline[T, N]
+```
+
+`for x in b` walks the values in order. The cursor holds a copy of the buffer as it was when the
+walk began, so changing the buffer inside the loop does not change what the loop reads.
 
 ### Walk for InlineRing[T, N]
 

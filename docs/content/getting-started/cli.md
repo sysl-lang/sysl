@@ -656,6 +656,18 @@ tests need, not what the compile needed. **A suite that has to be linked is link
 takes up the compiled text once the second has exited, so the link's compiles never run beside the
 memory the compile left behind. Its notes and errors appear exactly as they would from one process.
 
+**A very large suite is built as up to four binaries at once.** Where a package's `@tests` files hold
+at least 8 MB of text, `sysl test` deals its files into shards by a hash of each file's path, builds
+one binary per shard concurrently (as many at once as `--build-jobs` allows, the shards sharing its
+count), and runs every test in the binary of its own shard. The report is the one a single binary
+gives — same order, same counts, same output. Each shard compiles what its tests reach of the
+package's other modules again, so sharding costs memory and total CPU for a shorter wait, and only
+pays on a suite that large. Each shard's binary is cached under its own files, so an unchanged tree
+replays every shard. Where shards disagree in what they say, or one fails to compile, the suite is
+built again as one binary, so a build error reads exactly as before. `SYSL_TEST_SHARDS=<n>` sets the
+number of shards (`1` is one binary); `--std`, a binary's suite, `--keep-binary`, a sanitizer in
+`SYSL_EXTRA_CFLAGS`, `--explain-*` and `SYSL_TEST_EVERY_FILE=1` always build one.
+
 **`--features <list>` and `--option <name=value>`** choose what the package's own suite is built
 with. The `test` block's `features` and `options` are the defaults, `--features` replaces the block's
 list, and each `--option` overrides one key (it may be repeated). They are the same flags and the

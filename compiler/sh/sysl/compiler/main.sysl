@@ -22,7 +22,7 @@ val Misused: int = 2
 
 // What `sysl --version` answers. Written here as well as in `package.hocon`, because a program is
 // handed nothing about its own manifest; the test beside this file keeps the two in step.
-const Version: string = "0.14.10"
+const Version: string = "0.14.8"
 
 // The answer to a command line: the lines to say, and the status to exit with. What
 // `--explain-escapes` reports is said on the same channel, in the order it was found.
@@ -1718,11 +1718,31 @@ end binary_suite
 private test_suite(file: string, named: Option[string], cc: Option[string], given: TestOptions,
                    asked: TestAsked, std: bool, named_level: Option[string], note: string -> unit,
                    report: string -> unit, within: Buf[string], keep: Option[string]) -> int
-    // Built in a child, which does everything below up to the first test (`test_child.sysl`).
-    if tests_build_in_child() then return tested_in_child(file, note, report)
-
     // The package's own `test` block, under whatever the command line said.
     val settings = test_settings_of(file)
+    val asked_jobs = asked.jobs.unwrap_or(settings.jobs.unwrap_or(cpu_count()))
+    val build_jobs = settled_build_jobs(asked.build_jobs, settings.build_jobs, asked_jobs)
+
+    // Built in a child, which does everything below up to the first test (`test_child.sysl`) -- or in
+    // several at once, where the suite is large enough to be worth it (`test_shards.sysl`).
+    if tests_build_in_child()
+        val shardable = !std && chosen_binary_for(file).is_none() && keep.is_none() && !explaining() &&
+            !sanitizing() && is_directory(file) && narrowing_allowed()
+        val shards = if !shardable then buf() else suite_shards(file, within, build_jobs) match
+            Err(why) ->
+                note(refused(why))
+                return Misused
+            Ok(dealt) -> dealt
+
+        return tested_in_child(file, note, report, within, shards, build_jobs)
+    end if
+
+    // In a shard's child, the files this shard builds stand where `--file`'s names do for the build,
+    // and `--file`'s own still choose what runs (`test_shards.sysl`).
+    val shard = test_shard()
+    val building = shard match
+        Some(s) -> shard_within(s, within)
+        None -> within
 
     // **The package's `test` block and the command line, settled into the request this suite is built
     // under.** A `--std` tree is a library rather than a project, so has neither.
@@ -1742,12 +1762,11 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     compiling_started(file)
 
     val seconds =asked.seconds.unwrap_or(settings.timeout.unwrap_or(DefaultTestSeconds))
-    val opts = TestOptions(given.filters, given.fail_fast, given.show_output,
-                           asked.jobs.unwrap_or(settings.jobs.unwrap_or(cpu_count())), settings.alone)
+    val opts = TestOptions(given.filters, given.fail_fast, given.show_output, asked_jobs, settings.alone)
 
     // The link's clangs are held to `--build-jobs` (`settled_build_jobs`), and to the tests' count where
-    // nothing names the build's own.
-    limit_unit_jobs(settled_build_jobs(asked.build_jobs, settings.build_jobs, opts.jobs))
+    // nothing names the build's own -- shared among the shards where the suite is built in several.
+    limit_unit_jobs(shard_unit_jobs(shard, build_jobs))
 
     val level = build_level(file, named_level) match
         Err(why) ->
@@ -1763,16 +1782,17 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     //
     // **A `--file` run builds only the files it needs** (`test_selection.sysl`), so it has an entry of
     // its own, under its names; the whole tree's binary holds every test and answers it too.
-    val narrowing = !std && narrows_tests(within)
-    val keys = if narrowing then run_cache_keys_for(narrowed_test_command("test", within), "test", file,
+    val narrowing = !std && narrows_tests(building)
+    val keys = if narrowing then run_cache_keys_for(narrowed_test_command("test", building), "test", file,
                                                      named, level, cc)
     else twice(run_cache_key_for(if std then "test --std" else "test", file, named, level, cc))
 
     // The package's `tests/refused/` programs: never cached, since what each comes to is a
     // compilation of its own, and that compilation is the whole of what it tests.
     // A binary's suite is its own file's tests, and they are the package's suite's (`binaries.sysl`).
-    val run = RefusedRun(if std || chosen_binary_for(file).is_some() then buf() else refused_files(file),
-                         named, level)
+    // Of a suite's shards, the first judges them.
+    val judges = !std && chosen_binary_for(file).is_none() && shard.map((s) -> s.index == 0).unwrap_or(true)
+    val run = RefusedRun(if judges then refused_files(file) else buf(), named, level)
 
     // A cached suite was compiled without the report being asked for, so one that wants
     // `--explain-escapes` or `--explain-borrows` compiles again, as `run` does.
@@ -1780,13 +1800,15 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
 
     if replay
         cached_test_build(keys.0) match
-            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep)
+            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep,
+                                          shard)
             None -> ()
     end if
 
     if replay && narrowing
         cached_test_build(keys.1) match
-            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep)
+            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep,
+                                          shard)
             None -> ()
 
     // What this build's C reads is gathered afresh: it is part of where the binary is kept.
@@ -1797,7 +1819,7 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
 
     val made_build = if std then std_test_build_of(file, named)
     else if stashed.is_some() then test_build_restored(file, named, stashed.unwrap())
-    else test_build_of(file, named, level, if narrowing then within else buf())
+    else test_build_of(file, named, level, if narrowing then building else buf())
 
     val build = made_build match
         Err(why) ->
@@ -1810,14 +1832,18 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
         return Failed
     end if
 
-    // Asked before anything is linked, so a tree with nothing to run pays for no toolchain.
-    nothing_to_run(file, build.tests, run.files, opts.filters, within, note) match
-        Some(code) -> return code
-        None -> ()
+    // Asked before anything is linked, so a tree with nothing to run pays for no toolchain. A shard
+    // leaves it to the runner, which alone sees every shard's tests.
+    if shard.is_none()
+        nothing_to_run(file, build.tests, run.files, opts.filters, within, note) match
+            Some(code) -> return code
+            None -> ()
+    end if
 
-    // Refused programs and no `@test` function the filters keep: there is no binary to link.
-    if selected_in(build.tests, opts.filters, within).is_empty()
-        return tests_run(file, "", build.tests, opts, seconds, false, run, note, report, within, keep)
+    // Refused programs and no `@test` function the filters keep: there is no binary to link. A shard
+    // links for the tests of its own files.
+    if selected_in(build.tests, opts.filters, building).is_empty()
+        return tests_run(file, "", build.tests, opts, seconds, false, run, note, report, within, keep, shard)
 
     // **A build child links nothing itself**: it hands the compiled suite to a fresh child and exits
     // (`test_child.sysl`), so the link's clangs never run beside what the compilation left behind.
@@ -1843,7 +1869,7 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     // died between the two leaves a slot the next one rebuilds rather than one it half believes.
     if made.1 then write_test_list_at(made.0, build.tests)
 
-    tests_run(file, made.0, build.tests, opts, seconds, !made.1, run, note, report, within, keep)
+    tests_run(file, made.0, build.tests, opts, seconds, !made.1, run, note, report, within, keep, shard)
 end test_suite
 
 // One run-cache key standing for both of `test_project`'s, where there is no narrowed build.
@@ -1865,7 +1891,7 @@ end RefusedRun
 //
 // **A filter matching nothing beside one that matches is no mistake**: repeated filters are OR'd, as
 // Cargo's are, and the header's count says how many were kept.
-private nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Buf[string],
+nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Buf[string],
                        within: Buf[string], note: string -> unit) -> Option[int]
     // **A binary's suite that has nothing chosen says nothing**: the filter was the whole command's,
     // and the package's suite has answered for it.
@@ -1912,12 +1938,14 @@ end nothing_to_run
 // whole point of it being there. `exe` is empty where no `@test` function was chosen.
 private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions, seconds: int,
                   discard: bool, run: RefusedRun, note: string -> unit, report: string -> unit,
-                  within: Buf[string], keep: Option[string]) -> int
+                  within: Buf[string], keep: Option[string], shard: Option[TestShard] = None) -> int
     compiling_done()
 
-    nothing_to_run(file, all, run.files, opts.filters, within, note) match
-        Some(code) -> return code
-        None -> ()
+    if shard.is_none()
+        nothing_to_run(file, all, run.files, opts.filters, within, note) match
+            Some(code) -> return code
+            None -> ()
+    end if
 
     // The binary the run uses -- fresh or replayed -- is confirmed to carry any sanitizer asked for, and
     // copied where `--keep-binary` said, before a test runs or the binary is discarded.
@@ -1949,6 +1977,15 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
         judged.push(refused_outcome(file, run.named, run.level, item))
 
     val filtered = all.len() - chosen.len() + run.files.len() - picked.len()
+
+    // A shard hands the runner every test of the tree, which it reads together with the other shards'
+    // and chooses from itself (`test_shards.sysl`).
+    test_build_child() match
+        Some(child) if shard.is_some() ->
+            return shard_plan_written(child.0, TestPlan(exe, discard, opts, seconds, 0, all, judged), run.files,
+                                      note)
+        _ -> ()
+
     val plan = TestPlan(exe, discard, opts, seconds, filtered, chosen, judged)
 
     // A build child's part ends here: the runner that started it runs the plan (`tested_in_child`).

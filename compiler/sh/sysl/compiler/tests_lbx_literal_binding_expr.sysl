@@ -1,0 +1,269 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A local `val` or `var` whose value is arithmetic over literals alone -- `1 + 2`, `0xF0 | 0x0F`,
+// `-(1 << 4)`, `1.5 * 2` -- or a tuple of such parts takes its type from its first use that fixes
+// one, exactly as a bare literal's binding does (`var_first_use.sysl`, `reference/declarations.md §
+// A literal binding takes its type from its first use`). Each part of `val (a, b) = (…, …)` and of
+// `val a, b = …, …` is fixed on its own.
+//
+// Axes: the value (integer or float arithmetic, hex, negated, shifted, a tuple part, a multi-name
+// part); the binding (`val`, `var`); the fixing use (argument, typed operand on either side, compound
+// assignment on either side, comparison, return, body result, field store, generic call, a use
+// inside a closure, a use in a nested block first); no fixing use (the default); an index (fixes
+// nothing); a value the fixed type cannot hold (beside a typed operand, and at a position); a later
+// use that disagrees; a module-level binding, which keeps its default. Not written here: a `match`
+// or `if` whose arms are literals, which is not arithmetic over literals and keeps its default as
+// before.
+
+private lbx_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end lbx_ready
+
+// What a program prints, built and run.
+private lbx_ran(text: string) -> string
+    val root = make_temp_dir("sysl-lbx").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end lbx_ran
+
+// Everything a source has to say for itself.
+private lbx_err(text: string) -> string
+    val root = make_temp_dir("sysl-lbx").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end lbx_err
+
+// Whether a report carries a diagnostic, pointed at a line and column of `main.sysl`.
+private lbx_says(report: string, message: string, at: string) -> bool =
+    report.contains(s"error: $message") && report.contains(s"main.sysl:$at\n")
+
+@test("arithmetic over literals is fixed by every kind of use, as a bare literal is")
+lbx_every_fixing_use()
+    if !lbx_ready() then return
+
+    assert_eq(lbx_ran(raw"""
+        take(b: u8) -> u8 = b
+        half(x: f32) -> f32 = x / 2
+        pick[T](a: T, b: T) -> T = b
+
+        struct P
+            v: i16
+
+        small() -> i8
+            val r = 100 - 120
+            return r
+
+        wrapped() -> u8
+            val k = 0x80 | 0x7F
+            k
+
+        main()
+            val b: u8 = 200
+            val mask = 0xF0 | 0x0F
+            val other = 0x0F + 0x0F
+            val neg = -(1 << 4)
+            val w: i16 = 3
+            val f = 1.5 * 2
+            var acc = 2 * 3
+            acc += b
+            var t: u8 = 1
+            val step = 2 + 2
+            t += step
+            val c = 1 + 1
+            if b > c then print(b - c)
+            var p = P(0)
+            val g = 7 * 2
+            p.v = g
+            val n = 1 << 3
+            val clos = () -> take(n)
+            val d = 10 + 10
+            if true
+                print(take(d))
+            val q = 2 + 3
+            print(take(b & mask), other & b, neg + w, half(f), acc, t +% 255, p.v, clos())
+            print(pick(b, q) +% 60, small(), wrapped(), d +% 250)
+        """), "198\n20\n200 8 -13 1.5 206 4 14 8\n65 -20 255 14\n")
+
+@test("arithmetic over literals no use fixes keeps the literal's default, and an index fixes nothing")
+lbx_default_and_index()
+    if !lbx_ready() then return
+
+    assert_eq(lbx_ran(raw"""
+        main()
+            val xs = [1, 2, 3, 4]
+            val i = 1 + 1
+            val big = 200 + 100
+            val fd = 0.5 + 1
+            val wide: i64 = 3000000000
+            val sum = 2 * 2
+            print(xs[i], big, fd, sum + wide)
+        """), "3 300 1.5 3000000004\n")
+
+@test("each part of a tuple or a multi-name binding is fixed on its own")
+lbx_tuple_parts_each()
+    if !lbx_ready() then return
+
+    assert_eq(lbx_ran(raw"""
+        take(b: u8) -> u8 = b
+        half(x: f32) -> f32 = x / 2
+
+        main()
+            val y: u8 = 9
+            val (lo, hi) = (1 + 1, 2.5)
+            var t1, t2 = 3, 4 * 2
+            t2 += y
+            print(take(lo), half(hi), t1, t2)
+            if true
+                val (y, z) = (y, 1 + 1)
+                print(take(z), y)
+            var (m, s) = (2 * 2, "s")
+            m += y
+            val (keep, other) = (2 + 2, 1)
+            val wide: i64 = 3000000000
+            print(m, s, keep + wide, take(other))
+        """), "2 1.25 3 17\n2 9\n13 s 3000000004 1\n")
+
+@test("a value the fixed type cannot hold is refused where the literals are, beside a typed operand")
+lbx_unfitting_beside()
+    if !lbx_ready() then return
+
+    val report = lbx_err(raw"""
+        main()
+            val b: u8 = 1
+            var s = 200 + 100
+            print(s + b)
+        """)
+
+    assert(lbx_says(report, "the value 300 does not fit byte", "3:13"))
+    assert(report.contains("= note: 's' took its type byte from its use at "))
+    assert(report.ends_with("main.sysl:4:11"))
+
+@test("a position whose type cannot hold the value fixes nothing, and is refused as with int written")
+lbx_unfitting_position()
+    if !lbx_ready() then return
+
+    val report = lbx_err(raw"""
+        take(b: u8) -> u8 = b
+
+        main()
+            val x = 200 + 100
+            val (a, c) = (1 + 1, 150 * 2)
+            print(take(x))
+            print(take(a))
+            print(take(c))
+        """)
+
+    assert(lbx_says(report, "'b' of 'take' is u8, but int was given", "6:16"))
+    assert(lbx_says(report, "'b' of 'take' is u8, but int was given", "8:16"))
+    assert(!report.contains("7:16"))
+    assert(report.contains("= note: 'x' stayed int: 300 does not fit byte\n"))
+    assert(report.ends_with("= note: 'c' stayed int: 300 does not fit byte"))
+
+@test("a bare literal's binding carries the same notes: the use that fixed it, or why it stayed int")
+lbx_bare_literal_notes()
+    if !lbx_ready() then return
+
+    val report = lbx_err(raw"""
+        take(b: u8) -> u8 = b
+
+        main()
+            val b: u8 = 1
+            val x = 300
+            var s = 300
+            print(take(x))
+            print(s + b)
+        """)
+
+    assert(lbx_says(report, "'b' of 'take' is u8, but int was given", "7:16"))
+    assert(report.ends_with("= note: 'x' stayed int: 300 does not fit byte"))
+    assert(lbx_says(report, "the literal 300 does not fit byte", "6:13"))
+    assert(report.contains("= note: 's' took its type byte from its use at "))
+    assert(report.contains("main.sysl:8:11\n"))
+
+@test("a later use that disagrees with a value that fits is told with no note")
+lbx_no_note_where_it_fits()
+    if !lbx_ready() then return
+
+    val report = lbx_err(raw"""
+        take(b: u8) -> u8 = b
+
+        main()
+            val x = 200 + 50
+            print(take(x))
+            val w: i8 = x
+        """)
+
+    assert(lbx_says(report, "cannot initialize 'w': declared i8 but the value is byte", "6:5"))
+    assert(!report.contains("note:"))
+
+@test("a later use that disagrees with the first is told as it would be with the type written")
+lbx_later_use_disagrees()
+    if !lbx_ready() then return
+
+    val report = lbx_err(raw"""
+        take(b: u8) -> u8 = b
+
+        main()
+            var v = 1 + 1
+            print(take(v))
+            val w: i8 = v
+            var (p, q) = (3 * 3, 1)
+            print(take(p))
+            val z: i8 = p
+        """)
+
+    assert(lbx_says(report, "cannot initialize 'w': declared i8 but the value is byte", "6:5"))
+    assert(lbx_says(report, "cannot initialize 'z': declared i8 but the value is byte", "9:5"))
+
+@test("a module-level binding of arithmetic over literals keeps the literal's default")
+lbx_module_level_keeps_default()
+    if !lbx_ready() then return
+
+    val report = lbx_err(raw"""
+        take(b: u8) -> u8 = b
+
+        val k = 1 + 2
+
+        main()
+            print(take(k))
+        """)
+
+    assert(lbx_says(report, "'b' of 'take' is u8, but int was given", "6:16"))

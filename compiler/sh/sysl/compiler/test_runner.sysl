@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sysl.env.get
 import sysl.fs.{append_bytes, IoError}
 import sysl.process.{start, Child, Group, Output, Status}
@@ -119,9 +120,13 @@ end Outcome
 // `refused` are the package's `tests/refused/` programs, already compiled and judged
 // (`refused_outcome`): they are reported after the `@test` functions, as rows of the same report and
 // counts of the same summary.
+//
+// `exes` names the binary a file's tests run in where the suite was built as several
+// (`test_shards.sysl`); a file it does not name runs in `exe`. A module's `_all` hooks run in the
+// binary of its first test -- every binary holds them, a file with a hook being built into each.
 run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
              emit: string -> unit, seconds: int = DefaultTestSeconds,
-             refused: Buf[Outcome] = buf()) -> Buf[Outcome]
+             refused: Buf[Outcome] = buf(), exes: Map[string, string] = map()) -> Buf[Outcome]
     var done: Buf[Outcome] = buf()
     var shown = ""
     var any_shown = false
@@ -136,7 +141,7 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
 
     emit(tests_header(tests.len() + refused.len(), filtered))
 
-    var run = schedule_of(exe, by_module_order(tests), seconds, opts)
+    var run = schedule_of(exe, exes, by_module_order(tests), seconds, opts)
     var reported: usize = 0
     val most = if opts.jobs == 0 then 1 else opts.jobs
 
@@ -175,6 +180,7 @@ end run_selected
 // `run_selected` reports the settled slots from the top down, stopping at the first that is not.
 private struct Schedule
     exe: string
+    exes: Map[string, string]
     seconds: int
     fail_fast: bool
     alone: Buf[string]
@@ -327,7 +333,7 @@ private struct Schedule
         f.kind match
             OneTest ->
                 val t = self.groups[f.lane][f.row - lane.first - lane.lead()]
-                val outcome = test_landed(self.exe, t, ran, took, f.limit, self.seconds)
+                val outcome = test_landed(self.exe_for(t.file), t, ran, took, f.limit, self.seconds)
 
                 self.settle(f.row, Some(outcome))
                 lane.out -= 1
@@ -370,7 +376,9 @@ private struct Schedule
     private launch(*self, lane: usize, row: usize, kind: FlightKind, name: string, limit: int,
                    alone: bool = false)
         val began = monotonic()
-        val child = start(self.exe, [name], "", running_compiler_env().view(), true, limit * 1000,
+        val from = if kind == OneTest then self.groups[lane][row - self.lanes[lane].first - self.lanes[lane].lead()].file
+                   else self.groups[lane][0].file
+        val child = start(self.exe_for(from), [name], "", running_compiler_env().view(), true, limit * 1000,
                           group = Group.New).ok()
 
         child match
@@ -388,6 +396,9 @@ private struct Schedule
         self.flights.push(Flight(lane, row, kind, child, began, limit, alone))
     end launch
 
+    // The binary `file`'s tests run in.
+    private exe_for(self, file: string) -> string = self.exes.get(file).unwrap_or(self.exe)
+
     private settle(*self, row: usize, outcome: Option[Outcome])
         self.rows[row] = outcome
         self.settled[row] = true
@@ -399,7 +410,8 @@ end Schedule
 
 // The slots of every group laid out in report order -- a module's `@setup_all`, its tests, its
 // `@teardown_all` -- each unsettled.
-private schedule_of(exe: string, groups: Buf[Buf[TTest]], seconds: int, opts: TestOptions) -> Schedule
+private schedule_of(exe: string, exes: Map[string, string], groups: Buf[Buf[TTest]], seconds: int,
+                    opts: TestOptions) -> Schedule
     var lanes: Buf[Lane] = buf()
     var rows: Buf[Option[Outcome]] = buf()
     var settled: Buf[bool] = buf()
@@ -416,7 +428,7 @@ private schedule_of(exe: string, groups: Buf[Buf[TTest]], seconds: int, opts: Te
 
         lanes.push(lane)
 
-    Schedule(exe, seconds, opts.fail_fast, opts.alone, groups, lanes, rows, settled, buf(), false, 0)
+    Schedule(exe, exes, seconds, opts.fail_fast, opts.alone, groups, lanes, rows, settled, buf(), false, 0)
 end schedule_of
 
 // Whether a test is one of those `alone` names, each read as `--filter` reads its text.

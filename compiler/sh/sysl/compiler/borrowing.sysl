@@ -1326,7 +1326,7 @@ struct GivenFrees
             end if
 
             item match
-                Ref(inner, _) -> self.object(*inner, dropping)
+                Ref(inner, _, _) -> self.object(*inner, dropping)
                 Slice(elem, _) -> self.object(*elem, dropping)
                 // A string's bytes, and a weak reference's allocation once the object is gone, are
                 // freed with nothing in them to follow.
@@ -1384,7 +1384,7 @@ private freed_of(t: Type, parts: Buf[Type], laundered: Casts) -> Freed
 
     for item in parts
         item match
-            Ref(inner, _) -> direct.push(underlying(*inner))
+            Ref(inner, _, _) -> direct.push(underlying(*inner))
             Weak(inner) -> direct.push(underlying(*inner))
             Slice(elem, _) -> direct.push(underlying(*elem))
             Str -> direct.push(byte_type())
@@ -1899,7 +1899,7 @@ private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &Kin
         // nothing; one whose type has a destructor is `makes_dropping`'s, above. A box behind a trait
         // or a type parameter hides its type, and with it any destructor.
         TBox(_, rty) -> underlying(rty) match
-            Ref(inner, _) -> underlying(*inner) match
+            Ref(inner, _, _) -> underlying(*inner) match
                 Trait(_, _, _) -> v.refuse()
                 Abstract(_, _) -> v.refuse()
                 Unknown -> v.refuse()
@@ -2122,7 +2122,7 @@ private holds_dropping(t: Type, dropping: Buf[Type], seen: *Set[string]) -> bool
 
     t match
         Array(_, elem, _) -> holds_dropping(*elem, dropping, seen)
-        Ref(inner, _) -> holds_dropping(*inner, dropping, seen)
+        Ref(inner, _, _) -> holds_dropping(*inner, dropping, seen)
         Slice(elem, _) -> holds_dropping(*elem, dropping, seen)
         Constrained(d) -> holds_dropping(d.base, dropping, seen)
         Volatile(inner) -> holds_dropping(*inner, dropping, seen)
@@ -2176,7 +2176,7 @@ private holds_erased(t: Type, seen: *Set[string]) -> bool = t match
     Abstract(_, _) -> true
     Unknown -> true
     Array(_, elem, _) -> holds_erased(*elem, seen)
-    Ref(inner, _) -> holds_erased(*inner, seen)
+    Ref(inner, _, _) -> holds_erased(*inner, seen)
     Slice(elem, _) -> holds_erased(*elem, seen)
     Constrained(d) -> holds_erased(d.base, seen)
     Volatile(inner) -> holds_erased(*inner, seen)
@@ -2295,7 +2295,7 @@ private drop_walk(t: Type, dropping: Buf[Type], tables: Option[TraitTables], dto
         Abstract(_, _) -> false
         Unknown -> false
         Array(_, elem, _) -> drop_walk(*elem, dropping, tables, dtors, out, seen)
-        Ref(inner, _) -> drop_walk(*inner, dropping, tables, dtors, out, seen)
+        Ref(inner, _, _) -> drop_walk(*inner, dropping, tables, dtors, out, seen)
         Slice(elem, _) -> drop_walk(*elem, dropping, tables, dtors, out, seen)
         Constrained(d) -> drop_walk(d.base, dropping, tables, dtors, out, seen)
         Volatile(inner) -> drop_walk(*inner, dropping, tables, dtors, out, seen)
@@ -2350,7 +2350,7 @@ private closed_erased(t: Type, dropping: Buf[Type], tables: TraitTables, seen: *
     Abstract(_, _) -> true
     Unknown -> true
     Array(_, elem, _) -> closed_erased(*elem, dropping, tables, seen)
-    Ref(inner, _) -> closed_erased(*inner, dropping, tables, seen)
+    Ref(inner, _, _) -> closed_erased(*inner, dropping, tables, seen)
     Slice(elem, _) -> closed_erased(*elem, dropping, tables, seen)
     Constrained(d) -> closed_erased(d.base, dropping, tables, seen)
     Volatile(inner) -> closed_erased(*inner, dropping, tables, seen)
@@ -2707,7 +2707,7 @@ private address_free(t: Type) -> bool
             Never -> true
             Str -> true
             Slice(_, read_only) -> read_only
-            Ref(inner, _) -> underlying(*inner) match
+            Ref(inner, _, _) -> underlying(*inner) match
                 Trait(_, _, _) -> false
                 Abstract(_, _) -> false
                 Unknown -> false
@@ -2914,8 +2914,12 @@ held_unless(e: *Emit, a: TExpr, written: Set[string]) -> bool = *a.kind match
     TMatch(_, _, _) -> true
     TBlockExpr(_) -> true
 
-    // A string `+` and a formatted hole each make a new string, registered the same way.
-    TBinary(_, _, _, ty) -> underlying(ty) == Str
+    // A string `+` and a formatted hole each make a new string, registered the same way, and a `+`
+    // of two views a new buffer.
+    TBinary(_, _, _, ty) -> underlying(ty) match
+        Str -> true
+        Slice(_, _) -> true
+        _ -> false
     TFormat(_, _, _) -> true
 
     // Building a value takes no count of its own, so what it stands on is what has to be held.
@@ -3256,6 +3260,10 @@ private edge_node(reach: &ReachSink, aliases: Set[string], fills: Fills, closed:
     TIncDec(place, _, _, _, _) -> note_store(reach.writes, aliases, place)
     TUpdate(place, _, _, _, _, _, _) -> note_store(reach.writes, aliases, place)
     TSlots(op, args, elem, _) -> if !fills_only(fills, op, args) then note_slots(reach.writes, op, elem)
+
+    // `r.is_unique()` reads the count of what `r` names: a caller's local reading that object out of
+    // storage must hold a count of its own across the call, or the answer would not see it.
+    TIsUnique(value) -> reach.writes.count(texpr_type(value))
     TAtomic(op, _, _, _, at, _) -> if op != "load" then reach.writes.pointer(at)
     TVecStore(receiver, _, _) -> element(repr(texpr_type(receiver))) match
         Some(e) -> reach.writes.pointer(e)
@@ -3405,7 +3413,7 @@ private note_climb(sink: &EdgeSink, aliases: Set[string], place: TExpr, counted:
 
             sink.pointer(elem)
     TDeref(operand, _) -> repr(texpr_type(operand)) match
-        Ref(_, _) -> ()
+        Ref(_, _, _) -> ()
         _ -> sink.pointer(place_type(place))
     _ -> sink.hide("a store to a place the summary cannot name")
 

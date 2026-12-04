@@ -114,6 +114,9 @@ struct Fpa
     type_ids: Map[string, u32]
     named: Map[string, Buf[(Type, string)]]
 
+    // How many applications of a summary were answered from the last one (`apply`).
+    reapplied: int
+
     // The analysis, which is alive for as long as anything asks this one a question.
     an(self) -> &Analysis = self.owner.get().unwrap()
 end Fpa
@@ -153,9 +156,29 @@ struct FBody
     held: Map[usize, Buf[string]]
     reach: Map[u64, Option[Buf[Map[string, bool]]]]
 
+    // **Each call's last application of a summary, by node** (`apply`), and the cells the one under
+    // way has read so far (`logging`, `log`).
+    applied: Map[usize, &FApplied]
+    logging: bool
+    log: Buf[(&FCell, usize)]
+
+    // How many times a cell a path can be followed into -- a local's storage or a heap object --
+    // has grown, which says whether a path followed earlier is still what following it would give.
+    rooted: int
+
     // The whole-program analysis, which is alive for as long as any of its bodies is walked.
     fx(self) -> &Fpa = self.owner.get().unwrap()
 end FBody
+
+// **What one application of a summary at a call was made from, and what it answered**: the summary
+// by its size (a function's summary is only ever replaced by a larger one), each argument's atoms by
+// key, and every cell it read with how many atoms the cell held then. Applied again to the same, it
+// reads the same, adds only what it added before -- which is all there -- and answers the same.
+struct FApplied
+    size: int
+    argv: Buf[Buf[u64]]
+    reads: Buf[(&FCell, usize)]
+    out: Buf[FAtom]
 
 // -- the whole program ----------------------------------------------------------------------------
 
@@ -168,7 +191,7 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
         if !index.has(funcs[i].name) then index.put(funcs[i].name, i)
 
     // One box every walk shares, so the walk counter a cell's `read` is stamped with is one count.
-    val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map())
+    val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0)
 
     // The steps every walk takes, first, so the constants below name them.
     step_in(fx, "~", "")
@@ -244,6 +267,9 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
                         if rank[c] < at then at = rank[c]
             end if
         end loop
+
+        for fi in members
+            forget_applied(fx, fi)
     end for
 
     fx
@@ -394,7 +420,7 @@ private walk_func(fx: &Fpa, fi: usize) -> &FpaSum
 end walk_func
 
 private settle_body(fx: &Fpa, f: TFunc) -> &FBody =
-    settle(FBody(fx, f, map(), map(), map(), map(), false, 0, buf(), map(), map(), buf(), map(), map()))
+    settle(FBody(fx, f, map(), map(), map(), map(), false, 0, buf(), map(), map(), buf(), map(), map(), map(), false, buf(), 0))
 
 // Walks a body until no cell it read grows. A cell counts as read in this walk when its `read` is this
 // walk's number, `fx.walks`.
@@ -681,6 +707,9 @@ private cell(fb: &FBody, name: string) -> Buf[FAtom]
     val c = cell_of(fb, name)
 
     c.read = fb.fx().walks
+
+    if fb.logging then fb.log.push((c, c.atoms.len()))
+
     c.atoms
 end cell
 
@@ -705,6 +734,7 @@ private add_to(fb: &FBody, name: string, atoms: Buf[FAtom])
         grew = true
 
     if grew && c.read == fb.fx().walks then fb.changed = true
+    if grew && (name.starts_with("l:") || name.starts_with("h:")) then fb.rooted += 1
 end add_to
 
 // Notes what is kept: let out of the call, through anything that holds it.
@@ -1141,7 +1171,7 @@ private nominal(t: Type) -> string = t match
     Struct(d) -> last_segment(d.base)
     Enum(d) -> last_segment(d.base)
     Ptr(inner, _, _) -> pointer_nominal(*inner)
-    Ref(inner, _) -> pointer_nominal(*inner)
+    Ref(inner, _, _) -> pointer_nominal(*inner)
     Weak(inner) -> pointer_nominal(*inner)
     _ -> ""
 
@@ -1186,7 +1216,7 @@ end last_segment
 
 private pointee_of(t: Type) -> Option[Type] = t match
     Ptr(inner, _, _) -> Some(*inner)
-    Ref(inner, _) -> Some(*inner)
+    Ref(inner, _, _) -> Some(*inner)
     Weak(inner) -> Some(*inner)
     Volatile(inner) -> pointee_of(*inner)
     Slice(elem, _) -> Some(*elem)
@@ -1201,7 +1231,7 @@ private is_array_t(t: Type) -> bool = t match
     _ -> false
 
 private deref_step(fb: &FBody, t: Type) -> FStep = t match
-    Ref(inner, _) -> step(fb, "*", "&" + nominal(*inner))
+    Ref(inner, _, _) -> step(fb, "*", "&" + nominal(*inner))
     Weak(inner) -> step(fb, "*", "&" + nominal(*inner))
     _ -> pointee_of(t) match
         Some(inner) -> step(fb, "*", nominal(inner))
@@ -1216,7 +1246,7 @@ fpa_holds(fx: &Fpa, t: Type) -> bool = t match
     Ptr(inner, _, _) -> !is_opaque_struct_t(*inner)
     Trait(_, _, _) -> true
     Abstract(_, _) -> true
-    Ref(_, _) -> true
+    Ref(_, _, _) -> true
     Weak(inner) -> fpa_holds(fx, *inner)
     Volatile(inner) -> fpa_holds(fx, *inner)
     Array(_, elem, _) -> fpa_holds(fx, *elem)
@@ -1372,7 +1402,7 @@ private types_reached(t: Type, in_place: bool, seen: *Map[string, bool], names: 
             // A string is a view of bytes: `str_alias` lays one over a `[]u8` and `.bytes` reads one
             // back as a `[]const u8`, so the two hold each other's storage.
             Str -> name_type(seen, names, s"addr:${type_show(byte_type())}")
-            Ref(inner, _) ->
+            Ref(inner, _, _) ->
                 if !in_place then work.push(*inner)
             Weak(inner) ->
                 if !in_place then work.push(*inner)
@@ -1566,7 +1596,7 @@ private enter_types(fx: &Fpa, t: Type) -> u32
         cur match
             Ptr(inner, _, _) -> work.push(*inner)
             Slice(elem, _) -> work.push(*elem)
-            Ref(inner, _) -> work.push(*inner)
+            Ref(inner, _, _) -> work.push(*inner)
             Weak(inner) -> work.push(*inner)
             Volatile(inner) -> work.push(*inner)
             Array(_, elem, _) -> work.push(*elem)
@@ -2052,7 +2082,7 @@ end eval_each
 // A value constructed: in place, or -- a type with a destructor, whose construction yields `&T` -- in
 // a heap object made here.
 private made(fb: &FBody, e: TExpr, parts: Buf[FAtom]) -> Buf[FAtom] = texpr_type(e) match
-    Ref(_, _) -> fresh_of(fb, e, parts)
+    Ref(_, _, _) -> fresh_of(fb, e, parts)
     _ -> parts
 
 // A heap object made here, holding `held` as what it points at.
@@ -2308,7 +2338,102 @@ end call
 // argument is stored where that argument points, and its answer is made of the arguments where the
 // summary says. A heap object the call made is one object per call site, holding everything the
 // summary places inside one.
+//
+// **A call applied again to what it was last applied to is not worked out again** (`FApplied`): the
+// same summary, the same arguments, and every cell it read no larger than it was. Everything it would
+// add is already there, so all it does is read those cells again -- which is what makes a later growth
+// of one send the body round, and is done here as it would have been -- and answer what it answered.
+// Most of a walk after the first is calls whose arguments have not moved.
 private apply(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: Buf[Buf[FAtom]]) -> Buf[FAtom]
+    val id = node_id(e)
+
+    if reapplying
+        fb.applied.get(id) match
+            Some(was) ->
+                if was.size == sum.size && same_argv(was.argv, argv) && reads_unmoved(was.reads)
+                    for r in was.reads
+                        r.0.read = fb.fx().walks
+
+                    fb.fx().reapplied += 1
+                    return copy_of(was.out)
+                end if
+            None -> ()
+    end if
+
+    fb.logging = true
+    fb.log = buf()
+
+    val out = traced_apply(fb, e, sum, args, argv)
+
+    fb.logging = false
+    fb.applied.put(id, FApplied(sum.size, argv_keys(argv), fb.log, copy_of(out)))
+    fb.log = buf()
+    out
+end apply
+
+// Whether an application is answered from the last one where nothing it was made from moved; off only
+// for a test holding the answers to those of working every application out (`fpa_reapply`).
+private var reapplying: bool = true
+
+fpa_reapply(on: bool)
+    reapplying = on
+
+// How many applications were answered from the last one, over the whole analysis.
+fpa_reapplied(fx: &Fpa) -> int = fx.reapplied
+
+// Each argument's atoms, by key, in order.
+private argv_keys(argv: Buf[Buf[FAtom]]) -> Buf[Buf[u64]]
+    var out: Buf[Buf[u64]] = buf()
+
+    for v in argv
+        var keys: Buf[u64] = buf()
+
+        keys.reserve(v.len())
+
+        for a in v
+            keys.push(a.key)
+
+        out.push(keys)
+    end for
+
+    out
+end argv_keys
+
+// Whether the arguments are the ones whose keys `was` holds, atom for atom.
+private same_argv(was: Buf[Buf[u64]], argv: Buf[Buf[FAtom]]) -> bool
+    if was.len() != argv.len() then return false
+
+    for k in 0..<argv.len()
+        val keys = was[k]
+        val v = argv[k]
+
+        if keys.len() != v.len() then return false
+
+        for j in 0..<v.len()
+            if keys[j] != v[j].key then return false
+    end for
+
+    true
+end same_argv
+
+// Whether no cell an application read has grown since: a cell only ever gains atoms, so one that
+// holds as many holds the same.
+private reads_unmoved(reads: Buf[(&FCell, usize)]) -> bool
+    for r in reads
+        if r.0.atoms.len() != r.1 then return false
+
+    true
+end reads_unmoved
+
+// A body's applications are forgotten once its component is settled, since no summary it applies
+// changes after that.
+private forget_applied(fx: &Fpa, fi: usize)
+    fx.bodies.get(fi) match
+        Some(fb) -> fb.applied = map()
+        None -> ()
+end forget_applied
+
+private traced_apply(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: Buf[Buf[FAtom]]) -> Buf[FAtom]
     if !fb.fx().tracing then return apply_inner(fb, e, sum, args, argv)
 
     val t0 = monotonic().us
@@ -2325,7 +2450,7 @@ private apply(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: Buf[Bu
     end if
 
     r
-end apply
+end traced_apply
 
 private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: Buf[Buf[FAtom]]) -> Buf[FAtom]
     val blob = heap_site(e)
@@ -2349,9 +2474,18 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
                 group_has.push(map())
             end if
 
+    // Each argument's paths followed so far, with how many times a cell that can be followed into had
+    // grown when the following began (`FBody.rooted`): where none has grown since, a path followed
+    // again further down is the same.
+    var memos: Buf[Map[u32, Buf[FAtom]]] = buf()
+    var stamps: Buf[int] = buf()
+
     for k in 0..<n
         // The paths of one parameter share their beginnings, so each is followed once.
         var memo: Map[u32, Buf[FAtom]] = map()
+
+        memos.push(memo)
+        stamps.push(fb.rooted)
 
         // What one path of the argument reaches is the same for every place it is written to.
         var reached: Map[u32, Buf[FAtom]] = map()
@@ -2411,7 +2545,7 @@ private apply_inner(fb: &FBody, e: TExpr, sum: &FpaSum, args: Buf[TExpr], argv: 
     var held_has: Buf[Map[u64, bool]] = buf()
 
     for d in 0..<argv.len()
-        var memo: Map[u32, Buf[FAtom]] = map()
+        var memo: Map[u32, Buf[FAtom]] = if reapplying && d < memos.len() && stamps[d] == fb.rooted then memos[d] else map()
 
         for g in groups
             if g.0 != d || g.2.is_empty() then continue

@@ -146,7 +146,7 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     // partial whatever a block promises, so the promise would be false of the very `<` it covers.
     val partial_builtin = core_builtin("PartialOrd", ty) && !core_builtin("Ord", ty)
 
-    if written.is_empty() && spelling == Some("Ord") && partial_builtin
+    if spelling == Some("Ord") && partial_builtin
         a.fault(scope, span, s"'${home.label}' is only 'PartialOrd', and no block can make it 'Ord' " +
                 "— its comparisons are the compiler's, and a NaN leaves them unordered whatever is " +
                 "promised. Sort by its 'total_lt', or wrap it in a type of your own that orders " +
@@ -543,6 +543,7 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
         if trait_method(tr, item.name).is_none() then continue
 
         refuse_impl_defaults(a, scope, block.trait_name, item)
+        refuse_added_condition(a, scope, block.trait_name, tr, item)
         supplied.push(with_trait_marks(tr, with_trait_defaults(tr, item)))
 
     for item in inherited
@@ -1400,7 +1401,7 @@ private refuse_unimplementable(a: &Analysis, scope: Scope, span: Span, ty: Type)
 
     ty match
         Ptr(inner, _, _) -> a.fault(scope, span, mode_is_not_a_type("*", *inner))
-        Ref(inner, sync) -> a.fault(scope, span,
+        Ref(inner, sync, _) -> a.fault(scope, span,
                                     mode_is_not_a_type(if sync then "&sync " else "&", *inner))
         // The third mode, refused for the same reason with a sharper consequence: a member call
         // reaches through a `*T` and a `&T`, and through a `weak T` it reaches nothing at all.
@@ -1922,6 +1923,34 @@ private refuse_impl_defaults(a: &Analysis, scope: Scope, trait_name: string, m: 
                     s"'${qualified_name(trait_name)}', where every implementation shares it")
 end refuse_impl_defaults
 
+// **An `impl`'s member may not ask more of its type than the trait's member does.** A bound on the
+// trait licenses every member under the trait's conditions, so a `where Self: Back` the block added
+// would keep the member out of a type a generic body was already promised it on. The block may
+// repeat the trait's condition or leave it off; anything else is refused where it is written.
+private refuse_added_condition(a: &Analysis, scope: Scope, trait_name: string, tr: TraitDecl,
+                               im: MethodDecl)
+    val tm = trait_method(tr, im.name)
+
+    if tm.is_none() then return
+
+    for nb in im.bounds
+        if !is_member_condition(nb.name) then continue
+
+        for b in nb.bounds
+            var declared = false
+
+            for theirs in tm.unwrap().bounds
+                if theirs.name == nb.name
+                    for tb in theirs.bounds
+                        if bound_text(tb) == bound_text(b) then declared = true
+
+            if !declared then
+                a.fault(scope, b.span, s"'${im.name}' is callable on every type implementing " +
+                        s"'${qualified_name(trait_name)}' that meets the trait's own condition, so " +
+                        s"this 'impl' cannot add '${nb.name}: ${bound_text(b)}' — a condition on " +
+                        "a trait's member is written on the trait")
+end refuse_added_condition
+
 // One of an `impl` block's methods, carrying whatever defaults the trait declared for it.
 //
 // An `impl` may declare none of its own -- a call through an object has no implementation to read one
@@ -2064,7 +2093,7 @@ private subject_homes(a: &Analysis, scope: Scope, roots: Buf[TypeRef]) -> Buf[st
                 for item in args
                     work.push(item)
             PtrType(inner, _, _) -> work.push(inner)
-            RefType(inner, _) -> work.push(inner)
+            RefType(inner, _, _) -> work.push(inner)
             WeakType(inner) -> work.push(inner)
             VolatileType(inner) -> work.push(inner)
             ArrayType(_, elem, _) -> work.push(elem)

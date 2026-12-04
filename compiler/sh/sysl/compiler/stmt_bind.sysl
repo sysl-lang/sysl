@@ -318,8 +318,8 @@ private one_write(cx: &Analyzer, op: string, target: Expr, place: TExpr, part: O
             cx.fault(written.span, s"'$op' would change the type of ${describe_target(target)}")
     end if
 
-    TWrite(place, op, tv, dispatch, arm_checks(cx, place),
-           constraint_of(texpr_type(place)))
+    TWrite(place, op, if dispatch.is_none() then update_join_operand(cx, bin, texpr_type(place), tv) else tv,
+           dispatch, arm_checks(cx, place), constraint_of(texpr_type(place)))
 end one_write
 
 // The invariants this arm's place obliges a re-check of. A single assignment wraps its write in a
@@ -370,6 +370,11 @@ multi_decl(cx: &Analyzer, span: Span, names: Buf[string], mutable: bool,
 
     var tvs: Buf[TExpr] = buf()
 
+    // A value that may leave its name's type to a use is read at the type an earlier reading found
+    // one fixed at (`var_first_use.sysl`), filed under where the value starts.
+    val each = taken.is_none() && names.len() == values.len()
+    var fixed: Buf[Option[Type]] = buf()
+
     if taken.is_some()
         val parts = taken.unwrap().1
 
@@ -377,7 +382,12 @@ multi_decl(cx: &Analyzer, span: Span, names: Buf[string], mutable: bool,
             tvs.push(item)
     else
         for i in 0..<values.len()
-            val tv = type_expr_bare(cx, values[i])
+            val at = if each then fixed_at(cx, values[i].span.start, names[i], values[i]) else None
+
+            fixed.push(at)
+
+            val tv = if at.is_some() then noting_fix(cx, values[i], at, fixed_note(cx, values[i].span.start, names[i]))
+                     else type_expr(cx, values[i], None)
 
             if diverges(cx, tv) then
                 cx.fault(values[i].span,
@@ -395,6 +405,8 @@ multi_decl(cx: &Analyzer, span: Span, names: Buf[string], mutable: bool,
             val tv = tvs[i]
             val ty = texpr_type(tv)
             val u = if mutable then cx.bind(names[i], ty) else cx.bind_read_only(names[i], ty)
+
+            if each && fixed[i].is_none() then open_binding_at(cx, values[i].span.start, names[i], values[i], u)
 
             note_view_binding(cx, span, names[i], u, tv)
             out.push(TVarDecl(u, ty, tv, None))
@@ -420,6 +432,19 @@ pattern_decl(cx: &Analyzer, span: Span, pat: Pattern, mutable: bool,
     *pat.kind match
         OrPattern(alts) -> return alternatives_decl(cx, span, pat.span, alts, mutable, value, typ)
         _ -> ()
+
+    // **`val (a, b) = (1, 2.5)` is `val a, b = 1, 2.5`** where a part is a literal, or arithmetic over
+    // literals and untyped constants: each name is bound to its own part, read before any name is
+    // bound, so such a part leaves its name's type to a use as the single binding does.
+    val parts = if typ.is_none() then tuple_named_parts(pat, value) else None
+
+    if parts.is_some() && parts.unwrap().any(p -> const_arith_default(cx, p).is_some())
+        var named: Buf[string] = buf()
+
+        pattern_names(&named, pat)
+
+        return multi_decl(cx, span, named, mutable, parts.unwrap())
+    end if
 
     var names: Buf[string] = buf()
 
@@ -575,7 +600,7 @@ private bind_pattern(cx: &Analyzer, span: Span, p: Pattern, subject: TExpr,
     // A shape reaches through a `&T` here as in an arm: `val Point(x, y) = p` over a `&Point` takes
     // apart what `p` holds, each part a copy, as `val Point(x, y) = *p` would.
     val held = repr(texpr_type(subject)) match
-        Ref(inner, _) if !erased(texpr_type(subject)) && takes_apart(p) -> Some(*inner)
+        Ref(inner, _, _) if !erased(texpr_type(subject)) && takes_apart(p) -> Some(*inner)
         _ -> None
 
     if held.is_some() then return bind_pattern(cx, span, p, TExpr(subject.span, TDeref(subject, held.unwrap())),

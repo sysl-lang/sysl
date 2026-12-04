@@ -444,9 +444,7 @@ with; a `capabilities` block says what the machine **cannot** do, since everythi
 default; a `requires` block names what the consumer must supply a path or a `.pc` file for.
 
 `sysl run · build · build-lib · build-c · test · add · deps · tidy · vendor · doc · emit-llvm ·
-emit-ast · emit-typed · emit-header · weave · tangle · targets · prove` — `weave`, `vendor` and
-`targets` not yet in this compiler, which answers each with "not a command this compiler can carry
-out yet". An option no command takes
+emit-ast · emit-typed · emit-header · weave · tangle · targets · prove`. An option no command takes
 is refused, never passed over. A `workspace = [...]` list in a root manifest makes several projects
 one [workspace](/reference/packages/#workspaces): one version selection, one `sysl.sum`, members
 depending on each other with `{ workspace = true }`, and `-p <member>` to pick one.
@@ -576,7 +574,8 @@ reads like sysl from sysl that reads like C with different punctuation.
 
 - **No literal suffix where the position gives the type.** `if xs.len > 1`, not `1usize`; `b[0]`, not
   `b[0usize]`. Arithmetic propagates it, and a `match` or an `if` takes it from the sibling arm.
-- A `var i = 0` or a `for s in 1..3` takes its type from its first use that fixes one (an argument,
+- A `var i = 0`, a `val mask = 0xF0 | 0x0F`, each part of `val (a, b) = (1, 2.5)` or a `for s in
+  1..3` takes its type from its first use that fixes one (an argument,
   a comparison, arithmetic with a typed operand, an assignment, a result), so `wide(s)` makes `s` a
   `u64`, `n += s` makes `s` the `n`'s type and `sum + b` makes `sum` the `b`'s. The one place to say it is
   a binding no use fixes, which is `int`. Better still, reach for `for i in 0..<xs.len`, which needs

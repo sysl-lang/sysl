@@ -186,6 +186,9 @@ hoist_all_members(a: &Analysis, units: Buf[Program])
                 rewind_registered(a.tables.constrained_insts, constrained)
             end if
 
+    // The provided members an object reaches as their default bodies, one lowering per trait.
+    hoist_object_defaults(a)
+
     // Every block is in, so a bound is answerable: a type's bounds are checked wherever it is
     // applied, and the earliest applications are resolved while the file is still being hoisted.
     a.tables.members.hoisted = true
@@ -248,6 +251,10 @@ check_param_bounds(a: &Analysis, scope: Scope, span: Span, what: string, tparams
     var met = true
 
     for nb in bounds
+        // A member's condition bounds no parameter, and is asked of the receiver where the member
+        // is called (`member_condition.sysl`) -- `seed` may well say what `Self` is.
+        if is_member_condition(nb.name) && !holds_string(tparams, nb.name) then continue
+
         val arg = bound_type(subst, nb.name)
 
         if arg.is_some() && arg.unwrap() != Unknown
@@ -256,8 +263,7 @@ check_param_bounds(a: &Analysis, scope: Scope, span: Span, what: string, tparams
                 // The bound is resolved under the very arguments being checked, since one may name
                 // another of the parameters: `[T: From[U], U]` asks a different thing of `T` at every
                 // call, and `U`'s argument is what says which.
-                val tr = resolve_bound(a, scope, want.span, want,
-                                       bound_terms(subst, nb.name, arg.unwrap()))
+                val tr = bound_on(a, scope, want, subst, arg.unwrap())
 
                 if !satisfies(a, tr, arg.unwrap())
                     if !quiet then report_unmet(a, at, span, what, nb.name, tr, arg.unwrap(), noun)
@@ -267,14 +273,22 @@ check_param_bounds(a: &Analysis, scope: Scope, span: Span, what: string, tparams
     met
 end check_param_bounds
 
-private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: string, tr: Bound,
-                     arg: Type, noun: string)
+// `kept` says the refusal is made at a generic's definition about an argument a call through a bound
+// handed one of the member's own parameters (`abstract_member.sysl`'s `held_to_own_bounds`): nothing
+// will ask it again, so it is kept whatever the argument is.
+private[compiler] report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: string, tr: Bound,
+                               arg: Type, noun: string, kept: bool = false)
     // A bare-arrow parameter's bound is said as the callable the parameter wrote, never by the name
     // the sugar gave it.
     if is_call_bound(tp)
-        call_bound_unmet(a, scope, span, what, tr, arg, false)
+        call_bound_unmet(a, scope, span, what, tr, arg, kept)
         return
     end if
+
+    // A type parameter is asked during the walk over a generic body, which keeps what it says.
+    val keep = kept || (arg match
+        Abstract(_, _) -> true
+        _ -> false)
 
     // **The trait is implemented and an associated type it fixes is not the one chosen** -- said as
     // the object's erasure says it, since the bound promised the body that very type.
@@ -293,10 +307,7 @@ private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: s
             said = s"$head, and ${type_show(arg)} supplies ${type_show(got.unwrap())} for it — a bound " +
                    "that fixes an associated type is met only by a type that chose the same one"
 
-        // A type parameter is asked during the walk over a generic body, which keeps what it says.
-        arg match
-            Abstract(_, _) -> a.bound_fault(scope, span, said)
-            _ -> a.fault(scope, span, said)
+        if keep then a.bound_fault(scope, span, said) else a.fault(scope, span, said)
 
         return
     end if
@@ -313,9 +324,7 @@ private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: s
                    s"'${show_bound(a, want, got)}', and ${type_show(arg)} supplies " +
                    s"${type_show(got)} for it, which does not"
 
-        arg match
-            Abstract(_, _) -> a.bound_fault(scope, span, said)
-            _ -> a.fault(scope, span, said)
+        if keep then a.bound_fault(scope, span, said) else a.fault(scope, span, said)
 
         return
     end if
@@ -353,9 +362,10 @@ private report_unmet(a: &Analysis, scope: Scope, span: Span, what: string, tp: s
             // is already written.
             val why = unmet_bound(a, tr, arg)
             val tail = if why.is_some() then s" — ${why.unwrap()}" else ""
+            val said = s"'${qualified_name(what)}' requires its $noun '$tp' to implement " +
+                       s"'${show_bound(a, tr, arg)}', but ${type_show(arg)} does not$tail"
 
-            a.fault(scope, span, s"'${qualified_name(what)}' requires its $noun '$tp' to implement " +
-                    s"'${show_bound(a, tr, arg)}', but ${type_show(arg)} does not$tail")
+            if keep then a.bound_fault(scope, span, said) else a.fault(scope, span, said)
 end report_unmet
 
 // The same, asked now if that can be answered and after the hoist if it cannot.
@@ -1074,7 +1084,7 @@ receiver_param(m: MethodDecl, self_ref: TypeRef) -> Option[Param]
         ByValue -> self_ref
         ByPtr -> type_ref(self_ref.span, PtrType(self_ref, false, false))
         // At the member, which is where a `&sync self` on a type nothing may share is refused.
-        ByRef(sync) -> type_ref(m.span, RefType(self_ref, sync))
+        ByRef(sync, kind) -> type_ref(m.span, RefType(self_ref, sync, kind))
 
     Some(Param(m.span, "self", typ, Public, None, false, false))
 end receiver_param
@@ -1262,9 +1272,10 @@ private bounded_pass(a: &Analysis, scope: Scope, tparams: Buf[string], bounds: B
     out
 end bounded_pass
 
-// One parameter's bounds, resolved with its siblings standing in for themselves and with `Self`
-// meaning the parameter the bound is written on -- bound-free, which is the stand-in that breaks the
-// walk back around.
+// One parameter's bounds, resolved with its siblings standing in for themselves. The trait's
+// defaults read `Self` as the parameter the bound is written on -- bound-free, which is the stand-in
+// that breaks the walk back around -- and a `Self` the bound writes is the enclosing one where
+// `others` carries one (`bound_on`).
 private bounds_at(a: &Analysis, scope: Scope, bounds: Buf[NamedBounds], tp: string,
                   others: Buf[Binding], self_name: string) -> Buf[Bound]
     var out: Buf[Bound] = buf()
@@ -1278,11 +1289,10 @@ private bounds_at(a: &Analysis, scope: Scope, bounds: Buf[NamedBounds], tp: stri
 
             here.push(Binding(tp, Abstract(tp, buf())))
 
-            val terms = bound_terms(here, tp, Abstract(self_name, buf()))
             val refs = item.bounds
 
             for j in 0..<refs.len()
-                out.push(resolve_bound(a, scope, refs[j].span, refs[j], terms))
+                out.push(bound_on(a, scope, refs[j], here, Abstract(self_name, buf())))
 
     out
 end bounds_at
