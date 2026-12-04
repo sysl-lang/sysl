@@ -611,6 +611,61 @@ its name with no member at all.
 Scope still decides before the arguments do: the trait's member is in the set where the trait can be
 named, as above, and the type's own wherever the type is.
 
+**What the file names is weighed first, and what it can only see is the fallback.** A call's
+candidates are the type's own members and the members of the traits the file can name, and where one
+of them takes the arguments, it is the call's. Only where none does are the members a call naming
+nothing would [reach through their traits](#reaching-a-member-through-its-trait) added, and the
+overload rule picks among them. A fallback never displaces a candidate the file names that fits, even
+one a fallback would fit more closely, so an import still decides wherever there is a choice. Here the
+file's own `Level` gives `f32` a `magnitude` taking a factor, and `sysl.math.Magnitude`, which the file
+never names, gives it one taking nothing:
+
+```sysl
+trait Level
+    magnitude(self, k: int) -> Self
+
+impl Level for f32
+    magnitude(self, k: int) -> f32 = self * f32(k)
+
+val x = f32(-2)
+print(x.magnitude(3), x.magnitude())
+```
+
+```output
+-6 2
+```
+
+The fallbacks are an overload set like any other: the tie-breaks pick the one written at the
+arguments' own types, and two that fit equally are refused as a call naming none of their traits is.
+With a `Box` whose own `size()` takes nothing, and a `Weigh` and a `Measure` from two other modules each
+giving it a `size(x: int)`, a file importing only `Box` is refused at `Box(0).size(1)` with
+
+```text
+'size' on boxes.Box comes from measure.Measure and weigh.Weigh, and this file names none of them — nothing in the call says which was meant; import the one that was meant
+```
+
+A call nothing takes at either level is refused with both lists:
+
+```sysl
+trait Level
+    magnitude(self, k: int) -> Self
+
+impl Level for f32
+    magnitude(self, k: int) -> f32 = self * f32(k)
+
+print(f32(-2).magnitude(1, 2))
+```
+
+```error
+no 'f32.magnitude' takes these arguments — the declarations this file names are:
+    f32.magnitude(k: int)
+and those it reaches through a trait it does not name, weighed once none of these fit:
+    f32.magnitude() — from 'Magnitude'
+```
+
+An argument given by name, or a closure, weighs no candidate against another, so a call writing one
+keeps what the file names.
+
 ## The two dispatch strategies
 
 A trait can be used in two ways, and choosing between them is the main decision whenever
