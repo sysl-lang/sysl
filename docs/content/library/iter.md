@@ -220,7 +220,7 @@ val xs: []int = (0..<3).collect()
 ```
 
 ```error
-'[]int' does not implement 'FromIter'
+requires its type parameter 'C' to implement 'FromIter[int]', but []int does not
 ```
 
 ## A closure reads its captures when the chain is drained
