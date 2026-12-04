@@ -7,11 +7,11 @@ import sysl.text.Search
 // **A generic body is checked against its bounds where it is written**, whether or not anything
 // instantiates it. A member reached on a type parameter must come from one of its bounds -- its own,
 // the enclosing `impl`'s, a `where`, a supertrait of any of these, or an associated type's bound -- and
-// the refusal names the bounds searched and the bound to add. A member missing from a receiver whose
-// type no instantiation can change (`Wrap[T]`, `Option[T]`, `int`), an undefined function, and an
-// operator between two such types are missing at every instantiation, so they are refused at the
-// definition too. Conditional members, a member a conditional `impl` gives, and a field a parameter's
-// type may make callable stay each instantiation's to judge.
+// the refusal names the bounds searched and the bound to add. A member missing from a generic type a
+// parameter stands in (`Wrap[T]`, `Option[T]`) and an undefined function are missing at every
+// instantiation, so they are refused at the definition too. A member a conditional `impl` gives, a
+// field a parameter's type may make callable, and a receiver or operand of a concrete-looking type
+// stay each instantiation's to judge.
 
 // What the compiler says about a one-file program, as the command line prints it.
 private gbd_err(text: string) -> string
@@ -81,7 +81,7 @@ gbd_shortest()
         """), "type 'Wrap' has no method 'next'", "5:27")
 end gbd_shortest
 
-@test("a field, a method, a library type, a reference, a tuple and a concrete type are each fixed")
+@test("a field, a method, a library type and a reference to a generic type are each fixed")
 gbd_fixed_receivers()
     if !enm_ready() then return
 
@@ -113,22 +113,53 @@ gbd_fixed_receivers()
             print(1)
         """), "type 'Option' has no method 'zork'", "1:31")
 
-    gbd_only(gbd_err(raw"""
+end gbd_fixed_receivers
+
+// A concrete-looking type the walk gives a value is not always the instantiation's -- a range's
+// variable over a parameter's size is read as an `int`, a lane comparison as a `bool` -- so a receiver
+// or an operand no parameter stands in is each instantiation's to judge, called or not.
+@test("a concrete receiver or operand in a generic body is left to each instantiation")
+gbd_concrete_deferred()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
         k[T](a: T, n: int) -> int = n.zork()
 
         main()
             print(1)
-        """), "type 'int' has no method 'zork'", "1:31")
+        """)
 
-    gbd_only(gbd_err(raw"""
-        k[T](t: (T, int)) -> int = t.zork()
+    gbd_clean(raw"""
+        k[T](a: T, s: string) -> int = s + 1
 
         main()
             print(1)
-        """), "type '(T, int)' has no method 'zork'", "1:30")
-end gbd_fixed_receivers
+        """)
 
-@test("an undefined function, a mismatched operator over fixed types and a missing associated function are told")
+    gbd_clean(raw"""
+        read_at[T](bytes: []const u8, at: u64) -> Option[T]
+            val n = u64(sizeof(T))
+            var out: T
+            val dst: *u8 = ptr_cast(&out)
+            for i in 0..<n
+                dst[usize(i)] = bytes[usize(at + i)]
+            Some(out)
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        k[T](a: T, n: int) -> int = n.zork()
+
+        main()
+            print(k(1, 2))
+        """)
+
+    assert(said.contains("type 'int' has no method 'zork'"), said)
+end gbd_concrete_deferred
+
+@test("an undefined function and a missing associated function of a written generic type are told")
 gbd_whatever_the_types()
     if !enm_ready() then return
 
@@ -138,16 +169,6 @@ gbd_whatever_the_types()
         main()
             print(1)
         """), "undefined function 'undefined_fn'", "1:21")
-
-    val mixed = gbd_err(raw"""
-        k[T](a: T, s: string) -> int = s + 1
-
-        main()
-            print(1)
-        """)
-
-    assert(mixed.contains("'+' needs matching types, got string and int"), mixed)
-    assert_eq(gbd_complaints(mixed), 1, mixed)
 
     val bare = gbd_err(raw"""
         struct Wr[T]
@@ -453,15 +474,18 @@ gbd_nested()
     assert(said.contains("'next' needs 'U: Iterate'"), said)
 
     val fixed = gbd_err(raw"""
+        struct Wr[T]
+            v: T
+
         k(x: int) -> int
-            inner[U](u: U, n: int) -> int = n.zork()
+            inner[U](w: Wr[U]) -> int = w.zork()
             x
 
         main()
             print(1)
         """)
 
-    assert(fixed.contains("type 'int' has no method 'zork'"), fixed)
+    assert(fixed.contains("type 'Wr' has no method 'zork'"), fixed)
 end gbd_nested
 
 @test("a member reached through a pointer or a reference to a bounded parameter is licensed by the bound")

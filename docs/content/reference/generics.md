@@ -957,9 +957,9 @@ print(1)
 'next' needs 'T: Iterate' — 'T' is bounded by 'Base', and neither it nor a trait it requires declares 'next'; add 'T: Iterate'
 ```
 
-The same rule refuses a member missing from a receiver whose type no instantiation can change —
-`Wrap[T]`, `Option[T]`, `int` — since it is missing at every instantiation. `w` below is never
-called, and is refused all the same:
+The same rule refuses a member missing from a generic type a parameter stands in — `Wrap[T]`,
+`Option[T]` — since the type's own name fixes its members and it is missing at every instantiation.
+`w` below is never called, and is refused all the same:
 
 ```sysl
 struct Wrap[T]
@@ -1002,8 +1002,9 @@ print(Wrap(Two(3)).w())
 ```
 
 What depends on the type arguments is still asked where they are known: a member a conditional
-`impl` supplies (`impl[T: Base] Base for Wrap[T]`), a specialisation, and the `where` clauses a use
-site must meet.
+`impl` supplies (`impl[T: Base] Base for Wrap[T]`), a specialisation, the `where` clauses a use
+site must meet, and a value of a concrete-looking type the body computed from a parameter — a lane
+comparison's mask, a range's counter — whose type only the instantiation settles.
 
 ### A bound is a trait, written `[T: Trait]`
 
