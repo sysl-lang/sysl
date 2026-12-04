@@ -2,29 +2,43 @@ module sysl
 
 import sysl.raw.str_cast
 
-/** The built-in collection `collect` builds: a string of the walk's characters.
+/** The built-in collections `collect` builds: a slice of the walk's elements, and a string of its
+ * characters.
  *
- * It is here, rather than with `Buf`, because an `impl` on a built-in type lives with its trait
+ * Both are here, rather than with `Buf`, because an `impl` on a built-in type lives with its trait
  * (`reference/traits.md § Where an impl may live`), and the standard module cannot reach `sysl.buf`,
- * which depends on it. So it grows its own bytes the way a `Buf` does: room from the walk's
- * `size_hint`, doubled when it runs out, placed into slots that start out empty.
- *
- * **A slice has no `FromIter`**: `from_iter` has no receiver, and an `impl` for `[]T` may not declare
- * a member without one (`'from_iter' has no receiver, and '[]T' is not a name a call could reach it
- * through`). `collect` into a `Buf` and take its `view()`.
+ * which depends on it. So each grows its own storage the way a `Buf` does: room from the walk's
+ * `size_hint`, doubled when it runs out, the elements placed into slots that start out empty, and
+ * the answer the live run of that storage.
  */
 
-// Room for `need` bytes, the `n` already placed carried over.
-private grown(old: []u8, n: usize, need: usize) -> []u8
+// Room for `need` elements, the `n` already placed carried over.
+private grown[T](old: []T, n: usize, need: usize) -> []T
     var len = if old.len == 0 then 8usize else old.len
 
     while len < need
         len *= 2
 
-    var bigger: []u8 = slot_storage(len)
+    var bigger: []T = slot_storage(len)
 
     slot_place_run(bigger, 0, old[0..<n])
     bigger
+
+/** The walk's elements, in order, in a slice that owns its storage. */
+impl[T] FromIter[T] for []T
+    from_iter[J: Iterate[Item = T]](it: J) -> []T
+        var cur = it
+        var out: []T = slot_storage(cur.size_hint().0)
+        var n: usize = 0
+
+        loop
+            cur.next() match
+                Some(x) ->
+                    if n == out.len then out = grown(out, n, n + 1)
+                    slot_place(out, n, x)
+                    n += 1
+                None -> return out[0..<n]
+    end from_iter
 
 /** The walk's characters, encoded as UTF-8. */
 impl FromIter[char] for string

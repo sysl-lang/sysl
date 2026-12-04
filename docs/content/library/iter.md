@@ -190,7 +190,7 @@ Some(3) Some(255)
 ## `collect` and `FromIter`
 
 `collect` builds what the context asks for — a binding's type, an argument's, or the brackets
-`collect[Buf[int]]()` — through `FromIter[E]`. The library gives one to `Buf`, `List`, `Deque`,
+`collect[Buf[int]]()` — through `FromIter[E]`. The library gives one to a slice `[]T`, `Buf`, `List`, `Deque`,
 `Heap` (heaped at once, in linear time), `Set` (each key once), `Map` from `(key, value)` pairs (a
 key met twice keeps its last value), and `string` from `char`s. Each reserves the walk's
 `size_hint` lower bound first.
@@ -212,15 +212,17 @@ print(s.len(), m.get("b"), h.pop(), t)
 2 Some(2) Some(1) héo
 ```
 
-**A slice has no `FromIter`.** `from_iter` has no receiver, and an `impl` for `[]T` may not declare a
-member without one; collect into a `Buf` and take its `view()`.
+**A slice is one too**: `collect` into a `[]T` answers a slice that owns its storage, grown as a
+`Buf` grows and holding exactly the elements the walk gave.
 
 ```sysl
-val xs: []int = (0..<3).collect()
+val squares: []int = (1..5).map(x -> x * x).collect()
+
+print(squares, squares.len)
 ```
 
-```error
-requires its type parameter 'C' to implement 'FromIter[int]', but []int does not
+```output
+[1, 4, 9, 16, 25] 5
 ```
 
 ## A closure reads its captures when the chain is drained

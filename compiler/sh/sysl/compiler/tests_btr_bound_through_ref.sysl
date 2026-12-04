@@ -9,11 +9,13 @@ import sysl.text.replace_all
 // **A reference meets a bound its referent meets** (`reference/generics.md § A reference meets its
 // referent's bounds`): `[C: Index[usize, int]]` takes a `&Buf[int]`, a `*Buf[int]` and a
 // `&sync Frozen[int]` as it takes the `Buf[int]`, and the body instantiated at each reaches the
-// referent's members exactly as a member call written on the reference does. The traits a call on a
+// referent's members exactly as a member call written on the reference does -- except a member the
+// trait provides only as its default, which runs at `Self` the reference. The traits a call on a
 // reference does NOT reach through are refused, each with its reason: through a `*T`, `Eq` and
 // `Hash`, which a pointer meets by its address (a `&T` meets them through its referent:
 // `tests_req_reference_eq.sysl`); through a `*T`, an operator's trait (a `&T` meets it through its
-// referent: `tests_otr_operators_through_ref.sysl`); a member naming `Self` away from its receiver; an associated
+// referent: `tests_otr_operators_through_ref.sysl`); a REQUIRED member naming `Self` away from its
+// receiver, or a provided one of a trait with parameters of its own; an associated
 // function; `&self` through a raw pointer; a compiler family; and a second level of reference.
 //
 // Skipped cells: bare metal and separate compilation, since nothing new is emitted -- the
@@ -517,9 +519,11 @@ btr_ref_self_member()
 // -- a member the trait provides that names `Self` ---------------------------------------------------
 //
 // Such a member is off a trait object's table and stops no object from forming
-// (`tests_pmo_provided_member_object.sysl`). A reference is not an object: a call on it sees through
-// to its referent, so the default would answer in the referent's type where the body was checked in
-// the reference's. The bound is refused, provided or required alike.
+// (`tests_pmo_provided_member_object.sysl`), and it stops no reference from meeting the bound either:
+// a call through the bound at `*C` or `&C` runs the trait's default made real at `Self` the
+// reference, whose calls of the required members see through to the referent's -- Rust's `by_ref`,
+// which is what lets `it.take(2)` in an `[I: Iterate]` body at `&up` walk `up` itself. A REQUIRED
+// member naming `Self` still refuses, the referent's implementation being its only body.
 
 private btr_twin(receiver: string) -> string = replace_all(raw"""
     trait Tick
@@ -548,26 +552,145 @@ private btr_self_tail(member: string, of: string) -> string =
     s"'$member' of '$of' mentions 'Self' away from its receiver, which would be the reference in the " +
     "body and the referent in the implementation"
 
-@test("a provided member naming Self keeps a &T and a *T out of the bound, in a body that never calls it")
-btr_refused_provided_self_member()
+@test("a provided member naming Self lets a &T and a *T meet the bound, and the body runs on the referent")
+btr_provided_self_member_meets()
     if !btr_ready() then return
 
     for recv in ["self", "*self", "&self"]
-        btr_refused(btr_twin(recv) + raw"""
+        btr_prints(btr_twin(recv) + raw"""
             main()
                 val c: &Counter = Counter(0)
-                print(twice(c))
-            """, "'twice' requires its type parameter 'T' to implement 'Tick', but &Counter does not — " +
-                 "Counter implements it, but " + btr_self_tail("same", "Tick"))
+                print(twice(c), c.n)
+            """, "2 2\n")
     end for
 
     for recv in ["self", "*self"]
-        btr_refused(btr_twin(recv) + raw"""
+        btr_prints(btr_twin(recv) + raw"""
             main()
                 var d = Counter(5)
-                print(twice(&d))
-            """, "but *Counter does not — Counter implements it, but " + btr_self_tail("same", "Tick"))
+                print(twice(&d), d.n)
+            """, "7 7\n")
     end for
+
+@test("the provided member called through the bound is the trait's default at Self the reference")
+btr_provided_self_member_called()
+    if !btr_ready() then return
+
+    // `same` is the trait's default, answering 0; a referent that replaced it is not what the call
+    // reaches, as an object's is not, since that body's `Self` is the referent.
+    val overridden = replace_all(btr_twin("self"), "seen(self) -> int = self.n",
+                                 "seen(self) -> int = self.n\n    override same(self, other: Counter) -> int = 9")
+    val call = raw"""
+        both[T: Tick](a: T, b: T) -> int = a.same(b) + a.seen()
+
+        main()
+            var d = Counter(5)
+            val c: &Counter = Counter(1)
+            print(both(&d, &d), both(c, c), Counter(3).same(Counter(4)))
+        """
+
+    btr_prints(btr_twin("self") + call, "5 1 0\n")
+    btr_prints(overridden + call, "5 1 9\n")
+
+@test("a trait with parameters of its own keeps the refusal for a provided member naming Self")
+btr_provided_self_member_with_parameters()
+    if !btr_ready() then return
+
+    btr_refused(raw"""
+        trait Tick[K]
+            seen(self) -> K
+            same(self, other: Self) -> int = 0
+
+        struct Counter
+            n: int
+
+        impl Tick[int] for Counter
+            seen(self) -> int = self.n
+
+        once[T: Tick[int]](t: T) -> int = t.seen()
+
+        main()
+            val c: &Counter = Counter(0)
+            print(once(c))
+        """, "but &Counter does not — Counter implements it, but " + btr_self_tail("same", "Tick"))
+
+// What `Iterate`'s adapters make of it: a chain in a body bounded by `Iterate` at a reference to a
+// cursor walks the caller's cursor, which is left where the chain stopped.
+private btr_up() -> string = raw"""
+    import sysl.buf.Buf
+
+    struct Up
+        i: int
+        hi: int
+
+    impl Iterate for Up
+        type Item = int
+        next(*self) -> Option[int]
+            if self.i >= self.hi then return None
+            self.i += 1
+            Some(self.i)
+
+    """
+
+@test("a map, filter and take chain through a bound at *Up and &Up walks the caller's cursor")
+btr_chain_through_reference()
+    if !btr_ready() then return
+
+    btr_prints(btr_up() + raw"""
+        two[I: Iterate[Item = int]](it: I) -> int = it.map(x -> x * 10).filter(x -> x % 20 == 0).take(2).sum()
+
+        main()
+            var up = Up(0, 10)
+            print(two(&up), up.i)
+            print(two(&up), up.i)
+            val ur: &Up = Up(0, 10)
+            print(two(ur), ur.i)
+            print(two(Up(0, 10)))
+        """, "60 4\n140 8\n60 4\n60\n")
+
+@test("collect through a bound at a reference gathers from the caller's cursor")
+btr_collect_through_reference()
+    if !btr_ready() then return
+
+    btr_prints(btr_up() + raw"""
+        firsts[I: Iterate[Item = int]](it: I) -> Buf[int] = it.take(2).collect()
+        rest[I: Iterate[Item = int]](it: I) -> Buf[int] = it.collect()
+
+        main()
+            var up = Up(0, 5)
+            print(firsts(&up), up.i)
+            print(rest(&up), up.i)
+        """, "[1, 2] 2\n[3, 4, 5] 5\n")
+
+@test("an erased cursor still takes the same chain, through its table")
+btr_erased_still_chains()
+    if !btr_ready() then return
+
+    btr_prints(btr_up() + raw"""
+        two[I: Iterate[Item = int]](it: I) -> int = it.map(x -> x * 10).take(2).sum()
+
+        main()
+            var up = Up(0, 10)
+            val o: *Iterate[int] = &up
+            print(two(o), up.i, o.map(x -> x + 1).take(1).sum(), up.i)
+        """, "30 2 4 3\n")
+
+@test("a direct call on a pointer still sees through to the referent's copy")
+btr_direct_call_sees_through()
+    if !btr_ready() then return
+
+    // Written on the pointer rather than reached through a bound, the call is the referent's own, as
+    // every member call written on a reference is: `count` drains a copy.
+    btr_prints(btr_up() + raw"""
+        main()
+            var up = Up(0, 4)
+            val p = &up
+            print(p.map(x -> x).count(), up.i)
+        """, "4 0\n")
+
+@test("a provided member naming Self still keeps a '&self' member out through a pointer")
+btr_refused_provided_ref_self_through_pointer()
+    if !btr_ready() then return
 
     // Through a pointer a '&self' member is refused for its receiver before its signature is read.
     btr_refused(btr_twin("&self") + raw"""
@@ -576,7 +699,6 @@ btr_refused_provided_self_member()
             print(twice(&d))
         """, "but *Counter does not — Counter implements it, but 'same' of 'Tick' takes '&self', which " +
              "needs the counted box a pointer does not carry — pass a '&' reference instead")
-end btr_refused_provided_self_member
 
 // The same member REQUIRED keeps the reference out with the same words, and the object out as well:
 // the object differs from the reference only in a member the trait provides.
@@ -656,33 +778,22 @@ private btr_pair() -> string = raw"""
 
     """
 
-// Were the bound met, `t.twin()` at `T = &Counter` would be `Counter`'s default and answer a
-// `Pair[Counter]`: `pair_of` would be refused inside its own checked body, and `both` would tick a
-// copy of the counter while its body says it ticks the `T` it was handed.
-@test("a body that calls the provided member is refused at the bound, not inside the body or by a copy")
+// `t.twin()` at `T = &Counter` is the trait's default at `Self = &Counter`, answering the
+// `Pair[&Counter]` the body was checked against: `pair_of` hands back two shares of the caller's
+// counter, and `both` ticks the counter it was handed, never a copy.
+@test("a body that calls the provided member at a reference runs it at Self the reference, on the caller's value")
 btr_refused_body_calling_the_provided_member()
     if !btr_ready() then return
 
-    val tail = "Counter implements it, but " + btr_self_tail("twin", "Tick")
-
-    btr_refused(btr_pair() + raw"""
+    btr_prints(btr_pair() + raw"""
         main()
             val c: &Counter = Counter(0)
             val q = pair_of(c)
             print(q.b.seen())
-        """, "'pair_of' requires its type parameter 'T' to implement 'Tick', but &Counter does not — " + tail)
-
-    btr_refused(btr_pair() + raw"""
-        main()
-            val c: &Counter = Counter(0)
             print(both(c), c.n)
-        """, "'both' requires its type parameter 'T' to implement 'Tick', but &Counter does not — " + tail)
-
-    btr_refused(btr_pair() + raw"""
-        main()
             var d = Counter(5)
             print(both(&d), d.n)
-        """, "'both' requires its type parameter 'T' to implement 'Tick', but *Counter does not — " + tail)
+        """, "0\n2 1\n12 6\n")
 
     btr_prints(btr_pair() + raw"""
         main()
@@ -693,7 +804,7 @@ btr_refused_body_calling_the_provided_member()
         """, "11 5\n10\n")
 end btr_refused_body_calling_the_provided_member
 
-@test("a conditional provided member over an associated type keeps a reference out; by value it is met")
+@test("a conditional provided member over an associated type lets a reference in, as a value is")
 btr_refused_conditional_provided_member()
     if !btr_ready() then return
 
@@ -737,18 +848,13 @@ btr_refused_conditional_provided_member()
 
         """
 
-    btr_refused(lib + raw"""
+    btr_prints(lib + raw"""
         main()
             var up = Up(0, 3)
             print(first(&up).unwrap(), up.i)
-        """, "'first' requires its type parameter 'I' to implement 'It', but *Up does not — Up " +
-             "implements it, but " + btr_self_tail("rev", "It"))
-
-    btr_refused(lib + raw"""
-        main()
             val r: &Up = Up(0, 5)
             print(first(r).unwrap(), r.i)
-        """, "but &Up does not — Up implements it, but " + btr_self_tail("rev", "It"))
+        """, "1 1\n1 1\n")
 
     btr_prints(lib + raw"""
         main()

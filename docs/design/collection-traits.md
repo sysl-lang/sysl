@@ -405,14 +405,10 @@ adapter answers is public and named, so a function can return a chain, and `p33`
 
 **`FromIter` implementations**: `Buf`, `[]T` (through a `Buf`), `List` (built reversed, then
 reversed), `Deque`, `Heap` (`heap_of`'s linear heapify), `Set` and `Map` (Item `(K, V)`), `string`
-(Item `char`), and the new collections (§6). **Open (0.15): `[]T` has none.** An `impl` for a
-composed type may not declare a receiverless member — `'from_iter' has no receiver, and '[]T' is not
-a name a call could reach it through — give it a 'self' parameter` — a refusal pinned on purpose in
-`tests_agn`, `tests_aza`, `tests_tlv` and `tests_gcx`, though a body generic over the trait does reach
-one (`C.from_iter(it)`, `generics.md`'s "*a generic body therefore reaches an associated function*").
-Lifting it for an `impl` of a trait is a one-line change in `hoist_members.sysl` (probed: `collect`
-into `[]int` then builds and runs); it is the user's call. Until then a slice is collected through a
-`Buf` and its `view()`.
+(Item `char`), and the new collections (§6). **As shipped**, `[]T`'s grows its own storage in the
+standard module (which cannot reach `sysl.buf`), and an `impl` of a trait for a composed type may
+supply a member with no receiver, since a body generic over the trait reaches it as `C.from_iter(it)`;
+a type's own receiverless member on `[]T` is still refused.
 
 ## 5. Generic algorithms
 

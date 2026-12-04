@@ -516,6 +516,59 @@ collect_into_each()
     assert_eq(t, "abc")
 end collect_into_each
 
+// -- collect into a slice -------------------------------------------------------------------------
+
+private var kept_drops: int = 0
+
+struct Kept
+    n: int
+
+impl Drop for Kept
+    drop(self)
+        kept_drops += 1
+
+// What `collect[C]` answers at whatever `C` the caller picks, `[]int` among them.
+private built[C: FromIter[int]](n: int) -> C = (0..<n).map(i -> i * i).collect()
+
+@test("collect into a slice: in order, empty, and grown past its first room")
+collect_into_a_slice()
+    val v = [3, 1, 2][..]
+    val s: []int = v.iter().collect()
+    val none: []int = (0..<0).collect()
+    val many: []int = (0..<1000).collect()
+    val sized: []int = many.iter().filter(x -> x % 2 == 0).collect()
+
+    assert_eq(s, [3, 1, 2][..])
+    assert_eq(none.len, 0)
+    assert_eq((many.len, many[0], many[8], many[999]), (1000usize, 0, 8, 999))
+    assert_eq((sized.len, sized[499]), (500usize, 998))
+
+@test("a slice collected through a bound generic over FromIter")
+collect_slice_through_a_bound()
+    val s: []int = built(5)
+    val b: Buf[int] = built(5)
+
+    assert_eq(s, [0, 1, 4, 9, 16][..])
+    assert_eq(b.view(), s)
+
+private kept_slice(n: int) -> int
+    val xs: []&Kept = (0..<n).map(i -> Kept(i)).collect()
+    var total = 0
+
+    for k in xs
+        total += k.n
+
+    total
+
+@test("a slice of elements with a destructor drops each exactly once, across growths")
+collect_slice_of_drops()
+    val before = kept_drops
+
+    assert_eq(kept_slice(20), 190)
+    assert_eq(kept_drops, before + 20)
+    assert_eq(kept_slice(0), 0)
+    assert_eq(kept_drops, before + 20)
+
 @test("collect of an empty walk is the empty collection of each kind")
 collect_empty()
     val e = (0..<0)
