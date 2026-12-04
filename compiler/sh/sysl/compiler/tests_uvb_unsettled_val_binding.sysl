@@ -1,0 +1,433 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A `val` or `var` with no type written whose value is a generic form its own parts leave a type
+// argument of -- `None`, `fail(at, msg)` over a `Result[T, E]`, a `mk[T]()`, a generic struct's
+// constructor -- takes its type from its first use that fixes one, exactly as a literal binding does
+// (`var_first_use.sysl`, `reference/declarations.md § A binding takes its type from its first use`):
+// a `return`, the body's result, an argument, a typed binding or place it is assigned to, a
+// comparison with an operand of a type of its own, a use in a closure. The value is read again at the
+// use's type. With no such use the value keeps the refusal it always had, at itself; a second use
+// that disagrees is told as it would be had the type been written.
+//
+// A binding's type is shown by `val z: bool = <name>`, which fixes nothing (a `bool` agrees with no
+// generic form) and is told the type the name has.
+
+private uvb_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end uvb_ready
+
+// The generic forms the programs here bind: a function whose result's success half nothing in its
+// arguments says, one whose whole result is its parameter's, a generic struct, and the uses that fix.
+private uvb_fns() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Pos
+        line: int
+
+    struct Pair[T]
+        left: Option[T]
+        right: Option[T]
+
+    fail[T](at: Pos, msg: string) -> Result[T, string] = Err(s"${at.line}: $msg")
+
+    mk[T]() -> Buf[T] = buf()
+
+    takes(o: Option[int]) -> string = if o.is_some() then s"some ${o.unwrap()}" else "none"
+
+    total(xs: Buf[int]) -> int
+        var s = 0
+        for x in xs do s += x
+        s
+
+    shown(p: Pair[string]) -> string = s"${p.left.unwrap_or("-")}/${p.right.unwrap_or("-")}"
+
+    """
+
+// What a program prints, built and run.
+private uvb_ran(text: string) -> string
+    val root = make_temp_dir("sysl-uvb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end uvb_ran
+
+// Everything a source has to say for itself.
+private uvb_err(text: string) -> string
+    val root = make_temp_dir("sysl-uvb").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end uvb_err
+
+// Whether a report carries a diagnostic, pointed at a line and column of `main.sysl`.
+private uvb_says(report: string, message: string, at: string) -> bool =
+    report.contains(s"error: $message") && report.contains(s"main.sysl:$at\n")
+
+// Whether a report says the binding `z<name>` was handed is of a type.
+private uvb_is(report: string, name: string, ty: string) -> bool =
+    report.contains(s"error: cannot initialize 'z$name': declared bool but the value is $ty\n")
+
+// A report's first line: what its first diagnostic says.
+private uvb_headline(report: string) -> string = report.index_of("\n") match
+    Some(at) -> report[0..<at]
+    None -> report
+
+// How many diagnostics a report carries.
+private uvb_count(report: string) -> usize
+    var seen: usize = 0
+    var rest = report
+
+    loop
+        rest.index_of("error: ") match
+            None -> break
+            Some(at) ->
+                seen += 1
+                rest = rest[(at + 7)..<rest.bytes.len]
+
+    seen
+end uvb_count
+
+@test("a bare None is fixed by a return, the body's result and an argument, and runs")
+uvb_none_fixed_and_runs()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        first(c: bool) -> Option[int]
+            val e = None
+            if c then return Some(7)
+            return e
+
+        result_of() -> Option[int]
+            val e = None
+            e
+
+        main()
+            print(first(true), first(false), result_of())
+            val n = None
+            print(takes(n))
+            var m = None
+            print(takes(m))
+        """), "Some(7) None None\nnone\nnone\n")
+
+    val report = uvb_err(uvb_fns() + raw"""
+        first() -> Option[int]
+            val e = None
+            val ze: bool = e
+            return e
+
+        main()
+            val n = None
+            print(takes(n))
+            val zn: bool = n
+        """)
+
+    assert(uvb_is(report, "e", "Option[int]"), report)
+    assert(uvb_is(report, "n", "Option[int]"), report)
+    assert_eq(uvb_count(report), 2)
+
+@test("Ok and Err of a generic fail take the success type from the use, the error type from fail")
+uvb_generic_fail_result()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        parse(line: int) -> Result[int, string]
+            val bad = fail(Pos(line), "no digits")
+            if line > 2 then return Ok(line * 10)
+            return bad
+
+        main()
+            print(parse(1), parse(3))
+        """), "Err(1: no digits) Ok(30)\n")
+
+    // A use fixes only the open part: the error type `fail` gives stays, and a return wanting another
+    // is the ordinary mismatch at the return, as with the type written on the binding.
+    val report = uvb_err(uvb_fns() + raw"""
+        parse(line: int) -> Result[int, int]
+            val bad = fail(Pos(line), "no digits")
+            return bad
+
+        main()
+            print(parse(1))
+        """)
+
+    assert(uvb_says(report, "return type mismatch: expected Result[int, int], got Result[int, string]", "25:5"),
+           report)
+    assert_eq(uvb_count(report), 1)
+
+    // A value that cannot be read at the type its first use gives is refused at itself, and the note
+    // names the use.
+    val unread = uvb_err(uvb_fns() + raw"""
+        wide(n: u64) -> u64 = n
+
+        main()
+            val b = mk()
+            print(wide(b))
+        """)
+
+    assert(uvb_says(unread, "cannot infer the type argument 'T' of 'mk' here — annotate the expected type",
+                    "26:13"), unread)
+    assert(unread.contains("note: 'b' took its type ulong from its use at main.sysl:27:16"), unread)
+    assert_eq(uvb_count(unread), 1)
+
+@test("a user generic whose whole result is open is fixed by an argument, an annotation and an assignment")
+uvb_user_generic()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        main()
+            val xs = mk()
+            print(total(xs))
+            val ys = mk()
+            val held: Buf[int] = ys
+            held.push(4)
+            print(total(ys))
+            var slot: Buf[int] = buf()
+            val zs = mk()
+            slot = zs
+            slot.push(5)
+            print(total(zs))
+        """), "0\n4\n5\n")
+
+@test("a generic struct's constructor with open parts is fixed by an argument and runs")
+uvb_generic_struct()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        main()
+            val p = Pair(None, None)
+            print(shown(p))
+            val q = Pair(Some("a"), None)
+            print(shown(q))
+        """), "-/-\na/-\n")
+
+@test("a comparison with a typed operand, a var assigned a typed value and a closure each fix")
+uvb_comparison_assignment_closure()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        main()
+            val other: Option[int] = Some(3)
+            val e = None
+            print(e == other, e != other)
+
+            val k: int = 9
+            var f = None
+            f = Some(k)
+            print(takes(f))
+
+            val g = None
+            val tell = () -> takes(g)
+            print(tell())
+        """), "false true\nsome 9\nnone\n")
+
+    val report = uvb_err(uvb_fns() + raw"""
+        main()
+            val other: Option[u8] = Some(3)
+            val e = None
+            print(e == other)
+            val ze: bool = e
+            val k: i16 = 9
+            var f = None
+            f = Some(k)
+            val zf: bool = f
+        """)
+
+    assert(uvb_is(report, "e", "Option[byte]"), report)
+    assert(uvb_is(report, "f", "Option[short]"), report)
+    assert_eq(uvb_count(report), 2)
+
+@test("Some(None) is fixed whole, inner part and outer")
+uvb_nested()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        deep() -> Option[Option[int]]
+            val d = Some(None)
+            d
+
+        main()
+            print(deep())
+            print(deep().unwrap().is_none())
+        """), "Some(None)\ntrue\n")
+
+@test("with no use that fixes it the value keeps its refusal, at itself, once")
+uvb_no_fixing_use()
+    if !uvb_ready() then return
+
+    // A method call on the binding, a print, a use at a type the value cannot take: none fixes it.
+    val report = uvb_err(uvb_fns() + raw"""
+        wide(n: u64) -> u64 = n
+
+        main()
+            val a = None
+            print(a)
+            val b = mk()
+            b.push(3)
+            val c = None
+            print(wide(c))
+            val d = fail(Pos(1), "x")
+            print(d.is_ok())
+        """)
+
+    assert(uvb_says(report, "cannot infer the type argument 'T' of 'None' here — annotate the expected type",
+                    "26:13"), report)
+    assert(uvb_says(report, "cannot infer the type argument 'T' of 'mk' here — annotate the expected type",
+                    "28:13"), report)
+    assert(uvb_says(report, "cannot infer the type argument 'T' of 'None' here — annotate the expected type",
+                    "30:13"), report)
+    assert(uvb_says(report, "cannot infer the type argument 'T' of 'fail' here — annotate the expected type",
+                    "32:13"), report)
+    assert_eq(uvb_count(report), 4)
+
+@test("the first fixing use wins, and a second that disagrees is told as a written type would be")
+uvb_second_use_disagrees()
+    if !uvb_ready() then return
+
+    val report = uvb_err(uvb_fns() + raw"""
+        main()
+            val e = None
+            print(takes(e))
+            val s: Option[string] = e
+        """)
+
+    val written = uvb_err(uvb_fns() + raw"""
+        main()
+            val e: Option[int] = None
+            print(takes(e))
+            val s: Option[string] = e
+        """)
+
+    assert(report.contains("main.sysl:26:"), report)
+    assert_eq(uvb_count(report), 1)
+    assert_eq(uvb_headline(report), uvb_headline(written))
+
+    // A use the value cannot take does not fix it, so a later one does, and the first is then told.
+    val skipped = uvb_err(uvb_fns() + raw"""
+        wide(n: u64) -> u64 = n
+
+        first() -> Option[int]
+            val e = None
+            print(wide(e))
+            return e
+
+        main()
+            print(first())
+        """)
+
+    assert(uvb_says(skipped, "'n' of 'wide' is u64, but Option[int] was given", "27:16"), skipped)
+    assert_eq(uvb_count(skipped), 1)
+
+@test("a generic argument, a qualified variant, a capture before the use, a nested function and every branch shape fix")
+uvb_more_positions()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        pick[T](a: T, b: T) -> T = a
+
+        branchy(c: bool) -> Option[int]
+            val e = None
+            if c
+                return e
+            Some(1)
+
+        looped(n: int) -> Option[int]
+            val e = None
+            for i in 0..<n
+                if i == 2 then return e
+            Some(n)
+
+        matched(c: Option[int]) -> Option[int]
+            val e = None
+            c match
+                Some(v) -> Some(v + 1)
+                None -> e
+
+        main()
+            val a = None
+            print(pick(a, Some(3)))
+            val b = Option.None
+            print(takes(b))
+            val c = None
+            val seen = () -> c.is_some()
+            print(takes(c), seen())
+            var d = None
+            d = Some(5)
+            print(takes(d))
+            print(branchy(true), branchy(false), looped(5), looped(1), matched(Some(1)), matched(None))
+            val h = None
+            inner() -> string = takes(h)
+            print(inner())
+        """), "None\nnone\nnone false\nsome 5\nNone Some(1) None Some(1) Some(2) None\nnone\n")
+
+    val report = uvb_err(uvb_fns() + raw"""
+        pick[T](a: T, b: T) -> T = a
+
+        main()
+            val a = None
+            print(pick(a, Some(3u8)))
+            val za: bool = a
+        """)
+
+    assert(uvb_is(report, "a", "Option[byte]"), report)
+    assert_eq(uvb_count(report), 1)
+
+@test("several names bound at once are each fixed by their own use")
+uvb_multi_binding()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        main()
+            val a, b = None, mk()
+            print(takes(a), total(b))
+        """), "none 0\n")
+
+@test("a generic body read at two instantiations fixes the binding at each one's type")
+uvb_generic_twin()
+    if !uvb_ready() then return
+
+    assert_eq(uvb_ran(uvb_fns() + raw"""
+        nothing[T]() -> Option[T]
+            val e = None
+            return e
+
+        main()
+            val a: Option[int] = nothing()
+            val b: Option[string] = nothing()
+            print(a, b)
+        """), "None None\n")
