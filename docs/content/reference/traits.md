@@ -551,6 +551,66 @@ traits**, so a member that two traits both need belongs in a **required** trait 
 `failed` declared by each would produce the refusal above on exactly the type that most needs it.
 The library instead has both require [`Fallible`](/reference/errors/), which removes the ambiguity.
 
+### A type's own member and a trait's share a name
+
+A type's own members — its body's, and an `impl` naming no trait's — and the members of the traits
+it implements are **one overload set**. A trait may give a type a member of a name the type already
+uses, written in the block, an `override` of a default, or a default the block leaves alone, and a
+call on the value picks among all of them by the arguments, as among a function's
+[overloads](/reference/declarations/#overloading). A bound and an object still reach the trait's
+member alone, so a generic body bounded by `Ord` means `Ord`'s `compare` whatever else the type
+calls `compare`:
+
+```sysl
+struct Big derives Eq, PartialOrd
+    v: int
+
+    compare(self, other: long) -> string = "against a long"
+    compare(self, other: real) -> string = "against a real"
+
+impl Ord for Big
+    override compare(self, rhs: Big) -> Order =
+        if self.v < rhs.v then Order.Less elif self.v > rhs.v then Order.Greater else Order.Equal
+
+ordered[T: Ord](a: T, b: T) -> Order = a.compare(b)
+
+val b = Big(3)
+print(b.compare(long(2)), b.compare(2.5), b.compare(Big(4)), ordered(b, Big(1)))
+```
+
+```output
+against a long against a real Less Greater
+```
+
+**Two no call could tell apart are refused**, by the rule two of the type's own overloads are, and a
+trait's `Self` reads as the type. The refusal is at the trait's member and notes the type's own:
+
+```sysl
+trait Join
+    join(self, other: Self) -> string
+
+struct Word
+    text: string
+
+    join(self, other: Word) -> string = self.text + other.text
+
+impl Join for Word
+    join(self, other: Self) -> string = self.text + " " + other.text
+
+print(Word("a").join(Word("b")))
+```
+
+```error
+type 'Word' already has a member named 'join' of its own, and 'Join' gives it one with parameters this one could not be told from — a call passing 1 argument would fit both
+```
+
+A default the block leaves alone is refused the same way at the same parameters, and a **property**
+shares its name with no method, being read with no arguments to tell the two apart. A field shares
+its name with no member at all.
+
+Scope still decides before the arguments do: the trait's member is in the set where the trait can be
+named, as above, and the type's own wherever the type is.
+
 ## The two dispatch strategies
 
 A trait can be used in two ways, and choosing between them is the main decision whenever

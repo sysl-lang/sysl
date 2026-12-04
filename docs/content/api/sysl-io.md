@@ -403,7 +403,8 @@ function bounded on `ReadAt` hands `S::Error` back unchanged; one that wants its
 through `?` takes a `*ReadAt[Error = E]` instead, which fixes the type.
 
 `extent` is "size" under another name because `File` already has an inherent `size` answering a
-`long`, and a trait member may not share a name with an inherent one.
+`long`, and a trait's member of a type's own member's name and parameters is one no call could
+tell from it.
 
 | Member | Signature | Description |
 |---|---|---|

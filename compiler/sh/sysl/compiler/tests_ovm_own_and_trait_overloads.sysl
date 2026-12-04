@@ -1,0 +1,436 @@
+module sh.sysl.compiler
+@tests
+
+// **A type's own members and the members of the traits it implements form ONE overload set**
+// (`reference/traits.md § A type's own member and a trait's share a name`): a trait's member of a
+// name the type already uses for one of its own steps aside to a suffix of its own, a call on the
+// value weighs both by the overload rule, and a bound or an object still reaches the trait's alone.
+// Two no call could tell apart are refused where the trait's arrives.
+//
+// The axes: what the trait contributes (a member the block writes, an `override` of a default, a
+// default the block leaves alone, an associated function, a property); how many traits share the
+// name (one, two); where the type's own member is written (the body, an `impl` naming no trait);
+// the subject (a plain struct, a generic struct, a conditional block); how the call reaches it
+// (directly at each overload, through a bound, through an object, through the type's name); the
+// type's own member's reach (public, file-private from another module); and the refusals
+// (indistinguishable from a written member, from a default, a property beside a method either way).
+// Not covered: a call trait (`Fn`), whose `call` stays refused beside a type's own (`tests_closure_edge`),
+// and a field, which stays refused beside any member of its name (`tests_itt_iterate_trait`).
+
+// gmp's shape: the type's own `compare` against a `long` and a `real`, and `Ord`'s against itself.
+private ovm_gmp() -> string = raw"""
+    struct N derives Eq, PartialOrd
+        v: int
+
+        compare(self, other: long) -> string = "long"
+        compare(self, other: real) -> string = "real"
+
+    impl Ord for N
+        override compare(self, rhs: N) -> Order =
+            if self.v < rhs.v then Order.Less elif self.v > rhs.v then Order.Greater else Order.Equal
+
+    three[T: Ord](a: T, b: T) -> Order = a.compare(b)
+    """
+
+@test("own overloads and Ord's overridden compare are one set, each reached by its arguments")
+ovm_gmp_shape_each_called_directly()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(ovm_gmp() + raw"""
+        val n = N(3)
+        print(n.compare(long(2)), n.compare(2.5), n.compare(N(2)), n.compare(N(4)))
+        """), "long real Greater Less\n")
+
+@test("a body bounded by Ord reaches the trait's compare, never the type's own")
+ovm_gmp_shape_through_a_bound()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(ovm_gmp() + raw"""
+        print(three(N(1), N(2)), three(N(2), N(2)), N(1) < N(2), N(3) >= N(2))
+        """), "Less Equal true true\n")
+
+@test("a default the block leaves alone joins the set beside the type's own overload")
+ovm_provided_default_beside_own()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Greet
+            greet(self) -> string = "trait"
+
+        struct P
+            greet(self, n: int) -> string = s"own $n"
+
+        impl Greet for P
+
+        hi[T: Greet](x: T) -> string = x.greet()
+
+        print(P().greet(), P().greet(2), hi(P()))
+        """), "trait own 2 trait\n")
+
+@test("two traits and the type's own member contribute one name, each told by its arguments")
+ovm_two_traits_and_own()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait A
+            f(self, x: int) -> string
+
+        trait B
+            f(self, x: string) -> string
+
+        struct Q
+            f(self) -> string = "own"
+
+        impl Q
+            f(self, x: bool) -> string = "own block"
+
+        impl A for Q
+            f(self, x: int) -> string = "A"
+
+        impl B for Q
+            f(self, x: string) -> string = "B"
+
+        via_a[T: A](x: T) -> string = x.f(1)
+        via_b[T: B](x: T) -> string = x.f("s")
+
+        val q = Q()
+        print(q.f(), q.f(true), q.f(1), q.f("s"), via_a(q), via_b(q))
+        """), "own own block A B A B\n")
+
+@test("an object of the trait reaches the trait's member, not the type's own of its name")
+ovm_through_an_object()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Show
+            show(self) -> string
+
+        struct R
+            show(self, n: int) -> string = "own"
+
+        impl Show for R
+            show(self) -> string = "trait"
+
+        val s: &Show = R()
+        print(s.show(), R().show(1), R().show())
+        """), "trait own trait\n")
+
+@test("an associated function of the trait and the type's own of one name, through a bound and the type")
+ovm_associated_functions()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Make
+            make() -> Self
+
+        struct M
+            v: int
+
+            make(v: int) -> M = M(v)
+
+        impl Make for M
+            make() -> M = M(7)
+
+        made[T: Make]() -> T = T.make()
+
+        print(M.make(3).v, M.make().v, made[M]().v)
+        """), "3 7 7\n")
+
+// A member filed under a suffix is still named as written: in an argument's refusal, an arity's,
+// and a body's result.
+@test("a trait's member beside the type's own is named as written in every refusal")
+ovm_named_as_written()
+    if !azb_ready() then return
+
+    val decls = raw"""
+        trait Make
+            make() -> Self
+            twin(self, n: int) -> int
+
+        struct M
+            v: int
+
+            make(v: int, w: int) -> M = M(v + w)
+            twin(self) -> int = 1
+
+        """
+
+    azb_refused_without(azb_main(decls + raw"""
+        impl Make for M
+            make() -> M = M(7)
+            twin(self, n: int) -> int = n
+
+        print(M.make(1, 2, 3).v)
+        """), ["M.make"], ["make.2"])
+
+    azb_refused_without(azb_main(decls + raw"""
+        impl Make for M
+            make() -> M = M(7)
+            twin(self, n: int) -> int = n
+
+        print(M(1).twin("a"))
+        """), ["'M.twin'"], ["twin.2"])
+
+    azb_refused_without(azb_main(decls + raw"""
+        impl Make for M
+            make() -> M = M(7)
+            twin(self, n: int) -> int = "no"
+
+        print(M(1).twin(2))
+        """), ["function 'M.twin' should return int, but its body yields string"], ["twin.2"])
+end ovm_named_as_written
+
+@test("a conditional block's member joins a generic type's own overloads")
+ovm_conditional_block_on_a_generic_type()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Tag
+            tag(self) -> string
+
+        impl Tag for int
+            tag(self) -> string = "int"
+
+        struct Box[T]
+            v: T
+
+            tag(self, prefix: string) -> string = prefix
+
+        impl[T: Tag] Tag for Box[T]
+            tag(self) -> string = "box of " + self.v.tag()
+
+        tagged[T: Tag](x: T) -> string = x.tag()
+
+        val b = Box(1)
+        print(b.tag(), b.tag("p"), tagged(b), Box("s").tag("q"))
+        """), "box of int p box of int q\n")
+
+@test("a generic type's own member written at its parameter beside a trait's at a fixed type")
+ovm_generic_type_parameter_beside_a_fixed_type()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Named
+            put(self, x: string) -> string
+
+        struct G[T]
+            v: T
+
+            put(self, x: T) -> string = "own"
+
+        impl[T] Named for G[T]
+            put(self, x: string) -> string = "trait"
+
+        print(G(1).put(2), G(1).put("a"))
+        """), "own trait\n")
+
+    // At `G[string]` both take a string, and the overload rule has nothing to rank them by.
+    azb_refused(azb_main(raw"""
+        trait Named
+            put(self, x: string) -> string
+
+        struct G[T]
+            v: T
+
+            put(self, x: T) -> string = "own"
+
+        impl[T] Named for G[T]
+            put(self, x: string) -> string = "trait"
+
+        print(G("s").put("a"))
+        """), ["is ambiguous here"])
+end ovm_generic_type_parameter_beside_a_fixed_type
+
+// The one-element query fx34 asked for on a collection: the type's own `contains` of one element,
+// and a trait's `contains` of a run, as `Buf` and a byte search would give one type both.
+@test("a collection's own one-element contains and a trait's run contains are one set")
+ovm_one_element_and_run_queries()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Runs[T]
+            contains(self, run: []const T) -> bool
+
+        struct Bag[E: Eq]
+            items: [3]E
+
+            contains(self, x: E) -> bool = self.items[0] == x || self.items[1] == x || self.items[2] == x
+
+        impl[E: Eq] Runs[E] for Bag[E]
+            contains(self, run: []const E) -> bool = run.len == 2 && self.items[0] == run[0] && self.items[1] == run[1]
+
+        val b = Bag([1, 2, 3])
+        val r: []const int = [1, 2]
+        print(b.contains(2), b.contains(9), b.contains(r))
+        """), "true false true\n")
+
+// A private overload is no candidate where it cannot be named (`tests_pov_private_overload`), so the
+// call outside meets the trait's alone, which it names as written -- never by the suffix it is filed
+// under.
+@test("a file-private own overload is no candidate in another module, and the trait's still is")
+ovm_private_own_overload_from_another_module()
+    if !azb_ready() then return
+
+    val lib = raw"""
+        module shapes
+
+        trait Area
+            area(self) -> int
+
+        struct Sq
+            n: int
+
+            private area(self, scale: int) -> int = self.n * self.n * scale
+            twice(self) -> int = self.area(2)
+
+        impl Area for Sq
+            area(self) -> int = self.n * self.n
+        """
+
+    azb_prints([("shapes", "shapes.sysl", lib), ("", "main.sysl", raw"""
+        import shapes.{Sq, Area}
+
+        print(Sq(3).area(), Sq(3).twice())
+        """)], "9 18\n")
+
+    azb_refused_without([("shapes", "shapes.sysl", lib), ("", "main.sysl", raw"""
+        import shapes.{Sq, Area}
+
+        print(Sq(3).area(2))
+        """)], ["method 'shapes.Sq.area' takes 0 arguments, but 1 argument was given"], ["area.2"])
+end ovm_private_own_overload_from_another_module
+
+// Scope decides before the arguments do (`member_call.sysl`'s `chosen_member`): a trait the file
+// names nothing of is reached only where nothing the file CAN name has the name -- and the type's own
+// member is always nameable. So importing the trait is what puts its member in the set.
+@test("a trait the file does not name joins the set once it is imported")
+ovm_unimported_trait()
+    if !azb_ready() then return
+
+    val lib = raw"""
+        module shapes
+
+        trait Area
+            area(self) -> int
+
+        struct Sq
+            n: int
+
+            area(self, scale: int) -> int = self.n * self.n * scale
+
+        impl Area for Sq
+            area(self) -> int = self.n * self.n
+        """
+
+    azb_prints([("shapes", "shapes.sysl", lib), ("", "main.sysl", raw"""
+        import shapes.{Sq, Area}
+
+        print(Sq(3).area(), Sq(3).area(2))
+        """)], "9 18\n")
+
+    azb_refused([("shapes", "shapes.sysl", lib), ("", "main.sysl", raw"""
+        import shapes.Sq
+
+        print(Sq(3).area())
+        """)], ["method 'shapes.Sq.area' takes 1 argument, but 0 arguments were given"])
+end ovm_unimported_trait
+
+@test("the trait's block may be written before the type, and the set is the same")
+ovm_block_written_first()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        trait Show
+            show(self) -> string
+
+        impl Show for S
+            show(self) -> string = "trait"
+
+        struct S
+            show(self, n: int) -> string = "own"
+
+        print(S().show(), S().show(1))
+        """), "trait own\n")
+
+// -- the refusals ----------------------------------------------------------------------------------
+
+@test("an override at the type's own member's parameters is refused, naming both")
+ovm_refused_against_an_override()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        struct N derives Eq, PartialOrd
+            v: int
+
+            compare(self, other: N) -> int = self.v - other.v
+
+        impl Ord for N
+            override compare(self, rhs: Self) -> Order = Order.Equal
+
+        print(N(1).compare(N(2)))
+        """), ["type 'N' already has a member named 'compare' of its own, and 'Ord' gives it one with " +
+               "parameters this one could not be told from — a call passing 1 argument would fit both",
+               "previously declared at"])
+
+@test("a default at the type's own member's parameters is refused, naming both")
+ovm_refused_against_a_default()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        trait Greet
+            greet(self, n: int) -> string = "trait"
+
+        struct P
+            greet(self, n: int) -> string = "own"
+
+        impl Greet for P
+
+        print(P().greet(1))
+        """), ["type 'P' already has a member named 'greet' of its own, and 'Greet' gives it one with " +
+               "parameters this one could not be told from — a call passing 1 argument would fit both",
+               "previously declared at"])
+
+@test("a trait's member written at the type's own parameters is refused, Self or the name alike")
+ovm_refused_written_alike()
+    if !azb_ready() then return
+
+    for spelled in ["Self", "W"]
+        azb_refused(azb_main("trait Join\n    join(self, other: Self) -> string\n" +
+                             "struct W\n    join(self, other: W) -> string = \"own\"\n" +
+                             s"impl Join for W\n    join(self, other: $spelled) -> string = \"trait\"\n" +
+                             "print(W().join(W()))\n"),
+                    ["type 'W' already has a member named 'join' of its own, and 'Join' gives it one " +
+                     "with parameters this one could not be told from"])
+
+@test("a property beside a method of its name is refused, whichever is the type's own")
+ovm_refused_property()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        trait Sized
+            size -> int
+
+        struct K
+            size(self, x: int) -> int = x
+
+        impl Sized for K
+            size -> int = 1
+
+        print(K().size(2))
+        """), ["type 'K' already has a member named 'size' of its own, and 'Sized' gives it one — a " +
+               "property is read with no arguments to tell the two apart"])
+
+    azb_refused(azb_main(raw"""
+        trait Measure
+            size(self, x: int) -> int
+
+        struct K
+            size -> int = 1
+
+        impl Measure for K
+            size(self, x: int) -> int = x
+
+        print(K().size)
+        """), ["type 'K' already has a member named 'size' of its own, and 'Measure' gives it one — a " +
+               "property is read with no arguments to tell the two apart"])
+end ovm_refused_property

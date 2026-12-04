@@ -332,7 +332,14 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     // `debug(x)` and a `T: Debug` bound reach the supplied one through the trait.
     if nth == 1 && supplied_aside(a, home, tr, block) then nth = 2
 
-    while held_by_another(a, tr, home.key, key.unwrap(), call_trait, suffix_of(nth))
+    // **A type's own member of one of the trait's names is no collision either**: the two are one
+    // overload set (`reference/traits.md § A type's own member and a trait's share a name`), so the
+    // block steps aside to a suffix nobody holds, the type's own keeps the written name, and a bound
+    // or an object still reaches the trait's through the suffix the implementation records. Which of
+    // the two a call means is the overload rule's, and two no call could tell apart are refused where
+    // the trait's arrives (`hoist_members.sysl`'s `own_member_clash`).
+    while held_by_another(a, tr, home.key, key.unwrap(), call_trait, suffix_of(nth)) ||
+          held_by_own(a, tr, home.key, call_trait, suffix_of(nth))
         nth += 1
 
     home.alt = if nth == 1 then "" else s".$nth"
@@ -958,6 +965,25 @@ private held_by_another(a: &Analysis, tr: TraitDecl, owner: string, trait_key: s
 
     false
 end held_by_another
+
+// Whether one of the trait's member names, at this suffix, is a member the type has **of its own** --
+// its body's, or an `impl` naming no trait's -- which leaves the suffix taken for the same reason
+// another trait's member does. A call trait's member stays where it is: the call syntax reaches it
+// by its name alone, so a type's own member of that name is refused beside it as before.
+private held_by_own(a: &Analysis, tr: TraitDecl, owner: string, call_trait: bool, alt: string) -> bool
+    if call_trait then return false
+
+    for item in tr.methods
+        if own_member_at(a, owner, item.name + alt) then return true
+
+    for d in tr.derives
+        if own_member_at(a, owner, d.member.name + alt) then return true
+
+    false
+end held_by_own
+
+private own_member_at(a: &Analysis, owner: string, filed: string) -> bool =
+    has_member_at(a, owner, filed) && a.tables.members.from_trait.get(member_key_of(owner, filed)).is_none()
 
 // Whether a block is a supplied `Debug` whose member's name the type already uses for something of
 // its own. A `Debug` somebody wrote is never moved aside: it collides as any trait's member does.

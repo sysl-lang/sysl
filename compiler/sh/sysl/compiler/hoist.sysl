@@ -1645,8 +1645,11 @@ overlapping(d: FuncDecl, other: FuncDecl) -> bool =
     overlapping_lists(d.params, d.variadic, other.params, other.variadic)
 
 // The same question asked of two parameter lists, which is all an `extern` has to be asked about.
+//
+// `self_text`, where given, is how the type the two belong to is written, and a `Self` in either list
+// is read as it: a trait's member says `Self` where a type's own says the type's name.
 overlapping_lists(ps: Buf[Param], variadic: bool, others: Buf[Param],
-                          other_variadic: bool) -> bool
+                          other_variadic: bool, self_text: string = "") -> bool
     val lo = max_usize2(required(ps), required(others))
     val hi = min_usize2(accepted(ps, variadic), accepted(others, other_variadic))
 
@@ -1655,10 +1658,38 @@ overlapping_lists(ps: Buf[Param], variadic: bool, others: Buf[Param],
     val n = min_usize2(lo, min_usize2(ps.len(), others.len()))
 
     for i in 0..<n
-        if type_text(ps[i].typ) != type_text(others[i].typ) then return false
+        if self_read(type_text(ps[i].typ), self_text) != self_read(type_text(others[i].typ), self_text)
+            return false
 
     true
 end overlapping_lists
+
+// A written type with each `Self` in it spelled as `self_text`, and unchanged where that is empty.
+private self_read(text: string, self_text: string) -> string
+    if self_text == "" || !text.contains("Self") then return text
+
+    val b = text.bytes
+    var out = ""
+    var start: usize = 0
+    var i: usize = 0
+
+    // Each cut is at an ASCII byte, so every piece is whole characters.
+    while i < b.len
+        if bytes_at(text, i, "Self") && (i == 0 || !name_byte(b[i - 1])) &&
+           (i + 4 == b.len || !name_byte(b[i + 4]))
+            out = out + text[start..<i] + self_text
+            i += 4
+            start = i
+        else
+            i += 1
+        end if
+
+    out + text[start..]
+end self_read
+
+private name_byte(b: u8) -> bool =
+    (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z')) || (b >= u8('0') && b <= u8('9')) ||
+    b == u8('_')
 
 private required(ps: Buf[Param]) -> usize
     var n: usize = 0
