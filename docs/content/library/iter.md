@@ -84,6 +84,8 @@ Each answers a named struct holding its source **by value**: `map` a `MapIter`, 
 | `peekable()` | the walk with `peek()`, the next element without passing it |
 | `inspect(f)` | every element unchanged, handed to `f` first |
 | `rev()` | the walk from the back (a `Back` cursor's) |
+| `dedup()` | `where Self::Item: Eq`; each run of equal neighbours once, by its first |
+| `merge(other)`, `union`, `intersection`, `difference`, `symmetric_difference` | two **sorted** walks read side by side ([below](#sorted-walks)) |
 
 ```sysl
 import sysl.buf.Buf
@@ -142,6 +144,7 @@ print(c.take(3).sum(), calls)
 | `sum()`, `product()` | `where Self::Item: Add + Zero` / `Mul + One`; `zero()` and `one()` for an empty walk |
 | `is_sorted()`, `is_sorted_by(lt)` | whether no element is less than the one before it |
 | `eq_iter(other)` | the same elements, in the same order, ending together |
+| `is_subset(other)` | over two **sorted** walks: whether every value of this one is in `other` ([below](#sorted-walks)) |
 | `collect()` | the collection the context asks for (below) |
 
 A consumer takes the cursor **by value**, so it drains a copy, as a `for` does: a cursor counted is
@@ -161,6 +164,69 @@ Some((0, b)) Some((1, c))
 4 30 0
 true true
 ```
+
+## Sorted walks
+
+Six members read **two sorted walks side by side**: a sorted slice's or `Buf`'s `iter()`, a
+`Range`, a sorted `Deque` or `List`, or any chain whose answers come in order. They are lazy merges:
+each `next` compares the two heads and passes the smaller on, keeps it, or drops it. `Item` must be
+`Ord`.
+
+| member | answers |
+|---|---|
+| `a.merge(b)` | every element of both, in order |
+| `a.union(b)` | every value in either |
+| `a.intersection(b)` | the values in both |
+| `a.difference(b)` | the values of `a` that are not in `b` |
+| `a.symmetric_difference(b)` | the values in one and not the other |
+| `a.is_subset(b)` | whether every value of `a` is in `b`, stopping at the first that is not |
+
+**On a tie the left walk's element is the one answered**, and the right's is passed over with it.
+That is visible for a type whose order reads only part of it, and it means a merge of two runs of a
+stable order stays stable. Where a value repeats, these are the multiset forms. A value held `m`
+times on the left and `n` times on the right is answered `m + n` times by `merge`, `max(m, n)` times
+by `union`, `min(m, n)` by `intersection`, `m - n` (or not at all) by `difference`, and `|m - n|` by
+`symmetric_difference`. `is_subset` asks for each value at least as many times on the right.
+
+```sysl
+import sysl.buf.Buf
+
+val a = [1, 2, 2, 4, 6][..]
+val b = [2, 3, 4, 4][..]
+
+print(a.iter().merge(b.iter()).collect[Buf[int]]())
+print(a.iter().union(b.iter()).collect[Buf[int]]())
+print(a.iter().intersection(b.iter()).collect[Buf[int]]())
+print(a.iter().difference(b.iter()).collect[Buf[int]]())
+print(a.iter().symmetric_difference(b.iter()).collect[Buf[int]]())
+print((1..2).is_subset(a.iter()), (2..4).is_subset(a.iter()))
+```
+
+```output
+[1, 2, 2, 2, 3, 4, 4, 4, 6]
+[1, 2, 2, 3, 4, 4, 6]
+[2, 4]
+[1, 2, 6]
+[1, 2, 3, 4, 6]
+true false
+```
+
+`dedup()` answers each run of equal neighbours once. On a sorted walk that is each value once, and
+on any walk it drops only repeats that sit next to each other. The answers are themselves walks, so
+a chain goes on from them:
+
+```sysl
+print((0..<10).filter(x -> x % 2 == 0).union((0..<10).filter(x -> x % 3 == 0)).count())
+print([1, 1, 2, 1, 1][..].iter().dedup().sum(), [4, 4, 4][..].iter().dedup().count())
+```
+
+```output
+7
+4 1
+```
+
+Nothing checks that a walk is sorted. Checking would cost a comparison per element that the merge
+does not need, and the answer for an unsorted walk is unspecified.
 
 ## `Back`: a walk from either end
 

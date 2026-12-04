@@ -1,0 +1,239 @@
+module sysl.seq
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Deque, list_of}
+import sysl.rand.{Rng, rng}
+
+// The merge-walks over two sorted walks (`library/iter.md § Sorted walks`): `merge`, `union`,
+// `intersection`, `difference`, `symmetric_difference`, `is_subset`, and `dedup` over one walk.
+//
+// **The oracle is counting.** Inputs are sorted random draws from five values, so every value
+// repeats: each operation's answer must be sorted, and must hold each value the multiset number of
+// times -- `m + n` for a merge, `max(m, n)` for a union, `min(m, n)` for an intersection, `m - n`
+// floored at 0 for a difference, `|m - n|` for a symmetric difference. Every pair of lengths 0…12
+// is run, so either side empty, both empty, all equal and one side exhausted first are among them.
+//
+// **Ties are told apart by `Tag`**, whose order reads only `k`: the answers on a tie must be the
+// left's elements, in the left's order. Axes beyond that: the cursor each side is (a `Buf`'s `iter`,
+// a `Range`, a `Deque`'s and a `List`'s walk, one kind on each side); a set operation drained by a
+// consumer other than `collect` (`count`, `sum`); `dedup` on a walk of elements with a destructor.
+//
+// Cells skipped, with the reason: an unsorted input -- outside the contract, and its answer is
+// unspecified; `Set`'s walk -- a hash set walks in table order, which is not sorted.
+
+private random_sorted(r: *Rng, n: usize) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for _ in 0..<n
+        out.push(int(r.range(0, 5)))
+
+    out.sort_stable()
+    out
+
+private count_of(b: Buf[int], v: int) -> usize
+    var n: usize = 0
+
+    for x in b
+        if x == v then n += 1
+
+    n
+
+private at_most(a: usize, b: usize) -> usize = if a < b then a else b
+private at_least(a: usize, b: usize) -> usize = if a > b then a else b
+private less(a: usize, b: usize) -> usize = if a > b then a - b else 0
+
+// Every pair of sorted inputs of lengths 0…12, from one fixed seed.
+private each_pair(f: (Buf[int], Buf[int]) -> unit)
+    var r = rng(0xc73, 3)
+
+    for na in 0usize..12
+        for nb in 0usize..12
+            f(random_sorted(&r, na), random_sorted(&r, nb))
+
+// Whether `got` is sorted and holds each value `want(m, n)` times, for `m` and `n` its counts in `a`
+// and `b`.
+private counts_agree(got: Buf[int], a: Buf[int], b: Buf[int], want: (usize, usize) -> usize) -> bool
+    if !got.iter().is_sorted() then return false
+
+    var total: usize = 0
+
+    for v in 0..<5
+        val n = want(count_of(a, v), count_of(b, v))
+
+        if count_of(got, v) != n then return false
+        total += n
+
+    total == got.len()
+
+@test("merge holds every element of both, in order")
+merge_counts()
+    each_pair((a, b) ->
+        val got: Buf[int] = a.iter().merge(b.iter()).collect()
+
+        assert(counts_agree(got, a, b, (m, n) -> m + n))
+        assert_eq(a.iter().merge(b.iter()).size_hint(), (a.len() + b.len(), Some(a.len() + b.len()))))
+
+@test("union holds each value as often as the side holding it more")
+union_counts()
+    each_pair((a, b) ->
+        val got: Buf[int] = a.iter().union(b.iter()).collect()
+
+        assert(counts_agree(got, a, b, (m, n) -> at_least(m, n))))
+
+@test("intersection holds each value as often as the side holding it less")
+intersection_counts()
+    each_pair((a, b) ->
+        val got: Buf[int] = a.iter().intersection(b.iter()).collect()
+
+        assert(counts_agree(got, a, b, (m, n) -> at_most(m, n))))
+
+@test("difference holds each value as often as the left has it beyond the right")
+difference_counts()
+    each_pair((a, b) ->
+        val got: Buf[int] = a.iter().difference(b.iter()).collect()
+
+        assert(counts_agree(got, a, b, (m, n) -> less(m, n))))
+
+@test("symmetric_difference holds each value as often as one side has it beyond the other")
+symmetric_difference_counts()
+    each_pair((a, b) ->
+        val got: Buf[int] = a.iter().symmetric_difference(b.iter()).collect()
+
+        assert(counts_agree(got, a, b, (m, n) -> less(m, n) + less(n, m))))
+
+@test("is_subset answers whether the difference is empty, both ways round")
+is_subset_counts()
+    each_pair((a, b) ->
+        var fits = true
+
+        for v in 0..<5
+            if count_of(a, v) > count_of(b, v) then fits = false
+
+        assert_eq(a.iter().is_subset(b.iter()), fits)
+        assert(a.iter().is_subset(a.iter()))
+        assert(buf[int]().iter().is_subset(b.iter())))
+
+@test("every answer's size hint bounds what it answers")
+set_op_size_hints()
+    each_pair((a, b) ->
+        for (hint, n) in [(a.iter().union(b.iter()).size_hint(), a.iter().union(b.iter()).count()),
+                          (a.iter().intersection(b.iter()).size_hint(), a.iter().intersection(b.iter()).count()),
+                          (a.iter().difference(b.iter()).size_hint(), a.iter().difference(b.iter()).count()),
+                          (a.iter().symmetric_difference(b.iter()).size_hint(), a.iter().symmetric_difference(b.iter()).count()),
+                          (a.iter().dedup().size_hint(), a.iter().dedup().count())]
+            assert(hint.0 <= n)
+            assert(hint.1.is_none() || n <= hint.1.unwrap()))
+
+// -- ties: the left's element is answered ---------------------------------------------------------
+
+struct Tag
+    k: int
+    side: int
+
+impl Eq for Tag
+    eq(self, rhs: Tag) -> bool = self.k == rhs.k
+
+impl Ord for Tag
+    lt(self, rhs: Tag) -> bool = self.k < rhs.k
+
+private sides(it: Buf[Tag]) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for t in it
+        out.push(t.k * 10 + t.side)
+
+    out
+
+@test("on a tie every operation answers the left's element, and a merge the left's first")
+ties_answer_the_left()
+    val a = [Tag(1, 0), Tag(2, 0), Tag(2, 0), Tag(4, 0)][..]
+    val b = [Tag(2, 1), Tag(3, 1), Tag(4, 1), Tag(4, 1)][..]
+
+    assert_eq(sides(a.iter().merge(b.iter()).collect()).view(), [10, 20, 20, 21, 31, 40, 41, 41][..])
+    assert_eq(sides(a.iter().union(b.iter()).collect()).view(), [10, 20, 20, 31, 40, 41][..])
+    assert_eq(sides(a.iter().intersection(b.iter()).collect()).view(), [20, 40][..])
+    assert_eq(sides(a.iter().difference(b.iter()).collect()).view(), [10, 20][..])
+    assert_eq(sides(a.iter().symmetric_difference(b.iter()).collect()).view(), [10, 20, 31, 41][..])
+    assert_eq(sides(b.iter().intersection(a.iter()).collect()).view(), [21, 41][..])
+
+// -- every cursor kind ----------------------------------------------------------------------------
+
+@test("the set operations over a Buf, a Range, a Deque and a List, mixed on the two sides")
+set_ops_every_cursor()
+    val xs = [1, 2, 2, 5, 8][..]
+    var b: Buf[int] = buf()
+
+    for x in xs
+        b.push(x)
+
+    val d: Deque[int] = xs.iter().collect()
+    val l = list_of(xs)
+
+    assert_eq(b.iter().union(2..<6).collect[Buf[int]]().view(), [1, 2, 2, 3, 4, 5, 8][..])
+    assert_eq((2..<6).intersection(d.walk()).collect[Buf[int]]().view(), [2, 5][..])
+    assert_eq(l.walk().difference(0..<3).collect[Buf[int]]().view(), [2, 5, 8][..])
+    assert_eq(d.walk().symmetric_difference(l.walk()).count(), 0)
+    assert_eq(l.walk().merge(b.iter()).sum(), 36)
+    assert((2..<3).is_subset(l.walk()))
+    assert(!(2..<4).is_subset(d.walk()))
+    assert_eq((0..<5).union(3..<9).count(), 9)
+    assert_eq((0..<5).intersection(3..<9).sum(), 7)
+end set_ops_every_cursor
+
+@test("a set operation chains on: its answer is a walk like any other")
+set_op_in_a_chain()
+    val got: Buf[int] = (0..<10).filter(x -> x % 2 == 0).union((0..<10).filter(x -> x % 3 == 0)).map(x -> x * 10).collect()
+
+    assert_eq(got.view(), [0, 20, 30, 40, 60, 80, 90][..])
+
+// -- dedup ----------------------------------------------------------------------------------------
+
+@test("dedup answers each run's first, over every length of a sorted walk")
+lazy_dedup_counts()
+    var r = rng(0xd3d, 5)
+
+    for n in 0usize..30
+        val a = random_sorted(&r, n)
+        val got: Buf[int] = a.iter().dedup().collect()
+        var want: Buf[int] = buf()
+
+        for x in a
+            if want.len() == 0 || want[want.len() - 1] != x then want.push(x)
+
+        assert_eq(got.view(), want.view())
+end lazy_dedup_counts
+
+@test("dedup of an unsorted walk drops only adjacent repeats, and of all equal answers one")
+lazy_dedup_shapes()
+    assert_eq([1, 1, 2, 1, 1][..].iter().dedup().collect[Buf[int]]().view(), [1, 2, 1][..])
+    assert_eq([4, 4, 4][..].iter().dedup().count(), 1)
+    assert_eq((0..<0).dedup().count(), 0)
+    assert_eq((0..<5).dedup().count(), 5)
+
+private var held_drops: int = 0
+
+struct HeldTag
+    k: int
+
+impl Drop for HeldTag
+    drop(self)
+        held_drops += 1
+
+impl Eq for HeldTag
+    eq(self, rhs: HeldTag) -> bool = self.k == rhs.k
+
+private dedup_held() -> usize
+    var b: Buf[&HeldTag] = buf()
+
+    for k in [1, 1, 2, 2, 2, 3]
+        b.push(HeldTag(k))
+
+    b.iter().dedup().count()
+
+@test("dedup over elements with a destructor shares them and drops each once, with its buffer")
+lazy_dedup_drops()
+    val before = held_drops
+
+    assert_eq(dedup_held(), 3)
+    assert_eq(held_drops, before + 6)

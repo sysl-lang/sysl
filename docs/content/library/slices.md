@@ -429,6 +429,29 @@ print(is_sorted(xs), is_sorted_by(xs, (a, b) -> b < a))
 false true
 ```
 
+Each also comes in a `_by_key` form, which orders by what a function makes of each element:
+`sort_by_key`, `sort_stable_by_key` and `is_sorted_by_key`. The key is worked out at each comparison
+rather than once per element. Keeping a table of keys would take storage, and nothing here allocates,
+so a key that is costly to compute is better stored beside its element and sorted with `sort_by`. On
+ties, a stable sort by key keeps the elements in the order they came in:
+
+```sysl
+import sysl.slices.{sort_stable_by_key, is_sorted_by_key}
+
+var xs = [(2, "b"), (1, "x"), (2, "a"), (1, "y")]
+var scratch = [(0, ""); 4]
+
+print(sort_stable_by_key(xs, scratch, p -> p.0))
+print(xs)
+print(is_sorted_by_key(xs, p -> p.0))
+```
+
+```output
+true
+[(1, x), (1, y), (2, b), (2, a)]
+true
+```
+
 **Which one you want is a real question.** `sort` is faster and says nothing about equal elements;
 `sort_stable` promises their order survives. That only matters for a type whose equality does not mean
 identity — a record ordered on one field — and when it matters, it matters a great deal.
@@ -497,6 +520,147 @@ is unspecified rather than wrong in some particular way.
 reach for on a slice ordered by anything but `<` — searching with an order the slice was not sorted
 by is the mistake the paragraph above describes, and it is easiest to make when the sort took a
 comparison and the search did not.
+
+`binary_search_by_key` searches a slice sorted by a key for a key. `partition_point` is the search
+underneath both of them. It takes a slice in which every element that passes a test comes before
+every element that fails it, and answers where the failures start. `binary_search` is
+`partition_point` with the test "less than the value":
+
+```sysl
+import sysl.slices.{binary_search_by_key, partition_point}
+
+var xs = [(1, "a"), (3, "b"), (3, "c"), (8, "d")]
+
+print(binary_search_by_key(xs, 3, p -> p.0))
+print(binary_search_by_key(xs, 5, p -> p.0))
+print(partition_point(xs, p -> p.0 < 4))
+```
+
+```output
+(true, 1)
+(false, 3)
+3
+```
+
+## Rearranging in place
+
+Every function in this section works in the slice it is given and moves elements by **exchanging**
+them. So the slice afterwards holds the same elements, in another order. An element with a
+destructor is never copied and never lost.
+
+`partition` moves the elements that pass a test to the front and answers how many passed: the index
+where the two groups meet. It is **unstable**, so neither group keeps its order. `is_partitioned`
+asks whether a slice is already split that way, which is what `partition_point` needs:
+
+```sysl
+import sysl.slices.{partition, is_partitioned}
+
+var xs = [1, 2, 3, 4, 5, 6]
+val evens = partition(xs, x -> x % 2 == 0)
+
+print(evens, is_partitioned(xs, x -> x % 2 == 0))
+print(xs[..<evens])
+```
+
+```output
+3 true
+[2, 4, 6]
+```
+
+`dedup` keeps the first element of each run of equal neighbours and answers the new length. On a
+sorted slice that leaves each value once. A slice cannot shrink, so the elements taken out are still
+there, from the new length on, in no particular order. A caller that owns the storage drops them,
+and [`Buf.dedup()`](/library/buf/) truncates to the new length for you. `dedup_by` takes the test
+for "the same", and it is asked about the last element **kept** and the next one, so a run is
+measured against its first element. `dedup_by_key` compares keys:
+
+```sysl
+import sysl.slices.{dedup, dedup_by}
+
+var xs = [1, 1, 2, 3, 3, 3, 1]
+val n = dedup(xs)
+
+print(xs[..<n])
+
+var ys = [1, 2, 3, 4, 10]
+val m = dedup_by(ys, (kept, next) -> next - kept <= 1)
+
+print(ys[..<m])
+```
+
+```output
+[1, 2, 3, 1]
+[1, 3, 10]
+```
+
+`rotate_left(xs, k)` moves every element `k` places toward the front, and the first `k` wrap around
+to the back. `rotate_right` moves them toward the back. Each does it with three reversals and no
+storage of its own. A `k` of 0 or of the length changes nothing. A `k` past the length traps before
+anything moves, as a subscript past the end does:
+
+```sysl
+import sysl.slices.{rotate_left, rotate_right}
+
+var xs = [1, 2, 3, 4, 5]
+
+rotate_left(xs, 2)
+print(xs)
+rotate_right(xs, 3)
+print(xs)
+```
+
+```output
+[3, 4, 5, 1, 2]
+[5, 1, 2, 3, 4]
+```
+
+## Merging two sorted slices
+
+`merge(a, b, out)` writes every element of two sorted slices into `out`, in order. As with
+`sort_stable`, the caller supplies the storage. It answers `false` and writes nothing when `out` is
+shorter than the two together, and it leaves any slots past them alone. Where an element of `a` and
+an element of `b` tie, **`a`'s comes first**, so merging two runs of a stable sort keeps the result
+stable. `merge_by` takes the order:
+
+```sysl
+import sysl.slices.merge
+
+val a = [1, 4, 9]
+val b = [2, 4, 5]
+var out = [0; 7]
+
+print(merge(a, b, out[..<5]))
+print(merge(a, b, out), out)
+```
+
+```output
+false
+true [1, 2, 4, 4, 5, 9, 0]
+```
+
+## The least and the greatest
+
+`min` and `max` answer the element itself, or `None` for an empty slice. `min_index` and
+`max_index` answer where it is. `min` answers the **first** of several equal least elements and
+`max` the **last** of several equal greatest ones, as [`Iterate`'s](/library/iter/) do. On a slice
+sorted stably, then, they are its first and last elements. `max_index` answers the first, because
+what it answers is a place. Each has a `_by` and a `_by_key` form:
+
+```sysl
+import sysl.slices.{min, max, min_by_key, max_by_key}
+
+val xs = [(3, "a"), (1, "b"), (3, "c"), (1, "d")]
+
+print(min(xs), max(xs))
+print(min_by_key(xs, p -> p.0), max_by_key(xs, p -> p.0))
+print(min([0][..<0]))
+```
+
+```output
+Some((1, b)) Some((3, c))
+Some((1, b)) Some((3, c))
+None
+```
 
 ## Adding a slice up
 

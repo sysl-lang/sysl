@@ -1,0 +1,145 @@
+module sysl.buf
+@tests
+
+// The allocating forms of the generic algorithms (`library/buf.md`): `Buf.dedup()`, which truncates
+// to what `slices.dedup` keeps; `Buf.sort_stable()`, which brings its own scratch; and `sorted(xs)`,
+// a sorted copy. Each is asserted at a plain element type and at one with a destructor (`&Held`),
+// whose drops are counted: an element taken out by `dedup` is dropped once, the scratch `sort_stable`
+// copied is given back, and `sorted` leaves the caller's elements shared, not lost.
+
+private var held_drops: int = 0
+
+struct Held
+    k: int
+    tag: int
+
+impl Drop for Held
+    drop(self)
+        held_drops += 1
+
+impl Eq for Held
+    eq(self, rhs: Held) -> bool = self.k == rhs.k
+
+impl Ord for Held
+    lt(self, rhs: Held) -> bool = self.k < rhs.k
+
+// A buffer of `Held`s with these keys, tagged by position.
+private held_of(keys: []const int) -> Buf[&Held]
+    var b: Buf[&Held] = buf()
+
+    for i in 0..<keys.len
+        b.push(Held(keys[i], int(i)))
+
+    b
+
+private tags(b: Buf[&Held]) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for h in b
+        out.push(h.tag)
+
+    out
+
+@test("Buf.dedup truncates to each run's first, empties and singles included")
+buf_dedup_plain()
+    var b: Buf[int] = buf()
+
+    for x in [1, 1, 2, 3, 3, 3, 1]
+        b.push(x)
+
+    b.dedup()
+    assert_eq(b.view(), [1, 2, 3, 1][..])
+
+    var e: Buf[int] = buf()
+
+    e.dedup()
+    assert_eq(e.len(), 0)
+
+    e.push(5)
+    e.push(5)
+    e.dedup()
+    assert_eq(e.view(), [5][..])
+end buf_dedup_plain
+
+// One scope, so the drops counted after it are every element's.
+private dedup_held() -> Buf[int]
+    var b = held_of([1, 1, 2, 2, 2, 3][..])
+
+    b.dedup()
+    tags(b)
+
+@test("Buf.dedup of elements with a destructor drops each removed one once, and the kept ones at the end")
+buf_dedup_drops()
+    val before = held_drops
+    val kept = dedup_held()
+
+    assert_eq(kept.view(), [0, 2, 5][..])
+    assert_eq(held_drops, before + 6)
+
+@test("Buf.sort_stable keeps tied elements in the order they had, at every shape")
+buf_sort_stable()
+    for keys in [[3, 1, 2, 1, 3, 1][..], [1, 2, 3][..], [3, 2, 1][..], [4, 4, 4][..], [9][..], [0][..<0]]
+        val b = held_of(keys)
+
+        b.sort_stable()
+
+        for i in 1..<b.len()
+            assert(b[i - 1].k <= b[i].k)
+            if b[i - 1].k == b[i].k then assert(b[i - 1].tag < b[i].tag)
+
+    val b = held_of([3, 1, 2, 1, 3, 1][..])
+
+    b.sort_stable()
+    assert_eq(tags(b).view(), [1, 3, 5, 2, 0, 4][..])
+end buf_sort_stable
+
+private sort_held(n: int) -> usize
+    var keys: Buf[int] = buf()
+
+    for i in 0..<n
+        keys.push((i * 7) % 5)
+
+    val b = held_of(keys.view())
+
+    b.sort_stable()
+    b.len()
+
+@test("Buf.sort_stable gives its scratch back: every element dropped once, the copies none")
+buf_sort_stable_drops()
+    val before = held_drops
+
+    assert_eq(sort_held(20), 20)
+    assert_eq(held_drops, before + 20)
+
+@test("sorted answers a stable sorted copy and leaves its argument as it was")
+sorted_copy()
+    val xs = [5, 1, 4, 1, 0]
+    val s = sorted(xs[..])
+
+    assert_eq(s, [0, 1, 1, 4, 5][..])
+    assert_eq(xs[..], [5, 1, 4, 1, 0][..])
+    assert_eq(sorted([0][..<0]).len, 0)
+
+    val b = held_of([2, 1, 2, 1][..])
+    val t = sorted(b.view())
+    var order: Buf[int] = buf()
+
+    for h in t
+        order.push(h.tag)
+
+    assert_eq(order.view(), [1, 3, 0, 2][..])
+    assert_eq(tags(b).view(), [0, 1, 2, 3][..])
+end sorted_copy
+
+private sorted_held() -> int
+    val b = held_of([3, 2, 1][..])
+    val t = sorted(b.view())
+
+    t[0].k
+
+@test("sorted of elements with a destructor shares them: each dropped once when both are gone")
+sorted_drops()
+    val before = held_drops
+
+    assert_eq(sorted_held(), 1)
+    assert_eq(held_drops, before + 3)

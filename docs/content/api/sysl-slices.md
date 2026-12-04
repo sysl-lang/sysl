@@ -28,7 +28,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max_index`](#max_index) [`min_index`](#min_index) [`reverse`](#reverse) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
 
 ## Constants
 
@@ -138,6 +138,15 @@ unspecified rather than wrong in some particular way.
 const binary_search_by[T](xs: []const T, x: T, lt: (T, T) -> bool) -> (bool, usize)
 ```
 
+### `binary_search_by_key`
+
+```sysl
+const binary_search_by_key[T, K: Ord](xs: []const T, k: K, key: T -> K) -> (bool, usize)
+```
+
+`binary_search` of a slice sorted by each element's `key`, for the key `k`: whether an element
+has that key, and the index of the first that does or of where one would go.
+
 ### `contains`
 
 ```sysl
@@ -226,6 +235,34 @@ copy_exact(dst: []u8, src: []const u8) -> bool
 
 The same over bytes, reaching `memmove` through the byte `copy` beside it.
 
+### `dedup`
+
+```sysl
+const dedup[T: Eq](xs: []T) -> usize
+```
+
+Each run of equal adjacent elements cut to its first, in place, answering the new length: the
+elements kept are `xs[..<n]`, in the order they had. On a sorted slice that leaves each value
+once. **The slots from `n` on hold the elements taken out**, in no particular order -- a caller
+that owns the storage drops them (`Buf.dedup()` truncates to `n`).
+
+### `dedup_by`
+
+```sysl
+const dedup_by[T](xs: []T, same: (T, T) -> bool) -> usize
+```
+
+`dedup` with `same` saying whether two elements are repeats. It is asked of the last element
+kept and the next one along, in that order, so a run is measured against its first element.
+
+### `dedup_by_key`
+
+```sysl
+const dedup_by_key[T, K: Eq](xs: []T, key: T -> K) -> usize
+```
+
+`dedup` of the runs whose elements have equal keys.
+
 ### `dot`
 
 ```sysl
@@ -306,6 +343,16 @@ raw layer, or to find out whether over-sizing the storage was needed at all. **A
 assumed here too**, though this one is a remainder rather than a mask, so a value that is not one
 answers a real question about divisibility rather than nonsense.
 
+### `is_partitioned`
+
+```sysl
+const is_partitioned[T](xs: []const T, p: T -> bool) -> bool
+```
+
+Whether every element for which `p` answers `true` comes before every element for which it
+answers `false` -- what `partition` leaves, and what `partition_point` asks of its slice. An empty
+slice is partitioned, and so is one whose elements all answer alike.
+
 ### `is_sorted`
 
 ```sysl
@@ -320,6 +367,14 @@ postcondition, which is what the tests assert against.
 ```sysl
 const is_sorted_by[T](xs: []const T, lt: (T, T) -> bool) -> bool
 ```
+
+### `is_sorted_by_key`
+
+```sysl
+const is_sorted_by_key[T, K: Ord](xs: []const T, key: T -> K) -> bool
+```
+
+Whether the elements' keys are in order: no key less than the one before it.
 
 ### `last_index_of`
 
@@ -341,6 +396,32 @@ The last occurrence at or after `from` -- the backward search over the same suff
 which elements are being looked at and disagree only on which end they answer from, and a `from`
 past the end answers `None` from either.
 
+### `max`
+
+```sysl
+const max[T: Ord](xs: []const T) -> Option[T]
+```
+
+The greatest element, or `None`; **the last** of several equal ones, as `Iterate.max` answers, so
+the `min` and `max` of a slice sorted stably are its first and last elements. (`max_index` answers
+the first, which is a place rather than a value.)
+
+### `max_by`
+
+```sysl
+const max_by[T](xs: []const T, lt: (T, T) -> bool) -> Option[T]
+```
+
+The greatest element under `lt`; the last of several equal ones.
+
+### `max_by_key`
+
+```sysl
+const max_by_key[T, K: Ord](xs: []const T, key: T -> K) -> Option[T]
+```
+
+The element whose `key` is greatest; the last of several equal ones.
+
 ### `max_index`
 
 ```sysl
@@ -350,6 +431,52 @@ const max_index[T: Ord](xs: []const T) -> Option[usize]
 Where the largest element is, or `None`. Ties go to the first, as above -- written `xs[best] <
 xs[i]` rather than `xs[i] > xs[best]` so that an equal element does not displace the one already
 held.
+
+### `merge`
+
+```sysl
+const merge[T: Ord](a: []const T, b: []const T, out: []T) -> bool
+```
+
+Two sorted slices merged into `out`, which the caller supplies: every element of both, in order,
+written to `out[0..<a.len + b.len]`. **Where an element of `a` and one of `b` tie, `a`'s comes
+first**, so merging two runs of a stable sort keeps it stable.
+
+Answers `false` and writes nothing when `out` is shorter than `a.len + b.len`; slots past that
+length are left as they were. `out` must not overlap `a` or `b`.
+
+### `merge_by`
+
+```sysl
+const merge_by[T](a: []const T, b: []const T, out: []T, lt: (T, T) -> bool) -> bool
+```
+
+`merge` under the order `lt`.
+
+### `min`
+
+```sysl
+const min[T: Ord](xs: []const T) -> Option[T]
+```
+
+The least element, or `None` for an empty slice; **the first** of several equal ones. The value
+where `min_index` answers its place, and the answer `xs.iter().min()` gives.
+
+### `min_by`
+
+```sysl
+const min_by[T](xs: []const T, lt: (T, T) -> bool) -> Option[T]
+```
+
+The least element under `lt`; the first of several equal ones.
+
+### `min_by_key`
+
+```sysl
+const min_by_key[T, K: Ord](xs: []const T, key: T -> K) -> Option[T]
+```
+
+The element whose `key` is least; the first of several equal ones.
 
 ### `min_index`
 
@@ -364,6 +491,29 @@ subscript away, and a caller that wanted to *modify* the extreme element could n
 from a copy. Ties go to the **first**, which is the same choice `min` makes and for the same
 reason: for a type whose equality does not mean identity, which of two indistinguishable values
 comes back is something a caller can observe.
+
+### `partition`
+
+```sysl
+const partition[T](xs: []T, p: T -> bool) -> usize
+```
+
+The elements for which `p` answers `true` moved before those for which it answers `false`, in
+place, answering how many answered `true` -- the index of the split. **Unstable**: neither side
+keeps the order it had. `p` is asked once per element.
+
+### `partition_point`
+
+```sysl
+const partition_point[T](xs: []const T, p: T -> bool) -> usize
+```
+
+The index of the first element for which `p` is false, in a slice **partitioned** by `p`: every
+element answering `true` before every element answering `false`. That is the index of the split,
+`xs.len` when every element answers `true`, and 0 when none does. It asks `p` O(log n) times.
+
+`binary_search` is this with `p` asking "less than the value". Nothing checks that the slice is
+partitioned; the answer for one that is not is some index in `0..=xs.len`.
 
 ### `reverse`
 
@@ -384,6 +534,29 @@ where the block loop runs at least twice; a shorter slice costs less by elements
 setup saves. Every other element type takes the element loop, a counted one included, so what is
 written and in what order is the same as before for it. The answer is the same either way, and
 both paths fold where a constant asks for one.
+
+### `rotate_left`
+
+```sysl
+const rotate_left[T](xs: []T, k: usize)
+```
+
+The elements turned `k` places toward the front, in place: what was at `k` is at 0, and the first
+`k` elements are at the end in the order they had. `k` may be 0 or `xs.len`, which change nothing;
+a `k` past the length traps, as a subscript past the end does.
+
+**Three reversals**: each half turned around, then the whole. Every element is written twice and
+nothing needs storage of its own.
+
+### `rotate_right`
+
+```sysl
+const rotate_right[T](xs: []T, k: usize)
+```
+
+The elements turned `k` places toward the back: what was at `xs.len - k` is at 0, and the last
+`k` elements are at the front in the order they had. `k` past the length traps, as in
+`rotate_left`. The same three reversals, the whole first.
 
 ### `sort`
 
@@ -408,6 +581,16 @@ caller who cares wants `sort_stable`, which says so in its name.
 const sort_by[T](xs: []T, lt: (T, T) -> bool)
 ```
 
+### `sort_by_key`
+
+```sysl
+const sort_by_key[T, K: Ord](xs: []T, key: T -> K)
+```
+
+The slice in order of each element's `key`, in place and unstable, as `sort` is. The key is
+worked out at every comparison rather than once per element: nothing here may allocate the room a
+table of keys would take, so a key that is costly to compute wants `sort_by` over stored keys.
+
 ### `sort_stable`
 
 ```sysl
@@ -429,6 +612,15 @@ O(log n) frames for the same result.
 ```sysl
 const sort_stable_by[T](xs: []T, scratch: []T, lt: (T, T) -> bool) -> bool
 ```
+
+### `sort_stable_by_key`
+
+```sysl
+const sort_stable_by_key[T, K: Ord](xs: []T, scratch: []T, key: T -> K) -> bool
+```
+
+`sort_stable` in order of each element's `key`: elements whose keys tie keep the order they were
+given in. `false`, with nothing changed, when `scratch` is shorter than `xs`.
 
 ### `split_at`
 
