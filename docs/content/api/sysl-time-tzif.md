@@ -54,7 +54,7 @@ none, answers past its end with the last type, which is all it says.
 
 ## Index
 
-[`abbrev_at`](#abbrev_at) [`is_dst_at`](#is_dst_at) [`offset_at`](#offset_at) [`parse`](#parse) [`TzifError`](#tziferror) [`Zone`](#zone) [Display for TzifError](#display-for-tziferror)
+[`abbrev_at`](#abbrev_at) [`is_dst_at`](#is_dst_at) [`offset_at`](#offset_at) [`parse`](#parse) [`TzifError`](#tziferror) [`Zone`](#zone) [Display for TzifError](#display-for-tziferror) [Display for Zone](#display-for-zone)
 
 ## Functions
 
@@ -152,3 +152,12 @@ A zone, as a view of the bytes it was decoded from.
 ```sysl
 impl Display for TzifError
 ```
+
+### Display for Zone
+
+```sysl
+impl Display for Zone
+```
+
+A zone shows as how many transitions it lists, `Zone(transitions: 236)`, rather than as the file's
+bytes and the offsets into them.

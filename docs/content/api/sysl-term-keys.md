@@ -37,7 +37,7 @@ arrives with the next keystroke, which is what every terminal program does when 
 
 ## Index
 
-[`key_decoder`](#key_decoder) [`Key`](#key) [`KeyDecoder`](#keydecoder)
+[`key_decoder`](#key_decoder) [`Key`](#key) [`KeyDecoder`](#keydecoder) [Display for KeyDecoder](#display-for-keydecoder)
 
 ## Functions
 
@@ -102,3 +102,13 @@ that byte's own key.
 | `pause` | `pause(*self)` | The input went quiet: whatever is half read is answered as what it is so far. |
 | `next` | `next(*self) -> Option[Key]` | The next finished key, oldest first. |
 | `partial` | `partial(self) -> bool` | Whether a key has been started and not finished, which is when a reader should wait a little before calling `pause`. |
+
+## Implementations
+
+### Display for KeyDecoder
+
+```sysl
+impl Display for KeyDecoder
+```
+
+A decoder shows as its name: the state of an escape sequence part-way through is its own.

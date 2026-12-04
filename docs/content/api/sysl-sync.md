@@ -20,7 +20,7 @@ them exactly as much as a hosted one that shares it with a thread.
 
 ## Index
 
-[`load_relaxed`](#load_relaxed) [`spin_hint`](#spin_hint) [`store_relaxed`](#store_relaxed) [`Atomic`](#atomic) [`Guarded`](#guarded) [`IrqLock`](#irqlock) [`Ordering`](#ordering) [`SeqLock`](#seqlock) [`SpinLock`](#spinlock) [`Lock`](#lock) [Lock for IrqLock](#lock-for-irqlock) [Lock for SpinLock](#lock-for-spinlock)
+[`load_relaxed`](#load_relaxed) [`spin_hint`](#spin_hint) [`store_relaxed`](#store_relaxed) [`Atomic`](#atomic) [`Guarded`](#guarded) [`IrqLock`](#irqlock) [`Ordering`](#ordering) [`SeqLock`](#seqlock) [`SpinLock`](#spinlock) [`Lock`](#lock) [Display for Guarded[L, T]](#display-for-guardedl-t) [Display for IrqLock](#display-for-irqlock) [Display for SeqLock[T]](#display-for-seqlockt) [Lock for IrqLock](#lock-for-irqlock) [Lock for SpinLock](#lock-for-spinlock)
 
 ## Functions
 
@@ -355,6 +355,32 @@ that never waits -- one that masks interrupts on a single processor -- answers `
 | `release` | `release(*self)` |  |
 
 ## Implementations
+
+### Display for Guarded[L, T]
+
+```sysl
+impl[L: Lock, T] Display for Guarded[L, T]
+```
+
+A guarded value shows as its name: the value may be read only under the lock, which a rendering
+does not take.
+
+### Display for IrqLock
+
+```sysl
+impl Display for IrqLock
+```
+
+A lock shows as its name: the interrupt state it saved is the processor's, not text of its own.
+
+### Display for SeqLock[T]
+
+```sysl
+impl[T: Plain] Display for SeqLock[T]
+```
+
+A sequence lock shows as its name: the value may be read only through `read`, which retries a torn
+copy, and a rendering does not retry.
 
 ### Lock for IrqLock
 

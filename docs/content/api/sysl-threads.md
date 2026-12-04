@@ -43,7 +43,7 @@ compiler says so at the call (`reference/memory.md § @crossing`).
 
 ## Index
 
-[`DEFAULT_STACK`](#default_stack) [`barrier`](#barrier) [`channel`](#channel) [`current`](#current) [`scope`](#scope) [`scope_in`](#scope_in) [`spawn`](#spawn) [`spawn_on`](#spawn_on) [`tls_place`](#tls_place) [`tls_room`](#tls_room) [`yield_now`](#yield_now) [`Barrier`](#barrier-1) [`Channel`](#channel-1) [`Condvar`](#condvar) [`Mutex`](#mutex) [`Scope`](#scope-1) [`ScopedThread`](#scopedthread) [`ScopeSlot`](#scopeslot) [`SleepLock`](#sleeplock) [`SlotScope`](#slotscope) [`Thread`](#thread) [Lock for SleepLock](#lock-for-sleeplock)
+[`DEFAULT_STACK`](#default_stack) [`barrier`](#barrier) [`channel`](#channel) [`current`](#current) [`scope`](#scope) [`scope_in`](#scope_in) [`spawn`](#spawn) [`spawn_on`](#spawn_on) [`tls_place`](#tls_place) [`tls_room`](#tls_room) [`yield_now`](#yield_now) [`Barrier`](#barrier-1) [`Channel`](#channel-1) [`Condvar`](#condvar) [`Mutex`](#mutex) [`Scope`](#scope-1) [`ScopedThread`](#scopedthread) [`ScopeSlot`](#scopeslot) [`SleepLock`](#sleeplock) [`SlotScope`](#slotscope) [`Thread`](#thread) [Display for Barrier](#display-for-barrier) [Display for Channel[T]](#display-for-channelt) [Display for Condvar](#display-for-condvar) [Display for Mutex[T]](#display-for-mutext) [Display for Scope](#display-for-scope) [Display for ScopedThread[R]](#display-for-scopedthreadr) [Display for ScopeSlot](#display-for-scopeslot) [Display for SleepLock](#display-for-sleeplock) [Display for SlotScope](#display-for-slotscope) [Display for Thread](#display-for-thread) [Lock for SleepLock](#lock-for-sleeplock)
 
 ## Constants
 
@@ -561,6 +561,92 @@ keeps its storage for the rest of the program.
 | `join` | `join(self) -> bool` | Waits for the thread to finish, and answers whether it was waited for. |
 
 ## Implementations
+
+### Display for Barrier
+
+```sysl
+impl Display for Barrier
+```
+
+A barrier shows as how many threads it waits for, `Barrier(n: 4)`: the counters beside that change
+under the reader.
+
+### Display for Channel[T]
+
+```sysl
+impl[T] Display for Channel[T]
+```
+
+A channel shows as its name: what it holds may be read only under its lock, which a rendering does
+not take.
+
+### Display for Condvar
+
+```sysl
+impl Display for Condvar
+```
+
+A condition variable shows as its name: its counters change under the reader and mean nothing out
+of their protocol.
+
+### Display for Mutex[T]
+
+```sysl
+impl[T] Display for Mutex[T]
+```
+
+A mutex shows as its name: what it protects may be read only under the lock, which a rendering
+does not take, so it is not shown.
+
+### Display for Scope
+
+```sysl
+impl Display for Scope
+```
+
+A scope shows as its name: the threads it waits for are behind its lock.
+
+### Display for ScopedThread[R]
+
+```sysl
+impl[R] Display for ScopedThread[R]
+```
+
+A scoped thread shows as its name: its answer is behind a lock until it is joined.
+
+### Display for ScopeSlot
+
+```sysl
+impl Display for ScopeSlot
+```
+
+A slot shows as how many bytes of room it lends a thread, `ScopeSlot(room: 4096)`, rather than as
+the bytes.
+
+### Display for SleepLock
+
+```sysl
+impl Display for SleepLock
+```
+
+A lock shows as its name. Its state word is the lock's own business and changes under the reader.
+
+### Display for SlotScope
+
+```sysl
+impl Display for SlotScope
+```
+
+A slot scope shows as how many slots it has, `SlotScope(slots: 4)`, rather than as their storage.
+
+### Display for Thread
+
+```sysl
+impl Display for Thread
+```
+
+A thread shows as its id, `Thread(id 4242)`: the word and storage beside it are `join`'s to give
+back, not text of its own.
 
 ### Lock for SleepLock
 

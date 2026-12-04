@@ -30,7 +30,7 @@ generator cannot drag an operating system in behind it.
 
 ## Index
 
-[`rng`](#rng) [`Rng`](#rng-1)
+[`rng`](#rng) [`Rng`](#rng-1) [Display for Rng](#display-for-rng)
 
 ## Functions
 
@@ -76,3 +76,14 @@ thing rather than an accident -- it is how a simulation replays a branch from a 
 | `range` | `range(*self, lo: i64, hi: i64) -> i64` | A uniform value in `[lo, hi)`, empty when `hi` is not above `lo`. |
 | `unit` | `unit(*self) -> real` | A uniform value in `[0, 1)`, from **53** bits. |
 | `shuffle` | `shuffle[T](*self, xs: []T)` | The elements rearranged, every permutation equally likely. |
+
+## Implementations
+
+### Display for Rng
+
+```sysl
+impl Display for Rng
+```
+
+A generator shows as its name: its state is what the next numbers are made from, and printing it
+would be printing them.

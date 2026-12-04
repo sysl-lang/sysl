@@ -17,7 +17,7 @@ literal in a test, and nothing in it has to be written twice.
 
 ## Index
 
-[`bytes_at`](#bytes_at) [`bytes_at_most`](#bytes_at_most) [`bytes_reader`](#bytes_reader) [`bytes_reader_at_most`](#bytes_reader_at_most) [`bytes_writer`](#bytes_writer) [`console_lines`](#console_lines) [`fd_reader`](#fd_reader) [`find_byte`](#find_byte) [`line_text`](#line_text) [`lines`](#lines) [`lines_ending`](#lines_ending) [`read_all`](#read_all) [`read_all_text`](#read_all_text) [`read_exact`](#read_exact) [`read_exact_at`](#read_exact_at) [`slice_at`](#slice_at) [`slice_at_most`](#slice_at_most) [`stdin`](#stdin) [`write_all_at`](#write_all_at) [`BytesAt`](#bytesat) [`BytesReader`](#bytesreader) [`BytesWriter`](#byteswriter) [`FdReader`](#fdreader) [`LineEnding`](#lineending) [`Lines`](#lines-1) [`MemoryError`](#memoryerror) [`SliceAt`](#sliceat) [`Positioned`](#positioned) [`ReadAt`](#readat) [`Reader`](#reader) [`WriteAt`](#writeat) [Fallible for BytesReader](#fallible-for-bytesreader) [Fallible for BytesWriter](#fallible-for-byteswriter) [Fallible for FdReader](#fallible-for-fdreader) [Iterate for Lines](#iterate-for-lines) [Positioned for BytesAt](#positioned-for-bytesat) [Positioned for SliceAt](#positioned-for-sliceat) [ReadAt for BytesAt](#readat-for-bytesat) [ReadAt for SliceAt](#readat-for-sliceat) [Reader for BytesReader](#reader-for-bytesreader) [Reader for FdReader](#reader-for-fdreader) [WriteAt for SliceAt](#writeat-for-sliceat) [Writer for BytesWriter](#writer-for-byteswriter)
+[`bytes_at`](#bytes_at) [`bytes_at_most`](#bytes_at_most) [`bytes_reader`](#bytes_reader) [`bytes_reader_at_most`](#bytes_reader_at_most) [`bytes_writer`](#bytes_writer) [`console_lines`](#console_lines) [`fd_reader`](#fd_reader) [`find_byte`](#find_byte) [`line_text`](#line_text) [`lines`](#lines) [`lines_ending`](#lines_ending) [`read_all`](#read_all) [`read_all_text`](#read_all_text) [`read_exact`](#read_exact) [`read_exact_at`](#read_exact_at) [`slice_at`](#slice_at) [`slice_at_most`](#slice_at_most) [`stdin`](#stdin) [`write_all_at`](#write_all_at) [`BytesAt`](#bytesat) [`BytesReader`](#bytesreader) [`BytesWriter`](#byteswriter) [`FdReader`](#fdreader) [`LineEnding`](#lineending) [`Lines`](#lines-1) [`MemoryError`](#memoryerror) [`SliceAt`](#sliceat) [`Positioned`](#positioned) [`ReadAt`](#readat) [`Reader`](#reader) [`WriteAt`](#writeat) [Display for BytesAt](#display-for-bytesat) [Display for BytesReader](#display-for-bytesreader) [Display for BytesWriter](#display-for-byteswriter) [Display for Lines](#display-for-lines) [Display for SliceAt](#display-for-sliceat) [Fallible for BytesReader](#fallible-for-bytesreader) [Fallible for BytesWriter](#fallible-for-byteswriter) [Fallible for FdReader](#fallible-for-fdreader) [Iterate for Lines](#iterate-for-lines) [Positioned for BytesAt](#positioned-for-bytesat) [Positioned for SliceAt](#positioned-for-sliceat) [ReadAt for BytesAt](#readat-for-bytesat) [ReadAt for SliceAt](#readat-for-sliceat) [Reader for BytesReader](#reader-for-bytesreader) [Reader for FdReader](#reader-for-fdreader) [WriteAt for SliceAt](#writeat-for-sliceat) [Writer for BytesWriter](#writer-for-byteswriter)
 
 ## Functions
 
@@ -508,6 +508,44 @@ says there is nothing to do, which is true of memory and of any store whose writ
 | `sync` | `sync(*self) -> Result[unit, Self::Error]` |  |
 
 ## Implementations
+
+### Display for BytesAt
+
+```sysl
+impl Display for BytesAt
+```
+
+A store shows as its size, `BytesAt(len: 512)`, rather than as the bytes it is over.
+
+### Display for BytesReader
+
+```sysl
+impl Display for BytesReader
+```
+
+A reader shows as how many bytes it has left, `BytesReader(left: 3)`, rather than as the bytes.
+
+### Display for BytesWriter
+
+```sysl
+impl Display for BytesWriter
+```
+
+A writer shows as how many bytes it holds, `BytesWriter(len: 3)`, rather than as the bytes.
+
+### Display for Lines
+
+```sysl
+impl Display for Lines
+```
+
+A line reader shows as its name: its chunk of buffered input is the reader's, not text of its own.
+
+### Display for SliceAt
+
+```sysl
+impl Display for SliceAt
+```
 
 ### Fallible for BytesReader
 

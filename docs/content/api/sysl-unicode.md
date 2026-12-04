@@ -44,7 +44,7 @@ opted into. Width is inherited; case mapping is asked for.
 
 ## Index
 
-[`category`](#category) [`fold`](#fold) [`grapheme_count`](#grapheme_count) [`graphemes_of`](#graphemes_of) [`is_alpha`](#is_alpha) [`is_digit`](#is_digit) [`is_lower`](#is_lower) [`is_mark`](#is_mark) [`is_space`](#is_space) [`is_upper`](#is_upper) [`is_valid`](#is_valid) [`normalize`](#normalize) [`simple_fold`](#simple_fold) [`to_lower`](#to_lower) [`to_title`](#to_title) [`to_upper`](#to_upper) [`unicode_version`](#unicode_version) [`Category`](#category-1) [`Form`](#form) [`Graphemes`](#graphemes) [Iterate for Graphemes](#iterate-for-graphemes)
+[`category`](#category) [`fold`](#fold) [`grapheme_count`](#grapheme_count) [`graphemes_of`](#graphemes_of) [`is_alpha`](#is_alpha) [`is_digit`](#is_digit) [`is_lower`](#is_lower) [`is_mark`](#is_mark) [`is_space`](#is_space) [`is_upper`](#is_upper) [`is_valid`](#is_valid) [`normalize`](#normalize) [`simple_fold`](#simple_fold) [`to_lower`](#to_lower) [`to_title`](#to_title) [`to_upper`](#to_upper) [`unicode_version`](#unicode_version) [`Category`](#category-1) [`Form`](#form) [`Graphemes`](#graphemes) [Display for Graphemes](#display-for-graphemes) [Iterate for Graphemes](#iterate-for-graphemes)
 
 ## Functions
 
@@ -371,6 +371,14 @@ expression halfway through would.
 | `offset` | `offset -> usize` | Where the cursor is, in bytes from the start of the run it was made over -- the same property `Chars` carries, and for the same reason: a `for` walks a copy, so a program that needs the offset drives the cursor by hand. |
 
 ## Implementations
+
+### Display for Graphemes
+
+```sysl
+impl Display for Graphemes
+```
+
+A cursor shows as where it is, in bytes, `Graphemes(at: 3)`, as `Chars` does.
 
 ### Iterate for Graphemes
 

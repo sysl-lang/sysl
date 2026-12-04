@@ -49,7 +49,7 @@ so leaving them out costs a later release nothing.
 
 ## Index
 
-[`max_unix_path`](#max_unix_path) [`ipv4`](#ipv4) [`ipv6`](#ipv6) [`peer_closed`](#peer_closed) [`resolve`](#resolve) [`resolve_passive`](#resolve_passive) [`socket`](#socket) [`timed_out`](#timed_out) [`udp_socket`](#udp_socket) [`unix`](#unix) [`unix_connect`](#unix_connect) [`unix_listen`](#unix_listen) [`would_block`](#would_block) [`Address`](#address) [`Family`](#family) [`PeerCredentials`](#peercredentials) [`Shutdown`](#shutdown) [`Socket`](#socket-1) [`UdpSocket`](#udpsocket) [`UnixAddress`](#unixaddress) [`UnixListener`](#unixlistener) [Display for Address](#display-for-address) [Display for UnixAddress](#display-for-unixaddress)
+[`max_unix_path`](#max_unix_path) [`ipv4`](#ipv4) [`ipv6`](#ipv6) [`peer_closed`](#peer_closed) [`resolve`](#resolve) [`resolve_passive`](#resolve_passive) [`socket`](#socket) [`timed_out`](#timed_out) [`udp_socket`](#udp_socket) [`unix`](#unix) [`unix_connect`](#unix_connect) [`unix_listen`](#unix_listen) [`would_block`](#would_block) [`Address`](#address) [`Family`](#family) [`PeerCredentials`](#peercredentials) [`Shutdown`](#shutdown) [`Socket`](#socket-1) [`UdpSocket`](#udpsocket) [`UnixAddress`](#unixaddress) [`UnixListener`](#unixlistener) [Display for Address](#display-for-address) [Display for Socket](#display-for-socket) [Display for UdpSocket](#display-for-udpsocket) [Display for UnixAddress](#display-for-unixaddress) [Display for UnixListener](#display-for-unixlistener)
 
 ## Constants
 
@@ -407,6 +407,18 @@ So that printing one says where it is rather than how it is stored: `127.0.0.1:8
 `[::1]:8080` -- the brackets are not decoration, a v6 address having colons in it, so `::1:8080`
 cannot be read apart. It is the form the URL syntax settled on.
 
+### Display for Socket
+
+```sysl
+impl Display for Socket
+```
+
+### Display for UdpSocket
+
+```sysl
+impl Display for UdpSocket
+```
+
 ### Display for UnixAddress
 
 ```sysl
@@ -414,3 +426,9 @@ impl Display for UnixAddress
 ```
 
 So that printing one prints the path.
+
+### Display for UnixListener
+
+```sysl
+impl Display for UnixListener
+```

@@ -32,7 +32,7 @@ no failure had happened.
 
 ## Index
 
-[`ErrorTraceSites`](#errortracesites) [`clear_error_trace`](#clear_error_trace) [`error_trace`](#error_trace) [`print_error_trace`](#print_error_trace) [`use_error_trace`](#use_error_trace) [`ErrorSite`](#errorsite) [`ErrorTrace`](#errortrace) [`ErrorTraceStore`](#errortracestore) [`ErrorTraceWalk`](#errortracewalk) [Iterate for ErrorTraceWalk](#iterate-for-errortracewalk) [Walk for ErrorTrace](#walk-for-errortrace)
+[`ErrorTraceSites`](#errortracesites) [`clear_error_trace`](#clear_error_trace) [`error_trace`](#error_trace) [`print_error_trace`](#print_error_trace) [`use_error_trace`](#use_error_trace) [`ErrorSite`](#errorsite) [`ErrorTrace`](#errortrace) [`ErrorTraceStore`](#errortracestore) [`ErrorTraceWalk`](#errortracewalk) [Display for ErrorSite](#display-for-errorsite) [Display for ErrorTrace](#display-for-errortrace) [Display for ErrorTraceStore](#display-for-errortracestore) [Display for ErrorTraceWalk](#display-for-errortracewalk) [Iterate for ErrorTraceWalk](#iterate-for-errortracewalk) [Walk for ErrorTrace](#walk-for-errortrace)
 
 ## Constants
 
@@ -149,6 +149,41 @@ struct ErrorTraceWalk
 The cursor `for site in trace` walks.
 
 ## Implementations
+
+### Display for ErrorSite
+
+```sysl
+impl Display for ErrorSite
+```
+
+A site shows as the text it was recorded as, `file:line:col in function` -- the line `main`'s
+report prints for it -- with ` in function` left off where the site names none.
+
+### Display for ErrorTrace
+
+```sysl
+impl Display for ErrorTrace
+```
+
+A trace shows as how many sites it kept, `ErrorTrace(len: 3)`, rather than as their addresses;
+`print_error_trace` is the one that writes them out.
+
+### Display for ErrorTraceStore
+
+```sysl
+impl Display for ErrorTraceStore
+```
+
+A store shows as its name: what is in it is reached only through the trace functions while it is
+current.
+
+### Display for ErrorTraceWalk
+
+```sysl
+impl Display for ErrorTraceWalk
+```
+
+A cursor shows as how many sites it has yet to yield, `ErrorTraceWalk(left: 2)`.
 
 ### Iterate for ErrorTraceWalk
 

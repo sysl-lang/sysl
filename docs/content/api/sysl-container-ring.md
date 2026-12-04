@@ -50,7 +50,7 @@ was filled with, so a slot outside the live run is always an empty one.
 
 ## Index
 
-[`inline`](#inline) [`inline_ring`](#inline_ring) [`ring`](#ring) [`Inline`](#inline-1) [`InlineCursor`](#inlinecursor) [`InlineRing`](#inlinering) [`InlineRingCursor`](#inlineringcursor) [`Ring`](#ring-1) [`RingCursor`](#ringcursor) [Index for Inline[T, N]](#index-for-inlinet-n) [Index for InlineRing[T, N]](#index-for-inlineringt-n) [Index for Ring[T]](#index-for-ringt) [IndexSet for Inline[T, N]](#indexset-for-inlinet-n) [IndexSet for InlineRing[T, N]](#indexset-for-inlineringt-n) [IndexSet for Ring[T]](#indexset-for-ringt) [Iterate for InlineCursor[T, N]](#iterate-for-inlinecursort-n) [Iterate for InlineRingCursor[T, N]](#iterate-for-inlineringcursort-n) [Iterate for RingCursor[T]](#iterate-for-ringcursort) [Walk for Inline[T, N]](#walk-for-inlinet-n) [Walk for InlineRing[T, N]](#walk-for-inlineringt-n) [Walk for Ring[T]](#walk-for-ringt)
+[`inline`](#inline) [`inline_ring`](#inline_ring) [`ring`](#ring) [`Inline`](#inline-1) [`InlineCursor`](#inlinecursor) [`InlineRing`](#inlinering) [`InlineRingCursor`](#inlineringcursor) [`Ring`](#ring-1) [`RingCursor`](#ringcursor) [Display for Inline[T, N]](#display-for-inlinet-n) [Display for InlineCursor[T, N]](#display-for-inlinecursort-n) [Display for InlineRing[T, N]](#display-for-inlineringt-n) [Display for InlineRingCursor[T, N]](#display-for-inlineringcursort-n) [Display for Ring[T]](#display-for-ringt) [Display for RingCursor[T]](#display-for-ringcursort) [Index for Inline[T, N]](#index-for-inlinet-n) [Index for InlineRing[T, N]](#index-for-inlineringt-n) [Index for Ring[T]](#index-for-ringt) [IndexSet for Inline[T, N]](#indexset-for-inlinet-n) [IndexSet for InlineRing[T, N]](#indexset-for-inlineringt-n) [IndexSet for Ring[T]](#indexset-for-ringt) [Iterate for InlineCursor[T, N]](#iterate-for-inlinecursort-n) [Iterate for InlineRingCursor[T, N]](#iterate-for-inlineringcursort-n) [Iterate for RingCursor[T]](#iterate-for-ringcursort) [Walk for Inline[T, N]](#walk-for-inlinet-n) [Walk for InlineRing[T, N]](#walk-for-inlineringt-n) [Walk for Ring[T]](#walk-for-ringt)
 
 ## Functions
 
@@ -272,6 +272,56 @@ A walk from the front to the back. It holds the storage rather than the ring, so
 ring while a cursor is live leaves the cursor reading the run it started on.
 
 ## Implementations
+
+### Display for Inline[T, N]
+
+```sysl
+impl[T, const N: usize] Display for Inline[T, N]
+```
+
+A buffer shows as its length, `Inline(len: 3)`, rather than as every slot of its storage, the
+unused ones included.
+
+### Display for InlineCursor[T, N]
+
+```sysl
+impl[T, const N: usize] Display for InlineCursor[T, N]
+```
+
+A cursor shows as how many elements it has yet to yield, `InlineCursor(left: 2)`.
+
+### Display for InlineRing[T, N]
+
+```sysl
+impl[T, const N: usize] Display for InlineRing[T, N]
+```
+
+A ring shows as its length, `InlineRing(len: 3)`, rather than as every seat of its storage, the
+empty ones included.
+
+### Display for InlineRingCursor[T, N]
+
+```sysl
+impl[T, const N: usize] Display for InlineRingCursor[T, N]
+```
+
+A cursor shows as how many elements it has yet to yield, `InlineRingCursor(left: 2)`.
+
+### Display for Ring[T]
+
+```sysl
+impl[T] Display for Ring[T]
+```
+
+A ring shows as its length, `Ring(len: 3)`, rather than as the storage address and seats behind it.
+
+### Display for RingCursor[T]
+
+```sysl
+impl[T] Display for RingCursor[T]
+```
+
+A cursor shows as how many elements it has yet to yield, `RingCursor(left: 2)`.
 
 ### Index for Inline[T, N]
 

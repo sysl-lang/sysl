@@ -30,7 +30,7 @@ leaf that needs nothing, which is what a platform module should be.
 
 ## Index
 
-[`widest_label`](#widest_label) [`args_of`](#args_of) [`cli`](#cli) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Cli`](#cli-1) [`Opt`](#opt) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror)
+[`widest_label`](#widest_label) [`args_of`](#args_of) [`cli`](#cli) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Cli`](#cli-1) [`Opt`](#opt) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
 
 ## Constants
 
@@ -353,3 +353,12 @@ impl Display for ArgError
 ```
 
 So that `print(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
+
+### Display for Scan
+
+```sysl
+impl Display for Scan
+```
+
+A scan shows as the word it has reached, `Scan(at: 2)`, rather than as every word and the state of
+a bundle of short options part-way through.

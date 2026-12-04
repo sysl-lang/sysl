@@ -63,7 +63,7 @@ interpolation has `f"..."` and knows what it costs.
 
 ## Index
 
-[`clear_sink`](#clear_sink) [`debug`](#debug) [`enabled`](#enabled) [`error`](#error) [`info`](#info) [`json`](#json) [`json_sink`](#json_sink) [`level`](#level) [`log`](#log) [`log_at`](#log_at) [`message_text`](#message_text) [`set_level`](#set_level) [`set_sink`](#set_sink) [`stderr_sink`](#stderr_sink) [`text`](#text) [`warn`](#warn) [`writer_sink`](#writer_sink) [`Level`](#level-1) [`Record`](#record) [`WriterSink`](#writersink) [`Field`](#field) [`Sink`](#sink) [Sink for WriterSink](#sink-for-writersink)
+[`clear_sink`](#clear_sink) [`debug`](#debug) [`enabled`](#enabled) [`error`](#error) [`info`](#info) [`json`](#json) [`json_sink`](#json_sink) [`level`](#level) [`log`](#log) [`log_at`](#log_at) [`message_text`](#message_text) [`set_level`](#set_level) [`set_sink`](#set_sink) [`stderr_sink`](#stderr_sink) [`text`](#text) [`warn`](#warn) [`writer_sink`](#writer_sink) [`Level`](#level-1) [`Record`](#record) [`WriterSink`](#writersink) [`Field`](#field) [`Sink`](#sink) [Display for WriterSink](#display-for-writersink) [Sink for WriterSink](#sink-for-writersink)
 
 ## Functions
 
@@ -362,6 +362,14 @@ impl Sink for Uart
 | `write` | `write(*self, r: *Record)` |  |
 
 ## Implementations
+
+### Display for WriterSink
+
+```sysl
+impl Display for WriterSink
+```
+
+A sink shows as its name: the writer it borrows is the program's, not text of its own.
 
 ### Sink for WriterSink
 

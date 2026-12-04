@@ -72,7 +72,7 @@ it answers the `sysl_fs_watch_*` hooks itself (`sysl.fs.sys`).
 
 ## Index
 
-[`Change`](#change) [`Event`](#event) [`Watch`](#watch) [`Watcher`](#watcher) [Wait for Watcher](#wait-for-watcher)
+[`Change`](#change) [`Event`](#event) [`Watch`](#watch) [`Watcher`](#watcher) [Display for Watcher](#display-for-watcher) [Wait for Watcher](#wait-for-watcher)
 
 ## Types
 
@@ -139,6 +139,14 @@ program's to order, as it is in C.
 | `close` | `close(self) -> Result[unit, IoError]` | Close the descriptor and every watch now, rather than when the last copy goes, and say whether that worked. |
 
 ## Implementations
+
+### Display for Watcher
+
+```sysl
+impl Display for Watcher
+```
+
+A watcher shows as its descriptor, `Watcher(fd 4)`, or `Watcher(closed)` once it has been closed.
 
 ### Wait for Watcher
 

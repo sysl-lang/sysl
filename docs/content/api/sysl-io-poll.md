@@ -43,7 +43,7 @@ freestanding program reaching it answers the `sysl_io_poll_*` hooks itself (`sys
 
 ## Index
 
-[`Event`](#event) [`Mode`](#mode) [`Poller`](#poller) [`WakeFd`](#wakefd) [`Waker`](#waker)
+[`Event`](#event) [`Mode`](#mode) [`Poller`](#poller) [`WakeFd`](#wakefd) [`Waker`](#waker) [Display for Poller](#display-for-poller) [Display for WakeFd](#display-for-wakefd) [Display for Waker](#display-for-waker)
 
 ## Types
 
@@ -162,3 +162,30 @@ counting wakes.
 | Member | Signature | Description |
 |---|---|---|
 | `wake` | `wake(self) -> Result[unit, IoError]` | End the poller's current or next `wait`. |
+
+## Implementations
+
+### Display for Poller
+
+```sysl
+impl Display for Poller
+```
+
+A poller shows as its descriptor, `Poller(fd 3)`: the second descriptor its waker writes is its
+own business.
+
+### Display for WakeFd
+
+```sysl
+impl Display for WakeFd
+```
+
+A wake descriptor shows as the descriptor to watch, `WakeFd(fd 5)`.
+
+### Display for Waker
+
+```sysl
+impl Display for Waker
+```
+
+A waker shows as the descriptor of the poller it wakes, `Waker(fd 3)`.
