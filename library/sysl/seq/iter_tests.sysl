@@ -1,0 +1,568 @@
+module sysl.seq
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Deque, Heap, List, Map, Set, deque, list_of}
+import sysl.container.ring.{Ring, ring}
+import sysl.rand.{Rng, rng}
+
+// What `Iterate`'s lazy layer claims, asserted in sysl: every adapter and consumer, the `Back` walk,
+// and `collect` into every `FromIter` (`library/iter.md`).
+//
+// **The oracle is the slice.** Each adapter's answer, collected, is compared with the same operation
+// written as a plain loop over the slice -- or with `Sequence`'s eager member where there is one --
+// over random inputs of every length 0…64 from a fixed seed, so an empty walk and a walk of one are
+// always among them.
+//
+// Axes: the adapter or consumer; the cursor it runs over (a slice's `iter`, a `Buf`'s, `List`,
+// `Deque`, `Ring`, `Range`, `Chars`, an erased `*Iterate[int]`); the length (0, 1, short, past every
+// count an adapter is given); the walk's direction (`next`, `next_back`, the two meeting); where the
+// closure lives (a literal in the chain, a captured `var` read when the chain is drained, a boxed
+// `&Fn` in a chain a function returns); what `collect` builds.
+//
+// Cells skipped, with the reason: a `Set`'s and a `Map`'s cursors under a chain whose answer is
+// ordered -- their order is the table's, so they are checked by membership instead; an erased cursor
+// under `Back` -- `*Iterate` erases `next` only, and `Back` is a separate trait; `Frozen`'s cursor,
+// which is `Iterate`'s plain `next` with nothing of its own for an adapter to meet.
+
+// -- fixtures -------------------------------------------------------------------------------------
+
+private random_buf(r: *Rng, n: usize) -> Buf[int]
+    var out: Buf[int] = buf()
+
+    for _ in 0..<n
+        out.push(int(r.range(-20, 20)))
+
+    out
+
+// Every length 0…64 with its random input, from one fixed seed.
+private each_input(f: Buf[int] -> unit)
+    var r = rng(0x1234, 7)
+
+    for n in 0usize..64
+        f(random_buf(&r, n))
+
+private same(a: Buf[int], b: []const int) -> bool
+    if a.len() != b.len then return false
+
+    for i in 0..<b.len
+        if a[i] != b[i] then return false
+
+    true
+
+// -- adapters against the slice oracle ------------------------------------------------------------
+
+@test("map and filter agree with the eager members, at every length")
+map_filter_oracle()
+    each_input(b ->
+        val v = b.view()
+        val m: Buf[int] = v.iter().map(x -> x * 3 + 1).collect()
+        val f: Buf[int] = v.iter().filter(x -> x % 3 == 0).collect()
+
+        assert(same(m, v.map(x -> x * 3 + 1)))
+        assert(same(f, v.filter(x -> x % 3 == 0))))
+
+@test("filter_map keeps the Some payloads, in order")
+filter_map_oracle()
+    each_input(b ->
+        val v = b.view()
+        val got: Buf[int] = v.iter().filter_map(x -> if x > 0 then Some(x * 2) else None).collect()
+
+        assert(same(got, v.filter(x -> x > 0).map(x -> x * 2))))
+
+@test("take and skip at every count up to past the end")
+take_skip_oracle()
+    each_input(b ->
+        val v = b.view()
+
+        for k in 0usize..(v.len + 2)
+            val lo = if k < v.len then k else v.len
+            val t: Buf[int] = v.iter().take(k).collect()
+            val s: Buf[int] = v.iter().skip(k).collect()
+
+            assert(same(t, v[0..<lo]))
+            assert(same(s, v[lo..])))
+
+@test("take_while stops at the first refusal, skip_while starts there")
+take_while_skip_while_oracle()
+    each_input(b ->
+        val v = b.view()
+        var cut: usize = 0
+
+        while cut < v.len && v[cut] < 10
+            cut += 1
+
+        val t: Buf[int] = v.iter().take_while(x -> x < 10).collect()
+        val s: Buf[int] = v.iter().skip_while(x -> x < 10).collect()
+
+        assert(same(t, v[0..<cut]))
+        assert(same(s, v[cut..])))
+
+@test("skip_while passes later elements through, even ones the predicate would accept")
+skip_while_only_skips_the_front()
+    val got: Buf[int] = [1, 2, 9, 1, 2][..].iter().skip_while(x -> x < 5).collect()
+
+    assert_eq(got.view(), [9, 1, 2][..])
+
+@test("step_by answers the first element and every n-th after it")
+step_by_oracle()
+    each_input(b ->
+        val v = b.view()
+
+        for step in 1usize..5
+            var want: Buf[int] = buf()
+            var i: usize = 0
+
+            while i < v.len
+                want.push(v[i])
+                i += step
+
+            val got: Buf[int] = v.iter().step_by(step).collect()
+
+            assert(same(got, want.view()))
+            assert_eq(v.iter().step_by(step).size_hint(), (want.len(), Some(want.len()))))
+
+@test(should_trap)
+step_by_zero_traps()
+    val n = (0..<3).step_by(0).count()
+
+    print(n)
+
+@test("enumerate counts from 0 in the walk, whatever the source started at")
+enumerate_counts_the_walk()
+    val got: Buf[(usize, int)] = (10..<13).enumerate().collect()
+
+    assert_eq(got.view(), [(0usize, 10), (1usize, 11), (2usize, 12)][..])
+    assert_eq((0..<0).enumerate().count(), 0)
+
+@test("zip ends with the shorter side, either way round")
+zip_unequal_lengths()
+    val a = [1, 2, 3][..]
+    val left: Buf[(int, int)] = a.iter().zip(10..<12).collect()
+    val right: Buf[(int, int)] = (10..<12).zip(a.iter()).collect()
+
+    assert_eq(left.view(), [(1, 10), (2, 11)][..])
+    assert_eq(right.view(), [(10, 1), (11, 2)][..])
+    assert_eq(a.iter().zip(0..<0).count(), 0)
+    assert_eq(a[0..<0].iter().zip(0..<9).count(), 0)
+    assert_eq(a.iter().zip([1, 2, 3, 4][..].iter()).size_hint(), (3usize, Some(3usize)))
+    assert_eq([1][..].iter().zip(a.iter()).size_hint(), (1usize, Some(1usize)))
+
+    // A range knows no bound, so the slice's side is the only one there is.
+    assert_eq(a.iter().zip(0..<9).size_hint(), (0usize, Some(3usize)))
+
+@test("zip does not ask the right side once the left has ended")
+zip_leaves_the_right_alone()
+    var asked = 0
+    val n = [1, 2][..].iter().zip((0..<5).inspect(x -> asked += 1)).count()
+
+    assert_eq(n, 2)
+    assert_eq(asked, 2)
+
+@test("chain walks one side then the other, empties included")
+chain_oracle()
+    each_input(b ->
+        val v = b.view()
+        val h = v.len / 2
+        val got: Buf[int] = v[0..<h].iter().chain(v[h..].iter()).collect()
+
+        assert(same(got, v))
+        assert_eq(v.iter().chain(v[0..<0].iter()).count(), v.len)
+        assert_eq(v[0..<0].iter().chain(v.iter()).count(), v.len))
+
+@test("flat_map and flatten lay the inner walks end to end")
+flat_map_flatten_oracle()
+    each_input(b ->
+        val v = b.view()
+        val fm: Buf[int] = v.iter().flat_map(x -> (0..<(x % 4 + 4) % 4)).collect()
+
+        var want: Buf[int] = buf()
+
+        for x in v
+            for i in 0..<(x % 4 + 4) % 4
+                want.push(i)
+
+        assert(same(fm, want.view())))
+
+@test("flatten of empties: an empty outer, empty inners at either end and between")
+flatten_of_empties()
+    val e: []int = []
+    val all_empty = [e, e, e]
+    val mixed = [e, [1, 2][..], e, e, [3][..], e]
+
+    assert_eq(all_empty[..].iter().map(s -> s.iter()).flatten().count(), 0)
+    assert_eq(all_empty[0..<0].iter().map(s -> s.iter()).flatten().count(), 0)
+
+    val got: Buf[int] = mixed[..].iter().map(s -> s.iter()).flatten().collect()
+
+    assert_eq(got.view(), [1, 2, 3][..])
+
+@test("peekable: peek, then next answers the same element")
+peek_then_next()
+    var p = [1, 2][..].iter().peekable()
+
+    assert_eq(p.peek(), Some(1))
+    assert_eq(p.peek(), Some(1))
+    assert_eq(p.size_hint(), (2usize, Some(2usize)))
+    assert_eq(p.next(), Some(1))
+    assert_eq(p.next(), Some(2))
+    assert_eq(p.peek(), None)
+    assert_eq(p.size_hint(), (0usize, Some(0usize)))
+    assert_eq(p.next(), None)
+
+@test("inspect sees each element once, as it is reached, and changes nothing")
+inspect_sees_each_once()
+    var seen: Buf[int] = buf()
+    val got: Buf[int] = (0..<4).inspect(x -> seen.push(x)).filter(x -> x % 2 == 0).collect()
+
+    assert_eq(got.view(), [0, 2][..])
+    assert_eq(seen.view(), [0, 1, 2, 3][..])
+
+@test("nothing runs until a consumer drains the chain")
+adapters_are_lazy()
+    var calls = 0
+    val chain = (0..<5).map(x ->
+        calls += 1
+        x)
+
+    assert_eq(calls, 0)
+    assert_eq(chain.take(2).count(), 2)
+    assert_eq(calls, 2)
+
+// -- consumers ------------------------------------------------------------------------------------
+
+@test("the consumers agree with the eager members and with plain loops")
+consumers_oracle()
+    each_input(b ->
+        val v = b.view()
+        var total = 0
+        var prod = 1
+
+        for x in v
+            total += x
+            prod = prod *% (x % 3 + 2)
+
+        assert_eq(v.iter().fold(0, (a, x) -> a + x), v.fold(0, (a, x) -> a + x))
+        assert_eq(v.iter().sum(), total)
+        assert_eq(v.iter().map(x -> x % 3 + 2).fold(1, (a, x) -> a *% x), prod)
+        assert_eq(v.iter().count(), v.len)
+        assert_eq(v.iter().count_where(x -> x > 0), v.count_where(x -> x > 0))
+        assert_eq(v.iter().any(x -> x == 7), v.any(x -> x == 7))
+        assert_eq(v.iter().all(x -> x != 7), v.all(x -> x != 7))
+        assert_eq(v.iter().find(x -> x > 15), v.find(x -> x > 15))
+        assert_eq(v.iter().position(x -> x > 15), v.position(x -> x > 15))
+        assert_eq(v.iter().last(), if v.len == 0 then None else Some(v[v.len - 1]))
+        assert_eq(v.iter().map(x -> x).last(), if v.len == 0 then None else Some(v[v.len - 1]))
+        assert_eq(v.iter().map(x -> x).nth(3), if v.len > 3 then Some(v[3]) else None)
+        assert_eq(v.iter().map(x -> x).count(), v.len))
+
+@test("each hands every element over in order")
+each_in_order()
+    var seen: Buf[int] = buf()
+
+    (3..<6).each(x -> seen.push(x))
+    assert_eq(seen.view(), [3, 4, 5][..])
+
+@test("nth counts from 0, and past the end is None")
+nth_counts_from_zero()
+    assert_eq((5..<9).nth(0), Some(5))
+    assert_eq((5..<9).nth(3), Some(8))
+    assert_eq((5..<9).nth(4), None)
+    assert_eq((0..<0).nth(0), None)
+
+@test("min answers the first of equal least ones, max the last of equal greatest")
+min_max_tie_rules()
+    val ps = [(1, 'a'), (0, 'b'), (1, 'c'), (0, 'd')][..]
+
+    assert_eq(ps.iter().min_by_key(p -> p.0), Some((0, 'b')))
+    assert_eq(ps.iter().max_by_key(p -> p.0), Some((1, 'c')))
+    assert_eq(ps.iter().min_by((a, b) -> a.0 < b.0), Some((0, 'b')))
+    assert_eq(ps.iter().max_by((a, b) -> a.0 < b.0), Some((1, 'c')))
+    assert_eq([3, 1, 4, 1, 5][..].iter().min(), Some(1))
+    assert_eq([3, 1, 4, 1, 5][..].iter().max(), Some(5))
+    assert_eq((0..<0).min(), None)
+    assert_eq((0..<0).max(), None)
+
+@test("min and max agree with a scan, at every length")
+min_max_oracle()
+    each_input(b ->
+        val v = b.view()
+
+        if v.len == 0
+            assert_eq(v.iter().min(), None)
+            return
+        end if
+
+        var lo = v[0]
+        var hi = v[0]
+
+        for x in v
+            if x < lo then lo = x
+            if x > hi then hi = x
+
+        assert_eq(v.iter().min(), Some(lo))
+        assert_eq(v.iter().max(), Some(hi)))
+
+@test("sum of an empty cursor is zero, product of one is one")
+sum_product_of_empty()
+    assert_eq((0..<0).sum(), 0)
+    assert_eq((0..<0).product(), 1)
+    assert_eq([1.5, 2.5][..].iter().sum(), 4.0)
+    assert_eq((1..5).product(), 120)
+
+@test("is_sorted allows equal neighbours and refuses a descent anywhere")
+is_sorted_cases()
+    assert([1, 1, 2][..].iter().is_sorted())
+    assert(![1, 3, 2][..].iter().is_sorted())
+    assert(![2, 1][..].iter().is_sorted())
+    assert((0..<0).is_sorted())
+    assert([5][..].iter().is_sorted())
+    assert([3, 2, 1][..].iter().is_sorted_by((a, b) -> a > b))
+
+@test("eq_iter asks for the same elements and the same length")
+eq_iter_cases()
+    assert([1, 2, 3][..].iter().eq_iter(1..3))
+    assert(![1, 2][..].iter().eq_iter(1..3))
+    assert(![1, 2, 3][..].iter().eq_iter(1..<3))
+    assert(![1, 2, 4][..].iter().eq_iter(1..3))
+    assert((0..<0).eq_iter(5..<5))
+
+@test("a consumer drains a copy, so the cursor is where it was")
+consumer_drains_a_copy()
+    val c = (0..<4).map(x -> x + 1)
+
+    assert_eq(c.count(), 4)
+    assert_eq(c.sum(), 10)
+
+// -- size hints -----------------------------------------------------------------------------------
+
+@test("each adapter's size hint bounds what it answers")
+size_hints_bound_the_walk()
+    val v = [1, 2, 3, 4, 5][..]
+
+    assert_eq(v.iter().size_hint(), (5usize, Some(5usize)))
+    assert_eq(v.iter().map(x -> x).size_hint(), (5usize, Some(5usize)))
+    assert_eq(v.iter().filter(x -> x > 2).size_hint(), (0usize, Some(5usize)))
+    assert_eq(v.iter().take(2).size_hint(), (2usize, Some(2usize)))
+    assert_eq(v.iter().take(9).size_hint(), (5usize, Some(5usize)))
+    assert_eq(v.iter().take(0).size_hint(), (0usize, Some(0usize)))
+    assert_eq(v.iter().skip(2).size_hint(), (3usize, Some(3usize)))
+    assert_eq(v.iter().skip(9).size_hint(), (0usize, Some(0usize)))
+    assert_eq(v.iter().chain(v.iter()).size_hint(), (10usize, Some(10usize)))
+    assert_eq(v.iter().zip(v[0..<2].iter()).size_hint(), (2usize, Some(2usize)))
+    assert_eq(v.iter().enumerate().size_hint(), (5usize, Some(5usize)))
+    assert_eq(v.iter().step_by(2).size_hint(), (3usize, Some(3usize)))
+    assert_eq(v.iter().step_by(5).size_hint(), (1usize, Some(1usize)))
+    assert_eq(v.iter().take_while(x -> x < 3).size_hint(), (0usize, Some(5usize)))
+    assert_eq(v.iter().skip_while(x -> x < 3).size_hint(), (0usize, Some(5usize)))
+    assert_eq(v.iter().rev().size_hint(), (5usize, Some(5usize)))
+    assert_eq(v.iter().inspect(x -> ()).size_hint(), (5usize, Some(5usize)))
+    assert_eq(v.iter().filter_map(x -> Some(x)).size_hint(), (0usize, Some(5usize)))
+    assert_eq((0..<3).size_hint(), (0usize, None))
+    assert_eq("héllo".chars.size_hint(), (2usize, Some(6usize)))
+
+@test("a size hint after part of the walk counts only what is left")
+size_hints_after_a_step()
+    var t = [1, 2, 3, 4][..].iter().take(3)
+    var s = [1, 2, 3, 4][..].iter().step_by(2)
+    var w = [1, 9, 2][..].iter().skip_while(x -> x < 5)
+
+    t.next()
+    s.next()
+    w.next()
+    assert_eq(t.size_hint(), (2usize, Some(2usize)))
+    assert_eq(s.size_hint(), (1usize, Some(1usize)))
+    assert_eq(w.size_hint(), (1usize, Some(1usize)))
+
+// -- every cursor kind under one chain ------------------------------------------------------------
+
+// The chain every cursor kind runs: `map`, `filter`, `skip`, `take`, collected.
+private staged[I: Iterate[Item = int]](it: I) -> Buf[int] = it.map(x -> x * 3).filter(x -> x % 2 == 0).skip(1).take(3).collect()
+
+@test("the same chain answers the same over every cursor kind")
+one_chain_every_cursor()
+    val want = [6, 12, 18][..]
+    val xs = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    var b: Buf[int] = buf()
+
+    for x in xs
+        b.push(x)
+
+    val d: Deque[int] = xs[..].iter().collect()
+    var slots = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var r: Ring[int] = ring(slots[..])
+
+    for x in xs
+        r.push_back(x)
+
+    val o: *Iterate[int] = &(0..<9)
+
+    assert_eq(staged(xs[..].iter()).view(), want)
+    assert_eq(staged(b.iter()).view(), want)
+    assert_eq(staged(list_of(xs[..]).walk()).view(), want)
+    assert_eq(staged(d.walk()).view(), want)
+    assert_eq(staged(r.walk()).view(), want)
+    assert_eq(staged(0..<9).view(), want)
+    assert_eq(staged(o).view(), want)
+
+    // An erased cursor is a pointer, so a chain over it advances the cursor it points at: the
+    // stages above stopped after reading 6, and this chain starts at 7.
+    assert_eq(o.map(x -> x + 1).take(2).sum(), 17)
+end one_chain_every_cursor
+
+@test("a chain over a string's characters, collected back into a string")
+chain_over_chars()
+    val s: string = "héllo wörld".chars.filter(c -> c != 'l').map(c -> if c == ' ' then '_' else c).collect()
+
+    assert_eq(s, "héo_wörd")
+    assert_eq("".chars.collect[string](), "")
+    assert_eq("héllo".chars.count(), 5)
+
+@test("a Set and a Map are walked under a chain, checked by membership")
+set_map_under_a_chain()
+    val s: Set[int] = [1, 2, 3, 4][..].iter().collect()
+    val m: Map[int, int] = (0..<4).map(i -> (i, i * i)).collect()
+
+    assert_eq(s.walk().filter(k -> k % 2 == 0).sum(), 6)
+    assert_eq(m.walk().map(p -> p.1).sum(), 14)
+
+// -- Back -----------------------------------------------------------------------------------------
+
+@test("rev after map runs the map backwards, over every Back cursor")
+rev_after_map_every_back_cursor()
+    val want = [40, 30, 20, 10][..]
+    val xs = [1, 2, 3, 4]
+    var b: Buf[int] = buf()
+
+    for x in xs
+        b.push(x)
+
+    val d: Deque[int] = xs[..].iter().collect()
+    var slots = [0, 0, 0, 0]
+    var r: Ring[int] = ring(slots[..])
+
+    for x in xs
+        r.push_back(x)
+
+    assert_eq(xs[..].iter().map(x -> x * 10).rev().collect[Buf[int]]().view(), want)
+    assert_eq(b.iter().map(x -> x * 10).rev().collect[Buf[int]]().view(), want)
+    assert_eq(d.walk().map(x -> x * 10).rev().collect[Buf[int]]().view(), want)
+    assert_eq(r.walk().map(x -> x * 10).rev().collect[Buf[int]]().view(), want)
+    assert_eq((1..4).map(x -> x * 10).rev().collect[Buf[int]]().view(), want)
+    assert_eq((1..<5).map(x -> x * 10).rev().rev().collect[Buf[int]]().view(), [10, 20, 30, 40][..])
+end rev_after_map_every_back_cursor
+
+@test("filter, filter_map, inspect and chain walk backwards too")
+back_through_the_other_adapters()
+    val v = [1, 2, 3, 4, 5][..]
+
+    assert_eq(v.iter().filter(x -> x % 2 == 1).rev().collect[Buf[int]]().view(), [5, 3, 1][..])
+    assert_eq(v.iter().filter_map(x -> if x > 3 then Some(x) else None).rev().collect[Buf[int]]().view(), [5, 4][..])
+    assert_eq(v.iter().inspect(x -> ()).rev().nth(0), Some(5))
+    assert_eq(v[0..<2].iter().chain(v[3..].iter()).rev().collect[Buf[int]]().view(), [5, 4, 2, 1][..])
+
+@test("next and next_back meet in the middle and end the walk together")
+front_and_back_meet()
+    var s = [1, 2, 3][..].iter()
+    var g = (1..3)
+    var d: Deque[int] = [1, 2, 3][..].iter().collect()
+    var c = d.walk()
+
+    assert_eq((s.next(), s.next_back(), s.next(), s.next_back(), s.next()), (Some(1), Some(3), Some(2), None, None))
+    assert_eq((g.next_back(), g.next(), g.next_back(), g.next(), g.next_back()), (Some(3), Some(1), Some(2), None, None))
+    assert_eq((c.next_back(), c.next(), c.next(), c.next_back()), (Some(3), Some(1), Some(2), None))
+
+@test("a range walked from the back does not step past either end of its type")
+range_back_at_the_type_ends()
+    assert_eq((250u8..255).rev().collect[Buf[u8]]().view(), [255u8, 254, 253, 252, 251, 250][..])
+    assert_eq((0u8..2).rev().collect[Buf[u8]]().view(), [2u8, 1, 0][..])
+    assert_eq((0u8..<2).rev().collect[Buf[u8]]().view(), [1u8, 0][..])
+    assert_eq((0u8..0).rev().count(), 1)
+    assert_eq((0u8..<0).rev().count(), 0)
+    assert_eq((-2..<1).rev().collect[Buf[int]]().view(), [0, -1, -2][..])
+    assert_eq((3..<1).rev().count(), 0)
+
+@test("rfind, rfold and rposition read from the back")
+back_consumers()
+    val v = [1, 4, 2, 4, 3][..]
+
+    assert_eq(v.iter().rfind(x -> x == 4), Some(4))
+    assert_eq(v.iter().rposition(x -> x == 4), Some(3))
+    assert_eq(v.iter().rposition(x -> x == 9), None)
+    assert_eq(v.iter().rposition(x -> x == 1), Some(0))
+    assert_eq(v.iter().rfold(0, (a, x) -> a * 10 + x), 34241)
+    assert_eq((0..<0).rfind(x -> true), None)
+    assert_eq((10..<20).rposition(x -> x < 13), Some(2))
+
+// -- collect into every FromIter ------------------------------------------------------------------
+
+@test("collect builds every collection the library gives a FromIter")
+collect_into_each()
+    val v = [3, 1, 2, 3][..]
+    val b: Buf[int] = v.iter().collect()
+    val l: List[int] = v.iter().collect()
+    val d: Deque[int] = v.iter().collect()
+    var h: Heap[int] = v.iter().collect()
+    val set: Set[int] = v.iter().collect()
+    val m: Map[int, int] = v.iter().enumerate().map(p -> (p.1, int(p.0))).collect()
+    val t: string = "abc".chars.collect()
+
+    assert_eq(b.view(), [3, 1, 2, 3][..])
+    assert_eq(l.walk().collect[Buf[int]]().view(), [3, 1, 2, 3][..])
+    assert_eq(d.walk().collect[Buf[int]]().view(), [3, 1, 2, 3][..])
+    assert_eq((h.pop(), h.pop(), h.pop(), h.pop(), h.pop()), (Some(1), Some(2), Some(3), Some(3), None))
+    assert_eq((set.len(), set.has(1), set.has(2), set.has(3)), (3usize, true, true, true))
+    assert_eq((m.len(), m.get(3), m.get(1)), (3usize, Some(3), Some(1)))
+    assert_eq(t, "abc")
+end collect_into_each
+
+@test("collect of an empty walk is the empty collection of each kind")
+collect_empty()
+    val e = (0..<0)
+    val b: Buf[int] = e.collect()
+    val l: List[int] = e.collect()
+    val d: Deque[int] = e.collect()
+    val h: Heap[int] = e.collect()
+    val s: Set[int] = e.collect()
+    val m: Map[int, int] = e.map(i -> (i, i)).collect()
+    val t: string = "".chars.collect()
+
+    assert_eq((b.len(), l.len(), d.len(), h.len(), s.len(), m.len(), t.len), (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize))
+
+@test("collect grows past its size hint, and past a hint of nothing")
+collect_grows()
+    val many: Buf[int] = (0..<1000).collect()
+    val filtered: Buf[int] = (0..<1000).filter(x -> x % 7 == 0).collect()
+    val long: string = (0..<300).map(i -> if i % 2 == 0 then 'é' else 'a').collect()
+
+    assert_eq((many.len(), many[999]), (1000usize, 999))
+    assert_eq((filtered.len(), filtered[142]), (143usize, 994))
+    assert_eq((long.len, long.chars.count()), (450usize, 300usize))
+
+// -- closures -------------------------------------------------------------------------------------
+
+@test("a chain drained in its frame reads a captured var as it is when drained")
+captured_var_read_when_drained()
+    var k = 1
+    val chain = (1..<4).map(x -> x * k)
+
+    k = 100
+    assert_eq(chain.sum(), 600)
+
+private scaled(n: int, k: int) -> MapIter[Range[int], &Fn(int) -> int, int]
+    val f: &Fn(int) -> int = x -> x * k
+
+    (0..<n).map(f)
+
+private evens(n: int) -> FilterIter[Range[int], &Fn(int) -> bool]
+    val p: &Fn(int) -> bool = x -> x % 2 == 0
+
+    (0..<n).filter(p)
+
+@test("a chain returned from a function captures by value")
+chain_returned_from_a_function()
+    val c = scaled(4, 5)
+
+    assert_eq(c.collect[Buf[int]]().view(), [0, 5, 10, 15][..])
+    assert_eq(evens(7).collect[Buf[int]]().view(), [0, 2, 4, 6][..])
+    assert_eq(scaled(3, 2).zip(evens(9)).map(p -> p.0 + p.1).sum(), 12)

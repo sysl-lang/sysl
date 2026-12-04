@@ -84,10 +84,319 @@ trait IndexPlace[I, E]
  * thing and the choice is the cursor's. That is what lets a signature be generic over what it walks
  * -- `count_all[I: Iterate](it: I)` names no element and needs none, where `Iterate[E]` would have
  * asked for an `E` nothing in the call could say. An object still says which: `*Iterate[string]`.
+ *
+ * **Everything else here is provided, and LAZY.** An adapter (`map`, `filter`, `take`, …) answers a
+ * named cursor struct holding its source **by value** and does nothing until something calls `next`
+ * on it; a consumer (`fold`, `count`, `sum`, `collect`, …) is what calls it. The structs are public
+ * (`MapIter`, `FilterIter`, …) so a function can return a chain. A callable is taken as a written
+ * type parameter (`F: Fn1[Self::Item, U]`) or a bare arrow, so it is monomorphized and never boxed,
+ * and a chain built and drained in one frame compiles to the loop a hand would write: no call, no
+ * allocation and no adapter struct in memory at `-O2`.
+ *
+ * A consumer takes the cursor **by value**, so it drains a copy: a cursor handed to `count` is still
+ * where it was afterwards, as a `for` leaves it.
  */
 trait Iterate
     type Item
     next(*self) -> Option[Self::Item]
+
+    /** How many elements are left, as a lower bound and an upper bound where one is known. A
+     * `collect` reserves the lower bound; nothing may rely on it for correctness, so the default --
+     * nothing known -- is always right.
+     */
+    size_hint(self) -> (usize, Option[usize]) = (0, None)
+
+    // -- adapters: each answers a cursor and runs nothing ------------------------------------------
+
+    /** Every element, transformed by `f` when it is reached. */
+    map[U, F: Fn1[Self::Item, U]](self, f: F) -> MapIter[Self, F, U] = MapIter(self, f)
+
+    /** The elements `p` accepts. */
+    filter[P: Fn1[Self::Item, bool]](self, p: P) -> FilterIter[Self, P] = FilterIter(self, p)
+
+    /** The `Some` payloads of `f`'s answers: a `filter` and a `map` in one step. */
+    filter_map[U, F: Fn1[Self::Item, Option[U]]](self, f: F) -> FilterMapIter[Self, F, U] =
+        FilterMapIter(self, f)
+
+    /** The first `n` elements, or all of them where there are fewer. */
+    take(self, n: usize) -> TakeIter[Self] = TakeIter(self, n)
+
+    /** Every element after the first `n`; nothing where there are no more than `n`. */
+    skip(self, n: usize) -> SkipIter[Self] = SkipIter(self, n)
+
+    /** The elements before the first one `p` refuses. That one is read and dropped. */
+    take_while[P: Fn1[Self::Item, bool]](self, p: P) -> TakeWhileIter[Self, P] = TakeWhileIter(self, p, false)
+
+    /** Every element from the first one `p` refuses on. */
+    skip_while[P: Fn1[Self::Item, bool]](self, p: P) -> SkipWhileIter[Self, P] = SkipWhileIter(self, p, false)
+
+    /** The first element, then every `n`-th after it. **`n == 0` traps**, as a zero divisor does:
+     * there is no step that stands still.
+     */
+    step_by(self, n: usize) -> StepByIter[Self]
+        if n == 0 then panic("step_by: the step must be at least 1")
+        StepByIter(self, n, true)
+
+    /** Every element with its index from the start of this walk: `(0, a)`, `(1, b)`, … */
+    enumerate(self) -> EnumerateIter[Self] = EnumerateIter(self, 0)
+
+    /** Pairs of one element from each side, ending when **either** side ends. */
+    zip[J: Iterate](self, other: J) -> ZipIter[Self, J] = ZipIter(self, other)
+
+    /** This walk, then `other`'s. */
+    chain[J: Iterate[Item = Self::Item]](self, other: J) -> ChainIter[Self, J] = ChainIter(self, other, false)
+
+    /** Every element turned into a cursor by `f`, and those cursors walked end to end. */
+    flat_map[J: Iterate, F: Fn1[Self::Item, J]](self, f: F) -> FlatMapIter[Self, F, J] =
+        FlatMapIter(self, f, None)
+
+    /** A walk of cursors, walked end to end. */
+    flatten(self) -> FlattenIter[Self, Self::Item] where Self::Item: Iterate = FlattenIter(self, None)
+
+    /** This walk with a `peek` that reads the next element without passing it. */
+    peekable(self) -> PeekableIter[Self, Self::Item] = PeekableIter(self, None)
+
+    /** Every element unchanged, each handed to `f` first when it is reached. */
+    inspect[F: Fn1[Self::Item, unit]](self, f: F) -> InspectIter[Self, F] = InspectIter(self, f)
+
+    // -- consumers: each drains a copy and answers --------------------------------------------------
+
+    /** Every element, in order, passed to something that returns a value carried to the next. */
+    fold[A](self, init: A, f: (A, Self::Item) -> A) -> A
+        var cur = self
+        var acc = init
+
+        loop
+            cur.next() match
+                Some(x) -> acc = f(acc, x)
+                None -> return acc
+    end fold
+
+    /** Every element, in order, handed to `f`. */
+    each(self, f: Self::Item -> unit)
+        var cur = self
+
+        loop
+            cur.next() match
+                Some(x) -> f(x)
+                None -> return
+
+    /** How many elements there are. */
+    count(self) -> usize
+        var cur = self
+        var n: usize = 0
+
+        while cur.next().is_some()
+            n += 1
+
+        n
+
+    /** How many elements satisfy `p`. */
+    count_where(self, p: Self::Item -> bool) -> usize
+        var cur = self
+        var n: usize = 0
+
+        loop
+            cur.next() match
+                Some(x) -> if p(x) then n += 1
+                None -> return n
+    end count_where
+
+    /** Whether any element satisfies `p`. Stops at the first that does. */
+    any(self, p: Self::Item -> bool) -> bool
+        var cur = self
+
+        loop
+            cur.next() match
+                Some(x) -> if p(x) then return true
+                None -> return false
+
+    /** Whether every element satisfies `p`; `true` for an empty walk. Stops at the first that does not. */
+    all(self, p: Self::Item -> bool) -> bool
+        var cur = self
+
+        loop
+            cur.next() match
+                Some(x) -> if !p(x) then return false
+                None -> return true
+
+    /** The first element satisfying `p`. */
+    find(self, p: Self::Item -> bool) -> Option[Self::Item]
+        var cur = self
+
+        loop
+            cur.next() match
+                Some(x) -> if p(x) then return Some(x)
+                None -> return None
+
+    /** The index, from the start of this walk, of the first element satisfying `p`. */
+    position(self, p: Self::Item -> bool) -> Option[usize]
+        var cur = self
+        var i: usize = 0
+
+        loop
+            cur.next() match
+                Some(x) ->
+                    if p(x) then return Some(i)
+                    i += 1
+                None -> return None
+    end position
+
+    /** The last element. */
+    last(self) -> Option[Self::Item]
+        var cur = self
+        var out: Option[Self::Item] = None
+
+        loop
+            cur.next() match
+                Some(x) -> out = Some(x)
+                None -> return out
+    end last
+
+    /** The element at index `n` of this walk, counted from 0. */
+    nth(self, n: usize) -> Option[Self::Item]
+        var cur = self
+        var i: usize = 0
+
+        while i < n
+            if cur.next().is_none() then return None
+            i += 1
+
+        cur.next()
+    end nth
+
+    /** The least element; **the first** of several equal ones. */
+    min(self) -> Option[Self::Item] where Self::Item: Ord = self.min_by((a, b) -> a < b)
+
+    /** The greatest element; **the last** of several equal ones, so `min` and `max` of a stable
+     * order are stable.
+     */
+    max(self) -> Option[Self::Item] where Self::Item: Ord = self.max_by((a, b) -> a < b)
+
+    /** The least element under `lt`; the first of several equal ones. */
+    min_by(self, lt: (Self::Item, Self::Item) -> bool) -> Option[Self::Item]
+        var cur = self
+        var best: Option[Self::Item] = cur.next()
+
+        if best.is_none() then return None
+
+        loop
+            cur.next() match
+                Some(x) -> if lt(x, best.unwrap()) then best = Some(x)
+                None -> return best
+    end min_by
+
+    /** The greatest element under `lt`; the last of several equal ones. */
+    max_by(self, lt: (Self::Item, Self::Item) -> bool) -> Option[Self::Item]
+        var cur = self
+        var best: Option[Self::Item] = cur.next()
+
+        if best.is_none() then return None
+
+        loop
+            cur.next() match
+                Some(x) -> if !lt(x, best.unwrap()) then best = Some(x)
+                None -> return best
+    end max_by
+
+    /** The element whose `key` is least; the first of several equal ones. */
+    min_by_key[K: Ord](self, key: Self::Item -> K) -> Option[Self::Item] = self.min_by((a, b) -> key(a) < key(b))
+
+    /** The element whose `key` is greatest; the last of several equal ones. */
+    max_by_key[K: Ord](self, key: Self::Item -> K) -> Option[Self::Item] = self.max_by((a, b) -> key(a) < key(b))
+
+    /** Every element added up; `zero()` for an empty walk. */
+    sum(self) -> Self::Item where Self::Item: Add + Zero = self.fold(Self::Item.zero(), (a, x) -> a + x)
+
+    /** Every element multiplied together; `one()` for an empty walk. */
+    product(self) -> Self::Item where Self::Item: Mul + One = self.fold(Self::Item.one(), (a, x) -> a * x)
+
+    /** Whether no element is less than the one before it. */
+    is_sorted(self) -> bool where Self::Item: Ord = self.is_sorted_by((a, b) -> a < b)
+
+    /** Whether no element is less than the one before it under `lt`. */
+    is_sorted_by(self, lt: (Self::Item, Self::Item) -> bool) -> bool
+        var cur = self
+        var prev: Option[Self::Item] = cur.next()
+
+        if prev.is_none() then return true
+
+        loop
+            cur.next() match
+                Some(x) ->
+                    if lt(x, prev.unwrap()) then return false
+                    prev = Some(x)
+                None -> return true
+    end is_sorted_by
+
+    /** Whether the two walks have the same elements in the same order and end together. */
+    eq_iter[J: Iterate[Item = Self::Item]](self, other: J) -> bool where Self::Item: Eq
+        var a = self
+        var b = other
+
+        loop
+            val x = a.next()
+            val y = b.next()
+
+            if x.is_none() || y.is_none() then return x.is_none() && y.is_none()
+            if x.unwrap() != y.unwrap() then return false
+    end eq_iter
+
+    /** Every element gathered into a collection, the kind the context asks for:
+     * `val b: Buf[int] = it.collect()`.
+     */
+    collect[C: FromIter[Self::Item]](self) -> C = C.from_iter(self)
+end Iterate
+
+/** A cursor that can also be walked from the **back**: slices, `Range`, and the `Deque`, `Ring` and
+ * `Buf` cursors. `next` and `next_back` take from the two ends of what is left, and the walk ends when
+ * they meet.
+ */
+trait Back: Iterate
+    next_back(*self) -> Option[Self::Item]
+
+    /** The walk backwards. */
+    rev(self) -> RevIter[Self] = RevIter(self)
+
+    /** The last element satisfying `p`. */
+    rfind(self, p: Self::Item -> bool) -> Option[Self::Item]
+        var cur = self
+
+        loop
+            cur.next_back() match
+                Some(x) -> if p(x) then return Some(x)
+                None -> return None
+
+    /** `fold` from the back. */
+    rfold[A](self, init: A, f: (A, Self::Item) -> A) -> A
+        var cur = self
+        var acc = init
+
+        loop
+            cur.next_back() match
+                Some(x) -> acc = f(acc, x)
+                None -> return acc
+    end rfold
+
+    /** The index, **from the front**, of the last element satisfying `p`. It counts the walk first,
+     * so it costs a pass more than `position`.
+     */
+    rposition(self, p: Self::Item -> bool) -> Option[usize]
+        var cur = self
+        var i = self.count()
+
+        loop
+            cur.next_back() match
+                Some(x) ->
+                    i -= 1
+                    if p(x) then return Some(i)
+                None -> return None
+    end rposition
+end Back
+
+/** What `collect` builds: a collection made from a walk of its elements. */
+trait FromIter[E]
+    from_iter[I: Iterate[Item = E]](it: I) -> Self
 
 /** What a `for` walks a **container** through: `for x in c` over a type implementing this is
  * `for x in c.walk()`, the sequence asked for once before the first turn.

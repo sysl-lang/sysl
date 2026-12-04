@@ -20,7 +20,7 @@ were the middle.
 
 ## Index
 
-[`DebugDepth`](#debugdepth) [`esink`](#esink) [`sink`](#sink) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`printb`](#printb) [`printbf16`](#printbf16) [`printc`](#printc) [`printf16`](#printf16) [`printf32`](#printf32) [`printi`](#printi) [`printq`](#printq) [`printr`](#printr) [`prints`](#prints) [`printu`](#printu) [`putbytes`](#putbytes) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`Embedded`](#embedded) [`FormatSpec`](#formatspec) [`Kind`](#kind) [`Location`](#location) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`Range`](#range) [`Result`](#result) [`Rounding`](#rounding) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`Add`](#add) [`AnyBits`](#anybits) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Debug for (..A)](#debug-for-a) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for unit](#debug-for-unit) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterate for Range[T]](#iterate-for-ranget) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
+[`DebugDepth`](#debugdepth) [`esink`](#esink) [`sink`](#sink) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`printb`](#printb) [`printbf16`](#printbf16) [`printc`](#printc) [`printf16`](#printf16) [`printf32`](#printf32) [`printi`](#printi) [`printq`](#printq) [`printr`](#printr) [`prints`](#prints) [`printu`](#printu) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for unit](#debug-for-unit) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for string](#fromiter-for-string) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
 
 ## Constants
 
@@ -602,6 +602,14 @@ above both is unchanged.
 A short `fwrite` is looped over, and one that wrote nothing ends the loop -- the stream has failed,
 and there is nowhere left to report that to.
 
+### `slice_iter`
+
+```sysl
+slice_iter[T](xs: []const T) -> SliceIter[T]
+```
+
+The cursor over all of `xs`.
+
 ### `stderr`
 
 ```sysl
@@ -664,6 +672,17 @@ keys by its identity instead: two of these are equal exactly when they hold one 
 var seen: Set[ByAddress[Node]] = set()
 seen.add(ByAddress(node))
 ```
+
+### `ChainIter`
+
+```sysl
+struct ChainIter[I, J]
+    a: I
+    b: J
+    second: bool
+```
+
+`a.chain(b)`; `second` once `a` has ended.
 
 ### `Counting`
 
@@ -737,6 +756,57 @@ every host -- `"boot.c"`, `"lib/mem.c"` -- and `bytes` is what the file held, la
 no allocation, may sit in a module `val` on a target with no allocator, and is in the same order
 on every machine: sorted byte by byte on `path`.
 
+### `EnumerateIter`
+
+```sysl
+struct EnumerateIter[I]
+    src: I
+    at: usize
+```
+
+`it.enumerate()`; `at` is the index the next element gets.
+
+### `FilterIter`
+
+```sysl
+struct FilterIter[I, P]
+    src: I
+    p: P
+```
+
+`it.filter(p)`.
+
+### `FilterMapIter`
+
+```sysl
+struct FilterMapIter[I, F, U]
+    src: I
+    f: F
+```
+
+`it.filter_map(f)`.
+
+### `FlatMapIter`
+
+```sysl
+struct FlatMapIter[I, F, J]
+    src: I
+    f: F
+    front: Option[J]
+```
+
+`it.flat_map(f)`; `front` is the cursor `f` answered last, until it ends.
+
+### `FlattenIter`
+
+```sysl
+struct FlattenIter[I, J]
+    src: I
+    front: Option[J]
+```
+
+`it.flatten()`; `front` is the inner cursor being walked.
+
 ### `FormatSpec`
 
 ```sysl
@@ -751,6 +821,16 @@ field`): the field the whole value occupies, the precision each renderer reads i
 and which side the padding goes on.
 
 What honours it is the `display_*` family, whose prose is where the three fields are explained.
+
+### `InspectIter`
+
+```sysl
+struct InspectIter[I, F]
+    src: I
+    f: F
+```
+
+`it.inspect(f)`.
 
 ### `Kind`
 
@@ -814,6 +894,16 @@ is false, the file is empty and the line and column are zero. Nothing about it a
 | `file_bytes` | `file_bytes(self) -> []const u8` | The file's bytes where the location holds them, which costs nothing. |
 | `line` | `line(self) -> u32` | The line, from one; zero where the location is unknown. |
 | `column` | `column(self) -> u32` | The column, from one; zero where the location is unknown. |
+
+### `MapIter`
+
+```sysl
+struct MapIter[I, F, U]
+    src: I
+    f: F
+```
+
+`it.map(f)`.
 
 ### `Option`
 
@@ -901,6 +991,17 @@ gives: what a program asking this wants to know is which libc and which conventi
 Bionic is neither glibc's nor its headers'. A program that means either writes
 `os() == Linux || os() == Android`.
 
+### `PeekableIter`
+
+```sysl
+struct PeekableIter[I, T]
+    src: I
+    peeked: Option[Option[T]]
+```
+
+`it.peekable()`. `peeked` is `Some` once `peek` has read ahead: `Some(Some(x))` holds the element
+read, `Some(None)` that the source had ended.
+
 ### `Range`
 
 ```sysl
@@ -918,8 +1019,9 @@ emits. A counted `for` is still a counter and a comparison, which is what keeps 
 loop in the language free of a struct, an `Option` a step, and a call.
 
 What this type is for is every *other* position — a range bound to a name, passed to a function,
-returned from one, or handed to something generic. `sysl.seq` is the reason it exists: a range is
-the one obvious sequence, and `(0..<n).map(f)` had no receiver to be a method on.
+returned from one, or handed to something generic. A range is the one obvious cursor, and
+`(0..<n).map(f)` needs a receiver to be a method on: it is `Iterate`'s lazy `map`, and a range is
+a `Back`, so `(0..<n).rev()` walks it downwards.
 
 **Only a fully-bounded range becomes one.** `..`, `lo..` and `..hi` mean something in a slice
 index and nothing on their own — a value would have to say what an absent bound *is*, and the
@@ -957,6 +1059,15 @@ Like `Option` this is an ordinary generic enum; `?` reaches it through `Library.
 | `err` | `err(self) -> Option[E]` | And the failure as an `Option`, dropping the success. |
 | `expect_err` | `expect_err(self, msg: string) -> E` |  |
 
+### `RevIter`
+
+```sysl
+struct RevIter[I]
+    src: I
+```
+
+`it.rev()`: the walk from the back, which is itself a `Back` whose back is the front.
+
 ### `Rounding`
 
 ```sysl
@@ -981,6 +1092,43 @@ It sits in the standard module, so a variant is written bare wherever the positi
 `HalfEven` is what money code should use: rounding halves consistently up biases a long run of
 sums upward, and rounding them to the nearest even value does not. It is what IEEE 754 does with
 binary floating point and what accountants call banker's rounding.
+
+### `SkipIter`
+
+```sysl
+struct SkipIter[I]
+    src: I
+    left: usize
+```
+
+`it.skip(n)`; `left` is how many are still to be passed over before the first answer.
+
+### `SkipWhileIter`
+
+```sysl
+struct SkipWhileIter[I, P]
+    src: I
+    p: P
+    started: bool
+```
+
+`it.skip_while(p)`; `started` once `p` has refused one.
+
+### `SliceIter`
+
+```sysl
+struct SliceIter[T]
+    private items: []const T
+    private at: usize
+    private stop: usize
+```
+
+A cursor over a slice: what is left is `items[at..<stop]`, `next` taking from `at` and `next_back`
+from just below `stop`. It holds the view, and the view keeps its storage alive.
+
+**The view is never cut as the walk goes**: a step moves an index, where shortening the view would
+store a new view -- and a view carries its owner, so every step would be a share taken and one
+given back. Two indices are what keeps a chain over a slice a loop of loads.
 
 ### `Stderr`
 
@@ -1007,6 +1155,48 @@ all: a destination fixed at compile time keeps no state, so the type has no fiel
 may have none. Everything the compiler used to supply here by hand is now three declarations a
 reader can check, and the sink they end in is still `putbytes`, so a freestanding target replaces
 the same one function it always did.
+
+### `StepByIter`
+
+```sysl
+struct StepByIter[I]
+    src: I
+    step: usize
+    first: bool
+```
+
+`it.step_by(n)`; `first` until the first element has been answered.
+
+### `TakeIter`
+
+```sysl
+struct TakeIter[I]
+    src: I
+    left: usize
+```
+
+`it.take(n)`; `left` is how many it may still answer.
+
+### `TakeWhileIter`
+
+```sysl
+struct TakeWhileIter[I, P]
+    src: I
+    p: P
+    done: bool
+```
+
+`it.take_while(p)`; `done` once `p` has refused one.
+
+### `ZipIter`
+
+```sysl
+struct ZipIter[I, J]
+    a: I
+    b: J
+```
+
+`a.zip(b)`. The left side is asked first, so where it has ended the right is not asked at all.
 
 ## Traits
 
@@ -1037,6 +1227,29 @@ anything the program counts or reads an address through -- `&T`, a string, a sli
 pointer -- are out, each having bit patterns that are not a value.
 
 It is what `sysl.buf`'s `set_len` asks of a buffer's element type (`library/core.md § AnyBits`).
+
+### `Back`
+
+```sysl
+trait Back: Iterate
+    next_back(*self) -> Option[Self::Item]
+    rev(self) -> RevIter[Self]
+    rfind(self, p: Self::Item -> bool) -> Option[Self::Item]
+    rfold[A](self, init: A, f: (A, Self::Item) -> A) -> A
+    rposition(self, p: Self::Item -> bool) -> Option[usize]
+```
+
+A cursor that can also be walked from the **back**: slices, `Range`, and the `Deque`, `Ring` and
+`Buf` cursors. `next` and `next_back` take from the two ends of what is left, and the walk ends when
+they meet.
+
+| Member | Signature | Description |
+|---|---|---|
+| `next_back` | `next_back(*self) -> Option[Self::Item]` |  |
+| `rev` | `rev(self) -> RevIter[Self]` | The walk backwards. |
+| `rfind` | `rfind(self, p: Self::Item -> bool) -> Option[Self::Item]` | The last element satisfying `p`. |
+| `rfold` | `rfold[A](self, init: A, f: (A, Self::Item) -> A) -> A` | `fold` from the back. |
+| `rposition` | `rposition(self, p: Self::Item -> bool) -> Option[usize]` | The index, **from the front**, of the last element satisfying `p`. |
 
 ### `BitAnd`
 
@@ -1432,6 +1645,19 @@ blocks — and a call says which it means by the argument it wrote.
 |---|---|---|
 | `from` | `from(value: T) -> Self` |  |
 
+### `FromIter`
+
+```sysl
+trait FromIter[E]
+    from_iter[I: Iterate[Item = E]](it: I) -> Self
+```
+
+What `collect` builds: a collection made from a walk of its elements.
+
+| Member | Signature | Description |
+|---|---|---|
+| `from_iter` | `from_iter[I: Iterate[Item = E]](it: I) -> Self` |  |
+
 ### `Hash`
 
 ```sysl
@@ -1533,12 +1759,75 @@ and recovering a remainder as `rest - q * chunk` -- and every integer type has `
 width, so nothing is excluded by asking for it and the compiler supplies the membership either
 way.
 
+### `Iterable`
+
+```sysl
+trait Iterable[E]
+    iter(self) -> SliceIter[E]
+```
+
+Where a lazy chain over contiguous storage starts: `xs.iter()` on a slice or a `Buf`, and
+`arr[..].iter()` on an array.
+
+**It is not `walk()`, and a slice is not itself an `Iterate`.** A `for` walks a slice, an array and
+a `Buf` by address, and a `Buf`'s `walk` answers its view so the loop stays an index: a method that
+answers an element found by such a loop is then known to answer a place of its receiver, and is
+called without a count (`reference/memory.md § A method's answer borrowed from its receiver`).
+Through a cursor the element would come out of `next` and the borrow would no longer be followed.
+So `walk` stays what a `for` uses, and `iter` is the cursor a chain starts from.
+
+**An array has no `iter` of its own**: a member taking the array by value cannot answer a view of
+its copy, and one taking `*self` cannot be called on a `val`. `arr[..]` is the view, and its `iter`
+is the chain head.
+
+| Member | Signature | Description |
+|---|---|---|
+| `iter` | `iter(self) -> SliceIter[E]` |  |
+
 ### `Iterate`
 
 ```sysl
 trait Iterate
     type Item
     next(*self) -> Option[Self::Item]
+    size_hint(self) -> (usize, Option[usize])
+    map[U, F: Fn1[Self::Item, U]](self, f: F) -> MapIter[Self, F, U]
+    filter[P: Fn1[Self::Item, bool]](self, p: P) -> FilterIter[Self, P]
+    filter_map[U, F: Fn1[Self::Item, Option[U]]](self, f: F) -> FilterMapIter[Self, F, U]
+    take(self, n: usize) -> TakeIter[Self]
+    skip(self, n: usize) -> SkipIter[Self]
+    take_while[P: Fn1[Self::Item, bool]](self, p: P) -> TakeWhileIter[Self, P]
+    skip_while[P: Fn1[Self::Item, bool]](self, p: P) -> SkipWhileIter[Self, P]
+    step_by(self, n: usize) -> StepByIter[Self]
+    enumerate(self) -> EnumerateIter[Self]
+    zip[J: Iterate](self, other: J) -> ZipIter[Self, J]
+    chain[J: Iterate[Item = Self::Item]](self, other: J) -> ChainIter[Self, J]
+    flat_map[J: Iterate, F: Fn1[Self::Item, J]](self, f: F) -> FlatMapIter[Self, F, J]
+    flatten(self) -> FlattenIter[Self, Self::Item]
+    peekable(self) -> PeekableIter[Self, Self::Item]
+    inspect[F: Fn1[Self::Item, unit]](self, f: F) -> InspectIter[Self, F]
+    fold[A](self, init: A, f: (A, Self::Item) -> A) -> A
+    each(self, f: Self::Item -> unit)
+    count(self) -> usize
+    count_where(self, p: Self::Item -> bool) -> usize
+    any(self, p: Self::Item -> bool) -> bool
+    all(self, p: Self::Item -> bool) -> bool
+    find(self, p: Self::Item -> bool) -> Option[Self::Item]
+    position(self, p: Self::Item -> bool) -> Option[usize]
+    last(self) -> Option[Self::Item]
+    nth(self, n: usize) -> Option[Self::Item]
+    min(self) -> Option[Self::Item]
+    max(self) -> Option[Self::Item]
+    min_by(self, lt: (Self::Item, Self::Item) -> bool) -> Option[Self::Item]
+    max_by(self, lt: (Self::Item, Self::Item) -> bool) -> Option[Self::Item]
+    min_by_key[K: Ord](self, key: Self::Item -> K) -> Option[Self::Item]
+    max_by_key[K: Ord](self, key: Self::Item -> K) -> Option[Self::Item]
+    sum(self) -> Self::Item
+    product(self) -> Self::Item
+    is_sorted(self) -> bool
+    is_sorted_by(self, lt: (Self::Item, Self::Item) -> bool) -> bool
+    eq_iter[J: Iterate[Item = Self::Item]](self, other: J) -> bool
+    collect[C: FromIter[Self::Item]](self) -> C
 ```
 
 What a `for` walks, when what it walks is not a range, an array or a slice.
@@ -1555,9 +1844,58 @@ thing and the choice is the cursor's. That is what lets a signature be generic o
 -- `count_all[I: Iterate](it: I)` names no element and needs none, where `Iterate[E]` would have
 asked for an `E` nothing in the call could say. An object still says which: `*Iterate[string]`.
 
+**Everything else here is provided, and LAZY.** An adapter (`map`, `filter`, `take`, …) answers a
+named cursor struct holding its source **by value** and does nothing until something calls `next`
+on it; a consumer (`fold`, `count`, `sum`, `collect`, …) is what calls it. The structs are public
+(`MapIter`, `FilterIter`, …) so a function can return a chain. A callable is taken as a written
+type parameter (`F: Fn1[Self::Item, U]`) or a bare arrow, so it is monomorphized and never boxed,
+and a chain built and drained in one frame compiles to the loop a hand would write: no call, no
+allocation and no adapter struct in memory at `-O2`.
+
+A consumer takes the cursor **by value**, so it drains a copy: a cursor handed to `count` is still
+where it was afterwards, as a `for` leaves it.
+
 | Member | Signature | Description |
 |---|---|---|
 | `next` | `next(*self) -> Option[Self::Item]` |  |
+| `size_hint` | `size_hint(self) -> (usize, Option[usize])` | How many elements are left, as a lower bound and an upper bound where one is known. |
+| `map` | `map[U, F: Fn1[Self::Item, U]](self, f: F) -> MapIter[Self, F, U]` | Every element, transformed by `f` when it is reached. |
+| `filter` | `filter[P: Fn1[Self::Item, bool]](self, p: P) -> FilterIter[Self, P]` | The elements `p` accepts. |
+| `filter_map` | `filter_map[U, F: Fn1[Self::Item, Option[U]]](self, f: F) -> FilterMapIter[Self, F, U]` | The `Some` payloads of `f`'s answers: a `filter` and a `map` in one step. |
+| `take` | `take(self, n: usize) -> TakeIter[Self]` | The first `n` elements, or all of them where there are fewer. |
+| `skip` | `skip(self, n: usize) -> SkipIter[Self]` | Every element after the first `n`; nothing where there are no more than `n`. |
+| `take_while` | `take_while[P: Fn1[Self::Item, bool]](self, p: P) -> TakeWhileIter[Self, P]` | The elements before the first one `p` refuses. |
+| `skip_while` | `skip_while[P: Fn1[Self::Item, bool]](self, p: P) -> SkipWhileIter[Self, P]` | Every element from the first one `p` refuses on. |
+| `step_by` | `step_by(self, n: usize) -> StepByIter[Self]` | The first element, then every `n`-th after it. |
+| `enumerate` | `enumerate(self) -> EnumerateIter[Self]` | Every element with its index from the start of this walk: `(0, a)`, `(1, b)`, … |
+| `zip` | `zip[J: Iterate](self, other: J) -> ZipIter[Self, J]` | Pairs of one element from each side, ending when **either** side ends. |
+| `chain` | `chain[J: Iterate[Item = Self::Item]](self, other: J) -> ChainIter[Self, J]` | This walk, then `other`'s. |
+| `flat_map` | `flat_map[J: Iterate, F: Fn1[Self::Item, J]](self, f: F) -> FlatMapIter[Self, F, J]` | Every element turned into a cursor by `f`, and those cursors walked end to end. |
+| `flatten` | `flatten(self) -> FlattenIter[Self, Self::Item]` | A walk of cursors, walked end to end. |
+| `peekable` | `peekable(self) -> PeekableIter[Self, Self::Item]` | This walk with a `peek` that reads the next element without passing it. |
+| `inspect` | `inspect[F: Fn1[Self::Item, unit]](self, f: F) -> InspectIter[Self, F]` | Every element unchanged, each handed to `f` first when it is reached. |
+| `fold` | `fold[A](self, init: A, f: (A, Self::Item) -> A) -> A` | Every element, in order, passed to something that returns a value carried to the next. |
+| `each` | `each(self, f: Self::Item -> unit)` | Every element, in order, handed to `f`. |
+| `count` | `count(self) -> usize` | How many elements there are. |
+| `count_where` | `count_where(self, p: Self::Item -> bool) -> usize` | How many elements satisfy `p`. |
+| `any` | `any(self, p: Self::Item -> bool) -> bool` | Whether any element satisfies `p`. |
+| `all` | `all(self, p: Self::Item -> bool) -> bool` | Whether every element satisfies `p`; `true` for an empty walk. |
+| `find` | `find(self, p: Self::Item -> bool) -> Option[Self::Item]` | The first element satisfying `p`. |
+| `position` | `position(self, p: Self::Item -> bool) -> Option[usize]` | The index, from the start of this walk, of the first element satisfying `p`. |
+| `last` | `last(self) -> Option[Self::Item]` | The last element. |
+| `nth` | `nth(self, n: usize) -> Option[Self::Item]` | The element at index `n` of this walk, counted from 0. |
+| `min` | `min(self) -> Option[Self::Item]` | The least element; **the first** of several equal ones. |
+| `max` | `max(self) -> Option[Self::Item]` | The greatest element; **the last** of several equal ones, so `min` and `max` of a stable order are stable. |
+| `min_by` | `min_by(self, lt: (Self::Item, Self::Item) -> bool) -> Option[Self::Item]` | The least element under `lt`; the first of several equal ones. |
+| `max_by` | `max_by(self, lt: (Self::Item, Self::Item) -> bool) -> Option[Self::Item]` | The greatest element under `lt`; the last of several equal ones. |
+| `min_by_key` | `min_by_key[K: Ord](self, key: Self::Item -> K) -> Option[Self::Item]` | The element whose `key` is least; the first of several equal ones. |
+| `max_by_key` | `max_by_key[K: Ord](self, key: Self::Item -> K) -> Option[Self::Item]` | The element whose `key` is greatest; the last of several equal ones. |
+| `sum` | `sum(self) -> Self::Item` | Every element added up; `zero()` for an empty walk. |
+| `product` | `product(self) -> Self::Item` | Every element multiplied together; `one()` for an empty walk. |
+| `is_sorted` | `is_sorted(self) -> bool` | Whether no element is less than the one before it. |
+| `is_sorted_by` | `is_sorted_by(self, lt: (Self::Item, Self::Item) -> bool) -> bool` | Whether no element is less than the one before it under `lt`. |
+| `eq_iter` | `eq_iter[J: Iterate[Item = Self::Item]](self, other: J) -> bool` | Whether the two walks have the same elements in the same order and end together. |
+| `collect` | `collect[C: FromIter[Self::Item]](self) -> C` | Every element gathered into a collection, the kind the context asks for: `val b: Buf[int] = it.collect()`. |
 
 ### `Mul`
 
@@ -1791,6 +2129,58 @@ The value `x + zero() == x` holds for.
 | `zero` | `zero() -> Self` |  |
 
 ## Implementations
+
+### Back for ChainIter[I, J]
+
+```sysl
+impl[I: Back, J: Back[Item = I::Item]] Back for ChainIter[I, J]
+```
+
+### Back for FilterIter[I, P]
+
+```sysl
+impl[I: Back, P: Fn1[I::Item, bool]] Back for FilterIter[I, P]
+```
+
+### Back for FilterMapIter[I, F, U]
+
+```sysl
+impl[I: Back, F: Fn1[I::Item, Option[U]], U] Back for FilterMapIter[I, F, U]
+```
+
+### Back for InspectIter[I, F]
+
+```sysl
+impl[I: Back, F: Fn1[I::Item, unit]] Back for InspectIter[I, F]
+```
+
+### Back for MapIter[I, F, U]
+
+```sysl
+impl[I: Back, F: Fn1[I::Item, U], U] Back for MapIter[I, F, U]
+```
+
+### Back for Range[T]
+
+```sysl
+impl[T: Integer + Add + One] Back for Range[T]
+```
+
+Walking one from the top end, with the same care at the bottom: the element equal to `lo` of an
+inclusive range clears `inclusive` rather than stepping `hi` below it, so `0..=0u8` never steps
+under zero. A half-open range's `hi` is past the last element, so it steps down before answering.
+
+### Back for RevIter[I]
+
+```sysl
+impl[I: Back] Back for RevIter[I]
+```
+
+### Back for SliceIter[T]
+
+```sysl
+impl[T] Back for SliceIter[T]
+```
 
 ### Debug for (..A)
 
@@ -2177,6 +2567,14 @@ impl FloatBits for f32
 impl FloatBits for real
 ```
 
+### FromIter for string
+
+```sysl
+impl FromIter[char] for string
+```
+
+The walk's characters, encoded as UTF-8.
+
 ### Hash for (..A)
 
 ```sysl
@@ -2276,6 +2674,66 @@ top half would bucket every one of them together.
 impl Hash for unit
 ```
 
+### Iterable for []const T
+
+```sysl
+impl[T] Iterable[T] for []const T
+```
+
+### Iterate for ChainIter[I, J]
+
+```sysl
+impl[I: Iterate, J: Iterate[Item = I::Item]] Iterate for ChainIter[I, J]
+```
+
+### Iterate for EnumerateIter[I]
+
+```sysl
+impl[I: Iterate] Iterate for EnumerateIter[I]
+```
+
+### Iterate for FilterIter[I, P]
+
+```sysl
+impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for FilterIter[I, P]
+```
+
+### Iterate for FilterMapIter[I, F, U]
+
+```sysl
+impl[I: Iterate, F: Fn1[I::Item, Option[U]], U] Iterate for FilterMapIter[I, F, U]
+```
+
+### Iterate for FlatMapIter[I, F, J]
+
+```sysl
+impl[I: Iterate, F: Fn1[I::Item, J], J: Iterate] Iterate for FlatMapIter[I, F, J]
+```
+
+### Iterate for FlattenIter[I, J]
+
+```sysl
+impl[I: Iterate[Item = J], J: Iterate] Iterate for FlattenIter[I, J]
+```
+
+### Iterate for InspectIter[I, F]
+
+```sysl
+impl[I: Iterate, F: Fn1[I::Item, unit]] Iterate for InspectIter[I, F]
+```
+
+### Iterate for MapIter[I, F, U]
+
+```sysl
+impl[I: Iterate, F: Fn1[I::Item, U], U] Iterate for MapIter[I, F, U]
+```
+
+### Iterate for PeekableIter[I, T]
+
+```sysl
+impl[I: Iterate[Item = T], T] Iterate for PeekableIter[I, T]
+```
+
 ### Iterate for Range[T]
 
 ```sysl
@@ -2294,6 +2752,54 @@ obvious spelling advances `lo` after yielding and tests `lo > hi`; at `0..255u8`
 wraps to zero and the walk starts again, because there is no `u8` one greater than the last one.
 So on yielding the element equal to `hi` this clears `inclusive` and leaves `lo` where it is: the
 half-open test then stops the next call, and nothing is ever incremented past the end.
+
+### Iterate for RevIter[I]
+
+```sysl
+impl[I: Back] Iterate for RevIter[I]
+```
+
+### Iterate for SkipIter[I]
+
+```sysl
+impl[I: Iterate] Iterate for SkipIter[I]
+```
+
+### Iterate for SkipWhileIter[I, P]
+
+```sysl
+impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for SkipWhileIter[I, P]
+```
+
+### Iterate for SliceIter[T]
+
+```sysl
+impl[T] Iterate for SliceIter[T]
+```
+
+### Iterate for StepByIter[I]
+
+```sysl
+impl[I: Iterate] Iterate for StepByIter[I]
+```
+
+### Iterate for TakeIter[I]
+
+```sysl
+impl[I: Iterate] Iterate for TakeIter[I]
+```
+
+### Iterate for TakeWhileIter[I, P]
+
+```sysl
+impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for TakeWhileIter[I, P]
+```
+
+### Iterate for ZipIter[I, J]
+
+```sysl
+impl[I: Iterate, J: Iterate] Iterate for ZipIter[I, J]
+```
 
 ### One for bf16
 
@@ -2401,6 +2907,16 @@ impl PartialOrd for never
 ```sysl
 impl PartialOrd for unit
 ```
+
+### PeekableIter[I, T]
+
+```sysl
+impl[I: Iterate[Item = T], T] PeekableIter[I, T]
+```
+
+| Member | Signature | Description |
+|---|---|---|
+| `peek` | `peek(*self) -> Option[T]` | The next element, without passing it: the following `next` answers the same. |
 
 ### Writer for Counting
 

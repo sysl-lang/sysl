@@ -256,44 +256,29 @@ nothing for `self` to be until the call has already done the work. What it hands
 called exactly once for each index, in order, and the buffer is given the length the answer is known
 to have, so it grows once.
 
-**`(0..<n).map(f)` says the same thing**, and is what a reader reaches for first. A range with both
-ends written is a [value](/reference/expressions/) and implements this trait, so every member here is
-on one.
+**A range is not a `Sequence`: it is a cursor**, so `(0..<n).map(f)` is
+[`Iterate`](/library/iter/)'s **lazy** `map`, and `collect` makes the buffer. Nothing is materialized to
+answer a question about a range, so `any` over a very long one costs the predicate and no storage.
 
 ```sysl
-import sysl.seq.Sequence
+import sysl.buf.Buf
 
-print((0..<5).map(i -> i * i))
-print((0..<10).filter(i -> i % 3 == 0))
+val squares: Buf[int] = (0..<5).map(i -> i * i).collect()
+
+print(squares)
 print((0..<10).fold(0, (a, n) -> a + n))
-```
-
-```output
-[0, 1, 4, 9, 16]
-[0, 3, 6, 9]
-45
-```
-
-**Nothing is materialized to answer a question about a range**, which is the difference from the
-slice implementation rather than a detail of it: the seven members that do not build a sequence walk
-and stop, so a question about the front of a very long range costs the predicate and no storage at
-all.
-
-```sysl
-import sysl.seq.Sequence
-
 print((0..<1000000).any(i -> i == 3))
 ```
 
 ```output
+[0, 1, 4, 9, 16]
+45
 true
 ```
 
-So what `generate` keeps is the **allocation**. A count is a length in hand, so it gives its buffer
-the size the answer will be and grows once; a range is two bounds, and working its length out
-generically means arithmetic at a type the bound says only is an integer — so a range's `map` doubles
-the way `filter` does. Reach for `generate` where the count is what you have, and for the range
-where the range is.
+So what `generate` keeps is the **allocation**: a count is a length in hand, so it gives its buffer
+the size the answer will be and grows once. Reach for `generate` where the count is what you have,
+and for the range where the range is.
 
 ## An array has the members too
 
@@ -340,15 +325,28 @@ of its own — which is what an arrow desugars to — has no table slot
 right trade here, because what a program holds is a slice or a `Buf` and both have types; a trait
 meant to be *erased* writes `&Fn(…)` deliberately, and keeps its slots.
 
-## Eager, and what that leaves room for
+## Eager, and the lazy layer beside it
 
 `map` returns a slice rather than a description of one, and each stage of a chain is complete before
-the next begins. **The lazy alternative** — an adapter that describes the work and is evaluated by
-whatever finally walks it — needs a type a trait can name without an implementation spelling it out,
-which is what an [associated type](/reference/traits/) is. The language has those now; the library has
-not been rebuilt on them, so [`Iterate`](/library/core/) still carries its element as a parameter, and
-a slice is not an `Iterate` in any case — a `for` walks one by address.
+the next begins. **The lazy alternative is [`Iterate`](/library/iter/)'s**: `xs.iter()` is a cursor
+over a slice or a `Buf`, its `map` and `filter` describe the work, and nothing runs until a consumer
+such as `collect` or `fold` drains the chain — which allocates only what `collect` builds.
 
-Swift makes the same trade and opts into laziness explicitly, with the eager spelling as the default
-one. That is the shape this leaves room for: a `.lazy` view is additive, and nothing on this page
-changes when it arrives.
+```sysl
+import sysl.seq.Sequence
+import sysl.buf.Buf
+
+val xs = [1, 2, 3, 4, 5, 6]
+val eager = xs[..].filter(n -> n % 2 == 0).map(n -> n * n)
+val lazy: Buf[int] = xs[..].iter().filter(n -> n % 2 == 0).map(n -> n * n).collect()
+
+print(eager, lazy)
+```
+
+```output
+[4, 16, 36] [4, 16, 36]
+```
+
+A slice is not itself an `Iterate` — a `for` walks one by address — so the eager members keep their
+names here, and the lazy chain starts with `iter()`. Swift makes the same trade, with the eager
+spelling as the default and laziness asked for explicitly.

@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for Frozen[T]](#display-for-frozent) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for Frozen[T]](#display-for-frozent) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -398,6 +398,14 @@ A buffer that grows has nothing to fail at, so the whole of implementing the lat
 it: every member of `Fallible` has a default, and a trait like that needs no block
 (`reference/traits.md § Conformance is explicit, always`).
 
+### FromIter for Buf[T]
+
+```sysl
+impl[T] FromIter[T] for Buf[T]
+```
+
+`collect` into a buffer: room for the walk's lower size hint first, then a `push` an element.
+
 ### Hash for Buf[T]
 
 ```sysl
@@ -442,6 +450,15 @@ member moves the storage.
 ```sysl
 impl[T] IndexSet[usize, T] for Buf[T]
 ```
+
+### Iterable for Buf[T]
+
+```sysl
+impl[T] Iterable[T] for Buf[T]
+```
+
+`b.iter()` is the cursor over the view a lazy chain starts from (`Iterable`), where `walk` stays
+the view itself so a `for` over a buffer walks it by index.
 
 ### Iterate for FrozenWalk[T]
 

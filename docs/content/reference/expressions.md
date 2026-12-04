@@ -900,9 +900,10 @@ print(r)
 a range with an open end is only allowed in a slice index
 ```
 
-Because a range is a value, it implements [`Sequence`](/library/seq/), so `(0..<n).map(f)` works as
-written. Nothing is materialized to answer a question about one, so `(0..<1_000_000).any(p)` costs
-the predicate calls and no storage. An array is a `Sequence` too, at every length, so a question
+Because a range is a value, it is a cursor — an [`Iterate`](/library/iter/) and a `Back` — so
+`(0..<n).map(f)` works as written, and is **lazy**: it runs when something drains it, and
+`(0..<n).map(f).collect()` makes a buffer. Nothing is materialized to answer a question about one, so
+`(0..<1_000_000).any(p)` costs the predicate calls and no storage. An array is a `Sequence` too, at every length, so a question
 asked of a table needs no `[..]` first: `RUNS.any(p)` on a `val RUNS = [...]`
 ([arrays](/reference/arrays/#asking-one-a-question)).
 

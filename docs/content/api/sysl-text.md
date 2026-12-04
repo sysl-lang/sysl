@@ -800,7 +800,6 @@ one a program has to find.
 |---|---|---|
 | `offset` | `offset -> usize` | Where the cursor is, in bytes from the start of the run it was made over. |
 | `peek` | `peek(self) -> Option[char]` | The next character without moving to it. |
-| `count` | `count(self) -> usize` | How many characters are left, which costs a walk of the remaining bytes -- there is nothing in the representation that knows it, since the whole point of UTF-8 is that the count and the byte length are different numbers. |
 
 ### `CString`
 

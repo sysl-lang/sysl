@@ -1,0 +1,431 @@
+module sysl
+
+/** The cursors `Iterate`'s adapters answer, one struct per adapter.
+ *
+ * **They are in the standard module because `Iterate` is.** Its provided `map` answers a `MapIter`,
+ * so the module declaring `Iterate` names every one of these, and a struct declared in a module of its
+ * own would make that module and this one depend on each other -- which the module graph refuses
+ * (`reference/modules.md § The module graph is acyclic`). The `Iter` suffix keeps them clear of the
+ * containers' names (`sysl.container.Map`) and of `sysl.cmp.Rev`, the order wrapper.
+ *
+ * Every one holds its source **by value**, and a closure as the type parameter it was given, so a
+ * chain is one struct of structs whose `next` calls inline into each other.
+ */
+
+// -- size hints: the bounds an adapter answers from its source's ----------------------------------
+
+private hint_add(a: (usize, Option[usize]), b: (usize, Option[usize])) -> (usize, Option[usize])
+    val lo = a.0.checked_add(b.0).unwrap_or(0usize -% 1)
+
+    val hi = if a.1.is_some() && b.1.is_some() then a.1.unwrap().checked_add(b.1.unwrap()) else None
+
+    (lo, hi)
+
+private hint_min(a: Option[usize], b: Option[usize]) -> Option[usize]
+    if a.is_none() then return b
+    if b.is_none() then return a
+    if a.unwrap() < b.unwrap() then a else b
+
+private sat_sub(a: usize, b: usize) -> usize = if a > b then a - b else 0
+
+// What is left of a step-by walk of `n` remaining elements: the first (when it is still to come),
+// then one in every `step`.
+private stepped(n: usize, step: usize, first: bool) -> usize
+    if first then return if n == 0 then 0 else 1 + (n - 1) / step
+    n / step
+
+/** `it.map(f)`. */
+struct MapIter[I, F, U]
+    src: I
+    f: F
+
+impl[I: Iterate, F: Fn1[I::Item, U], U] Iterate for MapIter[I, F, U]
+    type Item = U
+
+    next(*self) -> Option[U]
+        self.src.next() match
+            Some(x) -> Some(self.f.call(x))
+            None -> None
+
+    override size_hint(self) -> (usize, Option[usize]) = self.src.size_hint()
+
+impl[I: Back, F: Fn1[I::Item, U], U] Back for MapIter[I, F, U]
+    next_back(*self) -> Option[U]
+        self.src.next_back() match
+            Some(x) -> Some(self.f.call(x))
+            None -> None
+
+/** `it.filter(p)`. */
+struct FilterIter[I, P]
+    src: I
+    p: P
+
+impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for FilterIter[I, P]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        loop
+            self.src.next() match
+                Some(x) -> if self.p.call(x) then return Some(x)
+                None -> return None
+
+    override size_hint(self) -> (usize, Option[usize]) = (0, self.src.size_hint().1)
+
+impl[I: Back, P: Fn1[I::Item, bool]] Back for FilterIter[I, P]
+    next_back(*self) -> Option[I::Item]
+        loop
+            self.src.next_back() match
+                Some(x) -> if self.p.call(x) then return Some(x)
+                None -> return None
+
+/** `it.filter_map(f)`. */
+struct FilterMapIter[I, F, U]
+    src: I
+    f: F
+
+impl[I: Iterate, F: Fn1[I::Item, Option[U]], U] Iterate for FilterMapIter[I, F, U]
+    type Item = U
+
+    next(*self) -> Option[U]
+        loop
+            self.src.next() match
+                Some(x) ->
+                    val y = self.f.call(x)
+                    if y.is_some() then return y
+                None -> return None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = (0, self.src.size_hint().1)
+
+impl[I: Back, F: Fn1[I::Item, Option[U]], U] Back for FilterMapIter[I, F, U]
+    next_back(*self) -> Option[U]
+        loop
+            self.src.next_back() match
+                Some(x) ->
+                    val y = self.f.call(x)
+                    if y.is_some() then return y
+                None -> return None
+    end next_back
+
+/** `it.take(n)`; `left` is how many it may still answer. */
+struct TakeIter[I]
+    src: I
+    left: usize
+
+impl[I: Iterate] Iterate for TakeIter[I]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        if self.left == 0 then return None
+        self.left -= 1
+        self.src.next()
+
+    override size_hint(self) -> (usize, Option[usize])
+        if self.left == 0 then return (0, Some(0))
+
+        val (lo, hi) = self.src.size_hint()
+
+        (if lo < self.left then lo else self.left, hint_min(hi, Some(self.left)))
+
+/** `it.skip(n)`; `left` is how many are still to be passed over before the first answer. */
+struct SkipIter[I]
+    src: I
+    left: usize
+
+impl[I: Iterate] Iterate for SkipIter[I]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        while self.left > 0
+            self.left -= 1
+            if self.src.next().is_none() then return None
+
+        self.src.next()
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (lo, hi) = self.src.size_hint()
+
+        (sat_sub(lo, self.left), hi.map(h -> sat_sub(h, self.left)))
+
+/** `it.take_while(p)`; `done` once `p` has refused one. */
+struct TakeWhileIter[I, P]
+    src: I
+    p: P
+    done: bool
+
+impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for TakeWhileIter[I, P]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        if self.done then return None
+
+        self.src.next() match
+            Some(x) ->
+                if self.p.call(x) then return Some(x)
+                self.done = true
+                None
+            None -> None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = if self.done then (0, Some(0)) else (0, self.src.size_hint().1)
+
+/** `it.skip_while(p)`; `started` once `p` has refused one. */
+struct SkipWhileIter[I, P]
+    src: I
+    p: P
+    started: bool
+
+impl[I: Iterate, P: Fn1[I::Item, bool]] Iterate for SkipWhileIter[I, P]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        if self.started then return self.src.next()
+
+        loop
+            self.src.next() match
+                Some(x) ->
+                    if !self.p.call(x)
+                        self.started = true
+                        return Some(x)
+                    end if
+                None -> return None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (lo, hi) = self.src.size_hint()
+
+        (if self.started then lo else 0, hi)
+
+/** `it.step_by(n)`; `first` until the first element has been answered. */
+struct StepByIter[I]
+    src: I
+    step: usize
+    first: bool
+
+impl[I: Iterate] Iterate for StepByIter[I]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        if self.first
+            self.first = false
+            return self.src.next()
+        end if
+
+        var i: usize = 1
+
+        while i < self.step
+            if self.src.next().is_none() then return None
+            i += 1
+
+        self.src.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (lo, hi) = self.src.size_hint()
+
+        (stepped(lo, self.step, self.first), hi.map(h -> stepped(h, self.step, self.first)))
+
+/** `it.enumerate()`; `at` is the index the next element gets. */
+struct EnumerateIter[I]
+    src: I
+    at: usize
+
+impl[I: Iterate] Iterate for EnumerateIter[I]
+    type Item = (usize, I::Item)
+
+    next(*self) -> Option[(usize, I::Item)]
+        self.src.next() match
+            Some(x) ->
+                val i = self.at
+                self.at += 1
+                Some((i, x))
+            None -> None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = self.src.size_hint()
+
+/** `a.zip(b)`. The left side is asked first, so where it has ended the right is not asked at all. */
+struct ZipIter[I, J]
+    a: I
+    b: J
+
+impl[I: Iterate, J: Iterate] Iterate for ZipIter[I, J]
+    type Item = (I::Item, J::Item)
+
+    next(*self) -> Option[(I::Item, J::Item)]
+        val x = self.a.next()
+
+        if x.is_none() then return None
+
+        self.b.next() match
+            Some(y) -> Some((x.unwrap(), y))
+            None -> None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (alo, ahi) = self.a.size_hint()
+        val (blo, bhi) = self.b.size_hint()
+
+        (if alo < blo then alo else blo, hint_min(ahi, bhi))
+
+/** `a.chain(b)`; `second` once `a` has ended. */
+struct ChainIter[I, J]
+    a: I
+    b: J
+    second: bool
+
+impl[I: Iterate, J: Iterate[Item = I::Item]] Iterate for ChainIter[I, J]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        if !self.second
+            val x = self.a.next()
+            if x.is_some() then return x
+            self.second = true
+        end if
+
+        self.b.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        if self.second then return self.b.size_hint()
+        hint_add(self.a.size_hint(), self.b.size_hint())
+
+impl[I: Back, J: Back[Item = I::Item]] Back for ChainIter[I, J]
+    next_back(*self) -> Option[I::Item]
+        val y = self.b.next_back()
+
+        if y.is_some() then return y
+
+        self.a.next_back()
+
+/** `it.flat_map(f)`; `front` is the cursor `f` answered last, until it ends. */
+struct FlatMapIter[I, F, J]
+    src: I
+    f: F
+    front: Option[J]
+
+impl[I: Iterate, F: Fn1[I::Item, J], J: Iterate] Iterate for FlatMapIter[I, F, J]
+    type Item = J::Item
+
+    next(*self) -> Option[J::Item]
+        loop
+            if self.front.is_some()
+                var cur = self.front.unwrap()
+                val x = cur.next()
+
+                self.front = Some(cur)
+                if x.is_some() then return x
+            end if
+
+            self.src.next() match
+                Some(s) -> self.front = Some(self.f.call(s))
+                None ->
+                    self.front = None
+                    return None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (lo, hi) = if self.front.is_some() then self.front.unwrap().size_hint() else (0, Some(0))
+        val rest = self.src.size_hint()
+
+        (lo, if rest.1 == Some(0) then hi else None)
+
+/** `it.flatten()`; `front` is the inner cursor being walked. */
+struct FlattenIter[I, J]
+    src: I
+    front: Option[J]
+
+impl[I: Iterate[Item = J], J: Iterate] Iterate for FlattenIter[I, J]
+    type Item = J::Item
+
+    next(*self) -> Option[J::Item]
+        loop
+            if self.front.is_some()
+                var cur = self.front.unwrap()
+                val x = cur.next()
+
+                self.front = Some(cur)
+                if x.is_some() then return x
+            end if
+
+            self.src.next() match
+                Some(s) -> self.front = Some(s)
+                None ->
+                    self.front = None
+                    return None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (lo, hi) = if self.front.is_some() then self.front.unwrap().size_hint() else (0, Some(0))
+        val rest = self.src.size_hint()
+
+        (lo, if rest.1 == Some(0) then hi else None)
+
+/** `it.peekable()`. `peeked` is `Some` once `peek` has read ahead: `Some(Some(x))` holds the element
+ * read, `Some(None)` that the source had ended.
+ */
+struct PeekableIter[I, T]
+    src: I
+    peeked: Option[Option[T]]
+
+impl[I: Iterate[Item = T], T] PeekableIter[I, T]
+    /** The next element, without passing it: the following `next` answers the same. */
+    peek(*self) -> Option[T]
+        if self.peeked.is_none() then self.peeked = Some(self.src.next())
+        self.peeked.unwrap()
+
+impl[I: Iterate[Item = T], T] Iterate for PeekableIter[I, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        if self.peeked.is_some()
+            val x = self.peeked.unwrap()
+            self.peeked = None
+            return x
+        end if
+
+        self.src.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        if self.peeked.is_none() then return self.src.size_hint()
+        if self.peeked.unwrap().is_none() then return (0, Some(0))
+        hint_add((1, Some(1)), self.src.size_hint())
+
+/** `it.inspect(f)`. */
+struct InspectIter[I, F]
+    src: I
+    f: F
+
+impl[I: Iterate, F: Fn1[I::Item, unit]] Iterate for InspectIter[I, F]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item]
+        val x = self.src.next()
+
+        if x.is_some() then self.f.call(x.unwrap())
+        x
+
+    override size_hint(self) -> (usize, Option[usize]) = self.src.size_hint()
+
+impl[I: Back, F: Fn1[I::Item, unit]] Back for InspectIter[I, F]
+    next_back(*self) -> Option[I::Item]
+        val x = self.src.next_back()
+
+        if x.is_some() then self.f.call(x.unwrap())
+        x
+
+/** `it.rev()`: the walk from the back, which is itself a `Back` whose back is the front. */
+struct RevIter[I]
+    src: I
+
+impl[I: Back] Iterate for RevIter[I]
+    type Item = I::Item
+
+    next(*self) -> Option[I::Item] = self.src.next_back()
+
+    override size_hint(self) -> (usize, Option[usize]) = self.src.size_hint()
+
+impl[I: Back] Back for RevIter[I]
+    next_back(*self) -> Option[I::Item] = self.src.next()
