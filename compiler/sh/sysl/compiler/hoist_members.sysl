@@ -569,6 +569,17 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
                     continue
                 end if
 
+        // A trait's member that stepped aside from the type's own of its name joins their overload
+        // set, which takes it only where a call can tell the two apart.
+        if home.from_trait.is_some() && home.alt != "" && !supplied_debug(m.params)
+            val own = own_member_clash(a, home, m, written)
+
+            if own.0 != ""
+                member_fault_again(a, home.scope, m.span, own.0, home.key, own.1)
+                continue
+            end if
+        end if
+
         // A supplied `Debug` moved aside (`hoist_impl.sysl`'s `supplied_aside`) is filed under a name
         // of its own, so a field it shares its written name with is no collision.
         if holds_string(home.taken, m.name) && !(home.alt != "" && supplied_debug(m.params)) then
@@ -1138,9 +1149,48 @@ private member_clash(a: &Analysis, home: MemberHome, m: MethodDecl, filed: strin
     ("", "")
 end member_clash
 
+// Whether a trait's member collides with one of the type's OWN members of its written name -- the
+// body's, or an `impl` naming no trait's. The two are one overload set, so they collide by the rule
+// two of the type's own overloads do, with one more place a call cannot tell them apart: a property,
+// read with no arguments. The parameters are compared as written with `Self` read as the type, since
+// a trait's member is written in the trait's terms and the type's own in the type's.
+//
+// The answer is the complaint and the name the colliding member is filed under, as `member_clash`'s.
+private own_member_clash(a: &Analysis, home: MemberHome, m: MethodDecl, written: string) -> (string, string)
+    var names: Buf[string] = buf()
+
+    names.push(m.name)
+
+    val held = a.tables.members.alts.get(member_key_of(home.key, m.name))
+
+    if held.is_some() then names = held.unwrap()
+
+    val trait_name = qualified_name(home.from_trait.unwrap())
+    val plain = s"type '${home.label}' already has a member named '$written' of its own, and " +
+        s"'$trait_name' gives it one"
+    val self_text = type_text(home.self_ref)
+
+    for name in names
+        val other = member_at(a, home.key, name)
+
+        if other.is_some() && a.tables.members.from_trait.get(member_key_of(home.key, name)).is_none()
+            val o = other.unwrap()
+
+            if m.is_property || o.is_property
+                return (s"$plain — a property is read with no arguments to tell the two apart", name)
+
+            if overlapping_lists(m.params, m.variadic, o.params, o.variadic, self_text)
+                return (s"$plain with parameters this one could not be told from — " +
+                        indistinguishable_tail(m.params, o.params), name)
+        end if
+
+    ("", "")
+end own_member_clash
+
 // The suffix the next overload of a member is filed under: `.2` and up, the first free one. A second
-// implementation of a trait files its members the same way, and the two never meet on one name,
-// since a type's own member and a trait's of that name are refused together.
+// implementation of a trait files its members the same way, and the two never meet on one name: a
+// type's own members are all filed before any trait's block, which takes a suffix none of them holds
+// (`hoist_impl.sysl`'s `held_by_own`).
 private overload_slot(a: &Analysis, key: string, filed: string) -> string
     var n = 2
 
