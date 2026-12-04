@@ -1,0 +1,393 @@
+module sysl.container
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.rng
+
+/** What `PVec` promises: a vector whose every update answers a new one, the old one reading exactly as
+ * it did.
+ *
+ * The axes: the kind (`plain`, `sync`), how the vector was built (`push`, `push_mut`, `pvec_of`,
+ * `collect`, `slice`, `concat`, popped back down), the length against every boundary of the trie (0, 1,
+ * 31, 32, 33, 1023, 1024, 1025, 32767, 32768, 32769 -- a tail alone, a first leaf in the trie, a root of
+ * leaves full, a second level, a third), the operation (`push`, `pop`, `set`, `update`, `slice`,
+ * `concat`, and their `_mut` forms), whether another version holds the nodes written (the copy path)
+ * or nothing does (the in-place path), the element (an `int`, a `string`, a `&T` whose `Drop` writes
+ * down when it ran), and the reader (`v[i]`, `get`, `first`, `last`, `for`, `iter`, `rev`, `==`, `hash`,
+ * `Display`, `Debug`).
+ *
+ * What a single process cannot see -- the counted heap's net, the bytes an in-place build allocates
+ * against a copying one, a teardown a million deep, a trap and what it said, the refusal of a `&T`
+ * element in the shared kind, threads reading a shared version, and `Default`, whose module depends
+ * on this one -- is `tests_pvc_pvec.sysl` in the compiler's tree. `sysl.seq`'s members, which that
+ * module declares for `PVec`, are tested in `seq/pvec_tests.sysl`.
+ */
+
+private val PvcSizes: [11]usize = [0, 1, 31, 32, 33, 1023, 1024, 1025, 32767, 32768, 32769]
+
+// Every element of `v` is its own index times three, read every way a vector can be read.
+private pvc_check[count K](v: PVec[int, K], n: usize)
+    assert_eq(v.len(), n)
+    assert_eq(v.is_empty(), n == 0)
+
+    for i in 0..<n
+        assert_eq(v[i], int(i) * 3, s"v[$i] of $n")
+
+    var at = 0
+
+    for x in v
+        assert_eq(x, at * 3)
+        at += 1
+
+    assert_eq(at, int(n))
+    assert_eq(v.iter().count(), n)
+    assert_eq(v.get(n), None)
+    assert_eq(v.get(-1), None)
+
+    if n > 0
+        assert_eq(v.first(), Some(0))
+        assert_eq(v.last(), Some(int(n - 1) * 3))
+        assert_eq(v.get(n - 1), Some(int(n - 1) * 3))
+        assert_eq(v.iter().rev().nth(0), Some(int(n - 1) * 3))
+    else
+        assert_eq(v.first(), None)
+        assert_eq(v.last(), None)
+end pvc_check
+
+private pvc_built_by_push_mut[count K](n: usize) -> PVec[int, K]
+    var v: PVec[int, K] = pvec()
+
+    for i in 0..<n do v.push_mut(int(i) * 3)
+    v
+
+@test("every length across the trie's boundaries reads back the same, built each way, in both kinds")
+pvc_boundaries()
+    for n in PvcSizes
+        var by_push: PVec[int] = pvec()
+
+        for i in 0..<n do by_push = by_push.push(int(i) * 3)
+
+        var b: Buf[int] = buf()
+
+        for i in 0..<n do b.push(int(i) * 3)
+
+        val by_of: PVec[int] = pvec_of(b.view())
+        val by_collect: PVec[int] = b.iter().collect()
+        val shared: PVec[int, sync] = pvc_built_by_push_mut(n)
+
+        pvc_check(by_push, n)
+        pvc_check(pvc_built_by_push_mut[plain](n), n)
+        pvc_check(by_of, n)
+        pvc_check(by_collect, n)
+        pvc_check(shared, n)
+        assert(by_push == by_of && by_of == by_collect)
+end pvc_boundaries
+
+@test("popping down through every boundary answers the elements last first and leaves each shorter vector whole")
+pvc_pop_through_boundaries()
+    val full: PVec[int] = pvc_built_by_push_mut(32770)
+    var v = full
+
+    for k in 0..<32770
+        val n = usize(32770 - k)
+
+        if PvcSizes[..].contains(n) then pvc_check(v, n)
+
+        v.pop() match
+            Some((shorter, x)) ->
+                assert_eq(x, int(n - 1) * 3)
+                v = shorter
+            None -> assert(false, "a vector of $n popped to nothing")
+
+    assert(v.is_empty())
+    assert(v.pop().is_none())
+    pvc_check(full, 32770)
+end pvc_pop_through_boundaries
+
+@test("pop_mut at every boundary takes the last element and the trie's last leaf becomes the tail")
+pvc_pop_mut()
+    for n in PvcSizes
+        if n == 0 then continue
+
+        var v: PVec[int, sync] = pvc_built_by_push_mut(n + 1)
+        val kept = v
+
+        assert_eq(v.pop_mut(), Some(int(n) * 3))
+        pvc_check(v, n)
+        pvc_check(kept, n + 1)
+
+        v.push_mut(int(n) * 3)
+        pvc_check(v, n + 1)
+        assert(v == kept)
+
+    var e: PVec[int] = pvec()
+
+    assert_eq(e.pop_mut(), None)
+end pvc_pop_mut
+
+@test("set and update answer a new vector and leave the old one reading as it did, at the tail, a leaf and every level")
+pvc_set_persists()
+    for n in [33, 1025, 32769]
+        val v: PVec[int] = pvc_built_by_push_mut(usize(n))
+
+        for i in [0, 31, 32, n / 2, n - 33, n - 2, n - 1]
+            val w = v.set(i, -1)
+            val u = v.update(i, (x) -> x + 1)
+
+            assert_eq(w.get(i), Some(-1))
+            assert_eq(u.get(i), Some(i * 3 + 1))
+            assert_eq(w.len(), usize(n))
+            pvc_check(v, usize(n))
+
+            for j in [0, i - 1, i + 1, n - 1]
+                if j >= 0 && j < n && j != i
+                    assert_eq(w.get(j), Some(j * 3))
+                    assert_eq(u.get(j), Some(j * 3))
+end pvc_set_persists
+
+@test("the in-place members write a vector nothing else holds, and copy what another version holds")
+pvc_in_place_and_shared()
+    var a: PVec[int] = pvc_built_by_push_mut(1100)
+    val b = a
+
+    a.set_mut(5, -5)
+    a.set_mut(1090, -9)
+    a.update_mut(1050, (x) -> x * 2)
+    a.push_mut(77)
+
+    assert_eq((a[5], a[1090], a[1050], a[1100], a.len()), (-5, -9, 6300, 77, 1101))
+    pvc_check(b, 1100)
+
+    // Now only `a` holds what it wrote, and a second write lands where the first did.
+    a.set_mut(5, -6)
+    assert_eq(a[5], -6)
+    pvc_check(b, 1100)
+
+    var c = b
+
+    c.truncate_mut(40)
+    pvc_check(c, 40)
+    pvc_check(b, 1100)
+    c.truncate_mut(0)
+    pvc_check(c, 0)
+end pvc_in_place_and_shared
+
+@test("every version a seeded run of operations makes stays equal to a copy of its oracle taken at the time")
+pvc_model()
+    var r = rng(42, 7)
+    var v: PVec[int] = pvec()
+    var model: Buf[int] = buf()
+    var versions: Buf[PVec[int]] = buf()
+    var oracles: Buf[Buf[int]] = buf()
+
+    for step in 0..<6000
+        val op = r.below(100)
+
+        if op < 55
+            val x = int(r.below(1000000))
+
+            if op < 30 then v.push_mut(x) else v = v.push(x)
+            model.push(x)
+        else if op < 70
+            if model.len() > 0
+                val got = if op < 63 then v.pop_mut() else v.pop() match
+                    Some((w, x)) ->
+                        v = w
+                        Some(x)
+                    None -> None
+
+                assert_eq(got, model.pop())
+        else if op < 88
+            if model.len() > 0
+                val i = usize(r.below(u64(model.len())))
+                val x = -int(step)
+
+                if op < 79 then v.set_mut(i, x) else v = v.set(i, x)
+                model[i] = x
+        else if op < 93
+            val to = usize(r.below(u64(model.len()) + 1))
+            val from = if op < 91 then 0 else usize(r.below(u64(to) + 1))
+
+            v = v.slice(from, to)
+
+            var cut: Buf[int] = buf()
+
+            for i in from..<to do cut.push(model[i])
+            model = cut
+        else
+            val more: PVec[int] = pvc_built_by_push_mut(usize(r.below(70)))
+
+            v = v.concat(more)
+            for x in more do model.push(x)
+
+        assert_eq(v.len(), model.len())
+
+        if step % 50 == 0
+            versions.push(v)
+            oracles.push(model.copy())
+
+    for k in 0..<versions.len()
+        val kept = versions[k]
+        val want = oracles[k]
+
+        assert_eq(kept.len(), want.len())
+
+        for i in 0..<want.len()
+            assert_eq(kept[i], want[i], s"version $k at $i")
+
+        assert(kept.to_buf() == want)
+end pvc_model
+
+@test("slice from the front shares a path; from anywhere else it copies; both read their run")
+pvc_slice()
+    val v: PVec[int] = pvc_built_by_push_mut(32769)
+
+    for to in PvcSizes
+        pvc_check(v.slice(0, to), to)
+
+    val mid = v.slice(1000, 1100)
+
+    assert_eq(mid.len(), 100)
+    assert_eq((mid[0], mid[99]), (3000, 3297))
+    assert(v.slice(5, 5).is_empty())
+    pvc_check(v, 32769)
+
+    val c = v.slice(0, 1000).concat(v.slice(1000, 1100))
+
+    pvc_check(c, 1100)
+    pvc_check(v.slice(0, 33).concat(pvec()), 33)
+end pvc_slice
+
+@test("equal vectors built different ways are equal and hash alike, and one changed element tells them apart")
+pvc_eq_hash()
+    val sizes: [6]usize = [0, 1, 32, 33, 1025, 32769]
+
+    for n in sizes
+        val a: PVec[int] = pvc_built_by_push_mut(n)
+        var b: Buf[int] = buf()
+
+        for i in 0..<n do b.push(int(i) * 3)
+
+        val c: PVec[int] = pvec_of(b.view())
+        val d = pvc_built_by_push_mut[plain](n + 40).slice(0, n)
+        var e = pvc_built_by_push_mut[plain](n + 1)
+
+        e.pop_mut()
+
+        for w in [c, d, e]
+            assert(a == w, s"length $n")
+            assert_eq(a.hash(), w.hash())
+
+        assert_eq(a.hash(), b.view().hash())
+        assert_eq(a.hash(), b.hash())
+
+        if n > 0
+            val f = a.set(n - 1, -1)
+            val g = a.set(0, -1)
+
+            assert(a != f && a != g && (n == 1 || f != g))
+
+        assert(a != a.push(0))
+
+    val s: PVec[string] = pvec_of(["a", "b"])
+
+    assert(s == pvec_of[string, plain](["a", "b"]))
+    assert(s != pvec_of[string, plain](["a", "c"]))
+end pvc_eq_hash
+
+@test("a vector shows as the sequence it holds, and its elements show through their own Debug")
+pvc_text()
+    val v: PVec[int] = pvec_of([1, 2, 3])
+    val s: PVec[string] = pvec_of(["a", "b"])
+    val e: PVec[int] = pvec()
+
+    assert_eq(f"$v", "[1, 2, 3]")
+    assert_eq(f"$e", "[]")
+    assert_eq(s.debug_string(), "[\"a\", \"b\"]")
+    assert_eq(f"$s", "[a, b]")
+    assert_eq(f"${v.iter()}", "PVecCursor(left: 3)")
+
+    val long: PVec[int] = pvec_of([7; 40])
+
+    assert_eq(long.to_string(), long.to_buf().to_string())
+end pvc_text
+
+@test("the walk runs from either end and meets in the middle, through every leaf")
+pvc_both_ends()
+    val v: PVec[int] = pvc_built_by_push_mut(100)
+    var c = v.iter()
+    var seen = 0
+
+    loop
+        val a = c.next()
+        val b = c.next_back()
+
+        if a.is_none() then break
+
+        assert_eq(a.unwrap() + b.unwrap(), 99 * 3)
+        seen += 2
+
+    assert_eq(seen, 100)
+
+    val back: PVec[int] = v.iter().rev().collect()
+
+    assert_eq(back[0], 99 * 3)
+    assert_eq(back[99], 0)
+    assert_eq(v.iter().map((x) -> x / 3).filter((x) -> x % 2 == 0).count(), 50)
+end pvc_both_ends
+
+// A value whose letting go is written down: `log` is one buffer every `PvcSeen` of a test shares.
+private struct PvcSeen
+    id: int
+    log: Buf[int]
+
+impl Drop for PvcSeen
+    drop(self) = self.log.push(self.id)
+
+@test("an element with a Drop is let go of exactly once, when the last version holding it goes")
+pvc_drops()
+    val log: Buf[int] = buf()
+
+    for n in [1, 33, 1025]
+        log.clear()
+
+        if true
+            var v: PVec[&PvcSeen] = pvec()
+
+            for i in 0..<n do v.push_mut(PvcSeen(i, log))
+
+            val kept = v
+            val w = v.set(0, PvcSeen(-1, log))
+
+            assert_eq(log.len(), 0)
+            v.truncate_mut(1)
+            assert_eq(log.len(), 0, "every element is still held by kept")
+
+            val popped = kept.pop()
+
+            assert_eq(popped.unwrap().1.id, n - 1)
+            assert_eq(w[0].id, -1)
+
+        assert_eq(log.len(), usize(n) + 1, s"length $n")
+
+        var ids: Buf[int] = log.copy()
+
+        ids.sort_stable()
+
+        for i in 0..<usize(n) + 1
+            assert_eq(ids[i], int(i) - 1)
+
+    log.clear()
+
+    if true
+        var v: PVec[&PvcSeen] = pvec()
+
+        for i in 0..<40 do v.push_mut(PvcSeen(i, log))
+        v.set_mut(3, PvcSeen(100, log))
+        assert_eq(log.view(), [3][..], "a write in place lets the old element go at once")
+        v.pop_mut()
+        v.truncate_mut(20)
+        assert_eq(log.len(), 1 + 1 + 19)
+
+    assert_eq(log.len(), 41)
+end pvc_drops

@@ -1,12 +1,12 @@
 ---
 title: The container module
-summary: "`sysl.container` — `Map` and `Set` over one flat probe table, `Deque` for a queue at both ends, `Heap` for a priority queue, an immutable `List` that shares its tail; and `sysl.container.ring`'s `Inline`, a fixed-capacity sequence held inside its owner."
+summary: "`sysl.container` — `Map` and `Set` over one flat probe table, `Deque` for a queue at both ends, `Heap` for a priority queue, an immutable `List` that shares its tail, a persistent `PVec`; and `sysl.container.ring`'s `Inline`, a fixed-capacity sequence held inside its owner."
 weight: 32
 ---
 
 **Every declaration in `sysl.container`, with its signature:** [the generated API page](/api/sysl-container/#index). This page is the argument — what the module is for, and how its pieces fit; that one is the list.
 
-One module, `sysl.container`, holding five types. A program names the ones it wants and gets nothing
+One module, `sysl.container`, holding six types. A program names the ones it wants and gets nothing
 else — what a program does not import, it does not link.
 
 | type | is |
@@ -16,6 +16,7 @@ else — what a program does not import, it does not link.
 | [`Deque[T]`](#the-queue-at-both-ends) | a sequence cheap to take from at either end |
 | [`Heap[T: Ord]`](#the-priority-queue) | smallest out first |
 | [`List[T]`](#the-immutable-list) | never modified, shares its tail |
+| [`PVec[T, count K = plain]`](#the-persistent-vector) | indexed, never modified where another version sees it, shares every node an update did not touch |
 
 None of them is a type the compiler knows. Each is ordinary sysl over a `[]T` or a
 [`Buf[T]`](/library/buf/), in files a program could have written — which is the same thing worth
@@ -27,7 +28,7 @@ queue laid over storage the caller supplies, `InlineRing[T, N]`, the same queue 
 [`Inline[T, const N: usize]`](#the-sequence-held-inline), up to `N` values inside its owner. It sits
 below this module rather than inside it because it declares `@no_alloc` and [a capability is a
 property of the whole module](/reference/modules/#capabilities-are-a-module-property), which this
-module cannot claim: all five of its types grow. `Inline` is described on this page, beside the
+module cannot claim: all six of its types grow. `Inline` is described on this page, beside the
 sequences it is chosen against, and imported from `sysl.container.ring`.
 
 ## One flat table, and why that is the whole design
@@ -440,6 +441,131 @@ element walks `i` cells, and those cells are wherever the allocator put them. `B
 wants; this is what a *shared history* wants — a scope chain, an undo stack, a search path that is its
 parent's path plus a step. All three share almost everything and would copy almost everything in a
 `Buf`.
+
+## The persistent vector
+
+`PVec[T]` is a vector that is never changed where anything else can see it. Every update answers a
+**new** vector, the old one reads exactly as it did, and the two share every node the update did not
+touch:
+
+```sysl
+import sysl.container.{PVec, pvec_of}
+
+main()
+    val v: PVec[int] = pvec_of([10, 20, 30])
+    val w = v.set(1, 99).push(40)
+
+    print(v, w)
+    print(v.len(), w.len(), w[1], w.get(9))
+
+    w.pop() match
+        Some((shorter, last)) -> print(shorter, last)
+        None -> print("empty")
+```
+
+```output
+[10, 20, 30] [10, 99, 30, 40]
+3 4 99 None
+[10, 99, 30] 40
+```
+
+**The shape is a 32-way radix trie with a tail**, as Clojure's, Scala's and Rust's `im` vectors are.
+The elements sit in leaves of 32, a branch holds up to 32 children, and the last run of up to 32 — the
+tail — sits beside the trie, so a push writes the tail and only every 32nd one moves a full leaf in. A
+million elements is four levels; `v[i]` is a shift and a mask a level. `set`, `update` and `pop` copy
+the path to the element they change — at most `⌈log₃₂ n⌉ + 1` nodes of 32 words — and share the rest.
+Assigning or passing a vector copies four words and no element.
+
+**A `var` is the builder.** A `(self)` member copies its path, since the vector it was handed is lent
+and may be read again. The `_mut` members — `push_mut`, `pop_mut`, `set_mut`, `update_mut`,
+`truncate_mut` — take `*self` and ask each node on the way down whether this vector is its only holder
+([`is_unique`](/reference/memory/#asking-whether-a-reference-is-the-only-one)): a node held once is
+written where it lies, one another version holds too is copied first. So a builder copied from a kept
+vector copies one path at its first push and writes in place after that, and the kept one is untouched:
+
+```sysl
+import sysl.container.{PVec, pvec}
+
+main()
+    var v: PVec[int] = pvec()
+
+    for i in 0..<100 do v.push_mut(i)
+
+    val kept = v
+    var w = v
+
+    for i in 0..<5 do w.push_mut(i)
+    w.set_mut(0, -1)
+    print(kept.len(), kept[0], w.len(), w[0], w[104])
+```
+
+```output
+100 0 105 -1 4
+```
+
+**One declaration serves both kinds of count.** `PVec[T]` is `PVec[T, plain]`, counted ordinarily and
+kept to one thread; `PVec[T, sync]` counts its nodes atomically and is `Send` and `Share` wherever `T`
+is ([a count parameter](/reference/generics/#a-parameter-may-stand-for-a-kind-of-count)), so a version
+can be handed to any number of threads with no lock and no copy while its owner goes on making new ones:
+
+```sysl
+import sysl.container.{PVec, pvec}
+import sysl.threads.scope
+
+main()
+    var v: PVec[int, sync] = pvec()
+
+    for i in 0..<1000 do v.push_mut(i)
+
+    val snap = v
+
+    val total = scope((s) ->
+        val a = s.spawn(() -> snap.iter().fold(0, (t, x) -> t + x))
+        val b = s.spawn(() -> snap[999] + snap[0])
+        var mine = snap
+
+        mine.set_mut(0, 5000)
+        print(mine[0], snap[0])
+        a.join() + b.join())
+
+    print(total)
+```
+
+```output
+5000 0
+500499
+```
+
+A vector is a [`Walk`](/library/iter/) (`for x in v`), its `iter()` is the head of a lazy chain that
+also runs from the back, and `collect` builds one. It is `Eq` and `Hash` where its element is — equal
+vectors hash alike, and as the slice of the same elements does — and it renders as a `Buf` does.
+Equality skips any pair of subtrees that are the same node, so comparing a vector with an updated copy
+of itself reads one path:
+
+```sysl
+import sysl.container.{PVec, pvec_of}
+
+main()
+    val v: PVec[int] = (0..<6).map((x) -> x * x).collect()
+    val back: PVec[int] = v.iter().rev().collect()
+
+    print(v, back, v.slice(0, 3), v.slice(2, 4).concat(back.slice(0, 1)))
+    print(v == v.set(0, 0), v == v.set(0, 1), v.hash() == [0, 1, 4, 9, 16, 25][..].hash())
+```
+
+```output
+[0, 1, 4, 9, 16, 25] [25, 16, 9, 4, 1, 0] [0, 1, 4] [4, 9, 25]
+true false true
+```
+
+**What it costs beside a `Buf`**: a read walks the levels where a `Buf` indexes once, and an in-place
+push writes a leaf slot where a `Buf` writes its storage — but keeping an old version is free here and
+a whole copy there. `slice` from the front is a path, the leaf at its end becoming the tail; `slice`
+from anywhere else and `concat` copy the elements they keep, since a radix trie cannot shift its
+contents. The empty vector allocates nothing.
+
+`pvec()` and `pvec_of(xs)` take their kind from what is expected of them, so the type is written where
+the vector is held: `val v: PVec[int] = pvec()`.
 
 ## The sequence held inline
 

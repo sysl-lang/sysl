@@ -1,6 +1,7 @@
 # Persistent collections — `PVec`, `PMap` — design
 
-**Status: proposed (2026-11-26), phase 1: a design for the user to approve. Nothing is implemented.**
+**Status: approved (2026-11-26, Q1–Q8 as recommended). `PVec` is implemented; `PMap`/`PSet` are next
+(§ 7).**
 It targets 0.15 on dev, landing after 0.14.0 ships. Every claim marked **P*nn*** was run, on the installed
 0.13.7 and on dev's compiler at `b8a9f22` (the two agree on every probe), from
 `persistent-collections-probes/` (`zsh run.zsh <dev sysl> <its library>`). Each block quoted under a
@@ -447,3 +448,18 @@ refusal naming the cycle, with tests for direct, mutual and generic cycles), ind
 Order: B1 (fix item) and G1 (language item) and, under Q2 (b), G2 (language item) land first; then
 `PVec` (one-domain kind, then shared), then `PMap`/`PSet`, each with its tests and its section on
 `docs/content/library/container.md`, then the benchmark. Each stage is one agent and one branch.
+
+| stage | state |
+|---|---|
+| B1, G1 (`is_unique`, asked through an `Option`'s pattern too), G2 (`count K`) | shipped |
+| `PVec[T, count K = plain]`, both kinds, in `library/sysl/container/pvec.sysl` | shipped |
+| `PMap` / `PSet` | next |
+
+**`PVec` as built.** The in-place path is the `*self` members `push_mut`, `pop_mut`, `set_mut`,
+`update_mut` and `truncate_mut` (`is-unique.md`); every `(self)` update copies its path. A branch holds
+its children as the live prefix of a `[32]&K` slot array -- a vector's children fill from the left, so
+no slot is an `Option` -- and a leaf and the tail hold up to 32 elements as the live prefix of a `[32]T`,
+which grows in place in both kinds; no `Frozen` is needed (§ 2.1's tail). The node types are
+`@unchecked(Share)` over private fields, written only by their own `*self` members after the slot
+holding them answered `is_unique()`. `Sequence` for `PVec` is declared in `sysl.seq` and `Default` in
+`sysl.codec`, since both modules depend on `sysl.container`.

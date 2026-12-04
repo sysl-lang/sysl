@@ -1,0 +1,674 @@
+module sysl.container
+
+import sysl.{hash_u64, index_past}
+import sysl.buf.{Buf, buf}
+
+/** A vector that is never changed in place where anything else can see it: every update answers a
+ * **new** vector, the old one still reads exactly as it did, and the two share every node the update
+ * did not touch.
+ *
+ * **The shape is a 32-way radix trie with a tail**, as Clojure's, Scala's and `im`'s vectors are. The
+ * elements sit in leaves of 32; a branch holds up to 32 children; the last run of up to 32 elements --
+ * the **tail** -- sits beside the trie rather than in it, so a `push` writes the tail and only every
+ * 32nd one moves a full leaf into the trie. A million elements is four levels, and reading `v[i]` is
+ * a shift and a mask a level.
+ *
+ * **Updating answers a new vector, and costs one path.** `set` copies the leaf holding the element
+ * and every branch above it -- at most `⌈log₃₂ n⌉ + 1` nodes of at most 32 words -- and shares the
+ * rest with the vector it started from. Assigning, passing or storing a vector copies four words and
+ * no element.
+ *
+ * **A `var` is a builder.** Each `(self)` update copies its path, since what it was handed is lent
+ * and may be read again. The `_mut` members (`push_mut`, `pop_mut`, `set_mut`, `update_mut`) take
+ * `*self` and ask each node on their way down whether this vector is its only holder
+ * (`reference/memory.md § Asking whether a reference is the only one`): a node held once is written
+ * where it lies, one held by another vector too is copied first. So
+ *
+ * ```
+ * var w = v
+ *
+ * for x in xs do w.push_mut(x)
+ * ```
+ *
+ * copies one path at the first push and writes in place after that, and `v` is untouched.
+ *
+ * **One declaration, both kinds of count.** `PVec[T]` is `PVec[T, plain]`, whose nodes are counted
+ * ordinarily and stay on one thread; `PVec[T, sync]` counts them atomically, and is `Send` and `Share`
+ * wherever `T` is, so a version can be handed to any number of threads with no lock and no copy while
+ * its owner goes on making new ones (`reference/generics.md § A parameter may stand for a kind of
+ * count`).
+ *
+ * **What it costs** beside a `Buf`: a read walks the levels where a `Buf` indexes once, and an
+ * in-place push writes a leaf slot where a `Buf` writes its storage -- but keeping an old version is
+ * free here and a whole copy there. `slice` from the front (`take`) is a path; `slice` anywhere else
+ * and `concat` copy the elements they keep, since a plain radix trie cannot shift its contents.
+ */
+struct PVec[T, count K = plain]
+    private n: usize
+    // Each child of the root covers `1 << shift` elements; 5 where the root's children are leaves.
+    private shift: usize
+    private root: Option[&K PBranch[T, K]]
+    private tail: Option[&K PLeaf[T, K]]
+
+    /** How many elements it holds. */
+    len(self) -> usize = self.n
+
+    is_empty(self) -> bool = self.n == 0
+
+    /** The `i`th element, or `None` where there is none -- `i` at or past the length, or negative. The
+     * total form of `v[i]`, which traps; `i` may be any integer type.
+     */
+    get[I: Integer](self, i: I) -> Option[T]
+        if i < 0 || u128(i) >= u128(self.n) then return None
+
+        Some(self.read(usize(i)))
+
+    first(self) -> Option[T] = if self.n == 0 then None else Some(self.read(0))
+
+    last(self) -> Option[T] = if self.n == 0 then None else Some(self.read(self.n - 1))
+
+    /** A new vector with `x` at the end. This one is unchanged. */
+    push(self, x: T) -> PVec[T, K]
+        var out = self
+
+        out.push_mut(x)
+        out
+
+    /** The vector without its last element, and that element; `None` where it is empty. */
+    pop(self) -> Option[(PVec[T, K], T)]
+        var out = self
+
+        out.pop_mut() match
+            Some(x) -> Some((out, x))
+            None -> None
+
+    /** A new vector with `x` at `i`. **An `i` outside the vector stops the program**, as `v[i]` does. */
+    @track_caller
+    set[I: Integer](self, i: I, x: T) -> PVec[T, K]
+        var out = self
+
+        out.set_mut(i, x)
+        out
+
+    /** A new vector with the element at `i` replaced by `f` of it; traps as `set` does. */
+    @track_caller
+    update[I: Integer](self, i: I, f: T -> T) -> PVec[T, K]
+        var out = self
+
+        out.update_mut(i, f)
+        out
+
+    /** The elements from `from` up to `to`, as a vector of their own. Past the end, or with `from`
+     * after `to`, stops the program as a slice's bounds do.
+     *
+     * **From the front it is a path**: the leaves before `to` are shared and the one holding `to - 1`
+     * becomes the tail. From anywhere else the elements kept are copied into a fresh vector, since a
+     * radix trie's positions cannot shift.
+     */
+    @track_caller
+    slice(self, from: usize, to: usize) -> PVec[T, K]
+        if to > self.n then index_past(to, self.n)
+        if from > to then index_past(from, to)
+
+        if from == 0
+            var out = self
+
+            out.truncate_mut(to)
+            return out
+
+        var out: PVec[T, K] = PVec(0, 0, None, None)
+
+        for i in from..<to do out.push_mut(self.read(i))
+        out
+    end slice
+
+    /** This vector followed by `other`. This one's nodes are shared; `other`'s elements are pushed. */
+    concat(self, other: PVec[T, K]) -> PVec[T, K]
+        var out = self
+
+        for x in other do out.push_mut(x)
+        out
+
+    /** The elements in a `Buf` of their own, in order. */
+    to_buf(self) -> Buf[T]
+        var out: Buf[T] = buf()
+
+        out.reserve(self.n)
+
+        for x in self do out.push(x)
+        out
+
+    /** The cursor a lazy chain starts from (`v.iter().map(f)`); the same walk `for x in v` takes. */
+    iter(self) -> PVecCursor[T, K] = self.walk()
+
+    // -- in place, where nothing else holds what is written --------------------------------------------
+
+    /** Adds `x` at the end of this vector itself: the tail is written where it lies when this vector
+     * is its only holder, and copied first when it is not.
+     */
+    push_mut(*self, x: T)
+        val held = self.tail_len()
+
+        if held == 0
+            self.tail = Some(leaf_of(x))
+        else if held < 32
+            self.own_tail()
+            self.tail match
+                Some(t) -> t.put_last(x)
+                None -> ()
+        else
+            val full = self.tail.unwrap()
+
+            self.tail = Some(leaf_of(x))
+            self.place_leaf(full)
+
+        self.n += 1
+    end push_mut
+
+    /** Takes the last element off this vector itself, or answers `None` where it is empty. */
+    pop_mut(*self) -> Option[T]
+        if self.n == 0 then return None
+
+        if self.tail_len() > 1
+            self.own_tail()
+            self.n -= 1
+            return self.tail match
+                Some(t) -> Some(t.take_last())
+                None -> None
+
+        val x = self.tail.unwrap().items[0]
+
+        self.n -= 1
+
+        if self.n == 0
+            self.tail = None
+        else
+            self.tail = Some(self.pop_trie_leaf())
+
+        Some(x)
+    end pop_mut
+
+    /** Writes `x` at `i` in this vector itself, copying the path first where it is shared. **An `i`
+     * outside the vector stops the program.**
+     */
+    @track_caller
+    set_mut[I: Integer](*self, i: I, x: T)
+        val at = checked_index(i, self.n)
+        val start = self.tail_start()
+
+        if at >= start
+            self.own_tail()
+            self.tail match
+                Some(t) -> t.put_at(at - start, x)
+                None -> ()
+        else
+            self.own_root()
+            self.root match
+                Some(r) -> r.set_at(at, self.shift, x)
+                None -> ()
+    end set_mut
+
+    /** Replaces the element at `i` in this vector itself by `f` of it. */
+    @track_caller
+    update_mut[I: Integer](*self, i: I, f: T -> T)
+        val at = checked_index(i, self.n)
+
+        self.set_mut(at, f(self.read(at)))
+
+    /** Cuts this vector itself to its first `m` elements; a vector that short already is left alone. */
+    truncate_mut(*self, m: usize)
+        if m >= self.n then return
+
+        if m == 0
+            self.n = 0
+            self.shift = 0
+            self.root = None
+            self.tail = None
+            return
+
+        val start = self.tail_start()
+
+        if m > start
+            self.own_tail()
+            self.tail match
+                Some(t) -> t.cut(m - start)
+                None -> ()
+            self.n = m
+            return
+
+        // The leaf holding element `m - 1` becomes the tail, and the trie keeps what is before it.
+        val keep = (m - 1) - ((m - 1) & 31)
+        val last = self.trie_leaf(m - 1).copy()
+
+        last.cut(m - keep)
+        self.tail = Some(last)
+        self.n = m
+
+        if keep == 0
+            self.root = None
+            self.shift = 0
+        else
+            self.own_root()
+            self.root match
+                Some(r) -> r.cut(keep, self.shift)
+                None -> ()
+            self.trim_root()
+    end truncate_mut
+
+    // -- the representation ------------------------------------------------------------------------------
+
+    // How many elements the tail holds: 1 to 32 in a vector that is not empty.
+    private tail_len(self) -> usize = if self.n == 0 then 0 else ((self.n - 1) & 31) + 1
+
+    // The index of the tail's first element, a multiple of 32; everything before it is in the trie.
+    private tail_start(self) -> usize = self.n - self.tail_len()
+
+    private read(self, i: usize) -> T
+        val start = self.tail_start()
+
+        if i >= start
+            return self.tail match
+                Some(t) -> t.items[i - start]
+                None -> index_past(i, self.n)
+
+        self.trie_leaf(i).items[i & 31]
+
+    // The leaf holding element `i`, which is in the trie.
+    private trie_leaf(self, i: usize) -> &K PLeaf[T, K]
+        var node = self.root.unwrap()
+        var s = self.shift
+
+        while s > 5
+            node = node.kids[(i >> s) & 31]
+            s -= 5
+
+        node.leaves[(i >> 5) & 31]
+
+    // The leaf holding element `i`, the tail included.
+    private leaf_at(self, i: usize) -> &K PLeaf[T, K] = if i >= self.tail_start() then self.tail.unwrap() else self.trie_leaf(i)
+
+    private own_tail(*self)
+        val shared = self.tail match
+            Some(t) -> !t.is_unique()
+            None -> false
+
+        if shared then self.tail = Some(self.tail.unwrap().copy())
+
+    private own_root(*self)
+        val shared = self.root match
+            Some(r) -> !r.is_unique()
+            None -> false
+
+        if shared then self.root = Some(self.root.unwrap().copy(self.shift))
+
+    // Moves a full leaf into the trie; its first element is `n - 32`, where `n` does not count it yet.
+    private place_leaf(*self, leaf: &K PLeaf[T, K])
+        val i = self.n - 32
+
+        if self.root.is_none()
+            val top: &K PBranch[T, K] = branch()
+
+            top.add_leaf(leaf)
+            self.root = Some(top)
+            self.shift = 5
+            return
+
+        if i == 1 << (self.shift + 5)
+            val top: &K PBranch[T, K] = branch()
+
+            top.add_kid(self.root.unwrap())
+            self.root = Some(top)
+            self.shift += 5
+
+        self.own_root()
+        self.root match
+            Some(r) -> r.place(i, self.shift, leaf)
+            None -> ()
+    end place_leaf
+
+    // Takes the trie's last leaf out, to become the tail.
+    private pop_trie_leaf(*self) -> &K PLeaf[T, K]
+        self.own_root()
+
+        val out = self.root match
+            Some(r) -> r.pop_leaf(self.shift)
+            None -> index_past(self.n, self.n)
+
+        self.trim_root()
+        out
+
+    // A root with no children goes; a root above the bottom with one child gives way to it.
+    private trim_root(*self)
+        loop
+            val (live, only) = self.root match
+                Some(r) -> (r.live, if self.shift > 5 && r.live == 1 then Some(r.kids[0]) else None)
+                None -> return
+
+            if live == 0
+                self.root = None
+                self.shift = 0
+                return
+
+            only match
+                Some(k) ->
+                    self.root = Some(k)
+                    self.shift -= 5
+                None -> return
+    end trim_root
+end PVec
+
+/** The empty vector. Nothing is allocated until the first element arrives. */
+pvec[T, count K]() -> PVec[T, K] = PVec(0, 0, None, None)
+
+/** A vector of a slice's elements, in order: one pass, each leaf filled where it lies. */
+pvec_of[T, count K](xs: []const T) -> PVec[T, K]
+    var out: PVec[T, K] = PVec(0, 0, None, None)
+
+    for x in xs do out.push_mut(x)
+    out
+
+// An index of any integer type, checked against `n`: a negative one reads as the unsigned word it
+// is, so the report names a number past the end.
+@track_caller
+private checked_index[I: Integer](i: I, n: usize) -> usize
+    if i < 0 then index_past(usize.wrap(i), n)
+    if u128(i) >= u128(n) then index_past(usize.wrap(i), n)
+    usize(i)
+
+// -- nodes ---------------------------------------------------------------------------------------------
+
+// A run of up to 32 elements held in the node's own box: the first `live` slots hold a value, the
+// rest hold nothing. Written only by its own members, and only where the vector writing it is its
+// one holder -- which is the promise `@unchecked(Share)` makes for the shared kind.
+@unchecked(Share)
+private[container] struct PLeaf[T, count K]
+    private items: [32]T
+    private live: usize
+
+    put_last(*self, x: T)
+        slot_put(&self.items[self.live], x)
+        self.live += 1
+
+    take_last(*self) -> T
+        self.live -= 1
+        slot_take(&self.items[self.live])
+
+    put_at(*self, j: usize, x: T)
+        self.items[j] = x
+
+    // Lets go of every element from `m` on.
+    cut(*self, m: usize)
+        while self.live > m
+            self.live -= 1
+            self.let_go(self.live)
+
+    private let_go(*self, j: usize)
+        val gone = slot_take(&self.items[j])
+
+    copy(self) -> &K PLeaf[T, K]
+        var out: PLeaf[T, K] = slot_empty()
+
+        out.live = self.live
+
+        for j in 0..<self.live do slot_put(&out.items[j], self.items[j])
+        out
+end PLeaf
+
+private leaf_of[T, count K](x: T) -> &K PLeaf[T, K]
+    var out: PLeaf[T, K] = slot_empty()
+
+    out.live = 1
+    slot_put(&out.items[0], x)
+    out
+
+// Up to 32 children, the first `live` slots of one array: leaves where the node's shift is 5,
+// branches above that. The other array and the slots past `live` hold nothing.
+@unchecked(Share)
+private[container] struct PBranch[T, count K]
+    private kids: [32]&K PBranch[T, K]
+    private leaves: [32]&K PLeaf[T, K]
+    private live: usize
+
+    add_kid(*self, k: &K PBranch[T, K])
+        slot_put(&self.kids[self.live], k)
+        self.live += 1
+
+    add_leaf(*self, l: &K PLeaf[T, K])
+        slot_put(&self.leaves[self.live], l)
+        self.live += 1
+
+    // This node with the same children, each now held once more. `s` is this node's shift.
+    copy(self, s: usize) -> &K PBranch[T, K]
+        var out: PBranch[T, K] = slot_empty()
+
+        out.live = self.live
+
+        if s == 5
+            for j in 0..<self.live do slot_put(&out.leaves[j], self.leaves[j])
+        else
+            for j in 0..<self.live do slot_put(&out.kids[j], self.kids[j])
+
+        out
+    end copy
+
+    // Every write below is to a node this one is the only holder of: a child held elsewhere too is
+    // replaced by a copy first.
+    private own_kid(*self, at: usize, s: usize)
+        if !self.kids[at].is_unique() then self.kids[at] = self.kids[at].copy(s - 5)
+
+    private own_leaf(*self, at: usize)
+        if !self.leaves[at].is_unique() then self.leaves[at] = self.leaves[at].copy()
+
+    // Places a full leaf whose first element is `i`, the next past everything below this node.
+    place(*self, i: usize, s: usize, leaf: &K PLeaf[T, K])
+        if s == 5
+            self.add_leaf(leaf)
+            return
+
+        val at = (i >> s) & 31
+
+        if at == self.live
+            self.add_kid(branch())
+        else
+            self.own_kid(at, s)
+
+        self.kids[at].place(i, s - 5, leaf)
+    end place
+
+    set_at(*self, i: usize, s: usize, x: T)
+        val at = (i >> s) & 31
+
+        if s == 5
+            self.own_leaf(at)
+            self.leaves[at].put_at(i & 31, x)
+        else
+            self.own_kid(at, s)
+            self.kids[at].set_at(i, s - 5, x)
+
+    // Takes out the last leaf below this node; a child branch left with nothing goes too.
+    pop_leaf(*self, s: usize) -> &K PLeaf[T, K]
+        if s == 5
+            self.live -= 1
+            return slot_take(&self.leaves[self.live])
+
+        val at = self.live - 1
+
+        self.own_kid(at, s)
+
+        val out = self.kids[at].pop_leaf(s - 5)
+
+        if self.kids[at].live == 0
+            self.live -= 1
+            self.let_go_kid(self.live)
+
+        out
+    end pop_leaf
+
+    // Keeps the first `keep` elements below this node, a multiple of 32 and more than none.
+    cut(*self, keep: usize, s: usize)
+        val each = usize(1) << s
+        val want = (keep + each - 1) >> s
+
+        while self.live > want
+            self.live -= 1
+            if s == 5 then self.let_go_leaf(self.live) else self.let_go_kid(self.live)
+
+        if s > 5
+            val rest = keep - ((want - 1) << s)
+
+            if rest < each
+                self.own_kid(want - 1, s)
+                self.kids[want - 1].cut(rest, s - 5)
+    end cut
+
+    private let_go_kid(*self, j: usize)
+        val gone = slot_take(&self.kids[j])
+
+    private let_go_leaf(*self, j: usize)
+        val gone = slot_take(&self.leaves[j])
+end PBranch
+
+private branch[T, count K]() -> &K PBranch[T, K]
+    var out: PBranch[T, K] = slot_empty()
+
+    out.live = 0
+    out
+
+// -- walking -------------------------------------------------------------------------------------------
+
+/** `for x in v` walks a vector from the front, a leaf at a time, through the cursor `walk` answers. */
+impl[T, count K] Walk for PVec[T, K]
+    type Walker = PVecCursor[T, K]
+    walk(self) -> PVecCursor[T, K] = PVecCursor(self, 0, self.n, None, 0, None, 0)
+
+/** A walk over a vector, from either end. It holds the vector it started from, so what it yields is
+ * that version's elements whatever is made from the vector meanwhile. It keeps the leaf each end is
+ * reading, so a step is an index into it and the trie is descended once a leaf.
+ */
+struct PVecCursor[T, count K]
+    private v: PVec[T, K]
+    private at: usize
+    private stop: usize
+    private front: Option[&K PLeaf[T, K]]
+    private front_base: usize
+    private back: Option[&K PLeaf[T, K]]
+    private back_base: usize
+
+impl[T, count K] Iterate for PVecCursor[T, K]
+    type Item = T
+
+    next(*self) -> Option[T]
+        if self.at >= self.stop then return None
+
+        val i = self.at
+        val base = i - (i & 31)
+
+        if self.front.is_none() || self.front_base != base
+            self.front = Some(self.v.leaf_at(i))
+            self.front_base = base
+
+        self.at += 1
+        self.front match
+            Some(l) -> Some(l.items[i - base])
+            None -> None
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = (self.stop - self.at, Some(self.stop - self.at))
+
+impl[T, count K] Back for PVecCursor[T, K]
+    next_back(*self) -> Option[T]
+        if self.at >= self.stop then return None
+
+        self.stop -= 1
+
+        val i = self.stop
+        val base = i - (i & 31)
+
+        if self.back.is_none() || self.back_base != base
+            self.back = Some(self.v.leaf_at(i))
+            self.back_base = base
+
+        self.back match
+            Some(l) -> Some(l.items[i - base])
+            None -> None
+    end next_back
+
+/** `v[i]` reads the `i`th element, and an `i` past the end stops the program. */
+impl[T, count K] Index[usize, T] for PVec[T, K]
+    @track_caller
+    index(self, i: usize) -> T
+        if i >= self.n then index_past(i, self.n)
+        self.read(i)
+
+/** `collect` into a vector: each element pushed where it lies. */
+impl[T, count K] FromIter[T] for PVec[T, K]
+    from_iter[I: Iterate[Item = T]](it: I) -> PVec[T, K]
+        var cur = it
+        var out: PVec[T, K] = PVec(0, 0, None, None)
+
+        loop
+            cur.next() match
+                Some(x) -> out.push_mut(x)
+                None -> return out
+    end from_iter
+
+// -- equality, hashing, text ---------------------------------------------------------------------------
+
+/** Two vectors are equal when they hold equal elements in the same order. The shape of a vector is
+ * fixed by its length, so the two tries are walked side by side, and **a pair of subtrees that are
+ * the same node is equal without a look inside**: comparing a vector with an updated copy of itself
+ * reads one path, not every element.
+ */
+impl[T: Eq, count K] Eq for PVec[T, K]
+    eq(self, rhs: Self) -> bool
+        if self.n != rhs.n then return false
+        if self.n == 0 then return true
+
+        if !leaves_equal(self.tail.unwrap(), rhs.tail.unwrap()) then return false
+
+        self.root match
+            Some(a) -> rhs.root match
+                Some(b) -> branches_equal(a, b, self.shift)
+                None -> false
+            None -> rhs.root.is_none()
+
+private branches_equal[T: Eq, count K](a: &K PBranch[T, K], b: &K PBranch[T, K], s: usize) -> bool
+    if a === b then return true
+    if a.live != b.live then return false
+
+    for j in 0..<a.live
+        val same = if s == 5 then leaves_equal(a.leaves[j], b.leaves[j]) else branches_equal(a.kids[j], b.kids[j], s - 5)
+
+        if !same then return false
+
+    true
+end branches_equal
+
+private leaves_equal[T: Eq, count K](a: &K PLeaf[T, K], b: &K PLeaf[T, K]) -> bool
+    if a === b then return true
+    if a.live != b.live then return false
+
+    for j in 0..<a.live
+        if a.items[j] != b.items[j] then return false
+
+    true
+
+/** A vector hashes as the sequence it holds, so `pvec_of(xs).hash() == xs.hash()`. */
+impl[T: Hash, count K] Hash for PVec[T, K]
+    hash(self) -> u64
+        var h = hash_u64(u64(self.n))
+
+        for x in self do h = h *% 0x100000001b3u64 ^ x.hash()
+        hash_u64(h)
+
+/** A vector shows as the elements it holds, `[1, 2, 3]`, as a `Buf` does. */
+impl[T: Display, count K] Display for PVec[T, K]
+    display(self, out: *Writer, fmt: FormatSpec) = display_seq[T, PVecCursor[T, K]](self.walk(), out, fmt)
+
+/** A vector shows its elements through their own `Debug`, as a `Buf`'s are. */
+impl[T: Debug, count K] Debug for PVec[T, K]
+    debug(self, out: *Writer, fmt: FormatSpec) = self.to_buf().debug(out, fmt)
+
+/** A cursor shows as how many elements it has yet to yield, `PVecCursor(left: 2)`. */
+impl[T, count K] Display for PVecCursor[T, K]
+    display(self, out: *Writer, fmt: FormatSpec) = display_fact("PVecCursor", "left: ", u64(self.stop - self.at), out, fmt)
