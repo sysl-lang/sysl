@@ -2764,6 +2764,92 @@ its turn, so each is boxed on the heap and holds its own `k` — `sysl build --e
 *a closure erased to '&Fn() -> int' is boxed on the heap, because it is kept in 'gs' on line 11,
 which outlives the turn of the 'for' body that builds it*.
 
+### A `*Fn` points at a closure stored anywhere
+
+**`*Fn(A…) -> R` is a callable that lives somewhere else**: the closure's address beside its call
+table, two words, with no count and no box, as a `*Trait` is for any other trait. `&f` of a place
+holding a closure makes one — a local, a field, an element, module storage — and it is called like
+any callable. **A closure that captured nothing needs no place**: a named function, or a literal that
+reads no local, is a `*Fn` as it stands, and lasts the run as a function does.
+
+A module binding may hold a closure. Written at module level it captures nothing, since module storage
+is reached by name; a block in front of it names the values it captures, and where those are
+constants the closure is laid down as data, with nothing run to fill it in. So a table of different
+callbacks needs no heap and no start-up code — what a kernel's timers on a board with no allocator
+are:
+
+```sysl
+var total = 0
+
+bump(n: int) = total += n
+
+val doubled =
+    val by = 2
+    (n: int) -> total += n * by
+
+val shifted =
+    val base = 100
+    (n: int) -> total += n + base
+
+val timers: [3]*Fn(int) -> unit = [&doubled, &shifted, bump]
+
+@no_alloc
+fire(cbs: []const *Fn(int) -> unit, n: int)
+    for cb in cbs
+        cb(n)
+
+main()
+    fire(timers[..], 1)
+    print(total)
+```
+
+```output
+104
+```
+
+**Its lifetime is a `*T`'s**, asked by the same rules: a `*Fn` to a local is handed down freely, and
+refused where it would be returned or stored past the frame.
+
+```sysl
+pick(k: int) -> *Fn(int) -> int
+    val f = (n: int) -> n + k
+    &f
+
+print(pick(1)(2))
+```
+
+```error
+'&f' is returned, but it holds the address of a local of 'pick', whose storage ends when 'pick' returns
+```
+
+**The pointer is good for calling and nothing else**, so `&f` of a `val` is asked what a call on the
+`val` is asked: a closure whose call leaves it as it was — one that reads, or writes only variables
+it holds by reference — gives a `*Fn` from a `val`. One that writes the copy it holds needs a `var`,
+as calling it does, and a `*const Fn` holds only a closure whose call writes nothing of it:
+
+```sysl
+var counter =
+    var n = 0
+    () ->
+        n += 1
+        n
+
+main()
+    val p: *Fn() -> int = &counter
+    val q: *const Fn() -> int = &counter
+
+    print(p(), q())
+```
+
+```error
+calling this closure writes the copy it holds of what it captured, and a '*const Fn() -> int' may be read through and not written
+```
+
+A `*Fn` does not become a `&Fn` by itself: a `&Fn` is counted, and making one of a pointer would be
+an allocation nobody wrote. A `*Fn` is not C's function pointer either, and an `extern` or an
+`@export` taking one is refused, naming the `*extern` C calls
+([foreign interface](/reference/ffi/#a-sysl-callable-is-not-a-c-function-pointer)).
+
 ### A write to a copy that nothing will see is refused
 
 A closure that captures by value holds a copy, so a write to a capture reaches **the copy**, never

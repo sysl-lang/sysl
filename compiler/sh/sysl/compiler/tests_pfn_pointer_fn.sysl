@@ -1,0 +1,454 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{cstring, replace_all, Search}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `*Fn(A…) -> R` -- a callable that lives somewhere else, reached through its address and its call
+// table: two words, no count, no allocation (`reference/expressions.md § A '*Fn' points at a closure
+// stored anywhere`). It is the `*Trait` every trait has, over the call traits, and three things make it
+// a callback a kernel can keep in a table with no heap:
+//
+// - `&f` of a `val` holding a closure whose call leaves it as it was is a `*Fn` (`expr.sysl`'s
+//   `callable_pointer_wanted`, `place.sysl`'s `refuse_callable_address`); a closure writing what it
+//   holds by value needs a place it may write, as a call on it does, and never reaches a `*const Fn`;
+// - a closure that captured nothing -- a named function, a literal reading no local -- is a `*Fn` with
+//   no storage behind it, lasting the run (`erase.sysl`'s `capture_free_object`);
+// - a module binding may hold a closure, and one built from constants -- a block naming them first --
+//   is laid down as data (`const_eval.sysl`'s `binds_first`).
+//
+// Its lifetime is a `*T`'s, asked by the same rules: a `*Fn` to a local is refused where it would be
+// returned or stored past the frame. At the C boundary it is refused, naming `*extern`.
+//
+// The axes: where the closure lives (a `var` local, a `val` local, a module `val`, a module `var`, a
+// field of a local, nothing at all -- a function or a capture-free literal); what its call does (reads,
+// writes by reference, writes what it holds by value); where the `*Fn` goes (a call, a struct field, an
+// array, a module table, a generic's bare-arrow parameter, an `@no_alloc` function, a return, a module
+// `var`, an out-parameter, an `extern`, an `@export`); `*Fn` and `*const Fn`; host and a board with no
+// heap; one module and two; the counted heap and AddressSanitizer.
+//
+// Skipped cells, and why: a `&sync Fn` capturing a `*Fn` crosses as a `*T` does (the raw tier asks
+// nothing of what a pointer reaches), so it has no rule of its own to test; a `.syslib` holding a
+// module closure is the two-module cell's question, the storage being laid down by its own module.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" pfn_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" pfn_c_unsetenv(name: *u8) -> int
+
+private pfn_ready() -> bool = std_root().is_ok() && clang_available()
+
+// A project of the files given, each its path below the root and its text.
+private pfn_root(files: []const (string, string)) -> string
+    val root = replace_all(make_temp_dir("sysl-pfn").unwrap(), "//", "/")
+
+    write_text(s"$root/package.hocon", "").unwrap()
+
+    for i in 0..<files.len
+        val dir = files[i].0.last_index_of("/")
+
+        if dir.is_some() then make_dir_all(s"$root/${files[i].0[0..<dir.unwrap()]}").unwrap()
+
+        write_text(s"$root/${files[i].0}", forms_imported(files[i].1)).unwrap()
+
+    root
+end pfn_root
+
+private pfn_setenv(name: string, value: string)
+    val n = cstring(name)
+    val v = cstring(value)
+
+    pfn_c_setenv(n.ptr, v.ptr, 1)
+end pfn_setenv
+
+private pfn_unsetenv(name: string)
+    val n = cstring(name)
+
+    pfn_c_unsetenv(n.ptr)
+end pfn_unsetenv
+
+// What the program printed on stdout and stderr, built on the counted heap -- or under `flags` handed
+// to clang -- and run with `SYSL_COUNT_BYTES=1`, so stderr says how many bytes it ever allocated.
+private pfn_run(files: []const (string, string), flags: string = "") -> (string, string)
+    val root = pfn_root(files)
+    val exe = s"$root/built"
+
+    if flags != "" then pfn_setenv("SYSL_EXTRA_CFLAGS", flags)
+
+    force_alloc_counting(flags == "")
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != "" then pfn_unsetenv("SYSL_EXTRA_CFLAGS")
+
+    made match
+        Err(why) ->
+            val said = replace_all(failure_text(why), s"$root/", "")
+
+            remove_dir_all(root).unwrap_or(())
+            return (s"did not build: $said", "")
+        Ok(_) -> ()
+
+    pfn_setenv("SYSL_COUNT_BYTES", "1")
+
+    val ran = capture(exe, [], "", [], true)
+
+    pfn_unsetenv("SYSL_COUNT_BYTES")
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> ("the program that was built could not be run", "")
+        Ok(o) -> (o.text, o.err.unwrap_or(""))
+end pfn_run
+
+// The program printed `want`, and allocated nothing at all.
+private pfn_prints(text: string, want: string)
+    if !pfn_ready() then return
+
+    val got = pfn_run([("main.sysl", text)])
+
+    assert_eq(got.0, want)
+    assert(got.1.contains("sysl: 0 bytes allocated in all"), got.1)
+end pfn_prints
+
+// The emitted module for `target`, or the report the program was refused with.
+private pfn_ir(files: []const (string, string), target: Option[string] = None) -> string
+    val root = pfn_root(files)
+
+    val out = emit_llvm_text(root, target) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    replace_all(out, s"$root/", "")
+end pfn_ir
+
+// Refused, saying each of `parts`.
+private pfn_refused(text: string, parts: []const string)
+    if !pfn_ready() then return
+
+    val said = pfn_ir([("main.sysl", text)])
+
+    assert(said.contains("error:"), s"it was accepted:\n$said")
+
+    for part in parts
+        assert(said.contains(part), s"$part\n--- in ---\n$said")
+end pfn_refused
+
+// The timers of a kernel with no heap: three different closures and a function in one table.
+private pfn_timers() -> string = raw"""
+    var total = 0u32
+
+    bump(n: u32) -> unit
+        total += n
+
+    val doubled =
+        val by = 2u32
+        (n: u32) -> total += n * by
+
+    val shifted =
+        val base = 100u32
+        val add = 5u32
+        (n: u32) -> total += n + base + add
+
+    val logged = (n: u32) -> total += n * 1000
+
+    val timers: [4]*Fn(u32) -> unit = [&doubled, &shifted, &logged, bump]
+
+    @no_alloc
+    fire(cbs: []const *Fn(u32) -> unit, n: u32)
+        for cb in cbs
+            cb(n)
+
+    """
+
+// -- a table of callbacks with no heap ------------------------------------------------------------
+
+@test("a module table of three different closures and a function, called in a loop, allocates nothing")
+pfn_a_static_table_of_callbacks()
+    pfn_prints(pfn_timers() + raw"""
+        main()
+            for i in 0..<4
+                timers[i](1)
+
+            print(total)
+            fire(timers[0..<4], 2)
+            print(total)
+        """, "1109\n3222\n")
+
+@test("on a board with no heap, the table and every closure in it are constant data, with nothing run to fill them")
+pfn_the_table_is_data_on_a_board()
+    if !pfn_ready() then return
+
+    val ir = pfn_ir([("main.sysl", pfn_timers() + raw"""
+        @export("main")
+        entry() -> i32
+            fire(timers[0..<4], 1)
+            i32(total)
+        """)], Some("thumb-freestanding-softfp"))
+
+    assert(ir.contains("@doubled = private constant %struct.$closure0 { i32 2 }"), ir)
+    assert(ir.contains("@shifted = private constant %struct.$closure1 { i32 100, i32 5 }"), ir)
+    assert(ir.contains("@timers = private constant [4 x { ptr, ptr }]"), ir)
+    assert(ir.contains("ptr @doubled }"), ir)
+    assert(!ir.contains("store %struct.$closure0"), ir)
+    assert(!ir.contains("store %struct.$closure1"), ir)
+
+// The fold is the block's, not the closure's: a struct built from a block of constants is data too,
+// and a block that does something -- prints, or writes module storage -- stays code, run once, at start.
+@test("any module binding over a block of constants is data, and a block that does something stays code")
+pfn_a_block_initializer()
+    if !pfn_ready() then return
+
+    val text = raw"""
+        struct P
+            a: int
+            b: int
+
+        var seen = 0
+
+        val pair =
+            val a = 2
+            P(a, a + 1)
+
+        val noisy =
+            print("start")
+            P(4, 5)
+
+        val counted =
+            seen += 1
+            P(seen, 6)
+
+        main()
+            print(pair.b, noisy.a, counted.a, seen)
+        """
+
+    val ir = pfn_ir([("main.sysl", text)])
+
+    assert(ir.contains("@pair = private constant %struct.P { i32 2, i32 3 }"), ir)
+    assert(ir.contains("@noisy = private global %struct.P zeroinitializer"), ir)
+    assert(ir.contains("@counted = private global %struct.P zeroinitializer"), ir)
+    assert_eq(pfn_run([("main.sysl", text)]).0, "start\n3 4 1 1\n")
+
+@test("and AddressSanitizer finds nothing wrong with calling through the table")
+pfn_the_table_under_asan()
+    if !pfn_ready() then return
+
+    val got = pfn_run([("main.sysl", pfn_timers() + raw"""
+        main()
+            fire(timers[0..<4], 3)
+            print(total)
+        """)], "-fsanitize=address -g")
+
+    assert_eq(got.0, "3117\n")
+    assert(!got.1.contains("AddressSanitizer"), got.1)
+
+// -- a closure in a local, handed down --------------------------------------------------------------
+
+@test("a '*Fn' to a local closure, 'var' or 'val', is passed down, kept in a field and an array, and called")
+pfn_a_local_closure_passed_down()
+    pfn_prints(raw"""
+        struct Slot
+            cb: *Fn(u32) -> u32
+
+        call_it(p: *Fn(u32) -> u32, n: u32) -> u32 = p(n)
+
+        twice(f: (u32) -> u32, n: u32) -> u32 = f(f(n))
+
+        @no_alloc
+        quiet(p: *const Fn(u32) -> u32, n: u32) -> u32 = p(n) + 1
+
+        main()
+            val k = 10u32
+            var add = (n: u32) -> n + k
+            val mul = (n: u32) -> n * k
+            val s = Slot(&mul)
+            val both: [2]*Fn(u32) -> u32 = [&add, &mul]
+
+            print(call_it(&add, 1), call_it(&mul, 2), s.cb(3), twice(both[0], 4), twice(both[1], 5))
+            print(quiet(&mul, 6), quiet(&add, 7))
+        """, "11 20 30 24 500\n61 18\n")
+
+@test("a closure writing a variable it holds by reference is called through a '*Fn', from a 'val' as well")
+pfn_a_writing_closure_through_a_pointer()
+    pfn_prints(raw"""
+        call_it(p: *Fn(int) -> unit, n: int) = p(n)
+
+        main()
+            var seen = 0
+            val add = (n: int) ->
+                seen += n
+
+            var sub = (n: int) ->
+                seen -= n
+
+            call_it(&add, 5)
+            call_it(&add, 6)
+            call_it(&sub, 1)
+            print(seen)
+        """, "10\n")
+
+@test("a module 'var' holding a closure that counts in its own copy counts through a '*Fn'")
+pfn_a_counting_closure_in_module_storage()
+    pfn_prints(raw"""
+        var counter =
+            var n = 0
+            () ->
+                n += 1
+                n
+
+        tick(p: *Fn() -> int) -> int = p()
+
+        main()
+            val p: *Fn() -> int = &counter
+
+            print(tick(p), tick(p), counter())
+        """, "1 2 3\n")
+
+// -- what lasts the run ------------------------------------------------------------------------------
+
+@test("a function and a capture-free literal are a '*Fn' with nothing behind it, returned and kept for good")
+pfn_what_captures_nothing_lasts()
+    pfn_prints(raw"""
+        var keep: Option[*Fn(int) -> int] = None
+
+        triple(n: int) -> int = n * 3
+
+        pick(b: bool) -> *Fn(int) -> int = if b then triple else (n: int) -> n + 100
+
+        main()
+            keep = Some(pick(false))
+            print(pick(true)(5), keep.unwrap()(5))
+        """, "15 105\n")
+
+@test("a trailing block that captures nothing fills a '*Fn' as a literal does")
+pfn_a_capture_free_trailing_block()
+    pfn_prints(raw"""
+        on_change(f: *Fn(int) -> unit) = f(42)
+
+        main()
+            on_change:
+                print(it + 1)
+        """, "43\n")
+
+@test("a closure in another module's storage is reached through a '*Fn' as its own module reaches it")
+pfn_a_closure_in_another_module()
+    if !pfn_ready() then return
+
+    val got = pfn_run([("cfg/cfg.sysl", raw"""
+        module cfg
+
+        val scale =
+            val by = 7
+            (n: int) -> n * by
+
+        val local: *Fn(int) -> int = &scale
+        """), ("main.sysl", raw"""
+        import cfg
+
+        main()
+            val p: *Fn(int) -> int = &cfg.scale
+
+            print(p(2), cfg.local(3), cfg.scale(4))
+        """)])
+
+    assert_eq(got.0, "14 21 28\n")
+
+// -- what is refused, as a '*T' is ---------------------------------------------------------------
+
+@test("a '*Fn' to a local is refused where it is returned, stored in a module 'var' or through a parameter")
+pfn_a_local_does_not_outlive_its_frame()
+    pfn_refused(raw"""
+        var keep: Option[*Fn(int) -> int] = None
+
+        struct Slot
+            cb: *Fn(int) -> int
+
+        leak() -> *Fn(int) -> int
+            val k = 3
+            val f = (n: int) -> n + k
+            &f
+
+        stash()
+            var k = 3
+            var f = (n: int) -> n + k
+            keep = Some(&f)
+
+        out(s: *Slot)
+            val k = 3
+            val f = (n: int) -> n + k
+            s.cb = &f
+
+        main()
+            print(leak()(1))
+        """, ["'&f' is returned, but it holds the address of a local of 'leak', whose storage ends when 'leak' returns",
+              "'Some(&f)' holds the address of a local of 'stash', and it is stored in 'keep', which outlives 'stash'",
+              "'&f' holds the address of a local of 'out', and it is stored in 's.cb', which outlives 'out'"])
+
+@test("a capturing closure is no '*Fn' without an address")
+pfn_a_capturing_closure_needs_an_address()
+    pfn_refused(raw"""
+        main()
+            val k = 3
+            val p: *Fn(int) -> int = (n: int) -> n + k
+            print(p(1))
+        """, ["a *Fn(int) -> int points at a value, so it needs an address — write '&' in front of the closure to take one"])
+
+@test("a 'val' holding a closure that writes its own copy gives no '*Fn', and a '*const Fn' holds none")
+pfn_a_writer_of_its_own_copy()
+    pfn_refused(raw"""
+        val counting =
+            var n = 0
+            () ->
+                n += 1
+                n
+
+        var counting_var =
+            var n = 0
+            () ->
+                n += 1
+                n
+
+        main()
+            val p: *Fn() -> int = &counting
+            val q: *const Fn() -> int = &counting_var
+
+            print(p(), q())
+        """, ["'call' takes '*self', so it writes through what it is called on, and a 'val' is written once — " +
+              "this closure captures by value, since it is built in the initializer of 'counting'",
+              "calling this closure writes the copy it holds of what it captured, and a '*const Fn() -> int' may " +
+              "be read through and not written, and this closure captures by value, since it is built in the " +
+              "initializer of 'counting_var', whose frame nothing follows — hand it on as a '*Fn() -> int'"])
+
+@test("an ordinary 'val' is still no place for '&' outside a '*Fn'")
+pfn_a_val_is_still_written_once()
+    pfn_refused(raw"""
+        main()
+            val f = (n: int) -> n + 1
+            val x = 5
+            val p: *int = &x
+            print(f(1), *p)
+        """, ["a 'val' is written once, so '&' has nothing to write through"])
+
+// -- the C boundary ----------------------------------------------------------------------------------
+
+@test("a '*Fn' is not a C callback: an 'extern' and an '@export' taking or answering one are refused, naming '*extern'")
+pfn_the_c_boundary()
+    pfn_refused(raw"""
+        extern take_cb(p: *Fn(u32) -> unit)
+        extern give_cb() -> *const Fn(u32) -> unit
+
+        @export("handed")
+        handed(p: *Fn(u32) -> unit) = p(1)
+
+        main()
+            take_cb(give_cb())
+        """, ["'p' of the 'extern' 'take_cb' is *Fn(uint) -> unit, which C has no way to spell. A '*Fn(uint) -> unit' is " +
+              "a sysl callable: the closure's address beside its call table, two words where C's function pointer " +
+              "is one, and a call through it hands the closure its own storage. C calls a '*extern(uint) -> unit'",
+              "the 'extern' 'give_cb' returns *const Fn(uint) -> unit, which C has no way to spell",
+              "'p' of the exported 'handed' is *Fn(uint) -> unit, which C has no way to spell",
+              "C calls a '*extern(uint) -> unit', with what it reads besides its arguments passed beside it"])
