@@ -132,6 +132,10 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
 
             if written_static.is_some() then return written_static.unwrap()
 
+            val missing = missing_member_call(cx, span, head, targs, args, expected)
+
+            if missing.is_some() then return missing.unwrap()
+
             written_call(cx, span, head, open, targs, args, expected)
         // `f[A](x)` has no comma to tell its brackets from a subscript, so it arrives as an index
         // and is re-read here where the name is one a generic declares -- and only where nothing
@@ -224,6 +228,23 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
             val written_static = written_static_call(cx, span, head, static_targ, args, expected)
 
             if written_static.is_some() then return written_static.unwrap()
+
+            var one_member: Buf[Expr] = buf()
+
+            one_member.push(one)
+
+            val missing = missing_member_call(cx, span, head, one_member, args, expected)
+
+            if missing.is_some() then return missing.unwrap()
+
+            // `ignore[int](r)` -- a name nothing declares, written with a list: it is the missing
+            // function that is told, as it is without the list, not that its subscript is called.
+            if name.is_some() && cx.lookup(name.unwrap()).is_none() && unreadable_name(cx, head)
+                var named: Buf[Expr] = buf()
+
+                named.push(one)
+                return written_call(cx, span, head, open, named, args, expected)
+            end if
 
             call_value(cx, span, callee, args, expected)
         // `.Circle(5)` -- the form below with the enum's own name left off, resolved against what
@@ -506,6 +527,32 @@ private written_member_call(cx: &Analyzer, span: Span, recv: Expr, member: strin
 
     call_member(cx, span, tr, member, args, expected, receiver_bound(cx, recv), targs)
 end written_member_call
+
+// `x.nope[int]()` -- a list on a member the receiver has neither as a method nor as a field: the
+// method is what is missing, which is told as it is without the list.
+private missing_member_call(cx: &Analyzer, span: Span, head: Expr, targs: Buf[Expr], args: Buf[Expr],
+                            expected: Option[Type]) -> Option[TExpr] = *head.kind match
+    Field(recv, member, _) ->
+        if module_path_of(cx, recv, member).is_some() || !unreadable_name(cx, head) then return None
+
+        Some(written_member_call(cx, span, recv, member, targs, args, expected))
+    _ -> None
+
+// Whether reading a name as a value is refused outright, which is what a name nothing declares is.
+// A name whose reading is only deferred to each instantiation is not one.
+private unreadable_name(cx: &Analyzer, head: Expr) -> bool
+    val before = (cx.an.deferred_read, cx.an.unknown_read)
+
+    cx.an.deferred_read = false
+    cx.an.unknown_read = false
+
+    val reading = sandboxed_reading(cx, head)
+    val gone = reading.1 && !cx.an.deferred_read
+
+    cx.an.deferred_read = before.0 || cx.an.deferred_read
+    cx.an.unknown_read = before.1 || cx.an.unknown_read
+    gone
+end unreadable_name
 
 // The name a written type application was made on, where it is one a call could be written through.
 written_name_of(cx: &Analyzer, head: Expr) -> Option[string] = *head.kind match

@@ -134,6 +134,10 @@ private is_entry_root(r: string) -> bool = r.ends_with("@entry")
 // naming it for the report), or a root's slot written or used where its count could move (`root`). A
 // root's use that is the value of a candidate's own definition (`def_of`) is harmless where that
 // candidate is +0 -- the copy takes no count -- and moves the count otherwise.
+//
+// `asker` is the name an `is_unique` asks about where a pattern over a place bound it
+// (`place_binding.sysl`): the question reads the place's count, which that name being lent leaves
+// exact, so the count it reads refuses every candidate but that one. Empty for every other event.
 private struct Event
     w: EdgeWrites
     root: string
@@ -141,6 +145,7 @@ private struct Event
     def_of: string
     what: string
     at: Span
+    asker: string
 end Event
 
 // A candidate's scope is the statements of its list (`list`) from `from` on, then `extra` -- an arm's
@@ -532,8 +537,12 @@ private gather_node(e: *Emit, g: &Gather, x: TExpr) = *x.kind match
     TAddrOf(place, _) -> bar_place(g, place)
 
     // A local asked whether it is the only reference holds a count of its own, so the answer counts
-    // it beside the storage it was read out of.
-    TIsUnique(place) -> bar_place(g, place)
+    // it beside the storage it was read out of. **A name a pattern over a place bound is asked as the
+    // place** (`place_binding.sysl`), so it may stay lent: the answer then counts the place's share
+    // alone, and `gen_is_unique` adds the name's own where it keeps one.
+    TIsUnique(place) -> *place.kind match
+        TLoad(name, _) -> if !e.place_binds.has(name) then g.bar(name)
+        _ -> bar_place(g, place)
     _ -> ()
 
 // The `is` bindings of a condition, each one's scope the terms after it and the body it guards (list
@@ -623,7 +632,9 @@ private place_base(place: TExpr) -> Option[string] = *place.kind match
         _ -> None
     _ -> None
 
-// The locals the body reads through: a field or a deref of one, a `match` on one, an `is` test of one.
+// The locals the body reads through: a field or a deref of one, a `match` on one, an `is` test of one,
+// and the count of one an `is_unique` asks about (only a name a pattern over a place bound is left
+// unbarred for that).
 private read_through(f: TFunc) -> Set[string]
     val out = name_sink()
 
@@ -635,6 +646,7 @@ private read_node(out: &NameSink, x: TExpr) = *x.kind match
     TField(r, _, _) -> read_load(out, r)
     TDeref(r, _) -> read_load(out, r)
     TMatch(scrutinee, _, _) -> read_load(out, scrutinee)
+    TIsUnique(r) -> read_load(out, r)
     TIf(cond, _, _, _) -> read_terms(out, cond)
     TWhile(cond, _, _, _) -> read_terms(out, cond)
     _ -> ()
@@ -812,6 +824,10 @@ private struct Scoped
     defs_first: Map[string, usize]
     defs_next: Buf[usize]
     defs_event: Buf[usize]
+
+    // The `is_unique` events asked of a name a pattern over a place bound, each with that name: their
+    // counts refuse every candidate but the name itself, so they are kept apart from `counts`.
+    asks: Buf[(usize, string)]
 end Scoped
 
 // A statement that is one plain store, with no operator or invariant to call after it: the last thing
@@ -862,7 +878,7 @@ private scope_list(e: *Emit, g: &Gather, drops: &DropMemo, id: usize, aliases: S
     pzl_events_made += sink.events.len()
 
     var out = Scoped(sink.events, starts, stored, sink.uses_last, sink.uses, buf(), occurs(), buf(), type_index(),
-                     buf(), buf(), type_index(), buf(), occurs(), occurs(), map(), buf(), buf())
+                     buf(), buf(), type_index(), buf(), occurs(), occurs(), map(), buf(), buf(), buf())
 
     for j in 0..<out.events.len()
         val ev = out.events[j]
@@ -880,6 +896,10 @@ private scope_list(e: *Emit, g: &Gather, drops: &DropMemo, id: usize, aliases: S
         end if
 
         if ev.w.opaque != "" then out.opaque_at.push(j)
+
+        if ev.asker != ""
+            out.asks.push((j, ev.asker))
+            continue
 
         for k in ev.w.keys
             out.keys.note(k.text, j)
@@ -972,7 +992,7 @@ private hidden_event(sink: &EventSink, why: string, at: Span)
     var w = edge_writes_none()
 
     w.hide(why, "")
-    sink.events.push(Event(w, "", false, "", why, at))
+    sink.events.push(Event(w, "", false, "", why, at, ""))
 end hidden_event
 
 private root_name(n: string, params: Set[string], tops: Set[string]) -> bool = params.has(n) || tops.has(n)
@@ -1021,7 +1041,7 @@ private event_store(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string]
                     if top then sink.top = Some(sink.events.len())
 
                     sink.events.push(Event(edge_writes_none(), name, true, "", s"the root '${shown(name)}' is written",
-                                           place.span))
+                                           place.span, ""))
             None -> ()
 
         return
@@ -1035,19 +1055,19 @@ private event_store(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string]
 
     if top then sink.top = Some(sink.events.len())
 
-    sink.events.push(Event(w, "", false, "", "a store", place.span))
+    sink.events.push(Event(w, "", false, "", "a store", place.span, ""))
 end event_store
 
 private event_call(e: *Emit, sink: &EventSink, name: string, at: Span)
     val w = edge_writes(&e.untouched, name)
 
-    sink.events.push(Event(w, "", false, "", s"'${qualified_name(name)}'", at))
+    sink.events.push(Event(w, "", false, "", s"'${qualified_name(name)}'", at, ""))
 end event_call
 
 // A call through a table: in a program that sees every table, what each function that slot can hold
 // writes (`table_writes`); elsewhere, code nobody can see.
 private table_event(e: *Emit, sink: &EventSink, recv: TExpr, slot: int, what: string, at: Span) =
-    sink.events.push(Event(table_writes(&e.untouched, recv, slot, what), "", false, "", what, at))
+    sink.events.push(Event(table_writes(&e.untouched, recv, slot, what), "", false, "", what, at, ""))
 
 private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string], params: Set[string],
                    tops: Set[string], x: TExpr)
@@ -1062,7 +1082,7 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
 
             if root_name(name, params, tops) && !sink.is_benign(x.kind)
                 sink.events.push(Event(edge_writes_none(), name, false, sink.def_of(x.kind),
-                                       s"'${shown(name)}' is used where its count may move", x.span))
+                                       s"'${shown(name)}' is used where its count may move", x.span, ""))
         TStore(place, value, _, _) -> event_store(e, g, sink, aliases, params, tops, place, value)
         TIncDec(place, _, _, _, _) -> event_store(e, g, sink, aliases, params, tops, place, place)
         TUpdate(place, _, _, _, dispatch, _, _) ->
@@ -1087,12 +1107,15 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
             val es = edge_sink()
 
             note_slots(es, op, elem)
-            sink.events.push(Event(es.w, "", false, "", s"'$op'", x.span))
+            sink.events.push(Event(es.w, "", false, "", s"'$op'", x.span, ""))
         TIsUnique(value) ->
             val es = edge_sink()
+            val asker = *value.kind match
+                TLoad(name, _) -> if e.place_binds.has(name) then name else ""
+                _ -> ""
 
             es.count(texpr_type(value))
-            sink.events.push(Event(es.w, "", false, "", "'is_unique'", x.span))
+            sink.events.push(Event(es.w, "", false, "", "'is_unique'", x.span, asker))
 
             // A value still in a root's own slot is backed along no edge, so no count read meets it:
             // the question is a use of the root it asks about, and a local read out of that root
@@ -1101,14 +1124,15 @@ private event_node(e: *Emit, g: &Gather, sink: &EventSink, aliases: Set[string],
                 Some(name) ->
                     if root_name(name, params, tops) then
                         sink.events.push(Event(edge_writes_none(), name, false, "",
-                                               s"'${shown(name)}' is asked whether it is the only reference", x.span))
+                                               s"'${shown(name)}' is asked whether it is the only reference", x.span,
+                                               ""))
                 None -> ()
         TAtomic(op, _, _, _, at, _) ->
             if op != "load"
                 val es = edge_sink()
 
                 es.pointer(at)
-                sink.events.push(Event(edge_finish(es.w, e.untouched.edge_casts), "", false, "", "an atomic store", x.span))
+                sink.events.push(Event(edge_finish(es.w, e.untouched.edge_casts), "", false, "", "an atomic store", x.span, ""))
         TVecStore(_, _, _) -> hidden_event(sink, "a vector store", x.span)
         TAwait(_, _) -> hidden_event(sink, "an await", x.span)
         TBlockOn(_, _) -> hidden_event(sink, "a suspension", x.span)
@@ -1188,6 +1212,12 @@ private backing(g: &Gather, alive: Buf[bool], backs: Buf[Option[Back]], params: 
             if sync then return None
 
             backing(g, alive, backs, params, tops, operand).map(b -> Back(b.roots, b.keys, b.named, false))
+        // **What a pointer parameter points at is the caller's storage**, which this body reaches only
+        // through pointers and edges a store or a call names, so it is backed by the parameter as a
+        // root and by the edges below it -- `self.slot` under a `*self` receiver, `*head`.
+        Ptr(_, _, _) -> *operand.kind match
+            TLoad(name, _) -> if params.has(name) then Some(Back(back_root(name).roots, buf(), set(), false)) else None
+            _ -> None
         _ -> None
     TField(r, i, _) ->
         val b = backing(g, alive, backs, params, tops, r)
@@ -1228,8 +1258,8 @@ private refusal(e: *Emit, g: &Gather, alive: Buf[bool], backs: Buf[Option[Back]]
 
     val b = backs[i].unwrap()
 
-    if !refused_between(g, alive, b, scoped, scoped.starts[c.from], upto, parts, owned, tops) &&
-       first_refusal(e, g, alive, b, extra, owned, tops) == "" then
+    if !refused_between(g, alive, b, scoped, scoped.starts[c.from], upto, parts, owned, tops, c.name) &&
+       first_refusal(e, g, alive, b, extra, owned, tops, c.name) == "" then
         return ""
 
     if !explaining_borrows() then return "counted"
@@ -1248,7 +1278,7 @@ private refusal(e: *Emit, g: &Gather, alive: Buf[bool], backs: Buf[Option[Back]]
     for j in result_at..<(if upto > result_at then upto else result_at)
         events.push(scoped.events[j])
 
-    val said = first_refusal(e, g, alive, b, events, owned, tops)
+    val said = first_refusal(e, g, alive, b, events, owned, tops, c.name)
 
     if said == "" then "counted" else said
 end refusal
@@ -1256,8 +1286,17 @@ end refusal
 // Whether an event of the list in `from..<upto` refuses a candidate backed by `b`: the event-for-event
 // test of `first_refusal`, asked of where the list's events occur.
 private refused_between(g: &Gather, alive: Buf[bool], b: Back, s: Scoped, from: usize, upto: usize,
-                        parts: &PartsMemo, owned: Set[string], tops: Set[string]) -> bool
+                        parts: &PartsMemo, owned: Set[string], tops: Set[string], name: string) -> bool
     if upto <= from then return false
+
+    for ask in s.asks
+        if ask.0 < from || ask.0 >= upto || ask.1 == name then continue
+
+        val w = s.events[ask.0].w
+
+        for k in b.keys
+            if has_type(w.counts, k.owner) || has_type(w.counts, underlying(k.held)) then return true
+    end for
 
     for r in b.roots
         if s.written.between(r, from, upto) then return true
@@ -1292,7 +1331,7 @@ end refused_between
 
 // The first of `events` that refuses a candidate backed by `b`, as the report names it, or empty.
 private first_refusal(e: *Emit, g: &Gather, alive: Buf[bool], b: Back, events: Buf[Event], owned: Set[string],
-                      tops: Set[string]) -> string
+                      tops: Set[string], name: string) -> string
     for r in b.roots
         val owns = tops.has(r) || owned.has(r)
 
@@ -1310,6 +1349,8 @@ private first_refusal(e: *Emit, g: &Gather, alive: Buf[bool], b: Back, events: B
         if ev.root != "" then continue
 
         if ev.w.opaque != "" then return s"${ev.what} at ${line_col(e, ev.at)} runs code nobody can see (${ev.w.opaque})"
+
+        if ev.asker == name then continue
 
         for k in b.keys
             if writes_edge(ev.w, k) then return s"${ev.what} at ${line_col(e, ev.at)} may write ${edge_text(k)}"
