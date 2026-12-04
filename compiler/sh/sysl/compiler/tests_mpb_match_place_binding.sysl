@@ -266,7 +266,7 @@ end mpb_every_place_kind
 private mpb_said(name: string, place: string, what: string) -> string =
     s"'$name' was bound by a pattern over '$place' and names what it holds, and $what, while '$name' is " +
     s"used after it — so '$name' would name freed memory. Finish with '$name' first, or give it a " +
-    s"reference of its own before: 'val kept = $name'"
+    s"reference of its own before: 'val kept = $name', or match on '$place.take()' where the place is an Option"
 
 private const mpb_node: string = "struct Node\n    n: int\n    next: Option[&Node]\n\n"
 
@@ -500,3 +500,177 @@ mpb_a_reading_match_takes_no_count()
     assert(mpb_retains(mpb_asked_walk) < 10, "a match asking 'is_unique' took a count per turn")
     mpb_check(mpb_asked_walk, "1000\n")
 end mpb_a_reading_match_takes_no_count
+
+// -- `Option.take` and `Option.replace` ---------------------------------------------------------------
+
+private const mpb_take_places: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Node
+        n: int
+        next: Option[&Node]
+
+    impl Drop for Node
+        drop(self) = print("drop", self.n)
+
+    struct Holder
+        slot: Option[&Node]
+
+        pop(*self) -> int = self.slot.take() match
+            Some(r) ->
+                self.slot = r.next
+                r.n
+            None -> 0
+
+        swap_in(*self, n: int) -> int = self.slot.replace(Node(n, None)) match
+            Some(r) -> r.n
+            None -> -1
+
+    main()
+        var h = Holder(Some(Node(1, Some(Node(2, None)))))
+
+        print(h.pop())
+        print(h.pop())
+        print(h.pop())
+        print(h.swap_in(8), h.swap_in(9))
+
+        var o: Option[int] = Some(4)
+
+        print(o.take(), o.take())
+        print(o.replace(5), o.replace(6), o)
+
+        var s: Option[string] = Some("ab" + "c")
+
+        print(s.replace("d"), s.take(), s.take())
+
+        var b: Buf[Option[&Node]] = buf()
+
+        b.push(Some(Node(7, None)))
+        b[0].take() match
+            Some(r) ->
+                b.push(None)
+                print(r.n)
+            None -> ()
+
+        print(b[0].is_none())
+        print("end")
+    """
+
+@test("mpb_ take answers what the place held and leaves None: Some and None, a '&T' with a Drop dropped once and later, a field through '*self', an element, a string; replace answers the old value")
+mpb_take_and_replace_move_the_value()
+    if !enm_ready() then return
+
+    mpb_check(mpb_take_places,
+              "drop 1\n1\ndrop 2\n2\n0\ndrop 8\n-1 8\nSome(4) None\nNone Some(5) Some(6)\n" +
+              "Some(abc) Some(d) None\n7\ndrop 7\ntrue\nend\ndrop 9\n")
+end mpb_take_and_replace_move_the_value
+
+private const mpb_take_then_write: string = raw"""
+    struct Node
+        n: int
+        next: Option[&Node]
+
+    struct Holder
+        slot: Option[&Node]
+
+        pop(*self) -> int = self.slot.take() match
+            Some(r) ->
+                self.slot = None
+                self.slot = r.next
+                r.n
+            None -> 0
+
+        walk(*self) -> int
+            var t = 0
+
+            loop
+                self.slot.take() match
+                    Some(r) ->
+                        self.slot = r.next
+                        t += r.n
+                    None -> return t
+
+    main()
+        var h = Holder(Some(Node(1, Some(Node(2, None)))))
+
+        print(h.pop())
+
+        var g = Holder(Some(Node(1, Some(Node(2, Some(Node(3, None)))))))
+
+        print(g.walk())
+    """
+
+private const mpb_slot_then_write: string = raw"""
+    struct Node
+        n: int
+        next: Option[&Node]
+
+    struct Holder
+        slot: Option[&Node]
+
+        pop(*self) -> int = self.slot match
+            Some(r) ->
+                self.slot = None
+                r.n
+            None -> 0
+
+    main()
+        var h = Holder(Some(Node(1, None)))
+
+        print(h.pop())
+    """
+
+@test("mpb_ a match over 'x.take()' may write the place and use the name after, where the match over the place itself is refused and says to take")
+mpb_a_take_scrutinee_is_a_value()
+    if !enm_ready() then return
+
+    mpb_check(mpb_take_then_write, "1\n6\n")
+    mpb_refused(mpb_slot_then_write, mpb_said("r", "self.slot", "this assignment would release it"))
+end mpb_a_take_scrutinee_is_a_value
+
+private const mpb_take_counts: string = raw"""
+    struct Node
+        n: int
+
+    main()
+        var a: Option[&Node] = Some(Node(1))
+        var b: Option[&Node] = None
+
+        for i in 0..<1000
+            b = a.take()
+            a = b.take()
+
+        var t = 0
+
+        a.take() match
+            Some(r) -> t += r.n
+            None -> ()
+
+        print(t)
+    """
+
+private const mpb_replace_counts: string = raw"""
+    struct Node
+        n: int
+
+    main()
+        var a: Option[&Node] = Some(Node(1))
+        var t = 0
+
+        for i in 0..<1000
+            a.replace(Node(2)) match
+                Some(r) -> t += r.n
+                None -> ()
+
+        print(t)
+    """
+
+@test("mpb_ a thousand takes of a 'Some(&T)' take no count; replace takes none beyond the new value's own")
+mpb_take_takes_no_count()
+    if !enm_ready() then return
+
+    assert_eq(mpb_retains(mpb_take_counts), 0)
+    assert(mpb_retains(mpb_replace_counts) < 10, "replace took a count per turn")
+    mpb_check(mpb_take_counts, "1\n")
+    mpb_check(mpb_replace_counts, "1999\n")
+end mpb_take_takes_no_count
