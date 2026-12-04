@@ -1,0 +1,599 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.Search
+
+// **A generic body is checked against its bounds where it is written**, whether or not anything
+// instantiates it. A member reached on a type parameter must come from one of its bounds -- its own,
+// the enclosing `impl`'s, a `where`, a supertrait of any of these, or an associated type's bound -- and
+// the refusal names the bounds searched and the bound to add. A member missing from a receiver whose
+// type no instantiation can change (`Wrap[T]`, `Option[T]`, `int`), an undefined function, and an
+// operator between two such types are missing at every instantiation, so they are refused at the
+// definition too. Conditional members, a member a conditional `impl` gives, and a field a parameter's
+// type may make callable stay each instantiation's to judge.
+
+// What the compiler says about a one-file program, as the command line prints it.
+private gbd_err(text: string) -> string
+    val root = make_temp_dir("sysl-generic-body-definition").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end gbd_err
+
+// How many complaints a report holds: each names its place once.
+private gbd_complaints(said: string) -> int
+    var rest = said
+    var n = 0
+
+    loop
+        rest.index_of("main.sysl:") match
+            None -> break
+            Some(at) ->
+                n += 1
+                rest = rest[at + 10..<rest.bytes.len]
+
+    n
+end gbd_complaints
+
+// The one complaint a program earns: the whole message, at `line:col`.
+private gbd_only(said: string, message: string, at: string)
+    val head = s"error: $message\n --> "
+
+    said.index_of(head) match
+        None -> assert(false, said)
+        Some(i) ->
+            val rest = said[i + head.bytes.len..<said.bytes.len]
+            val place = rest.index_of("\n") match
+                Some(n) -> rest[0..<n]
+                None -> rest
+
+            assert(place.ends_with(s"main.sysl:$at"), said)
+
+    assert_eq(gbd_complaints(said), 1, said)
+end gbd_only
+
+private gbd_clean(text: string) = assert_eq(gbd_err(text), "")
+
+// -- the shortest refused body, and each fixed receiver ---------------------------------------------
+
+@test("a member missing from a generic type's own receiver is refused at an uncalled definition")
+gbd_shortest()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        struct Wrap[T]
+            v: T
+
+        impl[T] Wrap[T]
+            w(self) -> int = self.next() + 1
+
+        main()
+            print(1)
+        """), "type 'Wrap' has no method 'next'", "5:27")
+end gbd_shortest
+
+@test("a field, a method, a library type, a reference, a tuple and a concrete type are each fixed")
+gbd_fixed_receivers()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        struct Wr[T]
+            v: T
+
+        impl[T] Wr[T]
+            c(self) -> int = self.nope
+
+        main()
+            print(1)
+        """), "'Wr[T]' has no field or property 'nope'", "5:27")
+
+    gbd_only(gbd_err(raw"""
+        struct Wr[T]
+            v: T
+
+        k[T](b: &Wr[T]) -> int = b.blah()
+
+        main()
+            print(1)
+        """), "type 'Wr' has no method 'blah'", "4:28")
+
+    gbd_only(gbd_err(raw"""
+        k[T](o: Option[T]) -> int = o.zork()
+
+        main()
+            print(1)
+        """), "type 'Option' has no method 'zork'", "1:31")
+
+    gbd_only(gbd_err(raw"""
+        k[T](a: T, n: int) -> int = n.zork()
+
+        main()
+            print(1)
+        """), "type 'int' has no method 'zork'", "1:31")
+
+    gbd_only(gbd_err(raw"""
+        k[T](t: (T, int)) -> int = t.zork()
+
+        main()
+            print(1)
+        """), "type '(T, int)' has no method 'zork'", "1:30")
+end gbd_fixed_receivers
+
+@test("an undefined function, a mismatched operator over fixed types and a missing associated function are told")
+gbd_whatever_the_types()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        k[T](a: T) -> int = undefined_fn(a)
+
+        main()
+            print(1)
+        """), "undefined function 'undefined_fn'", "1:21")
+
+    val mixed = gbd_err(raw"""
+        k[T](a: T, s: string) -> int = s + 1
+
+        main()
+            print(1)
+        """)
+
+    assert(mixed.contains("'+' needs matching types, got string and int"), mixed)
+    assert_eq(gbd_complaints(mixed), 1, mixed)
+
+    val bare = gbd_err(raw"""
+        struct Wr[T]
+            v: T
+
+        impl[T] Wr[T]
+            c(self) -> int = Wr.mk()
+
+        main()
+            print(1)
+        """)
+
+    assert(bare.contains("has no associated function 'mk'"), bare)
+    assert_eq(gbd_complaints(bare), 1, bare)
+
+    val applied = gbd_err(raw"""
+        struct Wr[T]
+            v: T
+
+        impl[T] Wr[T]
+            c(self) -> int = Wr[T].mk()
+
+        main()
+            print(1)
+        """)
+
+    assert(applied.contains("'Wr' cannot be given type arguments where 'mk' is selected"), applied)
+    assert_eq(gbd_complaints(applied), 1, applied)
+end gbd_whatever_the_types
+
+// -- the diagnostic: the bounds searched and the bound to add ---------------------------------------
+
+@test("an unbounded parameter's refusal says it has no bound and names the bound to add")
+gbd_diag_unbounded()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        k[T](a: T) -> int = a.next().unwrap()
+
+        main()
+            print(1)
+        """), "'next' needs 'T: Iterate' — 'T' has no bound, so nothing declares 'next' for it; " +
+              "add 'T: Iterate'", "1:23")
+end gbd_diag_unbounded
+
+@test("a bounded parameter's refusal names every bound searched")
+gbd_diag_bounded()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        k[T: Hash](a: T) -> int = a.next().unwrap()
+
+        main()
+            print(1)
+        """), "'next' needs 'T: Iterate' — 'T' is bounded by 'Hash', and neither it nor a trait it " +
+              "requires declares 'next'; add 'T: Iterate'", "1:29")
+
+    gbd_only(gbd_err(raw"""
+        trait Base
+            b(self) -> int
+
+        k[T: Hash + Base](a: T) -> int = a.frob()
+
+        main()
+            print(1)
+        """), "no trait declares a method 'frob', so no bound on 'T' could license this call — 'T' is " +
+              "bounded by 'Hash' and 'Base', and none of them nor a trait they require declares 'frob'",
+             "4:36")
+end gbd_diag_bounded
+
+@test("an operator's refusal names the bounds searched and the bound to add")
+gbd_diag_operator()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        k[T](a: T, b: T) -> T = a + b
+
+        main()
+            print(1)
+        """), "'+' needs 'T: Add' — 'T' has no bound, so nothing declares '+' for it; add 'T: Add'",
+             "1:25")
+
+    gbd_only(gbd_err(raw"""
+        trait Base
+            b(self) -> int
+
+        k[T: Base](a: T, b: T) -> T = a + b
+
+        main()
+            print(1)
+        """), "'+' needs 'T: Add' — 'T' is bounded by 'Base', and neither it nor a trait it requires " +
+              "declares '+'; add 'T: Add'", "4:31")
+
+    gbd_clean(raw"""
+        k[T: Add](a: T, b: T) -> T = a + b
+
+        main()
+            print(1)
+        """)
+end gbd_diag_operator
+
+// -- each place a bound comes from, accepted and refused ----------------------------------------------
+
+@test("a bound written on the parameter licenses its member, and one that does not is refused")
+gbd_direct()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        k[I: Iterate](i: I) -> bool = i.next().is_some()
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        k[I: Hash](i: I) -> bool = i.next().is_some()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'next' needs 'I: Iterate'"), said)
+end gbd_direct
+
+@test("an impl's bound licenses a member's body, and a member it does not license is refused")
+gbd_impl_bound()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        struct W[T]
+            v: T
+
+        impl[T: Iterate] W[T]
+            more(self) -> bool = self.v.next().is_some()
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        struct W[T]
+            v: T
+
+        impl[T: Hash] W[T]
+            more(self) -> bool = self.v.next().is_some()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'next' needs 'T: Iterate' — 'T' is bounded by 'Hash'"), said)
+end gbd_impl_bound
+
+@test("a where clause licenses a member, and one naming another trait is refused")
+gbd_where()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        k[T](a: T) -> bool where T: Iterate = a.next().is_some()
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        k[T](a: T) -> bool where T: Hash = a.next().is_some()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'next' needs 'T: Iterate' — 'T' is bounded by 'Hash'"), said)
+end gbd_where
+
+@test("a supertrait's member is licensed through the trait requiring it, and not the other way round")
+gbd_supertrait()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        trait Base
+            b(self) -> int
+
+        trait Sub: Base
+            sub_only(self) -> int
+
+        k[T: Sub](a: T) -> int = a.b() + a.sub_only()
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        trait Base
+            b(self) -> int
+
+        trait Sub: Base
+            sub_only(self) -> int
+
+        k[T: Base](a: T) -> int = a.sub_only()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'sub_only' needs 'T: Sub' — 'T' is bounded by 'Base'"), said)
+end gbd_supertrait
+
+@test("an associated type's own bound licenses its member, and a bare associated type licenses none")
+gbd_associated()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        trait Base
+            b(self) -> int
+
+        trait Holder
+            type Item
+            get(self) -> Self::Item
+
+        k[H: Holder[Item: Base]](h: H) -> int = h.get().b()
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        trait Base
+            b(self) -> int
+
+        trait Holder
+            type Item
+            get(self) -> Self::Item
+
+        k[H: Holder](h: H) -> int = h.get().b()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'b' needs 'H::Item: Base'"), said)
+end gbd_associated
+
+// -- the shapes a body takes ----------------------------------------------------------------------
+
+@test("a body generic over two parameters is held to each one's own bounds")
+gbd_two_params()
+    if !enm_ready() then return
+
+    gbd_only(gbd_err(raw"""
+        k[A, B: Iterate](a: A, b: B) -> bool = a.next().is_some()
+
+        main()
+            print(1)
+        """), "'next' needs 'A: Iterate' — 'A' has no bound, so nothing declares 'next' for it; " +
+              "add 'A: Iterate'", "1:42")
+
+    gbd_clean(raw"""
+        k[A, B: Iterate](a: A, b: B) -> bool = b.next().is_some()
+
+        main()
+            print(1)
+        """)
+end gbd_two_params
+
+@test("a closure inside a generic body is held to the enclosing bounds")
+gbd_closure()
+    if !enm_ready() then return
+
+    val said = gbd_err(raw"""
+        k[T](a: T) -> bool
+            val c = () -> a.next().is_some()
+            c()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'next' needs 'T: Iterate'"), said)
+
+    gbd_clean(raw"""
+        k[T: Iterate](a: T) -> bool
+            val c = () -> a.next().is_some()
+            c()
+
+        main()
+            print(1)
+        """)
+end gbd_closure
+
+@test("a nested generic function is held to its own bounds, and a fixed receiver in it too")
+gbd_nested()
+    if !enm_ready() then return
+
+    val said = gbd_err(raw"""
+        k(x: int) -> int
+            inner[U](u: U) -> bool = u.next().is_some()
+            x
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'next' needs 'U: Iterate'"), said)
+
+    val fixed = gbd_err(raw"""
+        k(x: int) -> int
+            inner[U](u: U, n: int) -> int = n.zork()
+            x
+
+        main()
+            print(1)
+        """)
+
+    assert(fixed.contains("type 'int' has no method 'zork'"), fixed)
+end gbd_nested
+
+@test("a member reached through a pointer or a reference to a bounded parameter is licensed by the bound")
+gbd_through_indirection()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        trait Base
+            b(self) -> int
+
+        k[T: Base](p: *T, r: &T) -> int = p.b() + r.b()
+
+        main()
+            print(1)
+        """)
+
+    val said = gbd_err(raw"""
+        trait Base
+            b(self) -> int
+
+        k[T](p: *T) -> int = p.b()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'b' needs 'T: Base'"), said)
+end gbd_through_indirection
+
+// -- what stays each instantiation's ----------------------------------------------------------------
+
+@test("a conditional impl's member is left to each instantiation, and a bound that meets it is accepted")
+gbd_conditional_deferred()
+    if !enm_ready() then return
+
+    gbd_clean(raw"""
+        trait Base
+            b(self) -> int
+
+        struct Wr[T]
+            v: T
+
+        impl[T: Base] Base for Wr[T]
+            b(self) -> int = self.v.b()
+
+        k[T](w: Wr[T]) -> int = w.b()
+
+        main()
+            print(1)
+        """)
+
+    gbd_clean(raw"""
+        trait Base
+            b(self) -> int
+
+        struct Wr[T]
+            v: T
+
+        impl[T: Base] Wr[T]
+            only(self) -> int = self.v.b()
+
+        k[T: Base](w: Wr[T]) -> int = w.only()
+
+        main()
+            print(1)
+        """)
+end gbd_conditional_deferred
+
+@test("a conditional member's condition is held to the caller's bounds at the definition")
+gbd_conditional_member()
+    if !enm_ready() then return
+
+    val said = gbd_err(raw"""
+        trait Base
+            b(self) -> int
+
+        struct Wr[T]
+            v: T
+
+        impl[T: Base] Wr[T]
+            only(self) -> int = self.v.b()
+
+        k[T](w: Wr[T]) -> int = w.only()
+
+        main()
+            print(1)
+        """)
+
+    assert(said.contains("'Wr.only' requires its type parameter 'T' to implement 'Base', but 'T' is not " +
+                         "bounded by it"), said)
+end gbd_conditional_member
+
+@test("a field whose type is a parameter, called, is left to the instantiation that fixes it")
+gbd_field_deferred()
+    if !enm_ready() then return
+
+    val said = gbd_err(raw"""
+        struct F[T]
+            f: T
+
+        k[T](x: F[T]) -> int = x.f()
+
+        main()
+            print(1)
+        """)
+
+    assert(!said.contains("has no method"), said)
+end gbd_field_deferred
+
+@test("a legal generic body still builds and runs at each instantiation")
+gbd_runs()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        trait Base
+            b(self) -> int
+
+        struct Two
+            n: int
+
+        impl Base for Two
+            b(self) -> int = self.n * 2
+
+        struct Wr[T]
+            v: T
+
+        impl[T: Base] Wr[T]
+            twice(self) -> int = self.v.b() + self.v.b()
+
+        add[T: Add](a: T, b: T) -> T = a + b
+
+        main()
+            print(Wr(Two(3)).twice(), add(2, 3))
+        """), "12 5\n")
+end gbd_runs
