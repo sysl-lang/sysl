@@ -620,8 +620,9 @@ ceremony the language charges. A struct with no fields is the exception and **mu
 - Use a `weak T` for the edge back to a parent, or counting cannot collect the cycle.
 - A closure crossing a concurrency domain is a `&sync Fn`, and what it may capture is checked: a
   scalar, an array, a `&sync T`, a `*T` and a `string` (copied into bytes with an atomic count where
-  the closure is made) yes; a slice or an ordinary `&T` no. A named
-  function reads into one **bare** — `Job(no_job)`, never `&no_job`.
+  the closure is made) yes; a slice, an ordinary `&T` or a `*Fn` no. A named
+  function reads into one **bare** — `Job(no_job)`, never `&no_job`. A closure called where it lies
+  from two domains is a `*sync Fn`, whose closure is asked the same at `&f`, less the string.
 
 **Traps to know before they bite.**
 

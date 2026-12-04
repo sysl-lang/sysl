@@ -1,0 +1,490 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{replace_all, Search}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `*sync Fn(A…) -> R` -- a `*Fn` that may cross a domain (`reference/expressions.md § A '*sync Fn'
+// crosses`). A `*Fn` is a safe callable: a call through it runs a closure that may have captured an
+// ordinary count, so it is neither `Send` nor `Share` (`sharing.sysl`'s `share_walk`). `&f` taken where
+// a `*sync Fn` is wanted asks the closure what a `&sync Fn` asks of its captures, except that nothing is
+// copied on the way, so a string is in the way as any count is (`erase.sysl`'s `erase`,
+// `sharing.sysl`'s `pointed_complaint`). A `*sync Fn` stands where a `*Fn` is asked for, never the
+// other way round (`type_show.sysl`'s `keeps_within`).
+//
+// The axes: how the `*Fn` reaches the other domain (a capture of a `&sync Fn`, a scoped thread's
+// closure -- borrowing and lent -- `spawn`'s state, a channel, a `Send`/`Share` bound, module storage
+// a thread reads); what the closure behind it captured (nothing, a scalar, a string, a `&T`); `*sync Fn`
+// against `*Fn` and `*const sync Fn`; a local closure, a module table, a named function; host and a
+// board with no heap; one generic instantiated at both types.
+//
+// Skipped cells, and why: a `*sync Fn` to a local outliving it is the `*T` lifetime rule `tests_pfn`
+// pins, unchanged here; an `extern` taking a `*sync Fn` is refused as a `*Fn` is, by the same check.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private psf_ready() -> bool = std_root().is_ok() && clang_available()
+
+private psf_root(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-psf").unwrap(), "//", "/")
+
+    write_text(s"$root/package.hocon", "").unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+    root
+end psf_root
+
+// What the program printed.
+private psf_run(text: string) -> string
+    val root = psf_root(text)
+    val exe = s"$root/built"
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    made match
+        Err(why) ->
+            val said = replace_all(failure_text(why), s"$root/", "")
+
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: $said"
+        Ok(_) -> ()
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> "the program that was built could not be run"
+        Ok(o) -> o.text
+end psf_run
+
+private psf_prints(text: string, want: string)
+    if !psf_ready() then return
+
+    assert_eq(psf_run(text), want)
+
+// The emitted module for `target`, or the report the program was refused with.
+private psf_ir(text: string, target: Option[string] = None) -> string
+    val root = psf_root(text)
+
+    val out = emit_llvm_text(root, target) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    replace_all(out, s"$root/", "")
+end psf_ir
+
+// Refused once, saying each of `parts` -- so nothing else in the program is what was refused.
+private psf_refused(text: string, parts: []const string)
+    if !psf_ready() then return
+
+    val said = psf_ir(text)
+
+    assert(said.contains("error:"), s"it was accepted:\n$said")
+    assert(said.count_of("error:") == 1, s"refused more than once:\n$said")
+
+    for part in parts
+        assert(said.contains(part), s"$part\n--- in ---\n$said")
+end psf_refused
+
+// Accepted: no error at all.
+private psf_accepted(text: string)
+    if !psf_ready() then return
+
+    val said = psf_ir(text)
+
+    assert(!said.contains("error:"), said)
+end psf_accepted
+
+// -- a `*Fn` does not cross -----------------------------------------------------------------------
+
+@test("a '&sync Fn' capturing a '*Fn' is refused, naming the capture and the '*sync Fn' to hold")
+psf_sync_closure_capturing_a_pointer_fn()
+    psf_refused(raw"""
+        main()
+            val name = "abc"
+            val f = (n: int) -> n + int(name.len)
+            val p: *Fn(int) -> int = &f
+            val job: &sync Fn() -> unit = () -> print(p(1))
+
+            job()
+        """, ["but the 'p' it captures reaches a '*Fn(int) -> int', which points at a closure whose " +
+              "captures nothing asked about. Hold it as a '*sync Fn(int) -> int'"])
+
+@test("a '*Fn' in the state handed to 'spawn' is refused, as the field that reaches it")
+psf_spawn_state_holding_a_pointer_fn()
+    psf_refused(raw"""
+        import sysl.threads.*
+
+        struct State
+            f: *Fn() -> unit
+
+        hello() = print("hi")
+
+        var state = State(hello)
+
+        work(s: *State)
+            s.f()
+
+        main()
+            spawn(&work, &state).unwrap().join()
+        """, ["what 'arg' of 'sysl.threads.spawn' points at reaches another concurrency domain",
+              "but its 'f' reaches a '*Fn() -> unit', which points at a closure whose captures nothing " +
+              "asked about. Hold it as a '*sync Fn() -> unit'"])
+
+@test("a '*Fn' sent through a channel is refused")
+psf_channel_of_pointer_fn()
+    psf_refused(raw"""
+        import sysl.threads.*
+
+        hello() = print("hi")
+
+        main()
+            var slots: [2]*Fn() -> unit = [hello, hello]
+            var ch = channel(slots[..])
+            val p: *Fn() -> unit = hello
+
+            ch.send(p)
+        """, ["'value' of method 'Channel[*Fn() -> unit].send' reaches another concurrency domain",
+              "but it is a '*Fn() -> unit'", "Hold it as a '*sync Fn() -> unit'"])
+
+@test("a scoped thread's closure capturing a '*Fn' is refused, beside a view and beside a reference")
+psf_scoped_child_capturing_a_pointer_fn()
+    psf_refused(raw"""
+        import sysl.threads.scope
+
+        main()
+            var r = [0; 2]
+            val out = r[..]
+            val k = 3
+            val f = (n: int) -> n * k
+            val p: *Fn(int) -> int = &f
+
+            scope((s) -> s.spawn(() -> out[0] = p(2)))
+            print(r[0])
+        """, ["'p' it captures reaches a '*Fn(int) -> int'"])
+
+    psf_refused(raw"""
+        import sysl.threads.scope
+
+        struct Cell
+            n: int
+
+        main()
+            val c: &Cell = Cell(4)
+            val k = 3
+            val f = (n: int) -> n * k
+            val p: *Fn(int) -> int = &f
+
+            scope((s) -> s.spawn(() -> print(p(c.n))))
+        """, ["'p' it captures reaches a '*Fn(int) -> int'"])
+
+    // Lent a reference to an object holding one: the lend marks the object, not the closure.
+    psf_refused(raw"""
+        import sysl.threads.scope
+
+        struct Holder
+            n: int
+            f: *Fn(int) -> int
+
+        twice(n: int) -> int = n * 2
+
+        main()
+            val h: &Holder = Holder(1, twice)
+
+            scope((s) -> s.spawn(() -> print(h.f(h.n))))
+        """, ["'h.f' it captures reaches a '*Fn(int) -> int'"])
+
+    // And a '*sync Fn' beside a reference is lent as it always was.
+    psf_prints(raw"""
+        import sysl.threads.scope
+
+        struct Holder
+            n: int
+            f: *sync Fn(int) -> int
+
+        twice(n: int) -> int = n * 2
+
+        main()
+            val h: &Holder = Holder(4, twice)
+
+            scope((s) -> s.spawn(() -> print(h.f(h.n))))
+        """, "8\n")
+
+@test("'Send' and 'Share' bounds refuse a '*Fn' and take a '*sync Fn'")
+psf_bounds()
+    psf_refused(raw"""
+        post[T: Send](x: T) -> int = 1
+
+        hello() = print("hi")
+
+        main()
+            val p: *Fn() -> unit = hello
+
+            print(post(p))
+        """, ["'post' requires its type parameter 'T' to implement 'Send', but *Fn() -> unit does not",
+              "Hold it as a '*sync Fn() -> unit'"])
+
+    psf_refused(raw"""
+        hold[T: Share](x: T) -> int = 1
+
+        hello() = print("hi")
+
+        main()
+            val p: *Fn() -> unit = hello
+
+            print(hold(p))
+        """, ["'hold' requires its type parameter 'T' to implement 'Share'"])
+
+    psf_prints(raw"""
+        post[T: Send](x: T) -> int = 1
+        hold[T: Share](x: T) -> int = 2
+
+        main()
+            val k = 3
+            val f = (n: int) -> n * k
+            val p: *sync Fn(int) -> int = &f
+
+            print(post(p) + hold(p), p(2))
+        """, "3 6\n")
+
+@test("a thread reading a module table of '*Fn' is refused, and one of '*sync Fn' is not")
+psf_module_table_read_from_a_thread()
+    psf_refused(raw"""
+        import sysl.threads.scope
+
+        twice(n: int) -> int = n * 2
+
+        val table: [1]*Fn(int) -> int = [twice]
+
+        main()
+            var r = [0; 1]
+            val out = r[..]
+
+            scope((s) -> s.spawn(() -> out[0] = table[0](4)))
+            print(r[0])
+        """, ["'table'", "'*Fn(int) -> int'"])
+
+// -- `&f` where a `*sync Fn` is wanted asks the closure -------------------------------------------
+
+@test("'&f' into a '*sync Fn' is refused where the closure captured a string, a reference or a '*Fn'")
+psf_address_of_an_unshareable_closure()
+    psf_refused(raw"""
+        main()
+            val name = "abc"
+            val f = (n: int) -> n + int(name.len)
+            val p: *sync Fn(int) -> int = &f
+
+            print(p(1))
+        """, ["a closure reached through a '*sync Fn(int) -> int' may be called from two domains at " +
+              "once, so every count it captures has to be atomic — but the 'name' it captures reaches a " +
+              "'string', which owns its bytes through a count that is not atomic"])
+
+    psf_refused(raw"""
+        struct Cell
+            n: int
+
+        main()
+            val c: &Cell = Cell(1)
+            val f = (n: int) -> n + c.n
+            val p: *sync Fn(int) -> int = &f
+
+            print(p(1))
+        """, ["but the 'c' it captures reaches a '&Cell', whose count is not. Hold it as a '&sync Cell'"])
+
+    psf_refused(raw"""
+        hello() = print("hi")
+
+        main()
+            val q: *Fn() -> unit = hello
+            val f = () -> q()
+            val p: *sync Fn() -> unit = &f
+
+            p()
+        """, ["but the 'q' it captures reaches a '*Fn() -> unit'"])
+
+@test("a '*sync Fn' to a closure capturing scalars and a '&sync T' is called from two threads")
+psf_two_threads_call_through_a_sync_pointer()
+    psf_prints(raw"""
+        import sysl.threads.scope
+
+        struct Base
+            n: int
+
+        main()
+            val b: &sync Base = Base(100)
+            val k = 3
+            val f = (n: int) -> n * k + b.n
+            val p: *sync Fn(int) -> int = &f
+            var r = [0; 2]
+            val all = r[..]
+
+            scope((s) ->
+                s.spawn(() -> all[0] = p(1))
+                s.spawn(() -> all[1] = p(2)))
+
+            print(r[0], r[1])
+        """, "103 106\n")
+
+@test("a module table of '*sync Fn' is read and called by two threads")
+psf_static_table_two_threads()
+    psf_prints(psf_table() + raw"""
+        import sysl.threads.scope
+
+        main()
+            var r = [0; 2]
+            val all = r[..]
+
+            scope((s) ->
+                s.spawn(() -> all[0] = run_all(1))
+                s.spawn(() -> all[1] = run_all(2)))
+
+            print(r[0], r[1])
+        """, "106 112\n")
+
+// The table: two closures over constants and a named function, every one shareable.
+private psf_table() -> string = raw"""
+    triple(n: int) -> int = n * 3
+
+    val doubled =
+        val by = 2
+        (n: int) -> n * by
+
+    val shifted =
+        val base = 100
+        (n: int) -> n + base
+
+    val table: [3]*sync Fn(int) -> int = [&doubled, &shifted, triple]
+
+    @no_alloc
+    run_all(n: int) -> int
+        var sum = 0
+
+        for cb in table
+            sum += cb(n)
+
+        sum
+
+    """
+
+@test("on a board with no heap, a '*sync Fn' table is constant data and nothing allocates")
+psf_static_table_on_a_board()
+    if !psf_ready() then return
+
+    val ir = psf_ir(psf_table() + raw"""
+        @export("main")
+        entry() -> i32 = i32(run_all(1))
+        """, Some("thumb-freestanding-softfp"))
+
+    assert(!ir.contains("error:"), ir)
+    assert(ir.contains("@table = private constant [3 x { ptr, ptr }]"), ir)
+    assert(ir.contains("@doubled = private constant"), ir)
+    assert(!ir.contains("sysl_alloc"), ir)
+
+// -- the two types ----------------------------------------------------------------------------------
+
+@test("a '*sync Fn' stands where a '*Fn' is asked for, and a '*Fn' never stands for a '*sync Fn'")
+psf_sync_widens_to_plain()
+    psf_prints(raw"""
+        call(p: *Fn(int) -> int, n: int) -> int = p(n)
+
+        main()
+            val k = 4
+            val f = (n: int) -> n + k
+            val p: *sync Fn(int) -> int = &f
+            val q: *Fn(int) -> int = p
+            var slots: [2]*Fn(int) -> int = [p, q]
+
+            print(call(p, 1), q(2), slots[0](3))
+        """, "5 6 7\n")
+
+    psf_refused(raw"""
+        call(p: *sync Fn(int) -> int, n: int) -> int = p(n)
+
+        main()
+            val k = 4
+            val f = (n: int) -> n + k
+            val q: *Fn(int) -> int = &f
+
+            print(call(q, 1))
+        """, ["a '*Fn(int) -> int' does not stand where a '*sync Fn(int) -> int' is asked for — nothing " +
+              "asked the closure behind it what it captured"])
+
+    psf_refused(raw"""
+        main()
+            val k = 4
+            val f = (n: int) -> n + k
+            val q: *Fn(int) -> int = &f
+            val p: *sync Fn(int) -> int = q
+
+            print(p(1))
+        """, ["does not stand where a '*sync Fn(int) -> int' is asked for"])
+
+@test("a named function and a capture-free literal are a '*sync Fn' at no cost")
+psf_capture_free()
+    psf_prints(raw"""
+        twice(n: int) -> int = n * 2
+
+        main()
+            val p: *sync Fn(int) -> int = twice
+            val q: *sync Fn(int) -> int = (n: int) -> n + 1
+
+            print(p(3), q(3))
+        """, "6 4\n")
+
+@test("a '*const sync Fn' is spelled with 'const' first, and shown that way")
+psf_const_sync()
+    psf_prints(raw"""
+        main()
+            val k = 2
+            val f = (n: int) -> n * k
+            val p: *const sync Fn(int) -> int = &f
+            val q: *const Fn(int) -> int = p
+
+            print(p(5), q(6))
+        """, "10 12\n")
+
+    psf_refused(raw"""
+        main()
+            val k = 2
+            val f = (n: int) -> n * k
+            val p: *sync const Fn(int) -> int = &f
+
+            print(p(5))
+        """, ["'const' goes before 'sync'"])
+
+    psf_refused(raw"""
+        main()
+            val k = 2
+            val f = (n: int) -> n * k
+            val p: *const Fn(int) -> int = &f
+            val q: *const sync Fn(int) -> int = p
+
+            print(q(5))
+        """, ["a '*const Fn(int) -> int' does not stand where a '*const sync Fn(int) -> int' is asked for"])
+
+@test("'*sync' in front of anything but a callable is refused")
+psf_sync_on_a_non_callable()
+    psf_refused(raw"""
+        main()
+            var n = 1
+            val p: *sync int = &n
+
+            print(*p)
+        """, ["'*sync' is written in front of a callable", "and int is not one"])
+
+@test("one generic instantiated at a '*Fn' and at a '*sync Fn' runs both")
+psf_generic_at_both()
+    psf_prints(raw"""
+        same[T](x: T) -> T = x
+
+        main()
+            val k = 10
+            val f = (n: int) -> n + k
+            val p: *sync Fn(int) -> int = &f
+            val q: *Fn(int) -> int = &f
+            val p2: *sync Fn(int) -> int = same(p)
+            val q2: *Fn(int) -> int = same(q)
+
+            print(p2(1), q2(2))
+        """, "11 12\n")
