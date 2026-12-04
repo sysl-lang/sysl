@@ -72,7 +72,7 @@ resolve_type(a: &Analysis, scope: Scope, t: TypeRef, subst: Buf[Binding]) -> Typ
         if name == CountParamType then count_kind_type(a) else resolve_named(a, scope, t.span, name, args, subst, "")
     // **A hop is what makes a cycle finite**, so the four forms that point rather than hold are
     // counted -- and the count is what a type reached again is judged against.
-    PtrType(inner, read_only, non_null) -> resolve_ptr(a, scope, t.span, inner, read_only, non_null, subst)
+    PtrType(inner, read_only, non_null, sync) -> resolve_ptr(a, scope, t.span, inner, read_only, non_null, sync, subst)
     RefType(inner, sync, kind) -> resolve_ref(a, scope, t.span, inner, sync, kind, subst)
     WeakType(inner) ->
         Weak(under_indirection(a, () -> resolve_pointee(a, scope, inner, subst, "weak")))
@@ -530,12 +530,30 @@ count_arg(a: &Analysis, sync: bool) -> Type =
 
 // `*T` — and where `T` is a trait, a raw object, asked about as the counted one is.
 private resolve_ptr(a: &Analysis, scope: Scope, span: Span, inner: TypeRef, read_only: bool,
-                    non_null: bool, subst: Buf[Binding]) -> Type
+                    non_null: bool, sync: bool, subst: Buf[Binding]) -> Type
     val ty = under_indirection(a, () -> resolve_pointee(a, scope, inner, subst, "*"))
 
     if check_object_written(a, scope, inner, ty, "*", subst) then return Unknown
 
-    Ptr(ty, read_only, non_null)
+    if !sync then return Ptr(ty, read_only, non_null)
+
+    // **Only a callable has a `*sync`**: what it promises is that the closure behind it captured
+    // nothing a second domain may not touch, asked where its address is taken. Any other pointer is
+    // the raw tier, which promises nothing about what it reaches, and has no closure to ask about.
+    val callable = ty match
+        Trait(n, _, _) -> fn_is_call(n)
+        Unknown -> return Unknown
+        _ -> false
+
+    if !callable
+        a.fault(scope, span, s"'*sync' is written in front of a callable \u{2014} '*sync Fn(int) -> int' \u{2014} " +
+                s"whose closure's captures are asked about where its address is taken, and " +
+                s"${type_show(ty)} is not one: a '*T' is the raw tier, which promises nothing about what " +
+                "it reaches")
+        return Unknown
+    end if
+
+    Ptr(with_sync(ty), read_only, non_null)
 end resolve_ptr
 
 // Every type of a list, in order.
