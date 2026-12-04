@@ -1216,9 +1216,13 @@ instead would fail, because an arm that is already a `&Point` cannot be turned b
 Pattern matching follows the memory model with no special rule. The two cases below are where a
 hand-written tagged union in C typically leaks or double-frees.
 
-**Binding a `&T` payload out of an enum retains it.** `Full(p) -> p` passes the bound reference
-beyond the enum it came from, so the payload is retained on binding and released once when the
-binding dies: the extracted reference may outlive the enum, and the count stays exact.
+**A name bound out of a place is lent what the place holds; one bound out of a value holds a count of
+its own.** Matching a local, a field or an element, `Full(p) -> …` names the reference the place holds
+and takes no count for it: the place may not be written while `p` is still used, and wherever `p` is
+kept — `Full(p) -> p` handing it on, a field it is stored in — that place takes a share of its own,
+so the extracted reference may outlive the enum and the count stays exact (see
+[memory](/reference/memory/#a-pattern-over-a-place-names-what-it-holds)). Matching a value made for
+the match, the binding is retained and released once when it dies.
 
 **A binding under a failed guard is released exactly once.** When `Full(p) if p.x > 100` fails and
 control falls through, the `p` bound for the guard is released before the next arm is tried, with no
@@ -1275,7 +1279,7 @@ an arm `Leaf(v)` reaches through and an arm `other` binds the reference.
 
 Reading through the reference costs nothing the written dereference does not. **The reference
 itself is neither copied nor counted**: the arms read what it holds while it is alive, and only a name
-the arm binds takes a share of what it is bound to (see [refcounts survive
+the arm binds keeps what it is bound to alive (see [refcounts survive
 destructuring](#refcounts-survive-destructuring)). A match whose every arm reaches through is lowered
 exactly as `*t match` is: the referent read once, its tag switched on.
 
@@ -1355,14 +1359,14 @@ to it.
 
 The copy is the whole payload, so matching a reference to an enum whose variant carries a large
 struct copies that struct into the arm. A binding does **not** copy the object behind a `&T`
-payload: that payload is a reference, and copying it retains the object rather than duplicating it,
-as described under *Refcounts survive destructuring* above.
+payload: that payload is a reference, and the binding names the same object rather than duplicating
+it, as described under *Refcounts survive destructuring* above.
 
 ### Changing state held in an `Option`
 
 State kept in an `Option[Recorder]` cannot be changed through the binding: the binding holds a copy,
 and a write to it is [refused](#a-binding-a-match-makes-is-written-once). Hold the state as an
-`Option[&Recorder]` instead. The binding then copies the reference, so a write through it reaches
+`Option[&Recorder]` instead. The binding then names the reference, so a write through it reaches
 the object, and the change is still there after the `if` ends. A type with a `Drop` is held as a
 `&T` already, so a file or a volume kept in an `Option` takes this form without any change.
 

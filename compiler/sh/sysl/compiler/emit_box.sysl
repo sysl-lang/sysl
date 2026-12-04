@@ -965,9 +965,17 @@ end gen_into_raw
 // image (`emit_static.sysl`'s `box_const`), a full one at one -- with `frame_weak_mark` for its weak
 // count in a frame -- and each of those is the box's first share alone. A null reference, which zeroed storage holds, is the only one to nothing
 // and answers `false`.
+//
+// **A name a pattern over a place bound is asked as the place** (`place_binding.sysl`): the place
+// still holds the reference wherever it is asked, the analysis having refused anything before the
+// question that could write it, so the answer counts the place's share and, where the name took a
+// share of its own rather than being lent, that one too.
 gen_is_unique(e: *Emit, value: TExpr) -> Val
     val word = word_lty(e)
     val v = gen_expr(e, value)
+    val own: long = *value.kind match
+        TLoad(name, _) -> if e.place_binds.has(name) && !e.lent_decls.has(name) then 1 else 0
+        _ -> 0
 
     val ref_ty = underlying(texpr_type(value))
     var inner = ref_ty
@@ -997,7 +1005,7 @@ gen_is_unique(e: *Emit, value: TExpr) -> Val
 
     val one = fresh_reg(e)
 
-    emit(e, InIntCmp(one, IEq, word, strong, VInt(from_int(1))))
+    emit(e, InIntCmp(one, IEq, word, strong, VInt(from_int(1 + own))))
 
     var sole = one
 
@@ -1007,8 +1015,8 @@ gen_is_unique(e: *Emit, value: TExpr) -> Val
         val either = fresh_reg(e)
         val any = fresh_reg(e)
 
-        emit(e, InIntCmp(framed, IEq, word, strong, VInt(from_int(frame_mark(e) + 1))))
-        emit(e, InIntCmp(laid, IEq, word, strong, VInt(from_int(long(1) << long(e.word_bits - 2)))))
+        emit(e, InIntCmp(framed, IEq, word, strong, VInt(from_int(frame_mark(e) + 1 + own))))
+        emit(e, InIntCmp(laid, IEq, word, strong, VInt(from_int((long(1) << long(e.word_bits - 2)) + own))))
         emit(e, InBin(either, OpOr, l_i1(), one, framed))
         emit(e, InBin(any, OpOr, l_i1(), either, laid))
         sole = any

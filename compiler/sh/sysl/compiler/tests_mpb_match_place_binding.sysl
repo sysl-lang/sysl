@@ -1,0 +1,502 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+
+// A name a pattern binds out of a place names what the place holds (`place_binding.sysl`,
+// `reference/memory.md § A pattern over a place names what it holds`): `r.is_unique()` asks about the
+// reference in the place, the place may not be written while the name is still used after the write,
+// and a name that escapes takes a share of its own where it goes.
+//
+// Every accepted cell is built at `-O0` and at `-O2`, run on the counted heap, and held to the same
+// output at both and to giving back all it took. The axes:
+//
+// - the count: plain (`&T`), atomic (`&sync T`), a generic count kind (`&K T` at both kinds);
+// - the holders: one, and two (a second local copied out of the place);
+// - the pattern: `Option`, `Result`, a user enum, a struct pattern, a nested `Some(Some(r))`, an
+//   `is` test, an `@` name (which keeps a count of its own, counted beside the place's);
+// - the place: a local `var`, a field through `*self`, what a `*T` parameter points at, a `Buf`'s
+//   element, an array's element; and a value in no place (a call's answer), which binds as before;
+// - the write: to the place, by a `*self` call on its owner, by a `@relocates` call on its container,
+//   inside a loop that comes round to the use -- each refused; to a different place, inside the
+//   store's own value, on the other branch, before an early return, after a copy -- each accepted;
+// - a call before the question that may write the place by another name: refused;
+// - asked out of a parameter: refused as the parameter is;
+// - the escapes: stored into a field, returned, captured by a kept closure, pushed into a `Buf`.
+//
+// Skipped cells, and why: a `for` binding (a `for` is not a pattern over a place; `tests_isu_` pins
+// it); codegen units and a library build (the analysis and the lowering are per body).
+
+// -- the harness ------------------------------------------------------------------------------------
+
+private struct MpbRun
+    out: string
+    err: string
+end MpbRun
+
+// The program built at optimization `level` on the counted heap, and run.
+private mpb_run(text: string, level: string) -> MpbRun
+    val root = make_temp_dir("sysl-mpb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return MpbRun(failure_text(why), "built nothing")
+        Ok(_) -> ()
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> MpbRun("could not be started", "")
+        Ok(o) -> MpbRun(o.text, o.err.unwrap_or(""))
+end mpb_run
+
+// The program prints `want` at `-O0` and at `-O2`, and gives back everything it took at both.
+private mpb_check(text: string, want: string)
+    for level in ["0", "2"]
+        val got = mpb_run(text, level)
+
+        assert_eq(got.out, want)
+        assert_eq(alloc_count_reported(got.err), 0)
+end mpb_check
+
+private mpb_refused(text: string, part: string)
+    val got = mpb_run(text, "0")
+
+    assert_eq(got.err, "built nothing")
+    assert(got.out.contains(part), s"expected a refusal holding:\n$part\ngot:\n${got.out}")
+end mpb_refused
+
+// The retains a counted run reports.
+private mpb_retains(text: string) -> long
+    val root = make_temp_dir("sysl-mpb").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+    force_retain_counting(true)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, "2", Some(s"$root/built"))
+
+    force_retain_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            panic(failure_text(why))
+        Ok(_) -> ()
+
+    val ran = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    val err = ran match
+        Ok(o) -> o.err.unwrap_or("")
+        Err(_) -> ""
+
+    retain_count_reported(err) match
+        Some(c) -> c.retains
+        None -> panic(s"no count was reported: '$err'")
+end mpb_retains
+
+// -- the question asked of the place ----------------------------------------------------------------
+
+private const mpb_head: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Node
+        n: int
+        next: Option[&Node]
+
+    struct Leaf
+        n: int
+
+    enum Slot
+        Empty
+        Full(r: &Node)
+
+    struct Pair
+        a: &Node
+        b: &Node
+
+    struct Holder
+        slot: Option[&Node]
+        res: Result[&Node, string]
+        mine: Slot
+        pair: Pair
+        nest: Option[Option[&Node]]
+        link: &Node
+
+        // An `@` name keeps a count of its own; the question counts it beside the place's.
+        by_at(*self) -> bool = self.link match
+            n @ Node(_, _) -> n.is_unique()
+
+        by_option(*self) -> bool = self.slot match
+            Some(r) -> r.is_unique()
+            None -> false
+
+        by_result(*self) -> bool = self.res match
+            Ok(r) -> r.is_unique()
+            Err(_) -> false
+
+        by_enum(*self) -> bool = self.mine match
+            Full(r) -> r.is_unique()
+            Empty -> false
+
+        by_struct(*self) -> bool = self.pair match
+            Pair(a, _) -> a.is_unique()
+
+        by_nested(*self) -> bool = self.nest match
+            Some(Some(r)) -> r.is_unique()
+            _ -> false
+
+        by_if(*self) -> bool = if self.slot is Some(r) then r.is_unique() else false
+
+    through(slot: *Option[&Node]) -> bool = *slot match
+        Some(r) -> r.is_unique()
+        None -> false
+
+    asked[count K](slot: *Option[&K Leaf]) -> bool = *slot match
+        Some(r) -> r.is_unique()
+        None -> false
+
+    """
+
+private const mpb_patterns: string = raw"""
+    main()
+        var h = Holder(Some(Node(1, None)), Ok(Node(2, None)), Full(Node(3, None)),
+                       Pair(Node(4, None), Node(5, None)), Some(Some(Node(6, None))), Node(12, None))
+
+        print(h.by_option(), h.by_result(), h.by_enum(), h.by_struct(), h.by_nested(), h.by_if(),
+              through(&h.slot), h.by_at())
+
+        val k1 = h.slot
+        val k2 = h.res
+        val k3 = h.mine
+        val k4 = h.pair
+        val k5 = h.nest
+        val k6 = h.link
+
+        print(h.by_option(), h.by_result(), h.by_enum(), h.by_struct(), h.by_nested(), h.by_if(),
+              through(&h.slot), h.by_at())
+        print(k1.is_some(), k2.is_ok(), k4.a.n, k5.is_some(), k6.n)
+
+        k3 match
+            Full(r) -> print(r.n)
+            Empty -> ()
+    """
+
+@test("mpb_ is_unique through a pattern over a place: true at one holder, false at two, for Option, Result, an enum, a struct, a nested pattern and an 'is' test")
+mpb_every_pattern_asks_the_place()
+    if !enm_ready() then return
+
+    mpb_check(mpb_head + mpb_patterns,
+              "true true true true true true true true\nfalse false false false false false false false\n" +
+              "true true 4 true 12\n3\n")
+end mpb_every_pattern_asks_the_place
+
+private const mpb_places: string = raw"""
+    made() -> Option[&Node] = Some(Node(0, None))
+
+    main()
+        var o: Option[&Node] = Some(Node(7, None))
+
+        o match
+            Some(r) -> print("local", r.is_unique())
+            None -> ()
+
+        val o2 = o
+
+        o match
+            Some(r) -> print("local shared", r.is_unique(), o2.is_some())
+            None -> ()
+
+        var b: Buf[Option[&Node]] = buf()
+
+        b.push(Some(Node(8, None)))
+
+        b[0] match
+            Some(r) -> print("element", r.is_unique())
+            None -> ()
+
+        var arr: [1]Option[&Node] = [Some(Node(9, None))]
+
+        arr[0] match
+            Some(r) -> print("array", r.is_unique())
+            None -> ()
+
+        var p: Option[&Leaf] = Some(Leaf(10))
+        var s: Option[&sync Leaf] = Some(Leaf(11))
+
+        print("kinds", asked(&p), asked(&s))
+
+        val q = p
+        val t = s
+
+        print("kinds shared", asked(&p), asked(&s), q.is_some(), t.is_some())
+
+        made() match
+            Some(r) -> print("value", r.is_unique())
+            None -> ()
+    """
+
+@test("mpb_ is_unique through a pattern over a local, an element, an array's element, a '*T' at both count kinds; a value in no place binds as before")
+mpb_every_place_kind()
+    if !enm_ready() then return
+
+    mpb_check(mpb_head + mpb_places,
+              "local true\nlocal shared false true\nelement true\narray true\nkinds true true\n" +
+              "kinds shared false false true true\nvalue false\n")
+end mpb_every_place_kind
+
+// -- writing the place while the name is used after it ----------------------------------------------
+
+private mpb_said(name: string, place: string, what: string) -> string =
+    s"'$name' was bound by a pattern over '$place' and names what it holds, and $what, while '$name' is " +
+    s"used after it — so '$name' would name freed memory. Finish with '$name' first, or give it a " +
+    s"reference of its own before: 'val kept = $name'"
+
+private const mpb_node: string = "struct Node\n    n: int\n    next: Option[&Node]\n\n"
+
+@test("mpb_ the place written while its name is used after the write is refused: an assignment, a '*self' call, a '@relocates' call, a loop coming round")
+mpb_a_write_under_the_name_is_refused()
+    if !enm_ready() then return
+
+    val holder = mpb_node + "struct Holder\n    slot: Option[&Node]\n\n    clear(*self) = self.slot = None\n\n"
+    val run = "\nmain()\n    var h = Holder(Some(Node(1, None)))\n\n    print(h.pop())\n"
+
+    mpb_refused(holder + "    pop(*self) -> int = self.slot match\n        Some(r) ->\n" +
+                "            self.slot = None\n            r.n\n        None -> 0\n" + run,
+                mpb_said("r", "self.slot", "this assignment would release it"))
+    mpb_refused(holder + "    pop(*self) -> int = self.slot match\n        Some(r) ->\n" +
+                "            self.clear()\n            r.n\n        None -> 0\n" + run,
+                mpb_said("r", "self.slot", "this call could release it, since a '*self' method may " +
+                         "write its receiver"))
+    mpb_refused(holder + "    pop(*self) -> int = self.slot match\n        Some(r) ->\n" +
+                "            var t = 0\n\n            for i in 0..<2\n                t += r.n\n" +
+                "                self.slot = None\n\n            t\n        None -> 0\n" + run,
+                mpb_said("r", "self.slot", "this assignment would release it"))
+    mpb_refused("import sysl.buf.{Buf, buf}\n\n" + mpb_node +
+                "main()\n    var b: Buf[Option[&Node]] = buf()\n\n    b.push(Some(Node(1, None)))\n\n" +
+                "    b[0] match\n        Some(r) ->\n            b.push(None)\n            print(r.n)\n" +
+                "        None -> ()\n",
+                mpb_said("r", "b[…]", "'push' could move or give up the storage it lies in, since it is " +
+                         "'@relocates'"))
+    mpb_refused(mpb_node + "main()\n    var o: Option[&Node] = Some(Node(1, None))\n\n    o match\n" +
+                "        Some(r) ->\n            o = None\n            print(r.n)\n        None -> ()\n",
+                mpb_said("r", "o", "this assignment would release it"))
+end mpb_a_write_under_the_name_is_refused
+
+private const mpb_accepted: string = raw"""
+    struct Node
+        n: int
+        next: Option[&Node]
+
+    struct Holder
+        slot: Option[&Node]
+        count: int
+
+        other(*self) -> int = self.slot match
+            Some(r) ->
+                self.count += 1
+                r.n
+            None -> 0
+
+        pop(*self) -> int = self.slot match
+            Some(r) ->
+                self.slot = r.next
+                1
+            None -> 0
+
+        branch(*self) -> int = self.slot match
+            Some(r) ->
+                if r.n > 100
+                    self.slot = None
+                    0
+                else
+                    r.n
+            None -> 0
+
+        early(*self) -> int = self.slot match
+            Some(r) ->
+                if r.n > 100
+                    self.slot = None
+                    return 0
+
+                r.n
+            None -> 0
+
+        kept(*self) -> int = self.slot match
+            Some(r) ->
+                val keep = r
+
+                self.slot = None
+                keep.n
+            None -> 0
+
+        after(*self) -> int
+            while self.slot is Some(r)
+                self.count += r.n
+                self.slot = r.next
+
+            self.count
+
+    main()
+        var h = Holder(Some(Node(1, Some(Node(2, None)))), 0)
+
+        print(h.other(), h.branch(), h.early(), h.pop(), h.kept(), h.pop())
+
+        var g = Holder(Some(Node(1, Some(Node(2, Some(Node(3, None)))))), 0)
+
+        print(g.after())
+    """
+
+@test("mpb_ a write the name is not used after is accepted: another place, inside the store's own value, on the other branch, before an early return, after a copy, a 'while … is' walk")
+mpb_a_write_after_the_last_use_is_accepted()
+    if !enm_ready() then return
+
+    mpb_check(mpb_accepted, "1 1 1 1 2 0\n6\n")
+end mpb_a_write_after_the_last_use_is_accepted
+
+@test("mpb_ a call before the question that may write the place by another name is refused; a name bound out of a parameter is asked as the parameter")
+mpb_the_question_holds_the_place()
+    if !enm_ready() then return
+
+    mpb_refused(mpb_node + "struct Holder\n    slot: Option[&Node]\n\ntouch(h: *Holder) = h.slot = None\n\n" +
+                "asked(h: *Holder, other: *Holder) -> bool = h.slot match\n    Some(r) ->\n" +
+                "        touch(other)\n        r.is_unique()\n    None -> false\n\n" +
+                "main()\n    var a = Holder(Some(Node(1, None)))\n    var b = Holder(Some(Node(2, None)))\n\n" +
+                "    print(asked(&a, &b))\n",
+                "'r' names what 'h.slot' holds and is asked whether it is the only reference, so nothing " +
+                "before the question may write the place; it lies in a 'Holder', and 'touch' may write a " +
+                "'Holder' — so the place might hold another reference by the time it is asked. Ask before " +
+                "the call, or make the call before the match")
+    mpb_refused(mpb_node + "asked(o: Option[&Node]) -> bool = o match\n    Some(r) -> r.is_unique()\n" +
+                "    None -> false\n\nmain()\n    print(asked(Some(Node(1, None))))\n",
+                "'is_unique' counts the references to an object, and 'r' was bound by a pattern over what " +
+                "the parameter 'o' holds, so it names what the parameter holds — lent")
+end mpb_the_question_holds_the_place
+
+// -- the name escaping --------------------------------------------------------------------------------
+
+private const mpb_escapes: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Node
+        n: int
+
+    struct Holder
+        slot: Option[&Node]
+        kept: Option[&Node]
+
+        // Stored into another field: that field holds a share of its own.
+        store(*self) = self.slot match
+            Some(r) -> self.kept = Some(r)
+            None -> ()
+
+        // Answered: the caller holds a share of its own.
+        answer(*self) -> Option[&Node] = self.slot match
+            Some(r) -> Some(r)
+            None -> None
+
+        // Captured by a closure that outlives the match.
+        capture(*self) -> &Fn() -> int = self.slot match
+            Some(r) -> () -> r.n
+            None -> () -> 0
+
+        // Pushed into a buffer.
+        push(*self, b: Buf[&Node]) = self.slot match
+            Some(r) -> b.push(r)
+            None -> ()
+
+    main()
+        var h = Holder(Some(Node(1)), None)
+
+        h.store()
+
+        val a = h.answer()
+        val f = h.capture()
+        val b: Buf[&Node] = buf()
+
+        h.push(b)
+        h.slot = None
+        print(h.kept.unwrap().n, a.unwrap().n, f(), b[0].n, b.len())
+
+        h.kept match
+            Some(r) -> print(r.is_unique())
+            None -> ()
+    """
+
+@test("mpb_ a name that escapes takes its own share: stored, answered, captured, pushed; nothing leaks and nothing is freed twice")
+mpb_an_escaping_name_takes_a_share()
+    if !enm_ready() then return
+
+    mpb_check(mpb_escapes, "1 1 1 1 1\nfalse\n")
+end mpb_an_escaping_name_takes_a_share
+
+// -- the counts the match takes ----------------------------------------------------------------------
+
+private const mpb_walk: string = raw"""
+    struct Node
+        n: int
+
+    struct Holder
+        slot: Option[&Node]
+
+        total(*self) -> int
+            var t = 0
+
+            for i in 0..<1000
+                self.slot match
+                    Some(r) -> t += r.n
+                    None -> ()
+
+            t
+
+    main()
+        var h = Holder(Some(Node(1)))
+
+        print(h.total())
+    """
+
+private const mpb_asked_walk: string = raw"""
+    struct Node
+        n: int
+
+    struct Holder
+        slot: Option[&Node]
+
+        by_pattern(*self) -> bool = self.slot match
+            Some(r) -> r.is_unique()
+            None -> false
+
+    main()
+        var h = Holder(Some(Node(1)))
+        var yes = 0
+
+        for i in 0..<1000
+            if h.by_pattern() then yes += 1
+
+        print(yes)
+    """
+
+@test("mpb_ a thousand matches over a place that only read the name, or ask it 'is_unique', take no count")
+mpb_a_reading_match_takes_no_count()
+    if !enm_ready() then return
+
+    assert(mpb_retains(mpb_walk) < 10, "a match over a place took a count per turn")
+    assert(mpb_retains(mpb_asked_walk) < 10, "a match asking 'is_unique' took a count per turn")
+    mpb_check(mpb_asked_walk, "1000\n")
+end mpb_a_reading_match_takes_no_count
