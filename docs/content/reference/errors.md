@@ -318,7 +318,17 @@ does: a branch of an `if` or an arm of a `match` in statement position, a loop b
 call and the last line of a function returning nothing each drop what they compute, and each is
 told at the call. A generic body is told once, where it is written, when what it drops is a
 `Result` there — `Result[T, E]` included — and never because a caller instantiated its `T` as one.
-There is no switch to silence the warning; `_ =` is the spelling for meaning it.
+There is no switch to silence the warning; `_ =` is the spelling for meaning it. There is no
+`ignore(…)` function either, and a call of one says what to write instead:
+
+```sysl
+val r = 5
+ignore(r)
+```
+
+```error
+undefined function 'ignore' — to discard a value, write '_ = value'
+```
 
 ## `?`
 

@@ -164,6 +164,8 @@ parse_expr_bp(p: *Parser, min_bp: u16) -> Expr
             p.fault(p.here(), "a closure takes no annotations, and '@checked' reaches one through the function or the block it is written in — every closure written inside either traps on overflow too, so mark that function, or write the closure inside a '@checked' block")
         else if p.at_kw("@") && names_word(p.peek_at(1), NoFuseWord)
             p.fault(p.here(), "a closure takes no annotations, and '@no_fuse' reaches one through the function it is written in — every closure written inside a '@no_fuse' function computes its multiplies and adds apart too, so mark that function, or move the closure into one")
+        else if continues_a_line(p)
+            p.fault(p.here(), "expression expected — an operator that continues a line goes at the END of the line above, not at the start of this one")
         else
             p.want("expression")
         end if
@@ -487,9 +489,41 @@ private nud_word(p: *Parser, at: Span, w: string) -> Expr
         return expr(at.to(p.just_taken()), RangeExpr(None, hi, inclusive))
     end if
 
+    if continues_after(p, 2, Keyword(w))
+        p.fault(at, "expression expected — an operator that continues a line goes at the END of the line above, not at the start of this one")
+        return expr(at, Bad)
+
     p.fault(at, "expression expected")
     expr(at, Bad)
 end nud_word
+
+// Whether the next token is a binary operator written as the first token of its line: the
+// continuation of the line above, in a language that reads the end of a line as the end of a
+// statement.
+continues_a_line(p: *Parser) -> bool
+    // A deeper line opens a block first, so the operator is the token after its `Indent`.
+    if p.peek() == Indent then return continues_after(p, 0, p.peek_at(1)) || continues_after(p, 1, p.peek_at(1))
+
+    continues_after(p, 1, p.peek())
+
+// The same for a token already taken, `back` tokens behind the cursor.
+private continues_after(p: *Parser, back: usize, t: Tok) -> bool
+    val i = p.toks.position
+
+    if i < back then return false
+
+    val before = p.toks.items[i - back].value
+
+    if before != Indent && before != Newline && before != Dedent then return false
+
+    t match
+        Keyword(w) ->
+            for op in ["+", "/", "%", "==", "!=", "<=", ">=", "&&", "||", "^", "<<", ">>"]
+                if op == w then return true
+
+            false
+        _ -> false
+end continues_after
 
 private names_word(t: Tok, word: string) -> bool = t match
     Ident(n) -> n == word
@@ -1318,7 +1352,9 @@ private parse_match_arm(p: *Parser) -> MatchArm
     // still written in parentheses, as a call's argument.
     val guard = if p.accept_kw("if") then Some(parse_expr_bp(p, MatchPower)) else None
 
-    p.expect_kw("->")
+    // A comma where the arrow is owed is the other languages' way of listing alternatives.
+    if p.at_kw(",") then p.fault(p.here(), "'->' expected — the alternatives of an arm are separated by '|', as in 'A | B -> …'")
+    else p.expect_kw("->")
 
     val body = parse_arm_body(p)
 

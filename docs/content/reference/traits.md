@@ -1748,8 +1748,8 @@ The hash mixes the variant before the payload, so two variants carrying equal pa
 differently instead of colliding in a table that holds both.
 
 A **simple** enum, one where no variant carries a payload, is already `Eq`, because its value *is*
-its discriminant. The clause reports that directly rather than producing a block that is refused
-later:
+its discriminant. Naming `Eq` for one is redundant and harmless, so the clause **warns** at the word
+and writes no block — the enum is `Eq` either way:
 
 ```sysl
 enum Colour derives Eq
@@ -1757,7 +1757,7 @@ enum Colour derives Eq
     Green
 ```
 
-```error
+```warning
 a simple enum is already 'Eq'
 ```
 
