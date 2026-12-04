@@ -178,7 +178,7 @@ call_bound_method(cx: &Analyzer, span: Span, receiver: TExpr, subject: Type, nam
 
         if offers.len() > 1 then return blanket_clash(cx, span, subject, name, offers)
 
-        return unlicensed(cx, span, subject, name)
+        return unlicensed(cx, span, subject, name, bounds)
     end if
 
     val tr = found.unwrap().0
@@ -467,7 +467,7 @@ call_bound_associated(cx: &Analyzer, span: Span, subject: Type, name: string, bo
                       args: Buf[Expr], targs: Buf[Expr] = no_written_members()) -> TExpr
     val found = bound_member(cx.an, subject, bounds, name)
 
-    if found.is_none() then return unlicensed_associated(cx, span, subject, name)
+    if found.is_none() then return unlicensed_associated(cx, span, subject, name, bounds)
 
     val tr = found.unwrap().0
     val subst = found.unwrap().1
@@ -616,18 +616,15 @@ bound_type_member(cx: &Analyzer, span: Span, subject: Type, bounds: Buf[Bound], 
     call_bound_associated(cx, span, subject, name, bounds, buf())
 end bound_type_member
 
-private unlicensed_associated(cx: &Analyzer, span: Span, subject: Type, name: string) -> TExpr
+private unlicensed_associated(cx: &Analyzer, span: Span, subject: Type, name: string,
+                              bounds: Buf[Bound]) -> TExpr
     val named = declaring_traits(cx, name, false, true)
 
     if named.is_empty() then
         return kept_error(cx, span, s"'${type_show(subject)}' is a type parameter, and no trait " +
                           s"declares an associated function '$name' that a bound could promise")
 
-    if named.len() == 1 then
-        return kept_error(cx, span, s"'$name' needs '${type_show(subject)}: ${named[0]}'")
-
-    kept_error(cx, span, s"'$name' needs a bound on '${type_show(subject)}' — it is declared by " +
-               quoted_list(named))
+    licensing_refused(cx, span, subject, name, bounds, named)
 end unlicensed_associated
 
 // `x.p` where `x` is a type parameter and `p` is a property one of its bounds declares -- the read a
@@ -640,7 +637,7 @@ read_bound_property(cx: &Analyzer, span: Span, receiver: TExpr, subject: Type, n
                     bounds: Buf[Bound]) -> TExpr
     val found = licensed_member(cx, subject, bounds, name)
 
-    if found.is_none() then return unlicensed_property(cx, span, subject, name)
+    if found.is_none() then return unlicensed_property(cx, span, subject, name, bounds)
 
     val tr = found.unwrap().0
     val subst = found.unwrap().1
@@ -688,21 +685,19 @@ private declaring_traits(cx: &Analyzer, name: string, want_property: bool,
     out
 end declaring_traits
 
-private unlicensed(cx: &Analyzer, span: Span, subject: Type, name: string) -> TExpr
+private unlicensed(cx: &Analyzer, span: Span, subject: Type, name: string, bounds: Buf[Bound]) -> TExpr
     val named = declaring_traits(cx, name, false, false)
 
     if named.is_empty() then
         return kept_error(cx, span, s"no trait declares a method '$name', so no bound on " +
-                          s"'${type_show(subject)}' could license this call")
+                          s"'${type_show(subject)}' could license this call" +
+                          bounds_searched(subject, bounds, name))
 
-    if named.len() == 1 then
-        return kept_error(cx, span, s"'$name' needs '${type_show(subject)}: ${named[0]}'")
-
-    kept_error(cx, span, s"'$name' needs a bound on '${type_show(subject)}' — it is declared by " +
-               quoted_list(named))
+    licensing_refused(cx, span, subject, name, bounds, named)
 end unlicensed
 
-private unlicensed_property(cx: &Analyzer, span: Span, subject: Type, name: string) -> TExpr
+private unlicensed_property(cx: &Analyzer, span: Span, subject: Type, name: string,
+                            bounds: Buf[Bound]) -> TExpr
     val named = declaring_traits(cx, name, true, false)
 
     if named.is_empty() then
@@ -710,12 +705,41 @@ private unlicensed_property(cx: &Analyzer, span: Span, subject: Type, name: stri
                           "fields to read — a field is layout, and no trait declares a property " +
                           s"'$name' that a bound could promise instead")
 
-    if named.len() == 1 then
-        return kept_error(cx, span, s"'$name' needs '${type_show(subject)}: ${named[0]}'")
-
-    kept_error(cx, span, s"'$name' needs a bound on '${type_show(subject)}' — it is declared by " +
-               quoted_list(named))
+    licensing_refused(cx, span, subject, name, bounds, named)
 end unlicensed_property
+
+// **A member a parameter's bounds do not declare is refused where the body is written**, naming the
+// bounds that were searched and the bound that would license it: with one declaring trait the bound to
+// add, with several the choice among them.
+private licensing_refused(cx: &Analyzer, span: Span, subject: Type, name: string, bounds: Buf[Bound],
+                          named: Buf[string]) -> TExpr
+    val shown = type_show(subject)
+
+    if named.len() == 1 then
+        return kept_error(cx, span, s"'$name' needs '$shown: ${named[0]}'" +
+                          bounds_searched(subject, bounds, name) + s"; add '$shown: ${named[0]}'")
+
+    kept_error(cx, span, s"'$name' needs a bound on '$shown' — it is declared by " + quoted_list(named) +
+               bounds_searched(subject, bounds, name))
+end licensing_refused
+
+// What was searched for a member the bounds did not license: each bound written on the parameter --
+// on itself, on the enclosing `impl`, in a `where` -- together with every trait those require.
+bounds_searched(subject: Type, bounds: Buf[Bound], name: string) -> string
+    val shown = type_show(subject)
+
+    if bounds.is_empty() then return s" — '$shown' has no bound, so nothing declares '$name' for it"
+
+    var names: Buf[string] = buf()
+
+    for b in bounds
+        names.push(s"'${b.show()}'")
+
+    val what = if bounds.len() == 1 then "neither it nor a trait it requires declares"
+               else "none of them nor a trait they require declares"
+
+    s" — '$shown' is bounded by ${conjoin(names)}, and $what '$name'"
+end bounds_searched
 
 // A complaint the walk keeps, and the node a caller carries on with.
 private kept_error(cx: &Analyzer, span: Span, message: string) -> TExpr

@@ -3494,10 +3494,14 @@ private no_such_member(cx: &Analyzer, span: Span, rty: Type, name: string) -> TE
         return alone_refused(cx, span, rty,
                              s"'${type_show(rty)}' has no field or property '$name'$alone")
 
+    val kept = fixed_absence(cx, rty, name)
+
     underlying(rty) match
-        Struct(_) -> cx.err(span, hinted(cx, rty, s"'${type_show(rty)}' has no field or property '$name'"))
-        Enum(_) -> cx.err(span, hinted(cx, rty, s"'${type_show(rty)}' has no property '$name'"))
-        _ -> cx.err(span, s"cannot read field '$name' of ${type_show(rty)}${data_pointer_hint(rty, name)}")
+        Struct(_) -> member_missing(cx, kept, span,
+                                    hinted(cx, rty, s"'${type_show(rty)}' has no field or property '$name'"))
+        Enum(_) -> member_missing(cx, kept, span, hinted(cx, rty, s"'${type_show(rty)}' has no property '$name'"))
+        _ -> member_missing(cx, kept, span,
+                            s"cannot read field '$name' of ${type_show(rty)}${data_pointer_hint(rty, name)}")
 end no_such_member
 
 // `p.nonnull()` -- the pointer as one that is never null: `Some` of the same address, or `None` where
@@ -3578,6 +3582,32 @@ private data_pointer_hint(rty: Type, name: string) -> string
 private val data_pointer_sentence: string = " — its data pointer is `as_ptr(xs)` from `sysl.slices` (null when " +
                                             "empty), or `as_mut_ptr(xs)` for a writable view"
 
+// **A member missing from a receiver whose type the instantiation cannot change is missing at every
+// instantiation**, so a generic body is refused for it where it is written, called or not. The type
+// at the bottom of the receiver is what fixes its members: a struct, an enum, a built-in -- each with
+// every member, conditional or not, filed under its base before any body is read. A parameter, a `?`
+// or a pack at the bottom is the instantiation's to say, and so is a field of the name, which a
+// parameter's type may make callable.
+private fixed_absence(cx: &Analyzer, rty: Type, name: string) -> bool
+    if !cx.at_definition then return false
+
+    val bottom = innermost(rty)
+
+    bottom match
+        Abstract(_, _) -> return false
+        Unknown -> return false
+        Pack(_) -> return false
+        Struct(d) -> return d.field_index(name) < 0
+        _ -> ()
+
+    true
+end fixed_absence
+
+// A refusal of a missing member, kept at a generic's definition where no instantiation could supply
+// the member.
+private member_missing(cx: &Analyzer, kept: bool, span: Span, message: string) -> TExpr =
+    if kept then cx.err_whatever_the_types(span, message) else cx.err(span, message)
+
 private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, base: string,
                        name: string, args: Buf[Expr]) -> TExpr
     // `into_raw` is every counted reference's, and a type's own member of the name is what a call
@@ -3606,16 +3636,18 @@ private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
     // it has none either, the method is simply missing, and that is said of the type at the bottom,
     // the one the reader meant: no dereference written would find it.
     val bottom = innermost(rty)
+    val kept = fixed_absence(cx, rty, name)
 
     if bottom != rty
         if has_method_named(cx, bottom, name) then
             return indirection_message(cx, span, receiver, rty, name)
 
-        return cx.err(span, s"type '${member_key(cx.an, bottom, name).0}' has no method '$name'")
+        return member_missing(cx, kept, span, s"type '${member_key(cx.an, bottom, name).0}' has no method '$name'")
     end if
 
     if data_pointer_hint(rty, name) != "" then
-        return cx.err(span, s"type '${type_show(rty)}' has no method '$name'${data_pointer_hint(rty, name)}")
+        return member_missing(cx, kept, span,
+                              s"type '${type_show(rty)}' has no method '$name'${data_pointer_hint(rty, name)}")
 
     // A member the compiler provides, written with parentheses it does not take.
     if builtin_member(rty, name) then
@@ -3647,8 +3679,8 @@ private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
 
         if written.is_some() && written.unwrap().text != type_show(rty) then shown = spelled_show(rty, written)
 
-    cx.err(span, hinted(cx, rty, s"type '$shown' has no method '$name'" + removed_accessor_hint(rty, name) +
-                      half_lane_hint(rty, name)))
+    member_missing(cx, kept, span, hinted(cx, rty, s"type '$shown' has no method '$name'" +
+                                         removed_accessor_hint(rty, name) + half_lane_hint(rty, name)))
 end no_such_method
 
 // `exp` and `tanh` asked of a half-width float vector: they are the lane-wise methods of the `f32` and
