@@ -20,7 +20,7 @@ into any `Writer`. It needs a heap and nothing else, so it builds for a board th
 
 ## Index
 
-[`max_depth`](#max_depth) [`from_json`](#from_json) [`from_json_bytes`](#from_json_bytes) [`json_decoder`](#json_decoder) [`json_encoder`](#json_encoder) [`parse`](#parse) [`parse_bytes`](#parse_bytes) [`pretty`](#pretty) [`quoted`](#quoted) [`to_json`](#to_json) [`write_pretty`](#write_pretty) [`Fault`](#fault) [`Json`](#json) [`JsonDecoder`](#jsondecoder) [`JsonEncoder`](#jsonencoder) [`JsonError`](#jsonerror) [`Member`](#member) [Decoder for JsonDecoder](#decoder-for-jsondecoder) [Display for Fault](#display-for-fault) [Display for Json](#display-for-json) [Display for JsonError](#display-for-jsonerror) [Encoder for JsonEncoder](#encoder-for-jsonencoder) [Eq for Json](#eq-for-json) [Eq for Member](#eq-for-member) [Fallible for JsonEncoder](#fallible-for-jsonencoder) [Writer for JsonEncoder](#writer-for-jsonencoder)
+[`max_depth`](#max_depth) [`from_json`](#from_json) [`from_json_bytes`](#from_json_bytes) [`json_decoder`](#json_decoder) [`json_encoder`](#json_encoder) [`parse`](#parse) [`parse_bytes`](#parse_bytes) [`pretty`](#pretty) [`quoted`](#quoted) [`to_json`](#to_json) [`write_pretty`](#write_pretty) [`Fault`](#fault) [`Json`](#json) [`JsonDecoder`](#jsondecoder) [`JsonEncoder`](#jsonencoder) [`JsonError`](#jsonerror) [`Member`](#member) [Decoder for JsonDecoder](#decoder-for-jsondecoder) [Display for Fault](#display-for-fault) [Display for Json](#display-for-json) [Display for JsonDecoder](#display-for-jsondecoder) [Display for JsonEncoder](#display-for-jsonencoder) [Display for JsonError](#display-for-jsonerror) [Encoder for JsonEncoder](#encoder-for-jsonencoder) [Eq for Json](#eq-for-json) [Eq for Member](#eq-for-member) [Fallible for JsonEncoder](#fallible-for-jsonencoder) [Writer for JsonEncoder](#writer-for-jsonencoder)
 
 ## Constants
 
@@ -275,6 +275,23 @@ impl Display for Json
 
 The value as JSON, compactly. Rendering goes straight into the sink, so `print(j)` writes a large
 document with nothing assembled in the middle.
+
+### Display for JsonDecoder
+
+```sysl
+impl Display for JsonDecoder
+```
+
+A decoder shows as the byte it has reached, `JsonDecoder(at: 7)`, rather than as the text it reads.
+
+### Display for JsonEncoder
+
+```sysl
+impl Display for JsonEncoder
+```
+
+An encoder shows as how many bytes it has written, `JsonEncoder(written: 12)`, rather than as the
+writer it writes through.
 
 ### Display for JsonError
 

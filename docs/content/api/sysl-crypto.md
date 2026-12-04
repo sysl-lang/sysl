@@ -19,7 +19,7 @@ comparison, and a program checking a tag should reach for it rather than `==`.
 
 ## Index
 
-[`sha224_init`](#sha224_init) [`sha256_init`](#sha256_init) [`hkdf1`](#hkdf1) [`hkdf1_expand`](#hkdf1_expand) [`hkdf224`](#hkdf224) [`hkdf224_expand`](#hkdf224_expand) [`hkdf256`](#hkdf256) [`hkdf256_expand`](#hkdf256_expand) [`hkdf384`](#hkdf384) [`hkdf384_expand`](#hkdf384_expand) [`hkdf512`](#hkdf512) [`hkdf512_expand`](#hkdf512_expand) [`hmac1`](#hmac1) [`hmac224`](#hmac224) [`hmac256`](#hmac256) [`hmac384`](#hmac384) [`hmac512`](#hmac512) [`hmacmd5`](#hmacmd5) [`md5`](#md5) [`new_md5`](#new_md5) [`new_sha1`](#new_sha1) [`new_sha224`](#new_sha224) [`new_sha256`](#new_sha256) [`new_sha384`](#new_sha384) [`new_sha512`](#new_sha512) [`pbkdf2_hmac1`](#pbkdf2_hmac1) [`pbkdf2_hmac224`](#pbkdf2_hmac224) [`pbkdf2_hmac256`](#pbkdf2_hmac256) [`pbkdf2_hmac384`](#pbkdf2_hmac384) [`pbkdf2_hmac512`](#pbkdf2_hmac512) [`sha1`](#sha1) [`sha224`](#sha224) [`sha256`](#sha256) [`sha256_compress`](#sha256_compress) [`sha384`](#sha384) [`sha512`](#sha512) [`verify`](#verify) [`Fault`](#fault) [`Md5`](#md5-1) [`Sha1`](#sha1-1) [`Sha224`](#sha224-1) [`Sha256`](#sha256-1) [`Sha384`](#sha384-1) [`Sha512`](#sha512-1) [Word for u32](#word-for-u32) [Word for u64](#word-for-u64)
+[`sha224_init`](#sha224_init) [`sha256_init`](#sha256_init) [`hkdf1`](#hkdf1) [`hkdf1_expand`](#hkdf1_expand) [`hkdf224`](#hkdf224) [`hkdf224_expand`](#hkdf224_expand) [`hkdf256`](#hkdf256) [`hkdf256_expand`](#hkdf256_expand) [`hkdf384`](#hkdf384) [`hkdf384_expand`](#hkdf384_expand) [`hkdf512`](#hkdf512) [`hkdf512_expand`](#hkdf512_expand) [`hmac1`](#hmac1) [`hmac224`](#hmac224) [`hmac256`](#hmac256) [`hmac384`](#hmac384) [`hmac512`](#hmac512) [`hmacmd5`](#hmacmd5) [`md5`](#md5) [`new_md5`](#new_md5) [`new_sha1`](#new_sha1) [`new_sha224`](#new_sha224) [`new_sha256`](#new_sha256) [`new_sha384`](#new_sha384) [`new_sha512`](#new_sha512) [`pbkdf2_hmac1`](#pbkdf2_hmac1) [`pbkdf2_hmac224`](#pbkdf2_hmac224) [`pbkdf2_hmac256`](#pbkdf2_hmac256) [`pbkdf2_hmac384`](#pbkdf2_hmac384) [`pbkdf2_hmac512`](#pbkdf2_hmac512) [`sha1`](#sha1) [`sha224`](#sha224) [`sha256`](#sha256) [`sha256_compress`](#sha256_compress) [`sha384`](#sha384) [`sha512`](#sha512) [`verify`](#verify) [`Fault`](#fault) [`Md5`](#md5-1) [`Sha1`](#sha1-1) [`Sha224`](#sha224-1) [`Sha256`](#sha256-1) [`Sha384`](#sha384-1) [`Sha512`](#sha512-1) [Display for Fault](#display-for-fault) [Display for Md5](#display-for-md5) [Display for Sha1](#display-for-sha1) [Display for Sha224](#display-for-sha224) [Display for Sha256](#display-for-sha256) [Display for Sha384](#display-for-sha384) [Display for Sha512](#display-for-sha512) [Word for u32](#word-for-u32) [Word for u64](#word-for-u64)
 
 ## Values
 
@@ -438,6 +438,56 @@ struct Sha512
 | `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
 
 ## Implementations
+
+### Display for Fault
+
+```sysl
+impl Display for Fault
+```
+
+A fault shows as what `describe` says, which is what a caller printing one means.
+
+### Display for Md5
+
+```sysl
+impl Display for Md5
+```
+
+A hasher in progress shows as how many bytes it has taken in, `Md5(bytes: 3)`, as the SHA
+hashers do.
+
+### Display for Sha1
+
+```sysl
+impl Display for Sha1
+```
+
+A hasher in progress shows as how many bytes it has taken in, `Sha1(bytes: 3)`, as the SHA-2
+hashers do.
+
+### Display for Sha224
+
+```sysl
+impl Display for Sha224
+```
+
+### Display for Sha256
+
+```sysl
+impl Display for Sha256
+```
+
+### Display for Sha384
+
+```sysl
+impl Display for Sha384
+```
+
+### Display for Sha512
+
+```sysl
+impl Display for Sha512
+```
 
 ### Word for u32
 

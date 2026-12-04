@@ -1,0 +1,58 @@
+module sysl.fs
+@tests
+
+import sysl.path.join
+
+// What the file system's handles print as: a descriptor, or how many bytes are mapped -- never the
+// buffer, the latches, the mapping's address or a walk's stack of open directories.
+
+private fds_dir(name: string) -> string = make_temp_dir(f"sysl-fds-$name-").unwrap()
+
+@test("a file shows its descriptor, through every copy, then closed once closed")
+fds_file()
+    val dir = fds_dir("file")
+    var f = create(join(dir, "a")).unwrap()
+    val copy = f
+    val fd = f.fd().unwrap()
+
+    assert_eq(f.to_string(), f"File(fd $fd)")
+    assert_eq(f"<$copy>", f"<File(fd $fd)>")
+    f.close().unwrap()
+    assert_eq(f.to_string(), "File(closed)")
+    assert_eq(f"${copy}%-14s|", "File(closed)  |")
+    remove_dir_all(dir).unwrap()
+
+@test("a directory held open shows its descriptor")
+fds_dir_handle()
+    val dir = fds_dir("dir")
+    val d = open_dir(dir).unwrap()
+
+    assert_eq(f"$d", f"Dir(fd ${d.fd()})")
+    remove_dir_all(dir).unwrap()
+
+@test("a mapping shows how many bytes it maps, an empty file's included")
+fds_mapped()
+    val dir = fds_dir("mapped")
+    val path = join(dir, "m")
+
+    write_text(path, "hello").unwrap()
+
+    var f = open_update(path).unwrap()
+    val m = f.map().unwrap()
+
+    assert_eq(m.to_string(), "Mapped(len: 5)")
+    assert_eq(f"${f.map_mut().unwrap()}", "MappedMut(len: 5)")
+
+    write_text(join(dir, "e"), "").unwrap()
+
+    var e = open(join(dir, "e")).unwrap()
+
+    assert_eq(e.map().unwrap().to_string(), "Mapped(len: 0)")
+    remove_dir_all(dir).unwrap()
+
+@test("a walk and a filtered walk show their names")
+fds_walk()
+    val w = walk("/nonexistent-root")
+
+    assert_eq(w.to_string(), "Walk")
+    assert_eq(f"${w.matching("*.c")}", "Matching")

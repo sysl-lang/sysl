@@ -43,7 +43,7 @@ the allocation is. That is a different facility rather than this one with a flag
 
 ## Index
 
-[`editor`](#editor) [`Editor`](#editor-1) [Iterate for Editor](#iterate-for-editor)
+[`editor`](#editor) [`Editor`](#editor-1) [Display for Editor](#display-for-editor) [Iterate for Editor](#iterate-for-editor)
 
 ## Functions
 
@@ -135,6 +135,15 @@ depends on; and the `Buf[char]` is reused, so a session allocates once rather th
 | `remember` | `remember(*self, line: string)` | What a finished line leaves behind. |
 
 ## Implementations
+
+### Display for Editor
+
+```sysl
+impl Display for Editor
+```
+
+An editor shows as its name: the line, the history and the buffered input are the editor's own
+bookkeeping, and a line is handed out by `next` once it is finished.
 
 ### Iterate for Editor
 

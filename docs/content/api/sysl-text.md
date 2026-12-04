@@ -19,7 +19,7 @@ that `ẞ` lower-cases to `ß`, and it is the other module that does.
 
 ## Index
 
-[`char_columns`](#char_columns) [`char_from_u32`](#char_from_u32) [`char_indices`](#char_indices) [`chars_of`](#chars_of) [`cluster_columns`](#cluster_columns) [`columns`](#columns) [`contains_fold`](#contains_fold) [`cstring`](#cstring) [`ends_with_fold`](#ends_with_fold) [`eq_fold`](#eq_fold) [`f128_prefix`](#f128_prefix) [`f16_prefix`](#f16_prefix) [`f32_prefix`](#f32_prefix) [`fields`](#fields) [`from_cstring`](#from_cstring) [`from_utf8`](#from_utf8) [`from_utf8_lossy`](#from_utf8_lossy) [`from_utf8_unchecked`](#from_utf8_unchecked) [`grapheme_columns`](#grapheme_columns) [`is_char_boundary`](#is_char_boundary) [`is_utf8`](#is_utf8) [`join`](#join) [`lines`](#lines) [`parse_bool`](#parse_bool) [`parse_bool`](#parse_bool-1) [`parse_f128`](#parse_f128) [`parse_f128`](#parse_f128-1) [`parse_f16`](#parse_f16) [`parse_f16`](#parse_f16-1) [`parse_f32`](#parse_f32) [`parse_f32`](#parse_f32-1) [`parse_int`](#parse_int) [`parse_int`](#parse_int-1) [`parse_int_base`](#parse_int_base) [`parse_int_base`](#parse_int_base-1) [`parse_long`](#parse_long) [`parse_long`](#parse_long-1) [`parse_long_base`](#parse_long_base) [`parse_long_base`](#parse_long_base-1) [`parse_real`](#parse_real) [`parse_real`](#parse_real-1) [`parse_uint`](#parse_uint) [`parse_uint`](#parse_uint-1) [`parse_ulong`](#parse_ulong) [`parse_ulong`](#parse_ulong-1) [`parse_ulong_base`](#parse_ulong_base) [`parse_ulong_base`](#parse_ulong_base-1) [`real_prefix`](#real_prefix) [`repeat`](#repeat) [`replace_all`](#replace_all) [`replace_first`](#replace_first) [`split`](#split) [`starts_with_fold`](#starts_with_fold) [`str_builder`](#str_builder) [`str_builder_with_capacity`](#str_builder_with_capacity) [`str_view`](#str_view) [`to_lower`](#to_lower) [`to_upper`](#to_upper) [`try_cstring`](#try_cstring) [`try_str_builder`](#try_str_builder) [`try_str_builder_with_capacity`](#try_str_builder_with_capacity) [`validate_utf8`](#validate_utf8) [`CharIndices`](#charindices) [`Chars`](#chars) [`CString`](#cstring-1) [`ParseError`](#parseerror) [`StrBuilder`](#strbuilder) [`Utf8Error`](#utf8error) [`Ascii`](#ascii) [`Join`](#join-1) [`Search`](#search) [`Text`](#text) [Ascii for char](#ascii-for-char) [Ascii for u8](#ascii-for-u8) [Display for ParseError](#display-for-parseerror) [Iterate for CharIndices](#iterate-for-charindices) [Iterate for Chars](#iterate-for-chars) [Join for []const T](#join-for-const-t) [Join for [N]T](#join-for-nt) [Join for Buf[T]](#join-for-buft) [Search for []const u8](#search-for-const-u8) [Search for string](#search-for-string) [Text for string](#text-for-string)
+[`char_columns`](#char_columns) [`char_from_u32`](#char_from_u32) [`char_indices`](#char_indices) [`chars_of`](#chars_of) [`cluster_columns`](#cluster_columns) [`columns`](#columns) [`contains_fold`](#contains_fold) [`cstring`](#cstring) [`ends_with_fold`](#ends_with_fold) [`eq_fold`](#eq_fold) [`f128_prefix`](#f128_prefix) [`f16_prefix`](#f16_prefix) [`f32_prefix`](#f32_prefix) [`fields`](#fields) [`from_cstring`](#from_cstring) [`from_utf8`](#from_utf8) [`from_utf8_lossy`](#from_utf8_lossy) [`from_utf8_unchecked`](#from_utf8_unchecked) [`grapheme_columns`](#grapheme_columns) [`is_char_boundary`](#is_char_boundary) [`is_utf8`](#is_utf8) [`join`](#join) [`lines`](#lines) [`parse_bool`](#parse_bool) [`parse_bool`](#parse_bool-1) [`parse_f128`](#parse_f128) [`parse_f128`](#parse_f128-1) [`parse_f16`](#parse_f16) [`parse_f16`](#parse_f16-1) [`parse_f32`](#parse_f32) [`parse_f32`](#parse_f32-1) [`parse_int`](#parse_int) [`parse_int`](#parse_int-1) [`parse_int_base`](#parse_int_base) [`parse_int_base`](#parse_int_base-1) [`parse_long`](#parse_long) [`parse_long`](#parse_long-1) [`parse_long_base`](#parse_long_base) [`parse_long_base`](#parse_long_base-1) [`parse_real`](#parse_real) [`parse_real`](#parse_real-1) [`parse_uint`](#parse_uint) [`parse_uint`](#parse_uint-1) [`parse_ulong`](#parse_ulong) [`parse_ulong`](#parse_ulong-1) [`parse_ulong_base`](#parse_ulong_base) [`parse_ulong_base`](#parse_ulong_base-1) [`real_prefix`](#real_prefix) [`repeat`](#repeat) [`replace_all`](#replace_all) [`replace_first`](#replace_first) [`split`](#split) [`starts_with_fold`](#starts_with_fold) [`str_builder`](#str_builder) [`str_builder_with_capacity`](#str_builder_with_capacity) [`str_view`](#str_view) [`to_lower`](#to_lower) [`to_upper`](#to_upper) [`try_cstring`](#try_cstring) [`try_str_builder`](#try_str_builder) [`try_str_builder_with_capacity`](#try_str_builder_with_capacity) [`validate_utf8`](#validate_utf8) [`CharIndices`](#charindices) [`Chars`](#chars) [`CString`](#cstring-1) [`ParseError`](#parseerror) [`StrBuilder`](#strbuilder) [`Utf8Error`](#utf8error) [`Ascii`](#ascii) [`Join`](#join-1) [`Search`](#search) [`Text`](#text) [Ascii for char](#ascii-for-char) [Ascii for u8](#ascii-for-u8) [Display for CharIndices](#display-for-charindices) [Display for Chars](#display-for-chars) [Display for CString](#display-for-cstring) [Display for ParseError](#display-for-parseerror) [Display for StrBuilder](#display-for-strbuilder) [Display for Utf8Error](#display-for-utf8error) [Iterate for CharIndices](#iterate-for-charindices) [Iterate for Chars](#iterate-for-chars) [Join for []const T](#join-for-const-t) [Join for [N]T](#join-for-nt) [Join for Buf[T]](#join-for-buft) [Search for []const u8](#search-for-const-u8) [Search for string](#search-for-string) [Text for string](#text-for-string)
 
 ## Functions
 
@@ -1140,6 +1140,29 @@ the single bit ASCII sets between the two alphabets, but it is written as the ar
 than as a mask: a mask would also change eleven punctuation characters, and the guard is what
 makes these total.
 
+### Display for CharIndices
+
+```sysl
+impl Display for CharIndices
+```
+
+### Display for Chars
+
+```sysl
+impl Display for Chars
+```
+
+A cursor shows as where it is, in bytes, `Chars(at: 3)`, rather than as the bytes it walks.
+
+### Display for CString
+
+```sysl
+impl Display for CString
+```
+
+A C string shows as the text it holds, without the terminator, which is C's and not the text's --
+so printing one gives back the string it was copied from, and a width pads it as any string.
+
 ### Display for ParseError
 
 ```sysl
@@ -1147,6 +1170,25 @@ impl Display for ParseError
 ```
 
 The rendering, so that a refusal can be printed without matching on it.
+
+### Display for StrBuilder
+
+```sysl
+impl Display for StrBuilder
+```
+
+The text gathered so far, as `finish` would answer it, without consuming the builder: `to_string()`,
+`"$sb"` and `print(sb)` show the text, and the builder goes on gathering afterwards. A width or
+precision pads or cuts it as it does any string.
+
+### Display for Utf8Error
+
+```sysl
+impl Display for Utf8Error
+```
+
+A refused decode shows as what went wrong and where, in the words `ParseError` uses: `not UTF-8 at
+byte 3`, or `UTF-8 cut short at byte 3` where more bytes would have finished the sequence.
 
 ### Iterate for CharIndices
 

@@ -16,7 +16,7 @@ This module is the surface. `parse`, `compile` and `vm` beside it are the engine
 
 ## Index
 
-[`max_program`](#max_program) [`char_class`](#char_class) [`compile`](#compile) [`compile_pattern`](#compile_pattern) [`describe`](#describe) [`dump`](#dump) [`exec`](#exec) [`exec_from`](#exec_from) [`named_class`](#named_class) [`parse`](#parse) [`parse_counted`](#parse_counted) [`regex`](#regex) [`show`](#show) [`CharClass`](#charclass) [`CharRange`](#charrange) [`Inst`](#inst) [`Match`](#match) [`NamedClass`](#namedclass) [`Node`](#node) [`Program`](#program) [`Regex`](#regex-1) [`RegexError`](#regexerror)
+[`max_program`](#max_program) [`char_class`](#char_class) [`compile`](#compile) [`compile_pattern`](#compile_pattern) [`describe`](#describe) [`dump`](#dump) [`exec`](#exec) [`exec_from`](#exec_from) [`named_class`](#named_class) [`parse`](#parse) [`parse_counted`](#parse_counted) [`regex`](#regex) [`show`](#show) [`CharClass`](#charclass) [`CharRange`](#charrange) [`Inst`](#inst) [`Match`](#match) [`NamedClass`](#namedclass) [`Node`](#node) [`Program`](#program) [`Regex`](#regex-1) [`RegexError`](#regexerror) [Display for Match](#display-for-match) [Display for Program](#display-for-program) [Display for Regex](#display-for-regex) [Display for RegexError](#display-for-regexerror)
 
 ## Constants
 
@@ -244,4 +244,30 @@ enum RegexError
     BackwardsRange(at: usize)
     NothingToRepeat(at: usize)
     PatternTooLarge
+```
+
+## Implementations
+
+### Display for Match
+
+```sysl
+impl Display for Match
+```
+
+### Display for Program
+
+```sysl
+impl Display for Program
+```
+
+### Display for Regex
+
+```sysl
+impl Display for Regex
+```
+
+### Display for RegexError
+
+```sysl
+impl Display for RegexError
 ```

@@ -60,7 +60,7 @@ where it stopped down to its entry and no further.
 
 ## Index
 
-[`switch`](#switch) [`Context`](#context) [`Stack`](#stack) [Drop for Stack](#drop-for-stack)
+[`switch`](#switch) [`Context`](#context) [`Stack`](#stack) [Display for Context](#display-for-context) [Display for Stack](#display-for-stack) [Drop for Stack](#drop-for-stack)
 
 ## Functions
 
@@ -138,6 +138,22 @@ context started on it, and must not be dropped while a fiber is running on it.
 | `committed` | `committed(self) -> usize` | How many of the stack's bytes are resident: the pages a fiber has touched so far, which is what the stack costs in memory. |
 
 ## Implementations
+
+### Display for Context
+
+```sysl
+impl Display for Context
+```
+
+A context shows as its name: the registers it saved are the machine's, not text of its own.
+
+### Display for Stack
+
+```sysl
+impl Display for Stack
+```
+
+A stack shows as how many bytes a fiber may use, `Stack(len: 65536)`, rather than as its mapping.
 
 ### Drop for Stack
 

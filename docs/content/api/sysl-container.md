@@ -20,7 +20,7 @@ and when to reach for it instead of its neighbour.
 
 ## Index
 
-[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor[T]](#back-for-dequecursort) [FromIter for Deque[T]](#fromiter-for-dequet) [FromIter for Heap[T]](#fromiter-for-heapt) [FromIter for List[T]](#fromiter-for-listt) [FromIter for Map[K, V]](#fromiter-for-mapk-v) [FromIter for Set[K]](#fromiter-for-setk) [Index for Deque[T]](#index-for-dequet) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for Set[K]](#walk-for-setk)
+[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor[T]](#back-for-dequecursort) [Display for Cursor[K, V]](#display-for-cursork-v) [Display for Deque[T]](#display-for-dequet) [Display for DequeCursor[T]](#display-for-dequecursort) [Display for Heap[T]](#display-for-heapt) [Display for List[T]](#display-for-listt) [Display for ListCursor[T]](#display-for-listcursort) [Display for Map[K, V]](#display-for-mapk-v) [Display for Set[K]](#display-for-setk) [Display for SetCursor[K]](#display-for-setcursork) [FromIter for Deque[T]](#fromiter-for-dequet) [FromIter for Heap[T]](#fromiter-for-heapt) [FromIter for List[T]](#fromiter-for-listt) [FromIter for Map[K, V]](#fromiter-for-mapk-v) [FromIter for Set[K]](#fromiter-for-setk) [Index for Deque[T]](#index-for-dequet) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for Set[K]](#walk-for-setk)
 
 ## Functions
 
@@ -474,6 +474,79 @@ is still a list nothing has been hashed, and the field holds zero.
 ```sysl
 impl[T] Back for DequeCursor[T]
 ```
+
+### Display for Cursor[K, V]
+
+```sysl
+impl[K, V] Display for Cursor[K, V]
+```
+
+A cursor shows as its name: what it has yet to visit is the table's, not text of its own.
+
+### Display for Deque[T]
+
+```sysl
+impl[T] Display for Deque[T]
+```
+
+A deque shows as its length, `Deque(len: 3)`, rather than as the ring of slots behind it.
+
+### Display for DequeCursor[T]
+
+```sysl
+impl[T] Display for DequeCursor[T]
+```
+
+A cursor shows as how many elements it has yet to yield, `DequeCursor(left: 2)`.
+
+### Display for Heap[T]
+
+```sysl
+impl[T: Ord] Display for Heap[T]
+```
+
+A heap shows as its length, `Heap(len: 3)`: the order its array keeps is the heap's, not one a
+reader can use.
+
+### Display for List[T]
+
+```sysl
+impl[T] Display for List[T]
+```
+
+A list shows as its length, `List(len: 3)`, rather than as the chain of cells it is built from.
+
+### Display for ListCursor[T]
+
+```sysl
+impl[T] Display for ListCursor[T]
+```
+
+A cursor shows as its name: the cells it has yet to reach are the list's, not text of its own.
+
+### Display for Map[K, V]
+
+```sysl
+impl[K: Hash + Eq, V] Display for Map[K, V]
+```
+
+A map shows as how many entries it holds, `Map(len: 12)`, rather than as its table of slots.
+
+### Display for Set[K]
+
+```sysl
+impl[K: Hash + Eq] Display for Set[K]
+```
+
+A set shows as how many keys it holds, `Set(len: 4)`, rather than as the map underneath it.
+
+### Display for SetCursor[K]
+
+```sysl
+impl[K] Display for SetCursor[K]
+```
+
+A cursor shows as its name: what it has yet to visit is the set's, not text of its own.
 
 ### FromIter for Deque[T]
 
