@@ -2698,7 +2698,7 @@ print(W(0).width(1))
     W.width(x: u16)
 ```
 
-Three things do not overload, each because it is one name with one meaning rather than a set of
+Two things do not overload, each because it is one name with one meaning rather than a set of
 calls:
 
 - **A [property](#a-property)** is read without parentheses, so there is no argument list to choose
@@ -2716,9 +2716,9 @@ calls:
   trait 'Tr' already declares a member named 'f' — an implementation supplies a trait's members by name, so a trait declares each name once
   ```
 
-- **A type's own member and a trait's member of one name** still collide, whatever their
-  parameters: the trait's member is reachable only where the trait is in scope, and a name meaning
-  a different set of declarations in different files is exactly what that rule keeps out.
+A **type's own member and a trait's member of one name** do overload: they are one set, told apart
+by the arguments, and collide only where a call could not tell them apart
+([traits](/reference/traits/#a-type-s-own-member-and-a-trait-s-share-a-name)).
 
 ### Overloading an `extern`
 

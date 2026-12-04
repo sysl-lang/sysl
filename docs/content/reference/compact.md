@@ -632,8 +632,10 @@ ceremony the language charges. A struct with no fields is the exception and **mu
   struct of literals and even a large array literal all fold; something like `byte_set_of("()[]")`
   does not. Put it in a local, or on a struct built once. A host `sysl test .` cannot see this;
   `sysl build-c <dir> --target thumb-freestanding-softfp` can.
-- A **trait member may not collide with an inherent one**, and the first diagnostic is the real one —
-  the ones pointing into the dependency's own file are the wreckage of the refused `impl`.
+- **A trait's member and a type's own member of one name are one overload set**: they coexist at
+  parameters a call can tell apart, and at the same parameters the trait's is refused. Where it is,
+  the first diagnostic is the real one — the ones pointing into the dependency's own file are the
+  wreckage of the refused member.
 - **An associated type does *not* shadow a module type of the same name**, so `type Token =
   Spanned[Token]` is legal and means what it looks like.
 - `private[m]` takes a **simple name**; a dotted path is refused at the first dot, with the rule and

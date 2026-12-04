@@ -1212,6 +1212,18 @@ cannot initialize 'b': declared u8 but the value is char
 
 A plain string is double-quoted and decodes the same escapes a `char` does.
 
+**A plain string ends on the line it begins on.** One that runs to the end of its line is refused,
+and the diagnostic names the form that spans lines, a [text block](/reference/strings/#text-blocks):
+
+```sysl
+val s = "abc
+print(s)
+```
+
+```error
+unterminated string literal — a string ends on the line it begins on; one over several lines is written between '"""' delimiters
+```
+
 There are several other quote forms, each marked by a prefix on the opening quote:
 
 | form | what it is |
@@ -1709,6 +1721,20 @@ print(total, ok)
 
 ```output
 6 true
+```
+
+**The operator goes at the END of the line above, never at the start of the next.** A line that
+begins with a binary operator is not a continuation, and is told so:
+
+```sysl
+val s = "a"
+    + "b"
+
+print(s)
+```
+
+```error
+an operator that continues a line goes at the END of the line above
 ```
 
 The exclusions follow from the same rule:

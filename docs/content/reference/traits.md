@@ -551,6 +551,121 @@ traits**, so a member that two traits both need belongs in a **required** trait 
 `failed` declared by each would produce the refusal above on exactly the type that most needs it.
 The library instead has both require [`Fallible`](/reference/errors/), which removes the ambiguity.
 
+### A type's own member and a trait's share a name
+
+A type's own members — its body's, and an `impl` naming no trait's — and the members of the traits
+it implements are **one overload set**. A trait may give a type a member of a name the type already
+uses, written in the block, an `override` of a default, or a default the block leaves alone, and a
+call on the value picks among all of them by the arguments, as among a function's
+[overloads](/reference/declarations/#overloading). A bound and an object still reach the trait's
+member alone, so a generic body bounded by `Ord` means `Ord`'s `compare` whatever else the type
+calls `compare`:
+
+```sysl
+struct Big derives Eq, PartialOrd
+    v: int
+
+    compare(self, other: long) -> string = "against a long"
+    compare(self, other: real) -> string = "against a real"
+
+impl Ord for Big
+    override compare(self, rhs: Big) -> Order =
+        if self.v < rhs.v then Order.Less elif self.v > rhs.v then Order.Greater else Order.Equal
+
+ordered[T: Ord](a: T, b: T) -> Order = a.compare(b)
+
+val b = Big(3)
+print(b.compare(long(2)), b.compare(2.5), b.compare(Big(4)), ordered(b, Big(1)))
+```
+
+```output
+against a long against a real Less Greater
+```
+
+**Two no call could tell apart are refused**, by the rule two of the type's own overloads are, and a
+trait's `Self` reads as the type. The refusal is at the trait's member and notes the type's own:
+
+```sysl
+trait Join
+    join(self, other: Self) -> string
+
+struct Word
+    text: string
+
+    join(self, other: Word) -> string = self.text + other.text
+
+impl Join for Word
+    join(self, other: Self) -> string = self.text + " " + other.text
+
+print(Word("a").join(Word("b")))
+```
+
+```error
+type 'Word' already has a member named 'join' of its own, and 'Join' gives it one with parameters this one could not be told from — a call passing 1 argument would fit both
+```
+
+A default the block leaves alone is refused the same way at the same parameters, and a **property**
+shares its name with no method, being read with no arguments to tell the two apart. A field shares
+its name with no member at all.
+
+Scope still decides before the arguments do: the trait's member is in the set where the trait can be
+named, as above, and the type's own wherever the type is.
+
+**What the file names is weighed first, and what it can only see is the fallback.** A call's
+candidates are the type's own members and the members of the traits the file can name, and where one
+of them takes the arguments, it is the call's. Only where none does are the members a call naming
+nothing would [reach through their traits](#reaching-a-member-through-its-trait) added, and the
+overload rule picks among them. A fallback never displaces a candidate the file names that fits, even
+one a fallback would fit more closely, so an import still decides wherever there is a choice. Here the
+file's own `Level` gives `f32` a `magnitude` taking a factor, and `sysl.math.Magnitude`, which the file
+never names, gives it one taking nothing:
+
+```sysl
+trait Level
+    magnitude(self, k: int) -> Self
+
+impl Level for f32
+    magnitude(self, k: int) -> f32 = self * f32(k)
+
+val x = f32(-2)
+print(x.magnitude(3), x.magnitude())
+```
+
+```output
+-6 2
+```
+
+The fallbacks are an overload set like any other: the tie-breaks pick the one written at the
+arguments' own types, and two that fit equally are refused as a call naming none of their traits is.
+With a `Box` whose own `size()` takes nothing, and a `Weigh` and a `Measure` from two other modules each
+giving it a `size(x: int)`, a file importing only `Box` is refused at `Box(0).size(1)` with
+
+```text
+'size' on boxes.Box comes from measure.Measure and weigh.Weigh, and this file names none of them — nothing in the call says which was meant; import the one that was meant
+```
+
+A call nothing takes at either level is refused with both lists:
+
+```sysl
+trait Level
+    magnitude(self, k: int) -> Self
+
+impl Level for f32
+    magnitude(self, k: int) -> f32 = self * f32(k)
+
+print(f32(-2).magnitude(1, 2))
+```
+
+```error
+no 'f32.magnitude' takes these arguments — the declarations this file names are:
+    f32.magnitude(k: int)
+and those it reaches through a trait it does not name, weighed once none of these fit:
+    f32.magnitude() — from 'Magnitude'
+```
+
+An argument given by name, or a closure, weighs no candidate against another, so a call writing one
+keeps what the file names.
+
 ## The two dispatch strategies
 
 A trait can be used in two ways, and choosing between them is the main decision whenever
@@ -1748,8 +1863,8 @@ The hash mixes the variant before the payload, so two variants carrying equal pa
 differently instead of colliding in a table that holds both.
 
 A **simple** enum, one where no variant carries a payload, is already `Eq`, because its value *is*
-its discriminant. The clause reports that directly rather than producing a block that is refused
-later:
+its discriminant. Naming `Eq` for one is redundant and harmless, so the clause **warns** at the word
+and writes no block — the enum is `Eq` either way:
 
 ```sysl
 enum Colour derives Eq
@@ -1757,7 +1872,7 @@ enum Colour derives Eq
     Green
 ```
 
-```error
+```warning
 a simple enum is already 'Eq'
 ```
 

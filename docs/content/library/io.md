@@ -613,7 +613,7 @@ A store that chose another error — a `File`, which reports an `IoError` — is
 type is named off the type rather than the trait, so a type may implement only one trait declaring an
 `Error`, and a file is both read and written at offsets. `extent` is how many bytes the store holds.
 It is not called `size` because `File` already has a `size` of its own, answering a `long`, and a
-trait member may not share a name with an inherent one.
+trait's member at a type's own member's name and parameters is one no call could tell from it.
 
 `bytes_at` is a read-only store over bytes in hand; `slice_at` reads and writes storage the caller
 owns, cuts a write short at its end and answers `NoRoom` to one starting there. Their `_at_most`

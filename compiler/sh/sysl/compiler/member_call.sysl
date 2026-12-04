@@ -360,7 +360,7 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
 
     // The arity names what kind of thing was called, and an argument's refusal names the callee
     // alone -- `'x' of 'Box.of' is int`, as a free function's does.
-    val shown = s"associated function '${qualified_name(found.0)}.$picked'"
+    val shown = s"associated function '${qualified_name(found.0)}.${decl.name}'"
     val slots = bind_member_args(cx, span, shown, decl, args)
 
     if slots.is_none() then return Some(bad_expr(span))
@@ -1997,7 +1997,9 @@ private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, f
 
     if !check_impl_condition(cx, span, rty, base, chosen) then return bad_expr(span)
 
-    val shown = member_subject(cx, rty, chosen)
+    // Named as WRITTEN: an overload or a trait's member beside the type's own is filed under a
+    // suffix (`compare.2`) no program spelled.
+    val shown = member_subject(cx, rty, source_member_name(m.name))
     var receiver_args: Buf[Type] = buf()
 
     receiver_args.push(rty)
@@ -2323,6 +2325,10 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
                 cx.fault(span, s"'$member' takes '*self', so it writes through what it is called on, and " +
                          s"this is reached through a '${type_show(texpr_type(tr))}', which may be read " +
                          "and not written")
+
+            // A pointer receiver stands on no owning step a `ref` or an `&` could, but the call may
+            // still write what a pattern over a place behind it bound (`place_binding.sysl`).
+            if !relocates then note_pointer_move(cx, span, tr, 5, "")
 
             tr
         _ ->
@@ -2686,11 +2692,25 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
     // none of them** -- Scala 3's lexical scope ahead of its implicit scope. So an import still
     // settles which of two traits is meant, and a call naming neither reaches whichever one an impl
     // gave the type, or is ambiguous between several.
-    val implicit = cands.is_empty()
+    var implicit = cands.is_empty()
 
     if implicit
         for item in all
             if member_reachable(cx, base, item, via, implicit = true) then cands.push(item)
+
+    // **What the file names answers first, and the impls it can only see answer where none of that
+    // fits** (`reference/traits.md § A type's own member and a trait's share a name`): the members
+    // a call naming nothing would reach are the FALLBACK, weighed only once every candidate the file
+    // names has been weighed and refused. A fitting candidate the file names is chosen whatever a
+    // fallback would have made of the call, so no call that resolved before resolves differently.
+    // The compiler's own member is weighed nowhere here, so a call that has one keeps its answer.
+    var fallback: Buf[string] = buf()
+
+    if !implicit && !provided
+        for item in all
+            if !holds_string(cands, item) &&
+               cx.an.tables.members.from_trait.get(member_key_of(base, item)).is_some() &&
+               member_reachable(cx, base, item, via, implicit = true) then fallback.push(item)
 
     // **A private overload is no candidate where it cannot be named**, so it neither hides the public
     // one of its name nor is chosen over it. Where nothing visible is left the set stays whole and the
@@ -2709,19 +2729,28 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
         return None
     end if
 
-    if cands.len() == 1 && !provided then return Some(cands[0])
+    // An argument given by name is read off no position, so it weighs no candidate against another:
+    // a call writing one keeps what the file names.
+    for arg in args
+        *arg.kind match
+            NamedArg(_, _) -> fallback = buf()
+            _ -> ()
+
+    if cands.len() == 1 && !provided && fallback.is_empty() then return Some(cands[0])
 
     val arg_tys = trial_arg_types(cx, args)
 
-    // **A type's own overloads are an overload set**, and are refused in the words a function's are;
-    // the members of several implementations of one trait are the other case.
-    var overloads = true
+    // **A type's own overloads are an overload set**, and are refused in the words a function's are --
+    // with a trait's members of the name among them, too, since the type's own and a trait's are one
+    // set. The members of several implementations of traits, and nothing of the type's own, are the
+    // other case.
+    var overloads = false
 
     for cand in cands
-        if cx.an.tables.members.from_trait.get(member_key_of(base, cand)).is_some() then
-            overloads = false
+        if cx.an.tables.members.from_trait.get(member_key_of(base, cand)).is_none() then
+            overloads = true
 
-    val from = if overloads then s"'$mname' on $subject has ${quantity(cands.len(), "declaration")}" else
+    var from = if overloads then s"'$mname' on $subject has ${quantity(cands.len(), "declaration")}" else
         s"'$mname' comes from ${quantity(cands.len(), "implementation")} of one trait on $subject"
 
     // Which candidate a call means is read off the arguments it wrote, **in the order it wrote
@@ -2756,6 +2785,38 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
             declared.push(member_at(cx.an, base, cand).unwrap().params.len())
             generic.push(cx.an.tables.members.generic.get(member_key_of(base, cand)).is_some())
         end if
+
+    // **Nothing the file names takes these arguments, so the fallback is weighed**, by the same rule
+    // and in its place: where one fits it is the call's, several go to the tie-breaks and to the
+    // ambiguity a call naming none of their traits is refused with.
+    if fits.is_empty() && !fallback.is_empty()
+        for cand in fallback
+            val params = member_accepts(cx, rty, found, cand, args, arg_tys, receiver)
+
+            if params.is_some()
+                fits.push(cand)
+                fitted.push(params.unwrap())
+                declared.push(member_at(cx.an, base, cand).unwrap().params.len())
+                generic.push(cx.an.tables.members.generic.get(member_key_of(base, cand)).is_some())
+            end if
+
+        if !fits.is_empty()
+            cands = fallback
+            implicit = true
+            overloads = false
+            from = s"'$mname' comes from ${quantity(cands.len(), "implementation")} of one trait on $subject"
+        elif weighed(cx, args, arg_tys)
+            cx.fault(span, s"no '$subject.$mname' takes these arguments — the declarations this file " +
+                     s"names are:\n${member_signatures(cx, base, subject, mname, cands)}\nand those " +
+                     "it reaches through a trait it does not name, weighed once none of these fit:\n" +
+                     member_signatures(cx, base, subject, mname, fallback, traits = true))
+            return None
+        elif cands.len() == 1
+            // An argument nothing could weigh (a closure, a reading that was refused) tells no
+            // candidate apart, so the one the file names is the call's, as it was without a fallback.
+            return Some(cands[0])
+        end if
+    end if
 
     if fits.len() > 1
         val chosen = narrowed_at(cx, declared, generic, fitted, args, arg_tys)
@@ -2845,7 +2906,7 @@ end chosen_member
 
 // The roster an overload refusal carries, one declaration a line, each as it was written.
 private member_signatures(cx: &Analyzer, base: string, subject: string, mname: string,
-                          names: Buf[string]) -> string
+                          names: Buf[string], traits: bool = false) -> string
     var b = str_builder()
 
     for i in 0..<names.len()
@@ -2861,6 +2922,13 @@ private member_signatures(cx: &Analyzer, base: string, subject: string, mname: s
             b.push(s"${d.params[j].name}: ${type_text(d.params[j].typ)}")
 
         b.push(")")
+
+        // A member the call reached only through a trait the file does not name says which trait,
+        // since that is what an import of it would have to name.
+        if traits
+            val tr = cx.an.tables.members.from_trait.get(member_key_of(base, names[i]))
+
+            if tr.is_some() then b.push(s" — from '${qualified_name(tr.unwrap())}'")
 
     b.finish()
 end member_signatures
@@ -3020,6 +3088,14 @@ private declines(e: Expr) -> bool = *e.kind match
     Lambda(_, _, _) -> true
     BlockArg(_) -> true
     _ -> false
+
+// Whether every argument of a call could be weighed against a candidate -- read to a type of its own,
+// or in the literal's tier, and no closure -- so a call no candidate took is one none could take.
+private weighed(cx: &Analyzer, args: Buf[Expr], arg_tys: Buf[Option[Type]]) -> bool
+    for i in 0..<args.len()
+        if arg_tys[i].is_none() && !literal_valued(cx, args[i]) || declines(args[i]) then return false
+
+    true
 
 // Whether an argument read at a parameter's type comes out at that type with nothing said -- the
 // question a call of one candidate answers for each argument. Every trace of the reading is put back,
