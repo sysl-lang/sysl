@@ -429,3 +429,159 @@ impl[I: Back] Iterate for RevIter[I]
 
 impl[I: Back] Back for RevIter[I]
     next_back(*self) -> Option[I::Item] = self.src.next()
+
+/** `it.dedup()`; `prev` is the element answered last, which a repeat of it is passed over against.
+ * (Not `last`: that is `Iterate`'s consumer, and a field may not share a member's name.)
+ */
+struct DedupIter[I, T]
+    src: I
+    prev: Option[T]
+
+impl[I: Iterate[Item = T], T: Eq] Iterate for DedupIter[I, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        loop
+            val x = self.src.next()
+
+            if x.is_none() then return None
+            if self.prev.is_none() || self.prev.unwrap() != x.unwrap()
+                self.prev = x
+                return x
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (lo, hi) = self.src.size_hint()
+
+        (if lo > 0 && self.prev.is_none() then 1 else 0, hi)
+
+// -- the merge-walks: two sorted walks read side by side, each through a one-element lookahead -------
+//
+// Each reads the smaller of the two heads and passes it on, keeps it, or drops it. Where the heads
+// tie, the LEFT walk's element is the one answered, and the right's is passed over with it. Over
+// walks that repeat a value these are the multiset forms: a value held `m` times on the left and `n`
+// on the right is answered `max(m, n)` times by a union, `min(m, n)` by an intersection, `m - n` (or
+// none) by a difference, and `|m - n|` by a symmetric difference.
+
+/** `a.merge(b)`: every element of both, in order; on a tie the left's first. */
+struct MergeIter[I, J, T]
+    a: PeekableIter[I, T]
+    b: PeekableIter[J, T]
+
+impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for MergeIter[I, J, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        val x = self.a.peek()
+        val y = self.b.peek()
+
+        if x.is_none() then return self.b.next()
+        if y.is_none() then return self.a.next()
+        if y.unwrap() < x.unwrap() then self.b.next() else self.a.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = hint_add(self.a.size_hint(), self.b.size_hint())
+
+/** `a.union(b)`: every value of either, in order; a value in both once per pair, the left's. */
+struct UnionIter[I, J, T]
+    a: PeekableIter[I, T]
+    b: PeekableIter[J, T]
+
+impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for UnionIter[I, J, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        val x = self.a.peek()
+        val y = self.b.peek()
+
+        if x.is_none() then return self.b.next()
+        if y.is_none() then return self.a.next()
+        if x.unwrap() < y.unwrap() then return self.a.next()
+        if y.unwrap() < x.unwrap() then return self.b.next()
+
+        self.b.next()
+        self.a.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize])
+        val (alo, ahi) = self.a.size_hint()
+        val (blo, bhi) = self.b.size_hint()
+
+        (if alo > blo then alo else blo, hint_add((alo, ahi), (blo, bhi)).1)
+
+/** `a.intersection(b)`: the values in both, in order, the left's. */
+struct IntersectionIter[I, J, T]
+    a: PeekableIter[I, T]
+    b: PeekableIter[J, T]
+
+impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for IntersectionIter[I, J, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        loop
+            val x = self.a.peek()
+            val y = self.b.peek()
+
+            if x.is_none() || y.is_none() then return None
+
+            if x.unwrap() < y.unwrap()
+                self.a.next()
+            else if y.unwrap() < x.unwrap()
+                self.b.next()
+            else
+                self.b.next()
+                return self.a.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = (0, hint_min(self.a.size_hint().1, self.b.size_hint().1))
+
+/** `a.difference(b)`: the values of the left that are not in the right, in order. */
+struct DifferenceIter[I, J, T]
+    a: PeekableIter[I, T]
+    b: PeekableIter[J, T]
+
+impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for DifferenceIter[I, J, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        loop
+            val x = self.a.peek()
+
+            if x.is_none() then return None
+
+            val y = self.b.peek()
+
+            if y.is_none() || x.unwrap() < y.unwrap() then return self.a.next()
+
+            if y.unwrap() < x.unwrap()
+                self.b.next()
+            else
+                self.a.next()
+                self.b.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = (0, self.a.size_hint().1)
+
+/** `a.symmetric_difference(b)`: the values in one but not the other, in order. */
+struct SymmetricDifferenceIter[I, J, T]
+    a: PeekableIter[I, T]
+    b: PeekableIter[J, T]
+
+impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for SymmetricDifferenceIter[I, J, T]
+    type Item = T
+
+    next(*self) -> Option[T]
+        loop
+            val x = self.a.peek()
+            val y = self.b.peek()
+
+            if x.is_none() then return self.b.next()
+            if y.is_none() then return self.a.next()
+            if x.unwrap() < y.unwrap() then return self.a.next()
+            if y.unwrap() < x.unwrap() then return self.b.next()
+
+            self.a.next()
+            self.b.next()
+    end next
+
+    override size_hint(self) -> (usize, Option[usize]) = (0, hint_add(self.a.size_hint(), self.b.size_hint()).1)

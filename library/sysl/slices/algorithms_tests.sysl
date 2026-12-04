@@ -1,0 +1,456 @@
+module sysl.slices
+@tests
+@requires(heap)
+
+// The generic algorithms (`library/slices.md`): keyed sorts, the keyed search and `partition_point`,
+// `partition`, `dedup`, `rotate`, `merge` into caller storage, and `min`/`max` answering a value.
+//
+// **The oracle is a plain loop**, run over every length 0…40 of a fixed pseudo-random input whose
+// values are drawn from a range of five, so every input past a handful of elements repeats values:
+// empty, one element, all equal (`flat`), already sorted, reverse sorted and duplicates are all
+// among the inputs, and the first three are also written out. Stability is observed through
+// `Tagged`, whose order reads only `k`: two elements tie and are told apart by `tag`, their
+// position in the input.
+//
+// Axes: the algorithm; the length; the shape of the input; an element that ties without being
+// equal (`Tagged`) and one with a destructor (`buf/algorithms_tests.sysl`, where a `Buf` owns the
+// storage); the caller's storage too short (`sort_stable_by_key`, `merge`); `rotate`'s count at
+// 0, at the length and past it. Every function this file reaches is also called from one
+// `@no_alloc` function, which is what holds each to the module's promise.
+//
+// Cells skipped, with the reason: `sort_by_key`'s order of ties -- unstable, so there is nothing to
+// assert beyond the keys being in order and every element still present; a key that changes between
+// calls -- outside every function's contract.
+
+// -- fixtures -------------------------------------------------------------------------------------
+
+private struct Tagged
+    k: int
+    tag: int
+
+// A xorshift step: a fixed walk of values, which is all the inputs need.
+private next_value(state: *u32) -> int
+    var x = *state
+
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    *state = x
+
+    int(x % 5)
+
+// `n` values from the walk, into `xs[..<n]`, tagged with their position.
+private fill_tagged(xs: []Tagged, n: usize, seed: u32) -> []Tagged
+    var state = seed
+
+    for i in 0..<n
+        xs[i] = Tagged(next_value(&state), int(i))
+
+    xs[..<n]
+
+private fill_ints(xs: []int, n: usize, seed: u32) -> []int
+    var state = seed
+
+    for i in 0..<n
+        xs[i] = next_value(&state)
+
+    xs[..<n]
+
+// How many times `v` is among `xs`.
+private occurrences(xs: []const int, v: int) -> usize
+    var n: usize = 0
+
+    for x in xs
+        if x == v then n += 1
+
+    n
+
+// Whether `a` and `b` hold the same values as many times each, the values being 0…4.
+private same_values(a: []const int, b: []const int) -> bool
+    if a.len != b.len then return false
+
+    for v in 0..<5
+        if occurrences(a, v) != occurrences(b, v) then return false
+
+    true
+
+// Whether `xs` is in order of `k`, ties in order of `tag`: the order a stable sort leaves.
+private stably_sorted(xs: []const Tagged) -> bool
+    for i in 1..<xs.len
+        if xs[i].k < xs[i - 1].k then return false
+        if xs[i].k == xs[i - 1].k && xs[i].tag < xs[i - 1].tag then return false
+
+    true
+
+// -- the sorts by key -----------------------------------------------------------------------------
+
+@test("sort_by_key puts the keys in order and loses no element, at every length")
+sort_by_key_oracle()
+    var store: [40]Tagged = [Tagged(0, 0); 40]
+
+    for n in 0usize..40
+        val xs = fill_tagged(store[..], n, 7)
+
+        sort_by_key(xs, t -> t.k)
+        assert(is_sorted_by_key(xs, t -> t.k))
+
+        // Every tag still there once: an exchange-only sort moves elements, it never copies one.
+        var seen: [40]bool = [false; 40]
+
+        for t in xs
+            assert(!seen[usize(t.tag)])
+            seen[usize(t.tag)] = true
+
+@test("sort_stable_by_key keeps tied elements in the order they were given, at every length")
+sort_stable_by_key_keeps_ties()
+    var store: [40]Tagged = [Tagged(0, 0); 40]
+    var scratch: [40]Tagged = [Tagged(0, 0); 40]
+
+    for n in 0usize..40
+        val xs = fill_tagged(store[..], n, 11)
+
+        assert(sort_stable_by_key(xs, scratch[..<n], t -> t.k))
+        assert(stably_sorted(xs))
+
+@test("sort_stable_by_key on input already sorted, reversed and all equal")
+sort_stable_by_key_shapes()
+    var up = [Tagged(1, 0), Tagged(2, 1), Tagged(3, 2)]
+    var down = [Tagged(3, 0), Tagged(2, 1), Tagged(1, 2)]
+    var flat = [Tagged(4, 0), Tagged(4, 1), Tagged(4, 2), Tagged(4, 3)]
+    var scratch: [4]Tagged = [Tagged(0, 0); 4]
+
+    assert(sort_stable_by_key(up[..], scratch[..], t -> t.k))
+    assert(sort_stable_by_key(down[..], scratch[..], t -> t.k))
+    assert(sort_stable_by_key(flat[..], scratch[..], t -> t.k))
+
+    assert_eq(up[0].tag * 100 + up[1].tag * 10 + up[2].tag, 12)
+    assert_eq(down[0].tag * 100 + down[1].tag * 10 + down[2].tag, 210)
+    assert(stably_sorted(flat[..]))
+    assert_eq(flat[0].tag, 0)
+end sort_stable_by_key_shapes
+
+@test("sort_stable_by_key with scratch one short answers false and moves nothing")
+sort_stable_by_key_short_scratch()
+    var xs = [Tagged(3, 0), Tagged(1, 1), Tagged(2, 2)]
+    var scratch: [2]Tagged = [Tagged(0, 0); 2]
+
+    assert(!sort_stable_by_key(xs[..], scratch[..], t -> t.k))
+    assert_eq(xs[0].tag * 100 + xs[1].tag * 10 + xs[2].tag, 12)
+
+@test("is_sorted_by_key allows equal keys and refuses a descent anywhere")
+is_sorted_by_key_cases()
+    val ok = [Tagged(1, 9), Tagged(1, 0), Tagged(2, 5)]
+    val bad = [Tagged(1, 0), Tagged(3, 0), Tagged(2, 0)]
+
+    assert(is_sorted_by_key(ok[..], t -> t.k))
+    assert(!is_sorted_by_key(bad[..], t -> t.k))
+    assert(is_sorted_by_key(bad[..<0], t -> t.k))
+    assert(is_sorted_by_key(bad[..<1], t -> t.k))
+
+// -- searching ------------------------------------------------------------------------------------
+
+@test("binary_search_by_key answers the first element with the key, or where it would go")
+binary_search_by_key_oracle()
+    var store: [40]Tagged = [Tagged(0, 0); 40]
+    var scratch: [40]Tagged = [Tagged(0, 0); 40]
+
+    for n in 0usize..40
+        val xs = fill_tagged(store[..], n, 3)
+
+        assert(sort_stable_by_key(xs, scratch[..<n], t -> t.k))
+
+        for k in -1..7
+            var first = n
+
+            for i in 0..<n
+                if xs[i].k >= k
+                    first = i
+                    break
+
+            val found = first < n && xs[first].k == k
+
+            assert_eq(binary_search_by_key(xs, k, t -> t.k), (found, first))
+end binary_search_by_key_oracle
+
+@test("partition_point answers the count of the leading trues, 0 and the length included")
+partition_point_oracle()
+    var store: [40]int = [0; 40]
+
+    for n in 0usize..40
+        val xs = fill_ints(store[..], n, 5)
+
+        sort(xs)
+
+        for cut in -1..6
+            assert_eq(partition_point(xs, x -> x < cut), usize(occurrences_below(xs, cut)))
+
+private occurrences_below(xs: []const int, v: int) -> usize
+    var n: usize = 0
+
+    for x in xs
+        if x < v then n += 1
+
+    n
+
+// -- partition ------------------------------------------------------------------------------------
+
+@test("partition puts every true before every false, answers the split, and keeps every element")
+partition_oracle()
+    var store: [40]int = [0; 40]
+    var copy: [40]int = [0; 40]
+
+    for n in 0usize..40
+        val xs = fill_ints(store[..], n, 9)
+
+        for i in 0..<n
+            copy[i] = xs[i]
+
+        val split = partition(xs, x -> x % 2 == 0)
+
+        assert(is_partitioned(xs, x -> x % 2 == 0))
+        assert_eq(split, occurrences(xs, 0) + occurrences(xs, 2) + occurrences(xs, 4))
+
+        for i in 0..<n
+            assert_eq(xs[i] % 2 == 0, i < split)
+
+        assert(same_values(xs, copy[..<n]))
+end partition_oracle
+
+@test("partition when every element answers alike, and of an empty slice")
+partition_all_alike()
+    var xs = [2, 4, 6]
+
+    assert_eq(partition(xs[..], x -> x > 0), 3)
+    assert_eq(partition(xs[..], x -> x > 9), 0)
+    assert_eq(partition(xs[..<0], x -> x > 0), 0)
+    assert_eq(xs[0] + xs[1] * 10 + xs[2] * 100, 642)
+
+@test("is_partitioned refuses a true after a false, and only that")
+is_partitioned_cases()
+    val xs = [1, 1, 0, 0]
+    val ys = [1, 0, 1]
+    val zs = [0, 0]
+
+    assert(is_partitioned(xs[..], x -> x == 1))
+    assert(!is_partitioned(ys[..], x -> x == 1))
+    assert(is_partitioned(zs[..], x -> x == 1))
+    assert(is_partitioned(zs[..<0], x -> x == 1))
+
+// -- dedup ----------------------------------------------------------------------------------------
+
+@test("dedup keeps each run's first, in order, and leaves the removed elements past the answer")
+dedup_oracle()
+    var store: [40]int = [0; 40]
+    var copy: [40]int = [0; 40]
+
+    for n in 0usize..40
+        val xs = fill_ints(store[..], n, 13)
+
+        for i in 0..<n
+            copy[i] = xs[i]
+
+        // The oracle: each element that differs from the one before it.
+        var want: [40]int = [0; 40]
+        var w: usize = 0
+
+        for i in 0..<n
+            if i == 0 || copy[i] != copy[i - 1]
+                want[w] = copy[i]
+                w += 1
+
+        val kept = dedup(xs)
+
+        assert_eq(kept, w)
+        assert(equal(xs[..<kept], want[..<w]))
+        assert(same_values(xs, copy[..<n]))
+end dedup_oracle
+
+@test("dedup of all equal, of one, of none, and of a sorted slice leaves each value once")
+dedup_shapes()
+    var flat = [7, 7, 7, 7]
+    var one = [3]
+    var sorted_xs = [1, 1, 2, 3, 3, 3]
+
+    assert_eq(dedup(flat[..]), 1)
+    assert_eq(dedup(one[..]), 1)
+    assert_eq(dedup(one[..<0]), 0)
+    assert_eq(dedup(sorted_xs[..]), 3)
+    assert(equal(sorted_xs[..<3], [1, 2, 3][..]))
+
+@test("dedup_by_key keeps the first of each run of equal keys, and dedup_by is asked about the kept one")
+dedup_by_forms()
+    var ts = [Tagged(1, 0), Tagged(1, 1), Tagged(2, 2), Tagged(1, 3), Tagged(1, 4)]
+
+    assert_eq(dedup_by_key(ts[..], t -> t.k), 3)
+    assert_eq(ts[0].tag * 100 + ts[1].tag * 10 + ts[2].tag, 23)
+
+    // Against the kept element, not the one before: 1, 2, 3 are each within 1 of their neighbour, but
+    // only 1 and 2 are within 1 of the run's first.
+    var xs = [1, 2, 3, 4, 10]
+
+    assert_eq(dedup_by(xs[..], (a, b) -> b - a <= 1), 3)
+    assert(equal(xs[..<3], [1, 3, 10][..]))
+
+// -- rotate ---------------------------------------------------------------------------------------
+
+@test("rotate_left and rotate_right by every count from 0 to the length")
+rotate_oracle()
+    var store: [40]int = [0; 40]
+    var copy: [40]int = [0; 40]
+
+    for n in 0usize..40
+        for k in 0..n
+            val xs = fill_ints(store[..], n, 17)
+
+            for i in 0..<n
+                copy[i] = xs[i]
+
+            rotate_left(xs, k)
+
+            for i in 0..<n
+                assert_eq(xs[i], copy[(i + k) % n])
+
+            rotate_right(xs, k)
+            assert(equal(xs, copy[..<n]))
+end rotate_oracle
+
+@test("rotate by 0 and by the length change nothing")
+rotate_by_nothing()
+    var xs = [1, 2, 3]
+
+    rotate_left(xs[..], 0)
+    rotate_left(xs[..], 3)
+    rotate_right(xs[..], 0)
+    rotate_right(xs[..], 3)
+    assert(equal(xs[..], [1, 2, 3][..]))
+
+    rotate_right(xs[..], 1)
+    assert(equal(xs[..], [3, 1, 2][..]))
+
+@test(should_trap)
+rotate_left_past_the_length_traps()
+    var xs = [1, 2, 3]
+
+    rotate_left(xs[..], 4)
+
+@test(should_trap)
+rotate_right_past_the_length_traps()
+    var xs = [1, 2, 3]
+
+    rotate_right(xs[..], 4)
+
+// -- merge ----------------------------------------------------------------------------------------
+
+@test("merge of two sorted slices is their stable sort, the left's first on ties, at every pair of lengths")
+merge_oracle()
+    var left: [12]Tagged = [Tagged(0, 0); 12]
+    var right: [12]Tagged = [Tagged(0, 0); 12]
+    var out: [24]Tagged = [Tagged(0, 0); 24]
+    var scratch: [12]Tagged = [Tagged(0, 0); 12]
+
+    for na in 0usize..12
+        for nb in 0usize..12
+            val a = fill_tagged(left[..], na, 19)
+            val b = fill_tagged(right[..], nb, 23)
+
+            // The right's tags follow the left's, so "the left's first" is "tags in order".
+            for i in 0..<nb
+                b[i] = Tagged(b[i].k, int(na + i))
+
+            assert(sort_stable_by_key(a, scratch[..<na], t -> t.k))
+            assert(sort_stable_by_key(b, scratch[..<nb], t -> t.k))
+            assert(merge_by(a, b, out[..], (x, y) -> x.k < y.k))
+            assert(stably_sorted(out[..<na + nb]))
+end merge_oracle
+
+@test("merge into storage one short answers false and writes nothing; slots past the merge are left alone")
+merge_storage()
+    val a = [1, 3, 5]
+    val b = [2, 3, 4]
+    var short: [5]int = [9; 5]
+    var long: [8]int = [9; 8]
+
+    assert(!merge(a[..], b[..], short[..]))
+    assert(equal(short[..], [9, 9, 9, 9, 9][..]))
+
+    assert(merge(a[..], b[..], long[..]))
+    assert(equal(long[..], [1, 2, 3, 3, 4, 5, 9, 9][..]))
+
+    assert(merge(a[..<0], b[..<0], short[..<0]))
+    assert(merge(a[..], b[..<0], short[..<3]))
+    assert(equal(short[..<3], a[..]))
+end merge_storage
+
+// -- min and max ----------------------------------------------------------------------------------
+
+@test("min answers the first of equal least elements and max the last of equal greatest, at every length")
+min_max_oracle()
+    var store: [40]Tagged = [Tagged(0, 0); 40]
+
+    for n in 0usize..40
+        val xs = fill_tagged(store[..], n, 29)
+
+        if n == 0
+            assert(min_by_key(xs, t -> t.k).is_none())
+            assert(max_by_key(xs, t -> t.k).is_none())
+            continue
+        end if
+
+        var lo = 0usize
+        var hi = 0usize
+
+        for i in 1..<n
+            if xs[i].k < xs[lo].k then lo = i
+            if xs[i].k >= xs[hi].k then hi = i
+
+        assert_eq(min_by_key(xs, t -> t.k).unwrap().tag, xs[lo].tag)
+        assert_eq(max_by_key(xs, t -> t.k).unwrap().tag, xs[hi].tag)
+        assert_eq(min_by(xs, (a, b) -> a.k < b.k).unwrap().tag, xs[lo].tag)
+        assert_eq(max_by(xs, (a, b) -> a.k < b.k).unwrap().tag, xs[hi].tag)
+end min_max_oracle
+
+@test("min and max of plain values, of one, and of none; min agrees with min_index")
+min_max_values()
+    val xs = [4, -2, 9, -2, 9]
+
+    assert_eq(min(xs[..]), Some(-2))
+    assert_eq(max(xs[..]), Some(9))
+    assert_eq(min(xs[..<1]), Some(4))
+    assert_eq(max(xs[..<1]), Some(4))
+    assert(min(xs[..<0]).is_none())
+    assert(max(xs[..<0]).is_none())
+    assert_eq(xs[min_index(xs[..]).unwrap()], min(xs[..]).unwrap())
+
+// -- no allocation --------------------------------------------------------------------------------
+
+// Every function this file tests, called from a function promising `@no_alloc`: the file does not
+// build if any of them, at these types, makes heap storage.
+@no_alloc
+private all_without_the_heap(xs: []int, ts: []Tagged, scratch: []Tagged, out: []int) -> usize
+    sort_by_key(ts, t -> t.k)
+    is_sorted_by_key(ts, t -> t.k)
+    sort_stable_by_key(ts, scratch, t -> t.k)
+    binary_search_by_key(ts, 1, t -> t.k)
+    partition_point(xs, x -> x < 2)
+    partition(xs, x -> x < 2)
+    is_partitioned(xs, x -> x < 2)
+    dedup_by_key(ts, t -> t.k)
+    dedup_by(xs, (a, b) -> a == b)
+    rotate_left(xs, 1)
+    rotate_right(xs, 1)
+    merge(xs[..<1], xs[1..], out)
+    min_by_key(ts, t -> t.k)
+    max_by_key(ts, t -> t.k)
+    min(xs)
+    max(xs)
+
+    dedup(xs)
+
+@test("every algorithm here runs under @no_alloc")
+algorithms_under_no_alloc()
+    var xs = [3, 1, 2, 2]
+    var ts = [Tagged(2, 0), Tagged(1, 1)]
+    var scratch: [2]Tagged = [Tagged(0, 0); 2]
+    var out: [4]int = [0; 4]
+
+    assert_eq(all_without_the_heap(xs[..], ts[..], scratch[..], out[..]), 3)

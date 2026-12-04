@@ -14,7 +14,8 @@ import sysl.process.capture
 // An erased cursor keeps its one call through the table a turn, and nothing else.
 //
 // Axes: the chain's head (a range, a slice's `iter`); the stages (`map`, `filter`, `take`, `skip`,
-// `enumerate`, `zip`, `rev`); the consumer (`fold`, `sum`, `count`); the cursor erased or not.
+// `enumerate`, `zip`, `rev`, and the merge-walks `merge` and `union`, which read two walks through a
+// lookahead each); the consumer (`fold`, `sum`, `count`); the cursor erased or not.
 // Cells skipped, with the reason: a chain that ends in `collect` -- it allocates by design, and the
 // buffer's growth path is `tests_bfa`'s; `flat_map`/`flatten`, whose inner cursor is an `Option`
 // field that LLVM keeps in registers or not depending on the inner type, which pins LLVM rather than
@@ -166,12 +167,17 @@ private izc_source() -> string = raw"""
 
     erased(o: *Iterate[int]) -> int = o.map(x -> x + 1).fold(0, (a, x) -> a + x)
 
+    merged(n: int, m: int) -> int = (0..<n).merge((0..<m).map(x -> x * 2)).sum()
+
+    unioned(n: int, m: int) -> int = int((0..<n).union((0..<m).map(x -> x * 2)).count())
+
     main()
         var r = 0..<4
 
         if chain(100, 7) != 133 || hand(100, 7) != 133 then panic("chain and hand loop differ")
         if sliced([1, 2, 3][..]) != 3 || zipped([1, 2, 3][..]) != 1 then panic("slice chains")
         if erased(&r) != 10 then panic("erased")
+        if merged(4, 3) != 12 || unioned(4, 3) != 5 then panic("merge-walks")
     """
 
 @test("the five-stage chain at -O2 is a function with no call, no allocation and no adapter in memory")
@@ -194,6 +200,15 @@ izc_zip_rev_is_free()
     if izc_skip() then return
 
     izc_assert_free(izc_body(izc_optimized(izc_program()), izc_fn("zipped")))
+
+@test("a merge and a union of two sorted walks, each through two lookaheads, are as free")
+izc_merge_walks_are_free()
+    if izc_skip() then return
+
+    val out = izc_optimized(izc_program())
+
+    izc_assert_free(izc_body(out, izc_fn("merged")))
+    izc_assert_free(izc_body(out, izc_fn("unioned")))
 
 @test("an erased cursor keeps one call through its table a turn, and no other")
 izc_erased_one_call()

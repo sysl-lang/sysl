@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -85,6 +85,16 @@ const buffer[T]() -> Buf[T]
 ```sysl
 byte_sink() -> ByteSink
 ```
+
+### `sorted`
+
+```sysl
+const sorted[T: Ord](xs: []const T) -> []T
+```
+
+A sorted copy of `xs`, in storage of its own, with `xs` left as it was. **Stable**: equal
+elements keep the order they had in `xs`. The allocating form of `slices.sort_stable`, which sorts
+in place through scratch the caller gives.
 
 ### `try_buf`
 
@@ -319,6 +329,20 @@ the slice it holds answer alike, and only the live elements are searched -- neve
 | `last_index_of` | `const last_index_of(self, x: T) -> Option[usize]` | The index of the last element equal to `x`, or `None` when there is none. |
 | `starts_with` | `const starts_with(self, prefix: []const T) -> bool` | Whether the elements begin with `prefix`. |
 | `ends_with` | `const ends_with(self, suffix: []const T) -> bool` | Whether the elements end with `suffix`. |
+| `dedup` | `const dedup(self)` | Each run of equal adjacent elements cut to its first, and the buffer truncated to what is left: `slices.dedup` over `view_mut()`, the elements it took out given up. |
+
+### Buf[T]
+
+```sysl
+impl[T: Ord] Buf[T]
+```
+
+The orderings a buffer has for an element type with `<`, which bring their own storage where
+`sysl.slices` asks the caller for it.
+
+| Member | Signature | Description |
+|---|---|---|
+| `sort_stable` | `const sort_stable(self)` | The elements in order, stably -- equal elements keep the order they had -- merging through a copy of the buffer made for the purpose and given up afterwards: `slices.sort_stable` with its scratch supplied. |
 
 ### Debug for Buf[T]
 

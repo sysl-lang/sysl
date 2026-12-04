@@ -634,6 +634,44 @@ from an index (`index_of_from`, `last_index_of_from`) stay free functions over `
 questions asked by a predicate rather than by a value, which [`sysl.seq`](/library/seq/) answers for a
 `Buf` as for a slice: `b.position(p)`, `b.any(p)`, `b.count_where(p)`.
 
+## Sorting and removing repeats
+
+[`sysl.slices`](/library/slices/) sorts in place and never allocates, so its stable sort asks the
+caller for scratch. A buffer already has an allocator, so three forms bring their own storage:
+
+- `b.sort_stable()` puts the elements in order, keeping equal ones in the order they had. It
+  merges through a copy of the buffer, made for the call and given up after it.
+- `b.dedup()` keeps the first of each run of equal neighbours and **truncates** to what is left,
+  dropping the elements it took out. On a sorted buffer that leaves each value once.
+- `sorted(xs)` answers a stably sorted copy of a slice in storage of its own, and leaves `xs` as it
+  was.
+
+```sysl
+import sysl.buf.{Buf, buf, sorted}
+
+var b: Buf[int] = buf()
+
+for x in [3, 1, 3, 2, 1] do b.push(x)
+
+b.sort_stable()
+print(b)
+b.dedup()
+print(b)
+
+val xs = [(2, "b"), (1, "a"), (2, "a")]
+
+print(sorted(xs), xs)
+```
+
+```output
+[1, 1, 2, 3, 3]
+[1, 2, 3]
+[(1, a), (2, a), (2, b)] [(2, b), (1, a), (2, a)]
+```
+
+`sort_stable` and `sorted` need `<` on the element type and `dedup` needs `==`. For the unstable
+sort, and for the forms that take an order or a key, use the slice functions over `b.view_mut()`.
+
 ## How a push is seen follows from how the `Buf` is held
 
 It does not, any more — **a `Buf` is a reference, so every way of holding one holds the same buffer:**

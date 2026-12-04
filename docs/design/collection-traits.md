@@ -417,20 +417,22 @@ In-place algorithms take **a slice**, and every contiguous container reaches the
 no-capability promise. Read-only and merging algorithms take **any `Iterate`**, so they serve every
 container, the B-tree's cursors and the persistent ones included.
 
+**Shipped in 0.15**: every row below. The `Iterate` forms are provided members, as §4's are.
+
 | algorithm | signature (slice forms in `sysl.slices`) | container kinds |
 |---|---|---|
-| sort, unstable | `sort[T: Ord](xs: []T)`, `sort_by(xs, lt)`, `sort_by_key(xs, key)` | contiguous (exists, plus `_by_key`) |
+| sort, unstable | `sort[T: Ord](xs: []T)`, `sort_by(xs, lt)`, `sort_by_key(xs, key)` | contiguous |
 | sort, stable | `sort_stable(xs, scratch) -> bool`, `_by`, `_by_key` | contiguous; caller scratch kept. Allocating forms `sorted(xs) -> []T`, `Buf.sort_stable()` live in `sysl.buf` (Q9) |
-| binary search | `binary_search(xs, x) -> (bool, usize)`, `_by`, `_by_key`, `partition_point(xs, p) -> usize` | sorted contiguous (exists, plus two) |
+| binary search | `binary_search(xs, x) -> (bool, usize)`, `_by`, `_by_key`, `partition_point(xs, p) -> usize` | sorted contiguous |
 | partition | `partition(xs, p) -> usize` (in place, unstable, answers the split), `is_partitioned` | contiguous |
-| dedup | `dedup(xs) -> usize` (in place, answers the new length; `Buf.dedup()` truncates), `dedup_by(eq)`, `dedup_by_key` | contiguous; and `Iterate.dedup()` lazily for any sorted cursor |
-| reverse | `reverse(xs)` (exists) | contiguous; `rev()` lazily for `Back` |
-| rotate | `rotate_left(xs, k)`, `rotate_right(xs, k)` (three reversals; no allocation) | contiguous |
-| merge | `merge(a, b, out: []T) -> bool` (two sorted slices into storage the caller gives); `merge(a, b)` lazily over two `Iterate`s with `Item: Ord` | slice / any sorted cursor |
-| is_sorted | exists; plus `_by_key`; `Iterate.is_sorted` | contiguous / any |
-| min / max | `min(xs) -> Option[T]`, `max`, `_by`, `_by_key` beside the existing `min_index`/`max_index` | contiguous / any (`Iterate.min`) |
-| set operations | `union`, `intersection`, `difference`, `symmetric_difference` over two **sorted** `Iterate`s with `Item: Ord` (lazy merge-walks, `Item` from the left on ties) | any sorted cursor: sorted slices, B-tree sets |
-| includes | `is_subset(a, b)` over sorted cursors | any sorted cursor |
+| dedup | `dedup(xs) -> usize` (in place, answers the new length; `Buf.dedup()` truncates), `dedup_by(eq)`, `dedup_by_key` | contiguous; and `it.dedup()` lazily for any sorted cursor |
+| reverse | `reverse(xs)` | contiguous; `rev()` lazily for `Back` |
+| rotate | `rotate_left(xs, k)`, `rotate_right(xs, k)` (three reversals; no allocation; `k` past the length traps) | contiguous |
+| merge | `merge(a, b, out: []T) -> bool` (two sorted slices into storage the caller gives), `merge_by`; `a.merge(b)` lazily over two `Iterate`s with `Item: Ord` | slice / any sorted cursor |
+| is_sorted | `is_sorted`, `_by`, `_by_key`; `Iterate.is_sorted` | contiguous / any |
+| min / max | `min(xs) -> Option[T]`, `max`, `_by`, `_by_key` beside `min_index`/`max_index` (ties: first for `min`, last for `max`) | contiguous / any (`Iterate.min`) |
+| set operations | `a.union(b)`, `a.intersection(b)`, `a.difference(b)`, `a.symmetric_difference(b)` over two **sorted** `Iterate`s with `Item: Ord` (lazy merge-walks, `Item` from the left on ties, multiset counts) | any sorted cursor: sorted slices, B-tree sets |
+| includes | `a.is_subset(b)` over sorted cursors | any sorted cursor |
 
 Not proposed: `nth_element`/`select`, `next_permutation`, `shuffle` (that belongs in `sysl.rand`),
 heap operations on a bare slice (`Heap` is the API).
