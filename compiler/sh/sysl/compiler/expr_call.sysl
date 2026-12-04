@@ -3058,6 +3058,14 @@ private default_named(fields: Buf[Param], name: string) -> Expr
     panic("a defaulted field is in its declaration")
 end default_named
 
+// **A declared type that was itself refused is quiet at every call.** A parameter or field whose type
+// names something undefined resolves to a type with a hole in it, and an argument can never agree with
+// a hole -- so each call would add a second complaint, spelling the hole as `?`, to the one at the
+// declaration, which is the line the reader has to change. Only once something has been refused, so a
+// hole that has no complaint behind it still stops the program.
+private refused_type_in(cx: &Analyzer, declared: Type) -> bool =
+    mentions_unknown(declared) && cx.an.complaints() > 0
+
 // The same as `refused_argument`, for the values a constructor or a variant was given: `None` where
 // every one is what its field declared, and otherwise the node with no type to disagree with.
 refused_field(cx: &Analyzer, span: Span, shown: string, fields: Buf[(string, Type)],
@@ -3070,7 +3078,7 @@ refused_field(cx: &Analyzer, span: Span, shown: string, fields: Buf[(string, Typ
     for i in 0..<ts.len()
         val got = texpr_type(ts[i])
 
-        if disagree(got, fields[i].1) then
+        if disagree(got, fields[i].1) && !refused_type_in(cx, fields[i].1) then
             // Where `fields` is every field of a struct in its declared order, each is quoted as the
             // struct's declaration wrote it.
             val wanted = every_field_of.and_then(d -> field_spelling(cx, d, int(i), fields[i].1))
@@ -3725,7 +3733,7 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         if gone.is_some() then return cx.err(span, tombstone_refusal(gone.unwrap()))
 
         // A name nothing declares is missing whatever the types, so an uncalled generic is told too.
-        return cx.err_whatever_the_types(span, s"undefined function '$written'")
+        return cx.err_whatever_the_types(span, undefined_function_message(written))
 
     // **A name written out in full is held to the same reach as a bare one.** The set a written
     // module path answers with is filed under a key rather than offered by a scope, so nothing on
@@ -4619,7 +4627,7 @@ refused_argument(cx: &Analyzer, span: Span, quoted: string, params: Buf[Param],
                 if disagree(got, wants[i]) && !report then
                     return Some(cx.err(e.span, "argument disagrees"))
 
-                if disagree(got, wants[i])
+                if disagree(got, wants[i]) && !refused_type_in(cx, wants[i])
                     val at = misfit_literal(ts[i], wants[i]).map(l -> l.span).unwrap_or(e.span)
 
                     // The parameter is quoted as its declaration wrote it where the caller can vouch

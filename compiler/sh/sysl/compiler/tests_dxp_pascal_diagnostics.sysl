@@ -1,0 +1,391 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+
+// The diagnostics a first program in sysl most often meets, each told what to write instead: a name
+// from another language that has no function here, a refused type that is not told again at every
+// call, an operator or a comma in the wrong place, a literal that does not fit, an assertion over an
+// `Option`, a redundant `Eq`, and a path written with its package's name in front.
+//
+// **Each is checked as a pair**: the refusal with its hint, and the nearest program that must NOT be
+// given the hint.
+
+private dxp_ready() -> bool
+    std_root() match
+        Err(_) ->
+            print("skipped: the standard module's source is not on this machine")
+            false
+        Ok(_) -> true
+
+// What a program is told, as one line per complaint: `error: message` where it was refused, and
+// `warning: message (line:col)` where it was built.
+private dxp_report(text: string) -> string
+    var units: Buf[Program] = buf()
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(found) -> units = found
+
+    units.push(parse(source_of("main.sysl", text)).program)
+
+    val done = analyze_bodies(units, host_target())
+    var out = ""
+
+    for item in done.reported
+        if item.src.name == "main.sysl" then out = out + s"error: ${item.diag.message}\n"
+
+    for item in done.an.warnings()
+        if item.src.name == "main.sysl"
+            val at = item.src.locate(item.diag.span.start)
+
+            out = out + s"warning: ${item.diag.message} (${at.line}:${at.col})\n"
+
+    out
+end dxp_report
+
+// The message of the first thing a file that will not parse is told.
+private dxp_parse(text: string) -> string = pf_err(text)
+
+// -- `ignore` has no function here ----------------------------------------------------------------
+
+@test("a call of 'ignore' is told to write '_ = value'")
+dxp_ignore_is_told_the_discard()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("val r = 5\nignore(r)\n"),
+              "2:1 undefined function 'ignore' — to discard a value, write '_ = value'\n")
+
+@test("and another undefined function is not given that advice")
+dxp_another_undefined_function_has_no_hint()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("val r = 5\ndiscard(r)\n"), "2:1 undefined function 'discard'\n")
+
+@test("a function the program names 'ignore' is an ordinary one")
+dxp_a_declared_ignore_is_ordinary()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("ignore(n: int) -> int = n\n\nprint(ignore(1))\n"), "")
+
+// -- a refused type is not told again at every call -----------------------------------------------
+
+private dxp_hole_method() -> string = raw"""
+    struct S
+        n: int
+
+    impl S
+        digits(*self, into: *StrBuilder) = ()
+
+    var s = S(1)
+    var b = 0
+
+    s.digits(&b)
+    s.digits(&b)
+    """
+
+@test("a method parameter of an unknown type is refused once, not at each call")
+dxp_a_method_parameter_of_an_unknown_type()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags(dxp_hole_method()), "5:26 unknown type 'StrBuilder'\n")
+
+@test("a function parameter of an unknown type is refused once")
+dxp_a_function_parameter_of_an_unknown_type()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("f(into: *StrBuilder) = ()\n\nvar b = 0\nf(&b)\nf(&b)\n"),
+              "1:10 unknown type 'StrBuilder'\n")
+
+@test("a field of an unknown type is refused once, not at each construction")
+dxp_a_field_of_an_unknown_type()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("struct S\n    out: *StrBuilder\n\nvar b = 0\nval x = S(&b)\nval y = S(&b)\nprint(x.out == y.out)\n"),
+              "2:11 unknown type 'StrBuilder'\n")
+
+@test("an unknown type nested in a parameter's type is just as quiet")
+dxp_an_unknown_type_nested_in_a_parameter()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("f(xs: []Nope) = ()\n\nvar b = 0\nf(&b)\n"), "1:9 unknown type 'Nope'\n")
+
+@test("a parameter of a KNOWN type still refuses the wrong argument, and never prints a '?'")
+dxp_a_known_parameter_still_refuses()
+    if !dxp_ready() then return
+
+    val said = isc_diags("f(into: *int) = ()\n\nvar b = 'x'\nf(&b)\n")
+
+    assert(said.contains("'into' of 'f' is *int, but"), said)
+    assert(!said.contains("?"), said)
+
+@test("a known parameter beside an unknown one is still held to its type")
+dxp_a_known_parameter_beside_an_unknown_one()
+    if !dxp_ready() then return
+
+    val said = isc_diags("f(a: int, into: *Nope) = ()\n\nvar b = 0\nf(\"x\", &b)\n")
+
+    assert_eq(said, "1:18 unknown type 'Nope'\n")
+
+// -- an operator at the start of a line -----------------------------------------------------------
+
+private dxp_continues() -> string = "an operator that continues a line goes at the END of the line above"
+
+@test("a line starting with '+' is told the operator goes at the end of the line above")
+dxp_a_plus_at_the_start_of_a_line()
+    assert(dxp_parse("val s = \"a\"\n    + \"b\"\nprint(s)\n").contains(dxp_continues()),
+           dxp_parse("val s = \"a\"\n    + \"b\"\nprint(s)\n"))
+
+@test("and so is '&&', '==' and '<<'")
+dxp_other_operators_at_the_start_of_a_line()
+    assert(dxp_parse("val s = true\n    && false\n").contains(dxp_continues()))
+    assert(dxp_parse("val s = 1\n    == 2\n").contains(dxp_continues()))
+    assert(dxp_parse("val s = 1\n    << 2\n").contains(dxp_continues()))
+
+@test("a statement-position operator that is not first on its line is not told that")
+dxp_an_operator_inside_a_line_is_not_told()
+    val said = dxp_parse("val s = 1 + / 2\n")
+
+    assert_eq(said, "expression expected")
+
+@test("the operator at the end of the line is the form that works")
+dxp_the_operator_at_the_end_works()
+    assert_eq(dxp_parse("val s = \"a\" +\n    \"b\"\nprint(s)\n"), "")
+
+// -- alternatives are separated by '|' ------------------------------------------------------------
+
+private dxp_alternatives() -> string = "'->' expected — the alternatives of an arm are separated by '|', as in 'A | B -> …'"
+
+@test("a comma between an arm's alternatives is told to use '|'")
+dxp_a_comma_between_alternatives()
+    assert_eq(dxp_parse("enum E\n    A\n    B\n    C\n\nval n = E.A match\n    A, B -> 1\n    C -> 2\n"),
+              dxp_alternatives())
+
+@test("and the position is the comma")
+dxp_the_comma_is_the_position()
+    val text = "enum E\n    A\n    B\n\nval n = E.A match\n    A, B -> 1\n    _ -> 2\n"
+
+    assert_eq(pf_at(text), "6:6")
+
+@test("'|' is the spelling that parses")
+dxp_a_bar_between_alternatives_parses()
+    assert_eq(dxp_parse("enum E\n    A\n    B\n    C\n\nval n = E.A match\n    A | B -> 1\n    C -> 2\n"), "")
+
+@test("a tuple pattern's comma is not told anything")
+dxp_a_tuple_pattern_comma_parses()
+    assert_eq(dxp_parse("val n = (1, 2) match\n    (a, b) -> a + b\n"), "")
+
+@test("a missing arrow after one pattern is still just an arrow expected")
+dxp_a_missing_arrow_is_plain()
+    assert_eq(dxp_parse("val n = 1 match\n    1 2\n"), "'->' expected")
+
+// -- an unterminated string -----------------------------------------------------------------------
+
+private dxp_unterminated() -> string =
+    "unterminated string literal — a string ends on the line it begins on; one over several lines is " +
+    "written between '\"\"\"' delimiters, its text starting on the line after the opening one"
+
+@test("a string that runs to the end of its line says how to write one over several lines")
+dxp_an_unterminated_string()
+    assert_eq(dxp_parse("val s = \"abc\nprint(s)\n"), dxp_unterminated())
+
+@test("a byte string and a C string say the same")
+dxp_an_unterminated_byte_string()
+    assert_eq(dxp_parse("val s = b\"abc\nprint(1)\n"), dxp_unterminated())
+    assert_eq(dxp_parse("val s = c\"abc\nprint(1)\n"), dxp_unterminated())
+
+@test("an interpolated string says the same")
+dxp_an_unterminated_interpolated_string()
+    assert_eq(dxp_parse("val n = 1\nval s = s\"abc $n\nprint(1)\n"), dxp_unterminated())
+
+@test("a text block that never closes is still a text block that never closes")
+dxp_an_unterminated_text_block()
+    assert_eq(dxp_parse("val s = \"\"\"\n    abc\n"), "unterminated text block")
+
+// -- a literal that does not fit ------------------------------------------------------------------
+
+@test("a literal beside an 'int' that needs 32 unsigned bits is told what it fits")
+dxp_a_literal_beside_an_int()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("val n = 5\nif n > 0xFFFFFFFF then print(1)\n"),
+              "2:8 the literal 4294967295 does not fit int — it fits 'u32' and 'long'; convert the " +
+              "other operand to one of them ('u32(n)'), or write the literal with a suffix ('4294967295u32')\n")
+
+@test("a literal beside a byte is told the wider types")
+dxp_a_literal_beside_a_byte()
+    if !dxp_ready() then return
+
+    val said = isc_diags("val b: u8 = 100\nval z = b + 300\n")
+
+    assert(said.contains("the literal 300 does not fit u8 — it fits 'i16' and 'u16'"), said)
+
+@test("a negative literal is told only the signed types that hold it")
+dxp_a_negative_literal()
+    if !dxp_ready() then return
+
+    val said = isc_diags("val b: i8 = 1\nval z = b + -200\n")
+
+    assert(said.contains("the literal -200 does not fit i8 — it fits 'i16' and 'int'"), said)
+
+@test("a literal no 64-bit type holds is told nothing about types")
+dxp_a_literal_beyond_64_bits()
+    if !dxp_ready() then return
+
+    val said = isc_diags("val n = 5\nif n > 0xFFFFFFFFFFFFFFFFF then print(1)\n")
+
+    assert(said.contains("does not fit"), said)
+    assert(!said.contains("it fits"), said)
+
+@test("a declared type's own refusal is not given the operand advice")
+dxp_a_declared_type_has_no_advice()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("val x: u8 = 300\n"), "1:13 the literal 300 does not fit u8\n")
+
+@test("the shown suggestions are programs that build")
+dxp_the_suggestions_build()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags("val n = 5\nif u32(n) > 0xFFFFFFFF then print(1)\n"), "")
+    assert_eq(isc_diags("val n = 5\nif n > 4294967295i64 then print(1)\n"), "")
+
+// -- assert_eq over an Option ---------------------------------------------------------------------
+
+private dxp_option_payload() -> string = "struct P\n    x: int\n\nop_info(b: int) -> Option[P] = None\n"
+
+@test("assert_eq of an Option whose payload is not Eq says to write assert(x.is_none())")
+dxp_assert_eq_over_an_option()
+    if !dxp_ready() then return
+
+    val said = isc_diags(dxp_option_payload() + "assert_eq(op_info(255), None)\n")
+
+    assert(said.contains("to check for None, write 'assert(x.is_none())'"), said)
+
+@test("assert_eq of a type that is not an Option is not told that")
+dxp_assert_eq_over_another_type()
+    if !dxp_ready() then return
+
+    val said = isc_diags("struct P\n    x: int\n\nassert_eq(P(1), P(1))\n")
+
+    assert(said.contains("does not"), said)
+    assert(!said.contains("is_none"), said)
+
+@test("and the advice is a program that builds")
+dxp_the_option_advice_builds()
+    if !dxp_ready() then return
+
+    assert_eq(isc_diags(dxp_option_payload() + "assert(op_info(255).is_none())\n"), "")
+
+// -- a simple enum is already Eq ------------------------------------------------------------------
+
+private dxp_eq_warning() -> string = "a simple enum is already 'Eq' — no variant of it carries anything"
+
+@test("deriving Eq on a simple enum is a warning, and the program builds")
+dxp_eq_on_a_simple_enum_is_a_warning()
+    if !dxp_ready() then return
+
+    val said = dxp_report("enum Form derives Eq, Display\n    A\n    B\n\nprint(Form.A == Form.B, Form.A)\n")
+
+    assert(said.contains("warning: " + dxp_eq_warning()), said)
+    assert(!said.contains("error:"), said)
+
+@test("the enum is Eq anyway, and the other traits of the clause are still written")
+dxp_the_enum_is_eq_and_displays()
+    if !dxp_ready() then return
+
+    val said = dxp_report("enum Form derives Eq, Ord, Display\n    A\n    B\n\n" +
+                          "print(Form.A == Form.A, Form.A < Form.B, Form.B)\n")
+
+    assert(!said.contains("error:"), said)
+
+@test("the warning is at the word 'Eq'")
+dxp_the_warning_is_at_the_word()
+    if !dxp_ready() then return
+
+    val said = dxp_report("enum Form derives Eq\n    A\n    B\n")
+
+    assert(said.contains("(1:19)"), said)
+
+@test("an enum with a payload derives Eq without a word said")
+dxp_a_data_enum_derives_eq_quietly()
+    if !dxp_ready() then return
+
+    assert_eq(dxp_report("enum Shape derives Eq\n    Dot\n    Round(r: int)\n\nprint(Dot == Dot)\n"), "")
+
+@test("a struct derives Eq without a word said")
+dxp_a_struct_derives_eq_quietly()
+    if !dxp_ready() then return
+
+    assert_eq(dxp_report("struct P derives Eq\n    x: int\n\nprint(P(1) == P(1))\n"), "")
+
+@test("naming Eq twice on a simple enum is still told about the second")
+dxp_eq_named_twice()
+    if !dxp_ready() then return
+
+    val said = dxp_report("enum Form derives Eq, Eq\n    A\n    B\n")
+
+    assert_eq(said.count_of("warning: " + dxp_eq_warning()), 2, said)
+
+// -- a path written with its package's name in front ----------------------------------------------
+
+private dxp_out(files: Buf[(string, string, string)]) -> string
+    val root = im_write(files)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    remove_dir_all(root).unwrap_or(())
+    "built"
+end dxp_out
+
+private dxp_with_geom(main: string) -> Buf[(string, string, string)]
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", main))
+    fs.push(("geom", "g.sysl", "module geom\ntwice(n: int) -> int = n * 2\n"))
+    fs
+end dxp_with_geom
+
+@test("an import led by the package's own name is told the path without it")
+dxp_a_path_led_by_the_package_name()
+    if im_can_run() then return
+
+    val said = dxp_out(dxp_with_geom("import probe.geom.twice\nprint(twice(1))\n"))
+
+    assert(said.contains("no module is called 'probe.geom.twice', and nothing declares it — did you mean 'geom.twice'?"), said)
+
+@test("a wildcard import and a selector list are told the same")
+dxp_a_wildcard_and_a_selector_led_by_the_package_name()
+    if im_can_run() then return
+
+    val wild = dxp_out(dxp_with_geom("import probe.geom.*\nprint(twice(1))\n"))
+    val chosen = dxp_out(dxp_with_geom("import probe.geom.{twice}\nprint(twice(1))\n"))
+
+    assert(wild.contains("did you mean 'geom'?"), wild)
+    assert(chosen.contains("did you mean 'geom'?"), chosen)
+
+@test("a path whose tail is no module either is not given a suggestion")
+dxp_a_path_that_leads_nowhere()
+    if im_can_run() then return
+
+    val said = dxp_out(dxp_with_geom("import probe.nope.twice\nprint(1)\n"))
+
+    assert(said.contains("no module is called"), said)
+    assert(!said.contains("did you mean"), said)
+
+@test("the suggested spelling builds")
+dxp_the_suggested_path_builds()
+    if im_can_run() then return
+
+    assert_eq(dxp_out(dxp_with_geom("import geom.twice\nprint(twice(1))\n")), "built")
