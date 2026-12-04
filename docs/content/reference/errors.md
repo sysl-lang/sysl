@@ -174,6 +174,34 @@ propagates with `?`, and `ok` converts the other way when the reason no longer m
 whether or not it is needed, which is right for a constant and wrong for anything that reads a file
 or builds a string.
 
+**`take` and `replace` move a value out of a place.** They are `*self` members of `Option`, so they
+write the place they are called on: `slot.take()` answers what the place held and leaves `None`, and
+`slot.replace(x)` puts `Some(x)` and answers what was there. What comes back is a value, so a `match`
+over it owns what it binds, no count is taken for the move, and the slot is already empty inside the
+arms. That is the spelling for "match the slot, clear it, then use what was in it", which a `match` over
+the slot itself refuses (`reference/memory.md`, a pattern over a place names what it holds).
+
+```sysl
+struct Stack
+    top: Option[int]
+
+    swap_in(*self, n: int) -> int = self.top.replace(n) match
+        Some(old) -> old
+        None -> -1
+
+main()
+    var s = Stack(Some(1))
+    var o = Some("ab")
+
+    print(s.swap_in(2), s.swap_in(3), s.top.take(), s.top.take())
+    print(o.take(), o)
+```
+
+```output
+1 2 Some(3) None
+Some(ab) None
+```
+
 **`?` converts between error types through [`From`](#a-converts-through-from)**, so `map_err` is for
 a transformation the type system does not know about, such as rewording a message or renumbering a
 code, rather than for joining two layers of a program. Where the two error types are not related by
