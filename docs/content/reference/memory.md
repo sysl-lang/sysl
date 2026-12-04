@@ -5499,7 +5499,10 @@ print(s.pop())
 
 A write after the name's last use is free, and a read inside the write's own value comes before it: the
 same `pop` reading `r.n` first, or keeping a reference of its own with `val kept = r`, is accepted. Only
-the name the pattern bound is held to the rule; a copy of it is a holder.
+the name the pattern bound is held to the rule; a copy of it is a holder. **Where the place is an
+`Option`, `match self.top.take()` is the one-call way out**: `take` answers what the place held and leaves
+`None`, so the scrutinee is a value, the pattern owns what it binds, and the arm may write `self.top` and
+use `r` after (`Option.take` and `replace`, in [Errors](errors.md#the-members)).
 
 ```sysl
 struct Node
