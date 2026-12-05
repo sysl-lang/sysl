@@ -1,0 +1,180 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+
+// A contract clause is code that runs around the body, and a clause that fails ends the program with
+// the runtime's report, which calls nothing of the program's. A function whose body reads only, and
+// whose clauses read only, is as inert (`borrowing.sysl`'s `inert_callees`) as the same function
+// without them: `--explain-borrows` does not add "but its body may write or release", and its caller
+// takes no count of its own for a place it hands over. A clause that calls something writing, or a
+// body that writes, is still not inert and still says so.
+
+private gci_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the library is not on this machine")
+        return false
+
+    true
+end gci_ready
+
+// A ring of strings (so a count could be taken) whose `peek` carries `clauses` (lines of a contract,
+// body lines) and the declarations `extra` stands before it.
+private gci_program(extra: string, head: string, body: string) -> string
+    s"""
+$extra
+struct Ring
+    elems: []string
+    count: usize
+$head
+    peek(self, i: usize) -> string
+$body
+
+main()
+    var b = ["a", "b", "c"]
+    val r = Ring(b[0..<3], 3)
+    print(r.peek(usize(sysl.process.pid()) % 3))
+"""
+
+// What one `emit-llvm --explain-borrows` printed about `Ring.peek`, without the file it names.
+private gci_line(text: string) -> string
+    if !gci_ready() then return ""
+
+    val root = make_temp_dir("sysl-gci").unwrap()
+    val file = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(file, text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    var notes: Buf[string] = buf()
+    val noted = &notes
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("emit-llvm")
+    args.push("--explain-borrows")
+    args.push(file)
+    run_cli_noted(args.view(), (line) -> sink.push(line), (line) -> noted.push(line))
+    remove_dir_all(root).unwrap_or(())
+
+    for item in notes
+        if item.contains("'Ring.peek'") then return item[file.len + 1..<item.len]
+
+    s"no line for Ring.peek in: $notes"
+end gci_line
+
+// The count operations in `main`'s unoptimized body: retains and releases the caller itself makes.
+private gci_main_ops(text: string) -> usize
+    if !gci_ready() then return 0
+
+    val root = make_temp_dir("sysl-gci").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, "0") match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && line.contains("@$$main(") then inside = true
+
+        if inside
+            if line == "}" then break
+
+            b.push(line)
+            b.push_char('\n')
+
+    val f = b.finish()
+
+    assert(f.starts_with("define"), out)
+    f.count_of("call void @arc.retain") + f.count_of("call void @arc.release")
+end gci_main_ops
+
+private gci_plain() -> string = gci_program("", "", "        self.elems[i]")
+
+private gci_borrowed(line: string)
+    if !gci_ready() then return
+
+    assert(line.contains("answers a place of 'self': self.elems[_]"), line)
+    assert(!line.contains("but its body may write or release"), line)
+
+private gci_refused(line: string)
+    if !gci_ready() then return
+
+    assert(line.contains("answers a place of 'self': self.elems[_], but its body may write or release"), line)
+
+@test("the function without a clause is the control: borrowed")
+gci_control()
+    gci_borrowed(gci_line(gci_plain()))
+
+@test("a require does not stop the answer being borrowed, nor the caller taking no count")
+gci_require()
+    val text = gci_program("", "", "        require i < self.count\n        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
+    assert(gci_main_ops(text) <= gci_main_ops(gci_plain()), "the caller took a count of its own for what it handed over")
+
+@test("an ensure over result does not either")
+gci_ensure()
+    val text = gci_program("", "", "        ensure result.len < 100\n        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
+    assert(gci_main_ops(text) <= gci_main_ops(gci_plain()), "the caller took a count of its own for what it handed over")
+
+@test("a require and an ensure together")
+gci_both()
+    val text = gci_program("", "", "        require i < self.count\n        ensure result.len < 100\n        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
+    assert(gci_main_ops(text) <= gci_main_ops(gci_plain()), "the caller took a count of its own for what it handed over")
+
+@test("a struct's invariant does not")
+gci_invariant()
+    val text = gci_program("", "    invariant count <= elems.len\n", "        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
+
+@test("an assert in the body does not")
+gci_assert()
+    val text = gci_program("", "", "        assert(i < self.count, \"in range\")\n        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
+    assert(gci_main_ops(text) <= gci_main_ops(gci_plain()), "the caller took a count of its own for what it handed over")
+
+@test("a clause that calls a function which only reads leaves it borrowed")
+gci_reading_call()
+    val text = gci_program("within(i: usize, n: usize) -> bool = i < n\n", "", "        require within(i, self.count)\n        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
+    assert(gci_main_ops(text) <= gci_main_ops(gci_plain()), "the caller took a count of its own for what it handed over")
+
+@test("a clause that calls a function which writes a global is still not inert")
+gci_writing_call()
+    val extra = "var hits: int = 0\n\nnoted(i: usize, n: usize) -> bool\n    hits += 1\n    i < n\n"
+    val text = gci_program(extra, "", "        require noted(i, self.count)\n        self.elems[i]")
+
+    gci_refused(gci_line(text))
+
+@test("a body that writes a global is still not inert, with or without a clause")
+gci_writing_body()
+    val extra = "var hits: int = 0\n"
+
+    gci_refused(gci_line(gci_program(extra, "", "        hits += 1\n        self.elems[i]")))
+    gci_refused(gci_line(gci_program(extra, "", "        require i < self.count\n        hits += 1\n        self.elems[i]")))
+
+@test("a clause reading the old value of a field leaves it borrowed")
+gci_old()
+    val text = gci_program("", "", "        ensure old(self.count) == self.count\n        self.elems[i]")
+
+    gci_borrowed(gci_line(text))
