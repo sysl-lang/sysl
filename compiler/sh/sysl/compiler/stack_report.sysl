@@ -17,9 +17,13 @@ import sysl.text.{join, split, Search}
 //
 //   - a cycle of calls reachable from the entry -- the depth is the recursion's, which no reading
 //     bounds (`@no_recursion` is how a program promises there is none);
-//   - a call through a pointer -- a trait object, a `&Fn` closure, a function pointer -- whose target
-//     the text does not name, in a body that did not say what such a call needs (`@stack(calls: m)`);
+//   - a call through a function pointer whose target the text does not name, in a body that did
+//     not say what such a call needs (`@stack(calls: m)`);
 //   - a frame sized at run time, which the back end reports as dynamic.
+//
+// **A call through a trait object or a `&Fn` closure is not one of them**: the tables the program
+// laid down for the trait -- the closure tables for a `&Fn` -- name every body it can arrive at, and
+// the deepest of those is its bound.
 //
 // **A C function's frame is not known** -- its code is not in the text -- so it is counted as
 // nothing, and the answer names every C function it reaches.
@@ -50,21 +54,30 @@ struct StackFacts
     assumed: Map[string, u64]
     refused: Map[string, string]
 
+    // The functions a call through a pointer can arrive at, where every such call is one through a
+    // trait's table: each implementation the program holds of the slot it calls. A function filed
+    // here needs no `@stack(calls: m)` for those calls.
+    targets: Map[string, Buf[string]]
+
+    // The written text's facts, asked of an implementation the optimized text no longer defines.
+    behind: Option[&StackFacts]
+
     done: Buf[Option[Depth]]
     on_stack: Buf[bool]
 end StackFacts
 
 // The graph of one text and the frames of the `.su` file, with what each function's calls through a
-// pointer are taken to need.
+// pointer are taken to need and can arrive at.
 private stack_facts(ir: string, frames: Map[string, (u64, bool)], assumed: Map[string, u64],
-                    refused: Map[string, string]) -> &StackFacts
+                    refused: Map[string, string], targets: Map[string, Buf[string]],
+                    behind: Option[&StackFacts]) -> &StackFacts
     val fns = ir_calls_of(ir)
     var index: Map[string, usize] = map()
 
     for i in 0..<fns.len()
         index.put(fns[i].name, i)
 
-    val facts: &StackFacts = StackFacts(fns, index, frames, assumed, refused, buf(), buf())
+    val facts: &StackFacts = StackFacts(fns, index, frames, assumed, refused, targets, behind, buf(), buf())
 
     for _ in 0..<fns.len()
         facts.done.push(None)
@@ -97,18 +110,76 @@ struct StackAnalysis
     written: &StackFacts
 end StackAnalysis
 
-stack_analysis(written_ir: string, usage: StackUsage, assumed: Buf[(string, u64)]) -> &StackAnalysis
+//
+// **A call through a trait object is bounded by the deepest implementation the program holds**:
+// `sites` names, for each function whose calls through a pointer are all through a trait's table, the
+// tables and slots they call (`stack_sites`), and the text says which function each table holds at
+// that slot -- the adapter where there is one, whose frame then counts too.
+stack_analysis(written_ir: string, usage: StackUsage, assumed: Buf[(string, u64)],
+               sites: Buf[(string, Buf[(string, int)])]) -> &StackAnalysis
     val frames = frames_of(usage.su, usage.source)
     var taken: Map[string, u64] = map()
 
     for item in assumed
         taken.put(item.0, item.1)
 
-    val written = stack_facts(written_ir, frames, taken, map())
+    val written = stack_facts(written_ir, frames, taken, map(), slot_targets(written_ir, sites), None)
     val reach = pointer_bounds(written)
 
-    StackAnalysis(stack_facts(usage.optimized, frames, reach.0, reach.1), written)
+    StackAnalysis(stack_facts(usage.optimized, frames, reach.0, reach.1, reach.2, Some(written)), written)
 end stack_analysis
+
+// For each function `sites` names, the functions its tables hold at the slots it calls, read off the
+// text's table constants.
+private slot_targets(ir: string, sites: Buf[(string, Buf[(string, int)])]) -> Map[string, Buf[string]]
+    var wanted: Map[string, Buf[string]] = map()
+
+    for item in sites
+        for site in item.1
+            wanted.put(site.0, buf())
+
+    for line in lines_of(ir)
+        if !line.starts_with("@") then continue
+
+        val name = symbol_after(line, 0)
+
+        if wanted.get(name).is_some() then wanted.put(name, table_entries(line))
+
+    var out: Map[string, Buf[string]] = map()
+
+    for item in sites
+        var targets: Buf[string] = buf()
+
+        for site in item.1
+            val entries = wanted.get(site.0).unwrap_or(buf())
+
+            if usize(site.1) < entries.len() && entries[usize(site.1)] != "" &&
+               !holds_string(targets, entries[usize(site.1)]) then
+                targets.push(entries[usize(site.1)])
+
+        out.put(item.0, targets)
+
+    out
+end slot_targets
+
+// The functions a table constant holds, slot by slot -- `{ i64 <id>, [n x ptr] [ptr @a, ptr @b] }` --
+// with an empty name for a slot that holds no function.
+private table_entries(line: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val open = line.index_of("x ptr] [")
+
+    if open.is_none() then return out
+
+    val from = open.unwrap() + 8
+    val close = line[from..<line.len].index_of("]").unwrap_or(line.len - from)
+
+    for part in split(line[from..<from + close], ", ")
+        val at = part.index_of("@")
+
+        out.push(if at.is_some() then symbol_after(part, at.unwrap()) else "")
+
+    out
+end table_entries
 
 // The deepest stack a call of one symbol can need, or nothing where neither text defines it.
 depth_of_symbol(an: &StackAnalysis, symbol: string) -> Option[Depth]
@@ -117,71 +188,110 @@ depth_of_symbol(an: &StackAnalysis, symbol: string) -> Option[Depth]
 
         if at.is_none() then continue
 
-        var stack: Buf[usize] = buf()
+        var stack: Buf[(usize, bool)] = buf()
 
-        return Some(depth_of(facts, at.unwrap(), &stack))
+        return Some(depth_of(facts, at.unwrap(), false, &stack))
 
     None
 end depth_of_symbol
 
+// What the calls through a pointer anywhere one function reaches come to: whether each is bounded, the
+// most any `@stack(calls: m)` among them said, why one is not, and every implementation the ones
+// through a trait's table can arrive at.
+struct PointerReach
+    bounded: bool
+    said: Option[u64]
+    why: string
+    targets: Buf[string]
+end PointerReach
+
 // For each function of the written text, the most a call through a pointer anywhere it reaches is
-// said to need -- or, where one of them said nothing, why there is no bound.
-private pointer_bounds(written: &StackFacts) -> (Map[string, u64], Map[string, string])
-    var memo: Buf[Option[(bool, u64, string)]] = buf()
+// said to need and the implementations such a call can arrive at -- or, where one of them is neither
+// said nor through a trait's table, why there is no bound.
+private pointer_bounds(written: &StackFacts) -> (Map[string, u64], Map[string, string], Map[string, Buf[string]])
+    var memo: Buf[Option[PointerReach]] = buf()
     var on_stack: Buf[bool] = buf()
 
     for _ in 0..<written.fns.len()
         memo.push(None)
         on_stack.push(false)
 
-    var bounded: Map[string, u64] = map()
+    var said: Map[string, u64] = map()
     var refused: Map[string, string] = map()
+    var targets: Map[string, Buf[string]] = map()
 
     for i in 0..<written.fns.len()
         val b = pointer_bound(written, i, &memo, &on_stack)
+        val name = written.fns[i].name
 
-        if b.0 then bounded.put(written.fns[i].name, b.1) else refused.put(written.fns[i].name, b.2)
+        if !b.bounded
+            refused.put(name, b.why)
+            continue
+        end if
 
-    (bounded, refused)
+        if b.said.is_some() then said.put(name, b.said.unwrap())
+
+        targets.put(name, b.targets)
+
+    (said, refused, targets)
 end pointer_bounds
 
-private pointer_bound(w: &StackFacts, i: usize, memo: *Buf[Option[(bool, u64, string)]],
-                      on_stack: *Buf[bool]) -> (bool, u64, string)
+private pointer_bound(w: &StackFacts, i: usize, memo: *Buf[Option[PointerReach]], on_stack: *Buf[bool]) -> PointerReach
     if memo[i].is_some() then return memo[i].unwrap()
 
     // A cycle adds no call through a pointer that the way into it did not already meet.
-    if on_stack[i] then return (true, 0, "")
+    if on_stack[i] then return PointerReach(true, None, "", buf())
 
     val f = w.fns[i]
-    var out: (bool, u64, string) = (true, 0, "")
+    val key = assumed_key(f.name)
+    var bounded = true
+    var said: Option[u64] = None
+    var why = ""
+    var targets: Buf[string] = buf()
 
     if f.indirect
-        out = w.assumed.get(assumed_key(f.name)) match
-            Some(m) -> (true, m, "")
-            None -> (false, 0, unsaid_pointer(f.name))
+        said = w.assumed.get(key)
+
+        w.targets.get(key) match
+            Some(own) ->
+                for item in own
+                    targets.push(item)
+            None ->
+                if said.is_none()
+                    bounded = false
+                    why = unsaid_pointer(f.name)
     end if
 
     on_stack[i] = true
 
     for callee in f.calls
-        if !out.0 then break
+        if !bounded then break
 
         w.index.get(callee) match
             Some(j) ->
                 val b = pointer_bound(w, j, memo, on_stack)
 
-                if !b.0 then out = b
-                elif b.1 > out.1 then out = (true, b.1, "")
+                if !b.bounded
+                    bounded = false
+                    why = b.why
+                else
+                    if b.said.is_some() && (said.is_none() || b.said.unwrap() > said.unwrap()) then said = b.said
+
+                    for item in b.targets
+                        if !holds_string(targets, item) then targets.push(item)
             None -> ()
 
     on_stack[i] = false
+
+    val out = PointerReach(bounded, said, why, targets)
+
     memo[i] = Some(out)
     out
 end pointer_bound
 
 private unsaid_pointer(symbol: string) -> string =
-    s"'${ir_display(symbol)}' calls through a pointer — a trait object, a '&Fn' closure or a function " +
-    "pointer — whose target is not known, and it says nothing with '@stack(calls: n)'"
+    s"'${ir_display(symbol)}' calls through a function pointer whose target is not known, and it says " +
+    "nothing with '@stack(calls: n)'"
 
 // The report for every entry, one line each.
 stack_report_text(an: &StackAnalysis, entries: Buf[(string, string)]) -> string
@@ -225,6 +335,7 @@ arrows_text(path: Buf[string]) -> string
     for item in path
         val step = if item.starts_with(PointerStep) then
             s"a call through a pointer, taken as ${item[PointerStep.len..<item.len]} bytes"
+        elif item.starts_with(TableStep) then s"'${ir_display(item[TableStep.len..<item.len])}' (through a trait object)"
         else s"'${ir_display(item)}'"
 
         // An export's thunk and the function it calls are two symbols with one name, and one step to a
@@ -251,7 +362,10 @@ end ir_display
 // **A remembered answer is sound to reuse** even though it was worked out with other functions on the
 // stack: a function that met one of them came back unbounded, and it is -- the cycle it met is
 // reachable from it.
-private depth_of(facts: &StackFacts, i: usize, stack: *Buf[usize]) -> Depth
+//
+// `through` says the call that arrived here was one through a trait's table, which the path and a
+// cycle's text say at the step it took.
+private depth_of(facts: &StackFacts, i: usize, through: bool, stack: *Buf[(usize, bool)]) -> Depth
     if facts.done[i].is_some() then return facts.done[i].unwrap()
 
     val f = facts.fns[i]
@@ -262,12 +376,13 @@ private depth_of(facts: &StackFacts, i: usize, stack: *Buf[usize]) -> Depth
         var from: usize = 0
 
         for j in 0..<stack.len()
-            if stack[j] == i then from = j
+            if stack[j].0 == i then from = j
 
+        // The step into the cycle's first function is the one that closes it, not the way in.
         for j in from..<stack.len()
-            cycle.push(facts.fns[stack[j]].name)
+            cycle.push(step_named(facts.fns[stack[j].0].name, j > from && stack[j].1))
 
-        cycle.push(f.name)
+        cycle.push(step_named(f.name, through))
         return Unbounded(s"'$name' recurses by the cycle ${arrows_text(cycle)}")
     end if
 
@@ -277,20 +392,26 @@ private depth_of(facts: &StackFacts, i: usize, stack: *Buf[usize]) -> Depth
 
     var best: u64 = 0
     var best_path: Buf[string] = buf()
+    var tables: Buf[string] = buf()
 
     if f.indirect
-        val taken = facts.assumed.get(assumed_key(f.name))
+        val key = assumed_key(f.name)
+        val taken = facts.assumed.get(key)
+        val reached = facts.targets.get(key)
 
-        if taken.is_none() then
-            return remembered(facts, i, Unbounded(facts.refused.get(assumed_key(f.name))
-                                                       .unwrap_or(unsaid_pointer(f.name))))
+        if facts.refused.get(key).is_some() || (taken.is_none() && reached.is_none()) then
+            return remembered(facts, i, Unbounded(facts.refused.get(key).unwrap_or(unsaid_pointer(f.name))))
 
-        best = taken.unwrap()
-        best_path.push(s"$PointerStep${taken.unwrap()}")
+        if taken.is_some()
+            best = taken.unwrap()
+            best_path.push(s"$PointerStep${taken.unwrap()}")
+        end if
+
+        if reached.is_some() then tables = reached.unwrap()
     end if
 
     facts.on_stack[i] = true
-    stack.push(i)
+    stack.push((i, through))
 
     var unknown: Buf[string] = buf()
     var answer: Option[Depth] = None
@@ -303,7 +424,7 @@ private depth_of(facts: &StackFacts, i: usize, stack: *Buf[usize]) -> Depth
             continue
         end if
 
-        depth_of(facts, j.unwrap(), stack) match
+        depth_of(facts, j.unwrap(), false, stack) match
             Unbounded(why) ->
                 answer = Some(Unbounded(why))
                 break
@@ -311,6 +432,29 @@ private depth_of(facts: &StackFacts, i: usize, stack: *Buf[usize]) -> Depth
                 if best_path.is_empty() || bytes > best
                     best = bytes
                     best_path = path
+
+                for item in more
+                    if !holds_string(unknown, item) then unknown.push(item)
+
+    // **Each implementation a call through a trait's table can arrive at is a callee too**, and the
+    // deepest of them sets the call's bound. One the optimized text no longer defines was inlined
+    // where the optimizer could see which table a call used, and its body still runs there, so it is
+    // asked of the written text, its callees' frames counted in full. One neither text defines is
+    // skipped.
+    for target in tables
+        if answer.is_some() then break
+
+        val reached = target_depth(facts, target, stack)
+
+        if reached.is_none() then continue
+
+        reached.unwrap() match
+            Unbounded(why) ->
+                answer = Some(Unbounded(s"'$name' calls '${ir_display(target)}' through a trait object, and $why"))
+            Bounded(bytes, path, more) ->
+                if best_path.is_empty() || bytes > best
+                    best = bytes
+                    best_path = through_path(path)
 
                 for item in more
                     if !holds_string(unknown, item) then unknown.push(item)
@@ -330,12 +474,47 @@ private depth_of(facts: &StackFacts, i: usize, stack: *Buf[usize]) -> Depth
     remembered(facts, i, Bounded(frame.0 + best, path, unknown))
 end depth_of
 
+// How deep an implementation a call through a trait's table arrived at can go: this text's answer, or
+// the written text's where this one no longer defines it.
+private target_depth(facts: &StackFacts, target: string, stack: *Buf[(usize, bool)]) -> Option[Depth]
+    val j = facts.index.get(target)
+
+    if j.is_some() then return Some(depth_of(facts, j.unwrap(), true, stack))
+
+    val behind = facts.behind
+
+    if behind.is_none() then return None
+
+    val k = behind.unwrap().index.get(target)
+
+    if k.is_none() then return None
+
+    var fresh: Buf[(usize, bool)] = buf()
+
+    Some(depth_of(behind.unwrap(), k.unwrap(), true, &fresh))
+end target_depth
+
 private remembered(facts: &StackFacts, i: usize, d: Depth) -> Depth
     facts.done[i] = Some(d)
     d
 
 // A step of a path that is a call through a pointer, taken as the bytes after it.
 private const PointerStep: string = "\t"
+
+// A step of a path that is a function a call through a trait's table arrived at, named after it.
+private const TableStep: string = "\n"
+
+private step_named(symbol: string, through: bool) -> string = if through then TableStep + symbol else symbol
+
+// A callee's path with its first step marked as arrived at through a trait's table.
+private through_path(path: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for k in 0..<path.len()
+        out.push(if k == 0 then step_named(path[k], true) else path[k])
+
+    out
+end through_path
 
 // The symbol an assumption is filed under: a function's own, which its owned body (`f.owned`) shares.
 assumed_key(symbol: string) -> string = if symbol.ends_with(".owned") then symbol[0..<symbol.len - 6] else symbol

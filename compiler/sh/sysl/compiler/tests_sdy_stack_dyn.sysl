@@ -1,0 +1,550 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.replace_all
+
+// `sysl stack` and `@stack(n)` across a call through a trait object (`reference/attributes.md §
+// @stack`): the call is bounded by the deepest implementation the program holds -- every table laid
+// down for the trait, read with `site_tables`, which the capability checks share.
+//
+// The axes: how many implementations (none, one, three, the deepest by its callees rather than its own
+// frame); where the slot sits (a table of two, the other slot deeper); what the deepest does (bounded,
+// a frame sized at run time, a cycle back into the caller, a recursion of its own); what else the body
+// says (`@stack(calls: m)` beside the tables, a `&Fn` call beside them); what the optimizer did
+// (inlined the call into its caller, removed an implementation); and in real programs, the forms that
+// reach a `*Writer` -- an `f"…"`, `.expect`, a `Display` and a `Debug` -- plus a generic
+// implementation at two instances and one written in another module. `-O0` keeps every frame where a
+// real program's numbers are compared; the higher levels are checked to pass, not to name a way.
+
+private sdy_says(text: string, part: string) -> bool = text.index_of(part).is_some()
+
+private sdy_check(said: string, part: string) = assert(sdy_says(said, part), said)
+
+// A `.su` line per function, as clang writes one.
+private sdy_su(rows: Buf[(string, int, string)]) -> string
+    var out = ""
+
+    for r in rows
+        out = out + s"x.ll:${r.0}\t${r.1}\t${r.2}\n"
+
+    out
+end sdy_su
+
+// The report on `main`, from a written and an optimized text, the frames, the tables each function's
+// calls through a pointer go through, and what `@stack(calls: m)` said.
+private sdy_line(written: string, optimized: string, rows: Buf[(string, int, string)],
+                 sites: Buf[(string, Buf[(string, int)])], assumed: Buf[(string, u64)]) -> string
+    var entries: Buf[(string, string)] = buf()
+
+    entries.push(("main", "main"))
+    stack_report_text(stack_analysis(written, StackUsage(sdy_su(rows), optimized, "x.ll"), assumed, sites), entries)
+end sdy_line
+
+// `run` called by `main`, calling through a pointer -- the shape every hand-written case shares.
+private const sdy_run: string =
+    "define i32 @main(i32 %a, ptr %b) {\n  %t = call i32 @run(ptr %b)\n  ret i32 0\n}\n" +
+    "define i32 @run(ptr %p) {\n  %f = load ptr, ptr %p\n  call void %f(ptr %p)\n  ret i32 0\n}\n"
+
+private sdy_fn(name: string) -> string = s"define void @$name(ptr %p) {\n  ret void\n}\n"
+
+private sdy_fn_calling(name: string, callee: string) -> string =
+    s"define void @$name(ptr %p) {\n  call void @$callee(ptr %p)\n  ret void\n}\n"
+
+// A table constant as the emitter lays one down: the type's identity, then the slots.
+private sdy_table(name: string, slots: Buf[string]) -> string
+    var items = ""
+
+    for k in 0..<slots.len()
+        if k > 0 then items = items + ", "
+
+        items = items + slots[k]
+
+    s"@$name = private constant { i64, [${slots.len()} x ptr] } { i64 7, [${slots.len()} x ptr] [$items] }\n"
+end sdy_table
+
+private sdy_slots(a: string, b: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push(a)
+    out.push(b)
+    out
+end sdy_slots
+
+private sdy_one_slot(a: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push(a)
+    out
+end sdy_one_slot
+
+// `run`'s calls are through `tables`, each at `slot`.
+private sdy_sites(tables: Buf[string], slot: int) -> Buf[(string, Buf[(string, int)])]
+    var at: Buf[(string, int)] = buf()
+
+    for t in tables
+        at.push((t, slot))
+
+    var out: Buf[(string, Buf[(string, int)])] = buf()
+
+    out.push(("run", at))
+    out
+end sdy_sites
+
+private sdy_frames() -> Buf[(string, int, string)]
+    var rows: Buf[(string, int, string)] = buf()
+
+    rows.push(("main", 16, "static"))
+    rows.push(("run", 32, "static"))
+    rows
+end sdy_frames
+
+// -- hand-written texts ----------------------------------------------------------------------------
+
+@test("one implementation: the call through the table is a call of it, and the way names it")
+sdy_one_impl()
+    val ir = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go")
+    var rows = sdy_frames()
+
+    rows.push(("A.go", 300, "static"))
+
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(sdy_one_slot("vt.Op.A"), 0), buf()),
+              "main: 348 bytes, by 'main' → 'run' → 'A.go' (through a trait object)")
+
+    // With no table named, the same call is the unknown pointer it always was.
+    sdy_check(sdy_line(ir, ir, rows, buf(), buf()), "main: unbounded — 'run' calls through a function pointer whose target")
+
+@test("three implementations: the deepest sets the bound, by what it calls and not by its own frame")
+sdy_three_impls()
+    val ir = sdy_run + sdy_table("vt.Op.A", sdy_slots("ptr @A.name", "ptr @A.go")) +
+             sdy_table("vt.Op.B", sdy_slots("ptr @B.name", "ptr @B.go")) +
+             sdy_table("vt.Op.C", sdy_slots("ptr @C.name", "ptr @C.go")) +
+             sdy_fn("A.name") + sdy_fn("B.name") + sdy_fn("C.name") +
+             sdy_fn("A.go") + sdy_fn("B.go") + sdy_fn_calling("C.go", "deep") + sdy_fn("deep")
+    var rows = sdy_frames()
+
+    rows.push(("A.go", 100, "static"))
+    rows.push(("B.go", 900, "static"))
+    rows.push(("C.go", 40, "static"))
+    rows.push(("deep", 2000, "static"))
+
+    // The other slot is far deeper, and no call goes through it.
+    rows.push(("B.name", 50000, "static"))
+
+    var tables: Buf[string] = buf()
+
+    tables.push("vt.Op.A")
+    tables.push("vt.Op.B")
+    tables.push("vt.Op.C")
+
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(tables, 1), buf()),
+              "main: 2088 bytes, by 'main' → 'run' → 'C.go' (through a trait object) → 'deep'")
+
+    // At the other slot, the other functions answer.
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(tables, 0), buf()),
+              "main: 50048 bytes, by 'main' → 'run' → 'B.name' (through a trait object)")
+
+@test("a trait no table implements: the call can arrive nowhere, and the bound is the frames alone")
+sdy_no_impl()
+    val ir = sdy_run
+    var at: Buf[(string, Buf[(string, int)])] = buf()
+
+    at.push(("run", buf()))
+
+    assert_eq(sdy_line(ir, ir, sdy_frames(), at, buf()), "main: 48 bytes, by 'main' → 'run'")
+
+@test("a slot holding no function and a quoted symbol are both read off the table")
+sdy_table_shapes()
+    val ir = sdy_run + sdy_table("vt.Op.Q", sdy_slots("ptr null", "ptr @\"Q.go\"")) + sdy_fn("Q.go")
+    var rows = sdy_frames()
+
+    rows.push(("Q.go", 8, "static"))
+
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(sdy_one_slot("vt.Op.Q"), 1), buf()),
+              "main: 56 bytes, by 'main' → 'run' → 'Q.go' (through a trait object)")
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(sdy_one_slot("vt.Op.Q"), 0), buf()),
+              "main: 48 bytes, by 'main' → 'run'")
+
+@test("an implementation that calls back into the caller is a cycle through the table, named as one")
+sdy_cycle_through_table()
+    val ir = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) +
+             "define void @A.go(ptr %p) {\n  %t = call i32 @run(ptr %p)\n  ret void\n}\n"
+
+    assert_eq(sdy_line(ir, ir, sdy_frames(), sdy_sites(sdy_one_slot("vt.Op.A"), 0), buf()),
+              "main: unbounded — 'run' calls 'A.go' through a trait object, and 'run' recurses by the cycle " +
+              "'run' → 'A.go' (through a trait object) → 'run'")
+
+@test("an implementation with no bound makes the call unbounded, naming that implementation")
+sdy_unbounded_impl()
+    val ir = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) +
+             sdy_table("vt.Op.B", sdy_one_slot("ptr @B.go")) + sdy_fn("A.go") + sdy_fn("B.go")
+    var rows = sdy_frames()
+
+    rows.push(("A.go", 16, "static"))
+    rows.push(("B.go", 16, "dynamic"))
+
+    var tables: Buf[string] = buf()
+
+    tables.push("vt.Op.A")
+    tables.push("vt.Op.B")
+
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(tables, 0), buf()),
+              "main: unbounded — 'run' calls 'B.go' through a trait object, and 'B.go' sizes its frame at run time")
+
+@test("'@stack(calls: m)' beside the tables: the deeper of the two is the bound")
+sdy_said_and_tables()
+    val ir = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go")
+    var assumed: Buf[(string, u64)] = buf()
+
+    assumed.push(("run", 512))
+
+    var rows = sdy_frames()
+
+    rows.push(("A.go", 300, "static"))
+
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(sdy_one_slot("vt.Op.A"), 0), assumed),
+              "main: 560 bytes, by 'main' → 'run' → a call through a pointer, taken as 512 bytes")
+
+    rows.push(("A.go", 900, "static"))
+
+    assert_eq(sdy_line(ir, ir, rows, sdy_sites(sdy_one_slot("vt.Op.A"), 0), assumed),
+              "main: 948 bytes, by 'main' → 'run' → 'A.go' (through a trait object)")
+
+@test("inlining moves the call into its caller, and the tables of the written body follow it")
+sdy_inlined()
+    val written = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go") +
+                  sdy_table("vt.Op.B", sdy_one_slot("ptr @B.go")) + sdy_fn("B.go")
+
+    // The optimizer inlined `run` into `main` and removed `B.go` with its table: it is asked of the
+    // written text, where it has no frame of its own, and it is not taken for C.
+    val optimized = "define i32 @main(i32 %a, ptr %b) {\n  %f = load ptr, ptr %b\n  call void %f(ptr %b)\n  ret i32 0\n}\n" +
+                    sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go")
+    var rows: Buf[(string, int, string)] = buf()
+
+    rows.push(("main", 48, "static"))
+    rows.push(("A.go", 300, "static"))
+
+    var tables: Buf[string] = buf()
+
+    tables.push("vt.Op.A")
+    tables.push("vt.Op.B")
+
+    assert_eq(sdy_line(written, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: 348 bytes, by 'main' → 'A.go' (through a trait object)")
+
+@test("an implementation the optimizer inlined away still runs, so the written text answers for it")
+sdy_removed_impl_written()
+    val written = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go") +
+                  sdy_table("vt.Op.B", sdy_one_slot("ptr @B.go")) + sdy_fn_calling("B.go", "D") + sdy_fn("D")
+
+    // `run` kept its call through the table; `B.go` was inlined where its table was seen, and removed.
+    val optimized = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go")
+    var rows = sdy_frames()
+
+    rows.push(("A.go", 300, "static"))
+    rows.push(("D", 900, "static"))
+
+    var tables: Buf[string] = buf()
+
+    tables.push("vt.Op.A")
+    tables.push("vt.Op.B")
+
+    assert_eq(sdy_line(written, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: 948 bytes, by 'main' → 'run' → 'B.go' (through a trait object) → 'D'")
+
+    // A cycle in the removed body's written self is a cycle still.
+    val recursive = replace_all(written, sdy_fn("D"), sdy_fn_calling("D", "D"))
+
+    assert_eq(sdy_line(recursive, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: unbounded — 'run' calls 'B.go' through a trait object, and 'D' recurses by the cycle 'D' → 'D'")
+
+    // Neither text defines it: there is nothing to count.
+    val gone = replace_all(written, sdy_fn_calling("B.go", "D"), "")
+
+    assert_eq(sdy_line(gone, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: 348 bytes, by 'main' → 'run' → 'A.go' (through a trait object)")
+
+// -- real programs ---------------------------------------------------------------------------------
+
+private var sdy_library_checked: bool = false
+private var sdy_library_there: bool = false
+
+private sdy_ready() -> bool
+    if !sdy_library_checked
+        sdy_library_checked = true
+        sdy_library_there = std_root().is_ok()
+
+    if !sdy_library_there
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end sdy_ready
+
+// A project of `main.sysl`, with a module `dep` beside it where `dep` is not empty.
+private sdy_project(main: string, dep: string) -> string
+    val root = make_temp_dir("sysl-sdy").unwrap()
+
+    write_text(s"$root/main.sysl", main).unwrap()
+
+    if dep != ""
+        make_dir_all(s"$root/dep").unwrap()
+        write_text(s"$root/dep/dep.sysl", dep).unwrap()
+    end if
+
+    root
+end sdy_project
+
+// What the build had to say about a program, or "" where it had nothing.
+private sdy_err(main: string, level: string, dep: string = "") -> string
+    val root = sdy_project(main, dep)
+
+    val out = emit_llvm_text(root, None, level) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end sdy_err
+
+// `sysl stack`'s report on a program.
+private sdy_report(main: string, level: string) -> string
+    val root = sdy_project(main, "")
+
+    val out = emit_llvm_text(root, None, level, buf(), Some(buf())) match
+        Err(why) -> why.message
+        Ok(made) ->
+            if !made.report.is_empty() then analysis_report(made.report)
+            else stack_usage_of(made.text, host_target(), level) match
+                Err(why) -> why
+                Ok(usage) -> stack_report_text(stack_analysis(made.text, usage, made.stack_assumed, made.stack_sites),
+                                               made.entries)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end sdy_report
+
+// A function with a 4 KiB frame at every level.
+private const sdy_deep: string =
+    "deep(n: usize) -> u8\n    var block: [4096]u8 = [0; 4096]\n    block[n % 4096] = u8(n)\n" +
+    "    block[(n * 7) % 4096]\n\n"
+
+private const sdy_op: string =
+    "trait Op\n    run(self) -> u8\n\nstruct Small\n    n: usize\n\nimpl Op for Small\n    run(self) -> u8 = u8(self.n)\n\n"
+
+private const sdy_big: string = "struct Big\n    n: usize\n\nimpl Op for Big\n    run(self) -> u8 = deep(self.n)\n\n"
+
+private const sdy_mid: string =
+    "struct Mid\n    n: usize\n\nimpl Op for Mid\n    run(self) -> u8\n        var block: [64]u8 = [0; 64]\n" +
+    "        block[self.n % 64] = 1\n        block[3]\n\n"
+
+private sdy_handler(limit: int) -> string = s"@stack($limit)\nhandler(o: *Op) -> u8 = o.run()\n\n"
+
+@test("a user trait with one implementation: '@stack' is met through the trait object")
+sdy_user_one()
+    if !sdy_ready() then return
+
+    for level in ["0", "2"]
+        assert_eq(sdy_err(sdy_op + sdy_handler(1024) + "main()\n    var s = Small(1)\n    print(handler(&s))\n", level), "")
+
+@test("a user trait with three implementations: the deepest is the bound, and the refusal names it")
+sdy_user_three()
+    if !sdy_ready() then return
+
+    val main = sdy_deep + sdy_op + sdy_big + sdy_mid + sdy_handler(1024) +
+               "main()\n    var s = Small(1)\n    var b = Big(2)\n    var m = Mid(3)\n" +
+               "    print(handler(&s) + handler(&b) + handler(&m))\n"
+    val said = sdy_err(main, "0")
+
+    sdy_check(said, "'handler' declared '@stack(1024)', and it can need ")
+    sdy_check(said, "by 'handler' → 'Big.run.self' (through a trait object) → 'deep'")
+    assert_eq(sdy_err(replace_all(main, "@stack(1024)", "@stack(65536)"), "0"), "")
+
+@test("a generic implementation at two instances: each is a table, and the wider one is the bound")
+sdy_generic_two()
+    if !sdy_ready() then return
+
+    val main = "trait Op\n    run(self) -> u8\n\nstruct Held[T]\n    v: T\n\n" +
+               "impl[T] Op for Held[T]\n    run(self) -> u8\n        var block = [self.v; 256]\n" +
+               "        block[3] = self.v\n        u8(usize(&block) % 7)\n\n" + sdy_handler(1500) +
+               "main()\n    var a = Held(u8(1))\n    var b = Held(u64(2))\n    print(handler(&a) + handler(&b))\n"
+    val said = sdy_err(main, "0")
+
+    sdy_check(said, "'handler' declared '@stack(1500)', and it can need ")
+    sdy_check(said, "by 'handler' → 'Held.run.ulong.self' (through a trait object)")
+
+@test("an implementation written in another module answers the call as one of the caller's own does")
+sdy_other_module()
+    if !sdy_ready() then return
+
+    val dep = "module dep\n\ntrait Op\n    run(self) -> u8\n\nstruct Wide\n    n: usize\n\n" +
+              "impl Op for Wide\n    run(self) -> u8\n        var block: [4096]u8 = [0; 4096]\n" +
+              "        block[self.n % 4096] = u8(self.n)\n        block[(self.n * 7) % 4096]\n\n" +
+              "wide(n: usize) -> Wide = Wide(n)\n"
+    val main = "import dep.{Op, wide}\n\n" + sdy_handler(1024) + "main()\n    var w = wide(3)\n    print(handler(&w))\n"
+    val said = sdy_err(main, "0", dep)
+
+    sdy_check(said, "'handler' declared '@stack(1024)', and it can need ")
+    sdy_check(said, "(through a trait object)")
+    assert_eq(sdy_err(replace_all(main, "@stack(1024)", "@stack(65536)"), "0", dep), "")
+
+@test("an implementation that calls back into the caller is unbounded, naming the cycle through the table")
+sdy_user_cycle()
+    if !sdy_ready() then return
+
+    val main = sdy_op + "struct Back\n    n: usize\n\nimpl Op for Back\n    run(self) -> u8\n" +
+               "        var s = Small(self.n)\n        handler(&s)\n\n" + sdy_handler(65536) +
+               "main()\n    var b = Back(2)\n    print(handler(&b))\n"
+
+    sdy_check(sdy_err(main, "0"),
+              "how deep its stack goes has no bound — 'handler' calls 'Back.run.self' through a trait object, " +
+              "and 'handler' recurses by the cycle 'handler' → 'Back.run.self' (through a trait object) → 'handler'")
+
+@test("an implementation that recurses on its own is unbounded, and the reason names it")
+sdy_user_recursive_impl()
+    if !sdy_ready() then return
+
+    val main = sdy_op + "fib(n: int) -> int = if n < 2 then n else fib(n - 1) + fib(n - 2)\n\n" +
+               "struct Rec\n    n: usize\n\nimpl Op for Rec\n    run(self) -> u8 = u8(fib(int(self.n)) % 256)\n\n" +
+               sdy_handler(65536) + "main()\n    var s = Small(1)\n    var r = Rec(5)\n" +
+               "    print(handler(&s) + handler(&r))\n"
+
+    for level in ["0", "2"]
+        val said = sdy_err(main, level)
+
+        sdy_check(said, "through a trait object, and 'fib' recurses by the cycle 'fib' → 'fib'")
+
+@test("a '&Fn' call beside a trait object's is bounded by the closures the program holds")
+sdy_closure_beside()
+    if !sdy_ready() then return
+
+    val both = "@noinline\nboth(o: *Op, f: &Fn() -> u8) -> u8 = o.run() + f()\n\n"
+    val rest = "@stack(65536)\nhandler(o: *Op) -> u8 = both(o, () -> 1)\n\n" +
+               "main()\n    var s = Small(1)\n    var b = Big(2)\n    print(handler(&s) + handler(&b))\n"
+    val main = sdy_deep + sdy_op + sdy_big + both + rest
+
+    for level in ["0", "2"]
+        assert_eq(sdy_err(main, level), "")
+
+        // The table still counts: a bound under the deepest implementation is refused, naming it.
+        sdy_check(sdy_err(replace_all(main, "@stack(65536)", "@stack(2048)"), level), "'Big.run.self' (through a trait object)")
+
+    // With only a shallow implementation, the closure whose body is the deep one sets the bound.
+    val deep_closure = sdy_deep + sdy_op + both + "@stack(2048)\nhandler(o: *Op) -> u8 = both(o, () -> deep(9))\n\n" +
+                       "main()\n    var s = Small(1)\n    print(handler(&s))\n"
+
+    sdy_check(sdy_err(deep_closure, "0"), "→ the closure in 'handler' → 'deep'")
+
+@test("a function pointer beside a trait object's still needs 'calls:'; said, both are counted")
+sdy_pointer_beside()
+    if !sdy_ready() then return
+
+    val both = "@noinline\nboth(o: *Op, f: *extern() -> u8) -> u8 = o.run() + f()\n\n"
+    val rest = "extern get_fp() -> *extern() -> u8\n\n@stack(65536)\nhandler(o: *Op) -> u8 = both(o, get_fp())\n\n" +
+               "main()\n    var s = Small(1)\n    var b = Big(2)\n    print(handler(&s) + handler(&b))\n"
+    val main = sdy_deep + sdy_op + sdy_big + both + rest
+
+    sdy_check(sdy_err(main, "0"), "'both' calls through a function pointer whose target is not known")
+
+    val said_too = sdy_deep + sdy_op + sdy_big + "@stack(calls: 64)\n" + both + rest
+
+    assert_eq(sdy_err(said_too, "0"), "")
+
+    // The table still counts: a bound under the deepest implementation is refused, naming it.
+    val tight = replace_all(said_too, "@stack(65536)", "@stack(2048)")
+
+    sdy_check(sdy_err(tight, "0"), "'Big.run.self' (through a trait object) → 'deep'")
+
+// The `Display` every case below renders, written through the `*Writer` it is handed.
+private const sdy_shown: string =
+    "struct Shown\n    n: u32\n\nimpl Display for Shown\n    display(self, out: *Writer, fmt: FormatSpec)\n" +
+    "        out.write(\"shown\".bytes)\n\n"
+
+@test("an f-string rendering a value through '*Writer' is bounded by every Writer the program holds")
+sdy_fstring()
+    if !sdy_ready() then return
+
+    val main = sdy_shown + "@stack(65536)\nsay(n: u32) -> string = f\"[${n}%8d] [${Shown(n)}]\"\n\n" +
+               "main()\n    print(say(sysl.process.pid()))\n"
+
+    for level in ["0", "2"]
+        assert_eq(sdy_err(main, level), "")
+
+@test("a 'Display' handed a '*Writer' is bounded by every Writer the program holds")
+sdy_display()
+    if !sdy_ready() then return
+
+    val main = sdy_shown + "@stack(65536)\nto(out: *Writer, n: u32) = Shown(n).display(out, FormatSpec(0, -1, false))\n\n" +
+               "main()\n    to(sysl.stderr(), 3)\n"
+
+    for level in ["0", "2"]
+        assert_eq(sdy_err(main, level), "")
+
+@test("'.expect' renders its error through '*Writer', and 'sysl stack' bounds the way into it")
+sdy_expect()
+    if !sdy_ready() then return
+
+    val text_err = "f(n: u32) -> Result[int, string]\n    if n > 3 then Ok(int(n)) else Err(\"small\")\n\n" +
+                   "main()\n    print(f(sysl.process.pid()).expect(\"x\"))\n"
+
+    for level in ["0", "1"]
+        val said = sdy_report(text_err, level)
+
+        sdy_check(said, "main: ")
+        assert(!sdy_says(said, "unbounded"), said)
+
+// An error type whose `Debug` is derived: a struct over each integer width `Display` renders apart
+// (one narrower than ten, one that is an `i64`), and a data enum.
+private const sdy_why: string =
+    "struct Why\n    at: u32\n    small: u3\n    wide: int\n\nenum Lost\n    Gone(at: int)\n    Never\n\n" +
+    "f(n: u32) -> Result[u32, Why] = if n > 3 then Ok(n) else Err(Why(n, 5, -9))\n\n" +
+    "g(n: u32) -> Result[u32, Lost] = if n > 3 then Ok(n) else Err(Lost.Gone(int(n)))\n\n"
+
+@test("a derived 'Debug' pads without rendering itself again, so '.expect' on it is bounded unoptimized too")
+sdy_derived_debug_padding()
+    if !sdy_ready() then return
+
+    val main = sdy_why + "main()\n    print(f(sysl.process.pid()).expect(\"x\") + g(sysl.process.pid()).expect(\"y\"))\n"
+
+    for level in ["0", "1"]
+        val said = sdy_report(main, level)
+
+        sdy_check(said, "main: ")
+        assert(!sdy_says(said, "unbounded"), said)
+
+        // '@stack' on the function that calls '.expect' is met, and held to its bytes.
+        val marked = sdy_why + "@stack(65536)\nboth(n: u32) -> u32 = f(n).expect(\"x\") + g(n).expect(\"y\")\n\n" +
+                     "main()\n    print(both(sysl.process.pid()))\n"
+
+        assert_eq(sdy_err(marked, level), "")
+        sdy_check(sdy_err(replace_all(marked, "@stack(65536)", "@stack(16)"), level), "'both' declared '@stack(16)', and it can need ")
+
+@test("a derived 'Debug' shows the same with a width, either side, and without one")
+sdy_derived_debug_output()
+    if xvr_no_library() then return
+
+    val shown = xvr_ran([("main.sysl", sdy_why + "struct Bare\nend Bare\n\nenum Hue\n    Red\n    Green\n\n" +
+                          "main()\n    val w = Why(7, 5, -9)\n" +
+                          "    print(f\"[${w}%?][${w}%34?][${w}%-33?][${w}%3?]\")\n" +
+                          "    print(f\"[${Lost.Gone(4)}%?][${Lost.Never}%12?][${Hue.Green}%-10?][${Bare()}%6?]\")\n")])
+
+    assert_eq(shown, "[Why(at: 7, small: 5, wide: -9)][    Why(at: 7, small: 5, wide: -9)]" +
+                     "[Why(at: 7, small: 5, wide: -9)   ][Why(at: 7, small: 5, wide: -9)]\n" +
+                     "[Lost.Gone(at: 4)][  Lost.Never][Hue.Green ][  Bare]\n")
+
+@test("a hand-written 'Debug' through '*Writer' is bounded")
+sdy_debug_written()
+    if !sdy_ready() then return
+
+    val main = "struct Plain\n    x: u32\n\nimpl Debug for Plain\n    debug(self, out: *Writer, fmt: FormatSpec)\n" +
+               "        out.write(\"plain\".bytes)\n\n" +
+               "@stack(65536)\nto(out: *Writer, p: Plain) = p.debug(out, FormatSpec(0, -1, false))\n\n" +
+               "main()\n    to(sysl.stderr(), Plain(3))\n"
+
+    for level in ["0", "2"]
+        assert_eq(sdy_err(main, level), "")

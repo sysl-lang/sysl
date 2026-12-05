@@ -35,7 +35,7 @@ private wsr_line(ir: string, su: string, entry: string) -> string
     var entries: Buf[(string, string)] = buf()
 
     entries.push((entry, entry))
-    stack_report_text(stack_analysis(ir, StackUsage(su, ir, "x.ll"), buf()), entries)
+    stack_report_text(stack_analysis(ir, StackUsage(su, ir, "x.ll"), buf(), buf()), entries)
 end wsr_line
 
 private const wsr_chain: string =
@@ -89,8 +89,8 @@ wsr_indirect()
              "define i32 @run(ptr %f) {\n  %t = call i32 %f(i32 1)\n  ret i32 %t\n}\n"
 
     assert_eq(wsr_line(ir, "", "main"),
-              "main: unbounded — 'run' calls through a pointer — a trait object, a '&Fn' closure or a " +
-              "function pointer — whose target is not known, and it says nothing with '@stack(calls: n)'")
+              "main: unbounded — 'run' calls through a function pointer whose target is not known, and it says " +
+              "nothing with '@stack(calls: n)'")
 
 @test("'@stack(calls: m)' makes a call through a pointer count m bytes, and the way says so")
 wsr_indirect_assumed()
@@ -108,7 +108,7 @@ wsr_indirect_assumed()
     var entries: Buf[(string, string)] = buf()
 
     entries.push(("main", "main"))
-    assert_eq(stack_report_text(stack_analysis(ir, StackUsage(wsr_su(rows), ir, "x.ll"), assumed), entries),
+    assert_eq(stack_report_text(stack_analysis(ir, StackUsage(wsr_su(rows), ir, "x.ll"), assumed, buf()), entries),
               "main: 560 bytes, by 'main' → 'run' → a call through a pointer, taken as 512 bytes")
 
 @test("inlining moves a call through a pointer into its caller, and the bound said of the written body follows it")
@@ -127,13 +127,13 @@ wsr_indirect_inlined()
     var entries: Buf[(string, string)] = buf()
 
     entries.push(("main", "main"))
-    assert_eq(stack_report_text(stack_analysis(written, StackUsage(wsr_su(rows), optimized, "x.ll"), assumed), entries),
+    assert_eq(stack_report_text(stack_analysis(written, StackUsage(wsr_su(rows), optimized, "x.ll"), assumed, buf()), entries),
               "main: 560 bytes, by 'main' → a call through a pointer, taken as 512 bytes")
 
     // Unsaid, the inlined call is the written body's, and the reason names that body.
-    assert_eq(stack_report_text(stack_analysis(written, StackUsage(wsr_su(rows), optimized, "x.ll"), buf()), entries),
-              "main: unbounded — 'run' calls through a pointer — a trait object, a '&Fn' closure or a " +
-              "function pointer — whose target is not known, and it says nothing with '@stack(calls: n)'")
+    assert_eq(stack_report_text(stack_analysis(written, StackUsage(wsr_su(rows), optimized, "x.ll"), buf(), buf()), entries),
+              "main: unbounded — 'run' calls through a function pointer whose target is not known, and it says " +
+              "nothing with '@stack(calls: n)'")
 
 @test("a frame sized at run time is unbounded; one the back end bounded is a number")
 wsr_dynamic_frame()
@@ -200,7 +200,7 @@ wsr_callee_parse()
 @test("an entry the text does not define is said to have no code, and no entry at all is said too")
 wsr_missing_entry()
     assert_eq(wsr_line(wsr_chain, "", "nowhere"), "nowhere: no code of its own in this build")
-    assert_eq(stack_report_text(stack_analysis(wsr_chain, StackUsage("", wsr_chain, "x.ll"), buf()), buf()),
+    assert_eq(stack_report_text(stack_analysis(wsr_chain, StackUsage("", wsr_chain, "x.ll"), buf(), buf()), buf()),
               "this program has no entry point and exports nothing, so nothing enters it")
 
 // -- real programs ---------------------------------------------------------------------------------
@@ -254,7 +254,7 @@ private wsr_report(main: string, level: string = DefaultOptimization) -> string
             if !made.report.is_empty() then analysis_report(made.report)
             else stack_usage_of(made.text, t, level) match
                 Err(why) -> why
-                Ok(usage) -> stack_report_text(stack_analysis(made.text, usage, made.stack_assumed), made.entries)
+                Ok(usage) -> stack_report_text(stack_analysis(made.text, usage, made.stack_assumed, made.stack_sites), made.entries)
 
     remove_dir_all(root).unwrap_or(())
     out
@@ -319,28 +319,31 @@ private wsr_lock_said(bytes: int) -> string =
 private const wsr_handler: string =
     "@stack(65536)\nhandler(x: int) -> int\n    var l = Lock(0)\n    with_lock(&l, () -> x + 1)\n\nprint(handler(1))\n"
 
-@test("'@stack(n)' over a body that calls a closure through '&Fn' is refused until 'calls:' says what it needs")
+@test("'@stack(n)' over a body that calls a closure through '&Fn' is bounded by the closures the program holds")
 wsr_bound_closure()
     if !wsr_ready() then return
 
     for level in ["0", "2"]
-        val said = wsr_err(wsr_lock + wsr_handler, level)
+        assert_eq(wsr_err(wsr_lock + wsr_handler, level), "")
 
-        wsr_check(said, "'handler' declared '@stack(65536)', and how deep its stack goes has no bound — 'with_lock' calls through a pointer")
+        // The way down goes through the closure tables, and a bound under it is refused, naming it.
+        val said = wsr_err(wsr_lock + replace_all(wsr_handler, "@stack(65536)", "@stack(10)"), level)
 
-        // Said on the function whose body makes the call, the bound holds wherever the optimizer
-        // put that call -- and the closure's release, which runs its destructor through the object's
-        // header, is answered by the runtime's hooks rather than refused.
+        wsr_check(said, "'handler' declared '@stack(10)', and it can need ")
+        wsr_check(said, "'handler' → 'with_lock' → 'vt.adapt.ref.$closure0.call' (through a trait object)")
+
+        // 'calls:' said as well still builds -- and the closure's release, which runs its destructor
+        // through the object's header, is answered by the runtime's hooks rather than refused.
         assert_eq(wsr_err(wsr_lock_said(1024) + wsr_handler, level), "")
 
-@test("a closure call the optimizer made direct needs nothing said: the frames are the optimized program's")
+@test("a closure call the optimizer made direct is bounded as well: the frames are the optimized program's")
 wsr_closure_made_direct()
     if !wsr_ready() then return
 
     val inlined = replace_all(wsr_lock, "@noinline\n", "")
 
-    wsr_check(wsr_err(inlined + wsr_handler, "0"), "'with_lock' calls through a pointer")
-    assert_eq(wsr_err(inlined + wsr_handler, "2"), "")
+    for level in ["0", "2"]
+        assert_eq(wsr_err(inlined + wsr_handler, level), "")
 
 @test("'calls:' bounds the calls through a pointer, and the depth is held to it: a bound too small is refused")
 wsr_bound_closure_counted()
