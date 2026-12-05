@@ -160,7 +160,7 @@ unify(a: &Analysis, scope: Scope, want: TypeRef, actual: Type, tparams: Buf[stri
 private unify_nameless(a: &Analysis, scope: Scope, want: TypeRef, actual: Type, tparams: Buf[string],
                        sub: *Buf[Binding])
     *want.kind match
-        PtrType(inner, _, _) -> actual match
+        PtrType(inner, _, _, _) -> actual match
             Ptr(t, _, _) -> if !binds_object(inner, *t, tparams, sub) then unify(a, scope, inner, *t, tparams, sub)
             _ -> ()
 
@@ -470,7 +470,8 @@ end holds_string
 solve(a: &Analysis, scope: Scope, site: Scope, span: Span, what: string, tparams: Buf[string],
       param_refs: Buf[TypeRef], arg_tys: Buf[Type], result_ref: Option[TypeRef],
       expected: Option[Type], soft: Buf[bool], bounds: Buf[NamedBounds],
-      known: Buf[Binding], defaulted: Buf[bool] = buf(), payload: Option[Type] = None) -> Buf[Type]
+      known: Buf[Binding], defaulted: Buf[bool] = buf(), payload: Option[Type] = None,
+      tdefaults: Buf[TypeBinding] = buf(), tvalues: Buf[TypeBinding] = buf()) -> Buf[Type]
     var sub: Buf[Binding] = buf()
 
     for item in known
@@ -523,6 +524,17 @@ solve(a: &Analysis, scope: Scope, site: Scope, span: Span, what: string, tparams
     // concludes a type parameter from a value that took its own shape from the context.
     if sub.len() < tparams.len() then solve_from_callables(a, scope, tparams, bounds, &sub)
 
+    // **A declared default is the last resort**, taken only for a parameter that nothing above --
+    // the written list, an argument, the expected type, a literal -- had anything to say about.
+    // A default that reaches the result is filed under the call, so a binding of it stays open to
+    // a later use that fixes its type (`var_first_use.sysl`'s `open_defaulted`).
+    if sub.len() < tparams.len() && !tdefaults.is_empty()
+        val filled = fill_tparam_defaults(a, scope, tparams, tdefaults, tvalues, known, &sub)
+
+        if result_ref.is_some() && ref_mentions(result_ref.unwrap(), filled) then
+            a.tparam_default_sites.push(span)
+    end if
+
     var out: Buf[Type] = buf()
     // **A default is not one of the things that can poison the solve.** It was checked where it was
     // written, so a mistake in it has been told there; and one that names the declaration's own type
@@ -556,6 +568,56 @@ solve(a: &Analysis, scope: Scope, site: Scope, span: Span, what: string, tparams
 end solve
 
 private is_soft(soft: Buf[bool], i: usize) -> bool = if i < soft.len() then soft[i] else false
+
+// Fills each parameter still open from its declared default, left to right, read in the
+// declaration's scope under what is already settled -- so `[T, U = Option[T]]` gives `U` the `T` the
+// call settled. A default naming a parameter still open waits, and that parameter is the one the
+// refusal names. A value parameter's default, a count kind's included, is read as the argument it
+// stands for, at the type the declaration wrote. `known` carries what a method's receiver answered --
+// its type's own arguments and `Self` -- which a method's default may name as its signature may.
+// Answers the parameters it filled.
+private fill_tparam_defaults(a: &Analysis, scope: Scope, tparams: Buf[string], tdefaults: Buf[TypeBinding],
+                             tvalues: Buf[TypeBinding], known: Buf[Binding], sub: *Buf[Binding]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for i in 0..<tparams.len()
+        val tp = tparams[i]
+        val w = binding_named(tdefaults, tp)
+
+        if bound_type(*sub, tp).is_some() || w.is_none() then continue
+
+        var waits = false
+
+        for j in 0..<tparams.len()
+            var one: Buf[string] = buf()
+
+            one.push(tparams[j])
+
+            if j != i && bound_type(*sub, tparams[j]).is_none() && ref_mentions(w.unwrap(), one) then waits = true
+
+        if waits then continue
+
+        var here: Buf[Binding] = buf()
+
+        for item in *sub
+            here.push(item)
+
+        for item in known
+            if bound_type(here, item.name).is_none() then here.push(item)
+
+        val declared = binding_named(tvalues, tp)
+        val filled = if declared.is_none() then Some(resolve_type(a, scope, w.unwrap(), here))
+        else default_value(a, scope, w.unwrap().span, tp, w.unwrap(),
+                           resolve_type(a, scope, declared.unwrap(), here), here)
+
+        if filled.is_none() || filled.unwrap() == Unknown then continue
+
+        sub.push(Binding(tp, filled.unwrap()))
+        out.push(tp)
+    end for
+
+    out
+end fill_tparam_defaults
 
 // The success half of a declared `Option[T]` or `Result[T, E]` result, unified with what the value
 // unwrapped from it is wanted as. Any other result shape says nothing, and is left alone.

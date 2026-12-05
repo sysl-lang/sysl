@@ -2850,6 +2850,69 @@ an allocation nobody wrote. A `*Fn` is not C's function pointer either, and an `
 `@export` taking one is refused, naming the `*extern` C calls
 ([foreign interface](/reference/ffi/#a-sysl-callable-is-not-a-c-function-pointer)).
 
+### A `*sync Fn` crosses
+
+**A `*Fn` stays in its domain.** A call through it runs a closure that may have captured a string or
+a `&T`, whose counts are not atomic, so a `*Fn` is neither
+[`Send` nor `Share`](/reference/memory/#send-and-share-the-rule-given-a-name): a `&sync Fn` may not
+capture one, a thread's state may not hold one, and a channel does not take one.
+**`*sync Fn(A…) -> R` is the one that crosses.** `&f` taken where a `*sync Fn` is wanted asks the
+closure what a `&sync Fn` asks of its captures — every count it captured has to be atomic — and,
+since nothing is copied on the way, a captured string is in the way too. A named function and a
+literal that captured nothing are a `*sync Fn` as they stand. Its lifetime is still a `*T`'s, so a
+`*sync Fn` to a local is handed to threads that a `scope` joins, and one to module storage lasts the
+run:
+
+```sysl
+import sysl.threads.scope
+
+triple(n: int) -> int = n * 3
+
+val doubled =
+    val by = 2
+    (n: int) -> n * by
+
+val table: [2]*sync Fn(int) -> int = [&doubled, triple]
+
+main()
+    val k = 100
+    val f = (n: int) -> n + k
+    val p: *sync Fn(int) -> int = &f
+    var r = [0; 2]
+    val all = r[..]
+
+    scope((s) ->
+        s.spawn(() -> all[0] = p(1) + table[0](1))
+        s.spawn(() -> all[1] = p(2) + table[1](2)))
+
+    print(r[0], r[1])
+```
+
+```output
+103 108
+```
+
+A closure that captured a string gives no `*sync Fn`; its string is shared only by copying it into a
+`&sync Fn`'s box:
+
+```sysl
+main()
+    val name = "abc"
+    val f = (n: int) -> n + int(name.len)
+    val p: *sync Fn(int) -> int = &f
+
+    print(p(1))
+```
+
+```error
+a closure reached through a '*sync Fn(int) -> int' may be called from two domains at once, so every count it captures has to be atomic — but the 'name' it captures reaches a 'string'
+```
+
+**A `*sync Fn` stands where a `*Fn` is asked for**, promising more than it needs to; a `*Fn` never
+stands for a `*sync Fn`, since the address no longer says which closure it was taken of. `const` is
+written first: `*const sync Fn(A…) -> R`. `sync` is written only in front of a callable — any other
+`*T` is the raw tier, which promises nothing about what it reaches.
+
 ### A write to a copy that nothing will see is refused
 
 A closure that captures by value holds a copy, so a write to a capture reaches **the copy**, never

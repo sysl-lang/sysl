@@ -574,8 +574,9 @@ as `both(Ok(1))`) is still refused.
 
 The model is **unification**: each parameter is solved by matching the declared parameter and return
 types against the actual argument types and the expected type. A parameter left undetermined by
-**both** directions is a compile error asking for an annotation on the binding. There is no silent
-default.
+**both** directions is a compile error asking for an annotation on the binding, unless the
+declaration wrote a default for it ([§ A function's parameter may carry a
+default](#a-functions-parameter-may-carry-a-default)). There is no silent default.
 
 **A literal is consulted last**, because it has no type of its own to offer. A literal takes its type
 from where it appears, and a parameter still being solved cannot yet provide one. So an argument that
@@ -1830,7 +1831,8 @@ print(int(e), where(1))
 ## A parameter may carry a default
 
 A parameter of a **trait**, a **struct**, or an **enum** may name the type to use when a use leaves it
-out:
+out (a function's and a method's may too, as a last resort, in
+[§ A function's parameter may carry a default](#a-functions-parameter-may-carry-a-default)):
 
 ```sysl
 struct Pair[A, B = A]
@@ -1893,35 +1895,90 @@ for `Scale[T]`. A struct and an enum have no implementing type, so `Self` in one
 refused. A **trait object** has none either: an object does not know which type it holds, so a
 default of `Self` has nothing to name, and the argument must be written out.
 
-**Only those three declarations may carry defaults.** The type parameters of a function, a method and
-an `impl` block are *solved* from what they are given rather than written where they are used, so
-there is no argument list with a gap for a default to fill — a list that stops short leaves the rest
-to inference, not to a default:
+### A function's parameter may carry a default
+
+A **function** and a **method** may give a parameter a default too, a type, a value or a count kind
+alike. Their parameters are *solved* rather than written, so the default is the **last resort**: it
+stands in only where nothing else settles the parameter. In order, the written list, the arguments,
+the expected type and a binding's first use that fixes its type each win over it, the same way the
+arguments win over the expected type:
 
 ```sysl
-f[T = int](x: T) -> T = x
+struct Vec2[T, count K = plain]
+    xs: []const T
 
-print(f(1))
+vec_of[T, count K = plain](xs: []const T) -> Vec2[T, K] = Vec2(xs)
+
+plain_only[T](v: Vec2[T, plain]) -> string = "plain"
+sync_only[T](v: Vec2[T, sync]) -> string = "sync"
+
+val xs = [1, 2, 3]
+val a = vec_of(xs[..])
+val b = vec_of[int, sync](xs[..])
+val c: Vec2[int, sync] = vec_of(xs[..])
+val d = vec_of(xs[..])
+
+print(plain_only(a), plain_only(vec_of[int](xs[..])), sync_only(b), sync_only(c), sync_only(d))
+```
+
+```output
+plain plain sync sync sync
+```
+
+`a` is plain because nothing in its program says otherwise. `vec_of[int]` leaves out the defaulted
+parameter as `Vec2[int]` does. `b` writes it, `c`'s annotation settles it, and `d` is fixed by its
+first use, as `val n = 0` is fixed by the first use that gives it a type. A binding that no use fixes
+keeps the default.
+
+An argument wins even when it is a bare literal, which takes its own type before the default is
+asked. A parameter that neither the arguments nor the result mention can still be settled by its
+default:
+
+```sysl
+size_of[T = u16](x: T) -> usize = sizeof(T)
+size[T = u16]() -> usize = sizeof(T)
+ring[const N: usize = 4]() -> usize = N
+
+print(size_of(1u8), size_of(1), size(), size[u64](), ring(), ring[9]())
+```
+
+```output
+1 4 2 8 4 9
+```
+
+The four rules above hold as written for a type. Defaults form a suffix, a default may name only
+the parameters written before it, and a method's default may also name its type's parameters and
+`Self`. **A default is also held to its parameter's bounds where it is written**, because every
+call that falls back on it would be refused for the same reason:
+
+```sysl
+trait Named
+    name(self) -> string
+
+named[T: Named = u16](x: int) -> int = x
+
+print(named[u16](1))
 ```
 
 ```error
-'T' is a type parameter of the function 'f', whose type parameters are solved from what it is given rather than written where it is used — so '= int' has nothing to stand in for
+the default for 'T' is ushort, which does not implement 'Named' — function 'named' asks that of 'T'
 ```
 
-A fallback for an inference that found nothing would be a different feature, so `f[T = int](x: T)`
-is refused rather than given that meaning.
-
-A value parameter of a function is solved from an array's length exactly as a type parameter is
-from an argument's type, so its default is refused in the same words:
+**An `impl` block may not carry one.** Its parameters are fixed by the type it is for and nothing
+else, so there is never a gap for a default to fill:
 
 ```sysl
-total[const N: usize = 3](xs: [N]int) -> usize = N
+struct Hold[count K]
+    n: int
 
-print(total([1, 2]))
+impl[count K = plain] Hold[K]
+    get(self) -> int = self.n
+
+print(Hold[plain](1).get())
 ```
 
 ```error
-'N' is a value parameter of the function 'total', whose type parameters are solved from what it is given rather than written where it is used — so '= 3' has nothing to stand in for
+'K' is a count parameter of the 'impl' block 'Hold[K]', whose type parameters are solved from what it is given rather than written where it is used — so '= plain' has nothing to stand in for
 ```
 
 ## Converting through a parameter
@@ -3304,7 +3361,9 @@ print(depth(a), depth(c), depth[int, sync](b))
   any parameter of its own.
 - **A default is written, never implied**: `struct PVec[T, count K = plain]` makes `PVec[int]` the
   one-thread kind, and a default may hand on a count written before it (`[count K, count J = K]`). A
-  function's parameters are solved from its arguments, so a function's takes none.
+  function's or a method's default (`vec_of[T, count K = plain](…)`) is its last resort, used only where
+  nothing in the call or its binding settles the kind ([§ A function's parameter may carry a
+  default](#a-functions-parameter-may-carry-a-default)); an `impl` block's takes none.
 - **`count`, `plain` and `sync` remain ordinary names** everywhere else. A count parameter sits
   beside type and `const` parameters in any order.
 

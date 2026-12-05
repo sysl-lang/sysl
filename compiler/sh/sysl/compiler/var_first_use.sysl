@@ -358,6 +358,63 @@ open_unsettled(cx: &Analyzer, at: usize, name: string, typ: Option[TypeRef], ini
     cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, Unknown, name, Some(got)))
 end open_unsettled
 
+// **Records a binding whose value is a call a declared type-parameter default settled as one a use
+// may still fix** (`reference/generics.md § A function's parameter may carry a default`): the default
+// is the last resort, so `val v = mk(xs)` over `mk[T, count K = plain]` is a `PVec[T, plain]` only
+// where no use says otherwise. The value's own call -- not one inside it -- must be among the sites
+// filed in `filled`, the default must have reached its result, and a use fixes it where its type is
+// the same kind of type: the same struct or enum at any arguments, or anything at all where the
+// default was the whole result. With no such use, the reading at the default is the program's.
+open_defaulted(cx: &Analyzer, at: usize, name: string, typ: Option[TypeRef], init: Expr, value: TExpr,
+               filled: (usize, usize), unique: string)
+    if typ.is_some() then return
+
+    val (from, to) = filled
+    var here = false
+
+    for k in from..<to
+        if own_site(init, cx.an.tparam_default_sites[k]) then here = true
+
+    if !here then return
+
+    val got = texpr_type(value)
+
+    if mentions_unknown(got) then return
+
+    cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, got, name, Some(Unknown)))
+end open_defaulted
+
+// Whether `s`, where a call was read, is the call `init` is -- inside it, and in none of its
+// arguments and not in the receiver a method is called on.
+private own_site(init: Expr, s: Span) -> bool
+    if s.start < init.span.start || s.end > init.span.end then return false
+
+    *init.kind match
+        Call(callee, args) ->
+            for arg in args
+                if span_inside(s, arg.span) then return false
+
+            val head = *callee.kind match
+                TypeArgs(receiver, _, _) -> receiver
+                _ -> callee
+
+            *head.kind match
+                Field(receiver, _, _) -> !span_inside(s, receiver.span)
+                _ -> true
+        _ -> false
+end own_site
+
+private span_inside(s: Span, outer: Span) -> bool = s.start >= outer.start && s.end <= outer.end
+
+// Whether a use's type may fix a binding a default settled at `got`: the same struct or enum at any
+// arguments, and anything where `got` is neither.
+private same_kind(got: Type, ty: Type) -> bool = (got, ty) match
+    (Struct(a), Struct(b)) -> a.base == b.base
+    (Enum(a), Enum(b)) -> a.base == b.base
+    (Struct(_), _) -> false
+    (Enum(_), _) -> false
+    _ -> true
+
 // Whether a range's bounds are both bare integer literals, so the variable of a `for` over it is
 // open: its first use that fixes a type decides the range's. An untyped integer constant is the
 // literal it stands for (`untyped_const_read`), so `0..<N` is open as `0..<1000` is.
@@ -468,13 +525,16 @@ private unsettled_fix(cx: &Analyzer, o: OpenVar, ty: Type, use: Span)
     for k in o.since..<cx.var_fix_log.len()
         if cx.var_fix_log[k].at == o.at && cx.var_fix_log[k].fits then return
 
-    cx.var_fix_log.push(VarFix(o.at, ty, Unknown, use, true, took_note(cx, o.name, ty, use)))
+    cx.var_fix_log.push(VarFix(o.at, ty, o.fallback, use, true, took_note(cx, o.name, ty, use)))
 end unsettled_fix
 
 // Whether a type is one the value of an unsettled binding may be read at: where its value knew
 // nothing of its type -- a nullary variant, a call whose result is a bare type parameter -- any type
 // whose shape the value could take, and otherwise one equal to what it knew wherever it knew it.
 private agrees_with_partial(cx: &Analyzer, o: OpenVar, ty: Type) -> bool
+    // A binding a default settled has a fallback, the type it has with no use to fix one.
+    if o.fallback != Unknown then return same_kind(o.fallback, ty)
+
     val partial = o.partial.unwrap()
 
     if partial != Unknown then return fills(partial, ty)
