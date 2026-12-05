@@ -1,0 +1,404 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A function carrying a contract keeps its +0 entry (`zero_entry.sysl`) and its place entry
+// (`place_entry.sysl`): the clauses are laid down in each entry as in the ordinary one -- `require`
+// checked on entry, `old` snapshotted, `ensure` checked over the answer -- and the answer the check
+// reads is read where it lies, never counted. So a contract costs a lookup no count: the entry takes
+// none of its answer where the ordinary entry takes one, and the program takes as many shares as the
+// same program without the clauses. A
+// clause that fails reports exactly what the ordinary entry's report says. A clause that writes keeps
+// the ordinary entry, since the entry is then not inert.
+//
+// Axes: the entry (+0, place) x the clause (`require`, `ensure` over the answer, `old`, a receiver
+// with a struct `invariant`) x holds / fails x the answer (`string`, a `&T` with a `Drop`) x `-O0` /
+// `-O2`. Contracts are checked in every build (`errors.md § Contracts on a function`), so the two
+// levels are the build modes there are. Skipped: a failing `old`-only clause in the place entry, which
+// is the same `ensure` path the +0 cell already runs.
+
+private struct ZceRun
+    ok: bool
+    out: string
+    err: string
+
+private zce_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end zce_ready
+
+private zce_text(parts: []string) -> string
+    var b = str_builder()
+
+    for p in parts
+        b.push(p)
+        b.push_char('\n')
+
+    b.finish()
+end zce_text
+
+private zce_ir(text: string) -> string
+    val root = make_temp_dir("sysl-zce").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end zce_ir
+
+// One function's emitted text, from its `define` to the brace that closes it.
+private zce_body(out: string, symbol: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && line.contains("@" + symbol + "(") then inside = true
+
+        if inside
+            if line == "}" then return b.finish()
+
+            b.push(line)
+            b.push_char('\n')
+
+    if inside then b.finish() else s"no definition of '$symbol' in:\n$out"
+end zce_body
+
+// `main`'s emitted text.
+private zce_main(out: string) -> string = zce_body(out, "$$main")
+
+// Whether a body takes or gives back a count of anything.
+private zce_counts(body: string) -> bool =
+    body.contains("@arc.copy.") || body.contains("@arc.dispose.") || body.contains("@arc.retain") ||
+        body.contains("@arc.release")
+
+// The second entry checks the clauses and takes no count of its answer, where the ordinary entry
+// checks the same clauses and takes one.
+private zce_entry_counts_nothing(text: string, entry: string, ordinary: string)
+    val out = zce_ir(text)
+    val second = zce_body(out, entry)
+    val first = zce_body(out, ordinary)
+
+    assert(second.contains("@sysl.contract("), second)
+    assert(!zce_counts(second), second)
+    assert(first.contains("@sysl.contract("), first)
+    assert(first.contains("@arc.retain"), first)
+end zce_entry_counts_nothing
+
+private zce_run(text: string, level: string) -> ZceRun
+    val root = make_temp_dir("sysl-zce").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    force_alloc_counting(true)
+    force_retain_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(s"$root/built"))
+
+    force_retain_counting(false)
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return ZceRun(false, failure_text(why), "")
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ZceRun(false, "could not be started", "")
+        Ok(o) -> ZceRun(o.status.ok(), o.text, o.err.unwrap_or(""))
+end zce_run
+
+private zce_retains(run: ZceRun) -> long = retain_count_reported(run.err) match
+    Some(c) -> c.retains
+    None -> -1
+
+// Printed exactly `expected` at both levels, exited cleanly, gave everything back; the retains `-O0`
+// took.
+private zce_prints(text: string, expected: string) -> long
+    var retains: long = 0
+
+    for level in ["2", "0"]
+        val run = zce_run(text, level)
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}")
+        assert_eq(run.out, expected)
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+        retains = zce_retains(run)
+        assert(retains >= 0, run.err)
+
+    retains
+end zce_prints
+
+// Called through `entry`, stopped by a failed clause at both levels, reporting what `ordinary`
+// reports at that level, and that report names `said`.
+private zce_fails_as(text: string, ordinary: string, said: string, entry: string)
+    val main = zce_main(zce_ir(text))
+
+    assert(main.contains("@" + entry + "("), main)
+
+    for level in ["0", "2"]
+        val run = zce_run(text, level)
+        val base = zce_run(ordinary, level)
+
+        assert(!run.ok, s"-O$level: ${run.out}")
+        assert(!base.ok, s"-O$level: ${base.out}")
+        assert(run.err.contains(said), run.err)
+        assert_eq(run.err, base.err)
+end zce_fails_as
+
+// -- the programs ---------------------------------------------------------------------------------------
+
+// A clause that writes, so a function carrying it is not inert and keeps the ordinary entry. Written
+// after the clause under test, which fails first, so the two programs report the same line.
+private zce_writes() -> string = "        require bump()"
+
+private zce_bump() -> string = zce_text(["var hits = 0", "", "bump() -> bool", "    hits += 1",
+                                         "    true"])
+
+// A ring of strings made at run time (so every answer is counted), its `peek` carrying `clauses`.
+private zce_ring(head: string, clauses: string, calls: string) -> string =
+    zce_text(["struct Ring", "    elems: []string", "    count: usize", head, "", "impl Ring",
+              "    peek(self, i: usize) -> string", clauses, "", "        self.elems[i]", "", zce_bump(),
+              "main()", "    val tag = if sysl.process.pid() > 0 then \"0\" else \"1\"",
+              "    var b = [\"ab\" + tag, \"cd\" + tag, \"\" + tag[0..<0]]", "    val r = Ring(b[0..<3], 3)",
+              calls])
+
+// A name holder whose `label` answers its field: one place expression.
+private zce_named(head: string, clauses: string, calls: string) -> string =
+    zce_text(["struct Named", "    name: string", "    n: int", head, "", "impl Named",
+              "    label(self, k: int) -> string", clauses, "", "        self.name", "", zce_bump(),
+              "make(s: string) -> Named = Named(s, 2)", "",
+              "main()", "    val tag = if sysl.process.pid() > 0 then \"0\" else \"1\"",
+              "    val x = Named(\"xy\" + tag, 2)", "    val e = Named(\"\" + tag[0..<0], 2)", calls])
+
+private zce_ring_clauses() -> string = zce_text(["        require i < self.count, \"in range\"",
+                                                 "        ensure result.len > 0, \"not empty\""])
+
+private zce_named_clauses() -> string = zce_text(["        require k < self.n, \"k below n\"",
+                                                  "        ensure result.len > 1, \"long\""])
+
+// -- the +0 entry ---------------------------------------------------------------------------------------
+
+@test("a function with a require and an ensure is called through its +0 entry")
+zce_zero_entry_called()
+    if !zce_ready() then return
+
+    val main = zce_main(zce_ir(zce_ring("", zce_ring_clauses(), "    print(r.peek(1))")))
+
+    assert(main.contains("@Ring.peek-zero("), main)
+    assert(!main.contains("@Ring.peek.owned("), main)
+end zce_zero_entry_called
+
+@test("a +0 entry's require and ensure that hold answer the element and take no count of it")
+zce_zero_holds_takes_no_count()
+    if !zce_ready() then return
+
+    val calls = "    print(r.peek(0), r.peek(1))"
+    val text = zce_ring("", zce_ring_clauses(), calls)
+
+    zce_entry_counts_nothing(text, "Ring.peek-zero", "Ring.peek.owned")
+    assert_eq(zce_prints(text, "ab0 cd0\n"), zce_prints(zce_ring("", "", calls), "ab0 cd0\n"))
+end zce_zero_holds_takes_no_count
+
+@test("a +0 entry's failing require reports what the ordinary entry's does")
+zce_zero_require_fails()
+    if !zce_ready() then return
+
+    val calls = "    print(r.peek(3))"
+
+    zce_fails_as(zce_ring("", zce_ring_clauses(), calls), zce_ring("", zce_ring_clauses() + zce_writes(), calls),
+                 "require failed: in range", "Ring.peek-zero")
+end zce_zero_require_fails
+
+@test("a +0 entry's failing ensure over its answer reports what the ordinary entry's does")
+zce_zero_ensure_fails()
+    if !zce_ready() then return
+
+    val calls = "    print(r.peek(2))"
+
+    zce_fails_as(zce_ring("", zce_ring_clauses(), calls), zce_ring("", zce_ring_clauses() + zce_writes(), calls),
+                 "ensure failed: not empty", "Ring.peek-zero")
+end zce_zero_ensure_fails
+
+@test("a +0 entry's old snapshot is taken, compared and given back")
+zce_zero_old()
+    if !zce_ready() then return
+
+    val clauses = "        ensure old(self.elems[i]) == result, \"same\""
+    val text = zce_ring("", clauses, "    print(r.peek(0), r.peek(1))")
+
+    assert(zce_main(zce_ir(text)).contains("@Ring.peek-zero("), text)
+    zce_prints(text, "ab0 cd0\n")
+end zce_zero_old
+
+@test("a +0 entry's failing ensure over an old snapshot reports what the ordinary entry's does")
+zce_zero_old_fails()
+    if !zce_ready() then return
+
+    val clauses = "        ensure old(self.count) > 5, \"grown\""
+    val calls = "    print(r.peek(0))"
+
+    zce_fails_as(zce_ring("", clauses, calls), zce_ring("", clauses + "\n" + zce_writes(), calls),
+                 "ensure failed: grown", "Ring.peek-zero")
+end zce_zero_old_fails
+
+@test("a +0 entry of a struct with an invariant checks its clauses and takes no count")
+zce_zero_invariant()
+    if !zce_ready() then return
+
+    val head = "    invariant count <= elems.len"
+    val calls = "    print(r.peek(1))"
+    val text = zce_ring(head, zce_ring_clauses(), calls)
+
+    assert(zce_main(zce_ir(text)).contains("@Ring.peek-zero("), text)
+    assert_eq(zce_prints(text, "cd0\n"), zce_prints(zce_ring(head, "", calls), "cd0\n"))
+    zce_fails_as(zce_ring(head, zce_ring_clauses(), "    print(r.peek(7))"),
+                 zce_ring(head, zce_ring_clauses() + zce_writes(), "    print(r.peek(7))"), "require failed: in range",
+                 "Ring.peek-zero")
+end zce_zero_invariant
+
+// A generic ring of `&Item`s, whose destructor says when each goes: a count missing shows as an early
+// `drop`, one taken twice as a leak.
+private zce_items(clauses: string) -> string =
+    zce_text(["struct Item", "    key: int", "", "impl Drop for Item", "    drop(self) = print(\"drop\", self.key)",
+              "", "struct Ring[T]", "    elems: []T", "    count: usize", "", "impl[T] Ring[T]",
+              "    peek(self, i: usize) -> T", clauses, "", "        self.elems[i]", "", zce_bump(), "main()",
+              "    var b = [Item(1), Item(2)]", "    val r = Ring(b[0..<2], 2)",
+              "    print(r.peek(0).key + r.peek(1).key)"])
+
+@test("a generic +0 entry answering a &T with a Drop checks its require and frees every item once")
+zce_zero_drop_type()
+    if !zce_ready() then return
+
+    val clauses = "        require i < self.count, \"in range\""
+    val text = zce_items(clauses)
+
+    assert(zce_main(zce_ir(text)).contains("@Ring.peek.ref.Item-zero("), text)
+    zce_entry_counts_nothing(text, "Ring.peek.ref.Item-zero", "Ring.peek.ref.Item.owned")
+    assert_eq(zce_prints(text, "3\ndrop 1\ndrop 2\n"), zce_prints(zce_items(""), "3\ndrop 1\ndrop 2\n"))
+    zce_prints(zce_items(clauses + "\n" + zce_writes()), "3\ndrop 1\ndrop 2\n")
+end zce_zero_drop_type
+
+// -- the place entry ------------------------------------------------------------------------------------
+
+@test("a function with a require and an ensure is called through its place entry")
+zce_place_entry_called()
+    if !zce_ready() then return
+
+    val main = zce_main(zce_ir(zce_named("", zce_named_clauses(), "    print(x.label(1))")))
+
+    assert(main.contains("@Named.label-place("), main)
+    assert(!main.contains("@Named.label.owned("), main)
+end zce_place_entry_called
+
+@test("a place entry's require and ensure that hold answer the field and take no count of it")
+zce_place_holds_takes_no_count()
+    if !zce_ready() then return
+
+    val calls = "    print(x.label(0), x.label(1))"
+    val text = zce_named("", zce_named_clauses(), calls)
+
+    zce_entry_counts_nothing(text, "Named.label-place", "Named.label.owned")
+    assert_eq(zce_prints(text, "xy0 xy0\n"), zce_prints(zce_named("", "", calls), "xy0 xy0\n"))
+end zce_place_holds_takes_no_count
+
+@test("a place entry's failing require reports what the ordinary entry's does on a temporary receiver")
+zce_place_require_fails()
+    if !zce_ready() then return
+
+    val text = zce_named("", zce_named_clauses(), "    print(x.label(5))")
+    val ordinary = zce_named("", zce_named_clauses(), "    print(make(\"xy\").label(5))")
+
+    assert(zce_main(zce_ir(ordinary)).contains("@Named.label.owned("), ordinary)
+    zce_fails_as(text, ordinary, "require failed: k below n", "Named.label-place")
+end zce_place_require_fails
+
+@test("a place entry's failing ensure over its answer reports what the ordinary entry's does")
+zce_place_ensure_fails()
+    if !zce_ready() then return
+
+    zce_fails_as(zce_named("", zce_named_clauses(), "    print(e.label(0))"),
+                 zce_named("", zce_named_clauses(), "    print(make(\"\").label(0))"), "ensure failed: long",
+                 "Named.label-place")
+end zce_place_ensure_fails
+
+@test("a place entry's old snapshot is taken, compared and given back")
+zce_place_old()
+    if !zce_ready() then return
+
+    val text = zce_named("", "        ensure old(self.name) == result, \"same\"", "    print(x.label(0))")
+
+    assert(zce_main(zce_ir(text)).contains("@Named.label-place("), text)
+    zce_prints(text, "xy0\n")
+end zce_place_old
+
+@test("a place entry of a struct with an invariant checks its clauses and takes no count")
+zce_place_invariant()
+    if !zce_ready() then return
+
+    val head = "    invariant n >= 0"
+    val calls = "    print(x.label(1))"
+    val text = zce_named(head, zce_named_clauses(), calls)
+
+    assert(zce_main(zce_ir(text)).contains("@Named.label-place("), text)
+    assert_eq(zce_prints(text, "xy0\n"), zce_prints(zce_named(head, "", calls), "xy0\n"))
+    zce_fails_as(zce_named(head, zce_named_clauses(), "    print(x.label(9))"),
+                 zce_named(head, zce_named_clauses(), "    print(make(\"q\").label(9))"), "require failed: k below n",
+                 "Named.label-place")
+end zce_place_invariant
+
+// A holder of one `&Item` whose `get` answers it: a place entry answering a type with a `Drop`.
+private zce_holder(clauses: string) -> string =
+    zce_text(["struct Item", "    key: int", "", "impl Drop for Item", "    drop(self) = print(\"drop\", self.key)",
+              "", "struct Holder", "    it: &Item", "    n: int", "", "impl Holder",
+              "    get(self, k: int) -> &Item", clauses, "", "        self.it", "", zce_bump(), "main()",
+              "    val h = Holder(Item(4), 1)", "    print(h.get(0).key + h.get(0).key)"])
+
+@test("a place entry answering a &T with a Drop checks its require and frees the item once")
+zce_place_drop_type()
+    if !zce_ready() then return
+
+    val clauses = "        require k < self.n, \"k below n\""
+    val text = zce_holder(clauses)
+
+    assert(zce_main(zce_ir(text)).contains("@Holder.get-place("), text)
+    zce_entry_counts_nothing(text, "Holder.get-place", "Holder.get.owned")
+    assert_eq(zce_prints(text, "8\ndrop 4\n"), zce_prints(zce_holder(""), "8\ndrop 4\n"))
+    zce_prints(zce_holder(clauses + "\n" + zce_writes()), "8\ndrop 4\n")
+end zce_place_drop_type
+
+// -- where the ordinary entry is still the one -----------------------------------------------------------
+
+@test("a clause that writes keeps the ordinary entry, and the clause still runs")
+zce_writing_clause_keeps_ordinary()
+    if !zce_ready() then return
+
+    val ring = zce_ring("", zce_ring_clauses() + zce_writes(), "    print(r.peek(1), hits)")
+    val named = zce_named("", zce_named_clauses() + zce_writes(), "    print(x.label(1), hits)")
+    val rm = zce_main(zce_ir(ring))
+    val nm = zce_main(zce_ir(named))
+
+    assert(!rm.contains("-zero(") && rm.contains("@Ring.peek.owned("), rm)
+    assert(!nm.contains("-place(") && nm.contains("@Named.label.owned("), nm)
+    zce_prints(ring, "cd0 1\n")
+    zce_prints(named, "xy0 1\n")
+end zce_writing_clause_keeps_ordinary

@@ -240,21 +240,7 @@ gen_function(e: *Emit, f: TFunc) -> Option[IrFunc]
     // A member is handed a receiver that passed its struct's clauses, and says so to the optimizer.
     assume_receiver_invariant(e, f)
 
-    // Each `old(e)` snapshots the entry value into a hidden owned slot, exactly as a `var` would, so
-    // a postcondition can compare the returned state against the state on entry. The slot is
-    // released with every other local at each return.
-    for i in 0..<f.olds.len()
-        push_temps(e)
-
-        val old = f.olds[i]
-        val oty = texpr_type(old)
-        val v = gen_expr(e, old)
-
-        alloca(e, VReg(s"old.$i.addr"), lty(e, oty))
-        retain_value(e, oty, v)
-        emit(e, InStore(lty(e, oty), v, VReg(s"old.$i.addr"), AccPlain, None))
-        own_slot(e, s"old.$i", oty)
-        pop_temps(e)
+    snapshot_olds(e, f)
 
     // A task is made suspended: everything above ran at the call, and the body runs when the task is
     // first resumed.
@@ -348,6 +334,24 @@ gen_function(e: *Emit, f: TFunc) -> Option[IrFunc]
 
     Some(if strict then strict_fp_body(e, built) else built)
 end gen_function
+
+// Each `old(e)` snapshots the entry value into a hidden owned slot, exactly as a `var` would, so a
+// postcondition can compare the returned state against the state on entry. The slot is released with
+// every other local at each return. Every entry of a function takes them alike (`place_entry.sysl`).
+snapshot_olds(e: *Emit, f: TFunc)
+    for i in 0..<f.olds.len()
+        push_temps(e)
+
+        val old = f.olds[i]
+        val oty = texpr_type(old)
+        val v = gen_expr(e, old)
+
+        alloca(e, VReg(s"old.$i.addr"), lty(e, oty))
+        retain_value(e, oty, v)
+        emit(e, InStore(lty(e, oty), v, VReg(s"old.$i.addr"), AccPlain, None))
+        own_slot(e, s"old.$i", oty)
+        pop_temps(e)
+end snapshot_olds
 
 // Whether `f` keeps a count of its own for its parameter `j` from entry, before the +0 analysis
 // (`plus0_locals.sysl`) takes back what it can borrow: one `owning` owns (`owns`) or a direct call
