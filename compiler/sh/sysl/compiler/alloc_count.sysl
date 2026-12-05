@@ -97,6 +97,8 @@ alloc_count_text(word: string) -> string
     s"""
     @sysl.count.live = internal global i64 0
     @sysl.count.base = internal global i64 0
+    @sysl.count.pre = internal global i64 0
+    @sysl.count.held = internal global i64 0
     @sysl.count.bytes = internal global $word 0
     @sysl.count.said = private constant [${said.bytes.len + 2} x i8] c"$said\\0A\\00"
     @sysl.count.wrong = private constant [${wrong.bytes.len + 2} x i8] c"$wrong\\0A\\00"
@@ -168,6 +170,35 @@ alloc_count_text(word: string) -> string
       ret void
     }
 
+    define internal void @sysl.count.hold_from() {
+    entry:
+      %n = load atomic i64, ptr @sysl.count.live monotonic, align 8
+      store i64 %n, ptr @sysl.count.pre
+      ret void
+    }
+
+    define internal void @sysl.count.hold_to() {
+    entry:
+      %n = load atomic i64, ptr @sysl.count.live monotonic, align 8
+      %pre = load i64, ptr @sysl.count.pre
+      %held = sub i64 %n, %pre
+      store i64 %held, ptr @sysl.count.held
+      %base = load i64, ptr @sysl.count.base
+      %raised = add i64 %base, %held
+      store i64 %raised, ptr @sysl.count.base
+      ret void
+    }
+
+    define internal void @sysl.count.hold_end() {
+    entry:
+      %held = load i64, ptr @sysl.count.held
+      %base = load i64, ptr @sysl.count.base
+      %lowered = sub i64 %base, %held
+      store i64 %lowered, ptr @sysl.count.base
+      store i64 0, ptr @sysl.count.held
+      ret void
+    }
+
     define internal void @sysl.count.report() {
     entry:
       %live = load atomic i64, ptr @sysl.count.live monotonic, align 8
@@ -209,6 +240,16 @@ gen_alloc_count_mark(e: *Emit)
     request_text(e, "sysl.count", alloc_count_text(s"i${e.word_bits}"))
     emit(e, ir_call(None, LVoid, VGlobal("sysl.count.mark"), buf()))
 end gen_alloc_count_mark
+
+// The entry builds the slice `main` receives and gives it back after `main` returns. A program that
+// leaves through `exit` never reaches that release, so what the entry took for the arguments is not
+// the program's to leak: it is added to the mark while `main` runs (`which` is `hold_from` before the
+// slice is built, `hold_to` after, `hold_end` once it is released again).
+gen_alloc_count_hold(e: *Emit, which: string)
+    if !alloc_counting_active() then return
+
+    emit(e, ir_call(None, LVoid, VGlobal(s"sysl.count.$which"), buf()))
+end gen_alloc_count_hold
 
 // Whether this module carries the counting runtime, and so defines the pair and declares `free`,
 // `posix_memalign`, `abort` and `getenv` itself (`dprintf` and `atexit` are the reports' shared text,
