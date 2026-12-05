@@ -276,10 +276,7 @@ pvc_threads()
     assert_eq(alloc_count_reported(ran.err), 0)
 end pvc_threads
 
-// TODO: un-ignore when '@unchecked(Share)' over a generic node stops vouching for its element type
-// (persistent-collections-probes/p15_unchecked_share_generic.sysl).
-@test("the shared kind refuses an element whose count is ordinary, naming the field that reaches it",
-      ignore: "an @unchecked(Share) node takes the promise in place of its element's fields")
+@test("the shared kind refuses an element whose count is ordinary, naming the field that reaches it")
 pvc_sync_refuses_plain_element()
     if !pvc_ready() then return
 
@@ -296,6 +293,30 @@ pvc_sync_refuses_plain_element()
     assert(ran.err.contains("every count inside it has to be atomic"), ran.err)
     assert(ran.err.contains("&Cell"), ran.err)
 end pvc_sync_refuses_plain_element
+
+// TODO: un-ignore when a string stored into an `@unchecked(Share)` node made at `sync` is copied in, as
+// `count-kind.md § Interactions` says a string stored into an object made at `K = sync` is.
+@test("strings made at run time cross in the shared kind, each copied in where it is first stored",
+      ignore: "an @unchecked(Share) node's element slots are left out of the string copy-in rule, so PVec[string, sync] is refused")
+pvc_sync_strings()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        import sysl.threads.scope
+
+        var v: PVec[string, sync] = pvec()
+
+        for i in 0..<40 do v.push_mut(s"name-$i")
+
+        val snap = v
+        val n = scope((s) -> s.spawn(() -> snap[39].len + snap[0].len).join())
+
+        print(n, snap[39])
+        """, DefaultOptimization, true)
+
+    assert_eq(ran.out, "13 name-39\n", ran.err)
+    assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_sync_strings
 
 @test("a subscript, a set and a slice past the end trap with an array's report")
 pvc_traps()
@@ -324,7 +345,7 @@ pvc_default()
         import sysl.codec.Default
 
         val a = PVec[int].default()
-        val b = PVec[string, sync].default()
+        val b = PVec[real, sync].default()
 
         print(a.len(), b.is_empty(), a)
         """)

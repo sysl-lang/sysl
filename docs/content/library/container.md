@@ -536,6 +536,24 @@ main()
 500499
 ```
 
+The shared kind refuses an element whose own count is ordinary, as any `&sync` object does:
+
+```sysl
+import sysl.container.{PVec, pvec}
+
+struct Cell
+    n: int
+
+main()
+    val v: PVec[&Cell, sync] = pvec()
+
+    print(v.len())
+```
+
+```error
+every count inside it has to be atomic
+```
+
 A vector is a [`Walk`](/library/iter/) (`for x in v`), its `iter()` is the head of a lazy chain that
 also runs from the back, and `collect` builds one. It is `Eq` and `Hash` where its element is — equal
 vectors hash alike, and as the slice of the same elements does — and it renders as a `Buf` does.
