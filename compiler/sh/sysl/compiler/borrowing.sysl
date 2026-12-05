@@ -71,7 +71,8 @@ end Verdict
 // calls only those -- which is exactly where the pair costs most. It is also what lets a caller hand
 // such a function a place with no snapshot at all (`indirect_arg`): a body that can write nothing
 // cannot change what it was given. A contract clause is code too, emitted around the body rather
-// than inside it, so a function carrying one is left alone.
+// than inside it, so it is judged as the body is: its reads are reads and a call in it is a call. A
+// clause that fails ends the program with the runtime's report, which calls nothing of the program's.
 //
 // **A call is allowed where its callee is itself one of these**, so the question is answered over
 // the whole program at once. A function that calls only functions that can release nothing cannot
@@ -169,16 +170,26 @@ private call_summary(p: TProgram, owning: Set[string]) -> CallSummary
         val f = p.funcs[i]
         val sink: &CallSink = CallSink(buf())
         val exits: &CallSink = CallSink(buf())
-        val v: &Verdict = Verdict(f.requires.is_empty() && f.ensures.is_empty() && f.olds.is_empty() &&
-                                  f.variant.is_none() && !owning.has(f.name))
+        val v: &Verdict = Verdict(f.variant.is_none() && !owning.has(f.name))
         val q: &QuietSink = QuietSink(v.ok, buf(), buf(), buf())
 
         if v.ok
             val b = Body(f.params, own_locals(f), declared_names(f), exit_kinds(f.body))
 
-            walk_block_stmts(f.body, TWalk(true, x -> inert_node(v, sink, exits, q, b, x),
-                                           w -> both_refuse(v, q),
-                                           s -> if !inert_stmt(s) then both_refuse(v, q)))
+            val walk = TWalk(true, x -> inert_node(v, sink, exits, q, b, x),
+                             w -> both_refuse(v, q),
+                             s -> if !inert_stmt(s) then both_refuse(v, q))
+
+            walk_block_stmts(f.body, walk)
+
+            for item in f.requires
+                walk_texpr(item.cond, walk)
+
+            for item in f.ensures
+                walk_texpr(item.cond, walk)
+
+            for item in f.olds
+                walk_texpr(item, walk)
 
         out.ok.push(v.ok)
         out.calls.push(sink.names)
