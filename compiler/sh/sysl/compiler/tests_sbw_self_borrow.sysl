@@ -1,0 +1,334 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{replace_all, str_builder}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A `(self)` member that only reads its receiver is lent the receiver where it lies, the way any
+// read-only by-value parameter is (`borrowing.sysl`'s `read_by_address`; memory.md § "Passing a
+// reference to a call usually costs nothing"): reached through a `&T`, a `*T`, a module `var`, a
+// field of a field, a local, a generic instance or a trait object, the call copies nothing and takes
+// no count of the receiver's counted fields. Where the callee could write the original through
+// another name -- the module `var` it was read from, a reference back to its holder, a closure, a
+// raw pointer -- the caller lends a snapshot instead, and the member reads what a copy would.
+//
+// The axes and their cells:
+// - the receiver's fields: two strings and two `&T` (`Big`), scalars only (`Scal`);
+// - where it is reached: a `&T` parameter's field, a `*T` parameter's field, a module `var`, a field
+//   of a field, a by-value parameter, a local `val`, a generic `T` (wide counted, wide scalar, `&T`),
+//   a `&Trait`;
+// - who writes the original during the call: nobody (lent in place), the module `var`, a holder
+//   reached through a module `var`, a closure argument, a raw pointer argument (each lent a snapshot);
+// - the optimizer: `-O0` (the convention as written) and `-O2` (after inlining).
+// The counts are pinned by running the program; that the receiver is not copied, by its IR
+// (`sbw_lent_in_place_ir`). With the lending switched off for `self` the counts stay at zero -- the
+// guaranteed convention takes none for a callee that writes no field -- and only the IR test is red.
+// Not a cell: a write from another thread -- a `&sync T`'s referent cannot hold a by-value struct
+// whose fields a `(self)` member could see change without a lock, and a lock's guard is a `*self` reach.
+
+private sbw_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end sbw_ready
+
+// The program built at `level` with its shares counted and run: what it printed, and how many
+// retains it took (-1 where it did not build or run).
+private sbw_run(text: string, level: string) -> (string, long)
+    val root = make_temp_dir("sysl-sbw").unwrap()
+    val exe = s"$root/built"
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+    force_retain_counting(true)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_retain_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (s"refused: ${failure_text(why)}", -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(o) ->
+            val retains = retain_count_reported(o.err.unwrap_or("")) match
+                Some(c) -> c.retains
+                None -> -1
+
+            (o.text, retains)
+end sbw_run
+
+// The program's emitted IR.
+private sbw_ir(text: string) -> string
+    val root = make_temp_dir("sysl-sbw").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, forms_imported(text)).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end sbw_ir
+
+// One function's emitted text, from the `define` of the symbol `name` to the brace that closes it.
+private sbw_body(out: string, name: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && mentions_as_written(line, name) then inside = true
+
+        if inside
+            if line == "}" then return b.finish()
+
+            b.push(line)
+            b.push_char('\n')
+
+    if inside then b.finish() else s"no definition of '$name' in:\n$out"
+end sbw_body
+
+// -- read in place: no copy, no count -------------------------------------------------------------
+
+private sbw_readers() -> string = raw"""
+    struct Node
+        v: int
+
+    trait Sized2
+        size(self) -> int
+
+    struct Big
+        a: string
+        b: string
+        c: &Node
+        d: &Node
+
+        len_of(self) -> int = int(self.a.len + self.b.len) + self.c.v + self.d.v
+
+    impl Sized2 for Big
+        size(self) -> int = self.len_of()
+
+    struct Scal
+        a: int
+        b: int
+        c: int
+        d: int
+        e: int
+        f: int
+
+        sum(self) -> int = self.a + self.b + self.c + self.d + self.e + self.f
+
+    impl Sized2 for Scal
+        size(self) -> int = self.sum()
+
+    impl Sized2 for Node
+        size(self) -> int = self.v
+
+    struct Holder
+        big: Big
+        sc: Scal
+
+    struct Outer
+        h: Holder
+
+    var G: Big = Big("x", "y", Node(1), Node(2))
+
+    via_ref(r: &Holder) -> int = r.big.len_of()
+
+    via_ref_sc(r: &Holder) -> int = r.sc.sum()
+
+    via_ptr(p: *Holder) -> int = p.big.len_of()
+
+    via_global() -> int = G.len_of()
+
+    via_ff(o: &Outer) -> int = o.h.big.len_of()
+
+    via_param(b: Big) -> int = b.len_of()
+
+    gen[T: Sized2](x: T) -> int = x.size()
+
+    main()
+        val h: &Holder = Holder(Big("ab", "cd", Node(3), Node(4)), Scal(1, 2, 3, 4, 5, 6))
+        val o: &Outer = Outer(Holder(Big("ab", "cd", Node(3), Node(4)), Scal(1, 2, 3, 4, 5, 6)))
+        var t = Holder(Big("ab", "cd", Node(3), Node(4)), Scal(1, 2, 3, 4, 5, 6))
+        val local = Big("ab", "cd", Node(3), Node(4))
+        val s: &Sized2 = Big("ab", "cd", Node(3), Node(4))
+        var total = 0
+
+        for i in 0..<100
+            total += CALL
+
+        print(total)
+    """
+
+// `call`, made a hundred times, prints `want` at both ends of the optimizer and takes no retain.
+private sbw_reads(call: string, want: string)
+    if !sbw_ready() then return
+
+    for level in ["0", "2"]
+        val run = sbw_run(replace_all(sbw_readers(), "CALL", call), level)
+
+        assert_eq(run.0, want)
+        assert(run.1 == 0, s"-O$level took ${run.1} retains for $call")
+end sbw_reads
+
+@test("sbw_ a '(self)' reader reached through a '&T' field takes no count of its strings and references")
+sbw_through_a_reference()
+    sbw_reads("via_ref(h)", "1100\n")
+
+@test("sbw_ a '(self)' reader of a scalar struct reached through a '&T' field takes no count")
+sbw_scalars_through_a_reference()
+    sbw_reads("via_ref_sc(h)", "2100\n")
+
+@test("sbw_ a '(self)' reader reached through a '*T' field takes no count")
+sbw_through_a_pointer()
+    sbw_reads("via_ptr(&t)", "1100\n")
+
+@test("sbw_ a '(self)' reader of a module 'var' takes no count")
+sbw_of_a_global()
+    sbw_reads("via_global()", "500\n")
+
+@test("sbw_ a '(self)' reader reached through a field of a field takes no count")
+sbw_through_a_field_of_a_field()
+    sbw_reads("via_ff(o)", "1100\n")
+
+@test("sbw_ a '(self)' reader of a by-value parameter lent a '&T' field takes no count")
+sbw_of_a_lent_parameter()
+    sbw_reads("via_param(h.big)", "1100\n")
+
+@test("sbw_ a '(self)' reader of a local 'val' takes no count")
+sbw_of_a_local()
+    sbw_reads("local.len_of()", "1100\n")
+
+@test("sbw_ a generic '(self)' reader at a wide counted struct reached through a '&T' takes no count")
+sbw_generic_counted()
+    sbw_reads("gen(h.big)", "1100\n")
+
+@test("sbw_ a generic '(self)' reader at a wide scalar struct reached through a '&T' takes no count")
+sbw_generic_scalars()
+    sbw_reads("gen(h.sc)", "2100\n")
+
+@test("sbw_ a generic '(self)' reader at a '&T' read out of a struct takes no count")
+sbw_generic_reference()
+    sbw_reads("gen(h.big.c)", "300\n")
+
+@test("sbw_ a '(self)' reader reached through a trait object takes no count")
+sbw_through_a_trait_object()
+    sbw_reads("s.size()", "1100\n")
+
+@test("sbw_ the reader's body takes its receiver's address, and the caller lends the field where it lies")
+sbw_lent_in_place_ir()
+    if !sbw_ready() then return
+
+    val calls = "via_ref(h) + via_ref_sc(h) + via_ptr(&t) + via_global() + via_ff(o)"
+    val out = sbw_ir(replace_all(sbw_readers(), "CALL", calls))
+
+    assert(sbw_body(out, "Big.len_of.owned").contains("ptr noalias readonly %self.param"), out)
+    assert(sbw_body(out, "Scal.sum.owned").contains("ptr noalias readonly %self.param"), out)
+
+    val sc = sbw_body(out, "via_ref_sc")
+
+    assert(sc.contains("call i32 @Scal.sum.owned(") && !sc.contains("alloca %struct.Scal"), sc)
+
+    for name in ["via_ref", "via_ptr", "via_global", "via_ff"]
+        val body = sbw_body(out, name)
+
+        assert(body.contains("call i32 @Big.len_of.owned("), body)
+        assert(!body.contains("alloca %struct.Big") && !body.contains("retain"), body)
+
+    assert(sbw_body(out, "via_global").contains("@Big.len_of.owned(ptr @G)"), out)
+end sbw_lent_in_place_ir
+
+// -- an alias the callee may write through: a snapshot -------------------------------------------
+
+private sbw_writers() -> string = raw"""
+    struct Node
+        v: int
+
+    struct Big
+        a: string
+        c: &Node
+        d: &Node
+
+    struct Holder
+        big: Big
+
+    var G: Big = Big("x", Node(1), Node(2))
+    var H: Option[&Holder] = None
+
+    impl Big
+        peek_global(self) -> int
+            val before = self.c.v
+            G.c = Node(90)
+            before * 1000 + self.c.v
+
+        peek_holder(self) -> int
+            val before = self.c.v
+            H.unwrap().big.c = Node(70)
+            before * 1000 + self.c.v
+
+        peek_fn(self, f: &Fn() -> unit) -> int
+            val before = self.c.v
+            f()
+            before * 1000 + self.c.v
+
+        peek_ptr(self, p: *Holder) -> int
+            val before = self.c.v
+            p.big = Big("q", Node(50), Node(51))
+            before * 1000 + self.c.v + self.d.v
+
+    main()
+        val h: &Holder = Holder(Big("ab", Node(3), Node(4)))
+        var t = Holder(Big("ab", Node(5), Node(6)))
+
+        H = Some(h)
+        print(CALL)
+        print(AFTER)
+        H = None
+    """
+
+// `call` prints what a copy of the receiver would answer, then `after` the write that landed on
+// the original; the snapshot took its counts.
+private sbw_snapshot(call: string, after: string, want: string)
+    if !sbw_ready() then return
+
+    for level in ["0", "2"]
+        val run = sbw_run(replace_all(replace_all(sbw_writers(), "CALL", call), "AFTER", after), level)
+
+        assert_eq(run.0, want)
+        assert(run.1 > 0, s"-O$level took no retain for the snapshot of $call")
+end sbw_snapshot
+
+@test("sbw_ a '(self)' member of a module 'var' that writes that 'var' reads a snapshot")
+sbw_written_global()
+    sbw_snapshot("G.peek_global()", "G.c.v", "1001\n90\n")
+
+@test("sbw_ a '(self)' member that writes its holder through a module 'var' reads a snapshot")
+sbw_written_holder()
+    sbw_snapshot("h.big.peek_holder()", "h.big.c.v", "3003\n70\n")
+
+@test("sbw_ a '(self)' member whose closure argument writes the holder reads a snapshot")
+sbw_written_by_closure()
+    sbw_snapshot("h.big.peek_fn(() -> h.big = Big(\"cd\", Node(60), Node(61)))", "h.big.c.v", "3003\n60\n")
+
+@test("sbw_ a '(self)' member writing its holder through a raw pointer reads a snapshot")
+sbw_written_through_pointer()
+    sbw_snapshot("t.big.peek_ptr(&t)", "t.big.c.v", "5011\n50\n")
