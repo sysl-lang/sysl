@@ -5616,7 +5616,7 @@ same `pop` reading `r.n` first, or keeping a reference of its own with `val kept
 the name the pattern bound is held to the rule; a copy of it is a holder. **Where the place is an
 `Option`, `match self.top.take()` is the one-call way out**: `take` answers what the place held and leaves
 `None`, so the scrutinee is a value, the pattern owns what it binds, and the arm may write `self.top` and
-use `r` after (`Option.take` and `replace`, in [Errors](errors.md#the-members)).
+use `r` after (`Option.take` and `replace`, in [Errors](/reference/errors/#the-members)).
 
 ```sysl
 struct Node

@@ -576,7 +576,7 @@ The model is **unification**: each parameter is solved by matching the declared 
 types against the actual argument types and the expected type. A parameter left undetermined by
 **both** directions is a compile error asking for an annotation on the binding, unless the
 declaration wrote a default for it ([§ A function's parameter may carry a
-default](#a-functions-parameter-may-carry-a-default)). There is no silent default.
+default](#a-function-s-parameter-may-carry-a-default)). There is no silent default.
 
 **A literal is consulted last**, because it has no type of its own to offer. A literal takes its type
 from where it appears, and a parameter still being solved cannot yet provide one. So an argument that
@@ -1832,7 +1832,7 @@ print(int(e), where(1))
 
 A parameter of a **trait**, a **struct**, or an **enum** may name the type to use when a use leaves it
 out (a function's and a method's may too, as a last resort, in
-[§ A function's parameter may carry a default](#a-functions-parameter-may-carry-a-default)):
+[§ A function's parameter may carry a default](#a-function-s-parameter-may-carry-a-default)):
 
 ```sysl
 struct Pair[A, B = A]
@@ -3363,7 +3363,7 @@ print(depth(a), depth(c), depth[int, sync](b))
   one-thread kind, and a default may hand on a count written before it (`[count K, count J = K]`). A
   function's or a method's default (`vec_of[T, count K = plain](…)`) is its last resort, used only where
   nothing in the call or its binding settles the kind ([§ A function's parameter may carry a
-  default](#a-functions-parameter-may-carry-a-default)); an `impl` block's takes none.
+  default](#a-function-s-parameter-may-carry-a-default)); an `impl` block's takes none.
 - **`count`, `plain` and `sync` remain ordinary names** everywhere else. A count parameter sits
   beside type and `const` parameters in any order.
 

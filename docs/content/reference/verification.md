@@ -728,7 +728,7 @@ and `!=` (compared field by field) all translate. A member is a function taking 
 by value, `*self` as a WhyML `ref`.
 
 **The struct's `invariant` is assumed and proved at exactly the points the running program checks
-it** ([Checked at every write](errors.md#checked-at-every-write-not-only-at-construction)). It is
+it** ([Checked at every write](/reference/errors/#checked-at-every-write-not-only-at-construction)). It is
 *assumed* of every struct a function is handed — a `self` or `*self` receiver and every parameter of
 the type — because every one of those was checked when it was last written. It is *proved* at every
 construction (the zero value of a `var` with no initializer included), after every field write
