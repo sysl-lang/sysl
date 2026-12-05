@@ -1,0 +1,88 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+
+// A struct with an `invariant` is lowered to a function answering the failure message; the refusal of
+// a struct the proof backend cannot translate names the struct the user wrote, never that `string`.
+
+private pid_library_here() -> bool = std_root().is_ok()
+
+private pid_translated(src: string) -> Result[string, string]
+    val dir = make_temp_dir("sysl-prove-inv").unwrap()
+    val file = s"$dir/test.sysl"
+
+    write_text(file, src).unwrap()
+
+    val c = typed_compilation(file, None).unwrap()
+    val (p, report) = typed_program(c)
+
+    assert(report.is_empty(), "the program compiles")
+
+    val out = whyml_module(p, c.own, "Test", true)
+
+    remove_dir_all(dir).unwrap_or(())
+    out
+end pid_translated
+
+private pid_refusal(src: string) -> string
+    pid_translated(src) match
+        Ok(text) ->
+            assert(false, s"expected a refusal, got:\n$text")
+            ""
+        Err(why) -> why
+end pid_refusal
+
+private val pid_pair = "struct Pair\n    a: int\n    b: int\n    invariant a <= b\n\n"
+
+@test("prove names the struct, not the invariant's message, for a method on it")
+pid_a_method()
+    if !pid_library_here() then return
+
+    assert_eq(pid_refusal("struct Pair\n    a: int\n    b: int\n    invariant a <= b\n\n    gap(self) -> int\n        self.b - self.a\n"),
+              "the proof backend does not translate the type Pair")
+
+@test("prove names the struct for a free function taking it")
+pid_a_parameter()
+    if !pid_library_here() then return
+
+    assert_eq(pid_refusal(pid_pair + "gap(p: Pair) -> int\n    ensure result >= 0\n    p.b - p.a\n"),
+              "the proof backend does not translate the type Pair")
+
+@test("prove names the struct for a function returning it")
+pid_a_result()
+    if !pid_library_here() then return
+
+    assert_eq(pid_refusal(pid_pair + "make(n: int) -> Pair = Pair(n, n + 1)\n"),
+              "the proof backend does not translate the type Pair")
+
+@test("prove names the outer struct for a struct nested in another, both with invariants")
+pid_a_nested_struct()
+    if !pid_library_here() then return
+
+    val src = pid_pair + "struct Box\n    p: Pair\n    n: int\n    invariant n >= 0\n\n" +
+              "size(b: Box) -> int = b.n\n"
+
+    assert_eq(pid_refusal(src), "the proof backend does not translate the type Box")
+
+@test("prove names the outer struct when only the nested struct has an invariant")
+pid_a_nested_struct_with_an_inner_invariant()
+    if !pid_library_here() then return
+
+    val src = pid_pair + "struct Box\n    p: Pair\n    n: int\n\nsize(b: Box) -> int = b.n\n"
+
+    assert_eq(pid_refusal(src), "the proof backend does not translate the type Box")
+
+@test("prove keeps its wording for a struct with no invariant")
+pid_no_invariant()
+    if !pid_library_here() then return
+
+    assert_eq(pid_refusal("struct P\n    a: int\n    b: int\n\nf(p: P) -> int = p.a\n"),
+              "the proof backend does not translate the type P")
+
+@test("prove translates a program whose invariant struct no declaration reaches")
+pid_an_unreached_struct()
+    if !pid_library_here() then return
+
+    assert(pid_translated(pid_pair + "f(n: int) -> int\n    require n > 0\n    n\n").is_ok(),
+           "an unreached struct is not a refusal")
