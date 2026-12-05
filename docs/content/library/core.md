@@ -305,6 +305,38 @@ through `Debug` into the output costs neither.
 **One function rather than one per type.** `Eq` says the comparison means something and `Debug`
 says how the value is shown, which together are the whole of what a report needs.
 
+**`assert_ne` is the same check turned over**: it takes the same bound and the same trailing
+parameters, and fails when the two are equal.
+
+```sysl
+assert_ne[T: Eq + Debug](got: T, unwanted: T, msg: string = "", …)
+```
+
+```sysl
+assert_ne(1 + 1, 3)
+assert_ne("a", "b", "different names")
+print("both held")
+```
+
+```output
+both held
+```
+
+The two are equal when it fails, so the report shows the value once, through its `Debug`, a string
+keeping its quotes:
+
+```sysl
+print("before")
+assert_ne("x", "x")
+```
+
+```output trap
+before
+```
+
+and standard error says `panic: got "x", want anything else`, with the message ahead of it where one
+was given.
+
 `assert_slice_eq` earns a name of its own, and it is worth being exact about what for now that
 [a slice is `Eq` and `Display`](#a-slice-or-an-array-of-anything-equatable) and so reaches
 `assert_eq` like anything else. Both work; they answer differently:
