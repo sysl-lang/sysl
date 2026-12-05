@@ -72,40 +72,48 @@ join_returns(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
     out
 end join_returns
 
-// The type a block returns a value of, where its `ret` may be moved: one with a value, not after a
-// `musttail` call, and not answering a call (`calls`, from `call_answers`).
+// The type a block returns a value of, where its `ret` may be moved: one with a value, answering
+// neither the call just before it (a `musttail` one whatever it answers) nor a slot an arm gathers a
+// call into (`calls`, from `call_answers`).
 private joinable_ret(b: IrBlock, calls: Set[string]) -> Option[LType] = b.terminator match
     Some(InRet(Some(t), Some(v))) ->
-        if !b.instrs.is_empty() && after_must_tail(b.instrs[b.instrs.len() - 1]) then return None
+        if !b.instrs.is_empty() && answers_last_call(b.instrs[b.instrs.len() - 1], v) then return None
 
         v match
             VReg(r) -> if calls.has(r) then None else Some(t)
             _ -> Some(t)
     _ -> None
 
-private after_must_tail(i: Inst) -> bool = i match
-    InCall(_, _, _, _, _, _, _, must) -> must
+private answers_last_call(i: Inst, v: Val) -> bool = (i, v) match
+    (InCall(_, _, _, _, _, _, _, true), _) -> true
+    (InCall(Some(VReg(d)), _, _, _, _, _, _, _), VReg(r)) -> d == r
     _ -> false
 
-// The registers, by name, holding a call's answer: each call's own result, and each load of a slot
-// some block stores a call's result into straight after the call -- what an `if` or a `match` whose
-// arm ends in a call leaves its value in. A `match` loads that slot in its end block and may still
-// give its scrutinee back in the blocks between there and the `ret`, so a register counts wherever
-// it is defined, not only just before the `ret`.
+// The registers, by name, loaded from a slot an arm of an `if` or a `match` gathers a call's result
+// into -- a block ending in the call, the store of its result and a branch. A `match` loads that slot in its end block and may still give
+// its scrutinee back in the blocks between there and the `ret`, so a register counts wherever it is
+// defined, not only just before the `ret`. A local bound to a call (`val r = f()`) is no such slot:
+// what follows its store in the same block keeps the call from being the function's last act, and
+// splitting its `ret` out of the join would only bring back the merged aggregate the join removes.
 private call_answers(blocks: Buf[IrBlock]) -> Set[string]
     var fed: Set[string] = set()
     var out: Set[string] = set()
 
     for b in blocks
-        for i in 0..<b.instrs.len()
-            b.instrs[i] match
-                InCall(Some(VReg(d)), _, _, _, _, _, _, _) -> out.add(d)
-                InStore(_, VReg(v), VReg(slot), _, _) ->
-                    if i > 0
-                        b.instrs[i - 1] match
-                            InCall(Some(VReg(d)), _, _, _, _, _, _, _) -> if d == v then fed.add(slot)
-                            _ -> ()
-                _ -> ()
+        val n = b.instrs.len()
+
+        if n < 2 then continue
+
+        val arm_end = b.terminator match
+            Some(InBr(_)) -> true
+            _ -> false
+
+        if !arm_end then continue
+
+        (b.instrs[n - 2], b.instrs[n - 1]) match
+            (InCall(Some(VReg(d)), _, _, _, _, _, _, _), InStore(_, VReg(v), VReg(slot), _, _)) ->
+                if d == v then fed.add(slot)
+            _ -> ()
 
     for b in blocks
         for i in b.instrs
