@@ -5048,6 +5048,48 @@ print(x)
 'end x' has no block to close — the 'val x' above it ends on a one-line form, which takes no marker
 ```
 
+**An `impl` of a trait closes with the trait's name**, not the type's — the header already names the
+type, so the marker says which implementation ends. A generic trait closes with its bare name
+(`end From` for `impl From[Theirs] for Mine`), and an `impl` of the type's own members keeps `end Type`:
+
+```sysl
+trait Weigh
+    size(self) -> int
+
+struct Box
+end Box
+
+impl Weigh for Box
+    size(self) -> int = 1
+end Weigh
+
+impl Box
+    twice(self) -> int = 2
+end Box
+
+print(Box().size(), Box().twice())
+```
+
+```output
+1 2
+```
+
+```sysl
+trait Weigh
+    size(self) -> int
+
+struct Box
+end Box
+
+impl Weigh for Box
+    size(self) -> int = 1
+end Box
+```
+
+```error
+a trait impl closes with 'end Weigh'
+```
+
 The statements' own markers — `end if`, `end while`, `end for`, `end loop` and `end match` — are on
 [statements](/reference/statements/), under the same rules.
 

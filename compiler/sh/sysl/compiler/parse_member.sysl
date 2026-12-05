@@ -1164,6 +1164,7 @@ parse_impl_decl(p: *Parser, start: Span, overrides: bool) -> Stmt
     if p.at_kw("[") then tp = parse_type_params(p)
 
     var trait_name = ""
+    var is_call = false
     var trait_args: Buf[TypeRef] = buf()
     var for_type = named_type(p.here(), "")
     val head_at = p.here()
@@ -1179,6 +1180,7 @@ parse_impl_decl(p: *Parser, start: Span, overrides: bool) -> Stmt
         p.expect_kw("->")
         trait_args.push(parse_type(p))
         trait_name = s"Fn${trait_args.len() - 1}"
+        is_call = true
     else
         trait_name = p.qualified_name() match
             Some(n) -> n
@@ -1239,7 +1241,12 @@ parse_impl_decl(p: *Parser, start: Span, overrides: bool) -> Stmt
         if !p.accept(Dedent) then p.want("dedent")
     end if
 
-    accept_end_type(p, for_type)
+    if trait_name == ""
+        accept_end_type(p, for_type)
+    else
+        accept_end_trait(p, if is_call then "Fn" else trait_name, for_type)
+    end if
+
     stmt(start.to(p.just_taken()), ImplDecl(decl))
 end parse_impl_decl
 
@@ -1287,6 +1294,38 @@ private accept_end_type(p: *Parser, expected: TypeRef)
     if type_text(written) != type_text(expected)
         p.fault(at, s"'end ${type_text(written)}' does not match '${type_text(expected)}'")
 end accept_end_type
+
+// `end Weigh` after `impl Weigh for Box`: a trait implementation closes with the TRAIT's name, as
+// the header wrote it (a qualified trait closes qualified, a generic one by its bare name), so
+// the marker never repeats the type the header already names. The type's own name is refused with
+// what to write instead.
+private accept_end_trait(p: *Parser, trait_name: string, for_type: TypeRef)
+    val tokens_at = p.mark()
+    val errors_at = p.errors_at()
+
+    p.skip_newlines()
+
+    if !p.accept_word("end")
+        p.rewind(tokens_at, errors_at)
+        return
+
+    if !begins_type(p.peek())
+        p.rewind(tokens_at, errors_at)
+        return
+
+    val at = p.here()
+    val written = type_text(parse_type(p))
+
+    if written == trait_name then return
+
+    val fix = s"a trait impl closes with 'end ${trait_name}'"
+
+    if written == type_text(for_type)
+        p.fault(at, s"'end ${written}' names the type — ${fix}, the trait it implements, and 'end ${written}' closes an impl of the type's own")
+    else
+        p.fault(at, s"'end ${written}' does not match '${trait_name}' — ${fix}")
+    end if
+end accept_end_trait
 
 // -- what every body holds --------------------------------------------------------------------
 

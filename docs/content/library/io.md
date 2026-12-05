@@ -160,7 +160,7 @@ impl Reader for Memory
         self.at += n
         into[0..<n]
     end read
-end Memory
+end Reader
 
 var m = Memory("alpha\nbeta".bytes, 0)
 var r: *Reader = &m
@@ -236,7 +236,7 @@ impl Reader for Flaky
         into[1] = 10
         into[0..<2]
     end read
-end Flaky
+end Reader
 
 var f = Flaky(2, false)
 var n = 0
@@ -277,7 +277,7 @@ impl Reader for Memory
         self.at += n
         into[0..<n]
     end read
-end Memory
+end Reader
 
 var text = "alpha\nbeta\r\ngamma"
 var m = Memory(text.bytes, 0)
