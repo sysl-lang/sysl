@@ -452,7 +452,7 @@ touch:
 import sysl.container.{PVec, pvec_of}
 
 main()
-    val v: PVec[int] = pvec_of([10, 20, 30])
+    val v = pvec_of([10, 20, 30])
     val w = v.set(1, 99).push(40)
 
     print(v, w)
@@ -487,7 +487,7 @@ vector copies one path at its first push and writes in place after that, and the
 import sysl.container.{PVec, pvec}
 
 main()
-    var v: PVec[int] = pvec()
+    var v = pvec[int]()
 
     for i in 0..<100 do v.push_mut(i)
 
@@ -582,8 +582,9 @@ a whole copy there. `slice` from the front is a path, the leaf at its end becomi
 from anywhere else and `concat` copy the elements they keep, since a radix trie cannot shift its
 contents. The empty vector allocates nothing.
 
-`pvec()` and `pvec_of(xs)` take their kind from what is expected of them, so the type is written where
-the vector is held: `val v: PVec[int] = pvec()`.
+`pvec()` and `pvec_of(xs)` take their kind from what is expected of them, and are the one-thread kind
+where nothing is: `val v = pvec_of(xs)` is a `PVec[T]`, `val s: PVec[int, sync] = pvec_of(xs)` the
+shared one.
 
 ## The sequence held inline
 

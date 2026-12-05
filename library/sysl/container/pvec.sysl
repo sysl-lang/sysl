@@ -263,6 +263,7 @@ struct PVec[T, count K = plain]
     // The index of the tail's first element, a multiple of 32; everything before it is in the trie.
     private tail_start(self) -> usize = self.n - self.tail_len()
 
+    // A read descends through lent receivers, so it takes no count on the way down.
     private read(self, i: usize) -> T
         val start = self.tail_start()
 
@@ -271,18 +272,15 @@ struct PVec[T, count K = plain]
                 Some(t) -> t.items[i - start]
                 None -> index_past(i, self.n)
 
-        self.trie_leaf(i).items[i & 31]
+        self.root match
+            Some(r) -> r.get(i, self.shift)
+            None -> index_past(i, self.n)
 
     // The leaf holding element `i`, which is in the trie.
     private trie_leaf(self, i: usize) -> &K PLeaf[T, K]
-        var node = self.root.unwrap()
-        var s = self.shift
-
-        while s > 5
-            node = node.kids[(i >> s) & 31]
-            s -= 5
-
-        node.leaves[(i >> 5) & 31]
+        self.root match
+            Some(r) -> r.leaf(i, self.shift)
+            None -> index_past(i, self.n)
 
     // The leaf holding element `i`, the tail included.
     private leaf_at(self, i: usize) -> &K PLeaf[T, K] = if i >= self.tail_start() then self.tail.unwrap() else self.trie_leaf(i)
@@ -357,11 +355,15 @@ struct PVec[T, count K = plain]
     end trim_root
 end PVec
 
-/** The empty vector. Nothing is allocated until the first element arrives. */
-pvec[T, count K]() -> PVec[T, K] = PVec(0, 0, None, None)
+/** The empty vector. Nothing is allocated until the first element arrives. Its kind is what is
+ * expected of it, and the one-thread kind where nothing is.
+ */
+pvec[T, count K = plain]() -> PVec[T, K] = PVec(0, 0, None, None)
 
-/** A vector of a slice's elements, in order: one pass, each leaf filled where it lies. */
-pvec_of[T, count K](xs: []const T) -> PVec[T, K]
+/** A vector of a slice's elements, in order: one pass, each leaf filled where it lies. Its kind is
+ * what is expected of it, and the one-thread kind where nothing is.
+ */
+pvec_of[T, count K = plain](xs: []const T) -> PVec[T, K]
     var out: PVec[T, K] = PVec(0, 0, None, None)
 
     for x in xs do out.push_mut(x)
@@ -380,6 +382,9 @@ private checked_index[I: Integer](i: I, n: usize) -> usize
 // A run of up to 32 elements held in the node's own box: the first `live` slots hold a value, the
 // rest hold nothing. Written only by its own members, and only where the vector writing it is its
 // one holder -- which is the promise `@unchecked(Share)` makes for the shared kind.
+//
+// Both node types take `*self` even where a member only reads: a `(self)` member is handed a copy of
+// the node, which takes a count of every element or child in it.
 @unchecked(Share)
 private[container] struct PLeaf[T, count K]
     private items: [32]T
@@ -405,7 +410,7 @@ private[container] struct PLeaf[T, count K]
     private let_go(*self, j: usize)
         val gone = slot_take(&self.items[j])
 
-    copy(self) -> &K PLeaf[T, K]
+    copy(*self) -> &K PLeaf[T, K]
         var out: PLeaf[T, K] = slot_empty()
 
         out.live = self.live
@@ -438,7 +443,7 @@ private[container] struct PBranch[T, count K]
         self.live += 1
 
     // This node with the same children, each now held once more. `s` is this node's shift.
-    copy(self, s: usize) -> &K PBranch[T, K]
+    copy(*self, s: usize) -> &K PBranch[T, K]
         var out: PBranch[T, K] = slot_empty()
 
         out.live = self.live
@@ -450,6 +455,18 @@ private[container] struct PBranch[T, count K]
 
         out
     end copy
+
+    // Element `i` below this node, whose shift is `s`.
+    get(*self, i: usize, s: usize) -> T
+        if s == 5 then return self.leaves[(i >> 5) & 31].items[i & 31]
+
+        self.kids[(i >> s) & 31].get(i, s - 5)
+
+    // The leaf holding element `i` below this node.
+    leaf(*self, i: usize, s: usize) -> &K PLeaf[T, K]
+        if s == 5 then return self.leaves[(i >> 5) & 31]
+
+        self.kids[(i >> s) & 31].leaf(i, s - 5)
 
     // Every write below is to a node this one is the only holder of: a child held elsewhere too is
     // replaced by a copy first.
