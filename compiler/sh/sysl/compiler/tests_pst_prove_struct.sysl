@@ -1,0 +1,383 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.testing.skip
+import sysl.text.split
+
+// `sysl prove` over structs (`reference/verification.md § Structs and their invariants`): a struct of
+// translatable fields is a WhyML record in a scope of its own, beside a predicate `inv` holding each
+// field's range, each nested struct's own `inv` and the struct's `invariant` clauses. The predicate is
+// assumed of every struct the function is handed and proved at every point the run-time check runs
+// (`reference/errors.md § Checked at every write`): construction, the zero value, every write, and
+// what the function hands back. The translation tests read the module; the discharge tests run Why3
+// and report `skip` on a machine without one.
+
+private pst_library_here() -> bool = std_root().is_ok()
+
+private pst_translated(src: string) -> Result[string, string]
+    val dir = make_temp_dir("sysl-prove-struct").unwrap()
+    val file = s"$dir/test.sysl"
+
+    write_text(file, src).unwrap()
+
+    val c = typed_compilation(file, None).unwrap()
+    val (p, report) = typed_program(c)
+
+    assert(report.is_empty(), "the program compiles")
+
+    val out = whyml_module(p, c.own, "Test", true)
+
+    remove_dir_all(dir).unwrap_or(())
+    out
+end pst_translated
+
+private pst_whyml(src: string) -> string
+    pst_translated(src) match
+        Ok(text) -> text
+        Err(why) ->
+            assert(false, s"expected a module, got: $why")
+            ""
+end pst_whyml
+
+private pst_refusal(src: string) -> string
+    pst_translated(src) match
+        Ok(text) ->
+            assert(false, s"expected a refusal, got:\n$text")
+            ""
+        Err(why) -> why
+end pst_refusal
+
+private pst_has(text: string, part: string) -> bool = text.index_of(part).is_some()
+
+private pst_needs_why3()
+    if !pst_library_here() then skip("the standard module's source is not on this machine")
+
+    if !why3_runs("why3") || why3_prover("why3").is_none()
+        skip("there is no why3 with a prover on this machine")
+
+// The goals Why3 did not discharge, by name (`range_wreck'vc`), with `--overflow check`.
+private pst_unproved(src: string) -> Buf[string]
+    var left: Buf[string] = buf()
+
+    why3_prove("why3", pst_whyml(src)) match
+        Ok((_, out)) ->
+            val lines = split(out, "\n")
+
+            for i in 0..<lines.len
+                val line = lines[i].trim()
+
+                if line.starts_with("Goal ") && i + 1 < lines.len && !pst_has(lines[i + 1], "Valid")
+                    left.push(line[5..<line.len - 1])
+            end for
+        Err(why) -> assert(false, why)
+
+    left
+end pst_unproved
+
+private pst_proves(src: string) -> bool = pst_unproved(src).is_empty()
+
+private const PstRange: string = "struct Range\n    lo: int\n    hi: int\n    invariant lo <= hi\n\n"
+
+private const PstRate: string = "struct Rate\n    total: int\n    count: int\n    invariant count > 0\n" +
+                                "    invariant total >= 0\n\n"
+
+// -- the record and its predicate ------------------------------------------------------------------
+
+@test("prove: a struct is a record in a scope of its own, with its ranges and clauses as 'inv'")
+pst_a_record_and_its_predicate()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRate + "count(r: Rate) -> int = r.count\n")
+
+    assert(pst_has(text, "  scope Rate\n    type t = { total: int; count: int }\n\n" +
+                         "    predicate inv (self: t) =\n" +
+                         "      -2147483648 <= self.total <= 2147483647 /\\\n" +
+                         "      -2147483648 <= self.count <= 2147483647 /\\\n" +
+                         "      (self.count > 0) /\\\n      (self.total >= 0)\n  end\n"), text)
+    assert(pst_has(text, "  let  count (r: Rate.t) : int\n    requires { Rate.inv r }\n"), text)
+    assert(pst_has(text, "= r.Rate.count"), text)
+
+@test("prove: a struct with no invariant still has an 'inv', its fields' ranges")
+pst_no_invariant()
+    if !pst_library_here() then return
+
+    val text = pst_whyml("struct P\n    a: int\n    b: u8\n\nf(p: P) -> int = p.a\n")
+
+    assert(pst_has(text, "    predicate inv (self: t) =\n      -2147483648 <= self.a <= 2147483647 /\\\n" +
+                         "      0 <= self.b <= 255\n  end\n"), text)
+
+@test("prove: a nested struct's predicate is part of the outer one's")
+pst_a_nested_struct()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "struct Outer\n    r: Range\n    n: int\n    invariant n >= 0\n\n" +
+                         "span(o: Outer) -> int = o.r.lo\n")
+
+    assert(pst_has(text, "    type t = { r: Range.t; n: int }\n"), text)
+    assert(pst_has(text, "      Range.inv self.r /\\\n"), text)
+    assert(text.index_of("scope Range").unwrap() < text.index_of("scope Outer").unwrap(),
+           "the inner struct is declared first")
+    assert(pst_has(text, "(o.Outer.r).Range.lo"), text)
+
+@test("prove: a generic struct at a concrete instance is a record of that instance")
+pst_a_generic_instance()
+    if !pst_library_here() then return
+
+    val text = pst_whyml("struct Pair[T]\n    first: T\n    second: T\n\n" +
+                         "swap(p: Pair[int]) -> Pair[int] = Pair(p.second, p.first)\n")
+
+    assert(pst_has(text, "  scope Pair_int_\n    type t = { first: int; second: int }\n"), text)
+    assert(pst_has(text, "= { Pair_int_.first = p.Pair_int_.second; Pair_int_.second = p.Pair_int_.first }"),
+           text)
+
+@test("prove: a struct no translated function reaches is not declared")
+pst_an_unreached_struct()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "f(n: int) -> int\n    require n > 0\n    n\n")
+
+    assert(!pst_has(text, "scope Range"), text)
+
+// -- where the invariant is assumed and where it is proved -----------------------------------------
+
+@test("prove: the invariant is assumed of a 'self' receiver and of every struct parameter")
+pst_assumed_of_every_parameter()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "    width(self) -> int = self.hi - self.lo\n\n" +
+                         "both(a: Range, b: Range) -> int = a.lo + b.lo\n")
+
+    assert(pst_has(text, "  let  range_width (self: Range.t) : int\n    requires { Range.inv self }\n"), text)
+    assert(pst_has(text, "    requires { Range.inv a }\n    requires { Range.inv b }\n"), text)
+
+@test("prove: a '*self' member takes a ref, assumes the invariant of it, and proves it at each write and the exit")
+pst_a_pointer_receiver()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "    grow(*self, k: int)\n        require k >= 0 && k <= 1000\n" +
+                         "        require self.hi <= 1000000\n        self.hi += k\n")
+
+    assert(pst_has(text, "  let  range_grow (self: ref Range.t) (k: int) : unit\n" +
+                         "    requires { Range.inv !self }\n"), text)
+    assert(pst_has(text, "    ensures  { Range.inv !self }\n"), text)
+    assert(pst_has(text, "  = self := { !self with Range.hi = (add_i32 (!self).Range.hi k) };\n" +
+                         "    assert { Range.inv !self }\n"), text)
+
+@test("prove: a construction proves the invariant, and a returned struct is proved too")
+pst_construction_and_result()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "make(n: int) -> Range\n    require n >= 0 && n <= 1000\n    Range(n, n + 1)\n")
+
+    assert(pst_has(text, "    ensures  { Range.inv result }\n"), text)
+    assert(pst_has(text, "= (let r = { Range.lo = n; Range.hi = (add_i32 n 1) } in assert { Range.inv r }; r)"),
+           text)
+
+@test("prove: the zero value is a construction, checked as one")
+pst_the_zero_value()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "zeroed() -> int\n    var z: Range\n    z.hi = 5\n    z.hi - z.lo\n")
+
+    assert(pst_has(text, "let r = { Range.lo = 0; Range.hi = 0 } in assert { Range.inv r }"), text)
+    assert(pst_has(text, "    z := { !z with Range.hi = 5 };\n    assert { Range.inv !z };\n"), text)
+
+@test("prove: a write inside a nested struct proves the inner invariant, then the outer one")
+pst_a_nested_write()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "struct Outer\n    r: Range\n    n: int\n    invariant n >= 0\n\n" +
+                         "f() -> int\n    var o = Outer(Range(0, 10), 3)\n    o.r.hi = 5\n    o.r = Range(1, 2)\n" +
+                         "    o.n\n")
+
+    assert(pst_has(text, "    o := { !o with Outer.r = { (!o).Outer.r with Range.hi = 5 } };\n" +
+                         "    assert { Range.inv (!o).Outer.r };\n    assert { Outer.inv !o };\n"), text)
+    assert(pst_has(text, "    o := { !o with Outer.r = (let r = { Range.lo = 1; Range.hi = 2 } in assert { Range.inv r }; r) };\n" +
+                         "    assert { Outer.inv !o };\n"), text)
+
+@test("prove: a field written through a '*' parameter of a free function is proved, and ensured at exit")
+pst_a_pointer_parameter()
+    if !pst_library_here() then return
+
+    val text = pst_whyml("struct S\n    a: int\n    invariant a > 0\n\nf(x: *S) -> int\n    x.a = 3\n    x.a\n")
+
+    assert(pst_has(text, "  let  f (x: ref S.t) : int\n    requires { S.inv !x }\n"), text)
+    assert(pst_has(text, "    ensures  { S.inv !x }\n"), text)
+    assert(pst_has(text, "  = x := { !x with S.a = 3 };\n    assert { S.inv !x };\n"), text)
+
+@test("prove: a loop is told every struct it can write still holds its invariant")
+pst_a_loop_keeps_the_invariant()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "f() -> int\n    var r = Range(0, 0)\n    var i = 0\n\n    while i < 10\n" +
+                         "        invariant i >= 0 && i <= 10\n        variant 10 - i\n        r.hi = i\n        i += 1\n\n" +
+                         "    r.hi\n")
+
+    assert(pst_has(text, "      variant   { (10 - !i) }\n      invariant { Range.inv !r }\n"), text)
+
+// -- calls, equality and order ---------------------------------------------------------------------
+
+@test("prove: a member is declared before a function calling it, whatever the declaration order")
+pst_callees_first()
+    if !pst_library_here() then return
+
+    val text = pst_whyml(PstRange + "    width(self) -> int = self.hi - self.lo\n\n" +
+                         "f(r: Range) -> int = r.width()\n")
+
+    assert(text.index_of("let  range_width").unwrap() < text.index_of("let  f ").unwrap(), text)
+    assert(pst_has(text, "= (range_width r)"), text)
+
+@test("prove: a derived '==' and '!=' compare field by field, a nested struct's too, a bool by 'if'")
+pst_derived_equality()
+    if !pst_library_here() then return
+
+    val src = "struct Range derives Eq\n    lo: int\n    hi: int\n\nstruct Outer derives Eq\n    r: Range\n" +
+              "    on: bool\n\nsame(a: Outer, b: Outer) -> bool = a == b\n\ndiffer(a: Range, b: Range) -> bool = a != b\n"
+    val text = pst_whyml(src)
+
+    assert(pst_has(text, "= ((((a.Outer.r).Range.lo = (b.Outer.r).Range.lo && (a.Outer.r).Range.hi = " +
+                         "(b.Outer.r).Range.hi) && (if a.Outer.on then b.Outer.on else not b.Outer.on)))"), text)
+    assert(pst_has(text, "= ((not (a.Range.lo = b.Range.lo && a.Range.hi = b.Range.hi)))"), text)
+    assert(!pst_has(text, "range_eq"), "the derived member is not translated")
+
+@test("prove: a unit loop or assignment ending a body is the statement it is")
+pst_a_unit_tail()
+    if !pst_library_here() then return
+
+    val text = pst_whyml("f(n: int)\n    var i = 0\n\n    while i < 10\n        invariant i >= 0 && i <= 10\n" +
+                         "        variant 10 - i\n        i += 1\n")
+
+    assert(pst_has(text, "    while (!i < 10) do\n"), text)
+
+// -- what is still refused -------------------------------------------------------------------------
+
+@test("prove refuses a struct with a field it cannot translate, naming the field and the struct")
+pst_an_untranslatable_field()
+    if !pst_library_here() then return
+
+    assert_eq(pst_refusal("struct Named\n    name: string\n    n: int\n    invariant n >= 0\n\n" +
+                          "    count(self) -> int = self.n\n"),
+              "the proof backend does not translate the type string, in the field 'name' of 'Named'")
+    assert_eq(pst_refusal("struct Named\n    xs: []int\n    n: int\n\nmake(n: int) -> Named = Named([], n)\n"),
+              "the proof backend does not translate the type []int, in the field 'xs' of 'Named'")
+    assert_eq(pst_refusal("enum C\n    R\n    G\n\nstruct Named\n    c: C\n    n: int\n\nf(x: Named) -> int = x.n\n"),
+              "the proof backend does not translate the type C, in the field 'c' of 'Named'")
+    assert_eq(pst_refusal("struct Named\n    p: &Named\n    n: int\n\nf(x: Named) -> int = x.n\n"),
+              "the proof backend does not translate the type &Named, in the field 'p' of 'Named'")
+    assert_eq(pst_refusal("struct S\n    a: (int, int)\n\nf(x: S) -> int = 0\n"),
+              "the proof backend does not translate the type (int, int), in the field 'a' of 'S'")
+
+@test("prove refuses a nested untranslatable field through every struct it is inside")
+pst_a_nested_untranslatable_field()
+    if !pst_library_here() then return
+
+    assert_eq(pst_refusal("struct Named\n    name: string\n    n: int\n\nstruct Box\n    inner: Named\n    k: int\n\n" +
+                          "f(x: Box) -> int = x.k\n"),
+              "the proof backend does not translate the type string, in the field 'name' of 'Named', " +
+              "in the field 'inner' of 'Box'")
+
+@test("prove refuses a generic struct at an instance it cannot translate")
+pst_an_untranslatable_instance()
+    if !pst_library_here() then return
+
+    assert_eq(pst_refusal("struct Pair[T]\n    a: T\n    b: T\n\nf(x: Pair[string]) -> int = 0\n"),
+              "the proof backend does not translate the type string, in the field 'a' of 'Pair[string]'")
+
+@test("prove refuses a tuple, a union and a struct with no fields by name")
+pst_the_shapes_it_refuses()
+    if !pst_library_here() then return
+
+    assert_eq(pst_refusal("g(n: int) -> (int, int) = (n, n)\n"),
+              "the proof backend does not translate the type (int, int)")
+    assert_eq(pst_refusal("f(x: *(int, int)) -> int = 0\n"),
+              "the proof backend does not translate the type (int, int)")
+    assert_eq(pst_refusal("union U\n    a: int\n    b: uint\n\nf(x: U) -> int = 0\n"),
+              "the proof backend does not translate a union, 'U' — reading one of its fields reinterprets " +
+              "the bytes another wrote, and WhyML has no byte model to say what that read is")
+    assert_eq(pst_refusal("struct E\nend E\n\nf(x: E) -> int = 0\n"),
+              "the proof backend does not translate a struct with no fields, 'E'")
+
+// -- discharging -----------------------------------------------------------------------------------
+
+@test("prove discharges a member that keeps the invariant")
+pst_discharges_a_preserving_member()
+    pst_needs_why3()
+
+    assert(pst_proves(PstRange + "    grow(*self, k: int)\n        require k >= 0 && k <= 1000\n" +
+                      "        require self.hi <= 1000000\n        self.hi += k\n"))
+
+@test("prove leaves exactly the goal of a member that breaks the invariant")
+pst_a_breaking_member()
+    pst_needs_why3()
+
+    val left = pst_unproved(PstRange + "    grow(*self, k: int)\n        require k >= 0 && k <= 1000\n" +
+                            "        require self.hi <= 1000000\n        self.hi += k\n\n" +
+                            "    wreck(*self)\n        require self.hi < 1000000\n        self.lo = self.hi + 1\n")
+
+    assert_eq(left.len(), 1)
+    assert_eq(left[0], "range_wreck'vc")
+
+@test("prove leaves the goal of a construction that breaks the invariant, and of a zero value")
+pst_a_breaking_construction()
+    pst_needs_why3()
+
+    val made = pst_unproved(PstRange + "make() -> Range = Range(5, 1)\n")
+
+    assert_eq(made.len(), 1)
+    assert_eq(made[0], "make'vc")
+
+    val zero = pst_unproved("struct Open\n    lo: int\n    hi: int\n    invariant lo < hi\n\n" +
+                            "f() -> int\n    var z: Open\n    z.hi\n")
+
+    assert_eq(zero.len(), 1)
+    assert_eq(zero[0], "f'vc")
+
+@test("prove discharges a division the assumed invariant makes safe, and not without the invariant")
+pst_a_division_safe_by_the_invariant()
+    pst_needs_why3()
+
+    assert(pst_proves(PstRate + "    mean(self) -> int = self.total / self.count\n\n" +
+                      "average(r: Rate) -> int = r.total / r.count\n"))
+
+    val left = pst_unproved("struct Rate\n    total: int\n    count: int\n\n" +
+                            "    mean(self) -> int = self.total / self.count\n")
+
+    assert(left.len() >= 1, "a count with no invariant may be zero")
+
+@test("prove discharges a nested write that keeps both invariants, and an equality of structs")
+pst_discharges_nested_and_equality()
+    pst_needs_why3()
+
+    assert(pst_proves("struct Range derives Eq\n    lo: int\n    hi: int\n    invariant lo <= hi\n\n" +
+                      "struct Outer derives Eq\n    r: Range\n    on: bool\n    n: int\n    invariant n >= 0\n\n" +
+                      "f() -> int\n    var o = Outer(Range(0, 10), true, 3)\n    o.r.hi = 5\n    o.r.hi++\n" +
+                      "    o.r = Range(1, 2)\n    o.n\n\n" +
+                      "same(a: Outer) -> bool\n    ensure result\n    a == a\n"))
+
+@test("prove discharges a loop calling a '*self' member, through its postcondition and the invariant")
+pst_discharges_a_loop_over_a_struct()
+    pst_needs_why3()
+
+    assert(pst_proves(PstRange + "    grow(*self, k: int)\n        require k >= 0 && k <= 1000\n" +
+                      "        require self.hi <= 1000000\n        ensure self.hi == old(self.hi) + k\n" +
+                      "        ensure self.lo == old(self.lo)\n        self.hi += k\n\n" +
+                      "bump() -> int\n    var r = Range(0, 4)\n    var i = 0\n\n    while i < 10\n" +
+                      "        invariant i >= 0 && i <= 10\n        invariant r.hi == 4 + i\n        variant 10 - i\n" +
+                      "        r.grow(1)\n        i += 1\n\n    r.hi\n"))
+
+@test("prove: the probes that were refused before -- a plain struct, and a gap that overflows")
+pst_the_earlier_probes()
+    pst_needs_why3()
+
+    assert(pst_proves("struct P\n    a: int\n    b: int\n\nf(p: P) -> int\n    p.a\n"))
+
+    // `p.b - p.a` with `a <= b` is non-negative in mathematics but may overflow an `int`, so the goal is
+    // left; bounding the fields discharges it.
+    val gap = "struct Pair\n    a: int\n    b: int\n    invariant a <= b\n"
+    val left = pst_unproved(gap + "\ngap(p: Pair) -> int\n    ensure result >= 0\n    p.b - p.a\n")
+
+    assert_eq(left.len(), 1)
+    assert_eq(left[0], "gap'vc")
+    assert(pst_proves(gap + "    invariant a >= 0\n\ngap(p: Pair) -> int\n    ensure result >= 0\n    p.b - p.a\n"))
