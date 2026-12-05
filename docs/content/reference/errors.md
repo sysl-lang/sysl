@@ -1114,7 +1114,9 @@ element 2 is 3
 All three lines reach standard output, and the trap follows them: the program exits with status 133,
 after writing `index 3 out of bounds for length 3 (main.sysl:6:35)` to standard error (see below).
 The block above is marked `output trap` rather than `output` because the site's test suite runs the
-program and checks both what it printed and that it ended with a trap.
+program and checks both what it printed and that it ended with a trap. A program that ends in a panic
+is marked `output panic`: the block holds what it printed and then the `panic: …` line from standard
+error (naming its file as `main.sysl`), and the run must end with status 134.
 
 The flush happens once: a trap raised during the flush goes straight to the instruction, so a stream
 in a state that makes flushing fail cannot cause a loop. **On a freestanding target there is nothing

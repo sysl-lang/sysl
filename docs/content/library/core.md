@@ -270,9 +270,16 @@ both held
 
 A failure prints the pair, in the order it is read in — what happened, then what was meant to:
 
+```sysl
+val total = 2 + 3
+
+print("checking")
+assert_eq(total, 6, "the running total")
 ```
-panic: got 5, want 6 (main.sysl:9)
-panic: the running total: got 5, want 6 (main.sysl:10)
+
+```output panic
+checking
+panic: the running total: got 5, want 6 (main.sysl:4)
 ```
 
 Each side is shown through its `Debug`, so a string is quoted and a struct with no `Display` shows
@@ -330,17 +337,36 @@ print("before")
 assert_ne("x", "x")
 ```
 
+```output panic
+before
+panic: got "x", want anything else (main.sysl:2)
+```
+
 A failing call stops the program with status 134 (`abort`'s, as every panic does), after printing
-`before`; standard error says `panic: got "x", want anything else`, with the message ahead of it where one
-was given.
+`before`; standard error carries the report, with the message ahead of it where one was given.
 
 `assert_slice_eq` earns a name of its own, and it is worth being exact about what for now that
 [a slice is `Eq` and `Display`](#a-slice-or-an-array-of-anything-equatable) and so reaches
 `assert_eq` like anything else. Both work; they answer differently:
 
+```sysl
+val got = [1, 2, 4]
+
+assert_eq(got, [1, 2, 3])
 ```
-panic: got [1, 2, 4], want [1, 2, 3] (main.sysl:9)
-panic: got 4, want 3 at index 2 (main.sysl:9)
+
+```output panic
+panic: got [1, 2, 4], want [1, 2, 3] (main.sysl:3)
+```
+
+```sysl
+val got = [1, 2, 4]
+
+assert_slice_eq(got, [1, 2, 3])
+```
+
+```output panic
+panic: got 4, want 3 at index 2 (main.sysl:3)
 ```
 
 The first is `assert_eq` — the two sequences. The second is `assert_slice_eq` — where they part.
@@ -349,9 +375,24 @@ Reach for `assert_eq` where the sequences are short enough to read side by side,
 index after the shorter one — and otherwise names the first index the two disagree at, with both
 elements at it:
 
+```sysl
+val got = [1, 2]
+
+assert_slice_eq(got, [1, 2, 3])
 ```
-panic: got 2 elements, want 3 (main.sysl:4)
-panic: got 2, want 5 at index 1 (main.sysl:9)
+
+```output panic
+panic: got 2 elements, want 3 (main.sysl:3)
+```
+
+```sysl
+val got = [1, 2]
+
+assert_slice_eq(got, [1, 5])
+```
+
+```output panic
+panic: got 2, want 5 at index 1 (main.sysl:3)
 ```
 
 **Floats use a different pair, in [`sysl.math`](/library/math/).** `==` is the wrong question to ask

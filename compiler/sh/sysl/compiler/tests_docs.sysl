@@ -13,7 +13,8 @@ import sysl.text.{replace_all, split, str_builder, Search}
 // **A page on sysl.sh is not a picture of a program, it is the program**, and the reference's
 // `DocsTests` proves that by compiling every `sysl` block the site shows: one followed by an
 // `output` block is run and its stdout compared (an `output trap` block also requires the run to end
-// on a trap, and a plain one that it does not), one followed by an `error` block is required to
+// on a trap, an `output panic` block that it ends on a panic and holds the panic's message after what
+// was printed, and a plain one that it does neither), one followed by an `error` block is required to
 // fail with the diagnostic the page quotes, and one followed by neither is a fragment nobody
 // compiles. That is 1,220 executable blocks over 73 pages, and section 7 owes every one of them.
 //
@@ -56,6 +57,10 @@ struct DocsFence
 // `traps` is an `output trap` block underneath: the program prints `expected` and then stops on a
 // trap, which is the claim the page makes about it -- a run that comes back is as wrong as one that
 // prints something else.
+//
+// `panics` is an `output panic` block: the program prints what it prints and then stops on a panic
+// (exit status 134), and the block holds what the program printed followed by the panic's own line
+// from standard error, the way a reader of the page sees them.
 struct DocsBlock
     page: string
     nth: int
@@ -65,6 +70,7 @@ struct DocsBlock
     target: string
     archive: bool
     traps: bool
+    panics: bool
 end DocsBlock
 
 // What one page, one section or the whole site came to.
@@ -82,6 +88,9 @@ end DocsTally
 
 // What a shell reports for a program stopped by `SIGTRAP`: 128 + 5 (`shell_status`).
 private val DocsTrapStatus: int = 133
+
+// What a shell reports for a program that panicked: `abort`'s `SIGABRT`, 128 + 6.
+private val DocsPanicStatus: int = 134
 
 private docs_add(a: DocsTally, b: DocsTally) -> DocsTally =
     DocsTally(a.run_ok + b.run_ok, a.run_bad + b.run_bad, a.ref_ok + b.ref_ok, a.ref_bad + b.ref_bad,
@@ -155,21 +164,23 @@ end docs_fences
 // wrong one.
 //
 // The third answer is whether the `output` block is written ```` ```output trap ````: the word
-// `trap` on its fence says the program traps once it has printed what the block holds.
-private docs_claim_after(fences: Buf[DocsFence], from: usize) -> (DocsClaim, string, bool)
+// `trap` on its fence says the program traps once it has printed what the block holds, and the word
+// `panic` (the fourth answer) that it panics and the block holds the panic's message as well.
+private docs_claim_after(fences: Buf[DocsFence], from: usize) -> (DocsClaim, string, bool, bool)
     var i = from
 
     while i < fences.len()
         val f = fences[i]
 
         if f.lang == "sysl" then break
-        if f.lang == "output" then return (DocsClaim.PagePrints, f.body, docs_has_word(f.info, "trap"))
-        if f.lang == "error" then return (DocsClaim.PageRefuses, f.body, false)
-        if f.lang == "warning" then return (DocsClaim.PageWarns, f.body, false)
+        if f.lang == "output" then return (DocsClaim.PagePrints, f.body, docs_has_word(f.info, "trap"),
+                                                 docs_has_word(f.info, "panic"))
+        if f.lang == "error" then return (DocsClaim.PageRefuses, f.body, false, false)
+        if f.lang == "warning" then return (DocsClaim.PageWarns, f.body, false, false)
 
         i += 1
 
-    (DocsClaim.PageShows, "", false)
+    (DocsClaim.PageShows, "", false, false)
 end docs_claim_after
 
 // Whether `word` stands on its own among a fence's words.
@@ -199,7 +210,7 @@ private docs_blocks(page: string, text: string) -> Buf[DocsBlock]
             val said = docs_claim_after(fences, i + 1)
 
             out.push(DocsBlock(page, nth, f.body, said.0, said.1, docs_option(f.info, "target"),
-                               docs_option(f.info, "build") == "c", said.2))
+                               docs_option(f.info, "build") == "c", said.2, said.3))
 
     out
 end docs_blocks
@@ -297,14 +308,25 @@ private docs_prints(src: string, exe: string, home: string, b: DocsBlock,
             if b.traps && ended != DocsTrapStatus
                 return Some(s"$where: the page says this traps, but it exited with $ended")
 
-            if !b.traps && ended == DocsTrapStatus
+            if b.panics && ended != DocsPanicStatus
+                return Some(s"$where: the page says this panics, but it exited with $ended")
+
+            if !b.traps && ended == DocsTrapStatus && !b.panics
                 return Some(s"$where: expected it to run, but it trapped (exit status $ended) — a block " +
                             "that traps says so with 'output trap'")
 
-            if !b.traps && !said.status.ok()
+            if !b.traps && !b.panics && ended == DocsPanicStatus
+                return Some(s"$where: expected it to run, but it panicked (exit status $ended) — a block " +
+                            "that panics says so with 'output panic'")
+
+            if !b.traps && !b.panics && !said.status.ok()
                 return Some(s"$where: expected it to run, but it exited with $ended")
 
-            val printed = docs_paged(said.text, src)
+            // A panic's message is on standard error, and a page shows it after what was printed, with
+            // the program's file as `main.sysl` where the message names its line.
+            var printed = docs_paged(said.text, src)
+
+            if b.panics then printed += docs_named(said.err.unwrap_or(""), src, "main.sysl")
 
             if docs_normalize(printed) != docs_normalize(b.expected)
                 return Some(s"$where: what it printed is not what the page says.\npage:\n" +
@@ -317,14 +339,17 @@ end docs_prints
 // `<page>`** (`library/harness.md`'s test reports), and the path the block was built from is put
 // back to that before comparing. Both spellings are replaced: a path joined to a `TMPDIR` ending in
 // `/` reads `.../T//sysl-docs…`, and a program may print the path either way.
-private docs_paged(text: string, src: string) -> string
+private docs_paged(text: string, src: string) -> string = docs_named(text, src, "<page>")
+
+// `text` with the path `src` (either spelling of it) written as `name`.
+private docs_named(text: string, src: string, name: string) -> string
     var single = src
 
     while single.contains("//")
         single = replace_all(single, "//", "/")
 
-    replace_all(replace_all(text, src, "<page>"), single, "<page>")
-end docs_paged
+    replace_all(replace_all(text, src, name), single, name)
+end docs_named
 
 @test("a program's own path in what a page's block printed reads as <page>, whichever way the slashes came")
 docs_paged_names_the_page()
@@ -435,6 +460,71 @@ rgp_a_marked_block_that_panics_fails()
         .unwrap_or("")
 
     assert_eq(said, "p.md, sysl block 1: the page says this traps, but it exited with 134")
+
+@test("an 'output panic' fence marks its block as panicking, and only the word 'panic' does")
+rgp_a_panic_fence_is_read()
+    val program = "main()\n    print(\"hi\")\n"
+
+    assert(rgp_block(program, "```output panic\nhi\n```\n").panics, "output panic")
+    assert(!rgp_block(program, "```output panic\nhi\n```\n").traps, "a panic is not a trap")
+    assert(!rgp_block(program, "```output trap\nhi\n```\n").panics, "a trap is not a panic")
+    assert(!rgp_block(program, "```output\nhi\n```\n").panics, "plain output")
+    assert(!rgp_block(program, "```output panicky\nhi\n```\n").panics, "a longer word is not the word")
+    assert_eq(rgp_block(program, "```output panic\nhi\n```\n").expected, "hi\n")
+
+private rgp_panicker() -> string = "main()\n    print(\"hi\")\n    assert_eq(5, 6)\n"
+
+@test("a block under 'output panic' that prints and then panics as the page says passes")
+rgp_a_panic_that_says_the_page_passes()
+    if !rgp_ready() then return
+
+    val said = rgp_checked(rgp_panicker(), "```output panic\nhi\npanic: got 5, want 6 (main.sysl:3)\n```\n")
+
+    assert(said.is_none(), said.unwrap_or(""))
+
+@test("a block under 'output panic' whose message is not the panic's fails, showing both")
+rgp_a_panic_with_another_message_fails()
+    if !rgp_ready() then return
+
+    val said = rgp_checked(rgp_panicker(), "```output panic\nhi\npanic: got 5, want 7 (main.sysl:3)\n```\n")
+        .unwrap_or("")
+
+    assert(said.contains("p.md, sysl block 1: what it printed is not what the page says"), said)
+    assert(said.contains("want 7"), said)
+    assert(said.contains("want 6"), said)
+
+@test("a block under 'output panic' that leaves out the panic's message fails")
+rgp_a_panic_block_without_its_message_fails()
+    if !rgp_ready() then return
+
+    val said = rgp_checked(rgp_panicker(), "```output panic\nhi\n```\n").unwrap_or("")
+
+    assert(said.contains("what it printed is not what the page says"), said)
+
+@test("a block under 'output panic' that comes back fails, naming its exit status")
+rgp_a_panic_block_that_returns_fails()
+    if !rgp_ready() then return
+
+    val said = rgp_checked("main()\n    print(\"hi\")\n", "```output panic\nhi\n```\n").unwrap_or("")
+
+    assert_eq(said, "p.md, sysl block 1: the page says this panics, but it exited with 0")
+
+@test("a block under 'output panic' that traps instead fails: a trap is not a panic")
+rgp_a_panic_block_that_traps_fails()
+    if !rgp_ready() then return
+
+    val said = rgp_checked(rgp_trapper(), "```output panic\n" + rgp_three() + "```\n").unwrap_or("")
+
+    assert_eq(said, "p.md, sysl block 1: the page says this panics, but it exited with 133")
+
+@test("a block under a plain 'output' that panics fails, and says how to mark one that should")
+rgp_an_unmarked_panic_fails()
+    if !rgp_ready() then return
+
+    val said = rgp_checked(rgp_panicker(), "```output\nhi\n```\n").unwrap_or("")
+
+    assert_eq(said, "p.md, sysl block 1: expected it to run, but it panicked (exit status 134) — a block " +
+                    "that panics says so with 'output panic'")
 
 @test("a block under a plain 'output' that traps fails, and says how to mark one that should")
 rgp_an_unmarked_trap_fails()
@@ -946,7 +1036,7 @@ the_sites_sweeps_are_owed_their_blocks()
         for b in blocks
             if b.claim != DocsClaim.PageShows || b.archive then compiled += 1
 
-            if b.claim == DocsClaim.PagePrints && !b.archive && b.target == "" && !b.traps
+            if b.claim == DocsClaim.PagePrints && !b.archive && b.target == "" && !b.traps && !b.panics
                 runnable += 1
 
     assert(pages.len() >= 70, s"the site showed its pages: ${pages.len()} of them")
@@ -1076,8 +1166,8 @@ private docs_heap_part(part: usize)
         for i in 0..<blocks.len()
             val b = blocks[i]
 
-            // A block that traps never reaches the exit where the count is reported.
-            if b.claim != DocsClaim.PagePrints || b.archive || b.target != "" || b.traps then continue
+            // A block that traps or panics never reaches the exit where the count is reported.
+            if b.claim != DocsClaim.PagePrints || b.archive || b.target != "" || b.traps || b.panics then continue
 
             val placed = docs_placed(dir, b.source)
             var at = src

@@ -413,11 +413,13 @@ at zero. Nothing here needs to know which day a week starts on.
 program's own words, so a thirtieth of February written into a program is a defect in it, and it
 stops the program at the line that wrote it rather than rolling over into March:
 
-```
+```sysl
+import sysl.time.*
+
 print(date(2026, 2, 30))
 ```
 
-```
+```output panic
 panic: there is no such date: 2026-2-30 (main.sysl:3)
 ```
 

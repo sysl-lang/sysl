@@ -16,7 +16,8 @@ A `sysl` block with an `output` block under it is a complete program, and the `o
 it prints. A `sysl` block with an `error` block under it is a program the compiler rejects, and the
 `error` block is the diagnostic it reports; the tour shows these because knowing what is refused is as
 useful as knowing what is accepted. An `output trap` block is a program that prints that output and
-then stops on a [trap](/reference/errors/). A `sysl` block on its own is a fragment, quoted to show a
+then stops on a [trap](/reference/errors/), and an `output panic` block is one that prints that output
+followed by the panic's message and then stops on a [panic](/reference/errors/). A `sysl` block on its own is a fragment, quoted to show a
 shape rather than to be run.
 
 The order is deliberate. The three memory modes come about a third of the way in, before generics and
