@@ -641,14 +641,12 @@ private int_digits_text(bits: int, word: string, head: string, tail: string) -> 
       %mag = select i1 %neg, $ty %negv, $ty %v
       %buf = alloca [$cap x i8]
       %end = getelementptr i8, ptr %buf, $word $cap
-      br label %loop
+    ${digit_slots_text(bits)}  br label %loop
     loop:
       %cur = phi $ty [ %mag, %entry ], [ %q, %loop ]
       %pos = phi ptr [ %end, %entry ], [ %pp, %loop ]
       %pp = getelementptr i8, ptr %pos, $word -1
-      %q = udiv $ty %cur, 10
-      %r = urem $ty %cur, 10
-      %rb = trunc $ty %r to i8
+    ${digit_step_text(bits, word)}  %rb = trunc $ty %r to i8
       %digit = add i8 %rb, 48
       store i8 %digit, ptr %pp
       %more = icmp ne $ty %q, 0
@@ -667,6 +665,37 @@ private int_digits_text(bits: int, word: string, head: string, tail: string) -> 
     ${tail}}
     """
 end int_digits_text
+
+// The two arrays a digit step divides in where the width's division is a call
+// (`word_division.sysl`), laid down once in the entry block; nothing where it is an instruction.
+private digit_slots_text(bits: int) -> string
+    if !divides_by_call(bits) then return ""
+
+    val words = (bits + 31) / 32
+
+    s"  %du = alloca [${words + 1} x i32], align 4\n  %dv = alloca [$words x i32], align 4\n"
+
+// One digit's division, `%q = %cur / 10` and `%r = %cur % 10`: the two instructions, or above
+// `WordDivisionAbove` bits one call to the routine answering both.
+private digit_step_text(bits: int, word: string) -> string
+    val ty = s"i$bits"
+
+    if !divides_by_call(bits) then return s"  %q = udiv $ty %cur, 10\n  %r = urem $ty %cur, 10\n"
+
+    val words = (bits + 31) / 32
+    val wide = s"i${32 * words}"
+    val exact = 32 * words == bits
+    val stored = if exact then "%cur" else "%curw"
+    var out = if exact then "" else s"  %curw = zext $ty %cur to $wide\n"
+
+    out += s"  store $wide $stored, ptr %du, align 4\n  store $wide 10, ptr %dv, align 4\n"
+    out += s"  call void @${word_division_symbol()}(ptr %du, ptr %dv, $word $words)\n"
+
+    if exact then return out + s"  %q = load $wide, ptr %du, align 4\n  %r = load $wide, ptr %dv, align 4\n"
+
+    out + s"  %qw = load $wide, ptr %du, align 4\n  %q = trunc $wide %qw to $ty\n" +
+        s"  %rw = load $wide, ptr %dv, align 4\n  %r = trunc $wide %rw to $ty\n"
+end digit_step_text
 
 // Whether a byte offset falls between characters rather than inside one. The caller has already
 // checked that the offset is within the string, so this only has to look at the byte it names: a

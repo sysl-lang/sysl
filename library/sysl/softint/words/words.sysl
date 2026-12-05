@@ -1,0 +1,181 @@
+module sysl.softint.words
+@no_alloc
+
+// **Division of an integer wider than 128 bits**: the routine a `/` or `%` at such a width is a call
+// to. LLVM would expand the division inline, one quotient bit a step, with every step's temporaries
+// in the caller's frame -- several kilobytes of stack for a `u4096 % m`, in every function that
+// divides, which is more than a board's stack or a `sysl stack` budget holds. Here it is one routine, a
+// word of the quotient a step (Knuth's algorithm D), working in storage the caller hands over.
+//
+// **The words are 32 bits on every machine**: a two-word quotient estimate is then a 64-bit by 32-bit
+// division, an instruction on a 64-bit machine and `sysl.softint`'s routine on a 32-bit one. A wider
+// word would need a 128-bit division, which no runtime here supplies.
+//
+// The caller has already ruled out a zero divisor and a signed overflow, and divides magnitudes: a
+// signed division is the unsigned one with the signs put back around the call.
+
+// The low word of a 64-bit value, and the radix.
+private const LOW: u64 = 0xFFFF_FFFF
+private const RADIX: u64 = 0x1_0000_0000
+
+/** Divides the `words`-word little-endian number at `u` by the one at `v`, both unsigned, leaving
+ * the quotient in `u[0..<words]` and the remainder in `v[0..<words]`. `u` holds one word more than
+ * the operands, which the division uses as room to shift the dividend into; `v` must not be zero. The
+ * storage is the caller's: the routine allocates nothing and its frame is a few words whatever the
+ * width. */
+@export("__sysl_udivmod_words")
+udivmod_words(u: *u32, v: *u32, words: usize)
+    var n = words
+
+    while n > 0 && v[n - 1] == 0 do n -= 1
+
+    var m = words
+
+    while m > 0 && u[m - 1] == 0 do m -= 1
+
+    // A dividend below the divisor's length is below the divisor: no quotient, all remainder.
+    if n == 0 || m < n
+        for i in 0..<words
+            v[i] = u[i]
+            u[i] = 0
+        return
+
+    if n == 1
+        by_one_word(u, v, m)
+        return
+
+    // Normalize: shift both left until the divisor's top word has its top bit set, which keeps each
+    // quotient-word estimate within two of the truth.
+    val s = leading_zeros(v[n - 1])
+
+    shift_up(v, n, s, false)
+    shift_up(u, m, s, true)
+
+    val top = u64(v[n - 1])
+    val next = u64(v[n - 2])
+    var j = m - n
+
+    loop
+        val num = (u64(u[j + n]) << 32) | u64(u[j + n - 1])
+        var qhat = num / top
+        var rhat = num % top
+
+        while qhat >= RADIX || qhat * next > ((rhat << 32) | u64(u[j + n - 2]))
+            qhat -= 1
+            rhat += top
+
+            if rhat >= RADIX then break
+
+        // Multiply and subtract: u[j..=j+n] -= qhat * v[0..<n].
+        var carry: u64 = 0
+        var borrow: u64 = 0
+
+        for i in 0..<n
+            val p = qhat * u64(v[i]) + carry
+
+            carry = p >> 32
+
+            val t = u64(u[i + j]) -% (p & LOW) -% borrow
+
+            u[i + j] = u32(t & LOW)
+            borrow = t >> 63
+
+        val t = u64(u[j + n]) -% carry -% borrow
+
+        u[j + n] = u32(t & LOW)
+
+        // The estimate was one too many: add the divisor back once.
+        if t >> 63 != 0
+            qhat -= 1
+
+            var c: u64 = 0
+
+            for i in 0..<n
+                val sum = u64(u[i + j]) + u64(v[i]) + c
+
+                u[i + j] = u32(sum & LOW)
+                c = sum >> 32
+
+            u[j + n] = u32((u64(u[j + n]) + c) & LOW)
+        end if
+
+        // The word above this step's window is spent, so the quotient word is kept there.
+        u[j + n] = u32(qhat)
+
+        if j == 0 then break
+
+        j -= 1
+    end loop
+
+    // The remainder is the low `n` words, shifted back; the divisor's words above `n` were zero
+    // and still are.
+    for i in 0..<n
+        val hi = if i + 1 < n then u64(u[i + 1]) else 0
+
+        v[i] = u32(((u64(u[i]) | (hi << 32)) >> u64(s)) & LOW)
+
+    // The quotient's `m - n + 1` words sit from `u[n]` up; bring them down and clear the rest.
+    val q_words = m - n + 1
+
+    for i in 0..<q_words do u[i] = u[i + n]
+    for i in q_words..<words do u[i] = 0
+end udivmod_words
+
+// A divisor of one word: a short division, a word of the quotient a step, the remainder carried.
+private by_one_word(u: *u32, v: *u32, m: usize)
+    val d = u64(v[0])
+    var rem: u64 = 0
+    var i = m
+
+    while i > 0
+        i -= 1
+
+        val cur = (rem << 32) | u64(u[i])
+
+        u[i] = u32(cur / d)
+        rem = cur % d
+
+    v[0] = u32(rem)
+end by_one_word
+
+// Shifts the `count`-word number at `w` left by `s` bits, below 32. With `carry_out` the bits shifted
+// out of the top land in `w[count]`, which is then written even where `s` is zero.
+private shift_up(w: *u32, count: usize, s: u32, carry_out: bool)
+    if carry_out then w[count] = if s == 0 then 0 else w[count - 1] >> (32 - s)
+
+    if s == 0 then return
+
+    var i = count - 1
+
+    while i > 0
+        w[i] = (w[i] << s) | (w[i - 1] >> (32 - s))
+        i -= 1
+
+    w[0] = w[0] << s
+end shift_up
+
+// The number of zero bits above the highest set bit of a word that is not zero.
+private leading_zeros(x_in: u32) -> u32
+    var x = x_in
+    var n: u32 = 0
+
+    if x & 0xFFFF_0000 == 0
+        n += 16
+        x = x << 16
+
+    if x & 0xFF00_0000 == 0
+        n += 8
+        x = x << 8
+
+    if x & 0xF000_0000 == 0
+        n += 4
+        x = x << 4
+
+    if x & 0xC000_0000 == 0
+        n += 2
+        x = x << 2
+
+    if x & 0x8000_0000 == 0 then n += 1
+
+    n
+end leading_zeros

@@ -1,0 +1,135 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.from_int
+
+// **An integer `/` or `%` wider than 128 bits is a call to `sysl.softint.words`**, not LLVM's
+// `udiv`/`sdiv`/`urem`/`srem`. LLVM expands a division that wide inline, a quotient bit a step, and
+// gives every step's temporaries a slot in the caller's frame: a `u4096 % m` costs its function
+// about 5.5 KB of stack at every optimization level, and a `u2048` one well over a kilobyte, which a
+// board's stack cannot spare and which no stack budget expects of one operator. The routine divides
+// a 32-bit word of the quotient a step in storage the caller hands it -- two arrays of the operand's
+// words, shared by every division of that width in the function -- so the cost is the operands'
+// own size once, and the division is faster from the narrowest width it is used at.
+//
+// **What the operator means is unchanged**: the zero divisor and the least value divided by -1 are
+// checked before this, exactly as at every other width (`emit_scalar.sysl`'s `arith`), so the
+// routine only ever sees a defined division. A signed one divides the magnitudes and puts the signs
+// back: the quotient negative where exactly one operand was, the remainder taking the dividend's
+// sign. The magnitude of the least value is its own bit pattern read unsigned, which is right.
+//
+// A division the compiler folds (`const_eval.sysl`) never gets here.
+
+// The widest integer whose division is still LLVM's instruction.
+const WordDivisionAbove: int = 128
+
+// The routine's symbol, `sysl.softint.words`'s `@export`.
+word_division_symbol() -> string = "__sysl_udivmod_words"
+
+// Whether an integer `/` or `%` at `bits` is a call to the routine rather than an instruction.
+divides_by_call(bits: int) -> bool = bits > WordDivisionAbove
+
+// `a op b` at the integer type `ty`, `op` one of the four division instructions: the instruction
+// itself up to `WordDivisionAbove` bits, and the routine above.
+emit_division(e: *Emit, op: BinOp, ty: LType, a: Val, b: Val) -> Val
+    val bits = ty match
+        LInt(n) -> n
+        _ -> 0
+
+    if !divides_by_call(bits)
+        val r = fresh_reg(e)
+
+        emit(e, InBin(r, op, ty, a, b))
+        return r
+
+    val signed = op == OpSDiv || op == OpSRem
+    val quotient = op == OpSDiv || op == OpUDiv
+    val words = (bits + 31) / 32
+    val wide = LInt(32 * words)
+    val word = LInt(32)
+
+    e.word_division = true
+
+    val n = magnitude(e, ty, a, signed)
+    val d = magnitude(e, ty, b, signed)
+    val u = named_alloca(e, s"divide.u.$words", LArr(words + 1, word), None)
+    val v = named_alloca(e, s"divide.v.$words", LArr(words, word), None)
+
+    emit(e, InStore(wide, widened(e, ty, n, wide), u, AccPlain, Some(4)))
+    emit(e, InStore(wide, widened(e, ty, d, wide), v, AccPlain, Some(4)))
+
+    var args: Buf[IrArg] = buf()
+
+    args.push(ir_arg(LPtr, u))
+    args.push(ir_arg(LPtr, v))
+    args.push(ir_arg(word_lty(e), VInt(from_int(long(words)))))
+    emit(e, ir_call(None, LVoid, VGlobal(word_division_symbol()), args))
+
+    val got = fresh_reg(e)
+
+    emit(e, InLoad(got, wide, if quotient then u else v, AccPlain, Some(4)))
+
+    var answer = got
+
+    if 32 * words != bits
+        answer = fresh_reg(e)
+        emit(e, InCast(answer, CastTrunc, wide, got, ty))
+
+    if !signed then return answer
+
+    // The sign put back: a quotient is negative where the operands' signs differ, a remainder where
+    // the dividend's was.
+    val a_neg = fresh_reg(e)
+
+    emit(e, InIntCmp(a_neg, ISlt, ty, a, VInt(from_int(0))))
+
+    var negative = a_neg
+
+    if quotient
+        val b_neg = fresh_reg(e)
+
+        emit(e, InIntCmp(b_neg, ISlt, ty, b, VInt(from_int(0))))
+
+        val differ = fresh_reg(e)
+
+        emit(e, InBin(differ, OpXor, l_i1(), a_neg, b_neg))
+        negative = differ
+
+    val flipped = fresh_reg(e)
+
+    emit(e, InBin(flipped, OpSub, ty, VInt(from_int(0)), answer))
+
+    val r = fresh_reg(e)
+
+    emit(e, InSelect(r, negative, ty, flipped, answer, l_i1()))
+    r
+end emit_division
+
+// `x` itself, or for a signed division its magnitude: `0 - x` where it is below zero, which leaves the
+// least value's bit pattern as it is -- and read unsigned, that is its magnitude.
+private magnitude(e: *Emit, ty: LType, x: Val, signed: bool) -> Val
+    if !signed then return x
+
+    val neg = fresh_reg(e)
+
+    emit(e, InIntCmp(neg, ISlt, ty, x, VInt(from_int(0))))
+
+    val flipped = fresh_reg(e)
+
+    emit(e, InBin(flipped, OpSub, ty, VInt(from_int(0)), x))
+
+    val r = fresh_reg(e)
+
+    emit(e, InSelect(r, neg, ty, flipped, x, l_i1()))
+    r
+end magnitude
+
+// `x` zero-extended to a whole number of words, so the store writes every word the routine reads.
+private widened(e: *Emit, ty: LType, x: Val, wide: LType) -> Val
+    if l_render(ty) == l_render(wide) then return x
+
+    val r = fresh_reg(e)
+
+    emit(e, InCast(r, CastZExt, ty, x, wide))
+    r
+end widened

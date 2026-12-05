@@ -193,6 +193,12 @@ private suppliers_reached(p: TProgram, live: &Live, exports: Buf[TFunc], extra: 
     if runtime_reached(p, live, exports, extra, DoubleArithmetic) then more = true
     if runtime_reached(p, live, exports, extra, WideDivision) then more = true
 
+    // **And so is the division of an integer wider than 128 bits**, on every machine: the emitter
+    // writes the call itself (`word_division.sysl`), from a `/`, a `%`, a `checked_div`, a
+    // fixed-point quotient formed that wide or a wide value rendered as digits. Rather than name
+    // every one, the routine is kept wherever a reached body holds a value that wide.
+    if runtime_reached(p, live, exports, extra, WordDivision) then more = true
+
     // **And so are C's roots, roundings and extrema**: `x.sqrt()` is `llvm.sqrt`, which a machine
     // without the instruction turns into a call to `sqrt`. The module exists only on the freestanding
     // machines that lack an instruction at some width, and each width's half is kept where a reached
@@ -224,6 +230,9 @@ const DoubleRuntimeModule: string = "sysl.softfloat.binary64"
 // relatives on Arm, `__udivdi3` and its relatives on RISC-V.
 const DivisionRuntimeModule: string = "sysl.softint"
 
+// The module whose `@export` divides an integer wider than 128 bits, a word at a time.
+const WordDivisionRuntimeModule: string = "sysl.softint.words"
+
 // The module whose `@export`s are C's roots, roundings and extrema -- `sqrt`, `floor`, `fmax` and the
 // rest -- which LLVM calls for an intrinsic a freestanding machine has no instruction for.
 const LibmRuntimeModule: string = "sysl.softfloat.libm"
@@ -236,6 +245,7 @@ private enum Runtime
     QuadArithmetic
     DoubleArithmetic
     WideDivision
+    WordDivision
     LibmDouble
     LibmSingle
 
@@ -243,6 +253,7 @@ private runtime_home(r: Runtime) -> string = r match
     QuadArithmetic -> QuadRuntimeModule
     DoubleArithmetic -> DoubleRuntimeModule
     WideDivision -> DivisionRuntimeModule
+    WordDivision -> WordDivisionRuntimeModule
     LibmDouble -> LibmRuntimeModule
     LibmSingle -> LibmRuntimeModule
 
@@ -337,6 +348,7 @@ private runtime_type(t: Type, r: Runtime, unit: Units) -> bool = r match
     DoubleArithmetic -> (!unit.binary64 && (is_binary64(t) || is_binary16(t))) ||
                         (!unit.binary32 && is_binary32(t))
     WideDivision -> false
+    WordDivision -> word_divided(t)
     LibmDouble -> is_binary64(t)
     LibmSingle -> is_narrow_float(t)
 
@@ -353,7 +365,7 @@ private note_runtime(sink: *Buf[Span], e: TExpr, r: Runtime, unit: Units)
 // `f32` value asks for it.
 private runtime_node(e: TExpr, r: Runtime, unit: Units) -> bool
     if r == QuadArithmetic then return is_quad(texpr_type(e))
-    if r == LibmDouble || r == LibmSingle then return runtime_type(texpr_type(e), r, unit)
+    if r == LibmDouble || r == LibmSingle || r == WordDivision then return runtime_type(texpr_type(e), r, unit)
 
     if r == DoubleArithmetic
         if runtime_type(texpr_type(e), r, unit) then return true
@@ -380,6 +392,13 @@ private divides(op: string) -> bool = op == "/" || op == "%" || op == "/=" || op
 private divides_wide(t: Type) -> bool = underlying(t) match
     Integer(bits, _, _, _) -> bits > 32
     Fixed(_, _, _) -> true
+    _ -> false
+
+// Whether a value of `t` may be divided by the word routine: an integer past `WordDivisionAbove`
+// bits, or a fixed-point value whose quotient -- formed at about twice its width -- may be.
+private word_divided(t: Type) -> bool = underlying(t) match
+    Integer(bits, _, _, _) -> divides_by_call(bits)
+    Fixed(bits, _, _) -> divides_by_call(2 * bits + 2)
     _ -> false
 
 private is_wide_integer(t: Type) -> bool = underlying(t) match
@@ -1229,7 +1248,7 @@ end runtime_asm_kept
 
 private is_runtime_module(home: string) -> bool =
     home == QuadRuntimeModule || home == DoubleRuntimeModule || home == DivisionRuntimeModule ||
-    home == LibmRuntimeModule
+    home == WordDivisionRuntimeModule || home == LibmRuntimeModule
 
 // **The same program lowered AS a test build: the tests kept, and the program's own entry point put
 // aside.**
