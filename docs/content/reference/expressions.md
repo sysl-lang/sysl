@@ -2910,8 +2910,10 @@ a closure reached through a '*sync Fn(int) -> int' may be called from two domain
 
 **A `*sync Fn` stands where a `*Fn` is asked for**, promising more than it needs to; a `*Fn` never
 stands for a `*sync Fn`, since the address no longer says which closure it was taken of. `const` is
-written first: `*const sync Fn(A…) -> R`. `sync` is written only in front of a callable — any other
-`*T` is the raw tier, which promises nothing about what it reaches.
+written first: `*const sync Fn(A…) -> R`. A `*sync Fn` is one case of a
+[`*sync Trait`](/reference/traits/#a-sync-trait-crosses), which every raw object has; `sync` is written
+only in front of a trait — a `*T` to a type the program names is the raw tier, which promises nothing
+about what it reaches.
 
 ### A write to a copy that nothing will see is refused
 

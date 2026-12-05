@@ -149,12 +149,13 @@ private erase(cx: &Analyzer, t: TExpr, tr: Type, inner: Type, want: Type, boxed:
                 if is_closure_literal(inner) then note_task_crossing(cx, t.span, CrossClosure, t)
             end if
 
-        // **A `*sync Fn` is asked what a `&sync Fn` is asked, where its address is taken**, with one
-        // difference: nothing is copied into a box of its own on the way, so a string it captured is
-        // in the way as any ordinary count is (`sharing.sysl`'s `pointed_complaint`). A closure that
-        // captured nothing -- a named function -- has nothing to ask about.
+        // **A `*sync Trait` is asked what a `&sync Trait` is asked, where its address is taken**, with
+        // one difference: nothing is copied into a box of its own on the way, so a string the value
+        // holds -- a closure's capture, a struct's field -- is in the way as any ordinary count is
+        // (`sharing.sysl`'s `pointed_complaint`). A closure that captured nothing -- a named function
+        // -- has nothing to ask about.
         Ptr(pointee, _, _) ->
-            if sync_callable(*pointee)
+            if sync_object(*pointee)
                 val why = pointed_complaint(inner, want, cx.an, cx.scope)
 
                 if why.is_some() then return cx.err(t.span, why.unwrap())
@@ -205,8 +206,8 @@ private callable_retyped(cx: &Analyzer, t: TExpr, got: Type, want: Type, tr: Typ
 
     val from = erased_trait(got)
 
-    if sync_callable(tr) && (from.is_none() || !sync_callable(from.unwrap())) then
-        return Some(cx.err(t.span, sync_refused(got, want)))
+    if sync_object(tr) && (from.is_none() || !sync_object(from.unwrap())) then
+        return Some(cx.err(t.span, sync_refused(got, want, is_callable_object(tr))))
     val over = erased_trait(got).unwrap() match
         Trait(_, args, assocs) -> mark_exceeding(assocs, wk, args.len() - 1)
         _ -> None
@@ -231,12 +232,22 @@ private with_marks(assocs: Buf[(string, Type)], marks: Buf[(string, Type)]) -> B
     out
 end with_marks
 
-// Why a `*Fn` does not stand where a `*sync Fn` is asked for: nothing asked its closure about what it
-// captured, and the address it holds no longer says which closure that was.
-sync_refused(got: Type, want: Type) -> string =
-    s"a '${type_show(got)}' does not stand where a '${type_show(want)}' is asked for — nothing asked the " +
-    s"closure behind it what it captured, so it may not be called from another domain. Take the " +
-    s"'${type_show(want)}' where the closure's address is taken, '&f', which asks about its captures"
+private is_callable_object(tr: Type) -> bool = tr match
+    Trait(n, _, _) -> fn_is_call(n)
+    _ -> false
+
+// Why a `*Trait` does not stand where a `*sync Trait` is asked for: nothing asked the value behind it
+// -- a closure's captures, a struct's fields -- what it holds, and the address no longer says which
+// type that was.
+sync_refused(got: Type, want: Type, callable: bool) -> string =
+    if callable then
+        s"a '${type_show(got)}' does not stand where a '${type_show(want)}' is asked for — nothing asked the " +
+        s"closure behind it what it captured, so it may not be called from another domain. Take the " +
+        s"'${type_show(want)}' where the closure's address is taken, '&f', which asks about its captures"
+    else
+        s"a '${type_show(got)}' does not stand where a '${type_show(want)}' is asked for — nothing asked the " +
+        s"value behind it what it holds, so it may not be reached from another domain. Take the " +
+        s"'${type_show(want)}' where the value's address is taken, '&v', which asks about its counts"
 
 // The associated types an object wrote down.
 private trait_assocs_of(t: Type) -> Buf[(string, Type)] = t match

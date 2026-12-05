@@ -1,0 +1,358 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A place entry (`place_entry.sysl`) whose body calls another place entry hands that call its other
+// arguments as the ordinary entry takes them: a `(self)` receiver read out of a field is a copy with
+// its counts taken. The entry gives those counts back right after the call, so a counted program
+// that reads through such a chain ends with nothing live. Each program here is one whose outer call
+// takes the place entry: its place argument is storage the caller can name.
+
+// What a one-file program built with counting on printed, then what the counted heap said.
+private pek_counted(text: string) -> (string, string)
+    val root = make_temp_dir("sysl-pek").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                     Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), "")
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("could not be started", "")
+        Ok(o) -> (o.text, o.err.unwrap_or(""))
+end pek_counted
+
+private pek_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end pek_ready
+
+// The program printed `want` and the counted heap had nothing live at exit.
+private pek_clean(text: string, want: string)
+    if !pek_ready() then return
+
+    val (out, err) = pek_counted(text)
+
+    assert(out == want, out)
+    assert(err == "", err)
+    assert(alloc_count_reported(err) == 0, err)
+end pek_clean
+
+// The two-level chain every test below varies: `get` answers a place of `p` through `first`, which
+// takes a receiver holding a buffer.
+private pek_types() -> string = """
+    import sysl.buf.{Buf, buf}
+
+    struct Pair
+        a: int
+        b: int
+
+    struct Holder
+        blocks: Buf[u8]
+
+    impl Holder
+        first(self, p: Pair) -> int = p.a
+
+    struct Outer
+        h: Holder
+        cur: Pair
+
+    impl Outer
+        get(self, p: Pair) -> int = self.h.first(p)
+
+    """
+
+@test("a place entry calling a place entry gives back the by-value receiver it copied")
+pek_receiver_copy_is_given_back()
+    pek_clean(pek_types() + """
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        val o = Outer(Holder(bs), Pair(7, 8))
+        print(o.get(o.cur))
+        """, "7\n")
+end pek_receiver_copy_is_given_back
+
+@test("a place entry gives back a large by-value receiver it staged in a slot of its own")
+pek_large_receiver_is_given_back()
+    pek_clean("""
+        import sysl.buf.{Buf, buf}
+
+        struct Pair
+            a: int
+            b: int
+
+        struct Holder
+            blocks: Buf[u8]
+            pad: [32]u64
+
+        impl Holder
+            first(self, p: Pair) -> int = p.a
+
+        struct Outer
+            h: &Holder
+            cur: Pair
+
+        impl Outer
+            get(self, p: Pair) -> int = self.h.first(p)
+
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        var pad: [32]u64
+        val o = Outer(Holder(bs, pad), Pair(7, 8))
+        var sum = 0
+        for _ in 0..<10
+            sum += o.get(o.cur)
+        print(sum)
+        """, "70\n")
+end pek_large_receiver_is_given_back
+
+@test("a place-entry call whose answer is thrown away leaves nothing live")
+pek_answer_unused()
+    pek_clean(pek_types() + """
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        val o = Outer(Holder(bs), Pair(7, 8))
+        o.get(o.cur)
+        print("done")
+        """, "done\n")
+end pek_answer_unused
+
+@test("a place-entry call's answer stored in a buffer leaves nothing live")
+pek_answer_stored()
+    pek_clean(pek_types() + """
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        val o = Outer(Holder(bs), Pair(7, 8))
+        var keep: Buf[int] = buf()
+        keep.push(o.get(o.cur))
+        keep.push(o.get(o.cur))
+        print(keep[0] + keep[1])
+        """, "14\n")
+end pek_answer_stored
+
+@test("a place-entry call's answer returned from a function leaves nothing live")
+pek_answer_returned()
+    pek_clean(pek_types() + """
+        answer(o: Outer) -> int = o.get(o.cur)
+
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        print(answer(Outer(Holder(bs), Pair(7, 8))))
+        """, "7\n")
+end pek_answer_returned
+
+@test("a place-entry chain called in a loop leaves nothing live, however many times it runs")
+pek_called_in_a_loop()
+    pek_clean(pek_types() + """
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        val o = Outer(Holder(bs), Pair(3, 8))
+        var sum = 0
+        for _ in 0..<100
+            sum += o.get(o.cur)
+        print(sum)
+        """, "300\n")
+end pek_called_in_a_loop
+
+@test("a free function's place entry calling another gives back the by-value argument it copied")
+pek_free_functions()
+    pek_clean("""
+        import sysl.buf.{Buf, buf}
+
+        struct Pair
+            a: int
+            b: int
+
+        struct Holder
+            blocks: Buf[u8]
+
+        struct Outer
+            h: Holder
+            cur: Pair
+
+        first(h: Holder, p: Pair) -> int = p.a
+
+        get(o: Outer, p: Pair) -> int = first(o.h, p)
+
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        val o = Outer(Holder(bs), Pair(7, 8))
+        print(get(o, o.cur))
+        """, "7\n")
+end pek_free_functions
+
+@test("a place entry gives back a counted string argument it handed a place entry")
+pek_string_argument()
+    pek_clean("""
+        struct Pair
+            a: int
+            b: int
+
+        struct Outer
+            name: string
+            cur: Pair
+
+        first(p: Pair, tag: string) -> int = p.a
+
+        impl Outer
+            get(self, p: Pair) -> int = first(p, self.name)
+
+        val o = Outer(s"name ${3}", Pair(7, 8))
+        print(o.get(o.cur))
+        """, "7\n")
+end pek_string_argument
+
+@test("three place entries deep, each by-value receiver is given back")
+pek_three_deep()
+    pek_clean(pek_types() + """
+        struct Top
+            out: Outer
+            tag: Buf[u8]
+
+        impl Top
+            top(self, p: Pair) -> int = self.out.get(p)
+
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        var ts: Buf[u8] = buf()
+        ts.push(2)
+        val t = Top(Outer(Holder(bs), Pair(7, 8)), ts)
+        print(t.top(t.out.cur))
+        """, "7\n")
+end pek_three_deep
+
+// The shape the leak was found in: a `match` over a by-value call's answer, its receiver a
+// reference-typed field of a type with a `Drop`, the arm answering the payload it binds.
+private pek_heap() -> string = """
+    import sysl.buf.{Buf, buf}
+
+    enum Obj
+        Str(cs: Buf[u32])
+        Param(v: Value, conv: Value)
+
+    enum Value derives Eq
+        Nil
+        Num(n: int)
+        Ref(p: *Obj)
+
+    struct Heap
+        blocks: Buf[Buf[u8]]
+        pad: [32]u64
+
+    impl Drop for Heap
+        drop(*self)
+            print("heap dropped")
+
+    impl Heap
+        obj(self, h: *Obj) -> Obj = *h
+
+    struct Interp
+        heap: &Heap
+        cur: Value
+
+    """
+
+private pek_heap_main() -> string = """
+    show(v: Value) -> string = v match
+        Num(n) -> s"$n"
+        Nil -> "nil"
+        Ref(_) -> "ref"
+
+    run()
+        var inner: Buf[u8] = buf()
+        inner.push(1)
+        var blocks: Buf[Buf[u8]] = buf()
+        blocks.push(inner)
+        var o = Param(Num(5), Nil)
+        var s = Str(buf())
+        var pad: [32]u64
+        val it: &Interp = Interp(Heap(blocks, pad), Ref(&o))
+        print(show(it.pv(it.cur)))
+        it.cur = Ref(&s)
+        print(show(it.pv(it.cur)))
+        it.cur = Num(9)
+        print(show(it.pv(it.cur)))
+
+    run()
+    """
+
+@test("a match over a by-value call's answer in a place entry, with an else arm, leaves nothing live")
+pek_match_over_call_else_arm()
+    pek_clean(pek_heap() + """
+        impl Interp
+            pv(self, p: Value) -> Value = p match
+                Ref(h) -> self.heap.obj(h) match
+                    Param(v, _) -> v
+                    else p
+                else p
+
+        """ + pek_heap_main(), "5\nref\n9\nheap dropped\n")
+end pek_match_over_call_else_arm
+
+@test("a match over a by-value call's answer in a place entry, with a wildcard arm, leaves nothing live")
+pek_match_over_call_wildcard_arm()
+    pek_clean(pek_heap() + """
+        impl Interp
+            pv(self, p: Value) -> Value = p match
+                Ref(h) -> self.heap.obj(h) match
+                    Param(v, _) -> v
+                    _ -> p
+                _ -> p
+
+        """ + pek_heap_main(), "5\nref\n9\nheap dropped\n")
+end pek_match_over_call_wildcard_arm
+
+@test("a match binding a nested enum payload out of a by-value call's answer leaves nothing live")
+pek_match_nested_payload()
+    pek_clean(pek_heap() + """
+        impl Interp
+            pv(self, p: Value) -> Value = p match
+                Ref(h) -> self.heap.obj(h) match
+                    Param(_, c) -> c
+                    else p
+                else p
+
+        """ + pek_heap_main(), "nil\nref\n9\nheap dropped\n")
+end pek_match_nested_payload
+
+@test("a counted program that really leaks through the same shape is still reported")
+pek_a_real_leak_is_still_reported()
+    if !pek_ready() then return
+
+    val (out, err) = pek_counted(pek_types() + """
+        struct Node
+            next: Option[&Node]
+
+        var bs: Buf[u8] = buf()
+        bs.push(1)
+        val o = Outer(Holder(bs), Pair(7, 8))
+        val a: &Node = Node(None)
+        val b: &Node = Node(Some(a))
+        a.next = Some(b)
+        print(o.get(o.cur))
+        """)
+
+    assert(out == "7\n", out)
+    assert(alloc_count_reported(err) == 2, err)
+end pek_a_real_leak_is_still_reported
