@@ -1,0 +1,200 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A selection in parentheses is a value, and calling it calls the value**: `(p.f)(x)` calls what
+// the field `f` holds, exactly as `p.f(x)` does, and never a method of that name.
+//
+// Axes: what the field holds (`&Fn`, `*Fn`, a function address as `*extern`); what the receiver is
+// (a value, a reference, `*self`); how many parentheses; a method of the same name beside the
+// field; the other heads of a parenthesised call (an element, a call's result). Cells skipped: a
+// module's storage reached as `(m.f)(x)`, which is the same value read the bare spelling makes.
+
+private pfp_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end pfp_ready
+
+private pfp_ran(text: string) -> string
+    val root = make_temp_dir("sysl-pfp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end pfp_ran
+
+@test("a parenthesised '&Fn' field is called")
+pfp_ref_fn_field()
+    if !pfp_ready() then return
+
+    assert_eq(pfp_ran(raw"""
+        struct P
+            g: &Fn(int) -> int
+        end P
+
+        main()
+            val d = P(x -> x + 1)
+
+            print((d.g)(1))
+        end main
+        """), "2\n")
+
+@test("a parenthesised '*Fn' field is called through '*self', as the bare spelling is")
+pfp_ptr_fn_field_through_self()
+    if !pfp_ready() then return
+
+    assert_eq(pfp_ran(raw"""
+        struct Ev
+            n: int
+        end Ev
+
+        struct P
+            f: *Fn(*Ev, int) -> int
+        end P
+
+        impl Ev
+            go(*self, p: &P, a: int) -> int = (p.f)(self, a)
+            bare(*self, p: &P, a: int) -> int = p.f(self, a)
+
+        main()
+            var c = (e: *Ev, x: int) -> x + e.n
+            val d = P(&c)
+            var e = Ev(3)
+
+            print(e.go(d, 1))
+            print(e.bare(d, 1))
+        end main
+        """), "4\n4\n")
+
+@test("a parenthesised '*extern' field is called")
+pfp_extern_field()
+    if !pfp_ready() then return
+
+    assert_eq(pfp_ran(raw"""
+        twice(x: int) -> int = x * 2
+
+        struct P
+            f: *extern(int) -> int
+        end P
+
+        main()
+            val d = P(&twice)
+
+            print((d.f)(21))
+        end main
+        """), "42\n")
+
+@test("a field and a method of one name cannot coexist, so a parenthesised call has no method to be mistaken for")
+pfp_field_beside_method()
+    if !pfp_ready() then return
+
+    val said = pfp_ran(raw"""
+        struct P
+            f: &Fn(int) -> int
+        end P
+
+        impl P
+            f(self, x: int) -> int = x + 100
+
+        main()
+            val d = P(x -> x + 1)
+
+            print((d.f)(1))
+            print(d.f(1))
+        end main
+        """)
+
+    assert(said.contains("type 'P' has both a field and a member named 'f'"), said)
+
+@test("doubled parentheses around a field still call the field")
+pfp_double_parentheses()
+    if !pfp_ready() then return
+
+    assert_eq(pfp_ran(raw"""
+        struct P
+            g: &Fn(int) -> int
+        end P
+
+        main()
+            val d = P(x -> x * 3)
+
+            print(((d.g))(2))
+        end main
+        """), "6\n")
+
+@test("a parenthesised field read that is not called is unchanged")
+pfp_field_not_called()
+    if !pfp_ready() then return
+
+    assert_eq(pfp_ran(raw"""
+        struct P
+            n: int
+            g: &Fn(int) -> int
+        end P
+
+        main()
+            val d = P(7, x -> x + 1)
+            val h = (d.g)
+
+            print((d.n) + 1)
+            print(h(1))
+        end main
+        """), "8\n2\n")
+
+@test("a parenthesised element of an array of callables, and a parenthesised call's result, are called")
+pfp_element_and_result()
+    if !pfp_ready() then return
+
+    assert_eq(pfp_ran(raw"""
+        make() -> &Fn(int) -> int = x -> x + 2
+
+        main()
+            val xs: [2]&Fn(int) -> int = [x -> x + 1, x -> x + 5]
+
+            print((xs[0])(1))
+            print((xs[1])(1))
+            print((make())(2))
+        end main
+        """), "2\n6\n4\n")
+
+@test("a parenthesised field that holds nothing callable is refused as an uncallable head")
+pfp_field_not_callable()
+    if !pfp_ready() then return
+
+    val said = pfp_ran(raw"""
+        struct P
+            n: int
+        end P
+
+        main()
+            val d = P(1)
+
+            print((d.n)(1))
+        end main
+        """)
+
+    assert(said.contains("must be a name, or something whose type says it is callable"), said)
