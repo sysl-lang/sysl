@@ -153,9 +153,10 @@ debug_leave()
 debug_padded[T: Debug](x: T, out: *Writer, fmt: FormatSpec)
 ```
 
-`x`'s debug rendering in the field `fmt` describes, which is how a supplied `Debug` honours a
-width: the value is shown once into a counting sink with no width to learn how long it comes out,
-then padded once around a second showing. Nothing is gathered.
+`x`'s debug rendering in the field `fmt` describes, for a `Debug` written by hand that honours a
+width by showing itself with none: the value is shown once into a counting sink with no width to
+learn how long it comes out, then padded once around a second showing. Nothing is gathered. The
+supplied `Debug` pads without it, since calling it from `debug` makes a cycle of calls.
 
 ### `debug_quoted`
 

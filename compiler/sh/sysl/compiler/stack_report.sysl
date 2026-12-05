@@ -17,12 +17,13 @@ import sysl.text.{join, split, Search}
 //
 //   - a cycle of calls reachable from the entry -- the depth is the recursion's, which no reading
 //     bounds (`@no_recursion` is how a program promises there is none);
-//   - a call through a pointer -- a `&Fn` closure, a function pointer -- whose target the text does
-//     not name, in a body that did not say what such a call needs (`@stack(calls: m)`);
+//   - a call through a function pointer whose target the text does not name, in a body that did
+//     not say what such a call needs (`@stack(calls: m)`);
 //   - a frame sized at run time, which the back end reports as dynamic.
 //
-// **A call through a trait object is not one of them**: the tables the program laid down for the
-// trait name every implementation it can arrive at, and the deepest of those is its bound.
+// **A call through a trait object or a `&Fn` closure is not one of them**: the tables the program
+// laid down for the trait -- the closure tables for a `&Fn` -- name every body it can arrive at, and
+// the deepest of those is its bound.
 //
 // **A C function's frame is not known** -- its code is not in the text -- so it is counted as
 // nothing, and the answer names every C function it reaches.
@@ -58,6 +59,9 @@ struct StackFacts
     // here needs no `@stack(calls: m)` for those calls.
     targets: Map[string, Buf[string]]
 
+    // The written text's facts, asked of an implementation the optimized text no longer defines.
+    behind: Option[&StackFacts]
+
     done: Buf[Option[Depth]]
     on_stack: Buf[bool]
 end StackFacts
@@ -65,14 +69,15 @@ end StackFacts
 // The graph of one text and the frames of the `.su` file, with what each function's calls through a
 // pointer are taken to need and can arrive at.
 private stack_facts(ir: string, frames: Map[string, (u64, bool)], assumed: Map[string, u64],
-                    refused: Map[string, string], targets: Map[string, Buf[string]]) -> &StackFacts
+                    refused: Map[string, string], targets: Map[string, Buf[string]],
+                    behind: Option[&StackFacts]) -> &StackFacts
     val fns = ir_calls_of(ir)
     var index: Map[string, usize] = map()
 
     for i in 0..<fns.len()
         index.put(fns[i].name, i)
 
-    val facts: &StackFacts = StackFacts(fns, index, frames, assumed, refused, targets, buf(), buf())
+    val facts: &StackFacts = StackFacts(fns, index, frames, assumed, refused, targets, behind, buf(), buf())
 
     for _ in 0..<fns.len()
         facts.done.push(None)
@@ -118,10 +123,10 @@ stack_analysis(written_ir: string, usage: StackUsage, assumed: Buf[(string, u64)
     for item in assumed
         taken.put(item.0, item.1)
 
-    val written = stack_facts(written_ir, frames, taken, map(), slot_targets(written_ir, sites))
+    val written = stack_facts(written_ir, frames, taken, map(), slot_targets(written_ir, sites), None)
     val reach = pointer_bounds(written)
 
-    StackAnalysis(stack_facts(usage.optimized, frames, reach.0, reach.1, reach.2), written)
+    StackAnalysis(stack_facts(usage.optimized, frames, reach.0, reach.1, reach.2, Some(written)), written)
 end stack_analysis
 
 // For each function `sites` names, the functions its tables hold at the slots it calls, read off the
@@ -285,8 +290,8 @@ private pointer_bound(w: &StackFacts, i: usize, memo: *Buf[Option[PointerReach]]
 end pointer_bound
 
 private unsaid_pointer(symbol: string) -> string =
-    s"'${ir_display(symbol)}' calls through a pointer — a '&Fn' closure or a function pointer — whose " +
-    "target is not known, and it says nothing with '@stack(calls: n)'"
+    s"'${ir_display(symbol)}' calls through a function pointer whose target is not known, and it says " +
+    "nothing with '@stack(calls: n)'"
 
 // The report for every entry, one line each.
 stack_report_text(an: &StackAnalysis, entries: Buf[(string, string)]) -> string
@@ -432,16 +437,18 @@ private depth_of(facts: &StackFacts, i: usize, through: bool, stack: *Buf[(usize
                     if !holds_string(unknown, item) then unknown.push(item)
 
     // **Each implementation a call through a trait's table can arrive at is a callee too**, and the
-    // deepest of them sets the call's bound. One the text no longer defines had its every use
-    // inlined or removed, so no table holds it and no call through one reaches it.
+    // deepest of them sets the call's bound. One the optimized text no longer defines was inlined
+    // where the optimizer could see which table a call used, and its body still runs there, so it is
+    // asked of the written text, its callees' frames counted in full. One neither text defines is
+    // skipped.
     for target in tables
         if answer.is_some() then break
 
-        val j = facts.index.get(target)
+        val reached = target_depth(facts, target, stack)
 
-        if j.is_none() then continue
+        if reached.is_none() then continue
 
-        depth_of(facts, j.unwrap(), true, stack) match
+        reached.unwrap() match
             Unbounded(why) ->
                 answer = Some(Unbounded(s"'$name' calls '${ir_display(target)}' through a trait object, and $why"))
             Bounded(bytes, path, more) ->
@@ -466,6 +473,26 @@ private depth_of(facts: &StackFacts, i: usize, through: bool, stack: *Buf[(usize
 
     remembered(facts, i, Bounded(frame.0 + best, path, unknown))
 end depth_of
+
+// How deep an implementation a call through a trait's table arrived at can go: this text's answer, or
+// the written text's where this one no longer defines it.
+private target_depth(facts: &StackFacts, target: string, stack: *Buf[(usize, bool)]) -> Option[Depth]
+    val j = facts.index.get(target)
+
+    if j.is_some() then return Some(depth_of(facts, j.unwrap(), true, stack))
+
+    val behind = facts.behind
+
+    if behind.is_none() then return None
+
+    val k = behind.unwrap().index.get(target)
+
+    if k.is_none() then return None
+
+    var fresh: Buf[(usize, bool)] = buf()
+
+    Some(depth_of(behind.unwrap(), k.unwrap(), true, &fresh))
+end target_depth
 
 private remembered(facts: &StackFacts, i: usize, d: Depth) -> Depth
     facts.done[i] = Some(d)

@@ -29,8 +29,12 @@ trait Debug
      * `struct(…)`, with no label in front, and an unnamed `_` bitfield is not shown.
      *
      * **A rendering that nests too deep writes `…` and stops** (`debug_enter`), which is what keeps a
-     * structure that refers back to itself through a `&T` from rendering for ever. A width pads the
-     * whole rendering once (`debug_padded`).
+     * structure that refers back to itself through a `&T` from rendering for ever.
+     *
+     * **A width pads the whole rendering once, and the rendering never calls itself to do it**: the
+     * width-free body below runs twice, first into a counting sink to learn how long the value comes
+     * out, then into `out` after the fill. Showing the value through `debug` again would make every
+     * derived `Debug` a cycle of calls, and `sysl stack` could bound no function that shows one.
      *
      * The specifier's name is the compiler's mark: a member with a parameter of that name is a
      * supplied one, typed only once something reaches it.
@@ -41,52 +45,74 @@ trait Debug
             return
         end if
 
-        if `debug fmt`.width > 0
-            debug_padded(self, out, `debug fmt`)
-            return
-        end if
-
+        val padded = `debug fmt`.width > 0
         val parts = FormatSpec(0, -1, false)
+        var count = Counting(0)
+        var sink: *Writer = out
+        var pad = 0
+        var shown = 1
 
-        if const T::Kind == Kind.SimpleEnum
-            for const c in T::Variants
-                if self is c then debug_variant_name(T::BaseName, c.name, out)
-        elif const T::Kind == Kind.DataEnum
-            if debug_enter()
+        if padded
+            sink = &count
+            shown = 0
+
+        loop
+            if padded && shown == 1
+                pad = `debug fmt`.width - int(count.n)
+
+                if pad < 0 then pad = 0
+                if !`debug fmt`.left then display_fill(out, 32, pad)
+
+                sink = out
+            end if
+
+            if const T::Kind == Kind.SimpleEnum
                 for const c in T::Variants
-                    if self is c
-                        val p = self.(c)
+                    if self is c then debug_variant_name(T::BaseName, c.name, sink)
+            elif const T::Kind == Kind.DataEnum
+                if debug_enter()
+                    for const c in T::Variants
+                        if self is c
+                            val p = self.(c)
 
-                        debug_variant_name(T::BaseName, c.name, out)
+                            debug_variant_name(T::BaseName, c.name, sink)
 
-                        for const f in c::Fields
-                            debug_field_label(f.index == 0, f.name, out)
-                            `debug part`(p.(f), out, parts)
+                            for const f in c::Fields
+                                debug_field_label(f.index == 0, f.name, sink)
+                                `debug part`(p.(f), sink, parts)
 
-                        if const c::Fields.len > 0 then out.write(")".bytes)
-                    end if
-            else out.write("…".bytes)
+                            if const c::Fields.len > 0 then sink.write(")".bytes)
+                        end if
+                else sink.write("…".bytes)
 
-            debug_leave()
-        elif const T::Members.len == 0
-            out.write(T::BaseName.bytes)
-        else
-            if debug_enter()
-                var n = 0
+                debug_leave()
+            elif const T::Members.len == 0
+                sink.write(T::BaseName.bytes)
+            else
+                if debug_enter()
+                    var n = 0
 
-                out.write(T::BaseName.bytes)
+                    sink.write(T::BaseName.bytes)
 
-                for const m in T::Members
-                    if const m.anonymous || m.name != "_"
-                        debug_field_label(n == 0, m.name, out)
-                        `debug part`(self.(m), out, parts)
-                        n += 1
-                    end if
+                    for const m in T::Members
+                        if const m.anonymous || m.name != "_"
+                            debug_field_label(n == 0, m.name, sink)
+                            `debug part`(self.(m), sink, parts)
+                            n += 1
+                        end if
 
-                if n > 0 then out.write(")".bytes)
-            else out.write("…".bytes)
+                    if n > 0 then sink.write(")".bytes)
+                else sink.write("…".bytes)
 
-            debug_leave()
+                debug_leave()
+            end if
+
+            shown += 1
+
+            if shown == 2 then break
+        end loop
+
+        if padded && `debug fmt`.left then display_fill(out, 32, pad)
     end debug
 
 impl Debug for bool
@@ -243,9 +269,10 @@ debug_union[T](name: string, x: *T, out: *Writer, fmt: FormatSpec)
     if fmt.left then display_fill(out, 32, pad)
 end debug_union
 
-/** `x`'s debug rendering in the field `fmt` describes, which is how a supplied `Debug` honours a
- * width: the value is shown once into a counting sink with no width to learn how long it comes out,
- * then padded once around a second showing. Nothing is gathered.
+/** `x`'s debug rendering in the field `fmt` describes, for a `Debug` written by hand that honours a
+ * width by showing itself with none: the value is shown once into a counting sink with no width to
+ * learn how long it comes out, then padded once around a second showing. Nothing is gathered. The
+ * supplied `Debug` pads without it, since calling it from `debug` makes a cycle of calls.
  */
 debug_padded[T: Debug](x: T, out: *Writer, fmt: FormatSpec)
     val plain = FormatSpec(0, -1, false)

@@ -2805,47 +2805,67 @@ print(handler(3))
 ```
 
 **A depth with no bound is refused, with the reason**: a cycle of calls reachable from the function,
-a frame the back end sizes at run time, or a call through a pointer — a `&Fn` closure, a function
-pointer — whose target the text does not name. (A call through a trait object names its targets;
-see below.) `with_lock` is kept out of line
-here; where the optimizer can see which closure a call runs, the call is a direct one and needs
-nothing said:
+a frame the back end sizes at run time, or a call through a function pointer whose target the text
+does not name. (A call through a trait object or a `&Fn` closure names its targets; see below.)
+`apply` is kept out of line here; where the optimizer can see which function a call runs, the call
+is a direct one and needs nothing said:
 
 ```sysl
-struct Lock
-    n: int
+@export
+twice(x: int) -> int = x * 2
+
+@export
+thrice(x: int) -> int = x * 3
 
 @noinline
-with_lock(l: *Lock, op: &Fn() -> int) -> int
-    l.n += 1
-    val r = op()
-    l.n -= 1
-    r
+apply(f: *extern(int) -> int, x: int) -> int = f(x)
 
 @stack(16384)
-handler(x: int) -> int
-    var l = Lock(0)
-    with_lock(&l, () -> x + 1)
+handler(x: int) -> int = apply(if x > 0 then &twice else &thrice, x)
 
 print(handler(1))
 ```
 
 ```error
-'handler' declared '@stack(16384)', and how deep its stack goes has no bound — 'with_lock' calls through a pointer
+'handler' declared '@stack(16384)', and how deep its stack goes has no bound — 'apply' calls through a function pointer
 ```
 
-**`@stack(calls: m)` is what the program says a call through a pointer needs**: above the function
-whose body makes the call, it makes each such call count `m` bytes. It is the program's word for code
-the text cannot name — the closure behind the object is chosen elsewhere — so it is an assumption,
-and every report that leans on it says so. The two parts combine, `@stack(8192, calls: 1024)`, and a
-byte count may be written in hexadecimal:
+**`@stack(calls: m)` is what the program says a call through a function pointer needs**: above the
+function whose body makes the call, it makes each such call count `m` bytes. It is the program's word
+for code the text cannot name — the function behind the pointer is chosen elsewhere, perhaps in C —
+so it is an assumption, and every report that leans on it says so. The two parts combine,
+`@stack(8192, calls: 1024)`, and a byte count may be written in hexadecimal:
+
+```sysl
+@export
+twice(x: int) -> int = x * 2
+
+@export
+thrice(x: int) -> int = x * 3
+
+@noinline
+@stack(calls: 1024)
+apply(f: *extern(int) -> int, x: int) -> int = f(x)
+
+@stack(16384)
+handler(x: int) -> int = apply(if x > 0 then &twice else &thrice, x)
+
+print(handler(1))
+```
+
+```output
+2
+```
+
+**A call through a `&Fn` closure is bounded by the deepest closure body the program holds**, as
+[`@no_alloc`](#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage) reads it: a closure
+is reached through the closure tables, which name every body one can run, so nothing needs saying:
 
 ```sysl
 struct Lock
     n: int
 
 @noinline
-@stack(calls: 1024)
 with_lock(l: *Lock, op: &Fn() -> int) -> int
     l.n += 1
     val r = op()
@@ -2928,10 +2948,12 @@ A call through a trait object still has no bound where an implementation it can 
 recursion of its own, a frame sized at run time, or a call back into the function that made it, which
 is a cycle through the table — and the reason names that implementation:
 `'handler' calls 'Back.run.self' through a trait object, and 'handler' recurses by the cycle 'handler' → 'Back.run.self' (through a trait object) → 'handler'`.
-A body that calls a `&Fn` closure or a function pointer as well still says what those need with
-`calls: m`; its trait objects are counted beside it. A derived `Debug` given a width renders itself
-twice (once to measure, once to write), which is a cycle where the optimizer has not folded the width
-away — at `-O0`, `.expect` on a `Result` whose error derives `Debug` has no bound.
+A body that calls a function pointer as well still says what that needs with `calls: m`; its trait
+objects and closures are counted beside it. An implementation the optimizer inlined away, where it
+could see which table a call used, still runs there, so it is counted from the program as written.
+A derived `Debug` given a width measures and writes the value with one width-free body run twice, so
+it never calls itself, and `.expect` on a `Result` whose error derives `Debug` is bounded at every
+level.
 
 The assumption follows the call wherever the optimizer moves it: a body inlined into its caller takes
 its calls through a pointer with it, and they still count `m`. **A function the optimizer inlined is

@@ -741,7 +741,7 @@ main: 896 bytes, by 'main' → 'sysl.printi' → 'sysl.digits_long', not countin
 handler: 4192 bytes, by 'handler' → 'deep'
 rec: unbounded — 'fib' recurses by the cycle 'fib' → 'fib'
 render: 2160 bytes, by 'render' → 'Shown.display' → 'sysl.Stderr.write' (through a trait object)
-apply: unbounded — 'apply' calls through a pointer — a '&Fn' closure or a function pointer — whose target is not known, and it says nothing with '@stack(calls: n)'
+apply: unbounded — 'apply' calls through a function pointer whose target is not known, and it says nothing with '@stack(calls: n)'
 ```
 
 The numbers are the back end's: the program is lowered with the standard module's bodies in the
@@ -751,11 +751,12 @@ text, so a call into the library is followed, and clang reports each function's 
 limits — and the optimized text those frames
 belong to, whose calls are the graph. A
 function the optimizer inlined is counted once, in the frame it was inlined into. **What has no
-bound says so, and why**: a cycle of calls, a frame sized at run time, or a call through a `&Fn`
-closure or a function pointer in a body that did not say what such a call needs with
+bound says so, and why**: a cycle of calls, a frame sized at run time, or a call through a function
+pointer in a body that did not say what such a call needs with
 [`@stack(calls: m)`](/reference/attributes/#stack-a-bound-on-the-stack-a-call-needs). A call through
-a trait object is counted as a call of every implementation the program holds, and the deepest is
-named, marked `(through a trait object)`. A C
+a trait object is counted as a call of every implementation the program holds, and a call through a
+`&Fn` as a call of every closure body it holds; the deepest is named, marked
+`(through a trait object)`. A C
 function's frame is not in the text; it counts as nothing, and the line names every C function it
 reaches. The deepest way may run through a failed check's report (`sysl_trap`), which is a way the
 program can take. To hold a function to a number at build time, mark it `@stack(n)`.

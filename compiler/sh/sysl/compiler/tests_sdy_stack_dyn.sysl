@@ -113,7 +113,7 @@ sdy_one_impl()
               "main: 348 bytes, by 'main' → 'run' → 'A.go' (through a trait object)")
 
     // With no table named, the same call is the unknown pointer it always was.
-    sdy_check(sdy_line(ir, ir, rows, buf(), buf()), "main: unbounded — 'run' calls through a pointer — a '&Fn' closure")
+    sdy_check(sdy_line(ir, ir, rows, buf(), buf()), "main: unbounded — 'run' calls through a function pointer whose target")
 
 @test("three implementations: the deepest sets the bound, by what it calls and not by its own frame")
 sdy_three_impls()
@@ -216,8 +216,8 @@ sdy_inlined()
     val written = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go") +
                   sdy_table("vt.Op.B", sdy_one_slot("ptr @B.go")) + sdy_fn("B.go")
 
-    // The optimizer inlined `run` into `main` and removed `B.go` with its table: nothing can arrive
-    // at it, so it counts for nothing and is not taken for C.
+    // The optimizer inlined `run` into `main` and removed `B.go` with its table: it is asked of the
+    // written text, where it has no frame of its own, and it is not taken for C.
     val optimized = "define i32 @main(i32 %a, ptr %b) {\n  %f = load ptr, ptr %b\n  call void %f(ptr %b)\n  ret i32 0\n}\n" +
                     sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go")
     var rows: Buf[(string, int, string)] = buf()
@@ -232,6 +232,38 @@ sdy_inlined()
 
     assert_eq(sdy_line(written, optimized, rows, sdy_sites(tables, 0), buf()),
               "main: 348 bytes, by 'main' → 'A.go' (through a trait object)")
+
+@test("an implementation the optimizer inlined away still runs, so the written text answers for it")
+sdy_removed_impl_written()
+    val written = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go") +
+                  sdy_table("vt.Op.B", sdy_one_slot("ptr @B.go")) + sdy_fn_calling("B.go", "D") + sdy_fn("D")
+
+    // `run` kept its call through the table; `B.go` was inlined where its table was seen, and removed.
+    val optimized = sdy_run + sdy_table("vt.Op.A", sdy_one_slot("ptr @A.go")) + sdy_fn("A.go")
+    var rows = sdy_frames()
+
+    rows.push(("A.go", 300, "static"))
+    rows.push(("D", 900, "static"))
+
+    var tables: Buf[string] = buf()
+
+    tables.push("vt.Op.A")
+    tables.push("vt.Op.B")
+
+    assert_eq(sdy_line(written, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: 948 bytes, by 'main' → 'run' → 'B.go' (through a trait object) → 'D'")
+
+    // A cycle in the removed body's written self is a cycle still.
+    val recursive = replace_all(written, sdy_fn("D"), sdy_fn_calling("D", "D"))
+
+    assert_eq(sdy_line(recursive, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: unbounded — 'run' calls 'B.go' through a trait object, and 'D' recurses by the cycle 'D' → 'D'")
+
+    // Neither text defines it: there is nothing to count.
+    val gone = replace_all(written, sdy_fn_calling("B.go", "D"), "")
+
+    assert_eq(sdy_line(gone, optimized, rows, sdy_sites(tables, 0), buf()),
+              "main: 348 bytes, by 'main' → 'run' → 'A.go' (through a trait object)")
 
 // -- real programs ---------------------------------------------------------------------------------
 
@@ -387,7 +419,7 @@ sdy_user_recursive_impl()
 
         sdy_check(said, "through a trait object, and 'fib' recurses by the cycle 'fib' → 'fib'")
 
-@test("a '&Fn' call beside a trait object's still needs 'calls:'; said, both are counted")
+@test("a '&Fn' call beside a trait object's is bounded by the closures the program holds")
 sdy_closure_beside()
     if !sdy_ready() then return
 
@@ -396,7 +428,28 @@ sdy_closure_beside()
                "main()\n    var s = Small(1)\n    var b = Big(2)\n    print(handler(&s) + handler(&b))\n"
     val main = sdy_deep + sdy_op + sdy_big + both + rest
 
-    sdy_check(sdy_err(main, "0"), "'both' calls through a pointer — a '&Fn' closure or a function pointer")
+    for level in ["0", "2"]
+        assert_eq(sdy_err(main, level), "")
+
+        // The table still counts: a bound under the deepest implementation is refused, naming it.
+        sdy_check(sdy_err(replace_all(main, "@stack(65536)", "@stack(2048)"), level), "'Big.run.self' (through a trait object)")
+
+    // With only a shallow implementation, the closure whose body is the deep one sets the bound.
+    val deep_closure = sdy_deep + sdy_op + both + "@stack(2048)\nhandler(o: *Op) -> u8 = both(o, () -> deep(9))\n\n" +
+                       "main()\n    var s = Small(1)\n    print(handler(&s))\n"
+
+    sdy_check(sdy_err(deep_closure, "0"), "→ the closure in 'handler' → 'deep'")
+
+@test("a function pointer beside a trait object's still needs 'calls:'; said, both are counted")
+sdy_pointer_beside()
+    if !sdy_ready() then return
+
+    val both = "@noinline\nboth(o: *Op, f: *extern() -> u8) -> u8 = o.run() + f()\n\n"
+    val rest = "extern get_fp() -> *extern() -> u8\n\n@stack(65536)\nhandler(o: *Op) -> u8 = both(o, get_fp())\n\n" +
+               "main()\n    var s = Small(1)\n    var b = Big(2)\n    print(handler(&s) + handler(&b))\n"
+    val main = sdy_deep + sdy_op + sdy_big + both + rest
+
+    sdy_check(sdy_err(main, "0"), "'both' calls through a function pointer whose target is not known")
 
     val said_too = sdy_deep + sdy_op + sdy_big + "@stack(calls: 64)\n" + both + rest
 
@@ -445,21 +498,44 @@ sdy_expect()
         sdy_check(said, "main: ")
         assert(!sdy_says(said, "unbounded"), said)
 
-    // A struct's derived 'Debug' as the error: bounded once the optimizer has the width.
-    val struct_err = "struct Why\n    at: u32\n\nf(n: u32) -> Result[u32, Why] = if n > 3 then Ok(n) else Err(Why(n))\n\n" +
-                     "main()\n    print(f(sysl.process.pid()).expect(\"x\"))\n"
-    val said = sdy_report(struct_err, "1")
+// An error type whose `Debug` is derived: a struct over each integer width `Display` renders apart
+// (one narrower than ten, one that is an `i64`), and a data enum.
+private const sdy_why: string =
+    "struct Why\n    at: u32\n    small: u3\n    wide: int\n\nenum Lost\n    Gone(at: int)\n    Never\n\n" +
+    "f(n: u32) -> Result[u32, Why] = if n > 3 then Ok(n) else Err(Why(n, 5, -9))\n\n" +
+    "g(n: u32) -> Result[u32, Lost] = if n > 3 then Ok(n) else Err(Lost.Gone(int(n)))\n\n"
 
-    assert(!sdy_says(said, "unbounded"), said)
-
-@test("a derived 'Debug' pads by rendering itself again, which is a cycle with no bound where nothing folds the width")
+@test("a derived 'Debug' pads without rendering itself again, so '.expect' on it is bounded unoptimized too")
 sdy_derived_debug_padding()
     if !sdy_ready() then return
 
-    val main = "struct Why\n    at: u32\n\nf(n: u32) -> Result[u32, Why] = if n > 3 then Ok(n) else Err(Why(n))\n\n" +
-               "main()\n    print(f(sysl.process.pid()).expect(\"x\"))\n"
+    val main = sdy_why + "main()\n    print(f(sysl.process.pid()).expect(\"x\") + g(sysl.process.pid()).expect(\"y\"))\n"
 
-    sdy_check(sdy_report(main, "0"), "main: unbounded — 'Why.debug' recurses by the cycle 'Why.debug' → 'sysl.debug_padded.Why' → 'Why.debug'")
+    for level in ["0", "1"]
+        val said = sdy_report(main, level)
+
+        sdy_check(said, "main: ")
+        assert(!sdy_says(said, "unbounded"), said)
+
+        // '@stack' on the function that calls '.expect' is met, and held to its bytes.
+        val marked = sdy_why + "@stack(65536)\nboth(n: u32) -> u32 = f(n).expect(\"x\") + g(n).expect(\"y\")\n\n" +
+                     "main()\n    print(both(sysl.process.pid()))\n"
+
+        assert_eq(sdy_err(marked, level), "")
+        sdy_check(sdy_err(replace_all(marked, "@stack(65536)", "@stack(16)"), level), "'both' declared '@stack(16)', and it can need ")
+
+@test("a derived 'Debug' shows the same with a width, either side, and without one")
+sdy_derived_debug_output()
+    if xvr_no_library() then return
+
+    val shown = xvr_ran([("main.sysl", sdy_why + "struct Bare\nend Bare\n\nenum Hue\n    Red\n    Green\n\n" +
+                          "main()\n    val w = Why(7, 5, -9)\n" +
+                          "    print(f\"[${w}%?][${w}%34?][${w}%-33?][${w}%3?]\")\n" +
+                          "    print(f\"[${Lost.Gone(4)}%?][${Lost.Never}%12?][${Hue.Green}%-10?][${Bare()}%6?]\")\n")])
+
+    assert_eq(shown, "[Why(at: 7, small: 5, wide: -9)][    Why(at: 7, small: 5, wide: -9)]" +
+                     "[Why(at: 7, small: 5, wide: -9)   ][Why(at: 7, small: 5, wide: -9)]\n" +
+                     "[Lost.Gone(at: 4)][  Lost.Never][Hue.Green ][  Bare]\n")
 
 @test("a hand-written 'Debug' through '*Writer' is bounded")
 sdy_debug_written()
