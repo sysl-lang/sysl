@@ -45,6 +45,28 @@ print(classify(0))
 the 'else' arm takes its body directly, with no '->' — 'else' names no pattern to separate one from
 ```
 
+**An `else` at the arms' column is always the match's**, even when the arm above ends in a one-line
+`if` with no `else` of its own; a branch of that `if` goes deeper than the arms
+([lexical](/reference/lexical/#a-dedent-goes-back-to-a-margin-that-is-still-open)):
+
+```sysl
+enum Tap
+    Running(hot: bool)
+    Off
+
+say(t: Tap) -> string
+    t match
+        Running(hot) -> if hot then return "hot"
+        else return "off"
+    "cold"
+
+print(say(Running(true)), say(Running(false)), say(Off))
+```
+
+```output
+hot cold off
+```
+
 Two evaluation guarantees:
 
 - **The scrutinee is evaluated exactly once.** A side-effecting scrutinee runs one time, and the arms

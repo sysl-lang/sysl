@@ -1543,6 +1543,44 @@ find(n: int)
 an 'else' indented 8 columns could continue the 'for' at 2:5 or the 'if' at 2:23 — line it up under the one it belongs to
 ```
 
+**At the column of a `match`'s arms, an `else` is the match's `else` arm — always.** An `if` or a
+loop left open on the arm above takes a branch only on a line deeper than the arms, and an `elif` at
+their column is refused, since a match has none:
+
+```sysl
+enum Door
+    Open(locked: bool)
+    Shut
+    Gone
+
+state(d: Door) -> string
+    d match
+        Open(locked) -> if locked then return "locked"
+        Shut -> if true then return "shut"
+                else return "never"
+        else return "gone"
+    "open"
+
+print(state(Open(true)), state(Open(false)), state(Shut), state(Gone))
+```
+
+```output
+locked open shut gone
+```
+
+```sysl
+pick(n: int, c: bool) -> int
+    n match
+        1 -> if c then return 1
+        elif n > 0 then return 2
+        else return 3
+    0
+```
+
+```error
+an 'elif' indented 8 columns lines up with a match's arms, where only an 'else' arm goes — indent it deeper than the arm to continue its 'if'
+```
+
 **An `if` that begins its line takes its branches under it.** Anything deeper reads as part of the
 `then` block, so it is refused, in the block style and the one-line style alike:
 

@@ -550,9 +550,12 @@ mangle(t: Type) -> string = t match
     Volatile(inner) -> s"volatile.${mangle(*inner)}"
     // **A `*sync Trait` is named apart**, so a generic instantiated at it and at a `*Trait` is two
     // instances, each answering the type it was asked at; the two tables it reaches are alike.
-    Trait(n, args, assocs) -> if has_mark(assocs, sync_mark().0) then s"syncobj.${mangled(n, args)}" else mangled(n, args)
+    // The prefix is `syncfn.` for every trait, a callable's and any other's alike.
+    Trait(n, args, assocs) ->
+        s"${if has_mark(assocs, sync_mark().0) then "syncfn." else ""}${marks_prefix(assocs)}${mangled(n, args)}"
     // A function pointer that is never null is named apart, as its `Option` is laid out apart.
-    CFn(ps, r, marks) -> if marks_nonnull(marks) then s"nn.${cfn_mangle(ps, *r)}" else cfn_mangle(ps, *r)
+    CFn(ps, r, marks) ->
+        s"${marks_prefix(marks)}${if marks_nonnull(marks) then "nn." else ""}${cfn_mangle(ps, *r)}"
     // A fixed-point type mangles under its full spelling whatever alias it was written with.
     Fixed(bits, frac, signed) -> fixed_canonical(bits, frac, signed)
     // A name and nothing more is its base wherever types are checked, so `Buf[H]` shares
@@ -568,6 +571,31 @@ mangle(t: Type) -> string = t match
         else mangled(d.name, buf())
     // A scalar mangles as the integer or float it is, whatever `c type` it was declared at.
     _ -> type_show(unmeasured(t))
+
+// **A callable's marks are part of the name an instantiation is filed under**: a generic made at
+// `&Fn(@keeps *H) -> unit` and at `&Fn(*H) -> unit` is two instantiations, because what its body may
+// do with the parameter is checked against the mark. Nothing is added to a type with no mark.
+private marks_prefix(marks: Buf[(string, Type)]) -> string
+    var b = str_builder()
+    var any = false
+
+    for item in marks
+        var part = ""
+
+        if item.0.starts_with("@keeps:") then part = s"keeps${item.0[7..<item.0.len]}"
+        else if item.0.starts_with("@lets_out:") then part = s"letsout${item.0[10..<item.0.len]}"
+        else if item.0 == abandons_mark().0 then part = "abandons"
+
+        if part == "" then continue
+
+        b.push(if any then "_" else "marks.")
+        b.push(part)
+        any = true
+
+    if any then b.push(".")
+
+    b.finish()
+end marks_prefix
 
 private mangle_list(ts: Buf[Type]) -> string
     var b = str_builder()

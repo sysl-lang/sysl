@@ -374,6 +374,11 @@ private branch_off_its_if(branch: string, column: usize, head: IfHead) -> string
 private branch_left_of_its_line(branch: string, column: usize, head: IfHead) -> string =
     s"an '${branch}' indented ${column} columns continues ${a_word(head)} on a line indented ${head.indent} \u{2014} indent it deeper than that line, or under its '${head.word}'"
 
+// The refusal of an `elif` lined up with a `match`'s arms, where a branch line is the match's own and
+// a match has no `elif`.
+private elif_among_arms(column: usize) -> string =
+    s"an 'elif' indented ${column} columns lines up with a match's arms, where only an 'else' arm goes \u{2014} indent it deeper than the arm to continue its 'if'"
+
 // Where an offset is, as `line:column` counted from 1, the way a diagnostic shows a position.
 private position(src: []const u8, offset: usize) -> string
     var line: usize = 1
@@ -425,7 +430,8 @@ end IfHead
 
 // Where an `else` or `elif` that begins a line goes.
 //
-// **On a margin that is still open** it continues the statement there, as it always has, unless
+// **On the margin of a `match`'s arms** an `else` is the match's arm and an `elif` is refused, whatever
+// is open on the arm above. **On a margin that is still open** it continues the statement there, as it always has, unless
 // that statement could take no branch at all. **Lined up under an `if` of the statement it is in, or
 // under a `then` of one that began a line**, it continues that `if`. Otherwise it continues the
 // nearest statement, going outward, that has an `if` still open on it, at any column deeper than the
@@ -453,8 +459,16 @@ private branch_line(s: *Scanner, lay: *Layout, out: *Buf[Spanned[Tok]], branches
 
     val on_margin = levels < n && lay.blocks[n - 1 - levels].column == column
 
-    // An `else` among a `match`'s arms is the arm that takes what the others did not.
-    if on_margin && opened_by_match(out, levels) then return Ok(Pass)
+    // An `else` among a `match`'s arms is the arm that takes what the others did not -- always, even
+    // after an arm whose `if` or loop is still open on its line: a branch of that one stands deeper
+    // than the arms. Naming the `else` itself as the owner leaves it to no `if` and no loop.
+    if on_margin && opened_by_match(out, levels)
+        if !is_else then return Err(error(point(s.offset), elif_among_arms(column)))
+
+        name_owner(branches, s.offset, s.offset)
+        return Ok(Pass)
+    end if
+
     if !on_margin && levels == 0 && last_token(out) == Some(Keyword("match")) then return Ok(Pass)
     // At the margin of a statement that may take it, a branch continues that statement as it always
     // has -- unless two or more of its `if`s and loops are open, when the column says which, as it
