@@ -1,0 +1,146 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// **A string stored into a slot of a shared node is copied in where it is stored**
+// (`reference/memory.md § A string crosses into a shared object`). A struct promising
+// `@unchecked(Share)` is taken at its word about the fields its author could see, and a field that
+// mentions a type parameter the promise asks `Share` of holds whatever its user puts there. Where the
+// instance has a count parameter at `sync`, its objects are the shared kind's, and a string in such a
+// slot is put in bytes whose count is atomic **at every store into it**: an assignment (plain,
+// compound or one arm of several), a `slot_put` handed the slot's `&` directly, and the box the
+// object is made in. So every string such a slot holds is shared already, wherever the object goes.
+//
+// **A second name for the slot would be a store nothing copies through**, so the forms that hand one
+// out are refused where the slot may hold a string: a `&` anywhere but a slot form's pointer, a `ref`,
+// a `*self` member called on it, and a view of it, which is read-only. A body generic in the count is
+// asked as the shared kind would be, since one body serves both.
+
+// Whether an instance of a promised struct copies the strings of its slots in: it promised `Share` and
+// one of its count arguments is `sync` -- or, where `settled` is false, a count parameter's own
+// stand-in, which is `sync` in one instance.
+copy_in_struct(d: &StructType, settled: bool) -> bool
+    if !holds_string(d.promised, "Share") then return false
+
+    for a in d.targs
+        a match
+            ConstArg(v, ty, stood, _) ->
+                if is_count_kind(*ty) && (if stood then !settled else !v.is_zero()) then return true
+            _ -> ()
+
+    false
+end copy_in_struct
+
+// Whether a field of a promised struct mentions a type parameter the promise asks `Share` of.
+copy_in_field(d: &StructType, name: string) -> bool
+    for ask in d.promise_asks
+        if ask.field == name && ask.word == "Share" then return true
+
+    false
+end copy_in_field
+
+// The fields of a struct whose strings its stores copy in, at an instance that does.
+copy_in_fields(d: &StructType) -> Buf[(string, Type)]
+    var out: Buf[(string, Type)] = buf()
+
+    for item in d.fields
+        if copy_in_field(d, item.0) then out.push(item)
+
+    out
+end copy_in_fields
+
+// The struct and the field whose slot the place `t` is storage inside, where that slot copies the
+// strings stored in it: the walk goes out through fields of values and an array's own elements, and
+// stops where a step reaches storage held by address.
+copy_in_place(t: TExpr, settled: bool) -> Option[(&StructType, string)]
+    var cur = t
+
+    loop
+        *cur.kind match
+            TField(recv, idx, _) ->
+                val rt = texpr_type(recv)
+
+                underlying(pointee(rt).unwrap_or(rt)) match
+                    Struct(d) ->
+                        if idx >= 0 && usize(idx) < d.fields.len() && copy_in_struct(d, settled) &&
+                                copy_in_field(d, d.fields[usize(idx)].0) then
+                            return Some((d, d.fields[usize(idx)].0))
+                    _ -> ()
+
+                if by_address(rt) then return None
+
+                cur = recv
+            TIndex(recv, _, _) ->
+                if !holds_its_elements(texpr_type(recv)) then return None
+
+                cur = recv
+            _ -> return None
+end copy_in_place
+
+// Whether storage of this type may hold a string a copy-in slot's stores copy: a string, a type
+// parameter, which may be one, or a value holding either. What a reference, a pointer or a view leads
+// to is another object's storage.
+may_hold_copied(t: Type) -> bool = t match
+    Str -> true
+    Abstract(_, _) -> true
+    Array(_, elem, _) -> may_hold_copied(*elem)
+    Constrained(d) -> may_hold_copied(d.base)
+    Struct(d) ->
+        if d.base == frozen_base() then false
+        else if holds_string(d.promised, "Share") then asks_may_hold(d)
+        else fields_may_hold(d.fields)
+    Enum(d) -> variants_may_hold(d.variants)
+    _ -> false
+
+private asks_may_hold(d: &StructType) -> bool
+    for ask in d.promise_asks
+        if ask.word == "Share" && may_hold_copied(ask.ty) then return true
+
+    false
+end asks_may_hold
+
+private fields_may_hold(fields: Buf[(string, Type)]) -> bool
+    for item in fields
+        if may_hold_copied(item.1) then return true
+
+    false
+end fields_may_hold
+
+private variants_may_hold(variants: Buf[EnumVariant]) -> bool
+    for v in variants
+        if fields_may_hold(v.fields) then return true
+
+    false
+end variants_may_hold
+
+// Refuses a second name for a copy-in slot that may hold a string. `doing` says what the form does
+// to the place, in its own words.
+refuse_copy_in_alias(cx: &Analyzer, span: Span, place: TExpr, doing: string)
+    val found = copy_in_place(place, false)
+
+    if found.is_none() || !may_hold_copied(texpr_type(place)) then return
+
+    val (d, field) = found.unwrap()
+
+    cx.fault(span, s"$doing the '$field' of a '${type_show(Struct(d))}', where every string stored " +
+             "is copied into bytes with an atomic count, since at 'sync' the object may be reached " +
+             "from two domains at once — and a write through it would store a string nothing copies. " +
+             "Write the slot with an assignment, or hand 'slot_put' its '&' directly")
+end refuse_copy_in_alias
+
+// Whether a view of the place `t` sees a copy-in slot's elements, which it may then only read.
+copy_in_elements(t: TExpr) -> bool = repr(texpr_type(t)) match
+    Array(_, elem, _) -> may_hold_copied(*elem) && copy_in_place(t, false).is_some()
+    _ -> false
+
+private by_address(t: Type) -> bool = repr(t) match
+    Ref(_, _, _) -> true
+    Weak(_) -> true
+    Ptr(_, _, _) -> true
+    _ -> false
+
+private holds_its_elements(t: Type) -> bool = repr(t) match
+    Array(_, _, _) -> true
+    Vector(_, _, _) -> true
+    _ -> false

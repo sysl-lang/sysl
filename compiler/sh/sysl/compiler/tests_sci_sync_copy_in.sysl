@@ -1,0 +1,373 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+
+// **A string stored into a slot of a shared node is copied in where it is stored** (`copy_in.sysl`,
+// `reference/memory.md § A string crosses into a shared object`): a promised `@unchecked(Share)`
+// struct whose instance has a count argument of `sync` puts every string stored into a field that
+// mentions a `Share`-asked type parameter in bytes whose count is atomic, and refuses every second
+// name for such a slot a store could go through uncopied.
+//
+// The axes: the store (the box the object is made in, an assignment, a `slot_put` handed the slot's
+// `&`), the element (a `string`, a struct of strings, a `&T` with an ordinary count, an `int`), the
+// kind (`sync`, `plain`, a promised struct with no count parameter), and the second name (`&`, `ref`,
+// a `*self` member called on the slot, a view of it). A copied string is told apart from one that was
+// not by the shares taken of it: a share of a copied string is atomic, so a thousand shares of one
+// read out of the slot are a thousand atomic retains.
+//
+// Cells skipped: `Buf` and `Map` at `sync` (neither is a promised struct with a count parameter, so
+// neither reaches this rule; a `Buf[string]` is not `Share`), and a bare-metal target (every program
+// here allocates its strings).
+
+private sci_ready() -> bool = std_root().is_ok() && clang_available()
+
+private struct SciRun
+    state: Status
+    out: string
+    err: string
+    atomic: long
+end SciRun
+
+// The program built -- its shares counted, or on the counted heap where `counted` -- and run.
+private sci_main(body: string, counted: bool = false) -> SciRun
+    val root = make_temp_dir("sysl-sci").unwrap()
+
+    write_text(s"$root/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", body).unwrap()
+
+    val exe = s"$root/built"
+
+    if counted then force_alloc_counting(true) else force_retain_counting(true)
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    if counted then force_alloc_counting(false) else force_retain_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return SciRun(Status.Exited(-1), "", failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> SciRun(Status.Exited(-1), "", "the program that was built could not be run", -1)
+        Ok(o) ->
+            val err = o.err.unwrap_or("")
+            val atomic = retain_count_reported(err) match
+                Some(c) -> c.atomic_retains
+                None -> -1
+
+            SciRun(o.status, o.text, err, atomic)
+end sci_main
+
+private val SciHead: string = "import sysl.buf.{Buf, buf}\n\n"
+
+// A node with one slot, written by assignment.
+private val SciSlot: string = raw"""
+    @unchecked(Share)
+    struct Slot[T, count K]
+        private item: T
+
+        put(*self, x: T)
+            self.item = x
+
+        get(*self) -> T = self.item
+
+    """
+
+// A node of two slots, written by `slot_put` through each slot's `&`.
+private val SciRow: string = raw"""
+    @unchecked(Share)
+    struct Row[T, count K]
+        private items: [2]T
+        private live: usize
+
+        push(*self, x: T)
+            slot_put(&self.items[self.live], x)
+            self.live += 1
+
+        at(*self, i: usize) -> T = self.items[i]
+
+    row_of[T, count K]() -> &K Row[T, K]
+        var out: Row[T, K] = slot_empty()
+
+        out.live = 0
+        out
+
+    """
+
+// The program is refused, saying `part`.
+private sci_refused(body: string, part: string)
+    val ran = sci_main(body)
+
+    assert(ran.state == Status.Exited(-1), s"built and ran: ${ran.out}")
+    assert(ran.err.contains(part), ran.err)
+end sci_refused
+
+@test("a string a shared node is made with and one assigned into it later are each copied in, so every share of either is atomic")
+sci_assigned_string_at_sync()
+    if !sci_ready() then return
+
+    val ran = sci_main(SciHead + SciSlot + raw"""
+        val n = 7
+        val s: &sync Slot[string, sync] = Slot(s"made-$n")
+        var first: Buf[string] = buf()
+
+        for i in 0..<1000 do first.push(s.get())
+
+        s.put(s"next-$n")
+
+        var keep: Buf[string] = buf()
+
+        for i in 0..<1000 do keep.push(s.get())
+
+        print(first[999], keep[999], keep.len())
+        """)
+
+    assert_eq(ran.out, "made-7 next-7 1000\n", ran.err)
+    assert(ran.atomic >= 2000, s"atomic retains: ${ran.atomic}")
+end sci_assigned_string_at_sync
+
+@test("a string put into a shared node's slot through 'slot_put' is copied in")
+sci_slot_put_string_at_sync()
+    if !sci_ready() then return
+
+    val ran = sci_main(SciHead + SciRow + raw"""
+        val n = 7
+        val r: &sync Row[string, sync] = row_of()
+
+        r.push(s"put-$n")
+
+        var keep: Buf[string] = buf()
+
+        for i in 0..<1000 do keep.push(r.at(0))
+
+        print(keep[999], keep.len())
+        """)
+
+    assert_eq(ran.out, "put-7 1000\n", ran.err)
+    assert(ran.atomic >= 1000, s"atomic retains: ${ran.atomic}")
+end sci_slot_put_string_at_sync
+
+@test("strings copied into a shared node are read on other threads, and the counted heap ends at zero")
+sci_threads_read_copied_strings()
+    if !sci_ready() then return
+
+    val ran = sci_main(SciHead + SciSlot + SciRow + raw"""
+        import sysl.threads.scope
+
+        val n = 7
+        val s: &sync Slot[string, sync] = Slot(s"made-$n")
+        val r: &sync Row[string, sync] = row_of()
+
+        s.put(s"next-$n")
+        r.push(s"put-$n")
+        r.push(s"two-$n")
+
+        val lens = scope((t) ->
+            val a = t.spawn(() -> s.get().len + r.at(1).len)
+            val b = t.spawn(() -> (s.get() + r.at(0)).len)
+
+            a.join() * 100 + b.join())
+
+        print(lens, s.get(), r.at(0), r.at(1))
+        """, true)
+
+    assert_eq(ran.out, "1111 next-7 put-7 two-7\n", ran.err)
+    assert_eq(alloc_count_reported(ran.err), 0)
+end sci_threads_read_copied_strings
+
+@test("a struct of strings in a shared node's slot has each of its strings copied in")
+sci_struct_of_strings_at_sync()
+    if !sci_ready() then return
+
+    val ran = sci_main(SciHead + SciSlot + raw"""
+        struct Pair
+            a: string
+            b: string
+
+        val n = 7
+        val s: &sync Slot[Pair, sync] = Slot(Pair("x", "y"))
+
+        s.put(Pair(s"a-$n", s"b-$n"))
+
+        var keep: Buf[string] = buf()
+
+        for i in 0..<1000 do keep.push(s.get().b)
+
+        print(s.get().a, keep[999], keep.len())
+        """)
+
+    assert_eq(ran.out, "a-7 b-7 1000\n", ran.err)
+    assert(ran.atomic >= 1000, s"atomic retains: ${ran.atomic}")
+end sci_struct_of_strings_at_sync
+
+@test("the plain kind copies nothing: a string stored into its slot keeps its ordinary count")
+sci_plain_kind_unchanged()
+    if !sci_ready() then return
+
+    val ran = sci_main(SciHead + SciSlot + raw"""
+        val n = 7
+        val s: &Slot[string, plain] = Slot(s"made-$n")
+
+        s.put(s"next-$n")
+
+        var keep: Buf[string] = buf()
+
+        for i in 0..<1000 do keep.push(s.get())
+
+        print(keep[999], keep.len())
+        """)
+
+    assert_eq(ran.out, "next-7 1000\n", ran.err)
+    assert(ran.atomic >= 0 && ran.atomic < 1000, s"atomic retains: ${ran.atomic}")
+end sci_plain_kind_unchanged
+
+@test("a slot of a shared node holding a '&T' is still refused: copying in is for strings, not counts")
+sci_ref_element_refused()
+    if !sci_ready() then return
+
+    sci_refused(SciHead + SciSlot + raw"""
+        struct Cell
+            n: int
+
+        val s: &sync Slot[&Cell, sync] = Slot(Cell(1))
+
+        print(s.get().n)
+        """, "every count inside it has to be atomic")
+end sci_ref_element_refused
+
+@test("a promised struct with no count parameter copies nothing in, so a string in it is still refused")
+sci_no_count_parameter_refused()
+    if !sci_ready() then return
+
+    sci_refused(raw"""
+        @unchecked(Share)
+        struct Leaf[T]
+            private item: T
+
+            get(self) -> T = self.item
+
+        val n = 3
+        val s: &sync Leaf[string] = Leaf(s"x-$n")
+
+        print(s.get())
+        """, "nothing copies it on the way here")
+end sci_no_count_parameter_refused
+
+@test("an address of a slot strings are copied into is refused anywhere but as 'slot_put''s pointer")
+sci_raw_pointer_refused()
+    if !sci_ready() then return
+
+    sci_refused(raw"""
+        @unchecked(Share)
+        struct Slot[T, count K]
+            private item: T
+
+            store(*self, x: T)
+                val p = &self.item
+
+                *p = x
+
+        print(1)
+        """, "'&' hands out an address into the 'item' of a ")
+end sci_raw_pointer_refused
+
+@test("a 'ref' to a slot strings are copied into is refused")
+sci_ref_binding_refused()
+    if !sci_ready() then return
+
+    sci_refused(raw"""
+        @unchecked(Share)
+        struct Slot[T, count K]
+            private item: T
+
+            store(*self, x: T)
+                ref r = self.item
+
+                r = x
+
+        print(1)
+        """, "'ref' makes 'r' a second name for the 'item' of a ")
+end sci_ref_binding_refused
+
+@test("a '*self' member called on what a slot strings are copied into holds is refused")
+sci_self_member_on_slot_refused()
+    if !sci_ready() then return
+
+    sci_refused(raw"""
+        struct Wrap[T]
+            v: T
+
+            set(*self, x: T)
+                self.v = x
+
+        @unchecked(Share)
+        struct Slot[T, count K]
+            private item: Wrap[T]
+
+            store(*self, x: T)
+                self.item.set(x)
+
+        print(1)
+        """, "'set' takes '*self', so it writes through the 'item' of a ")
+end sci_self_member_on_slot_refused
+
+@test("a view of an array slot strings are copied into is read-only")
+sci_view_of_slot_read_only()
+    if !sci_ready() then return
+
+    sci_refused(raw"""
+        @unchecked(Share)
+        struct Row[T, count K]
+            private items: [2]T
+
+            store(*self, x: T)
+                val v = self.items[..]
+
+                v[0] = x
+
+        print(1)
+        """, "views elements it may not write")
+end sci_view_of_slot_read_only
+
+@test("a slot that can hold no string may still be addressed, and a slot of the plain kind's concrete instance too")
+sci_alias_without_string_allowed()
+    if !sci_ready() then return
+
+    val ran = sci_main(raw"""
+        @unchecked(Share)
+        struct Tally[T, count K]
+            private item: T
+            private n: int
+
+            bump(*self)
+                val p = &self.n
+
+                *p += 1
+
+            count(*self) -> int = self.n
+
+        poke(t: *Tally[int, sync])
+            val p = &t.item
+
+            *p = 5
+
+        val t: &sync Tally[int, sync] = Tally(0, 1)
+
+        t.bump()
+
+        var held: Tally[int, sync] = Tally(0, 0)
+
+        poke(&held)
+        print(t.count(), held.item)
+        """)
+
+    assert_eq(ran.out, "2 5\n", ran.err)
+end sci_alias_without_string_allowed

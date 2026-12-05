@@ -131,7 +131,16 @@ private slot_move_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
                       s"${if take then "the pointer to the slot" else "the pointer to the slot and the value"}" +
                       s" — but ${supplied(args.len(), "argument")}")
 
+    // A `&` written as the pointer is where the form stores, so its own store is the one a slot whose
+    // strings are copied in is copied in by (`copy_in.sysl`); a pointer arriving any other way is not.
+    cx.slot_address = *args[0].kind match
+        Unary(op, _) -> op == "&"
+        _ -> false
+
     val p = type_expr_bare(cx, args[0])
+
+    cx.slot_address = false
+
     val pt = texpr_type(p)
 
     if pt == Unknown then return bad_expr(span)
@@ -738,6 +747,10 @@ private gen_slot_put(e: *Emit, at: TExpr, value: TExpr, elem: Type)
     if contains_counted(elem) then retain_value(e, elem, v)
 
     emit(e, InStore(lty(e, elem), v, p, AccPlain, None))
+
+    *at.kind match
+        TAddrOf(place, _) -> share_stored(e, place, elem, p)
+        _ -> ()
 end gen_slot_put
 
 // **Placed into a `BufCore`'s own storage, every access is on the elements' side** of the buffer

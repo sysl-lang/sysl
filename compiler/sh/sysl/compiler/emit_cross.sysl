@@ -53,11 +53,22 @@ holds_shared_string(t: Type) -> bool = t match
     Str -> true
     Array(_, elem, _) -> holds_shared_string(*elem)
     Constrained(d) -> holds_shared_string(d.base)
-    Struct(d) -> walks_into(d) && fields_hold_shared_string(copied_fields(d))
+    Struct(d) -> walks_into(d) && fields_hold_shared_string(shared_fields(d))
     Enum(d) -> variants_hold_shared_string(d.variants)
     _ -> false
 
-private walks_into(d: &StructType) -> bool = d.base != frozen_base() && !promised_crossing(d.promised, false)
+// A promised struct is walked only where its instance copies its slots' strings in (`copy_in.sysl`),
+// and then only into those slots.
+private walks_into(d: &StructType) -> bool =
+    d.base != frozen_base() && (!promised_crossing(d.promised, false) || copy_in_struct(d, true))
+
+private shared_fields(d: &StructType) -> Buf[(string, Type)] =
+    if promised_crossing(d.promised, false) then copy_in_fields(d) else copied_fields(d)
+
+// **A store into a slot whose strings are copied in copies them**, after the value has landed: the
+// slot's own strings, each put in bytes of its own marked shared unless it is already.
+share_stored(e: *Emit, place: TExpr, ty: Type, p: Val)
+    if copy_in_place(place, true).is_some() && holds_shared_string(ty) then share_strings_call(e, ty, p)
 
 private fields_hold_shared_string(fields: Buf[(string, Type)]) -> bool
     for item in fields
@@ -290,17 +301,19 @@ shared_strings_at(e: *Emit, ty: Type, p: Val) = underlying(ty) match
     Enum(d) -> fresh_variants(e, true, d, p)
     _ -> ()
 
-// The fields the share pass leaves alone: the guarded ones, and a scoped child's borrowed captures,
+// The fields the share pass leaves alone: the guarded ones, a scoped child's borrowed captures,
 // which hold no share of their own to give back (`type_queries.sysl`'s `borrowed_capture`) -- a
-// string beside a lent view is refused there instead (`sharing.sysl`'s `lent_walk`).
+// string beside a lent view is refused there instead (`sharing.sysl`'s `lent_walk`) -- and every
+// field of a promised struct but the slots its instance copies in.
 private unshared_fields(d: &StructType) -> Buf[string]
     var out: Buf[string] = buf()
+    val promised = promised_crossing(d.promised, false)
 
     for name in d.guarded
         out.push(name)
 
     for item in d.fields
-        if borrowed_capture(d, item.1) then out.push(item.0)
+        if borrowed_capture(d, item.1) || (promised && !copy_in_field(d, item.0)) then out.push(item.0)
 
     out
 end unshared_fields
