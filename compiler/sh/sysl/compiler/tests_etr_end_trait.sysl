@@ -1,0 +1,176 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+
+// The marker closing an `impl` of a trait names the TRAIT (`end Weigh`), written as the header wrote
+// it; an `impl` of a type's own members keeps naming the type. Each test is a whole program compiled
+// against the standard module, so each wants `SYSL_LIB`.
+
+private etr_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    true
+end etr_ready
+
+// The report a program is refused with, or "" when it compiles.
+private etr_err(text: string) -> string
+    val root = make_temp_dir("sysl-etr").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end etr_err
+
+private etr_refused(text: string, part: string)
+    val out = etr_err(text)
+
+    assert(out.index_of(part).is_some(), s"expected '$part' in: $out")
+end etr_refused
+
+private etr_head() -> string = raw"""
+    trait Weigh
+        size(self) -> int
+
+    trait From2[T]
+        make(t: T) -> Self
+
+    struct Box
+        n: int
+    end Box
+
+    """
+
+@test("a trait impl closes with the trait's name")
+etr_plain()
+    if !etr_ready() then return
+
+    assert_eq(etr_err(etr_head() + raw"""
+        impl Weigh for Box
+            size(self) -> int = 1
+        end Weigh
+        print(Box(1).size())
+        """), "")
+
+@test("a generic trait's impl closes with the bare trait name")
+etr_generic_trait()
+    if !etr_ready() then return
+
+    assert_eq(etr_err(etr_head() + raw"""
+        impl From2[int] for Box
+            make(t: int) -> Box = Box(t)
+        end From2
+        """), "")
+
+@test("an impl with type parameters closes with the trait's name")
+etr_generic_impl()
+    if !etr_ready() then return
+
+    assert_eq(etr_err(etr_head() + raw"""
+        struct Cell[T]
+            v: T
+        end Cell
+
+        impl[T] Weigh for Cell[T]
+            size(self) -> int = 1
+        end Weigh
+        """), "")
+
+@test("a trait named through its module closes with the name as written")
+etr_qualified()
+    if !etr_ready() then return
+
+    assert_eq(etr_err(raw"""
+        struct Box
+            n: int
+        end Box
+
+        impl sysl.Hash for Box
+            hash(self) -> u64 = 1
+        end sysl.Hash
+        """), "")
+
+@test("the type's name closing a trait impl is refused and says what to write")
+etr_type_name_refused()
+    if !etr_ready() then return
+
+    etr_refused(etr_head() + raw"""
+        impl Weigh for Box
+            size(self) -> int = 1
+        end Box
+        """, "a trait impl closes with 'end Weigh'")
+    etr_refused(etr_head() + raw"""
+        impl Weigh for Box
+            size(self) -> int = 1
+        end Box
+        """, "'end Box' names the type")
+
+@test("the type's name closing a generic impl is refused")
+etr_generic_type_name_refused()
+    if !etr_ready() then return
+
+    etr_refused(etr_head() + raw"""
+        struct Cell[T]
+            v: T
+        end Cell
+
+        impl[T] Weigh for Cell[T]
+            size(self) -> int = 1
+        end Cell[T]
+        """, "a trait impl closes with 'end Weigh'")
+
+@test("a generic trait's impl closed with its arguments is refused")
+etr_trait_arguments_refused()
+    if !etr_ready() then return
+
+    etr_refused(etr_head() + raw"""
+        impl From2[int] for Box
+            make(t: int) -> Box = Box(t)
+        end From2[int]
+        """, "a trait impl closes with 'end From2'")
+
+@test("any other name is refused naming the trait")
+etr_wrong_name_refused()
+    if !etr_ready() then return
+
+    etr_refused(etr_head() + raw"""
+        impl Weigh for Box
+            size(self) -> int = 1
+        end Other
+        """, "'end Other' does not match 'Weigh' — a trait impl closes with 'end Weigh'")
+
+@test("an impl of the type's own members still closes with the type")
+etr_inherent_unchanged()
+    if !etr_ready() then return
+
+    assert_eq(etr_err(etr_head() + raw"""
+        impl Box
+            double(self) -> int = self.n * 2
+        end Box
+        """), "")
+    etr_refused(etr_head() + raw"""
+        impl Box
+            double(self) -> int = self.n * 2
+        end Weigh
+        """, "'end Weigh' does not match 'Box'")
+
+@test("a trait impl with no marker is unchanged")
+etr_short_unchanged()
+    if !etr_ready() then return
+
+    assert_eq(etr_err(etr_head() + raw"""
+        impl Weigh for Box
+            size(self) -> int = 1
+        print(Box(1).size())
+        """), "")
