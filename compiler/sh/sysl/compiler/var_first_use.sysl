@@ -24,6 +24,13 @@ import sysl.math.bigint.to_string
 // index of an array, a slice or a pointer, a slice's bounds, a vector run's start, a slot's index --
 // since no type is asked of it. A binding no use fixes has the literal's default, `int` or `real`.
 //
+// **A binding whose value is a generic form its own parts leave a type argument of is open the same
+// way** (`reference/declarations.md § A generic value takes its type arguments from its first use`):
+// `val e = None`, `val bad = fail(at, msg)`, `val xs = mk()`. Its first reading is refused for the
+// open argument and binds it with `?` there; a use at a type that agrees with what the value knows
+// fixes it, and the value is read again at that type. It has no default: with no fixing use the
+// refusal stands. It carries nothing through arithmetic, and no literal stands for it.
+//
 // **The block is read, and read again where a use fixed one of its bindings.** The first reading is
 // a trial in which each such binding is bound at its default and every fixing use is logged; where
 // none fixed a binding to anything but its default, that reading is the one the program gets.
@@ -39,6 +46,14 @@ import sysl.math.bigint.to_string
 // integer type, and the bounds are read at that type, so one that does not fit is told at itself.
 // `fallback` is the type it has where no use fixes one, `int` or `real`; `name` is the name as
 // written, which a note about it quotes.
+//
+// `partial` is set for a binding whose value is a generic form its own parts could not settle --
+// `None`, `fail(at, msg)`, `mk()` -- read with `?` where a type argument stayed open. The part it
+// knows is what a fixing type must agree with; it has no default, so a binding no use fixes keeps
+// the refusal its value was given.
+// What every refusal of a type argument nothing settled opens with (`Analysis.unsettled_since`).
+const UNSETTLED_TARG: string = "cannot infer the type argument"
+
 struct OpenVar
     unique: string
     at: usize
@@ -47,6 +62,7 @@ struct OpenVar
     counted: bool
     fallback: Type
     name: string
+    partial: Option[Type]
 end OpenVar
 
 // How far a scope's bindings and imports reached when a reading began.
@@ -121,7 +137,7 @@ private declares_open(cx: &Analyzer, stmts: Buf[Stmt]) -> bool
             ValDecl(_, typ, v, _, _, _, _, _) -> if typ.is_none() then Some(v) else None
             MultiDecl(_, _, values, _) ->
                 for v in values
-                    if may_open(cx, v, stmts) then return true
+                    if may_open(cx, v, stmts) || may_leave_open(cx, v) then return true
                 None
             PatternDecl(pat, _, v, typ, _) ->
                 if typ.is_some() then None
@@ -133,8 +149,24 @@ private declares_open(cx: &Analyzer, stmts: Buf[Stmt]) -> bool
 
         if value.is_some() && may_open(cx, value.unwrap(), stmts) then return true
 
+        val single = *s.kind match
+            VarDecl(_, typ, init, _, _, _, _, _) -> if typ.is_none() then init else None
+            ValDecl(_, typ, v, _, _, _, _, _) -> if typ.is_none() then Some(v) else None
+            _ -> None
+
+        if single.is_some() && may_leave_open(cx, single.unwrap()) then return true
+
     false
 end declares_open
+
+// Whether a value may be a generic form whose type arguments nothing in it settles: a name that is
+// no local (a nullary variant), a path, a call of one, or one with some type arguments written.
+private may_leave_open(cx: &Analyzer, e: Expr) -> bool = *e.kind match
+    Ident(name) -> cx.lookup(name).is_none()
+    Field(_, _, _) -> true
+    TypeArgs(_, _, _) -> true
+    Call(callee, _) -> may_leave_open(cx, callee)
+    _ -> false
 
 // Whether a value may leave its binding's type to a use: a bare literal, a name that may be an
 // untyped constant, or `-`, `~`, a shift or arithmetic over nothing else.
@@ -292,6 +324,8 @@ private open_shaped(e: Expr) -> bool = *e.kind match
     Field(_, _, _) -> true
     Unary(_, _) -> true
     Binary(_, _, _) -> true
+    Call(_, _) -> true
+    TypeArgs(_, _, _) -> true
     _ -> false
 
 // Records a binding just made as one waiting for its first use, where it is one: its value a bare
@@ -305,8 +339,24 @@ open_binding_at(cx: &Analyzer, at: usize, name: string, init: Expr, unique: stri
 
     if fallback.is_none() then return
 
-    cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, fallback.unwrap(), name))
+    cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, fallback.unwrap(), name, None))
 end open_binding_at
+
+// **Records a binding whose value left a type argument open as one waiting for its first use**: a
+// `val` or `var` with no type written, whose value, read since the `said`th complaint, was refused
+// for a type argument nothing settled and came out with `?` in its type. A use that fixes it has the
+// value read again at the use's type, as though that had been written on the binding; with none,
+// the refusal stands where it was made.
+open_unsettled(cx: &Analyzer, at: usize, name: string, typ: Option[TypeRef], init: Expr, value: TExpr,
+               said: usize, unique: string)
+    if typ.is_some() then return
+
+    val got = texpr_type(value)
+
+    if !mentions_unknown(got) || !cx.an.unsettled_since(said) then return
+
+    cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, Unknown, name, Some(got)))
+end open_unsettled
 
 // Whether a range's bounds are both bare integer literals, so the variable of a `for` over it is
 // open: its first use that fixes a type decides the range's. An untyped integer constant is the
@@ -349,7 +399,7 @@ end counted_first_use_read
 
 // Records a counted `for`'s variable, just bound at `int`, as one waiting for its first use.
 open_counted(cx: &Analyzer, at: usize, lo: Expr, unique: string) =
-    cx.push_open(OpenVar(unique, at, lo, cx.var_fix_log.len(), true, int_type(), ""))
+    cx.push_open(OpenVar(unique, at, lo, cx.var_fix_log.len(), true, int_type(), "", None))
 
 // A name read where a type is expected of it: the use that fixes an open binding's type, unless the
 // name is an operand.
@@ -381,6 +431,11 @@ note_var_fix(cx: &Analyzer, unique: string, fixing: Type, use: Span, beside: boo
 
     val o = open.unwrap()
 
+    if o.partial.is_some()
+        unsettled_fix(cx, o, fixing, use)
+        return
+    end if
+
     if !numeric_scalar(ty) then return
 
     if o.counted && !integer_scalar(ty) then return
@@ -401,6 +456,57 @@ note_var_fix(cx: &Analyzer, unique: string, fixing: Type, use: Span, beside: boo
 
     cx.var_fix_log.push(VarFix(o.at, ty, o.fallback, use, true, took_note(cx, o.name, ty, use)))
 end note_var_fix
+
+// **A use fixes a binding whose value left a type argument open where the type it is used at agrees
+// with what the value already knows** -- `Option[int]` for a `None`, `Result[int, Diag]` for a
+// `Result[?, Diag]` -- and only the first such use does. A use at a type the value could not be read
+// at is no fixing use: it is left to the ordinary check once the binding has a type, or, with no use
+// to give it one, to the refusal its value already carries.
+private unsettled_fix(cx: &Analyzer, o: OpenVar, ty: Type, use: Span)
+    if mentions_unknown(ty) || !agrees_with_partial(cx, o, ty) then return
+
+    for k in o.since..<cx.var_fix_log.len()
+        if cx.var_fix_log[k].at == o.at && cx.var_fix_log[k].fits then return
+
+    cx.var_fix_log.push(VarFix(o.at, ty, Unknown, use, true, took_note(cx, o.name, ty, use)))
+end unsettled_fix
+
+// Whether a type is one the value of an unsettled binding may be read at: where its value knew
+// nothing of its type -- a nullary variant, a call whose result is a bare type parameter -- any type
+// whose shape the value could take, and otherwise one equal to what it knew wherever it knew it.
+private agrees_with_partial(cx: &Analyzer, o: OpenVar, ty: Type) -> bool
+    val partial = o.partial.unwrap()
+
+    if partial != Unknown then return fills(partial, ty)
+
+    *o.init.kind match
+        Ident(name) -> variant_from_expected(cx, name, Some(ty)).is_some()
+        _ -> true
+end agrees_with_partial
+
+// Whether `t` is `known` with each `?` in it filled.
+private fills(known: Type, t: Type) -> bool
+    if known == Unknown then return true
+    if !mentions_unknown(known) then return type_eq(known, t)
+
+    (known, t) match
+        (Struct(a), Struct(b)) -> a.base == b.base && all_fill(a.targs, b.targs)
+        (Enum(a), Enum(b)) -> a.base == b.base && all_fill(a.targs, b.targs)
+        (Ref(a, async_, _), Ref(b, bsync, _)) -> async_ == bsync && fills(*a, *b)
+        (Ptr(a, aro, ann), Ptr(b, bro, bnn)) -> aro == bro && ann == bnn && fills(*a, *b)
+        (Slice(a, aro), Slice(b, bro)) -> aro == bro && fills(*a, *b)
+        (Array(an, a, _), Array(bn, b, _)) -> an == bn && fills(*a, *b)
+        _ -> false
+end fills
+
+private all_fill(known: Buf[Type], ts: Buf[Type]) -> bool
+    if known.len() != ts.len() then return false
+
+    for i in 0..<known.len()
+        if !fills(known[i], ts[i]) then return false
+
+    true
+end all_fill
 
 // An open binding's value as a note quotes it: the number arithmetic over literals folds to, read at
 // the binding's default, and the value as written otherwise.
@@ -496,17 +602,28 @@ private undecided_here(cx: &Analyzer, e: Expr, into: Buf[string]) -> bool
         return true
     end if
 
+    // A binding whose value left a type argument open is no number: arithmetic over it carries nothing.
     *e.kind match
-        Unary(op, operand) -> (op == "-" || op == "~") && undecided(cx, operand, into)
+        Unary(op, operand) -> (op == "-" || op == "~") && !unsettled_name(cx, operand) && undecided(cx, operand, into)
         // The next term of a left-nested chain is asked first, alone, so a chain whose next term has a
         // type of its own is settled without the chain below it, at every level.
         Binary(op, l, r) ->
-            if op == "<<" || op == ">>" then undecided(cx, l, into)
+            if unsettled_name(cx, l) || unsettled_name(cx, r) then false
+            else if op == "<<" || op == ">>" then undecided(cx, l, into)
             else if !arithmetic_op(op) then false
             else if operator_node(l) && !operator_node(r) && !undecided(cx, r, buf()) then false
             else undecided(cx, l, into) && undecided(cx, r, into)
         _ -> false
 end undecided_here
+
+// Whether `e` names a binding whose value left a type argument open.
+private unsettled_name(cx: &Analyzer, e: Expr) -> bool
+    val unique = open_name(cx, e)
+
+    if unique.is_none() then return false
+
+    cx.open_named(unique.unwrap()).map(o -> o.partial.is_some()).unwrap_or(false)
+end unsettled_name
 
 private arithmetic_op(op: string) -> bool =
     op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "&" || op == "|" || op == "^" ||
@@ -552,7 +669,7 @@ end fix_open_argument
 // no open binding, is one already fixed, or is a counted `for`'s variable, which no one literal
 // stands for.
 open_literal(cx: &Analyzer, e: Expr) -> Option[Expr] = waiting_open(cx, e) match
-    Some(o) -> if o.counted then None else Some(o.init)
+    Some(o) -> if o.counted || o.partial.is_some() then None else Some(o.init)
     None -> None
 
 // The open binding an expression names, if it is one.
@@ -666,4 +783,5 @@ end assigned_fix
 // The inner analyzer files its fixes in the outer's log.
 carry_open(outer: &Analyzer, inner: &Analyzer, outer_unique: string, inner_unique: string)
     for o in outer.open_vars
-        if o.unique == outer_unique then inner.push_open(OpenVar(inner_unique, o.at, o.init, o.since, o.counted, o.fallback, o.name))
+        if o.unique == outer_unique then inner.push_open(OpenVar(inner_unique, o.at, o.init, o.since, o.counted, o.fallback, o.name,
+                                                                   o.partial))

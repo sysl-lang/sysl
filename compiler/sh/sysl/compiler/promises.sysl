@@ -2,14 +2,19 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.text.Search
 
 // `@unchecked(Send)` and `@unchecked(Share)` above a struct: the program's promise that a value of it
 // may cross to another concurrency domain (`Send`), or that an object of it may be reached from two
 // at once (`Share`), where its fields alone do not show it (`reference/memory.md § Send and Share`).
 //
-// **It is the crossing walk's one exception, and the walk takes it in place of the fields**
-// (`sharing.sysl`): a promised struct is a leaf, for every check that asks the question -- a bound, a
-// `&sync T`, a `@crossing` parameter, a capture -- since there is one question and one answer.
+// **It is the crossing walk's one exception, and the walk takes it in place of the fields' own
+// structure** (`sharing.sysl`), for every check that asks the question -- a bound, a `&sync T`, a
+// `@crossing` parameter, a capture -- since there is one question and one answer. **It vouches for
+// what its author can see and for nothing else**: where a field mentions a type parameter, the type an
+// instance puts there is its user's, so the walk asks that type what the promise asks of the
+// parameter -- `Share` under `@unchecked(Share)`, `Send` under `@unchecked(Send)`, or what
+// `@unchecked(Share, T: Send)` names for it.
 //
 // **The promise is held to the rule `@guards` is held to**, for the same reason. What makes a struct
 // safe that its fields do not show is its own members, and a field anyone may reach goes round them;
@@ -20,11 +25,31 @@ import sysl.buf.{Buf, buf}
 
 // The names read in `@unchecked(...)`'s parentheses, each held to being one of the two the promise
 // can make. `at` is the open parenthesis.
+//
+// **A name with what it asks, `T: Send`, says what the promise needs of a type parameter** -- the one
+// part of the fields the author cannot see, since an instance puts a type of its user's there. The
+// walk asks it of each instance (`promise_asks`); a parameter the promise does not name is asked what
+// the promise itself says.
 promise_names(p: *Parser, at: Span, names: Buf[string]) -> Buf[string]
     var out: Buf[string] = buf()
+    var asked: Buf[string] = buf()
 
     for n in names
-        if n != "Send" && n != "Share"
+        val ask = promise_ask_of(n)
+
+        if ask.is_some()
+            val (param, word) = ask.unwrap()
+
+            if word != "Send" && word != "Share"
+                p.fault(at, s"'@unchecked(...)' asks '$param: $word', and '$word' is nothing a " +
+                        s"promise can ask of a type parameter — it asks '$param: Send' or '$param: Share'")
+            else if holds_string(asked, param)
+                p.fault(at, s"'@unchecked(...)' says what it asks of '$param' twice")
+            else
+                asked.push(param)
+                out.push(n)
+            end if
+        else if n != "Send" && n != "Share"
             p.fault(at, s"'@unchecked($n)' names nothing it can promise — above a struct it is " +
                     "'@unchecked(Send)' or '@unchecked(Share)', and above a block it takes no " +
                     "parentheses at all")
@@ -40,8 +65,76 @@ promise_names(p: *Parser, at: Span, names: Buf[string]) -> Buf[string]
         return buf()
     end if
 
+    if !asked.is_empty() && !holds_string(out, "Send") && !holds_string(out, "Share")
+        p.fault(at, "'@unchecked(...)' says what it asks of a type parameter only beside what it " +
+                "promises — '@unchecked(Share, T: Send)' or '@unchecked(Send, T: Send)'")
+        return buf()
+    end if
+
     out
 end promise_names
+
+// The parameter and the trait a promise's `T: Send` names, or nothing where the name is the
+// promise's own word.
+promise_ask_of(n: string) -> Option[(string, string)]
+    val at = n.index_of(": ")
+
+    if at.is_none() then return None
+
+    val i = at.unwrap()
+
+    Some((n[0..<i], n[i + 2..<n.len]))
+end promise_ask_of
+
+// What a promise asks of the type parameter `param`: what it names for it, or else what the promise
+// itself says -- `Share` from `@unchecked(Share)`, `Send` from `@unchecked(Send)`.
+promise_asks_of(promised: Buf[string], param: string) -> string
+    for n in promised
+        val ask = promise_ask_of(n)
+
+        if ask.is_some() && ask.unwrap().0 == param then return ask.unwrap().1
+
+    if holds_string(promised, "Share") then "Share" else "Send"
+end promise_asks_of
+
+// What a promised struct asks of an instance's type arguments: for each type parameter a field the
+// promise covers mentions -- every field but a guarded one, whatever wraps the parameter there, a
+// raw pointer included -- the argument in its place and what the promise asks of it, with the first
+// such field, which is what a refusal names. A count or value parameter is not a type and is
+// asked nothing.
+promise_asks(d: StructDecl, targs: Buf[Type]) -> Buf[PromiseAsk]
+    var out: Buf[PromiseAsk] = buf()
+
+    if d.promised.is_empty() || targs.len() != d.tparams.len() then return out
+
+    for i in 0..<d.tparams.len()
+        val param = d.tparams[i]
+
+        if declares_value(d.tvalues, param) then continue
+
+        for f in d.fields
+            if holds_string(d.guards, f.name) || !ref_mentions(f.typ, just_name(param)) then continue
+
+            out.push(PromiseAsk(f.name, targs[i], promise_asks_of(d.promised, param)))
+            break
+        end for
+    end for
+
+    out
+end promise_asks
+
+private declares_value(values: Buf[TypeBinding], name: string) -> bool
+    for v in values
+        if v.name == name then return true
+
+    false
+end declares_value
+
+private just_name(name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push(name)
+    out
 
 // The empty form's refusal.
 promise_names_refusal() -> string =
@@ -68,6 +161,22 @@ end settle_promises
 // One struct's promise: the type it promises about is the declaration's own, at its own parameters
 // where it has any, so a field of a parameter's type is asked by the parameter's bounds.
 private check_promise(a: &Analysis, key: string, decl: Decl, d: StructDecl)
+    // What it asks of a parameter names one of its type parameters.
+    for n in d.promised
+        val ask = promise_ask_of(n)
+
+        if ask.is_none() then continue
+
+        val param = ask.unwrap().0
+
+        if !holds_string(d.tparams, param)
+            a.fault(decl.scope, decl.span, s"'@unchecked(...)' asks '$n', and '${d.name}' has no type " +
+                    s"parameter '$param'")
+        else if declares_value(d.tvalues, param)
+            a.fault(decl.scope, decl.span, s"'@unchecked(...)' asks '$n', and '$param' is not a type " +
+                    s"parameter of '${d.name}' but a count or a value, which holds no object to cross")
+    end for
+
     var targs: Buf[Type] = buf()
 
     if !d.tparams.is_empty()
@@ -83,6 +192,8 @@ private check_promise(a: &Analysis, key: string, decl: Decl, d: StructDecl)
     instantiate_struct(a, decl.scope, decl.span, d.name, key, d, decl.scope, targs) match
         Struct(st) ->
             for word in d.promised
+                if promise_ask_of(word).is_some() then continue
+
                 val why = promise_refusal(st, d, word)
 
                 if why.is_some() then a.fault(decl.scope, decl.span, why.unwrap())

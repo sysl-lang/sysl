@@ -484,6 +484,64 @@ at the limit
 8
 ```
 
+### A generic value takes its type arguments from its first use
+
+A local `val` or `var` with no type written whose value is a generic form that nothing in it settles
+— a bare `None`, a call such as `fail(at, msg)` whose `Result[T, E]` names a `T` no argument
+decides, a `mk()` whose result is its type parameter, a generic struct built from `None`s — takes
+its type from its **first use that fixes one**, by the rule a literal binding follows: a `return` or
+the body's result, an argument (at a generic parameter, the type the call solves it as), a typed binding or place it is assigned to, a comparison with an
+operand of a type of its own, a value assigned to it, a use inside a closure or a nested function.
+The value is then read at that type, exactly as though it had been written on the binding:
+
+```sysl
+struct Pos
+    line: int
+
+fail[T](at: Pos, msg: string) -> Result[T, string] = Err(s"${at.line}: $msg")
+
+parse(line: int) -> Result[int, string]
+    val bad = fail(Pos(line), "no digits")
+
+    if line > 2 then return Ok(line * 10)
+
+    bad
+
+first(c: bool) -> Option[int]
+    val e = None
+
+    if c then return Some(7)
+
+    return e
+
+print(parse(1), parse(3), first(true), first(false))
+```
+
+```output
+Err(1: no digits) Ok(30) Some(7) None
+```
+
+**A use fixes only the type arguments the value leaves open.** What the value already says stays:
+`fail(…)` returned where a `Result[int, int]` is wanted is a `Result[int, string]`, refused at the
+`return` as a mismatch, exactly as it would be with that type written on the binding. A bare variant
+is fixed only at its own enum, so a use of `None` at an `int` fixes nothing and is checked once a
+later use has fixed the type. Where the value cannot be read at the type its first use gives, it is
+refused at itself, with a note naming the use. A method call on the binding and a `print` fix
+nothing. **With no use that fixes it, the value is refused where it stands**, as it would be with no
+binding around it:
+
+```sysl
+wide(n: u64) -> u64 = n
+
+val e = None
+
+print(wide(e))
+```
+
+```error
+cannot infer the type argument 'T' of 'None' here — annotate the expected type
+```
+
 ### A module member takes its type as a local does
 
 A **member of a module** may leave its type off as a local may: `val limit = 10` is an `int`
@@ -654,7 +712,10 @@ a 'val' is written once, so assignment has nothing to write through
 
 **Read-only means read-only at every depth.** `k = …`, `k[0] = …`, `k[0] += 1` and `k[0]++` are all
 refused on a module-level `val`, and so is `&k[0]` — a `*T` is a licence to write, and handing one
-out would move the mistake one step away from where it could still be reported.
+out would move the mistake one step away from where it could still be reported. The one address a
+`val` hands out is a closure's, as a `*Fn`: that pointer is good only for calling, and a closure whose
+call writes nothing of itself is what a `val` may be called on anyway
+([closures](/reference/expressions/#a-fn-points-at-a-closure-stored-anywhere)).
 
 **Slicing is allowed, and yields a `[]const T`.** That is what lets a table be *read and passed*
 rather than only read: the read-only property travels with the view, through a name, through a call,

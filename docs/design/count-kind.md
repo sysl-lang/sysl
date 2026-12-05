@@ -103,7 +103,9 @@ instance, and may capture, send and share it.
   `U` follows the rules `&U` and `&sync U` already share.
 - **`@unchecked(Share)`** above a count-generic struct means what it means today and lifts the
   field-write refusal in both kinds — the form `persistent-collections.md § 2.3` needs for the
-  in-place write at count 1.
+  in-place write at count 1. It vouches for the fields' own structure only: a type argument a field
+  mentions is asked `Share` at each instance (`Leaf[&Cell, sync]` is refused), and the count
+  parameter itself is asked nothing (`reference/memory.md § Send and Share`).
 - **`if const`** does not read a count parameter in 0.15 (decided 4).
 - **Printing**: diagnostics, `sysl doc` and reflection print `count K`, `&K Node[T, K]`,
   `Node[int, sync]`.

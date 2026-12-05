@@ -2451,8 +2451,9 @@ private laid_storage(cx: &Analyzer, typed: StorageTyped) -> TVal
 end laid_storage
 
 // The type a `val` or `var` written with none is stored at, which is its initializer's -- refused
-// where the initializer reaches the storage itself, so there is no type for it to take, and where it
-// is a bare closure, whose type has no name for module storage to be declared at.
+// where the initializer reaches the storage itself, so there is no type for it to take. **A closure's
+// type is one too**: it has no name to write, so a module binding holding one is written untyped, and
+// what it captured is laid down as any struct's fields are.
 private inferred_storage(cx: &Analyzer, key: string, d: ValueDecl, got: Type) -> Type
     val shown = if d.scope.module_name == "" then d.name else s"${d.scope.module_name}.${d.name}"
 
@@ -2476,13 +2477,6 @@ private inferred_storage(cx: &Analyzer, key: string, d: ValueDecl, got: Type) ->
 
         cx.fault(d.span, s"'$shown' takes its type from its value, and the value reaches '$shown' " +
                  s"again — write its type, '$word ${d.name}: T = …'")
-
-        return Unknown
-    end if
-
-    if is_closure_literal(got)
-        cx.fault(d.span, s"'$shown' would hold a closure, whose type has no name for module storage to " +
-                 "be declared at — declare it as a function instead")
 
         return Unknown
     end if
@@ -3080,6 +3074,10 @@ private erase_image(cx: &Analyzer, name: string, t: TExpr, operand: TExpr, vtabl
     val inner = static_image(cx, name, operand)
 
     if inner.is_none() then return None
+
+    // A capture-free closure as a `*Fn` has no storage to point at (`erase.sysl`'s
+    // `capture_free_object`): the object is its table and an address nothing reads.
+    if capture_free_object(texpr_type(operand), ty) then return Some(TExpr(t.span, TErase(inner.unwrap(), vtable, ty)))
 
     *inner.unwrap().kind match
         TAddrOf(_, _) -> Some(TExpr(t.span, TErase(inner.unwrap(), vtable, ty)))
