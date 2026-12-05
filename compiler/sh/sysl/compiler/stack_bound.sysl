@@ -12,8 +12,9 @@ import sysl.buf.{Buf, buf}
 // up along the deepest way down. A program that marks nothing pays nothing for any of it.
 //
 // **A way down that has no bound is refused, not passed**: a cycle of calls, a frame sized at run
-// time, or a call through a pointer -- a trait object, a `&Fn` closure, a function pointer -- in a
-// body that did not say, with `@stack(calls: m)`, what such a call needs. That assumption is the
+// time, or a call through a pointer -- a `&Fn` closure, a function pointer -- in a body that did not
+// say, with `@stack(calls: m)`, what such a call needs. A call through a trait object is bounded by
+// the deepest implementation the program holds. That assumption is the
 // program's word for code the text cannot name; the report states it wherever it was used.
 //
 // **A C function's frame is not in the text**, so it is counted as nothing; `sysl stack` names the C
@@ -24,9 +25,10 @@ import sysl.buf.{Buf, buf}
 // `whole` is the lowered text where it already holds every body this build reaches; otherwise it is
 // lowered again with nothing precompiled, which needs `kept` whole: a compact lowering
 // (`codegen.sysl`) has left every function it printed without its body, so a caller that lowers
-// compactly hands the text in instead.
+// compactly hands the text in instead. `sites` is `stack_sites` of `kept`, read before any lowering
+// left its bodies behind.
 check_stack_bounds(a: &Analysis, kept: TProgram, t: Target, level: string, pr: Promotions,
-                   whole: Option[string])
+                   whole: Option[string], sites: Buf[(string, Buf[(string, int)])])
     var marked: Buf[TFunc] = buf()
 
     for f in kept.funcs
@@ -54,7 +56,7 @@ check_stack_bounds(a: &Analysis, kept: TProgram, t: Target, level: string, pr: P
             return
         Ok(made) -> made
 
-    val facts = stack_analysis(ir, usage, stack_assumptions(kept.funcs))
+    val facts = stack_analysis(ir, usage, stack_assumptions(kept.funcs), sites)
 
     for f in marked
         val limit = f.marks.stack.unwrap()
@@ -90,6 +92,47 @@ stack_assumptions(funcs: Buf[TFunc]) -> Buf[(string, u64)]
 
     out
 end stack_assumptions
+
+// The calls through a trait's table each function's body makes, as the tables that can answer each
+// one and the slot it calls, by every symbol the function may be laid down under.
+//
+// **A call through a trait object is answered by every implementation the program holds** -- each
+// table this compilation laid down for the trait (`site_tables`, which the capability checks share),
+// so `sysl stack` bounds the call by the deepest of them. A body that ALSO calls through a function
+// pointer or a `&Fn` closure, whose target no table names, is left out unless it says what such a call
+// needs with `@stack(calls: m)`: its calls through a pointer are then not all named.
+stack_sites(p: TProgram) -> Buf[(string, Buf[(string, int)])]
+    var out: Buf[(string, Buf[(string, int)])] = buf()
+
+    for f in p.funcs
+        val refs = refs_of_block(f.body)
+
+        if refs.sites.is_empty() then continue
+        if f.marks.stack_calls.is_none() && calls_through_pointer(f.body) then continue
+
+        var tables: Buf[(string, int)] = buf()
+
+        for site in refs.sites
+            for j in site_tables(p.vtables, site)
+                tables.push((llvm_safe(p.vtables[j].name), site.1))
+
+        out.push((llvm_safe(f.name), tables))
+        out.push((root_symbol(llvm_safe(f.name)), tables))
+
+    out
+end stack_sites
+
+// Whether a body calls through a function pointer or a `&Fn` closure anywhere.
+private calls_through_pointer(b: TBlock) -> bool
+    val seen: &Counted = Counted(0)
+
+    walk_block_stmts(b, TWalk(false, e -> mark_pointer_call(seen, e), w -> (), st -> ()))
+    seen.n != 0
+
+private mark_pointer_call(seen: &Counted, e: TExpr)
+    *e.kind match
+        TCallPtr(_, _, _, _) -> seen.n = 1
+        _ -> ()
 
 // The symbol a function is laid down under in the text: its key, or a root function's `$$sysl` name.
 private symbol_of_func(an: &StackAnalysis, key: string) -> string =

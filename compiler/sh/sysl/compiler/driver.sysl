@@ -840,6 +840,11 @@ emit_llvm_text(path: string, named_target: Option[string],
     // that text is lowered here, BEFORE it: a compact lowering leaves each function it has printed
     // without its body, so nothing could be lowered from the program after it (`stack_bound.sysl`).
     val nothing_precompiled = linked.precompiled.is_empty() && roots.precompiled.is_empty()
+
+    // **The calls through a trait's table are read off the bodies before they are lowered**, for the
+    // same reason. `sysl stack` asks with nothing linked against (`against`); a build asks only where
+    // a function is marked.
+    val sites = if against.is_some() || stack_marked(kept) then stack_sites(kept) else buf()
     val stack_text = if nothing_precompiled || !stack_marked(kept) then None
     else Some(ir_print_module(codegen_with_gaps(kept with { precompiled = buf() }, t, promotions).0))
 
@@ -881,7 +886,7 @@ emit_llvm_text(path: string, named_target: Option[string],
     // (`stack_bound.sysl`). The text is reused where it already holds the library's bodies.
     val whole_text = if nothing_precompiled then Some(text) else stack_text
 
-    check_stack_bounds(done.an, kept, t, level, promotions, whole_text)
+    check_stack_bounds(done.an, kept, t, level, promotions, whole_text, sites)
 
     // Read back out of the analysis rather than off the snapshot the body pass answered with: the
     // checks above have just added to it.
@@ -897,7 +902,8 @@ emit_llvm_text(path: string, named_target: Option[string],
     end if
 
     Ok(Emitted(text, report, lowered.1, link_required(program.units),
-               roots.archives, entries_of(kept, image_entry_named(root, t)), stack_assumptions(kept.funcs)))
+               roots.archives, entries_of(kept, image_entry_named(root, t)), stack_assumptions(kept.funcs),
+               sites))
 end emit_llvm_text
 
 // The symbols a program is entered by, in the order `sysl stack` reports them: `main`, a bare
@@ -1412,6 +1418,10 @@ struct Emitted
     // What `@stack(calls: m)` says each call through a pointer needs, by the symbol of the function
     // whose body makes it.
     stack_assumed: Buf[(string, u64)]
+
+    // The calls through a trait's table each function makes, by its symbol: the tables that can
+    // answer each and the slot it calls (`stack_sites`), which `sysl stack` bounds them by.
+    stack_sites: Buf[(string, Buf[(string, int)])]
 end Emitted
 
 // The typed tree: every body this compilation could type, in the `funcs:` section the reference
@@ -1434,7 +1444,7 @@ private typed_text(c: Compilation, tables: bool, spans: bool) -> Emitted
     val text = if tables then show_tables(shown) else show_typed_program(shown)
 
     set_typed_spans(was)
-    Emitted(text, report, buf(), buf(), buf(), buf(), buf())
+    Emitted(text, report, buf(), buf(), buf(), buf(), buf(), buf())
 end typed_text
 
 // The typed tree a compilation answers with, and what its analysis reported -- the tree `emit-typed`
@@ -2163,19 +2173,20 @@ private lower_for_c(path: string, t: Target, level: Option[string] = None) -> Re
 
     take_box_notes()
 
+    val sites = if level.is_some() && stack_marked(kept) then stack_sites(kept) else buf()
     val lowered = codegen_with_gaps(kept, t, promotions)
 
     explain_box_notes(program, done.an)
     check_switch_kept(done.an, lowered.2)
     check_aligned_heap(done.an, kept)
-    if level.is_some() then check_stack_bounds(done.an, kept, t, level.unwrap(), promotions, None)
+    if level.is_some() then check_stack_bounds(done.an, kept, t, level.unwrap(), promotions, None, sites)
 
     val report = errors_of(done.an.diagnostics())
 
     say_warnings(report, done.an)
 
     Ok(LoweredForC(Emitted(ir_print_module(archive_internalized(lowered.0)), report, lowered.1,
-                           link_required(program.units), buf(), buf(), buf()),
+                           link_required(program.units), buf(), buf(), buf(), buf()),
                    header_exports(done.an, offered_exports(kept.funcs)),
                    header_storage(done.an, offered_storage(kept.vals)), done.an.header_defines))
 end lower_for_c
@@ -2576,7 +2587,7 @@ test_build_restored(path: string, named_target: Option[string],
     // The link is timed as the build child's phases were (`SYSL_TIMINGS=1`).
     phase_start()
 
-    Ok(TestBuild(Emitted(s.text, buf(), buf(), s.links, s.archives, buf(), buf()), s.tests, t, false,
+    Ok(TestBuild(Emitted(s.text, buf(), buf(), s.links, s.archives, buf(), buf(), buf()), s.tests, t, false,
                  s.dropped_files))
 end test_build_restored
 
@@ -2673,7 +2684,7 @@ private test_build_from(program: Compilation, standalone: bool, level: string,
     if warns then say_warnings(report, ready.an)
 
     val emitted = Emitted(ir_print_module(lowered.0), report, lowered.1,
-                          link_required(program.units), roots.archives, buf(), buf())
+                          link_required(program.units), roots.archives, buf(), buf(), buf())
 
     phase_done("print")
 

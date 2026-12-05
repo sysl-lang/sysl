@@ -2805,8 +2805,9 @@ print(handler(3))
 ```
 
 **A depth with no bound is refused, with the reason**: a cycle of calls reachable from the function,
-a frame the back end sizes at run time, or a call through a pointer — a trait object, a `&Fn`
-closure, a function pointer — whose target the text does not name. `with_lock` is kept out of line
+a frame the back end sizes at run time, or a call through a pointer — a `&Fn` closure, a function
+pointer — whose target the text does not name. (A call through a trait object names its targets;
+see below.) `with_lock` is kept out of line
 here; where the optimizer can see which closure a call runs, the call is a direct one and needs
 nothing said:
 
@@ -2862,6 +2863,75 @@ print(handler(1))
 ```output
 2
 ```
+
+**A call through a trait object is bounded by the deepest implementation the program holds.** Each
+table the program lays down for the trait — one per implementing type, and one per instance of a
+generic implementation, in whichever module it is written — names the function at the slot being
+called, so the call counts as a call of each, and the deepest sets the bound. The tables are the ones
+[`@no_alloc`](#no-alloc-on-a-function-one-entry-point-that-makes-no-heap-storage) answers such a call
+against; where `@no_alloc` asks only of the tables the function's own way erased into, a stack bound
+takes every one. Nothing needs saying, and the refusal names the implementation that set the depth:
+
+```sysl
+deep(n: usize) -> u8
+    var block: [4096]u8 = [0; 4096]
+    block[n % 4096] = u8(n)
+    block[(n * 7) % 4096]
+
+trait Op
+    run(self) -> u8
+
+struct Small
+    n: usize
+
+impl Op for Small
+    run(self) -> u8 = u8(self.n)
+
+struct Big
+    n: usize
+
+impl Op for Big
+    run(self) -> u8 = deep(self.n)
+
+@noinline
+@stack(1024)
+handler(o: *Op) -> u8 = o.run()
+
+var s = Small(1)
+var b = Big(2)
+print(handler(&s) + handler(&b))
+```
+
+```error
+by 'handler' → 'Big.run.self' (through a trait object)
+```
+
+That is what makes the library's rendering bounded: an `f"…"`, a `Display` or `Debug` handed a
+`*Writer`, and a `.expect` or a `panic` reporting its error all write through `*Writer`, and each is
+bounded by the program's writers:
+
+```sysl
+parse(n: u32) -> Result[int, string]
+    if n > 3 then Ok(int(n)) else Err("small")
+
+@stack(16384)
+checked(n: u32) -> int = parse(n).expect("a count")
+
+print(checked(5))
+```
+
+```output
+5
+```
+
+A call through a trait object still has no bound where an implementation it can reach has none — a
+recursion of its own, a frame sized at run time, or a call back into the function that made it, which
+is a cycle through the table — and the reason names that implementation:
+`'handler' calls 'Back.run.self' through a trait object, and 'handler' recurses by the cycle 'handler' → 'Back.run.self' (through a trait object) → 'handler'`.
+A body that calls a `&Fn` closure or a function pointer as well still says what those need with
+`calls: m`; its trait objects are counted beside it. A derived `Debug` given a width renders itself
+twice (once to measure, once to write), which is a cycle where the optimizer has not folded the width
+away — at `-O0`, `.expect` on a `Result` whose error derives `Debug` has no bound.
 
 The assumption follows the call wherever the optimizer moves it: a body inlined into its caller takes
 its calls through a pointer with it, and they still count `m`. **A function the optimizer inlined is
