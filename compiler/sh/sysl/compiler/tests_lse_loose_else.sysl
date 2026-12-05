@@ -244,6 +244,120 @@ lse_no_if_open()
 
 // -- not branches ---------------------------------------------------------------------------------
 
+// -- at the column of a match's arms: the match's 'else' arm, whatever the arm above left open -------
+//
+// The axes: what the arm above leaves open on its line (an `if`, an `if` with an `elif`, a `for`, a
+// `while`, an `if` beside a loop, nothing); which word the line begins with (`else`, `elif`); where the
+// match stands (a statement, a nested arm, a closure body, a trailing block); and the line one column
+// deeper, which is still the `if`'s.
+
+@test("an 'else' at the arms' column after an arm's one-line 'if' is the match's 'else' arm")
+lse_arm_column_after_an_if()
+    assert_eq(pf("e match\n    A(o) -> if !o then return 1\n    else return 2\n"),
+              pf("e match\n    A(o) ->\n        if !o then return 1\n    else return 2\n"))
+
+@test("so it is after an 'if' that already took an 'elif' on its line")
+lse_arm_column_after_an_elif()
+    assert_eq(pf("n match\n    1 -> if a then f() elif b then g()\n    else h()\n"),
+              pf("n match\n    1 ->\n        if a then f() elif b then g()\n    else h()\n"))
+
+@test("and after an arm's one-line 'for', 'while', and loop beside an 'if'")
+lse_arm_column_after_a_loop()
+    assert_eq(pf("n match\n    1 -> for i in xs do f()\n    else g()\n"),
+              pf("n match\n    1 ->\n        for i in xs do f()\n    else g()\n"))
+    assert_eq(pf("n match\n    1 -> while c do f()\n    else g()\n"),
+              pf("n match\n    1 ->\n        while c do f()\n    else g()\n"))
+    assert_eq(pf("n match\n    1 -> for i in xs do if p then f()\n    else g()\n"),
+              pf("n match\n    1 ->\n        for i in xs do if p then f()\n    else g()\n"))
+
+@test("one column deeper than the arms it is still the arm's 'if''s, as a loose 'else' is")
+lse_arm_column_plus_one()
+    assert_eq(pf("e match\n    A(o) -> if !o then return 1\n     else return 2\n    B -> f()\n"),
+              pf("e match\n    A(o) -> if !o then return 1 else return 2\n    B -> f()\n"))
+
+@test("an 'elif' at the arms' column is refused: a match has no 'elif'")
+lse_arm_column_elif()
+    val src = "n match\n    1 -> if c then f()\n    elif d then g()\n    else h()\n"
+
+    assert_eq(bad(src),
+              "an 'elif' indented 4 columns lines up with a match's arms, where only an 'else' arm goes \u{2014} indent it deeper than the arm to continue its 'if'")
+    assert_eq(bad_at(src), 35)
+    // One column deeper it continues the 'if', and the 'else' at the arms' column is the arm.
+    assert_eq(pf("n match\n    1 -> if c then f()\n     elif d then g()\n    else h()\n"),
+              pf("n match\n    1 ->\n        if c then f() elif d then g()\n    else h()\n"))
+
+@test("an inner match's arms' column gives the inner match the 'else', the outer's the outer")
+lse_arm_column_nested_match()
+    assert_eq(pf("n match\n    1 -> m match\n        2 -> if c then f()\n        else g()\n    else h()\n"),
+              pf("n match\n    1 -> m match\n        2 ->\n            if c then f()\n        else g()\n    else h()\n"))
+    assert_eq(pf("n match\n    1 -> m match\n        2 -> g()\n        3 -> if c then f()\n    else h()\n"),
+              pf("n match\n    1 -> m match\n        2 -> g()\n        3 ->\n            if c then f()\n    else h()\n"))
+
+@test("a match in a closure's body or a trailing block reads its arms' column the same way")
+lse_arm_column_in_a_closure()
+    assert_eq(pf("val k = (n: int) ->\n    n match\n        1 -> if c then f()\n        else g()\n"),
+              pf("val k = (n: int) ->\n    n match\n        1 ->\n            if c then f()\n        else g()\n"))
+    assert_eq(pf("run:\n    n match\n        1 -> if c then f()\n        else g()\n"),
+              pf("run:\n    n match\n        1 ->\n            if c then f()\n        else g()\n"))
+
+@test("the arm's 'else' runs as the arm, and one the arms leave dead is refused rather than read the old way")
+lse_arm_column_runs()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        enum E
+            A(open: bool)
+            B
+            C
+
+        f(e: E) -> int
+            e match
+                A(open) -> if !open then return 1
+                else return 2
+            0
+
+        g(e: E) -> int
+            e match
+                A(open) -> if !open then return 1
+                             else return 3
+                else return 2
+            0
+
+        loops(n: int) -> string
+            var s = ""
+            n match
+                1 -> for i in 0..<2 do s = s + "i"
+                else s = "else"
+            s
+
+        closure(e: E) -> int
+            val k = (x: E) -> x match
+                A(open) -> if open then 7 else 8
+                else 9
+            k(e)
+
+        print(f(A(true)), f(A(false)), f(B), g(A(true)), g(A(false)), g(C))
+        print(loops(1), loops(2), closure(A(true)), closure(C))
+        """), "0 1 2 3 1 2\nii else 7 9\n")
+    // Every variant covered by the arms above: the old reading took the 'else' as the 'if''s and the
+    // program ran; it is the match's now, and dead.
+    val dead = enm_ran(raw"""
+        enum E
+            A(open: bool)
+            B
+
+        f(e: E) -> int
+            e match
+                B -> return 3
+                A(open) -> if !open then return 1
+                else return 2
+            0
+
+        print(f(A(true)))
+        """)
+
+    assert(dead.contains("this 'else' arm can never run"), dead)
+
 @test("an 'else' arm of a 'match' opened after an open 'if' is still the arm")
 lse_an_else_arm()
     assert_eq(all("val y = if a then x match\n    1 -> 2\n    else 3\n"),
