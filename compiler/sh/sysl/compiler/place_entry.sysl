@@ -125,7 +125,11 @@ is_place_symbol(symbol: string) -> bool = symbol.ends_with("-place")
 private place_candidate(e: *Emit, f: TFunc, k: usize) -> bool
     if f.marks.is_async() || f.exported.is_some() || f.section.is_some() || f.conv.is_some() then return false
     if f.variadic || f.ghost || f.variant.is_some() then return false
-    if !f.requires.is_empty() || !f.ensures.is_empty() || !f.olds.is_empty() then return false
+    // **A contract runs in the entry, so it must leave the caller's storage as it found it**: the
+    // ordinary entry is handed the place's value at the call, the place entry answers its address
+    // after the clauses ran, and the two agree only where no clause can write. So a function carrying
+    // clauses is given a place entry only where it is inert, its clauses judged as its body is.
+    if has_contract(f) && !e.inert.has(f.name) then return false
     if !f.body.stmts.is_empty() || f.body.result.is_none() then return false
     if no_value(f.ret_ty) || zero_sized(f.ret_ty) then return false
 
@@ -134,6 +138,8 @@ private place_candidate(e: *Emit, f: TFunc, k: usize) -> bool
 
     !zero_sized(f.params[k].1)
 end place_candidate
+
+private has_contract(f: TFunc) -> bool = !f.requires.is_empty() || !f.ensures.is_empty() || !f.olds.is_empty()
 
 private one_root(name: string) -> Buf[string]
     var out: Buf[string] = buf()
@@ -463,14 +469,43 @@ gen_place_entry(e: *Emit, target: string)
                 emit(e, InStore(lty(e, p.1), param, slot, AccPlain, None))
         end if
 
+    place_requires(e, f)
+
     var env: Buf[(string, Val)] = buf()
 
     env.push((f.params[c.1].0, VReg(s"${f.params[c.1].0}.addr")))
 
     val at = place_at(e, f.body.result.unwrap(), env)
 
+    place_ensures(e, f, at)
+    release_all(e)
     emit_term(e, InRet(Some(LPtr), Some(at)))
 end gen_place_entry
+
+// **The clauses run in the place entry as in the ordinary one** (`gen_function`): each `require` on
+// entry, then each `old` snapshot into a slot of its own, given back on the way out. The place
+// parameter is read through the caller's storage, which is the value the ordinary entry is handed.
+private place_requires(e: *Emit, f: TFunc)
+    for item in f.requires
+        if !ghostly(e, item.cond) then emit_contract(e, item.cond, "require", item.msg)
+
+    snapshot_olds(e, f)
+end place_requires
+
+// Each `ensure`, over the value the place holds, read out of it and never counted: the check takes no
+// count of the answer and gives none back, as the ordinary entry's check of its answer does not.
+private place_ensures(e: *Emit, f: TFunc, at: Val)
+    for item in f.ensures
+        if !ghostly(e, item.cond) then e.ensures.push(item)
+
+    if e.ensures.is_empty() then return
+
+    val v = fresh_reg(e)
+
+    emit(e, InLoad(v, lty(e, f.ret_ty), at, AccPlain, None))
+    emit_ensures(e, Some(v))
+    e.ensures.clear()
+end place_ensures
 
 private env_get(env: Buf[(string, Val)], name: string) -> Val
     var i = env.len()

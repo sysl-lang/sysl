@@ -5385,8 +5385,11 @@ there**: a place of a parameter (a field, an element of a fixed array or of a he
 `match` binds where every other arm ends the program, or another such method's answer), or a value
 built on the spot out of references read from it ("+0"). It keeps the ordinary call where some path
 answers a reference made there, where the body may release or write what it answers, and where no body
-is in sight. So `quad(self) -> Kids = self.kids.unwrap()` costs what `n.kids match Some(q) -> …`
-costs: no count at all. A generic is decided per instance. In a program, which sees every closure and
+is in sight. A contract does not change it: the clauses run in that call as in the ordinary one, each
+`require` on entry and each `ensure` over the answer where it lies, with the same report when one
+fails; a clause is judged as the body is, so one that may write or release keeps the ordinary call.
+So `quad(self) -> Kids = self.kids.unwrap()` costs what `n.kids match Some(q) -> …` costs: no count
+at all. A generic is decided per instance. In a program, which sees every closure and
 trait object it makes, a call through a closure or a trait object's table answers what each function
 the program put at that type answers, and is borrowed only where every one of them is; a library, or
 a call through a C function pointer, has no body in sight. **Where every one of them answers so and
