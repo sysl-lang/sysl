@@ -330,11 +330,8 @@ print("before")
 assert_ne("x", "x")
 ```
 
-```output trap
-before
-```
-
-and standard error says `panic: got "x", want anything else`, with the message ahead of it where one
+A failing call stops the program with status 134 (`abort`'s, as every panic does), after printing
+`before`; standard error says `panic: got "x", want anything else`, with the message ahead of it where one
 was given.
 
 `assert_slice_eq` earns a name of its own, and it is worth being exact about what for now that
