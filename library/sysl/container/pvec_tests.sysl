@@ -339,6 +339,108 @@ pvc_both_ends()
     assert_eq(v.iter().map((x) -> x / 3).filter((x) -> x % 2 == 0).count(), 50)
 end pvc_both_ends
 
+// What the front of a walk yields after `back` steps from the back, then the front steps `front`
+// times, then the back steps again `again` times, and the front runs out.
+private pvc_ends(n: usize, back: usize, front: usize, again: usize) -> Buf[int]
+    val v: PVec[int] = pvc_built_by_push_mut(n)
+    var c = v.iter()
+    val out: Buf[int] = buf()
+
+    for _ in 0..<back do c.next_back()
+    for _ in 0..<front
+        c.next() match
+            Some(x) -> out.push(x / 3)
+            None -> ()
+
+    for _ in 0..<again do c.next_back()
+
+    loop
+        c.next() match
+            Some(x) -> out.push(x / 3)
+            None -> break
+
+    assert_eq(c.next(), None)
+    assert_eq(c.next_back(), None)
+    out
+end pvc_ends
+
+private pvc_run(from: int, to: int) -> Buf[int]
+    val out: Buf[int] = buf()
+
+    for i in from..<to do out.push(i)
+    out
+
+@test("the front never yields what the back took: before its leaf is read, inside it, and at a leaf's edge")
+pvc_front_meets_back()
+    // The back first, ending inside the front's first leaf, at its edge, and in a later leaf.
+    assert_eq(pvc_ends(40, 30, 0, 0), pvc_run(0, 10))
+    assert_eq(pvc_ends(64, 32, 0, 0), pvc_run(0, 32))
+    assert_eq(pvc_ends(1025, 1000, 0, 0), pvc_run(0, 25))
+    // The front's leaf already read, then the back comes into it: the rest of that leaf is cut short.
+    assert_eq(pvc_ends(40, 0, 1, 30), pvc_run(0, 10))
+    assert_eq(pvc_ends(33, 0, 5, 23), pvc_run(0, 10))
+    assert_eq(pvc_ends(64, 0, 31, 32), pvc_run(0, 32))
+    assert_eq(pvc_ends(64, 0, 32, 32), pvc_run(0, 32))
+    assert_eq(pvc_ends(1025, 0, 3, 1022), pvc_run(0, 3))
+    // The back takes everything the front had not reached; and everything.
+    assert_eq(pvc_ends(33, 0, 33, 0), pvc_run(0, 33))
+    assert_eq(pvc_ends(33, 0, 32, 1), pvc_run(0, 32))
+    assert_eq(pvc_ends(32, 32, 0, 0), pvc_run(0, 0))
+    assert_eq(pvc_ends(1, 0, 0, 1), pvc_run(0, 0))
+    assert_eq(pvc_ends(0, 1, 1, 1), pvc_run(0, 0))
+end pvc_front_meets_back
+
+@test("a walk reads the version it started from while new versions are made from it, in place and copied")
+pvc_walk_kept_version()
+    val sizes: [5]usize = [1, 32, 33, 1024, 1025]
+
+    for n in sizes
+        val v: PVec[int] = pvc_built_by_push_mut(n)
+        var c = v.iter()
+        var w = v
+        var at = 0
+
+        // Part of a leaf read, then every element of a second version written in place and the
+        // version grown, before the walk goes on.
+        for _ in 0..<(n / 2)
+            c.next() match
+                Some(x) ->
+                    assert_eq(x, at * 3)
+                    at += 1
+                None -> ()
+
+        for i in 0..<n do w.set_mut(i, -1)
+        w.push_mut(-1)
+
+        val u = v.set(n - 1, -2)
+
+        loop
+            c.next() match
+                Some(x) ->
+                    assert_eq(x, at * 3, s"element $at of $n")
+                    at += 1
+                None -> break
+
+        assert_eq(at, int(n))
+        assert_eq(w[n - 1], -1)
+        assert_eq(u[n - 1], -2)
+        pvc_check(v, n)
+end pvc_walk_kept_version
+
+@test("a walk's size hint counts what is left from either end, across leaves")
+pvc_walk_size_hint()
+    val v: PVec[int] = pvc_built_by_push_mut(70)
+    var c = v.iter()
+
+    assert_eq(c.size_hint(), (70, Some(70)))
+
+    for _ in 0..<33 do c.next()
+    for _ in 0..<5 do c.next_back()
+
+    assert_eq(c.size_hint(), (32, Some(32)))
+    assert_eq(c.count(), 32)
+end pvc_walk_size_hint
+
 // A value whose letting go is written down: `log` is one buffer every `PvcSeen` of a test shares.
 private struct PvcSeen
     id: int
