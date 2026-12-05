@@ -58,6 +58,7 @@ struct PVec[T, count K = plain]
     /** The `i`th element, or `None` where there is none -- `i` at or past the length, or negative. The
      * total form of `v[i]`, which traps; `i` may be any integer type.
      */
+    @inline
     get[I: Integer](self, i: I) -> Option[T]
         if i < 0 || u128(i) >= u128(self.n) then return None
 
@@ -264,6 +265,7 @@ struct PVec[T, count K = plain]
     private tail_start(self) -> usize = self.n - self.tail_len()
 
     // A read descends through lent receivers, so it takes no count on the way down.
+    @inline
     private read(self, i: usize) -> T
         val start = self.tail_start()
 
@@ -567,26 +569,47 @@ struct PVecCursor[T, count K]
     private at: usize
     private stop: usize
     private front: Option[&K PLeaf[T, K]]
-    private front_base: usize
+    // Where `front` stops serving the front: the end of its leaf, or `stop` where that is sooner.
+    private front_end: usize
     private back: Option[&K PLeaf[T, K]]
     private back_base: usize
+
+// The leaf holding element `i` of a vector of `n` whose root, shift and tail these are. It takes the
+// fields rather than the vector, so a cursor's own storage is never handed to a call and the loop
+// stepping it can keep it in registers.
+@noinline
+private leaf_holding[T, count K](root: Option[&K PBranch[T, K]], shift: usize, tail: Option[&K PLeaf[T, K]], n: usize, i: usize) -> &K PLeaf[T, K]
+    if i >= n - (((n - 1) & 31) + 1) then return tail.unwrap()
+
+    root match
+        Some(r) -> r.leaf(i, shift)
+        None -> index_past(i, n)
 
 impl[T, count K] Iterate for PVecCursor[T, K]
     type Item = T
 
+    // Within the front's leaf a step is one compare and one load, and the trie is descended once a
+    // leaf. `front` is `Some` wherever `at < front_end`: `front_end` starts at 0 and is raised only
+    // beside `front`.
+    @inline
     next(*self) -> Option[T]
-        if self.at >= self.stop then return None
-
         val i = self.at
-        val base = i - (i & 31)
 
-        if self.front.is_none() || self.front_base != base
-            self.front = Some(self.v.leaf_at(i))
-            self.front_base = base
+        if i >= self.front_end
+            if i >= self.stop then return None
 
-        self.at += 1
+            val leaf = leaf_holding(self.v.root, self.v.shift, self.v.tail, self.v.n, i)
+            val x = leaf.items[i & 31]
+            val end = i - (i & 31) + 32
+
+            self.front = Some(leaf)
+            self.front_end = if end < self.stop then end else self.stop
+            self.at = i + 1
+            return Some(x)
+
+        self.at = i + 1
         self.front match
-            Some(l) -> Some(l.items[i - base])
+            Some(l) -> Some(l.items[i & 31])
             None -> None
     end next
 
@@ -597,6 +620,7 @@ impl[T, count K] Back for PVecCursor[T, K]
         if self.at >= self.stop then return None
 
         self.stop -= 1
+        if self.front_end > self.stop then self.front_end = self.stop
 
         val i = self.stop
         val base = i - (i & 31)
@@ -613,6 +637,7 @@ impl[T, count K] Back for PVecCursor[T, K]
 /** `v[i]` reads the `i`th element, and an `i` past the end stops the program. */
 impl[T, count K] Index[usize, T] for PVec[T, K]
     @track_caller
+    @inline
     index(self, i: usize) -> T
         if i >= self.n then index_past(i, self.n)
         self.read(i)
