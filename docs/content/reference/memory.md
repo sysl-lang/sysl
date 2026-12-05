@@ -2971,7 +2971,8 @@ acquire`, or an acquire load under `-fsanitize=thread`, which does not model a s
 
 A closure erased into a `&sync Fn` is asked about what it captures **and about the module storage it
 reaches**, however many calls down. What may be reached is what may be captured, less a string: a
-scalar, an `Atomic`, a `&sync T`, a raw pointer, `@thread_local` storage, and a `val` laid down as
+scalar, an `Atomic`, a `&sync T`, a raw pointer, a
+[`*sync Fn`](/reference/expressions/#a-sync-fn-crosses) (never a `*Fn`), `@thread_local` storage, and a `val` laid down as
 constant data (a `val` over a slice literal is one; a `val` over a call is not, and a `[]T` without
 `const` is writable). A string in module storage is refused where a captured one is not, because
 [nothing copies it](#a-string-crosses-into-a-shared-object) on the way. An interrupt handler — the `interrupt` convention, or
@@ -3334,9 +3335,9 @@ type.) `Share` is `Send` and more.
 
 | type | `Send` | `Share` |
 |---|---|---|
-| a scalar, a `*T`, a `&sync T`, a `Frozen[T]` of members, a `Mutex[T]` | yes | yes |
+| a scalar, a `*T`, a `&sync T`, a `*sync Fn`, a `Frozen[T]` of members, a `Mutex[T]` | yes | yes |
 | a `string`, a `[]T` of members | yes | no |
-| a `&T`, a `weak T`, a `Buf[T]` | no | no |
+| a `&T`, a `weak T`, a `Buf[T]`, a `*Fn` | no | no |
 | an array, a tuple, a struct or an enum | where every part is | where every part is |
 
 **The membership is the compiler's, and it is the crossing check's own answer** — one rule, so a type
@@ -3383,8 +3384,8 @@ print(relay(1))
 
 **`@unchecked(Send)` and `@unchecked(Share)` above a struct are the program's promise** where the
 fields do not show it — a struct whose own members keep a `&T` to one domain at a time. The walk takes
-the promise in place of the fields, for every check that asks: a bound, a `&sync T`, a `@crossing`
-parameter, a capture. It is held to `@guards`' rule: every field the walk would refuse is `private`,
+the promise in place of the fields' own structure, for every check that asks: a bound, a `&sync T`, a
+`@crossing` parameter, a capture. It is held to `@guards`' rule: every field the walk would refuse is `private`,
 so the members are the only way to it. `@unchecked(Share)` also promises that the struct's writes
 are synchronised, which lets its fields be [written through a `&sync`](#sync-t-t-and-t); no field
 shows that, so it is never redundant. An `@unchecked(Send)` the fields already keep is refused, and so
@@ -3424,6 +3425,54 @@ print(1)
 
 ```error
 '@unchecked(Send)' promises that 'Leaky''s own members keep its 'c' safe across a concurrency domain, and a field visible beyond this file is a way round them — declare it 'private'
+```
+
+**A promise vouches for what its author can see, and a type parameter is not that.** Where a field
+mentions one — `item: T`, `[32]T`, `Option[&K Node[T, K]]`, even a `*T` — the type an instance puts
+there is its user's, so the walk asks it, at each instance, what the promise asks of the parameter:
+`Share` under `@unchecked(Share)`, `Send` under `@unchecked(Send)`. A `count` or value parameter is
+not a type and is asked nothing. `Leaf[int, sync]` and `Leaf[&sync Cell, sync]` are shared;
+`Leaf[&Cell, sync]` is refused as a struct without the promise would be:
+
+```sysl
+struct Cell
+    n: int
+
+@unchecked(Share)
+struct Leaf[T, count K]
+    private item: T
+
+    get(self) -> T = self.item
+
+val s: &sync Leaf[&Cell, sync] = Leaf(Cell(1))
+
+print(s.get().n)
+```
+
+```error
+'&sync Leaf[&Cell, sync]' may be reached from two domains at once, so every count inside it has to be atomic — but its 'item' reaches a '&Cell', whose count is not. Hold it as a '&sync Cell'
+```
+
+**A promise that needs less of a parameter says so**, naming it: `@unchecked(Share, T: Send)`, and as
+many as it has (`@unchecked(Share, T: Send, U: Share)`). The library's `Channel[T]` is one: a value
+in it is handed over, never reached from two domains at once, so a `&sync Channel[[]u8]` is shared
+while `[]u8` is not `Share`. A name the struct does not declare as a type parameter is refused, and so
+is a trait other than `Send` and `Share`.
+
+```sysl
+import sysl.threads.*
+
+var bytes: [3]u8 = [1, 2, 3]
+var slots: [2][]u8 = [[]; 2]
+val ch: &sync Channel[[]u8] = channel(slots[..])
+
+scope((s) -> s.spawn(() -> print(ch.try_send(bytes[..]))))
+print(ch.try_receive())
+```
+
+```output
+true
+Some([1, 2, 3])
 ```
 
 ## Places

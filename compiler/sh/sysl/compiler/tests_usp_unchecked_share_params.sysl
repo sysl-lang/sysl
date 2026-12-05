@@ -1,0 +1,417 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+
+// **`@unchecked(Send)` / `@unchecked(Share)` vouch for a struct's own fields, never for its type
+// parameters** (`reference/memory.md § Send and Share`, `promises.sysl`'s `promise_asks`). Where a
+// field mentions a type parameter, the type an instance puts there is asked what the promise asks of
+// the parameter: `Share` under `@unchecked(Share)`, `Send` under `@unchecked(Send)`, or what
+// `@unchecked(Share, T: Send)` names.
+//
+// Axes and cells. How the field mentions the parameter: bare (`item: T`), inside an array and beside
+// a self-reference through a count parameter (`[2]T`, `Option[&K Node[T, K]]`), through a raw
+// pointer (`*T`, mentioned, so asked), not at all (a concrete `&Cell` or `*Cell`, covered by the
+// promise). Which promise: `Share`, `Send`, `Share` naming `T: Send`, `Send` naming `T: Share`.
+// Where it is asked: a `&sync` formed, a bound (`T: Share` / `T: Send`), a `&sync` formed in a
+// generic body at its instance, a scoped thread sharing it at run time. Parameters: one, two (one
+// fine, one not), a count parameter (asked nothing). The naming refusals: an unknown parameter, a
+// count parameter, a trait that is not `Send`/`Share`, a parameter named twice, a name with no
+// promise. The library's `Channel[T]` (`T: Send`) at a view and a string, run across threads.
+// Skipped: an enum (a promise marks a struct only, refused elsewhere); a guarded field mentioning
+// the parameter (`@guards` leaves the field out of every walk, and of the asks with it).
+
+private usp_ready() -> bool = std_root().is_ok() && clang_available()
+
+private usp_run(text: string) -> (Status, string, string)
+    val root = make_temp_dir("sysl-usp").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, "0", Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (Status.Exited(-1), "", failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> (Status.Exited(-1), "", "the program that was built could not be run")
+        Ok(out) -> (out.status, out.text, out.err.unwrap_or(""))
+end usp_run
+
+private usp_prints(text: string, printed: string)
+    if !usp_ready() then return
+
+    val (state, out, err) = usp_run(text)
+
+    assert_eq(err, "")
+    assert_eq(out, printed)
+    assert(state == Status.Exited(0), s"stopped with $state")
+end usp_prints
+
+// Refused with exactly one error, which says `message`.
+private usp_refused(text: string, message: string)
+    if !usp_ready() then return
+
+    val (_, _, err) = usp_run(text)
+
+    assert(err.contains(s"error: $message"), s"expected\n$message\nin\n$err")
+    assert_eq(err.count_of("error: "), 1)
+end usp_refused
+
+private val usp_types: string = raw"""
+    import sysl.threads.scope
+
+    needs_send[T: Send](x: T) -> int = 1
+    needs_share[T: Share](x: T) -> int = 2
+
+    struct Cell
+        n: int
+
+    @unchecked(Share)
+    struct Leaf[T, count K]
+        private item: T
+
+        get(self) -> T = self.item
+    """
+
+private val usp_cell_count: string =
+    "may be reached from two domains at once, so every count inside it has to be atomic — but its "
+
+// -- one parameter, bare -------------------------------------------------------------------------
+
+@test("a promised struct at an element whose count is ordinary is refused, as one without the promise is")
+usp_leaf_refused()
+    usp_refused(usp_types + raw"""
+        val c: &Cell = Cell(1)
+        val s: &sync Leaf[&Cell, sync] = Leaf(c)
+
+        scope((sc) -> sc.spawn(() -> print(s.get().n)))
+        """, "'&sync Leaf[&Cell, sync]' " + usp_cell_count +
+             "'item' reaches a '&Cell', whose count is not. Hold it as a '&sync Cell'")
+
+@test("the same struct at a scalar and at a '&sync' element is shared, and runs across threads")
+usp_leaf_shared()
+    usp_prints(usp_types + raw"""
+        val a: &sync Leaf[int, sync] = Leaf(4)
+        val b: &sync Leaf[&sync Cell, sync] = Leaf(Cell(5))
+
+        scope((sc) -> sc.spawn(() -> print(a.get(), b.get().n)))
+        print(needs_share(Leaf[int, sync](1)))
+        """, "4 5\n2\n")
+
+@test("a bound asks the element too: 'Share' of a promised struct at a '&Cell' is refused")
+usp_leaf_bound_refused()
+    usp_refused(usp_types + raw"""
+        val l: Leaf[&Cell, sync] = Leaf(Cell(1))
+
+        print(needs_share(l))
+        """, "'needs_share' requires its type parameter 'T' to implement 'Share', but Leaf[&Cell, sync] " +
+             "does not — an object of it " + usp_cell_count + "'item' reaches a '&Cell'")
+
+// -- nested ---------------------------------------------------------------------------------------
+
+@test("a parameter inside an array, beside a self-reference through a count parameter, is asked")
+usp_nested_refused()
+    usp_refused(usp_types + raw"""
+        @unchecked(Share)
+        struct Node[T, count K]
+            private items: [2]T
+            private next: Option[&K Node[T, K]]
+
+        val c: &Cell = Cell(1)
+        val n: &sync Node[&Cell, sync] = Node([c, c], None)
+
+        print(1)
+        """, "'&sync Node[&Cell, sync]' " + usp_cell_count + "'items' reaches a '&Cell'")
+
+@test("the same node at a scalar is shared, its count parameter asked nothing")
+usp_nested_shared()
+    usp_prints(usp_types + raw"""
+        @unchecked(Share)
+        struct Node[T, count K]
+            private items: [2]T
+            private next: Option[&K Node[T, K]]
+
+            first(self) -> T = self.items[0]
+
+        val none: Option[&sync Node[int, sync]] = None
+        val tail: &sync Node[int, sync] = Node([1, 2], none)
+        val n: &sync Node[int, sync] = Node([3, 4], Some(tail))
+
+        scope((sc) -> sc.spawn(() -> print(n.first())))
+        """, "3\n")
+
+@test("a count parameter alone is asked nothing: a promised holder of a '&K Cell' is shared at either kind")
+usp_count_parameter_unasked()
+    usp_prints(usp_types + raw"""
+        @unchecked(Share)
+        struct Holder[count K]
+            private c: &K Cell
+
+            get(self) -> int = self.c.n
+
+        val p: &sync Holder[plain] = Holder(Cell(7))
+        val s: &sync Holder[sync] = Holder(Cell(8))
+
+        scope((sc) -> sc.spawn(() -> print(p.get(), s.get())))
+        """, "7 8\n")
+
+// -- two parameters -------------------------------------------------------------------------------
+
+@test("of two parameters, the one whose argument is in the way is named; with both fine it is shared")
+usp_two_parameters()
+    usp_refused(usp_types + raw"""
+        @unchecked(Share)
+        struct Pair[A, B]
+            private a: A
+            private b: B
+
+        val c: &Cell = Cell(1)
+
+        print(needs_share(Pair(1, c)))
+        """, "'needs_share' requires its type parameter 'T' to implement 'Share', but Pair[int, &Cell] " +
+             "does not — an object of it " + usp_cell_count + "'b' reaches a '&Cell', whose count is not")
+
+    usp_prints(usp_types + raw"""
+        @unchecked(Share)
+        struct Pair[A, B]
+            private a: A
+            private b: B
+
+            first(self) -> A = self.a
+            second(self) -> B = self.b
+
+        val s: &sync Cell = Cell(2)
+        val p: &sync Pair[int, &sync Cell] = Pair(1, s)
+
+        scope((sc) -> sc.spawn(() -> print(p.first() + p.second().n)))
+        """, "3\n")
+
+// -- raw pointers ---------------------------------------------------------------------------------
+
+@test("a parameter reached only through a raw pointer is mentioned, so it is asked")
+usp_raw_pointer_parameter_asked()
+    usp_refused(usp_types + raw"""
+        @unchecked(Share)
+        struct Raw[T]
+            private p: *T
+
+        var c: &Cell = Cell(1)
+
+        print(needs_share(Raw(&c)))
+        """, "'needs_share' requires its type parameter 'T' to implement 'Share', but Raw[&Cell] " +
+             "does not — an object of it " + usp_cell_count + "'p' reaches a '&Cell'")
+
+    usp_prints(usp_types + raw"""
+        @unchecked(Share)
+        struct Raw[T]
+            private p: *T
+
+        var n = 1
+
+        print(needs_share(Raw(&n)))
+        """, "2\n")
+
+@test("a concrete field the promise covers is not asked, a raw pointer's or a reference's")
+usp_concrete_fields_covered()
+    usp_prints(usp_types + raw"""
+        @unchecked(Share)
+        struct Gate[T]
+            private c: &Cell
+            private p: *Cell
+            private item: T
+
+            get(self) -> int = self.c.n + self.item
+
+        var held = Cell(1)
+        val g: &sync Gate[int] = Gate(Cell(6), &held, 1)
+
+        scope((sc) -> sc.spawn(() -> print(g.get())))
+        """, "7\n")
+
+// -- Send -----------------------------------------------------------------------------------------
+
+@test("'@unchecked(Send)' asks its parameter 'Send': a view passes, a '&Cell' is refused, a concrete '&Cell' field is covered")
+usp_send_promise()
+    usp_refused(usp_types + raw"""
+        @unchecked(Send)
+        struct Hand[T]
+            private c: &Cell
+            private item: T
+
+        val c: &Cell = Cell(2)
+
+        print(needs_send(Hand(Cell(1), c)))
+        """, "'needs_send' requires its type parameter 'T' to implement 'Send', but Hand[&Cell] does " +
+             "not — a value of it handed over reaches another concurrency domain, so every count " +
+             "inside it has to be atomic — but its 'item' reaches a '&Cell', whose count is not")
+
+    usp_prints(usp_types + raw"""
+        @unchecked(Send)
+        struct Hand[T]
+            private c: &Cell
+            private item: T
+
+        var mine: [3]u8 = [1, 2, 3]
+
+        print(needs_send(Hand(Cell(1), mine[..])))
+        """, "1\n")
+
+@test("'@unchecked(Send, T: Share)' asks more of 'T' than its promise: a view is refused")
+usp_send_naming_share()
+    usp_refused(usp_types + raw"""
+        @unchecked(Send, T: Share)
+        struct Hand[T]
+            private c: &Cell
+            private item: T
+
+        var mine: [3]u8 = [1, 2, 3]
+
+        print(needs_send(Hand(Cell(1), mine[..])))
+        """, "'needs_send' requires its type parameter 'T' to implement 'Send', but Hand[[]byte] does " +
+             "not — a value of it handed over reaches another concurrency domain, so every count " +
+             "inside it has to be atomic — but its 'item' reaches a '[]byte'")
+
+// -- naming what is asked -------------------------------------------------------------------------
+
+@test("'@unchecked(Share, T: Send)' shares a struct at a view, and still refuses a '&Cell'")
+usp_share_naming_send()
+    usp_prints(usp_types + raw"""
+        @unchecked(Share, T: Send)
+        struct Box1[T]
+            private n: int
+            private item: T
+
+            get(self) -> int = self.n
+
+        var mine: [3]u8 = [1, 2, 3]
+        val b: &sync Box1[[]u8] = Box1(9, mine[..])
+
+        scope((sc) -> sc.spawn(() -> print(b.get())))
+        print(needs_share(Box1(1, "text")))
+        """, "9\n2\n")
+
+    usp_refused(usp_types + raw"""
+        @unchecked(Share, T: Send)
+        struct Box1[T]
+            private item: T
+
+        val c: &Cell = Cell(1)
+
+        print(needs_share(Box1(c)))
+        """, "'needs_share' requires its type parameter 'T' to implement 'Share', but Box1[&Cell] does " +
+             "not — an object of it " + usp_cell_count + "'item' reaches a '&Cell'")
+
+@test("several parameters, each named or each asked the promise's own word")
+usp_several_named()
+    usp_prints(usp_types + raw"""
+        @unchecked(Share, A: Send, B: Share)
+        struct Two[A, B]
+            private a: A
+            private b: B
+
+        var mine: [3]u8 = [1, 2, 3]
+
+        print(needs_share(Two(mine[..], 1)))
+        """, "2\n")
+
+    usp_refused(usp_types + raw"""
+        @unchecked(Share, A: Send, B: Share)
+        struct Two[A, B]
+            private a: A
+            private b: B
+
+        var mine: [3]u8 = [1, 2, 3]
+
+        print(needs_share(Two(1, mine[..])))
+        """, "'needs_share' requires its type parameter 'T' to implement 'Share', but Two[int, []byte] " +
+             "does not — an object of it " + usp_cell_count + "'b' reaches a '[]byte'")
+
+@test("a '&sync' formed in a generic body is asked again at its instance, and the argument that reached it is named")
+usp_through_generic_function()
+    if !usp_ready() then return
+
+    val (_, _, err) = usp_run(usp_types + raw"""
+        share_it[T](x: T) -> int
+            val s: &sync Leaf[T, sync] = Leaf(x)
+            1
+
+        val c: &Cell = Cell(1)
+
+        print(share_it(c))
+        """)
+
+    assert(err.contains("error: '&sync Leaf[&Cell, sync]' " + usp_cell_count + "'item' reaches a '&Cell'"), err)
+    assert(err.contains("error: 'x' of 'share_it' reaches another concurrency domain, so every count inside " +
+                        "it has to be atomic — but it is a '&Cell', whose count is not"), err)
+    assert_eq(err.count_of("error: "), 2)
+
+    usp_prints(usp_types + raw"""
+        share_it[T](x: T) -> T
+            val s: &sync Leaf[T, sync] = Leaf(x)
+            s.get()
+
+        print(share_it(4))
+        """, "4\n")
+
+// -- the library's channel ------------------------------------------------------------------------
+
+@test("a 'Channel' of views and of strings is shared and runs across threads: it asks its element 'Send'")
+usp_channel_of_views()
+    usp_prints(raw"""
+        import sysl.threads.*
+
+        var slots: [2][]u8 = [[]; 2]
+        var words: [2]string = ["", ""]
+        var bytes: [3]u8 = [1, 2, 3]
+        val ch: &sync Channel[[]u8] = channel(slots[..])
+        val wc: &sync Channel[string] = channel(words[..])
+
+        scope((s) -> s.spawn(() -> print(ch.try_send(bytes[..]), wc.try_send("hello"))))
+        print(ch.try_receive(), wc.try_receive())
+        """, "true true\nSome([1, 2, 3]) Some(hello)\n")
+
+@test("a 'Channel' of a '&Cell' is still not shared")
+usp_channel_of_cells_refused()
+    usp_refused(raw"""
+        import sysl.threads.*
+
+        struct Cell
+            n: int
+
+        var slots: [2]&Cell = [Cell(0), Cell(0)]
+        val ch: &sync Channel[&Cell] = channel(slots[..])
+
+        print(1)
+        """, "'&sync Channel[&Cell]' may be reached from two domains at once")
+
+// -- what a promise may name ----------------------------------------------------------------------
+
+@test("a promise naming a parameter the struct does not have, or a count parameter, is refused")
+usp_naming_refused()
+    usp_refused("@unchecked(Share, U: Send)\nstruct A[T]\n    private item: T\n\nprint(1)\n",
+                "'@unchecked(...)' asks 'U: Send', and 'A' has no type parameter 'U'")
+    usp_refused("@unchecked(Share, K: Send)\nstruct B[T, count K]\n    private item: T\n\nprint(1)\n",
+                "'@unchecked(...)' asks 'K: Send', and 'K' is not a type parameter of 'B' but a count " +
+                "or a value, which holds no object to cross")
+
+@test("a promise asking a trait other than 'Send' or 'Share', a parameter twice, or with no promise, is refused")
+usp_asking_refused()
+    usp_refused("@unchecked(Share, T: Copy)\nstruct C[T]\n    private item: T\n\nprint(1)\n",
+                "'@unchecked(...)' asks 'T: Copy', and 'Copy' is nothing a promise can ask of a type " +
+                "parameter — it asks 'T: Send' or 'T: Share'")
+    usp_refused("@unchecked(Share, T: Send, T: Share)\nstruct D[T]\n    private item: T\n\nprint(1)\n",
+                "'@unchecked(...)' says what it asks of 'T' twice")
+    usp_refused("@unchecked(T: Send)\nstruct E[T]\n    private item: T\n\nprint(1)\n",
+                "'@unchecked(...)' says what it asks of a type parameter only beside what it promises — " +
+                "'@unchecked(Share, T: Send)' or '@unchecked(Send, T: Send)'")
+    usp_refused("@unchecked(Share, T: 3)\nstruct F[T]\n    private item: T\n\nprint(1)\n",
+                "'@unchecked(...)' says what it asks of 'T' by naming a trait — 'T: Send' or 'T: Share'")

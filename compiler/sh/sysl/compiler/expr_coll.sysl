@@ -118,16 +118,24 @@ array_literal(cx: &Analyzer, span: Span, elems: Buf[Expr], expected: Option[Type
             cx.an.poison_over_unknown()
             return bad_expr(span)
 
+    var mixed = false
+
     for i in 0..<ts.len()
         val t = texpr_type(ts[i])
 
+        // An element read at the type asked for may stand there as it is without being that type --
+        // a `*sync Fn` where a `*Fn` is asked for -- and the literal is laid out at the type asked.
+        val stands = elem_exp.is_some() && !disagree(t, elem_exp.unwrap())
+
         if t == Never then
             cx.fault(span, s"an array cannot hold ${type_show(t)} values")
+        else if !type_eq(t, texpr_type(ts[0])) && stands then
+            mixed = true
         else if !type_eq(t, texpr_type(ts[0])) then
             cx.fault(span, s"an array literal needs one element type, got " +
                      s"${type_show(texpr_type(ts[0]))} and ${type_show(t)}")
 
-    val settled = settled_element(ts, elem_exp)
+    val settled = if mixed then elem_exp.unwrap() else settled_element(ts, elem_exp)
     val elem_ty = qualified match
         Some(Volatile(inner)) -> if type_eq(settled, *inner) then qualified.unwrap() else settled
         _ -> settled

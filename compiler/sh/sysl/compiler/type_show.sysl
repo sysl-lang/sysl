@@ -160,7 +160,9 @@ private canonical_name(t: Type) -> string = t match
     VaList -> "va_list"
     Never -> "never"
     Unknown -> "?"
-    Ptr(inner, ro, nn) -> s"*${if ro then "const " else ""}${if nn then "nonnull " else ""}${type_show(*inner)}"
+    Ptr(inner, ro, nn) ->
+        s"*${if ro then "const " else ""}${if nn then "nonnull " else ""}" +
+        s"${if sync_callable(*inner) then "sync " else ""}${type_show(*inner)}"
     Ref(inner, sync, kind) ->
         if !kind.is_empty() then s"&${term_text(kind)} ${type_show(*inner)}"
         else s"&${if sync then "sync " else ""}${type_show(*inner)}"
@@ -289,11 +291,39 @@ with_nonnull(marks: Buf[(string, Type)], on: bool) -> Buf[(string, Type)]
     out
 end with_nonnull
 
+// **A `*sync Fn`'s `sync` rides with the callable's marks**, under a name no program can write:
+// `*sync Fn() -> unit` and `*Fn() -> unit` are two types to `type_eq`, while the trait, its table and
+// every symbol stay the one the unmarked type names, so the first stands where the second is asked for
+// as it is (`keeps_within`). It is set only on the trait a pointer reaches (`resolve_type.sysl`'s
+// `resolve_ptr`).
+sync_mark() -> (string, Type) = ("@sync", Unit)
+
+// Whether a pointer's pointee is a callable whose closure was asked about its captures where its
+// address was taken: the `Fn` of a `*sync Fn`.
+sync_callable(inner: Type) -> bool = inner match
+    Trait(_, _, assocs) -> has_mark(assocs, sync_mark().0)
+    _ -> false
+
+// A callable trait with the `sync` mark set, every other mark kept.
+with_sync(t: Type) -> Type = t match
+    Trait(n, args, assocs) ->
+        if has_mark(assocs, sync_mark().0) then return t
+
+        var out: Buf[(string, Type)] = buf()
+
+        for item in assocs
+            out.push(item)
+
+        out.push(sync_mark())
+        Trait(n, args, out)
+    _ -> t
+
 // The mark of a parameter the callable may let out what it reads through, but not keep.
 fn_lets_out_assoc(i: usize) -> (string, Type) = (s"@lets_out:$i", Unit)
 
 // Whether an associated-type entry is a callable's mark rather than a binding.
-is_keeps_assoc(name: string) -> bool = name.starts_with("@keeps:") || name.starts_with("@lets_out:")
+is_keeps_assoc(name: string) -> bool =
+    name.starts_with("@keeps:") || name.starts_with("@lets_out:") || name == sync_mark().0
 
 // Whether a callable's marks say it may keep its parameter at `i`.
 marks_kept(assocs: Buf[(string, Type)], i: usize) -> bool = has_mark(assocs, fn_keeps_assoc(i).0)
@@ -326,7 +356,12 @@ end without_keeps
 // **Whether every parameter `got` marks is marked at least as far in `want`**: unmarked, then
 // `@lets_out`, then `@keeps`. A callable that lets out nothing stands wherever one that may is wanted,
 // and one that only lets out what it reads wherever one that may keep is, never the other way round.
+//
+// **`sync` runs the other way**: a `*sync Fn` promises more than a `*Fn` (what its closure captured
+// was asked about), so it stands where a `*Fn` is wanted, and a `*Fn` never stands for one.
 keeps_within(got: Buf[(string, Type)], want: Buf[(string, Type)]) -> bool
+    if has_mark(want, sync_mark().0) && !has_mark(got, sync_mark().0) then return false
+
     for item in got
         if item.0.starts_with("@keeps:")
             if !has_mark(want, item.0) then return false
@@ -510,7 +545,10 @@ mangle(t: Type) -> string = t match
     Pack(es) -> s"pk${es.len()}.${mangle_list(es)}"
     Slice(elem, ro) -> if ro then s"constslice.${mangle(*elem)}" else s"slice.${mangle(*elem)}"
     Volatile(inner) -> s"volatile.${mangle(*inner)}"
-    Trait(n, args, assocs) -> s"${marks_prefix(assocs)}${mangled(n, args)}"
+    // **A `*sync Fn` is named apart**, so a generic instantiated at it and at a `*Fn` is two
+    // instances, each answering the type it was asked at; the two tables it reaches are alike.
+    Trait(n, args, assocs) ->
+        s"${if has_mark(assocs, sync_mark().0) then "syncfn." else ""}${marks_prefix(assocs)}${mangled(n, args)}"
     // A function pointer that is never null is named apart, as its `Option` is laid out apart.
     CFn(ps, r, marks) ->
         s"${marks_prefix(marks)}${if marks_nonnull(marks) then "nn." else ""}${cfn_mangle(ps, *r)}"
@@ -538,7 +576,7 @@ private marks_prefix(marks: Buf[(string, Type)]) -> string
     var any = false
 
     for item in marks
-        if item.0 == nonnull_mark().0 then continue
+        if item.0 != abandons_mark().0 && !is_keeps_assoc(item.0) then continue
 
         b.push(if any then "_" else "marks.")
         any = true

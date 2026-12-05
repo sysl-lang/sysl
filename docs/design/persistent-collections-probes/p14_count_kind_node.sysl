@@ -1,0 +1,70 @@
+// Node shape check: children as a dense live prefix of a [4]&K slot array (empty slots past it),
+// items in an Inline, one declaration for both kinds, asked and written in place, read by threads.
+
+import sysl.container.ring.{Inline, inline}
+import sysl.threads.scope
+
+@unchecked(Share)
+struct Node[T, count K]
+    private kids: [4]&K Node[T, K]
+    private live: usize
+    private items: Inline[T, 4]
+
+    add_kid(*self, k: &K Node[T, K])
+        slot_put(&self.kids[self.live], k)
+        self.live += 1
+
+    push_item(*self, x: T) = self.items.push(x)
+
+    sum(self, f: T -> int) -> int
+        var s = 0
+
+        for x in self.items do s += f(x)
+        for i in 0..<self.live do s += self.kids[i].sum(f)
+        s
+
+    // in place at count one, copied otherwise
+    bump_first(*self, x: T)
+        if !self.kids[0].is_unique()
+            self.kids[0] = copy(self.kids[0])
+            print("copied")
+        self.kids[0].push_item(x)
+
+copy[T, count K](n: &K Node[T, K]) -> &K Node[T, K]
+    val out: &K Node[T, K] = empty()
+
+    for i in 0..<n.live do out.add_kid(n.kids[i])
+    for x in n.items do out.push_item(x)
+    out
+
+empty[T, count K]() -> &K Node[T, K]
+    var n: Node[T, K] = slot_empty()
+
+    n.live = 0
+    n.items = inline()
+    n
+
+main()
+    val leaf: &sync Node[int, sync] = empty()
+
+    leaf.push_item(1)
+
+    var root: &sync Node[int, sync] = empty()
+
+    root.add_kid(leaf)
+    root.bump_first(2)
+
+    val r = root
+
+    val total = scope((s) ->
+        val a = s.spawn(() -> r.sum((x) -> x))
+        val b = s.spawn(() -> r.sum((x) -> x * 10))
+
+        a.join() + b.join())
+
+    print(total)
+
+    var p: &Node[&Node[int, plain], plain] = empty()
+
+    p.push_item(empty())
+    print(p.sum((x) -> 1))
