@@ -1,0 +1,460 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+import sysl.text.Search
+
+// **A function answering an aggregate from more than one place answers it from one block**
+// (`emit_ret_join.sysl`), so a `for` over an `@inline` cursor whose `next` answers `Option[T]` from
+// several arms tests no tag per element at `-O2`: every arm's answer threads straight into the loop's
+// body or out of the loop.
+//
+// The axes: the answer (an `Option` of an `int`, a `string`, a `&T` with a `Drop`, a nested enum; a
+// struct; a scalar, which is left alone), how many places answer it (one, several), the loop's form
+// (`for`, `loop` with a `match` of `next()`), how the loop ends (run out, `break`, `None` at once), and
+// the build (-O0, the default level, -O2; the counted heap).
+//
+// A `become` call answering an aggregate keeps its own `ret` beside the joined ones.
+//
+// Cell skipped: an `@export` function's C signature (the join is inside the body, and the thunk
+// `emit_export.sysl` writes around it is untouched).
+
+private var olp_library_cache: Buf[Program] = buf()
+private var olp_library_read: bool = false
+
+private olp_library() -> Buf[Program]
+    if olp_library_read then return olp_library_cache
+
+    olp_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> olp_library_cache = units
+
+    olp_library_cache
+end olp_library
+
+private olp_ready() -> bool
+    if olp_library().is_empty() || !clang_available()
+        print("skipped: the standard module's source or clang is not on this machine")
+        return false
+
+    true
+end olp_ready
+
+// The LLVM text of the whole module a source lowers to.
+private olp_ir(text: string) -> string
+    val parsed = parse(source_of("t.sysl", forms_imported(text)))
+
+    if !parsed.ok() then panic(s"the fixture was refused: ${parsed.first().message}")
+
+    var units: Buf[Program] = buf()
+
+    for item in olp_library()
+        units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+
+    if !done.reported.is_empty() then panic(s"the fixture was refused: ${done.reported[0].diag.message}")
+
+    val whole = program_of(done, "")
+    val promotions = post_analysis_checks(done.an, whole, buf())
+    val said = errors_of(done.an.diagnostics())
+
+    if !said.is_empty() then panic(s"the fixture was refused: ${analysis_report(said)}")
+
+    val kept = prune(strip_tests(whole), program_own(units))
+
+    ir_print_module(codegen_with_gaps(kept, host_target(), promotions).0)
+end olp_ir
+
+// What clang's `-O2` leaves of a program.
+private olp_optimized(text: string) -> string
+    val dir = make_temp_dir("sysl-olp").unwrap()
+    val file = s"$dir/t.ll"
+
+    write_text(file, olp_ir(text)).unwrap()
+
+    val got = capture("clang", ["-O2", "-S", "-emit-llvm", "-o", "-", file], "", [], true).unwrap()
+
+    remove_dir_all(dir).unwrap_or(())
+    assert(got.status.ok(), s"clang refused the emitted IR:\n${got.err.unwrap_or("")}")
+    got.text
+end olp_optimized
+
+// The body of the function whose `define` line holds `name`.
+private olp_body(out: string, name: string) -> string
+    var body = ""
+    var inside = false
+
+    for l in lines_of(out)
+        if !inside && l.starts_with("define") && l.contains(name) then inside = true
+
+        if inside
+            if l == "}" then return body
+
+            body = body + l + "\n"
+        end if
+
+    body
+end olp_body
+
+private olp_count(body: string, part: string) -> int
+    var n = 0
+
+    for l in lines_of(body)
+        if l.contains(part) then n += 1
+
+    n
+end olp_count
+
+// A cursor whose `next` answers from three places -- run out, the step that refills, the plain step --
+// summed by a `for` and by a `loop` over a `match`.
+private val OlpCursor: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Cur
+        b: Buf[int]
+        at: usize
+        stop: usize
+        lim: usize
+
+    @noinline
+    refill(at: usize, stop: usize) -> usize
+        val e = at - (at & 31) + 32
+        if e < stop then e else stop
+
+    impl Iterate for Cur
+        type Item = int
+
+        @inline
+        next(*self) -> Option[int]
+            val i = self.at
+            if i >= self.lim
+                if i >= self.stop then return None
+                self.lim = refill(i, self.stop)
+                self.at = i + 1
+                return Some(self.b[i] * 2)
+            self.at = i + 1
+            Some(self.b[i])
+
+    @noinline
+    sum_for(b: Buf[int]) -> int
+        var s = 0
+        for x in Cur(b, 0, b.len(), 0) do s +%= x
+        s
+
+    @noinline
+    sum_match(b: Buf[int]) -> int
+        var s = 0
+        var c = Cur(b, 0, b.len(), 0)
+        loop
+            c.next() match
+                Some(x) -> s +%= x
+                None -> break
+        s
+
+    main()
+        val b: Buf[int] = buf()
+        for i in 0..<100 do b.push(i)
+        print(sum_for(b), sum_match(b))
+    """
+
+@test("an Option answered from three places is answered from one block, through one slot")
+olp_one_ret()
+    if !olp_ready() then return
+
+    val next = olp_body(olp_ir(OlpCursor), "@Cur.next(")
+
+    assert_eq(olp_count(next, "ret %"), 1, next)
+    assert(next.contains("ret.join"), next)
+    assert_eq(olp_count(next, "br label %ret.join"), 3, next)
+end olp_one_ret
+
+@test("at -O2 a for over an inlined cursor answering Option tests no tag per element")
+olp_for_threads()
+    if !olp_ready() then return
+
+    val out = olp_optimized(OlpCursor)
+
+    for f in ["sum_for$", "sum_match$"]
+        val body = olp_body(out, f)
+
+        assert(body.contains("refill"), body)
+        assert(!body.contains("Option"), body)
+end olp_for_threads
+
+@test("at -O2 a cursor answering Option[string] from several places leaves no Option in the loop")
+olp_string_threads()
+    if !olp_ready() then return
+
+    val text = raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Words
+            b: Buf[string]
+            at: usize
+
+        impl Iterate for Words
+            type Item = string
+
+            @inline
+            next(*self) -> Option[string]
+                val i = self.at
+                if i >= self.b.len() then return None
+                self.at = i + 1
+                if i % 2 == 0 then return Some(self.b[i])
+                Some("odd")
+
+        @noinline
+        total(b: Buf[string]) -> usize
+            var n: usize = 0
+            for w in Words(b, 0) do n += w.len
+            n
+
+        main()
+            val b: Buf[string] = buf()
+            b.push("ab")
+            b.push("c")
+            print(total(b))
+        """
+    val body = olp_body(olp_optimized(text), "total$")
+
+    assert(!body.contains("phi %\"enum.sysl$Option"), body)
+end olp_string_threads
+
+@test("a scalar answered from several places, and an aggregate answered from one, keep their own ret")
+olp_left_alone()
+    if !olp_ready() then return
+
+    val text = raw"""
+        pick(a: int) -> int
+            if a > 3 then return 1
+            if a < 0 then return 2
+            a
+
+        one(a: int) -> Option[int] = Some(a)
+
+        two(a: int) -> (int, int)
+            if a > 3 then return (a, 1)
+            (a, 2)
+
+        main()
+            print(pick(5), one(2).unwrap(), two(7).1)
+        """
+    val ir = olp_ir(text)
+    val pick = olp_body(ir, "@pick$")
+    val one = olp_body(ir, "@one$")
+    val two = olp_body(ir, "@two$")
+
+    assert(!pick.contains("ret.join"), pick)
+    assert_eq(olp_count(pick, "ret i32"), 3, pick)
+    assert(!one.contains("ret.join"), one)
+    assert_eq(olp_count(two, "ret {") + olp_count(two, "ret %"), 1, two)
+    assert(two.contains("ret.join"), two)
+end olp_left_alone
+
+@test("a become answering an Option keeps its musttail ret, and the other answers are joined")
+olp_become()
+    if !olp_ready() then return
+
+    val text = raw"""
+        walk(n: int, acc: int) -> Option[int]
+            if n < 0 then return None
+            if n == 0 then return Some(acc)
+            become walk(n - 1, acc + n)
+
+        main()
+            print(walk(10, 0).unwrap(), walk(-1, 0).is_none())
+        """
+    val ir = olp_ir(text)
+    val walk = olp_body(ir, "@walk$")
+
+    assert(walk.contains("musttail call"), walk)
+    assert_eq(olp_count(walk, "br label %ret.join"), 2, walk)
+    assert_eq(olp_count(walk, "ret %"), 2, walk)
+    assert_eq(olp_main(text, "0", false).out, "55 true\n")
+end olp_become
+
+private struct OlpRun
+    state: Status
+    out: string
+    err: string
+end OlpRun
+
+private olp_main(body: string, level: string, counted: bool) -> OlpRun
+    val root = make_temp_dir("sysl-olp").unwrap()
+
+    write_text(s"$root/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", body).unwrap()
+
+    val exe = s"$root/built"
+
+    if counted then force_alloc_counting(true)
+
+    val made = build_native_program(root, None, None, level, Some(exe))
+
+    if counted then force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return OlpRun(Status.Exited(-1), "", failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> OlpRun(Status.Exited(-1), "", "the program that was built could not be run")
+        Ok(o) -> OlpRun(o.status, o.text, o.err.unwrap_or(""))
+end olp_main
+
+@test("for over cursors answering Option of an int, a string, a Drop type and a nested enum computes right and leaves the counted heap at zero")
+olp_behaviour()
+    if !std_root().is_ok() || !clang_available() then return
+
+    val text = raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Res
+            n: int
+
+        var made = 0
+        var gone = 0
+
+        impl Drop for Res
+            drop(self)
+                gone += 1
+
+        mk(n: int) -> &Res
+            made += 1
+            Res(n)
+
+        enum Shape
+            Dot
+            Line(len: int)
+            Named(name: string)
+
+        struct Ints
+            at: int
+            stop: int
+
+        impl Iterate for Ints
+            type Item = int
+
+            @inline
+            next(*self) -> Option[int]
+                if self.at >= self.stop then return None
+                val i = self.at
+                self.at = i + 1
+                if i % 3 == 0 then return Some(-i)
+                Some(i)
+
+        struct Strs
+            at: int
+            stop: int
+
+        impl Iterate for Strs
+            type Item = string
+
+            @inline
+            next(*self) -> Option[string]
+                if self.at >= self.stop then return None
+                val i = self.at
+                self.at = i + 1
+                if i % 2 == 0 then return Some(s"s$i")
+                Some("odd")
+
+        struct Ress
+            b: Buf[&Res]
+            at: usize
+
+        impl Iterate for Ress
+            type Item = &Res
+
+            @inline
+            next(*self) -> Option[&Res]
+                val i = self.at
+                if i >= self.b.len() then return None
+                self.at = i + 1
+                if i == 1 then return Some(mk(100))
+                Some(self.b[i])
+
+        struct Shapes
+            at: int
+
+        impl Iterate for Shapes
+            type Item = Shape
+
+            @inline
+            next(*self) -> Option[Shape]
+                val i = self.at
+                self.at = i + 1
+                if i >= 4 then return None
+                if i == 0 then return Some(Shape.Dot)
+                if i == 1 then return Some(Shape.Named(s"n$i"))
+                Some(Shape.Line(i))
+
+        run()
+            var s = 0
+            for x in Ints(0, 10) do s += x
+            var t = 0
+            for x in Ints(0, 10)
+                if x > 4 then break
+                t += x
+            var u = 0
+            for _ in Ints(5, 5) do u += 1
+            var w = 0
+            var c = Ints(0, 7)
+            loop
+                c.next() match
+                    Some(x) -> w += x
+                    None -> break
+            print(s, t, u, w)
+
+            var text = ""
+            for x in Strs(0, 5) do text = text + x + ","
+            for x in Strs(0, 9)
+                if x == "s4" then break
+                text = text + x + ";"
+            print(text)
+
+            val rs: Buf[&Res] = buf()
+            for i in 0..<4 do rs.push(mk(i))
+            var r = 0
+            for x in Ress(rs, 0) do r += x.n
+            for x in Ress(rs, 0)
+                if x.n == 100 then break
+            print(r)
+
+            var shapes = ""
+            for sh in Shapes(0)
+                val piece = sh match
+                    Shape.Dot -> "dot "
+                    Shape.Line(n) -> s"line$n "
+                    Shape.Named(n) -> n + " "
+                shapes = shapes + piece
+            for sh in Shapes(9) do shapes = shapes + "never"
+            print(shapes)
+
+        main()
+            run()
+            print(made == gone)
+        """
+    val want = "9 4 0 3\ns0,odd,s2,odd,s4,s0;odd;s2;odd;\n105\ndot n1 line2 line3 \ntrue\n"
+
+    for level in ["0", DefaultOptimization, "2"]
+        val ran = olp_main(text, level, true)
+
+        assert_eq(ran.out, want, ran.err)
+        assert_eq(alloc_count_reported(ran.err), 0)
+end olp_behaviour

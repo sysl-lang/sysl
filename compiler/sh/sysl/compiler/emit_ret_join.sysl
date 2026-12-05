@@ -1,0 +1,81 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **A function answering an aggregate from more than one place answers it from ONE block, through a
+// slot.**
+//
+// Each `return` and each arm that ends a body writes its own `ret`. Where the answer is an aggregate
+// -- an `Option[T]`, any data enum, a struct, a tuple -- LLVM merges those `ret`s into one, and the
+// merge is a `phi` of the whole aggregate. Inlined into a caller that asks the answer's tag, that
+// `phi` stays whole: LLVM splits neither it nor the test of the tag read out of it, so a `for` over an
+// `@inline` cursor tests `Some` or `None` once per element although every path through `next` already
+// knew which it was answering.
+//
+// So each such `ret` becomes a store of its value into one slot and a branch to a block that loads
+// the slot and returns it. That is the shape clang gives C: the slot is promoted field by field, the
+// tag becomes a `phi` of constants, and the caller's test of it is threaded away into the arms that
+// produced each answer. The signature is untouched, so nothing at a C boundary changes.
+//
+// A `ret` that follows a `musttail` call stays where it is: such a call must be followed by its
+// `ret`. A function with one value-returning `ret`, or answering a scalar, is left as it was.
+join_returns(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
+    if blocks.is_empty() then return blocks
+
+    var ty: Option[LType] = None
+    var joinable = 0
+
+    for b in blocks
+        joinable_ret(b) match
+            Some(t) ->
+                if !is_aggregate_ret(t) then return blocks
+                ty = Some(t)
+                joinable += 1
+            None -> ()
+
+    if joinable < 2 then return blocks
+
+    val t = ty.unwrap()
+    val slot = fresh_reg(e)
+    val join = fresh_label(e, "ret.join")
+    val answer = fresh_reg(e)
+    var out: Buf[IrBlock] = buf()
+
+    for i in 0..<blocks.len()
+        val b = blocks[i]
+        var instrs: Buf[Inst] = buf()
+
+        if i == 0 then instrs.push(InAlloca(slot, t, None))
+
+        for inst in b.instrs
+            instrs.push(inst)
+
+        if joinable_ret(b).is_some()
+            b.terminator match
+                Some(InRet(_, Some(v))) -> instrs.push(InStore(t, v, slot, AccPlain, None))
+                _ -> ()
+            out.push(IrBlock(b.label, instrs, Some(InBr(join))))
+        else
+            out.push(IrBlock(b.label, instrs, b.terminator))
+
+    var tail: Buf[Inst] = buf()
+
+    tail.push(InLoad(answer, t, slot, AccPlain, None))
+    out.push(IrBlock(join, tail, Some(InRet(Some(t), Some(answer)))))
+    out
+end join_returns
+
+// The type a block returns a value of, where its `ret` may be moved: one with a value, not after a
+// `musttail` call.
+private joinable_ret(b: IrBlock) -> Option[LType] = b.terminator match
+    Some(InRet(Some(t), Some(_))) ->
+        if !b.instrs.is_empty() && after_must_tail(b.instrs[b.instrs.len() - 1]) then None else Some(t)
+    _ -> None
+
+private after_must_tail(i: Inst) -> bool = i match
+    InCall(_, _, _, _, _, _, _, must) -> must
+    _ -> false
+
+private is_aggregate_ret(t: LType) -> bool = t match
+    LNamed(_) | LStruct(_) | LPackedStruct(_) | LArr(_, _) -> true
+    _ -> false
