@@ -70,10 +70,11 @@ private share_walk(t: Type, path: Buf[string], holder: Option[Type],
                    laid: bool, copied: bool, named: bool,
                    formed: bool = false) -> Option[Unshareable] = t match
     Ref(_, sync, _) -> if sync || laid then None else Some(Unshareable(path, t, holder))
-    // **A `*Fn` is a safe callable, not the raw tier**: a call through it runs a closure that may
-    // have captured an ordinary count, so it crosses only as a `*sync Fn`, whose closure was asked
-    // about its captures where its address was taken (`erase.sysl`'s `erase`).
-    Ptr(inner, _, _) -> if unsynced_callable(*inner) then Some(Unshareable(path, t, holder)) else None
+    // **A `*Trait` is a safe object, not the raw tier**: a call through it runs a member over a value
+    // -- a closure's captures, a struct's fields -- that may hold an ordinary count, so it crosses
+    // only as a `*sync Trait`, whose pointee was asked where its address was taken (`erase.sysl`'s
+    // `erase`). A `*T` to a type the program names is the raw tier, and promises nothing.
+    Ptr(inner, _, _) -> if unsynced_object(*inner) then Some(Unshareable(path, t, holder)) else None
     Weak(_) -> if laid then None else Some(Unshareable(path, t, holder))
     Slice(elem, read_only) ->
         if copied then share_walk(*elem, path, holder, false, true, named)
@@ -115,8 +116,8 @@ private share_walk(t: Type, path: Buf[string], holder: Option[Type],
         // the length of the lend, so every count change on it is atomic until the scope has joined it
         // (`docs/design/scoped-lend.md`, `emit_lend.sysl`).
         //
-        // **What the lend marks is counted objects, so a `*Fn` is still asked**: the closure it
-        // points at is reached by no count, and nothing the lend does makes its captures atomic.
+        // **What the lend marks is counted objects, so a `*Trait` is still asked**: the value it
+        // points at is reached by no count, and nothing the lend does makes what it holds atomic.
         else if !laid && !copied && !named && is_lent_closure(d) then pointer_walk_fields(d.fields, path, t, 0)
         else if !laid && !copied && !named && is_lending_closure(d) then lent_walk_fields(d.fields, path, t, formed)
         else share_walk_fields(unguarded(d), path, "", t, laid, copied, named, formed)
@@ -131,9 +132,14 @@ private share_walk(t: Type, path: Buf[string], holder: Option[Type],
     // is asked.
     _ -> None
 
-// Whether a pointer's pointee is a callable whose closure nothing asked about: the `Fn` of a `*Fn`
-// rather than of a `*sync Fn`.
-unsynced_callable(inner: Type) -> bool = is_callable_trait(inner) && !sync_callable(inner)
+// Whether a pointer's pointee is an object whose value nothing asked about: the `Display` of a
+// `*Display` or the `Fn` of a `*Fn`, rather than of a `*sync Display` or a `*sync Fn`.
+unsynced_object(inner: Type) -> bool = is_trait_object(inner) && !sync_object(inner)
+
+// Whether a pointer's pointee is a trait, so the pointer is an object: `*Display`, `*sync Fn`.
+private is_trait_object(inner: Type) -> bool = inner match
+    Trait(_, _, _) -> true
+    _ -> false
 
 // Whether a pointer's pointee is a callable trait: the `Fn` of a `*Fn` or a `*sync Fn`.
 private is_callable_trait(inner: Type) -> bool = inner match
@@ -309,7 +315,7 @@ private share_walk_variants(variants: Buf[EnumVariant], path: Buf[string],
     None
 end share_walk_variants
 
-// The first `*Fn` a lent closure's captures reach, through its fields, elements, variants and the
+// The first `*Trait` (a `*Fn` among them) a lent closure's captures reach, through its fields, elements, variants and the
 // objects its references hold -- what the lend marks, and so all a second domain may reach through it.
 // The depth bounds the walk over a type that holds itself.
 private pointer_walk_fields(fields: Buf[(string, Type)], path: Buf[string], holder: Type,
@@ -327,7 +333,7 @@ private pointer_walk(t: Type, path: Buf[string], holder: Type, depth: int) -> Op
     if depth > 8 then return None
 
     t match
-        Ptr(inner, _, _) -> if unsynced_callable(*inner) then Some(Unshareable(path, t, Some(holder))) else None
+        Ptr(inner, _, _) -> if unsynced_object(*inner) then Some(Unshareable(path, t, Some(holder))) else None
         Ref(inner, sync, _) -> if sync then None else pointer_walk(*inner, path, holder, depth + 1)
         Array(_, elem, _) -> pointer_walk(*elem, path, holder, depth)
         Slice(elem, _) -> pointer_walk(*elem, path, holder, depth + 1)
@@ -364,9 +370,9 @@ end extended_path
 share_complaint(inner: Type, a: &Analysis, scope: Scope) -> Option[string] =
     closure_complaint(inner, formed_unshareable(inner), "", a, scope)
 
-// Why the closure (or object) whose address `&` takes may not be reached through a `*sync Fn`, or
+// Why the closure or value whose address `&` takes may not be reached through a `*sync Trait`, or
 // nothing where it may. **Nothing is copied on the way**, as it is into a `&sync Fn`'s box: the
-// closure is called where it lies, so a string it captured is in the way as any count is.
+// value is reached where it lies, so a string it holds is in the way as any count is.
 pointed_complaint(inner: Type, want: Type, a: &Analysis, scope: Scope) -> Option[string] =
     closure_complaint(inner, unshareable(inner), type_show(want), a, scope)
 
@@ -386,7 +392,7 @@ private closure_complaint(inner: Type, part: Option[Unshareable], through: strin
     end if
 
     if named && through != ""
-        head = s"a ${type_show(inner)} reached through a '$through' may be called from two domains at " +
+        head = s"a ${type_show(inner)} reached through a '$through' may be reached from two domains at " +
                "once, so every count inside it has to be atomic — "
     else if named
         head = s"'&sync ${type_show(inner)}' may be reached from two domains at once, so every count " +
@@ -625,9 +631,14 @@ share_remedy(head: string, ty: Type) -> string = ty match
     Weak(_) -> head + "and a weak count has no atomic form yet"
     Str -> head + share_string_remedy()
     Ptr(inner, ro, nn) ->
-        head + "which points at a closure whose captures nothing asked about. Hold it as a " +
-        s"'${type_show(Ptr(with_sync(*inner), ro, nn))}', whose closure is asked where '&' takes its " +
-        "address (reference: expressions, 'A *sync Fn crosses')"
+        if is_callable_trait(*inner) then
+            head + "which points at a closure whose captures nothing asked about. Hold it as a " +
+            s"'${type_show(Ptr(with_sync(*inner), ro, nn))}', whose closure is asked where '&' takes its " +
+            "address (reference: expressions, 'A *sync Fn crosses')"
+        else
+            head + "which points at a value nothing asked about. Hold it as a " +
+            s"'${type_show(Ptr(with_sync(*inner), ro, nn))}', whose value is asked where '&' takes its " +
+            "address (reference: traits, 'A *sync Trait crosses')"
     _ -> head + share_view_remedy("elements")
 
 // **A string crosses where something copies it on the way**, and this is a place nothing does: a
@@ -722,12 +733,12 @@ end check_copied_crossing
 // argument's own type is what is asked about there, since a parameter written `Task[T]` says nothing
 // about which function made the one it is handed.
 //
-// **A callable pointer is asked as it is, not looked through**: what it points at is an object that
-// has forgotten its closure, so the question was asked where the closure's address was taken, and the
-// pointer's own type -- `*sync Fn` or `*Fn` -- is the answer it carries.
+// **An object pointer is asked as it is, not looked through**: what it points at has forgotten its
+// type, so the question was asked where the value's address was taken, and the pointer's own type --
+// `*sync Trait` or `*Trait` -- is the answer it carries.
 private check_crossing(cx: &Analyzer, arg: TExpr, pname: string, shown: string, pty: Type)
     val through = pty match
-        Ptr(inner, _, _) -> !is_callable_trait(*inner)
+        Ptr(inner, _, _) -> !is_trait_object(*inner)
         _ -> false
 
     val asked = if through then pointee(pty) else pty

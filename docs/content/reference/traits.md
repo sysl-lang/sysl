@@ -4302,6 +4302,112 @@ The other direction is refused for a stronger reason: a raw object points at a v
 to take a share of, so accepting one where a counted object is expected would be **inventing
 ownership**.
 
+### A `*sync Trait` crosses
+
+**A `*Trait` stays in its domain.** It is not the raw tier a `*T` is: a call through it runs a member
+over a value that may hold a string or a `&T`, whose counts are not atomic, and the object no longer
+says which type that was. So a `*Trait` is neither
+[`Send` nor `Share`](/reference/memory/#send-and-share-the-rule-given-a-name): a `&sync Fn` may not
+capture one, a thread's state may not hold one, a channel does not take one, and a `&sync T` may not
+hold one in a field.
+
+**`*sync Trait` is the one that crosses.** `&v` taken where a `*sync Trait` is wanted asks the value
+what a `&sync T` asks of its fields — every count it holds has to be atomic — and, since nothing is
+copied on the way, a string is in the way too. Its lifetime is still a `*T`'s, so a `*sync Trait` to
+a local is handed to threads that a `scope` joins, and one to module storage lasts the run:
+
+```sysl
+import sysl.threads.scope
+
+trait Area
+    area(self) -> int
+
+struct Rect
+    w: int
+    h: int
+
+impl Area for Rect
+    area(self) -> int = self.w * self.h
+
+var big = Rect(10, 10)
+val shared: *sync Area = &big
+
+main()
+    var r = Rect(3, 4)
+    val p: *sync Area = &r
+    var out = [0; 2]
+    val all = out[..]
+
+    scope((s) ->
+        s.spawn(() -> all[0] = p.area())
+        s.spawn(() -> all[1] = shared.area() + p.area()))
+
+    print(out[0], out[1])
+```
+
+```output
+12 112
+```
+
+A value holding a string gives no `*sync Trait`:
+
+```sysl
+trait Area
+    area(self) -> int
+
+struct Label
+    name: string
+
+impl Area for Label
+    area(self) -> int = int(self.name.len)
+
+main()
+    var l = Label("abc")
+    val p: *sync Area = &l
+
+    print(p.area())
+```
+
+```error
+a Label reached through a '*sync Area' may be reached from two domains at once, so every count inside it has to be atomic — but its 'name' reaches a 'string'
+```
+
+A plain `*Trait` captured by a thread is refused, naming the spelling to hold:
+
+```sysl
+import sysl.threads.scope
+
+trait Area
+    area(self) -> int
+
+struct Rect
+    w: int
+    h: int
+
+impl Area for Rect
+    area(self) -> int = self.w * self.h
+
+main()
+    var r = Rect(2, 3)
+    val a: *Area = &r
+    var out = [0; 1]
+    val all = out[..]
+
+    scope((s) -> s.spawn(() -> all[0] = a.area()))
+    print(out[0])
+```
+
+```error
+which points at a value nothing asked about. Hold it as a '*sync Area'
+```
+
+**A `*sync Trait` stands where a `*Trait` is asked for**, promising more than it needs to; a `*Trait`
+never stands for a `*sync Trait`, since the address no longer says which value it was taken of.
+`const` and `nonnull` are written first: `*const sync Area`. Inside a generic, a `*P` erased into a
+`*sync Trait` is asked at each instance, about the type `P` is there. A `*T` to a type the program
+names is the raw tier, which promises nothing about what it reaches, and takes no `sync`. A
+[`*sync Fn`](/reference/expressions/#a-sync-fn-crosses) is the callable case of the same rule.
+
 ### An object cannot be erased a second time
 
 `trait Shape: Display` puts the slots of `Display` in a `&Shape`'s table, and the object satisfies a
