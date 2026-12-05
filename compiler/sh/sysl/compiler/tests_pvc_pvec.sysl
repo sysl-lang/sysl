@@ -119,6 +119,76 @@ pvc_counted_drops()
         assert_eq(alloc_count_reported(ran.err), 0)
 end pvc_counted_drops
 
+@test("a walk holds each leaf it reads once and lets it go: run out, abandoned mid-leaf, met from both ends, over a version rewritten meanwhile")
+pvc_counted_walks()
+    if !pvc_ready() then return
+
+    val text = PvcHead + raw"""
+        struct Res
+            n: int
+
+        var made = 0
+        var gone = 0
+
+        impl Drop for Res
+            drop(self)
+                gone += 1
+
+        mk(n: int) -> &Res
+            made += 1
+            Res(n)
+
+        run[count K](n: int) -> int
+            var v: PVec[&Res, K] = pvec()
+
+            for i in 0..<n do v.push_mut(mk(i))
+
+            var sum = 0
+
+            for r in v do sum += r.n
+
+            // Abandoned inside its second leaf.
+            var c = v.iter()
+
+            for _ in 0..<40 do c.next()
+
+            // From both ends until they meet.
+            var d = v.iter()
+
+            loop
+                d.next() match
+                    Some(r) -> sum += r.n
+                    None -> break
+                d.next_back() match
+                    Some(r) -> sum += r.n
+                    None -> break
+
+            // A walk of the kept version while every element of the vector is replaced in place.
+            val kept = v
+            var e = kept.iter()
+
+            for i in 0..<n do v.set_mut(i, mk(-1))
+
+            loop
+                e.next() match
+                    Some(r) -> sum += r.n
+                    None -> break
+            sum
+        end run
+
+        main()
+            print(run[plain](1025), run[plain](1024), run[plain](33), run[plain](1))
+            print(made == gone, made)
+        """
+    val want = "1574400 1571328 1584 0\ntrue 4166\n"
+
+    for level in ["0", DefaultOptimization]
+        val ran = pvc_main(text, level, true)
+
+        assert_eq(ran.out, want, ran.err)
+        assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_counted_walks
+
 @test("a shared-kind vector of plain elements gives every node back as the one-thread kind does")
 pvc_counted_shared()
     if !pvc_ready() then return
