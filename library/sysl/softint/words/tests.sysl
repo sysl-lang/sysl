@@ -1,0 +1,62 @@
+module sysl.softint.words
+@tests
+
+import sysl.rand.{Rng, rng}
+
+// The word-array division checked against the host's own 128-bit division, which is an instruction
+// sequence of its own and never this routine: four words a side, every length of dividend and
+// divisor, and the shapes that need Knuth's add-back step. The compiler's `tests_wdr_wide_divrem.sysl`
+// checks the operators built on it at up to 4096 bits.
+
+// `n / d` through the routine at four words, the quotient and remainder read back.
+private divide(n: u128, d: u128) -> (u128, u128)
+    var u: [5]u32 = [0, 0, 0, 0, 7]
+    var v: [4]u32 = [0, 0, 0, 0]
+
+    for i in 0..<4
+        u[i] = u32.wrap(n >> u128(32 * i))
+        v[i] = u32.wrap(d >> u128(32 * i))
+
+    udivmod_words(&u[0], &v[0], 4)
+
+    var q: u128 = 0
+    var r: u128 = 0
+
+    for i in 0..<4
+        q = (q << 32) | u128(u[3 - i])
+        r = (r << 32) | u128(v[3 - i])
+
+    (q, r)
+end divide
+
+private agrees(n: u128, d: u128) -> bool
+    val got = divide(n, d)
+
+    got.0 == n / d && got.1 == n % d
+
+@test("quotients and remainders agree with the 128-bit divider at every length")
+random_words_agree_with_the_divider()
+    var g = rng(4093, 11)
+
+    for _ in 0..<20000
+        val n = ((u128(g.next_u64()) << 64) | u128(g.next_u64())) >> u128(g.next_u64() % 128)
+        val d = ((u128(g.next_u64()) << 64) | u128(g.next_u64())) >> u128(g.next_u64() % 128)
+
+        if d != 0 then assert(agrees(n, d), s"$n / $d")
+
+@test("the estimate one too many is corrected by adding the divisor back")
+add_back_is_taken()
+    assert(divide(0x8000_0000_FFFF_FFFE_0000_0000, 0x8000_0000_FFFF_FFFF) ==
+           (0xFFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF))
+    assert(agrees(0x7FFF_FFFF_8000_0000_0000_0000_0000_0000, 0x8000_0000_0000_0000_0000_0001))
+    assert(agrees(0x0000_8000_7FFF_FFFF_FFFF_FFFF_0000_0000, 0x8000_0000_FFFF_FFFF_FFFF_FFFF))
+    assert(agrees(0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_0000_0000_0000_0001))
+
+@test("a dividend below the divisor is all remainder, and a one-word divisor is a short division")
+short_shapes()
+    assert(divide(5, 0x1_0000_0000_0000_0000) == (0, 5))
+    assert(divide(0, 3) == (0, 0))
+    assert(divide(0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF) ==
+           (0x1_0000_0001_0000_0001_0000_0001, 0))
+    assert(agrees(0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF, 10))
+    assert(divide(u128(1) << 127, u128(1) << 127) == (1, 0))

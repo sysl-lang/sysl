@@ -356,9 +356,13 @@ sixteen. This is LLVM's rule.
 ### Where the width stops
 
 Up to 64 bits every operation is a machine instruction. Beyond that the arithmetic is still native —
-the back end expands a wide multiply or divide inline, with no runtime routine — but decimal
-rendering is done by sysl itself, since C's `printf` has no length modifier that wide. A value wider
-than 64 bits is printed through a digit loop, and `%d` is refused for it.
+the back end expands a wide add, shift or multiply inline, with no runtime routine. **A `/` or `%`
+wider than 128 bits is a call** to a routine in the standard library (`sysl.softint.words`), which
+divides a 32-bit word of the quotient a step in two arrays of the operands' words in the caller's
+frame. It means exactly what the operator means at every other width, traps included; what it saves
+is space and time — an inline 4096-bit division takes about 26 KB of stack and some 50 times as long.
+Decimal rendering is done by sysl itself, since C's `printf` has no length modifier that wide. A value
+wider than 64 bits is printed through a digit loop, and `%d` is refused for it.
 
 The maximum width is LLVM's limit of **2²³ − 1** bits, and a wider type is a diagnostic naming it.
 

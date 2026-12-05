@@ -1,0 +1,576 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{replace_all, Search}
+
+// **An integer `/` or `%` wider than 128 bits is a call to `sysl.softint.words`** (`word_division.sysl`),
+// where LLVM would expand it inline with kilobytes of frame. What the operators mean is unchanged, so
+// the oracle is arithmetic itself: `q * d + r == n` with `0 <= |r| < |d|` and `r` taking `n`'s sign fixes
+// the quotient and remainder uniquely, and a hash of every answer is pinned from the inline expansion
+// the routine replaced.
+//
+// Axes: width (129, 160, 256, 2048, 4096; 128 for the instruction side), signedness, level (-O0, -O2),
+// form (`/`, `%`, `/=`, `%=`, `checked_div`, `checked_rem`, a fixed-point quotient, a wide value's
+// digits), the edge operands, the traps, a folded division, the frame, and a 32-bit board.
+// Cells skipped, with the reason: a separately compiled library (the routine is an `@export` of the
+// standard module, which every build links the same way); big-endian targets (none is supported).
+
+private wdr_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end wdr_ready
+
+// What the program printed at `level`, on both streams, and whether it ran to the end.
+private wdr_run(program: string, level: string) -> (string, string, bool)
+    val root = make_temp_dir("sysl-wdr").unwrap()
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    build_native_program(s"$root/main.sysl", None, None, level, Some(s"$root/built")) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (s"it did not build: ${failure_text(why)}", "", false)
+        Ok(_) -> ()
+
+    val ran = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> ("the program that was built could not be run", "", false)
+        Ok(out) -> (out.text, out.err.unwrap_or(""), out.status.ok())
+end wdr_run
+
+// The LLVM text the program lowers to at -O0.
+private wdr_ir(program: string) -> string
+    val root = make_temp_dir("sysl-wdr").unwrap()
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    val text = emit_llvm_text(s"$root/main.sysl", None, "0") match
+        Ok(emitted) -> emitted.text
+        Err(why) -> s"it did not lower: ${failure_text(why)}"
+
+    remove_dir_all(root).unwrap_or(())
+    text
+end wdr_ir
+
+// clang's stack-usage report for the program at -O0: one `file:function<TAB>bytes<TAB>kind` line per
+// function.
+private wdr_report(program: string) -> string
+    val root = make_temp_dir("sysl-wdr").unwrap()
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    val t = host_target()
+    val ir = emit_llvm_text(s"$root/main.sysl", None, "0") match
+        Ok(emitted) -> emitted.text
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"it did not lower: ${failure_text(why)}"
+
+    write_text(s"$root/main.ll", for_clang(ir, t)).unwrap()
+
+    val made = capture(find_clang(t, None).unwrap(), ["-x", "ir", "-O0", "-c", "-fstack-usage",
+                       "-Wno-override-module", s"$root/main.ll", "-o", s"$root/main.o"], "", [], true)
+    val text = made match
+        Ok(out) -> if out.status.ok() then read_text(s"$root/main.su").unwrap_or("") else
+            s"clang refused it: ${out.err.unwrap_or("")}"
+        Err(_) -> "clang could not be run"
+
+    remove_dir_all(root).unwrap_or(())
+    text
+end wdr_report
+
+// The frame the report gives the root function `name`, in bytes, or -1.
+private wdr_frame(report: string, name: string) -> int
+    val key = s":${root_symbol(name)}\t"
+    val at = report.index_of(key) match
+        Some(i) -> i + key.bytes.len
+        None -> return -1
+
+    var n = 0
+    var i = at
+
+    while i < report.bytes.len && report.bytes[i] >= u8('0') && report.bytes[i] <= u8('9')
+        n = n * 10 + int(report.bytes[i] - u8('0'))
+        i += 1
+
+    if i == at then -1 else n
+end wdr_frame
+
+// -- the checking program ---------------------------------------------------------------------------
+
+private val WdrHead: string = raw"""
+    var seed: u64 = 0x9E37_79B9_7F4A_7C15
+    var hash: u64 = 0xCBF2_9CE4_8422_2325
+    var bad = 0
+    var checked = 0
+
+    next() -> u64
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        seed
+
+    mix(x: u4096)
+        var y = x
+
+        for _ in 0..<64
+            hash = (hash ^ u64.wrap(y)) *% 0x100_0000_01B3
+            y = y >> 64
+
+    """
+
+// One width's checks, `WW` its bits and `RR` how many random pairs: every form of the division against
+// `q * d + r == n`, the edges, and the random operands, each length of dividend and divisor.
+private val WdrWidth: string = raw"""
+    rWW() -> uWW
+        var x: uWW = 0
+        for _ in 0..<(WW / 64 + 1) do x = (x << 64) | uWW(next())
+        x >> uWW(next() % WW)
+
+    uWW_check(n: uWW, d: uWW)
+        val q = n / d
+        val r = n % d
+        var q2 = n
+        var r2 = n
+
+        q2 /= d
+        r2 %= d
+
+        if q * d + r != n || r >= d || q2 != q || r2 != r || n.checked_div(d) != Some(q) ||
+           n.checked_rem(d) != Some(r)
+            bad += 1
+            print(s"wrong at uWW: $n / $d gave $q remainder $r")
+
+        checked += 1
+        mix(u4096(q))
+        mix(u4096(r))
+
+    iWW_check(n: iWW, d: iWW)
+        val q = n / d
+        val r = n % d
+        var q2 = n
+        var r2 = n
+
+        q2 /= d
+        r2 %= d
+
+        val ra = if r < 0 then 0 -% r else r
+        val da = if d < 0 then 0 -% d else d
+
+        if q * d + r != n || (da > 0 && ra >= da) || (r != 0 && (r < 0) != (n < 0)) || q2 != q ||
+           r2 != r || n.checked_div(d) != Some(q) || n.checked_rem(d) != Some(r)
+            bad += 1
+            print(s"wrong at iWW: $n / $d gave $q remainder $r")
+
+        checked += 1
+        mix(u4096.wrap(i4096(q)))
+        mix(u4096.wrap(i4096(r)))
+
+    edgesWW()
+        val ones = ~uWW(0)
+
+        uWW_check(ones, 1)
+        uWW_check(ones, ones)
+        uWW_check(ones - 1, ones)
+        uWW_check(5, ones)
+        uWW_check(ones, uWW(1) << (WW / 2))
+        uWW_check(ones, uWW(1) << (WW - 1))
+        uWW_check(ones, 0xFFFF_FFFF)
+        uWW_check(ones, 10)
+        uWW_check(ones >> 1, (ones >> 2) + 1)
+        uWW_check(uWW(1) << (WW - 1), 0x1_0000_0001)
+
+        val least = iWW.wrap(uWW(1) << (WW - 1))
+        val most = iWW.wrap(ones >> 1)
+
+        for n in [least, least + 1, most, iWW(-7), iWW(7), iWW(-1), iWW(1)]
+            for d in [least, most, iWW(-2), iWW(2), iWW(3), iWW(-3), iWW(1), iWW(-1)]
+                if !(n == least && d == -1) then iWW_check(n, d)
+
+        for _ in 0..<RR
+            val d = rWW()
+            val n = rWW()
+
+            if d != 0 then uWW_check(n, d)
+
+            val sn = iWW.wrap(n << uWW(next() % 2))
+            val sd = iWW.wrap(d << uWW(next() % 2))
+
+            if sd != 0 && !(sn == least && sd == -1) then iWW_check(sn, sd)
+        end for
+    end edgesWW
+
+    """
+
+private val WdrTail: string = raw"""
+    // Knuth's step D6 adds the divisor back where the estimate was one too many, which random operands
+    // almost never reach; these are the shapes that do, and the ones beside them.
+    corners()
+        u160_check(0x7FFF_FFFF_8000_0000_0000_0000_0000_0000, 0x8000_0000_0000_0000_0000_0001)
+        u160_check(0x8000_0000_FFFF_FFFE_0000_0000, 0x8000_0000_FFFF_FFFF)
+        u160_check(0x8000_0000_0000_0000_0000_0003, 0x2000_0000_0000_0000_0000_0001)
+        u160_check(0x0000_8000_7FFF_FFFF_FFFF_FFFF_0000_0000, 0x8000_0000_FFFF_FFFF_FFFF_FFFF)
+        u160_check(0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_0000_0000_0000_0001)
+
+    main()
+        corners()
+        edges129()
+        edges160()
+        edges256()
+        edges2048()
+        edges4096()
+        print(s"$checked checked, $bad wrong, hash $hash")
+    """
+
+private wdr_checks() -> string
+    var text = WdrHead
+
+    for p in [(129, 60), (160, 20), (256, 60), (2048, 20), (4096, 8)]
+        text += replace_all(replace_all(WdrWidth, "WW", s"${p.0}"), "RR", s"${p.1}")
+
+    text + WdrTail
+end wdr_checks
+
+// The hash of every quotient and remainder, as the inline expansion answered them (sysl 0.14.1).
+private val WdrPinned: string = "666 checked, 0 wrong, hash 17445970186815437449\n"
+
+@test("random and edge operands at 129 to 4096 bits divide to q * d + r == n at -O0, as the inline expansion did")
+wdr_checks_hold_unoptimized()
+    if !wdr_ready() then return
+
+    val (out, err, ok) = wdr_run(wdr_checks(), "0")
+
+    assert(ok && out == WdrPinned, s"$out$err")
+end wdr_checks_hold_unoptimized
+
+@test("and at -O2")
+wdr_checks_hold_optimized()
+    if !wdr_ready() then return
+
+    val (out, err, ok) = wdr_run(wdr_checks(), "2")
+
+    assert(ok && out == WdrPinned, s"$out$err")
+end wdr_checks_hold_optimized
+
+// -- where the call starts ----------------------------------------------------------------------------
+
+private val WdrForms: string = raw"""
+    @noinline
+    u128_div(a: u128, b: u128) -> u128
+        a / b
+
+    @noinline
+    i128_rem(a: i128, b: i128) -> i128
+        a % b
+
+    @noinline
+    u129_div(a: u129, b: u129) -> u129
+        a / b
+
+    @noinline
+    i256_rem(a: i256, b: i256) -> i256
+        a % b
+
+    main()
+        val p = sysl.process.pid()
+
+        print(u128_div(u128(p), 3), i128_rem(i128(p), 3), u129_div(u129(p), 3), i256_rem(i256(p), 3))
+    """
+
+// The text of the root function `name` in the module `ir`, from its `define` to its closing brace.
+private wdr_body(ir: string, name: string) -> string
+    val at = ir.index_of(s"@${root_symbol(name)}(") match
+        Some(i) -> i
+        None -> return s"no function $name in: $ir"
+
+    val rest = ir[at..<ir.bytes.len]
+    val end_at = rest.index_of("\n}") match
+        Some(i) -> i
+        None -> rest.bytes.len
+
+    rest[0..<end_at]
+end wdr_body
+
+@test("a 128-bit division stays an instruction; a 129-bit one and a signed 256-bit remainder are the routine")
+wdr_the_call_starts_above_128_bits()
+    if !wdr_ready() then return
+
+    val ir = wdr_ir(WdrForms)
+    val call = "call void @__sysl_udivmod_words"
+
+    assert(wdr_body(ir, "u128_div").contains("udiv i128") && !wdr_body(ir, "u128_div").contains(call), ir)
+    assert(wdr_body(ir, "i128_rem").contains("srem i128") && !wdr_body(ir, "i128_rem").contains(call), ir)
+    assert(wdr_body(ir, "u129_div").contains(call) && !wdr_body(ir, "u129_div").contains("udiv i129"), ir)
+    assert(wdr_body(ir, "i256_rem").contains(call) && !wdr_body(ir, "i256_rem").contains("srem i256"), ir)
+end wdr_the_call_starts_above_128_bits
+
+// -- the frame ----------------------------------------------------------------------------------------
+
+private val WdrFrames: string = raw"""
+    @noinline
+    u4096_div(a: u4096, b: u4096) -> u4096
+        a / b
+
+    @noinline
+    i4096_div(a: i4096, b: i4096) -> i4096
+        a / b
+
+    @noinline
+    u2048_rem(a: u2048, b: u2048) -> u2048
+        a % b
+
+    @noinline
+    u4096_add(a: u4096, b: u4096) -> u4096
+        a + b
+
+    main()
+        val p = u4096(sysl.process.pid())
+
+        print(u4096_div(p, 3), i4096_div(i4096(p), -3), u2048_rem(u2048(p), 3), u4096_add(p, p))
+    """
+
+// Inline, these took 26,064 bytes (u4096 /) and 11,136 (u2048 %) at -O0 on aarch64. With the call,
+// a division costs about what an addition of the same width does -- its operands' copies -- plus the
+// two word arrays it hands the routine.
+@test("a 4096-bit division's -O0 frame is the size of its operands, not the inline expansion's 26 KB")
+wdr_frames_are_small()
+    if !wdr_ready() then return
+
+    val report = wdr_report(WdrFrames)
+    val add = wdr_frame(report, "u4096_add")
+    val udiv = wdr_frame(report, "u4096_div")
+    val sdiv = wdr_frame(report, "i4096_div")
+    val urem = wdr_frame(report, "u2048_rem")
+
+    assert(add > 0 && udiv > 0 && sdiv > 0 && urem > 0, report)
+    assert(udiv - add < 2 * 1024, s"u4096 / takes $udiv bytes, an addition $add")
+    assert(sdiv - add < 8 * 512, s"i4096 / takes $sdiv bytes, an addition $add")
+    assert(urem < 4096, s"u2048 % takes $urem bytes")
+end wdr_frames_are_small
+
+// -- the traps and the checked forms ------------------------------------------------------------------
+
+@test("a zero divisor still traps at 256 and 4096 bits, at -O0 and -O2, naming the division")
+wdr_zero_divisor_traps()
+    if !wdr_ready() then return
+
+    for w in [256, 4096]
+        for level in ["0", "2"]
+            val program = s"f(a: u$w, b: u$w) -> u$w\n    a / b\n\nmain()\n" +
+                          s"    print(\"before\")\n    print(f(u$w(sysl.process.pid()), u$w(0)))\n"
+            val (out, err, ok) = wdr_run(program, level)
+
+            assert(!ok && out == "before\n" && err.contains("integer division by zero (main.sysl:2:5)"),
+                   s"u$w -O$level: $out$err")
+end wdr_zero_divisor_traps
+
+@test("the least value divided by -1 still traps; its remainder by -1 is zero")
+wdr_least_by_minus_one()
+    if !wdr_ready() then return
+
+    for level in ["0", "2"]
+        val traps = "f(a: i256, b: i256) -> i256\n    a / b\n\nmain()\n" +
+                    "    val z = i256(sysl.process.pid() - sysl.process.pid())\n" +
+                    "    print(f(i256.wrap(u256(1) << 255), z - 1))\n"
+        val (out, err, ok) = wdr_run(traps, level)
+
+        assert(!ok && err.contains("integer overflow: the least value divided by -1 (main.sysl:2:5)"),
+               s"-O$level: $out$err")
+
+        val rem = "f(a: i4096, b: i4096) -> i4096\n    a % b\n\nmain()\n" +
+                  "    val z = i4096(sysl.process.pid() - sysl.process.pid())\n" +
+                  "    print(f(i4096.wrap(u4096(1) << 4095), z - 1))\n"
+        val (rout, rerr, rok) = wdr_run(rem, level)
+
+        assert(rok && rout == "0\n", s"-O$level: $rout$rerr")
+end wdr_least_by_minus_one
+
+@test("checked_div and checked_rem answer None for a zero divisor and the least value by -1")
+wdr_checked_forms_refuse()
+    if !wdr_ready() then return
+
+    val program = raw"""
+        main()
+            val z = i256(sysl.process.pid() - sysl.process.pid())
+            val least = i256.wrap(u256(1) << 255) + z
+            val x = i256(12345) + z
+
+            print(least.checked_div(-1), least.checked_rem(-1), x.checked_div(z), x.checked_rem(z))
+            print(u256(x).checked_div(u256(z)), u256(x).checked_rem(u256(z)), x.checked_div(-2))
+        """
+    val (out, err, ok) = wdr_run(program, "2")
+
+    assert(ok && out == "None None None None\nNone None Some(-6172)\n", s"$out$err")
+end wdr_checked_forms_refuse
+
+// -- the other forms that divide wide -----------------------------------------------------------------
+
+// An `i128q64` quotient divides at about 194 bits; the answers are the inline expansion's.
+@test("a fixed-point quotient wide enough for the routine rounds as before")
+wdr_fixed_point_quotient()
+    if !wdr_ready() then return
+
+    val program = raw"""
+        f(a: i128q64, b: i128q64) -> i128q64
+            a / b
+
+        g(a: u128q100, b: u128q100) -> u128q100
+            a / b
+
+        main()
+            print(f(7.5, 2.5), f(-7.5, 2.5), f(1, 3), f(-1, 3), f(1000000, -0.001), f(1, 0.0000001))
+            print(g(7.5, 2.5), g(1, 3), g(1, 0.001))
+        """
+    val want = "3 -3 0.3333333333333333333 -0.3333333333333333333 -999999999.9999999791833182883 " +
+               "9999999.99999975693054654613\n3 0.333333333333333333333333333333 " +
+               "1000.000000000000000000000000296612\n"
+
+    assert(wdr_ir(program).contains("call void @__sysl_udivmod_words"), "the quotient is not the routine's")
+
+    for level in ["0", "2"]
+        val (out, err, ok) = wdr_run(program, level)
+
+        assert(ok && out == want, s"-O$level: $out$err")
+end wdr_fixed_point_quotient
+
+// A wide value's digits come from dividing it by ten again and again; read back by multiplying, with
+// no division, they must give the value.
+@test("a 4096-bit value's digits read back to the value")
+wdr_digits_read_back()
+    if !wdr_ready() then return
+
+    val program = raw"""
+        back(s: string) -> u4096
+            var v: u4096 = 0
+
+            for b in s.bytes do v = v * 10 + u4096(b - u8('0'))
+            v
+
+        main()
+            val z = u4096(sysl.process.pid() - sysl.process.pid())
+            val x = ~z
+            val y = (x >> 7) ^ (x / 3)
+            val s = s"$x"
+
+            print(s.bytes.len, back(s) == x, back(s"$y") == y, x / (u4096(1) << 4000))
+        """
+    val (out, err, ok) = wdr_run(program, "2")
+
+    assert(ok && out == "1234 true true 79228162514264337593543950335\n", s"$out$err")
+end wdr_digits_read_back
+
+// A constant division is folded while compiling, so nothing calls the routine for it.
+@test("a constant wide division is folded, with no call")
+wdr_constant_division_folds()
+    if !wdr_ready() then return
+
+    val program = raw"""
+        const Q: u256 = ~u256(0) / 1_000_000_007
+        const R: u256 = ~u256(0) % 1_000_000_007
+
+        const halve(x: i512) -> i512 = x / -2
+
+        const H: i512 = halve(-(i512(1) << 500) - 1)
+
+        main()
+            print(Q == 115792089237316195423570985008687907853269984665640564039457584007913129639935 / 1_000_000_007)
+            print(R < 1_000_000_007, H == i512(1) << 499)
+        """
+    val ir = wdr_ir(program)
+
+    assert(!ir.contains("call void @__sysl_udivmod_words"), ir)
+
+    val (out, err, ok) = wdr_run(program, "0")
+
+    assert(ok && out == "true\ntrue true\n", s"$out$err")
+end wdr_constant_division_folds
+
+// -- a 32-bit board -----------------------------------------------------------------------------------
+
+private val WdrBoardCells: string = raw"""
+
+    struct Cell
+        v: volatile u64
+
+    var cell: Cell = Cell(0)
+
+    /** `x`, as nothing could fold. */
+    hidden_ulong(x: u64) -> u64
+        cell.v = x
+        cell.v
+
+    show256(w: *Writer, x: u256)
+        x.display(w, FormatSpec(0, -1, false))
+        w.write(" ".bytes)
+
+    show_i256(w: *Writer, x: i256)
+        x.display(w, FormatSpec(0, -1, false))
+        w.write(" ".bytes)
+
+    show512(w: *Writer, x: u512)
+        x.display(w, FormatSpec(0, -1, false))
+        w.write(" ".bytes)
+    """
+
+// The routine divides a 64-bit value by a 32-bit word, itself a call on these cores, and the digits
+// of every value it prints are a wide division too: the image links only if both came along. The
+// answers are the host's inline expansion's.
+@test("wide quotients and remainders are right on every QEMU board")
+wdr_divides_on_every_board()
+    val body = raw"""
+        val z = u256(hidden_ulong(0))
+        val p = (u256(1) << 255) - 19
+        val s = i256(p)
+        val e = (u512(1) << 511) - 1
+
+        show256(w, (~u256(0) ^ z) / ((u256(1) << 128) + 1 + z))
+        show256(w, (~u256(0) ^ z) % ((u256(1) << 128) + 1 + z))
+        show256(w, (p ^ z) / (1000000007 + z))
+        show256(w, (p ^ z) % (1000000007 + z))
+        show256(w, ((u256(1) << 200) + 12345 + z) / ((u256(1) << 64) - 59 + z))
+        show256(w, ((u256(1) << 200) + 12345 + z) % ((u256(1) << 64) - 59 + z))
+        show_i256(w, (0 - s) / (1000000007 + i256(z)))
+        show_i256(w, (0 - s) % (1000000007 + i256(z)))
+        show_i256(w, s / (i256(59) - (i256(1) << 64) + i256(z)))
+        show_i256(w, s % (i256(59) - (i256(1) << 64) + i256(z)))
+        show512(w, (e ^ u512(z)) / ((u512(1) << 300) + 7 + u512(z)))
+        show512(w, (e ^ u512(z)) % ((u512(1) << 300) + 7 + u512(z)))
+        """
+    val want = "340282366920938463463374607431768211455 0 " +
+               "57896044213385788218084974977749129082391088756082660727150166913905 396422614 " +
+               "87112285931760246925243521991841730631936 52589369 " +
+               "-57896044213385788218084974977749129082391088756082660727150166913905 -396422614 " +
+               "-3138550867693340391956224535771517912327286701760654184737 9223372036860834440 " +
+               "3291009114642412084309938365114701009965471731267159726697218047 " +
+               "2037035976334486086268445665372314358554583803496367694833233379596079180893218619302871046 "
+    var bad: Buf[string] = buf()
+    var ran: usize = 0
+
+    for b in qemu_boards()
+        ran += 1
+
+        var files: Buf[(string, string)] = buf()
+
+        files.push(("p.sysl", "import board.*\n\nval w = console()\n\n" + body))
+        files.push(("board/board.sysl", qemu_board_module(b, WdrBoardCells)))
+
+        qemu_boot(b, files) match
+            Err(why) -> bad.push(s"${b.name} (${b.target}): $why")
+            Ok(r) ->
+                if !r.status.ok() || !r.out.contains(want) then
+                    bad.push(s"${b.name} (${b.target}): ${qemu_said(b, r)}")
+    end for
+
+    assert(ran > 0, "no board was booted")
+    assert(bad.is_empty(), joined(bad, "\n"))
+end wdr_divides_on_every_board
