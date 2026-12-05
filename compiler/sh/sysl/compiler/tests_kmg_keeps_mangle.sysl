@@ -1,0 +1,199 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.buf.{Buf, buf}
+import sysl.process.capture
+
+// A generic made at a callable type carrying `@keeps` (or `@lets_out`) marks and at the same type
+// without them was ONE instantiation: `mangle` named the two alike, so whichever was met first stood
+// in for the other. What a generic body may do with a parameter it hands the callable is checked
+// against the mark, so the second use was judged by the first's body: a safe `Hard` instantiation
+// refused after a `Loose` one, with a message about the argument rather than the body.
+//
+// The cells: the marked and the unmarked type in each order; a body that hands the callable the
+// address of a local (refused at the marked type only) and of a global (accepted at both); the same
+// through a function pointer type; `@lets_out`; and the names themselves.
+//
+// Skipped cells: a mark on a parameter that holds no address changes nothing and is not shown to
+// differ at run time.
+
+private kmg_run(text: string) -> string
+    val root = make_temp_dir("sysl-kmg").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    val out = made match
+        Err(why) -> failure_text(why)
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Err(_) -> "could not be started"
+            Ok(o) -> o.text
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end kmg_run
+
+private one(t: Type) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    out.push(t)
+    out
+end one
+
+private kmg_prints(text: string, want: string)
+    if !enm_ready() then return
+
+    assert_eq(kmg_run(text), want)
+end kmg_prints
+
+private kmg_refused(text: string, want: string)
+    if !enm_ready() then return
+
+    val got = kmg_run(text)
+
+    assert(got.contains(want), got)
+end kmg_refused
+
+private const kmg_head: string = raw"""
+    struct Handle
+        n: int
+
+    type Loose = &Fn(*Handle) -> unit
+    type Hard = &Fn(@keeps *Handle) -> unit
+    type Out = &Fn(@lets_out *Handle) -> unit
+    type LooseP = *extern(*Handle) -> unit
+    type HardP = *extern(@keeps *Handle) -> unit
+
+    var g = Handle(7)
+
+    show(h: *Handle) = print(h.n)
+    """
+
+@test("a generic made at a loose callable and then a marked one answers for both")
+a_loose_then_a_marked_instantiation()
+    kmg_prints(s"""
+    $kmg_head
+    visit[F](f: F)
+        f(&g)
+
+    main()
+        val l: Loose = h -> print(h.n)
+        visit(l)
+        val k: Hard = h -> print(h.n + 1)
+        visit(k)
+    """, "7\n8\n")
+
+@test("and the marked one first")
+a_marked_then_a_loose_instantiation()
+    kmg_prints(s"""
+    $kmg_head
+    visit[F](f: F)
+        f(&g)
+
+    main()
+        val k: Hard = h -> print(h.n + 1)
+        visit(k)
+        val l: Loose = h -> print(h.n)
+        visit(l)
+    """, "8\n7\n")
+
+@test("a body that hands a local's address on is refused at the marked type though a loose use came first")
+a_local_address_is_refused_at_the_marked_type()
+    kmg_refused(s"""
+    $kmg_head
+    visit[F](f: F)
+        var mine = Handle(1)
+        f(&mine)
+
+    main()
+        val l: Loose = h -> print(h.n)
+        visit(l)
+        val k: Hard = h -> print(h.n)
+        visit(k)
+    """, "keeps its parameter 1 (its type says '@keeps'), and '&mine' is the address of a local of 'visit'")
+
+@test("and the loose type alone is still accepted with that body")
+a_local_address_is_accepted_at_the_loose_type()
+    kmg_prints(s"""
+    $kmg_head
+    visit[F](f: F)
+        var mine = Handle(1)
+        f(&mine)
+
+    main()
+        val l: Loose = h -> print(h.n)
+        visit(l)
+        visit(l)
+    """, "1\n1\n")
+
+@test("a function pointer type with the mark and one without are two instantiations")
+a_marked_function_pointer_is_its_own_instantiation()
+    kmg_prints(s"""
+    $kmg_head
+    visit[F](f: F)
+        f(&g)
+
+    main()
+        val l: LooseP = &show
+        visit(l)
+        val k: HardP = &show
+        visit(k)
+    """, "7\n7\n")
+
+@test("a function pointer body handing on a local's address is refused at the marked pointer type")
+a_local_address_is_refused_at_the_marked_pointer()
+    kmg_refused(s"""
+    $kmg_head
+    visit[F](f: F)
+        var mine = Handle(1)
+        f(&mine)
+
+    main()
+        val l: LooseP = &show
+        visit(l)
+        val k: HardP = &show
+        visit(k)
+    """, "keeps its parameter 1")
+
+@test("the '@lets_out' mark names an instantiation apart too")
+a_lets_out_instantiation()
+    kmg_prints(s"""
+    $kmg_head
+    visit[F](f: F)
+        f(&g)
+
+    main()
+        val l: Loose = h -> print(h.n)
+        visit(l)
+        val o: Out = h -> print(h.n + 2)
+        visit(o)
+    """, "7\n9\n")
+
+@test("a callable's marks are named in the symbol, and an unmarked one is named as it was")
+a_marked_callable_mangles_apart()
+    val h = Ptr(Integer(32, true, false, None), false, false)
+    var marks: Buf[(string, Type)] = buf()
+    var lets: Buf[(string, Type)] = buf()
+
+    marks.push(fn_keeps_assoc(0))
+    lets.push(fn_lets_out_assoc(0))
+
+    val bare = Trait(fn_base(1), one(h), buf())
+
+    assert_eq(mangle(bare), mangled(fn_base(1), one(h)))
+    assert_eq(mangle(Trait(fn_base(1), one(h), marks)), s"marks.keeps0.${mangle(bare)}")
+    assert_eq(mangle(Trait(fn_base(1), one(h), lets)), s"marks.letsout0.${mangle(bare)}")
+    assert(mangle(Trait(fn_base(1), one(h), marks)) != mangle(Trait(fn_base(1), one(h), lets)))
+    var synced: Buf[(string, Type)] = buf()
+
+    synced.push(sync_mark())
+    assert_eq(mangle(Trait(fn_base(1), one(h), synced)), s"syncfn.${mangle(bare)}")
+    synced.push(fn_keeps_assoc(0))
+    assert_eq(mangle(Trait(fn_base(1), one(h), synced)), s"syncfn.marks.keeps0.${mangle(bare)}")
+    assert(mangle(CFn(one(h), Unit, marks)) != mangle(CFn(one(h), Unit, buf())))
+    assert_eq(mangle(CFn(one(h), Unit, buf())), mangle(CFn(one(h), Unit, with_nonnull(buf(), false))))
+    assert(mangle(CFn(one(h), Unit, with_nonnull(marks, true))) != mangle(CFn(one(h), Unit, marks)))
