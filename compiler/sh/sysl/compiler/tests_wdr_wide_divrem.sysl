@@ -574,3 +574,69 @@ wdr_divides_on_every_board()
     assert(ran > 0, "no board was booted")
     assert(bad.is_empty(), joined(bad, "\n"))
 end wdr_divides_on_every_board
+
+// The LLVM text a freestanding build of `program` lowers to, with the standard module compiled into it.
+private wdr_image_ir(target: string, program: string) -> string
+    val root = make_temp_dir("sysl-wdr").unwrap()
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    val text = emit_llvm_text(root, Some(target), "0", buf(), Some(buf())) match
+        Err(why) -> s"it did not lower: ${failure_text(why)}"
+        Ok(e) -> if e.report.is_empty() then e.text else s"it did not lower: ${analysis_report(e.report)}"
+
+    remove_dir_all(root).unwrap_or(())
+    text
+end wdr_image_ir
+
+private val WdrSink: string = raw"""
+    struct Sink
+        n: volatile u32
+
+    impl Fallible for Sink
+
+    impl Writer for Sink
+        write(*self, bytes: []const u8)
+            self.n = self.n + u32(bytes.len)
+
+    var sink: Sink = Sink(0)
+    """
+
+// **The routine is in the image wherever a body calls it**, and the call is written while lowering, so
+// nothing the program names asks for it: here the only wide division is inside the library's generic
+// digits, instantiated at `u256`, and in the second program it is the program's own `/`.
+@test("a board image whose only wide division is a library generic's carries the routine; one with none does not")
+wdr_image_carries_the_routine()
+    if !wdr_ready() then return
+
+    val define = "define weak dso_local void @__sysl_udivmod_words("
+
+    for target in ["thumbv7em-freestanding", "thumbv6m-freestanding", "riscv32-freestanding"]
+        val digits = wdr_image_ir(target, WdrSink + raw"""
+
+            @export("main")
+            probe(x: u64) -> u32
+                (u256(x) << 140).display(&sink, FormatSpec(0, -1, false))
+                sink.n
+            """)
+
+        assert(digits.contains("call void @__sysl_udivmod_words") && digits.contains(define), s"$target: $digits")
+
+        val own = wdr_image_ir(target, raw"""
+            @export("main")
+            probe(x: u64) -> u64 = u64((u256(x) << 140) / (u256(x) + 3))
+            """)
+
+        assert(own.contains(define), s"$target: $own")
+
+        val narrow = wdr_image_ir(target, WdrSink + raw"""
+
+            @export("main")
+            probe(x: u64) -> u32
+                (u128(x) << 70).display(&sink, FormatSpec(0, -1, false))
+                u32(x % 10)
+            """)
+
+        assert(!narrow.contains("__sysl_udivmod_words"), s"$target: $narrow")
+    end for
+end wdr_image_carries_the_routine

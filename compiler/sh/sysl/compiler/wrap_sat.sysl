@@ -35,10 +35,21 @@ mentions_wrap_sat(e: Expr) -> bool = *e.kind match
     Unary(_, operand) -> mentions_wrap_sat(operand)
     _ -> false
 
+// Whether an expression complements a value outside any call. **`~` answers at a width too**: `~u8(0)`
+// is 255 and `~u256(0)` is 2^256 - 1, where the untyped fold's width-less numbers make both -1 -- which
+// no unsigned constant holds, and which divided or reduced gives a different number again.
+mentions_complement(e: Expr) -> bool = *e.kind match
+    Binary(_, l, r) -> mentions_complement(l) || mentions_complement(r)
+    Unary(op, operand) -> op == "~" || mentions_complement(operand)
+    _ -> false
+
 // A constant declaration's value: folded at the constant's own type where its initializer is written
-// with one of the six, and by the untyped fold otherwise.
+// with one of the six or with `~`, and by the untyped fold otherwise. A complement the typed reading
+// does not hold is left to the untyped fold, whose answer is right at a signed width.
 const_decl_value(cx: &Analyzer, init: Expr, ty: Type) -> Option[Const] =
-    if mentions_wrap_sat(init) then const_wrap_sat(cx, init, Some(ty)) else const_fold(cx, init)
+    if mentions_wrap_sat(init) then const_wrap_sat(cx, init, Some(ty))
+    else if mentions_complement(init) then const_wrap_sat(cx, init, Some(ty)).or_else(() -> const_fold(cx, init))
+    else const_fold(cx, init)
 
 // One of the six over two values the width holds, exactly as the program computes it.
 wrap_sat_value(op: string, x: BigInt, y: BigInt, bits: int, signed: bool) -> BigInt

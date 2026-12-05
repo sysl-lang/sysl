@@ -156,7 +156,7 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
         // `Op.Add` -- an enum's variant is a value known while compiling, and is typed and run as one.
         if names_type(cx, receiver) then const_run(cx, e, true) else None
 
-    Unary(op, operand) -> const_unary(cx, op, operand)
+    Unary(op, operand) -> const_unary(cx, e, op, operand)
     Binary(op, l, r) -> const_binary(cx, e, op, l, r)
     // A comparison that asks about a type's make-up -- `T::Kind == Kind.Struct`, where the enum value
     // on the right is no constant the fold holds -- is typed and run whole.
@@ -338,7 +338,8 @@ const_of_name(cx: &Analyzer, name: string) -> Option[Const]
 
     cx.an.consts_in_progress.push(key.unwrap())
 
-    val out = if mentions_wrap_sat(d.init.unwrap()) then const_decl_value(inner, d.init.unwrap(), const_type(inner, d))
+    val out = if mentions_wrap_sat(d.init.unwrap()) || mentions_complement(d.init.unwrap())
+        const_decl_value(inner, d.init.unwrap(), const_type(inner, d))
     else const_fold(inner, d.init.unwrap())
 
     cx.an.consts_in_progress.truncate(cx.an.consts_in_progress.len() - 1)
@@ -350,7 +351,10 @@ end const_of_name
 private dotted_name(cx: &Analyzer, receiver: Expr, name: string) -> Option[string] =
     dotted_name_written(cx, receiver).map(head -> s"$head.$name")
 
-private const_unary(cx: &Analyzer, op: string, operand: Expr) -> Option[Const]
+// **A complement is read at the width its operand is written at** (`wrap_sat.sysl`'s
+// `mentions_complement`): `~u8(0)` is 255, where the width-less `-1` is the answer only at a signed
+// width, which is what a bare `~5` is.
+private const_unary(cx: &Analyzer, whole: Expr, op: string, operand: Expr) -> Option[Const]
     val v = const_fold(cx, operand)
 
     if v.is_none() then return None
@@ -358,7 +362,7 @@ private const_unary(cx: &Analyzer, op: string, operand: Expr) -> Option[Const]
     v.unwrap() match
         ConstInt(n) ->
             if op == "-" then Some(ConstInt(negate(n)))
-            else if op == "~" then Some(ConstInt(big_not(n)))
+            else if op == "~" then const_wrap_sat(cx, whole, None).or_else(() -> Some(ConstInt(big_not(n))))
             else None
         ConstFloat(f) -> if op == "-" then Some(ConstFloat(0.0 - f)) else None
         ConstBool(b) -> if op == "!" then Some(ConstBool(!b)) else None

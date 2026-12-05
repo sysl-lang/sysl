@@ -1,0 +1,116 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.testing.skip
+
+// **A constant's `~` is read at the width its operand is written at** (`wrap_sat.sysl`'s
+// `mentions_complement`, `const_fold.sysl`'s `const_unary`). The untyped fold holds width-less numbers,
+// so `~u256(0)` was -1 there: alone it was refused (`'K' does not fit byte: -1`), reduced it was
+// refused, and divided it folded to a quiet 0. The oracle is the program itself: each constant is
+// compared with the same expression computed at run time through an identity the optimizer does not
+// see through.
+//
+// Axes: width (a byte, a word, past the register pair, 256, 4096), signedness, the operator after the
+// complement (none, `/`, `%`, `-` then `%`, `>>`), the operand (written at a width, an untyped literal
+// in a typed constant), the constant's type (written, inferred), a constant read by another, and the
+// other places a constant is folded (`@assert`, a module `val`).
+
+private cpl_ran(text: string) -> string
+    val root = make_temp_dir("sysl-cpl").unwrap()
+    val exe = s"$root/built"
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> s"did not build: ${failure_text(why)}"
+        Ok(_) ->
+            capture(exe, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end cpl_ran
+
+private cpl_prints(text: string, printed: string)
+    if std_root().is_err() || !clang_available() then skip("the standard module's source or clang is not on this machine")
+
+    assert_eq(cpl_ran(text), printed)
+
+private val CplKeep: string = "@noinline\nk[T](x: T) -> T = x\n\n"
+
+// Five constants at `ty` and the line comparing each with its run-time value.
+private cpl_width(ty: string, n: int) -> (string, string)
+    val decls = s"const A$n: $ty = ~$ty(0) / 13\n" +
+                s"const B$n: $ty = ~$ty(0) % 113\n" +
+                s"const C$n: $ty = ~$ty(5)\n" +
+                s"const D$n: $ty = (~$ty(0) - 1) % 97\n" +
+                s"const E$n: $ty = ~$ty(0) >> 3\n"
+    val line = s"    print(A$n == ~k($ty(0)) / 13, B$n == ~k($ty(0)) % 113, " +
+               s"C$n == ~k($ty(5)), D$n == (~k($ty(0)) - 1) % 97, E$n == ~k($ty(0)) >> 3)\n"
+    (decls, line)
+end cpl_width
+
+@test("a complement folds at its width before /, %, - and >>, at every width, unsigned and signed")
+cpl_every_width()
+    var decls = ""
+    var lines = ""
+    var want = ""
+    var n = 0
+
+    for ty in ["u8", "u64", "u129", "u256", "u4096", "i8", "i129", "i256", "i4096"]
+        val (d, l) = cpl_width(ty, n)
+
+        decls += d
+        lines += l
+        want += "true true true true true\n"
+        n += 1
+    end for
+
+    cpl_prints(CplKeep + decls + "\nmain()\n" + lines, want)
+end cpl_every_width
+
+@test("a folded complement has the value its width gives it, divided, reduced and alone")
+cpl_values()
+    cpl_prints(raw"""
+        const K: u8 = ~u8(0)
+        const Q: u8 = ~u8(0) / 3
+        const R: u256 = ~u256(0) % 1_000_000_007
+        const D: u256 = ~u256(0) / (u256(1) << 200)
+        const S: i8 = ~i8(5) % 4
+        const T: i256 = ~i256(0) / -1
+
+        main()
+            print(K, Q, R, D, S, T)
+        """, "255 85 792845265 72057594037927935 -2 1\n")
+end cpl_values
+
+@test("an untyped operand takes the constant's width, an inferred constant its operand's, and a constant read by another keeps its value")
+cpl_literal_inferred_and_read()
+    cpl_prints(raw"""
+        const N: u8 = ~0 / 3
+        const I = ~u16(0)
+        const J: u16 = I / 5
+        const M: u32 = ~0
+        val V: u8 = ~0 / 3
+
+        main()
+            print(N, I, J, M, V)
+        """, "85 65535 13107 4294967295 85\n")
+end cpl_literal_inferred_and_read
+
+@test("an @assert and a bare ~ of an int read the complement at their own width")
+cpl_other_contexts()
+    cpl_prints(raw"""
+        @assert(~u8(0) / 5 == 51)
+        @assert(~u256(0) % 10 == 5)
+
+        const P = ~5
+
+        main()
+            print(P, ~5 / 2)
+        """, "-6 -3\n")
+end cpl_other_contexts
