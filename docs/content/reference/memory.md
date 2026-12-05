@@ -3255,13 +3255,75 @@ worker worker-7
   the first has no count at all, and the second's is atomic already.
 - **A field, an array element, an `Option` and an enum payload** of the object are followed, so a
   `&sync Cfg` whose `names: [2]string` and `alias: Option[string]` were built at run time shares each.
-  A field a `@guards` guards, a frozen buffer's elements and a struct promising `@unchecked(Share)` are
-  left as they are, as the rule about what a `&sync T` may hold leaves them.
+  A field a `@guards` guards and a frozen buffer's elements are left as they are, as the rule about
+  what a `&sync T` may hold leaves them. So is every field of a struct promising `@unchecked(Share)`
+  that its author wrote out in full; a field that mentions a type parameter the promise asks `Share`
+  of is the next bullet's.
 - **What it costs**: the copy, once per string per object made, and on every share of any string a
   test of the mark, made on the count it was about to change anyway. A program that shares nothing
   never sets the mark, and its counts change as they always did.
 - **Where a word cannot be changed indivisibly** (Armv6-M) nothing is marked: the copy is still made,
   and its count is an ordinary one.
+- **A slot of a shared node copies in at every store.** In an `@unchecked(Share)` struct instantiated
+  with a count argument of `sync`, a field that mentions a type parameter the promise asks `Share` of
+  holds whatever its user puts there, so every store into it copies the strings it stores: the box the
+  object is made in, an assignment (plain, compound, or into one element), and a `slot_put` handed the
+  slot's `&` directly. `PVec[string, sync]` is such a node. A second name for such a slot, through
+  which a store would copy nothing, is refused where the slot may hold a string — a `&` anywhere but
+  as `slot_put`'s or `slot_take`'s pointer, a `ref`, a `*self` member called on it — and a view of it
+  is read-only. The `plain` instance of the same struct copies nothing and refuses nothing. A promised
+  struct with no count parameter still refuses a string, since nothing says which of its objects are
+  shared.
+
+```sysl
+import sysl.threads.scope
+
+@unchecked(Share)
+struct Slot[T, count K]
+    private item: T
+
+    put(*self, x: T)
+        self.item = x
+
+    get(*self) -> T = self.item
+
+val n = 7
+val s: &sync Slot[string, sync] = Slot(s"made-$n")
+val first = s.get()
+
+s.put(s"next-$n")
+
+val lens = scope((t) ->
+    val a = t.spawn(() -> s.get().len)
+    val b = t.spawn(() -> (s.get() + first).len)
+
+    a.join() * 100 + b.join())
+
+print(lens, first, s.get())
+```
+
+```output
+612 made-7 next-7
+```
+
+```sysl
+@unchecked(Share)
+struct Slot[T, count K]
+    private item: T
+
+    store(*self, x: T)
+        val p = &self.item
+
+        *p = x
+
+var s: Slot[string, sync] = slot_empty()
+
+s.store("a")
+```
+
+```error
+'&' hands out an address into the 'item' of a 'Slot[string, sync]', where every string stored is copied into bytes with an atomic count
+```
 
 **A string is shared only where something copies it on the way.** Module storage is reached rather
 than captured, so a string there stays in its own domain, and so does a string among a view's

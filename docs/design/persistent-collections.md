@@ -248,7 +248,8 @@ version they took. Nothing else in `sysl.container` can do both: a `Map` crosses
 `Mutex`, and a `Frozen` cannot be updated.
 
 The cost is the atomic count on each node a path copy touches, plus the string copy-in rule
-(`memory.md § A string crosses into a shared object`) for strings first stored in a shared node — an
+(`memory.md § A string crosses into a shared object`, its bullet on a slot of a shared node: every
+store into a `sync` node's element slot copies in) for strings first stored in a shared node — an
 old node's strings are shared already and are not copied again.
 
 ## 2. The representation
