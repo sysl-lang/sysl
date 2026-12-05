@@ -312,6 +312,55 @@ icd_a_broken_zero_traps_at_startup()
               "main()\n    print(\"reached\", Z.lo)\n",
               "", "invariant of 'Open' failed: clause 'lo < hi'")
 
+// A zero is written as a block -- each struct's check, then the zero -- and a module binding over a
+// block of constants is run while compiling; the zero, never written, is not run as one.
+private val icd_open: string = "struct Open\n    lo: u32\n    hi: u32\n    invariant lo < hi\n\n"
+
+// guards: a module zero breaking an invariant inside a struct stays code, not a compile-time refusal
+@test("a zero breaking the clauses of a struct inside a struct stays code, the bare archive naming the invariant")
+icd_a_nested_zero_that_does_not_hold()
+    if cfv_skip() then return
+
+    val out = cfv_built(icd_open + "struct Holder\n    tag: u8\n    o: Open\n\nvar W: Holder" + icd_main +
+                        "int(W.o.lo)\n")
+
+    icd_refused(out, "W", "'W' starts at its zero, and what keeps it code is the 'invariant' of 'Open', " +
+                          "which a zero is checked against as any other value is — and the zero does not " +
+                          "satisfy it, so the check is left to trap when the program starts")
+end icd_a_nested_zero_that_does_not_hold
+
+// guards: a module zero breaking an invariant inside a struct or an array traps at startup
+@test("and a hosted program whose zero breaks a clause inside a struct or an array builds, and traps when it starts")
+icd_a_broken_nested_zero_traps_at_startup()
+    icd_traps(icd_open + "struct Holder\n    tag: u8\n    o: Open\n\nvar W: Holder\n\n" +
+              "main()\n    print(\"reached\", W.tag)\n",
+              "", "invariant of 'Open' failed: clause 'lo < hi'")
+    icd_traps(icd_open + "var A: [3]Open\n\nmain()\n    print(\"reached\", A[0].lo)\n",
+              "", "invariant of 'Open' failed: clause 'lo < hi'")
+end icd_a_broken_nested_zero_traps_at_startup
+
+@test("a local whose zero breaks the clauses traps where it is declared, when the program reaches it")
+icd_a_broken_local_zero_traps_at_run_time()
+    icd_traps(icd_open + "main()\n    print(\"before\")\n\n    var o: Open\n\n    print(\"not reached\", o.lo)\n",
+              "before\n", "invariant of 'Open' failed: clause 'lo < hi'")
+
+// guards: a written block of constants is run while compiling, its broken construction refused there
+@test("a written block of constants whose value breaks the clauses is refused while compiling, unlike the zero")
+icd_a_broken_written_block_is_refused()
+    icd_refuses(icd_open + "var B: Open =\n    val z: u32 = 0\n    Open(z, z)\n\nmain()\n    print(B.lo)\n",
+                "'B' traps while it is being compiled: the 'invariant' of 'Open' does not hold for Open(0, 0): " +
+                "clause 'lo < hi'")
+
+@test("and a written block of constants its clauses hold for is laid down as data")
+icd_a_written_block_that_holds()
+    if cfv_skip() then return
+
+    val out = cfv_built(icd_open + "var B: Open =\n    val z: u32 = 1\n    Open(z - 1, z)" + icd_main +
+                        "int(B.hi)\n")
+
+    cfv_laid_down(out, "@B = private global %struct.Open { i32 0, i32 1 }\n")
+end icd_a_written_block_that_holds
+
 // -- clauses the compiler cannot run -------------------------------------------------------------------
 
 // A call needs no mark to be run while compiling (`reference/ffi.md § What constant data is`), in a

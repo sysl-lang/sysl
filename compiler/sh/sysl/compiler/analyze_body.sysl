@@ -2385,7 +2385,11 @@ private laid_storage(cx: &Analyzer, typed: StorageTyped) -> TVal
     // does, with nothing to run.
     cx.an.evaluation.last_stop = ""
 
-    if init.is_some() && zero_holds(cx, d.name, init.unwrap())
+    // **A zero the clauses do not hold for is not run again as a written initializer would be**: it
+    // was never written, so it traps when the program starts rather than being refused here.
+    val starts_at_zero = init.is_some() && is_checked_zero(init.unwrap())
+
+    if starts_at_zero && zero_holds(cx, d.name, init.unwrap())
         init = None
     else if cx.an.evaluation.last_stop != ""
         // Why the zero's checks were left to the program's start.
@@ -2407,7 +2411,7 @@ private laid_storage(cx: &Analyzer, typed: StorageTyped) -> TVal
     // its view at startup, being storage the program reassigns.
     var imaged = init.is_none() || (laid_down(init.unwrap()) && !(writable && builds_view(init.unwrap())))
 
-    if !imaged
+    if !imaged && !starts_at_zero
         cx.an.evaluation.last_stop = ""
 
         // A whole initializer that trapped is refused already; its parts are not run again.
@@ -2796,9 +2800,8 @@ private is_zero_expr(e: TExpr) -> bool = *e.kind match
     _ -> false
 
 // Whether an initializer is the zero of a type whose structs carry clauses, as `checked_zero` writes
-// it -- each struct's check of its own zero, then the zero -- with every one of those clauses run
-// here and holding.
-private zero_holds(cx: &Analyzer, name: string, init: TExpr) -> bool
+// it: each struct's check of its own zero, then the zero.
+private is_checked_zero(init: TExpr) -> bool
     val b = *init.kind match
         TBlockExpr(block) -> block
         _ -> return false
@@ -2811,9 +2814,24 @@ private zero_holds(cx: &Analyzer, name: string, init: TExpr) -> bool
             _ -> return false
 
         *check.kind match
-            TStructInvCheck(value, decl, inv_fn) ->
-                if !is_zero_expr(value) then return false
-                if !const_invariant_holds(cx, name, check.span, value, value, decl, inv_fn, false) then return false
+            TStructInvCheck(value, _, _) -> if !is_zero_expr(value) then return false
+            _ -> return false
+
+    true
+end is_checked_zero
+
+// Whether every clause a checked zero (`is_checked_zero`) carries holds for it, run here.
+private zero_holds(cx: &Analyzer, name: string, init: TExpr) -> bool
+    val b = *init.kind match
+        TBlockExpr(block) -> block
+        _ -> return false
+
+    for s in b.stmts
+        s match
+            TExprStmt(check) -> *check.kind match
+                TStructInvCheck(value, decl, inv_fn) ->
+                    if !const_invariant_holds(cx, name, check.span, value, value, decl, inv_fn, false) then return false
+                _ -> return false
             _ -> return false
 
     true
