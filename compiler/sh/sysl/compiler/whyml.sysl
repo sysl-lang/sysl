@@ -94,7 +94,6 @@ whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool) 
     var ghosts: Buf[string] = buf()
     var invs: Buf[TFunc] = buf()
     var derived: Buf[string] = buf()
-    val library = std_root().unwrap_or("")
 
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
@@ -113,7 +112,7 @@ whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool) 
         // `==` is translated where it is used, field by field.
         if !why_has(mine, f.declared_in) then continue
 
-        if why_derived(f, library)
+        if why_derived(f)
             derived.push(f.name)
         else
             funcs.push(f)
@@ -122,7 +121,7 @@ whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool) 
         end if
     end for
 
-    var g = WhyGen(funcs, ghosts, check_overflow, buf(), buf(), buf(), buf(), buf(), buf(), invs, buf(),
+    var g = WhyGen(why_callees_first(funcs), ghosts, check_overflow, buf(), buf(), buf(), buf(), buf(), buf(), invs, buf(),
                    buf(), buf(), derived)
 
     why_module(&g, name).map_err((what) -> s"the proof backend does not translate $what")
@@ -286,9 +285,10 @@ private why_function(g: *WhyGen, f: TFunc) -> Result[string, string]
 end why_function
 
 // Whether a function's body is the library's: what a `derives` clause wrote for one of the program's
-// own types, which carries the file of the `derive` body it was made from.
-private why_derived(f: TFunc, library: string) -> bool = f.src match
-    Some(src) -> library.len > 0 && src.name.starts_with(library)
+// own types, which carries the file of the `derive` body it was made from (a library file is named
+// under `StdPrefix` whatever path it was read from).
+private why_derived(f: TFunc) -> bool = f.src match
+    Some(src) -> src.name.starts_with(s"$StdPrefix/")
     None -> false
 
 // Whether a body calls the function it belongs to, contracts left out as the reference leaves them.
@@ -308,6 +308,44 @@ end why_recursive
 private why_note_call(e: TExpr, name: string, at: *bool)
     *e.kind match
         TCall(callee, _, _, _) -> if callee == name then *at = true
+        _ -> ()
+
+// The functions with each one after every function of the list it calls, the declaration order kept
+// where calls do not decide it: WhyML knows a name only below its definition, and a struct's members
+// are listed after the functions that may call them.
+private why_callees_first(funcs: Buf[TFunc]) -> Buf[TFunc]
+    var out: Buf[TFunc] = buf()
+    var seen: Buf[string] = buf()
+
+    for f in funcs
+        why_place_after_callees(funcs, f, &out, &seen)
+
+    out
+end why_callees_first
+
+private why_place_after_callees(funcs: Buf[TFunc], f: TFunc, out: *Buf[TFunc], seen: *Buf[string])
+    if why_has(*seen, f.name) then return
+
+    seen.push(f.name)
+
+    var called: Buf[string] = buf()
+    val into = &called
+
+    walk_stmts(f.body.stmts, expr_walk(true, (e) -> why_note_callee(e, into)))
+
+    if f.body.result.is_some() then
+        walk_texpr(f.body.result.unwrap(), expr_walk(true, (e) -> why_note_callee(e, into)))
+
+    for name in called
+        for other in funcs
+            if other.name == name then why_place_after_callees(funcs, other, out, seen)
+
+    out.push(f)
+end why_place_after_callees
+
+private why_note_callee(e: TExpr, into: *Buf[string])
+    *e.kind match
+        TCall(callee, _, _, _) -> into.push(callee)
         _ -> ()
 
 // A body that is one expression, which is what a `@ghost` function's has to be.
@@ -369,6 +407,17 @@ private why_struct(g: *WhyGen, d: StructType) -> Result[string, string]
     val scope = why_capitalized(why_ident(d.name()))
 
     if why_has(g.structs, d.name()) then return Ok(scope)
+
+    // A tuple is held as a struct, but nothing writes its construction or its positional reads, so it
+    // is refused by its own name.
+    if d.base == tuple_base(d.targs.len())
+        var parts: Buf[string] = buf()
+
+        for t in d.targs
+            parts.push(type_show(t))
+
+        return Err(s"the type (${why_joined(parts, ", ")}${if d.targs.len() == 1 then "," else ""})")
+    end if
 
     // A field of a union reads bytes another field wrote, and WhyML has no model of bytes to say what
     // that read is, so a union is refused by name rather than with the types not built yet.
@@ -863,6 +912,8 @@ private why_tail(g: *WhyGen, tail: Option[TExpr]) -> Result[string, string] = ta
         TStore(_, _, _, false) -> why_statement(g, e)
         TUpdate(_, _, _, _, _, _, false) -> why_statement(g, e)
         TRecheck(_, _, _, _) -> why_statement(g, e)
+        TWhile(_, _, _, _) -> why_statement(g, e)
+        TCheckedLoop(_, _, _) -> why_statement(g, e)
         _ -> why_code(g, e)
     None -> Ok("()")
 

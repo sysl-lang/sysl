@@ -713,11 +713,117 @@ may not declare a variable or run a loop.
 The scalar fragment: functions whose parameters, locals and result are integers and booleans;
 arithmetic and comparison; `if`; `while`; local variables and assignment; `require`, `ensure`,
 `result`, `old`, both quantifiers, loop `invariant` and `variant`, function `variant`, and `@ghost`
-declarations.
+declarations. Structs of those, with their invariants, are the next section.
 
 Anything else is refused **by name** — *"the proof backend does not translate an array or a slice"* —
 so that a gap in the translator reads as a gap in the translator, and not as a program the prover
 disliked. Arrays are the largest absence.
+
+### Structs and their invariants
+
+A struct whose fields translate — integers, booleans, and structs of them, a generic struct at a
+concrete instance among them — is a WhyML record. Construction, a field read, a field write on a
+`var` or through `*self` or another `*` parameter, passing and returning by value, and a derived `==`
+and `!=` (compared field by field) all translate. A member is a function taking its receiver: `self`
+by value, `*self` as a WhyML `ref`.
+
+**The struct's `invariant` is assumed and proved at exactly the points the running program checks
+it** ([Checked at every write](errors.md#checked-at-every-write-not-only-at-construction)). It is
+*assumed* of every struct a function is handed — a `self` or `*self` receiver and every parameter of
+the type — because every one of those was checked when it was last written. It is *proved* at every
+construction (the zero value of a `var` with no initializer included), after every field write
+(through every struct the written place is inside, innermost first), of a struct a function returns,
+and of what a `*` parameter points at when the function ends. A `while` loop is told that each struct
+it can write still holds its invariant.
+
+A member that keeps the invariant proves:
+
+```sysl
+struct Range
+    lo: int
+    hi: int
+    invariant lo <= hi
+
+    grow(*self, k: int)
+        require k >= 0 && k <= 1000
+        require self.hi <= 1000000
+        self.hi += k
+
+var r = Range(2, 5)
+
+r.grow(3)
+print(r.lo, r.hi)
+```
+
+```output
+2 8
+```
+
+```bash
+$ sysl prove range.sysl
+…
+Goal range_grow'vc.
+Prover result is: Valid (0.01s, 29 steps).
+
+every goal was discharged
+```
+
+One that breaks it leaves its goal, naming the member, and the command exits 2. The running program
+traps at the same write:
+
+```sysl
+struct Range
+    lo: int
+    hi: int
+    invariant lo <= hi
+
+    wreck(*self)
+        require self.hi < 1000000
+        self.lo = self.hi + 1
+```
+
+```bash
+$ sysl prove wreck.sysl
+…
+Goal range_wreck'vc.
+Prover result is: Unknown (unknown) (0.01s, 28 steps).
+```
+
+What is assumed is a fact the body may use. A count the invariant keeps positive is a safe divisor,
+and the division's goal — that the divisor is not zero — follows from the assumption alone:
+
+```sysl
+struct Rate
+    total: int
+    count: int
+    invariant count > 0
+    invariant total >= 0
+
+    mean(self) -> int = self.total / self.count
+
+print(Rate(12, 4).mean())
+```
+
+```output
+3
+```
+
+```bash
+$ sysl prove rate.sysl
+…
+Goal rate_mean'vc.
+Prover result is: Valid (0.01s, 54 steps).
+
+every goal was discharged
+```
+
+Without the two `invariant` lines the same `mean` leaves its goal (`Timeout`): nothing says `count`
+is not zero.
+
+A struct with a field the translator cannot take is refused with the field and the struct named, as
+far out as it is nested — *"the proof backend does not translate the type string, in the field 'name'
+of 'Named', in the field 'inner' of 'Box'"*. A tuple, a union, a struct with no fields and one with C
+bitfields are refused by name.
 
 ### Installing Why3
 
