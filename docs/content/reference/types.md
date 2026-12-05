@@ -2127,7 +2127,7 @@ What a call through a marked type may be handed is in [memory](/reference/memory
 
 **A function pointer type takes the mark too**, with the same meaning: `*extern(@keeps *Heap) ->
 unit` is the type of a pointer to a function that may keep its parameter, and a function whose
-address is taken at it may. The mark is part of that type as well, and is named in no symbol:
+address is taken at it may. The mark is part of that type as well, so a generic made at one with it and one without is two instantiations:
 
 ```sysl
 type Roots = *extern(@keeps *int) -> unit
