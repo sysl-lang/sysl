@@ -1,0 +1,354 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status, Var}
+import sysl.text.Search
+
+// **`sysl.container.PVec[T, K]` as whole programs**: what the library's own tests
+// (`library/sysl/container/pvec_tests.sysl`) cannot see from inside one process -- the counted heap's
+// net after every operation over an element with a `Drop`, the bytes a build in place allocates against
+// one that copies a path a push, a teardown deeper than a recursive release could survive, a shared
+// version read by eight threads while its owner writes its own, a trap and what it said, the refusal of
+// an element with an ordinary count in the shared kind, and `Default`, whose module depends on
+// `sysl.container`.
+//
+// The axes: the build (-O0 and the default level; the counted heap; the bytes counted), the kind
+// (`plain`, `sync`), the element (an `int`, a `&T` with a `Drop`, a `&T` holding another vector), the
+// writer (the `(self)` members, which copy a path, and the `_mut` members, which write what only they
+// hold), and how a run ends (to its end, a trap, a refusal).
+//
+// Cells skipped: ThreadSanitizer (the threads read nodes no thread writes; the owner's writes go to
+// copies, which the counted test pins), and a bare-metal target (the vector allocates, as every
+// container in `sysl.container` does; `sysl.container.ring` is the allocation-free one).
+
+private pvc_ready() -> bool = std_root().is_ok() && clang_available()
+
+private struct PvcRun
+    state: Status
+    out: string
+    err: string
+    bytes: long
+end PvcRun
+
+// The program built -- on the counted heap where `counted` -- and run to its end.
+private pvc_main(body: string, level: string = DefaultOptimization, counted: bool = false) -> PvcRun
+    val root = make_temp_dir("sysl-pvc").unwrap()
+
+    write_text(s"$root/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", body).unwrap()
+
+    val exe = s"$root/built"
+
+    if counted then force_alloc_counting(true)
+
+    val made = build_native_program(root, None, None, level, Some(exe))
+
+    if counted then force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return PvcRun(Status.Exited(-1), "", failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [Var(alloc_bytes_variable(), "1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> PvcRun(Status.Exited(-1), "", "the program that was built could not be run", -1)
+        Ok(o) ->
+            val err = o.err.unwrap_or("")
+
+            PvcRun(o.status, o.text, err, if counted then alloc_bytes_reported(err) else 0)
+end pvc_main
+
+private val PvcHead: string = "import sysl.container.{PVec, pvec, pvec_of}\n\n"
+
+@test("every operation over an element with a Drop lets each element go once and leaves the counted heap at zero")
+pvc_counted_drops()
+    if !pvc_ready() then return
+
+    val text = PvcHead + raw"""
+        struct Res
+            n: int
+
+        var made = 0
+        var gone = 0
+
+        impl Drop for Res
+            drop(self)
+                gone += 1
+
+        mk(n: int) -> &Res
+            made += 1
+            Res(n)
+
+        run[count K]()
+            var v: PVec[&Res, K] = pvec()
+
+            for i in 0..<1100 do v.push_mut(mk(i))
+
+            val kept = v
+
+            for i in 0..<300 do v.set_mut((i * 7) % 1100, mk(-i))
+
+            val w = v.slice(0, 600).concat(kept.slice(10, 50))
+            var p = kept
+
+            for _ in 0..<1050 do p.pop_mut()
+
+            val q = p.push(mk(5)).update(3, (r) -> mk(r.n + 1)).set(40, mk(9))
+            var t = w
+
+            t.truncate_mut(33)
+            v.truncate_mut(1025)
+            print(v.len(), kept.len(), w.len(), p.len(), q.len(), t.len(), q[3].n, kept[3].n)
+
+        main()
+            run[plain]()
+            print(made == gone, made)
+        """
+    val want = "1025 1100 640 50 51 33 4 3\ntrue 1403\n"
+
+    for level in ["0", DefaultOptimization]
+        val ran = pvc_main(text, level, true)
+
+        assert_eq(ran.out, want, ran.err)
+        assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_counted_drops
+
+@test("a shared-kind vector of plain elements gives every node back as the one-thread kind does")
+pvc_counted_shared()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        var v: PVec[int, sync] = pvec()
+
+        for i in 0..<40000 do v.push_mut(i)
+
+        val old = v
+
+        for i in 0..<40000 do v.set_mut(i, -i)
+        while v.len() > 1000 do v.pop_mut()
+
+        print(v.len(), v[999], old[39999], v.slice(0, 33).len())
+        """, DefaultOptimization, true)
+
+    assert_eq(ran.out, "1000 -999 39999 33\n", ran.err)
+    assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_counted_shared
+
+// The bytes a build of `n` elements allocated in all, by the member `how` names.
+private pvc_build_bytes(how: string, n: int) -> long
+    val body = if how == "mut" then "v.push_mut(i)" else "v = v.push(i)"
+    val ran = pvc_main(PvcHead + s"var v: PVec[int] = pvec()\n\nfor i in 0..<$n do $body\n\nprint(v.len())\n",
+                       DefaultOptimization, true)
+
+    assert_eq(ran.out, s"$n\n", ran.err)
+    ran.bytes
+end pvc_build_bytes
+
+@test("push_mut on a vector nothing else holds writes in place: bytes grow with the elements, not with a path per push")
+pvc_in_place_bytes()
+    if !pvc_ready() then return
+
+    val small = pvc_build_bytes("mut", 20000)
+    val large = pvc_build_bytes("mut", 40000)
+    val copying = pvc_build_bytes("copy", 20000)
+
+    // A leaf of 32 ints is 256 bytes of elements and a box header; the branches add a thirty-second.
+    assert(small < 20000 * 12, s"20000 in-place pushes allocated $small bytes")
+    assert(large < small * 2 + 4096 && large > small * 2 - 4096, s"$small bytes for 20000, $large for 40000")
+    // A push through `(self)` copies the tail it writes, so every push allocates a leaf.
+    assert(copying > 20000 * 100, s"20000 copying pushes allocated only $copying bytes")
+end pvc_in_place_bytes
+
+@test("a builder copied from a kept vector copies one path at its first push and writes in place after it")
+pvc_builder_from_kept()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        var v: PVec[int] = pvec()
+
+        for i in 0..<20000 do v.push_mut(i)
+
+        val kept = v
+        var w = v
+
+        for i in 0..<20000 do w.push_mut(i)
+        w.set_mut(5, -5)
+        print(kept.len(), kept[5], w.len(), w[5], w[39999])
+        """, DefaultOptimization, true)
+    val built = pvc_build_bytes("mut", 20000)
+
+    assert_eq(ran.out, "20000 5 40000 -5 19999\n", ran.err)
+    assert(ran.bytes < built * 2 + 8192, s"two builds of 20000 cost $built each, the builder ${ran.bytes} in all")
+end pvc_builder_from_kept
+
+@test("a vector of vectors two hundred thousand deep, and one of a million elements, are torn down without the stack growing")
+pvc_deep_drop()
+    if !pvc_ready() then return
+
+    val text = PvcHead + raw"""
+        struct Nest
+            inner: PVec[&Nest]
+
+        var gone = 0
+
+        impl Drop for Nest
+            drop(self)
+                gone += 1
+
+        deep()
+            var top: PVec[&Nest] = pvec()
+
+            for i in 0..<200000
+                var next: PVec[&Nest] = pvec()
+
+                next.push_mut(Nest(top))
+                top = next
+
+            print(top.len())
+
+        wide()
+            var v: PVec[int, sync] = pvec()
+
+            for i in 0..<1000000 do v.push_mut(i)
+            print(v[999999])
+
+        main()
+            deep()
+            print(gone)
+            wide()
+            print("done")
+        """
+
+    for level in ["0", DefaultOptimization]
+        val ran = pvc_main(text, level, true)
+
+        assert_eq(ran.out, "1\n200000\n999999\ndone\n", ran.err)
+        assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_deep_drop
+
+@test("eight threads read one shared version with no lock while its owner writes its own copy in place")
+pvc_threads()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        import sysl.threads.scope
+
+        sum(v: PVec[int, sync], from: usize) -> int
+            var t = 0
+
+            for i in from..<v.len() do t += v[i]
+            for i in 0..<from do t += v[i]
+            t
+
+        var v: PVec[int, sync] = pvec()
+
+        for i in 0..<5000 do v.push_mut(i * 3)
+
+        val snap = v
+
+        val total = scope((s) ->
+            val a = s.spawn(() -> sum(snap, 0))
+            val b = s.spawn(() -> sum(snap, 31))
+            val c = s.spawn(() -> sum(snap, 1024))
+            val d = s.spawn(() -> sum(snap, 4999))
+            val e = s.spawn(() -> snap.iter().rev().fold(0, (t, x) -> t + x))
+            val f = s.spawn(() -> snap.iter().fold(0, (t, x) -> t + x))
+            val g = s.spawn(() -> sum(snap.push(7).pop().unwrap().0, 77))
+            val h = s.spawn(() -> sum(snap.set(0, 0), 3000))
+            var mine = snap
+
+            for i in 0..<3000 do mine.set_mut(i, -1)
+            mine.push_mut(1)
+            print(mine[0], mine[2999], mine[3000], mine.len())
+
+            a.join() + b.join() + c.join() + d.join() + e.join() + f.join() + g.join() + h.join())
+
+        print(total == 8 * (4999 * 5000 / 2 * 3), snap[0], snap[2999], snap.len())
+        """, DefaultOptimization, true)
+
+    assert_eq(ran.out, "-1 -1 9000 5001\ntrue 0 8997 5000\n", ran.err)
+    assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_threads
+
+@test("the shared kind refuses an element whose count is ordinary, naming the field that reaches it")
+pvc_sync_refuses_plain_element()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        struct Cell
+            n: int
+
+        val v: PVec[&Cell, sync] = pvec()
+
+        print(v.len())
+        """)
+
+    assert(ran.state == Status.Exited(-1), s"built and ran: ${ran.out}")
+    assert(ran.err.contains("every count inside it has to be atomic"), ran.err)
+    assert(ran.err.contains("&Cell"), ran.err)
+end pvc_sync_refuses_plain_element
+
+// TODO: un-ignore when a string stored into an `@unchecked(Share)` node made at `sync` is copied in, as
+// `count-kind.md § Interactions` says a string stored into an object made at `K = sync` is.
+@test("strings made at run time cross in the shared kind, each copied in where it is first stored",
+      ignore: "an @unchecked(Share) node's element slots are left out of the string copy-in rule, so PVec[string, sync] is refused")
+pvc_sync_strings()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        import sysl.threads.scope
+
+        var v: PVec[string, sync] = pvec()
+
+        for i in 0..<40 do v.push_mut(s"name-$i")
+
+        val snap = v
+        val n = scope((s) -> s.spawn(() -> snap[39].len + snap[0].len).join())
+
+        print(n, snap[39])
+        """, DefaultOptimization, true)
+
+    assert_eq(ran.out, "13 name-39\n", ran.err)
+    assert_eq(alloc_count_reported(ran.err), 0)
+end pvc_sync_strings
+
+@test("a subscript, a set and a slice past the end trap with an array's report")
+pvc_traps()
+    if !pvc_ready() then return
+
+    val head = PvcHead + "val v = pvec_of([10, 20, 30])\nval i: usize = 3\n"
+
+    for (tail, said) in [("print(v[2])\nprint(v[i])\n", "index 3 out of bounds for length 3 (main.sysl:"),
+                         ("print(v[2])\nprint(v.set(i, 1).len())\n", "index 3 out of bounds for length 3 (main.sysl:"),
+                         ("print(v[2])\nprint(v.set(-1, 1).len())\n",
+                          "index 18446744073709551615 out of bounds for length 3 (main.sysl:"),
+                         ("print(v[2])\nprint(v.slice(0, 4).len())\n", "index 4 out of bounds for length 3 (main.sysl:")]
+        for level in ["0", DefaultOptimization]
+            val ran = pvc_main(head + tail, level)
+
+            assert_eq(ran.out, "30\n")
+            assert(ran.err.starts_with(said), s"-O$level said '${ran.err}', not '$said'")
+            assert(ran.state == Status.Signalled(5), s"-O$level stopped with ${ran.state}")
+end pvc_traps
+
+@test("Default answers the empty vector in both kinds")
+pvc_default()
+    if !pvc_ready() then return
+
+    val ran = pvc_main(PvcHead + raw"""
+        import sysl.codec.Default
+
+        val a = PVec[int].default()
+        val b = PVec[real, sync].default()
+
+        print(a.len(), b.is_empty(), a)
+        """)
+
+    assert_eq(ran.out, "0 true []\n", ran.err)
+end pvc_default

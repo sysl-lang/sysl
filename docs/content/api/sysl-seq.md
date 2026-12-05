@@ -54,7 +54,7 @@ will be and grows once.
 
 ## Index
 
-[`generate`](#generate) [`Sequence`](#sequence) [Sequence for []const E](#sequence-for-const-e) [Sequence for [N]E](#sequence-for-ne) [Sequence for Buf[E]](#sequence-for-bufe)
+[`generate`](#generate) [`Sequence`](#sequence) [Sequence for []const E](#sequence-for-const-e) [Sequence for [N]E](#sequence-for-ne) [Sequence for Buf[E]](#sequence-for-bufe) [Sequence for PVec[E, K]](#sequence-for-pvece-k)
 
 ## Functions
 
@@ -159,3 +159,13 @@ is for and costs nothing -- the slice is the storage rather than a copy of it.
 **It is written out rather than left to the caller** so that a program holding a `Buf` reads the
 same as one holding a slice. Without it every call site would carry a `.view()` that says nothing
 about what it is doing.
+
+### Sequence for PVec[E, K]
+
+```sysl
+impl[E, count K] Sequence[E] for PVec[E, K]
+```
+
+A persistent vector answers each question by walking its leaves in order, the walk `for x in v`
+takes; the three that build fill a buffer of their own, so what they answer shares nothing with the
+vector.

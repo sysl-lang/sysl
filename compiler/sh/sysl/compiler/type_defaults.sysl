@@ -7,39 +7,61 @@ import sysl.math.bigint.from_int
 // A type parameter's default, checked where it is **written** (`reference/generics.md § A parameter
 // may carry a default`).
 //
-// A default belongs only where arguments are written: a trait, a struct and an enum are applied to
-// an argument list, and a default fills the arguments a use left out. A function's parameters are
-// fixed by what a call passes, a method's by that and its receiver, an `impl` block's by the type it
-// is for -- there are no call-site type arguments, so in none of the three is there a list with a
-// gap in it, and a default there is refused.
+// A trait, a struct and an enum are applied to an argument list, and a default fills the arguments a
+// use left out. A function and a method are called, and a default there is the parameter's last
+// resort: it stands in only where the written list, the arguments, the expected type and a binding's
+// first fixing use all left the parameter open (`generic.sysl`'s `solve`). An `impl` block's
+// parameters are fixed by the type it is for and nothing else, so there is never a gap for a default
+// to fill there, and one is refused.
 //
-// What a default has to **satisfy** is asked at each use instead, where the filled list is read.
+// What a type's default has to **satisfy** is asked at each use, where the filled list is read; a
+// function's or a method's default that names no other parameter is held to its bounds where it is
+// written, since every call that falls back on it would be refused for the same reason.
 
 // -- where a parameter is solved rather than written ----------------------------------------------
 
-// Refuses every default written on a parameter that is solved, over one file's declarations.
-check_solved_defaults(a: &Analysis, scope: Scope, body: Buf[Stmt])
+// Checks every default a function or a method writes, as a type's are checked, and refuses every one
+// an `impl` block writes, over one file's declarations. `late` is the second walk, once every `impl`
+// is in, which asks only whether each default holds its parameter's bounds.
+check_solved_defaults(a: &Analysis, scope: Scope, body: Buf[Stmt], late: bool = false)
     for item in body
         *item.kind match
-            FuncDecl(d) -> refuse_solved(a, scope, "the function", d.name, d.tdefaults, d.tvalues)
-            StructDecl(d) -> refuse_solved_members(a, scope, d.name, d.members)
-            EnumDecl(d) -> refuse_solved_members(a, scope, d.name, d.members)
-            TraitDecl(d) -> refuse_solved_members(a, scope, d.name, d.methods)
+            FuncDecl(d) ->
+                if !late || !d.bounds.is_empty()
+                    check_declared(a, scope, item.span, "function", d.name, d.tparams, d.tdefaults, d.tvalues,
+                                   if late then d.bounds else buf(), buf())
+            StructDecl(d) -> check_member_defaults(a, scope, d.name, d.tparams, d.tvalues, d.members, late)
+            EnumDecl(d) -> check_member_defaults(a, scope, d.name, d.tparams, d.tvalues, d.members, late)
+            TraitDecl(d) -> check_member_defaults(a, scope, d.name, d.tparams, d.tvalues, d.methods, late)
             ImplDecl(d) ->
                 val head = if d.trait_name == "" then type_text(d.for_type)
                 else s"${module_show(d.trait_name)} for ${type_text(d.for_type)}"
                 val owner = if d.trait_name == "" then type_text(d.for_type)
                 else module_show(d.trait_name)
 
-                refuse_solved(a, scope, "the 'impl' block", head, d.tdefaults, d.tvalues)
-                refuse_solved_members(a, scope, owner, d.methods)
+                if !late then refuse_solved(a, scope, "the 'impl' block", head, d.tdefaults, d.tvalues)
+
+                check_member_defaults(a, scope, owner, d.tparams, d.tvalues, d.methods, late)
             _ -> ()
 end check_solved_defaults
 
-private refuse_solved_members(a: &Analysis, scope: Scope, owner: string, ms: Buf[MethodDecl])
+// A method's defaults, read with its owner's parameters and `Self` standing for themselves, as its
+// signature reads them.
+private check_member_defaults(a: &Analysis, scope: Scope, owner: string, owner_tparams: Buf[string],
+                              owner_tvalues: Buf[TypeBinding], ms: Buf[MethodDecl], late: bool)
+    var outer: Buf[Binding] = buf()
+
+    outer.push(Binding("Self", Abstract("Self", buf())))
+
+    for i in 0..<owner_tparams.len()
+        outer.push(stand_in(a, owner_tparams, owner_tvalues, i))
+
     for item in ms
-        refuse_solved(a, scope, "the method", s"$owner.${item.name}", item.tdefaults,
-                      item.tvalues)
+        if late && item.bounds.is_empty() then continue
+
+        check_declared(a, scope, item.span, "method", s"$owner.${item.name}", item.tparams, item.tdefaults,
+                       item.tvalues, if late then item.bounds else buf(), outer)
+end check_member_defaults
 
 // One complaint per default, in the order of the parameters' names. A value parameter's default is
 // refused in the same words, the parameter named for the kind it is.
@@ -62,7 +84,9 @@ private refuse_solved(a: &Analysis, scope: Scope, noun: string, label: string,
 
         said.push(b.name)
 
-        val kind = if binding_named(tvalues, b.name).is_some() then "value" else "type"
+        val declared = binding_named(tvalues, b.name)
+        val kind = if declared.is_none() then "type"
+        else if is_count_param(declared.unwrap()) then "count" else "value"
 
         a.fault(scope, b.typ.span, s"'${b.name}' is a $kind parameter of $noun '$label', whose type " +
                 "parameters are solved from what it is given rather than written where it is used " +
@@ -155,19 +179,25 @@ check_type_defaults(a: &Analysis)
 
         decl.kind match
             TraitOf(d) ->
-                check_declared(a, decl.scope, decl.span, "trait", key, d.tparams, d.tdefaults, d.tvalues)
+                check_declared(a, decl.scope, decl.span, "trait", key, d.tparams, d.tdefaults, d.tvalues,
+                               buf(), buf())
             StructOf(d) ->
-                check_declared(a, decl.scope, decl.span, "struct", key, d.tparams, d.tdefaults, d.tvalues)
+                check_declared(a, decl.scope, decl.span, "struct", key, d.tparams, d.tdefaults, d.tvalues,
+                               buf(), buf())
             EnumOf(d) ->
-                check_declared(a, decl.scope, decl.span, "enum", key, d.tparams, d.tdefaults, d.tvalues)
+                check_declared(a, decl.scope, decl.span, "enum", key, d.tparams, d.tdefaults, d.tvalues,
+                               buf(), buf())
             _ -> ()
 end check_type_defaults
 
+// `bounds` is handed only for a function or a method, whose defaults are held to them here; `outer`
+// is what a method's defaults may name besides its own parameters.
 private check_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key: string,
-                       tparams: Buf[string], tdefaults: Buf[TypeBinding], tvalues: Buf[TypeBinding])
+                       tparams: Buf[string], tdefaults: Buf[TypeBinding], tvalues: Buf[TypeBinding],
+                       bounds: Buf[NamedBounds], outer: Buf[Binding])
     if tdefaults.is_empty() then return
 
-    val outer = a.open_region()
+    val region = a.open_region()
     val trial = a.sandboxed()
     val queued = a.tables.members.pending.len()
     val tables = a.tables.members.vtables.len()
@@ -175,21 +205,40 @@ private check_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key
     val enums = a.tables.enum_insts.len()
     val constrained = a.tables.constrained_insts.len()
 
-    read_declared(a, scope, span, noun, key, tparams, tdefaults, tvalues)
+    read_declared(a, scope, span, noun, key, tparams, tdefaults, tvalues, bounds, outer)
 
     a.release(trial)
     rewind_instantiations(a, queued, tables, structs, enums, constrained)
-    a.close_region(outer)
+    a.close_region(region)
 end check_declared
 
+// What a parameter with no default stands for while the defaults after it are read: itself, and a
+// count parameter as the count it is, so a later default handing it on -- `[count K, count J = K]` --
+// reads it as one.
+private stand_in(a: &Analysis, tparams: Buf[string], tvalues: Buf[TypeBinding], i: usize) -> Binding
+    val tp = tparams[i]
+    val counted = binding_named(tvalues, tp)
+
+    if counted.is_some() && is_count_param(counted.unwrap()) then
+        return Binding(tp, ConstArg(from_int(0), count_kind_type(a), true,
+                                    term_param(values_before(tparams, tvalues, i), tp)))
+
+    Binding(tp, Abstract(tp, buf()))
+end stand_in
+
 private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key: string,
-                      tparams: Buf[string], tdefaults: Buf[TypeBinding], tvalues: Buf[TypeBinding])
+                      tparams: Buf[string], tdefaults: Buf[TypeBinding], tvalues: Buf[TypeBinding],
+                      bounds: Buf[NamedBounds], outer: Buf[Binding])
     var first: Option[usize] = None
 
     for i in 0..<tparams.len()
         if first.is_none() && has_binding(tdefaults, tparams[i]) then first = Some(i)
 
     if first.is_none() then return
+
+    // Handed bounds, the reading is the late one that asks only them; what else is wrong with the
+    // defaults was told by the first.
+    val only_bounds = !bounds.is_empty()
 
     // Arguments are written left to right, so a parameter with no default sitting behind one that
     // has could never be reached: leaving the earlier one out would leave nothing for the later one
@@ -199,7 +248,7 @@ private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key:
     for i in first.unwrap() + 1..<tparams.len()
         val tp = tparams[i]
 
-        if !has_binding(tdefaults, tp) then
+        if !only_bounds && !has_binding(tdefaults, tp) then
             a.fault(scope, span, s"'$tp' has no default and comes after '$head', which has one — a " +
                     s"use writes its arguments in order, so nothing could leave out '$head' and " +
                     s"still supply '$tp'")
@@ -212,24 +261,34 @@ private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key:
 
     if is_trait then known.push(Binding("Self", Abstract("Self", buf())))
 
+    for item in outer
+        known.push(item)
+
+    val self_named = is_trait || bound_type(outer, "Self").is_some()
+
     for i in 0..<tparams.len()
         val tp = tparams[i]
         val written = binding_named(tdefaults, tp)
 
-        // **A count parameter stands in as the count it is**, so a later default handing it on --
-        // `[count K, count J = K]` -- reads it as one.
         if written.is_none()
-            val counted = binding_named(tvalues, tp)
-
-            if counted.is_some() && is_count_param(counted.unwrap())
-                known.push(Binding(tp, ConstArg(from_int(0), count_kind_type(a), true,
-                                                term_param(values_before(tparams, tvalues, i), tp))))
-            else known.push(Binding(tp, Abstract(tp, buf())))
-
+            known.push(stand_in(a, tparams, tvalues, i))
             continue
         end if
 
         val t = written.unwrap()
+        val declared = binding_named(tvalues, tp)
+
+        if only_bounds
+            val mark = a.complaints()
+            val ty = if declared.is_none() then resolve_type(a, scope, t, known) else Abstract(tp, buf())
+
+            a.restore_complaints(mark)
+
+            if declared.is_none() then held_to_bounds(a, scope, t.span, noun, key, tparams, tp, ty, bounds, known)
+
+            known.push(Binding(tp, ty))
+            continue
+        end if
 
         if ref_mentions(t, one_name(tp)) then
             a.fault(scope, t.span, s"the default for '$tp' names '$tp' — a parameter cannot stand " +
@@ -242,15 +301,13 @@ private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key:
                 a.fault(scope, t.span, s"the default for '$tp' names '$later', which is fixed " +
                         "after it — a default may name only the parameters written before it")
 
-        if !is_trait && ref_mentions(t, one_name("Self")) then
+        if !self_named && ref_mentions(t, one_name("Self")) then
             a.fault(scope, t.span, s"'Self' is the type implementing a trait, and $noun " +
                     s"'${qualified_name(key)}' is not a trait — so the default for '$tp' has " +
                     "nothing to name")
 
         // A value parameter's default is held to what a written argument is: a value, of the type
         // the declaration wrote, that the type holds.
-        val declared = binding_named(tvalues, tp)
-
         if declared.is_none()
             known.push(Binding(tp, resolve_type(a, scope, t, known)))
             continue
@@ -261,6 +318,49 @@ private read_declared(a: &Analysis, scope: Scope, span: Span, noun: string, key:
 
         known.push(Binding(tp, if v.is_some() then v.unwrap() else Abstract(tp, buf())))
 end read_declared
+
+// **A function's or a method's default is held to its parameter's bounds where it is written**: a
+// call falls back on it only where nothing else said anything, and every such call would be refused
+// for the one mistake here. Asked only of a default that names no parameter, under bounds that name
+// no other: what one of those asks depends on the call.
+private held_to_bounds(a: &Analysis, scope: Scope, span: Span, noun: string, key: string,
+                       tparams: Buf[string], tp: string, ty: Type, bounds: Buf[NamedBounds],
+                       known: Buf[Binding])
+    if ty == Unknown || mentions_abstract(ty) then return
+
+    for nb in bounds
+        if nb.name != tp then continue
+
+        for b in nb.bounds
+            var others: Buf[string] = buf()
+
+            for other in tparams
+                if other != tp then others.push(other)
+
+            for item in known
+                if item.name != tp then others.push(item.name)
+
+            if any_ref_mentions(b.args, others) then continue
+
+            var one: Buf[NamedBounds] = buf()
+            var just: Buf[BoundRef] = buf()
+
+            just.push(b)
+            one.push(NamedBounds(tp, just))
+
+            if !check_param_bounds(a, scope, span, key, one_name(tp), one, one_type(ty), buf(),
+                                   "type parameter", scope, true) then
+                a.fault(scope, span, s"the default for '$tp' is ${type_show(ty)}, which does not " +
+                        s"implement '${bound_text(b)}' — $noun '${qualified_name(key)}' asks that of '$tp'")
+        end for
+end held_to_bounds
+
+private one_type(t: Type) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    out.push(t)
+    out
+end one_type
 
 // How many value parameters a list declares before its parameter `at`, which is that parameter's
 // symbol as `stand_ins` numbers them.

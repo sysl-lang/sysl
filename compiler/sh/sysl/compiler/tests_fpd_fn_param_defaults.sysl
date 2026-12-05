@@ -1,0 +1,363 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A function's and a method's type parameters may carry a default (`reference/generics.md § A
+// function's parameter may carry a default`). The default is the last resort: the written list, the
+// arguments, the expected type and a binding's first fixing use each win over it, in that order, and
+// it is held to the same rules a type's default is where it is written.
+//
+// Axes: what the parameter is (a type, a value, a count kind); what settles it instead (a written
+// argument, an argument, the expected type, a first fixing use, nothing); where the declaration is
+// (a free function, a struct's method, a trait's member reached through a bound, a generic body
+// calling it); what the default may be (closed, naming an earlier parameter, naming a later one,
+// breaking the suffix, failing a bound). Skipped: separate compilation (the default is read off the
+// declaration at each call, as an argument's default is, so a `.syslib` carries it with the rest of
+// the signature) and bare metal (nothing here emits differently from a written argument).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private fpd_skip() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return true
+
+    false
+end fpd_skip
+
+private fpd_skip_run() -> bool
+    if fpd_skip() then return true
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return true
+
+    false
+end fpd_skip_run
+
+private fpd_write(main: string) -> string
+    val root = make_temp_dir("sysl-fpd").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(root + "/main.sysl", main).unwrap()
+    root
+end fpd_write
+
+// What the program PRINTS, or what the build had to say about it.
+private fpd_ran(main: string) -> string
+    val root = fpd_write(main)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fpd_ran
+
+// Everything the analysis had to say about the program, or its LLVM text.
+private fpd_report(main: string) -> string
+    val root = fpd_write(main)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end fpd_report
+
+private fpd_prints(main: string, expected: string)
+    if fpd_skip_run() then return
+
+    val out = fpd_ran(main)
+
+    assert(out == expected, s"expected '$expected', got: $out")
+end fpd_prints
+
+// The program is refused with exactly this message, first, at this line and column of `main.sysl`.
+private fpd_refused(main: string, message: string, at: string)
+    if fpd_skip() then return
+
+    val out = fpd_report(main)
+    val first = out.index_of("\n\n") match
+        Some(n) -> out[0..<n]
+        None -> out
+
+    assert(out.starts_with(s"error: $message\n "), s"expected 'error: $message' first, got: $out")
+    assert(first.index_of(s"/main.sysl:$at\n").is_some(), s"expected it first at main.sysl:$at, got: $out")
+end fpd_refused
+
+// A stand-in for a collection whose kind of count is a parameter, defaulted on the type and on the
+// function that makes one, with one function that takes each kind.
+private const fpd_vec: string = raw"""
+    struct Vec2[T, count K = plain]
+        xs: []const T
+
+    vec_of[T, count K = plain](xs: []const T) -> Vec2[T, K] = Vec2(xs)
+
+    plain_only[T](v: Vec2[T, plain]) -> string = "plain"
+    sync_only[T](v: Vec2[T, sync]) -> string = "sync"
+
+    """
+
+// -- what the default stands in for ---------------------------------------------------------------
+
+@test("a count kind's default stands in where nothing else says which kind")
+fpd_count_default() = fpd_prints(fpd_vec + raw"""
+    val xs = [1, 2, 3]
+    val a = vec_of(xs[..])
+
+    print(plain_only(a), a.xs.len)
+    """, "plain 3\n")
+
+@test("a type parameter's default stands in where nothing else says what it is")
+fpd_type_default() = fpd_prints(raw"""
+    size[T = u16]() -> usize = sizeof(T)
+    widen[T, U = int](x: T) -> U = U(x)
+
+    print(size(), widen(3u8) + 2000000000)
+    """, "2 2000000003\n")
+
+@test("a written list may leave the defaulted parameters out")
+fpd_partial_written_list() = fpd_prints(fpd_vec + raw"""
+    val xs = [1, 2]
+
+    print(plain_only(vec_of[int](xs[..])), sync_only(vec_of[int, sync](xs[..])))
+    """, "plain sync\n")
+
+@test("a default may name a parameter written before it")
+fpd_default_names_an_earlier_one() = fpd_prints(raw"""
+    pair_size[T, U = [2]T](x: T) -> usize = sizeof(U)
+
+    print(pair_size(1u8), pair_size(1u32), pair_size[u8, u64](1))
+    """, "2 8 8\n")
+
+@test("a value parameter's default stands in as a value")
+fpd_value_default() = fpd_prints(raw"""
+    ring[const N: usize = 4]() -> usize = N
+
+    print(ring(), ring[9]())
+    """, "4 9\n")
+
+// -- what wins over it ----------------------------------------------------------------------------
+
+@test("a written argument wins over the default")
+fpd_written_wins() = fpd_prints(raw"""
+    size[T = u16]() -> usize = sizeof(T)
+
+    print(size[u64](), size[u8]())
+    """, "8 1\n")
+
+@test("an argument wins over the default")
+fpd_argument_wins() = fpd_prints(raw"""
+    size_of[T = u16](x: T) -> usize = sizeof(T)
+
+    print(size_of(1u8), size_of(1u64), size_of(true))
+    """, "1 8 1\n")
+
+@test("a literal argument wins over the default too, at the literal's own type")
+fpd_literal_wins() = fpd_prints(raw"""
+    size_of[T = u16](x: T) -> usize = sizeof(T)
+
+    print(size_of(1), size_of(1.5))
+    """, "4 8\n")
+
+@test("the expected type wins over the default")
+fpd_expected_wins() = fpd_prints(fpd_vec + raw"""
+    zero[T = u16]() -> T = T(0)
+
+    val xs = [1, 2]
+    val s: Vec2[int, sync] = vec_of(xs[..])
+    val b: u8 = zero()
+
+    print(sync_only(s), b -% 1, sync_only(vec_of(xs[..])))
+    """, "sync 255 sync\n")
+
+// `vi1`: a binding whose value a default settled is open to its first use, as a literal binding is.
+@test("a binding's first fixing use wins over the default")
+fpd_first_use_wins() = fpd_prints(fpd_vec + raw"""
+    zero[T = u16]() -> T = T(0)
+    takes_u8(b: u8) -> usize = sizeof(u8) + usize(b)
+
+    val xs = [1, 2]
+    val e = vec_of(xs[..])
+    val z = zero()
+
+    print(sync_only(e), takes_u8(z))
+    """, "sync 1\n")
+
+@test("a binding no use fixes keeps the default")
+fpd_no_use_keeps_the_default() = fpd_prints(fpd_vec + raw"""
+    zero[T = u16]() -> T = T(0)
+
+    val xs = [1, 2]
+    val e = vec_of(xs[..])
+    val z = zero()
+
+    print(plain_only(e), z -% 1)
+    """, "plain 65535\n")
+
+@test("a use at the default's own type reads it once")
+fpd_use_at_the_default() = fpd_prints(fpd_vec + raw"""
+    val xs = [1, 2]
+    var e = vec_of(xs[..])
+
+    print(plain_only(e), plain_only(e))
+    """, "plain plain\n")
+
+@test("a second use that disagrees with the first is told as it would be with the type written")
+fpd_second_use_disagrees() = fpd_refused(fpd_vec + raw"""
+    val xs = [1, 2]
+    val e = vec_of(xs[..])
+
+    print(sync_only(e), plain_only(e))
+    """, "'v' of 'plain_only' is Vec2[int, plain], but Vec2[int, sync] was given", "12:32")
+
+@test("a use of another kind of type fixes nothing, and is told at the use")
+fpd_use_of_another_kind() = fpd_refused(fpd_vec + raw"""
+    takes_int(n: int) -> int = n
+
+    val xs = [1, 2]
+    val e = vec_of(xs[..])
+
+    print(takes_int(e))
+    """, "'n' of 'takes_int' is int, but Vec2[int, plain] was given", "14:17")
+
+@test("a default inside the binding's value does not open the binding")
+fpd_inner_default_does_not_open() = fpd_prints(fpd_vec + raw"""
+    count_of[T, count K](v: Vec2[T, K]) -> usize = v.xs.len
+
+    val xs = [1, 2, 3]
+    val n = count_of(vec_of(xs[..]))
+
+    print(n)
+    """, "3\n")
+
+// -- methods, bounds and generic bodies -----------------------------------------------------------
+
+@test("a method's default stands in for its own parameter, and may name the type's")
+fpd_method_default() = fpd_prints(raw"""
+    struct Holder[T]
+        v: T
+
+        size[U = T](self) -> usize = sizeof(U)
+        widen[U = u64](self) -> usize = sizeof(U) + sizeof(T)
+
+    val h = Holder(1u8)
+
+    print(h.size(), h.size[u32](), h.widen(), h.widen[u16]())
+    """, "1 4 9 3\n")
+
+@test("a trait member's default is used through a bound")
+fpd_trait_member_default() = fpd_prints(raw"""
+    trait Sized
+        size[U = u16](self) -> usize
+
+    struct P
+        v: int
+
+    impl Sized for P
+        size[U = u16](self) -> usize = sizeof(U)
+
+    through[S: Sized](s: S) -> usize = s.size() + s.size[u8]()
+
+    print(through(P(1)), P(1).size())
+    """, "3 2\n")
+
+@test("a generic body calling a defaulted function gets the default at every instance")
+fpd_generic_body() = fpd_prints(raw"""
+    size[T = u16]() -> usize = sizeof(T)
+    plus[X](x: X) -> usize = size() + sizeof(X)
+
+    print(plus(1u8), plus(1u64))
+    """, "3 10\n")
+
+@test("a default holding its bound is accepted")
+fpd_bound_held() = fpd_prints(raw"""
+    trait Named
+        name(self) -> string
+
+    impl Named for u8
+        name(self) -> string = "byte"
+
+    named[T: Named = u8](x: int) -> string = T(0).name()
+
+    print(named(1))
+    """, "byte\n")
+
+// -- what the default may be ----------------------------------------------------------------------
+
+@test("a default that does not hold its parameter's bound is refused where it is written")
+fpd_bound_refused() = fpd_refused(raw"""
+    trait Named
+        name(self) -> string
+
+    named[T: Named = u16](x: int) -> int = x
+    """, "the default for 'T' is ushort, which does not implement 'Named' — function 'named' asks that of 'T'",
+    "4:18")
+
+@test("a method's default is held to its bound too")
+fpd_method_bound_refused() = fpd_refused(raw"""
+    trait Named
+        name(self) -> string
+
+    struct P
+        v: int
+
+        get[T: Named = bool](self) -> int = self.v
+    """, "the default for 'T' is bool, which does not implement 'Named' — method 'P.get' asks that of 'T'",
+    "7:20")
+
+@test("a parameter with no default may not follow one that has one")
+fpd_suffix() = fpd_refused(raw"""
+    f[T = int, U](x: U) -> U = x
+    """, "'U' has no default and comes after 'T', which has one — a use writes its arguments in order, " +
+         "so nothing could leave out 'T' and still supply 'U'", "1:1")
+
+@test("a default may not name a parameter written after it")
+fpd_forward() = fpd_refused(raw"""
+    f[T = U, U = int](x: int) -> int = x
+    """, "the default for 'T' names 'U', which is fixed after it — a default may name only the " +
+         "parameters written before it", "1:7")
+
+@test("a default may not name its own parameter")
+fpd_itself() = fpd_refused(raw"""
+    f[T = [2]T](x: int) -> int = x
+    """, "the default for 'T' names 'T' — a parameter cannot stand in for itself", "1:7")
+
+@test("an overload told apart by its arguments keeps its defaulted twin")
+fpd_overload() = fpd_prints(raw"""
+    show[T = u16]() -> usize = sizeof(T)
+    show(x: int) -> usize = 99
+
+    print(show(), show(1), show[u8]())
+    """, "2 99 1\n")
+
+@test("a parameter neither the arguments nor the result name is settled by its default")
+fpd_unsettleable_defaulted() = fpd_prints(raw"""
+    size[T = u32](x: int) -> usize = sizeof(T) + usize(x)
+
+    print(size(1))
+    """, "5\n")
+
+@test("a parameter neither names and with no default is still refused")
+fpd_unsettleable_undefaulted() = fpd_refused(raw"""
+    size[T, U = u32](x: int) -> usize = sizeof(T)
+
+    print(size(1))
+    """, "'T' is in neither the parameters of 'size' nor its result, so nothing in this call says what " +
+         "it should be — write it out, as 'size[…](…)'", "3:7")

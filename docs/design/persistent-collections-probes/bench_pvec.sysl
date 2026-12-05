@@ -1,0 +1,96 @@
+// The PVec benchmark (§ 5): build n, read every element by index, iterate, and 1000 random updates
+// that each keep the version before them -- against a Buf (the price of persistence) and against a
+// Buf copied before each kept update (the naive clone). Times in microseconds:
+// `sysl run -O2 bench_pvec.sysl`.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{PVec, pvec}
+import sysl.rand.rng
+import sysl.time.monotonic
+
+us_since(t0: long) -> long = monotonic().us - t0
+
+bench(n: int)
+    var t = monotonic().us
+    var b: Buf[int] = buf()
+
+    for i in 0..<n do b.push(i)
+
+    val buf_build = us_since(t)
+
+    t = monotonic().us
+
+    var v: PVec[int] = pvec()
+
+    for i in 0..<n do v.push_mut(i)
+
+    val pvec_build = us_since(t)
+
+    t = monotonic().us
+
+    var c: PVec[int] = pvec()
+
+    for i in 0..<n do c = c.push(i)
+
+    val pvec_copying_build = us_since(t)
+
+    t = monotonic().us
+
+    var s = 0
+
+    for i in 0..<n do s = s +% b[usize(i)]
+
+    val buf_read = us_since(t)
+
+    t = monotonic().us
+
+    for i in 0..<n do s = s +% v[usize(i)]
+
+    val pvec_read = us_since(t)
+
+    t = monotonic().us
+
+    for x in b do s = s +% x
+
+    val buf_iter = us_since(t)
+
+    t = monotonic().us
+
+    for x in v do s = s +% x
+
+    val pvec_iter = us_since(t)
+
+    var r = rng(1, 2)
+    var kept: Buf[PVec[int]] = buf()
+
+    t = monotonic().us
+
+    var w = v
+
+    for _ in 0..<1000
+        w = w.set(usize(r.below(u64(n))), -1)
+        kept.push(w)
+
+    val pvec_updates = us_since(t)
+
+    var clones: Buf[Buf[int]] = buf()
+    val reps = if n > 100000 then 10 else 1000
+
+    t = monotonic().us
+
+    var u = b
+
+    for _ in 0..<reps
+        u = u.copy()
+        u[usize(r.below(u64(n)))] = -1
+        clones.push(u)
+
+    val clone_updates = us_since(t) * 1000 / reps
+
+    print(n, "build", buf_build, pvec_build, pvec_copying_build, "read", buf_read, pvec_read,
+          "iter", buf_iter, pvec_iter, "1000 kept updates", clone_updates, pvec_updates, s % 7)
+end bench
+
+print("n | build: Buf, PVec push_mut, PVec push | read: Buf, PVec | iterate: Buf, PVec | 1000 kept updates: Buf cloned, PVec set")
+
+for n in [1000, 10000, 100000, 1000000, 10000000] do bench(n)

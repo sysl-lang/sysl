@@ -4,23 +4,24 @@ layout: api-module
 headingShift: 0
 slugStyle: github
 module: sysl.container
-summary: "Five containers, each with a shape a slice and a `Buf` cannot give you."
+summary: "Six containers, each with a shape a slice and a `Buf` cannot give you."
 ---
 
 `Map` and `Set` over one flat probe table, `Deque` for a queue cheap at both ends, `Heap` for a
-priority queue, and `List` — an immutable singly linked list that shares its tail.
+priority queue, `List` — an immutable singly linked list that shares its tail — and `PVec`, a
+persistent vector whose versions share every node an update did not touch.
 
-**All five own their elements and grow, so all five need an allocator.** The containers of a
+**All six own their elements and grow, so all six need an allocator.** The containers of a
 fixed capacity, which need none, are `sysl.container.ring`'s: `Ring`, `InlineRing` and `Inline`,
 in a module that says `@no_alloc`.
 
-**A module rather than five**, because what a program wants from here is a data structure and the
+**A module rather than six**, because what a program wants from here is a data structure and the
 choice between them is the interesting part. Each file's own header says what its structure costs
 and when to reach for it instead of its neighbour.
 
 ## Index
 
-[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor[T]](#back-for-dequecursort) [Display for Cursor[K, V]](#display-for-cursork-v) [Display for Deque[T]](#display-for-dequet) [Display for DequeCursor[T]](#display-for-dequecursort) [Display for Heap[T]](#display-for-heapt) [Display for List[T]](#display-for-listt) [Display for ListCursor[T]](#display-for-listcursort) [Display for Map[K, V]](#display-for-mapk-v) [Display for Set[K]](#display-for-setk) [Display for SetCursor[K]](#display-for-setcursork) [FromIter for Deque[T]](#fromiter-for-dequet) [FromIter for Heap[T]](#fromiter-for-heapt) [FromIter for List[T]](#fromiter-for-listt) [FromIter for Map[K, V]](#fromiter-for-mapk-v) [FromIter for Set[K]](#fromiter-for-setk) [Index for Deque[T]](#index-for-dequet) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for Set[K]](#walk-for-setk)
+[`deque`](#deque) [`deque_with_capacity`](#deque_with_capacity) [`difference`](#difference) [`heap`](#heap) [`heap_of`](#heap_of) [`heap_with_capacity`](#heap_with_capacity) [`intersection`](#intersection) [`is_subset`](#is_subset) [`list`](#list) [`list_of`](#list_of) [`map`](#map) [`map_with_capacity`](#map_with_capacity) [`pvec`](#pvec) [`pvec_of`](#pvec_of) [`set`](#set) [`set_of`](#set_of) [`set_with_capacity`](#set_with_capacity) [`union`](#union) [`Cursor`](#cursor) [`Deque`](#deque-1) [`DequeCursor`](#dequecursor) [`Heap`](#heap-1) [`List`](#list-1) [`ListCursor`](#listcursor) [`Map`](#map-1) [`PVec`](#pvec-1) [`PVecCursor`](#pveccursor) [`Set`](#set-1) [`SetCursor`](#setcursor) [`Slot`](#slot) [Back for DequeCursor[T]](#back-for-dequecursort) [Back for PVecCursor[T, K]](#back-for-pveccursort-k) [Debug for PVec[T, K]](#debug-for-pvect-k) [Display for Cursor[K, V]](#display-for-cursork-v) [Display for Deque[T]](#display-for-dequet) [Display for DequeCursor[T]](#display-for-dequecursort) [Display for Heap[T]](#display-for-heapt) [Display for List[T]](#display-for-listt) [Display for ListCursor[T]](#display-for-listcursort) [Display for Map[K, V]](#display-for-mapk-v) [Display for PVec[T, K]](#display-for-pvect-k) [Display for PVecCursor[T, K]](#display-for-pveccursort-k) [Display for Set[K]](#display-for-setk) [Display for SetCursor[K]](#display-for-setcursork) [Eq for PVec[T, K]](#eq-for-pvect-k) [FromIter for Deque[T]](#fromiter-for-dequet) [FromIter for Heap[T]](#fromiter-for-heapt) [FromIter for List[T]](#fromiter-for-listt) [FromIter for Map[K, V]](#fromiter-for-mapk-v) [FromIter for PVec[T, K]](#fromiter-for-pvect-k) [FromIter for Set[K]](#fromiter-for-setk) [Hash for PVec[T, K]](#hash-for-pvect-k) [Index for Deque[T]](#index-for-dequet) [Index for PVec[T, K]](#index-for-pvect-k) [IndexSet for Deque[T]](#indexset-for-dequet) [Iterate for Cursor[K, V]](#iterate-for-cursork-v) [Iterate for DequeCursor[T]](#iterate-for-dequecursort) [Iterate for ListCursor[T]](#iterate-for-listcursort) [Iterate for PVecCursor[T, K]](#iterate-for-pveccursort-k) [Iterate for SetCursor[K]](#iterate-for-setcursork) [Walk for Deque[T]](#walk-for-dequet) [Walk for List[T]](#walk-for-listt) [Walk for Map[K, V]](#walk-for-mapk-v) [Walk for PVec[T, K]](#walk-for-pvect-k) [Walk for Set[K]](#walk-for-setk)
 
 ## Functions
 
@@ -149,6 +150,24 @@ A map whose storage is already big enough for `n` entries without rehashing, for
 knows roughly how many are coming. Up to `list_room` entries that is the list's slots, since so few
 would be a list anyway. Past it the map starts as a table, sized to twice `n` because it rehashes
 at three quarters full, so a table of exactly `n` slots would grow before the `n`th entry arrived.
+
+### `pvec`
+
+```sysl
+pvec[T, count K = plain]() -> PVec[T, K]
+```
+
+The empty vector. Nothing is allocated until the first element arrives. Its kind is what is
+expected of it, and the one-thread kind where nothing is.
+
+### `pvec_of`
+
+```sysl
+pvec_of[T, count K = plain](xs: []const T) -> PVec[T, K]
+```
+
+A vector of a slice's elements, in order: one pass, each leaf filled where it lies. Its kind is
+what is expected of it, and the one-thread kind where nothing is.
 
 ### `set`
 
@@ -397,6 +416,94 @@ entry the other's count never learned of.
 | `copy` | `const copy(self) -> Map[K, V]` | A second map holding the same entries, its table sized to them -- the one way to get a map that is not this one, every other way of handing a `Map` on handing on this one. |
 | `release` | `release(*self)` | This name's share of the table given back, and the handle left naming nothing -- the state zeroed storage starts in, where every reader answers as an empty map does. |
 
+### `PVec`
+
+```sysl
+struct PVec[T, count K = plain]
+    private n: usize
+    private shift: usize
+    private root: Option[&K PBranch[T, K]]
+    private tail: Option[&K PLeaf[T, K]]
+```
+
+A vector that is never changed in place where anything else can see it: every update answers a
+**new** vector, the old one still reads exactly as it did, and the two share every node the update
+did not touch.
+
+**The shape is a 32-way radix trie with a tail**, as Clojure's, Scala's and `im`'s vectors are. The
+elements sit in leaves of 32; a branch holds up to 32 children; the last run of up to 32 elements --
+the **tail** -- sits beside the trie rather than in it, so a `push` writes the tail and only every
+32nd one moves a full leaf into the trie. A million elements is four levels, and reading `v[i]` is
+a shift and a mask a level.
+
+**Updating answers a new vector, and costs one path.** `set` copies the leaf holding the element
+and every branch above it -- at most `⌈log₃₂ n⌉ + 1` nodes of at most 32 words -- and shares the
+rest with the vector it started from. Assigning, passing or storing a vector copies four words and
+no element.
+
+**A `var` is a builder.** Each `(self)` update copies its path, since what it was handed is lent
+and may be read again. The `_mut` members (`push_mut`, `pop_mut`, `set_mut`, `update_mut`) take
+`*self` and ask each node on their way down whether this vector is its only holder
+(`reference/memory.md § Asking whether a reference is the only one`): a node held once is written
+where it lies, one held by another vector too is copied first. So
+
+```
+var w = v
+
+for x in xs do w.push_mut(x)
+```
+
+copies one path at the first push and writes in place after that, and `v` is untouched.
+
+**One declaration, both kinds of count.** `PVec[T]` is `PVec[T, plain]`, whose nodes are counted
+ordinarily and stay on one thread; `PVec[T, sync]` counts them atomically, and is `Send` and `Share`
+wherever `T` is, so a version can be handed to any number of threads with no lock and no copy while
+its owner goes on making new ones (`reference/generics.md § A parameter may stand for a kind of
+count`).
+
+**What it costs** beside a `Buf`: a read walks the levels where a `Buf` indexes once, and an
+in-place push writes a leaf slot where a `Buf` writes its storage -- but keeping an old version is
+free here and a whole copy there. `slice` from the front (`take`) is a path; `slice` anywhere else
+and `concat` copy the elements they keep, since a plain radix trie cannot shift its contents.
+
+| Member | Signature | Description |
+|---|---|---|
+| `len` | `len(self) -> usize` | How many elements it holds. |
+| `is_empty` | `is_empty(self) -> bool` |  |
+| `get` | `get[I: Integer](self, i: I) -> Option[T]` | The `i`th element, or `None` where there is none -- `i` at or past the length, or negative. |
+| `first` | `first(self) -> Option[T]` |  |
+| `last` | `last(self) -> Option[T]` |  |
+| `push` | `push(self, x: T) -> PVec[T, K]` | A new vector with `x` at the end. |
+| `pop` | `pop(self) -> Option[(PVec[T, K], T)]` | The vector without its last element, and that element; `None` where it is empty. |
+| `set` | `set[I: Integer](self, i: I, x: T) -> PVec[T, K]` | A new vector with `x` at `i`. |
+| `update` | `update[I: Integer](self, i: I, f: T -> T) -> PVec[T, K]` | A new vector with the element at `i` replaced by `f` of it; traps as `set` does. |
+| `slice` | `slice(self, from: usize, to: usize) -> PVec[T, K]` | The elements from `from` up to `to`, as a vector of their own. |
+| `concat` | `concat(self, other: PVec[T, K]) -> PVec[T, K]` | This vector followed by `other`. |
+| `to_buf` | `to_buf(self) -> Buf[T]` | The elements in a `Buf` of their own, in order. |
+| `iter` | `iter(self) -> PVecCursor[T, K]` | The cursor a lazy chain starts from (`v.iter().map(f)`); the same walk `for x in v` takes. |
+| `push_mut` | `push_mut(*self, x: T)` | Adds `x` at the end of this vector itself: the tail is written where it lies when this vector is its only holder, and copied first when it is not. |
+| `pop_mut` | `pop_mut(*self) -> Option[T]` | Takes the last element off this vector itself, or answers `None` where it is empty. |
+| `set_mut` | `set_mut[I: Integer](*self, i: I, x: T)` | Writes `x` at `i` in this vector itself, copying the path first where it is shared. |
+| `update_mut` | `update_mut[I: Integer](*self, i: I, f: T -> T)` | Replaces the element at `i` in this vector itself by `f` of it. |
+| `truncate_mut` | `truncate_mut(*self, m: usize)` | Cuts this vector itself to its first `m` elements; a vector that short already is left alone. |
+
+### `PVecCursor`
+
+```sysl
+struct PVecCursor[T, count K]
+    private v: PVec[T, K]
+    private at: usize
+    private stop: usize
+    private front: Option[&K PLeaf[T, K]]
+    private front_base: usize
+    private back: Option[&K PLeaf[T, K]]
+    private back_base: usize
+```
+
+A walk over a vector, from either end. It holds the vector it started from, so what it yields is
+that version's elements whatever is made from the vector meanwhile. It keeps the leaf each end is
+reading, so a step is an index into it and the trie is descended once a leaf.
+
 ### `Set`
 
 ```sysl
@@ -475,6 +582,20 @@ is still a list nothing has been hashed, and the field holds zero.
 impl[T] Back for DequeCursor[T]
 ```
 
+### Back for PVecCursor[T, K]
+
+```sysl
+impl[T, count K] Back for PVecCursor[T, K]
+```
+
+### Debug for PVec[T, K]
+
+```sysl
+impl[T: Debug, count K] Debug for PVec[T, K]
+```
+
+A vector shows its elements through their own `Debug`, as a `Buf`'s are.
+
 ### Display for Cursor[K, V]
 
 ```sysl
@@ -532,6 +653,22 @@ impl[K: Hash + Eq, V] Display for Map[K, V]
 
 A map shows as how many entries it holds, `Map(len: 12)`, rather than as its table of slots.
 
+### Display for PVec[T, K]
+
+```sysl
+impl[T: Display, count K] Display for PVec[T, K]
+```
+
+A vector shows as the elements it holds, `[1, 2, 3]`, as a `Buf` does.
+
+### Display for PVecCursor[T, K]
+
+```sysl
+impl[T, count K] Display for PVecCursor[T, K]
+```
+
+A cursor shows as how many elements it has yet to yield, `PVecCursor(left: 2)`.
+
 ### Display for Set[K]
 
 ```sysl
@@ -547,6 +684,17 @@ impl[K] Display for SetCursor[K]
 ```
 
 A cursor shows as its name: what it has yet to visit is the set's, not text of its own.
+
+### Eq for PVec[T, K]
+
+```sysl
+impl[T: Eq, count K] Eq for PVec[T, K]
+```
+
+Two vectors are equal when they hold equal elements in the same order. The shape of a vector is
+fixed by its length, so the two tries are walked side by side, and **a pair of subtrees that are
+the same node is equal without a look inside**: comparing a vector with an updated copy of itself
+reads one path, not every element.
 
 ### FromIter for Deque[T]
 
@@ -583,6 +731,14 @@ impl[K: Hash + Eq, V] FromIter[(K, V)] for Map[K, V]
 `collect` into a map from a walk of `(key, value)` pairs. A key met twice keeps its **last**
 value, as a `put` of each pair in turn would; the room is the walk's lower size hint.
 
+### FromIter for PVec[T, K]
+
+```sysl
+impl[T, count K] FromIter[T] for PVec[T, K]
+```
+
+`collect` into a vector: each element pushed where it lies.
+
 ### FromIter for Set[K]
 
 ```sysl
@@ -590,6 +746,14 @@ impl[K: Hash + Eq] FromIter[K] for Set[K]
 ```
 
 `collect` into a set: each key once, however often the walk meets it.
+
+### Hash for PVec[T, K]
+
+```sysl
+impl[T: Hash, count K] Hash for PVec[T, K]
+```
+
+A vector hashes as the sequence it holds, so `pvec_of(xs).hash() == xs.hash()`.
 
 ### Index for Deque[T]
 
@@ -599,6 +763,14 @@ impl[T] Index[usize, T] for Deque[T]
 
 Subscripting reaches the bounds-checked members rather than the storage, so `d[i]` counts from the
 **front** of the deque and cannot read a slot the ring is not currently using.
+
+### Index for PVec[T, K]
+
+```sysl
+impl[T, count K] Index[usize, T] for PVec[T, K]
+```
+
+`v[i]` reads the `i`th element, and an `i` past the end stops the program.
 
 ### IndexSet for Deque[T]
 
@@ -626,6 +798,12 @@ impl[T] Iterate for DequeCursor[T]
 
 ```sysl
 impl[T] Iterate for ListCursor[T]
+```
+
+### Iterate for PVecCursor[T, K]
+
+```sysl
+impl[T, count K] Iterate for PVecCursor[T, K]
 ```
 
 ### Iterate for SetCursor[K]
@@ -657,6 +835,14 @@ impl[K: Hash + Eq, V] Walk for Map[K, V]
 ```
 
 `for (k, v) in m` walks the entries, a pair apiece, through the cursor `walk` answers.
+
+### Walk for PVec[T, K]
+
+```sysl
+impl[T, count K] Walk for PVec[T, K]
+```
+
+`for x in v` walks a vector from the front, a leaf at a time, through the cursor `walk` answers.
 
 ### Walk for Set[K]
 
