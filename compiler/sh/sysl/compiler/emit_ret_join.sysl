@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
 
 // **A function answering an aggregate from more than one place answers it from ONE block, through a
 // slot.**
@@ -18,15 +19,21 @@ import sysl.buf.{Buf, buf}
 // produced each answer. The signature is untouched, so nothing at a C boundary changes.
 //
 // A `ret` that follows a `musttail` call stays where it is: such a call must be followed by its
-// `ret`. A function with one value-returning `ret`, or answering a scalar, is left as it was.
+// `ret`. **So does a `ret` answering what a call answered** -- the call's own result, or the slot an
+// `if` or `match` gathers its arms' calls into: LLVM turns such a call into a jump only where its
+// `ret` is its own (or a `phi` of calls right before the `ret`), and behind the join it stays a
+// call, so `(c) -> if k(c)? then t(c) else f(c)` would keep a frame per level of a recursion running
+// through it. A function with one value-returning `ret` left, or answering a scalar, is left as it
+// was.
 join_returns(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
     if blocks.is_empty() then return blocks
 
+    val calls = call_answers(blocks)
     var ty: Option[LType] = None
     var joinable = 0
 
     for b in blocks
-        joinable_ret(b) match
+        joinable_ret(b, calls) match
             Some(t) ->
                 if !is_aggregate_ret(t) then return blocks
                 ty = Some(t)
@@ -50,7 +57,7 @@ join_returns(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
         for inst in b.instrs
             instrs.push(inst)
 
-        if joinable_ret(b).is_some()
+        if joinable_ret(b, calls).is_some()
             b.terminator match
                 Some(InRet(_, Some(v))) -> instrs.push(InStore(t, v, slot, AccPlain, None))
                 _ -> ()
@@ -66,15 +73,48 @@ join_returns(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
 end join_returns
 
 // The type a block returns a value of, where its `ret` may be moved: one with a value, not after a
-// `musttail` call.
-private joinable_ret(b: IrBlock) -> Option[LType] = b.terminator match
-    Some(InRet(Some(t), Some(_))) ->
-        if !b.instrs.is_empty() && after_must_tail(b.instrs[b.instrs.len() - 1]) then None else Some(t)
+// `musttail` call, and not answering a call (`calls`, from `call_answers`).
+private joinable_ret(b: IrBlock, calls: Set[string]) -> Option[LType] = b.terminator match
+    Some(InRet(Some(t), Some(v))) ->
+        if !b.instrs.is_empty() && after_must_tail(b.instrs[b.instrs.len() - 1]) then return None
+
+        v match
+            VReg(r) -> if calls.has(r) then None else Some(t)
+            _ -> Some(t)
     _ -> None
 
 private after_must_tail(i: Inst) -> bool = i match
     InCall(_, _, _, _, _, _, _, must) -> must
     _ -> false
+
+// The registers, by name, holding a call's answer: each call's own result, and each load of a slot
+// some block stores a call's result into straight after the call -- what an `if` or a `match` whose
+// arm ends in a call leaves its value in. A `match` loads that slot in its end block and may still
+// give its scrutinee back in the blocks between there and the `ret`, so a register counts wherever
+// it is defined, not only just before the `ret`.
+private call_answers(blocks: Buf[IrBlock]) -> Set[string]
+    var fed: Set[string] = set()
+    var out: Set[string] = set()
+
+    for b in blocks
+        for i in 0..<b.instrs.len()
+            b.instrs[i] match
+                InCall(Some(VReg(d)), _, _, _, _, _, _, _) -> out.add(d)
+                InStore(_, VReg(v), VReg(slot), _, _) ->
+                    if i > 0
+                        b.instrs[i - 1] match
+                            InCall(Some(VReg(d)), _, _, _, _, _, _, _) -> if d == v then fed.add(slot)
+                            _ -> ()
+                _ -> ()
+
+    for b in blocks
+        for i in b.instrs
+            i match
+                InLoad(VReg(d), _, VReg(slot), _, _) -> if fed.has(slot) then out.add(d)
+                _ -> ()
+
+    out
+end call_answers
 
 private is_aggregate_ret(t: LType) -> bool = t match
     LNamed(_) | LStruct(_) | LPackedStruct(_) | LArr(_, _) -> true

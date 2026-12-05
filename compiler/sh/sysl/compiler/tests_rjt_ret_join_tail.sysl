@@ -1,0 +1,266 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
+import sysl.text.Search
+
+// **A `ret` answering a call keeps its own `ret`** when the other answers of an aggregate are joined
+// (`emit_ret_join.sysl`): behind the join LLVM cannot turn the call into a jump, so a closure
+// `(c) -> if k(c)? then t(c) else f(c)` kept a frame per level of a recursion running through it --
+// nex's interpreter, which threads every call through such closures, ran out of stack 17% sooner.
+//
+// The axes: where the call's answer stands (the trailing expression itself, an `if`'s arms, a
+// `match`'s arms, a `return`), what else answers beside it (a `?` that fails, constructed values, a
+// second call), and the build (the IR as emitted; a program recursing a million levels through the
+// closure, at the default level and at -O2).
+//
+// Cells skipped: -O0, where LLVM makes no call a jump at all, joined or not; a scalar answer, which
+// is never joined (`tests_olp_option_loop.sysl`); a call through a closure table's +0 slot
+// (`table_zero.sysl`), which takes its count after the call and so is never a jump, joined or not
+// -- the fixtures' closures answer a fresh string, which keeps them off that slot.
+
+private var rjt_library_cache: Buf[Program] = buf()
+private var rjt_library_read: bool = false
+
+private rjt_library() -> Buf[Program]
+    if rjt_library_read then return rjt_library_cache
+
+    rjt_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> rjt_library_cache = units
+
+    rjt_library_cache
+end rjt_library
+
+private rjt_ready() -> bool
+    if rjt_library().is_empty() || !clang_available()
+        print("skipped: the standard module's source or clang is not on this machine")
+        return false
+
+    true
+end rjt_ready
+
+// The LLVM text of the whole module a source lowers to.
+private rjt_ir(text: string) -> string
+    val parsed = parse(source_of("t.sysl", forms_imported(text)))
+
+    if !parsed.ok() then panic(s"the fixture was refused: ${parsed.first().message}")
+
+    var units: Buf[Program] = buf()
+
+    for item in rjt_library()
+        units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+
+    if !done.reported.is_empty() then panic(s"the fixture was refused: ${done.reported[0].diag.message}")
+
+    val whole = program_of(done, "")
+    val promotions = post_analysis_checks(done.an, whole, buf())
+    val said = errors_of(done.an.diagnostics())
+
+    if !said.is_empty() then panic(s"the fixture was refused: ${analysis_report(said)}")
+
+    val kept = prune(strip_tests(whole), program_own(units))
+
+    ir_print_module(codegen_with_gaps(kept, host_target(), promotions).0)
+end rjt_ir
+
+// The body of the function whose `define` line holds `name`.
+private rjt_body(out: string, name: string) -> string
+    var body = ""
+    var inside = false
+
+    for l in lines_of(out)
+        if !inside && l.starts_with("define") && l.contains(name) then inside = true
+
+        if inside
+            if l == "}" then return body
+
+            body = body + l + "\n"
+        end if
+
+    body
+end rjt_body
+
+private rjt_count(body: string, part: string) -> int
+    var n = 0
+
+    for l in lines_of(body)
+        if l.contains(part) then n += 1
+
+    n
+end rjt_count
+
+private struct RjtRun
+    state: Status
+    out: string
+    err: string
+end RjtRun
+
+private rjt_main(body: string, level: string) -> RjtRun
+    val root = make_temp_dir("sysl-rjt").unwrap()
+
+    write_text(s"$root/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", body).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return RjtRun(Status.Exited(-1), "", failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> RjtRun(Status.Exited(-1), "", "the program that was built could not be run")
+        Ok(o) -> RjtRun(o.status, o.text, o.err.unwrap_or(""))
+end rjt_main
+
+// The answer and the failure of nex's interpreter, in small.
+private val RjtTypes: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    enum V
+        VInt(n: long)
+        VStr(s: string)
+        VVoid
+
+    enum Sig
+        Trap(msg: string)
+        Stop(code: int)
+
+    type Code = &Fn(long) -> Result[V, Sig]
+    type Test = &Fn(long) -> Result[bool, Sig]
+
+    struct Table
+        codes: Buf[Code]
+
+    """
+
+@test("an if whose arms both answer a call keeps each call's ret; the failing '?' is left alone")
+rjt_if_arms()
+    if !rjt_ready() then return
+
+    val text = RjtTypes + raw"""
+        pick(k: Test, t: Code, f: Code, n: long) -> Result[V, Sig] = if k(n)? then t(n) else f(n)
+
+        main()
+            val k: Test = (n) -> Ok(n > 0)
+            val t: Code = (n) -> Ok(VStr(s"$n"))
+            val f: Code = (n) -> Ok(VVoid)
+            print(pick(k, t, f, 3).is_ok())
+        """
+    val pick = rjt_body(rjt_ir(text), "@pick$")
+
+    assert(!pick.contains("ret.join"), pick)
+end rjt_if_arms
+
+@test("a match whose arms answer calls, and a return of a call, keep their own ret")
+rjt_match_and_return()
+    if !rjt_ready() then return
+
+    val text = RjtTypes + raw"""
+        choose(k: Test, t: Code, f: Code, n: long) -> Result[V, Sig] = k(n)? match
+            true -> t(n)
+            false -> f(n)
+
+        early(k: Test, t: Code, f: Code, n: long) -> Result[V, Sig]
+            if n > 10 then return t(n)
+            if !k(n)? then return Err(Stop(1))
+            f(n)
+
+        main()
+            val k: Test = (n) -> Ok(n > 0)
+            val t: Code = (n) -> Ok(VStr(s"$n"))
+            val f: Code = (n) -> Ok(VVoid)
+            print(choose(k, t, f, 3).is_ok(), early(k, t, f, 30).is_ok())
+        """
+    val ir = rjt_ir(text)
+    val choose = rjt_body(ir, "@choose$")
+    val early = rjt_body(ir, "@early$")
+
+    assert(!choose.contains("ret.join"), choose)
+
+    // `early`'s two calls keep their rets; its two constructed failures (the `?` and the `Err`) are
+    // still joined into one.
+    assert(early.contains("ret.join"), early)
+    assert_eq(rjt_count(early, "br label %ret.join"), 2, early)
+end rjt_match_and_return
+
+@test("constructed answers beside a call are still joined, and the call keeps its own ret")
+rjt_mixed()
+    if !rjt_ready() then return
+
+    val text = RjtTypes + raw"""
+        mixed(t: Code, n: long) -> Result[V, Sig]
+            if n < 0 then return Err(Trap("negative"))
+            if n == 0 then return Ok(VVoid)
+            t(n)
+
+        main()
+            val t: Code = (n) -> Ok(VStr(s"$n"))
+            print(mixed(t, 2).is_ok(), mixed(t, 0).is_ok(), mixed(t, -1).is_ok())
+        """
+    val mixed = rjt_body(rjt_ir(text), "@mixed$")
+
+    assert_eq(rjt_count(mixed, "br label %ret.join"), 2, mixed)
+    assert_eq(rjt_count(mixed, "ret %enum"), 2, mixed)
+    assert_eq(rjt_main(text, "").out, "true true false\n")
+end rjt_mixed
+
+// A recursion a million levels deep through two closures, each answering the other's call from an
+// `if` (or a `match`) beside a `?` that may fail. A frame per level is tens of megabytes, past any
+// main thread's stack; a jump is none.
+private rjt_deep(arms: string) -> string = RjtTypes + s"branch(k: Test, t: Code, f: Code) -> Code = (n) -> $arms\n" + raw"""
+
+    main()
+        val table = Table(buf())
+        val k: Test = (n) -> if n < 0 then Err(Trap("negative")) else Ok(n > 0)
+        val again: Code = (n) -> table.codes[0](n - 1)
+        val done: Code = (n) -> Ok(VInt(n + 7))
+        table.codes.push(branch(k, again, done))
+        table.codes[0](1000000) match
+            Ok(VInt(n)) -> print(n)
+            Ok(_) -> print("other")
+            Err(_) -> print("failed")
+        table.codes[0](-1) match
+            Err(Trap(m)) -> print(m)
+            _ -> print("not failed")
+    """
+
+@test("a recursion through closures answering a call from an if runs a million levels deep, at the default level and at -O2")
+rjt_deep_if()
+    if !std_root().is_ok() || !clang_available() then return
+
+    val text = rjt_deep("if k(n)? then t(n) else f(n)")
+
+    for level in ["", "2"]
+        val run = rjt_main(text, level)
+
+        assert(run.state.ok(), s"-O$level: ${run.err}")
+        assert_eq(run.out, "7\nnegative\n")
+end rjt_deep_if
+
+@test("a recursion through closures answering a call from a match runs a million levels deep")
+rjt_deep_match()
+    if !std_root().is_ok() || !clang_available() then return
+
+    val run = rjt_main(rjt_deep("k(n)? match\n    true -> t(n)\n    false -> f(n)"), "")
+
+    assert(run.state.ok(), run.err)
+    assert_eq(run.out, "7\nnegative\n")
+end rjt_deep_match
