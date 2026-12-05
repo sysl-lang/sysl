@@ -2972,7 +2972,8 @@ acquire`, or an acquire load under `-fsanitize=thread`, which does not model a s
 A closure erased into a `&sync Fn` is asked about what it captures **and about the module storage it
 reaches**, however many calls down. What may be reached is what may be captured, less a string: a
 scalar, an `Atomic`, a `&sync T`, a raw pointer, a
-[`*sync Fn`](/reference/expressions/#a-sync-fn-crosses) (never a `*Fn`), `@thread_local` storage, and a `val` laid down as
+[`*sync Trait`](/reference/traits/#a-sync-trait-crosses) or
+[`*sync Fn`](/reference/expressions/#a-sync-fn-crosses) (never a `*Trait` or a `*Fn`), `@thread_local` storage, and a `val` laid down as
 constant data (a `val` over a slice literal is one; a `val` over a call is not, and a `[]T` without
 `const` is writable). A string in module storage is refused where a captured one is not, because
 [nothing copies it](#a-string-crosses-into-a-shared-object) on the way. An interrupt handler — the `interrupt` convention, or
@@ -3335,9 +3336,9 @@ type.) `Share` is `Send` and more.
 
 | type | `Send` | `Share` |
 |---|---|---|
-| a scalar, a `*T`, a `&sync T`, a `*sync Fn`, a `Frozen[T]` of members, a `Mutex[T]` | yes | yes |
+| a scalar, a `*T`, a `&sync T`, a [`*sync Trait`](/reference/traits/#a-sync-trait-crosses) (a `*sync Fn` among them), a `Frozen[T]` of members, a `Mutex[T]` | yes | yes |
 | a `string`, a `[]T` of members | yes | no |
-| a `&T`, a `weak T`, a `Buf[T]`, a `*Fn` | no | no |
+| a `&T`, a `weak T`, a `Buf[T]`, a `*Trait` (a `*Fn` among them) | no | no |
 | an array, a tuple, a struct or an enum | where every part is | where every part is |
 
 **The membership is the compiler's, and it is the crossing check's own answer** — one rule, so a type

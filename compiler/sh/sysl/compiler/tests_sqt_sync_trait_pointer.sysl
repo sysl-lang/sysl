@@ -1,0 +1,641 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.replace_all
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `*sync Trait` -- a raw object that may cross a domain (`reference/traits.md § A '*sync Trait'
+// crosses`). A `*Trait` is a safe object, not the raw tier: a call through it runs a member over a
+// value that may hold an ordinary count, so it is neither `Send` nor `Share` (`sharing.sysl`'s
+// `share_walk`). `&v` taken where a `*sync Trait` is wanted asks the value what a `&sync T` asks of
+// its fields, except that nothing is copied on the way, so a string is in the way as any count is
+// (`erase.sysl`'s `erase`). A `*sync Trait` stands where a `*Trait` is asked for, never the other way
+// round (`analyzer.sysl`'s `callable_within`). `*sync Fn` (`tests_psf_sync_pointer_fn`) is the
+// callable case of the same rule.
+//
+// The axes: how the `*Trait` reaches the other domain (a capture of a `&sync Fn`, a scoped thread's
+// closure, `spawn`'s state, a channel, a `Send`/`Share` bound, module storage a thread reads, a field
+// of a `&sync T`); what the value behind it holds (scalars, a string, a `&T`); `*sync Trait` against
+// `*Trait` and `*const sync Trait`; formed from a local, from module storage, from a `*P` inside a
+// generic over `[P: Trait]`; one generic instantiated at both types; a skiff-shaped kernel generic
+// over `[P: Port]` that hands its port on as a `*Port`.
+//
+// Skipped cells, and why: a `*T` to a concrete type stays the raw tier (pinned once below, not
+// swept); an `extern` taking a `*sync Trait` is refused as a `*Trait` is, by the object check, which
+// this change does not touch; a `&Trait` is the counted tier, asked by `&sync` as it always was.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private sqt_ready() -> bool = std_root().is_ok() && clang_available()
+
+private sqt_root(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-sqt").unwrap(), "//", "/")
+
+    write_text(s"$root/package.hocon", "").unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+    root
+end sqt_root
+
+// What the program printed.
+private sqt_run(text: string) -> string
+    val root = sqt_root(text)
+    val exe = s"$root/built"
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    made match
+        Err(why) ->
+            val said = replace_all(failure_text(why), s"$root/", "")
+
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: $said"
+        Ok(_) -> ()
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> "the program that was built could not be run"
+        Ok(o) -> o.text
+end sqt_run
+
+private sqt_prints(text: string, want: string)
+    if !sqt_ready() then return
+
+    assert_eq(sqt_run(text), want)
+
+// The emitted module, or the report the program was refused with.
+private sqt_ir(text: string) -> string
+    val root = sqt_root(text)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    replace_all(out, s"$root/", "")
+end sqt_ir
+
+// Refused once, saying each of `parts` -- so nothing else in the program is what was refused.
+private sqt_refused(text: string, parts: []const string)
+    if !sqt_ready() then return
+
+    val said = sqt_ir(text)
+
+    assert(said.contains("error:"), s"it was accepted:\n$said")
+    assert(said.count_of("error:") == 1, s"refused more than once:\n$said")
+
+    for part in parts
+        assert(said.contains(part), s"$part\n--- in ---\n$said")
+end sqt_refused
+
+// Accepted: no error at all.
+private sqt_accepted(text: string)
+    if !sqt_ready() then return
+
+    val said = sqt_ir(text)
+
+    assert(!said.contains("error:"), said)
+end sqt_accepted
+
+// The declarations every program below shares: a trait, a struct of scalars and one holding a string.
+private sqt_shapes() -> string = raw"""
+    trait Area
+        area(self) -> int
+
+    struct Rect
+        w: int
+        h: int
+
+    impl Area for Rect
+        area(self) -> int = self.w * self.h
+
+    struct Label
+        name: string
+
+    impl Area for Label
+        area(self) -> int = int(self.name.len)
+    """
+
+private sqt_with_shapes(text: string) -> string = sqt_shapes() + "\n" + text
+
+// -- a `*Trait` does not cross --------------------------------------------------------------------
+
+@test("a '&sync Fn' capturing a '*Area' is refused, naming the capture and the '*sync Area' to hold")
+sqt_sync_closure_capturing_an_object()
+    sqt_refused(sqt_with_shapes(raw"""
+        main()
+            var l = Label("abc")
+            val d: *Area = &l
+            val job: &sync Fn() -> unit = () -> print(d.area())
+
+            job()
+        """), ["but the 'd' it captures reaches a '*Area', which points at a value nothing asked about. " +
+               "Hold it as a '*sync Area'"])
+
+@test("a '*Display' capturing closure is refused as every other trait's is")
+sqt_display_object_captured()
+    sqt_refused(raw"""
+        struct Label
+            name: string
+
+        impl Display for Label
+            display(self, out: *Writer, fmt: FormatSpec) = display_pad(self.name.bytes, out, fmt)
+
+        main()
+            var l = Label("abc")
+            val d: *Display = &l
+            val job: &sync Fn() -> unit = () -> print(d)
+
+            job()
+        """, ["'d' it captures reaches a '*Display'", "Hold it as a '*sync Display'"])
+
+@test("a '*Area' in the state handed to 'spawn' is refused, as the field that reaches it")
+sqt_spawn_state_holding_an_object()
+    sqt_refused(sqt_with_shapes(raw"""
+        import sysl.threads.*
+
+        struct State
+            a: *Area
+
+        var label = Label("abc")
+
+        var state = State(&label)
+
+        work(s: *State)
+            print(s.a.area())
+
+        main()
+            spawn(&work, &state).unwrap().join()
+        """), ["what 'arg' of 'sysl.threads.spawn' points at reaches another concurrency domain",
+               "but its 'a' reaches a '*Area', which points at a value nothing asked about. Hold it " +
+               "as a '*sync Area'"])
+
+@test("a '*Area' sent through a channel is refused")
+sqt_channel_of_objects()
+    sqt_refused(sqt_with_shapes(raw"""
+        import sysl.threads.*
+
+        var r = Rect(1, 2)
+
+        main()
+            var slots: [2]*Area = [&r, &r]
+            var ch = channel(slots[..])
+            val p: *Area = &r
+
+            ch.send(p)
+        """), ["'value' of method 'Channel[*Area].send' reaches another concurrency domain",
+               "but it is a '*Area'", "Hold it as a '*sync Area'"])
+
+@test("a scoped thread's closure capturing a '*Area' is refused, even to a value of scalars")
+sqt_scoped_child_capturing_an_object()
+    sqt_refused(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        main()
+            var r = Rect(2, 3)
+            val a: *Area = &r
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((s) -> s.spawn(() -> all[0] = a.area()))
+            print(out[0])
+        """), ["'a' it captures reaches a '*Area'"])
+
+    // Lent a reference to an object holding one: the lend marks the object, not what it points at.
+    sqt_refused(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        struct Holder
+            n: int
+            a: *Area
+
+        var r = Rect(2, 3)
+
+        main()
+            val h: &Holder = Holder(1, &r)
+
+            scope((s) -> s.spawn(() -> print(h.a.area() + h.n)))
+        """), ["'h.a' it captures reaches a '*Area'"])
+
+@test("'Send' and 'Share' bounds refuse a '*Area' and take a '*sync Area'")
+sqt_bounds()
+    sqt_refused(sqt_with_shapes(raw"""
+        post[T: Send](x: T) -> int = 1
+
+        main()
+            var r = Rect(1, 1)
+            val p: *Area = &r
+
+            print(post(p))
+        """), ["'post' requires its type parameter 'T' to implement 'Send', but *Area does not",
+               "Hold it as a '*sync Area'"])
+
+    sqt_refused(sqt_with_shapes(raw"""
+        hold[T: Share](x: T) -> int = 1
+
+        main()
+            var r = Rect(1, 1)
+            val p: *Area = &r
+
+            print(hold(p))
+        """), ["'hold' requires its type parameter 'T' to implement 'Share'"])
+
+    sqt_prints(sqt_with_shapes(raw"""
+        post[T: Send](x: T) -> int = 1
+        hold[T: Share](x: T) -> int = 2
+
+        main()
+            var r = Rect(2, 3)
+            val p: *sync Area = &r
+
+            print(post(p) + hold(p), p.area())
+        """), "3 6\n")
+
+@test("a '&sync T' over a struct holding a '*Area' is refused, and one holding a '*sync Area' is not")
+sqt_field_of_a_sync_object()
+    sqt_refused(sqt_with_shapes(raw"""
+        struct Holder
+            a: *Area
+
+        var r = Rect(2, 3)
+
+        main()
+            val h: &sync Holder = Holder(&r)
+
+            print(h.a.area())
+        """), ["'&sync Holder' may be reached from two domains at once", "its 'a' reaches a '*Area'"])
+
+    sqt_prints(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        struct Holder
+            a: *sync Area
+
+        var r = Rect(2, 3)
+
+        main()
+            val h: &sync Holder = Holder(&r)
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((s) -> s.spawn(() -> all[0] = h.a.area()))
+            print(out[0])
+        """), "6\n")
+
+@test("a thread reading module storage of '*Area' is refused, and of '*sync Area' is not")
+sqt_module_storage_read_from_a_thread()
+    sqt_refused(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        var r = Rect(2, 4)
+        val shape: *Area = &r
+
+        main()
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((s) -> s.spawn(() -> all[0] = shape.area()))
+            print(out[0])
+        """), ["'shape'", "'*Area'"])
+
+    sqt_prints(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        var r = Rect(2, 4)
+        val shape: *sync Area = &r
+
+        main()
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((s) -> s.spawn(() -> all[0] = shape.area()))
+            print(out[0])
+        """), "8\n")
+
+// -- `&v` where a `*sync Trait` is wanted asks the value ------------------------------------------
+
+@test("'&v' into a '*sync Area' is refused where the value holds a string or a reference")
+sqt_address_of_an_unshareable_value()
+    sqt_refused(sqt_with_shapes(raw"""
+        main()
+            var l = Label("abc")
+            val p: *sync Area = &l
+
+            print(p.area())
+        """), ["a Label reached through a '*sync Area' may be reached from two domains at once, so " +
+               "every count inside it has to be atomic — but its 'name' reaches a 'string'"])
+
+    sqt_refused(sqt_with_shapes(raw"""
+        struct Cell
+            n: int
+
+        struct Boxed
+            c: &Cell
+
+        impl Area for Boxed
+            area(self) -> int = self.c.n
+
+        main()
+            var b = Boxed(Cell(5))
+            val p: *sync Area = &b
+
+            print(p.area())
+        """), ["a Boxed reached through a '*sync Area'", "its 'c' reaches a '&Cell'",
+               "Hold it as a '&sync Cell'"])
+
+    // A value holding a `*Area` of its own is asked about it too.
+    sqt_refused(sqt_with_shapes(raw"""
+        struct Wrap
+            inner: *Area
+
+        impl Area for Wrap
+            area(self) -> int = self.inner.area()
+
+        var r = Rect(1, 2)
+
+        main()
+            var w = Wrap(&r)
+            val p: *sync Area = &w
+
+            print(p.area())
+        """), ["a Wrap reached through a '*sync Area'", "its 'inner' reaches a '*Area'"])
+
+@test("a '*sync Area' to a value of scalars crosses to two threads and runs")
+sqt_sync_object_crosses()
+    sqt_prints(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        var big = Rect(10, 10)
+
+        main()
+            var r = Rect(3, 4)
+            val p: *sync Area = &r
+            val q: *sync Area = &big
+            var out = [0; 2]
+            val all = out[..]
+
+            scope((s) ->
+                s.spawn(() -> all[0] = p.area())
+                s.spawn(() -> all[1] = q.area() + p.area()))
+
+            print(out[0], out[1])
+        """), "12 112\n")
+
+    // Through a channel, from a `spawn`ed thread.
+    sqt_prints(sqt_with_shapes(raw"""
+        import sysl.threads.*
+
+        var r = Rect(5, 5)
+
+        main()
+            var slots: [2]*sync Area = [&r, &r]
+            var ch = channel(slots[..])
+            val p: *sync Area = &r
+
+            ch.send(p)
+            print(ch.receive().unwrap().area())
+        """), "25\n")
+
+// -- standing in --------------------------------------------------------------------------------
+
+@test("a '*sync Area' stands where a '*Area' is asked for, and never the reverse")
+sqt_sync_stands_for_plain()
+    sqt_prints(sqt_with_shapes(raw"""
+        twice(a: *Area) -> int = a.area() * 2
+
+        main()
+            var r = Rect(2, 3)
+            val p: *sync Area = &r
+            val q: *Area = p
+            val cp: *const sync Area = &r
+            val cq: *const Area = cp
+
+            print(twice(p), q.area(), cq.area())
+        """), "12 6 6\n")
+
+    sqt_refused(sqt_with_shapes(raw"""
+        main()
+            var r = Rect(2, 3)
+            val p: *Area = &r
+            val q: *sync Area = p
+
+            print(q.area())
+        """), ["a '*Area' does not stand where a '*sync Area' is asked for — nothing asked the value " +
+               "behind it what it holds"])
+
+    sqt_refused(sqt_with_shapes(raw"""
+        hand(a: *sync Area) -> int = a.area()
+
+        main()
+            var r = Rect(2, 3)
+            val p: *Area = &r
+
+            print(hand(p))
+        """), ["a '*Area' does not stand where a '*sync Area' is asked for"])
+
+    sqt_refused(sqt_with_shapes(raw"""
+        main()
+            var r = Rect(2, 3)
+            val p: *sync const Area = &r
+
+            print(p.area())
+        """), ["'const' goes before 'sync'"])
+
+@test("one generic instantiated at a '*Area' and at a '*sync Area' is two instances, named apart")
+sqt_generic_at_both()
+    sqt_prints(sqt_with_shapes(raw"""
+        same[T](x: T) -> T = x
+
+        main()
+            var r = Rect(2, 5)
+            val p: *sync Area = &r
+            val q: *Area = &r
+            val p2: *sync Area = same(p)
+            val q2: *Area = same(q)
+
+            print(p2.area(), q2.area())
+        """), "10 10\n")
+
+    if !sqt_ready() then return
+
+    val ir = sqt_ir(sqt_with_shapes(raw"""
+        same[T](x: T) -> T = x
+
+        main()
+            var r = Rect(2, 5)
+            val p: *sync Area = &r
+            val q: *Area = &r
+
+            print(same(p).area(), same(q).area())
+        """))
+
+    assert(ir.contains("syncobj."), ir)
+
+// -- through a generic ----------------------------------------------------------------------------
+
+@test("a '*P' erased into a '*sync Area' inside a generic is asked at each instance")
+sqt_generic_pointer_into_sync_object()
+    sqt_prints(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        measure[P: Area](p: *P) -> int
+            val s: *sync Area = p
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((sc) -> sc.spawn(() -> all[0] = s.area()))
+            out[0]
+        end measure
+
+        main()
+            var r = Rect(4, 4)
+
+            print(measure(&r))
+        """), "16\n")
+
+    sqt_refused(sqt_with_shapes(raw"""
+        measure[P: Area](p: *P) -> int
+            val s: *sync Area = p
+
+            s.area()
+
+        main()
+            var l = Label("abc")
+
+            print(measure(&l))
+        """), ["a Label reached through a '*sync Area'", "its 'name' reaches a 'string'"])
+
+    // A `*P` to a concrete type is the raw tier and crosses as it is; only the object is asked.
+    sqt_accepted(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        measure[P: Area](p: *P) -> int
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((sc) -> sc.spawn(() -> all[0] = p.area()))
+            out[0]
+        end measure
+
+        main()
+            var l = Label("abc")
+
+            print(measure(&l))
+        """))
+
+// -- a kernel generic over its port ---------------------------------------------------------------
+
+@test("a kernel generic over '[P: Port]' handing its port on as a '*Port' builds as it did")
+sqt_skiff_shaped_port()
+    sqt_prints(raw"""
+        trait Port
+            core_id(*self) -> u32
+
+        struct Board
+            id: u32
+
+        impl Port for Board
+            core_id(*self) -> u32 = self.id
+
+        struct Queue
+            sent: u32
+
+        impl Queue
+            send_bytes(*self, p: *Port, n: u32) = self.sent += p.core_id() + n
+
+        send_call[P: Port](p: *P, q: *Queue, n: u32)
+            val port: *Port = p
+            q.send_bytes(port, n)
+
+        main()
+            var b = Board(1)
+            var q = Queue(0)
+
+            send_call(&b, &q, 2)
+            send_call(&b, &q, 3)
+            print(q.sent)
+        """, "7\n")
+
+    // Across cores the port is a '*sync Port', which a board of scalars is.
+    sqt_prints(raw"""
+        import sysl.threads.scope
+
+        trait Port
+            core_id(*self) -> u32
+
+        struct Board
+            id: u32
+
+        impl Port for Board
+            core_id(*self) -> u32 = self.id
+
+        var board = Board(7)
+        val port: *sync Port = &board
+
+        main()
+            var out: [2]u32 = [0; 2]
+            val all = out[..]
+
+            scope((s) ->
+                s.spawn(() -> all[0] = port.core_id())
+                s.spawn(() -> all[1] = port.core_id() + 1))
+
+            print(out[0], out[1])
+        """, "7 8\n")
+
+    sqt_refused(raw"""
+        import sysl.threads.scope
+
+        trait Port
+            core_id(*self) -> u32
+
+        struct Board
+            id: u32
+
+        impl Port for Board
+            core_id(*self) -> u32 = self.id
+
+        var board = Board(7)
+        val port: *Port = &board
+
+        main()
+            var out: [1]u32 = [0; 1]
+            val all = out[..]
+
+            scope((s) -> s.spawn(() -> all[0] = port.core_id()))
+            print(out[0])
+        """, ["'port'", "'*Port'"])
+
+// -- what stays as it was -------------------------------------------------------------------------
+
+@test("a '*T' to a concrete type is the raw tier and crosses as it did")
+sqt_concrete_pointer_unchanged()
+    sqt_accepted(sqt_with_shapes(raw"""
+        import sysl.threads.scope
+
+        main()
+            var l = Label("abc")
+            val p: *Label = &l
+            var out = [0; 1]
+            val all = out[..]
+
+            scope((s) -> s.spawn(() -> all[0] = p.area()))
+            print(out[0])
+        """))
+
+@test("a struct promising 'Share' is taken at its word about a '*Area' field")
+sqt_unchecked_share_holder()
+    sqt_accepted(sqt_with_shapes(raw"""
+        @unchecked(Share)
+        struct Holder
+            private a: *Area
+
+        var r = Rect(2, 3)
+
+        main()
+            val h: &sync Holder = Holder(&r)
+
+            print(h.a.area())
+        """))

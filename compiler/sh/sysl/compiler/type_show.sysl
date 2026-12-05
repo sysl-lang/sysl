@@ -162,7 +162,7 @@ private canonical_name(t: Type) -> string = t match
     Unknown -> "?"
     Ptr(inner, ro, nn) ->
         s"*${if ro then "const " else ""}${if nn then "nonnull " else ""}" +
-        s"${if sync_callable(*inner) then "sync " else ""}${type_show(*inner)}"
+        s"${if sync_object(*inner) then "sync " else ""}${type_show(*inner)}"
     Ref(inner, sync, kind) ->
         if !kind.is_empty() then s"&${term_text(kind)} ${type_show(*inner)}"
         else s"&${if sync then "sync " else ""}${type_show(*inner)}"
@@ -291,20 +291,20 @@ with_nonnull(marks: Buf[(string, Type)], on: bool) -> Buf[(string, Type)]
     out
 end with_nonnull
 
-// **A `*sync Fn`'s `sync` rides with the callable's marks**, under a name no program can write:
-// `*sync Fn() -> unit` and `*Fn() -> unit` are two types to `type_eq`, while the trait, its table and
-// every symbol stay the one the unmarked type names, so the first stands where the second is asked for
-// as it is (`keeps_within`). It is set only on the trait a pointer reaches (`resolve_type.sysl`'s
-// `resolve_ptr`).
+// **A `*sync Trait`'s `sync` rides with the trait's marks**, under a name no program can write:
+// `*sync Display` and `*Display` are two types to `type_eq`, while the trait, its table and every
+// symbol stay the one the unmarked type names, so the first stands where the second is asked for as
+// it is (`keeps_within`, `analyzer.sysl`'s `callable_within`). It is set only on the trait a pointer
+// reaches (`resolve_type.sysl`'s `resolve_ptr`).
 sync_mark() -> (string, Type) = ("@sync", Unit)
 
-// Whether a pointer's pointee is a callable whose closure was asked about its captures where its
-// address was taken: the `Fn` of a `*sync Fn`.
-sync_callable(inner: Type) -> bool = inner match
+// Whether a pointer's pointee is an object whose value was asked about where its address was taken:
+// the `Display` of a `*sync Display`, the `Fn` of a `*sync Fn`.
+sync_object(inner: Type) -> bool = inner match
     Trait(_, _, assocs) -> has_mark(assocs, sync_mark().0)
     _ -> false
 
-// A callable trait with the `sync` mark set, every other mark kept.
+// A trait with the `sync` mark set, every other mark kept.
 with_sync(t: Type) -> Type = t match
     Trait(n, args, assocs) ->
         if has_mark(assocs, sync_mark().0) then return t
@@ -405,7 +405,10 @@ bound_text(n: string, args: Buf[Type], assocs: Buf[(string, Type)]) -> string
         Some(parts) -> return fn_text(parts, assocs)
         None -> ()
 
-    if assocs.is_empty() then return qualified(module_show(n), args)
+    // A `*sync Trait`'s mark is shown by the pointer, as `sync`, not among the bindings.
+    val bound = without_keeps(assocs)
+
+    if bound.is_empty() then return qualified(module_show(n), args)
 
     var b = str_builder()
 
@@ -417,12 +420,12 @@ bound_text(n: string, args: Buf[Type], assocs: Buf[(string, Type)]) -> string
 
         b.push(type_show(args[i]))
 
-    for i in 0..<assocs.len()
+    for i in 0..<bound.len()
         if i > 0 || !args.is_empty() then b.push(", ")
 
-        b.push(assocs[i].0)
+        b.push(bound[i].0)
         b.push(" = ")
-        b.push(type_show(assocs[i].1))
+        b.push(type_show(bound[i].1))
 
     b.push("]")
     b.finish()
@@ -545,9 +548,9 @@ mangle(t: Type) -> string = t match
     Pack(es) -> s"pk${es.len()}.${mangle_list(es)}"
     Slice(elem, ro) -> if ro then s"constslice.${mangle(*elem)}" else s"slice.${mangle(*elem)}"
     Volatile(inner) -> s"volatile.${mangle(*inner)}"
-    // **A `*sync Fn` is named apart**, so a generic instantiated at it and at a `*Fn` is two
+    // **A `*sync Trait` is named apart**, so a generic instantiated at it and at a `*Trait` is two
     // instances, each answering the type it was asked at; the two tables it reaches are alike.
-    Trait(n, args, assocs) -> if has_mark(assocs, sync_mark().0) then s"syncfn.${mangled(n, args)}" else mangled(n, args)
+    Trait(n, args, assocs) -> if has_mark(assocs, sync_mark().0) then s"syncobj.${mangled(n, args)}" else mangled(n, args)
     // A function pointer that is never null is named apart, as its `Option` is laid out apart.
     CFn(ps, r, marks) -> if marks_nonnull(marks) then s"nn.${cfn_mangle(ps, *r)}" else cfn_mangle(ps, *r)
     // A fixed-point type mangles under its full spelling whatever alias it was written with.
