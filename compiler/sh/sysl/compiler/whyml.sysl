@@ -50,6 +50,32 @@ private struct WhyGen
 
     // The `old(e)` expressions of the function being written, which `TOld` indexes into.
     olds: Buf[TExpr]
+
+    // The type of each of `refs`, at the same position: a loop says of a struct-typed one that its
+    // invariant still holds, which nothing else tells the prover across the loop's iterations.
+    ref_tys: Buf[Type]
+
+    // The parameters of the function being written that are pointers to a struct, each a WhyML
+    // `ref` the caller passes in: what the function writes through one, the caller sees.
+    ptrs: Buf[(string, Type)]
+
+    // The struct-invariant functions the program declares (`inv_key`), which hold each struct's
+    // clauses, and the structs already declared, by name.
+    invs: Buf[TFunc]
+    structs: Buf[string]
+
+    // The struct declarations a function's translation asked for that are not yet in the output.
+    // Each is laid down ahead of the function that first needed it, after every function before it,
+    // so a `@ghost` function its invariant calls is already declared.
+    pending: Buf[string]
+
+    // While a struct's invariant is being written: its fields, which the clauses read as plain names
+    // and the predicate reads off its parameter.
+    on_self: Buf[string]
+
+    // The members `derives` clauses wrote for the program's own types, which are not translated: an
+    // `==` reaching one of these compares field by field.
+    derived: Buf[string]
 end WhyGen
 
 // The program's own functions as a WhyML module named `name`, or the sentence saying what in it the
@@ -66,22 +92,38 @@ whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool) 
 
     var funcs: Buf[TFunc] = buf()
     var ghosts: Buf[string] = buf()
+    var invs: Buf[TFunc] = buf()
+    var derived: Buf[string] = buf()
+    val library = std_root().unwrap_or("")
 
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
 
-        // Asked of the declaration, not the name: a member of a built-in type is keyed under the type
-        // (`f128.bits`), which reads as the root module's whoever wrote it.
         // The function a struct's `invariant` clauses were lowered to answers the failure message, a
-        // `string`, which the user never wrote; it is left out, so a struct the translation has no
-        // answer for is refused where the user's own declarations name it, invariant or none.
-        if why_has(mine, f.declared_in) && !f.name.ends_with(inv_key(""))
+        // `string`, which the user never wrote; it is not translated as a function but read for its
+        // clauses, which become the struct's own predicate.
+        if f.name.contains(inv_key(""))
+            invs.push(f)
+            continue
+        end if
+
+        // Asked of the declaration, not the name: a member of a built-in type is keyed under the type
+        // (`f128.bits`), which reads as the root module's whoever wrote it. A member a `derives` clause
+        // wrote has its body from the library's `derive` and is the library's to vouch for: a derived
+        // `==` is translated where it is used, field by field.
+        if !why_has(mine, f.declared_in) then continue
+
+        if why_derived(f, library)
+            derived.push(f.name)
+        else
             funcs.push(f)
 
             if f.ghost then ghosts.push(f.name)
+        end if
     end for
 
-    var g = WhyGen(funcs, ghosts, check_overflow, buf(), buf(), buf(), buf())
+    var g = WhyGen(funcs, ghosts, check_overflow, buf(), buf(), buf(), buf(), buf(), buf(), invs, buf(),
+                   buf(), buf(), derived)
 
     why_module(&g, name).map_err((what) -> s"the proof backend does not translate $what")
 end whyml_module
@@ -123,7 +165,14 @@ private why_module(g: *WhyGen, name: string) -> Result[string, string]
     var bodies: Buf[string] = buf()
 
     for item in g.own
-        bodies.push(why_function(g, item)?)
+        val text = why_function(g, item)?
+
+        for declared in g.pending
+            bodies.push(declared)
+
+        g.pending.clear()
+        bodies.push(text)
+    end for
 
     var out = s"module ${why_capitalized(name)}\n  use int.Int\n  use int.ComputerDivision\n  use ref.Ref\n\n"
 
@@ -137,6 +186,8 @@ end why_module
 
 private why_function(g: *WhyGen, f: TFunc) -> Result[string, string]
     g.refs.clear()
+    g.ref_tys.clear()
+    g.ptrs.clear()
     g.olds = f.olds
 
     var params = "(_: unit)"
@@ -146,7 +197,7 @@ private why_function(g: *WhyGen, f: TFunc) -> Result[string, string]
 
         for param in f.params
             val (n, t) = param
-            val shown = why_type(t)?
+            val shown = why_param_type(g, n, t)?
 
             parts.push(s"(${why_ident(n)}: $shown)")
 
@@ -165,21 +216,32 @@ private why_function(g: *WhyGen, f: TFunc) -> Result[string, string]
     var head = s"  $kind ${why_ident(f.name)} $params\n"
 
     if !predicate
-        val answer = why_type(f.ret_ty)?
+        val answer = why_type(g, f.ret_ty)?
 
         head = s"  $kind ${why_ident(f.name)} $params : $answer\n"
     end if
 
     // What the parameter's type already says: WhyML's `int` is unbounded and a sysl `int` is not.
     // A `@ghost` function gets none of it, its parameters being mathematics.
-    if !is_term && g.check_overflow
+    //
+    // **A struct's invariant is assumed of every parameter of the type**, and of what a pointer
+    // parameter points at: every value of it passed the run-time check at its construction and at
+    // every write since (`reference/errors.md § Struct invariants`), so the function is handed one
+    // the clauses hold of. A caller's obligation to show it is met by that same checking.
+    if !is_term
         for param in f.params
             val (n, t) = param
 
             underlying(t) match
                 Integer(bits, signed, _, _) ->
-                    head = head + s"    requires { ${why_lo(bits, signed)} <= ${why_ident(n)} <= ${why_hi(bits, signed)} }\n"
+                    if g.check_overflow then
+                        head = head + s"    requires { ${why_lo(bits, signed)} <= ${why_ident(n)} <= ${why_hi(bits, signed)} }\n"
+                Struct(d) -> head = head + s"    requires { ${why_struct(g, *d)?}.inv ${why_ident(n)} }\n"
+                Ptr(inner, _, _) -> underlying(*inner) match
+                    Struct(d) -> head = head + s"    requires { ${why_struct(g, *d)?}.inv !${why_ident(n)} }\n"
+                    _ -> ()
                 _ -> ()
+        end for
     end if
 
     for item in f.requires
@@ -189,11 +251,22 @@ private why_function(g: *WhyGen, f: TFunc) -> Result[string, string]
 
     // And what the result's type says, which a caller reading a call needs as much as this body
     // needed the parameters'.
-    if !is_term && g.check_overflow
+    //
+    // **The invariant is proved where the function hands a struct back**: of a struct it answers, and
+    // of what each pointer parameter points at, at its exit. Every write on the way was checked where
+    // it was made, so these follow from those checks; they are what lets a caller go on assuming it.
+    if !is_term
         underlying(f.ret_ty) match
             Integer(bits, signed, _, _) ->
-                head = head + s"    ensures  { ${why_lo(bits, signed)} <= result <= ${why_hi(bits, signed)} }\n"
+                if g.check_overflow then
+                    head = head + s"    ensures  { ${why_lo(bits, signed)} <= result <= ${why_hi(bits, signed)} }\n"
+            Struct(d) -> head = head + s"    ensures  { ${why_struct(g, *d)?}.inv result }\n"
             _ -> ()
+
+        for item in g.ptrs
+            val (n, t) = item
+
+            head = head + s"    ensures  { ${why_struct_of(g, t)?}.inv !${why_ident(n)} }\n"
     end if
 
     for item in f.ensures
@@ -211,6 +284,12 @@ private why_function(g: *WhyGen, f: TFunc) -> Result[string, string]
 
     Ok(s"$head  = $body\n")
 end why_function
+
+// Whether a function's body is the library's: what a `derives` clause wrote for one of the program's
+// own types, which carries the file of the `derive` body it was made from.
+private why_derived(f: TFunc, library: string) -> bool = f.src match
+    Some(src) -> library.len > 0 && src.name.starts_with(library)
+    None -> false
 
 // Whether a body calls the function it belongs to, contracts left out as the reference leaves them.
 private why_recursive(f: TFunc) -> bool
@@ -234,6 +313,7 @@ private why_note_call(e: TExpr, name: string, at: *bool)
 // A body that is one expression, which is what a `@ghost` function's has to be.
 private why_term_body(g: *WhyGen, f: TFunc) -> Result[string, string]
     g.refs.clear()
+    g.ref_tys.clear()
 
     if f.body.stmts.is_empty() && f.body.result.is_some() then return why_term(g, f.body.result.unwrap())
 
@@ -244,20 +324,197 @@ end why_term_body
 
 // -- types -----------------------------------------------------------------------------------------
 
-private why_type(t: Type) -> Result[string, string]
+private why_type(g: *WhyGen, t: Type) -> Result[string, string]
     val u = underlying(t)
 
     u match
         Integer(_, _, _, _) -> Ok("int")
         Bool -> Ok("bool")
         Unit -> Ok("unit")
-        // A field of a union reads bytes another field wrote, and WhyML has no model of bytes to say
-        // what that read is, so a union is refused by name rather than with the types not built yet.
-        Struct(d) if d.union_layout ->
-            Err(s"a union, '${type_show(u)}' — reading one of its fields reinterprets the bytes another " +
-                "wrote, and WhyML has no byte model to say what that read is")
+        Struct(d) -> Ok(why_struct(g, *d)? + ".t")
         _ -> Err(s"the type ${type_show(u)}")
 end why_type
+
+// A parameter's type. A pointer to a struct is a WhyML `ref` of the record -- the one pointer this
+// fragment has, which is how a `*self` member writes its receiver -- and is remembered as one.
+private why_param_type(g: *WhyGen, n: string, t: Type) -> Result[string, string]
+    underlying(t) match
+        Ptr(inner, _, _) -> underlying(*inner) match
+            Struct(d) ->
+                val scope = why_struct(g, *d)?
+
+                g.ptrs.push((n, *inner))
+                return Ok(s"ref $scope.t")
+            _ -> ()
+        _ -> ()
+
+    why_type(g, t)
+end why_param_type
+
+// The scope a struct type is declared in, for a type known to be one.
+private why_struct_of(g: *WhyGen, t: Type) -> Result[string, string] = underlying(t) match
+    Struct(d) -> why_struct(g, *d)
+    other -> Err(s"the type ${type_show(other)}")
+
+// **A struct is a WhyML record in a scope of its own**, `scope Pair  type t = { a: int; b: int } …
+// end`, so two structs' fields never share a name and no field can meet a function's. Beside the
+// type stands `inv`, the predicate every value of the struct satisfies: the range each integer field's
+// type gives it, the struct's own `invariant` clauses, and the `inv` of each struct-typed field, which
+// every value nested in it passed as well. The declaration goes out once, ahead of the first function
+// that asked for it; the scope is what the struct is named by.
+//
+// A field the translation has no answer for refuses the struct, saying which field and where it
+// stands, so the reader learns what to change and not only that the struct was turned away.
+private why_struct(g: *WhyGen, d: StructType) -> Result[string, string]
+    val scope = why_capitalized(why_ident(d.name()))
+
+    if why_has(g.structs, d.name()) then return Ok(scope)
+
+    // A field of a union reads bytes another field wrote, and WhyML has no model of bytes to say what
+    // that read is, so a union is refused by name rather than with the types not built yet.
+    if d.union_layout then
+        return Err(s"a union, '${d.name()}' — reading one of its fields reinterprets the bytes another " +
+                   "wrote, and WhyML has no byte model to say what that read is")
+
+    if d.fields.is_empty() then return Err(s"a struct with no fields, '${d.name()}'")
+
+    if !d.c_bits.is_empty() then
+        return Err(s"a struct with C bitfields, '${d.name()}' — a field narrower than its type wraps " +
+                   "where the type would not")
+
+    var fields: Buf[string] = buf()
+    var facts: Buf[string] = buf()
+
+    for field in d.fields
+        val (fname, ft) = field
+        val shown = why_type(g, ft) match
+            Ok(text) -> text
+            Err(why) -> return Err(s"$why, in the field '$fname' of '${d.name()}'")
+        val at = s"self.${why_ident(fname)}"
+
+        fields.push(s"${why_ident(fname)}: $shown")
+
+        underlying(ft) match
+            Integer(bits, signed, _, _) ->
+                if g.check_overflow then facts.push(s"${why_lo(bits, signed)} <= $at <= ${why_hi(bits, signed)}")
+            Struct(inner) -> facts.push(s"${why_struct(g, *inner)?}.inv $at")
+            _ -> ()
+    end for
+
+    // The clauses are read as terms over the fields, with nothing of the function being translated
+    // around them: its locals are not in scope, and a field may share a name with one.
+    val saved_refs = g.refs
+    val saved_tys = g.ref_tys
+    val saved_ptrs = g.ptrs
+    val saved_olds = g.olds
+
+    g.refs = buf()
+    g.ref_tys = buf()
+    g.ptrs = buf()
+    g.olds = buf()
+
+    for field in d.fields
+        g.on_self.push(field.0)
+
+    val clauses = why_invariant_clauses(g, d)
+
+    g.on_self = buf()
+    g.refs = saved_refs
+    g.ref_tys = saved_tys
+    g.ptrs = saved_ptrs
+    g.olds = saved_olds
+
+    for c in clauses?
+        facts.push(c)
+
+    val holds = if facts.is_empty() then "(_: t) = true" else "(self: t) =\n      " + why_joined(facts, " /\\\n      ")
+
+    g.structs.push(d.name())
+    g.pending.push(s"  scope $scope\n    type t = { ${why_joined(fields, "; ")} }\n\n    predicate inv $holds\n  end\n")
+    Ok(scope)
+end why_struct
+
+// A struct's `invariant` clauses as terms, read out of the function they were lowered to
+// (`contract_assume.sysl`'s `all_clauses`), whose parameters are the fields.
+private why_invariant_clauses(g: *WhyGen, d: StructType) -> Result[Buf[string], string]
+    var out: Buf[string] = buf()
+    val key = mangled(inv_key(d.base), d.targs)
+    var found: Option[TFunc] = None
+
+    for f in g.invs
+        if f.name == key then found = Some(f)
+
+    if found.is_none() then return Ok(out)
+
+    val inv = found.unwrap()
+    val clauses = if inv.body.stmts.is_empty() && inv.body.result.is_some() then all_clauses(inv.body.result.unwrap()) else None
+
+    if clauses.is_none() then return Err(s"the invariant of '${d.name()}', which the translator could not read")
+
+    for clause in clauses.unwrap()
+        out.push(why_term(g, clause)?)
+
+    Ok(out)
+end why_invariant_clauses
+
+// The value a declaration with no initializer starts at: every field zero, `false`, or the zero of
+// its own struct.
+private why_zero(g: *WhyGen, t: Type) -> Result[string, string] = underlying(t) match
+    Integer(_, _, _, _) -> Ok("0")
+    Bool -> Ok("false")
+    Struct(d) ->
+        val scope = why_struct(g, *d)?
+        var parts: Buf[string] = buf()
+
+        for field in d.fields
+            parts.push(s"$scope.${why_ident(field.0)} = ${why_zero(g, field.1)?}")
+
+        Ok("{ " + why_joined(parts, "; ") + " }")
+    other -> Err(s"the zero value of ${type_show(other)}")
+
+// A field read off a value already written: the value is bracketed unless it is a plain name.
+private why_project(value: string, scope: string, field: string) -> string
+    var plain = value.len > 0
+
+    for c in value.chars
+        if !why_word_char(c) then plain = false
+
+    (if plain then value else s"($value)") + s".$scope.${why_ident(field)}"
+end why_project
+
+// The struct a comparison's `==` or `!=` reaches the derived `Eq` of, where it is one: an `eq` the
+// program did not write itself, which is the one `derives Eq` supplies.
+private why_derived_eq(g: *WhyGen, cmp: TCmp, operand: TExpr) -> Option[StructType]
+    if cmp.op != "==" && cmp.op != "!=" then return None
+
+    val through = cmp.dispatch.unwrap()
+
+    if !through.name.ends_with(".eq") || !why_has(g.derived, through.name) then return None
+
+    underlying(texpr_type(operand)) match
+        Struct(d) -> Some(*d)
+        _ -> None
+end why_derived_eq
+
+// Two values of a struct equal as its derived `==` compares them: field by field, a nested struct by
+// its own fields. A `bool` field compares by `if` in code, where WhyML's `=` is the integers'.
+private why_struct_equal(g: *WhyGen, a: string, b: string, d: StructType, in_term: bool) -> Result[string, string]
+    val scope = why_struct(g, d)?
+    var parts: Buf[string] = buf()
+
+    for field in d.fields
+        val (fname, ft) = field
+        val x = why_project(a, scope, fname)
+        val y = why_project(b, scope, fname)
+
+        underlying(ft) match
+            Struct(inner) -> parts.push(why_struct_equal(g, x, y, *inner, in_term)?)
+            Bool -> parts.push(if in_term then s"($x = $y)" else s"(if $x then $y else not $y)")
+            _ -> parts.push(s"$x = $y")
+    end for
+
+    Ok("(" + why_joined(parts, if in_term then " /\\ " else " && ") + ")")
+end why_struct_equal
 
 private why_is_bool(t: Type) -> bool = underlying(t) match
     Bool -> true
@@ -286,7 +543,65 @@ private why_expr(g: *WhyGen, e: TExpr, in_term: bool) -> Result[string, string]
         TIntLit(v, _) -> Ok(if v.sign() < 0 then s"(${to_string(v)})" else to_string(v))
         TBoolLit(b) -> Ok(if b then "true" else "false")
         TUnitLit -> Ok("()")
-        TLoad(n, _) -> Ok(if why_has(g.refs, n) then s"!${why_ident(n)}" else why_ident(n))
+        TLoad(n, _) ->
+            if why_has(g.on_self, n) then return Ok(s"self.${why_ident(n)}")
+
+            Ok(if why_has(g.refs, n) then s"!${why_ident(n)}" else why_ident(n))
+
+        // A pointer parameter is a `ref`, so reading through one is WhyML's `!`, and taking the
+        // address of a local -- what a call to a `*self` member does -- passes the local's own `ref`.
+        TDeref(inner, _) ->
+            val p = why_loaded(inner)
+
+            if p.is_none() || !why_has_ptr(g, p.unwrap()) then return Err(why_shape_expr(e))
+
+            Ok(s"!${why_ident(p.unwrap())}")
+        TAddrOf(place, _) ->
+            if in_term then return Err(why_shape_expr(e))
+
+            why_ref_of(g, place) match
+                Some(n) -> Ok(why_ident(n))
+                None -> Err(why_shape_expr(e))
+
+        TStructNew(decl, args) ->
+            val scope = why_struct(g, *decl)?
+
+            if args.len() != decl.fields.len() then return Err(why_shape_expr(e))
+
+            var parts: Buf[string] = buf()
+
+            for i in 0..<args.len()
+                parts.push(s"$scope.${why_ident(decl.fields[i].0)} = ${why_expr(g, args[i], in_term)?}")
+
+            Ok("{ " + why_joined(parts, "; ") + " }")
+        TField(recv, i, _) ->
+            underlying(texpr_type(recv)) match
+                Struct(d) ->
+                    if i < 0 || usize(i) >= d.fields.len() then return Err(why_shape_expr(e))
+
+                    val scope = why_struct(g, *d)?
+                    val r = why_expr(g, recv, in_term)?
+
+                    Ok(why_project(r, scope, d.fields[usize(i)].0))
+                _ -> Err(why_shape_expr(e))
+        TZero(ty) -> why_zero(g, ty)
+
+        // **A struct's invariant is proved at every point the run-time check stands**: a construction,
+        // the zero a declaration starts at, and (as `TRecheck`, a statement) every write. The check is
+        // in the tree where the compiler put it, so the prover's obligations are those same points.
+        // A specification is not checked, and keeps the value alone.
+        TStructInvCheck(value, decl, _) ->
+            val v = why_expr(g, value, in_term)?
+
+            if in_term then return Ok(v)
+
+            Ok(s"(let r = $v in assert { ${why_struct(g, *decl)?}.inv r }; r)")
+        TBlockExpr(b) ->
+            if in_term then return Err("a 'for const' in a contract")
+
+            val inner = why_block(g, b)?
+
+            Ok(s"($inner)")
         TResult(_) -> Ok("result")
         TOld(i, _) ->
             if i < 0 || usize(i) >= g.olds.len() then return Err("an 'old' the translator lost track of")
@@ -319,7 +634,18 @@ private why_expr(g: *WhyGen, e: TExpr, in_term: bool) -> Result[string, string]
 
                 val cmp = cmps[i]
 
-                if cmp.dispatch.is_some() then return Err("a comparison that dispatches to a trait method")
+                if cmp.dispatch.is_some()
+                    val d = why_derived_eq(g, cmp, operands[i])
+
+                    if d.is_none() then return Err("a comparison that dispatches to a trait method")
+
+                    val a = why_expr(g, operands[i], in_term)?
+                    val b = why_expr(g, operands[i + 1], in_term)?
+                    val same = why_struct_equal(g, a, b, d.unwrap(), in_term)?
+
+                    parts.push(if cmp.op == "==" then same else s"(not $same)")
+                    continue
+                end if
 
                 val a = why_expr(g, operands[i], in_term)?
                 val b = why_expr(g, operands[i + 1], in_term)?
@@ -363,7 +689,6 @@ private why_expr(g: *WhyGen, e: TExpr, in_term: bool) -> Result[string, string]
                 parts.push(why_expr(g, item, in_term)?)
 
             Ok("(" + why_joined(parts, "; ") + ")")
-        TBlockExpr(_) -> Err("a 'for const' in a contract")
         TCall(name, args, _, _) ->
             if !why_owns(g, name) then
                 return Err(s"a call to '${module_show(name)}', which this module does not declare")
@@ -494,6 +819,7 @@ private why_block(g: *WhyGen, b: TBlock) -> Result[string, string]
     val out = why_stmts(g, b.stmts, 0, b.result)?
 
     g.refs.truncate(saved)
+    g.ref_tys.truncate(saved)
     Ok(out)
 end why_block
 
@@ -504,10 +830,11 @@ private why_stmts(g: *WhyGen, list: Buf[TStmt], from: usize, tail: Option[TExpr]
     if from >= list.len() then return why_tail(g, tail)
 
     list[from] match
-        TVarDecl(n, _, init, _) ->
+        TVarDecl(n, ty, init, _) ->
             val i = why_code(g, init)?
 
             g.refs.push(n)
+            g.ref_tys.push(ty)
 
             val rest = why_stmts(g, list, from + 1, tail)?
 
@@ -529,47 +856,57 @@ private why_stmts(g: *WhyGen, list: Buf[TStmt], from: usize, tail: Option[TExpr]
         other -> Err(why_shape_stmt(other))
 end why_stmts
 
+// A body's last expression. An assignment that ends one is the statement it is, which is how a member
+// that sets a field of its receiver ends.
 private why_tail(g: *WhyGen, tail: Option[TExpr]) -> Result[string, string] = tail match
-    Some(e) -> why_code(g, e)
+    Some(e) -> *e.kind match
+        TStore(_, _, _, false) -> why_statement(g, e)
+        TUpdate(_, _, _, _, _, _, false) -> why_statement(g, e)
+        TRecheck(_, _, _, _) -> why_statement(g, e)
+        _ -> why_code(g, e)
     None -> Ok("()")
 
 // An expression written for its effect.
 private why_statement(g: *WhyGen, e: TExpr) -> Result[string, string]
     *e.kind match
         TStore(place, v, _, _) ->
-            val n = why_loaded(place)
-
-            if n.is_none() then return Err("an assignment to something other than a local")
-
-            if !why_has(g.refs, n.unwrap()) then
-                return Err(s"an assignment to '${why_ident(n.unwrap())}', which is a parameter — WhyML's " +
-                           "are immutable, so give the value a local of its own")
+            why_writable(g, place)?
 
             val value = why_code(g, v)?
 
-            Ok(s"${why_ident(n.unwrap())} := $value")
+            why_rebuild(g, place, value)
 
         // `a += e` carries its operator with the `=` still on, and means the arithmetic without one --
         // the range obligation included, a compound assignment overflowing exactly as the long form
         // does.
         TUpdate(place, op, v, ty, _, _, _) ->
-            val n = why_loaded(place)
-
-            if n.is_none() || !why_has(g.refs, n.unwrap()) then return why_code(g, e)
+            if why_writable(g, place).is_err() then return why_code(g, e)
 
             val b = why_code(g, v)?
-            val math = why_binary_text(g, op[0..<op.len - 1], s"!${why_ident(n.unwrap())}", b, ty, false)?
+            val now = why_code(g, place)?
+            val math = why_binary_text(g, op[0..<op.len - 1], now, b, ty, false)?
 
-            Ok(s"${why_ident(n.unwrap())} := $math")
+            why_rebuild(g, place, math)
         TIncDec(place, op, _, ty, _) ->
-            val n = why_loaded(place)
+            if why_writable(g, place).is_err() then return why_code(g, e)
 
-            if n.is_none() || !why_has(g.refs, n.unwrap()) then return why_code(g, e)
+            val now = why_code(g, place)?
+            val math = why_binary_text(g, if op == "++" then "+" else "-", now, "1", ty, false)?
 
-            val math = why_binary_text(g, if op == "++" then "+" else "-", s"!${why_ident(n.unwrap())}",
-                                       "1", ty, false)?
+            why_rebuild(g, place, math)
 
-            Ok(s"${why_ident(n.unwrap())} := $math")
+        // A write the struct's invariant is checked again after, as the run-time check is: the
+        // obligation stands at the write, not only at the function's end.
+        TRecheck(after, recv, decl, _) ->
+            val done = why_statement(g, after)?
+            val scope = why_struct(g, *decl)?
+            val now = why_term(g, recv)?
+
+            Ok(s"$done;\n    assert { $scope.inv $now }")
+        TStructInvCheck(value, decl, _) ->
+            val v = why_code(g, value)?
+
+            Ok(s"(let r = $v in assert { ${why_struct(g, *decl)?}.inv r })")
         TWhile(cond, body, else_block, _) -> why_while(g, cond, body, else_block)
         TCheckedLoop(_, _, inner) -> why_statement(g, inner)
         TIf(cond, then_block, else_block, _) ->
@@ -623,6 +960,16 @@ private why_while(g: *WhyGen, cond: Buf[TCondTerm], body: Buf[TStmt],
         end if
     end for
 
+    // Every struct the loop can reach for writing still satisfies its invariant on each iteration, each
+    // write in the body having been checked; WhyML forgets what a loop may change, so it is told.
+    for i in 0..<g.refs.len()
+        underlying(g.ref_tys[i]) match
+            Struct(d) -> lines.push(s"      invariant { ${why_struct(g, *d)?}.inv !${why_ident(g.refs[i])} }")
+            _ -> ()
+
+    for item in g.ptrs
+        lines.push(s"      invariant { ${why_struct_of(g, item.1)?}.inv !${why_ident(item.0)} }")
+
     val inside = why_stmts(g, rest, 0, None)?
 
     Ok(s"while $test do\n${why_joined(lines, "\n")}\n      $inside\n    done")
@@ -643,6 +990,59 @@ private why_single_test(cond: Buf[TCondTerm]) -> Option[TExpr]
         TCondTest(c) -> Some(c)
         _ -> None
 end why_single_test
+
+// Whether a place may be written: a local, what a pointer parameter points at, or a field of either,
+// to any depth. The refusal names what is in the way.
+private why_writable(g: *WhyGen, place: TExpr) -> Result[unit, string]
+    *place.kind match
+        TLoad(n, _) ->
+            if why_has(g.refs, n) then return Ok(())
+
+            Err(s"an assignment to '${why_ident(n)}', which is a parameter — WhyML's are immutable, so " +
+                "give the value a local of its own")
+        TDeref(inner, _) ->
+            val p = why_loaded(inner)
+
+            if p.is_some() && why_has_ptr(g, p.unwrap()) then Ok(()) else Err("a pointer")
+        TField(recv, _, _) -> why_writable(g, recv)
+        _ -> Err("an assignment to something other than a local")
+end why_writable
+
+// **A write is the whole value made again**: WhyML's records are immutable, so `s.a.n = v` is
+// `s := { !s with a = { (!s).a with n = v } }`, the `ref` at the bottom of the place taking the new
+// record. `value` is what the place itself is to hold.
+private why_rebuild(g: *WhyGen, place: TExpr, value: string) -> Result[string, string]
+    *place.kind match
+        TLoad(n, _) -> Ok(s"${why_ident(n)} := $value")
+        TDeref(inner, _) -> Ok(s"${why_ident(why_loaded(inner).unwrap_or(""))} := $value")
+        TField(recv, i, _) ->
+            underlying(texpr_type(recv)) match
+                Struct(d) ->
+                    val scope = why_struct(g, *d)?
+                    val now = why_code(g, recv)?
+
+                    why_rebuild(g, recv, s"{ $now with $scope.${why_ident(d.fields[usize(i)].0)} = $value }")
+                _ -> Err(why_shape_expr(place))
+        _ -> Err("an assignment to something other than a local")
+end why_rebuild
+
+private why_has_ptr(g: *WhyGen, n: string) -> bool
+    for item in g.ptrs
+        if item.0 == n then return true
+
+    false
+end why_has_ptr
+
+// The `ref` a place's address is: a local's own, or a pointer parameter passed on.
+private why_ref_of(g: *WhyGen, place: TExpr) -> Option[string]
+    *place.kind match
+        TLoad(n, _) -> if why_has(g.refs, n) then Some(n) else None
+        TDeref(inner, _) ->
+            val p = why_loaded(inner)
+
+            if p.is_some() && why_has_ptr(g, p.unwrap()) then p else None
+        _ -> None
+end why_ref_of
 
 // The local a place names, where it is a bare one.
 private why_loaded(place: TExpr) -> Option[string] = *place.kind match
