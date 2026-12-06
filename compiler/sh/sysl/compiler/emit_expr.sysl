@@ -1714,6 +1714,15 @@ gen_tail_self_call(e: *Emit, args: Buf[TExpr]) -> Val
     // store.
     var staged: Buf[(int, Val)] = buf()
 
+    // **Each count staging takes is a temporary until the landing**, in a region of its own: a later
+    // argument may leave the function instead (`?`, a `return` in a `match`, a `break` out of an
+    // enclosing loop), and that way out gives back what the region holds like any other temporary.
+    // The landing takes them out again (`counted`, their places in `e.temps`), since there the count
+    // passes to the parameter.
+    var counted: Buf[usize] = buf()
+
+    push_temps(e)
+
     // A large argument is staged in a slot of its own rather than a register, because that is how a
     // large value moves at all here. The staging slot is what makes it safe as well: the address of
     // an argument that is simply a parameter is that parameter's own slot, so writing straight
@@ -1728,13 +1737,26 @@ gen_tail_self_call(e: *Emit, args: Buf[TExpr]) -> Val
             val slot = alloca(e, fresh_reg(e), lty(e, ty))
 
             gen_into(e, slot, args[i])
+
+            val at = e.temps.len()
+
+            own_temp_at(e, slot, ty)
+            if e.temps.len() > at then counted.push(at)
+
             staged.push((StagedSlot, slot))
         else
             val v = gen_expr(e, args[i])
 
             // A parameter borrowed throughout (`plus0_locals.sysl`) is staged with no count: the value
             // is backed by an entry root, which the frame does not give up (borrow-inference.md §4.3 (a)).
-            if !e.lent_decls.has(e.tail_params[i].0) then retain_value(e, ty, v)
+            if !e.lent_decls.has(e.tail_params[i].0)
+                retain_value(e, ty, v)
+
+                val at = e.temps.len()
+
+                _ = own_temp(e, v, ty)
+                if e.temps.len() > at then counted.push(at)
+            end if
 
             staged.push((StagedValue, v))
 
@@ -1744,7 +1766,14 @@ gen_tail_self_call(e: *Emit, args: Buf[TExpr]) -> Val
     if checks_variant(e, e.self_name) then gen_variant_at_call(e, staged)
 
     trace_jump(e)
+
+    // Every argument is in hand, so the staged counts stop being temporaries: the frame lets go of
+    // what else it holds (the arguments' own temporaries among it), and the counts pass on below.
+    for j in 0..<counted.len()
+        _ = e.temps.remove(counted[counted.len() - 1 - j])
+
     release_all(e)
+    drop_temps(e)
 
     // **The entry of a peeled function jumps into its owned half** (`emit_func.sysl`'s `peel_shape`):
     // the staged values are its arguments, each with the count staging took for it, and its answer is

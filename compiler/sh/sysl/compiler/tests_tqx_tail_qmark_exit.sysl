@@ -1,0 +1,331 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A self tail call's staged counts are given back by a way out taken inside its arguments**
+// (`emit_expr.sysl`'s `gen_tail_self_call`). Each argument is computed, and a count taken for it,
+// before the jump; a later argument may leave the function instead -- a `?`, a `return` out of a
+// `match`, a `break` or `continue` out of the loop around a `return`. The counts already taken are
+// temporaries until the landing, so that way out lets go of them like any other.
+//
+// Each program counts the drops of a `Res` it reaches through what the jump would have carried, and
+// runs on the counted heap at -O0, the default level and -O2, where a staged count left behind shows
+// as a drop that never ran and an allocation live at exit.
+//
+// The axes: the way out (`?` on Option, on Result, on Result through `From`, a `return` in a `match`
+// argument, `break`, `continue`); where the counted argument stands (before the exit, after it, two
+// of them, a field of a parameter, a `&T` Drop type passed as itself, a `string`, a `Buf`, a large
+// struct staged in a slot, a peeled function's fresh argument); where the call stands (the body's
+// tail, an `if` arm, a `match` arm, a `return`, mutual recursion). Cells not written: an explicit
+// `become` -- it refuses every counted argument before anything is staged; a trap inside the
+// arguments -- the process ends, so there is no count left to give back to anyone.
+
+private struct TqxRun
+    ok: bool
+    out: string
+    err: string
+
+private tqx_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end tqx_ready
+
+// The program built on the counted heap at `level` and run; a build that failed answers `ok` false
+// with the reason in `out`.
+private tqx_run(text: string, level: string) -> TqxRun
+    val root = make_temp_dir("sysl-tqx").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return TqxRun(false, failure_text(why), "")
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> TqxRun(false, "could not be started", "")
+        Ok(o) -> TqxRun(o.status.ok(), o.text, o.err.unwrap_or(""))
+end tqx_run
+
+// The program at every level: it prints `want`, and gives back every allocation it made.
+private tqx_prints(text: string, want: string)
+    if !tqx_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        val run = tqx_run(text, level)
+
+        assert(run.ok, s"-O$level: ${run.out}")
+        assert(run.out == want, s"-O$level: ${run.out}")
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+end tqx_prints
+
+// What every program shares: the counted resource, the shapes holding it, and the check.
+private tqx_head() -> string = """
+    static var dropped = 0
+
+    struct Res
+        n: int
+
+    impl Drop for Res
+        drop(self)
+            dropped += 1
+
+    struct Conf
+        sup: Option[int]
+        tracker: &Res
+
+    id(n: int) -> int = n
+
+    // Made out of line, so each box is the heap's and lives exactly as long as its counts say.
+    conf(sup: Option[int]) -> Conf = Conf(sup, Res(1))
+    none() -> Option[int] = None
+
+    check(name: string, before: int, want: int)
+        val got = dropped - before
+        print(name, if got == want then "dropped" else s"dropped $got of $want")
+
+    """
+
+@test("a ? failing in a self tail call's arguments gives back every count staged before it")
+tqx_question_mark_exits()
+    tqx_prints(tqx_head() + """
+        struct RConf
+            sup: Result[int, string]
+            tracker: &Res
+
+        struct Oops
+            why: string
+
+        impl From[string] for Oops
+            from(s: string) -> Oops = Oops(s"wrapped: $s")
+
+        flat(f: Conf, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            flat(f, f.sup?)
+
+        nested(f: Conf, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            nested(f, id(f.sup?))
+
+        later(n: int, f: Conf) -> Option[int]
+            if n > 0 then return Some(n)
+            later(id(f.sup?), f)
+
+        res(f: RConf, n: int) -> Result[int, string]
+            if n > 0 then return Ok(n)
+            res(f, f.sup?)
+
+        through_from(f: RConf, n: int) -> Result[int, Oops]
+            if n > 0 then return Ok(n)
+            through_from(f, f.sup?)
+
+        two(a: Conf, b: Conf, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            two(a, b, a.sup?)
+
+        field(c: Conf, t: &Res, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            field(c, c.tracker, c.sup?)
+
+        direct(r: &Res, o: Option[int], n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            direct(r, o, o?)
+
+        var d = dropped
+        print(flat(conf(None), 0))
+        check("option", d, 1)
+        d = dropped
+        print(flat(conf(Some(3)), 0))
+        check("option taken", d, 1)
+        d = dropped
+        _ = nested(conf(None), 0)
+        check("nested", d, 1)
+        d = dropped
+        _ = later(0, conf(None))
+        check("counted after", d, 1)
+        d = dropped
+        print(res(RConf(Err("e"), Res(1)), 0))
+        check("result", d, 1)
+        d = dropped
+        print(through_from(RConf(Err("e"), Res(1)), 0).map_err(o -> o.why))
+        check("from", d, 1)
+        d = dropped
+        _ = two(conf(None), conf(None), 0)
+        check("two", d, 2)
+        d = dropped
+        _ = field(conf(None), Res(2), 0)
+        check("field", d, 2)
+        d = dropped
+        _ = direct(Res(1), none(), 0)
+        check("direct", d, 1)
+        """, "None\noption dropped\nSome(3)\noption taken dropped\nnested dropped\n" +
+             "counted after dropped\nErr(e)\nresult dropped\nErr(wrapped: e)\nfrom dropped\n" +
+             "two dropped\nfield dropped\ndirect dropped\n")
+
+@test("a return, break or continue out of a self tail call's arguments gives back every staged count")
+tqx_other_exits()
+    tqx_prints(tqx_head() + """
+        match_return(f: Conf, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            match_return(f, f.sup match
+                Some(x) -> x
+                None -> return Some(-1))
+
+        breaks(f: Conf, n: int) -> int
+            var k = 0
+
+            loop
+                k += 1
+                if k > 3 then return 0
+                if n > 0 then return n
+                if k == 1 then continue
+                return breaks(f, f.sup match
+                    Some(x) -> x
+                    None -> break)
+
+            -k
+
+        continues(f: Conf, n: int) -> int
+            var k = 0
+
+            while k < 3
+                k += 1
+                if n > 0 then return n
+                return continues(f, f.sup match
+                    Some(x) -> x
+                    None -> continue)
+
+            -k
+
+        var d = dropped
+        print(match_return(conf(None), 0))
+        check("return", d, 1)
+        d = dropped
+        print(breaks(conf(None), 0))
+        check("break", d, 1)
+        d = dropped
+        print(continues(conf(None), 0))
+        check("continue", d, 1)
+        d = dropped
+        print(continues(conf(Some(4)), 0))
+        check("continue taken", d, 1)
+        """, "Some(-1)\nreturn dropped\n-2\nbreak dropped\n-3\ncontinue dropped\n4\ncontinue taken dropped\n")
+
+@test("a self tail call from an if arm, a match arm, a return, or a cycle gives back what ? leaves behind")
+tqx_where_the_call_stands()
+    tqx_prints(tqx_head() + """
+        in_if(f: Conf, n: int) -> Option[int]
+            if n > 0 then Some(n) else in_if(f, f.sup?)
+
+        in_match(f: Conf, n: int) -> Option[int] = n match
+            0 -> in_match(f, f.sup?)
+            _ -> Some(n)
+
+        in_return(f: Conf, n: int) -> Option[int]
+            if n == 0 then return in_return(f, f.sup?)
+            Some(n)
+
+        ping(f: Conf, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            pong(f, f.sup?)
+
+        pong(f: Conf, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            ping(f, f.sup?)
+
+        var d = dropped
+        _ = in_if(conf(None), 0)
+        check("if arm", d, 1)
+        d = dropped
+        _ = in_match(conf(None), 0)
+        check("match arm", d, 1)
+        d = dropped
+        _ = in_return(conf(None), 0)
+        check("return", d, 1)
+        d = dropped
+        print(in_return(conf(Some(5)), 0))
+        check("return taken", d, 1)
+        d = dropped
+        _ = ping(conf(None), 0)
+        check("cycle", d, 1)
+        """, "if arm dropped\nmatch arm dropped\nreturn dropped\nSome(5)\nreturn taken dropped\ncycle dropped\n")
+
+@test("a string, a Buf, a large struct and a peeled function's fresh argument staged before a failing ? are given back")
+tqx_staged_shapes()
+    tqx_prints("import sysl.buf.{Buf, buf}\n\n" + tqx_head() + """
+        struct Big
+            a: int
+            b: int
+            c: int
+            d: int
+            e: int
+            f: int
+            sup: Option[int]
+            tracker: &Res
+
+        struct Node
+            v: int
+            next: Option[&Node]
+
+        make(n: int) -> Option[&Node]
+            var head: Option[&Node] = None
+
+            for i in 0..<n
+                head = Some(Node(i, head))
+
+            head
+
+        rest(n: &Node) -> Option[&Node] = n.next
+
+        text(s: string, o: Option[int], n: int) -> Option[int]
+            if n > 0 then return Some(n + int(s.len))
+            text(s, o, o?)
+
+        bytes(b: Buf[int], o: Option[int], n: int) -> Option[int]
+            if n > 0 then return Some(n + int(b.len()))
+            bytes(b, o, o?)
+
+        big(g: Big, n: int) -> Option[int]
+            if n > 0 then return Some(n)
+            big(g, g.sup?)
+
+        walk(p: Option[&Node], o: Option[int], n: int) -> Option[int] = p match
+            Some(x) -> walk(rest(x), o, n + o?)
+            None -> Some(n)
+
+        print(text(s"heap ${id(12345)} string beyond fifteen", none(), 0))
+        print(text(s"heap ${id(12345)} string beyond fifteen", Some(1), 0))
+
+        var b: Buf[int] = buf()
+
+        b.push(1)
+        print(bytes(b, none(), 0))
+        print(bytes(b, Some(2), 0))
+
+        var d = dropped
+        _ = big(Big(1, 2, 3, 4, 5, 6, None, Res(1)), 0)
+        check("big", d, 1)
+        d = dropped
+        print(big(Big(1, 2, 3, 4, 5, 6, Some(2), Res(1)), 0))
+        check("big taken", d, 1)
+        print(walk(make(4), none(), 0))
+        print(walk(make(4), Some(2), 0))
+        """, "None\nSome(33)\nNone\nSome(3)\nbig dropped\nSome(2)\nbig taken dropped\nNone\nSome(8)\n")
