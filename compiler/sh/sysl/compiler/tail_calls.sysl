@@ -38,11 +38,13 @@ tail_calls_of(f: TFunc) -> Buf[Span]
     out
 end tail_calls_of
 
-// A self-call in tail position and the arguments it passes, before the arguments are asked whether
-// they may point into the frame the jump would reuse.
+// A direct call in tail position: where it was written, what it calls and with what, before the
+// arguments are asked whether they may point into the frame a jump would reuse.
 private struct TailSite
     span: Span
+    name: string
     args: Buf[TExpr]
+    ty: Type
 
 private self_calls_in_tail(f: TFunc) -> Buf[TailSite]
     if tailrec_disqualified(f).is_some() then return buf()
@@ -51,11 +53,34 @@ private self_calls_in_tail(f: TFunc) -> Buf[TailSite]
     // jump back to its own top.
     if f.marks.is_async() then return buf()
 
+    var all: Buf[TailSite] = buf()
     var out: Buf[TailSite] = buf()
 
-    tail_block(f, f.body, false, &out)
+    tail_block(f.body, false, &all)
+
+    for item in all
+        if is_self_call(f, item.name, item.args, item.ty) then out.push(item)
+
     out
 end self_calls_in_tail
+
+// **The functions `f` calls directly in tail position** -- from the body's trailing expression, a
+// `return`, and the arms of the `if` and `match` those reach through, with no `defer` registered
+// before -- itself among them. These are the calls a function in a recursion answers with
+// (`cycle_returns.sysl`). Nothing in an async body is one: a call there makes a task.
+tail_callees(f: TFunc) -> Buf[string]
+    var all: Buf[TailSite] = buf()
+    var out: Buf[string] = buf()
+
+    if f.marks.is_async() then return out
+
+    tail_block(f.body, false, &all)
+
+    for item in all
+        out.push(item.name)
+
+    out
+end tail_callees
 
 // Whether the call at this span is one the walk named.
 is_tail_call(found: Buf[Span], at: Span) -> bool
@@ -99,17 +124,17 @@ end tailrec_disqualified
 // true at the first one this block registers. A deferred statement runs on the way *out* of the
 // scope, which for an ordinary call is after the callee has returned and for a jump would be before
 // it is even entered.
-private tail_block(f: TFunc, b: TBlock, deferred: bool, out: *Buf[TailSite])
-    val after = tail_stmts(f, b.stmts, deferred, out)
+private tail_block(b: TBlock, deferred: bool, out: *Buf[TailSite])
+    val after = tail_stmts(b.stmts, deferred, out)
 
     b.result match
-        Some(r) -> tail_expr(f, r, after, out)
+        Some(r) -> tail_expr(r, after, out)
         None -> ()
 end tail_block
 
 // Walks a statement list in order, answering whether a `defer` was registered along the way — which
 // the caller needs, because the block's trailing expression sits after all of them.
-private tail_stmts(f: TFunc, ss: Buf[TStmt], deferred: bool, out: *Buf[TailSite]) -> bool
+private tail_stmts(ss: Buf[TStmt], deferred: bool, out: *Buf[TailSite]) -> bool
     var d = deferred
 
     for item in ss
@@ -117,79 +142,77 @@ private tail_stmts(f: TFunc, ss: Buf[TStmt], deferred: bool, out: *Buf[TailSite]
             // Registering one puts every tail position after it — in this block and in every block
             // it encloses — out of reach.
             TDefer(inner, _) ->
-                tail_stmts(f, inner, true, out)
+                tail_stmts(inner, true, out)
                 d = true
             TReturn(value) ->
                 value match
-                    Some(e) -> tail_expr(f, e, d, out)
+                    Some(e) -> tail_expr(e, d, out)
                     None -> ()
 
             // A block-bearing expression in statement position yields no value, so nothing in it is
             // in tail position. What it can still hold is a `return`.
-            TExprStmt(e) -> nested_returns(f, e, d, out)
+            TExprStmt(e) -> nested_returns(e, d, out)
             _ -> ()
 
     d
 end tail_stmts
 
-// What an expression in tail position contributes: itself, where it is a self-call the jump can
-// replace, and whatever its arms hold where it is a form that has arms.
-private tail_expr(f: TFunc, e: TExpr, deferred: bool, out: *Buf[TailSite])
+// What an expression in tail position contributes: itself, where it is a direct call, and whatever
+// its arms hold where it is a form that has arms.
+private tail_expr(e: TExpr, deferred: bool, out: *Buf[TailSite])
     *e.kind match
-        TCall(name, args, ty, _) ->
-            if !deferred && is_self_call(f, name, args, ty) then out.push(TailSite(e.span, args))
+        TCall(name, args, ty, _) -> if !deferred then out.push(TailSite(e.span, name, args, ty))
 
         // Both arms end the function, so both are tail positions — and they are independent, so a
         // function may jump back from one and return from the other.
         TIf(_, t, els, _) ->
-            tail_block(f, t, deferred, out)
+            tail_block(t, deferred, out)
 
             els match
-                Some(b) -> tail_block(f, b, deferred, out)
+                Some(b) -> tail_block(b, deferred, out)
                 None -> ()
         TMatch(_, arms, _) ->
             for arm in arms
-                tail_block(f, arm.body, deferred, out)
-        _ -> nested_returns(f, e, deferred, out)
+                tail_block(arm.body, deferred, out)
+        _ -> nested_returns(e, deferred, out)
 end tail_expr
 
 // The `return`s inside an expression whose own value is **not** in tail position. Only the forms
 // that carry statements are followed: a `return` is a statement, so it can be nowhere else.
-private nested_returns(f: TFunc, e: TExpr, deferred: bool, out: *Buf[TailSite])
+private nested_returns(e: TExpr, deferred: bool, out: *Buf[TailSite])
     *e.kind match
         TIf(_, t, els, _) ->
-            tail_stmts(f, t.stmts, deferred, out)
+            tail_stmts(t.stmts, deferred, out)
 
             els match
-                Some(b) -> tail_stmts(f, b.stmts, deferred, out)
+                Some(b) -> tail_stmts(b.stmts, deferred, out)
                 None -> ()
         TMatch(_, arms, _) ->
             for arm in arms
-                tail_stmts(f, arm.body.stmts, deferred, out)
+                tail_stmts(arm.body.stmts, deferred, out)
 
         // A copy of an unrolled `for const` may `return`, and its own value is not in tail position:
         // the copies are a sequence, so only the last of them could be.
-        TBlockExpr(b) -> tail_stmts(f, b.stmts, deferred, out)
+        TBlockExpr(b) -> tail_stmts(b.stmts, deferred, out)
 
         // A loop's body may return, and none of it is in tail position however the loop ends: the
         // value a `break` carries is the loop's, and the loop's value is what the expression around
         // it goes on to use.
-        TWhile(_, body, els, _) -> loop_returns(f, body, els, deferred, out)
-        TDoWhile(body, _, els, _) -> loop_returns(f, body, els, deferred, out)
-        TLoop(body, _) -> loop_returns(f, body, None, deferred, out)
-        TFor(_, _, _, _, _, body, els, _) -> loop_returns(f, body, els, deferred, out)
-        TCFor(_, _, _, body, els, _) -> loop_returns(f, body, els, deferred, out)
-        TForEach(_, _, _, body, els, _) -> loop_returns(f, body, els, deferred, out)
-        TIterate(_, _, _, _, _, body, els, _) -> loop_returns(f, body, els, deferred, out)
+        TWhile(_, body, els, _) -> loop_returns(body, els, deferred, out)
+        TDoWhile(body, _, els, _) -> loop_returns(body, els, deferred, out)
+        TLoop(body, _) -> loop_returns(body, None, deferred, out)
+        TFor(_, _, _, _, _, body, els, _) -> loop_returns(body, els, deferred, out)
+        TCFor(_, _, _, body, els, _) -> loop_returns(body, els, deferred, out)
+        TForEach(_, _, _, body, els, _) -> loop_returns(body, els, deferred, out)
+        TIterate(_, _, _, _, _, body, els, _) -> loop_returns(body, els, deferred, out)
         _ -> ()
 end nested_returns
 
-private loop_returns(f: TFunc, body: Buf[TStmt], els: Option[TBlock], deferred: bool,
-                     out: *Buf[TailSite])
-    tail_stmts(f, body, deferred, out)
+private loop_returns(body: Buf[TStmt], els: Option[TBlock], deferred: bool, out: *Buf[TailSite])
+    tail_stmts(body, deferred, out)
 
     els match
-        Some(b) -> tail_stmts(f, b.stmts, deferred, out)
+        Some(b) -> tail_stmts(b.stmts, deferred, out)
         None -> ()
 end loop_returns
 

@@ -30,10 +30,13 @@ join_returns(e: *Emit, given: Buf[IrBlock]) -> Buf[IrBlock]
 
     val blocks = return_call_answers(given)
     val calls = call_answers(blocks)
+    val live = reached_labels(blocks)
     var ty: Option[LType] = None
     var joinable = 0
 
     for b in blocks
+        if !live.has(b.label) then continue
+
         joinable_ret(b, calls) match
             Some(t) ->
                 if !is_aggregate_ret(t) then return blocks
@@ -58,7 +61,7 @@ join_returns(e: *Emit, given: Buf[IrBlock]) -> Buf[IrBlock]
         for inst in b.instrs
             instrs.push(inst)
 
-        if joinable_ret(b, calls).is_some()
+        if live.has(b.label) && joinable_ret(b, calls).is_some()
             b.terminator match
                 Some(InRet(_, Some(v))) -> instrs.push(InStore(t, v, slot, AccPlain, None))
                 _ -> ()
@@ -72,6 +75,33 @@ join_returns(e: *Emit, given: Buf[IrBlock]) -> Buf[IrBlock]
     out.push(IrBlock(join, tail, Some(InRet(Some(t), Some(answer)))))
     out
 end join_returns
+
+// The labels control can reach from the entry. Once every arm of a form answers its call with its own
+// `ret`, the block where the arms met is reached from nowhere, and its `ret` is no second answer to
+// join: it is left as it is, for LLVM to drop.
+private reached_labels(blocks: Buf[IrBlock]) -> Set[string]
+    var at: Map[string, usize] = map()
+    var seen: Set[string] = set()
+    var todo: Buf[usize] = buf()
+
+    for i in 0..<blocks.len()
+        at.put(blocks[i].label, i)
+
+    seen.add(blocks[0].label)
+    todo.push(0)
+
+    while todo.pop() is Some(i)
+        for l in successors(blocks[i].terminator)
+            if seen.has(l) then continue
+
+            seen.add(l)
+
+            at.get(l) match
+                Some(j) -> todo.push(j)
+                None -> ()
+
+    seen
+end reached_labels
 
 // The type a block returns a value of, where its `ret` may be moved: one with a value, answering
 // neither the call just before it (a `musttail` one whatever it answers) nor a slot an arm gathers a
@@ -161,9 +191,15 @@ end return_call_answers
 
 // The block rewritten to return its call's result, where it ends in a call, the store of the result
 // into a slot and a branch that leads only to that slot's value being returned.
+//
+// The ends of slot lives the arm closes after the store (`emit_lifetime.sysl`) are let go of with the
+// branch: the function returns, which ends every slot's life.
 private answered_by_call(b: IrBlock, blocks: Buf[IrBlock], at: Map[string, usize],
                          slots: Set[string]) -> Option[IrBlock]
-    val n = b.instrs.len()
+    var n = b.instrs.len()
+
+    while n > 0 && ends_slot_life(b.instrs[n - 1])
+        n -= 1
 
     if n < 2 then return None
 
@@ -187,7 +223,8 @@ end answered_by_call
 
 // Whether control entering `label` with the call's result `d` held in `slot` does nothing but return
 // it: each block on the way only loads it from a slot holding it, stores a copy of it into another
-// slot of the function's own, and branches on, until a `ret` of it. A path longer than a nesting
+// slot of the function's own, ends a slot's life (an inner `if`'s, as its value is handed out), and
+// branches on, until a `ret` of it. A path longer than a nesting
 // deep enough for any source is given up on, which also ends a cycle.
 private carries_to_ret(blocks: Buf[IrBlock], at: Map[string, usize], slots: Set[string],
                        label: string, slot: string, d: string, ty: string) -> bool
@@ -211,7 +248,7 @@ private carries_to_ret(blocks: Buf[IrBlock], at: Map[string, usize], slots: Set[
                 InStore(t, VReg(x), VReg(p), AccPlain, _) ->
                     if !same.has(x) || !slots.has(p) || l_render(t) != ty then return false
                     held.add(p)
-                _ -> return false
+                _ -> if !ends_slot_life(inst) then return false
 
         b.terminator match
             Some(InBr(to)) -> l = to
@@ -220,6 +257,11 @@ private carries_to_ret(blocks: Buf[IrBlock], at: Map[string, usize], slots: Set[
 
     false
 end carries_to_ret
+
+// Whether `i` is the marker ending a stack slot's life.
+private ends_slot_life(i: Inst) -> bool = i match
+    InCall(None, _, VGlobal(name), _, _, _, _, _) -> name == lifetime_end_symbol()
+    _ -> false
 
 private is_aggregate_ret(t: LType) -> bool = t match
     LNamed(_) | LStruct(_) | LPackedStruct(_) | LArr(_, _) -> true

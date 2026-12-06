@@ -13,8 +13,10 @@ import sysl.text.Search
 // `return_call_answers` now gives the arm its own `ret`). And an executable's functions are
 // `internal`, so LLVM's dead argument pass rewrote each answering a named struct or enum to answer
 // the literal struct, wrapping every call and `ret` in conversions the back end could not see a
-// `call; ret` pair through (`cycle_returns.sysl` now writes a function in a recursion with the literal
-// type itself). `even`/`odd` answering a `Result` after a `?` overflowed a million levels deep.
+// `call; ret` pair through (`cycle_returns.sysl` now writes a function in a cycle of tail calls with
+// the literal type itself, and keeps one in a cycle with another out of line, since inlined into its
+// partner its pair reached the partner's `ret` through merged returns). `even`/`odd` answering a
+// `Result` after a `?` overflowed a million levels deep.
 //
 // The axes: what the chain answers (a bool, a struct, a `Result` after a `?`, an `Option`, a
 // string), where the call stands (both arms of an `if`, a `match` arm, an `if` nested in an arm, a
@@ -22,7 +24,8 @@ import sysl.text.Search
 // default level and -O2, each a million levels deep, and the sealed IR). Work after the call -- an
 // owned local released, a `defer`, arithmetic on the answer -- keeps the call a call, and the answer
 // right at every level. A function whose address is taken, or holding a `become`, keeps the named
-// type, and so does one in no recursion.
+// type, and so does one in no recursion or in a recursion through calls not in tail position; one
+// calling only itself takes the literal type and stays inlinable.
 //
 // Cells skipped: -O0, which makes no call a jump (`become` is the guarantee there,
 // `tests_bta_become_arms.sysl`); a closure recursing through itself, whose calls go through a pointer
@@ -301,9 +304,69 @@ tcr_ir_literal()
 
         assert(holds_text(even, "define internal { "), even)
         assert(holds_text(tcr_define(ir, "odd"), "define internal { "), ir)
-        // A function in no recursion keeps the named type.
+        // Each is kept out of line, so neither's call; ret pair is merged into the other's returns.
+        assert(holds_text(even, "noinline"), even)
+        assert(holds_text(tcr_define(ir, "odd"), "noinline"), ir)
+        // A function in no recursion keeps the named type, and may be inlined.
         assert(holds_text(check, "define internal %"), check)
+        assert(!holds_text(check, "noinline"), check)
         assert(tcr_count(ir, "call { ") >= 2, ir)
+
+@test("three functions in a cycle of tail calls all take the literal form and stay out of line")
+tcr_ir_three()
+    if !tcr_ready() then return
+
+    val ir = tcr_ir(raw"""
+        check(n: int) -> Result[bool, string] = if n < 0 then Err("neg") else Ok(n == 0)
+
+        a(n: int) -> Result[int, string] = if check(n)? then Ok(0) else b(n - 1)
+
+        b(n: int) -> Result[int, string]
+            if check(n)? then return Ok(1)
+
+            return c(n - 1)
+
+        c(n: int) -> Result[int, string] = n match
+            0 -> Ok(2)
+            _ -> a(n - 1)
+
+        print(a(10).unwrap())
+        """, true)
+
+    for name in ["a$", "b$", "c$"]
+        val line = tcr_define(ir, name)
+
+        assert(holds_text(line, "define internal { "), line)
+        assert(holds_text(line, "noinline"), line)
+
+@test("a recursion through calls that are not in tail position, or a function calling only itself, is not kept out of line")
+tcr_ir_not_tail()
+    if !tcr_ready() then return
+
+    val ir = tcr_ir(raw"""
+        struct P
+            a: int
+            b: int
+
+        // Each call's answer is used after it returns: no call is the last thing done.
+        up(n: int) -> P = if n == 0 then P(1, 2) else P(down(n - 1).a + 1, 0)
+
+        down(n: int) -> P = if n == 0 then P(3, 4) else P(up(n - 1).b + 1, 0)
+
+        // A self tail call: LLVM makes it a loop itself.
+        count(n: int, acc: int) -> P = if n == 0 then P(acc, 0) else count(n - 1, acc + 1)
+
+        print(up(4).a, count(3, 0).a)
+        """, true)
+
+    val up = tcr_define(ir, "up$")
+    val count = tcr_define(ir, "count$")
+
+    assert(holds_text(up, "%struct"), up)
+    assert(!holds_text(up, "noinline"), up)
+    assert(holds_text(tcr_define(ir, "down$"), "%struct"), ir)
+    assert(holds_text(count, "define internal { "), count)
+    assert(!holds_text(count, "noinline"), count)
 
 @test("a recursion through a function whose address is taken, or holding a become, keeps the named type")
 tcr_ir_left_named()
@@ -314,21 +377,23 @@ tcr_ir_left_named()
             a: int
             b: int
 
-        ping(n: int) -> P = if n == 0 then P(1, 2) else pong(n - 1)
+        // An address of an aggregate-answering function is refused (only C's convention crosses a
+        // pointer), so the one whose address is taken answers an int, and stays inlinable.
+        ping(n: int) -> int = if n == 0 then 1 else pong(n - 1)
 
-        pong(n: int) -> P = if n == 0 then P(3, 4) else ping(n - 1)
+        pong(n: int) -> int = if n == 0 then 3 else ping(n - 1)
 
         tick(n: int) -> P = if n == 0 then P(5, 6) else become tock(n - 1)
 
         tock(n: int) -> P = if n == 0 then P(7, 8) else tick(n - 1)
 
-        val f: *extern(int) -> P = &ping
-        val p = f(3)
+        val f: *extern(int) -> int = &ping
 
-        print(even(10).unwrap(), p.a, tick(3).a)
+        print(even(10).unwrap(), f(3), tick(3).a)
         """, true)
 
     assert(holds_text(tcr_define(ir, "even"), "define internal { "), ir)
-    assert(holds_text(tcr_define(ir, "ping"), "%struct"), tcr_define(ir, "ping"))
+    assert(!holds_text(tcr_define(ir, "ping$"), "noinline"), tcr_define(ir, "ping$"))
     assert(holds_text(tcr_define(ir, "tick"), "%struct"), tcr_define(ir, "tick"))
     assert(holds_text(tcr_define(ir, "tock"), "%struct"), tcr_define(ir, "tock"))
+    assert(!holds_text(tcr_define(ir, "tock"), "noinline"), tcr_define(ir, "tock"))
