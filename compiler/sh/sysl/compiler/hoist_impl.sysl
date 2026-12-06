@@ -1267,7 +1267,7 @@ impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, M
     *block.for_type.kind match
         NamedType(written, _) ->
             val key = lookup_type_key(a, scope, written)
-            val nom = if key.is_some() then nominal_of(a, key.unwrap()) else None
+            val nom = if key.is_some() then implemented_nominal(a, key.unwrap()) else None
 
             if nom.is_some() then return named_target(a, scope, span, block, block.for_type,
                                                       key.unwrap(), nom.unwrap())
@@ -1285,11 +1285,31 @@ private names_generic_type(a: &Analysis, scope: Scope, block: ImplDecl) -> bool
     *block.for_type.kind match
         NamedType(written, _) ->
             val key = lookup_type_key(a, scope, written)
-            val nom = if key.is_some() then nominal_of(a, key.unwrap()) else None
+            val nom = if key.is_some() then implemented_nominal(a, key.unwrap()) else None
 
             nom.is_some() && !nom.unwrap().0.is_empty()
         _ -> false
 end names_generic_type
+
+// What `nominal_of` answers, and besides it **a `new` type declared with parameters**, which a trait's
+// block covers exactly as it covers a generic struct: `impl[T] Ix for Id[T]` is for every `Id`, and
+// one instance alone (`impl Ix for Id[Frame]`) is refused as it is for a struct, since an instance is
+// filed under the declaration (`member_owner`) and would otherwise answer for every other instance.
+// A `new` type has no members of its own to add (`hoist_inherent` asks `nominal_of` alone), and one
+// with no parameters is a type like any built-in, implemented for as written.
+private implemented_nominal(a: &Analysis, key: string) -> Option[(Buf[string], Buf[string], string)]
+    val nom = nominal_of(a, key)
+
+    if nom.is_some() then return nom
+
+    a.tables.types.get(key) match
+        Some(decl) -> decl.kind match
+            TypeOf(d) ->
+                if !d.tp.names.is_empty() && is_phantom_new(d) then Some((d.tp.names, buf(), "member"))
+                else None
+            _ -> None
+        None -> None
+end implemented_nominal
 
 // A struct's or an enum's parameters, the names its body already spoke for, and what a diagnostic
 // calls one of those.

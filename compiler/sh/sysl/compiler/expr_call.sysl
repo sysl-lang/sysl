@@ -635,6 +635,20 @@ private applied_type_call(cx: &Analyzer, span: Span, bracket: Span, name: string
                     _ -> return cx.err(span, "this is not something that can be called")
             end if
 
+            // `Ids[Frame](n)` over `type Ids[T] = Id[T]`: a generic alias of a `new` type at the
+            // arguments written is that type's instance, made the way its own name makes it.
+            if !d.tp.names.is_empty() && is_plain_alias(d)
+                val made = instantiate(cx.an, cx.scope, bracket, name, key, targs)
+
+                made match
+                    Constrained(cd) ->
+                        if !name_only(cd) then return into_subtype(cx, span, made, name, args)
+                    Unknown -> return bad_expr(span)
+                    _ -> ()
+
+                return cx.err(span, "this is not something that can be called")
+            end if
+
             if d.tp.names.is_empty() || !is_phantom_new(d) then
                 return cx.err(span, "this is not something that can be called")
 
@@ -898,6 +912,14 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
                         Some(Struct(sd)) ->
                             return struct_call(cx, span, sd.base, name, args, expected, sd.targs)
                         Some(Enum(ed)) -> return enum_cast_at(cx, span, Enum(ed), name, args)
+                        // A subtype that is more than a name -- a `new` type, one with a range or
+                        // a `where`, an instance of a generic `new` type -- is made the way its own
+                        // name makes it: `ValueId(n)` over `Id[Value]` is `Id[Value](n)`.
+                        Some(Constrained(cd)) ->
+                            if !name_only(cd) then
+                                return into_subtype(cx, span, Constrained(cd), name, args)
+
+                            return convert_call(cx, span, name, Constrained(cd), args)
                         // Any other base is converted to exactly as its own name would be:
                         // `Tick(n)` over a `u32` is `u32(n)`, refusals included.
                         Some(other) -> return convert_call(cx, span, name, other, args)
@@ -2903,6 +2925,19 @@ private constrained_call(cx: &Analyzer, span: Span, key: string, written: string
 
                     return into_subtype(cx, span, expected.unwrap(), written, args)
                 end if
+
+                // `val i: Ids[Frame] = Ids(n)` over `type Ids[T] = Id[T]`: a generic alias of a
+                // `new` type takes its arguments from where the value goes, as the type it names
+                // does, and is then that type's instance.
+                if !d.tp.names.is_empty() && is_plain_alias(d) && alias_of_new_type(cx.an, cx.an.tables.types.get(key).unwrap().scope, d, 0)
+                    val made = alias_at_expected(cx, key, d, expected)
+
+                    if made.is_none() then
+                        return cx.err(span, s"'$written' takes type parameters, and nothing here " +
+                                      s"says what they are — write them, as '$written[…](…)'")
+
+                    return into_subtype(cx, span, made.unwrap(), written, args)
+                end if
             _ -> ()
     end if
 
@@ -2913,6 +2948,50 @@ private constrained_call(cx: &Analyzer, span: Span, key: string, written: string
 
     into_subtype(cx, span, inst.unwrap(), written, args)
 end constrained_call
+
+// Whether an alias's right-hand side names a generic `new` type, directly or through further
+// aliases, so a call through the alias is that type's own.
+private alias_of_new_type(a: &Analysis, home: Scope, td: TypeDecl, depth: int) -> bool
+    if depth > alias_chain_limit then return false
+
+    *td.base.kind match
+        NamedType(n, _) ->
+            val key = lookup_type_key(a, home, n)
+
+            if key.is_none() then return false
+
+            a.tables.types.get(key.unwrap()) match
+                Some(decl) -> decl.kind match
+                    TypeOf(next) ->
+                        if is_plain_alias(next)
+                            alias_of_new_type(a, decl.scope, next, depth + 1)
+                        else
+                            is_phantom_new(next)
+                    _ -> false
+                None -> false
+        _ -> false
+end alias_of_new_type
+
+// The instance a generic alias names where the expected type is one of the subtypes it expands to:
+// its arguments read back off that type, then the alias applied at them, so its own fixed arguments
+// and defaults hold. None where nothing expected is such an instance.
+private alias_at_expected(cx: &Analyzer, key: string, td: TypeDecl, expected: Option[Type]) -> Option[Type]
+    val want = expected match
+        Some(Constrained(c)) -> if name_only(c) then return None else Constrained(c)
+        _ -> return None
+
+    val home = cx.an.tables.types.get(key).unwrap().scope
+    var bound: Buf[Binding] = buf()
+
+    unify(cx.an, home, td.base, want, td.tp.names, &bound)
+
+    alias_targs(td, bound) match
+        Err(_) -> None
+        Ok(targs) ->
+            val made = instantiate(cx.an, cx.scope, td.base.span, td.name, key, targs)
+
+            if type_eq(made, want) then Some(made) else None
+end alias_at_expected
 
 // A value made into a subtype: converted to its base where it is not already that, then checked
 // against what the subtype states. A type parameter standing for a subtype comes here too, so

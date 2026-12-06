@@ -1,0 +1,430 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// Two promises a `new` type makes and a typed arena id (`type Id[T] = new u32`) leans on both of:
+//
+// - **An alias of a `new` type converts exactly as the type does** (`reference/types.md`: an alias is
+//   transparent; `reference/declarations.md § Type declarations`: a `new` type's name converts from
+//   whatever its base's converts from). `ValueId(n)` over `type ValueId = Id[Value]` is
+//   `Id[Value](n)`, through an alias of an alias, a generic alias written with its arguments or
+//   reading them from where the value goes, and a subtype with a range.
+// - **A trait's `impl` covers a generic `new` type the way it covers a generic struct**:
+//   `impl[T] Ix for Id[T]` is for every `Id`, with a bound where one is written, reached through an
+//   alias, a bound parameter and another module; one instance alone is refused as it is for a struct,
+//   since it would otherwise answer for every other instance.
+//
+// Skipped cells: a `new` type over a string or an array (refused at its declaration, a scalar base
+// is the rule); an inherent block on a `new` type (refused by design, pinned below).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private ntq_ready() -> bool = std_root().is_ok() && clang_available()
+
+private ntq_write(main: string) -> string
+    val root = make_temp_dir("sysl-ntq").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(root + "/main.sysl", main).unwrap()
+    root
+end ntq_write
+
+// What the program PRINTS, or what the build had to say about it.
+private ntq_ran(main: string) -> string
+    val root = ntq_write(main)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end ntq_ran
+
+// Everything the analysis had to say about the program.
+private ntq_report(main: string) -> string
+    val root = ntq_write(main)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end ntq_report
+
+// The program is refused with exactly this message, first, at this line and column of `main.sysl`.
+private ntq_refused(main: string, message: string, at: string)
+    val out = ntq_report(main)
+
+    assert(out.starts_with(s"error: $message\n "), s"expected 'error: $message' first, got: $out")
+    assert(out.index_of(s"/main.sysl:$at\n").is_some(), s"expected it at main.sysl:$at, got: $out")
+end ntq_refused
+
+private val ntq_ids: string = raw"""
+    type Id[T] = new u32
+
+    struct Frame
+        x: int
+
+    struct Value
+        y: int
+
+    trait Ix
+        ix(self) -> usize
+
+    """
+
+// -- an alias converts as its target does ---------------------------------------------------------
+
+@test("an alias of a new type converts as the type does, and back out")
+ntq_alias_converts()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type V = new u32
+        type Alias = V
+
+        val n: u32 = 3
+
+        print(u32(V(n)), u32(Alias(n)))
+        """), "3 3\n")
+
+@test("an alias of an alias of a new type converts")
+ntq_alias_of_alias()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type V = new u32
+        type A1 = V
+        type A2 = A1
+
+        val n: u32 = 9
+
+        print(u32(A2(n)), u32(A1(n)))
+        """), "9 9\n")
+
+@test("an alias of one instance of a generic new type converts, and is that instance")
+ntq_alias_of_instance()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(ntq_ids + raw"""
+        type ValueId = Id[Value]
+        type ValueId2 = ValueId
+
+        val n: u32 = 5
+        val a = ValueId(n)
+        val b: Id[Value] = a
+
+        print(u32(a), u32(b), u32(ValueId2(n)), a == Id[Value](n))
+        """), "5 5 5 true\n")
+
+@test("an alias's value is the type's, so an instance alias does not pass for another instance")
+ntq_alias_keeps_its_argument()
+    if !ntq_ready() then return
+
+    ntq_refused(ntq_ids + raw"""
+        type ValueId = Id[Value]
+
+        take(i: Id[Frame]) -> u32 = u32(i)
+
+        val n: u32 = 1
+
+        print(take(ValueId(n)))
+        """, "'i' of 'take' is Id[Frame], but Id[Value] was given", "18:12")
+
+@test("a generic alias of a new type converts with its arguments written, or read from the position")
+ntq_generic_alias()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(ntq_ids + raw"""
+        type Ids[T] = Id[T]
+
+        val n: u32 = 6
+        val w: Ids[Value] = Ids(n)
+        val v: Id[Value] = Ids[Value](n)
+
+        print(u32(Ids[Frame](n)), u32(w), w == v)
+        """), "6 6 true\n")
+
+@test("a generic alias of a new type with nothing to say what its arguments are is refused")
+ntq_generic_alias_unsettled()
+    if !ntq_ready() then return
+
+    ntq_refused(ntq_ids + raw"""
+        type Ids[T] = Id[T]
+
+        val n: u32 = 6
+
+        print(u32(Ids(n)))
+        """, "'Ids' takes type parameters, and nothing here says what they are — write them, as " +
+        "'Ids[…](…)'", "16:11")
+
+@test("an alias of a new type converts from what the base converts from, refusals included")
+ntq_alias_converts_as_base()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type V = new u32
+        type Alias = V
+
+        val small: u8 = 200
+
+        print(u32(Alias(small)), u32(Alias(7)))
+        """), "200 7\n")
+
+    // The alias answers as the type does: what `V` takes, `Alias` takes, and what `V` refuses it
+    // refuses with the same words.
+    assert_eq(ntq_ran(raw"""
+        type V = new u32
+        type Alias = V
+
+        print(u32(V(true)), u32(Alias(true)))
+        """), "1 1\n")
+
+    val viaType = ntq_report(raw"""
+        type V = new u32
+
+        print(V("x"))
+        """)
+    val viaAlias = ntq_report(raw"""
+        type V = new u32
+        type Alias = V
+
+        print(Alias("x"))
+        """)
+
+    assert(viaType.starts_with("error: "), viaType)
+    assert(viaAlias.starts_with("error: "), viaAlias)
+
+@test("an alias of a subtype with a range runs its check")
+ntq_alias_of_range()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type Small = u8 within 0..<10
+        type SA = Small
+
+        val n: u32 = 7
+
+        print(SA(n))
+        """), "7\n")
+
+@test("a value made through an alias matches and compares as the type's")
+ntq_alias_in_patterns()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type V = new u32
+        type Alias = V
+
+        val n: u32 = 4
+        val a = Alias(n)
+        val label = a match
+            x if x == Alias(4) -> "four"
+            _ -> "other"
+
+        print(label, a == V(n))
+        """), "four true\n")
+
+// -- a trait's impl for a generic new type --------------------------------------------------------
+
+@test("impl[T] Trait for a generic new type covers every instance")
+ntq_generic_impl()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(ntq_ids + raw"""
+        impl[T] Ix for Id[T]
+            ix(self) -> usize = usize(u32(self))
+
+        print(Id[Frame](7).ix(), Id[Value](8).ix(), Id[bool](9).ix())
+        """), "7 8 9\n")
+
+@test("the impl is reached through an alias, a generic alias and a bound")
+ntq_impl_through_alias_and_bound()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(ntq_ids + raw"""
+        impl[T] Ix for Id[T]
+            ix(self) -> usize = usize(u32(self))
+
+        type ValueId = Id[Value]
+        type Ids[T] = Id[T]
+
+        take[I: Ix](i: I) -> usize = i.ix() + 1000
+
+        val n: u32 = 7
+        val w: Ids[Frame] = Ids(n)
+
+        print(ValueId(n).ix(), w.ix(), take(ValueId(n)), take(Id[bool](2)))
+        """), "7 7 1007 1002\n")
+
+@test("a generic impl over a float and a char base, with a bound that holds")
+ntq_impl_other_bases()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type Meters[T] = new real
+        type Glyph[T] = new char
+
+        struct Frame
+            x: int
+
+        trait Show
+            show(self) -> string
+
+        impl[T] Show for Meters[T]
+            show(self) -> string = s"m:${real(self)}"
+
+        impl[T: Display] Show for Glyph[T]
+            show(self) -> string = s"g:${char(self)}"
+
+        print(Meters[Frame](1.5).show(), Glyph[int]('x').show())
+        """), "m:1.5 g:x\n")
+
+@test("a generic From makes a generic new type by its name, and a generic Display prints it")
+ntq_impl_core_traits()
+    if !ntq_ready() then return
+
+    assert_eq(ntq_ran(raw"""
+        type Id[K] = new u32
+
+        struct Frame
+            x: int
+
+        impl[K] From[bool] for Id[K]
+            from(b: bool) -> Id[K] = Id[K](u32(if b then 1 else 0))
+
+        impl[K] Display for Id[K]
+            display(self, out: *Writer, fmt: FormatSpec) = display_pad(s"#${u32(self)}".bytes, out, fmt)
+
+        val i = Id[Frame](true)
+        val j: Id[bool] = Id(false)
+
+        print(u32(i), u32(j), i, s"$j")
+        """), "1 0 #1 #0\n")
+
+@test("a bounded generic impl is refused for an instance whose argument fails the bound")
+ntq_impl_bound_fails()
+    if !ntq_ready() then return
+
+    ntq_refused(raw"""
+        type Glyph[T] = new char
+
+        struct Frame
+            x: int
+
+        trait Show
+            show(self) -> string
+
+        impl[T: Display] Show for Glyph[T]
+            show(self) -> string = "g"
+
+        print(Glyph[Frame]('x').show())
+        """, "'show' is a member the 'impl' of 'Show' gives 'Glyph[Frame]' only where its condition " +
+        "holds, and it asks 'Display' of Frame, which does not implement it", "12:25")
+
+@test("an impl for one instance of a generic new type is refused, as for a generic struct")
+ntq_instance_impl_refused()
+    if !ntq_ready() then return
+
+    // Before, it was filed under the declaration and answered for every instance: an
+    // `Id[bool]` called the `Id[Frame]` implementation.
+    ntq_refused(ntq_ids + raw"""
+        impl Ix for Id[Frame]
+            ix(self) -> usize = 100
+
+        print(Id[bool](7).ix())
+        """, "'Id' is generic, so an 'impl' for it covers every instantiation at once — write " +
+        "'impl[T] Ix for Id[T]'", "12:1")
+
+@test("and beside the generic impl it is refused the same way")
+ntq_instance_beside_generic()
+    if !ntq_ready() then return
+
+    ntq_refused(ntq_ids + raw"""
+        impl[T] Ix for Id[T]
+            ix(self) -> usize = usize(u32(self))
+
+        impl Ix for Id[Frame]
+            ix(self) -> usize = 99
+
+        print(Id[Frame](1).ix())
+        """, "'Id' is generic, so an 'impl' for it covers every instantiation at once — write " +
+        "'impl[T] Ix for Id[T]'", "15:1")
+
+@test("an impl that fixes an argument of a generic new type is refused")
+ntq_partial_impl_refused()
+    if !ntq_ready() then return
+
+    val out = ntq_report(raw"""
+        type Pair[A, B] = new u32
+
+        trait Ix
+            ix(self) -> usize
+
+        impl[A] Ix for Pair[A, int]
+            ix(self) -> usize = 0
+        """)
+
+    assert(out.starts_with("error: "), out)
+    assert(out.index_of("takes no type arguments").is_none(), out)
+
+@test("a new type still takes no inherent block, generic or not")
+ntq_inherent_still_refused()
+    if !ntq_ready() then return
+
+    ntq_refused(ntq_ids + raw"""
+        impl[T] Id[T]
+            ix(self) -> usize = usize(u32(self))
+        """, "'Id[T]' is not a struct or an enum, so an 'impl' naming no trait has no members of its " +
+        "own to add to it — write 'impl Trait for Id[T]' to implement a trait for it", "12:1")
+
+@test("a generic impl and an alias in a library root, used by a program")
+ntq_library_root()
+    if !ntq_ready() then return
+
+    val lib = lbr_tree(lbr_one("arena/arena.sysl", raw"""
+        module arena
+
+        type Id[T] = new u32
+
+        struct Value
+            y: int
+
+        trait Ix
+            ix(self) -> usize
+
+        impl[T] Ix for Id[T]
+            ix(self) -> usize = usize(u32(self)) * 10
+
+        type ValueId = Id[Value]
+        """))
+    val prog = lbr_program(raw"""
+        import arena.*
+
+        struct Frame
+            x: int
+
+        val n: u32 = 4
+
+        print(ValueId(n).ix(), Id[Frame](5).ix(), u32(ValueId(n)))
+        """)
+    val said = lbr_run(prog, [lib])
+
+    lbr_drop([lib, prog])
+    assert_eq(said, "40 50 4\n")

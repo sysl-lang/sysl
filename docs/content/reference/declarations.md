@@ -4957,6 +4957,35 @@ print(take(UserPtr[u8](1)))
 'p' of 'take' is UserPtr[Frame], but UserPtr[byte] was given
 ```
 
+A trait's `impl` covers every instance at once, as for a generic struct — `impl[T] Ix for Id[T]` —
+and an alias of an instance is that instance, so it converts and calls exactly as `Id[Value]` does:
+
+```sysl
+type Id[T] = new u32
+
+struct Value
+    v: int
+
+trait Ix
+    ix(self) -> usize
+
+impl[T] Ix for Id[T]
+    ix(self) -> usize = usize(u32(self))
+
+type ValueId = Id[Value]
+
+val n: u32 = 7
+val id = ValueId(n)
+
+print(id.ix(), Id[bool](3).ix(), id == Id[Value](n))
+```
+
+```output
+7 3 true
+```
+
+An `impl` for one instance alone (`impl Ix for Id[Value]`) is refused, as it is for a generic struct.
+
 An argument that is only a second name for a type — a measured `c type`, an exported alias — is that
 type here as everywhere, so `UserPtr[Word]` over `@export type Word = u64` is `UserPtr[u64]`.
 
