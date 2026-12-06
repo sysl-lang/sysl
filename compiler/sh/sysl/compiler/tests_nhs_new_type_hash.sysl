@@ -1,0 +1,106 @@
+module sh.sysl.compiler
+@tests
+
+// A `new` type over an integer is a member of `Integer` (the bound is asked at the base), so the
+// library's `impl[T: Integer] Hash for T` covers it and its body is read again at the `new` type.
+// There `u64.wrap(self)` reads the base's bits, as the bound promised, and the value hashes as its
+// base does. A `new` value written into `u64.wrap` outside a generic is still refused.
+
+private nhs_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
+
+private nhs_types() -> string =
+    "import sysl.container.{Map, map, Set, set}\n\n" +
+    "type V = new u32\ntype Id[T] = new u32\ntype Wide = new u128\ntype Small = new i8\n" +
+    "type Slot = new u8 within 0..<8\ntype Deep = new V\ntype Plain = u32 within 0..<9\n\n" +
+    "struct Block\n    n: int\n\nstruct Frame\n    sp: u64\n\ntype BlockId = Id[Block]\n\n"
+
+@test("a new integer hashes as its base, directly and through a Hash bound")
+nhs_direct_and_bounded()
+    if xvr_no_library() then return
+
+    val text = nhs_types() + "h[K: Hash](k: K) -> u64 = k.hash()\n\n" +
+               "print(V(1).hash() == u32(1).hash(), Id[bool](1).hash() == u32(1).hash(), V(1).hash() != V(2).hash())\n" +
+               "print(Wide(u128(1) << 100).hash() == (u128(1) << 100).hash(), Small(-3).hash() == i8(-3).hash())\n" +
+               "print(Slot(5).hash() == u8(5).hash(), Deep(V(6)).hash() == u32(6).hash(), Plain(3).hash() == u32(3).hash())\n" +
+               "print(h(V(9)) == u32(9).hash(), h(BlockId(9)) == u32(9).hash(), h(Small(-3)) == i8(-3).hash())\n"
+
+    assert_eq(nhs_ran(text), "true true true\ntrue true\ntrue true true\ntrue true true\n")
+
+@test("derives Hash over a struct field and an enum payload of a new type, through an alias")
+nhs_derived()
+    if xvr_no_library() then return
+
+    val text = nhs_types() +
+               "struct A derives Eq, Hash\n    v: V\n\nstruct B derives Eq, Hash\n    i: Id[bool]\n\n" +
+               "enum Def derives Eq, Hash\n    Jump(to: BlockId)\n    Halt\n\n" +
+               "print(A(V(1)).hash() == A(V(1)).hash(), A(V(1)).hash() != A(V(2)).hash())\n" +
+               "print(B(Id[bool](1)).hash() == B(Id[bool](1)).hash(), B(Id[bool](1)).hash() != B(Id[bool](2)).hash())\n" +
+               "print(Def.Jump(BlockId(3)).hash() == Def.Jump(Id[Block](3)).hash(), " +
+               "Def.Jump(BlockId(3)).hash() != Def.Jump(BlockId(4)).hash(), Def.Jump(BlockId(3)) != Def.Halt)\n"
+
+    assert_eq(nhs_ran(text), "true true\ntrue true\ntrue true true\n")
+
+@test("a new integer keys a Map and a Set, and insert and lookup round-trip")
+nhs_map_and_set_keys()
+    if xvr_no_library() then return
+
+    val text = nhs_types() +
+               "var m: Map[V, int] = map()\nm.put(V(1), 10)\nm.put(V(2), 20)\nm.put(V(1), 11)\n" +
+               "var f: Map[Id[Frame], string] = map()\nf.put(Id[Frame](7), \"seven\")\n" +
+               "var w: Map[Wide, int] = map()\nw.put(Wide(u128(1) << 100), 1)\n" +
+               "var s: Set[BlockId] = set()\ns.add(BlockId(4))\n\n" +
+               "print(m.get(V(1)).unwrap_or(0), m.get(V(2)).unwrap_or(0), m.get(V(3)).unwrap_or(0), m.len())\n" +
+               "print(f.get(Id[Frame](7)).unwrap_or(\"none\"), f.get(Id[Frame](8)).unwrap_or(\"none\"))\n" +
+               "print(w.get(Wide(u128(1) << 100)).unwrap_or(0), w.get(Wide(1)).unwrap_or(0))\n" +
+               "print(s.has(BlockId(4)), s.has(Id[Block](4)), s.has(BlockId(5)))\n"
+
+    assert_eq(nhs_ran(text), "11 20 0 2\nseven none\n1 0\ntrue true false\n")
+
+@test("T.wrap and u64.wrap in a body generic over Integer read at a new integer keep the bit pattern")
+nhs_generic_wrap_both_sides()
+    if xvr_no_library() then return
+
+    val text = nhs_types() + "back[T: Integer](n: u64) -> T = T.wrap(n)\n\nout[T: Integer](x: T) -> u64 = u64.wrap(x)\n\n" +
+               "print(u32(back[V](7)), u32(back[V](u64(1) << 32 | 5)), i8(back[Small](255)), u32(back[Deep](8)))\n" +
+               "print(out(V(7)), out(Small(-1)), out(Slot(5)), out(BlockId(3)))\n"
+
+    assert_eq(nhs_ran(text), "7 5 -1 8\n7 18446744073709551615 5 3\n")
+
+@test("a new integer is reached through Hash across modules, in a trait default and a derived struct")
+nhs_across_modules()
+    if xvr_no_library() then return
+
+    val ids = "module ids\n\ntype Id[T] = new u32\ntype V = new u32\n\n" +
+              "struct Key derives Eq, Hash\n    v: V\n\ntrait Keyed\n    key(self) -> V\n" +
+              "    bucket(self) -> u64 = self.key().hash()\n"
+    val main = "import ids.{Id, V, Key, Keyed}\nimport sysl.container.{Map, map}\n\nstruct Row\n    n: u32\n\n" +
+               "impl Keyed for Row\n    key(self) -> V = V(self.n)\n\n" +
+               "var m: Map[Key, Id[Row]] = map()\nm.put(Key(V(2)), Id[Row](9))\n\n" +
+               "print(Row(4).bucket() == u32(4).hash(), u32(m.get(Key(V(2))).unwrap_or(Id[Row](0))), " +
+               "Key(V(2)).hash() == Key(V(2)).hash())\n"
+
+    assert_eq(xvr_ran([("ids/ids.sysl", ids), ("main.sysl", main)]), "true 9 true\n")
+
+@test("what stays refused: a new value in u64.wrap outside a generic, a second Hash, a new float")
+nhs_refusals()
+    if xvr_no_library() then return
+
+    val wrap = nhs_ran("type V = new u32\n\nprint(u64.wrap(V(1)))\n")
+
+    assert(wrap.contains("'ulong.wrap' takes an integer, but the value has type V"), wrap)
+
+    val twice = nhs_ran("type V = new u32\n\nimpl Hash for V\n    hash(self) -> u64 = 42\n\nprint(V(1).hash())\n")
+
+    assert(twice.contains("'V' already implements 'Hash' — every 'Integer' does"), twice)
+
+    val float = nhs_ran("type M = new f64\n\nprint(M(1.0).hash())\n")
+
+    assert(float.contains("type 'M' has no method 'hash'"), float)
+
+@test("T.wrap read at a new integer with a range is refused, since a wrapped value may be out of it")
+nhs_wrap_at_a_checked_subtype()
+    if xvr_no_library() then return
+
+    val said = nhs_ran("type Slot = new u8 within 0..<8\n\nback[T: Integer](n: u64) -> T = T.wrap(n)\n\nprint(u8(back[Slot](3)))\n")
+
+    assert(said.contains("Slot has no associated function 'wrap'"), said)

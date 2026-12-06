@@ -4986,6 +4986,39 @@ print(id.ix(), Id[bool](3).ix(), id == Id[Value](n))
 
 An `impl` for one instance alone (`impl Ix for Id[Value]`) is refused, as it is for a generic struct.
 
+A `new` type over an integer is an `Integer` (a bound is asked at the base), so it compares and
+**hashes as its base does**: it keys a `Map` or a `Set` as it stands, and `derives Hash` takes a field
+or a payload of one. A body generic over `Integer` read at it computes on the base's bits — `T.wrap(n)`
+and `u64.wrap(x)` there are the base's — while `u64.wrap(v)` written on a `new` value is still refused,
+and `u32(v)` is how the base is reached:
+
+```sysl
+import sysl.container.{Map, map}
+
+type Id[T] = new u32
+
+struct Block
+    n: int
+
+type BlockId = Id[Block]
+
+struct Edge derives Eq, Hash
+    from: BlockId
+    to: BlockId
+
+var names: Map[BlockId, string] = map()
+names.put(BlockId(0), "entry")
+names.put(BlockId(1), "loop")
+
+print(names.get(BlockId(1)).unwrap_or("?"), BlockId(7).hash() == u32(7).hash())
+print(Edge(BlockId(0), BlockId(1)).hash() == Edge(BlockId(0), BlockId(1)).hash())
+```
+
+```output
+loop true
+true
+```
+
 An argument that is only a second name for a type — a measured `c type`, an exported alias — is that
 type here as everywhere, so `UserPtr[Word]` over `@export type Word = u64` is `UserPtr[u64]`.
 

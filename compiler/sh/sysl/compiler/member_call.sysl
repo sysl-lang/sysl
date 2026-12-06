@@ -4378,7 +4378,7 @@ end erased_call
 // Nothing where the receiver is not an integer type, or a parameter bounded by `Integer`, so any
 // other type's own `wrap` is left to the member lookup.
 private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option[TExpr]
-    if !wraps_as_integer(ty) then return None
+    if !wraps_as_integer(ty) && !(integer_type_argument(cx, ty) && checks_nothing(ty)) then return None
 
     val shown = type_show(ty)
 
@@ -4392,13 +4392,42 @@ private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Op
 
     if from == Unknown then return Some(bad_expr(span))
 
-    if !wraps_as_integer(from)
+    if !wraps_as_integer(from) && !integer_type_argument(cx, from)
         cx.fault(span, s"'$shown.wrap' takes an integer, but the value has type ${type_show(texpr_type(t))}")
         return Some(bad_expr(span))
     end if
 
     Some(TExpr(span, TCast(t, ty)))
 end integer_wrap
+
+// Whether `ty` is a `new` integer that a generic body is being read again at, as the argument of a
+// parameter -- `self` in `impl[T: Integer] Hash for T` read at `type V = new u32`.
+//
+// **The bound already admitted it**: `Integer` is asked at a type's base (`core_traits.sysl`), so a
+// `new u32` is a member, and the body was checked once against the parameter, where `u64.wrap(self)`
+// is an integer read at another width. Read again at the argument, it reads the base's bits as the
+// bound promised, exactly as the body's arithmetic does (`refuses_self_product`). A `new` value
+// written as one, outside a generic, is still refused: its base is reached through `u32(v)`.
+//
+// The same holds of the receiver, `T.wrap(n)` read at `T = V`: the bits are the base's, and every
+// one of them is a `V`. Only a type that **checks nothing** is made that way (`checks_nothing`); a
+// `new u8 within 0..<8` holds fewer values than its base's bit patterns, so a wrapped one would be a
+// value the type promises never to hold.
+private integer_type_argument(cx: &Analyzer, ty: Type) -> bool
+    if !is_derivation(ty) || !wraps_as_integer(underlying(ty)) then return false
+
+    for item in cx.subst
+        if type_eq(item.ty, ty) then return true
+
+    false
+end integer_type_argument
+
+// Whether every bit pattern of a subtype's base is one of its values: no range and no predicate at
+// any link of its chain.
+private checks_nothing(ty: Type) -> bool = ty match
+    Constrained(d) -> constraint_free(d) && checks_nothing(d.base)
+    Volatile(inner) -> checks_nothing(*inner)
+    _ -> true
 
 // Whether `ty` is an integer at every instantiation: an integer type, or a parameter bounded by the
 // `Integer` family.
