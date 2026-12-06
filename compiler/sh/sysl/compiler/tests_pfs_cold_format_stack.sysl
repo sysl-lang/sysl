@@ -1,0 +1,243 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, read_text, write_text}
+import sysl.process.capture
+import sysl.buf.buf
+import sysl.text.Search
+
+// **Formatting a message on a cold path costs the stack nothing that is not bounded.** Two things
+// the 0.16 line must keep, found by looking for a regression and finding none:
+//
+// - a recursion whose body has a guard returning `Err` of an interpolated message keeps the message
+//   function out of line, so the recursing function's frame does not grow by the formatting's
+//   storage -- at `-O0`, at the default level and at `-O2`;
+// - `sysl stack` answers a number, not "unbounded", for an entry that formats a panic, an
+//   `expect`, an `assert` message or a struct's `:?` text, at every level, while a real recursion is
+//   still named unbounded.
+//
+// The frames are read from clang's `-fstack-usage` report over sysl's own text, the numbers a build
+// gets; the stack report is `sysl stack`'s own text.
+
+private pfs_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end pfs_ready
+
+private pfs_project(main: string) -> string
+    val root = make_temp_dir("sysl-pfs").unwrap()
+
+    write_text(s"$root/main.sysl", main).unwrap()
+    root
+
+// clang's stack-usage report for the program at `level`: one `file:function<TAB>bytes<TAB>kind` line
+// per function, or why there is none.
+private pfs_su(program: string, level: string) -> string
+    val root = pfs_project(program)
+    val t = host_target()
+
+    val ir = emit_llvm_text(s"$root/main.sysl", None, level) match
+        Ok(emitted) -> emitted.text
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"it did not lower: ${failure_text(why)}"
+
+    write_text(s"$root/main.ll", for_clang(ir, t)).unwrap()
+
+    val opt = if level == "0" then "-O0" else "-O2"
+    val made = capture(find_clang(t, None).unwrap(), ["-x", "ir", opt, "-c", "-fstack-usage",
+                       "-Wno-override-module", s"$root/main.ll", "-o", s"$root/main.o"], "", [], true)
+    val text = made match
+        Ok(out) -> if out.status.ok() then read_text(s"$root/main.su").unwrap_or("") else
+            s"clang refused it: ${out.err.unwrap_or("")}"
+        Err(_) -> "clang could not be run"
+
+    remove_dir_all(root).unwrap_or(())
+    text
+end pfs_su
+
+// The frame the report gives `name` (a root function is under its symbol), or -1 where it has none.
+private pfs_frame(report: string, name: string) -> int
+    val rooted = pfs_frame_of(report, root_symbol(name))
+
+    if rooted >= 0 then rooted else pfs_frame_of(report, name)
+
+private pfs_frame_of(report: string, name: string) -> int
+    val key = s":$name\t"
+    val at = report.index_of(key) match
+        Some(i) -> i + key.bytes.len
+        None -> return -1
+
+    var n = 0
+    var i = at
+
+    while i < report.bytes.len && report.bytes[i] >= u8('0') && report.bytes[i] <= u8('9')
+        n = n * 10 + int(report.bytes[i] - u8('0'))
+        i += 1
+
+    if i == at then -1 else n
+end pfs_frame_of
+
+// -- the frames -----------------------------------------------------------------------------------
+
+private const pfs_walk: string = raw"""
+    val LIMIT = 100000
+
+    depth_message() -> string = s"calls nested more than $LIMIT deep"
+
+    walk(d: int) -> Result[int, string]
+        if d >= LIMIT then return Err(depth_message())
+        if d % 7 == 3 then return Ok(d)
+        val r = walk(d + 1)?
+        Ok(r + 1)
+
+    main()
+        walk(0) match
+            Ok(n) -> print(s"$n")
+            Err(e) -> print(e)
+    """
+
+@test("a cold guard's interpolated message stays in its own function, at every level")
+pfs_message_function_out_of_line()
+    if !pfs_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        val report = pfs_su(pfs_walk, level)
+
+        assert(pfs_frame(report, "depth_message") >= 0, s"-O$level: depth_message has no symbol of its own: $report")
+        assert(pfs_frame(report, "walk") >= 0, s"-O$level: walk has no frame: $report")
+
+@test("the recursing function's frame does not carry the message's formatting, at every level")
+pfs_recursing_frame_is_small()
+    if !pfs_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        val report = pfs_su(pfs_walk, level)
+        val walk = pfs_frame(report, "walk")
+        val message = pfs_frame(report, "depth_message")
+
+        assert(walk > 0, s"-O$level: $report")
+        assert(walk <= 192, s"-O$level: walk takes $walk bytes (message function $message): $report")
+
+// The same recursion with the message built in the recursing function's own body, no helper: the
+// control that shows the frame bound is one a formatting inlined into the body would break.
+private const pfs_walk_inline: string = raw"""
+    val LIMIT = 100000
+
+    walk(d: int) -> Result[int, string]
+        if d >= LIMIT then return Err(s"calls nested more than $LIMIT deep at $d")
+        if d % 7 == 3 then return Ok(d)
+        val r = walk(d + 1)?
+        Ok(r + 1)
+
+    main()
+        walk(0) match
+            Ok(n) -> print(s"$n")
+            Err(e) -> print(e)
+    """
+
+@test("a message written in the guard itself grows the -O0 frame past the bound, so the bound can fail")
+pfs_inline_message_frame()
+    if !pfs_ready() then return
+
+    val inline = pfs_frame(pfs_su(pfs_walk_inline, "0"), "walk")
+    val helper = pfs_frame(pfs_su(pfs_walk, "0"), "walk")
+
+    assert(helper > 0 && inline > helper, s"-O0: inline $inline, helper $helper")
+    assert(inline > 192, s"-O0: inline $inline")
+
+// -- `sysl stack` ---------------------------------------------------------------------------------
+
+private const pfs_formats: string = raw"""
+    struct P
+        x: int
+        y: int
+
+    @export("expect_it")
+    expect_it(k: int) -> int
+        val r: Result[int, string] = if k > 0 then Ok(k) else Err("no")
+        r.expect("needed a value")
+
+    @export("expect_fmt")
+    expect_fmt(k: int) -> int
+        val r: Result[int, string] = if k > 0 then Ok(k) else Err("no")
+        r.expect(f"needed a value for {k}")
+
+    @export("panic_fmt")
+    panic_fmt(k: int) -> int
+        if k < 0 then panic(f"bad {k}")
+        k + 1
+
+    @export("panic_s")
+    panic_s(k: int) -> int
+        if k < 0 then panic(s"bad $k")
+        k + 1
+
+    @export("panic_struct")
+    panic_struct(k: int) -> int
+        val p = P(k, k + 1)
+        if k < 0 then panic(f"bad {p:?}")
+        k + 1
+
+    @export("assert_fmt")
+    assert_fmt(k: int) -> int
+        assert(k >= 0, s"k was $k")
+        k + 1
+
+    @export("deep")
+    deep(k: int) -> int = if k < 2 then k else deep(k - 1) + deep(k - 2)
+
+    main()
+        print(s"${expect_it(3)} ${expect_fmt(3)} ${panic_fmt(4)} ${panic_s(5)} ${panic_struct(6)} ${assert_fmt(7)} ${deep(3)}")
+    """
+
+// `sysl stack`'s report on a program.
+private pfs_report(main: string, level: string) -> string
+    val root = pfs_project(main)
+    val t = host_target()
+
+    val out = emit_llvm_text(root, None, level, buf(), Some(buf())) match
+        Err(why) -> why.message
+        Ok(made) ->
+            if !made.report.is_empty() then analysis_report(made.report)
+            else stack_usage_of(made.text, t, level) match
+                Err(why) -> why
+                Ok(usage) -> stack_report_text(stack_analysis(made.text, usage, made.stack_assumed, made.stack_sites), made.entries)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end pfs_report
+
+// The report's line for the entry `name`, or "".
+private pfs_line(report: string, name: string) -> string
+    for line in report.split("\n")
+        if line.starts_with(s"$name: ") then return line
+
+    ""
+
+@test("'sysl stack' bounds an entry that formats a panic, an expect, an assert or a struct, at every level")
+pfs_formatting_entries_are_bounded()
+    if !pfs_ready() then return
+
+    for level in ["0", "1", "2"]
+        val report = pfs_report(pfs_formats, level)
+
+        for name in ["expect_it", "expect_fmt", "panic_fmt", "panic_s", "panic_struct", "assert_fmt"]
+            val line = pfs_line(report, name)
+
+            assert(line != "", s"-O$level: no line for $name: $report")
+            assert(!line.contains("unbounded"), s"-O$level: $line")
+            assert(line.starts_with(s"$name: ") && line.contains(s" bytes, by '$name'"), s"-O$level: $line")
+
+@test("'sysl stack' still names a real recursion unbounded, beside the bounded formatting entries")
+pfs_recursion_stays_unbounded()
+    if !pfs_ready() then return
+
+    for level in ["0", "1", "2"]
+        val report = pfs_report(pfs_formats, level)
+
+        assert_eq(pfs_line(report, "deep"), "deep: unbounded — 'deep' recurses by the cycle 'deep' → 'deep'", s"-O$level")

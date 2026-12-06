@@ -1450,8 +1450,32 @@ void()*
 
 The call that passes `&sub` keeps its frame, so `sub`'s buffer is alive while the callee reads it.
 
-It is **self-recursion only**. Mutual recursion and calls through a `Fn` or a `*extern` are ordinary
-calls, however they are written.
+**In an optimized build — the default level and above — a direct call in tail position to another
+function is a jump too**, so mutual recursion through tail calls runs in constant stack, whatever
+the functions answer — a `bool`, a struct, a string, an `Option`, a `Result` after a `?`:
+
+```sysl
+check(n: int) -> Result[bool, string] = if n < 0 then Err("negative") else Ok(n == 0)
+
+even(n: int) -> Result[bool, string] = if check(n)? then Ok(true) else odd(n - 1)
+
+odd(n: int) -> Result[bool, string]
+    if check(n)? then return Ok(false)
+
+    return even(n - 1)
+
+print(even(1000000).unwrap(), odd(1000001).unwrap(), even(-1).is_err())
+```
+
+```output
+true true true
+```
+
+That jump is the optimizer's, not a promise: under `-O0` every call to another function keeps its
+frame, and so does a call through a `Fn` or a `*extern`, or one with work after it (an owned local
+to release, a `defer` to run, arithmetic on the answer). Functions calling each other this way are
+kept out of line, so neither is inlined into the other or into a caller. Where the chain must
+not grow the stack at every level, `become` below is the guarantee.
 
 ### `@tailrec`
 
@@ -1498,10 +1522,10 @@ would be a bug, and leave it off the rest.
 
 ### `become` — a call that replaces the frame
 
-A tail call to the **same** function is the jump above, and it is an optimization: missing it costs
-speed. A tail call to a **different** function cannot be one. A chain of them is a loop only if every
-call in it is eliminated, so one that is not is an immediate stack overflow rather than a slowdown —
-and a program cannot rely on something it has no way to ask for.
+A tail call is the jump above, and it is an optimization: missing it costs speed. A chain of tail
+calls between functions is a loop only if every call in it is eliminated, so one that is not — under
+`-O0`, or once an edit puts work after a call — is an immediate stack overflow rather than a
+slowdown, and a program cannot rely on something it has no way to ask for.
 
 `become` asks for it. It is `return` with the jump guaranteed:
 

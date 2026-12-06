@@ -235,6 +235,15 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     // artifact's table is the one that reaches its body.
     val self_bodies = self_forms(e, p)
 
+    // The functions in a recursion that answer a struct or an enum as the literal form, settled before
+    // the first body is built because each is printed as it is (`cycle_returns.sysl`).
+    var cycle_defs = struct_defs(p, layout)
+
+    for d in enum_defs(p, layout)
+        cycle_defs.push(d)
+
+    val cycle = cycle_returns(e, p, sealing, cycle_defs)
+
     step_done("before the bodies")
 
     // **A build that wants only the text prints each body as soon as it is built and lets go of its
@@ -266,7 +275,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         val heading = if compact then f with { body = TBlock(buf(), None, f.body.ty) } else f
 
         // What the function before this one added, let go of before this one is built.
-        if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls)
+        if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
 
         if !declared_elsewhere(p, f)
             e.switch_lowered.add(f.name)
@@ -342,7 +351,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
 
         if compact then bodies[i] = heading
 
-    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls)
+    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
 
     step_done("bodies")
 
@@ -517,7 +526,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         made = drain_helpers(e, made, built_helpers, gaps)
     end if
 
-    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls)
+    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
 
     // The hand-written blocks go in front of the generated ones, and which of them the module needs
     // is settled only once every helper has been written -- a helper is as much a reason to hold the
@@ -527,7 +536,16 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
                                   emits_export(p, reaper_slot_symbol()))
 
     for built_helper in built_helpers
-        helpers.push(built_helper)
+        helpers.push(built_helper match
+            RtEmitted(f) -> RtEmitted(cycle_return_func(f, cycle))
+            _ -> built_helper)
+
+    // Every body not printed yet, and every function built besides them, written for the recursions
+    // answering the literal form (`cycle_returns.sysl`).
+    funcs = cycle_return_funcs(funcs, cycle)
+    thunks = cycle_return_funcs(thunks, cycle)
+    entry = entry.map((f) -> cycle_return_func(f, cycle))
+    init = init.map((i) -> i with { func = cycle_return_func(i.func, cycle) })
 
     // The two words a `bool` renders as, laid down once for the whole module and in front of
     // everything else it stores.
@@ -587,11 +605,11 @@ end codegen_into
 
 // Every function `funcs` holds from `from` on, printed and let go of (`printed_func`), with the globals
 // it names kept beside for `named_entries`, and the calls it makes for the seal (`call_sites`). Answers
-// how far `funcs` is compacted.
+// how far `funcs` is compacted. Each is written for `cycle` first (`cycle_returns.sysl`).
 private compact_from(funcs: Buf[IrFunc], from: usize, refs: *Set[string],
-                     calls: *Map[string, Buf[(string, bool)]]) -> usize
+                     calls: *Map[string, Buf[(string, bool)]], cycle: CycleReturns) -> usize
     for i in from..<funcs.len()
-        val f = funcs[i]
+        val f = cycle_return_func(funcs[i], cycle)
 
         referenced_globals(f, refs)
         calls.put(f.sig.name, call_sites(f))

@@ -795,7 +795,8 @@ print(q, r, z, w)
 
 **`become f(…)` is `return f(…)` with the tail call guaranteed.** It differs in meaning, not only in
 speed: a chain of tail calls between functions runs in constant stack only if every call is
-eliminated, so an ordinary `return` of a call may use a frame and `become` never does. It is
+eliminated. An optimized build eliminates an ordinary `return` of a call too, but `-O0` keeps its
+frame, so an ordinary `return` of a call may use a frame and `become` never does. It is
 described under [declarations](/reference/declarations/), beside the tail call it generalizes.
 
 ## `defer`

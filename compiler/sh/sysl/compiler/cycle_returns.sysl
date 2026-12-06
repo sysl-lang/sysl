@@ -1,0 +1,440 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+
+// **A function in a recursion answers a struct or an enum as LLVM's literal struct**, so that a call
+// it answers with stays a jump once the program is optimized.
+//
+// An executable's own functions are `internal` (`seal_linkage.sysl`), and LLVM's dead argument pass
+// rewrites every internal function answering a NAMED multi-field type to answer the literal struct
+// with the same fields instead -- even with every field live -- wrapping each of its calls and each
+// `ret` in `extractvalue`s and `insertvalue`s between the two. Its returns have been merged into one
+// block by then, so a call answered from an `if` or `match` arm reaches its `ret` through a
+// conversion, a `phi` and another conversion, and the back end, which turns a `call; ret` pair (or a
+// `phi` of calls in front of a `ret`) into a jump, sees neither. `even` and `odd` answering a
+// `Result` from each other's arms kept a frame per level and overflowed a million deep.
+//
+// Written with the literal type to begin with, the function gives that pass nothing to rewrite: a
+// `call; ret` pair between two such functions is written as one, and the conversions are made only
+// where a value of the named type is answered or a caller needs one -- the same `extractvalue`s and
+// `insertvalue`s the pass would have added, which the optimizer folds into nothing.
+//
+// **Only functions in a cycle of tail calls take the literal form** -- each calling the next directly
+// from its body's trailing expression, a `return`, or an `if` or `match` arm those reach
+// (`tail_calls.sysl`'s `tail_callees`) -- since only such a recursion can run without a frame per
+// level; every other function's text is as it was. A recursion through calls that are not the last
+// thing a function does keeps its frames whatever type it answers, so it is left alone.
+//
+// **A function in such a cycle with another is `noinline`.** Inlined into its partner, its own `call;
+// ret` pair reaches the partner's `ret` through the merged returns of the inlined body -- a `phi`, the
+// `lifetime.end` of whatever slot the optimizer could not take apart, a branch, another `phi` -- and
+// the back end sees no call in front of a `ret` (`a` calling `b` calling `c` answering a `Result`
+// after a `?` overflowed at the default level, `b` inlined into `a`). Kept out of line, every member's
+// call is one `call; ret` of its own. A function calling only itself is left to be inlined: LLVM turns
+// its own tail call into a loop before any inlining, and never inlines a function into itself. One
+// marked `@inline` keeps what it asked for.
+//
+// The cycle is read from the typed
+// bodies before any is lowered, because a body is printed and let go of as soon as it is built
+// (`codegen.sysl`'s `compact`), and every call of a function must be written with the type its
+// definition answers. So a function is left out wherever another reading of it could disagree:
+//
+// - one that is not sealed: a function another object can name is not rewritten by the pass at all,
+//   and keeps the type every other unit declares it with;
+// - one whose address is taken, or that sits in a trait's table: a call through a pointer is written
+//   with the named type its pointer's type gives it;
+// - one holding a `become` or named by one: `musttail` asks the caller and the callee to answer one
+//   type, and the pass leaves a function holding one alone anyway.
+//
+// Which functions are in the form is a set of symbols, and both the definition and every call read
+// the same set, so the two agree by construction; a call to a symbol that is in it but reaches a
+// different body (an entry, a split half) is simply written with the type that symbol answers.
+
+// The symbols that answer the literal form, those among them kept out of line (in a cycle with
+// another), and the named types the form is written for.
+struct CycleReturns
+    symbols: Set[string]
+    apart: Set[string]
+    types: Map[string, IrTypeDef]
+end CycleReturns
+
+// None at all: a library half, a C archive, or a program with no recursion.
+no_cycle_returns() -> CycleReturns = CycleReturns(set(), set(), map())
+
+// What one body names that the cycle asks about.
+private struct CycleScan
+    addrs: Buf[string]
+    targets: Buf[string]
+    becomes: int
+end CycleScan
+
+// The functions of `p` that take the literal form where it becomes an executable sealing `sealing`.
+cycle_returns(e: *Emit, p: TProgram, sealing: Buf[string], defs: Buf[IrTypeDef]) -> CycleReturns
+    if sealing.is_empty() then return no_cycle_returns()
+
+    var index: Map[string, usize] = map()
+    var nodes: Buf[usize] = buf()
+
+    for i in 0..<p.funcs.len()
+        if sealable(p.funcs[i], sealing)
+            index.put(p.funcs[i].name, nodes.len())
+            nodes.push(i)
+
+    if nodes.is_empty() then return no_cycle_returns()
+
+    // The tail calls between the candidates, and what rules a function out -- read from every body,
+    // since the entry or a function that is not sealed may take an address or `become` too. The
+    // candidates are met in the order `nodes` holds them.
+    var edges: Buf[Buf[usize]] = buf()
+    var out: Buf[bool] = buf()
+    var named: Buf[string] = buf()
+
+    for f in p.funcs
+        val refs = no_refs()
+        val scan: &CycleScan = CycleScan(buf(), buf(), 0)
+
+        walk_block_stmts(f.body, TWalk(false, x -> scan_expr(refs, scan, x), w -> write_refs(refs, w),
+                                       s -> scan_stmt(scan, s)))
+
+        for a in scan.addrs
+            named.push(a)
+
+        for t in scan.targets
+            named.push(t)
+
+        if !sealable(f, sealing) then continue
+
+        var to: Buf[usize] = buf()
+
+        for c in tail_callees(f)
+            index.get(c) match
+                Some(j) -> to.push(j)
+                None -> ()
+
+        edges.push(to)
+        out.push(scan.becomes > 0)
+
+    for item in p.vtables
+        for slot in item.slots
+            named.push(slot.target)
+
+    for v in p.vals
+        v.init match
+            Some(x) ->
+                val refs = no_refs()
+                val scan: &CycleScan = CycleScan(buf(), buf(), 0)
+
+                walk_texpr(x, TWalk(false, n -> scan_expr(refs, scan, n), w -> (), s -> ()))
+
+                for a in scan.addrs
+                    named.push(a)
+            None -> ()
+
+    // A script's top-level statements, which become the entry's body.
+    val top_refs = no_refs()
+    val top: &CycleScan = CycleScan(buf(), buf(), 0)
+
+    walk_stmts(p.main, TWalk(false, x -> scan_expr(top_refs, top, x), w -> write_refs(top_refs, w),
+                             s -> scan_stmt(top, s)))
+
+    for a in top.addrs
+        named.push(a)
+
+    for t in top.targets
+        named.push(t)
+
+    var symbols: Set[string] = set()
+    var apart: Set[string] = set()
+    var taken: Set[string] = set()
+
+    for n in named
+        taken.add(n)
+        taken.add(symbol_of(e, n))
+        taken.add(caller_entry(e, n))
+
+    for item in cyclic(edges)
+        val (k, shared) = item
+        val f = p.funcs[nodes[k]]
+        val sym = symbol_of(e, f.name)
+
+        if out[k] || taken.has(f.name) || taken.has(sym) then continue
+
+        symbols.add(sym)
+
+        if shared && !f.marks.inline then apart.add(sym)
+
+    if symbols.is_empty() then return no_cycle_returns()
+
+    var types: Map[string, IrTypeDef] = map()
+
+    for d in defs
+        if d.fields.len() > 1 then types.put(d.name, d)
+
+    CycleReturns(symbols, apart, types)
+end cycle_returns
+
+private scan_expr(refs: &Refs, scan: &CycleScan, x: TExpr)
+    node_refs(refs, x)
+
+    *x.kind match
+        TFuncAddr(name, entry, _) ->
+            scan.addrs.push(name)
+            scan.addrs.push(entry)
+        _ -> ()
+end scan_expr
+
+private scan_stmt(scan: &CycleScan, s: TStmt)
+    s match
+        TBecome(call) ->
+            scan.becomes = scan.becomes + 1
+
+            *call.kind match
+                TCall(name, _, _, _) -> scan.targets.push(name)
+                _ -> ()
+        _ -> ()
+end scan_stmt
+
+// The nodes of `edges` on a cycle: each in a strongly connected component of more than one node (said
+// with `true`), or calling only itself (`false`). Kosaraju's two passes, each with a stack of its own
+// rather than the machine's, since a call graph may be as deep as the program is long.
+private cyclic(edges: Buf[Buf[usize]]) -> Buf[(usize, bool)]
+    val n = edges.len()
+    var back: Buf[Buf[usize]] = buf()
+    var seen: Buf[bool] = buf()
+    var order: Buf[usize] = buf()
+
+    for _ in 0..<n
+        back.push(buf())
+        seen.push(false)
+
+    for i in 0..<n
+        for j in edges[i]
+            back[j].push(i)
+
+    // The first pass: every node, after everything it reaches.
+    for root in 0..<n
+        if seen[root] then continue
+
+        var stack: Buf[(usize, usize)] = buf()
+
+        seen[root] = true
+        stack.push((root, 0))
+
+        while stack.len() > 0
+            val (at, next) = stack[stack.len() - 1]
+
+            if next < edges[at].len()
+                stack[stack.len() - 1] = (at, next + 1)
+
+                val to = edges[at][next]
+
+                if !seen[to]
+                    seen[to] = true
+                    stack.push((to, 0))
+            else
+                order.push(at)
+                stack.pop()
+    end for
+
+    // The second, over the reversed edges in the reverse of that order: each tree is one component.
+    var comp: Buf[usize] = buf()
+    var size: Buf[usize] = buf()
+
+    for _ in 0..<n
+        comp.push(n)
+
+    var k = order.len()
+
+    while k > 0
+        k -= 1
+
+        val root = order[k]
+
+        if comp[root] != n then continue
+
+        val c = size.len()
+        var count: usize = 0
+        var todo: Buf[usize] = buf()
+
+        comp[root] = c
+        todo.push(root)
+
+        while todo.pop() is Some(at)
+            count += 1
+
+            for from in back[at]
+                if comp[from] == n
+                    comp[from] = c
+                    todo.push(from)
+
+        size.push(count)
+    end while
+
+    var found: Buf[(usize, bool)] = buf()
+
+    for i in 0..<n
+        val shared = size[comp[i]] > 1
+        var looped = shared
+
+        for j in edges[i]
+            if j == i then looped = true
+
+        if looped then found.push((i, shared))
+
+    found
+end cyclic
+
+// `funcs` written for `cr`: each body not yet printed (`compact`), since a printed one was written
+// for it before it was printed.
+cycle_return_funcs(funcs: Buf[IrFunc], cr: CycleReturns) -> Buf[IrFunc]
+    if cr.symbols.is_empty() then return funcs
+
+    var out: Buf[IrFunc] = buf()
+
+    for f in funcs
+        out.push(if is_printed(f) then f else cycle_return_func(f, cr))
+
+    out
+end cycle_return_funcs
+
+// One function written for `cr`: answering the literal form if it is one of the set, and every call
+// it makes to one of the set taking the literal form and converting it where it needs the named one.
+cycle_return_func(f: IrFunc, cr: CycleReturns) -> IrFunc
+    if cr.symbols.is_empty() then return f
+
+    val own = if cr.symbols.has(f.sig.name) then literal_form(f.sig.ty.ret, cr) else None
+    var fresh = 0
+    var blocks: Buf[IrBlock] = buf()
+
+    for b in f.blocks
+        var instrs: Buf[Inst] = buf()
+        var term = b.terminator
+        val last = b.instrs.len()
+
+        for i in 0..<last
+            val inst = b.instrs[i]
+            val called = called_literal(inst, cr)
+
+            if called.is_none()
+                instrs.push(inst)
+                continue
+
+            val (named, lit, d) = called.unwrap()
+
+            // A `call; ret` pair in a function of the set answering the same type: the call's value
+            // is the answer as it stands.
+            if i + 1 == last && own.is_some() && answers(term, named, d)
+                instrs.push(with_ret(inst, lit, d))
+                term = Some(InRet(Some(lit), d))
+                continue
+
+            d match
+                Some(v) ->
+                    val raw = VReg(s"lit.${fresh}")
+
+                    fresh += 1
+                    instrs.push(with_ret(inst, lit, Some(raw)))
+                    convert(&instrs, lit, named, fields_of(named, cr), raw, v, &fresh)
+                None -> instrs.push(with_ret(inst, lit, None))
+        end for
+
+        own match
+            Some((named, lit)) ->
+                term match
+                    Some(InRet(Some(t), Some(v))) ->
+                        if l_render(t) == l_render(named)
+                            val made = VReg(s"lit.${fresh}")
+
+                            fresh += 1
+                            convert(&instrs, named, lit, fields_of(named, cr), v, made, &fresh)
+                            term = Some(InRet(Some(lit), Some(made)))
+                    _ -> ()
+            None -> ()
+
+        blocks.push(IrBlock(b.label, instrs, term))
+    end for
+
+    val typed = own match
+        Some((_, lit)) -> f.sig with { ty = f.sig.ty with { ret = lit } }
+        None -> f.sig
+
+    IrFunc(kept_apart(typed, cr), blocks, f.printed)
+end cycle_return_func
+
+// `s` marked `noinline` where it is one of the set in a cycle with another and says nothing of
+// inlining itself.
+private kept_apart(s: IrFuncSig, cr: CycleReturns) -> IrFuncSig
+    if !cr.apart.has(s.name) then return s
+
+    var bare: Buf[string] = buf()
+
+    for item in s.bare
+        if item == "noinline" || item == "alwaysinline" || item == "inlinehint" then return s
+
+        bare.push(item)
+
+    bare.push("noinline")
+    s with { bare = bare }
+end kept_apart
+
+// The named type `t` and its literal form, where `t` is one the form is written for.
+private literal_form(t: LType, cr: CycleReturns) -> Option[(LType, LType)] = t match
+    LNamed(n) ->
+        cr.types.get(n) match
+            Some(d) -> Some((t, if d.packed then LPackedStruct(d.fields) else LStruct(d.fields)))
+            None -> None
+    _ -> None
+
+private fields_of(t: LType, cr: CycleReturns) -> Buf[LType] = t match
+    LNamed(n) -> cr.types.get(n).unwrap().fields
+    _ -> buf()
+
+// A direct call of a function of the set answering a type the form is written for: the named type,
+// the literal one, and where the value goes.
+private called_literal(inst: Inst, cr: CycleReturns) -> Option[(LType, LType, Option[Val])] = inst match
+    InCall(d, ret, VGlobal(name), _, _, _, _, _) ->
+        if !cr.symbols.has(name) then return None
+
+        literal_form(ret, cr) match
+            Some((named, lit)) -> Some((named, lit, d))
+            None -> None
+    _ -> None
+
+// Whether `term` returns the value `d` as type `named`.
+private answers(term: Option[Inst], named: LType, d: Option[Val]) -> bool = (term, d) match
+    (Some(InRet(Some(t), Some(VReg(x)))), Some(VReg(y))) -> x == y && l_render(t) == l_render(named)
+    _ -> false
+
+// The call `inst`, answering `lit` into `d`.
+private with_ret(inst: Inst, lit: LType, d: Option[Val]) -> Inst = inst match
+    InCall(_, _, callee, args, attrs, ty, fast, must) ->
+        val ty2 = ty match
+            Some(t) -> Some(t with { ret = lit })
+            None -> None
+
+        InCall(d, lit, callee, args, attrs, ty2, fast, must)
+    _ -> inst
+
+// `v` of type `from` rebuilt field by field as `to` in `made`.
+private convert(out: *Buf[Inst], from: LType, to: LType, fields: Buf[LType], v: Val, made: Val,
+                fresh: *int)
+    var acc: Val = VPoison
+
+    for i in 0..<fields.len()
+        var at: Buf[int] = buf()
+
+        at.push(int(i))
+
+        val x = VReg(s"lit.${*fresh}")
+
+        *fresh += 1
+        out.push(InExtract(x, from, v, at))
+
+        val next = if i + 1 == fields.len() then made else VReg(s"lit.${*fresh}")
+
+        if i + 1 < fields.len() then *fresh += 1
+
+        out.push(InInsert(next, to, acc, fields[i], x, at))
+        acc = next
+end convert
