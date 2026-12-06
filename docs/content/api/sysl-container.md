@@ -495,7 +495,7 @@ struct PVecCursor[T, count K]
     private at: usize
     private stop: usize
     private front: Option[&K PLeaf[T, K]]
-    private front_base: usize
+    private front_end: usize
     private back: Option[&K PLeaf[T, K]]
     private back_base: usize
 ```
