@@ -1,0 +1,334 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A call answered from an `if` or `match` arm in tail position is a jump in an optimized build**,
+// mutual recursion and an aggregate answer included. Two things stood in the way. The arm stored the
+// call's value into the form's slot and branched to where the arms met (`emit_ret_join.sysl`'s
+// `return_call_answers` now gives the arm its own `ret`). And an executable's functions are
+// `internal`, so LLVM's dead argument pass rewrote each answering a named struct or enum to answer
+// the literal struct, wrapping every call and `ret` in conversions the back end could not see a
+// `call; ret` pair through (`cycle_returns.sysl` now writes a function in a recursion with the literal
+// type itself). `even`/`odd` answering a `Result` after a `?` overflowed a million levels deep.
+//
+// The axes: what the chain answers (a bool, a struct, a `Result` after a `?`, an `Option`, a
+// string), where the call stands (both arms of an `if`, a `match` arm, an `if` nested in an arm, a
+// `return`), how many functions it runs through (two, three), the generic twin, and the build (the
+// default level and -O2, each a million levels deep, and the sealed IR). Work after the call -- an
+// owned local released, a `defer`, arithmetic on the answer -- keeps the call a call, and the answer
+// right at every level. A function whose address is taken, or holding a `become`, keeps the named
+// type, and so does one in no recursion.
+//
+// Cells skipped: -O0, which makes no call a jump (`become` is the guarantee there,
+// `tests_bta_become_arms.sysl`); a closure recursing through itself, whose calls go through a pointer
+// and so through the named type (`tests_rjt_ret_join_tail.sysl`); separate compilation, since only a
+// sealed function -- one no other object names -- takes the literal form.
+
+// What a program prints when it is built at `level` and run.
+private tcr_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-tcr").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end tcr_ran
+
+// The program prints `want` at the default level and -O2.
+private tcr_optimized(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in [DefaultOptimization, "2"]
+        assert_eq(tcr_ran(text, level), want)
+
+// The program prints `want` at -O0, the default level and -O2.
+private tcr_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(tcr_ran(text, level), want)
+
+private var tcr_library_cache: Buf[Program] = buf()
+private var tcr_library_read: bool = false
+
+private tcr_library() -> Buf[Program]
+    if tcr_library_read then return tcr_library_cache
+
+    tcr_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> tcr_library_cache = units
+
+    tcr_library_cache
+end tcr_library
+
+// The LLVM text of the module a source lowers to as an executable, its own functions sealed;
+// `compact` prints each body as it is built, as a real build does.
+private tcr_ir(text: string, compact: bool) -> string
+    val parsed = parse(source_of("t.sysl", forms_imported(text)))
+
+    if !parsed.ok() then panic(s"the fixture was refused: ${parsed.first().message}")
+
+    var units: Buf[Program] = buf()
+
+    for item in tcr_library()
+        units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+
+    if !done.reported.is_empty() then panic(s"the fixture was refused: ${done.reported[0].diag.message}")
+
+    val whole = program_of(done, "")
+    val promotions = post_analysis_checks(done.an, whole, buf())
+    val said = errors_of(done.an.diagnostics())
+
+    if !said.is_empty() then panic(s"the fixture was refused: ${analysis_report(said)}")
+
+    val own = program_own(units)
+    val kept = prune(strip_tests(whole), own)
+
+    ir_print_module(codegen_with_gaps(kept, host_target(), promotions, sealing = own, compact = compact).0)
+end tcr_ir
+
+private tcr_ready() -> bool
+    if tcr_library().is_empty() || !clang_available()
+        print("skipped: the standard module's source or clang is not on this machine")
+        return false
+
+    true
+end tcr_ready
+
+// The `define` line of the function whose symbol begins `name`.
+private tcr_define(ir: string, name: string) -> string
+    for line in ir.split("\n")
+        if line.starts_with("define ") && holds_text(line, s"@$name") then return line
+
+    s"no define of $name"
+end tcr_define
+
+private tcr_count(hay: string, needle: string) -> int
+    var n = 0
+
+    for line in hay.split("\n")
+        if holds_text(line, needle) then n += 1
+
+    n
+end tcr_count
+
+private const TcrResult: string = raw"""
+    check(n: int) -> Result[bool, string] = if n < 0 then Err("neg") else Ok(n == 0)
+
+    even(n: int) -> Result[int, string] = if check(n)? then Ok(1) else odd(n - 1)
+
+    odd(n: int) -> Result[int, string] = if check(n)? then Ok(0) else even(n - 1)
+    """
+
+@test("two functions answering a Result after a ? from each other's if arms run a million deep")
+tcr_result_two()
+    tcr_optimized(TcrResult + raw"""
+        print(even(1000000).unwrap(), odd(1000000).unwrap(), even(-1).is_err())
+        """, "1 0 true\n")
+
+@test("three functions answering a Result after a ? run a million deep")
+tcr_result_three()
+    tcr_optimized(raw"""
+        check(n: int) -> Result[bool, string] = if n < 0 then Err("neg") else Ok(n == 0)
+
+        a(n: int) -> Result[int, string] = if check(n)? then Ok(0) else b(n - 1)
+
+        b(n: int) -> Result[int, string] = if check(n)? then Ok(1) else c(n - 1)
+
+        c(n: int) -> Result[int, string] = if check(n)? then Ok(2) else a(n - 1)
+
+        print(a(1000000).unwrap(), a(1000001).unwrap(), a(1000002).unwrap(), c(-5).is_err())
+        """, "1 2 0 true\n")
+
+@test("two functions answering a bool from if arms run a million deep")
+tcr_bool_two()
+    tcr_optimized(raw"""
+        even(n: int) -> bool = if n == 0 then true else odd(n - 1)
+
+        odd(n: int) -> bool = if n == 0 then false else even(n - 1)
+
+        print(even(1000000), odd(1000000))
+        """, "true false\n")
+
+@test("two functions answering a struct from match arms run a million deep")
+tcr_struct_match()
+    tcr_optimized(raw"""
+        struct P
+            a: int
+            b: int
+
+        ping(n: int, acc: int) -> P = n match
+            0 -> P(acc, n)
+            _ -> pong(n - 1, acc + 1)
+
+        pong(n: int, acc: int) -> P = n match
+            0 -> P(acc, -1)
+            _ -> ping(n - 1, acc + 2)
+
+        val p = ping(1000000, 0)
+
+        print(p.a, p.b)
+        """, "1500000 0\n")
+
+@test("an Option answered from an if nested in an arm runs a million deep")
+tcr_option_nested()
+    tcr_optimized(raw"""
+        up(n: int, limit: int) -> Option[int]
+            if n < 0
+                None
+            else
+                if n == 0 then Some(limit) else down(n - 1, limit)
+
+        down(n: int, limit: int) -> Option[int] =
+            if n == 0 then Some(-limit) else if n % 3 == 0 then up(n - 1, limit) else up(n - 1, limit)
+
+        print(up(1000000, 7), up(-1, 7))
+        """, "Some(7) None\n")
+
+@test("a string answered from if arms runs a million deep")
+tcr_string()
+    tcr_optimized(raw"""
+        yes(n: int) -> string = if n == 0 then "yes" else no(n - 1)
+
+        no(n: int) -> string = if n == 0 then "no" else yes(n - 1)
+
+        print(yes(1000000), yes(1000001))
+        """, "yes no\n")
+
+@test("a return of the call from an if arm runs a million deep")
+tcr_return_call()
+    tcr_optimized(raw"""
+        check(n: int) -> Result[bool, string] = if n < 0 then Err("neg") else Ok(n == 0)
+
+        even(n: int) -> Result[int, string]
+            if check(n)? then return Ok(1)
+
+            return odd(n - 1)
+
+        odd(n: int) -> Result[int, string]
+            if check(n)? then return Ok(0)
+
+            return even(n - 1)
+
+        print(even(1000000).unwrap())
+        """, "1\n")
+
+@test("a generic pair instantiated twice runs a million deep")
+tcr_generic()
+    tcr_optimized(raw"""
+        struct Box[T]
+            v: T
+            n: int
+
+        there[T](n: int, v: T) -> Box[T] = if n == 0 then Box(v, 1) else back(n - 1, v)
+
+        back[T](n: int, v: T) -> Box[T] = if n == 0 then Box(v, 2) else there(n - 1, v)
+
+        val a = there(1000000, 5)
+        val b = there(1000001, "s")
+
+        print(a.v, a.n, b.v, b.n)
+        """, "5 1 s 2\n")
+
+@test("work after the call keeps it a call and the answer right at every level")
+tcr_work_after()
+    tcr_everywhere(raw"""
+        check(n: int) -> Result[bool, string] = if n < 0 then Err("neg") else Ok(n == 0)
+
+        // The answer is added to after the call.
+        sum(n: int) -> Result[int, string] = if check(n)? then Ok(0) else Ok(part(n - 1)? + n)
+
+        part(n: int) -> Result[int, string] = if check(n)? then Ok(0) else sum(n - 1)
+
+        // An owned local is released after the call.
+        held(n: int) -> string
+            val s = "x" + n.to_string()
+
+            if n == 0 then s else other(n - 1, s)
+
+        other(n: int, s: string) -> string = if n == 0 then s else held(n - 1)
+
+        // A defer runs after the call.
+        deferred(n: int) -> Result[int, string]
+            defer print("d", n)
+
+            if check(n)? then Ok(10) else again(n - 1)
+
+        again(n: int) -> Result[int, string] = if check(n)? then Ok(20) else deferred(n - 1)
+
+        print(sum(100).unwrap(), held(5), other(4, "q"))
+        print(deferred(2).unwrap())
+        """, "2550 x1 x1\nd 0\nd 2\n10\n")
+
+@test("functions in a recursion answer the literal struct and call each other as call; ret when sealed")
+tcr_ir_literal()
+    if !tcr_ready() then return
+
+    for compact in [false, true]
+        val ir = tcr_ir(TcrResult + raw"""
+            print(even(10).unwrap())
+            """, compact)
+
+        val even = tcr_define(ir, "even")
+        val check = tcr_define(ir, "check")
+
+        assert(holds_text(even, "define internal { "), even)
+        assert(holds_text(tcr_define(ir, "odd"), "define internal { "), ir)
+        // A function in no recursion keeps the named type.
+        assert(holds_text(check, "define internal %"), check)
+        assert(tcr_count(ir, "call { ") >= 2, ir)
+
+@test("a recursion through a function whose address is taken, or holding a become, keeps the named type")
+tcr_ir_left_named()
+    if !tcr_ready() then return
+
+    val ir = tcr_ir(TcrResult + raw"""
+        struct P
+            a: int
+            b: int
+
+        ping(n: int) -> P = if n == 0 then P(1, 2) else pong(n - 1)
+
+        pong(n: int) -> P = if n == 0 then P(3, 4) else ping(n - 1)
+
+        tick(n: int) -> P = if n == 0 then P(5, 6) else become tock(n - 1)
+
+        tock(n: int) -> P = if n == 0 then P(7, 8) else tick(n - 1)
+
+        val f: *extern(int) -> P = &ping
+        val p = f(3)
+
+        print(even(10).unwrap(), p.a, tick(3).a)
+        """, true)
+
+    assert(holds_text(tcr_define(ir, "even"), "define internal { "), ir)
+    assert(holds_text(tcr_define(ir, "ping"), "%struct"), tcr_define(ir, "ping"))
+    assert(holds_text(tcr_define(ir, "tick"), "%struct"), tcr_define(ir, "tick"))
+    assert(holds_text(tcr_define(ir, "tock"), "%struct"), tcr_define(ir, "tock"))
