@@ -362,6 +362,124 @@ tov_an_impl_for_shipping_types()
                               "@test_only\nimpl Sized for Box\n    size(self) -> int = self.n\n")],
                 "error: a '@test_only' 'impl' block has to be for a type declared '@test_only' in its file, or of a trait declared so, and 'Box' is not")
 
+// -- a shipping generic made at scaffolding by a test ----------------------------------------------
+//
+// A shipping generic builds what its type parameter stands for without spelling it: `T::Make(p)`,
+// `Self::Make(p)`, and a field's annotation read through reflection, whose value the type's own
+// declaration wrote. A test making it at a scaffolding type is what names that type. Each kind of
+// generic body is made so -- a function, a method, a member of a generic `impl`, a trait's default
+// member -- once at a `@tests` file's type and once at a `@test_only` one. Cells skipped: a closure
+// inside such an instantiation is lowered under a counter rather than under the instantiation, and
+// none of the reflective forms builds from inside one.
+
+private val tov_generics: string =
+    "module m\n\n" +
+    "@annotation\nstruct dflt[F]\n    v: F\n\n" +
+    "zeroed[T]() -> T\n    var p: T::Partial\n\n    for const f in T::Fields\n        p.(f) = Some(7)\n\n" +
+    "    T::Make(p)\n\n" +
+    "second[T]() -> T\n    for const c in T::Variants\n        if const c::Fields.len == 0\n" +
+    "            if c.index == 1 then return T::Make(c, ())\n\n    panic(\"no second variant\")\n\n" +
+    "filled[T]() -> T\n    var p: T::Partial\n\n    for const f in T::Fields\n" +
+    "        p.(f) = Some(f::Annotation[dflt].unwrap().v)\n\n    T::Make(p)\n\n" +
+    "struct Maker\n    n: int\n\n    made[T](self) -> T\n        var p: T::Partial\n\n" +
+    "        for const f in T::Fields\n            p.(f) = Some(self.n)\n\n        T::Make(p)\n\n" +
+    "struct Holder[T]\n    v: T\n\n" +
+    "impl[T] Holder[T]\n    rebuilt(self) -> T\n        var p: T::Partial\n\n" +
+    "        for const f in T::Fields\n            p.(f) = Some(8)\n\n        T::Make(p)\n\n" +
+    "trait Fresh\n    fresh(self) -> Self\n        var p: Self::Partial\n\n" +
+    "        for const f in Self::Fields\n            p.(f) = Some(9)\n\n        Self::Make(p)\n\n"
+
+// The scaffolding the generics are made at, each line marked with `mark`.
+private tov_scaffolding(mark: string) -> string =
+    s"${mark}struct Probe\n    n: int\n\n" +
+    s"${mark}enum Shade derives Eq\n    Light\n    Dark\n\n" +
+    s"${mark}struct Lit\n    @dflt(Shade.Dark) s: Shade\n\n" +
+    s"${mark}impl Fresh for Probe\n\n"
+
+private val tov_made_by_a_test: string =
+    "@test\nmade() =\n" +
+    "    assert_eq(zeroed[Probe]().n, 7)\n" +
+    "    assert(second[Shade]() == Shade.Dark)\n" +
+    "    assert(filled[Lit]().s == Shade.Dark)\n" +
+    "    assert_eq(Maker(5).made[Probe]().n, 5)\n" +
+    "    assert_eq(Holder(Probe(1)).rebuilt().n, 8)\n" +
+    "    assert_eq(Probe(1).fresh().n, 9)\n"
+
+@test("a shipping generic a test makes at a '@tests' file's type builds that type without naming it")
+tov_generic_made_at_a_tests_files_type()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", tov_generics),
+                ("m/tests.sysl", "module m\n@tests\n\n" + tov_scaffolding("") + tov_made_by_a_test)])
+
+@test("and the same at a '@test_only' type, the test beside the generics")
+tov_generic_made_at_a_test_only_type()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", tov_generics + tov_scaffolding("@test_only\n") + tov_made_by_a_test)])
+
+@test("a generic made at a scaffolding type and at a shipping one is checked once for each")
+tov_generic_made_at_both()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", tov_generics + "struct Real\n    n: int\n\nreal() -> int = zeroed[Real]().n\n"),
+                ("m/tests.sysl", "module m\n@tests\n\n" + tov_scaffolding("") + tov_made_by_a_test +
+                                 "\n@test\nshipping() =\n    assert_eq(real(), 7)\n")])
+
+@test("a test type's derived members serve a shipping generic's equality and hashing")
+tov_derived_members_in_a_shipping_generic()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\nimport sysl.container.{Set, set}\n\n" +
+                             "distinct[T: Eq + Hash](xs: []T) -> usize =\n    var s: Set[T] = set()\n\n" +
+                             "    for x in xs\n        s.add(x)\n\n    s.len()\n"),
+                ("m/tests.sysl", "module m\n@tests\n\nstruct Pair derives Eq, Hash\n    a: int\n    b: int\n\n" +
+                                 "@test\nt() =\n    assert_eq(distinct([Pair(1, 2), Pair(1, 2), Pair(2, 1)]), 2)\n")])
+
+@test("a library generic a package's test makes at its '@tests' type round-trips it through JSON")
+tov_library_codec_at_a_tests_type()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\nlabel() -> string = \"m\"\n"),
+                ("m/tests.sysl", "module m\n@tests\n\nimport sysl.codec.{Codec, default}\n" +
+                                 "import sysl.encoding.json.{from_json, to_json}\n\n" +
+                                 "enum Shape derives Codec, Eq\n    Dot\n    Square(side: int)\n\n" +
+                                 "struct Gain derives Codec\n    g: int\n    @default(Shape.Dot) shape: Shape\n\n" +
+                                 "@test\nt() =\n    val back = from_json[Gain](\"{\\\"g\\\": 3}\").unwrap()\n" +
+                                 "    assert_eq(back.g, 3)\n    assert(back.shape == Shape.Dot)\n" +
+                                 "    assert(from_json[Shape](to_json(Shape.Square(2)).unwrap()).unwrap() == Shape.Square(2))\n")])
+
+@test("a shipping generic spelling a '@tests' file's type is refused, whatever it is made at")
+tov_generic_spelling_a_tests_type()
+    if !tov_ready() then return
+
+    val probe = "module m\n@tests\n\nstruct Probe\n    n: int\n\nhelper() -> int = 1\n\n"
+
+    // Built by name, made at a shipping type by shipping code.
+    tov_refused([("m/m.sysl", "module m\n\ng[T](x: T) -> int = Probe(1).n\n\nuses() -> int = g(3)\n"),
+                 ("m/tests.sysl", probe + "@test\nt() =\n    assert_eq(1, 1)\n")],
+                "error: 'm.Probe' is declared in a file that said '@tests'")
+    // Its type written, made at the test's own type by a test.
+    tov_refused([("m/m.sysl", "module m\n\ng[T](x: T) -> int =\n    val p: Probe = Probe(2)\n    p.n\n"),
+                 ("m/tests.sysl", probe + "@test\nt() =\n    assert_eq(g(Probe(1)), 2)\n")],
+                "error: 'm.Probe' is declared in a file that said '@tests'")
+    // A test's function called, made at the test's own type by a test.
+    tov_refused([("m/m.sysl", "module m\n\ng[T](x: T) -> int = helper()\n"),
+                 ("m/tests.sysl", probe + "@test\nt() =\n    assert_eq(g(Probe(1)), 1)\n")],
+                "error: 'm.helper' is declared in a file that said '@tests'")
+
+@test("a shipping generic spelling a '@test_only' declaration is refused, whatever it is made at")
+tov_generic_spelling_a_test_only_name()
+    if !tov_ready() then return
+
+    val marked = "module m\n\n@test_only\nstruct Probe\n    n: int\n\n@test_only\nhelper() -> int = 1\n\n"
+
+    tov_refused([("m/m.sysl", marked + "g[T](x: T) -> int = Probe(1).n\n\nuses() -> int = g(3)\n")],
+                "'m.Probe' is declared '@test_only'")
+    tov_refused([("m/m.sysl", marked + "g[T](x: T) -> int = helper()\n\n" +
+                              "@test\nt() =\n    assert_eq(g(Probe(1)), 1)\n")],
+                tov_named("m.helper"))
+
 @test("a '@test_only' 'impl' of a shipping trait for a '@test_only' type answers through the trait in a test")
 tov_an_impl_for_a_test_only_type()
     if !tov_ready() then return

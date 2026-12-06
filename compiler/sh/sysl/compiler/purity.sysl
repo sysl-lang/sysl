@@ -193,26 +193,93 @@ check_test_scope(a: &Analysis, funcs: Buf[TFunc])
         if scope.scaffold == TestOnly || (scope.scaffold == TestsFile && scope.src.name != a.tables.entry_src) then
             continue
 
-        walk_block_stmts(f.body, expr_walk(false, e -> test_scope_one(a, scope, said, test_only, e)))
+        val given = substituted_types(a, f.name)
+
+        walk_block_stmts(f.body, expr_walk(false, e -> test_scope_one(a, scope, said, test_only, given, e)))
 
         for item in f.requires
             walk_texpr(item.cond,
-                       expr_walk(false, e -> test_scope_one(a, scope, said, test_only, e)))
+                       expr_walk(false, e -> test_scope_one(a, scope, said, test_only, given, e)))
 
         for item in f.ensures
             walk_texpr(item.cond,
-                       expr_walk(false, e -> test_scope_one(a, scope, said, test_only, e)))
+                       expr_walk(false, e -> test_scope_one(a, scope, said, test_only, given, e)))
 end check_test_scope
+
+// **What an instantiation was handed rather than wrote**: every declared type its type parameters --
+// `Self` among them -- stood for, and every type those are made of, field by field and variant by
+// variant. A body builds one of them without spelling it: `T::Make(p)` and `T(x)` build the type
+// argument itself, and a field's annotation read through reflection (`f::Annotation[default]`)
+// hands over a value its type's declaration wrote, `@default(Shape.Dot)` building a field's type.
+// Empty for a function no substitution made.
+private substituted_types(a: &Analysis, name: string) -> Set[string]
+    var seen: Set[string] = set()
+
+    a.tables.members.func_substs.get(name) match
+        Some(subst) ->
+            for b in subst
+                made_of(&seen, b.ty)
+        None -> ()
+
+    seen
+end substituted_types
+
+// A struct's fields and an enum's payloads are followed once per declaration, which is what ends
+// the walk at a type that holds itself; type arguments are followed every time, being finite.
+private made_of(seen: *Set[string], t: Type)
+    t match
+        Struct(d) ->
+            each_made_of(seen, d.targs)
+
+            if seen.has(d.base) then return
+
+            seen.add(d.base)
+
+            for item in d.fields
+                made_of(seen, item.1)
+        Enum(d) ->
+            each_made_of(seen, d.targs)
+
+            if seen.has(d.base) then return
+
+            seen.add(d.base)
+
+            for v in d.variants
+                for item in v.fields
+                    made_of(seen, item.1)
+        Ptr(inner, _, _) -> made_of(seen, *inner)
+        Volatile(inner) -> made_of(seen, *inner)
+        Ref(inner, _, _) -> made_of(seen, *inner)
+        Weak(inner) -> made_of(seen, *inner)
+        Array(_, elem, _) -> made_of(seen, *elem)
+        Vector(_, elem, _) -> made_of(seen, *elem)
+        Slice(elem, _) -> made_of(seen, *elem)
+        Pack(elems) -> each_made_of(seen, elems)
+        Results(parts) ->
+            for item in parts.fields
+                made_of(seen, item.1)
+        _ -> ()
+end made_of
+
+private each_made_of(seen: *Set[string], ts: Buf[Type])
+    for item in ts
+        made_of(seen, item)
 
 // Whether a function is a `@test` or a hook, which no build but a test build keeps.
 private drops_with_the_tests(a: &Analysis, name: string) -> bool = a.tables.funcs.get(name) match
     Some(found) -> found.decl.test.is_some() || found.decl.hook.is_some()
     None -> false
 
-private test_scope_one(a: &Analysis, scope: Scope, said: &Skipped, test_only: Set[string], e: TExpr)
+private test_scope_one(a: &Analysis, scope: Scope, said: &Skipped, test_only: Set[string],
+                       given: Set[string], e: TExpr)
     val key = test_scope_named(test_only, e)
 
     if key.is_none() || said.covers(e.span) then return
+
+    // **A construction of a type the instantiation was handed names nothing** (`substituted_types`):
+    // the test that made the instantiation at it wrote the name. A call, an address and a read are
+    // still reported, being names the generic spelled whatever it was made at.
+    if is_construction(e) && given.has(key.unwrap()) then return
 
     // An instantiation is reported as the declaration it was made from, which is the name a reader
     // wrote.
@@ -275,6 +342,11 @@ private test_scope_named(test_only: Set[string], e: TExpr) -> Option[string] = *
     TStructNew(decl, _) -> reportable_test_name(test_only, decl.base)
     TEnumNew(Enum(decl), _, _) -> reportable_test_name(test_only, decl.base)
     _ -> None
+
+private is_construction(e: TExpr) -> bool = *e.kind match
+    TStructNew(_, _) -> true
+    TEnumNew(_, _, _) -> true
+    _ -> false
 
 // A list of names as a set, for a pass that asks whether a name is in it once per node or per
 // function; the list stays where it is wherever its order is what gets written out.
