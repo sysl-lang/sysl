@@ -1729,6 +1729,14 @@ probe_bumps() =
     assert_eq(Probe(0).twice(), 82)
 ```
 
+**A test that makes a shipping generic at one of the file's types names that type; the generic does
+not.** What the generic builds through its type parameter (`T::Make(p)`), and a value it reads from
+the type's annotations (a field's `@default(Shade.Dark)`), were handed to it by the test, so
+`sysl.encoding.json`'s `from_json[Probe]` decodes a type the file declares. What the generic spells
+itself is still refused: a call of the file's helper or a type written out whatever it was made
+at, and a construction by name in every instantiation shipping code makes. The same holds of a
+`@test_only` type.
+
 **A `@tests` file of declarations and bindings is never where a program starts**, even a root file
 with no `module` header: no build but `sysl test` keeps it, so it cannot be the body a script runs.
 Its `var`s are the module's storage, and a test reading one is a test like any other:
