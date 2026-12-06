@@ -1,7 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.container.{Set, set}
+import sysl.container.{Map, map, Set, set}
 
 // **A function answering an aggregate from more than one place answers it from ONE block, through a
 // slot.**
@@ -24,10 +24,11 @@ import sysl.container.{Set, set}
 // `ret` is its own (or a `phi` of calls right before the `ret`), and behind the join it stays a
 // call, so `(c) -> if k(c)? then t(c) else f(c)` would keep a frame per level of a recursion running
 // through it. A function with one value-returning `ret` left, or answering a scalar, is left as it
-// was.
-join_returns(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
-    if blocks.is_empty() then return blocks
+// was. Before any of that, an arm answering a call returns it itself (`return_call_answers`).
+join_returns(e: *Emit, given: Buf[IrBlock]) -> Buf[IrBlock]
+    if given.is_empty() then return given
 
+    val blocks = return_call_answers(given)
     val calls = call_answers(blocks)
     var ty: Option[LType] = None
     var joinable = 0
@@ -123,6 +124,102 @@ private call_answers(blocks: Buf[IrBlock]) -> Set[string]
 
     out
 end call_answers
+
+// **An arm whose value is a call answers the function with that call's own `ret`** where the call
+// is the function's last act -- `if c then t(n) else f(n)`, a `match` arm, a nested `if` in an arm,
+// as a function's body or a `return`'s value. The arm stores the call's result into the form's slot
+// and branches to where the arms meet, which loads the slot and returns it; LLVM splits the slot into
+// fields, so the backend sees `extractvalue`s, `phi`s and `insertvalue`s between the call and the
+// `ret`, never the `call; ret` pair it turns into a jump, and a mutual recursion through such arms
+// keeps a frame per level.
+//
+// So where every block from the arm's branch to a `ret` does nothing but carry the call's value --
+// load it from a slot of this function's own, store it into another, branch on, and return it --
+// the arm returns the call's result itself and branches nowhere. Nothing observable is skipped: the
+// stores it no longer makes are into the function's own stack slots, read only on that path. Any
+// other instruction on the way -- a release, a destructor, a trace, an `ensures`, a `defer`'s work --
+// is work after the call, so the call is not in tail position and the arm is left as it was.
+private return_call_answers(blocks: Buf[IrBlock]) -> Buf[IrBlock]
+    var slots: Set[string] = set()
+    var at: Map[string, usize] = map()
+
+    for i in 0..<blocks.len()
+        at.put(blocks[i].label, i)
+
+        for inst in blocks[i].instrs
+            inst match
+                InAlloca(VReg(n), _, _) -> slots.add(n)
+                _ -> ()
+
+    var out: Buf[IrBlock] = buf()
+
+    for b in blocks
+        out.push(answered_by_call(b, blocks, at, slots).unwrap_or(b))
+
+    out
+end return_call_answers
+
+// The block rewritten to return its call's result, where it ends in a call, the store of the result
+// into a slot and a branch that leads only to that slot's value being returned.
+private answered_by_call(b: IrBlock, blocks: Buf[IrBlock], at: Map[string, usize],
+                         slots: Set[string]) -> Option[IrBlock]
+    val n = b.instrs.len()
+
+    if n < 2 then return None
+
+    val next = b.terminator match
+        Some(InBr(l)) -> l
+        _ -> return None
+
+    (b.instrs[n - 2], b.instrs[n - 1]) match
+        (InCall(Some(VReg(d)), rt, _, _, _, _, _, false), InStore(st, VReg(v), VReg(s), AccPlain, _)) ->
+            if d != v || !slots.has(s) || l_render(st) != l_render(rt) then return None
+            if !carries_to_ret(blocks, at, slots, next, s, d, l_render(rt)) then return None
+
+            var instrs: Buf[Inst] = buf()
+
+            for i in 0..<n - 1
+                instrs.push(b.instrs[i])
+
+            Some(IrBlock(b.label, instrs, Some(InRet(Some(rt), Some(VReg(d))))))
+        _ -> None
+end answered_by_call
+
+// Whether control entering `label` with the call's result `d` held in `slot` does nothing but return
+// it: each block on the way only loads it from a slot holding it, stores a copy of it into another
+// slot of the function's own, and branches on, until a `ret` of it. A path longer than a nesting
+// deep enough for any source is given up on, which also ends a cycle.
+private carries_to_ret(blocks: Buf[IrBlock], at: Map[string, usize], slots: Set[string],
+                       label: string, slot: string, d: string, ty: string) -> bool
+    var held: Set[string] = set()
+    var same: Set[string] = set()
+    var l = label
+
+    held.add(slot)
+    same.add(d)
+
+    for _ in 0..<64
+        val b = at.get(l) match
+            Some(i) -> blocks[i]
+            None -> return false
+
+        for inst in b.instrs
+            inst match
+                InLoad(VReg(x), t, VReg(p), AccPlain, _) ->
+                    if !held.has(p) || l_render(t) != ty then return false
+                    same.add(x)
+                InStore(t, VReg(x), VReg(p), AccPlain, _) ->
+                    if !same.has(x) || !slots.has(p) || l_render(t) != ty then return false
+                    held.add(p)
+                _ -> return false
+
+        b.terminator match
+            Some(InBr(to)) -> l = to
+            Some(InRet(Some(t), Some(VReg(x)))) -> return same.has(x) && l_render(t) == ty
+            _ -> return false
+
+    false
+end carries_to_ret
 
 private is_aggregate_ret(t: LType) -> bool = t match
     LNamed(_) | LStruct(_) | LPackedStruct(_) | LArr(_, _) -> true
