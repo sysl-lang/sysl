@@ -1,0 +1,201 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A `become` ends a block the way a `return` does** (`stmt.sysl`'s `trailing_kind`,
+// `expr_flow.sysl`'s `stops`): an `if` or `match` arm ending in one yields `never`, so the arms
+// beside it decide the value's type. Before, such an arm yielded `unit`, and a function answering
+// from `if c then become f(x) else become g(x)` -- or from `if n == 0 then true else become odd(n -
+// 1)` -- was refused with "should return bool, but its body yields unit", which left a chain of
+// mutual calls from an `if` or a `match` no way to ask for the jump the reference promises.
+//
+// The axes: where the `become` stands (both arms of a trailing `if`, one arm beside a value, the arms
+// of a `match`, an expression body, an arm of an `if` bound to a `val` with work after it), what
+// the chain answers (a scalar, a `Result` after a `?` that may fail, a struct), how many functions
+// it runs through (two, three), the generic twin, and the build (`-O0`, where nothing is a jump by
+// luck, the default level and -O2, each a million levels deep). Each `become` rule is still told
+// from an arm: a counted parameter, a different shape. A literal beside a `become` arm still takes
+// the function's result type.
+//
+// Cells skipped: a `become` in a closure body, a method and a `defer`, whose refusals or acceptance
+// do not go through the arm's type (`tests_bnb_byname_become.sysl`, `tests_defer_jumps.sysl`); a
+// unit function, whose arms already agreed.
+
+private bta_main(text: string) -> []const (string, string) = [("main.sysl", text)]
+
+// What a program prints when it is built at `level` and run.
+private bta_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-bta").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end bta_ran
+
+// The program prints `want` at `-O0`, the default level and -O2.
+private bta_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(bta_ran(text, level), want)
+
+@test("both arms of a trailing if answering with become run a million levels deep at every level")
+bta_if_both_arms()
+    bta_everywhere(raw"""
+        even(n: int) -> bool
+            if n == 0 then return true
+
+            if n % 2 == 0 then become odd(n - 1) else become odd(n - 1)
+
+        odd(n: int) -> bool
+            if n == 0 then return false
+
+            if n % 2 == 1 then become even(n - 1) else become even(n - 1)
+
+        print(even(1000000), odd(1000000))
+        """, "true false\n")
+
+@test("an if with a value in one arm and a become in the other answers the value's type")
+bta_if_value_and_become()
+    bta_everywhere(raw"""
+        even(n: int) -> bool = if n == 0 then true else become odd(n - 1)
+
+        odd(n: int) -> bool
+            if n == 0 then false else become even(n - 1)
+
+        print(even(1000000), odd(1000000))
+        """, "true false\n")
+
+@test("the arms of a trailing match answering a struct with become run a million levels deep")
+bta_match_struct()
+    bta_everywhere(raw"""
+        struct P
+            a: int
+            b: int
+
+        even(n: int) -> P
+            n match
+                0 -> P(1, 0)
+                _ -> become odd(n - 1)
+
+        odd(n: int) -> P
+            n match
+                0 -> P(0, 1)
+                1 -> become even(0)
+                _ -> become even(n - 1)
+
+        print(even(1000000).a, odd(1000000).b, odd(999999).a)
+        """, "1 1 1\n")
+
+@test("three functions answering a Result after a '?' from if and match arms with become")
+bta_three_result()
+    bta_everywhere(raw"""
+        check(n: int) -> Result[bool, string] = if n < 0 then Err("neg") else Ok(n == 0)
+
+        a(n: int) -> Result[int, string]
+            if check(n)? then Ok(0) else become b(n - 1)
+
+        b(n: int) -> Result[int, string]
+            check(n)? match
+                true -> Ok(1)
+                false -> become c(n - 1)
+
+        c(n: int) -> Result[int, string]
+            if check(n)? then return Ok(2)
+
+            if n % 2 == 0 then become a(n - 1) else become a(n - 1)
+
+        print(a(999999).unwrap(), a(1000000).unwrap(), a(1000001).unwrap(), a(-1).is_err())
+        """, "0 1 2 true\n")
+
+@test("generic functions answering with become from an if arm, instantiated twice")
+bta_generic()
+    bta_everywhere(raw"""
+        ev[T: Integer](n: T) -> bool
+            if n == 0 then true else become od(n - 1)
+
+        od[T: Integer](n: T) -> bool
+            if n == 0 then false else become ev(n - 1)
+
+        print(ev(1000000), od(1000000i64))
+        """, "true false\n")
+
+@test("a become in an arm of an if bound to a val leaves the function; the other arm's value goes on")
+bta_val_bound()
+    bta_everywhere(raw"""
+        g(n: int) -> int = n * 10
+
+        f(n: int) -> int
+            val x = if n > 5 then become g(n) else 3
+
+            x + 1
+
+        print(f(7), f(2))
+        """, "70 4\n")
+
+@test("a literal beside a become arm takes the function's result type")
+bta_literal_beside()
+    bta_everywhere(raw"""
+        down(n: u8) -> u8 = if n == 0 then 200 else become down(n - 1)
+
+        wide(n: i64) -> i64
+            n match
+                0 -> 5000000000
+                _ -> become wide(n - 1)
+
+        print(down(255), wide(3))
+        """, "200 5000000000\n")
+
+@test("a become in an arm is still refused a counted parameter")
+bta_counted_refused()
+    if xvr_no_library() then return
+
+    val said = xvr_ran(bta_main(raw"""
+        struct Node
+            v: int
+
+        f(n: &Node, c: bool) -> int
+            if c then 0 else become g(n, c)
+
+        g(n: &Node, c: bool) -> int = n.v
+
+        print(f(Node(1), false))
+        """))
+
+    assert(said.contains("takes a counted value"), said)
+    assert(!said.contains("yields"), said)
+
+@test("a become in a match arm is still refused a callee of a different shape")
+bta_shape_refused()
+    if xvr_no_library() then return
+
+    val said = xvr_ran(bta_main(raw"""
+        f(n: int) -> int
+            n match
+                0 -> 0
+                _ -> become g(n, 1)
+
+        g(a: int, b: int) -> int = a + b
+
+        print(f(1))
+        """))
+
+    assert(said.contains("a frame can only be replaced by one of the same shape"), said)
+    assert(!said.contains("yields"), said)
