@@ -39,7 +39,7 @@ end module_of_unit
 // package layer decides what a written path means by asking which paths lead anywhere -- and a
 // table that is still filling would answer a path that is there with a no.
 scope_of_unit(a: &Analysis, p: Program) -> Scope =
-    Scope(module_of_unit(p), gather_imports(a, p), p.src, p.pkg)
+    Scope(module_of_unit(p), gather_imports(a, p), p.src, p.pkg, scaffold_of(p))
 
 // What a file's `import` clauses bring into scope, together with the auto-import every file gets.
 //
@@ -160,12 +160,11 @@ end joined
 hoist_units(a: &Analysis, units: Buf[Program])
     var scopes: Buf[Scope] = buf()
 
-    // Which files said `@tests`, recorded before anything is registered: what a `@tests` file
-    // declares is scaffolding, and that is asked of every declaration below.
+    // The types every file of scaffolding declares, recorded before anything is registered: an
+    // `impl` in one is asked of them below. A file's lifted `@test_only` declarations are filed under
+    // the file they were written in, which no `@tests` file shares.
     for item in units
-        if item.test_only
-            a.tables.test_only_files.add(item.src.name)
-            note_test_file_types(a, item)
+        if item.test_only then note_test_file_types(a, item)
 
     // **Every module name is registered before a single scope is built**, because a scope reads its
     // file's import paths through the package layer and that layer asks which paths lead anywhere.
@@ -201,7 +200,7 @@ hoist_units(a: &Analysis, units: Buf[Program])
     // one mistake from two places.
     for i in 0..<units.len()
         val body = units[i].body
-        val is_entry = a.tables.entry_src != "" && units[i].src.name == a.tables.entry_src
+        val is_entry = a.tables.entry_src != "" && units[i].src.name == a.tables.entry_src && !units[i].lifted
 
         for item in body
             if is_entry && entry_binding(item) &&
@@ -218,7 +217,7 @@ hoist_units(a: &Analysis, units: Buf[Program])
     // depend on the order the files arrived in.
     for i in 0..<units.len()
         val body = units[i].body
-        val is_entry = a.tables.entry_src != "" && units[i].src.name == a.tables.entry_src
+        val is_entry = a.tables.entry_src != "" && units[i].src.name == a.tables.entry_src && !units[i].lifted
 
         for item in body
             if is_entry && !belongs_to_module(item, a.tables.entry_captures) then continue
@@ -227,7 +226,7 @@ hoist_units(a: &Analysis, units: Buf[Program])
 
     for i in 0..<units.len()
         val body = units[i].body
-        val is_entry = a.tables.entry_src != "" && units[i].src.name == a.tables.entry_src
+        val is_entry = a.tables.entry_src != "" && units[i].src.name == a.tables.entry_src && !units[i].lifted
 
         for j in 0..<body.len()
             // The entry file is a body, so what it declares is that body's unless it has no
@@ -356,7 +355,13 @@ hoist_stmt(a: &Analysis, scope: Scope, s: Stmt)
         // disagree with. Refused rather than registered, so nothing is analyzed against an answer
         // that will not be there.
         ImplDecl(d) ->
-            if test_only_file(a, scope.src.name) && !impl_subject_local(a, scope.src.name, d)
+            if scope.scaffold == TestOnly && !impl_subject_local(a, scope.src.name, d)
+                a.fault(scope, s.span, "a '@test_only' 'impl' block has to be for a type declared " +
+                        s"'@test_only' in its file, or of a trait declared so, and ${test_only_impl_subject(d)} — a test " +
+                        "build would keep this block and every other build would drop it, so a trait " +
+                        "would answer one way while the tests ran and another way in the program that " +
+                        "ships. Drop the '@test_only', or declare a type for the tests beside it")
+            elif scope.scaffold == TestsFile && !impl_subject_local(a, scope.src.name, d)
                 a.fault(scope, s.span, "an 'impl' block in a file that said '@tests' has to be for " +
                         s"a type that file declares, or of a trait that file declares, and ${impl_subject(d)} — a test build would keep " +
                         "this block and every other build would drop it, so a trait would answer one " +
@@ -790,7 +795,7 @@ private hoist_type_name(a: &Analysis, scope: Scope, span: Span, name: string, vi
     record_access(a, scope, span, key, vis)
     record_members_access(a, scope, key, name, vis, kind)
 
-    if test_only_file(a, scope.src.name) then note_test_only(a, key)
+    if is_scaffold(scope) then note_test_only(a, key)
 
 // Refuses a type whose module and name together spell a module the program also has.
 //
@@ -859,7 +864,7 @@ private hoist_value(a: &Analysis, scope: Scope, span: Span, name: string, typ: O
                             copies == MainThreadOnly, link, needs, export))
     record_access(a, scope, span, key, vis)
 
-    if test_only_file(a, scope.src.name) then note_test_only(a, key)
+    if is_scaffold(scope) then note_test_only(a, key)
 
 // What a second declaration of a value name is told. **The same kind twice is one declaration
 // written twice**, and says only that; **two kinds are two different things** contending for one
@@ -1418,7 +1423,7 @@ private hoist_func(a: &Analysis, scope: Scope, span: Span, d: FuncDecl)
     check_signature_rules(a, scope, span, d.name, d.params, d.ret_type, d.variadic, false)
     check_pack_spellings(a, scope, span, d.tparams, d.tpacks, d.tvalues, d.params, d.ret_type)
 
-    if test_only_file(a, scope.src.name) then note_test_only(a, key)
+    if is_scaffold(scope) then note_test_only(a, key)
 
     if d.test.is_some() then runner_signature(a, scope, d.test.unwrap().span, d, "test")
 
@@ -1753,6 +1758,15 @@ private note_test_file_types(a: &Analysis, unit: Program)
         if name != "" then a.tables.test_file_types.push(s"${unit.src.name}\0$name")
 end note_test_file_types
 
+// What a `@test_only` `impl` is for, said as the reason it is not a type marked so in its file.
+private test_only_impl_subject(d: ImplDecl) -> string = *d.for_type.kind match
+    NamedType(name, _) ->
+        if holds_string(d.tparams, name)
+            s"'$name' is a parameter of the block, which stands for every type at once"
+        else
+            s"'$name' is not"
+    _ -> "the type this one is for is not"
+
 // What an `impl` is for, said as the reason it is not a type its `@tests` file declares.
 private impl_subject(d: ImplDecl) -> string = *d.for_type.kind match
     NamedType(name, _) ->
@@ -1775,12 +1789,8 @@ private impl_subject_local(a: &Analysis, src: string, d: ImplDecl) -> bool
         _ -> false
 end impl_subject_local
 
-// Whether the file a scope belongs to said `@tests`, so that what it declares is the module's tests'
-// and no build but a test build keeps it.
-// Whether a file is one that said `@tests`, which is what makes everything it declares scaffolding.
-test_only_file(a: &Analysis, name: string) -> bool = a.tables.test_only_files.has(name)
-
-// A key a `@tests` file declared, kept in order and asked of by set.
+// A key scaffolding declared -- a `@tests` file or a `@test_only` declaration -- kept in order and
+// asked of by set.
 note_test_only(a: &Analysis, key: string)
     a.tables.test_only.push(key)
     a.tables.test_only_keys.add(key)

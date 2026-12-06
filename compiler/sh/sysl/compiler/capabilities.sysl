@@ -393,7 +393,7 @@ record_capabilities(a: &Analysis, units: Buf[Program])
         // **Each `@tests` file states what its own bodies need**, filed under the file: one file's
         // `@requires(heap)` asks nothing of another's, and nothing repeats another file's needs.
         for unit in units
-            if module_of_unit(unit) == module_name && unit.test_only
+            if module_of_unit(unit) == module_name && unit.test_only && !unit.lifted
                 record_module_tests(a, module_name, tests_file_key(module_name, unit.src.name), unit)
 end record_capabilities
 
@@ -405,9 +405,10 @@ private first_file_of(units: Buf[Program], module_name: string, tests: bool) -> 
 end first_file_of
 
 // The key a body's tests' set is filed under: its `@tests` file's own where it was written in one,
-// and the module's where it is a `@test` or hook written beside what it tests.
+// and the module's where it is a `@test`, a hook or a `@test_only` declaration written beside what it
+// tests.
 tests_key(a: &Analysis, module_name: string, scope: Scope) -> string =
-    if test_only_file(a, scope.src.name) then tests_file_key(module_name, scope.src.name)
+    if scope.scaffold == TestsFile then tests_file_key(module_name, scope.src.name)
     else module_name
 
 private tests_file_key(module_name: string, file: string) -> string = s"$module_name\t$file"
@@ -603,7 +604,7 @@ enter_reaching(a: &Analysis, d: FuncDecl) -> (Buf[string], bool)
     val saved = (a.tables.reaching_needs, a.tables.reaching_test)
 
     a.tables.reaching_needs = covered_by(d.needs)
-    a.tables.reaching_test = d.test.is_some()
+    a.tables.reaching_test = d.test.is_some() || d.hook.is_some()
     saved
 end enter_reaching
 
@@ -829,7 +830,7 @@ check_decl_capabilities(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtable
             // The file rather than the emitted name, for the reason `no_alloc.sysl` gives: an
             // instantiation of a generic declared in a `@tests` file is filed under a name that file
             // never recorded. A `@test` written beside what it tests is scaffolding too.
-            val scaffolding = test_only_file(a, scope.src.name) || holds_string(a.tables.test_bodies, f.name)
+            val scaffolding = is_scaffold(scope) || holds_string(a.tables.test_bodies, f.name)
 
             if !lacks(a, scope, module_name, cap, scaffolding) then continue
 
@@ -1256,7 +1257,7 @@ private note_call_refs(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables
         if a.tables.members.func_origin.has(f.name) then continue
 
         val scope = func_home(a, f.name)
-        val scaffolding = test_only_file(a, scope.src.name) || a.tables.test_only_keys.has(f.name)
+        val scaffolding = is_scaffold(scope) || a.tables.test_only_keys.has(f.name)
         var calls: Buf[(string, Span)] = buf()
         val sink = &calls
 

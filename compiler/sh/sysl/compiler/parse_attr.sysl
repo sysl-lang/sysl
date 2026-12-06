@@ -294,7 +294,7 @@ builtin_attr_word(w: string) -> bool
                  "noinline", "inline", "cold", "thread_local", "abandons", "per_cpu", "main_thread",
                  "pinned", "pins", "unique", "relocates", "views", "consumes", "blocks", "scoped", "bounded", "joined",
                  "strict_fp", "reassociate", "checked", "track_caller", "returns_twice", "renamed", "removed",
-                 "unchecked", "extensions", "frame_limit", "stack"]
+                 "unchecked", "extensions", "frame_limit", "stack", "test_only"]
         if word == w then return true
 
     false
@@ -414,6 +414,9 @@ parse_attribute(p: *Parser) -> Option[Attr]
     p.bump()
 
     if word == "test" then return Some(Test(parse_test_attr(p, at)))
+
+    // `@test_only` takes none: a declaration is kept by `sysl test` alone or it is not.
+    if word == "test_only" then return no_inlining_args(p, TestOnlyMark, "a declaration is kept by 'sysl test' alone or by every build, and this says the first")
     if word == "setup" then return Some(hook_attr(p, at, Setup))
     if word == "teardown" then return Some(hook_attr(p, at, Teardown))
     if word == "setup_all" then return Some(hook_attr(p, at, SetupAll))
@@ -1325,8 +1328,64 @@ end names_pointer_param
 // that cannot carry one is answered with a sentence about what the annotation marks rather than
 // with the grammar's complaint about the form it went on to try.
 private parse_attributed_decl(p: *Parser, start: Span) -> Stmt
-    val attrs = parse_attr_list(p)
+    val written = parse_attr_list(p)
 
+    if !any_is(written, "test_only") then return parse_attributed_rest(p, start, written)
+
+    // **`@test_only` is about which builds keep the declaration, not about the declaration**, so it
+    // comes off the list and what is under it is read exactly as it would be without it: the other
+    // annotations above it, or none.
+    var attrs: Buf[Attr] = buf()
+
+    for item in written
+        if attr_word(item) != "test_only" then attrs.push(item)
+
+    val inner = if attrs.is_empty() then parse_stmt(p) else parse_attributed_rest(p, start, attrs)
+
+    test_only_decl(p, start, inner)
+end parse_attributed_decl
+
+// The declaration under a `@test_only`, marked -- or refused, where it is something a build cannot
+// drop on its own or something every build but `sysl test` drops already.
+private test_only_decl(p: *Parser, start: Span, inner: Stmt) -> Stmt
+    val span = start.to(inner.span)
+
+    val refusal = *inner.kind match
+        Bad -> ""
+        FuncDecl(d) -> test_only_runner_refusal(d)
+        StructDecl(_) -> ""
+        EnumDecl(_) -> ""
+        TraitDecl(_) -> ""
+        ImplDecl(_) -> ""
+        TypeDecl(_) -> ""
+        ConstDecl(_, _, _, _, _) -> ""
+        ValDecl(_, _, _, _, _, _, _, _) -> ""
+        VarDecl(_, _, _, _, _, _, _, _) -> ""
+        MultiDecl(_, _, _, _) -> ""
+        PatternDecl(_, _, _, _, _) -> ""
+        CopiedDecl(_, _) -> ""
+        StaticDecl(_) -> ""
+        _ -> "'@test_only' marks a declaration the module's tests use — a function, a struct, an enum, a trait, an 'impl', a 'type', or a module 'val', 'var' or 'const' — and keeps it out of every build but 'sysl test'; this is none of those"
+
+    if refusal != ""
+        p.fault(start, refusal)
+        return stmt(span, Bad)
+    end if
+
+    stmt(span, TestOnlyDecl(inner))
+end test_only_decl
+
+// A `@test` or a hook under `@test_only`, refused as saying one thing twice; anything else, nothing.
+private test_only_runner_refusal(d: FuncDecl) -> string
+    if d.test.is_some() then
+        return "'@test_only' above a '@test' says what '@test' already does — every build but 'sysl test' drops a test, so write '@test' alone"
+
+    d.hook match
+        Some(h) -> s"'@test_only' above '@${hook_word(h.kind)}' says what the hook already does — every build but 'sysl test' drops a test hook, so write the hook alone"
+        None -> ""
+end test_only_runner_refusal
+
+private parse_attributed_rest(p: *Parser, start: Span, attrs: Buf[Attr]) -> Stmt
     refuse_impossible_pairs(p, attrs)
 
     val vis = parse_visibility(p)
@@ -1491,7 +1550,7 @@ private parse_attributed_decl(p: *Parser, start: Span) -> Stmt
 
     skip_line(p)
     stmt(start.to(p.just_taken()), Bad)
-end parse_attributed_decl
+end parse_attributed_rest
 
 // **A declaration's extent begins at its first annotation**, whatever kind of declaration the
 // annotations turned out to be about -- a struct, an `extern`, a `type` or a binding as much as a

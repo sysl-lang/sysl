@@ -471,7 +471,7 @@ end resolve_ref
 // module's own terms, as `type_reflect.sysl`'s `library_type` reads the types its answers are made
 // of, so the program's imports and its own names have no say in it.
 count_kind_type(a: &Analysis) -> Type =
-    resolve_type(a, Scope("sysl", no_imports(), source_of("", ""), no_packaging()),
+    resolve_type(a, Scope("sysl", no_imports(), source_of("", ""), no_packaging(), Ships),
                  named_type(span_zero(), "sysl.CountKind"), no_bindings())
 
 // Whether a type is the one a count parameter's argument has.
@@ -1400,6 +1400,17 @@ end fits_i32
 //
 // `sigil` is the mode the name was written behind -- `&`, `*` or `weak`, the only place a trait
 // stands where a type does -- and empty where it was written bare.
+// **Only test code may name a type scaffolding declares** -- a `@tests` file's or a `@test_only` one:
+// every build but `sysl test` drops it, so a signature, a field or a local of shipping code naming it
+// would name nothing there. Test code is scaffolding's own declarations and a `@test` or hook's body.
+// A scope with no file is the compiler's own reading of something already declared.
+private refuse_test_only_type(a: &Analysis, scope: Scope, span: Span, key: string)
+    if !a.tables.test_only_keys.has(key) || is_scaffold(scope) || a.tables.reaching_test then return
+    if scope.src.name == "" then return
+
+    a.fault(scope, span, test_only_named_refusal(qualified_name(key), declared_test_only(a, key)))
+end refuse_test_only_type
+
 private resolve_named(a: &Analysis, scope: Scope, span: Span, name: string, args: Buf[TypeRef],
                       subst: Buf[Binding], sigil: string) -> Type
     val behind_a_mode = sigil != ""
@@ -1503,6 +1514,8 @@ private resolve_named(a: &Analysis, scope: Scope, span: Span, name: string, args
         else a.fault(scope, span, s"unknown type '$name'")
 
         return Unknown
+
+    refuse_test_only_type(a, scope, span, key.unwrap())
 
     // **An argument that binds an associated type by name is not a type argument**, so it is taken
     // out before the arity is counted: `Keyed[int, Item = int]` applies one argument and binds one

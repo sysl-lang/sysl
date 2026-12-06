@@ -1,0 +1,54 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// `@test_only` -- a declaration kept for the module's tests (`reference/attributes.md § @test_only`).
+//
+// **Every build but `sysl test` drops it with the tests**, after the parse and before analysis
+// (`without_tests`, `handed_source`), so what reaches the analysis carries one only in a test build.
+// There each file's marked declarations are **lifted into a file of scaffolding of their own** --
+// the same source, so its `private` names are the file's, marked `lifted` beside `test_only` -- and
+// from then on everything a `@tests` file is held to and allowed holds of them: only test code may
+// name them, an `impl` among them is for a type or of a trait marked with them, and the capability
+// check reads them as scaffolding. What tells the two kinds of scaffolding apart is the scope's
+// `Scaffold`: lifted declarations answer to their module's clause less the allocator, as a `@test`
+// written beside what it tests does, where a `@tests` file states its own.
+
+// The units, each followed by its `@test_only` declarations as a lifted file where it has any.
+lift_test_only(units: Buf[Program]) -> Buf[Program]
+    var out: Buf[Program] = buf()
+
+    for unit in units
+        var kept: Buf[Stmt] = buf()
+        var marked: Buf[Stmt] = buf()
+
+        for s in unit.body
+            *s.kind match
+                TestOnlyDecl(inner) -> marked.push(Stmt(s.span, inner.kind))
+                _ -> kept.push(s)
+
+        if marked.is_empty()
+            out.push(unit)
+            continue
+        end if
+
+        var shipping = unit
+
+        shipping.body = kept
+        out.push(shipping)
+
+        // The header's clauses are the module's, which the lifted declarations answer to through
+        // the module rather than as a `@tests` file's own; its links are the file's, linked once.
+        var lifted = unit
+
+        lifted.body = marked
+        lifted.test_only = true
+        lifted.lifted = true
+        lifted.capabilities = buf()
+        lifted.links = buf()
+        lifted.includes = buf()
+        lifted.docs = buf()
+        out.push(lifted)
+
+    out
+end lift_test_only

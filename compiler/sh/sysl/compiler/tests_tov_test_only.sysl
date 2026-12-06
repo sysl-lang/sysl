@@ -1,0 +1,372 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{read_text, remove_dir_all}
+import sysl.process.capture
+
+// `@test_only` (`reference/attributes.md § @test_only`): any top-level declaration -- a function, a
+// struct, an enum, a trait, an `impl`, a `type`, a module `val`, `var` or `const` -- kept by `sysl
+// test` alone and dropped with the tests by every other build, before analysis. Only test code may
+// name it: a `@test`, a hook, another `@test_only` declaration or a `@tests` file. Each kind is used
+// from a test, and each way shipping code can name one is refused.
+//
+// Cells skipped: a dev dependency imported by a `@test_only` body is the block import a `@test`
+// already makes (`tests_ddp_dev_deps.sysl`), and is shown dropped here by a block import of a module
+// nothing provides; bare metal, since nothing a test build keeps is emitted for a board.
+
+private tov_ready() -> bool = std_root().is_ok() && clang_available()
+
+private tov_files(files: [](string, string)) -> Buf[(string, string)]
+    var b: Buf[(string, string)] = buf()
+
+    for i in 0..<files.len
+        b.push(files[i])
+
+    b
+end tov_files
+
+// What `sysl test` answers and says for a tree of these files.
+private tov_test(files: [](string, string)) -> (int, string)
+    val root = lbr_project(tov_files(files))
+    val ran = lbr_cli(["sysl", "test", root])
+
+    remove_dir_all(root).unwrap_or(())
+    ran
+end tov_test
+
+// What `sysl build` says for a tree of these files, and what the program it built printed.
+private tov_built(files: [](string, string)) -> (int, string)
+    val root = lbr_project(tov_files(files))
+    val exe = s"$root/built"
+    val built = lbr_cli(["sysl", "build", root, "-o", exe])
+
+    if built.0 != 0
+        remove_dir_all(root).unwrap_or(())
+        return built
+    end if
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> (1, "the program that was built could not be run")
+        Ok(out) -> (if out.status.ok() then 0 else 1, out.text)
+end tov_built
+
+private tov_passes(files: [](string, string))
+    val (code, said) = tov_test(files)
+
+    // The runner's own report goes to the terminal rather than through `say`; its status is what
+    // tells a failed test from a passed one.
+    assert_eq(code, 0, said)
+
+private tov_refused(files: [](string, string), wanted: string)
+    val (code, said) = tov_test(files)
+
+    assert(code != 0, said)
+    assert(said.contains(wanted), said)
+
+private tov_named(name: string) -> string =
+    s"error: '$name' is declared '@test_only', so it is there for the module's tests and no build " +
+    "but 'sysl test' keeps it — only a '@test' function, a test hook, another '@test_only' " +
+    "declaration or a '@tests' file may name it"
+
+// -- every kind, used from a test ------------------------------------------------------------------
+
+private val tov_every_kind: string =
+    "module m\n\n" +
+    "twice(n: int) -> int = n * 2\n\n" +
+    "@test_only\nhelper() -> int = 21\n\n" +
+    "@test_only\nstruct Probe\n    n: int\n\n    bumped(self) -> int = helper() + self.n\n\n" +
+    "@test_only\nenum Shade\n    Light\n    Dark\n\n" +
+    "@test_only\ntrait Sized\n    size(self) -> int\n\n" +
+    "@test_only\nimpl Sized for Probe\n    size(self) -> int = self.n\n\n" +
+    "@test_only\nimpl Probe\n    tripled(self) -> int = self.n * 3\n\n" +
+    "@test_only\ntype Count = int\n\n" +
+    "@test_only\nval answer = 42\n\n" +
+    "@test_only\nconst LIMIT: int = 7\n\n" +
+    "@test_only\nvar calls = 0\n\n" +
+    "@test\nevery_kind() =\n" +
+    "    assert_eq(twice(helper()), 42)\n" +
+    "    assert_eq(Probe(1).bumped(), 22)\n" +
+    "    assert(Shade.Dark != Shade.Light)\n" +
+    "    val s: &Sized = Probe(5)\n" +
+    "    assert_eq(s.size(), 5)\n" +
+    "    assert_eq(Probe(2).tripled(), 6)\n" +
+    "    val c: Count = 3\n" +
+    "    assert_eq(c + answer + LIMIT, 52)\n" +
+    "    calls += 1\n" +
+    "    assert_eq(calls, 1)\n"
+
+@test("every kind of declaration marked '@test_only' is kept by 'sysl test' and used from a '@test'")
+tov_every_kind_from_a_test()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", tov_every_kind)])
+
+@test("and the same file builds as a library, every marked declaration dropped")
+tov_every_kind_dropped_by_build_lib()
+    if !tov_ready() then return
+
+    val root = lbr_project(tov_files([("m/m.sysl", tov_every_kind)]))
+    val got = lbr_cli(["sysl", "build-lib", root])
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, 0, got.1)
+
+// -- shipping code naming one is refused -----------------------------------------------------------
+
+@test("a shipping call of a '@test_only' function is refused by name")
+tov_a_shipping_call()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nhelper() -> int = 1\n\nuses() -> int = helper()\n")],
+                tov_named("m.helper"))
+
+@test("a shipping signature naming a '@test_only' struct is refused by name")
+tov_a_shipping_type_use()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nstruct Probe\n    n: int\n\n" +
+                              "uses(p: Probe) -> int = 1\n")],
+                tov_named("m.Probe"))
+
+@test("so is a shipping struct's field of one, and a local's annotation")
+tov_a_shipping_field_and_local()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nenum Shade\n    Light\n    Dark\n\n" +
+                              "struct Holder\n    s: Shade\n")],
+                tov_named("m.Shade"))
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\ntype Count = int\n\n" +
+                              "uses() -> int =\n    val c: Count = 1\n    c\n")],
+                tov_named("m.Count"))
+
+@test("a shipping construction of a '@test_only' struct is refused by name")
+tov_a_shipping_construction()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nstruct Probe\n    n: int\n\n" +
+                              "uses() -> int = Probe(1).n\n")],
+                "'m.Probe' is declared '@test_only'")
+
+@test("a shipping read of a '@test_only' 'val' and of a 'var' is refused by name")
+tov_a_shipping_read()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nval answer = 42\n\nuses() -> int = answer\n")],
+                tov_named("m.answer"))
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nvar calls = 0\n\nuses() -> int = calls\n")],
+                tov_named("m.calls"))
+
+@test("a shipping use of a '@test_only' 'const' is refused by name")
+tov_a_shipping_const()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nconst LIMIT: int = 7\n\nuses() -> int = LIMIT\n")],
+                "'m.LIMIT' is declared '@test_only'")
+
+@test("a shipping call of a method a '@test_only' 'impl' gives a shipping type is refused")
+tov_a_shipping_method_of_a_test_only_impl()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\ntrait Near\n    near(self, o: int) -> bool\n\n" +
+                              "@test_only\nimpl Near for int\n    near(self, o: int) -> bool = self == o\n\n" +
+                              "uses() -> bool = 3.near(3)\n")],
+                "is declared '@test_only'")
+
+@test("a shipping trait object of a '@test_only' trait is refused by name")
+tov_a_shipping_object_of_a_test_only_trait()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\ntrait Near\n    near(self, o: int) -> bool\n\n" +
+                              "uses(n: &Near) -> bool = n.near(1)\n")],
+                tov_named("m.Near"))
+
+@test("a shipping use of a '@tests' file's type is refused as well, which 'sysl build' could never have built")
+tov_a_shipping_use_of_a_tests_files_type()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\nuses(p: Probe) -> int = 1\n"),
+                 ("m/tests.sysl", "module m\n@tests\n\nstruct Probe\n    n: int\n\n@test\nt() =\n    assert_eq(1, 1)\n")],
+                "error: 'm.Probe' is declared in a file that said '@tests'")
+    // A construction whose type is inferred writes no type name, and is refused as well.
+    tov_refused([("m/m.sysl", "module m\n\nuses() -> int = Probe(1).n\n"),
+                 ("m/tests.sysl", "module m\n@tests\n\nstruct Probe\n    n: int\n\n@test\nt() =\n    assert_eq(1, 1)\n")],
+                "error: 'm.Probe' is declared in a file that said '@tests'")
+// -- test code may name one ------------------------------------------------------------------------
+
+@test("a hook, a '@tests' file and another '@test_only' declaration may name one")
+tov_test_code_may_name_one()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\n@test_only\nstruct Probe\n    n: int\n\n" +
+                             "@test_only\nmade() -> Probe = Probe(4)\n\n" +
+                             "@test_only\nvar seen = 0\n\n" +
+                             "@setup\nbefore() =\n    val p: Probe = made()\n    seen = p.n\n\n" +
+                             "@test\nt() =\n    assert_eq(seen, 4)\n"),
+                ("m/tests.sysl", "module m\n@tests\n\n@test\nfrom_the_file() =\n    val p: Probe = made()\n" +
+                                 "    assert_eq(p.n, 4)\n")])
+
+@test("a library generic a test makes for a scaffolding type may call that type's members")
+tov_library_generic_over_scaffolding()
+    if !tov_ready() then return
+
+    // `assert_eq` reaches `Debug` and `Eq` members of its argument's type from the library's own
+    // bodies, which name no scaffolding themselves.
+    tov_passes([("m/m.sysl", "module m\n\n@test_only\nenum Shade\n    Light\n    Dark\n\n" +
+                             "@test\nt() =\n    assert_eq(Shade.Light, Shade.Light)\n"),
+                ("m/tests.sysl", "module m\n@tests\n\nenum Claim\n    Prints\n    Refuses\n\n" +
+                                 "@test\nu() =\n    assert_eq(Claim.Prints, Claim.Prints)\n")])
+
+@test("a generic '@test_only' helper is instantiated twice by a test")
+tov_a_generic_helper()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\n@test_only\nlarger[T: Ord](a: T, b: T) -> T = if a < b then b else a\n\n" +
+                             "@test\nt() =\n    assert_eq(larger(1, 2), 2)\n    assert_eq(larger(\"a\", \"b\"), \"b\")\n")])
+
+@test("a nested function and a closure inside a '@test_only' function may call another '@test_only' helper")
+tov_nested_and_closure()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\n@test_only\nbase() -> int = 40\n\n" +
+                             "@test_only\nsummed() -> int =\n    inner() -> int = base() + 1\n" +
+                             "    val f = (n: int) -> base() + n\n    inner() + f(1) - 40\n\n" +
+                             "@test\nt() =\n    assert_eq(summed(), 42)\n")])
+
+@test("a private '@test_only' helper is its file's, so a test in that file reaches it and one in another does not")
+tov_private_helper()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\n@test_only\nprivate helper() -> int = 1\n\n" +
+                             "@test\nt() =\n    assert_eq(helper(), 1)\n")])
+
+    val (code, said) = tov_test([("m/m.sysl", "module m\n\n@test_only\nprivate helper() -> int = 1\n"),
+                                 ("m/tests.sysl", "module m\n@tests\n\n@test\nt() =\n    assert_eq(helper(), 1)\n")])
+
+    assert(code != 0, said)
+    assert(said.contains("helper"), said)
+    assert(!said.contains("'@test_only'"), said)
+
+@test("a '@test_only' helper beside code in a '@no_alloc' module may allocate, as a '@test' beside it may")
+tov_beside_no_alloc()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n@no_alloc\n\nadd(a: int, b: int) -> int = a + b\n\n" +
+                             "@test_only\nshown(n: int) -> string = s\"$n\"\n\n" +
+                             "@test\nt() =\n    assert_eq(shown(add(1, 2)), \"3\")\n")])
+
+@test("a hook beside code in a '@no_alloc' module may allocate, as the '@test' it runs before may")
+tov_hook_beside_no_alloc()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n@no_alloc\n\nadd(a: int, b: int) -> int = a + b\n\n" +
+                             "@setup\nbefore() =\n    val s = s\"${add(1, 2)}\"\n    assert_eq(s, \"3\")\n\n" +
+                             "@test\nt() =\n    assert_eq(add(1, 2), 3)\n")])
+
+@test("and a function beside the code that allocates is still refused, the test beside it notwithstanding")
+tov_shipping_beside_no_alloc()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n@no_alloc\n\nshown(n: int) -> string = s\"$n\"\n\n" +
+                              "@test\nt() =\n    assert_eq(shown(3), \"3\")\n")],
+                "error: the string a value renders as needs an allocator, and this module declared '@no_alloc'")
+
+@test("and in a '@no_os' module it is held to the module's clause, as a '@test' beside the code is")
+tov_beside_no_os()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n@no_os\n\n" +
+                              "@test_only\nwhich() -> u32 =\n    import sysl.process.pid\n    pid()\n\n" +
+                              "@test\nt() =\n    assert(which() > 0)\n")],
+                "this reaches 'sysl.process', which requires 'os', and 'm' declared 'no os'")
+
+@test("a script's '@test_only' helper is the module's, used by a test and left out of the run")
+tov_in_a_script()
+    if !tov_ready() then return
+
+    val script = "print(\"ran\")\n\n@test_only\nhelper() -> int = 2\n\n@test\nt() =\n    assert_eq(helper(), 2)\n"
+
+    tov_passes([("main.sysl", script)])
+    assert_eq(tov_built([("main.sysl", script)]), (0, "ran\n"))
+
+// -- what every other build does not read ----------------------------------------------------------
+
+@test("'sysl build' never analyses a '@test_only' declaration: one naming a type and a module nothing declares builds")
+tov_build_never_reads_one()
+    if !tov_ready() then return
+
+    val main = "main()\n    print(\"built\")\n\n@test_only\nbroken() -> NoSuchType =\n" +
+               "    import sh.sysl.nothing_here\n    nothing_here.go()\n\n" +
+               "@test_only\nstruct Holder\n    x: AlsoMissing\n"
+
+    assert_eq(tov_built([("main.sysl", main)]), (0, "built\n"))
+
+    val (code, said) = tov_test([("main.sysl", main)])
+
+    assert(code != 0, said)
+    assert(said.contains("unknown type 'NoSuchType'"), said)
+
+@test("'sysl doc' documents no '@test_only' declaration")
+tov_doc_leaves_it_out()
+    if !tov_ready() then return
+
+    val root = lbr_project(tov_files([("m/m.sysl", "module m\n\n/** Shipped. */\nshipped() -> int = 1\n\n" +
+                                                   "/** Scaffolding. */\n@test_only\nscaffold() -> int = 2\n")]))
+    val out = s"$root/docs-out"
+    val got = lbr_cli(["sysl", "doc", root, "--out", out])
+    val page = read_text(s"$out/m.md").unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, 0, got.1)
+    assert(page.contains("shipped"), page)
+    assert(!page.contains("scaffold"), page)
+
+// -- what it may not mark --------------------------------------------------------------------------
+
+@test("'@test_only' in a '@tests' file is refused, and says to drop it")
+tov_redundant_in_a_tests_file()
+    if !tov_ready() then return
+
+    tov_refused([("m/tests.sysl", "module m\n@tests\n\n@test_only\nhelper() -> int = 1\n")],
+                "error: '@test_only' in a file that said '@tests' says what the header already does — everything such a file declares is kept by 'sysl test' alone, so drop the '@test_only'")
+
+@test("'@test_only' above a '@test' or a hook is refused as saying it twice")
+tov_above_a_test_or_hook()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\n@test\nt() =\n    assert_eq(1, 1)\n")],
+                "error: '@test_only' above a '@test' says what '@test' already does — every build but 'sysl test' drops a test, so write '@test' alone")
+    tov_refused([("m/m.sysl", "module m\n\n@test_only @setup\nbefore() =\n    ()\n")],
+                "error: '@test_only' above '@setup' says what the hook already does")
+
+@test("'@test_only' inside a body, above an 'import' and with arguments is refused")
+tov_where_it_may_not_stand()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\nf() -> int =\n    @test_only\n    g() -> int = 1\n    g()\n")],
+                "error: '@test_only' marks a declaration at the top of a file")
+    tov_refused([("m/m.sysl", "module m\n\n@test_only\nimport sysl.process.pid\n")],
+                "and keeps it out of every build but 'sysl test'; this is none of those")
+    tov_refused([("m/m.sysl", "module m\n\n@test_only(yes)\nhelper() -> int = 1\n")],
+                "error: '@test_only' takes no arguments")
+
+@test("a '@test_only' 'impl' of a shipping trait for a shipping type is refused, so dispatch is one answer in every build")
+tov_an_impl_for_shipping_types()
+    if !tov_ready() then return
+
+    tov_refused([("m/m.sysl", "module m\n\ntrait Sized\n    size(self) -> int\n\nstruct Box\n    n: int\n\n" +
+                              "@test_only\nimpl Sized for Box\n    size(self) -> int = self.n\n")],
+                "error: a '@test_only' 'impl' block has to be for a type declared '@test_only' in its file, or of a trait declared so, and 'Box' is not")
+
+@test("a '@test_only' 'impl' of a shipping trait for a '@test_only' type answers through the trait in a test")
+tov_an_impl_for_a_test_only_type()
+    if !tov_ready() then return
+
+    tov_passes([("m/m.sysl", "module m\n\ntrait Sized\n    size(self) -> int\n\nmeasured(s: &Sized) -> int = s.size()\n\n" +
+                             "@test_only\nstruct Probe\n    n: int\n\n" +
+                             "@test_only\nimpl Sized for Probe\n    size(self) -> int = self.n\n\n" +
+                             "@test\nt() =\n    assert_eq(measured(Probe(3)), 3)\n")])

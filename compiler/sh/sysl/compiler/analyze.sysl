@@ -58,7 +58,7 @@ private refuse_library_modules(a: &Analysis, units: Buf[Program])
 
         // No import is read here: the refusal is about the header, and the modules a path could
         // lead to are not registered yet.
-        val scope = Scope(name, no_imports(), u.src, u.pkg)
+        val scope = Scope(name, no_imports(), u.src, u.pkg, scaffold_of(u))
 
         val at = u.module_name match
             Some(m) -> m.span
@@ -74,7 +74,11 @@ private library_file(a: &Analysis, u: Program) -> bool =
     u.src.name.starts_with(s"$StdPrefix/") && !holds_string(a.producing, u.src.name)
 
 // The pass itself, on an analysis a caller may go on reading afterwards.
-read_decls(a: &Analysis, written: Buf[Program], has_entry_point: bool = true) -> Buf[Program]
+read_decls(a: &Analysis, given: Buf[Program], has_entry_point: bool = true) -> Buf[Program]
+    // **A `@test_only` declaration reaches here only in a test build**, every other build having
+    // dropped it with the tests, and is read from here on as a file of scaffolding of its own.
+    val written = lift_test_only(given)
+
     // **A `c const` and a `c type` are measured before anything is registered**, so that everything
     // downstream finds ordinary declarations: a constant holding a number and a transparent subtype
     // of an integer. It is first because a `c const` is what the declarations around it are written
@@ -590,7 +594,7 @@ depends_on_module(a: &Analysis, scope: Scope, to: string, written: Span, importe
 private note_capability_ref(a: &Analysis, scope: Scope, from: string, to: string, span: Span,
                             imported: bool, named: string)
     val needs = a.tables.reaching_needs
-    val scaffolding = a.tables.reaching_test || test_only_file(a, scope.src.name)
+    val scaffolding = a.tables.reaching_test || is_scaffold(scope)
 
     val terms = capability_ref_terms(from, to, needs, scaffolding, imported, named)
 
@@ -1337,7 +1341,7 @@ private scope_of_key(a: &Analysis, key: string) -> Scope
 
     if e.is_some() then return e.unwrap().scope
 
-    Scope(module_of(key), no_imports(), source_of("", ""), no_packaging())
+    Scope(module_of(key), no_imports(), source_of("", ""), no_packaging(), Ships)
 end scope_of_key
 
 private resolve_value_types(a: &Analysis, from: &Table[ValueDecl])

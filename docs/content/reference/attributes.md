@@ -1475,7 +1475,8 @@ adds_two()
 **Every build but `sysl test` drops the tests after the parse and before analysis** — `sysl run`,
 `sysl build`, `sysl build-c`, `sysl emit-llvm` and `sysl build-lib` alike, for a program's own files
 exactly as for a library's and a dependency's. What goes is every `@tests` file whole, and every
-`@test` function and hook wherever it was written. A **syntax** error in a test still stops the
+`@test` function, hook and [`@test_only`](#test-only-one-declaration-of-scaffolding) declaration
+wherever it was written. A **syntax** error in a test still stops the
 build, since every file is parsed first; everything after the parse — names, imports, types,
 capabilities — is asked of a test by `sysl test` alone, which is the one command that runs it.
 
@@ -1773,6 +1774,131 @@ An `import` of a name, or of a whole module, that only such a file declares is r
 is: the message names the `@tests` file and says a dependent never sees a package's `@tests` files,
 rather than that the package declares no such name. What is meant to be imported goes in ordinary
 code that ships.
+
+### `@test_only` — one declaration of scaffolding
+
+`private` is [file-private](/reference/modules/), so a test of a private function is written in that
+function's file — and a helper only that test wants is then an ordinary declaration that ships. **A
+`@test_only` above a declaration makes it scaffolding where it stands**: every build but `sysl test`
+drops it with the tests, and only test code may name it. It marks any top-level declaration — a
+function, a struct, an enum, a trait, an `impl`, a `type`, a module `val`, `var` or `const`:
+
+```sysl
+module ledger
+
+private balance(entries: []int) -> int
+    var total = 0
+
+    for e in entries
+        total += e
+
+    total
+end balance
+
+@test_only
+private struct Entries
+    items: [3]int
+
+@test_only
+private sample() -> Entries = Entries([5, -2, 4])
+
+@test("a private function, tested beside it with a helper only the test has")
+sums_the_sample() =
+    assert_eq(balance(sample().items[0..<3]), 7)
+```
+
+It is `@test_only` and not `@tests` or `@test` because a one-letter slip between those would say the
+opposite thing: `@test` names a test the runner calls, `@tests` marks a whole file, and this marks a
+declaration that is neither.
+
+Everything above about a `@tests` file holds of it, as though the declaration were a file of its
+own that shares its file's `private` names. **What it is dropped with is the tests**, after the parse
+and before analysis, so `sysl build` never reads it — a helper naming a type nothing declares, or
+importing a [dev dependency](/reference/packages/#dependencies-a-test-alone-needs) in its body, builds:
+
+```sysl
+main()
+    print("built")
+
+@test_only
+fixture() -> NoSuchType =
+    import sh.sysl.only_tests_fetch_this
+    only_tests_fetch_this.make()
+```
+
+```output
+built
+```
+
+`sysl doc` does not document it and `sysl build-lib` leaves it out of the artifact.
+
+**Only test code may name it** — a `@test` function, a test hook, another `@test_only` declaration,
+or anything in a `@tests` file. A call, a read, a construction, a method it gives, and a type named
+in a signature, a field or a local are all refused anywhere else, since anywhere else ships:
+
+```sysl
+@test_only
+fixture() -> int = 42
+
+print(fixture())
+```
+
+```error
+error: 'fixture' is declared '@test_only', so it is there for the module's tests and no build but 'sysl test' keeps it — only a '@test' function, a test hook, another '@test_only' declaration or a '@tests' file may name it
+```
+
+The same holds of a type a `@tests` file declares: a shipping signature naming one is refused in the
+words that file's helpers are.
+
+**A `@test_only` `impl` is for a type marked so in its file, or of a trait marked so**, for the
+reason a `@tests` file's is: one for a shipping type of a shipping trait would make the trait answer
+one way while the tests ran and another way in the program that ships.
+
+```sysl
+trait Sized
+    size(self) -> int
+
+struct Crate
+    n: int
+
+@test_only
+impl Sized for Crate
+    size(self) -> int = self.n
+```
+
+```error
+error: a '@test_only' 'impl' block has to be for a type declared '@test_only' in its file, or of a trait declared so, and 'Crate' is not
+```
+
+**Its capabilities are its module's**, as a `@test` written beside what it tests answers to them —
+less the allocator, which no test is held to by inheritance
+([modules](/reference/modules/#a-tests-file-states-its-own-capabilities)).
+
+**One way to say a thing.** In a `@tests` file everything is scaffolding already, and a `@test` or a
+hook is dropped already, so `@test_only` on either is refused; and a declaration inside a body goes
+with the body, so it marks top-level declarations only:
+
+```sysl
+@tests
+
+@test_only
+fixture() -> int = 42
+```
+
+```error
+error: '@test_only' in a file that said '@tests' says what the header already does — everything such a file declares is kept by 'sysl test' alone, so drop the '@test_only'
+```
+
+```sysl
+@test_only
+@test
+adds() =
+    assert_eq(1 + 1, 2)
+```
+
+```error
+error: '@test_only' above a '@test' says what '@test' already does — every build but 'sysl test' drops a test, so write '@test' alone
+```
 
 ### The runner
 
@@ -7502,7 +7628,7 @@ because the trees a library ships are now a per-target answer.
 
 | absent | why |
 |---|---|
-| a general annotation mechanism | the set is closed: `@test`, `@tailrec`, `@pure`, `@ghost`, `@export`, `@reads(...)`, `@writes(...)`, `@crossing(...)`, `@noinline`, `@inline`, `@cold`, `@disjoint(...)`, `@setup`, `@teardown`, `@setup_all` and `@teardown_all` on a free function, `@packed`, `@align(n)` and `@export("...")` on a struct, `@export("...")` on a module binding, `@section("...")` on a binding or a function, `@section("...")` and `@align(n)` on an `asm` block at the top of a file, `@no_<capability>`, `@requires`, `@link`, `@include` and `@tests` on a file, and `@assert` on nothing at all. Each was designed and added on its own evidence; there is no way to write one the compiler does not already know |
+| a general annotation mechanism | the set is closed: `@test`, `@test_only` on a top-level declaration, `@tailrec`, `@pure`, `@ghost`, `@export`, `@reads(...)`, `@writes(...)`, `@crossing(...)`, `@noinline`, `@inline`, `@cold`, `@disjoint(...)`, `@setup`, `@teardown`, `@setup_all` and `@teardown_all` on a free function, `@packed`, `@align(n)` and `@export("...")` on a struct, `@export("...")` on a module binding, `@section("...")` on a binding or a function, `@section("...")` and `@align(n)` on an `asm` block at the top of a file, `@no_<capability>`, `@requires`, `@link`, `@include` and `@tests` on a file, and `@assert` on nothing at all. Each was designed and added on its own evidence; there is no way to write one the compiler does not already know |
 | `@naked`, a function with no frame | code that must run before there is a stack — a reset entry, a vector table — is an [`asm` block at the top of a file](/reference/inline-assembly/), which is not a function and so has no frame to leave out |
 | bitfield syntax | there is nothing to write: inside `@packed` an `iN` field already occupies exactly N bits, so a five-bit register field is `u5` and needs no `: 5` beside it. The open integer family does the work C's declarator syntax was invented for |
 | `#define`, or any project-supplied symbol | the `#if` vocabulary is derived from the target and closed, which is what makes an unknown symbol an error rather than a false |

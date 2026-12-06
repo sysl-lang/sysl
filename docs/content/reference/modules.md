@@ -940,8 +940,10 @@ hold and release storage made elsewhere, and may make none of its own
 ```
 
 **A `@test` written beside what it tests answers to the module's own clause**, as the code it tests
-does — less the allocator, which no test is held to by inheritance. A `@tests` file's `@requires`
-takes nothing back for it:
+does — less the allocator, which no test is held to by inheritance. So does a hook, and so does a
+[`@test_only`](/reference/attributes/#test-only-one-declaration-of-scaffolding) declaration: it is
+scaffolding written beside the code, not a file with a header of its own, so the module's clause is
+the one it has. A `@tests` file's `@requires` takes nothing back for any of them:
 
 ```text
 error: this reaches 'sys.pid', which needs 'os', and 'sys' declared '@no_os'
