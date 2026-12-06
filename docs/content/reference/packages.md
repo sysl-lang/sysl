@@ -737,6 +737,16 @@ program that runs for milliseconds, that is most of its run — the slate interp
 
 ### What reaches the link line
 
+**A `Requires.private` package that is not installed matters only to a static link.** A shared
+library records its own private dependencies, which is why a plain `pkg-config --libs` leaves them
+out, so a dynamic link does not need them: one the machine lacks (`sdl3-mixer`'s chain reaches
+`fluidsynth`, whose `readline` is a keg-only Homebrew formula with no `.pc`) is skipped, its `-l`
+is not taken, and where it is installed its compile flags still are. A missing **public** `Requires`
+is refused in every mode, and a library marked static is refused when one of its private
+requirements is missing — the refusal says an archive carries none of the libraries it links
+privately — except under `"static"` over the whole build, which links that one library dynamically
+and traces it.
+
 For each library marked static, sysl asks `pkg-config --static --libs`, which adds what the library
 links *privately* — a shared library carries those inside itself and an archive does not — and
 `--variable=libdir`. Every `-l<name>` of that answer with a `lib<name>.a` in its `-L` directories,

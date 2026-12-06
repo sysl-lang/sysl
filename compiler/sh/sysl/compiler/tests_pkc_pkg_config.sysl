@@ -465,3 +465,154 @@ pkc_reason_absent_keeps_its_advice()
     assert_eq(said, "build failed: sysl: error: this project needs the 'kayro' library and 'pkg-config' " +
               "knows no 'kayro' — the Kayro library. Install it, or say where it is with " +
               "'--include-path kayro=<dir>' and '--link-path <dir>'")
+
+// -- a missing Requires.private is not a failure for a dynamic link -------------------------------
+
+// A `.pc` with a private requirement and `-I` flags of its own, so a case can tell which flags came.
+private pkc_pc_private(name: string, requires: string, private_requires: string, cflags: string = "") -> string =
+    pkc_pc(name, requires) + s"Requires.private: $private_requires\n" +
+        (if cflags == "" then "" else s"Cflags: $cflags\n")
+
+private pkc_flags(got: Result[PkgAnswer, string]) -> string = got match
+    Err(why) -> why
+    Ok(a) -> join(a.cflags.view(), " ") + " | " + join(a.ldflags.view(), " ")
+
+private pkc_dynamic(pc: string, files: []const string) -> string
+    val dir = pkc_pcs(files)
+    val got = pkg_config_query(pc, true)
+
+    pkc_drop_pcs(dir)
+    pkc_flags(got)
+
+private pkc_linked(pc: string, mode: LinkMode, files: []const string) -> string
+    val dir = pkc_pcs(files)
+    var needs: Buf[LibNeed] = buf()
+
+    needs.push(LibNeed("app", pc, "the library"))
+
+    val got = probe_libs(needs, host_target(), mode)
+
+    pkc_drop_pcs(dir)
+    pkc_flags(got)
+
+@test("a missing Requires.private is skipped by a dynamic link, and its library is not linked")
+pkc_private_missing_dynamic()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "", "readline")]), " | -lapp")
+
+@test("and the same module is refused by the plain query, which a static link asks")
+pkc_private_missing_strict()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_reason("app", ["app.pc", pkc_pc_private("app", "", "readline")]),
+              "'pkg-config' found 'app', but its requirement 'readline' is not found")
+
+@test("a missing Requires.private two links down is skipped by a dynamic link")
+pkc_private_missing_two_deep()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("mixer", ["mixer.pc", pkc_pc("mixer", "synth"),
+                                    "synth.pc", pkc_pc_private("synth", "", "readline")]),
+              " | -lmixer -lsynth")
+
+@test("several missing private requirements, one behind another, are all skipped")
+pkc_private_missing_chain()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "", "one"),
+                                  "one.pc", pkc_pc_private("one", "", "two")]),
+              " | -lapp")
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "", "one, two, three")]), " | -lapp")
+
+@test("a missing public Requires is still refused by a dynamic link")
+pkc_private_public_missing_dynamic()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc("app", "readline")]),
+              "'pkg-config' found 'app', but its requirement 'readline' is not found")
+    assert_eq(pkc_dynamic("mixer", ["mixer.pc", pkc_pc("mixer", "synth"),
+                                    "synth.pc", pkc_pc("synth", "readline")]),
+              "'pkg-config' found 'mixer', but its requirement 'readline' (required by 'synth') is not found")
+
+@test("a missing private requirement does not hide a missing public one beside it")
+pkc_private_and_public_missing()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "gone", "readline")]),
+              "'pkg-config' found 'app', but its requirement 'gone' is not found")
+
+@test("a version constraint on a missing private requirement is satisfied by the stand-in")
+pkc_private_missing_versioned()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "", "readline >= 8")]), " | -lapp")
+
+@test("a module that is absent, or whose public requirement's version fails, is refused as before")
+pkc_private_other_failures_kept()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("nothere", ["app.pc", pkc_pc("app", "")]), "'pkg-config' knows no 'nothere'")
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "dep >= 5", "readline"),
+                                  "dep.pc", pkc_pc("dep", "")]),
+              "'pkg-config' found 'app', but cannot use it: Package 'dep' has version '1.0', " +
+              "required version is '>= 5'")
+
+@test("a present private requirement contributes its cflags to a dynamic link and no -l")
+pkc_private_present_cflags()
+    if !pkg_config_available() then return
+
+    assert_eq(pkc_dynamic("app", ["app.pc", pkc_pc_private("app", "", "dep, readline"),
+                                  "dep.pc", pkc_pc("dep", "") + "Cflags: -I/pkc/dep\n"]),
+              "-I/pkc/dep | -lapp")
+
+@test("the stand-ins leave no directory behind and the caller's PKG_CONFIG_PATH is kept")
+pkc_private_search_path_kept()
+    if !pkg_config_available() then return
+
+    val extra = pkc_tree("sysl-pkc-extra", ["dep.pc", pkc_pc("dep", "") + "Cflags: -I/pkc/extra\n"])
+    val dir = pkc_pcs(["app.pc", pkc_pc_private("app", "", "dep, readline")])
+
+    pkc_set_env("PKG_CONFIG_PATH", extra)
+
+    val got = pkc_flags(pkg_config_query("app", true))
+
+    pkc_drop_pcs(dir)
+    remove_dir_all(extra).unwrap_or(())
+    assert_eq(got, "-I/pkc/extra | -lapp")
+
+@test("a static link of a module with a missing private requirement is refused and says why")
+pkc_private_missing_static_refused()
+    if !pkg_config_available() then return
+
+    val got = pkc_linked("app", pkc_only("app"), ["app.pc", pkc_pc_private("app", "", "readline")])
+
+    assert(got.contains("found 'app', but its requirement 'readline' is not found, which a static link " +
+                        "needs because an archive carries none of the libraries it links privately"), got)
+    assert(got.contains("Install 'readline'"), got)
+
+@test("the same module under a dynamic link builds, and under 'static' over the whole build falls back")
+pkc_private_missing_link_modes()
+    if !pkg_config_available() then return
+
+    val files = ["app.pc", pkc_pc_private("app", "", "readline")]
+
+    assert_eq(pkc_linked("app", LinkDynamic, files), " | -lapp")
+    assert_eq(pkc_linked("app", LinkStatic, files), " | -lapp")
+
+@test("a missing public requirement is refused by every link mode")
+pkc_private_public_missing_link_modes()
+    if !pkg_config_available() then return
+
+    val files = ["app.pc", pkc_pc("app", "readline")]
+    val want = "found 'app', but its requirement 'readline' is not found"
+
+    assert(pkc_linked("app", LinkDynamic, files).contains(want))
+    assert(pkc_linked("app", LinkStatic, files).contains(want))
+    assert(pkc_linked("app", pkc_only("app"), files).contains(want))
+
+private pkc_only(name: string) -> LinkMode
+    var names: Buf[string] = buf()
+
+    names.push(name)
+    LinkOnly(names)
