@@ -1359,16 +1359,22 @@ arguments, exit — that a module requests from its host by name instead of maki
 `sysl.fs` and `sysl.env` work, and nothing needs to be written by hand before the first build:
 
 ```
-export WASI_SDK_PATH=~/wasi-sdk-34.0-arm64-macos
 sysl build --target wasm32-wasi hello.sysl -o hello.wasm
 wasmtime hello.wasm
 ```
 
-It needs **wasi-sdk**: clang, wasi-libc and a sysroot in one download from
-[the project's releases](https://github.com/WebAssembly/wasi-sdk/releases). This is the same
-arrangement as Android's NDK, for the same reason: a clang with the `wasm32` back end is not a
-complete toolchain, and one chosen for the back end alone fails at the first `#include`. sysl does
-not search for it; with `WASI_SDK_PATH` unset, the build stops and says what to set.
+**With Homebrew this just works**: `brew install sysl` brings `lld`, `wasi-libc` and `wasi-runtimes`
+along. sysl takes the first clang it knows (Homebrew's LLVM on a Mac) that has the `wasm32` back end
+and whose configuration finds a WASI `libc.a`; Homebrew's LLVM points that configuration at the
+sysroot and at `wasm-ld`, so nothing is named by hand.
+
+Setting **`WASI_SDK_PATH`** to a [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases)
+download (clang, wasi-libc and a sysroot in one) selects that toolchain instead, and wins whenever it
+is set. With neither toolchain present the build stops and names both remedies: `brew install
+wasi-libc wasi-runtimes lld`, or set `WASI_SDK_PATH`.
+
+A package that needs `pkg_config` is refused on this target, since there is no host library to find;
+C files in a package build.
 
 The WASI version is **preview1**, which every runtime supports and which the browser shims
 (`@bjorn3/browser_wasi_shim`, Node's `node:wasi`) implement. preview2 — the Component Model, with WIT
