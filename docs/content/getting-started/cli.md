@@ -1344,6 +1344,10 @@ and exports it under that name. A program that does not print produces a few hun
 `.wasm` that `wasmtime` can run; a program that prints fails at the link naming `putchar`, as on any
 other bare target.
 
+**Every wasm32 module is built with WebAssembly's tail-call feature**, which is what a `become`
+lowers to (`return_call`, at every optimization level). The host that runs the module needs it too:
+WebAssembly 3.0, which current V8 and node, SpiderMonkey and JavaScriptCore and `wasmtime` run.
+
 It needs a clang with the WebAssembly back end. Apple's clang does not include it, so on a Mac sysl
 uses Homebrew's LLVM automatically, as it does for the RISC-V rows, and says so if it cannot find
 one.

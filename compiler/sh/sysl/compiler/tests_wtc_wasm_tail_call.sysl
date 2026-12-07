@@ -1,0 +1,171 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.testing.skip
+import sysl.text.{join, replace_all}
+
+// **A `become` on wasm32 is a WebAssembly `return_call` at every optimization level.** clang emits
+// one only with the tail-call feature, so the build enables it for every wasm32 module
+// (`codegen_features.sysl`'s `codegen_feature_flags`); without it a `become` at -O0 died inside
+// clang with "WebAssembly 'tail-call' feature not enabled".
+//
+// The axes: the shape (self, a cycle of two, a cycle of three), the result (a scalar, a `string`),
+// the level (`-O0`, the default, `-O2`), the depth (a million levels, run under node, which has no
+// stack for that many frames), the neighbours (a module with no `become`, a module with an
+// `@export` beside one, a native target). The compiled-only cells read the IR for `return_call`
+// where node is absent.
+
+private val wtc_cycles: string = raw"""
+    @export("self_loop")
+    self_loop(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become self_loop(n - 1, acc + 1)
+
+    @export("ping_pong")
+    ping(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become pong(n - 1, acc + 1)
+
+    pong(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become ping(n - 1, acc + 2)
+
+    @export("three")
+    three_a(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become three_b(n - 1, acc + 1)
+
+    three_b(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become three_c(n - 1, acc + 1)
+
+    three_c(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become three_a(n - 1, acc + 1)
+    """
+
+private val wtc_strings: string = raw"""
+    @export("text_len")
+    text_len(n: int) -> int = grow(n, "abc")
+
+    grow(n: int, s: string) -> int
+        if n == 0 then return int(s.len)
+
+        become grow2(n - 1, s)
+
+    grow2(n: int, s: string) -> int
+        if n == 0 then return int(s.len)
+
+        become grow(n - 1, s)
+    """
+
+private val wtc_plain: string = raw"""
+    @export("add")
+    add(a: int, b: int) -> int = a + b
+    """
+
+// `sysl build-c` of `text` for `target` at `level` into a fresh directory, the IR kept beside the
+// archive: the directory, or what was said where it failed.
+private wtc_built(text: string, target: string, level: string) -> Result[string, string]
+    val root = replace_all(make_temp_dir("sysl-wtc").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "build-c", root, "--target", target, s"-O$level", "-o", s"$root/app.a",
+                        "--emit-llvm", s"$root/app.ll"], (line) -> sink.push(line))
+
+    if code != Fine
+        remove_dir_all(root).unwrap_or(())
+        return Err(s"$target: " + replace_all(join(lines.view(), "\n"), root, "@"))
+
+    Ok(root)
+end wtc_built
+
+private wtc_runs(program: string, args: []const string) -> bool =
+    capture(program, args).map((o) -> o.status.ok()).unwrap_or(false)
+
+// Builds `text` for wasm32, links it exporting `names`, and runs `call` (JavaScript over `m`, the
+// exports) under node: what node printed.
+private wtc_node(text: string, level: string, names: []const string, call: string) -> string
+    if std_root().is_err() || !clang_available() then return ""
+
+    if !wtc_runs("wasm-ld", ["--version"]) || !wtc_runs("node", ["--version"])
+        skip("this machine has no wasm-ld or no node to run a WebAssembly module with")
+
+    val root = wtc_built(text, "wasm32-freestanding", level).unwrap()
+    var args: Buf[string] = buf()
+
+    args.push("--fatal-warnings")
+    args.push("--no-entry")
+
+    for n in names
+        args.push(s"--export=$n")
+
+    args.push(s"$root/app.a")
+    args.push("-o")
+    args.push(s"$root/app.wasm")
+
+    val linked = capture("wasm-ld", args.view(), stderr = true).unwrap()
+
+    assert(linked.status.ok(), linked.text)
+
+    write_text(s"$root/run.js", "const fs = require(\"fs\");\n" +
+        "const m = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;\n" +
+        call + "\n").unwrap()
+
+    val ran = capture("node", [s"$root/run.js", s"$root/app.wasm"], stderr = true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    assert(ran.status.ok(), ran.text)
+    ran.text
+end wtc_node
+
+@test("a self become, a two-cycle and a three-cycle run a million deep under node at -O0, the default and -O2")
+wtc_cycles_run()
+    for level in ["0", "1", "2"]
+        val said = wtc_node(wtc_cycles, level, ["self_loop", "ping_pong", "three"],
+            "console.log(m.self_loop(1000000, 0), m.ping_pong(1000000, 0), m.three(1000000, 0));")
+
+        if said != "" then assert_eq(said, "1000000 1500000 1000000\n")
+end wtc_cycles_run
+
+@test("a become handing a counted string over runs a million deep on wasm32 at every level")
+wtc_string_result()
+    for level in ["0", "2"]
+        val said = wtc_node(wtc_strings, level, ["text_len"], "console.log(m.text_len(1000000));")
+
+        if said != "" then assert_eq(said, "3\n")
+end wtc_string_result
+
+@test("a wasm32 module with no become, and one with an export beside a become, build at -O0 and run")
+wtc_neighbours()
+    val said = wtc_node(wtc_plain, "0", ["add"], "console.log(m.add(2, 3));")
+
+    if said != "" then assert_eq(said, "5\n")
+
+    val mixed = wtc_node(wtc_plain + wtc_cycles, "0", ["add", "self_loop"],
+        "console.log(m.add(4, 5), m.self_loop(10, 0));")
+
+    if mixed != "" then assert_eq(mixed, "9 10\n")
+end wtc_neighbours
+
+@test("a become still builds for a native target at -O0")
+wtc_other_targets()
+    if std_root().is_err() || !clang_available() then return
+
+    wtc_built(wtc_cycles, "aarch64-macos", "0") match
+        Ok(root) -> remove_dir_all(root).unwrap_or(())
+        Err(why) -> assert(false, why)
+end wtc_other_targets
