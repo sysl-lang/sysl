@@ -1446,7 +1446,7 @@ for a struct mix its own fields:
 | mixer | for | what it is |
 |---|---|---|
 | `hash_u64` | every integer up to 64 bits | a folded 64×64→128-bit multiply |
-| `hash_u128` | every integer above 64 bits | the two halves mixed separately, then combined |
+| `hash_u128` | every integer above 64 bits | the two halves mixed separately, then combined — except a value a 64-bit integer holds, which goes through `hash_u64` |
 | `hash_bool` | `bool` | `hash_u64` of 1 or 0 |
 | `hash_str` | `string` | FNV-1a over the bytes |
 
@@ -1510,7 +1510,8 @@ true
 
 The widening is the law rather than an implementation detail: `1` and `1` are the same number,
 they compare equal across widths, and so they hash equal — each becomes the same `u64` before it
-reaches the mixer.
+reaches the mixer. That holds above 64 bits too: `5u128`, `5u256` and `5u8` hash alike, and so do
+`-1i128` and `-1i64`; only a value no 64-bit integer holds is mixed in two halves.
 
 ### Keying by identity: `ByAddress`
 
