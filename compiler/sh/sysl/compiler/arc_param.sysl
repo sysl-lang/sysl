@@ -43,7 +43,12 @@ import sysl.container.{Map, map, Set, set}
 // many of one as of the other. The object stays alive between them by the caller's count. Anything else
 // a fed value meets -- a value of unknown shape, a phi, an inline `asm`, a weak count -- leaves the
 // function as it was.
-drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
+//
+// **A value that looks at the count, or takes one for a raw pointer, is a hand-over too** (`counted`,
+// `Emit.count_uses`): `is_unique` loads the strong count straight through the reference and must count
+// a copy of a lent parameter as a second holder, and `into_raw`'s payload address carries the count its
+// retain took to whoever adopts the pointer.
+drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[string]) -> Buf[IrBlock]
     if borrowed.is_empty() then return blocks
 
     var defs: Map[string, Inst] = map()
@@ -227,7 +232,17 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
                     continue
                 None -> ()
 
+            val looks = inst match
+                InLoad(d, _, _, _, _) -> counted.has(v_render(d))
+                InGep(d, _, _, _) -> counted.has(v_render(d))
+                InGepInBounds(d, _, _, _) -> counted.has(v_render(d))
+                _ -> false
+
             for n in fed_uses(inst, fed)
+                if looks
+                    handed.add(group_of(group, n))
+                    continue
+
                 use_of(inst, n, roots, kept, fed, defs) match
                     UseBorrow -> ()
                     UseInto -> ()

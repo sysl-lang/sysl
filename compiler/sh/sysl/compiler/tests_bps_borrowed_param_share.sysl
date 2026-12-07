@@ -293,3 +293,98 @@ bps_counted_heap()
     retain_count_reported(ran.1) match
         Some(c) -> assert_eq(s"${c.retains}/${c.releases}", "17/24", ran.1)
         None -> assert(false, s"no count was reported: '${ran.1}'")
+
+// -- what looks at the count -----------------------------------------------------------------------------
+
+// A binding read out of a borrowed parameter that is asked `is_unique` or given up by `into_raw` keeps
+// its count: the copy is a second holder beside the caller's, and the raw pointer carries a count of its
+// own to whoever adopts it. A frame array holding the parameter, written while it is walked, still
+// takes nothing.
+private const bps_counted_source: string = raw"""
+    import sysl.raw.from_raw
+
+    struct Rec
+        id: int
+
+    impl Drop for Rec
+        drop(self) = print("drop", self.id)
+
+    enum Data
+        Device(rec: &Rec)
+        Other(n: int)
+
+    give(d: Data) -> *Rec
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        r.into_raw()
+
+    give_direct(r: &Rec) -> *Rec
+        val c = r
+
+        c.into_raw()
+
+    adopt(p: *Rec) -> int
+        val r: &Rec = from_raw(p)
+
+        r.id
+
+    sole(d: Data) -> bool
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        r.is_unique()
+
+    sole_direct(r: &Rec) -> bool
+        var c = r
+
+        c.is_unique()
+
+    framed(r: &Rec) -> int
+        var arr = [Some(r), None]
+        var t = 0
+
+        for x in arr
+            arr[0] = None
+            t += x match
+                Some(y) -> y.id
+                None -> 0
+
+        t
+
+    main()
+        val a = Rec(1)
+
+        print(sole(Device(a)), sole_direct(a))
+        print(framed(a), a.id)
+        print(adopt(give(Device(a))), adopt(give_direct(a)), a.id)
+        print("end")
+    """
+
+@test("a binding read out of a borrowed parameter keeps its count where 'is_unique' asks it or 'into_raw' gives it up")
+bps_count_looked_at()
+    if !lbr_ready() then return
+
+    val prog = lbr_program(bps_counted_source)
+    val out_dir = lbr_temp("sysl-bps-looked")
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(prog, None, None, DefaultOptimization, Some(s"$out_dir/program"))
+
+    force_alloc_counting(false)
+
+    val ran = built match
+        Err(why) -> (failure_text(why), "")
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> ("could not be started", "")
+                Ok(o) -> (o.text, o.err.unwrap_or(""))
+
+    lbr_drop([prog, out_dir])
+
+    assert_eq(ran.0, "false false\n1 1\n1 1 1\nend\ndrop 1\n", ran.1)
+    assert(!ran.1.contains("still live"), ran.1)
+end bps_count_looked_at

@@ -178,6 +178,9 @@ struct Emit
     owned_marks: Buf[usize]
     // The slots of the parameters this function does not own, as they print (`arc_param.sysl`).
     borrowed_slots: Set[string]
+    // The values that look at a reference's count or take one for a raw pointer, as they print: an
+    // `is_unique`'s load of the strong count, an `into_raw`'s payload address (`arc_param.sysl`).
+    count_uses: Set[string]
     defers: Buf[TStmt]
     defer_marks: Buf[usize]
 
@@ -873,7 +876,7 @@ emitter_for(t: Target, destructors: Buf[(string, string, bool)]) -> Emit
          prologue, blocks, current, None, "entry", 0, 0, false, reached, map(), loops, falls, scratch, symbols,
          foreigns, variadics, variadic_types, export_symbols, ensures, None, "", tail_calls, tail_params,
          "", self_params, None, ghost_funcs, destructors, false, false, false,
-         false, boxes, bufs, requested, requested_set, queue, temps, temp_marks, owned_slots, owned_marks, set(), defers,
+         false, boxes, bufs, requested, requested_set, queue, temps, temp_marks, owned_slots, owned_marks, set(), set(), defers,
          defer_marks, buf(), set(), relaid, set(), promoted, promoted_boxes, promoted_temps, ref_places, exposed_unknown(),
          exposed_unknown(), set(), set(), set(), set(), map(), map(), false, None, set(), buf(), None, None, false,
          None, false, buf(), map(), map(), map(), set(), buf(), set(), set(), set(), false, untouched_none(), set(),
@@ -949,6 +952,7 @@ start_function(e: *Emit)
     e.owned_slots.clear()
     e.owned_marks.clear()
     e.borrowed_slots.clear()
+    e.count_uses.clear()
     e.defers.clear()
     e.defer_marks.clear()
     e.defer_at.clear()
@@ -1538,7 +1542,7 @@ finish_func(e: *Emit, sig: IrFuncSig) -> IrFunc
     // (`frame_counts.sysl`).
     val paired = elide_arc_pairs_with(out, e.inert_symbols, release_walks(e, out), e.inplace_symbols)
     val taken = take_on_overwrite(paired, e.inert_symbols, e.take_walks)
-    val elided = drop_frame_counts(e, drop_param_shares(taken, e.borrowed_slots))
+    val elided = drop_frame_counts(e, drop_param_shares(taken, e.borrowed_slots, e.count_uses))
     var before: Set[string] = set()
 
     for inst in elided[0].instrs
