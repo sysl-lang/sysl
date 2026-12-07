@@ -175,19 +175,22 @@ private become_refusal(a: &Analysis, p: TProgram, f: TFunc, scope: Scope, deferr
         refuse_become(a, scope, at, become_past_a_defer())
         return
 
-    if counted_params(f)
-        refuse_become(a, scope, at, s"'${qualified_name(f.name)}' takes a counted value — the frame's " +
-                      "own references are let go before the jump, so an argument read out of one of " +
-                      "them would outlive nothing. Pass what the callee needs through a raw pointer " +
-                      "or a value that carries no count")
-        return
-
     // The replaced frame's storage is gone once the callee runs, so an argument that may point into
     // it is a pointer to nothing. A pointer handed down from this function's own caller is not.
     val args = *call.kind match
         TCall(_, xs, _, _) -> xs
         TCallPtr(_, xs, _, _) -> xs
         _ -> buf()
+
+    // **A counted argument is handed to the callee with a count** (`owned_params.sysl`'s
+    // `become_hands`), since the frame gives back everything it holds before the jump. That takes a
+    // callee named here whose convention this program decides; the refusal names the one that cannot.
+    val handing = counted_handover(a, p, f, call, args)
+
+    if handing.is_some()
+        refuse_become(a, scope, at, handing.unwrap())
+        return
+    end if
 
     if may_reach_frame(f, args)
         refuse_become(a, scope, at, "an argument may point into this frame — its storage is " +
@@ -245,12 +248,54 @@ become_past_a_defer() -> string =
     "this function has a 'defer', which runs on the way out of its scope — and the jump is the " +
         "way out, so there would be nowhere left to run it"
 
-private counted_params(f: TFunc) -> bool
-    for param in f.params
-        if contains_counted(param.1) then return true
+// Why a counted argument cannot be handed to this `become`'s callee, or nothing where every one can.
+// A large one is not asked here: it crosses as an address, and only a parameter passed on as it
+// arrived -- whose count the frame's own caller holds -- is let through (`become_refusal`).
+private counted_handover(a: &Analysis, p: TProgram, f: TFunc, call: TExpr, args: Buf[TExpr]) -> Option[string]
+    val layout = layout_for(a.tables.target)
 
-    false
-end counted_params
+    *call.kind match
+        TCall(name, _, _, _) ->
+            val g = func_named(p, name)
+
+            if g.is_none() then return None
+
+            val callee = g.unwrap()
+
+            // A callee of another shape is told so below, which is the thing to change first.
+            if become_mismatch(a, f, callee).is_some() then return None
+
+            for j in 0..<callee.params.len()
+                val ty = callee.params[j].1
+
+                if !contains_counted(ty) || layout.indirect(ty) then continue
+
+                val shown = s"'${qualified_name(name)}' takes a counted value as '${callee.params[j].0}'"
+
+                if holds_string(p.precompiled, name) && !callee.internal && !holds_string(p.precompiled, f.name)
+                    return Some(s"$shown, and it was compiled apart from this program, which cannot hand " +
+                                "it the count the frame gives back before the jump. Keep it a 'return'")
+
+                if !become_hands(callee, j, layout)
+                    return Some(s"$shown that it cannot take over — the frame's own references are let " +
+                                "go before the jump, and only a function called by its own convention, " +
+                                "with no '@scoped', '@bounded', 'ensures' or 'old' on the parameter, is " +
+                                "handed one to keep. Keep it a 'return'")
+
+            None
+        TCallPtr(_, _, _, _) ->
+            for arg in args
+                if contains_counted(texpr_type(arg)) && !layout.indirect(texpr_type(arg))
+                    return Some(s"the function called through this pointer takes " +
+                                s"${type_show(texpr_type(arg))}, a counted value — the frame's own " +
+                                "references are let go before the jump, and a function reached through " +
+                                "a pointer borrows what it is passed rather than keeping it. Pass it " +
+                                "through a raw pointer or a value that carries no count, or keep it a " +
+                                "'return'")
+
+            None
+        _ -> None
+end counted_handover
 
 private is_extern_name(p: TProgram, name: string) -> bool
     for i in 0..<p.externs.len()

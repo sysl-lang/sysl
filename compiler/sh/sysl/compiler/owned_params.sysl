@@ -57,10 +57,21 @@ owned_params(e: *Emit, funcs: Buf[TFunc]) -> Set[string]
         for j in 0..<f.params.len()
             if value_drops(e, f.params[j].1) && !reads_receiver(e, f, j) then owned.add(owned_key(f.name, j))
 
+        // **A function a `become` names is handed every counted parameter it can take** (`become_hands`):
+        // the frame the jump replaces gives back everything it holds before the callee runs, so what it
+        // passes on has to arrive with a count the callee answers for.
+        val target = e.become_targets.has(f.name)
+
+        if target
+            for j in 0..<f.params.len()
+                if become_hands(f, j, e.layout) then owned.add(owned_key(f.name, j))
+        end if
+
         if !may_own(f) then continue
 
         for j in 0..<f.params.len()
-            if may_own_param(e, f, j) && !value_drops(e, f.params[j].1) then asks.push((f, j))
+            if may_own_param(e, f, j) && !value_drops(e, f.params[j].1) && !(target && become_hands(f, j, e.layout))
+                asks.push((f, j))
 
     // Every other candidate starts owned and is let go once some way out of its body is found not to
     // keep it. An answer only turns off as the answers it reads do, so the rounds settle -- on the largest
@@ -86,6 +97,57 @@ end owned_params
 
 // The key an owned parameter is filed under.
 owned_key(name: string, i: usize) -> string = s"$name|$i"
+
+// The functions a `become` names directly, in any body. Both the analysis and the emitter read the
+// answer off the same bodies, so a library and the program that links it agree: a `become` into a
+// function compiled elsewhere with a counted argument is refused (`emit_checks.sysl`).
+become_targets(funcs: Buf[TFunc]) -> Set[string]
+    val found: &BecomeTargets = BecomeTargets(set())
+
+    for i in 0..<funcs.len()
+        walk_block_stmts(funcs[i].body, stmt_walk(false, s -> note_become_target(found, s)))
+
+    found.names
+end become_targets
+
+private struct BecomeTargets
+    names: Set[string]
+
+private note_become_target(found: &BecomeTargets, s: TStmt) = s match
+    TBecome(call) -> *call.kind match
+        TCall(name, _, _, _) -> found.names.add(name)
+        _ -> ()
+    _ -> ()
+
+// Whether a `become` target takes its parameter at `j` with a count: a counted value that crosses in
+// registers, into a body nothing outside the program calls by its own convention, that no `@scoped`
+// promise lends and no clause reads after the body. A target's parameter that cannot be handed over
+// cannot be passed a counted value by a `become` at all, since the frame passing it lets go of its own
+// count before the callee runs (`emit_checks.sysl` refuses it, naming the callee).
+become_hands(g: TFunc, j: usize, layout: TargetLayout) -> bool
+    val ty = g.params[j].1
+
+    contains_counted(ty) && !layout.indirect(ty) && underlying(ty) != VaList && !g.ghost && !g.variadic &&
+        g.exported.is_none() && g.section.is_none() && g.conv.is_none() && !g.marks.is_async() &&
+        !is_closure_body(g) && !scoped_at(g, j) && !bounded_at(g, j) && !read_after_body(g, g.params[j].0)
+end become_hands
+
+// Whether an `ensures` or an `old` capture names the parameter: both are read once the body is done,
+// when a parameter it has handed on is no longer the frame's to read.
+private read_after_body(f: TFunc, name: string) -> bool
+    val seen: &Seen = Seen(false)
+    val walk = expr_walk(true, x -> *x.kind match
+        TLoad(n, _) -> if n == name then seen.yes = true
+        _ -> ())
+
+    for c in f.ensures
+        walk_texpr(c.cond, walk)
+
+    for x in f.olds
+        walk_texpr(x, walk)
+
+    seen.yes
+end read_after_body
 
 // The functions among `owned` that own at least one parameter.
 owning_funcs(p: TProgram, owned: Set[string]) -> Set[string]

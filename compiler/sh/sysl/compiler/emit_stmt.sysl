@@ -738,11 +738,12 @@ end gen_return
 // and branch, because the frame is being reused; what this does is hand the arguments to a
 // **different** function, whose frame replaces this one.
 //
-// **Nothing is retained here and that is a rule rather than an omission.** A callee takes its own
-// count on every parameter at entry, so a retain on this side would be a second count nobody
-// releases. What makes the release below safe without one is the restriction the analyzer holds a
-// `become` to: no parameter carries a count at all, so there is nothing in the frame the release
-// could free that an argument still names.
+// **A counted argument crosses with a count of its own**, because the release below gives back
+// everything the frame holds before the callee runs. A function a `become` names takes its counted
+// parameters owned (`owned_params.sysl`'s `become_hands`), and the jump names that body: what the
+// frame was going to give back -- a local at its last use, a temporary -- is handed over as it stands,
+// and anything else is retained for the callee. The analyzer refuses the arguments this cannot cover
+// (`emit_checks.sysl`'s `counted_handover`, `view_borrow.sysl`'s `note_view_become`).
 //
 // **`musttail` and the `ret` are one instruction as far as a reader is concerned** -- LLVM refuses a
 // `musttail` that is not immediately followed by a return of its own result -- so both are emitted
@@ -759,14 +760,34 @@ private gen_become(e: *Emit, call: TExpr)
         TCall(name, args, cty, _) ->
             val form = call_form_of(e, name, cty)
             val written = written_by(args)
+            var values: Buf[Val] = buf()
 
             for arg in args
-                arg_value(e, arg, &arg_vals, written)
+                val v = guaranteed_arg(e, arg, "", written)
+
+                values.push(v)
+
+                if e.layout.indirect(texpr_type(arg)) then arg_vals.push(ir_arg(LPtr, v))
+                else if !zero_sized(texpr_type(arg)) then arg_vals.push(ir_arg(lty(e, texpr_type(arg)), v))
 
             push_caller_arg(e, name, call.span, &arg_vals)
 
             what = form
             callee = VGlobal(symbol_of(e, name))
+
+            // A callee that takes its counted parameters with a count (`owned_params.sysl`'s
+            // `become_hands`) is handed one for each, once every argument is worked out: the count this
+            // frame holds where the argument is something it would give back -- a temporary, a local
+            // named for the last time -- and one taken for the callee otherwise. The release below
+            // then gives back only what the call does not carry on.
+            if e.split_funcs.has(name)
+                for k in 0..<args.len()
+                    if e.owned_params.has(owned_key(name, k))
+                        retain_moving(e, args[k], texpr_type(args[k]), values[k])
+
+                callee = VGlobal(owned_symbol(symbol_of(e, name)))
+            end if
+
             found = true
         TCallPtr(fn, args, _, cty) ->
             val v = gen_expr(e, fn)
