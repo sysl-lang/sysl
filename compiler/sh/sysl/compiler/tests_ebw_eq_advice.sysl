@@ -1,0 +1,108 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// The caution on `derives Eq` for a simple enum names the clause's own other entries, as written,
+// and says nothing about others where `Eq` is all the clause holds.
+
+private ebw_ready() -> bool
+    std_root() match
+        Err(_) ->
+            print("skipped: the standard module's source is not on this machine")
+            false
+        Ok(_) -> true
+
+// One line per warning the program is built with: `warning: message`.
+private ebw_warnings(text: string) -> string
+    var units: Buf[Program] = buf()
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(found) -> units = found
+
+    units.push(parse(source_of("main.sysl", text)).program)
+
+    val done = analyze_bodies(units, host_target())
+    var out = ""
+
+    for item in done.reported
+        if item.src.name == "main.sysl" then out = out + s"error: ${item.diag.message}\n"
+
+    for item in done.an.warnings()
+        if item.src.name == "main.sysl" then out = out + s"warning: ${item.diag.message}\n"
+
+    out
+end ebw_warnings
+
+private ebw_head() -> string
+    "a simple enum is already 'Eq' — no variant of it carries anything, so its value is its " +
+    "discriminant and '==' is that comparison. "
+
+private ebw_said(clause: string, tail: string) -> bool
+    val said = ebw_warnings(s"enum E derives $clause\n    A\n    B\n")
+
+    said.contains("warning: " + ebw_head() + tail + "\n") && !said.contains("error:")
+
+@test("Eq alone: the whole clause goes, and no other entry is named")
+ebw_eq_alone()
+    if !ebw_ready() then return
+
+    assert(ebw_said("Eq", "Remove the 'derives' clause"), ebw_warnings("enum E derives Eq\n    A\n    B\n"))
+
+@test("Eq with one other entry names it")
+ebw_eq_and_one()
+    if !ebw_ready() then return
+
+    assert(ebw_said("Eq, Hash", "Remove 'Eq' from the 'derives' clause; 'Hash' is still worth deriving"),
+           ebw_warnings("enum E derives Eq, Hash\n    A\n    B\n"))
+
+@test("Eq with two others names both")
+ebw_eq_and_two()
+    if !ebw_ready() then return
+
+    assert(ebw_said("Eq, Hash, Ord",
+                    "Remove 'Eq' from the 'derives' clause; 'Hash' and 'Ord' are still worth deriving"),
+           ebw_warnings("enum E derives Eq, Hash, Ord\n    A\n    B\n"))
+
+@test("Eq with three others lists them with commas and an 'and'")
+ebw_eq_and_three()
+    if !ebw_ready() then return
+
+    assert(ebw_said("Eq, Hash, Ord, Display",
+                    "Remove 'Eq' from the 'derives' clause; 'Hash', 'Ord' and 'Display' are still worth deriving"),
+           ebw_warnings("enum E derives Eq, Hash, Ord, Display\n    A\n    B\n"))
+
+@test("Eq not first: the entries on both sides are named, in clause order")
+ebw_eq_not_first()
+    if !ebw_ready() then return
+
+    assert(ebw_said("Hash, Eq, Display",
+                    "Remove 'Eq' from the 'derives' clause; 'Hash' and 'Display' are still worth deriving"),
+           ebw_warnings("enum E derives Hash, Eq, Display\n    A\n    B\n"))
+
+@test("a dotted entry is named as written after its last dot")
+ebw_dotted_entry()
+    if !ebw_ready() then return
+
+    assert(ebw_said("Eq, sysl.Hash",
+                    "Remove 'Eq' from the 'derives' clause; 'Hash' is still worth deriving"),
+           ebw_warnings("enum E derives Eq, sysl.Hash\n    A\n    B\n"))
+
+@test("an enum whose variant carries a field is told nothing")
+ebw_data_enum_is_quiet()
+    if !ebw_ready() then return
+
+    assert_eq(ebw_warnings("enum E derives Eq, Hash\n    A\n    B(x: int)\n"), "")
+
+@test("Eq named twice: each is cautioned, and neither names the other as worth deriving")
+ebw_eq_twice()
+    if !ebw_ready() then return
+
+    val said = ebw_warnings("enum E derives Eq, Eq, Hash\n    A\n    B\n")
+    val tail = "Remove 'Eq' from the 'derives' clause; 'Hash' is still worth deriving"
+
+    assert_eq(said, "warning: " + ebw_head() + tail + "\nwarning: " + ebw_head() + tail + "\n")
