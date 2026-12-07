@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
 
 // Which of a function's calls to itself are the last thing it does, and so can be a jump back to its
 // own entry instead of a second frame.
@@ -81,6 +82,73 @@ tail_callees(f: TFunc) -> Buf[string]
 
     out
 end tail_callees
+
+// **The functions in a recursion through tail calls with another** -- each calling the next directly
+// in tail position (`tail_callees`), around a cycle of more than one. A call from one to another is
+// where a frame per level would pile up, so these take their counted parameters with a count, as a
+// `become`'s callee does (`owned_params.sysl`'s `become_targets`), and a tail call between them can let
+// go of the frame before the callee runs (`tail_jumps_of`). A function calling only itself needs
+// neither: its tail call is a jump back to its own entry.
+tail_cycle_members(funcs: Buf[TFunc]) -> Set[string]
+    var index: Map[string, usize] = map()
+    var edges: Buf[Buf[usize]] = buf()
+    var out: Set[string] = set()
+
+    for i in 0..<funcs.len()
+        index.put(funcs[i].name, i)
+
+    for i in 0..<funcs.len()
+        var to: Buf[usize] = buf()
+
+        for c in tail_callees(funcs[i])
+            index.get(c) match
+                Some(j) -> to.push(j)
+                None -> ()
+
+        edges.push(to)
+
+    for item in cyclic(edges)
+        if item.1 then out.add(funcs[item.0].name)
+
+    out
+end tail_cycle_members
+
+// **The tail calls of `f` that let go of the frame before the callee runs**, by where each was written:
+// a direct call from one member of `members` (`tail_cycle_members`) to another, answering `f`'s own
+// type, in a function whose frame has nothing left to do after the call -- no postcondition, measure,
+// variadic tail or task -- with no argument that may hold an address (a view, a `ref`, a pointer)
+// unless it is a parameter passed on as it arrived, and none too large for registers that is not.
+//
+// An address is turned away whatever it points at: what the frame lets go of first must not be
+// something an argument still reads (`reference/declarations.md`, tail calls). The lowering asks
+// the rest -- that nothing it lets go of runs a destructor, and that every counted argument is handed
+// to an owned parameter (`emit_stmt.sysl`'s `tail_jump_holds`) -- and makes the call as written where
+// either fails.
+tail_jumps_of(f: TFunc, members: Set[string], layout: TargetLayout) -> Buf[Span]
+    var out: Buf[Span] = buf()
+
+    if !members.has(f.name) || f.marks.is_async() || f.variadic || !f.ensures.is_empty() ||
+       f.variant.is_some() then
+        return out
+
+    var all: Buf[TailSite] = buf()
+
+    tail_block(f.body, false, &all)
+
+    for item in all
+        if item.name == f.name || !members.has(item.name) || !type_eq(item.ty, f.ret_ty) then continue
+
+        var fits = true
+
+        for arg in item.args
+            val ty = texpr_type(arg)
+
+            if (may_hold_address(ty) || layout.indirect(ty)) && !passed_through(f, arg) then fits = false
+
+        if fits then out.push(item.span)
+
+    out
+end tail_jumps_of
 
 // Whether the call at this span is one the walk named.
 is_tail_call(found: Buf[Span], at: Span) -> bool
