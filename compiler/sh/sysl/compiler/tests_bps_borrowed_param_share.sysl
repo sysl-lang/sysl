@@ -1,0 +1,390 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.process.capture
+
+// A share read out of a borrowed parameter's own slot (`arc_param.sysl`'s `drop_param_shares`): the
+// caller's count keeps the object alive for the whole call, so a binding read out of the parameter --
+// a `match` payload, an `Option`'s, a reference parameter put into a `val`, a closure's parameter as
+// Richards' task bodies read theirs -- takes no retain and gives none back, whatever runs between.
+//
+// The axes: where the value is read from (a payload of an enum parameter, of an `Option` parameter, a
+// reference parameter itself, a closure's parameter); what the body does with it (only reads it; hands
+// it to a parameter the callee keeps; stores it into a field outside the frame); what the parameter is
+// (borrowed, owned, rebound by `var`, its address taken); and a `match` temporary shared between a
+// value read from the parameter and one read from the heap. Cells skipped: an `async` parameter
+// (`emit_func.sysl` never names its slot as borrowed) and a parameter copied in place or by `memcpy`
+// (likewise never named).
+
+// -- the emitted text ---------------------------------------------------------------------------------------
+
+private bps_source() -> string = raw"""
+    struct Rec
+        id: int
+        link: Option[&Rec]
+
+    impl Drop for Rec
+        drop(self) = print("drop", self.id)
+
+    enum Data
+        Device(rec: &Rec)
+        Other(n: int)
+
+    struct Holder
+        rec: Option[&Rec]
+
+    struct Keeper
+        data: Data
+
+    @noinline
+    touch(r: &Rec) -> int = r.id + 1
+
+    // Keeps its parameter: a call to it hands a count over.
+    @noinline
+    take(h: *Holder, r: &Rec) -> int
+        h.rec = Some(r)
+        r.id
+
+    @noinline
+    peek(d: *Data) -> int = *d match
+        Device(x) -> x.id
+        Other(n) -> n
+
+    plain(d: Data) -> int
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        touch(r) + touch(r)
+
+    optional(o: Option[&Rec]) -> int
+        val r = o match
+            Some(x) -> x
+            None -> panic("no")
+
+        touch(r) + touch(r)
+
+    direct(p: &Rec, q: &Rec) -> int
+        val r = if p.id > 0 then p else q
+
+        touch(r) + touch(r)
+
+    // Richards' worker: one payload only read, the other handed to a parameter the callee keeps.
+    handed(word: Data, work: Option[&Rec], h: *Holder) -> int
+        val r = word match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        val w = work match
+            Some(x) -> x
+            None -> return touch(r)
+
+        touch(r) + take(h, w)
+
+    // Richards' device: one `match` temporary filled from the parameter and from the heap.
+    mixed(work: Option[&Rec], word: Data, h: *Holder) -> int
+        val r = word match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        work match
+            None ->
+                val p = h.rec match
+                    Some(p) -> p
+                    None -> return touch(r)
+
+                h.rec = None
+                touch(r) + take(h, p)
+            Some(w) ->
+                h.rec = Some(w)
+                touch(r) + touch(w)
+
+    stored(d: Data, h: *Holder) -> int
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        h.rec = Some(r)
+        touch(r)
+
+    owned(d: Data, k: *Keeper) -> int
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        val n = touch(r)
+
+        k.data = d
+        n
+
+    rebound(d: Data, n: int) -> int
+        var d = d
+
+        if n > 0 then d = Device(Rec(n, None))
+
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        touch(r)
+
+    escaping(d: Data) -> int
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        touch(r) + peek(&d)
+
+    main()
+        val a = Rec(1, None)
+        var h = Holder(None)
+        var k = Keeper(Other(0))
+        val f = (cw: Data) ->
+            val r = cw match
+                Device(x) -> x
+                Other(_) -> panic("no")
+
+            touch(r) + touch(r)
+
+        print(plain(Device(a)), optional(Some(a)), direct(a, a), f(Device(a)))
+        print(handed(Device(a), Some(Rec(6, None)), &h), handed(Device(a), None, &h))
+        print(mixed(None, Device(a), &h), mixed(None, Device(a), &h), mixed(Some(Rec(7, None)), Device(a), &h))
+        print(stored(Device(a), &h), owned(Device(Rec(2, None)), &k), rebound(Device(Rec(3, None)), 4))
+        print(escaping(Device(Rec(5, None))))
+        h.rec = None
+        k.data = Other(0)
+        print("end")
+    """
+
+// The functions of the source lowered beside the standard library, each as its symbol and its text;
+// nothing when the library cannot be found.
+private bps_funcs() -> Buf[(string, string)]
+    var none: Buf[(string, string)] = buf()
+
+    std_root() match
+        Err(_) -> return none
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> return none
+            Ok(units) ->
+                var all: Buf[Program] = buf()
+
+                for item in units
+                    all.push(item)
+
+                val parsed = parse(source_of("test.sysl", bps_source()))
+
+                all.push(parsed.program)
+
+                val done = analyze_bodies(all, host_target())
+
+                if !done.reported.is_empty() then assert(false, done.reported[0].diag.message)
+
+                val whole = program_of(done, "")
+                val promotions = post_analysis_checks(done.an, whole, buf())
+                val lowered = codegen_with_gaps(prune(strip_tests(whole), program_own(all)), host_target(), promotions)
+
+                func_texts(ir_print_module(lowered.0))
+end bps_funcs
+
+// The text of the function named `symbol`, or of the first whose text holds `symbol` where it is a
+// parameter such as `%cw.param` (a closure's body, whose name is numbered).
+private bps_ir(fs: Buf[(string, string)], symbol: string) -> string
+    val by_param = symbol.starts_with("%")
+
+    for item in fs
+        if by_param && item.1.contains(symbol) || !by_param && names_as_written(item.0, symbol) then return item.1
+
+    assert(false, s"no function '$symbol'")
+    ""
+end bps_ir
+
+private bps_count(text: string, needle: string) -> int = int(text.count_of(needle))
+
+// The retains and releases of `text`, as `retains/releases`.
+private bps_counts(text: string) -> string =
+    s"${bps_count(text, "call void @arc.retain(")}/${bps_count(text, "call void @arc.release")}"
+
+// guards: a binding read out of a borrowed parameter takes no share
+@test("a payload, an Option's payload, a reference parameter and a closure's parameter are read for nothing")
+bps_emitted_dropped()
+    val fs = bps_funcs()
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    for name in ["plain", "optional", "direct", "%cw.param"]
+        val ir = bps_ir(fs, name)
+
+        assert_eq(bps_counts(ir), "0/0", ir)
+
+// guards: a value handed on keeps its counts; the value only read beside it does not
+@test("a payload handed to a keeping parameter keeps its counts while the one only read beside it takes none")
+bps_emitted_handed()
+    val fs = bps_funcs()
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    // `w`: its binding's retain, the call's, and the binding's release; `r` takes nothing.
+    val handed = bps_ir(fs, "handed")
+
+    assert_eq(bps_counts(handed), "2/1", handed)
+
+    // A temporary written from the heap as well is no frame slot of the parameter's: the heap packet
+    // keeps its binding's retain and the parameter's payload stored there keeps its copy, while `r`
+    // still takes nothing.
+    val mixed = bps_ir(fs, "mixed")
+
+    assert_eq(bps_counts(mixed), "3/2", mixed)
+    assert_eq(bps_count(mixed, "call void @arc.copy."), 1, mixed)
+
+// guards: an owned, rebound or escaping parameter and a field store keep the share
+@test("an owned parameter, a rebound one, one whose address is taken and a field store from the binding keep the share")
+bps_emitted_kept()
+    val fs = bps_funcs()
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    // `owned` is found by its parameter: its symbol carries `.owned`.
+    for name in ["%k.param", "rebound", "escaping", "stored"]
+        val ir = bps_ir(fs, name)
+
+        assert_eq(bps_counts(ir), "1/1", ir)
+
+    val stored = bps_ir(fs, "stored")
+
+    assert_eq(bps_count(stored, "call void @arc.copy."), 1, stored)
+
+@test("every shape runs on the counted heap with its destructors in order, nothing left live, and the shares counted")
+bps_counted_heap()
+    if !lbr_ready() then return
+
+    val prog = lbr_program(bps_source())
+    val out_dir = lbr_temp("sysl-bps-exe")
+
+    force_alloc_counting(true)
+    force_retain_counting(true)
+
+    val built = build_native_program(prog, None, None, DefaultOptimization, Some(s"$out_dir/program"))
+
+    force_alloc_counting(false)
+    force_retain_counting(false)
+
+    val ran = built match
+        Err(why) -> (failure_text(why), "")
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> ("could not be started", "")
+                Ok(o) -> (o.text, o.err.unwrap_or(""))
+
+    lbr_drop([prog, out_dir])
+
+    assert_eq(ran.0, "4 4 4 4\n8 2\ndrop 6\n8 8 10\ndrop 7\ndrop 4\n2 3 5\ndrop 3\n11\ndrop 5\ndrop 2\nend\ndrop 1\n",
+              ran.1)
+    assert(!ran.1.contains("still live"), ran.1)
+
+    // Nine shares fewer than each binding counting its own.
+    retain_count_reported(ran.1) match
+        Some(c) -> assert_eq(s"${c.retains}/${c.releases}", "17/24", ran.1)
+        None -> assert(false, s"no count was reported: '${ran.1}'")
+
+// -- what looks at the count -----------------------------------------------------------------------------
+
+// A binding read out of a borrowed parameter that is asked `is_unique` or given up by `into_raw` keeps
+// its count: the copy is a second holder beside the caller's, and the raw pointer carries a count of its
+// own to whoever adopts it. A frame array holding the parameter, written while it is walked, still
+// takes nothing.
+private const bps_counted_source: string = raw"""
+    import sysl.raw.from_raw
+
+    struct Rec
+        id: int
+
+    impl Drop for Rec
+        drop(self) = print("drop", self.id)
+
+    enum Data
+        Device(rec: &Rec)
+        Other(n: int)
+
+    give(d: Data) -> *Rec
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        r.into_raw()
+
+    give_direct(r: &Rec) -> *Rec
+        val c = r
+
+        c.into_raw()
+
+    adopt(p: *Rec) -> int
+        val r: &Rec = from_raw(p)
+
+        r.id
+
+    sole(d: Data) -> bool
+        val r = d match
+            Device(x) -> x
+            Other(_) -> panic("no")
+
+        r.is_unique()
+
+    sole_direct(r: &Rec) -> bool
+        var c = r
+
+        c.is_unique()
+
+    framed(r: &Rec) -> int
+        var arr = [Some(r), None]
+        var t = 0
+
+        for x in arr
+            arr[0] = None
+            t += x match
+                Some(y) -> y.id
+                None -> 0
+
+        t
+
+    main()
+        val a = Rec(1)
+
+        print(sole(Device(a)), sole_direct(a))
+        print(framed(a), a.id)
+        print(adopt(give(Device(a))), adopt(give_direct(a)), a.id)
+        print("end")
+    """
+
+@test("a binding read out of a borrowed parameter keeps its count where 'is_unique' asks it or 'into_raw' gives it up")
+bps_count_looked_at()
+    if !lbr_ready() then return
+
+    val prog = lbr_program(bps_counted_source)
+    val out_dir = lbr_temp("sysl-bps-looked")
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(prog, None, None, DefaultOptimization, Some(s"$out_dir/program"))
+
+    force_alloc_counting(false)
+
+    val ran = built match
+        Err(why) -> (failure_text(why), "")
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> ("could not be started", "")
+                Ok(o) -> (o.text, o.err.unwrap_or(""))
+
+    lbr_drop([prog, out_dir])
+
+    assert_eq(ran.0, "false false\n1 1\n1 1 1\nend\ndrop 1\n", ran.1)
+    assert(!ran.1.contains("still live"), ran.1)
+end bps_count_looked_at

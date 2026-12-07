@@ -1,0 +1,420 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+
+// **A share read out of a borrowed parameter's own frame slot is no share at all**, whatever runs
+// before it is given back.
+//
+// A borrowed parameter is one its caller holds a count on for the whole call (`emit_expr.sysl`'s
+// `guaranteed_arg`): the body reads it through that count and never gives it back. A reference read out
+// of the parameter's own bytes -- the payload a `match` binds, as every Richards task body does with
+// `word_arg match Device(d) -> d` -- is held by the same count, for the same length:
+//
+//     fn(work: Option[&Packet], word: TaskData) -> ...
+//         val data = word match           // retain the payload
+//             Device(d) -> d
+//         ... calls that may release anything ...
+//         data.pending                    // release data, on every way out
+//
+// `arc_cover.sysl` asks for a window that runs no code, because it leans on nothing but the window; a
+// window here may hold any call, since what keeps the object alive is the caller's count, which the
+// body cannot give back. So every retain of such a value goes, with every release of it.
+//
+// **Which slot.** The slot `%p.addr` of a parameter the function does not own (`Emit.borrowed_slots`,
+// from `emit_func.sysl`): stored exactly once, with `%p.param`, and otherwise only read -- its address,
+// and every field address taken of it, is only ever the address of a load or the base of another field
+// address. An owned parameter's slot is the function's own count, which the body may hand on, so it is
+// never one; nor is a parameter the body writes, or one whose address leaves the frame.
+//
+// **Which values** (`fed`): every value read out of such a slot (followed through field reads), every
+// value put together from those (field writes, casts, a select of two), and every value read out of a
+// slot of the frame such values are stored into, where that slot's address too stays in the frame and
+// every store to it is of such a value or a constant. These values hold no count of their own but what
+// their retains took, and each count one took ends at one of their releases -- or at a store of one of
+// them into storage outside the frame, a `return`, or an owning call: a *hand-over*. The fed values are
+// joined into groups wherever one flows into another (a field read or write, a cast, a select, a kept
+// slot's store and load). A group with a hand-over keeps all its counts, since the count handed on is
+// one of them (a field write from the binding keeps its own count; Richards' worker hands `work` to
+// `queue_packet`). Every retain and release of every other group goes.
+//
+// **Why it is sound.** A group's values reach their object only through one another, so the counts the
+// group takes are the counts it gives back, on every path; dropping all of a group's counts removes as
+// many of one as of the other. The object stays alive between them by the caller's count. Anything else
+// a fed value meets -- a value of unknown shape, a phi, an inline `asm`, a weak count -- leaves the
+// function as it was.
+//
+// **A value that looks at the count, or takes one for a raw pointer, is a hand-over too** (`counted`,
+// `Emit.count_uses`): `is_unique` loads the strong count straight through the reference and must count
+// a copy of a lent parameter as a second holder, and `into_raw`'s payload address carries the count its
+// retain took to whoever adopts the pointer.
+drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[string]) -> Buf[IrBlock]
+    if borrowed.is_empty() then return blocks
+
+    var defs: Map[string, Inst] = map()
+    var roots: Map[string, string] = map()
+
+    for b in blocks
+        for inst in b.instrs
+            inst match
+                InAlloca(d, _, _) -> roots.put(v_render(d), v_render(d))
+                InGep(d, _, _, _) -> defs.put(v_render(d), inst)
+                InGepInBounds(d, _, _, _) -> defs.put(v_render(d), inst)
+                InInsert(d, _, _, _, _, _) -> defs.put(v_render(d), inst)
+                _ -> ()
+
+    // Every field address of a slot is rooted at it, followed in the order the blocks name them until
+    // nothing more is found.
+    var grew = true
+
+    while grew
+        grew = false
+
+        for b in blocks
+            for inst in b.instrs
+                val (d, p) = inst match
+                    InGep(d, _, p, _) -> (v_render(d), v_render(p))
+                    InGepInBounds(d, _, p, _) -> (v_render(d), v_render(p))
+                    _ -> ("", "")
+
+                if d != "" && !roots.has(d) && roots.has(p)
+                    roots.put(d, roots.get(p).unwrap())
+                    grew = true
+
+    // A slot leaves the frame where any address rooted at it is anything but the address of a load or a
+    // store, or the base of a field address.
+    var escaped: Set[string] = set()
+    var stored: Map[string, int] = map()
+
+    for b in blocks
+        for inst in b.instrs
+            val base = inst match
+                InGep(_, _, p, _) -> v_render(p)
+                InGepInBounds(_, _, p, _) -> v_render(p)
+                _ -> ""
+
+            for v in escaping_operands(inst)
+                val n = v_render(v)
+
+                if n != base && roots.has(n) then escaped.add(roots.get(n).unwrap())
+
+            inst match
+                InStore(_, _, p, _, _) -> roots.get(v_render(p)) match
+                    Some(r) -> stored.put(r, stored.get(r).unwrap_or(0) + 1)
+                    None -> ()
+                _ -> ()
+
+        b.terminator match
+            Some(t) ->
+                for v in escaping_operands(t)
+                    val n = v_render(v)
+
+                    if roots.has(n) then escaped.add(roots.get(n).unwrap())
+            None -> ()
+
+    // The borrowed parameters' slots: written once, whole, with what the caller handed.
+    var params: Set[string] = set()
+
+    for s in borrowed
+        if roots.get(s).unwrap_or("") == s && !escaped.has(s) && stored.get(s).unwrap_or(0) == 1 &&
+           entry_store_of(blocks, s)
+            params.add(s)
+
+    if params.is_empty() then return blocks
+
+    // The fed values, and the slots of the frame they are kept in, to a fixed point. A slot that is also
+    // written with a value holding a count of its own -- a `match` temporary one arm fills from the
+    // parameter and another from the heap -- is mixed: no load of it is fed, and a fed value stored
+    // there is handed over.
+    var fed: Set[string] = set()
+    var kept: Set[string] = set()
+    var mixed: Set[string] = set()
+    var settled = false
+
+    while !settled
+        fed = set()
+        kept = set()
+        grew = true
+
+        while grew
+            grew = false
+
+            for b in blocks
+                for inst in b.instrs
+                    val d = fed_by(inst, roots, params, kept, fed)
+
+                    if d != "" && !fed.has(d)
+                        fed.add(d)
+                        grew = true
+
+                    inst match
+                        InStore(_, v, p, _, _) ->
+                            if fed.has(v_render(v))
+                                roots.get(v_render(p)) match
+                                    Some(r) ->
+                                        if !escaped.has(r) && !params.has(r) && !mixed.has(r) && !kept.has(r)
+                                            kept.add(r)
+                                            grew = true
+                                    None -> ()
+                        _ -> ()
+
+        settled = true
+
+        for b in blocks
+            for inst in b.instrs
+                inst match
+                    InStore(ty, v, p, _, _) ->
+                        val r = roots.get(v_render(p)).unwrap_or("")
+
+                        if kept.has(r) && !scalar_type(ty) && !inert_value(defs, v, fed)
+                            mixed.add(r)
+                            settled = false
+                    _ -> ()
+
+    if fed.is_empty() then return blocks
+
+    // The fed values joined where one flows into another, through a field read or write, a cast, a
+    // select, or a slot of the frame they are kept in: one group per object reached.
+    var group: Map[string, string] = map()
+
+    for b in blocks
+        for inst in b.instrs
+            val d = fed_by(inst, roots, params, kept, fed)
+
+            if d != ""
+                inst match
+                    InLoad(_, _, p, _, _) -> join(&group, d, roots.get(v_render(p)).unwrap_or(""))
+                    _ ->
+                        for n in fed_uses(inst, fed)
+                            join(&group, d, n)
+
+            inst match
+                InStore(_, v, p, _, _) ->
+                    val r = roots.get(v_render(p)).unwrap_or("")
+
+                    if fed.has(v_render(v)) && kept.has(r) then join(&group, v_render(v), r)
+                _ -> ()
+
+    // Every use of a fed value, judged.
+    var retains: Buf[(string, string)] = buf()
+    var releases: Buf[(string, string)] = buf()
+    var handed: Set[string] = set()
+
+    for b in 0..<blocks.len()
+        val instrs = blocks[b].instrs
+
+        for i in 0..<instrs.len()
+            val inst = instrs[i]
+            val at = s"$b:$i"
+
+            // A store into a slot fed values are kept in is of a fed value or a constant.
+            inst match
+                InStore(ty, v, p, _, _) ->
+                    val r = roots.get(v_render(p)).unwrap_or("")
+
+                    if kept.has(r) && !scalar_type(ty) && !inert_value(defs, v, fed) then return blocks
+                _ -> ()
+
+            arc_call_of(inst) match
+                Some((name, v)) ->
+                    val n = v_render(v)
+
+                    if fed.has(n)
+                        if name == "arc.weak_retain" || name == "arc.weak_release" then return blocks
+
+                        if release_for(name).is_some()
+                            retains.push((n, at))
+                        else if is_release(name)
+                            releases.push((n, at))
+                        else
+                            return blocks
+
+                    continue
+                None -> ()
+
+            val looks = inst match
+                InLoad(d, _, _, _, _) -> counted.has(v_render(d))
+                InGep(d, _, _, _) -> counted.has(v_render(d))
+                InGepInBounds(d, _, _, _) -> counted.has(v_render(d))
+                _ -> false
+
+            for n in fed_uses(inst, fed)
+                if looks
+                    handed.add(group_of(group, n))
+                    continue
+
+                use_of(inst, n, roots, kept, fed, defs) match
+                    UseBorrow -> ()
+                    UseInto -> ()
+                    UseHand -> handed.add(group_of(group, n))
+                    UseUnknown -> return blocks
+
+        blocks[b].terminator match
+            Some(t) ->
+                for n in fed_uses(t, fed)
+                    t match
+                        InRet(_, _) -> handed.add(group_of(group, n))
+                        InCondBr(_, _, _) -> ()
+                        InSwitch(_, _, _, _) -> ()
+                        _ -> return blocks
+            None -> ()
+
+    // A group with a hand-over keeps every count it takes and gives back, as it was: the count handed
+    // on is one of them. Every other group's counts go.
+    var dropped: Set[string] = set()
+
+    for (n, at) in retains
+        if !handed.has(group_of(group, n)) then dropped.add(at)
+
+    for (n, at) in releases
+        if !handed.has(group_of(group, n)) then dropped.add(at)
+
+    if dropped.is_empty() then return blocks
+
+    var out: Buf[IrBlock] = buf()
+
+    for b in 0..<blocks.len()
+        var instrs: Buf[Inst] = buf()
+        val from = blocks[b].instrs
+
+        for i in 0..<from.len()
+            if !dropped.has(s"$b:$i") then instrs.push(from[i])
+
+        out.push(IrBlock(blocks[b].label, instrs, blocks[b].terminator))
+
+    out
+end drop_param_shares
+
+// The group `n` belongs to: the name its joins lead to.
+private group_of(group: Map[string, string], n: string) -> string
+    var at = n
+
+    loop
+        group.get(at) match
+            Some(next) -> at = next
+            None -> return at
+end group_of
+
+// Puts the groups of `a` and `b` together.
+private join(group: *Map[string, string], a: string, b: string)
+    val ra = group_of(*group, a)
+    val rb = group_of(*group, b)
+
+    if ra != rb then group.put(ra, rb)
+
+// How a fed value is used by an instruction other than a count's own retain or release.
+private enum ParamUse
+    UseBorrow
+    UseInto
+    UseHand
+    UseUnknown
+
+// Whether the one store to the slot `s` is of the parameter it is named for, whole.
+private entry_store_of(blocks: Buf[IrBlock], s: string) -> bool
+    if blocks.is_empty() then return false
+
+    for inst in blocks[0].instrs
+        inst match
+            InStore(_, v, p, _, _) ->
+                if v_render(p) == s
+                    return s.ends_with(".addr") && v_render(v) == s"${s[0..<s.bytes.len - 5]}.param"
+            _ -> ()
+
+    false
+end entry_store_of
+
+// The value `inst` defines that is fed, or "": a load of a borrowed parameter's slot or of a slot fed
+// values are kept in, a field read, field write, cast or select of fed values.
+private fed_by(inst: Inst, roots: Map[string, string], params: Set[string], kept: Set[string],
+               fed: Set[string]) -> string = inst match
+    InLoad(d, _, p, acc, _) ->
+        val r = roots.get(v_render(p)).unwrap_or("")
+
+        if is_plain_access(acc) && (params.has(r) || kept.has(r)) then v_render(d) else ""
+    InExtract(d, _, agg, _) -> if fed.has(v_render(agg)) then v_render(d) else ""
+    InInsert(d, _, agg, _, v, _) ->
+        if (fed.has(v_render(agg)) || fed.has(v_render(v))) then v_render(d) else ""
+    InCast(d, _, _, v, _) -> if fed.has(v_render(v)) then v_render(d) else ""
+    InSelect(d, _, _, a, b, _) -> if fed.has(v_render(a)) || fed.has(v_render(b)) then v_render(d) else ""
+    _ -> ""
+
+// The fed values among the operands of `inst`, each once.
+private fed_uses(inst: Inst, fed: Set[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+    var seen: Set[string] = set()
+    var all = escaping_operands(inst)
+
+    inst match
+        InLoad(_, _, p, _, _) -> all.push(p)
+        InStore(_, _, p, _, _) -> all.push(p)
+        _ -> ()
+
+    for v in all
+        val n = v_render(v)
+
+        if fed.has(n) && !seen.has(n)
+            seen.add(n)
+            out.push(n)
+
+    out
+end fed_uses
+
+// How `inst` uses the fed value `n`.
+private use_of(inst: Inst, n: string, roots: Map[string, string], kept: Set[string], fed: Set[string],
+               defs: Map[string, Inst]) -> ParamUse = inst match
+    InStore(_, v, p, _, _) ->
+        if v_render(v) != n then UseBorrow
+        else if v_render(p) == n then UseUnknown
+        else
+            val r = roots.get(v_render(p)).unwrap_or("")
+
+            if kept.has(r) then UseInto else UseHand
+    InLoad(_, _, _, _, _) -> UseBorrow
+    InGep(_, _, _, _) -> UseBorrow
+    InGepInBounds(_, _, _, _) -> UseBorrow
+    InIntCmp(_, _, _, _, _) -> UseBorrow
+    InBin(_, _, _, _, _) -> UseBorrow
+    InExtract(_, _, _, _) -> UseBorrow
+    InCast(_, _, _, _, _) -> UseInto
+    // Put together with what holds no count, or with other fed values: the new value is fed.
+    InInsert(_, _, agg, vty, v, _) ->
+        if inert_value(defs, agg, fed) && (scalar_type(vty) || inert_value(defs, v, fed)) then UseInto
+        else UseUnknown
+    InSelect(_, _, _, a, b, _) ->
+        if (fed.has(v_render(a)) || holds_nothing(a)) && (fed.has(v_render(b)) || holds_nothing(b)) then UseInto
+        else UseUnknown
+    InCall(_, _, callee, _, _, _, _, _) ->
+        callee match
+            VGlobal(name) -> if name.ends_with(".owned") then UseHand else UseBorrow
+            _ -> UseBorrow
+    InAtomicRmw(_, _, _, _, v, _) -> if v_render(v) == n then UseHand else UseBorrow
+    InCmpXchg(_, _, _, _, b, _) -> if v_render(b) == n then UseHand else UseBorrow
+    _ -> UseUnknown
+
+// Whether the constant `v` holds no count.
+private holds_nothing(v: Val) -> bool = v match
+    VNull -> true
+    VZero -> true
+    VUndef -> true
+    VPoison -> true
+    VInt(_) -> true
+    VBool(_) -> true
+    VFloat(_) -> true
+    _ -> false
+
+// Whether `v` holds no count: a constant that holds none, a fed value, or a value put together of
+// those.
+private inert_value(defs: Map[string, Inst], v: Val, fed: Set[string]) -> bool
+    if holds_nothing(v) || fed.has(v_render(v)) then return true
+
+    defs.get(v_render(v)) match
+        Some(InInsert(_, _, agg, vty, value, _)) ->
+            inert_value(defs, agg, fed) && (scalar_type(vty) || inert_value(defs, value, fed))
+        _ -> false
+end inert_value
+
+// Whether a value of `ty` is a number, which holds no count.
+private scalar_type(ty: LType) -> bool = ty match
+    LInt(_) -> true
+    LFloat(_, _) -> true
+    _ -> false
