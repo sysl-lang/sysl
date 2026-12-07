@@ -9,7 +9,9 @@ import sysl.math.bigint.to_string
 // use`). **So does one whose value is an untyped constant**, the literal it stands for
 // (`untyped_const_read`): `val n = N` is open exactly as `val n = 7` is, **and one whose value is
 // arithmetic over nothing else** -- `1 + 2`, `0xF0 | 0x0F`, `-(1 << 4)`, `N * 2` -- which is the
-// one number it folds to. Each name of `val a, b = 1, 2.5` and of `val (a, b) = (1, 2.5)` is open
+// one number it folds to, **and one whose value is an `if` or a `match` guessing on every branch**
+// -- `if c then i else 7` over an open `i` -- which is fixed as one number would be, every branch
+// read at the type its use gave it. Each name of `val a, b = 1, 2.5` and of `val (a, b) = (1, 2.5)` is open
 // on its own, filed under where its own value starts.
 //
 // **A use fixes a type where it stands at one**: compared with a typed operand, assigned a typed
@@ -177,6 +179,10 @@ private may_open(cx: &Analyzer, e: Expr, stmts: Buf[Stmt]) -> bool
         Unary(op, operand) -> (op == "-" || op == "~") && may_open(cx, operand, stmts)
         Binary(op, l, r) ->
             (arithmetic_op(op) || op == "<<" || op == ">>") && may_open(cx, l, stmts) && may_open(cx, r, stmts)
+        // Whether every branch guesses is asked once the reading reaches it, where the names its
+        // branches read are bound.
+        IfExpr(_, _, else_body, _) -> else_body.is_some()
+        MatchExpr(_, _) -> true
         _ -> false
 end may_open
 
@@ -326,21 +332,41 @@ private open_shaped(e: Expr) -> bool = *e.kind match
     Binary(_, _, _) -> true
     Call(_, _) -> true
     TypeArgs(_, _, _) -> true
+    IfExpr(_, _, _, _) -> true
+    MatchExpr(_, _) -> true
     _ -> false
 
 // Records a binding just made as one waiting for its first use, where it is one: its value a bare
-// literal, an untyped constant or arithmetic over nothing else.
+// literal, an untyped constant, arithmetic over nothing else, or an `if` or a `match` guessing on
+// every branch (`open_branches_default`).
 open_binding(cx: &Analyzer, span: Span, name: string, typ: Option[TypeRef], init: Expr, unique: string)
     if typ.is_none() then open_binding_at(cx, span.start, name, init, unique)
 
 // The same for a binding filed under `at`, one name of several.
 open_binding_at(cx: &Analyzer, at: usize, name: string, init: Expr, unique: string)
-    val fallback = const_arith_default(cx, init)
+    val fallback = const_arith_default(cx, init).or_else(() -> open_branches_default(cx, init))
 
     if fallback.is_none() then return
 
     cx.push_open(OpenVar(unique, at, init, cx.var_fix_log.len(), false, fallback.unwrap(), name, None))
 end open_binding_at
+
+// **An `if` or a `match` whose every finishing branch guesses is open as a literal is**
+// (`branches_guess`): `val w = if c then i else 7` takes its type from its first fixing use, read
+// into every branch, so an open name there is fixed by it too. Its default is the type the value
+// comes to read on its own, where that is a literal's, `int` or `real`; a value of any other type --
+// a pair, a string -- leaves the binding as it is.
+private open_branches_default(cx: &Analyzer, init: Expr) -> Option[Type]
+    if !branches_guess(cx, init) then return None
+
+    val tried = begin_trial(cx)
+    val t = texpr_type(type_expr(cx, init, None))
+    val refused = refused_since(cx, tried)
+
+    discard_trial(cx, tried)
+
+    if refused || !(type_eq(t, int_type()) || type_eq(t, real_type())) then None else Some(t)
+end open_branches_default
 
 // **Records a binding whose value left a type argument open as one waiting for its first use**: a
 // `val` or `var` with no type written, whose value, read since the `said`th complaint, was refused
@@ -504,8 +530,8 @@ note_var_fix(cx: &Analyzer, unique: string, fixing: Type, use: Span, beside: boo
 
     val unfitting_told = beside && type_eq(o.fallback, int_type()) && integer_scalar(ty)
 
-    if !o.counted && !literal_fits(cx, o.init, ty) && !unfitting_told
-        val note = s"'${o.name}' stayed ${type_show(o.fallback)}: ${value_shown(cx, o)} does not fit ${type_show(ty)}"
+    if !o.counted && !value_fits(cx, o.init, ty) && !unfitting_told
+        val note = s"'${o.name}' stayed ${type_show(o.fallback)}: ${value_shown(cx, o, ty)} does not fit ${type_show(ty)}"
 
         cx.var_fix_log.push(VarFix(o.at, ty, o.fallback, use, false, note))
         return
@@ -513,6 +539,33 @@ note_var_fix(cx: &Analyzer, unique: string, fixing: Type, use: Span, beside: boo
 
     cx.var_fix_log.push(VarFix(o.at, ty, o.fallback, use, true, took_note(cx, o.name, ty, use)))
 end note_var_fix
+
+// Whether an open binding's value reads at `ty`. An `if` or a `match` is asked branch by branch: a
+// branch naming another binding still open fits where that binding's own value would, since reading
+// it at `ty` fixes it there -- a counted `for`'s variable at any integer type.
+private value_fits(cx: &Analyzer, init: Expr, ty: Type) -> bool =
+    if open_branches(init) then unfitting_branch(cx, init, ty).is_none() else literal_fits(cx, init, ty)
+
+// The first finishing branch of an `if` or a `match` value that does not read at `ty`, which is the
+// one a note about the binding quotes.
+private unfitting_branch(cx: &Analyzer, init: Expr, ty: Type) -> Option[Expr]
+    val found: Buf[Expr] = buf()
+
+    every_branch_value(cx, init, v ->
+        val fits = waiting_open(cx, v) match
+            Some(o) -> if o.counted then integer_scalar(ty) else value_fits(cx, o.init, ty)
+            None -> literal_fits(cx, v, ty)
+
+        if !fits then found.push(v)
+        fits)
+
+    if found.is_empty() then None else Some(found[0])
+end unfitting_branch
+
+private open_branches(e: Expr) -> bool = *e.kind match
+    IfExpr(_, _, _, _) -> true
+    MatchExpr(_, _) -> true
+    _ -> false
 
 // **A use fixes a binding whose value left a type argument open where the type it is used at agrees
 // with what the value already knows** -- `Option[int]` for a `None`, `Result[int, Diag]` for a
@@ -569,19 +622,28 @@ private all_fill(known: Buf[Type], ts: Buf[Type]) -> bool
 end all_fill
 
 // An open binding's value as a note quotes it: the number arithmetic over literals folds to, read at
-// the binding's default, and the value as written otherwise.
-private value_shown(cx: &Analyzer, o: OpenVar) -> string
-    if literal_default(o.init).is_some() then return show_expr(o.init)
+// the binding's default, the branch of an `if` or a `match` that does not fit `ty`, and the value as
+// written otherwise.
+private value_shown(cx: &Analyzer, o: OpenVar, ty: Type) -> string
+    val unfitting = if open_branches(o.init) then unfitting_branch(cx, o.init, ty) else None
+
+    shown_number(cx, unfitting.unwrap_or(o.init), o.fallback)
+
+private shown_number(cx: &Analyzer, e: Expr, fallback: Type) -> string
+    *e.kind match
+        IntLit(_, _, _) -> return show_expr(e)
+        FloatLit(_, _) -> return show_expr(e)
+        _ -> ()
 
     val tried = begin_trial(cx)
-    val t = type_expr(cx, o.init, Some(o.fallback))
+    val t = type_expr(cx, e, Some(fallback))
 
     discard_trial(cx, tried)
 
     *t.kind match
         TIntLit(v, _) -> to_string(v)
-        _ -> show_expr(o.init)
-end value_shown
+        _ -> show_expr(e)
+end shown_number
 
 // The type arithmetic or a comparison on a `t` computes in: a transparent subtype that checks something is read at
 // its base, while a derived one, and one that is only a name, stays itself.

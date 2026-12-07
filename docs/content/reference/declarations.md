@@ -304,6 +304,46 @@ print(total)
 2028
 ```
 
+**A binding whose value is an `if` or a `match` that guesses on every branch is open too**: each
+branch that finishes is a literal, an untyped constant or a binding still open, as above, so the
+value has no type of its own and is fixed as one number would be. The first use that fixes the
+binding fixes every branch with it, an open name there included: below, `w` and `a` are both
+`usize`. With no such use the binding keeps the type the value comes to alone, `int` or `real`. A
+branch of several lines guesses where it ends in a literal; a name its own lines may have declared is
+not believed. A branch with a type of its own gives the value that type, and the binding is not open.
+
+```sysl
+model(at: usize, length: usize) -> usize = at + length
+
+var total: usize = 0
+
+for a in 0..<3
+    val w = if a < 1 then a else 7
+    total += model(w, 1)
+
+print(total)
+```
+
+```output
+17
+```
+
+A later use at another type is refused as it would be with the type written:
+
+```sysl
+model(at: usize, length: usize) -> usize = at + length
+take(b: u8) -> u8 = b
+
+val ready = true
+val w = if ready then 0 else 7
+print(model(w, 1))
+print(take(w))
+```
+
+```error
+'b' of 'take' is u8, but usize was given
+```
+
 **A generic call reads such a binding as it reads the literal itself**, as Rust's integer variables
 unify: it decides no type parameter while an argument with a type of its own is there, and is fixed
 at the parameter the call arrives at. In `pick(k, b)` with `b` a `u8`, the call is a `u8` call, in

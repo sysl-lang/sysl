@@ -2318,6 +2318,35 @@ private guessing_in(cx: &Analyzer, stmts: Buf[Stmt], bound: Option[Buf[string]])
     Some(e) -> guesses(cx, e, branch_scope(stmts, bound))
     None -> false
 
+// **Whether an `if` or a `match` guesses on every branch that finishes** -- each is a literal, an
+// untyped constant or a binding still waiting for its first use, read as `guesses` reads a branch --
+// so that the whole has no type of its own and a binding given it is open, as `val w = 0` is
+// (`var_first_use.sysl`). One branch at least has to finish.
+branches_guess(cx: &Analyzer, e: Expr) -> bool = *e.kind match
+    IfExpr(_, _, _, _) -> every_branch_guesses(cx, e, nothing_bound())
+    MatchExpr(_, arms) ->
+        var any = false
+
+        for arm in arms
+            if guessing_in(cx, arm.body, arm_scope(arm)) then any = true
+            else if !stops(cx, arm.body) then return false
+
+        any
+    _ -> false
+
+// Whether `holds` answers yes of the value of every finishing branch of a `branches_guess` value,
+// an `if` nested in a branch asked branch by branch. A branch that stops holds nothing to ask about.
+every_branch_value(cx: &Analyzer, e: Expr, holds: (Expr) -> bool) -> bool = *e.kind match
+    IfExpr(_, then_body, else_body, _) ->
+        branch_value_holds(cx, then_body, holds) &&
+            else_body.map(b -> branch_value_holds(cx, b, holds)).unwrap_or(true)
+    MatchExpr(_, arms) -> arms.all(arm -> branch_value_holds(cx, arm.body, holds))
+    _ -> holds(e)
+
+private branch_value_holds(cx: &Analyzer, stmts: Buf[Stmt], holds: (Expr) -> bool) -> bool =
+    if stops(cx, stmts) then true
+    else block_value(stmts).map(v -> every_branch_value(cx, v, holds)).unwrap_or(true)
+
 // Whether a value block's value knows its type only **in part**: a construction with a guessing
 // part somewhere inside it, beside parts that know -- `(n, 0)`, `Some(0)`, `[x, 1]`.
 //

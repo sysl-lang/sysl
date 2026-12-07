@@ -1,0 +1,339 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A `val` or `var` whose value is an `if` or a `match` guessing on every finishing branch -- a
+// literal, an untyped constant, or a binding still waiting for its first use (`expr_flow.sysl`'s
+// `branches_guess`) -- is open as `val w = 0` is (`var_first_use.sysl`): its first fixing use gives
+// it a type, every branch is read at that type, and an open name in a branch is fixed by it too. With
+// no fixing use it keeps the type the value comes to alone. A later use at another type is refused as
+// it would be with the type written; a branch that does not fit is refused at the use, with a note
+// naming the branch.
+//
+// Not covered here, and why: a branch of a type of its own (fv1's rule, `tests_ofa_open_fixed_by_arm`);
+// a value of a pair or a string, which no literal binding's default is and which stays as it was; a
+// `match` nested in a branch, which `guesses` does not read as guessing, so the value is not open.
+
+private obv_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end obv_ready
+
+// What a program prints, built and run.
+private obv_ran(text: string) -> string
+    val root = make_temp_dir("sysl-obv").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end obv_ran
+
+// Everything a source has to say for itself.
+private obv_err(text: string) -> string
+    val root = make_temp_dir("sysl-obv").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end obv_err
+
+// Whether a report says the binding `z<name>` was handed is of a type.
+private obv_is(report: string, name: string, ty: string) -> bool =
+    report.contains(s"error: cannot initialize 'z$name': declared bool but the value is $ty\n")
+
+@test("an if over a for variable and a literal takes its type from a later argument")
+obv_for_variable_and_literal()
+    if !obv_ready() then return
+
+    assert_eq(obv_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for a in 0..<3
+                val w = if a < 1 then a else 7
+                total += model(w, 1)
+            print(total)
+        """), "17\n")
+
+    val report = obv_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for a in 0..<3
+                val w = if a < 1 then a else 7
+                total += model(w, 1)
+                val za: bool = a
+                val zw: bool = w
+        """)
+
+    assert(obv_is(report, "a", "usize"), report)
+    assert(obv_is(report, "w", "usize"), report)
+
+@test("literal branches in an if, an elif chain, a match, a nested if and a stopping branch are open")
+obv_literal_branches()
+    if !obv_ready() then return
+
+    assert_eq(obv_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            val c = true
+            val w = if c then 0 else 7
+            print(model(w, 1))
+            val e = if !c then 1 elif c then 2 else 3
+            print(model(e, 1))
+            val m = 2 match
+                1 -> 10
+                2 -> 20
+                _ -> 30
+            print(model(m, 1))
+            val n = if c then (if !c then 5 else 6) else 7
+            print(model(n, 1))
+            var total: usize = 0
+            for k in 0..<4
+                val s = if k == 2 then continue else 4
+                total += model(s, 0)
+            print(total)
+        """), "1\n3\n21\n7\n12\n")
+
+    val report = obv_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            val c = true
+            val e = if !c then 1 elif c then 2 else 3
+            print(model(e, 1))
+            val m = 2 match
+                1 -> 10
+                _ -> 30
+            print(model(m, 1))
+            val ze: bool = e
+            val zm: bool = m
+        """)
+
+    assert(obv_is(report, "e", "usize"), report)
+    assert(obv_is(report, "m", "usize"), report)
+
+@test("two open names in the branches are both fixed by the value's use, and a match over a for variable")
+obv_two_open_names()
+    if !obv_ready() then return
+
+    assert_eq(obv_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            val c = true
+            val i = 0
+            val j = 5
+            val two = if c then i else j
+            print(model(two, 1))
+            var total: usize = 0
+            for a in 0..<3
+                for b in 0..<2
+                    val w = if a < b then a else b
+                    total += model(w, 1)
+            print(total)
+            var sum: usize = 0
+            for k in 0..<4
+                val v = k match
+                    0 -> k
+                    1 -> 5
+                    _ -> 9
+                sum += model(v, 0)
+            print(sum)
+        """), "1\n8\n23\n")
+
+    val report = obv_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            val c = true
+            val i = 0
+            val j = 5
+            val two = if c then i else j
+            print(model(two, 1))
+            val zi: bool = i
+            val zj: bool = j
+        """)
+
+    assert(obv_is(report, "i", "usize"), report)
+    assert(obv_is(report, "j", "usize"), report)
+
+@test("a compound assignment, a return, a field and a closure's call each fix the value")
+obv_fixing_uses()
+    if !obv_ready() then return
+
+    assert_eq(obv_ran(raw"""
+        struct Box
+            n: u32
+
+        back(c: bool) -> u16
+            val r = if c then 3 else 4
+            return r
+
+        main()
+            val c = true
+            var s = if c then 1 else 2
+            val b: u8 = 250
+            s += b
+            print(s)
+            print(back(false))
+            val f = if c then 9 else 8
+            print(Box(f).n)
+            val g = if c then 6 else 1
+            val twice = (x: i16) -> x * 2
+            print(twice(g))
+        """), "251\n4\n9\n12\n")
+
+    val report = obv_err(raw"""
+        struct Box
+            n: u32
+
+        main()
+            val c = true
+            var s = if c then 1 else 2
+            val b: u8 = 250
+            s += b
+            val f = if c then 9 else 8
+            print(Box(f).n)
+            val zs: bool = s
+            val zf: bool = f
+        """)
+
+    assert(obv_is(report, "s", "byte"), report)
+    assert(obv_is(report, "f", "uint"), report)
+
+@test("with no fixing use the value keeps its default, an int or a real")
+obv_no_fixing_use()
+    if !obv_ready() then return
+
+    assert_eq(obv_ran(raw"""
+        main()
+            val c = false
+            val d = if c then 1 else 2
+            val r = if c then 1.5 else 2
+            print(d)
+            print(r)
+        """), "2\n2\n")
+
+    val report = obv_err(raw"""
+        main()
+            val c = false
+            val d = if c then 1 else 2
+            val r = if c then 1.5 else 2
+            val zd: bool = d
+            val zr: bool = r
+        """)
+
+    assert(obv_is(report, "d", "int"), report)
+    assert(obv_is(report, "r", "real"), report)
+
+@test("a second use at another type is refused there, as with the type written")
+obv_conflicting_uses_refused()
+    if !obv_ready() then return
+
+    val report = obv_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+        take8(b: u8) -> u8 = b
+
+        main()
+            val c = true
+            val w = if c then 0 else 7
+            print(model(w, 1))
+            print(take8(w))
+        """)
+
+    assert(report.contains("error: 'b' of 'take8' is u8, but usize was given"), report)
+    assert(!report.contains("'at' of 'model'"), report)
+
+@test("a branch no unsigned type holds keeps the value an int, and the note names that branch")
+obv_negative_branch_unsigned()
+    if !obv_ready() then return
+
+    val report = obv_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            val c = true
+            val w = if c then -1 else 7
+            print(model(w, 1))
+        """)
+
+    assert(report.contains("error: 'at' of 'model' is usize, but int was given"), report)
+    assert(report.contains("= note: 'w' stayed int: -1 does not fit usize"), report)
+
+    assert_eq(obv_ran(raw"""
+        small(x: i8) -> i8 = x
+
+        main()
+            val c = false
+            val n = if c then -3 else -4
+            print(small(n))
+        """), "-4\n")
+
+@test("a branch of several lines ending in a literal guesses, and one ending in its own name does not")
+obv_multi_line_branch()
+    if !obv_ready() then return
+
+    assert_eq(obv_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for a in 0..<3
+                val w = if a < 1
+                    print("low")
+                    0
+                else
+                    7
+                total += model(w, 1)
+            print(total)
+        """), "low\n17\n")
+
+    val report = obv_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            val c = true
+            val w = if c
+                val t = 3
+                t
+            else
+                7
+            print(model(w, 1))
+        """)
+
+    assert(report.contains("error: 'at' of 'model' is usize, but int was given"), report)
