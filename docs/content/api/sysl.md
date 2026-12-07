@@ -2776,9 +2776,9 @@ name, so no finite list of blocks could cover them. One block over the whole fam
 instead, exactly as `Display`'s does.
 
 **The widening is the law, not an implementation detail.** Two integer types compare equal across
-widths, so they have to hash equal too: `1` and `1` are the same number and reach the same
-mixer having become the same `u64`. Past 64 bits the value is mixed in two halves rather than
-truncated, because a 128-bit identifier is the reason to have the width at all and dropping its
+widths, so they have to hash equal too: `5u8`, `5u128` and `5i256` are the same number and reach
+the same mixer having become the same `u64`. A value only a wider type can hold is mixed in two
+halves rather than truncated, because a 128-bit identifier is the reason to have the width at all and dropping its
 top half would bucket every one of them together.
 
 ### Hash for unit
