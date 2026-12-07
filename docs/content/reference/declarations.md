@@ -5057,7 +5057,29 @@ A `new` type over an integer is an `Integer` (a bound is asked at the base), so 
 **hashes as its base does**: it keys a `Map` or a `Set` as it stands, and `derives Hash` takes a field
 or a payload of one. A body generic over `Integer` read at it computes on the base's bits — `T.wrap(n)`
 and `u64.wrap(x)` there are the base's — while `u64.wrap(v)` written on a `new` value is still refused,
-and `u32(v)` is how the base is reached:
+and `u32(v)` is how the base is reached. **`T.wrap(n)` at a `new` integer with a `within` range or a
+`where` predicate wraps `n` to the base's width and then runs the type's check exactly as a
+construction does**, so a result outside the type stops the program with the construction's message
+instead of becoming a value the type never holds:
+
+```sysl
+type Slot = new u8 within 0..<8
+
+back[T: Integer](n: u64) -> T = T.wrap(n)
+
+var a: u64 = 5
+var b: u64 = 260
+var c: u64 = 300
+
+print(u8(back[Slot](a)), u8(back[Slot](b)))
+print(u8(back[Slot](c)))
+```
+
+```output trap
+5 4
+```
+
+Keys of such a type work as any `new` integer's do:
 
 ```sysl
 import sysl.container.{Map, map}

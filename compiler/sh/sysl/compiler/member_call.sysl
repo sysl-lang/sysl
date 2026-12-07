@@ -4378,7 +4378,7 @@ end erased_call
 // Nothing where the receiver is not an integer type, or a parameter bounded by `Integer`, so any
 // other type's own `wrap` is left to the member lookup.
 private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option[TExpr]
-    if !wraps_as_integer(ty) && !(integer_type_argument(cx, ty) && checks_nothing(ty)) then return None
+    if !wraps_as_integer(ty) && !integer_type_argument(cx, ty) then return None
 
     val shown = type_show(ty)
 
@@ -4397,8 +4397,22 @@ private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Op
         return Some(bad_expr(span))
     end if
 
+    if integer_type_argument(cx, ty) && !checks_nothing(ty) then return Some(wrapped_then_checked(span, t, ty))
+
     Some(TExpr(span, TCast(t, ty)))
 end integer_wrap
+
+// `T.wrap(n)` read at a `new` integer with a range or a predicate: `n` wrapped to the base's width,
+// then every link's check run as a construction runs it, so a value outside the type traps with the
+// construction's own message instead of becoming one the type promises never to hold.
+private wrapped_then_checked(span: Span, bits: TExpr, ty: Type) -> TExpr = ty match
+    Constrained(d) ->
+        val inner = d.base match
+            Constrained(_) -> wrapped_then_checked(span, bits, d.base)
+            _ -> TExpr(span, TCast(bits, d.base))
+
+        if constraint_of(ty).is_some() then TExpr(span, TConstrainedCheck(inner, ty)) else TExpr(span, TCast(inner, ty))
+    _ -> TExpr(span, TCast(bits, ty))
 
 // Whether `ty` is a `new` integer that a generic body is being read again at, as the argument of a
 // parameter -- `self` in `impl[T: Integer] Hash for T` read at `type V = new u32`.
@@ -4410,9 +4424,8 @@ end integer_wrap
 // written as one, outside a generic, is still refused: its base is reached through `u32(v)`.
 //
 // The same holds of the receiver, `T.wrap(n)` read at `T = V`: the bits are the base's, and every
-// one of them is a `V`. Only a type that **checks nothing** is made that way (`checks_nothing`); a
-// `new u8 within 0..<8` holds fewer values than its base's bit patterns, so a wrapped one would be a
-// value the type promises never to hold.
+// one of them is a `V` where the type **checks nothing** (`checks_nothing`); a `new u8 within 0..<8`
+// holds fewer values than its base's bit patterns, so its wrap is followed by the type's check.
 private integer_type_argument(cx: &Analyzer, ty: Type) -> bool
     if !is_derivation(ty) || !wraps_as_integer(underlying(ty)) then return false
 

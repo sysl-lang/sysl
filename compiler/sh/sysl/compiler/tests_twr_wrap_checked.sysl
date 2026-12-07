@@ -1,0 +1,132 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `T.wrap(n)` in a body generic over `Integer`, read at a `new` integer with a range or a predicate:
+// `n` wraps to the base's width and the type's check then runs as a construction's does. The cells are
+// the kind of constraint (range, predicate, both, a signed base, a chain of `new` types), where the
+// wrapped value lands (in range, wrapped into range, wrapped out of range), the optimisation level, and
+// a constant context. A plain integer and a `new` integer with no constraint keep the bits unchecked.
+
+private struct TwrRun
+    ok: bool
+    out: string
+end TwrRun
+
+private twr_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end twr_ready
+
+private twr_run(text: string, level: string) -> TwrRun
+    val root = make_temp_dir("sysl-twr").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(s"$root/built"))
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return TwrRun(false, failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> TwrRun(false, "could not be started")
+        Ok(o) -> TwrRun(o.status.ok(), o.text + o.err.unwrap_or(""))
+end twr_run
+
+private twr_head() -> string =
+    "import sysl.container.{Map, map}\n\n" +
+    "type Slot = new u8 within 0..<8\ntype Even = new u8 where value % 2 == 0\n" +
+    "type Both = new u8 within 0..<16 where value % 2 == 0\ntype Neg = new i8 within -4..<0\n" +
+    "type Deep = new Slot\ntype V = new u32\ntype Raw = new u8\n\n" +
+    "back[T: Integer](n: u64) -> T = T.wrap(n)\n\n"
+
+// The program at every level: it prints `want`.
+private twr_prints(body: string, want: string)
+    if !twr_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        val run = twr_run(twr_head() + body, level)
+
+        assert(run.ok, s"-O$level: ${run.out}")
+        assert(run.out == want, s"-O$level: ${run.out}")
+end twr_prints
+
+// The program at every level: it stops with the construction's own message.
+private twr_traps(body: string, message: string)
+    if !twr_ready() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        val run = twr_run(twr_head() + body, level)
+
+        assert(!run.ok, s"-O$level: ${run.out}")
+        assert(run.out.contains(message), s"-O$level: ${run.out}")
+end twr_traps
+
+@test("a range: in range, wrapped into range")
+twr_range_lands_inside()
+    twr_prints("var a: u64 = 5\nvar b: u64 = 260\nprint(u8(back[Slot](a)), u8(back[Slot](b)))\n", "5 4\n")
+
+@test("a range: wrapped out of range stops with the construction's message")
+twr_range_lands_outside()
+    twr_traps("var n: u64 = 300\nprint(u8(back[Slot](n)))\n", "value outside the range of 'Slot'")
+
+@test("a range: the first value past the end stops, the last one inside does not")
+twr_range_edge()
+    twr_prints("var a: u64 = 7\nprint(u8(back[Slot](a)))\n", "7\n")
+    twr_traps("var n: u64 = 8\nprint(u8(back[Slot](n)))\n", "value outside the range of 'Slot'")
+
+@test("a predicate alone: even values pass, wrapped even values pass, an odd one stops")
+twr_predicate()
+    twr_prints("var a: u64 = 4\nvar b: u64 = 258\nprint(u8(back[Even](a)), u8(back[Even](b)))\n", "4 2\n")
+    twr_traps("var n: u64 = 257\nprint(u8(back[Even](n)))\n", "'Even'")
+
+@test("a range and a predicate: each must hold of the wrapped value")
+twr_both()
+    twr_prints("var a: u64 = 6\nvar b: u64 = 262\nprint(u8(back[Both](a)), u8(back[Both](b)))\n", "6 6\n")
+    twr_traps("var n: u64 = 7\nprint(u8(back[Both](n)))\n", "'Both'")
+    twr_traps("var n: u64 = 18\nprint(u8(back[Both](n)))\n", "'Both'")
+
+@test("a signed base with a negative range: the bits are read at the base's sign")
+twr_signed_base()
+    twr_prints("var a: u64 = 252\nvar b: u64 = 508\nprint(i8(back[Neg](a)), i8(back[Neg](b)))\n", "-4 -4\n")
+    twr_traps("var n: u64 = 5\nprint(i8(back[Neg](n)))\n", "value outside the range of 'Neg'")
+
+@test("a new type over a constrained new type runs every link's check")
+twr_chain()
+    twr_prints("var a: u64 = 3\nvar b: u64 = 259\nprint(u8(back[Deep](a)), u8(back[Deep](b)))\n", "3 3\n")
+    twr_traps("var n: u64 = 9\nprint(u8(back[Deep](n)))\n", "value outside the range of 'Slot'")
+
+@test("a plain integer and a new integer with no constraint keep the bits, unchecked")
+twr_unchecked_types_unchanged()
+    twr_prints("var n: u64 = 300\nprint(back[u8](n), u32(back[V](n)), u8(back[Raw](n)))\n", "44 300 44\n")
+
+@test("a range new type still keys a Map and hashes as its base")
+twr_map_key()
+    twr_prints("var m: Map[Slot, int] = map()\nm.put(Slot(3), 30)\nm.put(Slot(5), 50)\nprint(m.get(Slot(3)).unwrap_or(0), m.get(Slot(5)).unwrap_or(0), m.len(), Slot(5).hash() == u8(5).hash())\n",
+               "30 50 2 true\n")
+
+@test("a constant that wraps into range folds; one that wraps out of it is a compile error")
+twr_const_context()
+    if !twr_ready() then return
+
+    val ok = twr_run(twr_head() + "const back_slot(n: u64) -> Slot = back[Slot](n)\n\nconst Inside: Slot = back_slot(260)\n\nprint(u8(Inside))\n", DefaultOptimization)
+
+    assert(ok.ok && ok.out == "4\n", ok.out)
+
+    val bad = twr_run(twr_head() + "const back_slot(n: u64) -> Slot = back[Slot](n)\n\nconst Outside: Slot = back_slot(300)\n\nprint(u8(Outside))\n", DefaultOptimization)
+
+    assert(!bad.ok && bad.out.contains("'Slot'"), bad.out)
