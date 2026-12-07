@@ -2583,9 +2583,86 @@ hi
 true
 ```
 
+That form erases: every value is reached through a table, and a value whose type has no `Display` is
+refused. **`xs: ..A` keeps every argument's own type.** `A` is a [type pack](/reference/generics/#a-parameter-may-stand-for-a-list-of-types),
+the call binds it to the types of the arguments it wrote, and the body sees `xs` as the pack's tuple
+`(..A)`, walked with `for const` and instantiated once per list of types, so nothing is erased:
+
+```sysl
+show[..A: Display](xs: ..A)
+    var s = ""
+
+    for const i in 0..<A.len
+        if i > 0 then s = s + " "
+
+        s = s + xs.i.to_string()
+
+    print(s + "|")
+
+show(1, "two", true, 4.5)
+show(7)
+show()
+```
+
+```output
+1 two true 4.5|
+7|
+|
+```
+
+**The two spellings are told apart by their dots.** Two dots are the pack's, the ones `[..A]` declares
+it with and `(..A)` spreads it with, so `xs: ..A` is one argument per type of the pack. Three are the
+slice's, so `xs: ...T` is any number of arguments of one type. Three dots over a pack is the slice form
+over a list of types, and is refused with the spelling that was meant:
+
+```sysl
+show[..A](xs: ...A) -> usize = A.len
+
+print(show(1, "a"))
+```
+
+```error
+'A' is a type pack, and '...A' collects arguments of one type into a slice — a parameter taking one argument for each type of the pack is written 'xs: ..A'
+```
+
+**A call with nothing for it binds the empty pack**, whose tuple is `()`: `A.len` is 0 and the
+unrolled loop runs no copies. Everything else is as for `...T`: the parameters in front take the
+leading arguments and may be named, the tail's own arguments are positional, nothing may follow it,
+and it declares no default. `xs...` hands a tuple over whole, so a function forwards its own tail —
+an empty one included — and any tuple may be spread into one:
+
+```sysl
+show[..A: Display](xs: ..A)
+    var s = ""
+
+    for const i in 0..<A.len
+        if i > 0 then s = s + " "
+
+        s = s + xs.i.to_string()
+
+    print(s + "|")
+
+labelled[..A: Display](tag: string, xs: ..A)
+    print(tag)
+    show(xs...)
+
+labelled("t", 'c', 9)
+labelled(tag = "none")
+show((5, "six")...)
+```
+
+```output
+t
+c 9|
+none
+|
+5 six|
+```
+
 **The array a call packs is laid out where the call is written**, not on the heap — it is the array
 literal `[a, b, c][..]` the program would otherwise have written by hand — so a variadic call costs no
-allocator and a module that gave one up may still make one.
+allocator and a module that gave one up may still make one. A pack tail's tuple is laid out the same
+way, as the tuple literal `(a, b, c)`.
 
 `xs...` at a call hands an **existing slice** straight through, which is the case a rewrite cannot
 cover: a function forwarding its own tail has a slice and not a list of values.

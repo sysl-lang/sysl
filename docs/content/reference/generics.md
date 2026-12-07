@@ -2846,9 +2846,11 @@ print(joined((1, "two", true, 4.5)))
 
 The example uses three constructs.
 
-**`..A` declares the pack**, and `(..A)` is its tuple, the only way to *write* a pack wherever it is
+**`..A` declares the pack**, and `(..A)` is its tuple, the way to *write* a pack wherever it is
 declared. It matches a tuple of any arity, and the arity is inferred from the argument exactly as an
 array's length is: a `(int, string, bool)` matched against `(..A)` binds `A` to those three types.
+The one other place a pack is written is a parameter that collects the rest of the call, `xs: ..A`,
+which takes the arguments themselves rather than a tuple of them ([below](#a-pack-may-collect-the-rest-of-a-call)).
 
 **The bound applies to every member.** `[..A: Display]` says every type in `A` implements `Display`;
 it is the ordinary `[T: Display]` read over a list, and a pack needs no other bound syntax. Because
@@ -3281,18 +3283,35 @@ and a tuple named in the list is one type of the pack like any other. A pack bou
 The same list is written at a member, through a bound, and at an address (`&count[int, bool]`), and
 the argument a pack's tuple parameter is handed is checked against the types the list named.
 
-A pack stands for **one type or more**, so the list names every parameter, with at least one type
-for the pack:
+A pack stands for **any number of types, none included**, and the **empty pack's tuple is `()`**,
+since there is no tuple of no parts and `unit` fills that role. A list that names every other
+parameter leaves the pack empty, and `()` handed to a `(..A)` binds it the same way:
 
 ```sysl
 last[T, ..A](x: T) -> usize = A.len
+count[..A](t: (..A)) -> usize = A.len
 
-print(last[string]("s"))
+print(last[string]("s"), count(()), count((1,)))
+```
+
+```output
+0 0 1
+```
+
+The single parameters still each want a type:
+
+```sysl
+pair[T, U, ..A](x: T, y: U) -> usize = A.len
+
+print(pair[string]("s", 1))
 ```
 
 ```error
-'last' takes 2 type arguments or more ('T', 'A'), 'A' being a type pack that stands for one type or more, and 1 was written
+'pair' takes 2 type arguments or more ('T', 'U', 'A'), 'A' being a type pack that stands for any number of types, and 1 was written
 ```
+
+`unit` is not a tuple for any other purpose: the implementations every tuple has are over `(..A)`
+with at least one part, and `()` keeps its own.
 
 A declaration with **two** packs has no written list, since nothing in one says where the first pack
 ends; its arguments settle both:
@@ -3307,12 +3326,42 @@ print(two[int, int, int]((1, 2), (3,)))
 'two' takes two type packs, '..A' and '..B', so a written list cannot say where one ends and the next begins — let the arguments settle them
 ```
 
-### This is not variadic functions
+### A pack may collect the rest of a call
 
-A pack is a compile-time list of *types*. C's ellipsis is a run-time walk over untyped storage
-([ffi](/reference/ffi/)), and the two are unrelated. There is also no pack **expansion**: a pack
-cannot be spread into a call's arguments, and `(..A, int)` cannot append to one. The unrolled loop
-takes the place of expansion, in the one direction the catalog needs.
+**`xs: ..A` takes a call's trailing arguments as the pack**, one type per argument, and the body sees
+`xs` as `(..A)`. It is the [rest parameter](/reference/declarations/#a-parameter-may-collect-the-rest-of-the-call)
+`xs: ...T` with the pack's two dots in place of the slice's three: `...T` takes any number of one type
+into a `[]const T`, and `..A` any number of any types into a tuple, monomorphised per list. It is what
+lets a function be called the way `print` is:
+
+```sysl
+line[..A: Display](sep: string, xs: ..A) -> string
+    var s = ""
+
+    for const i in 0..<A.len
+        if i > 0 then s = s + sep
+
+        s = s + xs.i.to_string()
+
+    s
+
+shout[..A: Display](xs: ..A) -> string = line("! ", xs...) + "!"
+
+print(line(", ", 1, "two", 3.5), shout("a", 'b'), shout())
+```
+
+```output
+1, two, 3.5 a! b! !
+```
+
+A call that writes nothing for it binds the empty pack, and `xs...` forwards a tail, empty or not, to
+another. The bound is asked of every argument at the call, an overload of exact arity beside it wins
+the call it fits, and a method and a trait member may each take one.
+
+A pack is still a compile-time list of *types*: C's ellipsis is a run-time walk over untyped storage
+([ffi](/reference/ffi/)), and the two are unrelated. And there is no general pack **expansion**: a
+tuple is spread only into a pack tail, never over ordinary parameters, and `(..A, int)` cannot append
+to one. The unrolled loop takes the place of expansion, in the one direction the catalog needs.
 
 ## A parameter may stand for a kind of count
 
@@ -3574,7 +3623,7 @@ val a: &Cell[int] = Cell(1, None)
 | absent | why, and what to write instead |
 |---|---|
 | type-level arithmetic in a signature (`-> [N + 1]T`, `Buf[N + 1]`) | a value parameter may be named in a signature but not computed with there, since a call is solved from it; a body and a field may compute a struct's value argument, and a field an array's length, compared by its polynomial |
-| pack expansion (`f(..a)`, `(..A, int)`) | a pack may be matched and walked, not spread into an argument list or appended to; use `for const` instead |
+| pack expansion over ordinary parameters (`f(..a)`, `(..A, int)`) | a pack may be matched, walked and handed whole to a pack tail (`xs...`), not spread over ordinary parameters or appended to; use `for const` instead |
 | higher-kinded parameters (`F[_]`) | **excluded** by design: they push inference toward undecidability, and traits and bounds already serve abstraction over containers |
 
 Explicit type arguments at a call are available, at the heads listed

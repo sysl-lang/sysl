@@ -1086,14 +1086,21 @@ private check_rest_position(a: &Analysis, scope: Scope, name: string, params: Bu
 
         if !p.rest then continue
 
+        val pack = is_pack_tail(p)
+        val form = if pack then s"'${p.name}: ..A'" else s"'${p.name}: ...T'"
+        val into = if pack then "a tuple" else "a slice"
+
         if foreign
-            a.fault(scope, p.span, s"'$name' is an 'extern', and '${p.name}: ...T' hands over a sysl " +
-                    "slice — which is three words with an owner in them, and not what a C function " +
-                    "was compiled to read. C's own tail is the bare '...' with no name and no type")
+            val slice = "a sysl slice — which is three words with an owner in them"
+            val held = if pack then "a sysl tuple, laid out as sysl lays one out" else slice
+
+            a.fault(scope, p.span, s"'$name' is an 'extern', and $form hands over $held, and not what " +
+                    "a C function was compiled to read. C's own tail is the bare '...' with no name " +
+                    "and no type")
         else if variadic
-            a.fault(scope, p.span, s"'$name' has two tails: '${p.name}: ...T' collects the rest of the " +
-                    "call into a slice, and '...' is C's ellipsis, walked with 'va_arg'. A call has " +
-                    "one tail, so a declaration may write one of them")
+            a.fault(scope, p.span, s"'$name' has two tails: $form collects the rest of the call into " +
+                    s"$into, and '...' is C's ellipsis, walked with 'va_arg'. A call has one tail, so a " +
+                    "declaration may write one of them")
         else if i + 1 < params.len()
             a.fault(scope, p.span, s"'${p.name}' collects the rest of the call, so nothing can follow " +
                     s"it — the arguments that would be '${params[params.len() - 1].name}' are " +
@@ -1140,10 +1147,27 @@ check_pack_spellings(a: &Analysis, scope: Scope, span: Span, tparams: Buf[string
     val lengths = LengthNames(names, types)
 
     for param in params
+        if param.rest then three_dots_over_pack(a, scope, param, packs)
+
         walk_pack_spellings(a, scope, span, tparams, packs, lengths, param.typ)
 
     if ret.is_some() then walk_pack_spellings(a, scope, span, tparams, packs, lengths, ret.unwrap())
 end check_pack_spellings
+
+// `xs: ...A` over a pack `A`. Three dots collect arguments of ONE type into a slice, and a pack is a
+// list of types, so this is the pack tail written with the slice's dots -- said here, at the
+// parameter, before resolution reads `A` as one type and the call complains about an array literal.
+private three_dots_over_pack(a: &Analysis, scope: Scope, p: Param, packs: Buf[string])
+    *p.typ.kind match
+        ArrayType(None, elem, _) -> *elem.kind match
+            NamedType(n, args) ->
+                if args.is_empty() && holds_string(packs, n) then
+                    a.fault(scope, p.span, s"'$n' is a type pack, and '...$n' collects arguments of " +
+                            s"one type into a slice — a parameter taking one argument for each type " +
+                            s"of the pack is written '${p.name}: ..$n'")
+            _ -> ()
+        _ -> ()
+end three_dots_over_pack
 
 // The names a written length is judged against: the value parameters, which a length may name but
 // not compute with, and the type parameters, which a length may not name at all.
@@ -1188,11 +1212,13 @@ private walk_pack_spellings(a: &Analysis, scope: Scope, span: Span, tparams: Buf
 
             for item in parts
                 walk_pack_spellings(a, scope, span, tparams, packs, lengths, item)
-        // A pack reached anywhere else is one written outside the tuple that is the only place for it.
+        // A pack reached anywhere else is one written outside the two places for it: the whole of a
+        // tuple, and the whole of a rest parameter, which the parser has already made `(..A)`.
         PackType(n) ->
             declared_pack(a, scope, span, tparams, packs, n)
-            a.fault(scope, span, s"'..$n' is a type pack and not a type — the only place one may be " +
-                    s"written is inside a tuple, as '(..$n)'")
+            a.fault(scope, span, s"'..$n' is a type pack and not a type — it is written as the whole " +
+                    s"of a tuple, '(..$n)', or as the whole of a parameter that collects the rest of " +
+                    s"the call, 'xs: ..$n'")
         FnType(ps, r, _) ->
             for item in ps
                 walk_pack_spellings(a, scope, span, tparams, packs, lengths, item)

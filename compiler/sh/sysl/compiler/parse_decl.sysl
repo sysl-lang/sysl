@@ -105,6 +105,18 @@ parse_param(p: *Parser, what: string, field: bool = false) -> Param
         return Param(at, name, type_ref(at, ArrayType(None, elem, true)), Public, None, false, true)
     end if
 
+    // `xs: ..A` collects the rest of the call too, one argument for each type of the pack `A`, and is
+    // the pack's tuple `(..A)` in the body. The dots are the ones that declare the pack, `[..A]`, so a
+    // pack is always written with two and a slice's tail with three.
+    if p.at_kw("..")
+        val pack = parse_type(p)
+        val at = start.to(p.just_taken())
+        var parts: Buf[TypeRef] = buf()
+
+        parts.push(pack)
+        return Param(at, name, type_ref(at, TupleType(parts, false)), Public, None, false, true)
+    end if
+
     // `body: -> T` is taken by name: the argument is a thunk the callee runs, written at the call
     // site as an ordinary expression.
     if p.accept_kw("->")
@@ -128,7 +140,9 @@ parse_func_param(p: *Parser) -> Param
 
     if p.accept_kw("=")
         if param.rest
-            p.fault(param.span, "a parameter that collects the rest of the call declares no default — a call that leaves it out gets the empty slice, which is what 'the rest' means when there is none, and a default beside that is a second answer to a settled question")
+            val empty = if is_pack_tail(param) then "the empty pack, '()'" else "the empty slice"
+
+            p.fault(param.span, s"a parameter that collects the rest of the call declares no default — a call that leaves it out gets $empty, which is what 'the rest' means when there is none, and a default beside that is a second answer to a settled question")
             parse_expr(p)
         else
             param.default = Some(lift_placeholders(parse_expr(p)))

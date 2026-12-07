@@ -1,0 +1,311 @@
+module sh.sysl.compiler
+@tests
+
+// `xs: ..A` -- a rest parameter over a type pack (`reference/declarations.md § A parameter may
+// collect the rest of the call`, `reference/generics.md § A parameter may stand for a list of
+// types`). The call's trailing arguments become the tuple `(..A)`, one part per argument, so a call
+// `show(1, "two")` binds `A` to `(int, string)` and the body walks `xs` with `for const`. A call with
+// no trailing arguments binds the empty pack, whose tuple is `()`.
+//
+// The axes: the arity (none, one, several), what stands in front of the tail (nothing, a fixed
+// parameter, a named one), where the declaration is (a free function, a method, a generic type's
+// method, a trait member reached through a bound, a nested function), what is handed (values, a
+// forwarded tail, a tuple spread, `()` spread), overloads beside it, and each way of writing it
+// wrongly. Skipped: separate compilation (the tail is a rewrite at the call before anything is
+// lowered, so a `.syslib` sees an ordinary generic over `(..A)`, which `tpk_` already covers) and a
+// trait object (a member with a pack has no table slot, `tpk_an_object_cannot`), and an address
+// (`&f[int, bool]` is a C-callable pointer, and its tuple parameter is refused there as every
+// aggregate parameter is, `gfa_`). Helpers are
+// `tests_aza_rest_param.sysl`'s.
+
+private ptl_show() -> string = raw"""
+    show[..A: Display](xs: ..A)
+        var s = ""
+
+        for const i in 0..<A.len
+            if i > 0 then s = s + " "
+
+            s = s + xs.i.to_string()
+
+        print(s + "|")
+
+    """
+
+// ---- what a call binds ----------------------------------------------------------------------------
+
+@test("a call's trailing arguments are the pack, each at its own type")
+ptl_several_arguments()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + "show(1, \"two\", true, 4.5)\n", "1 two true 4.5|\n")
+
+@test("one argument is a pack of one")
+ptl_one_argument()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + "show(7)\ncount[..A](xs: ..A) -> usize = A.len\nprint(count((1, 2)))\n",
+               "7|\n1\n")
+
+@test("no arguments is the empty pack, whose tuple is unit")
+ptl_no_arguments()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + raw"""
+        count[..A](xs: ..A) -> usize = A.len
+        same[..A](xs: ..A) -> string = xs.to_string()
+        show()
+        print(count(), same())
+        """, "|\n0 ()\n")
+
+@test("a pack tail needs no bound to be counted")
+ptl_no_bound()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        struct Point
+            x: int
+
+        count[..A](xs: ..A) -> usize = A.len
+        print(count(1, Point(2), "s"))
+        """, "3\n")
+
+@test("the bound applies to every argument, and is checked at the call")
+ptl_bound_at_the_call()
+    if !aza_ready() then return
+
+    aza_refuses(raw"""
+        struct Point
+            x: int
+
+        show[..A: Display](xs: ..A) = A.len
+        print(show(1, Point(2)))
+        """, "'show' requires its type parameter 'A' to implement 'Display'")
+
+@test("a written list names the pack's types, and the arguments are checked against it")
+ptl_written_list()
+    if !aza_ready() then return
+
+    twp_prints("count[..A](xs: ..A) -> usize = A.len\nprint(count[int, bool](1, true))\n", "2\n")
+    aza_refuses("count[..A](xs: ..A) -> usize = A.len\nprint(count[int, bool](1, 2))\n", "bool")
+
+// The arguments are evaluated once each, left to right, as any call's are.
+@test("each argument is evaluated once, in order")
+ptl_evaluated_once_in_order()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        var n = 0
+
+        next() -> int
+            n += 1
+            n
+
+        count[..A](xs: ..A) -> usize = A.len
+        print(count(next(), next(), next()), n)
+        """, "3 3\n")
+
+// ---- handing a tail on -----------------------------------------------------------------------------
+
+@test("'xs...' forwards a pack tail to another, empty or not")
+ptl_forward()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + "wrap[..A: Display](xs: ..A) = show(xs...)\nwrap(1, 2)\nwrap()\n",
+               "1 2|\n|\n")
+
+@test("any tuple may be spread into a pack tail, and '()' is the empty one")
+ptl_spread_a_tuple()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + "val t = (5, \"six\")\nshow(t...)\nshow(()...)\n", "5 six|\n|\n")
+
+@test("a spread beside values is refused")
+ptl_spread_beside_values()
+    if !aza_ready() then return
+
+    aza_refuses("count[..A](xs: ..A) -> usize = A.len\nval t = (1, 2)\nprint(count(0, t...))\n",
+                "'...' hands the whole of 'xs' over, so it is the only argument there — a tuple and " +
+                "a value cannot both be part of one tail")
+
+// ---- what stands in front of it ------------------------------------------------------------------
+
+@test("fixed parameters take the leading arguments, and may be named when the pack is empty")
+ptl_fixed_in_front()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + raw"""
+        labelled[..A: Display](tag: string, xs: ..A)
+            print(tag)
+            show(xs...)
+
+        labelled("t", 'c', 9)
+        labelled("e")
+        labelled(tag = "named")
+        """, "t\nc 9|\ne\n|\nnamed\n|\n")
+
+@test("its arguments are positional")
+ptl_positional()
+    if !aza_ready() then return
+
+    aza_refuses("count[..A](xs: ..A) -> usize = A.len\nprint(count(xs = 1))\n",
+                "'xs' collects the rest of the call, so its arguments are positional")
+
+// ---- where it is declared ------------------------------------------------------------------------
+
+@test("a method may take one")
+ptl_method()
+    if !aza_ready() then return
+
+    twp_prints(ptl_show() + raw"""
+        struct Log
+            prefix: string
+
+        impl Log
+            say[..A: Display](self, xs: ..A)
+                print(self.prefix)
+                show(xs...)
+
+        Log(">").say(1, "x")
+        Log(">").say()
+        """, ">\n1 x|\n>\n|\n")
+
+@test("a generic type's method may take one, at each instantiation")
+ptl_generic_type_method()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        struct Box[T]
+            v: T
+
+        impl[T: Display] Box[T]
+            put[..A: Display](self, xs: ..A) -> string
+                var s = self.v.to_string()
+
+                for const i in 0..<A.len
+                    s = s + "," + xs.i.to_string()
+
+                s
+
+        val a = "x" + 1.to_string()
+        print(Box(1).put(), Box("b").put(2, a, 'c'))
+        """, "1 b,2,x1,c\n")
+
+@test("a trait member may take one, and a bound reaches it")
+ptl_trait_member()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        trait Sink
+            take[..A: Display](self, xs: ..A) -> usize
+
+        struct S
+            n: int
+
+        impl Sink for S
+            take[..A: Display](self, xs: ..A) -> usize = A.len + usize(self.n)
+
+        use[T: Sink](t: T) -> usize = t.take(1, "a", true)
+
+        print(S(10).take(), S(10).take(1, 2), use(S(1)))
+        """, "10 12 4\n")
+
+@test("a nested function may take one")
+ptl_nested()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        outer() -> string
+            inner[..A](xs: ..A) -> usize = A.len
+
+            s"${inner()}${inner(1, 2)}"
+
+        print(outer())
+        """, "02\n")
+
+// The tail is a tuple in the caller's frame, as `...T`'s array is.
+@test("an allocator-free module may call one")
+ptl_no_alloc()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        @no_alloc
+
+        sum[..A](xs: ..A) -> int
+            var s = 0
+
+            for const i in 0..<A.len
+                s += int(xs.i)
+
+            s
+
+        print(sum(1, i8(2), u16(3)), sum())
+        """, "6 0\n")
+
+// ---- overloads -----------------------------------------------------------------------------------
+
+@test("an exact arity beside a pack tail wins its call, and the tail takes the rest")
+ptl_overloads()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        p() -> string = "none"
+        p(x: int) -> string = "one int"
+        p[..A](xs: ..A) -> string = "pack"
+        print(p(), p(1), p("s"), p(1, 2))
+        """, "none one int pack pack\n")
+
+// ---- the empty pack reaches a tuple parameter too ------------------------------------------------
+
+@test("'()' handed to a '(..A)' parameter binds the empty pack")
+ptl_unit_to_a_pack_tuple()
+    if !aza_ready() then return
+
+    twp_prints("count[..A](t: (..A)) -> usize = A.len\nprint(count(()), count((1,)))\n", "0 1\n")
+
+// A tuple's own implementations are over `(..A)`; unit keeps its own and prints as it did.
+@test("unit is not taken for a tuple by the tuple's implementations")
+ptl_unit_keeps_its_own()
+    if !aza_ready() then return
+
+    twp_prints("print((), (1,), ().to_string())\n", "() (1,) ()\n")
+
+// ---- written wrongly -----------------------------------------------------------------------------
+
+@test("three dots over a pack are refused, and the two-dot spelling named")
+ptl_three_dots_over_a_pack()
+    if !aza_ready() then return
+
+    aza_refuses("show[..A](xs: ...A) = A.len\nprint(show(1, \"a\"))\n",
+                "'A' is a type pack, and '...A' collects arguments of one type into a slice — a " +
+                "parameter taking one argument for each type of the pack is written 'xs: ..A'")
+
+@test("two dots over a single type parameter are refused")
+ptl_two_dots_over_one_type()
+    if !aza_ready() then return
+
+    aza_refuses("show[A](xs: ..A) = 0\nprint(show(1, 2))\n",
+                "'A' stands for one type, and '(..A)' spreads a list of them — a parameter that " +
+                "stands for a list is declared '..A'")
+
+@test("nothing may follow it")
+ptl_nothing_follows()
+    if !aza_ready() then return
+
+    aza_refuses("show[..A](xs: ..A, last: int) -> int = last\nprint(show(1, 2))\n",
+                "'xs' collects the rest of the call, so nothing can follow it — the arguments that " +
+                "would be 'last' are already inside it")
+
+@test("it declares no default")
+ptl_no_default()
+    if !aza_ready() then return
+
+    aza_refuses("show[..A](xs: ..A = 1) -> usize = A.len\nprint(show(1, 2))\n",
+                "a call that leaves it out gets the empty pack, '()'")
+
+@test("it may not stand beside C's ellipsis")
+ptl_not_beside_the_ellipsis()
+    if !aza_ready() then return
+
+    aza_refuses("show[..A](n: int, xs: ..A, ...) -> int = n\nprint(1)\n",
+                "'show' has two tails: 'xs: ..A' collects the rest of the call into a tuple, and " +
+                "'...' is C's ellipsis")

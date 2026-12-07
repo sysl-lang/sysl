@@ -4870,7 +4870,8 @@ pack_rest(cx: &Analyzer, shown: string, params: Buf[Param], args: Buf[Expr],
             for i in 0..<args.len()
                 if is_spread(args[i]) then
                     cx.fault(args[i].span, s"'...' says this argument is already the slice a " +
-                             s"'...T' parameter collects, and $shown has no such parameter")
+                             s"'...T' parameter collects, or the tuple a '..A' one does, and $shown " +
+                             "has no such parameter")
 
         return args
     end if
@@ -4935,8 +4936,10 @@ private packed_tail(cx: &Analyzer, rest: Param, tail: Buf[Expr], report: bool) -
     for i in 0..<tail.len()
         if is_spread(tail[i])
             if report then
+                val whole = if is_pack_tail(rest) then "a tuple" else "a slice"
+
                 cx.fault(tail[i].span, s"'...' hands the whole of '${rest.name}' over, so it " +
-                         "is the only argument there — a slice and a value cannot both be part " +
+                         s"is the only argument there — $whole and a value cannot both be part " +
                          "of one tail")
 
             *tail[i].kind match
@@ -4944,6 +4947,12 @@ private packed_tail(cx: &Analyzer, rest: Param, tail: Buf[Expr], report: bool) -
                 _ -> ()
 
     val at = if tail.is_empty() then rest.span else tail[0].span
+
+    // **A pack tail is the tuple of what the call wrote**, one part per argument, which is the
+    // `(..A)` the parameter declares: the pack is read off it by the inference every `(..A)` gets,
+    // and none written is `()`, the empty pack's tuple.
+    if is_pack_tail(rest) then return expr(at, if tail.is_empty() then UnitLit else Tuple(tail))
+
     val lit = expr(at, ArrayLit(tail))
 
     // An empty tail cannot be sliced: `[]` inside a subscript has no context to read its element
