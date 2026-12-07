@@ -1,0 +1,371 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A `become` hands counted values to its callee** (`owned_params.sysl`'s `become_targets` and
+// `become_hands`, `emit_stmt.sysl`'s `gen_become`): a function a `become` names takes its counted
+// parameters owned, the jump hands each argument over with a count, and everything else the frame
+// holds is let go of before the callee runs -- so a dropped value's destructor runs first. A value
+// built in a body that becomes another call is never laid in its frame (`stack_box.sysl`'s
+// `frame_shaped`), since the frame is gone when the callee reads it.
+//
+// The axes: what is counted (a `string`, a `Buf`, a `&T` with and without a `Drop`, a `weak T`, a
+// closure holding a string, a struct of strings beside a fixed array, a struct holding a `&T`, a
+// struct too large for registers passed on as it arrived), what the call does with it (passes it on,
+// replaces it, drops it, passes one value twice), the chain (self and `become` in one body, two and
+// three functions, from `if` and `match` arms, a `require` reading the parameter, `?` in an
+// argument on both of its paths), and the build (`-O0`, the default and -O2, a hundred thousand and a
+// million levels deep, every run on a counted heap that must end at zero). What is still refused names
+// the function that cannot take the value: a view borrowed from a local, a callee through a pointer,
+// a callee with its own convention.
+//
+// Cells skipped: a callee compiled apart from the program (a library's), which takes no counted
+// parameter owned and is refused by the same `counted_handover` arm as an export's; a `ref` binding
+// read as an argument is a copy of the value, run in `tcv_buf_twice_and_a_ref`.
+
+private tcv_main(text: string) -> []const (string, string) = [("main.sysl", text)]
+
+// What a program prints at `level`, standard error included, built on a counted heap; a build that
+// failed is its message.
+private tcv_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-tcv").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val made = build_native_program(root, None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end tcv_ran
+
+// The program prints exactly `want`, nothing left on the heap, at `-O0`, the default level and -O2.
+private tcv_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(tcv_ran(text, level), want)
+
+// The program is refused at its `become`, with `message`.
+private tcv_refused(text: string, message: string)
+    if xvr_no_library() then return
+
+    val said = tcv_ran(text, "0")
+
+    assert(said.contains(message), said)
+
+@test("a struct of two strings and a fixed array crosses a hundred thousand mutual becomes")
+tcv_two_strings()
+    tcv_everywhere(raw"""
+        struct State
+            x: int
+            text: string
+            other: string
+            marks: [3]int
+
+        forward(n: int, s: State) -> int
+            if n == 0 then return s.x + int(s.text.len) + s.marks[0]
+
+            val next = State(s.x + 1, s.other, s.text, [s.marks[2], s.marks[0], s.marks[1]])
+
+            if n % 7 == 0
+                val staged = next
+                become backward(n - 1, staged)
+
+            become backward(n - 1, next)
+
+        backward(n: int, s: State) -> int
+            if n == 0 then return s.x + int(s.text.len) + s.marks[0]
+
+            become forward(n - 1, State(s.x + 2, s.text, s.other, s.marks))
+
+        main(args: []string)
+            print(forward(100001, State(0, s"left:${args.len}", s"right:${args.len}", [1, 2, 3])))
+        """, "150009\n")
+
+@test("a Buf passed on and replaced, one string passed twice through three functions, a &T dropped")
+tcv_buf_string_node()
+    tcv_everywhere(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Node
+            v: int
+
+        fill(n: int, b: Buf[int]) -> int
+            if n == 0 then return int(b.len())
+
+            var c = b
+            c.push(n)
+            become fill2(n - 1, c)
+
+        fill2(n: int, b: Buf[int]) -> int
+            become fill(n, b)
+
+        a3(n: int, x: string, y: string) -> int
+            if n == 0 then return int(x.len + y.len)
+
+            val s = x + "a"
+            become b3(n - 1, s, s)
+
+        b3(n: int, x: string, y: string) -> int
+            become c3(n, y, x)
+
+        c3(n: int, x: string, y: string) -> int
+            become a3(n, x, y)
+
+        walk(n: int, node: &Node) -> int
+            if n == 0 then return node.v
+
+            val next: &Node = Node(node.v + 1)
+            become walk2(n - 1, next)
+
+        walk2(n: int, node: &Node) -> int
+            become walk(n, node)
+
+        print(fill(100000, buf()), a3(100000, "x", "y"), walk(1000000, Node(0)))
+        """, "100000 200002 1000000\n")
+
+@test("a value with a Drop that the call does not pass on is destroyed before the callee runs")
+tcv_drop_before_callee()
+    tcv_everywhere(raw"""
+        struct Noisy
+            tag: int
+
+        impl Drop for Noisy
+            drop(self) = print(s"drop ${self.tag}")
+
+        noisy(n: int, keep: &Noisy, lose: &Noisy) -> int
+            if n == 0 then return keep.tag
+
+            print(s"at $n lose ${lose.tag}")
+            become noisy2(n - 1, keep, Noisy(n * 10))
+
+        noisy2(n: int, keep: &Noisy, lose: &Noisy) -> int
+            print(s"in $n lose ${lose.tag}")
+            become noisy(n, keep, lose)
+
+        main()
+            val r = noisy(2, Noisy(1), Noisy(2))
+            print(r)
+        """, "at 2 lose 2\ndrop 2\nin 1 lose 20\nat 1 lose 20\ndrop 20\nin 0 lose 10\ndrop 10\ndrop 1\n1\n")
+
+@test("a '?' in a become's argument hands the string over on success and leaks nothing on the error")
+tcv_try_in_arguments()
+    tcv_everywhere(raw"""
+        parse(s: string) -> Result[int, string] = if s == "bad" then Err("bad") else Ok(int(s.len))
+
+        tq(n: int, s: string) -> Result[int, string]
+            if n == 0 then return Ok(int(s.len))
+
+            become tq2(n - parse(s)?, s + "")
+
+        tq2(n: int, s: string) -> Result[int, string]
+            become tq(n, s)
+
+        print(tq(100000, "a").unwrap(), tq(3, "bad").is_err())
+        """, "1 true\n")
+
+@test("a become target that also calls itself, whose require reads the parameter, from match arms")
+tcv_self_require_arms()
+    tcv_everywhere(raw"""
+        spin(n: int, s: string) -> int
+            if n == 0 then return int(s.len)
+            if n % 3 == 0 then return spin(n - 1, s)
+
+            become spun(n - 1, s)
+
+        spun(n: int, s: string) -> int
+            if n == 0 then return int(s.len)
+
+            become spin(n, s)
+
+        req(n: int, s: string) -> int
+            require s.len > 0
+
+            if n == 0 then return int(s.len)
+
+            become req2(n - 1, s + "")
+
+        req2(n: int, s: string) -> int
+            require s.len > 0
+
+            become req(n, s)
+
+        arms(n: int, s: string) -> int = n match
+            0 -> int(s.len)
+            _ -> if n % 2 == 0 then become arms2(n - 1, s) else become arms2(n - 1, s + "")
+
+        arms2(n: int, s: string) -> int
+            become arms(n, s)
+
+        print(spin(1000000, "abc"), req(100001, "q"), arms(1000000, "zz"))
+        """, "3 1 2\n")
+
+@test("a struct holding a &T, a closure holding a string, and a weak reference are handed on")
+tcv_held_closure_weak()
+    tcv_everywhere(raw"""
+        struct Node
+            v: int
+
+        struct Held
+            node: &Node
+            name: string
+
+        hold(n: int, h: Held) -> int
+            if n == 0 then return h.node.v + int(h.name.len)
+
+            become hold2(n - 1, Held(Node(h.node.v + 1), h.name))
+
+        hold2(n: int, h: Held) -> int
+            become hold(n, h)
+
+        apply(n: int, f: &Fn(int) -> int) -> int
+            if n == 0 then return f(1)
+
+            val tag = s"t$n"
+            become apply2(n - 1, x -> x + int(tag.len))
+
+        apply2(n: int, f: &Fn(int) -> int) -> int
+            become apply(n, f)
+
+        look(n: int, w: weak Node) -> int
+            if n == 0 then return w.get().map(x -> x.v).unwrap_or(-1)
+
+            become look2(n - 1, w)
+
+        look2(n: int, w: weak Node) -> int
+            become look(n, w)
+
+        main()
+            val keep: &Node = Node(7)
+            print(hold(100001, Held(Node(0), "nm")), apply(100001, x -> x), look(100001, keep))
+        """, "100003 3 7\n")
+
+@test("one Buf passed twice, a ref read as an argument, and a large counted struct passed on as it came")
+tcv_buf_twice_and_a_ref()
+    tcv_everywhere(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Big
+            words: [40]u32
+            name: string
+
+        f(n: int, a: Buf[string], b: Buf[string]) -> int
+            if n == 0 then return int(a.len() + b.len())
+
+            var mine: Buf[string] = buf()
+            mine.push(s"x$n")
+            become g(n - 1, a, mine)
+
+        g(n: int, a: Buf[string], b: Buf[string]) -> int
+            become f(n, b, b)
+
+        h(n: int, s: string) -> int
+            if n == 0 then return int(s.len)
+
+            var mine: Buf[string] = buf()
+            mine.push(s"y$n")
+            ref first = mine[0]
+            become h2(n - 1, first)
+
+        h2(n: int, s: string) -> int
+            become h(n, s)
+
+        big(n: u32, b: Big) -> u32
+            if n == 0 then return b.words[0] + u32(b.name.len)
+
+            become big2(n - 1, b)
+
+        big2(n: u32, b: Big) -> u32
+            become big(n, b)
+
+        main(args: []string)
+            print(f(100001, buf(), buf()), h(100001, ""), big(100001, Big([7; 40], s"nm${args.len}")))
+        """, "2 2 10\n")
+
+@test("a view borrowed from a local the frame lets go of is refused as a become's argument")
+tcv_view_refused()
+    tcv_refused(raw"""
+        struct Rows
+            p: *u8
+            n: usize
+
+            @views(self)
+            view(&self) -> []const u8 = self.p[0..<self.n]
+
+        impl Drop for Rows
+            drop(self) = ()
+
+        f(n: int, v: []const u8) -> int
+            if n == 0 then return int(v.len)
+
+            val r: &Rows = Rows(null, 0)
+            become g(n - 1, r.view())
+
+        g(n: int, v: []const u8) -> int
+            become f(n, v)
+
+        print(f(3, []))
+        """, "'become' replaces this frame with the call's, and this argument is a view borrowed from " +
+             "'r', which the frame lets go of before the callee runs — so the callee could read freed " +
+             "memory. Pass a copy, or keep it a 'return'")
+
+@test("a counted value handed to a function through a pointer is refused, since that callee borrows")
+tcv_pointer_refused()
+    tcv_refused(raw"""
+        struct Node
+            v: int
+
+        f(n: int, s: &Node) -> int
+            if n == 0 then return s.v
+
+            var table: [1]*extern(int, &Node) -> int = [&g]
+            become table[0](n - 1, s)
+
+        g(n: int, s: &Node) -> int = f(n, s)
+
+        print(f(3, Node(2)))
+        """, "'become' replaces this frame with the call's, and the function called through this " +
+             "pointer takes &Node, a counted value, and a function called through a pointer only " +
+             "borrows its arguments — it cannot be handed the count this frame lets go of before the " +
+             "jump. Pass it through a raw pointer or a value that carries no count, or keep it a 'return'")
+
+@test("a callee that cannot take a counted value over is the one the refusal names")
+tcv_names_the_callee()
+    tcv_refused(raw"""
+        struct Node
+            v: int
+
+        forward(n: int, s: &Node) -> int
+            if n == 0 then return s.v
+
+            become backward(n - 1, s)
+
+        @export("backward_c")
+        backward(n: int, s: &Node) -> int
+            if n == 0 then return s.v
+
+            become forward(n - 1, s)
+
+        print(forward(3, Node(2)))
+        """, "'become' replaces this frame with the call's, and 'backward' takes a counted value as 's' " +
+             "that it cannot take over")

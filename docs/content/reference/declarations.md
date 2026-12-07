@@ -1607,27 +1607,125 @@ print(f(1))
 same shape
 ```
 
-**No parameter may carry a reference count.** A frame lets go of what it holds along the edge it
-returns on, and a `become` replaces the frame before that edge — so the releases happen *before* the
-jump, and an argument read out of a slot that is about to be let go would name storage that is gone.
-Pass what the callee needs as a value that carries no count, or through a `*T`.
+**A counted argument moves into the callee.** A frame lets go of what it holds along the edge it
+returns on, and a `become` replaces the frame before that edge — so at a `become` everything the
+frame holds is let go of *before* the jump, and every `string`, `Buf`, `&T`, `weak T` or closure
+the call passes is handed to the callee with a count of its own, which the callee gives back. A
+local or temporary passed for the last time moves without a retain; anything else is retained for
+the callee. This holds at every optimization level, `-O0` included.
+
+**A value the call does not pass on is destroyed before the callee runs.** That is the contract of
+`become`: a `Drop` of a value this frame lets go of runs before the first line of the callee, not
+after the chain returns.
+
+```sysl
+struct Noisy
+    tag: int
+
+impl Drop for Noisy
+    drop(self) = print(s"drop ${self.tag}")
+
+step(n: int, keep: &Noisy, lose: &Noisy) -> int
+    if n == 0 then return keep.tag
+
+    print(s"at $n")
+    become step(n - 1, keep, Noisy(n * 10))
+
+val r = step(2, Noisy(1), Noisy(2))
+
+print(r)
+```
+
+```output
+at 2
+at 1
+drop 20
+drop 10
+drop 2
+drop 1
+1
+```
+
+`Noisy(20)` is destroyed at the jump that drops it, before the frame for `n = 0` runs. `Noisy(2)`
+and `Noisy(1)` belong to the statement that made them in the caller, so they go when it ends.
+
+A chain of mutual calls carrying strings runs in constant stack:
+
+```sysl
+struct State
+    x: int
+    text: string
+    other: string
+
+forward(n: int, s: State) -> string
+    if n == 0 then return s"${s.x} ${s.text}"
+
+    become backward(n - 1, State(s.x + 1, s.other, s.text))
+
+backward(n: int, s: State) -> string
+    if n == 0 then return s"${s.x} ${s.text}"
+
+    become forward(n - 1, State(s.x + 2, s.text, s.other))
+
+print(forward(1000001, State(0, "left", "right")))
+```
+
+```output
+1500001 right
+```
+
+**A view borrowed from something the frame lets go of is refused**, since the callee would read it
+after it was freed:
+
+```sysl
+struct Rows
+    p: *u8
+    n: usize
+
+    @views(self)
+    view(&self) -> []const u8 = self.p[0..<self.n]
+
+impl Drop for Rows
+    drop(self) = ()
+
+f(n: int, v: []const u8) -> int
+    if n == 0 then return int(v.len)
+
+    val r: &Rows = Rows(null, 0)
+
+    become f(n - 1, r.view())
+
+print(f(3, []))
+```
+
+```error
+this argument is a view borrowed from 'r', which the frame lets go of before the callee runs
+```
+
+**A callee must be one that can keep what it is handed**: a function of this program called by its
+own convention. A function reached through a pointer only borrows its arguments, so a counted value
+passed to one is refused — pass it through a `*T` or a value that carries no count, or keep it a
+`return`. So is a callee that is exported, compiled apart from the program, or has a `@scoped` or
+`@bounded` parameter, and the refusal names that callee:
 
 ```sysl
 struct Node
     v: int
 
-f(n: &Node) -> int
-    become g(n)
+f(n: int, s: &Node) -> int
+    if n == 0 then return s.v
 
-g(n: &Node) -> int = n.v
+    var table: [1]*extern(int, &Node) -> int = [&g]
 
-var x: &Node = Node(1)
+    become table[0](n - 1, s)
 
-print(f(x))
+g(n: int, s: &Node) -> int = f(n, s)
+
+print(f(3, Node(2)))
 ```
 
 ```error
-counted value
+a function called through a pointer only borrows its arguments
 ```
 
 **No argument may point into the frame being replaced.** The callee runs in the replaced frame's
@@ -1834,7 +1932,8 @@ print(finish())
 
 **No parameter may carry a count.** The caller's frame is given back before the call, and the
 callee never returns to give back what its own parameters hold, so nothing would. Pass what it needs
-as a value that carries no count, or through a `*T` — `become`'s rule, for `become`'s reason. A type
+as a value that carries no count, or through a `*T`. (A `become` can hand a count over, because its
+callee returns and gives back what it was handed; this callee never does.) A type
 parameter is refused for the same one, since it may be such a type:
 
 ```sysl
