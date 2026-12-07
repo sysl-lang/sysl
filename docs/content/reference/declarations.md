@@ -1858,11 +1858,42 @@ too large for registers
 The rest are the tail call's own, for the reasons `Tail calls` gives: an `ensures` is checked when a
 call returns and a `become` never returns; a `defer` runs on the way out of a scope and the jump *is*
 the way out; a `decreases` measure is checked against the frame being replaced; a variadic function's
-tail lives in that frame. An `extern` is refused too — its frame is C's — and so is a result too
-large to come back in the machine's return registers, which travels through a pointer the replaced
-frame's caller supplied. Where that line falls is the target's: on a 64-bit Arm, eight integer and
-eight floating registers, so a struct of three `i64` comes back in registers and one of twelve `u32`
-does not:
+tail lives in that frame. An `extern` is refused too — its frame is C's.
+
+**A result larger than 128 bytes comes back through a pointer the first caller supplied, and every
+`become` hands that pointer on.** The callee answers the same type, so it takes the pointer in the
+same place, and it writes its result straight into the storage the first caller is waiting on —
+however many frames have been replaced since:
+
+```sysl
+struct Big
+    tag: string
+    words: [40]i64
+
+ping(n: int, tag: string) -> Big
+    if n == 0 then return Big(tag, [7; 40])
+
+    become pong(n - 1, s"$tag")
+
+pong(n: int, tag: string) -> Big
+    if n == 0 then return Big(s"pong:$tag", [9; 40])
+
+    become ping(n - 1, tag)
+
+val b = ping(1000001, "deep")
+
+print(b.tag, b.words[39])
+```
+
+```output
+pong:deep 9
+```
+
+A result of 128 bytes or less is handed back by value, and one with more pieces than the machine's
+return registers hold is still refused: the back end sends it back through a pointer of its own
+making, which no frame holds to pass on. Where that line falls is the target's: on a 64-bit Arm,
+eight integer and eight floating registers, so a struct of three `i64` comes back in registers and
+one of twelve `u32` does not:
 
 ```sysl
 struct Block

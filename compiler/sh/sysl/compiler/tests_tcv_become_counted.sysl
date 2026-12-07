@@ -17,7 +17,9 @@ import sysl.process.capture
 // replaces it, drops it, passes one value twice), the chain (self and `become` in one body, two and
 // three functions, from `if` and `match` arms, a `require` reading the parameter, `?` in an
 // argument on both of its paths), and the build (`-O0`, the default and -O2, a hundred thousand and a
-// million levels deep, every run on a counted heap that must end at zero). What is still refused names
+// million levels deep, every run on a counted heap that must end at zero), and the result (in
+// registers, or through the pointer the first caller supplied, which every jump hands on; a callee
+// answering another type is refused, saying so). What is still refused names
 // the function that cannot take the value: a view borrowed from a local, a callee through a pointer,
 // a callee with its own convention.
 //
@@ -369,3 +371,140 @@ tcv_names_the_callee()
         print(forward(3, Node(2)))
         """, "'become' replaces this frame with the call's, and 'backward' takes a counted value as 's' " +
              "that it cannot take over")
+
+// A result past `DirectBytes` comes back through the pointer the first caller supplied, and every
+// jump hands that pointer on (`emit_stmt.sysl`'s `gen_become`): the last callee writes the result
+// where `main` is waiting for it, a million frames on from the call that made the pointer.
+@test("a result that comes back through its caller's pointer is handed on by self and 3-cycle becomes")
+tcv_result_pointer_forwarded()
+    tcv_everywhere(raw"""
+        struct Big
+            tag: string
+            w: [40]i64
+            tail: string
+
+        a(n: int, s: string, k: i64) -> Big
+            if n == 0 then return Big(s, [k; 40], "a")
+            become b(n - 1, s, k + 1)
+
+        b(n: int, s: string, k: i64) -> Big
+            if n == 0 then return Big(s"b:$s", [k; 40], "b")
+            val t = s"$s"
+            become c(n - 1, t, k + 2)
+
+        c(n: int, s: string, k: i64) -> Big
+            if n == 0 then return Big(s, [k; 40], s"c$k")
+            become a(n - 1, s, k + 3)
+
+        spin(n: int, s: string, k: i64) -> Big
+            if n == 0 then return Big(s, [k; 40], "spin")
+            become spin(n - 1, s, k + 1)
+
+        main()
+            for n in [0, 1, 2, 100001, 1000000]
+                val r = a(n, s"x$n", 0)
+                print(n, r.tag, r.w[0], r.w[39], r.tail)
+            val q = spin(1000000, "s", 0)
+            print(q.tag, q.w[39], q.tail)
+        """, "0 x0 0 0 a\n1 b:x1 1 1 b\n2 x2 3 3 c3\n100001 x100001 200001 200001 c200001\n" +
+             "1000000 b:x1000000 1999999 1999999 b\ns 1000000 spin\n")
+
+// A pointer-carried result beside a value with a `Drop` the call lets go of, from both arms of an
+// `if`, two functions: the destructor runs before each jump, and the result still lands in `main`.
+@test("a pointer-carried result from if arms, a dropped value's destructor running before each jump")
+tcv_result_pointer_with_a_drop()
+    tcv_everywhere(raw"""
+        struct Big
+            w: [40]i64
+            name: string
+
+        struct Noisy
+            n: int
+
+        impl Drop for Noisy
+            drop(self)
+                if self.n < 3 then print("drop", self.n)
+
+        ping(n: int, name: string) -> Big
+            val loud = Noisy(n)
+            if n == 0 then return Big([loud.n; 40], name)
+            if n % 2 == 0
+                become pong(n - 1, s"$name+")
+            else
+                become pong(n - 1, name)
+
+        pong(n: int, name: string) -> Big
+            if n < 3 then print("pong", n)
+            if n == 0 then return Big([7; 40], s"pong:$name")
+            become ping(n - 1, name)
+
+        main()
+            val r = ping(4, "go")
+            print(r.w[0], r.w[39], r.name)
+            print(ping(100001, "deep").name.len)
+        """, "drop 2\npong 1\ndrop 0\n0 0 go++\npong 2\ndrop 1\npong 0\n9\n")
+
+// The callee's result goes straight to this frame's caller, so a different type is refused -- the
+// analyzer's own result check first, and the jump's, which says the pointer would be the wrong storage.
+@test("a become to a callee answering another type is refused, saying where its result would land")
+tcv_result_of_another_type()
+    tcv_refused(raw"""
+        struct Big
+            w: [40]i64
+
+        struct Other
+            w: [41]i64
+
+        f(n: int) -> Big
+            if n == 0 then return Big([0; 40])
+            become g(n - 1)
+
+        g(n: int) -> Other = Other([n; 41])
+
+        print(f(3).w[0])
+        """, "'g' answers Other and this function answers Big — the callee's result goes straight " +
+             "back to this frame's caller, which is waiting for Big. The jump hands 'g' the pointer " +
+             "this frame's caller supplied for Big, and storage for one type is no place to write another.")
+
+    tcv_refused(raw"""
+        struct Big
+            w: [40]i64
+
+        f(n: int) -> Option[Big]
+            if n == 0 then return None
+            become g(n - 1)
+
+        g(n: int) -> Big = Big([n; 40])
+
+        print(f(3).is_some())
+        """, "'become' hands on this function's result, so the call has to answer Option[Big] — this " +
+             "one answers Big")
+
+    if xvr_no_library() then return
+
+    // A result small enough for registers says nothing of a pointer.
+    val said = tcv_ran(raw"""
+        f(n: int) -> int
+            if n == 0 then return 0
+            become g(n - 1)
+
+        g(n: int) -> i64 = n
+
+        print(f(3))
+        """, "0")
+
+    assert(said.contains("answers i64"), said)
+    assert(!said.contains("pointer"), said)
+
+// The parameter list each function is named with is its own: the callee's beside the callee's name.
+@test("a callee whose parameter types differ is named with its own list, not the caller's")
+tcv_param_lists_in_order()
+    tcv_refused(raw"""
+        f(n: int, s: i64) -> int
+            if n == 0 then return 0
+            become g(n - 1, 2)
+
+        g(n: int, s: i32) -> int = n
+
+        print(f(3, 4))
+        """, "'g' takes int, i32 where this function takes int, i64")
