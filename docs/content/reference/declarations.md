@@ -1678,6 +1678,10 @@ the call passes is handed to the callee with a count of its own, which the calle
 local or temporary passed for the last time moves without a retain; anything else is retained for
 the callee. This holds at every optimization level, `-O0` included.
 
+**On wasm32 the jump is a WebAssembly `return_call`**, at every level, so the engine running the
+module needs the tail-call feature (WebAssembly 3.0: current V8 and node, SpiderMonkey,
+JavaScriptCore, `wasmtime`). sysl turns the feature on for every wasm32 module.
+
 **A value the call does not pass on is destroyed before the callee runs.** That is the contract of
 `become`: a `Drop` of a value this frame lets go of runs before the first line of the callee, not
 after the chain returns.
