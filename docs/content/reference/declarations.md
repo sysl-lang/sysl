@@ -1684,12 +1684,79 @@ print(f(&s, 0))
 4
 ```
 
+**A struct, a tuple or an array is passed by value**, and up to 128 bytes it crosses the jump as
+any value does — made fresh or passed on:
+
+```sysl
+struct Block
+    words: [12]u32
+
+left(n: u32, b: Block) -> u32
+    if n == 0 then return b.words[0] + b.words[11]
+
+    become right(n - 1, b)
+
+right(n: u32, b: Block) -> u32
+    if n == 0 then return b.words[0]
+
+    become left(n - 1, Block([n; 12]))
+
+print(left(1000001, Block([21; 12])))
+```
+
+```output
+2
+```
+
+**One larger than that crosses as the address of storage holding it**, so it may be one of the
+function's own parameters passed on as it arrived — storage of a frame above this one — but not a
+value made here, whose copy is in the frame being replaced:
+
+```sysl
+struct Big
+    words: [40]u32
+
+f(n: u32, b: Big) -> u32
+    if n == 0 then return b.words[0]
+
+    become g(n - 1, Big([n; 40]))
+
+g(n: u32, b: Big) -> u32
+    if n == 0 then return b.words[39]
+
+    become f(n - 1, b)
+
+print(f(10, Big([7; 40])))
+```
+
+```error
+too large for registers
+```
+
 The rest are the tail call's own, for the reasons `Tail calls` gives: an `ensures` is checked when a
 call returns and a `become` never returns; a `defer` runs on the way out of a scope and the jump *is*
 the way out; a `decreases` measure is checked against the frame being replaced; a variadic function's
 tail lives in that frame. An `extern` is refused too — its frame is C's — and so is a result too
-large to come back in a register, which travels through a pointer the replaced frame's caller
-supplied.
+large to come back in the machine's return registers, which travels through a pointer the replaced
+frame's caller supplied. Where that line falls is the target's: on a 64-bit Arm, eight integer and
+eight floating registers, so a struct of three `i64` comes back in registers and one of twelve `u32`
+does not:
+
+```sysl
+struct Block
+    words: [12]u32
+
+spin(n: u32, b: u32) -> Block
+    if n == 0 then return Block([b; 12])
+
+    become spin(n - 1, b + 1)
+
+print(spin(3, 0).words[0])
+```
+
+```error
+comes back through a pointer its caller supplied
+```
 
 ### `@abandons` — a call that leaves its caller for good
 

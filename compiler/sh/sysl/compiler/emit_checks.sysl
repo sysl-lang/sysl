@@ -131,6 +131,21 @@ private mark_defer(found: &Counted, s: TStmt) = s match
     TDefer(_, _) -> found.n = 1
     _ -> ()
 
+// Whether the body holds a `become`. Such a body keeps the ordinary convention for every parameter
+// (`borrowing.sysl`'s `read_by_address`): its `musttail` hands the callee exactly the parameters it
+// was handed, so a body entered by address could only jump to another body entered by address, and
+// one that put a fresh argument in its own frame would hand on an address into a frame being given up.
+has_become(f: TFunc) -> bool
+    val found: &Counted = Counted(0)
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> mark_become(found, s)))
+    found.n > 0
+end has_become
+
+private mark_become(found: &Counted, s: TStmt) = s match
+    TBecome(_) -> found.n = 1
+    _ -> ()
+
 private one_become(a: &Analysis, p: TProgram, f: TFunc, scope: Scope, deferred: bool, s: TStmt)
     s match
         TBecome(call) -> become_refusal(a, p, f, scope, deferred, call)
@@ -179,6 +194,19 @@ private become_refusal(a: &Analysis, p: TProgram, f: TFunc, scope: Scope, deferr
                       "given up before the callee runs, so the callee would read storage that is " +
                       "no longer there. Pass a pointer this function was handed, or keep it a 'return'")
         return
+
+    // A value too large for registers crosses as the address of storage that holds it. One of this
+    // function's own parameters, passed on as it arrived, is storage of a frame above this one; any
+    // other is a copy made in this frame, which the callee would read after it was given up.
+    val layout = layout_for(a.tables.target)
+
+    for arg in args
+        if layout.indirect(texpr_type(arg)) && !passed_through(f, arg)
+            refuse_become(a, scope, at, s"an argument of ${type_show(texpr_type(arg))} is too large " +
+                          "for registers, so it crosses as the address of a copy in this frame — " +
+                          "storage that is given up before the callee runs. Pass on a parameter " +
+                          "this function was handed, a '&T', or keep it a 'return'")
+            return
 
     *call.kind match
         TCall(name, _, _, _) ->
@@ -266,14 +294,120 @@ end become_mismatch
 // What is true of the enclosing function alone, whichever callee it names.
 //
 // A **large result** travels through a pointer the caller supplied, and a frame being replaced is a
-// frame whose caller is somebody else.
+// frame whose caller is somebody else. So does a result the compiler hands LLVM as a value but whose
+// pieces outnumber the machine's return registers: the back end turns it into the same hidden
+// pointer, and cannot then keep the call a tail call.
 private become_shape(a: &Analysis, scope: Scope, at: Span, f: TFunc)
-    if !layout_for(a.tables.target).indirect(f.ret_ty) then return
+    val layout = layout_for(a.tables.target)
+
+    if !layout.indirect(f.ret_ty) && returns_in_registers(a.tables.target, layout, f.ret_ty) then return
 
     refuse_become(a, scope, at, s"this function answers ${type_show(f.ret_ty)}, which comes back " +
                   "through a pointer its caller supplied — a result that large is not something a " +
                   "replaced frame can hand on. Answer something that fits in a register, or a '&T'")
 end become_shape
+
+// How many integer and floating registers, and how many in all, LLVM's C convention returns a value
+// in on each machine before it demotes the result to a hidden pointer. WebAssembly without
+// multi-value returns one value.
+private return_capacity(t: Target) -> (int, int, int) = t.cpu match
+    Aarch64 -> (8, 8, 16)
+    X86_64 -> (4, 2, 6)
+    Riscv64 -> (2, 2, 4)
+    Riscv32 -> (2, 2, 4)
+    Thumb -> (4, 8, 12)
+    X86 -> (3, 1, 4)
+    Wasm32 -> (1, 1, 1)
+    Craft -> (2, 2, 4)
+
+// Whether the value `ty` lowers to comes back in registers: each scalar leaf of its LLVM type --
+// padding bytes included, which LLVM carries as values too -- counted against `return_capacity`.
+returns_in_registers(t: Target, l: TargetLayout, ty: Type) -> bool
+    val word = int(l.word_bits)
+    val known: &NamedBodies = NamedBodies(buf())
+
+    val lowered = type_lty(ty, word) match
+        Some(x) -> x
+        None -> return false
+
+    collect_bodies(known, l, ty)
+
+    val used: &RegCount = RegCount(0, 0)
+
+    if !count_regs(used, known, lowered, word, t.soft_float) then return false
+
+    val cap = return_capacity(t)
+
+    used.ints <= cap.0 && used.floats <= cap.1 && used.ints + used.floats <= cap.2
+end returns_in_registers
+
+private struct NamedBodies
+    defs: Buf[IrTypeDef]
+
+private struct RegCount
+    ints: int
+    floats: int
+
+// The body of every named struct and data enum `ty` is made of, so `count_regs` can open them.
+private collect_bodies(known: &NamedBodies, l: TargetLayout, ty: Type)
+    underlying(ty) match
+        Array(_, elem, _) -> collect_bodies(known, l, *elem)
+        Struct(d) -> collect_struct(known, l, d)
+        Results(d) -> collect_struct(known, l, d)
+        Enum(d) ->
+            if d.simple then return
+
+            for v in d.variants
+                if v.carries
+                    for item in v.stored()
+                        collect_bodies(known, l, item.1)
+
+            for def in enum_type_defs(d, l)
+                known.defs.push(def)
+        _ -> ()
+end collect_bodies
+
+private collect_struct(known: &NamedBodies, l: TargetLayout, d: &StructType)
+    struct_type_def(d, l) match
+        Some(def) -> known.defs.push(def)
+        None -> return
+
+    for item in d.stored()
+        collect_bodies(known, l, item.1)
+
+// Adds the registers `x` takes to `used`; false where a named type's body is not known.
+private count_regs(used: &RegCount, known: &NamedBodies, x: LType, word: int, soft: bool) -> bool
+    x match
+        LInt(bits) -> used.ints += if bits <= word then 1 else (bits + word - 1) / word
+        LFloat(bits, _) ->
+            if soft
+                used.ints += if bits <= word then 1 else (bits + word - 1) / word
+            else
+                used.floats += 1
+        LPtr -> used.ints += 1
+        LVoid -> ()
+        LVec(_, _) -> used.floats += 1
+        LArr(n, elem) ->
+            for _ in 0..<n
+                if !count_regs(used, known, *elem, word, soft) then return false
+        LStruct(fields) ->
+            for item in fields
+                if !count_regs(used, known, item, word, soft) then return false
+        LPackedStruct(fields) ->
+            for item in fields
+                if !count_regs(used, known, item, word, soft) then return false
+        LNamed(name) ->
+            for def in known.defs
+                if def.name == name
+                    for item in def.fields
+                        if !count_regs(used, known, item, word, soft) then return false
+
+                    return true
+
+            return false
+
+    true
+end count_regs
 
 private param_types_agree(a: Buf[(string, Type)], b: Buf[(string, Type)]) -> bool
     for i in 0..<a.len()
