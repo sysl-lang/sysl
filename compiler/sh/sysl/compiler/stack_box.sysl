@@ -101,7 +101,7 @@ stack_boxes(e: *Emit, p: TProgram) -> StackBoxes
         cx.dtor_fns.put(item.0, item.1)
 
     for f in p.funcs
-        if !factory_shaped(p, f) || drops_a_param(e, f) then continue
+        if !factory_shaped(p, f, e.tail_cycle) || drops_a_param(e, f) then continue
 
         for site in box_sites(f)
             if !site_payload_ok(e, cx, site.1) || mangle(site.1) != mangle(ref_inner(f.ret_ty)) then continue
@@ -129,7 +129,8 @@ stack_boxes(e: *Emit, p: TProgram) -> StackBoxes
         grew = false
 
         for f in p.funcs
-            if cx.factories.has(f.name) || !factory_shaped(p, f) || drops_a_param(e, f) then continue
+            if cx.factories.has(f.name) || !factory_shaped(p, f, e.tail_cycle) || drops_a_param(e, f) then
+                continue
 
             for site in factory_calls(cx, f)
                 if mangle(ref_inner(site_ret(cx, site.1))) != mangle(ref_inner(f.ret_ty)) then continue
@@ -150,7 +151,7 @@ stack_boxes(e: *Emit, p: TProgram) -> StackBoxes
     end while
 
     for f in p.funcs
-        if !frame_shaped(f)
+        if !frame_shaped(f, e.tail_cycle)
             if noting && !f.ghost
                 for site in box_sites(f)
                     note_box(cx, f, site.0, box_subject(site.1), WhyFrameless(f.marks.is_async()))
@@ -371,14 +372,16 @@ frame_slot_param() -> string = "frame$slot"
 // A body whose frame may hold a box: one that is its own frame for as long as it runs. A task's frame
 // is laid out by the coroutine split, which keeps no slot across an `await`; a body that jumps back to
 // its own entry or becomes another reuses the frame its slots are in. A `become` hands its arguments to
-// the callee with their counts, and the frame they could have been laid in is gone by then.
-private frame_shaped(f: TFunc) -> bool =
-    !f.ghost && !f.marks.is_async() && tail_calls_of(f).is_empty() && !has_become(f)
+// the callee with their counts, and the frame they could have been laid in is gone by then. So does a
+// tail call between members of a recursion (`cycle`, `tail_calls.sysl`'s `tail_cycle_members`), which
+// lets go of the frame before the callee runs as a `become` does.
+private frame_shaped(f: TFunc, cycle: Set[string]) -> bool =
+    !f.ghost && !f.marks.is_async() && tail_calls_of(f).is_empty() && !has_become(f) && !cycle.has(f.name)
 
 // A body that may have a frame entry: one whose callers all reach it by a direct call the compiler
 // writes, which the frame entry can then stand in for.
-private factory_shaped(p: TProgram, f: TFunc) -> bool
-    if !frame_shaped(f) || f.variadic || f.exported.is_some() || f.section.is_some() || f.conv.is_some() then
+private factory_shaped(p: TProgram, f: TFunc, cycle: Set[string]) -> bool
+    if !frame_shaped(f, cycle) || f.variadic || f.exported.is_some() || f.section.is_some() || f.conv.is_some() then
         return false
     if f.variant.is_some() || f.marks.track_caller || is_closure_body(f) then return false
     if !f.requires.is_empty() || !f.ensures.is_empty() || !f.olds.is_empty() then return false

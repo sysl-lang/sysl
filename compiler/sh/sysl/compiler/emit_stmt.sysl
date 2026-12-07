@@ -877,6 +877,15 @@ private gen_tail_jump(e: *Emit, call: TExpr, must: bool)
     // pointer is passed on without it, as a forwarding adapter passes it (`emit_vtable.sysl`). That is
     // every result the return registers cannot hold (`emit_sig.sysl`'s `sysl_indirect`), so a `become`
     // keeps the tail call whatever the result's size.
+    //
+    // **A jump that is not a `become` is marked `tail`.** Nothing it passes holds an address into this
+    // frame (`tail_jumps_of` turns those calls away), so the mark is true, and it is what lets the
+    // backend make the jump where a local's address escaped earlier in the body -- a writer's buffer
+    // does -- and LLVM cannot see for itself that the callee never reads it.
+    var marks = no_fast_math()
+
+    if !must then marks.push(FmTail)
+
     if sysl_indirect(e, ty)
         var all: Buf[IrArg] = buf()
 
@@ -885,20 +894,18 @@ private gen_tail_jump(e: *Emit, call: TExpr, must: bool)
         for arg_val in arg_vals
             all.push(arg_val)
 
-        emit(e, InCall(None, LVoid, callee, all, no_ir_attrs(), what.whole, no_fast_math(), must))
+        emit(e, InCall(None, LVoid, callee, all, no_ir_attrs(), what.whole, marks, must))
         emit_term(e, InRet(None, None))
         return
     end if
 
     if no_value(ty)
-        emit(e, InCall(None, what.ret, callee, arg_vals, what.ret_attrs, what.whole, no_fast_math(),
-                       must))
+        emit(e, InCall(None, what.ret, callee, arg_vals, what.ret_attrs, what.whole, marks, must))
         emit_term(e, InRet(None, None))
     else
         val r = fresh_reg(e)
 
-        emit(e, InCall(Some(r), what.ret, callee, arg_vals, what.ret_attrs, what.whole,
-                       no_fast_math(), must))
+        emit(e, InCall(Some(r), what.ret, callee, arg_vals, what.ret_attrs, what.whole, marks, must))
         emit_term(e, InRet(Some(lty(e, ty)), Some(r)))
 end gen_tail_jump
 
