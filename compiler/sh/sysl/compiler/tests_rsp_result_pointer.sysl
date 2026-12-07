@@ -1,0 +1,530 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, replace_all}
+
+// **sysl's own convention hands back every result the return registers cannot hold through a pointer
+// its caller supplies** (`emit_checks.sysl`'s `result_through_pointer`, `emit_sig.sysl`'s
+// `sysl_indirect`), the way clang does for C -- not only a result past 128 bytes. Before, a result of a
+// few words with more pieces than the registers went back as an LLVM aggregate, LLVM made its own
+// hidden pointer, and a `become` to such a function could not keep its `musttail`, so it was refused.
+// Now the jump hands the callee this frame's own pointer, and any result size keeps the tail call.
+// The C boundary is unchanged: an `@export`, an `extern` and a function handed to C keep the
+// platform's convention.
+//
+// The axes: the result's size (one word, exactly the machine's register limit, one piece past it, 56
+// bytes of eleven pieces, 128 bytes, 129 bytes), the call (direct, a method, a generic instantiation,
+// a closure, a `&Trait` method, a `&Fn` value, an `async` function, a non-tail recursion, an
+// `@export` and an `extern`), `become` (self, two- and three-function cycles, a counted argument,
+// from `if` and `match` arms, a million levels deep), the build (`-O0`, the default and -O2, every run
+// on a counted heap that must end at zero), the machine (this one, and the x86-64 and WebAssembly
+// IR), and separate compilation (a dependency precompiled by `build-lib`).
+//
+// Cells skipped: running the x86-64 code, which needs that machine (its IR and clang's lowering of it
+// are checked instead); a `become` on WebAssembly at `-O0`, which LLVM refuses without the
+// `tail-call` feature whatever the result (`-O2` turns a self `become` into a loop and is run).
+
+private rsp_main(text: string) -> []const (string, string) = [("main.sysl", text)]
+
+// What a program prints at `level`, standard error included, built on a counted heap; a build that
+// failed is its message.
+private rsp_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-rsp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val made = build_native_program(root, None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end rsp_ran
+
+// The program prints exactly `want`, nothing left on the heap, at `-O0`, the default level and -O2.
+private rsp_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(rsp_ran(text, level), want)
+
+// The shapes every program below answers: one word, eight (AArch64's limit), nine, 56 bytes in eleven
+// pieces, 128 bytes, and 129.
+private val rsp_shapes: string = raw"""
+    struct W1
+        a: i64
+
+    struct W8
+        a: [8]i64
+
+    struct W9
+        a: [9]i64
+
+    struct S56
+        a: i64
+        b: i64
+        c: i64
+        d: i64
+        e: i32
+        f: i32
+        g: u8
+        h: u8
+        i: u16
+        j: i32
+        k: i64
+    end S56
+
+    struct B128
+        a: [16]i64
+
+    struct B129
+        a: [129]u8
+
+    nine(k: i64) -> W9
+        var w = W9([0; 9])
+        for i in 0..<9
+            w.a[i] = k + i64(i)
+        w
+    end nine
+
+    sum9(w: W9) -> i64
+        var t: i64 = 0
+        for i in 0..<9
+            t += w.a[i]
+        t
+    """
+
+@test("results of every size either side of the register limit come back through direct calls")
+rsp_sizes_direct()
+    rsp_everywhere(rsp_shapes + raw"""
+
+        @noinline
+        w1(n: i64) -> W1 = W1(n)
+
+        @noinline
+        w8(n: i64) -> W8
+            var w = W8([0; 8])
+            w.a[7] = n
+            w
+
+        @noinline
+        s56(n: i64) -> S56 = S56(n, 2, 3, 4, 5, 6, 7, 8, 9, 10, n * 2)
+
+        @noinline
+        b128(n: i64) -> B128
+            var b = B128([0; 16])
+            b.a[15] = n
+            b
+
+        @noinline
+        b129(n: u8) -> B129
+            var b = B129([0; 129])
+            b.a[128] = n
+            b
+
+        main()
+            val s = s56(11)
+            print(w1(5).a, w8(6).a[7], sum9(nine(1)), s.a, s.g, s.k, b128(12).a[15], b129(9).a[128])
+        """, "5 6 45 11 7 22 12 9\n")
+
+@test("a nine-word result through a method, a generic, a closure, a trait object and a function value")
+rsp_kinds_of_call()
+    rsp_everywhere(rsp_shapes + raw"""
+
+        trait Maker
+            make(self, k: i64) -> W9
+
+        struct Seven
+            base: i64
+
+        impl Maker for Seven
+            make(self, k: i64) -> W9 = nine(self.base + k)
+
+        generic_pass[T](x: T) -> T = x
+
+        main()
+            val s = Seven(10)
+            print(sum9(s.make(1)))
+            val m: &Maker = Seven(20)
+            print(sum9(m.make(2)))
+            print(sum9(generic_pass(nine(3))))
+            val f: &Fn(i64) -> W9 = nine
+            print(sum9(f(4)))
+            val k: i64 = 100
+            val c = (j: i64) -> nine(j + k)
+            print(sum9(c(5)))
+        """, "135\n234\n63\n72\n981\n")
+
+@test("a result through a pointer beside a counted string, from an async function and a recursion")
+rsp_counted_async_recursive()
+    rsp_everywhere(rsp_shapes + raw"""
+
+        @noinline
+        tagged(n: i64) -> (W9, string)
+            (nine(n), s"tag$n")
+
+        async later(n: i64) -> W9 = nine(n)
+
+        async twice(n: i64) -> i64
+            val a = await later(n)
+            val b = await later(n + 1)
+            sum9(a) + sum9(b)
+
+        // Not a tail call: the result is read after the call returns.
+        @noinline
+        deep(n: i64) -> W9
+            if n == 0 then return nine(0)
+            var w = deep(n - 1)
+            w.a[0] += 1
+            w
+        end deep
+
+        main()
+            val t = tagged(6)
+            print(sum9(t.0), t.1)
+            print(block_on(twice(2)))
+            print(deep(1000).a[0])
+        """, "90 tag6\n117\n1000\n")
+
+// Self, two- and three-function cycles over a nine-word result, from `if` and `match` arms.
+private val rsp_cycles: string = raw"""
+
+    @noinline
+    count16(n: i64, w: B128) -> B128
+        if n == 0 then return w
+        var next = w
+        next.a[n % 16] += 1
+        become count16(n - 1, next)
+    end count16
+
+    @noinline
+    ping(n: i64, acc: i64) -> W9
+        if n == 0 then return nine(acc)
+        if n % 3 == 0 then become pong(n - 1, acc + 1)
+        n % 2 match
+            0 -> become pang(n - 1, acc)
+            _ -> become pong(n - 1, acc + 2)
+    end ping
+
+    @noinline
+    pong(n: i64, acc: i64) -> W9
+        if n == 0 then return nine(acc)
+        become ping(n - 1, acc)
+
+    @noinline
+    pang(n: i64, acc: i64) -> W9
+        if n == 0 then return nine(-acc)
+        become ping(n - 1, acc + 3)
+
+    @noinline
+    s56_loop(n: i64, s: S56) -> S56
+        if n == 0 then return s
+        become s56_loop(n - 1, S56(s.a + 1, s.b, s.c, s.d, s.e, s.f, s.g, s.h, s.i, s.j, s.k + n))
+    end s56_loop
+    """
+
+@test("become keeps the tail call for results past the registers, a million levels deep")
+rsp_become_cycles()
+    rsp_everywhere(rsp_shapes + rsp_cycles + raw"""
+
+        main()
+            print(count16(1000000, B128([0; 16])).a[3])
+            print(sum9(ping(10, 0)))
+            print(sum9(ping(1000000, 0)))
+            val s = s56_loop(1000000, S56(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            print(s.a, s.k)
+        """, "62500\n153\n10500048\n1000000 500000500000\n")
+
+@test("a become passing a counted string on beside a nine-word result leaves the heap at zero")
+rsp_become_counted()
+    rsp_everywhere(rsp_shapes + raw"""
+
+        @noinline
+        walk(n: i64, name: string, w: W9) -> (W9, string)
+            if n == 0 then return (w, name)
+            var next = w
+            next.a[n % 9] += 1
+            if n % 2 == 0 then become walk(n - 1, name, next)
+            become step(n - 1, name, next)
+        end walk
+
+        @noinline
+        step(n: i64, name: string, w: W9) -> (W9, string)
+            if n == 0 then return (w, name)
+            become walk(n - 1, name, w)
+
+        main()
+            val r = walk(1000000, s"walker${3}", W9([0; 9]))
+            print(r.0.a[0], r.0.a[4], r.1)
+        """, "55556 55555 walker3\n")
+
+// `sysl build-c` of `text` for `target`, the IR kept beside the archive: the IR, or what was said
+// where it failed.
+private rsp_ir(text: string, target: string) -> string
+    val root = replace_all(make_temp_dir("sysl-rsp").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "build-c", root, "--target", target, "-o", s"$root/app.a", "--emit-llvm",
+                        s"$root/app.ll"], (line) -> sink.push(line))
+    val ir = if code == Fine then read_text(s"$root/app.ll").unwrap() else join(lines.view(), "\n")
+
+    remove_dir_all(root).unwrap_or(())
+    ir
+end rsp_ir
+
+private val rsp_x86_shapes: string = raw"""
+    struct W3
+        a: [3]i64
+
+    struct W4
+        a: [4]i64
+
+    struct F2
+        a: [2]real
+
+    struct F3
+        a: [3]real
+
+    struct M5
+        a: [3]i64
+        b: [2]real
+
+    @noinline
+    w3(n: i64) -> W3 = W3([n; 3])
+
+    @noinline
+    w4(n: i64) -> W4 = W4([n; 4])
+
+    @noinline
+    f2(x: real) -> F2 = F2([x; 2])
+
+    @noinline
+    f3(x: real) -> F3 = F3([x; 3])
+
+    @noinline
+    m5(n: i64) -> M5 = M5([n; 3], [real(n); 2])
+
+    @export("rsp_probe")
+    probe(n: i64) -> i64 = w3(n).a[2] + w4(n).a[3] + i64(f2(1.5).a[1] + f3(2.5).a[2]) + m5(n).a[0]
+
+    // C returns 24 bytes in memory on x86-64 though sysl returns them in registers.
+    @export("rsp_pair")
+    pair(n: i64) -> W3 = w3(n)
+    """
+
+@test("on x86-64 three integers and two doubles come back in registers, and a fourth integer does not")
+rsp_x86_64_limit()
+    if xvr_no_library() then return
+
+    val ir = rsp_ir(rsp_x86_shapes, "x86_64-freestanding")
+
+    // RAX, RDX and RCX; XMM0 and XMM1; the five together.
+    assert(ir.contains("define internal %struct.W3 @w3$$sysl(i64"), ir)
+    assert(ir.contains("define internal %struct.F2 @f2$$sysl(double"), ir)
+    assert(ir.contains("define internal %struct.M5 @m5$$sysl(i64"), ir)
+
+    // LLVM demotes a fourth integer to a hidden pointer; sysl supplies its own instead.
+    assert(ir.contains("define internal void @w4$$sysl(ptr noalias sret(%struct.W4)"), ir)
+    assert(ir.contains("define internal void @f3$$sysl(ptr noalias sret(%struct.F3)"), ir)
+
+    // The export keeps C's convention, whatever sysl's own does with the same type.
+    assert(ir.contains("@rsp_pair(ptr"), ir)
+
+@test("on AArch64 eight integers come back in registers and a ninth piece goes through the pointer")
+rsp_aarch64_limit()
+    if xvr_no_library() then return
+
+    val ir = rsp_ir(rsp_shapes + raw"""
+
+        @noinline
+        w8(n: i64) -> W8 = W8([n; 8])
+
+        @export("rsp_probe")
+        probe(n: i64) -> i64 = w8(n).a[7] + sum9(nine(n))
+        """, "aarch64-freestanding")
+
+    assert(ir.contains("define internal %struct.W8 @w8$$sysl(i64"), ir)
+    assert(ir.contains("void @nine$$sysl(ptr noalias sret(%struct.W9)"), ir)
+
+@test("on WebAssembly a string and a three-field struct come back through the pointer")
+rsp_wasm32_one_register()
+    if xvr_no_library() then return
+
+    val ir = rsp_ir(raw"""
+        struct W3
+            a: i32
+            b: i32
+            c: i32
+
+        @noinline
+        three(n: i32) -> W3 = W3(n, n + 1, n + 2)
+
+        @noinline
+        word(n: int) -> string = "zero one two three"[n * 4..<n * 4 + 3]
+
+        @export("rsp_probe")
+        probe(n: i32) -> i32
+            val w = three(n)
+            w.a + w.b + w.c + i32(word(1).len)
+        """, "wasm32-freestanding")
+
+    assert(ir.contains("void @three$$sysl(ptr noalias sret(%struct.W3)"), ir)
+    assert(ir.contains("void @word$$sysl(ptr noalias sret({ ptr, ptr, i32 })"), ir)
+    assert(ir.contains("i32 @rsp_probe(i32"), ir)
+
+@test("on WebAssembly, under node, a three-field result and a string slice answer through a self become")
+rsp_wasm32_runs()
+    if xvr_no_library() then return
+
+    val tools = capture("wasm-ld", ["--version"], "", [], true)
+    val node = capture("node", ["--version"], "", [], true)
+
+    if !(tools.is_ok() && tools.unwrap().status.ok() && node.is_ok() && node.unwrap().status.ok()) then return
+
+    val root = replace_all(absolute_path(make_temp_dir("sysl-rsp-wasm").unwrap()), "//", "/")
+
+    write_text(s"$root/main.sysl", raw"""
+        struct W3
+            a: i32
+            b: i32
+            c: i32
+
+        @noinline
+        three(n: i32) -> W3 = W3(n, n + 1, n + 2)
+
+        @noinline
+        word(n: int) -> string = "zero one two three"[n * 4..<n * 4 + 3]
+
+        @noinline
+        countdown(n: i32, w: W3) -> W3
+            if n == 0 then return w
+            become countdown(n - 1, W3(w.a + 1, w.b, w.c +% n))
+
+        @export("probe")
+        probe(n: i32) -> i32
+            val w = three(n)
+            val c = countdown(100000, w)
+            w.a + w.b + w.c + i32(word(1).len) + c.a + c.c
+        """).unwrap()
+    write_text(s"$root/run.js", raw"""
+        const fs = require("fs");
+        const m = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2]))).exports;
+        process.stdout.write(String(m.probe(5)) + "\n");
+        """).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "build-c", root, "--target", "wasm32-freestanding", "-O2", "-o", s"$root/app.a"],
+                       (line) -> sink.push(line))
+
+    assert_eq(code, Fine, join(lines.view(), "\n"))
+
+    val linked = capture("wasm-ld", ["--fatal-warnings", "--no-entry", "--export=probe", s"$root/app.a", "-o",
+                                     s"$root/app.wasm"], "", [], true).unwrap()
+
+    assert(linked.status.ok(), linked.text)
+
+    val ran = capture("node", [s"$root/run.js", s"$root/app.wasm"], "", [], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+
+    // 18 from the first three, 3 for "one", 100005, and 7 plus the sum of 1 to 100000 wrapped to 32 bits.
+    assert_eq(ran.text, "705182737\n")
+end rsp_wasm32_runs
+
+@test("an export answering nine words keeps C's convention, and its body's own call goes through the pointer")
+rsp_export_and_extern()
+    rsp_everywhere(rsp_shapes + raw"""
+
+        @export("rsp_nine")
+        exported(k: i64) -> W9 = nine(k)
+
+        extern rsp_nine(k: i64) -> W9
+
+        main()
+            print(sum9(exported(2)))
+            print(sum9(rsp_nine(3)))
+        """, "54\n63\n")
+
+// A workspace whose member `dep` answers nine words through `become`s, precompiled by `build-lib`,
+// and a member program calling it.
+@test("a dependency precompiled by build-lib answers nine words to a program, through become")
+rsp_separate_compilation()
+    if !(std_root().is_ok() && clang_available()) then return
+
+    val ws = absolute_path(make_temp_dir("sysl-rsp-ws").unwrap())
+
+    make_dir_all(s"$ws/dep").unwrap()
+    make_dir_all(s"$ws/app").unwrap()
+    write_text(s"$ws/sysl.hocon", "package { name = \"dep\", version = \"0.1.0\" }\nworkspace = [\"app\"]\n").unwrap()
+    write_text(s"$ws/dep/dep.sysl", "module dep\n\n" + raw"""
+        struct W9
+            a: [9]i64
+
+        nine(k: i64) -> W9
+            var w = W9([0; 9])
+            for i in 0..<9
+                w.a[i] = k + i64(i)
+            w
+        end nine
+
+        ping(n: i64, acc: i64) -> W9
+            if n == 0 then return nine(acc)
+            become pong(n - 1, acc + 1)
+
+        pong(n: i64, acc: i64) -> W9
+            if n == 0 then return nine(acc)
+            become ping(n - 1, acc + 2)
+        """).unwrap()
+    write_text(s"$ws/app/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" +
+               "dependencies { dep { workspace = true } }\n").unwrap()
+    write_text(s"$ws/app/main.sysl", "import dep.*\n\n" + raw"""
+        main()
+            val w = ping(1000000, 0)
+            print(w.a[0], w.a[8], nine(1).a[8])
+        """).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+
+    for level in ["-O0", "-O2"]
+        val code = run_cli(["sysl", "build-lib", level, ws], (line) -> sink.push(line))
+
+        assert_eq(code, Fine, join(lines.view(), "\n"))
+
+    for level in ["0", "2"]
+        val exe = s"$ws/built$level"
+
+        build_native_program(s"$ws/app", None, None, level, Some(exe)) match
+            Err(why) -> assert(false, failure_text(why))
+            Ok(_) -> ()
+
+        val out = capture(exe, [], "", [], true).unwrap()
+
+        assert_eq(out.text, "1500000 1500008 9\n")
+
+    remove_dir_all(ws).unwrap_or(())
+end rsp_separate_compilation

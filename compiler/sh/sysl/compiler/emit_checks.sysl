@@ -225,12 +225,12 @@ private become_refusal(a: &Analysis, p: TProgram, f: TFunc, scope: Scope, deferr
                 Some(g) ->
                     become_mismatch(a, f, g) match
                         Some(why) -> refuse_become(a, scope, at, why)
-                        None -> become_shape(a, scope, at, f)
+                        None -> ()
 
         // A call through a function address is the case threaded dispatch is *for* — the next
         // handler comes out of a table. Nothing names the callee, so the prototype it is held to is
         // the pointer's own type, which the analyzer already checked the arguments against.
-        TCallPtr(_, _, _, _) -> become_shape(a, scope, at, f)
+        TCallPtr(_, _, _, _) -> ()
         _ ->
             refuse_become(a, scope, at, "what follows it is not a call — 'return' is what hands a " +
                           "value back without replacing anything")
@@ -334,7 +334,9 @@ private become_mismatch(a: &Analysis, f: TFunc, g: TFunc) -> Option[string]
         val layout = layout_for(a.tables.target)
         var via = ""
 
-        if layout.indirect(f.ret_ty) || layout.indirect(g.ret_ty)
+        val t = a.tables.target
+
+        if result_through_pointer(t, layout, f.ret_ty) || result_through_pointer(t, layout, g.ret_ty)
             via = s" The jump hands '${qualified_name(g.name)}' the pointer this frame's caller " +
                   s"supplied for ${type_show(f.ret_ty)}, and storage for one type is no place to write " +
                   "another."
@@ -346,31 +348,22 @@ private become_mismatch(a: &Analysis, f: TFunc, g: TFunc) -> Option[string]
     None
 end become_mismatch
 
-// What is true of the enclosing function alone, whichever callee it names.
-//
-// A **large result** travels through a pointer the caller supplied. The callee answers the same type
-// (`become_mismatch`), so it takes a pointer of the same kind in the same place, and the jump hands it
-// this frame's own: the callee writes the result where this frame's caller is waiting for it
-// (`emit_stmt.sysl`'s `gen_become`). A result the compiler hands LLVM as a value but whose pieces
-// outnumber the machine's return registers is different: the back end turns it into a hidden pointer
-// of its own making, which no sysl frame holds to pass on, and cannot then keep the call a tail call.
-private become_shape(a: &Analysis, scope: Scope, at: Span, f: TFunc)
-    val layout = layout_for(a.tables.target)
-
-    if layout.indirect(f.ret_ty) || returns_in_registers(a.tables.target, layout, f.ret_ty) then return
-
-    refuse_become(a, scope, at, s"this function answers ${type_show(f.ret_ty)}, which comes back " +
-                  "through a pointer its caller supplied — the back end makes that pointer itself for a " +
-                  "result with more pieces than the return registers hold, so no frame has it to " +
-                  "hand on. Answer something that fits in the return registers, or a '&T'")
-end become_shape
+// Whether a sysl function answering `ty` hands it back through a pointer its caller supplies: every
+// result the return registers cannot hold, large or not (`emit_sig.sysl`'s `sysl_indirect`). A
+// `become` hands the callee this frame's own pointer (`emit_stmt.sysl`'s `gen_become`), so the result
+// size never stands in the way of a tail call.
+result_through_pointer(t: Target, l: TargetLayout, ty: Type) -> bool =
+    !no_value(ty) && (l.indirect(ty) || !returns_in_registers(t, l, ty))
 
 // How many integer and floating registers, and how many in all, LLVM's C convention returns a value
 // in on each machine before it demotes the result to a hidden pointer. WebAssembly without
-// multi-value returns one value.
+// multi-value returns one value. x86-64 returns integers in RAX, RDX and RCX only -- a fourth
+// demotes the whole result -- and a third or fourth `double` goes to the x87 stack, which is no
+// register worth answering in, so two. The AArch64, x86-64, x86, Thumb and WebAssembly rows are
+// what `clang -S` gives for a result one piece either side of them.
 private return_capacity(t: Target) -> (int, int, int) = t.cpu match
     Aarch64 -> (8, 8, 16)
-    X86_64 -> (4, 2, 6)
+    X86_64 -> (3, 2, 5)
     Riscv64 -> (2, 2, 4)
     Riscv32 -> (2, 2, 4)
     Thumb -> (4, 8, 12)
