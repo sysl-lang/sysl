@@ -815,6 +815,25 @@ private gen_become(e: *Emit, call: TExpr)
     trace_jump(e)
     release_all(e)
 
+    // **A result that comes back through a pointer goes on coming back through the same one.** The
+    // callee answers this function's type (`emit_checks.sysl`'s `become_mismatch`), so it takes its
+    // out-pointer in the same place, and the jump hands it the one this frame's caller supplied: the
+    // callee writes the result where that caller is waiting for it, and nothing is left for this
+    // frame to copy afterwards. `noalias` is the claim of the caller that made the storage, so the
+    // pointer is passed on without it, as a forwarding adapter passes it (`emit_vtable.sysl`).
+    if e.layout.indirect(ty)
+        var all: Buf[IrArg] = buf()
+
+        all.push(IrArg(LPtr, sret_param(), sret_attrs(lty(e, ty), int(e.layout.claim(ty)))))
+
+        for arg_val in arg_vals
+            all.push(arg_val)
+
+        emit(e, InCall(None, LVoid, callee, all, no_ir_attrs(), what.whole, no_fast_math(), true))
+        emit_term(e, InRet(None, None))
+        return
+    end if
+
     if no_value(ty)
         emit(e, InCall(None, what.ret, callee, arg_vals, what.ret_attrs, what.whole, no_fast_math(),
                        true))

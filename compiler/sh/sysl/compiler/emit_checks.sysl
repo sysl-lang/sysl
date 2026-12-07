@@ -323,32 +323,45 @@ private become_mismatch(a: &Analysis, f: TFunc, g: TFunc) -> Option[string]
                     s"${f.params.len()} — a frame can only be replaced by one of the same shape")
 
     if !param_types_agree(f.params, g.params)
-        return Some(s"'${qualified_name(g.name)}' takes ${param_type_list(f.params)} where this " +
-                    s"function takes ${param_type_list(g.params)} — a frame can only be replaced " +
+        return Some(s"'${qualified_name(g.name)}' takes ${param_type_list(g.params)} where this " +
+                    s"function takes ${param_type_list(f.params)} — a frame can only be replaced " +
                     "by one of the same shape")
 
+    // The callee answers this frame's caller directly, so it has to answer what that caller is
+    // waiting for -- and where the result comes back through the caller's pointer, the jump hands the
+    // callee that very pointer, sized and aligned for this function's result.
     if !type_eq(f.ret_ty, g.ret_ty)
+        val layout = layout_for(a.tables.target)
+        var via = ""
+
+        if layout.indirect(f.ret_ty) || layout.indirect(g.ret_ty)
+            via = " The jump would hand it the pointer this frame's caller supplied for a " +
+                  s"${type_show(f.ret_ty)}, and a ${type_show(g.ret_ty)} is not what belongs there."
+
         return Some(s"'${qualified_name(g.name)}' answers ${type_show(g.ret_ty)} and this function " +
-                    s"answers ${type_show(f.ret_ty)} — the result comes back the way this frame's " +
-                    "caller is waiting for it")
+                    s"answers ${type_show(f.ret_ty)} — the callee's result goes straight back to " +
+                    s"this frame's caller, which is waiting for a ${type_show(f.ret_ty)}.$via")
 
     None
 end become_mismatch
 
 // What is true of the enclosing function alone, whichever callee it names.
 //
-// A **large result** travels through a pointer the caller supplied, and a frame being replaced is a
-// frame whose caller is somebody else. So does a result the compiler hands LLVM as a value but whose
-// pieces outnumber the machine's return registers: the back end turns it into the same hidden
-// pointer, and cannot then keep the call a tail call.
+// A **large result** travels through a pointer the caller supplied. The callee answers the same type
+// (`become_mismatch`), so it takes a pointer of the same kind in the same place, and the jump hands it
+// this frame's own: the callee writes the result where this frame's caller is waiting for it
+// (`emit_stmt.sysl`'s `gen_become`). A result the compiler hands LLVM as a value but whose pieces
+// outnumber the machine's return registers is different: the back end turns it into a hidden pointer
+// of its own making, which no sysl frame holds to pass on, and cannot then keep the call a tail call.
 private become_shape(a: &Analysis, scope: Scope, at: Span, f: TFunc)
     val layout = layout_for(a.tables.target)
 
-    if !layout.indirect(f.ret_ty) && returns_in_registers(a.tables.target, layout, f.ret_ty) then return
+    if layout.indirect(f.ret_ty) || returns_in_registers(a.tables.target, layout, f.ret_ty) then return
 
     refuse_become(a, scope, at, s"this function answers ${type_show(f.ret_ty)}, which comes back " +
-                  "through a pointer its caller supplied — a result that large is not something a " +
-                  "replaced frame can hand on. Answer something that fits in a register, or a '&T'")
+                  "through a pointer its caller supplied — LLVM makes that pointer itself for a " +
+                  "result with more pieces than the return registers hold, so no frame has it to " +
+                  "hand on. Answer something that fits in the return registers, or a '&T'")
 end become_shape
 
 // How many integer and floating registers, and how many in all, LLVM's C convention returns a value
