@@ -51,7 +51,7 @@ end widen_attr
 // The result's **type**, with no attribute on it -- what a `ret` instruction carries. A return
 // attribute belongs to the signature, and LLVM refuses `ret zeroext i1 %x` outright.
 sysl_result_lty(e: *Emit, ret_ty: Type) -> LType =
-    if no_value(ret_ty) || e.layout.indirect(ret_ty) then LVoid else lty(e, ret_ty)
+    if no_value(ret_ty) || sysl_indirect(e, ret_ty) then LVoid else lty(e, ret_ty)
 
 // The out-pointer's attributes, less the `noalias` only a caller that made the storage may claim.
 sret_attrs(ty: LType, align: int) -> Buf[IrAttr]
@@ -63,11 +63,54 @@ sret_attrs(ty: LType, align: int) -> Buf[IrAttr]
 end sret_attrs
 
 // Whether a result of this type comes back through an out-pointer rather than in registers.
-sysl_indirect(e: *Emit, ret_ty: Type) -> bool = e.layout.indirect(ret_ty)
+//
+// **sysl's own convention supplies the pointer for every result the return registers cannot hold**,
+// as clang does for C: a large one (`TargetLayout.indirect`), and one small enough to be a value
+// whose pieces outnumber the registers (`emit_checks.sysl`'s `returns_in_registers`). Left to LLVM,
+// the second kind gets a hidden pointer of the back end's own making, which no frame holds -- so a
+// `become` could not hand it on. The C boundary keeps the platform's convention (`cabi.sysl`).
+sysl_indirect(e: *Emit, ret_ty: Type) -> bool = result_through_pointer(e.target, e.layout, ret_ty)
 
-// The out-pointer a **large** result comes back through, in front of every declared parameter.
+// A result that is a value everywhere in a body but crosses the call through the out-pointer: the
+// callee stores it there at its return, and the caller loads it back after the call.
+sysl_spilled(e: *Emit, ret_ty: Type) -> bool = !e.layout.indirect(ret_ty) && sysl_indirect(e, ret_ty)
+
+// Hands `v` back from a sysl function answering `ty`: in the return registers, or through the
+// out-pointer where they cannot hold it.
+emit_sysl_ret(e: *Emit, ty: Type, v: Val)
+    if sysl_indirect(e, ty)
+        emit(e, InStore(lty(e, ty), v, sret_param(), AccPlain, None))
+        emit_term(e, InRet(None, None))
+    else emit_term(e, InRet(Some(lty(e, ty)), Some(v)))
+
+// A call the compiler writes by hand to a sysl function answering `ty`, with the answer in a register
+// however it crossed: through the out-pointer, into a slot made here and loaded back. No count is
+// taken or noted; the caller owns the answer as `ir_call` would hand it over.
+sysl_value_call(e: *Emit, ty: Type, callee: Val, args: Buf[IrArg]) -> Val
+    val r = fresh_reg(e)
+
+    if !sysl_indirect(e, ty)
+        emit(e, ir_call(Some(r), lty(e, ty), callee, args))
+        return r
+
+    val slot = alloca(e, fresh_reg(e), lty(e, ty))
+
+    var all: Buf[IrArg] = buf()
+
+    all.push(IrArg(LPtr, slot, sret_attrs(lty(e, ty), int(e.layout.claim(ty)))))
+
+    for arg in args
+        all.push(arg)
+
+    emit(e, ir_call(None, LVoid, callee, all))
+    emit(e, InLoad(r, lty(e, ty), slot, AccPlain, None))
+    r
+end sysl_value_call
+
+// The out-pointer a result the return registers cannot hold comes back through, in front of every
+// declared parameter.
 sysl_sret(e: *Emit, ret_ty: Type, name: Option[Val]) -> Option[IrParam]
-    if !e.layout.indirect(ret_ty) then return None
+    if !sysl_indirect(e, ret_ty) then return None
 
     var attrs: Buf[IrAttr] = buf()
 
@@ -158,7 +201,7 @@ sysl_result_form(e: *Emit, ret_ty: Type) -> CallForm =
     call_form(sysl_result_lty(e, ret_ty), c_extension_of_result(e, ret_ty))
 
 private c_extension_of_result(e: *Emit, ret_ty: Type) -> Buf[IrAttr] =
-    if no_value(ret_ty) || e.layout.indirect(ret_ty) then no_ir_attrs()
+    if no_value(ret_ty) || sysl_indirect(e, ret_ty) then no_ir_attrs()
     else c_extension(ret_ty, e.target)
 
 // The attributes a defined function's parameter carries: `noalias readonly` on one read in place,
