@@ -1,0 +1,295 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A name still waiting for its first use to fix its type -- a counted `for`'s variable or a literal
+// binding (`var_first_use.sysl`) -- is a branch with no type of its own, exactly as the literal it
+// stands for is (`expr_flow.sysl`'s `guesses`): an `if` or `match` reads it at its sibling's type,
+// and that reading is the use that fixes it. `if c then k else n` with `n` a `usize` makes `k` a
+// `usize`, in either arm, through an `elif` chain, a nested `if` and a `match`, for an outer loop's
+// variable fixed from an inner loop's body, and through a value the branches meet at that a later
+// use fixes. A sibling of a type of its own that disagrees is still refused, and a use that fixed
+// the name first still decides.
+//
+// Not covered here, and why: a branch of several lines (a name its own lines may rebind is not
+// believed, as for an untyped constant), and an `if` all of whose branches are such names bound to a
+// `val` used later -- that `val` is no open binding, as `val w = if c then 0 else 7` is none.
+
+private ofa_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end ofa_ready
+
+// What a program prints, built and run.
+private ofa_ran(text: string) -> string
+    val root = make_temp_dir("sysl-ofa").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end ofa_ran
+
+// Everything a source has to say for itself.
+private ofa_err(text: string) -> string
+    val root = make_temp_dir("sysl-ofa").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end ofa_err
+
+// Whether a report says the binding `z<name>` was handed is of a type.
+private ofa_is(report: string, name: string, ty: string) -> bool =
+    report.contains(s"error: cannot initialize 'z$name': declared bool but the value is $ty\n")
+
+@test("a for variable in an arm opposite another for variable a later argument fixes is fixed too")
+ofa_nested_loops_through_val()
+    if !ofa_ready() then return
+
+    assert_eq(ofa_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for write_at in 0..<13
+                for length in 0..<13
+                    val w = if length % 2 == 0 then write_at else length
+                    total += model(w, length)
+            print(total)
+        """), "2028\n")
+
+    val report = ofa_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for write_at in 0..<13
+                for length in 0..<13
+                    val w = if length % 2 == 0 then write_at else length
+                    total += model(w, length)
+                val zwrite_at: bool = write_at
+        """)
+
+    assert(ofa_is(report, "write_at", "usize"), report)
+
+@test("a for variable is fixed by the typed sibling in the then arm, the else arm and an elif chain")
+ofa_then_else_elif()
+    if !ofa_ready() then return
+
+    assert_eq(ofa_ran(raw"""
+        main()
+            var total: usize = 0
+            val n: usize = 3
+            for k in 0..<4
+                val w = if k % 2 == 0 then k else n
+                total += w
+            for k in 0..<4
+                val w = if k % 2 == 0 then n else k
+                total += w
+            for k in 0..<4
+                val w = if k == 0 then n elif k == 1 then k else n
+                total += w
+            print(total)
+        """), "28\n")
+
+    val report = ofa_err(raw"""
+        main()
+            val n: u16 = 3
+            for a in 0..<4
+                val w = if a == 0 then a else n
+                val za: bool = a
+            for b in 0..<4
+                val w = if b == 0 then n else b
+                val zb: bool = b
+            for c in 0..<4
+                val w = if c == 0 then n elif c == 1 then c else n
+                val zc: bool = c
+        """)
+
+    assert(ofa_is(report, "a", "ushort"), report)
+    assert(ofa_is(report, "b", "ushort"), report)
+    assert(ofa_is(report, "c", "ushort"), report)
+
+@test("a match arm, a nested if, and an arm used at once as an argument fix a for variable")
+ofa_match_and_nested()
+    if !ofa_ready() then return
+
+    assert_eq(ofa_ran(raw"""
+        take(n: usize) -> usize = n
+
+        main()
+            var total: usize = 0
+            val n: usize = 3
+            for k in 0..<4
+                val w = k % 2 match
+                    0 -> k
+                    _ -> n
+                total += w
+            for k in 0..<4
+                val w = if k < 2 then (if k == 0 then k else 1) else n
+                total += w
+            for k in 0..<4
+                total += take(if k < 2 then k else 10)
+            print(total)
+        """), "36\n")
+
+    val report = ofa_err(raw"""
+        main()
+            val n: u32 = 3
+            for a in 0..<4
+                val w = a match
+                    0 -> a
+                    _ -> n
+                val za: bool = a
+            for b in 0..<4
+                val w = if b < 2 then (if b == 0 then b else 1) else n
+                val zb: bool = b
+        """)
+
+    assert(ofa_is(report, "a", "uint"), report)
+    assert(ofa_is(report, "b", "uint"), report)
+
+@test("an outer loop's variable in an arm opposite an inner one's is fixed once the inner one is")
+ofa_outer_and_inner()
+    if !ofa_ready() then return
+
+    assert_eq(ofa_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for a in 0..<3
+                for b in 0..<3
+                    val w = if a < 1 then a else b
+                    total += model(w, b)
+            print(total)
+        """), "15\n")
+
+@test("a literal binding in an arm opposite a typed sibling is fixed there, as a for variable is")
+ofa_literal_binding()
+    if !ofa_ready() then return
+
+    assert_eq(ofa_ran(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            var i = 0
+            var j = 0
+            val w = if total == 0 then i else j
+            total += model(w, j)
+            val n: usize = 4
+            var q = 2
+            val r = if total == 0 then q else n
+            print(total, r)
+        """), "0 2\n")
+
+    val report = ofa_err(raw"""
+        main()
+            val n: i64 = 4
+            var q = 2
+            val r = if q > 0 then q else n
+            val zq: bool = q
+        """)
+
+    assert(ofa_is(report, "q", "long"), report)
+
+@test("a for variable fixed first by arithmetic keeps that type in an arm, and a mismatch is told")
+ofa_fixed_first()
+    if !ofa_ready() then return
+
+    assert_eq(ofa_ran(raw"""
+        main()
+            var m: usize = 0
+            var total: usize = 0
+            val n: usize = 3
+            for k in 1..4
+                m += k
+                val w = if k == 2 then k else n
+                total += w
+            print(m, total)
+        """), "10 11\n")
+
+    val report = ofa_err(raw"""
+        take(b: u8) -> u8 = b
+
+        main()
+            val n: usize = 3
+            for k in 0..<4
+                val w = if k == 0 then k else n
+                print(take(k), w)
+        """)
+
+    assert(report.contains("error: 'b' of 'take' is u8, but usize was given"), report)
+
+    val first = ofa_err(raw"""
+        main()
+            var m: u8 = 0
+            val n: usize = 3
+            for k in 1..4
+                m += k
+                val w = if k == 2 then k else n
+                val zk: bool = k
+                val zw: bool = w
+        """)
+
+    // `k` is the byte `m += k` made it, and the branches meet at `usize` by widening it.
+    assert(ofa_is(first, "k", "byte"), first)
+    assert(ofa_is(first, "w", "usize"), first)
+
+@test("two arms each of a type of its own that disagree are still refused beside a for variable")
+ofa_typed_mismatch_refused()
+    if !ofa_ready() then return
+
+    val report = ofa_err(raw"""
+        main()
+            val n: usize = 3
+            val x: i32 = 2
+            for k in 0..<4
+                val w = if k == 0 then x else n
+        """)
+
+    assert(report.contains("error: if branches have different types: int and usize"), report)
+
+    val both = ofa_err(raw"""
+        model(at: usize, length: usize) -> usize = at + length
+
+        main()
+            var total: usize = 0
+            for a in 0..<3
+                val w = if a < 1 then a else 7
+                total += model(w, 1)
+        """)
+
+    assert(both.contains("error: 'at' of 'model' is usize, but int was given"), both)
