@@ -1535,11 +1535,42 @@ print(even(1000000).unwrap(), odd(1000001).unwrap(), even(-1).is_err())
 true true true
 ```
 
-That jump is the optimizer's, not a promise: under `-O0` every call to another function keeps its
-frame, and so does a call through a `Fn` or a `*extern`, or one with work after it (an owned local
-to release, a `defer` to run, arithmetic on the answer). Functions calling each other this way are
-kept out of line, so neither is inlined into the other or into a caller. Where the chain must
-not grow the stack at every level, `become` below is the guarantee.
+**The counted values the frame holds are let go of first.** Between functions of such a recursion, a
+string, a `Buf`, a weak reference, or a `&T` whose type has no `Drop` that nothing reads after the
+call is released *before* it, and each counted argument crosses with a count of its own, so the
+call is still the last thing the function does. Deep mutual recursion carrying strings runs in
+constant stack:
+
+```sysl
+ping(n: int, s: string) -> int
+    if n == 0 then return int(s.len)
+    val t = s + "!"
+    return pong(n - 1, s, int(t.len))
+
+pong(n: int, s: string, k: int) -> int
+    if n == 0 then return k
+    val w = s"$s$k"
+    if w.len > 100 then return 0
+    return ping(n - 1, s)
+
+print(ping(1000000, "abc"))
+```
+
+```output
+3
+```
+
+What stays a call: a frame holding a value whose type has a `Drop` (its destructor runs after the
+callee returns, as always, because the order is something a program can see), an argument that is a
+view or `ref` into a local (the local must outlive the callee), and an argument too large for
+registers that is not a parameter passed on where its caller put it (a function that also calls
+itself last keeps a copy of its parameters in its frame).
+
+That jump is the optimizer's, not a promise: optimized builds turn such a call into a jump, and
+`-O0` may too on some targets (AArch64 does). A call through a `Fn` or a `*extern` keeps its frame,
+and so does one with work after it (a `defer` to run, arithmetic on the answer). Functions calling
+each other this way are kept out of line, so neither is inlined into the other or into a caller.
+`become` below is the guarantee at every level.
 
 ### `@tailrec`
 

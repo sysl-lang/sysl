@@ -321,12 +321,18 @@ enum FastMath
     // making the call a tail call and from optimising across its second return. Written after the
     // arguments like `strictfp`.
     FmReturnsTwice
+    // `tail`, written before `call`: the callee reads nothing in this frame's stack, so the backend may
+    // make the call a jump. A tail call between members of a recursion carries it
+    // (`emit_stmt.sysl`'s `gen_tail_call_jump`), because one escaping local -- a writer's buffer --
+    // keeps LLVM from finding that out for itself. Unlike `musttail` it obliges nothing.
+    FmTail
 end FastMath
 
 fast_render(f: FastMath) -> string = f match
     FmReassoc -> "reassoc"
     FmStrict -> ""
     FmReturnsTwice -> ""
+    FmTail -> ""
 
 // The read-modify-write operations an atomic may name.
 enum RmwOp
@@ -464,7 +470,7 @@ inst_render(i: Inst) -> string = i match
     InAsm(d, ret, text, cons, args) ->
         s"${dest_text(d)}call ${l_render(ret)} asm sideeffect \"$text\", \"$cons\"(${arg_list(args)})"
     InCall(d, ret, callee, args, ret_attrs, fn, fast, must) ->
-        s"${dest_text(d)}${if must then "musttail " else ""}call ${fast_text(fast)}" +
+        s"${dest_text(d)}${tail_text(must, fast)}call ${fast_text(fast)}" +
             s"${call_kind(ret, ret_attrs, fn)} ${v_render(callee)}(${arg_list(args)})${strict_text(fast)}"
     InVaArg(d, list, ty) -> s"${v_render(d)} = va_arg ptr ${v_render(list)}, ${l_render(ty)}"
     InAtomicRmw(d, op, p, ty, v, ord) ->
@@ -504,11 +510,21 @@ private call_kind(ret: LType, ret_attrs: Buf[IrAttr], fn: Option[IrFnType]) -> s
         b.push(l_render(ret))
         b.finish()
 
+// `musttail ` or `tail ` where the call is one, before `call`.
+private tail_text(must: bool, fast: Buf[FastMath]) -> string
+    if must then return "musttail "
+
+    for item in fast
+        if item == FmTail then return "tail "
+
+    ""
+end tail_text
+
 private fast_text(fast: Buf[FastMath]) -> string
     var b = str_builder()
 
     for item in fast
-        if item == FmStrict || item == FmReturnsTwice then continue
+        if item == FmStrict || item == FmReturnsTwice || item == FmTail then continue
 
         b.push(fast_render(item))
         b.push_char(' ')

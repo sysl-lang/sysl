@@ -1,0 +1,368 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{replace_all, str_builder}
+
+// **A plain tail call between members of a recursion lets go of the frame first, as a `become` does**
+// (`tail_calls.sysl`'s `tail_jumps_of`, `emit_stmt.sysl`'s `gen_tail_call_jump`): the counted values
+// the frame holds that nobody reads after the call -- a string, a `Buf`, a `&T` whose type has no
+// `Drop`, a weak reference -- are released before it, the counted arguments cross with a count of
+// their own, and the call is marked `tail`, so the backend makes it a jump. Deep mutual recursion
+// carrying strings runs in constant stack. A value whose type has a `Drop` keeps the frame, because
+// its destructor's order is something a program can see; so does an argument that is a view into a
+// local, which must outlive the callee.
+//
+// The axes: what is counted (a `string`, a `Buf` replaced, a `&T` without a `Drop` made fresh, a
+// weak reference, a struct parameter holding a string and a `&T`, a closure holding a string, one
+// `Buf` passed twice), the chain (self, two and three functions, from `if` and `match` arms and an
+// expression body, `?` in an argument on both of its paths), the result (one register, a
+// three-field struct, a `Result` holding a string, a result through its caller's pointer), what keeps
+// the frame (a `&T` with a `Drop`, a view into a local), and the build (`-O0` a thousand levels deep,
+// the default level and -O2 a million deep, every run on a counted heap that must end at zero), and
+// the IR (`tail call` to the owned entry, the local released before it).
+//
+// Cells skipped: `-O0` a million deep, which the backend decides (AArch64 takes the `tail` mark at
+// `-O0` too, other targets need not; `become` is the guarantee there); a callee through a function
+// address or compiled apart (a library's), which takes no counted parameter owned and so stays a call
+// (`tail_jump_holds`); a `ref` argument, which is read as a copy of the value (the closure cell's
+// string covers that path).
+
+private tsj_main(text: string) -> []const (string, string) = [("main.sysl", text)]
+
+// What a program prints at `level`, standard error included, built on a counted heap; a build that
+// failed is its message.
+private tsj_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-tsj").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val made = build_native_program(root, None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end tsj_ran
+
+// The program prints exactly `want` with nothing left on the heap: `DEPTH` a thousand and one at
+// `-O0`, a million and one at the default level and -O2.
+private tsj_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    assert_eq(tsj_ran(replace_all(text, "DEPTH", "1001"), "0"), want)
+
+    for level in [DefaultOptimization, "2"]
+        assert_eq(tsj_ran(replace_all(text, "DEPTH", "1000001"), level), want)
+
+// The function named and its owned entry (`name$$sysl.owned`), each from its `define` line up to the
+// brace that closes it; there must be at least one.
+private tsj_define(out: string, name: string) -> string
+    var said = str_builder()
+    var inside = false
+    var found = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define") &&
+           (mentions_as_written(line, name) || line.contains("@" + name + "$$sysl.owned(")) then
+            inside = true
+            found = true
+
+        if inside
+            if line == "}" then inside = false
+
+            said.push(line)
+            said.push("\n")
+
+    assert(found, s"no define of $name")
+    said.finish()
+end tsj_define
+
+private tsj_ping_pong() -> string = raw"""
+    @noinline
+    ping(n: int, s: string) -> int
+        if n == 0 then return int(s.len)
+        val t = s + "x"
+        val k = int(t.len) % 3
+        return pong(n - 1, s, k)
+
+    @noinline
+    pong(n: int, s: string, k: int) -> int
+        if n == 0 then return int(s.len) + k
+        val w = s"w$k"
+        if w.len > 5 then return 0
+        return ping(n - 1, s)
+
+    main()
+        print(ping(DEPTH, "abc"))
+    """
+
+@test("mutual recursion passing a string and making a fresh one each step runs a million deep")
+tsj_ping_pong_runs()
+    tsj_everywhere(tsj_ping_pong(), "4\n")
+
+@test("the tail call is a 'tail' call to the owned entry, the dead local released before it")
+tsj_ping_pong_ir()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir(tsj_main(replace_all(tsj_ping_pong(), "DEPTH", "3")))
+    val pong = tsj_define(ir, "pong")
+
+    val seen = lines_of(pong)
+
+    assert(seen.len() > 2, ir)
+
+    var jumps = 0
+
+    for i in 1..<seen.len() - 1
+        if seen[i].contains(" = tail call i32 @ping$$sysl.owned(i32 ")
+            jumps += 1
+            assert(seen[i - 1].starts_with("  call void @arc.release"), pong)
+            assert(seen[i + 1].starts_with("  ret i32 %"), pong)
+
+    assert_eq(jumps, 1)
+    assert(!pong.contains("musttail"), pong)
+end tsj_ping_pong_ir
+
+@test("a Buf replaced, a fresh &T in a struct parameter, a weak reference and one Buf passed twice")
+tsj_three_cycle()
+    tsj_everywhere(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Node
+            v: int
+
+        struct Pair
+            name: string
+            node: &Node
+
+        a3(n: int, p: Pair, b: Buf[int], w: weak Node) -> int
+            if n == 0 then return int(p.name.len) + p.node.v + int(b.len()) + w.get().map(x -> x.v).unwrap_or(-1)
+
+            val local = p.name + "!"
+            var c: Buf[int] = buf()
+            c.push(int(local.len))
+            return b3(n - 1, p, c, w)
+
+        b3(n: int, p: Pair, b: Buf[int], w: weak Node) -> int
+            val fresh: &Node = Node(p.node.v)
+            return c3(n, Pair(p.name, fresh), b, b, w)
+
+        c3(n: int, p: Pair, x: Buf[int], y: Buf[int], w: weak Node) -> int
+            if x.len() != y.len() then return -1
+            return a3(n, p, y, w)
+
+        main()
+            val keep: &Node = Node(7)
+            print(a3(DEPTH, Pair("nm", Node(5)), buf(), keep))
+        """, "15\n")
+
+@test("self recursion with a string local, and a closure holding a string, through an expression body")
+tsj_self_and_closure()
+    tsj_everywhere(raw"""
+        spin(n: int, s: string) -> int
+            if n == 0 then return int(s.len)
+            val t = s"$n"
+            if t.len == 0 then return -1
+            return spin(n - 1, s)
+
+        apply(n: int, f: &Fn(int) -> int) -> int
+            if n == 0 then return f(1)
+            val tag = s"t$n"
+            return apply2(n - 1, x -> x + int(tag.len))
+
+        apply2(n: int, f: &Fn(int) -> int) -> int = apply(n, f)
+
+        print(spin(DEPTH, "abc"), apply(DEPTH, x -> x))
+        """, "3 3\n")
+
+@test("a '?' in an argument, match and if arms, answering a Result that holds a string")
+tsj_try_and_arms()
+    tsj_everywhere(raw"""
+        parse(s: string) -> Result[int, string] = if s == "bad" then Err("bad") else Ok(int(s.len))
+
+        tq(n: int, s: string) -> Result[int, string]
+            if n == 0 then return Ok(int(s.len))
+            return tq2(n - parse(s)?, s + "")
+
+        tq2(n: int, s: string) -> Result[int, string] = n match
+            0 -> tq(0, s)
+            _ -> if n % 2 == 0 then tq(n, s) else tq(n, s + "")
+
+        print(tq(DEPTH, "a").unwrap(), tq(3, "bad").is_err())
+        """, "1 true\n")
+
+@test("a cycle answering a three-field struct, and one answering through its caller's pointer")
+tsj_struct_results()
+    tsj_everywhere(raw"""
+        struct Tally
+            count: int
+            total: int
+            last: int
+
+        up(n: int, s: string) -> Tally
+            if n == 0 then return Tally(n, int(s.len), 9)
+            val t = s + "u"
+            return down(n - 1, s, int(t.len))
+
+        down(n: int, s: string, k: int) -> Tally
+            if n == 0 then return Tally(k, int(s.len), 8)
+            return up(n - 1, s)
+
+        struct Wide
+            words: [20]int
+
+        wl(n: int, s: string) -> Wide
+            if n == 0 then return Wide([int(s.len); 20])
+            val t = s + "w"
+            return wr(n - 1, s, int(t.len))
+
+        wr(n: int, s: string, k: int) -> Wide
+            if n == 0 then return Wide([k; 20])
+            return wl(n - 1, s)
+
+        main()
+            val r = up(DEPTH, "a")
+            print(r.count, r.total, r.last, wl(DEPTH, "a").words[19])
+        """, "2 1 8 2\n")
+
+// A value whose type has a `Drop` keeps the frame: its destructor runs when the callee has returned,
+// as it did before, and the call is no `tail` call.
+@test("a local with a Drop keeps its frame, its destructor running after the callee returns")
+tsj_drop_keeps_frame()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        struct Noisy
+            tag: int
+
+        impl Drop for Noisy
+            drop(self) = print(s"drop ${self.tag}")
+
+        noisy(n: int, s: string) -> int
+            if n == 0 then return int(s.len)
+            val guard: &Noisy = Noisy(n)
+            print(s"at ${guard.tag}")
+            return noisy2(n - 1, s)
+
+        noisy2(n: int, s: string) -> int
+            print(s"in $n")
+            return noisy(n, s)
+
+        print(noisy(2, "ab"))
+        """
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(tsj_ran(text, level), "at 2\nin 1\nat 1\nin 0\ndrop 1\ndrop 2\n2\n")
+
+    val noisy = tsj_define(xvr_ir(tsj_main(text)), "noisy")
+
+    assert(!noisy.contains("tail call"), noisy)
+end tsj_drop_keeps_frame
+
+// A view into a local the frame would release is not released under the callee: the call stays a
+// call, and the local lives until it returns.
+@test("a view into a local as an argument keeps the call, and the callee reads the live buffer")
+tsj_view_keeps_call()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        import sysl.buf.{Buf, buf}
+
+        vf(n: int, v: []int) -> int
+            if n == 0 then return v[0]
+            var mine: Buf[int] = buf()
+            mine.push(n + v[0])
+            return vg(n - 1, mine.view_mut())
+
+        vg(n: int, v: []int) -> int
+            var copy: Buf[int] = buf()
+            copy.push(v[0] - n - 1)
+            return vf(n, copy.view_mut())
+
+        var start: Buf[int] = buf()
+        start.push(5)
+        print(vf(10001, start.view_mut()))
+        """
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(tsj_ran(text, level), "5\n")
+
+    val vf = tsj_define(xvr_ir(tsj_main(text)), "vf")
+
+    assert(!vf.contains("tail call"), vf)
+end tsj_view_keeps_call
+
+// A large parameter crosses as an address. Passed on as it arrived it is the caller's storage, unless
+// the function copies it into its frame -- it calls itself last, so the next round's arguments are
+// stored in its slots -- and then the address is this frame's: the call to the other function stays a
+// call, or the callee reads storage the jump gave up (which once faulted the compiler itself).
+private tsj_large_param(call: string) -> string = replace_all(tsj_large_param_text(), "CALL", call)
+
+private tsj_large_param_text() -> string = raw"""
+    struct Big
+        a: string
+        b: string
+        d: int
+        e: [40]int
+
+    @noinline
+    f(p: Big, n: int) -> int
+        if n <= 0 then return int(p.a.len) + p.d
+        if n % 3 == 0 then return f(p, n - 1)
+        CALL g(p, n - 1)
+
+    @noinline
+    g(p: Big, n: int) -> int
+        if n <= 0 then return int(p.b.len) + p.e[39]
+        var junk: [64]int = [0; 64]
+        for i in 0..<64
+            junk[i] = n * 1000 + i
+        if junk[3] == 7 then return 0
+        return f(p, n - 1)
+
+    main()
+        val k = 7
+        print(f(Big(s"aa$k", s"b$k", k, [5; 40]), 20))
+    """
+
+@test("a large parameter a self-jumping function copied into its frame is passed by a call, not a jump")
+tsj_large_param_copied_stays_call()
+    if xvr_no_library() then return
+
+    val text = tsj_large_param("return")
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(tsj_ran(text, level), "10\n")
+
+    val f = tsj_define(xvr_ir(tsj_main(text)), "f")
+
+    assert(!f.contains("tail call"), f)
+end tsj_large_param_copied_stays_call
+
+@test("a become passing on a large parameter a self-jumping function copied into its frame is refused")
+tsj_large_param_copied_become_refused()
+    if xvr_no_library() then return
+
+    val said = xvr_ran(tsj_main(tsj_large_param("become")))
+
+    assert(said.contains("this function copies its parameter into its own frame"), said)
+    assert(said.contains("main.sysl:11"), said)
+    assert(!said.contains("LLVM"), said)

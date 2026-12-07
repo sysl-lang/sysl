@@ -4996,6 +4996,13 @@ end of run
 dropped 3
 ```
 
+**Before a tail call between functions of a recursion, a plain counted value is released early.** A
+string, a `Buf`, a weak reference or a `&T` whose type has no `Drop`, dead once the call is made, is
+given back *before* the call rather than after it returns, so the call stays the function's last act
+and an optimized build makes it a jump ([tail calls](/reference/declarations/#tail-calls)). Nothing a
+program prints can move: a value whose release runs a destructor keeps its place at the end of the
+scope, and that call keeps its frame. `become` lets go of everything first at every level.
+
 ### A parameter the function keeps arrives with its count
 
 **A parameter kept on every way out is owned**: the caller hands over the count at the argument's last

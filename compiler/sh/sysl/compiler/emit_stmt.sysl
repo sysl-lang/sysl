@@ -248,6 +248,10 @@ gen_into(e: *Emit, dest: Val, x: TExpr)
                 return
             end if
 
+            // Nor does a tail call to another function of this one's recursion: it is handed the
+            // out-pointer this frame's caller supplied (`gen_tail_call_jump`).
+            if is_tail_call(e.tail_jumps, x.span) && gen_tail_call_jump(e, x) then return
+
             // An operator call read as its body is built from the body (`fp_operators.sysl`).
             val ex = expansion_at(e, x)
 
@@ -748,7 +752,67 @@ end gen_return
 // **`musttail` and the `ret` are one instruction as far as a reader is concerned** -- LLVM refuses a
 // `musttail` that is not immediately followed by a return of its own result -- so both are emitted
 // here rather than left to whatever comes next.
-private gen_become(e: *Emit, call: TExpr)
+private gen_become(e: *Emit, call: TExpr) = gen_tail_jump(e, call, true)
+
+// **A tail call between two functions of a recursion lets go of the frame before the callee runs, as
+// a `become` does** (`tail_calls.sysl`'s `tail_jumps_of`), so all that is left after it is its `ret`
+// and an optimized build makes it a jump: a recursion carrying strings runs in constant stack. It is
+// made with the `become`'s order and handover but without `musttail`, so an unoptimized build keeps
+// its frames. Where what the frame would let go of first runs a destructor, or a counted argument
+// cannot be handed over, the call is made as written (`tail_jump_holds`). Answers whether it was.
+gen_tail_call_jump(e: *Emit, call: TExpr) -> bool
+    *call.kind match
+        TCall(name, args, _, _) ->
+            if !tail_jump_holds(e, name, args) then return false
+        _ -> return false
+
+    gen_tail_jump(e, call, false)
+    true
+end gen_tail_call_jump
+
+// Whether letting go of the frame before `name(args)` runs changes nothing but when plain counts are
+// given back: every counted argument crosses in registers to a parameter its callee owns, so the
+// count goes with it, and nothing the frame or the arguments let go of runs a destructor, whose order
+// a program can see.
+private tail_jump_holds(e: *Emit, name: string, args: Buf[TExpr]) -> bool
+    for k in 0..<args.len()
+        val ty = texpr_type(args[k])
+
+        if contains_counted(ty) && !e.layout.indirect(ty) &&
+           !(e.split_funcs.has(name) && e.owned_params.has(owned_key(name, k))) then
+            return false
+
+        val seen: &DropSeen = DropSeen(false)
+
+        walk_texpr(args[k], expr_walk(false, x -> if drops(&e.untouched, texpr_type(x)) then seen.yes = true))
+
+        if seen.yes then return false
+
+        if e.layout.indirect(ty) && !jump_reads_caller_storage(e, args[k], written_by(args)) then return false
+
+    for item in e.temps
+        if drops(&e.untouched, item.1) then return false
+
+    for item in e.owned_slots
+        if drops(&e.untouched, item.1) then return false
+
+    true
+end tail_jump_holds
+
+private struct DropSeen
+    yes: bool
+
+// Whether a large argument crosses as the address of storage a frame above this one holds: a
+// parameter read where its caller put it (`borrowing.sysl`'s `reads_in_place`) and lent on as it
+// stands, with no snapshot of this frame's (`emit_expr.sysl`'s `guaranteed_arg`). Any other address is
+// this frame's, which a jump gives up before the callee reads it.
+private jump_reads_caller_storage(e: *Emit, arg: TExpr, written: Set[string]) -> bool = *arg.kind match
+    TLoad(name, _) -> e.in_place.has(e.self_name + "\n" + name) && held_unless(e, arg, written)
+    _ -> false
+
+// `call` made with the `become`'s order -- arguments, then the frame let go of, then the call and its
+// `ret` -- with `musttail` where `must` says.
+private gen_tail_jump(e: *Emit, call: TExpr, must: bool)
     val ty = texpr_type(call)
 
     var arg_vals: Buf[IrArg] = buf()
@@ -763,6 +827,13 @@ private gen_become(e: *Emit, call: TExpr)
             var values: Buf[Val] = buf()
 
             for arg in args
+                // What `become_refusal` cannot see from the tree -- an address taken for a `*fn`, a
+                // view into the parameter, a promotion -- still copies it into this frame.
+                if must && e.layout.indirect(texpr_type(arg)) && !jump_reads_caller_storage(e, arg, written)
+                    gap_here(e, "a 'become' passing on a large parameter this function keeps a copy of " +
+                             "in its own frame")
+                    return
+
                 val v = guaranteed_arg(e, arg, "", written)
 
                 values.push(v)
@@ -794,6 +865,11 @@ private gen_become(e: *Emit, call: TExpr)
             val written = written_by(args)
 
             for arg in args
+                if e.layout.indirect(texpr_type(arg)) && !jump_reads_caller_storage(e, arg, written)
+                    gap_here(e, "a 'become' passing on a large parameter this function keeps a copy of " +
+                             "in its own frame")
+                    return
+
                 arg_value(e, arg, &arg_vals, written)
 
             what = sysl_result_form(e, cty)
@@ -823,6 +899,15 @@ private gen_become(e: *Emit, call: TExpr)
     // pointer is passed on without it, as a forwarding adapter passes it (`emit_vtable.sysl`). That is
     // every result the return registers cannot hold (`emit_sig.sysl`'s `sysl_indirect`), so a `become`
     // keeps the tail call whatever the result's size.
+    //
+    // **A jump that is not a `become` is marked `tail`.** Nothing it passes holds an address into this
+    // frame (`tail_jumps_of` turns those calls away), so the mark is true, and it is what lets the
+    // backend make the jump where a local's address escaped earlier in the body -- a writer's buffer
+    // does -- and LLVM cannot see for itself that the callee never reads it.
+    var marks = no_fast_math()
+
+    if !must then marks.push(FmTail)
+
     if sysl_indirect(e, ty)
         var all: Buf[IrArg] = buf()
 
@@ -831,22 +916,20 @@ private gen_become(e: *Emit, call: TExpr)
         for arg_val in arg_vals
             all.push(arg_val)
 
-        emit(e, InCall(None, LVoid, callee, all, no_ir_attrs(), what.whole, no_fast_math(), true))
+        emit(e, InCall(None, LVoid, callee, all, no_ir_attrs(), what.whole, marks, must))
         emit_term(e, InRet(None, None))
         return
     end if
 
     if no_value(ty)
-        emit(e, InCall(None, what.ret, callee, arg_vals, what.ret_attrs, what.whole, no_fast_math(),
-                       true))
+        emit(e, InCall(None, what.ret, callee, arg_vals, what.ret_attrs, what.whole, marks, must))
         emit_term(e, InRet(None, None))
     else
         val r = fresh_reg(e)
 
-        emit(e, InCall(Some(r), what.ret, callee, arg_vals, what.ret_attrs, what.whole,
-                       no_fast_math(), true))
+        emit(e, InCall(Some(r), what.ret, callee, arg_vals, what.ret_attrs, what.whole, marks, must))
         emit_term(e, InRet(Some(lty(e, ty)), Some(r)))
-end gen_become
+end gen_tail_jump
 
 // What a call to a named callee states as its result, and the whole function type where the callee's
 // parameter list is open at the end. A foreign result may be named by a type the sysl signature never
