@@ -35,7 +35,7 @@ cpu_backend(cpu: Cpu) -> string = cpu match
 // The PATH first, since a toolchain installed to be used is on it. Then the places a package manager
 // puts an LLVM that it deliberately keeps *off* the PATH -- Homebrew does this so that its clang does
 // not shadow the system's.
-private clang_candidates() -> Buf[string]
+clang_candidates() -> Buf[string]
     var out: Buf[string] = buf()
 
     out.push("clang")
@@ -79,6 +79,7 @@ private var target_answers: Buf[(string, string)] = buf()
 forget_tool_answers()
     version_answers = buf()
     target_answers = buf()
+    wasi_answers = buf()
 end forget_tool_answers
 
 // Whether the tool ran and exited cleanly when asked `--version`, and what it printed.
@@ -190,7 +191,7 @@ find_clang(target: Target, named: Option[string]) -> Result[string, string]
     // that will get further and fail worse.
     target.os match
         Android -> return not_too_old(android_clang()?)
-        Wasi -> return not_too_old(wasi_clang()?)
+        Wasi -> return not_too_old(wasi_clang(target)?)
         _ -> ()
 
     find_backend_clang(target)
@@ -289,13 +290,16 @@ find_backend_clang(target: Target) -> Result[string, string]
     Err("cannot find clang, which building needs — install LLVM, or name one with --cc")
 end find_backend_clang
 
-// wasi-sdk's clang, found from the environment, or the sentence saying what to set.
+// The clang that builds for WASI, or the sentence saying how to get one.
 //
-// **Its clang self-resolves the sysroot for a `wasm32-wasip1` triple** -- a `clang.cfg` beside the
-// binary points at `share/wasi-sysroot` -- so naming the binary is the whole of it and there is no
-// `--sysroot` for a build to pass.
-private wasi_clang() -> Result[string, string]
-    val found = wasi_clang_in(env_var("WASI_SDK_PATH"))?
+// **`WASI_SDK_PATH` wins where it is set**: a person who named a wasi-sdk is owed that one or an
+// error. Where it is not, **Homebrew's toolchain** is the answer: the `wasi-libc` and `wasi-runtimes`
+// formulae install a sysroot and compiler-rt under the prefix, and Homebrew's LLVM carries a
+// configuration file for the `wasm32-wasip1` triple that points its clang at both and at `lld`'s
+// `wasm-ld`. Either clang self-resolves everything, so naming the binary is the whole of it and there
+// is no `--sysroot` for a build to pass.
+private wasi_clang(t: Target) -> Result[string, string]
+    val found = wasi_clang_in(env_var("WASI_SDK_PATH"), clang_candidates().view(), t.triple)?
 
     if !clang_runs(found)
         return Err(s"cannot run '$found', which is wasi-sdk's clang")
@@ -303,14 +307,21 @@ private wasi_clang() -> Result[string, string]
     Ok(found)
 end wasi_clang
 
-// The path resolution behind `wasi_clang`, **taking its directory rather than reading it**, so that
-// what it decides can be asserted on a machine with no wasi-sdk on it.
-wasi_clang_in(sdk_root: Option[string]) -> Result[string, string]
+// The sentence refusing a WASI build where neither toolchain is here.
+wasi_none_said() -> string =
+    "building for WASI needs a clang with a WASI sysroot, and none is here — a clang picked for " +
+    "having the wasm32 back end carries no libc, so it fails at the first '#include'. Install " +
+    "Homebrew's ('brew install wasi-libc wasi-runtimes lld', which sysl finds by itself), or set " +
+    "WASI_SDK_PATH to a wasi-sdk directory, the one holding 'bin/clang' " +
+    "(github.com/WebAssembly/wasi-sdk/releases)"
+
+// The path resolution behind `wasi_clang`, **taking the directory and the candidates rather than
+// reading them**, so that what it decides can be asserted on a machine with neither toolchain.
+// `triple` is the one the build hands clang, which is what selects a clang's configuration file.
+wasi_clang_in(sdk_root: Option[string], candidates: []const string,
+              triple: string) -> Result[string, string]
     val sdk = sdk_root match
-        None -> return Err("building for WASI needs wasi-sdk's own clang, and nothing here says " +
-                           "where it is — a clang picked for having the wasm32 back end carries no " +
-                           "sysroot, so it fails at the first '#include'. Set WASI_SDK_PATH to the " +
-                           "directory holding 'bin/clang' (github.com/WebAssembly/wasi-sdk/releases)")
+        None -> return homebrew_wasi_clang(candidates, triple)
         Some(dir) -> dir
 
     val cc = s"$sdk/bin/clang"
@@ -323,6 +334,61 @@ wasi_clang_in(sdk_root: Option[string]) -> Result[string, string]
 
     Ok(cc)
 end wasi_clang_in
+
+// **Homebrew's WASI toolchain**: the first candidate clang that runs, registers the wasm32 back end
+// and finds a WASI libc for `triple` -- or the sentence naming what is missing.
+//
+// **The clang is asked rather than the prefix guessed**: what it answers to `-print-file-name`,
+// `-print-prog-name` and `-print-libgcc-file-name` is exactly what its own link will open, read off the
+// configuration file Homebrew's LLVM carries, so the prefix is wherever Homebrew put it. A clang that
+// finds no libc (Apple's, or an LLVM with no `wasi-libc` beside it) is passed over; one that finds a
+// libc but no linker or no compiler-rt is refused with the formula that supplies it, since every link
+// would otherwise fail on a missing file.
+private homebrew_wasi_clang(candidates: []const string, triple: string) -> Result[string, string]
+    for p in candidates
+        if !clang_runs(p) || !holds_string(clang_backends(p), "wasm32") then continue
+
+        if wasi_tool_file(p, triple, "-print-file-name=libc.a").is_none() then continue
+
+        if wasi_tool_file(p, triple, "-print-prog-name=wasm-ld").is_none()
+            return Err(s"'$p' finds a WASI libc but no 'wasm-ld' to link with — install lld " +
+                       "('brew install lld'), or set WASI_SDK_PATH to a wasi-sdk directory")
+
+        if wasi_tool_file(p, triple, "-print-libgcc-file-name").is_none()
+            return Err(s"'$p' finds a WASI libc but not the compiler-rt builtins its link names — " +
+                       "install wasi-runtimes ('brew install wasi-runtimes'), or set WASI_SDK_PATH " +
+                       "to a wasi-sdk directory")
+
+        return Ok(p)
+
+    Err(wasi_none_said())
+end homebrew_wasi_clang
+
+// What a clang answered to one `-print-…` question for `triple`, asked once per process.
+private var wasi_answers: Buf[(string, string)] = buf()
+
+// The file a clang names in answer to `ask` for `triple`, or nothing where it names none that exists:
+// a clang that cannot find a file answers with the bare name it was asked about.
+private wasi_tool_file(cc: string, triple: string, ask: string) -> Option[string]
+    val key = s"${resolved_tool(cc)}|$triple|$ask"
+    var said = ""
+    var known = false
+
+    for row in wasi_answers
+        if row.0 == key
+            said = row.1
+            known = true
+            break
+
+    if !known
+        said = capture(cc, [s"--target=$triple", ask], "", [], true) match
+            Err(_) -> ""
+            Ok(got) -> if got.status.ok() then first_line(got.text) else ""
+
+        wasi_answers.push((key, said))
+
+    if said.starts_with("/") && is_file(said) then Some(said) else None
+end wasi_tool_file
 
 // The NDK's clang, found from the environment, or the sentence saying what to set.
 //

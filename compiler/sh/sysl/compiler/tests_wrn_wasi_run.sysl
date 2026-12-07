@@ -1,0 +1,430 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.{get as env_get}
+import sysl.fs.{entries, home_dir, is_file, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.{capture, Output}
+import sysl.testing.skip
+import sysl.text.{cstring, join, replace_all}
+
+// **Real WASI programs, built for `wasm32-wasi` and RUN** -- under `wasmtime` and under node's
+// `node:wasi` -- with both toolchains the driver finds: Homebrew's (`WASI_SDK_PATH` unset) and a
+// wasi-sdk's (`WASI_SDK_PATH` set). `tests_tgz_wasi.sysl` holds the row's decisions and the search.
+//
+// The axes: the toolchain (Homebrew's, a wasi-sdk's), the runtime (wasmtime, node), the level (-O0,
+// the default, -O2, for hello and the tail calls), what the program reaches (the heap and formatting,
+// files in a preopened directory, arguments, the environment, the exit status, a trap, `become` and a
+// deep plain tail call, a package's C file, a `pkg_config` library), and the counted heap.
+//
+// A missing runtime skips its cell. A missing toolchain fails, except the wasi-sdk's, which is a
+// download this machine may not have (found as `WASI_SDK_PATH`, or a `~/wasi-sdk*` directory).
+// Skipped cells: the counted heap is run under the Homebrew toolchain alone (the runtime it adds is
+// the same IR through either clang); the package cells likewise.
+
+private extern "setenv" wrn_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" wrn_c_unsetenv(name: *u8) -> int
+
+// Sets or removes a variable of this test's own process (each test runs in a process of its own).
+wrn_setenv(name: string, value: Option[string])
+    val n = cstring(name)
+
+    value match
+        Some(v) ->
+            val c = cstring(v)
+
+            wrn_c_setenv(n.ptr, c.ptr, 1)
+        None -> wrn_c_unsetenv(n.ptr)
+end wrn_setenv
+
+// A wasi-sdk on this machine: `WASI_SDK_PATH` as the run found it, or a `wasi-sdk*` directory in the
+// home directory holding `bin/clang`.
+wrn_sdk() -> Option[string]
+    val set = env_get("WASI_SDK_PATH")
+
+    if set.is_some() then return set
+
+    val home = home_dir().unwrap_or("")
+
+    for name in entries(home).unwrap_or(buf())
+        if name.starts_with("wasi-sdk") && is_file(s"$home/$name/bin/clang") then return Some(s"$home/$name")
+
+    None
+end wrn_sdk
+
+private wrn_runs(program: string, args: []const string) -> bool =
+    capture(program, args).map((o) -> o.status.ok()).unwrap_or(false)
+
+// Which toolchain a build uses: Homebrew's, or the wasi-sdk's.
+private enum WrnChain
+    Homebrew
+    Sdk
+
+// Points the driver at `chain`, or skips where this machine has no wasi-sdk.
+private wrn_use(chain: WrnChain)
+    chain match
+        Homebrew -> wrn_setenv("WASI_SDK_PATH", None)
+        Sdk ->
+            val sdk = wrn_sdk()
+
+            if sdk.is_none() then skip("this machine has no wasi-sdk (WASI_SDK_PATH, or ~/wasi-sdk*)")
+
+            wrn_setenv("WASI_SDK_PATH", sdk)
+
+    forget_tool_answers()
+end wrn_use
+
+// `sysl build` of `text` (or of the package at `dir` where `text` is empty) for wasm32-wasi into
+// `<dir>/app.wasm`: the module, or what was said where it failed.
+private wrn_build(dir: string, text: string, level: string) -> Result[string, string]
+    if text != "" then write_text(s"$dir/main.sysl", text).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("build")
+    args.push(if text != "" then s"$dir/main.sysl" else dir)
+    args.push("--target")
+    args.push("wasm32-wasi")
+
+    if level != "" then args.push(s"-O$level")
+
+    args.push("-o")
+    args.push(s"$dir/app.wasm")
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args.view(), (line) -> sink.push(line))
+
+    if code != Fine then return Err(replace_all(join(lines.view(), "\n"), dir, "@"))
+
+    Ok(s"$dir/app.wasm")
+end wrn_build
+
+private wrn_dir() -> string = replace_all(make_temp_dir("sysl-wrn").unwrap(), "//", "/")
+
+// A runtime's exit code, or -1 where it did not exit.
+private wrn_code(o: Output) -> int = o.status match
+    Exited(c) -> c
+    _ -> -1
+
+// The module run under wasmtime, with `data` (when not empty) preopened as `data`, `SYSL_PROBE` and
+// `SYSL_COUNT_BYTES` set, and `args` after it.
+private wrn_wasmtime(wasm: string, data: string, args: []const string) -> Option[Output]
+    if !wrn_runs("wasmtime", ["--version"]) then return None
+
+    var line: Buf[string] = buf()
+
+    line.push("run")
+
+    if data != ""
+        line.push("--dir")
+        line.push(s"$data::data")
+
+    line.push("--env")
+    line.push("SYSL_PROBE=yes")
+    line.push("--env")
+    line.push("SYSL_COUNT_BYTES=1")
+    line.push(wasm)
+
+    for a in args
+        line.push(a)
+
+    Some(capture("wasmtime", line.view(), stderr = true).unwrap())
+end wrn_wasmtime
+
+private val wrn_runner: string = raw"""
+    import { readFileSync } from "node:fs";
+    import { WASI } from "node:wasi";
+    const [file, dir, ...rest] = process.argv.slice(2);
+    const preopens = dir === "-" ? {} : { data: dir };
+    const wasi = new WASI({ version: "preview1", args: [file, ...rest],
+                            env: { SYSL_PROBE: "yes", SYSL_COUNT_BYTES: "1" }, preopens, returnOnExit: true });
+    const mod = await WebAssembly.compile(readFileSync(file));
+    const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
+    let code;
+    try { code = wasi.start(inst); } catch (e) { console.error(String(e)); code = 99; }
+    process.exitCode = code;
+    """
+
+// The module run under node's `node:wasi`, the same way.
+private wrn_node(wasm: string, data: string, args: []const string) -> Option[Output]
+    if !wrn_runs("node", ["--version"]) then return None
+
+    val script = s"$wasm.mjs"
+
+    write_text(script, wrn_runner).unwrap()
+
+    var line: Buf[string] = buf()
+
+    line.push("--no-warnings")
+    line.push(script)
+    line.push(wasm)
+    line.push(if data != "" then data else "-")
+
+    for a in args
+        line.push(a)
+
+    Some(capture("node", line.view(), stderr = true).unwrap())
+end wrn_node
+
+// Both runtimes' answers, the ones present.
+private wrn_both(wasm: string, data: string, args: []const string) -> Buf[(string, Output)]
+    var out: Buf[(string, Output)] = buf()
+
+    wrn_wasmtime(wasm, data, args) match
+        Some(o) -> out.push(("wasmtime", o))
+        None -> ()
+
+    wrn_node(wasm, data, args) match
+        Some(o) -> out.push(("node", o))
+        None -> ()
+
+    if out.is_empty() then skip("this machine has neither wasmtime nor node to run a WASI module")
+
+    out
+end wrn_both
+
+// Builds `text` with `chain` at `level` and asserts every runtime prints `want` and exits zero.
+private wrn_prints(chain: WrnChain, text: string, level: string, want: string)
+    wrn_use(chain)
+
+    val dir = wrn_dir()
+    val wasm = wrn_build(dir, text, level).unwrap()
+
+    for (who, o) in wrn_both(wasm, "", [])
+        assert(o.status.ok(), s"$who at -O$level: ${o.err.unwrap_or("")}")
+        assert_eq(o.text, want)
+
+    remove_dir_all(dir).unwrap_or(())
+end wrn_prints
+
+private val wrn_hello: string = raw"""
+    main()
+        print("hello, wasi")
+    """
+
+@test("hello prints under wasmtime and node, built by Homebrew's toolchain at -O0, the default and -O2")
+wrn_hello_homebrew()
+    if std_root().is_err() then return
+
+    for level in ["0", "", "2"]
+        wrn_prints(Homebrew, wrn_hello, level, "hello, wasi\n")
+
+@test("hello prints under wasmtime and node, built by a wasi-sdk at -O0, the default and -O2")
+wrn_hello_sdk()
+    if std_root().is_err() then return
+
+    for level in ["0", "", "2"]
+        wrn_prints(Sdk, wrn_hello, level, "hello, wasi\n")
+
+private val wrn_heap: string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+
+    main()
+        var b: Buf[string] = buf()
+        var m: Map[string, int] = map()
+
+        for i in 0..<100
+            b.push(s"item $i")
+            m.put(s"k$i", i * i)
+
+        var total = 0
+
+        for s in b
+            total += int(s.len)
+
+        print(s"${b.len()} $total ${m.get("k7").unwrap()} ${3.25} ${-17}")
+    """
+
+@test("a Buf, a Map, formatting and the heap run on WASI with both toolchains")
+wrn_heap_runs()
+    if std_root().is_err() then return
+
+    wrn_prints(Homebrew, wrn_heap, "", "100 690 49 3.25 -17\n")
+    wrn_prints(Sdk, wrn_heap, "", "100 690 49 3.25 -17\n")
+
+// **The counted heap works on WASI**: wasi-libc has every function its runtime calls. Before, a
+// counted build for WASI was silently an uncounted one, so a leak there could not be seen. The byte
+// total proves the counting runtime is in the module; the absent count line is the net zero.
+@test("SYSL_COUNT_ALLOCS=1 counts a WASI program's heap, and it nets zero")
+wrn_counted_heap()
+    if std_root().is_err() then return
+
+    wrn_use(Homebrew)
+    force_alloc_counting(true)
+
+    val dir = wrn_dir()
+    val wasm = wrn_build(dir, wrn_heap, "").unwrap()
+
+    force_alloc_counting(false)
+
+    for (who, o) in wrn_both(wasm, "", [])
+        val err = o.err.unwrap_or("")
+
+        assert(o.status.ok(), s"$who: $err")
+        assert(alloc_bytes_reported(err) > 0, s"$who: the counting runtime is not in the module: $err")
+        assert_eq(alloc_count_reported(err), 0)
+
+    remove_dir_all(dir).unwrap_or(())
+end wrn_counted_heap
+
+private val wrn_files: string = raw"""
+    import sysl.fs.{read_text, write_text}
+    import sysl.env
+
+    main(args: []string)
+        write_text("data/note.txt", "written on wasi").unwrap()
+        print(read_text("data/note.txt").unwrap())
+        print(s"${args.len} ${args[args.len - 1]}")
+        print(env.get_or("SYSL_PROBE", "unset"))
+        print(env.get_or("SYSL_ABSENT", "unset"))
+        exit(7)
+    """
+
+// `sysl.fs` in a preopened directory, `sysl.env`, the arguments `main` receives and the exit status.
+@test("a WASI program writes and reads a preopened file, sees its arguments and environment, and exits 7")
+wrn_files_env_exit()
+    if std_root().is_err() then return
+
+    for chain in [Homebrew, Sdk]
+        wrn_use(chain)
+
+        val dir = wrn_dir()
+        val wasm = wrn_build(dir, wrn_files, "").unwrap()
+
+        for (who, o) in wrn_both(wasm, dir, ["one", "two"])
+            assert_eq(wrn_code(o), 7)
+            assert_eq(o.text, "written on wasi\n3 two\nyes\nunset\n")
+            assert_eq(read_text(s"$dir/note.txt").unwrap(), "written on wasi")
+
+        remove_dir_all(dir).unwrap_or(())
+end wrn_files_env_exit
+
+private val wrn_trap: string = raw"""
+    main(args: []string)
+        val xs = [1, 2, 3]
+
+        print("before")
+        print(s"${xs[args.len + 5]}")
+        print("after")
+    """
+
+@test("a bounds trap on WASI says where and ends the module with a non-zero status")
+wrn_trap_ends_nonzero()
+    if std_root().is_err() then return
+
+    for chain in [Homebrew, Sdk]
+        wrn_use(chain)
+
+        val dir = wrn_dir()
+        val wasm = wrn_build(dir, wrn_trap, "").unwrap()
+
+        for (who, o) in wrn_both(wasm, "", [])
+            assert(wrn_code(o) != 0, s"$who: a trap exited zero")
+            assert_eq(o.text, "before\n")
+            assert(o.err.unwrap_or("").contains("index 6 out of bounds for length 3"), o.err.unwrap_or(""))
+
+        remove_dir_all(dir).unwrap_or(())
+end wrn_trap_ends_nonzero
+
+private val wrn_tails: string = raw"""
+    ping(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become pong(n - 1, acc + 1)
+
+    pong(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        become ping(n - 1, acc + 2)
+
+    count(n: int, acc: int) -> int
+        if n == 0 then return acc
+
+        return count(n - 1, acc + 1)
+
+    main()
+        print(s"${ping(1000000, 0)} ${count(1000000, 0)}")
+    """
+
+// `become` is a `return_call` on wasm32; a plain self tail call a million deep runs as one too.
+@test("become and a million-deep plain tail call run on WASI at -O0, the default and -O2")
+wrn_tail_calls()
+    if std_root().is_err() then return
+
+    for level in ["0", "", "2"]
+        wrn_prints(Homebrew, wrn_tails, level, "1500000 1000000\n")
+
+    wrn_prints(Sdk, wrn_tails, "0", "1500000 1000000\n")
+end wrn_tail_calls
+
+// **A package's own C file is compiled for WASI and linked**, against wasi-libc's headers.
+@test("a package carrying a C file builds and runs on WASI")
+wrn_package_c_file()
+    if std_root().is_err() then return
+
+    wrn_use(Homebrew)
+
+    val dir = wrn_dir()
+
+    make_dir_all(s"$dir/c").unwrap()
+    write_text(s"$dir/sysl.hocon", "package { name = \"wrnc\", version = \"0.1.0\" }\n" +
+               "c {\n  adder { root = \"c\", sources = [\"add.c\"] }\n}\n").unwrap()
+    write_text(s"$dir/c/add.c", "#include <string.h>\n" +
+               "int wrn_add(int a, int b) { return a + b + (int)strlen(\"x\"); }\n").unwrap()
+    write_text(s"$dir/main.sysl", "extern \"wrn_add\" add(a: i32, b: i32) -> i32\n\n" +
+               "main()\n    print(s\"${add(2, 3)}\")\n").unwrap()
+
+    val wasm = wrn_build(dir, "", "").unwrap()
+
+    for (who, o) in wrn_both(wasm, "", [])
+        assert(o.status.ok(), s"$who: ${o.err.unwrap_or("")}")
+        assert_eq(o.text, "6\n")
+
+    remove_dir_all(dir).unwrap_or(())
+end wrn_package_c_file
+
+// **A `pkg_config` library is refused for WASI**: the host's pkg-config describes the host's
+// libraries, never one built for wasm32, so there is nothing to ask -- the refusal says how to name
+// one built for it.
+@test("a package requiring a pkg_config library is refused for WASI, saying how to name one")
+wrn_package_pkg_config()
+    if std_root().is_err() then return
+
+    wrn_use(Homebrew)
+
+    val dir = wrn_dir()
+
+    write_text(s"$dir/sysl.hocon", "package { name = \"wrnp\", version = \"0.1.0\" }\n" +
+               "requires {\n  pkg_config { zlib = \"zlib\" }\n}\n").unwrap()
+    write_text(s"$dir/main.sysl", "main()\n    print(\"linked\")\n").unwrap()
+
+    val said = wrn_build(dir, "", "").unwrap_err()
+
+    remove_dir_all(dir).unwrap_or(())
+    assert(said.contains("needs the 'zlib' library and this is a build for 'wasm32-wasi'"), said)
+    assert(said.contains("--link-path"), said)
+end wrn_package_pkg_config
+
+// **With neither toolchain, the build refuses**: a WASI_SDK_PATH naming an empty directory is quoted
+// back rather than fallen back from (the no-toolchain-at-all sentence is `tests_tgz_wasi`'s, whose
+// candidates can be pointed at an empty directory where the command line's cannot).
+@test("a build with WASI_SDK_PATH naming an empty directory is refused, quoting it")
+wrn_refused_empty_sdk()
+    if std_root().is_err() then return
+
+    val empty = wrn_dir()
+
+    wrn_setenv("WASI_SDK_PATH", Some(empty))
+    forget_tool_answers()
+
+    val dir = wrn_dir()
+    val said = wrn_build(dir, wrn_hello, "").unwrap_err()
+
+    wrn_setenv("WASI_SDK_PATH", None)
+    remove_dir_all(dir).unwrap_or(())
+    remove_dir_all(empty).unwrap_or(())
+    assert(said.contains("holds no 'bin/clang'"), said)
+end wrn_refused_empty_sdk

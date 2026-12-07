@@ -4,13 +4,15 @@ module sh.sysl.compiler
 import sysl.buf.{Buf, buf}
 import sysl.text.{Search, join}
 import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.testing.skip
 
 // `wasm32-wasi` -- WebAssembly with a libc under it (`getting-started/cli.md § targets`).
 //
 // The bare row has no libc and no convention for what the host supplies; WASI is a standardised table
-// of imports a module asks its host for, and wasi-libc is a real libc built on it. **What is asserted
-// here is everything answerable without wasi-sdk installed**: the row's decisions, two of which would
-// silently produce an unrunnable module.
+// of imports a module asks its host for, and wasi-libc is a real libc built on it. Asserted here: the
+// row's decisions, two of which would silently produce an unrunnable module, and how the toolchain is
+// found. Programs built and run under a WASI runtime are `tests_wrn_wasi_run.sysl`'s.
 
 private tgz_wasi() -> Target = target_named("wasm32-wasi").unwrap()
 private tgz_bare() -> Target = target_named("wasm32-freestanding").unwrap()
@@ -83,20 +85,26 @@ end tgz_wasi_keeps_its_libc
 // -- finding the toolchain ---------------------------------------------------------------------------
 
 // A clang picked for having the wasm32 back end carries no sysroot, so it succeeds at the search and
-// fails at the first `#include`. A refusal naming the variable is a sentence somebody can act on.
-@test("refuses with the variable to set rather than guessing")
+// fails at the first `#include`. With no wasi-sdk named and no clang that finds a WASI libc, the
+// refusal names both remedies.
+@test("refuses naming both remedies where neither toolchain is here")
 tgz_wasi_refuses_naming_the_variable()
-    val said = wasi_clang_in(None).unwrap_err()
+    val empty = make_temp_dir("sysl-nowasi-").unwrap()
+    val candidates = [s"$empty/clang", s"$empty/opt/llvm/bin/clang"]
+    val said = wasi_clang_in(None, candidates, "wasm32-wasip1").unwrap_err()
 
+    remove_dir_all(empty).unwrap_or(())
+    assert_eq(said, wasi_none_said())
     assert(said.contains("WASI_SDK_PATH"), said)
-    assert(said.contains("sysroot"), said)
+    assert(said.contains("brew install wasi-libc wasi-runtimes lld"), said)
 end tgz_wasi_refuses_naming_the_variable
 
-// The path and not the variable, because what somebody set is what they have to look at.
-@test("and names the directory when it holds no clang")
+// The path and not the variable, because what somebody set is what they have to look at -- and it
+// is not fallen back from, even with Homebrew's toolchain installed.
+@test("and names the directory when it holds no clang, rather than falling back to Homebrew's")
 tgz_wasi_names_the_empty_directory()
     val empty = make_temp_dir("sysl-nowasi-").unwrap()
-    val said = wasi_clang_in(Some(empty)).unwrap_err()
+    val said = wasi_clang_in(Some(empty), clang_candidates().view(), "wasm32-wasip1").unwrap_err()
 
     remove_dir_all(empty).unwrap_or(())
     assert(said.contains(empty), said)
@@ -109,8 +117,65 @@ tgz_wasi_takes_the_sdk_clang()
     make_dir_all(s"$sdk/bin").unwrap()
     write_text(s"$sdk/bin/clang", "").unwrap()
 
-    val got = wasi_clang_in(Some(sdk))
+    val got = wasi_clang_in(Some(sdk), clang_candidates().view(), "wasm32-wasip1")
 
     remove_dir_all(sdk).unwrap_or(())
     assert_eq(got.unwrap(), s"$sdk/bin/clang")
 end tgz_wasi_takes_the_sdk_clang
+
+// **A clang with the wasm32 back end and no WASI libc is passed over**, not handed back: the PATH's
+// clang (Apple's, on a Mac) registers WebAssembly and finds no sysroot for it. Where nothing after it
+// does either, the refusal is the one naming both remedies.
+@test("passes over a clang that has the back end but finds no WASI libc")
+tgz_wasi_passes_over_a_libc_less_clang()
+    if !clang_available() then skip("this machine has no clang on the PATH")
+
+    val found = wasi_clang_in(None, ["clang"], "wasm32-wasip1")
+
+    // A PATH clang that does find a WASI libc (a wasi-sdk's on the PATH) is a fine answer too.
+    found match
+        Ok(cc) -> assert_eq(cc, "clang")
+        Err(why) -> assert_eq(why, wasi_none_said())
+end tgz_wasi_passes_over_a_libc_less_clang
+
+// **Homebrew's toolchain is found from its clang, not from a prefix written down**: what the clang
+// answers for the triple is the file its own link opens.
+@test("takes Homebrew's clang where it finds a WASI libc, wasm-ld and compiler-rt")
+tgz_wasi_takes_homebrews_clang()
+    val found = wasi_clang_in(None, clang_candidates().view(), "wasm32-wasip1")
+
+    if found.is_err() then skip("this machine has no Homebrew WASI toolchain (wasi-libc, wasi-runtimes, lld)")
+
+    val cc = found.unwrap()
+    val libc = capture(cc, ["--target=wasm32-wasip1", "-print-file-name=libc.a"]).unwrap().text
+
+    assert(libc.contains("wasi-sysroot"), libc)
+end tgz_wasi_takes_homebrews_clang
+
+// **The run cache tells the two toolchains apart**: the same program built by Homebrew's clang and
+// by a wasi-sdk's is other bytes, and the key carries the clang that built it.
+@test("keys the run cache on which of the two toolchains builds")
+tgz_wasi_keys_the_toolchain()
+    val sdk = wrn_sdk()
+
+    if sdk.is_none() then skip("this machine has no wasi-sdk (WRN_WASI_SDK or ~/wasi-sdk-*)")
+
+    val homebrew = wasi_clang_in(None, clang_candidates().view(), "wasm32-wasip1")
+
+    if homebrew.is_err() then skip("this machine has no Homebrew WASI toolchain")
+
+    wrn_setenv("WASI_SDK_PATH", None)
+    forget_tool_answers()
+
+    val unset = toolchain_part(tgz_wasi(), None)
+
+    wrn_setenv("WASI_SDK_PATH", sdk)
+    forget_tool_answers()
+
+    val set = toolchain_part(tgz_wasi(), None)
+
+    wrn_setenv("WASI_SDK_PATH", None)
+    assert(unset != set, unset)
+    assert(set.contains(sdk.unwrap()), set)
+    assert(unset.contains(homebrew.unwrap()), unset)
+end tgz_wasi_keys_the_toolchain
