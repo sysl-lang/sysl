@@ -1900,10 +1900,10 @@ call returns and a `become` never returns; a `defer` runs on the way out of a sc
 the way out; a `decreases` measure is checked against the frame being replaced; a variadic function's
 tail lives in that frame. An `extern` is refused too — its frame is C's.
 
-**A result larger than 128 bytes comes back through a pointer the first caller supplied, and every
-`become` hands that pointer on.** The callee answers the same type, so it takes the pointer in the
-same place, and it writes its result straight into the storage the first caller is waiting on —
-however many frames have been replaced since:
+**A result the return registers cannot hold comes back through a pointer the first caller supplied,
+and every `become` hands that pointer on**, so any result size keeps the tail call. The callee
+answers the same type, so it takes the pointer in the same place, and it writes its result straight
+into the storage the first caller is waiting on — however many frames have been replaced since:
 
 ```sysl
 struct Big
@@ -1929,11 +1929,10 @@ print(b.tag, b.words[39])
 pong:deep 9
 ```
 
-A result of 128 bytes or less is handed back by value, and one with more pieces than the machine's
-return registers hold is still refused: the back end sends it back through a pointer of its own
-making, which no frame holds to pass on. Where that line falls is the target's: on a 64-bit Arm,
-eight integer and eight floating registers, so a struct of three `i64` comes back in registers and
-one of twelve `u32` does not:
+Where the registers run out is the machine's: eight integer and eight floating registers on a 64-bit
+Arm, three integer and two floating on x86-64, one value on WebAssembly. A struct of three `i64`
+comes back in registers on both of the first two, and one of twelve `u32` comes back through the
+pointer — which is the same to a `become`:
 
 ```sysl
 struct Block
@@ -1944,12 +1943,15 @@ spin(n: u32, b: u32) -> Block
 
     become spin(n - 1, b + 1)
 
-print(spin(3, 0).words[0])
+print(spin(1000000, 0).words[0])
 ```
 
-```error
-comes back through a pointer its caller supplied
+```output
+1000000
 ```
+
+The convention is sysl's own. An `extern`, an `@export` and a function handed to C keep the
+platform's C convention for every result, whatever its size.
 
 ### `@abandons` — a call that leaves its caller for good
 
