@@ -1,0 +1,61 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.testing.skip
+
+// A failed step of building the standard module is reported under the name of the tool that failed:
+// the archiver failing is not clang refusing the IR, and clang refusing it still is.
+
+@test("an archiver that cannot write its archive says so, with its name, status, words and the path")
+arw_archiver_failure_names_the_archiver_and_the_path()
+    val archiver = find_ar(None) match
+        Err(_) -> skip("there is no llvm-ar")
+        Ok(p) -> p
+
+    val dir = make_temp_dir("sysl-arw").unwrap()
+
+    write_text(s"$dir/member.txt", "x").unwrap()
+
+    var members: Buf[string] = buf()
+
+    members.push(s"$dir/member.txt")
+
+    val out = s"$dir/not-there/lib.a"
+    val err = archive(archiver, members, out).unwrap_err()
+
+    assert(err.starts_with(s"$archiver failed (exit "), err)
+    assert(err.contains(s" writing $out:\n"), err)
+    assert(!err.contains("clang"), err)
+
+    remove_dir_all(dir).unwrap_or(())
+
+@test("an archiver failure is not blamed on clang when the standard module is rebuilt")
+arw_archiver_failure_is_not_clangs()
+    val err = "/opt/llvm/bin/llvm-ar failed (exit 1) writing /cache/std.a:\nerror: No space left on device\n"
+    val said = std_rebuild_failure(err, Ok("/usr/bin/clang"))
+
+    assert(said.contains("/opt/llvm/bin/llvm-ar failed (exit 1) writing /cache/std.a"), said)
+    assert(said.contains("No space left on device"), said)
+    assert(!said.contains("refused the LLVM IR"), said)
+    assert(!said.contains("--no-std-lib"), said)
+
+@test("clang failing on the IR is still clang's, by bare name or by path")
+arw_clang_failure_is_still_clangs()
+    val bare = std_rebuild_failure("clang failed (exit 1):\nx.ll:1:2: error: bad\n", Ok("/usr/bin/clang"))
+
+    assert(bare.contains("refused the LLVM IR"), bare)
+
+    val full = std_rebuild_failure("/usr/bin/clang failed (exit 1):\nx.ll:1:2: error: bad\n", Ok("/usr/bin/clang"))
+
+    assert(full.contains("refused the LLVM IR"), full)
+
+@test("a link that fails in the standard build is reported under the linker's name, not as a refusal")
+arw_linker_failure_is_not_clangs()
+    val err = "/usr/bin/ld failed (exit 1):\nundefined symbol: _foo\n"
+    val said = std_rebuild_failure(err, Ok("/usr/bin/clang"))
+
+    assert(said.contains("/usr/bin/ld failed (exit 1)"), said)
+    assert(said.contains("undefined symbol: _foo"), said)
+    assert(!said.contains("refused the LLVM IR"), said)
