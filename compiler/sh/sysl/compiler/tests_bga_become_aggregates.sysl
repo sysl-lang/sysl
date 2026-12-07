@@ -1,0 +1,328 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A body holding a `become` keeps the ordinary convention for every parameter**
+// (`borrowing.sysl`'s `read_by_address`, `emit_checks.sysl`'s `has_become`). A read-only aggregate
+// wider than two words is otherwise lent by address: the body is `S.owned` taking a `ptr`, and its
+// `musttail` named the callee's by-value entry `S`, which LLVM refused ("cannot guarantee tail call
+// due to mismatched parameter types") with no sysl position. Now such a body takes the value in
+// registers and its jump names the callee's entry, whose prototype is the same. **An aggregate wider
+// than `DirectBytes` crosses by address because of its type**, so a `become` may pass one on only as
+// it arrived; one made in the frame being replaced is refused at the call. **A by-value result whose
+// pieces outnumber the target's return registers** is demoted by LLVM to a hidden pointer, after
+// which it cannot keep the `musttail` ("failed to perform tail call elimination"); it is refused at
+// the call as an indirect result is (`emit_checks.sysl`'s `returns_in_registers`).
+//
+// The axes: the aggregate's width (4, 5, 8, 12 words, and past 128 bytes), where it stands among the
+// parameters (first, last, beside scalars, two of them), its shape (a struct of words, a nested
+// struct, one holding a pointer, a bare fixed array), made fresh or passed on, the chain (self, two
+// and three functions, a callee that does not `become` back, an `@export` one), the result (a
+// scalar, a by-value struct), and the build (`-O0`, where nothing is a jump by luck, the default level
+// and -O2, each a million levels deep).
+//
+// Cells skipped: a counted aggregate, refused before any of this (`tests_bta_become_arms.sysl`); an
+// indirect result, refused by `become_shape` (`tests_bnb_byname_become.sysl`); the register count on
+// another machine, which only a cross build there could prove; a `become` through a function
+// address with an aggregate parameter, whose address is refused before (an `extern` prototype takes
+// C's convention for the aggregate).
+
+private bga_main(text: string) -> []const (string, string) = [("main.sysl", text)]
+
+// What a program prints when it is built at `level` and run.
+private bga_ran(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-bga").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end bga_ran
+
+// The program prints `want` at `-O0`, the default level and -O2.
+private bga_everywhere(text: string, want: string)
+    if xvr_no_library() then return
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(bga_ran(text, level), want)
+
+@test("a five-word struct passed on through a mutual become runs a million levels deep")
+bga_five_words()
+    bga_everywhere(raw"""
+        struct Block
+            words: [5]u32
+
+        @noinline
+        left(n: u32, block: Block) -> u32
+            if n == 0 then return block.words[0]
+            become right(n - 1, block)
+
+        @noinline
+        right(n: u32, block: Block) -> u32
+            if n == 0 then return block.words[0]
+            become left(n - 1, block)
+
+        print(left(1000001, Block([42; 5])))
+        """, "42\n")
+
+@test("aggregates of four, eight and twelve words made fresh at every become run a million deep")
+bga_widths()
+    bga_everywhere(raw"""
+        struct W4
+            w: [4]u32
+
+        struct W8
+            w: [8]u32
+
+        struct W12
+            w: [12]u32
+
+        a4(n: u32, b: W4) -> u32
+            if n == 0 then return b.w[0] + b.w[3]
+            become b4(n - 1, W4([n; 4]))
+
+        b4(n: u32, b: W4) -> u32
+            if n == 0 then return b.w[3]
+            become a4(n - 1, b)
+
+        a8(n: u32, b: W8) -> u32
+            if n == 0 then return b.w[0] + b.w[7]
+            become b8(n - 1, W8([n; 8]))
+
+        b8(n: u32, b: W8) -> u32
+            if n == 0 then return b.w[7]
+            become a8(n - 1, b)
+
+        a12(n: u32, b: W12) -> u32
+            if n == 0 then return b.w[0] + b.w[11]
+            become b12(n - 1, W12([n; 12]))
+
+        b12(n: u32, b: W12) -> u32
+            if n == 0 then return b.w[11]
+            become a12(n - 1, b)
+
+        print(a4(1000000, W4([1; 4])), a8(1000000, W8([1; 8])), a12(1000000, W12([1; 12])))
+        """, "4 4 4\n")
+
+@test("an aggregate first, last and beside a second one, among scalars, crosses a become")
+bga_positions()
+    bga_everywhere(raw"""
+        struct P
+            a: i64
+            b: i64
+            c: i64
+
+        first(p: P, n: int, k: u8) -> i64
+            if n == 0 then return p.a + p.b + p.c + i64(k)
+            become second(P(p.b, p.c, p.a + 1), n - 1, k)
+
+        second(p: P, n: int, k: u8) -> i64
+            if n == 0 then return p.a
+            become first(p, n - 1, k)
+
+        last(n: int, x: f64, p: P) -> i64
+            if n == 0 then return p.c
+            become other(n - 1, x + 1.0, P(p.a, p.b, n))
+
+        other(n: int, x: f64, p: P) -> i64
+            if n == 0 then return i64(x)
+            become last(n - 1, x, p)
+
+        two(p: P, n: int, q: P) -> i64
+            if n == 0 then return p.a - q.a
+            become two(q, n - 1, P(p.a + 1, 0, 0))
+
+        print(first(P(1, 2, 3), 1000000, 4), last(1000000, 0.5, P(0, 0, 0)), two(P(0, 0, 0), 1000000, P(0, 0, 0)))
+        """, "500010 2 0\n")
+
+@test("a self become and a three-function cycle carry a nested struct, a pointer field and a fixed array")
+bga_shapes()
+    bga_everywhere(raw"""
+        struct In
+            x: i32
+            y: i32
+
+        struct Out
+            a: In
+            b: In
+            c: In
+
+        struct Held
+            at: *int
+            pad: [3]i64
+
+        spin(n: int, o: Out) -> i32
+            if n == 0 then return o.a.x + o.b.y + o.c.x
+            become spin(n - 1, Out(o.b, o.c, In(o.a.x + 1, o.a.y)))
+
+        one(n: int, h: Held, arr: [6]u16) -> int
+            if n == 0 then return h.at[0] + int(arr[5])
+            become two(n - 1, Held(h.at, [h.pad[1], h.pad[2], h.pad[0]]), arr)
+
+        two(n: int, h: Held, arr: [6]u16) -> int
+            if n == 0 then return int(arr[0])
+            become three(n - 1, h, [arr[1], arr[2], arr[3], arr[4], arr[5], arr[0]])
+
+        three(n: int, h: Held, arr: [6]u16) -> int
+            if n == 0 then return h.at[0]
+            become one(n - 1, h, arr)
+
+        var cell = 40
+
+        print(spin(1000000, Out(In(0, 1), In(2, 3), In(4, 5))), one(1000002, Held(&cell, [1, 2, 3]), [1, 2, 3, 4, 5, 6]))
+        """, "666674 44\n")
+
+@test("a become answering a by-value struct carries an aggregate argument")
+bga_struct_result()
+    bga_everywhere(raw"""
+        struct Q
+            a: i64
+            b: i64
+            c: i64
+
+        ping(n: int, q: Q) -> Q
+            if n == 0 then return q
+            become pong(n - 1, Q(q.b, q.c, q.a + 1))
+
+        pong(n: int, q: Q) -> Q
+            if n == 0 then return Q(0, 0, 0)
+            become ping(n - 1, q)
+
+        val r = ping(1000000, Q(0, 0, 0))
+
+        print(r.a, r.b, r.c)
+        """, "166666 166667 166667\n")
+
+@test("a become to a function that reads its aggregate in place, which does not become back")
+bga_callee_lent()
+    bga_everywhere(raw"""
+        struct B
+            w: [6]u32
+
+        sum(n: u32, b: B) -> u32
+            var t: u32 = n
+
+            for i in 0..<6
+                t += b.w[i]
+
+            t
+
+        walk(n: u32, b: B) -> u32
+            if n == 0 then become sum(n, b)
+            become walk(n - 1, B([b.w[1], b.w[2], b.w[3], b.w[4], b.w[5], b.w[0] + 1]))
+
+        print(walk(1000000, B([0; 6])))
+        """, "1000000\n")
+
+@test("an aggregate crosses a become into an @export function and back out of it")
+bga_export_target()
+    bga_everywhere(raw"""
+        struct B
+            w: [6]u32
+
+        left(n: u32, b: B) -> u32
+            if n == 0 then return b.w[0]
+            become right(n - 1, B([n; 6]))
+
+        @export("bga_right")
+        right(n: u32, b: B) -> u32
+            if n == 0 then return b.w[5]
+            become left(n - 1, b)
+
+        print(left(1000001, B([3; 6])), right(0, B([4; 6])))
+        """, "1 4\n")
+
+@test("an aggregate past 128 bytes passed on as it arrived crosses a become a million deep")
+bga_large_passed_on()
+    bga_everywhere(raw"""
+        struct Big
+            w: [40]u32
+
+        f(n: u32, b: Big) -> u32
+            if n == 0 then return b.w[0]
+            become g(n - 1, b)
+
+        g(n: u32, b: Big) -> u32
+            if n == 0 then return b.w[39]
+            become f(n - 1, b)
+
+        print(f(1000001, Big([7; 40])))
+        """, "7\n")
+
+@test("an aggregate past 128 bytes made in the frame a become replaces is refused at the call")
+bga_large_fresh_refused()
+    if xvr_no_library() then return
+
+    for arg in ["Big([n; 40])", "c", "w.inner", "[b][0]"]
+        val said = xvr_ran(bga_main("struct Big\n    w: [40]u32\n\nstruct Wrap\n    inner: Big\n\n" +
+                                    "f(n: u32, b: Big, w: Wrap) -> u32\n" +
+                                    "    if n == 0 then return b.w[0]\n    val c = b\n" +
+                                    s"    become g(n - 1, $arg, w)\n\n" +
+                                    "g(n: u32, b: Big, w: Wrap) -> u32 = b.w[0] + n\n\n" +
+                                    "print(f(3, Big([7; 40]), Wrap(Big([7; 40]))))\n"))
+
+        assert(said.contains("too large for registers"), said)
+        assert(said.contains("main.sysl:10"), said)
+        assert(!said.contains("LLVM"), said)
+
+@test("a by-value result with more pieces than the return registers is refused at the become")
+bga_result_too_many_pieces()
+    if xvr_no_library() then return
+
+    // Twelve words in one array, and a struct of nine words.
+    val shapes = [("struct R\n    w: [12]u32\n", "R([1; 12])).w[0]"),
+                  ("struct R\n    w: i64\n    b: i64\n    c: i64\n    d: i64\n    e: i64\n    f: i64\n" +
+                   "    g: i64\n    h: i64\n    i: i64\n", "R(1, 2, 3, 4, 5, 6, 7, 8, 9)).w")]
+
+    for shape in shapes
+        val said = xvr_ran(bga_main(shape.0 + "\nf(n: int, r: R) -> R\n    if n == 0 then return r\n" +
+                                    "    become g(n - 1, r)\n\ng(n: int, r: R) -> R = r\n\n" +
+                                    s"print(f(3, ${shape.1})\n"))
+
+        assert(said.contains("comes back through a pointer its caller supplied"), said)
+        assert(!said.contains("LLVM"), said)
+
+@test("the report's rotation of three twelve-word blocks is refused for its result, not by LLVM")
+bga_rotation_report()
+    if xvr_no_library() then return
+
+    val said = xvr_ran(bga_main(raw"""
+        struct Block
+            words: [12]u32
+
+        combine(a: Block, b: Block, salt: u32) -> Block
+            var out: [12]u32
+            for i in 0..<out.len
+                out[i] = (a.words[i] *% 1664525) +% b.words[11 - i] +% salt
+            Block(out)
+
+        clockwise(n: u32, a: Block, b: Block, c: Block) -> Block
+            if n == 0 then return combine(a, c, b.words[0])
+            become counterclockwise(n - 1, b, c, combine(c, a, n))
+
+        counterclockwise(n: u32, a: Block, b: Block, c: Block) -> Block
+            if n == 0 then return combine(c, a, b.words[11])
+            become clockwise(n - 1, combine(b, c, n), a, b)
+
+        print(clockwise(9, Block([1; 12]), Block([2; 12]), Block([3; 12])).words[0])
+        """))
+
+    assert(said.contains("answers Block, which comes back through a pointer"), said)
+    assert(said.contains("main.sysl:12"), said)
+    assert(!said.contains("LLVM"), said)
