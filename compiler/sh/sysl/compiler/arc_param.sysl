@@ -32,15 +32,17 @@ import sysl.container.{Map, map, Set, set}
 // slot of the frame such values are stored into, where that slot's address too stays in the frame and
 // every store to it is of such a value or a constant. These values hold no count of their own but what
 // their retains took, and each count one took ends at one of their releases -- or at a store of one of
-// them into storage outside the frame, a `return`, or an owning call: a *hand-over*. A value handed over
-// once, with its one retain before it and no release, keeps both (a field write from the binding keeps
-// its own count). Every other retain of a fed value goes, and every release of one.
+// them into storage outside the frame, a `return`, or an owning call: a *hand-over*. The fed values are
+// joined into groups wherever one flows into another (a field read or write, a cast, a select, a kept
+// slot's store and load). A group with a hand-over keeps all its counts, since the count handed on is
+// one of them (a field write from the binding keeps its own count; Richards' worker hands `work` to
+// `queue_packet`). Every retain and release of every other group goes.
 //
-// **Why it is sound.** Each count a fed value takes is given back by a release of a fed value or handed
-// over by a value carrying its own retain; dropping every retain not handed over and every release
-// removes the same number of counts on every path. The object stays alive between them by the
-// caller's count. Anything else a fed value meets -- a value of unknown shape, an inline `asm`, a
-// weak count, a second hand-over -- leaves the function as it was.
+// **Why it is sound.** A group's values reach their object only through one another, so the counts the
+// group takes are the counts it gives back, on every path; dropping all of a group's counts removes as
+// many of one as of the other. The object stays alive between them by the caller's count. Anything else
+// a fed value meets -- a value of unknown shape, a phi, an inline `asm`, a weak count -- leaves the
+// function as it was.
 drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
     if borrowed.is_empty() then return blocks
 
@@ -115,41 +117,83 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
 
     if params.is_empty() then return blocks
 
-    // The fed values, and the slots of the frame they are kept in, to a fixed point.
+    // The fed values, and the slots of the frame they are kept in, to a fixed point. A slot that is also
+    // written with a value holding a count of its own -- a `match` temporary one arm fills from the
+    // parameter and another from the heap -- is mixed: no load of it is fed, and a fed value stored
+    // there is handed over.
     var fed: Set[string] = set()
     var kept: Set[string] = set()
+    var mixed: Set[string] = set()
+    var settled = false
 
-    grew = true
+    while !settled
+        fed = set()
+        kept = set()
+        grew = true
 
-    while grew
-        grew = false
+        while grew
+            grew = false
+
+            for b in blocks
+                for inst in b.instrs
+                    val d = fed_by(inst, roots, params, kept, fed)
+
+                    if d != "" && !fed.has(d)
+                        fed.add(d)
+                        grew = true
+
+                    inst match
+                        InStore(_, v, p, _, _) ->
+                            if fed.has(v_render(v))
+                                roots.get(v_render(p)) match
+                                    Some(r) ->
+                                        if !escaped.has(r) && !params.has(r) && !mixed.has(r) && !kept.has(r)
+                                            kept.add(r)
+                                            grew = true
+                                    None -> ()
+                        _ -> ()
+
+        settled = true
 
         for b in blocks
             for inst in b.instrs
-                val d = fed_by(inst, roots, params, kept, fed)
-
-                if d != "" && !fed.has(d)
-                    fed.add(d)
-                    grew = true
-
                 inst match
-                    InStore(_, v, p, _, _) ->
-                        if fed.has(v_render(v))
-                            roots.get(v_render(p)) match
-                                Some(r) ->
-                                    if !escaped.has(r) && !params.has(r) && !kept.has(r)
-                                        kept.add(r)
-                                        grew = true
-                                None -> ()
+                    InStore(ty, v, p, _, _) ->
+                        val r = roots.get(v_render(p)).unwrap_or("")
+
+                        if kept.has(r) && !scalar_type(ty) && !inert_value(defs, v, fed)
+                            mixed.add(r)
+                            settled = false
                     _ -> ()
 
     if fed.is_empty() then return blocks
 
+    // The fed values joined where one flows into another, through a field read or write, a cast, a
+    // select, or a slot of the frame they are kept in: one group per object reached.
+    var group: Map[string, string] = map()
+
+    for b in blocks
+        for inst in b.instrs
+            val d = fed_by(inst, roots, params, kept, fed)
+
+            if d != ""
+                inst match
+                    InLoad(_, _, p, _, _) -> join(&group, d, roots.get(v_render(p)).unwrap_or(""))
+                    _ ->
+                        for n in fed_uses(inst, fed)
+                            join(&group, d, n)
+
+            inst match
+                InStore(_, v, p, _, _) ->
+                    val r = roots.get(v_render(p)).unwrap_or("")
+
+                    if fed.has(v_render(v)) && kept.has(r) then join(&group, v_render(v), r)
+                _ -> ()
+
     // Every use of a fed value, judged.
-    var retains: Map[string, Buf[string]] = map()
-    var releases: Buf[string] = buf()
-    var handed: Map[string, int] = map()
-    var into_frame: Set[string] = set()
+    var retains: Buf[(string, string)] = buf()
+    var releases: Buf[(string, string)] = buf()
+    var handed: Set[string] = set()
 
     for b in 0..<blocks.len()
         val instrs = blocks[b].instrs
@@ -174,12 +218,9 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
                         if name == "arc.weak_retain" || name == "arc.weak_release" then return blocks
 
                         if release_for(name).is_some()
-                            var list = retains.get(n).unwrap_or(buf())
-
-                            list.push(at)
-                            retains.put(n, list)
+                            retains.push((n, at))
                         else if is_release(name)
-                            releases.push(at)
+                            releases.push((n, at))
                         else
                             return blocks
 
@@ -189,49 +230,29 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
             for n in fed_uses(inst, fed)
                 use_of(inst, n, roots, kept, fed, defs) match
                     UseBorrow -> ()
-                    UseInto -> into_frame.add(n)
-                    UseHand -> handed.put(n, handed.get(n).unwrap_or(0) + 1)
+                    UseInto -> ()
+                    UseHand -> handed.add(group_of(group, n))
                     UseUnknown -> return blocks
 
         blocks[b].terminator match
             Some(t) ->
                 for n in fed_uses(t, fed)
                     t match
-                        InRet(_, _) -> handed.put(n, handed.get(n).unwrap_or(0) + 1)
+                        InRet(_, _) -> handed.add(group_of(group, n))
                         InCondBr(_, _, _) -> ()
                         InSwitch(_, _, _, _) -> ()
                         _ -> return blocks
             None -> ()
 
+    // A group with a hand-over keeps every count it takes and gives back, as it was: the count handed
+    // on is one of them. Every other group's counts go.
     var dropped: Set[string] = set()
-    var released: Set[string] = set()
 
-    for at in releases
-        released.add(at)
+    for (n, at) in retains
+        if !handed.has(group_of(group, n)) then dropped.add(at)
 
-    // A value handed over keeps the one retain before it, and nothing of it may be given back.
-    for (n, count) in handed
-        val list = retains.get(n).unwrap_or(buf())
-
-        if count != 1 || list.len() != 1 || into_frame.has(n) then return blocks
-
-    for (n, list) in retains
-        if !handed.has(n)
-            for at in list
-                dropped.add(at)
-
-    for at in releases
-        dropped.add(at)
-
-    // A release of a value handed over would be giving back the count the hand-over took.
-    for b in 0..<blocks.len()
-        val instrs = blocks[b].instrs
-
-        for i in 0..<instrs.len()
-            if released.has(s"$b:$i")
-                val (_, v) = arc_call_of(instrs[i]).unwrap()
-
-                if handed.has(v_render(v)) then return blocks
+    for (n, at) in releases
+        if !handed.has(group_of(group, n)) then dropped.add(at)
 
     if dropped.is_empty() then return blocks
 
@@ -248,6 +269,23 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string]) -> Buf[IrBlock]
 
     out
 end drop_param_shares
+
+// The group `n` belongs to: the name its joins lead to.
+private group_of(group: Map[string, string], n: string) -> string
+    var at = n
+
+    loop
+        group.get(at) match
+            Some(next) -> at = next
+            None -> return at
+end group_of
+
+// Puts the groups of `a` and `b` together.
+private join(group: *Map[string, string], a: string, b: string)
+    val ra = group_of(*group, a)
+    val rb = group_of(*group, b)
+
+    if ra != rb then group.put(ra, rb)
 
 // How a fed value is used by an instruction other than a count's own retain or release.
 private enum ParamUse
