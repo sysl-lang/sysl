@@ -280,6 +280,30 @@ the literal — `300` handed to a `u8` — fixes nothing either, and is refused 
 `int` written. An integer literal is fixed at a float type where it holds the value exactly. A use
 inside a closure or a nested function is a use like any other.
 
+**A branch is read as the literal would be**: an `if` or `match` arm that is only such a binding is
+read at its sibling's type, as a `0` there is, and that reading fixes it. In `if c then i else n`
+with `n` a `usize`, `i` is a `usize`, in either arm, an `elif` chain or a nested `if`. A binding an
+earlier use already fixed is not open any more, and its branch meets its sibling as it would with
+that type written. The same holds for the variable of a `for` over a literal range, here `write_at`,
+fixed by the arm opposite `length` once `model(w, length)` has fixed `length`:
+
+```sysl
+model(at: usize, length: usize) -> usize = at + length
+
+var total: usize = 0
+
+for write_at in 0..<13
+    for length in 0..<13
+        val w = if length % 2 == 0 then write_at else length
+        total += model(w, length)
+
+print(total)
+```
+
+```output
+2028
+```
+
 **A generic call reads such a binding as it reads the literal itself**, as Rust's integer variables
 unify: it decides no type parameter while an argument with a type of its own is there, and is fixed
 at the parameter the call arrives at. In `pick(k, b)` with `b` a `u8`, the call is a `u8` call, in

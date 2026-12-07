@@ -2429,7 +2429,7 @@ end trial
 // cannot have rebound it (`branch_scope`).
 private guesses(cx: &Analyzer, e: Expr, open: Option[Buf[string]]) -> bool
     if is_literal(e) || typed_by_position(cx, e) || every_branch_guesses(cx, e, open) then return true
-    if untyped_name(cx, e, open) then return true
+    if untyped_name(cx, e, open) || open_name_read(cx, e, open) then return true
 
     *e.kind match
         Tuple(parts) -> all_guess(cx, parts, open)
@@ -2460,6 +2460,23 @@ private untyped_name(cx: &Analyzer, e: Expr, open: Option[Buf[string]]) -> bool
 
     untyped_const_read(cx, e) || char_const_read(cx, e)
 end untyped_name
+
+// Whether an expression names a binding still waiting for its first use to fix its type -- a
+// literal binding or a counted `for`'s variable (`var_first_use.sysl`) -- that the scope around it
+// has not rebound. **Such a name guesses as the literal it stands for does**, so a branch reading it
+// is read at its sibling's type, and that reading is the use that fixes it: in `if c then i else n`
+// with `n` a `usize`, `i` is a `usize`.
+private open_name_read(cx: &Analyzer, e: Expr, open: Option[Buf[string]]) -> bool
+    if open.is_none() then return false
+
+    *e.kind match
+        Ident(name) ->
+            for bound in open.unwrap()
+                if bound == name then return false
+        _ -> return false
+
+    open_scalar(cx, e)
+end open_name_read
 
 // The name a read of a value or of a module's member starts from: `N` in `N`, `m` in `m.N`.
 private root_name(e: Expr) -> Option[string] = *e.kind match
