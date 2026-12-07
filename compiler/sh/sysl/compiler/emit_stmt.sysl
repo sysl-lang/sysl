@@ -788,6 +788,8 @@ private tail_jump_holds(e: *Emit, name: string, args: Buf[TExpr]) -> bool
 
         if seen.yes then return false
 
+        if e.layout.indirect(ty) && !jump_reads_caller_storage(e, args[k], written_by(args)) then return false
+
     for item in e.temps
         if drops(&e.untouched, item.1) then return false
 
@@ -799,6 +801,14 @@ end tail_jump_holds
 
 private struct DropSeen
     yes: bool
+
+// Whether a large argument crosses as the address of storage a frame above this one holds: a
+// parameter read where its caller put it (`borrowing.sysl`'s `reads_in_place`) and lent on as it
+// stands, with no snapshot of this frame's (`emit_expr.sysl`'s `guaranteed_arg`). Any other address is
+// this frame's, which a jump gives up before the callee reads it.
+private jump_reads_caller_storage(e: *Emit, arg: TExpr, written: Set[string]) -> bool = *arg.kind match
+    TLoad(name, _) -> e.in_place.has(e.self_name + "\n" + name) && held_unless(e, arg, written)
+    _ -> false
 
 // `call` made with the `become`'s order -- arguments, then the frame let go of, then the call and its
 // `ret` -- with `musttail` where `must` says.
@@ -817,6 +827,13 @@ private gen_tail_jump(e: *Emit, call: TExpr, must: bool)
             var values: Buf[Val] = buf()
 
             for arg in args
+                // What `become_refusal` cannot see from the tree -- an address taken for a `*fn`, a
+                // view into the parameter, a promotion -- still copies it into this frame.
+                if must && e.layout.indirect(texpr_type(arg)) && !jump_reads_caller_storage(e, arg, written)
+                    gap_here(e, "a 'become' passing on a large parameter this function keeps a copy of " +
+                             "in its own frame")
+                    return
+
                 val v = guaranteed_arg(e, arg, "", written)
 
                 values.push(v)
@@ -848,6 +865,11 @@ private gen_tail_jump(e: *Emit, call: TExpr, must: bool)
             val written = written_by(args)
 
             for arg in args
+                if e.layout.indirect(texpr_type(arg)) && !jump_reads_caller_storage(e, arg, written)
+                    gap_here(e, "a 'become' passing on a large parameter this function keeps a copy of " +
+                             "in its own frame")
+                    return
+
                 arg_value(e, arg, &arg_vals, written)
 
             what = sysl_result_form(e, cty)

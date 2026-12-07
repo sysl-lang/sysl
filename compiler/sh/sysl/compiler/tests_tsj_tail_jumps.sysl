@@ -72,21 +72,26 @@ private tsj_everywhere(text: string, want: string)
     for level in [DefaultOptimization, "2"]
         assert_eq(tsj_ran(replace_all(text, "DEPTH", "1000001"), level), want)
 
-// The function named, from its `define` line up to the brace that closes it.
+// The function named and its owned entry (`name$$sysl.owned`), each from its `define` line up to the
+// brace that closes it; there must be at least one.
 private tsj_define(out: string, name: string) -> string
     var said = str_builder()
     var inside = false
+    var found = false
 
     for line in lines_of(out)
-        if !inside && line.starts_with("define") && mentions_as_written(line, name)
+        if !inside && line.starts_with("define") &&
+           (mentions_as_written(line, name) || line.contains("@" + name + "$$sysl.owned(")) then
             inside = true
+            found = true
 
         if inside
-            if line == "}" then return said.finish()
+            if line == "}" then inside = false
 
             said.push(line)
             said.push("\n")
 
+    assert(found, s"no define of $name")
     said.finish()
 end tsj_define
 
@@ -120,9 +125,19 @@ tsj_ping_pong_ir()
     val ir = xvr_ir(tsj_main(replace_all(tsj_ping_pong(), "DEPTH", "3")))
     val pong = tsj_define(ir, "pong")
 
-    assert(pong.contains("  call void @arc.release_maybe(ptr %t29)\n" +
-                         "  %t30 = tail call i32 @ping$$sysl.owned(i32 %t26, { ptr, ptr, i64 } %t27)\n" +
-                         "  ret i32 %t30\n"), pong)
+    val seen = lines_of(pong)
+
+    assert(seen.len() > 2, ir)
+
+    var jumps = 0
+
+    for i in 1..<seen.len() - 1
+        if seen[i].contains(" = tail call i32 @ping$$sysl.owned(i32 ")
+            jumps += 1
+            assert(seen[i - 1].starts_with("  call void @arc.release"), pong)
+            assert(seen[i + 1].starts_with("  ret i32 %"), pong)
+
+    assert_eq(jumps, 1)
     assert(!pong.contains("musttail"), pong)
 end tsj_ping_pong_ir
 
@@ -294,3 +309,60 @@ tsj_view_keeps_call()
 
     assert(!vf.contains("tail call"), vf)
 end tsj_view_keeps_call
+
+// A large parameter crosses as an address. Passed on as it arrived it is the caller's storage, unless
+// the function copies it into its frame -- it calls itself last, so the next round's arguments are
+// stored in its slots -- and then the address is this frame's: the call to the other function stays a
+// call, or the callee reads storage the jump gave up (which once faulted the compiler itself).
+private tsj_large_param(call: string) -> string = replace_all(tsj_large_param_text(), "CALL", call)
+
+private tsj_large_param_text() -> string = raw"""
+    struct Big
+        a: string
+        b: string
+        d: int
+        e: [40]int
+
+    @noinline
+    f(p: Big, n: int) -> int
+        if n <= 0 then return int(p.a.len) + p.d
+        if n % 3 == 0 then return f(p, n - 1)
+        CALL g(p, n - 1)
+
+    @noinline
+    g(p: Big, n: int) -> int
+        if n <= 0 then return int(p.b.len) + p.e[39]
+        var junk: [64]int = [0; 64]
+        for i in 0..<64
+            junk[i] = n * 1000 + i
+        if junk[3] == 7 then return 0
+        return f(p, n - 1)
+
+    main()
+        val k = 7
+        print(f(Big(s"aa$k", s"b$k", k, [5; 40]), 20))
+    """
+
+@test("a large parameter a self-jumping function copied into its frame is passed by a call, not a jump")
+tsj_large_param_copied_stays_call()
+    if xvr_no_library() then return
+
+    val text = tsj_large_param("return")
+
+    for level in ["0", DefaultOptimization, "2"]
+        assert_eq(tsj_ran(text, level), "10\n")
+
+    val f = tsj_define(xvr_ir(tsj_main(text)), "f")
+
+    assert(!f.contains("tail call"), f)
+end tsj_large_param_copied_stays_call
+
+@test("a become passing on a large parameter a self-jumping function copied into its frame is refused")
+tsj_large_param_copied_become_refused()
+    if xvr_no_library() then return
+
+    val said = xvr_ran(tsj_main(tsj_large_param("become")))
+
+    assert(said.contains("this function copies its parameter into its own frame"), said)
+    assert(said.contains("main.sysl:11"), said)
+    assert(!said.contains("LLVM"), said)
