@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.Buf
+import sysl.container.{Map, Set}
 
 // **A field reached through a `&sync T` is read-only** (`reference/memory.md § &sync T, *T and []T`).
 // Every thread holding the reference reaches the same object at once, so an ordinary store races
@@ -22,8 +23,38 @@ import sysl.buf.Buf
 
 // What a write to `t` is refused for, or nothing: the `&sync` type it is reached through, and the
 // struct whose declaration would carry the promise.
-sync_write_refusal(cx: &Analyzer, t: TExpr) -> Option[(Type, Type)]
-    if exempt_from_sync(texpr_type(t)) then return None
+sync_write_refusal(cx: &Analyzer, t: TExpr) -> Option[(Type, Type)] = sync_reach(Some(cx), None, t) match
+    ThroughSync(through, owner) -> Some((through, owner))
+    _ -> None
+
+// What the walk out of a written place met before it reached storage held by address.
+enum SyncReach
+    // Nothing shared: the place is a value's own, past a plain reference or a raw pointer, or
+    // synchronised by its declaration.
+    Unshared
+
+    // A `&sync` -- the reference's type, and the struct whose declaration would carry the promise.
+    ThroughSync(through: Type, owner: Type)
+
+    // One of the raw pointers the walk was asked about (`RootedWalk`).
+    ThroughRoot
+end SyncReach
+
+// **The walk over a typed body after the analyzer has finished with it** (`sync_objects.sysl`): the
+// `ref`s the body bound, which the analyzer's locals answered while it ran, and the raw pointers whose
+// pointee is shared -- the receiver of a member reached through a shared trait object, a local bound
+// to one, and in a closure's body a capture holding one (`fields`, keyed `<self>#<field index>`). A
+// `-> ref T` member's call is not substituted there, so a write through one handed a root is through
+// the root.
+struct RootedWalk
+    refs: Map[string, TExpr]
+    roots: Set[string]
+    fields: Set[string]
+
+// The walk itself: with the analyzer, every `ref` and `-> ref T` call is followed to the place it
+// stands for; with a `RootedWalk`, a step through one of its roots is answered `ThroughRoot`.
+sync_reach(cx: Option[&Analyzer], w: Option[&RootedWalk], t: TExpr) -> SyncReach
+    if exempt_from_sync(texpr_type(t)) then return Unshared
 
     var cur = t
 
@@ -34,36 +65,88 @@ sync_write_refusal(cx: &Analyzer, t: TExpr) -> Option[(Type, Type)]
                 val own = underlying(pointee(rt).unwrap_or(rt))
 
                 if exempt_from_sync(fty) || promised_share(own) || guarded_field(own, idx) then
-                    return None
+                    return Unshared
 
-                if is_sync_ref(rt) then return Some((rt, own))
+                if is_sync_ref(rt) then return ThroughSync(rt, own)
+                if is_root(w, recv) then return ThroughRoot
 
                 *recv.kind match
-                    TDeref(op, _) -> if ref_call_place(cx, recv).is_none()
-                        return if is_sync_ref(texpr_type(op)) then Some((texpr_type(op), own)) else None
+                    TDeref(op, _) -> if followed(cx, recv).is_none()
+                        if is_sync_ref(texpr_type(op)) then return ThroughSync(texpr_type(op), own)
+
+                        return if is_root(w, op) then ThroughRoot else Unshared
                     _ -> ()
 
-                if holds_address(rt) then return None
+                if holds_address(rt) then return Unshared
 
                 cur = recv
             TIndex(recv, _, _) ->
                 val rt = texpr_type(recv)
 
-                if is_sync_ref(rt) then return Some((rt, underlying(pointee(rt).unwrap_or(rt))))
-                if !owns_elements(rt) then return None
+                if is_sync_ref(rt) then return ThroughSync(rt, underlying(pointee(rt).unwrap_or(rt)))
+                if is_root(w, recv) then return ThroughRoot
+                if !owns_elements(rt) then return Unshared
 
                 cur = recv
-            TDeref(op, _) -> ref_call_place(cx, cur) match
+            TDeref(op, _) -> followed(cx, cur) match
                 Some(v) -> cur = v
                 None ->
                     val ot = texpr_type(op)
 
-                    return if is_sync_ref(ot) then Some((ot, underlying(pointee(ot).unwrap_or(ot)))) else None
-            TLoad(name, _) -> ref_place(cx, name) match
+                    if is_sync_ref(ot) then return ThroughSync(ot, underlying(pointee(ot).unwrap_or(ot)))
+
+                    return if is_root(w, op) then ThroughRoot else Unshared
+            TLoad(name, _) -> ref_named(cx, w, name) match
                 Some(p) -> cur = p
-                None -> return None
-            _ -> return None
-end sync_write_refusal
+                None -> return Unshared
+            _ -> return Unshared
+end sync_reach
+
+// Whether `e` is one of the walk's roots: the pointer itself, the address of a place reached through
+// it, or what a `-> ref T` member answers when it is handed one.
+is_root(w: Option[&RootedWalk], e: TExpr) -> bool
+    if w.is_none() then return false
+
+    val rw = w.unwrap()
+
+    *e.kind match
+        TLoad(name, _) -> rw.roots.has(name)
+        TField(recv, idx, _) -> captured_root(rw, recv, idx)
+        TAddrOf(place, _) -> sync_reach(None, w, place) match
+            ThroughRoot -> true
+            _ -> false
+        TCall(_, args, ty, _) ->
+            repr(ty) match
+                Ptr(_, _, _) -> ()
+                _ -> return false
+
+            for arg in args
+                if is_root(w, arg) then return true
+
+            false
+        _ -> false
+end is_root
+
+// A closure body's read of one of its captures, `self.<field>`, where that capture holds a root.
+private captured_root(rw: &RootedWalk, recv: TExpr, idx: int) -> bool
+    val holder = *recv.kind match
+        TDeref(op, _) -> op
+        _ -> recv
+
+    *holder.kind match
+        TLoad(name, _) -> rw.fields.has(s"$name#$idx")
+        _ -> false
+end captured_root
+
+private followed(cx: Option[&Analyzer], t: TExpr) -> Option[TExpr] = cx match
+    Some(c) -> ref_call_place(c, t)
+    None -> None
+
+private ref_named(cx: Option[&Analyzer], w: Option[&RootedWalk], name: string) -> Option[TExpr] = cx match
+    Some(c) -> ref_place(c, name)
+    None -> w match
+        Some(rw) -> rw.refs.get(name)
+        None -> None
 
 // Whether the elements a view of `t` would see are reached through a `&sync`, so the view is a
 // `[]const T`: an array field of a shared object, or a `&sync [N]T` itself. An array of `Atomic`s, or
@@ -128,7 +211,7 @@ end sync_write_message
 //
 // **A struct made only of such fields is one too** -- a latch of two `Atomic`s, a lock and a `Condvar`
 // -- since every write its members can make goes through one of them. An array of them is as well.
-private exempt_from_sync(t: Type) -> bool = underlying(t) match
+exempt_from_sync(t: Type) -> bool = underlying(t) match
     Struct(d) ->
         if qualified_name(d.base) == "sysl.sync.Atomic" || !d.guarded.is_empty() ||
            holds_string(d.promised, "Share") then return true

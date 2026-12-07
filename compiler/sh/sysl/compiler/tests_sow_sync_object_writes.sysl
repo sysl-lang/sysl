@@ -1,0 +1,572 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.replace_all
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **Through a shared trait object, a `*self` receiver is a `&sync`** (`sync_objects.sysl`,
+// `reference/traits.md § A *sync Trait crosses`). A `*sync Trait` or a `&sync Trait` may be held in two
+// domains at once, so a `*self` member reached through one writes the one value it was taken of from
+// both: each slot of the table is asked, where the value is erased, what a `&sync T` asks of a write.
+//
+// The axes. The write: a plain field, a field of a field, a member called on the receiver or on a
+// field of it, a helper handed the pointer, a `ref` bound to a field, a write through a `-> ref T`
+// member, a whole-object store, a writable view of an array field, the receiver let out into a
+// closure or a binding. What makes it safe: an `Atomic` field, a `Mutex` field, a `@guards` field, a
+// type promising `@unchecked(Share)`, a type made only of atomics, a raw pointer field (the raw tier),
+// a member that only reads (by value or through the receiver, a `-> ref T` member read). Where the
+// slot comes from: the impl's own member, one never called, a default member of the trait, a generic
+// impl at its instance, an erasure inside a generic at each instance. The object: `*sync Trait`,
+// `&sync Trait`, module storage, and `*Trait` and `&Trait`, which stay as they were.
+//
+// Skipped: bare metal (the refusal is analysis, before any target is asked); a closure erased into a
+// `*sync Fn`, whose captures are asked where it is erased (`tests_psf_sync_pointer_fn`).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private sow_message(member: string, want: string, said: string, owner: string) -> string =
+    s"'$member' takes '*self' and is called through a '$want', and $said a field reached through " +
+    s"a '$want', which is read-only: every thread holding the reference may reach it at once, and a " +
+    "plain write would race theirs. Make the field an 'Atomic', name it in a '@guards' (the field is " +
+    "then private, so only the type's own members write it, and they must take the lock, which is not " +
+    s"checked), or write '@unchecked(Share)' above '$owner' where its writes are synchronised another way"
+
+// Refused once, saying each of `parts`.
+private sow_refused(text: string, parts: []const string)
+    if !azd_ready() then return
+
+    val said = azd_err(text)
+
+    assert(said.contains("error:"), s"it was accepted:\n$text")
+    assert_eq(said.count_of("error:"), 1)
+
+    for part in parts
+        assert(said.contains(part), s"$part\n--- in ---\n$said")
+end sow_refused
+
+private sow_accepted(text: string)
+    if !azd_ready() then return
+
+    assert_eq(azd_err(text), "")
+
+// What the program printed.
+private sow_run(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-sow").unwrap(), "//", "/")
+
+    write_text(s"$root/package.hocon", "").unwrap()
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: $said"
+        Ok(_) -> ()
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> "the program that was built could not be run"
+        Ok(o) -> o.text
+end sow_run
+
+// A trait whose one member takes `*self`, and a `main` handing a `*sync Bump` of `c` to two threads.
+private val sow_bump: string = raw"""
+    import sysl.threads.scope
+
+    trait Bump
+        bump(*self)
+
+    """
+
+private sow_main(make: string) -> string =
+    s"\nmain()\n    var c = $make\n    val p: *sync Bump = &c\n\n    scope((s) ->\n" +
+    "        s.spawn(() -> for i in 0..<1000 do p.bump())\n" +
+    "        s.spawn(() -> for i in 0..<1000 do p.bump()))\n    print(\"done\")\n"
+
+// `text` with its `BODY` replaced by `body`.
+private sow_with(text: string, body: string) -> string = replace_all(text, "BODY", body)
+
+// -- the probe: a plain field written through the receiver --------------------------------------------
+
+@test("a '*self' member writing a plain field is refused where the value is erased into a '*sync Trait'")
+sow_plain_field()
+    sow_refused(sow_bump + raw"""
+        struct Cell
+            n: int
+
+        impl Bump for Cell
+            bump(*self) = self.n += 1
+        """ + sow_main("Cell(0)"),
+        [sow_message("Cell.bump", "*sync Bump", "the '+=' on line 10 of 'main.sysl' writes", "Cell"),
+         "val p: *sync Bump = &c"])
+end sow_plain_field
+
+@test("each form of write is refused: '=', '++', a whole-object store, a writable view of an array field")
+sow_each_write_form()
+    for body in [" = self.n = 2", "\n        self.n++", " = *self = Cell(0, [0; 2])", " = fill(self.xs[..])"]
+        sow_refused(sow_with(sow_bump + raw"""
+            fill(v: []int) = v[0] = 1
+
+            struct Cell
+                n: int
+                xs: [2]int
+
+            impl Bump for Cell
+                bump(*self)BODY
+            """, body) + sow_main("Cell(0, [0; 2])"),
+            ["'Cell.bump' takes '*self' and is called through a '*sync Bump'", "above 'Cell'"])
+end sow_each_write_form
+
+@test("the cured counter: two threads of 'add's on an 'Atomic' field through a '*sync Trait' give exactly 200000")
+sow_cured_counter_runs()
+    if !azd_ready() then return
+
+    assert_eq(sow_run(raw"""
+        import sysl.sync.Atomic
+        import sysl.threads.scope
+
+        trait Bump
+            bump(*self)
+
+        struct Cell
+            n: Atomic[int]
+
+        impl Bump for Cell
+            bump(*self)
+                self.n.add(1)
+
+        main()
+            var c = Cell(Atomic(0))
+            val p: *sync Bump = &c
+
+            scope((s) ->
+                s.spawn(() -> for i in 0..<100000 do p.bump())
+                s.spawn(() -> for i in 0..<100000 do p.bump()))
+            print(c.n.load())
+        """), "200000\n")
+end sow_cured_counter_runs
+
+// -- writes the receiver is handed on to ---------------------------------------------------------------
+
+@test("a write made by a member the slot calls on its receiver is refused, naming the member")
+sow_write_via_member()
+    sow_refused(sow_bump + raw"""
+        struct Cell
+            n: int
+
+        impl Cell
+            twice(*self) = self.n += 2
+
+        impl Bump for Cell
+            bump(*self) = self.twice()
+        """ + sow_main("Cell(0)"),
+        ["'Cell.bump' takes '*self'", "through 'Cell.twice' the '+=' on line"])
+end sow_write_via_member
+
+@test("a write made by a helper handed the receiver is refused, through every helper on the way")
+sow_write_via_helper()
+    sow_refused(sow_bump + raw"""
+        struct Cell
+            n: int
+
+        set(c: *Cell) = c.n = 3
+        relay(c: *Cell) = set(c)
+
+        impl Bump for Cell
+            bump(*self) = relay(self)
+        """ + sow_main("Cell(0)"),
+        ["through 'relay', then 'set' the '=' on line"])
+end sow_write_via_helper
+
+@test("a write to a field of a field is refused, and so is a member called on the inner field")
+sow_field_of_field()
+    for body in ["self.inner.k = 2", "self.inner.poke()"]
+        sow_refused(sow_with(sow_bump + raw"""
+            struct Inner
+                k: int
+
+            impl Inner
+                poke(*self) = self.k += 1
+
+            struct Cell
+                n: int
+                inner: Inner
+
+            impl Bump for Cell
+                bump(*self) = BODY
+            """, body) + sow_main("Cell(0, Inner(0))"),
+            ["'Cell.bump' takes '*self'", "above 'Cell'"])
+end sow_field_of_field
+
+@test("a 'ref' bound to a field and a '-> ref T' member's place are the field, and writing them is refused")
+sow_ref_and_ref_member()
+    for body in ["\n        ref r = self.n\n        r = 5", "\n        self.at() = 4"]
+        sow_refused(sow_with(sow_bump + raw"""
+            struct Cell
+                n: int
+
+            impl Cell
+                at(*self) -> ref int = self.n
+
+            impl Bump for Cell
+                bump(*self)BODY
+            """, body) + sow_main("Cell(0)"),
+            ["'Cell.bump' takes '*self'", "writes a field reached through a '*sync Bump'"])
+end sow_ref_and_ref_member
+
+@test("a receiver stored into a place the walk does not follow is answered as a write")
+sow_receiver_escapes()
+    sow_refused(sow_bump + raw"""
+        struct Cell
+            n: int
+
+        struct Holder
+            p: *Cell
+
+        impl Bump for Cell
+            bump(*self)
+                val h = Holder(self)
+                print(h.p.n)
+        """ + sow_main("Cell(0)"),
+        ["lets the address of its receiver go where the compiler cannot follow what is written " +
+         "through it, so it may write a field reached through a '*sync Bump'"])
+end sow_receiver_escapes
+
+@test("a local bound to the receiver, or to an address through it, is the receiver: its writes are refused")
+sow_receiver_bound()
+    for body in ["\n        val q = self\n        q.n = 1", "\n        val q = &self.inner\n        q.k += 1",
+                 "\n        var q = self\n        val r = q\n        r.n++"]
+        sow_refused(sow_with(sow_bump + raw"""
+            struct Inner
+                k: int
+
+            struct Cell
+                n: int
+                inner: Inner
+
+            impl Bump for Cell
+                bump(*self)BODY
+            """, body) + sow_main("Cell(0, Inner(0))"),
+            ["'Cell.bump' takes '*self' and is called through a '*sync Bump', and the ",
+             "writes a field reached through a '*sync Bump'"])
+end sow_receiver_bound
+
+@test("a closure capturing the receiver is followed into its body: a write there is refused, naming the closure")
+sow_receiver_captured_writes()
+    for body in ["\n        val f = () -> self.n += 1\n        f()",
+                 "\n        val q = self\n        self.log.with((v) -> q.n = *v)",
+                 "\n        val f = () ->\n            val g = () -> self.n += 1\n            g()\n        f()",
+                 "\n        self.log.with((v) -> bump_cell(self))"]
+        sow_refused(sow_with(sow_bump + raw"""
+            import sysl.threads.Mutex
+
+            struct Cell
+                n: int
+                log: Mutex[int]
+
+            bump_cell(c: *Cell) = c.n += 1
+
+            impl Bump for Cell
+                bump(*self)BODY
+            """, body) + sow_main("Cell(0, Mutex.new(0))"),
+            ["'Cell.bump' takes '*self' and is called through a '*sync Bump', and through the closure on line ",
+             "writes a field reached through a '*sync Bump'"])
+end sow_receiver_captured_writes
+
+@test("a closure or a local that only reads through the receiver crosses, the 'Mutex.with' body above all")
+sow_receiver_captured_reads()
+    sow_accepted(sow_bump + raw"""
+        import sysl.threads.Mutex
+
+        struct Cell
+            id: int
+            log: Mutex[int]
+
+        next(c: *Cell, v: *int) = *v += c.id
+
+        impl Bump for Cell
+            bump(*self)
+                val q = self
+                val f = () -> q.id + self.id
+                self.log.with((v) -> next(self, v))
+                self.log.with((v) ->
+                    val g = () -> *v += self.id
+                    g())
+                if f() < 0 then print(q.id)
+        """ + sow_main("Cell(1, Mutex.new(0))"))
+end sow_receiver_captured_reads
+
+// -- what stays accepted -------------------------------------------------------------------------------
+
+@test("a member that only reads, through the receiver or by value or through a '-> ref T' member, crosses")
+sow_reads_accepted()
+    sow_accepted(sow_bump + raw"""
+        struct Cell
+            n: int
+            m: int
+
+        impl Cell
+            at(*self) -> ref int = self.n
+            sum(self) -> int = self.n + self.m
+            peek(*self) -> int = self.m
+
+        show(c: *Cell) = print(c.n)
+
+        impl Bump for Cell
+            bump(*self)
+                val k = self.n + self.at() + self.sum() + self.peek()
+                show(self)
+                if k < 0 then print(k)
+        """ + sow_main("Cell(0, 1)"))
+end sow_reads_accepted
+
+@test("a write through an 'Atomic' or a 'Mutex' field crosses, beside plain fields that are only read")
+sow_synchronised_fields_accepted()
+    sow_accepted(sow_bump + raw"""
+        import sysl.sync.Atomic
+        import sysl.threads.Mutex
+
+        struct Cell
+            id: int
+            hits: Atomic[int]
+            log: Mutex[int]
+
+        impl Bump for Cell
+            bump(*self)
+                self.hits.add(self.id)
+                self.log.with((v) -> *v += 1)
+        """ + sow_main("Cell(1, Atomic(0), Mutex.new(0))"))
+end sow_synchronised_fields_accepted
+
+@test("a '@guards' field, an '@unchecked(Share)' type and a type made only of atomics cross as a '&sync' does")
+sow_declared_synchronisation_accepted()
+    sow_accepted(sow_bump + raw"""
+        import sysl.sync.{Atomic, SpinLock}
+
+        @guards(n)
+        struct Guarded
+            lock: SpinLock
+            private n: int
+
+        impl Bump for Guarded
+            bump(*self)
+                self.lock.lock()
+                self.n += 1
+                self.lock.unlock()
+
+        @unchecked(Share)
+        struct Promised
+            n: int
+
+        impl Bump for Promised
+            bump(*self) = self.n += 1
+
+        struct Latch
+            a: Atomic[int]
+            b: Atomic[int]
+
+        impl Bump for Latch
+            bump(*self) = self.a.store(self.b.load())
+
+        main()
+            var g = Guarded(SpinLock(0), 0)
+            var p = Promised(0)
+            var l = Latch(Atomic(0), Atomic(0))
+            val all: [3]*sync Bump = [&g, &p, &l]
+
+            for o in all
+                o.bump()
+            print("done")
+        """)
+end sow_declared_synchronisation_accepted
+
+@test("a write through a raw pointer field is the raw tier, as it is through a '&sync'")
+sow_raw_pointer_field_accepted()
+    sow_accepted(sow_bump + raw"""
+        var spare = 0
+
+        struct Cell
+            p: *int
+
+        impl Bump for Cell
+            bump(*self) = *self.p += 1
+        """ + sow_main("Cell(&spare)"))
+end sow_raw_pointer_field_accepted
+
+// -- where the slot comes from --------------------------------------------------------------------------
+
+@test("a member never called is still a slot of the table, and is refused")
+sow_uncalled_member()
+    sow_refused(raw"""
+        trait Shape
+            area(self) -> int
+            grow(*self)
+
+        struct Sq
+            w: int
+
+        impl Shape for Sq
+            area(self) -> int = self.w * self.w
+            grow(*self) = self.w += 1
+
+        main()
+            var s = Sq(2)
+            val p: *sync Shape = &s
+
+            print(p.area())
+        """, ["'Sq.grow' takes '*self' and is called through a '*sync Shape'"])
+end sow_uncalled_member
+
+@test("a default member of the trait is a slot, and what it writes is refused")
+sow_default_member()
+    sow_refused(raw"""
+        touch[T](p: *T) = *p = *p
+
+        trait Reset
+            level(self) -> int
+            reset(*self) = touch(self)
+
+        struct Cell
+            n: int
+
+        impl Reset for Cell
+            level(self) -> int = self.n
+
+        main()
+            var c = Cell(3)
+            val p: *sync Reset = &c
+
+            p.reset()
+        """, ["takes '*self' and is called through a '*sync Reset'", "through 'touch", "above 'Cell'"])
+
+    sow_accepted(raw"""
+        trait Show
+            level(self) -> int
+            show(*self) = print(self.level())
+
+        struct Cell
+            n: int
+
+        impl Show for Cell
+            level(self) -> int = self.n
+
+        main()
+            var c = Cell(3)
+            val p: *sync Show = &c
+
+            p.show()
+        """)
+end sow_default_member
+
+@test("a generic impl is asked at the instance its table was made for")
+sow_generic_impl()
+    val text = sow_bump + raw"""
+        struct Holder[T]
+            item: T
+            n: int
+
+        impl[T] Bump for Holder[T]
+            bump(*self) = self.n += 1
+        """ + sow_main("Holder(true, 0)")
+
+    sow_refused(text, ["takes '*self' and is called through a '*sync Bump'", "above 'Holder[bool]'"])
+end sow_generic_impl
+
+@test("an erasure inside a generic is asked at each instance: refused for the writer, accepted for the reader")
+sow_generic_erasure()
+    val shapes = raw"""
+        import sysl.sync.Atomic
+
+        trait Bump
+            bump(*self)
+
+        struct Plain
+            n: int
+
+        impl Bump for Plain
+            bump(*self) = self.n += 1
+
+        struct Counted
+            n: Atomic[int]
+
+        impl Bump for Counted
+            bump(*self)
+                self.n.add(1)
+
+        share[P: Bump](p: *P) -> *sync Bump = p
+
+        """
+
+    sow_accepted(shapes + raw"""
+        main()
+            var c = Counted(Atomic(0))
+            share(&c).bump()
+            print(c.n.load())
+        """)
+    sow_refused(shapes + raw"""
+        main()
+            var c = Plain(0)
+            share(&c).bump()
+            print(c.n)
+        """, ["'Plain.bump' takes '*self' and is called through a '*sync Bump'"])
+end sow_generic_erasure
+
+// -- the objects ---------------------------------------------------------------------------------------
+
+@test("a '&sync Trait' is asked the same question, and module storage holding a '*sync Trait' too")
+sow_counted_and_module_objects()
+    val cell = raw"""
+        trait Bump
+            bump(*self)
+
+        struct Cell
+            n: int
+
+        impl Bump for Cell
+            bump(*self) = self.n += 1
+
+        """
+
+    sow_refused(cell + raw"""
+        main()
+            val p: &sync Bump = Cell(0)
+            p.bump()
+        """, [sow_message("Cell.bump", "&sync Bump", "the '+=' on line 8 of 'main.sysl' writes", "Cell")])
+    sow_refused(cell + raw"""
+        var big = Cell(0)
+        val shared: *sync Bump = &big
+
+        main()
+            shared.bump()
+        """, ["'Cell.bump' takes '*self' and is called through a '*sync Bump'"])
+end sow_counted_and_module_objects
+
+@test("a '*Trait' and a '&Trait' stay in their domain and are not asked")
+sow_unshared_objects_unaffected()
+    sow_accepted(raw"""
+        trait Bump
+            bump(*self)
+
+        struct Cell
+            n: int
+
+        impl Bump for Cell
+            bump(*self) = self.n += 1
+
+        main()
+            var c = Cell(0)
+            val p: *Bump = &c
+            val r: &Bump = Cell(0)
+
+            p.bump()
+            r.bump()
+            print(c.n)
+        """)
+end sow_unshared_objects_unaffected
