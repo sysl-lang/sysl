@@ -534,6 +534,27 @@ level -1
 level 0.75
 ```
 
+**Every fixed-point type is a `Display` and a `Debug`**, so a `[T: Display]` bound and a `&Display`
+take one, and `x.display(out, fmt)` writes the characters `print` writes, padded as a width asks. The
+family is `sysl.FixedPoint`, whose one member `decimal()` is the compiler's own renderer: a view of
+the digits in the caller's frame, for the statement that asks and no longer. Nothing allocates:
+
+```sysl
+import sysl.Display
+
+@no_alloc
+show[T: Display](x: T)
+    print(x)
+
+show(q15::Min)
+show(0.1i64q62)
+```
+
+```output
+-1
+0.1
+```
+
 ### Under a format specifier
 
 An f-string hole takes a float conversion — `%f`, `%e`, `%g` and their upper-case forms, with every

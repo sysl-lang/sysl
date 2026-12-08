@@ -1,0 +1,132 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.replace_all
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// Every fixed-point type is a `Display` and a `Debug`: a `T: Display` bound, a `&Display`, and
+// `x.display(out, fmt)` reach the block `impl[T: FixedPoint] Display for T`, which writes what `print`
+// writes for the same value -- both go through the compiler's one renderer (`FixedPoint.decimal`).
+
+private fdb_ready() -> bool
+    if std_root().is_err()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+
+    true
+end fdb_ready
+
+// What a one-file program prints, or why it did not build, with the directory written as `@`.
+private fdb_ran(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-fdb").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = replace_all(failure_text(why), root, "@")
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fdb_ran
+
+private const fdb_prelude = "import sysl.{Display, Debug, FormatSpec, stdout, putbytes}\n\n" +
+    "plain() -> FormatSpec = FormatSpec(0, -1, false)\n\n" +
+    "@no_alloc\nby_display[T: Display](x: T)\n    x.display(stdout(), plain())\n    putbytes(\"\\n\".bytes)\n\n" +
+    "@no_alloc\nby_debug[T: Debug](x: T)\n    x.debug(stdout(), plain())\n    putbytes(\"\\n\".bytes)\n\n" +
+    "by_object(x: &Display)\n    x.display(stdout(), plain())\n    putbytes(\"\\n\".bytes)\n\n"
+
+// Each value is printed by `print`, by a `Display` bound, by a `Debug` bound and through a `&Display`;
+// the four lines must be the expected text.
+private fdb_agrees(ty: string, values: string, expected: []string)
+    if !fdb_ready() then return
+
+    val text = fdb_prelude + "show(x: " + ty + ")\n    print(x)\n    by_display(x)\n    by_debug(x)\n" +
+               "    by_object(x)\n\nfor x in [" + values + "]\n    show(x)\n"
+
+    var want = ""
+
+    for e in expected
+        want = want + e + "\n" + e + "\n" + e + "\n" + e + "\n"
+
+    assert_eq(fdb_ran(text), want)
+end fdb_agrees
+
+@test("a q15 is a Display and a Debug, with print's text, Min and Max included")
+fdb_q15()
+    fdb_agrees("q15", "q15(0.25), q15(-0.25), q15::Max, q15::Min, q15::Small, q15(0), q15(0.6)",
+               ["0.25", "-0.25", "0.99997", "-1", "0.00003", "0", "0.6"])
+
+@test("a q31 and a q7 are a Display and a Debug")
+fdb_q31_q7()
+    fdb_agrees("q31", "q31(0.6), q31::Max, q31::Min, q31::Small, q31(-0.5)",
+               ["0.6", "0.9999999995", "-1", "0.0000000005", "-0.5"])
+    fdb_agrees("q7", "q7::Max, q7::Min, q7(0.5)", ["0.99", "-1", "0.5"])
+
+@test("an unsigned format is a Display and a Debug, down to its smallest step")
+fdb_unsigned()
+    fdb_agrees("u8q8", "u8q8(0.25), u8q8::Max, u8q8::Min, u8q8(0.5)", ["0.25", "0.996", "0", "0.5"])
+    fdb_agrees("u32q32", "u32q32(0.5), u32q32::Small", ["0.5", "0.0000000002"])
+
+@test("a format with whole digits is a Display and a Debug, negatives with their sign")
+fdb_whole()
+    fdb_agrees("i32q16", "i32q16(3), i32q16(-2), i32q16(-1.5), i32q16::Max, i32q16::Min",
+               ["3", "-2", "-1.5", "32767.99998", "-32768"])
+    fdb_agrees("i64q62", "0.1i64q62, -1.75i64q62", ["0.1", "-1.75"])
+
+@test("a format wider than 128 bits is a Display and a Debug")
+fdb_wide()
+    fdb_agrees("i256q100", "i256q100(0.75), i256q100(-0.5), i256q100(0)", ["0.75", "-0.5", "0"])
+
+@test("a subtype over a fixed-point format renders as its base")
+fdb_subtype()
+    if !fdb_ready() then return
+
+    val text = fdb_prelude + "type Half = q15 within 0.0..0.5\n\nshow(x: Half)\n    print(x)\n" +
+               "    by_display(x)\n    by_debug(x)\n    by_object(x)\n\n" +
+               "show(0.25)\nshow(0.5)\nshow(0)\n"
+
+    assert_eq(fdb_ran(text), "0.25\n0.25\n0.25\n0.25\n0.5\n0.5\n0.5\n0.5\n0\n0\n0\n0\n")
+
+@test("a width pads a fixed-point Display as it pads any rendering")
+fdb_width()
+    if !fdb_ready() then return
+
+    val text = "import sysl.{FormatSpec, stdout}\n\nval x: q15 = -0.25\n" +
+               "x.display(stdout(), FormatSpec(8, -1, false))\nprint(\"|\")\n"
+
+    assert_eq(fdb_ran(text), "   -0.25|\n")
+
+@test("a fixed-point value is a Display and a Debug while the function may not allocate")
+fdb_no_alloc()
+    if !fdb_ready() then return
+
+    // by_display and by_debug in the prelude are @no_alloc: a build that allocated would be refused.
+    val text = fdb_prelude + "by_display(q15(0.5))\nby_debug(u16q16(0.25))\n"
+
+    assert_eq(fdb_ran(text), "0.5\n0.25\n")
+
+@test("a value that is no fixed-point type is still refused a decimal")
+fdb_decimal_refused()
+    if !fdb_ready() then return
+
+    val said = fdb_ran("val x = 3\nprint(x.decimal())\n")
+
+    assert(said.contains("no method 'decimal'"), said)
