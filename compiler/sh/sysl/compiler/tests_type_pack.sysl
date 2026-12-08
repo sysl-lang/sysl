@@ -872,14 +872,141 @@ tpk_written_list_leaves_the_pack_empty()
         print(last[string]("s"))
         """), "0\n")
 
-@test("a written list too short for the single parameters is refused")
-tpk_written_list_too_short()
+// **A list that stops before the pack is a prefix** (the C++ rule): it settles what it names, and the
+// call's arguments settle the rest, the pack included. So a list short of the single parameters is
+// no longer refused when the arguments supply them, and a single nothing supplies is still asked for.
+@test("a list stopping before the pack leaves the single parameters after it to the arguments")
+tpk_written_list_short_is_a_prefix()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        pair[T, U, ..A](x: T, y: U) -> usize = A.len
+        print(pair[string]("s", 1))
+        """), "0\n")
+
+    tpk_refused(raw"""
+        pair[T, U, ..A](x: T) -> usize = A.len
+        print(pair[string]("s"))
+        """, "'U' is in neither the parameters of 'pair' nor its result, so nothing in this call says what it should be — write it out, as 'pair[…](…)'")
+
+@test("a list of the non-pack parameters only lets the arguments fill a pack tail")
+tpk_prefix_fills_a_pack_tail()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        line[const NL: bool, ..A: Display](xs: ..A) -> string
+            var s = ""
+            for const i in 0..<A.len
+                if i > 0 then s = s + " "
+                s = s + xs.i.to_string()
+            if NL then s + "|" else s
+        both[const NL: bool, const SP: bool, ..A: Display](xs: ..A) -> string
+            var s = ""
+            for const i in 0..<A.len
+                if SP && i > 0 then s = s + " "
+                s = s + xs.i.to_string()
+            if NL then s + "|" else s
+        print(line[true](1, "two", 3.5), both[false, true](7, 'c'), both[true, false](7, 'c'), line[false]())
+        """), "1 two 3.5| 7 c 7c| \n")
+
+@test("a list of the non-pack parameters only lets the arguments fill a pack's tuple")
+tpk_prefix_fills_a_tuple()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        tup[T, ..A](x: T, t: (..A)) -> usize = A.len
+        print(tup[int](1, (2, "x")), tup[int](1, (2,)), tup[int](1, ()))
+        """), "2 1 0\n")
+
+@test("a list naming the pack is spread over it, and the arguments are checked against it")
+tpk_list_naming_the_pack()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        tail[T, ..A: Display](x: T, xs: ..A) -> usize = A.len
+        print(tail[int, string, bool](1, "a", true), tail[int, string](1, "a"))
+        """), "2 1\n")
+
+    tpk_refused(raw"""
+        tail[T, ..A: Display](x: T, xs: ..A) -> usize = A.len
+        print(tail[int, string](1, 2))
+        """, "was given")
+
+@test("a list stopping before the pack that conflicts with the arguments names the parameter")
+tpk_prefix_conflicts_with_an_argument()
     if !tpk_ready() then return
 
     tpk_refused(raw"""
-        pair[T, U, ..A](x: T, y: U) -> usize = A.len
-        print(pair[string]("s", 1))
-        """, "'pair' takes 2 type arguments or more ('T', 'U', 'A'), 'A' being a type pack that stands for any number of types, and 1 was written")
+        tail[T, ..A: Display](x: T, xs: ..A) -> usize = A.len
+        print(tail[string](1, 2))
+        """, "'x' of 'tail' is string, but int was given")
+
+    // The pack's bound is still asked of what the arguments put in it.
+    tpk_refused(raw"""
+        struct P
+            x: int
+        tail[T, ..A: Display](x: T, xs: ..A) -> usize = A.len
+        print(tail[int](1, P(2)))
+        """, "Display")
+
+@test("a tail forwarded into a call whose list stops before the pack fills it")
+tpk_prefix_forwarded_tail()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        line[const NL: bool, ..A: Display](xs: ..A) -> string
+            var s = ""
+            for const i in 0..<A.len
+                s = s + xs.i.to_string()
+            if NL then s + "|" else s
+        fwd[..A: Display](xs: ..A) -> string = line[true](xs...)
+        print(fwd(1, 'b'), fwd())
+        """), "1b| |\n")
+
+// An address has no arguments, so nothing but its list can fill a pack: a list stopping before the
+// pack takes the empty one, at a function and at a method alike, and a single it leaves is refused.
+@test("an address's list stopping before the pack takes the empty pack")
+tpk_prefix_at_an_address()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        struct S
+            n: usize
+            first[T, ..A](*self, p: *u8) -> usize = self.n + A.len
+        end S
+        first[T, ..A](p: *u8) -> usize = A.len
+        val f = &first[i32]
+        val g = &S.first[i32]
+        val h = &S.first[i32, bool, bool]
+        var s = S(5)
+        print(f(null), g(&s, null), h(&s, null))
+        """), "0 5 7\n")
+
+    tpk_refused(raw"""
+        first[T, U, ..A](p: *u8) -> usize = A.len
+        val f = &first[i32]
+        print(1)
+        """, "'first' takes 2 type arguments or more ('T', 'U', 'A'), 'A' being a type pack that stands for any number of types, and 1 was written")
+
+@test("a method's list stopping before its pack, on the type and through a bound")
+tpk_prefix_on_a_member()
+    if !tpk_ready() then return
+
+    assert_eq(tpk_ran(raw"""
+        struct Row
+            n: usize
+            width[T, ..A](self, x: T, xs: ..A) -> usize = self.n + A.len
+            take[T, ..A](self, x: T) -> usize = self.n + A.len
+        end Row
+        trait Wide
+            wide[T, ..A](self, x: T, xs: ..A) -> usize
+            none[T, ..A](self, x: T) -> usize
+        impl Wide for Row
+            wide[T, ..A](self, x: T, xs: ..A) -> usize = self.n + A.len
+            none[T, ..A](self, x: T) -> usize = self.n + A.len
+        through[S: Wide](s: S) -> usize = s.wide[int](1, "a", 'b') * 100 + s.none[int](2)
+        print(Row(1).width[int](5, true, 2.5), Row(1).take[int](5), through(Row(10)))
+        """), "3 1 1210\n")
 
 @test("a written list over two packs is refused, and the arguments still settle them")
 tpk_written_list_two_packs()

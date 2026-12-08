@@ -268,7 +268,8 @@ print(pick[int](1))
 ```
 
 **A type pack takes a run of the list.** A **type pack** (`..A`) stands for a list of types rather
-than one, so in a written list it takes every argument the other parameters leave
+than one, so in a written list it takes every argument the other parameters leave, and a list that
+stops before it leaves it, like any parameter a shorter list does not reach, to the call's arguments
 ([below](#a-written-list-spreads-over-a-pack)). **A bare arrow's own parameter is always inferred**,
 as described below.
 
@@ -3283,9 +3284,25 @@ and a tuple named in the list is one type of the pack like any other. A pack bou
 The same list is written at a member, through a bound, and at an address (`&count[int, bool]`), and
 the argument a pack's tuple parameter is handed is checked against the types the list named.
 
+**A list that stops before the pack is a prefix**, as in C++: it settles the parameters it names,
+and the call's arguments fill the pack and whatever follows it. So `tup[int]` below names only `T`,
+and the tuple it is handed says what `A` is:
+
+```sysl
+tup[T, ..A](x: T, t: (..A)) -> usize = A.len
+pair[T, U, ..A](x: T, y: U) -> usize = A.len
+
+print(tup[int](1, (2, "x")), pair[string]("s", 1))
+```
+
+```output
+2 0
+```
+
 A pack stands for **any number of types, none included**, and the **empty pack's tuple is `()`**,
-since there is no tuple of no parts and `unit` fills that role. A list that names every other
-parameter leaves the pack empty, and `()` handed to a `(..A)` binds it the same way:
+since there is no tuple of no parts and `unit` fills that role. The pack is empty only when nothing
+could fill it: a list that stops before a pack no parameter mentions leaves it empty, and `()` handed
+to a `(..A)` binds it the same way:
 
 ```sysl
 last[T, ..A](x: T) -> usize = A.len
@@ -3298,17 +3315,21 @@ print(last[string]("s"), count(()), count((1,)))
 0 0 1
 ```
 
-The single parameters still each want a type:
+What the list names, the arguments are checked against, and a single parameter that neither the list
+nor the arguments settle is still asked for:
 
 ```sysl
-pair[T, U, ..A](x: T, y: U) -> usize = A.len
+tail[T, ..A: Display](x: T, xs: ..A) -> usize = A.len
 
-print(pair[string]("s", 1))
+print(tail[string](1, 2))
 ```
 
 ```error
-'pair' takes 2 type arguments or more ('T', 'U', 'A'), 'A' being a type pack that stands for any number of types, and 1 was written
+'x' of 'tail' is string, but int was given
 ```
+
+An address (`&last[string]`) has no arguments, so there the list is all there is: a list stopping
+before the pack takes the empty one, and every single parameter must be written.
 
 `unit` is not a tuple for any other purpose: the implementations every tuple has are over `(..A)`
 with at least one part, and `()` keeps its own.

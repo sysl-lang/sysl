@@ -30,8 +30,10 @@ end quoted_names
 // ones and those after it the trailing ones, each one type, and the pack the run between -- any number
 // of types, none included, whose tuple is then `unit`. So `f[Vel]()` binds `A` to
 // the one type `Vel`, never to `Vel`'s own parts, and `f[(Pos, Vel)]()` binds it to the one type that
-// pair is. The list names **every** written parameter: a shorter one would leave nothing to say where
-// the pack ends. Two packs in one list are refused for the same reason.
+// pair is. A list reaching the pack names **every** written parameter: a shorter one would leave
+// nothing to say where the pack ends. Two packs in one list are refused for the same reason. A call's
+// list that stops before the pack does not come here (`reaches_a_pack`); an address's does, and with
+// no arguments to fill the pack, the pack is empty.
 written_pack_list(cx: &Analyzer, span: Span, written: string, authored: Buf[string],
                   tpacks: Buf[string], targs: Buf[Expr],
                   read: &Fn(string, Expr) -> Type) -> Option[Buf[Binding]]
@@ -111,6 +113,19 @@ names_a_pack(authored: Buf[string], tpacks: Buf[string]) -> bool
     false
 end names_a_pack
 
+// Whether a call's list of `count` reaches a pack, so that the list is spread over it. **A list that
+// stops before the pack is a prefix**: it settles the parameters it names, and the call's arguments
+// fill the pack and whatever follows it, as C++ deduces a trailing pack after an explicit list. The
+// pack is empty only when no argument fills it.
+reaches_a_pack(authored: Buf[string], tpacks: Buf[string], count: usize) -> bool
+    for i in 0..<authored.len()
+        if i >= count then return false
+
+        if holds_string(tpacks, authored[i]) then return true
+
+    false
+end reaches_a_pack
+
 // `f[int](x)` -- the instantiation the reader named.
 //
 // **Written out, the type arguments are what settle the instantiation and nothing else is
@@ -149,9 +164,10 @@ written_generic_call(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf
         return cx.err(span, s"'$written' is not generic, so it has no type arguments to write — " +
                       s"the call is '$written(…)'")
 
-    // A pack among them is spread over: the list is read whole, and what the arguments and the
-    // position say settles only the sugar's own parameters.
-    if !decl.tpacks.is_empty()
+    // A list reaching a pack is spread over it: the list is read whole, and what the arguments and
+    // the position say settles only the sugar's own parameters. A list stopping before the pack is
+    // the prefix below, and the arguments fill the pack.
+    if reaches_a_pack(authored, decl.tpacks, targ_exprs.len())
         val known = written_pack_list(cx, span, written, authored, decl.tpacks, targ_exprs,
                                       (name, e) -> written_arg_for(cx, f, name, e))
 
@@ -603,7 +619,7 @@ private asks_debug(bounds: Buf[NamedBounds], tparam: string) -> bool
 end asks_debug
 
 generic_call_with(cx: &Analyzer, span: Span, written: string, key: string, f: Func, args: Buf[Expr],
-                  expected: Option[Type], report: bool, known: Buf[Binding],
+                  expected: Option[Type], report: bool, listed: Buf[Binding],
                   nested: Option[&Nested] = None) -> TExpr
     // Read, not spent: a candidate tried quietly and then read again for real sees it both times, and
     // every argument is typed through `typed_at`, which hides it from them.
@@ -623,7 +639,25 @@ generic_call_with(cx: &Analyzer, span: Span, written: string, key: string, f: Fu
     // failed to find and the answer here is that it was never going to find it: a parameter named in
     // neither the parameters nor the result is one nothing in a call could settle. A parameter the
     // reader has just written out is not stuck, whatever the declaration says about where it appears.
-    val stuck = not_bound(unsettleable(decl), known)
+    // A copy, since the caller's list is its own and a pack settled here is added to it.
+    var known: Buf[Binding] = buf()
+
+    for b in listed
+        known.push(b)
+
+    var stuck = not_bound(unsettleable(decl), known)
+
+    // **A pack a written list stopped before, and that nothing in the call could fill, is empty** --
+    // the list said everything there was to say, as `last[string]("s")` does of `last[T, ..A](x: T)`.
+    if !listed.is_empty()
+        var left: Buf[string] = buf()
+
+        for name in stuck
+            if holds_string(decl.tpacks, name) then known.push(Binding(name, Pack(buf())))
+            else left.push(name)
+
+        stuck = left
+    end if
 
     if !stuck.is_empty()
         if report
@@ -1068,31 +1102,49 @@ end becomes_slice
 // A bare arrow is sugar for a bounded parameter, so a declaration written `f(g: A -> B)` carries the
 // types in a *bound* rather than in a parameter -- and a walk over the written parameter types no
 // longer sees them.
-private unsettleable(d: FuncDecl) -> Buf[string]
+// The empty packs a member's written list of `count` leaves behind it: each pack standing right after
+// the list (or after another such pack) that nothing in a call could fill. The list stopped before
+// it, and the arguments have nothing to say, so it is empty -- the member twin of the module
+// function's rule in `generic_call_with`.
+unfilled_packs_after(m: MethodDecl, authored: Buf[string], count: usize) -> Buf[Type]
+    val stuck = unsettleable_of(m.tparams, m.params, m.ret_type, m.bounds, m.tdefaults)
+    var out: Buf[Type] = buf()
+
+    for i in count..<authored.len()
+        if !holds_string(m.tpacks, authored[i]) || !holds_string(stuck, authored[i]) then return out
+
+        out.push(Pack(buf()))
+
+    out
+end unfilled_packs_after
+
+private unsettleable(d: FuncDecl) -> Buf[string] =
+    unsettleable_of(d.tparams, d.params, d.ret_type, d.bounds, d.tdefaults)
+
+private unsettleable_of(tparams: Buf[string], params: Buf[Param], ret_type: Option[TypeRef],
+                        bounds: Buf[NamedBounds], tdefaults: Buf[TypeBinding]) -> Buf[string]
     var out: Buf[string] = buf()
 
-    for tp in d.tparams
+    for tp in tparams
         var one: Buf[string] = buf()
 
         one.push(tp)
 
         var named = false
 
-        for j in 0..<d.params.len()
-            if ref_mentions(d.params[j].typ, one) then named = true
+        for p in params
+            if ref_mentions(p.typ, one) then named = true
 
-        if d.ret_type.is_some() && ref_mentions(d.ret_type.unwrap(), one) then named = true
+        if ret_type.is_some() && ref_mentions(ret_type.unwrap(), one) then named = true
 
-        for j in 0..<d.bounds.len()
-            val nb = d.bounds[j]
+        for nb in bounds
+            for b in nb.bounds
+                if any_ref_mentions(b.args, one) then named = true
 
-            for k in 0..<nb.bounds.len()
-                if any_ref_mentions(nb.bounds[k].args, one) then named = true
-
-        if !named && !has_binding(d.tdefaults, tp) then out.push(tp)
+        if !named && !has_binding(tdefaults, tp) then out.push(tp)
 
     out
-end unsettleable
+end unsettleable_of
 
 private quoted_and(names: Buf[string]) -> string
     var b = str_builder()
