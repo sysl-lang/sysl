@@ -44,11 +44,24 @@ import sysl.container.{Map, map, Set, set}
 // a fed value meets -- a value of unknown shape, a phi, an inline `asm`, a weak count -- leaves the
 // function as it was.
 //
-// **A value that looks at the count, or takes one for a raw pointer, is a hand-over too** (`counted`,
-// `Emit.count_uses`): `is_unique` loads the strong count straight through the reference and must count
-// a copy of a lent parameter as a second holder, and `into_raw`'s payload address carries the count its
-// retain took to whoever adopts the pointer.
-drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[string]) -> Buf[IrBlock]
+// **A value that takes a count for a raw pointer is a hand-over too** (`counted`, `Emit.count_uses`):
+// `into_raw`'s payload address carries the count its retain took to whoever adopts the pointer.
+//
+// **Nothing goes in a body that may read a strong count** (`watch`). A count is observable, and the
+// counts this drops are real ones the body would have held: `val keep = xs` beside the caller's count
+// is two holders, and `slot_vacate(xs, 0)` lets the slots go only where it sees one -- so with `keep`'s
+// count dropped it frees the element `keep[0]` still reads. `is_unique` answers from the same word, and
+// a drained copy decides from it whether to take its slots' shares. Where any of them is, in the body
+// or behind any call it makes, the copy's count must be in that word, and a group cannot tell which
+// object a read reaches: the object may be reached through the heap, or through another parameter, as
+// well as through the group's own values. So a body holding a load of the count
+// (`load_strong_count`), or a call to anything not known blind (`count_blind.sysl`), keeps every count
+// it takes. A release is such a call wherever some destructor of the program reads a count, since the
+// release that ends an object runs its destructor; a group's own releases never end one, the caller's
+// count outliving them. A buffer's count -- what the slot forms read -- is asked about only where a
+// borrowed parameter holds a view by value, since no other share this drops is a buffer's.
+drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[string],
+                  watch: CountObservers) -> Buf[IrBlock]
     if borrowed.is_empty() then return blocks
 
     var defs: Map[string, Inst] = map()
@@ -228,9 +241,13 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[stri
                             releases.push((n, at))
                         else
                             return blocks
+                    else if observes(inst, watch, params)
+                        return blocks
 
                     continue
                 None -> ()
+
+            if observes(inst, watch, params) then return blocks
 
             val looks = inst match
                 InLoad(d, _, _, _, _) -> counted.has(v_render(d))
@@ -284,6 +301,59 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[stri
 
     out
 end drop_param_shares
+
+// What may read one kind of strong count in a body being lowered (`count_blind.sysl`): its own loads
+// of one, the calls known not to, and whether a release is one of those.
+struct CountWatch
+    reads: Set[string]
+    blind: Set[string]
+    releases: bool
+end CountWatch
+
+// Both kinds, the calls inert to everything, and the borrowed parameters' slots that hold a view by
+// value -- the only way in to a buffer's share, so a body none of whose slots is one is blind to
+// buffers' counts whatever it calls.
+struct CountObservers
+    objs: CountWatch
+    bufs: CountWatch
+    inert: Set[string]
+    views: Set[string]
+end CountObservers
+
+// The body being lowered's observers, as `drop_param_shares` asks for them.
+param_observers(e: *Emit) -> CountObservers =
+    CountObservers(CountWatch(e.count_reads_objs, e.count_blind_objs, e.count_blind_obj_releases),
+                   CountWatch(e.count_reads_bufs, e.count_blind_bufs, e.count_blind_buf_releases),
+                   e.inert_symbols, e.borrowed_views)
+
+// Whether `inst` may read a strong count a share of `params` was dropped from: any box's, or a
+// buffer's where one of `params` holds a view.
+private observes(inst: Inst, watch: CountObservers, params: Set[string]) -> bool
+    if reads_kind(inst, watch.objs, watch.inert) then return true
+
+    for s in params
+        if watch.views.has(s) then return reads_kind(inst, watch.bufs, watch.inert)
+
+    false
+end observes
+
+// Whether `inst` may read a count of the kind `k` watches: one of the body's own loads of it; a call to
+// anything but a count's own retain, a release where releases are blind, a weak count's own release,
+// an intrinsic or the stops `count_blind` admits, or a function known blind or inert; a call through a
+// table's +0 slot is inert; any other call through a value, and inline assembly, may read anything.
+private reads_kind(inst: Inst, k: CountWatch, inert: Set[string]) -> bool = inst match
+    InLoad(d, _, _, _, _) -> k.reads.has(v_render(d))
+    InCall(_, _, VGlobal(name), _, _, _, _, _) ->
+        if release_for(name).is_some() then false
+        else if name == "arc.weak_release" then false
+        else if is_release(name) then !k.releases
+        else !(name.starts_with("llvm.") || name == "sysl_bounds_fail" || name == trap_hook_symbol() ||
+               name.starts_with("sysl.check.") || name == trap_stop_symbol() || name == bounds_stub_symbol() ||
+               k.blind.has(name) || inert.has(name))
+    InCall(_, _, VReg(r), _, _, _, _, _) -> !is_zero_symbol(r)
+    InCall(_, _, _, _, _, _, _, _) -> true
+    InAsm(_, _, _, _, _) -> true
+    _ -> false
 
 // The group `n` belongs to: the name its joins lead to.
 private group_of(group: Map[string, string], n: string) -> string

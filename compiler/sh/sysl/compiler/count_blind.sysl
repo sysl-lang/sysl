@@ -1,0 +1,266 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+
+// **Which calls cannot look at a strong count**, asked once of the whole program.
+//
+// A count is observable. `is_unique` answers from it, `slot_vacate` and a drained copy let storage go
+// only where it is one, and `upgrade` asks it before making a reference -- each a load of the box's
+// first word, emitted by the compiler itself. A pass that takes a count away for a stretch of a body
+// (`arc_param.sysl`'s `drop_param_shares`) is sound only where nothing in that stretch can read the
+// count it took away: not the body, and not anything the body calls. This answers the second half: the
+// functions none of whose bodies, followed through every call, reads a count.
+//
+// **Two kinds of box, two answers.** The slot forms read the count of a BUFFER -- the storage a view
+// reaches, which `slot_vacate` and the drain ask about only once `buffer_test` has said the owner is
+// one -- and nothing else does; `is_unique` and `upgrade` read the count of any box. So a function is
+// asked twice: whether it may read a buffer's count (`bufs`) and whether it may read any other
+// (`objs`). A share of a buffer is only ever dropped through a parameter that holds a view by value,
+// so a body whose parameters hold none may call what writes a `Buf` -- every `push` may grow, and a
+// grow drains -- and still drop its shares.
+//
+// **A function is blind where its body holds no node that reads a count of the kind and calls only
+// functions blind to it** -- the greatest set closed under that rule. What reads a count is the forms
+// the compiler lowers to that load (`TIsUnique` and `TUpgrade` for any box, every slot form for a
+// buffer), and anything it cannot follow -- a suspension, inline assembly -- reads both. A call through
+// a function pointer is a call to every function whose address is taken, and to foreign code; a call
+// through a table, to every body any table holds in that slot. **The node list says what is allowed** (`blind_node`), so a node
+// added later reads both kinds until someone says otherwise, and a new count-reading form is never
+// silently taken for blind.
+//
+// **Two ways in are not calls in the tree, and each is answered for the whole program**:
+//
+// - a release that ends an object runs its destructor, and a release may sit anywhere. So a release
+//   is blind to a kind only where every destructor of the program is; where one is not, only bodies
+//   that release nothing at all (`inert_callees`) stay blind to it.
+// - a foreign function cannot read a count, but it can call back into sysl through a function exported
+//   to it or declared with a C convention -- the only kind a C function pointer can name. So a call to
+//   one is blind to a kind only where every such function is.
+//
+// A library half is not the whole program: what links it later may export a function a foreign one
+// calls back, or release through it an object whose destructor this module cannot see. There, neither
+// a release nor a foreign call is blind.
+struct CountBlind
+    objs: BlindTo
+    bufs: BlindTo
+end CountBlind
+
+// The functions blind to one kind of count, whether a release is, and whether a foreign call is.
+struct BlindTo
+    funcs: Set[string]
+    releases: bool
+    foreign: bool
+end BlindTo
+
+count_blind_funcs(p: TProgram, inert: Set[string]) -> CountBlind
+    var obj_ok: Buf[bool] = buf()
+    var buf_ok: Buf[bool] = buf()
+    var calls: Buf[Buf[string]] = buf()
+    var entered: Set[string] = set()
+    var pointed: Set[string] = set()
+
+    for f in p.funcs
+        val objs: &Verdict = Verdict(f.variant.is_none())
+        val bufs: &Verdict = Verdict(f.variant.is_none())
+        val sink: &NameSink = NameSink(buf())
+        val addressed: &NameSink = NameSink(buf())
+        val walk = TWalk(true, x -> blind_node(objs, bufs, sink, addressed, x),
+                         w -> blind_write(sink, w),
+                         s -> if !blind_stmt(s) then both_read(objs, bufs))
+
+        walk_block_stmts(f.body, walk)
+
+        for item in f.requires
+            walk_texpr(item.cond, walk)
+
+        for item in f.ensures
+            walk_texpr(item.cond, walk)
+
+        for item in f.olds
+            walk_texpr(item, walk)
+
+        obj_ok.push(objs.ok)
+        buf_ok.push(bufs.ok)
+        calls.push(sink.names)
+
+        if f.exported.is_some() || f.conv.is_some() then entered.add(f.name)
+
+        for name in addressed.names
+            pointed.add(name)
+
+    // A call through a function pointer reaches any function whose address was taken, or foreign code
+    // whose address came from elsewhere (`through_pointer` stays, answered as a foreign function is);
+    // a call through a table reaches any body in that slot of any table.
+    var wide: Buf[Buf[string]] = buf()
+
+    for i in 0..<p.funcs.len()
+        var all: Buf[string] = buf()
+
+        for name in calls[i]
+            if name.starts_with(through_table)
+                val slot = name[through_table.bytes.len..<name.bytes.len]
+
+                for vt in p.vtables
+                    for j in 0..<vt.slots.len()
+                        if s"$j" == slot then all.push(vt.slots[j].target)
+            else
+                all.push(name)
+
+                if name == through_pointer
+                    for target in pointed
+                        all.push(target)
+
+        wide.push(all)
+
+    calls = wide
+
+    var externs: Set[string] = set()
+
+    externs.add(through_pointer)
+
+    for x in p.externs
+        externs.add(x.name)
+
+    val whole = p.entry_point || p.c_artifact
+
+    CountBlind(blind_to(p, obj_ok, calls, externs, entered, inert, whole),
+               blind_to(p, buf_ok, calls, externs, entered, inert, whole))
+end count_blind_funcs
+
+private both_read(objs: &Verdict, bufs: &Verdict)
+    objs.refuse()
+    bufs.refuse()
+
+// One kind's answer, from each function's own verdict `ok` and the calls it makes.
+private blind_to(p: TProgram, ok: Buf[bool], calls: Buf[Buf[string]], externs: Set[string],
+                 entered: Set[string], inert: Set[string], whole: bool) -> BlindTo
+    var funcs = blind_closure(p, ok, calls, if whole then externs else set())
+    var foreign = whole
+
+    for name in entered
+        if !funcs.has(name) then foreign = false
+
+    if whole && !foreign then funcs = blind_closure(p, ok, calls, set())
+
+    // A destructor the program does not hold runs nowhere in it: pruning keeps the destructor of every
+    // type the program reaches, erring on keeping (`reachability.sysl`'s `destructors_reached`).
+    var held: Set[string] = set()
+
+    for f in p.funcs
+        held.add(f.name)
+
+    var releases = whole
+
+    for d in p.destructors
+        if held.has(d.1) && !funcs.has(d.1) then releases = false
+
+    if !releases
+        var kept: Set[string] = set()
+
+        for name in funcs
+            if inert.has(name) then kept.add(name)
+
+        funcs = kept
+
+    BlindTo(funcs, releases, foreign)
+end blind_to
+
+// The greatest set of functions whose own verdict is `ok` and whose every callee is in the set or in
+// `also`.
+private blind_closure(p: TProgram, ok: Buf[bool], calls: Buf[Buf[string]], also: Set[string]) -> Set[string]
+    var alive: Buf[bool] = buf()
+    var out: Set[string] = set()
+
+    for i in 0..<p.funcs.len()
+        alive.push(ok[i])
+
+        if ok[i] then out.add(p.funcs[i].name)
+
+    var moved = true
+
+    while moved
+        moved = false
+
+        for i in 0..<p.funcs.len()
+            if alive[i]
+                for item in calls[i]
+                    if alive[i] && !out.has(item) && !also.has(item)
+                        alive[i] = false
+                        out.remove(p.funcs[i].name)
+                        moved = true
+
+    out
+end blind_closure
+
+// What a call through a function pointer, and through a table's slot, is noted as among a body's calls:
+// neither is a function's name.
+private const through_pointer: string = "*pointer"
+private const through_table: string = "*table:"
+
+private struct NameSink
+    names: Buf[string]
+
+    add(*self, name: string)
+        self.names.push(name)
+end NameSink
+
+// A write is blind itself; the old value it lets go of is the destructors' question, and a setter or
+// an invariant re-check it runs is a call.
+private blind_write(sink: &NameSink, w: TWrite)
+    if w.dispatch.is_some() then sink.add(w.dispatch.unwrap().name)
+
+    for c in w.check
+        sink.add(c.inv_fn)
+
+// Every statement is blind but inline assembly, which may read anything.
+private blind_stmt(s: TStmt) -> bool = s match
+    TAsm(_, _, _, _) -> false
+    _ -> true
+
+// One node: a call is noted for the fixpoint, a function whose address is taken for the foreign
+// calls; a slot form reads a buffer's count, `is_unique` and `upgrade` any box's; and anything else
+// off the list reads both.
+private blind_node(objs: &Verdict, bufs: &Verdict, sink: &NameSink, addressed: &NameSink, x: TExpr) =
+    *x.kind match
+        TCall(name, _, _, _) -> sink.add(name)
+        TFuncAddr(name, _, _) -> addressed.add(name)
+        TUpdate(_, _, _, _, dispatch, _, _) -> if dispatch.is_some() then sink.add(dispatch.unwrap().name)
+        TCompare(_, cmps) ->
+            for cmp in cmps
+                if cmp.dispatch.is_some() then sink.add(cmp.dispatch.unwrap().name)
+        TRender(_, method, _, _) -> sink.add(method)
+        TStructInvCheck(_, _, inv_fn) -> sink.add(inv_fn)
+        TRecheck(_, _, _, inv_fn) -> sink.add(inv_fn)
+        TTry(_, _, _, _, _, _, convert) -> if convert.is_some() then sink.add(convert.unwrap())
+        TCallPtr(_, _, _, _) -> sink.add(through_pointer)
+        TVCall(_, slot, _, _, _) -> sink.add(s"$through_table$slot")
+        TSlots(_, _, _, _) -> bufs.refuse()
+        TIsUnique(_) -> objs.refuse()
+        TUpgrade(_, _, _, _) -> objs.refuse()
+        _ -> if !blind_leaf(x) then both_read(objs, bufs)
+
+// Whether this node, on its own, reads no count: everything `inert_leaf` admits, and the writes,
+// allocations, conversions and checks that take or give back a count without asking what it is.
+//
+// **Absent on purpose**: the suspensions (`TAwait`, `TBlockOn`, `TYieldNow`, `TStep`, `TPark`), which
+// hand the thread to any task.
+private blind_leaf(x: TExpr) -> bool = *x.kind match
+    TStore(_, _, _, _) -> true
+    TIncDec(_, _, _, _, _) -> true
+    TBox(_, _) -> true
+    TIntoRaw(_, _) -> true
+    TFromRaw(_, _) -> true
+    TDowncast(_, _, _, _, _, _) -> true
+    TBufFill(_, _, _) -> true
+    TVecStore(_, _, _) -> true
+    TFieldUnset(_, _) -> true
+    TVariantFail(_, _) -> true
+    TVariantFailHeld(_, _) -> true
+    TCrossCopy(_, _, _, _) -> true
+    TFormat(_, _, _) -> true
+    TEncode(_, _) -> true
+    TEnumAttr(_, _, _, _) -> true
+    TUnreachable -> true
+    TCFor(_, _, _, _, _, _) -> true
+    _ -> inert_leaf(x)
