@@ -1,0 +1,306 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map, Set, set}
+
+// **Through a shared trait object, a `*self` receiver is a `&sync`** (`reference/traits.md § A *sync
+// Trait crosses`). A `*sync Trait` -- and a `&sync Trait`, its counted twin -- may be held in two
+// domains at once, and every call through it runs a member of the implementation on the one value
+// it was taken of. A member taking `self` works on a copy; one taking `*self` works on that value, so
+// what it writes is written from every domain holding the object, and two `self.n += 1` lose updates
+// exactly as two through a `&sync Cell` do.
+//
+// **The question is the one a `&sync T` asks of a write** (`sync_writes.sysl`'s `sync_reach`): a
+// field reached through the receiver is read-only unless it is an `Atomic`, a field a `@guards`
+// names, or one of a type that promised `@unchecked(Share)` -- and a type made only of such fields is
+// synchronised as a whole. It is asked where the value is erased, the one place its type is known,
+// of every `*self` slot of the table: a slot is reached by the erasure whether or not a call names
+// it, a default member of the trait is a slot like the others, and a generic implementation is asked
+// at the instance the table was made for.
+//
+// **The bodies are read, not the signatures**, since a trait fixes the receiver for every
+// implementation: one that only reads through its `*self`, or writes only through its atomics,
+// crosses. What a body does with its receiver is followed wherever the pointer goes in sight: into
+// the functions it is handed to (a member called on the receiver or on a field of it, a helper given
+// the pointer), into a local bound to it, and into the body of a closure literal capturing it (the
+// closure handed to a `Mutex`'s `with` is the common case). A use the walk cannot follow (the pointer
+// stored into a place, a call through a pointer or an object, a body the compilation does not have)
+// is answered as a write.
+
+// What a body was found to do to the storage behind one of its pointer parameters: the words for it,
+// and the functions and closures it was handed through on the way, each already in quotes.
+private struct SyncWrite
+    said: string
+    via: Buf[string]
+
+private struct SyncObjects
+    a: &Analysis
+    funcs: Map[string, TFunc]
+    tables: Map[string, TVtable]
+    found: Map[string, &SyncWrite]
+    clean: Set[string]
+    open: Set[string]
+    said: Set[string]
+
+// One body's walk: the pointers whose pointee is shared, the `ref`s bound over them, the root uses a
+// parent has already accounted for, and the first write found.
+private struct BodyWalk
+    sx: &SyncObjects
+    scope: Scope
+    rw: &RootedWalk
+    accounted: Set[usize]
+    first: Option[&SyncWrite]
+
+check_sync_objects(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TVtable])
+    var byname: Map[string, TFunc] = map()
+    var tables: Map[string, TVtable] = map()
+
+    for f in funcs
+        byname.put(f.name, f)
+
+    for vt in vtables
+        tables.put(vt.name, vt)
+
+    val sx: &SyncObjects = SyncObjects(a, byname, tables, map(), set(), set(), set())
+
+    for f in funcs
+        val scope = func_home(a, f.name)
+
+        walk_block_stmts(f.body, expr_walk(false, e -> erased_here(sx, scope, e)))
+
+    for v in vals
+        if v.init.is_none() then continue
+
+        val d = a.tables.vals.get(v.symbol)
+        val scope = if d.is_some() then d.unwrap().scope else empty_scope()
+
+        walk_texpr(v.init.unwrap(), expr_walk(false, e -> erased_here(sx, scope, e)))
+end check_sync_objects
+
+// An erasure into a shared object: each `*self` slot of its table asked what it writes.
+private erased_here(sx: &SyncObjects, scope: Scope, e: TExpr)
+    val (vtable, want) = *e.kind match
+        TErase(_, vt, ty) -> (vt, ty)
+        _ -> return
+
+    if !shared_object(want) then return
+
+    val vt = sx.tables.get(vtable)
+
+    if vt.is_none() then return
+
+    val v = vt.unwrap().for_type
+
+    if is_closure_literal(v) || exempt_from_sync(v) then return
+
+    val key = s"${scope.src.name}:${e.span.start}:${e.span.end}:$vtable"
+
+    if sx.said.has(key) then return
+
+    sx.said.add(key)
+
+    for slot in vt.unwrap().slots
+        val by_ptr = slot.recv match
+            ByPtr -> true
+            _ -> false
+
+        if !by_ptr then continue
+
+        val w = writes_through(sx, slot.target, 0, None)
+
+        if w.is_some()
+            val through = if w.unwrap().via.is_empty() then ""
+                          else s"through ${quoted_chain(w.unwrap().via)} "
+            val head = s"'${qualified_name(slot.target)}' takes '*self' and is called through a " +
+                       s"'${type_show(want)}', and ${through}${w.unwrap().said}"
+
+            sx.a.fault(scope, e.span, sync_write_message(head, want, v))
+            return
+        end if
+end erased_here
+
+// A `*sync Trait`, or a `&sync Trait`.
+private shared_object(t: Type) -> bool = repr(t) match
+    Ptr(inner, _, _) -> sync_object(*inner)
+    Ref(inner, sync, _) -> sync && is_object(*inner)
+    _ -> false
+
+private is_object(t: Type) -> bool = repr(t) match
+    Trait(_, _, _) -> true
+    _ -> false
+
+private quoted_chain(names: Buf[string]) -> string
+    var out = ""
+
+    for i in 0..<names.len()
+        if i > 0 then out += ", then "
+
+        out += names[i]
+
+    out
+end quoted_chain
+
+// What `fname` writes through the storage its parameter `k` points at -- or, for a closure's body
+// (`field` given), the storage the capture in that field of its receiver points at -- or nothing. A
+// body already being asked answers nothing on the way round: what it writes is found where its own
+// walk finds it.
+private writes_through(sx: &SyncObjects, fname: string, k: usize, field: Option[int]) -> Option[&SyncWrite]
+    val key = if field.is_some() then s"$fname#$k.${field.unwrap()}" else s"$fname#$k"
+
+    if sx.clean.has(key) || sx.open.has(key) then return None
+    if sx.found.has(key) then return sx.found.get(key)
+
+    val f = sx.funcs.get(fname)
+
+    if f.is_none() || k >= f.unwrap().params.len() then return None
+
+    var roots: Set[string] = set()
+    var fields: Set[string] = set()
+    val param = f.unwrap().params[k].0
+
+    if field.is_some() then fields.add(s"$param#${field.unwrap()}") else roots.add(param)
+
+    sx.open.add(key)
+
+    val w: &BodyWalk = BodyWalk(sx, func_home(sx.a, fname), RootedWalk(map(), roots, fields), set(), None)
+
+    // What the body hands back is its caller's to follow: a `-> ref T` member answering a place of
+    // its receiver writes nothing itself.
+    if f.unwrap().body.result.is_some() then account(w, f.unwrap().body.result.unwrap())
+
+    walk_block_stmts(f.unwrap().body, TWalk(false, e -> visit(w, e), wr -> visit_write(w, wr),
+                                            st -> visit_stmt(w, st)))
+    sx.open.remove(key)
+
+    w.first match
+        Some(found) ->
+            sx.found.put(key, found)
+            Some(found)
+        None ->
+            sx.clean.add(key)
+            None
+end writes_through
+
+private visit_stmt(w: &BodyWalk, s: TStmt)
+    s match
+        TRefDecl(name, _, place) -> w.rw.refs.put(name, place)
+
+        // A local bound to the pointer, or to an address reached through it, is the pointer again.
+        TVarDecl(name, _, init, _) -> if is_root(Some(w.rw), init)
+            account(w, init)
+            w.rw.roots.add(name)
+        TReturn(value) -> if value.is_some() then account(w, value.unwrap())
+        _ -> ()
+end visit_stmt
+
+private visit_write(w: &BodyWalk, wr: TWrite) = wrote(w, wr.place, s"'${wr.op}'", wr.place.span)
+
+private visit(w: &BodyWalk, e: TExpr)
+    if w.first.is_some() then return
+
+    *e.kind match
+        TStore(place, _, _, yields) -> wrote(w, place, if yields then "':='" else "'='", e.span)
+        TUpdate(place, op, _, _, _, _, _) -> wrote(w, place, s"'$op'", e.span)
+        TIncDec(place, op, _, _, _) -> wrote(w, place, s"'$op'", e.span)
+        TVecStore(receiver, _, _) -> wrote(w, receiver, "vector store", e.span)
+        TSlice(base, _, _, _, ty) -> repr(ty) match
+            Slice(_, read_only) -> if !read_only then wrote(w, base, "writable view", e.span)
+            _ -> ()
+
+        // A read through the root, the root compared, and an atomic operation at an address reached
+        // through it are what a body may do with the pointer itself.
+        TDeref(op, _) -> account(w, op)
+        TField(recv, _, _) ->
+            account(w, recv)
+            escaped(w, e)
+        TIndex(recv, _, _) -> account(w, recv)
+        TLen(recv, _) -> account(w, recv)
+        TAtomic(_, addr, _, _, _, _) -> account(w, addr)
+        TBinary(op, left, right, _) -> if op == "==" || op == "!="
+            account(w, left)
+            account(w, right)
+
+        TCall(name, args, _, _) ->
+            for i in 0..<args.len()
+                if !is_root(Some(w.rw), args[i]) then continue
+
+                account(w, args[i])
+                handed(w, name, i, args[i].span)
+
+        // A closure literal capturing the pointer: what its body writes through the capture is this
+        // body's, wherever the closure is run.
+        TStructNew(st, args) -> if is_closure_literal(Struct(st))
+            for i in 0..<args.len()
+                if !is_root(Some(w.rw), args[i]) then continue
+
+                account(w, args[i])
+                captured(w, s"${st.base}.call", i, args[i].span)
+        TLoad(_, _) -> escaped(w, e)
+        TAddrOf(_, _) -> escaped(w, e)
+        _ -> ()
+end visit
+
+// A use of the root a parent node has answered for, so the node itself is not an escape.
+private account(w: &BodyWalk, e: TExpr)
+    if is_root(Some(w.rw), e) then w.accounted.add(node_id(e))
+
+// A root use no parent answered for: the pointer, or an address reached through it, goes where the
+// walk does not follow it.
+private escaped(w: &BodyWalk, e: TExpr)
+    if w.accounted.has(node_id(e)) || !is_root(Some(w.rw), e) then return
+
+    w.first = Some(SyncWrite(s"${line_of(w, e.span)} it lets the address of its receiver go where the " +
+                             "compiler cannot follow what is written through it, so it may write", buf()))
+end escaped
+
+private wrote(w: &BodyWalk, place: TExpr, what: string, at: Span)
+    if w.first.is_some() then return
+
+    sync_reach(None, Some(w.rw), place) match
+        ThroughRoot -> w.first = Some(SyncWrite(s"the $what ${line_of(w, at)} writes", buf()))
+        _ -> ()
+end wrote
+
+// The root handed to parameter `k` of `callee`: what the callee writes through it is this body's.
+private handed(w: &BodyWalk, callee: string, k: usize, at: Span)
+    if w.first.is_some() then return
+
+    if !w.sx.funcs.has(callee)
+        w.first = Some(SyncWrite(s"${line_of(w, at)} it hands its receiver to " +
+                                 s"'${qualified_name(callee)}', whose body the compilation does not " +
+                                 "have, so it may write", buf()))
+        return
+    end if
+
+    passed_on(w, s"'${qualified_name(callee)}'", writes_through(w.sx, callee, k, None))
+end handed
+
+// The root captured in field `field` of a closure literal whose body is `body`.
+private captured(w: &BodyWalk, body: string, field: usize, at: Span)
+    if w.first.is_some() then return
+
+    if !w.sx.funcs.has(body)
+        w.first = Some(SyncWrite(s"${line_of(w, at)} it lets the address of its receiver into a closure " +
+                                 "whose body the compilation does not have, so it may write", buf()))
+        return
+    end if
+
+    passed_on(w, s"the closure ${line_of(w, at)}", writes_through(w.sx, body, 0, Some(int(field))))
+
+// What the root was handed to writes, said as this body's, through `step`.
+private passed_on(w: &BodyWalk, step: string, inner: Option[&SyncWrite])
+    if inner.is_none() then return
+
+    var via: Buf[string] = buf()
+
+    via.push(step)
+
+    for item in inner.unwrap().via
+        via.push(item)
+
+    w.first = Some(SyncWrite(inner.unwrap().said, via))
+end passed_on
+
+private line_of(w: &BodyWalk, at: Span) -> string =
+    s"on line ${w.scope.src.locate(at.start).line} of '${basename(w.scope.src.name)}'"

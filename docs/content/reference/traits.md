@@ -4372,6 +4372,77 @@ main()
 a Label reached through a '*sync Area' may be reached from two domains at once, so every count inside it has to be atomic — but its 'name' reaches a 'string'
 ```
 
+**Through a `*sync Trait`, a `*self` receiver is a `&sync`.** Every thread holding the object
+reaches the one value it was taken of, so a member taking `*self` may write that value only as a
+[`&sync T`'s member may](/reference/memory/#send-and-share-the-rule-given-a-name): through an
+`Atomic`, a `Mutex`, a field a `@guards` names, a raw pointer, or a type promising
+`@unchecked(Share)`. Where the value is erased, every slot of its table is asked — a member the
+program never calls through the object and a default member of the trait as well. The receiver is
+followed wherever it goes in sight: into the members and helpers it is handed to, a local bound to
+it, and the body of a closure capturing it, such as the one handed to a `Mutex`'s `with`. Storing it
+anywhere else counts as a write, since nothing then says what is written through it. Reading is
+never in question. A plain field written through the receiver is refused at the erasure, naming the
+member and the write:
+
+```sysl
+import sysl.threads.scope
+
+trait Bump
+    bump(*self)
+
+struct Cell
+    n: int
+
+impl Bump for Cell
+    bump(*self) = self.n += 1
+
+main()
+    var c = Cell(0)
+    val p: *sync Bump = &c
+
+    scope((s) ->
+        s.spawn(() -> for i in 0..<1000 do p.bump())
+        s.spawn(() -> for i in 0..<1000 do p.bump()))
+    print(c.n)
+```
+
+```error
+'Cell.bump' takes '*self' and is called through a '*sync Bump', and the '+=' on line 10
+```
+
+An `Atomic` field is the cure, and the count comes out exact:
+
+```sysl
+import sysl.sync.Atomic
+import sysl.threads.scope
+
+trait Bump
+    bump(*self)
+
+struct Cell
+    n: Atomic[int]
+
+impl Bump for Cell
+    bump(*self)
+        self.n.add(1)
+
+main()
+    var c = Cell(Atomic(0))
+    val p: *sync Bump = &c
+
+    scope((s) ->
+        s.spawn(() -> for i in 0..<100000 do p.bump())
+        s.spawn(() -> for i in 0..<100000 do p.bump()))
+    print(c.n.load())
+```
+
+```output
+200000
+```
+
+A `&sync Trait` is held in two domains the same way and is asked the same question; a `*Trait` and a
+`&Trait` stay in their domain, and their `*self` members write as they like.
+
 A plain `*Trait` captured by a thread is refused, naming the spelling to hold:
 
 ```sysl
