@@ -178,8 +178,8 @@ struct Emit
     owned_marks: Buf[usize]
     // The slots of the parameters this function does not own, as they print (`arc_param.sysl`).
     borrowed_slots: Set[string]
-    // The values that look at a reference's count or take one for a raw pointer, as they print: an
-    // `is_unique`'s load of the strong count, an `into_raw`'s payload address (`arc_param.sysl`).
+    // The values that take a reference's count for a raw pointer, as they print: an `into_raw`'s
+    // payload address (`arc_param.sysl`).
     count_uses: Set[string]
     defers: Buf[TStmt]
     defer_marks: Buf[usize]
@@ -654,6 +654,20 @@ struct Emit
     // before the callee runs (`tail_jumps_of`), by where each was written.
     tail_cycle: Set[string] = set()
     tail_jumps: Buf[Span] = buf()
+
+    // The calls no body behind which reads a strong count of a box, and of a buffer, as the symbols a
+    // lowered call names (`count_blind.sysl`), and whether a release is one -- that is, whether every
+    // destructor is blind to that kind.
+    count_blind_objs: Set[string] = set()
+    count_blind_bufs: Set[string] = set()
+    count_blind_obj_releases: bool = false
+    count_blind_buf_releases: bool = false
+    // The loads of the body being lowered that read a strong count, as they print (`load_strong_count`):
+    // of any box (`is_unique`'s), and of a buffer (`slot_vacate`'s and a drained copy's).
+    count_reads_objs: Set[string] = set()
+    count_reads_bufs: Set[string] = set()
+    // The slots of the borrowed parameters that hold a view by value (`arc_param.sysl`).
+    borrowed_views: Set[string] = set()
 end Emit
 
 const PeelNone: int = 0
@@ -953,6 +967,9 @@ start_function(e: *Emit)
     e.owned_marks.clear()
     e.borrowed_slots.clear()
     e.count_uses.clear()
+    e.count_reads_objs.clear()
+    e.count_reads_bufs.clear()
+    e.borrowed_views.clear()
     e.defers.clear()
     e.defer_marks.clear()
     e.defer_at.clear()
@@ -1542,7 +1559,7 @@ finish_func(e: *Emit, sig: IrFuncSig) -> IrFunc
     // (`frame_counts.sysl`).
     val paired = elide_arc_pairs_with(out, e.inert_symbols, release_walks(e, out), e.inplace_symbols)
     val taken = take_on_overwrite(paired, e.inert_symbols, e.take_walks)
-    val elided = drop_frame_counts(e, drop_param_shares(taken, e.borrowed_slots, e.count_uses))
+    val elided = drop_frame_counts(e, drop_param_shares(taken, e.borrowed_slots, e.count_uses, param_observers(e)))
     var before: Set[string] = set()
 
     for inst in elided[0].instrs

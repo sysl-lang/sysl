@@ -950,6 +950,21 @@ gen_into_raw(e: *Emit, value: TExpr, ptr_ty: Type) -> Val
     addr
 end gen_into_raw
 
+// The strong count of the box at `p`, its first word; `buffer` where the box is a buffer a view
+// reaches. **Every load the compiler makes of a strong count to act on what it says goes through
+// here**, which notes it in `Emit.count_reads_bufs` or `count_reads_objs`: a share dropped across such
+// a load would change its answer, so `arc_param.sysl`'s `drop_param_shares` leaves a body that holds
+// one as it was.
+load_strong_count(e: *Emit, p: Val, access: IrAccess, align: Option[int], buffer: bool) -> Val
+    val strong = fresh_reg(e)
+
+    emit(e, InLoad(strong, word_lty(e), p, access, align))
+
+    if buffer then e.count_reads_bufs.add(v_render(strong)) else e.count_reads_objs.add(v_render(strong))
+
+    strong
+end load_strong_count
+
 // `r.is_unique()` -- whether the reference a place holds is the only one to its object: its strong
 // count is one, and no weak reference could be made into a second.
 //
@@ -1002,13 +1017,8 @@ gen_is_unique(e: *Emit, value: TExpr) -> Val
     emit_term(e, InCondBr(absent, end_l, live_l))
     emit_label(e, live_l)
 
-    val strong = fresh_reg(e)
-
-    if sync then emit(e, InLoad(strong, word, p, AccAtomic(OrdAcquire), Some(int(e.word_bits / 8))))
-    else emit(e, InLoad(strong, word, p, AccPlain, None))
-
-    e.count_uses.add(v_render(strong))
-
+    val strong = if sync then load_strong_count(e, p, AccAtomic(OrdAcquire), Some(int(e.word_bits / 8)), false)
+                 else load_strong_count(e, p, AccPlain, None, false)
     val one = fresh_reg(e)
 
     emit(e, InIntCmp(one, IEq, word, strong, VInt(from_int(1 + own))))

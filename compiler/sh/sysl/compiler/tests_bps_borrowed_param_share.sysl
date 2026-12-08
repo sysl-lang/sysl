@@ -160,7 +160,9 @@ private bps_source() -> string = raw"""
 
 // The functions of the source lowered beside the standard library, each as its symbol and its text;
 // nothing when the library cannot be found.
-private bps_funcs() -> Buf[(string, string)]
+private bps_funcs() -> Buf[(string, string)] = bps_funcs_of(bps_source())
+
+private bps_funcs_of(source: string) -> Buf[(string, string)]
     var none: Buf[(string, string)] = buf()
 
     std_root() match
@@ -173,7 +175,7 @@ private bps_funcs() -> Buf[(string, string)]
                 for item in units
                     all.push(item)
 
-                val parsed = parse(source_of("test.sysl", bps_source()))
+                val parsed = parse(source_of("test.sysl", source))
 
                 all.push(parsed.program)
 
@@ -186,7 +188,7 @@ private bps_funcs() -> Buf[(string, string)]
                 val lowered = codegen_with_gaps(prune(strip_tests(whole), program_own(all)), host_target(), promotions)
 
                 func_texts(ir_print_module(lowered.0))
-end bps_funcs
+end bps_funcs_of
 
 // The text of the function named `symbol`, or of the first whose text holds `symbol` where it is a
 // parameter such as `%cw.param` (a closure's body, whose name is numbered).
@@ -388,3 +390,166 @@ bps_count_looked_at()
     assert_eq(ran.0, "false false\n1 1\n1 1 1\nend\ndrop 1\n", ran.1)
     assert(!ran.1.contains("still live"), ran.1)
 end bps_count_looked_at
+
+// -- what reads the count, in the body or behind a call ----------------------------------------------
+//
+// A copy of a borrowed parameter is a second holder beside the caller's, and whatever reads the strong
+// count must see it: `slot_vacate` lets the slots go only where it sees one holder, `is_unique` answers
+// from the same word. So a body that reads a count, or calls anything that may (`count_blind.sysl`),
+// keeps the copy's count -- and each cell reads the value AFTER the point where a dropped count would
+// have freed it, with a destructor that prints, so an early free shows in the order of the lines.
+//
+// The observers: `slot_vacate` in the body and behind a call; `is_unique` behind a call, asked of a
+// field holding the same object the argument was read from (in the body, `bps_count_looked_at`); a
+// persistent vector's copy-on-write (`own_tail`'s `is_unique`) through a copy
+// of the parameter; a weak reference upgraded while the copy is held; and a destructor the call runs by
+// clearing the slot the argument was read out of. The last three cannot go wrong through a dropped
+// count, and are pinned so that they stay that way: a copy-on-write mutates through `*self`, whose slot
+// leaves the frame and so keeps every count stored in it; an upgrade asks only whether the count is above
+// zero, and the caller's count keeps it there; and the argument read out of a slot the callee writes is
+// counted by the caller for the whole call (`guaranteed_arg`), so the destructor runs after it returns.
+private const bps_observed_source: string = raw"""
+    import sysl.container.{PVec, pvec_of}
+
+    struct N
+        v: int
+
+    impl Drop for N
+        drop(self) = print("dropped", self.v)
+
+    struct Holder
+        rec: Option[&N]
+
+    peek(xs: []&N)
+        val keep = xs
+
+        slot_vacate(xs, 0)
+        print("inside", keep[0].v)
+
+    @noinline
+    vacate_first(xs: []&N) = slot_vacate(xs, 0)
+
+    peek_call(xs: []&N)
+        val keep = xs
+
+        vacate_first(xs)
+        print("behind", keep[0].v)
+
+    struct Cell
+        n: &N
+
+    @noinline
+    sole_at(c: *Cell) -> bool = c.n.is_unique()
+
+    asked(c: *Cell, r: &N)
+        val keep = r
+
+        print("sole", sole_at(c), keep.v)
+
+    cow(v: PVec[&N])
+        val keep = v
+        var w = v
+
+        w.pop_mut()
+        print("cow", keep.len(), w.len(), keep.last().unwrap().v)
+
+    @noinline
+    lift(w: weak N) -> int = w.get() match
+        Some(r) -> r.v
+        None -> -1
+
+    weakly(r: &N, w: weak N)
+        val keep = r
+
+        print("weak", lift(w), keep.v)
+
+    @noinline
+    clear(h: *Holder)
+        h.rec = None
+
+    cleared(h: *Holder, r: &N)
+        val keep = r
+
+        clear(h)
+        print("cleared", keep.v)
+
+    vacated(n: int, behind: bool)
+        var s: []&N = slot_storage(2)
+
+        slot_place(s, 0, N(n))
+
+        if behind then peek_call(s) else peek(s)
+
+        print("back")
+        slot_vacate(s, 0)
+        print("vacated")
+
+    main()
+        vacated(1, false)
+        vacated(2, true)
+
+        var c = Cell(N(3))
+
+        asked(&c, c.n)
+        cow(pvec_of([N(4), N(5)]))
+
+        val b = N(6)
+        val w: weak N = b
+
+        weakly(b, w)
+
+        var h = Holder(Some(N(7)))
+
+        cleared(&h, h.rec.unwrap())
+        print("end")
+    """
+
+@test("a copy of a borrowed parameter keeps its count wherever the body or a call it makes reads the count")
+bps_count_read()
+    if !lbr_ready() then return
+
+    val prog = lbr_program(bps_observed_source)
+    val out_dir = lbr_temp("sysl-bps-read")
+
+    force_alloc_counting(true)
+    force_retain_counting(true)
+
+    val built = build_native_program(prog, None, None, DefaultOptimization, Some(s"$out_dir/program"))
+
+    force_alloc_counting(false)
+    force_retain_counting(false)
+
+    val ran = built match
+        Err(why) -> (failure_text(why), "")
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> ("could not be started", "")
+                Ok(o) -> (o.text, o.err.unwrap_or(""))
+
+    lbr_drop([prog, out_dir])
+
+    assert_eq(ran.0, "inside 1\nback\ndropped 1\nvacated\n" + "behind 2\nback\ndropped 2\nvacated\n" +
+                     "sole false 3\n" + "cow 2 1 5\ndropped 5\ndropped 4\n" + "weak 6 6\n" +
+                     "cleared 7\ndropped 7\n" + "end\ndropped 6\ndropped 3\n", ran.1)
+    assert(!ran.1.contains("still live"), ran.1)
+
+// guards: the copy's retain and release stay in a body that reads the count, and behind a call. The
+// shares still dropped beside calls that read nothing are `bps_emitted_dropped`'s and
+// `bps_emitted_handed`'s, which this change leaves as they were.
+@test("a body reading the count, or calling what may, keeps the copy's retain and its release")
+bps_count_read_emitted()
+    val fs = bps_funcs_of(bps_observed_source)
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    // Each as `retains/releases`: `keep`'s own pair, and in `peek` the vacate's release of the slot.
+    var got = ""
+
+    for name in ["peek", "peek_call", "asked", "weakly", "cleared"]
+        val ir = bps_ir(fs, name)
+
+        got += s"$name ${bps_count(ir, "call void @arc.retain")}/${bps_count(ir, "call void @arc.release")}; "
+
+    assert_eq(got, "peek 1/2; peek_call 1/1; asked 1/1; weakly 1/1; cleared 1/1; ", "")
