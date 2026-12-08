@@ -16,8 +16,12 @@ reproduces them in [sysl-lang/bench](https://github.com/sysl-lang/bench): `awfy/
 
 The [Are We Fast Yet](https://github.com/smarr/are-we-fast-yet) suite is fourteen small programs
 that stress object allocation, virtual calls, collections, strings and floating point. Each language
-runs the same algorithm. The run is 30 invocations of 10 iterations per benchmark and language, with
-the languages alternating, on one thread. sysl is built with `--release -O3 --cpu native --lto full`;
+runs the same algorithm. The run is 30 invocations of 10 iterations per benchmark for C, C++, Rust and
+Zig, with the languages alternating, on one thread. A sysl program's speed also depends on where the
+linker places its code, which a relink with nothing else changed (a new binary UUID) can move by 9% on
+Richards (its sixteen relinks span 35%), so each sysl benchmark is built sixteen times with
+`-Wl,-random_uuid`, each build is run three invocations of 10 iterations, interleaved, and the figure
+is the mean of the sixteen medians. sysl is built with `--release -O3 --cpu native --lto full`;
 C++ and C with `-O3 -flto -mcpu=native`; Rust with `-C target-cpu=native`; Zig with
 `-O fast -mcpu=native`.
 
@@ -30,42 +34,50 @@ faster), fastest first:
 | Zig | 1.044 |
 | C++ | 1.116 |
 | Rust | 1.209 |
-| sysl | 1.377 |
+| sysl | 1.370 |
 
 The per-benchmark figures follow, with C++ as the baseline.
 
-**The geometric mean over the fourteen benchmarks, against C++ (the baseline), is 1.234 for sysl**
-(95% bootstrap interval 1.232 to 1.236): sysl takes 1.23 times as long. The other languages, on the
-same scale: C 0.896, Rust 1.083, Zig 0.935. Written the other way, sysl takes 1.38 times as long as
-C, 1.14 times as long as Rust and 1.32 times as long as Zig. Below 1 is faster; each cell is
-sysl's mean time per iteration divided by the other language's. The interval resamples, for each
-benchmark, the saved per-invocation means of sysl and of C++ with replacement (2000 resamples) and
-takes the 2.5th and 97.5th percentiles of the geometric mean of the fourteen ratios.
+**The geometric mean over the fourteen benchmarks, against C++ (the baseline), is 1.226 for sysl**
+(95% bootstrap interval 1.222 to 1.230): sysl takes 1.23 times as long. The other languages, on the
+same scale: C 0.896, Rust 1.083, Zig 0.935. Written the other way, sysl takes 1.37 times as long as
+C, 1.13 times as long as Rust and 1.31 times as long as Zig. Below 1 is faster; each cell is
+sysl's time per iteration (the mean of its sixteen relink medians) divided by the other language's
+median. The interval resamples, for each benchmark, sysl's sixteen relink medians and C++'s saved
+iteration times with replacement (2000 resamples) and takes the 2.5th and 97.5th percentiles of the
+geometric mean of the fourteen ratios. It covers the relinks and the iterations, not the C++
+reference's own link, which was built once.
 
 | benchmark | sysl / C++ | sysl / C | sysl / Rust | sysl / Zig |
 |---|---:|---:|---:|---:|
-| DeltaBlue | 1.39 | 1.64 | 1.60 | 1.63 |
-| Richards | 1.95 | 2.31 | 1.91 | 2.76 |
-| Json | 1.34 | 1.97 | 1.51 | 0.79 |
-| CD | 1.59 | 1.63 | 1.46 | 1.62 |
+| DeltaBlue | 1.41 | 1.67 | 1.62 | 1.66 |
+| Richards | 2.00 | 2.34 | 1.98 | 2.83 |
+| Json | 1.36 | 2.01 | 1.54 | 0.80 |
+| CD | 1.61 | 1.66 | 1.48 | 1.64 |
 | Havlak | 1.18 | 1.65 | 1.53 | 1.67 |
-| Bounce | 0.96 | 1.01 | 0.70 | 1.03 |
-| List | 1.11 | 1.11 | 1.05 | 1.12 |
-| Mandelbrot | 1.00 | 0.99 | 1.00 | 1.00 |
-| NBody | 0.91 | 1.05 | 0.52 | 0.95 |
-| Permute | 1.29 | 1.28 | 0.80 | 1.25 |
-| Queens | 1.78 | 1.82 | 1.53 | 1.62 |
-| Sieve | 1.03 | 1.04 | 0.97 | 1.14 |
-| Storage | 1.01 | 1.17 | 1.13 | 1.47 |
-| Towers | 1.20 | 1.33 | 1.18 | 1.35 |
-| **geometric mean** | **1.234** | **1.38** | **1.14** | **1.32** |
+| Bounce | 0.95 | 0.99 | 0.70 | 1.02 |
+| List | 1.09 | 1.10 | 1.03 | 1.10 |
+| Mandelbrot | 0.99 | 0.99 | 0.99 | 0.99 |
+| NBody | 0.89 | 1.03 | 0.50 | 0.93 |
+| Permute | 1.27 | 1.26 | 0.79 | 1.23 |
+| Queens | 1.77 | 1.81 | 1.51 | 1.63 |
+| Sieve | 1.02 | 1.03 | 0.96 | 1.12 |
+| Storage | 0.99 | 1.16 | 1.12 | 1.45 |
+| Towers | 1.14 | 1.26 | 1.11 | 1.29 |
+| **geometric mean** | **1.226** | **1.37** | **1.13** | **1.31** |
 
-**Where sysl is slower.** Richards (1.95 times C++), Queens (1.78), CD (1.59), DeltaBlue (1.39) and
-Json (1.34) are the largest gaps, and Permute (1.29), Towers (1.20) and Havlak (1.18) follow. sysl is
-faster than C++ on Bounce and NBody and level (within 3%) on Mandelbrot, Sieve and Storage. sysl
-0.13.0 measured 1.226 against C++ on the same suite, so the mean is 0.7% higher now: DeltaBlue, CD
-and Havlak are faster than they were, and Richards, Queens, Towers, Permute, List and Json are
-slower.
+**Where sysl is slower.** Richards (2.00 times C++), Queens (1.77), CD (1.61), DeltaBlue (1.41) and
+Json (1.36) are the largest gaps, and Permute (1.27), Havlak (1.18) and Towers (1.14) follow. sysl is
+faster than C++ on Bounce and NBody and level (within 2%) on Mandelbrot, Sieve and Storage.
+
+**The noise floor.** The medians of one benchmark's sixteen relinks differ among themselves by
+0.5% (Bounce) to 35% (Richards), with a standard deviation of 0.2% to 9.8% of the mean (Richards 9.8%,
+Json 1.5%, Queens 1.5%, Towers 1.2%, the other ten 1.0% or less), and the mean of the
+sixteen is good to that deviation divided by four. The geometric mean's own relink noise is about
+0.2%. A difference between two sysl builds, or between sysl and another language, smaller than a
+benchmark's relink spread is not a difference, and the C, C++, Rust and Zig columns are one build
+each, so they carry the same kind of noise unmeasured (a C++ Richards timing repeated on 2026-12-07
+read 5% above the one used here).
 
 ## plb2
 
