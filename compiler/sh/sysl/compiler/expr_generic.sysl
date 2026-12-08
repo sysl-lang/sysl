@@ -984,10 +984,28 @@ end shape_screen
 
 // The refusal `shape_screen` found, quoted with the parameter as its declaration wrote it: the type
 // arguments it names are exactly what the call could not settle.
+//
+// **A pack tail is reached whole only by a spread**: the call's own arguments are packed into a tuple
+// before this, so what stands there as something else is a `...` of a value that is no tuple -- a
+// slice, most likely, which is the other tail's spread. The message says which tail takes which.
 voice_shape_clash(cx: &Analyzer, quoted: string, params: Buf[Param], slots: Buf[Option[Expr]],
-                  tys: Buf[Type], i: usize) -> TExpr =
-    cx.err(slots[i].unwrap().span, s"'${params[i].name}' of ${unslotted_quote(quoted)} is " +
-           s"${type_text(params[i].typ)}, but ${type_show(tys[i])} was given")
+                  tys: Buf[Type], i: usize) -> TExpr
+    val p = params[i]
+    val given = type_show(tys[i])
+
+    if is_pack_tail(p)
+        val pack = type_text(p.typ)
+
+        return cx.err(slots[i].unwrap().span, s"'...' hands '${p.name}' of " +
+                      s"${unslotted_quote(quoted)} a value of type $given, and '${p.name}' collects " +
+                      s"the rest of the call into the tuple $pack, one part per argument — a " +
+                      "tuple, '()' among them, is what '...' forwards to it, and a slice spreads " +
+                      "only into a '...T' parameter")
+    end if
+
+    cx.err(slots[i].unwrap().span, s"'${p.name}' of ${unslotted_quote(quoted)} is " +
+           s"${type_text(p.typ)}, but $given was given")
+end voice_shape_clash
 
 // Whether a value of type `actual` can stand at a parameter written `want` under no type arguments at
 // all: a pointer parameter handed anything but a pointer, an array or slice parameter handed anything
@@ -1021,6 +1039,16 @@ private shape_refuses(a: &Analysis, want: TypeRef, actual: Type) -> bool
                 CFn(_, _, _) -> false
                 _ -> callable_of(a, t).is_none()
             _ -> false
+        // `(..A)` is a tuple of any length, `()` among them, and nothing else is.
+        TupleType(parts, _) ->
+            if parts.len() != 1 then return false
+
+            *parts[0].kind match
+                PackType(_) -> t match
+                    Unit -> false
+                    Struct(s) -> !is_tuple(s)
+                    _ -> true
+                _ -> false
         _ -> false
 end shape_refuses
 

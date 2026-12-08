@@ -133,7 +133,10 @@ function_address(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf[Exp
     // exempted from it: neither is code this compiler laid out its own way.
     val c_convention = cx.an.tables.externs.has(inst) || decl.exported.is_some()
 
-    if !c_convention && !crosses_whole(cx, span, written, ptypes, ret) then return bad_expr(span)
+    val (rest, rest_at) = rest_param(decl.params, 0)
+
+    if !c_convention && !crosses_whole(cx, span, written, ptypes, ret, rest, rest_at) then
+        return bad_expr(span)
 
     cx.an.uses(inst)
     note_func_reference(cx, span, key)
@@ -143,13 +146,26 @@ function_address(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf[Exp
     TExpr(span, TFuncAddr(inst, inst, CFn(ptypes, ret, buf())))
 end function_address
 
+// The name of a parameter list's rest parameter and its place in the signature, `skip` places in, or
+// an empty name where there is none.
+private rest_param(params: Buf[Param], skip: usize) -> (string, usize)
+    for i in 0..<params.len()
+        if params[i].rest then return (params[i].name, i + skip)
+
+    ("", 0)
+end rest_param
+
 // Whether every part of a signature crosses to C as itself, reporting the first that does not.
 //
 // The address is of **code**, and the code has to be the code C would call. Where every part crosses
 // as itself the two conventions agree and the function's own symbol is the answer; where one does
 // not, sysl emitted the aggregate its own way and C would read the wrong registers.
+//
+// **A rest parameter is named as one**: its type is the slice or tuple the call's tail is collected
+// into, which the reader never wrote, so the message says where it came from. `rest` is its name, or
+// empty, and `rest_at` its place among `ptypes`.
 private crosses_whole(cx: &Analyzer, span: Span, written: string, ptypes: Buf[Type],
-                      ret: Type) -> bool
+                      ret: Type, rest: string, rest_at: usize) -> bool
     for i in 0..<(ptypes.len() + 1)
         val t = if i < ptypes.len() then ptypes[i] else ret
 
@@ -158,11 +174,14 @@ private crosses_whole(cx: &Analyzer, span: Span, written: string, ptypes: Buf[Ty
         if mentions_unknown(t) then return false
 
         if !crosses_as_itself(t)
-            var which = "the result"
+            var which = s"the result of '$written' is"
 
-            if i < ptypes.len() then which = s"the ${ordinal(i + 1)} parameter"
+            if rest != "" && i == rest_at
+                which = s"'$rest' collects the rest of a call to '$written' into"
+            else if i < ptypes.len()
+                which = s"the ${ordinal(i + 1)} parameter of '$written' is"
 
-            cx.fault(span, s"$which of '$written' is ${type_show(t)}, an aggregate, and an " +
+            cx.fault(span, s"$which ${type_show(t)}, an aggregate, and an " +
                      "aggregate crosses to C in whichever registers that machine's convention " +
                      "names rather than the ones a sysl call uses — so this address would be of a " +
                      "function C cannot call correctly. A wrapper taking the parts behind a '*T', " +
@@ -358,7 +377,11 @@ private associated_address_at(cx: &Analyzer, span: Span, operand: Expr, targ_exp
 
     val ret = sig.unwrap().ret
 
-    if !crosses_whole(cx, span, s"$shown.$name", ptypes, ret) then return Some(bad_expr(span))
+    // The receiver, where there is one, is the signature's first parameter and none of the written ones.
+    val (rest, rest_at) = rest_param(decl.params, if decl.recv_mode().is_some() then 1 else 0)
+
+    if !crosses_whole(cx, span, s"$shown.$name", ptypes, ret, rest, rest_at) then
+        return Some(bad_expr(span))
 
     note_member_reference(cx, span, fname, decl)
     cx.an.uses(fname)

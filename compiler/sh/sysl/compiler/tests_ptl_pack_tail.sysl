@@ -1,6 +1,12 @@
 module sh.sysl.compiler
 @tests
 
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text, is_file}
+import sysl.process.capture
+import sysl.testing.skip
+import sysl.text.split
+
 // `xs: ..A` -- a rest parameter over a type pack (`reference/declarations.md § A parameter may
 // collect the rest of the call`, `reference/generics.md § A parameter may stand for a list of
 // types`). The call's trailing arguments become the tuple `(..A)`, one part per argument, so a call
@@ -11,12 +17,13 @@ module sh.sysl.compiler
 // parameter, a named one), where the declaration is (a free function, a method, a generic type's
 // method, a trait member reached through a bound, a nested function), what is handed (values, a
 // forwarded tail, a tuple spread, `()` spread), overloads beside it, and each way of writing it
-// wrongly. Skipped: separate compilation (the tail is a rewrite at the call before anything is
-// lowered, so a `.syslib` sees an ordinary generic over `(..A)`, which `tpk_` already covers) and a
-// trait object (a member with a pack has no table slot, `tpk_an_object_cannot`), and an address
-// (`&f[int, bool]` is a C-callable pointer, and its tuple parameter is refused there as every
-// aggregate parameter is, `gfa_`). Helpers are
-// `tests_aza_rest_param.sysl`'s.
+// wrongly. Then what it meets: another module, a `--lib` root, a `.syslib` and a trait default in
+// another module; a counted heap; a bare Thumb core; a per-part `if const`; and an address, which is
+// refused as every aggregate parameter's is. Skipped: a trait object (a member with a pack has no
+// table slot, `tpk_an_object_cannot`), and codegen units 1 vs 4 (the tail is a rewrite at the call
+// before anything is lowered, so what is partitioned is an ordinary generic's instantiations, which
+// the units tests already cover). Helpers are `tests_aza_rest_param.sysl`'s, `tests_twp_width.sysl`'s
+// and `tests_lib_root.sysl`'s.
 
 private ptl_show() -> string = raw"""
     show[..A: Display](xs: ..A)
@@ -126,6 +133,50 @@ ptl_spread_beside_values()
     aza_refuses("count[..A](xs: ..A) -> usize = A.len\nval t = (1, 2)\nprint(count(0, t...))\n",
                 "'...' hands the whole of 'xs' over, so it is the only argument there — a tuple and " +
                 "a value cannot both be part of one tail")
+
+// A slice is the other tail's spread, and the message says so rather than that 'A' could not be
+// inferred. Every value that is no tuple is told the same: an array, a scalar, a slice through a
+// method's tail.
+@test("a slice spread into a pack tail is told it spreads only into '...T'")
+ptl_spread_a_slice()
+    if !aza_ready() then return
+
+    val said = aza_err("show[..A](xs: ..A) -> usize = A.len\nval v = [1, 2, 3]\nprint(show(v[..]...))\n")
+
+    assert(said.contains("'...' hands 'xs' of 'show' a value of type []const int, and 'xs' collects the " +
+                         "rest of the call into the tuple (..A), one part per argument — a tuple, " +
+                         "'()' among them, is what '...' forwards to it, and a slice spreads only " +
+                         "into a '...T' parameter"), said)
+    assert(!said.contains("cannot infer"), said)
+end ptl_spread_a_slice
+
+@test("an array or a scalar spread into a pack tail is told the same, on a function and a method")
+ptl_spread_a_non_tuple()
+    if !aza_ready() then return
+
+    val array = aza_err("show[..A](n: int, xs: ..A) -> usize = A.len\nval v = [1, 2]\nprint(show(0, v...))\n")
+
+    assert(array.contains("'...' hands 'xs' of 'show' a value of type [2]int"), array)
+    assert(!array.contains("cannot infer"), array)
+
+    val scalar = aza_err("struct S\n    n: int\n\nimpl S\n    show[..A](self, xs: ..A) -> usize = A.len\n\n" +
+                         "print(S(1).show(5...))\n")
+
+    assert(scalar.contains("'...' hands 'xs' of "), scalar)
+    assert(scalar.contains("a value of type int, and 'xs' collects the rest of the call"), scalar)
+    assert(!scalar.contains("cannot infer"), scalar)
+end ptl_spread_a_non_tuple
+
+// The same screen answers an ordinary '(..A)' parameter handed what is no tuple.
+@test("a value that is no tuple handed to a '(..A)' parameter names the parameter")
+ptl_non_tuple_to_a_pack_tuple()
+    if !aza_ready() then return
+
+    val said = aza_err("count[..A](t: (..A)) -> usize = A.len\nprint(count(5))\n")
+
+    assert(said.contains("'t' of 'count' is (..A), but int was given"), said)
+    assert(!said.contains("cannot infer"), said)
+end ptl_non_tuple_to_a_pack_tuple
 
 // ---- what stands in front of it ------------------------------------------------------------------
 
@@ -279,13 +330,38 @@ ptl_three_dots_over_a_pack()
                 "'A' is a type pack, and '...A' collects arguments of one type into a slice — a " +
                 "parameter taking one argument for each type of the pack is written 'xs: ..A'")
 
+// The parameter is read as the pack tail it meant, so no call adds a complaint of its own about the
+// arguments it collects -- several, one, none, or forwarded.
+@test("three dots over a pack are said once, and no call to it adds a second complaint")
+ptl_three_dots_said_once()
+    if !aza_ready() then return
+
+    val said = aza_err("show[..A](xs: ...A) -> usize = A.len\n" +
+                       "fwd[..A](xs: ..A) -> usize = show(xs...)\n" +
+                       "print(show(1, \"a\"), show(true), show(), fwd(1, 2.5))\n")
+
+    assert(said.contains("'A' is a type pack, and '...A' collects arguments of one type"), said)
+    assert_eq(split(said, "error").len, 2, said)
+end ptl_three_dots_said_once
+
 @test("two dots over a single type parameter are refused")
 ptl_two_dots_over_one_type()
     if !aza_ready() then return
 
-    aza_refuses("show[A](xs: ..A) = 0\nprint(show(1, 2))\n",
-                "'A' stands for one type, and '(..A)' spreads a list of them — a parameter that " +
-                "stands for a list is declared '..A'")
+    val said = aza_err("show[A](xs: ..A) = 0\nprint(show(1, 2))\n")
+
+    assert(said.contains("'A' stands for one type, and 'xs: ..A' takes one argument for each type " +
+                         "of a list — a parameter that stands for a list is declared '..A', and any " +
+                         "number of arguments of the one type 'A' are collected by 'xs: ...A'"), said)
+    assert(!said.contains("'(..A)'"), said)
+end ptl_two_dots_over_one_type
+
+@test("two dots over a name that is no type parameter are refused")
+ptl_two_dots_over_nothing()
+    if !aza_ready() then return
+
+    aza_refuses("show(xs: ..A) = 0\nprint(show(1, 2))\n",
+                "'..A' names no type pack — a pack is declared in the parameter list, as '[..A]'")
 
 @test("nothing may follow it")
 ptl_nothing_follows()
@@ -309,3 +385,285 @@ ptl_not_beside_the_ellipsis()
     aza_refuses("show[..A](n: int, xs: ..A, ...) -> int = n\nprint(1)\n",
                 "'show' has two tails: 'xs: ..A' collects the rest of the call into a tuple, and " +
                 "'...' is C's ellipsis")
+
+// ---- an address ----------------------------------------------------------------------------------
+
+// `&f[...]` is the address of code C can call, and a tail's tuple is an aggregate, which crosses to C
+// in registers sysl's own call does not use -- the rule every aggregate parameter is held to
+// (`reference/functions.md`, `gfa_`, `fad_`). The refusal names the tail as a tail, since the tuple
+// it quotes is one the reader never wrote.
+@test("the address of a function with a pack tail is refused, naming the tail")
+ptl_an_address_is_refused()
+    if !aza_ready() then return
+
+    val said = aza_err("show[..A](xs: ..A) -> usize = A.len\nval f = &show[int, bool]\nprint(1)\n")
+
+    assert(said.contains("'xs' collects the rest of a call to 'show' into (int, bool), an " +
+                         "aggregate, and an aggregate crosses to C"), said)
+    assert(!said.contains("1st parameter"), said)
+end ptl_an_address_is_refused
+
+@test("and of a method with one, past its receiver")
+ptl_a_method_address_is_refused()
+    if !aza_ready() then return
+
+    val said = aza_err("struct S\n    n: int\n\nimpl S\n    show[..A](*self, xs: ..A) -> usize = A.len\n\n" +
+                       "val f = &S.show[int, bool]\nprint(1)\n")
+
+    assert(said.contains("'xs' collects the rest of a call to 'S.show' into (int, bool), an " +
+                         "aggregate"), said)
+end ptl_a_method_address_is_refused
+
+// A slice tail is held to the same rule, and named the same way.
+@test("the address of a function with a slice tail names the tail too")
+ptl_a_slice_tail_address_is_refused()
+    if !aza_ready() then return
+
+    val said = aza_err("total(n: int, xs: ...int) -> int = n\nval f = &total\nprint(1)\n")
+
+    assert(said.contains("'xs' collects the rest of a call to 'total' into []const int, an " +
+                         "aggregate"), said)
+end ptl_a_slice_tail_address_is_refused
+
+// ---- what else it meets --------------------------------------------------------------------------
+
+// The `println` shape: the tail forwarded as a tuple, and a per-type `if const` choosing what each
+// part is shown by -- in a helper at the part's type, and directly at the pack's own `A.len`.
+@test("each part of a tail is chosen for by 'if const' at its own type")
+ptl_if_const_per_part()
+    if !aza_ready() then return
+
+    twp_prints(raw"""
+        struct Pin
+            on: bool
+
+        one[T](x: T) -> string
+            if const T: Integer
+                "#" + x.to_string()
+            elif const T: Display
+                x.to_string()
+            else
+                "?"
+
+        line[..A](xs: (..A)) -> string
+            var s = ""
+
+            for const i in 0..<A.len
+                if i > 0 then s = s + " "
+
+                s = s + one(xs.i)
+
+            if const A.len == 0 then "-" else s + "|"
+
+        shown[..A](xs: ..A) -> string = line(xs)
+
+        print(shown(1, Pin(true), "a", u8(2)), shown(), shown(Pin(false), 2.5))
+        """, "#1 ? a #2| - ? 2.5|\n")
+
+// Strings built at run time, handed in, forwarded and dropped: every count given back.
+@test("a counted heap gives back every string a tail held")
+ptl_counted_heap()
+    if !aza_ready() then return
+
+    val root = make_temp_dir("sysl-ptl").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(raw"""
+        join[..A: Display](xs: ..A) -> string
+            var s = ""
+
+            for const i in 0..<A.len
+                s = s + xs.i.to_string() + ";"
+
+            s
+
+        fwd[..A: Display](xs: ..A) -> string = join(xs...)
+
+        var n: usize = 0
+
+        for i in 0..<3
+            val a = s"a$i"
+            val t = (a, s"b$i")
+
+            n += join(a, i, s"c$i").len + fwd(t...).len + fwd().len + join(t...).len
+
+        print(n)
+        """)).unwrap()
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                     Some(s"$root/built"))
+
+    force_alloc_counting(false)
+    assert(built.is_ok(), if built.is_err() then failure_text(built.unwrap_err()) else "")
+
+    val ran = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+    assert(ran.is_ok(), "the counted program could not be run")
+    assert_eq(ran.unwrap().text, "60\n")
+    assert_eq(alloc_count_reported(ran.unwrap().err.unwrap_or("")), 0)
+end ptl_counted_heap
+
+private val PtlNm: string = "/opt/homebrew/opt/llvm/bin/llvm-nm"
+
+// What `src` built for a bare Thumb core at -O2 leaves undefined, one name per line, in llvm-nm's
+// own order, which is by name.
+private ptl_thumb_undefined(t: Target, cc: string, src: string) -> string
+    val dir = make_temp_dir("sysl-ptl").unwrap()
+
+    write_text(s"$dir/main.sysl", forms_imported(src)).unwrap()
+
+    val text = emit_llvm_text(dir, Some("thumb-freestanding-softfp"), DefaultOptimization, buf(),
+                              Some(buf())) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(e) -> if e.report.is_empty() then e.text else s"did not compile: ${analysis_report(e.report)}"
+
+    assert(!text.starts_with("did not compile"), text)
+
+    val obj = s"$dir/probe.o"
+    val made = compile_object(cc, text, obj, t, "2")
+
+    assert(made.is_ok(), if made.is_err() then made.unwrap_err() else "")
+
+    val listing = capture(PtlNm, ["-u", obj]).map((o) -> o.text).unwrap_or("llvm-nm could not be run")
+    val lines = split(listing, "\n")
+    var names: Buf[string] = buf()
+
+    for i in 0..<lines.len
+        val line = lines[i].trim()
+
+        if line != "" then names.push(line)
+
+    remove_dir_all(dir).unwrap_or(())
+
+    var out = ""
+
+    for n in names
+        out = out + n + "\n"
+
+    out
+end ptl_thumb_undefined
+
+// A pack-tail call built for a 32-bit bare core: 64-bit parts, an empty pack and a forwarded tail.
+// It asks a board for nothing the same program written over tuples does not, and that is no more
+// than C's freestanding memory functions.
+@test("a pack tail builds for a bare Thumb core and asks the board for nothing a tuple does not")
+ptl_thumb_freestanding()
+    if !aza_ready() then return
+
+    if !is_file(PtlNm) then skip(s"there is no llvm-nm at $PtlNm to read the object")
+
+    val t = target_named("thumb-freestanding-softfp").unwrap()
+    val cc = find_backend_clang(t)
+
+    if cc.is_err() then skip(s"no clang for Thumb: ${cc.unwrap_err()}")
+
+    val tail = ptl_thumb_undefined(t, cc.unwrap(), raw"""
+        sum[..A](xs: ..A) -> i64
+            var s: i64 = 0
+
+            for const i in 0..<A.len
+                s += i64(xs.i)
+
+            s
+
+        fwd[..A](xs: ..A) -> i64 = sum(xs...)
+
+        @export("main")
+        entry(n: i32) -> i32 = i32.wrap(sum(n, u8(2), i64(3), u16(4)) + fwd(n, n) + sum())
+        """)
+
+    val tuple = ptl_thumb_undefined(t, cc.unwrap(), raw"""
+        sum[..A](xs: (..A)) -> i64
+            var s: i64 = 0
+
+            for const i in 0..<A.len
+                s += i64(xs.i)
+
+            s
+
+        fwd[..A](xs: (..A)) -> i64 = sum(xs)
+
+        @export("main")
+        entry(n: i32) -> i32 = i32.wrap(sum((n, u8(2), i64(3), u16(4))) + fwd((n, n)) + sum(()))
+        """)
+
+    assert_eq(tail, tuple)
+
+    for n in split(tail, "\n")
+        assert(n == "" || n == "U memcpy" || n == "U memset" || n == "U memmove", tail)
+end ptl_thumb_freestanding
+
+private ptl_lib() -> string = raw"""
+    module demo
+
+    show[..A: Display](xs: ..A) -> string
+        var s = ""
+
+        for const i in 0..<A.len
+            if i > 0 then s = s + " "
+
+            s = s + xs.i.to_string()
+
+        s + "|"
+
+    trait Shout
+        word(self) -> string
+
+        shout[..A: Display](self, xs: ..A) -> string = self.word() + ":" + show(xs...)
+
+    // Called inside the library, so a library build lowers instantiations of its own.
+    inside() -> string = show(1, "in") + show()
+    """
+
+private ptl_program() -> string = raw"""
+    import demo.*
+
+    struct Dog
+        n: int
+
+    impl Shout for Dog
+        word(self) -> string = s"woof${self.n}"
+
+    print(show(1, true, "x"), show(), inside())
+    print(Dog(2).shout(3, 4.5), Dog(0).shout())
+    """
+
+private ptl_lib_said() -> string = "1 true x| | 1 in||\nwoof2:3 4.5| woof0:|\n"
+
+// The tail is a rewrite at the call, before anything is lowered, so another module sees an ordinary
+// generic over `(..A)`: in a sibling module, in a `--lib` root, and as a trait's default method.
+@test("a pack tail in another module of the project, as a function and a trait default")
+ptl_two_modules()
+    if !aza_ready() then return
+
+    val root = lbr_project(lbr_two("main.sysl", ptl_program(), "demo/demo.sysl", ptl_lib()))
+
+    assert_eq(lbr_run(root, []), ptl_lib_said())
+    lbr_drop([root])
+end ptl_two_modules
+
+@test("a pack tail in a library root, as a function and a trait default")
+ptl_lib_root()
+    if !aza_ready() then return
+
+    val lib = lbr_tree(lbr_one("demo/demo.sysl", ptl_lib()))
+    val prog = lbr_program(ptl_program())
+
+    assert_eq(lbr_run(prog, [lib]), ptl_lib_said())
+    lbr_drop([lib, prog])
+end ptl_lib_root
+
+// `build-lib` emits every body it holds, the library's own calls into a tail among them.
+@test("a library declaring and calling a pack tail builds as a .syslib")
+ptl_build_lib()
+    if !aza_ready() then return
+
+    val root = lbr_tree(lbr_one("demo/demo.sysl", ptl_lib()))
+    val got = lbr_cli(["sysl", "build-lib", root])
+
+    assert_eq(got.0, Fine, got.1)
+    assert_eq(got.1, s"checked $root")
+    lbr_drop([root])
+end ptl_build_lib

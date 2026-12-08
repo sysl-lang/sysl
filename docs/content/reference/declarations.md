@@ -2659,6 +2659,20 @@ none
 5 six|
 ```
 
+What `...` hands a pack tail is a tuple. A slice is the other tail's, and is refused there:
+
+```sysl
+count[..A](xs: ..A) -> usize = A.len
+
+val v = [1, 2, 3]
+
+print(count(v[..]...))
+```
+
+```error
+'...' hands 'xs' of 'count' a value of type []const int, and 'xs' collects the rest of the call into the tuple (..A), one part per argument — a tuple, '()' among them, is what '...' forwards to it, and a slice spreads only into a '...T' parameter
+```
+
 **The array a call packs is laid out where the call is written**, not on the heap — it is the array
 literal `[a, b, c][..]` the program would otherwise have written by hand — so a variadic call costs no
 allocator and a module that gave one up may still make one. A pack tail's tuple is laid out the same
