@@ -2489,7 +2489,7 @@ a trait object in a library, which can be handed one whose body it never saw; a 
 function pointer; inline assembly that writes memory. A program sees every closure and every table it
 made, so there such a call is judged by the bodies it may run. A foreign call writes what it is handed
 a writable pointer to, and what C can call back into — except where it cannot call back: a symbol the
-program exports itself runs only that function, and the standard library's output (every `print`
+program exports itself runs only that function, and the standard library's output (every `println`
 and `eprints`) and a scoped thread's join and lock waits run no code of the program's, so a child that
 prints beside a lend is not refused for what some other function writes. An Armv6-M board, which
 cannot change a count indivisibly, cannot lend at all.

@@ -1008,7 +1008,7 @@ bbi
 ```
 
 Every check of conformance works the same way: a generic function's bound, an erasure to a trait
-object, `print` looking for a `Display`, a call of the member itself. An instantiation that fails
+object, an interpolation hole looking for a `Display`, a call of the member itself. An instantiation that fails
 the condition is refused at each of them, while other instantiations are not:
 
 ```sysl
@@ -1339,7 +1339,7 @@ the compiler treats the four specially only in what the clause refuses up front.
 `Display` writes the name and each part directly to the destination; where a width is requested, it
 first renders into a [`Counting`](/library/core/#counting-the-width-without-the-bytes) sink to learn
 the width, pads once, and then renders for real. A derived rendering therefore
-[builds no string](/library/core/#a-specifier-is-the-whole-value-s-field), and an ordinary `print` of
+[builds no string](/library/core/#a-specifier-is-the-whole-value-s-field), and an ordinary `println` of
 one takes a single pass. A shape with no parts, such as a fieldless struct or an enum whose variants
 carry nothing, renders as its name.
 
@@ -1951,8 +1951,8 @@ Label(text: "a \"b\"", at: Point(x: 1, y: 2), color: Color.Red)
 
 The library writes the rest: the scalars (a `char` in single quotes, a `string` in double quotes),
 tuples, arrays, slices, `Buf`, `Option` and `Result`, each shown as its `Display` shows it but with
-the parts through their `Debug`. So `print` of a value with neither block written still prints:
-**`print`, `x.to_string()` and an interpolation hole use `Display` where a value has one and `Debug`
+the parts through their `Debug`. So `println` of a value with neither block written still prints:
+**`println`, `x.to_string()` and an interpolation hole use `Display` where a value has one and `Debug`
 where it does not**, and `f"${x}%?"` and `x.debug_string()` always use `Debug`
 ([strings](/reference/strings/#format-specifiers)). `assert_eq` reports both sides through it, so
 `got "1", want 1` cannot be mistaken for equal values.
@@ -2042,7 +2042,7 @@ A few values have no block that could be written for them, and are shown by a fi
   as `0x0`. It is not followed, since what it points at may be gone. *This difference is
   deliberate*: a member call sees through one `*` (above), so in generic code a `T: Debug`
   instantiated at `*P` uses `P`'s `Debug` (the bound is met by what the pointer points at), while
-  `print(p)`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
+  `println(p)`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
   struct, a slice or an array, an `Option`, a `Result`, a tuple, a `Buf` or any other rendering the
   library composes from parts, through `Display` and `Debug` alike;
 - **a reference `&T` is followed**, since it is a value, and shows as its referent;
@@ -2055,7 +2055,7 @@ A few values have no block that could be written for them, and are shown by a fi
   held through a pointer, which shows its address; one shown by value where its layout is private
   shows as its type in angle brackets, as does any value whose type has no `Debug` at all;
 - **a trait object shows its concrete value**: every object's table carries a `Debug` slot after its
-  own members, whether or not the trait requires `Debug`, so `print` of a `*Shape` uses the `Debug`
+  own members, whether or not the trait requires `Debug`, so `println` of a `*Shape` uses the `Debug`
   of the `Rect` behind it. Two kinds of table carry none: a callable's, shown as `<fn>`, and a
   `Writer`'s, shown as `<writer>`. A sink is where a rendering goes rather than a value to show, and
   a slot in every writer's table would pull a `Debug` for every sink into every program that writes
@@ -2123,12 +2123,12 @@ println(w, l, Tally(3))
 ```
 
 **Printing a placeholder directly produces a warning**, and still builds. A value whose whole printed
-form is `<writer>`, `<fn>`, `<task>` or a `<Type>` with no `Debug`, passed directly to `print`,
+form is `<writer>`, `<fn>`, `<task>` or a `<Type>` with no `Debug`, passed directly to `println`,
 `to_string`, an interpolation or `format` hole, `debug_string`, or an argument meeting a `T: Debug` bound such
-as `assert_eq`'s, was almost certainly meant to show something. The `print(w)` above reports:
+as `assert_eq`'s, was almost certainly meant to show something. The `println(w)` above reports:
 
 ```
-warning: printing 'w' shows only '<writer>': a Writer object carries no Debug; print the concrete
+warning: printing this value shows only '<writer>': a Writer object carries no Debug; print the concrete
 sink, or ask for 'Writer + Debug'
 ```
 

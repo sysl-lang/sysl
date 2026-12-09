@@ -110,8 +110,8 @@ nothing, and programs had already declared their own `sqrt` before there was a m
 
 | symbol | what the library uses it for |
 |---|---|
-| `sysl_stdout_write` | every buffer `print` and `prints` emit on a hosted target — one `fwrite` to `stdout`, in a line of the library's own C, since `stdout` is a macro on Darwin that no `extern` reaches |
-| `putchar` | every byte `print` and `prints` emit on a freestanding target, where the board supplies it |
+| `sysl_stdout_write` | every buffer `println` and `prints` emit on a hosted target — one `fwrite` to `stdout`, in a line of the library's own C, since `stdout` is a macro on Darwin that no `extern` reaches |
+| `putchar` | every byte `println` and `prints` emit on a freestanding target, where the board supplies it |
 | `read` | `sysl.io`'s `FdReader`, and `stdin()` under it |
 | `memchr` | `find_byte`, and the line splitting built on it |
 
@@ -239,7 +239,7 @@ say. Now the requirement travels with the declarations that create it.
 that is a property worth protecting rather than an accident of how small it is.
 
 The clearest illustration is a module that is **not** here. `args_of` converts C's `argc`/`argv`
-into a `[]string`, which sounds exactly like platform business — but it calls `print` and `exit`,
+into a `[]string`, which sounds exactly like platform business — but it calls `println` and `exit`,
 which are `sysl`'s, and `sysl` reaches `sysl.sys` for its printing. Putting both in one module would
 make the two depend on each other, which the [acyclic module graph](/reference/modules/) refuses. So
 it lives in [`sysl.args`](/library/args/) instead, and what is left here is a leaf.

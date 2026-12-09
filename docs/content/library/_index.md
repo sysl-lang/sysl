@@ -10,8 +10,8 @@ with the compiler**, and what each of them offers.
 
 They are kept apart on purpose. Nothing in this section is a language feature: every type here is an
 ordinary struct or enum, every function is ordinary sysl, and a program could have written any of it.
-`Option` is a generic enum, `unwrap` is a member that calls `exit`, `print` is a library function
-reached by a desugaring. The line matters because it is the language's own rule about itself —
+`Option` is a generic enum, `unwrap` is a member that calls `exit`, `println` is a library
+function. The line matters because it is the language's own rule about itself —
 **there are no functions built into the compiler that a program could not have written**, and the one
 exception is the seam out to C.
 
@@ -25,7 +25,7 @@ without asking; everything below it is [imported](/reference/modules/) by name.
 
 | module | holds | requires |
 |---|---|---|
-| [`sysl`](/library/core/) | the core — `Option`, `Result`, `Display`, the operator traits, `print`, `assert`, and [`exit`](/library/core/#choosing-an-exit-status) for a program that chooses its own status | — |
+| [`sysl`](/library/core/) | the core — `Option`, `Result`, `Display`, the operator traits, `println`, `assert`, and [`exit`](/library/core/#choosing-an-exit-status) for a program that chooses its own status | — |
 | [`sysl.text`](/library/text/) | the whole text surface — validation, the character cursors, `Ascii` and `Search`, splitting and joining, `StrBuilder`, the parsers, `CString` | — |
 | [`sysl.fmt`](/library/fmt/) | integers in base sixteen, two and eight as plain functions — `hex`, `binary`, `octal` — over the renderer an `f"$v%x"` hole uses, so a bare target has them | — |
 | [`sysl.unicode`](/library/unicode/) | the Unicode Character Database — case mapping that answers for `é`, [`fold`](/library/unicode/#case-mapping-is-a-character-at-a-time-and-folding-is-not) as the comparison key, the four [normal forms](/library/unicode/#normalization-and-why-comparing-needs-it), [grapheme clusters](/library/unicode/#a-grapheme-cluster-is-the-third-answer-to-how-long-text-is), and `General_Category` | — |
@@ -131,8 +131,8 @@ Read as a question to ask of a candidate: **can a program take part in the langu
   Those are **packages**, fetched by coordinate. They are not lesser; they are simply not what
   *everybody* has to have, and a standard library that carried one carries an opinion about what
   everybody is writing.
-- **No, because the language desugars onto it** — `Option` and `Result` for `?`, `Display` and the
-  `print` family for `print`, `Iterate` for `for … in`, the operator traits for `+`, `Drop` for a
+- **No, because the language desugars onto it** — `Option` and `Result` for `?`, `Display` for an
+  interpolation hole, `Iterate` for `for … in`, the operator traits for `+`, `Drop` for a
   destructor, `From` for a `?` across two error types. These are in `sysl` itself, unimported, because
   a program that had to name them would be naming part of the language.
 - **No, because it is the platform** — the filesystem, the clock, the environment, threads, the

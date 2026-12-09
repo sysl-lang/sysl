@@ -2636,7 +2636,7 @@ println(1)
 ### What it is for: a fixed array renders
 
 `impl[const N: usize, T: Display] Display for [N]T` is one block covering every array, which is why
-`print` accepts one:
+`println` shows one:
 
 ```sysl
 var a = [1, 2, 3]
@@ -3353,7 +3353,7 @@ println(two[int, int, int]((1, 2), (3,)))
 `xs` as `(..A)`. It is the [rest parameter](/reference/declarations/#a-parameter-may-collect-the-rest-of-the-call)
 `xs: ...T` with the pack's two dots in place of the slice's three: `...T` takes any number of one type
 into a `[]const T`, and `..A` any number of any types into a tuple, monomorphised per list. It is what
-lets a function be called the way `print` is:
+lets a function be called the way `println` is — `println` is one:
 
 ```sysl
 line[..A: Display](sep: string, xs: ..A) -> string

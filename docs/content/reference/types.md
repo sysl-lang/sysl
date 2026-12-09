@@ -536,7 +536,7 @@ println(big * 2, real(wide * 2))
 inf 131072
 ```
 
-Both print `0.1`, because `print` writes the fewest digits that read back as the value **at its own
+Both print `0.1`, because `println` writes the fewest digits that read back as the value **at its own
 width**, and `0.1` reads back as each format's nearest value to a tenth. Neither holds a tenth
 exactly, and the two nearest values differ: widened to a `real`, which represents every value of
 both formats exactly, each shows all of its digits. (`wide * 2` is widened for the same reason: at
@@ -662,7 +662,7 @@ instructions of an Arm core give. This archive for a bare x86-64 needs nothing f
 blend(a: f16, b: f16, t: real) -> f16 = a + (b - a) * f16(t)
 ```
 
-**`print`, `str` and a plain interpolation hole write an `f128` in the fewest digits that read back as
+**`println`, `to_string` and a plain interpolation hole write an `f128` in the fewest digits that read back as
 it**, positionally, as every float prints. It is never narrowed to a `real`, which would print a
 different number. A format specifier renders the exact value's digits, correctly rounded at the
 requested precision, as it does for a `real`. All of this is the standard module's own arithmetic,

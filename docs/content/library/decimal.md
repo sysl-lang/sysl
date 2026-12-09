@@ -27,7 +27,7 @@ println(0.1 + 0.2, 0.1 + 0.2 == 0.3)
 ```
 
 **Look at the second line rather than the first.** The float sum is `0.30000000000000004` and always
-was — `print` writes the digits that read back as it, so they show — and it is not equal to `0.3`.
+was — `println` writes the digits that read back as it, so they show — and it is not equal to `0.3`.
 Nothing about the sum is wrong as binary arithmetic; it is the wrong arithmetic for money, and the
 difference lands in every comparison and every total.
 

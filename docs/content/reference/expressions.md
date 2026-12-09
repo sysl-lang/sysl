@@ -2927,7 +2927,7 @@ at the write:
   write, as in `hit = true` or `count += 1`, so no call of the closure can observe what was written;
 - **the enclosing body uses the variable after the closure** — it reads it as though the write had
   reached it, which it never does. Every use counts, a hole of an interpolated string
-  (`f"clicked ${n}%d times"`) and an operand or argument as much as a plain `print(n)`.
+  (`f"clicked ${n}%d times"`) and an operand or argument as much as a plain `println(n)`.
 
 ```sysl
 var later: Option[&Fn() -> unit] = None
@@ -3436,7 +3436,7 @@ statement.
 ### A trailing block cannot be written inside brackets
 
 A bracket suspends the off-side rule until it closes, so there is no indentation inside one for a
-trailing block to be made of. `print(total:` followed by an indented block is a parse error rather
+trailing block to be made of. `println(total:` followed by an indented block is a parse error rather
 than a call with a block in it — bind the value first and print the name.
 
 The two forms that *do* open a block inside brackets are `match` and `->`, and

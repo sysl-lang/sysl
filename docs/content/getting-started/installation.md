@@ -46,7 +46,7 @@ sysl --help
 
 ```bash
 echo 'main()
-    print("Hello, sysl!")' > hello.sysl
+    println("Hello, sysl!")' > hello.sysl
 sysl run hello.sysl
 ```
 

@@ -590,7 +590,7 @@ Err(1: no digits) Ok(30) Some(7) None
 `return` as a mismatch, exactly as it would be with that type written on the binding. A bare variant
 is fixed only at its own enum, so a use of `None` at an `int` fixes nothing and is checked once a
 later use has fixed the type. Where the value cannot be read at the type its first use gives, it is
-refused at itself, with a note naming the use. A method call on the binding and a `print` fix
+refused at itself, with a note naming the use. A method call on the binding and a `println` fix
 nothing. **With no use that fixes it, the value is refused where it stands**, as it would be with no
 binding around it:
 
@@ -1122,7 +1122,7 @@ copy_out(n: int) = val _ = println(n)
 'val' begins a statement, and a function's '=' body is an expression — put it in a block on the next line
 ```
 
-A call whose result is not wanted needs no `val _ =` to discard it: `copy_out(n: int) = print(n)` is
+A call whose result is not wanted needs no `val _ =` to discard it: `copy_out(n: int) = println(n)` is
 already a body, and a block's statement line may be a bare call.
 
 ### A write to a by-value parameter nothing reads is lost
@@ -2567,7 +2567,7 @@ none
 ```
 
 **The heterogeneous form is the same parameter at a trait object.** `...&Display` is what a checked
-`print`-alike takes, and each argument is erased where it stands.
+`println`-alike takes, and each argument is erased where it stands.
 
 ```sysl
 show(xs: ...&Display) -> unit
@@ -3752,7 +3752,7 @@ value the compiler does not evaluate yet. Each is refused where it was written:
 | construct | refusal |
 |---|---|
 | a call to a function whose body cannot run | `'f' is 'const', so it runs while compiling, and it calls 'noisy', which prints, which is outside the program — nothing outside the program exists while compiling` — the calls are followed down to what stops them |
-| `print` | `… it prints, which is outside the program — nothing outside the program exists while compiling` |
+| `println` and the library's other printers | `… it prints, which is outside the program — nothing outside the program exists while compiling` |
 | the C library's mathematics (`sin`, `exp`, `pow`, `cbrt`…) | `… it calls 'c_sin', which is the C library's 'sin' — its last bit differs between C libraries, and the board's would not agree with this compiler's` |
 | any other `extern` | `… it calls 'abs', which is outside the program — nothing outside the program exists while compiling` |
 | an `asm` block | `… it holds an 'asm' block, which is outside the program — nothing outside the program exists while compiling` |

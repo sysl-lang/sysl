@@ -557,7 +557,7 @@ println(offset_text(Offset(330)), offset_text(Offset(-480)), offset_text(Offset(
 +05:30 -08:00 Z
 ```
 
-Every type here implements [`Display`](/library/core/), so a value goes straight into a `print` or an
+Every type here implements [`Display`](/library/core/), so a value goes straight into a `println` or an
 interpolation; the `*_text` functions are the same renderers reached by name, for a caller that wants
 the string.
 

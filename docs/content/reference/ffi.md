@@ -5,8 +5,8 @@ weight: 120
 ---
 
 sysl has no functions built into the compiler that a program could not have written. `Option` and
-`Result` are library enums, `unwrap` is a library member, `print` is library sysl reached by a
-desugaring. **The one thing a program genuinely cannot write for itself is the first call out of
+`Result` are library enums, `unwrap` is a library member, `println` is an ordinary library
+function. **The one thing a program genuinely cannot write for itself is the first call out of
 sysl** — into libc on a hosted target, into a driver primitive on a bare one.
 
 `extern` is that seam, and nothing more. It is a declaration form rather than a set of names the
@@ -2402,7 +2402,7 @@ compilations.
 
 **Which state is shared follows from that.** The heap is one: every archive allocates through the
 program's pair — libc's `malloc` and `free`, or the pair an `allocator` block names — so a string one
-archive builds may be freed by another. Standard output is one: `print` writes through C's `stdout`, so
+archive builds may be freed by another. Standard output is one: `println` writes through C's `stdout`, so
 lines from both archives and from the C program come out in the order they were written. **The
 library's module storage is one copy per archive** — the `sysl.log` level and sink, the
 `sysl.signal` watchers, the `sysl.tty` mode — so a level one archive sets is not the other's, and each
@@ -3883,7 +3883,7 @@ argument, which is not a thing a sysl expression can hold; here it comes from th
 read into — `var v: int = va_arg(ap)`, `total += va_arg(ap)`, `take(va_arg(ap))` — the same place
 `None` and `Ok(5)` get theirs. Where a reader would rather say it at the form, `va_arg[int](ap)` is
 [the written type-argument list](/reference/generics/) at a special form, and it is what a bare
-`print(va_arg[int](ap))` needs. Where neither says, the form is refused rather than guessed at:
+`println(va_arg[int](ap))` needs. Where neither says, the form is refused rather than guessed at:
 
 ```sysl
 import sysl.c.{va_arg, va_end, va_start}

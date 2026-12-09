@@ -36,7 +36,8 @@ decides only *when* that storage is filled. Numbers, characters, booleans, strin
 of them are in place before the program starts; anything else is built by a prologue that runs before
 the first statement.
 
-`print` takes any number of arguments, renders each one, and separates them with a space. It comes
+`println` takes any number of arguments, renders each one, separates them with a space and ends the
+line. It comes
 from `sysl`, the standard module, which is the one module a file may use without importing it.
 
 Integers form an open family: `i8`, `i16`, `i32`, `i64`, the unsigned `u8` … `u64`, and `isize` and

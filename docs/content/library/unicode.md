@@ -254,7 +254,7 @@ Nothing at all to a program that does not call into it.
 
 The standard library is compiled to an archive with one object per C file it carries, an archive
 member is pulled in only to resolve a symbol something already referenced, and the link then drops
-what nothing reaches. A program whose whole text is `print(1)` carries no table. A program that calls
+what nothing reaches. A program whose whole text is `println(1)` carries no table. A program that calls
 `to_upper` carries about 330 KB, nearly all of it the database.
 
 That is worth stating plainly because the argument against putting a Unicode table in the standard

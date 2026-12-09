@@ -655,15 +655,14 @@ println(n.to_string(), true.to_string(), 'é'.to_string(), 2.5.to_string(), "alr
 | integer | its decimal digits, with a sign for a negative signed value |
 | `bool` | `"true"` or `"false"` |
 | `char` | the one scalar value's UTF-8 |
-| float | the rendering `print` gives it — the fewest digits that read back at its own width, positionally, as Rust's `{}` writes them |
+| float | the rendering `println` gives it — the fewest digits that read back at its own width, positionally, as Rust's `{}` writes them |
 | `string` | itself, unchanged |
 
 **A name you declare wins over a built-in one of the same spelling.** A type that declares its own
 `to_string` (or `debug_string`) member — in its body, an `impl` block, or a trait it implements —
 has that one called; the compiler's is what a call reaches only where nothing else claims the name.
-So do the forms: `print`, `str_cast`, `str_alias`, `ptr_cast` and the `va_` forms
-(the casts imported from `sysl.raw` and the `va_` forms from `sysl.c`, the rest in scope everywhere)
-yield to a local, a parameter or a function of the same name, which is ordinary shadowing, and a
+So do the forms: `str_cast`, `str_alias`, `ptr_cast` and the `va_` forms
+(the casts imported from `sysl.raw` and the `va_` forms from `sysl.c`) yield to a local, a parameter or a function of the same name, which is ordinary shadowing, and a
 call through it means that name, which is an error at the call if it cannot be called. An
 interpolation hole is the one call that always reaches the rendering, so a parameter called `str`
 can still be spliced in.
@@ -688,7 +687,7 @@ str(x: int) -> int = x * 2
 
 width(print: string) -> usize = print.len
 
-print(double("ab"), str(21), width("four"))
+println(double("ab"), str(21), width("four"))
 ```
 
 ```output
@@ -715,7 +714,7 @@ stored or captured like any other. Every number is rendered without the
 C library. An integer's digits are divided out into a scratch buffer, which is correct even for the
 most negative value because the magnitude is taken in unsigned arithmetic. A float goes through the
 library's [`sysl.fmt.format_real_plain`](/library/fmt/#floats) (or its sibling at the float's width),
-whose digits are the ones `print` writes, so `x.to_string()` and `print(x)` can never disagree and a board
+whose digits are the ones `println` writes, so `x.to_string()` and `println(x)` can never disagree and a board
 with no C library renders one the same way.
 
 **Every other value renders too: through `Display` where it has one, and through `Debug` where it
@@ -743,7 +742,7 @@ Point(x: 1, y: 2)
 Point(x: 1, y: 2) Shape.Circle(r: 3) Shape.Dot
 ```
 
-**`Display` is the override, not the requirement.** Written, it is what `to_string`, `print` and a
+**`Display` is the override, not the requirement.** Written, it is what `to_string`, `println` and a
 hole reach — the [member](/library/core/#writing-display-for-your-own-type) takes the writer the
 string is being gathered into and the specifier the call site asked for:
 
@@ -766,7 +765,7 @@ println(p.to_string())
 ```
 
 **A reference renders as what it refers to.** A member call reaches through one `&` to find an
-`impl` — which is why no block may be written for `&T` itself — and `to_string`, `print`, an
+`impl` — which is why no block may be written for `&T` itself — and `to_string`, `println`, an
 interpolation hole and a `format` hole reach through the same one level. A `&P`, a `&sync P` and a
 `&Buf[int]` render exactly as the `P` or the `Buf` would:
 

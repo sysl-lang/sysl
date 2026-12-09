@@ -37,7 +37,7 @@ never sees it.
 A paragraph between two indented blocks does not end anything, so the program can be
 explained a step at a time and picked up again where it left off.
 
-    print(half(9))
+    println(half(9))
 
 What a reader should *not* run gets a fence instead of an indent:
 
@@ -102,7 +102,7 @@ $$ s = a
 which the program prints,
     for whole numbers.
 
-    print(6 + 6 / 2 + 6 / 3)
+    println(6 + 6 / 2 + 6 / 3)
 ````
 
 Lines three, four and six of that file are indented more than four columns and none is compiled:
@@ -135,13 +135,13 @@ What is under a bullet stays prose by the rule above, whatever it follows.
 
 ````text
 This prints one:
-    print(1)
+    println(1)
 
-    print(2)
+    println(2)
 ````
 
-That file's program is `print(2)`. A renderer shows line two as the rest of the sentence, and the
-compiler reads it the same way; the blank line before `print(2)` is what makes it a block.
+That file's program is `println(2)`. A renderer shows line two as the rest of the sentence, and the
+compiler reads it the same way; the blank line before `println(2)` is what makes it a block.
 `sysl tangle` shows which lines were read as the program.
 
 **`$$` is not a block of Markdown's**, so a display formula is a paragraph like any other: its
@@ -185,7 +185,7 @@ Prose at the margin ends a list as well:
 
 and the program picks up again.
 
-    print(total)
+    println(total)
 ````
 
 The program that file holds is the three lines outside the lists:
@@ -225,7 +225,7 @@ the item. A rule drawn with spaced marks (`* * *`, `- - -`, `_ _ _`) is a rule, 
 
 * * *
 
-    print(steps)
+    println(steps)
 ````
 
 That file's program is every indented block in it, since each list has ended before the next block:
@@ -342,7 +342,7 @@ mentions comments:
 
 ```sysl
 /* a glob pattern: src/** */
-print(1)
+println(1)
 ```
 
 ```error
@@ -356,7 +356,7 @@ ran to the end of the file. The opposite case is harder to read, because the car
 /** matches "**/*.sysl" at any depth */
 f() -> int = 1
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -557,7 +557,7 @@ lies outside it is historic scripts and the CJK extension planes.
 
 ```sysl
 val 𠮷 = 1
-print(𠮷)
+println(𠮷)
 ```
 ```error
 illegal character
@@ -1072,7 +1072,7 @@ Go both refuse it. Terminal code writes `'\u{1b}'` and gives it a name.
 ```sysl
 var esc = '\e'
 
-print(int(esc))
+println(int(esc))
 ```
 
 ```error
@@ -1217,7 +1217,7 @@ and the diagnostic names the form that spans lines, a [text block](/reference/st
 
 ```sysl
 val s = "abc
-print(s)
+println(s)
 ```
 
 ```error
@@ -1406,7 +1406,7 @@ a line indented 6 columns lines up with no open block: it sits between the block
 ```
 
 It is refused rather than read at the nearer margin because the two readings are different programs:
-at column 8 the second `print` runs only for a positive `n`, and at column 4 it runs for every `n`.
+at column 8 the second `println` runs only for a positive `n`, and at column 4 it runs for every `n`.
 An `end` marker is a line like any other and follows the same rule. A tab counts as one column.
 
 **One exception: an `else` or `elif` continuing an `if`** — lined up exactly under it, or, for an

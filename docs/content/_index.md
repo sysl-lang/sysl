@@ -30,7 +30,7 @@ expected places it on the heap, and the compiler maintains the reference count.
 
 ## Where to go
 
-The [tour](/tour/) is the place to start. It begins with `print("Hello, sysl!")` and ends with a
+The [tour](/tour/) is the place to start. It begins with `println("Hello, sysl!")` and ends with a
 program that reads its input, parses it, and reports what it found. It covers the standard library
 alongside the language, because the two are designed together.
 

@@ -39,9 +39,9 @@ main(args: []string)
     println(args.len - 1, "argument(s) given")
 ```
 
-`print` comes from `sysl`, the standard module. It is the one module whose names a file can use
-without importing it, because it holds what the language itself is built on. `print` takes any
-number of arguments, converts each one to text, and separates them with spaces.
+`println` comes from `sysl`, the standard module. It is the one module whose names a file can use
+without importing it, because it holds what the language itself is built on. `println` takes any
+number of arguments, converts each one to text, separates them with spaces and ends the line.
 
 ## What the compiler did
 

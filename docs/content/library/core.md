@@ -9,7 +9,8 @@ weight: 10
 `sysl` is the one module a program does not import. Every other module in this section — `sysl.buf`,
 `sysl.text`, `sysl.io` and the rest — is an offer, reached by name or by an `import`. The core is
 what arrives unasked-for, and the reason it does is narrow: **a program cannot avoid needing what the
-language desugars onto.** `print(x)` is a call to a library function. `?` unwraps a library enum.
+language desugars onto**, or what every program calls: `println(x)` is a call to a library function.
+`?` unwraps a library enum.
 `a + b` is a library trait's method. A language whose own forms reach names a program had to import
 first would be a language with a required import, which is a worse thing than an auto-imported
 module.
@@ -33,8 +34,8 @@ println(maybe.unwrap_or(0), "— and not one import above this line")
 |---|---|---|
 | absence and failure | `Option`, `Result`, `Fallible` | [errors and contracts](/reference/errors/) |
 | stopping | `panic`, `assert`, `exit` | below, and [attributes](/reference/attributes/) for `@test` — whose `skip(why)` is imported from `sysl.testing` |
-| rendering to standard output | `print`-family: `prints`, `printi`, `printu`, `printr`, `printb`, `printc`, `putbytes`, `encode_utf8`; the sink itself, `Stdout` and `stdout` | below |
-| rendering to standard error | `eprints`, `eputbytes`; the sink itself, `Stderr` and `stderr` | below |
+| rendering to standard output | `println`, and one value at a time: `prints`, `printi`, `printu`, `printr`, `printb`, `printc`, `putbytes`, `encode_utf8`; the sink itself, `Stdout` and `stdout` | below |
+| rendering to standard error | `eprintln`, `eprint`, `eprints`, `eputbytes`; the sink itself, `Stderr` and `stderr` | below |
 | rendering to a sink | `Display`, `FormatSpec`, `Writer`, `Counting`, the `display_*` family | below |
 | hashing | `Hash`, `hash_u64`, `hash_u128`, `hash_bool`, `hash_str`, `ByAddress` | below |
 | a float's encoding | `FloatBits`: `bits`, `from_bits` | below |
@@ -52,9 +53,9 @@ println(maybe.unwrap_or(0), "— and not one import above this line")
 
 **None of it is a language feature.** `Option` is a generic enum, `Display` is a trait, `panic` is a
 function that prints and exits. What the compiler knows is a short list of *names* — it asks
-`Option` for its variants when it lowers a `?`, and it asks the `print` family which function renders
-an `int` — and it implements none of the behaviour behind them. Rewriting `printi` is something a
-program can do; rewriting `?` is not.
+`Option` for its variants when it lowers a `?`, and `Display` how a value renders in an
+interpolation hole — and it implements none of the behaviour behind them. Writing a `println` of
+its own is something a program can do; rewriting `?` is not.
 
 ## `From` — a value of one type built from a value of another
 
@@ -536,11 +537,12 @@ true
 
 ## Rendering to standard output
 
-`print(a, b, c)` is **a desugaring, not a variadic function**. Each argument is looked at
-individually, its static type chooses a one-argument renderer, and the call becomes that sequence of
-calls with a space between and a newline at the end. **Like any call, it evaluates every argument,
-left to right, before it writes anything**: what an argument prints itself comes out before the
-line, and an argument that traps, panics or returns through `?` leaves nothing of the line behind.
+`println(a, b, c)` writes each value as it renders, a space between them, and a newline at the end.
+It is an ordinary library function ([below](#println-eprintln-and-eprint-are-ordinary-functions)),
+and **like any call, it evaluates every argument, left to right, before it writes anything**: what an
+argument prints itself comes out before the line, and an argument that traps, panics or returns
+through `?` leaves nothing of the line behind. (`print`, the compiler's own form before 0.19.0, is
+refused, naming `println`; `sysl fix print-to-println` rewrites a tree.)
 
 ```sysl
 f() -> int
@@ -555,16 +557,16 @@ inside f
 a 1
 ```
 
-| static type | renderer | what it does |
+| static type | what it writes | the one-value function that writes the same |
 |---|---|---|
-| `string` | `prints` | the bytes, as they are |
-| any signed integer | `printi` | its decimal digits, as `%lld` writes them, divided out in sysl |
-| any unsigned integer | `printu` | its decimal digits, as `%llu` writes them |
-| `real` | `printr` | the fewest digits that read back, positionally — Rust's `{}` |
-| `f32`, `f16`, `bf16`, `f128` | `printf32`, `printf16`, `printbf16`, `printq` | the same rule at the float's own width |
-| `bool` | `printb` | `true` or `false` |
-| `char` | `printc` | UTF-8 encoded in sysl, not by C |
-| anything else | its `Display` | via `str`, which renders into a buffer |
+| `string` | the bytes, as they are | `prints` |
+| any signed integer | its decimal digits, as `%lld` writes them, divided out in sysl | `printi` |
+| any unsigned integer | its decimal digits, as `%llu` writes them | `printu` |
+| `real` | the fewest digits that read back, positionally — Rust's `{}` | `printr` |
+| `f32`, `f16`, `bf16`, `f128` | the same rule at the float's own width | `printf32`, `printf16`, `printbf16`, `printq` |
+| `bool` | `true` or `false` | `printb` |
+| `char` | UTF-8 encoded in sysl, not by C | `printc` |
+| anything else | its `Display`, or its `Debug` where it has no `Display` | — |
 
 ```sysl
 println(42, 3.5, true, 'é', "text", 7)
@@ -600,8 +602,8 @@ a desktop. A specifier — `${x}%.3f`, `${x}%g` — keeps its C meaning
 ([`sysl.fmt`](/library/fmt/#floats) has the rules), and [`shortest`](/library/fmt/#the-shortest-reading)
 is the same digits in `%g`'s spelling, exponent and all.
 
-The renderers are ordinary functions and a program may call them directly. Nothing separates them,
-so this is where the space between `print`'s arguments visibly comes from — there isn't one:
+The one-value functions are ordinary functions and a program may call them directly. Nothing
+separates them — the space between `println`'s arguments is `println`'s own:
 
 ```sysl
 printi(-7)
@@ -622,8 +624,7 @@ putbytes("|end\n".bytes)
 
 ### `println`, `eprintln` and `eprint` are ordinary functions
 
-**`println(a, b, c)` writes what `print(a, b, c)` writes**, byte for byte, but it is library code and
-not a desugaring: a function taking a pack of the call's arguments (`xs: ..A`,
+**`println` is library code, not a desugaring**: a function taking a pack of the call's arguments (`xs: ..A`,
 [a pack may collect the rest of a call](/reference/generics/#a-pack-may-collect-the-rest-of-a-call)),
 so it is shadowed like any other name, can be forwarded to, and works on a value whose type is
 unbounded. Every argument is evaluated, left to right, before any byte is written.
@@ -824,7 +825,7 @@ kernel that has a UART and no standard output supplies one with an ordinary `imp
 
 Standard output itself is one of those ordinary impls, and the library declares it — `Stdout`, a
 struct with no fields, because a destination fixed at compile time keeps nothing. `stdout()` hands
-one out, and it is what `print` writes a value's own rendering into:
+one out, and it is what `println` writes a value's own rendering into:
 
 ```sysl
 struct Marked
@@ -957,7 +958,7 @@ println(f"[${Marked(3)}%-6s]")
 
 **Note what the parts are handed and what they are not.** `render_marked` gives each piece the
 neutral `FormatSpec(0, -1, false)`; `fmt` is read by `display` alone, and only for its width and its
-justification. The `if fmt.width > 0` is why an ordinary `print` still costs one pass — nothing is
+justification. The `if fmt.width > 0` is why an ordinary `println` still costs one pass — nothing is
 measured when nobody asked for a field.
 
 #### `ByteSink` — when the bytes themselves are wanted
@@ -1026,7 +1027,7 @@ prints("\n")
 ```
 
 `FormatSpec(6, -1, false)` is a width of six, **no precision** — which is what `-1` means throughout
-the family — and padding on the left. The neutral spec, which is what a plain `print` passes, is
+the family — and padding on the left. The neutral spec, which is what a plain `println` passes, is
 `FormatSpec(0, -1, false)`.
 
 **The allocation-free path reaches every width.** A rendering works its digits out against a
@@ -1043,7 +1044,7 @@ values needing the most care were the ones a module without an allocator could n
 
 A precision is a count of significant digits, so any fixed one is a choice between losing the value
 and printing digits nobody asked for. With no precision, `display_real` writes the fewest digits
-that read back, positionally — Rust's `{}`, what `print` and `str` write — and `display_real_shortest`
+that read back, positionally — Rust's `{}`, what `println` and `to_string` write — and `display_real_shortest`
 is the same digits in `%g`'s spelling:
 
 ```sysl
@@ -1086,7 +1087,7 @@ The digits are found by Ryu, directly from the value's bit pattern rather than b
 for one precision after another. It decomposes `x` into its significand and exponent, works out the
 interval of decimal values that round back to `x`, and returns the shortest string inside that
 interval — the one closest to `x` when more than one string is equally short, and on an exact tie
-the one ending in an even digit (JavaScript's and Python's rule; the plain rendering `print` uses takes
+the one ending in an even digit (JavaScript's and Python's rule; the plain rendering `println` uses takes
 the larger of the two, as Rust does). No reader is called and no precision is climbed: the same arithmetic
 settles every value in one pass, so a subnormal like `5e-324`, the smallest positive `real`, needs no
 different treatment from `0.5` or `3.141592653589793` — it comes out of the same interval
@@ -1250,7 +1251,7 @@ println(f"[${ns[..]}%14s]")
 `impl[const N: usize, T: Display] Display for [N]T`. A length is a *value parameter*, so it is an
 argument to the array shape rather than part of it, and one implementation covers every array there
 is. It delegates to the block above, so an array and its `[..]` view render identically — which is
-why `print(ns)` and `print(ns[..])` are the same line of output.
+why `println(ns)` and `println(ns[..])` are the same line of output.
 
 Before value generics a length was part of a type's shape: `[2]T` and `[3]T` were two shapes with no
 way to be generic over the difference, so printing a fixed array meant taking the view by hand.

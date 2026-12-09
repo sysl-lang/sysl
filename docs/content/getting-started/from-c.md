@@ -29,7 +29,7 @@ confirm what you already expect.
 | `NULL` | `null` | on a `*T` and nowhere else |
 | `errno`, a returned `-1` | `Result[T, E]` and `?` | |
 | `assert.h` | `assert`, and `require` / `ensure` | |
-| `printf` | `print`, and `f"…"` | |
+| `printf` | `println`, and `f"…"` | |
 | a function pointer | `*extern(A) -> R` | |
 | `sizeof`, `_Alignof`, `offsetof` | `sizeof`, `alignof`, `offsetof` | over any type |
 | `volatile T *` | `volatile` on the **field** | the storage is qualified, not the pointer to it |

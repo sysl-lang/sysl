@@ -3442,7 +3442,20 @@ println(Pt(3).y)
 
 The standard library's own renames are tombstones: [`sysl.time`](/library/time/)'s `LocalDate`,
 `LocalTime`, `LocalDateTime`, `Civil`, `date_at`, `time_at` and `datetime_at`, and its free
-`resolve`. `str(x)`, removed in 0.7.0, keeps its own refusal — `'str(x)' was removed in 0.7.0: write
+`resolve`; and the core module's `print`, removed in 0.19.0 when the compiler's own form gave way to
+the library's `println`, so an unmigrated call is told what to write and which `sysl fix` migration
+rewrites a tree:
+
+```sysl
+print("hi")
+```
+
+```error
+'print' was removed in 0.19.0: it is now 'println' (it prints a newline); 'sysl fix print-to-println' rewrites a tree
+```
+
+A program's own `print` — a function, a local, a parameter or a method — is found first, as any
+declaration of a tombstone's name is. `str(x)`, removed in 0.7.0, keeps its own refusal — `'str(x)' was removed in 0.7.0: write
 'x.to_string()'` — because `str` is still a form the compiler supplies to an interpolation, so no
 declaration can stand in its place.
 
@@ -6649,7 +6662,7 @@ println(n)
 
 Each worker's `n` starts at zero and counts up in storage no other thread can see; joining one before
 spawning the next is what makes the two `5`s print in a fixed order rather than racing. Main's own
-copy is never touched, so its `print(n)` reads the zero it started at — the third line is the proof
+copy is never touched, so its `println(n)` reads the zero it started at — the third line is the proof
 that `@thread_local` gave three threads three different objects under one name.
 
 ### It composes with `@align(n)` and `@section("...")`
@@ -7266,7 +7279,7 @@ println(missing_name)
 :7:7
 ```
 
-The caret is on line 7, which is where `print(missing_name)` is written — not line 2, where it would
+The caret is on line 7, which is where `println(missing_name)` is written — not line 2, where it would
 be if the four gated lines had been dropped.
 
 **A directive sits at the margin, column 1.** That is a rule and not a convention. sysl is

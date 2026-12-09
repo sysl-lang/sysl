@@ -114,13 +114,13 @@ a name be captured silently, which is what the error prevents.
 ## The standard library
 
 **The standard library is a module like any other.** The root module `sysl` is imported into every
-file automatically, which is why no example so far has imported anything to call `print`. It holds
+file automatically, which is why no example so far has imported anything to call `println`. It holds
 what the language itself depends on, which every program needs. Everything else is in a submodule
 you import by name.
 
 | module | what is in it |
 |---|---|
-| `sysl` | `print`, `Option`, `Result`, `Display`, `Writer`, `Iterate`, the operator traits |
+| `sysl` | `println`, `Option`, `Result`, `Display`, `Writer`, `Iterate`, the operator traits |
 | `sysl.buf` | `Buf[T]`, the growable sequence, and `ByteSink` |
 | `sysl.text` | `from_utf8`, `StrBuilder`, `Chars`, `CString` |
 | `sysl.io` | `Reader`, `stdin()`, `lines()` |

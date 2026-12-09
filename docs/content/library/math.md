@@ -64,7 +64,7 @@ println(sqrt2, ln2, ln10)
 ```
 
 Each is printed in the fewest digits that read back as it, which is what
-[`print`](/library/core/#rendering-to-standard-output) does with a float — every digit a `real`
+[`println`](/library/core/#rendering-to-standard-output) does with a float — every digit a `real`
 holds, and no more.
 
 **All six are `real`**, which is the width they are correct to and the width arithmetic reaches for
@@ -203,7 +203,7 @@ println(real(f16.max_value()), real(bf16.epsilon()))
 
 The constants are each width's own, and they are where the two sixteen-bit formats differ most: the
 largest finite `f16` is 65504, while `bf16` reaches as far as an `f32` and gives up significand to do
-it. They are widened to print every digit they hold, since `print` writes the fewest digits that read
+it. They are widened to print every digit they hold, since `println` writes the fewest digits that read
 back at a value's own width — and for the largest `f16` that is `65500`.
 
 ```sysl

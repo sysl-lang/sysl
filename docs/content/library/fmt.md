@@ -6,7 +6,7 @@ weight: 21
 
 **Every declaration in `sysl.fmt`, with its signature:** [the generated API page](/api/sysl-fmt/#index). This page is the argument — what the module is for, and how its pieces fit; that one is the list.
 
-`print` writes an integer in decimal. A register dump, a memory address or a bit mask is read in
+`println` writes an integer in decimal. A register dump, a memory address or a bit mask is read in
 another base, and there are two ways to get one.
 
 **In an f-string, a specifier does it.** `%x`, `%X`, `%o` and `%b` convert, and `0`, a width and `#`
@@ -130,8 +130,8 @@ no padding.
 
 A float under `%f`, `%e` or `%g` is rendered by `format_real`, or `format_f32` for an `f32`, flag for
 flag as C's `printf` renders a `double`. A plain hole and `str` are not a specifier: they write what
-`print` writes, which is what Rust's `{}` writes — the fewest digits that read back, set out
-positionally ([`print`](/library/core/#rendering-to-standard-output) has the rule) — through
+`println` writes, which is what Rust's `{}` writes — the fewest digits that read back, set out
+positionally ([`println`](/library/core/#rendering-to-standard-output) has the rule) — through
 `format_real_plain` and its siblings at each width:
 
 ```sysl
@@ -188,7 +188,7 @@ is `1.00000e+06` — and `format_real` writes `1e+06`, as glibc does.
 `%g`'s six digits lose a value, and seventeen print noise after one that needed fewer. What a
 serializer wants is **the fewest digits that read back as the same float**, and `shortest` gives
 it — among those, the one nearest the value, and a tie to the even digit, which is the reading
-JavaScript and Python print. They are the digits `print` and `str` write too, spelled here with
+JavaScript and Python print. They are the digits `println` and `to_string` write too, spelled here with
 `%g`'s exponent where they set them out positionally. The algorithm is Ryu. An `f32` is read at its own width, so it is
 usually shorter than the same value widened:
 

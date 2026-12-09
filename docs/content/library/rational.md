@@ -33,7 +33,7 @@ false true
 Every value is kept **reduced by its `gcd` with the sign on the numerator**, so every number has
 exactly one representation: `6/-4` is built as `-3/2`, and zero is `0/1` whatever it was computed
 from. That is what lets `==` compare the two parts field by field, `Hash` hash them, and the text
-print without anybody normalizing first. The text — the `Display`, so `x.to_string()`, `print(x)`
+print without anybody normalizing first. The text — the `Display`, so `x.to_string()`, `println(x)`
 and `s"$x"` alike — is always `n/d`: a whole number is `2/1`, so it says which type it came from.
 
 `of(num, den)` builds one from two `BigInt`s and `ratio(n, d)` from two machine integers;

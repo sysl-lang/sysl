@@ -7,9 +7,10 @@ weight: 40
 **Every declaration in `sysl.io`, with its signature:** [the generated API page](/api/sysl-io/#index). This page is the argument — what the module is for, and how its pieces fit; that one is the list.
 
 `sysl.io` is the **input** half of the byte surface. It is a module rather than part of the core for a
-reason that reads as an asymmetry and is not: `print` is a keyword, so what it desugars onto cannot be
-behind an import a program has not written — while **nothing in the language desugars onto reading**.
-A program that never takes input never has these names, and one that does said so.
+reason that reads as an asymmetry and is not: `println` is a name of the core module, which every
+program sees without an import, because nearly every program writes a line — while **nothing in the
+language desugars onto reading**. A program that never takes input never has these names, and one
+that does said so.
 
 ```sysl
 trait Reader: Fallible
@@ -642,7 +643,7 @@ the mirror of [`ByteSink`](/library/buf/) being the only writer that keeps what 
 `sysl_io_read` in `sysl.io.sys`, and `flush` pushes standard output out through another,
 `sysl_io_flush`; on a hosted target the library answers both over C's `read` and `fflush`. A
 freestanding target answers them itself — a C library its manifest grants (`libc`) being no operating
-system, it changes nothing here — with an `@export` each, beside the `putchar` that `print`
+system, it changes nothing here — with an `@export` each, beside the `putchar` that `println`
 writes through — a `read` system call is usually the whole of the first, and the second answers zero
 where nothing is held back:
 

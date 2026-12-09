@@ -460,7 +460,7 @@ for the same reason.
 
 `v4` takes a generator and `v7` takes an instant, so a caller on a board supplies both from wherever
 it has them and a caller on a host reaches for `sysl.time.now` and `sysl.posix.rand`. Only
-`u.to_string()` allocates — the text is the `Display`, so `print(u)` and `s"$u"` write the same 36
+`u.to_string()` allocates — the text is the `Display`, so `println(u)` and `s"$u"` write the same 36
 characters — and it allocates one 36-byte string; `to_bytes` allocates nothing, for a caller
 writing the compact form.
 

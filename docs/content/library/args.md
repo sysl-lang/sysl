@@ -498,7 +498,7 @@ the entry point the compiler lays out is what makes it. A name nearly nobody wri
 in the set every file gets for free, so a program that does want it names `sysl.args.args_of` and
 says so.
 
-**It cannot live beside the platform externs in [`sysl.sys`](/library/sys/).** This calls `print` and
+**It cannot live beside the platform externs in [`sysl.sys`](/library/sys/).** This calls `println` and
 `exit`, which are `sysl`'s, and `sysl` reaches `sysl.sys` for its printing — putting both in one
 module would make the two depend on each other, which the
 [acyclic module graph](/reference/modules/) refuses. What is left in `sys` is a **leaf that needs

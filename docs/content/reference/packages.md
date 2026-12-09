@@ -2985,7 +2985,7 @@ dependencies {
 ```
 
 ```text
-print(kernel.capacity(), kernel.tracing())
+println(kernel.capacity(), kernel.tracing())
 ```
 
 ```

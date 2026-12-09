@@ -516,7 +516,7 @@ println(head, b[1..2], b[3..].len, b[..][4])
 
 ## It compares and renders as the sequence it holds
 
-A `Buf[T]` is the growable form of a `[]T`, so it answers `==` and `print` the way one does — both
+A `Buf[T]` is the growable form of a `[]T`, so it answers `==` and `println` the way one does — both
 by delegating to `view()`, which is the elements it actually has:
 
 ```sysl
@@ -556,7 +556,7 @@ which is also why a width pads the whole rendering rather than each element.
 **A `&Buf` compares as the buffer does.** A reference
 [compares through its referent](/reference/memory/#references-compare-through-their-referent)
 wherever the referent has an `Eq`, so `==` between two of them compares the elements; `===` asks
-whether they are the same buffer. `print` on one is refused, and the deref is the way to the value:
+whether they are the same buffer, and the deref is the way to the value:
 
 ```sysl
 import sysl.buf.{Buf, buf}

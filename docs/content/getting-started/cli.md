@@ -150,7 +150,7 @@ linker's built-in directories ahead of another one there. That is an install of 
 SDK, and `SYSL_NO_CACHE` is for it.
 
 This saves most of what `run` costs, because compilation usually dominates. In a 9,600-line module
-with three git dependencies, a program whose body is `print("hi")` takes 9.2 seconds to compile and
+with three git dependencies, a program whose body is `println("hi")` takes 9.2 seconds to compile and
 almost no time to run; with the binary kept, only the run remains.
 
 **`test` keeps its binary the same way**, which matters most for a suite you run repeatedly while
@@ -829,13 +829,13 @@ $ cat greeting.lsysl
 
 A program of one statement.
 
-    print("hi")
+    println("hi")
 $ sysl weave greeting.lsysl
 <!doctype html>
 …
 <h1 id="the-greeting">The greeting</h1>
 <p>A program of one statement.</p>
-<pre><code class="language-sysl"><span class="hl-function">print</span><span class="hl-punctuation">(</span><span class="hl-string">&quot;hi&quot;</span><span class="hl-punctuation">)</span>
+<pre><code class="language-sysl"><span class="hl-function">println</span><span class="hl-punctuation">(</span><span class="hl-string">&quot;hi&quot;</span><span class="hl-punctuation">)</span>
 </code></pre>
 …
 ```
@@ -1055,7 +1055,7 @@ it was, including line endings, tabs, trailing blanks and a missing final newlin
 no migration lists the migrations.
 
 **`print-to-println`** turns every call of the built-in `print` into `println`, the name 0.19
-gives it. It finds calls with the compiler's own lexer, so it leaves alone a `print` in a comment,
+gives it; from 0.19.0 a call of `print` is refused, and the refusal names this migration. It finds calls with the compiler's own lexer, so it leaves alone a `print` in a comment,
 in a string, after a dot (`x.print(…)`), as a field, and `prints(`. It looks at four kinds of text:
 
 - a `.sysl` file;
@@ -2085,10 +2085,10 @@ at fault — and stops at the end of the line, since only that one line is quote
 
 ```
 error: 'b' of 'add' is int, but string was given
- --> hello.sysl:7:14
+ --> hello.sysl:7:16
   |
-7 | print(add(x, "two"))
-  |              ^^^^^
+7 | println(add(x, "two"))
+  |                ^^^^^
 ```
 
 A driver error — a problem *around* the compilation rather than inside it — is prefixed

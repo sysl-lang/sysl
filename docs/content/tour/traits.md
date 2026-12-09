@@ -330,7 +330,7 @@ APIs are built this way; [the reference](/reference/traits/) covers it.
 
 ## Implementing `Display`
 
-`Display` is usually the first trait to implement, because `print` and `to_string` use it:
+`Display` is usually the first trait to implement, because `println` and `to_string` use it:
 
 ```sysl
 struct Point

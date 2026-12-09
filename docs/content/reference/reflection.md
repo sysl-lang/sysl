@@ -1147,7 +1147,7 @@ From another module the same `H` is `Opaque` and `H::Fields` is refused.
 ## There is no run-time reflection
 
 **Every query is answered at compile time.** A descriptor is plain data, so a program may place a
-type's name or a table of its field names in the object file (`print(T::Name)` prints a string
+type's name or a table of its field names in the object file (`println(T::Name)` prints a string
 constant), but there is nothing to ask of a value at run time. There is no `any` type, a trait object
 carries no description of the type behind it, and a program that does not use reflection pays nothing
 for it. A type's methods and a module's declarations are not reflected either, since the methods

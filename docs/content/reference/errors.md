@@ -3054,7 +3054,7 @@ each declaring a `failed` for the same type could not be told apart at a call, b
 no arguments, so nothing about the call could say which was meant.
 
 **It latches rather than returning a result**, and the streams built on it rely on that: an
-implementation stays straight-line, `print(x)` stays a statement, and a caller checks once after a
+implementation stays straight-line, `println(x)` stays a statement, and a caller checks once after a
 series of operations rather than after each one. Whether a stream *ended* is a separate question from
 whether it failed, which is why reading reports the first with an empty result and leaves `failed`
 to report the second.

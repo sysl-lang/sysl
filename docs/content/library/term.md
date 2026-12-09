@@ -252,7 +252,7 @@ their input closed, so `raw()` declines and the cooked path is what runs.
 everything else as it was found. Both are made from the mode the first of them found, so moving from
 one to the other is never a drift. Output translation is **asserted rather than assumed** in `raw` —
 nothing here turns it off, so leaving it out looked safe, and a terminal that arrives without it makes
-every `print` stair-step down the screen while the editor's own output looks fine.
+every `println` stair-step down the screen while the editor's own output looks fine.
 
 **Signals go, in both, and that is a choice rather than a limitation.** Leaving `isig` alone would
 keep Ctrl-C interrupting, which reads like a feature for a REPL — and a program interrupted with echo

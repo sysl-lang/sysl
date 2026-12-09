@@ -378,7 +378,7 @@ of a `struct` or `enum`.
 | `Add` `Sub` `Mul` `Div` `Rem` `Neg` | arithmetic |
 | `BitAnd` `BitOr` `BitXor` `Shl` `Shr` `Not` | bitwise |
 | `Zero`, `One` | the identities |
-| `Display` | rendering to a sink; `x.to_string()` and `print` go through it |
+| `Display` | rendering to a sink; `x.to_string()` and `println` go through it |
 | `Hash` | hashing |
 | `Index`, `IndexSet` | `x[i]` and `x[i] = v` |
 | `Iterate` | what `for x in` walks |

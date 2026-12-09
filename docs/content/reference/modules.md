@@ -733,7 +733,7 @@ Two of the capabilities are checked differently, and the difference is worth kno
 
 - **`heap` is finer than the declaration**, and the standard library is why. Inferring it per module
   would put the whole of `sysl` on one side of a line that runs through the middle of it, since
-  `print` allocates nothing and `from_utf8` does — so the inferred half is asked of **what a module
+  `println` allocates nothing and `from_utf8` does — so the inferred half is asked of **what a module
   calls** rather than of which modules it depends on.
 - **`os`, `posix` and `libc` are exactly the declaration**, since they gate which modules *exist*
   rather than what the language allows. `libc` is the one no module gives up — there is no
@@ -963,7 +963,7 @@ A module's effective set is the target's intersected with its own narrowing, so 
 reach whichever of the two removed it — and both are answered at the same edge. `@no_os` is the half
 you can see in the file. The other half is the machine: on a target whose
 [`sysl.hocon`](/reference/packages/#capabilities) says `os = false`, **every** module of the
-program is one that may not reach `sysl.fs`, with nothing written anywhere. A `print(exists("/tmp"))`
+program is one that may not reach `sysl.fs`, with nothing written anywhere. A `println(exists("/tmp"))`
 in a program with no clause at all is refused:
 
 ```text
@@ -1201,7 +1201,7 @@ needs, and a dependency that came and went with a use would not be.
 The **anonymous root module** sits outside the graph: nothing can depend on it, having no name for
 another module to write.
 
-**The standard module does not sit outside it.** Writing `print` records an edge on `sysl` like any
+**The standard module does not sit outside it.** Writing `println` records an edge on `sysl` like any
 other reference, and that is deliberate. For a program the edge is inert — nothing in the library can
 point back at a program's module, so it can never close a cycle — but *within the library* it is the
 whole of what keeps the split honest. `sysl` reaches `sysl.sys` for the C functions its printing is

@@ -4,7 +4,7 @@ summary: The language and its standard library, in the order they make sense to 
 weight: 20
 ---
 
-The tour teaches sysl in one pass, from `print` to a program that reads its input and reports what
+The tour teaches sysl in one pass, from `println` to a program that reads its input and reports what
 it found. It assumes you already program in some language and have used one with static types. It
 does not assume you have used a systems language.
 

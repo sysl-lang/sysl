@@ -716,7 +716,7 @@ diagnostic's caret, so *every freestanding program would link it*.
 **The measurement was right and the inference was wrong.** What a program links is decided by the
 functions it calls, not by the modules it names: the standard library is an archive with an object
 per C file, a member is pulled in only to resolve a symbol something already referenced, and the link
-drops what nothing reaches. A program whose whole text is `print(1)` carries no table today, and
+drops what nothing reaches. A program whose whole text is `println(1)` carries no table today, and
 `sysl.unicode` is in the standard library — the whole Unicode Character Database, not just the case
 mapping. [Its page](/library/unicode/#what-it-costs) has the numbers.
 
@@ -923,8 +923,8 @@ They agree with `to_string` to the byte, and that is the property that makes the
 half with an interpolation must not be able to tell which half a number came through. `push_real`
 writes what `to_string` writes for the same reason.
 
-They take `long` and `ulong` rather than one member per width — the bargain the `print` family
-makes. [Overloading](/reference/declarations/) would give a set of members one *name*; it would not
+They take `long` and `ulong` rather than one member per width — the bargain `printi` and `printu`
+make. [Overloading](/reference/declarations/) would give a set of members one *name*; it would not
 give them one *body*, which is what the widening buys. A narrower integer reaches them as it stands,
 since every `int` is a `long` ([implicit conversions](/reference/expressions/#which-conversions-are-implicit));
 one that is not — a `ulong` at `push_int` — is refused rather than reinterpreted:
@@ -971,7 +971,7 @@ println(b.len())
 'len' is a property of 'StrBuilder': write 'b.len'
 ```
 
-**A builder renders as the text it holds.** `b.to_string()`, an interpolation and `print(b)` all show
+**A builder renders as the text it holds.** `b.to_string()`, an interpolation and `println(b)` all show
 the text gathered so far and leave the builder as it was, so it may go on being appended to; `finish`
 is the spelling that takes the text out as a `string` of its own.
 

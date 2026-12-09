@@ -513,10 +513,10 @@ val h = Half::Bits(16384)
 'Half::Bits' would make a value nothing checks against 'Half' — write 'Half(q15::Bits(…))', which checks it
 ```
 
-`print` and `str` write the **shortest decimal that reads back as the same value**, never in
+`println` and `to_string` write the **shortest decimal that reads back as the same value**, never in
 exponent form: `0.0000000005` says which place the one bit is in.
 
-**Printing one allocates nothing**: a fixed value is a scalar, and `print` writes its digits from a
+**Printing one allocates nothing**: a fixed value is a scalar, and `println` writes its digits from a
 buffer in the caller's own frame, as it does an integer's — so it prints under `@no_alloc`, and on a
 board with no heap. `x.to_string()` and `s"$x"` make a `string` of the same characters, and so allocate.
 
@@ -535,7 +535,7 @@ level 0.75
 ```
 
 **Every fixed-point type is a `Display` and a `Debug`**, so a `[T: Display]` bound and a `&Display`
-take one, and `x.display(out, fmt)` writes the characters `print` writes, padded as a width asks. The
+take one, and `x.display(out, fmt)` writes the characters `println` writes, padded as a width asks. The
 family is `sysl.FixedPoint`, whose one member `decimal()` is the compiler's own renderer: a view of
 the digits in the caller's frame, for the statement that asks and no longer. Nothing allocates:
 
