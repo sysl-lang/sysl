@@ -406,7 +406,7 @@ private call_read(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
                     if frozen.is_some() then frozen.unwrap() else sum_receiver(cx, receiver, member, args, expected)
 
             if texpr_type(tr) == Unknown
-                read_all_beside_deferred(cx, args)
+                read_all_beside_unknown(cx, args)
                 return tr
 
             // **The receiver is handed over as it stands.** A call reaches through one level of
@@ -443,14 +443,28 @@ private call_value(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
     // settled here.
     val deferred = !reading.1 && probe == Unknown && cx.an.deferred_read && !cx.an.unknown_read
 
+    // **A head whose `?` comes of a name poisoned by a mistake already told** -- `g[0](x)` over
+    // `val g = nope()`, `y[int](x)` -- is that mistake's consequence, so the call says nothing of its
+    // own, as calling the name itself does not (`call_through`). A selection out of one whose own
+    // reading was refused -- `y[lost](x)` -- is read again for real, so what it names is told where
+    // it stands; any other refused head is still no evidence of a callable.
+    val poisoned = probe == Unknown && cx.an.unknown_read && (!reading.1 || selection_head(callee))
+
     cx.an.deferred_read = before.0 || cx.an.deferred_read
     cx.an.unknown_read = before.1 || cx.an.unknown_read
 
     if deferred
         val recv = type_expr_bare(cx, callee)
 
-        read_all_beside_deferred(cx, args)
+        read_all_beside_unknown(cx, args)
         return recv
+
+    if poisoned
+        if reading.1 then type_expr_bare(cx, callee)
+
+        read_all_beside_unknown(cx, args)
+        cx.an.poison_quietly()
+        return bad_expr(span)
 
     // An exported alias of a function pointer is called through as the pointer it names, here as
     // where a local holds one (`call_through`).
@@ -481,6 +495,12 @@ private call_value(cx: &Analyzer, span: Span, callee: Expr, args: Buf[Expr],
 
             call_member(cx, span, recv, "call", args, expected)
 end call_value
+
+// Whether a call's head selects out of a value -- an element or a field -- rather than making one.
+private selection_head(e: Expr) -> bool = *e.kind match
+    Index(_, _, _) -> true
+    Field(_, _, _) -> true
+    _ -> false
 
 // Whether the name a dotted path starts with is a local, which a module of that spelling is then
 // not: the nearest binding wins.
@@ -527,7 +547,7 @@ private written_member_call(cx: &Analyzer, span: Span, recv: Expr, member: strin
     val tr = sum_receiver(cx, recv, member, args, expected)
 
     if texpr_type(tr) == Unknown
-        read_all_beside_deferred(cx, args)
+        read_all_beside_unknown(cx, args)
         return tr
 
     call_member(cx, span, tr, member, args, expected, receiver_bound(cx, recv), targs)
@@ -5343,8 +5363,17 @@ private call_through(cx: &Analyzer, span: Span, name: string, args: Buf[Expr],
     if local.ty == Unknown && local.deferred
         val recv = name_expr(cx, span, name, None)
 
-        read_all_beside_deferred(cx, args)
+        read_all_beside_unknown(cx, args)
         return recv
+
+    // **A name whose type is `?` is a consequence of a mistake already told** -- a refused `&f`, a
+    // binding of an undefined call -- so calling it says nothing more: the call is `?` too, and only
+    // what its arguments name is still told. Saying the name "is ? and is not callable" would name a
+    // type the reader never wrote, as a second cause of the one mistake.
+    if local.ty == Unknown
+        read_all_beside_unknown(cx, args)
+        cx.an.poison_quietly()
+        return bad_expr(span)
 
     // An exported alias of a function pointer is called through as the pointer it names.
     repr(local.ty) match

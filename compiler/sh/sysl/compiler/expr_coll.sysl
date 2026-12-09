@@ -427,6 +427,20 @@ private part_at(e: Expr, i: usize) -> Expr = *e.kind match
 
 // -- reading one ---------------------------------------------------------------------------------
 
+// Whether what stands in a subscript is written as a type -- a scalar, a declared type, a type
+// parameter, `&T` in parentheses, `Box[int]` -- rather than as a value no binding nearer stands for.
+private index_written_as_type(cx: &Analyzer, e: Expr) -> bool
+    if spelled_as_type(cx, e) then return true
+
+    *e.kind match
+        Ident(n) ->
+            cx.lookup(n).is_none() &&
+                (scalar_named(n, 64).is_some() || bound_type(cx.subst, n).is_some() ||
+                 lookup_type_key(cx.an, cx.scope, n).is_some())
+        Index(head, _, _) -> index_written_as_type(cx, head)
+        _ -> false
+end index_written_as_type
+
 index_expr(cx: &Analyzer, span: Span, receiver: Expr, index: Expr,
            expected: Option[Type]) -> TExpr
     *index.kind match
@@ -436,8 +450,11 @@ index_expr(cx: &Analyzer, span: Span, receiver: Expr, index: Expr,
 
     val raw = type_expr_bare(cx, receiver)
 
+    // What stands in the brackets of a `?` is read for the names it uses -- unless it is written as a
+    // type, which makes the brackets a type argument list (`y[int](x)`) rather than an index.
     if texpr_type(raw) == Unknown
-        read_beside_deferred(cx, index)
+        if !index_written_as_type(cx, index) then read_beside_unknown(cx, index)
+
         return raw
 
     // `p[i]` on a raw pointer is C's, unchecked: the pointer is a bare address, so the subscript is
@@ -831,8 +848,8 @@ private slice_expr(cx: &Analyzer, span: Span, receiver: Expr, lo: Option[Expr], 
     val rt = texpr_type(tr)
 
     if rt == Unknown
-        if lo.is_some() then read_beside_deferred(cx, lo.unwrap())
-        if hi.is_some() then read_beside_deferred(cx, hi.unwrap())
+        if lo.is_some() then read_beside_unknown(cx, lo.unwrap())
+        if hi.is_some() then read_beside_unknown(cx, hi.unwrap())
         return tr
 
     // **A view of a literal that does not finish is that literal**: there is no array to view, and

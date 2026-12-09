@@ -185,13 +185,91 @@ pfu_positional_unknown()
     assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    val P(a) = y\n    a\n"),
               pfu_nope() + "\n7:5: undefined name 'a'")
 
-@test("calling a '?' value is still refused, as the reference refuses it")
+// -- a '?' callee ----------------------------------------------------------------------------------
+//
+// **A callee whose type is `?` is never reported as not callable**: the call is `?` too, and says
+// nothing of its own. What its arguments name is still read, and a name standing for nothing there
+// is a mistake of its own; what their types are is the callee's to say, so an argument that could
+// only be told by what it is passed to (a closure, a `None`, an empty array) says nothing.
+
+@test("calling a '?' value says nothing more")
 pfu_call_unknown()
     if !pfu_ready() then return
 
-    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    y()\n"),
-              pfu_nope() + "\n6:5: 'y' is ? and is not callable — a callable is a closure, or a " +
-              "value of a type that implements the call trait")
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    y()\n"), pfu_nope())
+
+@test("a call of a '?' value still tells what its arguments name, and nothing of what they are")
+pfu_call_unknown_reads_its_arguments()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    y(gone, x -> x + 1, None, [])\n"),
+              pfu_nope() + "\n6:7: undefined name 'gone'")
+
+@test("a name bound to a refused '&f' of a generic is called quietly, its arguments still read")
+pfu_call_refused_address()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "id[T](x: T) -> T = x\n\nf() -> int\n    val g = &id\n    g(gone)\n" +
+                       "    g(1)\n"),
+              "7:13: 'id' is generic, so which copy of it this addresses depends on its type arguments, " +
+              "and nothing here says what they are — write them, as '&id[T]', or write the type this " +
+              "is stored in, as 'var f: *extern(…) -> … = &id'\n8:7: undefined name 'gone'")
+
+@test("a name bound to a refused expression is called quietly")
+pfu_call_refused_binding()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = 1 + \"s\"\n    y(3)\n"),
+              "5:17: '+' needs matching types, got int and string")
+
+@test("a method of a '?' receiver is called quietly, its arguments still read")
+pfu_call_member_of_unknown()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    y.m(1)\n    y.m(gone)\n" +
+                       "    y.a.m(2)\n"),
+              pfu_nope() + "\n7:9: undefined name 'gone'")
+
+@test("a '?' value called with a type argument list is called quietly, its arguments still read")
+pfu_call_unknown_with_type_arguments()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    y[int](1)\n    y[P](gone)\n" +
+                       "    val z = y[int]\n    z\n"),
+              pfu_nope() + "\n7:10: undefined name 'gone'")
+
+@test("an element of a '?' value is called quietly, and its index and arguments are still read")
+pfu_call_element_of_unknown()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    y[0](1)\n    y[0](gone)\n" +
+                       "    y[lost](2)\n"),
+              pfu_nope() + "\n7:10: undefined name 'gone'\n8:7: undefined name 'lost'")
+
+@test("an index or a slice of a '?' value tells what its bounds name, and nothing more")
+pfu_index_of_unknown()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "f() -> int\n    val y = nope()\n    val a = y[gone]\n" +
+                       "    val b = y[lost..<2]\n    a + b.len\n"),
+              pfu_nope() + "\n6:15: undefined name 'gone'\n7:15: undefined name 'lost'")
+
+@test("a '?' value called in a generic says nothing more, however often it is instantiated")
+pfu_call_unknown_in_a_generic()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "g[T](x: T) -> T\n    val y = nope()\n    y(x)\n\n" +
+                       "f() -> int\n    println(g(\"s\"))\n    g(1)\n"),
+              pfu_nope())
+
+@test("a '?' value called in a closure, a nested function or a method says nothing more")
+pfu_call_unknown_in_a_closure_nested_or_method()
+    if !pfu_ready() then return
+
+    assert_eq(pfu_said(pfu_head() + "    m(self) -> int\n        val y = nope()\n        y(gone)\n\n" +
+                       "f() -> int\n    val y = nope()\n    val c = () -> y(1)\n    inner() -> int = y(2)\n" +
+                       "    c() + inner()\n"),
+              "5:17: undefined function 'nope'\n6:11: undefined name 'gone'\n9:13: undefined function 'nope'")
 
 // -- a generic type's member, settled from its arguments -------------------------------------------
 

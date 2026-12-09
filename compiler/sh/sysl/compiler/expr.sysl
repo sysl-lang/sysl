@@ -2861,14 +2861,21 @@ analyze_operands(cx: &Analyzer, operands: Buf[Expr], expected: Option[Type],
     out
 end analyze_operands
 
-// Reads what stands beside a value deferred to each instantiation and would otherwise go unread --
-// the arguments of a call on it, the index into it -- for the names it uses. **A generic's
-// definition is the one place an uncalled generic is read**, so `m.method(nope)` over a name a
-// pattern over a `V` bound is told `nope` is undefined there, as `val q = nope` is; what the parts'
-// types are is the instantiation's to say, so nothing else the reading said is kept
-// (`Analysis.keep_naming_since`).
-read_beside_deferred(cx: &Analyzer, e: Expr)
-    if !cx.at_definition || !cx.an.defers(Unknown) then return
+// Reads what stands beside a value whose type is `?` and would otherwise go unread -- the arguments
+// of a call on it, the index into it -- for the names it uses.
+//
+// - **A value deferred to each instantiation**: a generic's definition is the one place an uncalled
+//   generic is read, so `m.method(nope)` over a name a pattern over a `V` bound is told `nope` is
+//   undefined there, as `val q = nope` is; an instantiation reads it as the call it is there.
+// - **A value poisoned by a mistake already told** (`y(nope)` over `val y = undefined()`, `g(x)` over
+//   a refused `&f`): the call says nothing of its own, but a name its parts use that stands for
+//   nothing is a mistake of their own, and is told.
+//
+// Either way what the parts' types are is the callee's to say, and it cannot, so nothing else the
+// reading said is kept (`Analysis.keep_naming_since`): read with nothing expected, a `None` or a
+// closure would say it cannot tell what it is.
+read_beside_unknown(cx: &Analyzer, e: Expr)
+    if cx.an.defers(Unknown) && !cx.at_definition then return
 
     val part = *e.kind match
         NamedArg(_, value) -> value
@@ -2877,12 +2884,12 @@ read_beside_deferred(cx: &Analyzer, e: Expr)
 
     type_expr(cx, part, None)
     cx.an.keep_naming_since(mark)
-end read_beside_deferred
+end read_beside_unknown
 
 // The same, for each argument of a call.
-read_all_beside_deferred(cx: &Analyzer, parts: Buf[Expr])
+read_all_beside_unknown(cx: &Analyzer, parts: Buf[Expr])
     for e in parts
-        read_beside_deferred(cx, e)
+        read_beside_unknown(cx, e)
 
 // Whether the operands of a wrapping or saturating operator that have a type of their own agree on
 // it, refusing the pair where they do not: `u8 +| u16` widens to nothing, as Rust's
