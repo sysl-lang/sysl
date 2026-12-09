@@ -1,0 +1,672 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, from_utf8_unchecked, str_builder}
+
+// `print-to-println`: every call of the built-in `print` becomes a call of `println`, which is what
+// `print` is called from 0.19.
+//
+// **A call is found by the compiler's own lexer, never by a pattern over the text.** A `print` in a
+// comment, in a string a program prints, behind a dot (`x.print(…)`), as a field, or spelled
+// `` `print` `` is no call of the built-in, and the token stream already says so. What the tokens
+// cannot say -- which declaration a bare name reaches -- is answered conservatively: a run of text
+// that declares, binds or imports anything called `print` (or `println`, which the rewritten call
+// would reach instead) keeps every call it has, and each one is reported as skipped with the reason.
+//
+// **Four kinds of text are program text**: a `.sysl` file itself; the program a literate `.lsysl`
+// source tangles to, with its fenced illustrations; a string literal in a test file (an `@tests`
+// line or a `@test` function) whose text reads as a program; and a ```` ```sysl ```` fence in a `.md`
+// page. An embedded literal is read from its decoded value, and each call found there is carried
+// back to the literal's spelling by its place among the `print`s the two hold -- the spelling and
+// the value hold the same ones, in the same order, or the literal is left alone and reported.
+// Everything else in a file is left byte for byte as it was.
+//
+// A literal that does not read as a program -- no block, no declaration or statement word, no `=`
+// or `->`, and no call of `print` heading a statement -- is an expected output or an expression
+// quoted for a parser, and is reported rather than changed. So is a call in a literal of a
+// program's own source, which may be text the program prints (`print("print(x)")`): a template
+// there is moved by hand. A run of program text that lexes but does not parse is rewritten and each
+// site listed as a fallback, so a deliberately broken program in a test still moves with the rest
+// and is looked at; one whose indentation only a fragment could have is read line by line.
+
+// One call site the migration did not rewrite outright: the line it is on in the file, and why.
+struct FixSite
+    line: usize
+    why: string
+
+// What the migration makes of one file: its new text, how many calls it rewrote, the rewritten ones
+// that sit in text that does not parse, the ones it left alone, and the places a person should look
+// at though nothing there was a call.
+struct FileFix
+    text: string
+    rewritten: usize
+    fallback: Buf[FixSite]
+    skipped: Buf[FixSite]
+    review: Buf[FixSite]
+
+// What a run of program text says about `print`: where each call of the built-in starts in it, why
+// none of them may be touched (`""` where nothing stops them), and whether it reads as a program.
+private struct PrintScan
+    calls: Buf[usize]
+    blocked: string
+    shaped: bool
+
+// Whether a token ends where a statement may begin on the same line.
+private heads_a_statement(t: Tok) -> bool =
+    t == Keyword("=") || t == Keyword("->") || t == Keyword("then") || t == Keyword("else") || t == Keyword("do")
+
+// Where a run of program text was found, which decides how sure a call in it is.
+private enum UnitKind
+    // A `.sysl` file itself, or a page's fence: program text by where it is.
+    Outright
+
+    // A literal in a test file, which is program text if it reads as a program.
+    InTest
+
+    // A literal in a program's own source, which may be text the program prints.
+    InSource
+
+// How one `print` or `println` token is being used.
+private enum NameUse
+    // A call of whatever the bare name reaches.
+    CallOfName
+
+    // A member or a module segment, which says nothing about the bare name.
+    Elsewhere
+
+    // A declaration, a binding or an import of the name.
+    Declares
+
+// The migration over one file, chosen by its name: a `.md` page's `sysl` fences, or a `.sysl` file
+// and the programs embedded in its literals. Any other file comes back unchanged.
+fix_print_text(name: string, text: string) -> FileFix
+    var fix = FileFix(text, 0, buf(), buf(), buf())
+    var edits: Buf[TextEdit] = buf()
+
+    if name.ends_with(".md")
+        fix_fences(text, false, &edits, &fix)
+    else if name.ends_with(LiterateExtension)
+        fix_literate(name, text, &edits, &fix)
+    else if name.ends_with(".sysl")
+        fix_sysl_file(text, &edits, &fix)
+    end if
+
+    fix.text = apply_edits(text, edits.view())
+    fix
+end fix_print_text
+
+// A `.sysl` file: its own calls, then each literal's.
+private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
+    val toks = lex(source_of("fix.sysl", text)) match
+        Err(d) ->
+            skip_textual(text, 0, text.bytes.len, s"the file does not lex: ${d.message}", fix)
+            return
+        Ok(t) -> t
+
+    fix_unit(text, 0, text.bytes.len, text, buf(), Outright, edits, fix)
+
+    val own = fix.rewritten
+
+    // A literal in a test file holds the programs the test builds; one in a program's own source may
+    // be text the program prints, so a call found there is reported rather than rewritten.
+    val kind = if has_tests_line(text) then InTest else InSource
+
+    // The literals naming `print` with no call of it: a parse tree, a diagnostic or an output that
+    // may be describing one of the programs rewritten here.
+    var mentions: Buf[usize] = buf()
+
+    for i in 0..<toks.len()
+        toks[i].value match
+            StrLit(value) ->
+                if fix_literal(text, toks[i].span, value, buf(), kind, edits, fix) == 0 && names_print(value)
+                    mentions.push(toks[i].span.start)
+            StrInterp(parts, exprs, _, starts, _, _) ->
+                // The holes are the host's code; each stands in the program as a name, and its
+                // spelling is left out of the search for `print`s.
+                var b = str_builder()
+                var holes: Buf[Span] = buf()
+
+                for k in 0..<parts.len()
+                    b.push(parts[k])
+
+                    if k < exprs.len()
+                        b.push("hole")
+                        holes.push(Span(starts[k], starts[k] + exprs[k].bytes.len))
+                end for
+
+                val joined = b.finish()
+
+                if fix_literal(text, toks[i].span, joined, holes, kind, edits, fix) == 0 && names_print(joined)
+                    mentions.push(toks[i].span.start)
+            _ -> ()
+    end for
+
+    if fix.rewritten == own then return
+
+    for m in mentions.view()
+        fix.review.push(FixSite(line_of(text, m), "the literal names 'print' but calls nothing: if it " +
+                                "describes a program rewritten here (a tree, a diagnostic), it changes too"))
+end fix_sysl_file
+
+// A literal whose value may be a program. Answers how many calls it holds, rewritten or not.
+private fix_literal(text: string, at: Span, value: string, holes: Buf[Span], kind: UnitKind,
+                    edits: *Buf[TextEdit], fix: *FileFix) -> usize
+    if !value.contains("print") then return 0
+
+    fix_unit(text, at.start, at.end, dedented(value), holes, kind, edits, fix)
+
+// Whether the file holds tests: a line of its own reading `@tests`, or a `@test` function.
+private has_tests_line(text: string) -> bool
+    for line in split_lines(text).view()
+        val t = line.trim()
+
+        if t == "@tests" || t == "@test" || t.starts_with("@test(") then return true
+    end for
+
+    false
+end has_tests_line
+
+// Whether `print` stands in the text as a whole word.
+private names_print(text: string) -> bool
+    for k in occurrences(text, 0, text.bytes.len, buf()).view()
+        val before = k == 0 || !word_or_dot(text.bytes[k - 1])
+        val after = k + 5 >= text.bytes.len || !word_or_dot(text.bytes[k + 5])
+
+        if before && after then return true
+    end for
+
+    false
+end names_print
+
+// A literate source: the program its indented blocks tangle to, each call carried back to the
+// document by the tangle's own map, and its fenced illustrations as a page's fences.
+private fix_literate(name: string, text: string, edits: *Buf[TextEdit], fix: *FileFix)
+    val doc = source_of(name, text)
+    val tangled = tangle_literate(doc) match
+        Err(d) ->
+            skip_textual(text, 0, text.bytes.len, s"the document does not tangle: ${d.message}", fix)
+            return
+        Ok(t) -> t
+
+    val program = from_utf8_unchecked(tangled.bytes)
+
+    scan_print(program) match
+        Err(why) -> skip_textual(text, 0, text.bytes.len, s"the program does not lex: $why", fix)
+        Ok(scan) ->
+            for c in scan.calls.view()
+                val at = untangle_offset(doc, tangled, c)
+
+                if scan.blocked != "" then
+                    fix.skipped.push(FixSite(line_of(text, at), scan.blocked))
+                else if at + 5 > text.bytes.len || text[at..<at + 5] != program[c..<c + 5] then
+                    fix.skipped.push(FixSite(line_of(text, at), "the tangle's map does not lead back to the call"))
+                else
+                    edits.push(TextEdit(at + 5, 0, "ln"))
+                    fix.rewritten += 1
+            end for
+
+    fix_fences(text, true, edits, fix)
+end fix_literate
+
+// Every ```sysl fence of a page, its body read with the fence's indentation taken off; in a
+// literate source, `bare` takes a fence with no language named too, which is how one shows sysl.
+private fix_fences(text: string, bare: bool, edits: *Buf[TextEdit], fix: *FileFix)
+    var at: usize = 0
+    val n = text.bytes.len
+
+    while at < n
+        val end_of_line = line_end(text, at)
+        val ticks = fence_ticks(text, at, end_of_line)
+
+        if ticks == 0
+            at = next_line(text, end_of_line)
+            continue
+        end if
+
+        val info = fence_info(text, at, end_of_line)
+        val is_sysl = info == "sysl" || (bare && info == "")
+        val body = next_line(text, end_of_line)
+        var close = body
+        var closed = false
+
+        while close < n
+            val e = line_end(text, close)
+
+            if closing_fence(text, close, e, ticks)
+                closed = true
+                break
+            end if
+
+            close = next_line(text, e)
+        end while
+
+        if is_sysl
+            if closed then
+                fix_unit(text, body, close, dedented(text[body..<close]), buf(), Outright, edits, fix)
+            else
+                skip_textual(text, body, close, "the fence is never closed", fix)
+        end if
+
+        at = if closed then next_line(text, line_end(text, close)) else n
+    end while
+end fix_fences
+
+// One run of program text, `view`, read from `text[from..<to]` minus `holes`: its calls rewritten
+// in `text`, or reported.
+//
+// Answers how many calls it found, rewritten or not.
+private fix_unit(text: string, from: usize, to: usize, view: string, holes: Buf[Span], kind: UnitKind,
+                 edits: *Buf[TextEdit], fix: *FileFix) -> usize
+    val literal = kind != Outright
+
+    // A piece of a program -- a test's statements glued between other literals -- may have an
+    // indentation no whole file could; read with every line's indentation taken off, its calls are
+    // still found, though no longer by a reading that knows its blocks.
+    var scanned = view
+    var read = scan_print(view)
+    val whole_file = from == 0 && to == text.bytes.len
+
+    if read.is_err() && !whole_file
+        val again = scan_print(flat(view))
+
+        if again.is_ok()
+            read = again
+            scanned = flat(view)
+        end if
+    end if
+
+    val flattened = scanned != view
+
+    val scan = read match
+        Err(why) ->
+            if literal && !program_like(view) then return 0
+
+            skip_textual(text, from, to, s"the text does not lex: $why", fix)
+            return 0
+        Ok(s) -> s
+
+    if scan.calls.is_empty() then return 0
+
+    // Where each call is in the spelling: the spelling and the view hold the same `print`s in the
+    // same order, so a call's place among the view's is its place among the spelling's.
+    val seen = occurrences(scanned, 0, scanned.bytes.len, buf())
+    val spelt = occurrences(text, from, to, holes)
+
+    var places: Buf[usize] = buf()
+
+    for c in scan.calls.view()
+        var k: usize = 0
+
+        while k < seen.len() && seen[k] != c do k += 1
+
+        places.push(k)
+    end for
+
+    if seen.len() != spelt.len()
+        for _ in places.view()
+            fix.skipped.push(FixSite(line_of(text, from), "its spelling and its value hold different " +
+                                     "'print's, so a call cannot be placed"))
+        return places.len()
+    end if
+
+    var why = scan.blocked
+
+    if why == "" && literal && !scan.shaped
+        why = "the literal does not read as a program (an expected output or a quoted expression)"
+
+    if why == "" && kind == InSource
+        why = "a literal in a program's own source, not a test's: what it holds may be text the program prints"
+
+    if why != ""
+        for k in places.view() do fix.skipped.push(FixSite(line_of(text, spelt[k]), why))
+        return places.len()
+    end if
+
+    var fallback = ""
+
+    if flattened then
+        fallback = "rewritten by its tokens alone: the text is a fragment whose indentation does not lex"
+    else if parse(source_of("fix.sysl", view)).report.has_errors() then
+        fallback = "rewritten by its tokens alone: the text around it does not parse"
+
+    for k in places.view()
+        edits.push(TextEdit(spelt[k] + 5, 0, "ln"))
+        fix.rewritten += 1
+
+        if fallback != "" then fix.fallback.push(FixSite(line_of(text, spelt[k]), fallback))
+    end for
+
+    places.len()
+end fix_unit
+
+// The text with every line's indentation taken off.
+private flat(text: string) -> string
+    val lines = split_lines(text)
+    var b = str_builder()
+
+    for k in 0..<lines.len()
+        b.push(lines[k][leading_blanks(lines[k])..])
+
+        if k + 1 < lines.len() then b.push("\n")
+    end for
+
+    b.finish()
+end flat
+
+// What the lexer says about `print` in one run of program text, or why it would not read it.
+private scan_print(view: string) -> Result[PrintScan, string]
+    val toks = lex(source_of("fix.sysl", view)) match
+        Err(d) -> return Err(d.message)
+        Ok(t) -> t
+
+    var calls: Buf[usize] = buf()
+    var blocked = ""
+    var shaped = false
+
+    // For each open block, whether it holds the members of a struct, a trait or an impl.
+    var blocks: Buf[bool] = buf()
+    var line_start: usize = 0
+    var line_opens_members = false
+    var last_opened_members = false
+
+    for i in 0..<toks.len()
+        toks[i].value match
+            Newline ->
+                last_opened_members = line_opens_members
+                line_opens_members = false
+                line_start = i + 1
+            Indent ->
+                blocks.push(last_opened_members)
+                shaped = true
+                line_start = i + 1
+            Dedent ->
+                blocks.pop()
+                line_start = i + 1
+            Keyword(w) ->
+                if w == "struct" || w == "trait" || w == "impl" then line_opens_members = true
+                if shape_word(w) then shaped = true
+            QuotedIdent(n) ->
+                if (n == "print" || n == "println") && blocked == ""
+                    blocked = s"the text names its own '$n' (line ${line_of(view, toks[i].span.start)})"
+            Ident(n) ->
+                if n == "print" || n == "println"
+                    val in_members = blocks.len() > 0 && blocks[blocks.len() - 1]
+
+                    name_use(toks.view(), i, line_start, in_members) match
+                        CallOfName ->
+                            if n == "print"
+                                calls.push(toks[i].span.start)
+
+                                // A call heading a statement is a program's, even one statement
+                                // long: a whole program may be `print("hi")`.
+                                if i == line_start || heads_a_statement(toks[i - 1].value) then shaped = true
+                            end if
+                        Elsewhere -> ()
+                        Declares ->
+                            if blocked == ""
+                                blocked = s"the text declares its own '$n' " +
+                                          s"(line ${line_of(view, toks[i].span.start)})"
+                end if
+            _ -> ()
+    end for
+
+    Ok(PrintScan(calls, blocked, shaped))
+end scan_print
+
+// Whether a reserved word or an operator makes a run of text read as a program rather than output.
+private shape_word(w: string) -> bool =
+    w == "import" || w == "module" || w == "struct" || w == "enum" || w == "trait" || w == "impl" ||
+    w == "extern" || w == "val" || w == "var" || w == "if" || w == "while" || w == "loop" ||
+    w == "for" || w == "match" || w == "return" || w == "defer" || w == "const" || w == "private" ||
+    w == "type" || w == "=" || w == "->"
+
+// How the `print` or `println` at `i` is used.
+private name_use(toks: []const Spanned[Tok], i: usize, line_start: usize, in_members: bool) -> NameUse
+    val prev = if i > 0 then toks[i - 1].value else Newline
+    val next = if i + 1 < toks.len then toks[i + 1].value else Eof
+    val importing = line_start < toks.len && toks[line_start].value == Keyword("import")
+
+    // `x.print(…)`, a field, a module path's segment -- unless an import's last segment names it.
+    if prev == Keyword(".")
+        if importing && next != Keyword(".") && next != Keyword(".*") && next != Keyword("as")
+            return Declares
+
+        return Elsewhere
+    end if
+
+    if importing then return if next == Keyword("as") then Elsewhere else Declares
+
+    // The first name on a line in a struct, trait or impl body is a member being declared.
+    if in_members && first_name_on_line(toks, line_start, i) then return Elsewhere
+
+    if next != Keyword("(") then return Declares
+
+    val close = matching_close(toks, i + 1) match
+        None -> return CallOfName
+        Some(j) -> j
+
+    // A parameter's `name: T` is a declaration's, never a call's; a `:` elsewhere in an argument
+    // (`if const T: Display`) is not one.
+    var depth: usize = 0
+
+    for k in i + 1..<close
+        val t = toks[k].value
+
+        if t == Keyword("(") || t == Keyword("[") || t == Keyword("{") then depth += 1
+        if t == Keyword(")") || t == Keyword("]") || t == Keyword("}") then depth -= 1
+
+        if depth == 1 && t == Keyword(":") && k >= i + 3
+            val opens = toks[k - 2].value == Keyword("(") || toks[k - 2].value == Keyword(",")
+
+            toks[k - 1].value match
+                Ident(_) -> if opens then return Declares
+                _ -> ()
+        end if
+    end for
+
+    val after = if close + 1 < toks.len then toks[close + 1].value else Eof
+
+    if after == Keyword("->") || after == Keyword("=") || after == Ident("where") then return Declares
+
+    // A block under `print()` or `print(self)` is a body; under a call with arguments it is the next
+    // lines of a fragment.
+    val bare_params = close == i + 2 || toks[i + 2].value == Keyword("self")
+
+    if bare_params && after == Newline && close + 2 < toks.len && toks[close + 2].value == Indent
+        return Declares
+
+    CallOfName
+end name_use
+
+private first_name_on_line(toks: []const Spanned[Tok], line_start: usize, i: usize) -> bool
+    for k in line_start..<i
+        val annotation = k > 0 && toks[k - 1].value == Keyword("@")
+
+        toks[k].value match
+            Ident(_) -> if !annotation then return false
+            QuotedIdent(_) -> return false
+            _ -> ()
+    end for
+
+    true
+end first_name_on_line
+
+// The `)` closing the `(` at `open`.
+private matching_close(toks: []const Spanned[Tok], open: usize) -> Option[usize]
+    var depth: usize = 0
+
+    for k in open..<toks.len
+        val t = toks[k].value
+
+        if t == Keyword("(") || t == Keyword("[") || t == Keyword("{") then depth += 1
+
+        if t == Keyword(")") || t == Keyword("]") || t == Keyword("}")
+            depth -= 1
+
+            if depth == 0 then return if t == Keyword(")") then Some(k) else None
+        end if
+    end for
+
+    None
+end matching_close
+
+// Whether text that would not lex looked like a program anyway: a `print(` at the head of a line.
+private program_like(view: string) -> bool
+    for line in split_lines(view).view()
+        val head = line.trim_start()
+
+        if head.starts_with("print") && head[5..].trim_start().starts_with("(") then return true
+
+    false
+
+// The text's lines, without their breaks.
+private split_lines(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    var at: usize = 0
+
+    while at <= text.bytes.len
+        val e = line_end(text, at)
+
+        out.push(text[at..<e])
+
+        if e >= text.bytes.len then break
+
+        at = e + 1
+    end while
+
+    out
+end split_lines
+
+// Where `print` stands in `text[from..<to]`, outside `holes`.
+private occurrences(text: string, from: usize, to: usize, holes: Buf[Span]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+    var at = from
+
+    loop
+        val k = text.index_of_from("print", at) match
+            None -> break
+            Some(k) -> k
+
+        if k + 5 > to then break
+
+        var in_hole = false
+
+        for h in holes.view()
+            if k >= h.start && k < h.end then in_hole = true
+
+        if !in_hole then out.push(k)
+
+        at = k + 1
+    end loop
+
+    out
+end occurrences
+
+// Every textual `print(` in a run the migration could not read, reported where it stands.
+private skip_textual(text: string, from: usize, to: usize, why: string, fix: *FileFix)
+    for k in occurrences(text, from, to, buf()).view()
+        val bare = k == 0 || !word_or_dot(text.bytes[k - 1])
+        val called = k + 5 < to && text.bytes[k + 5] == u8('(')
+
+        if bare && called then fix.skipped.push(FixSite(line_of(text, k), why))
+    end for
+
+private word_or_dot(c: u8) -> bool =
+    (c >= u8('a') && c <= u8('z')) || (c >= u8('A') && c <= u8('Z')) || (c >= u8('0') && c <= u8('9')) ||
+    c == u8('_') || c == u8('.') || c == u8('`') || c == u8('$')
+
+// The text with the indentation every non-blank line shares taken off.
+dedented(text: string) -> string
+    val lines = split_lines(text)
+    var least: usize = 0
+    var have = false
+
+    for line in lines.view()
+        val lead = leading_blanks(line)
+
+        if lead == line.bytes.len then continue
+
+        if !have || lead < least
+            least = lead
+            have = true
+    end for
+
+    if least == 0 then return text
+
+    var b = str_builder()
+
+    for k in 0..<lines.len()
+        val line = lines[k]
+        val cut = if leading_blanks(line) < least then leading_blanks(line) else least
+
+        b.push(line[cut..])
+
+        if k + 1 < lines.len() then b.push("\n")
+    end for
+
+    b.finish()
+end dedented
+
+private leading_blanks(line: string) -> usize
+    var k: usize = 0
+
+    while k < line.bytes.len && (line.bytes[k] == u8(' ') || line.bytes[k] == u8('\t')) do k += 1
+
+    k
+
+// -- a page's fences -------------------------------------------------------------------------------
+
+// The offset the line holding `at` ends at: its `\n`, or the end of the text.
+private line_end(text: string, at: usize) -> usize = text.index_of_byte_from(u8('\n'), at).unwrap_or(text.bytes.len)
+
+private next_line(text: string, end_of_line: usize) -> usize =
+    if end_of_line < text.bytes.len then end_of_line + 1 else text.bytes.len
+
+// How many backticks open a fence on the line `text[at..<e]`, or 0 where it opens none.
+private fence_ticks(text: string, at: usize, e: usize) -> usize
+    var k = at
+
+    while k < e && text.bytes[k] == u8(' ') do k += 1
+
+    var n: usize = 0
+
+    while k + n < e && text.bytes[k + n] == u8('`') do n += 1
+
+    if n >= 3 then n else 0
+end fence_ticks
+
+// The first word of a fence's info string.
+private fence_info(text: string, at: usize, e: usize) -> string
+    val line = text[at..<e].trim()
+    var k: usize = 0
+
+    while k < line.bytes.len && line.bytes[k] == u8('`') do k += 1
+
+    var w = k
+
+    while w < line.bytes.len && line.bytes[w] != u8(' ') && line.bytes[w] != u8('\r') do w += 1
+
+    line[k..<w]
+end fence_info
+
+// Whether `text[at..<e]` closes a fence opened with `ticks` backticks: that many or more, and nothing
+// else but blanks.
+private closing_fence(text: string, at: usize, e: usize, ticks: usize) -> bool
+    val line = text[at..<e].trim()
+    var n: usize = 0
+
+    while n < line.bytes.len && line.bytes[n] == u8('`') do n += 1
+
+    n >= ticks && n == line.bytes.len
+end closing_fence
+
+// The 1-based line `offset` is on.
+line_of(text: string, offset: usize) -> usize
+    var line: usize = 1
+
+    for k in 0..<offset
+        if text.bytes[k] == u8('\n') then line += 1
+
+    line
+end line_of

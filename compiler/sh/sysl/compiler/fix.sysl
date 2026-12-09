@@ -1,0 +1,223 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{entries, is_file, is_link, read_text, write_text}
+import sysl.text.{Search, str_builder}
+
+// `sysl fix <migration> [--check] [--skip <path>]… <path>…` -- a source change a release asks of
+// every program, made by the compiler that knows the language rather than by a pattern over the text.
+//
+// **A migration is a set of edits keyed by offset**, worked out from the compiler's own reading of a
+// file and applied in one pass, so everything between two edits comes out byte for byte as it went
+// in -- line endings, tabs, trailing blanks and a missing final newline included. Each migration
+// reports, beside what it changed, every site it would not touch and why, so what is left for a
+// person is a list rather than a hunt. A migration run twice changes nothing the second time.
+//
+// A path is a file or a directory; a directory is walked for `.sysl`, `.lsysl` and `.md` files, leaving out
+// hidden directories and symbolic links (a worktree's `CLAUDE.md` link is somebody else's file).
+// `--skip` leaves out a path and everything under it. `--check` writes nothing and fails if anything
+// would change -- the form a CI job, or a dry run, wants.
+
+// One edit to a text: the `len` bytes at `at` become `text`.
+struct TextEdit
+    at: usize
+    len: usize
+    text: string
+
+// The text with every edit made. The edits need not arrive in order, and must not overlap.
+apply_edits(text: string, edits: []const TextEdit) -> string
+    if edits.len == 0 then return text
+
+    var order: Buf[TextEdit] = buf()
+
+    for e in edits
+        var k = order.len()
+
+        while k > 0 && order[k - 1].at > e.at do k -= 1
+
+        order.insert(k, e)
+    end for
+
+    var b = str_builder()
+    var at: usize = 0
+
+    for e in order.view()
+        b.push(text[at..<e.at])
+        b.push(e.text)
+        at = e.at + e.len
+    end for
+
+    b.push(text[at..])
+    b.finish()
+end apply_edits
+
+// The migrations `sysl fix` knows, each with what it does.
+fix_migrations() -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    out.push(("print-to-println", "every call of the built-in 'print' becomes 'println', as 0.19 names it"))
+    out
+end fix_migrations
+
+// One file through the named migration, which `fix_arguments` has already found among
+// `fix_migrations`. There is one so far.
+private migrate(migration: string, name: string, text: string) -> FileFix =
+    if migration == "print-to-println" then fix_print_text(name, text) else FileFix(text, 0, buf(), buf(), buf())
+
+fix_usage() -> string = "usage: sysl fix <migration> [--check] [--skip <path>]... <path>..."
+
+private fix_usage_with_list() -> string
+    var b = str_builder()
+
+    b.push(fix_usage())
+    b.push("\nmigrations:")
+
+    for m in fix_migrations().view() do b.push(s"\n  ${m.0}: ${m.1}")
+
+    b.finish()
+end fix_usage_with_list
+
+// What a `sysl fix` command line asks for.
+private struct FixRequest
+    migration: string
+    check: bool
+    skips: Buf[string]
+    paths: Buf[string]
+
+private fix_arguments(args: []const string) -> Result[FixRequest, Buf[string]]
+    var req = FixRequest("", false, buf(), buf())
+    var mistakes: Buf[string] = buf()
+    var i: usize = 2
+
+    while i < args.len
+        if args[i] == "--check"
+            req.check = true
+        else if args[i] == "--skip"
+            if i + 1 >= args.len
+                mistakes.push("'--skip' takes a path")
+            else
+                req.skips.push(trimmed_dir(args[i + 1]))
+                i += 1
+        else if args[i].starts_with("-")
+            mistakes.push(s"unknown option '${args[i]}'")
+        else if req.migration == ""
+            req.migration = args[i]
+        else
+            req.paths.push(args[i])
+        end if
+
+        i += 1
+    end while
+
+    if req.migration == "" then return Err(mistakes)
+
+    var known = false
+
+    for m in fix_migrations().view()
+        if m.0 == req.migration then known = true
+
+    if !known then mistakes.push(s"'${req.migration}' is not a migration")
+    if known && req.paths.is_empty() then mistakes.push("name the files or directories to migrate")
+    if mistakes.len() > 0 then return Err(mistakes)
+
+    Ok(req)
+end fix_arguments
+
+private trimmed_dir(p: string) -> string =
+    if p.len > 1 && p.ends_with("/") then p[0..<p.len - 1] else p
+
+fix_command(args: []const string, say: string -> unit, note: string -> unit) -> int
+    val req = fix_arguments(args) match
+        Err(mistakes) ->
+            note(if mistakes.len() > 0 then misused(mistakes, fix_usage_with_list()) else fix_usage_with_list())
+            return Misused
+        Ok(r) -> r
+
+    var files: Buf[string] = buf()
+
+    for p in req.paths.view()
+        val root = trimmed_dir(p)
+
+        if is_file(root) then
+            files.push(root)
+        else if is_directory(root) then
+            collect_fixable(root, req.skips, &files)
+        else
+            note(refused(s"'$p' is neither a file nor a directory"))
+            return Failed
+    end for
+
+    var changed: usize = 0
+    var rewritten: usize = 0
+    var fallback: usize = 0
+    var skipped: usize = 0
+    var review: usize = 0
+
+    for f in files.view()
+        val text = read_text(f) match
+            Err(e) ->
+                note(refused(s"'$f' cannot be read: $e"))
+                return Failed
+            Ok(t) -> t
+
+        val fix = migrate(req.migration, f, text)
+
+        for s in fix.fallback.view() do say(s"$f:${s.line}: fallback: ${s.why}")
+        for s in fix.skipped.view() do say(s"$f:${s.line}: skipped: ${s.why}")
+        for s in fix.review.view() do say(s"$f:${s.line}: review: ${s.why}")
+
+        fallback += fix.fallback.len()
+        skipped += fix.skipped.len()
+        review += fix.review.len()
+
+        if fix.text != text
+            changed += 1
+            rewritten += fix.rewritten
+
+            say(s"$f: ${fix.rewritten} rewritten")
+
+            if !req.check
+                write_text(f, fix.text) match
+                    Err(e) ->
+                        note(refused(s"'$f' cannot be written: $e"))
+                        return Failed
+                    Ok(_) -> ()
+            end if
+        end if
+    end for
+
+    val verb = if req.check then "would change" else "changed"
+
+    say(s"sysl fix ${req.migration}: ${files.len()} files read, $changed $verb, $rewritten sites rewritten " +
+        s"($fallback in text that does not parse), $skipped sites skipped, $review to review")
+
+    if req.check && changed > 0 then Failed else Fine
+end fix_command
+
+// Every `.sysl`, `.lsysl` and `.md` file under `dir`, in name order, leaving out hidden directories, symbolic
+// links and the skipped paths.
+private collect_fixable(dir: string, skips: Buf[string], out: *Buf[string])
+    for s in skips.view()
+        if s == dir then return
+
+    val names = sort_names(entries(dir).unwrap_or(buf()))
+
+    for name in names.view()
+        if name.starts_with(".") then continue
+
+        val p = join_path(dir, name)
+
+        if is_link(p) then continue
+
+        if is_directory(p) then
+            collect_fixable(p, skips, out)
+        else if (is_sysl_file(name) || name.ends_with(".md")) && !skipped_file(p, skips) then
+            out.push(p)
+    end for
+end collect_fixable
+
+private skipped_file(p: string, skips: Buf[string]) -> bool
+    for s in skips.view()
+        if s == p then return true
+
+    false
