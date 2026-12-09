@@ -34,9 +34,11 @@ The other `::` attributes — `Color::First`, `Int::Max`, `T::Min` — are on
 
 **`T::Kind` is a value of the standard enum `Kind`**, with one variant for each structure a type can
 have: `Struct`, `Tuple`, `SimpleEnum`, `DataEnum`, `Union`, `Array`, `Vector`, `Slice`, `Int`,
-`Float`, `Fixed`, `Bool`, `Char`, `String`, `Unit`, `Ref`, `Weak`, `Pointer`, `Fn`, `Trait` and
-`Opaque`. A subtype has the kind of the type it narrows, a bitfield struct is a `Struct`, and a
-closure, which is reached through a reference, is a `Ref`.
+`Float`, `Fixed`, `Bool`, `Char`, `String`, `Unit`, `Ref`, `Weak`, `Pointer`, `Fn`, `Trait`,
+`Opaque` and `Never`. A subtype has the kind of the type it narrows, a bitfield struct is a `Struct`,
+and a closure, which is reached through a reference, is a `Ref`. `never` is `Never`: a body
+instantiated at it — `println`'s, for a call with a diverging argument — asks what it is as any
+instantiation does.
 
 ```sysl
 struct Point
@@ -67,6 +69,16 @@ print(Kind::Image(f64::Kind), Kind::Image(bool::Kind), Kind::Image(unit::Kind))
 Struct SimpleEnum DataEnum Union
 Tuple Array String
 Float Bool Unit
+```
+
+```sysl
+kind_of[T]() -> string = Kind::Image(T::Kind)
+
+print(kind_of[never](), kind_of[int]())
+```
+
+```output
+Never Int
 ```
 
 `Kind` is an ordinary enum, so it compares with `==` and is the usual condition of an `if const`:

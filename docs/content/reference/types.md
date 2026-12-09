@@ -814,7 +814,8 @@ it is `()` and a store writes nothing, so neither touches memory. This is what l
 that takes the address of a `T` compile at `unit` like at any other type. C sees a `*unit` as a
 `void *`. An array, a slice or a `Buf` of `unit` is accepted and takes no storage: `[(); 1000000]`
 has length one million and occupies zero bytes, an element reads as `()`, and indexing is still
-bounds-checked. An array of `never` is refused, as there is no value to fill it with.
+bounds-checked. An array type of `never` is refused, as there is no value to fill it with; an array
+literal with a diverging element is an expression that does not finish (below).
 
 ```sysl
 through[T](x: T) -> T
@@ -896,6 +897,45 @@ var o: Option[&never] = None
 parameter is never inferred from one: `id(exit(1))` is refused, as `val x = exit(1)` is. A read of
 storage whose type is `never` — the payload an `Err` arm binds out of a `Result[T, never]`, or a
 parameter of a body instantiated at `never` — is not refused: no run reaches it.
+
+**A tuple, an array literal, a `[v; n]` fill, a pack tail (`..A`) or a slice tail (`...T`) with a part
+that does not finish is itself an expression that does not finish**, of type `never`, as
+`(1, panic())` is in Rust and Scala. The parts before the diverging one are evaluated left to right,
+the diverging one runs, and nothing after it is evaluated: no tuple or array is built, and each owned
+part already made is dropped, once, on the way out — exactly as for the arguments a call evaluated
+before a diverging one, which is the same rule (a struct literal is such a call). It is an argument
+like any other diverging one, and binding it is refused: `val t: (int, int) = (1, panic())` is
+`val t = exit(1)` again.
+
+**The one place a generic parameter is inferred from a diverging argument is a pack tail**: each
+element of the pack is read off its own argument, and the diverging one's element is `never`. So
+`println("a", f(), panic("stop"), f())` is a call of `println` at `(string, int, never, int)` that is
+never made: it runs `f` once, then panics, and writes nothing of the line.
+
+```sysl
+struct Loud
+    n: int
+
+impl Drop for Loud
+    drop(*self)
+        println("drop", self.n)
+
+mk(n: int) -> &Loud
+    println("mk", n)
+    Loud(n)
+
+first(t: (&Loud, int, &Loud)) -> int = t.0.n
+
+early(stop: bool) -> int = first((mk(1), (if stop then return 7 else return 8), mk(3)))
+
+println(early(true))
+```
+
+```output
+mk 1
+drop 1
+7
+```
 
 ## Raw pointers
 
@@ -1395,7 +1435,9 @@ a tuple's fields are named for their positions — so a part is a **place** like
 `q.0 = 30` and `q.1 += 1` write through it.
 
 **The type is inferred from the parts.** `(3, 4)` is a `(int, int)`, and an annotation is needed only
-where the parts alone do not determine it, as anywhere else.
+where the parts alone do not determine it, as anywhere else. A tuple with a part that does not finish
+does not finish either: it is a `never`, its parts run up to that one and no tuple is built
+([`unit` and `never`](#unit-and-never)).
 
 **A tuple is taken apart with the ordinary comma binding**, `val a, b = q`, or with a
 [tuple pattern](/reference/patterns/) in a `match`.

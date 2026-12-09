@@ -115,6 +115,39 @@ var bytes = [1u8, 300]
 the literal 300 does not fit byte
 ```
 
+**A literal with an element that does not finish does not finish either.** The elements before it
+are evaluated in order, it runs, and nothing after it is: no array is built, an owned element already
+made is dropped on the way out, and the literal is a `never`, standing wherever a value of any array
+type could ([`unit` and `never`](/reference/types/#unit-and-never)). A `[v; n]` whose `v` does not
+finish is the same, and so is a `...T` tail written with a diverging argument: the call is never made.
+
+```sysl
+sum(xs: ...int) -> int
+    var s = 0
+
+    for x in xs
+        s += x
+
+    s
+
+note(n: int) -> int
+    println("note", n)
+    n
+
+first(row: [3]int) -> int = row[0]
+
+early(stop: bool) -> int = first([note(1), (if stop then return 7 else return 8), note(3)])
+tail(stop: bool) -> int = sum(note(4), (if stop then return 9 else return 0), note(5))
+
+println(early(true), tail(true))
+```
+
+```output
+note 1
+note 4
+7 9
+```
+
 **Tuple elements meet part by part**, each part by the same rule, however deeply they nest: a bare
 literal part takes the type of the part at its place in another element, so the `0`s below are
 `long`s and the list is a `[3](long, int)`. A tuple written out of bare literals alone takes the
