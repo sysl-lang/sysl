@@ -1,0 +1,94 @@
+module sh.sysl.compiler
+@tests
+
+// `print` is refused from 0.19.0 (`reference/io.md § The printing functions`): the compiler's own form
+// is gone, `println` is an ordinary library function, and the name is a tombstone in the `sysl` module
+// (`library/sysl/print.sysl`), so an unmigrated call is told what to write and which tool rewrites a
+// tree, and never compiles to a line without its newline. A tombstone is asked only once nothing else
+// claims the name, so a program's own `print` -- a function, a local, a parameter, a method, a field
+// -- is the one meant. The helpers are `tests_enm_enum_run.sysl`'s.
+
+private val PrrRefusal =
+    "'print' was removed in 0.19.0: it is now 'println' (it prints a newline); " +
+    "'sysl fix print-to-println' rewrites a tree"
+
+// ---- the refusal
+
+@test("a call of print is refused, with println and the rewriting tool named")
+prr_call_refused()
+    if !enm_ready() then return
+
+    val said = enm_err("val x = 3\nprint(\"x is\", x)\n")
+
+    assert(enm_says(said, PrrRefusal), said)
+    assert(enm_says(said, "main.sysl:2:1"), said)
+
+@test("print with no arguments, and print inside a function body, are refused the same way")
+prr_empty_and_nested_refused()
+    if !enm_ready() then return
+
+    assert(enm_says(enm_err("print()\n"), PrrRefusal))
+    assert(enm_says(enm_err("f(n: int)\n    print(n)\n\nf(1)\n"), PrrRefusal))
+
+@test("print in a generic body is refused at the body, whatever the instantiation")
+prr_generic_refused()
+    if !enm_ready() then return
+
+    assert(enm_says(enm_err("show[T](x: T)\n    print(x)\n\nshow(1)\n"), PrrRefusal))
+
+@test("print named as a value, qualified by its module, or imported by name is refused")
+prr_value_qualified_import_refused()
+    if !enm_ready() then return
+
+    assert(enm_says(enm_err("val f = print\n"), PrrRefusal))
+    assert(enm_says(enm_err("sysl.print(1)\n"), PrrRefusal))
+    assert(enm_says(enm_err("import sysl.{print}\n\nprintln(1)\n"), PrrRefusal))
+
+@test("nothing is built of a refused program: no line comes out without its newline")
+prr_nothing_built()
+    if !enm_ready() then return
+
+    val out = enm_ran("print(1)\nprintln(2)\n")
+
+    assert(enm_says(out, "it did not exit zero"), out)
+    assert(enm_says(out, PrrRefusal), out)
+
+// ---- a program's own print
+
+@test("a program's own function named print is the one called")
+prr_own_function()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("print(n: int) = println(\"mine\", n)\n\nprint(3)\n"), "mine 3\n")
+
+@test("a local, and a parameter, named print are the ones called")
+prr_local_and_parameter()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("run()\n    val print = (s: string) -> prints(s + \"!\\n\")\n    print(\"local\")\n\nrun()\n"),
+              "local!\n")
+    assert_eq(enm_ran("twice(print: (int) -> unit)\n    print(1)\n    print(2)\n\ntwice(n -> println(n * 10))\n"),
+              "10\n20\n")
+
+@test("a method named print, and a field named print, are untouched")
+prr_method_and_field()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("struct Page\nend Page\n\nimpl Page\n    print(self) = println(\"page\")\n\nPage().print()\n"),
+              "page\n")
+    assert_eq(enm_ran("struct Doc\n    print: int\n\nval d = Doc(7)\nprintln(d.print, Doc(print = 8).print)\n"),
+              "7 8\n")
+
+@test("prints and eprints still write without a newline")
+prr_prints_unaffected()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("prints(\"a\")\nprints(\"b\\n\")\n"), "ab\n")
+    assert_eq(enm_ran("eprints(\"to stderr\\n\")\n"), "to stderr\n")
+
+@test("println, eprintln and eprint answer as before")
+prr_println_family()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("println(1, \"two\", 3.5, true)\n"), "1 two 3.5 true\n")
+    assert_eq(enm_ran("eprint(\"e\")\neprintln(1, 2)\n"), "e1 2\n")

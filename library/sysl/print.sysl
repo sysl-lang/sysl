@@ -4,9 +4,8 @@ import sysl.io.sys.fd_flush
 import sysl.raw.ptr_cast
 import sysl.sys.{sysl_putchar, sysl_stdout_write, sysl_write}
 
-/** The printing surface, which lives in the library rather than in the compiler. `print(a, b, c)` is
- * a desugaring onto these one-value functions, chosen by each argument's static type, so the
- * compiler knows a handful of *names* and implements no printing of its own.
+/** The printing surface, which lives in the library rather than in the compiler: `println` and its
+ * neighbours below are ordinary functions, and the compiler implements no printing of its own.
  *
  * Everything goes out through the single sink `putbytes`, and that is not incidental: two mechanisms
  * means two buffers, and output emerging in the wrong order. Where there is a C library it hands the
@@ -133,6 +132,12 @@ eprintln[..A](xs: ..A) = line[true, true](xs...)
 
 eprint[..A](xs: ..A) = line[true, false](xs...)
 
+// `print` was the compiler's own form for a line of output; it is `println` now, an ordinary function
+// above. The name is kept as a tombstone rather than reused, so an unmigrated `print(x)` is refused
+// with what to write instead and never compiles to something that drops its newline. A program's own
+// `print` is found before the tombstone is asked about, so it keeps working.
+@removed("it is now 'println' (it prints a newline); 'sysl fix print-to-println' rewrites a tree", "0.19.0") print()
+
 // Standard output is `putbytes`, the one function a freestanding target replaces; standard error is
 // `eputbytes`. Which is decided while compiling.
 private put[const Err: bool](b: []const u8)
@@ -181,7 +186,7 @@ private shown[const Err: bool, T](x: T)
 
         put[Err](b[0..<encode_utf8(x, b[0..<4])])
     elif const T::Kind == Kind.Pointer
-        // A raw pointer shows its address, as `print` does: the storage behind it may not be the
+        // A raw pointer shows its address: the storage behind it may not be the
         // program's to read, so it is never followed. A method call would be: `x.debug(…)` on a `*T`
         // reaches the target's own `debug`.
         debug_address(usize(x), out_of[Err](), FormatSpec(0, -1, false))
@@ -189,7 +194,7 @@ private shown[const Err: bool, T](x: T)
         x.display(out_of[Err](), FormatSpec(0, -1, false))
     elif const T::Kind == Kind.Opaque
         // An opaque type's layout is its own module's, so with no `Debug` of its own all that can be
-        // shown from here is its name -- `print`'s `<H>`.
+        // shown from here is its name, `<H>`.
         if const T: Debug
             x.debug(out_of[Err](), FormatSpec(0, -1, false))
         else
@@ -201,7 +206,8 @@ private shown[const Err: bool, T](x: T)
 
 // **A value whose whole printed form is a placeholder is told, as a warning, at the argument the
 // caller wrote**: the program still builds and prints the placeholder, but a `println(w)` that shows
-// `<writer>` was almost certainly meant to show something. The kinds and the words are `print`'s own.
+// `<writer>` was almost certainly meant to show something. The kinds and the words are the ones an
+// interpolation hole is told with.
 private placeholder_told[T](x: T)
     if const T::Kind == Kind.Fn
         compile_warning("printing this value shows only '<fn>': a callable carries nothing to show; " +

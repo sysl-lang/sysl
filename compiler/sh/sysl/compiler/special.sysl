@@ -6,152 +6,19 @@ import sysl.buf.{Buf, buf}
 
 // The forms the compiler answers to by name, and implements no part of.
 //
-// **`print` is a DESUGARING and not a builtin.** The compiler knows a handful of *names* the way it
-// already knows `Option`'s variants, and the printing itself is the library's: a scalar reaches the
-// library renderer for its width, and everything else reaches its own `Display`. Putting the seam at
-// a name is what keeps the printing surface out of the compiler.
-
-// `print(a, b, ...)` -- each value rendered by the library function its type reaches, a space
-// between and a newline at the end.
-//
-// **The space and the newline go out as characters rather than one-character strings**, so printing
-// a number reaches nothing that allocates: a `string` is reference-counted, and a single
-// `prints(" ")` would pull the whole reference-counting runtime and an allocator into a program
-// whose own code asks for neither.
-//
-// **Every argument is evaluated, left to right, before anything is written**, as for any call: in
-// `print("a", f())` whatever `f` prints itself comes out before the `a`, and an argument that traps
-// or returns through `?` leaves nothing of the line behind. Where a later argument could do anything
-// at all -- anything but a literal or a local's value -- each argument that is not a literal is
-// stored into a hidden local first, all inside the one statement, so a view of a temporary
-// (`s().bytes[0..<2]`) still has its temporary when it is written. The writes then read the locals;
-// nothing is rendered into a string on the way, so the no-allocation path is kept.
-print_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
-    var typed: Buf[TExpr] = buf()
-    var settles = false
-
-    for i in 0..<args.len()
-        val t = type_expr_bare(cx, args[i])
-
-        if i > 0 && !quiet_arg(t) then settles = true
-        typed.push(t)
-
-    var decls: Buf[TStmt] = buf()
-    var parts: Buf[TExpr] = buf()
-    var shown: Buf[TExpr] = buf()
-
-    for i in 0..<typed.len()
-        val t = typed[i]
-        val ty = texpr_type(t)
-
-        if !settles || literal_arg(t) || ty == Unknown
-            shown.push(t)
-        else if ty == Never
-            // Nothing after a diverging argument runs, and nothing of the line is written.
-            parts.push(t)
-            return TExpr(span, TBlockExpr(TBlock(decls, Some(TExpr(span, TSeq(parts))), Unit)))
-        else if ty == Unit
-            parts.push(t)
-            shown.push(TExpr(span, TZero(Unit)))
-        else
-            val held = cx.fresh_name(s"${ModuleSep}printed")
-            val load = TExpr(span, TLoad(held, ty))
-
-            decls.push(TVarDecl(held, ty, TExpr(span, TZero(ty)), None))
-            parts.push(TExpr(span, TStore(load, t, ty, false)))
-            shown.push(load)
-    end for
-
-    for i in 0..<shown.len()
-        if i > 0 then parts.push(print_char(cx, span, ' '))
-
-        val v = through_ref(cx, shown[i])
-
-        warn_placeholder(cx, args[i].span, args[i], v)
-        parts.push(print_one(cx, span, v))
-
-    parts.push(print_char(cx, span, '\n'))
-
-    if decls.is_empty() then return TExpr(span, TSeq(parts))
-
-    TExpr(span, TBlockExpr(TBlock(decls, Some(TExpr(span, TSeq(parts))), Unit)))
-end print_call
-
-// A value that is the same whenever it is read: a literal.
-private literal_arg(t: TExpr) -> bool = *t.kind match
-    TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TBoolLit(_) | TNullLit(_) -> true
-    _ -> false
-
-// An argument whose evaluation can change nothing an earlier argument reads: a literal, or a local's
-// value (no rendering can assign to a caller's local).
-private quiet_arg(t: TExpr) -> bool = *t.kind match
-    TLoad(_, _) -> true
-    _ -> literal_arg(t)
+// **Printing is the library's.** `println` and its neighbours are ordinary functions of the `sysl`
+// module; what is left here is what an interpolation hole, `to_string` and `debug` need: the choice of
+// the `Display` or `Debug` block a value renders through.
 
 // **A reference renders as what it refers to**, through the one level a member call reaches through
 // to find an `impl` -- which is why no block may be written for `&T` itself. Every rendering form
-// (`print`, `str`, an interpolation hole, a `format` hole) takes its value through here first, so a
+// (`to_string`, `debug`, an interpolation hole, a `format` hole) takes its value through here first, so a
 // `&P`, a `&sync P` and a `&Buf[int]` print exactly as the `P` or the `Buf` would. A pointer is not
 // reached through: an address is not a value that renders the same on every run. An object keeps its
 // reference, since the reference is what carries its table.
 through_ref(cx: &Analyzer, t: TExpr) -> TExpr = texpr_type(t) match
     Ref(_, _, _) -> auto_deref(cx, t)
     _ -> t
-
-// One value, rendered by the library function that takes its type.
-//
-// **Every integer is widened to the one width its renderer takes** -- `long` or `ulong` -- so the
-// library needs one function per *kind* rather than one per type, which sysl has no overloading to
-// hide anyway. A float is the exception: each width has a renderer of its own, the digits that read
-// back being a property of the width. A scalar keeps this direct path rather than
-// going through its `Display`: the two render identically, and the one that does not build a sink
-// is the one to emit.
-private print_one(cx: &Analyzer, span: Span, t: TExpr) -> TExpr
-    val ty = texpr_type(t)
-
-    if ty == Unknown then return t
-
-    // **An `f128` renders at its own width**, in the fewest digits that read back as it: widening the
-    // other floats to a `real` is exact, but narrowing this one would print a number the program does
-    // not hold.
-    if is_quad(ty) then return library_call(cx, span, "printq", widened(span, t, Floating(128, false, None)))
-
-    // **A fixed-point value renders itself**, as the shortest decimal that reads back as the same
-    // value -- C has no conversion for one -- into a buffer on the caller's stack, and goes out as a
-    // view of those characters. It is a scalar, so printing one allocates nothing, exactly as
-    // printing the integer it is stored as does not; `str(x)` writes the same characters into a
-    // string. A subtype over one renders as its base.
-    if is_fixed(ty) then
-        return library_call(cx, span, "putbytes",
-                            TExpr(span, TIntOp("decimal", t, None, ty, Slice(byte_type(), true))))
-
-    ty match
-        // A width past 64 bits has no printf conversion to be widened to, so it renders itself
-        // first and goes out as the string that came back. That is the one scalar whose printing
-        // allocates, and it allocates because C cannot be asked to do this one.
-        Integer(bits, signed, _, _) ->
-            if bits > 64 then return library_call(cx, span, "prints", TExpr(span, TStr(t)))
-
-            if signed then library_call(cx, span, "printi", widened(span, t, Integer(64, true, false, None)))
-            else library_call(cx, span, "printu", widened(span, t, Integer(64, false, false, None)))
-        // Widening an `f32` is exact, but the widened value needs more digits than the `f32` did,
-        // so `f32(0.1)` would print as `0.10000000149011612`.
-        Floating(32, _, _) -> library_call(cx, span, "printf32", t)
-        Floating(16, true, _) -> library_call(cx, span, "printbf16", t)
-        Floating(16, _, _) -> library_call(cx, span, "printf16", t)
-        Floating(_, _, _) -> library_call(cx, span, "printr", widened(span, t, Floating(64, false, None)))
-        Bool -> library_call(cx, span, "printb", t)
-        Char -> library_call(cx, span, "printc", t)
-        Str -> library_call(cx, span, "prints", t)
-        // Everything else writes itself into standard output through the trait, which is the same
-        // dispatch `str` takes with a growable buffer in place of the sink.
-        _ -> print_display(cx, span, t)
-end print_one
-
-// One value written to standard output through its `Display`. An object dispatches through the slot
-// of its own table; every other value names the block that was written for it.
-private print_display(cx: &Analyzer, span: Span, t: TExpr) -> TExpr =
-    plan_call(span, renderer(cx, span, t, "print", "print"), stdout_call(cx, span), format_spec(cx, span))
 
 // A rendering written into `out` under `spec`: an object through the slot of its own table, every
 // other value through the function the plan names, handed the value the plan says.
@@ -173,24 +40,6 @@ private plan_call(span: Span, plan: (TExpr, string, Option[int]), out: TExpr, sp
 
             TExpr(span, TCall(plan.1, all, Unit, false))
 end plan_call
-
-// The sink a bare `print` writes into, which the library names and this compiler only calls.
-private stdout_call(cx: &Analyzer, span: Span) -> TExpr
-    val key = library_key(cx, "stdout")
-
-    if key.is_none()
-        return cx.err(span, "'print' is written in terms of the library's 'stdout', which the " +
-                      "standard module this compilation was given does not declare")
-
-    val f = cx.an.tables.funcs.get(key.unwrap())
-
-    if f.is_none() then return bad_expr(span)
-
-    cx.an.uses(key.unwrap())
-    TExpr(span, TCall(key.unwrap(), buf(),
-                      declared_result(cx, f.unwrap().scope, f.unwrap().decl.ret_type,
-                                      f.unwrap().decl.needs), false))
-end stdout_call
 
 // Whether a value renders through a printf conversion rather than through an `impl`: the five types
 // the library has a renderer of its own for.
@@ -359,7 +208,7 @@ end renderer
 // **What no block may be written for is shown by rule**: a raw pointer as its address (an `impl` for
 // a memory mode is refused, and a member call would reach through to the pointee), a callable as
 // `<fn>`, a weak reference as `weak(…)` without following it. A fixed-point value renders itself as
-// it does for `print`. Everything else has a `Debug`, its own or the one supplied for it.
+// it does for `to_string`. Everything else has a `Debug`, its own or the one supplied for it.
 private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
                  form: string) -> (TExpr, string, Option[int])
     val vt = texpr_type(t)
@@ -455,7 +304,7 @@ private slotless_text(t: Type) -> string = erased_trait(t) match
     None -> "<fn>"
 
 // `f.debug(out, fmt)` on an object whose table carries no `Debug` slot, which a generic `Debug` body
-// reaches for an `Option[&Fn…]` or a `Buf` of callables: what `print(f)` writes, under the specifier.
+// reaches for an `Option[&Fn…]` or a `Buf` of callables: what `println(f)` writes, under the specifier.
 callable_debug(cx: &Analyzer, span: Span, rty: Type, args: Buf[Expr]) -> TExpr
     if args.len() != 2 then return cx.err(span, "'debug' takes a sink and a specifier")
 
@@ -470,8 +319,8 @@ end callable_debug
 // -- a value whose whole printed form is a placeholder ---------------------------------------------
 //
 // **Printing one directly is told, as a warning**: the program still builds and prints the
-// placeholder, but a `print(w)` that shows `<writer>` was almost certainly meant to show something.
-// Only the forms a program wrote are asked -- `print`, `str` and an interpolation hole, a `format`
+// placeholder, but a `println(w)` that shows `<writer>` was almost certainly meant to show something.
+// Only the forms a program wrote are asked -- `to_string`, an interpolation hole, a `format`
 // hole, `debug(x)`, and an argument meeting a `T: Debug` bound such as `assert_eq`'s -- and never a
 // field, an element or a payload, which a supplied `Debug` shows as part of something larger.
 
@@ -541,7 +390,7 @@ end warn_placeholder_named
 private shown_text(span: Span, text: string) -> TExpr = TExpr(span, TStrLit(text))
 
 // The same, after the value has been computed: **what is shown by rule is still evaluated**, since
-// `print(print(1).to_string())` prints the `1` whatever the `()` it shows. Device memory alone is not, being
+// `println(println(1).to_string())` prints the `1` whatever the `()` it shows. Device memory alone is not, being
 // the one value whose reading is the act.
 private shown_after(span: Span, t: TExpr, text: string) -> TExpr
     var stmts: Buf[TStmt] = buf()
@@ -698,33 +547,6 @@ private counted_spec(cx: &Analyzer, span: Span, spec: string, parts: (int, int, 
     args.push(TExpr(span, TBoolLit(parts.2)))
     library_result_call_of(cx, span, "format_spec_of", args)
 end counted_spec
-
-// The separator and the terminator `print` puts around its values.
-private print_char(cx: &Analyzer, span: Span, c: char) -> TExpr =
-    library_call(cx, span, "printc", TExpr(span, TIntLit(from_int(long(int(c))), Char)))
-
-// A value at the width its renderer takes, and the value itself where it is already that width.
-private widened(span: Span, t: TExpr, to: Type) -> TExpr =
-    if texpr_type(t) == to then t else TExpr(span, TCast(t, to))
-
-// A call to a library function, built from an already-typed argument.
-//
-// **This is the one place the compiler calls a function it named itself** rather than one a program
-// wrote, so it is the one place the translation from the library's own spelling to the key it is
-// filed under belongs.
-private library_call(cx: &Analyzer, span: Span, name: string, arg: TExpr) -> TExpr
-    val key = library_key(cx, name)
-
-    if key.is_none()
-        return cx.err(span, s"'print' is written in terms of the library's '$name', which the " +
-                      "standard module this compilation was given does not declare")
-
-    var args: Buf[TExpr] = buf()
-
-    args.push(arg)
-    cx.an.uses(key.unwrap())
-    TExpr(span, TCall(key.unwrap(), args, Unit, false))
-end library_call
 
 // The key the library files one of its own names under. It is looked up rather than composed, so
 // that a library which moved a function between its modules is followed rather than guessed at --
