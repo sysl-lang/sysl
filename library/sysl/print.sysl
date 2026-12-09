@@ -132,6 +132,31 @@ eprintln[..A](xs: ..A) = line[true, true](xs...)
 
 eprint[..A](xs: ..A) = line[true, false](xs...)
 
+// **The lines most programs print are compiled once, into the standard module's artifact.** An
+// instantiation the library makes is one it ships, and a program calling `println` at one of these
+// types declares it instead of building it; a line of several values builds only its `line`, since
+// each value's `shown` is one of these. Nothing calls this: the library's analysis making the
+// instances is the whole of its work.
+private prebuilt_lines()
+    println()
+    println("")
+    println(0)
+    println(long(0))
+    println(ulong(0))
+    println(usize(0))
+    println(u8(0))
+    println(u32(0))
+    println(false)
+    println('a')
+    println(0.0)
+    println(f32(0))
+    println(f16(0))
+    println(bf16(0))
+    println(f128(0))
+    eprintln("")
+    eprintln(0)
+end prebuilt_lines
+
 // `print` was the compiler's own form for a line of output; it is `println` now, an ordinary function
 // above. The name is kept as a tombstone rather than reused, so an unmigrated `print(x)` is refused
 // with what to write instead and never compiles to something that drops its newline. A program's own
@@ -192,6 +217,22 @@ private shown[const Err: bool, T](x: T)
         var b: [4]u8
 
         put[Err](b[0..<encode_utf8(x, b[0..<4])])
+    elif const T::Kind == Kind.Float
+        // **A float goes straight to its shortest reading**, the arm of its `Display` that a value
+        // with no precision takes: the rest of that `Display`, `%g` under a precision, is a body a
+        // program printing `3.5` would otherwise carry and never run.
+        if const T::Name == "real"
+            plain_real(x, out_of[Err](), FormatSpec(0, -1, false))
+        elif const T::Name == "f32"
+            plain_f32(x, out_of[Err](), FormatSpec(0, -1, false))
+        elif const T::Name == "f16"
+            plain_f16(x, out_of[Err](), FormatSpec(0, -1, false))
+        elif const T::Name == "bf16"
+            plain_bf16(x, out_of[Err](), FormatSpec(0, -1, false))
+        elif const T::Name == "f128"
+            plain_quad(x, out_of[Err](), FormatSpec(0, -1, false))
+        else
+            x.display(out_of[Err](), FormatSpec(0, -1, false))
     elif const T::Kind == Kind.Pointer && T::Target::Kind != Kind.Trait
         // A raw pointer shows its address: the storage behind it may not be the
         // program's to read, so it is never followed. A method call would be: `x.debug(…)` on a `*T`

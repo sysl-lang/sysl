@@ -600,8 +600,8 @@ sta_the_printing_surface_is_declared()
         None -> return
         Some(t) -> t
 
-    assert(text.index_of("declare void @sysl$printi(").is_some(), "printi is declared")
-    assert(text.index_of("define void @sysl$printi(").is_none(), "and not defined")
+    assert(text.index_of("declare void @sysl$println.pk1.int(").is_some(), "println's int line is declared")
+    assert(text.index_of("define void @sysl$println.pk1.int(").is_none(), "and not defined")
 end sta_the_printing_surface_is_declared
 
 // Linking may change the text only in ways that account for themselves: a precompiled function
@@ -627,8 +627,21 @@ sta_every_lost_definition_is_accounted_for()
     val now_unneeded = sta_minus(lost, half.advertised)
 
     assert(!now_linked.is_empty(), "nothing became a declaration")
-    assert(sta_same_set(sta_minus(sta_declares(from_lib), sta_declares(from_src)), now_linked),
-           s"declared anew: ${sta_listed(sta_minus(sta_declares(from_lib), sta_declares(from_src)))}")
+
+    // **An owning function is declared with both its entries**, the `.owned` one its callers use and
+    // the by-value one beside it, where a program compiling it from source builds only the entry
+    // something names (`owned_params.sysl`). `println("two")` is such a call.
+    var accounted: Buf[string] = buf()
+
+    accounted.extend(now_linked.view())
+
+    for name in sta_minus(sta_declares(from_lib), sta_declares(from_src))
+        if holds_string(now_linked, name + ".owned") then accounted.push(name)
+
+    val anew = sta_minus(sta_declares(from_lib), sta_declares(from_src))
+
+    assert(sta_same_set(anew, accounted), s"declared anew and not linked: ${sta_listed(sta_minus(anew, accounted))}; " +
+           s"linked and not declared: ${sta_listed(sta_minus(accounted, anew))}")
 
     // The module's own runtime: the ARC blocks, and the weak bounds default -- with the two private
     // helpers it renders through -- that a module carries only while it has a check of its own.
@@ -735,12 +748,13 @@ sta_only_what_is_reached_is_linked()
         if item.index_of("sysl$").is_some() && item.index_of(".cold.").is_none()
             kept.push(item)
 
-    // `printi` is small enough to be copied into the program and inlined there (`keeps_import`), so
-    // its own definition is linked only if a call of it is left; what it calls is linked either way.
-    assert(sta_count_holding(kept, "sysl$printi") <= 1, "printi is linked at most once")
-    assert_eq(sta_count_holding(kept, "sysl$encode_utf8"), 1)
+    // `println`'s line at `int` is the artifact's, and small enough to be copied into the program and
+    // inlined there (`keeps_import`), so its own definition is linked only if a call of it is left;
+    // the digits it renders through are linked either way. An integer encodes no `char`.
+    assert(sta_count_holding(kept, "sysl$println.pk1.int") <= 1, "println's int line is linked at most once")
+    assert(sta_count_holding(kept, "sysl$render_int") == 1, s"linked: ${sta_listed(kept)}")
 
-    val gone = ["lines", "find_byte", "str_builder", "cstring", "hash_u128", "fd_reader"]
+    val gone = ["lines", "find_byte", "str_builder", "cstring", "hash_u128", "fd_reader", "encode_utf8"]
 
     for i in 0..<gone.len
         assert_eq(sta_count_holding(kept, "sysl$" + gone[i]), 0)

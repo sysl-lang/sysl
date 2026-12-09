@@ -179,3 +179,59 @@ rfa_no_owning_step_accepted()
               "var p = P(1, [2])\n\nref r = p.x\n\nbump(&p)\nr = 4\nprintln(p.x, p.y)\n"
 
     assert_eq(rfa_ran(src), "4 [3]\n")
+
+// **A pack reaches its callee as a tuple, which holds its elements by value**: a `[]int` printed under
+// a live `ref` is the callee's own copy of the handle, as a lone `[]int` argument is -- whether the
+// callee is `println`, a program's own pack function, or the pack carries a second argument.
+@test("a slice handed in a pack, to println or a program's own pack function, is the callee's own copy")
+rfa_pack_slice_accepted()
+    if !rfa_ready() then return
+
+    val src = rfa_types() + "show[..A: Debug](xs: ..A)\n    for const i in 0..<A.len\n" +
+              "        xs.i.debug(stdout(), FormatSpec(0, -1, false))\n\n" +
+              "var h = H(Node([1, 2, 3], [4], 0))\n\nref e = h.node.cell[1]\n\n" +
+              "println(h.node.cell)\nshow(h.node.cell)\nprintln()\nprintln(h.node.count, h.node.cell)\ne = 9\n" +
+              "println(h.node.cell)\n"
+
+    assert_eq(rfa_ran(src), "[1, 2, 3]\n[1, 2, 3]\n0 [1, 2, 3]\n[1, 9, 3]\n")
+end rfa_pack_slice_accepted
+
+@test("a program's own generic function taking a '[]T' by value is cleared under a live 'ref'")
+rfa_generic_slice_param_accepted()
+    if !rfa_ready() then return
+
+    val src = rfa_types() + "count[T: Debug](xs: []T) -> int\n    xs[0].debug(stdout(), FormatSpec(0, -1, false))\n" +
+              "    int(xs.len)\n\nvar h = H(Node([1, 2, 3], [4], 0))\n\nref e = h.node.cell[1]\n\n" +
+              "val k = count(h.node.cell)\ne = k\nprintln()\nprintln(h.node.cell)\n"
+
+    assert_eq(rfa_ran(src), "1\n[1, 3, 3]\n")
+end rfa_generic_slice_param_accepted
+
+@test("a struct holding the slice by value, printed under a live 'ref', is cleared")
+rfa_struct_slice_field_accepted()
+    if !rfa_ready() then return
+
+    val src = rfa_types() + "struct W\n    s: []int\n\nvar h = H(Node([1, 2, 3], [4], 0))\n\n" +
+              "ref e = h.node.cell[1]\n\nprintln(W(h.node.cell))\ne = 5\nprintln(h.node.cell)\n"
+
+    assert_eq(rfa_ran(src), "W(s: [1, 2, 3])\n[1, 5, 3]\n")
+end rfa_struct_slice_field_accepted
+
+@test("a tuple carrying a '&Node' to a callee that writes it is still refused")
+rfa_tuple_handle_refused()
+    if !rfa_ready() then return
+
+    rfa_refused(rfa_types() + "poke(p: (&Node, int)) = p.0.cell = [9]\n\n" +
+                "var h = H(Node([1, 2, 3], [4], 0))\n\nref e = h.node.cell[1]\n\npoke((h.node, 1))\ne = 5\n",
+                "'e' is a 'ref' standing on storage held in a 'Node', and 'poke' may write a 'Node'")
+end rfa_tuple_handle_refused
+
+@test("a pack function that really writes the node is still refused, whatever its pack carries")
+rfa_pack_writer_refused()
+    if !rfa_ready() then return
+
+    rfa_refused(rfa_types() + "grow(n: &Node) = n.cell = [7, 8, 9, 10]\n\nposted[..A](xs: ..A)\n    grow(h.node)\n\n" +
+                "var h = H(Node([1, 2, 3], [4], 0))\n\nref e = h.node.cell[1]\n\n" +
+                "posted(h.node.count, h.node.cell)\ne = 5\n",
+                "and 'posted' may write a 'Node'")
+end rfa_pack_writer_refused
