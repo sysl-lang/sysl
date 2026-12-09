@@ -105,11 +105,17 @@ end storage_kept
 // capability-free module declares and defines nowhere is supplied by whoever links the program, and
 // the consumer never names the supplier -- so asking whether the program reached the supplier's
 // module answers no for precisely the case the seam exists to serve.
-private walk_program(p: TProgram, own: Buf[string]) -> &Live
-    val entries = entry_points(p, own)
+private walk_program(p: TProgram, own: Buf[string]) -> &Live =
+    walk_from(p, entry_points(p, own), reached_modules(p, own), set(), false)
+
+// The walk from `entries` and the roots every program has. A function in `leaves` is arrived at but
+// not entered: its body is not this module's to lower, so what only it calls is not reached through
+// it. `tested` makes each `@test`, its reporter and each hook a root, as a test build's dispatcher
+// calls them.
+private walk_from(p: TProgram, entries: Buf[TFunc], reached: Option[Set[string]], leaves: Set[string],
+                  tested: bool) -> &Live
     val index = func_index(p)
     val exports = exports_of(p)
-    val reached = reached_modules(p, own)
 
     var extra: Buf[TFunc] = buf()
     var inits: Set[string] = set()
@@ -118,7 +124,21 @@ private walk_program(p: TProgram, own: Buf[string]) -> &Live
     val scan = type_scan()
 
     while more
-        live = reached_from(p, index, roots_of(p, entries, extra, reached, &inits))
+        val root = roots_of(p, entries, extra, reached, &inits)
+
+        if tested
+            for item in p.tests
+                add_call(root, item.func)
+
+                p.test_reporters.get(item.func) match
+                    Some(reported) -> add_call(root, reported.0)
+                    None -> ()
+
+            for item in p.hooks
+                add_call(root, item.func)
+        end if
+
+        live = reached_from(p, index, root, leaves)
 
         for entrie in entries
             add_call(live, entrie.name)
@@ -133,7 +153,27 @@ private walk_program(p: TProgram, own: Buf[string]) -> &Live
         if storage_reached(live, &inits) then more = true
 
     live
-end walk_program
+end walk_from
+
+// **What a lowering carries where some of the program's bodies are another object's** -- the
+// standard module's artifact, a `--lib` root's half -- and are only declared here (`leaves`). The
+// pruned program still holds what those bodies call, since the checks before the lowering ask about
+// the whole of it; but a function only a declared body reaches has no caller in this module. Where
+// it is `internal` it is a second, dead copy of what the artifact already defines for itself; where
+// it is another precompiled function it is a declaration nothing names.
+//
+// The roots are every root a program has, with every module counting, and every function this
+// module defines under a name the linker sees: something outside may call that one -- an artifact's
+// body reaching a function deferred to the program, a test binary's harness -- so only an `internal`
+// definition or a declaration is ever left out.
+carried_funcs(p: TProgram, leaves: Set[string]) -> Set[string]
+    var entries = entry_points(p, buf())
+
+    for f in p.funcs
+        if !f.internal && !f.ghost && !leaves.has(f.name) then entries.push(f)
+
+    walk_from(p, entries, None, leaves, true).call_set
+end carried_funcs
 
 // Adds every module `val` the walk read to `inits`, the storage whose initializers the next round
 // walks as roots; true where one was new. **An initializer is reached through its storage**: what it
@@ -543,7 +583,7 @@ end table_counts
 // function already visited adds nothing a second time. A **dynamic** call is answered with every
 // table for the trait, since a table is a constant the program can read a function out of and a
 // definition it points at has to survive.
-private reached_from(p: TProgram, index: FuncIndex, root: &Live) -> &Live
+private reached_from(p: TProgram, index: FuncIndex, root: &Live, leaves: Set[string] = set()) -> &Live
     val out = no_reached()
     val none = p.funcs.len()
 
@@ -560,6 +600,8 @@ private reached_from(p: TProgram, index: FuncIndex, root: &Live) -> &Live
         val name = queue[queue.len() - 1]
 
         queue.truncate(queue.len() - 1)
+
+        if leaves.has(name) then continue
 
         var at = index.first.get_or(name, none)
 

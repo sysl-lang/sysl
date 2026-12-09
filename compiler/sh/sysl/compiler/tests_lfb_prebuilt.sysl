@@ -3,7 +3,8 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{make_temp_dir, metadata, read_bytes, remove_dir_all, remove_file, write_bytes}
-import sysl.text.Search
+import sysl.process.capture
+import sysl.text.{join, Search}
 
 // The standard module a program links rather than compiles -- the reference's `PrebuiltStdTests`,
 // plus `StdArtifactTests`' LTO case. **The reference names it `Stdlib.resolve(Choice.Default())`;
@@ -139,9 +140,7 @@ private lfb_defines(ir: string) -> usize
     n
 end lfb_defines
 
-// TODO: un-ignore when dead private copies of precompiled bodies are pruned
-@test("declares the library's functions where the carried copy defines them",
-      ignore: "a private callee of a precompiled body is defined in the program even where nothing calls it")
+@test("declares the library's functions where the carried copy defines them")
 lfb_pb_a_program_declares_what_the_artifact_defines()
     if !lfb_pb_ready() then return
 
@@ -157,6 +156,139 @@ lfb_pb_a_program_declares_what_the_artifact_defines()
     assert_eq(lfb_defines(linked), 1)
     assert(lfb_defines(emitted) > lfb_defines(linked), "compiling the library in defined no more")
     assert(linked.bytes.len < emitted.bytes.len, "the linked program is no smaller")
+
+// ---- what only a declared body calls ----
+
+// `sysl emit-llvm` of `src` with `flags` in front of the directory, or nothing where it failed.
+private lfb_pb_emit_with(src: string, flags: []string) -> Option[string]
+    val root = make_temp_dir("sysl-lfb-emit").unwrap()
+
+    write_bytes(s"$root/main.sysl", src.bytes).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("emit-llvm")
+
+    for flag in flags
+        args.push(flag)
+
+    args.push(root)
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args.view(), (line) -> sink.push(line))
+
+    remove_dir_all(root).unwrap_or(())
+
+    if code != 0
+        assert(false, join(lines.view(), "\n"))
+        return None
+    end if
+
+    Some(join(lines.view(), "\n"))
+end lfb_pb_emit_with
+
+// How many lines of `ir` begin with `head`.
+private lfb_pb_lines(ir: string, head: string) -> usize
+    var n: usize = 0
+
+    for line in lines_of(ir)
+        if line.starts_with(head) then n += 1
+
+    n
+end lfb_pb_lines
+
+// Whether a line of `ir` begins with `head` and holds `name`.
+private lfb_pb_has(ir: string, head: string, name: string) -> bool
+    for line in lines_of(ir)
+        if line.starts_with(head) && line.contains(name) then return true
+
+    false
+end lfb_pb_has
+
+// `text` built at `level` against the artifact and run: what it printed, or why it did not.
+private lfb_pb_ran_at(text: string, level: string) -> Result[string, string]
+    val root = make_temp_dir("sysl-lfb-run").unwrap()
+    val exe = s"$root/built"
+
+    write_bytes(s"$root/main.sysl", text.bytes).unwrap()
+
+    val out: Result[string, string] = build_native_program(s"$root/main.sysl", None, None, level,
+                                                           Some(exe)) match
+        Err(why) -> Err(failure_text(why))
+        Ok(_) ->
+            capture(exe, [], "", [], true) match
+                Err(_) -> Err("the program that was built could not be run")
+                Ok(o) -> if o.status.ok() then Ok(o.text) else Err(s"it failed: ${o.text}")
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end lfb_pb_ran_at
+
+// A line at a type the artifact ships and lines at types it does not: the second builds its own
+// `line` and `shown`, and those call the same private `put` the declared body calls.
+private const LfbShared: string = "struct P\n    x: int\n\nprintln(1)\nprintln(\"a\", 2)\nprintln(P(3))\n"
+
+@test("a private callee only a declared body reaches is neither defined nor its callees declared")
+lfb_pb_a_declared_bodys_private_callees_are_left_out()
+    if !lfb_pb_ready() then return
+
+    val ir = lfb_pb_emit_with("println(1)\n", []) match
+        None -> return
+        Some(t) -> t
+
+    assert_eq(lfb_pb_lines(ir, "define internal"), 0)
+    assert(!lfb_pb_has(ir, "define", "@sysl$put"), ir)
+    assert(!lfb_pb_has(ir, "declare", "@sysl$render_int"), ir)
+    assert(lfb_pb_has(ir, "declare", "@sysl$println.pk1.int("), ir)
+
+@test("a private callee a lowered body also reaches is defined once, and the program runs")
+lfb_pb_a_private_callee_reached_from_the_program_is_kept()
+    if !lfb_pb_ready() then return
+
+    val ir = lfb_pb_emit_with(LfbShared, []) match
+        None -> return
+        Some(t) -> t
+
+    // The artifact's line for an `int` stays declared; the instances it does not ship are this
+    // program's own, and the private `put` they share with it is defined here once.
+    assert(lfb_pb_has(ir, "declare", "@sysl$println.pk1.int("), ir)
+    assert_eq(lfb_pb_lines(ir, "define internal void @sysl$put.c0("), 1)
+    assert(lfb_pb_has(ir, "define internal", "@sysl$line.c0.c1.pk1.P("), ir)
+    assert(lfb_pb_has(ir, "define internal", "@sysl$shown.c0.P("), ir)
+
+@test("a program sharing a declared body's private callee runs at -O0 and at -O2")
+lfb_pb_a_shared_private_callee_runs_at_each_level()
+    if !lfb_pb_ready() then return
+
+    for level in ["0", "2"]
+        lfb_pb_ran_at(LfbShared, level) match
+            Err(why) -> assert(false, s"-O$level: $why")
+            Ok(out) -> assert_eq(out, "1\na 2\nP(x: 3)\n")
+
+@test("a bare machine's program declares the artifact's line and defines no private copy of it")
+lfb_pb_a_bare_machine_leaves_out_the_same_copies()
+    if !lfb_pb_ready() then return
+
+    val ir = lfb_pb_emit_with("println(\"hello\")\n", ["--target", "thumb-freestanding"]) match
+        None -> return
+        Some(t) -> t
+
+    assert_eq(lfb_pb_lines(ir, "define internal"), 0)
+    assert(lfb_pb_has(ir, "declare", "@sysl$println.pk1.string("), ir)
+
+@test("compiling the library in still defines every private callee the line reaches")
+lfb_pb_from_source_defines_the_private_callees()
+    if !lfb_pb_ready() then return
+
+    val ir = lfb_pb_emit_with("println(\"hello\")\n", ["--no-std-lib"]) match
+        None -> return
+        Some(t) -> t
+
+    assert(lfb_pb_has(ir, "define internal", "@sysl$put.c0("), ir)
+    assert(lfb_pb_has(ir, "define", "@sysl$println.pk1.string"), ir)
+    assert(lfb_pb_has(ir, "define", "@sysl$putbytes("), ir)
 
 @test("runs, and prints what the same program prints without it")
 lfb_pb_a_linked_program_runs()

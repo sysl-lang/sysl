@@ -245,6 +245,13 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     // The bodies compiled for a processor's extensions (`extensions.sysl`).
     e.ext_fns = extension_sets(p.funcs)
 
+    // **What this module carries, where some bodies are another object's** (`carried_funcs`): a
+    // private function only a declared body calls is not lowered, and a precompiled one nothing
+    // lowered here calls is not declared. A body this module may carry a copy of (`importable`) is
+    // entered, since what the copy calls has to be here beside it. Every analysis above read the whole
+    // program: a declared body's callee is still asked about where a carried body asks about it.
+    val carried = carried_by(p, imports, only)
+
     var funcs: Buf[IrFunc] = buf()
     var gaps: Buf[(string, string)] = buf()
     var imported: Set[string] = set()
@@ -298,7 +305,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
 
-        if f.ghost then continue
+        if f.ghost || !carries(carried, f.name) then continue
 
         val heading = if compact then f with { body = TBlock(buf(), None, f.body.ty) } else f
 
@@ -622,7 +629,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         funcs = sealed_funcs(funcs, sealed)
 
     val m = IrModule(t.triple, declares(e, p), struct_defs(p, layout), enum_defs(p, layout),
-                     box_defs(e, word_bits), imported_sigs(e, p, imported), globals, helpers, funcs, thunks,
+                     box_defs(e, word_bits), imported_sigs(e, p, imported, carried), globals, helpers, funcs, thunks,
                      entry, used_of(e, p, funcs), init, asm_lines,
                      if sealing.is_empty() then "" else SealedSource)
 
@@ -834,6 +841,28 @@ end allocates
 // choice here but the unsound one: it would be satisfied by whatever *other* object file happens to
 // define that name, which for a closure -- whose name is a counter in the compilation that lowered
 // it -- is a different closure's body under the same signature.
+// The functions this module lowers or declares, or nothing where every one of the program's is (no
+// body is another object's). A precompiled function is a leaf of the walk unless this module may
+// carry a copy of it.
+private carried_by(p: TProgram, imports: bool, only: Option[Set[string]]) -> Option[Set[string]]
+    var leaves: Set[string] = set()
+
+    for f in p.funcs
+        if !declared_elsewhere(p, f) then continue
+
+        val copied = imports && importable(f) && only.map((names) -> names.has(f.name)).unwrap_or(true)
+
+        if !copied then leaves.add(f.name)
+
+    if leaves.is_empty() then return None
+
+    Some(carried_funcs(p, leaves))
+end carried_by
+
+private carries(carried: Option[Set[string]], name: string) -> bool = carried match
+    Some(names) -> names.has(name)
+    None -> true
+
 private declared_elsewhere(p: TProgram, f: TFunc) -> bool =
     !f.internal && holds_string(p.precompiled, f.name)
 
@@ -944,13 +973,14 @@ end keeps_import
 //
 // One this module carries a copy of (`importable`) is not declared as well: the copy is the
 // declaration.
-private imported_sigs(e: *Emit, p: TProgram, copied: Set[string]) -> Buf[IrFuncSig]
+private imported_sigs(e: *Emit, p: TProgram, copied: Set[string],
+                      carried: Option[Set[string]]) -> Buf[IrFuncSig]
     var out: Buf[IrFuncSig] = buf()
 
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
 
-        if declared_elsewhere(p, f) && !copied.has(f.name)
+        if declared_elsewhere(p, f) && !copied.has(f.name) && carries(carried, f.name)
             val fnty = sysl_fn_type(e, defined_result(f), f.params, f.variadic, None,
                                     f.marks.track_caller)
 
