@@ -75,7 +75,7 @@ end pure_stmt
 
 private pure_one(a: &Analysis, scope: Scope, said: &Skipped, pure: Buf[string],
                  foreign: Buf[string], e: TExpr)
-    val what = observable(pure, foreign, e)
+    val what = observable(a, pure, foreign, e)
 
     if what.is_none() || said.covers(e.span) then return
 
@@ -90,7 +90,7 @@ end pure_one
 // dereference, since that is exactly the storage the function was handed rather than made. An
 // element of a local array is an index over a load and is the function's own; a field of a `&T`
 // parameter is a field over a dereference and is its caller's.
-private observable(pure: Buf[string], foreign: Buf[string], e: TExpr) -> Option[string] = *e.kind match
+private observable(a: &Analysis, pure: Buf[string], foreign: Buf[string], e: TExpr) -> Option[string] = *e.kind match
     TStore(place, _, _, _) -> if own_storage_of(place) then None else Some(wrote_outside())
     TUpdate(place, _, _, _, _, _, _) -> if own_storage_of(place) then None else Some(wrote_outside())
     TIncDec(place, _, _, _, _) -> if own_storage_of(place) then None else Some(wrote_outside())
@@ -106,7 +106,7 @@ private observable(pure: Buf[string], foreign: Buf[string], e: TExpr) -> Option[
                  "change under it")
         else None
 
-    TCall(name, _, _, _) -> observable_call(pure, foreign, name)
+    TCall(name, _, _, _) -> observable_call(a, pure, foreign, name)
     TCallPtr(_, _, _, _) ->
         Some("calls through a value, which names no declaration for the compiler to consult")
     TVCall(_, _, _, _, _) ->
@@ -132,17 +132,17 @@ private wrote_outside() -> string = "writes through a reference to storage it di
 // A call through an `Fn` value the analyzer resolved to one particular closure is still a call the
 // reader made through a value, so it is reported as one -- naming the struct the compiler filed the
 // closure under would name something nobody wrote.
-private observable_call(pure: Buf[string], foreign: Buf[string], name: string) -> Option[string]
+private observable_call(a: &Analysis, pure: Buf[string], foreign: Buf[string], name: string) -> Option[string]
     if holds_string(pure, name) then return None
 
     if is_closure_symbol(name) then
         return Some("calls through a closure, which names no declaration for the compiler to consult")
 
     if holds_string(foreign, name) then
-        return Some(s"calls '${qualified_name(name)}', which is an 'extern' and says nothing about " +
+        return Some(s"calls '${source_name(a, name)}', which is an 'extern' and says nothing about " +
                     "what it does")
 
-    Some(s"calls '${qualified_name(name)}', which is not marked '@pure'")
+    Some(s"calls '${source_name(a, name)}', which is not marked '@pure'")
 end observable_call
 
 // Whether a place is storage this call made: a local, or a part of one reached without ever going
