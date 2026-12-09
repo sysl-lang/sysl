@@ -73,15 +73,20 @@ private htx_ran(text: string) -> string
         Ok(out) -> out.text
 end htx_ran
 
-// Everything a source has to say for itself, and the LLVM text where it had nothing to say.
-private htx_compiled(text: string) -> (string, string)
+// Everything a source has to say for itself, and the LLVM text where it had nothing to say. `whole`
+// compiles it against no precompiled library half, so every library body it reaches is lowered in
+// its text: a built-in's `Hash` impl is otherwise a body the standard artifact defines, and the mixer
+// that body calls is the artifact's business, not the program's.
+private htx_compiled(text: string, whole: bool = false) -> (string, string)
     val root = make_temp_dir("sysl-hash").unwrap()
     val src = s"$root/main.sysl"
 
     make_dir_all(root).unwrap()
     write_text(src, text).unwrap()
 
-    val out = emit_llvm_text(src, None) match
+    val against: Option[Buf[string]] = if whole then Some(buf()) else None
+
+    val out = emit_llvm_text(src, None, DefaultOptimization, buf(), against) match
         Err(why) -> (why.message, "")
         Ok(made) -> if made.report.is_empty() then ("", made.text) else (analysis_report(made.report), "")
 
@@ -89,8 +94,8 @@ private htx_compiled(text: string) -> (string, string)
     out
 end htx_compiled
 
-private htx_ir(text: string) -> string
-    val made = htx_compiled(text)
+private htx_ir(text: string, whole: bool = false) -> string
+    val made = htx_compiled(text, whole)
 
     assert(made.0.is_empty(), s"expected the program to compile, got: ${made.0}")
     made.1
@@ -309,15 +314,50 @@ end htx_a_pointer_or_a_reference_hashes_by_address
 
 // Which mixer `k.hash()` lowers to is chosen by the compiler, so every symbol here is one the
 // compiler spells, read off the emitted text with its sigil so a moved declaration cannot pass by
-// substring.
+// substring. The mixer is called from inside the built-in's impl, so it shows only in the text of a
+// program that lowers that impl itself (`whole`); against the standard artifact, which defines the
+// impl, the program calls the impl and names no mixer at all.
 @test("declared in the library, so a program may name it in a bound")
 htx_declared_in_the_library()
     if !htx_ready() then return
 
-    val text = htx_ir(htx_keyed + "println(keyed(1).to_string())\n")
+    val src = htx_keyed + "println(keyed(1).to_string())\n"
+    val whole = htx_ir(src, true)
 
-    assert(htx_says(text, "@sysl$hash_u64"), text)
+    assert(htx_says(whole, "@sysl$hash_u64"), whole)
 end htx_declared_in_the_library
+
+// The program's text against the artifact: a call of the impl, and the mixer named nowhere.
+private htx_calls_the_artifacts_impl(src: string, method: string, mixer: string)
+    val text = htx_ir(src)
+
+    assert(htx_says(text, s"call i64 $method("), text)
+    assert(htx_says(text, s"declare i64 $method("), text)
+    assert(!htx_says(text, mixer), text)
+
+@test("a built-in's impl the artifact defines is called, and its mixer stays the artifact's")
+htx_the_artifact_holds_the_mixer()
+    if !htx_ready() then return
+
+    htx_calls_the_artifacts_impl(htx_keyed + "println(keyed(1).to_string())\n",
+                                 "@bound.sysl$Integer.hash.int", "sysl$hash_u64")
+    htx_calls_the_artifacts_impl("println(true.hash().to_string())\n", "@bool.hash", "sysl$hash_bool")
+    htx_calls_the_artifacts_impl("println((\"a\".hash()).to_string())\n", "@string.hash", "sysl$hash_str")
+end htx_the_artifact_holds_the_mixer
+
+// What the built program answers, linked against the artifact: each impl lands on the mixer the
+// compiler names for its type, and two widths of one value hash alike.
+@test("linked against the artifact, each built-in hashes through its own mixer")
+htx_linked_each_built_in_hashes_through_its_mixer()
+    if !htx_ready() then return
+
+    assert_eq(htx_ran("import sysl.{hash_bool, hash_str, hash_u64}\n" + htx_keyed +
+                      "println((true.hash() == hash_bool(true)).to_string())\n" +
+                      "println((\"a\".hash() == hash_str(\"a\")).to_string())\n" +
+                      "println((keyed(1) == hash_u64(1)).to_string())\n" +
+                      "println((keyed(1u8) == keyed(1i64)).to_string())\n"),
+              "true\ntrue\ntrue\ntrue\n")
+end htx_linked_each_built_in_hashes_through_its_mixer
 
 @test("and costs a program that hashes nothing exactly nothing")
 htx_costs_nothing()
@@ -332,7 +372,7 @@ end htx_costs_nothing
 htx_a_bool_reaches_its_own_lowering()
     if !htx_ready() then return
 
-    val text = htx_ir("println(true.hash().to_string())\n")
+    val text = htx_ir("println(true.hash().to_string())\n", true)
 
     assert(htx_says(text, "@sysl$hash_bool"), text)
 end htx_a_bool_reaches_its_own_lowering
@@ -341,7 +381,7 @@ end htx_a_bool_reaches_its_own_lowering
 htx_a_string_reaches_the_byte_wise_one()
     if !htx_ready() then return
 
-    val text = htx_ir("println((\"a\".hash()).to_string())\n")
+    val text = htx_ir("println((\"a\".hash()).to_string())\n", true)
 
     assert(htx_says(text, "@sysl$hash_str"), text)
 end htx_a_string_reaches_the_byte_wise_one
