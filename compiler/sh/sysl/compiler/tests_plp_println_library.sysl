@@ -242,6 +242,71 @@ plp_evaluation_order()
     @@(f(1), f(2), f(3))
     """, "[1][2][3]1 2 3\n")
 
+// ---- raw pointers ----
+
+// A pointer is shown, never followed: one at an address the program does not own must not be read.
+private val plp_pointers: string = raw"""
+import sysl.raw.ptr_cast
+
+struct Holder
+    at: *int
+end Holder
+
+main()
+    val z: *int = ptr_cast(usize(0))
+    val p: *int = ptr_cast(usize(0xbeef0))
+    val c: *const u8 = ptr_cast(usize(0x10))
+    var n = 5
+    val q: *int = &n
+    @@(z, p)
+    @@(c, Holder(p))
+    @@(q == p, usize(q) != 0)
+"""
+
+// TODO: un-ignore when a method call on a `T` receiver instantiated at `*X` stops reaching `X`'s
+// method: `Display for []T` calls `xs[i].display(…)`, which at `T = *int` reads the int behind the
+// pointer, so print and println alike fault on an array of pointers, and `Option`'s on `Some(p)`.
+@test("an array of raw pointers and an Option of one show each address", ignore: "a T-receiver method call at T = *X reaches X's method")
+plp_pointer_array()
+    if !plp_ready() then return
+
+    val a = plp_run("import sysl.raw.ptr_cast\n\nmain()\n    val z: *int = ptr_cast(usize(0))\n" +
+                    "    val p: *int = ptr_cast(usize(0xbeef0))\n    println([p, z])\n    println(Some(p))\n")
+
+    assert_eq(a.out, "[0xbeef0, 0x0]\nSome(0xbeef0)\n")
+
+@test("println shows a raw pointer's address, the null one as 0x0, and never reads through it")
+plp_pointers_shown()
+    if !plp_ready() then return
+
+    val a = plp_run(plp_pointers.replace_all("@@", "print"))
+    val b = plp_run(plp_pointers.replace_all("@@", "println"))
+    val expected = "0x0 0xbeef0\n0x10 Holder(at: 0xbeef0)\nfalse true\n"
+
+    assert(a.out == b.out, s"print and println differ:\nprint:   ${a.out}\nprintln: ${b.out}")
+    assert(b.out == expected, s"println wrote:\n${b.out}\nexpected:\n$expected")
+    assert(b.err == "", s"println wrote to standard error: ${b.err}")
+
+@test("a pointer at a live value shows its address, not the value, and eprintln shows one the same way")
+plp_pointer_not_followed()
+    if !plp_ready() then return
+
+    val a = plp_run(raw"""
+import sysl.raw.ptr_cast
+
+main()
+    var n = 5
+    val q: *int = &n
+    val far: *int = ptr_cast(usize(0xabc))
+    val none: *int = ptr_cast(usize(0))
+    println(q)
+    eprintln(far)
+    eprint(none)
+""")
+
+    assert(a.out.starts_with("0x") && a.out != "0x0\n" && a.out.ends_with("\n"), s"println(q) wrote: ${a.out}")
+    assert(a.err == "0xabc\n0x0", s"standard error was: ${a.err}")
+
 // ---- standard error ----
 
 @test("eprintln and eprint write to standard error and leave standard output alone")
