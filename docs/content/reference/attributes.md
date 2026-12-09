@@ -2408,8 +2408,10 @@ still refused inside a generic, exactly as it is outside one.
 An `@assert` is told at the assertion, because a broken claim is the declaration's business. A
 generic that wants to tell its **caller** something about the type the caller chose writes
 `compile_warning(message)` or `compile_error(message)` in the arm of an `if const` that chose it. The
-warning lets the build go on; the error stops it. Each is said once for every instantiation whose
-reading reaches it, and an instantiation that takes another arm says nothing:
+warning lets the build go on; the error stops it. Each is said at every call that reaches an
+instantiation whose reading takes its arm — once for each call, however many calls share one
+instantiation, and once for a call however often it is reached — and an instantiation that takes
+another arm says nothing:
 
 ```sysl
 check[T](x: T)

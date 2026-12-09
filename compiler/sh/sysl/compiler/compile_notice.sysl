@@ -7,7 +7,9 @@ import sysl.container.{Map, map}
 // `compile_warning(message)` and `compile_error(message)`: a library body telling its CALLER something
 // while it is compiled -- a warning the build survives, or a refusal it does not. Each is a statement
 // reached, like an `@assert`, inside the arm of an `if const` that chose it, so it says something once
-// for each instantiation whose reading reaches it, and nothing for one that takes another arm.
+// for each instantiation whose reading reaches it, and nothing for one that takes another arm. A body is
+// read once, but it is told at EVERY call that reaches it, once each: two calls of one instantiation
+// are two notices, and one call reached twice (from a loop) is one.
 //
 // **It is said at the caller.** The frame it is said at is found by walking back along what asked for
 // the instance being read (`AskedFrom`): the first call on that chain made from a module other than the
@@ -35,26 +37,70 @@ private struct NoticeArg
     elem: Option[int]
 end NoticeArg
 
-// What each instance's first asking call wrote, filed with where it was written so a reading of
-// another compilation that files the same name cannot be mistaken for it. Beside each argument is the
-// value of a compile-time selector it reads (`xs.i` inside a `for const`), which is only known while
-// the asking body is being read.
-private var asked_args: Map[string, (string, Span, Buf[Expr], Buf[Option[int]])] = map()
+// One call that asked for an instance: the body that made it (`by`), the call's own scope and span, and
+// what the call wrote for each argument. Beside each argument is the value of a compile-time selector it
+// reads (`xs.i` inside a `for const`), which is only known while the calling body is being read.
+private struct Edge
+    by: string
+    site: Scope
+    at: Span
+    args: Buf[Expr]
+    selected: Buf[Option[int]]
+    filled: bool
+end Edge
+
+// A notice said while an instance's body was read. It is told once the whole program has been read, at
+// every call that reaches the instance -- a body is read once, however many calls ask for it.
+private struct Pending
+    name: string
+    home: string
+    message: string
+    error: bool
+    pos: Option[NoticeArg]
+    scope: Scope
+    at: Span
+end Pending
+
+// Every call that asked for each instance, first or later: `edge_list` holds them, `edge_at` finds one
+// by (instance, body, file, span), and `callers` lists each instance's by index.
+private var edge_list: Buf[Edge] = buf()
+private var edge_at: Map[string, usize] = map()
+private var callers: Map[string, Buf[usize]] = map()
+private var pending: Buf[Pending] = buf()
 
 // Starts a compilation's reading with nothing filed.
 forget_asked_args()
-    asked_args = map()
+    edge_list = buf()
+    edge_at = map()
+    callers = map()
+    pending = buf()
 
-// Files the arguments of the call that first asked for `name`, where this call is that one.
+private edge_key(cx: &Analyzer, span: Span, name: string) -> string =
+    s"$name|${cx.func_name}|${cx.scope.src.name}|${span.start}|${span.end}"
+
+// Files the call at `span`, in the body `cx` reads, as one that asked for the instance `name`.
+note_edge(cx: &Analyzer, span: Span, name: string)
+    if name == "" then return
+
+    val key = edge_key(cx, span, name)
+
+    if edge_at.has(key) then return
+
+    edge_at.put(key, edge_list.len())
+
+    if !callers.has(name) then
+        var fresh: Buf[usize] = buf()
+        callers.put(name, fresh)
+
+    callers.get(name).unwrap().push(edge_list.len())
+    edge_list.push(Edge(cx.func_name, cx.scope, span, buf(), buf(), false))
+end note_edge
+
+// Files the arguments the call at `span` wrote for `name`.
 note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
-    val from = cx.an.tables.members.asked_from.get(name)
+    val at = edge_at.get(edge_key(cx, span, name))
 
-    if from.is_none() || from.unwrap().file != cx.scope.src.name then return
-    if from.unwrap().at.start != span.start || from.unwrap().at.end != span.end then return
-
-    // One line of a generic body asks again from each of that body's instances, and from each copy a
-    // `for const` makes of it; only the first asker's first reading is the one `AskedFrom` names.
-    if from.unwrap().by != cx.func_name || asked_args.has(name) then return
+    if at.is_none() || edge_list[at.unwrap()].filled then return
 
     var selected: Buf[Option[int]] = buf()
 
@@ -63,7 +109,7 @@ note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
             Field(_, sel, _) -> const_selector(cx.subst, sel)
             _ -> None)
 
-    asked_args.put(name, (cx.scope.src.name, span, args, selected))
+    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, args, selected, true)
 end note_asked_args
 
 // `compile_warning(...)` or `compile_error(...)`, said at the caller where the reading is an instance's.
@@ -100,13 +146,72 @@ compile_notice_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) ->
 
     if said.is_none() then return TExpr(span, TZero(Unit))
 
-    val (site, where) = notice_site(cx, span, pos)
+    var any = false
 
-    if name == "compile_error" then cx.an.fault(site, where, said.unwrap())
-    else cx.an.caution(site, where, said.unwrap())
+    for b in cx.subst
+        if b.name != "Self" then any = true
+
+    // A body read at type arguments is told later, at every call that reaches it (`tell_notices`).
+    if any then
+        pending.push(Pending(cx.func_name, cx.scope.module_name, said.unwrap(), name == "compile_error",
+                             pos, cx.scope, span))
+        return TExpr(span, TZero(Unit))
+
+    if name == "compile_error" then cx.an.fault(cx.scope, span, said.unwrap())
+    else cx.an.caution(cx.scope, span, said.unwrap())
 
     TExpr(span, TZero(Unit))
 end compile_notice_call
+
+// Tells every notice a body said, once for each call that reaches it: the frame rule of the header,
+// followed through every call that asked for the instance rather than the first alone. Called when
+// every body has been read.
+tell_notices(a: &Analysis)
+    told = map()
+
+    for p in pending
+        seen = map()
+
+        walk_notice(a, p, p.name, p.pos, 0)
+
+    pending = buf()
+end tell_notices
+
+private var told: Map[string, bool] = map()
+private var seen: Map[string, bool] = map()
+
+private walk_notice(a: &Analysis, p: Pending, name: string, arg: Option[NoticeArg], depth: int)
+    val ids = callers.get(name)
+
+    if ids.is_none()
+        say_notice(a, p, p.scope, p.at)
+        return
+
+    for id in ids.unwrap()
+        val e = edge_list[id]
+        val written = written_for(a, name, e, arg)
+
+        if e.site.module_name == p.home && e.by != name && callers.has(e.by) && depth < 64
+            if seen.has(s"$id") then continue
+
+            seen.put(s"$id", true)
+
+            val next = if written.is_some() then handed_on(a, e.by, written.unwrap(), arg) else None
+
+            walk_notice(a, p, e.by, next, depth + 1)
+        else if written.is_some() then say_notice(a, p, e.site, written.unwrap().0.span)
+        else say_notice(a, p, e.site, e.at)
+end walk_notice
+
+private say_notice(a: &Analysis, p: Pending, site: Scope, at: Span)
+    val key = s"${site.src.name}|${at.start}|${at.end}|${p.error}|${p.message}"
+
+    if told.has(key) then return
+
+    told.put(key, true)
+
+    if p.error then a.fault(site, at, p.message) else a.caution(site, at, p.message)
+end say_notice
 
 // The parameter `at = …` names: `p`, or `xs.i` with `i` a compile-time integer.
 private notice_arg(cx: &Analyzer, e: Expr) -> Option[NoticeArg]
@@ -172,76 +277,21 @@ private digits_value(s: string) -> long
     n
 end digits_value
 
-// Where a notice is said: the frame rule above, and within that frame's call, the argument `pos` was
-// handed down from where it can be followed that far.
-private notice_site(cx: &Analyzer, span: Span, pos: Option[NoticeArg]) -> (Scope, Span)
-    var any = false
-
-    for b in cx.subst
-        if b.name != "Self" then any = true
-
-    if !any then return (cx.scope, span)
-
-    val home = cx.scope.module_name
-    val table = cx.an.tables.members.asked_from
-    var at = cx.func_name
-    var arg = pos
-    var last: Option[AskedFrom] = None
-    var last_arg: Option[Expr] = None
-    var steps = 0
-
-    // Bounded, because a recursive generic asks for itself.
-    while steps < 64
-        val from = table.get(at)
-
-        if from.is_none() then break
-
-        val f = from.unwrap()
-        val written = written_for(cx.an, at, f, arg)
-
-        last = Some(f)
-        last_arg = written.map(w -> w.0)
-
-        if f.site.module_name != home then break
-        if f.by == at then break
-
-        arg = if written.is_some() then handed_on(cx.an, f.by, written.unwrap(), arg) else None
-        at = f.by
-        steps += 1
-    end while
-
-    if last.is_none() then return (cx.scope, span)
-
-    val f = last.unwrap()
-
-    if last_arg.is_some() then return (f.site, last_arg.unwrap().span)
-
-    (f.site, f.at)
-end notice_site
-
-// The argument the asking call wrote for the position `arg` of the instance `func`: the parameter's
+// The argument the asking call `e` wrote for the position `arg` of the instance `func`: the parameter's
 // own argument, or a pack element's, where the call wrote it there by position.
-private written_for(a: &Analysis, func: string, f: AskedFrom,
+private written_for(a: &Analysis, func: string, e: Edge,
                      arg: Option[NoticeArg]) -> Option[(Expr, Option[int])]
-    val at = written_index(a, func, f, arg)
+    val at = written_index(a, func, e, arg)
 
     if at.is_none() then return None
 
-    val filed = asked_args.get(func).unwrap()
-
-    Some((filed.2[at.unwrap()], filed.3[at.unwrap()]))
+    Some((e.args[at.unwrap()], e.selected[at.unwrap()]))
 end written_for
 
-private written_index(a: &Analysis, func: string, f: AskedFrom, arg: Option[NoticeArg]) -> Option[usize]
-    if arg.is_none() then return None
+private written_index(a: &Analysis, func: string, e: Edge, arg: Option[NoticeArg]) -> Option[usize]
+    if arg.is_none() || !e.filled then return None
 
-    val filed = asked_args.get(func)
-
-    if filed.is_none() then return None
-
-    val (file, span, args, _) = filed.unwrap()
-
-    if file != f.file || span.start != f.at.start || span.end != f.at.end then return None
+    val args = e.args
 
     for item in args
         *item.kind match

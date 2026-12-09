@@ -108,13 +108,13 @@ cnw_no_at()
     cnw_same(cnw_said(cnw_check + "check('c')\n"), ["warning main.sysl:7:1 a char somewhere"])
 end cnw_no_at
 
-@test("an arm not taken says nothing, and an instance says it once however many calls ask for it")
+@test("an arm not taken says nothing, and an instance says it at each call that asks for it")
 cnw_once_per_instance()
     if xvr_no_library() then return
 
     cnw_none(cnw_said(cnw_check + "check(1)\ncheck(\"s\")\n"))
     cnw_same(cnw_said(cnw_check + "check(true)\ncheck(false)\ncheck(1)\n"),
-             ["warning main.sysl:7:7 a bool here"])
+             ["warning main.sysl:7:7 a bool here", "warning main.sysl:8:7 a bool here"])
 
     // Two instances reaching the arm are told apart by what their message computes.
     val two = cnw_said(raw"""
@@ -127,8 +127,58 @@ cnw_once_per_instance()
         check(2i8)
         """)
 
-    cnw_same(two, ["warning main.sysl:5:7 an integer, i8", "warning main.sysl:6:7 an integer, ushort"])
+    cnw_same(two, ["warning main.sysl:5:7 an integer, i8", "warning main.sysl:6:7 an integer, ushort",
+                   "warning main.sysl:7:7 an integer, i8"])
 end cnw_once_per_instance
+
+@test("two calls of one instantiation warn twice, each at its own line and column")
+cnw_each_call()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "check(true)\nif true\n    check(false)\n"),
+             ["warning main.sysl:7:7 a bool here", "warning main.sysl:9:11 a bool here"])
+    cnw_same(cnw_said(cnw_check + "check('a')\ncheck('b')\n"),
+             ["warning main.sysl:7:1 a char somewhere", "warning main.sysl:8:1 a char somewhere"])
+end cnw_each_call
+
+@test("the same through two levels of generic calls, cached or not")
+cnw_each_call_two_levels()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "relay[T](y: T) = check(y)\n\nrelay(true)\nrelay(false)\n"),
+             ["warning main.sysl:9:7 a bool here", "warning main.sysl:10:7 a bool here"])
+
+    // The inner call is made once, by the relay's one instance; the outer calls are the readers.
+    cnw_same(cnw_said(cnw_check + "relay[T](y: T) = check(y)\nouter[T](z: T) = relay(z)\n\nouter(true)\nouter(true)\nrelay(true)\n"),
+             ["warning main.sysl:10:7 a bool here", "warning main.sysl:11:7 a bool here",
+              "warning main.sysl:12:7 a bool here"])
+end cnw_each_call_two_levels
+
+@test("compile_error refuses each offending call")
+cnw_each_call_error()
+    if xvr_no_library() then return
+
+    val got = cnw_said(raw"""
+        narrow[T](x: T) -> T
+            if const sizeof(T) > 4
+                compile_error(s"'${T::Name}' is wider than four bytes", at = x)
+
+            x
+
+        narrow(1i64)
+        narrow(2i64)
+        """)
+
+    cnw_same(got, ["error main.sysl:7:8 'long' is wider than four bytes",
+                   "error main.sysl:8:8 'long' is wider than four bytes"])
+end cnw_each_call_error
+
+@test("one call site in a loop body warns once")
+cnw_loop_once()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "for i in 0..<3\n    check(true)\n"), ["warning main.sysl:8:11 a bool here"])
+end cnw_loop_once
 
 @test("a generic nothing instantiates says nothing, and a plain function says it where it is written")
 cnw_definition_and_plain()
@@ -258,6 +308,22 @@ private cnw_pair(arg: string, col_print: int, col_println: int)
     assert_eq(cnw_messages(b)[0], cnw_messages(a)[0])
 end cnw_pair
 
+@test("two println calls of one function type warn twice, as two print calls do")
+cnw_println_each_call()
+    if xvr_no_library() then return
+
+    val a = cnw_said(cnw_kinds + "print(f)\nprint(f)\n")
+    val b = cnw_said(cnw_kinds + "println(f)\nprintln(f)\n")
+    val c = cnw_said(cnw_kinds + "println(f)\nprintln(&inc)\n")
+
+    assert_eq(a.len(), 2)
+    assert_eq(b.len(), 2)
+    assert_eq(c.len(), 2)
+    assert(b[0].starts_with("warning main.sysl:21:9 "), b[0])
+    assert(b[1].starts_with("warning main.sysl:22:9 "), b[1])
+    assert(c[1].starts_with("warning main.sysl:22:9 "), c[1])
+end cnw_println_each_call
+
 @test("println warns for a function's address and a closure as print does, at the argument")
 cnw_println_callables()
     if xvr_no_library() then return
@@ -307,9 +373,10 @@ cnw_eprint()
     cnw_same(cnw_said(cnw_kinds + "eprintln(f)\n"), [s"warning main.sysl:21:10 $said"])
     cnw_same(cnw_said(cnw_kinds + "eprint(1, f)\n"), [s"warning main.sysl:21:11 $said"])
 
-    // Both write to standard error, so one value of one type is one instance between them, told
-    // once, at the first call that asked for it.
-    cnw_same(cnw_said(cnw_kinds + "eprintln(f)\neprint(1, f)\n"), [s"warning main.sysl:21:10 $said"])
+    // Both write to standard error, so one value of one type is one instance between them, told at
+    // each call that asked for it.
+    cnw_same(cnw_said(cnw_kinds + "eprintln(f)\neprint(1, f)\n"),
+             [s"warning main.sysl:21:10 $said", s"warning main.sysl:22:11 $said"])
 
     // Two of one type in one call are one instance too, told at the first.
     cnw_same(cnw_said(cnw_kinds + "println(f, f)\n"), [s"warning main.sysl:21:9 $said"])
