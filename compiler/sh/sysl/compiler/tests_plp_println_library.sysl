@@ -263,10 +263,10 @@ main()
     @@(q == p, usize(q) != 0)
 """
 
-// TODO: un-ignore when a method call on a `T` receiver instantiated at `*X` stops reaching `X`'s
-// method: `Display for []T` calls `xs[i].display(…)`, which at `T = *int` reads the int behind the
-// pointer, so print and println alike fault on an array of pointers, and `Option`'s on `Some(p)`.
-@test("an array of raw pointers and an Option of one show each address", ignore: "a T-receiver method call at T = *X reaches X's method")
+// A `*int` meets `T: Display` through the int, so a container calling its element's `display` would
+// read through the pointer; the library's renderings show each part through `display_part`, which
+// shows a pointer's address. Both pointers are foreign or null, so following one faults.
+@test("an array of raw pointers and an Option of one show each address")
 plp_pointer_array()
     if !plp_ready() then return
 
@@ -274,6 +274,34 @@ plp_pointer_array()
                     "    val p: *int = ptr_cast(usize(0xbeef0))\n    println([p, z])\n    println(Some(p))\n")
 
     assert_eq(a.out, "[0xbeef0, 0x0]\nSome(0xbeef0)\n")
+
+@test("print, println and eprintln show every library container of raw pointers as addresses")
+plp_pointer_containers()
+    if !plp_ready() then return
+
+    val text = raw"""
+import sysl.raw.ptr_cast
+import sysl.buf.{Buf, buf}
+
+main()
+    val z: *int = ptr_cast(usize(0))
+    val p: *int = ptr_cast(usize(0xbeef0))
+    var b: Buf[*int] = buf()
+    val r: Result[*int, *int] = Err(z)
+
+    b.push(p)
+    b.push(z)
+    @@([p, z], [p, z][..], Some(z), r, (p, z), b)
+"""
+    val a = plp_run(text.replace_all("@@", "print"))
+    val b = plp_run(text.replace_all("@@", "println"))
+    val e = plp_run(text.replace_all("@@", "eprintln"))
+    val expected = "[0xbeef0, 0x0] [0xbeef0, 0x0] Some(0x0) Err(0x0) (0xbeef0, 0x0) [0xbeef0, 0x0]\n"
+
+    assert_eq(a.out, expected)
+    assert_eq(b.out, expected)
+    assert_eq(e.err, expected)
+    assert_eq(e.out, "")
 
 @test("println shows a raw pointer's address, the null one as 0x0, and never reads through it")
 plp_pointers_shown()

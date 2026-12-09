@@ -2042,7 +2042,9 @@ A few values have no block that could be written for them, and are shown by a fi
   as `0x0`. It is not followed, since what it points at may be gone. *This difference is
   deliberate*: a member call sees through one `*` (above), so in generic code a `T: Debug`
   instantiated at `*P` uses `P`'s `Debug` (the bound is met by what the pointer points at), while
-  `print(p)`, `f"${p}%?"` and a field of type `*P` show the address;
+  `print(p)`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
+  struct, a slice or an array, an `Option`, a `Result`, a tuple, a `Buf` or any other rendering the
+  library composes from parts, through `Display` and `Debug` alike;
 - **a reference `&T` is followed**, since it is a value, and shows as its referent;
 - **a callable shows as `<fn>`**, a `weak T` as `weak(…)` without following it, `unit` as `()` and a
   task as `<task>`;
@@ -2059,6 +2061,38 @@ A few values have no block that could be written for them, and are shown by a fi
   a slot in every writer's table would pull a `Debug` for every sink into every program that writes
   to one. The slot costs one word per table, and keeps the concrete type's `Debug` in the program
   wherever the table is.
+
+A pointer the program does not own shows the same way wherever it sits, so printing one never reads
+through it:
+
+```sysl
+import sysl.raw.ptr_cast
+
+struct Named
+    name: string
+
+impl Debug for Named
+    debug(self, out: *Writer, fmt: FormatSpec) = display_str(s"<${self.name}>", out, fmt)
+
+shown[T: Debug](x: T) = x.debug(stdout(), FormatSpec(0, -1, false))
+
+main()
+    val far: *int = ptr_cast(usize(0xbeef0))
+    val none: *int = ptr_cast(usize(0))
+
+    print([far, none], Some(far), (none, 1))
+
+    var n = Named("ann")
+    val p: *Named = &n
+
+    shown(p)
+    print()
+```
+
+```output
+[0xbeef0, 0x0] Some(0xbeef0) (0x0, 1)
+<ann>
+```
 
 **A sink that should show itself says so in its trait**: a trait requiring `Debug` beside `Writer`
 restores the slot, so its objects print the concrete sink while a bare `&Writer` stays `<writer>`.
