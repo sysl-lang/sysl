@@ -28,8 +28,8 @@ struct Drawing derives Codec
 
 val d = from_json[Drawing]("{\"id\": 7, \"shapes\": [\"Dot\", {\"Circle\": {\"r\": 5}}]}").unwrap()
 
-print(d.drawing_id, d.shapes.len(), d.note)
-print(to_json(d).unwrap())
+println(d.drawing_id, d.shapes.len(), d.note)
+println(to_json(d).unwrap())
 ```
 
 ```output
@@ -115,8 +115,8 @@ struct Task derives Codec
 
 val t = from_json[Task]("{\"job\": {\"target\": \"all\", \"kind\": \"Build\"}, \"team\": \"core\", \"name\": \"ann\"}").unwrap()
 
-print(t.retries, t.owner.name, t.owner.team, t.cache.hits)
-print(to_json(t).unwrap())
+println(t.retries, t.owner.name, t.owner.team, t.cache.hits)
+println(to_json(t).unwrap())
 ```
 
 ```output
@@ -156,8 +156,8 @@ struct Path derives Codec
 
 for text in ["{\"points\": [{\"x\": 1, \"y\": 2}, {\"x\": 3, \"y\": \"4\"}]}", "{\"points\": [{\"x\": 1}]}", "{\"points\": [{\"x\": 1, \"y\": 2},]}", "{\"points\": [{\"x\": 99999999999999999999, \"y\": 0}]}"]
     from_json[Path](text) match
-        Ok(_) -> print("accepted")
-        Err(e) -> print(e)
+        Ok(_) -> println("accepted")
+        Err(e) -> println(e)
 ```
 
 ```output

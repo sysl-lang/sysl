@@ -29,11 +29,11 @@ set_first(xs: []int)
 
 var a = [1, 2, 3, 4]
 
-print(scribble(a), a[0])
+println(scribble(a), a[0])
 
 set_first(a)
 
-print(a[0])
+println(a[0])
 ```
 
 ```output
@@ -70,7 +70,7 @@ as a whole run — see [vectors](/reference/vectors/).
 var primes = [2, 3, 5, 7]
 var row: [3]f64 = [1, 0, 0]
 
-print(primes.len, primes[2], row[0])
+println(primes.len, primes[2], row[0])
 ```
 
 ```output
@@ -90,7 +90,7 @@ var table = [[1usize, 2], [3, 4]]
 
 var total = sizes[0] + mixed[1] + table[1][1]
 
-print(total)
+println(total)
 ```
 
 ```output
@@ -158,7 +158,7 @@ parameter.
 val spots = [(0, 0), (1i64 << 40, 2), (-1, 7)]
 val wide: [3](long, int) = spots
 
-print(wide[1].0, wide[2].0 + wide[2].1)
+println(wide[1].0, wide[2].0 + wide[2].1)
 ```
 
 ```output
@@ -182,7 +182,7 @@ var window = [0; n]
 
 grid[1][2] = 5
 
-print(counters[0], ones[4], grid[1][2], grid[0][0], window.len)
+println(counters[0], ones[4], grid[1][2], grid[0][0], window.len)
 ```
 
 ```output
@@ -221,7 +221,7 @@ bump(c: *Counter) -> int
 var c = Counter(0)
 var three = [bump(&c); 3]
 
-print(three[0], three[1], three[2], c.n)
+println(three[0], three[1], three[2], c.n)
 ```
 
 ```output
@@ -237,7 +237,7 @@ bare `None` does:
 ```sysl
 var empty: [0]int = []
 
-print(empty.len)
+println(empty.len)
 ```
 
 ```output
@@ -279,7 +279,7 @@ total(xs: []const int) -> int
 
     t
 
-print(order[2], total(order[1..<3]), order.len)
+println(order[2], total(order[1..<3]), order.len)
 ```
 
 ```output
@@ -305,7 +305,7 @@ squares(k: usize) -> []int
 
 static val table = squares(4)
 
-print(table[0], table[3], table.len)
+println(table[0], table[3], table.len)
 ```
 
 ```output
@@ -322,7 +322,7 @@ val names = ["alpha", "beta", "gamma"]
 
 var i = 2
 
-print(names[i], names[0].len)
+println(names[i], names[0].len)
 ```
 
 ```output
@@ -352,7 +352,7 @@ sum(b: [3]u8) -> int = int(b[0]) + int(b[1]) + int(b[2])
 val boot = Boot("MSWIN4.1", "NO NAME    ")
 val kinds: [2][3]u8 = ["FAT", "EXT"]
 
-print(boot.oem[0], boot.label[10], magic()[3], kinds[1][0], sum("abc"))
+println(boot.oem[0], boot.label[10], magic()[3], kinds[1][0], sum("abc"))
 ```
 
 ```output
@@ -366,7 +366,7 @@ encodes to, so a non-ASCII character takes its full UTF-8 width:
 val e: [2]u8 = "é"
 val nl: [2]u8 = "\n\0"
 
-print(e[0], e[1], nl[0], nl[1])
+println(e[0], e[1], nl[0], nl[1])
 ```
 
 ```output
@@ -383,7 +383,7 @@ A field whose bytes are not text — a magic number with a byte above 0x7F — i
 ```sysl
 val magic: [4]u8 = b"\x89PNG"
 
-print(magic[0], magic[1])
+println(magic[0], magic[1])
 ```
 
 ```output
@@ -429,7 +429,7 @@ import sysl.raw.str_cast
 
 val me = embed("main.sysl")
 
-print(str_cast(me[3..<8]), me[0] == u8('/'))
+println(str_cast(me[3..<8]), me[0] == u8('/'))
 ```
 
 ```output
@@ -453,7 +453,7 @@ hello true
 A file that is not there is refused while compiling, naming the path that was tried:
 
 ```sysl
-print(embed("logo.bin").len)
+println(embed("logo.bin").len)
 ```
 
 ```error
@@ -467,7 +467,7 @@ it read without being compiled again, and a literal is what can be found in the 
 ```sysl
 val name = "logo.bin"
 
-print(embed(name).len)
+println(embed(name).len)
 ```
 
 ```error
@@ -488,7 +488,7 @@ as `embed` lays one file down. `glob = "pattern"` keeps the files it matches. Th
 import sysl.raw.str_cast
 
 for e in embed_dir(".", glob = "*.sysl")
-    print(e.path, str_cast(e.bytes[3..<6]))
+    println(e.path, str_cast(e.bytes[3..<6]))
 ```
 
 ```output
@@ -520,10 +520,10 @@ import sysl.raw.str_cast
 val files = embed_dir(".", glob = "*.sysl")
 
 files.find("main.sysl") match
-    Some(b) -> print(str_cast(b[3..<9]))
-    None -> print("missing")
+    Some(b) -> println(str_cast(b[3..<9]))
+    None -> println("missing")
 
-print(files.find("main").is_none())
+println(files.find("main").is_none())
 ```
 
 ```output
@@ -555,7 +555,7 @@ true
 word:
 
 ```sysl
-print(embed_dir(".", glob = "*.cc").len)
+println(embed_dir(".", glob = "*.cc").len)
 ```
 
 ```error
@@ -581,7 +581,7 @@ decode(header: []const u8) -> []u8
 var frame: [2]u8 = [3, 10]
 var body = decode(frame)
 
-print(body.len, body[0], body[2])
+println(body.len, body[0], body[2])
 ```
 
 ```output
@@ -628,7 +628,7 @@ var p = &a[2]
 
 *p = 99
 
-print(a[0], a[1], a[2])
+println(a[0], a[1], a[2])
 ```
 
 ```output
@@ -644,7 +644,7 @@ val narrow: i8 = 1
 val unsigned: u8 = 2
 val sized: usize = 3
 
-print(a[narrow], a[unsigned], a[sized])
+println(a[narrow], a[unsigned], a[sized])
 ```
 
 ```output
@@ -668,8 +668,8 @@ array. So `for i in 0..<n do a[i] …` needs no conversion on any machine.
 var a = [1, 2, 3]
 var i = -1
 
-print("before")
-print(a[i])
+println("before")
+println(a[i])
 ```
 
 The process stops at the index. This is the same runtime-safety category as the partial `char(u)`
@@ -695,8 +695,8 @@ fill(out: []u8, n: usize, len: usize, v: u8) -> bool
 
 var buf = [u8(0); 8]
 
-print(fill(buf, 2, 3, 7), fill(buf, 6, 3, 7), fill(buf, 18446744073709551615, 3, 7))
-print(buf)
+println(fill(buf, 2, 3, 7), fill(buf, 6, 3, 7), fill(buf, 18446744073709551615, 3, 7))
+println(buf)
 ```
 
 ```output
@@ -775,7 +775,7 @@ show(xs: []const int)
     var k: usize = 0
 
     for j in 0..<3
-        print(xs[k + j])
+        println(xs[k + j])
         k += 1
 
 show([1, 2, 3, 4])
@@ -803,7 +803,7 @@ total(xs: []const int) -> int
 var back = [7, 8, 9]
 var p = &back[0]
 
-print(p[1], total(p[0..<2]))
+println(p[1], total(p[0..<2]))
 ```
 
 ```output
@@ -833,7 +833,7 @@ var b: Buf[int] = buf()
 b.push(41)
 bump(&b)
 
-print(first(&b), b.len())
+println(first(&b), b.len())
 ```
 
 ```output
@@ -858,7 +858,7 @@ val xs = [10, 20, 30]
 var ys = [0; 3]
 
 ys.set_unchecked(2, xs.get_unchecked(1))
-print(ys)
+println(ys)
 ```
 
 ```output
@@ -879,7 +879,7 @@ dot(a: []int, b: []int) -> int
 
     sum
 
-print(dot([1, 2, 3], [4, 5, 6, 7]))
+println(dot([1, 2, 3], [4, 5, 6, 7]))
 ```
 
 ```output
@@ -901,7 +901,7 @@ var ys: [8]f32 = [0; 8]
     val v: <4>f32 = xs.load(4)
     ys.store(0, v * 2)
 
-print(ys[0], ys[3])
+println(ys[0], ys[3])
 ```
 
 ```output
@@ -923,7 +923,7 @@ not. `@unchecked` marks a block and nothing else:
 ```sysl
 val xs = [1, 2, 3]
 
-@unchecked print(xs[0])
+@unchecked println(xs[0])
 ```
 
 ```error
@@ -949,7 +949,7 @@ b.push(2)
 
 b[0] = 9
 
-print(b[0], b.len())
+println(b[0], b.len())
 ```
 
 ```output
@@ -970,7 +970,7 @@ b.push(1)
 
 b[0] += 5
 
-print(b[0])
+println(b[0])
 ```
 
 ```output
@@ -996,7 +996,7 @@ ref last = r[1]
 
 last = 0
 
-print(r.cells)
+println(r.cells)
 ```
 
 ```output
@@ -1024,7 +1024,7 @@ val row = 1
 g[row, 2] += 10
 g[0, 0] = g[row, 0]
 
-print(g[0, 0], g[1, 2], g.cells)
+println(g[0, 0], g[1, 2], g.cells)
 ```
 
 ```output
@@ -1053,7 +1053,7 @@ impl Index[[2]usize, int] for Sheet
 
 val s = Sheet([1, 2, 3, 4, 5, 6])
 
-print(s[0..<2, 1], s[1, 2])
+println(s[0..<2, 1], s[1, 2])
 ```
 
 ```output
@@ -1072,7 +1072,7 @@ impl Index[(usize, usize, usize), int] for Cube
 
 val c = Cube([0, 1, 2, 3, 4, 5, 6, 7])
 
-print(c[1, 0])
+println(c[1, 0])
 ```
 
 ```error
@@ -1086,7 +1086,7 @@ array keeps one index: an array of arrays is indexed a level at a time, `m[i][j]
 ```sysl
 var m = [[1, 2], [3, 4]]
 
-print(m[1, 0])
+println(m[1, 0])
 ```
 
 ```error
@@ -1138,7 +1138,7 @@ ref r = l[1]
 
 r += 1
 
-print(l[0], l[1], reads, writes)
+println(l[0], l[1], reads, writes)
 ```
 
 ```output
@@ -1201,7 +1201,7 @@ for k in 0..<100 do r.items.push([k, k, k, k])
 
 r = Rows(buf())
 
-print(v)
+println(v)
 ```
 
 ```output
@@ -1233,7 +1233,7 @@ h.items.push([1, 2, 3, 4])
 
 val v = h[0][1..]
 
-print(v)
+println(v)
 ```
 
 ```error
@@ -1262,7 +1262,7 @@ val narrow: i8 = 0
 
 b[narrow] += 5
 
-print(b[i], b[narrow])
+println(b[i], b[narrow])
 ```
 
 ```output
@@ -1280,8 +1280,8 @@ at(b: &Buf[int], i: int) -> int = b[i]
 var b: &Buf[int] = buf()
 
 b.push(1)
-print("reading")
-print(at(b, 0 - 1))
+println("reading")
+println(at(b, 0 - 1))
 ```
 
 ```output trap
@@ -1293,7 +1293,7 @@ import sysl.buf.{Buf, buf}
 
 var b: &Buf[int] = buf()
 
-print(b[-1])
+println(b[-1])
 ```
 
 ```error
@@ -1325,7 +1325,7 @@ excludes it.
 ```sysl
 var d = [1, 2, 3, 4, 5]
 
-print(d[2..4].len, d[2..<4].len, d[2..].len, d[..<2].len, d[..].len)
+println(d[2..4].len, d[2..<4].len, d[2..].len, d[..<2].len, d[..].len)
 ```
 
 ```output
@@ -1356,7 +1356,7 @@ requires that its named high element exist. An empty slice is legal, including a
 ```sysl
 var d = [1, 2, 3, 4, 5]
 
-print(d[d.len..].len, d[2..2].len)
+println(d[d.len..].len, d[2..2].len)
 ```
 
 ```output
@@ -1377,7 +1377,7 @@ total(xs: []const int) -> int
 
 var boxed: &[4]int = [1, 2, 3, 4]
 
-print(total(boxed), boxed[2], boxed.len)
+println(total(boxed), boxed[2], boxed.len)
 ```
 
 ```output
@@ -1410,7 +1410,7 @@ for x in [70, 85, 92] do all.push(x)
 
 val s = Scores(all)
 
-print(s[1], s[1..], s[..<1].len)
+println(s[1], s[1..], s[..<1].len)
 ```
 
 ```output
@@ -1429,7 +1429,7 @@ impl Index[usize, int] for Pair
 
 val p = Pair(1, 2)
 
-print(p[0..<2])
+println(p[0..<2])
 ```
 
 ```error
@@ -1453,7 +1453,7 @@ var a = [0; 4]
 
 fill(a, 7)
 
-print(a[0], a[3], a.len)
+println(a[0], a[3], a.len)
 ```
 
 ```output
@@ -1499,7 +1499,7 @@ without a heap may write one.
 val none: []const int = []
 var also: []int = []
 
-print(none.len, also.len)
+println(none.len, also.len)
 ```
 
 ```output
@@ -1521,7 +1521,7 @@ receiver with no type of its own:
 ```sysl
 show(xs: []const &Display) -> unit
     for x in xs
-        print(x)
+        println(x)
 
 show([1, "hi", true][..])
 ```
@@ -1547,7 +1547,7 @@ val more = [3, 4]
 xs += more
 xs += [5]
 
-print(header, xs, xs + xs[..<1])
+println(header, xs, xs + xs[..<1])
 ```
 
 ```output
@@ -1579,7 +1579,7 @@ val first = fresh()
 first[0] = 90
 ring[3] = 33
 
-print(first, fresh(), fixed(), ring)
+println(first, fresh(), fixed(), ring)
 ```
 
 ```output
@@ -1677,7 +1677,7 @@ A `ref` bound to an element is a second name for it, so it may be read through a
 ```sysl
 scale(xs: []const int)
     ref first = xs[0]
-    print(first)
+    println(first)
     first = 4
 
 var data = [1, 2, 3]
@@ -1727,7 +1727,7 @@ var b = [1, 2, 3]
 val c: []const int = b[..]
 val k = if a.len > 0 then a[..] else c
 
-print(a[..] == c, c == a[..], k.len)
+println(a[..] == c, c == a[..], k.len)
 ```
 
 ```output
@@ -1774,7 +1774,7 @@ first(xs: []const int) -> int
 
 var a = [1, 2, 3, 4]
 
-print(readonly(a), first(a))
+println(readonly(a), first(a))
 ```
 
 ```output
@@ -1799,7 +1799,7 @@ fill(p[0..<1], 7)
 fill(whole[2..], 8)
 fill(heap, 9)
 
-print(store[0], store[3], heap[1])
+println(store[0], store[3], heap[1])
 ```
 
 ```output
@@ -1851,7 +1851,7 @@ for x in xs
 for i in 0..<xs.len
     xs[i] *= 10
 
-print(xs[0], xs[1], xs[2])
+println(xs[0], xs[1], xs[2])
 ```
 
 ```output
@@ -1879,10 +1879,10 @@ on it directly:
 ```sysl
 val RUNS = ["warmup", "sprint", "cooldown"]
 
-print(RUNS.any(r -> r == "sprint"))
-print(RUNS.count_where(r -> r.len > 6))
-print(RUNS.map(r -> r.len)[2])
-print(RUNS.find(r -> r.starts_with("c")).unwrap())
+println(RUNS.any(r -> r == "sprint"))
+println(RUNS.count_where(r -> r.len > 6))
+println(RUNS.map(r -> r.len)[2])
+println(RUNS.find(r -> r.starts_with("c")).unwrap())
 ```
 
 ```output
@@ -1914,7 +1914,7 @@ var v = b.view()
 
 for i in 0..<100 do b.push(i)
 
-print(v.len, v[0], b.len())
+println(v.len, v[0], b.len())
 ```
 
 ```output
@@ -1988,11 +1988,11 @@ var packet: [8]u8 = [1, 0, 0, 0, 2, 0, 0, 0]
 
 val words = packet.view_as[u32]()
 
-print(words.len, words[0], words[1])
+println(words.len, words[0], words[1])
 
 words[1] = 0x0403_0201
 
-print(packet[4], packet[7])
+println(packet[4], packet[7])
 ```
 
 ```output
@@ -2026,8 +2026,8 @@ of bytes is put on a wider element's boundary:
 @align(4)
 var packet: [8]u8 = [1, 0, 0, 0, 2, 0, 0, 0]
 
-print(packet[0..<4].view_as[u32]().len)
-print(packet[0..<6].view_as[u32]().len)
+println(packet[0..<4].view_as[u32]().len)
+println(packet[0..<6].view_as[u32]().len)
 ```
 
 ```output trap
@@ -2084,7 +2084,7 @@ b.push(4)
 val f = b.freeze()
 val v = f.view()
 
-print(f[1], f.len(), v, b.len())
+println(f[1], f.len(), v, b.len())
 ```
 
 ```output
@@ -2126,7 +2126,7 @@ b.push(1)
 
 for i in 0..<20 do b.push(b[i] + 1)
 
-print(b.len(), b[0], b[20], b.cap())
+println(b.len(), b[0], b[20], b.cap())
 ```
 
 ```output
@@ -2155,7 +2155,7 @@ val r: &sync Ring = Ring([1, 2, 3, 4, 5, 6, 7, 8])
 val recent = r.samples[2..<5]
 val boxed: &sync [4]i16 = [1, 2, 3, 4]
 
-print(recent.len, total(r.samples), total(boxed[1..]))
+println(recent.len, total(r.samples), total(boxed[1..]))
 ```
 
 ```output
@@ -2174,7 +2174,7 @@ struct Ring
 recent(r: &sync Ring) -> []const i16 = r.samples[2..<5]
 
 val r: &sync Ring = Ring([1, 2, 3, 4, 5, 6, 7, 8])
-print(recent(r).len)
+println(recent(r).len)
 ```
 
 ```error
@@ -2195,7 +2195,7 @@ var sum = 0
 for x in r.samples
     sum += x
 
-print(r.samples[3], sum)
+println(r.samples[3], sum)
 ```
 
 ```output

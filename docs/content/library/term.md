@@ -13,7 +13,7 @@ clear itself.
 ```sysl
 import sysl.term.*
 
-print(f"${red}${bold}error${reset}: the file was not there")
+println(f"${red}${bold}error${reset}: the file was not there")
 ```
 
 A sequence is written **where the text it affects is written**, because that is what it is — a mark
@@ -36,7 +36,7 @@ facility such a program could not use would be no facility at all.
 import sysl.term.*
 
 main()
-    print(f"${green}ok${reset}")
+    println(f"${green}ok${reset}")
 ```
 
 The module requires no capability at all, so an interrupt handler can name a colour.
@@ -60,7 +60,7 @@ code(s: string) -> int
     n
 
 main()
-    print(code(red), code(bright_red), code(on_red), code(on_bright_red))
+    println(code(red), code(bright_red), code(on_red), code(on_bright_red))
 ```
 
 ```output
@@ -153,7 +153,7 @@ main()
     val on    = if paint then red else ""
     val off   = if paint then reset else ""
 
-    print(f"${on}error${off}: not found")
+    println(f"${on}error${off}: not found")
 ```
 
 ```output
@@ -184,8 +184,8 @@ import sysl.signal.{WINCH, watch}
 main()
     val resized = watch(WINCH).unwrap()
 
-    print(size())
-    print(resized.take())
+    println(size())
+    println(resized.take())
 ```
 
 ```output
@@ -231,12 +231,12 @@ main()
     var input = stdin()
 
     if raw()
-        print("a terminal")
+        println("a terminal")
         cooked()
     else
         var cursor = console_lines(&input)
 
-        print("a pipe")
+        println("a pipe")
 ```
 
 ```output
@@ -278,10 +278,10 @@ kernel that keeps a terminal's mode past a process keeps whatever it was left in
 import sysl.tty
 
 if tty.hidden()
-    print("reading a password")
+    println("reading a password")
     tty.cooked()
 else
-    print("no terminal: nothing to hide")
+    println("no terminal: nothing to hide")
 ```
 
 ```output
@@ -307,7 +307,7 @@ main()
         loop
             keys.next() match
                 None -> break
-                Some(k) -> print(k)
+                Some(k) -> println(k)
 ```
 
 ```output
@@ -351,9 +351,9 @@ main()
     var keys = key_decoder()
 
     keys.push(27)
-    print(keys.next(), keys.partial())
+    println(keys.next(), keys.partial())
     keys.pause()
-    print(keys.next(), keys.partial())
+    println(keys.next(), keys.partial())
 ```
 
 ```output
@@ -387,7 +387,7 @@ main()
     var ed    = editor(&typed, &echo)
 
     for line in ed
-        print(line)
+        println(line)
 ```
 
 ```output

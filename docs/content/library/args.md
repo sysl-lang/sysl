@@ -38,7 +38,7 @@ wants its arguments puts inside `main` what it would otherwise have written abov
 
 ```sysl
 main(args: []string)
-    print("the work runs here, with", args.len, "argument")
+    println("the work runs here, with", args.len, "argument")
 ```
 
 ```output
@@ -55,10 +55,10 @@ over arguments starts at one:
 
 ```sysl
 main(args: []string)
-    print(args.len)
+    println(args.len)
 
     for i in 1..<args.len
-        print(i, args[i])
+        println(i, args[i])
 ```
 
 ```output
@@ -85,7 +85,7 @@ views are one layout, and what `args_of` yields may stand in for either:
 
 ```sysl
 main(args: []const string)
-    print(args.len)
+    println(args.len)
 ```
 
 ```output
@@ -112,7 +112,7 @@ is `1`.
 
 ```sysl
 main(argc: i32, argv: **u8)
-    print(argc)
+    println(argc)
 ```
 
 ```error
@@ -123,7 +123,7 @@ main(argc: i32, argv: **u8)
 
 ```sysl
 main[T]()
-    print("nothing calls this with a type")
+    println("nothing calls this with a type")
 ```
 
 ```error
@@ -137,10 +137,10 @@ which one the program *is* to whichever was emitted last.
 
 ```sysl
 main()
-    print("one")
+    println("one")
 
 main()
-    print("the other one")
+    println("the other one")
 ```
 
 ```error
@@ -175,20 +175,20 @@ read(argv: []string)
             Ok(Some(Short('o'))) | Ok(Some(Long("output"))) ->
                 a.value() match
                     Ok(v)  -> output = v
-                    Err(e) -> print("error:", e.message())
+                    Err(e) -> println("error:", e.message())
 
-            Ok(Some(Positional(p))) -> print("operand:", p)
+            Ok(Some(Positional(p))) -> println("operand:", p)
 
             Ok(None) -> break
 
-            Ok(Some(_)) -> print("unknown option:", a.option)
+            Ok(Some(_)) -> println("unknown option:", a.option)
 
             Err(e) ->
-                print("error:", e.message())
+                println("error:", e.message())
                 break
 
-    print("verbose:", verbose)
-    print("output :", output)
+    println("verbose:", verbose)
+    println("output :", output)
 end read
 
 read(["-vo", "out.txt", "one", "--", "-two"])
@@ -232,12 +232,12 @@ read(argv: []string)
 
     loop
         a.next() match
-            Ok(Some(Long(n))) -> print("long:", n)
-            Ok(Some(Short(c))) -> print("short:", c)
-            Ok(Some(Positional(p))) -> print("operand:", p)
+            Ok(Some(Long(n))) -> println("long:", n)
+            Ok(Some(Short(c))) -> println("short:", c)
+            Ok(Some(Positional(p))) -> println("operand:", p)
             Ok(None) -> break
             Err(e) ->
-                print("error:", e.message())
+                println("error:", e.message())
                 break
 end read
 
@@ -306,12 +306,12 @@ var spec    = cli("count", [verbose, output], operands = "[file...]")
 
 parse(spec, ["count", "-v", "-o", "out.txt", "in.txt"]) match
     Ok(Ready(p)) ->
-        print("verbose:", p.given(verbose))
-        print("output :", p.value_or(output, "-"))
-        print("files  :", p.positionals.len)
-    Ok(HelpRequested)    -> print("help was asked for")
-    Ok(VersionRequested) -> print("the version was asked for")
-    Err(e)               -> print("error:", e.message())
+        println("verbose:", p.given(verbose))
+        println("output :", p.value_or(output, "-"))
+        println("files  :", p.positionals.len)
+    Ok(HelpRequested)    -> println("help was asked for")
+    Ok(VersionRequested) -> println("the version was asked for")
+    Err(e)               -> println("error:", e.message())
 ```
 
 ```output
@@ -372,10 +372,10 @@ var spec = cli("thing", [q], version = "2.0")
 
 say(argv: []string)
     parse(spec, argv) match
-        Ok(Ready(_))         -> print("ready")
-        Ok(HelpRequested)    -> print("help")
-        Ok(VersionRequested) -> print("version")
-        Err(e)               -> print("error:", e.message())
+        Ok(Ready(_))         -> println("ready")
+        Ok(HelpRequested)    -> println("help")
+        Ok(VersionRequested) -> println("version")
+        Err(e)               -> println("error:", e.message())
 end say
 
 say(["thing", "-q"])
@@ -436,9 +436,9 @@ var c = cstring("file.txt")
 var vec = [a.ptr, b.ptr, c.ptr]
 var made = args_of(3, &vec[0])
 
-print(made.len)
-print(made[0], made[1], made[2])
-print(made[1].len, made[1] == "--verbose")
+println(made.len)
+println(made[0], made[1], made[2])
+println(made[1].len, made[1] == "--verbose")
 ```
 
 ```output
@@ -473,7 +473,7 @@ var bad: []u8 = [255, 0]
 var vec = [&bad[0]]
 var made = args_of(1, &vec[0])
 
-print(made.len)
+println(made.len)
 ```
 
 That program prints

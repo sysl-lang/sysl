@@ -13,12 +13,12 @@ import sysl.signal.{USR1, raise, watch}
 
 val w = watch(USR1).unwrap()
 
-print(w.take())
+println(w.take())
 
 raise(USR1).unwrap()
 
-print(w.take())
-print(w.take())
+println(w.take())
+println(w.take())
 ```
 
 ```output
@@ -58,8 +58,8 @@ val w = watch(USR2).unwrap()
 raise(USR2).unwrap()
 raise(USR2).unwrap()
 
-print(w.take())
-print(w.take())
+println(w.take())
+println(w.take())
 ```
 
 ```output
@@ -83,8 +83,8 @@ val theirs = watch(USR1).unwrap()
 
 raise(USR1).unwrap()
 
-print(mine.take())
-print(theirs.take())
+println(mine.take())
+println(theirs.take())
 ```
 
 ```output
@@ -111,7 +111,7 @@ import sysl.signal.{USR2, ignore, raise}
 ignore(USR2).unwrap()
 raise(USR2).unwrap()
 
-print("still here")
+println("still here")
 ```
 
 ```output
@@ -127,7 +127,7 @@ import sysl.signal.{INT, ignore, watch}
 
 val w = watch(INT).unwrap()
 
-print(ignore(INT).unwrap_err().code())
+println(ignore(INT).unwrap_err().code())
 ```
 
 ```output
@@ -144,7 +144,7 @@ aimed at a child that module started, and keeps working beside this one.
 ```sysl
 import sysl.signal.{TERM, send}
 
-print(send(2147483000, TERM).unwrap_err().code())
+println(send(2147483000, TERM).unwrap_err().code())
 ```
 
 ```output
@@ -171,8 +171,8 @@ lets no program catch or ignore either:
 ```sysl
 import sysl.signal.{KILL, watch}
 
-print(watch(KILL).unwrap_err().code())
-print(watch(0).unwrap_err().code())
+println(watch(KILL).unwrap_err().code())
+println(watch(0).unwrap_err().code())
 ```
 
 ```output

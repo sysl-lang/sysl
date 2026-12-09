@@ -20,15 +20,15 @@ val w = Watcher.open().unwrap()
 
 _ = w.add(root).unwrap()
 write_text(join(root, "draft"), "x").unwrap()
-print(w.readable(millis(1000)).unwrap())
+println(w.readable(millis(1000)).unwrap())
 
 for e in w.read().unwrap().view()
-    print(e.change, relative_to(e.path, root).unwrap())
+    println(e.change, relative_to(e.path, root).unwrap())
 
 rename(join(root, "draft"), join(root, "final")).unwrap()
 
 for e in w.read().unwrap().view()
-    print(e.change, relative_to(e.path, root).unwrap(), relative_to(e.to.unwrap(), root).unwrap())
+    println(e.change, relative_to(e.path, root).unwrap(), relative_to(e.to.unwrap(), root).unwrap())
 
 remove_dir_all(root).unwrap()
 ```
@@ -101,13 +101,13 @@ val w = Watcher.open().unwrap()
 
 _ = w.add(root).unwrap()
 append_text(log, "line\n").unwrap()
-print(w.read().unwrap().len())
+println(w.read().unwrap().len())
 
 _ = w.add(log).unwrap()
 append_text(log, "line\n").unwrap()
 
 for e in w.read().unwrap().view()
-    print(e.change, relative_to(e.path, root).unwrap())
+    println(e.change, relative_to(e.path, root).unwrap())
 
 remove_dir_all(root).unwrap()
 ```
@@ -166,12 +166,12 @@ _ = w.add(f).unwrap()
 rename(f, join(root, "notes.old")).unwrap()
 
 for e in w.read().unwrap().view()
-    print(e.change, relative_to(e.path, root).unwrap(), e.to.is_none())
+    println(e.change, relative_to(e.path, root).unwrap(), e.to.is_none())
 
 append_text(join(root, "notes.old"), "more").unwrap()
 
 for e in w.read().unwrap().view()
-    print(e.change, relative_to(e.path, root).unwrap(), e.to.is_none())
+    println(e.change, relative_to(e.path, root).unwrap(), e.to.is_none())
 
 remove_dir_all(root).unwrap()
 ```
@@ -220,10 +220,10 @@ var got = [Event.none; 8]
 
 _ = w.add(root).unwrap()
 p.register(w.fd().unwrap(), [Readable], 7).unwrap()
-print(p.wait(got[..], Some(millis(0))).unwrap())
+println(p.wait(got[..], Some(millis(0))).unwrap())
 write_text(join(root, "arrived"), "").unwrap()
-print(p.wait(got[..], Some(millis(1000))).unwrap(), got[0].token)
-print(w.read().unwrap().len())
+println(p.wait(got[..], Some(millis(1000))).unwrap(), got[0].token)
+println(w.read().unwrap().len())
 
 remove_dir_all(root).unwrap()
 ```

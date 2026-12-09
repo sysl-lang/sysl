@@ -119,7 +119,7 @@ var v: []int = a[..]
 b[0] = 99
 v[1] = 88
 
-print(a[0], a[1], b[0], Point(1, 2).y, area(Rect(2.0, 3.0)))
+println(a[0], a[1], b[0], Point(1, 2).y, area(Rect(2.0, 3.0)))
 ```
 
 ```output
@@ -169,7 +169,7 @@ box(w: int, h: int = 1, fill: string = "*") -> string
 
     s
 
-print(double(21), sum(40, 2), box(3), box(2, fill = "#"))
+println(double(21), sum(40, 2), box(3), box(2, fill = "#"))
 ```
 
 ```output
@@ -215,11 +215,11 @@ end Rect
 
 var r = Rect(3, 4)
 
-print(r.area(), r.perimeter)
+println(r.area(), r.perimeter)
 
 r.scale(2)
 
-print(r.area())
+println(r.area())
 ```
 
 ```output
@@ -312,7 +312,7 @@ val first_even = for x in xs
     if x % 2 == 0 then break x
 else -1
 
-print(band(7), band(2), band(50), first_even)
+println(band(7), band(2), band(50), first_even)
 ```
 
 ```output
@@ -460,7 +460,7 @@ async double(n: int) -> int
 
 async total() -> int = await double(3) + await double(4)
 
-print(block_on(total()))
+println(block_on(total()))
 ```
 
 ```output
@@ -537,7 +537,7 @@ half(x: int) -> int
 halves()
     assert(half(10) == 5, "ten")
 
-print(half(10))
+println(half(10))
 ```
 
 ```output

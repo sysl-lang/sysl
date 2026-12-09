@@ -13,7 +13,7 @@ val b: <4>f32 = [10, 20, 30, 40]
 
 val c = a + b
 
-print(c[0], c[3])
+println(c[0], c[3])
 ```
 
 ```output
@@ -36,7 +36,7 @@ a program makes is how *wide* its vectors are.
 ```sysl
 val v: <4>int = [1, 2, 3, 4]
 
-print(v[0], v[3], v.len)
+println(v[0], v[3], v.len)
 ```
 
 ```output
@@ -52,7 +52,7 @@ val ones: <4>f32 = [1; 4]
 
 half(v: <4>f32) -> <4>f32 = v * 0.5
 
-print(zero[0], ones[3], half(ones)[0])
+println(zero[0], ones[3], half(ones)[0])
 ```
 
 ```output
@@ -75,7 +75,7 @@ level. The index must therefore be a literal or a `const`, and it is checked at 
 ```sysl
 val v: <4>f32 = [1, 2, 3, 4]
 
-print(v[4])
+println(v[4])
 ```
 
 ```error
@@ -108,7 +108,7 @@ var scaled: <4>f64 = 0
 for const j in 0..<4
     scaled[j] = a[j] * real(j)
 
-print(dot(a, a), scaled[3])
+println(dot(a, a), scaled[3])
 ```
 
 ```output
@@ -136,7 +136,7 @@ total(v: <NR>f64) -> f64
 
     s
 
-print(total(1))
+println(total(1))
 ```
 
 ```error
@@ -167,7 +167,7 @@ var i = 1
 
 val back: <4>f64 = doubled
 
-print(largest(v), doubled[i], (back + 1)[3])
+println(largest(v), doubled[i], (back + 1)[3])
 ```
 
 ```output
@@ -212,8 +212,8 @@ val scaled = <4>f64(counts) * 0.5
 val back = <4>i32(scaled)
 val bytes = <4>u8(counts)
 
-print(scaled[0], scaled[1], back[2], bytes[1], bytes[2])
-print(<4>f32([1, 2, 3, 4])[3], <2>i64(<2>i8([-5, 100]))[0])
+println(scaled[0], scaled[1], back[2], bytes[1], bytes[2])
+println(<4>f32([1, 2, 3, 4])[3], <2>i64(<2>i8([-5, 100]))[0])
 ```
 
 ```output
@@ -272,7 +272,7 @@ val dt = 6.0
 val v: <2>real = [2, 3]
 val m = dt / v + [1, 2] * v
 
-print(m[0], m[1])
+println(m[0], m[1])
 ```
 
 ```output
@@ -321,7 +321,7 @@ val a: <4>f32 = [1, 5, 3, 7]
 
 val small = a < 4
 
-print(small.any(), small.all())
+println(small.any(), small.all())
 ```
 
 ```output
@@ -339,7 +339,7 @@ val b: <4>f32 = [4, 2, 6, 0]
 val lo = (a < b).select(a, b)
 val clamped = (a > 4).select(4, a)
 
-print(lo[0], lo[1], clamped[1], clamped[3])
+println(lo[0], lo[1], clamped[1], clamped[3])
 ```
 
 ```output
@@ -357,7 +357,7 @@ val a: <4>int = [1, 2, 3, 4]
 
 val inside = (a > 1) & (a < 4)
 
-print(inside.any(), inside.all())
+println(inside.any(), inside.all())
 ```
 
 ```output
@@ -405,8 +405,8 @@ first_byte(hay: []const u8, needle: u8) -> Option[usize]
 val s = "the quick brown fox jumps over the lazy dog"
 val a: <4>f32 = [1, 5, 3, 7]
 
-print(first_byte(s.bytes, u8('z')), first_byte(s.bytes, u8('!')))
-print((a > 2).bits(), (a > 2).bits().count_ones())
+println(first_byte(s.bytes, u8('z')), first_byte(s.bytes, u8('!')))
+println((a > 2).bits(), (a > 2).bits().count_ones())
 ```
 
 ```output
@@ -441,8 +441,8 @@ val zipped = a.shuffle(b, [0, 4, 1, 5])
 val turned = a.shuffle([3, 2, 1, 0])
 val rolled = a.shuffle(b, [1, 2, 3, 4])
 
-print(zipped[0], zipped[1], zipped[2], zipped[3])
-print(turned[0], turned[3], rolled[0], rolled[3])
+println(zipped[0], zipped[1], zipped[2], zipped[3])
+println(turned[0], turned[3], rolled[0], rolled[3])
 ```
 
 ```output
@@ -468,7 +468,7 @@ val wide = a.shuffle(b, [0, 1, 2, 3, 4, 5, 6, 7])
 val upper = wide.shuffle([4, 5, 6, 7])
 val third = a.shuffle([2, 2, 2, 2])
 
-print(wide.len, upper.len, upper[0], third[3])
+println(wide.len, upper.len, upper[0], third[3])
 ```
 
 ```output
@@ -547,7 +547,7 @@ val b8: <8>int = [10, 11, 12, 13, 14, 15, 16, 17]
 val (lo, hi) = interleave(a4, b4)
 val (lo8, hi8) = interleave(a8, b8)
 
-print(lo[1], hi[0], lo8[7], hi8[1])
+println(lo[1], hi[0], lo8[7], hi8[1])
 ```
 
 ```output
@@ -568,7 +568,7 @@ val b: <4>f32 = [4, 2, 6, 0]
 
 val m = (a < b).shuffle([3, 2, 1, 0])
 
-print(m[0], m[3])
+println(m[0], m[3])
 ```
 
 ```output
@@ -598,8 +598,8 @@ val t: <4>f32 = [1.5, 2.5, 3.5, 4.5]
 val i: <4>i32 = [3, -1, 4, 0]
 val r = t.lookup(i)
 
-print(by_nibble[0], by_nibble[9], by_byte[0], by_byte[15])
-print(r[0], r[1], r[2], r[3])
+println(by_nibble[0], by_nibble[9], by_byte[0], by_byte[15])
+println(r[0], r[1], r[2], r[3])
 ```
 
 ```output
@@ -635,7 +635,7 @@ val v: <4>i64 = [5, 50, 7, 70]
 val m = v > 6
 val kept = v.compress(m)
 
-print(kept[0], kept[1], kept[2], kept[3], m.bits().count_ones())
+println(kept[0], kept[1], kept[2], kept[3], m.bits().count_ones())
 ```
 
 ```output
@@ -671,10 +671,10 @@ val flat = p.xy
 val wide = flat.xyxy
 val third = p.z
 
-print(back[0], back[3])
-print(flat[0], flat[1])
-print(wide[2], wide[3])
-print(third)
+println(back[0], back[3])
+println(flat[0], flat[1])
+println(wide[2], wide[3])
+println(third)
 ```
 
 ```output
@@ -691,7 +691,7 @@ is still the lane count. Each letter has to be a lane the vector has:
 ```sysl
 val v: <2>f32 = [1, 2]
 
-print(v.z)
+println(v.z)
 ```
 
 ```error
@@ -712,14 +712,14 @@ var q: <4>f32 = [0, 0, 0, 0]
 q.xy = p.zw
 q.w = 9
 q[1] = 7
-print(q[0], q[1], q[2], q[3])
+println(q[0], q[1], q[2], q[3])
 
 q.zx = [5, 6]
 q.yw += 1
-print(q[0], q[1], q[2], q[3])
+println(q[0], q[1], q[2], q[3])
 
 q.yz = 0
-print(q[0], q[1], q[2], q[3])
+println(q[0], q[1], q[2], q[3])
 ```
 
 ```output
@@ -767,7 +767,7 @@ dot(a: <4>f32, b: <4>f32) -> f32 = (a * b).sum()
 val v: <4>f32 = [3, 1, 4, 1.5]
 val w: <4>f32 = [1, 2, 3, 4]
 
-print(v.sum(), v.min(), v.max(), dot(v, w))
+println(v.sum(), v.min(), v.max(), dot(v, w))
 ```
 
 ```output
@@ -800,7 +800,7 @@ val b: <4>i16 = [-32768; 4]
 val big: i32 = a.dot(a)
 val wrapped: i32 = b.dot(b)
 
-print(big, wrapped)
+println(big, wrapped)
 ```
 
 ```output
@@ -858,9 +858,9 @@ val m = i.abs()
 val f: <4>f32 = [-0.0, -1.5, 2.0, -3.0]
 val g = f.abs()
 
-print(twice[0] == 0.0, once[0] < 0.0, once[1])
-print(m[0], m[1], m[2], m[3])
-print(1.0 / g[0], g[1], g[3])
+println(twice[0] == 0.0, once[0] < 0.0, once[1])
+println(m[0], m[1], m[2], m[3])
+println(1.0 / g[0], g[1], g[3])
 ```
 
 ```output
@@ -897,9 +897,9 @@ val f = v.floor()
 val c = v.ceil()
 val t = v.trunc()
 
-print(r[0], r[1], r[2], 1.0 / r[3])
-print(f[0], f[1], c[0], c[1], t[1])
-print(<4>f32([9, 2, 0.25, -1]).sqrt()[0], <4>f32([9, 2, 0.25, -1]).sqrt()[3])
+println(r[0], r[1], r[2], 1.0 / r[3])
+println(f[0], f[1], c[0], c[1], t[1])
+println(<4>f32([9, 2, 0.25, -1]).sqrt()[0], <4>f32([9, 2, 0.25, -1]).sqrt()[3])
 ```
 
 ```output
@@ -938,12 +938,12 @@ infinity and a NaN's payload all come through as their bits. A conversion that k
 val v: <4>f32 = [1.0, -0.0, 0.5, -2.0]
 val b = v.bits()
 
-print(f"${b[0]}%x ${b[1]}%x ${b[2]}%x ${b[3]}%x")
+println(f"${b[0]}%x ${b[1]}%x ${b[2]}%x ${b[3]}%x")
 
 // Clear every sign bit: the magnitude, written on the encoding.
 val m = <4>f32.from_bits(b & 0x7fffffff)
 
-print(m[0], 1.0 / m[1], m[2], m[3])
+println(m[0], 1.0 / m[1], m[2], m[3])
 ```
 
 ```output
@@ -985,15 +985,15 @@ val x: <4>f32 = [0.0, 1.0, -1.0, 100.0]
 val e = x.exp()
 val t = x.tanh()
 
-print(e[0], e[1], e[2], e[3])
-print(t[0], t[1], t[2], t[3])
+println(e[0], e[1], e[2], e[3])
+println(t[0], t[1], t[2], t[3])
 
 // The logistic function, at whatever width the caller has.
 sigmoid[const W: usize](v: <W>f32) -> <W>f32 = 0.5 + 0.5 * (0.5 * v).tanh()
 
 val s = sigmoid(<8>f32([-2.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 0.0]))
 
-print(s[0], s[1], s[2], s[3])
+println(s[0], s[1], s[2], s[3])
 ```
 
 ```output
@@ -1043,9 +1043,9 @@ val b: <4>f64 = [2.0, 3.0, 0.0, -1.0]
 val hi = a.maximum(b)
 val lo = a.minimum(b)
 
-print(hi[0], hi[1] != hi[1], 1.0 / hi[2], hi[3])
-print(lo[0], lo[1] != lo[1], 1.0 / lo[2], lo[3])
-print(a.max(), a.maximum() != a.maximum(), b.maximum())
+println(hi[0], hi[1] != hi[1], 1.0 / hi[2], hi[3])
+println(lo[0], lo[1] != lo[1], 1.0 / lo[2], lo[3])
+println(a.max(), a.maximum() != a.maximum(), b.maximum())
 ```
 
 ```output
@@ -1084,9 +1084,9 @@ end iamax
 
 var xs: [6]f64 = [1.0, -9.0, 3.0, 2.0, 9.0, 0.5]
 
-print(iamax(xs[..]))
+println(iamax(xs[..]))
 xs[3] = nan
-print(iamax(xs[..]))
+println(iamax(xs[..]))
 ```
 
 ```output
@@ -1128,7 +1128,7 @@ val v: <4>f32 = xs.load(2)
 
 out.store(0, v * 10)
 
-print(v[0], v[3], out[0], out[3])
+println(v[0], v[3], out[0], out[3])
 ```
 
 ```output
@@ -1159,7 +1159,7 @@ var xs: [8]f32 = [1, 2, 3, 4, 5, 6, 7, 8]
 val annotated: <4>f32 = xs.load(4)
 val declared: <2>f32 = grab(xs[..])
 
-print(annotated[0], first(xs.load(1)), declared[1])
+println(annotated[0], first(xs.load(1)), declared[1])
 ```
 
 ```output
@@ -1178,7 +1178,7 @@ var out: [4]f32
 
 out.store(0, xs.load(0) * by + 1)
 
-print(out[0], out[3])
+println(out[0], out[3])
 ```
 
 ```output
@@ -1197,7 +1197,7 @@ val a: <2>f32 = xs.load(0)
 
 acc = a.mul_add(ys.load(2), acc)
 
-print(acc[0], acc[1])
+println(acc[0], acc[1])
 ```
 
 ```output
@@ -1247,7 +1247,7 @@ var ys: [6]u12 = [0; 6]
 val v: <4>u12 = xs.load(1)
 ys.store(2, v + v)
 
-print(ys[2], ys[3], ys[4], ys[5])
+println(ys[2], ys[3], ys[4], ys[5])
 ```
 
 ```output
@@ -1284,7 +1284,7 @@ val rows: <4>u32 = [9, 0, 3, 3]
 val g = col.gather(rows)
 val s = col[2..<6].gather(rows & 3)
 
-print(g[0], g[1], g[2], g[3], s[0], s[3])
+println(g[0], g[1], g[2], g[3], s[0], s[3])
 ```
 
 ```output
@@ -1298,7 +1298,7 @@ print(g[0], g[1], g[2], g[3], s[0], s[3])
 val xs: [4]int = [1, 2, 3, 4]
 val idx: <4>usize = [0, 1, 4, 2]
 
-print(xs.gather(idx)[0])
+println(xs.gather(idx)[0])
 ```
 
 ```output trap
@@ -1322,7 +1322,7 @@ val eight: <8>f32 = [1, 2, 3, 4, 5, 6, 7, 8]
 val a = scale(four, 2)
 val b = scale(eight, 3)
 
-print(a[3], b[7], a.len, b.len)
+println(a[3], b[7], a.len, b.len)
 ```
 
 ```output
@@ -1339,7 +1339,7 @@ clamp_low[const W: usize](v: <W>f32, lo: f32) -> <W>f32 = (v < lo).select(lo, v)
 val four: <4>f32 = [1, -2, 3, -4]
 val two: <2>f32 = [-1, 5]
 
-print(clamp_low(four, 0)[1], clamp_low(two, 0)[0])
+println(clamp_low(four, 0)[1], clamp_low(two, 0)[0])
 ```
 
 ```output
@@ -1380,7 +1380,7 @@ val by8: <8>f32 = 3
 scale(src[..], four[..], by4)
 scale(src[..], eight[..], by8)
 
-print(four[0], four[9], eight[0], eight[9])
+println(four[0], four[9], eight[0], eight[9])
 ```
 
 ```output
@@ -1410,7 +1410,7 @@ again[T: LaneMath](v: T) -> T = v.twice()
 val four: <4>f32 = [1, 2, 3, 4]
 val eight: <8>f32 = 1
 
-print(four.twice()[3], quad(eight)[7], again(four)[0])
+println(four.twice()[3], quad(eight)[7], again(four)[0])
 ```
 
 ```output
@@ -1441,7 +1441,7 @@ val a: <4>f32 = 1
 val b: <8>f32 = 1
 val c: <2>u8 = 1
 
-print(a.tag(), b.tag(), c.tag())
+println(a.tag(), b.tag(), c.tag())
 ```
 
 ```output
@@ -1506,7 +1506,7 @@ var out: [10]f32
 
 scale_by[4](src[..], out[..], 3)
 
-print(out[0], out[4], out[9])
+println(out[0], out[4], out[9])
 ```
 
 ```output
@@ -1567,7 +1567,7 @@ f() -> unit
     val v: <4>Small = [1, 2, 3, 4]
     val w = v + v
 
-    print(w[0], w[3])
+    println(w[0], w[3])
 
 f()
 ```

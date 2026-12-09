@@ -23,7 +23,7 @@ guard.lock()
 hits.add(1)
 guard.unlock()
 
-print(hits.load(), guard.held)
+println(hits.load(), guard.held)
 ```
 
 ```output
@@ -89,8 +89,8 @@ ordering as a *value* check it:
 
 import sysl.sync.*
 
-print(SeqCst.orders_a_load(), Release.orders_a_load(), AcqRel.orders_a_load())
-print(SeqCst.orders_a_store(), Acquire.orders_a_store(), AcqRel.orders_a_store())
+println(SeqCst.orders_a_load(), Release.orders_a_load(), AcqRel.orders_a_load())
+println(SeqCst.orders_a_store(), Acquire.orders_a_store(), AcqRel.orders_a_store())
 ```
 
 ```output
@@ -128,7 +128,7 @@ import sysl.sync.*
 var q = Atomic(0)
 var ord = Acquire
 
-print(atomic_load(&q.v, ord))
+println(atomic_load(&q.v, ord))
 ```
 
 ```error
@@ -156,7 +156,7 @@ import sysl.sync.Atomic
 
 var a = Atomic(0)
 
-print(a.load(Relaxed))
+println(a.load(Relaxed))
 ```
 
 ```error
@@ -225,7 +225,7 @@ a.store(7)
 
 var was = a.swap(9)
 
-print(was, a.load())
+println(was, a.load())
 ```
 
 ```output
@@ -253,7 +253,7 @@ var t1 = next.add(1)
 var t2 = next.add(1)
 var t3 = next.add(1)
 
-print(t1, t2, t3, next.load())
+println(t1, t2, t3, next.load())
 ```
 
 ```output
@@ -274,7 +274,7 @@ var o = flags.or(0b0011)
 var n = flags.and(0b0110)
 var x = flags.xor(0b1111)
 
-print(o, n, x, flags.load())
+println(o, n, x, flags.load())
 ```
 
 ```output
@@ -299,7 +299,7 @@ var seen = slot.load()
 while slot.cas(seen, seen * 10) != seen
     seen = slot.load()
 
-print(seen, slot.load())
+println(seen, slot.load())
 ```
 
 ```output
@@ -326,7 +326,7 @@ var stats = Atomic(0)
 for i in 0..<5
     stats.add(1, Relaxed)
 
-print(stats.load(Acquire))
+println(stats.load(Acquire))
 ```
 
 ```output
@@ -345,7 +345,7 @@ import sysl.sync.*
 
 var wide = Atomic(0u12)
 
-print(wide.load())
+println(wide.load())
 ```
 
 ```error
@@ -364,7 +364,7 @@ struct Point
 
 var here = Atomic(Point(1, 2))
 
-print(here.load().x)
+println(here.load().x)
 ```
 
 ```error
@@ -379,7 +379,7 @@ import sysl.sync.*
 
 var f = Atomic(1.5)
 
-print(f.load())
+println(f.load())
 ```
 
 ```error
@@ -417,7 +417,7 @@ var raw: *u8 = null
 var ap = Atomic(raw)
 var sum = ap.add(raw)
 
-print(sum == null)
+println(sum == null)
 ```
 
 ```error
@@ -436,7 +436,7 @@ var ready = Atomic(false)
 
 ready.store(true)
 
-print(ready.or(false), ready.cas(true, false), ready.xor(true), ready.load())
+println(ready.or(false), ready.cas(true, false), ready.xor(true), ready.load())
 ```
 
 ```output
@@ -448,7 +448,7 @@ import sysl.sync.*
 
 var ready = Atomic(false)
 
-print(ready.add(true))
+println(ready.add(true))
 ```
 
 ```error
@@ -472,7 +472,7 @@ import sysl.sync.*
 
 var a = Atomic(0)
 
-print(a.load(Release))
+println(a.load(Release))
 ```
 
 That compiles, and the process **traps** when it runs: the contract clause lowers to a trap
@@ -498,7 +498,7 @@ var done = Atomic(0)
 
 done.store(1, Release)
 
-print(done.v)
+println(done.v)
 ```
 
 ```output
@@ -526,18 +526,18 @@ var lk = SpinLock(0)
 var first = lk.try_lock()
 var second = lk.try_lock()
 
-print(first, second, lk.held)
+println(first, second, lk.held)
 
 lk.unlock()
 
 var third = lk.try_lock()
 
-print(lk.held, third)
+println(lk.held, third)
 
 lk.unlock()
 lk.lock()
 
-print(lk.held)
+println(lk.held)
 
 lk.unlock()
 ```
@@ -570,7 +570,7 @@ var count = 0
 val total = lk.with(() -> count + 41)
 val busy = lk.with(() -> lp.try_with(() -> 1).is_none())
 
-print(total, busy, lk.held)
+println(total, busy, lk.held)
 ```
 
 ```output
@@ -719,7 +719,7 @@ while ready.load(Acquire) == 0
     spin_hint()
     rounds += 1
 
-print(rounds)
+println(rounds)
 ```
 
 ```output
@@ -770,7 +770,7 @@ spot.write(Pos(3, 4))
 
 val p = spot.read()
 
-print(p.x, p.y, spot.writes())
+println(p.x, p.y, spot.writes())
 ```
 
 ```output
@@ -807,7 +807,7 @@ store_relaxed(&shared, Sample(7, 2.5))
 
 val s = load_relaxed(&shared)
 
-print(s.t, s.v)
+println(s.t, s.v)
 ```
 
 ```output
@@ -872,7 +872,7 @@ var l = SeqLock.new(Idle)
 store_relaxed(&m, Busy)
 l.write(Busy)
 
-print(load_relaxed(&m) == Busy, l.read() == Busy)
+println(load_relaxed(&m) == Busy, l.read() == Busy)
 ```
 
 ```output

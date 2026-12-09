@@ -140,7 +140,7 @@ val r: int = scope((s) ->
     val b = s.spawn(() -> lookup(t, "g"))
     a.join() + b.join())
 
-print(r)
+println(r)
 ```
 
 ```output

@@ -13,11 +13,11 @@ import sysl.process.capture
 
 private vwb_ready() -> bool
     if std_root().is_err()
-        print("skipped: the standard module's source is not on this machine")
+        println("skipped: the standard module's source is not on this machine")
         return false
 
     if !clang_available()
-        print("skipped: there is no clang on this machine")
+        println("skipped: there is no clang on this machine")
         return false
 
     true
@@ -77,7 +77,7 @@ private vwb_owner() -> string =
     "extern \"malloc\" c_malloc(n: usize) -> *u8\nextern \"free\" c_free(p: *u8)\n\n" +
     "struct Owner\n    p: *u8\n    n: usize\n\n" +
     "    @views(self)\n    view(&self) -> []const u8 = self.p[0..<self.n]\n\n" +
-    "impl Drop for Owner\n    drop(self)\n        print(\"freed\")\n        c_free(self.p)\n\n" +
+    "impl Drop for Owner\n    drop(self)\n        println(\"freed\")\n        c_free(self.p)\n\n" +
     "open(n: usize) -> &Owner\n    val p = c_malloc(n)\n\n    for i in 0..<n do p[i] = u8(65 + i)\n\n" +
     "    Owner(p, n)\n\n" +
     "total(xs: []const u8) -> int\n    var t = 0\n\n    for x in xs do t += int(x)\n\n    t\n\n"
@@ -88,7 +88,7 @@ vwb_use_while_alive()
 
     val out = vwb_ran(vwb_owner() +
                       "run()\n    val o = open(3)\n    val v = o.view()\n    val w = v[1..<3]\n\n" +
-                      "    print(v.len, v[0], w[0], total(v), total(o.view()))\n\nrun()\nprint(\"after\")\n")
+                      "    println(v.len, v[0], w[0], total(v), total(o.view()))\n\nrun()\nprintln(\"after\")\n")
 
     assert_eq(out, "3 65 66 198 198\nfreed\nafter\n")
 
@@ -96,26 +96,26 @@ vwb_use_while_alive()
 vwb_return_from_owner_refused()
     if !vwb_ready() then return
 
-    vwb_refused(vwb_owner() + "leak() -> []const u8\n    val o = open(3)\n    o.view()\n\nprint(leak().len)\n",
+    vwb_refused(vwb_owner() + "leak() -> []const u8\n    val o = open(3)\n    o.view()\n\nprintln(leak().len)\n",
                 "this returns a view borrowed from 'o', and nothing keeps 'o' alive once this " +
                 "function returns")
 
     vwb_refused(vwb_owner() + "leak() -> []const u8\n    val o = open(3)\n    val v = o.view()\n\n" +
-                "    return v[0..<1]\n\nprint(leak().len)\n",
+                "    return v[0..<1]\n\nprintln(leak().len)\n",
                 "this returns a view borrowed from 'o'")
 
 @test("a view borrowed from a parameter is not handed back by a free function")
 vwb_return_from_param_refused()
     if !vwb_ready() then return
 
-    vwb_refused(vwb_owner() + "first(o: &Owner) -> []const u8 = o.view()\n\nval o = open(2)\nprint(first(o).len)\n",
+    vwb_refused(vwb_owner() + "first(o: &Owner) -> []const u8 = o.view()\n\nval o = open(2)\nprintln(first(o).len)\n",
                 "this returns a view borrowed from 'o'")
 
 @test("a chain over a temporary is refused at the call, naming the temporary")
 vwb_temporary_refused()
     if !vwb_ready() then return
 
-    vwb_refused(vwb_owner() + "print(open(3).view().len)\n",
+    vwb_refused(vwb_owner() + "println(open(3).view().len)\n",
                 "'view' answers a view borrowed from what it is called on, and that is the value " +
                 "'open' answers — a temporary, freed at the end of this statement")
 
@@ -124,7 +124,7 @@ vwb_reassign_receiver_refused()
     if !vwb_ready() then return
 
     vwb_refused(vwb_owner() + "run()\n    var o = open(3)\n    val v = o.view()\n\n    o = open(4)\n" +
-                "    print(v[0])\n\nrun()\n",
+                "    println(v[0])\n\nrun()\n",
                 "'v' is a view borrowed from 'o', and this assignment could free what it views")
 
 @test("the receiver may be assigned once the block holding the view has closed")
@@ -133,7 +133,7 @@ vwb_reassign_after_block()
 
     val out = vwb_ran(vwb_owner() +
                       "run()\n    var o = open(3)\n\n    if true\n        val v = o.view()\n\n" +
-                      "        print(v[2])\n\n    o = open(1)\n    print(o.view()[0])\n\nrun()\n")
+                      "        println(v[2])\n\n    o = open(1)\n    println(o.view()[0])\n\nrun()\n")
 
     assert_eq(out, "67\nfreed\n65\nfreed\n")
 
@@ -143,12 +143,12 @@ vwb_store_in_older_holder_refused()
 
     vwb_refused(vwb_owner() + "struct Keep\n    v: []const u8\n\n" +
                 "run()\n    var k = Keep([])\n\n    if true\n        val o = open(3)\n\n" +
-                "        k.v = o.view()\n\n    print(k.v.len)\n\nrun()\n",
+                "        k.v = o.view()\n\n    println(k.v.len)\n\nrun()\n",
                 "'k' is bound before 'o', so it outlives it, and this stores in it a view borrowed " +
                 "from 'o'")
 
     vwb_refused(vwb_owner() + "run()\n    var keep: []const u8 = []\n    val o = open(3)\n\n" +
-                "    keep = o.view()\n    print(keep.len)\n\nrun()\n",
+                "    keep = o.view()\n    println(keep.len)\n\nrun()\n",
                 "'keep' is bound before 'o', so it outlives it")
 
 @test("a view stored through a reference is refused, and one kept in a later local is not")
@@ -162,7 +162,7 @@ vwb_store_through_reference_refused()
 
     val out = vwb_ran(vwb_owner() + "struct Keep\n    v: []const u8\n\n" +
                       "run()\n    val o = open(3)\n    var k = Keep([])\n\n    k.v = o.view()\n" +
-                      "    print(k.v[1])\n\nrun()\n")
+                      "    println(k.v[1])\n\nrun()\n")
 
     assert_eq(out, "66\nfreed\n")
 
@@ -172,7 +172,7 @@ vwb_pattern_borrow_refused()
 
     vwb_refused(vwb_owner() + "run()\n    var keep: []const u8 = []\n    val o = open(3)\n\n" +
                 "    Some(o.view()) match\n        Some(s) -> keep = s\n        None -> ()\n\n" +
-                "    print(keep.len)\n\nrun()\n",
+                "    println(keep.len)\n\nrun()\n",
                 "'keep' is bound before 'o', so it outlives it")
 
 @test("a '@views(self)' member may hand back a view borrowed from 'self', and no other member may")
@@ -183,12 +183,12 @@ vwb_member_returns_self_view()
                   "self.o.view()[0..<1]\n\n"
 
     val out = vwb_ran(vwb_owner() + wrapper + "run()\n    val p: &Pair = Pair(open(3))\n    val h = p.head()\n" +
-                      "    print(h.len, h[0])\n\nrun()\n")
+                      "    println(h.len, h[0])\n\nrun()\n")
 
     assert_eq(out, "1 65\nfreed\n")
 
     vwb_refused(vwb_owner() + "struct Pair\n    o: &Owner\n\n    head(&self) -> []const u8 = " +
-                "self.o.view()\n\nprint(Pair(open(1)).head().len)\n",
+                "self.o.view()\n\nprintln(Pair(open(1)).head().len)\n",
                 "this returns a view borrowed from 'self', and only a member marked '@views(self)' may")
 
 @test("a member without '@views(self)' is not held to it")
@@ -226,11 +226,11 @@ vwb_freeing_call_refused()
                  "[]const u8 = self.p[0..<self.n]\n\n    close(&self) = c_free(self.p)\n\n" +
                  "extern \"free\" c_free(p: *u8)\n\n"
 
-    vwb_refused(closer + "run(s: &Shut)\n    val v = s.view()\n\n    s.close()\n    print(v.len)\n",
+    vwb_refused(closer + "run(s: &Shut)\n    val v = s.view()\n\n    s.close()\n    println(v.len)\n",
                 "'v' is a view borrowed from 's', held in a 'Shut', and 'Shut.close' may write a 'Shut'")
 
     val out = vwb_ran(closer + "run(s: &Shut)\n    if true\n        val v = s.view()\n\n" +
-                      "        print(v.len)\n\n    s.close()\n\nval p: *u8 = null\nrun(Shut(p, 0))\n")
+                      "        println(v.len)\n\n    s.close()\n\nval p: *u8 = null\nrun(Shut(p, 0))\n")
 
     assert_eq(out, "0\n")
 
@@ -247,7 +247,7 @@ vwb_closure_capture_refused()
     // parameter: one a call made fresh, which no other name can reach, is not refused
     // (`tests_mfr_match_fresh.sysl`).
     vwb_refused(vwb_owner() + "run(o: &Owner)\n    val v = o.view()\n" +
-                "    val n: &Fn() -> usize = () -> v.len\n\n    print(n())\n\nrun(open(3))\n",
+                "    val n: &Fn() -> usize = () -> v.len\n\n    println(n())\n\nrun(open(3))\n",
                 "'v' is a view borrowed from 'o', held in a 'Owner', and a call through a pointer " +
                 "or a trait names no body to ask")
 
@@ -260,7 +260,7 @@ private vbh_rows() -> string =
     "struct Rows\n    p: *u8\n    rows: []const []const u8\n\n" +
     "    @views(self)\n    all(&self) -> []const []const u8 = self.rows\n\n" +
     "    close(&self) = c_free(self.p)\n\n" +
-    "impl Drop for Rows\n    drop(self)\n        print(\"freed\")\n        c_free(self.p)\n\n" +
+    "impl Drop for Rows\n    drop(self)\n        println(\"freed\")\n        c_free(self.p)\n\n" +
     "open() -> &Rows = Rows(null, [\"ab\".bytes, \"cde\".bytes])\n\n"
 
 // A trait whose member is marked, called through a `&Viewer` object.
@@ -276,7 +276,7 @@ vbh_loop_use_while_alive()
     val out = vwb_ran(vbh_rows() +
                       "run()\n    val r = open()\n    val all = r.all()\n    var n: usize = 0\n\n" +
                       "    for s in all do n += s.len\n    for s in r.all()\n        val t = s[0..<1]\n\n" +
-                      "        print(t[0])\n\n    print(n)\n\nrun()\nprint(\"after\")\n")
+                      "        println(t[0])\n\n    println(n)\n\nrun()\nprintln(\"after\")\n")
 
     assert_eq(out, "97\n99\n5\nfreed\nafter\n")
 
@@ -285,16 +285,16 @@ vbh_loop_refused()
     if !vwb_ready() then return
 
     vwb_refused(vbh_rows() + "run()\n    var keep: []const u8 = []\n    val r = open()\n\n" +
-                "    for s in r.all() do keep = s\n\n    print(keep.len)\n\nrun()\n",
+                "    for s in r.all() do keep = s\n\n    println(keep.len)\n\nrun()\n",
                 "'keep' is bound before 'r', so it outlives it, and this stores in it a view borrowed " +
                 "from 'r'")
 
     vwb_refused(vbh_rows() + "run()\n    var keep: []const u8 = []\n    val r = open()\n" +
-                "    val all = r.all()\n\n    for s in all do keep = s\n\n    print(keep.len)\n\nrun()\n",
+                "    val all = r.all()\n\n    for s in all do keep = s\n\n    println(keep.len)\n\nrun()\n",
                 "'keep' is bound before 'r', so it outlives it")
 
     vwb_refused(vbh_rows() + "first() -> []const u8\n    val r = open()\n\n" +
-                "    for s in r.all() do return s\n\n    []\n\nprint(first().len)\n",
+                "    for s in r.all() do return s\n\n    []\n\nprintln(first().len)\n",
                 "this returns a view borrowed from 'r', and nothing keeps 'r' alive once this " +
                 "function returns")
 
@@ -304,14 +304,14 @@ vbh_loop_refused()
                 "pointer or module storage")
 
     vwb_refused(vbh_rows() + "run()\n    var r = open()\n\n    for s in r.all()\n        r = open()\n" +
-                "        print(s.len)\n\nrun()\n",
+                "        println(s.len)\n\nrun()\n",
                 "'s' is a view borrowed from 'r', and this assignment could free what it views")
 
     vwb_refused(vbh_rows() + "run(r: &Rows)\n    for s in r.all()\n        r.close()\n" +
-                "        print(s.len)\n",
+                "        println(s.len)\n",
                 "'s' is a view borrowed from 'r', held in a 'Rows', and 'Rows.close' may write a 'Rows'")
 
-    vwb_refused(vbh_rows() + "run()\n    for s in open().all() do print(s.len)\n\nrun()\n",
+    vwb_refused(vbh_rows() + "run()\n    for s in open().all() do println(s.len)\n\nrun()\n",
                 "'all' answers a view borrowed from what it is called on, and that is the value " +
                 "'open' answers — a temporary, freed at the end of this statement")
 
@@ -320,7 +320,7 @@ vbh_loop_scalar_free()
     if !vwb_ready() then return
 
     val out = vwb_ran(vwb_owner() + "run()\n    var last = 0u8\n    val o = open(3)\n\n" +
-                      "    for b in o.view() do last = b\n\n    print(last)\n\nrun()\n")
+                      "    for b in o.view() do last = b\n\n    println(last)\n\nrun()\n")
 
     assert_eq(out, "67\nfreed\n")
 
@@ -329,25 +329,25 @@ vbh_object_refused()
     if !vwb_ready() then return
 
     val out = vwb_ran(vbh_object() + "run()\n    val v: &Viewer = open(3)\n    val s = v.look()\n\n" +
-                      "    print(s.len, s[2])\n\nrun()\n")
+                      "    println(s.len, s[2])\n\nrun()\n")
 
     assert_eq(out, "3 67\nfreed\n")
 
     vwb_refused(vbh_object() + "leak() -> []const u8\n    val v: &Viewer = open(3)\n    val s = v.look()\n\n" +
-                "    s\n\nprint(leak().len)\n",
+                "    s\n\nprintln(leak().len)\n",
                 "this returns a view borrowed from 'v', and nothing keeps 'v' alive once this " +
                 "function returns")
 
-    vwb_refused(vbh_object() + "make() -> &Viewer = open(3)\n\nprint(make().look().len)\n",
+    vwb_refused(vbh_object() + "make() -> &Viewer = open(3)\n\nprintln(make().look().len)\n",
                 "'look' answers a view borrowed from what it is called on, and that is the value " +
                 "'make' answers — a temporary")
 
     vwb_refused(vbh_object() + "run()\n    var keep: []const u8 = []\n    val v: &Viewer = open(3)\n\n" +
-                "    keep = v.look()\n    print(keep.len)\n\nrun()\n",
+                "    keep = v.look()\n    println(keep.len)\n\nrun()\n",
                 "'keep' is bound before 'v', so it outlives it")
 
     vwb_refused(vbh_object() + "run()\n    var v: &Viewer = open(3)\n    val s = v.look()\n\n" +
-                "    v = open(1)\n    print(s.len)\n\nrun()\n",
+                "    v = open(1)\n    println(s.len)\n\nrun()\n",
                 "'s' is a view borrowed from 'v', and this assignment could free what it views")
 
 @test("an unmarked trait member called through a trait object is not held to '@views(self)'")
@@ -389,16 +389,16 @@ vbh_impl_inherits_trait_mark()
 
     // The body may hand back a view of `self`, as a marked member's may...
     val out = vwb_ran(unmarked + "run()\n    val o = open(3)\n    val s = o.look()\n\n" +
-                      "    print(s.len, s[0])\n\nrun()\n")
+                      "    println(s.len, s[0])\n\nrun()\n")
 
     assert_eq(out, "3 65\nfreed\n")
 
     // ...and a call on the type, not only one through the object, is held to the borrow.
-    vwb_refused(unmarked + "leak() -> []const u8\n    val o = open(3)\n    o.look()\n\nprint(leak().len)\n",
+    vwb_refused(unmarked + "leak() -> []const u8\n    val o = open(3)\n    o.look()\n\nprintln(leak().len)\n",
                 "this returns a view borrowed from 'o', and nothing keeps 'o' alive once this " +
                 "function returns")
 
-    vwb_refused(unmarked + "print(open(3).look().len)\n",
+    vwb_refused(unmarked + "println(open(3).look().len)\n",
                 "'look' answers a view borrowed from what it is called on, and that is the value " +
                 "'open' answers — a temporary")
 
@@ -415,7 +415,7 @@ vbh_bound_method_through_type_said_once()
     vwb_refused(src, said)
 
     // Instantiated: still told once, and nothing else is said about the call.
-    val out = vwb_said(src + "val o: &O = O(1)\nprint(leak(o).len)\n")
+    val out = vwb_said(src + "val o: &O = O(1)\nprintln(leak(o).len)\n")
 
     assert(out.contains(said), s"expected '$said' in: $out")
     assert(!out.contains("takes 0 arguments"), s"expected no arity complaint, got: $out")
@@ -429,14 +429,14 @@ vwb_buf_view_mut_return_refused()
     if !vwb_ready() then return
 
     vwb_refused("import sysl.buf.{Buf, buf}\n\nleak() -> []int\n    var b: Buf[int] = buf()\n\n    b.push(1)\n    b.view_mut()\n\n" +
-                "print(leak().len)\n",
+                "println(leak().len)\n",
                 "this returns a view borrowed from 'b'")
 
 @test("a Buf's view_mut on a val buffer is refused")
 vwb_buf_view_mut_val_refused()
     if !vwb_ready() then return
 
-    vwb_refused("import sysl.buf.{Buf, buf}\n\nval b: Buf[int] = buf()\nb.push(1)\nval w = b.view_mut()\nprint(w.len)\n",
+    vwb_refused("import sysl.buf.{Buf, buf}\n\nval b: Buf[int] = buf()\nb.push(1)\nval w = b.view_mut()\nprintln(w.len)\n",
                 "'view_mut' takes '*self', so it writes through what it is called on, and a 'val' is written once")
 
 @test("a Buf's view_mut used while the buffer lives is accepted, and into_view is accepted returned")
@@ -445,4 +445,4 @@ vwb_buf_view_clean()
 
     vwb_clean("import sysl.buf.{Buf, buf}\n\nrun() -> int\n    var b: Buf[int] = buf()\n\n    b.push(1)\n    b.view_mut()[0] = 4\n\n" +
               "    b[0]\n\nmade() -> []int\n    var b: Buf[int] = buf()\n\n    b.push(1)\n    b.into_view()\n\n" +
-              "print(run(), made().len)\n")
+              "println(run(), made().len)\n")

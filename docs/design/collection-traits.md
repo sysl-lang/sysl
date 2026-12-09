@@ -37,7 +37,7 @@ struct Box[U]
 impl[U] Pick for Box[U]
 
 main()
-    print(Box(1).pick("x"))
+    println(Box(1).pick("x"))
 ```
 
 ```
@@ -72,7 +72,7 @@ wrap[G: Fn1[int, int]](g: G) -> W[G] = W(g)
 use2[T](w: T, h: (int, int) -> int) -> int = h(1, 2)
 
 main()
-    print(use2(wrap(x -> x * 10), (a, b) -> a + b))
+    println(use2(wrap(x -> x * 10), (a, b) -> a + b))
 ```
 
 ```

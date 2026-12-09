@@ -69,14 +69,14 @@ first_even(xs: []const int) -> Option[int]
 var data = [3, 5, 8, 9]
 
 half(10) match
-    Ok(v)  -> print("half:", v)
-    Err(e) -> print("refused:", e)
+    Ok(v)  -> println("half:", v)
+    Err(e) -> println("refused:", e)
 
 half(7) match
-    Ok(v)  -> print("half:", v)
-    Err(e) -> print("refused:", e)
+    Ok(v)  -> println("half:", v)
+    Err(e) -> println("refused:", e)
 
-print(first_even(data).unwrap_or(-1))
+println(first_even(data).unwrap_or(-1))
 ```
 
 ```output
@@ -111,8 +111,8 @@ The **forcing** members return the payload and stop the program when there is no
 var got = Some(7)
 var bad: Result[int, string] = Err("no")
 
-print(got.is_some(), got.unwrap_or(0), got.expect("set above"))
-print(bad.is_err(), bad.unwrap_or(-1), bad.unwrap_err())
+println(got.is_some(), got.unwrap_or(0), got.expect("set above"))
+println(bad.is_err(), bad.unwrap_or(-1), bad.unwrap_err())
 ```
 
 ```output
@@ -149,10 +149,10 @@ main()
     val four = Some(4)
     val bad: Result[int, string] = Err("abc")
 
-    print(some.map(double), none.map(double))
-    print(some.and_then(halve), four.and_then(halve))
-    print(some.ok_or("missing"), none.ok_or("missing"))
-    print(bad.map_err(width), bad.ok(), bad.err())
+    println(some.map(double), none.map(double))
+    println(some.and_then(halve), four.and_then(halve))
+    println(some.ok_or("missing"), none.ok_or("missing"))
+    println(bad.map_err(width), bad.ok(), bad.err())
 ```
 
 ```output
@@ -193,8 +193,8 @@ main()
     var s = Stack(Some(1))
     var o = Some("ab")
 
-    print(s.swap_in(2), s.swap_in(3), s.top.take(), s.top.take())
-    print(o.take(), o)
+    println(s.swap_in(2), s.swap_in(3), s.top.take(), s.top.take())
+    println(o.take(), o)
 ```
 
 ```output
@@ -253,14 +253,14 @@ field the whole value occupies rather than to its payload:
 val a = Some(166)
 val n: Option[int] = None
 
-print(a == Some(166), a == n, n == None)
+println(a == Some(166), a == n, n == None)
 
 val ok: Result[int, int] = Ok(3)
 val bad: Result[int, int] = Err(3)
 
-print(ok == bad)
-print(a.to_string(), n.to_string(), ok.to_string(), bad.to_string())
-print(f"${a}%12s|")
+println(ok == bad)
+println(a.to_string(), n.to_string(), ok.to_string(), bad.to_string())
+println(f"${a}%12s|")
 ```
 
 ```output
@@ -285,7 +285,7 @@ main()
     val a = Some(Opaque(1))
     val b = Some(Opaque(2))
 
-    print(a == b)
+    println(a == b)
 ```
 
 ```error
@@ -323,7 +323,7 @@ still runs:
 import sysl.fs.remove_file
 
 count(n: int) -> Result[int, string]
-    print(s"count $n")
+    println(s"count $n")
     if n < 0 then Err("negative") else Ok(n)
 
 _ = count(-1)
@@ -409,8 +409,8 @@ half(n: int) -> Option[int]
 
 val quarter: &Fn(int) -> Option[int] = n -> half(half(n)?)
 
-print(quarter(8).unwrap(), quarter(6).is_none())
-print(Some(12).and_then(n -> Some(half(n)? + 1)).unwrap())
+println(quarter(8).unwrap(), quarter(6).is_none())
+println(Some(12).and_then(n -> Some(half(n)? + 1)).unwrap())
 ```
 
 ```output
@@ -437,8 +437,8 @@ val inc = (s: string) ->
 
     Ok(parse(s)? + 1)
 
-print(quarter(8).unwrap(), quarter(6).is_none())
-print(inc("1").unwrap(), inc("x").unwrap_err(), inc("").unwrap())
+println(quarter(8).unwrap(), quarter(6).is_none())
+println(inc("1").unwrap(), inc("x").unwrap_err(), inc("").unwrap())
 ```
 
 ```output
@@ -464,7 +464,7 @@ open(ok: bool) -> Result[int, Io] = if ok then Ok(7) else Err(Io.NotFound)
 
 val both = (s: string, ok: bool) -> Ok(parse(s)? + open(ok)?)
 
-print(both("1", true).is_ok())
+println(both("1", true).is_ok())
 ```
 
 ```error
@@ -508,7 +508,7 @@ describe(r: Result[int, Fault]) -> string = r match
     Err(Fault.Disk(_)) -> "disk"
     Err(Fault.Parse(s)) -> "parse " + s
 
-print(describe(read(true)), describe(read(false)))
+println(describe(read(true)), describe(read(false)))
 ```
 
 ```output
@@ -548,7 +548,7 @@ read(ok: bool) -> Result[int, Wrap[Io]]
 
     Ok(n * 2)
 
-print(read(true).is_ok(), read(false).is_err(), lift(read(true)).unwrap_or(0))
+println(read(true).is_ok(), read(false).is_err(), lift(read(true)).unwrap_or(0))
 ```
 
 ```output
@@ -624,7 +624,7 @@ use(ok: bool) -> Result[int, string]
 
     Ok(p.x + p.y)
 
-print(use(true).unwrap_or(-1), use(false).unwrap_or(-1))
+println(use(true).unwrap_or(-1), use(false).unwrap_or(-1))
 ```
 
 ```output
@@ -653,9 +653,9 @@ load(k: string) -> Result[int, string]
     Ok(n + 1)
 
 load("port") match
-    Ok(n) -> print(n)
+    Ok(n) -> println(n)
     Err(why) ->
-        print("failed:", why)
+        println("failed:", why)
         print_error_trace(stdout())
 ```
 
@@ -678,7 +678,7 @@ load(k: string) -> Result[int, string]
     Ok(n + 1)
 
 main() -> Result[unit, string]
-    print(load("port")?)
+    println(load("port")?)
     Ok(())
 ```
 
@@ -722,13 +722,13 @@ parse(s: string) -> Result[int, string] = if s == "" then Err("empty") else Ok(1
 first_of(a: string, b: string) -> Result[int, string]
     parse(a) match
         Ok(n) -> return Ok(n)
-        Err(_) -> print("no first; the trace holds", error_trace().len())
+        Err(_) -> println("no first; the trace holds", error_trace().len())
 
-    print("trying the second; the trace holds", error_trace().len())
+    println("trying the second; the trace holds", error_trace().len())
     val n = parse(b)?
     Ok(n)
 
-print(first_of("", "x").unwrap())
+println(first_of("", "x").unwrap())
 ```
 
 ```output
@@ -765,9 +765,9 @@ total(a: string, b: string) -> Result[int, string]
     Ok(x + or_zero(b)?)
 
 main() -> Result[unit, string]
-    print(or_zero("")?, error_trace().len())
-    print(total("", "x")?, error_trace().len())
-    print(total("x", "")?, error_trace().len())
+    println(or_zero("")?, error_trace().len())
+    println(total("", "x")?, error_trace().len())
+    println(total("x", "")?, error_trace().len())
     Ok(())
 ```
 
@@ -834,11 +834,11 @@ load(1) match
         open(2) match
             Ok(_) -> ()
             Err(_) ->
-                print(b.name)
+                println(b.name)
                 print_error_trace(stdout())
 
         use_error_trace(&a.trace)
-        print(a.name)
+        println(a.name)
         print_error_trace(stdout())
 
 use_error_trace(own)
@@ -922,7 +922,7 @@ module](/reference/modules/):
 ```sysl
 parse(s: string) -> Result[int, string] = if s == "" then Err("empty input") else Ok(1)
 
-print(parse("").expect("a number"))
+println(parse("").expect("a number"))
 ```
 
 prints `panic: a number: "empty input" (main.sysl:3:22)` — the line that called `expect`, since it
@@ -1016,9 +1016,9 @@ optimization level: a debug build may be optimized, and a release build may be b
 main()
     var level: u8 = 250
 
-    print(level +% 10)
+    println(level +% 10)
     level += 10
-    print(level)
+    println(level)
 ```
 
 ```output trap
@@ -1053,7 +1053,7 @@ const buckets(n: int, k: int) -> int = per(n, k) + 1
 
 const steps = buckets(1024, 0)
 
-print(steps)
+println(steps)
 ```
 
 ```error
@@ -1101,7 +1101,7 @@ main()
     var i = 0
 
     loop
-        print(s"element $i is ${xs[i]}")
+        println(s"element $i is ${xs[i]}")
         i += 1
 ```
 
@@ -1176,9 +1176,9 @@ f(x: int) -> int
     x
 
 main()
-    print(int(Slot(3)))
-    print(f(2))
-    print(f(-1))
+    println(int(Slot(3)))
+    println(f(2))
+    println(f(-1))
 ```
 
 ```output trap
@@ -1297,12 +1297,12 @@ parse(b: u8) -> Result[Color, string]
         None    -> Err("byte " + b.to_string() + " is not a Color")
 
 parse(1) match
-    Ok(c)  -> print("read:", Color::Image(c))
-    Err(e) -> print(e)
+    Ok(c)  -> println("read:", Color::Image(c))
+    Err(e) -> println(e)
 
 parse(9) match
-    Ok(c)  -> print("read:", Color::Image(c))
-    Err(e) -> print(e)
+    Ok(c)  -> println("read:", Color::Image(c))
+    Err(e) -> println(e)
 ```
 
 ```output
@@ -1333,7 +1333,7 @@ struct Esr
 var raw: u64 = 0x2a << 26
 val e: *Esr = ptr_cast(&raw)
 
-print(Ec.try(e.ec).is_none())
+println(Ec.try(e.ec).is_none())
 ```
 
 ```output
@@ -1366,7 +1366,7 @@ where(n: int) -> int = n * 2
 
 var c = Cfg(3, 4)
 
-print(c.where, c.invariant, where(5))
+println(c.where, c.invariant, where(5))
 ```
 
 ```output
@@ -1392,7 +1392,7 @@ type Alias = int
 
 var n: Alias = 1
 
-print(n + 1)
+println(n + 1)
 ```
 
 ```output
@@ -1414,7 +1414,7 @@ type Bad = new Point
 
 var b = Bad(Point(1, 2))
 
-print(b.x)
+println(b.x)
 ```
 
 ```error
@@ -1440,7 +1440,7 @@ type Trimmed = int within 0..max_tasks - 2
 var t: Task = 3
 var u: Trimmed = 2
 
-print(t, u)
+println(t, u)
 ```
 
 ```output
@@ -1458,7 +1458,7 @@ type Big = byte within 0..300
 
 var b: Big = 1
 
-print(b)
+println(b)
 ```
 
 ```error
@@ -1472,7 +1472,7 @@ type Inverted = int within 10..0
 
 var i: Inverted = 5
 
-print(i)
+println(i)
 ```
 
 ```error
@@ -1497,7 +1497,7 @@ type Finite = real within -infinity..<infinity
 var far: Distance = infinity
 var d: Finite = -1.0e300
 
-print(far > 1.0e308, d < 0)
+println(far > 1.0e308, d < 0)
 ```
 
 ```output
@@ -1511,7 +1511,7 @@ admits no value at all:
 ```sysl
 type Broken = real within 0.0..nan
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1527,7 +1527,7 @@ type Distance = real within 0.0..infinity
 
 const back: Distance = -1.0
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1546,7 +1546,7 @@ type Digit = char where value >= '0' && value <= '9'
 var e: Even = 8
 var h: Digit = '7'
 
-print(e, h)
+println(e, h)
 ```
 
 ```output
@@ -1565,7 +1565,7 @@ type Odd = int where value + 1
 
 var o: Odd = 3
 
-print(o)
+println(o)
 ```
 
 ```error
@@ -1585,7 +1585,7 @@ birthday(a: Age) -> Age = a + 1
 
 var n: int = birthday(41)
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -1599,7 +1599,7 @@ one base do not mix:
 type Meters = new f64
 type Feet = new f64
 
-print(f64(Meters(1.0) + Feet(1.0)))
+println(f64(Meters(1.0) + Feet(1.0)))
 ```
 
 ```error
@@ -1615,7 +1615,7 @@ type Meters = new f64
 val r = 3.0
 var q: Meters = r
 
-print(f64(q))
+println(f64(q))
 ```
 
 ```error
@@ -1636,7 +1636,7 @@ type PhysAddr = new u64
 var q: Meters = 3
 val p = PhysAddr(0x4000_0000)
 
-print(f64(q * 2), u64(p + 4096), p < 0x8000_0000)
+println(f64(q * 2), u64(p + 4096), p < 0x8000_0000)
 ```
 
 ```output
@@ -1652,7 +1652,7 @@ type Ip = new u32
 
 val i: Ip = 0x1_0000_0000
 
-print(u32(i))
+println(u32(i))
 ```
 
 ```error
@@ -1692,7 +1692,7 @@ type Turn = new Phase
 val n = 3
 val f = 2.9
 
-print(f64(Phase(3)) / 2, u8(Slot(f)), i32q16(Gain(n)), i32q16(Gain(0.1, Floor)), f64(Turn(n)))
+println(f64(Phase(3)) / 2, u8(Slot(f)), i32q16(Gain(n)), i32q16(Gain(0.1, Floor)), f64(Turn(n)))
 ```
 
 ```output
@@ -1705,7 +1705,7 @@ type written on the line:
 ```sysl
 type Phase = new real
 
-print(f64(Phase(true)))
+println(f64(Phase(true)))
 ```
 
 ```error
@@ -1732,7 +1732,7 @@ impl From[int] for Phase
 const P: Phase = Phase(3)
 val i = 3
 
-print(f64(P), f64(Phase(i)), f64(Phase(i8(3))), f64(Phase(1.5)))
+println(f64(P), f64(Phase(i)), f64(Phase(i8(3))), f64(Phase(1.5)))
 ```
 
 ```output
@@ -1794,7 +1794,7 @@ type Span = new i64
 impl Add[Span] for Stamp
     add(self, other: Span) -> Stamp = Stamp(i64(self) + i64(other))
 
-print(i64(Stamp(100) + Span(7)), i64(Stamp(100) + Stamp(5)))
+println(i64(Stamp(100) + Span(7)), i64(Stamp(100) + Stamp(5)))
 ```
 
 ```output
@@ -1828,7 +1828,7 @@ type Meters = new f64
 
 val a = Meters(2.0)
 
-print(f64(a * a))
+println(f64(a * a))
 ```
 
 ```error
@@ -1840,7 +1840,7 @@ type Meters = new f64
 
 val a = Meters(6.0)
 
-print(f64(a / a))
+println(f64(a / a))
 ```
 
 ```error
@@ -1875,7 +1875,7 @@ val w = Meters(3.0)
 val h = Meters(4.0)
 val a: Area = w * h
 
-print(f64(a), w / h, f64(w * 2.0), f64(w / 2.0))
+println(f64(a), w / h, f64(w * 2.0), f64(w / 2.0))
 ```
 
 ```output
@@ -1902,8 +1902,8 @@ override impl Display for Stamp
 
 var s = Stamp(7)
 
-print(s)
-print(7)
+println(s)
+println(7)
 ```
 
 ```output
@@ -1947,7 +1947,7 @@ type PhysAddr = new u64
 
 val p = PhysAddr(0x4020_1234)
 
-print(p.page(), p.offset(), u64(p.plus(0x1000)))
+println(p.page(), p.offset(), u64(p.plus(0x1000)))
 ```
 
 ```output
@@ -1966,7 +1966,7 @@ type UserPtr[T] = new u64
 
 val f = UserPtr[Frame](4096)
 
-print(u64(f.next()), u64(UserPtr[u8](4096).next()))
+println(u64(f.next()), u64(UserPtr[u8](4096).next()))
 ```
 
 ```output
@@ -2055,7 +2055,7 @@ type Small = int within 0..10
 
 var s: Small = 2
 
-print(s * 100)
+println(s * 100)
 ```
 
 ```output
@@ -2094,7 +2094,7 @@ var p = &a
 
 *p = 41
 
-print(a, slot.unwrap_or(0))
+println(a, slot.unwrap_or(0))
 ```
 
 ```output
@@ -2126,7 +2126,7 @@ type Age = int within 0..150
 
 var a: Age
 
-print(a)
+println(a)
 ```
 
 ```error
@@ -2152,7 +2152,7 @@ struct Entry
 var table: [4]Entry
 var none: Ip
 
-print(u32(table[2].ip), u32(none))
+println(u32(table[2].ip), u32(none))
 ```
 
 ```output
@@ -2166,7 +2166,7 @@ type Slot = new u8 within 0..<8
 
 var s: Slot
 
-print(u8(s))
+println(u8(s))
 ```
 
 ```error
@@ -2187,7 +2187,7 @@ const OUR_IP = Ip(0x0a00_020f)
 const GATEWAY: Ip = 0x0a00_0202
 const LAST: Slot = 7
 
-print(u32(OUR_IP), u32(GATEWAY), u8(LAST), OUR_IP == GATEWAY)
+println(u32(OUR_IP), u32(GATEWAY), u8(LAST), OUR_IP == GATEWAY)
 ```
 
 ```output
@@ -2219,7 +2219,7 @@ says so:
 ```sysl
 type Age = int within 0..150
 
-print(Age.try(5))
+println(Age.try(5))
 ```
 
 ```error
@@ -2257,14 +2257,14 @@ answers only `Min`/`Max`**, as described on the [attributes](/reference/attribut
 ```sysl
 type Slot = new u8 within 0..<8
 
-print(u8(Slot::First), u8(Slot::Last), Slot::Valid(3), Slot::Valid(9))
-print(u8(Slot::Succ(Slot(3))), u8(Slot::Pred(Slot(3))))
+println(u8(Slot::First), u8(Slot::Last), Slot::Valid(3), Slot::Valid(9))
+println(u8(Slot::Succ(Slot(3))), u8(Slot::Pred(Slot(3))))
 
 var total = 0
 
 for k in Slot::Range do total += u8(k)
 
-print("sum of every slot:", total)
+println("sum of every slot:", total)
 ```
 
 ```output
@@ -2287,7 +2287,7 @@ only be yes:
 ```sysl
 type Slot = new u8 within 0..<8
 
-print(Slot::Valid(Slot(3)))
+println(Slot::Valid(Slot(3)))
 ```
 
 ```error
@@ -2313,7 +2313,7 @@ type Slot = new u8 within 0..<8
 
 var r = Slot::Range
 
-print(r)
+println(r)
 ```
 
 ```error
@@ -2327,7 +2327,7 @@ that would have to change:
 ```sysl
 type Ratio = new f64 within 0..1
 
-print(f64(Ratio::First))
+println(f64(Ratio::First))
 ```
 
 ```error
@@ -2337,7 +2337,7 @@ print(f64(Ratio::First))
 ```sysl
 type Plain = new int
 
-print(Plain::Last)
+println(Plain::Last)
 ```
 
 ```error
@@ -2361,7 +2361,7 @@ var w = Window(2, 10)
 
 w.hi += 5
 
-print(w.lo, w.hi, w.hi - w.lo)
+println(w.lo, w.hi, w.hi - w.lo)
 ```
 
 ```output
@@ -2441,7 +2441,7 @@ var w = Window(2, 10)
 
 w.lo, w.hi = 6, 8
 
-print(w.lo, w.hi)
+println(w.lo, w.hi)
 ```
 
 ```output
@@ -2490,7 +2490,7 @@ struct Sink
 val sink = Sink(17, 16)
 
 main()
-    print(sink.len)
+    println(sink.len)
 ```
 
 ```error
@@ -2548,11 +2548,11 @@ struct Pair
 var g = Pair(0, Noisy(1), 1)
 
 impl Drop for Noisy
-    drop(self) = print("drop", self.n, "sees", g.lo, g.hi)
+    drop(self) = println("drop", self.n, "sees", g.lo, g.hi)
 
 main()
     g.lo, g.item, g.hi = 5, Noisy(2), 6
-    print("after")
+    println("after")
 ```
 
 ```output
@@ -2578,14 +2578,14 @@ struct Bag
 var b = Bag(0, buf())
 
 impl Drop for Noisy
-    drop(self) = print("drop", self.n, b.count <= b.items.len())
+    drop(self) = println("drop", self.n, b.count <= b.items.len())
 
 main()
     b.items.push(Noisy(1))
     b.count = 1
-    print("kept")
+    println("kept")
     b.items = buf()
-    print("not reached")
+    println("not reached")
 ```
 
 ```output trap
@@ -2642,7 +2642,7 @@ struct Outer
 var o = Outer(Inner(1))
 var bad = &o.a
 
-print(bad.n)
+println(bad.n)
 ```
 
 ```error
@@ -2662,7 +2662,7 @@ struct Group
 var g = Group([Inner(0), Inner(0), Inner(0), Inner(0)])
 var view = g.items[0..<2]
 
-print(view.len)
+println(view.len)
 ```
 
 ```error
@@ -2683,7 +2683,7 @@ struct Group
 var g = Group([Inner(0), Inner(0), Inner(0), Inner(0)])
 var view: []const Inner = g.items[0..<2]
 
-print(view.len, view[0].n)
+println(view.len, view[0].n)
 ```
 
 ```output
@@ -2707,7 +2707,7 @@ var cp = &o.c
 
 *cp = 9
 
-print(o.a.n, o.c)
+println(o.a.n, o.c)
 ```
 
 ```output
@@ -2733,7 +2733,7 @@ var o = Outer(Inner(1))
 
 o.a.set(4)
 
-print(o.a.n)
+println(o.a.n)
 ```
 
 ```output
@@ -2804,7 +2804,7 @@ var v = s.elems[..<s.count]
 v[1] = 5
 s.elems[2] = 9
 
-print(s.elems[0], s.elems[1], s.elems[2])
+println(s.elems[0], s.elems[1], s.elems[2])
 ```
 
 ```output
@@ -2834,7 +2834,7 @@ var b = Span(0.5, 2.5)
 
 a.hi = 9
 
-print(a.lo, a.hi, b.hi)
+println(a.lo, a.hi, b.hi)
 ```
 
 ```output
@@ -2858,7 +2858,7 @@ half(x: int) -> int
 
     x / 2
 
-print(half(10), half(7))
+println(half(10), half(7))
 ```
 
 ```output
@@ -2882,7 +2882,7 @@ half(x: int) -> int
 
     x / 2
 
-print(half(10))
+println(half(10))
 ```
 
 ```output
@@ -2949,7 +2949,7 @@ triple(n: int) -> int
 
     result
 
-print(triple(4))
+println(triple(4))
 ```
 
 ```output
@@ -2976,7 +2976,7 @@ var c = Counter(0, 0)
 c.both()
 c.both()
 
-print(c.n, c.m)
+println(c.n, c.m)
 ```
 
 ```output
@@ -3037,11 +3037,11 @@ var m = Meter(0, false)
 
 m.put(3)
 
-print(m.failed(), m.written)
+println(m.failed(), m.written)
 
 m.put(-1)
 
-print(m.failed(), m.written)
+println(m.failed(), m.written)
 ```
 
 ```output

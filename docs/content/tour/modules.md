@@ -20,7 +20,7 @@ location:
 module oskit.arch
 
 halt()
-    print("halted")
+    println("halted")
 ```
 
 This is the model of Scala's `package` and Go's directory packages, and it suits operating-system
@@ -42,7 +42,7 @@ Alternatively, a program may declare `main`:
 
 ```sysl
 main(args: []string)
-    print("started with", args.len, "argument")
+    println("started with", args.len, "argument")
 ```
 
 ```output
@@ -65,9 +65,9 @@ import. Nothing needs to be imported to be *visible*; an import only shortens th
 import sysl.math.{max, min}
 import sysl.math as m
 
-print(max(3, 9), min(3, 9))
-print(m.max(2, 7))
-print(sysl.math.max(1, 4))
+println(max(3, 9), min(3, 9))
+println(m.max(2, 7))
+println(sysl.math.max(1, 4))
 ```
 
 ```output
@@ -158,7 +158,7 @@ b.push(widths.len().to_string())
 b.push(" is ")
 b.push(widest.to_string())
 
-print(b.finish())
+println(b.finish())
 ```
 
 ```output
@@ -186,7 +186,7 @@ import sysl.io.{stdin, lines}
 var src = stdin()
 
 for line in lines(&src)
-    print("read:", line)
+    println("read:", line)
 ```
 
 `lines` returns a cursor, and `for` iterates over anything that implements `Iterate`, so the loop

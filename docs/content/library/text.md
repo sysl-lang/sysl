@@ -18,14 +18,14 @@ walking characters costs a program nothing, not even an import line:
 ```sysl
 var s = "héllo"
 
-print(s.len, s.bytes.len)
+println(s.len, s.bytes.len)
 
 for c in s.chars
     prints(c.to_string())
     prints(".")
 
 prints("\n")
-print(s[0..<1], s.bytes[1])
+println(s[0..<1], s.bytes[1])
 ```
 
 ```output
@@ -101,20 +101,20 @@ import sysl.text.{char_indices, is_char_boundary}
 
 var s = "héllo"
 
-print(s.len, s.chars.count())
-print(s.chars.peek().unwrap())
+println(s.len, s.chars.count())
+println(s.chars.peek().unwrap())
 
 var cur = s.chars
 
-print(cur.offset)
-print(cur.next().unwrap())
-print(cur.offset, cur.count())
+println(cur.offset)
+println(cur.next().unwrap())
+println(cur.offset, cur.count())
 
 for pair in char_indices(s.bytes)
-    print(pair.0, pair.1)
+    println(pair.0, pair.1)
 
-print(is_char_boundary(s.bytes[1]), is_char_boundary(s.bytes[2]))
-print(s[1..<3])
+println(is_char_boundary(s.bytes[1]), is_char_boundary(s.bytes[2]))
+println(s[1..<3])
 ```
 
 ```output
@@ -161,12 +161,12 @@ scan(src: string)
             while cur.peek().unwrap_or(' ').is_alnum()
                 cur.next()
 
-            print("word  ", src[start..<cur.offset])
+            println("word  ", src[start..<cur.offset])
         elif c.is_digit()
             while cur.peek().unwrap_or(' ').is_digit()
                 cur.next()
 
-            print("number", src[start..<cur.offset])
+            println("number", src[start..<cur.offset])
         else
             cur.next()
 end scan
@@ -179,7 +179,7 @@ var walked = 0
 for c in s.chars
     walked += 1
 
-print("after the loop the cursor is untouched:", s.chars.offset, walked)
+println("after the loop the cursor is untouched:", s.chars.offset, walked)
 ```
 
 ```output
@@ -217,9 +217,9 @@ import sysl.text.{is_utf8, validate_utf8}
 
 var bad: [4]u8 = [104, 105, 255, 106]
 
-print(is_utf8("héllo".bytes))
-print(validate_utf8(bad))
-print(validate_utf8("héllo".bytes))
+println(is_utf8("héllo".bytes))
+println(validate_utf8(bad))
+println(validate_utf8("héllo".bytes))
 ```
 
 ```output
@@ -266,16 +266,16 @@ var cut: [2]u8 = [104, 195]
 var surr: [3]u8 = [237, 160, 128]
 
 from_utf8(good) match
-    Ok(t) -> print("ok", t)
-    Err(e) -> print("refused", e.offset, e.truncated)
+    Ok(t) -> println("ok", t)
+    Err(e) -> println("refused", e.offset, e.truncated)
 
 from_utf8(cut) match
-    Ok(t) -> print("ok", t)
-    Err(e) -> print("refused", e.offset, e.truncated)
+    Ok(t) -> println("ok", t)
+    Err(e) -> println("refused", e.offset, e.truncated)
 
 from_utf8(surr) match
-    Ok(t) -> print("ok", t)
-    Err(e) -> print("refused", e.offset, e.truncated)
+    Ok(t) -> println("ok", t)
+    Err(e) -> println("refused", e.offset, e.truncated)
 ```
 
 ```output
@@ -311,9 +311,9 @@ import sysl.text.from_utf8_lossy
 var cut: [3]u8 = [97, 226, 130]
 var stray: [3]u8 = [97, 255, 98]
 
-print(from_utf8_lossy("héllo".bytes))
-print(from_utf8_lossy(cut))
-print(from_utf8_lossy(stray))
+println(from_utf8_lossy("héllo".bytes))
+println(from_utf8_lossy(cut))
+println(from_utf8_lossy(stray))
 ```
 
 ```output
@@ -367,10 +367,10 @@ caller read a promise the code did not keep. This name exists to avoid that.
 ```sysl
 import sysl.text.Ascii
 
-print(u8('7').is_digit(), u8('7').is_alpha(), u8('7').digit_value(10).unwrap())
-print(u8('f').digit_value(16).unwrap(), u8('z').digit_value(16).is_none())
-print('é'.is_ascii(), 'é'.is_alpha(), 'é'.to_upper())
-print('A'.to_lower(), u8('a').to_upper())
+println(u8('7').is_digit(), u8('7').is_alpha(), u8('7').digit_value(10).unwrap())
+println(u8('f').digit_value(16).unwrap(), u8('z').digit_value(16).is_none())
+println('é'.is_ascii(), 'é'.is_alpha(), 'é'.to_upper())
+println('A'.to_lower(), u8('a').to_upper())
 ```
 
 ```output
@@ -434,11 +434,11 @@ import sysl.text.Search
 
 var s = "  hello, world  "
 
-print(s.trim())
-print(s.contains("world"), s.index_of("world").unwrap())
-print("aaa".count_of("aa"), "--x--".trim_matches("-"))
-print("path/to/file.txt".last_index_of_byte('/').unwrap())
-print("// comment".starts_with("//"), "file.txt".ends_with(".txt"))
+println(s.trim())
+println(s.contains("world"), s.index_of("world").unwrap())
+println("aaa".count_of("aa"), "--x--".trim_matches("-"))
+println("path/to/file.txt".last_index_of_byte('/').unwrap())
+println("// comment".starts_with("//"), "file.txt".ends_with(".txt"))
 ```
 
 ```output
@@ -476,12 +476,12 @@ var at = s.index_of("abc")
 while at.is_some()
     val k = at.unwrap()
 
-    print(k)
+    println(k)
     at = s.index_of_from("abc", k + 1)
 
-print(s.last_index_of_from("abc", 4).unwrap())
-print(s.index_of_byte_from('c', 3).unwrap(), s.last_index_of_byte_from('c', 3).unwrap())
-print(s.index_of_from("abc", 999).is_none())
+println(s.last_index_of_from("abc", 4).unwrap())
+println(s.index_of_byte_from('c', 3).unwrap(), s.last_index_of_byte_from('c', 3).unwrap())
+println(s.index_of_from("abc", 999).is_none())
 ```
 
 ```output
@@ -542,9 +542,9 @@ import sysl.text.Search
 var raw: [3]u8 = [104, 105, 33]
 var needle: [2]u8 = [105, 33]
 
-print(raw[..].contains(needle), raw[..].index_of(needle).unwrap())
-print(raw[..].starts_with([104]), raw[..].is_empty())
-print("  hello  ".bytes.trim().len)
+println(raw[..].contains(needle), raw[..].index_of(needle).unwrap())
+println(raw[..].starts_with([104]), raw[..].is_empty())
+println("  hello  ".bytes.trim().len)
 ```
 
 ```output
@@ -568,8 +568,8 @@ import sysl.text.Search
 
 val s = "\u{a0}\u{3000}hi\u{85}\u{a0}"
 
-print(s.trim())
-print(s.bytes.trim().len, s.trim().len)
+println(s.trim())
+println(s.bytes.trim().len, s.trim().len)
 ```
 
 ```output
@@ -604,12 +604,12 @@ import sysl.text.{split, fields, join, repeat, replace_all, to_upper, to_lower}
 var parts = split("a,b,,c", ",")
 var words = ["x", "y", "z"]
 
-print(parts.len, parts[0], parts[2] == "", parts[3])
-print(fields("  one   two  ").len)
-print(join(words, "-"))
-print(repeat("ab", 3), repeat("ab", 0) == "")
-print(replace_all("aaa", "aa", "b"))
-print(to_upper("héllo"), to_lower("HÉLLO"))
+println(parts.len, parts[0], parts[2] == "", parts[3])
+println(fields("  one   two  ").len)
+println(join(words, "-"))
+println(repeat("ab", 3), repeat("ab", 0) == "")
+println(replace_all("aaa", "aa", "b"))
+println(to_upper("héllo"), to_lower("HÉLLO"))
 ```
 
 ```output
@@ -632,11 +632,11 @@ file declares or imports is searched before the library's.
 ```sysl
 var line = "  alpha,beta,,gamma  "
 
-print(line.trim().split(",").len)
-print("one\r\ntwo\nthree\n".lines().len)
-print("  one   two  ".fields().join("|"))
-print("ab".repeat(2).to_upper(), "Straße".eq_fold("STRASSE"))
-print("xx a,b yy"[3..<6].split(",").join("+"))
+println(line.trim().split(",").len)
+println("one\r\ntwo\nthree\n".lines().len)
+println("  one   two  ".fields().join("|"))
+println("ab".repeat(2).to_upper(), "Straße".eq_fold("STRASSE"))
+println("xx a,b yy"[3..<6].split(",").join("+"))
 ```
 
 ```output
@@ -654,10 +654,10 @@ pattern does not occur the string comes back unchanged, and an empty pattern mat
 does for `replace_all`:
 
 ```sysl
-print("aXbX".replace_first("X", "-"), "aXbX".replace_all("X", "-"))
-print("aaa".replace_first("aa", "b"))
-print("wörld ö".replace_first("ö", "o"))
-print("abc".replace_first("z", "-"), "abc".replace_first("", "-"))
+println("aXbX".replace_first("X", "-"), "aXbX".replace_all("X", "-"))
+println("aaa".replace_first("aa", "b"))
+println("wörld ö".replace_first("ö", "o"))
+println("abc".replace_first("z", "-"), "abc".replace_first("", "-"))
 ```
 
 ```output
@@ -685,11 +685,11 @@ var names: Buf[string] = buf()
 names.push("ann")
 names.push("bo")
 
-print(split("a,b,c", ",").join(" + "))
-print(words.join("-"), words[0..<1].join("-"))
-print(names.join(", "))
-print([1, 2, 3].join(", "))
-print([Pt(1, 2), Pt(3, 4)].join("; "))
+println(split("a,b,c", ",").join(" + "))
+println(words.join("-"), words[0..<1].join("-"))
+println(names.join(", "))
+println([1, 2, 3].join(", "))
+println([Pt(1, 2), Pt(3, 4)].join("; "))
 ```
 
 ```output
@@ -748,9 +748,9 @@ line where `split("a\n", "\n")` is two. An empty string has no lines, and a lone
 import sysl.text.lines
 
 for l in lines("one\r\ntwo\n\nlast")
-    print(l.len, l == "two")
+    println(l.len, l == "two")
 
-print(lines("a\n").len, lines("").len, lines("a\rb")[0].len)
+println(lines("a\n").len, lines("").len, lines("a\rb")[0].len)
 ```
 
 ```output
@@ -781,9 +781,9 @@ import sysl.text.Search
 
 var line = "  key = value  "
 
-print(line.trim())
-print(line.index_of("=").unwrap(), line.trim().starts_with("key"))
-print(line.trim_matches(" ").len)
+println(line.trim())
+println(line.index_of("=").unwrap(), line.trim().starts_with("key"))
+println(line.trim_matches(" ").len)
 ```
 
 ```output
@@ -801,7 +801,7 @@ import sysl.text.join
 
 var words = ["a", "b"]
 
-print(join(words, "-"))
+println(join(words, "-"))
 ```
 
 ```error
@@ -828,10 +828,10 @@ exactly this question.
 ```sysl
 import sysl.text.{contains_fold, eq_fold, starts_with_fold, to_lower}
 
-print(eq_fold("STRASSE", "stra\u{df}e"))
-print(to_lower("STRASSE") == to_lower("stra\u{df}e"))
-print(eq_fold("\u{fb01}le", "file"))
-print(starts_with_fold("STRASSENBAHN", "stra\u{df}e"), contains_fold("eine STRASSE", "gasse"))
+println(eq_fold("STRASSE", "stra\u{df}e"))
+println(to_lower("STRASSE") == to_lower("stra\u{df}e"))
+println(eq_fold("\u{fb01}le", "file"))
+println(starts_with_fold("STRASSENBAHN", "stra\u{df}e"), contains_fold("eine STRASSE", "gasse"))
 ```
 
 ```output
@@ -875,8 +875,8 @@ b.push(" x=")
 b.push_real(1.5)
 b.push_char('!')
 
-print(b.len)
-print(b.finish())
+println(b.len)
+println(b.finish())
 ```
 
 ```output
@@ -903,7 +903,7 @@ import sysl.text.str_builder
 var b = str_builder()
 
 b.push_char('é')
-print(b.as_bytes.len, b.as_bytes[0])
+println(b.as_bytes.len, b.as_bytes[0])
 b.bytes.push(255)
 ```
 
@@ -964,7 +964,7 @@ var b = str_builder()
 
 b.push("hello")
 
-print(b.len())
+println(b.len())
 ```
 
 ```error
@@ -981,10 +981,10 @@ import sysl.text.str_builder
 var b = str_builder()
 
 b.push("hello")
-print(b)
+println(b)
 
 b.push(", world")
-print(s"[$b]", b.to_string() == b.finish())
+println(s"[$b]", b.to_string() == b.finish())
 ```
 
 ```output
@@ -1005,8 +1005,8 @@ import sysl.text.try_str_builder
 
 var b = try_str_builder().unwrap()
 
-print(b.try_push("n=").is_ok(), b.try_push_int(42).is_ok(), b.len)
-print(b.try_finish().unwrap())
+println(b.try_push("n=").is_ok(), b.try_push_int(42).is_ok(), b.len)
+println(b.try_finish().unwrap())
 ```
 
 ```output
@@ -1063,11 +1063,11 @@ the edges.
 ```sysl
 import sysl.text.{parse_int, parse_int_base, parse_long, parse_ulong, parse_bool, parse_real}
 
-print(parse_int("42").unwrap(), parse_int("-42").unwrap())
-print(parse_int_base("ff", 16).unwrap())
-print(parse_long("-9223372036854775808").unwrap())
-print(parse_ulong("18446744073709551615").unwrap())
-print(parse_bool("true").unwrap(), parse_real("1.5").unwrap())
+println(parse_int("42").unwrap(), parse_int("-42").unwrap())
+println(parse_int_base("ff", 16).unwrap())
+println(parse_long("-9223372036854775808").unwrap())
+println(parse_ulong("18446744073709551615").unwrap())
+println(parse_bool("true").unwrap(), parse_real("1.5").unwrap())
 ```
 
 ```output
@@ -1103,12 +1103,12 @@ renders through `Display`, so a refusal can be printed without being matched on:
 ```sysl
 import sysl.text.{parse_int, parse_int_base, parse_long, parse_bool, parse_real}
 
-print(parse_int("").unwrap_err())
-print(parse_int("12abc").unwrap_err())
-print(parse_int("2147483648").unwrap_err(), parse_long("2147483648").unwrap())
-print(parse_int_base("10", 99).unwrap_err())
-print(parse_bool("True").unwrap_err())
-print(parse_real("1.5x").unwrap_err())
+println(parse_int("").unwrap_err())
+println(parse_int("12abc").unwrap_err())
+println(parse_int("2147483648").unwrap_err(), parse_long("2147483648").unwrap())
+println(parse_int_base("10", 99).unwrap_err())
+println(parse_bool("True").unwrap_err())
+println(parse_real("1.5x").unwrap_err())
 ```
 
 ```output
@@ -1148,11 +1148,11 @@ and need no C library.
 ```sysl
 import sysl.text.{parse_f16, parse_f32, parse_real}
 
-print(parse_real("0.1").unwrap() + parse_real("0.2").unwrap())
-print(parse_real("2.2250738585072011e-308").unwrap().bits() == 0x000fffffffffffff)
-print(parse_real("1e400").unwrap(), parse_real("-1e-400").unwrap())
-print(parse_f32("1.00000005960464477550").unwrap().bits() == 0x3f800001)
-print(parse_f16("1.00048828125000000000000000000000000000001").unwrap().bits() == 0x3c01)
+println(parse_real("0.1").unwrap() + parse_real("0.2").unwrap())
+println(parse_real("2.2250738585072011e-308").unwrap().bits() == 0x000fffffffffffff)
+println(parse_real("1e400").unwrap(), parse_real("-1e-400").unwrap())
+println(parse_f32("1.00000005960464477550").unwrap().bits() == 0x3f800001)
+println(parse_f16("1.00048828125000000000000000000000000000001").unwrap().bits() == 0x3c01)
 ```
 
 ```output
@@ -1187,8 +1187,8 @@ import sysl.text.real_prefix
 
 val got = real_prefix("  -1.5e3xyz".bytes)
 
-print(got.0, got.1)
-print(real_prefix("1e+".bytes).1, real_prefix("0x1p-2".bytes).0, real_prefix("x".bytes).1)
+println(got.0, got.1)
+println(real_prefix("1e+".bytes).1, real_prefix("0x1p-2".bytes).0, real_prefix("x".bytes).1)
 ```
 
 ```output
@@ -1209,9 +1209,9 @@ import sysl.text.{parse_int, parse_int_base, parse_real}
 
 val line = "port=8080 mask=0xff scale=1.5".bytes
 
-print(parse_int(line[5..<9]).unwrap())
-print(parse_int_base(line[17..<19], 16).unwrap())
-print(parse_real(line[26..<29]).unwrap())
+println(parse_int(line[5..<9]).unwrap())
+println(parse_int_base(line[17..<19], 16).unwrap())
+println(parse_real(line[26..<29]).unwrap())
 ```
 
 ```output
@@ -1228,7 +1228,7 @@ slice form rather than in the wrapper.
 ```sysl
 import sysl.text.parse_int
 
-print(parse_int("41") + 1)
+println(parse_int("41") + 1)
 ```
 
 ```error
@@ -1246,8 +1246,8 @@ read_port(line: string) -> Result[int, ParseError]
 
     Ok(n)
 
-print(read_port("port = 8080").unwrap())
-print(read_port("port = eighty").unwrap_err())
+println(read_port("port = 8080").unwrap())
+println(read_port("port = eighty").unwrap_err())
 ```
 
 ```output
@@ -1268,11 +1268,11 @@ extern strlen(p: *u8) -> usize
 
 var cs = cstring("hé")
 
-print(cs.len, strlen(cs.ptr))
+println(cs.len, strlen(cs.ptr))
 
 from_cstring(cs.ptr) match
-    Ok(t) -> print("back", t, t.len)
-    Err(e) -> print("refused", e.offset)
+    Ok(t) -> println("back", t, t.len)
+    Err(e) -> println("refused", e.offset)
 ```
 
 ```output
@@ -1293,7 +1293,7 @@ extern strlen(p: *u8) -> usize
 
 var cs = cstring("a\0b")
 
-print(cs.len, strlen(cs.ptr))
+println(cs.len, strlen(cs.ptr))
 ```
 
 ```output
@@ -1326,9 +1326,9 @@ right — is asking a third question:
 ```sysl
 import sysl.text.{columns, char_columns}
 
-print(columns("café".bytes))
-print(char_columns('日'))
-print(columns("日本".bytes))
+println(columns("café".bytes))
+println(char_columns('日'))
+println(columns("日本".bytes))
 ```
 
 ```output
@@ -1370,8 +1370,8 @@ import sysl.text.{columns, grapheme_columns}
 
 val family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}"
 
-print(columns(family.bytes), grapheme_columns(family.bytes))
-print(grapheme_columns("\u{1f44d}\u{1f3fd}".bytes), grapheme_columns("\u{2764}\u{fe0f}".bytes))
+println(columns(family.bytes), grapheme_columns(family.bytes))
+println(grapheme_columns("\u{1f44d}\u{1f3fd}".bytes), grapheme_columns("\u{2764}\u{fe0f}".bytes))
 ```
 
 ```output
@@ -1400,8 +1400,8 @@ implemented for `string`, so a string has its `trim` in a file that never names 
 ```sysl
 import sysl.text.split
 
-print(split("a b", " ").len)
-print("  x  ".trim())
+println(split("a b", " ").len)
+println("  x  ".trim())
 ```
 
 ```output
@@ -1417,7 +1417,7 @@ One conversion is easy to write backwards, since text and bytes are so nearly th
 ```sysl
 import sysl.text.from_utf8
 
-print(from_utf8("hi").unwrap())
+println(from_utf8("hi").unwrap())
 ```
 
 ```error

@@ -47,7 +47,7 @@ struct Runner
         for j in s.jobs do j()
         r
 
-print(Runner(0).scope((s) ->
+println(Runner(0).scope((s) ->
     s.spawn((s) -> ())
     17))
 ```
@@ -81,7 +81,7 @@ val base = &v[0]
 val job: &sync Fn() -> unit = () -> *(&base[3]) = 7
 
 job()
-print(v[3])
+println(v[3])
 ```
 
 ```output
@@ -109,12 +109,12 @@ twice(f: () -> unit)
 var a: [4]u64 = [0; 4]
 
 twice(() -> a[0] += 1)
-print(a[0])
+println(a[0])
 
 val v = a[..]
 
 twice(() -> v[1] += 1)
-print(a[1])
+println(a[1])
 ```
 
 ```output

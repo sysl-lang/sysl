@@ -12,11 +12,11 @@ file, asks no directory, and requires no capability at all.
 ```sysl
 import sysl.path.{join, parent, file_name, extension, stem, normalize}
 
-print(join("/home/me", "notes.txt"))
-print(parent("/home/me/notes.txt"))
-print(file_name("/home/me/notes.txt"))
-print(stem("archive.tar.gz"), extension("archive.tar.gz"))
-print(normalize("/home/me/./work/../notes.txt"))
+println(join("/home/me", "notes.txt"))
+println(parent("/home/me/notes.txt"))
+println(file_name("/home/me/notes.txt"))
+println(stem("archive.tar.gz"), extension("archive.tar.gz"))
+println(normalize("/home/me/./work/../notes.txt"))
 ```
 
 ```output
@@ -56,11 +56,11 @@ the first one ended with.
 ```sysl
 import sysl.path.{join, join_all}
 
-print(join("/home/me", "notes"))
-print(join("/home/me///", "notes"))
-print(join("/home/me", "/etc/passwd"))
-print(join("", "notes"), join("notes", ""))
-print(join_all(["/home/me", ".config", "thing"]))
+println(join("/home/me", "notes"))
+println(join("/home/me///", "notes"))
+println(join("/home/me", "/etc/passwd"))
+println(join("", "notes"), join("notes", ""))
+println(join_all(["/home/me", ".config", "thing"]))
 ```
 
 ```output
@@ -79,10 +79,10 @@ no answer for: the root is above nothing, and `/`, `.` and `..` name no file.
 ```sysl
 import sysl.path.{parent, file_name, extension, stem, components}
 
-print(parent("/a"), parent("/"), parent("a"))
-print(file_name("/a/b/"), file_name("."), file_name("/"))
-print(extension(".bashrc"), stem(".bashrc"))
-print(components("//a///b//"))
+println(parent("/a"), parent("/"), parent("a"))
+println(file_name("/a/b/"), file_name("."), file_name("/"))
+println(extension(".bashrc"), stem(".bashrc"))
+println(components("//a///b//"))
 ```
 
 ```output
@@ -118,11 +118,11 @@ when the answer is about the path as written.
 ```sysl
 import sysl.path.normalize
 
-print(normalize("/a/./b/../c"))
-print(normalize("/../a"))
-print(normalize("../a"))
-print(normalize("a/../../b"))
-print(normalize("a/.."), normalize(""))
+println(normalize("/a/./b/../c"))
+println(normalize("/../a"))
+println(normalize("../a"))
+println(normalize("a/../../b"))
+println(normalize("a/.."), normalize(""))
 ```
 
 ```output
@@ -147,10 +147,10 @@ Three of those are the cases implementations disagree about, and each is a decis
 ```sysl
 import sysl.path.relative_to
 
-print(relative_to("/a/b/c", "/a"))
-print(relative_to("/a/b", "/a/c"))
-print(relative_to("/a/b", "/a/b"))
-print(relative_to("/a/b", "a"))
+println(relative_to("/a/b/c", "/a"))
+println(relative_to("/a/b", "/a/c"))
+println(relative_to("/a/b", "/a/b"))
+println(relative_to("/a/b", "a"))
 ```
 
 ```output
@@ -176,10 +176,10 @@ import sysl.path.{join, parent, normalize}
 
 var resolved = (from: string, rel: string) -> normalize(join(parent(from).unwrap_or(""), rel))
 
-print(resolved("tests/mods/main.sl", "./util.sl"))
-print(resolved("tests/mods/deep/nested.sl", "../util.sl"))
-print(resolved("main.sl", "./util.sl"))
-print(resolved("tests/mods/main.sl", "/tmp/util.sl"))
+println(resolved("tests/mods/main.sl", "./util.sl"))
+println(resolved("tests/mods/deep/nested.sl", "../util.sl"))
+println(resolved("main.sl", "./util.sl"))
+println(resolved("tests/mods/main.sl", "/tmp/util.sl"))
 ```
 
 ```output
@@ -210,9 +210,9 @@ otherwise have.
 ```sysl
 import sysl.path.matches
 
-print(matches("*.sysl", "main.sysl"), matches("*.sysl", "src/main.sysl"))
-print(matches("**/*.sysl", "src/deep/low.sysl"), matches("**/*.sysl", "top.sysl"))
-print(matches("[a-z]?.txt", "a1.txt"), matches("src/**", "src/a/b"))
+println(matches("*.sysl", "main.sysl"), matches("*.sysl", "src/main.sysl"))
+println(matches("**/*.sysl", "src/deep/low.sysl"), matches("**/*.sysl", "top.sysl"))
+println(matches("[a-z]?.txt", "a1.txt"), matches("src/**", "src/a/b"))
 ```
 
 ```output
@@ -232,8 +232,8 @@ into `.git`, and a pattern that means to reach them says so with a literal dot.
 ```sysl
 import sysl.path.matches
 
-print(matches("*", ".hidden"), matches(".*", ".hidden"))
-print(matches("**", ".git/config"), matches("**", "src/config"))
+println(matches("*", ".hidden"), matches(".*", ".hidden"))
+println(matches("**", ".git/config"), matches("**", "src/config"))
 ```
 
 ```output
@@ -253,8 +253,8 @@ find nothing.
 ```sysl
 import sysl.path.{is_valid_pattern, matches}
 
-print(is_valid_pattern("[abc]"), is_valid_pattern("[abc"))
-print(matches("[abc", "a"))
+println(is_valid_pattern("[abc]"), is_valid_pattern("[abc"))
+println(matches("[abc", "a"))
 ```
 
 ```output

@@ -2040,7 +2040,7 @@ main()
         xs.push(a)
         t += look(a)
 
-    print(t)
+    println(t)
 ```
 
 ```output

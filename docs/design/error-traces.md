@@ -31,14 +31,14 @@ dropped, the line numbers are the file's):
 lookup(k: string) -> Result[int, Fault] = Err(Fault.Missing(k))   // line 8
 
 load(k: string) -> Result[int, Fault]
-    defer print("load: defer")
+    defer println("load: defer")
     val n = lookup(k)?                                            // line 13
     Ok(n + 1)
 
 main() -> Result[unit, Fault]
-    defer print("main: defer")
+    defer println("main: defer")
     val v = load("port")?                                         // line 20
-    print(v)
+    println(v)
     Ok(())
 ```
 

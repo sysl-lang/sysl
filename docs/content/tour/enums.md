@@ -24,7 +24,7 @@ name(c: Color) -> string
         Blue   -> "blue"
         Yellow -> "yellow"
 
-print(name(Blue), int(Blue), int(Yellow))
+println(name(Blue), int(Blue), int(Yellow))
 ```
 
 ```output
@@ -56,11 +56,11 @@ enum Color: u8
     Green
     Blue
 
-print(Color::Image(Color(1)))
+println(Color::Image(Color(1)))
 
 Color.try(7) match
-    Some(c) -> print("got", Color::Image(c))
-    None    -> print("7 is not a Color")
+    Some(c) -> println("got", Color::Image(c))
+    None    -> println("7 is not a Color")
 ```
 
 ```output
@@ -89,7 +89,7 @@ area(s: Shape) -> int
         Rect(w, h) -> w * h
         Empty      -> 0
 
-print(area(Circle(2)), area(Rect(3, 4)), area(Empty))
+println(area(Circle(2)), area(Rect(3, 4)), area(Empty))
 ```
 
 ```output
@@ -119,7 +119,7 @@ show(v: Value) -> string = v match
 
 val folded = [Int(3), Null]
 
-print(show(Null), show(folded[1]))
+println(show(Null), show(folded[1]))
 ```
 
 ```output
@@ -172,7 +172,7 @@ area(Circle(r)) = 3 * r * r
 area(Rect(w, h)) = w * h
 area(Empty) = 0
 
-print(area(Circle(2)), area(Rect(3, 4)), area(Empty))
+println(area(Circle(2)), area(Rect(3, 4)), area(Empty))
 ```
 
 ```output
@@ -199,8 +199,8 @@ first_even(xs: []const int) -> Option[int]
 var data = [1, 3, 6, 7]
 
 first_even(data) match
-    Some(n) -> print("found:", n)
-    None    -> print("none")
+    Some(n) -> println("found:", n)
+    None    -> println("none")
 ```
 
 ```output
@@ -223,7 +223,7 @@ classify(n: int) -> string
         4..10                -> "medium odd"
         else                    "large"
 
-print(classify(0), classify(2), classify(6), classify(7), classify(99))
+println(classify(0), classify(2), classify(6), classify(7), classify(99))
 ```
 
 ```output
@@ -258,7 +258,7 @@ total(t: &Tree) -> int
 
 var t: &Tree = Node(Leaf(1), Node(Leaf(2), Leaf(3)))
 
-print("sum:", total(t))
+println("sum:", total(t))
 ```
 
 ```output
@@ -293,9 +293,9 @@ find(xs: []const int, target: int) -> Option[usize]
 
 var data = [4, 5, 6]
 
-if find(data, 5) is Some(i) then print("at index:", i)
+if find(data, 5) is Some(i) then println("at index:", i)
 
-if find(data, 9) is not Some(_) then print("nine is not there")
+if find(data, 9) is not Some(_) then println("nine is not there")
 ```
 
 ```output
@@ -316,7 +316,7 @@ lookup(id: int) -> Option[Row]
     else None
 
 if lookup(1) is Some(row) && row.active && row.age is 18..65 then
-    print("admitted at", row.age)
+    println("admitted at", row.age)
 ```
 
 ```output

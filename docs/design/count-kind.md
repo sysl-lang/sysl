@@ -32,7 +32,7 @@ depth[T, count K](n: &K Node[T, K]) -> int
 val a: &Node[int, plain] = Node(1, [None, None])        // ordinary counts
 val b: &sync Node[int, sync] = Node(1, [None, None])    // atomic counts
 
-print(depth(a), depth(b))                                // K inferred: plain, sync
+println(depth(a), depth(b))                                // K inferred: plain, sync
 ```
 
 1. **The parameter is `count K`** — a marker, as `const N` marks a value parameter and `..A` a pack.

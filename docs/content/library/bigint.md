@@ -19,8 +19,8 @@ var f = one()
 for i in 1..<21
     f = mul(f, from_int(long(i)))
 
-print(f.to_string())
-print(pow(from_int(2), 128).to_string())
+println(f.to_string())
+println(pow(from_int(2), 128).to_string())
 ```
 
 ```output
@@ -60,9 +60,9 @@ import sysl.math.bigint.parse
 val a = parse("12345678901234567890").expect("a number")
 val b = parse("98765432109876543210").expect("a number")
 
-print((a * b).to_string())
-print((a + b).to_string())
-print(a < b, a == a)
+println((a * b).to_string())
+println((a + b).to_string())
+println(a < b, a == a)
 ```
 
 ```output
@@ -86,7 +86,7 @@ import sysl.math.bigint.{div_rem, from_int}
 
 val (q, r) = div_rem(from_int(-7), from_int(2))
 
-print(q.to_string(), r.to_string())
+println(q.to_string(), r.to_string())
 ```
 
 ```output
@@ -98,9 +98,9 @@ import sysl.math.bigint.{div_floor, div_rem_floor, from_int, mod_floor}
 
 val (q, r) = div_rem_floor(from_int(-7), from_int(2))
 
-print(q.to_string(), r.to_string())
-print(div_floor(from_int(7), from_int(-2)).to_string(), mod_floor(from_int(7), from_int(-2)).to_string())
-print(mod_floor(from_int(-1), from_int(12)).to_string())
+println(q.to_string(), r.to_string())
+println(div_floor(from_int(7), from_int(-2)).to_string(), mod_floor(from_int(7), from_int(-2)).to_string())
+println(mod_floor(from_int(-1), from_int(12)).to_string())
 ```
 
 ```output
@@ -188,10 +188,10 @@ import sysl.math.bigint.{and, from_int, not, or, shl, shr, xor}
 val a = from_int(-6)
 val b = from_int(3)
 
-print((a & b).to_string(), (a | b).to_string(), (a ^ b).to_string())
-print((~from_int(5)).to_string(), not(from_int(-1)).to_string())
-print(shl(from_int(1), 100).to_string())
-print(shr(from_int(-1), 100).to_string(), shr(from_int(-7), 1).to_string())
+println((a & b).to_string(), (a | b).to_string(), (a ^ b).to_string())
+println((~from_int(5)).to_string(), not(from_int(-1)).to_string())
+println(shl(from_int(1), 100).to_string())
+println(shr(from_int(-1), 100).to_string(), shr(from_int(-7), 1).to_string())
 ```
 
 ```output
@@ -226,15 +226,15 @@ value's magnitude is set — and `is_even` and `is_odd` are the lowest bit.
 ```sysl
 import sysl.math.bigint.{from_int, gcd, gcd_ext, isqrt, lcm, mod_inverse, mod_pow, parse, pow}
 
-print(gcd(from_int(-12), from_int(18)).to_string(), lcm(from_int(4), from_int(6)).to_string())
+println(gcd(from_int(-12), from_int(18)).to_string(), lcm(from_int(4), from_int(6)).to_string())
 
 val (g, s, t) = gcd_ext(from_int(240), from_int(46))
 
-print(g.to_string(), s.to_string(), t.to_string())
-print(mod_inverse(from_int(3), from_int(7)).unwrap().to_string(), mod_inverse(from_int(2), from_int(4)).is_none())
-print(mod_pow(from_int(2), from_int(1000000006), from_int(1000000007)).to_string())
-print(isqrt(pow(from_int(10), 30)).to_string())
-print(isqrt(parse("2").expect("a number")).to_string())
+println(g.to_string(), s.to_string(), t.to_string())
+println(mod_inverse(from_int(3), from_int(7)).unwrap().to_string(), mod_inverse(from_int(2), from_int(4)).is_none())
+println(mod_pow(from_int(2), from_int(1000000006), from_int(1000000007)).to_string())
+println(isqrt(pow(from_int(10), 30)).to_string())
+println(isqrt(parse("2").expect("a number")).to_string())
 ```
 
 ```output
@@ -293,9 +293,9 @@ import sysl.math.bigint.{parse, parse_radix, to_string_radix}
 
 val x = parse("340282366920938463463374607431768211455").expect("a number")
 
-print(to_string_radix(x, 16))
-print(to_string_radix(parse("255").expect("a number"), 2))
-print(parse_radix("ff", 16).expect("a number").to_long().expect("it fits"))
+println(to_string_radix(x, 16))
+println(to_string_radix(parse("255").expect("a number"), 2))
+println(parse_radix("ff", 16).expect("a number").to_long().expect("it fits"))
 ```
 
 ```output
@@ -320,9 +320,9 @@ import sysl.math.bigint.{bit_length, fits_long, from_int, from_u64, pow, to_u64}
 
 val big = pow(from_int(10), 30)
 
-print(bit_length(big), fits_long(big), bit_length(from_int(-255)))
-print(to_u64(from_u64(18446744073709551615u64)).expect("it fits"))
-print(to_u64(from_int(-1)).is_none())
+println(bit_length(big), fits_long(big), bit_length(from_int(-255)))
+println(to_u64(from_u64(18446744073709551615u64)).expect("it fits"))
+println(to_u64(from_int(-1)).is_none())
 ```
 
 ```output
@@ -343,10 +343,10 @@ The floating-point pair is exact about where it is not exact:
 import sysl.math.Float
 import sysl.math.bigint.{from_int, from_real, pow, to_real}
 
-print(to_real(pow(from_int(10), 30)))
-print(from_real(1.0e30).expect("finite").to_string())
-print(to_real(pow(from_int(10), 400)).is_infinite())
-print(from_real(real.nan()).is_none(), from_real(-2.7).expect("finite").to_string())
+println(to_real(pow(from_int(10), 30)))
+println(from_real(1.0e30).expect("finite").to_string())
+println(to_real(pow(from_int(10), 400)).is_infinite())
+println(from_real(real.nan()).is_none(), from_real(-2.7).expect("finite").to_string())
 ```
 
 ```output
@@ -377,12 +377,12 @@ import sysl.math.bigint.{add_long, cmp_long, div_rem_long, from_int, mul_long, p
 
 var x = pow(from_int(10), 25)
 
-print(add_long(x, 7).to_string(), mul_long(x, -3).to_string())
-print(cmp_long(x, 9223372036854775807))
+println(add_long(x, 7).to_string(), mul_long(x, -3).to_string())
+println(cmp_long(x, 9223372036854775807))
 
 val (q, r) = div_rem_long(x, 7)
 
-print(q.to_string(), r)
+println(q.to_string(), r)
 ```
 
 ```output

@@ -39,7 +39,7 @@ var here = Point(1, 2)
 var shared: &Point = Point(3, 4)
 var raw: *Point = &here
 
-print(here.x, shared.x, raw.x)
+println(here.x, shared.x, raw.x)
 ```
 
 ```output
@@ -70,7 +70,7 @@ var b = a
 
 b.n = 99
 
-print(a.n, b.n)
+println(a.n, b.n)
 ```
 
 ```output
@@ -99,7 +99,7 @@ var b = a
 
 b.n = 99
 
-print(a.n, b.n, a == b)
+println(a.n, b.n, a == b)
 ```
 
 ```output
@@ -125,7 +125,7 @@ var p = spawn(7)
 var q: &Process = Process(8, 1)
 var v = Process(9, 2)
 
-print(p.id, q.id, v.id)
+println(p.id, q.id, v.id)
 ```
 
 ```output
@@ -143,7 +143,7 @@ reference passes through untouched. A scalar is referenced the same way:
 ```sysl
 var n: &int = 41
 
-print(*n + 1)
+println(*n + 1)
 ```
 
 ```output
@@ -176,12 +176,12 @@ struct Node
 struct Link
     next: Option[&Node]
 
-print(sizeof(Option[&Node]), sizeof(&Node), sizeof(Link), sizeof(Option[*Node]))
+println(sizeof(Option[&Node]), sizeof(&Node), sizeof(Link), sizeof(Option[*Node]))
 
 var empty: [4]Option[&Node]
 val p: *Node = null
 
-print(empty[3].is_none(), Some(p).is_some())
+println(empty[3].is_none(), Some(p).is_some())
 ```
 
 ```output
@@ -226,12 +226,12 @@ main()
     var b: Buf[u64] = buf()
 
     b.try_reserve(usize(1) << 61) match
-        Ok(_) -> print("reserved")
-        Err(e) -> print("refused:", e, b.len())
+        Ok(_) -> println("reserved")
+        Err(e) -> println("refused:", e, b.len())
 
     val p = try_box(Point(1, 2))
 
-    print(p.is_ok(), p.unwrap().y)
+    println(p.is_ok(), p.unwrap().y)
 ```
 
 ```output
@@ -269,7 +269,7 @@ main()
     val a: &Point = Point(1, 2)
     val b: &Point = Point(1, 2)
 
-    print(a == b, a != b, a === b, a === a)
+    println(a == b, a != b, a === b, a === a)
 ```
 
 ```output
@@ -281,7 +281,7 @@ nothing else — an integer has no identity apart from its value:
 
 ```sysl
 main()
-    print(1 === 1)
+    println(1 === 1)
 ```
 
 ```error
@@ -319,7 +319,7 @@ struct Tag derives Eq
 main()
     val tags = map[&Tag, int]()
 
-    print(tags.len())
+    println(tags.len())
 ```
 
 ```error
@@ -345,7 +345,7 @@ parent_of(n: &Node) -> string
 var root: &Node = Node("root", None)
 var kid: &Node = Node("kid", root)
 
-print(parent_of(root), parent_of(kid))
+println(parent_of(root), parent_of(kid))
 ```
 
 ```output
@@ -388,7 +388,7 @@ struct Node
 
 var kid: &Node = Node("kid", Node("root", None))
 
-print(kid.label)
+println(kid.label)
 ```
 
 ```error
@@ -423,7 +423,7 @@ impl Cell
 
 val c: &sync Cell = Cell(2)
 
-print(c.get())
+println(c.get())
 ```
 
 ```error
@@ -440,7 +440,7 @@ impl Cell
 
 val c: &sync Cell = Cell(2)
 
-print(c.get() + c.keep().n)
+println(c.get() + c.keep().n)
 ```
 
 ```output
@@ -491,7 +491,7 @@ struct Hits
 val h: &sync Hits = Hits(Atomic(0))
 
 h.n.add(2)
-print(h.n.load())
+println(h.n.load())
 ```
 
 ```output
@@ -510,7 +510,7 @@ var counter = 41
 
 bump(&counter)
 
-print(counter)
+println(counter)
 ```
 
 ```output
@@ -530,7 +530,7 @@ tail() -> []int
 
 var t = tail()
 
-print(t.len, t[0], t[1])
+println(t.len, t[0], t[1])
 ```
 
 ```output
@@ -556,7 +556,7 @@ val b = a
 
 b.push(1)
 
-print(a.len(), b.len())
+println(a.len(), b.len())
 ```
 
 ```output
@@ -597,7 +597,7 @@ run()
 
         q = &s
 
-    print(*q)
+    println(*q)
 ```
 
 ```error
@@ -623,7 +623,7 @@ run() -> int
 
     *p + 1
 
-print(run())
+println(run())
 ```
 
 ```error
@@ -648,7 +648,7 @@ static var held: *int = null
 var n = 41
 
 held = &n
-print(*held + 1)
+println(*held + 1)
 ```
 
 ```output
@@ -841,7 +841,7 @@ run() -> int
     clear()
     seen
 
-print(run())
+println(run())
 ```
 
 ```output
@@ -891,7 +891,7 @@ static var held: *int = &spare
 
 note(p: *int)
     var q = p
-    print(*q)
+    println(*q)
     q = &spare
     held = q
 
@@ -900,7 +900,7 @@ run()
     note(&n)
 
 run()
-print(*held)
+println(*held)
 ```
 
 ```output
@@ -935,7 +935,7 @@ static var held: *int = &spare
 
 pick(p: *int) -> *int
     var q = p
-    print(*q)
+    println(*q)
     q = &spare
     q
 
@@ -944,7 +944,7 @@ run()
     held = pick(&n)
 
 run()
-print(*held)
+println(*held)
 ```
 
 ```output
@@ -1004,7 +1004,7 @@ make(o: &Owner) -> &Holder = [kept(k -> k + o.n)][0]
 
 main()
     val h = make(Owner(41))
-    print((h.act)())
+    println((h.act)())
 ```
 
 ```output
@@ -1043,7 +1043,7 @@ through(f: &Fn(*int) -> &Shape) -> &Shape
     f(&x)
 
 main()
-    print(through((p) -> Sq(*p)).area())
+    println(through((p) -> Sq(*p)).area())
 ```
 
 ```output
@@ -1078,7 +1078,7 @@ through(f: &Fn(*int) -> &Shape) -> &Shape
 main()
     var y = 1
     val a: &Shape = Pt(&y)
-    print(through((p) -> Sq(*p)).area() + a.area())
+    println(through((p) -> Sq(*p)).area() + a.area())
 ```
 
 ```error
@@ -1105,7 +1105,7 @@ here() -> usize
 
 main()
     mark()
-    print(here() > 0 && top > 0)
+    println(here() > 0 && top > 0)
 ```
 
 ```output
@@ -1211,7 +1211,7 @@ static var kept: *int = &spare
 var c = Cell(1)
 
 c.with((v) -> *v += 1)
-print(c.v)
+println(c.v)
 c.with((v) -> kept = v)
 ```
 
@@ -1239,7 +1239,7 @@ closure() -> int
     run(() -> kept = p)
     0
 
-print(closure())
+println(closure())
 ```
 
 ```error
@@ -1433,7 +1433,7 @@ render() -> []u8
 
 var l = render()
 
-print(l.len, l[0], l[1])
+println(l.len, l[0], l[1])
 ```
 
 ```output
@@ -1471,7 +1471,7 @@ temporary moves.
 ```sysl
 first_two(a: [4]int) -> []int = a[0..<2]
 
-print(first_two([1, 2, 3, 4]).len)
+println(first_two([1, 2, 3, 4]).len)
 ```
 
 ```error
@@ -1496,7 +1496,7 @@ first() -> int
 
     keep[0]
 
-print(first())
+println(first())
 ```
 
 ```error
@@ -1530,7 +1530,7 @@ struct Res
     n: int
 
 impl Drop for Res
-    drop(self) = print("closed", self.n)
+    drop(self) = println("closed", self.n)
 
 read(r: &Res) -> int = r.n
 
@@ -1538,13 +1538,13 @@ main()
     val c = counter(5)
 
     c.n += 2
-    print(c.n)
-    print(counter_plus(1).n)
+    println(c.n)
+    println(counter_plus(1).n)
 
     val r: &Res = Res(1)
 
-    print(read(r))
-    print("end")
+    println(read(r))
+    println("end")
 ```
 
 ```output
@@ -1591,7 +1591,7 @@ main()
     val r: &Reader = Sum(1)
     val p: &Point = Point(3, 4)
 
-    print(r.read(p))
+    println(r.read(p))
 ```
 
 ```output
@@ -1668,11 +1668,11 @@ main()
 
     kept = Some(a)
     keep(counter(2))
-    print(count(3, Counter(3)))
+    println(count(3, Counter(3)))
 
     val quiet: &Counter = Counter(4)
 
-    print(quiet.n, kept.unwrap().n)
+    println(quiet.n, kept.unwrap().n)
     kept = None
 ```
 
@@ -1730,7 +1730,7 @@ main()
     if v.len == 0
         val b = make(7)
         v = b.data[0..<2]
-    print(v.len)
+    println(v.len)
 ```
 ```error
 is kept in 'v', a local of the body, which outlives that block
@@ -1756,7 +1756,7 @@ struct Column
 
 impl Drop for Column
     drop(self)
-        print("freed")
+        println("freed")
         c_free(self.p)
 
 open(n: usize) -> &Column
@@ -1777,7 +1777,7 @@ run()
     val c = open(3)
     val v = c.bytes()
 
-    print(v.len, v[0], sum(v[1..<3]))
+    println(v.len, v[0], sum(v[1..<3]))
 
 run()
 ```
@@ -1821,7 +1821,7 @@ impl Bytes for string
 var s = 1234.to_string()
 val b = s.lend()
 
-print(b.len, b[0])
+println(b.len, b[0])
 ```
 
 ```output
@@ -1851,7 +1851,7 @@ impl Drop for Column
 
 open() -> &Column = Column(null, 0)
 
-print(open().bytes().len)
+println(open().bytes().len)
 ```
 
 ```error
@@ -1876,7 +1876,7 @@ run()
     val v = c.bytes()
 
     c = Column(null, 0)
-    print(v.len)
+    println(v.len)
 ```
 
 ```error
@@ -1911,7 +1911,7 @@ struct Table
         ref e = self.cell[0]
 
         self.cell = [0; 8]
-        print(e)
+        println(e)
 end Table
 
 var t = Table([1, 2, 3])
@@ -1987,7 +1987,7 @@ run() -> int
 
     *p + 1
 
-print(run())
+println(run())
 ```
 
 ```error
@@ -2050,7 +2050,7 @@ struct Node
     next: Option[&Node]
 
 impl Drop for Node
-    drop(self) = print(s"drop ${self.id}")
+    drop(self) = println(s"drop ${self.id}")
 
 touch(o: &Node) = o.next = None
 
@@ -2059,12 +2059,12 @@ walk(node: &Node, other: &Node)
 
     touch(other)
     r.bump()
-    print(s"bumped ${r.n}")
+    println(s"bumped ${r.n}")
 
 val b: &Node = Node(2, Inner(20), Some(Node(1, Inner(10), None)))
 
 walk(b.next.unwrap(), b)
-print("back")
+println("back")
 ```
 
 ```output
@@ -2113,7 +2113,7 @@ var kept: &Buf[&Fn() -> int] = buf()
 kept.push(() -> n)
 n = 5
 
-print(best, peek(), kept[0]())
+println(best, peek(), kept[0]())
 ```
 
 ```output
@@ -2133,7 +2133,7 @@ install(f: &Fn() -> unit) = later = Some(f)
 
 var hit = false
 install(() -> hit = true)
-print(hit)
+println(hit)
 ```
 
 ```error
@@ -2149,7 +2149,7 @@ bump(c: Counter) = c.n += 1
 var c = Counter(1)
 
 bump(c)
-print(c.n)
+println(c.n)
 ```
 
 ```error
@@ -2191,7 +2191,7 @@ run() -> int
     put(&last, &nodes[2])
     nodes[0].next.next.v + last.v
 
-print(run())
+println(run())
 ```
 
 ```output
@@ -2246,7 +2246,7 @@ count() -> int
     spawn(&add, &t).unwrap().join()
     t.n
 
-print(count())
+println(count())
 ```
 
 ```error
@@ -2277,7 +2277,7 @@ halves() -> int
 
     sum
 
-print(halves())
+println(halves())
 ```
 
 ```output
@@ -2317,7 +2317,7 @@ halves() -> int
         s.spawn(() -> all[0] = 1)
         v[0])
 
-print(halves())
+println(halves())
 ```
 
 ```error
@@ -2339,7 +2339,7 @@ halves() -> int
         each([1, 2], (i) -> s.spawn(() -> all[i] = i))
         v[1])
 
-print(halves())
+println(halves())
 ```
 
 ```error
@@ -2371,7 +2371,7 @@ val r: int = scope((s) ->
     val b = s.spawn(() -> lookup(t, "g"))
     a.join() + b.join())
 
-print(r)
+println(r)
 ```
 
 ```output
@@ -2412,7 +2412,7 @@ val kept: Buf[&Node] = scope((s) -> s.spawn(() ->
     mine).join())
 
 all.push(Node("c"))
-print(kept.len(), kept[0].name, all.len())
+println(kept.len(), kept[0].name, all.len())
 ```
 
 ```output
@@ -2456,7 +2456,7 @@ val r: int = scope((s) ->
     t.names.put("h", 3)
     a.join())
 
-print(r)
+println(r)
 ```
 
 ```error
@@ -2527,14 +2527,14 @@ struct Handle
     id: int
 
 impl Drop for Handle
-    drop(self) = print("closing", self.id)
+    drop(self) = println("closing", self.id)
 
 hold()
     val h = Handle(7)
-    print("working")
+    println("working")
 
 hold()
-print("done")
+println("done")
 ```
 
 ```output
@@ -2581,7 +2581,7 @@ struct Thing
     n: int
 
 impl Drop for Thing
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
 struct Holder
     inner: &Thing
@@ -2595,10 +2595,10 @@ hold()
 
     all.push(Thing(3))
     all.push(open(4).unwrap())
-    print("holding", a.n, h.inner.n, all.len())
+    println("holding", a.n, h.inner.n, all.len())
 
 hold()
-print("done")
+println("done")
 ```
 
 ```output
@@ -2619,11 +2619,11 @@ struct Encoder
     state: *u8
 
 impl Drop for Encoder
-    drop(self) = print("closing")
+    drop(self) = println("closing")
 
 open() -> Result[Encoder, string] = Ok(Encoder(null))
 
-print("ready")
+println("ready")
 ```
 
 ```error
@@ -2635,12 +2635,12 @@ struct Thing
     n: int
 
 impl Drop for Thing
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
 struct ByValue
     inner: Thing
 
-print("ready")
+println("ready")
 ```
 
 ```error
@@ -2655,11 +2655,11 @@ struct Thing
     n: int
 
 impl Drop for Thing
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
 hold(r: &Thing)
     val c: &Thing = *r
-    print(c.n)
+    println(c.n)
 
 hold(Thing(1))
 ```
@@ -2678,14 +2678,14 @@ struct Thing
     n: int
 
 impl Drop for Thing
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
 peek[T](r: &T) -> int
     val copy = *r
     0
 
-print(peek(&int(1)))
-print(peek(Thing(2)))
+println(peek(&int(1)))
+println(peek(Thing(2)))
 ```
 
 ```error
@@ -2724,14 +2724,14 @@ impl Key
 
 impl Drop for Key
     drop(*self)
-        print("same storage:", usize(self) == registered)
+        println("same storage:", usize(self) == registered)
         self.bytes = [0, 0, 0, 0]
 
 hold()
     val k = Key([1, 2, 3, 4])
 
     k.register()
-    print("holding", k.bytes[0])
+    println("holding", k.bytes[0])
 
 hold()
 ```
@@ -2761,16 +2761,16 @@ struct Res
     name: string
 
 impl Drop for Res
-    drop(self) = print(s"drop ${self.name}")
+    drop(self) = println(s"drop ${self.name}")
 
 for i in 0..<3
     val r = Res(s"trip $i")
 
     if i == 1 then continue
     if i == 2 then break
-    print(s"body $i")
+    println(s"body $i")
 
-print("after")
+println("after")
 ```
 
 ```output
@@ -2805,7 +2805,7 @@ struct Res
     name: string
 
 impl Drop for Res
-    drop(self) = print(s"drop ${self.name}")
+    drop(self) = println(s"drop ${self.name}")
 
 struct Inner
     x: &Res
@@ -2822,7 +2822,7 @@ hold()
 
     all.push(Res("e0"))
     all.push(Res("e1"))
-    print("made")
+    println("made")
 
 hold()
 ```
@@ -2846,7 +2846,7 @@ struct Res
     name: string
 
 impl Drop for Res
-    drop(self) = print(s"drop ${self.name}")
+    drop(self) = println(s"drop ${self.name}")
 
 struct Node
     leaf: &Res
@@ -2855,12 +2855,12 @@ impl Drop for Node
     drop(self)
         val note = Res("a local of drop")
 
-        print(s"drop node, ${self.leaf.name} still here")
+        println(s"drop node, ${self.leaf.name} still here")
 
 hold()
     val n = Node(Res("field"))
 
-    print("holding")
+    println("holding")
 
 hold()
 ```
@@ -2891,7 +2891,7 @@ impl Drop for Node
         saved = Some(self)
 
 main()
-    print("ready")
+    println("ready")
 ```
 
 ```error
@@ -2914,17 +2914,17 @@ struct Conn
     name: string
 
 impl Drop for Conn
-    drop(self) = print(s"close ${self.name}")
+    drop(self) = println(s"close ${self.name}")
 
 serve()
     val a: &Conn = Conn("a")
-    print("lock")
-    defer print("unlock")
+    println("lock")
+    defer println("unlock")
     val b: &Conn = Conn("b")
-    defer print("flush")
+    defer println("flush")
     val c: &Conn = Conn("c")
 
-    print(s"serve ${a.name}${b.name}${c.name}")
+    println(s"serve ${a.name}${b.name}${c.name}")
 
 serve()
 ```
@@ -2953,7 +2953,7 @@ send(c: &sync Cell) -> int = c.n
 
 var c: &Cell = Cell(1)
 
-print(send(c))
+println(send(c))
 ```
 
 ```error
@@ -2993,7 +2993,7 @@ bump()
 val job: &sync Fn() -> unit = () -> bump()
 
 job()
-print(shared.n)
+println(shared.n)
 ```
 
 ```error
@@ -3025,7 +3025,7 @@ import sysl.threads.Mutex
 
 static var names: Mutex[Map[string, string]] = Mutex.new(map())
 
-print(names.with((t) -> t.get("a").unwrap_or("none")))
+println(names.with((t) -> t.get("a").unwrap_or("none")))
 ```
 
 ```error
@@ -3048,7 +3048,7 @@ struct Cell
 val c: &sync Cell = Cell(SpinLock(0), 0)
 
 c.bump()
-print(c.get())
+println(c.get())
 ```
 
 ```output
@@ -3080,7 +3080,7 @@ touch(i: int) -> int = table[i].with((r) ->
     r.log.push(i)
     r.hits)
 
-val job: &sync Fn() -> unit = () -> print(touch(2))
+val job: &sync Fn() -> unit = () -> println(touch(2))
 
 job()
 job()
@@ -3126,7 +3126,7 @@ var ids = 0
 for c in root.children
     ids += c.id
 
-print(root.children.len(), root.children[1].id, ids)
+println(root.children.len(), root.children[1].id, ids)
 ```
 
 ```output
@@ -3158,10 +3158,10 @@ val job: &sync Fn() -> unit = () ->
     for p in tex.pixels
         sum += int(p)
 
-    print(tex.pixels[4], tex.pixels.len(), sum)
+    println(tex.pixels[4], tex.pixels.len(), sum)
 
 job()
-print(b.len())
+println(b.len())
 ```
 
 ```output
@@ -3189,7 +3189,7 @@ import sysl.buf.{Buf, buf, Frozen}
 struct Cell
     n: int
 
-share(f: &sync Frozen[&Cell]) = print(f.len())
+share(f: &sync Frozen[&Cell]) = println(f.len())
 
 var b: Buf[&Cell] = buf()
 
@@ -3211,7 +3211,7 @@ var b: Buf[int] = buf()
 b.push(1)
 
 val f = b.freeze()
-val job: &sync Fn() -> unit = () -> print(f[0])
+val job: &sync Fn() -> unit = () -> println(f[0])
 
 job()
 ```
@@ -3243,8 +3243,8 @@ val lens = scope((s) ->
 
     a.join() * 100 + b.join())
 
-scope((s) -> s.spawn(() -> print(job(), job() + name[6..<name.len])).join())
-print(lens, name)
+scope((s) -> s.spawn(() -> println(job(), job() + name[6..<name.len])).join())
+println(lens, name)
 ```
 
 ```output
@@ -3300,7 +3300,7 @@ val lens = scope((t) ->
 
     a.join() * 100 + b.join())
 
-print(lens, first, s.get())
+println(lens, first, s.get())
 ```
 
 ```output
@@ -3334,7 +3334,7 @@ reaches:
 ```sysl
 static var greeting: string = "hi"
 
-val job: &sync Fn() -> unit = () -> print(greeting)
+val job: &sync Fn() -> unit = () -> println(greeting)
 
 job()
 ```
@@ -3366,7 +3366,7 @@ start(s: *State) -> int = s.cell.n
 var c: &Cell = Cell(1)
 var st = State(c)
 
-print(start(&st))
+println(start(&st))
 ```
 
 ```error
@@ -3422,7 +3422,7 @@ post[T: Send](x: T) -> int = 1
 
 val c: &Cell = Cell(1)
 
-print(post(Outer(Inner(c))))
+println(post(Outer(Inner(c))))
 ```
 
 ```error
@@ -3438,7 +3438,7 @@ post[T: Send](x: T) -> int = 1
 
 relay[U](x: U) -> int = post(x)
 
-print(relay(1))
+println(relay(1))
 ```
 
 ```error
@@ -3468,7 +3468,7 @@ struct Gate
 
 val g = Gate(Cell(6))
 
-scope((s) -> s.spawn(() -> print(g.get())))
+scope((s) -> s.spawn(() -> println(g.get())))
 ```
 
 ```output
@@ -3483,7 +3483,7 @@ struct Cell
 struct Leaky
     c: &Cell
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3509,7 +3509,7 @@ struct Leaf[T, count K]
 
 val s: &sync Leaf[&Cell, sync] = Leaf(Cell(1))
 
-print(s.get().n)
+println(s.get().n)
 ```
 
 ```error
@@ -3529,8 +3529,8 @@ var bytes: [3]u8 = [1, 2, 3]
 var slots: [2][]u8 = [[]; 2]
 val ch: &sync Channel[[]u8] = channel(slots[..])
 
-scope((s) -> s.spawn(() -> print(ch.try_send(bytes[..]))))
-print(ch.try_receive())
+scope((s) -> s.spawn(() -> println(ch.try_send(bytes[..]))))
+println(ch.try_receive())
 ```
 
 ```output
@@ -3567,7 +3567,7 @@ var p = Point(1, 2)
 var pp = &p
 var ppp = &pp
 
-print(ppp.x)
+println(ppp.x)
 ```
 
 ```error
@@ -3598,7 +3598,7 @@ impl Shape for Rect
 
 var s: *Shape = &Rect(2)
 
-print(s.area())
+println(s.area())
 ```
 
 ```output
@@ -3625,7 +3625,7 @@ struct Temp
 var t = Temp(0)
 var p = &t.f
 
-print(*p)
+println(*p)
 ```
 
 ```error
@@ -3641,7 +3641,7 @@ struct Rect
 
 static var p: *Rect = &Rect(2)
 
-print(p.w)
+println(p.w)
 ```
 
 ```error
@@ -3664,7 +3664,7 @@ impl Shape for Rect
 
 var s: &Shape = &Rect(2)
 
-print(s.area())
+println(s.area())
 ```
 
 ```error
@@ -3696,7 +3696,7 @@ var k = Kernel([Task(0, 7); 4])
 
 k.advance(2)
 
-print(k.tasks[2].state, k.tasks[2].prio, k.tasks[0].prio)
+println(k.tasks[2].state, k.tasks[2].prio, k.tasks[0].prio)
 ```
 
 ```output
@@ -3725,7 +3725,7 @@ make() -> int = 7
 
 demo()
     ref x = make()
-    print(x)
+    println(x)
 
 demo()
 ```
@@ -3786,7 +3786,7 @@ val copy = k.task(2)
 
 k.task(2).state = 9
 
-print(k.tasks[2].state, t.prio, k.tasks[0].prio, copy.state)
+println(k.tasks[2].state, t.prio, k.tasks[0].prio, copy.state)
 ```
 
 ```output
@@ -3840,7 +3840,7 @@ while walk != null
     total += walk.value
     walk = walk.next
 
-print(total)
+println(total)
 ```
 
 ```output
@@ -3850,7 +3850,7 @@ print(total)
 ```sysl
 one[T](a: *T) -> bool = true
 
-print(one(null))
+println(one(null))
 ```
 
 ```error
@@ -3879,7 +3879,7 @@ field(p: *const P) -> int = p.x + p.ys[1]
 var xs = [1, 2, 3]
 var q = P(4, [5, 6])
 
-print(total(&xs[0], 3), *(&xs[1]), field(&q))
+println(total(&xs[0], 3), *(&xs[1]), field(&q))
 ```
 
 ```output
@@ -3927,7 +3927,7 @@ type, so a type a program calls `nonnull` is still pointed at by `*nonnull`.
 as null, where an `Option[*T]` keeps its tag:
 
 ```sysl
-print(sizeof(*nonnull int), sizeof(Option[*nonnull int]), sizeof(Option[*int]))
+println(sizeof(*nonnull int), sizeof(Option[*nonnull int]), sizeof(Option[*int]))
 ```
 
 ```output
@@ -3949,12 +3949,12 @@ var x = 41
 val p: *nonnull int = &x
 var raw: *int = &x
 
-print(first(p), plain(p) + 1, first(&x))
+println(first(p), plain(p) + 1, first(&x))
 
 for i in 0..<2
     raw.nonnull() match
-        Some(q) -> print("some", *q)
-        None -> print("none")
+        Some(q) -> println("some", *q)
+        None -> println("none")
 
     raw = null
 ```
@@ -4016,7 +4016,7 @@ val q = nonnull_unchecked(p)
 val bytes: *nonnull u8 = ptr_cast(q)
 val device: *nonnull u32 = ptr_cast(0x4000_C000)
 
-print(*q, usize(bytes) == usize(q), usize(device))
+println(*q, usize(bytes) == usize(q), usize(device))
 ```
 
 ```output
@@ -4045,7 +4045,7 @@ var buf: [8]int = [10, 20, 30, 40, 50, 60, 70, 80]
 var base = &buf[0]
 var third = &buf[2]
 
-print(*third, third - base, base - third, *(&base[3]))
+println(*third, third - base, base - third, *(&base[3]))
 ```
 
 ```output
@@ -4059,7 +4059,7 @@ struct Point
 var a: &Point = Point(1)
 var b: &Point = Point(2)
 
-print(a - b)
+println(a - b)
 ```
 
 ```error
@@ -4091,7 +4091,7 @@ such a name is refused.
 var arena: [8]u8 = [0u8; 8]
 val p: *u32 = ptr_cast(&arena[0])
 
-print(*p)
+println(*p)
 ```
 
 ```error
@@ -4119,7 +4119,7 @@ val status: *u32 = ptr_cast(0x4000_4000 + 4)
 val bit: *u8 = ptr_cast(1 << 20)
 val none: *Uart = ptr_cast(0)
 
-print(usize(uart), usize(status), usize(bit), usize(none))
+println(usize(uart), usize(status), usize(bit), usize(none))
 ```
 
 ```output
@@ -4132,7 +4132,7 @@ import sysl.raw.ptr_cast
 var base = 0x4000_4000
 val uart: *u32 = ptr_cast(base)
 
-print(usize(uart))
+println(usize(uart))
 ```
 
 ```error
@@ -4153,7 +4153,7 @@ struct Node
 var arena: [64]u8 = [0u8; 64]
 var n: &Node = ptr_cast(&arena[0])
 
-print(n.value)
+println(n.value)
 ```
 
 ```error
@@ -4194,15 +4194,15 @@ struct Slot
 
 val s: *Slot = ptr_cast(c_calloc(1, sizeof(Slot)))
 
-print(is_null(s.item))
+println(is_null(s.item))
 
 s.item = Item("a")
 
-print(is_null(s.item), s.item.label)
+println(is_null(s.item), s.item.label)
 
 release(s.item)
 
-print(is_null(s.item))
+println(is_null(s.item))
 
 c_free(ptr_cast(s))
 ```
@@ -4239,12 +4239,12 @@ var xs: []&Node = slot_storage(4)
 slot_place(xs, 0, Node(1))
 slot_place(xs, 1, Node(2))
 
-print(xs.len, xs[0].n + xs[1].n)
+println(xs.len, xs[0].n + xs[1].n)
 
 slot_vacate(xs, 1)
 slot_place(xs, 1, Node(5))
 
-print(xs[0].n + xs[1].n)
+println(xs[0].n + xs[1].n)
 ```
 
 ```output
@@ -4271,13 +4271,13 @@ var bytes: []u8 = slot_storage(6)
 
 slot_place_run(bytes, 0, "abc".bytes)
 slot_place_run(bytes, 3, "xyz".bytes)
-print(bytes[0], bytes[5])
+println(bytes[0], bytes[5])
 
 var nodes: []&Node = slot_storage(4)
 
 slot_place_run(nodes, 0, [Node(1), Node(2)])
 slot_place_run(nodes, 2, nodes[0..<2])
-print(nodes[0].n + nodes[1].n + nodes[2].n + nodes[3].n)
+println(nodes[0].n + nodes[1].n + nodes[2].n + nodes[3].n)
 ```
 
 ```output
@@ -4303,7 +4303,7 @@ struct Job
     id: int
 
 impl Drop for Job
-    drop(self) = print(f"let go ${self.id}")
+    drop(self) = println(f"let go ${self.id}")
 
 struct Jobs
     storage: []&Job
@@ -4320,7 +4320,7 @@ slot_place(j.storage, 0, Job(1))
 slot_place(j.storage, 1, Job(2))
 j.last = 2
 j.grow(4)
-print(j.storage.len, j.storage[1].id)
+println(j.storage.len, j.storage[1].id)
 ```
 
 ```output
@@ -4344,11 +4344,11 @@ struct Node
 val xs: []&Node = try_slot_storage(4)
 val big = try_slot_storage[u64](usize::Max)
 
-print(xs.len, big.len)
+println(xs.len, big.len)
 
 try_heap(Node(7)) match
-    Some(b) -> print((*b).n)
-    None -> print("refused")
+    Some(b) -> println((*b).n)
+    None -> println("refused")
 ```
 
 ```output
@@ -4406,7 +4406,7 @@ struct Res
     n: int
 
 impl Drop for Res
-    drop(self) = print(s"drop ${self.n}")
+    drop(self) = println(s"drop ${self.n}")
 
 fill[T](v: T) -> T
     var out: T = slot_empty()
@@ -4418,9 +4418,9 @@ keep[T](v: T)
     var out: T = slot_empty()
 
     slot_put(&out, v)
-    print("kept")
+    println("kept")
 
-print(fill(Busy) == Busy, fill(7))
+println(fill(Busy) == Busy, fill(7))
 keep(Res(1))
 ```
 
@@ -4457,7 +4457,7 @@ alternate(n: usize) -> Result[[4]Mode, string]
 
     Ok(out)
 
-print(alternate(9).unwrap()[3] == Busy, alternate(2).unwrap_err())
+println(alternate(9).unwrap()[3] == Busy, alternate(2).unwrap_err())
 ```
 
 ```output
@@ -4500,7 +4500,7 @@ struct Db
     n: int
 
 impl Drop for Db
-    drop(self) = print("closed", self.n)
+    drop(self) = println("closed", self.n)
 
 open(n: int) -> *Db
     val d: &Db = Db(n)
@@ -4512,9 +4512,9 @@ close(p: *Db)
 val p = open(5)
 
 p.n += 1
-print(p.n)
+println(p.n)
 close(p)
-print("done")
+println("done")
 ```
 
 ```output
@@ -4565,7 +4565,7 @@ var regs: *Uart = &block
 
 regs.data = 65
 
-print(regs.status, regs.data, regs.baud)
+println(regs.status, regs.data, regs.baud)
 ```
 
 ```output
@@ -4587,7 +4587,7 @@ the program polls). A local, a parameter, a result and a type argument are value
 ```sysl
 var x: volatile u32 = 0u32
 
-print(x)
+println(x)
 ```
 
 ```error
@@ -4752,7 +4752,7 @@ clear(v: []volatile u8)
 
 var key = [3u8, 1, 4]
 clear(key)
-print(key)
+println(key)
 ```
 
 ```output
@@ -4772,7 +4772,7 @@ clear[T: Integer](v: []volatile T) -> usize
 
 var round_keys = [0x9e3779b9u32, 0x7f4a7c15]
 var mac = [0xffu8, 0x10, 0x20]
-print(clear(round_keys), clear(mac[1..<3]), round_keys, mac)
+println(clear(round_keys), clear(mac[1..<3]), round_keys, mac)
 ```
 
 ```output
@@ -4808,7 +4808,7 @@ struct Node
     value: int
     next: Node
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -4916,7 +4916,7 @@ main()
     val a: &A = A(Node(1, Some(Node(2, None))))
 
     SEEN = Some(a)
-    print(length(a.b.next), replace(a.b), a.b.v)
+    println(length(a.b.next), replace(a.b), a.b.v)
     SEEN = None
 ```
 
@@ -4952,7 +4952,7 @@ total(p: Option[&Node]) -> int
 main()
     val list: Option[&Node] = Some(Node(1, Some(Node(2, Some(Node(3, None))))))
 
-    print(count(list, 0), total(list))
+    println(count(list, 0), total(list))
 ```
 
 ```output
@@ -4968,20 +4968,20 @@ struct Noisy
 
 impl Drop for Noisy
     drop(self)
-        print(s"dropped ${self.id}")
+        println(s"dropped ${self.id}")
 
 async keep(n: &Noisy) -> int = n.id
 
 plain(n: &Noisy) -> int = n.id
 
 async run()
-    print(s"async ${await keep(Noisy(1))}")
-    print(s"plain ${plain(Noisy(2))}")
+    println(s"async ${await keep(Noisy(1))}")
+    println(s"plain ${plain(Noisy(2))}")
 
     val named: &Noisy = Noisy(3)
 
-    print(s"named ${await keep(named)}")
-    print("end of run")
+    println(s"named ${await keep(named)}")
+    println("end of run")
 
 block_on(run())
 ```
@@ -5036,7 +5036,7 @@ struct Noisy
 
 impl Drop for Noisy
     drop(self)
-        print(s"dropped ${self.id}")
+        println(s"dropped ${self.id}")
 
 impl Shape for Noisy
     area(self) -> int = self.id
@@ -5052,15 +5052,15 @@ put_and_clear(id: int)
 
     xs.push(a)
     xs.clear()
-    print("cleared")
+    println("cleared")
 
 main()
     val xs: Buf[&Shape] = buf()
 
     put(xs, 1)
-    print("put 1")
+    println("put 1")
     put_and_clear(2)
-    print(s"held ${xs.len()}")
+    println(s"held ${xs.len()}")
 ```
 
 ```output
@@ -5126,7 +5126,7 @@ impl Task
 main()
     var t = Task(Some(Packet(1, Some(Packet(2, None)))))
 
-    print(t.run(), t.run())
+    println(t.run(), t.run())
 ```
 
 ```output
@@ -5194,8 +5194,8 @@ prompt(said_from: string) -> usize
 
 @pinned(thread)
 work()
-    print(send_all(("pi" + "ng").bytes))
-    print(prompt("password" + ": "))
+    println(send_all(("pi" + "ng").bytes))
+    println(prompt("password" + ": "))
 
 run(p: *int)
     work()
@@ -5253,7 +5253,7 @@ main()
     for i in 1..3
         s.push(Node(i, None))
 
-    print(s.pop().id, s.pop().id, s.pop().id)
+    println(s.pop().id, s.pop().id, s.pop().id)
 ```
 
 ```output
@@ -5318,7 +5318,7 @@ var row: Buf[Field] = buf()
 
 row.push(Field("id", Int(7)))
 row.push(Field("tags", List(tags)))
-print(sum(tags), fields(row))
+println(sum(tags), fields(row))
 ```
 
 ```output
@@ -5360,7 +5360,7 @@ make(n: int) -> Option[&Element]
 
     head
 
-print(is_shorter_than(make(3), make(4)), is_shorter_than(make(4), make(3)))
+println(is_shorter_than(make(3), make(4)), is_shorter_than(make(4), make(3)))
 ```
 
 ```output
@@ -5432,13 +5432,13 @@ struct Node
 
 val a: &Node = Node(1)
 
-print(a.is_unique())
+println(a.is_unique())
 
 var b = a
 
-print(a.is_unique(), b.is_unique())
+println(a.is_unique(), b.is_unique())
 b = Node(2)
-print(a.is_unique(), b.is_unique())
+println(a.is_unique(), b.is_unique())
 ```
 
 ```output
@@ -5468,7 +5468,7 @@ struct Stack
 var s = Stack(Node(0))
 val t = s.push(1)
 
-print(s.top.n, t.top.n)
+println(s.top.n, t.top.n)
 ```
 
 ```error
@@ -5507,7 +5507,7 @@ struct Stack
     push(*self, x: int)
         if !self.top.is_unique()
             self.top = Leaf(self.top.items, self.top.n)
-            print("copied")
+            println("copied")
 
         self.top.items[self.top.n] = x
         self.top.n += 1
@@ -5521,7 +5521,7 @@ val earlier = s
 
 s.push(3)
 s.push(4)
-print(s.top.n, earlier.top.n, s.top.items[2], earlier.top.items[2])
+println(s.top.n, earlier.top.n, s.top.items[2], earlier.top.items[2])
 ```
 
 ```output
@@ -5575,11 +5575,11 @@ struct Holder
 
 var h = Holder(Some(Node(1)))
 
-print(h.only())
+println(h.only())
 
 val other = h.slot
 
-print(h.only(), other.is_some())
+println(h.only(), other.is_some())
 ```
 
 ```output
@@ -5611,7 +5611,7 @@ struct Stack
 
 var s = Stack(Some(Node(1, None)))
 
-print(s.pop())
+println(s.pop())
 ```
 
 ```error
@@ -5643,7 +5643,7 @@ struct Stack
 
 var s = Stack(Some(Node(1, Some(Node(2, None)))))
 
-print(s.pop(), s.pop(), s.pop())
+println(s.pop(), s.pop(), s.pop())
 ```
 
 ```output
@@ -5676,7 +5676,7 @@ asked(h: *Holder, other: *Holder) -> bool = h.slot match
 var a = Holder(Some(Node(1)))
 var b = Holder(Some(Node(2)))
 
-print(asked(&a, &b))
+println(asked(&a, &b))
 ```
 
 ```error
@@ -5694,7 +5694,7 @@ asked(o: Option[&Node]) -> bool = o match
     Some(r) -> r.is_unique()
     None -> false
 
-print(asked(Some(Node(1))))
+println(asked(Some(Node(1))))
 ```
 
 ```error
@@ -5778,7 +5778,7 @@ var cells: Buf[u8] = buf()
 cells.push(7)
 var sram: Buf[u8] = buf()
 sram.push(0)
-print(copy_in(&sram, Ram(cells)), keep.len())
+println(copy_in(&sram, Ram(cells)), keep.len())
 ```
 
 ```output
@@ -5804,7 +5804,7 @@ struct Quiet
     n: int
 
 impl Drop for Quiet
-    drop(self) = print("quiet", self.n)
+    drop(self) = println("quiet", self.n)
 
 twice(n: int) -> int
     val q: &Quiet = Quiet(n * 2)
@@ -5818,7 +5818,7 @@ fill(sram: *Buf[u8]) -> u8
 val t: &Tap = Tap(1)
 var sram: Buf[u8] = buf()
 sram.push(0)
-print(fill(&sram), t.n)
+println(fill(&sram), t.n)
 ```
 
 ```output
@@ -5851,7 +5851,7 @@ fill(sram: *Buf[u8]) -> u8
 
 var sram: Buf[u8] = buf()
 sram.push(0)
-print(fill(&sram))
+println(fill(&sram))
 ```
 
 ```error

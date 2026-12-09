@@ -16,7 +16,7 @@ classify(n: int) -> string
         4..10     -> "medium"
         else         "large"
 
-print(classify(0), classify(2), classify(7), classify(99))
+println(classify(0), classify(2), classify(7), classify(99))
 ```
 
 ```output
@@ -38,7 +38,7 @@ classify(n: int) -> string
         0    -> "zero"
         else -> "other"
 
-print(classify(0))
+println(classify(0))
 ```
 
 ```error
@@ -60,7 +60,7 @@ say(t: Tap) -> string
         else return "off"
     "cold"
 
-print(say(Running(true)), say(Running(false)), say(Off))
+println(say(Running(true)), say(Running(false)), say(Off))
 ```
 
 ```output
@@ -102,7 +102,7 @@ word(b: bool) -> string
         true  -> "yes"
         false -> "no"
 
-print(word(true), word(false))
+println(word(true), word(false))
 ```
 
 ```output
@@ -122,8 +122,8 @@ check(n: int) -> Result[unit, string] = if n > 0 then Ok(()) else Err("too low")
 
 for n in [1, 0]
     check(n) match
-        Ok(()) -> print("ok")
-        Err(why) -> print(why)
+        Ok(()) -> println("ok")
+        Err(why) -> println(why)
 ```
 
 ```output
@@ -136,8 +136,8 @@ Against any other type it is refused:
 ```sysl
 var p = 1
 p match
-    () -> print(p)
-    _ -> print(0)
+    () -> println(p)
+    _ -> println(0)
 ```
 
 ```error
@@ -159,7 +159,7 @@ name(s: Shape) -> string
         Empty     -> "empty"
         Circle(r) -> "circle " + r.to_string()
 
-print(name(Empty), name(Circle(3)))
+println(name(Empty), name(Circle(3)))
 ```
 
 ```output
@@ -179,7 +179,7 @@ name(s: Shape) -> string
         Empty  -> "empty"
         Circle -> "circle"
 
-print(name(Empty))
+println(name(Empty))
 ```
 
 ```error
@@ -240,7 +240,7 @@ rank(n: int) -> string = n match
     High -> "nine"
     _    -> "other"
 
-print(describe(High), rank(9), rank(3))
+println(describe(High), rank(9), rank(3))
 ```
 
 ```output
@@ -263,7 +263,7 @@ describe(n: int, limit: int) -> string
         `limit` -> "at the limit"
         else "elsewhere"
 
-print(describe(10, 10), describe(3, 10))
+println(describe(10, 10), describe(3, 10))
 ```
 
 ```output
@@ -292,7 +292,7 @@ size(n: int) -> string = n match
     else "outside"
 
 main()
-    print(size(3), size(7), size(0), 4 is `LO`..`HI`)
+    println(size(3), size(7), size(0), 4 is `LO`..`HI`)
 ```
 
 ```output
@@ -305,7 +305,7 @@ It cannot appear in a binding, where there is no other arm to take when the valu
 val limit = 10
 val (`limit`, b) = (3, 4)
 
-print(b)
+println(b)
 ```
 
 ```error
@@ -327,7 +327,7 @@ val n = E.A match
     A, B -> 1
     C -> 2
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -351,7 +351,7 @@ classify(n: int) -> string
         20 -> "round"
         _ -> "other"
 
-print(classify(2), classify(5), classify(20), classify(7))
+println(classify(2), classify(5), classify(20), classify(7))
 ```
 
 ```output
@@ -379,7 +379,7 @@ get(b: Box) -> int
     b match
         One(v) | Two(v) | Pair(_, v) -> v
 
-print(get(One(1)), get(Two(2)), get(Pair(3, 4)))
+println(get(One(1)), get(Two(2)), get(Pair(3, 4)))
 ```
 
 ```output
@@ -400,7 +400,7 @@ get(b: Box) -> int
         One(v) | Empty -> v
         Two(v) -> v
 
-print(get(One(1)))
+println(get(One(1)))
 ```
 
 ```error
@@ -416,7 +416,7 @@ show(c: Cell) -> string
     c match
         Num(v) | Text(v) -> s"$v"
 
-print(show(Num(1)))
+println(show(Num(1)))
 ```
 
 ```error
@@ -440,7 +440,7 @@ big(b: Box) -> string
         Pair(v, _) | Pair(_, v) if v > 10 -> s"big $v"
         _ -> "small"
 
-print(big(Pair(3, 40)), big(Pair(50, 1)), big(Pair(1, 2)), big(One(99)))
+println(big(Pair(3, 40)), big(Pair(50, 1)), big(Pair(1, 2)), big(One(99)))
 ```
 
 ```output
@@ -478,9 +478,9 @@ grid(t: (int, char)) -> string
         (n @ (5 | 6), _) -> s"edge $n"
         _ -> "inside"
 
-print(classify(Some(2)), classify(Some(7)), classify(None))
-print(radius(Some(Square(4))), radius(None))
-print(grid((1, 'b')), grid((6, 'z')), grid((3, 'a')))
+println(classify(Some(2)), classify(Some(7)), classify(None))
+println(radius(Some(Square(4))), radius(None))
+println(grid((1, 'b')), grid((6, 'z')), grid((3, 'a')))
 ```
 
 ```output
@@ -508,7 +508,7 @@ struct Point
 var p = Point(3, 3)
 
 p match
-    Point(v, v) -> print(v)
+    Point(v, v) -> println(v)
 ```
 
 ```error
@@ -539,7 +539,7 @@ describe(s: Shape) -> string
         c @ Circle(r) -> s"circle r=$r area=${area(c)}"
         other -> s"other, area=${area(other)}"
 
-print(describe(Circle(2)))
+println(describe(Circle(2)))
 ```
 
 ```output
@@ -577,7 +577,7 @@ describe(p: Point) -> string
         Point(0, 0) -> "origin"
         Point{x: a} -> "x is " + a.to_string()
 
-print(describe(Point(0, 0)), describe(Point(5, 1)))
+println(describe(Point(0, 0)), describe(Point(5, 1)))
 ```
 
 ```output
@@ -625,7 +625,7 @@ once()
 
     val ((p, q), r) = (pair(&c), 3)
 
-    print(p, q, r, c.n)
+    println(p, q, r, c.n)
 
 shape()
     val ((x, y), _) = ((3, 4), 5)
@@ -633,7 +633,7 @@ shape()
 
     hi += 1
 
-    print(x, y, lo, hi)
+    println(x, y, lo, hi)
 
 once()
 shape()
@@ -660,7 +660,7 @@ show()
     var (a, b) = (1, 2)
     val (c, d) = (b, a)
 
-    print(a, b, c, d)
+    println(a, b, c, d)
 
 show()
 ```
@@ -697,7 +697,7 @@ show()
     val (Point{x: px}, k) = (Point(7, 8), 9)
     val Pair((lo, hi)) = Pair((10, 11))
 
-    print(x, y, a, b, px, k, lo, hi)
+    println(x, y, a, b, px, k, lo, hi)
 
 show()
 ```
@@ -720,7 +720,7 @@ struct Point
 show()
     val Point(x, y) = Point(1, 2, 3)
 
-    print(x)
+    println(x)
 
 show()
 ```
@@ -738,7 +738,7 @@ A literal is a test:
 show()
     val (1, b) = (1, 2)
 
-    print(b)
+    println(b)
 
 show()
 ```
@@ -759,7 +759,7 @@ enum Shape
 show()
     val (Circle(r), b) = (Circle(1), 2)
 
-    print(r, b)
+    println(r, b)
 
 show()
 ```
@@ -799,10 +799,10 @@ raw(r: Reading) -> int
 
 val rs: [3]Result[int, int] = [Ok(1), Err(2), Ok(3)]
 
-print(either(Ok(3)), either(Err(7)), tagged(("k", Err(9))), raw(Fahrenheit(5)))
+println(either(Ok(3)), either(Err(7)), tagged(("k", Err(9))), raw(Fahrenheit(5)))
 
 for (Ok(v) | Err(v)) in rs
-    print(v)
+    println(v)
 ```
 
 ```output
@@ -827,7 +827,7 @@ size(s: Shape) -> int
     val (Circle(r) | Square(r)) = s
     r
 
-print(size(Dot))
+println(size(Dot))
 ```
 
 ```error
@@ -841,7 +841,7 @@ it — `val (1 | 2) = n`:
 show(n: int)
     val (1 | 2) = n
 
-    print(n)
+    println(n)
 
 show(1)
 ```
@@ -859,7 +859,7 @@ written rather than at run time:
 show()
     val (a, b, c) = (1, 2)
 
-    print(a)
+    println(a)
 
 show()
 ```
@@ -874,7 +874,7 @@ Taking apart a value that is not a tuple at all has its own diagnostic:
 show()
     val (a, b) = 5
 
-    print(a)
+    println(a)
 
 show()
 ```
@@ -889,7 +889,7 @@ And a name may appear once:
 show()
     val (a, a) = (1, 2)
 
-    print(a)
+    println(a)
 
 show()
 ```
@@ -918,7 +918,7 @@ var d = Full(1)
 
 d match
     Full(n) -> n = 99
-    Empty -> print("empty")
+    Empty -> println("empty")
 ```
 
 ```error
@@ -938,12 +938,12 @@ d match
     Full(n) ->
         var m = n
         m = 99
-        print(m)
-    Empty -> print("empty")
+        println(m)
+    Empty -> println("empty")
 
 d match
-    Full(n) -> print(n)
-    Empty -> print("empty")
+    Full(n) -> println(n)
+    Empty -> println("empty")
 ```
 
 ```output
@@ -974,11 +974,11 @@ var s = Filled(Entry(1))
 
 s match
     Filled(e) -> e.value = 99
-    Empty -> print("empty")
+    Empty -> println("empty")
 
 s match
-    Filled(e) -> print(e.value)
-    Empty -> print("empty")
+    Filled(e) -> println(e.value)
+    Empty -> println("empty")
 ```
 
 ```output
@@ -999,7 +999,7 @@ band(n: int) -> string
         1..10          -> "low"
         else              "out"
 
-print(band(7), band(2), band(50))
+println(band(7), band(2), band(50))
 ```
 
 ```output
@@ -1015,7 +1015,7 @@ pick(n: int, wide: bool) -> string
         1..10 if wide -> "wide"
         else "other"
 
-print(pick(3, true), pick(3, false))
+println(pick(3, true), pick(3, false))
 ```
 
 ```output
@@ -1046,7 +1046,7 @@ area(s: Shape) -> int
     s match
         Circle(r) -> r * r
 
-print(area(Circle(2)))
+println(area(Circle(2)))
 ```
 
 ```error
@@ -1083,7 +1083,7 @@ sign(n: i8) -> int = n match
     0           -> 0
     1..i8::Max  -> 1
 
-print(half(0), half(255), sign(-128), sign(0), sign(127))
+println(half(0), half(255), sign(-128), sign(0), sign(127))
 ```
 
 ```output
@@ -1097,7 +1097,7 @@ code(b: u16) -> string = b match
     0..9    -> "digit"
     20..255 -> "byte"
 
-print(code(3))
+println(code(3))
 ```
 
 ```error
@@ -1115,7 +1115,7 @@ slot(n: usize) -> int = n match
     0..9           -> 0
     10..usize::Max -> 1
 
-print(slot(3))
+println(slot(3))
 ```
 
 ```error
@@ -1154,7 +1154,7 @@ code(c: Colour) -> int = c match
     Red -> 3
     else 4
 
-print(code(Blue))
+println(code(Blue))
 ```
 
 ```error
@@ -1191,7 +1191,7 @@ pick(o: Option[bool]) -> int = o match
     Some(false) | Some(_) -> 2
     None -> 3
 
-print(pick(None))
+println(pick(None))
 ```
 
 ```error
@@ -1209,7 +1209,7 @@ half(b: u8) -> string = b match
     128..255 -> "high"
     _        -> "neither"
 
-print(half(3))
+println(half(3))
 ```
 
 ```error
@@ -1237,7 +1237,7 @@ first(o: Option[int]) -> int
         Some(v) -> v
         None    -> return 0
 
-print(first(Some(41)) + 1, first(None))
+println(first(Some(41)) + 1, first(None))
 ```
 
 ```output
@@ -1299,10 +1299,10 @@ describe(o: Option[&Tree]) -> string
 
 val t: &Tree = Node(Node(Leaf(1), Leaf(2)), Node(Leaf(3), Leaf(4)))
 
-print(sum(t))
-print(describe(Some(t)), "/", describe(None))
+println(sum(t))
+println(describe(Some(t)), "/", describe(None))
 
-if t is Node(Node(Leaf(a), _), _) then print("leftmost:", a)
+if t is Node(Node(Leaf(a), _), _) then println("leftmost:", a)
 ```
 
 ```output
@@ -1339,8 +1339,8 @@ var s = Full(1)
 val p: *Slot = &s
 
 p match
-    Full(n) -> print(n)
-    Empty -> print("empty")
+    Full(n) -> println(n)
+    Empty -> println("empty")
 ```
 
 ```error
@@ -1373,11 +1373,11 @@ s match
     Full(r) ->
         var mine = r
         mine.value = 99
-    Empty -> print("empty")
+    Empty -> println("empty")
 
 s match
-    Full(r) -> print("through a reference:", r.value)
-    Empty -> print("empty")
+    Full(r) -> println("through a reference:", r.value)
+    Empty -> println("empty")
 
 var v = Full(Reading(1, 10))
 
@@ -1385,11 +1385,11 @@ v match
     Full(r) ->
         var mine = r
         mine.value = 99
-    Empty -> print("empty")
+    Empty -> println("empty")
 
 v match
-    Full(r) -> print("by value:", r.value)
-    Empty -> print("empty")
+    Full(r) -> println("by value:", r.value)
+    Empty -> println("empty")
 ```
 
 ```output
@@ -1430,7 +1430,7 @@ record(512)
 record(256)
 
 if current is Some(rec)
-    print("frames:", rec.frames, "bytes:", rec.bytes)
+    println("frames:", rec.frames, "bytes:", rec.bytes)
 ```
 
 ```output

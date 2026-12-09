@@ -33,7 +33,7 @@ struct Node
 main()
     val r: &Node = Node(1)
 
-    print(r.is_unique())
+    println(r.is_unique())
 ```
 
 ```
@@ -98,7 +98,7 @@ main()
     val leaf: &Plain = Node(1, [None, None])
     val root: &Plain = Node(2, [Some(leaf), None])
 
-    print(root.item + leaf.item)
+    println(root.item + leaf.item)
 ```
 
 ```

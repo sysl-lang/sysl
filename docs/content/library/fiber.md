@@ -34,7 +34,7 @@ struct Pair
 count(p: *Pair)
     loop
         p.said += 1
-        print(s"fiber says ${p.said}")
+        println(s"fiber says ${p.said}")
         switch(&p.fiber, &p.home)
 
 var pair = Pair(Context.new(), Context.new(), 0)
@@ -46,7 +46,7 @@ main()
 
     for _ in 0..<3
         switch(&pair.home, &pair.fiber)
-        print("main again")
+        println("main again")
 ```
 
 ```output
@@ -137,10 +137,10 @@ struct Modes
     fiber: Context
 
 upward(m: *Modes)
-    print(s"fiber starts in ${rounding()}")
+    println(s"fiber starts in ${rounding()}")
     set_rounding(Upward)
     switch(&m.fiber, &m.home)
-    print(s"fiber still in ${rounding()}")
+    println(s"fiber still in ${rounding()}")
     switch(&m.fiber, &m.home)
 
 var modes = Modes(Context.new(), Context.new())
@@ -151,7 +151,7 @@ main()
     set_rounding(TowardZero)
     modes.fiber = Context.start(stack, &upward, &modes)
     switch(&modes.home, &modes.fiber)
-    print(s"main still in ${rounding()}")
+    println(s"main still in ${rounding()}")
     switch(&modes.home, &modes.fiber)
     set_rounding(NearestEven)
 ```
@@ -186,7 +186,7 @@ dig(n: int) -> int
     if n == 0 then int(pad[1]) else dig(n - 1) + int(pad[n % 1024])
 
 run(d: *Dig)
-    print(dig(500))
+    println(dig(500))
     switch(&d.fiber, &d.home)
 
 var digging = Dig(Context.new(), Context.new())
@@ -199,7 +199,7 @@ main()
 
     val kib = stack.committed() / 1024
 
-    print(s"reserved ${stack.len() / 1024 / 1024} MiB, committed about half a MiB: ${kib > 400 && kib < 2048}")
+    println(s"reserved ${stack.len() / 1024 / 1024} MiB, committed about half a MiB: ${kib > 400 && kib < 2048}")
 ```
 
 ```output
@@ -239,7 +239,7 @@ struct Once
     fiber: Context
 
 forgetful(o: *Once)
-    print("ran, and fell off the end")
+    println("ran, and fell off the end")
 
 var once = Once(Context.new(), Context.new())
 
@@ -365,7 +365,7 @@ receive(k: &Carrier, want: usize) -> int
 
 val k: &Carrier = Carrier([1, 2, 3])
 
-print(receive(k, 2))
+println(receive(k, 2))
 ```
 
 ```output
@@ -415,7 +415,7 @@ wait()
 grow(s: string)
     s = s + "x"
     wait()
-    print(s)
+    println(s)
 
 grow("a")
 ```
@@ -458,8 +458,8 @@ total(p: Option[&Node]) -> int
 twice()
     val list: Option[&Node] = Some(Node(1, Some(Node(2, None))))
 
-    print(total(list))
-    print(total(list))
+    println(total(list))
+    println(total(list))
 
 run(p: *int)
     twice()
@@ -476,7 +476,7 @@ main()
 
     for _ in 0..<3
         switch(&home, &away)
-        print("main again")
+        println("main again")
 ```
 
 ```output
@@ -504,7 +504,7 @@ struct Pair
 var pair = Pair(Context.new(), Context.new())
 
 greet(p: *Pair)
-    print("in the fiber")
+    println("in the fiber")
     switch(&p.fiber, &p.home)
 
 @pinned(thread)
@@ -514,7 +514,7 @@ drive()
 
     pair.fiber = Context.start(stack, &greet, &pair)
     switch(&pair.home, &pair.fiber)
-    print(name)
+    println(name)
 
 drive()
 ```
@@ -540,9 +540,9 @@ struct Hop
     fiber: Context
 
 hop(h: *Hop)
-    print(s"first on carrier $carrier")
+    println(s"first on carrier $carrier")
     switch(&h.fiber, &h.home)
-    print(s"then on carrier $carrier")
+    println(s"then on carrier $carrier")
     switch(&h.fiber, &h.away)
 
 elsewhere(h: *Hop)
@@ -562,7 +562,7 @@ main()
     var slots: [1]ScopeSlot = [ScopeSlot.new(); 1]
 
     scope_in(slots[..], (s) -> s.start(&elsewhere, &hopper))
-    print(s"main on carrier $carrier")
+    println(s"main on carrier $carrier")
 ```
 
 ```output

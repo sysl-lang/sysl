@@ -21,7 +21,7 @@ rather than in a footnote.
 import sysl.crypto.sha256
 import sysl.encoding.hex_string
 
-print(hex_string(sha256("abc".bytes)))
+println(hex_string(sha256("abc".bytes)))
 ```
 
 ```output
@@ -38,7 +38,7 @@ say so in one call.
 ```sysl
 import sysl.crypto.{sha224, sha256, sha384, sha512}
 
-print(sha224("abc".bytes).len, sha256("abc".bytes).len, sha384("abc".bytes).len, sha512("abc".bytes).len)
+println(sha224("abc".bytes).len, sha256("abc".bytes).len, sha384("abc".bytes).len, sha512("abc".bytes).len)
 ```
 
 ```output
@@ -67,7 +67,7 @@ h.update("b".bytes)
 h.update("c".bytes)
 h.finish(out[0..<32]).expect("a digest buffer of the right size")
 
-print(hex_string(out))
+println(hex_string(out))
 ```
 
 ```output
@@ -86,7 +86,7 @@ import sysl.crypto.new_sha512
 var h = new_sha512()
 var too_small: [32]u8
 
-print(h.finish(too_small[0..<32]).is_err())
+println(h.finish(too_small[0..<32]).is_err())
 ```
 
 ```output
@@ -128,7 +128,7 @@ values for SHA-224 and SHA-384 are chosen so that they cannot be.
 import sysl.crypto.{sha224, sha256}
 import sysl.encoding.hex_string
 
-print(hex_string(sha256("abc".bytes))[0..<56] == hex_string(sha224("abc".bytes)))
+println(hex_string(sha256("abc".bytes))[0..<56] == hex_string(sha224("abc".bytes)))
 ```
 
 ```output
@@ -145,7 +145,7 @@ digest; a shorter one is padded.
 import sysl.crypto.hmac256
 import sysl.encoding.hex_string
 
-print(hex_string(hmac256("Jefe".bytes, "what do ya want for nothing?".bytes)))
+println(hex_string(hmac256("Jefe".bytes, "what do ya want for nothing?".bytes)))
 ```
 
 ```output
@@ -177,7 +177,7 @@ import sysl.encoding.{Alphabet, base64_string}
 val key = "dGhlIHNhbXBsZSBub25jZQ=="
 val accept = sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").bytes)
 
-print(base64_string(accept[..], Alphabet.Standard, true))
+println(base64_string(accept[..], Alphabet.Standard, true))
 ```
 
 ```output
@@ -203,8 +203,8 @@ h.update("a".bytes)
 h.update("bc".bytes)
 h.finish(out[..]).expect("a digest buffer of the right size")
 
-print(hex_string(sha1("abc".bytes)))
-print(hex_string(out[..]) == hex_string(sha1("abc".bytes)))
+println(hex_string(sha1("abc".bytes)))
+println(hex_string(out[..]) == hex_string(sha1("abc".bytes)))
 ```
 
 ```output
@@ -220,7 +220,7 @@ true
 import sysl.crypto.hmac1
 import sysl.encoding.hex_string
 
-print(hex_string(hmac1("Jefe".bytes, "what do ya want for nothing?".bytes)))
+println(hex_string(hmac1("Jefe".bytes, "what do ya want for nothing?".bytes)))
 ```
 
 ```output
@@ -260,7 +260,7 @@ answer(user: string, password: string, salt: []const u8) -> string
 
 var salt: [4]u8 = [0x1a, 0x2b, 0x3c, 0x4d]
 
-print(answer("alice", "secret", salt[..]))
+println(answer("alice", "secret", salt[..]))
 ```
 
 ```output
@@ -281,8 +281,8 @@ says while advising against MD5 for anything new.
 import sysl.crypto.{hmacmd5, md5}
 import sysl.encoding.hex_string
 
-print(hex_string(md5("abc".bytes)))
-print(hex_string(hmacmd5("Jefe".bytes, "what do ya want for nothing?".bytes)))
+println(hex_string(md5("abc".bytes)))
+println(hex_string(hmacmd5("Jefe".bytes, "what do ya want for nothing?".bytes)))
 ```
 
 ```output
@@ -313,7 +313,7 @@ var key: []u8 = [0; 32]
 
 pbkdf2_hmac256("password".bytes, "salt".bytes, 4096, key).expect("a key this can produce")
 
-print(hex_string(key))
+println(hex_string(key))
 ```
 
 ```output
@@ -341,8 +341,8 @@ var salt: [3]u8 = [0, 1, 2]
 hkdf256(salt[..], "shared secret".bytes, "my-protocol enc".bytes, enc).expect("a key this can produce")
 hkdf256(salt[..], "shared secret".bytes, "my-protocol mac".bytes, mac).expect("a key this can produce")
 
-print(hex_string(enc))
-print(hex_string(mac))
+println(hex_string(enc))
+println(hex_string(mac))
 ```
 
 ```output
@@ -387,7 +387,7 @@ var state = sha256_init
 
 sha256_compress(&state, block)
 
-print(state[0], state[7])
+println(state[0], state[7])
 ```
 
 ```output
@@ -436,7 +436,7 @@ val key = "Jefe".bytes
 val msg = "what do ya want for nothing?".bytes
 val tag = hmac256(key, msg)
 
-print(verify(tag, hmac256(key, msg)), verify(tag, hmac256(key, "something else".bytes)))
+println(verify(tag, hmac256(key, msg)), verify(tag, hmac256(key, "something else".bytes)))
 ```
 
 ```output

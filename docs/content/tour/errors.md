@@ -30,12 +30,12 @@ half(n: int) -> Result[int, string]
     else Err("odd")
 
 half(10) match
-    Ok(v)  -> print("half:", v)
-    Err(e) -> print("refused:", e)
+    Ok(v)  -> println("half:", v)
+    Err(e) -> println("refused:", e)
 
 half(7) match
-    Ok(v)  -> print("half:", v)
-    Err(e) -> print("refused:", e)
+    Ok(v)  -> println("half:", v)
+    Err(e) -> println("refused:", e)
 ```
 
 ```output
@@ -63,7 +63,7 @@ quarter(n: int) -> Result[int, string]
 
     half(h)
 
-print(quarter(20).unwrap_or(-1), quarter(10).unwrap_or(-1), quarter(7).unwrap_or(-1))
+println(quarter(20).unwrap_or(-1), quarter(10).unwrap_or(-1), quarter(7).unwrap_or(-1))
 ```
 
 ```output
@@ -86,8 +86,8 @@ second_label(head: &Node) -> Option[string]
 var tail: &Node = Node("b", None)
 var head: &Node = Node("a", Some(tail))
 
-print(second_label(head).unwrap_or("(none)"))
-print(second_label(tail).unwrap_or("(none)"))
+println(second_label(head).unwrap_or("(none)"))
+println(second_label(tail).unwrap_or("(none)"))
 ```
 
 ```output
@@ -138,12 +138,12 @@ load_port(present: bool) -> Result[int, ConfigError]
 
     if port > 65535 then Err(Invalid("port")) else Ok(port)
 
-print(load_port(true).unwrap_or(-1))
+println(load_port(true).unwrap_or(-1))
 
 load_port(false) match
-    Ok(p) -> print("port", p)
-    Err(Unreadable(_)) -> print("config file unreadable")
-    Err(Invalid(k)) -> print("invalid", k)
+    Ok(p) -> println("port", p)
+    Err(Unreadable(_)) -> println("config file unreadable")
+    Err(Invalid(k)) -> println("invalid", k)
 ```
 
 ```output
@@ -198,16 +198,16 @@ step(n: int) -> Result[int, string]
 run(n: int) -> Result[int, string]
     var h = acquire(n)?
 
-    defer print("released", h)
+    defer println("released", h)
 
     var v = step(h)?
 
-    print("finished with", v)
+    println("finished with", v)
 
     Ok(v)
 
-print(run(4).is_ok())
-print(run(3).is_ok())
+println(run(4).is_ok())
+println(run(3).is_ok())
 ```
 
 ```output
@@ -232,11 +232,11 @@ The scope is the **block**, not the function, which matters in a loop:
 
 ```sysl
 for i in 0..<2
-    defer print("close", i)
+    defer println("close", i)
 
-    print("open", i)
+    println("open", i)
 
-print("done")
+println("done")
 ```
 
 ```output
@@ -263,7 +263,7 @@ There is no unwinding, no stack cleanup, no `catch`, and no exceptions.
 ```sysl
 var xs = [1, 2, 3]
 
-print(xs[5])
+println(xs[5])
 ```
 
 That program compiles, then stops when it runs, because the bounds check fails. No handler can catch
@@ -301,12 +301,12 @@ parse(b: u8) -> Result[Color, string]
         None    -> Err("byte " + b.to_string() + " is not a Color")
 
 parse(1) match
-    Ok(c)  -> print("read:", Color::Image(c))
-    Err(e) -> print(e)
+    Ok(c)  -> println("read:", Color::Image(c))
+    Err(e) -> println(e)
 
 parse(9) match
-    Ok(c)  -> print("read:", Color::Image(c))
-    Err(e) -> print(e)
+    Ok(c)  -> println("read:", Color::Image(c))
+    Err(e) -> println(e)
 ```
 
 ```output

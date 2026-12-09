@@ -14,7 +14,7 @@ val gain: q31 = 0.6
 val ratio: i32q16 = 3.25
 val phase: u32q32 = 0.5
 
-print(gain, ratio, phase)
+println(gain, ratio, phase)
 ```
 
 ```output
@@ -57,7 +57,7 @@ val a: q31 = 0.6
 val b: i64q62 = 0.1
 val c: i32q16 = 3
 
-print(a.bits, b.bits, c.bits)
+println(a.bits, b.bits, c.bits)
 ```
 
 ```output
@@ -163,7 +163,7 @@ const halves() -> [4]q15
 val H: [4]q15 = halves()
 val again = halves()
 
-print(H[0], H[3], H[1].bits == again[1].bits)
+println(H[0], H[3], H[1].bits == again[1].bits)
 ```
 
 ```output
@@ -186,7 +186,7 @@ nearest the true result:
 var a: q31 = 0.75
 var b: q31 = 0.5
 
-print(a + b, -a - b, a * b, b / a)
+println(a + b, -a - b, a * b, b / a)
 ```
 
 ```output
@@ -203,8 +203,8 @@ var a: q31 = 0.5
 var f = 0.25
 var g: f32 = 0.25
 
-print(a + f)
-print(a + g)
+println(a + f)
+println(a + g)
 ```
 
 ```error
@@ -227,7 +227,7 @@ val acc: i64q61 = b * x
 val p: i64q62 = q31::Min * q31::Min
 val s: q31 = q31::Min * q31::Min
 
-print(real(acc), p.bits, s.bits)
+println(real(acc), p.bits, s.bits)
 ```
 
 ```output
@@ -266,7 +266,7 @@ val b = x * 5
 val c = x * n
 val d = x / 3
 
-print(a, b, c, real(d))
+println(a, b, c, real(d))
 ```
 
 ```output
@@ -294,7 +294,7 @@ rather than being undefined:
 ```sysl
 val x: q15 = 0.25
 
-print((x << 1).bits, (x << 3).bits, (x >> 1).bits, (-q15::Small >> 1).bits, (x << 40).bits)
+println((x << 1).bits, (x << 3).bits, (x >> 1).bits, (-q15::Small >> 1).bits, (x << 40).bits)
 ```
 
 ```output
@@ -319,7 +319,7 @@ var s: i8q4 = 7
 s += 2
 s -= 3
 
-print(real(w), real(s))
+println(real(w), real(s))
 ```
 
 ```output
@@ -344,7 +344,7 @@ type Acc = new i8q4 wrapping
 val s: i8q4 = 7
 val w = Acc(7)
 
-print(real(s +% 2), real(s +| 2), real(w +| Acc(2)), real(w + Acc(2)))
+println(real(s +% 2), real(s +| 2), real(w +| Acc(2)), real(w + Acc(2)))
 ```
 
 ```output
@@ -408,7 +408,7 @@ val wide: i32q16 = q
 val scaled: i16q8 = n
 val f: f32 = q
 
-print(wide, wide.bits, scaled, f)
+println(wide, wide.bits, scaled, f)
 ```
 
 ```output
@@ -438,10 +438,10 @@ where the default adds a half first. A port that has to match its reference samp
 
 ```sysl
 val x = q31::Bits(-98304)          // -1.5 steps of a q15, held finer
-print(q15(x).bits, q15(x, Floor).bits)
-print(q15(q31::Bits(98303)).bits, q15(q31::Bits(98303), Floor).bits)
-print(int(-1.5i32q16), int(-1.5i32q16, Floor))
-print(q15(-0.00001).bits, q15(-0.00001, Floor).bits, q15(i32q20::Max, Floor))
+println(q15(x).bits, q15(x, Floor).bits)
+println(q15(q31::Bits(98303)).bits, q15(q31::Bits(98303), Floor).bits)
+println(int(-1.5i32q16), int(-1.5i32q16, Floor))
+println(q15(-0.00001).bits, q15(-0.00001, Floor).bits, q15(i32q20::Max, Floor))
 ```
 
 ```output
@@ -458,7 +458,7 @@ may write it for every width it is handed. Into a float there is nothing to choo
 written at the call rather than carried in a variable, since it is laid into the instruction:
 
 ```sysl
-print(real(0.5i16q15, Floor))
+println(real(0.5i16q15, Floor))
 ```
 
 ```error
@@ -475,8 +475,8 @@ cannot hold, the shift and an `SSAT`.
 the integer it is stored as, and `x.bits` reads that integer back. Neither converts anything.
 
 ```sysl
-print(q31::Min, q31::Max, q31::Small)
-print(q15::Bits(16384), (0.5i32q31).bits)
+println(q31::Min, q31::Max, q31::Small)
+println(q15::Bits(16384), (0.5i32q31).bits)
 ```
 
 ```output
@@ -493,7 +493,7 @@ type Acc = new i64q43 wrapping
 val raw: i64 = 8796093022208
 val a = Acc::Bits(raw)
 
-print(real(a), a.bits, real(Acc::Max) > 1000000)
+println(real(a), a.bits, real(Acc::Max) > 1000000)
 ```
 
 ```output
@@ -526,7 +526,7 @@ board with no heap. `x.to_string()` and `s"$x"` make a `string` of the same char
 val levels: [2]q15 = [q15::Min, 0.75]
 
 for x in levels
-    print("level", x)
+    println("level", x)
 ```
 
 ```output
@@ -544,7 +544,7 @@ import sysl.Display
 
 @no_alloc
 show[T: Display](x: T)
-    print(x)
+    println(x)
 
 show(q15::Min)
 show(0.1i64q62)
@@ -568,9 +568,9 @@ bits keeps every one of them:
 val gain: q31 = 0.6
 val t: i64q60 = 0.1
 
-print(f"[${gain}%.4f] [${gain}%+10.3e] [${q15::Max}%g] [${i32q16::Min}%08.1f]")
-print(f"${t}%.25f")
-print(f"${real(t)}%.25f")
+println(f"[${gain}%.4f] [${gain}%+10.3e] [${q15::Max}%g] [${i32q16::Min}%08.1f]")
+println(f"${t}%.25f")
+println(f"${real(t)}%.25f")
 ```
 
 ```output
@@ -585,7 +585,7 @@ conversion is still refused — the bits are `.bits`, under `%d` or `%x`:
 ```sysl
 val x: q15 = 0.5
 
-print(f"${x}%d")
+println(f"${x}%d")
 ```
 
 ```error
@@ -597,8 +597,8 @@ A format of any width renders this way, an `i256q100` as exactly as a `q31`:
 ```sysl
 val w: i256q100 = i256q100::Min
 
-print(f"${w}%.3f")
-print(f"${i256q255::Max}%.80f")
+println(f"${w}%.3f")
+println(f"${i256q255::Max}%.80f")
 ```
 
 ```output
@@ -621,10 +621,10 @@ either view is seen through the other, and the view keeps its owner alive as any
 var pcm: [4]i16 = [0, 16384, -32768, 32767]
 val samples = q15::Bits(pcm)
 
-print(samples[1], samples[2], samples[3])
+println(samples[1], samples[2], samples[3])
 
 samples[0] = 0.25
-print(pcm[0], samples.bits[0])
+println(pcm[0], samples.bits[0])
 ```
 
 ```output
@@ -668,9 +668,9 @@ sum[T: Add + Zero](xs: []const T) -> T
     acc
 
 var history: [3]q15 = [0.25, 0.5, 0.125]
-print(sum(history[..]))
+println(sum(history[..]))
 reset(history[..])
-print(history[0], history[1], history[2], sum(history[..]))
+println(history[0], history[1], history[2], sum(history[..]))
 ```
 
 ```output
@@ -690,10 +690,10 @@ magnitude[T: Signed](x: T) -> T = x.abs()
 
 val a: q15 = -0.25
 val z: q15 = 0
-print(magnitude(a), q15::Min.abs(), z.abs())
-print(a.signum(), (-a).signum(), z.signum())
+println(magnitude(a), q15::Min.abs(), z.abs())
+println(a.signum(), (-a).signum(), z.signum())
 val b: i32q16 = -3.5
-print(magnitude(b), b.signum(), i32q16::Min.abs() == i32q16::Max)
+println(magnitude(b), b.signum(), i32q16::Min.abs() == i32q16::Max)
 ```
 
 ```output
@@ -709,7 +709,7 @@ unsigned format has no sign to take off, so it is not a member:
 import sysl.math.Signed
 
 val g: u16q16 = 0.5
-print(g.abs())
+println(g.abs())
 ```
 
 ```error
@@ -725,7 +725,7 @@ exactly, and a value is checked against them at the raw value:
 type Gain = i32q27 within 0..8
 
 val g: Gain = 4
-print(g)
+println(g)
 ```
 
 ```output
@@ -746,7 +746,7 @@ val b: <2>q15 = 0.5
 val s = a + b
 val p = a * b
 
-print(s[0], s[1], p[0], p[1], (a < b)[1], a.max())
+println(s[0], s[1], p[0], p[1], (a < b)[1], a.max())
 ```
 
 ```output
@@ -779,7 +779,7 @@ end dot
 val xs: [4]q15 = [0.5, 0.25, -1, 0.75]
 val ys: [4]q15 = [0.5, -0.5, -1, 0.5]
 
-print(dot(xs, ys), real(Acc(1.5) + Acc(1)))
+println(dot(xs, ys), real(Acc(1.5) + Acc(1)))
 ```
 
 ```output
@@ -796,7 +796,7 @@ type Acc = new i32q30 wrapping
 val m: <2>q15 = [-1, -1]
 val s: Acc = (m * m).sum()
 
-print(s)
+println(s)
 ```
 
 ```output

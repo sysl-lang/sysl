@@ -12,8 +12,8 @@ error type, and no allocator required for any of the core surface.
 ```sysl
 import sysl.encoding.{hex_string, base64_string, Standard}
 
-print(hex_string("foobar".bytes))
-print(base64_string("foobar".bytes, Standard, true))
+println(hex_string("foobar".bytes))
+println(base64_string("foobar".bytes, Standard, true))
 ```
 
 ```output
@@ -30,7 +30,7 @@ standard output with no intermediate string — which is the case that actually 
 import sysl.encoding.hex_encode
 
 hex_encode("hi".bytes, stdout())
-print("")
+println("")
 ```
 
 ```output
@@ -49,9 +49,9 @@ import sysl.text.from_utf8
 val text = "666f6f".bytes
 var out: []u8 = [0; 8]
 
-print(hex_decoded_len(text))
-print(hex_decode(text, out).unwrap())
-print(from_utf8(out[0..<3]).unwrap())
+println(hex_decoded_len(text))
+println(hex_decode(text, out).unwrap())
+println(from_utf8(out[0..<3]).unwrap())
 ```
 
 ```output
@@ -74,9 +74,9 @@ import sysl.encoding.{base64_string, Standard, UrlSafe}
 
 var bytes: []u8 = [0xfb, 0xff, 0xbf]
 
-print(base64_string(bytes, Standard, true))
-print(base64_string(bytes, UrlSafe, true))
-print(base64_string("fo".bytes, Standard, false))
+println(base64_string(bytes, Standard, true))
+println(base64_string(bytes, UrlSafe, true))
+println(base64_string("fo".bytes, Standard, false))
 ```
 
 ```output
@@ -120,8 +120,8 @@ val short = hex_decode("666f6f".bytes, tiny) match
     Err(Short(n)) -> s"needs $n bytes"
     _ -> "something else"
 
-print(bad)
-print(short)
+println(bad)
+println(short)
 ```
 
 ```output
@@ -160,25 +160,25 @@ import sysl.encoding.{percent_string, percent_decode, percent_decode_string, Com
 
 var out: []u8 = [0; 16]
 
-print(percent_string("a b/c é".bytes, Component))
-print(percent_string("a b+c".bytes, Form))
+println(percent_string("a b/c é".bytes, Component))
+println(percent_string("a b+c".bytes, Form))
 
 val n = percent_decode("a%20b%C3%A9".bytes, out, Component).unwrap()
 
-print(n)
+println(n)
 
 val bad = percent_decode("100%".bytes, out, Component) match
     Err(BadLength) -> "truncated escape"
     _ -> "something else"
 
-print(bad)
-print(percent_decode_string("caf%C3%A9+au+lait".bytes, Form).unwrap())
+println(bad)
+println(percent_decode_string("caf%C3%A9+au+lait".bytes, Form).unwrap())
 
 val not_text = percent_decode_string("%C3%28".bytes, Component) match
     Err(Utf8(at)) -> s"not UTF-8 at $at"
     _ -> "something else"
 
-print(not_text)
+println(not_text)
 ```
 
 ```output
@@ -197,13 +197,13 @@ import sysl.encoding.{get_u32_be, get_u32_le, put_u16_be, get_u16_be}
 
 var b: []u8 = [0x11, 0x22, 0x33, 0x44]
 
-print(get_u32_be(b).unwrap())
-print(get_u32_le(b).unwrap())
+println(get_u32_be(b).unwrap())
+println(get_u32_le(b).unwrap())
 
 var w: []u8 = [0; 2]
 
-print(put_u16_be(w, 0xbeef))
-print(get_u16_be(w).unwrap())
+println(put_u16_be(w, 0xbeef))
+println(get_u16_be(w).unwrap())
 ```
 
 ```output
@@ -241,10 +241,10 @@ push_u16_be(out, 0x1122)
 push_u32_le(out, 0x11223344)
 push_u64_be(out, 0x1122334455667788)
 
-print(out.len())
-print(out[1], out[2])
-print(out[3], out[6])
-print(out[7], out[14])
+println(out.len())
+println(out[1], out[2])
+println(out[3], out[6])
+println(out[7], out[14])
 ```
 
 ```output
@@ -277,7 +277,7 @@ struct Node
 
 var disk: [16]u8 = [0xff; 16]
 
-print(Node.decode(disk[..]).is_none())
+println(Node.decode(disk[..]).is_none())
 
 disk[0] = 2
 disk[1] = 0
@@ -285,11 +285,11 @@ disk[2] = 1
 
 val n = Node.decode(disk[..]).unwrap()
 
-print(Kind::Image(n.kind), n.open, n.size)
+println(Kind::Image(n.kind), n.open, n.size)
 
 var out: [8]u8 = [0xaa; 8]
 
-print(n.encode(out[..]), out[2], out[3])
+println(n.encode(out[..]), out[2], out[3])
 ```
 
 ```output
@@ -329,7 +329,7 @@ struct Node
 
 val b: [8]u8 = [0; 8]
 
-print(Node.decode(b[..]).is_some())
+println(Node.decode(b[..]).is_some())
 ```
 
 ```error
@@ -351,7 +351,7 @@ struct C
 
 val b: [8]u8 = [0; 8]
 
-print(C.decode(b[..]).is_some())
+println(C.decode(b[..]).is_some())
 ```
 
 ```error
@@ -382,7 +382,7 @@ var f: [14]u8 = [0; 14]
 f[12] = 0x08
 f[13] = 0x06
 
-print(Proto::Image(Eth.decode(f[..]).unwrap().ty))
+println(Proto::Image(Eth.decode(f[..]).unwrap().ty))
 ```
 
 ```output
@@ -402,9 +402,9 @@ import sysl.time.Instant
 var g = rng(1, 1)
 val id = v4(&g)
 
-print(id.version(), id.variant())
-print(parse("00010203-0405-4607-8809-0a0b0c0d0e0f").expect("a uuid").to_string())
-print(v7(Instant(1757000551000 * 1000), &g).version())
+println(id.version(), id.variant())
+println(parse("00010203-0405-4607-8809-0a0b0c0d0e0f").expect("a uuid").to_string())
+println(v7(Instant(1757000551000 * 1000), &g).version())
 ```
 
 ```output
@@ -441,9 +441,9 @@ var raw: [16]u8
 if entropy_from_os(raw[0..<16])
     val id = v4_of(raw)
 
-    print(id.version(), id.variant(), id.to_string().len)
+    println(id.version(), id.variant(), id.to_string().len)
 else
-    print("4 1 36")
+    println("4 1 36")
 ```
 
 ```output
@@ -472,9 +472,9 @@ for.
 ```sysl
 import sysl.encoding.{nil, parse}
 
-print(nil.is_nil(), nil.to_string())
-print(parse("00010203-0405-4607-8809-0A0B0C0D0E0F").is_some())
-print(parse("000102030405460788090a0b0c0d0e0f").is_none())
+println(nil.is_nil(), nil.to_string())
+println(parse("00010203-0405-4607-8809-0A0B0C0D0E0F").is_some())
+println(parse("000102030405460788090a0b0c0d0e0f").is_none())
 ```
 
 ```output

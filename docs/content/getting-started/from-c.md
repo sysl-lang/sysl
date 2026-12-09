@@ -47,7 +47,7 @@ struct Node
 
 var head: &Node = Node(1, None)
 
-print(head.value)
+println(head.value)
 ```
 
 ```output
@@ -78,7 +78,7 @@ buf[1] = 20
 
 var view: []int = buf
 
-print(view.len, view[1])
+println(view.len, view[1])
 ```
 
 ```output
@@ -97,7 +97,7 @@ var a = [1, 2, 3]
 
 zero(a)
 
-print(a[0], a[2], a.len)
+println(a[0], a[2], a.len)
 ```
 
 ```output
@@ -122,7 +122,7 @@ var small: byte = 200
 
 var wide: int = small
 
-print(small +% 100, wide + 100)
+println(small +% 100, wide + 100)
 ```
 
 ```output
@@ -140,7 +140,7 @@ var count: int = 300
 
 var low: byte = count
 
-print(low)
+println(low)
 ```
 
 ```error
@@ -156,7 +156,7 @@ widths, which is open-ended — `u12` and `i5` are valid types.
 ```sysl
 var s = "héllo"
 
-print(s.len, s.chars.count())
+println(s.len, s.chars.count())
 ```
 
 ```output
@@ -182,7 +182,7 @@ area(s: Shape) -> real = s match
     Circle(r)  -> r * r
     Square(a)  -> a * a
 
-print(area(Circle(2)), area(Square(3)))
+println(area(Circle(2)), area(Square(3)))
 ```
 
 ```output
@@ -207,7 +207,7 @@ struct Node
 
 var p: *int = null
 
-print(p == null, sizeof(int), sizeof(Node), alignof(u64))
+println(p == null, sizeof(int), sizeof(Node), alignof(u64))
 ```
 
 ```output
@@ -232,7 +232,7 @@ struct Point
     y: int
 
 var r: &Point = null
-print(r.x)
+println(r.x)
 ```
 
 ```error
@@ -252,7 +252,7 @@ struct Point
 
 var p: &Point = Point(1, 2)
 var q = p + 1
-print(q.x)
+println(q.x)
 ```
 
 ```error

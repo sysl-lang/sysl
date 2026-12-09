@@ -22,7 +22,7 @@ p.register(w.fd().unwrap(), [Writable], 2).unwrap()
 
 val n = p.wait(got[..], Some(millis(1000))).unwrap()
 
-print(n, got[0].token, got[0].writable)
+println(n, got[0].token, got[0].writable)
 ```
 
 ```output
@@ -90,7 +90,7 @@ val (r, w) = pipe().unwrap()
 
 p.register(w.fd().unwrap(), [Writable], 7).unwrap()
 
-print(turn(p), r.fd().is_ok())
+println(turn(p), r.fd().is_ok())
 ```
 
 ```output
@@ -134,13 +134,13 @@ g.write("a".bytes)
 g.flush().unwrap()
 p.register(r.fd().unwrap(), [Readable], 1, Edge).unwrap()
 
-print(p.wait(got[..], Some(millis(1000))))
-print(p.wait(got[..], Some(millis(10))))
+println(p.wait(got[..], Some(millis(1000))))
+println(p.wait(got[..], Some(millis(10))))
 
 g.write("b".bytes)
 g.flush().unwrap()
 
-print(p.wait(got[..], Some(millis(1000))))
+println(p.wait(got[..], Some(millis(1000))))
 ```
 
 ```output
@@ -187,8 +187,8 @@ var got = [Event.none; 4]
 
 p.waker().wake().unwrap()
 
-print(p.wait(got[..], None))
-print(p.wait(got[..], Some(millis(10))))
+println(p.wait(got[..], None))
+println(p.wait(got[..], Some(millis(10))))
 ```
 
 ```output
@@ -222,10 +222,10 @@ p.register(w.fd(), [Readable], 7).unwrap()
 
 for _ in 0..<3 do w.wake().unwrap()
 
-print(p.wait(got[..], None))
-print(got[0].token)
-print(w.drain())
-print(p.wait(got[..], Some(millis(10))))
+println(p.wait(got[..], None))
+println(got[0].token)
+println(w.drain())
+println(p.wait(got[..], Some(millis(10))))
 ```
 
 ```output

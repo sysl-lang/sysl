@@ -16,13 +16,13 @@ import sysl.process.{run, capture}
 import sysl.text.Search
 
 // `true` and `false` are on every hosted system and do exactly what their names say.
-print(run("true").unwrap())
-print(run("false").unwrap())
+println(run("true").unwrap())
+println(run("false").unwrap())
 
 val out = capture("echo", ["hello from a child"]).unwrap()
 
-print(out.text.trim())
-print(out.status.ok())
+println(out.text.trim())
+println(out.status.ok())
 ```
 
 ```output
@@ -50,12 +50,12 @@ a failure of the call.
 import sysl.process.run
 
 run("sysl-no-such-program") match
-    Ok(s) -> print("it ran, and", s)
-    Err(e) -> print("it did not start:", e)
+    Ok(s) -> println("it ran, and", s)
+    Err(e) -> println("it did not start:", e)
 
 run("false") match
-    Ok(s) -> print("it ran, and", s)
-    Err(e) -> print("it did not start:", e)
+    Ok(s) -> println("it ran, and", s)
+    Err(e) -> println("it did not start:", e)
 ```
 
 ```output
@@ -83,7 +83,7 @@ import sysl.text.Search
 // Under a shell this would be three words and a second command. It is one argument.
 val out = capture("echo", ["one; two", "three four"]).unwrap()
 
-print(out.text.trim())
+println(out.text.trim())
 ```
 
 ```output
@@ -101,14 +101,14 @@ program deciding it had waited long enough.
 ```sysl
 import sysl.process.Status
 
-print(Status.Exited(0))
-print(Status.Exited(2))
-print(Status.Signalled(9))
-print(Status.TimedOut)
+println(Status.Exited(0))
+println(Status.Exited(2))
+println(Status.Signalled(9))
+println(Status.TimedOut)
 
-print(Status.Exited(0).ok())
-print(Status.Exited(137) == Status.Signalled(9))
-print(Status.TimedOut == Status.Signalled(9))
+println(Status.Exited(0).ok())
+println(Status.Exited(137) == Status.Signalled(9))
+println(Status.TimedOut == Status.Signalled(9))
 ```
 
 ```output
@@ -143,7 +143,7 @@ import sysl.process.start
 val c = start("sleep", ["5"]).unwrap()
 
 c.kill(9).unwrap()
-print(c.wait().unwrap().status)
+println(c.wait().unwrap().status)
 ```
 
 ```output
@@ -164,7 +164,7 @@ import sysl.text.Search
 
 val out = capture("printenv", ["GREETING"], "", [Var("GREETING", "hello")]).unwrap()
 
-print(out.text.trim())
+println(out.text.trim())
 ```
 
 ```output
@@ -191,7 +191,7 @@ import sysl.text.Search
 
 val out = capture("/usr/bin/env", env = [Var("GREETING", "hello")], inherit_env = false).unwrap()
 
-print(out.text.trim())
+println(out.text.trim())
 ```
 
 ```output
@@ -239,7 +239,7 @@ run("sh", ["-c", "echo second; echo third >&2"], stdout = Stdio.ToFile(log),
     stderr = Stdio.ToFile(log)).unwrap()
 log.close().unwrap()
 
-print(read_text(listing).unwrap().trim())
+println(read_text(listing).unwrap().trim())
 remove_file(listing)
 ```
 
@@ -273,14 +273,14 @@ val names = "process-page-names.txt"
 write_text(names, "pear\napple\nfig\n").unwrap()
 
 // `sort < names`.
-print(capture("sort", stdin = Stdio.FromPath(names)).unwrap().text.trim())
+println(capture("sort", stdin = Stdio.FromPath(names)).unwrap().text.trim())
 
 // The first line read here, the rest by `wc`.
 var f = open(names).unwrap()
 var first: [5]u8 = [0; 5]
 
 f.read(first[..])
-print(capture("wc", ["-l"], stdin = Stdio.FromFile(f)).unwrap().text.trim())
+println(capture("wc", ["-l"], stdin = Stdio.FromFile(f)).unwrap().text.trim())
 f.close().unwrap()
 remove_file(names)
 ```
@@ -315,10 +315,10 @@ val fast = start("sh", ["-c", "echo fast; echo why >&2; exit 3"], stderr = true)
 val f = fast.wait().unwrap()
 val s = slow.wait().unwrap()
 
-print(f.text)
-print(f.status)
-print(f.err)
-print(s.text)
+println(f.text)
+println(f.status)
+println(f.err)
+println(s.text)
 ```
 
 ```output
@@ -336,7 +336,7 @@ slow
 ```sysl
 import sysl.process.start
 
-print(start("no-such-program-anywhere").is_err())
+println(start("no-such-program-anywhere").is_err())
 ```
 
 ```output
@@ -374,11 +374,11 @@ import sysl.text.Search
 
 val quiet = capture("sh", ["-c", "echo why >&2; exit 3"]).unwrap()
 
-print(quiet.status, quiet.err.is_none())
+println(quiet.status, quiet.err.is_none())
 
 val loud = capture("sh", ["-c", "echo why >&2; exit 3"], "", [], true).unwrap()
 
-print(loud.status, loud.err.unwrap().trim(), loud.text == "")
+println(loud.status, loud.err.unwrap().trim(), loud.text == "")
 ```
 
 ```output
@@ -396,8 +396,8 @@ import sysl.process.capture
 
 val asked = capture("true", [], "", [], true).unwrap()
 
-print(asked.err.is_some(), asked.err.unwrap() == "")
-print(capture("true").unwrap().err.is_none())
+println(asked.err.is_some(), asked.err.unwrap() == "")
+println(capture("true").unwrap().err.is_none())
 ```
 
 ```output
@@ -422,8 +422,8 @@ import sysl.text.from_utf8
 
 val o = capture("printf", ["a\\377b"]).unwrap()
 
-print(o.bytes.len, o.bytes[1], o.text == "a\u{FFFD}b")
-print(from_utf8(o.bytes).unwrap_err().offset)
+println(o.bytes.len, o.bytes[1], o.text == "a\u{FFFD}b")
+println(from_utf8(o.bytes).unwrap_err().offset)
 ```
 
 ```output
@@ -443,8 +443,8 @@ val o = Output(Status.Exited(0), "hi", None)
 var raw = [u8(104), 105]
 val p = Output(Status.Exited(0), "hi", None, raw[0..<2])
 
-print(o.text, o.bytes.len, o.err_bytes.is_none())
-print(p.bytes.len)
+println(o.text, o.bytes.len, o.err_bytes.is_none())
+println(p.bytes.len)
 ```
 
 ```output
@@ -469,12 +469,12 @@ import sysl.text.Search
 // A second of sleep, allowed a fifth of one.
 val s = run("sleep", ["1"], "", [], 200).unwrap()
 
-print(s, s.ok())
+println(s, s.ok())
 
 // What a child wrote before it was stopped still comes back.
 val out = capture("sh", ["-c", "echo half; exec sleep 5"], "", [], false, 300).unwrap()
 
-print(out.status, out.text.trim())
+println(out.status, out.text.trim())
 ```
 
 ```output
@@ -526,9 +526,9 @@ for f in [r1, w2]
 
 var back = r2
 
-print(read_all_text(&back).unwrap())
-print(echo.wait().unwrap())
-print(tr.wait().unwrap())
+println(read_all_text(&back).unwrap())
+println(echo.wait().unwrap())
+println(tr.wait().unwrap())
 ```
 
 ```output
@@ -583,8 +583,8 @@ val path = s"/tmp/sysl-process-doc-id-${pid()}.txt"
 
 write_text(path, "mine").unwrap()
 
-print(metadata(path).unwrap().owner == user())
-print(user() == real_user(), group() == real_group())
+println(metadata(path).unwrap().owner == user())
+println(user() == real_user(), group() == real_group())
 
 remove_file(path).unwrap()
 ```
@@ -620,9 +620,9 @@ set_user(1000)?
 import sysl.fs.IoError
 import sysl.process.{user, user_name}
 
-print(user_name(0).unwrap())
-print(user_name(user()).unwrap().len > 0)
-print(user_name(4_000_000_001).unwrap_err() == IoError.NotFound)
+println(user_name(0).unwrap())
+println(user_name(user()).unwrap().len > 0)
+println(user_name(4_000_000_001).unwrap_err() == IoError.NotFound)
 ```
 
 ```output
@@ -644,12 +644,12 @@ than a first guess holds is still answered.
 import sysl.fs.IoError
 import sysl.process.{group, group_id, group_name, user, user_id, user_name}
 
-print(user_id("root").unwrap())
-print(user_id(user_name(user()).unwrap()).unwrap() == user())
-print(group_id(group_name(group()).unwrap()).unwrap() == group())
-print(group_id(group_name(0).unwrap()).unwrap())
-print(user_id("no-such-user-here").unwrap_err() == IoError.NotFound)
-print(group_name(4_000_000_001).unwrap_err() == IoError.NotFound)
+println(user_id("root").unwrap())
+println(user_id(user_name(user()).unwrap()).unwrap() == user())
+println(group_id(group_name(group()).unwrap()).unwrap() == group())
+println(group_id(group_name(0).unwrap()).unwrap())
+println(user_id("no-such-user-here").unwrap_err() == IoError.NotFound)
+println(group_name(4_000_000_001).unwrap_err() == IoError.NotFound)
 ```
 
 ```output
@@ -673,8 +673,8 @@ import sysl.process.{pid, resident_bytes, total_memory}
 
 val own = resident_bytes(int(pid())).unwrap()
 
-print(own > 0, total_memory().unwrap() >= own)
-print(resident_bytes(0).is_err())
+println(own > 0, total_memory().unwrap() >= own)
+println(resident_bytes(0).is_err())
 ```
 
 ```output
@@ -701,12 +701,12 @@ import sysl.time.whole_millis
 val s = spawn("sh", ["-c", "yes > /dev/null & p=$!; sleep 0.2; kill $p; wait"]).unwrap()
 val (status, cost) = s.wait_usage().unwrap()
 
-print(status)
-print(whole_millis(cost.cpu()) > 50, cost.peak_resident > 0)
+println(status)
+println(whole_millis(cost.cpu()) > 50, cost.peak_resident > 0)
 
 val (slept, idle) = spawn("sleep", ["0.1"]).unwrap().wait_usage().unwrap()
 
-print(slept, whole_millis(idle.cpu()) < 50)
+println(slept, whole_millis(idle.cpu()) < 50)
 ```
 
 ```output
@@ -730,8 +730,8 @@ import sysl.process.spawn
 
 val s = spawn("true").unwrap()
 
-print(s.wait().unwrap())
-print(s.wait_usage().unwrap_err() == IoError.Other(10))
+println(s.wait().unwrap())
+println(s.wait_usage().unwrap_err() == IoError.Other(10))
 ```
 
 ```output
@@ -755,15 +755,15 @@ import sysl.slices.contains
 val job = spawn("sleep", ["5"], group = Group.New).unwrap()
 val id = job.pid()
 
-print(contains(children(int(pid())).unwrap().view(), id))
-print(group_members(job.group()).unwrap().len())
+println(contains(children(int(pid())).unwrap().view(), id))
+println(group_members(job.group()).unwrap().len())
 
 job.kill(9).unwrap()
 job.detach()
 wait_pid(id).unwrap()
 
-print(group_members(id).unwrap().len())
-print(children(0).is_err())
+println(group_members(id).unwrap().len())
+println(children(0).is_err())
 ```
 
 ```output
@@ -790,11 +790,11 @@ a wrapper that sets something up and then becomes its target needs. `program`, `
 ```sysl
 import sysl.process.exec
 
-print("about to become echo")
+println("about to become echo")
 
 val e = exec("echo", ["now I am echo"])
 
-print("still here:", e)
+println("still here:", e)
 ```
 
 ```output
@@ -813,8 +813,8 @@ program goes on exactly as it was:
 ```sysl
 import sysl.process.exec
 
-print(exec("sysl-no-such-program"))
-print("and this program carries on")
+println(exec("sysl-no-such-program"))
+println("and this program carries on")
 ```
 
 ```output
@@ -840,7 +840,7 @@ is stopped and reaped. **The child ends with `exit_now`**:
 ```sysl
 import sysl.process.{InChild, InParent, exit_now, fork}
 
-print("before the fork")
+println("before the fork")
 
 val squares = [1, 4, 9, 16]
 
@@ -851,9 +851,9 @@ fork().unwrap() match
         for s in squares
             sum += s
 
-        print("the child adds up", sum)
+        println("the child adds up", sum)
         exit_now(3)
-    InParent(child) -> print("the child", child.wait().unwrap())
+    InParent(child) -> println("the child", child.wait().unwrap())
 ```
 
 ```output
@@ -892,8 +892,8 @@ fork().unwrap() match
 
         var back = r
 
-        print(read_all_text(&back).unwrap())
-        print(child.wait().unwrap())
+        println(read_all_text(&back).unwrap())
+        println(child.wait().unwrap())
 ```
 
 ```output
@@ -933,8 +933,8 @@ import sysl.text.Search
 val job = spawn("sleep", ["5"], group = Group.New).unwrap()
 val stage = capture("sh", ["-c", "ps -o pgid= -p $$"], group = Group.Join(job.group())).unwrap()
 
-print(job.group() != process_group())
-print(stage.text.trim() == s"${job.group()}")
+println(job.group() != process_group())
+println(stage.text.trim() == s"${job.group()}")
 
 job.kill(9).unwrap()
 ```
@@ -970,8 +970,8 @@ is refused before anything starts, as is a `Join` of a number that is not above 
 ```sysl
 import sysl.process.{Group, run}
 
-print(run("true", foreground = true).unwrap_err().code())
-print(run("true", group = Group.Join(0)).unwrap_err().code())
+println(run("true", foreground = true).unwrap_err().code())
+println(run("true", group = Group.Join(0)).unwrap_err().code())
 ```
 
 ```output
@@ -995,8 +995,8 @@ import sysl.text.Search
 
 ignore(INT).unwrap()
 
-print(run("sh", ["-c", "kill -INT $$"], group = Group.New).unwrap() == Status.Signalled(INT))
-print(capture("sh", ["-c", "kill -INT $$; echo survived"]).unwrap().text.trim())
+println(run("sh", ["-c", "kill -INT $$"], group = Group.New).unwrap() == Status.Signalled(INT))
+println(capture("sh", ["-c", "kill -INT $$; echo survived"]).unwrap().text.trim())
 ```
 
 ```output
@@ -1018,7 +1018,7 @@ import sysl.time.*
 
 val job = spawn("sleep", ["0.2"], group = Group.New).unwrap()
 
-print(job.try_wait().unwrap().is_none())
+println(job.try_wait().unwrap().is_none())
 
 var ended = job.try_wait().unwrap()
 
@@ -1026,8 +1026,8 @@ while ended.is_none()
     sleep(10.ms)
     ended = job.try_wait().unwrap()
 
-print(ended.unwrap())
-print(job.wait().unwrap() == ended.unwrap())
+println(ended.unwrap())
+println(job.wait().unwrap() == ended.unwrap())
 ```
 
 ```output
@@ -1050,7 +1050,7 @@ set_process_group().unwrap()
 
 val me = capture("sh", ["-c", "ps -o ppid= -p $$"]).unwrap().text.trim()
 
-print(me == s"${process_group()}")
+println(me == s"${process_group()}")
 ```
 
 ```output
@@ -1070,7 +1070,7 @@ import sysl.process.{new_session, set_process_group}
 
 set_process_group().unwrap()
 
-print(new_session().unwrap_err() == IoError.NotPermitted)
+println(new_session().unwrap_err() == IoError.NotPermitted)
 ```
 
 ```output

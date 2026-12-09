@@ -32,9 +32,9 @@ wherever one is:
 ```sysl
 var a = [2, 4, 6]
 
-print(for all i in 0..<3 do a[i] % 2 == 0)
-print(for some k in 0..<3 do a[k] > 5)
-print(for some k in 0..<3 do a[k] > 9)
+println(for all i in 0..<3 do a[i] % 2 == 0)
+println(for some k in 0..<3 do a[k] > 5)
+println(for some k in 0..<3 do a[k] > 9)
 ```
 
 ```output
@@ -47,7 +47,7 @@ false
 only when a name follows. So a loop over a variable called `all` is still a loop:
 
 ```sysl
-for all in 0..<3 do print(all)
+for all in 0..<3 do println(all)
 ```
 
 ```output
@@ -63,7 +63,7 @@ quantifies over the conjunction. Written as the second arm of a chain, a quantif
 ```sysl
 var a = [2, 4, 6]
 
-print(a[0] == 2 && (for all i in 0..<3 do a[i] > 0))
+println(a[0] == 2 && (for all i in 0..<3 do a[i] > 0))
 ```
 
 ```output
@@ -76,12 +76,12 @@ breaks every proof that reasons about the first iteration of anything. A range w
 wrong way round is empty too, which is what `for all i in 0..<n - 1` needs when `n` is zero:
 
 ```sysl
-print(for all i in 0..<0 do false)
-print(for some i in 0..<0 do true)
+println(for all i in 0..<0 do false)
+println(for some i in 0..<0 do true)
 
 var n = 0
 
-print(for all i in 0..<n - 1 do false)
+println(for all i in 0..<n - 1 do false)
 ```
 
 ```output
@@ -113,7 +113,7 @@ sum_to(n: int) -> int
 
     s
 
-print(sum_to(5))
+println(sum_to(5))
 ```
 
 ```output
@@ -138,7 +138,7 @@ spins()
         if i == 3 then i -= 1
         else i += 1
 
-    print(i)
+    println(i)
 ```
 
 The measure is not required to be non-negative. A strictly decreasing integer unbounded below still
@@ -154,7 +154,7 @@ f() -> int
 
     invariant + variant
 
-print(f())
+println(f())
 ```
 
 ```output
@@ -189,7 +189,7 @@ gcd(a: int, b: int) -> int
     if b == 0 then a
     else gcd(b, a % b)
 
-print(gcd(48, 18))
+println(gcd(48, 18))
 ```
 
 ```output
@@ -215,7 +215,7 @@ walk(n: int, acc: int) -> int
     if n == 0 then acc
     else walk(n - 1, acc + n)
 
-print(walk(4, 0))
+println(walk(4, 0))
 ```
 
 ```output
@@ -241,7 +241,7 @@ fact(n: int) -> int
     if n <= 1 then 1
     else n * fact(n - 1)
 
-print(square(7), fact(5))
+println(square(7), fact(5))
 ```
 
 ```output
@@ -278,7 +278,7 @@ sum(a: [4]int) -> int
 
 var xs = [1, 2, 3, 4]
 
-print(sum(xs))
+println(sum(xs))
 ```
 
 ```output
@@ -295,7 +295,7 @@ allocation. Two annotations for two questions:
 @pure
 shout(s: string) -> string = s + "!"
 
-print(shout("hi"))
+println(shout("hi"))
 ```
 
 ```output
@@ -310,7 +310,7 @@ f(p: *int) -> int
     *p = 5
     1
 
-print(f(null))
+println(f(null))
 ```
 
 ```error
@@ -322,10 +322,10 @@ So is I/O, which is the same rule reaching a call rather than a store:
 ```sysl
 @pure
 f(x: int) -> int
-    print(x)
+    println(x)
     x
 
-print(f(1))
+println(f(1))
 ```
 
 ```error
@@ -353,7 +353,7 @@ bump()
 
 bump()
 bump()
-print(count)
+println(count)
 ```
 
 ```output
@@ -387,7 +387,7 @@ bump()
 bump()
 bump()
 bump()
-print(count)
+println(count)
 ```
 
 ```output
@@ -458,8 +458,8 @@ insertion(a: []int, n: int) -> int
 
 var xs = [5, 2, 9, 1, 7]
 
-print(insertion(xs, 5))
-print(xs[0], xs[1], xs[2], xs[3], xs[4])
+println(insertion(xs, 5))
+println(xs[0], xs[1], xs[2], xs[3], xs[4])
 ```
 
 ```output
@@ -489,7 +489,7 @@ f(n: int) -> int
     require positive(n)
     n
 
-print(f(3))
+println(f(3))
 ```
 
 ```output
@@ -502,7 +502,7 @@ Calling a ghost function from code that runs is refused:
 @ghost
 positive(n: int) -> bool = n > 0
 
-print(positive(1))
+println(positive(1))
 ```
 
 ```error
@@ -563,7 +563,7 @@ struct Seq[T]
 
 var s = Seq([1, 2, 3], 2)
 
-print(s.at(1))
+println(s.at(1))
 ```
 
 ```output
@@ -601,7 +601,7 @@ struct Window
 
 var w = Window([10, 20, 30, 40], 1, 3)
 
-print(w.at(0), w.at(1), w.at(2))
+println(w.at(0), w.at(1), w.at(2))
 ```
 
 ```output
@@ -641,7 +641,7 @@ gcd(a: int, b: int) -> int
     if b == 0 then a
     else gcd(b, a % b)
 
-print(gcd(48, 18))
+println(gcd(48, 18))
 ```
 
 ```output
@@ -752,7 +752,7 @@ struct Range
 var r = Range(2, 5)
 
 r.grow(3)
-print(r.lo, r.hi)
+println(r.lo, r.hi)
 ```
 
 ```output
@@ -801,7 +801,7 @@ struct Rate
 
     mean(self) -> int = self.total / self.count
 
-print(Rate(12, 4).mean())
+println(Rate(12, 4).mean())
 ```
 
 ```output

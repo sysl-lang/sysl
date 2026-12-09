@@ -91,11 +91,11 @@ main()
     ages.put("alan", 41)
     ages.put("ada", 37)
 
-    print(ages.len())
-    print(ages.get("ada"))
-    print(ages.get("grace"))
-    print(ages.get_or("grace", 0))
-    print(ages.remove("alan"), ages.remove("alan"))
+    println(ages.len())
+    println(ages.get("ada"))
+    println(ages.get("grace"))
+    println(ages.get_or("grace", 0))
+    println(ages.remove("alan"), ages.remove("alan"))
 ```
 
 ```output
@@ -124,8 +124,8 @@ main()
         counts.upsert(word, 0, _ + 1)
         totals.upsert(word, 0, _ + n)
 
-    print(counts.get("ada"), counts.get("alan"))
-    print(totals.get("ada"), totals.get("alan"))
+    println(counts.get("ada"), counts.get("alan"))
+    println(totals.get("ada"), totals.get("alan"))
 ```
 
 ```output
@@ -155,7 +155,7 @@ val alias = counts
 alias.put("a", 1)
 note(counts)
 
-print(counts.len(), counts.get("a"), counts.get("seen"))
+println(counts.len(), counts.get("a"), counts.get("seen"))
 ```
 
 ```output
@@ -190,14 +190,14 @@ struct Scope
 
 val s: *Scope = ptr_cast(c_calloc(1, sizeof(Scope)))
 
-print(s.names.len(), s.names.get("x"), s.pending.pop_front())
+println(s.names.len(), s.names.get("x"), s.pending.pop_front())
 
 s.names = map()
 s.names.put("x", 1)
-print(s.names.get("x"))
+println(s.names.get("x"))
 
 s.names.release()
-print(s.names.len())
+println(s.names.len())
 ```
 
 ```output
@@ -221,15 +221,15 @@ import sysl.container.{Map, map}
 
 var m: Map[string, int] = map()
 
-print(m.capacity(), m.len())
+println(m.capacity(), m.len())
 
 m.put("k", 1)
 
-print(m.capacity(), m.get("k"))
+println(m.capacity(), m.get("k"))
 
 m.clear()
 
-print(m.capacity())
+println(m.capacity())
 ```
 
 ```output
@@ -254,7 +254,7 @@ asked once, before the first turn:
 
 ```sysl
 for (name, age) in ages
-    print(name, age)
+    println(name, age)
 ```
 
 Each cursor is an [`Iterate`](/library/iter/), so it starts a lazy chain — `m.walk().map(p -> p.1).sum()`
@@ -283,10 +283,10 @@ main()
 
     for n in [3, 1, 4, 1, 5, 9, 2, 6, 5, 3]
         if seen.add(n)
-            print("first time:", n)
+            println("first time:", n)
 
-    print("distinct:", seen.len())
-    print("shared:", intersection(seen, set_of([1, 2, 7])).len())
+    println("distinct:", seen.len())
+    println("shared:", intersection(seen, set_of([1, 2, 7])).len())
 ```
 
 ```output
@@ -329,7 +329,7 @@ main()
         work.pop_front() match
             None -> break
             Some(job) ->
-                print("doing", job)
+                println("doing", job)
 
                 if job < 2 then work.push_back(job + 10)
 ```
@@ -365,7 +365,7 @@ main()
     loop
         due.pop() match
             None -> break
-            Some(job) -> print(job.0, job.1)
+            Some(job) -> println(job.0, job.1)
 ```
 
 ```output
@@ -397,13 +397,13 @@ main()
     val f = outer.prepend("y")
     val g = outer.prepend("z")
 
-    print(outer.len(), f.len(), g.len())
+    println(outer.len(), f.len(), g.len())
 
     for name in f
-        print("f:", name)
+        println("f:", name)
 
     for name in g
-        print("g:", name)
+        println("g:", name)
 ```
 
 ```output
@@ -455,12 +455,12 @@ main()
     val v = pvec_of([10, 20, 30])
     val w = v.set(1, 99).push(40)
 
-    print(v, w)
-    print(v.len(), w.len(), w[1], w.get(9))
+    println(v, w)
+    println(v.len(), w.len(), w[1], w.get(9))
 
     w.pop() match
-        Some((shorter, last)) -> print(shorter, last)
-        None -> print("empty")
+        Some((shorter, last)) -> println(shorter, last)
+        None -> println("empty")
 ```
 
 ```output
@@ -496,7 +496,7 @@ main()
 
     for i in 0..<5 do w.push_mut(i)
     w.set_mut(0, -1)
-    print(kept.len(), kept[0], w.len(), w[0], w[104])
+    println(kept.len(), kept[0], w.len(), w[0], w[104])
 ```
 
 ```output
@@ -525,10 +525,10 @@ main()
         var mine = snap
 
         mine.set_mut(0, 5000)
-        print(mine[0], snap[0])
+        println(mine[0], snap[0])
         a.join() + b.join())
 
-    print(total)
+    println(total)
 ```
 
 ```output
@@ -547,7 +547,7 @@ struct Cell
 main()
     val v: PVec[&Cell, sync] = pvec()
 
-    print(v.len())
+    println(v.len())
 ```
 
 ```error
@@ -567,8 +567,8 @@ main()
     val v: PVec[int] = (0..<6).map((x) -> x * x).collect()
     val back: PVec[int] = v.iter().rev().collect()
 
-    print(v, back, v.slice(0, 3), v.slice(2, 4).concat(back.slice(0, 1)))
-    print(v == v.set(0, 0), v == v.set(0, 1), v.hash() == [0, 1, 4, 9, 16, 25][..].hash())
+    println(v, back, v.slice(0, 3), v.slice(2, 4).concat(back.slice(0, 1)))
+    println(v == v.set(0, 0), v == v.set(0, 1), v.hash() == [0, 1, 4, 9, 16, 25][..].hash())
 ```
 
 ```output
@@ -607,9 +607,9 @@ leaf.keys.push("pear")
 leaf.keys.insert(0, "apple")
 leaf.kids.push(7)
 
-print(leaf.keys.len(), leaf.keys.is_full(), leaf.kids.capacity())
-print(leaf.keys.try_push("plum"))
-print(leaf.keys.remove(0), leaf.keys[0], leaf.keys.pop(), leaf.keys.pop())
+println(leaf.keys.len(), leaf.keys.is_full(), leaf.kids.capacity())
+println(leaf.keys.try_push("plum"))
+println(leaf.keys.remove(0), leaf.keys[0], leaf.keys.pop(), leaf.keys.pop())
 ```
 
 ```output
@@ -653,7 +653,7 @@ struct Res
     n: int
 
 impl Drop for Res
-    drop(self) = print("closed", self.n)
+    drop(self) = println("closed", self.n)
 
 run()
     var open = inline[&Res, 4]()
@@ -661,8 +661,8 @@ run()
     open.push(Res(1))
     open.push(Res(2))
     open.push(Res(3))
-    print("removed", open.remove(1).n)
-    print("leaving with", open.len())
+    println("removed", open.remove(1).n)
+    println("leaving with", open.len())
 
 run()
 ```

@@ -17,9 +17,9 @@ import sysl.buf.Buf
 val xs = [3, 1, 4, 1, 5, 9, 2, 6]
 val big: Buf[int] = xs[..].iter().filter(x -> x > 2).map(x -> x * 10).collect()
 
-print(big)
-print((1..10).filter(x -> x % 3 == 0).sum())
-print(xs[..].iter().enumerate().find(p -> p.1 > 4))
+println(big)
+println((1..10).filter(x -> x % 3 == 0).sum())
+println(xs[..].iter().enumerate().find(p -> p.1 > 4))
 ```
 
 ```output
@@ -48,8 +48,8 @@ b.push(2)
 val arr = [10, 20, 30]
 val l: List[int] = list_of(arr[..])
 
-print(b.iter().map(x -> x + 1).sum(), arr[..].iter().count(), l.walk().max())
-print((0..<5).map(x -> x * x).last())
+println(b.iter().map(x -> x + 1).sum(), arr[..].iter().count(), l.walk().max())
+println((0..<5).map(x -> x * x).last())
 ```
 
 ```output
@@ -95,9 +95,9 @@ val pairs: Buf[(int, int)] = a.iter().zip(10..<13).collect()
 val skipped: Buf[int] = a.iter().skip_while(x -> x < 3).step_by(2).collect()
 var p = a.iter().peekable()
 
-print(pairs, skipped)
-print(p.peek(), p.next(), p.next())
-print((1..3).flat_map(n -> (0..<n)).count())
+println(pairs, skipped)
+println(p.peek(), p.next(), p.next())
+println((1..3).flat_map(n -> (0..<n)).count())
 ```
 
 ```output
@@ -107,7 +107,7 @@ Some(1) Some(1) Some(2)
 ```
 
 ```sysl
-print((0..<3).step_by(0).count())
+println((0..<3).step_by(0).count())
 ```
 
 ```output trap
@@ -122,8 +122,8 @@ val c = (0..<100).map(x ->
     calls += 1
     x * 2)
 
-print(calls)
-print(c.take(3).sum(), calls)
+println(calls)
+println(c.take(3).sum(), calls)
 ```
 
 ```output
@@ -154,9 +154,9 @@ still where it was.
 val ps = [(1, 'a'), (0, 'b'), (1, 'c'), (0, 'd')][..]
 val c = (1..4).map(x -> x * x)
 
-print(ps.iter().min_by_key(p -> p.0), ps.iter().max_by_key(p -> p.0))
-print(c.count(), c.sum(), (0..<0).sum())
-print((1..3).eq_iter([1, 2, 3][..].iter()), [1, 1, 2][..].iter().is_sorted())
+println(ps.iter().min_by_key(p -> p.0), ps.iter().max_by_key(p -> p.0))
+println(c.count(), c.sum(), (0..<0).sum())
+println((1..3).eq_iter([1, 2, 3][..].iter()), [1, 1, 2][..].iter().is_sorted())
 ```
 
 ```output
@@ -194,12 +194,12 @@ import sysl.buf.Buf
 val a = [1, 2, 2, 4, 6][..]
 val b = [2, 3, 4, 4][..]
 
-print(a.iter().merge(b.iter()).collect[Buf[int]]())
-print(a.iter().union(b.iter()).collect[Buf[int]]())
-print(a.iter().intersection(b.iter()).collect[Buf[int]]())
-print(a.iter().difference(b.iter()).collect[Buf[int]]())
-print(a.iter().symmetric_difference(b.iter()).collect[Buf[int]]())
-print((1..2).is_subset(a.iter()), (2..4).is_subset(a.iter()))
+println(a.iter().merge(b.iter()).collect[Buf[int]]())
+println(a.iter().union(b.iter()).collect[Buf[int]]())
+println(a.iter().intersection(b.iter()).collect[Buf[int]]())
+println(a.iter().difference(b.iter()).collect[Buf[int]]())
+println(a.iter().symmetric_difference(b.iter()).collect[Buf[int]]())
+println((1..2).is_subset(a.iter()), (2..4).is_subset(a.iter()))
 ```
 
 ```output
@@ -216,8 +216,8 @@ on any walk it drops only repeats that sit next to each other. The answers are t
 a chain goes on from them:
 
 ```sysl
-print((0..<10).filter(x -> x % 2 == 0).union((0..<10).filter(x -> x % 3 == 0)).count())
-print([1, 1, 2, 1, 1][..].iter().dedup().sum(), [4, 4, 4][..].iter().dedup().count())
+println((0..<10).filter(x -> x % 2 == 0).union((0..<10).filter(x -> x % 3 == 0)).count())
+println([1, 1, 2, 1, 1][..].iter().dedup().sum(), [4, 4, 4][..].iter().dedup().count())
 ```
 
 ```output
@@ -242,9 +242,9 @@ import sysl.buf.Buf
 val back: Buf[int] = [1, 2, 3][..].iter().map(x -> x * 10).rev().collect()
 var r = 1..5
 
-print(back)
-print(r.next(), r.next_back(), r.next(), r.next_back(), r.next(), r.next())
-print([1, 4, 2, 4][..].iter().rposition(x -> x == 4), (250u8..255).rev().nth(0))
+println(back)
+println(r.next(), r.next_back(), r.next(), r.next_back(), r.next(), r.next())
+println([1, 4, 2, 4][..].iter().rposition(x -> x == 4), (250u8..255).rev().nth(0))
 ```
 
 ```output
@@ -271,7 +271,7 @@ val m: Map[string, int] = words.iter().enumerate().map(p -> (p.1, int(p.0))).col
 var h: Heap[int] = (1..4).rev().collect()
 val t: string = "héllo".chars.filter(c -> c != 'l').collect()
 
-print(s.len(), m.get("b"), h.pop(), t)
+println(s.len(), m.get("b"), h.pop(), t)
 ```
 
 ```output
@@ -284,7 +284,7 @@ print(s.len(), m.get("b"), h.pop(), t)
 ```sysl
 val squares: []int = (1..5).map(x -> x * x).collect()
 
-print(squares, squares.len)
+println(squares, squares.len)
 ```
 
 ```output
@@ -303,7 +303,7 @@ var k = 1
 val c = (1..<3).map(x -> x * k)
 
 k = 101
-print(c.sum())
+println(c.sum())
 ```
 
 ```output
@@ -319,7 +319,7 @@ scaled(n: int, k: int) -> MapIter[Range[int], &Fn(int) -> int, int]
 
     (0..<n).map(f)
 
-print(scaled(4, 5).sum(), scaled(3, 2).zip(0..<9).count())
+println(scaled(4, 5).sum(), scaled(3, 2).zip(0..<9).count())
 ```
 
 ```output
@@ -344,7 +344,7 @@ cursor it points at.
 var r = 0..<6
 val o: *Iterate[int] = &r
 
-print(o.take(2).sum(), o.sum())
+println(o.take(2).sum(), o.sum())
 ```
 
 ```output

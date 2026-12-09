@@ -53,7 +53,7 @@ The program that file holds is the two indented lines, and it is an ordinary sys
 ```sysl
 half(n: int) -> int = n / 2
 
-print(half(9))
+println(half(9))
 ```
 
 ```output
@@ -109,7 +109,7 @@ Lines three, four and six of that file are indented more than four columns and n
 each continues the paragraph begun on line one. The program is its last line.
 
 ```sysl
-print(6 + 6 / 2 + 6 / 3)
+println(6 + 6 / 2 + 6 / 3)
 ```
 
 ```output
@@ -195,7 +195,7 @@ var total = 0
 
 for n in 1..4 do total += n
 
-print(total)
+println(total)
 ```
 
 ```output
@@ -235,7 +235,7 @@ var steps = 0
 
 for n in 1..3 do steps += 1
 
-print(steps)
+println(steps)
 ```
 
 ```output
@@ -314,7 +314,7 @@ and no library, so a package's documentation can be rendered on a machine that c
 
 var x = 1 /* and may sit inside a line */ + 2
 
-print(x)
+println(x)
 ```
 
 ```output
@@ -328,7 +328,7 @@ comment out a block of code that already contains comments, which C does not all
 
 ```sysl
 /* commented out, /* including this */ and on to here */
-print(1)
+println(1)
 ```
 
 ```output
@@ -372,7 +372,7 @@ the diagnostic is about a quote in what was meant to be a sentence.
 // matches "**/*.sysl" at any depth
 f() -> int = 1
 
-print(f())
+println(f())
 ```
 
 ```output
@@ -398,7 +398,7 @@ reads to generate an API reference.
  */
 first(xs: []const int) -> int = xs[0]
 
-print(first([7, 8, 9]))
+println(first([7, 8, 9]))
 ```
 
 ```output
@@ -426,7 +426,7 @@ layout, since `@test` and `@export` are written directly above what they annotat
 // An implementation note, which is not part of the documentation.
 twice(n: int) -> int = n * 2
 
-print(twice(21))
+println(twice(21))
 ```
 
 ```output
@@ -481,7 +481,7 @@ declaration does not have is refused:
  */
 add(a: int, b: int) -> int = a + b
 
-print(add(1, 2))
+println(add(1, 2))
 ```
 
 ```error
@@ -528,7 +528,7 @@ val año = 2026
 struct Círculo
     radio: real
 
-print(año, área(3, 4), Círculo(2).radio)
+println(año, área(3, 4), Círculo(2).radio)
 ```
 ```output
 2026 12 2
@@ -590,7 +590,7 @@ quoted form:
 ```sysl
 match() -> int = 1
 
-print(1)
+println(1)
 ```
 ```error
 'match' is a reserved word, so it cannot stand as a function's name — write it '`match`'
@@ -604,7 +604,7 @@ The same holds for a name the ordinary grammar can also write, so the two spelli
 ```sysl
 var café = 3
 `café` += 1
-print(café)
+println(café)
 ```
 ```output
 4
@@ -657,11 +657,11 @@ struct Token
 
 var t = Token(3, Kind.type)
 t.type += 1
-print(t.type, t.loop(), t.`loop`())
-print(t.kind match
+println(t.type, t.loop(), t.`loop`())
+println(t.kind match
     Kind.type -> "type"
     Kind.match -> "match")
-print(1.compare(2).then(Order.Greater))
+println(1.compare(2).then(Order.Greater))
 ```
 ```output
 4 8 8
@@ -703,7 +703,7 @@ struct Cell
 
 var set = Cell(3)
 
-print(set.get)
+println(set.get)
 ```
 
 ```output
@@ -766,8 +766,8 @@ in the place where the argument would have been written:
 ```sysl
 where(line: int = __LINE__) -> int = line
 
-print(where())
-print(where())
+println(where())
+println(where())
 ```
 
 ```output
@@ -797,7 +797,7 @@ manifest says `version = "1.4.0"`, this prints `mytool 1.4.0`. A block on this p
 with no manifest, so here it is refused, as described at the end of this section:
 
 ```sysl
-print("mytool ", __VERSION__)
+println("mytool ", __VERSION__)
 ```
 
 ```error
@@ -833,7 +833,7 @@ section:
 
 ```sysl
 logcat(msg: string, tag: string = __NAME__)
-    print("[", tag, "] ", msg)
+    println("[", tag, "] ", msg)
 
 logcat("started")
 ```
@@ -856,7 +856,7 @@ lands where `__NAME__` is read, so a `const` initialized with it is refused at t
 
 ```sysl
 const TAG = __NAME__
-print(TAG)
+println(TAG)
 ```
 
 ```error
@@ -886,7 +886,7 @@ var bin = 0b1010_1010
 var oct = 0o755
 var suffixed = 42u16
 
-print(dec, hex, bin, oct, suffixed)
+println(dec, hex, bin, oct, suffixed)
 ```
 
 ```output
@@ -910,7 +910,7 @@ its value exactly:
 val r: real = 2
 val h: f32 = 0.75
 
-print(r / 4, 3 * h, h + 1, r < 3)
+println(r / 4, 3 * h, h + 1, r < 3)
 ```
 
 ```output
@@ -941,7 +941,7 @@ var f1 = 3.14
 var f2 = 2.5e3
 var f3 = 1e-3
 
-print(f1, f2, f3)
+println(f1, f2, f3)
 ```
 
 ```output
@@ -958,7 +958,7 @@ float its position expects](#integers), at any width that holds it exactly.
 val one: f16 = 1
 val big: f32 = 16777216
 
-print(one / 4, big)
+println(one / 4, big)
 ```
 
 ```output
@@ -976,7 +976,7 @@ val ln2_hi = 0x1.62e42fefa39efp-1
 val pi = 0x1.921fb54442d18p1
 val third: f32 = 0x1.555556p-2
 
-print(0x1.8p3, 0x1p-2, pi, ln2_hi.bits() == 0x3fe62e42fefa39ef, third.bits() == 0x3eaaaaab)
+println(0x1.8p3, 0x1p-2, pi, ln2_hi.bits() == 0x3fe62e42fefa39ef, third.bits() == 0x3eaaaaab)
 ```
 
 ```output
@@ -1021,7 +1021,7 @@ const AFTER_ONE = next_up(1)
 
 val TABLE = [0x1.62e42fefa39efp-1, real.from_bits(0x3c7abc9e3b39803f)]
 
-print(LN2_HI == TABLE[0], ONE_BITS == 0x3f800000, AFTER_ONE.bits() == 0x3ff0000000000001)
+println(LN2_HI == TABLE[0], ONE_BITS == 0x3f800000, AFTER_ONE.bits() == 0x3ff0000000000001)
 ```
 
 ```output
@@ -1058,7 +1058,7 @@ var nl = '\n'
 var bs = '\b'
 var uni = '\u{1F600}'
 
-print(int(ch), int(nl), int(bs), int(uni))
+println(int(ch), int(nl), int(bs), int(uni))
 ```
 
 ```output
@@ -1089,7 +1089,7 @@ character above that is written `\u{...}`; bytes that are not text are written i
 [byte string](#byte-strings), whose `\xNN` reaches `\xFF`:
 
 ```sysl
-print("tab\x09here".len, '\x41', "\x41B")
+println("tab\x09here".len, '\x41', "\x41B")
 ```
 
 ```output
@@ -1154,7 +1154,7 @@ for b in "a,b;c".bytes
 
 out.push('o')
 out.push('\n')
-print(sep, fields, digit('7'), digit('x'), out.len(), out[1])
+println(sep, fields, digit('7'), digit('x'), out.len(), out[1])
 ```
 
 ```output
@@ -1171,7 +1171,7 @@ than truncated. Write a string for its bytes, or `u8(0x..)` for one byte by numb
 ```sysl
 val b: u8 = 'é'
 
-print(b)
+println(b)
 ```
 
 ```error
@@ -1187,7 +1187,7 @@ literal is not one:
 ```sysl
 val x: i8 = 'a'
 
-print(x)
+println(x)
 ```
 
 ```error
@@ -1201,7 +1201,7 @@ variable may be any code point, so it needs an explicit conversion, which keeps 
 val c = 'a'
 val b: u8 = c
 
-print(b)
+println(b)
 ```
 
 ```error
@@ -1253,7 +1253,7 @@ val program = raw"""
     }
     """
 
-print(program)
+println(program)
 ```
 
 ```output
@@ -1279,7 +1279,7 @@ protocol bytes — the data a [`string`](/reference/strings/#bytes-that-are-not-
 val raw = b"a\xFFb\x00"
 val mixed = b"\x41\u{e9}é"
 
-print(raw.len, raw[1], raw[3], mixed.len, mixed[1], mixed[3])
+println(raw.len, raw[1], raw[3], mixed.len, mixed[1], mixed[3])
 ```
 
 ```output
@@ -1307,7 +1307,7 @@ two of them joined are constant data still, so a long constant may be written in
 ```sysl
 val magic = b"\x7fELF" + b"\x02\x01"
 
-print(magic.len, magic[4])
+println(magic.len, magic[4])
 ```
 
 ```output
@@ -1380,7 +1380,7 @@ count(n: int) -> int
 
     total
 
-print(count(4))
+println(count(4))
 ```
 
 ```output
@@ -1397,8 +1397,8 @@ margins:
 ```sysl
 check(n: int)
     if n > 0
-        print("positive")
-      print("checked")
+        println("positive")
+      println("checked")
 ```
 
 ```error
@@ -1424,7 +1424,7 @@ sign(n: int) -> string
 
     word
 
-print(sign(-3), sign(0), sign(5))
+println(sign(-3), sign(0), sign(5))
 ```
 
 ```output
@@ -1455,7 +1455,7 @@ sign(n: int) -> string
 twice(c: bool) -> int = if c then 2
     else 1
 
-print(sign(-3), sign(0), sign(5), twice(true), twice(false))
+println(sign(-3), sign(0), sign(5), twice(true), twice(false))
 ```
 
 ```output
@@ -1467,12 +1467,12 @@ it lines up under that `if`, and a branch under neither is refused with both nam
 
 ```sysl
 outer(a: bool, b: bool)
-    if true then if a then if b then print("both")
-                 else print("not a")
+    if true then if a then if b then println("both")
+                 else println("not a")
 
 inner(a: bool, b: bool)
-    if true then if a then if b then print("both")
-                           else print("a, not b")
+    if true then if a then if b then println("both")
+                           else println("a, not b")
 
 outer(true, false)
 outer(false, true)
@@ -1516,12 +1516,12 @@ the loop's, one under the `if` is the `if`'s, and one under neither is refused n
 
 ```sysl
 find(n: int)
-    for i in 0..<n do if i == 9 then print("nine")
-    else print("no nine")
+    for i in 0..<n do if i == 9 then println("nine")
+    else println("no nine")
 
 each(n: int)
-    for i in 0..<n do if i == 1 then print("one")
-                      else print("not one")
+    for i in 0..<n do if i == 1 then println("one")
+                      else println("not one")
 
 find(3)
 each(2)
@@ -1535,8 +1535,8 @@ one
 
 ```sysl
 find(n: int)
-    for i in 0..<n do if i == 9 then print("nine")
-        else print("no nine")
+    for i in 0..<n do if i == 9 then println("nine")
+        else println("no nine")
 ```
 
 ```error
@@ -1561,7 +1561,7 @@ state(d: Door) -> string
         else return "gone"
     "open"
 
-print(state(Open(true)), state(Open(false)), state(Shut), state(Gone))
+println(state(Open(true)), state(Open(false)), state(Shut), state(Gone))
 ```
 
 ```output
@@ -1627,7 +1627,7 @@ digits(o: Option[int], wide: bool) -> int
 
     m
 
-print(digits(None, true), digits(None, false), digits(Some(3), false))
+println(digits(None, true), digits(None, false), digits(Some(3), false))
 ```
 
 ```output
@@ -1649,7 +1649,7 @@ its dedent, since a block's margin is what marks where it ends.
 
 ```sysl
 name(n: int)
-    print(n match
+    println(n match
         0 -> "none"
         1 -> "one"
         else "many")
@@ -1670,7 +1670,7 @@ The same applies to an arrow, so a multi-statement closure can be passed as an a
 ```sysl
 apply(f: int -> int, n: int) -> int = f(n)
 
-print(apply((x) ->
+println(apply((x) ->
     val doubled = x * 2
 
     doubled + 1, 5))
@@ -1687,7 +1687,7 @@ the next argument's `,` or with the closing bracket, back at the margin the brac
 ```sysl
 apply(f: int -> int, n: int) -> int = f(n)
 
-print(apply((x) ->
+println(apply((x) ->
     val doubled = x * 2
 
     doubled + 1
@@ -1714,7 +1714,7 @@ var b = 2
 
 call(() ->
     a, b = 5, 6
-    print(a + b))
+    println(a + b))
 ```
 
 ```output
@@ -1734,7 +1734,7 @@ a comma:
 apply(f: int
     -> int, n: int) -> int = f(n)
 
-print(apply((x) -> x + 1, 5))
+println(apply((x) -> x + 1, 5))
 ```
 
 ```output
@@ -1754,7 +1754,7 @@ var total = 1 +
 var ok = total > 5 &&
     total < 10
 
-print(total, ok)
+println(total, ok)
 ```
 
 ```output
@@ -1768,7 +1768,7 @@ begins with a binary operator is not a continuation, and is told so:
 val s = "a"
     + "b"
 
-print(s)
+println(s)
 ```
 
 ```error
@@ -1800,7 +1800,7 @@ val trimmed = "  a line with room around it  "
     .trim()
     .len
 
-print(trimmed)
+println(trimmed)
 ```
 
 ```output
@@ -1830,7 +1830,7 @@ val n = Colour.Red match
     Red -> 1
     Green -> 2
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -1847,7 +1847,7 @@ A **trailing** dot is not a continuation, and is an error:
 val n = "hi".
     len
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -1877,7 +1877,7 @@ word(n: int) -> string = if n < 0
     then "zero"
     else "positive"
 
-print(pick(true), pick(false), word(-1), word(0), word(4))
+println(pick(true), pick(false), word(-1), word(0), word(4))
 ```
 
 ```output

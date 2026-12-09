@@ -98,7 +98,7 @@ struct Chan
 var c = Chan(true)
 var n = 7
 
-print(c.send(&n))
+println(c.send(&n))
 ```
 
 ```output
@@ -195,8 +195,8 @@ struct Runner
         for j in s.jobs do j()
         r
 
-print(Runner(0).scope((s) ->
-    s.spawn((t) -> print(usize(s) == usize(t)))
+println(Runner(0).scope((s) ->
+    s.spawn((t) -> println(usize(s) == usize(t)))
     17))
 ```
 
@@ -237,7 +237,7 @@ struct Runner
 
 total(v: []const int) -> int
     Runner(0).scope((s) ->
-        s.spawn(() -> print(v[0] + v[1] + v[2]))
+        s.spawn(() -> println(v[0] + v[1] + v[2]))
         int(v.len))
 
 var b: Buf[int] = buf()
@@ -245,7 +245,7 @@ var b: Buf[int] = buf()
 b.push(3)
 b.push(4)
 b.push(5)
-print(total(b.view()))
+println(total(b.view()))
 ```
 
 ```output
@@ -293,8 +293,8 @@ scale(m: Matrix, k: int) -> int
 var b: Buf[int] = buf()
 
 for i in 1..4 do b.push(i)
-print(scale(Matrix(b.view_mut(), 2, 2), 10))
-print(b.view()[0] + b.view()[3])
+println(scale(Matrix(b.view_mut(), 2, 2), 10))
+println(b.view()[0] + b.view()[3])
 ```
 
 ```output
@@ -338,7 +338,7 @@ struct Runner
 
 first(ws: []string) -> int
     Runner(0).scope((s) ->
-        val f: &sync Fn() -> unit = () -> print(ws[0])
+        val f: &sync Fn() -> unit = () -> println(ws[0])
 
         s.spawn(f)
         0)
@@ -462,7 +462,7 @@ read_sensor() -> int
     wake(42)
     got
 
-print(read_sensor())
+println(read_sensor())
 ```
 
 ```output
@@ -520,7 +520,7 @@ run(on: *Spawned)
     var hits: [4]Atomic[int] = [Atomic(0); 4]
     val v = hits[..]
     on.each((i) -> v[i].add(int(i) + 1))
-    print(hits[0].load() + hits[3].load())
+    println(hits[0].load() + hits[3].load())
 
 var sp = Spawned(4)
 run(&sp)
@@ -550,7 +550,7 @@ keep(job: &sync Fn(usize) -> unit)
     job(0)
 
 main()
-    keep((i) -> print(i))
+    keep((i) -> println(i))
 ```
 
 ```error
@@ -572,7 +572,7 @@ keep(job: &sync Fn(usize) -> unit)
     jobs.push(job)
     job(0)
 
-keep((i) -> print(i))
+keep((i) -> println(i))
 ```
 
 ```error
@@ -656,7 +656,7 @@ main()
 
     val g = b.f.unwrap()
 
-    print(g())
+    println(g())
 ```
 
 ```output
@@ -739,7 +739,7 @@ main()
     val o: &Picker = First(0)
     var n = 1
 
-    print(*o.pick(&n))
+    println(*o.pick(&n))
 ```
 
 ```error
@@ -800,8 +800,8 @@ setup(k: int) -> int
     w.register()
 
 main()
-    print(setup(1))
-    print(shown.unwrap().f())
+    println(setup(1))
+    println(shown.unwrap().f())
 
     shown = None
 ```
@@ -847,10 +847,10 @@ enum Color: u8
     Green = 5
     Blue = 9
 
-print(Color::Image(Color::First), Color::Image(Color::Last))
-print(Color::Pos(Green), Color::Image(Color::Val(2)))
-print(Color::Image(Color::Succ(Red)), Color::Image(Color::Pred(Blue)))
-print(Color::Image(Color::Value("Blue")), int(Color::Value("Blue")))
+println(Color::Image(Color::First), Color::Image(Color::Last))
+println(Color::Pos(Green), Color::Image(Color::Val(2)))
+println(Color::Image(Color::Succ(Red)), Color::Image(Color::Pred(Blue)))
+println(Color::Image(Color::Value("Blue")), int(Color::Value("Blue")))
 ```
 
 ```output
@@ -902,10 +902,10 @@ The third set is two attributes wide — `Min` and `Max`, the extremes the type 
 to every member of the `iN`/`uN` family, and to the named types that are members of it.
 
 ```sysl
-print(u8::Min, u8::Max)
-print(i8::Min, i8::Max)
-print(int::Min, int::Max)
-print(byte::Min, byte::Max)
+println(u8::Min, u8::Max)
+println(i8::Min, i8::Max)
+println(int::Min, int::Max)
+println(byte::Min, byte::Max)
 ```
 
 ```output
@@ -922,9 +922,9 @@ It is also why they cannot be a library table the way C's `UINT8_MAX` is — the
 integer types to tabulate.
 
 ```sysl
-print(u3::Min, u3::Max)
-print(i5::Min, i5::Max)
-print(u64::Max)
+println(u3::Min, u3::Max)
+println(i5::Min, i5::Max)
+println(u64::Max)
 ```
 
 ```output
@@ -940,7 +940,7 @@ admitted — a `const` initializer, an `@assert` condition, an array bound:
 const LIMIT: u16 = u16::Max
 const HALF: u32 = u32::Max / 2
 
-print(LIMIT, HALF)
+println(LIMIT, HALF)
 ```
 
 ```output
@@ -955,7 +955,7 @@ reading a fact about the machine rather than about the language.
 rather than by a general refusal:
 
 ```sysl
-print(u8::First)
+println(u8::First)
 ```
 
 ```error
@@ -975,7 +975,7 @@ against what the type can hold:
 ```sysl
 type Handle = new u16
 
-print(u16(Handle::Max))
+println(u16(Handle::Max))
 ```
 
 ```output
@@ -1001,8 +1001,8 @@ widest[T]() -> T = T::Max
 val a: u8 = widest()
 val b: u16 = widest()
 
-print(a, b)
-print(widest[i8]())
+println(a, b)
+println(widest[i8]())
 ```
 
 ```output
@@ -1023,7 +1023,7 @@ widest[T]() -> T = T::Max
 
 val a: Age = widest()
 
-print(int(a))
+println(int(a))
 ```
 
 ```output
@@ -1042,7 +1042,7 @@ first[T]() -> T = T::First
 
 val a: u8 = first()
 
-print(a)
+println(a)
 ```
 
 ```error
@@ -1071,7 +1071,7 @@ widest[T]() -> T = T::Max
 
 val a: P = widest()
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1088,7 +1088,7 @@ A [fixed-point type](/reference/fixed-point/#attributes-and-the-bits) answers `M
 else:
 
 ```sysl
-print(q31::Min, q31::Max, q15::Bits(16384))
+println(q31::Min, q31::Max, q15::Bits(16384))
 ```
 
 ```output
@@ -1105,7 +1105,7 @@ enum Shape
     Circle(r: int)
     Rect(w: int, h: int)
 
-print(Shape::First)
+println(Shape::First)
 ```
 
 ```error
@@ -1119,7 +1119,7 @@ enum Box[T]
     Full(v: T)
     Empty
 
-print(Box::First)
+println(Box::First)
 ```
 
 ```error
@@ -1133,7 +1133,7 @@ enum Color: u8
     Red
     Green
 
-print(Color::Nonesuch)
+println(Color::Nonesuch)
 ```
 
 ```error
@@ -1179,7 +1179,7 @@ adds_two()
 private first_of_empty()
     assert(true, "nothing to see")
 
-print(add(2, 3))
+println(add(2, 3))
 ```
 
 ```output
@@ -1314,7 +1314,7 @@ parse_arms(n: int) -> int = n - 1
 keeps_both_arms()
     assert(parse_arms(2) == 2, "both arms")
 
-print(parse_arms(2))
+println(parse_arms(2))
 ```
 
 ```output
@@ -1362,7 +1362,7 @@ answers_promptly()
 soaks()
     sleep(millis(10))
 
-print("built")
+println("built")
 ```
 
 ```output
@@ -1486,7 +1486,7 @@ and the program still builds:
 
 ```sysl
 main()
-    print("built")
+    println("built")
 
 @test
 checks_nothing_yet()
@@ -1604,7 +1604,7 @@ sit beside what it tests — and another `@tests` file may, and nothing else may
 
 fixture() -> int = 6 * 7
 
-print(fixture())
+println(fixture())
 ```
 
 ```error
@@ -1758,7 +1758,7 @@ reach it — so it is refused, and marking the binding `static` makes it the mod
 
 ```sysl
 var n = 1
-print(n)
+println(n)
 
 @test("reads")
 reads() =
@@ -1826,7 +1826,7 @@ importing a [dev dependency](/reference/packages/#dependencies-a-test-alone-need
 
 ```sysl
 main()
-    print("built")
+    println("built")
 
 @test_only
 fixture() -> NoSuchType =
@@ -1848,7 +1848,7 @@ in a signature, a field or a local are all refused anywhere else, since anywhere
 @test_only
 fixture() -> int = 42
 
-print(fixture())
+println(fixture())
 ```
 
 ```error
@@ -1978,11 +1978,11 @@ out of a hook the rest of the module has.
 ```sysl
 @setup
 opens_the_log()
-    print("setup")
+    println("setup")
 
 @setup
 also_opens_it()
-    print("setup, again")
+    println("setup, again")
 ```
 
 ```error
@@ -2042,7 +2042,7 @@ reads_the_fixture()
     assert(read_text("fixture.txt").unwrap() == "ready", "fixture ready")
 
 writes_the_fixture()
-print(read_text("fixture.txt").unwrap())
+println(read_text("fixture.txt").unwrap())
 removes_the_fixture()
 ```
 
@@ -2091,7 +2091,7 @@ pick(n: int) -> int
     if n > 0 then return n
     halt()
 
-print(pick(4))
+println(pick(4))
 ```
 
 ```output
@@ -2108,7 +2108,7 @@ const capacity: usize = 512
 
 @assert(capacity == 512, "the protocol fixes this")
 
-print(capacity)
+println(capacity)
 ```
 
 ```output
@@ -2127,7 +2127,7 @@ sq(n: int) -> int = n * n
 
 @assert(sq(3) == 9, "the square of three")
 
-print(sq(3))
+println(sq(3))
 ```
 
 ```output
@@ -2139,7 +2139,7 @@ A true one emits nothing at all. A false one stops the compilation, quoting the 
 ```sysl
 @assert(1 == 2, "arithmetic broke")
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2159,7 +2159,7 @@ const WIDTH: int = 3
 
 @assert(WIDTH % 2 == 0, s"a width of $WIDTH is not even")
 
-print(WIDTH)
+println(WIDTH)
 ```
 
 ```error
@@ -2174,7 +2174,7 @@ const tenth(n: int) -> string = s"${10 / n}"
 
 @assert(1 == 1, tenth(0))
 
-print("the message was never worked out")
+println("the message was never worked out")
 ```
 
 ```output
@@ -2189,7 +2189,7 @@ const tenth(n: int) -> string = s"${10 / n}"
 
 @assert(1 == 2, tenth(0))
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2199,7 +2199,7 @@ the message of this failed '@assert' traps while it is being compiled: integer d
 ```sysl
 @assert(1 == 2, 42)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2226,7 +2226,7 @@ f() -> int = seed
 
 @assert(f() == 3)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2247,8 +2247,8 @@ ring[T, const N: usize]() -> usize
         @assert(sizeof(T) * N <= 4096, "a ring this large belongs on the heap")
     N
 
-print(ring[u8, 100](), ring[u64, 10]())
-print(ring[u64, 1000]())
+println(ring[u8, 100](), ring[u64, 10]())
+println(ring[u64, 1000]())
 ```
 
 ```error
@@ -2268,7 +2268,7 @@ fits[T]() -> int
     @assert(sizeof(T) <= 8, s"'${T::Name}' is wider than a register")
     1
 
-print(fits[i32]() + fits[Big]())
+println(fits[i32]() + fits[Big]())
 ```
 
 ```error
@@ -2305,7 +2305,7 @@ struct Pair
 @assert(sizeof(Pair) == 8, "Pair must match struct pair")
 @assert(offsetof(Pair, b) == 4, "struct pair.b moved")
 
-print(sizeof(Pair), offsetof(Pair, b))
+println(sizeof(Pair), offsetof(Pair, b))
 ```
 
 ```output
@@ -2328,7 +2328,7 @@ struct Pair
 @assert(sizeof(Pair) == 8, "Pair must match struct pair")
 @assert(offsetof(Pair, b) == 4, "struct pair.b moved")
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2351,7 +2351,7 @@ slab[T](x: T) -> usize
     @assert(sizeof(T) >= sizeof(*u8), "a free block has to hold the link through it")
     sizeof(T)
 
-print(slab(1u64))
+println(slab(1u64))
 ```
 
 ```output
@@ -2367,7 +2367,7 @@ slab[T](x: T) -> usize
     @assert(sizeof(T) >= sizeof(*u8), "a free block has to hold the link through it")
     sizeof(T)
 
-print(slab(1u8))
+println(slab(1u8))
 ```
 
 ```error
@@ -2390,7 +2390,7 @@ scratch[const N: usize](xs: [N]int) -> usize
 
 var small: [2]int = [1, 2]
 
-print(scratch(small))
+println(scratch(small))
 ```
 
 ```output
@@ -2451,8 +2451,8 @@ narrow[T](x: T) -> T
 
     x
 
-print(narrow(1i32))
-print(narrow(2i64))
+println(narrow(1i32))
+println(narrow(2i64))
 ```
 
 ```error
@@ -2492,7 +2492,7 @@ boxed(n: int) -> &int = n
 @no_alloc
 on_irq(n: int) -> int = n + 1
 
-print(on_irq(1), *boxed(2))
+println(on_irq(1), *boxed(2))
 ```
 
 ```output
@@ -2512,7 +2512,7 @@ middle(n: int) -> int = *boxed(n)
 @no_alloc
 on_irq(n: int) -> int = middle(n) + 1
 
-print(on_irq(3))
+println(on_irq(3))
 ```
 
 ```error
@@ -2528,7 +2528,7 @@ boxed(n: int) -> &int = n
 @no_alloc
 shown(n: int) -> usize = n.to_string().len
 
-print(shown(42))
+println(shown(42))
 ```
 
 ```error
@@ -2551,7 +2551,7 @@ counted() -> int
     call(() -> n += 1)
     n
 
-print(counted())
+println(counted())
 ```
 
 ```output
@@ -2598,7 +2598,7 @@ outer(n: int) -> int
 
     inner(1)
 
-print(outer(3))
+println(outer(3))
 ```
 
 ```error
@@ -2615,7 +2615,7 @@ f() -> int = 1
 struct P
     x: int
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -2633,7 +2633,7 @@ f() -> int = 1
 @no_alloc
 shown[T](x: T) -> usize = 42.to_string().len
 
-print(shown(1), shown(true))
+println(shown(1), shown(true))
 ```
 
 ```error
@@ -2657,7 +2657,7 @@ impl Size for bool
 @no_alloc
 measured[T: Size](x: T) -> usize = x.size()
 
-print(measured(1), measured(true))
+println(measured(1), measured(true))
 ```
 
 ```error
@@ -2693,7 +2693,7 @@ read_sector(q: *WaitQueue) -> int
 on_irq(q: *WaitQueue) -> int = read_sector(q) + 1
 
 var q = WaitQueue(0)
-print(on_irq(&q))
+println(on_irq(&q))
 ```
 
 ```error
@@ -2719,7 +2719,7 @@ drain(q: *WaitQueue) -> int
     q.n
 
 var q = WaitQueue(0)
-print(take(1), drain(&q))
+println(take(1), drain(&q))
 ```
 
 ```output
@@ -2738,7 +2738,7 @@ extern "usleep" c_usleep(us: u32) -> int
 @no_block
 nap() -> int = c_usleep(10)
 
-print(nap())
+println(nap())
 ```
 
 ```error
@@ -2762,7 +2762,7 @@ f() -> int = 1
 @no_block
 guarded(m: *Mutex[int]) -> int = *m.lock_raw()
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -2792,7 +2792,7 @@ impl Poll for bool
 @no_block
 ready[T: Poll](x: T) -> int = x.poll()
 
-print(ready(1), ready(true))
+println(ready(1), ready(true))
 ```
 
 ```error
@@ -2811,7 +2811,7 @@ f() -> int = 1
 struct P
     x: int
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -2827,7 +2827,7 @@ f() -> int = 1
 @no_block
 g() -> int = 2
 
-print(g())
+println(g())
 ```
 
 ```error
@@ -2842,7 +2842,7 @@ print(g())
 @needs(block)
 f() -> int = 1
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -2864,7 +2864,7 @@ f() -> int = 1
 @no_recursion
 fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1)
 
-print(fact(5))
+println(fact(5))
 ```
 
 ```error
@@ -2884,7 +2884,7 @@ middle(n: int) -> bool = even(n)
 @no_recursion
 top(n: int) -> bool = middle(n)
 
-print(top(4))
+println(top(4))
 ```
 
 ```error
@@ -2899,7 +2899,7 @@ fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1)
 @no_recursion
 square(n: int) -> int = n * n
 
-print(square(3), fact(4))
+println(square(3), fact(4))
 ```
 
 ```output
@@ -2932,7 +2932,7 @@ measure(s: &Shape) -> int = s.area()
 @no_recursion
 top(n: int) -> int = measure(Sq(n))
 
-print(top(3))
+println(top(3))
 ```
 
 ```error
@@ -2958,7 +2958,7 @@ conduct, not a facility, so `@requires(recursion)` and `@needs(recursion)` are r
 @needs(recursion)
 f() -> int = 1
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -2986,7 +2986,7 @@ deep(n: usize) -> u8
 @stack(1024)
 handler(x: usize) -> u8 = deep(x)
 
-print(handler(3))
+println(handler(3))
 ```
 
 ```error
@@ -3004,7 +3004,7 @@ deep(n: usize) -> u8
 @stack(65536)
 handler(x: usize) -> u8 = deep(x)
 
-print(handler(3))
+println(handler(3))
 ```
 
 ```output
@@ -3030,7 +3030,7 @@ apply(f: *extern(int) -> int, x: int) -> int = f(x)
 @stack(16384)
 handler(x: int) -> int = apply(if x > 0 then &twice else &thrice, x)
 
-print(handler(1))
+println(handler(1))
 ```
 
 ```error
@@ -3057,7 +3057,7 @@ apply(f: *extern(int) -> int, x: int) -> int = f(x)
 @stack(16384)
 handler(x: int) -> int = apply(if x > 0 then &twice else &thrice, x)
 
-print(handler(1))
+println(handler(1))
 ```
 
 ```output
@@ -3084,7 +3084,7 @@ handler(x: int) -> int
     var l = Lock(0)
     with_lock(&l, () -> x + 1)
 
-print(handler(1))
+println(handler(1))
 ```
 
 ```output
@@ -3126,7 +3126,7 @@ handler(o: *Op) -> u8 = o.run()
 
 var s = Small(1)
 var b = Big(2)
-print(handler(&s) + handler(&b))
+println(handler(&s) + handler(&b))
 ```
 
 ```error
@@ -3144,7 +3144,7 @@ parse(n: u32) -> Result[int, string]
 @stack(16384)
 checked(n: u32) -> int = parse(n).expect("a count")
 
-print(checked(5))
+println(checked(5))
 ```
 
 ```output
@@ -3179,7 +3179,7 @@ f() -> int = 1
 struct P
     x: int
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -3198,8 +3198,8 @@ A function marked `@track_caller` is handed the location of each call — `file:
 @track_caller
 where() -> Location = caller_location()
 
-print(where())
-print(where())
+println(where())
+println(where())
 ```
 
 ```output
@@ -3224,8 +3224,8 @@ outer() -> Location = inner()
 
 plain() -> Location = inner()
 
-print(outer())
-print(plain())
+println(outer())
+println(plain())
 ```
 
 ```output
@@ -3247,7 +3247,7 @@ the mark too:
 positive(n: int) = assert(n > 0, "not positive")
 
 positive(1)
-print("held")
+println("held")
 ```
 
 ```output
@@ -3269,8 +3269,8 @@ does:
 line() -> u32 = caller_location().line()
 
 val f: *extern() -> u32 = &line
-print(line())
-print(f())
+println(line())
+println(f())
 ```
 
 ```output
@@ -3299,7 +3299,7 @@ refused:
 @track_caller
 count() -> int = 1
 
-print(count())
+println(count())
 ```
 
 ```error
@@ -3355,7 +3355,7 @@ setup() -> int
     scratch[100] = 7
     int(scratch[100])
 
-print(setup())
+println(setup())
 ```
 
 ```output
@@ -3398,7 +3398,7 @@ struct Point
 
 @removed("read the field: write 'p.x'", "2.0") point_x()
 
-print(point_x())
+println(point_x())
 ```
 
 ```error
@@ -3433,7 +3433,7 @@ struct Point
 struct Pt
     y: int
 
-print(Pt(3).y)
+println(Pt(3).y)
 ```
 
 ```output
@@ -3461,7 +3461,7 @@ things that end a tail position.
 count(n: int, acc: int) -> int =
     if n == 0 then acc else count(n - 1, acc + 1)
 
-print(count(100000, 0))
+println(count(100000, 0))
 ```
 
 ```output
@@ -3476,7 +3476,7 @@ until the day the recursion is deep enough to matter:
 count(n: int, acc: int) -> int =
     if n == 0 then acc else 1 + count(n - 1, acc)
 
-print(count(5, 0))
+println(count(5, 0))
 ```
 
 ```error
@@ -3505,7 +3505,7 @@ run()
 
     val f = b.freeze()
 
-    print(f.len(), b.len())
+    println(f.len(), b.len())
 
 run()
 ```
@@ -3530,13 +3530,13 @@ run()
 
     b = buf()
     b.push(7)
-    print(f.len(), b.len(), b[0])
+    println(f.len(), b.len(), b[0])
 
     for i in 0..<2
         var c: Buf[int] = buf()
 
         c.push(i)
-        print(c.freeze()[0])
+        println(c.freeze()[0])
 
 run()
 ```
@@ -3560,7 +3560,7 @@ run()
     for i in 0..<3
         b.push(i)
 
-        if i == 1 then print(b.freeze().len())
+        if i == 1 then println(b.freeze().len())
 
 run()
 ```
@@ -3588,7 +3588,7 @@ h.b.push(1)
 
 val f = h.b.freeze()
 
-print(f.len(), h.b.len())
+println(f.len(), h.b.len())
 ```
 
 ```output
@@ -3630,7 +3630,7 @@ the rare path out bought nothing.
 @noinline
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```output
@@ -3648,7 +3648,7 @@ field along grows:
 @inline
 push(n: int) -> int = n + 21
 
-print(push(21))
+println(push(21))
 ```
 
 ```output
@@ -3668,7 +3668,7 @@ register accessor on a board built for debugging:
 @inline(always)
 symbol(bits: int) -> int = bits & 0xff
 
-print(symbol(298))
+println(symbol(298))
 ```
 
 ```output
@@ -3687,7 +3687,7 @@ calls itself is absorbed like any other:
 @inline(always)
 fact(n: int, acc: int) -> int = if n <= 1 then acc else fact(n - 1, acc * n)
 
-print(fact(5, 1))
+println(fact(5, 1))
 ```
 
 ```output
@@ -3702,7 +3702,7 @@ still be inlined:
 @cold
 fail(n: int) -> int = n - 1
 
-print(fail(43))
+println(fail(43))
 ```
 
 ```output
@@ -3719,7 +3719,7 @@ absorbed wants `@inline` and `@cold`.
 @cold
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```output
@@ -3731,7 +3731,7 @@ print(grow(21))
 @cold
 report(n: int) -> int = n + 21
 
-print(report(21))
+println(report(21))
 ```
 
 ```output
@@ -3801,8 +3801,8 @@ struct Buf[T]
     room(self) -> int = self.cap + 21
 
 var a: Buf[int] = Buf(21)
-print(a.grow())
-print(a.room())
+println(a.grow())
+println(a.room())
 ```
 
 ```output
@@ -3825,7 +3825,7 @@ argument there is:
 @noinline(2)
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```error
@@ -3836,7 +3836,7 @@ print(grow(21))
 @inline(200)
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```error
@@ -3849,7 +3849,7 @@ The opposite request is a word of its own, so `never` is pointed at it:
 @inline(never)
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```error
@@ -3867,7 +3867,7 @@ function attributes at all.
 struct S
     a: int
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3881,7 +3881,7 @@ the object the `extern` is linked from, and only that object's own compiler can 
 @inline(always)
 extern abs(n: i32) -> i32
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3897,7 +3897,7 @@ to be about:
 @noinline
 sorted(n: int) -> bool = n > 0
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3914,7 +3914,7 @@ This is the one refusal in the group that is not about a missing definition:
 @inline
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```error
@@ -3929,7 +3929,7 @@ one thing twice — the instruction already asks for everything the hint does:
 @inline(always)
 grow(n: int) -> int = n * 2
 
-print(grow(21))
+println(grow(21))
 ```
 
 ```error
@@ -3969,8 +3969,8 @@ thirds(x: f64) -> (u64, u64)
     (up.bits(), down.bits())
 
 val (up, down) = thirds(1.0)
-print(f"$up%016x")
-print(f"$down%016x")
+println(f"$up%016x")
+println(f"$down%016x")
 ```
 
 ```output
@@ -4020,7 +4020,7 @@ shown() -> string
     set_rounding(NearestEven)
     f"${third.bits()}%08x ${tenth.bits()}%08x"
 
-print(shown())
+println(shown())
 ```
 
 ```output
@@ -4039,8 +4039,8 @@ divided(x: f64, y: f64) -> string
     val f = flags()
     f"${q > 1.0} divide-by-zero ${f.divide_by_zero}, inexact ${f.inexact}"
 
-print(divided(1.0, 0.0))
-print(divided(1.0, 3.0))
+println(divided(1.0, 0.0))
+println(divided(1.0, 3.0))
 ```
 
 ```output
@@ -4059,7 +4059,7 @@ import sysl.fenv.*
 @strict_fp
 third_up(x: f32) -> u32 = with_rounding(Upward, () -> x / 3.0f32).bits()
 
-print(f"${third_up(1.0f32)}%08x")
+println(f"${third_up(1.0f32)}%08x")
 ```
 
 ```output
@@ -4071,7 +4071,7 @@ in:
 
 ```sysl
 val f = @strict_fp (x: f32) -> x + x
-print(f(1.0f32))
+println(f(1.0f32))
 ```
 
 ```error
@@ -4095,7 +4095,7 @@ That is why `@inline(always)` cannot stand beside it:
 @inline(always)
 twice(x: f32) -> f32 = x + x
 
-print(twice(1.0f32))
+println(twice(1.0f32))
 ```
 
 ```error
@@ -4114,7 +4114,7 @@ emulated or called on most machines, and is refused where it is written:
 @strict_fp
 half(x: f16) -> f16 = x + x
 
-print(half(1.0f16))
+println(half(1.0f16))
 ```
 
 ```error
@@ -4141,7 +4141,7 @@ narrowed(x: f32, d: f64) -> string
     val once = f16(d).bits()
     f"$up%04x $near%04x inexact ${flags().inexact}, $once%04x"
 
-print(narrowed(f32.from_bits(0x3f801000), real.from_bits(0x3ff0020000001000)))
+println(narrowed(f32.from_bits(0x3f801000), real.from_bits(0x3ff0020000001000)))
 ```
 
 ```output
@@ -4240,7 +4240,7 @@ total(xs: []const real) -> real
 
 var xs = [0.5, 1.25, 2.0, 4.25]
 
-print(total(xs))
+println(total(xs))
 ```
 
 ```output
@@ -4264,7 +4264,7 @@ var total = 0.0
 @reassociate
     for x in xs do total = total + x
 
-print(total * 2.0)
+println(total * 2.0)
 ```
 
 ```output
@@ -4335,7 +4335,7 @@ crc_words(words: []u64) -> u32
     crc ^ 0xffffffff
 #endif
 
-print("compiled")
+println("compiled")
 ```
 
 ```output
@@ -4406,11 +4406,11 @@ twice(x: u32) -> u32 = x * 2
 
 if cpu.has("crc")
     @unchecked("crc")
-        print(twice(21))
+        println(twice(21))
 else
-    print(21 * 2)
+    println(21 * 2)
 #else
-print(42)
+println(42)
 #endif
 ```
 
@@ -4461,7 +4461,7 @@ literal name the target's processor cannot be asked about is refused as `@extens
 ```sysl
 import sysl.cpu
 
-print(cpu.has("sha33"))
+println(cpu.has("sha33"))
 ```
 
 ```error
@@ -4540,7 +4540,7 @@ val wanted = 1.0
 val wanted = 0.0
 #endif
 
-print(apart(x, c) * 1152921504606846976.0, fused(x, c) * 1152921504606846976.0 == wanted)
+println(apart(x, c) * 1152921504606846976.0, fused(x, c) * 1152921504606846976.0 == wanted)
 ```
 
 ```output
@@ -4600,7 +4600,7 @@ const A = apart(X, C)
 var x = X
 var c = C
 
-print(A == apart(x, c), A)
+println(A == apart(x, c), A)
 ```
 
 ```output
@@ -4648,7 +4648,7 @@ var squares = [0; 5]
     for i in 0..<5
         squares[i] = i * i
 
-print(squares)
+println(squares)
 ```
 
 ```output
@@ -4687,8 +4687,8 @@ its body is then checked in a release build exactly as a debug build checks it, 
 @checked
 total(a: u8, b: u8) -> u8 = a + b
 
-print(total(200, 55))
-print(total(200, 56))
+println(total(200, 55))
+println(total(200, 56))
 ```
 
 ```output trap
@@ -4707,7 +4707,7 @@ var level: u8 = 250
 @checked
     level = level + 5
 
-print(level)
+println(level)
 ```
 
 ```output
@@ -4788,7 +4788,7 @@ var ys: [4]f64 = [1.0, 1.0, 1.0, 1.0]
 val xs: [4]f64 = [1.0, 2.0, 3.0, 4.0]
 
 axpy(ys[0..<4], xs[0..<4], 2.0)
-print(ys[3])
+println(ys[3])
 ```
 
 ```output
@@ -4809,7 +4809,7 @@ store(n: int, p: *int) = *p = n
 
 var v = 0
 store(42, &v)
-print(v)
+println(v)
 ```
 
 ```error
@@ -4826,7 +4826,7 @@ parameters to be kept apart during:
 @disjoint(p)
 async fill(p: *int) -> int = 1
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -4851,7 +4851,7 @@ var r = Ring([0; 8])
 val src: [3]u8 = [7, 8, 9]
 
 r.fill(src[..])
-print(r.bytes[2])
+println(r.bytes[2])
 ```
 
 ```output
@@ -4868,7 +4868,7 @@ impl Ring
     @disjoint(self, data)
     fill(*self, data: []const u8) = ()
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -4911,7 +4911,7 @@ axpy(y: []f64, x: []const f64, a: f64)
 var ys: [8]f64 = [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 3.0, 4.0]
 
 axpy(ys[0..<4], ys[4..<8], 2.0)
-print(ys[3])
+println(ys[3])
 ```
 
 ```output
@@ -4939,7 +4939,7 @@ var v: [6]int = [1, 2, 3, 4, 5, 6]
 val (l, r) = halves(v[..])
 l[0] = 10
 r[0] = 40
-print(v[0], v[3])
+println(v[0], v[3])
 ```
 
 ```output
@@ -4982,7 +4982,7 @@ number(v[..], 10)
 val (lo, hi) = split_at(v[..], 4)
 
 add_into(lo, hi)
-print(v[0], v[3], v[4], v[7])
+println(v[0], v[3], v[4], v[7])
 ```
 
 ```output
@@ -5004,7 +5004,7 @@ cut(xs: []int, n: usize, m: usize) -> ([]int, []int) = (xs[..<n], xs[m..])
 
 var v: [4]int = [1, 2, 3, 4]
 val (a, b) = cut(v[..], 2, 2)
-print(a.len + b.len)
+println(a.len + b.len)
 ```
 
 ```error
@@ -5022,7 +5022,7 @@ promise is about two of them, so one alone is refused:
 @disjoint(result.0)
 cut(xs: []int, n: usize) -> ([]int, []int) = (xs[..<n], xs[n..])
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -5033,7 +5033,7 @@ print(1)
 @disjoint(result.0, result.1)
 count(xs: []int) -> ([]int, usize) = (xs, xs.len)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -5080,7 +5080,7 @@ struct Head
     tag: u8
     len: u32
 
-print(sizeof(Head), alignof(Head))
+println(sizeof(Head), alignof(Head))
 ```
 
 ```output
@@ -5099,7 +5099,7 @@ struct Head
     tag: u8
     len: u32
 
-print(sizeof(Head), alignof(Head), sizeof([4]Head))
+println(sizeof(Head), alignof(Head), sizeof([4]Head))
 ```
 
 ```output
@@ -5125,7 +5125,7 @@ var h = Head(7, 1000)
 
 h.len += 1
 
-print(h.tag, h.len)
+println(h.tag, h.len)
 ```
 
 ```output
@@ -5143,7 +5143,7 @@ struct Head
 var h = Head(1, 2)
 val p = &h.len
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -5195,7 +5195,7 @@ struct Reg
     pad: [3]u8
     word: volatile u32
 
-print(sizeof(Reg))
+println(sizeof(Reg))
 ```
 
 ```output
@@ -5217,7 +5217,7 @@ struct Ctrl
 
 val c = Ctrl(1, 5, 9)
 
-print(sizeof(Ctrl), c.enable, c.mode, c.prescale)
+println(sizeof(Ctrl), c.enable, c.mode, c.prescale)
 ```
 
 ```output
@@ -5241,7 +5241,7 @@ struct FrameHeader
     flags: u8
     stream: u32
 
-print(sizeof(FrameHeader), offsetof(FrameHeader, kind), offsetof(FrameHeader, stream), sizeof(u24))
+println(sizeof(FrameHeader), offsetof(FrameHeader, kind), offsetof(FrameHeader, stream), sizeof(u24))
 ```
 
 ```output
@@ -5269,7 +5269,7 @@ c.enable = 1
 c.mode = 5
 c.prescale = 9
 
-print(arena[0])
+println(arena[0])
 ```
 
 ```output
@@ -5302,8 +5302,8 @@ struct Esr
 
 val e = Esr::Bits(0xF2000000)
 
-print(e.ec, e.il, e.iss, e.bits)
-print((e with { iss = 7 }).bits)
+println(e.ec, e.il, e.iss, e.bits)
+println((e with { iss = 7 }).bits)
 ```
 
 ```output
@@ -5328,7 +5328,7 @@ struct Esr
 
 val low: u32 = 0xF2000000
 
-print(Esr::Bits(low).ec)
+println(Esr::Bits(low).ec)
 ```
 
 ```output
@@ -5349,7 +5349,7 @@ struct Esr
 
 val word: int = 0x3c
 
-print(Esr::Bits(word).ec)
+println(Esr::Bits(word).ec)
 ```
 
 ```error
@@ -5380,8 +5380,8 @@ struct Status
 val raw: u32 = 0x00070011
 val s = Status::Bits(raw)
 
-print(s.code, s.count, s.bits == raw)
-print(Status(0x22, 0, 9).bits, sizeof(Status))
+println(s.code, s.count, s.bits == raw)
+println(Status(0x22, 0, 9).bits, sizeof(Status))
 ```
 
 ```output
@@ -5402,11 +5402,11 @@ struct Pair[T]
     lo: T
     hi: T
 
-show[T](p: Pair[T]) = print(p.bits)
+show[T](p: Pair[T]) = println(p.bits)
 
 val a = Pair[u8]::Bits(0x0201)
 
-print(a.lo, a.hi, Pair[u16]::Bits(0x00020001).hi)
+println(a.lo, a.hi, Pair[u16]::Bits(0x00020001).hi)
 show(a)
 show(Pair[u16](1, 2))
 ```
@@ -5437,7 +5437,7 @@ struct Mixed
 
 val m = Mixed(null, 1)
 
-print(m.a)
+println(m.a)
 ```
 
 ```error
@@ -5453,7 +5453,7 @@ struct Sample
     id: u8
     value: f32
 
-print(Sample::Bits(1).id)
+println(Sample::Bits(1).id)
 ```
 
 ```error
@@ -5488,7 +5488,7 @@ var d = Desc(1, 1, Lower(5, 0, 1, 3, 1, 0), 0x12345, 0)
 
 d.lower.ap = 2
 
-print(sizeof(Desc), d.lower.attr, d.lower.ap, d.lower.sh, d.oa, d.lower.bits)
+println(sizeof(Desc), d.lower.attr, d.lower.ap, d.lower.sh, d.oa, d.lower.bits)
 ```
 
 ```output
@@ -5510,7 +5510,7 @@ struct Flags
 
 val f = Flags(1, Pt(2, 3))
 
-print(f.on)
+println(f.on)
 ```
 
 ```error
@@ -5537,7 +5537,7 @@ var b = Block(Ctrl(1, 5, 9), 3)
 
 b.ctrl.mode = 2
 
-print(sizeof(Block), b.ctrl.enable, b.ctrl.mode, b.count)
+println(sizeof(Block), b.ctrl.enable, b.ctrl.mode, b.count)
 ```
 
 ```output
@@ -5560,7 +5560,7 @@ struct Outer
 
 val o = Outer::Bits(0x04030201)
 
-print(o.h.a, o.h.b, o.c, o.bits == 0x04030201)
+println(o.h.a, o.h.b, o.c, o.bits == 0x04030201)
 ```
 
 ```output
@@ -5588,7 +5588,7 @@ r.enable = 1
 r.prescale = 9
 r.mode = 5
 
-print(block[0], r.enable, r.mode, r.prescale)
+println(block[0], r.enable, r.mode, r.prescale)
 ```
 
 ```output
@@ -5610,7 +5610,7 @@ struct Ctrl
 
 var p: *volatile Ctrl = ptr_cast(4096)
 
-print(p.a)
+println(p.a)
 ```
 
 ```error
@@ -5667,10 +5667,10 @@ describe(class: Option[Ec]) -> string = class match
 var raw: u64 = 0x2a << 26
 val e: *Esr = ptr_cast(&raw)
 
-print(describe(Ec.try(e.ec)))
+println(describe(Ec.try(e.ec)))
 
 raw = 0x3c << 26
-print(describe(Ec.try(e.ec)))
+println(describe(Ec.try(e.ec)))
 ```
 
 ```output
@@ -5689,7 +5689,7 @@ enum Ec: u6
 
 val c = Ec.Brk
 
-print(Ec.try(c).is_some())
+println(Ec.try(c).is_some())
 ```
 
 ```error
@@ -5706,7 +5706,7 @@ struct Ctrl
     mode: u3
     prescale: u4
 
-print(offsetof(Ctrl, mode))
+println(offsetof(Ctrl, mode))
 ```
 
 ```error
@@ -5744,7 +5744,7 @@ var s = Status(true, 5, 4000, 7)
 
 s.mode = 6
 s.count += 1
-print(sizeof(Status), alignof(Status), offsetof(Status, tag), s.ready, s.mode, s.count, s.tag)
+println(sizeof(Status), alignof(Status), offsetof(Status, tag), s.ready, s.mode, s.count, s.tag)
 ```
 
 ```output
@@ -5772,7 +5772,7 @@ var r = Range(-4, 3, 255)
 
 r.lo += 1
 r.hi = -4
-print(r.lo, r.hi, r.rest)
+println(r.lo, r.hi, r.rest)
 ```
 
 ```output
@@ -5796,7 +5796,7 @@ val r = Reg(-3, 200, 9)
 val Reg(lo, hi, next) = r
 val s = r with { hi = 7 }
 
-print(sizeof(Reg), lo, hi, next, s, r == s)
+println(sizeof(Reg), lo, hi, next, s, r == s)
 ```
 
 ```output
@@ -5835,7 +5835,7 @@ struct Status
 var s = Status(true, 5)
 val p = &s.mode
 
-print(p[0])
+println(p[0])
 ```
 
 ```error
@@ -5864,7 +5864,7 @@ next(s: Status) -> Status = Status(!s.ready, s.mode + 1)
 val step: *extern(Status) -> Status = &next
 val s = step(Status(true, 5))
 
-print(s.ready, s.mode)
+println(s.ready, s.mode)
 ```
 
 ```output
@@ -5889,7 +5889,7 @@ modes(d: Device) -> u32 = u32(d.id) * 100 + u32(d.states[0].mode) * 10 + u32(d.s
 
 val report: *extern(Device) -> u32 = &modes
 
-print(report(Device(1, [Status(true, 5), Status(false, 2)])))
+println(report(Device(1, [Status(true, 5), Status(false, 2)])))
 ```
 
 ```output
@@ -5907,7 +5907,7 @@ struct Head
     tag: u8
     len: u32
 
-print(sizeof(Head), alignof(Head))
+println(sizeof(Head), alignof(Head))
 ```
 
 ```output
@@ -5937,7 +5937,7 @@ p.e[3] = 9
 
 val b: &Page = p
 
-print(usize(&*b) % 4096, b.e[3])
+println(usize(&*b) % 4096, b.e[3])
 ```
 
 ```output
@@ -5961,7 +5961,7 @@ struct Head
     tag: u8
     len: u32
 
-print(alignof(Head))
+println(alignof(Head))
 ```
 
 ```output
@@ -5994,7 +5994,7 @@ struct Head
     tag: u8
     len: u32
 
-print(sizeof(Head), alignof(Head))
+println(sizeof(Head), alignof(Head))
 ```
 
 ```output
@@ -6015,7 +6015,7 @@ or inside a function, and on the `static` spelling of either.
 var region: [128]u8
 
 region[0] = 7u8
-print(region[0], region.len)
+println(region[0], region.len)
 ```
 
 ```output
@@ -6034,7 +6034,7 @@ an aggregate and a binding has none:
 @packed
 var n: int = 1
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -6048,7 +6048,7 @@ boundary to be about.
 @align(16)
 var a, b = 1, 2
 
-print(a, b)
+println(a, b)
 ```
 
 ```error
@@ -6082,8 +6082,8 @@ h.len += 4
 
 val raw: *u8 = ptr_cast(&h)
 
-print(h.src, h.dst, h.len)
-print(raw[0], raw[1], raw[4], raw[5])
+println(h.src, h.dst, h.len)
+println(raw[0], raw[1], raw[4], raw[5])
 ```
 
 ```output
@@ -6126,7 +6126,7 @@ struct Hdr
 var h = Hdr(1)
 val p = &h.len
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -6144,7 +6144,7 @@ are put in an order through its bits:
 struct Sample
     level: f32
 
-print(sizeof(Sample))
+println(sizeof(Sample))
 ```
 
 ```error
@@ -6158,7 +6158,7 @@ An array of wider integers has elements, which are read by index rather than as 
 struct Table
     slots: [4]u16
 
-print(sizeof(Table))
+println(sizeof(Table))
 ```
 
 ```error
@@ -6177,7 +6177,7 @@ struct Pair
 struct Outer
     p: Pair
 
-print(sizeof(Outer))
+println(sizeof(Outer))
 ```
 
 ```error
@@ -6191,7 +6191,7 @@ An address means nothing in the memory of whatever reads the bytes:
 struct Link
     next: *u8
 
-print(sizeof(Link))
+println(sizeof(Link))
 ```
 
 ```error
@@ -6223,7 +6223,7 @@ struct Ipv4Tail
 var t = Ipv4Tail(0x1c46, Frag(0, 0, 1, 0), 64)
 val raw: *u8 = ptr_cast(&t)
 
-print(raw[2], raw[3], t.frag.dont, t.frag.bits)
+println(raw[2], raw[3], t.frag.dont, t.frag.bits)
 ```
 
 ```output
@@ -6247,9 +6247,9 @@ union Wire
 
 var w = Wire(word = 0x01020304)
 
-print(w.raw[0], w.raw[3])
+println(w.raw[0], w.raw[3])
 w.raw = [0, 0, 1, 2]
-print(w.word)
+println(w.word)
 ```
 
 ```output
@@ -6264,7 +6264,7 @@ The order is one of two words, and the attribute marks a struct or a union and n
 struct Odd
     a: u16
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -6275,7 +6275,7 @@ print(1)
 @byte_order(big)
 var n: u16 = 1
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -6325,7 +6325,7 @@ main()
     val boxed: &Fs = filesystem(2)
 
     boxed.mount(&cfg)
-    print(fs.size(), boxed.open, fs.cfg.block)
+    println(fs.size(), boxed.open, fs.cfg.block)
 ```
 
 ```output
@@ -6343,7 +6343,7 @@ var fs: Fs = Fs(0)
 
 main()
     var b = fs
-    print(b.open)
+    println(b.open)
 ```
 
 ```error
@@ -6385,7 +6385,7 @@ struct Holder
 var h: Holder = Holder(Fs(1))
 
 main()
-    print(h.fs.open)
+    println(h.fs.open)
 ```
 
 ```error
@@ -6567,7 +6567,7 @@ section:
 @section(".rodata")
 const N: int = 4
 
-print(N)
+println(N)
 ```
 
 ```error
@@ -6583,7 +6583,7 @@ f() -> int
     var n: int = 1
     n
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -6597,7 +6597,7 @@ A binding that names several things has no one object for a section to be about,
 @section(".data")
 static var a, b = 1, 2
 
-print(a, b)
+println(a, b)
 ```
 
 ```error
@@ -6630,7 +6630,7 @@ import sysl.threads.*
 count_to_five(state: *int)
     for i in 0..<5
         n = n + 1
-    print(n)
+    println(n)
 
 var a = spawn(&count_to_five, null).unwrap()
 a.join()
@@ -6638,7 +6638,7 @@ a.join()
 var b = spawn(&count_to_five, null).unwrap()
 b.join()
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -6672,12 +6672,12 @@ for its count to be torn by, and reaching it is not crossing a concurrency domai
 
 ```sysl
 next() -> int
-    print("next")
+    println("next")
     42
 
 @thread_local static var n: int = next()
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -6713,8 +6713,8 @@ var seen = 0
 
 spawn(&worker, &seen).unwrap().join()
 
-print(seen)
-print(current.id)
+println(seen)
+println(current.id)
 ```
 
 ```output
@@ -6732,7 +6732,7 @@ main's copy was never touched, so it still reads `1`.
 
 @thread_local static var counter: *int = &count
 
-print(*counter)
+println(*counter)
 ```
 
 ```error
@@ -6747,7 +6747,7 @@ writes the thread pointer an offset would be read from:
 ```sysl target=thumbv7em-freestanding
 @thread_local static var n: int = 0
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -6797,7 +6797,7 @@ is built:
 ```sysl target=aarch64-freestanding
 @thread_local static var n: int = 0
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -6821,12 +6821,12 @@ static var errno: int = 0
 
 fail(state: *int)
     errno = 22
-    print(errno)
+    println(errno)
 
 var t = spawn(&fail, null).unwrap()
 t.join()
 
-print(errno)
+println(errno)
 ```
 
 ```output
@@ -6879,7 +6879,7 @@ val bump: &sync Fn() -> unit = () -> counter.n += 1
 
 bump()
 bump()
-print(counter.n)
+println(counter.n)
 ```
 
 ```output
@@ -6915,7 +6915,7 @@ A freestanding target has no threads for one to be the main one:
 @main_thread
 static var n: int = 0
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -7002,7 +7002,7 @@ probe() -> int
     // The real thing masks interrupts here and restores them after.
     depth()
 
-print(probe())
+println(probe())
 ```
 
 ```output
@@ -7016,7 +7016,7 @@ that wrote it has let the core go; nor do the entry file's statements.
 @pinned
 depth() -> int = 3
 
-print(depth())
+println(depth())
 ```
 
 ```error
@@ -7045,7 +7045,7 @@ likes, so no answer to "which core" stays true long enough to read through:
 @per_cpu
 static var ticks: u64 = 0
 
-print(ticks)
+println(ticks)
 ```
 
 ```error
@@ -7061,7 +7061,7 @@ static var ticks: u64 = 0
 @pins
 tick() -> u64 = ticks
 
-print(tick())
+println(tick())
 ```
 
 ```error
@@ -7111,7 +7111,7 @@ count() -> u64
     var n: u64 = 0
     n
 
-print(count())
+println(count())
 ```
 
 ```error
@@ -7210,7 +7210,7 @@ line_ending() -> string = "\n"
 line_ending() -> string = "\r\n"
 #endif
 
-print("a posix machine", line_ending().len)
+println("a posix machine", line_ending().len)
 ```
 
 ```output
@@ -7259,7 +7259,7 @@ extra() -> int = 1
 another() -> int = 2
 #endif
 
-print(missing_name)
+println(missing_name)
 ```
 
 ```error
@@ -7377,9 +7377,9 @@ host says:
 
 ```sysl
 #if fpu && fpu_dp && hardfloat
-print("floating-point registers, doubles in them, and floats passed in them")
+println("floating-point registers, doubles in them, and floats passed in them")
 #else
-print("something else")
+println("something else")
 #endif
 ```
 
@@ -7418,7 +7418,7 @@ type DCell = i128
 
 @assert(sizeof(DCell) == 2 * sizeof(isize), "a double cell is two cells")
 
-print(sizeof(DCell))
+println(sizeof(DCell))
 ```
 
 ```output
@@ -7473,7 +7473,7 @@ say() -> string = "instrumented"
 say() -> string = "plain"
 #endif
 
-print(say())
+println(say())
 ```
 
 ```output
@@ -7510,7 +7510,7 @@ mode() -> string = "debug"
 mode() -> string = "release"
 #endif
 
-print(mode())
+println(mode())
 ```
 
 ```output
@@ -7534,7 +7534,7 @@ say() -> string = "one"
 say() -> string = "two"
 #endif
 
-print(say())
+println(say())
 ```
 
 ```error
@@ -7557,7 +7557,7 @@ say() -> string = "one"
 say() -> string = "two"
 #endif
 
-print(say())
+println(say())
 ```
 
 ```error
@@ -7577,7 +7577,7 @@ say() -> string = "two"
 say() -> string = "three"
 #endif
 
-print(say())
+println(say())
 ```
 
 ```error
@@ -7618,7 +7618,7 @@ val header = raw"""
 #endif
     """
 
-print(header.contains("<unistd.h>"), header.contains("<windows.h>"), header.starts_with("#include"))
+println(header.contains("<unistd.h>"), header.contains("<windows.h>"), header.starts_with("#include"))
 ```
 
 ```output
@@ -7645,7 +7645,7 @@ val kind = "posix"
 val kind = "other"
 #endif
 
-print(kind, header.contains("#if LIMIT > 2\n#include <stdio.h>\n#endif"))
+println(kind, header.contains("#if LIMIT > 2\n#include <stdio.h>\n#endif"))
 ```
 
 ```output
@@ -7685,7 +7685,7 @@ one does not hide the `#endif` that closes it.
 The quoted condition is the comment's, and so is the '#endif' below it.
 #endif
 */
-print("a comment's lines are its own")
+println("a comment's lines are its own")
 ```
 
 ```output

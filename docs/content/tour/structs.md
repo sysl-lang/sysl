@@ -13,7 +13,7 @@ struct Point
 
 var p = Point(6, 7)
 
-print("point:", p.x, p.y)
+println("point:", p.x, p.y)
 ```
 
 ```output
@@ -35,7 +35,7 @@ var b = a
 
 b.x = 99
 
-print("a:", a.x, "b:", b.x)
+println("a:", a.x, "b:", b.x)
 ```
 
 ```output
@@ -65,9 +65,9 @@ end Vec2
 
 var here = Vec2(3, 4)
 
-print("before:", here.sum())
+println("before:", here.sum())
 here.shift(10, 20)
-print("after:", here.sum())
+println("after:", here.sum())
 ```
 
 ```output
@@ -97,7 +97,7 @@ end Rect
 
 var r = Rect(3, 4)
 
-print("area:", r.area, "perimeter:", r.perimeter)
+println("area:", r.area, "perimeter:", r.perimeter)
 ```
 
 ```output
@@ -123,7 +123,7 @@ struct Rect
     square(n: int) -> Rect = Rect(n, n)
 end Rect
 
-print("square:", Rect.square(5).area)
+println("square:", Rect.square(5).area)
 ```
 
 ```output

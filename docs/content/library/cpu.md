@@ -55,7 +55,7 @@ crc(word: u64) -> u32
 crc(word: u64) -> u32 = crc_portable(word)
 #endif
 
-print(f"${crc(0x0123_4567_89ab_cdef)}%x")
+println(f"${crc(0x0123_4567_89ab_cdef)}%x")
 ```
 
 ```output
@@ -90,7 +90,7 @@ is refused while compiling, and the refusal lists the ones there are:
 ```sysl
 import sysl.cpu
 
-print(cpu.has("crcc"))
+println(cpu.has("crcc"))
 ```
 
 ```error
@@ -103,7 +103,7 @@ both writes each branch under its own `#if`:
 ```sysl
 import sysl.cpu
 
-print(cpu.has("avx2"))
+println(cpu.has("avx2"))
 ```
 
 ```error
@@ -129,7 +129,7 @@ import sysl.cpu
 // Each list opens with its processor's baseline, `fp-armv8` or `sse`, which every one of them has.
 val all = cpu.names()
 
-print(all.len > 0 && cpu.has(all[0]))
+println(all.len > 0 && cpu.has(all[0]))
 ```
 
 ```output

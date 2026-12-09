@@ -101,8 +101,8 @@ nothing about it was ever wrong for C. The refusal's last sentence changes to al
 extern strchr(s: *nonnull u8, c: i32) -> Option[*nonnull u8]
 
 strchr(text.ptr, i32(c)) match
-    Some(at) -> print(at - text.ptr)
-    None -> print("absent")
+    Some(at) -> println(at - text.ptr)
+    None -> println("absent")
 ```
 
 Optionally, the header could spell these with clang's `_Nonnull` / `_Nullable` under

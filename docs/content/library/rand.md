@@ -21,8 +21,8 @@ import sysl.rand.rng
 
 var g = rng(42, 54)
 
-print(g.below(6), g.below(6), g.below(6))
-print(g.boolean())
+println(g.below(6), g.below(6), g.below(6))
+println(g.boolean())
 ```
 
 ```output
@@ -59,8 +59,8 @@ var a = rng(7, 1)
 var b = rng(7, 1)
 var c = rng(7, 2)
 
-print(a.next_u32() == b.next_u32())
-print(a.next_u32() == c.next_u32())
+println(a.next_u32() == b.next_u32())
+println(a.next_u32() == c.next_u32())
 ```
 
 ```output
@@ -87,7 +87,7 @@ import sysl.posix.rand.seed_from_os
 
 var g = rng(seed_from_os().unwrap_or(0), 1)
 
-print(g.below(100) < 100)
+println(g.below(100) < 100)
 ```
 
 ```output
@@ -113,7 +113,7 @@ import sysl.posix.rand.entropy_from_os
 
 var salt: [16]u8 = [0; 16]
 
-print(entropy_from_os(salt[..]))
+println(entropy_from_os(salt[..]))
 ```
 
 ```output
@@ -150,8 +150,8 @@ var counts: []int = [0; 6]
 for i in 0..<6000
     counts[usize(g.below(6))] += 1
 
-print(counts[0] > 850 && counts[0] < 1150)
-print(counts[5] > 850 && counts[5] < 1150)
+println(counts[0] > 850 && counts[0] < 1150)
+println(counts[5] > 850 && counts[5] < 1150)
 ```
 
 ```output
@@ -174,7 +174,7 @@ var xs = [1, 2, 3, 4, 5]
 
 g.shuffle(xs)
 
-print(xs.len)
+println(xs.len)
 ```
 
 ```output

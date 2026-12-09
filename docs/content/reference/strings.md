@@ -63,7 +63,7 @@ var s = 1234.to_string()
 val b = s.bytes
 
 s = "zz"
-print(b.len, b[0], s)
+println(b.len, b[0], s)
 ```
 
 ```output
@@ -114,12 +114,12 @@ var good: [2]u8 = [0xC3, 0xA9]
 var bad: [2]u8 = [0xC3, 0x28]
 
 from_utf8(good) match
-    Ok(t) -> print("ok", t.len, t)
-    Err(e) -> print("bad", e.offset)
+    Ok(t) -> println("ok", t.len, t)
+    Err(e) -> println("bad", e.offset)
 
 from_utf8(bad) match
-    Ok(t) -> print("ok", t.len)
-    Err(e) -> print("bad at", e.offset, "truncated:", e.truncated)
+    Ok(t) -> println("ok", t.len)
+    Err(e) -> println("bad at", e.offset, "truncated:", e.truncated)
 ```
 
 ```output
@@ -161,7 +161,7 @@ import sysl.raw.{str_alias, str_cast}
 
 var bytes: [5]u8 = [104, 105, 33, 33, 33]
 
-print(str_cast(bytes[0..<3]), str_alias(bytes[0..<2]))
+println(str_cast(bytes[0..<3]), str_alias(bytes[0..<2]))
 ```
 
 ```output
@@ -174,7 +174,7 @@ add:
 ```sysl
 var bytes: [3]u8 = [104, 105, 33]
 
-print(str_cast(bytes[..]))
+println(str_cast(bytes[..]))
 ```
 
 ```error
@@ -188,7 +188,7 @@ import sysl.text.from_utf8_unchecked
 
 var bytes: [3]u8 = [104, 105, 33]
 
-print(from_utf8_unchecked(bytes))
+println(from_utf8_unchecked(bytes))
 ```
 
 ```output
@@ -223,7 +223,7 @@ val viewed = str_view(store[0..<2])
 val copied = from_utf8_unchecked(store[0..<2])
 
 store[1] = 97
-print(viewed, copied)
+println(viewed, copied)
 ```
 
 ```output
@@ -268,7 +268,7 @@ frame() -> usize
     shout(s) + measure(text[0..<2]) + s[3..<6].len
 end frame
 
-print(frame())
+println(frame())
 ```
 
 ```output
@@ -300,7 +300,7 @@ noted()
 end noted
 
 noted()
-print(made(), last)
+println(made(), last)
 ```
 
 ```output
@@ -367,7 +367,7 @@ val n = 4
 val r: &sync Reg = Reg(s"dev$n")
 val job: &sync Fn() -> string = () -> r.tag[1..<r.tag.len]
 
-print(job(), r.tag)
+println(job(), r.tag)
 ```
 
 ```output
@@ -409,13 +409,13 @@ bytes. A program links none of it unless it calls into it.
 ```sysl
 var s = "héllo"
 
-print(s.len, s[0], s[1], s[2])
+println(s.len, s[0], s[1], s[2])
 
 var count = 0
 
 for c in s.chars do count += 1
 
-print(count, s.bytes.len)
+println(count, s.bytes.len)
 ```
 
 ```output
@@ -458,7 +458,7 @@ The bytes are a `[]const u8`, the type that records exactly this. To modify them
 ```sysl
 var s = "héllo"
 
-print(s[0..<1], s[1..<3], s[3..])
+println(s[0..<1], s[1..<3], s[3..])
 ```
 
 ```output
@@ -471,7 +471,7 @@ same runtime-safety category as a bounds check and a failed `char(u)`:
 ```sysl
 var s = "héllo"
 
-print(s[0..<2])
+println(s[0..<2])
 ```
 
 Byte 2 is the second half of the `é`, so that program stops there — no message, no unwinding.
@@ -499,11 +499,11 @@ consumes nothing:
 var s = "héllo"
 var cur = s.chars
 
-print(cur.offset, cur.count(), cur.peek().unwrap())
+println(cur.offset, cur.count(), cur.peek().unwrap())
 
 cur.next()
 
-print(cur.offset, cur.peek().unwrap())
+println(cur.offset, cur.peek().unwrap())
 ```
 
 ```output
@@ -526,7 +526,7 @@ var s = "héllo"
 
 for pair in char_indices(s.bytes)
     val (i, c) = pair
-    print(i, c)
+    println(i, c)
 ```
 
 ```output
@@ -551,7 +551,7 @@ import sysl.text.is_char_boundary
 var s = "héllo"
 var b = s.bytes
 
-print(is_char_boundary(b[1]), is_char_boundary(b[2]), is_char_boundary(b[3]))
+println(is_char_boundary(b[1]), is_char_boundary(b[2]), is_char_boundary(b[3]))
 ```
 
 ```output
@@ -566,14 +566,14 @@ order. A literal is also a pattern, matched by the same comparison:
 ```sysl
 var s = "héllo"
 
-print("abc" < "abd", "abc" == "abc", s == "héllo")
+println("abc" < "abd", "abc" == "abc", s == "héllo")
 
 var verdict = "yes" match
     "no" -> 0
     "yes" -> 1
     else 2
 
-print(verdict)
+println(verdict)
 ```
 
 ```output
@@ -601,7 +601,7 @@ var t = a + "llo"
 
 t += "!"
 
-print(t, t.len)
+println(t, t.len)
 ```
 
 ```output
@@ -613,7 +613,7 @@ héllo! 7
 ```sysl
 var n = 7
 
-print("n=" + n)
+println("n=" + n)
 ```
 
 ```error
@@ -641,7 +641,7 @@ member wherever the type does not declare one of that name, so it needs no impor
 ```sysl
 val n = 42
 
-print(n.to_string(), true.to_string(), 'é'.to_string(), 2.5.to_string(), "already".to_string())
+println(n.to_string(), true.to_string(), 'é'.to_string(), 2.5.to_string(), "already".to_string())
 ```
 
 ```output
@@ -674,7 +674,7 @@ struct Ticket
 
     to_string(self) -> string = s"#${self.n}"
 
-print(Ticket(7).to_string(), Ticket(7))
+println(Ticket(7).to_string(), Ticket(7))
 ```
 
 ```output
@@ -698,7 +698,7 @@ abab 42 4
 A call of `str` with no declaration of the name in scope is an unknown function:
 
 ```sysl
-print(str(21))
+println(str(21))
 ```
 
 ```error
@@ -734,8 +734,8 @@ enum Shape
 
 var p = Point(1, 2)
 
-print(p.to_string())
-print(p, Circle(3), Dot)
+println(p.to_string())
+println(p, Circle(3), Dot)
 ```
 
 ```output
@@ -758,7 +758,7 @@ impl Display for Point
 
 var p = Point(1, 2)
 
-print(p.to_string())
+println(p.to_string())
 ```
 
 ```output
@@ -781,8 +781,8 @@ impl Display for Point
 
 var p: &Point = Point(1, 2)
 
-print(p)
-print(s"at $p")
+println(p)
+println(s"at $p")
 ```
 
 ```output
@@ -799,7 +799,7 @@ struct Point
 
 var p: &Point = Point(1, 2)
 
-print(p)
+println(p)
 ```
 
 ```output
@@ -832,7 +832,7 @@ val p: *int = ptr_cast(0x1000)
 val a: *Area = &Square(3)
 val f: &Fn(int) -> int = x -> x + 1
 
-print(z, p, a, f)
+println(z, p, a, f)
 ```
 
 ```output
@@ -847,7 +847,7 @@ splices a value in. `$$` is one literal dollar.
 ```sysl
 var n = 7
 
-print(s"n is $n, ${n * 2} doubled, $$5")
+println(s"n is $n, ${n * 2} doubled, $$5")
 ```
 
 ```output
@@ -882,7 +882,7 @@ val p = Point(3, -4)
 val c = 'é'
 val n: i64 = -9223372036854775807 - 1
 
-print(f"p=${p} c=$c n=$n nested=${f"[${p.x}]"} ok=${true}")
+println(f"p=${p} c=$c n=$n nested=${f"[${p.x}]"} ok=${true}")
 ```
 
 ```output
@@ -901,7 +901,7 @@ sign and justification.
 ```sysl
 var n = 7
 
-print(f"${n}%03d|${2.5}%08.2f|${"hi"}%-5s|")
+println(f"${n}%03d|${2.5}%08.2f|${"hi"}%-5s|")
 ```
 
 ```output
@@ -918,7 +918,7 @@ formats.
 ```sysl
 var n = 7
 
-print(f"${n}%s")
+println(f"${n}%s")
 ```
 
 ```error
@@ -936,7 +936,7 @@ does for any `%s`.
 ```sysl
 val n: i8 = -6
 
-print(f"[${n}%+05d] [${n}%x] [${n}%#o] [${255}%#b] [${42}%-6u]")
+println(f"[${n}%+05d] [${n}%x] [${n}%#o] [${255}%#b] [${42}%-6u]")
 ```
 
 ```output
@@ -950,10 +950,10 @@ or an `i1024` as much as a `u8`, and `%d` prints what `to_string` does:
 val wide: u256 = (1 << 255) + 0xabc
 val low: i256 = -(1 << 200)
 
-print(f"${wide}%x")
-print(f"${wide}%d")
-print(f"${low}%d")
-print(f"[${low}%#x]")
+println(f"${wide}%x")
+println(f"${wide}%d")
+println(f"${low}%d")
+println(f"[${low}%#x]")
 ```
 
 ```output
@@ -967,7 +967,7 @@ print(f"[${low}%#x]")
 val name = "zoë"
 val cut = 2
 
-print(f"[${name}%-6s] [${name}%6s] [${name}%.${cut}s] [${name}%-8.${cut}s]")
+println(f"[${name}%-6s] [${name}%6s] [${name}%.${cut}s] [${name}%-8.${cut}s]")
 ```
 
 ```output
@@ -997,7 +997,7 @@ written where the digits would go. Flags stay as they are, and either count, or 
 val x = 3.14159265
 
 for n in [0, 2, 6]
-    print(f"[${x}%.${n}f] [${42}%0${n + 3}d]")
+    println(f"[${x}%.${n}f] [${42}%0${n + 3}d]")
 ```
 
 ```output
@@ -1015,7 +1015,7 @@ exactly as it is handed written digits. A count that is not an integer is refuse
 ```sysl
 val x = 1.5
 
-print(f"${x}%.${x}f")
+println(f"${x}%.${x}f")
 ```
 
 ```error
@@ -1039,9 +1039,9 @@ impl Display for Point
 
 val p = Point(1, 2)
 
-print(f"${p} [${p}%20?] ${"hi"}%?")
-print(p.debug_string(), 'c'.debug_string(), Some("x").debug_string())
-print(p.to_string(), p.debug_string())
+println(f"${p} [${p}%20?] ${"hi"}%?")
+println(p.debug_string(), 'c'.debug_string(), Some("x").debug_string())
+println(p.to_string(), p.debug_string())
 ```
 
 ```output
@@ -1062,7 +1062,7 @@ Double-quoted and UTF-8, with the usual escape table. A one-quote literal may no
 and a comment marker inside one is ordinary text. `raw"…"` does no escape decoding:
 
 ```sysl
-print(raw"a\nb".len, "a\nb".len, raw"a\nb")
+println(raw"a\nb".len, "a\nb".len, raw"a\nb")
 ```
 
 ```output
@@ -1087,7 +1087,7 @@ run() -> string
         """
     block
 
-print(run().len)
+println(run().len)
 prints(run())
 ```
 
@@ -1157,7 +1157,7 @@ var big = "the quick brown fox"
 var piece = big[4..<9]
 var alone = piece.copy()
 
-print(piece, alone, piece == alone)
+println(piece, alone, piece == alone)
 ```
 
 ```output
@@ -1167,7 +1167,7 @@ quick quick true
 **`string(c)`** encodes one scalar value:
 
 ```sysl
-print(string('é').len, string('a'))
+println(string('é').len, string('a'))
 ```
 
 ```output
@@ -1187,7 +1187,7 @@ sb.push("n=")
 sb.push_int(42)
 sb.push_char('!')
 
-print(sb.finish())
+println(sb.finish())
 ```
 
 ```output
@@ -1227,7 +1227,7 @@ extern strlen(s: *u8) -> usize
 
 var cs = cstring("a\u{0}b")
 
-print(cs.len, strlen(cs.ptr))
+println(cs.len, strlen(cs.ptr))
 ```
 
 ```output
@@ -1249,7 +1249,7 @@ already sitting in memory in exactly the shape C reads. `c"…"` is that constan
 ```sysl
 extern strlen(s: *u8) -> usize
 
-print(strlen(c"hello"))
+println(strlen(c"hello"))
 ```
 
 ```output
@@ -1266,7 +1266,7 @@ A `c"…"` containing an interior NUL is a compile error rather than a truncatio
 ```sysl
 extern strlen(s: *u8) -> usize
 
-print(strlen(c"a\u{0}b"))
+println(strlen(c"a\u{0}b"))
 ```
 
 ```error
@@ -1301,7 +1301,7 @@ var count = 0
 
 for c in name.chars do count += 1
 
-print(tail, name.len, name[0], count, tail == "console", name < "/dev/null")
+println(tail, name.len, name[0], count, tail == "console", name < "/dev/null")
 ```
 
 ```output
@@ -1319,7 +1319,7 @@ val messages = ["out of range", "not permitted", "no such device"]
 
 var i = 2
 
-print(messages[i], messages[i].len, messages[0][0..<3])
+println(messages[i], messages[i].len, messages[0][0..<3])
 ```
 
 ```output
@@ -1338,7 +1338,7 @@ Requiring an allocator: `from_utf8`, `copy()`, concatenation, `string(c)`, `str_
 var greeting = "hello"
 var full = greeting + " world"
 
-print(full)
+println(full)
 ```
 
 ```error
@@ -1358,7 +1358,7 @@ pass. With the form off, the default, every string's bytes are elsewhere, so thi
 
 param_view(s: string) -> []const u8 = s.bytes
 
-print(param_view("abcdefgh"[0..<3]).len)
+println(param_view("abcdefgh"[0..<3]).len)
 ```
 
 ```output
@@ -1439,7 +1439,7 @@ var got: Buf[u8] = buf()
 
 got.push(0x7F)
 got.push('E')
-print(got.view() == b"\x7FE", from_utf8(b"a\xFFb").is_err(), from_utf8(b"caf\xC3\xA9").unwrap())
+println(got.view() == b"\x7FE", from_utf8(b"a\xFFb").is_err(), from_utf8(b"caf\xC3\xA9").unwrap())
 ```
 
 ```output

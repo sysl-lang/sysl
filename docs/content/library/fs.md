@@ -25,7 +25,7 @@ warning — it is a fact about which module exists, and it is checked at the **i
 
 import sysl.fs.exists
 
-print(exists("/tmp"))
+println(exists("/tmp"))
 ```
 
 ```error
@@ -60,16 +60,16 @@ var path = s"/tmp/sysl-fs-doc-1-${pid()}.txt"
 
 write_text(path, "hello\n").unwrap()
 
-print(read_text(path).unwrap().len)
+println(read_text(path).unwrap().len)
 
 append_text(path, "again\n").unwrap()
 
-print(read_bytes(path).unwrap().len)
+println(read_bytes(path).unwrap().len)
 prints(read_text(path).unwrap())
 
 remove_file(path).unwrap()
 
-print(exists(path))
+println(exists(path))
 ```
 
 ```output
@@ -106,8 +106,8 @@ val f = s"/tmp/sysl-fs-doc-not-utf8-${pid()}.txt"
 write_bytes(f, [u8('o'), u8('k'), 255]).unwrap()
 
 read_text(f) match
-    Ok(s) -> print("read", s)
-    Err(e) -> print("refused:", e)
+    Ok(s) -> println("read", s)
+    Err(e) -> println("refused:", e)
 
 remove_file(f).unwrap()
 ```
@@ -138,13 +138,13 @@ val path = s"/tmp/sysl-fs-doc-write-mode-${pid()}.txt"
 
 write_text(path, "key\n", 0o600).unwrap()
 
-print(metadata(path).unwrap().permissions() == 0o600)
+println(metadata(path).unwrap().permissions() == 0o600)
 
 set_permissions(path, 0o640).unwrap()
 append_text(path, "more\n", 0o600).unwrap()
 write_text(path, "replaced\n", 0o600).unwrap()
 
-print(metadata(path).unwrap().permissions() == 0o640, read_text(path).unwrap().len)
+println(metadata(path).unwrap().permissions() == 0o640, read_text(path).unwrap().len)
 
 remove_file(path).unwrap()
 ```
@@ -173,7 +173,7 @@ write_text_atomic(config, "retries = 3\n").unwrap()
 write_text_atomic(config, "retries = 5\n").unwrap()
 
 prints(read_text(config).unwrap())
-print(entries(dir).unwrap().len())
+println(entries(dir).unwrap().len())
 
 val cache = join(dir, "cache")
 
@@ -184,8 +184,8 @@ for who in ["first", "second"]
     write_text(join(staged, "built-by"), who).unwrap()
     publish_dir(staged, cache).unwrap()
 
-print(read_text(join(cache, "built-by")).unwrap())
-print(entries(dir).unwrap().len())
+println(read_text(join(cache, "built-by")).unwrap())
+println(entries(dir).unwrap().len())
 
 remove_dir_all(dir).unwrap()
 ```
@@ -275,8 +275,8 @@ know comes back in its words for that ("Unknown error: 4242"). A target with no 
 import sysl.fs.read_text
 
 read_text("/tmp/sysl-fs-doc-missing.txt") match
-    Ok(s) -> print("read", s.len)
-    Err(e) -> print("refused:", e, e.code())
+    Ok(s) -> println("read", s.len)
+    Err(e) -> println("refused:", e, e.code())
 ```
 
 ```output
@@ -306,7 +306,7 @@ extern "__errno_location" errno_location() -> *i32
 
 val mine = if c_rmdir(c"/no-such-dir") != 0 then from_errno(errno_location()[0]) else Other(0)
 
-print(mine == NotFound, mine == open("/no-such-dir").unwrap_err(), from_errno(4242).code())
+println(mine == NotFound, mine == open("/no-such-dir").unwrap_err(), from_errno(4242).code())
 ```
 
 ```output
@@ -348,9 +348,9 @@ words(code: int, into: *u8, room: usize, got: *usize) -> int
     0
 end words
 
-print(IoError.Other(77).message())
-print(IoError.Other(16).message())
-print(IoError.Other(4242).message())
+println(IoError.Other(77).message())
+println(IoError.Other(16).message())
+println(IoError.Other(4242).message())
 ```
 
 ```output
@@ -427,7 +427,7 @@ f.write("kept".bytes)
 
 val n = f.into_raw_fd().unwrap()
 
-print(n >= 0, f.fd().is_err(), read_text(path).unwrap())
+println(n >= 0, f.fd().is_err(), read_text(path).unwrap())
 remove_file(path).unwrap()
 ```
 
@@ -479,15 +479,15 @@ var f = open_with(path, fresh).unwrap()
 f.write("first".bytes)
 f.close().unwrap()
 
-print(metadata(path).unwrap().permissions() == 0o600)
-print(open_with(path, fresh).unwrap_err())
+println(metadata(path).unwrap().permissions() == 0o600)
+println(open_with(path, fresh).unwrap_err())
 
 symlink(path, link).unwrap()
 
 val refused = open_with(link, open_options().write().truncate().nofollow()).unwrap_err()
 
-print(refused.refused_link(), refused)
-print(read_text(path).unwrap())
+println(refused.refused_link(), refused)
+println(read_text(path).unwrap())
 
 remove_file(link).unwrap()
 remove_file(path).unwrap()
@@ -515,7 +515,7 @@ log.write("entry 1\n".bytes)
 log.flush().unwrap()
 log.close().unwrap()
 
-print(read_text(path).unwrap() == "entry 1\n")
+println(read_text(path).unwrap() == "entry 1\n")
 remove_file(path).unwrap()
 ```
 
@@ -542,7 +542,7 @@ for line in lines(&f)
     prints("]")
 
 prints("\n")
-print(f.failed(), f.at_end())
+println(f.failed(), f.at_end())
 
 f.close().unwrap()
 remove_file(path).unwrap()
@@ -577,7 +577,7 @@ write_text(path, "abcdef").unwrap()
 var f = open(path).unwrap()
 var window: [4]u8
 
-print(f.read(window).len)
+println(f.read(window).len)
 remove_file(path).unwrap()
 ```
 
@@ -596,7 +596,7 @@ var path = s"/tmp/sysl-fs-doc-4-${pid()}.txt"
 
 write_text(path, "0123456789").unwrap()
 
-print(size_of(path).unwrap())
+println(size_of(path).unwrap())
 
 var f = open(path).unwrap()
 var window: [4]u8
@@ -605,8 +605,8 @@ f.seek(6).unwrap()
 
 var got = f.read(window)
 
-print(f.tell().unwrap(), got.len, got[0])
-print(f.size().unwrap())
+println(f.tell().unwrap(), got.len, got[0])
+println(f.size().unwrap())
 
 f.close().unwrap()
 remove_file(path).unwrap()
@@ -652,11 +652,11 @@ write_text(path, "0123456789").unwrap()
 var f = open_update(path).unwrap()
 var window: [3]u8
 
-print(f.read_at(4, window).unwrap()[0], f.tell().unwrap())
-print(f.write_at(8, "XY".bytes).unwrap(), f.tell().unwrap())
+println(f.read_at(4, window).unwrap()[0], f.tell().unwrap())
+println(f.write_at(8, "XY".bytes).unwrap(), f.tell().unwrap())
 f.write("A".bytes)
 f.sync().unwrap()
-print(read_text(path).unwrap(), f.extent().unwrap())
+println(read_text(path).unwrap(), f.extent().unwrap())
 
 f.close().unwrap()
 remove_file(path).unwrap()
@@ -689,14 +689,14 @@ var f = create(path).unwrap()
 
 f.close().unwrap()
 
-print(f.closed(), f.at_end())
-print(f.close().is_ok())
-print(f.seek(0).unwrap_err(), f.seek(0).unwrap_err().code())
+println(f.closed(), f.at_end())
+println(f.close().is_ok())
+println(f.seek(0).unwrap_err(), f.seek(0).unwrap_err().code())
 
 var window: [4]u8
 var got = f.read(window)
 
-print(got.len, f.failed())
+println(got.len, f.failed())
 
 remove_file(path).unwrap()
 ```
@@ -749,17 +749,17 @@ import sysl.io.Reader
 
 var f = open("/tmp").unwrap()
 
-print(f.read_failure().is_none())
+println(f.read_failure().is_none())
 
 var window: [8]u8
 var got = f.read(window)
 
-print(got.len, f.failed())
+println(got.len, f.failed())
 
 val why = f.read_failure().unwrap()
 
-print(why.code(), why == IoError.IsADirectory)
-print(f.read(window).len, f.read_failure().unwrap().code())
+println(why.code(), why == IoError.IsADirectory)
+println(f.read(window).len, f.read_failure().unwrap().code())
 ```
 
 ```output
@@ -805,11 +805,11 @@ writer.lock(LockKind.Exclusive).unwrap()
 
 val refused = reader.try_lock(LockKind.Shared).unwrap_err()
 
-print(refused.would_block(), refused.message())
+println(refused.would_block(), refused.message())
 
 writer.unlock().unwrap()
-print(reader.try_lock(LockKind.Shared).is_ok(), writer.try_lock(LockKind.Shared).is_ok())
-print(writer.try_lock(LockKind.Exclusive).unwrap_err().would_block())
+println(reader.try_lock(LockKind.Shared).is_ok(), writer.try_lock(LockKind.Shared).is_ok())
+println(writer.try_lock(LockKind.Exclusive).unwrap_err().would_block())
 
 writer.close().unwrap()
 reader.close().unwrap()
@@ -858,7 +858,7 @@ glance.close().unwrap()
 
 var other = open(path).unwrap()
 
-print(other.try_lock(LockKind.Shared).unwrap_err().would_block())
+println(other.try_lock(LockKind.Shared).unwrap_err().would_block())
 
 other.close().unwrap()
 held.close().unwrap()
@@ -901,20 +901,20 @@ write_text(path, "version 1").unwrap()
 var reader = open(path).unwrap()
 var first: [1]u8
 
-print(from_utf8(reader.read(first)).unwrap())
+println(from_utf8(reader.read(first)).unwrap())
 
 var writer = open_update(path).unwrap()
 
 writer.lock(LockKind.Exclusive).unwrap()
 writer.write("VERSION 2".bytes)
 writer.unlock().unwrap()
-print(read_text(path).unwrap())
+println(read_text(path).unwrap())
 
 reader.lock(LockKind.Shared).unwrap()
 
 var rest: [16]u8
 
-print(from_utf8(reader.read(rest)).unwrap())
+println(from_utf8(reader.read(rest)).unwrap())
 
 writer.close().unwrap()
 reader.close().unwrap()
@@ -937,7 +937,7 @@ import sysl.fs.{File, LockKind}
 on_tick(f: File) -> bool = f.lock(LockKind.Shared).is_ok()
 
 main()
-    print(1)
+    println(1)
 ```
 
 ```error
@@ -1007,11 +1007,11 @@ count(path: string, b: u8) -> int
     for x in m.bytes() do if x == b then n += 1
 
     remove_file(path).unwrap()
-    print(m.len(), m.bytes()[0..<6].len)
+    println(m.len(), m.bytes()[0..<6].len)
     n
 
-print(count(path, u8('e')))
-print(map_file(path).unwrap_err() == NotFound, map_file("/tmp").unwrap_err() == IsADirectory)
+println(count(path, u8('e')))
+println(map_file(path).unwrap_err() == NotFound, map_file("/tmp").unwrap_err() == IsADirectory)
 ```
 
 ```output
@@ -1076,8 +1076,8 @@ val m = map_file(path).unwrap()
 for a in [Advice.Sequential, Advice.WillNeed, Advice.DontNeed]
     m.advise(a, 3, 5).unwrap()
 
-print(m.advise(Advice.Normal, 0, m.len() + 1).is_err(), page_size() >= 512)
-print(m.bytes()[0..<7].len, m.bytes()[0])
+println(m.advise(Advice.Normal, 0, m.len() + 1).is_err(), page_size() >= 512)
+println(m.bytes()[0..<7].len, m.bytes()[0])
 remove_file(path).unwrap()
 ```
 
@@ -1156,11 +1156,11 @@ var g = open_update(path).unwrap()
 
 put(g)
 g.close().unwrap()
-print(read_text(path).unwrap())
+println(read_text(path).unwrap())
 
 var ro = open(path).unwrap()
 
-print(ro.map_mut().unwrap_err() == PermissionDenied)
+println(ro.map_mut().unwrap_err() == PermissionDenied)
 ro.close().unwrap()
 remove_file(path).unwrap()
 ```
@@ -1181,16 +1181,16 @@ var b = s"/tmp/sysl-fs-doc-6b-${pid()}.txt"
 
 write_text(a, "x").unwrap()
 
-print(exists(a), is_file(a), is_dir(a), readable(a), writable(a))
-print(is_dir("/tmp"), is_file("/tmp"))
+println(exists(a), is_file(a), is_dir(a), readable(a), writable(a))
+println(is_dir("/tmp"), is_file("/tmp"))
 
 rename(a, b).unwrap()
 
-print(exists(a), exists(b), size_of(b).unwrap())
+println(exists(a), exists(b), size_of(b).unwrap())
 
 remove_file(b).unwrap()
 
-print(exists(b), remove_file(b).unwrap_err())
+println(exists(b), remove_file(b).unwrap_err())
 ```
 
 ```output
@@ -1210,8 +1210,8 @@ import sysl.fs.{metadata, exists}
 
 val p = "/tmp\0zzz"
 
-print(metadata(p).unwrap_err())
-print(exists(p), exists(p[0..<4]))
+println(metadata(p).unwrap_err())
+println(exists(p), exists(p[0..<4]))
 ```
 
 ```output
@@ -1257,11 +1257,11 @@ val c = s"/tmp/sysl-fs-doc-rn-c-${pid()}.txt"
 write_text(a, "from").unwrap()
 write_text(b, "to").unwrap()
 
-print(rename_no_replace(a, b).unwrap_err(), read_text(b).unwrap())
+println(rename_no_replace(a, b).unwrap_err(), read_text(b).unwrap())
 
 rename_no_replace(a, c).unwrap()
 
-print(read_text(c).unwrap())
+println(read_text(c).unwrap())
 
 remove_file(b).unwrap()
 remove_file(c).unwrap()
@@ -1303,13 +1303,13 @@ remove_dir_all(dir).unwrap()
 make_dir_all(join(dir, "a/b/c")).unwrap()
 write_text(join(dir, "a/b/note.txt"), "hi").unwrap()
 
-print(is_dir(join(dir, "a/b/c")))
+println(is_dir(join(dir, "a/b/c")))
 
 make_dir_all(join(dir, "a/b")).unwrap()          // already there, and that is success
 
 remove_dir_all(dir).unwrap()
 
-print(exists(dir))
+println(exists(dir))
 ```
 
 ```output
@@ -1336,8 +1336,8 @@ set_permissions(path, 0o644).unwrap()
 
 var m = metadata(path).unwrap()
 
-print(m.size, m.kind(), m.is_file(), m.is_dir())
-print(m.permissions() == 0o644, m.links >= 1, m.modified.us > 0)
+println(m.size, m.kind(), m.is_file(), m.is_dir())
+println(m.permissions() == 0o644, m.links >= 1, m.modified.us > 0)
 
 remove_file(path).unwrap()
 ```
@@ -1367,11 +1367,11 @@ var path = s"/tmp/sysl-fs-doc-mode-${pid()}.txt"
 
 var f = create(path, 0o600).unwrap()
 
-print(metadata(path).unwrap().permissions() == 0o600)
+println(metadata(path).unwrap().permissions() == 0o600)
 
 f.set_permissions(0o640).unwrap()
 
-print(metadata(path).unwrap().permissions() == 0o640)
+println(metadata(path).unwrap().permissions() == 0o640)
 
 f.close().unwrap()
 remove_file(path).unwrap()
@@ -1406,12 +1406,12 @@ val path = s"/tmp/sysl-fs-doc-exec-${pid()}.sh"
 
 write_text(path, "#!/bin/sh\necho hi\n").unwrap()
 set_permissions(path, 0o755).unwrap()
-print(metadata(path).unwrap().executable(), executable(path))
+println(metadata(path).unwrap().executable(), executable(path))
 
 set_permissions(path, 0o644).unwrap()
-print(metadata(path).unwrap().executable(), executable(path))
+println(metadata(path).unwrap().executable(), executable(path))
 
-print(metadata("/tmp").unwrap().executable(), executable("/tmp"))
+println(metadata("/tmp").unwrap().executable(), executable("/tmp"))
 
 remove_file(path).unwrap()
 ```
@@ -1440,16 +1440,16 @@ write_text(path, "mine").unwrap()
 
 val m = metadata(path).unwrap()
 
-print(m.owner == user())
+println(m.owner == user())
 
 set_owner(path, m.owner, m.group).unwrap()
-print(metadata(path).unwrap().owner == m.owner)
+println(metadata(path).unwrap().owner == m.owner)
 
 set_owner(path, unchanged, m.group).unwrap()
-print(metadata(path).unwrap().owner == m.owner)
+println(metadata(path).unwrap().owner == m.owner)
 
 set_owner(path, unchanged, unchanged).unwrap()
-print(unchanged == 4294967295)
+println(unchanged == 4294967295)
 
 remove_file(path).unwrap()
 ```
@@ -1482,9 +1482,9 @@ symlink("/bin/sh", link).unwrap()
 
 val mine = link_metadata(link).unwrap()
 
-print(set_link_owner(link, mine.owner, mine.group).is_ok())
-print(metadata(link).unwrap().owner == 0)
-print(user() == 0 || set_owner(link, mine.owner, mine.group).unwrap_err() == IoError.NotPermitted)
+println(set_link_owner(link, mine.owner, mine.group).is_ok())
+println(metadata(link).unwrap().owner == 0)
+println(user() == 0 || set_owner(link, mine.owner, mine.group).unwrap_err() == IoError.NotPermitted)
 
 remove_file(link).unwrap()
 ```
@@ -1513,7 +1513,7 @@ val path = s"/tmp/sysl-fs-doc-modified-${pid()}.txt"
 
 write_text(path, "x").unwrap()
 set_modified(path, Instant(1500000000000000)).unwrap()
-print(metadata(path).unwrap().modified.us / 1000000)
+println(metadata(path).unwrap().modified.us / 1000000)
 
 remove_file(path).unwrap()
 ```
@@ -1550,11 +1550,11 @@ set_times(file, None, Some(Instant(1300000000000001))).unwrap()
 
 val m = metadata(file).unwrap()
 
-print(f"${m.accessed.us} ${m.modified.us}")
+println(f"${m.accessed.us} ${m.modified.us}")
 
 link_set_times(link, Some(Instant(1000000000000000)), Some(Instant(1000000000000000))).unwrap()
-print(link_metadata(link).unwrap().modified.us)
-print(metadata(file).unwrap().modified.us)
+println(link_metadata(link).unwrap().modified.us)
+println(metadata(file).unwrap().modified.us)
 
 remove_dir_all(dir).unwrap()
 ```
@@ -1590,7 +1590,7 @@ val path = s"/tmp/sysl-fs-doc-created-${pid()}.txt"
 write_text(path, "x").unwrap()
 
 // Known on this machine or not, a birth time is never one in the future.
-print(metadata(path).unwrap().created match
+println(metadata(path).unwrap().created match
     Some(t) -> t.us <= now().us + 1000000
     None -> true)
 
@@ -1615,7 +1615,7 @@ import sysl.fs.space
 
 val s = space("/tmp").unwrap()
 
-print(s.total > 0, s.available <= s.free, s.free <= s.total)
+println(s.total > 0, s.available <= s.free, s.free <= s.total)
 ```
 
 ```output
@@ -1641,14 +1641,14 @@ write_text(join(dir, "target"), "hello").unwrap()
 
 symlink("target", join(dir, "here")).unwrap()
 
-print(read_link(join(dir, "here")).unwrap())
-print(is_link(join(dir, "here")), is_link(join(dir, "target")))
-print(metadata(join(dir, "here")).unwrap().size)
+println(read_link(join(dir, "here")).unwrap())
+println(is_link(join(dir, "here")), is_link(join(dir, "target")))
+println(metadata(join(dir, "here")).unwrap().size)
 
 hard_link(join(dir, "target"), join(dir, "second")).unwrap()
 
-print(metadata(join(dir, "target")).unwrap().links)
-print(file_name(canonicalize(join(dir, "here")).unwrap()))
+println(metadata(join(dir, "target")).unwrap().links)
+println(file_name(canonicalize(join(dir, "here")).unwrap()))
 
 remove_dir_all(dir).unwrap()
 ```
@@ -1709,13 +1709,13 @@ set_xattr(f, "user.sysl.tag", value).unwrap()
 
 val back = get_xattr(f, "user.sysl.tag").unwrap()
 
-print(back.len, back[0], back[1], back[2])
-print(list_xattrs(f).unwrap().any((n) -> n == "user.sysl.tag"))
+println(back.len, back[0], back[1], back[2])
+println(list_xattrs(f).unwrap().any((n) -> n == "user.sysl.tag"))
 
 remove_xattr(f, "user.sysl.tag").unwrap()
 
-print(get_xattr(f, "user.sysl.tag").unwrap_err() == NoAttribute)
-print(get_xattr(dir + "/gone", "user.sysl.tag").unwrap_err())
+println(get_xattr(f, "user.sysl.tag").unwrap_err() == NoAttribute)
+println(get_xattr(dir + "/gone", "user.sysl.tag").unwrap_err())
 
 remove_dir_all(dir).unwrap()
 ```
@@ -1794,10 +1794,10 @@ defer remove_file(p).unwrap()
 f.write("draft".bytes)
 f.close().unwrap()
 
-print(parent(d).unwrap() == temp_root(), parent(p).unwrap() == temp_root())
-print(file_name(p).unwrap().len, metadata(d).unwrap().permissions() == 0o700,
+println(parent(d).unwrap() == temp_root(), parent(p).unwrap() == temp_root())
+println(file_name(p).unwrap().len, metadata(d).unwrap().permissions() == 0o700,
       metadata(p).unwrap().permissions() == 0o600)
-print(read_text(p).unwrap())
+println(read_text(p).unwrap())
 ```
 
 ```output
@@ -1825,10 +1825,10 @@ own conventions say a file of a given kind goes. Four calls, each answering `Opt
 ```sysl
 import sysl.fs.{home_dir, cache_dir, config_dir, data_dir}
 
-print(home_dir().is_some())
-print(cache_dir().is_some(), config_dir().is_some(), data_dir().is_some())
+println(home_dir().is_some())
+println(cache_dir().is_some(), config_dir().is_some(), data_dir().is_some())
 
-print(cache_dir().unwrap() != home_dir().unwrap())
+println(cache_dir().unwrap() != home_dir().unwrap())
 ```
 
 ```output
@@ -1864,7 +1864,7 @@ import sysl.path.join
 
 val mine = cache_dir().map((d) -> join(d, "myprogram"))
 
-print(mine.is_some())
+println(mine.is_some())
 ```
 
 ```output
@@ -1893,14 +1893,14 @@ write_text(dir + "/two.txt", "b").unwrap()
 
 var names = entries(dir).unwrap()
 
-print(names.len())
-print(names[0] == "one.txt" || names[0] == "two.txt")
+println(names.len())
+println(names[0] == "one.txt" || names[0] == "two.txt")
 
 remove_file(dir + "/one.txt").unwrap()
 remove_file(dir + "/two.txt").unwrap()
 remove_dir(dir).unwrap()
 
-print(entries(dir).unwrap_err())
+println(entries(dir).unwrap_err())
 ```
 
 ```output
@@ -1932,7 +1932,7 @@ val dir = make_temp_dir("sysl-fs-doc-bytes").unwrap()
 write_text(join(dir, "only"), "x").unwrap()
 
 for name in entry_bytes(dir).unwrap().view()
-    print(name.len, from_utf8(name).unwrap_or("?"))
+    println(name.len, from_utf8(name).unwrap_or("?"))
 
 remove_dir_all(dir).unwrap()
 ```
@@ -1969,7 +1969,7 @@ for item in walk(dir)
 
     if e.is_dir() then dirs += 1 else files += 1
 
-print(dirs, files)
+println(dirs, files)
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2037,7 +2037,7 @@ for item in walk(dir).matching("**/*.sysl")
     found[n] = relative_to(item.unwrap().path, dir).unwrap()
     n += 1
 
-print(n)
+println(n)
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2081,7 +2081,7 @@ write_text(dir + "/from/inner/one", "hello").unwrap()
 
 copy_dir_all(dir + "/from", dir + "/to").unwrap()
 
-print(read_text(dir + "/to/inner/one").unwrap())
+println(read_text(dir + "/to/inner/one").unwrap())
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2129,16 +2129,16 @@ var f = granted.create("notes/today").unwrap()
 f.write("written beneath".bytes)
 f.close().unwrap()
 
-print(read_text(dir + "/granted/notes/today").unwrap())
-print(granted.link_metadata("notes/today").unwrap().size, granted.exists("notes/today"))
+println(read_text(dir + "/granted/notes/today").unwrap())
+println(granted.link_metadata("notes/today").unwrap().size, granted.exists("notes/today"))
 
 granted.write_text("notes/plain", "whole file")
 
-print(granted.read_text("notes/plain").unwrap())
+println(granted.read_text("notes/plain").unwrap())
 
 granted.remove_file("notes/today").unwrap()
 
-print(granted.exists("notes/today"))
+println(granted.exists("notes/today"))
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2170,8 +2170,8 @@ val granted = open_dir(dir + "/granted").unwrap()
 
 for name in ["door", "../secret", dir + "/secret", "nothing"]
     granted.open(name) match
-        Ok(_) -> print(s"$name: opened")
-        Err(e) -> print(s"${e.refused_link()} ${e.escaped()} $e")
+        Ok(_) -> println(s"$name: opened")
+        Err(e) -> println(s"${e.refused_link()} ${e.escaped()} $e")
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2215,14 +2215,14 @@ make_dir_all(dir + "/granted/notes").unwrap()
 val granted = open_dir(dir + "/granted").unwrap()
 
 granted.write_text("notes/../top", "collapsed").unwrap()
-print(read_text(dir + "/granted/top").unwrap())
+println(read_text(dir + "/granted/top").unwrap())
 
 for name in ["notes/..", "notes/../..", "missing/../top"]
     granted.remove_dir(name) match
-        Ok(_) -> print(s"$name: removed")
-        Err(e) -> print(s"$name: ${e.names_itself()} ${e.escaped()} $e")
+        Ok(_) -> println(s"$name: removed")
+        Err(e) -> println(s"$name: ${e.names_itself()} ${e.escaped()} $e")
 
-print(granted.open("notes/..").is_ok(), granted.link_metadata("missing/../top").unwrap().size)
+println(granted.open("notes/..").is_ok(), granted.link_metadata("missing/../top").unwrap().size)
 
 remove_dir_all(dir).unwrap()
 ```
@@ -2263,23 +2263,23 @@ f.close().unwrap()
 
 val again = granted.open_with("draft", open_options().write().create_new()).unwrap_err()
 
-print(s"$again")
+println(s"$again")
 
 granted.make_dir("kept").unwrap()
 granted.write_text("kept/final", "older").unwrap()
 
 val kept = granted.rename_no_replace("draft", "kept/final").unwrap_err()
 
-print(s"$kept")
+println(s"$kept")
 
 granted.rename("draft", "kept/final").unwrap()
 
-print(read_text(dir + "/granted/kept/final").unwrap())
+println(read_text(dir + "/granted/kept/final").unwrap())
 
 val full = granted.remove_dir("kept").unwrap_err()
 
-print(s"$full")
-print(granted.rename("kept/final", "../outside").unwrap_err().escaped())
+println(s"$full")
+println(granted.rename("kept/final", "../outside").unwrap_err().escaped())
 
 remove_dir_all(dir).unwrap()
 ```

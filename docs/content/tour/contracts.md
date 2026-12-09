@@ -28,7 +28,7 @@ var a: Age = 42
 var e: Even = 8
 var m = Meters(5.5)
 
-print(a, e, f64(m))
+println(a, e, f64(m))
 ```
 
 ```output
@@ -58,7 +58,7 @@ birthday(a: Age) -> Age = a + 1
 
 var n: int = birthday(41)
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -75,7 +75,7 @@ type Age = int within 0..150
 var n: usize = 42
 var f = 7.9
 
-print(Age(n), Age(f))
+println(Age(n), Age(f))
 ```
 
 ```output
@@ -95,7 +95,7 @@ type Feet = new f64
 var m = Meters(3)
 var f = Feet(3)
 
-print(f64(m + f))
+println(f64(m + f))
 ```
 
 ```error
@@ -137,7 +137,7 @@ var w = Window(2, 10)
 
 w.hi += 5
 
-print(w.lo, w.hi, w.hi - w.lo)
+println(w.lo, w.hi, w.hi - w.lo)
 ```
 
 ```output
@@ -177,7 +177,7 @@ half(x: int) -> int
 
     x / 2
 
-print(half(10), half(7))
+println(half(10), half(7))
 ```
 
 ```output
@@ -213,7 +213,7 @@ var c = Counter(0)
 c.bump()
 c.bump()
 
-print("n:", c.n)
+println("n:", c.n)
 ```
 
 ```output
@@ -258,7 +258,7 @@ clamps_both_ends()
 leaves_the_middle()
     assert(clamp(2, 0, 3) == 2, "untouched")
 
-print(clamp(9, 0, 3), clamp(1, 0, 3))
+println(clamp(9, 0, 3), clamp(1, 0, 3))
 ```
 
 ```output

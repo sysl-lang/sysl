@@ -9,7 +9,7 @@ that nothing will see is refused`) refuses exactly the programs this makes legal
 ```sysl
 call(() -> hit = true)
 each(xs, n -> if n > best then best = n)
-print(best)
+println(best)
 ```
 
 Nothing here is built. This note settles what the language says, so that the implementation is

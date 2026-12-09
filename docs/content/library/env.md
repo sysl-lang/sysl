@@ -12,11 +12,11 @@ weight: 72
 import sysl.env.{get, get_or, is_set}
 
 // A name nothing sets, so this page reads the same on every machine.
-print(get("SYSL_DOCS_NOT_SET"))
-print(get_or("SYSL_DOCS_NOT_SET", "a default of the caller's"))
-print(is_set("SYSL_DOCS_NOT_SET"))
+println(get("SYSL_DOCS_NOT_SET"))
+println(get_or("SYSL_DOCS_NOT_SET", "a default of the caller's"))
+println(is_set("SYSL_DOCS_NOT_SET"))
 
-print(is_set("PATH"))
+println(is_set("PATH"))
 ```
 
 ```output
@@ -50,8 +50,8 @@ var agree = true
 for (name, value) in all
     if get(name) != Some(value) then agree = false
 
-print(all.len() > 0)
-print(agree)
+println(all.len() > 0)
+println(agree)
 ```
 
 ```output
@@ -79,8 +79,8 @@ Homebrew link can find what is installed beside it.
 import sysl.env.current_exe
 import sysl.path.is_absolute
 
-print(current_exe().is_some())
-print(is_absolute(current_exe().unwrap()))
+println(current_exe().is_some())
+println(is_absolute(current_exe().unwrap()))
 ```
 
 ```output

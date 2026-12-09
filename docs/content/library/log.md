@@ -62,7 +62,7 @@ set_sink(&sink)
 log_at(Instant(1757000551000 * 1000), Level.Error, "gave up", [("after", "3")])
 clear_sink()
 
-print(from_utf8_unchecked(buffer.text()))
+println(from_utf8_unchecked(buffer.text()))
 ```
 
 ```output
@@ -95,7 +95,7 @@ set_level(Level.Warn)
 // The `to_string` inside this would have run either way; the `if` is what stops it.
 if enabled(Level.Debug) then debug("state", [("queue", 41.to_string())])
 
-print(enabled(Level.Debug), enabled(Level.Error))
+println(enabled(Level.Debug), enabled(Level.Error))
 ```
 
 ```output
@@ -148,7 +148,7 @@ set_sink(&sink)
 log_at(Instant(1757000551000 * 1000), Level.Warn, "careful", [])
 clear_sink()
 
-print(from_utf8_unchecked(buffer.text()))
+println(from_utf8_unchecked(buffer.text()))
 ```
 
 ```output
@@ -176,7 +176,7 @@ impl Sink for Uart
 // Whatever the board's serial port is, as a `Writer`.
 uart() -> *Writer = stdout()
 
-print("a sink is four lines")
+println("a sink is four lines")
 ```
 
 ```output

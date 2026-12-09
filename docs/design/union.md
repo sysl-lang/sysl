@@ -46,7 +46,7 @@ var a = In6(b32 = [0, 0, 0, 0])
 a.b8[15] = 1
 
 var p = Packet(tag = 1, word = 7, len = 2)
-print(p.word, offsetof(Packet, level))       // 7 4
+println(p.word, offsetof(Packet, level))       // 7 4
 ```
 
 - **`union` is a soft word.** It begins a type declaration only at the head of an item and when the

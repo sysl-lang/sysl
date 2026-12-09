@@ -20,7 +20,7 @@ So the rule for what belongs here is not "useful" — a growable sequence is use
 ```sysl
 var maybe: Option[int] = Some(3)
 
-print(maybe.unwrap_or(0), "— and not one import above this line")
+println(maybe.unwrap_or(0), "— and not one import above this line")
 ```
 
 ```output
@@ -77,7 +77,7 @@ impl From[Celsius] for Fahrenheit
 impl From[int] for Fahrenheit
     from(value: int) -> Fahrenheit = Fahrenheit(real(value))
 
-print(Fahrenheit.from(Celsius(100.0)).deg, Fahrenheit.from(70).deg)
+println(Fahrenheit.from(Celsius(100.0)).deg, Fahrenheit.from(70).deg)
 ```
 
 ```output
@@ -122,7 +122,7 @@ struct Sample
 
 var x: u8 = 0
 
-print(same_size(1u32), same_size(Sample(&x, 0.5f32, [1u16, 2])))
+println(same_size(1u32), same_size(Sample(&x, 0.5f32, [1u16, 2])))
 ```
 
 ```output
@@ -138,7 +138,7 @@ struct Flagged
     n: u32
     on: bool
 
-print(same_size(Flagged(1, true)))
+println(same_size(Flagged(1, true)))
 ```
 
 ```error
@@ -209,7 +209,7 @@ divide(a: int, b: int) -> int
     assert(b != 0)
     a / b
 
-print(divide(84, 2))
+println(divide(84, 2))
 ```
 
 ```output
@@ -238,7 +238,7 @@ sum(xs: []const int) -> int
 
 assert_eq(sum([1, 2, 3]), 6)
 assert_eq(sum([1, 2, 3]), 6, "the running total")
-print("both held")
+println("both held")
 ```
 
 ```output
@@ -261,7 +261,7 @@ first_even(xs: []const int) -> Option[int]
 
 assert_eq(first_even([1, 4, 6]), Some(4))
 assert_eq(first_even([1, 3]), None)
-print("both held")
+println("both held")
 ```
 
 ```output
@@ -273,7 +273,7 @@ A failure prints the pair, in the order it is read in — what happened, then wh
 ```sysl
 val total = 2 + 3
 
-print("checking")
+println("checking")
 assert_eq(total, 6, "the running total")
 ```
 
@@ -294,7 +294,7 @@ impl Eq for Point
     eq(self, rhs: Self) -> bool = self.x == rhs.x && self.y == rhs.y
 
 assert_eq(Point(1, 2), Point(1, 2))
-print(f"${"1"}%? ${Point(1, 2)}%?")
+println(f"${"1"}%? ${Point(1, 2)}%?")
 ```
 
 ```output
@@ -322,7 +322,7 @@ assert_ne[T: Eq + Debug](got: T, unwanted: T, msg: string = "", …)
 ```sysl
 assert_ne(1 + 1, 3)
 assert_ne("a", "b", "different names")
-print("both held")
+println("both held")
 ```
 
 ```output
@@ -333,7 +333,7 @@ The two are equal when it fails, so the report shows the value once, through its
 keeping its quotes:
 
 ```sysl
-print("before")
+println("before")
 assert_ne("x", "x")
 ```
 
@@ -439,7 +439,7 @@ written `error: <e>`, which is a second line a program that has already reported
 not ask for.
 
 ```sysl
-print("done")
+println("done")
 exit(0)
 ```
 
@@ -452,7 +452,7 @@ argument. `exit(3)` is the same line with a different number, and a program that
 its own diagnostic ends that way:
 
 ```sysl
-print("no such file: notes.txt")
+println("no such file: notes.txt")
 exit(3)
 ```
 
@@ -472,15 +472,15 @@ in one owes no other answer.
 `os()` and `cpu()` answer the platform as a value.
 
 ```sysl
-print(os() == MacOS || os() == Linux || os() == Windows)
-print(cpu() == Aarch64 || cpu() == X86_64 || cpu() == Riscv64 || cpu() == X86)
+println(os() == MacOS || os() == Linux || os() == Windows)
+println(cpu() == Aarch64 || cpu() == X86_64 || cpu() == Riscv64 || cpu() == X86)
 
 val leaf = os() match
     MacOS -> "Library/Caches"
     Windows -> "AppData"
     _ -> ".cache"
 
-print(leaf.len > 0)
+println(leaf.len > 0)
 ```
 
 ```output
@@ -527,7 +527,7 @@ refused at the call — and where there is no POSIX `sysconf` to ask, a freestan
 answers one.
 
 ```sysl
-print(cpu_count() >= 1)
+println(cpu_count() >= 1)
 ```
 
 ```output
@@ -544,10 +544,10 @@ line, and an argument that traps, panics or returns through `?` leaves nothing o
 
 ```sysl
 f() -> int
-    print("inside f")
+    println("inside f")
     1
 
-print("a", f())
+println("a", f())
 ```
 
 ```output
@@ -567,8 +567,8 @@ a 1
 | anything else | its `Display` | via `str`, which renders into a buffer |
 
 ```sysl
-print(42, 3.5, true, 'é', "text", 7)
-print(1.0 / 3.0)
+println(42, 3.5, true, 'é', "text", 7)
+println(1.0 / 3.0)
 ```
 
 ```output
@@ -584,8 +584,8 @@ interpolation hole and a float's `Display` write, so a number reads the same whi
 went through.
 
 ```sysl
-print(1e20, 1e-7, 1.0, -0.0, 0.1 + 0.2)
-print(f32(0.1), f32(1.0) / f32(3.0), f16(0.1))
+println(1e20, 1e-7, 1.0, -0.0, 0.1 + 0.2)
+println(f32(0.1), f32(1.0) / f32(3.0), f16(0.1))
 ```
 
 ```output
@@ -747,11 +747,11 @@ always enough and always on the stack, which is what keeps it usable where there
 ```sysl
 var b: [4]u8
 
-print(encode_utf8('A', b[0..<4]), encode_utf8('é', b[0..<4]), encode_utf8('☃', b[0..<4]))
+println(encode_utf8('A', b[0..<4]), encode_utf8('é', b[0..<4]), encode_utf8('☃', b[0..<4]))
 
 var n = encode_utf8('é', b[0..<4])
 
-print(b[0], b[1], n)
+println(b[0], b[1], n)
 ```
 
 ```output
@@ -845,7 +845,7 @@ var mine = Stdout()
 show(stdout(), Marked(1))
 show(&mine, Marked(2))
 
-print(Marked(3))
+println(Marked(3))
 ```
 
 ```output
@@ -944,9 +944,9 @@ impl Display for Marked
         if fmt.left then display_fill(out, 32, pad)
     end display
 
-print(Marked(3))
-print(f"[${Marked(3)}%6s]")
-print(f"[${Marked(3)}%-6s]")
+println(Marked(3))
+println(f"[${Marked(3)}%6s]")
+println(f"[${Marked(3)}%-6s]")
 ```
 
 ```output
@@ -1178,9 +1178,9 @@ impl Display for Point
 
 var p = Point(3, 4)
 
-print(p)
-print(f"[${p}%10s]")
-print(f"[${p}%-10s]")
+println(p)
+println(f"[${p}%10s]")
+println(f"[${p}%-10s]")
 ```
 
 ```output
@@ -1212,7 +1212,7 @@ requirement for printing at all:
 struct Scale
     k: int
 
-print(Scale(3))
+println(Scale(3))
 ```
 
 ```output
@@ -1235,9 +1235,9 @@ impl Display for Rect
 var ns = [1, 2, 3]
 var rs = [Rect(3, 4), Rect(1, 2)]
 
-print(ns)
-print(rs[..])
-print(f"[${ns[..]}%14s]")
+println(ns)
+println(rs[..])
+println(f"[${ns[..]}%14s]")
 ```
 
 ```output
@@ -1273,8 +1273,8 @@ var a = [1, 2, 3]
 var b = [1, 2, 3]
 var c = [1, 2, 4]
 
-print(a == b, a == c, a[0..<2] == c[0..<2])
-print(a[0..<2] == a[..])
+println(a == b, a == c, a[0..<2] == c[0..<2])
+println(a[0..<2] == a[..])
 ```
 
 ```output
@@ -1303,7 +1303,7 @@ impl Eq for Rect
 var rs = [Rect(3, 4), Rect(2, 6)]
 var ss = [Rect(6, 2), Rect(4, 3)]
 
-print(rs == ss)
+println(rs == ss)
 ```
 
 ```output
@@ -1322,7 +1322,7 @@ struct N
 impl Eq for []N
     eq(self, rhs: Self) -> bool = self.len == rhs.len
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1342,8 +1342,8 @@ var a = [N(1), N(2)]
 var b = [N(3), N(4)]
 var c = [N(5)]
 
-print(a[0..] == b[0..])
-print(a[0..] == c[0..])
+println(a[0..] == b[0..])
+println(a[0..] == c[0..])
 ```
 
 ```output
@@ -1365,9 +1365,9 @@ var a = [1, 2, 3]
 var b = [1, 2, 4]
 var c = [1, 2]
 
-print(a[..] < b[..], b[..] < a[..])
-print(c[..] < a[..], a[..] < c[..])
-print(a < b, a == a)
+println(a[..] < b[..], b[..] < a[..])
+println(c[..] < a[..], a[..] < c[..])
+println(a < b, a == a)
 ```
 
 ```output
@@ -1391,7 +1391,7 @@ struct Id derives Eq, Ord
 var lo = Id([0, 0, 0, 1])
 var hi = Id([0, 0, 1, 0])
 
-print(lo < hi)
+println(lo < hi)
 ```
 
 ```output
@@ -1409,7 +1409,7 @@ equal contents give equal hashes. An array, a `Buf` and a `Frozen` hash as their
 val xs: [3]u32 = [1, 2, 3]
 val view = xs[..]
 
-print(view.hash() == xs.hash())
+println(view.hash() == xs.hash())
 ```
 
 ```output
@@ -1448,8 +1448,8 @@ override impl Display for []Rect
 
 var rs = [Rect(3, 4), Rect(1, 2)]
 
-print(rs[..])
-print(rs[0])
+println(rs[..])
+println(rs[0])
 ```
 
 ```output
@@ -1482,12 +1482,12 @@ It is what a decimal printer, a hash of a float, or a `nextafter` written on the
 for.
 
 ```sysl
-print(1.0.bits() == 0x3ff0000000000000, (-0.0).bits() == 0x8000000000000000)
-print(1.0f32.bits() == 0x3f800000, real.from_bits(0x4000000000000000) == 2.0)
+println(1.0.bits() == 0x3ff0000000000000, (-0.0).bits() == 0x8000000000000000)
+println(1.0f32.bits() == 0x3f800000, real.from_bits(0x4000000000000000) == 2.0)
 
 val payload: u64 = 0x7ff800000000beef
 val x = real.from_bits(payload)
-print(x != x, x.bits() == payload)
+println(x != x, x.bits() == payload)
 ```
 
 ```output
@@ -1553,7 +1553,7 @@ struct Key
 impl Hash for Key
     hash(self) -> u64 = hash_u64(hash_str(self.name) *% 0x100000001b3 ^ self.n.hash())
 
-print(Key("a", 1).hash() != Key("a", 2).hash())
+println(Key("a", 1).hash() != Key("a", 2).hash())
 ```
 
 ```output
@@ -1571,7 +1571,7 @@ holds function pointers, and an `impl` is what supplies one:
 ```sysl
 val xs: [3]&Hash = [7, "abc", true]
 
-for h in xs do print(h.hash() != 0)
+for h in xs do println(h.hash() != 0)
 ```
 
 ```output
@@ -1606,7 +1606,7 @@ main()
 
     visits.put(ByAddress(a), 1)
     visits.put(ByAddress(b), 2)
-    print(visits.len(), a == b, ByAddress(a) == ByAddress(b), ByAddress(a).target.v)
+    println(visits.len(), a == b, ByAddress(a) == ByAddress(b), ByAddress(a).target.v)
 ```
 
 ```output
@@ -1657,7 +1657,7 @@ main()
 
     bag.cells.push(&one)
     bag[0] = &two
-    print(bag.cells[0].n)
+    println(bag.cells[0].n)
 ```
 
 ```output
@@ -1706,7 +1706,7 @@ var g: Grid
 
 g[3] = 7
 
-print(g[3], g[0])
+println(g[3], g[0])
 ```
 
 ```output
@@ -1757,7 +1757,7 @@ var g: Grid
 
 g[0] = g[0] + 1
 
-print(g[0])
+println(g[0])
 ```
 
 ```output
@@ -1802,7 +1802,7 @@ count_all[I: Iterate](it: I) -> usize
 
     n
 
-print(count_all(0..<4), count_all("hi".chars))
+println(count_all(0..<4), count_all("hi".chars))
 ```
 
 ```output
@@ -1830,7 +1830,7 @@ impl Iterate for Countdown
 
 var c = Countdown(3)
 
-for x in c do print(x)
+for x in c do println(x)
 ```
 
 ```output
@@ -1863,7 +1863,7 @@ impl Iterate for Countdown
 
 var it: &Iterate[int] = Countdown(3)
 
-for x in it do print(x)
+for x in it do println(x)
 ```
 
 ```output
@@ -1902,7 +1902,7 @@ var t = 0
 
 for x in Bag([1, 2, 3]) do t += x
 
-print(t)
+println(t)
 ```
 
 ```output
@@ -1938,7 +1938,7 @@ impl Fn0[int] for Counter
 
 var c = Counter(0)
 
-print(c.call(), c.call(), c.call())
+println(c.call(), c.call(), c.call())
 ```
 
 ```output
@@ -1959,7 +1959,7 @@ apply(f: int -> int, x: int) -> int = f(x)
 
 var s = Scale(3)
 
-print(apply(s, 5), apply(n -> n + 1, 5))
+println(apply(s, 5), apply(n -> n + 1, 5))
 ```
 
 ```output
@@ -1975,9 +1975,9 @@ A tuple is comparable, hashable and printable **exactly when its parts are**. Th
 structural, so nothing has to be written per tuple type:
 
 ```sysl
-print((1, 2), (1, 2, 3))
-print((1, 2) < (1, 3), (1, 2) == (1, 2), (1, 2).hash() != (2, 1).hash())
-print(f"[${(3, 4)}%10s]")
+println((1, 2), (1, 2, 3))
+println((1, 2) < (1, 3), (1, 2) == (1, 2), (1, 2).hash() != (2, 1).hash())
+println(f"[${(3, 4)}%10s]")
 ```
 
 ```output
@@ -2004,8 +2004,8 @@ for: `..A` stands for the parts, the bound on it is asked of every one of them, 
 unrolled so `self.i` is an ordinary field selection at whatever type that part has.
 
 ```sysl
-print((1, "a", true, 2.5, 'z'))
-print((1, 2, 3, 4) == (1, 2, 3, 4), (1, 1, 1, 2) < (1, 1, 1, 3))
+println((1, "a", true, 2.5, 'z'))
+println((1, 2, 3, 4) == (1, 2, 3, 4), (1, 1, 1, 2) < (1, 1, 1, 3))
 ```
 
 ```output
@@ -2042,8 +2042,8 @@ struct M
 impl Ord for M
     lt(self, rhs: M) -> bool = self.v < rhs.v
 
-print(M(1) < M(2))
-print(M(1) == M(2))
+println(M(1) < M(2))
+println(M(1) == M(2))
 ```
 
 ```error
@@ -2061,8 +2061,8 @@ struct M
 impl Ord for M
     lt(self, rhs: M) -> bool = self.v < rhs.v
 
-print(M(1).compare(M(2)), M(2).compare(M(2)), "b".compare("a"))
-print(M(3).compare(M(3)) == Order.Equal)
+println(M(1).compare(M(2)), M(2).compare(M(2)), "b".compare("a"))
+println(M(3).compare(M(3)) == Order.Equal)
 ```
 
 ```output

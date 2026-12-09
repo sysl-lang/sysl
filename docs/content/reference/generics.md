@@ -17,7 +17,7 @@ struct Pair[A, B]
 
 var p = Pair(1, "one")
 
-print(id(7), id("hi"), p.first, p.second)
+println(id(7), id("hi"), p.first, p.second)
 ```
 
 ```output
@@ -38,7 +38,7 @@ and may share a type parameter's name.
 ```sysl
 twice[U, U](a: U) -> U = a
 
-print(twice(1))
+println(twice(1))
 ```
 
 ```error
@@ -61,7 +61,7 @@ function cannot be indexed, so the brackets are read as type arguments:
 ```sysl
 id[T](x: T) -> T = x
 
-print(id[int](7), id[string]("s"))
+println(id[int](7), id[string]("s"))
 ```
 
 ```output
@@ -79,7 +79,7 @@ head is a value rather than a generic.
 ```sysl
 id[T](x: T) -> T = x
 
-print(id[()](()) == (), id[Result[(), string]](Ok(())).is_ok())
+println(id[()](()) == (), id[Result[(), string]](Ok(())).is_ok())
 ```
 
 ```output
@@ -123,7 +123,7 @@ impl Out for Sink
 via[O: Out](o: *O) -> int = o.one[int]()
 
 var s = Sink(41)
-print(s.one[int](), via(&s), s.two())
+println(s.one[int](), via(&s), s.two())
 ```
 
 ```output
@@ -145,7 +145,7 @@ struct Of[T]
 type OfInt = Of[int]
 
 val o = Of[u8].of(200)
-print(OfInt.twice(), Of[int].twice(), Of[Of[string]].twice(), o.x + 55)
+println(OfInt.twice(), Of[int].twice(), Of[Of[string]].twice(), o.x + 55)
 ```
 
 ```output
@@ -163,7 +163,7 @@ struct Of[T]
     get(self) -> T = self.x
 
 val o = Of(3)
-print(Of[int].get(o))
+println(Of[int].get(o))
 ```
 
 ```error
@@ -178,7 +178,7 @@ import sysl.math.complex
 
 val z = complex.Complex[f32](1.5, 2.0)
 
-print(z.re, z.im)
+println(z.re, z.im)
 ```
 
 ```output
@@ -207,7 +207,7 @@ var out: [8]f32
 
 add[4](xs[..], ys[..], out[..])
 
-print(out[0], out[7])
+println(out[0], out[7])
 ```
 
 ```output
@@ -246,7 +246,7 @@ impl Make for int
 
 decode_as[V: Make, S](n: int, source: S) -> V = V.make(n)
 
-print(decode_as[int](4, "input"))
+println(decode_as[int](4, "input"))
 ```
 
 ```output
@@ -260,7 +260,7 @@ parameter nothing in the call can settle:
 ```sysl
 pick[A, B](a: A) -> A = a
 
-print(pick[int](1))
+println(pick[int](1))
 ```
 
 ```error
@@ -291,7 +291,7 @@ end Gain
 val g: Gain[q15] = Gain.of(0.5).unwrap()
 val h: Gain[q31] = Gain.of(0.25).expect("in range")
 
-print(g.k, h.k)
+println(g.k, h.k)
 ```
 
 ```output
@@ -307,7 +307,7 @@ it, and **the explicit list covers only the written ones**:
 ```sysl
 chain[A, B](x: int, f: int -> A, g: A -> B) -> B = g(f(x))
 
-print(chain[int, int](3, n -> n * 2, n -> n + 1))
+println(chain[int, int](3, n -> n * 2, n -> n + 1))
 ```
 
 ```output
@@ -334,7 +334,7 @@ impl Has[int] for Box
 
 pick[B: Has[T], T, N](b: B, f: T -> N) -> N = f(b.get())
 
-print(pick[Box, int, int](Box(4), n -> n + 1))
+println(pick[Box, int, int](Box(4), n -> n + 1))
 ```
 
 ```output
@@ -350,7 +350,7 @@ chain[A, B](x: int, f: int -> A, g: A -> B) -> B = g(f(x))
 
 val p = &chain[int, int]
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -377,7 +377,7 @@ val views = buf[[]const u8]()
 val rows = buf[[3]int]()
 val nested = buf[Buf[&sync Shared]]()
 
-print(shared.len(), views.len(), rows.len(), nested.len())
+println(shared.len(), views.len(), rows.len(), nested.len())
 ```
 
 ```output
@@ -424,7 +424,7 @@ id[T](x: T) -> T = x
 
 var b = id(Box(id(5)))
 
-print(b.v)
+println(b.v)
 ```
 
 ```output
@@ -441,8 +441,8 @@ empty[T]() -> Option[T] = None
 var e: Option[real] = empty()
 
 e match
-    Some(v) -> print("some", v)
-    None    -> print("none")
+    Some(v) -> println("some", v)
+    None    -> println("none")
 ```
 
 ```output
@@ -461,7 +461,7 @@ total(o: Option[real]) -> real = o.unwrap_or(0.5)
 
 val e = empty()
 
-print(total(e))
+println(total(e))
 ```
 
 ```output
@@ -473,7 +473,7 @@ empty[T]() -> Option[T] = None
 
 val e = empty()
 
-print(e.is_some())
+println(e.is_some())
 ```
 
 ```error
@@ -502,7 +502,7 @@ bump(t: &Mark)
 val m: &Mark = Mark(9)
 bump(pick(m))
 val same: &Mark = pick(m)
-print(m.n, same === m)
+println(m.n, same === m)
 ```
 
 ```output
@@ -525,7 +525,7 @@ run() -> Result[int, string]
         Some(v) -> v
         None -> 5
 
-    print(n, d, m)
+    println(n, d, m)
     Ok(0)
 
 run().unwrap()
@@ -563,7 +563,7 @@ enum Fault
 keep[T](r: Result[T, Fault]) -> Result[T, Fault] = r
 run[T](f: () -> Result[T, Fault]) -> Result[T, Fault] = f()
 
-print(keep(Ok(1)).unwrap(), run(() -> Ok("two")).unwrap())
+println(keep(Ok(1)).unwrap(), run(() -> Ok("two")).unwrap())
 ```
 
 ```output
@@ -587,7 +587,7 @@ applies only where nothing else reached it:
 ```sysl
 pick[T: Add](a: T, b: T, c: T) -> T = a + b + c
 
-print(pick(1, 2, 250u8))
+println(pick(1, 2, 250u8))
 ```
 
 ```output
@@ -608,7 +608,7 @@ import sysl.buf.{Buf, buf_filled}
 val c = true
 val live: Buf[u8] = buf_filled(3, if c then 255 else 0)
 
-print(live.len(), live[0])
+println(live.len(), live[0])
 ```
 
 ```output
@@ -640,7 +640,7 @@ same[T: Eq](a: T, b: T) -> bool = a == b
 
 var s: Option[usize] = Some(3)
 
-print(same(s, Some(3)), same(Some(3), s), s == Some(3), Some(3) == s)
+println(same(s, Some(3)), same(Some(3), s), s == Some(3), Some(3) == s)
 ```
 
 ```output
@@ -660,7 +660,7 @@ f(n: int) -> Option[int] = Some(n)
 
 var s: Option[usize] = Some(3)
 
-print(f(3) == s)
+println(f(3) == s)
 ```
 
 ```error
@@ -679,7 +679,7 @@ widest[T]() -> T = T::Max
 val written = widest[Age]()
 val expected: Age = widest()
 
-print(written, expected)
+println(written, expected)
 ```
 
 ```output
@@ -705,7 +705,7 @@ two[T](a: *T, b: *T) -> bool = a == b
 
 var x = 3
 
-print(two(&x, null), two(null, &x))
+println(two(&x, null), two(null, &x))
 ```
 
 ```output
@@ -719,7 +719,7 @@ parameter, the call is refused rather than defaulted: inference does not invent 
 ```sysl
 one[T](a: *T) -> bool = true
 
-print(one(null))
+println(one(null))
 ```
 
 ```error
@@ -737,7 +737,7 @@ forward[T](f: int -> T, g: T -> int) -> int = g(f(0))
 
 backward[T](g: T -> int, f: int -> T) -> int = g(f(0))
 
-print(forward(n -> n + 1, n -> n * 2), backward(n -> n * 2, n -> n + 1))
+println(forward(n -> n + 1, n -> n * 2), backward(n -> n * 2, n -> n + 1))
 ```
 
 ```output
@@ -753,7 +753,7 @@ checked against it exactly as for a non-generic function:
 ```sysl
 at[T](x: T, n: usize) -> string = n.to_string()
 
-print(at("v", 7))
+println(at("v", 7))
 ```
 
 ```output
@@ -781,7 +781,7 @@ struct Box[T]
 
 var b = Box.of(41)
 
-print(b.v)
+println(b.v)
 ```
 
 ```output
@@ -799,7 +799,7 @@ import sysl.math.complex
 
 val z: complex.Complex[f32] = complex.Complex.i()
 
-print(z.re, z.im)
+println(z.re, z.im)
 ```
 
 ```output
@@ -832,7 +832,7 @@ seed[T: Origin](xs: []const T) -> T
 
 var bs: []Box[int] = [Box(7)]
 
-print(seed(bs).v)
+println(seed(bs).v)
 ```
 
 ```output
@@ -857,7 +857,7 @@ seed[T: Origin]() -> T = T.origin()
 
 val xs: []int = seed()
 
-print(xs.len)
+println(xs.len)
 ```
 
 ```output
@@ -884,7 +884,7 @@ struct Box[T]
 var b = Box(1)
 var p = b.with("x")
 
-print(p.first, p.second)
+println(p.first, p.second)
 ```
 
 ```output
@@ -917,7 +917,7 @@ keep[T](x: T) -> Box[T] = Box(x)
 var a = keep(5)
 var b = keep("hi")
 
-print(a.v, b.v)
+println(a.v, b.v)
 ```
 
 ```output
@@ -936,7 +936,7 @@ bound that guarantees it, and each is refused **at the definition** with the bou
 ```sysl
 sum[T](a: T, b: T) -> T = a + b
 
-print(sum(2, 3))
+println(sum(2, 3))
 ```
 
 ```error
@@ -953,7 +953,7 @@ supply one:
 ```sysl
 first[T](x: T) -> int = x.v
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -983,7 +983,7 @@ trait Base
 
 count[T: Base](x: T) -> int = x.next().unwrap()
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1001,7 +1001,7 @@ struct Wrap[T]
 impl[T] Wrap[T]
     w(self) -> int = self.next() + 1
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1027,7 +1027,7 @@ struct Wrap[T]
 impl[T: Base] Wrap[T]
     w(self) -> int = self.v.b() + 1
 
-print(Wrap(Two(3)).w())
+println(Wrap(Two(3)).w())
 ```
 
 ```output
@@ -1046,7 +1046,7 @@ sum[T: Add](a: T, b: T) -> T = a + b
 
 smaller[T: Ord](a: T, b: T) -> T = if a < b then a else b
 
-print(sum(2, 3), smaller(9, 4))
+println(sum(2, 3), smaller(9, 4))
 ```
 
 ```output
@@ -1114,7 +1114,7 @@ first_of[S: Walk, N](s: *S, f: S::Item -> N) -> Option[N] =
 
 var d = Down(3)
 
-print(first_of(&d, n -> n * 10).expect("a step"))
+println(first_of(&d, n -> n * 10).expect("a step"))
 ```
 
 ```output
@@ -1166,11 +1166,11 @@ main()
 
     write_at(r, 0, 10)
     write_at(&b, 1, 20)
-    print(read_at(b, 0), read_at(r, 1), read_at(&b, 0))
+    println(read_at(b, 0), read_at(r, 1), read_at(&b, 0))
 
     var up = Up(0, 3)
 
-    print(first(&up).unwrap(), up.i)
+    println(first(&up).unwrap(), up.i)
 ```
 
 ```output
@@ -1209,7 +1209,7 @@ least[T: Ord](a: T, b: T) -> bool = a < b
 
 main()
     val n: *N = null
-    print(least(n, n))
+    println(least(n, n))
 ```
 
 ```error
@@ -1256,10 +1256,10 @@ main()
     val o: &Tick = Counter(3)
     var d = Counter(5)
 
-    print(both(o))
-    print(both(c), c.n)
-    print(both(&d), d.n)
-    print(both(d), d.n)
+    println(both(o))
+    println(both(c), c.n)
+    println(both(&d), d.n)
+    println(both(d), d.n)
 ```
 
 ```output
@@ -1313,7 +1313,7 @@ struct Big
     n: int
 
 impl Drop for Big
-    drop(self) = print("free", self.n)
+    drop(self) = println("free", self.n)
 
 impl Add[&Big, &Big] for Big
     add(self, rhs: &Big) -> &Big = Big(self.n + rhs.n)
@@ -1332,7 +1332,7 @@ run()
     var acc = a + b
 
     acc += 10
-    print(acc.n, a < b, total(a, b).n)
+    println(acc.n, a < b, total(a, b).n)
 
 run()
 ```
@@ -1354,7 +1354,7 @@ struct W
 
 main()
     val a: &W = W(1)
-    print((a + a).n)
+    println((a + a).n)
 ```
 
 ```error
@@ -1382,8 +1382,8 @@ total[T: Shape](x: T) -> int = x.area()
 
 var o: &Shape = Rect(3, 4)
 
-print(total(Rect(3, 4)))
-print(total(o))
+println(total(Rect(3, 4)))
+println(total(o))
 ```
 
 ```output
@@ -1431,7 +1431,7 @@ total[T: Applies](x: T) -> int = x.tag()
 
 val o: &Applies = N(3)
 
-print(total(o))
+println(total(o))
 ```
 
 ```error
@@ -1466,7 +1466,7 @@ heft[T: Weighed](x: T) -> int = x.weight()
 
 var o: &Shape = Rect(3, 4)
 
-print(heft(o))
+println(heft(o))
 ```
 
 ```error
@@ -1500,9 +1500,9 @@ send[P: Port](p: *P, v: u32) -> u32 = p.mask() + v
 var b = Board(40)
 val port: *Port = &b
 
-print(send(port, 1))
-print(send[Port](port, 2))
-print(send(&b, 3))
+println(send(port, 1))
+println(send[Port](port, 2))
+println(send(&b, 3))
 ```
 
 ```output
@@ -1537,7 +1537,7 @@ copy[P: Port](p: *P) -> u32
 var b = Board(40)
 val port: *Port = &b
 
-print(copy(port))
+println(copy(port))
 ```
 
 ```error
@@ -1577,7 +1577,7 @@ send[P: Port](p: *P, v: u32) -> u32
 var b = Board(40)
 val port: *Port = &b
 
-print(send(port, 2))
+println(send(port, 2))
 ```
 
 ```output
@@ -1611,7 +1611,7 @@ peek[P: Port](p: *P) -> u32
 var b = Board(40)
 val port: *Port = &b
 
-print(peek(port))
+println(peek(port))
 ```
 
 ```error
@@ -1632,7 +1632,7 @@ struct SortedPair[T: Ord]
 
 var s = SortedPair(1, 2)
 
-print(s.ordered())
+println(s.ordered())
 ```
 
 ```output
@@ -1654,7 +1654,7 @@ struct P
 
 var s = SortedPair(P(1), P(2))
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1684,7 +1684,7 @@ read. `where` puts the bounds after the signature instead:
 ```sysl
 show[T](x: T) -> string where T: Display = x.to_string()
 
-print(show(42))
+println(show(42))
 ```
 
 ```output
@@ -1702,8 +1702,8 @@ brackets, and a long one that would crowd the signature goes after it.
 same[T: Eq](a: T, b: T) -> string where T: Display =
     if a == b then a.to_string() else "different"
 
-print(same(3, 3))
-print(same(3, 4))
+println(same(3, 3))
+println(same(3, 4))
 ```
 
 ```output
@@ -1725,7 +1725,7 @@ struct SortedPair[T] where T: Ord
 
 var s = SortedPair(1, 2)
 
-print(s.ordered())
+println(s.ordered())
 ```
 
 ```output
@@ -1738,7 +1738,7 @@ refused where it is written:
 ```sysl
 show[T](x: T) -> string where U: Display = x.to_string()
 
-print(show(1))
+println(show(1))
 ```
 
 ```error
@@ -1769,7 +1769,7 @@ impl[T] Stack[T]
     over(self, x: T) -> bool where Self::Item: Ord = self.top > x
     doubled(self) -> T where Self::Item: Ord = self.top + self.top
 
-print(Stack(3).over(2))
+println(Stack(3).over(2))
 ```
 
 ```error
@@ -1789,7 +1789,7 @@ struct Pair[T: Scale[Self]]
     a: T
     b: T
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1803,7 +1803,7 @@ so there is nothing for a clause to add:
 ```sysl
 sum[const N: usize](xs: [N]int) -> int where N: Display = 0
 
-print(sum([1, 2]))
+println(sum([1, 2]))
 ```
 
 ```error
@@ -1822,7 +1822,7 @@ where(n: int) -> int = n + 1
 
 var e = Even(4)
 
-print(int(e), where(1))
+println(int(e), where(1))
 ```
 
 ```output
@@ -1842,7 +1842,7 @@ struct Pair[A, B = A]
 
 total(p: Pair[int]) -> int = p.x + p.y
 
-print(total(Pair(1, 2)))
+println(total(Pair(1, 2)))
 ```
 
 ```output
@@ -1879,7 +1879,7 @@ struct Pad[const M: usize, const N: usize = M * 2]
 val r: Ring[int] = Ring([1, 2, 3, 4])
 val p: Pad[2] = Pad([1, 2], [3, 4, 5, 6])
 
-print(r.items.len, p.b.len)
+println(r.items.len, p.b.len)
 ```
 
 ```output
@@ -1919,7 +1919,7 @@ val b = vec_of[int, sync](xs[..])
 val c: Vec2[int, sync] = vec_of(xs[..])
 val d = vec_of(xs[..])
 
-print(plain_only(a), plain_only(vec_of[int](xs[..])), sync_only(b), sync_only(c), sync_only(d))
+println(plain_only(a), plain_only(vec_of[int](xs[..])), sync_only(b), sync_only(c), sync_only(d))
 ```
 
 ```output
@@ -1940,7 +1940,7 @@ size_of[T = u16](x: T) -> usize = sizeof(T)
 size[T = u16]() -> usize = sizeof(T)
 ring[const N: usize = 4]() -> usize = N
 
-print(size_of(1u8), size_of(1), size(), size[u64](), ring(), ring[9]())
+println(size_of(1u8), size_of(1), size(), size[u64](), ring(), ring[9]())
 ```
 
 ```output
@@ -1958,7 +1958,7 @@ trait Named
 
 named[T: Named = u16](x: int) -> int = x
 
-print(named[u16](1))
+println(named[u16](1))
 ```
 
 ```error
@@ -1975,7 +1975,7 @@ struct Hold[count K]
 impl[count K = plain] Hold[K]
     get(self) -> int = self.n
 
-print(Hold[plain](1).get())
+println(Hold[plain](1).get())
 ```
 
 ```error
@@ -1995,7 +1995,7 @@ make[T](b: u8) -> T = T(b)
 
 var n: int = make(7)
 
-print(low(65), n)
+println(low(65), n)
 ```
 
 ```output
@@ -2019,7 +2019,7 @@ make[T](b: u8) -> T = T(b)
 
 var p: P = make(7)
 
-print(p.v)
+println(p.v)
 ```
 
 ```error
@@ -2059,7 +2059,7 @@ no dictionary passed at run time.
 ```sysl
 nest[T](n: int, x: T) -> int = if n == 0 then 0 else 1 + nest(n - 1, (x, x))
 
-print(nest(3, 1))
+println(nest(3, 1))
 ```
 
 ```error
@@ -2081,10 +2081,10 @@ tally() -> int
         total += n
         s"$x"
 
-    print(noted("a", 2), noted(true, 3), noted(1.5, 4))
+    println(noted("a", 2), noted(true, 3), noted(1.5, 4))
     total
 
-print(tally())
+println(tally())
 ```
 
 ```output
@@ -2133,7 +2133,7 @@ label(b: Box[&Sensor]) -> string = b.v.unit()
 
 var t = Box(Thermometer(2))
 
-print(label(t))
+println(label(t))
 ```
 
 ```error
@@ -2158,8 +2158,8 @@ total[const N: usize](xs: [N]int) -> int
 var a = [1, 2, 3]
 var b = [10, 20, 30, 40, 50]
 
-print(total(a))
-print(total(b))
+println(total(a))
+println(total(b))
 ```
 
 ```output
@@ -2203,7 +2203,7 @@ struct Flag[const B: bool]
 var buf: Buf[4] = Buf([1, 2, 3, 4])
 var on: Flag[true] = Flag(1)
 
-print(buf.data.len, on.v)
+println(buf.data.len, on.v)
 ```
 
 ```output
@@ -2227,7 +2227,7 @@ const Base: usize = 2
 
 var r: Ring[double(Base) + 1] = Ring([0; 5])
 
-print(r.data.len)
+println(r.data.len)
 ```
 
 ```output
@@ -2245,7 +2245,7 @@ impl Sq
 
 const Two: u32 = 2
 
-print(Sq.scaled[i64, Two](5))
+println(Sq.scaled[i64, Two](5))
 ```
 
 ```output
@@ -2270,7 +2270,7 @@ const Base: int = 2
 
 var r: Ring[double(Base) + 1] = Ring([0; 5])
 
-print(r.data.len)
+println(r.data.len)
 ```
 
 ```error
@@ -2288,7 +2288,7 @@ struct Flag[const B: bool]
 
 var on: Flag[1] = Flag(1)
 
-print(on.v)
+println(on.v)
 ```
 
 ```error
@@ -2307,8 +2307,8 @@ struct Buf[const N: usize]
 var a: Buf[8] = Buf(3)
 var b: Buf[2] = Buf(1)
 
-print(a.room())
-print(b.room())
+println(a.room())
+println(b.room())
 ```
 
 ```output
@@ -2334,7 +2334,7 @@ var quiet: Gauge = Gauge(3)
 var loud: Gauge[High] = Gauge(9)
 var same: Gauge[Level.High] = loud
 
-print(quiet.alarm(), loud.alarm(), same.reading)
+println(quiet.alarm(), loud.alarm(), same.reading)
 ```
 
 ```output
@@ -2357,7 +2357,7 @@ struct Gauge[const L: Level]
     reading: int
 
 var g: Gauge[Slack] = Gauge(1)
-print(g.reading)
+println(g.reading)
 ```
 
 ```error
@@ -2375,7 +2375,7 @@ enum Shape
 struct Holder[const S: Shape]
     n: int
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2395,7 +2395,7 @@ argument:
 ```sysl
 f[const N: usize](xs: [N]int) -> [N + 1]int = xs
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2408,7 +2408,7 @@ struct Buf[const N: usize]
 
 grow[const N: usize](b: Buf[N]) -> Buf[N + 1] = Buf(b.used)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2437,7 +2437,7 @@ deep[const N: usize]() -> usize
     val x: Buf[N * N * N * N * N * N * N * N * N] = Buf(1)
     x.used
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2461,7 +2461,7 @@ impl[K, const B: usize] Node[K, B]
 var small: Node[int, 2]
 var wide: Node[string, 16]
 
-print(small.kids.len, wide.kids.len, wide.room())
+println(small.kids.len, wide.kids.len, wide.room())
 ```
 
 ```output
@@ -2475,7 +2475,7 @@ struct Node[const B: usize]
 impl[const B: usize] Node[B]
     short() -> Node[B] = Node([0; B])
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2491,7 +2491,7 @@ struct Buf[const N: usize]
 
 wrong[const N: usize](b: Buf[N]) -> Buf[N] = Buf[N + 1](b.used)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2504,7 +2504,7 @@ struct Buf[const N: usize]
 
 cast[const N: usize, const M: usize](b: Buf[N]) -> Buf[M] = b
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2520,7 +2520,7 @@ struct Buf[const N: usize]
 
 half[const N: usize](b: Buf[N]) -> Buf[N] = Buf[N / 2 * 2](b.used)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2543,7 +2543,7 @@ struct Pair[const N: usize, const M: usize]
 
 join[const N: usize, const M: usize](b: Buf[N]) -> Pair[N, M] = Pair(Buf[M + N](b.used))
 
-print(join[2, 3](Buf[2](1)).inner.room())
+println(join[2, 3](Buf[2](1)).inner.room())
 ```
 
 ```output
@@ -2557,7 +2557,7 @@ argument or a field that meets the wrong one is refused at the declaration, call
 ```sysl
 cast[const N: usize, const M: usize](xs: [N]int) -> [M]int = xs
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2569,7 +2569,7 @@ f[const N: usize]() -> usize
     val ys: [N]int = [1, 2, 3]
     ys.len
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2586,7 +2586,7 @@ same[const M: usize](xs: [M]int) -> [M]int = xs
 
 fill[const N: usize](x: int) -> [N]int = same([x; N])
 
-print(fill[3](7)[2])
+println(fill[3](7)[2])
 ```
 
 ```output
@@ -2606,7 +2606,7 @@ struct Box[T]
 
 cast[T, U](b: Box[T]) -> Box[U] = b
 
-print(cast[int, int](Box(1)).v)
+println(cast[int, int](Box(1)).v)
 ```
 
 ```error
@@ -2626,7 +2626,7 @@ length is a value:
 ```sysl
 f[T](xs: [T]int) -> usize = 0
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2642,8 +2642,8 @@ print(1)
 var a = [1, 2, 3]
 var b = ["x", "y"]
 
-print(a)
-print(b)
+println(a)
+println(b)
 ```
 
 ```output
@@ -2681,7 +2681,7 @@ sum_of[T: Checksum](v: T) -> int = v.checksum()
 val header: [4]u8 = [1, 2, 3, 4]
 val empty: [0]u8 = []
 
-print(header.checksum(), sum_of(header), empty.checksum())
+println(header.checksum(), sum_of(header), empty.checksum())
 ```
 
 ```output
@@ -2735,9 +2735,9 @@ end Sum
 
 var s = Sum(0)
 
-print(s.take([1, 2, 3]))
-print(s.take([4, 5]))
-print(s.seen)
+println(s.take([1, 2, 3]))
+println(s.take([4, 5]))
+println(s.seen)
 ```
 
 ```output
@@ -2767,9 +2767,9 @@ impl Bytes[4] for W
 
 val w = W(7)
 
-print(w.size())
-print(w.bytes()[0])
-print(w.bytes().len)
+println(w.size())
+println(w.bytes()[0])
+println(w.bytes().len)
 ```
 
 ```output
@@ -2797,7 +2797,7 @@ impl Hash for Sha
 
 val o: &Hash = Sha(0)
 
-print(o.digest_len())
+println(o.digest_len())
 ```
 
 ```output
@@ -2836,8 +2836,8 @@ joined[..A: Display](t: (..A)) -> string
 
     s
 
-print(joined((1, 2)))
-print(joined((1, "two", true, 4.5)))
+println(joined((1, 2)))
+println(joined((1, "two", true, 4.5)))
 ```
 
 ```output
@@ -2865,7 +2865,7 @@ struct Point
 
 joined[..A: Display](t: (..A)) -> string = t.0.to_string()
 
-print(joined((1, Point(2, 3))))
+println(joined((1, Point(2, 3))))
 ```
 
 ```error
@@ -2901,7 +2901,7 @@ A range computed at run time cannot be unrolled; the ordinary `for` walks one:
 ```sysl
 f(n: usize)
     for const i in 0..<n
-        print(i)
+        println(i)
 
 f(3)
 ```
@@ -2918,7 +2918,7 @@ counts:
 ```sysl
 f()
     for const i in 0..<100
-        print(i)
+        println(i)
 
 f()
 ```
@@ -2957,7 +2957,7 @@ pick[T](x: T) -> int
     else
         7
 
-print(describe[100](), describe[0](), describe[3](), pick(5))
+println(describe[100](), describe[0](), describe[3](), pick(5))
 ```
 
 ```output
@@ -2993,7 +2993,7 @@ shape[F: Format](x: int) -> string
     else
         x.nothing_here()
 
-print(shape[Json](1))
+println(shape[Json](1))
 ```
 
 ```output
@@ -3008,7 +3008,7 @@ condition not known at compile time is refused:
 main()
     var n = 3
     if const n > 2
-        print("x")
+        println("x")
 ```
 
 ```error
@@ -3029,7 +3029,7 @@ zeros[const N: usize]() -> [N]int = if const N == 0 then [] else [0; N]
 
 empty[const N: usize]() -> Buf[N] = if const N == 0 then Buf[0](0) else Buf[N](1)
 
-print(zeros[0]().len, zeros[3]().len, empty[0]().used, empty[4]().used)
+println(zeros[0]().len, zeros[3]().len, empty[0]().used, empty[4]().used)
 ```
 
 ```output
@@ -3044,7 +3044,7 @@ struct Buf[const N: usize]
 
 one[const N: usize]() -> Buf[N] = if const N == 1 then Buf[2](0) else Buf[N](1)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3072,13 +3072,13 @@ enum Op
 apply[const o: Op](x: int) -> int = if const o == Op.Add then x + 1 else x - 1
 
 for const c in Op::Variants
-    print(c.name, apply[Op::Make(c, ())](10))
+    println(c.name, apply[Op::Make(c, ())](10))
 
 const Differ = Op.Add != Op.Sub
 
 var lanes: [if Op.Add == Op.Sub then 2 else 3]int = [1, 2, 3]
 
-print(Differ, lanes.len)
+println(Differ, lanes.len)
 ```
 
 ```output
@@ -3107,7 +3107,7 @@ opcode[const K: u8]() -> u8 = K
 const Next = u8(Op.Store) + 1
 
 if const u8(Op.Load) > u8(Op.Nop)
-    print(opcode[u8(Op.Store)](), Next, Slots([0, 0, 0, 0]).regs.len)
+    println(opcode[u8(Op.Store)](), Next, Slots([0, 0, 0, 0]).regs.len)
 ```
 
 ```output
@@ -3125,7 +3125,7 @@ const fast(x: uint) -> bool = x > 1
 
 for const k in 0..<3
     if const fast(k)
-        print(k)
+        println(k)
 ```
 
 ```error
@@ -3154,7 +3154,7 @@ impl[A: Display, B: Display] Tag for (A, B)
 override impl Tag for (int, int)
     tag(self) -> string = "two ints"
 
-print((1, 2).tag(), (1, "x").tag(), (1, 2, 3).tag())
+println((1, 2).tag(), (1, "x").tag(), (1, 2, 3).tag())
 ```
 
 ```output
@@ -3183,7 +3183,7 @@ end Row
 var r = Row(0)
 
 r.take((1, "abc", true))
-print(r.n)
+println(r.n)
 ```
 
 ```output
@@ -3216,8 +3216,8 @@ impl Take for Row
 
 through[S: Take](s: S) -> usize = s.take((1, "abc", true))
 
-print(Row(0).take((1, "abc", true)))
-print(through(Row(2)))
+println(Row(0).take((1, "abc", true)))
+println(through(Row(2)))
 ```
 
 ```output
@@ -3244,8 +3244,8 @@ impl Take for P
 
 val o: &Take = P(5)
 
-print(o.tag())
-print(o.take((1, "ab")))
+println(o.tag())
+println(o.take((1, "ab")))
 ```
 
 ```error
@@ -3271,7 +3271,7 @@ struct Pos
 count[..A]() -> usize = A.len
 last[T, ..A](x: T) -> usize = A.len
 
-print(count[int, bool](), count[Pos](), count[(Pos, Pos)](), last[string, int, int]("s"))
+println(count[int, bool](), count[Pos](), count[(Pos, Pos)](), last[string, int, int]("s"))
 ```
 
 ```output
@@ -3292,7 +3292,7 @@ and the tuple it is handed says what `A` is:
 tup[T, ..A](x: T, t: (..A)) -> usize = A.len
 pair[T, U, ..A](x: T, y: U) -> usize = A.len
 
-print(tup[int](1, (2, "x")), pair[string]("s", 1))
+println(tup[int](1, (2, "x")), pair[string]("s", 1))
 ```
 
 ```output
@@ -3308,7 +3308,7 @@ to a `(..A)` binds it the same way:
 last[T, ..A](x: T) -> usize = A.len
 count[..A](t: (..A)) -> usize = A.len
 
-print(last[string]("s"), count(()), count((1,)))
+println(last[string]("s"), count(()), count((1,)))
 ```
 
 ```output
@@ -3321,7 +3321,7 @@ nor the arguments settle is still asked for:
 ```sysl
 tail[T, ..A: Display](x: T, xs: ..A) -> usize = A.len
 
-print(tail[string](1, 2))
+println(tail[string](1, 2))
 ```
 
 ```error
@@ -3340,7 +3340,7 @@ ends; its arguments settle both:
 ```sysl
 two[..A, ..B](a: (..A), b: (..B)) -> usize = A.len + B.len
 
-print(two[int, int, int]((1, 2), (3,)))
+println(two[int, int, int]((1, 2), (3,)))
 ```
 
 ```error
@@ -3368,7 +3368,7 @@ line[..A: Display](sep: string, xs: ..A) -> string
 
 shout[..A: Display](xs: ..A) -> string = line("! ", xs...) + "!"
 
-print(line(", ", 1, "two", 3.5), shout("a", 'b'), shout())
+println(line(", ", 1, "two", 3.5), shout("a", 'b'), shout())
 ```
 
 ```output
@@ -3406,7 +3406,7 @@ val a: &Node[int, plain] = Node(1, [None, None])
 val b: &sync Node[int, sync] = Node(2, [None, None])
 val c: &sync Node[int, sync] = Node(3, [Some(b), None])
 
-print(depth(a), depth(c), depth[int, sync](b))
+println(depth(a), depth(c), depth[int, sync](b))
 ```
 
 ```output
@@ -3483,7 +3483,7 @@ peek[count K](c: &K Cell) -> int = c.get()
 
 val a: &Cell = Cell(1)
 
-print(peek(a))
+println(peek(a))
 ```
 
 ```error
@@ -3504,7 +3504,7 @@ go[count K](c: &K Cell) -> int = run(() -> c.n)
 
 val a: &sync Cell = Cell(1)
 
-print(go(a))
+println(go(a))
 ```
 
 ```error
@@ -3540,7 +3540,7 @@ struct Res[T, count K]
 
 impl[T: Display, count K] Drop for Res[T, K]
     drop(*self)
-        print(s"drop ${self.item}")
+        println(s"drop ${self.item}")
 
 impl[T, count K] Res[T, K]
     first(&K self) -> T = self.item
@@ -3550,12 +3550,12 @@ chain[count K](tail: Option[&K Res[int, K]]) -> &K Res[int, K] = Res(2, Some(Res
 one()
     val a: &Res[int, plain] = chain(None)
 
-    print(a.first())
+    println(a.first())
 
 two()
     val a: &sync Res[int, sync] = chain(None)
 
-    print(a.first())
+    println(a.first())
 
 one()
 two()
@@ -3597,7 +3597,7 @@ make[count K](n: int) -> int
 
     f(2)
 
-print(make[plain](1))
+println(make[plain](1))
 ```
 
 ```error
@@ -3611,7 +3611,7 @@ which[count K]() -> int
 
     0
 
-print(which[sync]())
+println(which[sync]())
 ```
 
 ```error
@@ -3658,7 +3658,7 @@ import sysl.buf.buf
 var b = buf[u8]()
 
 b.push(3)
-print(b.len())
+println(b.len())
 ```
 
 ```output

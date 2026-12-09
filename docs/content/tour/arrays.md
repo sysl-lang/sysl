@@ -24,7 +24,7 @@ A literal's length is the number of elements it has:
 ```sysl
 var primes = [2, 3, 5, 7]
 
-print("count:", primes.len, "third:", primes[2])
+println("count:", primes.len, "third:", primes[2])
 ```
 
 ```output
@@ -43,8 +43,8 @@ var ones = [1; 5]
 
 counters[0] = 9
 
-print("zeroed:", counters[1], "set:", counters[0])
-print("repeat:", ones.len, ones[4])
+println("zeroed:", counters[1], "set:", counters[0])
+println("repeat:", ones.len, ones[4])
 ```
 
 ```output
@@ -64,7 +64,7 @@ var b = a
 
 b[0] = 99
 
-print("a:", a[0], "b:", b[0])
+println("a:", a[0], "b:", b[0])
 ```
 
 ```output
@@ -85,8 +85,8 @@ var middle = data[1..<4]
 
 middle[0] = 99
 
-print("view:", middle.len, middle[0])
-print("original:", data[1])
+println("view:", middle.len, middle[0])
+println("original:", data[1])
 ```
 
 ```output
@@ -127,12 +127,12 @@ iterate over the indices:
 ```sysl
 var xs = [1, 2, 3]
 
-for x in xs do print("saw:", x)
+for x in xs do println("saw:", x)
 
 for i in 0..<xs.len
     xs[i] *= 10
 
-print("scaled:", xs[0], xs[1], xs[2])
+println("scaled:", xs[0], xs[1], xs[2])
 ```
 
 ```output
@@ -163,7 +163,7 @@ squares(n: usize) -> []int
 
 var s = squares(5)
 
-print("len:", s.len, "last:", s[4])
+println("len:", s.len, "last:", s[4])
 ```
 
 ```output
@@ -190,11 +190,11 @@ var b: &Buf[int] = buf()
 
 for i in 1..4 do b.push(i * i)
 
-print("len:", b.len(), "first:", b[0], "cap:", b.cap() >= b.len())
+println("len:", b.len(), "first:", b[0], "cap:", b.cap() >= b.len())
 
 b.pop() match
-    Some(v) -> print("popped:", v)
-    None -> print("empty")
+    Some(v) -> println("popped:", v)
+    None -> println("empty")
 ```
 
 ```output

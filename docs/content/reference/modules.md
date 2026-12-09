@@ -17,7 +17,7 @@ name against where the file sits:
 module oskit.arch
 
 halt()
-    print("halted")
+    println("halted")
 ```
 
 That is Scala's `package` and Go's directory-package. It pays off directly for the target: an OS
@@ -128,7 +128,7 @@ were each one file's business.
 private const Limit: usize = 1
 private const Limit: usize = 2
 
-print(Limit)
+println(Limit)
 ```
 
 ```error
@@ -175,7 +175,7 @@ file, whatever the two visibilities —
 private const Limit: usize = 1
 const Limit: usize = 2
 
-print(Limit)
+println(Limit)
 ```
 
 ```error
@@ -252,7 +252,7 @@ private struct Point
 
 make() -> Point = Point(1)
 
-print(make().x)
+println(make().x)
 ```
 
 ```error
@@ -308,7 +308,7 @@ A module reaches another module's members two ways, and **the first needs no imp
 ```sysl
 import sysl.math.{max, min}
 
-print(max(2, 7), min(2, 7), sysl.math.max(10, 3))
+println(max(2, 7), min(2, 7), sysl.math.max(10, 3))
 ```
 
 ```output
@@ -342,7 +342,7 @@ should not have to know the answer first.
 ```sysl
 import sysl.math as m
 
-print(m.max(4, 9))
+println(m.max(4, 9))
 ```
 
 ```output
@@ -382,8 +382,8 @@ struct Range
 
 val math = Range(1, 9)
 
-print(math.max())
-print(sysl.math.max(3, 4))
+println(math.max())
+println(sysl.math.max(3, 4))
 ```
 
 ```output
@@ -402,7 +402,7 @@ the path that names it.
 val stdout: int = 7
 
 sysl.stdout().write("the library's\n".bytes)
-print(stdout + 1)
+println(stdout + 1)
 ```
 
 ```output
@@ -426,7 +426,7 @@ import sysl.math.*
 
 max(a: int, b: int) -> int = 99
 
-print(max(1, 2))
+println(max(1, 2))
 ```
 
 ```output
@@ -440,7 +440,7 @@ use first found two answers:
 import sysl.math.max
 import sysl.math.max
 
-print(max(1, 2))
+println(max(1, 2))
 ```
 
 ```error
@@ -460,7 +460,7 @@ import sysl.math.max
 
 max(a: int, b: int) -> int = 99
 
-print(max(1, 2))
+println(max(1, 2))
 ```
 
 ```error
@@ -478,7 +478,7 @@ something else with `as`:
 ```sysl
 import sysl.unicode.{fold as sysl}
 
-print(sysl("A"))
+println(sysl("A"))
 ```
 
 ```error
@@ -517,7 +517,7 @@ flag(a: Arg) -> char = a match
 
 val e: DecodeError = Short(4)
 
-print(needed(e), flag(Short('v')))
+println(needed(e), flag(Short('v')))
 ```
 
 ```output
@@ -534,7 +534,7 @@ import sysl.encoding.*
 
 val e = Short(4)
 
-print(e)
+println(e)
 ```
 
 ```output
@@ -551,7 +551,7 @@ import sysl.fmt.*
 
 var s = Short(4)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -629,7 +629,7 @@ widest(a: int, b: int, c: int) -> int
 
     max(max(a, b), c)
 
-print(widest(3, 11, 7))
+println(widest(3, 11, 7))
 ```
 
 ```output
@@ -651,7 +651,7 @@ clamped(xs: []int, floor: int) -> []int
 
     xs.map((x) -> max(x, floor))
 
-print(clamped([3, -2, 7, 0], 1))
+println(clamped([3, -2, 7, 0], 1))
 ```
 
 ```output
@@ -767,7 +767,7 @@ reader can change is.
 @needs(os)
 fetch(block: int) -> int = block
 
-print(fetch(1))
+println(fetch(1))
 ```
 
 ```error
@@ -844,7 +844,7 @@ describe(f: Failure) -> string = f match
     Io(_) -> "a file operation failed"
     Short(n) -> f"short by $n%d"
 
-print(describe(Short(3)))
+println(describe(Short(3)))
 ```
 
 ```output
@@ -860,7 +860,7 @@ import sysl.fs.IoError
 
 val e = IoError.NotFound
 
-print(e.message())
+println(e.message())
 ```
 
 ```error
@@ -1057,7 +1057,7 @@ impl Sink for Loud
 main()
     var l = Loud(0)
     twice(&l, "hi")
-    print(l.n)
+    println(l.n)
 ```
 
 **What the generic itself constructs is unchanged by the type argument**, so it is charged where it
@@ -1068,7 +1068,7 @@ is written, at every instantiation:
 
 boxed[T](x: T) -> &T = x
 
-print(*boxed(3))
+println(*boxed(3))
 ```
 
 ```error
@@ -1240,10 +1240,10 @@ top level is a **body**: what it declares is local to it, which the section belo
 writing that place, so a program that writes both is refused:
 
 ```sysl
-print("initialization")
+println("initialization")
 
 main(args: []string)
-    print("then main, with", args.len, "argument")
+    println("then main, with", args.len, "argument")
 ```
 
 ```error
@@ -1256,8 +1256,8 @@ it would otherwise have written above:
 
 ```sysl
 main(args: []string)
-    print("initialization")
-    print("then the work, with", args.len, "argument")
+    println("initialization")
+    println("then the work, with", args.len, "argument")
 ```
 
 ```output
@@ -1271,7 +1271,7 @@ anything. There are exactly two signatures:
 
 ```sysl
 main()
-    print("no arguments wanted")
+    println("no arguments wanted")
 ```
 
 ```output
@@ -1291,10 +1291,10 @@ where nothing else would collide, and even at the two signatures above:
 
 ```sysl
 main()
-    print(1)
+    println(1)
 
 main(args: []string)
-    print(2)
+    println(2)
 ```
 
 ```error
@@ -1313,7 +1313,7 @@ import sysl.fs.{read_text, IoError}
 main() -> Result[unit, IoError]
     val text = read_text("/nonexistent/file")?
 
-    print(text)
+    println(text)
 
     Ok(())
 ```
@@ -1353,7 +1353,7 @@ val answer: int = seed() + 1
 
 @export("main")
 start() -> i32
-    print("the answer is", answer)
+    println("the answer is", answer)
     0
 ```
 
@@ -1364,7 +1364,7 @@ the answer is 42
 It is a beginning like the other two, so it is refused beside statements, and beside a declared `main`:
 
 ```sysl
-print("initialization")
+println("initialization")
 
 @export("main")
 start() -> i32 = 0
@@ -1393,7 +1393,7 @@ bump()
 bump()
 bump()
 
-print(counter)
+println(counter)
 ```
 
 ```output
@@ -1425,7 +1425,7 @@ val r: Result[string, int] = Err(1)
 val q: Result[bool, int] = Err(2)
 failed(r)
 failed(q)
-print(failures)
+println(failures)
 ```
 
 ```output
@@ -1446,7 +1446,7 @@ val r: Result[string, int] = Err(1)
 val q: Result[bool, int] = Err(2)
 failed(r)
 failed(q)
-print(failures)
+println(failures)
 ```
 
 ```output
@@ -1470,7 +1470,7 @@ val table: [3]int = [1, 2, 3]
 first() -> int = table[0]
 
 bump()
-print(counter + first())
+println(counter + first())
 ```
 
 ```output
@@ -1497,7 +1497,7 @@ bump()
 
 val table: [3]int = [1, 2, 3]
 
-print(first())
+println(first())
 ```
 
 ```error
@@ -1527,7 +1527,7 @@ bump() =
 main()
     bump()
     bump()
-    print(counter)
+    println(counter)
 ```
 
 ```output
@@ -1547,7 +1547,7 @@ bump() =
 
 main()
     bump()
-    print(counter)
+    println(counter)
 ```
 
 ```error
@@ -1566,7 +1566,7 @@ static val table: [3]int = [1, 2, 3]
 
 sum() -> int = table[0] + table[1] + table[2]
 
-print(sum())
+println(sum())
 ```
 
 ```output
@@ -1584,7 +1584,7 @@ next() -> int = seed
 
 static val first: int = next()
 
-print(first)
+println(first)
 ```
 
 ```error
@@ -1602,7 +1602,7 @@ tick() = ticks += 1
 
 tick()
 tick()
-print(ticks)
+println(ticks)
 ```
 
 ```output
@@ -1623,7 +1623,7 @@ static var small: u8 = 200
 names[1] = "z"
 scale *= 2
 small += 55
-print(scale, names[1], small)
+println(scale, names[1], small)
 ```
 
 ```output
@@ -1634,7 +1634,7 @@ print(scale, names[1], small)
 static var a = b + 1
 static var b = a + 1
 
-print(a)
+println(a)
 ```
 
 ```error
@@ -1648,7 +1648,7 @@ its type:
 ```sysl
 static var slot
 
-print(slot)
+println(slot)
 ```
 
 ```error
@@ -1675,7 +1675,7 @@ record(s: string)
 record("a")
 record("b")
 lo = 5
-print(lo, hi, hits, label, seen, limit)
+println(lo, hi, hits, label, seen, limit)
 ```
 
 ```output
@@ -1694,7 +1694,7 @@ set(s: string) = current = "[" + s + "]"
 
 set("one")
 set("two")
-print(current)
+println(current)
 ```
 
 ```output
@@ -1744,7 +1744,7 @@ struct Watch
 static var watch: Watch
 static var history: [3]Outcome
 
-print(watch.state == Idle, history[2] == Idle, watch.polls)
+println(watch.state == Idle, history[2] == Idle, watch.polls)
 ```
 
 ```output
@@ -1859,7 +1859,7 @@ type Slot = usize within 0..<capacity
 
 var table: [capacity]u8 = [0; capacity]
 
-print(table.len, window, capacity)
+println(table.len, window, capacity)
 ```
 
 ```output
@@ -1901,9 +1901,9 @@ val b: u8 = 250
 val scale: f32 = 0.5
 
 for j in 0..<lanes
-    if j == i then print(j)
+    if j == i then println(j)
 
-print(take(limit), i < limit, b + lanes, scale * lanes)
+println(take(limit), i < limit, b + lanes, scale * lanes)
 ```
 
 ```output
@@ -1931,7 +1931,7 @@ var count = 0
 for b in line.bytes
     if b == Semi then count += 1
 
-print(count, Semi, q, w == exact)
+println(count, Semi, q, w == exact)
 ```
 
 ```output
@@ -1971,7 +1971,7 @@ const step: i32 = 5
 
 val w: u64 = 1
 
-print(w + step)
+println(w + step)
 ```
 
 ```error
@@ -1989,7 +1989,7 @@ type Age = int within 0..150
 
 const oldest: Age = 122
 
-print(oldest)
+println(oldest)
 ```
 
 ```output
@@ -2013,7 +2013,7 @@ f(a: Access) -> string = a match
     W -> "write"
     _ -> "not write"
 
-print(f(Access.Write), f(Access.Read), W == Access.Write)
+println(f(Access.Write), f(Access.Read), W == Access.Write)
 ```
 
 ```output
@@ -2032,7 +2032,7 @@ name(a: Access) -> string = a match
     R -> "read"
     W -> "write"
 
-print(name(Access.Write))
+println(name(Access.Write))
 ```
 
 ```output
@@ -2051,7 +2051,7 @@ f(a: Access) -> int = a match
     W -> 2
     _ -> 3
 
-print(f(Access.Read))
+println(f(Access.Read))
 ```
 
 ```error
@@ -2067,7 +2067,7 @@ enum Shape
 
 const S: Shape = Shape.Dot
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2084,7 +2084,7 @@ struct Id
 
 const nil: Id = Id([0; 16])
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2097,7 +2097,7 @@ struct Id
 
 val nil: Id = Id([0; 16])
 
-print(nil.raw.len)
+println(nil.raw.len)
 ```
 
 ```output
@@ -2160,7 +2160,7 @@ size() -> int = max(3, 4)
 
 const called: int = size()
 
-print(called)
+println(called)
 ```
 
 ```output
@@ -2180,7 +2180,7 @@ const ROOT2: real = 2.0.sqrt()
 const ROOT2F: f32 = f32(2.0).sqrt()
 val TINY = real.from_bits(1).sqrt()
 
-print(ROOT2.bits() == 0x3ff6a09e667f3bcd, ROOT2F.bits() == 0x3fb504f3, TINY.bits() == 0x1e60000000000000)
+println(ROOT2.bits() == 0x3ff6a09e667f3bcd, ROOT2F.bits() == 0x3fb504f3, TINY.bits() == 0x1e60000000000000)
 ```
 
 ```output
@@ -2208,7 +2208,7 @@ struct Block
 
 @assert((if lanes > 2 then width else 0) == 32, "four lanes are 32 bits wide")
 
-print(width, share, sizeof(Block))
+println(width, share, sizeof(Block))
 ```
 
 ```output
@@ -2221,14 +2221,14 @@ actually calls it, so one called on a branch the run does not take costs nothing
 
 ```sysl
 size(loud: bool) -> int
-    if loud then print("asked")
+    if loud then println("asked")
     4
 
 measured(loud: bool) -> int = size(loud) + 1
 
 const quiet: int = measured(false)
 
-print(quiet)
+println(quiet)
 ```
 
 ```output
@@ -2240,14 +2240,14 @@ that reached it, followed by the calls it was inside, innermost first:
 
 ```sysl
 size(loud: bool) -> int
-    if loud then print("asked")
+    if loud then println("asked")
     4
 
 measured(loud: bool) -> int = size(loud) + 1
 
 const called: int = measured(true)
 
-print(called)
+println(called)
 ```
 
 ```error
@@ -2269,7 +2269,7 @@ fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1)
 
 static val V: int = fact(10)
 
-print(V)
+println(V)
 ```
 
 ```output
@@ -2288,7 +2288,7 @@ const spin() -> int
 
 const k: int = spin()
 
-print(k)
+println(k)
 ```
 
 ```error
@@ -2338,7 +2338,7 @@ const half_step(x: f16) -> f16 = x / f16(3) + f16(0.1)
 const MIX: int = mix(3)
 const H: f16 = half_step(f16(1))
 
-print(MIX, H)
+println(MIX, H)
 ```
 
 ```output
@@ -2361,7 +2361,7 @@ const squares() -> [8]u16
 
 val SQUARES: [8]u16 = squares()
 
-print(SQUARES[3], SQUARES[7])
+println(SQUARES[3], SQUARES[7])
 ```
 
 ```output
@@ -2401,7 +2401,7 @@ squares(n: int) -> &sync Frozen[int]
 val PRIMES: []const int = primes_below(100)
 val SQ: &sync Frozen[int] = squares(6)
 
-print(PRIMES.len, PRIMES[24], SQ[5])
+println(PRIMES.len, PRIMES[24], SQ[5])
 ```
 
 ```output
@@ -2430,7 +2430,7 @@ record()
 
 val same = REQUESTS
 
-print(REQUESTS.name, REQUESTS.hits, same == REQUESTS)
+println(REQUESTS.name, REQUESTS.hits, same == REQUESTS)
 ```
 
 ```output
@@ -2470,8 +2470,8 @@ val TUNE: [4]Cue = tune()
 
 for cue in TUNE
     cue match
-        Cue.Play(n, loud) -> print(n.pitch, n.beats, loud)
-        Cue.Rest -> print("rest")
+        Cue.Play(n, loud) -> println(n.pitch, n.beats, loud)
+        Cue.Rest -> println("rest")
 ```
 
 ```output
@@ -2531,7 +2531,7 @@ classify(n: int) -> string
         Limit -> "at the limit"
         else     "other"
 
-print(classify(3), classify(1), int(Op.Halt), int(Op.Push))
+println(classify(3), classify(1), int(Op.Halt), int(Op.Push))
 ```
 
 ```output
@@ -2558,7 +2558,7 @@ while running and therefore has to be somewhere.
 const a: int = b
 const b: int = a
 
-print(a)
+println(a)
 ```
 
 ```error
@@ -2592,7 +2592,7 @@ while i < order.len
     total += at(i)
     i += 1
 
-print(total, order[2])
+println(total, order[2])
 ```
 
 ```output
@@ -2612,7 +2612,7 @@ val limit: usize = 4
 
 var table: [limit]u8 = [0; 4]
 
-print(table.len)
+println(table.len)
 ```
 
 ```error
@@ -2631,7 +2631,7 @@ check(n: usize) -> string
         limit -> "at the limit"
         else     "other"
 
-print(check(4))
+println(check(4))
 ```
 
 ```error
@@ -2649,7 +2649,7 @@ check(n: usize) -> string
         `limit` -> "at the limit"
         else     "other"
 
-print(check(4), check(9))
+println(check(4), check(9))
 ```
 
 ```output

@@ -60,9 +60,9 @@ union Bits
 type Pair = (int, real)
 type Four = [4]int
 
-print(Kind::Image(Point::Kind), Kind::Image(Light::Kind), Kind::Image(Shape::Kind), Kind::Image(Bits::Kind))
-print(Kind::Image(Pair::Kind), Kind::Image(Four::Kind), Kind::Image(string::Kind))
-print(Kind::Image(f64::Kind), Kind::Image(bool::Kind), Kind::Image(unit::Kind))
+println(Kind::Image(Point::Kind), Kind::Image(Light::Kind), Kind::Image(Shape::Kind), Kind::Image(Bits::Kind))
+println(Kind::Image(Pair::Kind), Kind::Image(Four::Kind), Kind::Image(string::Kind))
+println(Kind::Image(f64::Kind), Kind::Image(bool::Kind), Kind::Image(unit::Kind))
 ```
 
 ```output
@@ -74,7 +74,7 @@ Float Bool Unit
 ```sysl
 kind_of[T]() -> string = Kind::Image(T::Kind)
 
-print(kind_of[never](), kind_of[int]())
+println(kind_of[never](), kind_of[int]())
 ```
 
 ```output
@@ -93,8 +93,8 @@ struct Box[T]
 
 type Pair = (int, real)
 
-print(Box[int]::Name, Box[int]::BaseName)
-print(Pair::Name, int::Name)
+println(Box[int]::Name, Box[int]::BaseName)
+println(Pair::Name, int::Name)
 ```
 
 ```output
@@ -116,8 +116,8 @@ type Meters = u16
 
 name_of[T]() -> string = T::Name
 
-print(u16::Name, ushort::Name, u8::Name, Meters::Name, Box[u8]::Name)
-print(name_of[u16](), name_of[Meters]())
+println(u16::Name, ushort::Name, u8::Name, Meters::Name, Box[u8]::Name)
+println(name_of[u16](), name_of[Meters]())
 ```
 
 ```output
@@ -152,9 +152,9 @@ impl View for Button
 which[T: View]() -> string
     if const T::Kind == Kind.Trait then "object" else T::Name
 
-print(Kind::Image(View::Kind), View::Name, View::BaseName)
-print(Get[int]::Name, Get[int]::BaseName)
-print(which[View](), which[Button]())
+println(Kind::Image(View::Kind), View::Name, View::BaseName)
+println(Get[int]::Name, Get[int]::BaseName)
+println(which[View](), which[Button]())
 ```
 
 ```output
@@ -170,7 +170,7 @@ is as a field, a local or a parameter:
 trait View
     draw(self) -> int
 
-print(View::Fields.len)
+println(View::Fields.len)
 ```
 
 ```error
@@ -202,8 +202,8 @@ which[T]() -> string
 
 type Flags = []bool
 
-print(which[&View](), which[*Button](), which[&sync Button]())
-print(Flags::Target::Name, sizeof(Flags::Target))
+println(which[&View](), which[*Button](), which[&sync Button]())
+println(Flags::Target::Name, sizeof(Flags::Target))
 ```
 
 ```output
@@ -221,8 +221,8 @@ trait View
 struct Button
     width: int
 
-print(Kind::Image((&View)::Kind), Kind::Image((&View)::Target::Kind))
-print((**Button)::Target::Name, (**Button)::Target::Target::Name)
+println(Kind::Image((&View)::Kind), Kind::Image((&View)::Target::Kind))
+println((**Button)::Target::Name, (**Button)::Target::Target::Name)
 ```
 
 ```output
@@ -266,7 +266,7 @@ wide(b: (&Button)::Target) -> int = b.width * 2
 val b: (&Button)::Target = (&Button)::Target.make()
 val o: Option[(**Panel)::Target::Target] = Some(Panel(5))
 
-print(wide(b), o.unwrap().width, sizeof((&Button)::Target) == sizeof(Button), widths[Window]())
+println(wide(b), o.unwrap().width, sizeof((&Button)::Target) == sizeof(Button), widths[Window]())
 ```
 
 ```output
@@ -278,7 +278,7 @@ includes a trait object, which is where a chain ends, and an array, which holds 
 than pointing at them:
 
 ```sysl
-print(int::Target::Name)
+println(int::Target::Name)
 ```
 
 ```error
@@ -319,11 +319,11 @@ impl Has for Plot
 
 asked[M: Has]() -> string = s"${M::Item::Name} ${Kind::Image(M::Item::Kind)}"
 
-print(Shelf::Item::Name, Shelf::Item::Max, Plot::Item::Target::Name, sizeof(Plot::Item::Target))
-print(asked[Shelf](), asked[Plot]())
+println(Shelf::Item::Name, Shelf::Item::Max, Plot::Item::Target::Name, sizeof(Plot::Item::Target))
+println(asked[Shelf](), asked[Plot]())
 
 for const f in Plot::Item::Target::Fields
-    print(f.name, f::Type::Name)
+    println(f.name, f::Type::Name)
 ```
 
 ```output
@@ -375,8 +375,8 @@ digits[T: Integer](x: T) -> int
 
 const ROOM = sizeof(Slot::Base) * 3
 
-print(Temp::Base::Name, Calm::Base::Name, Slot::Base::Name, Point::Base::Name, (*Temp)::Base::Name)
-print(digits(Calm(-5)), digits(Slot(199)), Temp::Base::Max, ROOM)
+println(Temp::Base::Name, Calm::Base::Name, Slot::Base::Name, Point::Base::Name, (*Temp)::Base::Name)
+println(digits(Calm(-5)), digits(Slot(199)), Temp::Base::Max, ROOM)
 ```
 
 ```output
@@ -390,7 +390,7 @@ value after it is not a value, and is refused:
 ```sysl
 type Temp = int within -50..50
 
-print(Temp::Base)
+println(Temp::Base)
 ```
 
 ```error
@@ -418,10 +418,10 @@ struct Account
 type Pair = (int, real)
 
 for const f in Account::Fields
-    print(f.name, f.index, f.offset, f.public)
+    println(f.name, f.index, f.offset, f.public)
 
 for const f in Pair::Fields
-    print(f.name, f.index, f.offset)
+    println(f.name, f.index, f.offset)
 ```
 
 ```output
@@ -451,13 +451,13 @@ struct Packet
     _: u4 in u32
     hi: u8 in u32
 
-print(Packet::Members.len, Packet::Fields.len)
+println(Packet::Members.len, Packet::Fields.len)
 
 for const m in Packet::Members
-    print(m.index, m.name, m.anonymous)
+    println(m.index, m.name, m.anonymous)
 
 for const f in Packet::Fields
-    print(f.index, f.name)
+    println(f.index, f.name)
 ```
 
 ```output
@@ -491,7 +491,7 @@ struct Packet
 
 for const m in Packet::Members
     if const m.anonymous
-        print(Kind::Image(m::Type::Kind), m::Type::Fields.len)
+        println(Kind::Image(m::Type::Kind), m::Type::Fields.len)
 ```
 
 ```output
@@ -520,7 +520,7 @@ twice[T](v: T) -> T
 
 val p = twice(Point(3, 1.5))
 
-print(p.x, p.y)
+println(p.x, p.y)
 ```
 
 ```output
@@ -549,7 +549,7 @@ zero[T]() -> T
 
 val p = zero[Point]()
 
-print(p.x, p.y)
+println(p.x, p.y)
 ```
 
 ```output
@@ -575,7 +575,7 @@ struct Row
     label: string
 
 for const f in Row::Fields
-    print(f.name, f::Type.make(4))
+    println(f.name, f::Type.make(4))
 ```
 
 ```output
@@ -597,7 +597,7 @@ struct Row
     on: bool
 
 for const f in Row::Fields
-    print(f::Type.make(4))
+    println(f::Type.make(4))
 ```
 
 ```error
@@ -622,11 +622,11 @@ enum Shape
     Rect(w: int, h: int)
 
 for const c in Shape::Variants
-    print(c.name, c.index, c::Fields.len)
+    println(c.name, c.index, c::Fields.len)
 
 for const c in Shape::Variants
     for const f in c::Fields
-        print(c.name, f.name, f.index)
+        println(c.name, f.name, f.index)
 ```
 
 ```output
@@ -667,8 +667,8 @@ radius(s: Shape) -> int
 
     -1
 
-print(describe(Shape.Rect(2, 3)), describe(Shape.Dot))
-print(radius(Shape.Circle(5)), radius(Shape.Dot))
+println(describe(Shape.Rect(2, 3)), describe(Shape.Dot))
+println(radius(Shape.Circle(5)), radius(Shape.Dot))
 ```
 
 ```output
@@ -689,7 +689,7 @@ val s = Shape.Dot
 
 for const c in Shape::Variants
     if const c.name == "Circle"
-        print(s.(c))
+        println(s.(c))
 ```
 
 ```output trap
@@ -719,7 +719,7 @@ build(i: usize) -> Shape
 
     out
 
-print(build(0) == Shape.Dot, build(1) == Shape.Circle(10), build(2) == Shape.Rect(10, 20))
+println(build(0) == Shape.Dot, build(1) == Shape.Circle(10), build(2) == Shape.Rect(10, 20))
 ```
 
 ```output
@@ -782,7 +782,7 @@ show() -> string
 
     s"${r.name} ${r.items[0]} ${*r.root is Add(_, _)}"
 
-print(show())
+println(show())
 ```
 
 ```output
@@ -801,7 +801,7 @@ struct P
 var p: P::Partial
 
 p.0 = Some(1)
-print(P::Make(p).x)
+println(P::Make(p).x)
 ```
 
 ```output trap
@@ -862,7 +862,7 @@ describe[T]() -> string
     else
         "plain"
 
-print(describe[int](), describe[string](), describe[Pin]())
+println(describe[int](), describe[string](), describe[Pin]())
 ```
 
 ```output
@@ -879,7 +879,7 @@ wide[T: Integer]() -> bool = sizeof(T) > 4
 
 size[T]() -> string = if const T: Integer && wide[T]() then "wide" else "narrow or not a number"
 
-print(size[u64](), size[u8](), size[bool]())
+println(size[u64](), size[u8](), size[bool]())
 ```
 
 ```output
@@ -914,12 +914,12 @@ struct User
     name: string
 
 for const f in User::Fields
-    print(f.name, f::Annotation[label].map(l -> l.text).unwrap_or("-"), f::Annotation[secret].is_some())
+    println(f.name, f::Annotation[label].map(l -> l.text).unwrap_or("-"), f::Annotation[secret].is_some())
 
 for const c in Shape::Variants
-    print(c.name, c::Annotation[label].map(l -> l.text).unwrap_or("-"))
+    println(c.name, c::Annotation[label].map(l -> l.text).unwrap_or("-"))
 
-print(Shape::Annotation[label].map(l -> l.text).unwrap_or("-"), User::Annotation[label].is_some())
+println(Shape::Annotation[label].map(l -> l.text).unwrap_or("-"), User::Annotation[label].is_some())
 ```
 
 ```output
@@ -1002,7 +1002,7 @@ struct Cfg
 for const f in Cfg::Fields
     val d = f::Annotation[default]
 
-    if d.is_some() then print(f.name, d.unwrap().v) else print(f.name, "-")
+    if d.is_some() then println(f.name, d.unwrap().v) else println(f.name, "-")
 ```
 
 ```output
@@ -1085,7 +1085,7 @@ dump[T](v: T) -> string
 
     out
 
-print(dump(Secret(shown = 1, hidden = 2)))
+println(dump(Secret(shown = 1, hidden = 2)))
 ```
 
 ```output
@@ -1108,7 +1108,7 @@ struct Box[T]
     n: int
 
 for const f in Box[string]::Fields
-    print(f.name, f.offset)
+    println(f.name, f.offset)
 ```
 
 ```output
@@ -1130,10 +1130,10 @@ opaque struct H
 
 opaque struct Bare
 
-print(Kind::Image(H::Kind), Kind::Image(Bare::Kind))
+println(Kind::Image(H::Kind), Kind::Image(Bare::Kind))
 
 for const m in H::Members
-    print(m.name, m.offset)
+    println(m.name, m.offset)
 ```
 
 ```output
@@ -1214,7 +1214,7 @@ struct User derives Json
     home: Address
 
 User(7, "ann", Role.Admin, Address("Oslo", 150)).encode(stdout())
-print("")
+println("")
 ```
 
 ```output
@@ -1252,7 +1252,7 @@ Each refusal names the type and what it is, or the descriptor and what it answer
 
 ```sysl
 for const f in int::Fields
-    print(f.name)
+    println(f.name)
 ```
 
 ```error
@@ -1263,7 +1263,7 @@ for const f in int::Fields
 struct Box[T]
     v: T
 
-print(Box::Name)
+println(Box::Name)
 ```
 
 ```error
@@ -1303,7 +1303,7 @@ A name a type does not answer is refused with the type named:
 struct P
     x: int
 
-print(P::Bogus)
+println(P::Bogus)
 ```
 
 ```error

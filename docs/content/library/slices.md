@@ -24,8 +24,8 @@ var xs = [5, 3, 8, 1, 9, 2]
 
 sort(xs)
 
-print(xs)
-print(is_sorted(xs))
+println(xs)
+println(is_sorted(xs))
 ```
 
 ```output
@@ -44,9 +44,9 @@ import sysl.slices.{index_of, last_index_of, contains, min_index, max_index}
 
 var xs = [1, 2, 3, 2, 5]
 
-print(index_of(xs, 2).unwrap(), last_index_of(xs, 2).unwrap())
-print(contains(xs, 5), contains(xs, 4))
-print(min_index(xs).unwrap(), max_index(xs).unwrap())
+println(index_of(xs, 2).unwrap(), last_index_of(xs, 2).unwrap())
+println(contains(xs, 5), contains(xs, 4))
+println(min_index(xs).unwrap(), max_index(xs).unwrap())
 ```
 
 ```output
@@ -74,11 +74,11 @@ var at = index_of(xs, 2)
 while at.is_some()
     val k = at.unwrap()
 
-    print(k)
+    println(k)
     at = index_of_from(xs, 2, k + 1)
 
-print(last_index_of_from(xs, 2, 4).unwrap())
-print(index_of_from(xs, 2, 99).is_none())
+println(last_index_of_from(xs, 2, 4).unwrap())
+println(index_of_from(xs, 2, 99).is_none())
 ```
 
 ```output
@@ -110,8 +110,8 @@ var store = [5, 6]
 val ys: []int = store[..]
 val ps: []const Point = [Point(0, 0), Point(1, 2)]
 
-print(xs.contains(2), xs.index_of(3), xs.last_index_of(3), xs.index_of(9))
-print(xs.starts_with([3, 1]), xs.ends_with([2]), ys.contains(6), ps.contains(Point(1, 2)))
+println(xs.contains(2), xs.index_of(3), xs.last_index_of(3), xs.index_of(9))
+println(xs.starts_with([3, 1]), xs.ends_with([2]), ys.contains(6), ps.contains(Point(1, 2)))
 ```
 
 ```output
@@ -129,8 +129,8 @@ take the same `[]const u8`, as `starts_with` and `ends_with` do, the byte search
 ```sysl
 val b = "abcb".bytes
 
-print(b.contains(u8('c')), b.contains(100), b.index_of(98), b.last_index_of(u8('b')))
-print(b.contains("cb".bytes), b.index_of("cb".bytes), b.starts_with("ab".bytes), b.contains([]))
+println(b.contains(u8('c')), b.contains(100), b.index_of(98), b.last_index_of(u8('b')))
+println(b.contains("cb".bytes), b.index_of("cb".bytes), b.starts_with("ab".bytes), b.contains([]))
 ```
 
 ```output
@@ -143,7 +143,7 @@ A generic body bounded by `Eq` reaches the element search at every element type,
 ```sysl
 holds[T: Eq](xs: []const T, x: T) -> bool = xs.contains(x)
 
-print(holds("abc".bytes, u8('c')), holds([4, 5], 6))
+println(holds("abc".bytes, u8('c')), holds([4, 5], 6))
 ```
 
 ```output
@@ -157,17 +157,17 @@ import sysl.slices.{equal, starts_with, ends_with, reverse, fill, swap}
 
 var a = [1, 2, 3, 4]
 
-print(equal(a, [1, 2, 3, 4]))
-print(starts_with(a, [1, 2]), ends_with(a, [3, 4]))
+println(equal(a, [1, 2, 3, 4]))
+println(starts_with(a, [1, 2]), ends_with(a, [3, 4]))
 
 reverse(a)
-print(a)
+println(a)
 
 swap(a, 0, 3)
-print(a)
+println(a)
 
 fill(a, 7)
-print(a)
+println(a)
 ```
 
 ```output
@@ -191,7 +191,7 @@ question this module never had a function for:
 var a = [1, 2, 3]
 var b = [1, 2]
 
-print(a[..] < b[..], b[..] < a[..])
+println(a[..] < b[..], b[..] < a[..])
 ```
 
 ```output
@@ -230,11 +230,11 @@ derive_tag(seed: u8) -> u8
     zeroize(key)
     tag
 
-print(derive_tag(42))
+println(derive_tag(42))
 
 var session = [7u8, 7, 7, 7]
 zeroize(session[1..<3])
-print(session)
+println(session)
 ```
 
 ```output
@@ -260,10 +260,10 @@ var schedule = expand(0x2b7e1516)
 var check = 0u32
 for w in schedule
     check ^= w
-print(check != 0)
+println(check != 0)
 
 zeroize(schedule)
-print(schedule)
+println(schedule)
 ```
 
 ```output
@@ -304,11 +304,11 @@ var room = [0, 0, 0, 0]
 var small = [0, 0]
 var src = [1, 2, 3]
 
-print(copy(dst, src), dst)
-print(copy(tight, src), tight)
+println(copy(dst, src), dst)
+println(copy(tight, src), tight)
 
-print(copy_exact(room, src), room)
-print(copy_exact(small, src), small)
+println(copy_exact(room, src), room)
+println(copy_exact(small, src), small)
 ```
 
 ```output
@@ -336,8 +336,8 @@ var b = [1, 2, 3, 4, 5]
 copy(a[0..<3], a[2..<5])
 copy(b[2..<5], b[0..<3])
 
-print(a)
-print(b)
+println(a)
+println(b)
 ```
 
 ```output
@@ -386,8 +386,8 @@ import sysl.slices.sort_stable
 var xs = [(2, 1), (1, 1), (2, 2), (1, 2)]
 var scratch = [(0, 0); 4]
 
-print(sort_stable(xs, scratch))
-print(xs)
+println(sort_stable(xs, scratch))
+println(xs)
 ```
 
 ```output
@@ -406,7 +406,7 @@ var xs = [1, 5, 3, 2]
 
 sort_by(xs, (a, b) -> b < a)
 
-print(xs)
+println(xs)
 ```
 
 ```output
@@ -422,7 +422,7 @@ import sysl.slices.{is_sorted, is_sorted_by}
 
 var xs = [5, 3, 2, 1]
 
-print(is_sorted(xs), is_sorted_by(xs, (a, b) -> b < a))
+println(is_sorted(xs), is_sorted_by(xs, (a, b) -> b < a))
 ```
 
 ```output
@@ -441,9 +441,9 @@ import sysl.slices.{sort_stable_by_key, is_sorted_by_key}
 var xs = [(2, "b"), (1, "x"), (2, "a"), (1, "y")]
 var scratch = [(0, ""); 4]
 
-print(sort_stable_by_key(xs, scratch, p -> p.0))
-print(xs)
-print(is_sorted_by_key(xs, p -> p.0))
+println(sort_stable_by_key(xs, scratch, p -> p.0))
+println(xs)
+println(is_sorted_by_key(xs, p -> p.0))
 ```
 
 ```output
@@ -495,8 +495,8 @@ var xs = [1, 3, 5, 7, 9]
 val (found, at) = binary_search(xs, 5)
 val (missing, where) = binary_search(xs, 4)
 
-print(found, at)
-print(missing, where)
+println(found, at)
+println(missing, where)
 ```
 
 ```output
@@ -531,9 +531,9 @@ import sysl.slices.{binary_search_by_key, partition_point}
 
 var xs = [(1, "a"), (3, "b"), (3, "c"), (8, "d")]
 
-print(binary_search_by_key(xs, 3, p -> p.0))
-print(binary_search_by_key(xs, 5, p -> p.0))
-print(partition_point(xs, p -> p.0 < 4))
+println(binary_search_by_key(xs, 3, p -> p.0))
+println(binary_search_by_key(xs, 5, p -> p.0))
+println(partition_point(xs, p -> p.0 < 4))
 ```
 
 ```output
@@ -558,8 +558,8 @@ import sysl.slices.{partition, is_partitioned}
 var xs = [1, 2, 3, 4, 5, 6]
 val evens = partition(xs, x -> x % 2 == 0)
 
-print(evens, is_partitioned(xs, x -> x % 2 == 0))
-print(xs[..<evens])
+println(evens, is_partitioned(xs, x -> x % 2 == 0))
+println(xs[..<evens])
 ```
 
 ```output
@@ -580,12 +580,12 @@ import sysl.slices.{dedup, dedup_by}
 var xs = [1, 1, 2, 3, 3, 3, 1]
 val n = dedup(xs)
 
-print(xs[..<n])
+println(xs[..<n])
 
 var ys = [1, 2, 3, 4, 10]
 val m = dedup_by(ys, (kept, next) -> next - kept <= 1)
 
-print(ys[..<m])
+println(ys[..<m])
 ```
 
 ```output
@@ -604,9 +604,9 @@ import sysl.slices.{rotate_left, rotate_right}
 var xs = [1, 2, 3, 4, 5]
 
 rotate_left(xs, 2)
-print(xs)
+println(xs)
 rotate_right(xs, 3)
-print(xs)
+println(xs)
 ```
 
 ```output
@@ -629,8 +629,8 @@ val a = [1, 4, 9]
 val b = [2, 4, 5]
 var out = [0; 7]
 
-print(merge(a, b, out[..<5]))
-print(merge(a, b, out), out)
+println(merge(a, b, out[..<5]))
+println(merge(a, b, out), out)
 ```
 
 ```output
@@ -651,9 +651,9 @@ import sysl.slices.{min, max, min_by_key, max_by_key}
 
 val xs = [(3, "a"), (1, "b"), (3, "c"), (1, "d")]
 
-print(min(xs), max(xs))
-print(min_by_key(xs, p -> p.0), max_by_key(xs, p -> p.0))
-print(min([0][..<0]))
+println(min(xs), max(xs))
+println(min_by_key(xs, p -> p.0), max_by_key(xs, p -> p.0))
+println(min([0][..<0]))
 ```
 
 ```output
@@ -676,7 +676,7 @@ var ys = [2.0, 4.0, 0.5, 8.0]
 var counts = [3, 1, 4]
 var none: []real = []
 
-print(sum(xs), dot(xs, ys), sum(counts), sum(none))
+println(sum(xs), dot(xs, ys), sum(counts), sum(none))
 ```
 
 ```output
@@ -702,8 +702,8 @@ import sysl.slices.as_ptr
 
 var xs = [10, 20, 30]
 
-print(*as_ptr(xs))
-print(as_ptr(xs[0..<0]) == null)
+println(*as_ptr(xs))
+println(as_ptr(xs[0..<0]) == null)
 ```
 
 ```output
@@ -740,8 +740,8 @@ val state: *u64 = ptr_cast(align_up(as_mut_ptr(storage[..]), alignof(u64)))
 
 *state = 42
 
-print(is_aligned(state, alignof(u64)))
-print(*state)
+println(is_aligned(state, alignof(u64)))
+println(*state)
 ```
 
 ```output

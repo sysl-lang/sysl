@@ -170,7 +170,7 @@ val rolled = a.shuffle(b, [1, 2, 3, 4])      // [2, 3, 4, 10]    -- ext #4
 val wide = a.shuffle(b, [0, 1, 2, 3, 4, 5, 6, 7])   // <8>f32  -- free
 val upper = wide.shuffle([4, 5, 6, 7])       // <4>f32           -- free
 
-print(zipped[1], turned[0], rolled[3], wide.len, upper[0])
+println(zipped[1], turned[0], rolled[3], wide.len, upper[0])
 ```
 
 **Why a method and not a function.** sysl cannot write it as a library function: a value parameter is

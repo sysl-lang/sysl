@@ -15,9 +15,9 @@ import sysl.encoding.json.parse
 
 val doc = parse("{\"name\": \"sysl\", \"tags\": [\"systems\", \"small\"], \"stars\": 42}").unwrap()
 
-print(doc.get("name").unwrap().as_str().unwrap())
-print(doc.get("tags").unwrap().len(), doc.get("stars").unwrap().as_int().unwrap())
-print(doc)
+println(doc.get("name").unwrap().as_str().unwrap())
+println(doc.get("tags").unwrap().len(), doc.get("stars").unwrap().as_int().unwrap())
+println(doc)
 ```
 
 ```output
@@ -54,7 +54,7 @@ for i in 0..<doc.len()
         Json.Real(x) -> s"Real $x"
         _ -> "other"
 
-    print(label)
+    println(label)
 ```
 
 ```output
@@ -81,8 +81,8 @@ import sysl.encoding.json.{parse, pretty, quoted}
 
 val doc = parse("{\"a\":[1,2.0,{}],\"b\":\"tab\\there\"}").unwrap()
 
-print(pretty(doc, 2))
-print(quoted("say \"hi\"\n"))
+println(pretty(doc, 2))
+println(quoted("say \"hi\"\n"))
 ```
 
 ```output
@@ -118,9 +118,9 @@ struct Server derives Codec
 
 val s = from_json[Server]("{\"port\": 8443, \"host\": \"example.org\"}").unwrap()
 
-print(s.host, s.port, s.tls)
-print(to_json(Server("a\"b", 80, Some(true))).unwrap())
-print(from_json[Server]("{\"host\": \"h\", \"port\": 70000}").unwrap_err())
+println(s.host, s.port, s.tls)
+println(to_json(Server("a\"b", 80, Some(true))).unwrap())
+println(from_json[Server]("{\"host\": \"h\", \"port\": 70000}").unwrap_err())
 ```
 
 ```output
@@ -144,8 +144,8 @@ import sysl.encoding.json.parse
 
 for text in ["[1, 2,]", "{\"a\": 1\n \"b\": 2}", "\"caf\u{e9} \\x\"", "[01]", "{\"open\": [true"]
     parse(text) match
-        Ok(_) -> print("accepted")
-        Err(e) -> print(e)
+        Ok(_) -> println("accepted")
+        Err(e) -> println(e)
 ```
 
 ```output

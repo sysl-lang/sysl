@@ -88,7 +88,7 @@ struct Guard
     @consumes
     release(*self)
         self.held = false
-        print("unlock")
+        println("unlock")
 
 main()
     var x = 1
@@ -98,7 +98,7 @@ main()
 
     g.release()
     d = 5
-    print(x, g2.held)
+    println(x, g2.held)
 ```
 
 prints `unlock` then `5 true`: the write lands after the unlock, and `g2` is a second live guard.
@@ -133,7 +133,7 @@ struct Held
 impl Drop for Held
     drop(self)
         self.lock.unlock()
-        print("unlocked")
+        println("unlocked")
 
 hold(l: *SpinLock) -> Held
     l.lock()
@@ -143,7 +143,7 @@ var l = SpinLock(0)
 
 main()
     val h = hold(&l)
-    print("holding")
+    println("holding")
 ```
 
 ```output
@@ -174,14 +174,14 @@ until it is assigned again:
 struct Token
     n: int
 
-spend(t: Token) = print("spent", t.n)
+spend(t: Token) = println("spent", t.n)
 
 main()
     val t = Token(1)
     val u = t
 
     spend(u)
-    print(u.n)
+    println(u.n)
 ```
 
 ```error
@@ -225,13 +225,13 @@ struct Res
     n: int
 
 impl Drop for Res
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
 main()
     var r = Res(1)
 
     r = Res(2)
-    print("swapped")
+    println("swapped")
 ```
 
 ```output
@@ -250,15 +250,15 @@ struct Res
     n: int
 
 impl Drop for Res
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
-keep(r: Res) = print("kept", r.n)
+keep(r: Res) = println("kept", r.n)
 
 run(c: bool)
     val r = Res(1)
 
     if c then keep(r)
-    print("after")
+    println("after")
 
 main()
     run(true)
@@ -281,7 +281,7 @@ refused — unless the path reassigns it or leaves the loop:
 struct Res
     n: int
 
-keep(r: Res) = print("kept", r.n)
+keep(r: Res) = println("kept", r.n)
 
 main()
     var r = Res(0)
@@ -317,17 +317,17 @@ struct Res
     peek(self) -> int = self.n
 
     @consumes
-    close(self, why: string) = print("closing", self.n, why)
+    close(self, why: string) = println("closing", self.n, why)
 
 impl Drop for Res
-    drop(self) = print("drop", self.n)
+    drop(self) = println("drop", self.n)
 
 main()
     val r = Res(1)
 
-    print(r.peek())
+    println(r.peek())
     r.close("done")
-    print(r.peek())
+    println(r.peek())
 ```
 
 ```error
@@ -405,7 +405,7 @@ move a capture out**, since a closure may be called more than once:
 struct Res
     n: int
 
-keep(r: Res) = print("kept", r.n)
+keep(r: Res) = println("kept", r.n)
 
 main()
     val r = Res(1)
@@ -433,16 +433,16 @@ struct Res
     name: string
 
 impl Drop for Res
-    drop(self) = print("drop", self.name)
+    drop(self) = println("drop", self.name)
 
 main()
     val a = Res("a")
-    defer print("deferred")
+    defer println("deferred")
     val b = Res("b")
     val c = Res("c")
     val keep = b
 
-    print("end")
+    println("end")
 ```
 
 ```output
@@ -490,7 +490,7 @@ struct Guard
     value(self) -> ref int = *self.data
 
     @consumes
-    release(self) = print("release")
+    release(self) = println("release")
 
 impl Drop for Guard
     drop(self) = self.lock.unlock()
@@ -598,7 +598,7 @@ bump() -> int
     n
 
 main()
-    print(bump(), bump())
+    println(bump(), bump())
 ```
 
 ```output

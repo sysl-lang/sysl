@@ -26,7 +26,7 @@ import sysl.math.complex.Complex
 
 var a = Complex(3.0, 4.0)
 
-print(a, a * a, a.abs())
+println(a, a * a, a.abs())
 ```
 
 ```output
@@ -45,10 +45,10 @@ import sysl.math.complex.Complex
 var a = Complex(3.0, 4.0)
 var b = Complex(1.0, -2.0)
 
-print(a, a.conj(), -a)
-print(a.abs(), a.norm_sqr(), a.arg())
-print(a + b, a - b, a * b, a / b)
-print(a * 2.0, a / 2.0, a + 1.0)
+println(a, a.conj(), -a)
+println(a.abs(), a.norm_sqr(), a.arg())
+println(a + b, a - b, a * b, a / b)
+println(a * 2.0, a / 2.0, a + 1.0)
 ```
 
 ```output
@@ -73,8 +73,8 @@ rotate[F: Float](z: Complex[F], theta: F) -> Complex[F] = z * Complex.expi(theta
 var wide = Complex(1.0, 0.0)
 var narrow = Complex(1.0f32, 0.0f32)
 
-print(rotate(wide, real.pi() / 2.0))
-print(rotate(narrow, f32.pi() / 2.0f32))
+println(rotate(wide, real.pi() / 2.0))
+println(rotate(narrow, f32.pi() / 2.0f32))
 ```
 
 ```output
@@ -175,7 +175,7 @@ with the arithmetic:
 ```sysl
 import sysl.math.complex.Complex
 
-print(Complex(1.0, 0.0) < Complex(2.0, 0.0))
+println(Complex(1.0, 0.0) < Complex(2.0, 0.0))
 ```
 
 ```error
@@ -197,7 +197,7 @@ import sysl.math.Magnitude
 var z = Complex(3.0, 4.0)
 var w = Complex(1.0, 1.0)
 
-print(z.magnitude(), z.magnitude() > w.magnitude())
+println(z.magnitude(), z.magnitude() > w.magnitude())
 ```
 
 ```output
@@ -216,7 +216,7 @@ import sysl.math.complex.Complex
 
 var z = Complex(3.0, 4.0)
 
-print(2 * z, 1 + z, 1 - z, 2 / z)
+println(2 * z, 1 + z, 1 - z, 2 / z)
 ```
 
 ```output
@@ -234,13 +234,13 @@ import sysl.math.complex.Complex
 
 var i: Complex[real] = Complex.i()
 
-print(i, i * i)
-print(Complex.from_real(2.0), Complex.from_polar(2.0, 0.0), Complex.expi(0.0))
+println(i, i * i)
+println(Complex.from_real(2.0), Complex.from_polar(2.0, 0.0), Complex.expi(0.0))
 
 var a = Complex(3.0, 4.0)
 var p = a.to_polar()
 
-print(p.0, p.1, a.unit().abs(), a.recip() * a)
+println(p.0, p.1, a.unit().abs(), a.recip() * a)
 ```
 
 ```output
@@ -271,13 +271,13 @@ import sysl.math.Float
 
 var a = Complex(3.0, 4.0)
 
-print(a.exp(), a.ln(), a.sqrt())
-print(a.log2(), a.log10(), a.log(2.0))
-print(a.powi(2), a.powf(0.5), a.powc(Complex(0.0, 1.0)))
-print(a.sin(), a.cos(), a.tan())
-print(a.sinh(), a.cosh(), a.tanh())
-print(a.asin(), a.acos(), a.atan())
-print(a.asinh(), a.acosh(), a.atanh())
+println(a.exp(), a.ln(), a.sqrt())
+println(a.log2(), a.log10(), a.log(2.0))
+println(a.powi(2), a.powf(0.5), a.powc(Complex(0.0, 1.0)))
+println(a.sin(), a.cos(), a.tan())
+println(a.sinh(), a.cosh(), a.tanh())
+println(a.asin(), a.acos(), a.atan())
+println(a.asinh(), a.acosh(), a.atanh())
 ```
 
 ```output
@@ -307,8 +307,8 @@ import sysl.math.complex.Complex
 var huge = Complex(1.0e200, 1.0e200)
 var tiny = Complex(1.0e-200, 1.0e-200)
 
-print(huge.abs(), huge.norm_sqr())
-print(huge / huge, tiny / tiny)
+println(huge.abs(), huge.norm_sqr())
+println(huge / huge, tiny / tiny)
 ```
 
 ```output
@@ -349,10 +349,10 @@ import sysl.math.Float
 var above = Complex(-1.0, 0.0)
 var below = Complex(-1.0, -0.0)
 
-print(above.ln(), below.ln())
-print(Complex(-4.0, 0.0).sqrt(), Complex(-4.0, -0.0).sqrt())
-print(Complex(2.0, 0.0).asin(), Complex(0.5, 0.0).asin().re)
-print(Complex(1.0, 0.0).atanh().re, Complex(-1.0, 0.0).atanh().re)
+println(above.ln(), below.ln())
+println(Complex(-4.0, 0.0).sqrt(), Complex(-4.0, -0.0).sqrt())
+println(Complex(2.0, 0.0).asin(), Complex(0.5, 0.0).asin().re)
+println(Complex(1.0, 0.0).atanh().re, Complex(-1.0, 0.0).atanh().re)
 ```
 
 ```output

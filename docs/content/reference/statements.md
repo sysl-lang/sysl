@@ -33,7 +33,7 @@ if wrapped
 else
     len += 1
 
-print(full, len)
+println(full, len)
 ```
 
 ```output
@@ -81,7 +81,7 @@ grade(n: int) -> string
     else
         "C"
 
-print(label(4), label(7), grade(95), grade(85), grade(70))
+println(label(4), label(7), grade(95), grade(85), grade(70))
 ```
 
 ```output
@@ -101,7 +101,7 @@ enough that its extent is no longer obvious:
 var n = 3
 
 if n > 0
-    print("positive")
+    println("positive")
 end if
 ```
 
@@ -136,7 +136,7 @@ whatever came before it:
 ```sysl
 var n = 3
 
-if n > 0 then print("positive")
+if n > 0 then println("positive")
 end if
 ```
 
@@ -150,8 +150,8 @@ one.** The `match` below ends the `if`'s body as well as its own arms, so `end i
 ```sysl
 report(wide: bool, n: int)
     if wide then n match
-        0 -> print("none")
-        _ -> print("some")
+        0 -> println("none")
+        _ -> println("some")
     end if
 
 report(true, 0)
@@ -175,7 +175,7 @@ tier(n: int) -> string
 
     name
 
-print(tier(1))
+println(tier(1))
 ```
 
 ```output
@@ -199,7 +199,7 @@ fee(t: Tier) -> int
         Silver -> 10
         Gold   -> 25
 
-print(fee(Bronze), fee(Silver), fee(Gold))
+println(fee(Bronze), fee(Silver), fee(Gold))
 ```
 
 ```output
@@ -223,7 +223,7 @@ width(n: usize) -> usize = n
 at_least_one(n: usize) -> usize = width(if n == 0 then 1 else n)
 gap(a: usize, b: usize) -> usize = width(if a > b then a - b else 0)
 
-print(at_least_one(0), gap(9, 2), gap(2, 9))
+println(at_least_one(0), gap(9, 2), gap(2, 9))
 ```
 
 ```output
@@ -249,7 +249,7 @@ step(n: usize) -> usize
 
     width(w)
 
-print(step(0), step(1), step(8))
+println(step(0), step(1), step(8))
 ```
 
 ```output
@@ -273,7 +273,7 @@ first_even(xs: []usize) -> usize
 
     1
 
-print(first_even([3, 5, 8]), first_even([7, 101]), first_even([1]))
+println(first_even([3, 5, 8]), first_even([7, 101]), first_even([1]))
 ```
 
 ```output
@@ -286,7 +286,7 @@ print(first_even([3, 5, 8]), first_even([7, 101]), first_even([1]))
 f(a: int, b: usize)
     val w = if a == 0 then a else b
 
-    print(w)
+    println(w)
 
 f(0, 1)
 ```
@@ -316,7 +316,7 @@ joined(n: u8, m: u16) -> u16
 
     t.0 + t.1
 
-print(ends(true), ends(false), joined(1, 5), joined(7, 5))
+println(ends(true), ends(false), joined(1, 5), joined(7, 5))
 ```
 
 ```output
@@ -332,7 +332,7 @@ split(n: usize) -> usize
 
     a * 10 + b
 
-print(split(3), split(4), split(5), split(7))
+println(split(3), split(4), split(5), split(7))
 ```
 
 ```output
@@ -348,7 +348,7 @@ f(n: u64)
         1 -> (n, n)
         _ -> (1, "a")
 
-    print(t.0)
+    println(t.0)
 
 f(1)
 ```
@@ -369,8 +369,8 @@ pick(c: bool) -> Option[real]
     val v = if c then Some(1.0) else empty()
     v
 
-print(pick(true))
-print(pick(false))
+println(pick(true))
+println(pick(false))
 ```
 
 ```output
@@ -400,7 +400,7 @@ check(n: int) -> Result[int, E]
     val r = if n < 0 then Ok(-n) elif n == 0 then Err(E.Bad) else Ok(n)
     r
 
-print(pick(0).is_err(), pick(4).unwrap(), check(-3).unwrap(), check(0).is_err())
+println(pick(0).is_err(), pick(4).unwrap(), check(-3).unwrap(), check(0).is_err())
 ```
 
 ```output
@@ -418,7 +418,7 @@ enum E
 
 f(c: bool)
     val r = if c then Err(E.Bad) else Err(E.Worse)
-    print(r.is_err())
+    println(r.is_err())
 
 f(true)
 ```
@@ -455,10 +455,10 @@ three a counted loop needs.
 var xs = [4, 5, 6]
 
 for x in xs
-    print(x)
+    println(x)
 
 for i in 0..<2
-    print(i)
+    println(i)
 ```
 
 ```output
@@ -485,7 +485,7 @@ b.push(4)
 b.push(5)
 
 for x in b
-    print(x)
+    println(x)
 ```
 
 ```output
@@ -506,16 +506,16 @@ struct Point
     y: int
 
 for (name, n) in [("a", 1), ("b", 2)]
-    print(name, n)
+    println(name, n)
 
 for ((a, b), c) in [((1, 2), 3)]
-    print(a, b, c)
+    println(a, b, c)
 
 for Point{x, y} in [Point(3, 4)]
-    print(x * y)
+    println(x * y)
 
 for whole @ (first, _) in [(5, 6)]
-    print(first, whole.1)
+    println(first, whole.1)
 ```
 
 ```output
@@ -536,7 +536,7 @@ apart until the `in`:
 
 ```sysl
 for k, v in [(1, 2)]
-    print(k, v)
+    println(k, v)
 ```
 
 ```error
@@ -562,7 +562,7 @@ var none = for x in odds
     if x % 2 == 0 then break x
 else -1
 
-print(found, none)
+println(found, none)
 ```
 
 ```output
@@ -581,7 +581,7 @@ var xs = [1, 2, 3]
 var found = for x in xs
     if x == 2 then break x
 
-print(found)
+println(found)
 ```
 
 ```error
@@ -603,7 +603,7 @@ val at = for i in 0u8..<4
 else 255
 
 val code: u8 = codes[at] + at
-print(at, code)
+println(at, code)
 ```
 
 ```output
@@ -631,7 +631,7 @@ var i = 0
 
 do i += 1 while i < 4
 
-print(digits(0), digits(4071), i)
+println(digits(0), digits(4071), i)
 ```
 
 ```output
@@ -683,7 +683,7 @@ var stop = loop
 
     if n == 4 then break n * 10
 
-print(stop, n)
+println(stop, n)
 ```
 
 ```output
@@ -725,7 +725,7 @@ var down = ""
 for var i = 3; i > 0; i -= 1
     down += i.to_string()
 
-print(total, down)
+println(total, down)
 ```
 
 ```output
@@ -755,7 +755,7 @@ var hit = 'outer for row in grid
         if x == 3 then break 'outer x
 else -1
 
-print(hit)
+println(hit)
 ```
 
 ```output
@@ -786,7 +786,7 @@ divmod(a: int, b: int) -> int, int
 var q, r = divmod(17, 5)
 var z, w = divmod(17, 0)
 
-print(q, r, z, w)
+println(q, r, z, w)
 ```
 
 ```output
@@ -811,10 +811,10 @@ is written once, beside the call that acquired the resource, rather than at ever
 
 ```sysl
 work()
-    defer print("second")
-    defer print("first")
+    defer println("second")
+    defer println("first")
 
-    print("body")
+    println("body")
 
 work()
 ```
@@ -842,7 +842,7 @@ first(c: bool) -> int
 
     2
 
-print(first(true))
+println(first(true))
 ```
 
 ```error
@@ -853,9 +853,9 @@ a deferred statement runs while its block is being left, so it cannot 'return' â
 work()
     defer for i in 0..<5
         if i == 2 then break
-        print(i)
+        println(i)
 
-    print("body")
+    println("body")
 
 work()
 ```
@@ -880,7 +880,7 @@ is written:
 show()
     var n = 1
 
-    defer print(n)
+    defer println(n)
 
     n = 2
 
@@ -912,9 +912,9 @@ in a loop:
 
 ```sysl
 for i in 0..<2
-    defer print("close", i)
+    defer println("close", i)
 
-    print("open", i)
+    println("open", i)
 ```
 
 ```output
@@ -949,21 +949,21 @@ struct Res
     name: string
 
 impl Drop for Res
-    drop(self) = print(s"release ${self.name}")
+    drop(self) = println(s"release ${self.name}")
 
 work(fail: bool) -> Result[int, string]
     val a: &Res = Res("a")
-    defer print("defer 1")
+    defer println("defer 1")
     val b: &Res = Res("b")
-    errdefer print("undo b")
+    errdefer println("undo b")
     val c: &Res = Res("c")
 
     if fail then return Err(a.name + b.name + c.name)
 
     Ok(1)
 
-print(work(false))
-print(work(true))
+println(work(false))
+println(work(true))
 ```
 
 ```output
@@ -1005,13 +1005,13 @@ step(ok: bool) -> Result[int, string] = if ok then Ok(1) else Err("step")
 
 build(ok: bool) -> Result[int, string]
     val f = step(true)?
-    errdefer print("undo", f)
+    errdefer println("undo", f)
 
     step(ok)?
     Ok(f)
 
-print(build(true))
-print(build(false))
+println(build(true))
+println(build(false))
 ```
 
 ```output
@@ -1029,15 +1029,15 @@ failure, which is told apart by its tag where it leaves:
 
 ```sysl
 lookup(key: int) -> Option[int]
-    errdefer print("no entry for", key)
+    errdefer println("no entry for", key)
 
     if key < 0 then return None
 
     val found: Option[int] = if key % 2 == 0 then Some(key * 10) else None
     found
 
-print(lookup(4))
-print(lookup(3))
+println(lookup(4))
+println(lookup(3))
 ```
 
 ```output
@@ -1054,18 +1054,18 @@ A loop body's `errdefer` therefore undoes only the iteration that failed:
 check(n: int) -> Result[int, string] = if n < 3 then Ok(n) else Err(s"item $n")
 
 fill(count: int) -> Result[int, string]
-    errdefer print("fill failed")
+    errdefer println("fill failed")
 
     for i in 0..<count
-        print("take", i)
-        errdefer print("give back", i)
+        println("take", i)
+        errdefer println("give back", i)
 
         check(i)?
 
     Ok(count)
 
-print(fill(2))
-print(fill(5))
+println(fill(2))
+println(fill(5))
 ```
 
 ```output
@@ -1097,19 +1097,19 @@ whichever kind it is. The undo of a later step therefore runs before the release
 step(ok: bool) -> Result[unit, string] = if ok then Ok(()) else Err("declined")
 
 transfer(debit_ok: bool, credit_ok: bool) -> Result[unit, string]
-    print("lock")
-    defer print("unlock")
+    println("lock")
+    defer println("unlock")
 
     step(debit_ok)?
     errdefer e ->
-        print("credit back")
-        print(s"transfer rolled back: $e")
+        println("credit back")
+        println(s"transfer rolled back: $e")
 
     step(credit_ok)?
     Ok(())
 
-print(transfer(true, false))
-print(transfer(false, true))
+println(transfer(true, false))
+println(transfer(false, true))
 ```
 
 ```output
@@ -1134,17 +1134,17 @@ struct Slot
     name: string
 
 impl Drop for Slot
-    drop(self) = print(s"release ${self.name}")
+    drop(self) = println(s"release ${self.name}")
 
 reserve(ok: bool) -> Result[unit, string]
     val first: &Slot = Slot("first")
-    errdefer print("undo", first.name)
+    errdefer println("undo", first.name)
     val second: &Slot = Slot("second")
 
     if ok then Ok(()) else Err("full")
 
-print(reserve(true))
-print(reserve(false))
+println(reserve(true))
+println(reserve(false))
 ```
 
 ```output
@@ -1178,13 +1178,13 @@ parse(text: string) -> Result[usize, string] =
     if text == "" then Err("empty") else Ok(text.len)
 
 load(text: string) -> Result[usize, Failure]
-    errdefer e -> print("load failed:", e.reason)
+    errdefer e -> println("load failed:", e.reason)
 
     val n = parse(text)?
     Ok(n)
 
-print(load("abc").is_ok())
-print(load("").is_ok())
+println(load("abc").is_ok())
+println(load("").is_ok())
 ```
 
 ```output
@@ -1202,10 +1202,10 @@ allocates nothing, and like `defer`, `errdefer` is available under `no alloc`.
 
 ```sysl
 count(n: int) -> int
-    errdefer print("never")
+    errdefer println("never")
     n
 
-print(count(1))
+println(count(1))
 ```
 
 ```error
@@ -1216,10 +1216,10 @@ print(count(1))
 
 ```sysl
 pick(n: int) -> Option[int]
-    errdefer e -> print(e)
+    errdefer e -> println(e)
     Some(n)
 
-print(pick(1))
+println(pick(1))
 ```
 
 ```error

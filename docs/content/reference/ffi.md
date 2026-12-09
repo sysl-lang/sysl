@@ -20,7 +20,7 @@ extern abs(n: int) -> int
 extern strlen(s: *u8) -> usize
 extern memcpy(dst: *u8, src: *u8, n: usize) -> *u8
 
-print(abs(-5), abs(7))
+println(abs(-5), abs(7))
 ```
 
 ```output
@@ -69,7 +69,7 @@ parameter list makes it a function, a type makes it storage:
 extern optind: i32
 extern environ: **u8
 
-print(optind)
+println(optind)
 ```
 
 ```output
@@ -105,7 +105,7 @@ symbol is an address and a value with no representation has nothing to put one a
 ```sysl
 extern nothing: unit
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -140,7 +140,7 @@ calls it by:
 extern "abs" magnitude(n: int) -> int
 extern "abs" absolute(n: int) -> int
 
-print(magnitude(-3), absolute(-4))
+println(magnitude(-3), absolute(-4))
 ```
 
 ```output
@@ -164,7 +164,7 @@ The symbol must be one a linker could resolve — letters, digits, `_`, `$`, `.`
 ```sysl
 extern "not a symbol!" weird(n: int) -> int
 
-print(weird(1))
+println(weird(1))
 ```
 
 ```error
@@ -192,7 +192,7 @@ write(p: *int)
 var x = 0
 
 write(&x)
-print(x)
+println(x)
 ```
 
 ```output
@@ -205,7 +205,7 @@ print(x)
 extern "llvm.sqrt" root(x: f64) -> f64
 extern "llvm.sqrt" rootf(x: f32) -> f32
 
-print(root(9.0), rootf(4.0))
+println(root(9.0), rootf(4.0))
 ```
 
 ```output
@@ -231,7 +231,7 @@ declaration against it:
 ```sysl
 extern "llvm.nosuchthing" bogus(x: f64) -> f64
 
-print(bogus(1.0))
+println(bogus(1.0))
 ```
 
 ```error
@@ -250,7 +250,7 @@ val x = 1.0 + 1.0 / 1073741824.0
 val c = -(1.0 + 1.0 / 536870912.0)
 val p = x * x
 
-print(fma(x, x, c) * 1152921504606846976.0, p + c)
+println(fma(x, x, c) * 1152921504606846976.0, p + c)
 ```
 
 ```output
@@ -277,8 +277,8 @@ extern "llvm.minnum" minnum(a: f64, b: f64) -> f64
 extern "llvm.maximum" maximum(a: f64, b: f64) -> f64
 extern "llvm.minimum" minimum(a: f64, b: f64) -> f64
 
-print(rint(2.5), nearbyint(-3.5f32), round(2.5))
-print(minnum(1.0, nan), maximum(1.0, nan), minimum(0.0, -0.0))
+println(rint(2.5), nearbyint(-3.5f32), round(2.5))
+println(minnum(1.0, nan), maximum(1.0, nan), minimum(0.0, -0.0))
 ```
 
 ```output
@@ -295,8 +295,8 @@ changes, the values agree. The float types spell it `round_even()`:
 extern "llvm.roundeven" roundeven(x: f64) -> f64
 extern "llvm.round" round(x: f64) -> f64
 
-print(roundeven(0.5), roundeven(1.5), roundeven(2.5), roundeven(-0.5), round(2.5))
-print((3.5f32).round_even(), (2.5).round_even())
+println(roundeven(0.5), roundeven(1.5), roundeven(2.5), roundeven(-0.5), round(2.5))
+println((3.5f32).round_even(), (2.5).round_even())
 ```
 
 ```output
@@ -321,7 +321,7 @@ freestanding machine has:
 ```sysl
 extern "llvm.fma" fma16(a: f16, b: f16, c: f16) -> f16
 
-print(fma16(1.0f16, 2.0f16, 3.0f16))
+println(fma16(1.0f16, 2.0f16, 3.0f16))
 ```
 
 ```error
@@ -362,7 +362,7 @@ step(crc: u32, word: u64) -> u32 = u32(step64(u64(crc), word))
 step(crc: u32, word: u64) -> u32 = crc
 #endif
 
-print(step(0, 0) == 0)
+println(step(0, 0) == 0)
 ```
 
 ```output
@@ -375,7 +375,7 @@ it:
 ```sysl target=x86_64-freestanding
 extern "llvm.x86.sse42.crc32.32.8" byte(crc: u32, b: u8) -> u32
 
-print(byte(0, 1))
+println(byte(0, 1))
 ```
 
 ```error
@@ -442,7 +442,7 @@ extern strlen(s: *u8) -> usize
 
 var cs = cstring("hello")
 
-print(strlen(cs.ptr))
+println(strlen(cs.ptr))
 ```
 
 ```output
@@ -627,9 +627,9 @@ for c in ['l', 'z']
     val at = strchr(text.ptr, i32(c))
 
     if at == null
-        print("absent")
+        println("absent")
     else
-        print(at - text.ptr)
+        println(at - text.ptr)
 ```
 
 ```output
@@ -652,8 +652,8 @@ extern strchr(s: *nonnull u8, c: i32) -> Option[*nonnull u8]
 
 for c in ['l', 'z']
     strchr(c"hello", i32(c)) match
-        Some(at) -> print(at[0])
-        None -> print("absent")
+        Some(at) -> println(at[0])
+        None -> println("absent")
 ```
 
 ```output
@@ -680,7 +680,7 @@ extern "strchr" find(s: *nonnull u8, c: i32) -> *nonnull u8
 
 val at = find(c"hello", i32('e'))
 
-print(at[0], at[1])
+println(at[0], at[1])
 ```
 
 ```output
@@ -725,7 +725,7 @@ struct Db
     hits: i32
 
 impl Drop for Db
-    drop(self) = print("closed", self.n, self.hits)
+    drop(self) = println("closed", self.n, self.hits)
 
 @export("db_open")
 open(n: i32) -> *Db
@@ -744,7 +744,7 @@ close(p: *Db)
 val p = open(5)
 
 hit(p)
-print(hit(p))
+println(hit(p))
 close(p)
 ```
 
@@ -789,7 +789,7 @@ extern "u_scale" c_scale(p: Pair, by: f32) -> Pair
 
 val got = c_scale(Pair(f = [1.5, 2.0]), 2.0)
 
-print(got.f[0], got.f[1])
+println(got.f[0], got.f[1])
 ```
 
 ```output
@@ -858,7 +858,7 @@ run() -> usize
 
     c_strlen(&bytes[0])
 
-print(run())
+println(run())
 ```
 
 ```output
@@ -933,7 +933,7 @@ run()
     held = c_strdup(&name[0])
 
 run()
-print(held[1])
+println(held[1])
 ```
 
 ```output
@@ -974,7 +974,7 @@ run() -> u8
 
     at[1]
 
-print(run())
+println(run())
 ```
 
 ```output
@@ -1043,7 +1043,7 @@ private var count = 0
 main()
     val got = setjmp(&env[0])
 
-    print(s"returned $got after $count jumps")
+    println(s"returned $got after $count jumps")
 
     if got < 2
         count += 1
@@ -1153,7 +1153,7 @@ c_strlen(s: *u8) -> usize
     n
 
 val word: [6]u8 = [104, 101, 108, 108, 111, 0]
-print(c_strlen(as_ptr(word[..])))
+println(c_strlen(as_ptr(word[..])))
 ```
 
 ```output
@@ -1291,14 +1291,14 @@ struct Table
 
 impl Drop for Table
     drop(self)
-        print("dropped", self.name)
+        println("dropped", self.name)
 
 @export("table_open")
 @out_of_memory(-2001)
 table_open(rows: u64) -> i32
     val t: &Table = Table("orders")
 
-    defer print("deferred")
+    defer println("deferred")
 
     var b: Buf[u64] = buf()
 
@@ -1308,8 +1308,8 @@ table_open(rows: u64) -> i32
 
 extern "table_open" c_table_open(rows: u64) -> i32
 
-print(c_table_open(4))
-print(c_table_open(u64(1) << 61))
+println(c_table_open(4))
+println(c_table_open(u64(1) << 61))
 ```
 
 ```output
@@ -1346,7 +1346,7 @@ and that function is where a C API's error out-parameter is filled:
 @out_of_memory(i32((5).to_string().len))
 open_db(path: *u8) -> i32 = 0
 
-print(open_db(null))
+println(open_db(null))
 ```
 
 ```error
@@ -1383,8 +1383,8 @@ count_rows(rows: u64) -> i32
     b.reserve(usize(rows))
     i32(b.len())
 
-print("before")
-print(count_rows(u64(1) << 61))
+println("before")
+println(count_rows(u64(1) << 61))
 ```
 
 ```output trap
@@ -1519,7 +1519,7 @@ The definition stays file-private; the entry C calls is published **hidden**:
 @export("twice_c")
 private twice(x: i32) -> i32 = x * 2
 
-print(twice(21))
+println(twice(21))
 ```
 
 ```output
@@ -1557,7 +1557,7 @@ uart_write(n: i32) -> i32 = n
 
 extern "board_write" c_write(n: i32) -> i32
 
-print(c_write(5))
+println(c_write(5))
 ```
 
 ```output
@@ -1639,7 +1639,7 @@ static var count: i32 = 0
 extern "tally" seen: i32
 
 count += 3
-print(seen)
+println(seen)
 ```
 
 ```output
@@ -1656,7 +1656,7 @@ f() -> i32
     var n: i32 = 0
     n
 
-print(f())
+println(f())
 ```
 
 ```error
@@ -1966,7 +1966,7 @@ struct P
 static val A: P = B
 static val B: P = A
 
-print(A.v)
+println(A.v)
 ```
 
 ```error
@@ -2148,7 +2148,7 @@ add(a: Vec2, b: Vec2) -> Vec2 = Vec2(a.x + b.x, a.y + b.y)
 
 val v = add(Vec2(1, 2), Vec2(10, 20))
 
-print(v.x, v.y)
+println(v.x, v.y)
 ```
 
 ```output
@@ -2250,7 +2250,7 @@ struct Slot
 @export("mylib_send")
 send(h: WireHdr, s: *Slot) -> u32 = h.len
 
-print(sizeof(WireHdr), alignof(WireHdr), offsetof(WireHdr, len), sizeof(Slot), alignof(Slot))
+println(sizeof(WireHdr), alignof(WireHdr), offsetof(WireHdr, len), sizeof(Slot), alignof(Slot))
 ```
 
 ```output
@@ -2617,7 +2617,7 @@ Whoever is linked defines it. A program importing `clock` calls `now()` and neve
 ```sysl
 import clock.now
 
-print(now() > 0)
+println(now() > 0)
 ```
 
 The supplier is an ordinary `@export` in a module of its own, and the program does not import it:
@@ -2673,7 +2673,7 @@ extern "app_wall_us" wall_us() -> long
 @export("app_wall_us")
 rtc_wall_us() -> int = 0
 
-print(wall_us())
+println(wall_us())
 ```
 
 ```error
@@ -2710,8 +2710,8 @@ first(p: *nonnull int) -> int = *p
 var seven = 7
 var absent: *int = null
 
-print(first_of(&seven))
-print(first_of(absent))
+println(first_of(&seven))
+println(first_of(absent))
 ```
 
 ```output trap
@@ -2733,7 +2733,7 @@ find_or_null(p: *int) -> *int = p
 
 var seven = 7
 
-print(*find(&seven))
+println(*find(&seven))
 ```
 
 ```error
@@ -2918,7 +2918,7 @@ var xs = [30, 10, 20]
 
 qsort(ptr_cast(&xs[0]), 3, 4, &compare)
 
-print(xs[0], xs[1], xs[2])
+println(xs[0], xs[1], xs[2])
 ```
 
 ```output
@@ -2939,7 +2939,7 @@ val same: *extern(*u8) -> unit = release
 val p = malloc(8)
 
 same(p)
-print("freed")
+println("freed")
 ```
 
 ```output
@@ -2959,7 +2959,7 @@ add(a: i32, b: i32) -> i32 = a + b
 val f: *extern(left: i32, right: i32) -> i32 = &add
 val g: *extern(i32, i32) -> i32 = f
 
-print(g(2, 3))
+println(g(2, 3))
 ```
 
 ```output
@@ -3011,7 +3011,7 @@ compare(a: *u8, b: *u8) -> i32 = 0
 
 var installed: *extern(*u8, *u8) -> i32 = null
 
-print(installed == null, &compare == null)
+println(installed == null, &compare == null)
 ```
 
 ```output
@@ -3053,7 +3053,7 @@ ascending[T](a: *T, b: *T) -> i32
 var xs = [30, 10, 20]
 
 qsort(ptr_cast(&xs[0]), 3, 4, &ascending)
-print(xs[0], xs[1], xs[2])
+println(xs[0], xs[1], xs[2])
 ```
 
 ```output
@@ -3085,7 +3085,7 @@ compare[T: Ord](a: *u8, b: *u8) -> i32
 var xs: [3]i32 = [30, 10, 20]
 
 qsort(ptr_cast(&xs[0]), 3, 4, &compare[i32])
-print(xs[0], xs[1], xs[2])
+println(xs[0], xs[1], xs[2])
 ```
 
 ```output
@@ -3144,17 +3144,17 @@ impl[T] Box[T]
 var c = Counter(n = 1)
 val bump = &Counter.bump
 
-print(bump(&c, 4), c.n)
+println(bump(&c, 4), c.n)
 
 var xs: [3]i32 = [10, 30, 20]
 
 qsort(ptr_cast(&xs[0]), 3, 4, &Counter.descending)
-print(xs[0], xs[1], xs[2])
+println(xs[0], xs[1], xs[2])
 
 var b = Box(v = 7)
 val get: *extern(*Box[int]) -> int = &Box.get
 
-print((&Box[int].get)(&b), get(&b))
+println((&Box[int].get)(&b), get(&b))
 ```
 
 ```output
@@ -3187,7 +3187,7 @@ trait Shape
 
 val a = &Shape.area
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3211,7 +3211,7 @@ impl Sq
 val a = &Sq.pick[int]
 val b: *extern(bool) -> bool = &Sq.pick
 
-print(a(7), b(true))
+println(a(7), b(true))
 ```
 
 ```output
@@ -3229,7 +3229,7 @@ impl Sq
 
 val d = &Sq.pick
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3304,7 +3304,7 @@ leave(code: int) -> never
     exit(code)
 
 run(f: @abandons *extern(int) -> never)
-    print("leaving")
+    println("leaving")
     f(0)
 
 run(&leave)
@@ -3325,8 +3325,8 @@ twice(n: int) -> int = n * 2
 run(f: @abandons *extern(int) -> int)
     val s = 1.to_string() + "x"
 
-    print(f(1))
-    print(s)
+    println(f(1))
+    println(s)
 
 run(&twice)
 ```
@@ -3389,7 +3389,7 @@ relay(L: *u8)
     val s = 1.to_string() + "x"
 
     lua_call(L, 0, 0)
-    print(s)
+    println(s)
 
 relay(null)
 ```
@@ -3415,7 +3415,7 @@ id[T](x: T) -> T = x
 
 var a = &id
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3430,7 +3430,7 @@ tagged[T](n: i32) -> i32 = n
 
 val f: *extern(i32) -> i32 = &tagged
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3448,7 +3448,7 @@ varia(n: int, ...) -> int = n
 
 var b = &varia
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3468,7 +3468,7 @@ outer() -> int
 
     inner(1)
 
-print(outer())
+println(outer())
 ```
 
 ```error
@@ -3482,7 +3482,7 @@ extern "llvm.sqrt" root(x: f64) -> f64
 
 var p = &root
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3501,7 +3501,7 @@ agg(p: Pair) -> int = p.a
 
 var c = &agg
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3527,7 +3527,7 @@ struct Pair
 extern "c_sum" c_sum(p: Pair) -> int
 extern "c_take" c_take(f: *extern(Pair) -> int) -> int
 
-print(c_take(&c_sum))
+println(c_take(&c_sum))
 ```
 
 **A function carrying `@export` has a C-convention entry**, and its address is that entry's. So the
@@ -3543,7 +3543,7 @@ sum(p: Pair) -> int = p.a + p.b
 
 extern "c_take" c_take(f: *extern(Pair) -> int) -> int
 
-print(c_take(&sum))
+println(c_take(&sum))
 ```
 
 A plain sysl function is what is left, and there the refusal stands: it has no C-convention entry to
@@ -3565,7 +3565,7 @@ call(f: Comparison, a: *u8, b: *u8) -> i32 = f(a, b)
 
 var xs: [2]u8 = [9, 4]
 
-print(call(&compare, &xs[0], &xs[1]))
+println(call(&compare, &xs[0], &xs[1]))
 ```
 
 ```output
@@ -3588,7 +3588,7 @@ tail — cannot be declared at all without it.
 extern printf(fmt: *u8, ...) -> int
 extern snprintf(buf: *u8, n: usize, fmt: *u8, ...) -> int
 
-print(1)
+println(1)
 ```
 
 ```output
@@ -3614,7 +3614,7 @@ sum(n: int, ...) -> int
 
     total
 
-print(sum(3, 10, 20, 30))
+println(sum(3, 10, 20, 30))
 ```
 
 ```output
@@ -3635,7 +3635,7 @@ any C either:
 ```sysl
 extern nothing(...) -> int
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3654,7 +3654,7 @@ it *with*:
 ```sysl
 extern printf(fmt: *u8, ...) -> int
 
-print(printf(null, true))
+println(printf(null, true))
 ```
 
 ```error
@@ -3685,7 +3685,7 @@ apply(x: int, ...) -> int
 
     f(x)
 
-print(apply(21, &doubler))
+println(apply(21, &doubler))
 ```
 
 ```output
@@ -3715,7 +3715,7 @@ struct Pair
 
 take(n: int, ...) -> int = n
 
-print(take(1, Pair(1, 2)))
+println(take(1, Pair(1, 2)))
 ```
 
 ```error
@@ -3760,7 +3760,7 @@ sum(n: int, ...) -> int
 
     total
 
-print(sum(3, 10, 20, 30))
+println(sum(3, 10, 20, 30))
 ```
 
 ```error
@@ -3795,7 +3795,7 @@ end top
 
 val big: i96 = i96(3) << 64
 
-print(top(1, big))
+println(top(1, big))
 ```
 
 ```output
@@ -3818,7 +3818,7 @@ first(n: int, ...) -> long
     long(w)
 end first
 
-print(first(0))
+println(first(0))
 ```
 
 ```error
@@ -3830,7 +3830,7 @@ and an integer wider than 128 bits cannot go in a tail at all — C passes one b
 ```sysl
 extern printf(fmt: *u8, ...) -> int
 
-print(printf(null, i256(1)))
+println(printf(null, i256(1)))
 ```
 
 ```error
@@ -3866,7 +3866,7 @@ end pair
 val a: Long = -5
 val b: Size = 42
 
-print(pair(2, a, b))
+println(pair(2, a, b))
 ```
 
 ```output
@@ -3893,13 +3893,13 @@ walk(n: int, ...) -> int
 
     va_start(ap)
 
-    print(va_arg(ap))
+    println(va_arg(ap))
 
     va_end(ap)
 
     n
 
-print(walk(1, 2))
+println(walk(1, 2))
 ```
 
 ```error
@@ -3934,7 +3934,7 @@ relay(n: int, ...) -> int
     t
 end relay
 
-print(relay(3, 4, 5, 6))
+println(relay(3, 4, 5, 6))
 ```
 
 ```output
@@ -3977,7 +3977,7 @@ relay(n: int, ...) -> int
 
     t
 
-print(relay(2, 4, 5))
+println(relay(2, 4, 5))
 ```
 
 ```output
@@ -4007,7 +4007,7 @@ relay(n: int, ...) -> int
     t
 end relay
 
-print(relay(1, 2))
+println(relay(1, 2))
 ```
 
 ```error
@@ -4022,7 +4022,7 @@ give() -> va_list
 
     ap
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -4052,7 +4052,7 @@ log(fmt: *u8, ...) -> i32
 
     n
 
-print(1)
+println(1)
 ```
 
 ```output
@@ -4123,7 +4123,7 @@ extern "closedir" c_closedir(d: *Dir) -> int
 
 var d = c_opendir(cstring("/tmp").ptr)
 
-print(c_closedir(d))
+println(c_closedir(d))
 ```
 
 ```output
@@ -4193,7 +4193,7 @@ two — the same shape as `@link` naming a library rather than a flag, and the s
 
 ```sysl target=aarch64-macos
 interrupt timer()
-    print("tick")
+    println("tick")
 ```
 
 ```error
@@ -4365,7 +4365,7 @@ c const
     BITS: u32 = "CHAR_BIT"
     WIDEST: usize = "sizeof(long long)"
 
-print(BITS.to_string() + " " + WIDEST.to_string())
+println(BITS.to_string() + " " + WIDEST.to_string())
 ```
 
 ```output
@@ -4433,7 +4433,7 @@ c const
     LOW: i128  = "(__int128)INT64_MIN * 4"
     MASK: u32  = "-1u"
 
-print(s"$TOP $WIDE $LOW $MASK")
+println(s"$TOP $WIDE $LOW $MASK")
 ```
 
 ```output
@@ -4470,7 +4470,7 @@ nobody can copy without doing the joining by hand:
 c const
     VERSION: string = "\"Lua \" \"5\" \".\" \"4\""
 
-print(VERSION, VERSION.bytes.len)
+println(VERSION, VERSION.bytes.len)
 ```
 
 ```output
@@ -4494,7 +4494,7 @@ extern strlen(s: *u8) -> usize
 
 val wanted: [2]*u8 = [SURFACE, SWAPCHAIN]
 
-print(strlen(wanted[0]), strlen(wanted[1]))
+println(strlen(wanted[0]), strlen(wanted[1]))
 ```
 
 ```output
@@ -4529,7 +4529,7 @@ about an initializer — a number, a float, a struct, an address into the middle
 c const
     S: string = "504"
 
-print(S)
+println(S)
 ```
 
 ```error
@@ -4546,7 +4546,7 @@ rather than read as the literal's address, which is a number only the linker kno
 c const
     N: u64 = "\"abc\""
 
-print(N)
+println(N)
 ```
 
 ```error
@@ -4571,7 +4571,7 @@ c const
 
 var one: f32 = 1.0
 
-print(quarter * 4.0 == pi, one + eps > one, one + eps / 2.0 == one)
+println(quarter * 4.0 == pi, one + eps > one, one + eps / 2.0 == one)
 ```
 
 ```output
@@ -4637,7 +4637,7 @@ c const
 
 val nudged: f128 = NUDGED
 
-print(nudged, nudged == 0.5 + 1.0 / 1125899906842624.0)
+println(nudged, nudged == 0.5 + 1.0 / 1125899906842624.0)
 ```
 
 ```output
@@ -4668,7 +4668,7 @@ c const
 wait(ticks: Tick) -> Tick
     ticks
 
-print(wait(forever).to_string())
+println(wait(forever).to_string())
 ```
 
 ```output
@@ -4787,7 +4787,7 @@ c type
 
 val n: Size = 41
 
-print((n + 1).to_string())
+println((n + 1).to_string())
 ```
 
 ```output
@@ -4830,8 +4830,8 @@ for k in lo..<hi
 
 val done: Truth = sum > 5
 
-print(sum, hi.count_ones(), xs[lo..<hi].len)
-print(done match
+println(sum, hi.count_ones(), xs[lo..<hi].len)
+println(done match
     true -> "done"
     false -> "not yet")
 ```
@@ -4870,7 +4870,7 @@ take(n: Size) -> Size = n
 
 var xs: [3]u32 = [0, 0, 0]
 
-print(take(Size(xs.len)) + Size(sizeof(u32)))
+println(take(Size(xs.len)) + Size(sizeof(u32)))
 ```
 
 ```output
@@ -4896,7 +4896,7 @@ take(n: Size) -> Size = n
 
 var n: usize = 3
 
-print(take(n))
+println(take(n))
 ```
 
 ```error
@@ -4936,7 +4936,7 @@ c type
 
 half(x: LongDouble) -> LongDouble = x / 2.0
 
-print(half(3.0) == 1.5)
+println(half(3.0) == 1.5)
 ```
 
 ```output
@@ -4964,7 +4964,7 @@ compiler on that machine wrote the function it names:
 ```sysl target=aarch64-macos
 extern "half" half(x: f128) -> real
 
-print(half(1.0))
+println(half(1.0))
 ```
 
 ```error

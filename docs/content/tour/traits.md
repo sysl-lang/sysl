@@ -31,7 +31,7 @@ impl Device for Uart
 
 var u = Uart("ttyS0")
 
-print(u.label())
+println(u.label())
 ```
 
 ```output
@@ -63,7 +63,7 @@ impl Show for bool
 
 var n = 5
 
-print(n.show(), true.show())
+println(n.show(), true.show())
 ```
 
 ```output
@@ -90,7 +90,7 @@ struct Pair[A, B]
 var p = Pair(1, "one")
 var q = p.swapped()
 
-print(p.first, p.second, "/", q.first, q.second)
+println(p.first, p.second, "/", q.first, q.second)
 ```
 
 ```output
@@ -123,7 +123,7 @@ describe[T: Show](x: T) -> string = "<" + x.show() + ">"
 
 var n = 7
 
-print(describe(n))
+println(describe(n))
 ```
 
 ```output
@@ -160,8 +160,8 @@ Since operators are trait members, a bound is all that arithmetic over a paramet
 sum[T: Add](a: T, b: T) -> T = a + b
 biggest[T: Ord](a: T, b: T) -> T = if a < b then b else a
 
-print(sum(3, 4), sum(1.5, 2.25))
-print(biggest(3, 9), biggest("apple", "pear"))
+println(sum(3, 4), sum(1.5, 2.25))
+println(biggest(3, 9), biggest("apple", "pear"))
 ```
 
 ```output
@@ -224,7 +224,7 @@ total(shapes: []const &Shape) -> int
 
 var shapes: [2]&Shape = [Rect(3, 4), Square(5)]
 
-print("total:", total(shapes))
+println("total:", total(shapes))
 ```
 
 ```output
@@ -267,7 +267,7 @@ impl Shape for Square
 var shapes: [2]&Shape = [Rect(3, 4), Square(5)]
 
 for s in shapes
-    if s.as[Rect]() is Some(r) then print("a rect", r.w, "wide") else print("not a rect")
+    if s.as[Rect]() is Some(r) then println("a rect", r.w, "wide") else println("not a rect")
 ```
 
 ```output
@@ -314,7 +314,7 @@ impl Source for Counter
 
 var c = Counter(0)
 
-print(c.take(), c.take(), c.failed())
+println(c.take(), c.take(), c.failed())
 ```
 
 ```output
@@ -343,8 +343,8 @@ impl Display for Point
 
 var p = Point(3, 4)
 
-print(p)
-print("as text:", p.to_string(), "padded:", f"${p}%10s")
+println(p)
+println("as text:", p.to_string(), "padded:", f"${p}%10s")
 ```
 
 ```output

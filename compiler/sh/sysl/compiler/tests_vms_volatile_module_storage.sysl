@@ -34,7 +34,7 @@ end vms_library
 
 private vms_ready() -> bool
     if vms_library().is_empty()
-        print("skipped: the standard module's source is not on this machine")
+        println("skipped: the standard module's source is not on this machine")
         return false
     end if
 
@@ -146,7 +146,7 @@ private vms_tick() -> string = "static var tick: volatile u64 = 0\n"
 vms_a_read_is_one_volatile_load()
     if !vms_ready() then return
 
-    val out = vms_define(vms_ir(vms_tick() + "read() -> u64 = tick\nprint(read())"), "read")
+    val out = vms_define(vms_ir(vms_tick() + "read() -> u64 = tick\nprintln(read())"), "read")
 
     vms_says(out, "load volatile i64, ptr @tick")
     assert_eq(vms_count(out, "load "), 1)
@@ -182,7 +182,7 @@ vms_a_module_var_read_from_another_module()
     if !vms_ready() then return
 
     val dev = "module dev\n\nvar tick: volatile u64 = 0\n"
-    val out = vms_ir_files([("dev.sysl", dev), ("main.sysl", "import dev\n\nread() -> u64 = dev.tick\nprint(read())")])
+    val out = vms_ir_files([("dev.sysl", dev), ("main.sysl", "import dev\n\nread() -> u64 = dev.tick\nprintln(read())")])
 
     vms_says(vms_define(out, "read"), "load volatile i64")
 end vms_a_module_var_read_from_another_module
@@ -192,7 +192,7 @@ end vms_a_module_var_read_from_another_module
 vms_a_plain_var_keeps_the_ordinary_load()
     if !vms_ready() then return
 
-    val out = vms_define(vms_ir("static var tick: u64 = 0\nread() -> u64 = tick\nprint(read())"), "read")
+    val out = vms_define(vms_ir("static var tick: u64 = 0\nread() -> u64 = tick\nprintln(read())"), "read")
 
     vms_says(out, "load i64, ptr @tick")
     vms_never_says(out, "volatile")
@@ -205,7 +205,7 @@ vms_a_read_is_an_ordinary_value()
     if !vms_ready() then return
 
     val src = "static var tick: volatile u64 = 41\n\nbump() = tick += 1\n\nbump()\nval n = tick\n" +
-              "print(n, n < 100, tick + 1)\n"
+              "println(n, n < 100, tick + 1)\n"
 
     assert_eq(vms_ran(src), "42 true 43\n")
 end vms_a_read_is_an_ordinary_value
@@ -217,7 +217,7 @@ end vms_a_read_is_an_ordinary_value
 vms_the_address_is_a_volatile_pointer()
     if !vms_ready() then return
 
-    val out = vms_ir(vms_tick() + "at() -> *volatile u64 = &tick\nread() -> u64 = *at()\nprint(read())")
+    val out = vms_ir(vms_tick() + "at() -> *volatile u64 = &tick\nread() -> u64 = *at()\nprintln(read())")
 
     vms_says(vms_define(out, "at"), "ret ptr @tick")
     vms_says(vms_define(out, "read"), "load volatile i64")
@@ -227,7 +227,7 @@ end vms_the_address_is_a_volatile_pointer
 vms_the_address_is_not_a_plain_pointer()
     if !vms_ready() then return
 
-    vms_says(vms_ir(vms_tick() + "at() -> *u64 = &tick\nprint(0)"), "but its body yields *volatile ulong")
+    vms_says(vms_ir(vms_tick() + "at() -> *u64 = &tick\nprintln(0)"), "but its body yields *volatile ulong")
 end vms_the_address_is_not_a_plain_pointer
 
 // -- what it refuses ------------------------------------------------------------------------------
@@ -236,7 +236,7 @@ end vms_the_address_is_not_a_plain_pointer
 vms_refuses_a_val()
     if !vms_ready() then return
 
-    vms_says(vms_ir("static val v: volatile u32 = 1\nprint(v)"),
+    vms_says(vms_ir("static val v: volatile u32 = 1\nprintln(v)"),
              "'v' is a 'val', and a 'val' is a constant: nothing writes it once it starts, so no " +
              "access to it can be one the program did not make, and 'volatile' has nothing to say. " +
              "Storage an interrupt handler or a device writes is a 'var'")
@@ -246,7 +246,7 @@ end vms_refuses_a_val
 vms_refuses_a_struct()
     if !vms_ready() then return
 
-    vms_says(vms_ir("struct T\n    a: u32\n\nstatic var t: volatile T\nprint(0)"),
+    vms_says(vms_ir("struct T\n    a: u32\n\nstatic var t: volatile T\nprintln(0)"),
              "'volatile T' cannot be the type of 't': a volatile access is one load or one store of " +
              "the whole width, and 'T' is a struct. Write 'volatile' on its fields instead, as " +
              "'n: volatile u64', and declare the storage as a plain 'T'")
@@ -256,7 +256,7 @@ end vms_refuses_a_struct
 vms_refuses_an_array()
     if !vms_ready() then return
 
-    vms_says(vms_ir("static var b: volatile [4]u32\nprint(0)"),
+    vms_says(vms_ir("static var b: volatile [4]u32\nprintln(0)"),
              "'volatile [4]u32' cannot be the type of 'b': a volatile access is one load or one store " +
              "of the whole width, and an array is several. Qualify the element instead, as " +
              "'[4]volatile u32', or declare a struct whose fields are volatile")
@@ -266,7 +266,7 @@ end vms_refuses_an_array
 vms_refuses_a_counted_value()
     if !vms_ready() then return
 
-    vms_says(vms_ir("static var s: volatile string\nprint(0)"),
+    vms_says(vms_ir("static var s: volatile string\nprintln(0)"),
              "'volatile string' is not a type: the qualifier says every access is emitted exactly as written")
 end vms_refuses_a_counted_value
 
@@ -274,7 +274,7 @@ end vms_refuses_a_counted_value
 vms_a_local_is_still_refused()
     if !vms_ready() then return
 
-    vms_says(vms_ir("f() -> u32\n    var x: volatile u32 = 1\n    x\n\nprint(f())"),
+    vms_says(vms_ir("f() -> u32\n    var x: volatile u32 = 1\n    x\n\nprintln(f())"),
              "'volatile u32' is the type of *storage*, and this is a value")
 end vms_a_local_is_still_refused
 
@@ -357,7 +357,7 @@ vms_a_poll_loop_reloads_at_o2()
     val plain = vms_poll_loop("var tick: u64 = 0\n")
 
     if polled.is_none() || plain.is_none()
-        print("skipped: no llvm-objdump here")
+        println("skipped: no llvm-objdump here")
         return
     end if
 

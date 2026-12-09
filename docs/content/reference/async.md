@@ -17,7 +17,7 @@ async average(a: int, b: int) -> int
     val y = await read_sensor(b)
     (x + y) / 2
 
-print(block_on(average(1, 3)))
+println(block_on(average(1, 3)))
 ```
 
 ```output
@@ -37,13 +37,13 @@ statement of the body; nothing in the body runs until something drives the task.
 
 ```sysl
 async read_sensor(channel: int) -> int
-    print(s"reading channel $channel")
+    println(s"reading channel $channel")
     channel * 100 + 17
 
 val t = read_sensor(2)
 
-print("task made")
-print(block_on(t))
+println("task made")
+println(block_on(t))
 ```
 
 ```output
@@ -60,7 +60,7 @@ is a statement:
 async sample() -> int = 21
 
 async log_tick()
-    print("tick")
+    println("tick")
 
 async run() -> int
     val pending: Task[int] = sample()
@@ -72,7 +72,7 @@ async run() -> int
     await beat
     await pending * 2
 
-print(block_on(run()))
+println(block_on(run()))
 ```
 
 ```output
@@ -103,7 +103,7 @@ run() -> int
 
     block_on(t) + block_on(count(&n)) + n
 
-print(run())
+println(run())
 ```
 
 ```output
@@ -162,7 +162,7 @@ async read_sensor(channel: int) -> int = channel * 100 + 17
 
 async schedule(t: Task) -> int = await read_sensor(t.id) + t.priority
 
-print(block_on(schedule(Task(2, 5))))
+println(block_on(schedule(Task(2, 5))))
 ```
 
 ```output
@@ -210,8 +210,8 @@ show(r: Result[int, string]) -> string = r match
 
 val dev = Dma(3)
 
-print(show(block_on(fill(dev, 256, 128))))
-print(show(block_on(fill(dev, 256, 4096))))
+println(show(block_on(fill(dev, 256, 128))))
+println(show(block_on(fill(dev, 256, 4096))))
 ```
 
 ```output
@@ -231,7 +231,7 @@ async run() -> int
     val raw: int = read_sensor(1)
     raw / 2
 
-print(block_on(run()))
+println(block_on(run()))
 ```
 
 ```error
@@ -248,7 +248,7 @@ celsius(raw: int) -> int = raw / 10
 async run() -> int
     celsius(read_sensor(1))
 
-print(block_on(run()))
+println(block_on(run()))
 ```
 
 ```error
@@ -266,7 +266,7 @@ async run() -> int
     val raw = await read_sensor(1)
     celsius(raw) + celsius(await read_sensor(2))
 
-print(block_on(run()))
+println(block_on(run()))
 ```
 
 ```output
@@ -283,7 +283,7 @@ async run() -> int
     val label: string = read_sensor(1)
     1
 
-print(block_on(run()))
+println(block_on(run()))
 ```
 
 ```error
@@ -301,7 +301,7 @@ async read_sensor(channel: int) -> int = channel * 100 + 17
 scaled(channel: int) -> int
     await read_sensor(channel) * 2
 
-print(scaled(1))
+println(scaled(1))
 ```
 
 ```error
@@ -314,7 +314,7 @@ way to drive a task. That is what `block_on` is for, as in every program on this
 ```sysl
 async read_sensor(channel: int) -> int = channel * 100 + 17
 
-print(await read_sensor(1))
+println(await read_sensor(1))
 ```
 
 ```error
@@ -331,7 +331,7 @@ async sweep() -> int
     val reader = (c: int) -> await read_sensor(c)
     reader(1) + reader(2)
 
-print(block_on(sweep()))
+println(block_on(sweep()))
 ```
 
 ```error
@@ -349,7 +349,7 @@ async sweep() -> int
     val offset = (c: int) -> c - 17
     offset(first) + offset(second)
 
-print(block_on(sweep()))
+println(block_on(sweep()))
 ```
 
 ```output
@@ -363,7 +363,7 @@ async report(label: string) -> int
     await label
     1
 
-print(block_on(report("adc")))
+println(block_on(report("adc")))
 ```
 
 ```error
@@ -388,7 +388,7 @@ async report() -> string
     val label = await latest(["idle", "sampling"])
     s"$label at $volts V"
 
-print(block_on(report()))
+println(block_on(report()))
 ```
 
 ```output
@@ -403,7 +403,7 @@ async sample() -> int = 7
 
 @export async tick() -> int = 1
 
-print(block_on(sample()))
+println(block_on(sample()))
 ```
 
 ```error
@@ -418,7 +418,7 @@ async read_sensor(channel: int) -> int = channel * 100 + 17
 @export("sensor_read")
 sensor_read(channel: int) -> int = block_on(read_sensor(channel))
 
-print(sensor_read(4))
+println(sensor_read(4))
 ```
 
 ```output
@@ -437,7 +437,7 @@ an 'extern' cannot be 'async': it names a C function, called directly, and calli
 
 ```sysl
 async interrupt timer()
-    print(1)
+    println(1)
 ```
 
 ```error
@@ -448,8 +448,8 @@ an interrupt handler cannot be 'async': the hardware calls it directly, and call
 `main`, which is also why `await` cannot appear among them:
 
 ```sysl
-print("booting")
-async print("sampling")
+println("booting")
+async println("sampling")
 ```
 
 ```error
@@ -478,7 +478,7 @@ struct Adc
 
     async reading(self) -> int = self.channel * 100
 
-print(block_on(Adc(3).reading()))
+println(block_on(Adc(3).reading()))
 ```
 
 ```output
@@ -495,7 +495,7 @@ names, even in a program that also uses them as keywords:
 var async = 1
 var await = 2
 
-print(async + await)
+println(async + await)
 ```
 
 ```output
@@ -584,19 +584,19 @@ fire_timer()
 // The tasks.
 async blink(n: int)
     for i in 0..<n
-        print(s"led $i")
+        println(s"led $i")
         await yield_now()
 
 async sample()
-    print("sampler waits for the timer")
+    println("sampler waits for the timer")
     await park(arm)
-    print("sampler read the adc")
+    println("sampler read the adc")
 
 spawn(0, blink(2))
 spawn(1, sample())
 run()
 
-print("-- timer fires --")
+println("-- timer fires --")
 fire_timer()
 run()
 ```
@@ -638,19 +638,19 @@ async adc_ready() -> int
 val t = adc_ready()
 val wake: &Fn() -> unit = () -> heard += 1
 
-print(step(t, wake), heard)
+println(step(t, wake), heard)
 
 kept[0]()
 kept[0]()
-print(heard)
+println(heard)
 
-print(step(t, wake), heard)
+println(step(t, wake), heard)
 
 kept[0]()
-print(heard)
+println(heard)
 
 kept[1]()
-print(step(t, wake), heard)
+println(step(t, wake), heard)
 ```
 
 ```output
@@ -690,14 +690,14 @@ async uart_byte() -> int
 async uart_line() -> int = await uart_byte() + 1
 
 async console()
-    print(s"got ${await uart_line()}")
+    println(s"got ${await uart_line()}")
 
 val t = console()
-val wake: &Fn() -> unit = () -> print("the executor hears: console can run")
+val wake: &Fn() -> unit = () -> println("the executor hears: console can run")
 
-print(step(t, wake))
+println(step(t, wake))
 irq()
-print(step(t, wake))
+println(step(t, wake))
 ```
 
 ```output
@@ -815,8 +815,8 @@ async average() -> int
     await yield_now()
     (await read_sensor(1) + await read_sensor(3)) / 2
 
-print(block_on(average()))
-print(frames > 0, frames == freed)
+println(block_on(average()))
+println(frames > 0, frames == freed)
 ```
 
 ```output
@@ -885,13 +885,13 @@ async handle() -> int
 
 val t = handle()
 
-print(step(t, () -> ()))
+println(step(t, () -> ()))
 
 for i in 0..<16
     staged[i] = u8(10 + i)
 
 on_irq.unwrap()()
-print(step(t, () -> ()), block_on(t))
+println(step(t, () -> ()), block_on(t))
 ```
 
 ```output
@@ -924,10 +924,10 @@ async fill() -> int
     head[0] = 7
     p.bytes[0] = 30
     await yield_now()
-    print(usize(&buf) % 64, usize(p) % 64)
+    println(usize(&buf) % 64, usize(p) % 64)
     int(head[0]) + int(p.bytes[0])
 
-print(block_on(fill()))
+println(block_on(fill()))
 ```
 
 ```output
@@ -950,29 +950,29 @@ struct DmaBuffer
 
 impl Drop for DmaBuffer
     drop(self)
-        print(s"buffer ${self.id} back to the pool")
+        println(s"buffer ${self.id} back to the pool")
 
 async transfer(id: int)
     val held: &DmaBuffer = DmaBuffer(id)
-    defer print(s"transfer $id closed")
+    defer println(s"transfer $id closed")
     await yield_now()
-    print(s"transfer $id finished")
+    println(s"transfer $id finished")
 
 started_then_dropped()
     val t = transfer(1)
 
     step(t, () -> ())
-    print("giving up on transfer 1")
+    println("giving up on transfer 1")
 
 never_started()
     val t = transfer(2)
 
-    print("transfer 2 made, never stepped")
+    println("transfer 2 made, never stepped")
 
 started_then_dropped()
-print("--")
+println("--")
 never_started()
-print("done")
+println("done")
 ```
 
 ```output
@@ -994,7 +994,7 @@ immediately, before the caller does anything with the result:
 
 ```sysl
 async parked()
-    defer print("parked task cancelled")
+    defer println("parked task cancelled")
     await park((w) -> ())
 
 async give_up(t: Task[unit]) -> Option[int]
@@ -1003,9 +1003,9 @@ async give_up(t: Task[unit]) -> Option[int]
 
 async caller()
     (await give_up(parked())) match
-        None -> print("gave up")
-        Some(n) -> print(s"got $n")
-    print("after")
+        None -> println("gave up")
+        Some(n) -> println(s"got $n")
+    println("after")
 
 block_on(caller())
 ```
@@ -1066,7 +1066,7 @@ val worker = spawn(&run, &job).unwrap()
 val mine = block_on(checksum(2000))
 
 worker.join()
-print(job.out, mine)
+println(job.out, mine)
 ```
 
 ```output
@@ -1099,7 +1099,7 @@ end checksum
 var job = Job(checksum(1000, "firmware"), 0)
 
 spawn(&run, &job).unwrap().join()
-print(job.out)
+println(job.out)
 ```
 
 ```error
@@ -1155,7 +1155,7 @@ async scaled(raw: int) -> int
     v * 2
 end scaled
 
-print(hand_off(filtered(1023)), hand_off(scaled(100)))
+println(hand_off(filtered(1023)), hand_off(scaled(100)))
 ```
 
 ```output
@@ -1229,7 +1229,7 @@ async waits() -> int
     await park(w -> later(() -> w()))
     1
 
-print(block_on(waits()))
+println(block_on(waits()))
 ```
 
 ```error

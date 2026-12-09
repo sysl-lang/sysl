@@ -14,10 +14,10 @@ import sysl.net.{ipv4, resolve}
 
 val addrs = resolve("127.0.0.1", 8080).unwrap()
 
-print(addrs.len() > 0)
-print(addrs[0].text(), addrs[0].port(), addrs[0].family())
-print(addrs[0])
-print(addrs[0] == ipv4(127, 0, 0, 1, 8080))
+println(addrs.len() > 0)
+println(addrs[0].text(), addrs[0].port(), addrs[0].family())
+println(addrs[0])
+println(addrs[0] == ipv4(127, 0, 0, 1, 8080))
 ```
 
 ```output
@@ -84,8 +84,8 @@ client.send_all([104, 105]).unwrap()
 var into: []u8 = [0; 8]
 val got = accepted.recv(into).unwrap()
 
-print(got, into[0] == u8('h'), into[1] == u8('i'))
-print(from.family())
+println(got, into[0] == u8('h'), into[1] == u8('i'))
+println(from.family())
 
 accepted.close().unwrap()
 client.close().unwrap()
@@ -147,11 +147,11 @@ client.shutdown(Shutdown.Write).unwrap()
 var into: []u8 = [0; 4]
 
 // The client has finished writing, so the server sees end of stream -- and can still answer.
-print(accepted.recv(into).unwrap())
+println(accepted.recv(into).unwrap())
 
 accepted.send_all([121]).unwrap()
 
-print(client.recv(into).unwrap(), into[0] == u8('y'))
+println(client.recv(into).unwrap(), into[0] == u8('y'))
 
 accepted.close().unwrap()
 client.close().unwrap()
@@ -202,7 +202,7 @@ accepted.read_timeout(50).unwrap()
 var into: []u8 = [0; 8]
 
 // Nothing was ever sent, so without the timeout this call would not return at all.
-print(timed_out(accepted.recv(into).unwrap_err()))
+println(timed_out(accepted.recv(into).unwrap_err()))
 
 accepted.close().unwrap()
 client.close().unwrap()
@@ -252,7 +252,7 @@ server.send_to(into[0..<n], from).unwrap()
 
 val (m, back) = client.recv_from(into).unwrap()
 
-print(n, m, into[0] == u8('p'), back == at, from == client.local().unwrap())
+println(n, m, into[0] == u8('p'), back == at, from == client.local().unwrap())
 
 server.close().unwrap()
 client.close().unwrap()
@@ -292,7 +292,7 @@ server.non_blocking().unwrap()
 // Nobody has connected yet: once a frame, this is all the loop learns.
 val e = server.accept().unwrap_err()
 
-print(would_block(e), timed_out(e))
+println(would_block(e), timed_out(e))
 
 val at = server.local().unwrap()
 var client = socket(at).unwrap()
@@ -379,11 +379,11 @@ val (accepted, _) = server.accept().unwrap()
 
 val parts: []const []const u8 = [[72, 105], [], [33]]
 
-print(client.send_vectored(parts).unwrap())
+println(client.send_vectored(parts).unwrap())
 
 var into: []u8 = [0; 8]
 
-print(accepted.recv(into).unwrap())
+println(accepted.recv(into).unwrap())
 ```
 
 ```output
@@ -431,7 +431,7 @@ val (accepted, _) = server.accept().unwrap()
 val page = open(join(dir, "page.html")).unwrap()
 
 // Five bytes from the fourth, then everything past the end there is.
-print(accepted.send_file(page, 3, 5).unwrap(), accepted.send_file(page, 8, 100).unwrap())
+println(accepted.send_file(page, 3, 5).unwrap(), accepted.send_file(page, 8, 100).unwrap())
 
 var into: []u8 = [0; 16]
 var got: usize = 0
@@ -439,7 +439,7 @@ var got: usize = 0
 while got < 9
     got += client.recv(into[got..<16]).unwrap()
 
-print(from_utf8(into[0..<got]).unwrap())
+println(from_utf8(into[0..<got]).unwrap())
 remove_dir_all(dir).unwrap()
 ```
 
@@ -507,7 +507,7 @@ var server = unix_listen(at).unwrap()
 
 // Only this user may connect: who may is the socket file's permission bits.
 set_permissions(at.path(), 0o600).unwrap()
-print(f"${metadata(at.path()).unwrap().permissions()}%o")
+println(f"${metadata(at.path()).unwrap().permissions()}%o")
 
 var client = unix_connect(at).unwrap()
 var accepted = server.accept().unwrap()
@@ -516,7 +516,7 @@ client.send_all("ping".bytes).unwrap()
 
 var into: []u8 = [0; 8]
 
-print(accepted.recv(into).unwrap())
+println(accepted.recv(into).unwrap())
 
 accepted.close().unwrap()
 client.close().unwrap()
@@ -549,7 +549,7 @@ var long = ""
 
 for _ in 0..<max_unix_path + 1 do long += "a"
 
-print(unix(long).is_err(), unix(long[0..<max_unix_path]).is_ok(), unix("").is_err())
+println(unix(long).is_err(), unix(long[0..<max_unix_path]).is_ok(), unix("").is_err())
 ```
 
 ```output
@@ -577,9 +577,9 @@ var client = unix_connect(at).unwrap()
 var accepted = server.accept().unwrap()
 val peer = accepted.peer_credentials().unwrap()
 
-print(peer.uid == user(), peer.gid == group())
-print(peer.pid == Some(pid()))
-print(user_name(peer.uid).unwrap() == user_name(user()).unwrap())
+println(peer.uid == user(), peer.gid == group())
+println(peer.pid == Some(pid()))
+println(user_name(peer.uid).unwrap() == user_name(user()).unwrap())
 
 accepted.close().unwrap()
 client.close().unwrap()
@@ -611,10 +611,10 @@ import sysl.net.{ipv4, ipv6}
 
 val a = ipv4(10, 0, 2, 15, 8007)
 
-print(a, a.family(), a.octets()[3], a.with_port(7))
-print(ipv6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 443))
-print(ipv6([0xfe80, 0, 0, 0, 0, 0, 0, 1], 0, 4).text())
-print(ipv6([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1], 0).text())
+println(a, a.family(), a.octets()[3], a.with_port(7))
+println(ipv6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 443))
+println(ipv6([0xfe80, 0, 0, 0, 0, 0, 0, 1], 0, 4).text())
+println(ipv6([0, 0, 0, 0, 0, 0xffff, 0x7f00, 1], 0).text())
 ```
 
 ```output

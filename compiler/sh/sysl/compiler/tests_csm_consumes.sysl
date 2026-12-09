@@ -12,11 +12,11 @@ import sysl.process.capture
 
 private csm_ready() -> bool
     if std_root().is_err()
-        print("skipped: the standard module's source is not on this machine")
+        println("skipped: the standard module's source is not on this machine")
         return false
 
     if !clang_available()
-        print("skipped: there is no clang on this machine")
+        println("skipped: there is no clang on this machine")
         return false
 
     true
@@ -83,7 +83,7 @@ csm_reassigned_runs()
     if !csm_ready() then return
 
     val out = csm_ran("run()\n" + csm_filled() + "    val f = b.freeze()\n\n    b = buf()\n    b.push(7)\n" +
-                      "    print(f.len(), b.len(), b[0])\n\nrun()\n")
+                      "    println(f.len(), b.len(), b[0])\n\nrun()\n")
 
     assert_eq(out, "2 1 7\n")
 
@@ -91,23 +91,23 @@ csm_reassigned_runs()
 csm_straight_line()
     if !csm_ready() then return
 
-    csm_refused("run()\n" + csm_filled() + "    val f = b.freeze()\n\n    print(f.len(), b.len())\n\nrun()\n",
+    csm_refused("run()\n" + csm_filled() + "    val f = b.freeze()\n\n    println(f.len(), b.len())\n\nrun()\n",
                 csm_read("b", "freeze"))
 
     // A second freeze is a read of the first one's leftovers.
     csm_refused("run()\n" + csm_filled() + "    val f = b.freeze()\n    val g = b.freeze()\n\n" +
-                "    print(f.len(), g.len())\n\nrun()\n", csm_read("b", "freeze"))
+                "    println(f.len(), g.len())\n\nrun()\n", csm_read("b", "freeze"))
 
     // A parameter is a local of the function it is given to.
     csm_refused("count(b: Buf[int]) -> usize\n    val f = b.freeze()\n\n    f.len() + b.len()\n\n" +
-                "print(count(buf()))\n", csm_read("b", "freeze"))
+                "println(count(buf()))\n", csm_read("b", "freeze"))
 
 @test("a read is refused once on each path it is reached by, and only after the call")
 csm_reported_once()
     if !csm_ready() then return
 
-    val out = csm_said("run()\n" + csm_filled() + "    print(b.len())\n    val f = b.freeze()\n\n" +
-                       "    print(f.len(), b.len())\n\nrun()\n")
+    val out = csm_said("run()\n" + csm_filled() + "    println(b.len())\n    val f = b.freeze()\n\n" +
+                       "    println(f.len(), b.len())\n\nrun()\n")
 
     assert_eq(out.count_of("took everything it held"), 1)
 
@@ -116,47 +116,47 @@ csm_branches()
     if !csm_ready() then return
 
     csm_refused("run(c: bool)\n" + csm_filled() + "    if c\n        val f = b.freeze()\n\n" +
-                "        print(f.len())\n\n    print(b.len())\n\nrun(true)\n",
+                "        println(f.len())\n\n    println(b.len())\n\nrun(true)\n",
                 csm_read("b", "freeze"))
 
-    csm_refused("run(n: int)\n" + csm_filled() + "    n match\n        0 -> print(b.freeze().len())\n" +
-                "        _ -> print(n)\n\n    print(b.len())\n\nrun(0)\n", csm_read("b", "freeze"))
+    csm_refused("run(n: int)\n" + csm_filled() + "    n match\n        0 -> println(b.freeze().len())\n" +
+                "        _ -> println(n)\n\n    println(b.len())\n\nrun(0)\n", csm_read("b", "freeze"))
 
     // The other branch reads it before anything consumed it, and nothing reads it after.
-    csm_clean("run(c: bool)\n" + csm_filled() + "    if c then print(b.freeze().len()) else print(b.len())\n\nrun(true)\n")
+    csm_clean("run(c: bool)\n" + csm_filled() + "    if c then println(b.freeze().len()) else println(b.len())\n\nrun(true)\n")
 
     // Every branch that consumed it fills it again.
-    csm_clean("run(c: bool)\n" + csm_filled() + "    if c\n        print(b.freeze().len())\n        b = buf()\n" +
-              "\n    print(b.len())\n\nrun(true)\n")
+    csm_clean("run(c: bool)\n" + csm_filled() + "    if c\n        println(b.freeze().len())\n        b = buf()\n" +
+              "\n    println(b.len())\n\nrun(true)\n")
 
     // A branch that consumed it and then left the function never reaches the read.
-    csm_clean("run(c: bool)\n" + csm_filled() + "    if c\n        print(b.freeze().len())\n        return\n" +
-              "\n    print(b.len())\n\nrun(true)\n")
+    csm_clean("run(c: bool)\n" + csm_filled() + "    if c\n        println(b.freeze().len())\n        return\n" +
+              "\n    println(b.len())\n\nrun(true)\n")
 
 @test("a read on a later turn of a loop counts")
 csm_loop()
     if !csm_ready() then return
 
     csm_refused("run()\n" + csm_filled() + "    for i in 0..<3\n        b.push(i)\n\n" +
-                "        if i == 2 then print(b.freeze().len())\n\nrun()\n", csm_read("b", "freeze"))
+                "        if i == 2 then println(b.freeze().len())\n\nrun()\n", csm_read("b", "freeze"))
 
-    csm_refused("run()\n" + csm_filled() + "    var i = 0\n\n    while i < 2\n        print(b.freeze().len())\n" +
+    csm_refused("run()\n" + csm_filled() + "    var i = 0\n\n    while i < 2\n        println(b.freeze().len())\n" +
                 "        i += 1\n\nrun()\n", csm_read("b", "freeze"))
 
     // A read after the loop, through a 'break' that followed the call.
-    csm_refused("run()\n" + csm_filled() + "    loop\n        print(b.freeze().len())\n        break\n\n" +
-                "    print(b.len())\n\nrun()\n", csm_read("b", "freeze"))
+    csm_refused("run()\n" + csm_filled() + "    loop\n        println(b.freeze().len())\n        break\n\n" +
+                "    println(b.len())\n\nrun()\n", csm_read("b", "freeze"))
 
     // A buffer bound inside the body is a new one every turn.
     csm_clean("run()\n    for i in 0..<3\n        var b: Buf[int] = buf()\n\n        b.push(i)\n" +
-              "        print(b.freeze().len())\n\nrun()\n")
+              "        println(b.freeze().len())\n\nrun()\n")
 
     // Filled again before the next turn reads it.
-    csm_clean("run()\n" + csm_filled() + "    for i in 0..<3\n        b.push(i)\n        print(b.freeze().len())\n" +
+    csm_clean("run()\n" + csm_filled() + "    for i in 0..<3\n        b.push(i)\n        println(b.freeze().len())\n" +
               "        b = buf()\n\nrun()\n")
 
     // The call is the last thing the loop does.
-    csm_clean("run()\n" + csm_filled() + "    loop\n        b.push(3)\n        print(b.freeze().len())\n" +
+    csm_clean("run()\n" + csm_filled() + "    loop\n        b.push(3)\n        println(b.freeze().len())\n" +
               "        break\n\nrun()\n")
 
 @test("a receiver that is not a local is accepted, and is left empty at run time")
@@ -164,7 +164,7 @@ csm_field_receiver()
     if !csm_ready() then return
 
     val out = csm_ran("struct Holder\n    b: Buf[int]\n\nrun()\n    val h: &Holder = Holder(buf())\n\n" +
-                      "    h.b.push(1)\n\n    val f = h.b.freeze()\n\n    print(f.len(), h.b.len())\n\nrun()\n")
+                      "    h.b.push(1)\n\n    val f = h.b.freeze()\n\n    println(f.len(), h.b.len())\n\nrun()\n")
 
     assert_eq(out, "1 0\n")
 
@@ -175,11 +175,11 @@ csm_own_member()
     val bag = "struct Bag\n    n: int\n\n    @consumes\n    take(*self) -> int\n        val n = self.n\n\n" +
               "        self.n = 0\n        n\n\n"
 
-    csm_refused(bag + "run()\n    var g = Bag(3)\n\n    print(g.take())\n    print(g.n)\n\nrun()\n",
+    csm_refused(bag + "run()\n    var g = Bag(3)\n\n    println(g.take())\n    println(g.n)\n\nrun()\n",
                 csm_read("g", "take"))
 
-    assert_eq(csm_ran(bag + "run()\n    var g = Bag(3)\n\n    print(g.take())\n    g = Bag(4)\n" +
-                      "    print(g.n)\n\nrun()\n"), "3\n4\n")
+    assert_eq(csm_ran(bag + "run()\n    var g = Bag(3)\n\n    println(g.take())\n    g = Bag(4)\n" +
+                      "    println(g.n)\n\nrun()\n"), "3\n4\n")
 
 // There is no second spelling of the call for the check to miss: a method selected from its type
 // and handed its receiver is refused before any reading of the receiver happens.
@@ -189,10 +189,10 @@ csm_static_form_refused()
 
     val bag = "struct Bag\n    n: int\n\n    @consumes\n    take(self) -> int = self.n\n\n"
 
-    csm_refused(bag + "run()\n    var g = Bag(3)\n\n    print(Bag.take(g))\n    print(g.n)\n\nrun()\n",
+    csm_refused(bag + "run()\n    var g = Bag(3)\n\n    println(Bag.take(g))\n    println(g.n)\n\nrun()\n",
                 "'take' is an instance method of 'Bag' — call it on a value, not the type")
 
-    csm_refused("run()\n" + csm_filled() + "    val f = Buf.freeze(b)\n\n    b = buf()\n    print(f.len(), b.len())\n\nrun()\n",
+    csm_refused("run()\n" + csm_filled() + "    val f = Buf.freeze(b)\n\n    b = buf()\n    println(f.len(), b.len())\n\nrun()\n",
                 "'freeze' is an instance method of 'Buf' — call it on a value, not the type")
 
 @test("'@consumes' marks a method, and takes no arguments")

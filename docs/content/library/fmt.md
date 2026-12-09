@@ -15,10 +15,10 @@ shape the field, as in C:
 ```sysl
 val v: u32 = 0xcafe
 
-print(f"$v%x")
-print(f"$v%08X")
-print(f"$v%#x")
-print(f"$v%b")
+println(f"$v%x")
+println(f"$v%08X")
+println(f"$v%#x")
+println(f"$v%b")
 ```
 
 ```output
@@ -39,11 +39,11 @@ import sysl.fmt.octal
 
 val w: u32 = 0xdeadbeef
 
-print(hex(w))
-print(hex(u64(0xab), 16))
-print(hex(u16(0xbeef), 6, true))
-print(binary(u8(5), 8))
-print(octal(u16(511)))
+println(hex(w))
+println(hex(u64(0xab), 16))
+println(hex(u16(0xbeef), 6, true))
+println(binary(u8(5), 8))
+println(octal(u16(511)))
 ```
 
 ```output
@@ -66,10 +66,10 @@ is the type's, not the value's, so the same bits give the same digits whatever t
 ```sysl
 import sysl.fmt.hex
 
-print(hex(i8(-1)))
-print(hex(i16(-2)))
-print(hex(-1))
-print(hex(i64(-1)))
+println(hex(i8(-1)))
+println(hex(i16(-2)))
+println(hex(-1))
+println(hex(i64(-1)))
 ```
 
 ```output
@@ -89,10 +89,10 @@ import sysl.fmt.hex
 val m: u128 = 340282366920938463463374607431768211455
 val lo: i128 = -170141183460469231731687303715884105727 - 1
 
-print(f"$m%x")
-print(f"$m%d")
-print(f"$lo%d")
-print(hex(lo))
+println(f"$m%x")
+println(f"$m%d")
+println(f"$lo%d")
+println(hex(lo))
 ```
 
 ```output
@@ -112,9 +112,9 @@ import sysl.fmt.{hex, octal}
 val wide: u256 = (1 << 255) + 0xabc
 val odd: i24 = -1
 
-print(hex(wide))
-print(f"$wide%d")
-print(hex(odd), octal(odd), hex(i200(-1)))
+println(hex(wide))
+println(f"$wide%d")
+println(hex(odd), octal(odd), hex(i200(-1)))
 ```
 
 ```output
@@ -137,8 +137,8 @@ positionally ([`print`](/library/core/#rendering-to-standard-output) has the rul
 ```sysl
 val x = 3.14159265358979
 
-print(f"[${x}%.3f] [${x}%10.2e] [${x}%-8.3g] [${x}%+08.2f] [${1e-5}%g] [${2.5e6}%G]")
-print(f"[${100.0}%#g] [${2.0}%.0e] [${0.0}%e] [${-0.0}%g]")
+println(f"[${x}%.3f] [${x}%10.2e] [${x}%-8.3g] [${x}%+08.2f] [${1e-5}%g] [${2.5e6}%G]")
+println(f"[${100.0}%#g] [${2.0}%.0e] [${0.0}%e] [${-0.0}%g]")
 ```
 
 ```output
@@ -152,9 +152,9 @@ there for the asking. A digit is rounded half to even, which is what decides a v
 exactly half way — `0.125` to two places and `2.5` to none:
 
 ```sysl
-print(f"${0.125}%.2f ${0.375}%.2f ${2.5}%.0f ${3.5}%.0f")
-print(f"${0.1}%.25f")
-print(f"${5e-324}%.3e")
+println(f"${0.125}%.2f ${0.375}%.2f ${2.5}%.0f ${3.5}%.0f")
+println(f"${0.1}%.25f")
+println(f"${5e-324}%.3e")
 ```
 
 ```output
@@ -172,7 +172,7 @@ integer's may (`${x}%.${n}f`).
 ```sysl
 val neg = -real.nan
 
-print(f"[${neg}%f] [${real.nan}%+6.2e] [${real.nan}% G] [${neg}%08f] [$neg]")
+println(f"[${neg}%f] [${real.nan}%+6.2e] [${real.nan}% G] [${neg}%08f] [$neg]")
 ```
 
 ```output
@@ -195,8 +195,8 @@ usually shorter than the same value widened:
 ```sysl
 import sysl.fmt.shortest
 
-print(shortest(0.1), shortest(1.0 / 3.0), shortest(1e23), shortest(5e-324))
-print(shortest(f32(0.1)), shortest(real(f32(0.1))))
+println(shortest(0.1), shortest(1.0 / 3.0), shortest(1e23), shortest(5e-324))
+println(shortest(f32(0.1)), shortest(real(f32(0.1))))
 ```
 
 ```output
@@ -223,16 +223,16 @@ import sysl.fmt.{write_real, float_scratch_len, Short}
 var scratch: [float_scratch_len]u8
 
 write_real(0.1, stdout(), "[%.17g] [%a] [%+010.2Le]", 0, -1, scratch[..]) match
-    Err(why) -> print(why)
-    Ok(_) -> print("")
+    Err(why) -> println(why)
+    Ok(_) -> println("")
 
 for spec in ["%.17g", "%a", "%+010.2Le", "%#.0e", "%9.3f"]
     write_real(0.1, stdout(), spec, 0, -1, scratch[..]).unwrap()
-    print("")
+    println("")
 
 write_real(0.1, stdout(), "%.40f", 0, -1, scratch[0..<16]) match
-    Err(Short(needed)) -> print(f"short: $needed bytes would do")
-    _ -> print("")
+    Err(Short(needed)) -> println(f"short: $needed bytes would do")
+    _ -> println("")
 ```
 
 ```output
@@ -268,7 +268,7 @@ val x = i64q63::Max
 var scratch: [float_scratch_len]u8
 
 write_fixed(i128(x.bits), 64, true, 63, stdout(), "%.25f", 0, -1, scratch[..]).unwrap()
-print("")
+println("")
 ```
 
 ```output

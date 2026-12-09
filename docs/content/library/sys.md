@@ -10,7 +10,7 @@ weight: 100
 ```sysl
 import sysl.sys.sysl_putchar
 
-print(sysl_putchar(104))
+println(sysl_putchar(104))
 ```
 
 ```error
@@ -30,7 +30,7 @@ not being able to use it:
 ```sysl
 import sysl.sys.*
 
-print(sysl.sys.sysl_sqrt(2.0))
+println(sysl.sys.sysl_sqrt(2.0))
 ```
 
 ```error
@@ -43,7 +43,7 @@ succeeds, and every name it brings into view is refused where it is used:
 ```sysl
 import sysl.sys.*
 
-print(sysl_putchar(104))
+println(sysl_putchar(104))
 ```
 
 ```error
@@ -85,13 +85,13 @@ putchar(104)
 putchar(105)
 putchar(10)
 
-print(sqrt(2.0))
+println(sqrt(2.0))
 
 var s = cstring("3.5 and the rest")
 var endp: *u8 = null
 var v = strtod(s.ptr, &endp)
 
-print(v)
+println(v)
 ```
 
 ```output
@@ -162,8 +162,8 @@ from the name:
 ```sysl
 import sysl.math.Float
 
-print(2.5.round(), 3.5.round(), (-2.5).round())
-print(2.5.trunc(), (-2.5).trunc(), 2.5.floor(), (-2.5).floor())
+println(2.5.round(), 3.5.round(), (-2.5).round())
+println(2.5.trunc(), (-2.5).trunc(), 2.5.floor(), (-2.5).floor())
 ```
 
 ```output
@@ -190,7 +190,7 @@ import sysl.math.Float
 var z = -0.0
 var hand = if z < 0.0 then -z else z
 
-print(1.0 / z, 1.0 / z.abs(), 1.0 / hand)
+println(1.0 / z, 1.0 / z.abs(), 1.0 / hand)
 ```
 
 ```output
@@ -206,8 +206,8 @@ right. The only way to see the difference is to divide into it, which is what th
 ```sysl
 import sysl.math.Float
 
-print(3.0.copysign(-1.0), (-3.0).copysign(1.0), 0.0.copysign(-1.0) == 0.0)
-print(1.0 / 0.0.copysign(-1.0))
+println(3.0.copysign(-1.0), (-3.0).copysign(1.0), 0.0.copysign(-1.0) == 0.0)
+println(1.0 / 0.0.copysign(-1.0))
 ```
 
 ```output

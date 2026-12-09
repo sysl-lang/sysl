@@ -16,8 +16,8 @@ import sysl.regex.regex
 var re = regex("([a-z]+)@([a-z.]+)").unwrap()
 
 re.find("write to ed@example.com today") match
-    Some(m) -> print(m.text(), "from", m.group(1).unwrap(), "at", m.group(2).unwrap())
-    None -> print("no address")
+    Some(m) -> println(m.text(), "from", m.group(1).unwrap(), "at", m.group(2).unwrap())
+    None -> println("no address")
 ```
 
 ```output
@@ -43,7 +43,7 @@ var hay = ""
 
 for _ in 0..<40 do hay += "a"
 
-print(re.is_match(hay))
+println(re.is_match(hay))
 ```
 
 ```output
@@ -88,8 +88,8 @@ at every match — so it costs the matching plus the length of what it writes.
 import sysl.regex.{regex, describe}
 
 regex("a{200}{200}{200}") match
-    Ok(_) -> print("compiled")
-    Err(e) -> print(describe(e))
+    Ok(_) -> println("compiled")
+    Err(e) -> println(describe(e))
 ```
 
 ```output
@@ -106,8 +106,8 @@ once outside it.
 import sysl.regex.{regex, describe}
 
 regex("(a") match
-    Ok(_) -> print("compiled")
-    Err(e) -> print(describe(e))
+    Ok(_) -> println("compiled")
+    Err(e) -> println(describe(e))
 ```
 
 ```output
@@ -128,7 +128,7 @@ import sysl.regex.regex
 
 var m = regex("[0-9]+").unwrap().find("order 1234 shipped").unwrap()
 
-print(m.start(), m.end(), m.text())
+println(m.start(), m.end(), m.text())
 ```
 
 ```output
@@ -145,8 +145,8 @@ import sysl.regex.regex
 var either = regex("(a)|(b)").unwrap().find("b").unwrap()
 var empty = regex("(a*)b").unwrap().find("b").unwrap()
 
-print(either.group(1).is_some(), either.group(2).unwrap())
-print(empty.group(1).is_some(), s"[${empty.group(1).unwrap()}]")
+println(either.group(1).is_some(), either.group(2).unwrap())
+println(empty.group(1).is_some(), s"[${empty.group(1).unwrap()}]")
 ```
 
 ```output
@@ -167,7 +167,7 @@ var words = regex("[a-z]+").unwrap()
 var all = words.find_all("the quick brown fox")
 
 for i in 0..<all.len()
-    print(all[i].start(), all[i].text())
+    println(all[i].start(), all[i].text())
 ```
 
 ```output
@@ -184,7 +184,7 @@ each `b`, and after the last.
 ```sysl
 import sysl.regex.regex
 
-print(regex("a*").unwrap().find_all("bb").len())
+println(regex("a*").unwrap().find_all("bb").len())
 ```
 
 ```output
@@ -198,7 +198,7 @@ write it would hand `^` a fresh beginning to match against at every step.
 ```sysl
 import sysl.regex.regex
 
-print(regex("^ab").unwrap().find_all("abab").len())
+println(regex("^ab").unwrap().find_all("abab").len())
 ```
 
 ```output
@@ -214,7 +214,7 @@ import sysl.regex.regex
 
 var assign = regex("([a-z]+)=([0-9]+)").unwrap()
 
-print(assign.replace_all("x=1, yy=22", "\\2:\\1"))
+println(assign.replace_all("x=1, yy=22", "\\2:\\1"))
 ```
 
 ```output
@@ -237,8 +237,8 @@ import sysl.regex.regex
 
 var parts = regex(",").unwrap().split("a,b,,c")
 
-print(parts.len())
-for i in 0..<parts.len() do print(s"[${parts[i]}]")
+println(parts.len())
+for i in 0..<parts.len() do println(s"[${parts[i]}]")
 ```
 
 ```output
@@ -276,7 +276,7 @@ import sysl.regex.regex
 
 var word = regex("[[:alpha:]][[:alnum:]_]*").unwrap()
 
-print(word.find("  n42_ok!").unwrap().text())
+println(word.find("  n42_ok!").unwrap().text())
 ```
 
 ```output
@@ -290,7 +290,7 @@ ordinary `-`.
 ```sysl
 import sysl.regex.regex
 
-print(regex("[]-]+").unwrap().find("a]-]b").unwrap().text())
+println(regex("[]-]+").unwrap().find("a]-]b").unwrap().text())
 ```
 
 ```output
@@ -311,7 +311,7 @@ import sysl.regex.regex
 
 var m = regex("..").unwrap().find("héllo").unwrap()
 
-print(m.text(), m.end())
+println(m.text(), m.end())
 ```
 
 ```output
@@ -329,7 +329,7 @@ the first alternative that works and answers `a`.
 ```sysl
 import sysl.regex.regex
 
-print(regex("a|ab").unwrap().find("ab").unwrap().text())
+println(regex("a|ab").unwrap().find("ab").unwrap().text())
 ```
 
 ```output
@@ -360,8 +360,8 @@ what it does.
 ```sysl
 import sysl.regex.{parse, compile_pattern, show, dump}
 
-print(show(parse("a(b|c)*").unwrap()))
-print(dump(compile_pattern("a?").unwrap()))
+println(show(parse("a(b|c)*").unwrap()))
+println(dump(compile_pattern("a?").unwrap()))
 ```
 
 ```output

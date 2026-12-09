@@ -22,7 +22,7 @@ impl Device for Pump
 
 var p = Pump("P-101")
 
-print(p.describe())
+println(p.describe())
 ```
 
 ```output
@@ -62,7 +62,7 @@ impl Sized for Box
 
 var b = Box(3, 4)
 
-print(b.size)
+println(b.size)
 ```
 
 ```output
@@ -101,7 +101,7 @@ var erased: &Counter = Cell(0)
 
 erased.count = 7
 
-print(cell.count, erased.count)
+println(cell.count, erased.count)
 ```
 
 ```output
@@ -143,7 +143,7 @@ val t = Tally(buf())
 t.bump()
 t.bump()
 
-print(t.b.len())
+println(t.b.len())
 ```
 
 ```output
@@ -165,7 +165,7 @@ struct P
     v: int
 
 impl Show for P
-    show(*self) = print(self.v)
+    show(*self) = println(self.v)
 ```
 
 ```error
@@ -189,7 +189,7 @@ tagged[T: Marked](x: T) -> T = x
 
 impl Marked for int
 
-print(tagged(4))
+println(tagged(4))
 ```
 
 ```output
@@ -229,7 +229,7 @@ struct Box[U]
 
 impl[U] Pick for Box[U]
 
-print(Box(1).pick("x"))
+println(Box(1).pick("x"))
 ```
 
 ```output
@@ -256,7 +256,7 @@ impl Retry for Link
 
 var l = Link(1)
 
-print(l.retries())
+println(l.retries())
 ```
 
 ```output
@@ -285,7 +285,7 @@ impl Retry for Link
 
 var l = Link(4)
 
-print(l.retries())
+println(l.retries())
 ```
 
 ```output
@@ -306,7 +306,7 @@ struct Link
 impl Retry for Link
     retries(self) -> int = self.n
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -328,7 +328,7 @@ struct Box
 impl Sized for Box
     override size -> int = self.w * self.h
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -354,7 +354,7 @@ struct P
 
 announce[T: Named](x: T) -> string = x.label()
 
-print(announce(P("ada")))
+println(announce(P("ada")))
 ```
 
 ```error
@@ -379,7 +379,7 @@ val a = [1, 2, 3]
 val xs = a[0..]
 val r = 2.25
 
-print(xs.map(x -> x * 2), r.sqrt(), (-r).abs(), real.epsilon() < 1.0e-15)
+println(xs.map(x -> x * 2), r.sqrt(), (-r).abs(), real.epsilon() < 1.0e-15)
 ```
 
 ```output
@@ -400,7 +400,7 @@ trait Level
 impl Level for f32
     magnitude(self) -> f32 = self + 1
 
-print(f32(-2).magnitude())
+println(f32(-2).magnitude())
 ```
 
 ```output
@@ -440,7 +440,7 @@ doubled[U: Twice](x: U) -> U = x.twice()
 
 both[T: Integer + Add](x: T) -> (T, T) = (x.twice(), doubled(x))
 
-print(both(u8(21)))
+println(both(u8(21)))
 ```
 
 ```output
@@ -483,7 +483,7 @@ impl Measure for Box
 val w: &Weigh = Box()
 val m: &Measure = Box()
 
-print(w.size(), m.size())
+println(w.size(), m.size())
 ```
 
 ```output
@@ -508,7 +508,7 @@ impl Weigh for Box
 impl Measure for Box
     size(self) -> int = 2
 
-print(Box().size())
+println(Box().size())
 ```
 
 ```error
@@ -534,7 +534,7 @@ impl Level for f32
 h[S: Level]() -> S = S.half()
 twice[S: Level](x: S) -> S = x.magnitude()
 
-print(h[f32](), f32.half(), twice(f32(-3)))
+println(h[f32](), f32.half(), twice(f32(-3)))
 ```
 
 ```output
@@ -575,7 +575,7 @@ impl Ord for Big
 ordered[T: Ord](a: T, b: T) -> Order = a.compare(b)
 
 val b = Big(3)
-print(b.compare(long(2)), b.compare(2.5), b.compare(Big(4)), ordered(b, Big(1)))
+println(b.compare(long(2)), b.compare(2.5), b.compare(Big(4)), ordered(b, Big(1)))
 ```
 
 ```output
@@ -597,7 +597,7 @@ struct Word
 impl Join for Word
     join(self, other: Self) -> string = self.text + " " + other.text
 
-print(Word("a").join(Word("b")))
+println(Word("a").join(Word("b")))
 ```
 
 ```error
@@ -628,7 +628,7 @@ impl Level for f32
     magnitude(self, k: int) -> f32 = self * f32(k)
 
 val x = f32(-2)
-print(x.magnitude(3), x.magnitude())
+println(x.magnitude(3), x.magnitude())
 ```
 
 ```output
@@ -653,7 +653,7 @@ trait Level
 impl Level for f32
     magnitude(self, k: int) -> f32 = self * f32(k)
 
-print(f32(-2).magnitude(1, 2))
+println(f32(-2).magnitude(1, 2))
 ```
 
 ```error
@@ -700,7 +700,7 @@ impl Named for Valve
 
 announce[T: Named](x: T) -> string = x.label()
 
-print(announce(Pump("P-1")), announce(Valve("V-7")))
+println(announce(Pump("P-1")), announce(Valve("V-7")))
 ```
 
 ```output
@@ -728,7 +728,7 @@ impl Shape for Square
 
 var shapes: [2]&Shape = [Rect(2, 3), Square(4)]
 
-print(shapes[0].area(), shapes[1].area())
+println(shapes[0].area(), shapes[1].area())
 ```
 
 ```output
@@ -757,7 +757,7 @@ announce[T: Named](x: T) -> string = x.label()
 
 var d: &Named = Pump("P-1")
 
-print(announce(Pump("P-1")), announce(d))
+println(announce(Pump("P-1")), announce(d))
 ```
 
 ```output
@@ -782,7 +782,7 @@ trait Double
 impl Double for int
     twice(self) -> int = self * 2
 
-print(5.twice(), (2 + 3).twice())
+println(5.twice(), (2 + 3).twice())
 ```
 
 ```output
@@ -805,7 +805,7 @@ impl Total for [3]int
 
 var a = [1, 2, 3]
 
-print(a.total())
+println(a.total())
 ```
 
 ```output
@@ -833,7 +833,7 @@ trait Show2
 impl Show2 for *P
     show2(self) -> int = 1
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -890,7 +890,7 @@ val p = Point(1, 2)
 val a = p * 2
 val b = 2 * p
 
-print(a.x, a.y, b.x, b.y)
+println(a.x, a.y, b.x, b.y)
 ```
 
 ```output
@@ -906,7 +906,7 @@ of its own in either place:
 impl Mul[real, real] for real
     mul(self, k: real) -> real = self
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -937,7 +937,7 @@ impl[T: Display] Show for Box[T]
 
 var b = Box(41)
 
-print(b.show())
+println(b.show())
 ```
 
 ```output
@@ -960,7 +960,7 @@ trait Show2
 impl Show2 for Box[int]
     show2(self) -> int = 1
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1000,7 +1000,7 @@ impl[T: Show] Show for Box[T]
 
 var b = Box(Box(1))
 
-print(b.show())
+println(b.show())
 ```
 
 ```output
@@ -1027,7 +1027,7 @@ impl[T: Mark] Show for Box[T]
 struct N
     n: int
 
-print(Box(N(1)).show())
+println(Box(N(1)).show())
 ```
 
 ```error
@@ -1052,7 +1052,7 @@ impl[T] Count for []T
 
 var xs: []int = [1, 2, 3, 4]
 
-print(xs.count())
+println(xs.count())
 ```
 
 ```output
@@ -1070,7 +1070,7 @@ trait Count
 impl[T] Count for []int
     count(self) -> int = 1
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1107,7 +1107,7 @@ impl[T] Count for []T
 var xs = [1, 2, 3]
 val view: []const int = xs[..]
 
-print(view.count(), "hi".bytes.count())
+println(view.count(), "hi".bytes.count())
 ```
 
 ```output
@@ -1155,7 +1155,7 @@ var xs = [1, 2, 3]
 
 xs[..].bump()
 
-print(xs[0])
+println(xs[0])
 ```
 
 ```output
@@ -1180,7 +1180,7 @@ impl Show2 for []int
 impl[T] Show2 for []T
     show2(self) -> int = 2
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1207,7 +1207,7 @@ override impl Show2 for []int
 var xs: []int = [7, 8]
 var ss: []string = ["a"]
 
-print(xs.show2(), ss.show2())
+println(xs.show2(), ss.show2())
 ```
 
 ```output
@@ -1236,7 +1236,7 @@ trait Show2
 override impl[T] Show2 for []T
     show2(self) -> int = 2
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1254,7 +1254,7 @@ trait Show2
 override impl Show2 for []int
     show2(self) -> int = 1
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1289,7 +1289,7 @@ struct Size derives Eq, Ord, Hash, Display
 
 val a = Size(3, 4)
 
-print(a == Size(3, 4), a < Size(3, 5), a)
+println(a == Size(3, 4), a < Size(3, 5), a)
 ```
 
 ```output
@@ -1314,7 +1314,7 @@ struct Reading derives PartialOrd
 
 val hole = Reading(1, 0.0 / 0.0)
 
-print(Reading(1, 2.0) < Reading(1, 3.0), hole <= Reading(1, 2.0), hole >= Reading(1, 2.0))
+println(Reading(1, 2.0) < Reading(1, 3.0), hole <= Reading(1, 2.0), hole >= Reading(1, 2.0))
 ```
 
 ```output
@@ -1326,7 +1326,7 @@ struct Reading derives Ord
     at: int
     value: real
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1379,8 +1379,8 @@ main()
     val c: &Cell = Cell(1)
     val d: &Cell = Cell(1)
 
-    print(same(a, b), same(c, d), same(c, c))
-    print(Edge(a, c) == Edge(b, c), Edge(a, c) == Edge(a, d), Edge(a, c).hash() == Edge(b, c).hash())
+    println(same(a, b), same(c, d), same(c, c))
+    println(Edge(a, c) == Edge(b, c), Edge(a, c) == Edge(a, d), Edge(a, c).hash() == Edge(b, c).hash())
 ```
 
 ```output
@@ -1440,7 +1440,7 @@ struct User derives Json
     name: string
 
 User(7, "ann").encode(stdout())
-print("")
+println("")
 ```
 
 ```output
@@ -1483,7 +1483,7 @@ struct Lamp derives Json
     level: int
     pin: Pin
 
-print(Lamp(1, Pin(true)).to_json())
+println(Lamp(1, Pin(true)).to_json())
 ```
 
 ```error
@@ -1553,8 +1553,8 @@ var p = Plain("")
 var b = Bracketed("")
 Pt(1, 2).show(&p)
 Pt(1, 2).show(&b)
-print(p.out)
-print(b.out)
+println(p.out)
+println(b.out)
 ```
 
 ```output
@@ -1577,7 +1577,7 @@ trait Show
 
     derive[T] show[S](self: T, s: *S) = s.put(T::BaseName)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1595,7 +1595,7 @@ trait Show
 
     derive[T, S: Sink] show(self: T, s: *S) = s.put(T::BaseName)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1649,7 +1649,7 @@ struct Pt derives Decode
 
 var c = Count(0)
 val p = Pt.decode(&c)
-print(p.x, p.inner.z, p.y)
+println(p.x, p.inner.z, p.y)
 ```
 
 ```output
@@ -1665,7 +1665,7 @@ trait Make
 
     derive[T] make(self: T) -> T = self
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1682,7 +1682,7 @@ trait Make
 
     derive[T] make() -> int = 0
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1745,8 +1745,8 @@ struct Box[T] derives Codec
 round[T: Codec](v: T, n: *int) -> string = v.encode() + " /" + T.decode(n).encode()
 
 var n = 0
-print(round(Pt(5, 6), &n))
-print(Box(Pt(7, 8)).encode(), Box[int].decode(&n).v)
+println(round(Pt(5, 6), &n))
+println(Box(Pt(7, 8)).encode(), Box[int].decode(&n).v)
 ```
 
 ```output
@@ -1784,7 +1784,7 @@ struct H derives Codec
 impl Encode for H
     encode(self) -> string = "by hand"
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1805,7 +1805,7 @@ struct Version derives Ord, Display
     major: int
     minor: int
 
-print(Version(1, 9) < Version(2, 0), Version(2, 0) < Version(1, 9))
+println(Version(1, 9) < Version(2, 0), Version(2, 0) < Version(1, 9))
 ```
 
 ```output
@@ -1825,7 +1825,7 @@ of something without `Eq` is not, with nothing further to write.
 struct Box[T] derives Eq, Display
     v: T
 
-print(Box(1) == Box(1), Box(1) == Box(2), Box("x"))
+println(Box(1) == Box(1), Box(1) == Box(2), Box("x"))
 ```
 
 ```output
@@ -1850,8 +1850,8 @@ enum Shape derives Eq, Ord, Display
     Rect(w: int, h: int)
     Empty
 
-print(Circle(2), Rect(3, 4), Empty)
-print(Circle(9) < Rect(0, 0), Rect(1, 5) < Rect(1, 6), Circle(1) == Circle(1))
+println(Circle(2), Rect(3, 4), Empty)
+println(Circle(9) < Rect(0, 0), Rect(1, 5) < Rect(1, 6), Circle(1) == Circle(1))
 ```
 
 ```output
@@ -1884,7 +1884,7 @@ enum Colour derives Ord, Hash, Display
     Green
     Blue
 
-print(Red < Green, Blue < Green, Green)
+println(Red < Green, Blue < Green, Green)
 ```
 
 ```output
@@ -1942,7 +1942,7 @@ struct Label
     at: Point
     color: Color
 
-print(Label("a \"b\"", Point(1, 2), Red))
+println(Label("a \"b\"", Point(1, 2), Red))
 ```
 
 ```output
@@ -1971,7 +1971,7 @@ struct Login
     user: string
     secret: Secret
 
-print(Login("ed", Secret("9f2a71c4")))
+println(Login("ed", Secret("9f2a71c4")))
 ```
 
 ```output
@@ -1982,7 +1982,7 @@ A generic type's supplied block is conditional, as a derived one is, and every t
 condition, so a `T: Debug` bound places no burden on a caller:
 
 ```sysl
-show[T: Debug](x: T) = print(f"${x}%?")
+show[T: Debug](x: T) = println(f"${x}%?")
 
 struct Box[T]
     v: T
@@ -2010,8 +2010,8 @@ impl Options
 
 var o = Options("run", false)
 o.debug = true
-print(o.debug, o.describe())
-print(f"${o}%?")
+println(o.debug, o.describe())
+println(f"${o}%?")
 ```
 
 ```output
@@ -2080,13 +2080,13 @@ main()
     val far: *int = ptr_cast(usize(0xbeef0))
     val none: *int = ptr_cast(usize(0))
 
-    print([far, none], Some(far), (none, 1))
+    println([far, none], Some(far), (none, 1))
 
     var n = Named("ann")
     val p: *Named = &n
 
     shown(p)
-    print()
+    println()
 ```
 
 ```output
@@ -2115,7 +2115,7 @@ impl LoggedWriter for Tally
 val w: &Writer = Tally(1)
 val l: &LoggedWriter = Tally(2)
 
-print(w, l, Tally(3))
+println(w, l, Tally(3))
 ```
 
 ```output
@@ -2147,7 +2147,7 @@ struct Node
 
 val list: &Node = Node(1, Some(Node(2, None)))
 
-print(list)
+println(list)
 ```
 
 ```output
@@ -2174,7 +2174,7 @@ impl Sink[int] for Buffer
 
 var b = Buffer(0)
 
-print(b.put(3), b.put(4))
+println(b.put(3), b.put(4))
 ```
 
 ```output
@@ -2223,7 +2223,7 @@ impl Sink[string] for Buf
 
 var b = Buf("b")
 
-print(b.put(1), b.put("x"))
+println(b.put(1), b.put("x"))
 ```
 
 ```output
@@ -2274,7 +2274,7 @@ struct Box[T]
 impl[T] Mul[Box[int]] for Box[T]
     mul(self, rhs: Box[int]) -> Box[T] = self
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2304,7 +2304,7 @@ impl Named for []const int
 val xs: []const int = [1, 2]
 val bs: []const u8 = [1]
 
-print(xs.tag(3), xs.tag("n"), bs.tag(u8(3)))
+println(xs.tag(3), xs.tag("n"), bs.tag(u8(3)))
 ```
 
 ```output
@@ -2332,7 +2332,7 @@ var store = [1, 2]
 val ints: []int = store[..]
 val words: []string = ["a"]
 
-print(ints.show(), words.show())
+println(ints.show(), words.show())
 ```
 
 ```output
@@ -2362,7 +2362,7 @@ impl Wide for []const u8
 
 val bs: []const u8 = [1]
 
-print(bs.f(3))
+println(bs.f(3))
 ```
 
 ```error
@@ -2385,7 +2385,7 @@ impl Measure for []int
 impl[T] Sized for []T
     size -> int = 2
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2421,7 +2421,7 @@ impl Seq for Words
 
 show[S: Seq](s: S) -> string = s.head().render()
 
-print(show(Words("hi")))
+println(show(Words("hi")))
 ```
 
 ```output
@@ -2470,7 +2470,7 @@ impl Seq for Nums
 
 val n: Nums::Item = 41
 
-print(n, n.render())
+println(n, n.render())
 ```
 
 ```output
@@ -2508,7 +2508,7 @@ impl Maker for Box
 
 build[M: Maker]() -> M::Item = M::Item.make()
 
-print(build[Box]().v, Box::Item.make().v)
+println(build[Box]().v, Box::Item.make().v)
 ```
 
 ```output
@@ -2578,7 +2578,7 @@ impl[T: Render] Seq for Box[T]
 
 show[S: Seq](s: S) -> string = s.head().render()
 
-print(show(Box(3)), show(Box("x")))
+println(show(Box(3)), show(Box("x")))
 ```
 
 ```output
@@ -2618,8 +2618,8 @@ impl Mapper for Word
     type Item = string
     first(self) -> string = self.w
 
-print(One(20).over(n -> n + 1))
-print(Word("hello").over(s -> s.len))
+println(One(20).over(n -> n + 1))
+println(Word("hello").over(s -> s.len))
 ```
 
 ```output
@@ -2697,10 +2697,10 @@ impl WalkBack for Upto
 
 highest[W: Walk[Item: Ord]](w: W) -> Option[W::Item] = w.largest()
 
-print(Upto(0, 5).largest().unwrap())
-print(Upto(1, 5).total())
-print(Upto(0, 5).backwards().largest().unwrap())
-print(highest(Upto(3, 9)).unwrap())
+println(Upto(0, 5).largest().unwrap())
+println(Upto(1, 5).total())
+println(Upto(0, 5).backwards().largest().unwrap())
+println(highest(Upto(3, 9)).unwrap())
 ```
 
 ```output
@@ -2739,7 +2739,7 @@ impl Walk for Flags
     type Item = Flag
     next(*self) -> Option[Flag] = None
 
-print(Flags(2).largest().is_some())
+println(Flags(2).largest().is_some())
 ```
 
 ```error
@@ -2762,7 +2762,7 @@ trait Walk
 
 highest[W: Walk](w: W) -> Option[W::Item] = w.largest()
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2806,8 +2806,8 @@ impl[T] Stack[T]
 
     over(self, x: T) -> bool where Self::Item: Ord = self.top > x
 
-print(Stack(7, 1).peek_back().unwrap())
-print(Stack("b", 1).over("a"))
+println(Stack(7, 1).peek_back().unwrap())
+println(Stack("b", 1).over("a"))
 ```
 
 ```output
@@ -2836,7 +2836,7 @@ impl Walk for Flags
 impl Flags
     back_count(self) -> int where Self: WalkBack = self.left + "one"
 
-print(Flags(2).left)
+println(Flags(2).left)
 ```
 
 ```error
@@ -2853,7 +2853,7 @@ trait Walk
 
     largest(self) -> Option[Self::Item] where Self::Elem: Ord
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2893,7 +2893,7 @@ impl Walk for Upto
 
 val w: &Walk[Item = int] = Upto(0, 3)
 
-print(w.count_up())
+println(w.count_up())
 ```
 
 ```output
@@ -2932,7 +2932,7 @@ impl View for Counter
 
 draw[V: View](v: V) -> string = v.body.render()
 
-print(draw(Counter(7)))
+println(draw(Counter(7)))
 ```
 
 ```output
@@ -2976,7 +2976,7 @@ struct Box
 impl Seq for Box
     head(self) -> some Render = if self.flag then A(1) else B(2)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -2997,7 +2997,7 @@ trait Render
 
 f(x: int) -> some Render = x
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3020,7 +3020,7 @@ struct Box
 impl Seq for Box
     head(self) -> some Render = self.v
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3046,7 +3046,7 @@ impl Seq for Box
     type Item = int
     head(self) -> Self::Item = self.v
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3067,7 +3067,7 @@ struct Box
 impl Seq for Box
     head(self) -> Self::Item = self.v
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3094,7 +3094,7 @@ impl Holder for N
 
 sum[H: Holder](h: H) -> H::W = h.one() + h.one()
 
-print(sum(N(21)))
+println(sum(N(21)))
 ```
 
 ```output
@@ -3137,10 +3137,10 @@ impl Source for Word
 
 through[S: Source](s: S) -> S::Item = s.apply(x -> x)
 
-print(Count(4).apply(x -> x * 10))
-print(Word("ab").apply(s -> s.len))
-print(through(Word("cd")))
-print(Count(1).other(Count(2)))
+println(Count(4).apply(x -> x * 10))
+println(Word("ab").apply(s -> s.len))
+println(through(Word("cd")))
+println(Count(1).other(Count(2)))
 ```
 
 ```output
@@ -3173,7 +3173,7 @@ impl Source for Word
     type Item = string
     next(self) -> string = self.w
 
-print(Count(1).same(Word("a")))
+println(Count(1).same(Word("a")))
 ```
 
 ```error
@@ -3200,7 +3200,7 @@ impl Source for Word
 
 size[S: Source](s: S) -> usize = s.apply((w: string) -> w.len)
 
-print(Word("ab").apply((w: string) -> w.len))
+println(Word("ab").apply((w: string) -> w.len))
 ```
 
 ```error
@@ -3223,7 +3223,7 @@ impl Conv[int] for int
 
 twice[T: Conv[Self]](x: T) -> T = x.conv().conv()
 
-print(twice(1))
+println(twice(1))
 ```
 
 ```error
@@ -3243,7 +3243,7 @@ struct Box[T]
 impl[T] Box[T] where T: Conv[Self]
     get(self) -> T = self.v.conv()
 
-print(Box(1).get())
+println(Box(1).get())
 ```
 
 ```error
@@ -3272,7 +3272,7 @@ impl[T] Box[T] where T: Conv[T]
     get(self) -> T = self.v.conv()
     take[U: Conv[Self]](self, u: U) -> Box[T] = u.conv()
 
-print(twice(1), Box(1).get(), Box(1).take("abc").v)
+println(twice(1), Box(1).get(), Box(1).take("abc").v)
 ```
 
 ```output
@@ -3308,7 +3308,7 @@ impl B for Box
     type Item = bool
     b(self) -> Self::Item = true
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3332,7 +3332,7 @@ trait Seq
 
 look(s: &Seq) -> int = 0
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3363,7 +3363,7 @@ impl Seq for Box
     head(self) -> Self::Item = self.v
 
 show(s: &Seq[Item = int])
-    print(s.head())
+    println(s.head())
 
 show(Box(7))
 ```
@@ -3391,7 +3391,7 @@ impl Seq for Box
 named(s: &Seq[Item = int]) -> int = s.head()
 bare(s: &Seq[int]) -> int = named(s)
 
-print(bare(Box(4)))
+println(bare(Box(4)))
 ```
 
 ```output
@@ -3415,7 +3415,7 @@ impl Keyed[int] for Row
     at(self, k: int) -> Self::Item = self.v + k
 
 show(s: &Keyed[int, Item = int])
-    print(s.at(2))
+    println(s.at(2))
 
 show(Row(5))
 ```
@@ -3442,7 +3442,7 @@ impl Seq for Box
     head(self) -> Self::Item = self.v
 
 show(s: &Seq[Item = string])
-    print(s.head())
+    println(s.head())
 
 show(Box(7))
 ```
@@ -3489,8 +3489,8 @@ tripled[S: Source[Error = E], E](s: S) -> Result[int, E]
     val v = s.get()?
     Ok(v * 3)
 
-print(doubled(Box(21)).unwrap(), tripled(Box(2)).unwrap())
-print(doubled(Box(0)))
+println(doubled(Box(21)).unwrap(), tripled(Box(2)).unwrap())
+println(doubled(Box(0)))
 ```
 
 ```output
@@ -3524,7 +3524,7 @@ doubled[S: Source[Error = Fault]](s: S) -> Result[int, Fault]
     val v = s.get()?
     Ok(v * 2)
 
-print(doubled(Box(21)))
+println(doubled(Box(21)))
 ```
 
 ```error
@@ -3562,7 +3562,7 @@ impl Doubles for Box
 
 twice[T: Doubles](t: T) -> int = t.head() + t.doubled()
 
-print(twice(Box(5)))
+println(twice(Box(5)))
 ```
 
 ```output
@@ -3590,7 +3590,7 @@ impl Seq for Words
 impl Doubles for Words
     doubled(self) -> int = 2
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3641,7 +3641,7 @@ impl Scalar for D
 
 total[T: Element[Real: Places]](x: T) -> int = x.real().places() + 1
 
-print(D(1.5).describe(), total(D(2.5)))
+println(D(1.5).describe(), total(D(2.5)))
 ```
 
 ```output
@@ -3672,7 +3672,7 @@ impl Element for F
 
 impl Scalar for F
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3699,7 +3699,7 @@ impl Element for F
 
 total[T: Element[Real: Places]](x: T) -> int = x.real().places()
 
-print(total(F(1.0)))
+println(total(F(1.0)))
 ```
 
 ```error
@@ -3737,7 +3737,7 @@ impl Describe for P
 
 var p = P("P-101")
 
-print(p.describe())
+println(p.describe())
 ```
 
 ```output
@@ -3764,7 +3764,7 @@ struct P
 
 impl Describe for P
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3804,7 +3804,7 @@ trait R
 trait Both: L + R
     both(self) -> int
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3817,7 +3817,7 @@ print(1)
 trait Loop: Loop
     step(self) -> int
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3868,7 +3868,7 @@ main()
     val w: *Writer = &c
 
     w.write("abc".bytes)
-    print(c.n)
+    println(c.n)
 ```
 
 ```output
@@ -3904,7 +3904,7 @@ main()
     val n: &Named = s
     val other: &Shape = Sq(2)
 
-    print(a === n, a === s, a === other, n !== other)
+    println(a === n, a === s, a === other, n !== other)
 ```
 
 ```output
@@ -3931,7 +3931,7 @@ main()
     val s: &Shape = Sq(1)
     val p: &Plain = Plain(1)
 
-    print(s === p)
+    println(s === p)
 ```
 
 ```error
@@ -3973,7 +3973,7 @@ impl Scale for P
 
 grow(s: &Scale) -> int = 0
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -4024,9 +4024,9 @@ reach[T: Applies](x: T) -> string = x.apply(n -> s"<${n}>")
 
 val o: &Applies = N(3)
 
-print(o.tag())
-print(N(3).apply(n -> s"<${n}>"))
-print(reach(N(4)))
+println(o.tag())
+println(N(3).apply(n -> s"<${n}>"))
+println(reach(N(4)))
 ```
 
 ```output
@@ -4054,7 +4054,7 @@ impl Applies for N
 
 val o: &Applies = N(3)
 
-print(o.apply(n -> s"<${n}>"))
+println(o.apply(n -> s"<${n}>"))
 ```
 
 ```error
@@ -4125,8 +4125,8 @@ pick(wide: bool) -> &It[int]
     if wide then return Count(0, 5)
     Count(0, 3)
 
-print(pick(false).map(x -> x * 10).fold(0, (a, x) -> a + x))
-print(total(pick(true)))
+println(pick(false).map(x -> x * 10).fold(0, (a, x) -> a + x))
+println(total(pick(true)))
 ```
 
 ```output
@@ -4181,7 +4181,7 @@ impl Shape for Rect
 
 var s: *Shape = Rect(2)
 
-print(s.area())
+println(s.area())
 ```
 
 ```error
@@ -4216,7 +4216,7 @@ impl Shape for Square
 var wide = true
 var s: &Shape = if wide then Rect(2, 3) else Square(4)
 
-print(s.area())
+println(s.area())
 ```
 
 ```output
@@ -4239,7 +4239,7 @@ impl Shape for Rect
 
 var s: &Shape = Rect(2, 3)
 
-print(s.w)
+println(s.w)
 ```
 
 ```error
@@ -4270,7 +4270,7 @@ struct Lamp
     n: int
 
 impl Drop for Lamp
-    drop(self) = print("off", self.n)
+    drop(self) = println("off", self.n)
 
 impl Shape for Lamp
     area(self) -> int = self.n * 10
@@ -4280,10 +4280,10 @@ measure(s: &Shape) -> int = s.area()
 show()
     val s: &Shape = Lamp(1)
 
-    print("area", s.area(), measure(Lamp(2)))
+    println("area", s.area(), measure(Lamp(2)))
 
 show()
-print("done")
+println("done")
 ```
 
 ```output
@@ -4305,14 +4305,14 @@ struct Lamp
     n: int
 
 impl Drop for Lamp
-    drop(self) = print("off", self.n)
+    drop(self) = println("off", self.n)
 
 impl Shape for Lamp
     area(self) -> int = self.n * 10
 
 show(r: &Lamp)
     val s: &Shape = *r
-    print(s.area())
+    println(s.area())
 
 show(Lamp(1))
 ```
@@ -4376,7 +4376,7 @@ main()
         s.spawn(() -> all[0] = p.area())
         s.spawn(() -> all[1] = shared.area() + p.area()))
 
-    print(out[0], out[1])
+    println(out[0], out[1])
 ```
 
 ```output
@@ -4399,7 +4399,7 @@ main()
     var l = Label("abc")
     val p: *sync Area = &l
 
-    print(p.area())
+    println(p.area())
 ```
 
 ```error
@@ -4437,7 +4437,7 @@ main()
     scope((s) ->
         s.spawn(() -> for i in 0..<1000 do p.bump())
         s.spawn(() -> for i in 0..<1000 do p.bump()))
-    print(c.n)
+    println(c.n)
 ```
 
 ```error
@@ -4467,7 +4467,7 @@ main()
     scope((s) ->
         s.spawn(() -> for i in 0..<100000 do p.bump())
         s.spawn(() -> for i in 0..<100000 do p.bump()))
-    print(c.n.load())
+    println(c.n.load())
 ```
 
 ```output
@@ -4499,7 +4499,7 @@ main()
     val all = out[..]
 
     scope((s) -> s.spawn(() -> all[0] = a.area()))
-    print(out[0])
+    println(out[0])
 ```
 
 ```error
@@ -4576,9 +4576,9 @@ var wide = 0
 
 for x in xs
     if x.as[Rect]() is Some(r) then wide += r.w
-    if x.is[Sq]() then print("a square of", x.area())
+    if x.is[Sq]() then println("a square of", x.area())
 
-print(wide)
+println(wide)
 ```
 
 ```output
@@ -4605,7 +4605,7 @@ struct Lamp
     n: int
 
 impl Drop for Lamp
-    drop(self) = print("off", self.n)
+    drop(self) = println("off", self.n)
 
 impl Shape for Lamp
     area(self) -> int = self.n
@@ -4618,8 +4618,8 @@ main()
     val kept = xs[0].as[Lamp]()
 
     xs.clear()
-    print("cleared")
-    print(kept.unwrap().n)
+    println("cleared")
+    println(kept.unwrap().n)
 ```
 
 ```output
@@ -4646,8 +4646,8 @@ column[T](c: &Column) -> Option[&Col[T]] = c.as[Col[T]]()
 
 var c: &Column = Col[int]([1, 2, 3, 4])
 
-print(c.is[Col[int]](), c.is[Col[real]]())
-print(column[int](c).unwrap().items[2], column[real](c).is_none())
+println(c.is[Col[int]](), c.is[Col[real]]())
+println(column[int](c).unwrap().items[2], column[real](c).is_none())
 ```
 
 ```output
@@ -4670,7 +4670,7 @@ impl Shape for Rect
 
 var s: &Shape = Rect(2)
 
-print(s.as[Shape]())
+println(s.as[Shape]())
 ```
 
 ```error
@@ -4695,7 +4695,7 @@ impl Shape for Rect
 
 var s: &Shape = Rect(2)
 
-print(s.is[Circle]())
+println(s.is[Circle]())
 ```
 
 ```error
@@ -4722,9 +4722,9 @@ impl Shape for Rect
 var r = Rect(2)
 val p: *Shape = &r
 
-print(p.is[Rect]())
+println(p.is[Rect]())
 
-if p.as[Rect]() is Some(q) then print(q.w)
+if p.as[Rect]() is Some(q) then println(q.w)
 ```
 
 ```output
@@ -4753,7 +4753,7 @@ impl Shape for Rect
 
 var s: &Shape = Rect(2, 3)
 
-if s is Rect then print("yes") else print("no")
+if s is Rect then println("yes") else println("no")
 ```
 
 ```error
@@ -4784,7 +4784,7 @@ impl Shape for Sq
 
 var a: *Shape = &Rect(2)
 
-print(a::Id == Rect::Id, a::Id == Sq::Id)
+println(a::Id == Rect::Id, a::Id == Sq::Id)
 ```
 
 ```output
@@ -4822,7 +4822,7 @@ var rects = 0
 for x in xs
     if x::Id == Rect::Id then rects += 1
 
-print(rects)
+println(rects)
 ```
 
 ```output
@@ -4838,7 +4838,7 @@ struct Rect
 
 var r = Rect(2)
 
-print(r::Id)
+println(r::Id)
 ```
 
 ```error
@@ -4878,7 +4878,7 @@ var buf: [8]u8
 buf[0] = 7
 s.put(buf[0..<4])
 
-print(c.n)
+println(c.n)
 ```
 
 ```output
@@ -4952,7 +4952,7 @@ feed(t: *Taker)
 var last = Last("", 0)
 
 feed(&last)
-print(last.name, last.total)
+println(last.name, last.total)
 ```
 
 ```output
@@ -4989,7 +4989,7 @@ feed(t: *Namer, who: string)
 var first = First("")
 
 feed(&first, "ada")
-print(first.name)
+println(first.name)
 ```
 
 ```output
@@ -5048,7 +5048,7 @@ start[T: Origin]() -> T = T.origin()
 
 var n: int = start()
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -5092,7 +5092,7 @@ end Word
 impl Sized for Word
     width() -> usize = 4
 
-show[T: Sized]() = print(T.width(), T.doubled())
+show[T: Sized]() = println(T.width(), T.doubled())
 
 show[Word]()
 ```

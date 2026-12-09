@@ -82,14 +82,14 @@ main()
     var r = bytes_reader_at_most("hello".bytes, 2)
     var into: [3]u8 = [0; 3]
 
-    print(read_exact(&r, into).len)
-    print(read_all(&r).len())
+    println(read_exact(&r, into).len)
+    println(read_all(&r).len())
 
     var t = bytes_reader_at_most("hello".bytes, 1)
 
     read_all_text(&t) match
-        Ok(s) -> print(s)
-        Err(e) -> print("not text at byte", e.offset)
+        Ok(s) -> println(s)
+        Err(e) -> println("not text at byte", e.offset)
 ```
 
 ```output
@@ -168,12 +168,12 @@ var window: [4]u8
 
 var got = r.read(window)
 
-print(got.len, got[0], got[3])
+println(got.len, got[0], got[3])
 
 var more = r.read(window)
 
-print(more.len, more[0])
-print(m.failed())
+println(more.len, more[0])
+println(m.failed())
 ```
 
 ```output
@@ -244,7 +244,7 @@ var n = 0
 for line in lines(&f)
     n += 1
 
-print(n, f.failed())
+println(n, f.failed())
 ```
 
 ```output
@@ -288,7 +288,7 @@ for line in lines(&m)
     prints("]")
 
 prints("\n")
-print(m.failed(), m.at)
+println(m.failed(), m.at)
 ```
 
 ```output
@@ -312,7 +312,7 @@ import sysl.io.{lines, stdin}
 var r = stdin()
 
 for line in lines(r)
-    print(line)
+    println(line)
 ```
 
 ```error
@@ -343,7 +343,7 @@ loop could not:
 ```sysl
 import sysl.io.find_byte
 
-print(find_byte("a,b".bytes, u8(',')).unwrap(), find_byte("abc".bytes, u8('z')).is_none())
+println(find_byte("a,b".bytes, u8(',')).unwrap(), find_byte("abc".bytes, u8('z')).is_none())
 ```
 
 ```output
@@ -377,11 +377,11 @@ var r = bytes_reader(input)
 var c = lines(&r)
 
 for line in c
-    print("[", line, "]")
+    println("[", line, "]")
 
 c.error() match
-    Some(e) -> print("not UTF-8 at byte", e.offset, "of the line")
-    None -> print("all text")
+    Some(e) -> println("not UTF-8 at byte", e.offset, "of the line")
+    None -> println("all text")
 ```
 
 ```output
@@ -415,8 +415,8 @@ loop
         None -> break
         Some(line) ->
             line match
-                Ok(s) -> print("[", s, "]")
-                Err(e) -> print("not text, at byte", e.offset)
+                Ok(s) -> println("[", s, "]")
+                Err(e) -> println("not text, at byte", e.offset)
 ```
 
 `getline` is written in terms of it, so there is one place that decides where a line ends and one
@@ -456,7 +456,7 @@ impl Reader for Typed
 var keys = Typed("one\rtwo\r\nthree\n".bytes, 0)
 
 for line in console_lines(&keys)
-    print("[", line, "]")
+    println("[", line, "]")
 ```
 
 ```output
@@ -502,7 +502,7 @@ main()
         out.write(line.bytes)
         out.write("|".bytes)
 
-    print(from_utf8(out.view()).unwrap_or("?"))
+    println(from_utf8(out.view()).unwrap_or("?"))
 ```
 
 ```output
@@ -548,8 +548,8 @@ main()
     var disk = slice_at_most(storage, 3)
 
     write_all_at(&disk, 4, [0x78, 0x56, 0x34, 0x12]).unwrap()
-    print(le32(&disk, 4).unwrap() == 0x12345678)
-    print(disk.write_at(16, [1]))
+    println(le32(&disk, 4).unwrap() == 0x12345678)
+    println(disk.write_at(16, [1]))
 ```
 
 ```output
@@ -596,10 +596,10 @@ main()
     var header: [24]u8 = [0; 24]
     header[22] = 2
     var store = bytes_at(header)
-    print(channels(&store).unwrap())
+    println(channels(&store).unwrap())
 
     var short = bytes_at([1, 2, 3])
-    print(channels(&short))
+    println(channels(&short))
 ```
 
 ```output
@@ -629,9 +629,9 @@ import sysl.io.{lines, stdin}
 var r = stdin()
 
 for line in lines(&r)
-    print(line)
+    println(line)
 
-if r.failed() then print("input ended badly")
+if r.failed() then println("input ended badly")
 ```
 
 `stdin()` names the descriptor a program is started with, so a caller does not have to know it is
@@ -698,13 +698,13 @@ import sysl.time.millis
 val (r, w) = pipe().unwrap()
 var g = w
 
-print(r.readable(millis(20)))
+println(r.readable(millis(20)))
 
 g.write("hello".bytes)
 g.flush().unwrap()
 
-print(r.readable(millis(20)))
-print(g.writable(millis(0)))
+println(r.readable(millis(20)))
+println(g.writable(millis(0)))
 ```
 
 ```output
@@ -736,7 +736,7 @@ cannot name the filesystem's error without the two modules depending on each oth
 import sysl.io.wait.{Readable, ready}
 import sysl.time.millis
 
-print(ready(0, Readable, millis(0)).is_ok())
+println(ready(0, Readable, millis(0)).is_ok())
 ```
 
 ```error

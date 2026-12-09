@@ -17,9 +17,9 @@ import sysl.math.rational.ratio
 val third = ratio(1, 3)
 val sixth = ratio(1, 6)
 
-print((third + sixth).to_string())
-print(ratio(6, -4).to_string(), ratio(10, 5))
-print(third < sixth, third * ratio(3, 1) == ratio(1, 1))
+println((third + sixth).to_string())
+println(ratio(6, -4).to_string(), ratio(10, 5))
+println(third < sixth, third * ratio(3, 1) == ratio(1, 1))
 ```
 
 ```output
@@ -47,8 +47,8 @@ and otherwise exactly what `of` does:
 import sysl.math.bigint.from_int
 import sysl.math.rational.checked_of
 
-print(checked_of(from_int(1), from_int(0)).is_none())
-print(checked_of(from_int(6), from_int(-4)).unwrap())
+println(checked_of(from_int(1), from_int(0)).is_none())
+println(checked_of(from_int(6), from_int(-4)).unwrap())
 ```
 
 ```output
@@ -70,8 +70,8 @@ import sysl.math.rational.{ceil, floor, ratio, trunc}
 
 val x = ratio(-7, 2)
 
-print(floor(x), ceil(x), trunc(x))
-print(x.numerator().to_string(), x.denominator().to_string())
+println(floor(x), ceil(x), trunc(x))
+println(x.numerator().to_string(), x.denominator().to_string())
 ```
 
 ```output
@@ -89,9 +89,9 @@ as it. `0.1` is not a tenth, and this module says so:
 import sysl.math.Float
 import sysl.math.rational.{cmp_real, eq_real, from_real, lt_real, ratio}
 
-print(from_real(0.1).unwrap())
-print(cmp_real(ratio(1, 10), 0.1), lt_real(ratio(1, 10), 0.1))
-print(eq_real(ratio(1, 2), 0.5), cmp_real(ratio(1, 2), real.nan()))
+println(from_real(0.1).unwrap())
+println(cmp_real(ratio(1, 10), 0.1), lt_real(ratio(1, 10), 0.1))
+println(eq_real(ratio(1, 2), 0.5), cmp_real(ratio(1, 2), real.nan()))
 ```
 
 ```output
@@ -118,11 +118,11 @@ finite `real` the answer is an infinity.
 import sysl.math.bigint.{add, from_int, shl}
 import sysl.math.rational.{from_big, ratio, to_real}
 
-print(f"${to_real(ratio(1, 3))}%.17g")
+println(f"${to_real(ratio(1, 3))}%.17g")
 
 val odd = add(shl(from_int(1), 53), from_int(1))
 
-print(f"${to_real(from_big(odd))}%.17g")
+println(f"${to_real(from_big(odd))}%.17g")
 ```
 
 ```output

@@ -18,12 +18,12 @@ import sysl.fenv.*
 sums(x: f32, y: f32)
     for r in [NearestEven, Upward, Downward, TowardZero]
         set_rounding(r)
-        print(f"${(x + y).bits()}%08x")
+        println(f"${(x + y).bits()}%08x")
 
     set_rounding(NearestEven)
 
 sums(1.0f32, f32.from_bits(0x33800000))
-print(rounding() == NearestEven)
+println(rounding() == NearestEven)
 ```
 
 ```output
@@ -74,8 +74,8 @@ sweep(one: f64) -> FpFlags
     f
 
 val f = sweep(1.0)
-print(f.overflow, f.inexact, f.invalid, f.divide_by_zero, f.underflow)
-print(flags().any())
+println(f.overflow, f.inexact, f.invalid, f.divide_by_zero, f.underflow)
+println(flags().any())
 ```
 
 ```output
@@ -91,7 +91,7 @@ import sysl.fenv.*
 @strict_fp
 third(x: f64) -> u64 = with_rounding(Upward, () -> x / 3.0).bits()
 
-print(f"${third(1.0)}%016x", rounding() == NearestEven)
+println(f"${third(1.0)}%016x", rounding() == NearestEven)
 ```
 
 ```output
@@ -121,7 +121,7 @@ halved(x: f32) -> (u32, u32)
     (plain, flushed)
 
 val (plain, flushed) = halved(f32.from_bits(0x00800000))
-print(f"$plain%08x $flushed%08x")
+println(f"$plain%08x $flushed%08x")
 ```
 
 ```output
@@ -170,7 +170,7 @@ summed(tiny: f32, small: f32) -> string
     val exact = (tiny + small).bits()
     f"$flushed%08x $raised, $exact%08x ${input_denormal()}"
 
-print(summed(f32.from_bits(1), f32.from_bits(0x00800000)))
+println(summed(f32.from_bits(1), f32.from_bits(0x00800000)))
 ```
 
 ```output
@@ -215,7 +215,7 @@ widened(h: f16) -> string
     set_alternative_half_precision(false)
     f"$ieee%08x $alternative%08x $on"
 
-print(widened(f16.from_bits(0x7c00)))
+println(widened(f16.from_bits(0x7c00)))
 ```
 
 ```output

@@ -387,7 +387,7 @@ var m: Map[int, int] = map()
 var n = m
 
 n.put(1, 10)
-print(m.len(), m.get(1).unwrap_or(0))      // 1 10
+println(m.len(), m.get(1).unwrap_or(0))      // 1 10
 ```
 
 **It has no zero value**, the table it names having to exist, so a declaration says where its map

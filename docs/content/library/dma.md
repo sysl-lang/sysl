@@ -26,8 +26,8 @@ val r = dma.adopt(as_mut_ptr(frames[..]), 0x4100_0000, 4096)
 val header = r.part(0, 16)
 val data = r.part(512, 512)
 
-print(r.len(), header.len(), data.len())
-print(f"${header.bus()}%x ${data.bus()}%x")
+println(r.len(), header.len(), data.len())
+println(f"${header.bus()}%x ${data.bus()}%x")
 ```
 
 ```output
@@ -63,7 +63,7 @@ import sysl.dma
 var buf: [512]u8 = [0; 512]
 val r = dma.Region(&buf[0], 0, 512, false)
 
-print(r.len())
+println(r.len())
 ```
 
 ```error
@@ -77,7 +77,7 @@ been handed over as a physical address that is not memory at all is refused at t
 import sysl.dma
 
 read_sector(n: u64, into: dma.Region)
-    print(n, into.len())
+    println(n, into.len())
 
 var buf: [512]u8 = [0; 512]
 read_sector(1, buf[..])
@@ -118,7 +118,7 @@ val req: *Request = r.at(64)
 
 req.sector = 7
 
-print(f"${r.bus_of(req)}%x ${r.bus_of(&req.sector)}%x")
+println(f"${r.bus_of(req)}%x ${r.bus_of(&req.sector)}%x")
 ```
 
 ```output
@@ -199,7 +199,7 @@ queue_memory[S: Source](src: *S) -> Option[dma.Region] = src.take(2048)
 var store: [4096]u8 = [0; 4096]
 var arena = Arena(as_mut_ptr(store[..]), 4096, false)
 
-print(queue_memory(&arena).is_some(), queue_memory(&arena).is_some())
+println(queue_memory(&arena).is_some(), queue_memory(&arena).is_some())
 ```
 
 ```output

@@ -40,8 +40,8 @@ import sysl.math.{Float, Bits, min, pi}
 var two = 2.0
 var u = 0b1011u8
 
-print(two.sqrt(), pi, min(3, 7))
-print(u.count_ones(), u.rotate_left(1))
+println(two.sqrt(), pi, min(3, 7))
+println(u.count_ones(), u.rotate_left(1))
 ```
 
 ```output
@@ -54,8 +54,8 @@ print(u.count_ones(), u.rotate_left(1))
 ```sysl
 import sysl.math.{pi, tau, e, sqrt2, ln2, ln10}
 
-print(pi, tau, e)
-print(sqrt2, ln2, ln10)
+println(pi, tau, e)
+println(sqrt2, ln2, ln10)
 ```
 
 ```output
@@ -192,8 +192,8 @@ import sysl.math.Float
 var h: f16 = 9
 var b: bf16 = 9
 
-print(h.sqrt(), b.sqrt())
-print(real(f16.max_value()), real(bf16.epsilon()))
+println(h.sqrt(), b.sqrt())
+println(real(f16.max_value()), real(bf16.epsilon()))
 ```
 
 ```output
@@ -216,11 +216,11 @@ var hundred = 100.0
 var eightyone = 81.0
 var quarter = tau / 4
 
-print(two.sqrt(), eight.cbrt())
-print(e.ln(), two.exp2())
-print(hundred.log10(), eight.log2(), eightyone.log(three))
-print(two.pow(10), three.hypot(4))
-print(quarter.sin(), quarter.cos())
+println(two.sqrt(), eight.cbrt())
+println(e.ln(), two.exp2())
+println(hundred.log10(), eight.log2(), eightyone.log(three))
+println(two.pow(10), three.hypot(4))
+println(quarter.sin(), quarter.cos())
 ```
 
 ```output
@@ -261,9 +261,9 @@ import sysl.math.Float
 var tiny = 1.0e-10
 var minus_one = -1.0
 
-print(tiny.exp() - 1.0 == tiny.expm1(), (1.0 + tiny).ln() == tiny.ln1p())
-print((tiny.expm1() / tiny - 1.0).abs() < 1.0e-9, (tiny.ln1p() / tiny - 1.0).abs() < 1.0e-9)
-print(minus_one.ln1p(), (minus_one - 1.0).ln1p().is_nan())
+println(tiny.exp() - 1.0 == tiny.expm1(), (1.0 + tiny).ln() == tiny.ln1p())
+println((tiny.expm1() / tiny - 1.0).abs() < 1.0e-9, (tiny.ln1p() / tiny - 1.0).abs() < 1.0e-9)
+println(minus_one.ln1p(), (minus_one - 1.0).ln1p().is_nan())
 ```
 
 ```output
@@ -286,12 +286,12 @@ var zero = 0.0
 var ten = 10.0
 var one = 1.0
 
-print(half.floor(), half.ceil(), half.round(), neg.trunc())
-print(neg.abs(), three.copysign(-1))
-print(seven.fmod(2))
-print(four.recip(), three.square(), zero.lerp(ten, 0.25))
-print(one.atan2(one).to_degrees())
-print(neg.signum(), zero.signum())
+println(half.floor(), half.ceil(), half.round(), neg.trunc())
+println(neg.abs(), three.copysign(-1))
+println(seven.fmod(2))
+println(four.recip(), three.square(), zero.lerp(ten, 0.25))
+println(one.atan2(one).to_degrees())
+println(neg.signum(), zero.signum())
 ```
 
 ```output
@@ -330,8 +330,8 @@ var half = 2.5
 var tie = 3.5
 var neg = -2.5
 
-print(half.round(), half.round_even(), half.nearbyint(), half.rint())
-print(tie.round_even(), neg.nearbyint(), f32(neg).rint())
+println(half.round(), half.round_even(), half.nearbyint(), half.rint())
+println(tie.round_even(), neg.nearbyint(), f32(neg).rint())
 ```
 
 ```output
@@ -349,8 +349,8 @@ import sysl.math.Float
 var one = 1.0
 val hole = 0.0 / 0.0
 
-print(hole.max_num(one), one.max_num(hole), one.min_num(-one))
-print((hole < one) == (one < hole), hole.max_num(hole).is_nan())
+println(hole.max_num(one), one.max_num(hole), one.min_num(-one))
+println((hole < one) == (one < hole), hole.max_num(hole).is_nan())
 ```
 
 ```output
@@ -368,8 +368,8 @@ float is not, and refuse one (below).
 val a: f64 = 1.0
 val hole = 0.0 / 0.0
 
-print(a.max(2.0), a.min(2.0), a.clamp(2.0, 3.0))
-print(hole.max(a), a.min(hole), hole.clamp(0.0, 1.0).is_nan())
+println(a.max(2.0), a.min(2.0), a.clamp(2.0, 3.0))
+println(hole.max(a), a.min(hole), hole.clamp(0.0, 1.0).is_nan())
 ```
 
 ```output
@@ -390,8 +390,8 @@ import sysl.math.Float
 var one = 1.0
 val hole = 0.0 / 0.0
 
-print(hole.maximum(one).is_nan(), one.minimum(hole).is_nan(), one.maximum(2.0))
-print(1.0 / (-0.0).maximum(0.0), 1.0 / 0.0.minimum(-0.0))
+println(hole.maximum(one).is_nan(), one.minimum(hole).is_nan(), one.maximum(2.0))
+println(1.0 / (-0.0).maximum(0.0), 1.0 / 0.0.minimum(-0.0))
 ```
 
 ```output
@@ -427,9 +427,9 @@ var below = 0.5
 var outside = 2.0
 var neg = -3.0
 
-print(one.sinh(), one.cosh(), one.tanh())
-print(one.sinh().asinh(), two.cosh().acosh(), half.tanh().atanh())
-print(neg.asinh(), below.acosh().is_nan(), outside.atanh().is_nan())
+println(one.sinh(), one.cosh(), one.tanh())
+println(one.sinh().asinh(), two.cosh().acosh(), half.tanh().atanh())
+println(neg.asinh(), below.acosh().is_nan(), outside.atanh().is_nan())
 ```
 
 ```output
@@ -455,8 +455,8 @@ import sysl.math.Float
 
 var f: f32 = 2
 
-print(real.epsilon(), real.max_value())
-print(f.sqrt(), f32.pi(), f32.epsilon())
+println(real.epsilon(), real.max_value())
+println(f.sqrt(), f32.pi(), f32.epsilon())
 ```
 
 ```output
@@ -512,8 +512,8 @@ import sysl.math.{Float, infinity, nan}
 
 var one = 1.0
 
-print(nan().is_nan(), infinity().is_infinite(), one.is_finite())
-print(nan() < one, nan() >= one, nan().min(one), one.min(nan()))
+println(nan().is_nan(), infinity().is_infinite(), one.is_finite())
+println(nan() < one, nan() >= one, nan().min(one), one.min(nan()))
 ```
 
 ```output
@@ -542,8 +542,8 @@ import sysl.slices.sort_by
 var xs = [3.0, -0.0, nan(), -1.0, 0.0]
 
 sort_by(xs[..], (a, b) -> a.total_lt(b))
-print(xs)
-print((-0.0).total_lt(0.0), 0.0.total_lt(-0.0))
+println(xs)
+println((-0.0).total_lt(0.0), 0.0.total_lt(-0.0))
 ```
 
 ```output
@@ -567,8 +567,8 @@ exactly:
 val x = 1.0 + 2.0.pow(-27.0)
 val p = x * x
 
-print(f"${x.mul_add(x, -1.0).bits()}%016x")
-print(x.mul_add(x, -p) == 2.0.pow(-54.0))
+println(f"${x.mul_add(x, -1.0).bits()}%016x")
+println(x.mul_add(x, -p) == 2.0.pow(-54.0))
 ```
 
 ```output
@@ -610,7 +610,7 @@ tangent](/reference/vectors/#the-exponential-and-the-hyperbolic-tangent) has the
 ```sysl
 val x: <2>f64 = [1.0, -0.5]
 
-print(x.exp()[0], x.tanh()[1])
+println(x.exp()[0], x.tanh()[1])
 ```
 
 ```output
@@ -627,10 +627,10 @@ import sysl.math.{min, max, clamp}
 
 var half = 2.5
 
-print(min(3, 7), max(3, 7), clamp(12, 0, 10))
-print(min("b", "a"), half.max(1.5))
-print(clamp(-5, 0, 10), clamp(5, 0, 10))
-print(min((1, 2), (1, 3)))
+println(min(3, 7), max(3, 7), clamp(12, 0, 10))
+println(min("b", "a"), half.max(1.5))
+println(clamp(-5, 0, 10), clamp(5, 0, 10))
+println(min((1, 2), (1, 3)))
 ```
 
 ```output
@@ -651,7 +651,7 @@ which is the second line's `half.max(1.5)`:
 ```sysl
 import sysl.math.max
 
-print(max(2.5, 1.5))
+println(max(2.5, 1.5))
 ```
 
 ```error
@@ -689,9 +689,9 @@ val a: u8 = 200
 val b: i8 = -128
 val wide: u256 = 1 << 200
 
-print(a.max(100), a.min(100), a.clamp(0, 150))
-print(b.max(-1), b.clamp(-50, 50))
-print(wide.max(1) == wide, wide.clamp(0, 9))
+println(a.max(100), a.min(100), a.clamp(0, 150))
+println(b.max(-1), b.clamp(-50, 50))
+println(wide.max(1) == wide, wide.clamp(0, 9))
 ```
 
 ```output
@@ -703,7 +703,7 @@ true 9
 ```sysl
 top[T: Integer](a: T, b: T, c: T) -> T = a.max(b).max(c)
 
-print(top(u8(1), 9, 4), top(i512(-1), -9, -4))
+println(top(u8(1), 9, 4), top(i512(-1), -9, -4))
 ```
 
 ```output
@@ -724,9 +724,9 @@ against a written-down number needs a tolerance rather than an equality:
 ```sysl
 import sysl.math.{approx_eq, approx_eq_rel, nan, infinity, Float}
 
-print(approx_eq(0.1 + 0.2, 0.3, 1e-12), approx_eq(1.0, 1.5, 0.1))
-print(approx_eq(infinity(), infinity(), 0), approx_eq(nan(), nan(), 1))
-print(approx_eq_rel(1e18, 1e18 + 1000, 1e-6), approx_eq_rel(1.0, 1.5, 1e-6))
+println(approx_eq(0.1 + 0.2, 0.3, 1e-12), approx_eq(1.0, 1.5, 0.1))
+println(approx_eq(infinity(), infinity(), 0), approx_eq(nan(), nan(), 1))
+println(approx_eq_rel(1e18, 1e18 + 1000, 1e-6), approx_eq_rel(1.0, 1.5, 1e-6))
 ```
 
 ```output
@@ -754,7 +754,7 @@ import sysl.math.assert_approx_eq
 
 assert_approx_eq(0.1 + 0.2, 0.3, 1e-12)
 assert_approx_eq(0.1 + 0.2, 0.3, 1e-12, "the sum")
-print("both held")
+println("both held")
 ```
 
 ```output
@@ -773,7 +773,7 @@ Mixing types is refused, as everywhere else in the language:
 ```sysl
 import sysl.math.min
 
-print(min(1, 2.0))
+println(min(1, 2.0))
 ```
 
 ```error
@@ -794,10 +794,10 @@ they answer the same on a freestanding target as on a hosted one.
 import sysl.math.{nextafter, ulp, infinity, nan, Float}
 
 val up = nextafter(1.0, 2)
-print(up > 1, up - 1 == ulp(1.0), nextafter(up, 0) == 1)
-print(nextafter(0.0, 1) > 0, nextafter(2.0, 2) == 2)
-print(nextafter(1.7976931348623157e308, infinity()) == infinity(), ulp(infinity()) == infinity())
-print(nextafter(nan(), 1).is_nan(), ulp(nan()).is_nan())
+println(up > 1, up - 1 == ulp(1.0), nextafter(up, 0) == 1)
+println(nextafter(0.0, 1) > 0, nextafter(2.0, 2) == 2)
+println(nextafter(1.7976931348623157e308, infinity()) == infinity(), ulp(infinity()) == infinity())
+println(nextafter(nan(), 1).is_nan(), ulp(nan()).is_nan())
 ```
 
 ```output
@@ -838,11 +838,11 @@ is negative infinity, `erf` of an infinity is `±1`.
 ```sysl
 import sysl.math.{erf, erfc, tgamma, lgamma_sign, jn, ilogb, scalbln, infinity}
 
-print(erf(1.0) > 0.8427 && erf(1.0) < 0.8428, erf(infinity()) == 1)
-print(tgamma(5.0), tgamma(0.0) == infinity(), tgamma(-1.0).is_nan())
+println(erf(1.0) > 0.8427 && erf(1.0) < 0.8428, erf(infinity()) == 1)
+println(tgamma(5.0), tgamma(0.0) == infinity(), tgamma(-1.0).is_nan())
 val (lg, sign) = lgamma_sign(-0.5)
-print(lg > 1.265 && lg < 1.266, sign)
-print(jn(2, 0.0), ilogb(8.0), scalbln(1.0, 10))
+println(lg > 1.265 && lg < 1.266, sign)
+println(jn(2, 0.0), ilogb(8.0), scalbln(1.0, 10))
 ```
 
 ```output
@@ -900,7 +900,7 @@ import sysl.math.pi
 
 var x = 2.0
 
-print(pi, x.sqrt())
+println(pi, x.sqrt())
 ```
 
 ```output
@@ -915,7 +915,7 @@ import sysl.math.Signed
 
 var u = 5u8
 
-print(u.abs())
+println(u.abs())
 ```
 
 ```error
@@ -932,9 +932,9 @@ var z = 0
 var m = -2147483647 - 1
 var big: i128 = -170141183460469231731687303715884105727
 
-print(n.abs(), n.signum(), z.signum())
-print(m.abs())
-print(big.abs(), big.signum())
+println(n.abs(), n.signum(), z.signum())
+println(m.abs())
+println(big.abs(), big.signum())
 ```
 
 ```output
@@ -961,14 +961,14 @@ var zero8 = 0u8
 var all8 = 255u8
 var wide: u32 = 1
 
-print(u.count_ones(), u.count_zeros())
-print(u.leading_zeros(), u.trailing_zeros())
-print(u.leading_ones(), u.trailing_ones())
-print(u.reverse_bits(), u.rotate_left(1), u.rotate_right(1))
-print(zero8.leading_zeros(), zero8.trailing_zeros())
-print(all8.leading_ones(), all8.count_zeros())
-print(wide.leading_zeros(), wide.rotate_right(1))
-print(u8.width(), u32.width(), i64.width())
+println(u.count_ones(), u.count_zeros())
+println(u.leading_zeros(), u.trailing_zeros())
+println(u.leading_ones(), u.trailing_ones())
+println(u.reverse_bits(), u.rotate_left(1), u.rotate_right(1))
+println(zero8.leading_zeros(), zero8.trailing_zeros())
+println(all8.leading_ones(), all8.count_zeros())
+println(wide.leading_zeros(), wide.rotate_right(1))
+println(u8.width(), u32.width(), i64.width())
 ```
 
 ```output
@@ -994,7 +994,7 @@ import sysl.math.Bits
 
 low[T: Bits + Shr](v: T, n: u32) -> T = v.reverse_bits() >> T(T.width() - n)
 
-print(low(0b001u8, 3), low(0b001u32, 3))
+println(low(0b001u8, 3), low(0b001u32, 3))
 ```
 
 ```output
@@ -1043,7 +1043,7 @@ import sysl.math.Bits
 
 var w: u12 = 7
 
-print(w.swap_bytes())
+println(w.swap_bytes())
 ```
 
 ```error
@@ -1067,8 +1067,8 @@ import sysl.math.ByteOrder
 val n: u32 = 0x11223344
 val w: u24 = 0x010203
 
-print(n.swap_bytes() == 0x44332211, w.swap_bytes() == 0x030201, u8(7).swap_bytes())
-print(n.to_be() == n.swap_bytes(), n.to_le() == n, n.to_be().from_be() == n)
+println(n.swap_bytes() == 0x44332211, w.swap_bytes() == 0x030201, u8(7).swap_bytes())
+println(n.to_be() == n.swap_bytes(), n.to_le() == n, n.to_be().from_be() == n)
 ```
 
 ```output
@@ -1105,7 +1105,7 @@ import sysl.math.ByteOrder
 
 const PORT = 0x0035u16.to_be()
 
-print(PORT)
+println(PORT)
 ```
 
 ```output
@@ -1139,8 +1139,8 @@ import sysl.math.complex.Complex
 var narrow: f32 = (-7.5f32).magnitude()
 var wide: real = Complex(3.0, 4.0).magnitude()
 
-print((-9).magnitude(), 200u8.magnitude())
-print(narrow, wide)
+println((-9).magnitude(), 200u8.magnitude())
+println(narrow, wide)
 ```
 
 ```output
@@ -1165,7 +1165,7 @@ largest[T: Magnitude](xs: []const T) -> T::Size
 
     best
 
-print(largest([3.0, -40.0, 7.0]), largest([3, -40, 7]))
+println(largest([3.0, -40.0, 7.0]), largest([3, -40, 7]))
 ```
 
 ```output
@@ -1190,7 +1190,7 @@ size(x: &Magnitude[real]) -> real = x.magnitude()
 
 var scalar = -7.5
 
-print(size(scalar), size(Complex(3.0, 4.0)))
+println(size(scalar), size(Complex(3.0, 4.0)))
 ```
 
 ```output
@@ -1224,7 +1224,7 @@ import sysl.math.Signed
 
 var edge: i8 = -128
 
-print(edge.magnitude(), edge.abs())
+println(edge.magnitude(), edge.abs())
 ```
 
 ```output
@@ -1248,7 +1248,7 @@ impl[T: Integer + Zero] Sized for T
     type Size = T
     extent(self) -> Self::Size = self
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1269,7 +1269,7 @@ impl[T: Integer + Zero] Sized for T
     type Extent = T
     extent(self) -> Self::Extent = self
 
-print(7.extent(), 200u8.extent())
+println(7.extent(), 200u8.extent())
 ```
 
 ```output
@@ -1292,10 +1292,10 @@ div_floor(a, b)              mod_floor(a, b)
 
 import sysl.math.{pow, gcd, lcm, is_power_of_two, next_power_of_two}
 
-print(pow(2, 10), pow(3, 0))
-print(gcd(12, 18), lcm(4, 6), lcm(21, 6))
-print(is_power_of_two(8), is_power_of_two(0))
-print(next_power_of_two(17).unwrap_or(-1))
+println(pow(2, 10), pow(3, 0))
+println(gcd(12, 18), lcm(4, 6), lcm(21, 6))
+println(is_power_of_two(8), is_power_of_two(0))
+println(next_power_of_two(17).unwrap_or(-1))
 ```
 
 ```output
@@ -1338,7 +1338,7 @@ When one is not, the bound is what says so, by name:
 ```sysl
 import sysl.math.is_power_of_two
 
-print(is_power_of_two(8.0))
+println(is_power_of_two(8.0))
 ```
 
 ```error
@@ -1351,7 +1351,7 @@ not by importing the module:
 ```sysl
 import sysl.math.pi
 
-print(gcd(12, 18), pi)
+println(gcd(12, 18), pi)
 ```
 
 ```error
@@ -1366,8 +1366,8 @@ undefined function 'gcd'
 
 import sysl.math.pow
 
-print(pow(2, 10), pow(-3, 3))
-print(pow(2, 64))
+println(pow(2, 10), pow(-3, 3))
+println(pow(2, 64))
 ```
 
 ```output trap
@@ -1385,7 +1385,7 @@ exponent has no answer among the integers, and saying so in the type is better t
 ```sysl
 import sysl.math.pow
 
-print(pow(2, -1))
+println(pow(2, -1))
 ```
 
 ```error
@@ -1407,8 +1407,8 @@ repeated squaring:
 ```sysl
 import sysl.math.pow
 
-print(pow(2.0, 10))
-print(pow(1.5f32, 2))
+println(pow(2.0, 10))
+println(pow(1.5f32, 2))
 ```
 
 ```output
@@ -1449,14 +1449,14 @@ val most: long = 9223372036854775807
 val least: long = -9223372036854775807 - 1
 val root: long = 3037000499
 
-print(checked_add(most, -1).expect("it fits"))
-print(checked_add(most, 1).is_none())
-print(checked_mul(root, root).expect("it fits"), checked_mul(root + 1, root + 1).is_none())
+println(checked_add(most, -1).expect("it fits"))
+println(checked_add(most, 1).is_none())
+println(checked_mul(root, root).expect("it fits"), checked_mul(root + 1, root + 1).is_none())
 
 val (wrapped, overflowed) = overflowing_add(most, 1)
 
-print(wrapped, overflowed)
-print(overflowing_mul(least, -1).1)
+println(wrapped, overflowed)
+println(overflowing_mul(least, -1).1)
 ```
 
 ```output
@@ -1492,9 +1492,9 @@ The width is the type's, so the same body serves every signed width — `checked
 
 import sysl.math.{gcd, lcm}
 
-print(gcd(12, 18), gcd(-12, 18), gcd(12, -18), gcd(-12, -18))
-print(gcd(7, 0), gcd(0, 7), gcd(12u8, 18u8))
-print(lcm(4, 6), lcm(0, 5), lcm(21, 6))
+println(gcd(12, 18), gcd(-12, 18), gcd(12, -18), gcd(-12, -18))
+println(gcd(7, 0), gcd(0, 7), gcd(12u8, 18u8))
+println(lcm(4, 6), lcm(0, 5), lcm(21, 6))
 ```
 
 ```output
@@ -1534,8 +1534,8 @@ show()
     val q, r = divmod(17, 5)
     val nq, nr = divmod(-17, 5)
 
-    print(q, r)
-    print(nq, nr)
+    println(q, r)
+    println(nq, nr)
 
 show()
 ```
@@ -1561,7 +1561,7 @@ import sysl.math.divmod
 
 val q, r = divmod(17, 5)
 
-print(q, r)
+println(q, r)
 ```
 
 ```output
@@ -1576,9 +1576,9 @@ import sysl.math.divmod
 
 static val q, r = divmod(17, 5)
 
-show() = print(q * 5 + r)
+show() = println(q * 5 + r)
 
-print(q, r)
+println(q, r)
 show()
 ```
 
@@ -1596,13 +1596,13 @@ show()
 import sysl.math.{div_floor, mod_floor}
 
 show()
-    print(-7 / 2, -7 % 2)
-    print(div_floor(-7, 2), mod_floor(-7, 2))
-    print(div_floor(7, -2), mod_floor(7, -2))
+    println(-7 / 2, -7 % 2)
+    println(div_floor(-7, 2), mod_floor(-7, 2))
+    println(div_floor(7, -2), mod_floor(7, -2))
 
     val day = mod_floor(-1, 7)
 
-    print(day)
+    println(day)
 
 show()
 ```
@@ -1631,12 +1631,12 @@ one signed overflow `MIN / -1`.
 
 import sysl.math.{is_power_of_two, next_power_of_two}
 
-print(is_power_of_two(8), is_power_of_two(0), is_power_of_two(-8), is_power_of_two(1))
-print(is_power_of_two(-128i8), is_power_of_two(128u8))
-print(next_power_of_two(17).unwrap_or(-1), next_power_of_two(16).unwrap_or(-1))
-print(next_power_of_two(0).unwrap_or(-1), next_power_of_two(-5).unwrap_or(-1))
-print(next_power_of_two(200u8).is_some(), next_power_of_two(128u8).unwrap_or(0u8))
-print(next_power_of_two(100i8).is_some(), next_power_of_two(60i8).unwrap_or(0i8))
+println(is_power_of_two(8), is_power_of_two(0), is_power_of_two(-8), is_power_of_two(1))
+println(is_power_of_two(-128i8), is_power_of_two(128u8))
+println(next_power_of_two(17).unwrap_or(-1), next_power_of_two(16).unwrap_or(-1))
+println(next_power_of_two(0).unwrap_or(-1), next_power_of_two(-5).unwrap_or(-1))
+println(next_power_of_two(200u8).is_some(), next_power_of_two(128u8).unwrap_or(0u8))
+println(next_power_of_two(100i8).is_some(), next_power_of_two(60i8).unwrap_or(0i8))
 ```
 
 ```output

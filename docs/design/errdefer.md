@@ -31,15 +31,15 @@ build(ok: bool) -> Result[int, string]
     val f = step(true)?
     var done = false
 
-    defer if !done then print("undo", f)
+    defer if !done then println("undo", f)
 
     step(ok)?
     done = true
     Ok(f)
 
 main()
-    print(build(true))
-    print(build(false))
+    println(build(true))
+    println(build(false))
 ```
 
 ```output
@@ -75,7 +75,7 @@ The probe in § 1, rewritten; it would print the same three lines:
 ```sysl
 build(ok: bool) -> Result[int, string]
     val f = step(true)?
-    errdefer print("undo", f)
+    errdefer println("undo", f)
 
     step(ok)?
     Ok(f)

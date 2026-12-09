@@ -18,7 +18,7 @@ import sysl.threads.spawn
 
 var a = Atomic(0)
 
-print(a.load())
+println(a.load())
 ```
 
 ```error
@@ -79,7 +79,7 @@ var t = spawn(&square, &job).unwrap()
 
 t.join()
 
-print(job.input, job.output)
+println(job.input, job.output)
 ```
 
 ```output
@@ -102,7 +102,7 @@ import sysl.threads.*
 var counter = Atomic(0)
 var c = spawn(a -> a.add(1), &counter)
 
-print(c.is_some())
+println(c.is_some())
 ```
 
 ```error
@@ -118,7 +118,7 @@ import sysl.threads.*
 var counter = Atomic(0)
 var c = spawn((a: *Atomic[i32]) -> a.add(1), &counter)
 
-print(c.is_some())
+println(c.is_some())
 ```
 
 ```error
@@ -141,7 +141,7 @@ otherwise have had to invent is one the *body's* own signature already gave:
 import sysl.threads.*
 
 quiet(state: *int)
-    print("nothing to read")
+    println("nothing to read")
 
 spawn(&quiet, null).unwrap().join()
 ```
@@ -192,7 +192,7 @@ var n = 21
 
 spawn_on(stack[..], &shout, &n).unwrap().join()
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -237,7 +237,7 @@ twice() -> int
     spawn(&double, &n).unwrap().join()
     n
 
-print(twice())
+println(twice())
 ```
 
 ```error
@@ -256,7 +256,7 @@ twice() -> int
     scope((s) -> s.spawn(() -> *p *= 2))
     n
 
-print(twice())
+println(twice())
 ```
 
 ```output
@@ -273,12 +273,12 @@ struct State
     cell: &Cell
 
 look(s: *State)
-    print(s.cell.n)
+    println(s.cell.n)
 
 var c: &Cell = Cell(1)
 var st = State(c)
 
-print(spawn(&look, &st).is_some())
+println(spawn(&look, &st).is_some())
 ```
 
 ```error
@@ -307,8 +307,8 @@ var t2 = spawn(&bump, &counter).unwrap()
 var j1 = t1.join()
 var j2 = t2.join()
 
-print(j1, j2)
-print(counter.load())
+println(j1, j2)
+println(counter.load())
 ```
 
 ```output
@@ -339,7 +339,7 @@ var s2 = spawn(&add_up, &sh).unwrap()
 s1.join()
 s2.join()
 
-print(sh.total)
+println(sh.total)
 ```
 
 ```output
@@ -362,7 +362,7 @@ var r2 = spawn(&racy, &n).unwrap()
 r1.join()
 r2.join()
 
-print(n)
+println(n)
 ```
 
 That program is a data race by definition: two threads, one word, no synchronization. **On the run
@@ -384,7 +384,7 @@ import sysl.threads.*
 
 var m = Mutex.new(7)
 
-print(m.inner)
+println(m.inner)
 ```
 
 ```error
@@ -404,7 +404,7 @@ import sysl.threads.*
 
 var built: Mutex[int] = Mutex(Guarded.new(SleepLock.new(), 5))
 
-built.with((p) -> print(*p))
+built.with((p) -> println(*p))
 ```
 
 ```error
@@ -430,7 +430,7 @@ var a2 = spawn(&inc, &mx).unwrap()
 a1.join()
 a2.join()
 
-print(mx.with((n) -> *n))
+println(mx.with((n) -> *n))
 ```
 
 ```output
@@ -452,7 +452,7 @@ static var kept: *int = &spare
 var m = Mutex.new(1)
 
 m.with((n) -> kept = n)
-print(*kept)
+println(*kept)
 ```
 
 ```error
@@ -474,8 +474,8 @@ import sysl.threads.*
 var q = Mutex.new(5)
 val qp = &q
 
-print(q.try_with((v) -> *v).unwrap())
-print(q.with((v) -> qp.try_with((w) -> *w).is_none()))
+println(q.try_with((v) -> *v).unwrap())
+println(q.with((v) -> qp.try_with((w) -> *w).is_none()))
 ```
 
 ```output
@@ -502,10 +502,10 @@ m.unlock_raw()
 
 var g = m.try_lock_raw()
 
-print(g.is_some(), m.try_lock_raw().is_none())
+println(g.is_some(), m.try_lock_raw().is_none())
 
 m.unlock_raw()
-print(m.with((v) -> *v))
+println(m.with((v) -> *v))
 ```
 
 ```output
@@ -544,9 +544,9 @@ import sysl.threads.*
 
 var l = SleepLock.new()
 
-print(l.try_lock(), l.try_lock())
+println(l.try_lock(), l.try_lock())
 l.unlock()
-print(l.try_lock())
+println(l.try_lock())
 ```
 
 ```output
@@ -583,7 +583,7 @@ val b = spawn(&bump, &slots).unwrap()
 
 a.join()
 b.join()
-print(slots[0].with((s) -> s.hits), slots[1].with((s) -> s.hits))
+println(slots[0].with((s) -> s.hits), slots[1].with((s) -> s.hits))
 ```
 
 ```output
@@ -638,7 +638,7 @@ for i in 0..<3
     r.turn.notify_all()
 
 t.join()
-print(r.m.with((n) -> *n))
+println(r.m.with((n) -> *n))
 ```
 
 ```output
@@ -662,9 +662,9 @@ import sysl.threads.*
 var slots: [4]int = [0; 4]
 var ch = channel(slots[..])
 
-print(ch.capacity(), ch.len(), ch.is_closed())
-print(ch.try_send(1), ch.try_send(2))
-print(ch.try_receive(), ch.try_receive(), ch.try_receive())
+println(ch.capacity(), ch.len(), ch.is_closed())
+println(ch.try_send(1), ch.try_send(2))
+println(ch.try_receive(), ch.try_receive(), ch.try_receive())
 ```
 
 ```output
@@ -714,7 +714,7 @@ loop
         Some(v) -> total += v
         None -> break
 
-print(running.join(), total)
+println(running.join(), total)
 ```
 
 ```output
@@ -744,7 +744,7 @@ struct Node
 var slots: [2]&Node = [Node(0); 2]
 var ch = channel(slots[..])
 
-print(ch.send(Node(1)))
+println(ch.send(Node(1)))
 ```
 
 ```error
@@ -795,13 +795,13 @@ var a: [2]u8 = [1, 2]
 var b: [3]u8 = [3, 4, 5]
 var outer: [2][]u8 = [a[..], b[..]]
 
-print(ch.try_send(outer[..]))
+println(ch.try_send(outer[..]))
 a[0] = 9
 outer[1] = a[..]
 
 val got = ch.try_receive().unwrap()
 
-print(got[0][0], got[1].len)
+println(got[0][0], got[1].len)
 ```
 
 ```output
@@ -840,7 +840,7 @@ fill(m: Matrix)
 var cells = [0; 6]
 
 fill(Matrix(cells[..], 2, 3))
-print(cells[0], cells[2], cells[3], cells[5])
+println(cells[0], cells[2], cells[3], cells[5])
 ```
 
 ```output
@@ -874,7 +874,7 @@ halves(v: []const int) -> int
 
 val xs = [1, 2, 3, 4, 5, 6, 7, 8]
 
-print(halves(xs[..]))
+println(halves(xs[..]))
 ```
 
 ```output
@@ -966,7 +966,7 @@ count() -> int
         s.spawn(() -> atomic_add(p, 1, SeqCst))
         n)
 
-print(count())
+println(count())
 ```
 
 ```error
@@ -1001,7 +1001,7 @@ count(threads: int) -> int
 
     n
 
-print(count(4))
+println(count(4))
 ```
 
 ```output
@@ -1038,7 +1038,7 @@ twice() -> int
 
     n + m
 
-print(twice())
+println(twice())
 ```
 
 ```output
@@ -1083,7 +1083,7 @@ scope((s) ->
 
             if b.wait() then leaders.add(1, Relaxed)))
 
-print(leaders.load(Relaxed), total.load(Relaxed))
+println(leaders.load(Relaxed), total.load(Relaxed))
 ```
 
 ```output
@@ -1099,12 +1099,12 @@ caller leads.
 ```sysl
 import sysl.threads.*
 
-print(yield_now())
+println(yield_now())
 
 var me = current()
 var mine = current()
 
-print(me.id == mine.id)
+println(me.id == mine.id)
 ```
 
 ```output
@@ -1186,7 +1186,7 @@ val worker = spawn(&run, &job).unwrap()
 val mine = block_on(checksum(2000))
 
 worker.join()
-print(job.out, mine)
+println(job.out, mine)
 ```
 
 ```output

@@ -7,11 +7,11 @@ weight: 20
 Put this in `hello.sysl`, in any directory:
 
 ```sysl
-print("Hello, sysl!")
+println("Hello, sysl!")
 
 var width = 6
 var height = 7
-print("area =", width * height)
+println("area =", width * height)
 ```
 
 Run it:
@@ -35,8 +35,8 @@ You can write a `main` when you need one, typically to read the program's argume
 
 ```sysl
 main(args: []string)
-    print("started as:", args[0])
-    print(args.len - 1, "argument(s) given")
+    println("started as:", args[0])
+    println(args.len - 1, "argument(s) given")
 ```
 
 `print` comes from `sysl`, the standard module. It is the one module whose names a file can use

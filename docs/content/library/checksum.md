@@ -17,14 +17,14 @@ compile time, so the module costs no start-up work and builds for a freestanding
 ```sysl
 import sysl.checksum.{crc32, new_crc32}
 
-print(crc32("123456789".bytes))
+println(crc32("123456789".bytes))
 
 var c = new_crc32()
 
 c.update("1234".bytes)
 c.update("56789".bytes)
-print(c.finish())
-print(crc32("".bytes))
+println(c.finish())
+println(crc32("".bytes))
 ```
 
 ```output
@@ -47,13 +47,13 @@ patterns of scattered flips than CRC-32 does. The interface is CRC-32's:
 ```sysl
 import sysl.checksum.{crc32c, new_crc32c}
 
-print(crc32c("123456789".bytes) == 0xe3069283)
+println(crc32c("123456789".bytes) == 0xe3069283)
 
 var c = new_crc32c()
 
 c.update("1234".bytes)
 c.update("56789".bytes)
-print(c.finish() == 0xe3069283, crc32c("".bytes))
+println(c.finish() == 0xe3069283, crc32c("".bytes))
 ```
 
 ```output
@@ -80,8 +80,8 @@ long one on an M-series Mac. `seed` picks one of 2^64 unrelated functions over t
 ```sysl
 import sysl.checksum.hash64
 
-print(hash64("hello world".bytes) == 0x2f27cb27d5240940)
-print(hash64("hello world".bytes, 1) != hash64("hello world".bytes, 2))
+println(hash64("hello world".bytes) == 0x2f27cb27d5240940)
+println(hash64("hello world".bytes, 1) != hash64("hello world".bytes, 2))
 ```
 
 ```output

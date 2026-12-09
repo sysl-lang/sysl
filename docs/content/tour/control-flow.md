@@ -12,7 +12,7 @@ sysl has no ternary operator, because `if` is already an expression:
 var n = 55
 
 var label = if n % 2 == 0 then "even" else "odd"
-print(n, "is", label)
+println(n, "is", label)
 ```
 
 ```output
@@ -29,7 +29,7 @@ battery(percent: int) -> string
     elif percent >= 15 then "low"
     else "critical"
 
-print(battery(91), battery(72), battery(15), battery(4))
+println(battery(91), battery(72), battery(15), battery(4))
 ```
 
 ```output
@@ -50,7 +50,7 @@ size(n: int) -> string
         4..99 -> "medium"
         else "large"
 
-print(size(0), size(2), size(55), size(1000))
+println(size(0), size(2), size(55), size(1000))
 ```
 
 ```output
@@ -74,7 +74,7 @@ for i in 1..10 do sum = sum + i
 var doubled = 0
 for i in 0..<5 do doubled += i * 2
 
-print("sum:", sum, "doubled:", doubled)
+println("sum:", sum, "doubled:", doubled)
 ```
 
 ```output
@@ -87,10 +87,10 @@ sum: 55 doubled: 20
 var attempts = 3
 
 while attempts > 0
-    print("connecting, attempts left:", attempts)
+    println("connecting, attempts left:", attempts)
     attempts -= 1
 
-print("giving up")
+println("giving up")
 ```
 
 ```output
@@ -112,7 +112,7 @@ loop
     n += 1
     if n >= 4 then break
 
-print("stopped at", n)
+println("stopped at", n)
 ```
 
 ```output
@@ -129,7 +129,7 @@ first_multiple(of: int, upto: int) -> int
         if i % of == 0 then break i
     else -1
 
-print(first_multiple(7, 20), first_multiple(23, 20))
+println(first_multiple(7, 20), first_multiple(23, 20))
 ```
 
 ```output
@@ -154,7 +154,7 @@ var total = 0
 
 for p in primes do total += p
 
-print("count:", primes.len, "total:", total)
+println("count:", primes.len, "total:", total)
 ```
 
 ```output

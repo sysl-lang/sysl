@@ -14,7 +14,7 @@ val limit = 10           // storage that may not
 const step = 2           // not storage at all — a value known while compiling
 
 count = count + step
-print("count:", count, "of", limit)
+println("count:", count, "of", limit)
 ```
 
 ```output
@@ -65,8 +65,8 @@ value changes width on its own:
 var small: byte = 200
 var wide: u64 = 18446744073709551615
 
-print("byte:", small +% 100, small >> 3)
-print("u64 max:", wide)
+println("byte:", small +% 100, small >> 3)
+println("u64 max:", wide)
 ```
 
 ```output
@@ -97,9 +97,9 @@ var p = Pixel(31, 40, 17)
 
 var counter: u12 = 4000
 
-print("wraps at 4096:", counter +% 100)
-print("and divides:", counter / 7)
-print("packed:", p.red, p.green, p.blue)
+println("wraps at 4096:", counter +% 100)
+println("and divides:", counter / 7)
+println("packed:", p.red, p.green, p.blue)
 ```
 
 ```output
@@ -136,10 +136,10 @@ A conversion that can lose or change a value is written explicitly, with call sy
 var small: byte = 200
 var wide: int = small
 
-print("widened:", wide, "narrowed:", byte(300))
-print("truncated:", int(3.9))
-print("divided:", f32(7) / 2)
-print("code point:", u32('A'))
+println("widened:", wide, "narrowed:", byte(300))
+println("truncated:", int(3.9))
+println("divided:", f32(7) / 2)
+println("code point:", u32('A'))
 ```
 
 ```output
@@ -162,7 +162,7 @@ arithmetic:
 ```sysl
 var letter = 'é'
 
-print("char:", letter, 'a' <= letter, char(9731))
+println("char:", letter, 'a' <= letter, char(9731))
 ```
 
 ```output

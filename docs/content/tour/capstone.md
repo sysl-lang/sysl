@@ -70,8 +70,8 @@ var sample = """
 var r = SliceReader(sample.bytes, 0)
 var st = tally(&r)
 
-print("lines:", st.lines, "words:", st.words, "bytes:", st.bytes)
-print("longest:", st.longest)
+println("lines:", st.lines, "words:", st.words, "bytes:", st.bytes)
+println("longest:", st.longest)
 ```
 
 ```output
@@ -141,7 +141,7 @@ import sysl.io.{stdin, lines}
 var src = stdin()
 var st = tally(&src)
 
-print("lines:", st.lines, "words:", st.words, "bytes:", st.bytes)
+println("lines:", st.lines, "words:", st.words, "bytes:", st.bytes)
 ```
 
 `stdin()` returns an `FdReader`, which implements the same `Reader` over a file descriptor. `tally`

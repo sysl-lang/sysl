@@ -17,8 +17,8 @@ beside it, and it is what [`sysl.text`](/library/text/#the-half-that-allocates)'
 ```sysl
 import sysl.unicode.{to_upper, to_lower, category, Category}
 
-print(to_upper('é'), to_lower('É'))
-print(category('é'), category('7'), category(' '))
+println(to_upper('é'), to_lower('É'))
+println(category('é'), category('7'), category(' '))
 ```
 
 ```output
@@ -42,8 +42,8 @@ shape.
 ```sysl
 import sysl.unicode.{to_upper, to_lower, fold}
 
-print(to_upper('ß'), to_lower('ẞ'))
-print(fold("Straße"), fold("ﬁt"))
+println(to_upper('ß'), to_lower('ẞ'))
+println(fold("Straße"), fold("ﬁt"))
 ```
 
 ```output
@@ -60,8 +60,8 @@ seven characters and the other six, so there is nowhere to put the difference.
 import sysl.text.to_lower
 import sysl.unicode.fold
 
-print(to_lower("STRASSE") == to_lower("straße"))
-print(fold("STRASSE") == fold("straße"))
+println(to_lower("STRASSE") == to_lower("straße"))
+println(fold("STRASSE") == fold("straße"))
 ```
 
 ```output
@@ -80,9 +80,9 @@ from a table of 209 runs that allocates nothing and is linked only by a program 
 ```sysl
 import sysl.unicode.{simple_fold, to_lower}
 
-print(simple_fold('K'), simple_fold('\u{212a}'), simple_fold('ſ'))
-print(to_lower('\u{212a}') == simple_fold('\u{212a}'), to_lower('ſ') == simple_fold('ſ'))
-print(simple_fold('ß'), simple_fold('ẞ'), simple_fold('Σ'), simple_fold('ς'))
+println(simple_fold('K'), simple_fold('\u{212a}'), simple_fold('ſ'))
+println(to_lower('\u{212a}') == simple_fold('\u{212a}'), to_lower('ſ') == simple_fold('ſ'))
+println(simple_fold('ß'), simple_fold('ẞ'), simple_fold('Σ'), simple_fold('ς'))
 ```
 
 ```output
@@ -125,8 +125,8 @@ import sysl.unicode.{normalize, Form}
 val one = "é"
 val two = normalize(Form.Nfd, one)
 
-print(one.len, two.len, one == two)
-print(normalize(Form.Nfc, two) == one)
+println(one.len, two.len, one == two)
+println(normalize(Form.Nfc, two) == one)
 ```
 
 ```output
@@ -141,8 +141,8 @@ for — so they are for matching rather than for storing.
 ```sysl
 import sysl.unicode.{normalize, Form}
 
-print(normalize(Form.Nfc, "ﬁt"), normalize(Form.Nfkc, "ﬁt"))
-print(normalize(Form.Nfkc, "x²"))
+println(normalize(Form.Nfc, "ﬁt"), normalize(Form.Nfkc, "ﬁt"))
+println(normalize(Form.Nfkc, "x²"))
 ```
 
 ```output
@@ -164,10 +164,10 @@ import sysl.unicode.{graphemes_of, grapheme_count}
 
 val s = "e\u{301}x"
 
-print(s.len, grapheme_count(s.bytes))
+println(s.len, grapheme_count(s.bytes))
 
 for g in graphemes_of(s.bytes)
-    print(g.len)
+    println(g.len)
 ```
 
 ```output
@@ -194,9 +194,9 @@ predicates are written on top of it, and each is the narrow question rather than
 ```sysl
 import sysl.unicode.{category, Category, is_alpha, is_digit, is_space, is_mark}
 
-print(category('A'), category('ǲ'), category('日'))
-print(is_alpha('é'), is_digit('٣'), is_digit('²'))
-print(is_space('\n'), is_space('\u{a0}'), is_mark('\u{301}'))
+println(category('A'), category('ǲ'), category('日'))
+println(is_alpha('é'), is_digit('٣'), is_digit('²'))
+println(is_space('\n'), is_space('\u{a0}'), is_mark('\u{301}'))
 ```
 
 ```output
@@ -217,8 +217,8 @@ are upper; a titlecase digraph is `Lt` and is neither.
 ```sysl
 import sysl.unicode.{is_upper, is_lower, is_valid}
 
-print(is_upper('Ⅰ'), is_upper('ǅ'), is_lower('ǅ'))
-print(is_valid(u32('a')), is_valid(0xd800), is_valid(0x110000))
+println(is_upper('Ⅰ'), is_upper('ǅ'), is_lower('ǅ'))
+println(is_valid(u32('a')), is_valid(0xd800), is_valid(0x110000))
 ```
 
 ```output

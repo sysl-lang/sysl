@@ -214,11 +214,11 @@ private wsr_ready() -> bool
         wsr_library_there = std_root().is_ok()
 
     if !wsr_library_there
-        print("skipped: the standard module's source is not on this machine")
+        println("skipped: the standard module's source is not on this machine")
         return false
 
     if !clang_available()
-        print("skipped: there is no clang on this machine")
+        println("skipped: there is no clang on this machine")
         return false
 
     true
@@ -269,7 +269,7 @@ private const wsr_deep: string =
 wsr_bound_exceeded()
     if !wsr_ready() then return
 
-    val said = wsr_err(wsr_deep + "@stack(1024)\nhandler(x: usize) -> u8 = deep(x)\n\nprint(handler(3))\n")
+    val said = wsr_err(wsr_deep + "@stack(1024)\nhandler(x: usize) -> u8 = deep(x)\n\nprintln(handler(3))\n")
 
     wsr_check(said, "'handler' declared '@stack(1024)', and it can need ")
     wsr_check(said, "bytes at -O1, by 'handler'")
@@ -279,7 +279,7 @@ wsr_bound_exceeded()
 wsr_bound_kept()
     if !wsr_ready() then return
 
-    val main = wsr_deep + "@stack(65536)\nhandler(x: usize) -> u8 = deep(x)\n\nprint(handler(3))\n"
+    val main = wsr_deep + "@stack(65536)\nhandler(x: usize) -> u8 = deep(x)\n\nprintln(handler(3))\n"
 
     for level in ["0", "1", "2"]
         assert_eq(wsr_err(main, level), "")
@@ -293,7 +293,7 @@ wsr_bound_recursion()
 
     for level in ["0", "2"]
         val said = wsr_err("f() -> int = 1\n\n" + wsr_fib + "@stack(65536)\nhandler(n: int) -> int = fib(n)\n\n" +
-                           "print(handler(5))\n", level)
+                           "println(handler(5))\n", level)
 
         wsr_check(said, "'handler' declared '@stack(65536)', and how deep its stack goes has no bound — 'fib' recurses by the cycle 'fib' → 'fib'")
 
@@ -302,7 +302,7 @@ wsr_recursion_made_a_loop()
     if !wsr_ready() then return
 
     val main = "f() -> int = 1\n\nfact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1)\n\n" +
-               "@stack(65536)\nhandler(n: int) -> int = fact(n)\n\nprint(handler(5))\n"
+               "@stack(65536)\nhandler(n: int) -> int = fact(n)\n\nprintln(handler(5))\n"
 
     wsr_check(wsr_err(main, "0"), "'fact' recurses by the cycle 'fact' → 'fact'")
     assert_eq(wsr_err(main, "2"), "")
@@ -317,7 +317,7 @@ private wsr_lock_said(bytes: int) -> string =
     replace_all(wsr_lock, "with_lock(l:", s"@stack(calls: $bytes)\nwith_lock(l:")
 
 private const wsr_handler: string =
-    "@stack(65536)\nhandler(x: int) -> int\n    var l = Lock(0)\n    with_lock(&l, () -> x + 1)\n\nprint(handler(1))\n"
+    "@stack(65536)\nhandler(x: int) -> int\n    var l = Lock(0)\n    with_lock(&l, () -> x + 1)\n\nprintln(handler(1))\n"
 
 @test("'@stack(n)' over a body that calls a closure through '&Fn' is bounded by the closures the program holds")
 wsr_bound_closure()
@@ -359,7 +359,7 @@ wsr_report_entries()
     if !wsr_ready() then return
 
     val said = wsr_report(wsr_deep + wsr_fib + "@export(\"tick\")\ntick(x: int) -> int = int(deep(usize(x)))\n\n" +
-                          "@export(\"rec\")\nrec(x: int) -> int = fib(x)\n\nprint(deep(3))\n", "0")
+                          "@export(\"rec\")\nrec(x: int) -> int = fib(x)\n\nprintln(deep(3))\n", "0")
 
     wsr_check(said, "main: ")
     wsr_check(said, "rec: unbounded — 'fib' recurses by the cycle 'fib' → 'fib'")
@@ -389,19 +389,19 @@ wsr_attribute_shapes()
 
     val shape = "'@stack' bounds the stack in bytes, in parentheses"
 
-    wsr_check(wsr_err("@stack\nf() -> int = 1\n\nprint(f())\n"), shape)
-    wsr_check(wsr_err("@stack(big)\nf() -> int = 1\n\nprint(f())\n"), shape)
-    wsr_check(wsr_err("@stack(1, 2)\nf() -> int = 1\n\nprint(f())\n"), shape)
-    wsr_check(wsr_err("@stack(calls: 1, calls: 2)\nf() -> int = 1\n\nprint(f())\n"), shape)
-    wsr_check(wsr_err("f() -> int = 1\n\n@stack(64)\nstruct P\n    x: int\n\nprint(f())\n"),
+    wsr_check(wsr_err("@stack\nf() -> int = 1\n\nprintln(f())\n"), shape)
+    wsr_check(wsr_err("@stack(big)\nf() -> int = 1\n\nprintln(f())\n"), shape)
+    wsr_check(wsr_err("@stack(1, 2)\nf() -> int = 1\n\nprintln(f())\n"), shape)
+    wsr_check(wsr_err("@stack(calls: 1, calls: 2)\nf() -> int = 1\n\nprintln(f())\n"), shape)
+    wsr_check(wsr_err("f() -> int = 1\n\n@stack(64)\nstruct P\n    x: int\n\nprintln(f())\n"),
               "'@stack(...)' bounds the stack a call needs, so it marks a function or a method whose body is sysl")
-    assert_eq(wsr_err("@stack(0x4000, calls: 256)\nf() -> int = 1\n\nprint(f())\n"), "")
+    assert_eq(wsr_err("@stack(0x4000, calls: 256)\nf() -> int = 1\n\nprintln(f())\n"), "")
 
 @test("a method may carry '@stack', and is held to it")
 wsr_method()
     if !wsr_ready() then return
 
     val said = wsr_err(wsr_deep + "struct H\n    n: usize\n\n    @stack(128)\n    run(self) -> u8 = deep(self.n)\n\n" +
-                       "print(H(3).run())\n")
+                       "println(H(3).run())\n")
 
     wsr_check(said, "'H.run' declared '@stack(128)', and it can need ")

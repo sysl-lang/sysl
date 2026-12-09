@@ -17,8 +17,8 @@ import sysl.seq.Sequence
 
 val xs = [1, 2, 3, 4, 5, 6]
 
-print(xs[..].filter(n -> n % 2 == 0).map(n -> n * n))
-print(xs[..].fold(0, (a, n) -> a + n))
+println(xs[..].filter(n -> n % 2 == 0).map(n -> n * n))
+println(xs[..].fold(0, (a, n) -> a + n))
 ```
 
 ```output
@@ -71,9 +71,9 @@ import sysl.seq.Sequence
 
 val xs = [3, 8, 2, 9, 4]
 
-print(xs[..].any(n -> n > 8), xs[..].all(n -> n > 1))
-print(xs[..].find(n -> n > 5).unwrap(), xs[..].position(n -> n > 5).unwrap())
-print(xs[..].count_where(n -> n % 2 == 0))
+println(xs[..].any(n -> n > 8), xs[..].all(n -> n > 1))
+println(xs[..].find(n -> n > 5).unwrap(), xs[..].position(n -> n > 5).unwrap())
+println(xs[..].count_where(n -> n % 2 == 0))
 ```
 
 ```output
@@ -106,7 +106,7 @@ import sysl.seq.Sequence
 
 val xs = ["ab", "c", "def"]
 
-print(xs[..].fold(0usize, (a, s) -> a + s.len))
+println(xs[..].fold(0usize, (a, s) -> a + s.len))
 ```
 
 ```output
@@ -130,7 +130,7 @@ import sysl.seq.Sequence
 
 val xs = [1, 2, 3, 4]
 
-xs[..].filter(n -> n % 2 == 1).each(n -> print(n))
+xs[..].filter(n -> n % 2 == 1).each(n -> println(n))
 ```
 
 ```output
@@ -151,7 +151,7 @@ var seen: Buf[int] = buf()
 
 xs[..].each(n -> seen.push(n * 2))
 
-print(seen.len(), seen[0], seen[2])
+println(seen.len(), seen[0], seen[2])
 ```
 
 ```output
@@ -172,8 +172,8 @@ var b: Buf[int] = buf()
 b.push(2)
 b.push(3)
 
-print(b.map(n -> s"<${n}>"))
-print(b.count_where(n -> n > 2))
+println(b.map(n -> s"<${n}>"))
+println(b.count_where(n -> n > 2))
 ```
 
 ```output
@@ -204,7 +204,7 @@ pair(n: int) -> []int
 
 val xs = [1, 2, 3]
 
-print(xs[..].flat_map(n -> pair(n)))
+println(xs[..].flat_map(n -> pair(n)))
 ```
 
 ```output
@@ -220,7 +220,7 @@ import sysl.seq.Sequence
 
 val xs = [1, 2]
 
-print(xs[..].flat_map(n -> [n, n * 10]))
+println(xs[..].flat_map(n -> [n, n * 10]))
 ```
 
 ```output
@@ -237,10 +237,10 @@ import sysl.seq.{Sequence, generate}
 
 val squares = generate(5, i -> i * i)
 
-print(squares)
-print(generate(3, i -> s"row ${i}"))
-print(generate(0, i -> i + 1))
-print(squares.filter(n -> n > 2).map(n -> n + 1))
+println(squares)
+println(generate(3, i -> s"row ${i}"))
+println(generate(0, i -> i + 1))
+println(squares.filter(n -> n > 2).map(n -> n + 1))
 ```
 
 ```output
@@ -265,9 +265,9 @@ import sysl.buf.Buf
 
 val squares: Buf[int] = (0..<5).map(i -> i * i).collect()
 
-print(squares)
-print((0..<10).fold(0, (a, n) -> a + n))
-print((0..<1000000).any(i -> i == 3))
+println(squares)
+println((0..<10).fold(0, (a, n) -> a + n))
+println((0..<1000000).any(i -> i == 3))
 ```
 
 ```output
@@ -290,7 +290,7 @@ import sysl.seq.Sequence
 
 val xs = [1, 2, 3]
 
-print(xs.map(n -> n * 2))
+println(xs.map(n -> n * 2))
 ```
 
 ```output
@@ -340,7 +340,7 @@ val xs = [1, 2, 3, 4, 5, 6]
 val eager = xs[..].filter(n -> n % 2 == 0).map(n -> n * n)
 val lazy: Buf[int] = xs[..].iter().filter(n -> n % 2 == 0).map(n -> n * n).collect()
 
-print(eager, lazy)
+println(eager, lazy)
 ```
 
 ```output

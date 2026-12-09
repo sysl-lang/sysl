@@ -53,10 +53,10 @@ an operand only inside brackets.
 ```sysl
 val s = 5
 
-print(10 + if s < 6 then 1 else 0)
-print(1 + if s > 9 then 2 else 3 * 4)
-print(-if s > 9 then 1 else 2 * 3)
-print((if s > 4 then 1 else 2) + 3, if s > 4 then 1 else 2 + 3)
+println(10 + if s < 6 then 1 else 0)
+println(1 + if s > 9 then 2 else 3 * 4)
+println(-if s > 9 then 1 else 2 * 3)
+println((if s > 4 then 1 else 2) + 3, if s > 4 then 1 else 2 + 3)
 ```
 
 ```output
@@ -92,13 +92,13 @@ val k = 2
 val o: Option[int] = Some(7)
 val b: u8 = 250
 
-print(1 + (k match
+println(1 + (k match
     2 -> 4
     _ -> 0) * 3)
-print(-(o match
+println(-(o match
     Some(v) if v > 5 -> v
     _ -> 0))
-print(b + (k match
+println(b + (k match
     2 -> 3
     _ -> 4
 ))
@@ -138,8 +138,8 @@ choice; Rust and Zig follow C.
 var x = 0b1100
 var mask = 0b0100
 
-print(x & mask == 4)
-print(1 + 2 << 3)
+println(x & mask == 4)
+println(1 + 2 << 3)
 ```
 
 ```output
@@ -164,7 +164,7 @@ var a: int = 1
 var b: long = 2
 var r = 0.5
 
-print(a + b, b - a, a + r)
+println(a + b, b - a, a + r)
 ```
 
 ```output
@@ -180,7 +180,7 @@ first operand it meets — [declarations](/reference/declarations/#a-literal-bin
 var n: u32 = 1
 var i: int = 2
 
-print(n + i)
+println(n + i)
 ```
 
 ```error
@@ -195,7 +195,7 @@ everywhere a position asks for one (`val k: int = c`). Two `char`s compare with 
 var c = 'a'
 var n = 1
 
-print(c + n)
+println(c + n)
 ```
 
 ```error
@@ -219,8 +219,8 @@ var n: u8 = 5
 var wide: u64 = 3
 var b: u8 = 0x81
 
-print(x << n, (x << n) >> n)
-print(b << wide)
+println(x << n, (x << n) >> n)
+println(b << wide)
 ```
 
 ```output
@@ -239,7 +239,7 @@ val bit = 3
 val mask: u64 = 1 << 40
 
 level |= 1 << bit
-print(level, mask | (1 << bit) | (1 << 4))
+println(level, mask | (1 << bit) | (1 << 4))
 ```
 
 ```output
@@ -255,7 +255,7 @@ val depth: u8 = 8
 val x: usize = 40
 val top = if depth == 16 then 65536 else 1 << usize(depth)
 
-print((x * 7 + 3) % top, top)
+println((x * 7 + 3) % top, top)
 ```
 
 ```output
@@ -268,7 +268,7 @@ mismatched operand.
 ```sysl
 var x: u8 = 1
 
-print(x << 1.5)
+println(x << 1.5)
 ```
 
 ```error
@@ -283,7 +283,7 @@ give.
 var x: u8 = 1
 var n: u32 = 256
 
-print(x << n)
+println(x << n)
 ```
 
 ```output
@@ -329,12 +329,12 @@ yielding one (`+%:=` … `*|:=`).
 val b: u8 = 250
 val s: i8 = -100
 
-print(b +% 10, b +| 10, b -| 251, b *| 2)
-print(s -% 100, s -| 100, s *| 2, s *| -2)
+println(b +% 10, b +| 10, b -| 251, b *| 2)
+println(s -% 100, s -| 100, s *| 2, s *| -2)
 
 var level: u8 = 200
 level +|= 100
-print(level)
+println(level)
 ```
 
 ```output
@@ -352,7 +352,7 @@ same way.
 
 ```sysl
 val b: u8 = 250
-print(b +| 300)
+println(b +| 300)
 ```
 
 ```error
@@ -368,7 +368,7 @@ yielding forms hold the value to the place's type the same way. Convert one side
 ```sysl
 val a: u8 = 250
 val b: u16 = 10
-print(a +| b)
+println(a +| b)
 ```
 
 ```error
@@ -385,7 +385,7 @@ wraps nor saturates, and is refused:
 
 ```sysl
 val f = 1.5
-print(f +| 1.0)
+println(f +| 1.0)
 ```
 
 ```error
@@ -407,10 +407,10 @@ for x in parts
     total = total.checked_add(x) match
         Some(t) -> t
         None ->
-            print("overflow")
+            println("overflow")
             break
 
-print(total)
+println(total)
 ```
 
 ```output
@@ -452,7 +452,7 @@ val fused = 1.0
 val fused = 0.0
 #endif
 
-print((x * x + c) * 1152921504606846976.0 == fused, (p + c) * 1152921504606846976.0)
+println((x * x + c) * 1152921504606846976.0 == fused, (p + c) * 1152921504606846976.0)
 ```
 
 ```output
@@ -476,7 +476,7 @@ const positive = X * X + C > 0.0
 var x = X
 var c = C
 
-print(positive == (x * x + c > 0.0))
+println(positive == (x * x + c > 0.0))
 ```
 
 ```output
@@ -500,7 +500,7 @@ apart(x: real, c: real) -> real = x * x + c
 var x = 1.0 + 1.0 / 1073741824.0
 var c = -(1.0 + 1.0 / 536870912.0)
 
-print(apart(x, c) * 1152921504606846976.0)
+println(apart(x, c) * 1152921504606846976.0)
 ```
 
 ```output
@@ -544,7 +544,7 @@ val fused = 1.0
 val fused = 0.0
 #endif
 
-print((V(c, c) + V(x, x) * x).y * 1152921504606846976.0 == fused, (V(c, c) + p).y * 1152921504606846976.0)
+println((V(c, c) + V(x, x) * x).y * 1152921504606846976.0 == fused, (V(c, c) + p).y * 1152921504606846976.0)
 ```
 
 ```output
@@ -578,9 +578,9 @@ var neg = -8
 var pos = 8
 var b: u8 = 0b1011
 
-print(u >> 64, u << 64, u >> 65)
-print(neg >> 64, pos >> 64)
-print(b >> 8, b << 8, b >> 200)
+println(u >> 64, u << 64, u >> 65)
+println(neg >> 64, pos >> 64)
+println(b >> 8, b << 8, b >> 200)
 ```
 
 ```output
@@ -637,11 +637,11 @@ short-circuiting — and a middle operand is **evaluated once** and compared twi
 
 ```sysl
 bump(n: int) -> int
-    print("evaluated", n)
+    println("evaluated", n)
     n
 
-print(0 < bump(5) < 10)
-print(9 < bump(5) < bump(6))
+println(0 < bump(5) < 10)
+println(9 < bump(5) < bump(6))
 ```
 
 ```output
@@ -673,8 +673,8 @@ f(a: int, b: int, c: int, d: int) -> bool = a < b | c < d
 
 ```sysl
 f(a: int, b: int, c: int, d: int) -> unit
-    print(a < (b | c) < d)
-    print((a < b) | (c < d))
+    println(a < (b | c) < d)
+    println((a < b) | (c < d))
 
 f(1, 2, 3, 4)
 ```
@@ -715,8 +715,8 @@ comparison. Exactly one of the six answers true.
 var zero = 0.0
 var nan = zero / zero
 
-print(nan == nan, nan != nan)
-print(nan < 1, nan >= 1)
+println(nan == nan, nan != nan)
+println(nan < 1, nan >= 1)
 ```
 
 ```output
@@ -761,13 +761,13 @@ hit(v: bool) -> bool
 val a = hit(false) & hit(true)
 val b = hit(false) && hit(true)
 
-print(a, b, calls)
+println(a, b, calls)
 
 var seen = false
 
 seen |= hit(true)
 seen ^= hit(true)
-print(seen, calls)
+println(seen, calls)
 ```
 
 ```output
@@ -791,7 +791,7 @@ Ranges are **non-associative** and sit below arithmetic and above comparison, as
 var lo = 1
 
 for i in lo..lo + 2
-    print(i)
+    println(i)
 ```
 
 ```output
@@ -811,7 +811,7 @@ Rust's inclusive range, and inclusive here is the bare `..`:
 val a = 1
 
 for i in a..=3
-    print(i)
+    println(i)
 ```
 
 ```error
@@ -835,7 +835,7 @@ total(r: Range[int]) -> int
 
     acc
 
-print(total(r), total(r), total(0..3))
+println(total(r), total(r), total(0..3))
 ```
 
 ```output
@@ -861,7 +861,7 @@ f(a: int, b: u32) -> int
     val r = a..<b
     0
 
-print(f(0, 3))
+println(f(0, 3))
 ```
 
 ```error
@@ -879,7 +879,7 @@ total(r: Range[usize]) -> usize
 
     acc
 
-print(total(0..<4), total(1..3))
+println(total(0..<4), total(1..3))
 ```
 
 ```output
@@ -893,7 +893,7 @@ refused elsewhere by name.
 ```sysl
 val r = 1..
 
-print(r)
+println(r)
 ```
 
 ```error
@@ -921,7 +921,7 @@ enum Shape
 var s = Rect(2, 3)
 
 if s is Rect(_, _) && s is not Circle(_)
-    print("rectangular")
+    println("rectangular")
 ```
 
 ```output
@@ -950,7 +950,7 @@ full(e: Push, room: int, limit: int) -> bool
 
     false
 
-print(full(NoRoom, 3, 3), full(Pushed(1), 0, 3), full(NoRoom, 0, 3))
+println(full(NoRoom, 3, 3), full(Pushed(1), 0, 3), full(NoRoom, 0, 3))
 ```
 
 ```output
@@ -961,7 +961,7 @@ true true false
 var o: Option[int] = Some(1)
 
 if o is Some(n) || false
-    print(n)
+    println(n)
 ```
 
 ```error
@@ -982,7 +982,7 @@ val o: Option[int] = None
 val empty = o is None
 val some = (x: Option[int]) -> x is Some(_)
 
-print(SMALL, ready(Some(1)), !(o is Some(_)), empty, some(o))
+println(SMALL, ready(Some(1)), !(o is Some(_)), empty, some(o))
 ```
 
 ```output
@@ -1047,9 +1047,9 @@ var n = 3
 var k = 0
 
 while (k := next(&n)) != 0
-    print(k)
+    println(k)
 
-print(a, b, c, k)
+println(a, b, c, k)
 ```
 
 ```output
@@ -1066,7 +1066,7 @@ var on = false
 val yes = true
 
 if on = yes
-    print("set")
+    println("set")
 ```
 
 ```error
@@ -1081,7 +1081,7 @@ traits**: `a += b` is defined as `a = a + b` and requires exactly what `+` requi
 ```sysl
 var x = 5
 
-print(x +:= 2, x *:= 3, x >>:= 1, x)
+println(x +:= 2, x *:= 3, x >>:= 1, x)
 ```
 
 ```output
@@ -1099,14 +1099,14 @@ struct Res
     id: int
 
 impl Drop for Res
-    drop(self) = print(s"drop ${self.id}")
+    drop(self) = println(s"drop ${self.id}")
 
 main()
     var a: &Res = Res(1)
     val b = (a := Res(2))
 
     a = Res(3)
-    print(b.id, a.id)
+    println(b.id, a.id)
 ```
 
 ```output
@@ -1160,7 +1160,7 @@ var xs = [10, 20, 30]
 
 xs[0], xs[2] = xs[2], xs[0]
 
-print(a, b, xs[0], xs[2])
+println(a, b, xs[0], xs[2])
 ```
 
 ```output
@@ -1176,7 +1176,7 @@ var b = 2
 
 a, b += b, a
 
-print(a, b)
+println(a, b)
 ```
 
 ```output
@@ -1197,10 +1197,10 @@ var lo = 0
 var hi = 0
 
 (lo, hi) = pair(5)
-print(lo, hi)
+println(lo, hi)
 
 (lo, hi) = (hi, lo)
-print(lo, hi)
+println(lo, hi)
 ```
 
 ```output
@@ -1221,7 +1221,7 @@ is still evaluated, in its turn among the others, and a part that holds somethin
 pair(n: int) -> (int, int) = (n, n * 2)
 
 noisy(n: int) -> int
-    print(s"noisy $n")
+    println(s"noisy $n")
     n
 
 struct Tag
@@ -1229,20 +1229,20 @@ struct Tag
 
 impl Drop for Tag
     drop(self)
-        print(s"drop ${self.n}")
+        println(s"drop ${self.n}")
 
 var a = 0
 var b = 0
 
 a, _ = pair(5)
 (_, b) = pair(6)
-print(a, b)
+println(a, b)
 
 a, _, b = noisy(1), noisy(2), noisy(3)
-print(a, b)
+println(a, b)
 
 a, _ = 4, Tag(7)
-print(a)
+println(a)
 ```
 
 ```output
@@ -1266,12 +1266,12 @@ struct Tag
 
 impl Drop for Tag
     drop(self)
-        print(s"drop ${self.n}")
+        println(s"drop ${self.n}")
 
 make(n: int) -> &Tag = Tag(n)
 
 _ = make(1)
-print("after")
+println("after")
 _ = (make(2), 3)
 ```
 
@@ -1318,7 +1318,7 @@ The pointer-walking idioms depend on this: `*p++` only works if `++` is an expre
 ```sysl
 var i = 5
 
-print(i++, i, ++i, i)
+println(i++, i, ++i, i)
 ```
 
 ```output
@@ -1380,8 +1380,8 @@ quarter(n: int) -> Result[int, string]
 
 show(r: Result[int, string])
     r match
-        Ok(v)  -> print("ok", v)
-        Err(e) -> print("err", e)
+        Ok(v)  -> println("ok", v)
+        Err(e) -> println("err", e)
 
 show(quarter(8))
 show(quarter(6))
@@ -1415,8 +1415,8 @@ struct Style
 val theme = Style(1, 2, 3)
 val hot = theme with { bg = 9 }
 
-print(theme.fg, theme.bg, theme.pad)
-print(hot.fg, hot.bg, hot.pad)
+println(theme.fg, theme.bg, theme.pad)
+println(hot.fg, hot.bg, hot.pad)
 ```
 
 ```output
@@ -1441,7 +1441,7 @@ val hot = theme with {
     pad = 8,
 }
 
-print(hot.fg, hot.bg, hot.pad)
+println(hot.fg, hot.bg, hot.pad)
 ```
 
 ```output
@@ -1466,8 +1466,8 @@ struct Sprite
 val s = Sprite(Point(1, 2), "ship")
 val t = s with { pos.x = 3, name = "ghost" }
 
-print(s.pos.x, s.pos.y, s.name)
-print(t.pos.x, t.pos.y, t.name)
+println(s.pos.x, s.pos.y, s.name)
+println(t.pos.x, t.pos.y, t.name)
 ```
 
 ```output
@@ -1492,7 +1492,7 @@ var p = Point(1)
 val h = Handle(&p)
 val g = h with { at.x = 3 }
 
-print(g.at.x)
+println(g.at.x)
 ```
 
 ```error
@@ -1529,7 +1529,7 @@ struct Cell
 
 val c = Cell(0)
 
-print((c with { count = 4 }).v)
+println((c with { count = 4 }).v)
 ```
 
 ```output
@@ -1548,7 +1548,7 @@ struct Style
     bg: int
 
 paint(s: Style)
-    print(s.fg, s.bg)
+    println(s.fg, s.bg)
 
 val theme = Style(1, 2)
 val pressed = theme with { bg = 9 }
@@ -1579,7 +1579,7 @@ struct Style
 val base: &Style = Style(2)
 val hot = base with { bg = 9 }
 
-print(hot.bg)
+println(hot.bg)
 ```
 
 ```error
@@ -1598,7 +1598,7 @@ var base = Style(2, 3)
 val p = &base
 val hot = (*p) with { bg = 9 }
 
-print(base.bg, hot.bg, hot.pad)
+println(base.bg, hot.bg, hot.pad)
 ```
 
 ```output
@@ -1614,7 +1614,7 @@ struct Style
 val base = Style(2)
 val hot = base with { bg = 9, bg = 8 }
 
-print(hot.bg)
+println(hot.bg)
 ```
 
 ```error
@@ -1632,7 +1632,7 @@ struct Flags
 
 val f = Flags(1)
 
-print((f with { with = 9 }).with)
+println((f with { with = 9 }).with)
 ```
 
 ```output
@@ -1668,8 +1668,8 @@ c = .Green
 
 val pens = [Pen(.Red), Pen(.Blue)]
 
-print(code(.Green), code(c), code(pick()), code(pens[1].tip))
-print(c == .Green, .Green == c)
+println(code(.Green), code(c), code(pick()), code(pens[1].tip))
+println(c == .Green, .Green == c)
 ```
 
 ```output
@@ -1700,7 +1700,7 @@ impl[T: Neg] Neg for P[T]
 val a: P[int] = -P.make()
 val b: P[real] = -(-P.make())
 
-print(a.v, b.v)
+println(a.v, b.v)
 ```
 
 ```output
@@ -1721,7 +1721,7 @@ impl[T: Neg] Neg for P[T]
 
 val a = -P.make()
 
-print(a.v)
+println(a.v)
 ```
 
 ```error
@@ -1756,7 +1756,7 @@ impl Fresh for Age
 
 val a: Age = .fresh()
 
-print(int(a))
+println(int(a))
 ```
 
 ```output
@@ -1775,7 +1775,7 @@ enum Colour
     Red
     Green
 
-print(.Red)
+println(.Red)
 ```
 
 ```error
@@ -1791,7 +1791,7 @@ enum Colour
 
 val c: Colour = .Rd
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -1822,7 +1822,7 @@ conversions are implicit](#which-conversions-are-implicit)); writing it as a cal
 var n = 300
 var c = 'A'
 
-print(byte(n & 0xff), real(n), u32(c), int(3.9))
+println(byte(n & 0xff), real(n), u32(c), int(3.9))
 ```
 
 ```output
@@ -1841,8 +1841,8 @@ bits in every build, say so — with `u8.wrap(n)` below, or with a mask, which m
 ```sysl
 var n = 300
 
-print(i16(n))
-print(u8(n))
+println(i16(n))
+println(u8(n))
 ```
 
 ```output trap
@@ -1868,8 +1868,8 @@ var k = -1
 var s: i8 = -1
 var u: u8 = 255
 
-print(u8.wrap(n), u64.wrap(k), i8.wrap(u))
-print(u16.wrap(s), i64.wrap(u), u12.wrap(k))
+println(u8.wrap(n), u64.wrap(k), i8.wrap(u))
+println(u16.wrap(s), i64.wrap(u), u12.wrap(k))
 ```
 
 ```output
@@ -1883,7 +1883,7 @@ argument has to be an integer — a float is converted by the plain call, which 
 name in front has to be an integer type:
 
 ```sysl
-print(u8.wrap(1.5))
+println(u8.wrap(1.5))
 ```
 
 ```error
@@ -1904,9 +1904,9 @@ var big = 1.0e30
 var z = 0.0
 var nan = z / z
 
-print(i32(big), i32(-big), i32(nan))
-print(u8(300.0), u8(-1.5), u8(nan), u8(255.9))
-print(int(2.9), int(-2.9))
+println(i32(big), i32(-big), i32(nan))
+println(u8(300.0), u8(-1.5), u8(nan), u8(255.9))
+println(int(2.9), int(-2.9))
 ```
 
 ```output
@@ -1921,8 +1921,8 @@ target is converted from `int`, by the table's own row, and one that fits neithe
 type the line names:
 
 ```sysl
-print(i128(9223372036854775807), u64(18446744073709551615), i64(-2147483649))
-print(u8(300), u64(-1))
+println(i128(9223372036854775807), u64(18446744073709551615), i64(-2147483649))
+println(u8(300), u64(-1))
 ```
 
 ```output
@@ -1931,7 +1931,7 @@ print(u8(300), u64(-1))
 ```
 
 ```sysl
-print(i64(9223372036854775808))
+println(i64(9223372036854775808))
 ```
 
 ```error
@@ -1951,7 +1951,7 @@ var r = 7
 for p in [3, 9, 5, 7, 1]
     above += int(r > p)
 
-print(ONE, above, i8(true), u8(false), u256(1 < 2))
+println(ONE, above, i8(true), u8(false), u256(1 < 2))
 ```
 
 ```output
@@ -1963,7 +1963,7 @@ an integer's truth is — a `bool` is not a number to a float, and a position ne
 itself, so `val n: int = flag` and `1 + flag` are type errors:
 
 ```sysl
-print(bool(1))
+println(bool(1))
 ```
 
 ```error
@@ -1971,7 +1971,7 @@ cannot convert int to bool — write 'x != 0'
 ```
 
 ```sysl
-print(real(true))
+println(real(true))
 ```
 
 ```error
@@ -1982,7 +1982,7 @@ The one integer type a `bool` does not convert to is `i1`: a signed bit holds `0
 `1` for `true` to be. `u1` is the one-bit width that does:
 
 ```sysl
-print(i1(true))
+println(i1(true))
 ```
 
 ```error
@@ -2062,7 +2062,7 @@ total += n
 val wide: [3]long = [n, b, s]
 val one = Sample(n, n)
 
-print(n, total, widen(b), peak(wide[..]), one.at, one.level, if n > 0 then b else n)
+println(n, total, widen(b), peak(wide[..]), one.at, one.level, if n > 0 then b else n)
 ```
 
 ```output
@@ -2075,13 +2075,13 @@ var n: long = 2147483648
 var b: byte = 7
 
 for k in i..<n
-    print(k)
+    println(k)
 
 val ints = [b, i, b]
 val longs = [i, n]
 val wide: [2]long = longs
 
-print(ints[0] + ints[2], ints[1], wide[1] - wide[0])
+println(ints[0] + ints[2], ints[1], wide[1] - wide[0])
 ```
 
 ```output
@@ -2100,7 +2100,7 @@ Only two operands that each have a type of their own widen to each other (`u8 + 
 ```sysl
 var b: byte = 200
 
-print(b +% 100, int(b) + 100)
+println(b +% 100, int(b) + 100)
 ```
 
 ```output
@@ -2110,7 +2110,7 @@ print(b +% 100, int(b) + 100)
 ```sysl
 var b: byte = 2
 
-print(b + 300)
+println(b + 300)
 ```
 
 ```error
@@ -2129,7 +2129,7 @@ var h: f32 = 1.5
 
 val x: f32 = h * 0.5
 
-print(1.0 / k, k / 2.0, k < 1.5, x)
+println(1.0 / k, k / 2.0, k < 1.5, x)
 ```
 
 ```output
@@ -2145,7 +2145,7 @@ refused where it is written.
 val c = true
 var b: byte = 16
 
-print((if c then 0x15 else 5) | 7u32, b | (if c then 1 else 2), b | (if c then 255 else 1))
+println((if c then 0x15 else 5) | 7u32, b | (if c then 1 else 2), b | (if c then 255 else 1))
 ```
 
 ```output
@@ -2156,7 +2156,7 @@ print((if c then 0x15 else 5) | 7u32, b | (if c then 1 else 2), b | (if c then 2
 val c = true
 var b: byte = 16
 
-print(b | (if c then 300 else 1))
+println(b | (if c then 300 else 1))
 ```
 
 ```error
@@ -2166,7 +2166,7 @@ the literal 300 does not fit byte
 ```sysl
 var q: long = 3
 
-print(q / 2.0)
+println(q / 2.0)
 ```
 
 ```error
@@ -2187,7 +2187,7 @@ var h: f32 = 1.5
 
 r = 2 * r
 
-print(r, half(7), h + 1, h < 2)
+println(r, half(7), h + 1, h < 2)
 ```
 
 ```output
@@ -2197,7 +2197,7 @@ print(r, half(7), h + 1, h < 2)
 ```sysl
 var h: f32 = 1.5
 
-print(h + 16777217)
+println(h + 16777217)
 ```
 
 ```error
@@ -2216,7 +2216,7 @@ would round is refused as above.
 val rs = [1.5, 2]
 val h: f32 = 1 + 2.0
 
-print(1 + 2.0, rs[1], 1 < 2.5, h)
+println(1 + 2.0, rs[1], 1 < 2.5, h)
 ```
 
 ```output
@@ -2224,7 +2224,7 @@ print(1 + 2.0, rs[1], 1 < 2.5, h)
 ```
 
 ```sysl
-print(0.5 + 9007199254740993)
+println(0.5 + 9007199254740993)
 ```
 
 ```error
@@ -2241,7 +2241,7 @@ import sysl.math.max
 var a: int = 1
 var b: long = 2
 
-print(max(a, b))
+println(max(a, b))
 ```
 
 ```error
@@ -2263,7 +2263,7 @@ f(x: long) -> string = "long"
 var b: byte = 1
 var l: long = 1
 
-print(f(b), f(l))
+println(f(b), f(l))
 ```
 
 ```output
@@ -2326,10 +2326,10 @@ var n: usize = b.len
 
 n -= LIMIT
 
-print(slot(3), b.len - first, n, first < b.len, last % b.len)
+println(slot(3), b.len - first, n, first < b.len, last % b.len)
 
 for j in first..<b.len
-    print(b[j])
+    println(b[j])
 ```
 
 ```output
@@ -2345,7 +2345,7 @@ A `var`, or any value that may be negative, is refused, and the diagnostic says 
 val b = [5, 6, 7]
 var i: int = 1
 
-print(b.len - i)
+println(b.len - i)
 ```
 
 ```error
@@ -2362,7 +2362,7 @@ struct Pair
     a: int
     b: byte
 
-print(sizeof(int), alignof(int), sizeof(Pair), alignof(Pair))
+println(sizeof(int), alignof(int), sizeof(Pair), alignof(Pair))
 ```
 
 ```output
@@ -2383,7 +2383,7 @@ struct Header
     length: u32
     flags: u16
 
-print(offsetof(Header, tag), offsetof(Header, length), offsetof(Header, flags), sizeof(Header))
+println(offsetof(Header, tag), offsetof(Header, length), offsetof(Header, flags), sizeof(Header))
 ```
 
 ```output
@@ -2413,7 +2413,7 @@ var n = 10
 var twice = apply(() -> n)
 var inc = (x: int) -> x + 1
 
-print(twice, inc(41))
+println(twice, inc(41))
 ```
 
 ```output
@@ -2436,7 +2436,7 @@ struct W[F]
 val a = W((x: int) -> x * 10)
 val b: W[&Fn(int) -> int] = W(x -> x + 1)
 
-print(a.f(4), b.f(4))
+println(a.f(4), b.f(4))
 ```
 
 ```output
@@ -2466,7 +2466,7 @@ val first_even = (xs: []int) ->
 
     -1
 
-print(first_even([3, 8, 5]), first_even([1]))
+println(first_even([3, 8, 5]), first_even([1]))
 ```
 
 ```output
@@ -2479,7 +2479,7 @@ val f = (c: bool) ->
 
     5
 
-print(f(true))
+println(f(true))
 ```
 
 ```error
@@ -2513,7 +2513,7 @@ var bump = () -> n += 1
 bump()
 bump()
 
-print(hit, best, n)
+println(hit, best, n)
 ```
 
 ```output
@@ -2533,7 +2533,7 @@ call(f: &Fn() -> unit) = f()
 
 var c = Counter(0)
 call(() -> c.bump())
-print(c.n)
+println(c.n)
 ```
 
 ```output
@@ -2555,7 +2555,7 @@ make() -> &Fn() -> int
         n
 
 val next = make()
-print(next(), next())
+println(next(), next())
 ```
 
 ```output
@@ -2594,7 +2594,7 @@ sum(xs: [4096]int, quarter: int) -> int
     for i in quarter * 1024..<(quarter + 1) * 1024 do s += xs[i]
     s
 
-print(total([1; 4096]))
+println(total([1; 4096]))
 ```
 
 ```output
@@ -2630,7 +2630,7 @@ b.push(1)
 keep(() -> b.release())
 kept = None
 
-print(a.len(), b.len())
+println(a.len(), b.len())
 ```
 
 ```output
@@ -2661,7 +2661,7 @@ first() -> real
     f()
     a[0]
 
-print(first())
+println(first())
 ```
 
 ```error
@@ -2685,7 +2685,7 @@ val bump = () ->
     n += 1
     n
 
-print(inc(41), bump(), bump(), n)
+println(inc(41), bump(), bump(), n)
 ```
 
 ```output
@@ -2705,10 +2705,10 @@ make() -> &Fn() -> int
         n += 1
         n
 
-    print(bump())
+    println(bump())
     bump
 
-print(make()())
+println(make()())
 ```
 
 ```error
@@ -2752,7 +2752,7 @@ main()
         total += apply(() -> k + 1)
         gs[i] = () -> k
 
-    print(total, gs[0](), gs[1](), gs[2]())
+    println(total, gs[0](), gs[1](), gs[2]())
 ```
 
 ```output
@@ -2800,7 +2800,7 @@ fire(cbs: []const *Fn(int) -> unit, n: int)
 
 main()
     fire(timers[..], 1)
-    print(total)
+    println(total)
 ```
 
 ```output
@@ -2815,7 +2815,7 @@ pick(k: int) -> *Fn(int) -> int
     val f = (n: int) -> n + k
     &f
 
-print(pick(1)(2))
+println(pick(1)(2))
 ```
 
 ```error
@@ -2838,7 +2838,7 @@ main()
     val p: *Fn() -> int = &counter
     val q: *const Fn() -> int = &counter
 
-    print(p(), q())
+    println(p(), q())
 ```
 
 ```error
@@ -2885,7 +2885,7 @@ main()
         s.spawn(() -> all[0] = p(1) + table[0](1))
         s.spawn(() -> all[1] = p(2) + table[1](2)))
 
-    print(r[0], r[1])
+    println(r[0], r[1])
 ```
 
 ```output
@@ -2901,7 +2901,7 @@ main()
     val f = (n: int) -> n + int(name.len)
     val p: *sync Fn(int) -> int = &f
 
-    print(p(1))
+    println(p(1))
 ```
 
 ```error
@@ -2936,7 +2936,7 @@ install(f: &Fn() -> unit) = later = Some(f)
 
 var hit = false
 install(() -> hit = true)
-print(hit)
+println(hit)
 ```
 
 ```error
@@ -2979,7 +2979,7 @@ install(f: &Fn() -> unit)
 
 val hit: &bool = false
 install(() -> *hit = true)
-print(*hit)
+println(*hit)
 ```
 
 ```output
@@ -3032,7 +3032,7 @@ bump(p: *int) = *p = 7
 
 var k = 0
 scope((s) -> s.spawn(() -> bump(&k)).join())
-print(k)
+println(k)
 ```
 
 ```error
@@ -3054,7 +3054,7 @@ val p = &n
 
 scope((s) -> s.spawn(() -> bump(&*k)).join())
 scope((s) -> s.spawn(() -> bump(p)).join())
-print(*k, n)
+println(*k, n)
 ```
 
 ```output
@@ -3074,7 +3074,7 @@ fill(dst: []u8) = dst[0] = 7
 
 var out = [0u8; 4]
 scope((s) -> s.spawn(() -> fill(out[0..<2])).join())
-print(out)
+println(out)
 ```
 
 ```error
@@ -3091,7 +3091,7 @@ fill(dst: []u8) = dst[0] = 7
 var out = [0u8; 4]
 val v = out[0..<2]
 scope((s) -> s.spawn(() -> fill(v)).join())
-print(out)
+println(out)
 ```
 
 ```output
@@ -3119,7 +3119,7 @@ var k = 0
 install(() ->
     val p = &k
     bump(p))
-print(k)
+println(k)
 ```
 
 ```error
@@ -3138,7 +3138,7 @@ nearest of three boundaries: a parenthesized group, an argument, or a statement.
 ```sysl
 apply(f: int -> int, x: int) -> int = f(x)
 
-print(apply(_ + 1, 41), apply(_ * 2, 21))
+println(apply(_ + 1, 41), apply(_ * 2, 21))
 ```
 
 ```output
@@ -3152,7 +3152,7 @@ itself**, not to what it computes.
 ```sysl
 apply(f: int -> int, x: int) -> int = f(x)
 
-print(apply((_ + 1) * 2, 20))
+println(apply((_ + 1) * 2, 20))
 ```
 
 ```error
@@ -3184,7 +3184,7 @@ val n = total:
     2
     3
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -3208,7 +3208,7 @@ f(n: int) = n
 val x = f:
     1
 
-print(x)
+println(x)
 ```
 
 ```error
@@ -3226,7 +3226,7 @@ val n = apply:
     val b = 7
     a * b
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -3244,7 +3244,7 @@ each(xs: []int, f: int -> unit)
         f(xs[i])
 
 each([1, 2, 3]):
-    print(it * 10)
+    println(it * 10)
 ```
 
 ```output
@@ -3265,7 +3265,7 @@ val n = outer:
     inner:
         it * 10
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -3282,7 +3282,7 @@ callable of two parameters or more is written as a closure literal, which names 
 on_drag(f: &Fn(int, int) -> unit) = f(1, 2)
 
 on_drag:
-    print(it)
+    println(it)
 ```
 
 ```error
@@ -3292,7 +3292,7 @@ binds the one value it is passed as 'it'
 ```sysl
 on_drag(f: &Fn(int, int) -> unit) = f(1, 2)
 
-on_drag((dx, dy) -> print(dx + dy))
+on_drag((dx, dy) -> println(dx + dy))
 ```
 
 ```output
@@ -3308,7 +3308,7 @@ total(xs: []int) -> int = xs[0]
 val n = total:
     it
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -3334,7 +3334,7 @@ val n = total(bonus = 100):
     1
     2
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -3366,7 +3366,7 @@ val tree = node("a"):
         "d"
     "e"
 
-print(tree)
+println(tree)
 ```
 
 ```output
@@ -3388,7 +3388,7 @@ val n = pick:
     1
     if big then 100 else 2
 
-print(n)
+println(n)
 ```
 
 ```output
@@ -3406,7 +3406,7 @@ val n = total:
     for k in 0..<3
         k
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -3423,7 +3423,7 @@ val n = total:
     var k = 1
     k
 
-print(n)
+println(n)
 ```
 
 ```error
@@ -3456,8 +3456,8 @@ value's type.
 var name = "world"
 var n = 7
 
-print(s"hello ${name}, ${n * 6}")
-print(f"[${n}%4d]")
+println(s"hello ${name}, ${n * 6}")
+println(f"[${n}%4d]")
 ```
 
 ```output
@@ -3515,7 +3515,7 @@ var c = Complex(1.5, -2) * n
 
 c *= n
 
-print(c.re, c.im)
+println(c.re, c.im)
 ```
 
 ```output
@@ -3538,9 +3538,9 @@ impl Add[ulong, string] for Big
 
 val b = Big(1)
 
-print(b + 4567890123)
-print(b + 18446744073709551615)
-print(b + 60 * 52)
+println(b + 4567890123)
+println(b + 18446744073709551615)
+println(b + 60 * 52)
 ```
 
 ```output
@@ -3558,7 +3558,7 @@ struct Big
 impl Add[long, string] for Big
     add(self, v: long) -> string = "long"
 
-print(Big(1) + 36893488147419103232)
+println(Big(1) + 36893488147419103232)
 ```
 
 ```error
@@ -3582,7 +3582,7 @@ impl Mul[i64, string] for Scale
 
 val n = 2
 
-print(Scale(1) * n)
+println(Scale(1) * n)
 ```
 
 ```error
@@ -3609,7 +3609,7 @@ impl Mul[Point, Point] for real
 val p = Point(1, 2)
 val k = 3
 
-print(2 * p, -0.5 * p, k * p)
+println(2 * p, -0.5 * p, k * p)
 ```
 
 ```output
@@ -3629,7 +3629,7 @@ impl Mul[Point, Point] for real
 
 val n: long = 2
 
-print(n * Point(1, 2))
+println(n * Point(1, 2))
 ```
 
 ```error
@@ -3686,7 +3686,7 @@ sum[T: Add + Zero](xs: []const T) -> T
 
 var none: []int = []
 
-print(sum([1, 2, 3]), sum(none), sum([1.5, 2.5]) == 4)
+println(sum([1, 2, 3]), sum(none), sum([1.5, 2.5]) == 4)
 ```
 
 ```output
@@ -3710,7 +3710,7 @@ first[T: Zero](x: T) -> T = T.zero()
 
 var a: Age = 30
 
-print(first(a))
+println(first(a))
 ```
 
 ```error
@@ -3727,7 +3727,7 @@ impl Add for Vec2
 
 var v = Vec2(1, 2) + Vec2(10, 20)
 
-print(v.x, v.y)
+println(v.x, v.y)
 ```
 
 ```output
@@ -3781,7 +3781,7 @@ var v = Vec2(1, 2)
 var scaled = v * 3
 var turned = Mat2(0, -1, 1, 0) * v
 
-print(v * v, scaled.x, turned.x, turned.y)
+println(v * v, scaled.x, turned.x, turned.y)
 ```
 
 ```output
@@ -3803,7 +3803,7 @@ impl Mul[V, real] for V
 impl Mul[V, V] for V
     mul(self, o: V) -> V = V(self.x * o.x)
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3824,7 +3824,7 @@ var v = V(3)
 
 v *= V(4)
 
-print(v.x)
+println(v.x)
 ```
 
 ```error
@@ -3859,7 +3859,7 @@ var f = Vec2(1.0, 2.0) * Vec2(3.0, 4.0)
 var n = Vec2(1, 2) * Vec2(3, 4)
 var s = Vec2(1, 2) * 3
 
-print(f, n, s.a, s.b)
+println(f, n, s.a, s.b)
 ```
 
 ```output
@@ -3881,7 +3881,7 @@ struct Box[T]
 impl[T] Mul[Box[int]] for Box[T]
     mul(self, rhs: Box[int]) -> Box[T] = self
 
-print(1)
+println(1)
 ```
 
 ```error
@@ -3917,7 +3917,7 @@ impl Ord for Version
     lt(self, rhs: Self) -> bool =
         self.major < rhs.major || (self.major == rhs.major && self.minor < rhs.minor)
 
-print(Version(1, 2) <= Version(1, 2), Version(2, 0) > Version(1, 9), Version(1, 0).le(Version(0, 9)))
+println(Version(1, 2) <= Version(1, 2), Version(2, 0) > Version(1, 9), Version(1, 0).le(Version(0, 9)))
 ```
 
 ```output
@@ -3935,7 +3935,7 @@ struct Reading
 impl PartialOrd for Reading
     lt(self, rhs: Self) -> bool = self.value < rhs.value
 
-print(Reading(1.0) < Reading(2.0))
+println(Reading(1.0) < Reading(2.0))
 ```
 
 ```error
@@ -3954,7 +3954,7 @@ impl PartialOrd for Reading
 
 val hole = Reading(0.0 / 0.0)
 
-print(Reading(1.0) <= Reading(1.0), hole <= Reading(1.0), hole >= Reading(1.0))
+println(Reading(1.0) <= Reading(1.0), hole <= Reading(1.0), hole >= Reading(1.0))
 ```
 
 ```output
@@ -3977,7 +3977,7 @@ impl Ord for Version
 
     override compare(self, rhs: Self) -> Order = self.major.compare(rhs.major).then(self.minor.compare(rhs.minor))
 
-print(Version(1, 2) < Version(1, 3), Version(2, 0).compare(Version(1, 9)), 4.compare(4), "a".compare("b"))
+println(Version(1, 2) < Version(1, 3), Version(2, 0).compare(Version(1, 9)), 4.compare(4), "a".compare("b"))
 ```
 
 ```output
@@ -4011,8 +4011,8 @@ enum Colorspace
 
 same[T: Eq](a: T, b: T) -> bool = a == b
 
-print(Srgb == Srgb, Srgb == Linear)
-print(same(Linear, Linear))
+println(Srgb == Srgb, Srgb == Linear)
+println(same(Linear, Linear))
 ```
 
 ```output
@@ -4043,7 +4043,7 @@ enum Colorspace
 impl Eq for Colorspace
     eq(self, rhs: Colorspace) -> bool = int(self) == int(rhs)
 
-print(Srgb == Srgb)
+println(Srgb == Srgb)
 ```
 
 ```error

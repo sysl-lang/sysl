@@ -85,7 +85,7 @@ spin_hint()
         [wasm32]
 
 spin_hint()
-print("hinted")
+println("hinted")
 ```
 
 ```output
@@ -198,7 +198,7 @@ copy(n: int) -> int
         [wasm32] unavailable "there are no registers for an operand to land in"
     v
 
-print(copy(7))
+println(copy(7))
 ```
 
 ```output
@@ -253,7 +253,7 @@ swap(n: u32) -> u32
         [riscv64, riscv32, craft, wasm32] unavailable "no single byte-reverse instruction"
     v
 
-print(swap(0x11223344) == 0x44332211)
+println(swap(0x11223344) == 0x44332211)
 ```
 
 ```output
@@ -336,7 +336,7 @@ f()
             out v : reg
         [wasm32] unavailable "there are no registers for an operand to land in"
     r = v + 40
-    print(xs[0], xs[1], xs[2])
+    println(xs[0], xs[1], xs[2])
 
 f()
 ```
@@ -392,7 +392,7 @@ bump(n: int) -> int
         [wasm32] unavailable "there are no registers for an operand to land in"
     v
 
-print(bump(21))
+println(bump(21))
 ```
 
 ```output
@@ -419,7 +419,7 @@ sum(acc: int, x: int) -> int
         [wasm32] unavailable "there are no registers for an operand to land in"
     total
 
-print(sum(40, 2))
+println(sum(40, 2))
 ```
 
 ```output
@@ -465,7 +465,7 @@ select(bit: usize, a: usize, b: usize) -> usize
     val mask = opaque(0 -% bit)
     (a & mask) | (b & ~mask)
 
-print(select(1, 7, 9), select(0, 7, 9))
+println(select(1, 7, 9), select(0, 7, 9))
 ```
 
 ```output
@@ -509,7 +509,7 @@ val key: <16>u8 = [0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
                    0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c]
 val out = aes_round(input, key)
 
-print(out[0], out[1], out[2], out[3], out[15])
+println(out[0], out[1], out[2], out[3], out[15])
 ```
 
 ```output
@@ -628,7 +628,7 @@ seven_plus(level: int) -> int
         [thumb, craft, wasm32] unavailable "not shown here"
     old
 
-print(seven_plus(1))
+println(seven_plus(1))
 ```
 
 ```output
@@ -663,7 +663,7 @@ f() -> int
     var vreg = 6
     out + reg + clobbers + asm + inout + vreg
 
-print(f())
+println(f())
 ```
 
 ```output
@@ -824,7 +824,7 @@ asm
     [aarch64] "mov x0, #{depth}"
     [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
 
-print(depth)
+println(depth)
 ```
 
 ```error
@@ -883,7 +883,7 @@ asm
         out ticks : reg
     [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
 
-print(ticks)
+println(ticks)
 ```
 
 ```error
@@ -998,7 +998,7 @@ will build the program whether it supports that register **in the direction it i
 is refused by sysl rather than by LLVM:
 
 ```sysl target=aarch64-freestanding
-print(read_sysreg("esr_el9"))
+println(read_sysreg("esr_el9"))
 ```
 
 ```error
@@ -1007,7 +1007,7 @@ LLVM's AArch64 back end has no system register 'esr_el9' it can read
 
 ```sysl target=aarch64-freestanding
 val which = "esr_el1"
-print(read_sysreg(which))
+println(read_sysreg(which))
 ```
 
 ```error
@@ -1235,7 +1235,7 @@ have it, so a module that uses one and is also built for other processors puts t
 `#if` for one of them. The system registers and maintenance forms are AArch64's alone:
 
 ```sysl target=riscv64-freestanding
-print(read_sysreg("cntfrq_el0"))
+println(read_sysreg("cntfrq_el0"))
 ```
 
 ```error

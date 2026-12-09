@@ -23,7 +23,7 @@ var chars = 0
 
 for c in s.chars do chars += 1
 
-print("bytes:", s.len, "chars:", chars, "last byte:", s[s.len - 1])
+println("bytes:", s.len, "chars:", chars, "last byte:", s[s.len - 1])
 ```
 
 ```output
@@ -42,7 +42,7 @@ A substring shares its parent's bytes, with no copy:
 ```sysl
 var path = "/usr/local/bin"
 
-print("front:", path[..<4], "back:", path[11..], "whole:", path.len)
+println("front:", path[..<4], "back:", path[11..], "whole:", path.len)
 ```
 
 ```output
@@ -66,7 +66,7 @@ describe(cmd: string) -> string
         "del" -> "removes"
         _     -> "unknown"
 
-print(describe("add"), describe("mv"), "add" < "del")
+println(describe("add"), describe("mv"), "add" < "del")
 ```
 
 ```output
@@ -88,7 +88,7 @@ var greeting = "hello, " + name
 
 greeting += "!"
 
-print(greeting, greeting.len)
+println(greeting, greeting.len)
 ```
 
 ```output
@@ -98,7 +98,7 @@ hello, sysl! 12
 `+` is **strict**: it joins a string only to another string.
 
 ```sysl
-print("n=" + 5)
+println("n=" + 5)
 ```
 
 ```error
@@ -109,8 +109,8 @@ This matches the numeric operators, which also convert nothing implicitly. The e
 is `x.to_string()`, a member every value has, which renders a value as a string:
 
 ```sysl
-print("count: " + (3 * 14).to_string())
-print(true.to_string() + " " + 'é'.to_string() + " " + 2.5.to_string())
+println("count: " + (3 * 14).to_string())
+println(true.to_string() + " " + 'é'.to_string() + " " + 2.5.to_string())
 ```
 
 ```output
@@ -127,7 +127,7 @@ A list of strings is joined with a separator between the pieces by `join`:
 ```sysl
 import sysl.text.split
 
-print(split("a,b,c", ",").join(" + "))
+println(split("a,b,c", ",").join(" + "))
 ```
 
 ```output
@@ -143,9 +143,9 @@ var n = 42
 var word = "left"
 var ratio = 2.0 / 3
 
-print(s"n is $n, and twice that is ${n * 2}")
-print(f"[${n}%6d] [${word}%-6s] ${ratio}%.3f")
-print(raw"a\nb")
+println(s"n is $n, and twice that is ${n * 2}")
+println(f"[${n}%6d] [${word}%-6s] ${ratio}%.3f")
+println(raw"a\nb")
 ```
 
 ```output
@@ -183,7 +183,7 @@ for i in 1..3
     b.push_char(' ')
     b.push(i.to_string())
 
-print(b.finish())
+println(b.finish())
 ```
 
 ```output
@@ -205,12 +205,12 @@ var good: [3]u8 = [104, 105, 33]
 var bad: [2]u8  = [104, 255]
 
 from_utf8(good) match
-    Ok(s)  -> print("text:", s)
-    Err(e) -> print("bad at", e.offset)
+    Ok(s)  -> println("text:", s)
+    Err(e) -> println("bad at", e.offset)
 
 from_utf8(bad) match
-    Ok(s)  -> print("text:", s)
-    Err(e) -> print("bad at", e.offset, "truncated:", e.truncated)
+    Ok(s)  -> println("text:", s)
+    Err(e) -> println("bad at", e.offset, "truncated:", e.truncated)
 ```
 
 ```output

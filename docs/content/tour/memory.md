@@ -32,7 +32,7 @@ struct Point
 var here = Point(1, 2)              // a value, in this frame
 var shared: &Point = Point(3, 4)    // on the heap, counted
 
-print("value:", here.x, "reference:", shared.x)
+println("value:", here.x, "reference:", shared.x)
 ```
 
 ```output
@@ -67,7 +67,7 @@ var alias = shared
 
 deposit(alias, 40)
 
-print("balance:", shared.balance, "same object:", shared == alias)
+println("balance:", shared.balance, "same object:", shared == alias)
 ```
 
 ```output
@@ -101,7 +101,7 @@ var last: &Item = Item("c", None)
 var middle: &Item = Item("b", Some(last))
 var items: &Item = Item("a", Some(middle))
 
-print("length:", count(Some(items)), "head:", items.label)
+println("length:", count(Some(items)), "head:", items.label)
 ```
 
 ```output
@@ -132,8 +132,8 @@ parent_of(n: &Node) -> string
 var root: &Node = Node("root", None)
 var child: &Node = Node("child", root)
 
-print("root's parent:", parent_of(root))
-print("child's parent:", parent_of(child))
+println("root's parent:", parent_of(root))
+println("child's parent:", parent_of(child))
 ```
 
 ```output
@@ -160,14 +160,14 @@ struct Handle
     id: int
 
 impl Drop for Handle
-    drop(self) = print("closing", self.id)
+    drop(self) = println("closing", self.id)
 
 hold()
     val h = Handle(7)
-    print("working")
+    println("working")
 
 hold()
-print("done")
+println("done")
 ```
 
 ```output
@@ -195,7 +195,7 @@ var counter = 41
 
 bump(&counter)
 
-print("counter:", counter)
+println("counter:", counter)
 ```
 
 ```output
@@ -225,7 +225,7 @@ while walk != null
     total += walk.value
     walk = walk.next
 
-print("chain:", total)
+println("chain:", total)
 ```
 
 ```output

@@ -80,7 +80,7 @@ ring_for[T, const N: usize]() -> usize
 
 const SMALL: usize = primes_below(10).len
 
-print(SMALL, PRIMES[24], ring_for[u8, 128]())
+println(SMALL, PRIMES[24], ring_for[u8, 128]())
 ```
 
 `PRIMES` is laid into the object file as 25 integers, viewed with a null owner word. `SMALL` is folded to 4.

@@ -37,10 +37,10 @@ sum_squares(n: int) -> int
     sum
 end sum_squares
 
-print(black_box(6) * 7)
-print(black_box(Pair(5, 9)).b)
-print(black_box("abcdef"[1..<4]))
-print(black_box(Some(4)))
+println(black_box(6) * 7)
+println(black_box(Pair(5, 9)).b)
+println(black_box("abcdef"[1..<4]))
+println(black_box(Some(4)))
 
 black_box(sum_squares(black_box(1000)))
 ```
@@ -136,7 +136,7 @@ scale(xs: []int, k: int)
 var xs = [1, 2, 3, 4, 5, 6]
 
 scale(xs, 10)
-print(sum_ahead(xs))
+println(sum_ahead(xs))
 ```
 
 ```output
@@ -180,7 +180,7 @@ import sysl.hint.prefetch
 var xs = [1, 2, 3]
 
 prefetch(&xs[3])
-print("unreached")
+println("unreached")
 ```
 
 ```output trap
@@ -213,7 +213,7 @@ warm[const A: Access, const L: Locality](p: *int) = prefetch(p, A, L)
 var n = 7
 
 warm[Write, None](&n)
-print(n)
+println(n)
 ```
 
 ```output

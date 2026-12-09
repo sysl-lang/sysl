@@ -17,15 +17,15 @@ import sysl.container.ring.ring
 var slots: [4]int = [0; 4]
 var r = ring(slots[..])
 
-print(r.capacity(), r.len(), r.is_empty())
+println(r.capacity(), r.len(), r.is_empty())
 
 r.push_back(1)
 r.push_back(2)
 r.push_front(0)
 
-print(r.len(), r.first(), r.last())
-print(r.pop_front(), r.pop_front())
-print(r.pop_front(), r.pop_front())
+println(r.len(), r.first(), r.last())
+println(r.pop_front(), r.pop_front())
+println(r.pop_front(), r.pop_front())
 ```
 
 ```output
@@ -70,7 +70,7 @@ var r = ring(slots[..])
 r.push_back(1)
 r.push_back(2)
 
-print(r.len(), r.first(), r.last())
+println(r.len(), r.first(), r.last())
 ```
 
 ```output
@@ -89,7 +89,7 @@ var work: Deque[int] = deque()
 
 work.push_back(1)
 
-print(work.len())
+println(work.len())
 ```
 
 ```error
@@ -114,9 +114,9 @@ import sysl.container.ring.ring
 var slots: [2]int = [0; 2]
 var r = ring(slots[..])
 
-print(r.push_back(1), r.push_back(2))
-print(r.is_full(), r.push_back(3))
-print(r.len(), r.last())
+println(r.push_back(1), r.push_back(2))
+println(r.is_full(), r.push_back(3))
+println(r.len(), r.last())
 ```
 
 ```output
@@ -140,9 +140,9 @@ import sysl.container.ring.ring
 var slots: [3]int = [0; 3]
 var r = ring(slots[..])
 
-print(r.overwrite(1), r.overwrite(2), r.overwrite(3))
-print(r.overwrite(4), r.overwrite(5))
-print(r[0], r[1], r[2])
+println(r.overwrite(1), r.overwrite(2), r.overwrite(3))
+println(r.overwrite(4), r.overwrite(5))
+println(r[0], r[1], r[2])
 ```
 
 ```output
@@ -180,7 +180,7 @@ r.push_back(4)
 r.push_back(5)
 
 for v in r
-    print(v)
+    println(v)
 ```
 
 ```output
@@ -217,7 +217,7 @@ struct Job
     id: int
 
 impl Drop for Job
-    drop(self) = print("job", self.id, "let go")
+    drop(self) = println("job", self.id, "let go")
 
 var slots: [2]&Job = [Job(0); 2]
 var r = ring(slots[..])
@@ -226,12 +226,12 @@ r.push_back(Job(1))
 r.push_back(Job(2))
 
 r.pop_front() match
-    Some(j) -> print("ran", j.id)
+    Some(j) -> println("ran", j.id)
     None -> ()
 
-print("popped")
+println("popped")
 r.clear()
-print("cleared")
+println("cleared")
 ```
 
 ```output
@@ -287,14 +287,14 @@ u.rx.push_back(1)
 u.rx.push_back(2)
 u.tx.push_back(9)
 
-print(u.rx.len(), u.tx.len(), u.rx[1])
+println(u.rx.len(), u.tx.len(), u.rx[1])
 
 var window = inline_ring[int, 3]()
 
 for i in 0..<5
     window.overwrite(i)
 
-print(window.len(), window.first(), window.last())
+println(window.len(), window.first(), window.last())
 ```
 
 ```output

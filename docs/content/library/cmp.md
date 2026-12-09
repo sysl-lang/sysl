@@ -24,11 +24,11 @@ var h: Heap[Rev[int]] = heap()
 for x in [3, 9, 1]
     h.push(Rev(x))
 
-print(h.pop().unwrap().v)
+println(h.pop().unwrap().v)
 
 var fs = [Total(2.5), Total(real.nan()), Total(-1.0)]
 sort(fs[..])
-print(fs[0], fs[1], fs[2])
+println(fs[0], fs[1], fs[2])
 ```
 
 ```output
@@ -44,8 +44,8 @@ no import, as `Option` needs none — and a program declaring an `Order` of its 
 its own files. (It is not `Ordering`: that name is [`sysl.sync`](/library/sync/)'s memory order.)
 
 ```sysl
-print(3.compare(5), 5.compare(5), "b".compare("a"))
-print([1, 2][..].compare([1, 2, 3][..]), (2, "a").compare((1, "z")))
+println(3.compare(5), 5.compare(5), "b".compare("a"))
+println([1, 2][..].compare([1, 2, 3][..]), (2, "a").compare((1, "z")))
 ```
 
 ```output
@@ -64,8 +64,8 @@ struct Name
 
 by_name(a: Name, b: Name) -> Order = a.last.compare(b.last).then(a.first.compare(b.first))
 
-print(by_name(Name("Ng", "Al"), Name("Ng", "Bo")), by_name(Name("Ab", "Zed"), Name("Ng", "Al")))
-print(Order.Less.reverse(), Order.Equal.is_le(), Order.Greater.is_lt())
+println(by_name(Name("Ng", "Al"), Name("Ng", "Bo")), by_name(Name("Ab", "Zed"), Name("Ng", "Al")))
+println(Order.Less.reverse(), Order.Equal.is_le(), Order.Greater.is_lt())
 ```
 
 ```output
@@ -87,7 +87,7 @@ impl Ord for Id
 
     override compare(self, rhs: Self) -> Order = self.n.compare(rhs.n)
 
-print(Id(1) < Id(2), Id(2).compare(Id(1)), [Id(1), Id(3)].compare([Id(1), Id(2)]))
+println(Id(1) < Id(2), Id(2).compare(Id(1)), [Id(1), Id(3)].compare([Id(1), Id(2)]))
 ```
 
 ```output
@@ -109,8 +109,8 @@ import sysl.slices.sort
 
 var xs = [Rev("pear"), Rev("fig"), Rev("plum")]
 sort(xs[..])
-print(xs[0], xs[1], xs[2])
-print(Rev(3).compare(Rev(5)), Rev(Rev(3)).compare(Rev(Rev(5))), Rev(4) == Rev(4))
+println(xs[0], xs[1], xs[2])
+println(Rev(3).compare(Rev(5)), Rev(Rev(3)).compare(Rev(Rev(5))), Rev(4) == Rev(4))
 ```
 
 ```output
@@ -141,9 +141,9 @@ import sysl.cmp.Total
 
 val nan = real.nan()
 
-print(Total(nan) == Total(nan), nan == nan)
-print(Total(-0.0) == Total(0.0), -0.0 == 0.0, Total(-0.0) < Total(0.0))
-print(Total(real.infinity()) < Total(nan), Total(-nan) < Total(-real.infinity()))
+println(Total(nan) == Total(nan), nan == nan)
+println(Total(-0.0) == Total(0.0), -0.0 == 0.0, Total(-0.0) < Total(0.0))
+println(Total(real.infinity()) < Total(nan), Total(-nan) < Total(-real.infinity()))
 ```
 
 ```output
@@ -168,8 +168,8 @@ largest[T: Ord](xs: []T) -> T
 
     best
 
-print(largest([3, 9, 1][..]), largest([Rev(3), Rev(9), Rev(1)][..]))
-print(largest([Total(1.0), Total(real.infinity()), Total(real.nan())][..]))
+println(largest([3, 9, 1][..]), largest([Rev(3), Rev(9), Rev(1)][..]))
+println(largest([Total(1.0), Total(real.infinity()), Total(real.nan())][..]))
 ```
 
 ```output

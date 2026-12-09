@@ -20,12 +20,12 @@ b.push(1)
 b.push(2)
 b.push(3)
 
-print(b.len(), b.cap(), b.is_empty())
-print(b[0], b[2])
+println(b.len(), b.cap(), b.is_empty())
+println(b[0], b[2])
 
 b[1] = 20
 
-print(b.view().len, b.view()[1])
+println(b.view().len, b.view()[1])
 ```
 
 ```output
@@ -104,7 +104,7 @@ var names: Buf[string] = buf()
 names.push("ada")
 names.push("grace")
 
-print(names.len(), names[1])
+println(names.len(), names[1])
 ```
 
 ```output
@@ -137,8 +137,8 @@ import sysl.buf.{Buf, buf}
 var b: Buf[int] = buf()
 
 b.push(1)
-print(b[0])
-print(b[3])
+println(b[0])
+println(b[3])
 ```
 
 ```output trap
@@ -156,17 +156,17 @@ b.push(1)
 b.push(2)
 b.push(3)
 
-print(b.pop().unwrap())
-print(b.remove(0))
-print(b.view()[0], b.len())
+println(b.pop().unwrap())
+println(b.remove(0))
+println(b.view()[0], b.len())
 
 b.truncate(0)
 
-print(b.len(), b.cap(), b.is_empty())
+println(b.len(), b.cap(), b.is_empty())
 
 var e: Buf[int] = buf()
 
-print(e.pop().is_none())
+println(e.pop().is_none())
 ```
 
 ```output
@@ -195,8 +195,8 @@ var b: Buf[int] = buf()
 
 b.extend([10, 20, 30, 40])
 
-print(b.swap_remove(1))
-print(b.view())
+println(b.swap_remove(1))
+println(b.view())
 ```
 
 ```output
@@ -219,7 +219,7 @@ b.extend([1, 3, 4])
 b.insert(1, 2)
 b.insert(4, 5)
 
-print(b.view()[1], b.len())
+println(b.view()[1], b.len())
 ```
 
 ```output
@@ -273,7 +273,7 @@ ref it = items[0]
 
 it.block *= 10
 
-print(items[0].block, items[0].data.len())
+println(items[0].block, items[0].data.len())
 ```
 
 ```output
@@ -318,7 +318,7 @@ b.push(1)
 val p = &b[0]
 
 b.push(2)
-print(*p)
+println(*p)
 ```
 
 ```error
@@ -341,7 +341,7 @@ val c = b
 b.push(1)
 b[0] = 5
 
-print(c[0])
+println(c[0])
 ```
 
 ```output
@@ -355,7 +355,7 @@ import sysl.buf.{Buf, buf}
 
 var b: Buf[int] = buf()
 
-print(b.len)
+println(b.len)
 ```
 
 ```error
@@ -379,7 +379,7 @@ b.push(2)
 for x in b
     b.push(x * 10)
 
-print(b)
+println(b)
 ```
 
 ```output
@@ -406,7 +406,7 @@ b.push(2)
 
 var v = b.view()
 
-print(v.len, b.cap())
+println(v.len, b.cap())
 
 b.push(3)
 b.push(4)
@@ -416,8 +416,8 @@ b.push(7)
 b.push(8)
 b.push(9)
 
-print(v.len, v[0], v[1])
-print(b.len(), b.cap())
+println(v.len, v[0], v[1])
+println(b.len(), b.cap())
 ```
 
 ```output
@@ -482,7 +482,7 @@ b.push(1)
 b.push(2)
 b.view_mut()[1] = 20
 
-print(b.view(), squares(4))
+println(b.view(), squares(4))
 ```
 
 ```output
@@ -505,7 +505,7 @@ val head = b[..<2]
 
 for i in 0..<20 do b.push(i)
 
-print(head, b[1..2], b[3..].len, b[..][4])
+println(head, b[1..2], b[3..].len, b[..][4])
 ```
 
 ```output
@@ -533,9 +533,9 @@ for i in 0..<9 do c.push(i)
 
 c.truncate(3)
 
-print(b)
-print(b == c, b.cap() == c.cap())
-print(f"[${b}%13s]")
+println(b)
+println(b == c, b.cap() == c.cap())
+println(f"[${b}%13s]")
 ```
 
 ```output
@@ -568,8 +568,8 @@ for i in 1..3
     b.push(i)
     c.push(i)
 
-print(b == c, b === c, *b == *c)
-print(*b)
+println(b == c, b === c, *b == *c)
+println(*b)
 ```
 
 ```output
@@ -593,13 +593,13 @@ var b: Buf[string] = buf()
 
 for name in ["ada", "grace", "ada", "edsger"] do b.push(name)
 
-print(b.contains("grace"), b.contains("alan"))
-print(b.index_of("ada"), b.last_index_of("ada"), b.index_of("alan"))
-print(b.starts_with(["ada", "grace"]), b.ends_with(["edsger"]))
+println(b.contains("grace"), b.contains("alan"))
+println(b.index_of("ada"), b.last_index_of("ada"), b.index_of("alan"))
+println(b.starts_with(["ada", "grace"]), b.ends_with(["edsger"]))
 
 b.truncate(1)
 
-print(b.contains("grace"))
+println(b.contains("grace"))
 ```
 
 ```output
@@ -622,7 +622,7 @@ struct Opaque
 
 var b: Buf[Opaque] = buf()
 
-print(b.contains(Opaque(1)))
+println(b.contains(Opaque(1)))
 ```
 
 ```error
@@ -654,13 +654,13 @@ var b: Buf[int] = buf()
 for x in [3, 1, 3, 2, 1] do b.push(x)
 
 b.sort_stable()
-print(b)
+println(b)
 b.dedup()
-print(b)
+println(b)
 
 val xs = [(2, "b"), (1, "a"), (2, "a")]
 
-print(sorted(xs), xs)
+println(sorted(xs), xs)
 ```
 
 ```output
@@ -685,7 +685,7 @@ var c = *p
 
 p.push(1)
 
-print(q.len(), c.len())
+println(q.len(), c.len())
 ```
 
 ```output
@@ -706,7 +706,7 @@ var outer: Buf[Buf[int]] = buf()
 outer.push(buf())
 outer[0].push(1)
 
-print(outer[0].len())
+println(outer[0].len())
 ```
 
 ```output
@@ -735,7 +735,7 @@ val b = a.copy()
 
 b.push(10)
 
-print(a.len(), b.len())
+println(a.len(), b.len())
 ```
 
 ```output
@@ -782,14 +782,14 @@ struct Obj
 
 val o: *Obj = ptr_cast(c_calloc(1, sizeof(Obj)))
 
-print(o.items.len(), o.items.view())
+println(o.items.len(), o.items.view())
 
 o.items = buf()
 o.items.push(7)
-print(o.items.count, o.items)
+println(o.items.count, o.items)
 
 o.items.release()
-print(o.items.len())
+println(o.items.len())
 
 c_free(ptr_cast(o))
 ```
@@ -812,11 +812,11 @@ import sysl.buf.{Buf, buf_with_capacity}
 
 var w: Buf[int] = buf_with_capacity(100, 0)
 
-print(w.len(), w.cap())
+println(w.len(), w.cap())
 
 w.push(7)
 
-print(w.len(), w.cap(), w[0])
+println(w.len(), w.cap(), w[0])
 ```
 
 ```output
@@ -862,7 +862,7 @@ val xs: []f32 = aligned(100, 64)
 
 xs[3] = 1.5
 
-print(usize(&xs[0]) % 64, xs.len, xs[3], xs[4])
+println(usize(&xs[0]) % 64, xs.len, xs[3], xs[4])
 ```
 
 ```output
@@ -884,11 +884,11 @@ import sysl.buf.{Buf, buf_filled}
 
 val disk: Buf[u8] = buf_filled(4096, 0)
 
-print(disk.len(), disk[0], disk[4095])
+println(disk.len(), disk[0], disk[4095])
 
 disk[512] = 0xEB
 
-print(disk[512], disk[513])
+println(disk[512], disk[513])
 ```
 
 ```output
@@ -910,7 +910,7 @@ val cells: Buf[&Cell] = buf_filled(3, Cell(0))
 
 cells[0].n = 7
 
-print(cells[0].n, cells[1].n, cells[2].n)
+println(cells[0].n, cells[1].n, cells[2].n)
 ```
 
 ```output
@@ -955,7 +955,7 @@ val got = c_read(&b.spare()[0], b.spare().len)
 
 b.set_len(b.len() + got)
 
-print(b.len(), b)
+println(b.len(), b)
 ```
 
 ```output
@@ -1000,7 +1000,7 @@ var b: Buf[int] = buf()
 
 b.push(1)
 
-print(b.len())
+println(b.len())
 ```
 
 ```error
@@ -1045,8 +1045,8 @@ var b: Buf[int] = buf()
 
 b.push(1)
 
-print(b.try_push(2).is_ok(), b.len())
-print(b.try_reserve(usize::Max) == Err(AllocError.CapacityOverflow), b.len(), b.cap())
+println(b.try_push(2).is_ok(), b.len())
+println(b.try_reserve(usize::Max) == Err(AllocError.CapacityOverflow), b.len(), b.cap())
 ```
 
 ```output
@@ -1097,7 +1097,7 @@ display_str("ok", out, FormatSpec(0, -1, false))
 
 putbytes(sink.text())
 prints("\n")
-print(sink.failed(), sink.text().len)
+println(sink.failed(), sink.text().len)
 ```
 
 ```output
@@ -1137,9 +1137,9 @@ impl Display for Complex
         display_pad(sink.text(), out, fmt)
     end display
 
-print(Complex(1, 2))
-print(f"[${Complex(1, 2)}%8s]")
-print(f"[${Complex(1, 2)}%-8s]")
+println(Complex(1, 2))
+println(f"[${Complex(1, 2)}%8s]")
+println(f"[${Complex(1, 2)}%-8s]")
 ```
 
 ```output

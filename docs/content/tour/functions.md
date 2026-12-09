@@ -14,8 +14,8 @@ the expression has, just as a `val` takes the type of its value:
 add(a: int, b: int) = a + b
 greeting(name: string) = "hello, " + name
 
-print("3 + 4 =", add(3, 4))
-print(greeting("sysl"))
+println("3 + 4 =", add(3, 4))
+println(greeting("sysl"))
 ```
 
 ```output
@@ -36,7 +36,7 @@ frame_kind(payload: int) -> string
     if total > 1518 then "jumbo"
     else "standard"
 
-print(frame_kind(9000), frame_kind(46))
+println(frame_kind(9000), frame_kind(46))
 ```
 
 ```output
@@ -49,7 +49,7 @@ is run for its effect.
 
 ```sysl
 greet(name: string)
-    print("hi", name)
+    println("hi", name)
 
 greet("you")
 ```
@@ -64,7 +64,7 @@ passes decides how many defaults it uses:
 ```sysl
 tag(text: string, open: string = "[", close: string = "]") = open + text + close
 
-print(tag("info"), tag("warn", "<"), tag("error", "{", "}"))
+println(tag("info"), tag("warn", "<"), tag("error", "{", "}"))
 ```
 
 ```output
@@ -80,7 +80,7 @@ An argument may also be passed by name, which keeps a call with several literal 
 window(x: int = 0, y: int = 0, width: int = 80, height: int = 24) -> string
     s"${width}x$height at $x,$y"
 
-print(window(width = 132, y = 10))
+println(window(width = 132, y = 10))
 ```
 
 ```output
@@ -97,8 +97,8 @@ decide which declaration it uses:
 show(x: int) = s"int $x"
 show(x: string) = s"str $x"
 
-print(show(1))
-print(show("a"))
+println(show(1))
+println(show("a"))
 ```
 
 ```output
@@ -120,7 +120,7 @@ zero or several need them:
 apply(f: int -> int, x: int) = f(x)
 combine(f: (int, int) -> int, a: int, b: int) = f(a, b)
 
-print(apply(x -> x + 1, 5), combine((a, b) -> a * b, 6, 7))
+println(apply(x -> x + 1, 5), combine((a, b) -> a * b, 6, 7))
 ```
 
 ```output
@@ -135,7 +135,7 @@ apply(f: int -> int, x: int) = f(x)
 
 var factor = 10
 
-print(apply(x -> x * factor, 5))
+println(apply(x -> x * factor, 5))
 ```
 
 ```output
@@ -152,7 +152,7 @@ each3(f: int -> unit)
 var total = 0
 
 each3(i -> total += i * i)
-print("the total is", total)
+println("the total is", total)
 ```
 
 ```output
@@ -172,7 +172,7 @@ keep(f: &Fn(int) -> unit) = later = Some(f)
 var total = 0
 
 keep(i -> total += i * i)
-print("the total is", total)
+println("the total is", total)
 ```
 
 ```error
@@ -197,7 +197,7 @@ each3(f: int -> unit)
 var seen: &Buf[int] = buf()
 
 each3(i -> seen.push(i * i))
-print("collected:", seen.len())
+println("collected:", seen.len())
 ```
 
 ```output

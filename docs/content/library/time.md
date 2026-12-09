@@ -31,7 +31,7 @@ the name that replaced it, or with `zone.resolve(dt)` for `resolve`:
 ```sysl
 import sysl.time.*
 
-show(d: LocalDate) = print(d)
+show(d: LocalDate) = println(d)
 ```
 
 ```error
@@ -46,9 +46,9 @@ import sysl.time.*
 var launch = date(2026, 3, 8)
 var meeting = date_time(2026, 3, 8, 9, 30, 0)
 
-print(date_text(launch), weekday_name(weekday(launch)))
-print(datetime_text(meeting))
-print(day_of_year(launch), leap_year(2026))
+println(date_text(launch), weekday_name(weekday(launch)))
+println(datetime_text(meeting))
+println(day_of_year(launch), leap_year(2026))
 ```
 
 ```output
@@ -87,10 +87,10 @@ import sysl.time.*
 var epoch = Instant(0i64)
 var later = epoch + hours(50i64)
 
-print(whole_days(since(later, epoch)), odd_hours(since(later, epoch)))
-print(whole_hours(since(epoch, later)))
-print(epoch < later, later == epoch + days(2i64) + hours(2i64))
-print(whole_hours(-hours(3i64)), whole_hours(hours(3i64) * 4i64))
+println(whole_days(since(later, epoch)), odd_hours(since(later, epoch)))
+println(whole_hours(since(epoch, later)))
+println(epoch < later, later == epoch + days(2i64) + hours(2i64))
+println(whole_hours(-hours(3i64)), whole_hours(hours(3i64) * 4i64))
 ```
 
 ```output
@@ -110,7 +110,7 @@ import sysl.time.*
 var a = Instant(0i64)
 var b = Instant(1i64)
 
-print(since(a + b, a))
+println(since(a + b, a))
 ```
 
 ```error
@@ -128,8 +128,8 @@ import sysl.time.*
 var a = Instant(0i64)
 var b = a + hours(3i64)
 
-print(whole_hours(b - a))
-print(whole_hours(a - b))
+println(whole_hours(b - a))
+println(whole_hours(a - b))
 ```
 
 ```output
@@ -158,10 +158,10 @@ import sysl.time.*
 
 var d = hours(50i64) + minutes(7i64) + seconds(30i64)
 
-print(whole_days(d), odd_hours(d), odd_minutes(d), odd_seconds(d))
-print(whole_hours(d), whole_minutes(d), whole_seconds(d))
-print(seconds(90i64) == minutes(1i64) + seconds(30i64))
-print(whole_minutes(days(1i64)))
+println(whole_days(d), odd_hours(d), odd_minutes(d), odd_seconds(d))
+println(whole_hours(d), whole_minutes(d), whole_seconds(d))
+println(seconds(90i64) == minutes(1i64) + seconds(30i64))
+println(whole_minutes(days(1i64)))
 ```
 
 ```output
@@ -188,7 +188,7 @@ import sysl.time.*
 
 var d = seconds(3i64) + millis(250i64)
 
-print(odd_seconds(d), odd_us(d))
+println(odd_seconds(d), odd_us(d))
 ```
 
 ```output
@@ -210,8 +210,8 @@ import sysl.time.*
 
 var d = millis(120i64)
 
-print(whole_millis(d), whole_micros(d), whole_seconds(d))
-print(whole_micros(micros(7i64)))
+println(whole_millis(d), whole_micros(d), whole_seconds(d))
+println(whole_micros(micros(7i64)))
 ```
 
 ```output
@@ -229,8 +229,8 @@ import sysl.time.*
 
 var d = seconds(3i64)
 
-print(whole_seconds(d * 3))
-print(whole_seconds(2 * d))
+println(whole_seconds(d * 3))
+println(whole_seconds(2 * d))
 ```
 
 ```output
@@ -263,7 +263,7 @@ import sysl.time.*
 var d = seconds(3i64)
 var w: u8 = 4
 
-print(whole_seconds(w * d))
+println(whole_seconds(w * d))
 ```
 
 ```output
@@ -287,9 +287,9 @@ one — the number, then the unit:
 ```sysl
 import sysl.time.*
 
-print(whole_millis(250.ms), whole_micros(250.ms))
-print(whole_hours(2.hours + 90.minutes), odd_minutes(2.hours + 90.minutes))
-print(whole_millis(250.ms * 4))
+println(whole_millis(250.ms), whole_micros(250.ms))
+println(whole_hours(2.hours + 90.minutes), odd_minutes(2.hours + 90.minutes))
+println(whole_millis(250.ms * 4))
 ```
 
 ```output
@@ -321,7 +321,7 @@ import sysl.time.*
 
 val n: u8 = 200
 
-print(whole_micros(n.ms))
+println(whole_micros(n.ms))
 ```
 
 ```output
@@ -380,12 +380,12 @@ import sysl.time.*
 
 var d = date(2026, 3, 8)
 
-print(year_of(d), month_of(d), day_of(d), month_name(month_of(d)))
-print(day_of_year(d), weekday_name(weekday(d)))
-print(days_in_month(2026, 2), days_in_month(2024, 2))
-print(leap_year(2000), leap_year(1900), leap_year(2024))
-print(date(1970, 1, 1).day, date(1969, 12, 31).day)
-print(weekday_name(weekday(date(1970, 1, 1))))
+println(year_of(d), month_of(d), day_of(d), month_name(month_of(d)))
+println(day_of_year(d), weekday_name(weekday(d)))
+println(days_in_month(2026, 2), days_in_month(2024, 2))
+println(leap_year(2000), leap_year(1900), leap_year(2024))
+println(date(1970, 1, 1).day, date(1969, 12, 31).day)
+println(weekday_name(weekday(date(1970, 1, 1))))
 ```
 
 ```output
@@ -416,7 +416,7 @@ stops the program at the line that wrote it rather than rolling over into March:
 ```sysl
 import sysl.time.*
 
-print(date(2026, 2, 30))
+println(date(2026, 2, 30))
 ```
 
 ```output panic
@@ -430,14 +430,14 @@ a program has *read* go through `checked_date`, which answers an `Option`, and t
 ```sysl
 import sysl.time.*
 
-print(checked_date(2026, 2, 30).is_none(), checked_date(2026, 2, 28).is_some())
+println(checked_date(2026, 2, 30).is_none(), checked_date(2026, 2, 28).is_some())
 
 val text = checked_date(2026, 2, 29) match
     Some(d) -> date_text(d)
     None -> "no such date"
 
-print(text)
-print(days_from_civil(YearMonthDay(2026, 2, 30)))
+println(text)
+println(days_from_civil(YearMonthDay(2026, 2, 30)))
 ```
 
 ```output
@@ -461,13 +461,13 @@ and the day and nothing else.
 ```sysl
 import sysl.time.*
 
-print(date(2026, 1, 31) + months(1))
-print(date(2024, 1, 31) + months(1))
-print(date(2024, 2, 29) + years(1), date(2024, 2, 29) + Period(0, 1))
-print(date(2026, 1, 31) + Period(1, 1))
-print(on_or_after(date(2026, 3, 8), Tuesday))
-print(date_time(2026, 3, 8, 9, 30, 0) + Period(0, 7))
-print(years(1) + months(2) + Period(0, 3), months(1) == Period(0, 30))
+println(date(2026, 1, 31) + months(1))
+println(date(2024, 1, 31) + months(1))
+println(date(2024, 2, 29) + years(1), date(2024, 2, 29) + Period(0, 1))
+println(date(2026, 1, 31) + Period(1, 1))
+println(on_or_after(date(2026, 3, 8), Tuesday))
+println(date_time(2026, 3, 8, 9, 30, 0) + Period(0, 7))
+println(years(1) + months(2) + Period(0, 3), months(1) == Period(0, 30))
 ```
 
 ```output
@@ -505,7 +505,7 @@ import sysl.time.*
 
 var d = date(2026, 3, 8)
 
-print(d + days(1))
+println(d + days(1))
 ```
 
 ```error
@@ -526,7 +526,7 @@ import sysl.time.*
 
 var t = time(13, 45, 30)
 
-print(hour_of(t), minute_of(t), second_of(t), us_of(t))
+println(hour_of(t), minute_of(t), second_of(t), us_of(t))
 ```
 
 ```output
@@ -544,10 +544,10 @@ import sysl.time.*
 
 var t = time(9, 30, 7)
 
-print(date(2026, 3, 8))
-print(time_text(t), time_text(time(9, 30, 0)), time_text(Time(500000)))
-print(date_time(2026, 3, 8, 9, 30, 0))
-print(offset_text(Offset(330)), offset_text(Offset(-480)), offset_text(Offset(0)))
+println(date(2026, 3, 8))
+println(time_text(t), time_text(time(9, 30, 0)), time_text(Time(500000)))
+println(date_time(2026, 3, 8, 9, 30, 0))
+println(offset_text(Offset(330)), offset_text(Offset(-480)), offset_text(Offset(0)))
 ```
 
 ```output
@@ -577,9 +577,9 @@ goes straight into a line of output. `duration_text` is the same renderer by nam
 ```sysl
 import sysl.time.*
 
-print(seconds(1i64) + micros(234567i64), millis(12i64), micros(1500i64), micros(7i64))
-print(-seconds(3i64), micros(0i64), minutes(90i64), s"took ${millis(250i64)}")
-print(duration_text(millis(1001i64)))
+println(seconds(1i64) + micros(234567i64), millis(12i64), micros(1500i64), micros(7i64))
+println(-seconds(3i64), micros(0i64), minutes(90i64), s"took ${millis(250i64)}")
+println(duration_text(millis(1001i64)))
 ```
 
 ```output
@@ -607,28 +607,28 @@ enum TimeParseError
 import sysl.time.*
 
 parse_date("2026-03-08") match
-    Ok(d) -> print(d)
-    Err(e) -> print("refused:", e)
+    Ok(d) -> println(d)
+    Err(e) -> println("refused:", e)
 
 parse_time("09:30") match
-    Ok(t) -> print(t)
-    Err(e) -> print("refused:", e)
+    Ok(t) -> println(t)
+    Err(e) -> println("refused:", e)
 
 parse_time("09:30:07.5") match
-    Ok(t) -> print(t)
-    Err(e) -> print("refused:", e)
+    Ok(t) -> println(t)
+    Err(e) -> println("refused:", e)
 
 parse_datetime("2026-03-08T09:30") match
-    Ok(x) -> print(x)
-    Err(e) -> print("refused:", e)
+    Ok(x) -> println(x)
+    Err(e) -> println("refused:", e)
 
 parse_datetime("2026-03-08 09:30:07") match
-    Ok(x) -> print(x)
-    Err(e) -> print("refused:", e)
+    Ok(x) -> println(x)
+    Err(e) -> println("refused:", e)
 
 parse_offset("+05:30") match
-    Ok(o) -> print(o)
-    Err(e) -> print("refused:", e)
+    Ok(o) -> println(o)
+    Err(e) -> println("refused:", e)
 ```
 
 ```output
@@ -658,24 +658,24 @@ microseconds.
 import sysl.time.*
 
 parse_date("2026-02-30") match
-    Ok(d) -> print(d)
-    Err(e) -> print("refused:", e)
+    Ok(d) -> println(d)
+    Err(e) -> println("refused:", e)
 
 parse_date("2026-13-01") match
-    Ok(d) -> print(d)
-    Err(e) -> print("refused:", e)
+    Ok(d) -> println(d)
+    Err(e) -> println("refused:", e)
 
 parse_date("2026/03/08") match
-    Ok(d) -> print(d)
-    Err(e) -> print("refused:", e)
+    Ok(d) -> println(d)
+    Err(e) -> println("refused:", e)
 
 parse_date("2026-03-08T") match
-    Ok(d) -> print(d)
-    Err(e) -> print("refused:", e)
+    Ok(d) -> println(d)
+    Err(e) -> println("refused:", e)
 
 parse_time("24:00") match
-    Ok(t) -> print(t)
-    Err(e) -> print("refused:", e)
+    Ok(t) -> println(t)
+    Err(e) -> println("refused:", e)
 ```
 
 ```output
@@ -705,12 +705,12 @@ import sysl.time.*
 
 var t = Instant(1772548200000000i64)
 
-print(at_offset(t, Offset(-300)))
-print(at_offset(t, Offset(330)))
-print(from_offset(at_offset(t, Offset(-300)), Offset(-300)) == t)
-print(timestamp_text(t, Offset(-300)))
-print(timestamp_text(t, Offset(0)))
-print(timestamp_text(Instant(1772548200500000i64), Offset(-300)))
+println(at_offset(t, Offset(-300)))
+println(at_offset(t, Offset(330)))
+println(from_offset(at_offset(t, Offset(-300)), Offset(-300)) == t)
+println(timestamp_text(t, Offset(-300)))
+println(timestamp_text(t, Offset(0)))
+println(timestamp_text(Instant(1772548200500000i64), Offset(-300)))
 ```
 
 ```output
@@ -752,10 +752,10 @@ import sysl.time.*
 
 var t = Instant(1772548200000000i64)
 
-print(parse_timestamp("2026-03-03T09:30:00-05:00").unwrap_or(Instant(0i64)) == t)
-print(parse_timestamp("2026-03-03 09:30-05:00").unwrap_or(Instant(0i64)) == t)
-print(parse_timestamp("2026-03-03T14:30:00Z").unwrap_or(Instant(0i64)) == t)
-print(parse_timestamp("2026-03-03T20:00:00+05:30").unwrap_or(Instant(0i64)) == t)
+println(parse_timestamp("2026-03-03T09:30:00-05:00").unwrap_or(Instant(0i64)) == t)
+println(parse_timestamp("2026-03-03 09:30-05:00").unwrap_or(Instant(0i64)) == t)
+println(parse_timestamp("2026-03-03T14:30:00Z").unwrap_or(Instant(0i64)) == t)
+println(parse_timestamp("2026-03-03T20:00:00+05:30").unwrap_or(Instant(0i64)) == t)
 ```
 
 ```output
@@ -778,9 +778,9 @@ decoration on the reading, it is what turns the reading into an instant.
 ```sysl
 import sysl.time.*
 
-print(parse_timestamp("2026-03-03T09:30:00").unwrap_err().to_string())
-print(parse_timestamp("2026-03-03T09:30:00-25:00").unwrap_err().to_string())
-print(parse_timestamp("2026-03-03T09:30:00Z ").unwrap_err().to_string())
+println(parse_timestamp("2026-03-03T09:30:00").unwrap_err().to_string())
+println(parse_timestamp("2026-03-03T09:30:00-25:00").unwrap_err().to_string())
+println(parse_timestamp("2026-03-03T09:30:00Z ").unwrap_err().to_string())
 ```
 
 ```output
@@ -817,10 +817,10 @@ eastern_2023(t: Instant) -> Offset =
 
 val eastern = RuledZone("Eastern", eastern_2023)
 
-print(eastern, eastern.offset_at(Instant(0)), utc.offset_at(Instant(0)))
-print(eastern.resolve(date_time(2023, 6, 15, 12, 0, 0)))
-print(eastern.resolve(date_time(2023, 11, 5, 1, 30, 0)))
-print(eastern.resolve(date_time(2023, 3, 12, 2, 30, 0)))
+println(eastern, eastern.offset_at(Instant(0)), utc.offset_at(Instant(0)))
+println(eastern.resolve(date_time(2023, 6, 15, 12, 0, 0)))
+println(eastern.resolve(date_time(2023, 11, 5, 1, 30, 0)))
+println(eastern.resolve(date_time(2023, 3, 12, 2, 30, 0)))
 ```
 
 ```output
@@ -842,7 +842,7 @@ import sysl.time.{Offset, RuledZone, date_time}
 
 val mins = -300
 
-print(RuledZone("fixed", t -> Offset(mins)).resolve(date_time(2023, 11, 5, 1, 30, 0)))
+println(RuledZone("fixed", t -> Offset(mins)).resolve(date_time(2023, 11, 5, 1, 30, 0)))
 ```
 
 ```output
@@ -880,18 +880,18 @@ val toronto = RuledZone("America/Toronto",
 
 val t = date_time(2026, 3, 7, 9, 0, 0).at(toronto).unwrap()
 
-print(t + Period(0, 1))
-print(t + 24.hours)
-print((t + 24.hours) - (t + Period(0, 1)))
+println(t + Period(0, 1))
+println(t + 24.hours)
+println((t + 24.hours) - (t + Period(0, 1)))
 
 val skipped = date_time(2026, 3, 8, 2, 30, 0)
 
-print(skipped.at(toronto).is_err(), skipped.at_earlier(toronto))
+println(skipped.at(toronto).is_err(), skipped.at_earlier(toronto))
 
 val twice = date_time(2026, 11, 1, 1, 30, 0)
 
-print(twice.at_earlier(toronto).offset, twice.at_later(toronto).offset)
-print(t.instant(), t.at(utc))
+println(twice.at_earlier(toronto).offset, twice.at_later(toronto).offset)
+println(t.instant(), t.at(utc))
 ```
 
 ```output
@@ -928,7 +928,7 @@ There are two clocks, and the return types are the distinction rather than a det
 import sysl.posix.time.{now, monotonic}
 
 // The wall clock: a point on the timeline, comparable with one taken on another machine.
-print(now().us > 1577836800000000)
+println(now().us > 1577836800000000)
 
 // The monotonic clock: a length of time from an origin nobody specifies.
 var t0 = monotonic()
@@ -939,8 +939,8 @@ for i in 0..<200000
 
 var took = monotonic() - t0
 
-print(took.us > 0)
-print(n != 0)
+println(took.us > 0)
+println(n != 0)
 ```
 
 ```output
@@ -963,7 +963,7 @@ stops a measurement being mistaken for a timestamp:
 import sysl.posix.time.monotonic
 import sysl.time.instant_text
 
-print(instant_text(monotonic()))
+println(instant_text(monotonic()))
 ```
 
 ```error
@@ -997,10 +997,10 @@ val busy = (thread_cpu_time() - c0).us
 sleep(millis(50))
 
 val slept = (thread_cpu_time() - c0).us - busy
-print(busy > 0)
-print(slept < 25000)
-print((cpu_time() - p0).us >= busy)
-print(n != 0)
+println(busy > 0)
+println(slept < 25000)
+println((cpu_time() - p0).us >= busy)
+println(n != 0)
 ```
 
 ```output
@@ -1025,7 +1025,7 @@ val t0 = monotonic()
 
 sleep(50.ms)
 
-print(whole_millis(monotonic() - t0) >= 50)
+println(whole_millis(monotonic() - t0) >= 50)
 ```
 
 ```output
@@ -1058,7 +1058,7 @@ var left = nanosleep(2_000_000)
 while left > 0
     left = nanosleep(left)
 
-print(whole_micros(monotonic() - t0) >= 2000)
+println(whole_micros(monotonic() - t0) >= 2000)
 ```
 
 ```output
@@ -1078,8 +1078,8 @@ import sysl.time.{timestamp_text, parse_timestamp, Resolution}
 
 val t = now()
 
-print(local_text(t) == timestamp_text(t, local_offset(t)))
-print(parse_timestamp(local_text(t)).unwrap() == t)
+println(local_text(t) == timestamp_text(t, local_offset(t)))
+println(parse_timestamp(local_text(t)).unwrap() == t)
 
 // A reading taken *from* an instant is one the clocks did show, so it is never a gap -- but it may
 // still be one of the two readings of a repeated hour.
@@ -1088,7 +1088,7 @@ val found = from_local(local(t)) match
     Ambiguous(earlier, later) -> earlier == t || later == t
     Gap(before, after) -> false
 
-print(found)
+println(found)
 ```
 
 ```output
@@ -1123,7 +1123,7 @@ import sysl.time.{now, monotonic, since, whole_micros, Instant}
 
 val y2020 = Instant(1577836800000000)
 
-print(whole_micros(since(now(), y2020)) > 0, whole_micros(monotonic()) >= 0)
+println(whole_micros(since(now(), y2020)) > 0, whole_micros(monotonic()) >= 0)
 ```
 
 ```output
@@ -1197,11 +1197,11 @@ import sysl.time.{date_time, Period, now}
 val toronto = zone("America/Toronto").unwrap()
 val t = date_time(2026, 3, 7, 9, 0, 0).at(toronto).unwrap()
 
-print(t + Period(0, 1))
-print(toronto.resolve(date_time(2026, 11, 1, 1, 30, 0)))
-print(t.at(zone("Asia/Tokyo").unwrap()), zone("+05:30").unwrap())
-print(zone("Mars/Olympus_Mons").unwrap_err())
-print(local_zone().offset_at(now()) == local_offset(now()))
+println(t + Period(0, 1))
+println(toronto.resolve(date_time(2026, 11, 1, 1, 30, 0)))
+println(t.at(zone("Asia/Tokyo").unwrap()), zone("+05:30").unwrap())
+println(zone("Mars/Olympus_Mons").unwrap_err())
+println(local_zone().offset_at(now()) == local_offset(now()))
 ```
 
 ```output
@@ -1229,9 +1229,9 @@ val toronto = RuledZone("America/Toronto", t -> offset_at(table, t).unwrap())
 
 val summer = Instant(1686844800000000)
 
-print(offset_at(table, summer).unwrap(), abbrev_at(table, summer).unwrap(), is_dst_at(table, summer).unwrap())
-print(toronto.resolve(date_time(2023, 11, 5, 1, 30, 0)))
-print(toronto.resolve(date_time(2023, 3, 12, 2, 30, 0)))
+println(offset_at(table, summer).unwrap(), abbrev_at(table, summer).unwrap(), is_dst_at(table, summer).unwrap())
+println(toronto.resolve(date_time(2023, 11, 5, 1, 30, 0)))
+println(toronto.resolve(date_time(2023, 3, 12, 2, 30, 0)))
 ```
 
 ```output
@@ -1275,7 +1275,7 @@ val toronto = parse(bytes[..]).unwrap()
 
 // 2040-07-01T12:00Z and 2040-01-15T12:00Z: past every transition either kind of file lists.
 for t in [Instant(2224756800000000), Instant(2210241600000000)]
-    print(offset_at(toronto, t).unwrap(), abbrev_at(toronto, t).unwrap())
+    println(offset_at(toronto, t).unwrap(), abbrev_at(toronto, t).unwrap())
 ```
 
 ```output
