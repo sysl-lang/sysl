@@ -3781,7 +3781,9 @@ program, rather than calling the standard module's `real.zero` out of line.
 
 So the guarantee is **the same as within one file**: a call into a package, or into another unit,
 inlines exactly where the same call would inline if both functions sat side by side — the hint is
-still a hint, and the inliner still decides. What is never carried across:
+still a hint, and the inliner still decides. Carrying a body is not inlining it: the inliner may
+still decline a large one, as it would within one file. To have every call inlined whatever the
+body's size, mark it `@inline(always)`. What is never carried across:
 
 - a function marked `@noinline`, or `@cold` without `@inline` — the call stays a call;
 - an `async` function, an interrupt handler, one placed in a `@section`, or a variadic one;
