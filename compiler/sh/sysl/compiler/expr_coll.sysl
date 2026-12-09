@@ -118,6 +118,26 @@ array_literal(cx: &Analyzer, span: Span, elems: Buf[Expr], expected: Option[Type
             cx.an.poison_over_unknown()
             return bad_expr(span)
 
+    // An element that does not finish leaves no array to build (`diverging_parts`), and stands
+    // beside elements of any type, as `never` does everywhere; the others still have to agree.
+    var stops = false
+    var first: Option[TExpr] = None
+
+    for item in ts
+        if diverges(cx, item) then stops = true
+        else if first.is_none() then first = Some(item)
+
+    if stops
+        for item in ts
+            if !diverges(cx, item) && !type_eq(texpr_type(item), texpr_type(first.unwrap())) &&
+               (elem_exp.is_none() || disagree(texpr_type(item), elem_exp.unwrap()))
+                cx.fault(span, s"an array literal needs one element type, got " +
+                         s"${type_show(texpr_type(first.unwrap()))} and ${type_show(texpr_type(item))}")
+                break
+
+        return diverging_parts(span, ts)
+    end if
+
     var mixed = false
 
     for i in 0..<ts.len()
@@ -170,6 +190,16 @@ array_fill(cx: &Analyzer, span: Span, value: Expr, count: Expr, expected: Option
     val elem_exp = expected.and_then(t -> element_wanted(t))
     val tv = type_expr(cx, value, elem_exp)
     val vt = texpr_type(tv)
+
+    // A fill value that does not finish leaves nothing to copy and no array to build
+    // (`diverging_parts`); the count, evaluated after it, is never reached.
+    if diverges(cx, tv)
+        var ts: Buf[TExpr] = buf()
+
+        ts.push(tv)
+        ts.push(type_expr(cx, count, None))
+        return diverging_parts(span, ts)
+    end if
 
     if vt == Never then cx.fault(span, s"an array cannot hold ${type_show(vt)} values")
 
@@ -805,6 +835,11 @@ private slice_expr(cx: &Analyzer, span: Span, receiver: Expr, lo: Option[Expr], 
         if hi.is_some() then read_beside_deferred(cx, hi.unwrap())
         return tr
 
+    // **A view of a literal that does not finish is that literal**: there is no array to view, and
+    // the bounds, evaluated after it, are never reached. This is what a `...T` tail written with a
+    // diverging argument comes to.
+    if diverging_part_types(tr).is_some() then return tr
+
     val want_const = expected.is_some() && read_only_view(expected.unwrap())
     val elem = slice_elem(cx, span, rt, hi)
 
@@ -1146,20 +1181,54 @@ tuple_expr(cx: &Analyzer, span: Span, elements: Buf[Expr], expected: Option[Type
 
     var ts: Buf[TExpr] = buf()
     var parts: Buf[Type] = buf()
+    var stops = false
 
     for i in 0..<elements.len()
         val want = if i < wanted.len() then Some(wanted[i]) else None
         val t = type_expr(cx, elements[i], want)
 
-        // A part is storage in the tuple, and a part that diverges leaves nothing to store.
-        if texpr_type(t) == Never then
-            cx.fault(elements[i].span, "a tuple part has to be a value, and this expression never produces one")
+        if diverges(cx, t) then stops = true
 
         ts.push(t)
         parts.push(texpr_type(t))
 
+    if stops then return diverging_parts(span, ts)
+
     TExpr(span, TStructNew(registered_tuple(cx.an, parts), ts))
 end tuple_expr
+
+// **A sequence literal holding a part that does not finish is itself an expression that does not
+// finish** (`reference/types.md § unit and never`), as `(1, panic())` is in Rust and Scala: the parts
+// before the diverging one are evaluated left to right, the diverging one runs, and nothing after it
+// is reached. No tuple or array is built, so nothing partial is ever owned: each part evaluated so
+// far is a temporary of the statement, given back on the path that leaves it (a `return`, a `break`)
+// exactly as the arguments a call evaluated before a diverging one are. Every part is kept in the
+// typed tree, so what was refused in a later one is still refused, and `diverging_part_types` can
+// read the tuple a pack tail would have been; the lowering of a later part lands after the block
+// has ended and lays down nothing.
+private diverging_parts(span: Span, ts: Buf[TExpr]) -> TExpr =
+    TExpr(span, TBlockExpr(TBlock(buf(), Some(TExpr(span, TSeq(ts))), Never)))
+
+// The type of each part of a sequence literal `diverging_parts` answered, `never` where a part
+// diverges -- what a pack tail written with a diverging argument is inferred from, one element per
+// argument, as the reference's pack rule says. Nothing for any other expression.
+diverging_part_types(t: TExpr) -> Option[Buf[Type]]
+    val block = *t.kind match
+        TBlockExpr(b) -> b
+        _ -> return None
+
+    if block.ty != Never || !block.stmts.is_empty() || block.result.is_none() then return None
+
+    var out: Buf[Type] = buf()
+
+    *block.result.unwrap().kind match
+        TSeq(ps) ->
+            for p in ps
+                out.push(texpr_type(p))
+        _ -> return None
+
+    Some(out)
+end diverging_part_types
 
 // `sizeof(T)` and `alignof(T)` -- a property of the type, known once the type is.
 // **A measurement is a `usize` whatever position it stands in.** How wide a type is is a property of

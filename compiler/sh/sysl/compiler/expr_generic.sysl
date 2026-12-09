@@ -1205,6 +1205,21 @@ left_to_default(slots: Buf[Option[Expr]]) -> Buf[bool]
 
     out
 
+// The type an argument offers the solve. **A pack tail written with an argument that does not finish
+// is the tuple of what the call wrote, `never` at that argument** (`reference/types.md § unit and
+// never`): the tail's literal is itself an expression that does not finish (`diverging_parts`), and
+// each element of the pack is read off its own argument, so `println("a", panic("stop"))` is the
+// call at `(string, never)` and diverges as a call with a diverging argument does. Anywhere else a
+// diverging argument still offers `never`, and a parameter is not inferred from it.
+private pack_reading(cx: &Analyzer, p: Param, t: TExpr) -> Type
+    if is_pack_tail(p)
+        diverging_part_types(t) match
+            Some(parts) -> return Struct(registered_tuple(cx.an, parts))
+            None -> ()
+
+    texpr_type(t)
+end pack_reading
+
 // The reading itself, for a free function and for a member alike. `known` is what the caller
 // already settled -- a member's receiver answers the type's own parameters before an argument is
 // read -- and `expected` is what the call's own position asks for.
@@ -1251,7 +1266,7 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
             val t = sandboxed_arg(inner, e.unwrap(), Some(want))
 
             read_at[i] = Some(want)
-            tys.push(texpr_type(t))
+            tys.push(pack_reading(cx, p, t))
             soft.push(false)
         else
             // **A bare reading that was refused unifies nothing**: it is waited on like a callable,
@@ -1265,7 +1280,7 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
 
             read.0 match
                 Some(t) ->
-                    tys.push(texpr_type(t))
+                    tys.push(pack_reading(cx, p, t))
                     soft.push(adaptable(cx, e.unwrap(), t) || literal_valued(cx, e.unwrap()) ||
                               open_argument(cx, e.unwrap()))
                 None ->

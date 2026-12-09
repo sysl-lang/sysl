@@ -1,0 +1,457 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status, Var}
+import sysl.text.{cstring, Search}
+
+// **A tuple, an array, a `[v; n]` fill, a pack tail or a slice tail holding a part that does not
+// finish is itself an expression that does not finish** (`reference/types.md § unit and never`): the
+// parts before the diverging one run left to right, the diverging one runs, nothing after it does,
+// and no tuple or array is built. A struct literal is a constructor call and already behaved so. The
+// rules for an expression that does not finish are unchanged around it: it cannot be bound, a
+// generic parameter is not inferred from it -- except a pack tail, each of whose elements is read
+// off its own argument -- and no unreachable-code warning follows it, as none follows a call with a
+// diverging argument.
+//
+// Every program that ends runs on the counted heap and gives back everything it took; the owned
+// parts evaluated before a `return`, a `break` or a `continue` print their drops, so an early, a late,
+// a missing or a second drop shows in the output, and the same program runs under AddressSanitizer.
+//
+// The axes: the form (tuple, array, fill, pack tail, slice tail, struct literal); where the diverging
+// part stands (first, middle, last); what diverges (`panic`, `return`, `break`, `continue`); nesting;
+// a binding, an annotated binding, a `const`, a module `val` and a generic parameter around it. Skipped
+// cells, and why: a map literal (the language has none); a diverging fill count (a count is a
+// constant); a part that is a read of storage of type `never` (no run reaches one, and
+// `tests_nvt_never_type_arg.sysl` owns those bodies).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" dlp_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" dlp_c_unsetenv(name: *u8) -> int
+
+private struct DlpRun
+    state: Status
+    out: string
+    built: bool
+    hooks: usize
+end DlpRun
+
+private dlp_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        print("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end dlp_ready
+
+// The program built and run: on the counted heap, or with `flags` handed to clang.
+private dlp_run(text: string, flags: string) -> DlpRun
+    val root = make_temp_dir("sysl-dlp").unwrap()
+    val exe = s"$root/built"
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+        val v = cstring(flags)
+
+        dlp_c_setenv(n.ptr, v.ptr, 1)
+    end if
+
+    force_alloc_counting(flags == "")
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+
+        dlp_c_unsetenv(n.ptr)
+    end if
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return DlpRun(Status.Exited(1), failure_text(why), false, 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val said = capture(exe, [], "", [Var("ASAN_OPTIONS", "detect_stack_use_after_return=1")], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> DlpRun(Status.Exited(1), "could not be started", false, hooks)
+        Ok(o) -> DlpRun(o.status, o.text + o.err.unwrap_or(""), true, hooks)
+end dlp_run
+
+// The program ran to the end, printed `want`, and gave back every allocation it made.
+private dlp_prints(text: string, want: string)
+    if !dlp_ready() then return
+
+    val run = dlp_run(text, "")
+
+    assert(run.built, run.out)
+    assert(run.state.ok(), run.out)
+    assert_eq(run.out, want)
+end dlp_prints
+
+// The same program under AddressSanitizer, instrumented, printing `want` with nothing reported.
+private dlp_asan(text: string, want: string)
+    if !dlp_ready() then return
+
+    val run = dlp_run(text, "-fsanitize=address -g")
+
+    assert(run.built, run.out)
+    assert(run.hooks > 0, s"not instrumented: ${run.out}")
+    assert(run.state.ok(), run.out)
+    assert_eq(run.out, want)
+end dlp_asan
+
+// The program panicked, having printed exactly `want` before its `panic:` line.
+private dlp_panics(text: string, want: string)
+    if !dlp_ready() then return
+
+    val run = dlp_run(text, "")
+
+    assert(run.built, run.out)
+    assert(run.state == Status.Signalled(6), s"stopped with ${run.state}, having printed '${run.out}'")
+    assert(run.out.starts_with(want) && run.out[want.bytes.len..].starts_with("panic: "), run.out)
+end dlp_panics
+
+// What `emit-llvm` prints for the program, or what the build had to say about it.
+private dlp_ir(main: string) -> string
+    val root = make_temp_dir("sysl-dlp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(root + "/main.sysl", main).unwrap()
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end dlp_ir
+
+// The program is refused with exactly this message, first, at this line and column of `main.sysl`.
+private dlp_refused(main: string, message: string, at: string)
+    if !dlp_ready() then return
+
+    val out = dlp_ir(main)
+
+    assert(out.starts_with(s"error: $message\n --> "), s"expected 'error: $message' first, got: $out")
+    assert(out.index_of(s"/main.sysl:$at\n").is_some(), s"expected it at main.sysl:$at, got: $out")
+end dlp_refused
+
+// A value that prints when it is made and when it is dropped, and a call that prints when it runs.
+private val dlp_loud: string = raw"""
+    struct Loud
+        n: int
+
+    impl Drop for Loud
+        drop(*self)
+            print("drop", self.n)
+
+    mk(n: int) -> &Loud
+        print("mk", n)
+        Loud(n)
+
+    g(n: int) -> int
+        print("g", n)
+        n
+
+    """
+
+// -- the tuple ------------------------------------------------------------------------------------
+
+@test("a tuple with a diverging part first, in the middle and last runs the parts before it, in order")
+dlp_tuple_positions()
+    dlp_prints(dlp_loud + raw"""
+        take(t: (int, int, int)) -> int = t.0
+
+        first(s: bool) -> int = take(((if s then return 1 else return 0), g(2), g(3)))
+        middle(s: bool) -> int = take((g(1), (if s then return 2 else return 0), g(3)))
+        last(s: bool) -> int = take((g(1), g(2), (if s then return 3 else return 0)))
+
+        main()
+            println(first(true))
+            println(middle(true))
+            println(last(true))
+        """, "1\ng 1\n2\ng 1\ng 2\n3\n")
+
+@test("a tuple statement whose part diverges ends the block, and nothing after it runs")
+dlp_tuple_statement()
+    dlp_prints(dlp_loud + raw"""
+        early(stop: bool) -> int
+            (g(1), (if stop then return 7 else return 8), g(3))
+            println("not reached")
+            0
+
+        main()
+            println(early(true), early(false))
+        """, "g 1\ng 1\n7 8\n")
+
+@test("the owned parts a tuple evaluated before a return are dropped once, in reverse")
+dlp_tuple_drops()
+    dlp_prints(dlp_loud + raw"""
+        take(t: (&Loud, &Loud, int, &Loud)) -> int = t.2
+
+        early(s: bool) -> int = take((mk(1), mk(2), (if s then return 5 else return 0), mk(4)))
+
+        main()
+            println(early(true))
+        """, "mk 1\nmk 2\ndrop 2\ndrop 1\n5\n")
+
+// -- arrays ---------------------------------------------------------------------------------------
+
+@test("an array with a diverging element first, in the middle and last runs the elements before it")
+dlp_array_positions()
+    dlp_prints(dlp_loud + raw"""
+        take(a: [3]int) -> int = a[0]
+
+        first(s: bool) -> int = take([(if s then return 1 else return 0), g(2), g(3)])
+        middle(s: bool) -> int = take([g(1), (if s then return 2 else return 0), g(3)])
+        last(s: bool) -> int = take([g(1), g(2), (if s then return 3 else return 0)])
+
+        main()
+            println(first(true))
+            println(middle(true))
+            println(last(true))
+        """, "1\ng 1\n2\ng 1\ng 2\n3\n")
+
+@test("the owned elements an array evaluated before a return are dropped once, in reverse")
+dlp_array_drops()
+    dlp_prints(dlp_loud + raw"""
+        take(a: [3]&Loud) -> int = a[0].n
+
+        early(s: bool) -> int = take([mk(1), mk(2), (if s then return 9 else return 0)])
+
+        main()
+            println(early(true))
+        """, "mk 1\nmk 2\ndrop 2\ndrop 1\n9\n")
+
+@test("an array literal of a diverging element alone diverges, and so does a fill of one")
+dlp_array_alone_and_fill()
+    dlp_prints(raw"""
+        alone(s: bool) -> int
+            [(if s then return 1 else return 0)]
+
+        filled(s: bool) -> int
+            [(if s then return 2 else return 0); 4]
+
+        main()
+            println(alone(true), filled(true))
+        """, "1 2\n")
+
+@test("an array's other elements still have to agree on one type")
+dlp_array_still_one_type()
+    dlp_refused("f(s: bool) -> int\n    [1, \"a\", (if s then return 2 else return 0)]\n\nmain()\n    println(f(true))\n",
+                "an array literal needs one element type, got int and string", "2:5")
+
+// -- nesting --------------------------------------------------------------------------------------
+
+@test("a diverging part inside a tuple inside an array ends both, after the earlier element is made")
+dlp_nested()
+    dlp_prints(dlp_loud + raw"""
+        take(a: [2](&Loud, int)) -> int = a[0].1
+
+        early(s: bool) -> int = take([(mk(8), 1), (mk(9), (if s then return 5 else return 0))])
+
+        inner(s: bool) -> int
+            ((g(1), (if s then return 6 else return 0)), g(2))
+
+        main()
+            println(early(true))
+            println(inner(true))
+        """, "mk 8\nmk 9\ndrop 9\ndrop 8\n5\ng 1\n6\n")
+
+// -- loops ----------------------------------------------------------------------------------------
+
+@test("break and continue as the diverging part leave the round, dropping what was made in it")
+dlp_break_continue()
+    dlp_prints(dlp_loud + raw"""
+        main()
+            for i in 0..<4
+                (mk(i), (if i % 2 == 0 then continue else break), g(9))
+                println("not reached")
+
+            println("done")
+        """, "mk 0\ndrop 0\nmk 1\ndrop 1\ndone\n")
+
+// -- the struct literal ---------------------------------------------------------------------------
+
+@test("a struct literal with a diverging field is a call with a diverging argument")
+dlp_struct_literal()
+    dlp_prints(dlp_loud + raw"""
+        struct P
+            a: &Loud
+            b: int
+
+        early(s: bool) -> int
+            val p = P(mk(5), (if s then return 3 else return 0))
+            p.b
+
+        main()
+            println(early(true))
+        """, "mk 5\ndrop 5\n3\n")
+
+// A diverging argument at a parameter that crosses by address once asked for a slot of type `never`,
+// which clang refused (`alloca void`); at one that crosses in registers it always built.
+@test("a diverging argument at a parameter crossing by address makes no call and builds")
+dlp_indirect_parameter()
+    dlp_prints(dlp_loud + raw"""
+        by_address(t: (string, int, int)) -> int = t.1
+        by_value(a: int, b: int) -> int = a + b
+
+        early(s: bool) -> int = by_address(if s then return 7 else return 8)
+        part(s: bool) -> int = by_address((s"x$s", (if s then return 9 else return 0), g(3)))
+        plain(s: bool) -> int = by_value(g(1), if s then return 4 else return 0)
+
+        main()
+            println(early(true), early(false), part(true), plain(true), by_address(("a", 2, 3)))
+        """, "g 1\n7 8 9 4 2\n")
+
+// -- the tails ------------------------------------------------------------------------------------
+
+@test("a slice tail with a diverging argument runs the arguments before it and makes no call")
+dlp_slice_tail()
+    dlp_prints(dlp_loud + raw"""
+        total(xs: ...int) -> int
+            println("called")
+            var s = 0
+
+            for x in xs
+                s += x
+
+            s
+
+        early(stop: bool) -> int = total(g(1), (if stop then return 4 else return 5), g(3))
+
+        main()
+            println(early(true), early(false), total(1, 2))
+        """, "g 1\ng 1\ncalled\n4 5 3\n")
+
+@test("println with a diverging argument prints nothing of the line, calls f once, then panics")
+dlp_println_panics()
+    dlp_panics(raw"""
+        f() -> int
+            println("inside")
+            1
+
+        main()
+            println("before")
+            println("a", f(), panic("stop"), f())
+        """, "before\ninside\n")
+
+@test("a pack tail with a returning argument writes nothing of the line, and the caller goes on")
+dlp_pack_tail_returns()
+    dlp_prints(dlp_loud + raw"""
+        early(stop: bool)
+            println("a", mk(1).n, (if stop then return else return), g(2))
+            println("not reached")
+
+        main()
+            early(true)
+            println("went on")
+        """, "mk 1\ndrop 1\nwent on\n")
+
+@test("a generic pack function is instantiated with never at the diverging argument")
+dlp_pack_generic()
+    dlp_prints(raw"""
+        count[..A](xs: ..A) -> int = int(A.len)
+
+        early(s: bool) -> int = count(1, "s", (if s then return 3 else return 0), 4.5)
+
+        main()
+            println(early(true), count(1, 2))
+        """, "3 2\n")
+
+@test("the call to println past a diverging argument is not laid down")
+dlp_println_no_code_past()
+    if !dlp_ready() then return
+
+    val ir = dlp_ir("f() -> int = 1\n\nmain()\n    println(\"a\", f(), panic(\"stop\"), f())\n")
+    val at = ir.index_of("define void @$$main()")
+
+    assert(at.is_some(), ir)
+
+    val body = ir[at.unwrap()..]
+    val ends = body.index_of("\n}\n").unwrap()
+    val main_body = body[0..<ends]
+
+    assert(main_body.index_of("@sysl$panic").is_some(), main_body)
+    assert(main_body.index_of("println").is_none(), main_body)
+    assert(main_body.count_of("@f$$") == 1, main_body)
+    assert(main_body.index_of("unreachable").is_some(), main_body)
+end dlp_println_no_code_past
+
+@test("never answers Kind.Never, so a body instantiated at it reflects on it")
+dlp_kind_never()
+    dlp_prints(raw"""
+        kind_of[T]() -> string = Kind::Image(T::Kind)
+
+        main()
+            println(kind_of[never](), kind_of[int]())
+        """, "Never Int\n")
+
+// -- what still needs a value ---------------------------------------------------------------------
+
+@test("a tuple or array literal that diverges cannot be bound, annotated or not")
+dlp_cannot_be_bound()
+    dlp_refused("main()\n    val t = (1, panic(\"a\"))\n",
+                "cannot bind 't' to an expression that never returns", "2:5")
+    dlp_refused("main()\n    val t: (int, int) = (1, panic(\"a\"))\n",
+                "cannot bind 't' to an expression that never returns", "2:5")
+    dlp_refused("main()\n    var a = [1, panic(\"a\")]\n",
+                "cannot bind 'a' to an expression that never returns", "2:5")
+
+@test("a literal that diverges is no constant and no module val")
+dlp_not_a_constant()
+    dlp_refused("const C = (1, panic(\"c\"))\n\nmain()\n    println(1)\n",
+                "a constant is a scalar, and never is not — 'C'", "1:1")
+    dlp_refused("val V = [1, panic(\"v\")]\n\nmain()\n    println(1)\n",
+                "'V' cannot be a 'val': a never value occupies nothing, so there is no storage for " +
+                "the name to stand for — write the call as a statement instead", "1:1")
+
+@test("a generic parameter is not inferred from a tuple that diverges")
+dlp_not_inferred()
+    dlp_refused("id[T](x: T) -> T = x\n\nmain()\n    id((1, panic(\"d\")))\n",
+                "cannot pass an expression that never returns as 'x' of 'id'", "4:8")
+
+// -- under AddressSanitizer -----------------------------------------------------------------------
+
+@test("every owned part dropped on a diverging path is dropped once, under AddressSanitizer")
+dlp_drops_under_asan()
+    dlp_asan(dlp_loud + raw"""
+        struct P
+            a: &Loud
+            b: int
+
+        tup(s: bool) -> int
+            val keep = mk(0)
+            val r = takes((mk(1), s"x${keep.n}", (if s then return keep.n + 5 else return 0), mk(4)))
+            r
+
+        takes(t: (&Loud, string, int, &Loud)) -> int = t.2
+
+        arr(s: bool) -> int = taken([mk(2), (if s then return 9 else return 0), mk(3)])
+
+        taken(a: [3]&Loud) -> int = a[0].n
+
+        lit(s: bool) -> int = P(mk(6), (if s then return 3 else return 0)).b
+
+        main()
+            println(tup(true), arr(true), lit(true))
+            for i in 0..<3
+                ([mk(10 + i)], (if i == 0 then continue else break))
+            println("done")
+        """, "mk 0\nmk 1\ndrop 1\ndrop 0\nmk 2\ndrop 2\nmk 6\ndrop 6\n5 9 3\nmk 10\ndrop 10\nmk 11\ndrop 11\ndone\n")

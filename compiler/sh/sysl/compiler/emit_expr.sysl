@@ -251,8 +251,14 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     // **The value comes out with a count of its own, so it is a temporary of the statement**, as a
     // branch's is (`load_result`): whatever takes it over takes that count, and otherwise the
     // statement's end gives it back.
+    // A block that does not finish has no value to hold (a sequence literal with a diverging part,
+    // `expr_coll.sysl`'s `diverging_parts`): its statements run and control ends inside it.
     TBlockExpr(b) ->
-        if zero_sized(b.ty)
+        if b.ty == Never
+            gen_block_void(e, b)
+            ends_nowhere(e, Never)
+            VNothing
+        elif zero_sized(b.ty)
             gen_block_void(e, b)
             zero_of(e, b.ty)
         else own_temp(e, gen_block_value(e, b), b.ty)
@@ -2028,9 +2034,18 @@ end arg_value
 // back with the statement's others exactly as the copy it replaces was: whether a parameter crosses in
 // registers or by address must not move a destructor.
 indirect_arg(e: *Emit, a: TExpr, still: bool, lent: bool = false) -> Val
+    val ty = texpr_type(a)
+
+    // **An argument that does not finish has no storage to cross at**: it ends the block, as it does
+    // at a parameter that crosses in registers, and the call after it is never made.
+    if ty == Never && !is_place(a)
+        gen_expr(e, a)
+        emit_term(e, InUnreachable)
+        return VNothing
+    end if
+
     if still then return address(e, a)
 
-    val ty = texpr_type(a)
     val slot = alloca(e, fresh_reg(e), lty(e, ty))
 
     gen_into(e, slot, a)
