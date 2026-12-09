@@ -178,6 +178,21 @@ private attr_of_type(cx: &Analyzer, span: Span, written: string, attr: string, a
         return cx.err(span, s"'$written::Target' is a type, what '$written' points at, and not a value " +
                       s"— ask it a question, '$written::Target::Kind', or write it where a type goes")
 
+    // **`T::Base` is a type too**, the one a subtype is built on; called with one value it is the
+    // conversion to it, as the base's own name would be, and with none it is not a value at all.
+    if attr == "Base"
+        if args.is_empty() then
+            return cx.err(span, s"'$written::Base' is a type, the one '$written' is built on, and not a " +
+                          s"value — convert to it, '$written::Base(x)', ask it a question, " +
+                          s"'$written::Base::Kind', or write it where a type goes")
+
+        val to = base_projection(cx.an, ty)
+
+        if to == Unknown then return bad_expr(span)
+
+        return base_conversion(cx, span, s"$written::Base", to, args)
+    end if
+
     // The four that describe a type's make-up are, like `Id`, asked of every type -- and of a type
     // parameter per instantiation, since each one is a fact about the type it was given.
     if reflection_attr(attr) then return reflect_attr(cx, span, written, attr, args, ty, name)
@@ -239,7 +254,7 @@ attr_type_name(cx: &Analyzer, receiver: Expr) -> Option[string] = *receiver.kind
 // as an associated type -- `Colour::First`, `int::Max` -- is a value, as it always was.
 spelled_as_type(cx: &Analyzer, e: Expr) -> bool = *e.kind match
     TypeAttr(inner, a, _, _) ->
-        if a == "Target" then names_a_type(cx, inner)
+        if a == "Target" || a == "Base" then names_a_type(cx, inner)
         else !traits_declaring(cx.an, a).is_empty() && names_a_type(cx, inner)
     Unary(op, inner) -> (op == "&" || op == "*") && names_a_type(cx, inner)
     // `(&sync View)`, `(weak Btn)` -- a mode only the type grammar spells, which the parser read as it.
@@ -286,10 +301,10 @@ private referent_written(w: TypeRef) -> Option[TypeRef] = *w.kind match
     ArrayType(length, we, _) -> if length.is_none() then Some(we) else None
     _ -> None
 
-// Whether an expression is `X::Target` over something written as a type -- `T::Target`,
-// `(&Btn)::Target::Target` -- and so names a type a call may reach an associated function through.
+// Whether an expression is `X::Target` or `X::Base` over something written as a type -- `T::Target`,
+// `(&Btn)::Target::Target`, `T::Base` -- and so names a type a call may reach an associated function through.
 target_written(cx: &Analyzer, e: Expr) -> bool = *e.kind match
-    TypeAttr(_, a, _, _) -> a == "Target" && spelled_as_type(cx, e)
+    TypeAttr(_, a, _, _) -> (a == "Target" || a == "Base") && spelled_as_type(cx, e)
     _ -> false
 
 private names_a_type(cx: &Analyzer, e: Expr) -> bool

@@ -655,6 +655,29 @@ Point(x: 1, y: 2) Some(3)
 Point(x: 3, y: 4)
 ```
 
+**A subtype prints as the integer it holds**, whatever its range: the digits are worked out in the
+type it is built on ([`T::Base`](/reference/reflection/#what-a-subtype-is-built-on)), so a range
+that excludes zero or cannot hold ten prints as well as `int` does. A `new` type with an
+`override impl Display` prints through it:
+
+```sysl
+type Mid = int within 20..30
+type Neg = int within -9..-1
+type Stamp = new int
+
+override impl Display for Stamp
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("#" + int(self).to_string(), out, fmt)
+
+val m: Mid = 25
+val n: Neg = -9
+
+println(m, n, Stamp(7))
+```
+
+```output
+25 -9 #7
+```
+
 `eprintln` is the same on standard error, and **`eprint` is `eprintln` without the newline** (and
 without a space after the last argument). They write through `eputbytes` as `eprints` does, so a
 freestanding target needs nothing more than for `println`.

@@ -1,0 +1,230 @@
+module sh.sysl.compiler
+@tests
+
+// **`T::Base`** -- the type a subtype is built on, followed to the root, and every other type itself
+// (`type_reflect.sysl`'s `base_projection`) -- and the library rendering a subtype in it, so that
+// `println` of an `int within -50..50` neither traps on its own digit arithmetic nor is refused for a
+// range that cannot hold the ten it divides by.
+//
+// Cells skipped, with the reason: a bare-metal build (the projection emits nothing of its own, and
+// the rendering it changes is the hosted `putbytes` path `tests_plp_println_library` already builds
+// freestanding); separate compilation (the answer is a type resolved while reading the body, and
+// `--std` builds the changed library as a `.syslib` that every program here links).
+
+private tbs_types() -> string = raw"""
+    type Temp = int within -50..50
+    type Mid = int within 20..30
+    type Neg = int within -9..-1
+    type High = u8 within 200..255
+    type Tiny = u3 within 1..7
+    type Inner = Temp within -5..5
+    type Stamp = new int
+    type Slot = new u8 within 0..<200
+    type Deep = new Slot
+    type Unit01 = real within 0.0..1.0
+    type Meters = u16
+
+    struct P
+        x: int
+
+    """
+
+@test("'T::Base' is the root of a subtype, a 'new' type and a nested one, and any other type itself")
+tbs_base_of_every_sort_of_type()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(tbs_types() + raw"""
+        base[T]() -> string = T::Base::Name
+
+        print(Temp::Base::Name, Inner::Base::Name, High::Base::Name, Stamp::Base::Name)
+        print(Slot::Base::Name, Deep::Base::Name, Unit01::Base::Name, Meters::Base::Name)
+        print(int::Base::Name, string::Base::Name, P::Base::Name, (*int)::Base::Name, (&P)::Base::Name)
+        print(base[Inner](), base[Deep](), base[real](), base[*Temp](), base[[2]Temp]())
+        """), "int int byte int\n" +
+              "byte byte real ushort\n" +
+              "int string P *int &P\n" +
+              "int byte real *Temp [2]Temp\n")
+end tbs_base_of_every_sort_of_type
+
+@test("'T::Base' stands where a type does: a binding, a type argument, sizeof and a further question")
+tbs_base_in_type_position()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(tbs_types() + raw"""
+        width[T]() -> usize = sizeof(T)
+
+        wide[T: Integer](x: T) -> T::Base
+            val b: T::Base = T::Base(x)
+            b * 100
+
+        val far: Mid::Base = 1000
+        val m: Mid = 25
+
+        print(far, wide(m), wide(Stamp(199)), width[Deep::Base](), sizeof(High::Base))
+        print(Kind::Image(Stamp::Base::Kind), Mid::Base::Max, Mid::Max, High::Base::Min, High::Min)
+        """), "1000 2500 19900 1 1\n" +
+              "Int 2147483647 30 0 200\n")
+end tbs_base_in_type_position
+
+@test("'T::Base' folds while compiling: a const, an @assert and an if const")
+tbs_base_in_const_context()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(tbs_types() + raw"""
+        const TOP = Temp::Base::Max
+        const ROOM = sizeof(Slot::Base) * 3
+
+        own[T]() -> string
+            if const T::Name == T::Base::Name
+                return "itself"
+
+            "built on " + T::Base::Name
+
+        @assert(Inner::Base::Kind == Kind.Int, "an int")
+        @assert(sizeof(Deep::Base) == 1, "one byte")
+
+        print(TOP, ROOM, own[int](), own[Inner](), own[Stamp](), own[P]())
+        """), "2147483647 3 itself built on int built on int itself\n")
+end tbs_base_in_const_context
+
+@test("'T::Base(x)' converts to the base, and a value already of it is answered as it is")
+tbs_base_conversion()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(tbs_types() + raw"""
+        lift[T](x: T) -> T::Base = T::Base(x)
+
+        val n: Neg = -9
+        val s = Stamp(-4)
+
+        print(Neg::Base(n) - 100, Stamp::Base(s) * 2, Deep::Base(Deep(Slot(7))) + 1)
+        print(lift(n), lift(s), lift(P(3)).x, lift("text"), lift(2.5), lift(Unit01(0.5)))
+        """), "-109 -8 8\n" +
+              "-9 -4 3 text 2.5 0.5\n")
+end tbs_base_conversion
+
+@test("a generic body at a subtype computes in 'T::Base' past the subtype's range, instantiated twice")
+tbs_base_in_a_generic_body()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(tbs_types() + raw"""
+        digits[T: Integer](x: T) -> int
+            val ten: T::Base = 10
+            val zero: T::Base = 0
+            var rest = T::Base(x)
+            var n = 0
+
+            while rest != zero
+                rest = rest / ten
+                n += 1
+
+            n
+        end digits
+
+        print(digits(Mid(25)), digits(High(255)), digits(Neg(-9)), digits(123456))
+        """), "2 3 1 6\n")
+end tbs_base_in_a_generic_body
+
+@test("an associated type a trait declares as 'Base' wins over the projection")
+tbs_base_declared_by_a_trait_wins()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        trait Layered
+            type Base
+
+        struct Cake
+            n: int
+
+        impl Layered for Cake
+            type Base = string
+
+        named[T: Layered]() -> string = T::Base::Name
+
+        print(named[Cake](), Cake::Base::Name)
+        """), "string string\n")
+end tbs_base_declared_by_a_trait_wins
+
+@test("'T::Base' alone is a type and not a value, and its left side must be a type")
+tbs_base_refusals()
+    if !enm_ready() then return
+
+    val alone = enm_outcome(tbs_types() + "print(Temp::Base)\n").0
+
+    assert(alone.contains("'Temp::Base' is a type, the one 'Temp' is built on, and not a value — " +
+                          "convert to it, 'Temp::Base(x)'"), alone)
+
+    val generic = enm_outcome(tbs_types() + "f[T]() -> int = T::Base\nprint(f[Temp]())\n").0
+
+    assert(generic.contains("'T::Base' is a type, the one 'T' is built on, and not a value"), generic)
+
+    val on_value = enm_outcome(tbs_types() + "val t: Temp = 3\nprint(t::Base(4))\n").0
+
+    assert(on_value.contains("'::Base' is a type attribute, so its left side must be a type name"), on_value)
+
+    val as_type = enm_outcome(tbs_types() + "val t: Temp = 3\nval u: t::Base = 4\nprint(u)\n").0
+
+    assert(as_type.contains("unknown type 't'"), as_type)
+
+    val arity = enm_outcome(tbs_types() + "print(Temp::Base(1, 2, 3))\n").0
+
+    assert(arity.contains("a 'Temp::Base' conversion takes exactly one value"), arity)
+end tbs_base_refusals
+
+@test("println, eprintln, print and to_string render a subtype whose range excludes 0, excludes 10, or is negative")
+tbs_println_renders_every_subtype()
+    if !enm_ready() then return
+
+    val body = raw"""
+        val a: Temp = -50
+        val b: Temp = 50
+        val m: Mid = 20
+        val m2: Mid = 30
+        val n: Neg = -9
+        val n2: Neg = -1
+        val h: High = 200
+        val h2: High = 255
+        val t: Tiny = 7
+        val i: Inner = -5
+
+        """
+
+    val want = "-50 50 20 30 -9 -1 200 255 7 -5\n"
+
+    assert_eq(enm_ran(tbs_types() + body + "println(a, b, m, m2, n, n2, h, h2, t, i)\n"), want)
+    assert_eq(enm_ran(tbs_types() + body + "eprintln(a, b, m, m2, n, n2, h, h2, t, i)\n"), want)
+    assert_eq(enm_ran(tbs_types() + body + "print(a, b, m, m2, n, n2, h, h2, t, i)\n"), want)
+    assert_eq(enm_ran(tbs_types() + body + raw"""
+        println(m.to_string(), n.to_string(), h2.to_string(), t.to_string(), s"$a|$m2|$n2|$h")
+        println(f"$m%?", f"${n}%?", m.to_string().len)
+        """), "20 -9 255 7 -50|30|-1|200\n20 -9 2\n")
+end tbs_println_renders_every_subtype
+
+@test("a 'new' type's override Display is what println and eprintln print; one without prints its base")
+tbs_println_reaches_an_override_display()
+    if !enm_ready() then return
+
+    val program = tbs_types() + raw"""
+        override impl Display for Stamp
+            display(self, out: *Writer, fmt: FormatSpec) = display_str("#" + int(self).to_string(), out, fmt)
+
+        """
+
+    assert_eq(enm_ran(program + "println(Stamp(7), Slot(199), Deep(Slot(3)), 7)\n"), "#7 199 3 7\n")
+    assert_eq(enm_ran(program + "eprintln(Stamp(-7))\n"), "#-7\n")
+    assert_eq(enm_ran(program + "print(Stamp(7))\nprintln(Stamp(7).to_string(), s\"${Stamp(8)}\")\n"),
+              "#7\n#7 #8\n")
+end tbs_println_reaches_an_override_display
+
+@test("hex, binary and octal read a subtype at the width it is built on")
+tbs_radix_reads_the_base_width()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("import sysl.fmt.{hex, binary, octal}\n\n" + tbs_types() + raw"""
+        val n: Neg = -1
+        val h: High = 255
+        val m: Mid = 25
+
+        println(hex(n), binary(h), octal(m), hex(Temp(-2)), hex(Slot(199)))
+        """), "ffffffff 11111111 31 fffffffe c7\n")
+end tbs_radix_reads_the_base_width

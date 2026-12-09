@@ -973,6 +973,33 @@ target_projection(a: &Analysis, scope: Scope, span: Span, subject: Type) -> Type
             Unknown
 end target_projection
 
+// `T::Base` written where a type is, with `T` worked out: **the type `T` is built on, followed to the
+// root**. A constrained subtype (`int within -50..50`), a `new` type, a measured `c type` and an
+// exported alias each answer the scalar under them, through any number of layers; every other type
+// answers itself. It is what library code converts to before doing arithmetic on a generic integer,
+// since a subtype's own arithmetic checks its range at every step and `T::Kind` cannot tell the two
+// apart.
+//
+// **An associated type a trait declares under the name wins**, as it does for `T::Target`. A type
+// parameter read in its own terms answers a stand-in carrying the parameter's own bounds: a subtype
+// has every trait its base has, so what the body may ask of `T` it may ask of `T::Base`, and each
+// instantiation reads the projection again at the type it was given.
+base_projection(a: &Analysis, subject: Type) -> Type
+    if subject == Unknown then return Unknown
+
+    val declared = assoc_type_opt(a, subject, "Base")
+
+    if declared.is_some() then return declared.unwrap()
+
+    subject match
+        Abstract(n, bounds) -> Abstract(s"$n::Base", bounds)
+        _ -> root_base(subject)
+
+// The scalar under every layer of a constrained type, or the type itself.
+root_base(t: Type) -> Type = t match
+    Constrained(d) -> root_base(d.base)
+    _ -> t
+
 // Why `T::Partial` names nothing, or nothing where it names the struct's partial value.
 private partial_refusal(a: &Analysis, scope: Scope, subject: Type, shown: string) -> string
     val s = underlying(subject) match
