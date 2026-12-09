@@ -1,0 +1,154 @@
+module sysl.testing
+@tests
+
+import sysl.raw.{ptr_cast, str_cast}
+import sysl.buf.{Buf, buf, byte_sink}
+import sysl.cmp.Rev
+import sysl.container.{list, deque}
+import sysl.sync.Atomic
+import sysl.text.Join
+
+// **A raw pointer inside a value the library renders shows its address and is never followed**, as
+// it does on its own and as a field of a derived rendering does. A `*P` meets `T: Display` and
+// `T: Debug` through `P`, so a container calling its element's method would read through the pointer
+// -- a fault for a foreign or null one. Every pointer here is foreign (an integer cast to an address
+// the program does not own) or null, so a rendering that followed one could not pass quietly.
+
+private val foreign: *int = ptr_cast(usize(0xbeef0))
+private val null_ptr: *int = ptr_cast(usize(0))
+
+@test("a slice and an array of raw pointers show each address, through Display and Debug")
+pointer_parts_slice_array()
+    val a = [foreign, null_ptr]
+
+    assert_eq(f"$a", "[0xbeef0, 0x0]")
+    assert_eq(f"${a}%?", "[0xbeef0, 0x0]")
+    assert_eq(f"${a[..]}", "[0xbeef0, 0x0]")
+    assert_eq(f"${a[..]}%?", "[0xbeef0, 0x0]")
+    assert_eq(f"${a}%18s", "    [0xbeef0, 0x0]")
+
+@test("an Option of a raw pointer shows the address, through Display and Debug")
+pointer_parts_option()
+    val s = Some(foreign)
+    val z = Some(null_ptr)
+
+    assert_eq(f"$s $z", "Some(0xbeef0) Some(0x0)")
+    assert_eq(f"${s}%? ${z}%?", "Some(0xbeef0) Some(0x0)")
+
+@test("a Result of raw pointers shows the address on either side, through Display and Debug")
+pointer_parts_result()
+    val ok: Result[*int, *int] = Ok(foreign)
+    val err: Result[*int, *int] = Err(null_ptr)
+
+    assert_eq(f"$ok $err", "Ok(0xbeef0) Err(0x0)")
+    assert_eq(f"${ok}%? ${err}%?", "Ok(0xbeef0) Err(0x0)")
+
+@test("a tuple holding raw pointers shows each address beside its other parts")
+pointer_parts_tuple()
+    val t = (foreign, 7, null_ptr)
+
+    assert_eq(f"$t", "(0xbeef0, 7, 0x0)")
+    assert_eq(f"${t}%?", "(0xbeef0, 7, 0x0)")
+    assert_eq(f"${(foreign,)}%?", "(0xbeef0,)")
+
+@test("a Buf and a frozen buffer of raw pointers show each address")
+pointer_parts_buf()
+    var b: Buf[*int] = buf()
+
+    b.push(foreign)
+    b.push(null_ptr)
+    assert_eq(f"$b", "[0xbeef0, 0x0]")
+    assert_eq(f"${b}%?", "[0xbeef0, 0x0]")
+
+    val f = b.freeze()
+
+    assert_eq(f"$f", "[0xbeef0, 0x0]")
+    assert_eq(f"${f}%?", "[0xbeef0, 0x0]")
+
+@test("a list and a deque of raw pointers show each address")
+pointer_parts_sequences()
+    val l = list[*int]().prepend(null_ptr).prepend(foreign)
+    var d = deque[*int]()
+
+    d.push_back(null_ptr)
+    d.push_back(foreign)
+    assert_eq(f"$l $d", "[0xbeef0, 0x0] [0x0, 0xbeef0]")
+
+@test("a range, a Rev and an Atomic of raw pointers show the address")
+pointer_parts_wrappers()
+    val r = Range(null_ptr, foreign, false)
+
+    assert_eq(f"$r", "0x0..<0xbeef0")
+    assert_eq(f"${Rev(foreign)}", "0xbeef0")
+
+    var a = Atomic(foreign)
+
+    assert_eq(a.to_string(), "Atomic(0xbeef0)")
+
+@test("join renders a raw pointer element as its address")
+pointer_parts_join()
+    val a = [foreign, null_ptr]
+
+    assert_eq(a[..].join(" "), "0xbeef0 0x0")
+
+private struct Holder derives Display
+    at: *int
+    n: int
+
+private enum Held derives Display
+    At(p: *int)
+    Nothing
+
+@test("a derived Display shows a raw pointer field or payload as its address")
+pointer_parts_derived_display()
+    assert_eq(f"${Holder(foreign, 3)}", "Holder(0xbeef0, 3)")
+    assert_eq(f"${Held.At(null_ptr)}", "At(0x0)")
+    assert_eq(f"${Holder(foreign, 3)}%?", "Holder(at: 0xbeef0, n: 3)")
+
+@test("nested containers show a pointer at any depth as its address")
+pointer_parts_nested()
+    val o: Option[[2]*int] = Some([foreign, null_ptr])
+    var b: Buf[Option[*int]] = buf()
+
+    b.push(Some(foreign))
+    b.push(None)
+    assert_eq(f"$o ${o}%?", "Some([0xbeef0, 0x0]) Some([0xbeef0, 0x0])")
+    assert_eq(f"$b", "[Some(0xbeef0), None]")
+
+// **Generic code keeps the documented reach-through**: a `T: Debug` or `T: Display` instantiated at a
+// `*P` whose body calls the member reaches `P`'s, exactly as the call written on the pointer does
+// (`reference/generics.md § A reference meets its referent's bounds`). Only the library's renderings of
+// values made of parts show the address.
+
+private struct Named
+    name: string
+
+impl Display for Named
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.name, out, fmt)
+
+impl Debug for Named
+    debug(self, out: *Writer, fmt: FormatSpec) = display_str(s"<${self.name}>", out, fmt)
+
+private shown_debug[T: Debug](x: T) -> string
+    var sink = byte_sink()
+
+    x.debug(&sink, FormatSpec(0, -1, false))
+    str_cast(sink.text())
+
+private shown_display[T: Display](x: T) -> string
+    var sink = byte_sink()
+
+    x.display(&sink, FormatSpec(0, -1, false))
+    str_cast(sink.text())
+
+private passed_on[T: Debug](x: T) -> string = shown_debug(x)
+
+@test("a generic T: Debug or T: Display at *P still reaches P's own member, through a nested generic too")
+pointer_parts_generic_reaches_target()
+    var n = Named("ann")
+    val p: *Named = &n
+
+    assert_eq(shown_debug(p), "<ann>")
+    assert_eq(shown_display(p), "ann")
+    assert_eq(passed_on(p), "<ann>")
+    assert_eq(f"${[p]}", s"[${f"${p}%?"}]")
