@@ -2403,6 +2403,77 @@ and the width is not wrong there — it is not being measured yet. The claim is 
 call, which is the first moment there is anything to settle. A condition that could *never* fold is
 still refused inside a generic, exactly as it is outside one.
 
+## `compile_warning` and `compile_error` — telling the caller while compiling
+
+An `@assert` is told at the assertion, because a broken claim is the declaration's business. A
+generic that wants to tell its **caller** something about the type the caller chose writes
+`compile_warning(message)` or `compile_error(message)` in the arm of an `if const` that chose it. The
+warning lets the build go on; the error stops it. Each is said once for every instantiation whose
+reading reaches it, and an instantiation that takes another arm says nothing:
+
+```sysl
+check[T](x: T)
+    if const T::Kind == Kind.Bool
+        compile_warning(s"a ${T::Name} is shown as a word here", at = x)
+
+relay[T](y: T) = check(y)
+
+check(1)
+relay(true)
+```
+
+```warning
+a bool is shown as a word here
+```
+
+**It is said at the caller.** The frame is found by walking back along the calls that asked for the
+instance being read: it is the first call on that chain made from a module other than the one the
+form is written in. A chain that never leaves that module ends at its outermost call, so a program's
+own generic is told at the call that chose its type arguments; a function read at no type arguments is
+told where the form is written. Above, `check[bool]` was asked for by `relay`, which was asked for
+by `relay(true)`, and that is where the warning points.
+
+**`at = p` says which argument was the mistake.** `p` is a parameter of the function the form is
+written in, or one element of a pack parameter at a compile-time index, `xs.i`. It is followed down
+the chain through every call that hands it on unchanged (`f(p)`, `f(xs.i)`, `f(xs...)`), and the
+form points at the argument the outside call wrote there. Where a call on the way computes something
+from the parameter instead, the whole outside call is the position. Without `at`, it is the call.
+
+The message is read as an `@assert`'s is: any `string` the compiler can compute while compiling,
+interpolations over what a type answers among them. `compile_error` refuses the program with it:
+
+```sysl
+narrow[T](x: T) -> T
+    if const sizeof(T) > 4
+        compile_error(s"'${T::Name}' is wider than four bytes", at = x)
+
+    x
+
+print(narrow(1i32))
+print(narrow(2i64))
+```
+
+```error
+'long' is wider than four bytes
+```
+
+`println` is the worked example in the library: a value whose whole printed form is a placeholder — a
+callable's `<fn>`, a `Writer` object's `<writer>` — is told as a warning at the argument the program
+wrote, through `compile_warning` in `println`'s own body.
+
+```sysl
+val f: &Fn(int) -> int = n -> n + 1
+
+println(1, f)
+```
+
+```warning
+printing this value shows only '<fn>': a callable carries nothing to show; print what calling it answers
+```
+
+Both are names a program may take for its own: a function or a local called `compile_warning` is
+called in their place.
+
 ## `@no_alloc` on a function — one entry point that makes no heap storage
 
 In a file's header `@no_alloc` gives the allocator up for the whole module

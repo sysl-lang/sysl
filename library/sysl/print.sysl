@@ -158,6 +158,8 @@ private line[const Err: bool, const Nl: bool, ..A](xs: ..A)
 // One value. The scalar arms need no sink and no table: they render into this frame and go straight
 // to the stream. Everything else renders itself through its trait.
 private shown[const Err: bool, T](x: T)
+    placeholder_told(x)
+
     if const T: Integer
         if const holds_ten[T]()
             var b: [digits_room[T]()]u8
@@ -175,8 +177,51 @@ private shown[const Err: bool, T](x: T)
         put[Err](b[0..<encode_utf8(x, b[0..<4])])
     elif const T: Display
         x.display(out_of[Err](), FormatSpec(0, -1, false))
+    elif const T::Kind == Kind.Opaque
+        // An opaque type's layout is its own module's, so with no `Debug` of its own all that can be
+        // shown from here is its name -- `print`'s `<H>`.
+        if const T: Debug
+            x.debug(out_of[Err](), FormatSpec(0, -1, false))
+        else
+            put[Err]("<".bytes)
+            put[Err](T::Name.bytes)
+            put[Err](">".bytes)
     else
         x.debug(out_of[Err](), FormatSpec(0, -1, false))
+
+// **A value whose whole printed form is a placeholder is told, as a warning, at the argument the
+// caller wrote**: the program still builds and prints the placeholder, but a `println(w)` that shows
+// `<writer>` was almost certainly meant to show something. The kinds and the words are `print`'s own.
+private placeholder_told[T](x: T)
+    if const T::Kind == Kind.Fn
+        compile_warning("printing this value shows only '<fn>': a callable carries nothing to show; " +
+                        "print what calling it answers", at = x)
+    elif const T::Kind == Kind.Ref || T::Kind == Kind.Pointer
+        if const T::Target::Kind == Kind.Trait
+            if const T::Target::Name == "sysl.Writer"
+                compile_warning("printing this value shows only '<writer>': a Writer object carries " +
+                                "no Debug; print the concrete sink, or ask for 'Writer + Debug'", at = x)
+            elif const names_a_call(T::Target::Name)
+                compile_warning("printing this value shows only '<fn>': a callable carries nothing " +
+                                "to show; print what calling it answers", at = x)
+    elif const T::Kind == Kind.Opaque
+        if const T::BaseName == "Task"
+            compile_warning("printing this value shows only '<task>': a task has nothing to show " +
+                            "until it is awaited — print what awaiting it answers", at = x)
+        elif const T: Debug
+            ()
+        elif const T: Display
+            ()
+        else
+            compile_warning(s"printing this value shows only '<${T::Name}>': '${T::Name}' has no " +
+                            "Debug to show it with — an opaque type's layout is its own module's; " +
+                            "print it through that module, or hold it by pointer", at = x)
+end placeholder_told
+
+// Whether a trait's name is a callable's, `Fn(int) -> int`: the one spelling no declared trait can
+// have. Any other object prints through the `Debug` its table carries.
+private const names_a_call(name: string) -> bool =
+    name.bytes.len > 2 && name.bytes[0] == u8('F') && name.bytes[1] == u8('n') && name.bytes[2] == u8('(')
 
 /** Standard error as a `Writer`, so a value renders itself onto the diagnostic stream through the
  * same `Display` it uses for standard output. It carries no state for the reason `Stdout` does not.

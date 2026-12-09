@@ -1,0 +1,293 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// `compile_warning(message)` and `compile_error(message)`: a library body telling its CALLER something
+// while it is compiled -- a warning the build survives, or a refusal it does not. Each is a statement
+// reached, like an `@assert`, inside the arm of an `if const` that chose it, so it says something once
+// for each instantiation whose reading reaches it, and nothing for one that takes another arm.
+//
+// **It is said at the caller.** The frame it is said at is found by walking back along what asked for
+// the instance being read (`AskedFrom`): the first call on that chain made from a module other than the
+// one the form is written in. A chain that never leaves the module ends at its outermost call -- so a
+// program's own generic is told at the call that chose its type arguments -- and a body nothing asked
+// for from a call (a function read at no type arguments) is told where the form is written.
+//
+// `at = p` names the part of the call that is the reader's mistake: `p` is a parameter of the function
+// the form is written in, or `xs.i` -- one element of a pack parameter at a compile-time index. It is
+// followed down the chain through every call that hands the parameter on unchanged (`f(p)`, `f(xs.i)`,
+// `f(xs...)`), and the form is said at the argument the outside call wrote there. Where a call on the
+// way computes something from it instead, the whole outside call is the position.
+//
+// The message is any `string` the compiler can compute while compiling, exactly as an `@assert`'s is: a
+// literal, an interpolation over constants and what a type answers (`T::Name`), or a `const` call.
+
+// Whether a name in call position is one of the two forms. A function or a local of the name wins.
+compile_notice_form(cx: &Analyzer, name: string) -> bool =
+    (name == "compile_warning" || name == "compile_error") && cx.lookup(name).is_none() &&
+    function_keys(cx, name).is_empty()
+
+// One position a parameter stands at: the parameter's name, and the element of a pack it is.
+private struct NoticeArg
+    param: string
+    elem: Option[int]
+end NoticeArg
+
+// What each instance's first asking call wrote, filed with where it was written so a reading of
+// another compilation that files the same name cannot be mistaken for it. Beside each argument is the
+// value of a compile-time selector it reads (`xs.i` inside a `for const`), which is only known while
+// the asking body is being read.
+private var asked_args: Map[string, (string, Span, Buf[Expr], Buf[Option[int]])] = map()
+
+// Starts a compilation's reading with nothing filed.
+forget_asked_args()
+    asked_args = map()
+
+// Files the arguments of the call that first asked for `name`, where this call is that one.
+note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
+    val from = cx.an.tables.members.asked_from.get(name)
+
+    if from.is_none() || from.unwrap().file != cx.scope.src.name then return
+    if from.unwrap().at.start != span.start || from.unwrap().at.end != span.end then return
+
+    // One line of a generic body asks again from each of that body's instances, and from each copy a
+    // `for const` makes of it; only the first asker's first reading is the one `AskedFrom` names.
+    if from.unwrap().by != cx.func_name || asked_args.has(name) then return
+
+    var selected: Buf[Option[int]] = buf()
+
+    for item in args
+        selected.push(*item.kind match
+            Field(_, sel, _) -> const_selector(cx.subst, sel)
+            _ -> None)
+
+    asked_args.put(name, (cx.scope.src.name, span, args, selected))
+end note_asked_args
+
+// `compile_warning(...)` or `compile_error(...)`, said at the caller where the reading is an instance's.
+compile_notice_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
+    var message: Option[Expr] = None
+    var at: Option[Expr] = None
+
+    for item in args
+        *item.kind match
+            NamedArg(n, value) ->
+                if n == "at" && at.is_none() then at = Some(value)
+                else
+                    return cx.err(item.span, s"'$name' takes a message and, optionally, 'at = p' naming " +
+                                  s"a parameter — there is no '$n' — $name(\"too wide\", at = x)")
+            _ ->
+                if message.is_some() then
+                    return cx.err(item.span, s"'$name' takes one message — $name(\"too wide\")")
+
+                message = Some(item)
+
+    if message.is_none() then return cx.err(span, s"'$name' takes a message — $name(\"too wide\")")
+
+    val pos = if at.is_some() then notice_arg(cx, at.unwrap()) else None
+
+    if at.is_some() && pos.is_none() then
+        return cx.err(at.unwrap().span, s"'at' names a parameter of the function '$name' is written in, " +
+                      "or one element of a pack parameter — 'at = x', 'at = xs.i'")
+
+    // The reading of a generic at its definition says nothing: no type has been chosen yet, and the
+    // arm that reached the form may not be the one any instance takes.
+    if cx.at_definition then return TExpr(span, TZero(Unit))
+
+    val said = constant_message(cx, message.unwrap().span, message.unwrap(), s"the message of this '$name'")
+
+    if said.is_none() then return TExpr(span, TZero(Unit))
+
+    val (site, where) = notice_site(cx, span, pos)
+
+    if name == "compile_error" then cx.an.fault(site, where, said.unwrap())
+    else cx.an.caution(site, where, said.unwrap())
+
+    TExpr(span, TZero(Unit))
+end compile_notice_call
+
+// The parameter `at = …` names: `p`, or `xs.i` with `i` a compile-time integer.
+private notice_arg(cx: &Analyzer, e: Expr) -> Option[NoticeArg]
+    *e.kind match
+        Ident(n) -> if param_index(own_params(cx), n).is_some() then Some(NoticeArg(n, None)) else None
+        Field(r, sel, _) -> *r.kind match
+            Ident(n) ->
+                if param_index(own_params(cx), n).is_none() then return None
+
+                val k = const_selector(cx.subst, sel)
+
+                if k.is_some() then Some(NoticeArg(n, k))
+                else if all_digits_name(sel) then Some(NoticeArg(n, Some(int(digits_value(sel)))))
+                else None
+            _ -> None
+        _ -> None
+end notice_arg
+
+// The parameter names of the function being read, which is an instance's declaration where it is one.
+private own_params(cx: &Analyzer) -> Buf[string] = params_of(cx.an, cx.func_name)
+
+private params_of(a: &Analysis, func: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val inst = a.tables.members.eval_insts.get(func)
+
+    if inst.is_some()
+        for p in inst.unwrap().0.decl.params
+            out.push(p.name)
+
+        return out
+
+    val f = a.tables.funcs.get(func)
+
+    if f.is_some()
+        for p in f.unwrap().decl.params
+            out.push(p.name)
+
+    out
+end params_of
+
+private param_index(names: Buf[string], name: string) -> Option[usize]
+    for i in 0..<names.len()
+        if names[i] == name then return Some(i)
+
+    None
+end param_index
+
+private all_digits_name(s: string) -> bool
+    if s.bytes.len == 0 || s.bytes.len > 9 then return false
+
+    for b in s.bytes
+        if b < u8('0') || b > u8('9') then return false
+
+    true
+end all_digits_name
+
+private digits_value(s: string) -> long
+    var n: long = 0
+
+    for b in s.bytes
+        n = n * 10 + long(b - u8('0'))
+
+    n
+end digits_value
+
+// Where a notice is said: the frame rule above, and within that frame's call, the argument `pos` was
+// handed down from where it can be followed that far.
+private notice_site(cx: &Analyzer, span: Span, pos: Option[NoticeArg]) -> (Scope, Span)
+    var any = false
+
+    for b in cx.subst
+        if b.name != "Self" then any = true
+
+    if !any then return (cx.scope, span)
+
+    val home = cx.scope.module_name
+    val table = cx.an.tables.members.asked_from
+    var at = cx.func_name
+    var arg = pos
+    var last: Option[AskedFrom] = None
+    var last_arg: Option[Expr] = None
+    var steps = 0
+
+    // Bounded, because a recursive generic asks for itself.
+    while steps < 64
+        val from = table.get(at)
+
+        if from.is_none() then break
+
+        val f = from.unwrap()
+        val written = written_for(cx.an, at, f, arg)
+
+        last = Some(f)
+        last_arg = written.map(w -> w.0)
+
+        if f.site.module_name != home then break
+        if f.by == at then break
+
+        arg = if written.is_some() then handed_on(cx.an, f.by, written.unwrap(), arg) else None
+        at = f.by
+        steps += 1
+    end while
+
+    if last.is_none() then return (cx.scope, span)
+
+    val f = last.unwrap()
+
+    if last_arg.is_some() then return (f.site, last_arg.unwrap().span)
+
+    (f.site, f.at)
+end notice_site
+
+// The argument the asking call wrote for the position `arg` of the instance `func`: the parameter's
+// own argument, or a pack element's, where the call wrote it there by position.
+private written_for(a: &Analysis, func: string, f: AskedFrom,
+                     arg: Option[NoticeArg]) -> Option[(Expr, Option[int])]
+    val at = written_index(a, func, f, arg)
+
+    if at.is_none() then return None
+
+    val filed = asked_args.get(func).unwrap()
+
+    Some((filed.2[at.unwrap()], filed.3[at.unwrap()]))
+end written_for
+
+private written_index(a: &Analysis, func: string, f: AskedFrom, arg: Option[NoticeArg]) -> Option[usize]
+    if arg.is_none() then return None
+
+    val filed = asked_args.get(func)
+
+    if filed.is_none() then return None
+
+    val (file, span, args, _) = filed.unwrap()
+
+    if file != f.file || span.start != f.at.start || span.end != f.at.end then return None
+
+    for item in args
+        *item.kind match
+            NamedArg(_, _) -> return None
+            _ -> ()
+
+    val k = param_index(params_of(a, func), arg.unwrap().param)
+
+    if k.is_none() then return None
+
+    val elem = arg.unwrap().elem
+
+    if elem.is_none() then return if k.unwrap() < args.len() then k else None
+
+    // A pack handed on whole is the whole of the pack, whatever element is asked for.
+    if k.unwrap() < args.len()
+        *args[k.unwrap()].kind match
+            Spread(_) -> return k
+            _ -> ()
+
+    val i = k.unwrap() + usize(elem.unwrap())
+
+    if i < args.len() then Some(i) else None
+end written_index
+
+// The position in the caller `by` that the argument `written` hands on: one of its own parameters, an
+// element of one of its packs, or a whole pack spread out (keeping the element asked for).
+private handed_on(a: &Analysis, by: string, written: (Expr, Option[int]),
+                  arg: Option[NoticeArg]) -> Option[NoticeArg]
+    val names = params_of(a, by)
+
+    *written.0.kind match
+        Ident(n) -> if param_index(names, n).is_some() then Some(NoticeArg(n, None)) else None
+        Spread(v) -> *v.kind match
+            Ident(n) ->
+                if param_index(names, n).is_none() || arg.is_none() then return None
+
+                Some(NoticeArg(n, arg.unwrap().elem))
+            _ -> None
+        Field(r, sel, _) -> *r.kind match
+            Ident(n) ->
+                if param_index(names, n).is_none() then return None
+                if written.1.is_some() then return Some(NoticeArg(n, written.1))
+                if !all_digits_name(sel) then return None
+
+                Some(NoticeArg(n, Some(int(digits_value(sel)))))
+            _ -> None
+        _ -> None
+end handed_on

@@ -1,0 +1,332 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// `compile_warning` and `compile_error` (`compile_notice.sysl`, `reference/attributes.md` §
+// `compile_warning` and `compile_error`): said once per instantiation that reaches them, at the first
+// call on the instantiation chain made from outside the module the form is written in -- at the
+// argument `at = p` follows down to, where it can be followed. `println`'s placeholder warnings are the
+// library's use of it, and are pinned against `print`'s.
+//
+// Axes: the frame (the form's own module, the program's generic, the library), the depth of the chain
+// (one call, two), the argument (named, a pack element, handed on whole, computed on the way), the arm
+// (taken, not taken), instances (one, two, one asked twice), the severity (warning, error), and each
+// placeholder kind `warn_placeholder` names (a function's address, a closure, a Writer object, a task,
+// an opaque type -- and a trait object with a table, which is not one). Skipped: a named argument at the asking call (the
+// position falls back to the whole call; `bind_params` owns that mapping, and no library form uses it).
+
+private var cnw_library_cache: Buf[Program] = buf()
+private var cnw_library_read: bool = false
+
+private cnw_library() -> Buf[Program]
+    if cnw_library_read then return cnw_library_cache
+
+    cnw_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> cnw_library_cache = units
+
+    cnw_library_cache
+end cnw_library
+
+// Every diagnostic a set of files is given, warnings and refusals alike, each as
+// `<severity> <file>:<line>:<col> <message>`, in source order.
+private cnw_said_files(files: [](string, string)) -> Buf[string]
+    var units: Buf[Program] = buf()
+
+    for item in cnw_library()
+        units.push(item)
+
+    for f in files
+        units.push(parse(source_of(f.0, forms_imported(f.1))).program)
+
+    val done = analyze_bodies(units, host_target())
+    var out: Buf[string] = buf()
+
+    for item in done.an.diagnostics()
+        out.push(s"error ${item.location()} ${item.diag.message}")
+
+    for item in done.an.warnings()
+        out.push(s"warning ${item.location()} ${item.diag.message}")
+
+    out
+end cnw_said_files
+
+private cnw_said(text: string) -> Buf[string] = cnw_said_files([("main.sysl", text)])
+
+private val cnw_check: string = raw"""
+    check[T](x: T)
+        if const T::Kind == Kind.Bool
+            compile_warning(s"a ${T::Name} here", at = x)
+        elif const T::Kind == Kind.Char
+            compile_warning("a char somewhere")
+
+    """
+
+private cnw_same(got: Buf[string], expected: []string)
+    assert(got.len() == expected.len, s"$got")
+
+    for i in 0..<expected.len
+        assert_eq(got[i], expected[i])
+end cnw_same
+
+private cnw_none(got: Buf[string]) = assert(got.is_empty(), s"$got")
+
+@test("a warning in a program's own generic is said at the argument of the call that chose its type")
+cnw_one_level()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "check(true)\n"), ["warning main.sysl:7:7 a bool here"])
+end cnw_one_level
+
+@test("through two levels of generic calls it is said at the outermost call, at the argument handed on")
+cnw_two_levels()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "relay[T](y: T) = check(y)\n\nrelay(false)\n"),
+             ["warning main.sysl:9:7 a bool here"])
+end cnw_two_levels
+
+@test("an argument computed on the way loses the position to the whole outside call")
+cnw_computed_argument()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "pick[T](y: T) = check(id(y))\n\nid[T](v: T) -> T = v\n\npick(false)\n"),
+             ["warning main.sysl:11:1 a bool here"])
+end cnw_computed_argument
+
+@test("with no 'at' it is said at the call itself")
+cnw_no_at()
+    if xvr_no_library() then return
+
+    cnw_same(cnw_said(cnw_check + "check('c')\n"), ["warning main.sysl:7:1 a char somewhere"])
+end cnw_no_at
+
+@test("an arm not taken says nothing, and an instance says it once however many calls ask for it")
+cnw_once_per_instance()
+    if xvr_no_library() then return
+
+    cnw_none(cnw_said(cnw_check + "check(1)\ncheck(\"s\")\n"))
+    cnw_same(cnw_said(cnw_check + "check(true)\ncheck(false)\ncheck(1)\n"),
+             ["warning main.sysl:7:7 a bool here"])
+
+    // Two instances reaching the arm are told apart by what their message computes.
+    val two = cnw_said(raw"""
+        check[T](x: T)
+            if const T::Kind == Kind.Int
+                compile_warning(s"an integer, ${T::Name}", at = x)
+
+        check(1i8)
+        check(1u16)
+        check(2i8)
+        """)
+
+    cnw_same(two, ["warning main.sysl:5:7 an integer, i8", "warning main.sysl:6:7 an integer, ushort"])
+end cnw_once_per_instance
+
+@test("a generic nothing instantiates says nothing, and a plain function says it where it is written")
+cnw_definition_and_plain()
+    if xvr_no_library() then return
+
+    cnw_none(cnw_said("never[T](x: T)\n    compile_warning(\"never\")\n\nprint(1)\n"))
+    cnw_same(cnw_said("plain()\n    compile_warning(\"plain\")\n\nplain()\n"),
+             ["warning main.sysl:2:5 plain"])
+end cnw_definition_and_plain
+
+@test("compile_error refuses the program at the caller, with the same frame rule")
+cnw_error_at_caller()
+    if xvr_no_library() then return
+
+    val text = raw"""
+        narrow[T](x: T) -> T
+            if const sizeof(T) > 4
+                compile_error(s"'${T::Name}' is wider than four bytes", at = x)
+
+            x
+
+        relay[T](y: T) -> T = narrow(y)
+
+        print(narrow(1i32))
+        print(relay(2i64))
+        """
+
+    cnw_same(cnw_said(text), ["error main.sysl:10:13 'long' is wider than four bytes"])
+end cnw_error_at_caller
+
+@test("a generic of another module is told at the call in the module that asked")
+cnw_other_module()
+    if xvr_no_library() then return
+
+    val got = cnw_said_files([("lib/check.sysl", "module lib\n\n" + cnw_check),
+                              ("main.sysl", "import lib.check\n\ncheck(true)\n")])
+
+    cnw_same(got, ["warning main.sysl:3:7 a bool here"])
+end cnw_other_module
+
+@test("inside its own module the chain is followed to its outermost call")
+cnw_own_module_chain()
+    if xvr_no_library() then return
+
+    val lib = "module lib\n\n" + cnw_check + "relay[T](y: T) = check(y)\n"
+    val got = cnw_said_files([("lib/check.sysl", lib),
+                              ("main.sysl", "import lib.relay\n\nrelay(true)\n")])
+
+    cnw_same(got, ["warning main.sysl:3:7 a bool here"])
+end cnw_own_module_chain
+
+@test("the forms are refused a second message, an unknown argument and an 'at' that is no parameter")
+cnw_refusals()
+    if xvr_no_library() then return
+
+    val two = cnw_said("f[T](x: T)\n    compile_warning(\"a\", \"b\")\n\nf(1)\n")
+
+    assert(two.len() >= 1 && two[0].contains("'compile_warning' takes one message"), s"$two")
+
+    val named = cnw_said("f[T](x: T)\n    compile_error(\"a\", near = x)\n\nf(1)\n")
+
+    assert(named.len() >= 1 && named[0].contains("there is no 'near'"), s"$named")
+
+    val stray = cnw_said("f[T](x: T)\n    val k = 1\n    compile_warning(\"a\", at = k)\n\nf(1)\n")
+
+    assert(stray.len() >= 1 && stray[0].contains("'at' names a parameter"), s"$stray")
+
+    val none = cnw_said("f[T](x: T)\n    compile_warning()\n\nf(1)\n")
+
+    assert(none.len() >= 1 && none[0].contains("'compile_warning' takes a message"), s"$none")
+end cnw_refusals
+
+@test("a function of the name is called in place of the form")
+cnw_shadowed()
+    if xvr_no_library() then return
+
+    cnw_none(cnw_said("compile_warning(s: string) = print(s)\n\ncompile_warning(\"mine\")\n"))
+end cnw_shadowed
+
+// -- println against print --------------------------------------------------------------------------
+
+private val cnw_kinds: string = raw"""
+    inc(n: int) -> int = n + 1
+
+    async work() -> int = 1
+
+    trait Shape
+        area(self) -> int
+
+    struct Sq
+        s: int
+
+    impl Shape for Sq
+        area(self) -> int = self.s * self.s
+
+    opaque struct H
+        x: int
+
+    val f: &Fn(int) -> int = n -> n + 1
+    val sh: &Shape = Sq(2)
+    val h = H(1)
+
+    """
+
+// The message of each warning from where it says what is shown -- past the one difference: `print`
+// names a bare identifier (`printing 'f'`) where `println`'s message, its library's, says `printing
+// this value`, since a library body cannot see how its caller spelled an argument.
+private cnw_messages(got: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in got
+        val at = item.index_of("shows only")
+
+        if at.is_some() then out.push(item[at.unwrap()..]) else out.push(item)
+
+    out
+end cnw_messages
+
+private cnw_pair(arg: string, col_print: int, col_println: int)
+    val a = cnw_said(cnw_kinds + s"print($arg)\n")
+    val b = cnw_said(cnw_kinds + s"println($arg)\n")
+
+    assert(a.len() == 1, s"$a")
+    assert(b.len() == 1, s"$b")
+    assert(a[0].starts_with(s"warning main.sysl:21:$col_print "), a[0])
+    assert(b[0].starts_with(s"warning main.sysl:21:$col_println printing this value "), b[0])
+    assert_eq(cnw_messages(b)[0], cnw_messages(a)[0])
+end cnw_pair
+
+@test("println warns for a function's address and a closure as print does, at the argument")
+cnw_println_callables()
+    if xvr_no_library() then return
+
+    cnw_pair("&inc", 7, 9)
+    cnw_pair("f", 7, 9)
+    cnw_pair("1, f", 10, 12)
+end cnw_println_callables
+
+@test("println warns for a Writer object and a task as print does")
+cnw_println_objects()
+    if xvr_no_library() then return
+
+    cnw_pair("stdout()", 7, 9)
+    cnw_pair("work()", 7, 9)
+end cnw_println_objects
+
+@test("println warns for an opaque type with no Debug as print does")
+cnw_println_opaque()
+    if xvr_no_library() then return
+
+    cnw_pair("h", 7, 9)
+
+    // And it builds, and prints the name in angle brackets as `print` does -- `x.debug` on a type
+    // with no `Debug` was refused inside the library before.
+    assert_eq(xvr_ran([("main.sysl", cnw_kinds + "println(h)\neprint(h)\nprintln(1, h, 2)\n")]),
+              "<H>\n1 <H> 2\n")
+end cnw_println_opaque
+
+@test("println's warning reaches through a program's generic to the call that chose the type")
+cnw_println_through_generic()
+    if xvr_no_library() then return
+
+    val got = cnw_said(cnw_kinds + "show[T](x: T) = println(x)\n\nshow(f)\n")
+
+    cnw_same(got, ["warning main.sysl:21:25 printing this value shows only '<fn>': a callable carries " +
+                   "nothing to show; print what calling it answers"])
+end cnw_println_through_generic
+
+@test("eprintln and eprint warn as println does")
+cnw_eprint()
+    if xvr_no_library() then return
+
+    val said = "printing this value shows only '<fn>': a callable carries nothing to show; print what " +
+               "calling it answers"
+
+    cnw_same(cnw_said(cnw_kinds + "eprintln(f)\n"), [s"warning main.sysl:21:10 $said"])
+    cnw_same(cnw_said(cnw_kinds + "eprint(1, f)\n"), [s"warning main.sysl:21:11 $said"])
+
+    // Both write to standard error, so one value of one type is one instance between them, told
+    // once, at the first call that asked for it.
+    cnw_same(cnw_said(cnw_kinds + "eprintln(f)\neprint(1, f)\n"), [s"warning main.sysl:21:10 $said"])
+
+    // Two of one type in one call are one instance too, told at the first.
+    cnw_same(cnw_said(cnw_kinds + "println(f, f)\n"), [s"warning main.sysl:21:9 $said"])
+end cnw_eprint
+
+@test("println of the ordinary kinds, and of a trait object with a table, warns about nothing")
+cnw_println_ordinary()
+    if xvr_no_library() then return
+
+    val text = cnw_kinds + "struct P\n    x: int\n\nenum E\n    A\n    B(n: int)\n\n" +
+               "println(1, 2.5, true, 'c', \"s\", P(1), E.A, E.B(2), Some(3), (1, \"t\"), [1, 2], 1u128)\n" +
+               "println(Sq(3), \"a\" + \"b\")\n"
+
+    cnw_none(cnw_said(text))
+
+    // A trait object other than a callable's or a Writer's prints through the Debug its table
+    // carries, so neither form warns for it.
+    cnw_none(cnw_said(cnw_kinds + "print(sh)\nprintln(sh)\n"))
+    assert_eq(xvr_ran([("main.sysl", cnw_kinds + "println(sh)\n")]), "Sq(s: 2)\n")
+end cnw_println_ordinary
