@@ -76,6 +76,9 @@ private struct WhyGen
     // The members `derives` clauses wrote for the program's own types, which are not translated: an
     // `==` reaching one of these compares field by field.
     derived: Buf[string]
+
+    // The generic each instance was made from, so a refusal naming a callee names it as written.
+    origins: &Table[string]
 end WhyGen
 
 // The program's own functions as a WhyML module named `name`, or the sentence saying what in it the
@@ -84,8 +87,10 @@ end WhyGen
 // `own` is the modules the program declares; none at all means the module its statements were
 // written in. `check_overflow` off drops the range obligations -- the helpers' and the parameters'
 // and the result's together, since keeping one without the others would leave a function promising
-// a result nothing makes it stay inside.
-whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool) -> Result[string, string]
+// a result nothing makes it stay inside. `origins` is the analysis's record of which generic each
+// instance came from (`typed_program_origins`).
+whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool,
+             origins: &Table[string]) -> Result[string, string]
     var mine: Buf[string] = buf()
 
     if own.is_empty() then mine.push(p.main_module) else mine = own
@@ -122,7 +127,7 @@ whyml_module(p: TProgram, own: Buf[string], name: string, check_overflow: bool) 
     end for
 
     var g = WhyGen(why_callees_first(funcs), ghosts, check_overflow, buf(), buf(), buf(), buf(), buf(), buf(), invs, buf(),
-                   buf(), buf(), derived)
+                   buf(), buf(), derived, origins)
 
     why_module(&g, name).map_err((what) -> s"the proof backend does not translate $what")
 end whyml_module
@@ -741,7 +746,8 @@ private why_expr(g: *WhyGen, e: TExpr, in_term: bool) -> Result[string, string]
             Ok("(" + why_joined(parts, "; ") + ")")
         TCall(name, args, _, _) ->
             if !why_owns(g, name) then
-                return Err(s"a call to '${module_show(name)}', which this module does not declare")
+                return Err(s"a call to '${qualified_name(g.origins.get(name).unwrap_or(name))}', which this " +
+                           "module does not declare")
 
             if in_term && !why_has(g.ghosts, name) then
                 return Err(s"a call to '${module_show(name)}' from a contract — it is a program rather " +

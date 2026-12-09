@@ -34,7 +34,7 @@ println(maybe.unwrap_or(0), "— and not one import above this line")
 |---|---|---|
 | absence and failure | `Option`, `Result`, `Fallible` | [errors and contracts](/reference/errors/) |
 | stopping | `panic`, `assert`, `exit` | below, and [attributes](/reference/attributes/) for `@test` — whose `skip(why)` is imported from `sysl.testing` |
-| rendering to standard output | `println`, and one value at a time: `prints`, `printi`, `printu`, `printr`, `printb`, `printc`, `putbytes`, `encode_utf8`; the sink itself, `Stdout` and `stdout` | below |
+| rendering to standard output | `println`, and below it `prints`, `putbytes`, `encode_utf8`; the sink itself, `Stdout` and `stdout` | below |
 | rendering to standard error | `eprintln`, `eprint`, `eprints`, `eputbytes`; the sink itself, `Stderr` and `stderr` | below |
 | rendering to a sink | `Display`, `FormatSpec`, `Writer`, `Counting`, the `display_*` family | below |
 | hashing | `Hash`, `hash_u64`, `hash_u128`, `hash_bool`, `hash_str`, `ByAddress` | below |
@@ -557,16 +557,16 @@ inside f
 a 1
 ```
 
-| static type | what it writes | the one-value function that writes the same |
-|---|---|---|
-| `string` | the bytes, as they are | `prints` |
-| any signed integer | its decimal digits, as `%lld` writes them, divided out in sysl | `printi` |
-| any unsigned integer | its decimal digits, as `%llu` writes them | `printu` |
-| `real` | the fewest digits that read back, positionally — Rust's `{}` | `printr` |
-| `f32`, `f16`, `bf16`, `f128` | the same rule at the float's own width | `printf32`, `printf16`, `printbf16`, `printq` |
-| `bool` | `true` or `false` | `printb` |
-| `char` | UTF-8 encoded in sysl, not by C | `printc` |
-| anything else | its `Display`, or its `Debug` where it has no `Display` | — |
+| static type | what it writes |
+|---|---|
+| `string` | the bytes, as they are |
+| any signed integer | its decimal digits, as `%lld` writes them, divided out in sysl |
+| any unsigned integer | its decimal digits, as `%llu` writes them |
+| `real` | the fewest digits that read back, positionally — Rust's `{}` |
+| `f32`, `f16`, `bf16`, `f128` | the same rule at the float's own width |
+| `bool` | `true` or `false` |
+| `char` | UTF-8 encoded in sysl, not by C |
+| anything else | its `Display`, or its `Debug` where it has no `Display` |
 
 ```sysl
 println(42, 3.5, true, 'é', "text", 7)
@@ -602,24 +602,17 @@ a desktop. A specifier — `${x}%.3f`, `${x}%g` — keeps its C meaning
 ([`sysl.fmt`](/library/fmt/#floats) has the rules), and [`shortest`](/library/fmt/#the-shortest-reading)
 is the same digits in `%g`'s spelling, exponent and all.
 
-The one-value functions are ordinary functions and a program may call them directly. Nothing
-separates them — the space between `println`'s arguments is `println`'s own:
+Below `println` are `prints`, which writes a string's bytes, and `putbytes`, which writes any bytes.
+Neither adds a separator or a newline — the space between `println`'s arguments is `println`'s own:
 
 ```sysl
-printi(-7)
+prints("-7")
 prints("|")
-printr(2.5)
-prints("|")
-printb(false)
-prints("|")
-printc('é')
-prints("|")
-printu(9)
-putbytes("|end\n".bytes)
+putbytes("é|end\n".bytes)
 ```
 
 ```output
--7|2.5|false|é|9|end
+-7|é|end
 ```
 
 ### `println`, `eprintln` and `eprint` are ordinary functions
@@ -740,8 +733,8 @@ above both is unchanged — every renderer, every `Display`, every `f"…"` in t
 encode_utf8(ch: char, into: []u8) -> usize
 ```
 
-`printc` encodes rather than handing the character to `snprintf`, which has no conversion that takes
-a code point — and what it uses is this, which any program may call. It writes into storage the
+`println` of a `char` encodes rather than handing the character to `snprintf`, which has no
+conversion that takes a code point — and what it uses is this, which any program may call. It writes into storage the
 caller owns and answers how many bytes it wrote. No character needs more than four, so a `[4]u8` is
 always enough and always on the stack, which is what keeps it usable where there is no allocator.
 
@@ -762,7 +755,7 @@ println(b[0], b[1], n)
 
 **It is here in `sysl` rather than beside `from_utf8` in [`sysl.text`](/library/text/), and that
 placement is forced.** A submodule may name the standard module freely and the standard module may
-not name back, so an encoder over there would be one `printc` could not call — and the second encoder
+not name back, so an encoder over there would be one `println` could not call — and the second encoder
 that would then be written for it is exactly the hand-rolled copy this function exists to prevent.
 The library carried four of them before it had this one.
 

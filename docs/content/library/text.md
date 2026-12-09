@@ -923,8 +923,8 @@ They agree with `to_string` to the byte, and that is the property that makes the
 half with an interpolation must not be able to tell which half a number came through. `push_real`
 writes what `to_string` writes for the same reason.
 
-They take `long` and `ulong` rather than one member per width — the bargain `printi` and `printu`
-make. [Overloading](/reference/declarations/) would give a set of members one *name*; it would not
+They take `long` and `ulong` rather than one member per width — the bargain `display_int` and
+`display_uint` make. [Overloading](/reference/declarations/) would give a set of members one *name*; it would not
 give them one *body*, which is what the widening buys. A narrower integer reaches them as it stands,
 since every `int` is a `long` ([implicit conversions](/reference/expressions/#which-conversions-are-implicit));
 one that is not — a `ulong` at `push_int` — is refused rather than reinterpreted:

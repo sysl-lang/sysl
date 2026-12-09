@@ -93,12 +93,12 @@ end dcd_outcome
 // defaults of the runtime's C-named hooks (`sysl_bounds_fail`, `sysl_trap`), which any program with a
 // runtime check carries. A library `@export` is weak too, so the hooks are told apart by their `sysl_`
 // names.
-private dcd_named(ir: string, form: string) -> Buf[string]
+private dcd_named(ir: string, form: string, copies: bool = false) -> Buf[string]
     var out: Buf[string] = buf()
     val lines = lines_of(ir)
 
     for line in lines
-        if line.starts_with(form) && !line.starts_with("define private")
+        if line.starts_with(form) && !line.starts_with("define private") && (copies || !dcd_library_copy(line))
             line.index_of("@") match
                 None -> ()
                 Some(at) ->
@@ -111,6 +111,12 @@ private dcd_named(ir: string, form: string) -> Buf[string]
 
     out
 end dcd_named
+
+// A file-private function of the standard module that a precompiled body calls is copied into the
+// program as an `internal` definition, live or not (`tests_lfb_prebuilt`'s ignored test is that
+// pruning). It is the library's, not a declaration the program wrote, so it is not counted here.
+private dcd_library_copy(line: string) -> bool =
+    line.starts_with("define internal") && (line.contains(" @sysl$") || line.contains(" @sysl."))
 
 private dcd_runtime_hook(name: string) -> bool = name.starts_with("sysl_") || name.starts_with("__sysl_")
 
@@ -133,7 +139,13 @@ end dcd_shown
 // The text defines exactly these symbols under names a program wrote -- the whole set the reference
 // defined for the same program, so a function kept that the reference dropped is a failure too.
 private dcd_defines_exactly(ir: string, expected: []const string)
-    val names = dcd_named(ir, "define")
+    var names = dcd_named(ir, "define")
+
+    // A library copy the test names is counted; the others are the pruning `dcd_library_copy` names.
+    for name in dcd_named(ir, "define", true)
+        if !dcd_has(names, name)
+            for i in 0..<expected.len
+                if names_as_written(name, expected[i]) then names.push(name)
 
     for i in 0..<expected.len
         assert(dcd_has(names, expected[i]), s"'${expected[i]}' is not defined; defined:${dcd_shown(names)}\n$ir")
@@ -439,8 +451,9 @@ dcd_the_same_instantiation_from_live_code()
         println(id(1))
         """), ["id.int", "main"])
 
-// The negative is about a name that exists: `sysl$printr` is what printing a `real` reaches, and the
-// text names it nowhere, while `sysl$printi` -- what the live `print(2)` reaches -- is declared.
+// The negative is about a name that exists: `sysl$println.pk1.real` is what printing a `real` reaches,
+// and the text names it nowhere, while `sysl$println.pk1.int` -- what the live `println(2)` reaches --
+// is declared.
 @test("a library function reached only from dead code is not emitted either")
 dcd_a_library_function_only_dead_code_reaches()
     if dcd_skip() then return
@@ -452,8 +465,8 @@ dcd_a_library_function_only_dead_code_reaches()
         println(2)
         """)
 
-    assert(!out.contains("@sysl$printr"), out)
-    assert(dcd_declares(out, "sysl$printi"), out)
+    assert(!out.contains("@sysl$println.pk1.real"), out)
+    assert(dcd_declares(out, "sysl$println.pk1.int"), out)
     dcd_defines_exactly(out, ["main"])
 
 @test("an unused member of a type the program does use is not emitted")
@@ -526,8 +539,10 @@ dcd_printing_a_value_that_renders_itself()
     // `stdout` reads only the standard module's constant storage, so it is compiled once in the
     // standard module's own half and the program declares it. An `int` renders in chunks of its own
     // width once `holds_ten` says ten fits; that question is an `if const`, answered while compiling,
-    // so neither it nor the `long` path a narrower width would take is emitted.
-    dcd_defines_exactly(out, ["Point.display", "main", "sysl$ten_of.int", "sysl$chunk_of.int"])
+    // so neither it nor the `long` path a narrower width would take is emitted. `println` at the
+    // program's own type is an instance only the program can build.
+    dcd_defines_exactly(out, ["Point.display", "main", "sysl$ten_of.int", "sysl$chunk_of.int",
+                              "sysl$println.pk1.Point"])
     assert(dcd_declares(out, "sysl$stdout"), out)
     assert(dcd_declares(out, "sysl$putbytes"), out)
 

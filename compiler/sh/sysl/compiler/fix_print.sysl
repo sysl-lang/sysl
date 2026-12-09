@@ -116,10 +116,16 @@ private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
     // may be describing one of the programs rewritten here.
     var mentions: Buf[usize] = buf()
 
+    // **A program glued together from literals is one program**: `"f(n: int) = n\n" + "print(f(1))"`
+    // declares in one literal what another calls. Each literal of a `+` chain is told what any of
+    // the chain declares, so a `print` of the program's own is left alone in all of them.
+    val chained = chain_blocks(toks)
+
     for i in 0..<toks.len()
         toks[i].value match
             StrLit(value) ->
-                if fix_literal(text, toks[i].span, value, buf(), kind, edits, fix) == 0 && names_print(value)
+                if fix_literal(text, toks[i].span, value, buf(), kind, edits, fix, chained[i]) == 0 &&
+                   names_print(value)
                     mentions.push(toks[i].span.start)
             StrInterp(parts, exprs, _, starts, _, _) ->
                 // The holes are the host's code; each stands in the program as a name, and its
@@ -137,7 +143,8 @@ private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
 
                 val joined = b.finish()
 
-                if fix_literal(text, toks[i].span, joined, holes, kind, edits, fix) == 0 && names_print(joined)
+                if fix_literal(text, toks[i].span, joined, holes, kind, edits, fix, chained[i]) == 0 &&
+                   names_print(joined)
                     mentions.push(toks[i].span.start)
             _ -> ()
     end for
@@ -151,10 +158,82 @@ end fix_sysl_file
 
 // A literal whose value may be a program. Answers how many calls it holds, rewritten or not.
 private fix_literal(text: string, at: Span, value: string, holes: Buf[Span], kind: UnitKind,
-                    edits: *Buf[TextEdit], fix: *FileFix) -> usize
+                    edits: *Buf[TextEdit], fix: *FileFix, chain_blocked: string) -> usize
     if !value.contains("print") then return 0
 
-    fix_unit(text, at.start, at.end, dedented(value), holes, kind, edits, fix)
+    fix_unit(text, at.start, at.end, dedented(value), holes, kind, edits, fix, chain_blocked)
+
+// The literal's value as the program sees it: a hole reads as a name.
+private literal_value(t: Tok) -> Option[string] = t match
+    StrLit(value) -> Some(value)
+    StrInterp(parts, exprs, _, _, _, _) ->
+        var b = str_builder()
+
+        for k in 0..<parts.len()
+            b.push(parts[k])
+
+            if k < exprs.len() then b.push("hole")
+
+        Some(b.finish())
+    _ -> None
+
+// For each token, why the `+` chain of literals it belongs to may not have its `print`s rewritten:
+// the first literal in it that declares, binds or imports its own `print` or `println`. Empty for a
+// token in no chain, or a chain that declares neither.
+private chain_blocks(toks: Buf[Spanned[Tok]]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for _ in 0..<toks.len() do out.push("")
+
+    var i: usize = 0
+
+    while i < toks.len()
+        if literal_value(toks[i].value).is_none()
+            i += 1
+            continue
+        end if
+
+        // The chain: literals, each after the first preceded by a `+`.
+        var last = i
+
+        while last + 2 < toks.len() && is_plus(toks[last + 1].value) &&
+              literal_value(toks[last + 2].value).is_some()
+            last += 2
+
+        var why = ""
+
+        if last > i
+            var k = i
+
+            while k <= last && why == ""
+                why = piece_blocked(dedented(literal_value(toks[k].value).unwrap()))
+                k += 2
+            end while
+        end if
+
+        var k = i
+
+        while k <= last
+            out[k] = why
+            k += 1
+
+        i = last + 1
+    end while
+
+    out
+end chain_blocks
+
+private is_plus(t: Tok) -> bool = t match
+    Keyword(text) -> text == "+"
+    _ -> false
+
+// Why one piece of a chain blocks the rest, read as `fix_unit` reads a piece: as it stands, or with
+// its indentation taken off where it does not lex as it stands.
+private piece_blocked(piece: string) -> string = scan_print(piece) match
+    Ok(s) -> s.blocked
+    Err(_) -> scan_print(flat(piece)) match
+        Ok(s) -> s.blocked
+        Err(_) -> ""
 
 // Whether the file holds tests: a line of its own reading `@tests`, or a `@test` function.
 private has_tests_line(text: string) -> bool
@@ -257,7 +336,7 @@ end fix_fences
 //
 // Answers how many calls it found, rewritten or not.
 private fix_unit(text: string, from: usize, to: usize, view: string, holes: Buf[Span], kind: UnitKind,
-                 edits: *Buf[TextEdit], fix: *FileFix) -> usize
+                 edits: *Buf[TextEdit], fix: *FileFix, chain_blocked: string = "") -> usize
     val literal = kind != Outright
 
     // A piece of a program -- a test's statements glued between other literals -- may have an
@@ -311,6 +390,9 @@ private fix_unit(text: string, from: usize, to: usize, view: string, holes: Buf[
     end if
 
     var why = scan.blocked
+
+    if why == "" && chain_blocked != ""
+        why = s"$chain_blocked, in a literal joined to this one"
 
     if why == "" && literal && !scan.shaped
         why = "the literal does not read as a program (an expected output or a quoted expression)"

@@ -4781,7 +4781,7 @@ show[T: Display](x: T)
     var out = Stdout()
 
     x.display(&out, FormatSpec(0, -1, false))
-    printc('\n')
+    putbytes("\n".bytes)
 
 show(42)
 show("through a sink of one's own")
