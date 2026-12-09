@@ -119,14 +119,11 @@ end Shape
 private plp_program(body: string, name: string) -> string =
     plp_prelude + "main()\n    " + body.replace_all("@@", name).replace_all("\n", "\n    ")
 
-// The pair: `print` and `println` over one body. Equal to each other, and to `expected`.
+// `println` over one body, against `expected`: what the compiler's own `print` form wrote for the same
+// body, pinned while both existed.
 private plp_same(body: string, expected: string)
-    val program = plp_program(body, "print")
-    val lib = plp_program(body, "println")
-    val a = plp_run(program)
-    val b = plp_run(lib)
+    val b = plp_run(plp_program(body, "println"))
 
-    assert(a.out == b.out, s"print and println differ:\nprint:   ${a.out}\nprintln: ${b.out}")
     assert(b.out == expected, s"println wrote:\n${b.out}\nexpected:\n$expected")
     assert(b.err == "", s"println wrote to standard error: ${b.err}")
 
@@ -202,6 +199,65 @@ plp_composites()
     @@((1, "x"), (1, (2.5, 'c')))
     """, "P(x: 1, y: 2) N< Color.Red Color.Green\nShape.Circle(r: 2) Shape.Square(w: 3, h: 4) Shape.Dot\n(1, x) (1, (2.5, c))\n")
 
+// A subtype or a `new` type over a scalar that is not an integer prints as its base; one with a
+// `Display` of its own prints through it. An integer subtype has its own arm and stays beside them.
+@test("println writes a subtype and a new type over a float, a char and an integer as their base")
+plp_subtypes()
+    if !plp_ready() then return
+
+    val out = plp_run(raw"""
+        type Prob = f64 within 0.0..<1.0
+        type Small = f32 within -2.0..2.0
+        type Meters = new f64
+        type Glyph = new char
+        type Even = int within 0..100
+        type Tag = new u8
+        type Shown = new f64
+
+        impl Display for Shown
+            display(self, out: *Writer, fmt: FormatSpec) = out.write("shown".bytes)
+
+        val p: Prob = 0.75
+        val s: Small = -1.5
+        val e: Even = 42
+        println(p, s, Meters(3.5), Glyph('q'), e, Tag(9), Shown(1.0))
+        eprintln(p, Glyph('é'))
+        """)
+
+    assert_eq(out.out, "0.75 -1.5 3.5 q 42 9 shown\n")
+    assert_eq(out.err, "0.75 é\n")
+
+// A trait object prints through the table it carries, raw or counted; only a pointer at a value that
+// is not a trait shows an address.
+@test("println writes a raw trait object and a counted one through their tables, not as addresses")
+plp_trait_objects()
+    if !plp_ready() then return
+
+    val out = plp_run(raw"""
+        trait Size
+            size(self) -> int
+
+        struct Box
+            n: int
+
+        impl Size for Box
+            size(self) -> int = self.n
+
+        impl Display for Box
+            display(self, out: *Writer, fmt: FormatSpec) = out.write("box".bytes)
+
+        val counted: &Size = Box(4)
+        var b = Box(5)
+        val raw: *Size = &b
+        val shown: *Display = &b
+        val plain: *int = null
+        println(counted, raw, shown, plain)
+        eprintln(raw)
+        """)
+
+    assert_eq(out.out, "Box(n: 4) Box(n: 5) box 0x0\n")
+    assert_eq(out.err, "Box(n: 5)\n")
+
 @test("println writes an Option, a Result, an array and a slice as print does")
 plp_containers()
     if !plp_ready() then return
@@ -275,7 +331,7 @@ plp_pointer_array()
 
     assert_eq(a.out, "[0xbeef0, 0x0]\nSome(0xbeef0)\n")
 
-@test("print, println and eprintln show every library container of raw pointers as addresses")
+@test("println and eprintln show every library container of raw pointers as addresses")
 plp_pointer_containers()
     if !plp_ready() then return
 
@@ -293,12 +349,10 @@ main()
     b.push(z)
     @@([p, z], [p, z][..], Some(z), r, (p, z), b)
 """
-    val a = plp_run(text.replace_all("@@", "print"))
     val b = plp_run(text.replace_all("@@", "println"))
     val e = plp_run(text.replace_all("@@", "eprintln"))
     val expected = "[0xbeef0, 0x0] [0xbeef0, 0x0] Some(0x0) Err(0x0) (0xbeef0, 0x0) [0xbeef0, 0x0]\n"
 
-    assert_eq(a.out, expected)
     assert_eq(b.out, expected)
     assert_eq(e.err, expected)
     assert_eq(e.out, "")
@@ -307,11 +361,9 @@ main()
 plp_pointers_shown()
     if !plp_ready() then return
 
-    val a = plp_run(plp_pointers.replace_all("@@", "print"))
     val b = plp_run(plp_pointers.replace_all("@@", "println"))
     val expected = "0x0 0xbeef0\n0x10 Holder(at: 0xbeef0)\nfalse true\n"
 
-    assert(a.out == b.out, s"print and println differ:\nprint:   ${a.out}\nprintln: ${b.out}")
     assert(b.out == expected, s"println wrote:\n${b.out}\nexpected:\n$expected")
     assert(b.err == "", s"println wrote to standard error: ${b.err}")
 
@@ -365,7 +417,9 @@ plp_eprint_empty()
 
 // ---- a generic body ----
 
-@test("println prints an unbounded type parameter, which print refuses")
+// The compiler's own `print` refused this body with "'print' needs 'T: Display'"; the library's
+// println asks each instantiation instead, so the body builds with nothing to say.
+@test("println prints an unbounded type parameter, which the retired print form refused")
 plp_generic()
     if !plp_ready() then return
 
@@ -384,9 +438,7 @@ main()
 
     assert(a.out == "5\ns\nP(x: 3, y: 4)\nN<\nSome(2.5)\n9\n(1, c)\n", s"output was: ${a.out}")
 
-    val refused = plp_err("show[T](x: T) = println(x)\nmain()\n    show(5)\n")
-
-    assert(refused.index_of("'print' needs").is_some(), s"expected print to refuse an unbounded T, got: $refused")
+    assert_eq(plp_err("show[T](x: T) = println(x)\nmain()\n    show(5)\n"), "")
 
 // ---- a user's own name ----
 
@@ -432,13 +484,9 @@ private plp_freestanding(name: string) -> Result[string, string]
     Ok(text)
 end plp_freestanding
 
-@test("println builds for a freestanding target, as print does")
+@test("println and eprintln build for a freestanding target")
 plp_freestanding_builds()
     if !plp_ready() then return
-
-    plp_freestanding("print") match
-        Err(why) -> assert(false, s"print: $why")
-        Ok(_) -> ()
 
     plp_freestanding("println") match
         Err(why) -> assert(false, s"println: $why")
