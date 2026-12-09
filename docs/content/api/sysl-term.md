@@ -18,7 +18,7 @@ would be no facility at all.
 A sequence is written where the text it affects is written, because that is what it is -- a mark
 in the stream rather than a property of a string:
 
-print(f"{red}{bold}error{reset}: {msg}")
+println(f"{red}{bold}error{reset}: {msg}")
 
 ## What is not here, and why
 
@@ -33,7 +33,7 @@ it is made of. A hosted program imports both and asks once:
 
 val paint = color()
 
-print(f"${if paint then red else ""}error${if paint then reset else ""}: ${msg}")
+println(f"${if paint then red else ""}error${if paint then reset else ""}: ${msg}")
 
 The split is what serves both audiences instead of choosing between them, and it shows up in the
 import, which is honest about what the second one costs.

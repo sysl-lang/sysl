@@ -28,7 +28,7 @@ restores exactly what was found rather than a set of settings somebody chose.
         prints("password: ")
         val typed = read_line()
         cooked()
-        print()
+        println()
 
 **Signals go in both, and that is not the obvious choice.** A program interrupted with the terminal
 changed leaves a shell that shows nothing as it is typed, which the user has to fix by typing
@@ -114,7 +114,7 @@ raw_of(m: Mode) -> Mode
 ```
 
 Raw mode over `m`: no line editing, no echo, no signals, a read waiting for one byte and no
-longer -- and output still processed, `\n` going out as `\r\n`, so every `print` in the program
+longer -- and output still processed, `\n` going out as `\r\n`, so every `println` in the program
 goes on working.
 
 **The output settings are asserted rather than kept**, because a terminal does not always still

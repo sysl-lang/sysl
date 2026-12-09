@@ -344,7 +344,7 @@ what the bytes are worth. `entropy_from_os` fills a slice straight from the kern
 ```
 var raw: [16]u8
 
-if entropy_from_os(raw[0..<16]) then print(v4_of(raw))
+if entropy_from_os(raw[0..<16]) then println(v4_of(raw))
 ```
 
 Six of the 128 bits are overwritten, which is the version and the variant and is what makes it a

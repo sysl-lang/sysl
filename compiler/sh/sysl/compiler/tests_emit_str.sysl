@@ -125,8 +125,6 @@ a_literal_is_three_words()
               "lit"),
               "define { ptr, ptr, i64 } @lit$$sysl() {\n" +
               "entry:\n" +
-              "  %t1 = extractvalue { ptr, ptr, i64 } { ptr null, ptr @.str1, i64 2 }, 0\n" +
-              "  call void @arc.retain_maybe(ptr %t1)\n" +
               "  ret { ptr, ptr, i64 } { ptr null, ptr @.str1, i64 2 }\n" +
               "}\n")
 end a_literal_is_three_words
@@ -1003,9 +1001,11 @@ a_destructor_survives_pruning()
               "define void @Env.drop(%struct.Env %self.param) {\n" +
               "entry:\n" +
               "  %self.addr = alloca %struct.Env\n" +
+              "  %t1 = alloca %struct.$tuple1.string\n" +
               "  store %struct.Env %self.param, ptr %self.addr\n" +
-              "  call void @sysl$prints({ ptr, ptr, i64 } { ptr null, ptr @.str1, i64 10 })\n" +
-              "  call void @sysl$printc(i32 10)\n" +
+              "  %t2 = insertvalue %struct.$tuple1.string undef, { ptr, ptr, i64 } { ptr null, ptr @.str1, i64 10 }, 0\n" +
+              "  store %struct.$tuple1.string %t2, ptr %t1\n" +
+              "  call void @sysl$println.pk1.string.owned(ptr %t1)\n" +
               "  ret void\n" +
               "}\n")
 end a_destructor_survives_pruning
@@ -1095,8 +1095,8 @@ private str_program_text(defs: string, entry: string) -> string
 end str_program_text
 
 // **Module storage is laid down after every body, the entry point and the helpers**, so the string a
-// `val` holds is numbered after every string any of them uses -- `main`'s "one" is `.str1` though
-// `greeting` was declared first. Read out of the reference: `sysl emit-llvm .` over the same two
+// `val` holds is numbered after every string any of them uses -- `main`'s "one" is `.str3` (after
+// the two `println` itself lays down) though `greeting` was declared first. Read out of the reference: `sysl emit-llvm .` over the same two
 // files.
 @test("a val's string is numbered after the entry point's")
 a_vals_string_is_numbered_after_the_entry_points()
@@ -1106,10 +1106,10 @@ a_vals_string_is_numbered_after_the_entry_points()
                                 "module sh.app\n\nprintln(\"one\")\nprintln(greeting)\n")
 
     assert(text.contains(
-               "@sh.app$greeting = private constant { ptr, ptr, i64 } { ptr null, ptr @.str2, i64 5 }\n"),
+               "@sh.app$greeting = private constant { ptr, ptr, i64 } { ptr null, ptr @.str4, i64 5 }\n"),
            text)
-    assert(text.contains("@.str1 = private constant [4 x i8] c\"one\\00\"\n" +
-                         "@.str2 = private constant [6 x i8] c\"hello\\00\"\n"), text)
+    assert(text.contains("@.str3 = private constant [4 x i8] c\"one\\00\"\n" +
+                         "@.str4 = private constant [6 x i8] c\"hello\\00\"\n"), text)
 
     var main_text = ""
     val texts = func_texts(text)
@@ -1120,16 +1120,19 @@ a_vals_string_is_numbered_after_the_entry_points()
     assert_eq(main_text,
               "define i32 @main(i32 %argc, ptr %argv) {\n" +
               "entry:\n" +
+              "  %t1 = alloca %struct.$tuple1.string\n" +
+              "  %t3 = alloca %struct.$tuple1.string\n" +
               "  call void @sysl_install_stack_guard()\n" +
-              "  call void @sysl$prints({ ptr, ptr, i64 } { ptr null, ptr @.str1, i64 3 })\n" +
-              "  call void @sysl$printc(i32 10)\n" +
-              "  %t1 = load { ptr, ptr, i64 }, ptr @sh.app$greeting\n" +
-              "  %t2 = extractvalue { ptr, ptr, i64 } %t1, 0\n" +
-              "  call void @arc.retain_maybe(ptr %t2)\n" +
-              "  call void @sysl$prints({ ptr, ptr, i64 } %t1)\n" +
-              "  call void @sysl$printc(i32 10)\n" +
-              "  %t3 = extractvalue { ptr, ptr, i64 } %t1, 0\n" +
-              "  call void @arc.release_maybe(ptr %t3)\n" +
+              "  %t2 = insertvalue %struct.$tuple1.string undef, { ptr, ptr, i64 } { ptr null, ptr @.str3, i64 3 }, 0\n" +
+              "  store %struct.$tuple1.string %t2, ptr %t1\n" +
+              "  call void @sysl$println.pk1.string.owned(ptr %t1)\n" +
+              "  %t4 = load { ptr, ptr, i64 }, ptr @sh.app$greeting\n" +
+              "  %t5 = insertvalue %struct.$tuple1.string undef, { ptr, ptr, i64 } %t4, 0\n" +
+              "  call void @arc.copy.$tuple1.string(%struct.$tuple1.string %t5)\n" +
+              "  store %struct.$tuple1.string %t5, ptr %t3\n" +
+              "  call void @sysl$println.pk1.string.owned(ptr %t3)\n" +
+              "  %t6 = load %struct.$tuple1.string, ptr %t3\n" +
+              "  call void @arc.dispose.$tuple1.string(%struct.$tuple1.string %t6)\n" +
               "  ret i32 0\n" +
               "}\n")
 end a_vals_string_is_numbered_after_the_entry_points

@@ -42,7 +42,7 @@ the answer cannot change under a running program in any way that matters:
 
     val paint = color()
 
-    print(f"${if paint then red else ""}error${if paint then reset else ""}: ${msg}")
+    println(f"${if paint then red else ""}error${if paint then reset else ""}: ${msg}")
 
 ## Index
 

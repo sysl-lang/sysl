@@ -297,7 +297,7 @@ spawn(&producer, &ch)
 
 loop
     ch.receive() match
-        Some(v) -> print(v)
+        Some(v) -> println(v)
         None -> break
 ```
 

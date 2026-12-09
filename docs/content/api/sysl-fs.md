@@ -1504,7 +1504,7 @@ given up -- the buffer and the latches beside it are the file's own bookkeeping.
 impl Display for IoError
 ```
 
-So that `print(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
+So that `println(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
 
 ### Display for Kind
 

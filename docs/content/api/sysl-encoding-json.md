@@ -273,7 +273,7 @@ impl Display for Fault
 impl Display for Json
 ```
 
-The value as JSON, compactly. Rendering goes straight into the sink, so `print(j)` writes a large
+The value as JSON, compactly. Rendering goes straight into the sink, so `println(j)` writes a large
 document with nothing assembled in the middle.
 
 ### Display for JsonDecoder

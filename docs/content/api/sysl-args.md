@@ -23,7 +23,7 @@ It stays public for that reason and for one more: this is the only surface on wh
 vector's *failure* can be reached at all, since a well-formed one is all a real process will ever
 hand over.
 
-It is also why it cannot live beside the platform externs in `sysl.sys`. This calls `print` and
+It is also why it cannot live beside the platform externs in `sysl.sys`. This calls `println` and
 `exit`, which are `sysl`'s, and `sysl` reaches `sysl.sys` for its printing -- putting both here
 would make the two modules depend on each other, which `13 s6` refuses. What is left in `sys` is a
 leaf that needs nothing, which is what a platform module should be.
@@ -352,7 +352,7 @@ the fields below are what they are rather than a pointer into something shared.
 impl Display for ArgError
 ```
 
-So that `print(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
+So that `println(e)` and `f"$e%s"` say the sentence rather than the shape of the value.
 
 ### Display for Scan
 

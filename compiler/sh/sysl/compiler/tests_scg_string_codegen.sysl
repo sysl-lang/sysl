@@ -95,8 +95,9 @@ scg_a_literal_is_a_constant()
 
     val out = scg_ir("println(\"hi\")\n")
 
-    assert(out.contains("@.str1 = private constant [3 x i8] c\"hi\\00\""), out)
-    assert(out.contains("{ ptr null, ptr @.str1, i64 2 }"), out)
+    // .str1 and .str2 are the separator and the newline `println` lays down
+    assert(out.contains("@.str3 = private constant [3 x i8] c\"hi\\00\""), out)
+    assert(out.contains("{ ptr null, ptr @.str3, i64 2 }"), out)
 
 @test("a length is a word of the value rather than a walk over the bytes")
 scg_a_length_is_a_word_of_the_value()
@@ -120,8 +121,13 @@ scg_a_literals_owner_is_null()
 
     val out = scg_ir("var s = \"hi\"\nprintln(s.len)\n")
 
-    assert(out.contains("call void @arc.retain_maybe(ptr %t1)"), out)
-    assert(out.contains("define private void @arc.retain_maybe(ptr %p) {"), out)
+    // storing a literal takes no share at all; the variable's release at the end of its scope is
+    // still laid down, as it may hold an owned string by then, and on the literal's null it is a no-op
+    assert(out.contains("  store { ptr, ptr, i64 } { ptr null, ptr @.str3, i64 2 }, ptr %s.addr\n" +
+                        "  %t1 = load { ptr, ptr, i64 }, ptr %s.addr\n"), out)
+    assert(!out.contains("call void @arc.retain_maybe(ptr %t1)"), out)
+    assert(out.contains("  call void @arc.release_maybe(ptr %t5)\n"), out)
+    assert(out.contains("define private void @arc.release_maybe(ptr %p) {"), out)
 
 // A sysl string may hold an interior NUL, so every shortcut through C -- `puts`, `%s`, even the
 // length-bounded `%.*s` -- would stop early. The sink hands stdio the byte count instead, the whole

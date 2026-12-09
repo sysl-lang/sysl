@@ -442,8 +442,8 @@ The input half of the byte surface, and the line cursor over it.
 
 A module of its own rather than part of `sysl`, because nothing the language desugars onto reads:
 a program that never takes input never needs one of these names, and one that does says so with an
-`import`. The output half stays where it is for the opposite reason -- `print` is a keyword, and
-what it desugars onto cannot be behind an import a program has not written.
+`import`. The output half stays where it is for the opposite reason -- `println` is a name of the
+core module, which every program sees without an import, because nearly every program writes.
 
 `Reader` is here for the same reason `Writer` is: a program that reads has to name what it reads
 from, and naming it once is what keeps two mechanisms -- and so two buffers, and bytes arriving in

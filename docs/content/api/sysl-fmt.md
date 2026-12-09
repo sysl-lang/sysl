@@ -194,7 +194,7 @@ flag for flag, and every bit of the value is read: a signed conversion keeps the
 negative value of the width included, and an unsigned one reads a negative value as its two's
 complement at the width of `T`. The working storage is sized by the type and lives on the stack:
 the value is taken apart into 32-bit limbs once, and the digits come out of those in `u64`
-arithmetic.
+arithmetic. A subtype is rendered in the type it is built on, at that type's width.
 
 ### `format_real`
 

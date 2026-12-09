@@ -865,7 +865,7 @@ piece once and grows geometrically.
 | `push_char` | `const push_char(*self, c: char)` | A character's bytes, through the library's one encoder rather than `string(c)` -- which would allocate a whole string per character only to copy its bytes back out. |
 | `push_int` | `const push_int(*self, n: long)` | The numbers, rendered straight into the buffer. |
 | `push_uint` | `const push_uint(*self, n: ulong)` |  |
-| `push_real` | `const push_real(*self, x: real)` | The rendering `str` and `print` give a float, so that a float gathered into a builder reads the same as theirs. |
+| `push_real` | `const push_real(*self, x: real)` | The rendering `to_string` and `println` give a float, so that a float gathered into a builder reads the same as theirs. |
 | `push_bool` | `const push_bool(*self, b: bool)` | Two immortal literals, so this allocates nothing either -- and it is here rather than left to the caller so that the set of things a builder takes without a `str` is the set `str` itself renders directly. |
 | `try_push` | `try_push(*self, s: string) -> Result[unit, AllocError]` |  |
 | `try_push_char` | `try_push_char(*self, c: char) -> Result[unit, AllocError]` |  |
@@ -1178,7 +1178,7 @@ impl Display for StrBuilder
 ```
 
 The text gathered so far, as `finish` would answer it, without consuming the builder: `to_string()`,
-`"$sb"` and `print(sb)` show the text, and the builder goes on gathering afterwards. A width or
+`"$sb"` and `println(sb)` show the text, and the builder goes on gathering afterwards. A width or
 precision pads or cuts it as it does any string.
 
 ### Display for Utf8Error

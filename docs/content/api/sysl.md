@@ -7,7 +7,7 @@ module: sysl
 summary: "The core: what every program has without importing anything."
 ---
 
-`Option` and `Result`, the operator and rendering traits, `print` and the assertions, `exit` for a
+`Option` and `Result`, the operator and rendering traits, `println` and the assertions, `exit` for a
 program that chooses its own status. Nothing here is asked for by name — a file that declares no
 imports at all can still write `Some(3)`, `assert`, `f"..."` and `x + y`, and that is what makes
 this module the one a reader meets first.
@@ -20,7 +20,7 @@ were the middle.
 
 ## Index
 
-[`DebugDepth`](#debugdepth) [`esink`](#esink) [`sink`](#sink) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`printb`](#printb) [`printbf16`](#printbf16) [`printc`](#printc) [`printf16`](#printf16) [`printf32`](#printf32) [`printi`](#printi) [`printq`](#printq) [`printr`](#printr) [`prints`](#prints) [`printu`](#printu) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for unit](#debug-for-unit) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
+[`DebugDepth`](#debugdepth) [`esink`](#esink) [`sink`](#sink) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
 
 ## Constants
 
@@ -220,7 +220,7 @@ display_digits(text: []const u8, out: *Writer, fmt: FormatSpec)
 display_f128(x: f128, out: *Writer, fmt: FormatSpec)
 ```
 
-An `f128` as `print`, `str` and a plain hole render it: `display_real`'s rule at binary128's width,
+An `f128` as `println`, `to_string` and a plain hole render it: `display_real`'s rule at binary128's width,
 the fewest digits that read back as the same `f128`, set out positionally. A precision is a count of
 significant digits, as `display_real` reads one, at most forty.
 
@@ -292,13 +292,26 @@ routing that chose them; these two stay because a `long` is a thing programs hav
 display_pad(text: []const u8, out: *Writer, fmt: FormatSpec)
 ```
 
+### `display_part`
+
+```sysl
+display_part[T: Display](x: T, out: *Writer, fmt: FormatSpec)
+```
+
+One part of a rendering made of parts -- an element, a payload, a field -- through its own
+`Display`, except that **a raw pointer shows its address and is never followed**, as `println` shows
+one. A `*P` meets `T: Display` through `P`, so `x.display(…)` on it would read the storage behind
+it, which may be gone or never the program's. Every library rendering of a value that holds others
+writes each part through this; a `Debug` writes each through the `debug part` form, which applies
+the same rule.
+
 ### `display_real`
 
 ```sysl
 display_real(x: real, out: *Writer, fmt: FormatSpec)
 ```
 
-A float as `print`, `str` and a plain hole render it, which is what Rust's `{}` writes for the same
+A float as `println`, `to_string` and a plain hole render it, which is what Rust's `{}` writes for the same
 value: the fewest digits that read back as the same `real`, set out positionally -- `0.1`, `1`,
 `100000000000000000000`, `0.0000001` -- never an exponent and never a trailing `.0`, with `-0`,
 `inf`, `-inf` and `NaN`. A width pads it.
@@ -358,10 +371,22 @@ answer "it did not fit" that is cheaper than having room.
 
 **It lives in `sysl` rather than beside `from_utf8` in `sysl.text`, and that is forced.** A
 submodule may name the standard module freely and `sysl` may not name back (`reference/modules.md
-§ The module graph is acyclic`), so an encoder over in `sysl.text` would be one `printc` below
+§ The module graph is acyclic`), so an encoder over in `sysl.text` would be one `println` of a `char`
 could not call -- and the second encoder that would then have to be written for it is exactly the
 hand-rolled copy this function exists to prevent. One encoder in an odd place beats two in tidy
 ones.
+
+### `eprint`
+
+```sysl
+eprint[..A](xs: ..A)
+```
+
+### `eprintln`
+
+```sysl
+eprintln[..A](xs: ..A)
+```
 
 ### `eprints`
 
@@ -514,78 +539,32 @@ The location is **streamed** rather than interpolated, and that is not a style c
 f-string builds a string, and building one makes heap storage, which would put `panic` and
 everything through it out of reach of a module that declared `@no_alloc` (`reference/modules.md §
 Capabilities are a module property`). An assertion is exactly what an allocator-free module wants
-most, so it is composed out of `prints` and `printi`, each of which goes straight to `putbytes`.
+most, so it is composed of writes that each go straight to standard error's bytes.
 Caught by the `@no_alloc` test that already existed.
 
-### `printb`
+### `println`
 
 ```sysl
-printb(b: bool)
+println[..A](xs: ..A)
 ```
 
-### `printbf16`
+The printing surface as ordinary library code. `println(a, b, c)` writes each value as it renders,
+a space between them, and a newline; `eprintln` and `eprint` do the same on standard error, the
+latter without the newline. Every argument is evaluated, left to right, before anything is written,
+because they are the arguments of an ordinary call.
 
-```sysl
-printbf16(x: bf16)
-```
+**Every value prints.** A value renders through its `Display` where its type has one, and through
+its `Debug` otherwise, so `println(p)` works for any struct or enum, and `impl Display` is how a
+type says how it reads. It works on an unbounded type parameter too: the choice is made at each
+instantiation.
 
-### `printc`
-
-```sysl
-printc(ch: char)
-```
-
-A `char` is encoded rather than handed to `snprintf`, which has no conversion that takes a code
-point.
-
-### `printf16`
-
-```sysl
-printf16(x: f16)
-```
-
-### `printf32`
-
-```sysl
-printf32(x: f32)
-```
-
-### `printi`
-
-```sysl
-printi(n: long)
-```
-
-Every number renders in sysl: the integers through `digits_long` and `digits_ulong` beside
-`display_int`, each float at its own width through its `Display` -- the fewest digits that read
-back as the same value, set out positionally, as Rust's `{}` writes them (`shortest.sysl`). Nothing
-here is formatting by C, so a target with no C library prints a float exactly as a hosted one does.
-
-### `printq`
-
-```sysl
-printq(x: f128)
-```
-
-An `f128`, in the fewest digits that read back as the same `f128` -- rendered at its own width, so
-it allocates nothing and asks for no C library either.
-
-### `printr`
-
-```sysl
-printr(x: real)
-```
+**Printing a scalar allocates nothing**: an integer at any width renders into the frame and a string
+goes straight to the sink. Separators go out as bytes rather than strings for the same reason.
 
 ### `prints`
 
 ```sysl
 prints(s: string)
-```
-
-### `printu`
-
-```sysl
-printu(n: ulong)
 ```
 
 ### `putbytes`
@@ -594,9 +573,8 @@ printu(n: ulong)
 putbytes(b: []const u8)
 ```
 
-The printing surface, which lives in the library rather than in the compiler. `print(a, b, c)` is
-a desugaring onto these one-value functions, chosen by each argument's static type, so the
-compiler knows a handful of *names* and implements no printing of its own.
+The printing surface, which lives in the library rather than in the compiler: `println` and its
+neighbours below are ordinary functions, and the compiler implements no printing of its own.
 
 Everything goes out through the single sink `putbytes`, and that is not incidental: two mechanisms
 means two buffers, and output emerging in the wrong order. Where there is a C library it hands the
@@ -899,6 +877,7 @@ enum Kind
     Fn
     Trait
     Opaque
+    Never
 ```
 
 What a type is made of, as `T::Kind` answers it while compiling.
@@ -906,7 +885,8 @@ What a type is made of, as `T::Kind` answers it while compiling.
 A subtype is the kind of the type it narrows, `volatile T` is the kind of `T`, and a bitfield
 struct is a `Struct`. A function pointer of any convention is a `Fn`; a closure is reached
 through a reference, so it is a `Ref`. A struct a C header declares with no body, and the C
-variadic cursor, are `Opaque`.
+variadic cursor, are `Opaque`. `never`, the type with no values, is `Never`: a body instantiated at
+it asks what its parameter is as any instantiation does.
 
 ### `Location`
 
@@ -932,7 +912,7 @@ is false, the file is empty and the line and column are zero. Nothing about it a
 |---|---|---|
 | `known` | `known(self) -> bool` | Whether the build laid a location down for this call. |
 | `text` | `text(self) -> []const u8` | The whole of it, `file:line:column`, or nothing where it is unknown. |
-| `file` | `file(self) -> string` | The file, as the build names it -- a copy, so it allocates; `print(loc)` does not. |
+| `file` | `file(self) -> string` | The file, as the build names it -- a copy, so it allocates; `println(loc)` does not. |
 | `file_bytes` | `file_bytes(self) -> []const u8` | The file's bytes where the location holds them, which costs nothing. |
 | `line` | `line(self) -> u32` | The line, from one; zero where the location is unknown. |
 | `column` | `column(self) -> u32` | The column, from one; zero where the location is unknown. |
@@ -1453,7 +1433,7 @@ and every shape the library builds out of parts.
 **An `impl Debug` of a program's own replaces the supplied one**, to hide a field or abbreviate a
 large buffer, and a structure holding the type shows it through that block.
 
-`print`, `str` and an interpolation hole reach `Display` where a value has one and this where it
+`println`, `to_string` and an interpolation hole reach `Display` where a value has one and this where it
 does not, which is what makes every value printable; `f"${x}%?"` and `x.debug_string()` always reach this.
 The shape is `Display`'s -- a sink and the field the whole value occupies -- so a debug rendering
 allocates nothing either.
@@ -1589,7 +1569,7 @@ The default is `false`, which is the library's own use of the mechanism `02` cal
 streams cannot fail, and one that cannot should not have to write down that it cannot.
 
 **It latches rather than returning**, and that is the shape everything above it is built on: an
-implementation stays straight-line, `print(x)` stays a statement, and a caller asks once after a
+implementation stays straight-line, `println(x)` stays a statement, and a caller asks once after a
 run of operations rather than after each. Whether a stream *ended* is a separate question from
 whether it ended badly, which is why reading answers the first with an empty result and leaves
 this to answer the second.
@@ -1597,6 +1577,27 @@ this to answer the second.
 | Member | Signature | Description |
 |---|---|---|
 | `failed` | `failed(*self) -> bool` |  |
+
+### `FixedPoint`
+
+```sysl
+trait FixedPoint
+    decimal(self) -> []const u8
+```
+
+Every fixed-point format -- `q15`, `i32q16`, `u64q8`, a subtype over one -- and nothing else, a
+family that is **closed** for the reason `Integer` is: it is open in both the width and the
+fraction, so the blocks below are written once over the family.
+
+Its one member is the compiler's own renderer, the one `println` reaches: `x.decimal()` is the
+shortest decimal that reads back as the same value, never in exponent form, as a view of
+characters written into a buffer in the **caller's own frame**. Nothing is allocated, so
+rendering one works under `@no_alloc`. The view is for the statement that asks for it: it is
+not kept past the frame that made it.
+
+| Member | Signature | Description |
+|---|---|---|
+| `decimal` | `decimal(self) -> []const u8` |  |
 
 ### `FloatBits`
 
@@ -2190,7 +2191,7 @@ The sink every rendering goes through (`library/core.md § Rendering to a sink`)
 
 It takes bytes rather than a `string` because that is the direction that is free -- a `string`
 *is* a validated `[]u8` -- and it reports failure by latching rather than by returning, so an
-implementation stays straight-line and `print(x)` stays a statement.
+implementation stays straight-line and `println(x)` stays a statement.
 
 The latch itself is `Fallible`, in the file beside this one, and is **required rather than
 declared here**: reading asks the same question, and a type that does both may carry only one
@@ -2376,6 +2377,14 @@ control character escaped the way `reference/lexical.md` spells it. The quoting 
 impl[T: Integer + Display] Debug for T
 ```
 
+### Debug for T
+
+```sysl
+impl[T: FixedPoint] Debug for T
+```
+
+A fixed-point value is shown as it is displayed.
+
 ### Debug for unit
 
 ```sysl
@@ -2532,6 +2541,14 @@ measuring this way costs no allocation.
 ```sysl
 impl Display for string
 ```
+
+### Display for T
+
+```sysl
+impl[T: FixedPoint] Display for T
+```
+
+A fixed-point value renders as `println` writes it, padded as a width asks.
 
 ### Display for T
 

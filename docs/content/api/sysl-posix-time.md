@@ -80,7 +80,7 @@ the wall shows.
 
 val t0 = cpu_time()
 work()
-print(s"used ${(cpu_time() - t0).us}us of processor")
+println(s"used ${(cpu_time() - t0).us}us of processor")
 
 It never goes backwards. It lives here rather than in `sysl.time` because reading it asks an
 operating system (`clock_gettime(CLOCK_PROCESS_CPUTIME_ID)`), exactly as `monotonic` does; there is
@@ -166,7 +166,7 @@ is the only question it can be asked:
 
 val t0 = monotonic()
 work()
-print(s"took ${(monotonic() - t0).us}us")
+println(s"took ${(monotonic() - t0).us}us")
 
 It never goes backwards and nothing can set it, which is the difference from `now` and the reason
 a measurement wants this one.
@@ -278,7 +278,7 @@ worker is:
 
 val t0 = thread_cpu_time()
 work()
-print(s"this thread used ${(thread_cpu_time() - t0).us}us of processor")
+println(s"this thread used ${(thread_cpu_time() - t0).us}us of processor")
 
 **It reads the calling thread's own clock, so two readings must be taken on the same thread** --
 a reading taken on one thread and subtracted from another's is meaningless. Reading a *different*
