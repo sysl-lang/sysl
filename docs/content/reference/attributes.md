@@ -3203,8 +3203,8 @@ println(where())
 ```
 
 ```output
-main.sysl:4:7
-main.sysl:5:7
+main.sysl:4:9
+main.sysl:5:9
 ```
 
 Outside a tracked function, `caller_location()` names its own call. A `Location` prints as
@@ -3229,7 +3229,7 @@ println(plain())
 ```
 
 ```output
-main.sysl:9:7
+main.sysl:9:9
 main.sysl:7:23
 ```
 
@@ -7276,7 +7276,7 @@ println(missing_name)
 ```
 
 ```error
-:7:7
+:7:9
 ```
 
 The caret is on line 7, which is where `println(missing_name)` is written — not line 2, where it would
