@@ -228,7 +228,10 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[stri
                     if kept.has(r) && !scalar_type(ty) && !inert_value(defs, v, fed) then return blocks
                 _ -> ()
 
-            arc_call_of(inst) match
+            // Only the runtime's own walks are counts taken or given back here. `arc_call_of` answers for
+            // every one-argument call that yields nothing, so `put(x.bytes)` handing a fed value to an
+            // ordinary function is judged below as a call -- blind or not, borrowing or owning.
+            ownership_call_of(inst) match
                 Some((name, v)) ->
                     val n = v_render(v)
 
@@ -301,6 +304,13 @@ drop_param_shares(blocks: Buf[IrBlock], borrowed: Set[string], counted: Set[stri
 
     out
 end drop_param_shares
+
+// The one-argument call `inst` is to one of the runtime's own count walks (`arc.*`), if it is one. A
+// function of the program whose symbol happens to lead so (one in a module `arc.x`) is only kept
+// whole, as an unknown walk is.
+private ownership_call_of(inst: Inst) -> Option[(string, Val)] = arc_call_of(inst) match
+    Some((name, v)) -> if name.starts_with("arc.") then Some((name, v)) else None
+    None -> None
 
 // What may read one kind of strong count in a body being lowered (`count_blind.sysl`): its own loads
 // of one, the calls known not to, and whether a release is one of those.

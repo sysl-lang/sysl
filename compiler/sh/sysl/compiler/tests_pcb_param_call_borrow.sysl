@@ -1,0 +1,310 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.metadata
+import sysl.process.capture
+
+// A share read out of a borrowed parameter and handed to a call of ONE argument that yields nothing
+// (`arc_param.sysl`'s `drop_param_shares`). Such a call has the shape of the runtime's own count walks
+// (`arc_call_of`), and was taken for an unknown one, so every pair around it was kept: `println`'s
+// string arm, `put(x.bytes)`, kept `arc.retain_maybe`/`release_maybe` and pulled the reaper's
+// thread-local and a 16K page into every program that printed a string. Only an `arc.*` walk is one
+// now; any other such call is judged as every call is -- blind or not, borrowing or owning.
+//
+// The axes: the value handed (a string's bytes, a reference); what the callee does (only reads; reads
+// the count itself; reads it through a closure; keeps the value; releases another holder of it);
+// what the caller does with the value besides (nothing; stores it into a global); and the whole
+// program's foreign calls (blind, or not because an exported function reads a count). Each runtime
+// cell reads the value after the call, with a destructor that prints, so an early free shows in the
+// order of the lines. Cells skipped: a call of two or more arguments, and one yielding a value, which
+// never had the walk's shape (`tests_bps`).
+
+// -- the shapes that fold, and their neighbours that must not -------------------------------------------
+
+private const pcb_source: string = raw"""
+    import sysl.putbytes
+
+    struct N
+        v: int
+
+    impl Drop for N
+        drop(self) = print("dropped", self.v)
+
+    var held: Option[&N] = None
+
+    @noinline
+    put(b: []const u8) = putbytes(b)
+
+    shown(x: string) = put(x.bytes)
+
+    @noinline
+    look(r: &N) = print("look", r.v)
+
+    note(r: &N)
+        val keep = r
+
+        look(keep)
+
+    sole(r: &N) -> bool
+        var c = r
+
+        c.is_unique()
+
+    @noinline
+    solo(r: &N) = print("solo", sole(r))
+
+    asks(r: &N)
+        val keep = r
+
+        solo(keep)
+        print("after", keep.v)
+
+    @noinline
+    with_it(r: &N, f: &Fn(&N) -> unit) = f(r)
+
+    @noinline
+    each(r: &N) = with_it(r, x -> print("cb", sole(x)))
+
+    @noinline
+    vacate0(xs: []&N) = slot_vacate(xs, 0)
+
+    behind(xs: []&N)
+        val keep = xs
+
+        vacate0(keep)
+        print("behind", keep[0].v)
+
+    vacated(n: int)
+        var s: []&N = slot_storage(2)
+
+        slot_place(s, 0, N(n))
+        behind(s)
+        print("back")
+        slot_vacate(s, 0)
+        print("vacated")
+
+    fire(r: &N)
+        val keep = r
+
+        each(keep)
+        print("fired", keep.v)
+
+    @noinline
+    take(r: &N)
+        held = Some(r)
+
+    gives(r: &N)
+        val keep = r
+
+        take(keep)
+
+    @noinline
+    wipe(r: &N)
+        held = None
+        print("wiped", r.v)
+
+    via(r: &N)
+        val keep = r
+
+        wipe(keep)
+        print("via", keep.v)
+
+    stash(r: &N)
+        val keep = r
+
+        held = Some(keep)
+
+    main()
+        shown("row\n")
+
+        val a = N(1)
+
+        note(a)
+        asks(a)
+        fire(a)
+        gives(a)
+        held = None
+        held = Some(N(2))
+        via(held.unwrap())
+        stash(a)
+        held = None
+        vacated(3)
+        print("end")
+    """
+
+// The same `put(x.bytes)` in a program one of whose exported functions reads a count: a foreign call
+// may come back into it, so `putbytes` is not blind and the pair stays.
+private const pcb_foreign_source: string = raw"""
+    import sysl.putbytes
+
+    struct N
+        v: int
+
+    impl Drop for N
+        drop(self) = ()
+
+    @export("pcb_hook")
+    hook() -> bool
+        var n = N(0)
+
+        n.is_unique()
+
+    @noinline
+    put(b: []const u8) = putbytes(b)
+
+    shown(x: string) = put(x.bytes)
+
+    main()
+        shown("row\n")
+    """
+
+// The functions of `source` lowered beside the standard library, each as its symbol and its text;
+// nothing when the library cannot be found.
+private pcb_funcs_of(source: string) -> Buf[(string, string)]
+    var none: Buf[(string, string)] = buf()
+
+    std_root() match
+        Err(_) -> return none
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> return none
+            Ok(units) ->
+                var all: Buf[Program] = buf()
+
+                for item in units
+                    all.push(item)
+
+                all.push(parse(source_of("test.sysl", source)).program)
+
+                val done = analyze_bodies(all, host_target())
+
+                if !done.reported.is_empty() then assert(false, done.reported[0].diag.message)
+
+                val whole = program_of(done, "")
+                val promotions = post_analysis_checks(done.an, whole, buf())
+                val lowered = codegen_with_gaps(prune(strip_tests(whole), program_own(all)), host_target(), promotions)
+
+                func_texts(ir_print_module(lowered.0))
+end pcb_funcs_of
+
+private pcb_ir(fs: Buf[(string, string)], symbol: string) -> string
+    for item in fs
+        if names_as_written(item.0, symbol) then return item.1
+
+    var names = ""
+
+    for item in fs
+        names += item.0 + " "
+
+    assert(false, s"no function '$symbol' among $names")
+    ""
+
+// Every retain and release of `text`, whichever walk, as `retains/releases`.
+private pcb_counts(text: string) -> string =
+    s"${text.count_of("call void @arc.retain")}/${text.count_of("call void @arc.release")}"
+
+// guards: a one-argument call that yields nothing no longer pins the pair around it
+@test("a share handed to a blind call of one argument that yields nothing takes no count")
+pcb_emitted_dropped()
+    val fs = pcb_funcs_of(pcb_source)
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    var got = ""
+
+    for name in ["shown", "note", "via"]
+        got += s"$name ${pcb_counts(pcb_ir(fs, name))}; "
+
+    assert_eq(got, "shown 0/0; note 0/0; via 0/0; ", got)
+
+// guards: the neighbours keep the pair -- a callee reading the count, a closure reading it, a callee
+// keeping the value, and a store into a global
+@test("a one-argument call that reads the count, calls what does, or keeps the value keeps the pair")
+pcb_emitted_kept()
+    val fs = pcb_funcs_of(pcb_source)
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    var got = ""
+
+    for name in ["asks", "fire", "behind"]
+        got += s"$name ${pcb_counts(pcb_ir(fs, name))}; "
+
+    assert_eq(got, "asks 1/1; fire 1/1; behind 1/1; ", got)
+
+    // A body handing the value to a callee that keeps it, or storing it into a global, owns its
+    // parameter: there is no caller's count to read through, so the question never reaches this pass.
+    var owners = 0
+
+    for item in fs
+        if item.0 == "gives$$sysl.owned" || item.0 == "stash$$sysl.owned" then owners += 1
+
+    assert_eq(owners, 2)
+
+// guards: a foreign call is not blind where an exported function reads a count
+@test("the same call keeps its pair where a foreign function may call back into one reading a count")
+pcb_emitted_foreign()
+    val fs = pcb_funcs_of(pcb_foreign_source)
+
+    if fs.is_empty()
+        assert(std_root().is_err(), "the standard library is in sight, so the source must lower")
+        return
+
+    assert_eq(pcb_counts(pcb_ir(fs, "shown")), "1/1", pcb_ir(fs, "shown"))
+
+// The size in bytes of the program `source` built at -O2.
+private pcb_size(source: string, label: string) -> i64
+    val prog = lbr_program(source)
+    val out_dir = lbr_temp(s"sysl-pcb-$label")
+    var size: i64 = -1
+
+    build_native_program(prog, None, None, "2", Some(s"$out_dir/program")) match
+        Err(why) -> assert(false, failure_text(why))
+        Ok(made) -> size = i64(metadata(made).unwrap().size)
+
+    lbr_drop([prog, out_dir])
+    size
+end pcb_size
+
+// guards: the library's `println` costs no more than the built-in `print` it replaces
+@test("println of a string, two integers and a bool links within two percent of print's size")
+pcb_println_size()
+    if !lbr_ready() then return
+
+    val row = "main()\n    for i in 0..<10\n        "
+    val a = pcb_size(row + "print(\"row\", i, i * i, i % 2 == 0)\n", "print")
+    val b = pcb_size(row + "println(\"row\", i, i * i, i % 2 == 0)\n", "println")
+
+    assert(b * 100 <= a * 102, s"print $a bytes, println $b bytes")
+
+@test("every shape runs on the counted heap with the counts it reads and its destructors in order")
+pcb_counted_heap()
+    if !lbr_ready() then return
+
+    val prog = lbr_program(pcb_source)
+    val out_dir = lbr_temp("sysl-pcb-exe")
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(prog, None, None, DefaultOptimization, Some(s"$out_dir/program"))
+
+    force_alloc_counting(false)
+
+    val ran = built match
+        Err(why) -> (failure_text(why), "")
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> ("could not be started", "")
+                Ok(o) -> (o.text, o.err.unwrap_or(""))
+
+    lbr_drop([prog, out_dir])
+
+    assert_eq(ran.0, "row\nlook 1\nsolo false\nafter 1\ncb false\nfired 1\nwiped 2\nvia 2\ndropped 2\n" +
+              "behind 3\nback\ndropped 3\nvacated\nend\ndropped 1\n",
+              ran.1)
+    assert(!ran.1.contains("still live"), ran.1)
