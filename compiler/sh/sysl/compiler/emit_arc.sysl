@@ -110,10 +110,14 @@ private arc_value(e: *Emit, ty: Type, v: Val, retain: bool) = ty match
             e.lend_heap = true
             arc_call(e, s"arc.weak_${if retain then "retain" else "release"}_lent", subject)
         else arc_call(e, s"arc.weak_${if retain then "retain" else "release"}", subject)
+    // **A view written as a constant owns nothing** -- a string literal's owner word is null -- so its
+    // share is no call at all, and a program whose only views are literals carries no count runtime.
     Slice(_, _) ->
-        arc_call(e, s"arc.${if retain then "retain" else "release"}_maybe", view_owner(e, ty, v))
+        if !owns_nothing(v) then
+            arc_call(e, s"arc.${if retain then "retain" else "release"}_maybe", view_owner(e, ty, v))
     Str ->
-        arc_call(e, s"arc.${if retain then "retain" else "release"}_maybe", view_owner(e, ty, v))
+        if !owns_nothing(v) then
+            arc_call(e, s"arc.${if retain then "retain" else "release"}_maybe", view_owner(e, ty, v))
 
     // A task is counted as a `&sync T` is: its value is the address of a box header, the one at the
     // head of its coroutine's promise, and the hook installed there is what destroys the frame.
@@ -168,6 +172,17 @@ erased_box(e: *Emit, v: Val) -> Val
     emit(e, InExtract(b, l_fat(), v, index_list(1)))
     b
 end erased_box
+
+// Whether a view is a constant whose owner word is null: a string literal, or an empty view.
+private owns_nothing(v: Val) -> bool = v match
+    VAgg(fields) -> if fields.is_empty() then false else null_word(fields[0].value)
+    VZero -> true
+    _ -> false
+
+private null_word(v: Val) -> bool = v match
+    VNull -> true
+    VZero -> true
+    _ -> false
 
 // The owner word of a view -- the reference that keeps its elements alive, or null when they are
 // static (every string literal), on a frame, or reached through a `*T`.

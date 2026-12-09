@@ -130,18 +130,11 @@ private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
             StrInterp(parts, exprs, _, starts, _, _) ->
                 // The holes are the host's code; each stands in the program as a name, and its
                 // spelling is left out of the search for `print`s.
-                var b = str_builder()
                 var holes: Buf[Span] = buf()
 
-                for k in 0..<parts.len()
-                    b.push(parts[k])
+                for k in 0..<exprs.len() do holes.push(Span(starts[k], starts[k] + exprs[k].bytes.len))
 
-                    if k < exprs.len()
-                        b.push("hole")
-                        holes.push(Span(starts[k], starts[k] + exprs[k].bytes.len))
-                end for
-
-                val joined = b.finish()
+                val joined = with_holes(parts, exprs.len())
 
                 if fix_literal(text, toks[i].span, joined, holes, kind, edits, fix, chained[i]) == 0 &&
                    names_print(joined)
@@ -166,16 +159,40 @@ private fix_literal(text: string, at: Span, value: string, holes: Buf[Span], kin
 // The literal's value as the program sees it: a hole reads as a name.
 private literal_value(t: Tok) -> Option[string] = t match
     StrLit(value) -> Some(value)
-    StrInterp(parts, exprs, _, _, _, _) ->
-        var b = str_builder()
-
-        for k in 0..<parts.len()
-            b.push(parts[k])
-
-            if k < exprs.len() then b.push("hole")
-
-        Some(b.finish())
+    StrInterp(parts, exprs, _, _, _, _) -> Some(with_holes(parts, exprs.len()))
     _ -> None
+
+// An interpolated literal's text with each of its `holes` holes read as the name `hole`.
+//
+// **The name never glues to the text after it**, or `${members}print(1)` would read as one name,
+// `holeprint`, and its call be missed. A hole that begins its line and runs straight into a name
+// stands for lines of its own -- members, statements -- so it ends its line; one inside a line is a
+// name with a space after it.
+private with_holes(parts: Buf[string], holes: usize) -> string
+    var b = str_builder()
+    var line_start = true
+
+    for k in 0..<parts.len()
+        val part = parts[k]
+
+        b.push(part)
+
+        if part.bytes.len > 0 then line_start = part.bytes[part.bytes.len - 1] == u8('\n')
+
+        if k < holes
+            b.push("hole")
+
+            val next = if k + 1 < parts.len() then parts[k + 1] else ""
+
+            if next.bytes.len > 0 && word_or_dot(next.bytes[0]) && next.bytes[0] != u8('.')
+                b.push(if line_start then "\n" else " ")
+
+            line_start = false
+        end if
+    end for
+
+    b.finish()
+end with_holes
 
 // For each token, why the `+` chain of literals it belongs to may not have its `print`s rewritten:
 // the first literal in it that declares, binds or imports its own `print` or `println`. Empty for a

@@ -4,6 +4,7 @@ module sh.sysl.compiler
 import sh.sysl.parsing.source_of
 import sysl.buf.{Buf, buf}
 import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Status}
 import sysl.text.{split, Search}
 
 // The bottom type, and the `extern` declarations whose `exit` is its usual source.
@@ -121,11 +122,37 @@ nev_cannot_be_bound()
 
     nev_refused("var x = exit(1)", "cannot bind 'x' to an expression that never returns", "1:1")
 
-@test("a diverging expression cannot be printed")
-nev_cannot_be_printed()
-    if nev_skip() then return
+// `println` is an ordinary function, and an argument that does not finish is a call that does not
+// finish: the program builds, and the line is never written -- nor anything after it.
+@test("a diverging argument to println builds, and the call diverges with it")
+nev_println_of_a_diverging_argument()
+    if nev_skip() || !clang_available() then return
 
-    nev_refused("println(exit(1))", "cannot print a never value — it does not implement 'Display'", "1:1")
+    assert(!nev_ir("println(exit(1))").starts_with("error:"), nev_ir("println(exit(1))"))
+
+    val root = make_temp_dir("sysl-nev").unwrap()
+    val exe = s"$root/built"
+
+    write_text(s"$root/main.sysl", "println(\"before\")\nprintln(1, exit(3), 2)\nprintln(\"after\")\n").unwrap()
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            assert(false, s"the program did not build: ${failure_text(why)}")
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    val o = said.unwrap()
+    val code = o.status match
+        Status.Exited(c) -> c
+        _ -> -1
+
+    assert_eq(o.text, "before\n")
+    assert_eq(code, 3)
+end nev_println_of_a_diverging_argument
 
 // An array literal with a diverging element does not finish either
 // (`tests_dlp_diverging_literal_part.sysl`), so it is the binding that is refused.
