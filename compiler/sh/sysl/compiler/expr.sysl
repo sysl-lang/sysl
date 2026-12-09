@@ -2881,15 +2881,34 @@ read_beside_unknown(cx: &Analyzer, e: Expr)
         NamedArg(_, value) -> value
         _ -> e
     val mark = cx.an.complaints()
+    val kept_mark = cx.an.kept.len()
+    val held = cx.an.poison
+
+    // **At a generic's definition only what is kept survives** (`Analysis.bound_fault`), and nothing
+    // is kept once the region has given up -- here, over the callee just refused -- so the parts are
+    // read as if it had not, and the region's giving up is put back after.
+    if cx.at_definition then cx.an.poison = None
 
     type_expr(cx, part, None)
-    cx.an.keep_naming_since(mark)
+
+    if cx.at_definition then cx.an.poison = held
+
+    cx.an.keep_naming_since(mark, kept_mark)
 end read_beside_unknown
 
 // The same, for each argument of a call.
 read_all_beside_unknown(cx: &Analyzer, parts: Buf[Expr])
     for e in parts
         read_beside_unknown(cx, e)
+
+// **A call refused over its callee -- a function, method or associated function nothing declares --
+// still reads its arguments** for the names they use, so `nope(gone)` tells `gone` as well as `nope`
+// in one compile. There is no signature to read them against, so only a name that stands for nothing
+// is kept, as beside a `?` callee. `refused` is the callee's refusal, already recorded, so the region
+// gives up over it first and each name kept is carried past that.
+read_beside_refused(cx: &Analyzer, refused: TExpr, args: Buf[Expr]) -> TExpr
+    read_all_beside_unknown(cx, args)
+    refused
 
 // Whether the operands of a wrapping or saturating operator that have a type of their own agree on
 // it, refusing the pair where they do not: `u8 +| u16` widens to nothing, as Rust's

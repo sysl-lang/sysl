@@ -1,0 +1,258 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+
+// **A call refused over its callee still reads its arguments** for the names they use: a function
+// nothing declares, a method or associated function the receiver does not have, a miscount, a
+// parameter name the callee does not declare, an overload set none of whose members fits. So
+// `nope(gone)` tells `gone` as well as `nope` in one compile, rather than only after `nope` is fixed.
+// There is no signature the arguments were read against, so only a name that stands for nothing is
+// kept: an argument that could only be told by what it is passed to -- a closure's untyped parameter,
+// a `None`, an empty array -- says nothing (`read_beside_refused`, `Analysis.keep_naming_since`).
+//
+// Every expectation is the whole report, so no other diagnostic is said beside the two.
+
+private var rca_library_cache: Buf[Program] = buf()
+private var rca_library_read: bool = false
+
+private rca_library() -> Buf[Program]
+    if rca_library_read then return rca_library_cache
+
+    rca_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> rca_library_cache = units
+
+    rca_library_cache
+end rca_library
+
+private rca_ready() -> bool
+    if rca_library().is_empty()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end rca_ready
+
+// Every diagnostic a whole program gives, each as `line:col: message`, one to a line, in source order.
+private rca_said(text: string) -> string
+    val root = make_temp_dir("sysl-rca").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> rca_lines(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end rca_said
+
+private rca_lines(report: Buf[Placed]) -> string
+    val ordered = in_source_order(report)
+    var out = ""
+
+    for i in 0..<ordered.len()
+        val p = ordered[i]
+        val at = p.src.locate(p.diag.span.start)
+
+        if i > 0 then out = out + "\n"
+
+        out = out + s"${at.line}:${at.col}: ${p.diag.message}"
+
+    out
+end rca_lines
+
+// Fifteen lines, so the function under test stands on line 16 and its body starts on line 17.
+private rca_head() -> string =
+    "struct S\n    a: int\n\ntrait Tr\n    go(self) -> int\n\nenum E\n    A\n    B\n\nstruct Box[T]\n" +
+    "    v: T\n\none(x: int) -> int = x\n\n"
+
+private rca_f(body: string) -> string = rca_head() + "f(s: S) -> int\n" + body
+
+// -- a callee nothing declares ----------------------------------------------------------------------
+
+@test("an undefined function's arguments are still read for undefined names")
+rca_undefined_function()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope(gone)\n")), "17:5: undefined function 'nope'\n17:10: undefined name 'gone'")
+
+@test("every argument of an undefined function is read, each name told where it stands")
+rca_undefined_function_every_argument()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope(gone, 1, lost)\n")),
+              "17:5: undefined function 'nope'\n17:10: undefined name 'gone'\n17:19: undefined name 'lost'")
+
+@test("an undefined function called with type arguments still reads its arguments")
+rca_undefined_generic_function()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope[int](gone)\n")),
+              "17:9: undefined function 'nope'\n17:15: undefined name 'gone'")
+
+@test("a function a known module does not declare still reads its arguments")
+rca_undefined_qualified_function()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    sysl.buf.nope(gone)\n")),
+              "17:14: undefined function 'sysl.buf.nope'\n17:19: undefined name 'gone'")
+
+@test("a named argument of an undefined function is read for the value it names")
+rca_undefined_function_named_argument()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope(a = gone)\n")), "17:5: undefined function 'nope'\n17:14: undefined name 'gone'")
+
+@test("a closure argument or a trailing block of an undefined function is read for its names")
+rca_undefined_function_closure_and_block()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope(x -> gone)\n    nope:\n        lost\n    nope(1):\n        missing\n" +
+                             "    0\n")),
+              "17:5: undefined function 'nope'\n17:15: undefined name 'gone'\n18:5: undefined function 'nope'\n" +
+              "19:9: undefined name 'lost'\n20:5: undefined function 'nope'\n21:9: undefined name 'missing'")
+
+@test("a call nested in an undefined function's argument tells what it names, and nothing of its own refusal")
+rca_undefined_function_nested()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope(one(gone))\n    nope(lost(missing))\n    nope(one(1, 2, absent))\n")),
+              "17:5: undefined function 'nope'\n17:14: undefined name 'gone'\n18:5: undefined function 'nope'\n" +
+              "18:10: undefined function 'lost'\n18:15: undefined name 'missing'\n" +
+              "19:5: undefined function 'nope'\n19:20: undefined name 'absent'")
+
+@test("a removed function's arguments are still read for undefined names")
+rca_removed_function()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "@removed(\"gone for good\", \"2.0\") old()\n\nf() -> int\n    old(gone)\n"),
+              "19:5: 'old' was removed in 2.0: gone for good\n19:9: undefined name 'gone'")
+
+@test("an argument told only by what it is passed to stays quiet beside an undefined function")
+rca_undefined_function_context_arguments_quiet()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    nope(x -> x + 1)\n    nope(None)\n    nope([])\n    nope(1 + 2)\n")),
+              "17:5: undefined function 'nope'\n18:5: undefined function 'nope'\n19:5: undefined function 'nope'\n" +
+              "20:5: undefined function 'nope'")
+
+@test("an undefined function in a generic is told once with its argument, however often it is instantiated")
+rca_undefined_function_in_a_generic()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "g[T](x: T) -> T\n    nope(gone)\n    x\n\nf() -> int\n    println(g(\"s\"))\n" +
+                       "    g(1)\n"),
+              "17:5: undefined function 'nope'\n17:10: undefined name 'gone'")
+
+@test("an undefined function in an uncalled generic, a closure or a method still reads its arguments")
+rca_undefined_function_in_a_closure_or_method()
+    if !rca_ready() then return
+
+    assert_eq(rca_said("struct P\n    a: int\n\n    m(self) -> int\n        nope(gone)\n\ng[T](x: T) -> int\n" +
+                       "    nope(x, lost)\n\nf() -> int\n    val c = () -> nope(missing)\n    c()\n"),
+              "5:9: undefined function 'nope'\n5:14: undefined name 'gone'\n8:5: undefined function 'nope'\n" +
+              "8:13: undefined name 'lost'\n11:19: undefined function 'nope'\n11:24: undefined name 'missing'")
+
+// -- a member the receiver does not have ------------------------------------------------------------
+
+@test("a method the receiver does not have still reads its arguments")
+rca_missing_method()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    s.missing(gone)\n")),
+              "17:7: type 'S' has no method 'missing'\n17:15: undefined name 'gone'")
+
+@test("a method missing behind a pointer still reads its arguments")
+rca_missing_method_through_pointer()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "f(s: **S) -> int\n    s.missing(gone)\n"),
+              "17:7: type 'S' has no method 'missing'\n17:15: undefined name 'gone'")
+
+@test("a method no bound licenses on a type parameter still reads its arguments")
+rca_missing_bound_method()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "f[T: Tr](t: T) -> int\n    t.missing(gone)\n"),
+              "17:7: no trait declares a method 'missing', so no bound on 'T' could license this call — " +
+              "'T' is bounded by 'Tr', and neither it nor a trait it requires declares 'missing'\n" +
+              "17:15: undefined name 'gone'")
+
+@test("an associated function a struct does not have still reads its arguments")
+rca_missing_associated()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    S.missing(gone)\n")),
+              "17:7: type 'S' has no associated function 'missing'\n17:15: undefined name 'gone'")
+
+@test("an associated function an enum, a scalar or a generic struct does not have still reads its arguments")
+rca_missing_associated_other_types()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    E.missing(gone)\n    int.missing(lost)\n    Box.missing(absent)\n")),
+              "17:7: enum 'E' has no variant or associated function 'missing'\n17:15: undefined name 'gone'\n" +
+              "18:9: int has no associated function 'missing'\n18:17: undefined name 'lost'\n" +
+              "19:9: type 'Box' has no associated function 'missing'\n19:17: undefined name 'absent'")
+
+@test("an associated function no bound promises on a type parameter still reads its arguments")
+rca_missing_bound_associated()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "f[T: Tr]() -> int\n    T.missing(gone)\n"),
+              "17:7: 'T' is a type parameter, and no trait declares an associated function 'missing' that " +
+              "a bound could promise\n17:15: undefined name 'gone'")
+
+@test("an argument told only by what it is passed to stays quiet beside a missing member")
+rca_missing_member_context_arguments_quiet()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_f("    s.missing(None, x -> x)\n    S.missing([])\n")),
+              "17:7: type 'S' has no method 'missing'\n18:7: type 'S' has no associated function 'missing'")
+
+// -- a callee that is there, refused over how it is called ------------------------------------------
+
+@test("a miscounted call of a function or a method still reads its arguments")
+rca_miscount()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "impl S\n    m(self, x: int) -> int = x\n\nf(s: S) -> int\n" +
+                       "    one(gone, 2)\n    s.m(lost, 3)\n"),
+              "20:5: function 'one' takes 1 argument, but 2 arguments were given\n20:9: undefined name 'gone'\n" +
+              "21:7: method 'S.m' takes 1 argument, but 2 arguments were given\n21:9: undefined name 'lost'")
+
+@test("a parameter name the callee does not declare still reads the arguments")
+rca_unknown_parameter_name()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "impl S\n    m(self, x: int) -> int = x\n\nf(s: S) -> int\n" +
+                       "    one(a = gone)\n    s.m(b = lost)\n"),
+              "20:9: function 'one' declares no parameter named 'a' — it takes 'x'\n20:13: undefined name 'gone'\n" +
+              "21:9: method 'S.m' declares no parameter named 'b' — it takes 'x'\n21:13: undefined name 'lost'")
+
+@test("an overloaded function or method none of whose members fits still reads its arguments")
+rca_no_overload_fits()
+    if !rca_ready() then return
+
+    assert_eq(rca_said(rca_head() + "pick(a: int) -> int = a\n\npick(a: int, b: int) -> int = a + b\n\n" +
+                       "impl S\n    k(self, x: int) -> int = x\n    k(self, x: string) -> int = 0\n\n" +
+                       "f(s: S) -> int\n    pick(gone, 1, 2)\n    s.k(1.5, lost)\n"),
+              "25:5: no 'pick' takes these arguments — the declarations of that name are:\n    pick(a: int)\n" +
+              "    pick(a: int, b: int)\n25:10: undefined name 'gone'\n" +
+              "26:7: no 'S.k' takes these arguments — the declarations of that name are:\n    S.k(x: int)\n" +
+              "    S.k(x: string)\n26:14: undefined name 'lost'")

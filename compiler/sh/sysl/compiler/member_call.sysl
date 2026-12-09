@@ -290,20 +290,24 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
         // An enum's variants are reached through the type by the very spelling an associated
         // function is, so a name that is neither is told about both rather than about half of what
         // it could have been.
+        //
+        // The arguments are still read for the names they use (`read_beside_refused`).
         val kept = fixed_absence(cx, ty, name)
 
         underlying(ty) match
             Enum(_) ->
-                return Some(member_missing(cx, kept, span, s"enum '${qualified_name(found.0)}' has no " +
-                                           s"variant or associated function '$name'"))
+                return Some(read_beside_refused(cx, member_missing(cx, kept, span, s"enum " +
+                                                    s"'${qualified_name(found.0)}' has no variant or " +
+                                                    s"associated function '$name'"), args))
             _ -> ()
 
         // A declared struct is named as a declaration is, quoted and called a type; a built-in is
         // named the way a type is shown, `u32` as `uint` -- the reference's two spellings.
-        underlying(ty) match
-            Struct(_) -> return Some(member_missing(cx, kept, span, s"type '${found.0}' has no associated " +
-                                                    s"function '$name'"))
-            _ -> return Some(member_missing(cx, kept, span, s"${type_show(ty)} has no associated function '$name'"))
+        val refused = underlying(ty) match
+            Struct(_) -> member_missing(cx, kept, span, s"type '${found.0}' has no associated function '$name'")
+            _ -> member_missing(cx, kept, span, s"${type_show(ty)} has no associated function '$name'")
+
+        return Some(read_beside_refused(cx, refused, args))
     end if
 
     val decl = m.unwrap()
@@ -605,6 +609,7 @@ generic_subject_of(cx: &Analyzer, span: Span, k: string, name: string, args: Buf
                 // No instance has it either, so no instantiation could supply it.
                 member_missing(cx, cx.at_definition, span,
                                s"type '${qualified_name(key.unwrap())}' has no associated function '$name'")
+                read_all_beside_unknown(cx, args)
                 return Some(Unknown)
             _ -> return None
     end if
@@ -2174,6 +2179,7 @@ bind_member_args(cx: &Analyzer, span: Span, shown: string, m: MethodDecl,
                 if idx < 0
                     member_args_fault(cx, a.span, kept, shown, s"$shown declares no parameter named " +
                                       s"'$name' — it takes ${name_list(m.params)}")
+                    read_all_beside_unknown(cx, args)
                     return None
 
                 slots[usize(idx)] = Some(value)
@@ -2191,6 +2197,7 @@ bind_member_args(cx: &Analyzer, span: Span, shown: string, m: MethodDecl,
     if missing > 0 || (extra > 0 && !m.variadic)
         member_args_fault(cx, span, kept, shown, arity_refusal(shown, m.params, args, slots, named_seen, extra,
                                                         m.variadic))
+        read_all_beside_unknown(cx, args)
         return None
     end if
 
@@ -2817,6 +2824,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
                      s"names are:\n${member_signatures(cx, base, subject, mname, cands)}\nand those " +
                      "it reaches through a trait it does not name, weighed once none of these fit:\n" +
                      member_signatures(cx, base, subject, mname, fallback, traits = true))
+            read_all_beside_unknown(cx, args)
             return None
         elif cands.len() == 1
             // An argument nothing could weigh (a closure, a reading that was refused) tells no
@@ -2863,6 +2871,8 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
         cx.fault(span, s"no '$subject.$mname' takes these arguments — the declarations of that " +
                  s"name are:\n${member_signatures(cx, base, subject, mname, cands)}")
+        // No candidate is the one meant, so what the arguments name is read with nothing expected.
+        read_all_beside_unknown(cx, args)
         return None
     end if
 
@@ -3777,6 +3787,14 @@ private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
     if catalog.is_some() then
         return call_object_default(cx, span, receiver, catalog.unwrap(), name, args, None, buf())
 
+    // **Every refusal from here on is of the method, not of what it is given**, so the arguments are
+    // still read for the names they use (`read_beside_refused`): `s.missing(gone)` tells both.
+    read_beside_refused(cx, method_refusal(cx, span, receiver, rty, base, name), args)
+end no_such_method
+
+// Why a receiver has no method `name` that a call could reach.
+private method_refusal(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, base: string,
+                       name: string) -> TExpr
     // A call reaches through one level of indirection and only one, exactly as selection does. What
     // that level leaves is `rty`, so a `rty` still carrying a mode had more than the shorthand walks
     // -- and where the type under it has the method, the reader is told to write the rest out. Where
@@ -3828,7 +3846,7 @@ private no_such_method(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
 
     member_missing(cx, kept, span, hinted(cx, rty, s"type '$shown' has no method '$name'" +
                                          removed_accessor_hint(rty, name) + half_lane_hint(rty, name)))
-end no_such_method
+end method_refusal
 
 // `exp` and `tanh` asked of a half-width float vector: they are the lane-wise methods of the `f32` and
 // `f64` vectors, and a half-width lane is widened first, as the built-in lane methods say.
