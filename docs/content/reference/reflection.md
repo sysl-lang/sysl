@@ -17,6 +17,7 @@ Reflection is built from forms described on other pages, and this page brings th
 |---|---|---|
 | `T::Kind`, `T::Name`, `T::BaseName` | what a type is, and what it is called | [below](#what-a-type-is-and-what-it-is-called) |
 | `T::Target` | what a reference, a pointer or a slice points at | [targets](#what-a-reference-points-at) |
+| `T::Base` | the type a subtype is built on | [subtypes](#what-a-subtype-is-built-on) |
 | `T::Fields`, `T::Members` | the stored parts of a struct, a tuple or a union | [fields](#fields-and-members) |
 | `T::Variants` | the variants of an enum | [variants](#variants) |
 | `v.(f)`, `f::Type` | one field of a value, and its type | [walking fields](#walking-the-fields) |
@@ -338,6 +339,63 @@ A type parameter bounded by two traits that each declare `Item` is refused, sinc
 is named without its trait: `M::Item` says it is ambiguous and names both traits. A trait both bounds
 require is one trait, and is not ambiguous. A trait asked for its layout (`Has::Max`) is told that it
 describes behaviour rather than a layout.
+
+## What a subtype is built on
+
+**`T::Base` is the type a subtype is built on**, followed all the way down: a
+[constrained subtype](/reference/errors/#constrained-types) (`int within -50..50`), a `new` type, and
+a subtype of either answer the scalar at the root, and every other type answers itself. A `within`
+subtype is the same type as its base, so `T::Kind` cannot tell them apart; but its arithmetic checks
+its range at every step, so a generic body that computes on a `T` it was handed converts to
+`T::Base` first. That is how the library renders an `int within 20..30`: dividing by ten in the
+subtype itself would be refused, since the subtype cannot hold ten.
+
+Like `T::Target`, it is a type: it is written wherever a type is, asked a question of its own, or
+called with one value to convert to it, as the base's own name would be. A value already of the base
+type, such as a struct whose base is itself, is answered as it is.
+
+```sysl
+type Temp = int within -50..50
+type Calm = Temp within -5..5
+type Slot = new u8 within 0..<200
+
+struct Point
+    x: int
+
+digits[T: Integer](x: T) -> int
+    val ten: T::Base = 10
+    var rest = T::Base(x)
+    var n = 1
+
+    while rest / ten != 0
+        rest = rest / ten
+        n += 1
+
+    n
+
+const ROOM = sizeof(Slot::Base) * 3
+
+print(Temp::Base::Name, Calm::Base::Name, Slot::Base::Name, Point::Base::Name, (*Temp)::Base::Name)
+print(digits(Calm(-5)), digits(Slot(199)), Temp::Base::Max, ROOM)
+```
+
+```output
+int int byte Point *Temp
+1 3 2147483647 3
+```
+
+**A trait's own associated type named `Base` wins**, as one named `Target` does. `T::Base` with no
+value after it is not a value, and is refused:
+
+```sysl
+type Temp = int within -50..50
+
+print(Temp::Base)
+```
+
+```error
+'Temp::Base' is a type, the one 'Temp' is built on, and not a value
+```
 
 ## Fields and members
 
