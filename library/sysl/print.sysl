@@ -114,6 +114,70 @@ end eputbytes
 
 eprints(s: string) = eputbytes(s.bytes)
 
+/** The printing surface as ordinary library code. `println(a, b, c)` writes each value as it renders,
+ * a space between them, and a newline; `eprintln` and `eprint` do the same on standard error, the
+ * latter without the newline. Every argument is evaluated, left to right, before anything is written,
+ * because they are the arguments of an ordinary call.
+ *
+ * **Every value prints.** A value renders through its `Display` where its type has one, and through
+ * its `Debug` otherwise, so `println(p)` works for any struct or enum, and `impl Display` is how a
+ * type says how it reads. It works on an unbounded type parameter too: the choice is made at each
+ * instantiation.
+ *
+ * **Printing a scalar allocates nothing**: an integer at any width renders into the frame and a string
+ * goes straight to the sink. Separators go out as bytes rather than strings for the same reason.
+ */
+println[..A](xs: ..A) = line[false, true](xs...)
+
+eprintln[..A](xs: ..A) = line[true, true](xs...)
+
+eprint[..A](xs: ..A) = line[true, false](xs...)
+
+// Standard output is `putbytes`, the one function a freestanding target replaces; standard error is
+// `eputbytes`. Which is decided while compiling.
+private put[const Err: bool](b: []const u8)
+    if const Err
+        eputbytes(b)
+    else
+        putbytes(b)
+
+private out_of[const Err: bool]() -> *Writer
+    if const Err
+        stderr()
+    else
+        stdout()
+
+private line[const Err: bool, const Nl: bool, ..A](xs: ..A)
+    for const i in 0..<A.len
+        if i > 0 then put[Err](" ".bytes)
+
+        shown[Err](xs.i)
+
+    if const Nl then put[Err]("\n".bytes)
+
+// One value. The scalar arms need no sink and no table: they render into this frame and go straight
+// to the stream. Everything else renders itself through its trait.
+private shown[const Err: bool, T](x: T)
+    if const T: Integer
+        if const holds_ten[T]()
+            var b: [digits_room[T]()]u8
+
+            put[Err](b[render_int(x, b[..])..])
+        else
+            shown[Err](i64(x))
+    elif const T::Kind == Kind.String
+        put[Err](x.bytes)
+    elif const T::Kind == Kind.Bool
+        put[Err]((if x then "true" else "false").bytes)
+    elif const T::Kind == Kind.Char
+        var b: [4]u8
+
+        put[Err](b[0..<encode_utf8(x, b[0..<4])])
+    elif const T: Display
+        x.display(out_of[Err](), FormatSpec(0, -1, false))
+    else
+        x.debug(out_of[Err](), FormatSpec(0, -1, false))
+
 /** Standard error as a `Writer`, so a value renders itself onto the diagnostic stream through the
  * same `Display` it uses for standard output. It carries no state for the reason `Stdout` does not.
  */

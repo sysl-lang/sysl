@@ -620,6 +620,55 @@ putbytes("|end\n".bytes)
 -7|2.5|false|é|9|end
 ```
 
+### `println`, `eprintln` and `eprint` are ordinary functions
+
+**`println(a, b, c)` writes what `print(a, b, c)` writes**, byte for byte, but it is library code and
+not a desugaring: a function taking a pack of the call's arguments (`xs: ..A`,
+[a pack may collect the rest of a call](/reference/generics/#a-pack-may-collect-the-rest-of-a-call)),
+so it is shadowed like any other name, can be forwarded to, and works on a value whose type is
+unbounded. Every argument is evaluated, left to right, before any byte is written.
+
+**A value renders through its `Display` where its type has one, and through its `Debug` otherwise**,
+so `println(p)` works for any struct or enum. A scalar renders without allocating: an integer at any
+width into the frame, a string straight to the sink.
+
+```sysl
+struct Point
+    x: int
+    y: int
+end Point
+
+show[T](x: T) = println(x)
+
+println(1, "two", 3.5, true, 'c')
+println(Point(1, 2), Some(3))
+println()
+show(u128(340282366920938463463374607431768211455))
+show(Point(3, 4))
+```
+
+```output
+1 two 3.5 true c
+Point(x: 1, y: 2) Some(3)
+
+340282366920938463463374607431768211455
+Point(x: 3, y: 4)
+```
+
+`eprintln` is the same on standard error, and **`eprint` is `eprintln` without the newline** (and
+without a space after the last argument). They write through `eputbytes` as `eprints` does, so a
+freestanding target needs nothing more than for `println`.
+
+```sysl
+eprintln("to the diagnostic stream", 1)
+eprint("no newline")
+println("standard output")
+```
+
+```output
+standard output
+```
+
 ### Everything goes through one sink, and that is not incidental
 
 `putbytes` is the bottom of the whole surface. Every function above writes through it, including the

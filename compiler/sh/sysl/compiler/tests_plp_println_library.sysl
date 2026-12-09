@@ -1,0 +1,356 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, Text}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `println`, `eprintln` and `eprint` as ordinary library code (`reference/io.md § The printing
+// functions`). The claim that matters is **equivalence**: for every kind of argument the built-in
+// `print` takes, `println` writes the same bytes. Each case is a pair of programs that differ only in
+// the name called, whose outputs are asserted equal to each other and to a literal, so neither a
+// change in `print` nor one in `println` can pass by agreeing with a moved target.
+
+private var plp_library_cache: Buf[Program] = buf()
+private var plp_library_read: bool = false
+
+private plp_library() -> Buf[Program]
+    if plp_library_read then return plp_library_cache
+
+    plp_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> plp_library_cache = units
+
+    plp_library_cache
+end plp_library
+
+private plp_ready() -> bool
+    if plp_library().is_empty()
+        print("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        print("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end plp_ready
+
+// What a program writes to standard output and to standard error.
+private struct PlpOut
+    out: string
+    err: string
+end PlpOut
+
+private plp_run(text: string) -> PlpOut
+    val root = make_temp_dir("sysl-plp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return PlpOut(failure_text(why), "")
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> PlpOut("the program that was built could not be run", "")
+        Ok(o) -> PlpOut(o.text, o.err.unwrap_or(""))
+end plp_run
+
+// Everything an analysis has to say about a source, taken through the lowering.
+private plp_err(text: string) -> string
+    val root = make_temp_dir("sysl-plp").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end plp_err
+
+private val plp_prelude: string = raw"""
+struct P
+    x: int
+    y: int
+end P
+
+struct Named
+    n: int
+end Named
+
+impl Display for Named
+    display(self, out: *Writer, fmt: FormatSpec) = out.write("N<".bytes)
+
+enum Color
+    Red
+    Green
+end Color
+
+enum Shape
+    Circle(r: int)
+    Square(w: int, h: int)
+    Dot
+end Shape
+
+"""
+
+// A program whose `main` is `body`, every `@@` standing for the name under test.
+private plp_program(body: string, name: string) -> string =
+    plp_prelude + "main()\n    " + body.replace_all("@@", name).replace_all("\n", "\n    ")
+
+// The pair: `print` and `println` over one body. Equal to each other, and to `expected`.
+private plp_same(body: string, expected: string)
+    val program = plp_program(body, "print")
+    val lib = plp_program(body, "println")
+    val a = plp_run(program)
+    val b = plp_run(lib)
+
+    assert(a.out == b.out, s"print and println differ:\nprint:   ${a.out}\nprintln: ${b.out}")
+    assert(b.out == expected, s"println wrote:\n${b.out}\nexpected:\n$expected")
+    assert(b.err == "", s"println wrote to standard error: ${b.err}")
+
+// ---- every integer width ----
+
+@test("println writes every integer width as print does, the extremes included")
+plp_integers()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    val i32min: i32 = -2147483647 - 1
+    val i64min: i64 = -9223372036854775807 - 1
+    val u64max: u64 = 18446744073709551615
+    val ten: i64 = 10000000000
+    @@(0, 1, -1, 7, 1000000, ten)
+    @@(u8(0), u8(255), i8(-128), i8(127), u16(65535), i16(-32768))
+    @@(i32min, i32(2147483647), u32(4294967295), i64min, i64(9223372036854775807), u64max)
+    """, "0 1 -1 7 1000000 10000000000\n0 255 -128 127 65535 -32768\n" +
+         "-2147483648 2147483647 4294967295 -9223372036854775808 9223372036854775807 18446744073709551615\n")
+
+@test("println writes the integers wider than 64 bits, the extremes included, and the odd widths")
+plp_wide_integers()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    val big: u128 = 340282366920938463463374607431768211455
+    val low: i128 = -170141183460469231731687303715884105728
+    val w: u256 = 1
+    val v: i256 = 1
+    @@(big, low, i128(5), u128(0))
+    @@(w << 255, v << 100)
+    @@(u1(1), u1(0), u3(5), i4(-8), i4(7), u12(4095), i5(-16), u24(16777215))
+    """, "340282366920938463463374607431768211455 -170141183460469231731687303715884105728 5 0\n" +
+         "57896044618658097711785492504343953926634992332820282019728792003956564819968 1267650600228229401496703205376\n" +
+         "1 0 5 -8 7 4095 -16 16777215\n")
+
+// ---- the other scalars ----
+
+@test("println writes every float width, bool, char and string as print does")
+plp_scalars()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    @@(2.5, 0.1, 1e21, -0.0, 100.0, 1e-7)
+    @@(f32(0.1), f32(1.5), f16(0.1), bf16(1.5), f128(0.1))
+    @@(true, false, 'x', 'é', '\n', "text", "héllo")
+    @@("", "")
+    @@("a", "", "b")
+    @@("")
+    """, "2.5 0.1 1000000000000000000000 -0 100 0.0000001\n0.1 1.5 0.1 1.5 0.1000000000000000055511151231257827\n" +
+         "true false x é \n text héllo\n \na  b\n\n")
+
+@test("println writes a fixed-point value as print does")
+plp_fixed()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    val a: q15 = 0.5
+    val b: i32q16 = -3.25
+    val c: u8q4 = 1.0625
+    @@(a, b, c)
+    """, "0.5 -3.25 1.06\n")
+
+// ---- values that render themselves ----
+
+@test("println writes a Debug-only struct, a type with its own Display, enums and a tuple as print does")
+plp_composites()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    @@(P(1, 2), Named(3), Color.Red, Color.Green)
+    @@(Shape.Circle(2), Shape.Square(3, 4), Shape.Dot)
+    @@((1, "x"), (1, (2.5, 'c')))
+    """, "P(x: 1, y: 2) N< Color.Red Color.Green\nShape.Circle(r: 2) Shape.Square(w: 3, h: 4) Shape.Dot\n(1, x) (1, (2.5, c))\n")
+
+@test("println writes an Option, a Result, an array and a slice as print does")
+plp_containers()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    val r: Result[int, string] = Ok(4)
+    val e: Result[int, string] = Err("bad")
+    val n: Option[int] = None
+    val a = [1, 2, 3]
+    val s = a[0..<2]
+    val names: []const string = ["a", "b"]
+    @@(Some(3), n, r, e)
+    @@(a, s, names)
+    @@(Some(P(1, 2)), [P(3, 4)])
+    """, "Some(3) None Ok(4) Err(bad)\n[1, 2, 3] [1, 2] [a, b]\nSome(P(x: 1, y: 2)) [P(x: 3, y: 4)]\n")
+
+// ---- no arguments, and evaluation order ----
+
+@test("println with no arguments writes just a newline, as print does")
+plp_no_arguments()
+    if !plp_ready() then return
+
+    plp_same("@@()\n@@()\n", "\n\n")
+
+// `f` writes as it is evaluated. Every argument is evaluated before any byte of the call goes out, so
+// all three markers come first.
+@test("every argument is evaluated, left to right, before anything is written")
+plp_evaluation_order()
+    if !plp_ready() then return
+
+    plp_same(raw"""
+    f(n: int) -> int
+        prints("[")
+        prints(n.to_string())
+        prints("]")
+        n
+
+    @@(f(1), f(2), f(3))
+    """, "[1][2][3]1 2 3\n")
+
+// ---- standard error ----
+
+@test("eprintln and eprint write to standard error and leave standard output alone")
+plp_standard_error()
+    if !plp_ready() then return
+
+    val a = plp_run(plp_prelude + raw"""
+main()
+    eprintln("to err", 1, 2.5)
+    eprint("e", 'f')
+    eprint("!")
+    eprintln()
+    eprintln(P(1, 2), u128(7))
+    println("out")
+""")
+
+    assert(a.err == "to err 1 2.5\ne f!\nP(x: 1, y: 2) 7\n", s"standard error was: ${a.err}")
+    assert(a.out == "out\n", s"standard output was: ${a.out}")
+
+@test("eprint with no arguments writes nothing")
+plp_eprint_empty()
+    if !plp_ready() then return
+
+    val a = plp_run("main()\n    eprint()\n    print(\"done\")\n")
+
+    assert(a.err == "", s"standard error was: ${a.err}")
+    assert(a.out == "done\n", s"standard output was: ${a.out}")
+
+// ---- a generic body ----
+
+@test("println prints an unbounded type parameter, which print refuses")
+plp_generic()
+    if !plp_ready() then return
+
+    val a = plp_run(plp_prelude + raw"""
+show[T](x: T) = println(x)
+
+main()
+    show(5)
+    show("s")
+    show(P(3, 4))
+    show(Named(1))
+    show(Some(2.5))
+    show(u128(9))
+    show((1, 'c'))
+""")
+
+    assert(a.out == "5\ns\nP(x: 3, y: 4)\nN<\nSome(2.5)\n9\n(1, c)\n", s"output was: ${a.out}")
+
+    val refused = plp_err("show[T](x: T) = print(x)\nmain()\n    show(5)\n")
+
+    assert(refused.index_of("'print' needs").is_some(), s"expected print to refuse an unbounded T, got: $refused")
+
+// ---- a user's own name ----
+
+@test("a program's own println, eprintln and eprint are used in place of the library's")
+plp_shadowing()
+    if !plp_ready() then return
+
+    val a = plp_run(raw"""
+println(x: int) = prints("mine")
+eprintln(x: int) = prints("[e]")
+
+main()
+    println(1)
+    prints("\n")
+    eprintln(2)
+    prints("\n")
+""")
+
+    assert(a.out == "mine\n[e]\n", s"output was: ${a.out}")
+
+// ---- a freestanding target ----
+
+private plp_freestanding(name: string) -> Result[string, string]
+    val root = make_temp_dir("sysl-plp").unwrap()
+
+    write_text(s"$root/sysl.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", s"@export(\"main\")\nentry() -> int\n    $name(1, \"a\")\n    0\n").unwrap()
+
+    var said: Buf[string] = buf()
+    val sink = &said
+    var args: [7]string = ["sysl", "build-c", "--target", "thumb-freestanding-softfp", "-o", s"$root/probe.a", root]
+    val code = run_cli(args[..], piece -> sink.push(piece))
+    var text = ""
+
+    for item in said
+        text = text + item + "\n"
+
+    reset_search_paths()
+    remove_dir_all(root).unwrap_or(())
+
+    if code != 0 then return Err(s"build-c failed:\n$text")
+
+    Ok(text)
+end plp_freestanding
+
+@test("println builds for a freestanding target, as print does")
+plp_freestanding_builds()
+    if !plp_ready() then return
+
+    plp_freestanding("print") match
+        Err(why) -> assert(false, s"print: $why")
+        Ok(_) -> ()
+
+    plp_freestanding("println") match
+        Err(why) -> assert(false, s"println: $why")
+        Ok(_) -> ()
+
+    plp_freestanding("eprintln") match
+        Err(why) -> assert(false, s"eprintln: $why")
+        Ok(_) -> ()
