@@ -1214,6 +1214,29 @@ signedness — arrives through **one blanket block** over `Integer`, the same sh
 in, because the `iN`/`uN` families are open and no list of blocks covers them. `Complex[F]` measures
 in `F`, and lives in [`sysl.math.complex`](/library/complex/).
 
+**An integer measures in its [base](/reference/reflection/#what-a-subtype-is-built-on), `T::Base`**:
+a plain integer in itself, and a [constrained subtype](/reference/errors/#constrained-types) or a
+`new` type in the integer it is built on, at the same width. The subtype itself could not answer: a
+range need not hold its own sizes — `int within -10..-5` measures 5 to 10, and `int within -50..10`
+measures up to 50 — so a size of the subtype's own type would trap on values the subtype holds
+perfectly well. The base always holds them. A `new` type gives up its name in the answer, which costs
+nothing a size is for, since a size promises comparison and no more:
+
+```sysl
+import sysl.math.Magnitude
+
+type Down = int within -10..-5
+type Metres = new int
+
+val far: int = Down(-8).magnitude()
+
+println(far, Metres(-3).magnitude(), Down(-8).magnitude() < Down(-6).magnitude())
+```
+
+```output
+8 3 false
+```
+
 **At the most negative value a signed integer answers that value again**, exactly as
 [`Signed.abs`](#signed) does — the magnitude is one larger than the width can hold, and
 two's-complement negation wraps:
