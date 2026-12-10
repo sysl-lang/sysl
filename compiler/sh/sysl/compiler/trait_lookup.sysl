@@ -235,6 +235,31 @@ widened_type(t: Type) -> Option[Type] = t match
     Slice(elem, ro) -> if ro then None else Some(Slice(elem, true))
     _ -> None
 
+// **A subtype has its base's implementations** (`reference/errors.md § A derivation inherits its
+// base's behaviour`): a member the subtype has none of its own of is the nearest narrowed type's that
+// has one -- so a `within` over a `new` type that overrides `Display` renders through that override,
+// ahead of the scalar family's blanket, and a trait the `new` type implements is the subtype's too.
+// Only a subtype narrowing another program type is asked: the scalar at the root of the chain is
+// reached through its family's blankets, as it always was.
+narrowed_member(a: &Analysis, t: Type, mname: string) -> Option[Type] = t match
+    Constrained(d) -> d.base match
+        Constrained(_) ->
+            if has_member_at(a, member_owner(d.base).0, mname) then Some(d.base) else narrowed_member(a, d.base, mname)
+        _ -> None
+    _ -> None
+
+// The same for a trait: the nearest narrowed type's implementation of the bound, with the arguments
+// it is filed under.
+private narrowed_impl(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)] = t match
+    Constrained(d) -> d.base match
+        Constrained(_) ->
+            val own = member_owner(d.base)
+            val here = impl_at(a, tr, own.0, d.base, own.1)
+
+            if here.is_some() then Some((own.1, here.unwrap())) else narrowed_impl(a, tr, d.base)
+        _ -> None
+    _ -> None
+
 // Where a member of that name is filed for a type: under the type's own key, or -- when only a
 // shape-matched block supplies it -- under the shape's, with the arguments this type matched at.
 //
@@ -253,6 +278,10 @@ member_key(a: &Analysis, t: Type, mname: string) -> (string, Buf[Type])
     val own = member_owner(t)
 
     if has_member_at(a, own.0, mname) then return own
+
+    val narrowed = narrowed_member(a, t, mname)
+
+    if narrowed.is_some() then return member_owner(narrowed.unwrap())
 
     val wide = widened_type(t)
 
@@ -295,6 +324,10 @@ member_owners(a: &Analysis, t: Type, mname: string) -> Buf[(string, Buf[Type])]
 
     if has_member_at(a, own.0, mname) then out.push(own)
 
+    val narrowed = if out.is_empty() then narrowed_member(a, t, mname) else None
+
+    if narrowed.is_some() then out.push(member_owner(narrowed.unwrap()))
+
     // **The read-only view's member is reached only where the type has none of its own**, as it always
     // was: a `[]T` and its `[]const T` are two written-out types, and a block for each may share a name
     // without either being refused, so the nearer one hides the other whatever the arguments.
@@ -327,6 +360,10 @@ end member_owners
 // named from a `[]u8` receiver would be a call to a function nothing emitted.
 member_receiver_type(a: &Analysis, t: Type, mname: string) -> Type
     if has_member_at(a, member_owner(t).0, mname) then return t
+
+    val narrowed = narrowed_member(a, t, mname)
+
+    if narrowed.is_some() then return narrowed.unwrap()
 
     val wide = widened_type(t)
 
@@ -1320,6 +1357,10 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
     val here = impl_at(a, tr, own.0, t, own.1)
 
     if here.is_some() then return Some((own.1, here.unwrap()))
+
+    val narrowed = narrowed_impl(a, tr, t)
+
+    if narrowed.is_some() then return narrowed
 
     val shapes = shape_owners(t)
 

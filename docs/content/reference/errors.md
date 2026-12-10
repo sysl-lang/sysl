@@ -1782,6 +1782,34 @@ The two refusals come from different sources, as the messages say. `Add` is an i
 `Display` is an ordinary `impl` the **library** writes, one blanket block covering every integer,
 and a derivation inherits its base's implementations, so that block covers `Span` too.
 
+What it inherits from a base that is itself a program's type is that type's own: its members, the
+traits it implements, and the `Display` it overrides. Where two along the chain answer, the nearer
+one does.
+
+```sysl
+trait Named
+    name(self) -> string
+
+type Score = new int
+    doubled(self) -> int = int(self) * 2
+
+impl Named for Score
+    name(self) -> string = "score"
+
+override impl Display for Score
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(int(self).to_string() + "pts", out, fmt)
+
+type Low = Score within 0..10
+
+val l = Low(3)
+
+println(l.doubled(), l.name(), l)
+```
+
+```output
+6 score 3pts
+```
+
 **Extending a trait at an argument list the base does not have is different, and it is allowed.** A
 trait that takes arguments is a family of separate implementations, and the base has exactly one of
 them: the compiler provides `Stamp + Stamp` and says nothing about `Stamp + Span`. So a derivation

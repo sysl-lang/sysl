@@ -74,7 +74,7 @@ end str_render
 // implementation, so a `%s` hole over one is refused in the specifier's words.
 renders_itself(cx: &Analyzer, ty: Type) -> bool
     val tr = display_bound(cx)
-    val here = if !impls_of(cx.an, tr.name, owner_key(ty)).is_empty() then ty else underlying(ty)
+    val here = rendering_owner(cx.an, tr.name, ty)
 
     if erased(here) then return true
 
@@ -90,11 +90,25 @@ end renders_itself
 renders_as_its_scalar_base(cx: &Analyzer, ty: Type) -> bool =
     scalar_render(underlying(ty)) && !replaces_display(cx, ty)
 
-private replaces_display(cx: &Analyzer, t: Type) -> bool = t match
-    Constrained(d) ->
-        !impls_of(cx.an, display_bound(cx).name, owner_key(t)).is_empty() || replaces_display(cx, d.base)
-    Volatile(inner) -> replaces_display(cx, *inner)
+// Whether a subtype renders through a `Display` written for it or for a subtype it narrows, rather
+// than through its scalar's.
+replaces_display(cx: &Analyzer, t: Type) -> bool = rendering_owner(cx.an, display_bound(cx).name, t) match
+    Constrained(_) -> true
     _ -> false
+
+// The type whose block for the rendering trait named `trait_name` (`Display` or `Debug`) a value of
+// type `t` renders through: `t` itself where a block is filed for it, or else the NEAREST type along
+// its chain of subtypes that has one of its own, or else the scalar at the chain's root. A subtype
+// holds its base's values and has its base's memberships, so a `within` narrowing a `new` type that
+// overrides `Display` renders as that type does, and one level of narrowing is no different from two.
+rendering_owner(a: &Analysis, trait_name: string, t: Type) -> Type
+    if !impls_of(a, trait_name, owner_key(t)).is_empty() then return t
+
+    t match
+        Constrained(d) -> rendering_owner(a, trait_name, d.base)
+        Volatile(inner) -> rendering_owner(a, trait_name, *inner)
+        _ -> t
+end rendering_owner
 
 // Whether a concrete value has a `Debug` rendering: its own or the one supplied for it, or the
 // compiler's for a pointer, a callable and a weak reference.
@@ -102,7 +116,7 @@ private shows(cx: &Analyzer, ty: Type) -> bool
     if shown_by_rule(ty) then return true
 
     val dbg = debug_bound()
-    val here = if !impls_of(cx.an, dbg.name, owner_key(ty)).is_empty() then ty else underlying(ty)
+    val here = rendering_owner(cx.an, dbg.name, ty)
 
     conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here)
 end shows
@@ -169,7 +183,7 @@ private renderer(cx: &Analyzer, span: Span, t: TExpr, asked: string,
     if shown_by_rule(vt) || diverges(cx, t) then return debugger(cx, span, t, asked, form)
 
     val tr = display_bound(cx)
-    val here = if !impls_of(cx.an, tr.name, owner_key(vt)).is_empty() then vt else underlying(vt)
+    val here = rendering_owner(cx.an, tr.name, vt)
 
     // An object has forgotten which type it holds, so the renderer is a word read out of its own
     // table: its `Display` where the trait it was erased at requires one, and otherwise the `Debug`
@@ -248,7 +262,7 @@ private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
     end if
 
     var shown = t
-    var here = if !impls_of(cx.an, dbg.name, owner_key(vt)).is_empty() then vt else underlying(vt)
+    var here = rendering_owner(cx.an, dbg.name, vt)
 
     // **An integer narrower than 64 bits is shown at 64**, by the one renderer each signedness has:
     // the value is the same, a field of a bitfield's `u3` is shown as the number it holds, and a
