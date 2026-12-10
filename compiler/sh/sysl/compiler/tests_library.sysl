@@ -484,18 +484,29 @@ private imported(text: string, names: Buf[string]) -> string = emit_imported_tex
 // **The declaration is built the way the definition would have been built**, because these are
 // sysl's convention and not C's -- getting that wrong passes the arguments the other way, which is a
 // corrupt run rather than a link error.
+//
+// Each program calls the precompiled function from one of its own: a module declares only the
+// precompiled bodies something it lowers reaches (`reachability.sysl`'s `carried_funcs`).
 @test("a function an artifact already compiled is declared at the signature its definition had")
 a_precompiled_function_is_declared()
-    val text = imported("twice(n: int) -> int = n * 2\n", just("twice"))
+    val text = imported("twice(n: int) -> int = n * 2\n\nuse_twice() -> int = twice(4)\n", just("twice"))
 
     assert(text.index_of("declare i32 @twice$$sysl(i32)\n").is_some(), text)
     assert(text.index_of("define i32 @twice$$sysl(").is_none(), "and its body is not emitted here")
 end a_precompiled_function_is_declared
 
+@test("a function an artifact already compiled that nothing here calls is neither declared nor defined")
+an_uncalled_precompiled_function_is_left_out()
+    val text = imported("twice(n: int) -> int = n * 2\n\nthrice(n: int) -> int = n * 3\n", just("twice"))
+
+    assert(text.index_of("@twice$$sysl(").is_none(), text)
+    assert(text.index_of("define i32 @thrice$$sysl(").is_some(), "while the module's own function is defined")
+end an_uncalled_precompiled_function_is_left_out
+
 @test("and the declarations come after the type definitions, since an opaque type has no layout")
 the_imports_come_after_the_types()
     val src = "struct Point\n    x: int\n    y: int\nend Point\n\n" +
-        "flip(p: Point) -> Point = Point(p.y, p.x)\n"
+        "flip(p: Point) -> Point = Point(p.y, p.x)\n\nuse_flip() -> Point = flip(Point(1, 2))\n"
     val text = imported(src, just("flip"))
 
     val types = text.index_of("%struct.Point = type ")
@@ -702,14 +713,25 @@ end the_std_advertises_its_builtin_members
 // guards: a program declares a std member and links the library's copy
 @test("and a program that calls one declares it and links against the library's copy")
 a_program_declares_the_std_member()
-    val text = std_program_text("import sysl.path.{extension}\n\nmain()\n" +
-        "    prints(extension(\"a.txt\").unwrap_or(\"\"))\n") match
+    val text = std_program_text("main()\n" +
+        "    prints(if \"a.txt\".bytes.last_index_of_byte(u8('.')).is_some() then \"dot\" else \"\")\n") match
         None -> return
         Some(t) -> t
 
     assert(names_function(text, "declare ", "constslice.byte.last_index_of_byte"), "it is declared")
     assert(!names_function(text, "define ", "constslice.byte.last_index_of_byte"),
            "and not defined a second time")
+
+    // Reached only through `extension`, itself the library's, the member is neither: the module
+    // declares what something it lowers calls (`carried_funcs`), and `extension`'s body is not lowered.
+    val through = std_program_text("import sysl.path.{extension}\n\nmain()\n" +
+        "    prints(extension(\"a.txt\").unwrap_or(\"\"))\n") match
+        None -> return
+        Some(t) -> t
+
+    assert(!names_function(through, "declare ", "constslice.byte.last_index_of_byte"), "not declared")
+    assert(!names_function(through, "define ", "constslice.byte.last_index_of_byte"), "nor defined")
+    assert(names_function(through, "declare ", "sysl.path$extension"), "while the function it calls is declared")
 
     val both = sta_both_define("import sysl.path.{extension}\n\nmain()\n" +
         "    prints(extension(\"a.txt\").unwrap_or(\"\"))\n") match
