@@ -1,0 +1,336 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.buf
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, remove_file, write_text}
+import sysl.process.capture
+
+// `embed_dir(..., allow_empty = true)` (`embed.sysl`, `reference/arrays.md § A directory's files,
+// embedded`): a match of nothing, or a directory with nothing in it, is an empty list instead of the
+// refusal -- the case of a git submodule not yet checked out, whose directory git leaves there empty.
+//
+// Axes: what is empty (a glob that matches nothing, a directory with nothing in it, one holding only
+// hidden files, a directory that is not there, a file) x where the list is used (a module `val`, a
+// function, inline in a `for`, `.len` in an `@assert` and an `if const`, `find`) x the flag (left out,
+// `true`, `false`, not a literal, written twice) x `align` beside it x the target (host, a bare
+// 32-bit core) x the run cache (a file arriving, and going again). Cells skipped, with the reason:
+// a library embedding an empty directory for a program -- the list is one constant the analyzer
+// makes, and the library path is `tests_emd`'s; `sysl doc` of such a val -- it shows the call as
+// written, whatever the call says.
+
+private eae_ready() -> bool = std_root().is_ok() && clang_available()
+
+// A project holding `main.sysl`, the files named, and the directories named, made empty.
+private eae_project(main: string, files: []const (string, string), dirs: []const string) -> string
+    val root = runner_project("main.sysl", main)
+
+    for d in dirs
+        make_dir_all(s"$root/$d").unwrap()
+
+    for i in 0..<files.len
+        eae_put(root, files[i].0, files[i].1)
+
+    root
+end eae_project
+
+private eae_put(root: string, name: string, text: string)
+    val at = s"$root/$name"
+
+    parent_of(at) match
+        Some(dir) -> make_dir_all(dir).unwrap()
+        None -> ()
+
+    write_text(at, text).unwrap()
+end eae_put
+
+// What the program prints, built and run once.
+private eae_printed(root: string) -> string
+    val out_dir = absolute_path(make_temp_dir("sysl-eae-exe").unwrap())
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    said
+end eae_printed
+
+// What the program exits with, run through the run cache.
+private eae_ran(root: string) -> int = run_native_program(root, None, None, DefaultOptimization, buf()) match
+    Ok(code) -> code
+    Err(why) -> panic(s"the run was refused: ${failure_text(why)}")
+
+// The LLVM text of a project for a machine, or what it was refused with.
+private eae_llvm(root: string, machine: Option[string]) -> (string, string) =
+    emit_llvm_text(root, machine) match
+        Err(why) -> (why.message, "")
+        Ok(made) ->
+            if !made.report.is_empty() then (analysis_report(made.report), "")
+            else ("", made.text)
+
+// The refusal a project earns; empty where it compiled.
+private eae_refusal(main: string, files: []const (string, string), dirs: []const string) -> string
+    val root = eae_project(main, files, dirs)
+    val got = eae_llvm(root, None)
+
+    remove_dir_all(root).unwrap_or(())
+    got.0
+end eae_refusal
+
+// Every use of the list at once: a module val and what is worked out from it, a function, a for over
+// each, an @assert and an if const on the length (through a `const` of it, and the call itself), and a
+// find.
+private eae_every_use(call: string) -> string =
+    s"val all = $call\nval n = all.len\nval hit = all.find(\"a.c\")\nconst count = $call.len\n\n" +
+    s"local() -> []const Embedded = $call\n\n" +
+    "@assert(count == 0, \"the list is empty\")\n" +
+    s"@assert($call.len == 0, \"the call is empty\")\n\n" +
+    "kind() -> string\n    if const count == 0\n        \"const empty\"\n    else\n        \"const full\"\n\n" +
+    "for e in all\n    println(\"never\", e.path)\n\n" +
+    "for e in local()\n    println(\"never\", e.path)\n\n" +
+    s"for e in $call\n    println(\"never\", e.path)\n\n" +
+    "println(n, local().len, hit.is_none(), local().find(\"x\").is_none())\n" +
+    "println(kind())\n"
+
+private val eae_every_use_printed = "0 0 true true\nconst empty\n"
+
+// -- what is empty ----------------------------------------------------------------------------------
+
+@test("a glob that matches nothing is an empty list under allow_empty, in every use")
+eae_glob_matches_nothing()
+    if !eae_ready() then return
+
+    val root = eae_project(eae_every_use("embed_dir(\"d\", glob = \"*.c\", allow_empty = true)"),
+                           [("d/a.h", "h"), ("d/sub/b.c", "deep")], [])
+
+    val said = eae_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, eae_every_use_printed)
+end eae_glob_matches_nothing
+
+@test("a directory with nothing in it is an empty list under allow_empty, in every use")
+eae_empty_directory()
+    if !eae_ready() then return
+
+    val root = eae_project(eae_every_use("embed_dir(\"d\", allow_empty = true)"), [], ["d"])
+    val globbed = eae_project(eae_every_use("embed_dir(\"d\", glob = \"*.c\", allow_empty = true)"), [],
+                              ["d"])
+
+    val said = eae_printed(root)
+    val said_globbed = eae_printed(globbed)
+
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(globbed).unwrap_or(())
+    assert_eq(said, eae_every_use_printed)
+    assert_eq(said_globbed, eae_every_use_printed)
+end eae_empty_directory
+
+@test("a directory holding only hidden files is an empty list under allow_empty")
+eae_only_hidden_files()
+    if !eae_ready() then return
+
+    val root = eae_project(eae_every_use("embed_dir(\"d\", allow_empty = true)"),
+                           [("d/.keep", "k"), ("d/.git/HEAD", "ref")], [])
+
+    val said = eae_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, eae_every_use_printed)
+end eae_only_hidden_files
+
+@test("with files there, allow_empty changes nothing: every match is listed")
+eae_files_present()
+    if !eae_ready() then return
+
+    val main =
+        "import sysl.raw.str_cast\n\n" +
+        "val all = embed_dir(\"d\", glob = \"*.c\", allow_empty = true)\n" +
+        "const count = embed_dir(\"d\", glob = \"*.c\", allow_empty = true).len\n\n" +
+        "@assert(count == 2, \"run git submodule update --init\")\n\n" +
+        "for e in all\n    println(e.path, str_cast(e.bytes))\n\n" +
+        "println(str_cast(all.find(\"b.c\").unwrap()))\n"
+
+    val root = eae_project(main, [("d/a.c", "aa"), ("d/b.c", "bee"), ("d/c.h", "no")], [])
+    val said = eae_printed(root)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "a.c aa\nb.c bee\nbee\n")
+end eae_files_present
+
+@test("an @assert on the length turns an empty list into the program's own advice")
+eae_assert_gives_the_advice()
+    if !eae_ready() then return
+
+    val main =
+        "const LIBC_FILES = embed_dir(\"libc\", glob = \"*.c\", allow_empty = true).len\n\n" +
+        "@assert(LIBC_FILES > 0, \"run git submodule update --init\")\n\n" +
+        "println(LIBC_FILES)\n"
+
+    val direct =
+        "@assert(embed_dir(\"libc\", glob = \"*.c\", allow_empty = true).len > 0, \"check out libc\")\n\n" +
+        "println(1)\n"
+
+    val got = eae_refusal(main, [], ["libc"])
+    val got_direct = eae_refusal(direct, [], ["libc"])
+
+    assert(got.contains("assertion failed: run git submodule update --init"), got)
+    assert(!got.contains("holds no file"), got)
+    assert(got_direct.contains("assertion failed: check out libc"), got_direct)
+    assert_eq(eae_refusal(main, [("libc/a.c", "a")], []), "")
+end eae_assert_gives_the_advice
+
+// TODO: un-ignore when an @assert may read a module val that folds to data (reported with emb1)
+@test("an @assert reads the length of a module val holding the list", ignore: "a val is not constant to @assert")
+eae_assert_reads_a_module_val()
+    if !eae_ready() then return
+
+    val main =
+        "val LIBC = embed_dir(\"libc\", glob = \"*.c\", allow_empty = true)\n\n" +
+        "@assert(LIBC.len > 0, \"run git submodule update --init\")\n\n" +
+        "println(LIBC.len)\n"
+
+    val got = eae_refusal(main, [], ["libc"])
+
+    assert(got.contains("assertion failed: run git submodule update --init"), got)
+    assert_eq(eae_refusal(main, [("libc/a.c", "a")], []), "")
+end eae_assert_reads_a_module_val
+
+// -- what stays refused -----------------------------------------------------------------------------
+
+@test("a directory that is not there, or a file, is refused even under allow_empty")
+eae_missing_directory_refused()
+    if !eae_ready() then return
+
+    val missing = eae_refusal("println(embed_dir(\"libc\", glob = \"*.c\", allow_empty = true).len)\n", [],
+                              [])
+    val file = eae_refusal("println(embed_dir(\"x.bin\", allow_empty = true).len)\n", [("x.bin", "x")], [])
+
+    assert(missing.contains("cannot embed 'libc': there is no directory at '/"), missing)
+    assert(missing.contains("/libc' — a relative path is read from the directory of the file"), missing)
+    assert(file.contains("/x.bin' is a file, and 'embed_dir' takes a directory"), file)
+end eae_missing_directory_refused
+
+@test("allow_empty = false is what leaving it out means: a match of nothing is refused, word for word")
+eae_false_is_the_default()
+    if !eae_ready() then return
+
+    val refusal = "/d' holds no file that 'glob = \"*.c\"' matches — hidden files are left out unless " +
+        "the pattern names them, and a match of nothing is refused, since a mistyped pattern would " +
+        "otherwise embed nothing"
+
+    val left_out = eae_refusal("println(embed_dir(\"d\", glob = \"*.c\").len)\n", [("d/a.h", "h")], [])
+    val written = eae_refusal("println(embed_dir(\"d\", glob = \"*.c\", allow_empty = false).len)\n",
+                              [("d/a.h", "h")], [])
+    val empty_dir = eae_refusal("println(embed_dir(\"d\", allow_empty = false).len)\n", [], ["d"])
+
+    assert(left_out.contains(refusal), left_out)
+    assert(written.contains(refusal), written)
+    assert(empty_dir.contains("/d' holds no file to embed — hidden files are left out"), empty_dir)
+    assert_eq(eae_refusal("println(embed_dir(\"d\", allow_empty = false).len)\n", [("d/a", "a")], []), "")
+end eae_false_is_the_default
+
+@test("allow_empty is the literal true or false, written once")
+eae_refuses_other_spellings()
+    if !eae_ready() then return
+
+    val computed = eae_refusal("val yes = true\nprintln(embed_dir(\"d\", allow_empty = yes).len)\n", [], ["d"])
+    val number = eae_refusal("println(embed_dir(\"d\", allow_empty = 1).len)\n", [], ["d"])
+    val text = eae_refusal("println(embed_dir(\"d\", allow_empty = \"true\").len)\n", [], ["d"])
+    val twice = eae_refusal("println(embed_dir(\"d\", allow_empty = true, allow_empty = true).len)\n", [],
+                            ["d"])
+    val misspelt = eae_refusal("println(embed_dir(\"d\", allow_empt = true).len)\n", [], ["d"])
+    val on_embed = eae_refusal("println(embed(\"x\", allow_empty = true).len)\n", [("x", "x")], [])
+
+    val literal = "'allow_empty' on 'embed_dir' is written as 'true' or 'false', not computed — " +
+        "embed_dir(\"libc\", glob = \"*.c\", allow_empty = true)"
+
+    assert(computed.contains(literal), computed)
+    assert(number.contains(literal), number)
+    assert(text.contains(literal), text)
+    assert(twice.contains("'glob = \"pattern\"', 'align = n' and 'allow_empty = true' — there is no " +
+                          "'allow_empty'"), twice)
+    assert(misspelt.contains("there is no 'allow_empt'"), misspelt)
+    assert(on_embed.contains("there is no 'allow_empty'"), on_embed)
+end eae_refuses_other_spellings
+
+// -- beside align, on a bare target, in the cache -----------------------------------------------------
+
+@test("align beside allow_empty: an empty list builds, a full one keeps the boundary, a bad one is refused")
+eae_with_align()
+    if !eae_ready() then return
+
+    val empty = eae_project("println(embed_dir(\"d\", align = 4096, allow_empty = true).len)\n", [], ["d"])
+    val said = eae_printed(empty)
+
+    remove_dir_all(empty).unwrap_or(())
+    assert_eq(said, "0\n")
+
+    val full = eae_project("println(embed_dir(\"d\", allow_empty = true, align = 4096).len)\n",
+                           [("d/x", "x")], [])
+    val text = eae_llvm(full, None).1
+
+    remove_dir_all(full).unwrap_or(())
+    assert(text.contains("c\"x\", align 4096"), text)
+
+    val bad = eae_refusal("println(embed_dir(\"d\", align = 3, allow_empty = true).len)\n", [], ["d"])
+
+    assert(bad.contains("'align = 3' is not an alignment"), bad)
+end eae_with_align
+
+@test("on a bare target the empty list folds into data, with a 32-bit length")
+eae_bare_metal_fold()
+    if !eae_ready() then return
+
+    val main =
+        "val all = embed_dir(\"d\", glob = \"*.c\", allow_empty = true)\nval n = all.len\n\n" +
+        "@export(\"main\")\ntotal() -> usize\n    var t: usize = n\n\n" +
+        "    for e in all\n        t += e.bytes.len\n\n    t\n"
+
+    val root = eae_project(main, [], ["d"])
+    val got = eae_llvm(root, Some("thumb-freestanding-softfp"))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, "")
+    assert(got.1.contains("@all = private constant { ptr, ptr, i32 }"), got.1)
+    assert(got.1.contains("@n = private constant i32 0"), got.1)
+end eae_bare_metal_fold
+
+@test("an empty listing keys the run cache: a file arriving, then going, is a different program")
+eae_the_empty_listing_is_keyed()
+    if !eae_ready() then return
+
+    val cache = make_temp_dir("sysl-eae-cache").unwrap()
+
+    use_run_cache_dir(Some(cache))
+
+    val main =
+        "val all = embed_dir(\"d\", glob = \"*.c\", allow_empty = true)\n\n" +
+        "exit(if all.len == 0 then 9 else int(all.len) * 10 + int(all[0].bytes[0] - u8('0')))\n"
+
+    val root = eae_project(main, [], ["d"])
+    val empty = eae_ran(root)
+
+    eae_put(root, "d/a.c", "3")
+
+    val arrived = eae_ran(root)
+
+    eae_put(root, "d/b.h", "1")
+
+    val unmatched = eae_ran(root)
+
+    remove_file(s"$root/d/a.c").unwrap()
+
+    val gone = eae_ran(root)
+
+    use_run_cache_dir(None)
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(cache).unwrap_or(())
+    assert_eq(empty, 9)
+    assert_eq(arrived, 13, "the first file")
+    assert_eq(unmatched, 13, "a file the glob does not match")
+    assert_eq(gone, 9, "the only file removed")
+end eae_the_empty_listing_is_keyed

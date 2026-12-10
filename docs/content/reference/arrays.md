@@ -562,6 +562,38 @@ println(embed_dir(".", glob = "*.cc").len)
 holds no file that 'glob = "*.cc"' matches — hidden files are left out unless the pattern names them, and a match of nothing is refused, since a mistyped pattern would otherwise embed nothing
 ```
 
+**`allow_empty = true` says an empty list is expected**: a match of nothing, or a directory with
+nothing in it, is then an empty list rather than a refusal. A git submodule not yet checked out is the
+case it is for — git leaves its directory there, empty — and an `@assert` on the `len` turns the
+refusal into the program's own advice. The empty list is constant data like any other: a `const`
+holding its `len` works in an `@assert` and an `if const`, a `for` over it runs no times, and a `find` is `None`. The
+listing still keys the build, so the first file to arrive is a different program. A directory that is
+not there at all is still refused, and `allow_empty` is the literal `true` or `false` (`false` is
+what leaving it out means).
+
+```sysl
+// nothing to embed yet
+val sources = embed_dir(".", glob = "*.cc", allow_empty = true)
+
+println(sources.len)
+println(sources.find("main.cc").is_none())
+```
+
+```output
+0
+true
+```
+
+```sysl
+const SOURCES = embed_dir(".", glob = "*.cc", allow_empty = true).len
+
+@assert(SOURCES > 0, "run git submodule update --init")
+```
+
+```error
+run git submodule update --init
+```
+
 ## Storage sized while running
 
 Every form so far fixes its length in the type, which a program reading a file cannot do: the size is
