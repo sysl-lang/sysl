@@ -2233,6 +2233,46 @@ println(1)
 has to be a constant expression
 ```
 
+**A module `val` whose initializer folds is read as the value laid down for it** — the `val` itself
+and whatever of it folds: its `.len`, an element at a constant index, a field. That is what checks a
+table another declaration computed, or a directory [`embed_dir`](/reference/arrays/) found. (At the
+top of the entry file a `val` is a local of its body; `static val` makes it the module's —
+[modules.md § The entry file is a body](/reference/modules/).)
+
+```sysl
+squares() -> [4]int
+    var t = [0, 0, 0, 0]
+    for i in 0..<4
+        t[i] = i * i
+    t
+
+static val TABLE = squares()
+
+@assert(TABLE.len == 4 && TABLE[3] == 9, "the table of squares")
+
+println(TABLE[3])
+```
+
+```output
+9
+```
+
+A `val` filled while the program runs — one whose initializer reads a `var` or calls an `extern` — is
+refused by name:
+
+```sysl
+static var seed: int = 3
+static val start: int = seed + 1
+
+@assert(start > 0)
+
+println(start)
+```
+
+```error
+'start' is filled when the program runs
+```
+
 ### In a body, per instance
 
 `@assert` may stand in a body as well, and there it is checked **for each instance** of a generic and

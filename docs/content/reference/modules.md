@@ -1996,6 +1996,34 @@ println(oldest)
 122
 ```
 
+**A table is a `val`, and a `const` may read one.** A module `val` whose initializer folds is laid
+into the object file as constant data, so a constant may be worked out from it — its `.len`, an
+element at a constant index, a field — while the table itself stays a `val`. A `const` holding the
+table is refused, pointing at `val`:
+
+```sysl
+static val PRIMES = [2, 3, 5, 7, 11]
+
+const COUNT = PRIMES.len
+const LARGEST = PRIMES[COUNT - 1]
+
+println(COUNT, LARGEST)
+```
+
+```output
+5 11
+```
+
+```sysl
+const SOURCES = embed_dir(".", glob = "*.cc", allow_empty = true)
+
+println(SOURCES.len)
+```
+
+```error
+a constant is a scalar, and []const Embedded is storage — write 'SOURCES' as a 'val'
+```
+
 **A simple enum is a scalar too**: its value is a variant, so `const W = Access.Write` is a constant
 as Rust's `const W: Access = Access::Write` is. It compares with `==`, converts to its integer, and
 reaches a bare-metal target as a literal. **As a pattern it is the variant it came to**, as in Rust:

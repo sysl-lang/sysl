@@ -119,7 +119,9 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
         if named.is_none() && builtin_float_reached(cx, name) then
             return Some(ConstFloat(builtin_float(name).unwrap()))
 
-        named
+        // A module `val` is what its initializer folds to, which is the value laid down for it: it
+        // is typed and run whole, and a `val` filled while the program runs is refused there, by name.
+        if named.is_none() && names_module_val(cx, e) then const_run(cx, e, true) else named
 
     // `A.len` -- how many types a **pack** stands for, which is a compile-time integer and folds as
     // one. It is here as well as in the analyzer because the range of a `for const` is read *before*
@@ -145,6 +147,9 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
 
         // A field of what a call answers is run with the call (`const_eval.sysl`).
         if mentions_const_call(cx.an, receiver) then return const_call(cx, e)
+
+        // `LIBC.len`, `P.x`, `tbl.SIZES` -- a module `val`, or a member of one, run whole.
+        if names_module_val(cx, e) || reads_module_val(cx, receiver) then return const_run(cx, e, true)
 
         // `real.infinity`, `f32.nan` -- read off the float type they are of, exactly as the
         // analyzer reads them (`bare_type_member`).
@@ -176,6 +181,7 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
     Index(receiver, _, _) ->
         if reflects(receiver) then reflected(cx, e)
         else if mentions_const_call(cx.an, receiver) then const_call(cx, e)
+        else if reads_module_val(cx, receiver) then const_run(cx, e, true)
         else None
 
     // An `if` (an `elif` chain is one `if` inside the last one's `else`) or a `match` is typed and run
@@ -371,6 +377,27 @@ const_of_name(cx: &Analyzer, name: string) -> Option[Const]
     cx.an.consts_in_progress.truncate(cx.an.consts_in_progress.len() - 1)
     out
 end const_of_name
+
+// Whether a name, or a dotted path of plain names, is a module `val` -- nothing nearer binding it.
+// A local of the entry file's body is not one: `static val` is what makes such a binding the
+// module's.
+private names_module_val(cx: &Analyzer, e: Expr) -> bool = *e.kind match
+    Ident(name) -> cx.lookup(name).is_none() && lookup_value_key(cx, cx.an.tables.vals, name).is_some()
+    Field(receiver, name, _) ->
+        dotted_name(cx, receiver, name).map(n -> lookup_value_key(cx, cx.an.tables.vals, n).is_some())
+            .unwrap_or(false)
+    _ -> false
+
+// Whether a receiver is a module `val`, or a field or an element of one, however deep: what such a
+// read comes to is the folded `val`'s, so the whole read is typed and run.
+private reads_module_val(cx: &Analyzer, e: Expr) -> bool
+    if names_module_val(cx, e) then return true
+
+    *e.kind match
+        Field(receiver, _, _) -> reads_module_val(cx, receiver)
+        Index(receiver, _, _) -> reads_module_val(cx, receiver)
+        _ -> false
+end reads_module_val
 
 // The dotted spelling a `Field` over a chain of plain names comes to, where it is one and nothing
 // binds its head as a value -- a local of the module's spelling is what the field is read off.

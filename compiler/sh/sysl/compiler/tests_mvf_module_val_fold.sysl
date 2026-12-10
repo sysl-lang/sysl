@@ -1,0 +1,273 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// An `@assert`, an `if const` and a `const` initializer read a module `val` whose initializer folds,
+// and any member of it that folds -- `.len`, an element at a constant index, a field -- as the value
+// laid down for it (`const_fold.sysl`'s `names_module_val`, run whole by `const_eval.sysl`'s
+// `global_value`). A `val` filled while the program runs is still refused, by name.
+//
+// Axes: the form (`@assert`, `if const`, `const`) x what the `val` holds (an `embed_dir` list, an
+// array literal, a struct, a table a helper's loop computes, another `val`, one of another module
+// reached unqualified and qualified, a `private` one read in its own module, one filled at run time)
+// x where the form stands (the entry file, a module file, a generic body) x the target (host, a bare
+// 32-bit core). Also: a failed assertion over a `val` quotes its message, an `if const` over one
+// leaves its untaken arm unchecked, a local of the entry file's body is not a module `val`, and a
+// `const` of an `embed_dir` list points at `val`. Skipped: a `.syslib` dependency's `val` -- the
+// value is read from the same declaration tables a sibling module's is, which `tests_csf` covers for
+// storage folding.
+
+private mvf_ready() -> bool = std_root().is_ok() && clang_available()
+
+// A project of the files named, `main.sysl` among them.
+private mvf_project(files: []const (string, string)) -> string
+    val root = absolute_path(make_temp_dir("sysl-mvf").unwrap())
+
+    for i in 0..<files.len
+        val at = s"$root/${files[i].0}"
+
+        parent_of(at) match
+            Some(dir) -> make_dir_all(dir).unwrap()
+            None -> ()
+
+        write_text(at, files[i].1).unwrap()
+    end for
+
+    root
+end mvf_project
+
+// What the program prints, built and run once, or what it was refused with.
+private mvf_printed(files: []const (string, string)) -> string
+    val root = mvf_project(files)
+    val out_dir = absolute_path(make_temp_dir("sysl-mvf-exe").unwrap())
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    remove_dir_all(root).unwrap_or(())
+    said
+end mvf_printed
+
+// The refusal a project earns; empty where it compiled.
+private mvf_refusal(files: []const (string, string)) -> string
+    val root = mvf_project(files)
+
+    val said = emit_llvm_text(root, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end mvf_refusal
+
+// Each of the three forms over `read`, a read of the module `val` `decl` declares in the entry file:
+// the program prints "chosen" and what the `const` came to.
+private mvf_three_forms(decl: string, read: string) -> string =
+    s"$decl\n\n@assert($read == $read, \"reads\")\n\nconst N = $read\n\n" +
+    s"if const $read >= 0\n    println(\"chosen\")\n\nprintln(N)\n"
+
+// -- what the `val` holds ---------------------------------------------------------------------------
+
+@test("an embed_dir list's length is read by @assert, if const and const")
+mvf_embed_dir()
+    if !mvf_ready() then return
+
+    val main = mvf_three_forms("static val LIBC = embed_dir(\"libc\", glob = \"*.c\", allow_empty = true)",
+                               "LIBC.len")
+
+    assert_eq(mvf_printed([("main.sysl", main), ("libc/a.c", "a"), ("libc/b.c", "b"), ("libc/c.h", "h")]),
+              "chosen\n2\n")
+    assert_eq(mvf_printed([("main.sysl", main), ("libc/c.h", "h")]), "chosen\n0\n")
+end mvf_embed_dir
+
+@test("an array literal's length and an element at a constant index fold")
+mvf_array_literal()
+    if !mvf_ready() then return
+
+    assert_eq(mvf_printed([("main.sysl", mvf_three_forms("static val A = [10, 20, 30]", "A.len"))]),
+              "chosen\n3\n")
+    assert_eq(mvf_printed([("main.sysl", mvf_three_forms("static val A = [10, 20, 30]", "A[1]"))]),
+              "chosen\n20\n")
+end mvf_array_literal
+
+@test("a struct's field folds")
+mvf_struct_field()
+    if !mvf_ready() then return
+
+    val decl = "struct Point\n    x: int\n    y: int\n\nstatic val P = Point(3, 4)"
+
+    assert_eq(mvf_printed([("main.sysl", mvf_three_forms(decl, "P.y"))]), "chosen\n4\n")
+end mvf_struct_field
+
+@test("a table a helper's loop computes folds, element by element")
+mvf_helper_loop()
+    if !mvf_ready() then return
+
+    val decl = "squares() -> [5]int\n    var t = [0, 0, 0, 0, 0]\n    for i in 0..<5\n        t[i] = i * i\n" +
+        "    t\n\nstatic val T = squares()"
+
+    assert_eq(mvf_printed([("main.sysl", mvf_three_forms(decl, "T[4]"))]), "chosen\n16\n")
+end mvf_helper_loop
+
+@test("a val that names another val folds to that one's value")
+mvf_val_of_val()
+    if !mvf_ready() then return
+
+    val decl = "static val A = [7, 8, 9]\nstatic val B = A\nstatic val C = B[2] + 1"
+
+    assert_eq(mvf_printed([("main.sysl", mvf_three_forms(decl, "B[0]"))]), "chosen\n7\n")
+    assert_eq(mvf_printed([("main.sysl", mvf_three_forms(decl, "C"))]), "chosen\n10\n")
+end mvf_val_of_val
+
+// -- where the `val` is declared and where it is read -----------------------------------------------
+
+private val mvf_table_module = "module tbl\n\nval SIZES = [1, 2, 4, 8]\nprivate val HIDDEN = [5, 6, 7]\n\n" +
+    "@assert(HIDDEN.len == 3, \"the private table\")\n\nconst HIDDEN_LEN = HIDDEN.len\n\n" +
+    "val SEEN = HIDDEN_LEN\n\nlast() -> int\n    if const HIDDEN[2] == 7\n        HIDDEN[2]\n" +
+    "    else\n        0\n"
+
+@test("a val of another module folds, reached unqualified and qualified")
+mvf_imported()
+    if !mvf_ready() then return
+
+    val main = "import tbl\nimport tbl.SIZES\n\n@assert(SIZES.len == 4, \"unqualified\")\n" +
+        "@assert(tbl.SIZES[3] == 8, \"qualified\")\n\nconst NS = SIZES[2]\nconst NQ = tbl.SIZES.len\n\n" +
+        "if const tbl.SIZES[0] == 1\n    println(\"chosen\")\n\nprintln(NS, NQ)\n"
+
+    assert_eq(mvf_printed([("main.sysl", main), ("tbl/data.sysl", mvf_table_module)]), "chosen\n4 4\n")
+end mvf_imported
+
+@test("a private val is read by the forms of its own module, in a module file")
+mvf_private_in_module()
+    if !mvf_ready() then return
+
+    val main = "import tbl\n\nprintln(tbl.SEEN, tbl.last())\n"
+
+    assert_eq(mvf_printed([("main.sysl", main), ("tbl/data.sysl", mvf_table_module)]), "3 7\n")
+end mvf_private_in_module
+
+@test("a private val of another module stays out of reach")
+mvf_private_out_of_reach()
+    if !mvf_ready() then return
+
+    val main = "import tbl\n\n@assert(tbl.HIDDEN.len == 3)\n\nprintln(1)\n"
+    val said = mvf_refusal([("main.sysl", main), ("tbl/data.sysl", mvf_table_module)])
+
+    assert(said.contains("HIDDEN"), said)
+    assert(!said.contains("assertion failed"), said)
+end mvf_private_out_of_reach
+
+@test("an if const in a generic body reads a module val against each instance")
+mvf_generic_body()
+    if !mvf_ready() then return
+
+    val main = "static val LIMITS = [16, 32]\n\nfits[T]() -> string\n" +
+        "    if const sizeof(T) * 8 <= LIMITS[1]\n        \"fits\"\n    else\n        \"too wide\"\n\n" +
+        "println(fits[u16](), fits[u64]())\n"
+
+    assert_eq(mvf_printed([("main.sysl", main)]), "fits too wide\n")
+end mvf_generic_body
+
+// -- what a folded `val` decides ---------------------------------------------------------------------
+
+@test("a failed @assert over a val quotes its message and the side it folded to")
+mvf_failed_assert()
+    if !mvf_ready() then return
+
+    val main = "static val LIBC = embed_dir(\"libc\", glob = \"*.c\", allow_empty = true)\n\n" +
+        "@assert(LIBC.len > 0, \"run git submodule update --init\")\n\nprintln(LIBC.len)\n"
+    val said = mvf_refusal([("main.sysl", main), ("libc/README", "x")])
+
+    assert(said.contains("assertion failed: run git submodule update --init — the left side is 0"), said)
+end mvf_failed_assert
+
+@test("an if const over a val leaves its untaken arm unchecked")
+mvf_untaken_arm()
+    if !mvf_ready() then return
+
+    val arms = "\n        @assert(false, \"never taken\")\n        1\n    else\n        2\n\nprintln(size())\n"
+    val head = "static val SLOTS = [0, 0, 0, 0]\n\nsize() -> int\n    if const SLOTS.len "
+    val taken = mvf_refusal([("main.sysl", s"$head< 8$arms")])
+
+    assert_eq(mvf_printed([("main.sysl", s"$head> 8$arms")]), "2\n")
+    assert(taken.contains("assertion failed: never taken"), taken)
+end mvf_untaken_arm
+
+@test("a val read by the forms builds for a bare 32-bit core")
+mvf_bare_target()
+    if !mvf_ready() then return
+
+    // A file with an `@export("main")` has no body, so its `val` is the module's already.
+    val main = "val T = [3, 1, 4, 1, 5]\n\n@assert(T.len == 5, \"five\")\n\nconst LAST = T[4]\n\n" +
+        "var sink = 0\n\n@export(\"main\")\nmain()\n    if const T[0] == 3\n        sink = LAST\n"
+    val root = mvf_project([("main.sysl", main)])
+    val archive = s"$root/probe.a"
+
+    val built = build_c_archive(root, Some("thumb-freestanding-softfp"), None, DefaultOptimization, Some(archive),
+                                None, (m) -> ())
+
+    reset_search_paths()
+    remove_dir_all(root).unwrap_or(())
+
+    built match
+        Err(why) -> panic(s"the bare build was refused: ${failure_text(why)}")
+        Ok(_) -> ()
+end mvf_bare_target
+
+// -- what stays refused -----------------------------------------------------------------------------
+
+@test("a val filled while the program runs is refused by every form, by name")
+mvf_not_folding()
+    if !mvf_ready() then return
+
+    val main = "static var counter = 3\nstatic val X: int = counter + 1\n\n@assert(X > 0, \"X\")\n\n" +
+        "const NX = X\n\nif const X > 0\n    println(\"never\")\n\nprintln(NX)\n"
+    val said = mvf_refusal([("main.sysl", main)])
+
+    assert(said.contains("this value cannot be computed while compiling: 'X' is filled when the program runs"),
+           said)
+    assert(said.contains("'NX' cannot be computed while compiling: 'X' is filled when the program runs"), said)
+    assert(!said.contains("has to be a constant expression"), said)
+end mvf_not_folding
+
+@test("a val over an extern is refused by name")
+mvf_extern_not_folding()
+    if !mvf_ready() then return
+
+    val main = "extern abs(n: i32) -> i32\n\nstatic val K: i32 = abs(-3)\n\n@assert(K == 3)\n\nprintln(K)\n"
+    val said = mvf_refusal([("main.sysl", main)])
+
+    assert(said.contains("'K' is filled when the program runs"), said)
+end mvf_extern_not_folding
+
+@test("a val of the entry file's body is a local, not the module's")
+mvf_entry_local()
+    if !mvf_ready() then return
+
+    val said = mvf_refusal([("main.sysl", "val A = [1, 2]\n\nconst N = A.len\n\nprintln(N)\n")])
+
+    assert(said.contains("undefined name 'A'"), said)
+end mvf_entry_local
+
+@test("a const of an embed_dir list is refused, pointing at val")
+mvf_const_list_refused()
+    if !mvf_ready() then return
+
+    val said = mvf_refusal([("main.sysl", "const LIBC = embed_dir(\"libc\")\n\nprintln(LIBC.len)\n"),
+                            ("libc/a.c", "a")])
+    val local = mvf_refusal([("main.sysl", "f() -> usize\n    const L = embed_dir(\"libc\")\n    L.len\n\n" +
+                                           "println(f())\n"), ("libc/a.c", "a")])
+
+    assert(said.contains("a constant is a scalar, and []const Embedded is storage — write 'LIBC' as a 'val'"),
+           said)
+    assert(local.contains("a constant is a scalar, and []const Embedded is storage — write 'L' as a 'val'"),
+           local)
+end mvf_const_list_refused

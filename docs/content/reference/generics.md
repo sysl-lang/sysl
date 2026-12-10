@@ -3000,6 +3000,27 @@ println(shape[Json](1))
 keys
 ```
 
+**A module `val` whose initializer folds is a constant here too**, read as the value laid down for
+it — its `.len`, an element at a constant index, a field — so an arm can follow a table or an
+[`embed_dir`](/reference/arrays/) list. A `val` filled while the program runs is refused by name, as
+in [`@assert`](/reference/attributes/):
+
+```sysl
+static val WIDTHS = [8, 16, 32]
+
+widest[T]() -> string
+    if const sizeof(T) * 8 <= WIDTHS[WIDTHS.len - 1]
+        "fits"
+    else
+        "too wide"
+
+println(widest[u16](), widest[u64]())
+```
+
+```output
+fits too wide
+```
+
 **A chain is decided entirely at compile time.** Every `elif` after an `if const` is an `elif const`,
 and a plain `else` covers the rest; a run-time test goes in a plain `if` inside that `else`. A
 condition not known at compile time is refused:
