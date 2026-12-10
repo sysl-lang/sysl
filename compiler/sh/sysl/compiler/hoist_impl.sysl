@@ -232,8 +232,7 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
         if !block.overrides && impl_at(a, bound, blankets[i].0, ty, blankets[i].1).is_some()
             // The subtype half is said only where there is a subtype: on a built-in written out in
             // full the clause would be about a type that is not there.
-            val inherited = if underlying(ty) == ty then ""
-            else ", and a subtype has its base's memberships"
+            val inherited = if underlying(ty) == ty then "" else inherited_clause()
 
             a.fault(scope, span, s"'${home.label}' already implements '${show_bound(a, bound, subject)}' — " +
                     s"${every_shape(blankets[i].0)} does, through one block written over the family" +
@@ -349,8 +348,14 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     // **An `override` that overrides nothing is refused**, and the question is held for the reason a
     // required trait's is: the block being replaced may be written below this one, or in a module
     // hoisted after it, so the answer never depends on the order the files arrived in.
-    if block.overrides && ty != Unknown
-        a.tables.override_checks.push(OverrideCheck(home.label, bound, ty, span, scope))
+    //
+    // **A plain block for a subtype is held the same way in the other direction**: a subtype has every
+    // implementation along its chain (`reference/errors.md § A derivation inherits its base's
+    // behaviour`), so one written for it replaces an inherited one and must say so. The family blankets
+    // were asked above; what is held is the chain itself -- a nearer subtype's block, which may be
+    // written below this one, and the root scalar's own (`impl Display for f64`).
+    if ty != Unknown && (block.overrides || underlying(ty) != ty)
+        a.tables.override_checks.push(OverrideCheck(home.label, bound, ty, span, scope, block.overrides))
 
     // The associated types the block supplies, in its own terms -- the same substitution the subject
     // is built under, so an argument built out of the block's parameter means one thing per
@@ -934,6 +939,16 @@ check_impl_overrides(a: &Analysis)
     a.tables.override_checks = buf()
 
     for c in held
+        val from = inherited_from(a, c.bound, c.subject)
+
+        if !c.overrides
+            if from.is_some()
+                a.fault(c.scope, c.span, s"'${c.label}' already implements " +
+                        s"'${show_bound(a, c.bound, c.subject)}' — '${type_show(from.unwrap())}' does" +
+                        inherited_clause())
+            continue
+
+        if from.is_some() then continue
         if overridden(a, c.bound, c.subject, shape_owners(c.subject)) then continue
         if overridden(a, c.bound, c.subject, blanket_owners(a, c.subject)) then continue
 
@@ -941,6 +956,11 @@ check_impl_overrides(a: &Analysis)
                 s"'${show_bound(a, c.bound, c.subject)}' for it — an override replaces an " +
                 "implementation that covers the type more generally, and there is none to replace")
 end check_impl_overrides
+
+// What a refusal of a plain block for a subtype adds, wherever the implementation it would replace
+// came from: why the subtype has it, and the spelling that replaces it.
+private inherited_clause() -> string =
+    ", and a subtype has its base's memberships — write 'override impl' to replace it for this one type"
 
 // Whether one of `owners` implements `bound` for `subject`.
 private overridden(a: &Analysis, bound: Bound, subject: Type, owners: Buf[(string, Buf[Type])]) -> bool
