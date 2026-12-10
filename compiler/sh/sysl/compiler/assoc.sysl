@@ -556,16 +556,75 @@ end declared_subject
 // themselves -- two of them make `T::member` ambiguous, as Rust's "ambiguous associated type" is. A
 // trait two bounds both require is one trait. One bound cannot be ambiguous, so it is not walked.
 private declaring_bounds(a: &Analysis, subject: Type, bounds: Buf[Bound], member: string) -> Buf[string]
-    var found: Buf[string] = buf()
+    if bounds.len() < 2 then return buf()
 
-    if bounds.len() < 2 then return found
+    traits_declaring_among(a, subject, bounds, member)
+end declaring_bounds
+
+// The distinct traits among these bounds, and the traits they require, that declare `member`.
+private traits_declaring_among(a: &Analysis, subject: Type, bounds: Buf[Bound],
+                               member: string) -> Buf[string]
+    var found: Buf[string] = buf()
 
     for b in bounds
         for c in trait_closure(a, b, self_binding(subject))
             if !holds_string(found, c.name) && declares_assoc_named(a, c.name, member) then found.push(c.name)
 
     found
-end declaring_bounds
+end traits_declaring_among
+
+// **A `where P::Item: …` clause asks of the one bound of `P` that declares `Item`** (`by_where`): the
+// parser put it on every bound of `P`, not knowing which trait declares what. Where none does there
+// is no `P::Item` to bound; where two do, `P::Item` is as ambiguous as it is anywhere else it is
+// written, and no one type could implement both. Each is said once, where the clause was written.
+check_where_projections(a: &Analysis, scope: Scope, bounds: Buf[NamedBounds], settled: Buf[Binding])
+    for nb in bounds
+        var asked: Buf[(string, Span)] = buf()
+
+        for b in nb.bounds
+            for arg in b.args
+                *arg.kind match
+                    AssocBoundArgType(n, _, true) ->
+                        var seen = false
+
+                        for item in asked
+                            if item.0 == n then seen = true
+
+                        if !seen then asked.push((n, arg.span))
+                    _ -> ()
+
+        if asked.is_empty() then continue
+
+        val subject = bound_type(settled, nb.name)
+
+        if subject.is_none() then continue
+
+        // A pack stands as its several stand-ins rather than as one parameter, and is not read here.
+        val held = subject.unwrap() match
+            Abstract(_, bs) -> Some(bs)
+            _ -> None
+
+        if held.is_none() then continue
+
+        for item in asked
+            val (member, span) = item
+            val found = traits_declaring_among(a, subject.unwrap(), held.unwrap(), member)
+            val n = nb.name
+
+            if found.is_empty()
+                a.fault(scope, span, s"'$n' is not bounded by a trait declaring an associated type " +
+                        s"'$member', so there is nothing here to say what '$n::$member' is — a bound " +
+                        s"is what gives a type parameter one, written '[$n: Trait]' where 'Trait' " +
+                        s"declares 'type $member'")
+            elif found.len() > 1
+                val both = s"'${qualified_name(found[0])}' and '${qualified_name(found[1])}'"
+
+                a.fault(scope, span, s"'$n::$member' is ambiguous: $both both declare an associated " +
+                        s"type '$member', and since an associated type is named without its trait, " +
+                        s"no one type implements both — bound '$n' by one of them")
+            end if
+    end for
+end check_where_projections
 
 // `T::Item` -- the associated type, or the diagnostic saying why there is none.
 assoc_type(a: &Analysis, scope: Scope, span: Span, subject: Type, member: string) -> Type

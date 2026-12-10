@@ -466,20 +466,22 @@ resolve_bound(a: &Analysis, scope: Scope, span: Span, b: BoundRef, subst: Buf[Bi
               on: Option[Type] = None) -> Bound
     val key = lookup_trait_key(a, scope, b.name)
 
-    if key.is_none() then return plain_bound(b.name, resolve_list(a, scope, b.args, subst))
+    // What a `where P::Item: …` clause put on a bound that is no trait (`Copy`, a callable's shape)
+    // is asked by a sibling bound or by none, and `check_where_projections` says which.
+    if key.is_none() then return plain_bound(b.name, resolve_list(a, scope, without_by_where(b.args), subst))
 
     var positional: Buf[TypeRef] = buf()
     var named: Buf[(string, Type)] = buf()
-    var open: Buf[(string, BoundRef, usize)] = buf()
+    var open: Buf[(string, BoundRef, usize, bool)] = buf()
 
     for c in 0..<b.args.len()
         val item = b.args[c]
 
         *item.kind match
             AssocArgType(n, inner) -> named.push((n, resolve_type(a, scope, inner, subst)))
-            AssocBoundArgType(n, bs) ->
+            AssocBoundArgType(n, bs, by_where) ->
                 for one in bs
-                    open.push((n, one, c))
+                    open.push((n, one, c, by_where))
             _ -> positional.push(item)
 
     // A bare arrow's parameters arrive here as a callable bound's arguments, each `@keeps` with them;
@@ -543,13 +545,30 @@ resolve_bound(a: &Analysis, scope: Scope, span: Span, b: BoundRef, subst: Buf[Bi
     Bound(key.unwrap(), args, named, bounded)
 end resolve_bound
 
+// A bound's written arguments without the ones a `where P::Item: …` clause put there.
+without_by_where(args: Buf[TypeRef]) -> Buf[TypeRef]
+    var out: Buf[TypeRef] = buf()
+
+    for item in args
+        *item.kind match
+            AssocBoundArgType(_, _, true) -> ()
+            _ -> out.push(item)
+
+    out
+end without_by_where
+
 // What a bound asks of the associated types it leaves open (`Seq[Item: Render]`), each read with
 // `Self` standing for the associated type rather than for the type the bound is on. The names are held
 // to the trait's declaration as a fixed one's are -- declared by the trait or one it requires, and not
 // both fixed and bounded, since the type a bound fixes is already the whole answer (Rust's E0719).
 // A refused name is told here and dropped.
+//
+// **One a `where P::Item: …` clause put here (`by_where`) is asked only where the trait declares the
+// name**: the clause named the parameter rather than the trait, so it lands on every bound of `P` and
+// the others pass it by. It joins what the bracket asks of the same name instead of being a second
+// place it is bounded, as `where T: B` joins `[T: A]`.
 private open_assoc_bounds(a: &Analysis, scope: Scope, span: Span, key: string,
-                          named: Buf[(string, Type)], open: Buf[(string, BoundRef, usize)],
+                          named: Buf[(string, Type)], open: Buf[(string, BoundRef, usize, bool)],
                           subst: Buf[Binding]) -> Buf[(string, Bound)]
     var out: Buf[(string, Bound)] = buf()
 
@@ -574,6 +593,8 @@ private open_assoc_bounds(a: &Analysis, scope: Scope, span: Span, key: string,
 
         for d in declared
             if d.name == n then known = true
+
+        if !known && open[i].3 then continue
 
         if !known
             told.push(n)
@@ -610,7 +631,7 @@ private open_assoc_bounds(a: &Analysis, scope: Scope, span: Span, key: string,
         var again = false
 
         for j in 0..<open.len()
-            if open[j].0 == n && open[j].2 != open[i].2 then again = true
+            if open[j].0 == n && open[j].2 != open[i].2 && !open[j].3 && !open[i].3 then again = true
 
         if again
             told.push(n)

@@ -644,7 +644,8 @@ parse_result_type(p: *Parser) -> TypeRef
     type_ref(start.to(p.just_taken()), TupleType(parts, true))
 end parse_result_type
 
-// `where T: Display` written after a signature, folded into the parameters it bounds.
+// `where T: Display` written after a signature, folded into the parameters it bounds, and
+// `where T::Item: Display` folded into the bound of `T` that declares `Item` (`add_projection_bounds`).
 //
 // **A clause naming a parameter the declaration does not have is refused here**, where the list of
 // the ones it does have is still in hand.
@@ -664,10 +665,16 @@ parse_where_on(p: *Parser, tp: TypeParams, member: bool = false) -> TypeParams
     // them, having read the whole clause before asking what it names.
     val after = p.here()
 
+    // `where M::Item: Spare`, kept until every clause has been read: the bounds of `M` it lands on
+    // may be written after it.
+    var projected: Buf[WhereBound] = buf()
+
     for i in 0..<clause.len()
         val w = clause[i]
 
         refuse_unenclosed_self(p, w.name, w.bounds)
+
+        val head = first_part(w.name)
 
         if member && is_member_condition(w.name) && !holds_type_param(out, w.name)
             if condition_depth(w.name) > 1 then
@@ -675,15 +682,97 @@ parse_where_on(p: *Parser, tp: TypeParams, member: bool = false) -> TypeParams
                         s"type of it, as 'where Self::Item: Ord', and '${w.name}' reaches further")
             else
                 add_bounds(&out, w.name, w.bounds)
-        elif holds_value_param(out, w.name)
-            p.fault(after, s"'${w.name}' stands for a value rather than a type, and a value implements no trait — its 'const' declaration is where the type its argument must have is written")
-        elif !holds_type_param(out, w.name)
-            p.fault(after, s"this declaration has no type parameter '${w.name}', so a 'where' clause has nothing to bound — ${takes_text(out)}")
+        elif holds_value_param(out, head)
+            p.fault(after, s"'$head' stands for a value rather than a type, and a value implements no trait — its 'const' declaration is where the type its argument must have is written")
+        elif !holds_type_param(out, head)
+            p.fault(after, s"this declaration has no type parameter '$head', so a 'where' clause has nothing to bound — ${takes_text(out)}")
+        elif head != w.name && condition_depth(w.name) > 1
+            val rest = after_part(w.name)
+            val first = s"$head::${first_part(rest)}"
+            val next = first_part(after_part(rest))
+
+            p.fault(after, s"a 'where' clause bounds a type parameter or one associated type of it, as " +
+                    s"'where $first: …', and '${w.name}' reaches further — bound '$first' by the trait " +
+                    s"declaring '$next' and ask it there, 'where $first: Trait[$next: …]'")
+        elif head != w.name
+            projected.push(w)
         else
             add_bounds(&out, w.name, w.bounds)
 
+    for w in projected
+        add_projection_bounds(p, &out, w, after)
+
     out
 end parse_where_on
+
+// A `::`-path's first name -- the parameter a clause's subject is written on, `M` for `M::Item`, and
+// the whole name where there is no path.
+private first_part(name: string) -> string
+    val b = name.bytes
+
+    for i in 1..<b.len
+        if b[i] == u8(':') && b[i - 1] == u8(':') then return name[0..<i - 1]
+
+    name
+end first_part
+
+// What a `::`-path names after its first name.
+private after_part(name: string) -> string = name[first_part(name).bytes.len + 2..<name.bytes.len]
+
+// **`where M::Item: Spare` is `[M: Maker[Item: Spare]]` written out of line** -- but it names the
+// parameter and not the trait, and which of `M`'s bounds declares `Item` is a fact about traits the
+// parser cannot see. So the ask goes on every bound of `M`, marked as the clause's (`by_where`): the
+// one whose trait declares `Item` asks it, the others pass it by, and `check_where_projections`
+// refuses a parameter where none or more than one does. Two clauses on one name join, as two
+// `where T: …` clauses do.
+private add_projection_bounds(p: *Parser, tp: *TypeParams, w: WhereBound, after: Span)
+    val head = first_part(w.name)
+    val member = after_part(w.name)
+
+    for i in 0..<tp.bounds.len()
+        if tp.bounds[i].name != head || tp.bounds[i].bounds.is_empty() then continue
+
+        var slot = tp.bounds[i]
+
+        for j in 0..<slot.bounds.len()
+            slot.bounds[j] = with_where_ask(slot.bounds[j], member, w)
+
+        tp.bounds[i] = slot
+        return
+    end for
+
+    p.fault(after, s"'$head' is not bounded by a trait declaring an associated type '$member', so there " +
+            s"is nothing here to say what '${w.name}' is — a bound is what gives a type parameter one, " +
+            s"written '[$head: Trait]' where 'Trait' declares 'type $member'")
+end add_projection_bounds
+
+// One bound with what a `where` clause asks of its associated type `member` added to its arguments,
+// joining an ask of the same name the clauses already put there.
+private with_where_ask(b: BoundRef, member: string, w: WhereBound) -> BoundRef
+    var args: Buf[TypeRef] = buf()
+    var joined = false
+
+    for item in b.args
+        *item.kind match
+            AssocBoundArgType(n, held, true) ->
+                if n == member && !joined
+                    var all: Buf[BoundRef] = buf()
+
+                    for x in held
+                        all.push(x)
+
+                    for x in w.bounds
+                        all.push(x)
+
+                    args.push(type_ref(item.span, AssocBoundArgType(n, all, true)))
+                    joined = true
+                else args.push(item)
+            _ -> args.push(item)
+
+    if !joined then args.push(type_ref(w.span, AssocBoundArgType(member, w.bounds, true)))
+
+    BoundRef(b.span, b.name, args)
+end with_where_ask
 
 private holds_type_param(tp: TypeParams, name: string) -> bool
     for n in tp.names.view()
@@ -783,7 +872,7 @@ private self_in_type(t: TypeRef) -> Option[Span] = *t.kind match
         if at.is_some() then at else self_in_type(ret)
     AssocType(base, _) -> self_in_type(base)
     AssocArgType(_, typ) -> self_in_type(typ)
-    AssocBoundArgType(_, bounds) -> self_among_bounds(bounds)
+    AssocBoundArgType(_, bounds, _) -> self_among_bounds(bounds)
     KeptParamType(typ, _) -> self_in_type(typ)
     SomeType(bounds) -> self_among_bounds(bounds)
     _ -> None

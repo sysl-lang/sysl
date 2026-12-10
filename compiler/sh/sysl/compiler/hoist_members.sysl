@@ -778,7 +778,7 @@ check_bound_names(a: &Analysis, scope: Scope, what: string, bounds: Buf[NamedBou
 
                     for arg in written.args
                         *arg.kind match
-                            AssocBoundArgType(_, _) -> open += 1
+                            AssocBoundArgType(_, _, _) -> open += 1
                             _ -> ()
 
                     for k in 0..<(written.args.len() - open - written_bindings(a, scope, written).len())
@@ -1260,6 +1260,7 @@ abstract_subst(a: &Analysis, scope: Scope, tparams: Buf[string], bounds: Buf[Nam
     val settled = bounded_pass(a, scope, tparams, bounds, tvalues, tpacks, outer, once)
 
     check_own_trait_args(a, scope, tparams, bounds, settled)
+    check_where_projections(a, scope, bounds, settled)
     settled
 end abstract_subst
 
@@ -1277,12 +1278,22 @@ private check_own_trait_args(a: &Analysis, scope: Scope, tparams: Buf[string],
             val key = lookup_trait_key(a, scope, r.name)
             val d = if key.is_some() then trait_decl_at(a, key.unwrap()) else None
 
-            if d.is_some() && !d.unwrap().bounds.is_empty() && r.args.len() == d.unwrap().tparams.len()
+            // What the bound fixes or asks of an associated type by name is none of the trait's own
+            // arguments, `Get[Y, Item: Show]` applying `Get` to `Y` alone.
+            var written: Buf[TypeRef] = buf()
+
+            for arg in r.args
+                *arg.kind match
+                    AssocArgType(_, _) -> ()
+                    AssocBoundArgType(_, _, _) -> ()
+                    _ -> written.push(arg)
+
+            if d.is_some() && !d.unwrap().bounds.is_empty() && written.len() == d.unwrap().tparams.len()
                 var args: Buf[Type] = buf()
                 var any = false
 
-                for k in 0..<r.args.len()
-                    val own = own_param_named(r.args[k], tparams)
+                for k in 0..<written.len()
+                    val own = own_param_named(written[k], tparams)
 
                     if own.is_some() && bound_type(settled, own.unwrap()).is_some()
                         args.push(bound_type(settled, own.unwrap()).unwrap())
