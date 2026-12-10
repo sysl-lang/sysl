@@ -54,19 +54,35 @@ apply_edits(text: string, edits: []const TextEdit) -> string
     b.finish()
 end apply_edits
 
-// The migrations `sysl fix` knows, each with what it does.
-fix_migrations() -> Buf[(string, string)]
-    var out: Buf[(string, string)] = buf()
+// One call site a migration did not rewrite outright: the line it is on in the file, and why.
+struct FixSite
+    line: usize
+    why: string
 
-    out.push(("print-to-println", "every call of the built-in 'print' becomes 'println', as 0.19 names it"))
-    out
-end fix_migrations
+// What a migration makes of one file: its new text, how many sites it rewrote, the rewritten ones
+// that sit in text that does not parse, the ones it left alone, and the places a person should look
+// at though nothing there was a site.
+struct FileFix
+    text: string
+    rewritten: usize
+    fallback: Buf[FixSite]
+    skipped: Buf[FixSite]
+    review: Buf[FixSite]
+
+// The migrations `sysl fix` knows, each with what it does. There is none at present.
+fix_migrations() -> Buf[(string, string)] = buf()
+
+// A migration that was retired, with what to say to someone who asks for it. `print-to-println` ended
+// when `print` came back as the printer that writes no newline: running it would now rewrite correct code.
+private retired_migration(name: string) -> Option[string] =
+    if name == "print-to-println"
+        Some("'print-to-println' is retired: 'print' now prints without a newline, so there is nothing " +
+             "to rewrite; a tree written for 0.18 or earlier is migrated with sysl 0.19's 'sysl fix print-to-println'")
+    else None
 
 // One file through the named migration, which `fix_arguments` has already found among
-// `fix_migrations`. There is one so far.
-private migrate(req: FixRequest, name: string, text: string) -> FileFix =
-    if req.migration == "print-to-println" then fix_print_text(name, text, req.in_literals)
-    else FileFix(text, 0, buf(), buf(), buf())
+// `fix_migrations`.
+private migrate(req: FixRequest, name: string, text: string) -> FileFix = FileFix(text, 0, buf(), buf(), buf())
 
 fix_usage() -> string = "usage: sysl fix <migration> [--check] [--in-literals] [--skip <path>]... <path>..."
 
@@ -75,6 +91,8 @@ private fix_usage_with_list() -> string
 
     b.push(fix_usage())
     b.push("\nmigrations:")
+
+    if fix_migrations().is_empty() then b.push("\n  (none)")
 
     for m in fix_migrations().view() do b.push(s"\n  ${m.0}: ${m.1}")
 
@@ -119,6 +137,12 @@ private fix_arguments(args: []const string) -> Result[FixRequest, Buf[string]]
     end while
 
     if req.migration == "" then return Err(mistakes)
+
+    retired_migration(req.migration) match
+        Some(why) ->
+            mistakes.push(why)
+            return Err(mistakes)
+        None -> ()
 
     var known = false
 

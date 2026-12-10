@@ -34,7 +34,7 @@ println(maybe.unwrap_or(0), "— and not one import above this line")
 |---|---|---|
 | absence and failure | `Option`, `Result`, `Fallible` | [errors and contracts](/reference/errors/) |
 | stopping | `panic`, `assert`, `exit` | below, and [attributes](/reference/attributes/) for `@test` — whose `skip(why)` is imported from `sysl.testing` |
-| rendering to standard output | `println`, and below it `prints`, `putbytes`, `encode_utf8`; the sink itself, `Stdout` and `stdout` | below |
+| rendering to standard output | `println` and `print`, and below them `prints`, `putbytes`, `encode_utf8`; the sink itself, `Stdout` and `stdout` | below |
 | rendering to standard error | `eprintln`, `eprint`, `eprints`, `eputbytes`; the sink itself, `Stderr` and `stderr` | below |
 | rendering to a sink | `Display`, `FormatSpec`, `Writer`, `Counting`, the `display_*` family | below |
 | hashing | `Hash`, `hash_u64`, `hash_u128`, `hash_bool`, `hash_str`, `ByAddress` | below |
@@ -538,11 +538,11 @@ true
 ## Rendering to standard output
 
 `println(a, b, c)` writes each value as it renders, a space between them, and a newline at the end.
-It is an ordinary library function ([below](#println-eprintln-and-eprint-are-ordinary-functions)),
+It is an ordinary library function ([below](#println-print-eprintln-and-eprint-are-ordinary-functions)),
 and **like any call, it evaluates every argument, left to right, before it writes anything**: what an
 argument prints itself comes out before the line, and an argument that traps, panics or returns
-through `?` leaves nothing of the line behind. (`print`, the compiler's own form before 0.19.0, is
-refused, naming `println`; `sysl fix print-to-println` rewrites a tree.)
+through `?` leaves nothing of the line behind. `print` is `println` without the newline, as
+`eprint` is `eprintln` without one ([below](#print-and-eprint-write-no-newline)).
 
 ```sysl
 f() -> int
@@ -603,7 +603,8 @@ a desktop. A specifier — `${x}%.3f`, `${x}%g` — keeps its C meaning
 is the same digits in `%g`'s spelling, exponent and all.
 
 Below `println` are `prints`, which writes a string's bytes, and `putbytes`, which writes any bytes.
-Neither adds a separator or a newline — the space between `println`'s arguments is `println`'s own:
+Neither adds a separator or a newline — the space between `println`'s arguments is `println`'s own
+(and `print`'s):
 
 ```sysl
 prints("-7")
@@ -615,7 +616,7 @@ putbytes("é|end\n".bytes)
 -7|é|end
 ```
 
-### `println`, `eprintln` and `eprint` are ordinary functions
+### `println`, `print`, `eprintln` and `eprint` are ordinary functions
 
 **`println` is library code, not a desugaring**: a function taking a pack of the call's arguments (`xs: ..A`,
 [a pack may collect the rest of a call](/reference/generics/#a-pack-may-collect-the-rest-of-a-call)),
@@ -672,9 +673,9 @@ println(m, n, Stamp(7))
 25 -9 #7
 ```
 
-`eprintln` is the same on standard error, and **`eprint` is `eprintln` without the newline** (and
-without a space after the last argument). They write through `eputbytes` as `eprints` does, so a
-freestanding target needs nothing more than for `println`.
+`eprintln` is the same on standard error. The two forms without a newline are
+[`print` and `eprint`](#print-and-eprint-write-no-newline). `eprintln` and `eprint` write through
+`eputbytes` as `eprints` does, so a freestanding target needs nothing more than for `println`.
 
 ```sysl
 eprintln("to the diagnostic stream", 1)
@@ -685,6 +686,29 @@ println("standard output")
 ```output
 standard output
 ```
+
+### `print` and `eprint` write no newline
+
+**`print` is `println` without the newline, and `eprint` is `eprintln` without it**, on standard
+output and standard error. The rendering, the space between arguments, the order of evaluation and the
+sink are `println`'s; there is no space after the last argument, and `print()` writes nothing. So
+a `print` followed by a `println` makes one line:
+
+```sysl
+print("n = ")
+print(1, "of", 3)
+println(" done")
+print()
+println("a", "b")
+```
+
+```output
+n = 1 of 3 done
+a b
+```
+
+A program's own `print` — a function, a local, a parameter or a method — is found before the library's,
+as with any other name. Writing a string's bytes with no rendering at all is `prints`.
 
 ### Everything goes through one sink, and that is not incidental
 

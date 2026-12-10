@@ -29,7 +29,7 @@ alone. The [modules reference](/reference/modules/) describes the rule in full.
 | `sysl add <coordinate>` | add a dependency to the project's manifest |
 | `sysl vendor <path>` | put what the project depends on into `vendor/` |
 | `sysl tidy [<path>]` | drop the `sysl.sum` lines for versions the project no longer resolves |
-| `sysl fix <migration> <path>...` | make a source change a release asks for, such as `print` to `println` |
+| `sysl fix <migration> <path>...` | make a source change a release asks for (none is asked at present) |
 | `sysl doc <path>` | generate an API reference from declarations and their doc comments |
 | `sysl import-c <header.h>` | write the sysl declarations for a C header — the raw layer of a binding |
 | `sysl targets` | list the machines sysl can build for |
@@ -1033,61 +1033,25 @@ the form to use in CI. Outside a project, with no `sysl.hocon`, the command is r
 
 ### `fix`
 
-Makes a source change that a release asks every program to make. sysl does the edit itself, so the
-change follows the language rather than a pattern over the text.
+Makes a source change that a release asks every program to make, in the form `sysl fix <migration>
+[--check] [--in-literals] [--skip <path>]... <path>...`. sysl does the edit itself, so the change
+follows the language rather than a pattern over the text. `sysl fix` with no migration lists the
+migrations; this release asks no change of a program, so the list is empty.
 
 ```text
-sysl fix print-to-println src tests docs
+sysl fix
 ```
 
 ```text
-src/main.sysl: 3 rewritten
-tests/tests_report.sysl:41: skipped: the text declares its own 'print' (line 2)
-docs/guide.md: 12 rewritten
-sysl fix print-to-println: 9 files read, 2 changed, 15 sites rewritten (0 in text that does not parse), 1 sites skipped, 0 to review
+usage: sysl fix <migration> [--check] [--in-literals] [--skip <path>]... <path>...
+migrations:
+  (none)
 ```
 
-Each path is a file or a directory. A directory is searched for `.sysl`, `.lsysl` and `.md` files, leaving out
-hidden directories and symbolic links. `--skip <path>` leaves out a path and everything under it;
-`./tests`, `tests`, `tests/` and the absolute path all name the same directory.
-`--check` writes nothing and fails if anything would change, which suits CI and a dry run. A site
-only listed for review changes nothing, so it does not fail a check. Run the
-command twice and the second run changes nothing. Between the edits, every byte of a file stays as
-it was, including line endings, tabs, trailing blanks and a missing final newline. `sysl fix` with
-no migration lists the migrations.
-
-**`print-to-println`** turns every call of the built-in `print` into `println`, the name 0.19
-gives it; from 0.19.0 a call of `print` is refused, and the refusal names this migration. It finds calls with the compiler's own lexer, so it leaves alone a `print` in a comment,
-in a string, after a dot (`x.print(…)`), as a field, and `prints(`. It rewrites three kinds of text:
-
-- a `.sysl` file;
-- the program a literate `.lsysl` source holds, and its fenced illustrations;
-- the ```` ```sysl ```` fences of a `.md` page.
-
-**A fourth kind, the string literals of a test file** (one with an `@tests` line or a `@test`
-function) that read as a program, is rewritten only with `--in-literals`. That is how a test embeds
-the programs it builds, but nothing in a literal says which language its program is in:
-`print (2 + 3) * 4` is Logo as well as sysl, and an interpreter's tests hold programs in the language
-it reads. Without the flag, each such literal is listed for review, once, with its line:
-
-```text
-tests/tests_run.sysl:12: review: the literal reads as a program with 1 call of 'print', left as it is: if that program is sysl, run again with --in-literals
-```
-
-The tool reports a site rather than rewriting it when:
-
-- the text declares, binds or imports its own `print`, or its own `println`, which the rewritten
-  call would reach instead;
-- a literal does not read as a program, such as an expected output, a source line quoted in an
-  expected diagnostic, or an s-expression whose declaration words all sit inside its brackets;
-- a literal is in a program's own source, where it may be text the program prints;
-- the text does not lex.
-
-Text that lexes but does not parse is still rewritten, and each site is listed as a `fallback`. A
-deliberately broken program in a test therefore still changes under `--in-literals`, and the list
-shows where to check it. A `review` line also marks a literal that mentions `print` without calling
-it, in a file where a program was rewritten. Such a literal may be an expected parse tree or
-diagnostic that has to change too.
+A migration that has ended is refused by name rather than treated as unknown. `print-to-println`,
+which sysl 0.19 offered, is one: from 0.20 `print` writes without a newline, so rewriting it would
+change correct code. A tree written for 0.18 or earlier is migrated with sysl 0.19's
+`sysl fix print-to-println`.
 
 ### `init`
 

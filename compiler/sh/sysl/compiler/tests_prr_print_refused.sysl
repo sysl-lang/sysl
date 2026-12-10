@@ -1,57 +1,107 @@
 module sh.sysl.compiler
 @tests
 
-// `print` is refused from 0.19.0 (`library/core.md § println, eprintln and eprint are ordinary functions`): the compiler's own form
-// is gone, `println` is an ordinary library function, and the name is a tombstone in the `sysl` module
-// (`library/sysl/print.sysl`), so an unmigrated call is told what to write and which tool rewrites a
-// tree, and never compiles to a line without its newline. A tombstone is asked only once nothing else
-// claims the name, so a program's own `print` -- a function, a local, a parameter, a method, a field
-// -- is the one meant. The helpers are `tests_enm_enum_run.sysl`'s.
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{split, Search}
 
-private val PrrRefusal =
-    "'print' was removed in 0.19.0: it is now 'println' (it prints a newline); " +
-    "'sysl fix print-to-println' rewrites a tree"
+// `print` (`library/sysl/print.sysl`) is `println` without the newline, on standard output, as `eprint`
+// is for standard error (`library/core.md § println, eprintln and eprint are ordinary functions`). It
+// is an ordinary library function: the same rendering, the same space between arguments, the same
+// sink as `println`, and a program's own `print` -- a function, a local, a parameter, a method, a
+// field -- is found before it. The helpers are `tests_enm_enum_run.sysl`'s.
 
-// ---- the refusal
+// ---- what it writes
 
-@test("a call of print is refused, with println and the rewriting tool named")
-prr_call_refused()
+@test("print of one value writes it and no newline")
+prr_no_newline()
     if !enm_ready() then return
 
-    val said = enm_err("val x = 3\nprint(\"x is\", x)\n")
+    assert_eq(enm_ran("print(1)\n"), "1")
+    assert_eq(enm_ran("print(\"x is\")\n"), "x is")
+    assert_eq(enm_ran("print('c')\nprint(true)\nprint(2.5)\n"), "ctrue2.5")
 
-    assert(enm_says(said, PrrRefusal), said)
-    assert(enm_says(said, "main.sysl:2:1"), said)
-
-@test("print with no arguments, and print inside a function body, are refused the same way")
-prr_empty_and_nested_refused()
+@test("several arguments are separated by one space, exactly as println separates them")
+prr_arguments_spaced()
     if !enm_ready() then return
 
-    assert(enm_says(enm_err("print()\n"), PrrRefusal))
-    assert(enm_says(enm_err("f(n: int)\n    print(n)\n\nf(1)\n"), PrrRefusal))
+    assert_eq(enm_ran("print(1, \"two\", 3.5, true)\n"), "1 two 3.5 true")
+    assert_eq(enm_ran("print(1, \"two\", 3.5, true)\nprintln()\n"), enm_ran("println(1, \"two\", 3.5, true)\n"))
+    assert_eq(enm_ran("print(\"\", \"\")\n"), " ")
 
-@test("print in a generic body is refused at the body, whatever the instantiation")
-prr_generic_refused()
+@test("print with no arguments writes nothing")
+prr_empty()
     if !enm_ready() then return
 
-    assert(enm_says(enm_err("show[T](x: T)\n    print(x)\n\nshow(1)\n"), PrrRefusal))
+    assert_eq(enm_ran("print()\n"), "")
+    assert_eq(enm_ran("print()\nprintln(\"a\")\nprint()\n"), "a\n")
 
-@test("print named as a value, qualified by its module, or imported by name is refused")
-prr_value_qualified_import_refused()
+@test("print then println makes one line, and a print before a print adds no separator")
+prr_one_line()
     if !enm_ready() then return
 
-    assert(enm_says(enm_err("val f = print\n"), PrrRefusal))
-    assert(enm_says(enm_err("sysl.print(1)\n"), PrrRefusal))
-    assert(enm_says(enm_err("import sysl.{print}\n\nprintln(1)\n"), PrrRefusal))
+    assert_eq(enm_ran("print(\"a\")\nprint(\"b\")\nprintln(\"c\")\n"), "abc\n")
+    assert_eq(enm_ran("print(1, 2)\nprint(3)\nprintln()\n"), "1 23\n")
+    assert_eq(enm_ran("print(\"n = \")\nprintln(3)\nprintln(4)\n"), "n = 3\n4\n")
 
-@test("nothing is built of a refused program: no line comes out without its newline")
-prr_nothing_built()
+@test("print evaluates every argument, left to right, before it writes any")
+prr_arguments_evaluated_first()
     if !enm_ready() then return
 
-    val out = enm_ran("print(1)\nprintln(2)\n")
+    val text = "say(s: string) -> string\n    print(\"[\" + s + \"]\")\n    s\n\n" +
+               "print(say(\"a\"), say(\"b\"))\nprintln()\n"
 
-    assert(enm_says(out, "it did not exit zero"), out)
-    assert(enm_says(out, PrrRefusal), out)
+    assert_eq(enm_ran(text), "[a][b]a b\n")
+
+@test("print inside a function, a closure and a generic body writes no newline")
+prr_nested()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("f(n: int)\n    print(n)\n\nf(1)\nf(2)\n"), "12")
+    assert_eq(enm_ran("val g = (n: int) -> print(n * 2)\ng(1)\ng(2)\n"), "24")
+    assert_eq(enm_ran("show[T](x: T)\n    print(x)\n\nshow(1)\nshow(\"a\")\nshow(2.5)\n"), "1a2.5")
+
+// ---- Display and Debug values
+
+@test("a value with a Display prints through it, as println prints it")
+prr_display()
+    if !enm_ready() then return
+
+    val head = "struct P\n    x: int\n\nimpl Display for P\n" +
+               "    display(self, out: *Writer, fmt: FormatSpec) =\n" +
+               "        display_pad((\"P\" + self.x.to_string()).bytes, out, fmt)\n\n"
+
+    assert_eq(enm_ran(head + "print(P(1))\nprint(P(2), 3)\n"), "P1P2 3")
+    assert_eq(enm_ran(head + "var p: &P = P(4)\nprint(p)\n"), "P4")
+
+@test("a value with no Display prints through its Debug, as println prints it")
+prr_debug()
+    if !enm_ready() then return
+
+    val head = "struct Q\n    x: int\n    y: string\n\nenum Colour\n    Red\n    Green\n\n"
+    val with_print = enm_ran(head + "print(Q(1, \"a\"), Red)\nprint(Green)\nprintln()\n")
+    val with_println = enm_ran(head + "println(Q(1, \"a\"), Red)\n")
+
+    assert(with_println.len > 4, with_println)
+    assert(enm_says(with_println, "Red"), with_println)
+    assert_eq(with_print, with_println[0..<with_println.len - 1] + "Colour.Green\n")
+
+// ---- the name
+
+@test("print is found by its module name and by an import, and is a value that can be passed")
+prr_qualified_import_value()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("sysl.print(1)\nsysl.print(2)\n"), "12")
+    assert_eq(enm_ran("import sysl.{print}\n\nprint(3)\nprintln()\n"), "3\n")
+
+@test("a call of print reports nothing, and an undefined argument is reported at the argument")
+prr_unprintable_refused()
+    if !enm_ready() then return
+
+    assert_eq(enm_err("print(1)\n"), "")
+    assert(enm_says(enm_err("print(missing_name)\n"), "missing_name"))
 
 // ---- a program's own print
 
@@ -60,6 +110,12 @@ prr_own_function()
     if !enm_ready() then return
 
     assert_eq(enm_ran("print(n: int) = println(\"mine\", n)\n\nprint(3)\n"), "mine 3\n")
+
+@test("a program's own print of another arity is its own, and the library's is not used")
+prr_own_function_other_arity()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("print(a: int, b: int) = println(a + b)\n\nprint(1, 2)\n"), "3\n")
 
 @test("a local, and a parameter, named print are the ones called")
 prr_local_and_parameter()
@@ -79,16 +135,85 @@ prr_method_and_field()
     assert_eq(enm_ran("struct Doc\n    print: int\n\nval d = Doc(7)\nprintln(d.print, Doc(print = 8).print)\n"),
               "7 8\n")
 
-@test("prints and eprints still write without a newline")
+@test("a method named print calls the library's print by its plain name inside itself")
+prr_method_calls_library()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("struct Page\nend Page\n\nimpl Page\n    show(self) = print(\"page\")\n\nPage().show()\n"),
+              "page")
+
+// ---- the neighbours
+
+@test("prints and eprints still write without a newline, and print agrees with prints")
 prr_prints_unaffected()
     if !enm_ready() then return
 
     assert_eq(enm_ran("prints(\"a\")\nprints(\"b\\n\")\n"), "ab\n")
     assert_eq(enm_ran("eprints(\"to stderr\\n\")\n"), "to stderr\n")
+    assert_eq(enm_ran("print(\"a\")\nprints(\"b\")\nprint(\"c\")\nprintln()\n"), "abc\n")
 
-@test("println, eprintln and eprint answer as before")
+@test("println, eprintln and eprint answer as before, beside print")
 prr_println_family()
     if !enm_ready() then return
 
     assert_eq(enm_ran("println(1, \"two\", 3.5, true)\n"), "1 two 3.5 true\n")
     assert_eq(enm_ran("eprint(\"e\")\neprintln(1, 2)\n"), "e1 2\n")
+    assert_eq(enm_ran("print(\"o\")\neprint(\"e\")\nprint(\"o\")\n"), "ooe")
+
+// ---- a freestanding target
+
+private val prr_nm: string = "/opt/homebrew/opt/llvm/bin/llvm-nm"
+
+// The names `llvm-nm -u` lists for the archive an `@export`ed function built for aarch64-freestanding
+// becomes, sorted, one per line.
+private prr_undefined(body: string) -> string
+    val root = make_temp_dir("sysl-prr").unwrap()
+
+    write_text(s"$root/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(s"$root/main.sysl", "@export(\"go\")\ngo()\n    " + body + "\n").unwrap()
+
+    var said: Buf[string] = buf()
+    val sink = &said
+    var args: [7]string = ["sysl", "build-c", "--target", "aarch64-freestanding", "-o", s"$root/probe.a", root]
+    val code = run_cli(args[..], piece -> sink.push(piece))
+
+    reset_search_paths()
+
+    var out = ""
+
+    if code != 0 then
+        for item in said
+            out = out + item + "\n"
+
+        remove_dir_all(root).unwrap_or(())
+        return "build-c failed:\n" + out
+
+    capture(prr_nm, ["-u", s"$root/probe.a"]) match
+        Err(_) -> out = "llvm-nm could not be run"
+        Ok(o) ->
+            var names: Buf[string] = buf()
+
+            for line in split(o.text, "\n")
+                if line.trim().starts_with("U ") then names.push(line.trim()[2..])
+
+            for n in names.view()
+                out = out + n + "\n"
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end prr_undefined
+
+@test("on a freestanding target print goes out through the byte sink println uses, and through no other")
+prr_freestanding_sink()
+    if !enm_ready() || !clang_available() then return
+
+    val printed = prr_undefined("print(\"ab\", 1)")
+    val lined = prr_undefined("println(\"ab\", 1)")
+    val silent = prr_undefined("val x = 1")
+
+    assert(!enm_says(printed, "build-c failed"), printed)
+    assert(!enm_says(printed, "could not be run"), printed)
+    assert(!enm_says(lined, "build-c failed"), lined)
+    assert_eq(printed, lined)
+    assert(printed.len > silent.len, printed)
+    assert(!enm_says(printed, "write\n") && !enm_says(printed, "fwrite"), printed)
