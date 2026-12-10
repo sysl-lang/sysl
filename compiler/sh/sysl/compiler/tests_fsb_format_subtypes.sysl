@@ -1,0 +1,199 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// A subtype in an f-string hole under a printf conversion -- `${x}%5d`, `%x`, `%.3f`. A subtype holds
+// its base's kind of value, so an integer subtype takes every integer conversion and a float or
+// fixed-point subtype every float conversion, and the number rendered is the base value, read at the
+// base's width and signedness. A `new` type that replaced its `Display` keeps it for a plain hole and
+// for `%s`; a numeric conversion asks for the number.
+//
+// The axes: the subtype's kind (`within` signed, `within` unsigned, a range spanning 0, a `where`
+// predicate, `new`, `new` with its own `Display`, `new … within`, a subtype of a subtype, a float
+// `within`, a fixed-point `within`, a `new` integer wider than 128 bits), crossed with the integer
+// conversions and flags (`d i u o x X b`, width, `0`, `-`, `+`, `#`), a width written as a hole, the
+// hole inside a generic body instantiated at a subtype, and the build mode (debug and release). Every
+// cell runs in both modes. The refusals that stay: a fixed-point or float subtype under an integer
+// conversion and a fixed-point subtype under `%s`.
+//
+// Skipped: separate compilation and codegen units, since the conversion is chosen while typing the
+// hole and lowered as any integer's is; bare metal, since the renderer is the library's `format_int`
+// that `tests_ffx` and the board sweep already cross.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private fsb_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end fsb_ready
+
+// What a one-file program prints when built under `flag`, or why it did not build.
+private fsb_ran(text: string, flag: string) -> string
+    val root = replace_all(make_temp_dir("sysl-fsb").unwrap(), "//", "/")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val exe = s"$root/built"
+    val built = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    reset_search_paths()
+
+    built match
+        Err(why) ->
+            val said = replace_all(failure_text(why), root, "@")
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fsb_ran
+
+// The program prints `expected` in a debug build and in a release build.
+private fsb_prints(text: string, expected: string)
+    if !fsb_ready() then return
+
+    assert_eq(fsb_ran(text, "--debug"), expected)
+    assert_eq(fsb_ran(text, "--release"), expected)
+
+private fsb_refused(text: string, message: string)
+    if !fsb_ready() then return
+
+    val said = fsb_ran(text, "--debug")
+
+    assert(said.contains(s"error: $message\n"), said)
+
+// -- integer subtypes ----------------------------------------------------------------------------
+
+@test("a signed within subtype takes every integer conversion, at its base's width")
+fsb_signed_within()
+    fsb_prints("type Neg = int within -10..-5\nval a = Neg(-7)\nval i = -7\n" +
+               "println(f\"[${a}%5d] [${a}%05d] [${a}%-5i] [${a}%x] [${a}%X] [${a}%o] [${a}%#x] [${a}%u] [${a}%+d]\")\n" +
+               "println(f\"[${i}%5d] [${i}%05d] [${i}%-5i] [${i}%x] [${i}%X] [${i}%o] [${i}%#x] [${i}%u] [${i}%+d]\")\n",
+               "[   -7] [-0007] [-7   ] [fffffff9] [FFFFFFF9] [37777777771] [0xfffffff9] [4294967289] [-7]\n" +
+               "[   -7] [-0007] [-7   ] [fffffff9] [FFFFFFF9] [37777777771] [0xfffffff9] [4294967289] [-7]\n")
+
+@test("an unsigned within subtype takes every integer conversion")
+fsb_unsigned_within()
+    fsb_prints("type Pct = u8 within 0..100\nval b = Pct(42)\n" +
+               "println(f\"[${b}%5d] [${b}%05d] [${b}%x] [${b}%#b] [${b}%o] [${b}%u] [${b}%-4d]\")\n",
+               "[   42] [00042] [2a] [0b101010] [52] [42] [42  ]\n")
+
+@test("a subtype over a narrow base reads an unsigned conversion at the base's width")
+fsb_narrow_base_width()
+    fsb_prints("type Span = i8 within -50..50\nval c = Span(-6)\nval n: i8 = -6\n" +
+               "println(f\"[${c}%+04d] [${c}%x] [${c}%b] [${c}%#o]\")\n" +
+               "println(f\"[${n}%+04d] [${n}%x] [${n}%b] [${n}%#o]\")\n" +
+               "println(c)\n",
+               "[-006] [fa] [11111010] [0372]\n[-006] [fa] [11111010] [0372]\n-6\n")
+
+@test("a within subtype spanning zero renders both signs")
+fsb_spanning_zero()
+    fsb_prints("type Off = i16 within -50..50\n" +
+               "println(f\"[${Off(-3)}%+04d] [${Off(0)}%+d] [${Off(3)}%+04d] [${Off(-3)}%x]\")\n",
+               "[-003] [+0] [+003] [fffd]\n")
+
+@test("a where subtype takes the integer conversions")
+fsb_where_predicate()
+    fsb_prints("type Even = int where value % 2 == 0\nval d = Even(10)\n" +
+               "println(f\"[${d}%3d] [${d}%x] [${d}%#b]\")\n",
+               "[ 10] [a] [0b1010]\n")
+
+@test("a new integer type takes the integer conversions")
+fsb_new_int()
+    fsb_prints("type Id = new int\nval e = Id(-12)\nprintln(f\"[${e}%5d] [${e}%x] [$e]\")\n",
+               "[  -12] [fffffff4] [-12]\n")
+
+@test("a new type with its own Display keeps it for a plain hole and %s, and %d asks for the number")
+fsb_new_int_own_display()
+    fsb_prints("type Score = new int\n\n" +
+               "override impl Display for Score\n" +
+               "    display(self, out: *Writer, fmt: FormatSpec) = display_str(int(self).to_string() + \"pts\", out, fmt)\n\n" +
+               "val f = Score(9)\nprintln(f\"[$f] [${f}%s] [${f}%6s] [${f}%5d] [${f}%x] [${f}%03d]\")\nprintln(f)\n",
+               "[9pts] [9pts] [  9pts] [    9] [9] [009]\n9pts\n")
+
+@test("a new integer type with a range takes the integer conversions")
+fsb_new_int_within()
+    fsb_prints("type Slot = new u8 within 0..<8\nval g = Slot(5)\nprintln(f\"[${g}%3d] [${g}%b] [${g}%03o]\")\n",
+               "[  5] [101] [005]\n")
+
+@test("a subtype of a subtype takes the integer conversions at the bottom base")
+fsb_subtype_of_subtype()
+    fsb_prints("type Pct = u8 within 0..100\ntype Mid = Pct within 10..50\nval h = Mid(20)\n" +
+               "println(f\"[${h}%03d] [${h}%x] [${h}%#b]\")\n",
+               "[020] [14] [0b10100]\n")
+
+@test("a new integer wider than 128 bits renders whole")
+fsb_wide_new_int()
+    fsb_prints("type Big = new u256\nval w = Big((u256(1) << 255) + 0xabc)\nprintln(f\"${w}%x\")\nprintln(f\"${w}%d\")\n",
+               "8000000000000000000000000000000000000000000000000000000000000abc\n" +
+               "57896044618658097711785492504343953926634992332820282019728792003956564822716\n")
+
+@test("a width written as a hole may be an integer subtype")
+fsb_count_is_a_subtype()
+    fsb_prints("type Pct = u8 within 0..100\ntype Neg = int within -10..-5\nval w = Pct(4)\n" +
+               "println(f\"[${Neg(-7)}%${w}d] [${7}%-${w}d]\")\n",
+               "[  -7] [7   ]\n")
+
+@test("a hole in a generic body takes the integer conversions at a subtype")
+fsb_generic_at_a_subtype()
+    fsb_prints("type Neg = int within -10..-5\ntype Pct = u8 within 0..100\ntype Id = new int\n" +
+               "show[T: Integer](x: T) -> string = f\"[$x%5d|$x%x]\"\n" +
+               "println(show(Neg(-7)) + show(Pct(42)) + show(Id(12)) + show(7))\n",
+               "[   -7|fffffff9][   42|2a][   12|c][    7|7]\n")
+
+// -- float and fixed-point subtypes --------------------------------------------------------------
+
+@test("a float within subtype takes the float conversions")
+fsb_float_within()
+    fsb_prints("type Prob = f64 within 0.0..1.0\ntype Unit = f32 within 0.0..1.0\nval p = Prob(0.25)\n" +
+               "println(f\"[${p}%.3f] [${p}%e] [${p}%g] [${p}%8.2f] [${Unit(0.5)}%.2f]\")\n",
+               "[0.250] [2.500000e-01] [0.25] [    0.25] [0.50]\n")
+
+@test("a fixed-point within subtype takes the float conversions")
+fsb_fixed_within()
+    fsb_prints("type Half = q15 within 0.0..0.5\nval q = Half(0.25)\nprintln(f\"[${q}%.3f] [${q}%g] [${q}%+.1e]\")\n",
+               "[0.250] [0.25] [+2.5e-01]\n")
+
+// -- what stays refused --------------------------------------------------------------------------
+
+@test("a fixed-point subtype is refused an integer and a string conversion, as q15 is")
+fsb_fixed_subtype_refused()
+    fsb_refused("type Half = q15 within 0.0..0.5\nval q = Half(0.25)\nprintln(f\"${q}%d\")\n",
+                "format '%d' expects an integer, but the value has type Half")
+    fsb_refused("type Half = q15 within 0.0..0.5\nval q = Half(0.25)\nprintln(f\"${q}%s\")\n",
+                "format '%s' expects a string, but the value has type Half")
+    fsb_refused("val x: q15 = 0.5\nprintln(f\"${x}%d\")\n",
+                "format '%d' expects an integer, but the value has type q15")
+
+@test("a float subtype is refused an integer conversion")
+fsb_float_subtype_refused()
+    fsb_refused("type Prob = f64 within 0.0..1.0\nprintln(f\"${Prob(0.5)}%x\")\n",
+                "format '%x' expects an integer, but the value has type Prob")
+
+@test("an integer subtype is refused a float conversion")
+fsb_int_subtype_refused_a_float_conversion()
+    fsb_refused("type Neg = int within -10..-5\nprintln(f\"${Neg(-7)}%f\")\n",
+                "format '%f' expects a float, but the value has type Neg")
