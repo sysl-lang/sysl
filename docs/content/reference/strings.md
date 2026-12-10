@@ -962,6 +962,45 @@ println(f"[${low}%#x]")
 [0xffffffffffffff00000000000000000000000000000000000000000000000000]
 ```
 
+**A subtype takes its base's conversions.** A `within` or `where` subtype, a `new` type and a
+subtype of a subtype hold their base's kind of value, so one over an integer takes every integer
+conversion and one over a float or a [fixed-point](/reference/fixed-point/) type every float
+conversion. The number rendered is the base value, read at the base's width — `%x` of an `i8`
+subtype is two digits, as `%x` of an `i8` is. A `new` type that
+[overrides its `Display`](/reference/errors/#except-rendering-which-a-derivation-may-replace) keeps
+it for a plain hole and for `%s`; a numeric conversion is the request for the number itself. A
+subtype with no `Display` of its own is its base under `%s` too, and refused there as the base is.
+
+```sysl
+type Off = i8 within -50..50
+type Pct = u8 within 0..100
+type Prob = f64 within 0.0..1.0
+type Stamp = new int
+
+override impl Display for Stamp
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("#" + int(self).to_string(), out, fmt)
+
+val s = Stamp(42)
+
+println(f"[${Off(-6)}%+04d] [${Off(-6)}%x] [${Pct(42)}%05d] [${Prob(0.25)}%.3f]")
+println(f"[$s] [${s}%5s] [${s}%5d] [${s}%x]")
+```
+
+```output
+[-006] [fa] [00042] [0.250]
+[#42] [  #42] [   42] [2a]
+```
+
+```sysl
+type Pct = u8 within 0..100
+
+println(f"${Pct(42)}%s")
+```
+
+```error
+format '%s' expects a string, but the value has type Pct
+```
+
 ```sysl
 val name = "zoë"
 val cut = 2
