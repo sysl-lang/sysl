@@ -1,0 +1,270 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **`T::Id` of a type known while compiling is a constant** (`const_fold.sysl`'s `identity`): a
+// comparison of two of them is decided while compiling, so an `if const`, a `const`, an `@assert` and a
+// value argument accept it, and the answer is the one the program gets comparing the same two ids as it
+// runs. Two ids are equal exactly when the two are one type: a `within` subtype and a `new` type are
+// not their base, an alias is the type it names. `o::Id` read off an erased object is known only while
+// the program runs, and stays refused where a constant is wanted.
+//
+// Axes: the left side (a written type, a type parameter once instantiated, `T::Base`, `T::Target`, an
+// associated type `H::Item`, `Self` in a trait's default method, a generic type with its arguments
+// written); the pair (one type twice, two structs, two scalars, a subtype and its base, a `new` type
+// and its base, an alias and its type, two instantiations of one generic struct); the operator (`==`,
+// `!=`); the context (`if const`, `const`, `@assert`, a value argument); the build (debug and
+// `--release`). Every comparison is made twice, folded and at run time, and the two must agree.
+// Cells skipped, with the reason: bare metal (the fold leaves the literal typing already wrote, which
+// `tests_tid_type_id` builds); separate compilation (an id is computed from the type's name in every
+// compilation alike); a generic trait with its arguments (`Get[int]::Id` is refused as a layout question
+// at run time as well, which is no constant's to change).
+
+private kid_types() -> string = raw"""
+    type Neg = int within -10..-5
+    type Handle = new u16
+    type Meters = u16
+
+    struct Rect
+        w: int
+
+    struct Sq
+        s: int
+
+    struct Box[T]
+        v: T
+
+    trait Shape
+        area(self) -> int
+
+    impl Shape for Rect
+        area(self) -> int = self.w
+
+    impl Shape for Sq
+        area(self) -> int = self.s
+
+    """
+
+// What `text` prints built in the mode `flag` names, both streams, or why it did not build.
+private kid_run(text: string, flag: string) -> string
+    val root = make_temp_dir("sysl-kid").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val exe = s"$root/built"
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    reset_search_paths()
+
+    val out = built match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            capture(exe, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(o) -> o.text + o.err.unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end kid_run
+
+// The same output in a debug build and a `--release` one.
+private kid_both(body: string, want: string)
+    for flag in ["--debug", "--release"]
+        assert_eq(kid_run(kid_types() + body, flag), want)
+
+@test("'if const T::Id != T::Base::Id' tells a subtype and a 'new' type from a plain type")
+kid_subtype_against_its_base()
+    if !enm_ready() then return
+
+    kid_both(raw"""
+        kind_of[T]() -> string
+            if const T::Id != T::Base::Id
+                "subtype"
+            else
+                "plain"
+
+        kind_eq[T]() -> string
+            if const T::Id == T::Base::Id
+                "plain"
+            else
+                "subtype"
+
+        println(kind_of[Neg](), kind_of[Handle](), kind_of[int](), kind_of[Rect](), kind_of[Meters]())
+        println(kind_eq[Neg](), kind_eq[Handle](), kind_eq[int](), kind_eq[Rect](), kind_eq[Meters]())
+        """, "subtype subtype plain plain plain\n" +
+             "subtype subtype plain plain plain\n")
+end kid_subtype_against_its_base
+
+// Each pair is compared by `if const` and by the same comparison at run time; a line is the two
+// answers, which must be equal.
+@test("two type parameters compare while compiling, and agree with the comparison at run time")
+kid_two_parameters_agree_with_run_time()
+    if !enm_ready() then return
+
+    kid_both(raw"""
+        same[T, U]() -> bool
+            if const T::Id == U::Id
+                true
+            else
+                false
+
+        differ[T, U]() -> bool
+            if const T::Id != U::Id
+                true
+            else
+                false
+
+        both[T, U]() -> string = s"${same[T, U]()}/${T::Id == U::Id} ${differ[T, U]()}/${T::Id != U::Id}"
+
+        println(both[int, int]())
+        println(both[int, u8]())
+        println(both[Rect, Rect]())
+        println(both[Rect, Sq]())
+        println(both[Neg, int]())
+        println(both[Handle, u16]())
+        println(both[Meters, u16]())
+        println(both[Box[int], Box[u8]]())
+        println(both[Box[int], Box[int]]())
+        """, "true/true false/false\n" +
+             "false/false true/true\n" +
+             "true/true false/false\n" +
+             "false/false true/true\n" +
+             "false/false true/true\n" +
+             "false/false true/true\n" +
+             "true/true false/false\n" +
+             "false/false true/true\n" +
+             "true/true false/false\n")
+end kid_two_parameters_agree_with_run_time
+
+@test("an id compares while compiling in a 'const', an '@assert' and a value argument")
+kid_const_assert_and_value_argument()
+    if !enm_ready() then return
+
+    kid_both(raw"""
+        const RECT = Rect::Id
+        const SAME = Rect::Id == Rect::Id
+        const NEG_INT = Neg::Id == int::Id
+        const BOXES = Box[int]::Id != Box[u8]::Id
+
+        @assert(Rect::Id != Sq::Id, "two structs")
+        @assert(Meters::Id == u16::Id, "an alias is the type it names")
+        @assert(Handle::Id != u16::Id, "a new type is not its base")
+
+        flag[const B: bool]() -> string = if const B then "yes" else "no"
+
+        println(RECT == Rect::Id, SAME, NEG_INT, BOXES)
+        println(Neg::Id == int::Id, Box[int]::Id != Box[u8]::Id)
+        println(flag[SAME](), flag[(Rect::Id == Sq::Id)](), flag[(Box[u8]::Id == Box[u8]::Id)]())
+        """, "true true false true\n" +
+             "false true\n" +
+             "yes no yes\n")
+end kid_const_assert_and_value_argument
+
+@test("'T::Target', an associated type and 'Self' answer while compiling")
+kid_projections_and_self()
+    if !enm_ready() then return
+
+    kid_both(raw"""
+        trait Holds
+            type Item
+            first(self) -> Self::Item
+
+        struct Bag
+            n: int
+
+        impl Holds for Bag
+            type Item = Rect
+            first(self) -> Rect = Rect(self.n)
+
+        trait Named
+            tag(self) -> string
+                if const Self::Id == Rect::Id
+                    "rect"
+                else
+                    "other"
+
+        impl Named for Rect
+        impl Named for Sq
+
+        target_is[R, T]() -> string
+            if const R::Target::Id == T::Id
+                s"yes/${R::Target::Id == T::Id}"
+            else
+                s"no/${R::Target::Id == T::Id}"
+
+        item_is_rect[H: Holds]() -> bool
+            if const H::Item::Id == Rect::Id
+                true
+            else
+                false
+
+        println(target_is[&Rect, Rect](), target_is[*Rect, Sq](), target_is[&Neg, int]())
+        println(item_is_rect[Bag](), Rect(1).tag(), Sq(2).tag())
+        """, "yes/true no/false no/false\n" +
+             "true rect other\n")
+end kid_projections_and_self
+
+// The arm not taken is never read, so each instance may hold what only its own type allows.
+@test("the arm an id comparison does not take is not read")
+kid_untaken_arm_is_not_read()
+    if !enm_ready() then return
+
+    kid_both(raw"""
+        grow[T](x: T) -> int
+            if const T::Id == int::Id
+                x + 1
+            else
+                int(x.len)
+
+        println(grow(4), grow("abc"))
+        """, "5 3\n")
+end kid_untaken_arm_is_not_read
+
+@test("an erased object's 'o::Id' is known only at run time, and 'if const' still refuses it")
+kid_erased_id_stays_run_time()
+    if !enm_ready() then return
+
+    val erased = enm_outcome(kid_types() + raw"""
+        var o: *Shape = &Rect(2)
+
+        if const o::Id == Rect::Id
+            println("rect")
+        """).0
+
+    assert(erased.contains("an 'if const' is decided while compiling, so its condition has to be " +
+                           "known then"), erased)
+
+    val as_const = enm_outcome(kid_types() + raw"""
+        var o: *Shape = &Rect(2)
+        const K = o::Id == Rect::Id
+
+        println(K)
+        """).0
+
+    assert(as_const.contains("not a constant expression"), as_const)
+
+    // A value whose type is known is told to ask the type, in a constant context as anywhere.
+    val known = enm_outcome(kid_types() + raw"""
+        val r = Rect(2)
+
+        if const r::Id == Rect::Id
+            println("rect")
+        """).0
+
+    assert(known.contains("'::Id' on a value reads the identity an erased value carries, and this " +
+                          "one is a Rect, whose type is known right here — write 'Rect::Id'"), known)
+
+    // And the run-time comparison over the erased object is what it always was.
+    assert_eq(kid_run(kid_types() + raw"""
+        var o: *Shape = &Sq(2)
+
+        println(o::Id == Rect::Id, o::Id == Sq::Id)
+        """, "--debug"), "false true\n")
+end kid_erased_id_stays_run_time

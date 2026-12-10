@@ -216,7 +216,9 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
     // `T::Kind`, `T::Name`, `T::Fields` and `T::Variants` are literals once typed, so they are typed
     // and run as a call's answer is.
     TypeAttr(receiver, attr, _, _) ->
-        if reflection_attr(attr) then reflected(cx, e) else const_type_attr(cx, receiver, attr)
+        if reflection_attr(attr) then reflected(cx, e)
+        else if attr == "Id" then identity(cx, e, receiver)
+        else const_type_attr(cx, receiver, attr)
 
     _ -> None
 
@@ -291,6 +293,30 @@ private is_record(v: Option[Const]) -> bool = v match
 // parameter standing for itself has no make-up yet, and every instantiation answers for its own.
 private reflected(cx: &Analyzer, e: Expr) -> Option[Const] =
     if awaits_instantiation(cx, e) then None else const_call(cx, e)
+
+// **`T::Id` of a type known while compiling is the literal typing writes for it**, so it folds as
+// `sizeof(T)` does, and two identities compare while compiling -- equal exactly when the two are one
+// type, which is what the program would find comparing them as it runs. `o::Id` read off an erased
+// value is what the object carries, and that is known only while the program runs.
+private identity(cx: &Analyzer, e: Expr, receiver: Expr) -> Option[Const]
+    if !names_type_side(cx, receiver) || awaits_instantiation(cx, e) then return None
+
+    const_run(cx, e, true)
+
+// Whether the left side of `::Id` is read as a type, as typing reads it (`type_attr_expr`): a name no
+// local binds that names a type here, a generic type with its arguments written, or a left side only
+// the type grammar reads. A module's `var` is no local while a `const` is read, so the name is asked
+// for the type it stands for rather than for the value it does not.
+private names_type_side(cx: &Analyzer, receiver: Expr) -> bool
+    val name = attr_type_name(cx, receiver)
+
+    if name.is_some()
+        val n = name.unwrap()
+
+        return cx.lookup(n).is_none() && (n == "Self" || attr_subject(cx, receiver.span, n).is_some())
+    end if
+
+    written_on_generic_type(cx, receiver, true).is_some() || spelled_as_type(cx, receiver)
 
 // How many types the pack `A` stands for, where `A.len` is what was written.
 private pack_length(subst: Buf[Binding], receiver: Expr, name: string) -> Option[Const]
