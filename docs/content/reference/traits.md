@@ -4851,6 +4851,33 @@ anywhere, and two compilations of *one* program agree only because they compute 
 the same name. A generic body asks through its parameter, `T::Id`, which is computed once per
 instantiation.
 
+**The id of a type known while compiling is a constant**, so comparing two of them is decided while
+compiling: an `if const`, a `const` and an `@assert` take it, and the answer is the one the program
+gets comparing the same two as it runs. Two ids are equal exactly when the two are one type, so a
+`within` subtype and a `new` type are not their base, and an alias is the type it names:
+
+```sysl
+type Neg = int within -10..-5
+type Meters = u16
+
+kind_of[T]() -> string
+    if const T::Id != T::Base::Id
+        "subtype"
+    else
+        "plain"
+
+const ALIAS = Meters::Id == u16::Id
+
+println(kind_of[Neg](), kind_of[int](), ALIAS, Neg::Id == int::Id)
+```
+
+```output
+subtype plain true false
+```
+
+The id an erased object carries is still known only while the program runs: `if const o::Id ==
+Rect::Id` is refused, and a plain `if` asks it.
+
 ## A method borrows what it is handed
 
 A call through a trait object is opaque: which body it reaches is decided at run time, so the
