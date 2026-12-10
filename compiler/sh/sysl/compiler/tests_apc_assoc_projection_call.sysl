@@ -261,7 +261,7 @@ apc_unpromised_function()
 
         println(bad[Box]().v)
         """, "'other' needs 'M::Item: Other' — 'M::Item' is bounded by 'Make', and neither it nor a trait " +
-             "it requires declares 'other'; add 'M::Item: Other'", "26:38")
+             "it requires declares 'other'", "26:38")
 
 @test("an associated type with no bound promises no associated function")
 apc_unbounded_projection()
@@ -278,8 +278,63 @@ apc_unbounded_projection()
         open[S: Seq]() -> S::Item = S::Item.make()
 
         println(open[Box]().v)
-        """, "'make' needs 'S::Item: Make' — 'S::Item' has no bound, so nothing declares 'make' for it; " +
-             "add 'S::Item: Make'", "22:37")
+        """, "'make' needs 'S::Item: Make' — 'S::Item' has no bound, so nothing declares 'make' for it",
+             "22:37")
+
+// The two refusals above end at the bound they name, with no `add` advice: a `where` clause names a
+// type parameter, never a projection off one (`where M::Item: Other` is refused at its `::`), so no
+// clause could follow it. A trait's own `Self::Item` is a name a member's `where` may bound, and the
+// advice to bound it stays -- and is right, since the clause it names makes the body compile.
+@test("an unbounded Self::Item in a trait's default body is advised the where bound a member can write")
+apc_self_projection_advised()
+    if !apc_ready() then return
+
+    apc_refused(apc_src() + raw"""
+        trait Seq
+            type Item
+            first(self) -> Self::Item = Self::Item.make()
+        struct Box
+            n: int
+        impl Seq for Box
+            type Item = Cell
+
+        println(Box(1).first().v)
+        """, "'make' needs 'Self::Item: Make' — 'Self::Item' has no bound, so nothing declares 'make' for " +
+             "it; add 'Self::Item: Make'", "17:44")
+
+@test("and the bound it advises, written, makes the default body compile")
+apc_self_projection_advice_followed()
+    if !apc_ready() then return
+
+    assert_eq(apc_ran(apc_src() + raw"""
+        trait Seq
+            type Item
+            first(self) -> Self::Item where Self::Item: Make = Self::Item.make()
+        struct Box
+            n: int
+        impl Seq for Box
+            type Item = Cell
+
+        println(Box(1).first().v)
+        """), "7\n")
+
+@test("a where clause refuses a projection off a type parameter, the bound the refusals do not advise")
+apc_projection_where_refused()
+    if !apc_ready() then return
+
+    apc_refused(apc_src() + raw"""
+        trait Maker
+            type Item: Make
+        struct Box
+            n: int
+        impl Maker for Box
+            type Item = Tag
+
+        bad[M: Maker]() -> M::Item where M::Item: Show = M::Item.make()
+
+        println(bad[Box]().s)
+        """, "a 'where' clause names a type parameter and what it must implement, as 'where T: Display' — " +
+             "the ':' is what separates the two", "22:35")
 
 @test("a concrete projection is refused a function its type does not have, naming that type")
 apc_concrete_missing()

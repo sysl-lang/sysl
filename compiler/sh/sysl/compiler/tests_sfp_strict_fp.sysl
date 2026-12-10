@@ -85,6 +85,19 @@ private sfp_ir(text: string, target: Option[string] = None) -> string
     out
 end sfp_ir
 
+// The same text with **no library half linked against**: every library body the program reaches is
+// lowered in the module, as `sysl stack` asks for it, so what the library itself emits is in view.
+private sfp_ir_whole(text: string, target: Option[string]) -> string
+    val root = sfp_root(text)
+
+    val out = emit_llvm_text(root, target, DefaultOptimization, buf(), Some(buf())) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end sfp_ir_whole
+
 // The body of the function `name` in `ir`.
 private sfp_body(ir: string, name: string) -> string
     val parts = split(ir, "\n}\n")
@@ -93,7 +106,12 @@ private sfp_body(ir: string, name: string) -> string
         val lines = split(parts[i], "\n")
 
         for j in 0..<lines.len
-            if lines[j].starts_with("define") && mentions_as_written(lines[j], name) then return parts[i]
+            // From the `define` on: the module's first body shares its part with the declarations
+            // above it, which are the module's and not the body's.
+            if lines[j].starts_with("define") && mentions_as_written(lines[j], name)
+                val at = parts[i].index_of(lines[j]).unwrap()
+
+                return parts[i][at..<parts[i].bytes.len]
 
     assert(false, ir)
     ""
@@ -1129,30 +1147,48 @@ sfp_cortex_m33()
     assert_eq(sfp_board_order(code.unwrap(), "vadd.f32"), "CACACS", code.unwrap())
 end sfp_cortex_m33
 
-// On x86-64 the environment is MXCSR, through memory.
+private val sfp_bracket_program: string = raw"""
+    import sysl.fenv.*
+
+    @strict_fp
+    bracket(x: f32, y: f32) -> f32
+        set_rounding(Upward)
+        val a = x + y
+        set_rounding(Downward)
+        val b = x + y
+        a - b
+
+    println(bracket(1.0f32, 2.0f32))
+    """
+
+// On x86-64 the environment is MXCSR, through memory. The register is touched in `sysl.fenv`'s own
+// private helpers, which are the library artifact's: a program compiled against it declares
+// `set_rounding` and lowers none of them, so the library's text is read with nothing linked against.
 // Kept as IR text: an x86-64 build, which this machine cannot run.
 @test("on x86-64 sysl.fenv is stmxcsr and ldmxcsr, and the strict additions stay two")
 sfp_x86_64_mxcsr()
     if !sfp_ready() then return
 
-    val ir = sfp_ir(raw"""
-        import sysl.fenv.*
-
-        @strict_fp
-        bracket(x: f32, y: f32) -> f32
-            set_rounding(Upward)
-            val a = x + y
-            set_rounding(Downward)
-            val b = x + y
-            a - b
-
-        println(bracket(1.0f32, 2.0f32))
-        """, Some("x86_64-freestanding"))
+    val ir = sfp_ir_whole(sfp_bracket_program, Some("x86_64-freestanding"))
 
     sfp_says(ir, "stmxcsr (")
     sfp_says(ir, "ldmxcsr (")
     assert_eq(sfp_count(sfp_body(ir, "bracket"), "@llvm.experimental.constrained.fadd.f32("), 2)
 end sfp_x86_64_mxcsr
+
+@test("and against the library artifact the program declares set_rounding, calls it twice, and lowers no MXCSR")
+sfp_x86_64_mxcsr_is_the_artifacts()
+    if !sfp_ready() then return
+
+    val ir = sfp_ir(sfp_bracket_program, Some("x86_64-freestanding"))
+    val body = sfp_body(ir, "bracket")
+
+    sfp_says(ir, "declare dso_local void @sysl.fenv$set_rounding(i32)")
+    assert_eq(sfp_count(body, "call void @sysl.fenv$set_rounding(i32 "), 2, body)
+    assert_eq(sfp_count(body, "@llvm.experimental.constrained.fadd.f32("), 2, body)
+    sfp_lacks(ir, "stmxcsr (")
+    sfp_lacks(ir, "ldmxcsr (")
+end sfp_x86_64_mxcsr_is_the_artifacts
 
 // -- the refusals -------------------------------------------------------------------------------------
 
