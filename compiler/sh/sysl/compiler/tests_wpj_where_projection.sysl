@@ -1,0 +1,524 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A **`where` clause bounding a parameter's associated type**, `where M::Item: Spare` -- the same bound
+// as `[M: Maker[Item: Spare]]`, written after the signature. Crossed with: the declaration it sits on
+// (a free function, a member bounding its own parameter, an `impl[T]` block, a struct, an enum), a
+// bracket ask on the same parameter, two clauses on two associated types, `+`, the associated type
+// declared by a required trait, a parameter bounded only in the `where` clause itself, the projection
+// in the signature, the members the clause grants, a call site that fails it; and the refusals -- an
+// undeclared parameter, a value parameter, a parameter no bound gives the name, two bounds that both
+// declare it, a fixed associated type, a deeper path. Also the advice the body's refusal gives, and the
+// neighbouring check of a trait's own bounded parameter under a bound that names an associated type.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private wpj_ready() -> bool = std_root().is_ok() && clang_available()
+
+private wpj_write(main: string) -> string
+    val root = make_temp_dir("sysl-wpj").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(root + "/main.sysl", main).unwrap()
+    root
+end wpj_write
+
+// What the program PRINTS, or what the build had to say about it.
+private wpj_ran(main: string) -> string
+    val root = wpj_write(main)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end wpj_ran
+
+// The program is refused with exactly this message, first, at this line and column of `main.sysl`.
+private wpj_refused(main: string, message: string, at: string)
+    val root = wpj_write(main)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+
+    assert(out.starts_with(s"error: $message\n "), s"expected 'error: $message' first, got: $out")
+    assert(out.index_of(s"/main.sysl:$at\n").is_some(), s"expected it at main.sysl:$at, got: $out")
+end wpj_refused
+
+// Two makers, `Box` choosing a `Cell` (which can be spared and counted) and `Crate` a `Plain` (which
+// can only be made). Twenty-eight lines above every test's own source.
+private wpj_src() -> string = raw"""
+    trait Make
+        make() -> Self
+    trait Spare
+        spare() -> Self
+    trait Num
+        num(self) -> int
+    struct Cell
+        v: int
+    impl Make for Cell
+        make() -> Self = Cell(7)
+    impl Spare for Cell
+        spare() -> Self = Cell(8)
+    impl Num for Cell
+        num(self) -> int = self.v
+    struct Plain
+        v: int
+    impl Make for Plain
+        make() -> Self = Plain(1)
+    trait Maker
+        type Item: Make
+    struct Box
+        n: int
+    impl Maker for Box
+        type Item = Cell
+    struct Crate
+        n: int
+    impl Maker for Crate
+        type Item = Plain
+    """
+
+// -- the declarations a clause sits on -------------------------------------------------------------
+
+@test("a free function's where clause bounds its parameter's associated type, and the body calls what it grants")
+wpj_free_function()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        spare_of[M: Maker]() -> M::Item where M::Item: Spare = M::Item.spare()
+
+        println(spare_of[Box]().v)
+        """), "8\n")
+
+@test("a method grants a value of the projected type the members the clause names")
+wpj_value_member()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        counted[M: Maker]() -> int where M::Item: Num = M::Item.make().num() + 1
+
+        println(counted[Box]())
+        """), "8\n")
+
+@test("the projection stands in the signature, as a parameter's type and the result's")
+wpj_projection_in_signature()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        twice[M: Maker](x: M::Item) -> M::Item where M::Item: Num + Make = if x.num() > 100 then x else M::Item.make()
+
+        println(twice[Box](Cell(4)).v, twice[Box](Cell(400)).v)
+        """), "7 400\n")
+
+@test("a member of a generic type bounds its own parameter's associated type")
+wpj_member_own_parameter()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        struct Shelf[T]
+            t: T
+        impl[T] Shelf[T]
+            take[M: Maker](self) -> int where M::Item: Spare + Num = M::Item.spare().num()
+
+        println(Shelf(true).take[Box]())
+        """), "8\n")
+
+@test("an impl block's where clause bounds its parameter's associated type")
+wpj_impl_block()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        trait Pick
+            pick(self) -> int
+        struct Wrap[M]
+            n: int
+        impl[M: Maker] Pick for Wrap[M] where M::Item: Spare + Num
+            pick(self) -> int = M::Item.spare().num() + self.n
+
+        println(Wrap[Box](1).pick())
+        """), "9\n")
+
+@test("and the impl block's condition is not met for a maker whose item cannot be spared")
+wpj_impl_block_unmet()
+    if !wpj_ready() then return
+
+    val out = wpj_ran(wpj_src() + raw"""
+        trait Pick
+            pick(self) -> int
+        struct Wrap[M]
+            n: int
+        impl[M: Maker] Pick for Wrap[M] where M::Item: Spare + Num
+            pick(self) -> int = M::Item.spare().num() + self.n
+
+        println(Wrap[Crate](1).pick())
+        """)
+
+    assert(out.starts_with("error: ") && out.contains("pick"), out)
+
+@test("a struct's where clause bounds its parameter's associated type, held to at every use")
+wpj_struct()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        struct Spares[M: Maker] where M::Item: Spare
+            n: int
+        impl[M: Maker] Spares[M] where M::Item: Spare + Num
+            first(self) -> int = M::Item.spare().num() + self.n
+
+        println(Spares[Box](2).first())
+        """), "10\n")
+
+@test("a struct's clause refuses a maker whose item cannot be spared")
+wpj_struct_unmet()
+    if !wpj_ready() then return
+
+    val out = wpj_ran(wpj_src() + raw"""
+        struct Spares[M: Maker] where M::Item: Spare
+            n: int
+
+        val s = Spares[Crate](2)
+        println(s.n)
+        """)
+
+    assert(out.contains("'M::Item' implement 'Spare', and Crate supplies Plain for it, which does not"), out)
+
+@test("an enum's where clause bounds its parameter's associated type")
+wpj_enum()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        enum Slot[M: Maker] where M::Item: Spare
+            Empty
+            Full(n: int)
+
+        val s: Slot[Box] = Full(3)
+        println(s match
+            Empty -> 0
+            Full(n) -> n)
+        """), "3\n")
+
+@test("a generic trait's where clause bounds its parameter's associated type for its default bodies")
+wpj_trait()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        trait Uses[M: Maker] where M::Item: Spare + Num
+            used(self) -> int = M::Item.spare().num() * 2
+        struct User
+            n: int
+        impl Uses[Box] for User
+
+        println(User(1).used())
+        """), "16\n")
+
+// -- what a clause meets on the same declaration ---------------------------------------------------
+
+@test("a clause joins a bracket ask of the same associated type, both asked")
+wpj_mixed_with_bracket()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        both[M: Maker[Item: Spare]]() -> int where M::Item: Num = M::Item.spare().num()
+
+        println(both[Box]())
+        """), "8\n")
+
+@test("joined with a bracket ask, the clause's own trait is still held to at the call")
+wpj_mixed_with_bracket_unmet()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        trait Count
+            count() -> int
+        impl Count for Plain
+            count() -> int = 2
+        both[M: Maker[Item: Count]]() -> int where M::Item: Spare = M::Item.count()
+
+        println(both[Crate]())
+        """, "'both' requires its type parameter 'M' to implement 'Maker[Item: Count + Spare]', which asks " +
+             "that 'M::Item' implement 'Spare', and Crate supplies Plain for it, which does not", "35:13")
+
+@test("two clauses bound two associated types of one parameter")
+wpj_two_associated_types()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        trait Pair
+            type A: Make
+            type B
+        struct Two
+            n: int
+        impl Pair for Two
+            type A = Cell
+            type B = Cell
+        sum[P: Pair](b: P::B) -> int where P::A: Spare + Num, P::B: Num = P::A.spare().num() + b.num()
+
+        println(sum[Two](Cell(5)))
+        """), "13\n")
+
+@test("two clauses on one associated type join as '+' does")
+wpj_two_clauses_one_name()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        both[M: Maker]() -> int where M::Item: Spare, M::Item: Num = M::Item.spare().num()
+
+        println(both[Box]())
+        """), "8\n")
+
+@test("the associated type may be declared by a trait the bound requires")
+wpj_through_required_trait()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        trait Factory: Maker
+            label() -> int
+        impl Factory for Box
+            label() -> int = 30
+
+        made[F: Factory]() -> int where F::Item: Spare + Num = F.label() + F::Item.spare().num()
+
+        println(made[Box]())
+        """), "38\n")
+
+@test("the parameter may be bounded in the where clause itself")
+wpj_bound_in_clause_too()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        spare_of[M]() -> int where M: Maker, M::Item: Spare + Num = M::Item.spare().num()
+
+        println(spare_of[Box]())
+        """), "8\n")
+
+@test("the clause's bound is the bracket form's: two functions, one written each way, agree")
+wpj_same_as_bracket()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        a[M: Maker[Item: Spare + Num]]() -> int = M::Item.spare().num()
+        b[M: Maker]() -> int where M::Item: Spare + Num = a[M]()
+
+        println(b[Box]())
+        """), "8\n")
+
+// -- the call site ---------------------------------------------------------------------------------
+
+@test("a call whose argument fails the clause names the projection")
+wpj_call_site_unmet()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        spare_of[M: Maker]() -> M::Item where M::Item: Spare = M::Item.spare()
+
+        println(spare_of[Crate]().v)
+        """, "'spare_of' requires its type parameter 'M' to implement 'Maker[Item: Spare]', which asks " +
+             "that 'M::Item' implement 'Spare', and Crate supplies Plain for it, which does not", "31:17")
+
+@test("a sibling bound a call fails is said without the clause's ask")
+wpj_sibling_bound_unmet()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        trait Tag
+            tag() -> int
+        spare_of[M: Maker + Tag]() -> int where M::Item: Spare + Num = M::Item.spare().num() + M.tag()
+
+        println(spare_of[Box]())
+        """, "'spare_of' requires its type parameter 'M' to implement 'Tag', but Box does not", "33:17")
+
+// -- the refusals ----------------------------------------------------------------------------------
+
+@test("the body's refusal advises the clause, and the clause it advises compiles")
+wpj_advice()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        spare_of[M: Maker]() -> M::Item = M::Item.spare()
+
+        println(spare_of[Box]().v)
+        """, "'spare' needs 'M::Item: Spare' — 'M::Item' is bounded by 'Make', and neither it nor a " +
+             "trait it requires declares 'spare'; add 'M::Item: Spare'", "29:43")
+
+@test("a clause on a parameter the declaration does not declare is refused")
+wpj_undeclared_parameter()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        spare_of[M: Maker]() -> int where N::Item: Spare = 1
+
+        println(spare_of[Box]())
+        """, "this declaration has no type parameter 'N', so a 'where' clause has nothing to bound — " +
+             "it takes 'M'", "29:50")
+
+@test("a clause on a value parameter's projection is refused")
+wpj_value_parameter()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        at[const N: int]() -> int where N::Item: Spare = N
+
+        println(at[3]())
+        """, "'N' stands for a value rather than a type, and a value implements no trait — its " +
+             "'const' declaration is where the type its argument must have is written", "29:48")
+
+@test("a clause on a parameter with no bound is refused")
+wpj_unbounded_parameter()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        spare_of[M]() -> int where M::Item: Spare = 1
+
+        println(spare_of[Box]())
+        """, "'M' is not bounded by a trait declaring an associated type 'Item', so there is nothing here " +
+             "to say what 'M::Item' is — a bound is what gives a type parameter one, written '[M: Trait]' " +
+             "where 'Trait' declares 'type Item'", "29:28")
+
+@test("a clause naming an associated type no bound declares is refused")
+wpj_unknown_name()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        spare_of[M: Maker]() -> int where M::Elem: Spare = 1
+
+        println(spare_of[Box]())
+        """, "'M' is not bounded by a trait declaring an associated type 'Elem', so there is nothing here " +
+             "to say what 'M::Elem' is — a bound is what gives a type parameter one, written '[M: Trait]' " +
+             "where 'Trait' declares 'type Elem'", "29:35")
+
+@test("a clause naming an associated type two bounds declare is refused as ambiguous")
+wpj_ambiguous()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        trait Other
+            type Item
+        spare_of[M: Maker + Other]() -> int where M::Item: Spare = 1
+        """, "'M::Item' is ambiguous: 'Maker' and 'Other' both declare an associated type 'Item', " +
+             "and since an associated type is named without its trait, no one type implements both — bound " +
+             "'M' by one of them", "31:43")
+
+@test("a clause on an associated type the bound fixes is refused, as the bracket form is")
+wpj_fixed_and_bounded()
+    if !wpj_ready() then return
+
+    val clause = wpj_ran(wpj_src() + raw"""
+        spare_of[M: Maker[Item = Cell]]() -> int where M::Item: Spare = 1
+
+        println(spare_of[Box]())
+        """)
+    val bracket = wpj_ran(wpj_src() + raw"""
+        spare_of[M: Maker[Item = Cell, Item: Spare]]() -> int = 1
+
+        println(spare_of[Box]())
+        """)
+
+    assert(clause.starts_with("error: "), clause)
+    assert_eq(clause.index_of("\n").is_some(), true)
+    assert_eq(first_line(clause), first_line(bracket))
+
+private first_line(s: string) -> string
+    val at = s.index_of("\n")
+
+    if at.is_none() then s else s[0..<at.unwrap()]
+end first_line
+
+@test("a clause reaching past one associated type is refused, pointing to the bound that reaches it")
+wpj_deeper_path()
+    if !wpj_ready() then return
+
+    wpj_refused(wpj_src() + raw"""
+        spare_of[M: Maker]() -> int where M::Item::Inner: Spare = 1
+
+        println(spare_of[Box]())
+        """, "a 'where' clause bounds a type parameter or one associated type of it, as 'where M::Item: …', " +
+             "and 'M::Item::Inner' reaches further — bound 'M::Item' by the trait declaring 'Inner' and ask " +
+             "it there, 'where M::Item: Trait[Inner: …]'", "29:35")
+
+@test("the deeper path written as the refusal says compiles")
+wpj_deeper_path_through_the_bound()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(wpj_src() + raw"""
+        trait Holder
+            type Inner
+        impl Holder for Cell
+            type Inner = Cell
+        struct Big
+            n: int
+        trait Outer
+            type Item: Make
+        impl Outer for Big
+            type Item = Cell
+        deep[M: Outer]() -> int where M::Item: Holder[Inner: Spare + Num] = M::Item::Inner.spare().num()
+
+        println(deep[Big]())
+        """), "8\n")
+
+// -- the neighbouring check: a trait's own bounded parameter under a bound naming an associated type --
+
+@test("a trait's bounded parameter handed an own parameter is checked beside a fixed associated type")
+wpj_own_trait_arg_beside_fixed()
+    if !wpj_ready() then return
+
+    wpj_refused(raw"""
+        trait Show
+            show(self) -> int
+        trait Get[T: Show]
+            type Item
+            get(self) -> T
+        f[X: Get[Y, Item = int], Y](x: X) -> int = 1
+        """, "'Get' requires its type parameter 'T' to implement 'Show', but 'Y' is not bounded by it", "6:6")
+
+@test("and beside an asked associated type")
+wpj_own_trait_arg_beside_asked()
+    if !wpj_ready() then return
+
+    wpj_refused(raw"""
+        trait Show
+            show(self) -> int
+        trait Get[T: Show]
+            type Item
+            get(self) -> T
+        f[X: Get[Y, Item: Show], Y](x: X) -> int = 1
+        """, "'Get' requires its type parameter 'T' to implement 'Show', but 'Y' is not bounded by it", "6:6")
+
+@test("and a bounded own parameter beside a named associated type passes")
+wpj_own_trait_arg_met()
+    if !wpj_ready() then return
+
+    assert_eq(wpj_ran(raw"""
+        trait Show
+            show(self) -> int
+        impl Show for int
+            show(self) -> int = self + 1
+        trait Get[T: Show]
+            type Item
+            get(self) -> T
+        struct G
+            n: int
+        impl Get[int] for G
+            type Item = int
+            get(self) -> int = self.n
+        f[X: Get[Y, Item = int], Y: Show](x: X) -> int = x.get().show()
+
+        println(f[G, int](G(4)))
+        """), "5\n")

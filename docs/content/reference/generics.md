@@ -1732,8 +1732,47 @@ println(s.ordered())
 true
 ```
 
-**A clause may only bound a parameter the declaration actually declares**, and any other name is
-refused where it is written:
+**A clause bounds a parameter the declaration declares, or one associated type of it**: `where
+M::Item: Spare` is the bound `[M: Maker[Item: Spare]]` written after the signature, asked of the
+[associated type](/reference/traits/#a-trait-may-declare-an-associated-type) that one of `M`'s bounds declares, directly or
+through a trait it requires. It reads, infers and is checked exactly as the bracket form is, on a
+function, a member, a struct, an enum, a trait and an `impl` alike, and it joins whatever the bracket
+already asks of `Item`:
+
+```sysl
+trait Spare
+    spare() -> Self
+
+trait Maker
+    type Item
+
+struct Cell
+    v: int
+
+impl Spare for Cell
+    spare() -> Self = Cell(8)
+
+struct Box
+    n: int
+
+impl Maker for Box
+    type Item = Cell
+
+spare_of[M: Maker]() -> M::Item where M::Item: Spare = M::Item.spare()
+
+println(spare_of[Box]().v)
+```
+
+```output
+8
+```
+
+A call whose argument's choice fails the clause is refused naming the projection, `which asks that
+'M::Item' implement 'Spare'`. The parameter must have a bound declaring the name — with none, or with
+two that both declare it, there is no one `M::Item` to bound — and a clause reaches one step: a deeper
+path, `M::Item::Inner`, is asked through the bound on `M::Item`, as `where M::Item: Holder[Inner: Spare]`.
+
+Any other name is refused where it is written:
 
 ```sysl
 show[T](x: T) -> string where U: Display = x.to_string()

@@ -2544,6 +2544,45 @@ spare_of[M: Maker]() -> M::Item = M::Item.spare()
 'spare' needs 'M::Item: Spare'
 ```
 
+The refusal ends `add 'M::Item: Spare'`, and that bound may be written in a
+[`where` clause](/reference/generics/#a-bound-may-be-written-out-of-line-with-where), or in the bound
+on `M` itself, as `[M: Maker[Item: Make + Spare]]`
+([below](#a-bound-may-ask-something-of-the-associated-type-instead)) — the two are one bound:
+
+```sysl
+trait Make
+    make() -> Self
+
+trait Spare
+    spare() -> Self
+
+struct Cell
+    v: int
+
+impl Make for Cell
+    make() -> Self = Cell(7)
+
+impl Spare for Cell
+    spare() -> Self = Cell(8)
+
+trait Maker
+    type Item: Make
+
+struct Box
+    n: int
+
+impl Maker for Box
+    type Item = Cell
+
+spare_of[M: Maker]() -> M::Item where M::Item: Spare = M::Item.spare()
+
+println(spare_of[Box]().v)
+```
+
+```output
+8
+```
+
 ### A generic block answers with one type per instantiation
 
 The block's own parameters may appear in the associated type, exactly as they may in a trait
@@ -3703,7 +3742,39 @@ println(total(F(1.0)))
 ```
 
 ```error
-'total' requires its type parameter 'T' to implement 'Element[Real: Places]', which asks that 'Real' implement 'Places', and F supplies f32 for it, which does not
+'total' requires its type parameter 'T' to implement 'Element[Real: Places]', which asks that 'T::Real' implement 'Places', and F supplies f32 for it, which does not
+```
+
+**The same bound may be written in a `where` clause, naming the projection**: `where T::Real: Places`
+is `[T: Element[Real: Places]]`, asked of the bound of `T` that declares `Real` and joined with
+anything the bracket already asks of it. It suits a signature whose bracket is already long, and it is
+the spelling the body's refusal advises (`add 'T::Real: Places'`):
+
+```sysl
+trait Places
+    places(self) -> int
+
+trait Element
+    type Real
+    real(self) -> Self::Real
+
+impl Places for f64
+    places(self) -> int = 15
+
+struct D
+    v: f64
+
+impl Element for D
+    type Real = f64
+    real(self) -> Self::Real = self.v
+
+total[T: Element](x: T) -> int where T::Real: Places = x.real().places() + 1
+
+println(total(D(2.5)))
+```
+
+```output
+16
 ```
 
 `Self` inside such a bound is the associated type, as it is in the trait's own `type Item: Add`, so

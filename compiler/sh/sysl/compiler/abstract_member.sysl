@@ -735,9 +735,7 @@ private licensing_refused(cx: &Analyzer, span: Span, subject: Type, name: string
                           named: Buf[string]) -> TExpr
     val shown = type_show(subject)
 
-    // A projection off a type parameter, `T::Base`, is no name a `where` clause may bound (only a
-    // parameter and, on a member, `Self::Item` are), so it is not offered as the bound to add.
-    val writable = !shown.contains("::") || shown.starts_with("Self::")
+    val writable = where_writable(cx, shown)
 
     if named.len() == 1 then
         return kept_error(cx, span, s"'$name' needs '$shown: ${named[0]}'" +
@@ -747,6 +745,23 @@ private licensing_refused(cx: &Analyzer, span: Span, subject: Type, name: string
     kept_error(cx, span, s"'$name' needs a bound on '$shown' — it is declared by " + quoted_list(named) +
                "; " + searched_clause(subject, bounds, name))
 end licensing_refused
+
+// Whether a `where` clause can bound this type, so that it may be offered as the bound to add: a
+// parameter, a member's `Self::Item`, and one step off a parameter to an associated type exactly one
+// of its bounds declares (`M::Item`). A deeper path (`T::A::B`) is reached through the bound on
+// `T::A` instead, and a projection the compiler supplies (`Integer`'s `T::Base`) no trait declares.
+private where_writable(cx: &Analyzer, shown: string) -> bool
+    if !shown.contains("::") || shown.starts_with("Self::") then return true
+
+    val at = shown.index_of("::").unwrap()
+    val member = shown[at + 2..<shown.len]
+
+    if member.contains("::") then return false
+
+    bound_type(cx.subst, shown[0..<at]) match
+        Some(Abstract(_, bs)) -> traits_declaring_among(cx.an, Abstract(shown[0..<at], bs), bs, member).len() == 1
+        _ -> false
+end where_writable
 
 // What was searched for a member the bounds did not license: each bound written on the parameter --
 // on itself, on the enclosing `impl`, in a `where` -- together with every trait those require.
