@@ -16,7 +16,10 @@ import sysl.process.capture
 // x where the form stands (the entry file, a module file, a generic body) x the target (host, a bare
 // 32-bit core). Also: a failed assertion over a `val` quotes its message, an `if const` over one
 // leaves its untaken arm unchecked, a local of the entry file's body is not a module `val`, and a
-// `const` of an `embed_dir` list points at `val`. Skipped: a `.syslib` dependency's `val` -- the
+// `const` of an `embed_dir` list points at `val`. Every other position that demands a constant -- an
+// array's length, a `within` bound, a lane count, a repeat count, a lane index, a value argument, and
+// a type written inside one of the three forms -- still refuses a `val`, and a `const` read from one
+// is the way through. Skipped: a `.syslib` dependency's `val` -- the
 // value is read from the same declaration tables a sibling module's is, which `tests_csf` covers for
 // storage folding.
 
@@ -271,3 +274,73 @@ mvf_const_list_refused()
     assert(local.contains("a constant is a scalar, and []const Embedded is storage — write 'L' as a 'val'"),
            local)
 end mvf_const_list_refused
+
+// -- every other position that demands a constant ---------------------------------------------------
+
+// Only the three forms read a `val`: everywhere else a constant is demanded, a `val` whose
+// initializer folds is still storage (`reference/modules.md`: "a `val` is the one module-level name
+// that cannot size a type"), and the position says so in its own words. A `const` worked out from
+// the `val` is the way through, which the last tests take.
+private mvf_vals() -> string = "static val K: usize = 3\nstatic val A = [10, 20, 30]\n\n"
+
+// The refusal `body`, read under `mvf_vals`, earns: it holds `said`.
+private mvf_storage_refused(body: string, said: string)
+    val got = mvf_refusal([("main.sysl", mvf_vals() + body)])
+
+    assert(got.contains(said), got)
+
+@test("a val is storage in an array's length, written bare or as a member")
+mvf_val_array_length()
+    if !mvf_ready() then return
+
+    val length = "an array length must be a constant — a literal, or a 'const' naming one"
+
+    mvf_storage_refused("var a: [K]int\nprintln(a.len)\n", length)
+    mvf_storage_refused("var a: [A.len]int\nprintln(a.len)\n", length)
+    mvf_storage_refused("var a: [A[0]]int\nprintln(a.len)\n", length)
+end mvf_val_array_length
+
+@test("a val is storage in a within bound")
+mvf_val_within_bound()
+    if !mvf_ready() then return
+
+    mvf_storage_refused("type T = usize within 0..<K\nvar t: T = 1\nprintln(t)\n",
+                        "a 'within' bound has to be a constant, and 'K' is not one")
+    mvf_storage_refused("type T = usize within 0..<A.len\nvar t: T = 1\nprintln(t)\n",
+                        "a 'within' bound has to be a constant")
+
+@test("a val is storage in a vector's lane count, a repeat count and a lane index")
+mvf_val_vector_and_fill()
+    if !mvf_ready() then return
+
+    mvf_storage_refused("var v: <K>f32\nprintln(1)\n",
+                        "a vector's lane count must be a constant — a literal, or a 'const' naming one")
+    mvf_storage_refused("var a = [0; K]\nprintln(a.len)\n", "an array's repeat count must be a constant")
+    mvf_storage_refused("val v: <4>f32 = [1.0, 2.0, 3.0, 4.0]\nprintln(v[K])\n",
+                        "a lane index is part of the instruction that reads it, so it has to be a constant")
+
+@test("a val is storage in a value argument")
+mvf_val_value_argument()
+    if !mvf_ready() then return
+
+    mvf_storage_refused("struct Row[N: usize]\n    cells: [N]int\n\nvar r: Row[K]\nprintln(r.cells.len)\n",
+                        "a value argument must be a constant — a literal, or a 'const' naming one")
+
+@test("a type inside an @assert or an if const arm does not read a val")
+mvf_val_type_inside_forms()
+    if !mvf_ready() then return
+
+    val length = "an array length must be a constant — a literal, or a 'const' naming one"
+
+    mvf_storage_refused("@assert(sizeof([K]u8) == 3)\nprintln(1)\n", length)
+    mvf_storage_refused("if const K > 0\n    var a: [K]u8\n    println(a.len)\n", length)
+
+@test("a const worked out from a val sizes an array, bounds a subtype and fills")
+mvf_val_through_const()
+    if !mvf_ready() then return
+
+    val main = mvf_vals() + "const N = A.len\nconst M = K\n\ntype T = usize within 0..<N\n\n" +
+        "var a: [N]int = [7; M]\nvar t: T = 2\nval v: <M>f32 = [1.0, 2.0, 3.0]\n\nprintln(a.len, a[2], t, v[N - 1])\n"
+
+    assert_eq(mvf_printed([("main.sysl", main)]), "3 7 2 3\n")
+end mvf_val_through_const

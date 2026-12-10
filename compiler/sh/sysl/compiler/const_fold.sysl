@@ -366,7 +366,7 @@ const_of_name(cx: &Analyzer, name: string) -> Option[Const]
     // here as well as where a use of one is typed.
     if const_cycle_at(cx, key.unwrap()) then return None
 
-    val inner = analyzer_for(cx.an, d.scope)
+    val inner = const_reader(cx.an, d.scope)
 
     cx.an.consts_in_progress.push(key.unwrap())
 
@@ -378,15 +378,19 @@ const_of_name(cx: &Analyzer, name: string) -> Option[Const]
     out
 end const_of_name
 
-// Whether a name, or a dotted path of plain names, is a module `val` -- nothing nearer binding it.
-// A local of the entry file's body is not one: `static val` is what makes such a binding the
-// module's.
-private names_module_val(cx: &Analyzer, e: Expr) -> bool = *e.kind match
-    Ident(name) -> cx.lookup(name).is_none() && lookup_value_key(cx, cx.an.tables.vals, name).is_some()
-    Field(receiver, name, _) ->
-        dotted_name(cx, receiver, name).map(n -> lookup_value_key(cx, cx.an.tables.vals, n).is_some())
-            .unwrap_or(false)
-    _ -> false
+// Whether a name, or a dotted path of plain names, is a module `val` -- nothing nearer binding it --
+// read where one is a constant (`reads_vals`). A local of the entry file's body is not one: `static
+// val` is what makes such a binding the module's.
+private names_module_val(cx: &Analyzer, e: Expr) -> bool
+    if !cx.reads_vals then return false
+
+    *e.kind match
+        Ident(name) -> cx.lookup(name).is_none() && lookup_value_key(cx, cx.an.tables.vals, name).is_some()
+        Field(receiver, name, _) ->
+            dotted_name(cx, receiver, name).map(n -> lookup_value_key(cx, cx.an.tables.vals, n).is_some())
+                .unwrap_or(false)
+        _ -> false
+end names_module_val
 
 // Whether a receiver is a module `val`, or a field or an element of one, however deep: what such a
 // read comes to is the folded `val`'s, so the whole read is typed and run.
@@ -891,7 +895,16 @@ end saturated
 //
 // The message is worked out only once the condition has come out false (`assert_message`), so one
 // that could not be computed is never looked at while the condition holds.
+//
+// A module `val` whose initializer folds is a constant to the condition, its message and the note.
 check_assert(cx: &Analyzer, span: Span, cond: Expr, message: Option[Expr])
+    val reads = cx.reads_vals
+
+    cx.reads_vals = true
+    assert_checked(cx, span, cond, message)
+    cx.reads_vals = reads
+
+private assert_checked(cx: &Analyzer, span: Span, cond: Expr, message: Option[Expr])
     val refusals = cx.an.const_refusals
 
     const_fold(cx, cond) match
@@ -919,7 +932,7 @@ check_assert(cx: &Analyzer, span: Span, cond: Expr, message: Option[Expr])
                          "'offsetof', a call whose body runs while compiling, an 'if' or 'match' " +
                          "that chooses between them, or the arithmetic and comparisons over them — " +
                          "and nothing read out of storage filled at run time")
-end check_assert
+end assert_checked
 
 // What a failed **comparison** adds: the value each side folded to, for a side the reader did not
 // write out as a literal. The compiler folded both to decide the comparison, so it is holding the
