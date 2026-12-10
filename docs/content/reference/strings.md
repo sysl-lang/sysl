@@ -969,7 +969,11 @@ conversion. The number rendered is the base value, read at the base's width — 
 subtype is two digits, as `%x` of an `i8` is. A `new` type that
 [overrides its `Display`](/reference/errors/#except-rendering-which-a-derivation-may-replace) keeps
 it for a plain hole and for `%s`; a numeric conversion is the request for the number itself. A
-subtype with no `Display` of its own is its base under `%s` too, and refused there as the base is.
+subtype renders through the `Display` of the NEAREST type along its chain that has one of its own —
+its own override, else the one of the type it narrows, and so on down to the scalar — so a `within`
+over `Stamp` prints as a `Stamp` does, in a hole, under `%s` and through `println` alike. A subtype
+with no `Display` anywhere along its chain is its base under `%s` too, and refused there as the base
+is.
 
 ```sysl
 type Off = i8 within -50..50
@@ -980,15 +984,22 @@ type Stamp = new int
 override impl Display for Stamp
     display(self, out: *Writer, fmt: FormatSpec) = display_str("#" + int(self).to_string(), out, fmt)
 
+type Recent = Stamp within 0..1000
+
 val s = Stamp(42)
+val r = Recent(7)
 
 println(f"[${Off(-6)}%+04d] [${Off(-6)}%x] [${Pct(42)}%05d] [${Prob(0.25)}%.3f]")
 println(f"[$s] [${s}%5s] [${s}%5d] [${s}%x]")
+println(f"[$r] [${r}%s] [${r}%03d]")
+println(r)
 ```
 
 ```output
 [-006] [fa] [00042] [0.250]
 [#42] [  #42] [   42] [2a]
+[#7] [#7] [007]
+#7
 ```
 
 ```sysl

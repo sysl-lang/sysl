@@ -235,6 +235,31 @@ widened_type(t: Type) -> Option[Type] = t match
     Slice(elem, ro) -> if ro then None else Some(Slice(elem, true))
     _ -> None
 
+// **A subtype has its base's implementations** (`reference/errors.md § A derivation inherits its
+// base's behaviour`): a member the subtype has none of its own of is the nearest narrowed type's that
+// has one -- so a `within` over a `new` type that overrides `Display` renders through that override,
+// ahead of the scalar family's blanket, and a trait the `new` type implements is the subtype's too.
+// Only a subtype narrowing another program type is asked: the scalar at the root of the chain is
+// reached through its family's blankets, as it always was.
+narrowed_member(a: &Analysis, t: Type, mname: string) -> Option[Type] = t match
+    Constrained(d) -> d.base match
+        Constrained(_) ->
+            if has_member_at(a, member_owner(d.base).0, mname) then Some(d.base) else narrowed_member(a, d.base, mname)
+        _ -> None
+    _ -> None
+
+// The same for a trait: the nearest narrowed type's implementation of the bound, with the arguments
+// it is filed under.
+private narrowed_impl(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)] = t match
+    Constrained(d) -> d.base match
+        Constrained(_) ->
+            val own = member_owner(d.base)
+            val here = impl_at(a, tr, own.0, d.base, own.1)
+
+            if here.is_some() then Some((own.1, here.unwrap())) else narrowed_impl(a, tr, d.base)
+        _ -> None
+    _ -> None
+
 // Where a member of that name is filed for a type: under the type's own key, or -- when only a
 // shape-matched block supplies it -- under the shape's, with the arguments this type matched at.
 //
@@ -253,6 +278,10 @@ member_key(a: &Analysis, t: Type, mname: string) -> (string, Buf[Type])
     val own = member_owner(t)
 
     if has_member_at(a, own.0, mname) then return own
+
+    val narrowed = narrowed_member(a, t, mname)
+
+    if narrowed.is_some() then return member_owner(narrowed.unwrap())
 
     val wide = widened_type(t)
 
@@ -273,8 +302,20 @@ member_key(a: &Analysis, t: Type, mname: string) -> (string, Buf[Type])
     for i in 0..<blankets.len()
         if has_member_at(a, blankets[i].0, mname) then return blankets[i]
 
+    val root = root_member(a, t, mname)
+
+    if root.is_some() then return member_owner(root.unwrap())
+
     own
 end member_key
+
+// The scalar at the root of a subtype's chain, when a block written for that scalar alone gives it a
+// member of the name -- `f64`'s `debug` is every float subtype's, as an integer family's blanket
+// members are every integer subtype's. Asked after every nearer key, so any of those wins.
+private root_member(a: &Analysis, t: Type, mname: string) -> Option[Type]
+    val root = chain_root(t)
+
+    if root.is_some() && has_member_at(a, member_owner(root.unwrap()).0, mname) then root else None
 
 // The keys a member of that name is filed under for a type that a CALL weighs together, in the order
 // `member_key` climbs them: the type's own (or its instance's) or else the read-only view it widens
@@ -294,6 +335,15 @@ member_owners(a: &Analysis, t: Type, mname: string) -> Buf[(string, Buf[Type])]
     val own = member_owner(t)
 
     if has_member_at(a, own.0, mname) then out.push(own)
+
+    val narrowed = if out.is_empty() then narrowed_member(a, t, mname) else None
+
+    if narrowed.is_some() then out.push(member_owner(narrowed.unwrap()))
+
+    // A subtype's scalar answers only where no blanket does, as in `member_key`.
+    val root = if out.is_empty() && !blanket_has(a, t, mname) then root_member(a, t, mname) else None
+
+    if root.is_some() then out.push(member_owner(root.unwrap()))
 
     // **The read-only view's member is reached only where the type has none of its own**, as it always
     // was: a `[]T` and its `[]const T` are two written-out types, and a block for each may share a name
@@ -328,13 +378,30 @@ end member_owners
 member_receiver_type(a: &Analysis, t: Type, mname: string) -> Type
     if has_member_at(a, member_owner(t).0, mname) then return t
 
+    val narrowed = narrowed_member(a, t, mname)
+
+    if narrowed.is_some() then return narrowed.unwrap()
+
     val wide = widened_type(t)
 
     if wide.is_some() && has_member_at(a, member_owner(wide.unwrap()).0, mname) then
         return wide.unwrap()
 
+    val root = if blanket_has(a, t, mname) then None else root_member(a, t, mname)
+
+    if root.is_some() then return root.unwrap()
+
     t
 end member_receiver_type
+
+// Whether a blanket covering the type gives it a member of the name.
+private blanket_has(a: &Analysis, t: Type, mname: string) -> bool
+    val blankets = blanket_owners(a, t)
+
+    for i in 0..<blankets.len()
+        if has_member_at(a, blankets[i].0, mname) then return true
+
+    false
 
 // Whether a type has a member of that name at all, however it came by it.
 has_member(a: &Analysis, t: Type, mname: string) -> bool =
@@ -1321,6 +1388,10 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
 
     if here.is_some() then return Some((own.1, here.unwrap()))
 
+    val narrowed = narrowed_impl(a, tr, t)
+
+    if narrowed.is_some() then return narrowed
+
     val shapes = shape_owners(t)
 
     for s in shapes
@@ -1336,8 +1407,26 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
 
         if found.is_some() then return Some((b.1, found.unwrap()))
 
+    // The last link of a subtype's chain is its scalar, and a block written for that scalar alone --
+    // `impl Debug for f64` -- is the subtype's too, as a family's blanket is an integer subtype's.
+    // Asked last, so every nearer answer wins.
+    val root = chain_root(t)
+
+    if root.is_some()
+        val base = member_owner(root.unwrap())
+        val found = impl_at(a, tr, base.0, t, base.1)
+
+        if found.is_some() then return Some((base.1, found.unwrap()))
+
     None
 end impl_key
+
+// The scalar a subtype's chain ends at, when `t` is a subtype at all.
+private chain_root(t: Type) -> Option[Type] = t match
+    Constrained(d) -> d.base match
+        Constrained(_) -> chain_root(d.base)
+        _ -> Some(d.base)
+    _ -> None
 
 // Which of a type's implementations of a trait supplies exactly the promise the bound asks for. A
 // trait that takes no arguments has one promise to make, so the search is a lookup for everything

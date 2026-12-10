@@ -1,0 +1,338 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// A subtype of a program's own type has that type's implementations: a `within` or `where` narrowing
+// a `new` type that overrides `Display` renders through the override, as does a subtype of that
+// subtype and a `new` type over it, rather than walking straight to the scalar at the chain's root.
+// The NEAREST type along the chain with a block of its own answers, so a subtype's own override
+// beats its base's.
+//
+// The axes: the subtype's kind (`within`, `where`, a `within` of a `within`, a `new` type over the
+// `new` type, a subtype with an override of its own, a subtype of that), the base's scalar (an
+// integer, a float), whether the base overrides `Display` (and `Debug`), crossed with every path a
+// value renders by -- a plain hole, `%s` with and without a width, a numeric conversion (which asks
+// for the number), `println`, `to_string`, a generic body bounded by `Display`, a `&Display` object
+// and `%?` -- and the build mode (debug and release; every cell runs in both). The same lookup gives a
+// subtype its base's other traits and members, so those are crossed too: a member call, a trait
+// bound, a body member of the `new` type, and a subtype's own implementation beating its base's.
+//
+// Skipped: a fixed-point `new` type, since its rendering is the compiler's own renderer whichever
+// block is reached (`special.sysl`'s `scalar_render`); separate compilation, since the block is
+// chosen while typing and lowered as any member call is.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private nrd_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end nrd_ready
+
+// What a one-file program prints when built under `flag`, or why it did not build.
+private nrd_ran(text: string, flag: string) -> string
+    val root = replace_all(make_temp_dir("sysl-nrd").unwrap(), "//", "/")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val exe = s"$root/built"
+    val built = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    reset_search_paths()
+
+    built match
+        Err(why) ->
+            val said = replace_all(failure_text(why), root, "@")
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end nrd_ran
+
+// The program prints `expected` in a debug build and in a release build.
+private nrd_prints(text: string, expected: string)
+    if !nrd_ready() then return
+
+    assert_eq(nrd_ran(text, "--debug"), expected)
+    assert_eq(nrd_ran(text, "--release"), expected)
+
+private nrd_refused(text: string, message: string)
+    if !nrd_ready() then return
+
+    for flag in ["--debug", "--release"]
+        val said = nrd_ran(text, flag)
+
+        assert(said.contains(s"error: $message\n"), said)
+
+// A `new int` that overrides `Display`, and a generic body that renders whatever it is handed.
+private val nrd_score: string = raw"""
+type Score = new int
+
+override impl Display for Score
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(int(self).to_string() + "pts", out, fmt)
+
+shown[T: Display](x: T) -> string = f"<$x>"
+
+"""
+
+// -- Display through the chain ----------------------------------------------------------------------
+
+@test("a within subtype of an overriding new type renders through the override on every path")
+nrd_within_of_override()
+    nrd_prints(nrd_score + raw"""
+    type Low = Score within 0..10
+
+    val l = Low(3)
+    val d: &Display = l
+
+    println(f"[$l] [${l}%s] [${l}%6s] [${l}%-6s] [${l}%5d] [${l}%x] [${l}%?]")
+    println(l)
+    println(l.to_string())
+    println(shown(l))
+    println(f"[$d]")
+    println(l, Low(4))
+    """,
+               "[3pts] [3pts] [  3pts] [3pts  ] [    3] [3] [3]\n3pts\n3pts\n<3pts>\n[3pts]\n3pts 4pts\n")
+
+@test("a where subtype of an overriding new type renders through the override")
+nrd_where_of_override()
+    nrd_prints(nrd_score + raw"""
+    type Even = Score where value % 2 == 0
+
+    val e = Even(4)
+
+    println(f"[$e] [${e}%s] [${e}%05d]")
+    println(e)
+    println(shown(e))
+    """,
+               "[4pts] [4pts] [00004]\n4pts\n<4pts>\n")
+
+@test("a subtype of a subtype of an overriding new type renders through the override")
+nrd_two_levels()
+    nrd_prints(nrd_score + raw"""
+    type Low = Score within 0..10
+    type Tiny = Low within 0..5
+
+    val t = Tiny(2)
+    val d: &Display = t
+
+    println(f"[$t] [${t}%s] [${t}%3d]")
+    println(t)
+    println(t.to_string())
+    println(shown(t))
+    println(f"[$d]")
+    """,
+               "[2pts] [2pts] [  2]\n2pts\n2pts\n<2pts>\n[2pts]\n")
+
+@test("a new type over an overriding new type, with no Display of its own, renders through the override")
+nrd_new_over_new()
+    nrd_prints(nrd_score + raw"""
+    type Wrapped = new Score
+
+    val w = Wrapped(Score(7))
+
+    println(f"[$w] [${w}%s] [${w}%d]")
+    println(w)
+    println(shown(w))
+    """,
+               "[7pts] [7pts] [7]\n7pts\n<7pts>\n")
+
+@test("a subtype's own override beats its base's, and its own subtype takes the nearer one")
+nrd_nearest_override_wins()
+    nrd_prints(nrd_score + raw"""
+    type Low = Score within 0..10
+
+    override impl Display for Low
+        display(self, out: *Writer, fmt: FormatSpec) = display_str("low " + int(self).to_string(), out, fmt)
+
+    type Tiny = Low within 0..5
+
+    val l = Low(3)
+    val t = Tiny(2)
+
+    println(f"[$l] [${l}%s] [$t] [${t}%s] [${Score(1)}]")
+    println(l, t)
+    println(shown(l), shown(t))
+    """,
+               "[low 3] [low 3] [low 2] [low 2] [1pts]\nlow 3 low 2\n<low 3> <low 2>\n")
+
+@test("a subtype of a new float type with a Display renders through it, and takes the float conversions")
+nrd_float_base()
+    nrd_prints(raw"""
+    type Temp = new f64
+
+    impl Display for Temp
+        display(self, out: *Writer, fmt: FormatSpec) = display_str(f64(self).to_string() + "C", out, fmt)
+
+    type Mild = Temp within 0.0..30.0
+
+    shown[T: Display](x: T) -> string = f"<$x>"
+
+    val m = Mild(21.5)
+
+    println(f"[$m] [${m}%s] [${m}%.2f] [${Temp(1.5)}] [${Temp(1.5)}%s]")
+    println(m, Temp(1.5))
+    println(m.to_string())
+    println(shown(m), shown(Temp(1.5)))
+    """,
+               "[21.5C] [21.5C] [21.50] [1.5C] [1.5C]\n21.5C 1.5C\n21.5C\n<21.5C> <1.5C>\n")
+
+// A float's `Display` and `Debug` are blocks written for `f64` and `f32` alone, not a family's
+// blanket, so these cells ask that a subtype reaches its scalar's own blocks: `Display`'s required
+// `Debug` is the one a `&Display` needs.
+@test("a float subtype with a Display of its own becomes a &Display, through its scalar's Debug")
+nrd_float_subtype_object()
+    nrd_prints(raw"""
+    type Temp = new f64
+
+    impl Display for Temp
+        display(self, out: *Writer, fmt: FormatSpec) = display_str(f64(self).to_string() + "C", out, fmt)
+
+    type Mild = Temp within 0.0..30.0
+
+    val d: &Display = Mild(21.5)
+    val e: &Display = Temp(1.5)
+    val g: &Debug = Mild(21.5)
+
+    println(f"[$d] [$e] [$g] [${Mild(21.5)}%?] [${Temp(1.5)}%?]")
+    """,
+               "[21.5C] [1.5C] [21.5] [21.5] [1.5]\n")
+
+@test("a within of f64 and a new f32, with no Display of their own, become objects through the scalar's")
+nrd_float_scalar_object()
+    nrd_prints(raw"""
+    type Unit = f64 within 0.0..1.0
+    type Gain = new f32
+    type Soft = Gain within 0.0..2.0
+
+    shown[T: Display](x: T) -> string = f"<$x>"
+
+    val u: &Display = Unit(0.5)
+    val g: &Display = Gain(1.25)
+    val s: &Display = Soft(0.75)
+    val d: &Debug = Soft(0.75)
+
+    println(f"[$u] [$g] [$s] [$d] [${Unit(0.5)}%?] [${Gain(1.25)}%?]")
+    println(Unit(0.5), Gain(1.25), Soft(0.75))
+    println(shown(Unit(0.5)), shown(Gain(1.25)), shown(Soft(0.75)))
+    """,
+               "[0.5] [1.25] [0.75] [0.75] [0.5] [1.25]\n0.5 1.25 0.75\n<0.5> <1.25> <0.75>\n")
+
+@test("a subtype of a new type with no Display of its own renders as the scalar, and %s is refused")
+nrd_no_override_stays_scalar()
+    nrd_prints(raw"""
+    type Plain = new int
+    type Low = Plain within 0..10
+
+    shown[T: Display](x: T) -> string = f"<$x>"
+
+    val l = Low(3)
+
+    println(f"[$l] [${l}%3d]")
+    println(l)
+    println(shown(l))
+    """,
+               "[3] [  3]\n3\n<3>\n")
+    nrd_refused("type Plain = new int\ntype Low = Plain within 0..10\nprintln(f\"${Low(3)}%s\")\n",
+                "format '%s' expects a string, but the value has type Low")
+
+@test("a subtype of a new type that overrides Debug shows through the override under %?")
+nrd_debug_through_chain()
+    nrd_prints(raw"""
+    type Score = new int
+
+    override impl Debug for Score
+        debug(self, out: *Writer, fmt: FormatSpec) = display_str("Score(" + int(self).to_string() + ")", out, fmt)
+
+    type Low = Score within 0..10
+    type Tiny = Low within 0..5
+
+    println(f"[${Low(3)}%?] [${Tiny(2)}%?] [${Score(1)}%?] [${Low(3)}]")
+    """,
+               "[Score(3)] [Score(2)] [Score(1)] [3]\n")
+
+// -- the base's other implementations ---------------------------------------------------------------
+
+@test("a subtype has its base new type's traits, through a member call and a bound")
+nrd_inherits_traits()
+    nrd_prints(raw"""
+    trait Named
+        name(self) -> string
+
+    type Score = new int
+
+    impl Named for Score
+        name(self) -> string = "score"
+
+    type Low = Score within 0..10
+    type Tiny = Low within 0..5
+
+    who[T: Named](x: T) -> string = x.name()
+
+    val n: &Named = Tiny(2)
+
+    println(Low(3).name(), who(Low(3)), Tiny(2).name(), who(Tiny(2)), n.name())
+    """,
+               "score score score score score\n")
+
+@test("a subtype's own implementation of a trait beats its base's")
+nrd_own_trait_wins()
+    nrd_prints(raw"""
+    trait Named
+        name(self) -> string
+
+    type Score = new int
+
+    impl Named for Score
+        name(self) -> string = "score"
+
+    type Low = Score within 0..10
+
+    impl Named for Low
+        name(self) -> string = "low"
+
+    type Tiny = Low within 0..5
+
+    who[T: Named](x: T) -> string = x.name()
+
+    println(Score(1).name(), Low(3).name(), who(Low(3)), Tiny(2).name(), who(Tiny(2)))
+    """,
+               "score low low low low\n")
+
+@test("a subtype has its base new type's own members")
+nrd_inherits_members()
+    nrd_prints(raw"""
+    type Addr = new u64
+        page(self) -> u64 = u64(self) >> 12
+        offset(self) -> u64 = u64(self) & 0xfff
+
+    type Near = Addr within 0..100000
+
+    val n = Near(8197)
+
+    println(n.page(), n.offset())
+    """,
+               "2 5\n")
