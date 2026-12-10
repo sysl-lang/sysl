@@ -1,0 +1,226 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.join
+
+// **A place entry is a precompiled body written again in the program** (`place_entry.sysl`), so what
+// that body calls is named in the program and must be declared or lowered beside it. A program that
+// lowers only what its lowered bodies reach (`codegen.sysl`'s `carried_by`) took every precompiled
+// body as a leaf of that walk, so `b.name.unwrap()` at a type the standard module's artifact ships
+// wrote `Option.unwrap`'s place entry, calling `unwrap_failed` on its `None` arm, with no
+// declaration of it: clang refused the module at -O0 (`use of undefined value
+// '@sysl$unwrap_failed'`). At -O2 the body is also a copy the module may carry, which entered it.
+//
+// The axes: the library helper reached (`unwrap`, `expect`, `Result.unwrap`, `unwrap_err`), a type
+// the artifact ships and one it does not, -O0 and -O2, the `None`/`Err` arm actually taken, a
+// `--lib` root's kept half with a file-private `never` helper, a `sysl test` binary, and the shape
+// that found it (a scoped thread's `Option[Thread]`). Skipped: a package fetched by coordinate -- it
+// is compiled into the program as a `--lib` root is, through the same kept half.
+
+private pdc_ready() -> bool = std_root().is_ok() && clang_available()
+
+// `text` built at `level` (with `--lib lib` where given) and run: stdout and stderr, and the status.
+private pdc_outcome(text: string, level: string, lib: Option[string]) -> (string, int)
+    val root = make_temp_dir("sysl-pdc").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("build")
+    args.push(s"-O$level")
+
+    lib match
+        Some(dir) ->
+            args.push("--lib")
+            args.push(dir)
+        None -> ()
+
+    args.push("-o")
+    args.push(exe)
+    args.push(s"$root/main.sysl")
+
+    var said: Buf[string] = buf()
+    val sink = &said
+    val code = run_cli(args.view(), (line) -> sink.push(line))
+
+    if code != 0
+        remove_dir_all(root).unwrap_or(())
+        return (join(said.view(), "\n"), -1)
+    end if
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end pdc_outcome
+
+private pdc_prints(text: string, want: string)
+    if !pdc_ready() then return
+
+    for level in ["0", "2"]
+        val out = pdc_outcome(text, level, None)
+
+        assert_eq(out.0, want, s"-O$level")
+        assert_eq(out.1, 0, s"-O$level: ${out.0}")
+
+// The program fails at run time, having said `part`: built, and the arm that ends the program taken.
+private pdc_stops(text: string, part: string)
+    if !pdc_ready() then return
+
+    for level in ["0", "2"]
+        val out = pdc_outcome(text, level, None)
+
+        assert(out.1 > 0, s"-O$level: ${out.0}")
+        assert(out.0.contains(part), s"-O$level: ${out.0}")
+
+// -- the standard module's helpers ----------------------------------------------------------------
+
+@test("pdc unwrap of a field at a type the artifact ships builds and runs")
+pdc_unwrap_shipped_type()
+    pdc_prints("struct Box\n    name: Option[string]\n\nmain()\n    val b = Box(Some(\"hi\"))\n" +
+               "    println(b.name.unwrap())\n", "hi\n")
+
+@test("pdc the program declares unwrap_failed beside the place entry it writes")
+pdc_unwrap_failed_is_declared()
+    if !pdc_ready() then return
+
+    val root = make_temp_dir("sysl-pdc-ir").unwrap()
+
+    write_text(s"$root/main.sysl", "struct Box\n    name: Option[string]\n\nmain()\n" +
+               "    val b = Box(Some(\"hi\"))\n    println(b.name.unwrap())\n").unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "emit-llvm", "-O0", s"$root/main.sysl"], (line) -> sink.push(line))
+
+    remove_dir_all(root).unwrap_or(())
+
+    val ir = join(lines.view(), "\n")
+
+    assert_eq(code, 0, ir)
+    assert(ir.contains("@sysl$Option.unwrap.string-place("), ir)
+    assert(ir.contains("declare void @sysl$unwrap_failed("), ir)
+
+@test("pdc unwrap of a None field ends the program with unwrap's message")
+pdc_unwrap_none_stops()
+    pdc_stops("struct Box\n    name: Option[string]\n\nmain()\n    val b = Box(None)\n" +
+              "    println(b.name.unwrap())\n", "unwrap of a None value")
+
+@test("pdc unwrap of a field at a type the artifact does not ship builds and runs")
+pdc_unwrap_own_type()
+    pdc_prints("struct P\n    x: string\n\nstruct Box\n    p: Option[P]\n\nmain()\n" +
+               "    val b = Box(Some(P(\"own\")))\n    println(b.p.unwrap().x)\n", "own\n")
+
+@test("pdc expect of a field builds, runs, and on None says the message given")
+pdc_expect()
+    pdc_prints("struct Box\n    name: Option[string]\n\nmain()\n    val b = Box(Some(\"hi\"))\n" +
+               "    println(b.name.expect(\"named\"))\n", "hi\n")
+    pdc_stops("struct Box\n    name: Option[string]\n\nmain()\n    val b = Box(None)\n" +
+              "    println(b.name.expect(\"it was named\"))\n", "it was named")
+
+@test("pdc Result.unwrap of a field builds, runs, and on Err says so")
+pdc_result_unwrap()
+    pdc_prints("struct Box\n    res: Result[string, string]\n\nmain()\n    val b = Box(Ok(\"hi\"))\n" +
+               "    println(b.res.unwrap())\n", "hi\n")
+    pdc_stops("struct Box\n    res: Result[string, string]\n\nmain()\n    val b = Box(Err(\"no\"))\n" +
+              "    println(b.res.unwrap())\n", "unwrap of an Err value")
+
+@test("pdc Result.unwrap_err of a field builds, runs, and on Ok says so")
+pdc_result_unwrap_err()
+    pdc_prints("struct Box\n    res: Result[string, string]\n\nmain()\n    val b = Box(Err(\"no\"))\n" +
+               "    println(b.res.unwrap_err())\n", "no\n")
+    pdc_stops("struct Box\n    res: Result[string, string]\n\nmain()\n    val b = Box(Ok(\"hi\"))\n" +
+              "    println(b.res.unwrap_err())\n", "unwrap_err of an Ok value")
+
+@test("pdc a scoped thread's handle, unwrapped inside the library, builds and runs")
+pdc_scoped_threads()
+    pdc_prints(raw"""
+        import sysl.sync.Atomic
+        import sysl.threads.scope
+
+        main()
+            var hits: [4]Atomic[int] = [Atomic(0); 4]
+            val v = hits[..]
+            scope((s) ->
+                for w in 1..<4
+                    s.spawn(() -> v[w].add(int(w) + 1))
+                v[0].add(1))
+            println(hits[0].load() + hits[3].load())
+        """, "5\n")
+
+// -- a `--lib` root's kept half -------------------------------------------------------------------
+
+private pdc_root() -> string
+    val lib = make_temp_dir("sysl-pdc-lib").unwrap()
+
+    make_dir_all(s"$lib/shelf").unwrap()
+    write_text(s"$lib/shelf/shelf.sysl", raw"""
+        module shelf
+
+        struct Holder
+            name: Option[string]
+
+        label(h: Holder) -> string = h.name match
+            Some(s) -> s
+            None -> gone("no label")
+
+        private gone(said: string) -> never = panic(said)
+        """).unwrap()
+    lib
+end pdc_root
+
+@test("pdc a root's place-shaped function calling a file-private never helper builds and runs")
+pdc_lib_root_private_helper()
+    if !pdc_ready() then return
+
+    val lib = pdc_root()
+
+    for level in ["0", "2"]
+        val ok = pdc_outcome("import shelf.{Holder, label}\n\nmain()\n    val h = Holder(Some(\"x\"))\n" +
+                             "    println(label(h))\n", level, Some(lib))
+
+        assert_eq(ok.0, "x\n", s"-O$level")
+        assert_eq(ok.1, 0, s"-O$level")
+
+        val gone = pdc_outcome("import shelf.{Holder, label}\n\nmain()\n    val h = Holder(None)\n" +
+                               "    println(label(h))\n", level, Some(lib))
+
+        assert(gone.1 > 0, s"-O$level: ${gone.0}")
+        assert(gone.0.contains("no label"), s"-O$level: ${gone.0}")
+    end for
+
+    remove_dir_all(lib).unwrap_or(())
+end pdc_lib_root_private_helper
+
+// -- a test binary --------------------------------------------------------------------------------
+
+@test("pdc a test unwrapping a field at a type the artifact ships builds and passes")
+pdc_in_a_test_binary()
+    if !pdc_ready() then return
+
+    val root = runner_project("main.sysl", raw"""
+        struct Box
+            name: Option[string]
+
+        @test
+        unwrapped() =
+            val b = Box(Some("hi"))
+            assert(b.name.unwrap() == "hi", "unwrapped")
+        """)
+
+    var said: Buf[string] = buf()
+    val sink = &said
+    val code = run_cli(["sysl", "test", "-O0", s"$root/main.sysl"], (line) -> sink.push(line))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(code, 0, join(said.view(), "\n"))
