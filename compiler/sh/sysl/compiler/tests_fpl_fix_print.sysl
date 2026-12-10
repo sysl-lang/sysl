@@ -2,7 +2,7 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{is_file, make_dir_all, make_temp_dir, read_text, symlink, write_text}
+import sysl.fs.{current_dir, is_file, make_dir_all, make_temp_dir, read_text, set_current_dir, symlink, write_text}
 import sysl.text.{join, Search, split}
 
 // `sysl fix print-to-println` (`fix.sysl`, `fix_print.sysl`): which `print`s are calls of the built-in,
@@ -19,6 +19,11 @@ private fpl_fix(name: string, t: string) -> FileFix = fix_print_text(name, fpl(t
 
 private fpl_text(name: string, t: string) -> string = fpl_fix(name, t).text
 
+// The migration run with `--in-literals`, which rewrites the programs a test's literals hold.
+private fpl_lit(name: string, t: string) -> FileFix = fix_print_text(name, fpl(t), true)
+
+private fpl_lit_text(name: string, t: string) -> string = fpl_lit(name, t).text
+
 // A test file holding `body`, three lines below its head.
 private fpl_tests(body: string) -> string = "module m\n@tests\n\n" + body
 
@@ -30,6 +35,17 @@ private fpl_skips(f: FileFix) -> string
 
     join(out.view(), "\n")
 end fpl_skips
+
+// Every site a file's fix listed, of all three kinds, one per line.
+private fpl_sites(f: FileFix) -> string
+    var out: Buf[string] = buf()
+
+    for s in f.fallback.view() do out.push(s"${s.line}: fallback: ${s.why}")
+    for s in f.skipped.view() do out.push(s"${s.line}: skipped: ${s.why}")
+    for s in f.review.view() do out.push(s"${s.line}: review: ${s.why}")
+
+    join(out.view(), "\n")
+end fpl_sites
 
 // -- a .sysl file's own calls ------------------------------------------------------------------------
 
@@ -64,7 +80,7 @@ fpl_comments_and_strings()
 fpl_nested_string()
     val t = fpl_tests("p() = \"PRT(\\\"PRT(1)\\\")\\n\"\n")
 
-    assert_eq(fpl_text("tests_x.sysl", t), fpl(fpl_tests("p() = \"PRTln(\\\"PRT(1)\\\")\\n\"\n")))
+    assert_eq(fpl_lit_text("tests_x.sysl", t), fpl(fpl_tests("p() = \"PRTln(\\\"PRT(1)\\\")\\n\"\n")))
 
 // -- what stops a rewrite --------------------------------------------------------------------------
 
@@ -96,7 +112,7 @@ fpl_calls_not_declarations()
     // A test's replacement text: a call, then the program's next line indented under it.
     val t = fpl_tests("r() = replace_all(m, \"PRT(d(3))\", \"PRT(d(3))\\n    PRT(e(4))\")\n")
 
-    assert_eq(fpl_text("t.sysl", t),
+    assert_eq(fpl_lit_text("t.sysl", t),
               fpl(fpl_tests("r() = replace_all(m, \"PRTln(d(3))\", \"PRTln(d(3))\\n    PRTln(e(4))\")\n")))
 
 @test("a parameter, a local, a closure parameter and a pattern binding named print block the rewrite")
@@ -161,10 +177,10 @@ fpl_embedded()
 
     val want = "@test(\"x\")\nt()\n    assert_eq(ran(\"main()\\n    PRTln(1)\\n\"), \"1\\n\")\n"
 
-    assert_eq(fpl_text("tests_x.sysl", fpl_tests(host)), fpl(fpl_tests(want)))
+    assert_eq(fpl_lit_text("tests_x.sysl", fpl_tests(host)), fpl(fpl_tests(want)))
 
     // A file holding a `@test` function is a test file without an `@tests` line.
-    assert_eq(fpl_text("tests_x.sysl", "module m\n\n" + host), fpl("module m\n\n" + want))
+    assert_eq(fpl_lit_text("tests_x.sysl", "module m\n\n" + host), fpl("module m\n\n" + want))
 
 // The `rfc` test's shape: one literal declares the program's own `print`, the next calls it.
 @test("a program glued from literals that declares its own print in one keeps the calls in the others")
@@ -192,15 +208,16 @@ fpl_chain_ends()
     val want = "@test(\"x\")\nt()\n    check(\"PRT(n: int) -> int = n\\n\", \"main()\\n    PRTln(1)\\n\")\n" +
                "    check(\"PRT(n: int) -> int = n\\n\" + name + \"main()\\n    PRTln(2)\\n\")\n"
 
-    assert_eq(fpl_text("tests_x.sysl", fpl_tests(host)), fpl(fpl_tests(want)))
+    assert_eq(fpl_lit_text("tests_x.sysl", fpl_tests(host)), fpl(fpl_tests(want)))
 
 @test("a one-statement program in a test's literal is a program; in a program's own source it is reported")
 fpl_one_statement()
     val body = "val P = \"PRT(\\\"hi\\\")\\n\"\n"
 
-    assert_eq(fpl_text("tests_x.sysl", fpl_tests(body)), fpl(fpl_tests("val P = \"PRTln(\\\"hi\\\")\\n\"\n")))
+    assert_eq(fpl_lit_text("tests_x.sysl", fpl_tests(body)), fpl(fpl_tests("val P = \"PRTln(\\\"hi\\\")\\n\"\n")))
 
-    val f = fpl_fix("init.sysl", body)
+    // The flag reaches a test's literals only: a program's own source is reported still.
+    val f = fpl_lit("init.sysl", body)
 
     assert_eq(f.text, fpl(body))
     assert(f.skipped.len() == 1 && f.skipped[0].why.contains("own source"), fpl_skips(f))
@@ -209,14 +226,14 @@ fpl_one_statement()
 fpl_text_block()
     val host = "p() -> string = raw\"\"\"\n    main()\n        PRT(1)\n    \"\"\"\n"
 
-    assert_eq(fpl_text("t.sysl", fpl_tests(host)),
+    assert_eq(fpl_lit_text("t.sysl", fpl_tests(host)),
               fpl(fpl_tests("p() -> string = raw\"\"\"\n    main()\n        PRTln(1)\n    \"\"\"\n")))
 
 @test("an interpolated literal's holes are the host's: a print in a hole is not the program's")
 fpl_holes()
     val host = "p(PRT_name: string) -> string = s\"${PRT_name}\\nPRT(${1})\\n\"\n"
 
-    assert_eq(fpl_text("t.sysl", fpl_tests(host)),
+    assert_eq(fpl_lit_text("t.sysl", fpl_tests(host)),
               fpl(fpl_tests("p(PRT_name: string) -> string = s\"${PRT_name}\\nPRTln(${1})\\n\"\n")))
 
 // The `impl_diag_followups` shape: a hole holding lines of members, the call written straight after
@@ -224,7 +241,7 @@ fpl_holes()
 @test("a hole written straight before a call does not glue to its name")
 fpl_hole_before_call()
     val host = "p(members: string) -> string = s\"struct X\\n${members}PRT(1)\\n\"\n"
-    val f = fpl_fix("t.sysl", fpl_tests(host))
+    val f = fpl_lit("t.sysl", fpl_tests(host))
 
     assert_eq(f.text, fpl(fpl_tests("p(members: string) -> string = s\"struct X\\n${members}PRTln(1)\\n\"\n")))
     assert_eq(f.rewritten, 1)
@@ -232,14 +249,14 @@ fpl_hole_before_call()
     // Inside a line, the hole is a name of its own as well.
     val mid = "p(v: string) -> string = s\"main()\\n    val y = ${v}\\n    f(${v}PRT(2))\\n\"\n"
 
-    assert_eq(fpl_text("t.sysl", fpl_tests(mid)),
+    assert_eq(fpl_lit_text("t.sysl", fpl_tests(mid)),
               fpl(fpl_tests("p(v: string) -> string = s\"main()\\n    val y = ${v}\\n    f(${v}PRTln(2))\\n\"\n")))
 end fpl_hole_before_call
 
 @test("holes inside a call's arguments, alone or side by side, leave the call a call")
 fpl_hole_in_arguments()
     val host = "p(a: string, b: string) -> string = s\"main()\\n    PRT(${a}, ${b})\\n    PRT(${a}${b}x)\\n\"\n"
-    val f = fpl_fix("t.sysl", fpl_tests(host))
+    val f = fpl_lit("t.sysl", fpl_tests(host))
 
     assert_eq(f.text, fpl(fpl_tests("p(a: string, b: string) -> string = s\"main()\\n    PRTln(${a}, ${b})\\n    PRTln(${a}${b}x)\\n\"\n")))
     assert_eq(f.rewritten, 2)
@@ -249,7 +266,7 @@ fpl_hole_in_arguments()
 @test("a hole holding an interpolated literal: the inner call is the host's, the outer one is rewritten")
 fpl_nested_hole()
     val host = "p(x: string) -> string = s\"${s\"${x}PRT(1)\"}PRT(2)\\n\"\n"
-    val f = fpl_fix("t.sysl", fpl_tests(host))
+    val f = fpl_lit("t.sysl", fpl_tests(host))
 
     assert_eq(f.text, fpl(fpl_tests("p(x: string) -> string = s\"${s\"${x}PRT(1)\"}PRTln(2)\\n\"\n")))
     assert_eq(f.rewritten, 1)
@@ -271,21 +288,43 @@ fpl_escaped_spelling()
     assert_eq(f.text, t)
     assert(f.skipped.len() == 1 && f.skipped[0].why.contains("cannot be placed"), fpl_skips(f))
 
-@test("a deliberately broken program is rewritten by its tokens and each site listed as a fallback")
+@test("a deliberately broken program is rewritten by its tokens with --in-literals, each site a fallback")
 fpl_broken_program()
-    val f = fpl_fix("t.sysl", fpl_tests("p() -> string = \"main()\\n    PRT(1 2)\\n    PRT(2)\\n\"\n"))
+    val t = fpl_tests("p() -> string = \"main()\\n    PRT(1 2)\\n    PRT(2)\\n\"\n")
+    val f = fpl_lit("t.sysl", t)
 
     assert_eq(f.text, fpl(fpl_tests("p() -> string = \"main()\\n    PRTln(1 2)\\n    PRTln(2)\\n\"\n")))
     assert_eq(f.fallback.len(), 2)
-    assert(f.fallback[0].why.contains("does not parse"), f.fallback[0].why)
+    assert(f.fallback[0].why.contains("does not parse"), fpl_sites(f))
+
+    // Unasked, it is one review line like any other literal.
+    val plain = fpl_fix("t.sysl", t)
+
+    assert_eq(plain.text, fpl(t))
+    assert(plain.fallback.is_empty() && plain.review.len() == 1 && plain.review[0].line == 4, fpl_sites(plain))
+
+    // A whole file that does not parse is sysl by where it is: rewritten, each site a fallback.
+    val g = fpl_fix("a.sysl", "main()\n    PRT(1 2)\n")
+
+    assert_eq(g.text, fpl("main()\n    PRTln(1 2)\n"))
+    assert(g.fallback.len() == 1 && g.fallback[0].why.contains("does not parse"), fpl_sites(g))
+
+    // A fence's fragment is read line by line, and rewritten as a fallback.
+    val page = fpl_fix("p.md", "```sysl\n        PRT(a)\n\n    PRT(b)\n\nrun()\n```\n")
+
+    assert_eq(page.text, fpl("```sysl\n        PRTln(a)\n\n    PRTln(b)\n\nrun()\n```\n"))
+    assert(page.fallback.len() == 2 && page.fallback[0].why.contains("fragment"), fpl_sites(page))
+end fpl_broken_program
 
 @test("a fragment whose indentation no file could have is read line by line, as a fallback")
 fpl_fragment()
-    val f = fpl_fix("t.sysl", fpl_tests("p() -> string = \"        PRT(a)\\n\\n    PRT(b)\\n\\nrun()\\n\"\n"))
+    val t = fpl_tests("p() -> string = \"        PRT(a)\\n\\n    PRT(b)\\n\\nrun()\\n\"\n")
+    val f = fpl_lit("t.sysl", t)
 
     assert_eq(f.text, fpl(fpl_tests("p() -> string = \"        PRTln(a)\\n\\n    PRTln(b)\\n\\nrun()\\n\"\n")))
     assert_eq(f.fallback.len(), 2)
-    assert(f.fallback[0].why.contains("fragment"), f.fallback[0].why)
+    assert(f.fallback[0].why.contains("fragment"), fpl_sites(f))
+    assert_eq(fpl_fix("t.sysl", t).text, fpl(t))
 
 @test("a literal holding a program that will not lex is reported, not changed")
 fpl_unlexable()
@@ -297,12 +336,108 @@ fpl_unlexable()
 
 @test("a literal naming print beside a rewritten program is listed for review")
 fpl_review()
-    val f = fpl_fix("t.sysl", fpl_tests("a() = pf(\"PRT(1)\\n\")\nb() = \"(call PRT 1)\"\n"))
+    val f = fpl_lit("t.sysl", fpl_tests("a() = pf(\"PRT(1)\\n\")\nb() = \"(call PRT 1)\"\n"))
 
     assert_eq(f.rewritten, 1)
     assert_eq(f.review.len(), 1)
     assert_eq(f.review[0].line, 5)
-    assert(fpl_fix("t.sysl", fpl_tests("b() = \"(call PRT 1)\"\n")).review.is_empty())
+    assert(fpl_lit("t.sysl", fpl_tests("b() = \"(call PRT 1)\"\n")).review.is_empty())
+
+    // Without --in-literals no program was rewritten, so the mention is not listed; the program is.
+    val plain = fpl_fix("t.sysl", fpl_tests("a() = pf(\"PRT(1)\\n\")\nb() = \"(call PRT 1)\"\n"))
+
+    assert_eq(plain.rewritten, 0)
+    assert(plain.review.len() == 1 && plain.review[0].line == 4, fpl_sites(plain))
+end fpl_review
+
+// -- literals: rewritten only with --in-literals ------------------------------------------------------
+
+// The ogol shape: a Logo program that is sysl as well, so nothing in its text says which it is.
+@test("a Logo program in a test's literal is listed for review by default and rewritten with --in-literals")
+fpl_logo_literal()
+    val t = fpl_tests("@test(\"x\")\nt()\n    assert_eq(printed(\"PRT (2 + 3) * 4\"), \"20\")\n")
+    val f = fpl_fix("tests_x.sysl", t)
+
+    assert_eq(f.text, fpl(t))
+    assert_eq(f.rewritten, 0)
+    assert(f.skipped.is_empty() && f.fallback.is_empty(), fpl_sites(f))
+    assert_eq(f.review.len(), 1)
+    assert_eq(f.review[0].line, 6)
+    assert(f.review[0].why.contains("1 call of") && f.review[0].why.contains("--in-literals"), fpl_sites(f))
+
+    val lit = fpl_lit("tests_x.sysl", t)
+
+    assert_eq(lit.text, fpl(fpl_tests("@test(\"x\")\nt()\n    assert_eq(printed(\"PRTln (2 + 3) * 4\"), \"20\")\n")))
+    assert_eq(lit.rewritten, 1)
+    assert(lit.review.is_empty() && lit.skipped.is_empty(), fpl_sites(lit))
+
+    // One review line per literal, however many calls it holds.
+    val two = fpl_fix("tests_x.sysl", fpl_tests("p() = \"main()\\n    PRT(1)\\n    PRT(2)\\n\"\n"))
+
+    assert(two.review.len() == 1 && two.review[0].why.contains("2 calls of"), fpl_sites(two))
+end fpl_logo_literal
+
+// The nex shape: a program in another language, reviewed unless asked for, and the tree it expects,
+// whose `val` sits inside the brackets of an s-expression and makes no program of it.
+@test("a nex program is reviewed by default; its expected s-expression is never changed")
+fpl_nex_literal()
+    val sexp = "(def main () void (block (val a#0:real32<m> 1.0) (PRT (s a#0 \\\" m\\\"))))"
+    val t = fpl_tests("@test(\"x\")\nt()\n    assert_eq(elaborated(\"def main() = PRT(90.0<deg> + 0.5<rad>)\\n\"),\n" +
+                      s"        \"$sexp\")\n")
+    val f = fpl_fix("tests_x.sysl", t)
+
+    assert_eq(f.text, fpl(t))
+    assert_eq(f.rewritten, 0)
+    assert(f.review.len() == 1 && f.review[0].line == 6, fpl_sites(f))
+    assert(f.skipped.len() == 1 && f.skipped[0].line == 7 && f.skipped[0].why.contains("does not read as a program"),
+           fpl_sites(f))
+
+    // Asked for, the program moves (as text that does not parse as sysl); the tree does not.
+    val lit = fpl_lit("tests_x.sysl", t)
+
+    assert_eq(lit.rewritten, 1)
+    assert(lit.text.contains(fpl("= PRTln(90.0")) && lit.text.contains(fpl(sexp)), lit.text)
+    assert(lit.skipped.len() == 1 && lit.skipped[0].line == 7, fpl_sites(lit))
+
+    // The same words outside any bracket still make a program of a one-line literal.
+    assert_eq(fpl_lit_text("tests_x.sysl", fpl_tests("p() = \"val a = f(PRT(1))\\n\"\n")),
+              fpl(fpl_tests("p() = \"val a = f(PRTln(1))\\n\"\n")))
+
+    // A bracketed tree with a word outside its brackets is not a tree: `if` here heads the text.
+    assert_eq(fpl_lit_text("tests_x.sysl", fpl_tests("p() = \"if (x) then (PRT(1))\\n\"\n")),
+              fpl(fpl_tests("p() = \"if (x) then (PRTln(1))\\n\"\n")))
+end fpl_nex_literal
+
+@test("a + chain of literals is reviewed by default and rewritten with --in-literals")
+fpl_chain_literal()
+    val host = "@test(\"x\")\nt()\n    assert_eq(ran(\"main()\\n\" +\n                  \"    PRT(1)\\n\"), \"1\\n\")\n"
+    val f = fpl_fix("tests_x.sysl", fpl_tests(host))
+
+    assert_eq(f.text, fpl(fpl_tests(host)))
+    assert(f.review.len() == 1 && f.review[0].line == 7, fpl_sites(f))
+
+    val want = "@test(\"x\")\nt()\n    assert_eq(ran(\"main()\\n\" +\n                  \"    PRTln(1)\\n\"), \"1\\n\")\n"
+
+    assert_eq(fpl_lit_text("tests_x.sysl", fpl_tests(host)), fpl(fpl_tests(want)))
+
+    // A chain declaring its own print is skipped either way, never listed for review.
+    val own = "@test(\"x\")\nt()\n    assert_eq(ran(\"PRT(n: int) -> int = n\\n\" + \"m.say(PRT(4))\\n\"), \"4\\n\")\n"
+    val g = fpl_fix("tests_x.sysl", fpl_tests(own))
+
+    assert(g.review.is_empty() && g.skipped.len() == 1, fpl_sites(g))
+end fpl_chain_literal
+
+@test("without --in-literals a test file's own calls and a page's fences are still rewritten")
+fpl_code_by_default()
+    val t = fpl_tests("@test(\"x\")\nt()\n    PRT(1)\n    check(\"PRT(2)\\n\")\n")
+    val f = fpl_fix("tests_x.sysl", t)
+
+    assert_eq(f.text, fpl(fpl_tests("@test(\"x\")\nt()\n    PRTln(1)\n    check(\"PRT(2)\\n\")\n")))
+    assert_eq(f.rewritten, 1)
+    assert(f.review.len() == 1 && f.review[0].line == 7, fpl_sites(f))
+
+    assert_eq(fpl_text("p.md", "```sysl\nPRT(1)\n```\n"), fpl("```sysl\nPRTln(1)\n```\n"))
+end fpl_code_by_default
 
 // -- a page's fences ---------------------------------------------------------------------------------
 
@@ -378,12 +513,13 @@ fpl_idempotent()
                  ("p.md", "```sysl\nPRT(1)\n```\n")]
 
     for c in cases
-        val once = fpl_text(c.0, c.1)
-        val twice = fix_print_text(c.0, once)
+        val once = fpl_lit_text(c.0, c.1)
+        val twice = fix_print_text(c.0, once, true)
 
         assert(once != fpl(c.1), once)
         assert_eq(twice.text, once)
         assert_eq(twice.rewritten, 0)
+        assert(twice.review.is_empty(), c.0)
     end for
 
 @test("edits arriving out of order are made in order, and a replacement takes the bytes it covers")
@@ -440,6 +576,74 @@ fpl_command()
     assert_eq(fpl_cli(["sysl", "fix", "print-to-println", s"$root/gen/g.sysl"]).0, Fine)
     assert_eq(read_text(s"$root/gen/g.sysl").unwrap(), fpl("PRTln(4)\n"))
 end fpl_command
+
+@test("--check passes over literals it only reports, and fails over them with --in-literals")
+fpl_check_literals()
+    val root = make_temp_dir("sysl-fix-").unwrap()
+    val body = fpl(fpl_tests("@test(\"x\")\nt()\n    assert_eq(printed(\"PRT (2 + 3) * 4\"), \"20\")\n"))
+
+    write_text(s"$root/tests_x.sysl", body).unwrap()
+
+    val checked = fpl_cli(["sysl", "fix", "print-to-println", "--check", root])
+
+    assert_eq(checked.0, Fine)
+    assert(checked.1.contains("tests_x.sysl:6: review: the literal reads as a program") &&
+           checked.1.contains("1 files read, 0 would change, 0 sites rewritten") && checked.1.contains("1 to review"),
+           checked.1)
+
+    val flagged = fpl_cli(["sysl", "fix", "print-to-println", "--check", "--in-literals", root])
+
+    assert_eq(flagged.0, Failed)
+    assert(flagged.1.contains("1 would change, 1 sites rewritten") && flagged.1.contains("0 to review"), flagged.1)
+    assert_eq(read_text(s"$root/tests_x.sysl").unwrap(), body)
+
+    // Without --check the default run writes nothing to a literal; the flag's run does.
+    assert_eq(fpl_cli(["sysl", "fix", "print-to-println", root]).0, Fine)
+    assert_eq(read_text(s"$root/tests_x.sysl").unwrap(), body)
+    assert_eq(fpl_cli(["sysl", "fix", "print-to-println", "--in-literals", root]).0, Fine)
+    assert(read_text(s"$root/tests_x.sysl").unwrap().contains(fpl("PRTln (2 + 3)")))
+end fpl_check_literals
+
+// The ogol shape: `--skip sh/x/tests.sysl .` walked `./sh/...` and compared it with `sh/...`.
+@test("--skip names a file or directory however it is spelled, under any root")
+fpl_skip_spellings()
+    // The temporary directory as made (`/var/…` on macOS), while the working directory set to it reads
+    // back resolved (`/private/var/…`): an absolute skip and a walked relative path differ in spelling.
+    val root = make_temp_dir("sysl-fix-").unwrap()
+
+    make_dir_all(s"$root/sh/a").unwrap()
+    make_dir_all(s"$root/gen").unwrap()
+
+    val here = current_dir().unwrap()
+
+    set_current_dir(root).unwrap()
+
+    // Each case: the skip as spelled, the root walked, and which of the files t, u and g stay unchanged
+    // (a root of `sh` never reaches g).
+    val cases = [("sh/a/t.sysl", ".", "t"), ("./sh/a/t.sysl", ".", "t"), (s"$root/sh/a/t.sysl", ".", "t"),
+                 ("gen", ".", "g"), ("./gen/", ".", "g"), ("gen//", "./", "g"), (s"$root/gen/", ".", "g"),
+                 ("sh/a", "sh", "tg"), ("./sh/a/", "./sh/", "tg"), (s"$root/sh/a/t.sysl", "sh", "tg"),
+                 ("sh/a/../../gen", ".", "g"), ("sh", ".", "tu"), ("missing", ".", "")]
+
+    for c in cases
+        write_text("sh/a/t.sysl", fpl("PRT(1)\n")).unwrap()
+        write_text("sh/u.sysl", fpl("PRT(2)\n")).unwrap()
+        write_text("gen/g.sysl", fpl("PRT(3)\n")).unwrap()
+
+        val ran = fpl_cli(["sysl", "fix", "print-to-println", "--skip", c.0, c.1])
+        val t_kept = read_text("sh/a/t.sysl").unwrap() == fpl("PRT(1)\n")
+        val u_kept = read_text("sh/u.sysl").unwrap() == fpl("PRT(2)\n")
+        val g_kept = read_text("gen/g.sysl").unwrap() == fpl("PRT(3)\n")
+        val case_text = s"--skip ${c.0} ${c.1}: ${ran.1}"
+
+        assert_eq(ran.0, Fine)
+        assert(t_kept == c.2.contains("t"), case_text)
+        assert(u_kept == c.2.contains("u"), case_text)
+        assert(g_kept == c.2.contains("g"), case_text)
+    end for
+
+    set_current_dir(here).unwrap()
+end fpl_skip_spellings
 
 @test("an unknown migration, no path, a missing path and no migration at all are told apart")
 fpl_command_mistakes()

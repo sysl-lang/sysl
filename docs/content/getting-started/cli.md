@@ -1048,36 +1048,46 @@ sysl fix print-to-println: 9 files read, 2 changed, 15 sites rewritten (0 in tex
 ```
 
 Each path is a file or a directory. A directory is searched for `.sysl`, `.lsysl` and `.md` files, leaving out
-hidden directories and symbolic links. `--skip <path>` leaves out a path and everything under it.
-`--check` writes nothing and fails if anything would change, which suits CI and a dry run. Run the
+hidden directories and symbolic links. `--skip <path>` leaves out a path and everything under it;
+`./tests`, `tests`, `tests/` and the absolute path all name the same directory.
+`--check` writes nothing and fails if anything would change, which suits CI and a dry run. A site
+only listed for review changes nothing, so it does not fail a check. Run the
 command twice and the second run changes nothing. Between the edits, every byte of a file stays as
 it was, including line endings, tabs, trailing blanks and a missing final newline. `sysl fix` with
 no migration lists the migrations.
 
 **`print-to-println`** turns every call of the built-in `print` into `println`, the name 0.19
 gives it; from 0.19.0 a call of `print` is refused, and the refusal names this migration. It finds calls with the compiler's own lexer, so it leaves alone a `print` in a comment,
-in a string, after a dot (`x.print(…)`), as a field, and `prints(`. It looks at four kinds of text:
+in a string, after a dot (`x.print(…)`), as a field, and `prints(`. It rewrites three kinds of text:
 
 - a `.sysl` file;
 - the program a literate `.lsysl` source holds, and its fenced illustrations;
-- the string literals of a test file (one with an `@tests` line or a `@test` function) that read as
-  a program, which is how a test embeds the programs it builds;
 - the ```` ```sysl ```` fences of a `.md` page.
+
+**A fourth kind, the string literals of a test file** (one with an `@tests` line or a `@test`
+function) that read as a program, is rewritten only with `--in-literals`. That is how a test embeds
+the programs it builds, but nothing in a literal says which language its program is in:
+`print (2 + 3) * 4` is Logo as well as sysl, and an interpreter's tests hold programs in the language
+it reads. Without the flag, each such literal is listed for review, once, with its line:
+
+```text
+tests/tests_run.sysl:12: review: the literal reads as a program with 1 call of 'print', left as it is: if that program is sysl, run again with --in-literals
+```
 
 The tool reports a site rather than rewriting it when:
 
 - the text declares, binds or imports its own `print`, or its own `println`, which the rewritten
   call would reach instead;
-- a literal does not read as a program, such as an expected output or a source line quoted in an
-  expected diagnostic;
+- a literal does not read as a program, such as an expected output, a source line quoted in an
+  expected diagnostic, or an s-expression whose declaration words all sit inside its brackets;
 - a literal is in a program's own source, where it may be text the program prints;
 - the text does not lex.
 
 Text that lexes but does not parse is still rewritten, and each site is listed as a `fallback`. A
-deliberately broken program in a test therefore still changes, and the list shows where to check
-it. A `review` line marks a literal that mentions `print` without calling it, in a file where a
-program was rewritten. Such a literal may be an expected parse tree or diagnostic that has to
-change too.
+deliberately broken program in a test therefore still changes under `--in-literals`, and the list
+shows where to check it. A `review` line also marks a literal that mentions `print` without calling
+it, in a file where a program was rewritten. Such a literal may be an expected parse tree or
+diagnostic that has to change too.
 
 ### `init`
 

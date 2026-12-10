@@ -1,7 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{entries, is_file, is_link, read_text, write_text}
+import sysl.fs.{canonicalize, entries, is_file, is_link, read_text, write_text}
 import sysl.text.{Search, str_builder}
 
 // `sysl fix <migration> [--check] [--skip <path>]… <path>…` -- a source change a release asks of
@@ -15,8 +15,11 @@ import sysl.text.{Search, str_builder}
 //
 // A path is a file or a directory; a directory is walked for `.sysl`, `.lsysl` and `.md` files, leaving out
 // hidden directories and symbolic links (a worktree's `CLAUDE.md` link is somebody else's file).
-// `--skip` leaves out a path and everything under it. `--check` writes nothing and fails if anything
-// would change -- the form a CI job, or a dry run, wants.
+// `--skip` leaves out a path and everything under it, however it is spelled (`./a`, `a/`, absolute).
+// `--check` writes nothing and fails if anything would change -- the form a CI job, or a dry run,
+// wants; a site only listed for review changes nothing, so it never fails a check.
+// `--in-literals` lets a migration change the programs held in a test's string literals, which it
+// otherwise only reports: no reading of a literal can say which language its program is in.
 
 // One edit to a text: the `len` bytes at `at` become `text`.
 struct TextEdit
@@ -61,10 +64,11 @@ end fix_migrations
 
 // One file through the named migration, which `fix_arguments` has already found among
 // `fix_migrations`. There is one so far.
-private migrate(migration: string, name: string, text: string) -> FileFix =
-    if migration == "print-to-println" then fix_print_text(name, text) else FileFix(text, 0, buf(), buf(), buf())
+private migrate(req: FixRequest, name: string, text: string) -> FileFix =
+    if req.migration == "print-to-println" then fix_print_text(name, text, req.in_literals)
+    else FileFix(text, 0, buf(), buf(), buf())
 
-fix_usage() -> string = "usage: sysl fix <migration> [--check] [--skip <path>]... <path>..."
+fix_usage() -> string = "usage: sysl fix <migration> [--check] [--in-literals] [--skip <path>]... <path>..."
 
 private fix_usage_with_list() -> string
     var b = str_builder()
@@ -81,22 +85,27 @@ end fix_usage_with_list
 private struct FixRequest
     migration: string
     check: bool
+    in_literals: bool
+
+    // Each skipped path as its `path_key`, which is how every path found is compared with it.
     skips: Buf[string]
     paths: Buf[string]
 
 private fix_arguments(args: []const string) -> Result[FixRequest, Buf[string]]
-    var req = FixRequest("", false, buf(), buf())
+    var req = FixRequest("", false, false, buf(), buf())
     var mistakes: Buf[string] = buf()
     var i: usize = 2
 
     while i < args.len
         if args[i] == "--check"
             req.check = true
+        else if args[i] == "--in-literals"
+            req.in_literals = true
         else if args[i] == "--skip"
             if i + 1 >= args.len
                 mistakes.push("'--skip' takes a path")
             else
-                req.skips.push(trimmed_dir(args[i + 1]))
+                req.skips.push(path_key(args[i + 1]))
                 i += 1
         else if args[i].starts_with("-")
             mistakes.push(s"unknown option '${args[i]}'")
@@ -160,7 +169,7 @@ fix_command(args: []const string, say: string -> unit, note: string -> unit) -> 
                 return Failed
             Ok(t) -> t
 
-        val fix = migrate(req.migration, f, text)
+        val fix = migrate(req, f, text)
 
         for s in fix.fallback.view() do say(s"$f:${s.line}: fallback: ${s.why}")
         for s in fix.skipped.view() do say(s"$f:${s.line}: skipped: ${s.why}")
@@ -197,8 +206,7 @@ end fix_command
 // Every `.sysl`, `.lsysl` and `.md` file under `dir`, in name order, leaving out hidden directories, symbolic
 // links and the skipped paths.
 private collect_fixable(dir: string, skips: Buf[string], out: *Buf[string])
-    for s in skips.view()
-        if s == dir then return
+    if skipped_path(dir, skips) then return
 
     val names = sort_names(entries(dir).unwrap_or(buf()))
 
@@ -211,13 +219,25 @@ private collect_fixable(dir: string, skips: Buf[string], out: *Buf[string])
 
         if is_directory(p) then
             collect_fixable(p, skips, out)
-        else if (is_sysl_file(name) || name.ends_with(".md")) && !skipped_file(p, skips) then
+        else if (is_sysl_file(name) || name.ends_with(".md")) && !skipped_path(p, skips) then
             out.push(p)
     end for
 end collect_fixable
 
-private skipped_file(p: string, skips: Buf[string]) -> bool
+// One spelling for every path naming the same place: the path the system resolves it to (`./a`,
+// `a/`, `/tmp/x` and `/private/tmp/x` alike), or, where nothing is there, the path made absolute.
+private path_key(p: string) -> string = canonicalize(p) match
+    Ok(real) -> real
+    Err(_) -> absolute_path(p)
+
+// Whether `p`, spelled as the walk spells it, is one of the skipped paths, each kept as its `path_key`.
+private skipped_path(p: string, skips: Buf[string]) -> bool
+    if skips.is_empty() then return false
+
+    val whole = path_key(p)
+
     for s in skips.view()
-        if s == p then return true
+        if s == whole then return true
 
     false
+end skipped_path

@@ -26,9 +26,16 @@ import sysl.text.{Search, from_utf8_unchecked, str_builder}
 // or `->`, and no call of `print` heading a statement -- is an expected output or an expression
 // quoted for a parser, and is reported rather than changed. So is a call in a literal of a
 // program's own source, which may be text the program prints (`print("print(x)")`): a template
-// there is moved by hand. A run of program text that lexes but does not parse is rewritten and each
-// site listed as a fallback, so a deliberately broken program in a test still moves with the rest
-// and is looked at; one whose indentation only a fragment could have is read line by line.
+// there is moved by hand.
+//
+// **A test's literal is rewritten only when the run asks for it** (`--in-literals`): an
+// interpreter's tests hold programs in the language it reads, and `print (2 + 3) * 4` is Logo as
+// much as sysl. Unasked, each literal that would change is listed once for review. A run of program
+// text that lexes but does not parse is rewritten and each site listed as a fallback, so a
+// deliberately broken program in a test, or one with a hole where its members go, still moves with
+// the rest and is looked at; one whose indentation only a fragment could have is read line by line.
+// A word that makes text read as a program counts only outside every bracket: an expected
+// s-expression, `(def f () (block (val x 1) (print x)))`, holds them all nested.
 
 // One call site the migration did not rewrite outright: the line it is on in the file, and why.
 struct FixSite
@@ -79,8 +86,9 @@ private enum NameUse
     Declares
 
 // The migration over one file, chosen by its name: a `.md` page's `sysl` fences, or a `.sysl` file
-// and the programs embedded in its literals. Any other file comes back unchanged.
-fix_print_text(name: string, text: string) -> FileFix
+// and the programs embedded in its literals, which `in_literals` rewrites rather than reports. Any
+// other file comes back unchanged.
+fix_print_text(name: string, text: string, in_literals: bool = false) -> FileFix
     var fix = FileFix(text, 0, buf(), buf(), buf())
     var edits: Buf[TextEdit] = buf()
 
@@ -89,7 +97,7 @@ fix_print_text(name: string, text: string) -> FileFix
     else if name.ends_with(LiterateExtension)
         fix_literate(name, text, &edits, &fix)
     else if name.ends_with(".sysl")
-        fix_sysl_file(text, &edits, &fix)
+        fix_sysl_file(text, in_literals, &edits, &fix)
     end if
 
     fix.text = apply_edits(text, edits.view())
@@ -97,7 +105,7 @@ fix_print_text(name: string, text: string) -> FileFix
 end fix_print_text
 
 // A `.sysl` file: its own calls, then each literal's.
-private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
+private fix_sysl_file(text: string, in_literals: bool, edits: *Buf[TextEdit], fix: *FileFix)
     val toks = lex(source_of("fix.sysl", text)) match
         Err(d) ->
             skip_textual(text, 0, text.bytes.len, s"the file does not lex: ${d.message}", fix)
@@ -124,7 +132,7 @@ private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
     for i in 0..<toks.len()
         toks[i].value match
             StrLit(value) ->
-                if fix_literal(text, toks[i].span, value, buf(), kind, edits, fix, chained[i]) == 0 &&
+                if fix_literal(text, toks[i].span, value, buf(), kind, edits, fix, chained[i], in_literals) == 0 &&
                    names_print(value)
                     mentions.push(toks[i].span.start)
             StrInterp(parts, exprs, _, starts, _, _) ->
@@ -136,7 +144,7 @@ private fix_sysl_file(text: string, edits: *Buf[TextEdit], fix: *FileFix)
 
                 val joined = with_holes(parts, exprs.len())
 
-                if fix_literal(text, toks[i].span, joined, holes, kind, edits, fix, chained[i]) == 0 &&
+                if fix_literal(text, toks[i].span, joined, holes, kind, edits, fix, chained[i], in_literals) == 0 &&
                    names_print(joined)
                     mentions.push(toks[i].span.start)
             _ -> ()
@@ -151,10 +159,10 @@ end fix_sysl_file
 
 // A literal whose value may be a program. Answers how many calls it holds, rewritten or not.
 private fix_literal(text: string, at: Span, value: string, holes: Buf[Span], kind: UnitKind,
-                    edits: *Buf[TextEdit], fix: *FileFix, chain_blocked: string) -> usize
+                    edits: *Buf[TextEdit], fix: *FileFix, chain_blocked: string, in_literals: bool) -> usize
     if !value.contains("print") then return 0
 
-    fix_unit(text, at.start, at.end, dedented(value), holes, kind, edits, fix, chain_blocked)
+    fix_unit(text, at.start, at.end, dedented(value), holes, kind, edits, fix, chain_blocked, in_literals)
 
 // The literal's value as the program sees it: a hole reads as a name.
 private literal_value(t: Tok) -> Option[string] = t match
@@ -353,7 +361,7 @@ end fix_fences
 //
 // Answers how many calls it found, rewritten or not.
 private fix_unit(text: string, from: usize, to: usize, view: string, holes: Buf[Span], kind: UnitKind,
-                 edits: *Buf[TextEdit], fix: *FileFix, chain_blocked: string = "") -> usize
+                 edits: *Buf[TextEdit], fix: *FileFix, chain_blocked: string = "", in_literals: bool = false) -> usize
     val literal = kind != Outright
 
     // A piece of a program -- a test's statements glued between other literals -- may have an
@@ -422,6 +430,16 @@ private fix_unit(text: string, from: usize, to: usize, view: string, holes: Buf[
         return places.len()
     end if
 
+    // **No reading of a literal's text can tell its language**: `print (2 + 3) * 4` is Logo and sysl
+    // alike, so a test's literal is rewritten only when the run asks for it.
+    if literal && !in_literals
+        val calls = if places.len() == 1 then "1 call" else s"${places.len()} calls"
+
+        fix.review.push(FixSite(line_of(text, from), s"the literal reads as a program with $calls of " +
+                                "'print', left as it is: if that program is sysl, run again with --in-literals"))
+        return places.len()
+    end if
+
     var fallback = ""
 
     if flattened then
@@ -463,6 +481,9 @@ private scan_print(view: string) -> Result[PrintScan, string]
     var blocked = ""
     var shaped = false
 
+    // How many brackets are open: a shape word inside one is a quoted tree's, not a program's.
+    var nesting: usize = 0
+
     // For each open block, whether it holds the members of a struct, a trait or an impl.
     var blocks: Buf[bool] = buf()
     var line_start: usize = 0
@@ -483,8 +504,13 @@ private scan_print(view: string) -> Result[PrintScan, string]
                 blocks.pop()
                 line_start = i + 1
             Keyword(w) ->
+                if w == "(" || w == "[" || w == "{" then
+                    nesting += 1
+                else if (w == ")" || w == "]" || w == "}") && nesting > 0 then
+                    nesting -= 1
+
                 if w == "struct" || w == "trait" || w == "impl" then line_opens_members = true
-                if shape_word(w) then shaped = true
+                if nesting == 0 && shape_word(w) then shaped = true
             QuotedIdent(n) ->
                 if (n == "print" || n == "println") && blocked == ""
                     blocked = s"the text names its own '$n' (line ${line_of(view, toks[i].span.start)})"
