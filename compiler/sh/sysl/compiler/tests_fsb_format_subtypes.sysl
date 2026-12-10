@@ -16,12 +16,14 @@ import sysl.text.replace_all
 // `within`, a fixed-point `within`, a `new` integer wider than 128 bits), crossed with the integer
 // conversions and flags (`d i u o x X b`, width, `0`, `-`, `+`, `#`), a width written as a hole, the
 // hole inside a generic body instantiated at a subtype, and the build mode (debug and release). Every
-// cell runs in both modes. The refusals that stay: a fixed-point or float subtype under an integer
-// conversion and a fixed-point subtype under `%s`.
+// cell runs in both modes. The refusals: a fixed-point or float subtype under an integer conversion,
+// and every scalar subtype with no `Display` of its own under `%s`, as its base is.
 //
 // Skipped: separate compilation and codegen units, since the conversion is chosen while typing the
 // hole and lowered as any integer's is; bare metal, since the renderer is the library's `format_int`
-// that `tests_ffx` and the board sweep already cross.
+// that `tests_ffx` and the board sweep already cross; a subtype narrowing a `new` type that overrides
+// `Display`, since such a subtype renders through its integer base's `Display` in a plain hole today
+// rather than through the override it narrows.
 
 // -- the harness ----------------------------------------------------------------------------------
 
@@ -81,9 +83,10 @@ private fsb_prints(text: string, expected: string)
 private fsb_refused(text: string, message: string)
     if !fsb_ready() then return
 
-    val said = fsb_ran(text, "--debug")
+    for flag in ["--debug", "--release"]
+        val said = fsb_ran(text, flag)
 
-    assert(said.contains(s"error: $message\n"), said)
+        assert(said.contains(s"error: $message\n"), said)
 
 // -- integer subtypes ----------------------------------------------------------------------------
 
@@ -192,6 +195,28 @@ fsb_fixed_subtype_refused()
 fsb_float_subtype_refused()
     fsb_refused("type Prob = f64 within 0.0..1.0\nprintln(f\"${Prob(0.5)}%x\")\n",
                 "format '%x' expects an integer, but the value has type Prob")
+
+// A subtype with no `Display` of its own is its base under `%s`, so it is refused as `%s` over `int`
+// or `f64` is; only an `override impl Display` gives it a rendering for `%s` to reach.
+@test("%s over a scalar subtype with no Display of its own is refused, as over its base")
+fsb_str_conversion_refused_on_a_scalar_subtype()
+    fsb_refused("var n = 1\nprintln(f\"${n}%s\")\n",
+                "format '%s' expects a string, but the value has type int")
+    fsb_refused("type Neg = int within -10..-5\nprintln(f\"${Neg(-7)}%s\")\n",
+                "format '%s' expects a string, but the value has type Neg")
+    fsb_refused("type Pct = u8 within 0..100\nprintln(f\"${Pct(42)}%5s\")\n",
+                "format '%5s' expects a string, but the value has type Pct")
+    fsb_refused("type Even = int where value % 2 == 0\nprintln(f\"${Even(4)}%s\")\n",
+                "format '%s' expects a string, but the value has type Even")
+    fsb_refused("type Id = new int\nprintln(f\"${Id(3)}%s\")\n",
+                "format '%s' expects a string, but the value has type Id")
+    fsb_refused("type Slot = new u8 within 0..<8\nprintln(f\"${Slot(3)}%-4s\")\n",
+                "format '%-4s' expects a string, but the value has type Slot")
+    fsb_refused("type Pct = u8 within 0..100\ntype Mid = Pct within 10..50\nprintln(f\"${Mid(20)}%s\")\n",
+                "format '%s' expects a string, but the value has type Mid")
+    fsb_refused("type Prob = f64 within 0.0..1.0\nprintln(f\"${Prob(0.5)}%s\")\n",
+                "format '%s' expects a string, but the value has type Prob")
+end fsb_str_conversion_refused_on_a_scalar_subtype
 
 @test("an integer subtype is refused a float conversion")
 fsb_int_subtype_refused_a_float_conversion()

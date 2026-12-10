@@ -968,7 +968,8 @@ conversion and one over a float or a [fixed-point](/reference/fixed-point/) type
 conversion. The number rendered is the base value, read at the base's width — `%x` of an `i8`
 subtype is two digits, as `%x` of an `i8` is. A `new` type that
 [overrides its `Display`](/reference/errors/#except-rendering-which-a-derivation-may-replace) keeps
-it for a plain hole and for `%s`; a numeric conversion is the request for the number itself.
+it for a plain hole and for `%s`; a numeric conversion is the request for the number itself. A
+subtype with no `Display` of its own is its base under `%s` too, and refused there as the base is.
 
 ```sysl
 type Off = i8 within -50..50
@@ -988,6 +989,16 @@ println(f"[$s] [${s}%5s] [${s}%5d] [${s}%x]")
 ```output
 [-006] [fa] [00042] [0.250]
 [#42] [  #42] [   42] [2a]
+```
+
+```sysl
+type Pct = u8 within 0..100
+
+println(f"${Pct(42)}%s")
+```
+
+```error
+format '%s' expects a string, but the value has type Pct
 ```
 
 ```sysl
