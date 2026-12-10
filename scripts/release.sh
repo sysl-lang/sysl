@@ -373,8 +373,8 @@ version_check() {
 
 hello() {
     mkdir -p $work/hello || return 1
-    print -r -- 'print("Hello, sysl!")
-print(6 * 7)' > $work/hello/hello.sysl
+    print -r -- 'println("Hello, sysl!")
+println(6 * 7)' > $work/hello/hello.sysl
 
     heavy $work/hello env -u SYSL_LIB $prefix/bin/sysl build hello.sysl -o hello || return 1
     local said
