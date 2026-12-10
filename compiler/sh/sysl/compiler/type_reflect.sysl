@@ -955,27 +955,37 @@ end partial_projection
 target_projection(a: &Analysis, scope: Scope, span: Span, subject: Type) -> Type
     if subject == Unknown then return Unknown
 
+    val found = target_of(a, subject)
+
+    if found.is_some() then return found.unwrap()
+
+    val shown = type_show(subject)
+
+    a.fault(scope, span, s"'$shown' is ${kind_phrase(subject)}, which points at nothing, so " +
+            s"'$shown::Target' names no type — 'Target' is what a reference, a pointer, a weak " +
+            "reference or a slice points at")
+    Unknown
+end target_projection
+
+// What `subject::Target` answers, or `None` where it points at nothing. `generic.sysl`'s `projected`
+// asks it too, so an `impl` whose associated type is written `P::Target` names what `P` points at
+// once `P` is known.
+target_of(a: &Analysis, subject: Type) -> Option[Type]
     val declared = assoc_type_opt(a, subject, "Target")
 
-    if declared.is_some() then return declared.unwrap()
+    if declared.is_some() then return declared
 
     subject match
-        Abstract(n, _) -> return Abstract(s"$n::Target", buf())
+        Abstract(n, _) -> return Some(Abstract(s"$n::Target", buf()))
         _ -> ()
 
     underlying(subject) match
-        Ref(inner, _, _) -> *inner
-        Ptr(inner, _, _) -> *inner
-        Weak(inner) -> *inner
-        Slice(elem, _) -> *elem
-        _ ->
-            val shown = type_show(subject)
-
-            a.fault(scope, span, s"'$shown' is ${kind_phrase(subject)}, which points at nothing, so " +
-                    s"'$shown::Target' names no type — 'Target' is what a reference, a pointer, a weak " +
-                    "reference or a slice points at")
-            Unknown
-end target_projection
+        Ref(inner, _, _) -> Some(*inner)
+        Ptr(inner, _, _) -> Some(*inner)
+        Weak(inner) -> Some(*inner)
+        Slice(elem, _) -> Some(*elem)
+        _ -> None
+end target_of
 
 // `T::Base` written where a type is, with `T` worked out: **the type `T` is built on, followed to the
 // root**. A constrained subtype (`int within -50..50`), a `new` type, a measured `c type` and an

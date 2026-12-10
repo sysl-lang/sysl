@@ -1817,7 +1817,7 @@ trait IndexSet[I, E]
 ### `Integer`
 
 ```sysl
-trait Integer: Div + Rem + Ord + Eq + Sub + Mul
+trait Integer: Add + Div + Rem + Ord + Eq + Sub + Mul
 ```
 
 The integers, which are the family that is **open**: `i5` and `u24` are types a program may
@@ -1833,6 +1833,9 @@ number apart. Chunked decimal conversion multiplies in two places -- computing t
 and recovering a remainder as `rest - q * chunk` -- and every integer type has `Mul` at every
 width, so nothing is excluded by asking for it and the compiler supplies the membership either
 way.
+**`Add` joined it for walking a range**, on the same terms: `Range`'s `Iterate` steps its cursor
+in the type's base, `T::Base`, which a body knows only as an `Integer`, and every integer, every
+subtype and every `new` type adds.
 
 ### `Iterable`
 
@@ -2252,12 +2255,13 @@ impl[I: Back, F: Fn1[I::Item, U], U] Back for MapIter[I, F, U]
 ### Back for Range[T]
 
 ```sysl
-impl[T: Integer + Add + One] Back for Range[T]
+impl[T: Integer] Back for Range[T]
 ```
 
 Walking one from the top end, with the same care at the bottom: the element equal to `lo` of an
-inclusive range clears `inclusive` rather than stepping `hi` below it, so `0..=0u8` never steps
-under zero. A half-open range's `hi` is past the last element, so it steps down before answering.
+inclusive range clears `inclusive` rather than stepping `hi` below it, so `0..0u8` never steps
+under zero. A half-open range's `hi` is past the last element, so it steps down before answering;
+it is one of the type's values, being written as one, and the step lands on `lo` at the lowest.
 
 ### Back for RevIter[I]
 
@@ -2891,21 +2895,23 @@ impl[I: Iterate[Item = T], T] Iterate for PeekableIter[I, T]
 ### Iterate for Range[T]
 
 ```sysl
-impl[T: Integer + Add + One] Iterate for Range[T]
+impl[T: Integer] Iterate for Range[T]
 ```
 
 Walking one, which is what makes a range value worth having.
 
-**`Integer` does not imply `Add`, which is why the bound reads as long as it does.** The trait is
-declared `Integer: Div + Rem + Ord + Eq + Sub + Mul` — the list `Display`'s blanket body happens to
-use — so a body bounded by it may divide an integer and may not add one. `Add` and `One` are named
-here for that reason rather than for anything about ranges.
+**Every integer walks, a subtype and a `new` type included, and the step is taken in the base.**
+`Neg(-9)..Neg(-7)` over `type Neg = int within -10..-5` is a range of `Neg`s, so each element is a
+`Neg`; but a subtype has no `T.one()` (`One` would promise a value its range need not hold), and its
+own arithmetic checks its range at every step. So the cursor steps as `T::Base` and comes back as a
+`T`, which is always in range: it only ever moves to a value between the two ends.
 
 **The inclusive end is cleared rather than stepped past**, which is the whole subtlety here. The
 obvious spelling advances `lo` after yielding and tests `lo > hi`; at `0..255u8` that advance
 wraps to zero and the walk starts again, because there is no `u8` one greater than the last one.
 So on yielding the element equal to `hi` this clears `inclusive` and leaves `lo` where it is: the
-half-open test then stops the next call, and nothing is ever incremented past the end.
+half-open test then stops the next call, and nothing is ever incremented past the end — which is
+also what keeps `Neg(-6)..Neg(-5)` from making the `-4` that is no `Neg`.
 
 ### Iterate for RevIter[I]
 

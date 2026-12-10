@@ -1632,7 +1632,8 @@ private counted_for(cx: &Analyzer, span: Span, label: Option[string], name: stri
     val telse = else_body.map(b -> type_value_block(cx, b, expected, discarded))
     val ty = loop_result_type(cx, span, ctx, telse)
 
-    checked_loop(ctx, span, TExpr(span, TFor(u, vty, tlo, thi, inclusive, tb, telse, ty)))
+    checked_loop(ctx, span, TExpr(span, TFor(u, counter_of(vty), tlo, thi, inclusive, tb, telse,
+                                             ty)))
 end counted_for
 
 // `for x in c` where `c` is a **cursor** -- a value whose type implements `Iterate`.
@@ -1974,12 +1975,38 @@ private range_bounds(e: Expr) -> Option[(Expr, Expr, bool)] = *e.kind match
         else Some((lo.unwrap(), hi.unwrap(), inclusive))
     _ -> None
 
+// What a counted range's variable is: the bounds' own type, where that is an integer or an integer
+// subtype. A subtype's range walks values of the subtype -- each one lies between two of its own, so
+// a `within` range or a `new` name holds it -- and the variable is the subtype. A `where` predicate
+// makes no such promise, so a range of one is refused rather than handing out a value that is not one.
 private counted_type(cx: &Analyzer, span: Span, word: string, t: Type) -> Type = t match
     Integer(_, _, _, _) -> t
     Unknown -> t
+    Constrained(_) ->
+        val integral = underlying(t) match
+            Integer(_, _, _, _) -> true
+            _ -> false
+
+        if !integral then
+            cx.fault(span, s"a '$word' range iterates integer bounds, not ${type_show(t)}")
+            return Unknown
+
+        if predicated(t) then
+            cx.fault(span, s"a '$word' range walks every integer between its bounds, and " +
+                     s"${type_show(t)}'s 'where' predicate need not hold for each of them")
+            return Unknown
+
+        t
     other ->
         cx.fault(span, s"a '$word' range iterates integer bounds, not ${type_show(other)}")
         Unknown
+
+// The counter a counted range steps: the root integer of a subtype, the type itself otherwise. The
+// variable reads the counter as the subtype; stepping at the root is what lets an inclusive walk end
+// at the subtype's maximum, `Neg(-6)..Neg(-5)`, without making the `-4` that is not one.
+private counter_of(t: Type) -> Type = t match
+    Constrained(_) -> underlying(t)
+    _ -> t
 
 // `for all i in lo..hi do pred`. The range is read exactly as a counted `for`'s is -- same node,
 // same two diagnostics -- so the two forms cannot come to disagree about what a range is. What it
@@ -2039,7 +2066,7 @@ private counted_quantifier(cx: &Analyzer, span: Span, universal: bool, name: str
     val tp = analyze_bool(cx, pred, span)
 
     cx.leave()
-    TExpr(span, TQuantifier(universal, u, vty, tlo, thi, inclusive, tp))
+    TExpr(span, TQuantifier(universal, u, counter_of(vty), tlo, thi, inclusive, tp))
 end counted_quantifier
 
 // `for const i in 0..<A.len` -- the loop the compiler **unrolls**.

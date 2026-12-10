@@ -360,12 +360,24 @@ private range_value(cx: &Analyzer, span: Span, lo: Option[Expr], hi: Option[Expr
         cx.fault(span, s"a range needs matching bounds, got ${type_show(texpr_type(tlo))} and " +
                  s"${type_show(texpr_type(thi))}" + mixing_hint(texpr_type(tlo), texpr_type(thi)))
 
+    // A subtype's range is a `Range` of the subtype, as its counted `for` walks the subtype; a
+    // `where` predicate is refused in the `for`'s words, for the `for`'s reason.
     val vty = texpr_type(tlo) match
         Integer(_, _, _, _) -> texpr_type(tlo)
         Unknown -> Unknown
         other ->
-            cx.fault(span, s"a range runs between integer bounds, not ${type_show(other)}")
-            Unknown
+            val integral = underlying(other) match
+                Integer(_, _, _, _) -> true
+                _ -> false
+
+            if !integral then
+                cx.fault(span, s"a range runs between integer bounds, not ${type_show(other)}")
+                Unknown
+            else if predicated(other) then
+                cx.fault(span, s"a range walks every integer between its bounds, and " +
+                         s"${type_show(other)}'s 'where' predicate need not hold for each of them")
+                Unknown
+            else other
 
     if vty == Unknown then return bad_expr(span)
 

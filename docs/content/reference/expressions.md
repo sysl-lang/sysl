@@ -886,6 +886,50 @@ println(total(0..<4), total(1..3))
 6 6
 ```
 
+**A range of an integer subtype is a range of the subtype.** Over `type Neg = int within -10..-5`,
+`Neg(-9)..Neg(-7)` walks `Neg`s: a `for` binds each value as a `Neg`, and as a value it is a
+`Range[Neg]`. A [`new` type](/reference/errors/#new-is-what-makes-it-a-type) walks the same way,
+since it has everything its base supports but a product and a quotient. The bounds are values of
+the subtype, so each is checked as one where it is made, and the walk only ever moves between them:
+an inclusive range ending at the subtype's maximum stops there, and a backward one stops at its
+minimum, without making the value past it that the subtype does not hold.
+
+```sysl
+type Neg = int within -10..-5
+type Stamp = new int
+
+var s = ""
+
+for x in Neg(-6)..Neg(-5)
+    val n: Neg = x
+    s += s"$n "
+
+for x in (Neg(-10)..<Neg(-8)).rev()
+    s += s"$x "
+
+val r: Range[Stamp] = Stamp(1)..<Stamp(3)
+
+println(s, r, r.count())
+```
+
+```output
+-6 -5 -9 -10  1..<3 2
+```
+
+A subtype narrowed by a `where` predicate is refused: two of its values say nothing about the
+integers between them, so a walk would hand out values the type does not hold.
+
+```sysl
+type Even = int where value % 2 == 0
+
+for x in Even(2)..Even(6)
+    println(x)
+```
+
+```error
+a 'for' range walks every integer between its bounds, and Even's 'where' predicate need not hold for each of them
+```
+
 **An open end has no value reading.** `..`, `lo..` and `..hi` mean something only in a slice index,
 because what an absent bound *is* depends on what is being indexed. They stay index-only and are
 refused elsewhere by name.

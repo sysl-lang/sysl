@@ -433,12 +433,12 @@ something asking `T: Twice`; nothing about the instantiation can fall outside th
 trait Twice
     twice(self) -> Self
 
-impl[T: Integer + Add] Twice for T
+impl[T: Integer] Twice for T
     twice(self) -> T = self + self
 
 doubled[U: Twice](x: U) -> U = x.twice()
 
-both[T: Integer + Add](x: T) -> (T, T) = (x.twice(), doubled(x))
+both[T: Integer](x: T) -> (T, T) = (x.twice(), doubled(x))
 
 println(both(u8(21)))
 ```

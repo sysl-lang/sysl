@@ -1,0 +1,316 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A range of an integer subtype** -- `Neg(-9)..Neg(-7)` over `type Neg = int within -10..-5` -- is a
+// range of the subtype: a counted `for` and a quantifier bind each value as a `Neg` and step a counter
+// at the root integer (`expr_flow.sysl`'s `counted_type` and `counter_of`), a range value is a
+// `Range[Neg]` whose `Iterate` and `Back` step in `T::Base` (`library/sysl/range.sysl`), and neither
+// ever makes a value outside the subtype on the way out. A `where` predicate is refused, since the
+// integers between two of its values need not be its own.
+//
+// Axes: the surface (counted `for` over `..` and `..<`, a quantifier, a range value bound to a name,
+// passed as `Range[T]`, walked backwards, through the `Iterate` adapters, a slice bound, a `match`
+// arm); the subtype (`within` negative, positive, spanning 0, unsigned at its width's top, `new int`,
+// `new int within`); the end (an inclusive walk ending at the subtype's maximum, a backward one at its
+// minimum); the build (debug and `--release`); a generic twin (a body over `Range[T]` at a subtype
+// and at `int`). Cells skipped, with the reason: bare metal (a counted loop of a subtype emits the
+// loop a plain integer's does, at the root type, which `tests_for` already builds freestanding);
+// separate compilation (`Range`'s impls are library code that `--std` builds as the `.syslib` every
+// program here links).
+
+private rgs_types() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    type Neg = int within -10..-5
+    type Pos = int within 3..8
+    type Mid = int within -2..2
+    type Top = u8 within 200..255
+    type Stamp = new int
+    type Slot = new int within 0..<5
+    type Even = int where value % 2 == 0
+    type Unit01 = real within 0.0..1.0
+
+    """
+
+// What `text` prints built in the mode `flag` names, both streams, or why it did not build.
+private rgs_run(text: string, flag: string) -> string
+    val root = make_temp_dir("sysl-rgs").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    var flags: [1]string = [flag]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val exe = s"$root/built"
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    reset_search_paths()
+
+    val out = built match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            capture(exe, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(o) -> o.text + o.err.unwrap_or("")
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end rgs_run
+
+// The same output in a debug build and a `--release` one.
+private rgs_both(body: string, want: string)
+    for flag in ["--debug", "--release"]
+        assert_eq(rgs_run(rgs_types() + body, flag), want)
+
+@test("a counted 'for' over a subtype's range walks every subtype, both spellings, as the subtype")
+rgs_counted_for_every_subtype()
+    if !enm_ready() then return
+
+    rgs_both(raw"""
+        var s = ""
+        for x in Neg(-9)..Neg(-7)
+            s += s"$x "
+        for x in Neg(-9)..<Neg(-7)
+            s += s"$x "
+        println(s)
+        s = ""
+        for x in Pos(3)..<Pos(5)
+            s += s"$x "
+        for x in Mid(-2)..Mid(2)
+            s += s"$x "
+        for x in Top(253)..Top(255)
+            s += s"$x "
+        println(s)
+        s = ""
+        for x in Stamp(1)..Stamp(3)
+            s += s"${int(x)} "
+        for x in Slot(3)..<Slot(4)
+            s += s"${int(x)} "
+        val n: Neg = Neg(-8)
+        for x in n..Neg(-7)
+            val again: Neg = x
+            s += s"$again "
+        println(s)
+        """, "-9 -8 -7 -9 -8 \n3 4 -2 -1 0 1 2 253 254 255 \n1 2 3 3 -8 -7 \n")
+end rgs_counted_for_every_subtype
+
+@test("an inclusive walk ending at the subtype's maximum stops there, in a 'for', a quantifier and a Range")
+rgs_ends_at_the_maximum()
+    if !enm_ready() then return
+
+    // `-4`, `9`, `3` and `256` are no values of the types: a step past the end would trap in debug
+    // and wrap or run on in release.
+    rgs_both(raw"""
+        var s = ""
+        for x in Neg(-6)..Neg(-5)
+            s += s"$x "
+        for x in Pos(8)..Pos(8)
+            s += s"$x "
+        for x in Mid(1)..Mid(2)
+            s += s"$x "
+        for x in Top(254)..Top(255)
+            s += s"$x "
+        for x in Slot(4)..Slot(4)
+            s += s"${int(x)} "
+        println(s)
+        println(for all x in Neg(-6)..Neg(-5) do x < 0, for some x in Top(250)..Top(255) do x == 255)
+        s = ""
+        for x in Neg(-6)..Neg(-5)
+            s += s"$x "
+        for x in Top(254)..Top(255)
+            s += s"$x "
+        val r: Range[Neg] = Neg(-6)..Neg(-5)
+        for x in r
+            s += s"$x "
+        for x in Top(254)..Top(255)
+            s += s"$x "
+        println(s)
+        """, "-6 -5 8 1 2 254 255 4 \ntrue true\n-6 -5 254 255 -6 -5 254 255 \n")
+end rgs_ends_at_the_maximum
+
+@test("a backward walk ending at the subtype's minimum stops there, half-open and inclusive")
+rgs_back_ends_at_the_minimum()
+    if !enm_ready() then return
+
+    rgs_both(raw"""
+        var s = ""
+        for x in (Neg(-10)..Neg(-8)).rev()
+            s += s"$x "
+        for x in (Neg(-10)..<Neg(-8)).rev()
+            s += s"$x "
+        for x in (Top(200)..Top(201)).rev()
+            s += s"$x "
+        for x in (Pos(3)..Pos(3)).rev()
+            s += s"$x "
+        for x in (Stamp(-1)..<Stamp(1)).rev()
+            s += s"${int(x)} "
+        println(s)
+        """, "-8 -9 -10 -9 -10 201 200 3 0 -1 \n")
+end rgs_back_ends_at_the_minimum
+
+@test("a subtype's range is a value: bound to a name, passed as Range[T], shown, and walked by the adapters")
+rgs_range_value()
+    if !enm_ready() then return
+
+    rgs_both(raw"""
+        total(r: Range[Neg]) -> int
+            var t = 0
+            for x in r
+                t += x
+            t
+
+        val r = Neg(-9)..Neg(-7)
+        val doubled: Buf[int] = r.map(x -> int(x) * 2).collect()
+        val kept: Buf[Neg] = (Neg(-10)..Neg(-5)).filter(x -> x % 2 == 0).collect()
+        println(total(r), total(Neg(-6)..Neg(-5)), r, Stamp(1)..<Stamp(4))
+        println(doubled, kept, (Neg(-10)..Neg(-5)).step_by(2).count(), r.fold(0, (a, x) -> a + x))
+        println(r.last(), r.max(), (Top(250)..Top(255)).min(), (Mid(-2)..Mid(2)).count())
+        val m: Range[Stamp] = Stamp(1)..<Stamp(4)
+        var s = 0
+        for x in m
+            s += int(x)
+        println(s)
+        """, "-24 -11 -9..-7 1..<4\n" +
+             "[-18, -16, -14] [-10, -8, -6] 3 -24\n" +
+             "Some(-7) Some(-7) Some(250) 5\n" +
+             "6\n")
+end rgs_range_value
+
+@test("a generic walk over Range[T] instantiated at a subtype and at its base")
+rgs_generic_twin()
+    if !enm_ready() then return
+
+    rgs_both(raw"""
+        listed[T: Integer + Display](r: Range[T]) -> string
+            var s = ""
+            for x in r
+                s += s"$x "
+            for x in r.rev()
+                s += s"$x "
+            s
+
+        println(listed(Neg(-6)..Neg(-5)), listed(-6..-5), listed(Top(254)..Top(255)))
+        """, "-6 -5 -5 -6  -6 -5 -5 -6  254 255 255 254 \n")
+end rgs_generic_twin
+
+@test("a transparent subtype bounds a slice as its base does; a 'match' arm reads a subtype's range")
+rgs_slice_and_match()
+    if !enm_ready() then return
+
+    rgs_both(raw"""
+        type Ix = usize within 1..4
+        type Ii = int within 0..4
+
+        val a = [10, 20, 30, 40, 50]
+        println(a[Ix(1)..<Ix(3)], a[Ii(2)..Ii(4)], a[..<Ix(2)])
+        val word = Neg(-7) match
+            -10..-8 -> "low"
+            -7..-5 -> "high"
+            _ -> "never"
+        println(word)
+        """, "[20, 30] [30, 40, 50] [10, 20]\nhigh\n")
+
+    val derived = enm_outcome(rgs_types() + "type NI = new usize\nval a = [1, 2]\nprintln(a[NI(0)..<NI(1)])\n").0
+
+    assert(derived.contains("a slice bound must be an integer, not NI"), derived)
+end rgs_slice_and_match
+
+@test("a range of a 'where' subtype or of a non-integer one is refused, and Neg has no sum")
+rgs_refusals()
+    if !enm_ready() then return
+
+    val counted = enm_outcome(rgs_types() + "for x in Even(2)..Even(6)\n    println(x)\n").0
+
+    assert(counted.contains("a 'for' range walks every integer between its bounds, and Even's " +
+                            "'where' predicate need not hold for each of them"), counted)
+
+    val quantified = enm_outcome(rgs_types() + "println(for all x in Even(2)..Even(6) do x > 0)\n").0
+
+    assert(quantified.contains("a 'for all' range walks every integer between its bounds, and Even's"),
+           quantified)
+
+    val value = enm_outcome(rgs_types() + "val r = Even(2)..Even(6)\nprintln(r)\n").0
+
+    assert(value.contains("a range walks every integer between its bounds, and Even's 'where' " +
+                          "predicate need not hold for each of them"), value)
+
+    val real_for = enm_outcome(rgs_types() + "for x in Unit01(0.0)..Unit01(1.0)\n    println(x)\n").0
+
+    assert(real_for.contains("a 'for' range iterates integer bounds, not Unit01"), real_for)
+
+    val real_value = enm_outcome(rgs_types() + "val r = Unit01(0.0)..Unit01(1.0)\nprintln(r)\n").0
+
+    assert(real_value.contains("a range runs between integer bounds, not Unit01"), real_value)
+
+    // A sum of `Neg`s is no `Neg`: `sum` asks `Zero`, which no subtype has.
+    val summed = enm_outcome(rgs_types() + "println((Neg(-9)..Neg(-7)).sum())\n").0
+
+    assert(summed.contains("'Self::Item' is Neg here, which does not implement 'Zero'"), summed)
+end rgs_refusals
+
+@test("a bound outside the subtype is the subtype's own trap, at the bound, before the walk")
+rgs_bound_outside_traps()
+    if !enm_ready() then return
+
+    for flag in ["--debug", "--release"]
+        val out = rgs_run(rgs_types() + "for x in Neg(-9)..Neg(-4)\n    println(x)\n", flag)
+
+        assert(out.contains("value outside the range of 'Neg'"), out)
+        assert(!out.contains("-9"), out)
+end rgs_bound_outside_traps
+
+@test("an impl's associated type written P::Target names what P points at, projected in a generic body")
+rgs_target_as_an_associated_type()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        struct Holder[P]
+            p: P
+
+        trait Aims
+            type At
+            aim(self) -> Self::At
+
+        impl[P] Aims for Holder[P]
+            type At = P::Target
+            aim(self) -> P::Target = *self.p
+
+        shot[H: Aims](h: H) -> H::At = h.aim()
+
+        var x = 41
+        println(shot(Holder(&x)) + 1, Holder(&x).aim())
+        """), "42 41\n")
+end rgs_target_as_an_associated_type
+
+@test("a member 'T::Base' lacks is refused without offering a 'where' bound no clause can write")
+rgs_projection_bound_not_offered()
+    if !enm_ready() then return
+
+    val out = enm_outcome(raw"""
+        trait Twice
+            twice(self) -> Self
+
+        step[T: Integer](x: T) -> T::Base = T::Base(x).twice()
+
+        println(step(3))
+        """).0
+
+    assert(out.contains("'twice' needs 'T::Base: Twice'"), out)
+    assert(!out.contains("add 'T::Base"), out)
+
+    val plain = enm_outcome(raw"""
+        trait Twice
+            twice(self) -> Self
+
+        step[T: Integer](x: T) -> T = x.twice()
+
+        println(step(3))
+        """).0
+
+    assert(plain.contains("add 'T: Twice'"), plain)
+end rgs_projection_bound_not_offered
