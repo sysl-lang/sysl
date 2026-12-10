@@ -123,7 +123,10 @@ end embed_boundary
 // same files in the same order on every machine whatever order its filesystem hands them out in. The
 // pattern is `sysl.path.matches`'s, read against that path: `*` stays in one directory and `**` crosses
 // any number, a leading `.` is reached only by writing it, and no pattern is `**`. A match of nothing
-// is refused, since a mistyped pattern would otherwise embed nothing without a word.
+// is refused, since a mistyped pattern would otherwise embed nothing without a word -- unless
+// `allow_empty = true` says an empty list is expected (a submodule not yet checked out leaves its
+// directory there and empty), when it is an empty list. A directory that is not there is refused
+// either way.
 //
 // **A link is followed**: a link to a file embeds the file under the link's own name, and a link to a
 // directory is walked as the directory -- except one that leads back to a directory holding it, which
@@ -135,16 +138,18 @@ private embed_dir_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
     var written: Option[Expr] = None
     var glob: Option[Expr] = None
     var align: Option[Expr] = None
+    var empty_ok: Option[Expr] = None
 
     for item in args
         *item.kind match
             NamedArg(name, value) ->
                 if name == "align" && align.is_none() then align = Some(value)
                 else if name == "glob" && glob.is_none() then glob = Some(value)
+                else if name == "allow_empty" && empty_ok.is_none() then empty_ok = Some(value)
                 else
                     return cx.err(item.span, s"'embed_dir' takes the directory's path and, optionally, " +
-                                  s"'glob = \"pattern\"' and 'align = n' — there is no '$name' — " +
-                                  "embed_dir(\"src\", glob = \"**/*.c\")")
+                                  s"'glob = \"pattern\"', 'align = n' and 'allow_empty = true' — there " +
+                                  s"is no '$name' — embed_dir(\"src\", glob = \"**/*.c\")")
             _ ->
                 if written.is_some()
                     return cx.err(item.span, "'embed_dir' takes one path — embed_dir(\"src\")")
@@ -179,6 +184,18 @@ private embed_dir_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
                           "every '[' is closed, no '\\' ends it, and it is not empty")
     end if
 
+    var allow_empty = false
+
+    if empty_ok.is_some()
+        val e = empty_ok.unwrap()
+
+        allow_empty = *e.kind match
+            BoolLit(b) -> b
+            _ ->
+                return cx.err(e.span, "'allow_empty' on 'embed_dir' is written as 'true' or 'false', " +
+                              "not computed — embed_dir(\"libc\", glob = \"*.c\", allow_empty = true)")
+    end if
+
     val boundary = embed_boundary(cx, "embed_dir", align)
 
     if boundary == 0 then return bad_expr(span)
@@ -197,7 +214,7 @@ private embed_dir_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
         Ok(names) -> names
         Err(why) -> return cx.err(arg.span, why)
 
-    if found.is_empty()
+    if found.is_empty() && !allow_empty
         val what = if pattern == "" then "holds no file to embed"
         else s"holds no file that 'glob = \"$pattern\"' matches"
 
