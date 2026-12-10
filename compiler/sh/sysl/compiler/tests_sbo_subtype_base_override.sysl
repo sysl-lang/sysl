@@ -1,0 +1,288 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.str_builder
+
+// A subtype has every implementation along its chain (`reference/errors.md § A derivation inherits
+// its base's behaviour`), whichever way it came by it: an integer or fixed-point family's blanket, or a
+// block written for the scalar alone (`impl Display for f64`, `impl Hash for char`), or a block for a
+// subtype it narrows. A block written for the subtype itself replaces that one, so it says
+// `override`; a plain one is refused with the spelling that replaces it, and an `override` with
+// nothing along the chain or above it to replace is refused as it always was. One rule for every
+// scalar kind.
+//
+// Axes: the scalar at the root (integer, fixed point, f64, f32, char; `bool` cannot be a subtype's
+// base), the subtype's form (`new`, a `within` of the scalar, a `within` of a `new` type, a `new` of a
+// `new` type), the trait (`Display`, `Debug`, `Hash`, a program trait the program implemented for
+// the scalar, a generic trait at another argument, a trait the scalar lacks), the order the blocks
+// are written in, and each place a rendering is asked for (a hole, `%s`, `%?`, `println`,
+// `to_string`, a `T: Display` bound, a `&Display`). Not crossed with separate compilation: the check
+// is held until every block of the program is registered, which the order cells exercise.
+
+private sbo_ready() -> bool
+    std_root() match
+        Ok(_) -> true
+        Err(_) ->
+            println("skipped: the standard module's source is not on this machine")
+            false
+
+// Every diagnostic a one-file program earns, one message to a line in source order.
+private sbo_diags(text: string) -> string
+    val root = make_temp_dir("sysl-sbo").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    var b = str_builder()
+
+    emit_llvm_text(src, None) match
+        Err(why) -> b.push(s"refused: ${why.message}")
+        Ok(made) ->
+            val ordered = in_source_order(made.report)
+
+            for i in 0..<ordered.len()
+                if i > 0 then b.push("\n")
+
+                b.push(if ordered[i].is_error() then "error: " else "warning: ")
+                b.push(ordered[i].diag.message)
+
+    remove_dir_all(root).unwrap_or(())
+    b.finish()
+end sbo_diags
+
+// What a program prints, or why it did not build or run.
+private sbo_run(text: string) -> string
+    if !clang_available() then return "skipped"
+
+    val root = make_temp_dir("sysl-sbo").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: ${failure_text(why)}"
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text + out.err.unwrap_or("")
+end sbo_run
+
+private sbo_ran(text: string, expected: string)
+    if !sbo_ready() then return
+
+    val got = sbo_run(text)
+
+    if got != "skipped" then assert_eq(got, expected)
+
+private sbo_refused(text: string, expected: string)
+    if !sbo_ready() then return
+
+    assert_eq(sbo_diags(text), s"error: $expected")
+
+private sbo_accepted(text: string)
+    if !sbo_ready() then return
+
+    assert_eq(sbo_diags(text), "")
+
+// A `Display` block for `t` that prints `tag` and the value through `base`.
+private sbo_display(head: string, t: string, base: string, tag: string) -> string =
+    s"${head}impl Display for $t\n" +
+    s"    display(self, out: *Writer, fmt: FormatSpec) = display_str(\"$tag\" + $base(self).to_string(), out, fmt)\n"
+
+private sbo_plain(t: string, base: string, tag: string) -> string = sbo_display("", t, base, tag)
+
+private sbo_over(t: string, base: string, tag: string) -> string = sbo_display("override ", t, base, tag)
+
+private sbo_tail() -> string = ", and a subtype has its base's memberships — write 'override impl' to replace it for this one type"
+
+// Every place a rendering is asked for, of `v`, on one line each: a hole, `%s`, `println`,
+// `to_string`, a `T: Display` bound and a `&Display`.
+private sbo_uses(v: string) -> string =
+    "shown[T: Display](x: T) -> string = f\"<$x>\"\n" +
+    s"val v = $v\nval d: &Display = v\n" +
+    "println(f\"[$v] [${v}%s] [$d]\")\nprintln(v)\nprintln(v.to_string())\nprintln(shown(v))\n"
+
+// -- a plain block is refused for every scalar kind ------------------------------------------------------
+
+@test("subtype override: a plain Display for a new f64 is refused, naming override")
+sbo_plain_display_for_a_new_f64_is_refused()
+    sbo_refused("type Temp = new f64\n" + sbo_plain("Temp", "f64", "T") + "println(Temp(1.5))\n",
+                "'Temp' already implements 'Display' — 'real' does" + sbo_tail())
+
+@test("subtype override: and for a new f32")
+sbo_and_for_a_new_f32()
+    sbo_refused("type Gain = new f32\n" + sbo_plain("Gain", "f32", "G") + "println(Gain(1.5))\n",
+                "'Gain' already implements 'Display' — 'f32' does" + sbo_tail())
+
+@test("subtype override: and for a new char")
+sbo_and_for_a_new_char()
+    sbo_refused("type Glyph = new char\n" + sbo_plain("Glyph", "char", "g") + "println(Glyph('x'))\n",
+                "'Glyph' already implements 'Display' — 'char' does" + sbo_tail())
+
+@test("subtype override: and for a new f64 narrowed by within")
+sbo_and_for_a_new_f64_within()
+    sbo_refused("type Ratio = new f64 within 0.0..1.0\n" + sbo_plain("Ratio", "f64", "r") + "println(Ratio(0.5))\n",
+                "'Ratio' already implements 'Display' — 'real' does" + sbo_tail())
+
+@test("subtype override: and for a transparent within of f64")
+sbo_and_for_a_transparent_within_of_f64()
+    sbo_refused("type Unit = f64 within 0.0..1.0\n" + sbo_plain("Unit", "f64", "u") + "println(Unit(0.5))\n",
+                "'Unit' already implements 'Display' — 'real' does" + sbo_tail())
+
+// The integer and fixed-point families come by theirs through one blanket, and say so; the spelling
+// that replaces it is the same.
+@test("subtype override: an integer new type's refusal names override too")
+sbo_an_integer_new_types_refusal_names_override()
+    sbo_refused("type Score = new int\n" + sbo_plain("Score", "int", "S") + "println(Score(1))\n",
+                "'Score' already implements 'Display' — every 'Integer' does, through one block written " +
+                "over the family" + sbo_tail())
+
+@test("subtype override: and so does a fixed-point one's")
+sbo_and_so_does_a_fixed_point_ones()
+    sbo_refused("type Level = new q15\n" + sbo_plain("Level", "f64", "L") + "println(Level(0.5))\n",
+                "'Level' already implements 'Display' — every 'FixedPoint' does, through one block " +
+                "written over the family" + sbo_tail())
+
+// -- every trait the base reaches, not only Display ------------------------------------------------------
+
+@test("subtype override: a plain Debug for a new f64 is refused")
+sbo_a_plain_debug_for_a_new_f64_is_refused()
+    sbo_refused("type Temp = new f64\nimpl Debug for Temp\n" +
+                "    debug(self, out: *Writer, fmt: FormatSpec) = display_str(\"t\", out, fmt)\nprintln(Temp(1.5))\n",
+                "'Temp' already implements 'Debug' — 'real' does" + sbo_tail())
+
+@test("subtype override: a plain Hash for a new char is refused")
+sbo_a_plain_hash_for_a_new_char_is_refused()
+    sbo_refused("type Glyph = new char\nimpl Hash for Glyph\n    hash(self) -> u64 = 7\nprintln(Glyph('x'))\n",
+                "'Glyph' already implements 'Hash' — 'char' does" + sbo_tail())
+
+@test("subtype override: and override Hash replaces it")
+sbo_override_hash_replaces_it()
+    sbo_ran("type Glyph = new char\noverride impl Hash for Glyph\n    hash(self) -> u64 = 7\n" +
+            "println(Glyph('x').hash())\nprintln('x'.hash() == 7)\n",
+            "7\nfalse\n")
+
+// A trait the program itself implemented for the scalar is the subtype's as well.
+@test("subtype override: a program trait implemented for f64 is the subtype's too")
+sbo_a_program_trait_implemented_for_f64()
+    val show = "trait Show\n    show(self) -> string\nimpl Show for f64\n    show(self) -> string = \"f\"\n" +
+               "type Temp = new f64\n"
+
+    sbo_refused(show + "impl Show for Temp\n    show(self) -> string = \"t\"\nprintln(Temp(1.5).show())\n",
+                "'Temp' already implements 'Show' — 'real' does" + sbo_tail())
+    sbo_ran(show + "override impl Show for Temp\n    show(self) -> string = \"t\"\n" +
+            "println(Temp(1.5).show())\nprintln(1.5.show())\n",
+            "t\nf\n")
+
+// What is asked is the trait at the block's arguments.
+@test("subtype override: a generic trait at another argument is nothing inherited")
+sbo_a_generic_trait_at_another_argument()
+    val take = "trait Take[T]\n    take(self, x: T) -> int\nimpl Take[int] for f64\n    take(self, x: int) -> int = x\n" +
+               "type Temp = new f64\n"
+
+    sbo_ran(take + "impl Take[string] for Temp\n    take(self, x: string) -> int = 9\n" +
+            "println(Temp(1.5).take(\"a\"))\n",
+            "9\n")
+    sbo_refused(take + "impl Take[int] for Temp\n    take(self, x: int) -> int = 0\nprintln(1)\n",
+                "'Temp' already implements 'Take[int]' — 'real' does" + sbo_tail())
+
+// -- a trait the base lacks: a plain block is the first, and an override has nothing to replace ----------
+
+@test("subtype override: a trait the base lacks takes a plain block")
+sbo_a_trait_the_base_lacks_takes_a_plain_block()
+    sbo_ran("type Temp = new f64\nimpl Hash for Temp\n    hash(self) -> u64 = 3\nprintln(Temp(1.5).hash())\n",
+            "3\n")
+
+@test("subtype override: while override there is refused as it always was")
+sbo_override_where_the_base_lacks_the_trait_is_refused()
+    sbo_refused("type Temp = new f64\noverride impl Hash for Temp\n    hash(self) -> u64 = 3\nprintln(1)\n",
+                "'Temp' says 'override', but nothing else implements 'Hash' for it — an override replaces " +
+                "an implementation that covers the type more generally, and there is none to replace")
+
+// -- override is accepted and answers everywhere a rendering is asked for --------------------------------
+
+@test("subtype override: override Display for a new f64 answers every rendering")
+sbo_override_display_for_a_new_f64()
+    sbo_ran("type Temp = new f64\n" + sbo_over("Temp", "f64", "T") + sbo_uses("Temp(1.5)") + "println(1.5)\n",
+            "[T1.5] [T1.5] [T1.5]\nT1.5\nT1.5\n<T1.5>\n1.5\n")
+
+@test("subtype override: and for a new f32")
+sbo_override_display_for_a_new_f32()
+    sbo_ran("type Gain = new f32\n" + sbo_over("Gain", "f32", "G") + sbo_uses("Gain(1.5)"),
+            "[G1.5] [G1.5] [G1.5]\nG1.5\nG1.5\n<G1.5>\n")
+
+@test("subtype override: and for a new char")
+sbo_override_display_for_a_new_char()
+    sbo_ran("type Glyph = new char\n" + sbo_over("Glyph", "char", "g") + sbo_uses("Glyph('x')") + "println('x')\n",
+            "[gx] [gx] [gx]\ngx\ngx\n<gx>\nx\n")
+
+@test("subtype override: and for a new f64 narrowed by within")
+sbo_override_display_for_a_new_f64_within()
+    sbo_ran("type Ratio = new f64 within 0.0..1.0\n" + sbo_over("Ratio", "f64", "r") + sbo_uses("Ratio(0.5)"),
+            "[r0.5] [r0.5] [r0.5]\nr0.5\nr0.5\n<r0.5>\n")
+
+@test("subtype override: and for a fixed-point new type")
+sbo_override_display_for_a_fixed_point_new_type()
+    sbo_ran("type Level = new q15\noverride impl Display for Level\n" +
+            "    display(self, out: *Writer, fmt: FormatSpec) = display_str(\"L\", out, fmt)\n" + sbo_uses("Level(0.5)"),
+            "[L] [L] [L]\nL\nL\n<L>\n")
+
+@test("subtype override: override Debug for a new f64 answers %?")
+sbo_override_debug_for_a_new_f64()
+    sbo_ran("type Temp = new f64\noverride impl Debug for Temp\n" +
+            "    debug(self, out: *Writer, fmt: FormatSpec) = display_str(\"dbg\", out, fmt)\n" +
+            "val t = Temp(1.5)\nprintln(f\"[${t}%?] [$t]\")\n",
+            "[dbg] [1.5]\n")
+
+// -- a subtype of a subtype inherits the nearer block ------------------------------------------------------
+
+@test("subtype override: a within of a new type with its own Display inherits that one")
+sbo_a_within_of_a_new_type_inherits_its_display()
+    sbo_refused("type Temp = new f64\n" + sbo_over("Temp", "f64", "T") + "type Mild = Temp within 0.0..30.0\n" +
+                sbo_plain("Mild", "f64", "M") + "println(Mild(1.5))\n",
+                "'Mild' already implements 'Display' — 'Temp' does" + sbo_tail())
+
+@test("subtype override: in whichever order the file writes the two")
+sbo_in_whichever_order_the_file_writes_the_two()
+    sbo_refused("type Mild = Temp within 0.0..30.0\n" + sbo_plain("Mild", "f64", "M") +
+                "type Temp = new f64\n" + sbo_over("Temp", "f64", "T") + "println(Mild(1.5))\n",
+                "'Mild' already implements 'Display' — 'Temp' does" + sbo_tail())
+
+@test("subtype override: and its own override wins over the nearer one")
+sbo_its_own_override_wins_over_the_nearer_one()
+    sbo_ran("type Mild = Temp within 0.0..30.0\n" + sbo_over("Mild", "f64", "M") +
+            "type Temp = new f64\n" + sbo_over("Temp", "f64", "T") + sbo_uses("Mild(1.5)") + "println(Temp(2.5))\n",
+            "[M1.5] [M1.5] [M1.5]\nM1.5\nM1.5\n<M1.5>\nT2.5\n")
+
+// Where the nearer subtype has no block of its own, the root scalar's is the one inherited.
+@test("subtype override: past a subtype with no block of its own, the scalar's")
+sbo_past_a_subtype_with_no_block_of_its_own()
+    sbo_refused("type Temp = new f64\ntype Mild = Temp within 0.0..30.0\n" + sbo_plain("Mild", "f64", "M") +
+                "println(Mild(1.5))\n",
+                "'Mild' already implements 'Display' — 'real' does" + sbo_tail())
+    sbo_ran("type Temp = new f64\ntype Mild = Temp within 0.0..30.0\n" + sbo_over("Mild", "f64", "M") +
+            "println(Mild(1.5))\nprintln(Temp(1.5))\n",
+            "M1.5\n1.5\n")
+
+// An integer subtype of an overriding `new` type is told about the family's blanket, which is asked
+// first; the spelling is the same.
+@test("subtype override: an integer within of an overriding new type")
+sbo_an_integer_within_of_an_overriding_new_type()
+    sbo_accepted("type Score = new int\n" + sbo_over("Score", "int", "S") + "type Low = Score within 0..10\n" +
+                 sbo_over("Low", "int", "L") + "println(Low(1))\n")
+    sbo_refused("type Score = new int\n" + sbo_over("Score", "int", "S") + "type Low = Score within 0..10\n" +
+                sbo_plain("Low", "int", "L") + "println(Low(1))\n",
+                "'Low' already implements 'Display' — every 'Integer' does, through one block written over " +
+                "the family" + sbo_tail())

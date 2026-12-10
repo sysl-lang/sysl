@@ -1774,7 +1774,7 @@ impl Display for Span
 ```
 
 ```error
-'Span' already implements 'Display' — every 'Integer' does, through one block written over the family, and a subtype has its base's memberships
+'Span' already implements 'Display' — every 'Integer' does, through one block written over the family, and a subtype has its base's memberships — write 'override impl' to replace it for this one type
 ```
 
 The two refusals come from different sources, as the messages say. `Add` is an implementation the
@@ -1939,15 +1939,52 @@ println(7)
 7
 ```
 
+**One rule covers every scalar a subtype can stand on**, however the base came by the block. An
+integer or a fixed-point type has its `Display` through a blanket over its family; a float or a
+`char` has it through a block written for that scalar alone (`impl Display for f64`); a subtype of a
+program's `new` type has the one that type wrote. Each is the subtype's, so a block of its own for
+the same trait says `override`, and a plain one is refused:
+
+```sysl
+type Temp = new f64
+
+impl Display for Temp
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(f64(self).to_string() + "C", out, fmt)
+```
+
+```error
+'Temp' already implements 'Display' — 'real' does, and a subtype has its base's memberships — write 'override impl' to replace it for this one type
+```
+
+```sysl
+type Temp = new f64
+
+override impl Display for Temp
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(f64(self).to_string() + "C", out, fmt)
+
+type Mild = Temp within 0.0..30.0
+
+println(Temp(1.5), Mild(21.5), 1.5)
+```
+
+```output
+1.5C 21.5C 1.5
+```
+
+The same holds for every trait the base implements through a block — `Debug`, `Hash`, a trait of
+the program's own written for `int` — while a trait the base lacks takes a plain block, and an
+`override` there is refused, since nothing is replaced.
+
 **The line is drawn at what the base guarantees about its values.** Ordering is such a guarantee, as
 the `<` argument above explains. How a value *renders* is not: a `Stamp` printing as `#7` holds the
-same integer as before, and nothing downstream reasons about it differently. So rendering is the one
-behaviour a derivation may replace, and the operators are not.
+same integer as before, and nothing downstream reasons about it differently. So rendering, like anything
+else a block supplies, is behaviour a derivation may replace, and the operators the compiler provides
+are not.
 
 | | a `new` derivation | a one-field struct |
 |---|---|---|
 | distinct type | yes | yes |
-| the base's catalogue | free, but for a product or quotient of two of its values; only `Display` is replaceable | nothing, write it all |
+| the base's catalogue | free, but for a product or quotient of two of its values; only what a block supplies (`Display`, `Debug`, `Hash`…) is replaceable, with `override` | nothing, write it all |
 | an operation the base does not have | a member, or an `impl` at another argument list | ordinary |
 | an operation the base has that makes no sense for the new type | present anyway, but for the self-product and self-quotient | absent |
 | rendering as something other than the base | `override impl Display` | ordinary |
