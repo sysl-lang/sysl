@@ -2225,9 +2225,9 @@ would then silently change the kind of parameter.
 
 ### Which values
 
-**Integers, `bool`, `char`, and a simple enum's variants.** A value parameter puts a value into a
-type's *identity*, so the compiler must decide when two values are the same and must encode each
-into a mangled name. Each of these kinds supports both.
+**Integers, `bool`, `char`, `string`, and a simple enum's variants.** A value parameter puts a value
+into a type's *identity*, so the compiler must decide when two values are the same and must encode
+each into a mangled name. Each of these kinds supports both.
 
 A **type** declares its value parameters the same way, and its arguments are written out rather than
 inferred, because a type has no call to infer them from:
@@ -2404,7 +2404,7 @@ println(g.reading)
 ```
 
 An enum whose variants carry values cannot be the type of a value parameter, since its value is more
-than a tag, and neither can a float or a string:
+than a tag, and neither can a float:
 
 ```sysl
 enum Shape
@@ -2422,8 +2422,65 @@ println(1)
 ```
 
 Floats are excluded because `NaN != NaN` under the ordinary comparison, which would make a type
-unequal to itself. Strings are excluded because two spellings of the same text are not guaranteed
-to be one value.
+unequal to itself.
+
+### A string value parameter
+
+**A `string` argument is compared by its content.** `tag["ab"]`, `tag["a" + "b"]` and `tag[AB]`
+with `const AB = "ab"` are one instantiation, and `Box["x"]` and `Box["y"]` are two types. Any text
+may be an argument: the empty string, a NUL, quotes, non-ASCII, any length. Inside the body the
+parameter is a `string` constant. It folds wherever a constant string does: in a `const` function,
+an `if const`, `.len`, a subscript, interpolation, and `compile_error`. A check over it therefore
+runs at each instantiation, and only a call that gives a bad argument is refused:
+
+```sysl
+const checked(s: string) -> bool = s.len > 0 && s[0] == u8('x')
+
+const AB = "a" + "b"
+
+tag[const S: string]() -> string = S
+
+shown[const S: string, T: Display](x: T) -> string
+    if const !checked(S)
+        compile_error(s"bad spec '$S'")
+    s"$S:$x:${S.len}"
+
+struct Box[const Name: string]
+    v: int
+
+    name(self) -> string = Name
+
+println(tag["ab"](), tag["a" + "b"](), tag[AB]())
+println(shown["x1", int](3), Box["n"](4).name())
+```
+
+```output
+ab ab ab
+x1:3:2 n
+```
+
+```sysl
+const checked(s: string) -> bool = s.len > 0 && s[0] == u8('x')
+
+shown[const S: string, T: Display](x: T) -> string
+    if const !checked(S)
+        compile_error(s"bad spec '$S'")
+    s"$S:$x"
+
+println(shown["y1", int](3))
+```
+
+```error
+bad spec 'y1'
+```
+
+The argument must be a `string` constant: an integer, a `char` or a `bool` is refused as a mismatch
+(`'S' of 'tag' is string, but int was given`), and a string read at run time is not a value argument
+at all. A string parameter is not an integer either, so it is never an array length or an operand of
+arithmetic. Like an integer parameter, it is inferred only from a type that carries it:
+`name_of[const S: string](b: Box[S])` is called as `name_of(Box["q"](1))`. A string argument passed
+as an ordinary parameter never fixes it. A type shows the argument quoted and escaped as source
+writes it, `Box["z\"é"]`.
 
 ### What may be written with `N`
 

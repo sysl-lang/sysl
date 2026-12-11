@@ -1,0 +1,279 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A value parameter of type `string` (`reference/generics.md § Which values`). The argument travels in
+// a type's identity by CONTENT, so two spellings of one text are one instantiation and two texts are
+// two; it is refused where it is not a constant or not a string; inside the body it is a string
+// constant that folds; and it is shown quoted, escaped as source would write it, never as the number
+// it travels as.
+
+private svp_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end svp_ready
+
+private svp_ran(text: string) -> string
+    val root = make_temp_dir("sysl-svp").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end svp_ran
+
+// The report, or the LLVM text where there is nothing to report.
+private svp_emit(text: string) -> string
+    val root = make_temp_dir("sysl-svp").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end svp_emit
+
+// How many functions the LLVM text defines whose symbol holds every one of `parts`.
+private svp_defined(ir: string, parts: []string) -> int
+    var n = 0
+
+    for name in sta_defines(ir)
+        var all = true
+
+        for p in parts
+            if name.index_of(p).is_none() then all = false
+
+        if all then n += 1
+
+    n
+end svp_defined
+
+private const svp_tag: string = "tag[const S: string]() -> string = S\n"
+
+// -- identity ---------------------------------------------------------------------------------------
+
+@test("a literal, a folded concatenation and a const of one text are one instantiation")
+svp_identity_by_content()
+    if !svp_ready() then return
+
+    val src = svp_tag + "const AB = \"a\" + \"b\"\n" +
+              "println(tag[\"ab\"](), tag[\"a\" + \"b\"](), tag[AB](), tag[\"ba\"]())\n"
+
+    assert_eq(svp_ran(src), "ab ab ab ba\n")
+
+    // `cs` and the bytes in hex after a leading 1: "ab" is `cs16162`, "ba" `cs16261`.
+    val ir = svp_emit(src)
+
+    assert_eq(svp_defined(ir, ["tag", "cs16162"]), 1, ir)
+    assert_eq(svp_defined(ir, ["tag", "cs16261"]), 1, ir)
+
+@test("two texts are two types, and the refusal shows each quoted and escaped")
+svp_two_texts_two_types()
+    if !svp_ready() then return
+
+    val said = svp_emit("struct Box[const Name: string]\n    v: int\n" +
+                        "val b: Box[\"x y\"] = Box[\"z\\\"\u{e9}\\n\"](1)\nprintln(b.v)\n")
+
+    assert(said.index_of("declared Box[\"x y\"] but the value is Box[\"z\\\"\u{e9}\\n\"]").is_some(), said)
+
+@test("and a char value argument is shown escaped too")
+svp_char_argument_shown_escaped()
+    if !svp_ready() then return
+
+    val said = svp_emit("struct C[const K: char]\n    v: int\n" +
+                        "val c: C['\\n'] = C['\\''](1)\nprintln(c.v)\n")
+
+    assert(said.index_of("declared C['\\n'] but the value is C['\\'']").is_some(), said)
+
+@test("the empty string, a NUL, quotes and spaces, non-ASCII and 4 KB of text each make a symbol")
+svp_odd_bytes()
+    if !svp_ready() then return
+
+    var long = ""
+
+    for _ in 0..<4096
+        long = long + "q"
+
+    val src = svp_tag + "println(tag[\"\"]().len, tag[\"a\\0b\"]().len, tag[\"sp \\\"q\\\" \u{e9}\"](), " +
+              s"tag[\"$long\"]().len, tag[\"$long!\"]().len)\n"
+
+    assert_eq(svp_ran(src), "0 3 sp \"q\" \u{e9} 4096 4097\n")
+
+// -- what is refused --------------------------------------------------------------------------------
+
+@test("an integer parameter refuses a string, and a string parameter an integer, char or bool")
+svp_kinds_do_not_mix()
+    if !svp_ready() then return
+
+    val said = svp_emit(svp_tag + "gi[const N: int]() -> int = N\n" +
+                        "println(gi[\"a\"]())\nprintln(tag[3]())\nprintln(tag['c']())\nprintln(tag[true]())\n")
+
+    assert(said.index_of("'N' of 'gi' is int, but string was given").is_some(), said)
+    assert(said.index_of("'S' of 'tag' is string, but int was given").is_some(), said)
+    assert(said.index_of("'S' of 'tag' is string, but char was given").is_some(), said)
+    assert(said.index_of("'S' of 'tag' is string, but bool was given").is_some(), said)
+
+@test("a string parameter is no array length and no integer operand")
+svp_not_an_integer()
+    if !svp_ready() then return
+
+    val said = svp_emit("arr[const S: string]() -> int\n    val a: [S]int = [0; S]\n    1\n" +
+                        "plus[const S: string]() -> int = S + 1\n" +
+                        "sh[const S: string]() -> int = 1 << S\n" +
+                        "println(arr[\"ab\"](), plus[\"ab\"](), sh[\"ab\"]())\n")
+
+    assert(said.index_of("an array length must be a constant").is_some(), said)
+    assert(said.index_of("'+' needs matching types, got string and int").is_some(), said)
+    assert(said.index_of("'<<' shifts by a count, and string is not an integer").is_some(), said)
+
+@test("a string read at run time is not a value argument")
+svp_runtime_string_refused()
+    if !svp_ready() then return
+
+    val said = svp_emit(svp_tag + "var s = \"x\"\ns = s + \"y\"\nprintln(tag[s]())\n")
+
+    assert(said.index_of("a value argument must be a constant").is_some(), said)
+
+@test("a type's string argument computed in a signature is refused as an integer one is")
+svp_signature_arithmetic_refused()
+    if !svp_ready() then return
+
+    val said = svp_emit("struct Box[const Name: string]\n    v: int\n" +
+                        "loud[const S: string](b: Box[S]) -> Box[S + \"!\"] = Box[S + \"!\"](b.v)\n" +
+                        "println(loud(Box[\"a\"](1)).v)\n")
+
+    assert(said.index_of("computes with the value parameter 'S'").is_some(), said)
+
+// -- the body ---------------------------------------------------------------------------------------
+
+@test("inside the body the parameter is a string constant: const fns, if const, .len, subscripts")
+svp_body_uses()
+    if !svp_ready() then return
+
+    assert_eq(svp_ran(raw"""
+        const checked(s: string) -> bool = s.len > 0 && s[0] == u8('x')
+        shown[const S: string, T: Display](x: T) -> string
+            if const !checked(S)
+                compile_error(s"bad spec '$S'")
+            s"$S:$x:${S.len}:${S[1]}"
+        println(shown["x1", int](3), shown["xyz", string]("w"))
+        """), "x1:3:2:49 xyz:w:3:121\n")
+
+@test("a compile_error over the spec fires at the instantiation that gave a bad one, not the declaration")
+svp_compile_error_at_the_call()
+    if !svp_ready() then return
+
+    val said = svp_emit(raw"""
+        const checked(s: string) -> bool = s.len > 0 && s[0] == u8('x')
+        shown[const S: string, T: Display](x: T) -> string
+            if const !checked(S)
+                compile_error(s"bad spec '$S'")
+            s"$S:$x"
+        println(shown["x1", int](3))
+        println(shown["y1", int](3))
+        """)
+
+    assert(said.index_of("bad spec 'y1'").is_some(), said)
+    assert(said.index_of("main.sysl:7:").is_some(), said)
+    assert(said.index_of("bad spec ''").is_none(), said)
+    assert(said.index_of("bad spec 'x1'").is_none(), said)
+
+@test("a parameter is inferred from a type that carries it, and never from a string argument")
+svp_inference()
+    if !svp_ready() then return
+
+    assert_eq(svp_ran(raw"""
+        struct Box[const Name: string]
+            v: int
+        name_of[const S: string](b: Box[S]) -> string = S
+        println(name_of(Box["q"](1)))
+        """), "q\n")
+
+    val said = svp_emit(svp_tag + "echo[const S: string](s: string) -> string = S\nprintln(echo(\"a\"))\n")
+
+    assert(said.index_of("'S'").is_some(), said)
+
+// -- interactions -----------------------------------------------------------------------------------
+
+@test("defaults, a default computed from an earlier parameter, a member's own and a trait impl")
+svp_defaults_members_traits()
+    if !svp_ready() then return
+
+    assert_eq(svp_ran(raw"""
+        struct Box[const Name: string]
+            v: int
+            name(self) -> string = Name
+            tagged[const T: string](self) -> string = T + Name
+        struct Pair[const A: string, const B: string = A + "!"]
+            v: int
+            both(self) -> string = A + "/" + B
+        def[const S: string = "dflt"]() -> string = S
+        trait Named
+            label(self) -> string
+        impl[const S: string] Named for Box[S]
+            label(self) -> string = s"<$S>"
+        val p: Pair["x"] = Pair(1)
+        val b = Box["n"](4)
+        println(p.both(), def(), def["o"](), b.name(), b.tagged["#"](), b.label())
+        """), "x/x! dflt o n #n <n>\n")
+
+@test("a library's string-parameter type and a generic over it, used from a program")
+svp_through_a_library()
+    if !lbr_ready() then return
+
+    val root = lfa_root("named", "module named\n\nstruct Box[const Name: string]\n    v: int\n\n" +
+                        "made() -> Box[\"k y\"] = Box(7)\n\n" +
+                        "name_of[const S: string](b: Box[S]) -> string = S\n")
+    val prog = lbr_program("val b: named.Box[\"k y\"] = named.made()\n" +
+                           "println(named.name_of(b), b.v, named.name_of(named.Box[\"z\"](1)))\n")
+
+    assert_eq(lbr_run(prog, [root]), "k y 7 z\n")
+    lbr_drop([root, prog])
+
+@test("sysl doc shows a string value parameter, its default and a type argument as written")
+svp_doc_signature()
+    val r = parse(source_of("t.sysl", "module m\n\nf[const S: string = \"a\\\"b\"](b: Box[\"x y\"]) -> int = 1\n"))
+
+    assert(r.ok())
+
+    var found: Buf[string] = buf()
+
+    for item in r.program.body
+        doc_signature(item) match
+            Some(t) -> found.push(t)
+            None -> ()
+
+    assert_eq(found.len(), 1)
+    assert_eq(found[0], "f[const S: string = \"a\\\"b\"](b: Box[\"x y\"]) -> int")
