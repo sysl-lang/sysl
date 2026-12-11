@@ -1465,17 +1465,15 @@ private refuse_unimplementable(a: &Analysis, scope: Scope, span: Span, ty: Type)
         return
     end if
 
+    // **A raw pointer and a weak reference are types of their own** (`reference/traits.md § A raw
+    // pointer, a weak reference, a task`): each is a value with members of its own -- an address that
+    // may be null, a handle that may have outlived its target -- so a block may be written for one, or
+    // for every one through its shape (`*T`, `weak T`). A member the pointer's own blocks give it is
+    // found ahead of the pointee's (`member_call.sysl`'s `pointer_own_member`). A counted reference
+    // stays a mode: a `&T` *is* the `T` it reaches, shared, and every member call sees through it.
     ty match
-        Ptr(inner, _, _) -> a.fault(scope, span, mode_is_not_a_type("*", *inner))
         Ref(inner, sync, _) -> a.fault(scope, span,
                                     mode_is_not_a_type(if sync then "&sync " else "&", *inner))
-        // The third mode, refused for the same reason with a sharper consequence: a member call
-        // reaches through a `*T` and a `&T`, and through a `weak T` it reaches nothing at all.
-        Weak(inner) -> a.fault(scope, span, s"'weak ${type_show(*inner)}' is a way of holding a " +
-                               s"${type_show(*inner)} rather than a type of its own — and nothing " +
-                               "goes through one but 'get()', so a member written here could never " +
-                               s"be called. Write the 'impl' for ${type_show(*inner)}, which " +
-                               "'get()' hands back")
         VaList -> a.fault(scope, span,
                           "a va_list is an ABI primitive, not something to implement a trait for")
         _ -> ()
@@ -1720,8 +1718,13 @@ private shape_symbol(ty: Type, shape: string) -> string = ty match
         if shape == ArrayShape then "arr"
         else if is_elements_shape(shape) then s"arrs.${mangle(*elem)}"
         else s"arr$n"
-    Struct(d) -> if shape == PackShape then "tuple" else s"tuple${d.targs.len()}"
+    Struct(d) ->
+        if d.base == TaskBase then "task"
+        else if shape == PackShape then "tuple"
+        else s"tuple${d.targs.len()}"
     Vector(_, lane, _) -> if shape == VectorShape then "vec" else s"vecs.${mangle(*lane)}"
+    Ptr(_, _, _) -> "ptr"
+    Weak(_) -> "weak"
     _ -> "tuple"
 
 // The block's own parameters in the order a generic type applies them.

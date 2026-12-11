@@ -1091,6 +1091,13 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
             _ -> ()
     end if
 
+    // **A raw pointer's own members answer where its pointee has none of the name** -- a block written
+    // for the pointer (`impl[T] Tr for *T`, `impl Tr for *P`) is reached by a call on the pointer, and
+    // a call through it reaches the pointee's member first, as it always has, so a `(*self)` body
+    // calling `self.m()` still means its own type's `m`.
+    if pointer_own_member(cx, held, rty, name) then
+        return call_declared(cx, span, receiver, held, name, args, expected, via, targs)
+
     // **`nonnull` is every raw pointer's** -- `p.nonnull()` answers `Some` of the same address as a
     // pointer that is never null, or `None` for null -- unless the pointee's own type has a member of
     // the name, which a call through the pointer reaches as it always has.
@@ -1127,7 +1134,12 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
             if downcast_named(cx, rty, name) then object_downcast(cx, span, receiver, rty, name, args, targs)
             else call_erased(cx, span, receiver, rty, name, args, expected, targs)
         // Everything about a weak reference is behind `get()`, including whether there still is one.
-        Weak(inner) -> weak_get(cx, span, receiver, *inner, name, args)
+        // A block written for the weak reference itself (`impl[T] Tr for weak T`) gives it members of
+        // its own, which never go near the target; `get` stays the compiler's.
+        Weak(inner) ->
+            if name != "get" && has_member_at(cx.an, member_key(cx.an, rty, name).0, name) then
+                call_declared(cx, span, receiver, rty, name, args, expected, via, targs)
+            else weak_get(cx, span, receiver, *inner, name, args)
         Str ->
             if claims_lanes(cx, rty, name) then cx.err(span, no_lanes_in_a_string(name))
             else call_declared(cx, span, receiver, rty, name, args, expected, via, targs)
@@ -1412,6 +1424,14 @@ end assumed_member
 
 // Whether a member of that name is the type's own -- declared for it, supplied by a trait it
 // implements, or promised by a bound -- which then wins over the one every value has.
+// Whether a call on a raw pointer is for a member of the pointer itself: one some block gives the
+// pointer's type or its shape, where the pointee it would otherwise reach through has none.
+private pointer_own_member(cx: &Analyzer, held: Type, rty: Type, name: string) -> bool = held match
+    Ptr(inner, _, _) ->
+        !is_trait(*inner) && has_member_at(cx.an, member_key(cx.an, held, name).0, name) &&
+        !owns_member(cx, rty, name)
+    _ -> false
+
 private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
     Abstract(_, bounds) -> licensed_member(cx, rty, bounds, name).is_some()
     Trait(_, _, _) -> unslotted_member(cx, rty, name)
