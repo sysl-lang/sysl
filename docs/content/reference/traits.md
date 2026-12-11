@@ -815,11 +815,13 @@ println(a.total())
 **An array's length is part of its type**, so `[2]int` and `[3]int` are two types and may implement
 the same trait differently.
 
-Two subjects are refused, because an implementation for either would have no effect:
+A raw pointer and a weak reference are values of their own, so each may be an `impl` subject
+([§ A raw pointer, a weak reference, a task](#a-raw-pointer-a-weak-reference-a-task)). Two subjects
+are refused, because an implementation for either would have no effect:
 
-- **a memory mode**, such as `*Point` or `&Point`. A mode is a way of *holding* a `Point` rather than
-  a separate type, and a member call already sees through one level of `*` or `&` to find the
-  receiver's members, so an `impl` for the mode would register members nothing could reach;
+- **a counted reference**, such as `&Point`. It is a way of *holding* a `Point` rather than a
+  separate type, and a member call already sees through it to find the receiver's members, so an
+  `impl` for it would register members nothing could reach;
 - **a trait object**, such as `*Show`. An `impl` says how one particular type behaves, and an erased
   value does not know which type it holds.
 
@@ -830,14 +832,14 @@ struct P
 trait Show2
     show2(self) -> int
 
-impl Show2 for *P
+impl Show2 for &P
     show2(self) -> int = 1
 
 println(1)
 ```
 
 ```error
-'*P' is a way of holding a P rather than a type of its own — write the 'impl' for P
+'&P' is a way of holding a P rather than a type of its own — write the 'impl' for P
 ```
 
 **A compiler-provided member cannot be implemented, for the same reason a field cannot.** `len` on a
@@ -1189,6 +1191,163 @@ println(1)
 
 Refusing is the right default: two overlapping blocks are usually a mistake, such as an accidental
 duplicate or a block placed in the wrong module, and the refusal finds it.
+
+#### A raw pointer, a weak reference, a task
+
+Every raw pointer, every weak reference and every task is a shape too, so one block covers the whole
+family: `impl[T] Tr for *T`, `impl[T] Tr for weak T`, `impl[T] Tr for Task[T]`. Unit is a single
+type and takes an ordinary `impl Tr for ()`. Each block is reached by a call, meets a bound, and is
+instantiated per receiver, as a slice's is:
+
+```sysl
+trait Tag
+    tag(self) -> string
+
+struct P
+    v: int
+
+impl Tag for ()
+    tag(self) -> string = "unit"
+
+impl[T] Tag for *T
+    tag(self) -> string = "pointer"
+
+impl[T] Tag for weak T
+    tag(self) -> string = "weak"
+
+impl[T] Tag for Task[T]
+    tag(self) -> string = "task"
+
+named[T: Tag](x: T) -> string = x.tag()
+
+async seven() -> int = 7
+
+main()
+    var p = P(1)
+    val q: *P = &p
+    val r: &P = P(2)
+    val w: weak P = r
+    println(q.tag(), w.tag(), named(()), named(seven()))
+```
+
+```output
+pointer weak unit task
+```
+
+**A pointer's shape keeps whether it may be written through**, unlike a slice's, because a member may
+hand a pointer back. `*T` covers the pointers that may be written through. `*const T` covers every
+pointer, with a writable one matched second, since reading through any pointer is allowed. Where both
+blocks exist, `*T` is the more specific for a writable pointer. So a member answers with the licence
+of the pointer it was called on:
+
+```sysl
+trait Again
+    type Out
+    again(self) -> Self::Out
+
+struct P
+    v: int
+
+impl[T] Again for *T
+    type Out = *nonnull T
+    again(self) -> *nonnull T = self.nonnull().unwrap()
+
+impl[T] Again for *const T
+    type Out = *const nonnull T
+    again(self) -> *const nonnull T = self.nonnull().unwrap()
+
+main()
+    var p = P(1)
+    val w: *P = &p
+    val r: *const P = &p
+    val a = w.again()
+    a.v = 5
+    println(r.again().v)
+```
+
+```output
+5
+```
+
+A read-only pointer never reaches the `*T` block, so what the `*const T` block hands back may not be
+written through:
+
+```sysl
+trait Again
+    type Out
+    again(self) -> Self::Out
+
+struct P
+    v: int
+
+impl[T] Again for *const T
+    type Out = *const nonnull T
+    again(self) -> *const nonnull T = self.nonnull().unwrap()
+
+main()
+    var p = P(1)
+    val w: *P = &p
+    val b = w.again()
+    b.v = 5
+```
+
+```error
+this is reached through a '*const nonnull P', which may be read and not written
+```
+
+Whether a pointer may be null is not part of its shape, so a block for every `*nonnull T` would be
+reached by null pointers too, and is refused. A block written over `*T` asks `nonnull()` where it
+needs to.
+
+**A call through a pointer reaches the pointee's member first**, as it always has. A pointer's own
+member answers only where the pointee has none of that name, and an associated type follows the same
+rule. This is what keeps a `(*self)` body's `self.tag()` meaning its own type's `tag`:
+
+```sysl
+trait Tag
+    tag(self) -> string
+
+struct P
+    v: int
+
+impl Tag for P
+    tag(self) -> string = "P"
+
+impl[T] Tag for *T
+    tag(self) -> string = "pointer"
+
+main()
+    var p = P(1)
+    var x = 2
+    val q: *P = &p
+    val i: *int = &x
+    println(q.tag(), i.tag())
+```
+
+```output
+P pointer
+```
+
+A pointer's own member is handed the pointer itself, and a `*self` member is handed the pointer's
+address. A weak reference's member is called on the weak reference without `get()`, and its target
+is still reached only through `get()`, which a block may not declare:
+
+```sysl
+trait Getter
+    get(self) -> int
+
+impl[T] Getter for weak T
+    get(self) -> int = 0
+
+println(1)
+```
+
+```error
+'get' is a member the compiler provides for every weak reference — a member of this name would hide it
+```
+
+A block for a pointer type written out in full, such as `impl Tr for *P`, overlaps the shapes that
+cover it and needs `override` beside them, exactly as `[]int` beside `[]T` does.
 
 ### `override` — when the overlap is deliberate
 

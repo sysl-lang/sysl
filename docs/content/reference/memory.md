@@ -355,7 +355,9 @@ println(parent_of(root), parent_of(kid))
 - **It is a type, not an operator.** A `&T` becomes a `weak T` wherever a `weak T` is what the context
   asked for, and never the other way: becoming a `&T` is the operation that can fail.
 - **Reading one is a question, `get()`**, answering `Option[&T]` with a count taken for the caller.
-  No field, method or `==` is reached through a weak reference directly.
+  No field, method or `==` of the target is reached through a weak reference directly. A block written
+  for the weak reference itself (`impl[T] Tr for weak T`) gives it members of its own, called without
+  `get()` ([traits.md](/reference/traits/#a-raw-pointer-a-weak-reference-a-task)).
 - **An empty one is written `None`** — the weak reference's own empty value, not an `Option` — and it
   is the **zero value** of `weak T`, so a struct with a weak field still has one. `None` is also the
   only default a `weak T` parameter can have: anything naming an object would have to outlive every
