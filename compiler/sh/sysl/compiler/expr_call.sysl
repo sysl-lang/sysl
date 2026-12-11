@@ -5452,7 +5452,7 @@ private call_through(cx: &Analyzer, span: Span, name: string, args: Buf[Expr],
 
             if read.is_some() then recv = read.unwrap()
 
-            call_member(cx, span, recv, "call", spread_over_params(cx, args), expected)
+            call_member(cx, span, recv, "call", spread_over_params(cx, local.ty, args), expected)
 end call_through
 
 // The result a parameter bounded by the call-trait family yields (`[F: Fn(..A) -> R]`), where the
@@ -5492,10 +5492,17 @@ end call_through_family
 
 // **A tuple held by a name spreads over a callable's ordinary parameters**, one part each: `f(xs...)`
 // with `xs: (int, string)` is `f(xs.0, xs.1)`. It is how a body bounded by `Fn(..A) -> R` calls the
-// callable with its pack, and the one place a tuple spreads anywhere but into a pack tail. A call
-// whose spread is anything else is left to `pack_rest`, which says what is wrong with it.
-private spread_over_params(cx: &Analyzer, args: Buf[Expr]) -> Buf[Expr]
+// callable with its pack, and the one place a tuple spreads anywhere but into a pack tail. The tuple
+// must have as many parts as the callable has parameters; a call whose spread is anything else is
+// left to `pack_rest`, which says what is wrong with it.
+private spread_over_params(cx: &Analyzer, callee: Type, args: Buf[Expr]) -> Buf[Expr]
     if args.len() != 1 then return args
+
+    val arity = callable_of(cx.an, callee) match
+        Some(b) -> fn_parts(b.name, b.args) match
+            Some(parts) -> parts.0.len()
+            None -> return args
+        None -> return args
 
     val v = *args[0].kind match
         Spread(inner) -> inner
@@ -5507,7 +5514,7 @@ private spread_over_params(cx: &Analyzer, args: Buf[Expr]) -> Buf[Expr]
             None -> None
         _ -> None
 
-    if n.is_none() then return args
+    if n.is_none() || n.unwrap() != arity then return args
 
     var out: Buf[Expr] = buf()
 
@@ -5517,9 +5524,20 @@ private spread_over_params(cx: &Analyzer, args: Buf[Expr]) -> Buf[Expr]
     out
 end spread_over_params
 
-// How many parts a tuple has, where the type is one.
+// How many parts a tuple has, where the type is one; the empty pack's tuple is `unit`. The tuple of a
+// pack read at its definition is no tuple of a known width: its parts are the walk's two stand-ins
+// (`A#0`, `A#1`), and only the family bound's own call takes it (`call_through_family`).
 private tuple_width(t: Type) -> Option[usize] = t match
-    Struct(d) -> if d.base == tuple_base(d.targs.len()) then Some(d.targs.len()) else None
+    Unit -> Some(0)
+    Struct(d) ->
+        if d.base != tuple_base(d.targs.len()) then return None
+
+        for part in d.targs
+            part match
+                Abstract(n, _) -> if n.contains("#") then return None
+                _ -> ()
+
+        Some(d.targs.len())
     _ -> None
 
 // The type a declaration hands back, which is `unit` where nothing was written.

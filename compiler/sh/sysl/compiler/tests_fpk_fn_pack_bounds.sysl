@@ -1,0 +1,227 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.split
+
+// A callable's shape over a pack, `[F: Fn(..A) -> R]` (`reference/generics.md § A callable bounded
+// over a pack`, `reference/types.md § Function types`). It is a bound over the whole call-trait
+// family: a type meets it by implementing the call trait of some arity, which binds `A` to that
+// arity's parameter list and `R` to its result. In the body `f(xs...)` spreads the pack's tuple over
+// the callable's parameters, and each instantiation is the direct call of that arity.
+//
+// The axes: what meets it (closure, named function, `&Fn`, a type's own `impl FnN`); the arity (0, 1,
+// 3); what settles `A` (the arguments, the callable); a pack spread over a fixed-arity callable; what
+// is refused (no call trait, a part that disagrees, a wrong width, a pack beside other parameters, a
+// second arity on one type); the fixed-arity bound beside it; what the call costs (the IR).
+// Not here: a callable as an implementation's subject (`impl[..A, R, F: Fn(..A) -> R] Tr for F`),
+// which is a separate item.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+// What a program printed, or what the build had to say about it.
+private fpk_ran(text: string) -> string
+    val root = make_temp_dir("sysl-fpk").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fpk_ran
+
+// The program builds, runs and prints exactly this.
+private fpk_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    assert_eq(fpk_ran(text), want)
+
+// The build is refused, and what it said. Empty without the library.
+private fpk_refused(text: string) -> string
+    if xvr_no_library() then return ""
+
+    val root = make_temp_dir("sysl-fpk").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(s"$root/built"))
+
+    remove_dir_all(root).unwrap_or(())
+
+    made match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            assert(false, "the program was accepted")
+            ""
+end fpk_refused
+
+// The whole lowered program, which has to have been accepted. Empty without the library.
+private fpk_ir(text: string) -> string
+    if xvr_no_library() then return ""
+
+    val root = make_temp_dir("sysl-fpk").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val made = emit_llvm_text(root, None)
+
+    remove_dir_all(root).unwrap_or(())
+
+    made match
+        Err(why) ->
+            assert(false, failure_text(why))
+            ""
+        Ok(emitted) ->
+            assert(emitted.report.is_empty(), analysis_report(emitted.report))
+            emitted.text
+end fpk_ir
+
+// The forwarding function every case calls through.
+private fpk_call_with() -> string = "call_with[F: Fn(..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(xs...)\n"
+
+// A type of one's own implementing the call trait of three parameters.
+private fpk_adder() -> string = raw"""
+    struct Adder
+        k: int
+    impl Fn3[int, int, int, int] for Adder
+        call(*self, a: int, b: int, c: int) -> int = a + b + c + self.k
+    """
+
+// -- what meets it, at each arity -----------------------------------------------------------------
+
+// The bound was read as `Fn1[(..A), R]` -- the one-parameter call trait taking the pack's tuple --
+// so a two-parameter closure was refused.
+@test("Fn(..A) -> R is the family, not the one-parameter call trait")
+fpk_not_one_parameter() = fpk_prints(fpk_call_with() + "println(call_with((a, b) -> a + b, 1, 2))", "3\n")
+
+@test("a closure meets it at arity 0, 1 and 3")
+fpk_closures() =
+    fpk_prints(fpk_call_with() + "println(call_with(() -> 42))\n" +
+               "println(call_with((x: int) -> x > 0, 5))\n" +
+               "println(call_with((a: int, s: string, b: bool) -> if b then a + int(s.len) else a, 1, \"abc\", true))",
+               "42\ntrue\n4\n")
+
+@test("a named function meets it at arity 0, 1 and 3")
+fpk_named_functions() =
+    fpk_prints(fpk_call_with() + "tick() -> int = 7\ntwice(x: int) -> int = x * 2\n" +
+               "sum3(a: int, b: int, c: int) -> int = a + b + c\n" +
+               "println(call_with(tick))\nprintln(call_with(twice, 21))\nprintln(call_with(sum3, 1, 2, 3))",
+               "7\n42\n6\n")
+
+@test("a counted &Fn object meets it")
+fpk_an_object() =
+    fpk_prints(fpk_call_with() + "val obj: &Fn(int) -> int = (x) -> x + 1\nprintln(call_with(obj, 9))", "10\n")
+
+@test("a type's own impl FnN meets it")
+fpk_a_user_type() = fpk_prints(fpk_adder() + fpk_call_with() + "println(call_with(Adder(100), 1, 2, 3))", "106\n")
+
+@test("a capturing closure meets it, and R is what it yields")
+fpk_a_capture() =
+    fpk_prints(fpk_call_with() + "var k = 10\nk += 1\nval s: string = call_with((n: int) -> s\"${n + k}\", 1)\nprintln(s)",
+               "12\n")
+
+// -- a pack spread over a fixed arity -------------------------------------------------------------
+
+@test("a pack spreads over a fixed-arity callable's parameters")
+fpk_spread_over_fixed() =
+    fpk_prints("spread[..A](f: (int, int) -> int, xs: ..A) -> int = f(xs...)\nprintln(spread((a, b) -> a - b, 10, 4))",
+               "6\n")
+
+@test("a pack of the wrong width is refused where it is instantiated")
+fpk_spread_wrong_width() =
+    assert(fpk_refused("spread[..A](f: (int, int) -> int, xs: ..A) -> int = f(xs...)\n" +
+                       "println(spread((a, b) -> a - b, 10))")
+               .contains("'...' says this argument is already the slice a '...T' parameter collects"))
+
+// -- what is refused ------------------------------------------------------------------------------
+
+@test("a type with no call trait does not meet it")
+fpk_no_call_trait() =
+    assert(fpk_refused(fpk_call_with() + "struct Plain\n    k: int\nprintln(call_with(Plain(1), 5))")
+               .contains("cannot infer the type argument 'R' of 'call_with'"))
+
+@test("an argument the callable does not take is refused")
+fpk_a_part_disagrees() =
+    assert(fpk_refused(fpk_call_with() + "twice(x: int) -> int = x * 2\nprintln(call_with(twice, \"s\"))")
+               .contains("'x' of 'twice' is int, but string was given"))
+
+@test("more arguments than the callable takes are refused")
+fpk_too_many() =
+    assert(fpk_refused(fpk_call_with() + "twice(x: int) -> int = x * 2\nprintln(call_with(twice, 1, 2))")
+               .contains("function 'twice' takes 1 argument, but 2 arguments were given"))
+
+@test("a pack beside other parameters is refused where it is written")
+fpk_mixed_pack() =
+    assert(fpk_refused("first[F: Fn(int, ..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(1, xs...)\nprintln(1)")
+               .contains("'Fn(..A)' takes the pack as its whole parameter list — a pack beside other " +
+                         "parameters names no one call trait"))
+
+// The family bound could not tell which arity a type with two would mean; the language never lets
+// one type hold two, so the question does not arise.
+@test("a type cannot implement the call traits of two arities")
+fpk_two_arities() =
+    assert(fpk_refused(raw"""
+        struct Both
+            k: int
+        impl Fn1[int, int] for Both
+            call(*self, a: int) -> int = a + self.k
+        impl Fn2[int, int, int] for Both
+            call(*self, a: int, b: int) -> int = a + b + self.k
+        println(1)
+        """).contains("type 'Both' already has a member named 'call'"))
+
+// -- beside the fixed-arity bound ------------------------------------------------------------------
+
+@test("a fixed-arity bound is unchanged beside it")
+fpk_fixed_unchanged() =
+    fpk_prints(fpk_call_with() + "apply2[F: Fn(int, int) -> R, R](f: F, a: int, b: int) -> R = f(a, b)\n" +
+               "println(apply2((x, y) -> x * y, 3, 4))\nprintln(call_with((x: int, y: int) -> x * y, 3, 4))",
+               "12\n12\n")
+
+// -- what it costs --------------------------------------------------------------------------------
+
+// Each copy of `call_with` takes the callable's own type and calls the `call` of its arity directly:
+// nothing is allocated, nothing is counted and nothing goes through a table.
+@test("each instantiation is a direct call of its arity, with nothing allocated")
+fpk_a_direct_call()
+    if xvr_no_library() then return
+
+    val ir = fpk_ir(fpk_adder() + fpk_call_with() +
+                    "println(call_with(Adder(100), 1, 2, 3))\nprintln(call_with((x: int) -> x + 1, 4))")
+    var copies = 0
+    var direct = 0
+    var inside = false
+
+    for line in split(ir, "\n")
+        assert(!(line.contains("call") && line.contains("@malloc")), line)
+        assert(!line.contains("%arc.$closure"), line)
+
+        if line.starts_with("define") && line.contains("@call_with.")
+            inside = true
+            copies += 1
+        else if inside && line.starts_with("}")
+            inside = false
+        else if inside && line.contains(" call ")
+            if line.contains("@Adder.call(") || line.contains("@$closure0.call(") then direct += 1
+        end if
+    end for
+
+    assert_eq(copies, 2)
+    assert_eq(direct, 2)
+end fpk_a_direct_call
