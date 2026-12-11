@@ -1098,20 +1098,27 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
     if pointer_own_member(cx, held, rty, name) then
         return call_declared(cx, span, receiver, held, name, args, expected, via, targs)
 
-    // **`nonnull` is every raw pointer's** -- `p.nonnull()` answers `Some` of the same address as a
-    // pointer that is never null, or `None` for null -- unless the pointee's own type has a member of
-    // the name, which a call through the pointer reaches as it always has.
+    // **A C function pointer's `nonnull` is the compiler's**: a raw pointer's is the library's
+    // `Nullable` block for `*T` and `*const T`, but `*extern(…) -> R` is a family no block can name
+    // (`reference/ffi.md`), so its `Option[*nonnull extern(…) -> R]` is made here, as the same
+    // retyping the library's block is.
     if name == "nonnull" && !owns_member(cx, rty, name)
-        val checked = nonnull_call(cx, span, receiver, held, args)
+        val checked = c_fn_nonnull(cx, span, receiver, held, args)
 
         if checked.is_some() then return checked.unwrap()
     end if
 
-    // **Every value answers `to_string()` and `debug_string()`**, by the compiler, where its type has
-    // no member of that name: the string its `Display` writes (its `Debug`, else `<T>`, where it has
-    // none) and the string its `Debug` writes -- what `s"${x}"` and `f"${x}%?"` become.
-    if (name == "to_string" || name == "debug_string") && !owns_member(cx, rty, name) then
-        return rendered_member(cx, span, receiver, name, args)
+    // **`debug_string` is `Debug`'s provided member**, and a value whose whole rendering is a
+    // placeholder is told so at the call, where `debug(x)` tells it at its argument. A value that is
+    // `Debug` by the compiler's rule has no block to provide it from, so it is answered here with what
+    // the rule shows, as its `debug` is below.
+    if name == "debug_string" && args.is_empty()
+        val v = through_ref(cx, receiver)
+
+        warn_placeholder_named(cx, span, "this value", v)
+
+        if debug_by_rule(rty) && !owns_member(cx, rty, name) then return rule_debug_string(cx, span, v)
+    end if
 
     // A value that is `Debug` by the compiler's rule has no block to call, so its `debug` is the
     // rule's (`reference/traits.md § What is shown by rule`).
@@ -1438,22 +1445,6 @@ private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
     Trait(_, _, _) -> unslotted_member(cx, rty, name)
     Weak(_) -> false
     _ -> has_method_named(cx, rty, name)
-
-// `x.to_string()` / `x.debug_string()` where the type has none of its own: the value, read through a
-// reference as every rendering form reads it, rendered as `s"${x}"` / `f"${x}%?"` render it. (A written
-// type-argument list never reaches here: brackets after a name the receiver has no method of are a
-// subscript, as `method_written` reads them.)
-private rendered_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string,
-                        args: Buf[Expr]) -> TExpr
-    if !args.is_empty() then
-        return cx.err(span, s"'$name' takes no arguments — it renders the value it is called on")
-
-    val v = through_ref(cx, receiver)
-
-    warn_placeholder_named(cx, span, "this value", v)
-
-    if name == "to_string" then str_of(cx, span, v, "to_string") else debug_of(cx, span, v)
-end rendered_member
 
 // A member the tables hold, called.
 private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name: string,
@@ -3720,13 +3711,12 @@ private no_such_member(cx: &Analyzer, span: Span, rty: Type, name: string) -> TE
                             s"cannot read field '$name' of ${type_show(rty)}${data_pointer_hint(rty, name)}")
 end no_such_member
 
-// `p.nonnull()` -- the pointer as one that is never null: `Some` of the same address, or `None` where
-// it is null. It costs nothing, the `Option[*nonnull T]` being the address alone (`layout.sysl`'s
-// `null_niche`), so it is a retyping. A pointer to a trait is two words, with no niche, and has no
-// such member; `None` hands the call on to the lookup that says so.
-private nonnull_call(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, args: Buf[Expr]) -> Option[TExpr]
+// `f.nonnull()` on a C function pointer -- the pointer as one that is never null: `Some` of the same
+// address, or `None` where it is null. It costs nothing, the `Option[*nonnull extern(…) -> R]` being
+// the address alone (`layout.sysl`'s `null_niche`), so it is a retyping. Any other receiver answers
+// `None`, handing the call on to the lookup that finds the library's block or says there is none.
+private c_fn_nonnull(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, args: Buf[Expr]) -> Option[TExpr]
     val target = held match
-        Ptr(inner, ro, _) -> if is_trait(*inner) then return None else Ptr(inner, ro, true)
         CFn(ps, r, marks) -> CFn(ps, r, with_nonnull(marks, true))
         _ -> return None
 
@@ -3738,7 +3728,7 @@ private nonnull_call(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, arg
 
     opt_args.push(target)
     Some(TExpr(span, TCast(receiver, reinstantiate(cx.an, library_key("Option"), opt_args))))
-end nonnull_call
+end c_fn_nonnull
 
 // `r.into_raw()` -- a counted reference given up as the address of its payload, a `*T` that carries
 // one count of the object away with it (`from_raw` in `sysl.raw` adopts it back). It is asked of the
