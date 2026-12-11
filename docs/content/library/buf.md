@@ -637,10 +637,13 @@ questions asked by a predicate rather than by a value, which [`sysl.seq`](/libra
 ## Sorting and removing repeats
 
 [`sysl.slices`](/library/slices/) sorts in place and never allocates, so its stable sort asks the
-caller for scratch. A buffer already has an allocator, so three forms bring their own storage:
+caller for scratch. A buffer already has an allocator, so these forms bring their own storage:
 
 - `b.sort_stable()` puts the elements in order, keeping equal ones in the order they had. It
   merges through a copy of the buffer, made for the call and given up after it.
+- `b.sort_stable_by(lt)` and `b.sort_stable_by_key(key)` do the same in the order a closure gives,
+  so they ask nothing of the element type: `lt` is a strict "comes before", and `key` is worked out
+  at each comparison.
 - `b.dedup()` keeps the first of each run of equal neighbours and **truncates** to what is left,
   dropping the elements it took out. On a sorted buffer that leaves each value once.
 - `sorted(xs)` answers a stably sorted copy of a slice in storage of its own, and leaves `xs` as it
@@ -661,16 +664,27 @@ println(b)
 val xs = [(2, "b"), (1, "a"), (2, "a")]
 
 println(sorted(xs), xs)
+
+var words: Buf[string] = buf()
+
+for w in ["pear", "fig", "plum", "kiwi"] do words.push(w)
+
+words.sort_stable_by_key(w -> w.len)
+println(words)
+words.sort_stable_by((a, b) -> a.len > b.len)
+println(words)
 ```
 
 ```output
 [1, 1, 2, 3, 3]
 [1, 2, 3]
 [(1, a), (2, a), (2, b)] [(2, b), (1, a), (2, a)]
+[fig, pear, plum, kiwi]
+[pear, plum, kiwi, fig]
 ```
 
-`sort_stable` and `sorted` need `<` on the element type and `dedup` needs `==`. For the unstable
-sort, and for the forms that take an order or a key, use the slice functions over `b.view_mut()`.
+`sort_stable` and `sorted` need `<` on the element type and `dedup` needs `==`; the `_by` forms
+need neither. For the unstable sort, use the slice functions over `b.view_mut()`.
 
 ## How a push is seen follows from how the `Buf` is held
 
@@ -919,6 +933,48 @@ println(cells[0].n, cells[1].n, cells[2].n)
 
 A buffer of separate objects is a loop that makes one per element.
 
+### Resizing to a length
+
+`b.resize(n, value)` is the same for a buffer that already exists — Rust's `Vec::resize`, C++'s
+`vector::resize(n, value)`. Below `len()` it cuts the tail exactly as `truncate(n)` does, so each
+element cut is given up and a destructor runs for it; above, it reserves once and appends copies of
+`value`; at `len()` it does nothing. `try_resize` answers `AllocError` where growing needed storage
+the heap refused, with the buffer as it was.
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Loud
+    n: int
+
+impl Drop for Loud
+    drop(self)
+        println(s"drop $(self.n)")
+
+var b: Buf[&Loud] = buf()
+
+for i in 0..<4 do b.push(Loud(i))
+
+b.resize(2, Loud(9))
+println(b.len())
+
+var bytes: Buf[u8] = buf()
+
+bytes.resize(3, 0xAA)
+bytes.resize(5, 0)
+println(bytes)
+```
+
+```output
+drop 2
+drop 3
+drop 9
+2
+[170, 170, 170, 0, 0]
+```
+
+The shrink drops the two cut elements; `Loud(9)`, never kept, is given up after the call.
+
 ### Filling the spare room
 
 A buffer can be filled by something other than `push` — a C function handed an address, a
@@ -1031,6 +1087,7 @@ fallible twin that answers `Result[_, AllocError]` instead — the type is `sysl
 | `extend(xs)` | `try_extend(xs)` |
 | `insert(i, v)` | `try_insert(i, v)` |
 | `reserve(more)` | `try_reserve(more)` |
+| `resize(n, value)` | `try_resize(n, value)` |
 | `copy()` | `try_copy()` |
 | `buf()`, `buffer()` | `try_buf()` |
 | `buf_with_capacity(n, fill)` | `try_buf_with_capacity(n, fill)` |
