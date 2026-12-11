@@ -376,6 +376,8 @@ test {
 | `build_jobs` | how many of the suite's build compiles may run at once; `jobs` where it is not said | `--build-jobs` |
 | `timeout` | the seconds each test may run, 0 for no limit | `--timeout` |
 | `alone` | the tests that run with no other test beside them | — |
+| `features`, `options` | what the package's own suite is built with ([below](#testing-a-package-under-its-options)) | `--features`, `--option` |
+| `runs` | the suite run more than once, each run with its own `features`, `options` and `filter` ([below](#running-the-suite-more-than-once)) | — |
 
 **`alone` is for the test that cannot share the machine**: one that binds a fixed port, drives a
 device there is one of, opens a database every test of the package opens, or measures time and is
@@ -449,6 +451,81 @@ wrote the value:
 error: the command line asks for the feature 'nope', which this project does not declare
 error: the 'test' block of sysl.hocon sets the option 'cores' to 99, outside the option's range [1, 8]
 error: the command line: sysl.hocon of this project: the features 'rp2350' and 'h7' are both on, and both are members of the choice 'board'
+```
+
+### Running the suite more than once
+
+**One build tests one setting.** A kernel built for one core has no path between cores in it, and
+one built for three has no single-core path, so its suite has to run once for each. `runs` lists
+them:
+
+```hocon
+options {
+  cores { type = usize, default = 1, range = [1, 8] }
+  trace { type = bool, default = false }
+}
+
+test {
+  runs = [
+    { filter = "skiff.kernel" }
+    { options { cores = 3 }, filter = "skiff.cores" }
+    { options { trace = true }, filter = "skiff.kernel" }
+    { options { cores = 3, trace = true }, filter = "skiff.cores" }
+  ]
+}
+```
+
+A run is a block of any of three keys:
+
+| key | what it says |
+|---|---|
+| `features` | the features this run is built with, in place of the block's own `features` |
+| `options` | options set over the block's own `options`, one key at a time |
+| `filter` | the tests it runs: a text, or a list of them, read as `--filter` reads one; none is every test |
+
+`sysl test` runs the suite once for each, in order, each under a heading that names what the run sets,
+and the package fails where any run failed:
+
+```text
+testing kernel (kernel) [filter skiff.kernel]
+testing kernel (kernel) [cores=3; filter skiff.cores]
+```
+
+Each run is its own build, with its own entry in the run cache, so a second `sysl test` replays every
+run's binary and a run never replays another's. Two runs that differ only by `filter` build the same
+program, and share it. The block's `jobs`, `build_jobs`, `timeout` and `alone` hold for every run.
+`-p <member>` and a path inside the member run the same runs, since the runs are the member's suite.
+
+**The command line names one build, or narrows the runs.** `--features`, `--option`,
+`--no-default-features` and `--all-features` say how to build the suite, which is what a run says,
+so they replace the runs with one run of the block's own settings under the command line's, as with no
+`runs` at all. `--filter` says which tests, so it narrows each run: a test runs where both the run's
+filter and the command line's keep it. A run that the command line's filter leaves nothing in says
+`no test matches` and passes, as it would on its own.
+
+```text
+sysl test kernel --option cores=3 --filter skiff.cores
+sysl test kernel --filter trace_
+```
+
+The first runs the one build it names. The second runs each of the four runs, each only for its
+`trace_` tests.
+
+A run that cannot be meant is refused when the manifest is read, and so is a key a run does not
+take. Where the block's own keys are warned about and ignored, a run's are refused, because a
+misspelled `filter` would run the whole suite under that run's options:
+
+```text
+'test.runs' is empty, so the suite would never run — leave the key out to run it once, under the block's own 'features' and 'options'
+'test.runs' entry 2 has 'fliter', which a run does not take — a run says its 'features', 'options' and 'filter'; 'jobs', 'build_jobs', 'timeout' and 'alone' are the whole suite's, in the 'test' block itself
+'test.runs' entry 2 is the same run as entry 1 — it would run the same tests, built the same way, twice
+```
+
+A run whose own `filter` keeps no test of the suite fails, since that is a block left behind by a
+renamed module:
+
+```text
+run 2 of the 'test' block chooses the tests 'gone', and none of the 2 is one — its 'filter' names no test of the suite
 ```
 
 ## A key this compiler does not know is reported and ignored
@@ -3584,7 +3661,7 @@ workspace resolves to.
 | command | at the workspace root | inside a member | `-p <member>` |
 |---|---|---|---|
 | `sysl build` | every member, root package first; `-o` refused beside more than one | that member | that member |
-| `sysl test` | every member, each suite under `testing <name> (<dir>)`, then one `workspace:` line | that member | that member |
+| `sysl test` | every member, each suite under `testing <name> (<dir>)`, then one `workspace:` line; a member the target cannot build is skipped | that member | that member |
 | `sysl run` | the root package; refused for a root with no `package` | that member | that member |
 | `sysl deps` | every member's graph, one after another | that member | — |
 | `sysl tidy` | the workspace's `sysl.sum` | the workspace's `sysl.sum` | — |
@@ -3606,6 +3683,23 @@ A failing member's suite fails the run and the others still run, unless `--fail-
 ```text
 workspace: 3 members tested, 1 failed: probe
 ```
+
+**A member the target cannot build is skipped at the workspace root.** A member written for one
+machine says so with an [`unavailable` arm](/reference/inline-assembly/) on every other, and a
+member that depends on one reaches that arm too. Where every error a member's build reports is such
+an arm's, the member is skipped: its heading is followed by one line giving the reason, it is not
+counted as tested, it does not fail the run, and the closing line names it.
+
+```text
+testing armv7m (/…/arch/armv7m)
+skipped — this operation has no answer on aarch64: skiff.arch.armv7m is for Armv7-M cores
+workspace: 3 members tested, every one passed; 10 skipped, unavailable on this target: armv7m, armv8m, …
+```
+
+Any other error beside the arm's is a mistake, and the member fails with every complaint shown. A
+workspace whose every member was skipped tested nothing, says `workspace: no member tested; …`, and
+exits 0. Only the whole workspace skips: `-p armv7m`, or a path inside the member, asks for that
+member, and its build fails there as it would anywhere.
 
 ### What is refused
 

@@ -1489,8 +1489,10 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
     // A build child builds the one project the runner named: a workspace's members are the runner's
     // to go through, a child each.
     test_build_child() match
-        Some(child) -> return test_project(child.1, named, cc, opts, asked, std, named_level, note,
-                                           report, within, keep)
+        Some(child) ->
+            take_run_from_environment()
+            return test_project(child.1, named, cc, opts, asked, std, named_level, note, report, within,
+                                keep)
         None -> ()
 
     val projects = workspace_projects(file, picked) match
@@ -1499,11 +1501,70 @@ private test_command(args: []const string, say: string -> unit, note: string -> 
             return Failed
         Ok(found) -> found
 
-    projects match
-        None -> test_project(file, named, cc, opts, asked, std, named_level, note, report, within, keep)
+    // **Only the whole workspace skips a member the target cannot build**: `-p` names the one member
+    // wanted, and a member that cannot be tested here is a failure to say so.
+    val whole = picked.is_none() && projects.is_some()
+
+    skip_unavailable_members(whole)
+
+    val code = projects match
+        None ->
+            if std then test_project(file, named, cc, opts, asked, std, named_level, note, report, within, keep)
+            else test_runs_of(file, project_shown_name(file), false, named, cc, opts, asked, named_level, say,
+                              note, report, within, keep)
         Some(members) -> test_members(members, named, cc, opts, asked, std, named_level, say, note,
                                       report, within, keep)
+
+    skip_unavailable_members(false)
+    if code == Unavailable then Failed else code
 end test_command
+
+// What a project's heading calls it: its package's name, or the path where it has none.
+private project_shown_name(file: string) -> string
+    val root = if is_directory(file) then file else parent_of(file).unwrap_or(".")
+
+    manifest_at(root) match
+        Ok(m) -> if m.name.is_empty() then file else m.name
+        Err(_) -> file
+end project_shown_name
+
+// **One project's suite, as many times as its `test` block's `runs` ask** (`test_runs.sysl`): each run
+// under a heading of its own naming what it sets, and the project failed where any run failed. With no
+// runs it is one suite, under the project's heading where `heading` asks for one. The answer is
+// `Unavailable` only where every run was.
+private test_runs_of(dir: string, name: string, heading: bool, named: Option[string], cc: Option[string],
+                     opts: TestOptions, asked: TestAsked, named_level: Option[string], say: string -> unit,
+                     note: string -> unit, report: string -> unit, within: Buf[string],
+                     keep: Option[string]) -> int
+    val runs = runs_to_test(test_settings_of(dir))
+
+    if runs.is_empty()
+        if heading then say(s"testing $name ($dir)")
+
+        return test_project(dir, named, cc, opts, asked, false, named_level, note, report, within, keep)
+    end if
+
+    var failed = false
+    var unavailable: usize = 0
+
+    for run in runs
+        say(s"testing $name ($dir) ${run_label(run)}")
+        choose_run(run.index)
+
+        val code = test_project(dir, named, cc, opts, asked, false, named_level, note, report, within, keep)
+
+        choose_run(0)
+
+        if code == Unavailable
+            unavailable += 1
+        else if code != Fine
+            failed = true
+
+            if opts.fail_fast then break
+        end if
+
+    if failed then Failed else if unavailable == runs.len() then Unavailable else Fine
+end test_runs_of
 
 // `--timeout`'s value: a whole number of seconds, zero for no limit, up to the most a test's own
 // `@test(timeout: n)` may say (`MostTestSeconds`). Anything else -- a sign, a unit, a fraction -- is
@@ -1582,26 +1643,46 @@ private test_members(members: Buf[WorkspaceMember], named: Option[string], cc: O
                      say: string -> unit, note: string -> unit, report: string -> unit,
                      within: Buf[string], keep: Option[string]) -> int
     var failed: Buf[string] = buf()
+    var skipped: Buf[string] = buf()
     var tested: usize = 0
 
     for mb in members
-        say(s"testing ${mb.name} (${mb.dir})")
+        if std then say(s"testing ${mb.name} (${mb.dir})")
+
+        val code = if std then test_project(mb.dir, named, cc, opts, asked, std, named_level, note, report,
+                                            within, keep)
+        else test_runs_of(mb.dir, mb.name, true, named, cc, opts, asked, named_level, say, note, report,
+                          within, keep)
+
+        // **Skipped is neither passed nor failed**: the member is not counted as tested, and does not
+        // fail the run.
+        if code == Unavailable
+            skipped.push(mb.name)
+            continue
+        end if
+
         tested += 1
 
-        if test_project(mb.dir, named, cc, opts, asked, std, named_level, note, report, within, keep) != Fine
+        if code != Fine
             failed.push(mb.name)
 
             if opts.fail_fast then break
         end if
 
-    if members.len() > 1
-        if failed.is_empty() then say(s"workspace: $tested members tested, every one passed")
-        else say(s"workspace: $tested members tested, ${failed.len()} failed: " +
-                 join(failed.view(), ", "))
+    if members.len() > 1 || !skipped.is_empty()
+        val ran = if tested == 0 then "workspace: no member tested"
+        else if failed.is_empty() then s"workspace: $tested ${members_word(tested)} tested, every one passed"
+        else s"workspace: $tested ${members_word(tested)} tested, ${failed.len()} failed: " +
+             join(failed.view(), ", ")
+
+        if skipped.is_empty() then say(ran)
+        else say(s"$ran; ${skipped.len()} skipped, unavailable on this target: ${join(skipped.view(), ", ")}")
     end if
 
     if failed.is_empty() then Fine else Failed
 end test_members
+
+private members_word(n: usize) -> string = if n == 1 then "member" else "members"
 
 // One project's suites, once the command line has been read: the package's own, then one for each
 // binary whose file holds a `@test` function (`binaries.sysl`) -- each binary is a program of its own,
@@ -1669,7 +1750,12 @@ private test_project(file: string, named: Option[string], cc: Option[string], gi
     var failed = false
 
     if !bare && (within.is_empty() || !left.is_empty())
-        if test_suite(file, named, cc, given, asked, std, named_level, note, report, left, keep) != Fine
+        val code = test_suite(file, named, cc, given, asked, std, named_level, note, report, left, keep)
+
+        // The binaries are built from the same modules, which this target cannot build.
+        if code == Unavailable then return Unavailable
+
+        if code != Fine
             failed = true
 
             if given.fail_fast then return Failed
@@ -1719,8 +1805,9 @@ end binary_suite
 private test_suite(file: string, named: Option[string], cc: Option[string], given: TestOptions,
                    asked: TestAsked, std: bool, named_level: Option[string], note: string -> unit,
                    report: string -> unit, within: Buf[string], keep: Option[string]) -> int
-    // The package's own `test` block, under whatever the command line said.
-    val settings = test_settings_of(file)
+    // The package's own `test` block, with the run being made laid over it, under whatever the command
+    // line said.
+    val settings = settings_for_run(test_settings_of(file))
     val asked_jobs = asked.jobs.unwrap_or(settings.jobs.unwrap_or(cpu_count()))
     val build_jobs = settled_build_jobs(asked.build_jobs, settings.build_jobs, asked_jobs)
 
@@ -1829,6 +1916,15 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
         Ok(made) -> made
 
     if !build.emitted.report.is_empty()
+        // **A build that failed only for want of this target** is skipped where a workspace's runner
+        // asked for that, in one line; anywhere else it fails like any other.
+        val unavailable = unavailable_here(build.emitted.report)
+
+        if skipping_unavailable() && !unavailable.is_empty()
+            note(s"skipped — ${join(unavailable.view(), "; ")}")
+            return Unavailable
+        end if
+
         note(analysis_report(build.emitted.report))
         return Failed
     end if
@@ -1903,6 +1999,17 @@ nothing_to_run(file: string, all: Buf[TTest], programs: Buf[string], filters: Bu
         // Where a binary's file holds tests, the package having none of its own is no news.
         if !binaries_tested(file) then note(s"no '@test' functions in $file")
         return Some(Fine)
+    end if
+
+    // **A run of the `test` block whose own filter keeps no test** is a block out of step with the
+    // suite -- a module renamed under it -- and fails, where the same filter given on a command line is
+    // only a question that had no answer.
+    val run = run_filters()
+
+    if !run.is_empty() && selected_in(all, buf(), buf()).is_empty() && selected_refused(programs, buf()).is_empty()
+        note(s"run ${chosen_run()} of the 'test' block chooses the tests '${join(run.view(), "' or '")}', " +
+             s"and none of the ${all.len() + programs.len()} is one — its 'filter' names no test of the suite")
+        return Some(Failed)
     end if
 
     if selected_in(all, filters, within).is_empty() && selected_refused(programs, filters, within).is_empty()

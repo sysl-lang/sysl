@@ -1,0 +1,463 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, split, Search}
+
+// **A workspace's `sysl test` skips a member the target cannot build, and a suite runs as its `test`
+// block's `runs` ask** (`test_runs.sysl`).
+//
+// The axes: how a member is unavailable (its own `asm` arm, a dependency's, beside another error); how
+// the run is reached (the workspace root, `-p`, inside the member, a lone project); the command line
+// (`--filter`, `--option`, `--features`, `--fail-fast`); the block's other keys (`timeout`, `jobs`,
+// `alone`); the run cache (a second run replays, and runs of different options keep apart); and the
+// build child (the command line against the same run in process). Skipped: a cross target -- every
+// tree here is tested on the host, which is the only machine `sysl test` runs on.
+
+private wsr_ready() -> bool = std_root().is_ok() && clang_available()
+
+private wsr_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private wsr_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end wsr_write
+
+private wsr_package(name: string, rest: string) -> string =
+    s"package { name = \"$name\", version = \"0.1.0\" }\n$rest"
+
+// The `asm` every machine but a Thumb core answers `unavailable "why"`.
+private wsr_arm_only(why: string) -> string =
+    "nop()\n    asm\n        [thumb] \"nop\"\n" +
+    s"        [x86_64, aarch64, riscv64, riscv32, craft, wasm32] unavailable \"$why\"\n"
+
+// A member whose code is for Arm cores alone, with a test that calls it.
+private wsr_arm_member(ws: string, name: string)
+    wsr_write(ws, s"$name/sysl.hocon", wsr_package(name, ""))
+    wsr_write(ws, s"$name/m$name/m$name.sysl", s"module m$name\n\n${wsr_arm_only(s"$name is for Arm cores")}\n" +
+              s"@test(\"$name nops\")\nnops()\n    nop()\n")
+end wsr_arm_member
+
+// A member with one passing test.
+private wsr_plain_member(ws: string, name: string, body: string = "    assert_eq(1, 1)\n")
+    wsr_write(ws, s"$name/sysl.hocon", wsr_package(name, ""))
+    wsr_write(ws, s"$name/m$name/m$name.sysl", s"module m$name\n\n@test(\"$name passes\")\npasses()\n$body")
+end wsr_plain_member
+
+// A package with an option `cores` and a test for each value it is run at, and the `test` block `block`.
+private wsr_cores_package(dir: string, name: string, block: string)
+    wsr_write(dir, "sysl.hocon", wsr_package(name, "options { cores { type = usize, default = 1, range = [1, 8] } }\n" +
+                                                   block))
+    wsr_write(dir, "mc/mc.sysl", "module mc\n\n@test(\"one core\")\none()\n    assert_eq(option_cores, 1)\n\n" +
+              "@test(\"three cores\")\nthree()\n    assert_eq(option_cores, 3)\n")
+end wsr_cores_package
+
+// The two runs the cores package is written for.
+val WsrRuns: string = "test {\n  runs = [\n    { filter = \"one\" }\n" +
+    "    { options { cores = 3 }, filter = \"three\" }\n  ]\n}\n"
+
+// The whole driver, in process: the status and every line said.
+private wsr_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end wsr_cli
+
+private wsr_has(text: string, part: string) = assert(text.index_of(part).is_some(), s"'$part' in:\n$text")
+
+private wsr_lacks(text: string, part: string) = assert(text.index_of(part).is_none(), s"no '$part' in:\n$text")
+
+private wsr_count(text: string, part: string) -> usize = split(text, part).len - 1
+
+private wsr_drop(dirs: []string)
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+
+// --- skipping ---------------------------------------------------------------------------------------
+
+@test("wsr: the workspace root skips a member the target cannot build, and one that depends on it")
+wsr_root_skips_unavailable()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-skip")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"a\", \"arm\", \"board\"]\n")
+    wsr_plain_member(ws, "a")
+    wsr_arm_member(ws, "arm")
+    wsr_write(ws, "board/sysl.hocon", wsr_package("board", "dependencies { arm { workspace = true } }\n"))
+    wsr_write(ws, "board/mboard/mboard.sysl", "module mboard\n\nimport marm.nop\n\n@test(\"board\")\nboard()\n    nop()\n")
+
+    val got = wsr_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    wsr_has(got.1, s"testing arm ($ws/arm)\nskipped — this operation has no answer on ")
+    wsr_has(got.1, ": arm is for Arm cores")
+    wsr_has(got.1, s"testing board ($ws/board)\nskipped — ")
+    wsr_has(got.1, "workspace: 1 member tested, every one passed; 2 skipped, unavailable on this target: arm, board")
+
+    // Skipped quietly: the complaint is said once, not every place the arm was reached.
+    wsr_lacks(got.1, "error:")
+    wsr_drop([ws])
+end wsr_root_skips_unavailable
+
+@test("wsr: a member whose build has any other error beside an unavailable arm fails, every complaint shown")
+wsr_other_error_fails()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-bad")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"a\", \"bad\"]\n")
+    wsr_plain_member(ws, "a")
+    wsr_write(ws, "bad/sysl.hocon", wsr_package("bad", ""))
+    wsr_write(ws, "bad/mbad/mbad.sysl", s"module mbad\n\n${wsr_arm_only("bad is for Arm cores")}\n" +
+              "@test(\"bad\")\nbad()\n    val x: int = \"no\"\n    nop()\n")
+
+    val got = wsr_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Failed, got.1)
+    wsr_has(got.1, "error: this operation has no answer on ")
+    wsr_has(got.1, "error: cannot initialize 'x'")
+    wsr_lacks(got.1, "skipped")
+    wsr_has(got.1, "workspace: 2 members tested, 1 failed: bad")
+    wsr_drop([ws])
+end wsr_other_error_fails
+
+@test("wsr: a workspace whose every member is skipped tested nothing, says so, and fails nothing")
+wsr_every_member_skipped()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-all")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"x\", \"y\"]\n")
+    wsr_arm_member(ws, "x")
+    wsr_arm_member(ws, "y")
+
+    val got = wsr_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    wsr_has(got.1, "workspace: no member tested; 2 skipped, unavailable on this target: x, y")
+    wsr_drop([ws])
+end wsr_every_member_skipped
+
+@test("wsr: -p, a path inside the member, and a lone project fail where the target cannot build them")
+wsr_picked_unavailable_fails()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-pick")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"a\", \"arm\"]\n")
+    wsr_plain_member(ws, "a")
+    wsr_arm_member(ws, "arm")
+
+    for got in [wsr_cli(["sysl", "test", ws, "-p", "arm"]), wsr_cli(["sysl", "test", s"$ws/arm"])]
+        assert_eq(got.0, Failed, got.1)
+        wsr_has(got.1, "error: this operation has no answer on ")
+        wsr_lacks(got.1, "skipped")
+
+    val alone = wsr_temp("sysl-wsr-lone")
+
+    wsr_arm_member(alone, "lone")
+
+    val lone = wsr_cli(["sysl", "test", s"$alone/lone"])
+
+    assert_eq(lone.0, Failed, lone.1)
+    wsr_has(lone.1, "error: this operation has no answer on ")
+    wsr_drop([ws, alone])
+end wsr_picked_unavailable_fails
+
+@test("wsr: --fail-fast passes over a skipped member and stops at a failing one")
+wsr_fail_fast_and_skips()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-ff")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"arm\", \"b\", \"c\"]\n")
+    wsr_arm_member(ws, "arm")
+    wsr_plain_member(ws, "b", "    assert_eq(1, 2)\n")
+    wsr_plain_member(ws, "c")
+
+    val got = wsr_cli(["sysl", "test", ws, "--fail-fast"])
+
+    assert_eq(got.0, Failed, got.1)
+    wsr_has(got.1, s"testing b ($ws/b)")
+    wsr_lacks(got.1, s"testing c ($ws/c)")
+    wsr_has(got.1, "workspace: 1 member tested, 1 failed: b; 1 skipped, unavailable on this target: arm")
+    wsr_drop([ws])
+end wsr_fail_fast_and_skips
+
+// --- runs -------------------------------------------------------------------------------------------
+
+@test("wsr: each run of the 'test' block is built with its options, runs its tests, under its own heading")
+wsr_runs_each_under_a_heading()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-runs")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"k\", \"arm\"]\n")
+    wsr_cores_package(s"$ws/k", "k", WsrRuns)
+    wsr_arm_member(ws, "arm")
+
+    val got = wsr_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    wsr_has(got.1, s"testing k ($ws/k) [filter one]\nrunning 1 test of 2")
+    wsr_has(got.1, s"testing k ($ws/k) [cores=3; filter three]\nrunning 1 test of 2")
+    assert_eq(wsr_count(got.1, "1 passed, 0 failed"), 2)
+    wsr_has(got.1, "workspace: 1 member tested, every one passed; 1 skipped, unavailable on this target: arm")
+
+    // **The run cache keeps each run's build apart**: run again, each replays its own binary -- a run
+    // replaying the other's would see the wrong `option_cores` and fail.
+    val again = wsr_cli(["sysl", "test", ws])
+
+    assert_eq(again.0, Fine, again.1)
+    assert_eq(wsr_count(again.1, "1 passed, 0 failed"), 2)
+    wsr_drop([ws])
+end wsr_runs_each_under_a_heading
+
+@test("wsr: -p, a path inside the member and a lone project all run the member's runs")
+wsr_runs_everywhere()
+    if !wsr_ready() then return
+
+    val ws = wsr_temp("sysl-wsr-where")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"k\", \"b\"]\n")
+    wsr_cores_package(s"$ws/k", "k", WsrRuns)
+    wsr_plain_member(ws, "b")
+
+    val alone = wsr_temp("sysl-wsr-lone")
+
+    wsr_cores_package(alone, "lone", WsrRuns)
+
+    for got in [wsr_cli(["sysl", "test", ws, "-p", "k"]), wsr_cli(["sysl", "test", s"$ws/k"])]
+        assert_eq(got.0, Fine, got.1)
+        wsr_has(got.1, s"testing k ($ws/k) [cores=3; filter three]")
+        assert_eq(wsr_count(got.1, "1 passed, 0 failed"), 2)
+        wsr_lacks(got.1, "b passes")
+
+    val lone = wsr_cli(["sysl", "test", alone])
+
+    assert_eq(lone.0, Fine, lone.1)
+    wsr_has(lone.1, s"testing lone ($alone) [filter one]")
+    wsr_has(lone.1, s"testing lone ($alone) [cores=3; filter three]")
+    wsr_drop([ws, alone])
+end wsr_runs_everywhere
+
+@test("wsr: a failing run fails the package and the next run still runs, unless --fail-fast")
+wsr_failing_run()
+    if !wsr_ready() then return
+
+    val dir = wsr_temp("sysl-wsr-fail")
+
+    // The first run is built with one core and runs the test that needs three.
+    wsr_cores_package(dir, "f", "test {\n  runs = [\n    { filter = \"three\" }\n" +
+                      "    { options { cores = 3 }, filter = \"three\" }\n  ]\n}\n")
+
+    val got = wsr_cli(["sysl", "test", dir])
+
+    assert_eq(got.0, Failed, got.1)
+    assert_eq(wsr_count(got.1, "0 passed, 1 failed"), 1)
+    assert_eq(wsr_count(got.1, "1 passed, 0 failed"), 1)
+
+    val fast = wsr_cli(["sysl", "test", dir, "--fail-fast"])
+
+    assert_eq(fast.0, Failed, fast.1)
+    wsr_lacks(fast.1, "[cores=3; filter three]")
+    wsr_drop([dir])
+end wsr_failing_run
+
+@test("wsr: --option and --features replace the runs with one run; --filter narrows each run")
+wsr_command_line_and_runs()
+    if !wsr_ready() then return
+
+    val dir = wsr_temp("sysl-wsr-cli")
+
+    wsr_cores_package(dir, "c", WsrRuns)
+
+    // One build, the block's settings under the command line's: no run headings, and every test.
+    val built = wsr_cli(["sysl", "test", dir, "--option", "cores=3", "--filter", "three"])
+
+    assert_eq(built.0, Fine, built.1)
+    wsr_lacks(built.1, "testing")
+    assert_eq(wsr_count(built.1, "1 passed, 0 failed"), 1)
+
+    val unfiltered = wsr_cli(["sysl", "test", dir, "--option", "cores=3"])
+
+    assert_eq(unfiltered.0, Failed, unfiltered.1)
+    wsr_has(unfiltered.1, "1 passed, 1 failed")
+
+    val featured = wsr_cli(["sysl", "test", dir, "--no-default-features"])
+
+    wsr_lacks(featured.1, "[filter one]")
+
+    // Narrowed: each run keeps what its filter AND the command line's keep. The second run keeps
+    // nothing, which is no mistake on a command line.
+    val narrowed = wsr_cli(["sysl", "test", dir, "--filter", "one"])
+
+    assert_eq(narrowed.0, Fine, narrowed.1)
+    wsr_has(narrowed.1, s"testing c ($dir) [filter one]\nrunning 1 test of 2")
+    wsr_has(narrowed.1, s"testing c ($dir) [cores=3; filter three]\nno test matches 'one' — 2 to choose from")
+    wsr_drop([dir])
+end wsr_command_line_and_runs
+
+@test("wsr: a run whose own filter keeps no test fails, naming the run")
+wsr_run_filter_matches_nothing()
+    if !wsr_ready() then return
+
+    val dir = wsr_temp("sysl-wsr-none")
+
+    wsr_cores_package(dir, "n", "test {\n  runs = [\n    { filter = \"one\" }\n    { filter = \"gone\" }\n  ]\n}\n")
+
+    val got = wsr_cli(["sysl", "test", dir])
+
+    assert_eq(got.0, Failed, got.1)
+    wsr_has(got.1, "run 2 of the 'test' block chooses the tests 'gone', and none of the 2 is one — its " +
+            "'filter' names no test of the suite")
+    wsr_drop([dir])
+end wsr_run_filter_matches_nothing
+
+@test("wsr: the block's timeout, jobs and alone hold for every run, and a run's features are its own")
+wsr_runs_and_the_block()
+    if !wsr_ready() then return
+
+    val dir = wsr_temp("sysl-wsr-block")
+
+    wsr_write(dir, "sysl.hocon", wsr_package("b", "features { slow = [] }\n" +
+              "test {\n  timeout = 1\n  jobs = 1\n  alone = [\"quick\"]\n  features = []\n" +
+              "  runs = [\n    { filter = \"quick\" }\n    { features = [slow] }\n  ]\n}\n"))
+    wsr_write(dir, "mb/mb.sysl", "module mb\n\nimport sysl.time.{millis, sleep}\n\n#if feature_slow\n" +
+              "pause() = sleep(millis(3000))\n#else\npause() = ()\n#endif\n\n@test(\"quick\")\nquick()\n" +
+              "    assert_eq(1, 1)\n\n@test(\"waits\")\nwaits()\n    pause()\n")
+
+    val got = wsr_cli(["sysl", "test", dir])
+
+    // The first run leaves `slow` off and keeps `quick`; the second turns it on, and `waits` outlives
+    // the block's limit.
+    assert_eq(got.0, Failed, got.1)
+    wsr_has(got.1, s"testing b ($dir) [filter quick]\nrunning 1 test of 2")
+    wsr_has(got.1, s"testing b ($dir) [features slow]")
+    wsr_has(got.1, "timed out")
+    wsr_drop([dir])
+end wsr_runs_and_the_block
+
+@test("wsr: the build child runs the runs and skips what the in-process run does, word for word")
+wsr_child_says_the_same()
+    if !wsr_ready() then return
+
+    val sysl = env_var("SYSL") match
+        None -> return
+        Some(s) -> s
+
+    val ws = wsr_temp("sysl-wsr-child")
+
+    wsr_write(ws, "sysl.hocon", "workspace = [\"k\", \"arm\"]\n")
+    wsr_cores_package(s"$ws/k", "k", WsrRuns)
+    wsr_arm_member(ws, "arm")
+
+    val ran = capture(sysl, ["test", ws], stderr = true).unwrap()
+    val said = ran.text + ran.err.unwrap_or("")
+
+    assert_eq(shell_status(ran.status), Fine, said)
+    wsr_has(said, s"testing k ($ws/k) [cores=3; filter three]\nrunning 1 test of 2")
+    assert_eq(wsr_count(said, "1 passed, 0 failed"), 2)
+    wsr_has(said, "skipped — this operation has no answer on ")
+    wsr_has(said, "workspace: 1 member tested, every one passed; 1 skipped, unavailable on this target: arm")
+    wsr_drop([ws])
+end wsr_child_says_the_same
+
+// --- the block --------------------------------------------------------------------------------------
+
+private wsr_refused(text: string) -> string = read_manifest(text) match
+    Err(why) -> why
+    Ok(_) -> ""
+
+@test("wsr: 'test.runs' is read in order, each run's features, options and filter as written")
+wsr_runs_are_read()
+    val m = read_manifest("test {\n  features = [a]\n  options { cores = 2 }\n  runs = [\n" +
+                          "    { filter = \"x\" }\n    { features = [b], options { cores = 3, trace = true }, " +
+                          "filter = [\"y\", z] }\n    {}\n  ]\n}\n").unwrap()
+    val runs = m.tests.runs
+
+    assert_eq(runs.len(), 3)
+    assert(m.warnings.is_empty(), "'runs' is a key this compiler knows")
+    assert_eq(runs[0].index, 1)
+    assert(runs[0].features.is_none(), "a run naming no features leaves the block's")
+    assert_eq(join(runs[0].filters.view(), ","), "x")
+    assert_eq(join(runs[1].features.unwrap().view(), ","), "b")
+    assert_eq(runs[1].options.len(), 2)
+    assert_eq(join(runs[1].filters.view(), ","), "y,z")
+    assert_eq(run_label(runs[0]), "[filter x]")
+    assert_eq(run_label(runs[1]), "[features b; cores=3, trace=true; filter y or z]")
+    assert_eq(run_label(runs[2]), "[defaults]")
+end wsr_runs_are_read
+
+@test("wsr: a run's options lie over the block's one key at a time, and its features replace the block's")
+wsr_run_settings_overlay()
+    val m = read_manifest("test {\n  features = [a]\n  options { cores = 2, tasks = 8 }\n  runs = [\n" +
+                          "    { options { cores = 3 } }\n    { features = [] }\n  ]\n}\n").unwrap()
+
+    choose_run(1)
+
+    val first = settings_for_run(m.tests)
+
+    choose_run(2)
+
+    val second = settings_for_run(m.tests)
+
+    choose_run(0)
+
+    val none = settings_for_run(m.tests)
+
+    assert_eq(first.options.len(), 2)
+
+    for item in first.options
+        if item.0 == "cores" then assert_eq(item.1.as_scalar().unwrap(), "3")
+        if item.0 == "tasks" then assert_eq(item.1.as_scalar().unwrap(), "8")
+
+    assert_eq(join(first.features.unwrap().view(), ","), "a")
+    assert(second.features.unwrap().is_empty(), "the run's empty list is its own")
+    assert_eq(none.options.len(), 2)
+    assert(run_filters().is_empty(), "no run chosen, no filter of one")
+end wsr_run_settings_overlay
+
+@test("wsr: what a run cannot mean is refused, each in words naming the entry")
+wsr_runs_refused()
+    assert_eq(wsr_refused("test { runs = [] }\n"),
+              "'test.runs' is empty, so the suite would never run — leave the key out to run it once, under " +
+              "the block's own 'features' and 'options'")
+    wsr_has(wsr_refused("test { runs = { filter = x } }\n"), "'test.runs' is a list of runs, each a block")
+    wsr_has(wsr_refused("test { runs = [x] }\n"), "'test.runs' entry 1 is not a block")
+    assert_eq(wsr_refused("test { runs = [{ filter = x }, { fliter = y }] }\n"),
+              "'test.runs' entry 2 has 'fliter', which a run does not take — a run says its 'features', " +
+              "'options' and 'filter'; 'jobs', 'build_jobs', 'timeout' and 'alone' are the whole suite's, " +
+              "in the 'test' block itself")
+    wsr_has(wsr_refused("test { runs = [{ timeout = 5 }] }\n"), "entry 1 has 'timeout', which a run does not take")
+    wsr_has(wsr_refused("test { runs = [{ filter = [] }] }\n"), "entry 1's 'filter' is the text")
+    wsr_has(wsr_refused("test { runs = [{ filter = \"\" }] }\n"), "entry 1's 'filter' is the text")
+    wsr_has(wsr_refused("test { runs = [{ filter = 3 }] }\n"), "entry 1's 'filter' is the text")
+    wsr_has(wsr_refused("test { runs = [{ features = a }] }\n"), "entry 1's 'features' is not a list")
+    wsr_has(wsr_refused("test { runs = [{ options = 3 }] }\n"), "entry 1's 'options' is not a block")
+end wsr_runs_refused
+
+@test("wsr: two runs alike are refused, whatever order their lists and keys were written in")
+wsr_same_run_refused()
+    assert_eq(wsr_refused("test { runs = [{ filter = x }, { filter = x }] }\n"),
+              "'test.runs' entry 2 is the same run as entry 1 — it would run the same tests, built the same " +
+              "way, twice")
+    wsr_has(wsr_refused("test { runs = [{ filter = [x, y], options { a = 1, b = 2 } }, " +
+                        "{ options { b = 2, a = 1 }, filter = [y, x] }] }\n"), "entry 2 is the same run as entry 1")
+    wsr_has(wsr_refused("test { runs = [{}, {}] }\n"), "entry 2 is the same run as entry 1")
+
+    // Told apart by any one thing: a filter, an option's value, features named or not.
+    for fine in ["test { runs = [{ filter = x }, { filter = y }] }\n",
+                 "test { runs = [{ options { a = 1 } }, { options { a = 2 } }] }\n",
+                 "test { runs = [{}, { features = [] }] }\n",
+                 "test { runs = [{ filter = x }, { filter = x, options { a = 1 } }] }\n"]
+        assert_eq(wsr_refused(fine), "")
+end wsr_same_run_refused

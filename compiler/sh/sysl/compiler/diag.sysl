@@ -21,10 +21,16 @@ import sysl.text.{str_builder, Search}
 // claiming one C name collide in the header, not at either declaration, so the reference prints the
 // message alone -- no `-->` line, no quoted source, no caret. Its span is still kept, since a
 // report is ordered by where its complaints sit.
+//
+// **`unavailable` marks the complaint an `asm` arm's `unavailable "why"` makes** (`asm.sysl`): the
+// code was written for other machines and says so, which is not a mistake in it. A build whose every
+// error is one of these is code this target cannot build, and a workspace's `sysl test` skips it
+// (`unavailable_here`); one other error and the build has failed.
 struct Placed
     src: Source
     diag: Diagnostic
     at_place: bool
+    unavailable: bool = false
 
     is_error(self) -> bool = self.diag.is_error()
 
@@ -61,6 +67,30 @@ placed_at(src: Source, d: Diagnostic) -> Placed = Placed(src, d, true)
 // complaint the analysis makes (`readable_keys`).
 placed_error(src: Source, span: Span, message: string) -> Placed =
     Placed(src, error(span, readable_keys(message)), true)
+
+// The error an `asm` arm's `unavailable "why"` makes on the machine it names (`Placed.unavailable`).
+unavailable_error(src: Source, span: Span, message: string) -> Placed =
+    Placed(src, error(span, readable_keys(message)), true, unavailable = true)
+
+// **Whether a report is the target's and nothing else's**: at least one error, and every error an
+// `unavailable` arm's. Its messages, each once, in the order they were said; none where the report
+// holds any other error, or none at all.
+unavailable_here(report: Buf[Placed]) -> Buf[string]
+    var said: Buf[string] = buf()
+
+    for p in report
+        if !p.is_error() then continue
+        if !p.unavailable then return buf()
+
+        var known = false
+
+        for m in said
+            if m == p.diag.message then known = true
+
+        if !known then said.push(p.diag.message)
+
+    said
+end unavailable_here
 
 // An error about the program as a whole, which is rendered with no position at all. `span` only
 // orders it among the rest of the report.

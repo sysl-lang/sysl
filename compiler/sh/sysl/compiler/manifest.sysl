@@ -255,7 +255,28 @@ struct TestSettings
     // The options the package's own suite is built with, by name and as written; what a value may be
     // is the package's `options` block's to say (`apply_test_block`).
     options: Buf[(string, Value)]
+
+    // **The suite run more than once**, each run built with its own features and options and choosing
+    // its own tests (`test_runs.sysl`); empty where the block has no `runs`, which is one run of the
+    // block's own `features` and `options`.
+    runs: Buf[TestRun] = buf()
 end TestSettings
+
+// One entry of the `test` block's `runs`: what it sets over the block's own `features` and
+// `options`, and the tests it runs.
+struct TestRun
+    // Its place in the list, from 1: what the environment hands a build child (`test_runs.sysl`).
+    index: usize
+
+    // `None` where the run names none, which leaves the block's.
+    features: Option[Buf[string]]
+
+    // Laid over the block's own, one key at a time.
+    options: Buf[(string, Value)]
+
+    // The tests it runs, read as `--filter` reads them; none is every test.
+    filters: Buf[string]
+end TestRun
 
 // A package that said nothing about its suite.
 no_test_settings() -> TestSettings = TestSettings(None, None, buf(), None, None, buf())
@@ -882,11 +903,126 @@ private read_test_settings(root: Value, warnings: *Buf[string]) -> Result[TestSe
                            "suite by name, as 'options { cores = 2 }'")
 
             flat_settings(value, "", &settings.options)
+        else if key == "runs"
+            settings.runs = read_test_runs(value)?
         else
             warnings.push(unknown_key(s"test.$key"))
 
     Ok(settings)
 end read_test_settings
+
+// The `test` block's `runs`: a list of blocks, each any of `features`, `options` and `filter`.
+//
+// **Everything a run cannot mean is refused, a key it does not know included**, unlike the block's own
+// keys: a misspelled `filter` would otherwise run the whole suite under that run's options and fail
+// every test the run was written to leave out, and a misspelled `options` would run the suite twice
+// alike. An empty list runs nothing, and two runs alike run the same tests twice.
+private read_test_runs(value: Value) -> Result[Buf[TestRun], string]
+    val shape = "test { runs = [{ filter = \"core\" }, { options { cores = 2 }, filter = \"multi\" }] }"
+
+    if !value.is_arr()
+        return Err(s"'test.runs' is a list of runs, each a block — $shape")
+
+    val items = value.items()
+
+    if items.is_empty()
+        return Err("'test.runs' is empty, so the suite would never run — leave the key out to run it " +
+                   "once, under the block's own 'features' and 'options'")
+
+    var runs: Buf[TestRun] = buf()
+
+    for i in 0..<items.len()
+        val at = s"'test.runs' entry ${i + 1}"
+        val item = items[i]
+
+        if !item.is_obj() then return Err(s"$at is not a block — each run is one, as $shape")
+
+        var run = TestRun(i + 1, None, buf(), buf())
+
+        for key in item.keys()
+            val v = item.get(key).unwrap()
+
+            if key == "features"
+                run.features = Some(v.as_text_list() match
+                    Some(names) -> names
+                    None -> return Err(s"$at's 'features' is not a list — the features a run is built " +
+                                       "with are written in brackets, as '[h7]', even where there is one"))
+            else if key == "options"
+                if !v.is_obj()
+                    return Err(s"$at's 'options' is not a block — it sets this package's own options for " +
+                               "that run by name, as 'options { cores = 2 }'")
+
+                flat_settings(v, "", &run.options)
+            else if key == "filter"
+                run.filters = run_filters(v) match
+                    Some(texts) -> texts
+                    None -> return Err(s"$at's 'filter' is the text a test's name or module holds, as " +
+                                       "'--filter' reads it — a string, or a list of them, any of which " +
+                                       "chooses a test")
+            else
+                return Err(s"$at has '$key', which a run does not take — a run says its 'features', " +
+                           "'options' and 'filter'; 'jobs', 'build_jobs', 'timeout' and 'alone' are " +
+                           "the whole suite's, in the 'test' block itself")
+
+        for j in 0..<runs.len()
+            if same_run(runs[j], run)
+                return Err(s"$at is the same run as entry ${j + 1} — it would run the same tests, built " +
+                           "the same way, twice")
+
+        runs.push(run)
+
+    Ok(runs)
+end read_test_runs
+
+// A run's `filter`: one text or a list of them, none of them empty.
+private run_filters(v: Value) -> Option[Buf[string]]
+    var texts: Buf[string] = buf()
+
+    v.as_text() match
+        Some(one) -> texts.push(one)
+        None -> texts = v.as_text_list()?
+
+    if texts.is_empty() then return None
+
+    for t in texts
+        if t.is_empty() then return None
+
+    Some(texts)
+end run_filters
+
+// Whether two runs say the same thing, whatever order each wrote its lists and keys in.
+private same_run(a: &TestRun, b: &TestRun) -> bool
+    if a.features.is_some() != b.features.is_some() then return false
+
+    if a.features.is_some() && !same_texts(a.features.unwrap(), b.features.unwrap()) then return false
+
+    if !same_texts(a.filters, b.filters) || a.options.len() != b.options.len() then return false
+
+    for item in a.options
+        var found = false
+
+        for other in b.options
+            if other.0 == item.0 && other.1.as_scalar() == item.1.as_scalar() then found = true
+
+        if !found then return false
+
+    true
+end same_run
+
+// Whether two lists hold the same texts, in any order.
+private same_texts(a: Buf[string], b: Buf[string]) -> bool
+    if a.len() != b.len() then return false
+
+    for x in a
+        var found = false
+
+        for y in b
+            if x == y then found = true
+
+        if !found then return false
+
+    true
+end same_texts
 
 // The `bounds_locations` key: `true`, the default, or `false` to leave every failed bounds check's
 // `file:line:column` out of the image.

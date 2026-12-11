@@ -1,0 +1,151 @@
+module sh.sysl.compiler
+
+import sh.sysl.hocon.Value
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.process.Var
+import sysl.text.join
+
+// **A suite run more than once, and a workspace member the target cannot build.**
+//
+// A package's `test` block may list `runs`, each with its own `features`, `options` and `filter`
+// (`TestRun`). `sysl test` runs the suite once for each, in order, under a heading of its own; a run's
+// failure fails the package. A run's `features` and `options` are laid over the block's own, and its
+// `filter` chooses its tests -- a test runs where the run's filter keeps it AND, where the command line
+// gave `--filter`, that keeps it too (`selected_in`).
+//
+// **The command line names a build or narrows the runs, never both at once.** `--features`, `--option`,
+// `--no-default-features` and `--all-features` say how the suite is built, which is what a run says,
+// so they replace the runs with one run of the block's own settings under the command line's, as
+// before there were runs. `--filter` says which tests, so it narrows each run.
+//
+// One run is chosen at a time (`choose_run`): its index travels to the build child in `RunVariable`,
+// and the child reads it back (`take_run_from_environment`) and settles the same run from the same
+// manifest.
+//
+// **A workspace's `sysl test` skips a member the target cannot build** (`skipping_unavailable`): where
+// every error its build reports is an `asm` arm's `unavailable "why"` (`unavailable_here`), the suite
+// is `Unavailable` rather than `Failed`, says why in one line and is named as skipped at the end. The
+// runner tells its build child so in `SkipVariable`; anywhere else such a build fails, with every
+// complaint shown.
+
+// The run a build child builds, from 1; empty or absent for none.
+const RunVariable: string = "SYSL_TEST_RUN"
+
+// `1` where a build child's runner skips a build the target cannot make.
+const SkipVariable: string = "SYSL_TEST_SKIP_UNAVAILABLE"
+
+// A suite whose build failed only for want of this target (`unavailable_here`). Never a process's
+// final status: the runner turns it into a skip at a workspace root and into `Failed` anywhere else.
+val Unavailable: int = 3
+
+private var run_chosen: usize = 0
+private var run_filters_now: Buf[string] = buf()
+private var skip_unavailable: bool = false
+
+// Picks the run the suites after it are built and chosen under, or none for a suite with no runs.
+choose_run(index: usize)
+    run_chosen = index
+    run_filters_now = buf()
+end choose_run
+
+// The run chosen, from 1; 0 for none.
+chosen_run() -> usize = run_chosen
+
+// The chosen run's own filters, which every selection of tests also has to pass (`selected_in`).
+run_filters() -> Buf[string] = run_filters_now.copy()
+
+// Said by a workspace root's runner: a member the target cannot build is skipped, not failed.
+skip_unavailable_members(on: bool) = skip_unavailable = on
+
+// Whether this process skips a build the target cannot make, as its runner or as a build child of one.
+skipping_unavailable() -> bool = skip_unavailable
+
+// A build child takes the run and the skipping its runner handed it.
+take_run_from_environment()
+    choose_run(test_jobs(env_var(RunVariable).unwrap_or("")).unwrap_or(0))
+    skip_unavailable = env_var(SkipVariable).unwrap_or("") == "1"
+end take_run_from_environment
+
+// `env` with what a build child needs to know of the run: always both, so a child never takes either
+// from the environment its runner was started in.
+with_run_variables(env: []const Var) -> Buf[Var]
+    var out: Buf[Var] = buf()
+
+    for v in env
+        out.push(v)
+
+    out.push(Var(RunVariable, if run_chosen == 0 then "" else s"$run_chosen"))
+    out.push(Var(SkipVariable, if skip_unavailable then "1" else ""))
+    out
+end with_run_variables
+
+// **The runs a project's suite is run as**: the block's `runs`, or none -- one run of the block itself --
+// where it has none or where the command line said how to build (`test_command_line_builds`).
+runs_to_test(settings: &TestSettings) -> Buf[TestRun] =
+    if test_command_line_builds() then buf() else settings.runs.copy()
+
+// The block's settings with the chosen run laid over them: its `features` for the block's where it
+// names any, and its `options` over the block's one key at a time. Its filters are kept for
+// `selected_in`. A run the block does not have -- a manifest edited under a running suite -- leaves the
+// block as it is.
+settings_for_run(settings: TestSettings) -> TestSettings
+    run_filters_now = buf()
+
+    if run_chosen == 0 then return settings
+
+    for run in settings.runs
+        if run.index != run_chosen then continue
+
+        var out = settings
+        var options: Buf[(string, Value)] = buf()
+
+        for item in settings.options
+            if !has_setting(run.options, item.0) then options.push(item)
+
+        for item in run.options
+            options.push(item)
+
+        out.options = options
+
+        if run.features.is_some() then out.features = run.features
+
+        for f in run.filters
+            run_filters_now.push(f)
+
+        return out
+
+    settings
+end settings_for_run
+
+private has_setting(items: &Buf[(string, Value)], name: string) -> bool
+    for item in items
+        if item.0 == name then return true
+
+    false
+end has_setting
+
+// **How a run is named in its heading**: `[cores=3, trace=true; filter skiff.cores]` -- its features,
+// its own options and its filter, each part there only where the run says it; `[defaults]` for a run
+// that says nothing, which is the block's own settings.
+run_label(run: &TestRun) -> string
+    var parts: Buf[string] = buf()
+
+    run.features match
+        Some(names) -> parts.push(if names.is_empty() then "no features" else
+                                  s"features ${join(names.view(), ",")}")
+        None -> ()
+
+    if !run.options.is_empty()
+        var set: Buf[string] = buf()
+
+        for item in run.options
+            set.push(s"${item.0}=${item.1.as_scalar().unwrap_or("?")}")
+
+        parts.push(join(set.view(), ", "))
+    end if
+
+    if !run.filters.is_empty() then parts.push(s"filter ${join(run.filters.view(), " or ")}")
+
+    if parts.is_empty() then "[defaults]" else s"[${join(parts.view(), "; ")}]"
+end run_label

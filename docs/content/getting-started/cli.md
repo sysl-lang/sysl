@@ -674,7 +674,13 @@ with. The `test` block's `features` and `options` are the defaults, `--features`
 list, and each `--option` overrides one key (it may be repeated). They are the same flags and the
 same resolution as `build`'s, an undeclared name or a value out of range is refused, and a different
 setting is a different cached build. See
-[testing a package under its options](/reference/packages/#testing-a-package-under-its-options). A module's `@setup_all` finishes before any of its tests starts, and its
+[testing a package under its options](/reference/packages/#testing-a-package-under-its-options).
+A block whose `runs` list several builds runs the suite once for each, each under a heading naming
+what it sets (`testing kernel (kernel) [cores=3; filter skiff.cores]`); `--features` or `--option`
+replaces the runs with the one build they name, and `--filter` narrows each run. See
+[running the suite more than once](/reference/packages/#running-the-suite-more-than-once). At a
+workspace's root, a member the target cannot build is skipped and named in the closing `workspace:`
+line ([workspace commands](/reference/packages/#commands)). A module's `@setup_all` finishes before any of its tests starts, and its
 `@teardown_all` starts after all of them have finished.
 
 `--fail-fast` stops new tests from starting after the first failure. Tests already running finish
@@ -702,7 +708,8 @@ second, so a log followed from outside is never more than half a second behind. 
 
 **The exit status is 0 if and only if every test that ran passed.** A tree with no tests, and a
 filter that matched none of the tests present, both exit 0. Neither is a failure, and the report
-says which of the two occurred.
+says which of the two occurred. A workspace member skipped because the target cannot build it is no
+failure either; a `test` block run whose own `filter` matches no test is one.
 
 **None of this mechanism exists on a microcontroller.** A board has no processes, no `argv` and no
 exit status, so `sysl test` cannot run code there. [`sysl.harness`](/library/harness/) covers that
