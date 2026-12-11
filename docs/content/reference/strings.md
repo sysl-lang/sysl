@@ -942,7 +942,7 @@ println(show(2.5))
 ```
 
 ```error
-format '%d' expects an integer, but the value has type real
+format '%5d' expects an integer, but the value has type real
 ```
 
 The `FormatSpec` a value that renders itself is handed is built the same way, by
