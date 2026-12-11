@@ -12,7 +12,7 @@ weight: 90
   writes its name — declaring `main(args: []string)` is what calls it.
 - **`Scan`** reads a command line one option at a time and leaves what each one *means* to the
   program. This is the layer a small program wants.
-- **`Cli`** describes the options in a table and generates the `--help` that documents them.
+- **`Options`** describes the options in a table and generates the `--help` that documents them.
 
 The two parsing layers are not a beginner's and an expert's. They answer different shapes: a table
 is worth writing when the options are many enough that their help text is the point, and a `match` is
@@ -269,10 +269,10 @@ var verbose = flag('v', "verbose", "print more about what is happening")
 var output  = option('o', "output", "path", "write the result here")
 var dry     = long_flag("dry-run", "work out what would happen, and do none of it")
 
-var spec = cli("count", [verbose, output, dry],
-               about = "Count what is in a file.",
-               version = "0.1.0",
-               operands = "[file...]")
+var spec = options("count", [verbose, output, dry],
+                   about = "Count what is in a file.",
+                   version = "0.1.0",
+                   operands = "[file...]")
 
 prints(help(spec))
 ```
@@ -292,7 +292,7 @@ options:
 
 Six constructors build an option — `flag` and `option` for one written both ways, `long_flag` and
 `long_option` for one with no letter, `short_flag` and `short_option` for one with no word. Only
-`name` and the table are required of `cli`; `about`, `version` and `operands` are
+`name` and the table are required of `options`; `about`, `version` and `operands` are
 [defaults](/reference/functions/), so a program writes the ones it has.
 
 **An option is named by the value that declares it**, not by a string or an index:
@@ -302,7 +302,7 @@ import sysl.args.*
 
 var verbose = flag('v', "verbose", "print more")
 var output  = option('o', "output", "path", "write here")
-var spec    = cli("count", [verbose, output], operands = "[file...]")
+var spec    = options("count", [verbose, output], operands = "[file...]")
 
 parse(spec, ["count", "-v", "-o", "out.txt", "in.txt"]) match
     Ok(Ready(p)) ->
@@ -335,6 +335,58 @@ function returning one.
 `p.value` is `None` for an option that was not given and for one that takes no value however often it
 was; `p.positionals` is everything that was not an option, in the order it was written.
 
+### Every value, and everything in order
+
+`p.value` keeps the last value an option took, which is what `-o out` wants. An option that
+**gathers** — a C compiler's `-I`, one header directory each time — asks `p.values` instead: every
+value, in the order written, and empty where the option was never given. And where the order of
+options *among the operands* is the meaning — `-lm` between two objects is the link order —
+`p.items` is the whole command line in the order it was written, each entry a `Given` (the `Opt` and
+its value, `None` for a flag) or an `Operand`, including what stood after `--`:
+
+```sysl
+import sysl.args.*
+
+var inc = option('I', "include", "dir", "add a header directory")
+var lib = option('l', "lib", "name", "link a library")
+var c   = flag('c', "compile", "compile only")
+
+parse(options("cc", [inc, lib, c], operands = "file..."),
+      ["cc", "-Ia", "--include=b", "-I", "c", "a.o", "-lm", "b.o", "-c", "--", "-x.o"]) match
+    Ok(Ready(p)) ->
+        for d in p.values(inc)
+            println("include", d)
+
+        println("last   ", p.value_or(inc, "-"), "of", p.count(inc))
+        println("-c has ", p.values(c).len, "values")
+
+        for it in p.items
+            it match
+                Given(o, Some(v)) -> println("option ", o.long.unwrap(), v)
+                Given(o, None)    -> println("flag   ", o.long.unwrap())
+                Operand(t)        -> println("operand", t)
+    _ -> println("not ready")
+```
+
+```output
+include a
+include b
+include c
+last    c of 3
+-c has  0 values
+option  include a
+option  include b
+option  include c
+operand a.o
+option  lib m
+operand b.o
+flag    compile
+operand -x.o
+```
+
+`--help` and `--version` are never items: a command line holding them comes back as an `Outcome`
+instead.
+
 ### Help and version
 
 `--help` is always offered and `--version` whenever a version was given, along with `-h` and `-V` —
@@ -348,7 +400,7 @@ import sysl.args.*
 var height  = option('h', "height", "n", "how tall")
 var verbose = flag('V', "verbose", "say more")
 
-prints(help(cli("thing", [height, verbose], version = "2.0")))
+prints(help(options("thing", [height, verbose], version = "2.0")))
 ```
 
 ```output
@@ -368,7 +420,7 @@ what keeps it a function of its arguments and what lets a test drive it:
 import sysl.args.*
 
 var q    = flag('q', "quiet", "say less")
-var spec = cli("thing", [q], version = "2.0")
+var spec = options("thing", [q], version = "2.0")
 
 say(argv: []string)
     parse(spec, argv) match

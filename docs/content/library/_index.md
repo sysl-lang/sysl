@@ -74,7 +74,7 @@ without asking; everything below it is [imported](/reference/modules/) by name.
 | [`sysl.hint`](/library/hint/) | `black_box`, an identity the optimizer must treat as opaque, so a test or a benchmark keeps a value of any type from being folded or dropped; `prefetch`, which asks for memory to be brought into the cache before it is read | — |
 | [`sysl.rand`](/library/rand/) | PCG32, seeded by the caller and reproducible — `below` without modulo bias, `range`, `unit`, `shuffle` | — |
 | [`sysl.posix.rand`](/library/rand/#taking-a-seed-from-the-host-sysl-posix-rand) | `seed_from_os` and `entropy_from_os`, kept apart so the generator stays freestanding | `posix` |
-| [`sysl.args`](/library/args/) | command-line options — `Scan`, `Cli`, and `args_of` for a raw `argv` | — |
+| [`sysl.args`](/library/args/) | command-line options — `Scan`, `Options`, and `args_of` for a raw `argv` | — |
 | [`sysl.log`](/library/log/) | structured logging — a `Record`, a `Sink` of one method, `text` and `json` renderings, and a threshold that [costs a relaxed load](/library/log/#the-threshold-is-an-atomic-and-the-sink-is-under-a-lock) on a filtered call | — |
 | [`sysl.testing`](/reference/attributes/#a-test-may-find-out-that-it-cannot-run) | `skip(why)` — a `@test` that finds out it cannot run ends without a verdict, reported as skipped | — |
 | [`sysl.harness`](/library/harness/) | a test framework that runs **on the target** — `run`, `check`, `check_eq`, `check_slice_eq`, `skip`, and a tally | — |
