@@ -1,0 +1,241 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// `debug(x)` and `` `debug part` `` are library functions (`library/sysl/debug.sysl`), sharing their
+// arms with `println`'s through `shown_as`; the compiler keeps one hook, `device_shown`, which hands
+// device memory -- an array or a view of `volatile` elements -- to either without reading it.
+//
+// Axes: each arm (an integer, a narrow one, a string, a char, a float, a bool, `()`, a raw pointer, a
+// derived struct, an enum, an `Option`, a `&T`, a callable, a trait object, an opaque type, a weak
+// reference, an array), a type with both `Display` and `Debug`, the frame (top level, a generic with
+// no bound, a generic bounded by `Debug`), shadowing (a function of the name, a local of the name),
+// the warning (its words, its place, told once), device memory (an array, a view, a scalar, a field
+// of a struct; at `debug` and at `debug part`; read or not), `debug part`'s specifier (a width on a
+// placeholder). Skipped: a task (the async runtime is `tests_async`'s; `<task>` is the same rule arm
+// as `<fn>`, `rule_debug`).
+
+private val dbl_types: string = raw"""
+    import sysl.raw.ptr_cast
+
+    struct Point
+        x: int
+        y: int
+
+    struct Both
+        v: int
+
+    impl Display for Both
+        display(self, out: *Writer, fmt: FormatSpec) = display_pad("shown".bytes, out, fmt)
+
+    impl Debug for Both
+        debug(self, out: *Writer, fmt: FormatSpec) = display_pad("debugged".bytes, out, fmt)
+
+    enum Color
+        Red
+        Green
+
+    struct Node
+        v: int
+        next: Option[&Node]
+
+    impl Drop for Node
+        drop(self) = ()
+
+    trait Area
+        area(self) -> int
+
+    impl Area for Point
+        area(self) -> int = self.x * self.y
+
+    opaque struct H
+        x: int
+
+    struct Regs
+        a: [3]volatile u32
+        v: volatile u32
+        b: int
+
+    """
+
+private dbl_ran(body: string) -> string = xvr_ran([("main.sysl", dbl_types + body)])
+
+private var dbl_library_cache: Buf[Program] = buf()
+private var dbl_library_read: bool = false
+
+private dbl_library() -> Buf[Program]
+    if dbl_library_read then return dbl_library_cache
+
+    dbl_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> dbl_library_cache = units
+
+    dbl_library_cache
+end dbl_library
+
+// Every warning a program is given, as `<file>:<line>:<col> <message>`, in source order.
+private dbl_warnings(text: string) -> Buf[string]
+    var units: Buf[Program] = buf()
+
+    for item in dbl_library()
+        units.push(item)
+
+    units.push(parse(source_of("main.sysl", forms_imported(text))).program)
+
+    val done = analyze_bodies(units, host_target())
+    var out: Buf[string] = buf()
+
+    for item in done.an.warnings()
+        out.push(s"${item.location()} ${item.diag.message}")
+
+    out
+end dbl_warnings
+
+// The text of the one function of the IR whose symbol begins `@<name>$`, through its closing brace.
+private dbl_function(ir: string, name: string) -> string
+    val head = "@" + name + "$"
+    var out = ""
+    var inside = false
+
+    for line in lines_of(ir)
+        if !inside && line.starts_with("define") && line.contains(head) then inside = true
+
+        if inside
+            out = out + line + "\n"
+
+            if line == "}" then break
+        end if
+
+    out
+end dbl_function
+
+// Whether a function's text loads anything as device memory: a volatile load, or the inline
+// assembly a volatile read lowers to.
+private dbl_reads_device(text: string) -> bool = text.contains("load volatile") || text.contains("asm sideeffect")
+
+@test("debug(x) shows every arm exactly as a '%?' hole does")
+dbl_every_arm()
+    if xvr_no_library() then return
+
+    val body = "val n: &Node = Node(1, None)\nval p: *int = ptr_cast(usize(0xbeef0))\n" +
+               "val f: &Fn(int) -> int = (x: int) -> x + 1\nval ar: *Area = &Point(2, 3)\n" +
+               "val none: Option[int] = None\nval arr = [1, 2, 3]\n" +
+               "println(debug(1), debug(u8(7)), debug(i16(-2)), debug(\"hi\\n\"), debug('c'))\n" +
+               "println(debug(1.5), debug(f32(2.5)), debug(true), debug(()))\n" +
+               "println(debug(Point(1, 2)), debug(Color.Red), debug(Some(3)), debug(none))\n" +
+               "println(debug(n), debug(p), debug(f), debug(ar), debug(H(1)), debug(arr), debug(arr[..]))\n" +
+               "println(f\"${n}%? ${p}%? ${f}%? ${ar}%? ${H(1)}%? ${arr}%?\")\n"
+
+    assert_eq(dbl_ran(body), "1 7 -2 \"hi\\n\" 'c'\n1.5 2.5 true ()\nPoint(x: 1, y: 2) Color.Red Some(3) None\n" +
+                             "Node(v: 1, next: None) 0xbeef0 <fn> Point(x: 2, y: 3) <H> [1, 2, 3] [1, 2, 3]\n" +
+                             "Node(v: 1, next: None) 0xbeef0 <fn> Point(x: 2, y: 3) <H> [1, 2, 3]\n")
+
+@test("debug(x) on a type with both Display and Debug shows its Debug; println shows its Display")
+dbl_display_and_debug()
+    if xvr_no_library() then return
+
+    assert_eq(dbl_ran("println(debug(Both(1)))\nprintln(Both(1))\nprintln(debug([Both(1)]))\n"),
+              "debugged\nshown\n[debugged]\n")
+
+@test("a weak reference is shown without being followed, at the top and as a field")
+dbl_weak()
+    if xvr_no_library() then return
+
+    val body = "struct Kid\n    label: string\n    parent: weak Kid\n\n" +
+               "var root: &Kid = Kid(\"root\", None)\nval w: weak Kid = root\n" +
+               "println(debug(w), debug(Kid(\"kid\", root)))\n"
+
+    assert_eq(dbl_ran(body), "weak(…) Kid(label: \"kid\", parent: weak(…))\n")
+
+@test("debug(x) in a generic body shows each instance as that instance's type does")
+dbl_generic()
+    if xvr_no_library() then return
+
+    val body = "any[T](x: T) -> string = debug(x)\nbound[T: Debug](x: T) -> string = debug(x)\n" +
+               "val n: &Node = Node(4, None)\n" +
+               "println(any(1), any(\"s\"), any(Point(1, 2)), any(n), any(Both(0)), any(H(2)))\n" +
+               "println(bound(1), bound(\"s\"), bound(Point(1, 2)), bound(n), bound(Both(0)))\n"
+
+    assert_eq(dbl_ran(body), "1 \"s\" Point(x: 1, y: 2) Node(v: 4, next: None) debugged <H>\n" +
+                             "1 \"s\" Point(x: 1, y: 2) Node(v: 4, next: None) debugged\n")
+
+@test("a function or a local named debug is what a call reaches")
+dbl_shadowed()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("main.sysl", "debug(x: int) -> int = x * 2\n\nprintln(debug(21))\n")]), "42\n")
+    assert_eq(xvr_ran([("main.sysl", "val debug = (x: int) -> x + 1\nprintln(debug(1))\n")]), "2\n")
+    assert_eq(xvr_ran([("main.sysl", "show(debug: int) -> int = debug + 1\n\nprintln(show(1))\n")]), "2\n")
+
+@test("debug(x) of a placeholder warns once, at the argument, in println's words")
+dbl_warning_span()
+    if xvr_no_library() then return
+
+    val got = dbl_warnings("val f: &Fn(int) -> int = (x: int) -> x + 1\nval s = debug(f)\n")
+
+    assert_eq(got.len(), 1)
+    assert_eq(got[0], "main.sysl:2:15 printing this value shows only '<fn>': a callable carries nothing to " +
+                      "show; print what calling it answers")
+
+    val opaque = dbl_warnings("opaque struct H\n    x: int\n\nval s = debug(H(1))\n")
+
+    assert_eq(opaque.len(), 1)
+    assert(opaque[0].starts_with("main.sysl:4:15 printing this value shows only '<H>'"), opaque[0])
+    assert_eq(dbl_warnings("struct P\n    x: int\n\nval s = debug(P(1))\nval t = debug(1)\n").len(), 0)
+
+@test("device memory is shown by its type and not read; a volatile scalar is read")
+dbl_volatile()
+    if xvr_no_library() then return
+
+    val body = "var r = Regs([1, 2, 3], 5, 6)\nval q: *volatile u32 = ptr_cast(usize(0))\n" +
+               "println(debug(r.a), debug(r.a[..]), debug(r.v), debug(q))\nprintln(debug(r))\n"
+
+    assert_eq(dbl_ran(body), "<[3]volatile uint> <[]volatile uint> 5 0x0\n" +
+                             "Regs(a: <[3]volatile uint>, v: 5, b: 6)\n")
+
+@test("an array of volatile handed to debug or debug part loads nothing; handed to a generic it is read")
+dbl_volatile_unread()
+    if xvr_no_library() then return
+
+    val text = dbl_types + "import sysl.buf.byte_sink\n\n@noinline\ntake[T](x: T) -> int = 1\n\n" +
+               "shown(r: *Regs) -> string = debug(r.a)\n\n" +
+               "parted(r: *Regs, out: *Writer) = `debug part`(r.a, out, FormatSpec(0, -1, false))\n\n" +
+               "copied(r: *Regs) -> int = take(r.a)\n\n" +
+               "var q = Regs([1, 2, 3], 5, 6)\nvar sink = byte_sink()\nparted(&q, &sink)\n" +
+               "println(shown(&q), copied(&q))\n"
+    val ir = xvr_ir([("main.sysl", text)])
+
+    assert(dbl_function(ir, "shown").contains("define"), ir)
+    assert(!dbl_reads_device(dbl_function(ir, "shown")), dbl_function(ir, "shown"))
+    assert(!dbl_reads_device(dbl_function(ir, "parted")), dbl_function(ir, "parted"))
+    assert(dbl_reads_device(dbl_function(ir, "copied")), dbl_function(ir, "copied"))
+
+@test("debug part writes through the sink it is handed, padding a placeholder to the width asked")
+dbl_debug_part()
+    if xvr_no_library() then return
+
+    val body = "import sysl.buf.byte_sink\nimport sysl.text.from_utf8_unchecked\n\n" +
+               "var r = Regs([1, 2, 3], 5, 6)\nvar sink = byte_sink()\n" +
+               "`debug part`(H(1), &sink, FormatSpec(5, -1, false))\n" +
+               "`debug part`(H(1), &sink, FormatSpec(5, -1, true))\n" +
+               "`debug part`(\"q\", &sink, FormatSpec(0, -1, false))\n" +
+               "`debug part`(r.a, &sink, FormatSpec(0, -1, false))\n" +
+               "`debug part`(Both(1), &sink, FormatSpec(0, -1, false))\n" +
+               "println(from_utf8_unchecked(sink.text()))\n"
+
+    assert_eq(dbl_ran(body), "  <H><H>  \"q\"<[3]volatile uint>debugged\n")
+
+@test("debug takes exactly one value")
+dbl_arity()
+    if xvr_no_library() then return
+
+    val said = xvr_ir([("main.sysl", "println(debug(1, 2))\n")])
+
+    assert(said.contains("function 'sysl.debug' takes 1 argument, but 2 arguments were given"), said)

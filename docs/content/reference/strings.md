@@ -1099,8 +1099,10 @@ Point(x: 1, y: 2) 'c' Some("x")
 (1, 2) Point(x: 1, y: 2)
 ```
 
-`debug(x)` is the older spelling, still accepted. It yields to a function or a local of that name, as
-`embed` does, since it is a common word for a program to use for its own purposes.
+`debug(x)` is the older spelling, still accepted. It is an ordinary library function, `sysl.debug`, so a
+function or a local of that name in a program is what a call reaches, and it may be called from a
+generic body whose parameter has no bound, each instance showing its own type. An array of `volatile`
+elements handed to it is shown by its type, `<[3]volatile uint>`, and never read.
 
 `s`, `raw` and `f` are only prefixes when written directly against the opening quote. Used as
 ordinary names they are unaffected, so `s + raw` and `f + 1` are ordinary expressions.

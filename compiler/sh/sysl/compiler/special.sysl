@@ -348,7 +348,7 @@ end callable_debug
 // **Printing one directly is told, as a warning**: the program still builds and prints the
 // placeholder, but a `println(w)` that shows `<writer>` was almost certainly meant to show something.
 // Only the forms a program wrote are asked -- `to_string`, an interpolation hole, a `format`
-// hole, `debug(x)`, and an argument meeting a `T: Debug` bound such as `assert_eq`'s -- and never a
+// hole, and an argument meeting a `T: Debug` bound such as `assert_eq`'s -- and never a
 // field, an element or a payload, which a supplied `Debug` shows as part of something larger.
 
 // The placeholder a value's whole rendering would be, and why, where it is one.
@@ -503,46 +503,33 @@ spec_render(cx: &Analyzer, span: Span, t: TExpr, spec: string, counts: Buf[TExpr
     TExpr(span, TRender(found.0, found.1, fmt, found.2))
 end spec_render
 
-// The form a supplied `Debug` shows each field through. Its name has a space in it, so no program
-// can call it by accident: it is the compiler's, written only by the library's `derive` body for
-// `Debug` (`library/sysl/debug.sysl`).
-const DebugPart: string = "debug part"
-
 // The call an interpolation hole stands for. The parser writes it under a name no reader can spell,
 // so a program's own `str` can never take the hole away from the rendering.
 const HoleRender: string = "$str"
 
-// `debug(x)` -- the string `x`'s `Debug` writes, which is `f"${x}%?"` with no width.
-debug_string(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
-    if args.len() != 1 then return cx.err(span, "debug takes exactly one value")
-
-    val v = through_ref(cx, type_expr_bare(cx, args[0]))
-
-    warn_placeholder(cx, args[0].span, args[0], v)
-
-    debug_of(cx, span, v)
-end debug_string
-
-// The `Debug` string of a value already read -- what `debug(x)` and `x.debug_string()` both become.
+// The `Debug` string of a value already read -- what `x.debug_string()` becomes.
 debug_of(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
     val found = debugger(cx, span, v, "make a string of", "debug")
 
     TExpr(span, TRender(found.0, found.1, format_spec(cx, span), found.2))
 
-// `debug part`(value, out, spec) -- one field of a supplied `Debug`, written through the field's own
-// `Debug` or the rule for what has none; a reference is followed to what it refers to.
-debug_part(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
-    if args.len() != 3 then return cx.err(span, s"'$DebugPart' takes a value, a sink and a specifier")
+// **Device memory handed to the library's `debug(x)` or `` `debug part` `` is not read.** Both are
+// ordinary generic functions, and a parameter is a copy: an array of `volatile` elements would be
+// loaded, register by register, only to be shown as its type. So a call of either whose value is
+// device memory becomes what showing it writes -- `<[3]volatile uint>` as the string, or written to
+// the sink -- and the value is never evaluated. `key` is the callee's, `ts` its typed arguments.
+device_shown(cx: &Analyzer, span: Span, key: string, ts: Buf[TExpr]) -> Option[TExpr]
+    if ts.is_empty() || !is_device(texpr_type(ts[0])) then return None
 
-    val found = debugger(cx, span, through_ref(cx, type_expr_bare(cx, args[0])), "show", "debug")
+    val text = shown_text(span, s"<${type_show(texpr_type(ts[0]))}>")
 
-    plan_call(span, found, type_expr_bare(cx, args[1]), type_expr_bare(cx, args[2]))
-end debug_part
+    if key == library_key("debug") && ts.len() == 1 then return Some(text)
 
-// Whether `debug` in call position is the form: like `embed`, it is an ordinary enough word to be
-// somebody's own, so a function or a local of the name is what a call reaches.
-debug_form(cx: &Analyzer, name: string) -> bool =
-    name == "debug" && cx.lookup(name).is_none() && function_keys(cx, name).is_empty()
+    if key == library_key("debug part") && ts.len() == 3 then
+        return Some(plan_call(span, (text, lib_fn(cx, "display_str"), None), ts[1], ts[2]))
+
+    None
+end device_shown
 
 // The `FormatSpec` of a specifier with a `*` for its width, its precision or both: each `*` is the
 // next count, and a part written in digits is the constant it always was.
