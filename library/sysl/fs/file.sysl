@@ -117,6 +117,9 @@ enum LockKind
 struct File
     inner: &FileState
 
+    /** Whether the file has been closed, through this copy or any other, since every copy shares one
+     * open file.
+     */
     closed(*self) -> bool = self.inner.shut
 
     /** The descriptor the file reads and writes through, for a call this module does not make.
@@ -754,6 +757,10 @@ append(path: string, mode: u32 = file_mode) -> Result[File, IoError] =
  */
 open_update(path: string) -> Result[File, IoError] = opened(path, fsys.open_read | fsys.open_write)
 
+/** A file opened for reading and writing that is **made where it is missing and emptied where it
+ * exists**: `create`'s answer to the file already there, with `open_update`'s read access added.
+ * `mode` is the permission bits a new file is born with, as for `create`.
+ */
 create_update(path: string, mode: u32 = file_mode) -> Result[File, IoError] =
     opened(path, fsys.open_read | fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
 
@@ -810,18 +817,39 @@ struct OpenOptions
     private[fs] flags: u32
     private[fs] bits: u32
 
+    /** The options with read access added. */
     read(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_read, self.bits)
+
+    /** The options with write access added. */
     write(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_write, self.bits)
+
+    /** The options with every write put at the end of the file; it also adds write access. */
     append(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_write | fsys.open_append, self.bits)
+
+    /** The options with a file that is there emptied. An open that asks it without write access is
+     * refused, as the list above says.
+     */
     truncate(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_truncate, self.bits)
+
+    /** The options with the file made where it is missing. */
     create(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_create, self.bits)
 
+    /** The options with the file made, failing with `AlreadyExists` where anything is there. */
     create_new(self) -> OpenOptions =
         OpenOptions(self.flags | fsys.open_create | fsys.open_exclusive, self.bits)
 
+    /** The options with every write waiting for the data and the metadata to reach the device. */
     sync(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_sync, self.bits)
+
+    /** The options with every write waiting for the data to reach the device. */
     dsync(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_dsync, self.bits)
+
+    /** The options refusing a symbolic link at the last component of the path. */
     nofollow(self) -> OpenOptions = OpenOptions(self.flags | fsys.open_nofollow, self.bits)
+
+    /** The options with the permission bits for a file this open creates set to `bits`, which is
+     * masked to the twelve permission bits; a call replaces an earlier one.
+     */
     mode(self, bits: u32) -> OpenOptions = OpenOptions(self.flags, bits & 0o7777)
 end OpenOptions
 
