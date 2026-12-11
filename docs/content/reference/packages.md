@@ -76,6 +76,83 @@ Naming the package for its own module is the obvious layout and reaches this wit
 run` never does, writing to a temporary file of its own, so a project can carry the collision until
 the first time somebody asks for a binary.
 
+## A package that builds for some targets only
+
+**`package.only_targets` lists the targets a package builds for**, and on any other it is
+unavailable. A board's program, a chip's drivers and a CPU family's start-up code are written for one
+kind of machine, and on a laptop they are not wrong, only somewhere else:
+
+```hocon
+package {
+  name         = "pico2"
+  version      = "0.1.0"
+  only_targets = ["thumb*"]
+}
+```
+
+Each entry is a target's whole name, as [`sysl targets`](/getting-started/cli/) lists it, or a
+prefix ending in `*`, which stands for the rest of any name:
+
+| entry | takes |
+|---|---|
+| `"thumb*"` | every Cortex-M target: `thumb-freestanding`, `thumbv6m-freestanding`, `thumbv7em-freestanding-dp`, … |
+| `"wasm32*"` | `wasm32-freestanding` and `wasm32-wasi` |
+| `"thumb-freestanding"` | that one alone — a whole name is never a prefix, so `thumb-freestanding-soft` is not taken |
+| `["riscv32-freestanding", "thumb*"]` | either |
+
+A package with no `only_targets` builds for every target.
+
+**On a target the list leaves out, every command refuses the package before reading a line of it**
+— `sysl build`, `run`, `test`, `build-c`, `-p`, a path inside a workspace member, a lone project —
+naming the targets it does build for:
+
+```text
+error: 'pico2' builds only for thumb* ('package.only_targets'), and this build is for 'aarch64-macos'
+— name one of its targets with '--target': thumb-freestanding, thumb-freestanding-softfp, …
+```
+
+**A project taking such a package is refused the same way**, with the package named, once its
+dependencies are resolved and before anything is analyzed:
+
+```text
+error: 'board' takes 'armv8m', which builds only for thumb* ('package.only_targets'), and this build
+is for 'aarch64-macos' — name one of 'armv8m''s targets with '--target': thumb-freestanding, …
+```
+
+A dependency whose [`if`](#a-dependency-only-some-machines-take) leaves it out on this machine is not
+taken, so it makes nothing unavailable: `armv8m { workspace = true, if = "thumb" }` is how a
+portable package takes a board-only one where it can. At a workspace root, `sysl test` skips an
+off-list member and every member taking one, rather than failing them
+([Commands](#commands)).
+
+### What the list refuses
+
+The list is checked against the targets sysl knows when the file is read, so a misspelling never
+reads as a package that builds nowhere:
+
+| written | refused because |
+|---|---|
+| `only_targets = "thumb*"` | it is not a list |
+| `only_targets = []` | no target builds it — leave the key out for every target |
+| `only_targets = ["*"]` | it is every target — leave the key out |
+| `only_targets = ["th*mb"]` | a `*` may only end an entry |
+| `only_targets = ["thumbv9*"]`, `["thumb"]` | no target begins so, or is called that; the refusal lists every target sysl knows |
+| `only_targets = ["thumb*", "thumb*"]` | an entry is written twice |
+
+**The manifest may not contradict its own list.** A `targets.<t>` block, a feature's
+`targets.<t>` block or `targets.default` naming a target the list leaves out describes a build the
+package refuses, so it is refused:
+
+```text
+'targets.aarch64-macos' names 'aarch64-macos', which 'package.only_targets' leaves out (this package
+builds only for thumb*) — drop it, or add 'aarch64-macos' to the list
+```
+
+A [feature's `if`](#a-feature-that-exists-only-on-some-machines) is not held to the list. The list
+decides first whether the package builds at all; on a listed target, a feature's `if` decides
+whether the feature exists there, as it always has. A condition that holds on no listed target is not
+refused, because `libc` in it is the root project's to grant, not the triple's.
+
 ## A package may carry examples
 
 **`examples/` at a project root is not part of the tree.** Everything else under a root compiles
@@ -3684,13 +3761,17 @@ A failing member's suite fails the run and the others still run, unless `--fail-
 workspace: 3 members tested, 1 failed: probe
 ```
 
-**A member the target cannot build is skipped at the workspace root.** A member written for one
-machine says so with an [`unavailable` arm](/reference/inline-assembly/) on every other, and a
-member that depends on one reaches that arm too. Where every error a member's build reports is such
-an arm's, the member is skipped: its heading is followed by one line giving the reason, it is not
-counted as tested, it does not fail the run, and the closing line names it.
+**A member the target cannot build is skipped at the workspace root.** A member says so in one of
+two ways: its manifest's [`package.only_targets`](#a-package-that-builds-for-some-targets-only) leaves
+the target out, or its code has an [`unavailable` arm](/reference/inline-assembly/) for it. A member
+that takes such a package is unavailable too. The first is known from the manifests before anything
+is compiled; the second, where every error a member's build reports is such an arm's. Either way the
+member is skipped: its heading is followed by one line giving the reason, it is not counted as
+tested, it does not fail the run, and the closing line names it.
 
 ```text
+testing pico2 (/…/boards/pico2)
+skipped — 'pico2' builds only for thumb* ('package.only_targets'), and this build is for 'aarch64-macos'
 testing armv7m (/…/arch/armv7m)
 skipped — this operation has no answer on aarch64: skiff.arch.armv7m is for Armv7-M cores
 workspace: 3 members tested, every one passed; 10 skipped, unavailable on this target: armv7m, armv8m, …
@@ -3699,7 +3780,8 @@ workspace: 3 members tested, every one passed; 10 skipped, unavailable on this t
 Any other error beside the arm's is a mistake, and the member fails with every complaint shown. A
 workspace whose every member was skipped tested nothing, says `workspace: no member tested; …`, and
 exits 0. Only the whole workspace skips: `-p armv7m`, or a path inside the member, asks for that
-member, and its build fails there as it would anywhere.
+member, and its build fails there as it would anywhere — for an off-list member, with the refusal
+naming the targets it builds for.
 
 ### What is refused
 

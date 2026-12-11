@@ -1,0 +1,156 @@
+module sh.sysl.compiler
+
+import sh.sysl.hocon.Value
+import sysl.buf.{Buf, buf}
+import sysl.text.join
+
+// **A package that builds for some targets only says which**: `package.only_targets = ["thumb*"]`.
+//
+// Each entry is a target's name as `sysl targets` lists it, or a prefix of names ending in `*`, which
+// stands for the rest of any name: `thumb*` is every Cortex-M target, `wasm32-wasi` that one alone.
+// An entry is checked against the registry when the manifest is read -- a `*` anywhere but at the
+// end, a lone `*`, an entry that names no target and an entry written twice are refused -- so a
+// misspelling never reads as a package that builds nowhere.
+//
+// **On any other target the package is unavailable.** The project itself is refused by the one
+// funnel every command's machine comes through (`target_for`), and a package the build takes is
+// refused, naming it, once the graph is resolved (`resolved_graph`) -- both before anything is
+// analyzed. Each refusal is marked (`Refusal.unavailable`), which is what lets a workspace's
+// `sysl test` skip such a member, and every member that takes one, instead of failing it.
+//
+// **The manifest may not contradict its own list**: a `targets.<t>` block, a feature's
+// `targets.<t>` block or `targets.default` naming a target the list leaves out describes a build the
+// package refuses, and is refused when the file is read.
+
+// The list a `package` block gives, each entry checked; empty where it gives none.
+read_only_targets(pkg: Value) -> Result[Buf[string], string]
+    val value = pkg.get("only_targets") match
+        None -> return Ok(buf())
+        Some(v) -> v
+
+    val shape = "only_targets = [\"thumb*\", \"riscv32-freestanding\"]"
+
+    val patterns = value.as_text_list() match
+        Some(items) -> items
+        None -> return Err(s"'package.only_targets' is a list of the targets this package builds for, " +
+                           s"each a name or a prefix ending in '*' — $shape")
+
+    if patterns.is_empty()
+        return Err("'package.only_targets' is empty, which is a package no target builds — leave the " +
+                   "key out for a package every target builds")
+
+    for i in 0..<patterns.len()
+        val p = patterns[i]
+
+        pattern_refusal(p) match
+            Some(why) -> return Err(s"'package.only_targets' holds '$p', and $why")
+            None -> ()
+
+        for j in 0..<i
+            if patterns[j] == p then return Err(s"'package.only_targets' names '$p' twice")
+
+    Ok(patterns)
+end read_only_targets
+
+// What is wrong with one entry, or nothing.
+private pattern_refusal(p: string) -> Option[string]
+    if p == "*" then return Some("'*' is every target — leave the key out for a package every target builds")
+
+    val stem = if p.ends_with("*") then p[0..<(p.len - 1)] else p
+
+    if stem.contains("*")
+        return Some(s"a '*' may only end an entry, standing for the rest of a target's name — sysl knows " +
+                    target_names())
+
+    if listed_by(p).is_empty()
+        val what = if p.ends_with("*") then "begins so" else "is called that"
+
+        return Some(s"no target $what — sysl knows ${target_names()}")
+
+    None
+end pattern_refusal
+
+// Whether one entry takes a target's name.
+private pattern_takes(p: string, name: string) -> bool =
+    if p.ends_with("*") then name.starts_with(p[0..<(p.len - 1)]) else name == p
+
+// Whether a package's list takes a target: always, where it has no list.
+builds_for(patterns: &Buf[string], name: string) -> bool
+    if patterns.is_empty() then return true
+
+    for p in patterns
+        if pattern_takes(p, name) then return true
+
+    false
+end builds_for
+
+// The registry's targets one entry takes, in registry order.
+private listed_by(p: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for t in all_targets()
+        if pattern_takes(p, t.name) then out.push(t.name)
+
+    out
+end listed_by
+
+// The registry's targets a whole list takes, in registry order, as a refusal offers them.
+private targets_listed(patterns: &Buf[string]) -> string
+    var out: Buf[string] = buf()
+
+    for t in all_targets()
+        if builds_for(patterns, t.name) then out.push(t.name)
+
+    join(out.view(), ", ")
+end targets_listed
+
+// The list as a sentence shows it.
+private list_shown(patterns: &Buf[string]) -> string = join(patterns.view(), ", ")
+
+// What the project itself says to a build for `target`, or nothing where it builds for it. The
+// refusal's `unavailable` is its reason alone, which a skipped member's line shows.
+off_target_refusal(m: &Manifest, target: string) -> Option[Refusal]
+    if builds_for(m.only_targets, target) then return None
+
+    val who = if m.name.is_empty() then "this project" else s"'${m.name}'"
+    val why = s"$who builds only for ${list_shown(m.only_targets)} ('package.only_targets'), and this " +
+        s"build is for '$target'"
+
+    Some(Refusal(s"$why — name one of its targets with '--target': ${targets_listed(m.only_targets)}", why))
+end off_target_refusal
+
+// What a package the build takes says to a build for `target`, naming the package and who takes it.
+dependency_off_target(asker: string, theirs: &Manifest, fallback: string, target: string) -> Option[Refusal]
+    if builds_for(theirs.only_targets, target) then return None
+
+    val name = if theirs.name.is_empty() then fallback else theirs.name
+    val why = s"'$asker' takes '$name', which builds only for ${list_shown(theirs.only_targets)} " +
+        s"('package.only_targets'), and this build is for '$target'"
+
+    Some(Refusal(s"$why — name one of '$name''s targets with '--target': " +
+                 targets_listed(theirs.only_targets), why))
+end dependency_off_target
+
+// A block of the manifest naming a target its own list leaves out, or nothing.
+only_targets_contradiction(m: &Manifest) -> Option[string]
+    if m.only_targets.is_empty() then return None
+
+    val list = list_shown(m.only_targets)
+
+    if m.default_target != "" && !builds_for(m.only_targets, m.default_target)
+        return Some(left_out("targets.default", m.default_target, list))
+
+    for item in m.targets
+        if !builds_for(m.only_targets, item.0)
+            return Some(left_out(s"targets.${item.0}", item.0, list))
+
+    for ft in m.feature_targets
+        if !builds_for(m.only_targets, ft.target)
+            return Some(left_out(s"features.${ft.feature}.targets.${ft.target}", ft.target, list))
+
+    None
+end only_targets_contradiction
+
+private left_out(at: string, target: string, list: string) -> string =
+    s"'$at' names '$target', which 'package.only_targets' leaves out (this package builds only for " +
+    s"$list) — drop it, or add '$target' to the list"

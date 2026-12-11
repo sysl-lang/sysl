@@ -1,0 +1,403 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{exists, make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.join
+
+// **`package.only_targets`: a package names the targets it builds for, and is unavailable on any other**
+// (`only_targets.sysl`).
+//
+// The axes: how the package is reached (the workspace root, `-p`, a path inside the member, a lone
+// project, a dependency of another member, a dependency of a lone project, one whose `if` leaves it out
+// on this machine); the command (`test`, `build`, `run`, `build-c --target` on and off the list); the
+// pattern (a whole name, a prefix ending in `*`, several, a name that is a prefix of another without
+// `*`); every refusal of the list itself; the contradictions (`targets.<t>`, `targets.default`, a
+// feature's `targets.<t>`); the other kind of unavailable (an `asm` arm's) in one workspace line; and
+// the build child (the command line against the in-process run). Skipped: a cross `sysl test` -- every
+// suite runs on the host, which is the only machine `sysl test` runs on.
+
+private otg_ready() -> bool = std_root().is_ok() && clang_available()
+
+private otg_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private otg_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end otg_write
+
+private otg_package(name: string, only: string, rest: string = "") -> string =
+    s"package {\n  name = \"$name\"\n  version = \"0.1.0\"\n  only_targets = $only\n}\n$rest"
+
+// A package for Cortex-M targets alone, with a function others call and a test of it.
+private otg_thumb_member(ws: string, name: string)
+    otg_write(ws, s"$name/sysl.hocon", otg_package(name, "[\"thumb*\"]"))
+    otg_write(ws, s"$name/m$name/m$name.sysl", s"module m$name\n\nanswer() -> int = 42\n\n" +
+              s"@test(\"$name answers\")\nanswers()\n    assert_eq(answer(), 42)\n")
+end otg_thumb_member
+
+// A member with one passing test, taking what `rest` adds to its manifest.
+private otg_plain_member(ws: string, name: string, rest: string = "", body: string = "    assert_eq(1, 1)\n")
+    otg_write(ws, s"$name/sysl.hocon", s"package { name = \"$name\", version = \"0.1.0\" }\n$rest")
+    otg_write(ws, s"$name/m$name/m$name.sysl", s"module m$name\n\n@test(\"$name passes\")\npasses()\n$body")
+end otg_plain_member
+
+// A member whose test calls the thumb package `dep`.
+private otg_dependent_member(ws: string, name: string, dep: string, entry: string = "workspace = true")
+    otg_write(ws, s"$name/sysl.hocon", s"package { name = \"$name\", version = \"0.1.0\" }\n" +
+              s"dependencies { $dep { $entry } }\n")
+    otg_write(ws, s"$name/m$name/m$name.sysl", s"module m$name\n\nimport m$dep.answer\n\n" +
+              s"@test(\"$name asks\")\nasks()\n    assert_eq(answer(), 42)\n")
+end otg_dependent_member
+
+// The whole driver, in process: the status, and every line said, noted and reported, in order.
+private otg_cli(args: []string) -> (int, string)
+    var pieces: Buf[string] = buf()
+    val sink = &pieces
+    val code = run_cli_reported(args, (line) -> sink.push(line + "\n"), (line) -> sink.push(line + "\n"),
+                                (piece) -> sink.push(piece))
+
+    (code, join(pieces.view(), ""))
+end otg_cli
+
+private otg_has(text: string, part: string) = assert(text.index_of(part).is_some(), s"'$part' in:\n$text")
+
+private otg_lacks(text: string, part: string) = assert(text.index_of(part).is_none(), s"no '$part' in:\n$text")
+
+private otg_drop(dirs: []string)
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+
+private otg_host() -> string = host_target().name
+
+// Every Cortex-M target, as a refusal offers them for `thumb*`.
+val OtgThumbs: string = "thumb-freestanding, thumb-freestanding-softfp, thumb-freestanding-soft, " +
+    "thumbv6m-freestanding, thumbv7m-freestanding, thumbv7em-freestanding, thumbv7em-freestanding-soft, " +
+    "thumbv7em-freestanding-dp"
+
+// --- the workspace root skips ------------------------------------------------------------------------
+
+@test("otg: the workspace root skips an off-list member and one that takes it, naming each and why")
+otg_root_skips()
+    if !otg_ready() then return
+
+    val ws = otg_temp("sysl-otg-skip")
+    val host = otg_host()
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"a\", \"arm\", \"board\"]\n")
+    otg_plain_member(ws, "a")
+    otg_thumb_member(ws, "arm")
+    otg_dependent_member(ws, "board", "arm")
+
+    val got = otg_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    otg_has(got.1, s"testing arm ($ws/arm)\nskipped — 'arm' builds only for thumb* ('package.only_targets'), " +
+            s"and this build is for '$host'\n")
+    otg_has(got.1, s"testing board ($ws/board)\nskipped — 'board' takes 'arm', which builds only for thumb* " +
+            s"('package.only_targets'), and this build is for '$host'\n")
+    otg_has(got.1, "workspace: 1 member tested, every one passed; 2 skipped, unavailable on this target: arm, board")
+
+    // The skip is one line: no refusal, no remedy, and nothing compiled for the member.
+    otg_lacks(got.1, "error:")
+    otg_lacks(got.1, "--target")
+    otg_lacks(got.1, "arm answers")
+    otg_drop([ws])
+end otg_root_skips
+
+@test("otg: an off-list member and an asm-unavailable one are skipped alike, in one workspace line")
+otg_both_kinds_skip()
+    if !otg_ready() then return
+
+    val ws = otg_temp("sysl-otg-both")
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"arm\", \"nopper\"]\n")
+    otg_thumb_member(ws, "arm")
+    otg_write(ws, "nopper/sysl.hocon", "package { name = \"nopper\", version = \"0.1.0\" }\n")
+    otg_write(ws, "nopper/mn/mn.sysl", "module mn\n\nnop()\n    asm\n        [thumb] \"nop\"\n" +
+              "        [x86_64, aarch64, riscv64, riscv32, craft, wasm32] unavailable \"Arm only\"\n\n" +
+              "@test(\"nops\")\nnops()\n    nop()\n")
+
+    val got = otg_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    otg_has(got.1, "skipped — this operation has no answer on ")
+    otg_has(got.1, "workspace: no member tested; 2 skipped, unavailable on this target: arm, nopper")
+    otg_drop([ws])
+end otg_both_kinds_skip
+
+@test("otg: --fail-fast passes over an off-list member, and a failing member still fails the root")
+otg_skip_and_fail()
+    if !otg_ready() then return
+
+    val ws = otg_temp("sysl-otg-ff")
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"arm\", \"bad\", \"c\"]\n")
+    otg_thumb_member(ws, "arm")
+    otg_plain_member(ws, "bad", "", "    assert_eq(1, 2)\n")
+    otg_plain_member(ws, "c")
+
+    val got = otg_cli(["sysl", "test", ws, "--fail-fast"])
+
+    assert_eq(got.0, Failed, got.1)
+    otg_has(got.1, "skipped — 'arm' builds only for thumb*")
+    otg_lacks(got.1, "testing c (")
+    otg_has(got.1, "workspace: 1 member tested, 1 failed: bad; 1 skipped, unavailable on this target: arm")
+    otg_drop([ws])
+end otg_skip_and_fail
+
+@test("otg: a dependency its 'if' leaves out on this machine does not make the member unavailable")
+otg_conditional_dependency()
+    if !otg_ready() then return
+
+    val ws = otg_temp("sysl-otg-if")
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"arm\", \"board\"]\n")
+    otg_thumb_member(ws, "arm")
+    otg_plain_member(ws, "board", "dependencies { arm { workspace = true, if = \"thumb\" } }\n")
+
+    val got = otg_cli(["sysl", "test", ws])
+
+    assert_eq(got.0, Fine, got.1)
+    otg_has(got.1, "board passes")
+    otg_has(got.1, "workspace: 1 member tested, every one passed; 1 skipped, unavailable on this target: arm")
+    otg_drop([ws])
+end otg_conditional_dependency
+
+@test("otg: the build child skips an off-list member as the in-process run does, word for word")
+otg_child_says_the_same()
+    if !otg_ready() then return
+
+    val sysl = env_var("SYSL") match
+        None -> return
+        Some(s) -> s
+
+    val ws = otg_temp("sysl-otg-child")
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"a\", \"arm\", \"board\"]\n")
+    otg_plain_member(ws, "a")
+    otg_thumb_member(ws, "arm")
+    otg_dependent_member(ws, "board", "arm")
+
+    val ran = capture(sysl, ["test", ws], stderr = true).unwrap()
+    val said = ran.text + ran.err.unwrap_or("")
+
+    assert_eq(shell_status(ran.status), Fine, said)
+    otg_has(said, "skipped — 'arm' builds only for thumb* ('package.only_targets')")
+    otg_has(said, "skipped — 'board' takes 'arm', which builds only for thumb*")
+    otg_has(said, "workspace: 1 member tested, every one passed; 2 skipped, unavailable on this target: arm, board")
+    otg_drop([ws])
+end otg_child_says_the_same
+
+// --- everywhere else it is refused -------------------------------------------------------------------
+
+@test("otg: -p, a path inside the member and a lone project are refused, naming the targets it builds for")
+otg_picked_refused()
+    if !otg_ready() then return
+
+    val ws = otg_temp("sysl-otg-pick")
+    val host = otg_host()
+    val refusal = s"error: 'arm' builds only for thumb* ('package.only_targets'), and this build is for " +
+        s"'$host' — name one of its targets with '--target': $OtgThumbs\n"
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"a\", \"arm\"]\n")
+    otg_plain_member(ws, "a")
+    otg_thumb_member(ws, "arm")
+
+    for got in [otg_cli(["sysl", "test", ws, "-p", "arm"]), otg_cli(["sysl", "test", s"$ws/arm"])]
+        assert_eq(got.0, Failed, got.1)
+        otg_has(got.1, refusal)
+        otg_lacks(got.1, "skipped")
+
+    val alone = otg_temp("sysl-otg-lone")
+
+    otg_thumb_member(alone, "arm")
+
+    val lone = otg_cli(["sysl", "test", s"$alone/arm"])
+
+    assert_eq(lone.0, Failed, lone.1)
+    otg_has(lone.1, refusal)
+    otg_drop([ws, alone])
+end otg_picked_refused
+
+@test("otg: build and run refuse an off-list project, and one taking an off-list dependency names it")
+otg_build_and_run_refused()
+    if !otg_ready() then return
+
+    val dir = otg_temp("sysl-otg-build")
+    val host = otg_host()
+
+    otg_write(dir, "app/sysl.hocon", otg_package("app", "[\"wasm32*\", \"riscv32-freestanding\"]"))
+    otg_write(dir, "app/main.sysl", "main() = println(\"hi\")\n")
+
+    for verb in ["build", "run"]
+        val got = otg_cli(["sysl", verb, s"$dir/app"])
+
+        assert_eq(got.0, Failed, got.1)
+        otg_has(got.1, s"error: 'app' builds only for wasm32*, riscv32-freestanding ('package.only_targets'), " +
+                s"and this build is for '$host' — name one of its targets with '--target': " +
+                "riscv32-freestanding, wasm32-freestanding, wasm32-wasi\n")
+
+    otg_thumb_member(dir, "arm")
+    otg_write(dir, "user/sysl.hocon", "package { name = \"user\", version = \"0.1.0\" }\n" +
+              "dependencies { arm { path = \"../arm\" } }\n")
+    otg_write(dir, "user/main.sysl", "import marm.answer\n\nmain() = println(answer())\n")
+
+    val dep = otg_cli(["sysl", "build", s"$dir/user", "-o", s"$dir/user.out"])
+
+    assert_eq(dep.0, Failed, dep.1)
+    otg_has(dep.1, s"error: 'user' takes 'arm', which builds only for thumb* ('package.only_targets'), and this " +
+            s"build is for '$host' — name one of 'arm''s targets with '--target': $OtgThumbs\n")
+
+    // Refused before anything is analyzed: no diagnostic about the source at all.
+    otg_lacks(dep.1, "-->")
+    otg_drop([dir])
+end otg_build_and_run_refused
+
+@test("otg: -p names a member taking an off-list member, and the refusal names the dependency")
+otg_picked_dependent_refused()
+    if !otg_ready() then return
+
+    val ws = otg_temp("sysl-otg-pdep")
+
+    otg_write(ws, "sysl.hocon", "workspace = [\"arm\", \"board\"]\n")
+    otg_thumb_member(ws, "arm")
+    otg_dependent_member(ws, "board", "arm")
+
+    val got = otg_cli(["sysl", "test", ws, "-p", "board"])
+
+    assert_eq(got.0, Failed, got.1)
+    otg_has(got.1, "error: 'board' takes 'arm', which builds only for thumb* ('package.only_targets')")
+    otg_lacks(got.1, "skipped")
+    otg_drop([ws])
+end otg_picked_dependent_refused
+
+@test("otg: build-c for a listed target builds the package and its dependent; the host is on a list naming it")
+otg_listed_target_builds()
+    if !otg_ready() then return
+
+    val dir = otg_temp("sysl-otg-on")
+
+    otg_thumb_member(dir, "arm")
+    otg_dependent_member(dir, "board", "arm", "path = \"../arm\"")
+
+    for t in ["thumbv7m-freestanding", "thumb-freestanding-softfp"]
+        val archive = s"$dir/board-$t.a"
+        val got = otg_cli(["sysl", "build-c", "--target", t, "-o", archive, s"$dir/board"])
+
+        assert_eq(got.0, Fine, got.1)
+        assert(exists(archive), archive)
+
+    // And off the list, build-c is refused as every other command is.
+    val off = otg_cli(["sysl", "build-c", "--target", "riscv32-freestanding", "-o", s"$dir/off.a", s"$dir/arm"])
+
+    assert_eq(off.0, Failed, off.1)
+    otg_has(off.1, "error: 'arm' builds only for thumb* ('package.only_targets'), and this build is for " +
+            "'riscv32-freestanding'")
+
+    // A list naming this host by its whole name tests as any package does.
+    otg_write(dir, "here/sysl.hocon", otg_package("here", s"[\"${otg_host()}\", \"thumb*\"]"))
+    otg_write(dir, "here/mh/mh.sysl", "module mh\n\n@test(\"here passes\")\npasses()\n    assert_eq(1, 1)\n")
+
+    val here = otg_cli(["sysl", "test", s"$dir/here"])
+
+    assert_eq(here.0, Fine, here.1)
+    otg_has(here.1, "1 passed, 0 failed")
+    otg_drop([dir])
+end otg_listed_target_builds
+
+// --- the list -----------------------------------------------------------------------------------------
+
+private otg_read(only: string, rest: string = "") -> Result[Manifest, string] =
+    read_manifest(otg_package("p", only, rest))
+
+private otg_refused(only: string, rest: string = "") -> string = otg_read(only, rest) match
+    Err(why) -> why
+    Ok(_) -> ""
+
+@test("otg: an entry is a whole name or a prefix ending in '*', and a name without '*' takes only itself")
+otg_pattern_forms()
+    val m = otg_read("[\"thumb*\", \"wasm32-wasi\", \"x86_64-linux\"]").unwrap()
+
+    assert_eq(join(m.only_targets.view(), " "), "thumb* wasm32-wasi x86_64-linux")
+    assert(builds_for(m.only_targets, "thumbv7em-freestanding-dp"))
+    assert(builds_for(m.only_targets, "thumb-freestanding"))
+    assert(builds_for(m.only_targets, "wasm32-wasi"))
+    assert(builds_for(m.only_targets, "x86_64-linux"))
+    assert(!builds_for(m.only_targets, "wasm32-freestanding"))
+    assert(!builds_for(m.only_targets, "x86_64-macos"))
+    assert(!builds_for(m.only_targets, "aarch64-macos"))
+
+    // A whole name is never a prefix: `thumb-freestanding` leaves its `-soft` sibling out.
+    val exact = otg_read("[\"thumb-freestanding\"]").unwrap()
+
+    assert(builds_for(exact.only_targets, "thumb-freestanding"))
+    assert(!builds_for(exact.only_targets, "thumb-freestanding-soft"))
+
+    // A prefix need not end at a dash.
+    val wide = otg_read("[\"x86*\"]").unwrap()
+
+    assert(builds_for(wide.only_targets, "x86-linux"))
+    assert(builds_for(wide.only_targets, "x86_64-macos"))
+
+    // No key is every target.
+    val every = read_manifest("package { name = \"p\" }\n").unwrap()
+
+    assert(every.only_targets.is_empty())
+    assert(builds_for(every.only_targets, "craft-freestanding"))
+end otg_pattern_forms
+
+@test("otg: what the list cannot mean is refused when the file is read, each in its own words")
+otg_bad_lists()
+    val known = s"sysl knows ${target_names()}"
+
+    assert_eq(otg_refused("[\"th*mb\"]"), s"'package.only_targets' holds 'th*mb', and a '*' may only end an " +
+              s"entry, standing for the rest of a target's name — $known")
+    assert_eq(otg_refused("[\"**\"]"), s"'package.only_targets' holds '**', and a '*' may only end an " +
+              s"entry, standing for the rest of a target's name — $known")
+    assert_eq(otg_refused("[\"*\"]"), "'package.only_targets' holds '*', and '*' is every target — leave " +
+              "the key out for a package every target builds")
+    assert_eq(otg_refused("[]"), "'package.only_targets' is empty, which is a package no target builds — " +
+              "leave the key out for a package every target builds")
+    assert_eq(otg_refused("[\"thumbv9*\"]"), s"'package.only_targets' holds 'thumbv9*', and no target begins " +
+              s"so — $known")
+    assert_eq(otg_refused("[\"thumb\"]"), s"'package.only_targets' holds 'thumb', and no target is called " +
+              s"that — $known")
+    assert_eq(otg_refused("[\"x86_64-linux\", \"thumb*\", \"x86_64-linux\"]"),
+              "'package.only_targets' names 'x86_64-linux' twice")
+
+    val shape = "'package.only_targets' is a list of the targets this package builds for, each a name or a " +
+        "prefix ending in '*' — only_targets = [\"thumb*\", \"riscv32-freestanding\"]"
+
+    assert_eq(otg_refused("\"thumb*\""), shape)
+    assert_eq(otg_refused("{ a = 1 }"), shape)
+end otg_bad_lists
+
+@test("otg: a targets block, targets.default or a feature's targets block naming an off-list target is refused")
+otg_contradictions()
+    val tail = "which 'package.only_targets' leaves out (this package builds only for thumb*) — drop it, or add"
+
+    assert_eq(otg_refused("[\"thumb*\"]", "targets { aarch64-macos { entry = \"go\" } }\n"),
+              s"'targets.aarch64-macos' names 'aarch64-macos', $tail 'aarch64-macos' to the list")
+    assert_eq(otg_refused("[\"thumb*\"]", "targets { default = \"wasm32-wasi\" }\n"),
+              s"'targets.default' names 'wasm32-wasi', $tail 'wasm32-wasi' to the list")
+    assert_eq(otg_refused("[\"thumb*\"]",
+                          "features { big { targets { riscv32-freestanding { linker_script = \"b.ld\" } } } }\n"),
+              s"'features.big.targets.riscv32-freestanding' names 'riscv32-freestanding', $tail " +
+              "'riscv32-freestanding' to the list")
+
+    // On the list, each is what it was.
+    val m = otg_read("[\"thumb*\"]", "targets {\n  default = \"thumbv7m-freestanding\"\n" +
+                     "  thumb-freestanding { entry = \"go\" }\n}\n" +
+                     "features { big { targets { thumbv7m-freestanding { linker_script = \"b.ld\" } } } }\n").unwrap()
+
+    assert_eq(m.default_target, "thumbv7m-freestanding")
+
+    // A feature's `if` is not held to the list: `libc` is the root's to grant, not the triple's.
+    otg_read("[\"thumb*\"]", "features { posix { if = \"libc\" } }\n").unwrap()
+    otg_read("[\"thumb*\"]", "features { big { if = \"x86_64\" } }\n").unwrap()
+end otg_contradictions
