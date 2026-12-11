@@ -155,7 +155,7 @@ rendering_owner(a: &Analysis, trait_name: string, t: Type) -> Type
 end rendering_owner
 
 // Whether a concrete value has a `Debug` rendering: its own or the one supplied for it, or the
-// compiler's for a pointer, a callable and a weak reference.
+// compiler's for what is shown by rule.
 private shows(cx: &Analyzer, ty: Type) -> bool
     if shown_by_rule(cx, ty) then return true
 
@@ -165,17 +165,14 @@ private shows(cx: &Analyzer, ty: Type) -> bool
     conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here)
 end shows
 
-// The values the compiler shows by rule, since no block may be written for them: a raw pointer
-// (`reference/traits.md § Any type may carry an impl` refuses a memory mode as a subject), and every
-// value `debug_by_rule` names.
-//
-// **A callable a program's own block over the call family gives a `Debug` is shown by that block**:
-// the program's `impl[..A, R, F: Fn(..A) -> R] Debug for F` wins over the rule.
+// The values the compiler shows by rule: an object of a trait whose table carries no `Debug` slot
+// (`slotless_debug`) where no block covers it, and every value `debug_by_rule` names. A raw pointer,
+// a weak reference and a callable are none of these: the library's own blocks show them.
 private shown_by_rule(cx: &Analyzer, ty: Type) -> bool
     if callable_debug_written(cx.an, ty) then return false
 
     ty match
-        Ptr(inner, _, _) -> !is_trait(*inner) || slotless_debug(trait_bound_of(*inner).name)
+        Ptr(inner, _, _) -> is_trait(*inner) && slotless_debug(trait_bound_of(*inner).name)
         Ref(inner, _, _) -> is_trait(*inner) && slotless_debug(trait_bound_of(*inner).name)
         // A `volatile` value a program prints is read and printed as it always was; only a structure
         // shown around one leaves it unread (`debugger`).
@@ -198,15 +195,15 @@ callable_debug_written(a: &Analysis, ty: Type) -> bool
 end callable_debug_written
 
 // The types that are `Debug` by the compiler's rule rather than through a block, as a bound reads it
-// and as `x.debug(…)` on one is answered (`rule_debug`): a callable, a C function pointer, a weak
-// reference (shown without being followed), `unit`, a task, and device memory -- a `volatile`
+// and as `x.debug(…)` on one is answered (`rule_debug`): a C function pointer -- which no block over
+// the call family covers (`reference/ffi.md`: a `CFn` is no `Fn`), so the library's callable block
+// cannot reach it and its `<fn>` is said here --, `unit`, a task, and device memory -- a `volatile`
 // value, or an array or a view of them, which is shown by its type and never read: reading a
 // register is an act with consequences, and printing a struct must not perform it.
 debug_by_rule(ty: Type) -> bool = ty match
     CFn(_, _, _) -> true
-    Weak(_) -> true
     Unit -> true
-    _ -> is_closure_literal(ty) || task_result(ty).is_some() || is_device(ty)
+    _ -> task_result(ty).is_some() || is_device(ty)
 
 private is_device(ty: Type) -> bool = ty match
     Volatile(_) -> true
@@ -298,10 +295,9 @@ end renderer
 // Which `debug` a value reaches -- `renderer`'s answer for the other trait, which `f"${x}%?"`,
 // `debug(x)` and a supplied `Debug`'s fields always take.
 //
-// **What no block may be written for is shown by rule**: a raw pointer as its address (an `impl` for
-// a memory mode is refused, and a member call would reach through to the pointee), a callable as
-// `<fn>`, a weak reference as `weak(…)` without following it. A fixed-point value renders itself as
-// it does for `to_string`. Everything else has a `Debug`, its own or the one supplied for it.
+// **What `debug_by_rule` names is shown by rule**, and an object whose table carries no `Debug` slot.
+// A fixed-point value renders itself as it does for `to_string`. Everything else has a `Debug`, its
+// own or the one supplied for it -- a raw pointer, a weak reference and a callable the library's.
 private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
                  form: string) -> (TExpr, string, Option[int])
     val vt = texpr_type(t)
@@ -313,22 +309,14 @@ private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
     if is_device(vt) then return (shown_text(span, s"<${type_show(vt)}>"), lib_fn(cx, "display_str"), None)
 
     if shown_by_rule(cx, vt)
-        vt match
-            Ptr(inner, _, _) ->
-                if !is_trait(*inner) then
-                    return (TExpr(span, TCast(t, usize_type(word_bits(cx)))),
-                            lib_fn(cx, "debug_address"), None)
-            Weak(_) -> return (shown_after(span, t, "weak(…)"), lib_fn(cx, "display_str"), None)
-            Unit -> return (shown_after(span, t, "()"), lib_fn(cx, "display_str"), None)
-            _ -> ()
-
-        val text = if task_result(vt).is_some() then "<task>" else slotless_text(vt)
+        val text = if vt == Unit then "()" else if task_result(vt).is_some() then "<task>"
+                   else slotless_text(vt)
 
         return (shown_after(span, t, text), lib_fn(cx, "display_str"), None)
     end if
 
-    // A program's own block over the call family is called directly, objects included: a callable's
-    // table carries no `Debug` slot to read it out of.
+    // A block over the call family -- the library's, or a nearer one -- is called directly, objects
+    // included: a callable's table carries no `Debug` slot to read it out of.
     if callable_debug_written(cx.an, vt)
         val fname = member_func_name(cx, span, vt, "debug" + impl_alt(cx.an, dbg, vt))
 
@@ -405,18 +393,18 @@ private slotless_text(t: Type) -> string = erased_trait(t) match
     Some(o) -> if trait_bound_of(o).name == library_key("Writer") then "<writer>" else "<fn>"
     None -> "<fn>"
 
-// `f.debug(out, fmt)` on an object whose table carries no `Debug` slot, which a generic `Debug` body
-// reaches for an `Option[&Fn…]` or a `Buf` of callables: what `println(f)` writes, under the specifier.
-callable_debug(cx: &Analyzer, span: Span, rty: Type, args: Buf[Expr]) -> TExpr
+// `w.debug(out, fmt)` on a `Writer` object, whose table carries no `Debug` slot, which a generic
+// `Debug` body reaches for an `Option[&Writer]`: what `println(w)` writes, under the specifier.
+writer_debug(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
     if args.len() != 2 then return cx.err(span, "'debug' takes a sink and a specifier")
 
     var all: Buf[TExpr] = buf()
 
-    all.push(shown_text(span, slotless_text(Ptr(rty, false, false))))
+    all.push(shown_text(span, "<writer>"))
     all.push(type_expr_bare(cx, args[0]))
     all.push(type_expr_bare(cx, args[1]))
     TExpr(span, TCall(lib_fn(cx, "display_str"), all, Unit, false))
-end callable_debug
+end writer_debug
 
 // -- a value whose whole printed form is a placeholder ---------------------------------------------
 //
@@ -430,12 +418,13 @@ end callable_debug
 placeholder_of(cx: &Analyzer, ty: Type) -> Option[(string, string)]
     if ty == Unknown || ty == Never then return None
 
+    // A callable the library's own block shows is `<fn>` exactly as one shown by rule is; a type's own
+    // `override impl Debug` shows something of its own.
+    if callable_debug_written(cx.an, ty) && !debug_of_its_own(cx.an, ty) then
+        return Some(("<fn>", callable_placeholder_why()))
+
     if shown_by_rule(cx, ty)
-        ty match
-            Ptr(inner, _, _) -> if !is_trait(*inner) then return None
-            Weak(_) -> return None
-            Unit -> return None
-            _ -> ()
+        if ty == Unit then return None
 
         if task_result(ty).is_some() then
             return Some(("<task>", "a task has nothing to show until it is awaited — print what " +
@@ -445,7 +434,7 @@ placeholder_of(cx: &Analyzer, ty: Type) -> Option[(string, string)]
             return Some(("<writer>", "a Writer object carries no Debug; print the concrete sink, or " +
                          "ask for 'Writer + Debug'"))
 
-        return Some(("<fn>", "a callable carries nothing to show; print what calling it answers"))
+        return Some(("<fn>", callable_placeholder_why()))
     end if
 
     if is_device(ty) || erased(ty) then return None
@@ -468,6 +457,19 @@ placeholder_of(cx: &Analyzer, ty: Type) -> Option[(string, string)]
     Some((s"<${type_show(here)}>", s"'${type_show(here)}' has no Debug to show it with — an opaque " +
           "type's layout is its own module's; print it through that module, or hold it by pointer"))
 end placeholder_of
+
+private callable_placeholder_why() -> string =
+    "a callable carries nothing to show; print what calling it answers"
+
+// Whether a callable has a `Debug` block filed for its own type -- an `override impl` -- rather than
+// reaching one over the call family.
+private debug_of_its_own(a: &Analysis, ty: Type) -> bool
+    val subject = ty match
+        Ref(inner, _, _) -> if is_trait(*inner) then *inner else ty
+        _ -> ty
+
+    !impls_of(a, debug_bound().name, owner_key(subject)).is_empty()
+end debug_of_its_own
 
 // Tells a top-level rendering of `e` whose whole form is a placeholder, at `e`.
 warn_placeholder(cx: &Analyzer, span: Span, e: Expr, t: TExpr)
