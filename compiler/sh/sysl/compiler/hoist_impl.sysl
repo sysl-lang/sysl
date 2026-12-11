@@ -220,25 +220,27 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
                                already[i].span)
             return Impl(block, span, scope, im.joined)
 
-    // **Two blocks over the call family for one trait overlap**, whatever their bounds: a type may
-    // implement the call traits of several arities, so even `Fn(int) -> R` and `Fn(int, int) -> R`
-    // meet in one value, with nothing to pick between the two blocks.
+    // **Two blocks over the call family for one trait are refused where they overlap**: where their
+    // arities meet (a list `(..A)` meets every arity) and their trait arguments could be the same.
+    // `Into[int]` beside `Into[str]`, or `Fn(int) -> R` beside `Fn(int, int) -> R`, are two blocks
+    // that never answer one question.
     if a.tables.members.call_blankets.has(home.key)
         val calls = a.tables.members.call_blankets
+        val mine_call = calls.get(home.key).unwrap().call
 
         for i in 0..<calls.len()
-            if calls.key_at(i) == home.key then continue
+            if calls.key_at(i) == home.key || !arities_meet(mine_call, calls.at(i).call) then continue
 
-            val rows = impls_of(a, key.unwrap(), calls.key_at(i))
+            for row in impls_of(a, key.unwrap(), calls.key_at(i))
+                if !trait_args_may_meet(written, row.written) then continue
 
-            if !rows.is_empty()
-                a.fault_redeclared(scope, span, s"every callable already implements " +
-                                   s"'${show_bound(a, bound, subject)}' through one block over the call " +
-                                   "family, and a second would cover some callables twice — a value " +
-                                   "may implement the call traits of several arities, so one block " +
-                                   "covers them all", rows[0].scope, rows[0].span)
+                a.fault_redeclared(scope, span, s"every callable this block covers already implements " +
+                                   s"'${show_bound(a, bound, subject)}' through another block over the " +
+                                   "call family, and the two would cover some callables twice — two such " +
+                                   "blocks for one trait need arities that never meet or trait arguments " +
+                                   "that differ", row.scope, row.span)
                 return Impl(block, span, scope, im.joined)
-            end if
+            end for
         end for
     end if
 
@@ -1674,6 +1676,22 @@ private register_call_blanket(a: &Analysis, scope: Scope, span: Span, block: Imp
                                                         scope, span))
     Some(key)
 end register_call_blanket
+
+// Whether one callable may meet two call bounds: a parameter list `(..A)` is every arity, and two
+// written out meet only at the same count.
+private arities_meet(x: BoundRef, y: BoundRef) -> bool =
+    fn_is_pack_call(x.name) || fn_is_pack_call(y.name) || x.args.len() == y.args.len()
+
+// Whether two blocks' trait arguments could be one list: a block's own parameter stands for any type,
+// so only two arguments both written out in full can tell the blocks apart.
+private trait_args_may_meet(x: Buf[Type], y: Buf[Type]) -> bool
+    if x.len() != y.len() then return true
+
+    for i in 0..<x.len()
+        if !mentions_abstract(x[i]) && !mentions_abstract(y[i]) && !type_eq(x[i], y[i]) then return false
+
+    true
+end trait_args_may_meet
 
 // The shape key **this block** is filed under, which the subject as *written* decides rather than the
 // type it resolved to: a value parameter stands at zero for the walk that checks the block's body, so

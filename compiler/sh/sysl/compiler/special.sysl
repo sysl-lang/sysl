@@ -157,7 +157,7 @@ end rendering_owner
 // Whether a concrete value has a `Debug` rendering: its own or the one supplied for it, or the
 // compiler's for a pointer, a callable and a weak reference.
 private shows(cx: &Analyzer, ty: Type) -> bool
-    if shown_by_rule(ty) then return true
+    if shown_by_rule(cx, ty) then return true
 
     val dbg = debug_bound()
     val here = rendering_owner(cx.an, dbg.name, ty)
@@ -168,12 +168,34 @@ end shows
 // The values the compiler shows by rule, since no block may be written for them: a raw pointer
 // (`reference/traits.md § Any type may carry an impl` refuses a memory mode as a subject), and every
 // value `debug_by_rule` names.
-private shown_by_rule(ty: Type) -> bool = ty match
-    Ptr(inner, _, _) -> !is_trait(*inner) || slotless_debug(trait_bound_of(*inner).name)
-    Ref(inner, _, _) -> is_trait(*inner) && slotless_debug(trait_bound_of(*inner).name)
-    // A `volatile` value a program prints is read and printed as it always was; only a structure
-    // shown around one leaves it unread (`debugger`).
-    _ -> debug_by_rule(ty) && !is_device(ty)
+//
+// **A callable a program's own block over the call family gives a `Debug` is shown by that block**:
+// the program's `impl[..A, R, F: Fn(..A) -> R] Debug for F` wins over the rule.
+private shown_by_rule(cx: &Analyzer, ty: Type) -> bool
+    if callable_debug_written(cx.an, ty) then return false
+
+    ty match
+        Ptr(inner, _, _) -> !is_trait(*inner) || slotless_debug(trait_bound_of(*inner).name)
+        Ref(inner, _, _) -> is_trait(*inner) && slotless_debug(trait_bound_of(*inner).name)
+        // A `volatile` value a program prints is read and printed as it always was; only a structure
+        // shown around one leaves it unread (`debugger`).
+        _ -> debug_by_rule(ty) && !is_device(ty)
+end shown_by_rule
+
+// Whether a block over the call family implements `Debug` for this callable (or callable object).
+callable_debug_written(a: &Analysis, ty: Type) -> bool
+    if a.tables.members.call_blankets.len() == 0 then return false
+
+    val subject = ty match
+        Ref(inner, _, _) -> if is_trait(*inner) then *inner else ty
+        _ -> ty
+
+    for owner in blanket_owners(a, subject)
+        if a.tables.members.call_blankets.has(owner.0) &&
+           !impls_of(a, debug_bound().name, owner.0).is_empty() then return true
+
+    false
+end callable_debug_written
 
 // The types that are `Debug` by the compiler's rule rather than through a block, as a bound reads it
 // and as `x.debug(…)` on one is answered (`rule_debug`): a callable, a C function pointer, a weak
@@ -224,7 +246,7 @@ private renderer(cx: &Analyzer, span: Span, t: TExpr, asked: string,
 
     // An expression that does not finish is refused before the library's `Display for never` is
     // found, which is there for a never *stored* in something printed (`debugger` tells it).
-    if shown_by_rule(vt) || diverges(cx, t) then return debugger(cx, span, t, asked, form)
+    if shown_by_rule(cx, vt) || diverges(cx, t) then return debugger(cx, span, t, asked, form)
 
     val tr = display_bound(cx)
     val here = rendering_owner(cx.an, tr.name, vt)
@@ -290,7 +312,7 @@ private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
 
     if is_device(vt) then return (shown_text(span, s"<${type_show(vt)}>"), lib_fn(cx, "display_str"), None)
 
-    if shown_by_rule(vt)
+    if shown_by_rule(cx, vt)
         vt match
             Ptr(inner, _, _) ->
                 if !is_trait(*inner) then
@@ -303,6 +325,15 @@ private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
         val text = if task_result(vt).is_some() then "<task>" else slotless_text(vt)
 
         return (shown_after(span, t, text), lib_fn(cx, "display_str"), None)
+    end if
+
+    // A program's own block over the call family is called directly, objects included: a callable's
+    // table carries no `Debug` slot to read it out of.
+    if callable_debug_written(cx.an, vt)
+        val fname = member_func_name(cx, span, vt, "debug" + impl_alt(cx.an, dbg, vt))
+
+        cx.an.uses(fname)
+        return (t, fname, None)
     end if
 
     var shown = t
@@ -399,7 +430,7 @@ end callable_debug
 placeholder_of(cx: &Analyzer, ty: Type) -> Option[(string, string)]
     if ty == Unknown || ty == Never then return None
 
-    if shown_by_rule(ty)
+    if shown_by_rule(cx, ty)
         ty match
             Ptr(inner, _, _) -> if !is_trait(*inner) then return None
             Weak(_) -> return None

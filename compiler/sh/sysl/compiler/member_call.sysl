@@ -1115,7 +1115,8 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
 
     // A value that is `Debug` by the compiler's rule has no block to call, so its `debug` is the
     // rule's (`reference/traits.md § What is shown by rule`).
-    if name == "debug" && debug_by_rule(rty) then return rule_debug(cx, span, receiver, args)
+    if name == "debug" && debug_by_rule(rty) && !callable_debug_written(cx.an, rty) then
+        return rule_debug(cx, span, receiver, args)
 
     // **A type the body may assume a trait of is called through that trait**, as a parameter bounded
     // by it is: inside a member conditional on `Self: Back`, `self.back()` is `Back`'s, whichever
@@ -2035,6 +2036,8 @@ private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, f
     // arguments chose past the first the lookup climbs to is named outright too, as a blanket's is:
     // climbing again would find the first.
     val fname = if filed_at.is_some() then member_func_at(cx, span, rty, chosen, filed_at.unwrap())
+                // A block over the call family is made real at the parameters it read off the callable.
+                else if cx.an.tables.members.call_blankets.has(base) then member_func_at(cx, span, rty, chosen, found)
                 else if cx.an.tables.members.blankets.has(base) then member_func_at(cx, span, rty, chosen, (base, receiver_args))
                 else if member_key(cx.an, rty, routed).0 != base then member_func_at(cx, span, rty, routed, found)
                 else member_func_name(cx, span, rty, routed)
@@ -4003,7 +4006,7 @@ private indirection_message(cx: &Analyzer, span: Span, receiver: TExpr, rty: Typ
 private call_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name: string,
                     args: Buf[Expr], expected: Option[Type], targs: Buf[Expr]) -> TExpr
     // A callable's table and a writer's carry no `Debug` slot, and `debug` on one is answered here.
-    if name == "debug" && slotless_debug(trait_bound_of(rty).name) then
+    if name == "debug" && slotless_debug(trait_bound_of(rty).name) && !callable_debug_written(cx.an, rty) then
         return callable_debug(cx, span, rty, args)
 
     val slot = erased_slot(cx, rty, name)
@@ -4016,6 +4019,27 @@ private call_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
         if provided.is_some() then
             return call_object_default(cx, span, receiver, provided.unwrap().0, name, args, expected,
                                        targs)
+
+        // **A callable object is a callable**, so a block over the call family covers it as it does a
+        // closure; the member is the block's, made real at what the object's call trait says.
+        // The block's subject is the object as held -- `&Fn(int) -> int` -- since the trait alone has
+        // no layout to be a parameter's.
+        val obj = texpr_type(receiver)
+
+        for owner in blanket_owners(cx.an, obj)
+            val decl = member_at(cx.an, owner.0, name)
+
+            if !cx.an.tables.members.call_blankets.has(owner.0) || decl.is_none() then continue
+
+            val generic = cx.an.tables.members.generic.get(member_key_of(owner.0, name))
+
+            if generic.is_some() && generic.unwrap().tparams.len() > owner.1.len() then
+                return call_generic_member(cx, span, Some(receiver), obj, owner.0, decl.unwrap(),
+                                           generic.unwrap(), owner.1, args, expected, name, targs)
+
+            return member_dispatch(cx, span, receiver, obj, owner, name, decl.unwrap(), args, expected,
+                                   name, no_bound_traits(), Some(owner))
+        end for
 
         // **A member the trait really has, that the table could not hold**, is worth saying so about
         // rather than reporting as a name the trait does not declare: the reader wrote something
