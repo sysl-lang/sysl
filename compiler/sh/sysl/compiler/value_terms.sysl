@@ -3,7 +3,8 @@ module sh.sysl.compiler
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.math.bigint.{BigInt, abs as big_abs, cmp as big_cmp, div_rem, from_int, mul as big_mul, negate,
-                         to_string}
+                         parse_radix, to_string, to_string_radix}
+import sysl.text.from_utf8_unchecked
 
 // What a value parameter IS while its own declaration is read: a symbol, and an argument computed
 // over symbols is a polynomial in them (`docs/content/reference/generics.md § What may be written
@@ -85,6 +86,50 @@ private extent_arg(n: int, term: Buf[Mono]) -> Type =
     ConstArg(from_int(long(n)), int_type(), !term.is_empty(), term)
 
 terms_eq(p: Buf[Mono], q: Buf[Mono]) -> bool = term_cmp(p, q) == 0
+
+// -- a string value argument -------------------------------------------------------------------------
+
+// **A `string` value argument travels as the number its bytes spell**, so it compares, keys an
+// instantiation and mangles by its CONTENT, exactly as an integer argument does: a leading 1 and then
+// each byte, base 256 (`""` is 1, `"a"` is 0x161). The leading 1 keeps a leading NUL byte, so no two
+// strings share a number, and every number here is a positive one no integer reading confuses with a
+// string's, because the declared type says which reading applies.
+string_arg_value(s: string) -> BigInt
+    val digits = "0123456789abcdef".bytes
+    var out: Buf[u8] = buf()
+
+    out.push(u8('1'))
+
+    for b in s.bytes
+        out.push(digits[usize(b >> 4)])
+        out.push(digits[usize(b & 15)])
+
+    parse_radix(from_utf8_unchecked(out.view()), 16).unwrap()
+end string_arg_value
+
+// The string a `string` value argument's number spells. The stand-in zero a parameter is read at in its
+// own declaration spells the empty string, as an integer parameter's stands at zero.
+string_of_arg(v: BigInt) -> string
+    val hex = to_string_radix(v, 16).bytes
+
+    if hex.len % 2 == 0 || hex[0] != u8('1') then return ""
+
+    var out: Buf[u8] = buf()
+    var i: usize = 1
+
+    while i < hex.len
+        out.push(hex_nibble(hex[i]) << 4 | hex_nibble(hex[i + 1]))
+        i += 2
+
+    from_utf8_unchecked(out.view())
+end string_of_arg
+
+// The mangled spelling of a `string` value argument: its number in hex, which is the bytes themselves
+// two digits each, so any byte -- a space, a quote, a NUL, a non-ASCII one -- makes a symbol's text.
+string_arg_mangle(v: BigInt) -> string = s"cs${to_string_radix(v, 16)}"
+
+private hex_nibble(c: u8) -> u8 =
+    if c >= u8('a') then c - u8('a') + 10 elif c >= u8('A') then c - u8('A') + 10 else c - u8('0')
 
 // -- the order ---------------------------------------------------------------------------------------
 
