@@ -358,7 +358,9 @@ checks that `&self.tasks[i]` would have given up.
   by the `impl`, read back as `Self::Item` inside and `T::Item` from a bound — and **require** another
   trait.
 - **A blanket `impl[T: Bound]` is allowed only over a family the compiler closes** — `Integer` is
-  one; `Float` is an ordinary trait, so its two widths need two blocks.
+  one, and the call family is another: `impl[..A, R, F: Fn(..A) -> R] Tr for F` covers every callable
+  (`impl[R, F: Fn(int) -> R]` one shape of them). `Float` is an ordinary trait, so its two widths need
+  two blocks.
 - **Some memberships are the compiler's, and nothing implements them**: `Integer`; `AnyBits`, every
   type whose every bit pattern is a value (whole-byte integers, floats, whole-byte fixed point, `*T`,
   arrays and structs of them — not `bool`, enums, `char`, `&T`, strings or slices); and

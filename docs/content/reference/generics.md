@@ -3589,6 +3589,29 @@ println(apply(Plain(1), 5))
 'Plain' is not callable, but 'apply' asks for 'F: Fn(int) -> R' — it implements no call trait
 ```
 
+The same bound may be an `impl`'s subject: `impl[..A, R, F: Fn(..A) -> R] Tr for F` gives every
+callable a trait, reading `A` and `R` off each one
+([traits](/reference/traits/#a-block-over-every-callable)).
+
+```sysl
+trait Arity
+    arity(self) -> string
+
+impl[R, F: Fn(int) -> R] Arity for F
+    arity(self) -> string = "one"
+
+impl[R, F: Fn(int, int) -> R] Arity for F
+    arity(self) -> string = "two"
+
+println(((x: int) -> x).arity())
+println(((x: int, y: int) -> x + y).arity())
+```
+
+```output
+one
+two
+```
+
 A pack is still a compile-time list of *types*: C's ellipsis is a run-time walk over untyped storage
 ([ffi](/reference/ffi/)), and the two are unrelated. And there is no general pack **expansion**: a
 tuple is spread only into a pack tail or over a callable's parameters, where its width must be the

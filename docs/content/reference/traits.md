@@ -459,6 +459,72 @@ picked between:
 A block asking more than the family, `impl[T: Integer + Zed] Cond for T`, is reached only by a
 parameter whose own bounds promise the rest.
 
+### A block over every callable
+
+The call family is the other family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
+for F` covers every callable: a closure, a named function handed on as one, a `&Fn` object, and a type
+with its own `impl FnN`, at any arity. The block reads its other parameters off the callable, `A`
+as the parameter list and `R` as the result. A fixed-arity bound, `impl[R, F: Fn(int) -> R]`, covers
+only the callables of that shape. A C function pointer (`*extern(A) -> R`) is not in the family.
+
+```sysl
+trait Describe
+    describe(self) -> string
+
+impl[..A, R, F: Fn(..A) -> R] Describe for F
+    describe(self) -> string = "<callable>"
+
+trait Gives
+    gives(self) -> string
+
+impl[R: Display, F: Fn(int) -> R] Gives for F
+    gives(self) -> string = s"gives ${self(2)}"
+
+struct Adder
+    n: int
+
+impl Fn2[int, int, int] for Adder
+    call(self, x: int, y: int) -> int = self.n + x + y
+
+show_it[T: Describe](t: T) -> string = t.describe()
+
+val inc = (x: int) -> x + 1
+println(inc.describe())
+println(show_it(Adder(1)))
+println(inc.gives())
+```
+
+```output
+<callable>
+<callable>
+gives 3
+```
+
+Every parameter the block declares must appear in the call bound, since nothing else could ever fix
+it. Two blocks of one trait over the family are refused where they would cover one callable twice:
+where their arities meet (a list `(..A)` meets every arity) and their trait arguments could be the
+same. `Into[int]` beside `Into[string]` is accepted, and so is a `Fn(int) -> R` block beside a
+`Fn(int, int) -> R` one.
+
+```sysl
+trait Describe
+    describe(self) -> string
+
+impl[..A, R, F: Fn(..A) -> R] Describe for F
+    describe(self) -> string = "<callable>"
+
+impl[R, F: Fn(int) -> R] Describe for F
+    describe(self) -> string = "<one>"
+```
+
+```error
+through another block over the call family, and the two would cover some callables twice
+```
+
+A callable type's own block for the trait meets the family's block, so it is written `override impl`
+([`override`](#override-when-the-overlap-is-deliberate)), and it replaces the family's block for that
+one type.
+
 ### Two traits may declare a member of one name
 
 The two members do not conflict, and a type may implement both traits. The type the call goes

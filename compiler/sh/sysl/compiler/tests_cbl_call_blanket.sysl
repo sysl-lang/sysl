@@ -1,0 +1,283 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A block over every callable, `impl[..A, R, F: Fn(..A) -> R] Tr for F`, and its fixed-arity form
+// `impl[R, F: Fn(int) -> R] Tr for F` (`reference/traits.md § A block over every callable`).
+//
+// The axes: which callable reaches the block (closure, named function handed on as a callable, `&Fn`
+// object, a type's own `impl FnN`, a type with two arities, a generic type's `impl FnN`); the arity a
+// fixed block covers; how the member is reached (directly, a bound `T: Tr`, a bare-arrow parameter, a
+// `&Tr` object of a type with its own call trait); the block's other bounds (`R: Display`); two blocks
+// of one trait (different trait arguments, disjoint arities: accepted; overlapping: refused); the
+// coherence with a type's own block (`override impl`); disjointness from a shape block (`*T`); what is
+// refused (a parameter the call bound never names, a C function pointer).
+// Not here: `&Tr` from a closure, whose table needs a `Debug` slot the compiler's rule cannot fill
+// until the library's own callable `Debug` is such a block; and the library writing `Debug` itself,
+// which a program may not (the orphan rule).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private cbl_ran(text: string) -> string
+    val root = make_temp_dir("sysl-cbl").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end cbl_ran
+
+private cbl_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    assert_eq(cbl_ran(text), want)
+
+private cbl_refused(text: string) -> string
+    if xvr_no_library() then return ""
+
+    val root = make_temp_dir("sysl-cbl").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(s"$root/built"))
+
+    remove_dir_all(root).unwrap_or(())
+
+    made match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            assert(false, "the program was accepted")
+            ""
+end cbl_refused
+
+private cbl_describe() -> string = raw"""
+    trait Describe
+        describe(self) -> string
+    impl[..A, R, F: Fn(..A) -> R] Describe for F
+        describe(self) -> string = "<callable>"
+    """
+
+// -- every callable reaches the block -------------------------------------------------------------
+
+@test("a closure, a callable object, a type's own Fn2, a two-arity type and a generic type all reach the block")
+cbl_every_kind()
+    cbl_prints(cbl_describe() + raw"""
+        struct Adder
+            n: int
+        impl Fn2[int, int, int] for Adder
+            call(self, x: int, y: int) -> int = self.n + x + y
+        struct Both
+            n: int
+        impl Fn1[int, int] for Both
+            call(self, x: int) -> int = x + self.n
+        impl Fn2[int, int, int] for Both
+            call(self, x: int, y: int) -> int = x + y + self.n
+        struct Wrap[T]
+            v: T
+        impl[T] Fn1[int, T] for Wrap[T]
+            call(self, x: int) -> T = self.v
+        main()
+            val c = (x: int) -> x + 1
+            val obj: &Fn(int) -> int = (x: int) -> x * 3
+            println(c.describe())
+            println(obj.describe())
+            println(Adder(1).describe())
+            println(Both(2).describe())
+            println(Wrap[string]("w").describe())
+            println(((x: int, y: int) -> x + y).describe())
+        """, "<callable>\n<callable>\n<callable>\n<callable>\n<callable>\n<callable>\n")
+
+@test("a named function handed to a bare-arrow parameter reaches the block through the parameter")
+cbl_named_function()
+    cbl_prints(cbl_describe() + raw"""
+        apply(f: (int) -> int) -> string = f.describe()
+        double(x: int) -> int = x * 2
+        main()
+            println(apply(double))
+            println(apply((x: int) -> x))
+        """, "<callable>\n<callable>\n")
+
+@test("the member is reached through a bound T: Describe and through a &Describe of a type with its own call trait")
+cbl_bound_and_object()
+    cbl_prints(cbl_describe() + raw"""
+        struct Own
+            n: int
+        impl Fn1[int, int] for Own
+            call(self, x: int) -> int = x + self.n
+        show_it[T: Describe](t: T) -> string = t.describe()
+        main()
+            println(show_it((x: int) -> x + 1))
+            println(show_it(Own(1)))
+            val d: &Describe = Own(3)
+            println(d.describe())
+        """, "<callable>\n<callable>\n<callable>\n")
+
+// -- the fixed-arity form -------------------------------------------------------------------------
+
+@test("a fixed-arity block covers its arity only, and its other bounds hold of what it read")
+cbl_fixed_arity()
+    cbl_prints(raw"""
+        trait Res
+            res(self) -> string
+        impl[R: Display, F: Fn(int) -> R] Res for F
+            res(self) -> string = s"gives ${self(2)}"
+        main()
+            println(((x: int) -> x + 1).res())
+            println(((x: int) -> "s").res())
+        """, "gives 3\ngives s\n")
+    assert(cbl_refused(raw"""
+        trait Res
+            res(self) -> string
+        impl[R, F: Fn(int) -> R] Res for F
+            res(self) -> string = "one"
+        main()
+            println(((x: int, y: int) -> x).res())
+        """).contains("no method 'res'"), "a two-parameter closure is not covered by a one-parameter block")
+
+// -- two blocks of one trait ----------------------------------------------------------------------
+
+@test("two blocks of one trait at different trait arguments are both accepted, and a bound picks by its arguments")
+cbl_two_trait_arguments()
+    cbl_prints(raw"""
+        trait Into2[T]
+            into2(self) -> string
+        impl[R, F: Fn(int) -> R] Into2[int] for F
+            into2(self) -> string = "int one"
+        impl[R, F: Fn(int) -> R] Into2[string] for F
+            into2(self) -> string = "str one"
+        via_int[T: Into2[int]](t: T) -> string = t.into2()
+        via_str[T: Into2[string]](t: T) -> string = t.into2()
+        main()
+            val c = (x: int) -> x + 1
+            println(via_int(c))
+            println(via_str(c))
+        """, "int one\nstr one\n")
+
+@test("two fixed-arity blocks of one trait at different arities are both accepted, each covering its own")
+cbl_disjoint_arities()
+    cbl_prints(raw"""
+        trait Ar
+            ar(self) -> string
+        impl[R, F: Fn(int) -> R] Ar for F
+            ar(self) -> string = "one"
+        impl[R, F: Fn(int, int) -> R] Ar for F
+            ar(self) -> string = "two"
+        main()
+            println(((x: int) -> x).ar())
+            println(((x: int, y: int) -> x + y).ar())
+        """, "one\ntwo\n")
+
+@test("a list block beside a fixed-arity block of one trait is refused: every arity meets the list")
+cbl_overlap_refused()
+    val said = cbl_refused(cbl_describe() + raw"""
+        impl[R, F: Fn(int) -> R] Describe for F
+            describe(self) -> string = "<one>"
+        main()
+            println("x")
+        """)
+
+    assert(said.contains("through another block over the call family, and the two would cover some " +
+                         "callables twice"), said)
+
+@test("two fixed-arity blocks of one trait at one arity and agreeing trait arguments are refused")
+cbl_same_arity_refused()
+    val said = cbl_refused(raw"""
+        trait Into2[T]
+            into2(self) -> string
+        impl[R, F: Fn(int) -> R] Into2[R] for F
+            into2(self) -> string = "a"
+        impl[R, F: Fn(string) -> R] Into2[int] for F
+            into2(self) -> string = "b"
+        main()
+            println("x")
+        """)
+
+    assert(said.contains("would cover some callables twice"), said)
+
+// -- coherence ------------------------------------------------------------------------------------
+
+@test("a callable type's own block for the trait is refused without override, and replaces the blanket with it")
+cbl_override()
+    val said = cbl_refused(cbl_describe() + raw"""
+        struct Own
+            n: int
+        impl Fn1[int, int] for Own
+            call(self, x: int) -> int = x + self.n
+        impl Describe for Own
+            describe(self) -> string = "own"
+        main()
+            println(Own(1).describe())
+        """)
+
+    assert(said.contains("write 'override impl' to replace it for this one type"), said)
+    cbl_prints(cbl_describe() + raw"""
+        struct Own
+            n: int
+        impl Fn1[int, int] for Own
+            call(self, x: int) -> int = x + self.n
+        override impl Describe for Own
+            describe(self) -> string = "own"
+        main()
+            println(Own(1).describe())
+            println(((x: int) -> x).describe())
+        """, "own\n<callable>\n")
+
+@test("a block over every callable and one over every pointer never meet")
+cbl_disjoint_from_pointer_shape()
+    cbl_prints(raw"""
+        trait Kind
+            kind(self) -> string
+        impl[T] Kind for *T
+            kind(self) -> string = "pointer"
+        impl[..A, R, F: Fn(..A) -> R] Kind for F
+            kind(self) -> string = "callable"
+        main()
+            var k = 5
+            val p: *int = &k
+            println(p.kind())
+            println(((x: int) -> x).kind())
+        """, "pointer\ncallable\n")
+
+// -- refused --------------------------------------------------------------------------------------
+
+@test("a parameter the call bound never names is refused once, naming it")
+cbl_unnamed_parameter()
+    val said = cbl_refused(raw"""
+        trait Lone
+            lone(self) -> string
+        impl[X, R, F: Fn(int) -> R] Lone for F
+            lone(self) -> string = "x"
+        main()
+            println("x")
+        """)
+
+    assert(said.contains("'X' is declared by this 'impl' but does not appear in 'F''s call bound"), said)
+    assert(!said.contains("does not appear in 'F', so"), "one complaint, not a second about the family")
+
+@test("a C function pointer is no callable the block covers")
+cbl_c_function_pointer()
+    val said = cbl_refused(cbl_describe() + raw"""
+        extern c_abs(x: int) -> int
+        main()
+            val p: *extern(int) -> int = &c_abs
+            println(p.describe())
+        """)
+
+    assert(said.contains("has no method 'describe'"), said)
