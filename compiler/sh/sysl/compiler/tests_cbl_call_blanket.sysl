@@ -184,6 +184,81 @@ cbl_disjoint_arities()
             println(((x: int, y: int) -> x + y).ar())
         """, "one\ntwo\n")
 
+// A type with the call traits of two arities meets both disjoint-arity blocks at once, and nothing says
+// which it means: each use is refused, naming the type, its arities, both blocks and the way out.
+private cbl_both_arities() -> string = raw"""
+    trait Ar
+        ar(self) -> string
+    impl[R, F: Fn(int) -> R] Ar for F
+        ar(self) -> string = "one"
+    impl[R, F: Fn(int, int) -> R] Ar for F
+        ar(self) -> string = "two"
+    struct Both
+        k: int
+    impl Fn1[int, int] for Both
+        call(self, a: int) -> int = a + self.k
+    impl Fn2[int, int, int] for Both
+        call(self, a: int, b: int) -> int = a + b + self.k
+    """
+
+private cbl_assert_clash(said: string)
+    if xvr_no_library() then return
+
+    assert(said.contains("'Both' is callable with 1 and 2 arguments, so it meets two blocks of 'Ar' over " +
+                         "the call family, the one over 'Fn(int) -> R' and the one over " +
+                         "'Fn(int, int) -> R', with nothing to say which it means — write " +
+                         "'override impl Ar for Both' to give it its own"), said)
+
+@test("a type meeting two disjoint-arity blocks of one trait is refused at a member call")
+cbl_both_arities_member()
+    cbl_assert_clash(cbl_refused(cbl_both_arities() + "main()\n    println(Both(1).ar())\n"))
+
+@test("a type meeting two disjoint-arity blocks of one trait is refused at a bound")
+cbl_both_arities_bound()
+    cbl_assert_clash(cbl_refused(cbl_both_arities() + "via[T: Ar](t: T) -> string = t.ar()\n" +
+                                 "main()\n    println(via(Both(1)))\n"))
+
+@test("a type meeting two disjoint-arity blocks of one trait is refused where it becomes a &Ar")
+cbl_both_arities_object()
+    cbl_assert_clash(cbl_refused(cbl_both_arities() +
+                                 "main()\n    val d: &Ar = Both(1)\n    println(d.ar())\n"))
+
+@test("an override impl on the two-arity type gives it its own, at a call, a bound and a &Ar")
+cbl_both_arities_override()
+    cbl_prints(cbl_both_arities() + raw"""
+        override impl Ar for Both
+            ar(self) -> string = "both"
+        via[T: Ar](t: T) -> string = t.ar()
+        main()
+            println(Both(1).ar())
+            println(via(Both(1)))
+            val d: &Ar = Both(1)
+            println(d.ar())
+            println(((x: int) -> x).ar())
+            println(((x: int, y: int) -> x + y).ar())
+        """, "both\nboth\nboth\none\ntwo\n")
+
+@test("a type with one arity meets only its own block, at a call, a bound and a &Ar")
+cbl_one_arity_type()
+    cbl_prints(raw"""
+        trait Ar
+            ar(self) -> string
+        impl[R, F: Fn(int) -> R] Ar for F
+            ar(self) -> string = "one"
+        impl[R, F: Fn(int, int) -> R] Ar for F
+            ar(self) -> string = "two"
+        struct Two
+            k: int
+        impl Fn2[int, int, int] for Two
+            call(self, a: int, b: int) -> int = a + b + self.k
+        via[T: Ar](t: T) -> string = t.ar()
+        main()
+            println(Two(1).ar())
+            println(via(Two(1)))
+            val d: &Ar = Two(1)
+            println(d.ar())
+        """, "two\ntwo\ntwo\n")
+
 @test("a list block beside a fixed-arity block of one trait is refused: every arity meets the list")
 cbl_overlap_refused()
     val said = cbl_refused(cbl_describe() + raw"""

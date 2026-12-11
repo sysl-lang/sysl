@@ -291,6 +291,55 @@ call_blanket_args(a: &Analysis, key: string, t: Type) -> Option[Buf[Type]]
     None
 end call_blanket_args
 
+// **A type two blocks over the call family both cover for one trait**: a type implementing `Fn1` and
+// `Fn2` meets `impl[R, F: Fn(int) -> R] Ar for F` and `impl[R, F: Fn(int, int) -> R] Ar for F` at once.
+// The blocks were accepted side by side because their arities never meet for a closure, which has one;
+// a type with several has nothing to say which block it means, so the use is refused rather than handed
+// whichever was declared first. A block written for the type itself (`override impl Ar for Both`) is
+// found before any blanket, so it never reaches here. The message, where there is a clash.
+call_blanket_clash(a: &Analysis, t: Type, trait_name: string) -> Option[string]
+    var hits: Buf[CallBlanket] = buf()
+
+    for owner in blanket_owners(a, t)
+        val cb = a.tables.members.call_blankets.get(owner.0)
+
+        if cb.is_some() && !impls_of(a, trait_name, owner.0).is_empty() then hits.push(cb.unwrap())
+
+    if hits.len() < 2 then return None
+
+    var arities: Buf[usize] = buf()
+
+    for c in callables_of(a, t)
+        val parts = fn_parts(c.name, c.args)
+
+        if parts.is_some()
+            var seen = false
+
+            for n in arities
+                if n == parts.unwrap().0.len() then seen = true
+
+            if !seen then arities.push(parts.unwrap().0.len())
+        end if
+
+    val shown = type_show(t)
+    val tr = module_bare(trait_name)
+
+    Some(s"'$shown' is callable with ${counts_text(arities)} arguments, so it meets two blocks of '$tr' " +
+         s"over the call family, the one over '${call_bound_text(hits[0].call)}' and the one over " +
+         s"'${call_bound_text(hits[1].call)}', with nothing to say which it means — write " +
+         s"'override impl $tr for $shown' to give it its own")
+end call_blanket_clash
+
+// The trait a member filed under a block over the call family belongs to, and the clash that block
+// meets for `t`, where it meets one.
+member_blanket_clash(a: &Analysis, t: Type, owner: string, mname: string) -> Option[string]
+    if !a.tables.members.call_blankets.has(owner) then return None
+
+    val tr = a.tables.members.from_trait.get(member_key_of(owner, mname))
+
+    if tr.is_none() then None else call_blanket_clash(a, t, tr.unwrap())
+end member_blanket_clash
+
 // The pack form's arguments: `(..A)` read off the parameter tuple, `R` off the result.
 private parameter_call_args(a: &Analysis, cb: CallBlanket, t: Type, params: Type,
                             result: Type) -> Option[Buf[Type]]
