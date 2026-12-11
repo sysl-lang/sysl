@@ -1,0 +1,209 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A raw pointer, a weak reference and a callable are `Debug` through the library's own blocks**
+// (`library/sysl/debug.sysl`: `impl[T] Debug for *const T`, `impl[T] Debug for weak T`,
+// `impl[..A, R, F: Fn(..A) -> R] Debug for F`), not by a rule of the compiler's, and show exactly as
+// they did: an address, `weak(…)`, `<fn>`. `reference/traits.md § What is shown by rule` is the
+// specification of what is still the compiler's.
+//
+// Axes: the value (`*T`, `*const T`, `weak T`, a closure literal, a `&Fn` object, a callable type with
+// its own `override impl Debug`), the form that shows it (`println`, `debug(x)`, a `%?` hole with a
+// width, `debug_string()`, a supplied `Debug`'s field, a `Buf`/`Option` element, a `T: Debug` bound),
+// and the erasure it now allows (`&Debug`, a user trait whose supertrait is `Debug`).
+//
+// Skipped cells, and why: a C function pointer stays by rule and is `tests_cbl_call_blanket`'s
+// `cbl_c_function_pointer`; the `<fn>` warning's wording is pinned where the warning is
+// (`tests_dpe_display_errors`), and a pointer's address is compared by its `0x`, since it moves
+// from run to run.
+
+private ldr_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-ldr").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text, shell_status(out.status))
+end ldr_outcome
+
+private ldr_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = ldr_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+end ldr_prints
+
+private val LdrHead = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Node
+        n: int
+
+    var x = 3
+
+    """
+
+@test("ldr: a raw pointer shows as its address through every form, never followed")
+ldr_pointer_forms()
+    ldr_prints(LdrHead + raw"""
+        main()
+            val p = &x
+            val cp: *const int = &x
+            val n = Node(5)
+            val np = &n
+            println(debug(p).starts_with("0x"))
+            println(debug(cp).starts_with("0x"))
+            println(p.debug_string() == debug(cp))
+            println(f"[${p}%20?]".len)
+            println(f"[${p}%-20?]".ends_with(" ]"))
+            println(debug(np).starts_with("0x"))
+            var ps: Buf[*int] = buf()
+            ps.push(p)
+            println(debug(ps).starts_with("[0x"))
+            println(debug(Some(cp)).starts_with("Some(0x"))
+        """, "true\ntrue\ntrue\n22\ntrue\ntrue\ntrue\ntrue\n")
+end ldr_pointer_forms
+
+@test("ldr: a weak reference shows as weak(…) without being followed, padded by the specifier")
+ldr_weak_forms()
+    ldr_prints(LdrHead + raw"""
+        struct Holder
+            w: weak Node
+
+        main()
+            val node: &Node = Node(1)
+            val w: weak Node = node
+            println(debug(w))
+            println(f"[${w}%9?]")
+            println(f"[${w}%-9?]")
+            println(w.debug_string())
+            println(Holder(w))
+            println(Some(w))
+        """, "weak(…)\n[  weak(…)]\n[weak(…)  ]\nweak(…)\nHolder(w: weak(…))\nSome(weak(…))\n")
+end ldr_weak_forms
+
+@test("ldr: a closure and a callable object show as <fn> through every form")
+ldr_callable_forms()
+    ldr_prints(LdrHead + raw"""
+        struct Holder
+            f: &Fn(int) -> int
+
+        main()
+            val f = (a: int) -> a + 1
+            val g: &Fn(int) -> int = f
+            println(f)
+            println(g)
+            println(debug(f))
+            println(f"[${g}%6?]")
+            println(f"[${f}%-6?]")
+            println(f.debug_string())
+            println(g.debug_string())
+            println(Holder(g))
+            val of: Option[&Fn(int) -> int] = Some(g)
+            println(of)
+            var fs: Buf[&Fn(int) -> int] = buf()
+            fs.push(g)
+            println(fs)
+        """, "<fn>\n<fn>\n<fn>\n[  <fn>]\n[<fn>  ]\n<fn>\n<fn>\nHolder(f: <fn>)\nSome(<fn>)\n[<fn>]\n")
+end ldr_callable_forms
+
+@test("ldr: a pointer, a weak reference and a callable each meet a T: Debug bound")
+ldr_bound()
+    ldr_prints(LdrHead + raw"""
+        show[T: Debug](v: T) -> string = debug(v)
+
+        main()
+            val node: &Node = Node(1)
+            val w: weak Node = node
+            println(show(&x).starts_with("0x"))
+            println(show(w))
+            println(show((a: int) -> a))
+        """, "true\nweak(…)\n<fn>\n")
+end ldr_bound
+
+@test("ldr: a pointer is erased to &Debug, and to a trait whose supertrait is Debug")
+ldr_pointer_erased()
+    ldr_prints(LdrHead + raw"""
+        trait Describe: Debug
+            tag(self) -> int
+
+        impl[T] Describe for *const T
+            tag(self) -> int = 7
+
+        main()
+            val d: &Debug = &x
+            println(debug(d).starts_with("0x"))
+            val e: &Describe = &x
+            println(e.tag())
+            println(debug(e).starts_with("0x"))
+            println(f"${e}%?" == debug(d))
+        """, "true\n7\ntrue\ntrue\n")
+end ldr_pointer_erased
+
+@test("ldr: a closure is erased to a trait whose supertrait is Debug, its slot the library's block")
+ldr_closure_erased()
+    ldr_prints(raw"""
+        trait Describe: Debug
+            tag(self) -> int
+
+        impl[..A, R, F: Fn(..A) -> R] Describe for F
+            tag(self) -> int = 9
+
+        main()
+            val c: &Describe = (a: int) -> a * 2
+            println(c.tag())
+            println(c)
+            println(f"[${c}%6?]")
+            println(c.debug_string())
+        """, "9\n<fn>\n[  <fn>]\n<fn>\n")
+end ldr_closure_erased
+
+@test("ldr: a callable type's own override impl Debug wins over the library's block")
+ldr_override_wins()
+    ldr_prints(raw"""
+        trait Describe: Debug
+            tag(self) -> int
+
+        impl[..A, R, F: Fn(..A) -> R] Describe for F
+            tag(self) -> int = 9
+
+        struct Two
+            k: int
+
+        impl Fn(int) -> int for Two
+            call(self, a: int) -> int = a + self.k
+
+        override impl Debug for Two
+            debug(self, out: *Writer, fmt: FormatSpec) = out.write("Two!".bytes)
+
+        main()
+            val t = Two(1)
+            println(t(4))
+            println(t)
+            println(debug(t))
+            println(t.debug_string())
+            val dt: &Describe = t
+            println(dt)
+            println(dt.tag())
+            println(Some(t))
+        """, "5\nTwo!\nTwo!\nTwo!\nTwo!\n9\nSome(Two!)\n")
+end ldr_override_wins

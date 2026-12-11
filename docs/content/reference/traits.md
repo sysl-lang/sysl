@@ -2302,7 +2302,13 @@ type 'Flags' has both a field and a member named 'debug'
 
 ### What is shown by rule
 
-A few values have no block that could be written for them, and are shown by a fixed rule:
+A raw pointer, a weak reference and a callable are shown by the library's own blocks, written in
+`sysl.debug` beside the scalars' — `impl[T] Debug for *const T`, `impl[T] Debug for weak T` and
+`impl[..A, R, F: Fn(..A) -> R] Debug for F` — so each erases to `&Debug`, or to a trait of yours
+whose supertrait is `Debug`, as any other type with a block does, and a callable type of yours
+replaces the library's with an `override impl Debug`. A few values have no block, and are shown by
+a fixed rule: `unit`, a task, a C function pointer (a `CFn` is no `Fn`, so the callable block does
+not reach it), device memory and an object of a trait whose table carries no `Debug` slot.
 
 - **a raw pointer `*T` shows its address**, in lower-case hex with no padding, and the null pointer
   as `0x0`. It is not followed, since what it points at may be gone. *This difference is
@@ -2312,8 +2318,8 @@ A few values have no block that could be written for them, and are shown by a fi
   struct, a slice or an array, an `Option`, a `Result`, a tuple, a `Buf` or any other rendering the
   library composes from parts, through `Display` and `Debug` alike;
 - **a reference `&T` is followed**, since it is a value, and shows as its referent;
-- **a callable shows as `<fn>`**, a `weak T` as `weak(…)` without following it, `unit` as `()` and a
-  task as `<task>`;
+- **a callable shows as `<fn>`** (a C function pointer too), a `weak T` as `weak(…)` without
+  following it, `unit` as `()` and a task as `<task>`;
 - **device memory is shown by its type and never read**: a `volatile` field, or an array or a view
   of them, inside a structure shows as `<volatile u32>` and the like, since reading a register can
   have side effects;
@@ -2322,11 +2328,31 @@ A few values have no block that could be written for them, and are shown by a fi
   shows as its type in angle brackets, as does any value whose type has no `Debug` at all;
 - **a trait object shows its concrete value**: every object's table carries a `Debug` slot after its
   own members, whether or not the trait requires `Debug`, so `println` of a `*Shape` uses the `Debug`
-  of the `Rect` behind it. Two kinds of table carry none: a callable's, shown as `<fn>`, and a
-  `Writer`'s, shown as `<writer>`. A sink is where a rendering goes rather than a value to show, and
-  a slot in every writer's table would pull a `Debug` for every sink into every program that writes
-  to one. The slot costs one word per table, and keeps the concrete type's `Debug` in the program
+  of the `Rect` behind it. Two kinds of table carry none: a callable's, shown through the library's
+  block over the call family as `<fn>`, and a `Writer`'s, shown by rule as `<writer>`. A sink is
+  where a rendering goes rather than a value to show, and a slot in every writer's table would pull
+  a `Debug` for every sink into every program that writes to one. The slot costs one word per table, and keeps the concrete type's `Debug` in the program
   wherever the table is.
+
+The library's blocks are blocks like any other, so a closure meets a trait that requires `Debug`:
+
+```sysl
+trait Describe: Debug
+    tag(self) -> int
+
+impl[..A, R, F: Fn(..A) -> R] Describe for F
+    tag(self) -> int = 9
+
+main()
+    val c: &Describe = (a: int) -> a * 2
+    println(c.tag())
+    println(f"[${c}%6?]")
+```
+
+```output
+9
+[  <fn>]
+```
 
 A pointer the program does not own shows the same way wherever it sits, so printing one never reads
 through it:
