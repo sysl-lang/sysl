@@ -1608,21 +1608,22 @@ private promised_member(cx: &Analyzer, span: Span, rty: Type, name: string,
     if filed.is_some() && filed.unwrap() == "" then return None
 
     var promised: Buf[string] = buf()
+    var params: Buf[string] = buf()
 
     for item in via
         promised.push(item)
 
-    if via.is_empty()
-        for item in cx.subst
-            val mine = if filed.is_some() then item.name == filed.unwrap() else type_eq(item.ty, rty)
+    for item in cx.subst
+        val mine = if filed.is_some() then item.name == filed.unwrap() else type_eq(item.ty, rty)
 
-            if mine
-                val keys = bound_traits(cx, item.name)
+        if !mine then continue
 
-                for key in keys
-                    if !holds_string(promised, key) then promised.push(key)
-        end for
-    end if
+        params.push(item.name)
+
+        if via.is_empty()
+            for key in bound_traits(cx, item.name)
+                if !holds_string(promised, key) then promised.push(key)
+    end for
 
     if promised.is_empty() then return None
 
@@ -1652,16 +1653,43 @@ private promised_member(cx: &Analyzer, span: Span, rty: Type, name: string,
     end if
 
     val own = member_key(cx.an, rty, name)
+    val own_asked = !cx.an.tables.members.call_blankets.has(own.0) || params.is_empty() ||
+                    call_owner_asked(cx, span, rty, own, params)
 
     for key in asked
-        if offered_by(cx, own.0, name, key) then return Some(PromisedMember(own, asked))
+        if own_asked && offered_by(cx, own.0, name, key) then return Some(PromisedMember(own, asked))
 
     for i in 0..<owners.len()
+        // Two blocks over the call family may implement one trait at different arguments, and the
+        // bound names which: `[T: Into2[string]]` is the `Into2[string]` block's.
+        if cx.an.tables.members.call_blankets.has(owners[i].0) && !params.is_empty() &&
+           !call_owner_asked(cx, span, rty, owners[i], params) then continue
+
         for key in asked
             if offered_by(cx, owners[i].0, name, key) then return Some(PromisedMember(owners[i], asked))
+    end for
 
     None
 end promised_member
+
+// Whether a bound on one of these parameters is what the block over the call family filed under
+// `owner` implements, arguments and all.
+private call_owner_asked(cx: &Analyzer, span: Span, rty: Type, owner: (string, Buf[Type]),
+                         params: Buf[string]) -> bool
+    for p in params
+        val bounds = named_bounds_of(cx.tbounds, p)
+
+        if bounds.is_none() then continue
+
+        for b in bounds.unwrap()
+            val want = resolve_bound(cx.an, cx.scope, span, b, cx.subst)
+
+            for row in impls_of(cx.an, want.name, owner.0)
+                if supplied_bound(cx.an, row, want.name, rty, owner.1).key() == want.key() then return true
+    end for
+
+    false
+end call_owner_asked
 
 // Files a member call read at its generic definition: the type parameter its receiver was, if any.
 private note_receiver_site(cx: &Analyzer, span: Span, rty: Type, name: string)
