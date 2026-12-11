@@ -129,7 +129,7 @@ you import by name.
 | `sysl.regex` | POSIX Extended Regular Expressions — `regex`, `Regex`, `Match` |
 | `sysl.sync` | `Atomic[T]`, `SpinLock`, and the five memory orderings — requires nothing |
 | `sysl.threads` | `spawn`, `Thread.join`, `yield_now`, `Mutex[T]`, `Condvar` and `Channel[T]` |
-| `sysl.args` | command-line options — `Scan`, `Cli`, and `args_of` for a raw `argv` |
+| `sysl.args` | command-line options — `Scan`, `Options`, and `args_of` for a raw `argv` |
 | `sysl.sys` | the platform seam — what a freestanding target replaces |
 
 The division follows one rule: **what every program needs is available automatically, and anything

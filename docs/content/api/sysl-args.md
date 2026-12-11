@@ -30,7 +30,7 @@ leaf that needs nothing, which is what a platform module should be.
 
 ## Index
 
-[`widest_label`](#widest_label) [`args_of`](#args_of) [`cli`](#cli) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Cli`](#cli-1) [`Opt`](#opt) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
+[`widest_label`](#widest_label) [`args_of`](#args_of) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
 
 ## Constants
 
@@ -63,19 +63,6 @@ from and nothing a program does to it reaches memory the platform still owns. An
 not UTF-8 stops the program the way `unwrap` does, with the offset of the byte that made it
 ill-formed -- `04` puts that check at the boundary, and this is one.
 
-### `cli`
-
-```sysl
-cli(name: string, opts: []Opt, about: string = "", version: string = "", operands: string = "") -> Cli
-```
-
-A description, with everything but the options and the name optional.
-
-The defaults are what makes this readable at the call: a program with no version and no operands
-writes neither, and one with both names them (`version = …`, `operands = …`) rather than counting
-commas. `reference/declarations.md § Default parameters and named arguments` is what allows it,
-and the suffix rule is why `opts` comes second.
-
 ### `flag`
 
 ```sysl
@@ -87,7 +74,7 @@ An option written both ways that takes no value.
 ### `help`
 
 ```sysl
-help(spec: Cli) -> string
+help(spec: Options) -> string
 ```
 
 The whole help text, as `--help` should print it.
@@ -133,10 +120,23 @@ option(short: char, long: string, arg: string, help: string) -> Opt
 
 An option written both ways that takes one.
 
+### `options`
+
+```sysl
+options(name: string, opts: []Opt, about: string = "", version: string = "", operands: string = "") -> Options
+```
+
+A description, with everything but the options and the name optional.
+
+The defaults are what makes this readable at the call: a program with no version and no operands
+writes neither, and one with both names them (`version = …`, `operands = …`) rather than counting
+commas. `reference/declarations.md § Default parameters and named arguments` is what allows it,
+and the suffix rule is why `opts` comes second.
+
 ### `parse`
 
 ```sysl
-parse(spec: Cli, argv: []string) -> Result[Outcome, ArgError]
+parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
 ```
 
 A command line read against a description.
@@ -148,7 +148,7 @@ program with something of its own to say about a bad option calls.
 ### `parse_or_exit`
 
 ```sysl
-parse_or_exit(spec: Cli, argv: []string) -> Parsed
+parse_or_exit(spec: Options, argv: []string) -> Parsed
 ```
 
 The same, doing the conventional thing with what it finds.
@@ -203,7 +203,7 @@ short_option(short: char, arg: string, help: string) -> Opt
 ### `usage_line`
 
 ```sysl
-usage_line(spec: Cli) -> string
+usage_line(spec: Options) -> string
 ```
 
 The one line a usage error is reported with.
@@ -251,23 +251,18 @@ failure has one type to match on rather than one per layer.
 |---|---|---|
 | `message` | `message(self) -> string` | A sentence, in the terms the user wrote rather than in the parser's. |
 
-### `Cli`
+### `Item`
 
 ```sysl
-struct Cli
-    name: string
-    opts: []Opt
-    about: string
-    version: string
-    operands: string
+enum Item
+    Given(opt: Opt, value: Option[string])
+    Operand(text: string)
 ```
 
-A whole command line described: the program, what it is for, and what it takes.
+One thing a command line held, in the place it was written.
 
-| Member | Signature | Description |
-|---|---|---|
-| `find_long` | `find_long(self, name: string) -> Option[usize]` | Where an option is in the table, or `None` for one the program does not declare. |
-| `find_short` | `find_short(self, c: char) -> Option[usize]` |  |
+A C compiler's driver is the shape that needs it: in `cc a.o -lm b.o` the library's place between
+the objects is the link order, and neither the options alone nor the operands alone can say it.
 
 ### `Opt`
 
@@ -284,6 +279,24 @@ One option a program accepts.
 Built through the six constructors below rather than by writing the fields, because what varies
 between them is which parts are absent -- and a call that says `flag('v', "verbose", …)` reads as
 what it is, where `Opt(Some('v'), Some("verbose"), None, …)` reads as bookkeeping.
+
+### `Options`
+
+```sysl
+struct Options
+    name: string
+    opts: []Opt
+    about: string
+    version: string
+    operands: string
+```
+
+A whole command line described: the program, what it is for, and what it takes.
+
+| Member | Signature | Description |
+|---|---|---|
+| `find_long` | `find_long(self, name: string) -> Option[usize]` | Where an option is in the table, or `None` for one the program does not declare. |
+| `find_short` | `find_short(self, c: char) -> Option[usize]` |  |
 
 ### `Outcome`
 
@@ -306,8 +319,9 @@ conventional behaviour calls `parse_or_exit`, which is the one that decides.
 struct Parsed
     opts: []Opt
     counts: []int
-    values: []string
+    last: []string
     positionals: []string
+    items: []Item
 ```
 
 What a command line held, asked about by the `Opt` values that described it.
@@ -317,6 +331,7 @@ What a command line held, asked about by the `Opt` values that described it.
 | `given` | `given(self, o: Opt) -> bool` | Whether the option was given at all. |
 | `count` | `count(self, o: Opt) -> int` | How many times it was given, which is what `-vvv` is for. |
 | `value` | `value(self, o: Opt) -> Option[string]` | The value it was given, or `None` where it was not given at all. |
+| `values` | `values(self, o: Opt) -> []string` | Every value it was given, in the order they were written, and empty where it was not given. |
 | `value_or` | `value_or(self, o: Opt, default: string) -> string` | The same with the program's own default standing in, which is what most callers want. |
 
 ### `Scan`

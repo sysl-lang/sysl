@@ -23,8 +23,8 @@ import sysl.text.*
 //         var verbose = flag('v', "verbose", "print more about what is happening")
 //         var output  = option('o', "output", "path", "write the result here")
 //
-//         var spec = cli("count", [verbose, output], about = "Count what is in a file.",
-//                        version = "0.1.0", operands = "[file...]")
+//         var spec = options("count", [verbose, output], about = "Count what is in a file.",
+//                            version = "0.1.0", operands = "[file...]")
 //
 //         var opts = parse_or_exit(spec, args)
 //
@@ -40,7 +40,7 @@ import sysl.text.*
 // preference: an `Opt` holds strings, and `reference/modules.md § val — a thing` refuses a
 // module-level `val` whose value is built while the program runs, since storage that lives for the
 // whole run has nowhere to write the release its count would need. A program that wants its
-// description at the top level writes a function returning one -- `spec() -> Cli = …` -- and keeps
+// description at the top level writes a function returning one -- `spec() -> Options = …` -- and keeps
 // the option bindings inside it.
 //
 // **Help and version are supplied, and only where a program has not claimed them.** `--help` is
@@ -112,7 +112,7 @@ private same(a: Opt, b: Opt) -> bool
 end same
 
 /** A whole command line described: the program, what it is for, and what it takes. */
-struct Cli
+struct Options
     // The program's own name, as its usage text should say it -- not `args[0]`, which is a path and
     // is whatever the shell happened to invoke.
     name: string
@@ -150,7 +150,7 @@ struct Cli
 
         None
     end find_short
-end Cli
+end Options
 
 /** A description, with everything but the options and the name optional.
  *
@@ -159,8 +159,8 @@ end Cli
  * commas. `reference/declarations.md § Default parameters and named arguments` is what allows it,
  * and the suffix rule is why `opts` comes second.
  */
-cli(name: string, opts: []Opt, about: string = "", version: string = "", operands: string = "") -> Cli =
-    Cli(name, opts, about, version, operands)
+options(name: string, opts: []Opt, about: string = "", version: string = "", operands: string = "") -> Options =
+    Options(name, opts, about, version, operands)
 
 /** What a command line turned out to ask for.
  *
@@ -173,6 +173,18 @@ enum Outcome
     HelpRequested
     VersionRequested
 
+/** One thing a command line held, in the place it was written.
+ *
+ * A C compiler's driver is the shape that needs it: in `cc a.o -lm b.o` the library's place between
+ * the objects is the link order, and neither the options alone nor the operands alone can say it.
+ */
+enum Item
+    // An option the description declares, with the value it took -- `None` for one that takes none.
+    Given(opt: Opt, value: Option[string])
+
+    // Anything that was not an option, including what stood after `--`.
+    Operand(text: string)
+
 /** What a command line held, asked about by the `Opt` values that described it. */
 struct Parsed
     // The table this was parsed against, so an option can be looked up by its description.
@@ -181,10 +193,15 @@ struct Parsed
     // How many times each option was given, and the last value each took -- both indexed as `opts`
     // is. Counting rather than recording a `bool` is what lets `-vvv` mean what it means everywhere.
     counts: []int
-    values: []string
+    last: []string
 
     // Everything that was not an option, in the order it was written.
     positionals: []string
+
+    // Everything the command line held, options and operands together, in the order it was written.
+    // An option given twice is here twice; `--help` and `--version` never are, since a command line
+    // holding them comes back as an `Outcome` instead.
+    items: []Item
 
     /** Where an option sits in the table.
      *
@@ -218,8 +235,24 @@ struct Parsed
 
         if self.counts[i] == 0 || self.opts[i].arg.is_none() then return None
 
-        Some(self.values[i])
+        Some(self.last[i])
     end value
+
+    /** Every value it was given, in the order they were written, and empty where it was not given.
+     * This is the one an option that gathers wants -- `-I` naming one header directory each time --
+     * where `value` keeps only the last. An option that takes no value has none to give.
+     */
+    values(self, o: Opt) -> []string
+        var i = self.slot(o)
+        var out: Buf[string] = buf()
+
+        for it in self.items
+            it match
+                Given(g, Some(v)) -> if same(g, self.opts[i]) then out.push(v)
+                _ -> ()
+
+        out.into_view()
+    end values
 
     /** The same with the program's own default standing in, which is what most callers want. */
     value_or(self, o: Opt, default: string) -> string = self.value(o).unwrap_or(default)
@@ -231,7 +264,7 @@ end Parsed
  * A short letter is offered only where the table has not already used it, so the addition can never
  * take a spelling away from the program that declared one.
  */
-private shown(spec: Cli) -> []Opt
+private shown(spec: Options) -> []Opt
     var out: Buf[Opt] = buf()
 
     for o in spec.opts
@@ -296,7 +329,7 @@ end spaces
  * `--help` asked for it. Answering a mistyped flag with forty lines of help buries the sentence
  * saying what was mistyped.
  */
-usage_line(spec: Cli) -> string
+usage_line(spec: Options) -> string
     var b = str_builder()
 
     b.push("usage: ")
@@ -330,7 +363,7 @@ end usage_line
  * four kilobytes; a program
  * that never calls `help` reaches none of it and links none of them.
  */
-help(spec: Cli) -> string
+help(spec: Options) -> string
     var b = str_builder()
 
     b.push(usage_line(spec))
@@ -378,24 +411,26 @@ end help
  * a `--help` comes back as an `Outcome`, so this is the entry point a test drives and the one a
  * program with something of its own to say about a bad option calls.
  */
-parse(spec: Cli, argv: []string) -> Result[Outcome, ArgError]
-    var counts: []int    = [0; spec.opts.len]
-    var values: []string = [""; spec.opts.len]
+parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
+    var counts: []int  = [0; spec.opts.len]
+    var last: []string = [""; spec.opts.len]
     var rest: Buf[string] = buf()
+    var items: Buf[Item] = buf()
     var a = scan(argv)
 
     loop
         a.next() match
             Ok(None) -> break
 
-            Ok(Some(Positional(p))) -> rest.push(p)
+            Ok(Some(Positional(p))) ->
+                rest.push(p)
+                items.push(Operand(p))
 
             Ok(Some(Long(n))) ->
                 spec.find_long(n) match
                     Some(i) ->
-                        counts[i] += 1
-
-                        if spec.opts[i].arg.is_some() then values[i] = a.value()?
+                        val v = if spec.opts[i].arg.is_some() then Some(a.value()?) else None
+                        items.push(met(spec, i, v, counts, last))
                     None ->
                         // The program's own table has already had its say, so these are reached only
                         // where it declared no such option.
@@ -410,9 +445,8 @@ parse(spec: Cli, argv: []string) -> Result[Outcome, ArgError]
             Ok(Some(Short(c))) ->
                 spec.find_short(c) match
                     Some(i) ->
-                        counts[i] += 1
-
-                        if spec.opts[i].arg.is_some() then values[i] = a.value()?
+                        val v = if spec.opts[i].arg.is_some() then Some(a.value()?) else None
+                        items.push(met(spec, i, v, counts, last))
                     None ->
                         if c == 'h'
                             return Ok(HelpRequested)
@@ -424,8 +458,19 @@ parse(spec: Cli, argv: []string) -> Result[Outcome, ArgError]
 
             Err(e) -> return Err(e)
 
-    Ok(Ready(Parsed(spec.opts, counts, values, rest.into_view())))
+    Ok(Ready(Parsed(spec.opts, counts, last, rest.into_view(), items.into_view())))
 end parse
+
+/** The `i`th declared option met, with the value it took: counted, its value kept as the last, and
+ * its item made.
+ */
+private met(spec: Options, i: usize, v: Option[string], counts: []int, last: []string) -> Item
+    counts[i] += 1
+
+    if v.is_some() then last[i] = v.unwrap()
+
+    Given(spec.opts[i], v)
+end met
 
 /** The same, doing the conventional thing with what it finds.
  *
@@ -437,7 +482,7 @@ end parse
  *
  * It exits, and the name is what says so: a caller who would rather decide for itself calls `parse`.
  */
-parse_or_exit(spec: Cli, argv: []string) -> Parsed
+parse_or_exit(spec: Options, argv: []string) -> Parsed
     parse(spec, argv) match
         Ok(Ready(p)) -> p
 
