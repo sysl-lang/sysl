@@ -17,10 +17,11 @@ import sysl.container.{Map, map}
 // walk was spared, one call later. So what a call answers is held to the `&sync` rule a capture is:
 // an `int`, a `bool`, a `*T`, a `&sync T` pass on their type alone. A value whose type carries a
 // count that is not atomic passes only where the body that made it can be read and every way it
-// answers is **fresh** -- a string literal (immortal), a `.copy()` of a string (which allocates an
-// owner of its own and copies the bytes), a `.copy()` of a `Buf` whose elements hold no count, a call
-// handed nothing that shares a count, a local built fresh and let go nowhere else (`answers_fresh`),
-// or a branch, a block, a variant or a struct built of those.
+// answers is **fresh** -- a string literal (immortal), a string built from bytes (`str_cast`, which
+// allocates an owner of its own and copies them), a `.copy()` of a `Buf` whose elements hold no
+// count, a call handed nothing that shares a count, a call of a function whose own body answers fresh
+// whatever it is handed (a string's `.copy()`), a local built fresh and let go nowhere else
+// (`answers_fresh`), or a branch, a block, a variant or a struct built of those.
 //
 // **The rule fires only where the guarded field itself reaches such a count**: a `Mutex[int]` hands
 // nothing out that could share one.
@@ -94,8 +95,9 @@ private guarded_result(a: &Analysis, funcs: Buf[TFunc], index: Map[string, usize
     if leaving.is_none() then return
 
     val body = answering_body(funcs, index, args)
+    var callees = Callees(funcs, index, buf(), buf())
 
-    if body.is_some() && answers_fresh(body.unwrap()) then return
+    if body.is_some() && answers_fresh(&callees, body.unwrap()) then return
 
     val shown = qualified_name(a.tables.members.func_origin.get(name).unwrap_or(name))
 
@@ -135,13 +137,24 @@ private answering_body(funcs: Buf[TFunc], index: Map[string, usize], args: Buf[T
     None
 end answering_body
 
+// The bodies a freshness walk may read through: every function of the program by name, the ones seen
+// to answer fresh whatever they are handed, and the ones being read now (a call back into one of
+// those is not followed, so it counts as not fresh).
+private struct Callees
+    funcs: Buf[TFunc]
+    index: Map[string, usize]
+    fresh: Buf[string]
+    visiting: Buf[string]
+end Callees
+
 // What the freshness walk of one body carries: the locals it built fresh, one entry in `cleared` for
-// every mention of one that was seen to be harmless, and whether anything wrote a shared value into
-// one.
+// every mention of one that was seen to be harmless, whether anything wrote a shared value into one,
+// and the bodies its calls may be read through.
 private struct Fresh
     locals: Buf[string]
     cleared: Buf[string]
     spoiled: bool
+    callees: *Callees
 end Fresh
 
 // Whether every way a body answers is a value made fresh, sharing no count with anything.
@@ -155,8 +168,8 @@ end Fresh
 // captured, bound to a second name, its address taken -- could leave it reachable from something that
 // outlives the call, so the whole body is refused rather than followed there. Locals are named
 // uniquely within a body (a shadowing one is renamed), so a name is one local.
-private answers_fresh(f: TFunc) -> bool
-    var st = Fresh(buf(), buf(), false)
+private answers_fresh(cs: *Callees, f: TFunc) -> bool
+    var st = Fresh(buf(), buf(), false, cs)
     val p = &st
 
     walk_block_stmts(f.body, stmt_walk(false, s -> fresh_local(p, s)))
@@ -365,9 +378,10 @@ private fresh_block(st: *Fresh, b: TBlock) -> bool = b.result match
     Some(r) -> fresh_value(st, r)
     None -> true
 
-// A value that shares no count that is not atomic: one whose type carries none, a literal, a copy of
-// a string, a call handed only fresh or inert arguments, a `.copy()` of a `Buf` whose elements hold
-// no count, a fresh local, or something built of those.
+// A value that shares no count that is not atomic: one whose type carries none, a literal, a string
+// built from bytes, a call handed only fresh or inert arguments, a call whose callee answers fresh
+// whatever it is handed, a `.copy()` of a `Buf` whose elements hold no count, a fresh local, or
+// something built of those.
 private fresh_value(st: *Fresh, e: TExpr) -> bool
     if unshareable(texpr_type(e)).is_none() then return true
 
@@ -392,18 +406,52 @@ end fresh_value
 
 // A call answers something fresh where nothing it is handed can be in what it answers: every
 // argument is fresh or holds no count and no address. A `Buf`'s `.copy()` is fresh whatever it is
-// called on, where the elements it copies hold no count.
+// called on, where the elements it copies hold no count. Otherwise a call whose callee's body can be
+// read is fresh where that body answers fresh whatever it is handed -- its parameters are never fresh
+// to it, so only a value it builds itself (`str_cast` of bytes, a literal, a fresh local) passes.
+// That is what makes a string's `.copy()`, the library's `str_cast(self.bytes)`, fresh.
 private fresh_call(st: *Fresh, name: string, args: Buf[TExpr], ty: Type) -> bool
     if name.starts_with(module_qualify("sysl.buf", "Buf") + ".copy.") && plain_elements(ty)
         if !args.is_empty() then tentative(st, args[0])
 
         return true
 
-    for arg in args
-        if !fresh_arg(st, arg) then return false
+    val mark = st.cleared.len()
+    var handed_fresh = true
 
-    true
+    for arg in args
+        if !fresh_arg(st, arg)
+            handed_fresh = false
+            break
+
+    if handed_fresh then return true
+
+    // The arguments stay mentions nobody cleared: a fresh local handed to the callee may be kept by
+    // it, so the body holding that local is refused where it is counted.
+    st.cleared.truncate(mark)
+    callee_answers_fresh(st.callees, name)
 end fresh_call
+
+// Whether the named function's body answers fresh whatever it is handed.
+private callee_answers_fresh(cs: *Callees, name: string) -> bool
+    if holds_string(cs.fresh, name) then return true
+
+    if holds_string(cs.visiting, name) then return false
+
+    val at = cs.index.get(name)
+
+    if at.is_none() then return false
+
+    cs.visiting.push(name)
+
+    val fresh = answers_fresh(cs, cs.funcs[at.unwrap()])
+
+    cs.visiting.truncate(cs.visiting.len() - 1)
+
+    if fresh then cs.fresh.push(name)
+
+    fresh
+end callee_answers_fresh
 
 private fresh_arms(st: *Fresh, arms: Buf[TArm]) -> bool
     for arm in arms

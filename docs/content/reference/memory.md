@@ -3009,7 +3009,11 @@ to the `T`, each takes the lock first, and a guarded field that is itself guardi
 passes, and so does a value built fresh inside the closure — a literal, a `.copy()` of a string, a
 `Buf` it makes and fills with copies, as long as that local goes nowhere but out through the answer
 (stored anywhere else as well — pushed into the guarded value, bound to a second name, handed to a
-function, its address taken — it is refused). A `.copy()` of a `Buf` is fresh where its elements hold
+function, its address taken — it is refused). A call is fresh where its arguments are, or where the
+callee's own body answers a fresh value whatever it is handed — which is what makes a string's
+`.copy()` (the library's `str_cast(self.bytes)`) fresh, and a function of the program's built the same
+way; one answering its parameter on any path is not, and a recursive call is not followed into
+itself. A `.copy()` of a `Buf` is fresh where its elements hold
 no count, and one of strings or `Buf`s copies only the handles. A value read out of the guarded one
 still shares its count, and is refused; the guarded value held as a `&sync Mutex[...]` and captured
 crosses whole. A struct of the program's
