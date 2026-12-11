@@ -1,0 +1,142 @@
+/** What an `f"…"` hole's specifier means — `${x}%08.3f`, `${n}%-6d`, `${v}%.${p}s` — read while
+ * compiling.
+ *
+ * The specifier is a value parameter, so each one a program writes is its own instantiation: the
+ * check that its conversion fits the value runs there, and only a hole that gives a bad pair is
+ * refused. A program does not call these; the compiler does, at every hole written with a
+ * specifier.
+ */
+
+module sysl.fmt
+
+/** The conversion letter: the last character of the specifier, which the lexer commits only once it
+ * has read one.
+ */
+const spec_letter(spec: string) -> u8 = if spec.len == 0 then u8('%') else spec[spec.len - 1]
+
+/** Whether a conversion renders an integer: `d`, `i`, `o`, `u`, `x`, `X` or `b`. */
+const spec_takes_int(c: u8) -> bool =
+    c == u8('d') || c == u8('i') || c == u8('o') || c == u8('u') || c == u8('x') || c == u8('X') ||
+        c == u8('b')
+
+/** Whether a conversion renders a number with a fraction: `e`, `E`, `f`, `g` or `G`. */
+const spec_takes_float(c: u8) -> bool =
+    c == u8('e') || c == u8('E') || c == u8('f') || c == u8('g') || c == u8('G')
+
+/** What a conversion says it renders, in the words a refusal quotes back. */
+const spec_expects(c: u8) -> string =
+    if spec_takes_int(c) then "an integer"
+    else if spec_takes_float(c) then "a float"
+    else "a string"
+
+private const spec_flag(c: u8) -> bool =
+    c == u8('-') || c == u8('+') || c == u8(' ') || c == u8('0') || c == u8('#')
+
+private const spec_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+/** Where the width begins: past the `%` and every flag. A `0` is a flag and a digit both, and the
+ * flags are taken first, so `%08.2f` is width 8 rather than a zero followed by an 8.
+ */
+private const spec_after_flags(spec: string) -> usize
+    var i: usize = 1
+
+    while i + 1 < spec.len && spec_flag(spec[i])
+        i += 1
+
+    i
+
+/** Whether the field is left-justified: a `-` among the flags. */
+const spec_left(spec: string) -> bool
+    var i: usize = 1
+
+    while i + 1 < spec.len && spec_flag(spec[i])
+        if spec[i] == u8('-') then return true
+
+        i += 1
+
+    false
+
+/** Where the precision's `.` is, or the conversion letter's place where none was written. */
+private const spec_dot(spec: string) -> usize
+    var i = spec_after_flags(spec)
+
+    while i + 1 < spec.len && spec[i] != u8('.')
+        i += 1
+
+    i
+
+/** Whether the width is a `*`, a count a hole computes at run time. */
+const spec_width_star(spec: string) -> bool =
+    spec_after_flags(spec) + 1 < spec.len && spec[spec_after_flags(spec)] == u8('*')
+
+/** Whether the precision is a `*`. */
+const spec_prec_star(spec: string) -> bool =
+    spec_dot(spec) + 2 < spec.len && spec[spec_dot(spec) + 1] == u8('*')
+
+/** The written width, or `0` where none was. */
+const spec_width(spec: string) -> int
+    var i = spec_after_flags(spec)
+    var width = 0
+
+    while i + 1 < spec.len && spec_digit(spec[i])
+        width = width * 10 + int(spec[i] - u8('0'))
+        i += 1
+
+    width
+
+/** The written precision, or `-1` where none was: `%.f` is a precision of zero, as C reads it. */
+const spec_prec(spec: string) -> int
+    var i = spec_dot(spec)
+
+    if i + 1 >= spec.len then return -1
+
+    i += 1
+
+    var prec = 0
+
+    while i + 1 < spec.len && spec_digit(spec[i])
+        prec = prec * 10 + int(spec[i] - u8('0'))
+        i += 1
+
+    prec
+
+/** The `FormatSpec` a value rendering itself is handed under `Spec`.
+ *
+ * A part written in digits is the constant it always was; a part written as a hole is the count
+ * beside it — `width` or `prec` — read as C reads a `*`: a negative width left-justifies the field
+ * at its magnitude, and a negative precision is as though none was written. A specifier with no `*`
+ * folds to a constant.
+ */
+format_spec_at[const Spec: string](width: int, prec: int) -> FormatSpec
+    if const spec_width_star(Spec) || spec_prec_star(Spec)
+        format_spec_of(if const spec_width_star(Spec) then width else spec_width(Spec),
+                       if const spec_prec_star(Spec) then prec else spec_prec(Spec), spec_left(Spec))
+    else
+        FormatSpec(spec_width(Spec), spec_prec(Spec), spec_left(Spec))
+
+/** Refuses a specifier whose conversion does not fit a value of type `T`, at the hole that wrote it.
+ *
+ * **A conversion asks what the value IS, and a subtype is its base's kind of value**: `%d` and the
+ * other integer conversions take an integer, `%f` and the other float conversions a float or a
+ * fixed-point value, and `%s` a string or a value that renders itself. A scalar — a number, a
+ * `bool`, a `char` — has no rendering of its own to hand `%s`, so `${n}%s` is a mistake in the
+ * specifier rather than a value to convert: the reader meant `%d`. `Own` says the type replaced its
+ * scalar's `Display` with `override impl`, which then renders under `%s` as it does in a plain hole.
+ * `%?` takes any value at all.
+ */
+format_check[const Spec: string, T, const Own: bool]()
+    if const spec_letter(Spec) == u8('?')
+        ()
+    elif const spec_takes_int(spec_letter(Spec))
+        if const T::Kind != Kind.Int
+            compile_error(s"format '$Spec' expects an integer, but the value has type ${T::Name}")
+    elif const spec_takes_float(spec_letter(Spec))
+        if const T::Kind != Kind.Float && T::Kind != Kind.Fixed
+            compile_error(s"format '$Spec' expects a float, but the value has type ${T::Name}")
+    elif const T::Kind == Kind.String || Own
+        ()
+    elif const T::Kind == Kind.Int || T::Kind == Kind.Float || T::Kind == Kind.Fixed ||
+            T::Kind == Kind.Bool || T::Kind == Kind.Char
+        compile_error(s"format '$Spec' expects a string, but the value has type ${T::Name}")
+    else
+        ()
