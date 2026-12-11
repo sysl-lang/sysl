@@ -295,17 +295,30 @@ end call_blanket_args
 // `Fn2` meets `impl[R, F: Fn(int) -> R] Ar for F` and `impl[R, F: Fn(int, int) -> R] Ar for F` at once.
 // The blocks were accepted side by side because their arities never meet for a closure, which has one;
 // a type with several has nothing to say which block it means, so the use is refused rather than handed
-// whichever was declared first. A block written for the type itself (`override impl Ar for Both`) is
-// found before any blanket, so it never reaches here. The message, where there is a clash.
-call_blanket_clash(a: &Analysis, t: Type, trait_name: string) -> Option[string]
+// whichever was declared first.
+//
+// Only blocks that supply exactly the asked-for promise count: `Into2[int]` and `Into2[string]` over one
+// arity are two different promises, and a bound or a `&Tr` names one of them. A block written for the
+// type itself (`override impl Ar for Both`), for a subtype it narrows, or for its shape is found before
+// any blanket, as `impl_key` asks, so there is no clash to report. The message, where there is one.
+call_blanket_clash(a: &Analysis, t: Type, tr: Bound) -> Option[string]
     var hits: Buf[CallBlanket] = buf()
 
     for owner in blanket_owners(a, t)
         val cb = a.tables.members.call_blankets.get(owner.0)
 
-        if cb.is_some() && !impls_of(a, trait_name, owner.0).is_empty() then hits.push(cb.unwrap())
+        if cb.is_some() && impl_at(a, tr, owner.0, t, owner.1).is_some() then hits.push(cb.unwrap())
 
-    if hits.len() < 2 then return None
+    if hits.len() < 2 || found_before_blankets(a, tr, t) then return None
+
+    // Two blocks over one shape at one promise cannot both have been accepted; the message names two
+    // different shapes or none.
+    var other: Option[CallBlanket] = None
+
+    for h in hits
+        if other.is_none() && call_bound_text(h.call) != call_bound_text(hits[0].call) then other = Some(h)
+
+    if other.is_none() then return None
 
     var arities: Buf[usize] = buf()
 
@@ -322,22 +335,43 @@ call_blanket_clash(a: &Analysis, t: Type, trait_name: string) -> Option[string]
         end if
 
     val shown = type_show(t)
-    val tr = module_bare(trait_name)
+    val trn = module_bare(tr.name)
 
-    Some(s"'$shown' is callable with ${counts_text(arities)} arguments, so it meets two blocks of '$tr' " +
+    Some(s"'$shown' is callable with ${counts_text(arities)} arguments, so it meets two blocks of '$trn' " +
          s"over the call family, the one over '${call_bound_text(hits[0].call)}' and the one over " +
-         s"'${call_bound_text(hits[1].call)}', with nothing to say which it means — write " +
-         s"'override impl $tr for $shown' to give it its own")
+         s"'${call_bound_text(other.unwrap().call)}', with nothing to say which it means — write " +
+         s"'override impl $trn for $shown' to give it its own")
 end call_blanket_clash
 
+// Whether a block nearer than any blanket -- the type's own, a narrowed subtype's, its shape's -- supplies
+// the promise: the lookups `impl_key` makes before it asks the blankets.
+private found_before_blankets(a: &Analysis, tr: Bound, t: Type) -> bool
+    val own = member_owner(t)
+
+    if impl_at(a, tr, own.0, t, own.1).is_some() || narrowed_impl(a, tr, t).is_some() then return true
+
+    for s in shape_owners(t)
+        if impl_at(a, tr, s.0, t, s.1).is_some() then return true
+
+    false
+end found_before_blankets
+
 // The trait a member filed under a block over the call family belongs to, and the clash that block
-// meets for `t`, where it meets one.
-member_blanket_clash(a: &Analysis, t: Type, owner: string, mname: string) -> Option[string]
+// meets for `t`, where it meets one: asked at each promise the member's own block makes, which is the
+// one the call reaches.
+member_blanket_clash(a: &Analysis, t: Type, owner: string, targs: Buf[Type], mname: string) -> Option[string]
     if !a.tables.members.call_blankets.has(owner) then return None
 
-    val tr = a.tables.members.from_trait.get(member_key_of(owner, mname))
+    val trn = a.tables.members.from_trait.get(member_key_of(owner, mname))
 
-    if tr.is_none() then None else call_blanket_clash(a, t, tr.unwrap())
+    if trn.is_none() then return None
+
+    for row in impls_of(a, trn.unwrap(), owner)
+        val clash = call_blanket_clash(a, t, supplied_bound(a, row, trn.unwrap(), t, targs))
+
+        if clash.is_some() then return clash
+
+    None
 end member_blanket_clash
 
 // The pack form's arguments: `(..A)` read off the parameter tuple, `R` off the result.
@@ -478,14 +512,14 @@ narrowed_member(a: &Analysis, t: Type, mname: string) -> Option[Type] = t match
     _ -> None
 
 // The same for a trait: the nearest narrowed type's implementation of the bound, with the arguments
-// it is filed under.
-private narrowed_impl(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)] = t match
+// it is filed under, and the key.
+private narrowed_impl(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], TraitImpl)] = t match
     Constrained(d) -> d.base match
         Constrained(_) ->
             val own = member_owner(d.base)
             val here = impl_at(a, tr, own.0, d.base, own.1)
 
-            if here.is_some() then Some((own.1, here.unwrap())) else narrowed_impl(a, tr, d.base)
+            if here.is_some() then Some((own.0, own.1, here.unwrap())) else narrowed_impl(a, tr, d.base)
         _ -> None
     _ -> None
 
@@ -1685,10 +1719,17 @@ end erased_satisfies
 // case where two answers exist, and the order is the type's own key before the shape's before a
 // blanket's, which is "written-out beats a parameter" read as a sequence of lookups.
 impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
+    val found = impl_found(a, tr, t)
+
+    if found.is_some() then Some((found.unwrap().1, found.unwrap().2)) else None
+
+// The same, with the key the block is filed under: two blocks over the call family at different trait
+// arguments are filed under two keys, and the member a `&Tr` table points at is the found key's.
+impl_found(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], TraitImpl)]
     val own = member_owner(t)
     val here = impl_at(a, tr, own.0, t, own.1)
 
-    if here.is_some() then return Some((own.1, here.unwrap()))
+    if here.is_some() then return Some((own.0, own.1, here.unwrap()))
 
     val narrowed = narrowed_impl(a, tr, t)
 
@@ -1699,7 +1740,7 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
     for s in shapes
         val found = impl_at(a, tr, s.0, t, s.1)
 
-        if found.is_some() then return Some((s.1, found.unwrap()))
+        if found.is_some() then return Some((s.0, s.1, found.unwrap()))
 
     val blankets = blanket_owners(a, t)
 
@@ -1707,7 +1748,7 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
         val b = blankets[i]
         val found = impl_at(a, tr, b.0, t, b.1)
 
-        if found.is_some() then return Some((b.1, found.unwrap()))
+        if found.is_some() then return Some((b.0, b.1, found.unwrap()))
 
     // The last link of a subtype's chain is its scalar, and a block written for that scalar alone --
     // `impl Debug for f64` -- is the subtype's too, as a family's blanket is an integer subtype's.
@@ -1718,10 +1759,10 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
         val base = member_owner(root.unwrap())
         val found = impl_at(a, tr, base.0, t, base.1)
 
-        if found.is_some() then return Some((base.1, found.unwrap()))
+        if found.is_some() then return Some((base.0, base.1, found.unwrap()))
 
     None
-end impl_key
+end impl_found
 
 // The nearest type along a subtype's chain whose own block implements the bound -- a subtype it
 // narrows, or the scalar at the root (`impl Display for f64`) -- which is what a block written for the
