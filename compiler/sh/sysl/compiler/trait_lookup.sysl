@@ -1117,7 +1117,39 @@ assoc_disagreement(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Type, Op
 end assoc_disagreement
 
 private implements_bound(a: &Analysis, tr: Bound, t: Type) -> bool =
-    implements_as_written(a, tr, t) || (!a.assumed.is_empty() && assumed_promises(a, tr, t))
+    if fn_is_pack_call(tr.name) then meets_call_family(a, tr, t)
+    else implements_as_written(a, tr, t) || (!a.assumed.is_empty() && assumed_promises(a, tr, t))
+
+// **`Fn(..A) -> R` is met by a type implementing the call trait of some arity**: a closure, a named
+// function, a `&Fn` object, a type with its own `impl FnN`, or a parameter bounded by one of those or by
+// the family itself. Where the bound's arguments are settled, the callable's parameters must be the
+// pack's types and its result the bound's.
+meets_call_family(a: &Analysis, tr: Bound, t: Type) -> bool
+    receiver_type(t) match
+        Abstract(_, bounds) ->
+            for item in bounds
+                if fn_is_pack_call(item.name) then return tr.args.len() != 2 || item.args.len() != 2 ||
+                    (type_eq(tr.args[0], item.args[0]) && type_eq(tr.args[1], item.args[1]))
+        _ -> ()
+
+    val found = callable_of(a, t)
+
+    if found.is_none() then return false
+
+    val parts = fn_parts(found.unwrap().name, found.unwrap().args)
+
+    if parts.is_none() then return false
+    if tr.args.len() != 2 then return true
+
+    val taken = Struct(registered_tuple(a, parts.unwrap().0))
+
+    family_part_agrees(tr.args[0], taken) && family_part_agrees(tr.args[1], parts.unwrap().1)
+end meets_call_family
+
+// A part of the family bound against the callable's own, where the part is settled: a stand-in still
+// open at a definition says nothing against it.
+private family_part_agrees(want: Type, got: Type) -> bool =
+    want == Unknown || got == Unknown || mentions_abstract(want) || type_eq(want, got)
 
 // Whether the body being read may take the bound as given of a type that does not say so itself: a
 // conditional member's own condition, inside its body (`Analysis.assumed`).

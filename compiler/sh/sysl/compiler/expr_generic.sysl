@@ -1664,6 +1664,22 @@ private stated_parameters(cx: &Analyzer, scope: Scope, e: Expr, ptype: TypeRef, 
 
     if refused then return
 
+    // A callable standing at the family bound states the whole pack, or none of it.
+    if fn_is_pack_call(shape.unwrap().0)
+        for t in stated
+            if t == Unknown then return
+
+        // An empty list states the empty pack only where it is a closure's own `()`.
+        val says = !stated.is_empty() || (*written_arg(e).kind match
+            Lambda(_, _, implicit) -> !implicit
+            _ -> false)
+
+        if says then
+            unify(cx.an, scope, taken[0], Struct(registered_tuple(cx.an, stated)), tparams, sub)
+
+        return
+    end if
+
     for i in 0..<stated.len()
         if i < taken.len() && stated[i] != Unknown then
             unify(cx.an, scope, taken[i], stated[i], tparams, sub)
@@ -2032,10 +2048,26 @@ private held_want(cx: &Analyzer, scope: Scope, ptype: TypeRef, tparams: Buf[stri
         // result nothing here knows is the ordinary case rather than a difficulty.
         if !any_ref_mentions(shape.unwrap().1, unsolved)
             var args: Buf[Type] = buf()
+            var key = shape.unwrap().0
             val taken = split_kept(shape.unwrap().1)
 
-            for i in 0..<taken.0.len()
-                args.push(resolve_type(cx.an, scope, taken.0[i], sub))
+            // **Once the pack is settled the family is one call trait**: the arity the pack has.
+            if fn_is_pack_call(key)
+                val parts = resolve_type(cx.an, scope, taken.0[0], sub) match
+                    Struct(d) -> d.targs
+                    _ -> buf()
+                val one = lookup_trait_key(cx.an, scope, fn_base(parts.len()))
+
+                if one.is_none() then return None
+
+                key = one.unwrap()
+
+                for t in parts
+                    args.push(t)
+            else
+                for i in 0..<taken.0.len()
+                    args.push(resolve_type(cx.an, scope, taken.0[i], sub))
+            end if
 
             var yields = Unknown
 
@@ -2043,7 +2075,7 @@ private held_want(cx: &Analyzer, scope: Scope, ptype: TypeRef, tparams: Buf[stri
                 yields = resolve_type(cx.an, scope, shape.unwrap().2.unwrap(), sub)
 
             args.push(yields)
-            return Some(Trait(shape.unwrap().0, args, taken.1))
+            return Some(Trait(key, args, taken.1))
         end if
 
     if ref_mentions(ptype, unsolved_names(tparams, sub)) then return None
@@ -2201,6 +2233,15 @@ end call_shape
 private applied_call_shape(cx: &Analyzer, scope: Scope,
                            name: string, args: Buf[TypeRef]) -> Option[(string, Buf[TypeRef],
                                                                         Option[TypeRef])]
+    // The family bound takes its parameters as the one tuple `(..A)`; which call trait a closure
+    // standing at it is read against waits for the pack (`held_want`).
+    if fn_is_pack_call(name) && args.len() == 2
+        var whole: Buf[TypeRef] = buf()
+
+        whole.push(args[0])
+        return Some((FnPackBound, whole, Some(args[1])))
+    end if
+
     if !fn_is_call(name) then return None
 
     val key = lookup_trait_key(cx.an, scope, name)
