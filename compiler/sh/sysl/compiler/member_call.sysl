@@ -210,12 +210,9 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
     if !cx.an.assumed.is_empty() && assumed_member(cx, ty, name) then
         return Some(call_bound_associated(cx, span, ty, name, assumed_bounds(cx.an, ty), args, targs))
 
-    // **`Colour.try(n)` is the checked cast that answers rather than traps**, which is what a
-    // program reading a number off a wire wants: `Colour(n)` is the same conversion and stops the
-    // program where the value is not a discriminant.
-    //
-    // It is asked **before** the variant and the member, so an enum's `try` is this form whatever
-    // else the enum declares -- which is what makes the spelling mean one thing on every enum.
+    // **`Colour.try(n)` is the library's** (`impl[E: SimpleEnum] FromRepr for E`); what is asked here
+    // is the two things the library cannot say: a data enum is refused in the words every enum
+    // conversion uses, and a bitfield's enum field is read unchecked.
     if name == "try"
         val tried = enum_try(cx, span, ty, args)
 
@@ -4593,23 +4590,15 @@ private enum_try(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option
         return Some(bad_expr(span))
     end if
 
-    if args.len() != 1
-        cx.fault(span, s"'${qualified_name(d.base)}' takes exactly one integer argument")
-        return Some(bad_expr(span))
-    end if
+    // Everything else is the library's `impl[E: SimpleEnum] FromRepr for E`, but for one operand: an
+    // enum field of a bitfield struct, whose bits were put there by hardware or a cast, is taken as it
+    // is, and asking whether they are a variant is the fallible read of it. Only a field path is
+    // asked, so reading it here and again in the library's call has nothing to rewind.
+    if args.len() != 1 || !field_path(args[0]) then return None
 
-    val t = type_expr(cx, args[0], Some(d.underlying))
+    val t = type_expr(cx, args[0], None)
 
-    // Besides an integer, an enum field of a bitfield struct is taken as it is: its bits were put
-    // there by hardware or a cast, and asking whether they are a variant is the fallible read of it.
-    if !unchecked_enum_field(t, ty)
-        repr(texpr_type(t)) match
-            Integer(_, _, _, _) -> ()
-            _ ->
-                cx.fault(span, s"'${qualified_name(d.base)}' converts an integer, but the value has " +
-                         s"type ${type_show(texpr_type(t))}" + enum_try_hint(texpr_type(t), ty))
-                return Some(bad_expr(span))
-    end if
+    if !unchecked_enum_field(t, ty) then return None
 
     var targs: Buf[Type] = buf()
 
@@ -4628,14 +4617,12 @@ private enum_try(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option
         _ -> Some(bad_expr(span))
 end enum_try
 
-// A value of the enum's own type handed to `try` is one already held to its variants -- except a
-// bitfield's enum field, which is the one `try` takes -- so the refusal says which that is.
-private enum_try_hint(found: Type, en: Type) -> string
-    if repr(found) != repr(en) then return ""
-
-    " — a value of the enum is already one of its variants; only an enum field of a '@packed' " +
-        "bitfield struct, whose bits nothing has checked, is taken as it is"
-end enum_try_hint
+// Whether an operand is a name or a chain of field reads off one, the shape a bitfield's field is
+// reached by, and one whose reading registers nothing.
+private field_path(e: Expr) -> bool = *e.kind match
+    Ident(_) -> true
+    Field(receiver, _, _) -> field_path(receiver)
+    _ -> false
 
 // Everything about a weak reference is behind `get()`, including whether there still is one.
 private weak_get(cx: &Analyzer, span: Span, receiver: TExpr, inner: Type, name: string,
