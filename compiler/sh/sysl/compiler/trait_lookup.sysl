@@ -181,16 +181,20 @@ shape_owners(t: Type) -> Buf[(string, Buf[Type])]
             else if d.base == TaskBase && d.targs.len() == 1
                 // Every task, whatever it ends with: `impl[T] Tr for Task[T]`.
                 out.push((TaskShape, d.targs))
-        // **Every raw pointer shares one shape**, `*T`, whatever it may be written through and
-        // whether it may be null -- for the reason both slice views share `[]`: a block written for
-        // every pointer is written against what a pointer is, an address of a `T`. A pointer to a
-        // trait is an object, which has forgotten its `T`, so it has no shape.
-        Ptr(inner, _, _) ->
+        // **A raw pointer's shape keeps whether it may be written through**, unlike a slice's: a
+        // block's members hand pointers back (`nonnull`), and one written for `*T` hands back a
+        // pointer that writes. So `*T` covers the pointers that may be written through, and
+        // `*const T` covers every pointer, a writable one second -- reading through it is always
+        // allowed, and a block for `*T` beside it is the more specific. Whether it may be null is
+        // not part of the shape: a non-null pointer is a pointer that happens to be checked. A
+        // pointer to a trait is an object, which has forgotten its `T`, so it has no shape.
+        Ptr(inner, read_only, _) ->
             if !is_trait(*inner)
                 var pointee: Buf[Type] = buf()
 
                 pointee.push(*inner)
-                out.push((PtrShape, pointee))
+                if !read_only then out.push((PtrShape, pointee))
+                out.push((ConstPtrShape, pointee))
             end if
         // Every weak reference, `weak T`, handing back what it would hand out.
         Weak(inner) ->
@@ -462,6 +466,9 @@ builtin_member(t: Type, name: string) -> bool = t match
 // answer to the vector's own methods, which are reached before any table is asked.
 builtin_shape_member(head: string, name: string) -> bool
     if head.starts_with(VectorShape) then return name == "len" || is_vector_method(name)
+    // A weak reference's `get` is how its target is reached, and a member of that name would stand
+    // between every weak and its target.
+    if head == WeakShape then return name == "get"
     if name != "len" then return false
 
     val b = head.bytes

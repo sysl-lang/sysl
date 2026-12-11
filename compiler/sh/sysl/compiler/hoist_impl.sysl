@@ -1442,6 +1442,8 @@ private structural_target(a: &Analysis, scope: Scope, span: Span, block: ImplDec
         symbol = shape_symbol(ty, shape)
     else if fixed_lane_count(a, scope, span, block)
         symbol = shape_symbol(ty, shape)
+    else if non_null_shape(a, scope, span, ty)
+        symbol = shape_symbol(ty, shape)
     else
         order = shape_args(a, scope, span, block, ty, shape)
         symbol = shape_symbol(ty, shape)
@@ -1598,6 +1600,16 @@ private fixed_lane_count(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
         _ -> false
 end fixed_lane_count
 
+// **Whether a pointer may be null is not part of its shape**, so a block written for every
+// `*nonnull T` would be reached by every `*T`, null ones included, with a `self` that says it is
+// not null. The block is written over `*T` or `*const T`, and asks `nonnull()` where it needs to.
+private non_null_shape(a: &Analysis, scope: Scope, span: Span, ty: Type) -> bool = ty match
+    Ptr(_, _, true) ->
+        a.fault(scope, span, s"'${type_show(ty)}' is not a shape of its own — a block for every " +
+                "pointer is written over '*T' or '*const T', which a null pointer reaches too")
+        true
+    _ -> false
+
 // The shapes a block for a type written out in full overlaps closely enough to need `override`
 // beside: the type's most specific shape, and for an array also every array of its element -- the
 // two shapes of an array that each drop one argument.
@@ -1608,6 +1620,8 @@ private nearest_shapes(ty: Type, head: string) -> Buf[string]
 
     ty match
         Array(_, elem, _) -> if elements_shape(*elem) != head then out.push(elements_shape(*elem))
+        // A writable pointer is covered by both pointer shapes, `*T` first.
+        Ptr(_, false, _) -> if head == PtrShape then out.push(ConstPtrShape)
         _ -> ()
 
     out
@@ -1723,7 +1737,7 @@ private shape_symbol(ty: Type, shape: string) -> string = ty match
         else if shape == PackShape then "tuple"
         else s"tuple${d.targs.len()}"
     Vector(_, lane, _) -> if shape == VectorShape then "vec" else s"vecs.${mangle(*lane)}"
-    Ptr(_, _, _) -> "ptr"
+    Ptr(_, _, _) -> if shape == ConstPtrShape then "cptr" else "ptr"
     Weak(_) -> "weak"
     _ -> "tuple"
 

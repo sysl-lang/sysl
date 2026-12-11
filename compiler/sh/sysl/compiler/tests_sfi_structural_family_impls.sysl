@@ -1,0 +1,314 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+
+// An `impl` whose subject is every type of a structural family (`reference/traits.md § A raw
+// pointer, a weak reference, a task`): every raw pointer `*T`, every read-only one `*const T`,
+// every weak reference `weak T`, every task `Task[T]`, and unit. Each is filed under a shape the way a
+// slice's block is, so it is reached by a call, met by a bound, and made real per receiver.
+//
+// Axes: the family; how the member is reached (a call, a bound `[T: Tr]`, a generic body); the
+// pointer's write licence (`*T`, `*const T`, `*nonnull T`) and what a member hands back; the receiver
+// mode (`self`, `*self`); a block for the shape beside one for a type written out; a pointee with a
+// member of the same name; an associated type; the refusals (`&T`, an object behind a pointer, a
+// non-null shape, a weak's `get`). Skipped: a task's member reading `self` -- nothing but `await`
+// reads a task, and a member awaiting its receiver is an `async` member, which is not this item.
+
+private sfi_ran(src: string) -> string = xvr_ran([("main.sysl", src)])
+
+private sfi_said(src: string) -> string = xvr_ir([("main.sysl", src)])
+
+private sfi_refused(src: string, part: string)
+    val e = sfi_said(src)
+
+    assert(e.contains(part), s"expected '$part', got: $e")
+
+private val SfiTag = "trait Tag\n    tag(self) -> string\n\nstruct P\n    v: int\n\n"
+
+@test("sfi: each family's block is called, meets a bound, and is reached from a generic body")
+sfi_each_family()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(SfiTag + raw"""
+        impl Tag for ()
+            tag(self) -> string = "unit"
+        impl[T] Tag for *T
+            tag(self) -> string = "ptr"
+        impl[T] Tag for weak T
+            tag(self) -> string = "weak"
+        impl[T] Tag for Task[T]
+            tag(self) -> string = "task"
+
+        named[T: Tag](x: T) -> string = x.tag()
+        twice[T: Tag](x: T) -> string = s"${named(x)}+${x.tag()}"
+
+        async seven() -> int = 7
+
+        main()
+            var p = P(1)
+            val q: *P = &p
+            val r: &P = P(2)
+            val w: weak P = r
+            val t = seven()
+            println(q.tag(), w.tag(), ().tag(), t.tag())
+            println(named(q), named(w), named(()), named(t))
+            println(twice(q), twice(w))
+        """), "ptr weak unit task\nptr weak unit task\nptr+ptr weak+weak\n")
+
+@test("sfi: a pointer's member is handed the pointer itself, by value and through '*self'")
+sfi_pointer_self()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(raw"""
+        trait Addr
+            addr(self) -> usize
+            forget(*self)
+
+        struct P
+            v: int
+
+        impl[T] Addr for *T
+            addr(self) -> usize = usize(self)
+            forget(*self)
+                *self = null
+
+        main()
+            var p = P(1)
+            var q: *P = &p
+            println(q.addr() == usize(q))
+            q.forget()
+            println(q.nonnull().is_none())
+        """), "true\ntrue\n")
+
+// The write licence is part of the shape: `*T` covers the pointers that may be written through, and
+// `*const T` covers every pointer, a writable one second. So a block hands back a pointer with the
+// licence of the one it was called on.
+@test("sfi: '*T' and '*const T' blocks answer with the receiver's own licence")
+sfi_licence_survives()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(raw"""
+        trait Again
+            type Out
+            again(self) -> Self::Out
+
+        struct P
+            v: int
+
+        impl[T] Again for *T
+            type Out = *nonnull T
+            again(self) -> *nonnull T = self.nonnull().unwrap()
+
+        impl[T] Again for *const T
+            type Out = *const nonnull T
+            again(self) -> *const nonnull T = self.nonnull().unwrap()
+
+        main()
+            var p = P(1)
+            val w: *P = &p
+            val r: *const P = &p
+            val a: *nonnull P = w.again()
+            val b: *const nonnull P = r.again()
+            a.v = 5
+            println(b.v)
+        """), "5\n")
+
+@test("sfi: what a '*const T' block hands back may not be written through")
+sfi_const_answer_is_read_only()
+    if xvr_no_library() then return
+
+    sfi_refused(raw"""
+        trait Again
+            type Out
+            again(self) -> Self::Out
+
+        struct P
+            v: int
+
+        impl[T] Again for *const T
+            type Out = *const nonnull T
+            again(self) -> *const nonnull T = self.nonnull().unwrap()
+
+        main()
+            var p = P(1)
+            val w: *P = &p
+            val b = w.again()
+            b.v = 5
+        """, "this is reached through a '*const nonnull P', which may be read and not written")
+
+@test("sfi: a '*const T' block covers every pointer, writable and non-null ones included")
+sfi_const_covers_every_pointer()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(SfiTag + raw"""
+        impl[T] Tag for *const T
+            tag(self) -> string = "any"
+
+        named[T: Tag](x: T) -> string = x.tag()
+
+        main()
+            var p = P(1)
+            val w: *P = &p
+            val r: *const P = &p
+            val n: *nonnull P = w.nonnull().unwrap()
+            println(w.tag(), r.tag(), n.tag(), named(w), named(r), named(n))
+        """), "any any any any any any\n")
+
+@test("sfi: a '*T' block does not cover a read-only pointer")
+sfi_writable_block_skips_read_only()
+    if xvr_no_library() then return
+
+    sfi_refused(SfiTag + raw"""
+        impl[T] Tag for *T
+            tag(self) -> string = "w"
+
+        named[T: Tag](x: T) -> string = x.tag()
+
+        main()
+            var p = P(1)
+            val r: *const P = &p
+            println(named(r))
+        """, "Tag")
+
+@test("sfi: a '*T' block beside a '*const T' one is the more specific")
+sfi_writable_block_wins()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(SfiTag + raw"""
+        impl[T] Tag for *T
+            tag(self) -> string = "w"
+        impl[T] Tag for *const T
+            tag(self) -> string = "r"
+
+        main()
+            var p = P(1)
+            val w: *P = &p
+            val r: *const P = &p
+            println(w.tag(), r.tag())
+        """), "w r\n")
+
+// A call through a pointer reaches the pointee's member first, as it always has, so a `(*self)` body
+// calling `self.tag()` means its own type's member and not the pointer's. The same holds of an
+// associated type.
+@test("sfi: the pointee's member of the same name wins over the pointer's own")
+sfi_pointee_wins()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(raw"""
+        trait Tag
+            type Out
+            tag(self) -> Self::Out
+
+        struct P
+            v: int
+
+        impl Tag for P
+            type Out = int
+            tag(self) -> int = self.v
+
+        impl[T] Tag for *T
+            type Out = string
+            tag(self) -> string = "ptr"
+
+        main()
+            var p = P(4)
+            val q: *P = &p
+            val n: int = q.tag()
+            println(n)
+        """), "4\n")
+
+@test("sfi: a written-out pointer beside every pointer's block needs 'override'")
+sfi_written_out_needs_override()
+    if xvr_no_library() then return
+
+    sfi_refused(SfiTag + raw"""
+        impl[T] Tag for *T
+            tag(self) -> string = "every"
+        impl Tag for *P
+            tag(self) -> string = "mine"
+        """, "every pointer that may be written through already implements 'Tag', so '*P' has an " +
+        "implementation and cannot be given a second one")
+
+@test("sfi: with 'override' the written-out pointer's own block answers for it")
+sfi_written_out_override()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(SfiTag + raw"""
+        impl[T] Tag for *T
+            tag(self) -> string = "every"
+        override impl Tag for *P
+            tag(self) -> string = "mine"
+
+        main()
+            var p = P(1)
+            var x = 2
+            val q: *P = &p
+            val i: *int = &x
+            println(q.tag(), i.tag())
+        """), "mine every\n")
+
+@test("sfi: a written-out pointer beside every read-only pointer's block needs 'override' too")
+sfi_written_out_beside_const()
+    if xvr_no_library() then return
+
+    sfi_refused(SfiTag + raw"""
+        impl[T] Tag for *const T
+            tag(self) -> string = "every"
+        impl Tag for *P
+            tag(self) -> string = "mine"
+        """, "every pointer already implements 'Tag'")
+
+@test("sfi: a crate's own trait over every pointer, used in a generic body")
+sfi_own_trait_generic_body()
+    if xvr_no_library() then return
+
+    assert_eq(sfi_ran(raw"""
+        trait Present
+            present(self) -> bool
+
+        impl[T] Present for *const T
+            present(self) -> bool = self.nonnull().is_some()
+
+        count[T: Present](xs: []T) -> int
+            var n = 0
+            for x in xs
+                if x.present() then n += 1
+            n
+
+        main()
+            var a = 1
+            var b = 2
+            var ps: [3]*int = [&a, null, &b]
+            println(count(ps[..]))
+        """), "2\n")
+
+@test("sfi: a weak reference's block may not declare 'get'")
+sfi_weak_get_stays()
+    if xvr_no_library() then return
+
+    sfi_refused(raw"""
+        trait Getter
+            get(self) -> int
+
+        impl[T] Getter for weak T
+            get(self) -> int = 0
+        """, "'get' is a member the compiler provides for every weak reference — a member of this name " +
+        "would hide it")
+
+@test("sfi: a block for every non-null pointer is refused")
+sfi_non_null_shape_refused()
+    if xvr_no_library() then return
+
+    sfi_refused(SfiTag + "impl[T] Tag for *nonnull T\n    tag(self) -> string = \"n\"\n",
+                "'*nonnull T' is not a shape of its own — a block for every pointer is written over " +
+                "'*T' or '*const T', which a null pointer reaches too")
+
+@test("sfi: a counted reference is still a mode, and a pointer to an object still an object")
+sfi_ref_and_object_refused()
+    if xvr_no_library() then return
+
+    sfi_refused(SfiTag + "impl[T] Tag for &T\n    tag(self) -> string = \"r\"\n",
+                "'&T' is a way of holding a T rather than a type of its own")
+    sfi_refused(SfiTag + "impl Tag for *Tag\n    tag(self) -> string = \"o\"\n",
+                "has forgotten which type it holds")

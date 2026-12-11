@@ -679,9 +679,18 @@ assoc_type(a: &Analysis, scope: Scope, span: Span, subject: Type, member: string
             // **A reference has no associated types of its own**, so a projection off one is its
             // referent's -- which is what a bound met through the reference promised the body
             // (`referent_satisfies`): `I::Item` at `I = *Cursor` is the cursor's `Item`.
+            //
+            // **A raw pointer's own block answers where its referent has none** -- the rule a member
+            // call through it follows (`impl[T] Tr for *T` declaring `type Out`).
             val through = bound_referent(subject)
 
-            if through.is_some() then return assoc_type(a, scope, span, through.unwrap(), member)
+            if through.is_some()
+                val own = pointer_own_assoc(a, subject, through.unwrap(), member)
+
+                if own.is_some() then return own.unwrap()
+
+                return assoc_type(a, scope, span, through.unwrap(), member)
+            end if
 
             concrete_assoc(a, subject, member) match
                 Ok(t) -> t
@@ -708,12 +717,32 @@ assoc_type_opt(a: &Analysis, subject: Type, member: string) -> Option[Type]
         _ ->
             val through = bound_referent(subject)
 
-            if through.is_some() then return assoc_type_opt(a, through.unwrap(), member)
+            if through.is_some()
+                val own = pointer_own_assoc(a, subject, through.unwrap(), member)
+
+                if own.is_some() then return own
+
+                return assoc_type_opt(a, through.unwrap(), member)
+            end if
 
             concrete_assoc(a, subject, member) match
                 Ok(t) -> Some(t)
                 Err(_) -> None
 end assoc_type_opt
+
+// A raw pointer's own associated type, where a block for its type or its shape declares one and the
+// pointee it would otherwise be read through has none. A reference (`&T`) is a mode and has none.
+private pointer_own_assoc(a: &Analysis, subject: Type, referent: Type, member: string) -> Option[Type]
+    subject match
+        Ptr(_, _, _) -> ()
+        _ -> return None
+
+    if assoc_type_opt(a, referent, member).is_some() then return None
+
+    concrete_assoc(a, subject, member) match
+        Ok(t) -> Some(t)
+        Err(_) -> None
+end pointer_own_assoc
 
 // -- what a value can be called through -----------------------------------------------------------
 

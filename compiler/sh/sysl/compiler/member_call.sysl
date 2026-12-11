@@ -1422,8 +1422,6 @@ private assumed_member(cx: &Analyzer, rty: Type, name: string) -> bool
     !given.is_empty() && bound_member(cx.an, rty, given, name).is_some()
 end assumed_member
 
-// Whether a member of that name is the type's own -- declared for it, supplied by a trait it
-// implements, or promised by a bound -- which then wins over the one every value has.
 // Whether a call on a raw pointer is for a member of the pointer itself: one some block gives the
 // pointer's type or its shape, where the pointee it would otherwise reach through has none.
 private pointer_own_member(cx: &Analyzer, held: Type, rty: Type, name: string) -> bool = held match
@@ -1432,6 +1430,8 @@ private pointer_own_member(cx: &Analyzer, held: Type, rty: Type, name: string) -
         !owns_member(cx, rty, name)
     _ -> false
 
+// Whether a member of that name is the type's own -- declared for it, supplied by a trait it
+// implements, or promised by a bound -- which then wins over the one every value has.
 private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
     Abstract(_, bounds) -> licensed_member(cx, rty, bounds, name).is_some()
     Trait(_, _, _) -> unslotted_member(cx, rty, name)
@@ -2329,12 +2329,32 @@ private as_read_only(tr: TExpr, want: Type) -> TExpr
         _ -> tr
 end as_read_only
 
+// Whether a member's `self`, declared at `wanted`, is the raw pointer `got` itself rather than what
+// it points at.
+private pointer_self(wanted: Type, got: Type) -> bool = wanted match
+    Ptr(_, _, _) -> got match
+        Ptr(_, _, _) -> true
+        _ -> false
+    _ -> false
+
+// The type a `*self` receiver is matched on: a pointer whose member takes `*self` at the pointer
+// (`self: **T`) is a place like any other value, so it reads as no pointer at all.
+private pointer_receiver_held(wanted: Type, got: Type) -> Type = wanted match
+    Ptr(inner, _, _) -> if pointer_self(*inner, got) then Unknown else got
+    _ -> got
+
 build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
                        member: string, relocates: bool = false, wanted: Type = Unknown) -> TExpr = mode match
     // A by-value receiver is a **copy**, made by the caller, so calling one needs the layout exactly
     // as building the value does: without the refusal an opaque type's `self` methods would copy the
     // fields as they stood when the caller was compiled. `*self` and `&self` need no shape.
+    //
+    // **A member of the pointer itself** (`impl[T] Tr for *T`) is handed the pointer, not what it
+    // points at: its `self` was declared at the pointer, so the pointer is the value it copies, and a
+    // `*self` one is handed the address of the pointer.
     ByValue ->
+        if pointer_self(wanted, texpr_type(tr)) then return tr
+
         val value = texpr_type(tr) match
             Struct(_) -> tr
             Enum(_) -> tr
@@ -2343,7 +2363,7 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
         if !value_layout_known(cx, span, texpr_type(value)) then return bad_expr(span)
 
         value
-    ByPtr -> texpr_type(tr) match
+    ByPtr -> pointer_receiver_held(wanted, texpr_type(tr)) match
         // A `*self` method is a licence to write, so a `*const T` is no receiver for one: the
         // pointer is handed over as it is, and a read-only one would be written through.
         Ptr(_, read_only, _) ->
