@@ -2070,6 +2070,54 @@ past the frame ([closures](/reference/expressions/#a-closure-handed-on-as-a-fn-i
 on the heap otherwise — and dispatched through a table. Both accept the
 same closures; they differ in what the call costs and in what the declaration compiles to.
 
+**The shape may be written as the bound itself**, `[F: Fn(A, B) -> R]`, wherever a bound may be — in
+the list, after `where`, joined to others with `+`. It is the call trait of that arity, `Fn0` to
+`Fn4` in the library, so `F: Fn(int) -> int` and `F: Fn1[int, int]` are one bound; the `+` after the
+arrow's result belongs to the bound list. A closure, a capturing closure, a named function, a
+counted `&Fn(…)` object and a type of your own implementing the call trait all meet it, and a call
+through `F` is a direct call to the callable's own `call`, monomorphized as the bare arrow's is.
+Written this way the callable's type has a name, so a second parameter or the result may use it,
+and a bound callable may take another.
+
+```sysl
+apply[F: Fn(int) -> int](f: F, x: int) -> int = f(x)
+outer[G: Fn(int) -> int, F: Fn(G) -> int](f: F, g: G) -> int = f(g)
+pick[R, F](f: F) -> R where F: Fn() -> R = f()
+
+struct Scale derives Display
+    k: int
+
+impl Fn1[int, int] for Scale
+    call(*self, a: int) -> int = a * self.k
+
+shown[F: Fn(int) -> int + Display](f: F, x: int) -> string = s"$f gives ${f(x)}"
+
+double(n: int) -> int = n * 2
+val k = 100
+val boxed: &Fn(int) -> int = n -> n * 3
+
+println(apply(n -> n + k, 1), apply(double, 5), apply(boxed, 5))
+println(outer(g -> g(4), n -> n * 10), pick(() -> "one"))
+println(shown(Scale(3), 5))
+```
+
+```output
+101 10 15
+40 one
+Scale(3) gives 15
+```
+
+**A callable takes up to four parameters**, the widest call trait the library declares, and a wider
+shape is refused where it is written, as a bound or as a type:
+
+```sysl
+five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+```
+
+```error
+a callable takes up to 4 parameters and this one takes 5
+```
+
 **Parentheses before the arrow are its parameter list**, whatever its length: `(string) -> usize`
 is the same type as `string -> usize`, `() -> T` takes nothing, and `((int, int)) -> int` takes one
 tuple. Only the arrow makes them a list — `(string)` with none after it is a type in parentheses,

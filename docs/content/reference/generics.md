@@ -1072,6 +1072,7 @@ bound position, since it stands between trait names rather than values.
 | `[X: Sink[int]]` | the body's `x.put(…)` takes an `int` |
 | `[X: Into[Y], Y]` | and `Y` is solved at the call |
 | `[X: Into[Y], Y: Display]` | a body that may also print what the conversion yields |
+| `[F: Fn(int) -> R, R]` | a callable of that shape, called as `f(x)` ([function types](/reference/types/#function-types)) |
 
 The arguments are ordinary types, so one may name another parameter of the same declaration, and
 what a body may do with that parameter is what *its* bounds allow. Inference does not run backwards

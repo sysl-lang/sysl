@@ -1,0 +1,200 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.split
+
+// A callable's shape written as a bound, `[F: Fn(A, B) -> R]` (`reference/types.md § Function
+// types`, `reference/generics.md § A bound is a trait`). It is the call trait of its arity, `Fn0` to
+// `Fn4`, which is the bound a bare-arrow parameter is shorthand for, so every callable that may be
+// handed to a bare arrow meets it: a closure, a capturing closure, a named function, a counted
+// `&Fn` object, and a type of one's own implementing the call trait. A call through `F` is
+// monomorphized.
+//
+// The axes: what meets it (closure, capture, named function, `&Fn`, a user type); where it is
+// written (in the list, after `where`, beside other bounds with `+`, nested in another bound's
+// parameter); the arity (0, 4, and 5 past the limit); what is refused (arity, result); what the
+// call costs (the IR). Not here: a pack, `Fn(..A) -> R`, which is a separate item.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+// What a program printed, or what the build had to say about it.
+private fnb_ran(text: string) -> string
+    val root = make_temp_dir("sysl-fnb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fnb_ran
+
+// The program builds, runs and prints exactly this.
+private fnb_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    assert_eq(fnb_ran(text), want)
+
+// The build is refused, and what it said. Empty without the library.
+private fnb_refused(text: string) -> string
+    if xvr_no_library() then return ""
+
+    val root = make_temp_dir("sysl-fnb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val made = build_native_program(root, None, None, DefaultOptimization, Some(s"$root/built"))
+
+    remove_dir_all(root).unwrap_or(())
+
+    made match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            assert(false, "the program was accepted")
+            ""
+end fnb_refused
+
+// The whole lowered program, which has to have been accepted. Empty without the library.
+private fnb_ir(text: string) -> string
+    if xvr_no_library() then return ""
+
+    val root = make_temp_dir("sysl-fnb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val made = emit_llvm_text(root, None)
+
+    remove_dir_all(root).unwrap_or(())
+
+    made match
+        Err(why) ->
+            assert(false, failure_text(why))
+            ""
+        Ok(emitted) ->
+            assert(emitted.report.is_empty(), analysis_report(emitted.report))
+            emitted.text
+end fnb_ir
+
+// The function every case of the first group calls.
+private fnb_apply() -> string = "apply[F: Fn(int) -> int](f: F, x: int) -> int = f(x)\n"
+
+// -- what meets the bound -------------------------------------------------------------------------
+
+@test("a closure meets a callable's shape written as a bound")
+fnb_a_closure_meets_it() = fnb_prints(fnb_apply() + "println(apply(n -> n + 1, 1))", "2\n")
+
+@test("and so does a named function")
+fnb_a_named_function_meets_it() =
+    fnb_prints(fnb_apply() + "double(n: int) -> int = n * 2\nprintln(apply(double, 5))", "10\n")
+
+// The capture is of a `var` the closure must see the latest value of.
+@test("and a closure capturing a variable")
+fnb_a_capturing_closure_meets_it() =
+    fnb_prints(fnb_apply() + "var k = 100\nk += 1\nprintln(apply(n -> n + k, 1))", "102\n")
+
+// A counted object implements the call trait it names, so it is the type argument.
+@test("and a counted callable object")
+fnb_a_counted_object_meets_it() =
+    fnb_prints(fnb_apply() + "val o: &Fn(int) -> int = n -> n * 3\nprintln(apply(o, 5))", "15\n")
+
+// What a bound is, is the trait: a type of one's own implementing `Fn1` meets it, and the `+` after
+// the arrow's result is the bound list's, not part of the result type.
+@test("and a type of one's own implementing the call trait, beside another bound joined with +")
+fnb_a_user_type_with_a_second_bound() =
+    fnb_prints(raw"""
+        struct Scale derives Display
+            k: int
+        impl Fn1[int, int] for Scale
+            call(*self, a: int) -> int = a * self.k
+        shown[F: Fn(int) -> int + Display](f: F, x: int) -> string = s"$f gives ${f(x)}"
+        println(shown(Scale(3), 5))
+        """, "Scale(3) gives 15\n")
+
+// The second bound is checked as well as the first: a closure has no `Display`.
+@test("and the bound after the + is still required")
+fnb_the_second_bound_is_required() =
+    assert(fnb_refused("shown[F: Fn(int) -> int + Display](f: F, x: int) -> string = s\"$f ${f(x)}\"\n" +
+                       "println(shown(n -> n, 1))")
+               .contains("'shown' requires its type parameter 'F' to implement 'Display', but a closure does not"))
+
+// -- where it is written --------------------------------------------------------------------------
+
+@test("a where clause takes the same spelling")
+fnb_a_where_clause() =
+    fnb_prints("wh[F](f: F, x: int) -> int where F: Fn(int) -> int = f(x)\nprintln(wh(n -> n - 1, 10))",
+               "9\n")
+
+@test("arity 0, with no arrow meaning unit as well as with one")
+fnb_arity_zero() =
+    fnb_prints(raw"""
+        zero[F: Fn() -> int](f: F) -> int = f()
+        run[F: Fn()](f: F) = f()
+        run(() -> println(zero(() -> 7)))
+        """, "7\n")
+
+@test("arity 4, the widest call trait")
+fnb_arity_four() =
+    fnb_prints("four[F: Fn(int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4)\n" +
+               "println(four((a, b, c, d) -> a * 1000 + b * 100 + c * 10 + d))", "1234\n")
+
+// A bound callable's parameter may itself be a bound callable.
+@test("a bound callable may take another bound callable")
+fnb_nested() =
+    fnb_prints("outer[G: Fn(int) -> int, F: Fn(G) -> int](f: F, g: G) -> int = f(g)\n" +
+               "println(outer(g -> g(4), n -> n * 10))", "40\n")
+
+// The result is solved from the callable, as a bare arrow's is.
+@test("and the result may be a parameter the callable chooses")
+fnb_the_result_is_solved() =
+    fnb_prints("mapped[R, F: Fn(int) -> R](f: F, x: int) -> R = f(x)\nprintln(mapped(n -> s\"<$n>\", 3))",
+               "<3>\n")
+
+// -- what is refused ------------------------------------------------------------------------------
+
+@test("arity 5 is refused naming the limit")
+fnb_arity_five() =
+    assert(fnb_refused("five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)\n")
+               .contains("a callable takes up to 4 parameters and this one takes 5"))
+
+@test("a closure of another arity is refused")
+fnb_wrong_arity() =
+    assert(fnb_refused(fnb_apply() + "println(apply((a, b) -> a + b, 1))")
+               .contains("this closure takes 2 parameters, and what it is being used as takes 1"))
+
+@test("a function of another result is refused")
+fnb_wrong_result() =
+    assert(fnb_refused(fnb_apply() + "shout(n: int) -> string = \"x\"\nprintln(apply(shout, 1))")
+               .contains("the function 'shout' should yield int here, but it yields string"))
+
+// -- what it costs --------------------------------------------------------------------------------
+
+// The callable is a type argument: the copy of `apply` takes the closure's own struct and calls its
+// `call` directly. Nothing is allocated and nothing goes through a table.
+@test("a call through the bound is a direct call to the closure, with nothing allocated")
+fnb_a_direct_call()
+    if xvr_no_library() then return
+
+    val ir = fnb_ir(fnb_apply() + "var k = 100\nk += 1\nprintln(apply(n -> n + k, 1))")
+
+    assert(ir.contains("define internal i32 @apply.$closure0$7b$closure0$7d(%struct.$closure0 %f.param"), ir)
+    assert(ir.contains("call i32 @$closure0.call(ptr %f.addr"), ir)
+
+    for line in split(ir, "\n")
+        assert(!(line.contains("call") && line.contains("@malloc")), line)
+        assert(!line.contains("%arc.$closure"), line)
