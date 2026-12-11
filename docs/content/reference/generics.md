@@ -3497,10 +3497,46 @@ A call that writes nothing for it binds the empty pack, and `xs...` forwards a t
 another. The bound is asked of every argument at the call, an overload of exact arity beside it wins
 the call it fits, and a method and a trait member may each take one.
 
+### A callable may be bounded over a pack
+
+**`[F: Fn(..A) -> R]` is met by a callable of any arity**: a closure, a named function, a `&Fn`
+object, or a type with its own `impl FnN`. It binds `A` to the callable's parameter types and `R` to
+what it yields, and in the body `f(xs...)` spreads the pack over the parameters. Each instantiation
+calls the callable of its own arity directly, with nothing allocated and nothing boxed. The arguments
+settle the pack, so a call that hands `f` something it does not take is refused where it is made.
+That one shape lets a function forward a call it knows nothing about:
+
+```sysl
+call_with[F: Fn(..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(xs...)
+
+sum3(a: int, b: int, c: int) -> int = a + b + c
+
+println(call_with(() -> 42), call_with((n: int) -> n > 0, 5), call_with(sum3, 1, 2, 3))
+```
+
+```output
+42 true 6
+```
+
+The pack is the callable's **whole** parameter list. A pack beside other parameters names no one call
+trait, so it is refused where it is written:
+
+```sysl
+first[F: Fn(int, ..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(1, xs...)
+```
+
+```error
+'Fn(..A)' takes the pack as its whole parameter list — a pack beside other parameters names no one call trait
+```
+
+A callable still takes at most [four parameters](/reference/types/#function-types). A type may
+implement only one of the call traits, so there is always exactly one arity the bound can mean.
+
 A pack is still a compile-time list of *types*: C's ellipsis is a run-time walk over untyped storage
 ([ffi](/reference/ffi/)), and the two are unrelated. And there is no general pack **expansion**: a
-tuple is spread only into a pack tail, never over ordinary parameters, and `(..A, int)` cannot append
-to one. The unrolled loop takes the place of expansion, in the one direction the catalog needs.
+tuple is spread only into a pack tail or over a callable's parameters, where its width must be the
+callable's arity, never over a function's ordinary parameters, and `(..A, int)` cannot append to one.
+The unrolled loop takes the place of expansion, in the one direction the catalog needs.
 
 ## A parameter may stand for a kind of count
 
@@ -3762,7 +3798,7 @@ val a: &Cell[int] = Cell(1, None)
 | absent | why, and what to write instead |
 |---|---|
 | type-level arithmetic in a signature (`-> [N + 1]T`, `Buf[N + 1]`) | a value parameter may be named in a signature but not computed with there, since a call is solved from it; a body and a field may compute a struct's value argument, and a field an array's length, compared by its polynomial |
-| pack expansion over ordinary parameters (`f(..a)`, `(..A, int)`) | a pack may be matched, walked and handed whole to a pack tail (`xs...`), not spread over ordinary parameters or appended to; use `for const` instead |
+| pack expansion over ordinary parameters (`f(..a)`, `(..A, int)`) | a pack may be matched, walked and handed whole to a pack tail (`xs...`) or spread over a callable's parameters (`f(xs...)`), not spread over ordinary parameters or appended to; use `for const` instead |
 | higher-kinded parameters (`F[_]`) | **excluded** by design: they push inference toward undecidability, and traits and bounds already serve abstraction over containers |
 
 Explicit type arguments at a call are available, at the heads listed

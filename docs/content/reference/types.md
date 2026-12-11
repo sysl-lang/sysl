@@ -2118,6 +2118,38 @@ five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
 a callable takes up to 4 parameters and this one takes 5
 ```
 
+**`Fn(..A) -> R` is a bound over every arity at once**: the parameter list is a
+[type pack](/reference/generics/#a-callable-may-be-bounded-over-a-pack), and a callable of any arity
+meets it, with `A` bound to its parameter types and `R` to its result. In the body, `f(xs...)` spreads
+a pack of arguments over the parameters, and each instantiation calls the callable of its own arity
+directly:
+
+```sysl
+call_with[F: Fn(..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(xs...)
+
+struct Adder
+    k: int
+
+impl Fn2[int, int, int] for Adder
+    call(*self, a: int, b: int) -> int = a + b + self.k
+
+println(call_with(Adder(100), 1, 2), call_with(n -> n * 2, 21))
+```
+
+```output
+103 42
+```
+
+The pack must be the whole list; `Fn(int, ..A) -> R` is refused where it is written:
+
+```sysl
+first[F: Fn(int, ..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(1, xs...)
+```
+
+```error
+a pack beside other parameters names no one call trait
+```
+
 **Parentheses before the arrow are its parameter list**, whatever its length: `(string) -> usize`
 is the same type as `string -> usize`, `() -> T` takes nothing, and `((int, int)) -> int` takes one
 tuple. Only the arrow makes them a list — `(string)` with none after it is a type in parentheses,
