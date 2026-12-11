@@ -3421,6 +3421,7 @@ private writer_render(r: &EvRun, at: Span, shown: string, vals: Buf[Const]) -> F
 
     val k = vals[at_writer] match
         ConstWriter(n) -> usize(n)
+        ConstErased(name, data) -> return render_through(r, at, shown, vals, at_writer, name, *data)
         _ -> return refuse_form(r, at, "a rendering into a writer other than the one it was handed")
 
     var out = r.writers[k]
@@ -3451,6 +3452,67 @@ private writer_render(r: &EvRun, at: Span, shown: string, vals: Buf[Const]) -> F
 
     EvNone
 end writer_render
+
+// A library rendering into a writer the program made itself -- a local `byte_sink()` a `const`
+// function renders into, any object implementing `Writer`: the routine renders into a buffer of the
+// evaluation's own, and what lands there is handed to the object's `write` in one call, the call the
+// routine itself would have made through the table.
+@noinline
+private render_through(r: &EvRun, at: Span, shown: string, vals: Buf[Const], at_writer: usize,
+                       table: string, data: Const) -> Flow
+    val vt = vtable_named(r, table) match
+        Some(found) -> found
+        None -> return refuse_form(r, at, s"a call through the table '$table', which this compilation does not have")
+
+    var slot: Option[TVSlot] = None
+
+    for s in vt.slots
+        if s.target.ends_with(".write") then slot = Some(s)
+
+    if slot.is_none() then return refuse_form(r, at, "a rendering into a writer other than the one it was handed")
+
+    val k = r.writers.len()
+    var inner: Buf[Const] = buf()
+
+    for v in vals
+        inner.push(v)
+
+    inner[at_writer] = ConstWriter(int(k))
+    r.writers.push(byte_sink())
+
+    val flow = writer_render(r, at, shown, inner)
+    val sink = r.writers[k]
+
+    r.writers.truncate(k)
+
+    flow match
+        EvNone -> ()
+        other -> return other
+
+    val b = sink.text()
+
+    if !charged(r, at, long(b.len), s"a rendering of ${b.len} bytes") then return EvStop
+
+    var cells: Buf[Const] = buf()
+
+    for x in b
+        cells.push(ConstInt(from_int(long(x))))
+
+    val target = slot.unwrap()
+    var args: Buf[Const] = buf()
+
+    target.recv match
+        ByValue -> data match
+            ConstPtr(held, i, _, _) -> args.push(held[i])
+            other -> return through_unowned(r, at, other)
+        _ -> args.push(data)
+
+    args.push(ConstView(cells, 0, b.len, -1))
+
+    call_with(r, at, target.target, args) match
+        EvStop -> EvStop
+        _ -> EvNone
+end render_through
 
 // The `FormatSpec` a rendering routine was handed, which is its last argument.
 private spec_of(vals: Buf[Const]) -> FormatSpec = vals[vals.len() - 1] match

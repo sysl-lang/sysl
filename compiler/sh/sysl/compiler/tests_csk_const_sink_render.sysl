@@ -1,0 +1,159 @@
+module sh.sysl.compiler
+@tests
+
+// A `const` evaluation of a library rendering into a writer the program made itself -- a local
+// `byte_sink()`, or any object implementing `Writer` -- rather than the writer the evaluation handed
+// a `display`. The routine renders into a buffer of the evaluation's own and the bytes go to the
+// object's `write` in one call (`const_eval.sysl`'s `render_through`).
+//
+// The axes: each library routine (`display_int`, `display_str`, `display_bool`, `display_char`, a
+// float's shortest form, `display_fill` whose writer is its first argument), a width and a left
+// flag, several renderings and a direct `write` into one sink, a sink made inside a `display` that is
+// itself rendering, a generic twin, a writer of the program's own type, and the result used where
+// only a constant will do (a `const`, an array length).
+// Skipped: bare metal and codegen units (the value is folded while analysing, before either matters);
+// separate compilation (a `const` body is evaluated from its typed tree whichever module holds it,
+// and the routines intercepted are the standard module's).
+
+private val csk_head: string = raw"""
+    import sysl.buf.byte_sink
+    import sysl.text.from_utf8_unchecked
+
+    const shown[T: Display](x: T, width: int, left: bool) -> string
+        var sink = byte_sink()
+
+        x.display(&sink, FormatSpec(width, -1, left))
+        from_utf8_unchecked(sink.text())
+
+    """
+
+@test("a const function renders an integer into a sink of its own")
+csk_an_integer()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        const N: string = shown(-42, 0, false)
+
+        println(N)
+        """), "-42\n")
+
+@test("every library routine renders into a local sink while compiling")
+csk_every_routine()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        const A: string = shown("text", 0, false)
+        const B: string = shown(true, 0, false)
+        const C: string = shown('é', 0, false)
+        const D: string = shown(2.5, 0, false)
+        const E: string = shown(u64(18446744073709551615), 0, false)
+        const F: string = shown(f32(0.1), 0, false)
+
+        println(A, B, C, D, E, F)
+        """), "text true é 2.5 18446744073709551615 0.1\n")
+
+@test("a width and a left flag pad into the local sink")
+csk_padding()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        const R: string = shown(7, 4, false)
+        const L: string = shown("ab", 5, true)
+
+        println(s"[$R][$L]")
+        """), "[   7][ab   ]\n")
+
+@test("several renderings and a direct write land in one sink in order")
+csk_one_sink_in_order()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        const joined() -> string
+            var sink = byte_sink()
+
+            sink.write("<".bytes)
+            1.display(&sink, FormatSpec(0, -1, false))
+            sink.write(",".bytes)
+            "two".display(&sink, FormatSpec(0, -1, false))
+            false.display(&sink, FormatSpec(0, -1, false))
+            sink.write(">".bytes)
+            from_utf8_unchecked(sink.text())
+
+        const J: string = joined()
+
+        println(J)
+        """), "<1,twofalse>\n")
+
+@test("a display that renders into a sink of its own while it is itself rendering")
+csk_nested_sink()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        struct Pair
+            a: int
+            b: int
+
+        impl Display for Pair
+            display(self, out: *Writer, fmt: FormatSpec)
+                var inner = byte_sink()
+
+                self.a.display(&inner, FormatSpec(3, -1, false))
+                self.b.display(&inner, FormatSpec(0, -1, false))
+                out.write("(".bytes)
+                out.write(inner.text())
+                out.write(")".bytes)
+
+        const P: string = shown(Pair(1, 2), 0, false)
+
+        println(P)
+        """), "(  12)\n")
+
+@test("the generic renderer instantiated twice, once at a subtype")
+csk_generic_twins()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        type Small = int within 0..9
+
+        const A: string = shown(Small(5), 2, false)
+        const B: string = shown(u8(200), 0, false)
+
+        println(A + B)
+        """), " 5200\n")
+
+@test("a writer of the program's own type is handed the rendering through its write")
+csk_own_writer()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        struct Counter
+            n: usize
+
+        impl Fallible for Counter
+
+        impl Writer for Counter
+            write(*self, bytes: []const u8) = self.n += bytes.len
+
+        const width_of(x: int) -> usize
+            var c = Counter(0)
+
+            x.display(&c, FormatSpec(0, -1, false))
+            "abc".display(&c, FormatSpec(6, -1, false))
+            c.n
+
+        const W: usize = width_of(-1234)
+
+        println(W)
+        """), "11\n")
+
+@test("the rendered string sizes an array, where only a constant will do")
+csk_sizes_an_array()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(csk_head + raw"""
+        const N: usize = shown(12345, 0, false).bytes.len
+
+        var cells: [N]u8
+
+        println(cells.len)
+        """), "5\n")
