@@ -20,7 +20,7 @@ import sysl.text.{parse_int, Search, split}
 struct DocOptions
     dir: string
     out: string
-    title: string
+    title: Option[string]
     note: Option[string]
     weight: Option[int]
     version: Option[string]
@@ -29,8 +29,85 @@ struct DocOptions
     site: Option[string]
 end DocOptions
 
-// What `sysl doc` does when it is told nothing.
-doc_defaults() -> DocOptions = DocOptions(".", "docs/api", "API reference", None, None, None, false, false, None)
+// What `sysl doc` does when it is told nothing. The title, note and weight are absent rather than
+// defaulted, so that an index already in the output directory can supply them (`doc_index_head`).
+doc_defaults() -> DocOptions = DocOptions(".", "docs/api", None, None, None, None, false, false, None)
+
+// The parts of an index page a site chose rather than the generator: its title, its weight and the
+// note under the title.
+struct DocIndexHead
+    title: Option[string]
+    weight: Option[int]
+    note: Option[string]
+
+// Those parts read back out of an index `doc_index_page` wrote, so that **regenerating is lossless**:
+// a flag still overrides each, and an index with none of them (or no frontmatter at all) gives
+// nothing. The note is the text between the frontmatter and `## Modules`, as written there.
+doc_index_head(text: string) -> DocIndexHead
+    var head = DocIndexHead(None, None, None)
+    val lines = split(text, "\n")
+
+    if lines.len < 2 || lines[0] != "---" then return head
+
+    var i: usize = 1
+
+    while i < lines.len && lines[i] != "---"
+        val line = lines[i]
+
+        if line.starts_with("title: ")
+            head.title = Some(dcl_yaml_text(line[7..<line.bytes.len]))
+        else if line.starts_with("weight: ")
+            parse_int(line[8..<line.bytes.len]) match
+                Ok(n) -> head.weight = Some(n)
+                Err(_) -> ()
+
+        i += 1
+
+    var note = str_builder()
+    var any = false
+
+    i += 1
+
+    while i < lines.len && lines[i] != "## Modules"
+        if any || !dcl_blank(lines[i])
+            if any then note.push("\n")
+
+            note.push(lines[i])
+            any = true
+
+        i += 1
+
+    if any then head.note = Some(note.finish())
+
+    head
+end doc_index_head
+
+// A frontmatter scalar as `doc_yaml_scalar` writes it, read back: the quotes taken off and its two
+// escapes undone. A bare scalar is its own text.
+private dcl_yaml_text(s: string) -> string
+    val b = s.bytes
+
+    if b.len < 2 || b[0] != u8('"') || b[b.len - 1] != u8('"') then return s
+
+    var out = str_builder()
+    var escaped = false
+
+    for c in s[1..<b.len - 1].chars
+        if !escaped && c == '\\'
+            escaped = true
+        else
+            out.push(s"$c")
+            escaped = false
+
+    out.finish()
+end dcl_yaml_text
+
+private dcl_blank(s: string) -> bool
+    for b in s.bytes
+        if b != u8(' ') && b != u8('\t') && b != u8('\r') then return false
+
+    true
+end dcl_blank
 
 // The text `sysl doc --help` prints.
 doc_usage() -> string = "sysl doc — API reference from declarations and their doc comments\n" +
@@ -45,6 +122,8 @@ doc_usage() -> string = "sysl doc — API reference from declarations and their 
     "                     where a site links back to its hand-written pages\n" +
     "  -w, --weight <n>   the index page's place in the site's navigation. Omitted from\n" +
     "                     the frontmatter entirely when not given\n" +
+    "                     (each of these three, when not given, is kept from the\n" +
+    "                     _index.md already in the output directory)\n" +
     "  -V, --docversion <v>  the version being documented, shown on the pages\n" +
     "      --site <dir>   after writing, build the juicer site rooted at <dir>\n" +
     "                     (<dir> must be a juicer site, and -o must be inside it)\n" +
@@ -80,7 +159,7 @@ parse_doc_args(args: []const string) -> Result[DocOptions, string]
             val v = args[i + 1]
 
             if a == "-o" || a == "--out" then opts.out = v
-            else if a == "-t" || a == "--title" then opts.title = v
+            else if a == "-t" || a == "--title" then opts.title = Some(v)
             else if a == "-n" || a == "--note" then opts.note = Some(v)
             else if a == "-V" || a == "--docversion" then opts.version = Some(v)
             else if a == "--site" then opts.site = Some(v)
@@ -270,7 +349,17 @@ doc_command(args: []const string, say: string -> unit) -> int
             say(message)
             return Failed
 
-    val pages = doc_pages(modules, opts.title, opts.version, opts.note, opts.weight)
+    // What the flags leave unsaid, the index already written says: regenerating keeps a site's
+    // title, weight and note without the command line that first wrote them having to be repeated.
+    val kept = if is_file(s"${opts.out}/_index.md") then read_text(s"${opts.out}/_index.md") match
+        Ok(text) -> doc_index_head(text)
+        Err(_) -> DocIndexHead(None, None, None)
+    else DocIndexHead(None, None, None)
+
+    val title = opts.title.unwrap_or(kept.title.unwrap_or("API reference"))
+    val note = if opts.note.is_some() then opts.note else kept.note
+    val weight = if opts.weight.is_some() then opts.weight else kept.weight
+    val pages = doc_pages(modules, title, opts.version, note, weight)
 
     if opts.check then return doc_check(opts.out, pages, say)
 

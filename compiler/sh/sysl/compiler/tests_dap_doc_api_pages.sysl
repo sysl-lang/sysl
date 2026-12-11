@@ -1,0 +1,253 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{join, replace_all, Search}
+import sysl.fs.{entries, is_file, make_dir_all, make_temp_dir, read_text, remove_file, write_text}
+
+// The site's checked-in API pages (`docs/content/api/`) against what `sysl doc` makes of the
+// library today, so that a doc comment edited without regenerating fails here; the index's
+// site-chosen parts (title, weight, note) surviving a regeneration with no flags; and a function
+// whose name no program can write staying off every page.
+//
+// The paths are this repository's own, read from `compiler/`, the directory every run of this tree's
+// tests starts in. A run from anywhere else has no pages to compare and says it skipped.
+
+private val dap_library = "../library"
+private val dap_pages = "../docs/content/api"
+
+private dap_run(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end dap_run
+
+private dap_has(said: string, part: string) -> bool = said.index_of(part).is_some()
+
+private dap_have_pages() -> bool
+    if is_file(s"$dap_pages/_index.md") then return true
+
+    println(s"skipped: no API pages at '$dap_pages' (run from 'compiler/')")
+    false
+end dap_have_pages
+
+// A copy of the checked-in pages in a fresh directory, to be spoiled without touching the real ones.
+private dap_copy_pages() -> string
+    val out = s"${make_temp_dir("sysl-doc-api-").unwrap()}/api"
+
+    make_dir_all(out).unwrap()
+
+    for name in entries(dap_pages).unwrap()
+        if name.ends_with(".md") then write_text(s"$out/$name", read_text(s"$dap_pages/$name").unwrap()).unwrap()
+
+    out
+end dap_copy_pages
+
+// -- the checked-in pages are current ---------------------------------------------------------------
+
+@test("the checked-in API pages are exactly what sysl doc generates from the library")
+dap_pages_are_current()
+    if !dap_have_pages() then return
+
+    val out = dap_copy_pages()
+    val (code, said) = dap_run(["sysl", "doc", dap_library, "-o", out, "--check"])
+
+    if code != 0 then println(said)
+
+    assert_eq(code, 0)
+end dap_pages_are_current
+
+@test("a checked-in module page that has drifted from its doc comments is caught, by name")
+dap_stale_page_is_caught()
+    if !dap_have_pages() then return
+
+    val out = dap_copy_pages()
+    val page = read_text(s"$out/sysl-text.md").unwrap()
+
+    // One word of one doc comment's text, as a page left behind by an edit would differ.
+    write_text(s"$out/sysl-text.md", replace_all(page, "string", "strung")).unwrap()
+
+    val (code, said) = dap_run(["sysl", "doc", dap_library, "-o", out, "--check"])
+
+    assert_eq(code, 1)
+    assert(dap_has(said, "1 file(s) differ:\n  sysl-text.md\n"))
+end dap_stale_page_is_caught
+
+@test("a module page missing from the checked-in set is caught")
+dap_missing_page_is_caught()
+    if !dap_have_pages() then return
+
+    val out = dap_copy_pages()
+
+    remove_file(s"$out/sysl-fmt.md").unwrap()
+
+    val (code, said) = dap_run(["sysl", "doc", dap_library, "-o", out, "--check"])
+
+    assert_eq(code, 1)
+    assert(dap_has(said, "  sysl-fmt.md\n"))
+end dap_missing_page_is_caught
+
+@test("a hand edit to the index's module table is caught")
+dap_index_table_edit_is_caught()
+    if !dap_have_pages() then return
+
+    val out = dap_copy_pages()
+    val index = read_text(s"$out/_index.md").unwrap()
+
+    write_text(s"$out/_index.md", replace_all(index, "| [`sysl.text`]", "| [`sysl.texts`]")).unwrap()
+
+    val (code, said) = dap_run(["sysl", "doc", dap_library, "-o", out, "--check"])
+
+    assert_eq(code, 1)
+    assert(dap_has(said, "  _index.md\n"))
+end dap_index_table_edit_is_caught
+
+@test("regenerating the library's pages with no flags leaves the checked-in index byte for byte")
+dap_regeneration_is_lossless()
+    if !dap_have_pages() then return
+
+    val out = dap_copy_pages()
+
+    assert_eq(dap_run(["sysl", "doc", dap_library, "-o", out]).0, 0)
+    assert_eq(read_text(s"$out/_index.md").unwrap(), read_text(s"$dap_pages/_index.md").unwrap())
+end dap_regeneration_is_lossless
+
+@test("the compiler's interpolation hook is on no page, its name holding a space no program can write")
+dap_interpolation_hole_is_hidden()
+    if !dap_have_pages() then return
+
+    val core = read_text(s"$dap_pages/sysl.md").unwrap()
+
+    assert(!dap_has(core, "interpolation hole"))
+    assert(dap_has(core, "### println"))
+end dap_interpolation_hole_is_hidden
+
+// -- the index's own parts, read back ---------------------------------------------------------------
+
+@test("reads the title, weight and note back out of an index the generator wrote")
+dap_reads_index_head()
+    val page = doc_index_page(buf(), "Library \"API\" \\ one", None, Some("First line.\n\nSecond paragraph."), Some(45))
+    val head = doc_index_head(page.text)
+
+    assert_eq(head.title.unwrap(), "Library \"API\" \\ one")
+    assert_eq(head.weight.unwrap(), 45)
+    assert_eq(head.note.unwrap(), "First line.\n\nSecond paragraph.")
+end dap_reads_index_head
+
+@test("an index with no weight and no note gives back neither")
+dap_index_head_without_extras()
+    val head = doc_index_head(doc_index_page(buf(), "API reference", Some("1.0"), None, None).text)
+
+    assert_eq(head.title.unwrap(), "API reference")
+    assert(head.weight.is_none())
+    assert(head.note.is_none())
+end dap_index_head_without_extras
+
+@test("text with no frontmatter gives nothing back, rather than a title read out of its prose")
+dap_index_head_without_frontmatter()
+    val head = doc_index_head("title: not frontmatter\n\n## Modules\n")
+
+    assert(head.title.is_none())
+    assert(head.weight.is_none())
+    assert(head.note.is_none())
+end dap_index_head_without_frontmatter
+
+@test("a bare frontmatter title, not quoted, is read as written")
+dap_index_head_bare_title()
+    assert_eq(doc_index_head("---\ntitle: Plain words\n---\n\n## Modules\n").title.unwrap(), "Plain words")
+
+// A tree of one module, `demo.a`, in a fresh directory.
+private dap_tree(source: string) -> string
+    val root = make_temp_dir("sysl-doc-dap-").unwrap()
+
+    make_dir_all(s"$root/a").unwrap()
+    write_text(s"$root/a/a.sysl", source).unwrap()
+    root
+end dap_tree
+
+private dap_one_module() -> string = dap_tree("module demo.a\n\n/** One. */\none() -> int = 1\n")
+
+@test("a regenerate with no flags keeps the title, weight and note an earlier run was given")
+dap_regenerate_keeps_index_parts()
+    val root = dap_one_module()
+    val out = s"$root/api"
+
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out, "-t", "Library API", "-w", "45", "-n", "See [the guide](/guide/)."]).0, 0)
+
+    val first = read_text(s"$out/_index.md").unwrap()
+
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out]).0, 0)
+    assert_eq(read_text(s"$out/_index.md").unwrap(), first)
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out, "--check"]).0, 0)
+end dap_regenerate_keeps_index_parts
+
+@test("a flag given on a regenerate replaces the kept part it names and keeps the others")
+dap_flag_beats_kept_part()
+    val root = dap_one_module()
+    val out = s"$root/api"
+
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out, "-t", "Old", "-w", "45", "-n", "A note."]).0, 0)
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out, "-t", "New"]).0, 0)
+
+    val head = doc_index_head(read_text(s"$out/_index.md").unwrap())
+
+    assert_eq(head.title.unwrap(), "New")
+    assert_eq(head.weight.unwrap(), 45)
+    assert_eq(head.note.unwrap(), "A note.")
+end dap_flag_beats_kept_part
+
+@test("a first run into an empty directory takes the default title and no weight or note")
+dap_first_run_defaults()
+    val root = dap_one_module()
+    val out = s"$root/api"
+
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out]).0, 0)
+
+    val head = doc_index_head(read_text(s"$out/_index.md").unwrap())
+
+    assert_eq(head.title.unwrap(), "API reference")
+    assert(head.weight.is_none())
+    assert(head.note.is_none())
+end dap_first_run_defaults
+
+// -- names no program can write -----------------------------------------------------------------------
+
+private dap_spaced_tree() -> string = dap_tree(
+    "module demo.a\n\n" +
+    "/** A hook the compiler calls. */\n`a hook`(x: int) -> int = x\n\n" +
+    "/** Ordinary. */\nplain(x: int) -> int = x\n\n" +
+    "/** A keyword's name, written with backquotes, is still a name a program writes. */\n`ref`() -> int = 1\n\n" +
+    "/** A type. */\nstruct S\n    n: int\n\n" +
+    "impl S\n    /** A spaced member. */\n    `the hook`(self) -> int = self.n\n    /** A plain one. */\n    get(self) -> int = self.n\n")
+
+@test("a function or member whose name holds a space is left off the page; its neighbours stay")
+dap_spaced_names_hidden()
+    val root = dap_spaced_tree()
+    val out = s"$root/api"
+
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out]).0, 0)
+
+    val page = read_text(s"$out/demo-a.md").unwrap()
+
+    assert(!dap_has(page, "a hook"))
+    assert(!dap_has(page, "the hook"))
+    assert(dap_has(page, "### plain"))
+    assert(dap_has(page, "ref"))
+    assert(dap_has(page, "`get`"))
+end dap_spaced_names_hidden
+
+@test("--private lists private declarations but still not a name no program can write")
+dap_spaced_names_hidden_under_private()
+    val root = dap_spaced_tree()
+    val out = s"$root/api"
+
+    assert_eq(dap_run(["sysl", "doc", root, "-o", out, "--private"]).0, 0)
+
+    val page = read_text(s"$out/demo-a.md").unwrap()
+
+    assert(!dap_has(page, "a hook"))
+    assert(!dap_has(page, "the hook"))
+    assert(dap_has(page, "### plain"))
+end dap_spaced_names_hidden_under_private
