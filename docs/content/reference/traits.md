@@ -608,6 +608,47 @@ A default the block leaves alone is refused the same way at the same parameters,
 shares its name with no method, being read with no arguments to tell the two apart. A field shares
 its name with no member at all.
 
+**The call traits' `call`s are one set too.** A call names no trait, so every `call` a type has is
+reached by the call syntax, and a type may implement `Fn1` and `Fn2`, or `Fn1` at two parameter
+types, wherever a call's arguments tell the two apart:
+
+```sysl
+struct Both
+    k: int
+
+impl Fn1[int, int] for Both
+    call(self, a: int) -> int = a + self.k
+
+impl Fn2[int, int, int] for Both
+    call(self, a: int, b: int) -> int = a * b + self.k
+
+val b = Both(100)
+println(b(1), b(3, 4))
+```
+
+```output
+101 112
+```
+
+Two calls no argument list could tell apart are refused at the second:
+
+```sysl
+struct Both
+    k: int
+
+impl Fn1[int, int] for Both
+    call(self, a: int) -> int = a + self.k
+
+impl Fn1[int, string] for Both
+    call(self, a: int) -> string = "s"
+
+println(Both(1)(2))
+```
+
+```error
+type 'Both' already has a member named 'call' from another call-trait implementation with parameters this one could not be told from — a call passing 1 argument would fit both
+```
+
 Scope still decides before the arguments do: the trait's member is in the set where the trait can be
 named, as above, and the type's own wherever the type is.
 

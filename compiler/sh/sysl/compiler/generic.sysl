@@ -561,6 +561,7 @@ solve(a: &Analysis, scope: Scope, site: Scope, span: Span, what: string, tparams
     val poisoned = mentions_unknown_any(written_tys) ||
                    (expected.is_some() && mentions_unknown(expected.unwrap())) ||
                    (payload.is_some() && mentions_unknown(payload.unwrap()))
+    var told = false
 
     for tparam in tparams
         val found = bound_type(sub, tparam)
@@ -570,9 +571,19 @@ solve(a: &Analysis, scope: Scope, site: Scope, span: Span, what: string, tparams
             // A parameter left unsolved because what would have solved it could not itself be worked
             // out is a consequence, not a mistake. Suppressing is safe by construction rather than by
             // judgement: an unknown type exists only where something was already recorded.
-            if !poisoned then
-                a.fault(site, span, s"$UNSETTLED_TARG '${tparam}' of " +
-                        s"'${qualified_name(what)}' here — annotate the expected type")
+            if !poisoned && !told
+                val miss = callable_miss(a, tparam, what, bounds, sub)
+
+                // One call bound missing leaves each of its open arguments unsettled; the reason is
+                // told once.
+                if miss.is_some()
+                    a.fault(site, span, miss.unwrap())
+                    told = true
+                else
+                    a.fault(site, span, s"$UNSETTLED_TARG '${tparam}' of " +
+                            s"'${qualified_name(what)}' here — annotate the expected type")
+                end if
+            end if
 
             out.push(Unknown)
 
@@ -660,23 +671,143 @@ solve_from_callables(a: &Analysis, scope: Scope, tparams: Buf[string],
                 val b = nb.bounds[j]
 
                 if fn_is_call(b.name)
-                    val actual = callable_of(a, t.unwrap())
+                    // A type with the call traits of several arities is read at the bound's own.
+                    for actual in callables_of(a, t.unwrap())
+                        if module_bare(actual.name) == module_bare(b.name) &&
+                           b.args.len() == actual.args.len()
+                            for k in 0..<b.args.len()
+                                unify(a, scope, b.args[k], actual.args[k], tparams, sub)
 
-                    if actual.is_some() && b.args.len() == actual.unwrap().args.len()
-                        for k in 0..<b.args.len()
-                            unify(a, scope, b.args[k], actual.unwrap().args[k], tparams, sub)
+                            break
+                        end if
                 else if fn_is_pack_call(b.name) && b.args.len() == 2
                     // The family bound reads its pack off whichever arity the callable has: the
-                    // parameters as one tuple against `(..A)`, the result against `R`.
-                    val actual = callable_of(a, t.unwrap())
-                    val parts = if actual.is_some() then fn_parts(actual.unwrap().name, actual.unwrap().args)
-                                else None
+                    // parameters as one tuple against `(..A)`, the result against `R`. A callable of
+                    // several arities is read at the one the pack already names, where something else
+                    // settled it; with nothing to choose by, the pack stays open and the call is told
+                    // why (`callable_miss`).
+                    val chosen = family_arity(a, scope, b.args[0], callables_of(a, t.unwrap()), tparams, *sub)
 
-                    if parts.is_some()
-                        unify(a, scope, b.args[0], call_params_tuple(a, parts.unwrap().0), tparams, sub)
-                        unify(a, scope, b.args[1], parts.unwrap().1, tparams, sub)
+                    if chosen.is_some()
+                        unify(a, scope, b.args[0], call_params_tuple(a, chosen.unwrap().0), tparams, sub)
+                        unify(a, scope, b.args[1], chosen.unwrap().1, tparams, sub)
                     end if
 end solve_from_callables
+
+// The parameters and result of the arity a family bound reads a callable at: its only one, or -- for a
+// type with several -- the one whose parameters are the pack something else already settled.
+private family_arity(a: &Analysis, scope: Scope, pack: TypeRef, found: Buf[Bound], tparams: Buf[string],
+                     sub: Buf[Binding]) -> Option[(Buf[Type], Type)]
+    var each: Buf[(Buf[Type], Type)] = buf()
+
+    for b in found
+        val parts = fn_parts(b.name, b.args)
+
+        if parts.is_some() then each.push(parts.unwrap())
+
+    if each.len() == 1 then return Some(each[0])
+    if each.is_empty() || ref_mentions(pack, open_names(tparams, sub)) then return None
+
+    val settled = resolve_type(a, scope, pack, sub)
+
+    for parts in each
+        if type_eq(call_params_tuple(a, parts.0), settled) then return Some(parts)
+
+    None
+end family_arity
+
+private open_names(tparams: Buf[string], sub: Buf[Binding]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for n in tparams
+        if bound_type(sub, n).is_none() then out.push(n)
+
+    out
+end open_names
+
+// **Why a call bound left a type argument open, where the argument at the bound is the reason**: a
+// value with no call at all, one whose call takes another number of arguments than a fixed-arity
+// bound's, or one callable at several arities where a family bound has nothing to choose by.
+// "cannot infer" would send the reader to annotate a type that was never the problem.
+private callable_miss(a: &Analysis, tparam: string, what: string, bounds: Buf[NamedBounds],
+                      sub: Buf[Binding]) -> Option[string]
+    var names: Buf[string] = buf()
+
+    names.push(tparam)
+
+    for nb in bounds
+        val t = bound_type(sub, nb.name)
+
+        if t.is_some()
+            for b in nb.bounds
+                val family = fn_is_pack_call(b.name) && b.args.len() == 2
+
+                if (family || fn_is_call(b.name)) && any_ref_mentions(b.args, names)
+                    val asks = s"'${qualified_name(what)}' asks for '${nb.name}: ${call_bound_text(b)}'"
+                    val shown = type_show(t.unwrap())
+                    val found = callables_of(a, t.unwrap())
+
+                    if found.is_empty()
+                        return Some(s"'$shown' is not callable, but $asks — it implements no call trait")
+
+                    var arities: Buf[usize] = buf()
+
+                    for c in found
+                        val parts = fn_parts(c.name, c.args)
+
+                        if parts.is_some() && !holds_count(arities, parts.unwrap().0.len())
+                            arities.push(parts.unwrap().0.len())
+
+                    if family && arities.len() > 1
+                        return Some(s"'$shown' is callable with ${counts_text(arities)} arguments, and " +
+                                    s"$asks with nothing in the call to settle which — write a bound " +
+                                    "of one arity, or give the type arguments outright")
+
+                    if !family
+                        var fits = false
+
+                        for c in found
+                            if module_bare(c.name) == module_bare(b.name) then fits = true
+
+                        if !fits
+                            return Some(s"'$shown' is callable with ${counts_text(arities)} " +
+                                        s"arguments, but $asks, which calls it with " +
+                                        s"${b.args.len() - 1}")
+                    end if
+                end if
+
+    None
+end callable_miss
+
+// A call bound as a program writes it: `Fn(int) -> R`, `Fn(..A) -> R`.
+private call_bound_text(b: BoundRef) -> string
+    if fn_is_pack_call(b.name) then return s"Fn${type_text(b.args[0])} -> ${type_text(b.args[1])}"
+
+    var params = ""
+
+    for i in 0..<(b.args.len() - 1)
+        if i > 0 then params = params + ", "
+        params = params + type_text(b.args[i])
+
+    s"Fn($params) -> ${type_text(b.args[b.args.len() - 1])}"
+end call_bound_text
+
+private holds_count(xs: Buf[usize], n: usize) -> bool
+    for x in xs
+        if x == n then return true
+
+    false
+
+// `1`, `1 and 2`, `0, 1 and 2`.
+private counts_text(xs: Buf[usize]) -> string
+    var out = ""
+
+    for i in 0..<xs.len()
+        if i > 0 then out = out + (if i + 1 == xs.len() then " and " else ", ")
+        out = out + s"${xs[i]}"
+
+    out
+end counts_text
 
 private solve_from_bindings(a: &Analysis, scope: Scope, tparams: Buf[string],
                             bounds: Buf[NamedBounds], sub: *Buf[Binding])

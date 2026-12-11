@@ -3530,7 +3530,64 @@ first[F: Fn(int, ..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(1, xs...)
 ```
 
 A callable still takes at most [four parameters](/reference/types/#function-types). A type may
-implement only one of the call traits, so there is always exactly one arity the bound can mean.
+implement the call traits of several arities, whose `call`s are [one overload
+set](/reference/traits/). A fixed-arity bound reads such a type at its own arity, and the family
+bound at the arity its other arguments settle:
+
+```sysl
+call_with[F: Fn(..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(xs...)
+
+struct Both
+    k: int
+
+impl Fn1[int, int] for Both
+    call(self, a: int) -> int = a + self.k
+
+impl Fn2[int, int, int] for Both
+    call(self, a: int, b: int) -> int = a * b + self.k
+
+println(call_with(Both(100), 7), call_with(Both(100), 7, 8))
+```
+
+```output
+107 156
+```
+
+With nothing in the call to settle which arity is meant, the call is refused, naming the arities:
+
+```sysl
+struct Both
+    k: int
+
+impl Fn1[int, int] for Both
+    call(self, a: int) -> int = a + self.k
+
+impl Fn2[int, int, int] for Both
+    call(self, a: int, b: int) -> int = a * b + self.k
+
+arity_of[F: Fn(..A) -> R, ..A, R](f: F) -> int = 0
+
+println(arity_of(Both(1)))
+```
+
+```error
+'Both' is callable with 1 and 2 arguments, and 'arity_of' asks for 'F: Fn(..A) -> R' with nothing in the call to settle which
+```
+
+A value with no call at all is told so, at either kind of bound:
+
+```sysl
+struct Plain
+    k: int
+
+apply[F: Fn(int) -> R, R](f: F, x: int) -> R = f(x)
+
+println(apply(Plain(1), 5))
+```
+
+```error
+'Plain' is not callable, but 'apply' asks for 'F: Fn(int) -> R' — it implements no call trait
+```
 
 A pack is still a compile-time list of *types*: C's ellipsis is a run-time walk over untyped storage
 ([ffi](/reference/ffi/)), and the two are unrelated. And there is no general pack **expansion**: a

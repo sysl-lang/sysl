@@ -13,8 +13,9 @@ import sysl.text.split
 //
 // The axes: what meets it (closure, named function, `&Fn`, a type's own `impl FnN`); the arity (0, 1,
 // 3); what settles `A` (the arguments, the callable); a pack spread over a fixed-arity callable; what
-// is refused (no call trait, a part that disagrees, a wrong width, a pack beside other parameters, a
-// second arity on one type); the fixed-arity bound beside it; what the call costs (the IR).
+// is refused (no call trait, a part that disagrees, a wrong width, a pack beside other parameters);
+// a type with several arities (each call, each bound, settled and unsettled, two parameter types at one
+// arity); the fixed-arity bound beside it; what the call costs (the IR).
 // Not here: a callable as an implementation's subject (`impl[..A, R, F: Fn(..A) -> R] Tr for F`),
 // which is a separate item.
 
@@ -154,7 +155,27 @@ fpk_spread_wrong_width() =
 @test("a type with no call trait does not meet it")
 fpk_no_call_trait() =
     assert(fpk_refused(fpk_call_with() + "struct Plain\n    k: int\nprintln(call_with(Plain(1), 5))")
-               .contains("cannot infer the type argument 'R' of 'call_with'"))
+               .contains("'Plain' is not callable, but 'call_with' asks for 'F: Fn(..A) -> R' — it " +
+                         "implements no call trait"))
+
+@test("a type with no call trait at a fixed-arity bound is told it is not callable")
+fpk_no_call_trait_fixed() =
+    assert(fpk_refused("apply1[F: Fn(int) -> R, R](f: F, x: int) -> R = f(x)\nstruct Plain\n    k: int\n" +
+                       "println(apply1(Plain(1), 5))")
+               .contains("'Plain' is not callable, but 'apply1' asks for 'F: Fn(int) -> R' — it " +
+                         "implements no call trait"))
+
+@test("a callable of another arity at a fixed-arity bound is told the arities")
+fpk_wrong_arity_fixed() =
+    assert(fpk_refused(raw"""
+        apply1[F: Fn(int) -> R, R](f: F, x: int) -> R = f(x)
+        struct Two
+            k: int
+        impl Fn2[int, int, int] for Two
+            call(self, a: int, b: int) -> int = a + b
+        println(apply1(Two(1), 5))
+        """).contains("'Two' is callable with 2 arguments, but 'apply1' asks for 'F: Fn(int) -> R', " +
+                      "which calls it with 1"))
 
 @test("an argument the callable does not take is refused")
 fpk_a_part_disagrees() =
@@ -172,19 +193,93 @@ fpk_mixed_pack() =
                .contains("'Fn(..A)' takes the pack as its whole parameter list — a pack beside other " +
                          "parameters names no one call trait"))
 
-// The family bound could not tell which arity a type with two would mean; the language never lets
-// one type hold two, so the question does not arise.
-@test("a type cannot implement the call traits of two arities")
+// -- a type with the call traits of several arities -----------------------------------------------
+
+// `call(a)` and `call(a, b)` are one overload set a call's arguments tell apart
+// (`reference/traits.md § A type's own member and a trait's share a name`), so a type may implement
+// the call traits of two arities. A fixed-arity bound reads the one of its own arity; the family bound
+// reads the one an argument settles, and with nothing to settle it the call is refused.
+private fpk_both() -> string = raw"""
+    struct Both
+        k: int
+    impl Fn1[int, int] for Both
+        call(self, a: int) -> int = a + self.k
+    impl Fn2[int, int, int] for Both
+        call(self, a: int, b: int) -> int = a + b + self.k
+    """
+
+@test("a type implements the call traits of two arities, and each call reaches its own")
 fpk_two_arities() =
+    fpk_prints(fpk_both() + "val b = Both(100)\nprintln(b(1))\nprintln(b(1, 2))", "101\n103\n")
+
+@test("the second arity's block may come first")
+fpk_two_arities_reversed() =
+    fpk_prints(raw"""
+        struct Both
+            k: int
+        impl Fn2[int, int, int] for Both
+            call(self, a: int, b: int) -> int = a * b + self.k
+        impl Fn1[int, int] for Both
+            call(self, a: int) -> int = a + self.k
+        val b = Both(100)
+        println(b(3))
+        println(b(3, 4))
+        """, "103\n112\n")
+
+@test("three arities on one type, each reached")
+fpk_three_arities() =
+    fpk_prints(fpk_both() + "impl Fn0[int] for Both\n    call(self) -> int = self.k\n" +
+               "val b = Both(100)\nprintln(b())\nprintln(b(1))\nprintln(b(1, 2))", "100\n101\n103\n")
+
+@test("a fixed-arity bound reads the type at its own arity")
+fpk_two_arities_fixed() =
+    fpk_prints(fpk_both() + "apply1[F: Fn(int) -> R, R](f: F, x: int) -> R = f(x)\n" +
+               "apply2[F: Fn(int, int) -> R, R](f: F, x: int, y: int) -> R = f(x, y)\n" +
+               "println(apply1(Both(100), 5))\nprintln(apply2(Both(100), 5, 6))", "105\n111\n")
+
+@test("the family bound takes the arity its arguments settle")
+fpk_two_arities_settled() =
+    fpk_prints(fpk_both() + fpk_call_with() + "println(call_with(Both(100), 7))\n" +
+               "println(call_with(Both(100), 7, 8))", "107\n115\n")
+
+@test("the family bound with nothing to settle the arity is refused, naming both")
+fpk_two_arities_unsettled() =
+    assert(fpk_refused(fpk_both() + "just[F: Fn(..A) -> R, ..A, R](f: F) -> int = 0\nprintln(just(Both(1)))")
+               .contains("'Both' is callable with 1 and 2 arguments, and 'just' asks for " +
+                         "'F: Fn(..A) -> R' with nothing in the call to settle which — write a bound of " +
+                         "one arity, or give the type arguments outright"))
+
+@test("three arities unsettled are all named")
+fpk_three_arities_unsettled() =
+    assert(fpk_refused(fpk_both() + "impl Fn0[int] for Both\n    call(self) -> int = self.k\n" +
+                       "just[F: Fn(..A) -> R, ..A, R](f: F) -> int = 0\nprintln(just(Both(1)))")
+               .contains("'Both' is callable with 0, 1 and 2 arguments"))
+
+@test("one arity at two parameter types is two members a call tells apart")
+fpk_same_arity_two_types() =
+    fpk_prints(raw"""
+        struct Both
+            k: int
+        impl Fn1[int, int] for Both
+            call(self, a: int) -> int = a + self.k
+        impl Fn1[string, int] for Both
+            call(self, a: string) -> int = a.len + self.k
+        val b = Both(100)
+        println(b(1))
+        println(b("abc"))
+        """, "101\n103\n")
+
+@test("two calls no argument list could tell apart are still refused")
+fpk_same_arity_indistinguishable() =
     assert(fpk_refused(raw"""
         struct Both
             k: int
         impl Fn1[int, int] for Both
-            call(*self, a: int) -> int = a + self.k
-        impl Fn2[int, int, int] for Both
-            call(*self, a: int, b: int) -> int = a + b + self.k
+            call(self, a: int) -> int = a + self.k
+        impl Fn1[int, string] for Both
+            call(self, a: int) -> string = "s"
         println(1)
-        """).contains("type 'Both' already has a member named 'call'"))
+        """).contains("could not be told from — a call passing 1 argument would fit both"))
 
 // -- beside the fixed-arity bound ------------------------------------------------------------------
 

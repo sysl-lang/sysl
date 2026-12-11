@@ -585,6 +585,17 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
             end if
         end if
 
+        // A call trait's member that stepped aside from another call trait's joins their overload set
+        // the same way: `call(a)` beside `call(a, b)` is two members a call's arguments tell apart.
+        if in_impl && home.from_trait.is_none() && home.alt != ""
+            val other = call_member_clash(a, home, m, written)
+
+            if other.0 != ""
+                member_fault_again(a, home.scope, m.span, other.0, home.key, other.1)
+                continue
+            end if
+        end if
+
         // A supplied `Debug` moved aside (`hoist_impl.sysl`'s `supplied_aside`) is filed under a name
         // of its own, so a field it shares its written name with is no collision.
         if holds_string(home.taken, m.name) && !(home.alt != "" && supplied_debug(m.params)) then
@@ -1206,6 +1217,33 @@ private own_member_clash(a: &Analysis, home: MemberHome, m: MethodDecl, written:
 
     ("", "")
 end own_member_clash
+
+// Whether a call trait's member collides with a `call` another call trait's implementation already
+// gave the type. The call syntax names no trait, so every `call` the type has is one overload set, and
+// two collide by the rule a type's own overloads do.
+//
+// The answer is the complaint and the name the colliding member is filed under, as `member_clash`'s.
+private call_member_clash(a: &Analysis, home: MemberHome, m: MethodDecl, written: string) -> (string, string)
+    var names: Buf[string] = buf()
+
+    names.push(m.name)
+
+    val held = a.tables.members.alts.get(member_key_of(home.key, m.name))
+
+    if held.is_some() then names = held.unwrap()
+
+    val plain = s"type '${home.label}' already has a member named '$written' from another call-trait implementation"
+
+    for name in names
+        val other = member_at(a, home.key, name)
+
+        if other.is_some() && overlapping_lists(m.params, m.variadic, other.unwrap().params,
+                                                other.unwrap().variadic)
+            return (s"$plain with parameters this one could not be told from — " +
+                    indistinguishable_tail(m.params, other.unwrap().params), name)
+
+    ("", "")
+end call_member_clash
 
 // The suffix the next overload of a member is filed under: `.2` and up, the first free one. A second
 // implementation of a trait files its members the same way, and the two never meet on one name: a
