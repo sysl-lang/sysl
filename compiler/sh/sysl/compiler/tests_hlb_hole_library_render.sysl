@@ -1,0 +1,229 @@
+module sh.sysl.compiler
+@tests
+
+// An interpolation hole with no specifier, over a value that renders itself, renders through the
+// library's `` `interpolation hole` `` (print.sysl) written into the one buffer the whole
+// interpolation fills (`emit_str.sysl`'s `gen_interp`); the compiler still settles what may be
+// rendered (`special.sysl`'s `hole_render`). A scalar's hole is untouched: its digits go into the
+// buffer directly.
+//
+// The axes: every kind of value that takes the library path (a struct with `Display`, one with only
+// the derived `Debug`, a bare and a payload enum, an array, a `Buf`, an `Option`, a tuple, an object
+// whose trait requires `Display` and one whose trait does not, a `new` type overriding `Display`, a
+// raw pointer, a callable and a closure), nesting, a join one hole of which can leave by `?`, a
+// generic body bounded by `Display`, by `Debug` and by nothing, the value folded while compiling,
+// `@no_alloc` refused and accepted as before, a program's own name `interpolation hole`, and the
+// call reaching the library in the IR.
+// Skipped: device memory (it keeps the compiler's rendering, which never loads it, and
+// `tests_dbl_debug_library` covers that rendering); a hole with a specifier (`$format`, not moved).
+
+private val hlb_types: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct P
+        x: int
+        y: int
+
+    impl Display for P
+        display(self, out: *Writer, fmt: FormatSpec) = out.write(s"P(${self.x},${self.y})".bytes)
+
+    struct Q
+        a: int
+        b: string
+
+    enum Shade
+        Light
+        Dark
+
+    enum Shape
+        Circle(r: int)
+        Square(w: int, h: int)
+
+    trait Named
+        name(self) -> string
+
+    impl Named for P
+        name(self) = "p"
+
+    trait Loud: Display
+        level(self) -> int
+
+    impl Loud for P
+        level(self) = 3
+
+    type Score = new int
+
+    override impl Display for Score
+        display(self, out: *Writer, fmt: FormatSpec) = out.write("score".bytes)
+
+    """
+
+@test("a struct's Display, a derived Debug and both enum shapes render as before")
+hlb_structs_and_enums()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        main()
+            println(s"p=${P(1, 2)} q=${Q(3, "hi")}")
+            println(s"${Shade.Light}|${Shape.Circle(3)}|${Shape.Square(1, 2)}")
+        """), "p=P(1,2) q=Q(a: 3, b: \"hi\")\nShade.Light|Shape.Circle(r: 3)|Shape.Square(w: 1, h: 2)\n")
+
+@test("an array, a Buf, an Option, a tuple and a new type's own Display render as before")
+hlb_containers()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        main()
+            var b: Buf[int] = buf()
+
+            b.push(4)
+            b.push(5)
+
+            val o: Option[int] = Some(3)
+            val none: Option[P] = None
+
+            println(s"arr=${[1, 2, 3]} b=${b} o=${o} none=${none} t=${(1, "two", 'c')} s=${Score(9)}")
+        """), "arr=[1, 2, 3] b=[4, 5] o=Some(3) none=None t=(1, two, c) s=score\n")
+
+@test("an object renders through its Display where its trait requires one, else its Debug")
+hlb_objects()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        main()
+            val loud: &Loud = P(4, 5)
+            val named: &Named = P(6, 7)
+
+            println(s"loud=${loud} named=${named}")
+        """), "loud=P(4,5) named=P(x: 6, y: 7)\n")
+
+@test("a callable and a closure render as '<fn>', and a raw pointer as debug shows it")
+hlb_placeholders()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(raw"""
+        twice(n: int) -> int = n * 2
+
+        main()
+            val f = (n: int) -> n + 1
+            val raw: *int = ptr_cast(4096)
+
+            println(s"fn=${&twice} closure=${f}")
+            println(s"${raw}" == debug(raw), s"${raw}".len > 2)
+        """), "fn=<fn> closure=<fn>\ntrue true\n")
+
+@test("a nested interpolation is part of the one buffer, in order")
+hlb_nested()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        main()
+            val p = P(1, 2)
+
+            println(s"${p}")
+            println(s"nest=${s"in ${p} ${Q(3, "x")}"}!")
+        """), "P(1,2)\nnest=in P(1,2) Q(a: 3, b: \"x\")!\n")
+
+@test("a join with a '?' among its holes keeps their order and leaves early with nothing leaked")
+hlb_try_join()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        told(p: P) -> P
+            println(s"told ${p.x}")
+            p
+
+        parse(s: string) -> Result[usize, string] = if s == "" then Err("empty") else Ok(s.len)
+
+        joined(s: string) -> Result[string, string] =
+            Ok(s"a${told(P(1, 0))}b${parse(s)?}c${told(P(2, 0))}")
+
+        main()
+            println(joined("xyz"))
+            println(joined(""))
+        """), "told 1\ntold 2\nOk(aP(1,0)b3cP(2,0))\ntold 1\nErr(empty)\n")
+
+@test("a generic body renders through its bound: Display, or Debug alone")
+hlb_generic_bounds()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        gen[T: Display](x: T) -> string = s"<${x}>"
+
+        gdbg[T: Debug](x: T) -> string = s"[${x}]"
+
+        main()
+            println(gen(P(1, 2)) + gen(Score(1)) + gen(7) + gdbg(Q(3, "hi")) + gdbg(Shade.Dark))
+        """), "<P(1,2)><score><7>[Q(a: 3, b: \"hi\")][Shade.Dark]\n")
+
+@test("a hole over a parameter with no rendering bound is refused in the hole's words, at the hole")
+hlb_unbounded()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        gen[T](x: T) -> string = s"<${x}>"
+
+        main()
+            println(gen(1))
+        """), ["interpolation needs 'T: Display'", "main.sysl:1:26"])
+
+@test("an interpolation over values that render themselves folds while compiling")
+hlb_folded()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        val folded = s"f=${P(7, 8)} ${Shade.Dark} ${Shape.Square(1, 2)} ${Q(1, "q")}"
+
+        const N: usize = s"${P(1, 2)}".len
+
+        main()
+            val room: [N]u8 = [0; N]
+
+            println(folded, room.len)
+        """), "f=P(7,8) Shade.Dark Shape.Square(w: 1, h: 2) Q(a: 1, b: \"q\") 6\n")
+
+@test("'@no_alloc' still refuses a hole that renders itself, and still accepts a literal")
+hlb_no_alloc()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(hlb_types + raw"""
+        @no_alloc
+        shown(p: P) -> string = s"p=${p}"
+
+        main()
+            println(shown(P(1, 2)))
+        """), ["the string a value renders as needs an allocator"])
+
+    azb_prints(azb_main(raw"""
+        @no_alloc
+        plain() -> string = s"no holes"
+
+        main()
+            println(plain())
+        """), "no holes\n")
+
+@test("a program's own 'interpolation hole' and 'shown_as' do not take a hole's rendering")
+hlb_unshadowable()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_types + raw"""
+        `interpolation hole`[T](x: T, out: *Writer, fmt: FormatSpec) = out.write("MINE".bytes)
+
+        shown_as[T](x: T, out: *Writer, fmt: FormatSpec) = out.write("MINE".bytes)
+
+        s(n: int) -> int = n + 1
+
+        main()
+            println(s"${P(1, 2)} ${Q(1, "q")}", s(1))
+        """), "P(1,2) Q(a: 1, b: \"q\") 2\n")
+
+@test("a hole that renders itself calls the library's rendering at the value's type")
+hlb_library_call()
+    if !azb_ready() then return
+
+    val ir = azb_ir(hlb_types + raw"""
+        main()
+            println(s"<${Q(1, "q")}>")
+        """)
+
+    assert(ir.contains("@sysl$interpolation$20hole.Q"), ir)
