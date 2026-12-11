@@ -629,6 +629,9 @@ function answers, the free functions stay, and the calls chain. A program's own 
 its own trait's `split` on `string`, is unaffected: a free function is not a member, and a trait the
 file declares or imports is searched before the library's.
 
+`Text` also carries **`s.copy()`**, the one member with no free function beside it: the bytes copied
+into a string that owns them (`reference/strings.md`), written `str_cast(self.bytes)`.
+
 ```sysl
 var line = "  alpha,beta,,gamma  "
 

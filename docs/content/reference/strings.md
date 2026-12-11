@@ -1199,7 +1199,8 @@ Four operations produce a string that is not a substring of one already there.
 **`s.copy()`** stops a substring holding its parent alive. Slicing is O(1) and shares the buffer, so
 a small substring keeps the *whole* parent buffer alive, as in Go. Swift addresses that with a
 distinct `Substring` type that must be copied out of explicitly; sysl keeps one type and names the
-operation that copies out.
+operation that copies out. It is the library's: a member of `sysl.text.Text`, in scope without an
+import, written `str_cast(self.bytes)`.
 
 ```sysl
 var big = "the quick brown fox"

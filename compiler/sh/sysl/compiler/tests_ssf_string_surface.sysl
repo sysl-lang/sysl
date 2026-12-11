@@ -71,24 +71,25 @@ ssf_copy_literal()
     assert_eq(ssf_ran("var c = \"abc\".copy()\nprintln(c, c.len)\n"), "abc 3\n")
 
 // -- and it is a method, because it costs something -----------------------------------------------
+//
+// **`copy` is the library's**: a member of `sysl.text.Text`, `str_cast(self.bytes)`, so it answers
+// every question an ordinary trait member does -- arity, a bare read, a bound, `@no_alloc`, a
+// program's own member of the same name -- in the words every trait member is answered in.
 
 @test("read without parentheses it says so")
 ssf_copy_without_parentheses()
     if xvr_no_library() then return
 
-    ssf_refused("var x = \"a\".copy\n",
-                "'copy' is a method of 'string' — call it with 'copy()', since it allocates and copies " +
-                "the bytes rather than naming what is already there")
+    ssf_refused("var s = \"a\"\nvar x = s.copy\n", "'copy' is a method of 'string': write 's.copy()'")
 
 @test("it takes nothing, since what it copies is what it was read off")
 ssf_copy_takes_nothing()
     if xvr_no_library() then return
 
-    ssf_refused("var x = \"a\".copy(1)\n", "'copy' takes no arguments — it copies the string it is read off")
+    ssf_refused("var x = \"a\".copy(1)\n", "method 'string.copy' takes 0 arguments, but 1 argument was given")
 
-// A compiler-provided member is reached ahead of the member table, so an `impl` may not declare one
-// of the same name — it would be registered and never found.
-@test("and an 'impl' may not declare one of the same name")
+// A trait's `impl` defines only what its trait declares, whatever other trait declares the name.
+@test("and an 'impl' of another trait may not define it")
 ssf_copy_impl_may_not_declare_it()
     if xvr_no_library() then return
 
@@ -96,13 +97,43 @@ ssf_copy_impl_may_not_declare_it()
                 "    show(self) -> int = 2\nprintln(1)\n",
                 "trait 'Show' declares no method 'copy', so this 'impl' cannot define it")
 
-// An unbounded parameter permits only what every type supports, and no trait declares `copy`.
-@test("a type parameter cannot reach it, and no bound would help")
+// An unbounded parameter permits only what every type supports; the bound that licenses `copy` is
+// the trait that declares it.
+@test("a type parameter reaches it through 'T: Text' and not without")
 ssf_copy_type_parameter()
     if xvr_no_library() then return
 
     ssf_refused("f[T](x: T) = x.copy()\nprintln(1)\n",
-                "no trait declares a method 'copy', so no bound on 'T' could license this call")
+                "'copy' needs 'T: Text' — 'T' has no bound, so nothing declares 'copy' for it; add 'T: Text'")
+    assert_eq(ssf_ran("f[T: Text](x: T) -> string = x.copy()\nprintln(f(\"hello\"[1..<3usize]))\n"), "el\n")
+
+// A trait of the program's own that declares `copy` for `string` is the one a call reaches, as it is
+// for every other member of `Text`; through a `T: Text` bound the library's is still reached.
+@test("a program's own 'copy' on string wins, and a bound still reaches the library's")
+ssf_copy_own_trait_wins()
+    if xvr_no_library() then return
+
+    val own = "trait Dup\n    copy(self) -> int\nimpl Dup for string\n    copy(self) -> int = 7\n"
+
+    assert_eq(ssf_ran_bare(own + "println(\"ab\".copy())\n"), "7\n")
+    assert_eq(ssf_ran_bare("import sysl.text.Text\n" + own + "f[T: Text](x: T) -> string = x.copy()\n" +
+                           "println(f(\"hello\"[1..<3usize]))\n"), "el\n")
+
+@test("an allocator-free module may not copy")
+ssf_copy_no_alloc()
+    if xvr_no_library() then return
+
+    ssf_refused("@no_alloc\nf(s: string) -> usize = s.copy().len\nprintln(f(\"ab\"))\n",
+                "this reaches 'string.copy', which makes heap storage, and this module declared '@no_alloc'")
+
+// A copy made in a loop out of a temporary outlives the temporary it was cut from.
+@test("copies made in a loop out of temporaries read their own bytes")
+ssf_copy_in_a_loop_balances()
+    if xvr_no_library() then return
+
+    assert_eq(ssf_ran("keep(s: string) -> string = s[2..<5usize].copy()\nvar i = 0\nvar n: usize = 0\n" +
+                      "while i < 1000\n    val w = \"abc\" + \"defgh\"\n    n += keep(w).len\n    i += 1\n" +
+                      "println(n)\n"), "3000\n")
 
 // -- a char converts to the string that spells it -------------------------------------------------
 

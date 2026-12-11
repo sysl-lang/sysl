@@ -1091,6 +1091,7 @@ trait Text
     starts_with_fold(self, prefix: string) -> bool
     ends_with_fold(self, suffix: string) -> bool
     contains_fold(self, needle: string) -> bool
+    copy(self) -> string
 ```
 
 The functions above that take a `string` first, as members of it: `s.split(",")`,
@@ -1115,6 +1116,7 @@ or its own trait's `split` on `string` is unaffected.
 | `starts_with_fold` | `starts_with_fold(self, prefix: string) -> bool` |  |
 | `ends_with_fold` | `ends_with_fold(self, suffix: string) -> bool` |  |
 | `contains_fold` | `contains_fold(self, needle: string) -> bool` |  |
+| `copy` | `copy(self) -> string` | The bytes copied into a string that owns them -- what stops a substring holding its parent buffer alive, since the result keeps only its own. |
 
 ## Implementations
 
