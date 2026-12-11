@@ -3482,20 +3482,7 @@ println(Pt(3).y)
 
 The standard library's own renames are tombstones: [`sysl.time`](/library/time/)'s `LocalDate`,
 `LocalTime`, `LocalDateTime`, `Civil`, `date_at`, `time_at` and `datetime_at`, and its free
-`resolve`; and the core module's `print`, removed in 0.19.0 when the compiler's own form gave way to
-the library's `println`, so an unmigrated call is told what to write and which `sysl fix` migration
-rewrites a tree:
-
-```sysl
-print("hi")
-```
-
-```error
-'print' was removed in 0.19.0: it is now 'println' (it prints a newline); 'sysl fix print-to-println' rewrites a tree
-```
-
-A program's own `print` — a function, a local, a parameter or a method — is found first, as any
-declaration of a tombstone's name is. `str(x)`, removed in 0.7.0, keeps its own refusal — `'str(x)' was removed in 0.7.0: write
+`resolve`, so an old call is told what to write. `str(x)`, removed in 0.7.0, keeps its own refusal — `'str(x)' was removed in 0.7.0: write
 'x.to_string()'` — because `str` is still a form the compiler supplies to an interpolation, so no
 declaration can stand in its place.
 
