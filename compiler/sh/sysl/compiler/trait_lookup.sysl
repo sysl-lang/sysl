@@ -235,7 +235,11 @@ blanket_owners(a: &Analysis, t: Type) -> Buf[(string, Buf[Type])]
         val bound = bs.at(i)
         val spelling = library_spelling(bound)
 
-        if spelling.is_some() && core_builtin(spelling.unwrap(), t)
+        if a.tables.members.call_blankets.has(key)
+            val args = call_blanket_args(a, key, t)
+
+            if args.is_some() then out.push((key, args.unwrap()))
+        else if spelling.is_some() && core_builtin(spelling.unwrap(), t)
             var args: Buf[Type] = buf()
 
             args.push(t)
@@ -243,6 +247,158 @@ blanket_owners(a: &Analysis, t: Type) -> Buf[(string, Buf[Type])]
 
     out
 end blanket_owners
+
+// **The arguments a blanket over the call family is applied at for `t`**, where it covers `t`: the
+// callable itself, then each of the block's other parameters read off the callable's own parameters
+// and result -- `A` the parameter list and `R` the result for `Fn(..A) -> R`. None where `t` is not
+// callable, where none of its arities agrees with the parts the bound settles (`Fn(int) -> R` covers
+// no `Fn(str) -> int`), or where the block's other bounds do not hold of what was read.
+//
+// Asked of the call traits a type has and never through `satisfies` for the call bound itself, which
+// is what terminates, as `blanket_owners` says.
+call_blanket_args(a: &Analysis, key: string, t: Type) -> Option[Buf[Type]]
+    val cb = a.tables.members.call_blankets.get(key).unwrap()
+    var found: Buf[(Buf[Type], Type)] = buf()
+
+    receiver_type(t) match
+        Abstract(_, bounds) ->
+            for item in bounds
+                if fn_is_pack_call(item.name) || fn_parts(item.name, item.args).is_some()
+                    // A parameter bounded by the family states its list as a tuple, and is covered
+                    // only by a block over the family: one arity's block asks for a shape it may not have.
+                    if fn_is_pack_call(item.name)
+                        if fn_is_pack_call(cb.call.name) && item.args.len() == 2 then
+                            return parameter_call_args(a, cb, t, item.args[0], item.args[1])
+                        return None
+                    end if
+
+                    found.push(fn_parts(item.name, item.args).unwrap())
+                end if
+        _ ->
+            for c in callables_of(a, t)
+                val parts = fn_parts(c.name, c.args)
+
+                if parts.is_some() then found.push(parts.unwrap())
+
+    for f in found
+        val args = if fn_is_pack_call(cb.call.name)
+            parameter_call_args(a, cb, t, call_params_tuple(a, f.0), f.1)
+        else if cb.call.args.len() == f.0.len() + 1 then fixed_call_args(a, cb, t, f.0, f.1)
+        else None
+
+        if args.is_some() then return args
+
+    None
+end call_blanket_args
+
+// The pack form's arguments: `(..A)` read off the parameter tuple, `R` off the result.
+private parameter_call_args(a: &Analysis, cb: CallBlanket, t: Type, params: Type,
+                            result: Type) -> Option[Buf[Type]]
+    var sub: Buf[Binding] = buf()
+
+    sub.push(Binding(cb.subject, t))
+
+    // The empty list is `unit`, which no tuple pattern reads a pack off.
+    if params == Unit
+        *cb.call.args[0].kind match
+            TupleType(parts, _) ->
+                if parts.len() == 1
+                    *parts[0].kind match
+                        PackType(n) -> sub.push(Binding(n, Pack(buf())))
+                        _ -> ()
+            _ -> ()
+    else
+        unify(a, cb.scope, cb.call.args[0], params, cb.order, &sub)
+
+    unify(a, cb.scope, cb.call.args[1], result, cb.order, &sub)
+    applied_call_args(a, cb, t, sub)
+end parameter_call_args
+
+// One arity's arguments: each parameter and the result read off the callable's own.
+private fixed_call_args(a: &Analysis, cb: CallBlanket, t: Type, params: Buf[Type],
+                        result: Type) -> Option[Buf[Type]]
+    var sub: Buf[Binding] = buf()
+
+    sub.push(Binding(cb.subject, t))
+
+    for i in 0..<params.len()
+        unify(a, cb.scope, cb.call.args[i], params[i], cb.order, &sub)
+
+    unify(a, cb.scope, cb.call.args[params.len()], result, cb.order, &sub)
+    applied_call_args(a, cb, t, sub)
+end fixed_call_args
+
+// The block's arguments in its order, once every parameter is read and the block's bounds -- the call
+// bound's settled parts among them -- hold of what was read.
+private applied_call_args(a: &Analysis, cb: CallBlanket, t: Type, sub: Buf[Binding]) -> Option[Buf[Type]]
+    var out: Buf[Type] = buf()
+
+    for n in cb.order
+        var got: Option[Type] = None
+
+        for b in sub
+            if b.name == n && got.is_none() then got = Some(b.ty)
+
+        if got.is_none() then return None
+
+        out.push(got.unwrap())
+    end for
+
+    val call = resolve_bound(a, cb.scope, cb.span, cb.call, sub)
+
+    if !meets_call_family_settled(a, call, t) then return None
+
+    for nb in cb.bounds
+        var ty: Option[Type] = None
+
+        for b in sub
+            if b.name == nb.name && ty.is_none() then ty = Some(b.ty)
+
+        if ty.is_none() then continue
+
+        for item in nb.bounds
+            if nb.name == cb.subject && (fn_is_pack_call(item.name) || fn_is_call(item.name)) then continue
+            if !satisfies(a, resolve_bound(a, cb.scope, cb.span, item, sub), ty.unwrap()) then return None
+    end for
+
+    Some(out)
+end applied_call_args
+
+// Whether `t` has a call trait whose parameters and result are the settled bound's own.
+private meets_call_family_settled(a: &Analysis, call: Bound, t: Type) -> bool
+    if fn_is_pack_call(call.name) then return meets_call_family(a, call, t)
+
+    val want = fn_parts(call.name, call.args)
+
+    if want.is_none() then return false
+
+    receiver_type(t) match
+        Abstract(_, bounds) ->
+            for item in bounds
+                val got = fn_parts(item.name, item.args)
+
+                if got.is_some() && same_types(got.unwrap().0, want.unwrap().0) &&
+                   type_eq(got.unwrap().1, want.unwrap().1) then return true
+            return false
+        _ -> ()
+
+    for c in callables_of(a, t)
+        val got = fn_parts(c.name, c.args)
+
+        if got.is_some() && same_types(got.unwrap().0, want.unwrap().0) &&
+           type_eq(got.unwrap().1, want.unwrap().1) then return true
+
+    false
+end meets_call_family_settled
+
+private same_types(xs: Buf[Type], ys: Buf[Type]) -> bool
+    if xs.len() != ys.len() then return false
+
+    for i in 0..<xs.len()
+        if !type_eq(xs[i], ys[i]) then return false
+
+    true
+end same_types
 
 // The key a **writable** view also answers to: the read-only view of the same elements.
 //
@@ -1338,6 +1494,12 @@ blanket_keys_of_bounds(a: &Analysis, bounds: Buf[Bound], t: Type) -> Buf[string]
 
     for i in 0..<bs.len()
         var covered = false
+
+        // A block over the call family asks the parameter's call bound for its parts, as of a type.
+        if a.tables.members.call_blankets.has(bs.key_at(i))
+            if call_blanket_args(a, bs.key_at(i), t).is_some() then out.push(bs.key_at(i))
+            continue
+        end if
 
         for item in bounds
             val closure = trait_closure(a, item, self_binding(t))

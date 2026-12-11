@@ -220,6 +220,28 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
                                already[i].span)
             return Impl(block, span, scope, im.joined)
 
+    // **Two blocks over the call family for one trait overlap**, whatever their bounds: a type may
+    // implement the call traits of several arities, so even `Fn(int) -> R` and `Fn(int, int) -> R`
+    // meet in one value, with nothing to pick between the two blocks.
+    if a.tables.members.call_blankets.has(home.key)
+        val calls = a.tables.members.call_blankets
+
+        for i in 0..<calls.len()
+            if calls.key_at(i) == home.key then continue
+
+            val rows = impls_of(a, key.unwrap(), calls.key_at(i))
+
+            if !rows.is_empty()
+                a.fault_redeclared(scope, span, s"every callable already implements " +
+                                   s"'${show_bound(a, bound, subject)}' through one block over the call " +
+                                   "family, and a second would cover some callables twice — a value " +
+                                   "may implement the call traits of several arities, so one block " +
+                                   "covers them all", rows[0].scope, rows[0].span)
+                return Impl(block, span, scope, im.joined)
+            end if
+        end for
+    end if
+
     // **A blanket block covering the subject is an implementation the subject already has**, and the
     // list above cannot see it: a blanket is filed under its bound's key rather than under any
     // type's. The case is a subtype of a built-in -- `type Stamp = new i64` is the program's own type,
@@ -229,6 +251,9 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     val blankets = blanket_owners(a, ty)
 
     for i in 0..<blankets.len()
+        // A call-family blanket is asked once every block is in (`check_impl_overrides`).
+        if a.tables.members.call_blankets.has(blankets[i].0) then continue
+
         if !block.overrides && impl_at(a, bound, blankets[i].0, ty, blankets[i].1).is_some()
             // The subtype half is said only where there is a subtype: on a built-in written out in
             // full the clause would be about a type that is not there.
@@ -360,7 +385,11 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     // behaviour`), so one written for it replaces an inherited one and must say so. The family blankets
     // were asked above; what is held is the chain itself -- a nearer subtype's block, which may be
     // written below this one, and the root scalar's own (`impl Display for f64`).
-    if ty != Unknown && (block.overrides || underlying(ty) != ty)
+    //
+    // **So is a block for a type written out in full**, which a blanket over the call family covers
+    // once the type has a call trait: the `impl Fn1` and the blanket may each be written below it.
+    if ty != Unknown && (block.overrides || underlying(ty) != ty ||
+                          (!block.derived && !home.shaped() && home.tparams.is_empty()))
         a.tables.override_checks.push(OverrideCheck(home.label, bound, ty, span, scope, block.overrides))
 
     // The associated types the block supplies, in its own terms -- the same substitution the subject
@@ -952,7 +981,13 @@ check_impl_overrides(a: &Analysis)
                 a.fault(c.scope, c.span, s"'${c.label}' already implements " +
                         s"'${show_bound(a, c.bound, c.subject)}' — '${type_show(from.unwrap())}' does" +
                         inherited_clause())
+            else if overridden(a, c.bound, c.subject, call_owners(a, c.subject))
+                a.fault(c.scope, c.span, s"'${c.label}' already implements " +
+                        s"'${show_bound(a, c.bound, c.subject)}' — every callable does, through one " +
+                        "block written over the call family, and this type has a call trait — write " +
+                        "'override impl' to replace it for this one type")
             continue
+        end if
 
         if from.is_some() then continue
         if overridden(a, c.bound, c.subject, shape_owners(c.subject)) then continue
@@ -967,6 +1002,18 @@ end check_impl_overrides
 // came from: why the subtype has it, and the spelling that replaces it.
 private inherited_clause() -> string =
     ", and a subtype has its base's memberships — write 'override impl' to replace it for this one type"
+
+// The call-family blankets covering `t`, among `blanket_owners`.
+private call_owners(a: &Analysis, t: Type) -> Buf[(string, Buf[Type])]
+    var out: Buf[(string, Buf[Type])] = buf()
+
+    if a.tables.members.call_blankets.len() == 0 then return out
+
+    for item in blanket_owners(a, t)
+        if a.tables.members.call_blankets.has(item.0) then out.push(item)
+
+    out
+end call_owners
 
 // Whether one of `owners` implements `bound` for `subject`.
 private overridden(a: &Analysis, bound: Bound, subject: Type, owners: Buf[(string, Buf[Type])]) -> bool
@@ -1428,12 +1475,29 @@ private structural_target(a: &Analysis, scope: Scope, span: Span, block: ImplDec
         _ -> None
 
     var head = impl_shape(a, block, ty)
+    // A blanket over the call family has a key of its own, and its parameters' order with it.
+    var call_key: Option[string] = None
+    var call_order: Buf[string] = buf()
+    var call_name = ""
 
-    if blanket.is_some() then head = Some(blanket_key(blanket.unwrap()))
+    if blanket.is_some() && (fn_is_pack_call(blanket.unwrap()) || fn_is_call(blanket.unwrap()))
+        val name = *block.for_type.kind match
+            NamedType(n, _) -> n
+            _ -> ""
+
+        call_name = s"call${a.tables.members.call_blankets.len()}"
+        call_key = register_call_blanket(a, scope, span, block, name, blanket_key(call_name))
+
+        if call_key.is_some() then call_order = a.tables.members.call_blankets.get(call_key.unwrap()).unwrap().order
+    end if
+
+    if call_key.is_some() then head = Some(call_key.unwrap())
+    else if blanket.is_some() then head = Some(blanket_key(blanket.unwrap()))
 
     // Recorded where it is decided, since this is the only place that knows the block was a blanket:
     // the key alone cannot be read back out of the table it is filed in.
-    if blanket.is_some() then
+    if call_key.is_some() then a.tables.members.blankets.put(call_key.unwrap(), blanket.unwrap())
+    else if blanket.is_some() then
         a.tables.members.blankets.put(blanket_key(blanket.unwrap()), blanket.unwrap())
 
     if block.tparams.is_empty() then
@@ -1445,7 +1509,10 @@ private structural_target(a: &Analysis, scope: Scope, span: Span, block: ImplDec
     var order: Buf[string] = buf()
     var symbol = ""
 
-    if blanket.is_some()
+    if call_key.is_some()
+        order = call_order
+        symbol = s"bound.${call_name}"
+    else if blanket.is_some()
         order = blanket_args(a, scope, span, block)
         // **The bound is named by its KEY rather than its spelling**, which is what every other
         // emitted name does and is load-bearing for the same reason: nothing about the symbol
@@ -1529,6 +1596,10 @@ closed_bound(a: &Analysis, scope: Scope, span: Span, ty: Type, bounds: Buf[Bound
         val spelling = library_spelling(item.name)
 
         if spelling.is_some() && core_closed(spelling.unwrap()) then closed.push(item.name)
+        // **The call family is closed too**: what implements a call trait is a closure, a named
+        // function, an object of one, or a type that wrote the `impl` -- every one of which the
+        // compiler can ask of a type without asking the block back.
+        else if call_bound(item) then closed.push(item.name)
 
     if closed.is_empty()
         // Any other parameter stands for any type at all, so the block would be saying how every
@@ -1552,6 +1623,57 @@ closed_bound(a: &Analysis, scope: Scope, span: Span, ty: Type, bounds: Buf[Bound
 
     Some(closed[0])
 end closed_bound
+
+// Whether a bound is one of the call family's: `Fn(..A) -> R`, or one arity's `Fn(int) -> R`.
+private call_bound(b: Bound) -> bool = fn_is_pack_call(b.name) || fn_parts(b.name, b.args).is_some()
+
+// Files a blanket over the call family under a key of its own, with what `call_blanket_args` needs to
+// read the block's parameters off a callable. Every parameter but the subject must be named in the
+// subject's call bound, since the callable is all a use supplies.
+private register_call_blanket(a: &Analysis, scope: Scope, span: Span, block: ImplDecl, subject: string,
+                               key: string) -> Option[string]
+    var call: Option[BoundRef] = None
+
+    for nb in block.bounds
+        if nb.name == subject
+            for b in nb.bounds
+                if call.is_none() && (fn_is_pack_call(b.name) || fn_is_call(b.name)) then call = Some(b)
+
+    if call.is_none() then return None
+
+    var order: Buf[string] = buf()
+    var missing: Buf[string] = buf()
+
+    order.push(subject)
+
+    var names: Buf[string] = buf()
+
+    for n in block.tparams
+        names.push(n)
+
+    for n in block.tpacks
+        names.push(n)
+
+    for n in names
+        if n == subject || holds_string(order, n) then continue
+
+        var one: Buf[string] = buf()
+
+        one.push(n)
+
+        if any_ref_mentions(call.unwrap().args, one) then order.push(n) else missing.push(n)
+
+    if !missing.is_empty()
+        a.fault(scope, span, s"'${joined(missing, "', '")}' is declared by this 'impl' but does not " +
+                s"appear in '$subject''s call bound, so nothing would ever fix it — a block over every " +
+                "callable reads its other parameters off the callable's own parameters and result")
+        return None
+    end if
+
+    a.tables.members.call_blankets.put(key, CallBlanket(subject, call.unwrap(), order, block.bounds,
+                                                        scope, span))
+    Some(key)
+end register_call_blanket
 
 // The shape key **this block** is filed under, which the subject as *written* decides rather than the
 // type it resolved to: a value parameter stands at zero for the walk that checks the block's body, so
