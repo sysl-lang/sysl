@@ -1,0 +1,128 @@
+module sysl
+
+/** What the prefix of an interpolated literal names: `id"a${x}b"` evaluates `id`, then every hole in
+ * the order written, then hands the pieces to the builder `id.start` makes, and answers what its
+ * `finish` answers.
+ *
+ * `start` is told the literal's byte count and its number of holes, both constants, so a builder can
+ * size its storage once. A literal with no holes goes to `whole` instead, which by default is a
+ * builder fed the one piece; a prefix whose answer can be the literal itself (`s"abc"`) says so by
+ * overriding it, and the literal stays the immortal constant it was written as.
+ */
+trait Interpolator
+    type Builder: Building
+    start(self, literal_bytes: usize, holes: usize) -> Self::Builder
+    whole(self, text: string) -> Self::Builder::Output
+        var b = self.start(text.bytes.len, 0)
+        b.literal(text)
+        b.finish()
+
+/** What an interpolation feeds, piece by piece: each literal piece, escape sequences decoded, and
+ * each hole's value, in the order written; then `finish` once for the answer. A hole may hold a value
+ * of any type, so a builder that takes only some refuses the rest with `compile_error` in `hole`,
+ * which the compiler reports at the hole.
+ */
+trait Building
+    type Output
+    literal(*self, text: string)
+    hole[T](*self, x: T)
+    finish(*self) -> Self::Output
+
+/** The prefix `s`: the string the pieces make, each hole rendered as `println` renders it. */
+struct S
+
+impl Interpolator for S
+    type Builder = Rendering
+    start(self, literal_bytes: usize, holes: usize) -> Rendering = Rendering(null, 0, 0, [0; 64])
+    override whole(self, text: string) -> string = text
+
+/** The interpolator `s"…"` calls. A local or a parameter named `s` hides it, as it hides any name;
+ * `sysl.s"…"` still reaches it.
+ */
+val s = S()
+
+/** The buffer an `s"…"` renders into: a header -- the bytes, how many are used, how many fit -- and
+ * 64 bytes of scratch the bytes land in before they outgrow the frame. Its layout is the compiler's
+ * runtime buffer (`writer_runtime.sysl`'s `buffer_lty`), and `put`, `put_char` and `finish` are that
+ * buffer's own definitions, reached by `extern`: past the scratch the bytes move to the heap, capacity
+ * doubles, and `finish` hands heap bytes over as the string's storage rather than copying them.
+ * A zeroed header is a fresh buffer.
+ */
+struct Rendering
+    bytes: *u8
+    len: usize
+    cap: usize
+    scratch: [64]u8
+end Rendering
+
+private extern "sysl.w.buf.put" rendering_put(r: *Rendering, src: *const u8, n: usize)
+private extern "sysl.w.buf.char" rendering_char(r: *Rendering, cp: u32)
+private extern "sysl.w.buf.finish_into" rendering_finish(r: *Rendering, out: *string)
+
+impl Fallible for Rendering
+
+impl Writer for Rendering
+    @inline
+    write(*self, bytes: []const u8) = rendering_put(self, sysl.slices.as_ptr(bytes), bytes.len)
+
+impl Building for Rendering
+    type Output = string
+
+    @inline
+    literal(*self, text: string) = rendering_put(self, sysl.slices.as_ptr(text.bytes), text.bytes.len)
+
+    @inline
+    hole[T](*self, x: T) = rendered(self, x)
+
+    @inline
+    finish(*self) -> string
+        var out = ""
+        rendering_finish(self, &out)
+        out
+
+// One hole, as `println` shows the value: digits for an integer of a base type, the bytes of a
+// string, a float's shortest reading, a value's own `Display`, and otherwise what `debug` shows.
+@inline
+private rendered[T](b: *Rendering, x: T)
+    if const T: Integer
+        if const T::Name != T::Base::Name
+            x.display(b, FormatSpec(0, -1, false))
+        elif const holds_ten[T::Base]()
+            var d: [digits_room[T::Base]()]u8
+
+            b.write(d[render_int(T::Base(x), d[..])..])
+        else
+            rendered(b, i64(x))
+    elif const T::Name != T::Base::Name
+        if const T: Display
+            x.display(b, FormatSpec(0, -1, false))
+        else
+            rendered(b, T::Base(x))
+    elif const T::Kind == Kind.String
+        b.literal(x)
+    elif const T::Kind == Kind.Bool
+        b.literal(if x then "true" else "false")
+    elif const T::Kind == Kind.Char
+        rendering_char(b, u32(x))
+    elif const T::Kind == Kind.Float
+        if const T::Name == "real"
+            plain_real(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "f32"
+            plain_f32(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "f16"
+            plain_f16(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "bf16"
+            plain_bf16(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "f128"
+            plain_quad(x, b, FormatSpec(0, -1, false))
+        else
+            x.display(b, FormatSpec(0, -1, false))
+    else
+        `interpolation hole`(x, b, FormatSpec(0, -1, false))
+end rendered
+
+/** `x.to_string()`: the string `s"${x}"` makes, through the same `hole`. */
+`to string`[T](x: T) -> string
+    var b = s.start(0, 1)
+    b.hole(x)
+    b.finish()
