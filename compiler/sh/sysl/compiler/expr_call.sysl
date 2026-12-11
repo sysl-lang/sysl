@@ -2532,14 +2532,23 @@ private format_call(cx: &Analyzer, span: Span, arg: Expr, spec: string, written:
 
     if c == '?' then return spec_render(cx, span, v, spec, counts)
 
-    // A conversion says what kind of value it renders, and a value of another kind is a mistake in
-    // the specifier rather than something to convert: `%d` over a float would silently truncate it.
+    // **Whether the conversion fits the value is the library's to say** (`sysl.fmt.format_check`,
+    // made real at this specifier and this type): a conversion says what kind of value it renders, and
+    // a value of another kind is a mistake in the specifier rather than something to convert -- `%d`
+    // over a float would silently truncate it. Its instance refuses with `compile_error`, told at
+    // this hole. A generic's body is checked in each instance, at the type that instance chose.
+    //
+    // A compilation given no standard module still types the hole; only its lowering needs the
+    // library's renderer, and `gen_format` records a gap for it there.
+    if library_key(cx, "format_check").is_none() then return TExpr(span, TFormat(v, spec, counts))
+
+    if !cx.at_definition then format_check_call(cx, span, spec, ty)
+
+    // What follows picks the renderer by the value's type; a pair the library refused takes none.
     val fits = if spec_is_int(c) then written_integer(ty)
     else if spec_is_float(c) then written_floating(ty)
     else ty == Str
 
-    // A compilation given no standard module still types the hole; only its lowering needs the
-    // library's renderer, and `gen_format` records a gap for it there.
     if fits && spec_is_int(c) && library_key(cx, "format_int").is_some() then
         return int_format_call(cx, span, v, ty, spec, counts)
 
@@ -2565,22 +2574,27 @@ private format_call(cx: &Analyzer, span: Span, arg: Expr, spec: string, written:
     if spec_is_str(c) && own && renders_itself(cx, ty) then
         return spec_render(cx, span, v, spec, counts)
 
-    // **The refusal is the library's** (`sysl.fmt.format_check[Spec, T, Own]`): its instance raises
-    // it with `compile_error`, at this hole. A `%s` over a value with no rendering at all is the one
-    // the library cannot see -- a supplied `Debug` is no bound a body can test -- so it stays here.
-    if library_key(cx, "format_check").is_some() && !(spec_is_str(c) && !scalar_render(underlying(ty))) then
-        var targs: Buf[Type] = buf()
+    // **A `%s` over a value with no rendering at all is the one refusal the library cannot make**: a
+    // supplied `Debug` or an erased owner is no bound an `if const` can test, so it is said here.
+    if spec_is_str(c) && !scalar_render(underlying(ty)) then
+        return cx.err(span, s"format '$spec' expects ${spec_expects(c)}, but the value has type " +
+                      type_show(ty))
 
-        targs.push(spec_arg(spec))
-        targs.push(ty)
-        targs.push(ConstArg(from_int(if replaces_display(cx, ty) then 1 else 0), Bool, false, buf()))
-        library_generic_call_of(cx, span, "format_check", targs, buf())
-        return bad_expr(span)
-    end if
-
-    cx.err(span, s"format '$spec' expects ${spec_expects(c)}, but the value has type " +
-           type_show(ty))
+    // The library refused the pair at this hole, or this is a generic's definition, whose instances
+    // say it at their own types.
+    bad_expr(span)
 end format_call
+
+// `sysl.fmt.format_check[Spec, T, Own]()` made real for one hole. `Own` is the one fact no reflection
+// constant gives the library: that the type replaced its scalar's `Display` with an `override impl`.
+private format_check_call(cx: &Analyzer, span: Span, spec: string, ty: Type)
+    var targs: Buf[Type] = buf()
+
+    targs.push(spec_arg(spec))
+    targs.push(ty)
+    targs.push(ConstArg(from_int(if replaces_display(cx, ty) then 1 else 0), Bool, false, buf()))
+    library_generic_call_of(cx, span, "format_check", targs, buf())
+end format_check_call
 
 // **An integer under a specifier is rendered by the library's `format_int`, never by C's
 // `snprintf`**, so `${n}%08x` means the same on a target with no C library as on a hosted one. The

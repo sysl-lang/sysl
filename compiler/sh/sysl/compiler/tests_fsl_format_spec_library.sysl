@@ -1,0 +1,238 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// A hole's printf specifier is checked by the library: `sysl.fmt.format_check[Spec, T, Own]`, made
+// real at every hole written with a specifier, refuses a conversion its value cannot take with
+// `compile_error`, and `sysl.fmt.format_spec_at[Spec]` builds the `FormatSpec` a value that renders
+// itself is handed. The compiler keeps the lexer's grammar, the choice of renderer by type, `Own`, and
+// the one refusal no bound can express (`%s` over a value with no rendering at all).
+//
+// The axes: each conversion family (integer, float, string, `%?`) crossed with each kind of value
+// (integer, float, fixed point, `bool`, `char`, `string`, a scalar subtype with and without a
+// `Display` of its own, a struct, a tuple, an array, a pointer, a function); where the hole is (a plain body, a
+// generic body instantiated at a refused type, two holes on one literal, a hole on a later line); the
+// specifier's written width, precision and flags against a `*` width or precision a hole computes; and
+// the library's generics called directly with a specifier from a `const`. A refusal is placed at the
+// literal that holds the hole, as every complaint about what a hole's specifier asks is.
+//
+// Skipped: build modes, codegen units and bare metal -- the check is said while typing and folds to
+// nothing, and the renderers below it are `tests_fsx`, `tests_ffx` and `tests_fsb`'s.
+
+// -- the harnesses --------------------------------------------------------------------------------
+
+private var fsl_library_cache: Buf[Program] = buf()
+private var fsl_library_read: bool = false
+
+private fsl_library() -> Buf[Program]
+    if fsl_library_read then return fsl_library_cache
+
+    fsl_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> fsl_library_cache = units
+
+    fsl_library_cache
+end fsl_library
+
+// Every diagnostic the body pass gives a file, each as `line:col: message`, one to a line.
+private fsl_said(text: string) -> string
+    val parsed = parse(source_of("test.sysl", text))
+
+    assert(parsed.ok(), "the program does not parse")
+
+    var units: Buf[Program] = buf()
+
+    for item in fsl_library() do units.push(item)
+
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, host_target())
+    var out = ""
+
+    for i in 0..<done.reported.len()
+        val p = done.reported[i]
+        val at = p.src.locate(p.diag.span.start)
+
+        if i > 0 then out = out + "\n"
+
+        out = out + s"${at.line}:${at.col}: ${p.diag.message}"
+
+    out
+end fsl_said
+
+private fsl_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end fsl_ready
+
+// What a one-file program prints, or why it did not build.
+private fsl_ran(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-fsl").unwrap(), "//", "/")
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val built = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    built match
+        Err(why) ->
+            val said = replace_all(failure_text(why), root, "@")
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end fsl_ran
+
+private fsl_prints(text: string, expected: string)
+    if !fsl_ready() then return
+
+    assert_eq(fsl_ran(text), expected)
+
+private fsl_refused(text: string, expected: string)
+    if std_root().is_err() then return
+
+    assert_eq(fsl_said(text), expected)
+
+// -- each refusal, at its hole --------------------------------------------------------------------
+
+@test("an integer conversion over a float is refused at the literal")
+fsl_int_over_float() =
+    fsl_refused("use() -> string = f\"v ${2.5}%d\"\n",
+                "1:19: format '%d' expects an integer, but the value has type real")
+
+@test("a float conversion over an integer is refused")
+fsl_float_over_int() =
+    fsl_refused("use(n: int) -> string = f\"${n}%8.2f\"\n",
+                "1:25: format '%8.2f' expects a float, but the value has type int")
+
+@test("%s over an integer, a bool and a char is refused, each at its own literal")
+fsl_str_over_scalars()
+    fsl_refused("use(n: int) -> string = f\"${n}%s\"\n" +
+                "two(b: bool) -> string = f\"${b}%-4s\"\n" +
+                "three(c: char) -> string = f\"${c}%s\"\n",
+                "1:25: format '%s' expects a string, but the value has type int\n" +
+                "2:26: format '%-4s' expects a string, but the value has type bool\n" +
+                "3:28: format '%s' expects a string, but the value has type char")
+
+@test("%s over a scalar subtype with no Display of its own is refused under the subtype's name")
+fsl_str_over_subtype() =
+    fsl_refused("type Pct = u8 within 0..100\nuse(p: Pct) -> string = f\"${p}%s\"\n",
+                "2:25: format '%s' expects a string, but the value has type Pct")
+
+@test("an integer conversion over a string and over a fixed-point value is refused")
+fsl_int_over_string_and_fixed()
+    fsl_refused("use(s: string) -> string = f\"${s}%x\"\ntwo(q: q15) -> string = f\"${q}%d\"\n",
+                "1:28: format '%x' expects an integer, but the value has type string\n" +
+                "2:25: format '%d' expects an integer, but the value has type q15")
+
+@test("a float conversion over a bool is refused")
+fsl_float_over_bool() =
+    fsl_refused("use(b: bool) -> string = f\"${b}%e\"\n",
+                "1:26: format '%e' expects a float, but the value has type bool")
+
+@test("a refusal with a counted width names the specifier as written")
+fsl_counted_width_refused() =
+    fsl_refused("use(x: real, w: int) -> string = f\"${x}%${w}d\"\n",
+                "1:34: format '%*d' expects an integer, but the value has type real")
+
+@test("two refused holes on one literal are each said, and a good one beside them is not")
+fsl_two_holes() =
+    fsl_refused("use(x: real, n: int) -> string = f\"${x}%d ${n}%5d ${n}%s\"\n",
+                "1:34: format '%d' expects an integer, but the value has type real\n" +
+                "1:34: format '%s' expects a string, but the value has type int")
+
+@test("a hole in a generic body is refused at each instantiation that gives a bad pair, and only there")
+fsl_generic_body() =
+    fsl_refused("show[T](x: T) -> string = f\"${x}%d\"\n" +
+                "use() -> string = show(1) + show(2.5) + show(true) + show(u8(3))\n",
+                "1:27: format '%d' expects an integer, but the value has type real\n" +
+                "1:27: format '%d' expects an integer, but the value has type bool")
+
+@test("a generic body that is never instantiated at a bad type says nothing")
+fsl_generic_body_good() =
+    fsl_refused("show[T](x: T) -> string = f\"${x}%5.1f\"\nuse() -> string = show(2.5) + show(q15(0.5))\n", "")
+
+@test("%s over a tuple, an array, a pointer and a function renders it rather than refusing it")
+fsl_str_over_compound() =
+    fsl_refused("a(t: (int, int)) -> string = f\"${t}%s\"\nb(x: [3]int) -> string = f\"${x}%s\"\n" +
+                "c(f: *int) -> string = f\"${f}%5s\"\nd(f: (int) -> int) -> string = f\"${f}%s\"\n", "")
+
+@test("%? takes any value at all")
+fsl_debug_takes_anything() =
+    fsl_refused("struct P\n    x: int\nuse(p: P, b: bool) -> string = f\"${p}%? ${b}%5? ${1.5}%?\"\n", "")
+
+@test("the library's check called with a specifier from a const is refused at the call")
+fsl_check_from_const() =
+    fsl_refused("import sysl.fmt.format_check\nconst S: string = \"%x\"\nuse() = format_check[S, real, false]()\n",
+                "3:21: format '%x' expects an integer, but the value has type real")
+
+@test("the library's check over a good pair from a const says nothing")
+fsl_check_from_const_good() =
+    fsl_refused("import sysl.fmt.format_check\nconst S: string = \"%-08x\"\nuse() = format_check[S, u16, false]()\n", "")
+
+// -- what renders, as before ----------------------------------------------------------------------
+
+@test("every written width, precision and flag renders as it did")
+fsl_written_specs() =
+    fsl_prints("type Pct = u8 within 0..100\ntype Shown = new int\n" +
+               "override impl Display for Shown\n    display(self, out: *Writer, fmt: FormatSpec) = out.write(\"shown\".bytes)\n" +
+               "val p: Pct = 42\n" +
+               "println(f\"[${p}%5d|${p}%x|${-5}%+d|${255}%#x|${255}%X|${5}%b|${7}%-4d|${7}%04o]\")\n" +
+               "println(f\"[${Shown(3)}%s|${Shown(3)}%d|${\"ab\"}%-5s|${\"abcdef\"}%.3s|${\"ab\"}%5s]\")\n" +
+               "println(f\"[${1.5}%g|${3.14159}%8.3f|${2.5}%-9.2e|${2.5}%.f|${q15(0.5)}%.3f|${1.0f128}%.2f]\")\n",
+               "[   42|2a|-5|0xff|FF|101|7   |0007]\n" +
+               "[shown|3|ab   |abc|   ab]\n" +
+               "[1.5|   3.142|2.50e+00 |2|0.500|1.00]\n")
+
+@test("a width and a precision a hole computes render as they did, a negative width left-justifying")
+fsl_counted_specs() =
+    fsl_prints("struct E\n    n: int\nimpl Display for E\n" +
+               "    display(self, out: *Writer, fmt: FormatSpec) = out.write(s\"e${fmt.width}/${fmt.prec}/${fmt.left}\".bytes)\n" +
+               "val w = 7\nval pr = 2\n" +
+               "println(f\"[${3.14159}%${w}.${pr}f|${12}%-${w}d|${\"xyz\"}%${w}s|${2.5}%.${pr}e|${12}%${-w}d]\")\n" +
+               "println(f\"[${E(1)}%${w}s|${E(1)}%-${w}.${pr}s|${E(1)}%${-w}.${-pr}s|${E(1)}%4.${pr}s|${E(1)}%-3s]\")\n",
+               "[   3.14|12     |    xyz|2.50e+00|12     ]\n" +
+               "[e7/-1/false|e7/2/true|e7/-1/true|e4/2/false|e3/-1/true]\n")
+
+@test("a hole in a generic body renders at each instantiation's type")
+fsl_generic_renders() =
+    fsl_prints("type Pct = u8 within 0..100\n" +
+               "show[T](x: T) -> string = f\"[${x}%6d|${x}%-6x|${x}%06o]\"\n" +
+               "showf[T](x: T) -> string = f\"[${x}%8.3f|${x}%-9.2e]\"\n" +
+               "val p: Pct = 42\nprintln(show(42), show(p), showf(2.5), showf(q15(0.25)))\n",
+               "[    42|2a    |000052] [    42|2a    |000052] [   2.500|2.50e+00 ] [   0.250|2.50e-01 ]\n")
+
+@test("format_spec_at over a specifier from a const folds the written parts and reads each star")
+fsl_spec_at_from_const() =
+    fsl_prints("import sysl.fmt.format_spec_at\n" +
+               "const A: string = \"%-08.3f\"\nconst B: string = \"%*.*s\"\nconst C: string = \"%5.*d\"\n" +
+               "show(f: FormatSpec) = println(s\"${f.width} ${f.prec} ${f.left}\")\n" +
+               "show(format_spec_at[A](99, 99))\nshow(format_spec_at[B](-6, 4))\nshow(format_spec_at[B](6, -2))\n" +
+               "show(format_spec_at[C](99, 3))\nshow(format_spec_at[\"%d\"](99, 99))\n",
+               "8 3 true\n6 4 true\n6 -1 false\n5 3 false\n0 -1 false\n")

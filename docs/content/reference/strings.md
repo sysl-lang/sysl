@@ -926,6 +926,29 @@ format '%s' expects a string, but the value has type int
 
 `%?` takes any value (below), `%d %i %x %X %o %u %b` want an integer, `%f %e %g %E %G` a float or a
 [fixed-point](/reference/fixed-point/#under-a-format-specifier) value, and `%s` a string or any value that is not a scalar, which renders as `to_string` would render it.
+
+**The check is library code.** Every hole written with a specifier makes the library's
+`sysl.fmt.format_check[Spec, T, Own]` real at that specifier — a
+[string value parameter](/reference/generics/#a-string-value-parameter) — and that value's type, and
+its body refuses a pair that does not fit with `compile_error`, said at the literal holding the
+hole. So a hole in a generic body is checked at each type an instantiation chooses, and refused only
+where one does not fit:
+
+```sysl
+show[T](x: T) -> string = f"[${x}%5d]"
+
+println(show(42))
+println(show(2.5))
+```
+
+```error
+format '%d' expects an integer, but the value has type real
+```
+
+The `FormatSpec` a value that renders itself is handed is built the same way, by
+`sysl.fmt.format_spec_at[Spec](width, prec)`: the written width, precision and `-` fold while
+compiling, and only a `*` is read at run time.
+
 An unsigned
 conversion reads the value at its own width — `%x` of an `i32 -1` is `ffffffff`, of a `u8 255` is
 `ff` — while `%d` keeps the value's sign; `%b` is binary, and `#` gives it a `0b`. Under `%s` a
