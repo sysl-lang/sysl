@@ -2450,50 +2450,6 @@ private enum_cast_at(cx: &Analyzer, span: Span, en: Type, written: string, args:
         _ -> bad_expr(span)
 end enum_cast_at
 
-
-// The string of a value already read -- what an interpolation hole and `x.to_string()` both become,
-// so the two spellings lower to the same code. `form` is what a bound's refusal names as the
-// reader's own spelling: `"interpolation"` or `"to_string"`.
-//
-// **A rendering splits on whether the value is a scalar.** A float is written as Rust's `{}` writes it, at
-// its own width: the fewest digits that read back as a value of that type, set out positionally
-// (`sysl.fmt.format_real_plain`). A number, a bool, a character and a `string` each go out directly;
-// everything else writes itself into a buffer through its `Display`, and the bytes that land there
-// become the string.
-str_of(cx: &Analyzer, span: Span, v: TExpr, form: string) -> TExpr
-    // A `new` type that overrides `Display`, and every subtype narrowing one, renders through that
-    // block, never through its scalar's direct path.
-    if replaces_display(cx, texpr_type(v)) then return str_render(cx, span, v, form)
-
-    val plain = plain_float_call(cx, span, v)
-
-    if plain.is_some() then return plain.unwrap()
-
-    if scalar_render(texpr_type(v)) then return TExpr(span, TStr(v))
-
-    str_render(cx, span, v, form)
-end str_of
-
-// `str` of a float: the library's plain renderer for its width, the value crossing at that width so
-// that its digits are the ones the width needs. None where the value is not a float.
-private plain_float_call(cx: &Analyzer, span: Span, v: TExpr) -> Option[TExpr]
-    val ty = texpr_type(v)
-
-    val at: (string, Type) = underlying(ty) match
-        Floating(32, _, _) -> ("format_f32_plain", Floating(32, false, None))
-        Floating(16, true, _) -> ("format_bf16_plain", Floating(16, true, None))
-        Floating(16, _, _) -> ("format_f16_plain", Floating(16, false, None))
-        Floating(128, _, _) -> ("format_f128_plain", Floating(128, false, None))
-        Floating(_, _, _) -> ("format_real_plain", real_type())
-        _ -> ("", Unknown)
-
-    if at.0 == "" then return None
-
-    val value = if type_eq(ty, at.1) then v else TExpr(span, TCast(v, at.1))
-
-    Some(library_result_call(cx, span, at.0, value))
-end plain_float_call
-
 // What a plain alias stands for, where the resolution has already made it real.
 //
 // **A plain alias records the base type ITSELF** rather than a `Constrained` record over it, which

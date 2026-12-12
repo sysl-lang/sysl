@@ -42,55 +42,6 @@ private plan_call(span: Span, plan: (TExpr, string, Option[int]), out: TExpr, sp
             TExpr(span, TCall(plan.1, all, Unit, false))
 end plan_call
 
-// Whether a value renders through a printf conversion rather than through an `impl`: the five types
-// the library has a renderer of its own for.
-scalar_render(t: Type) -> bool = t match
-    Integer(_, _, _, _) -> true
-    Floating(_, _, _) -> true
-    // A fixed-point value, and a subtype over one, renders through the compiler's own renderer
-    // (`FixedPoint.decimal`), which its library `Display` and `Debug` reach as well, so the three
-    // write the same characters.
-    Fixed(_, _, _) -> true
-    Constrained(_) -> is_fixed(t)
-    Bool -> true
-    Char -> true
-    Str -> true
-    _ -> false
-
-// The rendering of a value that renders itself, for an interpolation hole or an `x.to_string()`
-// (`form` names which, in a bound's refusal).
-//
-// **A scalar is not this**: an integer, a float, a bool, a char and a `string` each have a direct
-// path that does not build a sink, and this is what everything else takes. The value writes itself
-// into a growable buffer through its `Display`, and the bytes that land there become the string.
-str_render(cx: &Analyzer, span: Span, t: TExpr, form: string) -> TExpr
-    val found = renderer(cx, span, t, "make a string of", form)
-
-    TExpr(span, TRender(found.0, found.1, format_spec(cx, span), found.2))
-end str_render
-
-// Whether a value has a rendering of its own for a `%s` to hand it to -- a type parameter its
-// bounds promised one, an object, anything else implementing `Display` or `Debug`, which every
-// struct and enum does. A value with none is a mistake in the specifier rather than a missing
-// implementation, so a `%s` hole over one is refused in the specifier's words.
-renders_itself(cx: &Analyzer, ty: Type) -> bool
-    val tr = display_bound(cx)
-    val here = rendering_owner(cx.an, tr.name, ty)
-
-    if erased(here) then return true
-
-    here match
-        Abstract(_, _) -> satisfies(cx.an, tr, here) || satisfies(cx.an, debug_bound(), here)
-        _ -> conforms(cx.an, tr, here) || satisfies(cx.an, tr, here) || shows(cx, ty)
-end renders_itself
-
-// Whether a subtype over a scalar renders as its base does, having no `Display` of its own anywhere
-// along its chain -- so a `%s` hole over it is the same mistake in the specifier that `%s` over the
-// base is. Only an `override impl Display`, on the subtype or on a subtype it narrows, gives it a
-// rendering of its own.
-renders_as_its_scalar_base(cx: &Analyzer, ty: Type) -> bool =
-    scalar_render(underlying(ty)) && !replaces_display(cx, ty)
-
 // Whether a subtype renders through a `Display` written for it or for a subtype it narrows, rather
 // than through its scalar's.
 replaces_display(cx: &Analyzer, t: Type) -> bool = rendering_owner(cx.an, display_bound(cx).name, t) match
@@ -110,17 +61,6 @@ rendering_owner(a: &Analysis, trait_name: string, t: Type) -> Type
         Volatile(inner) -> rendering_owner(a, trait_name, *inner)
         _ -> t
 end rendering_owner
-
-// Whether a concrete value has a `Debug` rendering: its own or the one supplied for it, or the
-// compiler's for what is shown by rule.
-private shows(cx: &Analyzer, ty: Type) -> bool
-    if shown_by_rule(cx, ty) then return true
-
-    val dbg = debug_bound()
-    val here = rendering_owner(cx.an, dbg.name, ty)
-
-    conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here)
-end shows
 
 // The values the compiler shows by rule: an object of a trait whose table carries no `Debug` slot
 // (`slotless_debug`) where no block covers it, and every value `debug_by_rule` names. A raw pointer,
@@ -176,81 +116,8 @@ rule_debug(cx: &Analyzer, span: Span, receiver: TExpr, args: Buf[Expr]) -> TExpr
               type_expr_bare(cx, args[0]), type_expr_bare(cx, args[1]))
 end rule_debug
 
-// Which `display` a value reaches, and the table slot to read it out of where the value is an
-// object rather than a type -- or, where it has no `Display`, which `debug`: **every value prints**,
-// and `Display` is the override rather than the requirement. The plan names the value handed over
-// too, since a pointer is handed over as its address.
-//
-// **A subtype renders exactly as its base does** -- a number or a character -- so it reaches the
-// base's renderer rather than needing a `Display` of its own, which is what keeps a
-// `type Percent = int :: 0..100` printing like the integer it is. Unless it has said otherwise: a
-// block written for the subtype itself is an override, and collapsing first would find the base's
-// and make that block compile and do nothing.
-//
-// `asked` is what the refusal of a concrete type says the program tried to do, and `form` is the
-// form a bound's refusal names -- `'interpolation' needs 'T: Display'` or `'to_string' needs
-// 'T: Display'`, what the reader wrote rather than a description of it.
-private renderer(cx: &Analyzer, span: Span, t: TExpr, asked: string,
-                 form: string) -> (TExpr, string, Option[int])
-    val vt = texpr_type(t)
-
-    // A value with no type is one whose mistake was already told -- a constant in a loop of
-    // definitions, a name that was refused -- and rendering it is not a second one.
-    if vt == Unknown then return (t, "", None)
-
-    // An expression that does not finish is refused before the library's `Display for never` is
-    // found, which is there for a never *stored* in something printed (`debugger` tells it).
-    if shown_by_rule(cx, vt) || diverges(cx, t) then return debugger(cx, span, t, asked, form)
-
-    val tr = display_bound(cx)
-    val here = rendering_owner(cx.an, tr.name, vt)
-
-    // An object has forgotten which type it holds, so the renderer is a word read out of its own
-    // table: its `Display` where the trait it was erased at requires one, and otherwise the `Debug`
-    // every table carries.
-    if erased(here)
-        val slot = display_slot(cx, here)
-
-        if slot.is_none() then return debugger(cx, span, t, asked, form)
-
-        return (t, s"${tr.name}.display", slot)
-    end if
-
-    // A type parameter renders through whatever its bounds promised, which is a dispatch to the
-    // trait's own member rather than to a lowered one.
-    //
-    // **The complaint is one a thrown-away walk keeps**, exactly as an unlicensed call is: what a
-    // parameter may be rendered by is settled by its bounds, so an instantiation -- which meets a
-    // concrete type that renders perfectly well -- raises nothing and the bound nobody wrote is
-    // asked for here or nowhere.
-    here match
-        Abstract(_, _) ->
-            // The bound is asked for in the name of the form that was written rather than in the
-            // verb a concrete type's refusal reads with.
-            // A parameter bounded by `Debug` alone prints through it, as a concrete type with no
-            // `Display` does.
-            if !satisfies(cx.an, tr, here) && satisfies(cx.an, debug_bound(), here) then
-                return (t, s"${debug_bound().name}.debug", None)
-
-            if !satisfies(cx.an, tr, here) then
-                val who = if form == "interpolation" then "interpolation" else s"'$form'"
-
-                cx.an.bound_fault(cx.scope, span, s"$who needs '${type_show(here)}: ${tr.show()}'")
-
-            return (t, s"${tr.name}.display", None)
-        _ -> ()
-
-    if !conforms(cx.an, tr, here) && !satisfies(cx.an, tr, here) then
-        return debugger(cx, span, t, asked, form)
-
-    val fname = member_func_name(cx, span, here, "display")
-
-    cx.an.uses(fname)
-    (t, fname, None)
-end renderer
-
-// Which `debug` a value reaches -- `renderer`'s answer for the other trait, which `f"${x}%?"`,
-// `debug(x)` and a supplied `Debug`'s fields always take.
+// Which `debug` a value reaches, which `f"${x}%?"`, `debug(x)` and a supplied `Debug`'s fields
+// always take.
 //
 // **What `debug_by_rule` names is shown by rule**, and an object whose table carries no `Debug` slot.
 // A fixed-point value renders itself as it does for `to_string`. Everything else has a `Debug`, its
@@ -428,14 +295,6 @@ private debug_of_its_own(a: &Analysis, ty: Type) -> bool
     !impls_of(a, debug_bound().name, owner_key(subject)).is_empty()
 end debug_of_its_own
 
-// Tells a top-level rendering of `e` whose whole form is a placeholder, at `e`.
-warn_placeholder(cx: &Analyzer, span: Span, e: Expr, t: TExpr)
-    val written = *e.kind match
-        Ident(n) -> s"'$n'"
-        _ -> "this value"
-
-    warn_placeholder_named(cx, span, written, t)
-end warn_placeholder
 
 // The same, with the value already named the way the caution names it.
 warn_placeholder_named(cx: &Analyzer, span: Span, written: string, t: TExpr)
@@ -475,9 +334,6 @@ private display_bound(cx: &Analyzer) -> Bound = plain_bound(library_key("Display
 
 // The library's `Debug`, which every type has.
 private debug_bound() -> Bound = plain_bound(library_key("Debug"), buf())
-
-// Which slot of an object's table holds the renderer, where the trait it was erased at requires one.
-private display_slot(cx: &Analyzer, ty: Type) -> Option[int] = trait_slot(cx, ty, display_bound(cx), "display")
 
 // Which slot holds `debug`, which every table carries (`slotted_members`).
 private debug_slot(cx: &Analyzer, ty: Type) -> Option[int] = trait_slot(cx, ty, debug_bound(), "debug")
