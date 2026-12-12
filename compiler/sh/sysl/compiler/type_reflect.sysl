@@ -20,8 +20,8 @@ import sysl.math.bigint.from_int
 
 // Whether an attribute is one of those that describe a type's make-up.
 reflection_attr(attr: string) -> bool = attr match
-    "Kind" | "Name" | "BaseName" | "Fields" | "Members" | "Variants" | "Annotation" -> true
-    "SuppliedDebug" -> true
+    "Kind" | "Name" | "BaseName" | "Fields" | "Members" | "Variants" | "Annotation" |
+        "ReplacesDisplay" | "Frac" | "SuppliedDebug" -> true
     _ -> false
 
 // **`T::SuppliedDebug` is whether the `Debug` a value of `T` is shown with is the one the compiler
@@ -56,6 +56,8 @@ reflect_attr(cx: &Analyzer, span: Span, written: string, attr: string, args: Buf
         "Fields" -> fields_answer(cx, span, written, ty, false)
         "Members" -> fields_answer(cx, span, written, ty, true)
         "Annotation" -> annotation_unnamed(cx, span, written)
+        "ReplacesDisplay" -> replaces_display_answer(cx, span, ty)
+        "Frac" -> frac_answer(cx, span, written, ty)
         "SuppliedDebug" -> TExpr(span, TBoolLit(debug_is_supplied(cx.an, ty)))
         _ -> variants_answer(cx, span, written, ty)
 end reflect_attr
@@ -408,6 +410,28 @@ private option_variant(opt: Type, name: string) -> Option[EnumVariant]
 
     None
 end option_variant
+
+// -- `T::ReplacesDisplay` --------------------------------------------------------------------------
+
+// **Whether a subtype's `Display` takes over from its scalar's** -- an `override impl Display`
+// written for it or for a subtype it narrows (`special.sysl`'s `replaces_display`). Every other type
+// answers `false`. A specifier's numeric reading (`%x`, `%08.3f`) is refused for such a type, since
+// the text it writes is not the number. A type parameter read in its own terms answers `false` as a stand-in, and each
+// instantiation answers for the type it was given.
+private replaces_display_answer(cx: &Analyzer, span: Span, ty: Type) -> TExpr = ty match
+    Abstract(_, _) -> TExpr(span, TZero(Bool))
+    _ -> TExpr(span, TBoolLit(replaces_display(cx, ty)))
+
+// -- `T::Frac` -------------------------------------------------------------------------------------
+
+// **How many fraction bits a fixed-point type has**, a constant `int`; a `new` type over a format
+// answers its base's. A type parameter read in its own terms answers a stand-in, and each
+// instantiation answers for the type it was given. No other type has fraction bits to count.
+private frac_answer(cx: &Analyzer, span: Span, written: string, ty: Type) -> TExpr = underlying(ty) match
+    Fixed(_, frac, _) -> TExpr(span, TIntLit(from_int(long(frac)), int_type()))
+    Abstract(_, _) -> TExpr(span, TZero(int_type()))
+    _ -> cx.err(span, s"'$written' has no attribute 'Frac' — only a fixed-point type has fraction " +
+                "bits to count")
 
 // -- `T::Kind` -------------------------------------------------------------------------------------
 
