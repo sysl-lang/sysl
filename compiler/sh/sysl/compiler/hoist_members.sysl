@@ -590,7 +590,13 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
             val own = own_member_clash(a, home, m, written)
 
             if own.0 != ""
-                member_fault_again(a, home.scope, m.span, own.0, home.key, own.1)
+                // A default the block left alone was written in the trait, not here: the complaint
+                // points at the type's own member, the declaration the way out moves.
+                val own_at = if is_left_default(a, home, m) then member_declared_at(a, home.key, own.1) else None
+
+                own_at match
+                    Some(at) -> a.fault(at.0, at.1, own.0)
+                    None -> member_fault_again(a, home.scope, m.span, own.0, home.key, own.1)
                 continue
             end if
         end if
@@ -1232,11 +1238,29 @@ end own_member_clash
 // The way out of a clash with a default the block left alone: one member, the type's own body written
 // in the block as the trait's `override`, which replaces the default (a provided `to_string` beside a
 // type's own is the case met most). A member the block wrote has no such way: one of the two goes.
+//
+// A supplied `Debug` has no block to move it into: the way out is to write one.
 private override_way_out(a: &Analysis, home: MemberHome, m: MethodDecl, written: string) -> string
-    if !a.tables.members.default_origin.has(s"${home.symbol}.${m.name}${home.alt}") then return ""
+    if !is_left_default(a, home, m) then return ""
 
-    s". To keep the type's own, move it into the 'impl ${qualified_name(home.from_trait.unwrap())}' " +
-    s"block as 'override $written'"
+    val trait_name = qualified_name(home.from_trait.unwrap())
+
+    if supplied_debug_for(a, home)
+        return s". Rename it, or write 'impl $trait_name for ${home.label}' and put it there as 'override $written'"
+
+    s". To keep the type's own, move it into the 'impl $trait_name' block as 'override $written'"
+
+// Whether every implementation of the trait the type has is one the compiler supplied, so there is no
+// written block to put an `override` in.
+private supplied_debug_for(a: &Analysis, home: MemberHome) -> bool
+    for block in impls_of(a, home.from_trait.unwrap(), home.key)
+        if !block.decl.derived then return false
+
+    true
+
+// Whether a trait's member is a default its implementation left alone, copied in from the trait.
+private is_left_default(a: &Analysis, home: MemberHome, m: MethodDecl) -> bool =
+    a.tables.members.default_origin.has(s"${home.symbol}.${m.name}${home.alt}")
 
 // Whether a call trait's member collides with a `call` another call trait's implementation already
 // gave the type. The call syntax names no trait, so every `call` the type has is one overload set, and
