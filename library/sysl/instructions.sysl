@@ -115,3 +115,360 @@ isb()
 #else
     compile_error(only_arm("isb"))
 #endif
+
+/** What a barrier waits for: the domain it reaches and the accesses it orders.
+ *
+ * `sy` is the whole system and every access. `ish`, `nsh` and `osh` are the inner shareable domain,
+ * this core alone, and the outer shareable domain; a trailing `st` orders stores only, `ld` loads
+ * only. An M-profile Thumb core has `sy` alone.
+ */
+enum BarrierOption
+    sy
+    st
+    ld
+    ish
+    ishst
+    ishld
+    nsh
+    nshst
+    nshld
+    osh
+    oshst
+    oshld
+end BarrierOption
+
+/** The data memory barrier, `dmb`, on AArch64 and M-profile Thumb: `dmb(ish)`.
+ *
+ * The memory accesses before it are seen, by everything in the option's domain, before the ones
+ * after it. It orders accesses; it does not wait for them to finish.
+ */
+@inline(always)
+dmb(const option: BarrierOption)
+#if aarch64
+    asm
+        [aarch64] "dmb {option}"
+        [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'dmb' is not an instruction here"
+#elif thumb
+    if const option != BarrierOption.sy
+        compile_error("an M-profile core's 'dmb' has only the option 'sy' — the architecture " +
+                      "reserves every other one there — so it is written dmb(sy)", at = option)
+
+    asm
+        [thumb] "dmb sy"
+        [x86_64, x86, aarch64, riscv64, riscv32, wasm32, craft] unavailable "'dmb' is not an instruction here"
+#else
+    compile_error(only_arm("dmb"))
+#endif
+
+/** The data synchronization barrier, `dsb`, on AArch64 and M-profile Thumb: `dsb(sy)`.
+ *
+ * Nothing after it runs until the memory accesses and the cache, TLB and branch predictor
+ * maintenance before it have finished, in the option's domain.
+ */
+@inline(always)
+dsb(const option: BarrierOption)
+#if aarch64
+    asm
+        [aarch64] "dsb {option}"
+        [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'dsb' is not an instruction here"
+#elif thumb
+    if const option != BarrierOption.sy
+        compile_error("an M-profile core's 'dsb' has only the option 'sy' — the architecture " +
+                      "reserves every other one there — so it is written dsb(sy)", at = option)
+
+    asm
+        [thumb] "dsb sy"
+        [x86_64, x86, aarch64, riscv64, riscv32, wasm32, craft] unavailable "'dsb' is not an instruction here"
+#else
+    compile_error(only_arm("dsb"))
+#endif
+
+// Whether a string is spelled as a system register's name is: letters, digits and `_`.
+private const register_shaped(name: string) -> bool
+    if name.len == 0 then return false
+
+    for i in 0..<name.len
+        val b = name.bytes[i]
+        val letter = (b >= u8('a') && b <= u8('z')) || (b >= u8('A') && b <= u8('Z'))
+        val digit = b >= u8('0') && b <= u8('9')
+
+        if !letter && !digit && b != u8('_') then return false
+
+    true
+end register_shaped
+
+// Whether two names are the same apart from case, which is how the assembler reads a register.
+private const same_letters(a: string, b: string) -> bool
+    if a.len != b.len then return false
+
+    for i in 0..<a.len
+        val x = a.bytes[i]
+        val y = b.bytes[i]
+        val low_x = if x >= u8('A') && x <= u8('Z') then x + 32 else x
+        val low_y = if y >= u8('A') && y <= u8('Z') then y + 32 else y
+
+        if low_x != low_y then return false
+
+    true
+end same_letters
+
+// The largest value a PSTATE field takes, or -1 where the name is not one. These are the fields
+// `msr` writes from an immediate inside the instruction, four bits wide; `ALLINT` and `PM` are
+// single bits the architecture reserves the rest of the field for.
+private const pstate_limit(name: string) -> int
+    val wide = ["spsel", "daifset", "daifclr", "pan", "uao", "dit", "ssbs", "tco"]
+
+    for i in 0..<wide.len
+        if same_letters(name, wide[i]) then return 15
+
+    if same_letters(name, "allint") || same_letters(name, "pm") then return 1
+
+    -1
+end pstate_limit
+
+private const not_a_register(name: string) -> string =
+    s"'$name' is not a system register's name — a name is letters, digits and '_', as 'cntfrq_el0' " +
+    "or the generic 's3_3_c14_c0_0'"
+
+/** The value of an AArch64 system register, `mrs`: `read_sysreg("cntfrq_el0")`.
+ *
+ * The name is the Arm architecture's, in any case, or the generic `s<op0>_<op1>_c<n>_c<m>_<op2>`.
+ * It is part of the instruction, so it is a constant, and the assembler is what knows whether the
+ * register exists and can be read. Every call reads the register again.
+ */
+@inline(always)
+read_sysreg(const name: string) -> u64
+#if aarch64
+    var value: u64 = 0
+
+    if const !register_shaped(name)
+        compile_error(not_a_register(name), at = name)
+    else
+        asm
+            [aarch64]
+                "mrs {value}, {name}"
+                out value : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'mrs' is not an instruction here"
+
+    value
+#else
+    compile_error(only_aarch64("read_sysreg"))
+    0
+#endif
+
+/** Writes an AArch64 system register, `msr`: `write_sysreg("vbar_el1", base)`.
+ *
+ * The name is a constant, as `read_sysreg`'s is. A PSTATE field (`daifset`, `daifclr`, `spsel`,
+ * `pan`, …) is not written this way: its value is part of the instruction, and `write_pstate` is
+ * the function that writes one.
+ */
+@inline(always)
+write_sysreg(const name: string, value: u64)
+#if aarch64
+    if const !register_shaped(name)
+        compile_error(not_a_register(name), at = name)
+    elif const pstate_limit(name) >= 0
+        compile_error(s"'$name' is a PSTATE field, which 'msr' writes from an immediate inside the " +
+                      s"instruction — write it with write_pstate(\"$name\", n), where n is a " +
+                      s"constant from 0 to ${pstate_limit(name)}", at = name)
+    else
+        asm
+            [aarch64]
+                "msr {name}, {value}"
+                in value : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'msr' is not an instruction here"
+#else
+    compile_error(only_aarch64("write_sysreg"))
+#endif
+
+/** Writes an AArch64 PSTATE field from a constant, `msr` with an immediate:
+ * `write_pstate("daifset", 3)`.
+ *
+ * The fields are `spsel`, `daifset`, `daifclr`, `pan`, `uao`, `dit`, `ssbs` and `tco`, which hold 0
+ * to 15, and `allint` and `pm`, which hold 0 or 1. The value is part of the instruction, so it is a
+ * constant, held to the field's range.
+ */
+@inline(always)
+write_pstate(const field: string, const value: int)
+#if aarch64
+    if const pstate_limit(field) < 0
+        compile_error(s"'$field' is not a PSTATE field — the fields 'msr' writes from an immediate " +
+                      "are spsel, daifset, daifclr, pan, uao, dit, ssbs, tco, allint and pm, and " +
+                      "a register is written with write_sysreg", at = field)
+    elif const value < 0 || value > pstate_limit(field)
+        compile_error(s"'$field' is a PSTATE field that holds 0 to ${pstate_limit(field)}, and " +
+                      "this constant does not fit", at = value)
+    else
+        asm
+            [aarch64] "msr {field}, #{value}"
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'msr' is not an instruction here"
+#else
+    compile_error(only_aarch64("write_pstate"))
+#endif
+
+/** The TLB invalidations of `tlbi`: all of stage 1 (`vmalle1`), by address (`vae1`), by ASID
+ * (`aside1`), by address in every ASID (`vaae1`); `l` for the last level only, and a trailing `is`
+ * for every core of the inner shareable domain. The two `vmalle1` operations take no operand.
+ */
+enum TlbiOp
+    vmalle1
+    vmalle1is
+    vae1
+    vae1is
+    vale1
+    vale1is
+    aside1
+    aside1is
+    vaae1
+    vaae1is
+    vaale1
+    vaale1is
+end TlbiOp
+
+/** Invalidates TLB entries on AArch64, with an operation that takes no operand:
+ * `tlbi(vmalle1is)`.
+ */
+@inline(always)
+tlbi(const op: TlbiOp)
+#if aarch64
+    if const op != TlbiOp.vmalle1 && op != TlbiOp.vmalle1is
+        compile_error("this 'tlbi' operation takes a register operand, the u64 naming the page, " +
+                      "the ASID or both — tlbi(vae1is, page)", at = op)
+    else
+        asm
+            [aarch64] "tlbi {op}"
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'tlbi' is not an instruction here"
+#else
+    compile_error(only_aarch64("tlbi"))
+#endif
+
+/** Invalidates TLB entries on AArch64, with an operation that reads a page, an ASID or both:
+ * `tlbi(vae1is, page)`.
+ */
+@inline(always)
+tlbi(const op: TlbiOp, page: u64)
+#if aarch64
+    if const op == TlbiOp.vmalle1 || op == TlbiOp.vmalle1is
+        compile_error("this 'tlbi' operation takes no register operand — tlbi(vmalle1is)", at = page)
+    else
+        asm
+            [aarch64]
+                "tlbi {op}, {page}"
+                in page : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'tlbi' is not an instruction here"
+#else
+    compile_error(only_aarch64("tlbi"))
+#endif
+
+/** The data cache operations of `dc`, each on the block holding an address: clean and invalidate
+ * (`civac`), clean to the point of coherency (`cvac`) or of unification (`cvau`), invalidate
+ * (`ivac`), and zero (`zva`).
+ */
+enum DcOp
+    civac
+    cvac
+    cvau
+    ivac
+    zva
+
+/** Maintains the data cache block holding an address, on AArch64: `dc(civac, addr)`. */
+@inline(always)
+dc(const op: DcOp, addr: u64)
+#if aarch64
+    asm
+        [aarch64]
+            "dc {op}, {addr}"
+            in addr : reg
+        [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'dc' is not an instruction here"
+#else
+    compile_error(only_aarch64("dc"))
+#endif
+
+/** Maintains the data cache block a pointer points into, on AArch64: `dc(zva, block)`. */
+@inline(always)
+dc[T](const op: DcOp, addr: *T)
+    dc(op, u64(usize(addr)))
+
+/** The instruction cache operations of `ic`: invalidate all of it on this core (`iallu`) or on
+ * every core of the inner shareable domain (`ialluis`), which take no operand, and invalidate the
+ * block holding an address (`ivau`).
+ */
+enum IcOp
+    iallu
+    ialluis
+    ivau
+
+/** Invalidates the whole instruction cache, on AArch64: `ic(iallu)`. */
+@inline(always)
+ic(const op: IcOp)
+#if aarch64
+    if const op == IcOp.ivau
+        compile_error("this 'ic' operation takes a register operand, the address — ic(ivau, addr)",
+                      at = op)
+    else
+        asm
+            [aarch64] "ic {op}"
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'ic' is not an instruction here"
+#else
+    compile_error(only_aarch64("ic"))
+#endif
+
+/** Invalidates the instruction cache block holding an address, on AArch64: `ic(ivau, addr)`. */
+@inline(always)
+ic(const op: IcOp, addr: u64)
+#if aarch64
+    if const op != IcOp.ivau
+        compile_error("this 'ic' operation takes no register operand — ic(iallu)", at = addr)
+    else
+        asm
+            [aarch64]
+                "ic {op}, {addr}"
+                in addr : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'ic' is not an instruction here"
+#else
+    compile_error(only_aarch64("ic"))
+#endif
+
+/** Invalidates the instruction cache block a pointer points into, on AArch64: `ic(ivau, code)`. */
+@inline(always)
+ic[T](const op: IcOp, addr: *T)
+    ic(op, u64(usize(addr)))
+
+/** The stage 1 address translations of `at`: as EL1 (`s1e1`) or EL0 (`s1e0`) would see the address,
+ * for a read (`r`) or a write (`w`).
+ */
+enum AtOp
+    s1e1r
+    s1e1w
+    s1e0r
+    s1e0w
+
+/** Translates a virtual address on AArch64 and answers `PAR_EL1`: `at(s1e1r, va)`.
+ *
+ * The answer holds the physical address, or bit 0 set and the fault where the translation failed.
+ * The `isb` the architecture requires between the translation and the read of `PAR_EL1` is part of
+ * the call.
+ */
+@inline(always)
+at(const op: AtOp, va: u64) -> u64
+#if aarch64
+    var par: u64 = 0
+
+    asm
+        [aarch64]
+            "at {op}, {va}"
+            "isb"
+            "mrs {par}, par_el1"
+            in va : reg
+            out par : reg
+        [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'at' is not an instruction here"
+
+    par
+#else
+    compile_error(only_aarch64("at"))
+    0
+#endif
+
+/** Translates the address a pointer holds, on AArch64, and answers `PAR_EL1`: `at(s1e1r, p)`. */
+@inline(always)
+at[T](const op: AtOp, va: *T) -> u64 = at(op, u64(usize(va)))
