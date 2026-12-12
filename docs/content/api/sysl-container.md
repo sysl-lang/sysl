@@ -31,6 +31,8 @@ and when to reach for it instead of its neighbour.
 deque[T]() -> Deque[T]
 ```
 
+An empty deque, with no element storage until the first push.
+
 ### `deque_with_capacity`
 
 ```sysl
@@ -57,6 +59,8 @@ The keys in the first set and not the second. Not symmetric, so it walks `a` wha
 ```sysl
 heap[T: Ord]() -> Heap[T]
 ```
+
+An empty heap, ordered by `T`'s `Ord` with the smallest element first.
 
 ### `heap_of`
 
@@ -175,6 +179,8 @@ what is expected of it, and the one-thread kind where nothing is.
 const set[K: Hash + Eq]() -> Set[K]
 ```
 
+An empty set, with no table until the first key is added.
+
 ### `set_of`
 
 ```sysl
@@ -189,6 +195,9 @@ one line rather than three.
 ```sysl
 const set_with_capacity[K: Hash + Eq](n: usize) -> Set[K]
 ```
+
+An empty set whose storage is already big enough for `n` keys without rehashing, sized as
+`map_with_capacity` sizes a map.
 
 ### `union`
 
@@ -259,16 +268,16 @@ on purpose.
 |---|---|---|
 | `head` | `head -> usize` | Where the first element sits in the storage. |
 | `count` | `count -> usize` | How many elements there are -- `len()` under the name the field had. |
-| `len` | `len(self) -> usize` |  |
-| `cap` | `cap(self) -> usize` |  |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `len` | `len(self) -> usize` | How many elements there are; zero for a deque nothing has been put into. |
+| `cap` | `cap(self) -> usize` | How many elements the current storage holds before it must grow: a power of two, or zero for a deque that has no storage yet. |
+| `is_empty` | `is_empty(self) -> bool` | Whether there are no elements. |
 | `get` | `get[I: Integer](self, i: I) -> Option[T]` | The element `i` places from the front, or `None` where there is none -- `i` at or past the length, or negative. |
-| `first` | `first(self) -> Option[T]` |  |
-| `last` | `last(self) -> Option[T]` |  |
-| `push_back` | `push_back(self, v: T)` |  |
+| `first` | `first(self) -> Option[T]` | The element at the front, or `None` where there are none. |
+| `last` | `last(self) -> Option[T]` | The element at the back, or `None` where there are none. |
+| `push_back` | `push_back(self, v: T)` | An element added at the back. |
 | `push_front` | `push_front(self, v: T)` | The end `Buf` has no answer for at all. |
-| `pop_front` | `pop_front(self) -> Option[T]` |  |
-| `pop_back` | `pop_back(self) -> Option[T]` |  |
+| `pop_front` | `pop_front(self) -> Option[T]` | The element at the front removed and returned, or `None` where there are none. |
+| `pop_back` | `pop_back(self) -> Option[T]` | The element at the back removed and returned, or `None` where there are none. |
 | `clear` | `clear(self)` | The elements dropped and the head put back at the start. |
 | `copy` | `copy(self) -> Deque[T]` | A second deque holding the same elements in the same order, the front put back at the start of its storage -- the one way to get a deque that is not this one, every other way of handing a `Deque` on handing on this one. |
 | `release` | `release(*self)` | This name's share of the ring given back, and the handle left naming nothing -- the state zeroed storage starts in, where every reader answers as an empty deque does. |
@@ -322,12 +331,12 @@ is read in order, and it is the only way that answers truthfully.
 
 | Member | Signature | Description |
 |---|---|---|
-| `len` | `len(self) -> usize` |  |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `len` | `len(self) -> usize` | How many elements the heap holds. |
+| `is_empty` | `is_empty(self) -> bool` | Whether the heap holds nothing; `peek` and `pop` then answer `None`. |
 | `peek` | `peek(self) -> Option[T]` | The smallest element, left where it is. |
 | `push` | `push(self, v: T)` | An element added, then carried up past every parent it is smaller than. |
 | `pop` | `pop(self) -> Option[T]` | The smallest element removed and returned. |
-| `clear` | `clear(self)` |  |
+| `clear` | `clear(self)` | Every element dropped, in no particular order. |
 | `release` | `release(*self)` | The buffer underneath given back without allocating, as `Buf.release` does -- for a heap in storage the program zeroed itself, which answers as empty until it is assigned. |
 
 ### `List`
@@ -348,8 +357,8 @@ constant time for the rest of the list's life.
 
 | Member | Signature | Description |
 |---|---|---|
-| `len` | `len(self) -> usize` |  |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `len` | `len(self) -> usize` | How many elements the list holds; constant time, the count being kept alongside. |
+| `is_empty` | `is_empty(self) -> bool` | Whether the list holds nothing. |
 | `first` | `first(self) -> Option[T]` | The first element, or `None`. |
 | `rest` | `rest(self) -> Option[List[T]]` | Everything after the first element, or `None` where there is no first element. |
 | `uncons` | `uncons(self) -> Option[(T, List[T])]` | The first element and the rest, in one question. |
@@ -403,12 +412,12 @@ entry the other's count never learned of.
 | `cell` | `cell -> []Slot[K, V]` | The table itself, every slot of it, for a reader that wants to look rather than ask. |
 | `count` | `count -> usize` | How many entries are live. |
 | `dead` | `dead -> usize` | How many tombstones the table is carrying. |
-| `len` | `const len(self) -> usize` |  |
-| `is_empty` | `const is_empty(self) -> bool` |  |
+| `len` | `const len(self) -> usize` | How many entries are live; zero for a map nothing has been put into. |
+| `is_empty` | `const is_empty(self) -> bool` | Whether the map holds no entries. |
 | `capacity` | `const capacity(self) -> usize` | How many slots the map's storage has. |
-| `get` | `const get(self, k: K) -> Option[V]` |  |
+| `get` | `const get(self, k: K) -> Option[V]` | The value `k` names, or `None` where it names none -- including on a map nothing has been put into. |
 | `get_or` | `const get_or(self, k: K, default: V) -> V` | The value a key names, or the one the caller supplies where it names none. |
-| `has` | `const has(self, k: K) -> bool` |  |
+| `has` | `const has(self, k: K) -> bool` | Whether `k` names an entry. |
 | `put` | `const put(self, k: K, v: V)` | A key given a value: the entry it already had takes the new one, or a fresh entry is placed. |
 | `upsert` | `const upsert(self, k: K, init: V, f: V -> V)` | A key given `f` of the value it had, or `f(init)` where it had none -- a counter's `m.upsert(k, 0, _ + 1)`, an accumulator's `m.upsert(k, 0, _ + x)`. |
 | `remove` | `const remove(self, k: K) -> bool` | A key taken out, answering whether it was there. |
@@ -469,10 +478,10 @@ and `concat` copy the elements they keep, since a plain radix trie cannot shift 
 | Member | Signature | Description |
 |---|---|---|
 | `len` | `len(self) -> usize` | How many elements it holds. |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `is_empty` | `is_empty(self) -> bool` | Whether it holds no elements. |
 | `get` | `get[I: Integer](self, i: I) -> Option[T]` | The `i`th element, or `None` where there is none -- `i` at or past the length, or negative. |
-| `first` | `first(self) -> Option[T]` |  |
-| `last` | `last(self) -> Option[T]` |  |
+| `first` | `first(self) -> Option[T]` | The first element, or `None` where there are none. |
+| `last` | `last(self) -> Option[T]` | The last element, or `None` where there are none. |
 | `push` | `push(self, x: T) -> PVec[T, K]` | A new vector with `x` at the end. |
 | `pop` | `pop(self) -> Option[(PVec[T, K], T)]` | The vector without its last element, and that element; `None` where it is empty. |
 | `set` | `set[I: Integer](self, i: I, x: T) -> PVec[T, K]` | A new vector with `x` at `i`. |
@@ -529,13 +538,13 @@ the key is in the map at all.
 
 | Member | Signature | Description |
 |---|---|---|
-| `len` | `const len(self) -> usize` |  |
-| `is_empty` | `const is_empty(self) -> bool` |  |
-| `capacity` | `const capacity(self) -> usize` |  |
-| `has` | `const has(self, k: K) -> bool` |  |
+| `len` | `const len(self) -> usize` | How many keys the set holds. |
+| `is_empty` | `const is_empty(self) -> bool` | Whether the set holds no keys. |
+| `capacity` | `const capacity(self) -> usize` | How many slots the storage underneath has, as `Map.capacity` counts them: not a promise about how many keys fit, and zero for a set nothing has been added to. |
+| `has` | `const has(self, k: K) -> bool` | Whether `k` is in the set. |
 | `add` | `const add(self, k: K) -> bool` | A key put in, answering whether it was **new**. |
 | `remove` | `const remove(self, k: K) -> bool` | A key taken out, answering whether it was there. |
-| `clear` | `const clear(self)` |  |
+| `clear` | `const clear(self)` | Every key taken out, and the storage let go, as `Map.clear` does. |
 | `release` | `release(*self)` | The map underneath given back without allocating, as `Map.release` does -- for a set in storage the program zeroed itself, which answers as empty until it is assigned. |
 
 ### `SetCursor`
@@ -572,7 +581,7 @@ is still a list nothing has been hashed, and the field holds zero.
 | Member | Signature | Description |
 |---|---|---|
 | `value` | `value(self) -> Option[V]` | What a slot holds, for a caller that has an index and wants the value at it. |
-| `is_live` | `is_live(self) -> bool` |  |
+| `is_live` | `is_live(self) -> bool` | Whether the slot holds an entry, as opposed to being empty or a tombstone. |
 
 ## Implementations
 
