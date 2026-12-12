@@ -41,7 +41,7 @@ interp_expr(cx: &Analyzer, span: Span, callee: Expr, parts: Buf[string], holes: 
                       s"named '${name}', whose type implements 'Interpolator'")
 
     if head != Unknown && !satisfies(cx.an, plain_bound(library_key("Interpolator"), buf()), head)
-        return cx.err(span, s"'${name}' here is a value of type '${type_show(head)}', not an " +
+        return cx.err(span, s"'${name}' here is ${interp_holder(cx, callee, head)}, not an " +
                       s"interpolator — '${name}\"…\"' needs a value whose type implements " +
                       s"'Interpolator'; rename the local, or write 'sysl.${name}\"…\"'")
 
@@ -138,6 +138,24 @@ private interp_name(callee: Expr) -> string = *callee.kind match
     Ident(n) -> n
     Field(_, n, _) -> n
     _ -> "?"
+
+// What a prefix that is no interpolator names, for the refusal: `the local 's: string' (line 4)`
+// where a binding of the enclosing function took the name -- the usual cause, and the line is where
+// to rename it -- and `a value of type 'T'` for anything else.
+private interp_holder(cx: &Analyzer, callee: Expr, head: Type) -> string
+    val local = *callee.kind match
+        Ident(n) -> cx.lookup(n)
+        _ -> None
+
+    if local.is_none() then return s"a value of type '${type_show(head)}'"
+
+    val found = local.unwrap()
+    val shown = s"the local '${found.name}: ${type_show(head)}'"
+
+    found.declared match
+        Some(at) -> s"${shown} (line ${cx.scope.src.locate(at.start).line})"
+        None -> shown
+end interp_holder
 
 // One step of the literal once the specifiers are settled: text, or a hole with its specifier.
 struct InterpItem
