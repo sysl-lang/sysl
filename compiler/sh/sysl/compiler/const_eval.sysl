@@ -8,7 +8,7 @@ import sysl.math.bigint.{BigInt, add, cmp, from_int, negate, sub, to_string,
                          div_rem as big_div_rem}
 import sysl.text.{Search, from_utf8_unchecked}
 import sysl.fmt.{format_int, format_str, format_fixed, format_real, format_f32, format_f128, format_real_plain,
-                 format_f32_plain, format_f128_plain}
+                 format_f32_plain, format_f128_plain, format_f16_plain, format_bf16_plain}
 
 // The evaluator: a `const` function run while compiling.
 //
@@ -3319,25 +3319,39 @@ end text_of
 // conversion, which is a dyadic rational printed exactly. A float renders the same way, at its own
 // width: `str` and a plain hole through the shortest round-trip renderer, a specifier through the exact
 // one, so a subnormal, `-0`, an infinity and a NaN are spelled as the program spells them.
-const_renderer(shown: string) -> bool = shown match
-    "sysl.fmt.format_int" | "sysl.fmt.format_str" | "sysl.fmt.format_fixed" -> true
-    "sysl.fmt.format_real" | "sysl.fmt.format_f32" | "sysl.fmt.format_f128" -> true
-    "sysl.fmt.format_real_plain" | "sysl.fmt.format_f32_plain" | "sysl.fmt.format_f128_plain" -> true
-    _ -> false
+//
+// Each renderer is known by two names: the root module's own (`sysl.format_real`, which the
+// interpolation builders call) and `sysl.fmt`'s public one that forwards to it.
+const_renderer(shown: string) -> bool = renderer_name(shown).is_some()
+
+// The renderer `shown` names, as its bare name, or nothing where it names none.
+private renderer_name(shown: string) -> Option[string]
+    if !shown.starts_with("sysl.") then return None
+
+    val bare = if shown.starts_with("sysl.fmt.") then shown[9..] else shown[5..]
+
+    bare match
+        "format_int" | "format_str" | "format_fixed" | "format_real" | "format_f32" | "format_f128" -> Some(bare)
+        "format_real_plain" | "format_f32_plain" | "format_f128_plain" -> Some(bare)
+        "format_f16_plain" | "format_bf16_plain" -> Some(bare)
+        _ -> None
+end renderer_name
 
 @noinline
 private library_render(r: &EvRun, at: Span, shown: string, vals: Buf[Const]) -> Flow
-    val text = shown match
-        "sysl.fmt.format_int" ->
+    val text = renderer_name(shown).unwrap_or("") match
+        "format_int" ->
             format_int(wide_arg(vals, 0), small_arg(vals, 1), text_arg(vals, 2), small_arg(vals, 3),
                        small_arg(vals, 4))
-        "sysl.fmt.format_str" -> format_str(text_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_real" -> format_real(real_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_f32" -> format_f32(f32(real_arg(vals, 0)), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_f128" -> format_f128(quad_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_real_plain" -> format_real_plain(real_arg(vals, 0))
-        "sysl.fmt.format_f32_plain" -> format_f32_plain(f32(real_arg(vals, 0)))
-        "sysl.fmt.format_f128_plain" -> format_f128_plain(quad_arg(vals, 0))
+        "format_str" -> format_str(text_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_real" -> format_real(real_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_f32" -> format_f32(f32(real_arg(vals, 0)), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_f128" -> format_f128(quad_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_real_plain" -> format_real_plain(real_arg(vals, 0))
+        "format_f32_plain" -> format_f32_plain(f32(real_arg(vals, 0)))
+        "format_f128_plain" -> format_f128_plain(quad_arg(vals, 0))
+        "format_f16_plain" -> format_f16_plain(f16(real_arg(vals, 0)))
+        "format_bf16_plain" -> format_bf16_plain(bf16(real_arg(vals, 0)))
         _ ->
             format_fixed(wide_arg(vals, 0), small_arg(vals, 1), flag_arg(vals, 2), small_arg(vals, 3),
                          text_arg(vals, 4), small_arg(vals, 5), small_arg(vals, 6))

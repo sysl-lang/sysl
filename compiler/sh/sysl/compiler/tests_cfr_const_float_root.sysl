@@ -1,0 +1,201 @@
+module sh.sysl.compiler
+@tests
+
+// **A `const` function formats a float through `f"…"` while compiling**, with the library's
+// renderers reached under the root module's names (`sysl.format_real`, `sysl.format_f32`, …) that
+// the interpolation builders call, as well as under `sysl.fmt`'s public names that forward to them.
+// Each value is laid down while compiling and compared with the same call made at run time, byte
+// for byte.
+
+@test("a const function formats an f64 under every float conversion, as at run time")
+cfr_f64_conversions()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        const show(x: real) -> string =
+            f"${x}%f|${x}%.3f|${x}%e|${x}%g|${x}%10.2f|${x}%-12.3e|${x}%+08.2f|${x}%G|${x}%.0f|${x}%#.0f"
+
+        static val A: string = show(3.14159)
+        static val B: string = show(-2.5e-7)
+        static val C: string = show(123456789.0)
+
+        var zero = 0.0
+        println(A)
+        println(B)
+        println(C)
+        println(A == show(3.14159 + zero), B == show(-2.5e-7 + zero), C == show(123456789.0 + zero))
+        """
+
+    assert_eq(enm_ran(prog),
+              "3.141590|3.142|3.141590e+00|3.14159|      3.14|3.142e+00   |+0003.14|3.14159|3|3.\n" +
+              "-0.000000|-0.000|-2.500000e-07|-2.5e-07|     -0.00|-2.500e-07  |-0000.00|-2.5E-07|-0|-0.\n" +
+              "123456789.000000|123456789.000|1.234568e+08|1.23457e+08|123456789.00|1.235e+08   |+123456789.00|1.23457E+08|123456789|123456789.\n" +
+              "true true true\n")
+    assert(enm_ir(prog).contains("c\"3.141590|3.142|3.141590e+00|"), "A was not laid down")
+end cfr_f64_conversions
+
+@test("a const function formats an f32 at its own width, as at run time")
+cfr_f32_conversions()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        const show(y: f32) -> string = f"${y}%f ${y}%.3f ${y}%e ${y}%g ${y}%.9g ${y}%8.1f"
+
+        static val A: string = show(0.1)
+        static val B: string = show(-3.4028235e38)
+
+        var zero: f32 = 0.0
+        println(A)
+        println(B)
+        println(B == show(-3.4028235e38 + zero))
+        println(A == show(0.1 + zero))
+        """
+
+    assert_eq(enm_ran(prog), "0.100000 0.100 1.000000e-01 0.1 0.100000001      0.1\n" +
+              "-340282346638528859811704183484516925440.000000 -340282346638528859811704183484516925440.000 " +
+              "-3.402823e+38 -3.40282e+38 -3.40282347e+38 -340282346638528859811704183484516925440.0\ntrue\ntrue\n")
+    assert(enm_ir(prog).contains("c\"0.100000 0.100 1.000000e-01 0.1 0.100000001      0.1\\00\""), "A was not laid down")
+end cfr_f32_conversions
+
+@test("NaN, infinities and -0 format while compiling as at run time, at both widths")
+cfr_specials()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        const show(x: real, y: f32) -> string = f"${x}%f ${x}%e ${x}%g ${x}%8.2f ${y}%f ${y}%E ${y}%-6g|"
+
+        static val P: string = show(infinity, f32(infinity))
+        static val N: string = show(-infinity, f32(-infinity))
+        static val Q: string = show(nan, f32(-nan))
+        static val Z: string = show(-0.0, -0.0)
+
+        var zero = 0.0
+        println(P)
+        println(N)
+        println(Q)
+        println(Z)
+        println(P == show(1.0 / zero, f32(1.0 / zero)), N == show(-1.0 / zero, f32(-1.0 / zero)))
+        println(Q == show(zero / zero, f32(-(zero / zero))), Z == show(-zero, f32(-zero)))
+        """
+
+    assert_eq(enm_ran(prog), "inf inf inf      inf inf INF inf   |\n" +
+              "-inf -inf -inf     -inf -inf -INF -inf  |\n" +
+              "nan nan nan      nan -nan -NAN -nan  |\n" +
+              "-0.000000 -0.000000e+00 -0    -0.00 -0.000000 -0.000000E+00 -0    |\n" +
+              "true true\ntrue true\n")
+    assert(enm_ir(prog).contains("c\"nan nan nan      nan -nan -NAN -nan  |\\00\""), "Q was not laid down")
+end cfr_specials
+
+@test("a val folded from a const float formatting is a constant, and feeds another")
+cfr_folded_val()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        const money(x: real) -> string = f"$$${x}%.2f"
+
+        static val PRICE: string = money(19.999)
+        static val LINE: string = "total " + PRICE + " (" + money(-0.004) + ")"
+
+        var zero = 0.0
+        println(LINE)
+        println(LINE == "total " + money(19.999 + zero) + " (" + money(-0.004 + zero) + ")")
+        """
+
+    assert_eq(enm_ran(prog), "total $20.00 ($-0.00)\ntrue\n")
+    assert(enm_ir(prog).contains("c\"total $20.00 ($-0.00)\\00\""), "LINE was not laid down")
+end cfr_folded_val
+
+@test("the reference page's const label: a Display hole, float specifiers and a padded Display")
+cfr_page_label()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        struct Pt
+            x: int
+            y: real
+
+        impl Display for Pt
+            const display(self, out: *Writer, fmt: FormatSpec)
+                out.write("(".bytes)
+                self.x.display(out, fmt)
+                out.write(", ".bytes)
+                self.y.display(out, fmt)
+                out.write(")".bytes)
+
+        const label(p: Pt) -> string = f"$p ${p.y}%.3f ${p.y}%e ${p}%4s"
+
+        static val L: string = label(Pt(-2, 0.1))
+
+        var zero = 0.0
+        println(L)
+        println(L == label(Pt(-2, 0.1 + zero)))
+        """
+
+    assert_eq(enm_ran(prog), "(-2, 0.1) 0.100 1.000000e-01 (  -2,  0.1)\ntrue\n")
+    assert(enm_ir(prog).contains("c\"(-2, 0.1) 0.100 1.000000e-01 (  -2,  0.1)\\00\""), "L was not laid down")
+end cfr_page_label
+
+@test("integers, strings, f128 and fixed point format while compiling through the same renderers")
+cfr_neighbour_renderers()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        const show(n: int, s: string, q: f128, h: q15) -> string =
+            f"${n}%5d|${n}%-6x|${s}%-4s|${s}%3.1s|${q}%.5e|${q}%g|${h}%.4f|${h}%e"
+
+        static val A: string = show(-42, "ab", f128(0.1), q15(0.5))
+
+        var k = -42
+        println(A)
+        println(A == show(k, "ab", f128(0.1), q15(0.5)))
+        """
+
+    assert_eq(enm_ran(prog), "  -42|ffffffd6|ab  |  a|1.00000e-01|0.1|0.5000|5.000000e-01\ntrue\n")
+    assert(enm_ir(prog).contains("c\"  -42|ffffffd6|ab  |  a|1.00000e-01|0.1|0.5000|5.000000e-01\\00\""), "A was not laid down")
+end cfr_neighbour_renderers
+
+@test("a plain hole of every float width renders while compiling, f16 and bf16 among them")
+cfr_plain_every_width()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        const plain(x: real, y: f32, h: f16, b: bf16, q: f128) -> string = s"$x $y $h $b $q"
+
+        static val A: string = plain(0.1, 0.1, 0.1, 0.1, f128(0.1))
+        static val B: string = plain(-2.5, -0.0, f16(65504.0), bf16(-1.0e30), f128(-0.0))
+
+        var zero = 0.0
+        println(A)
+        println(B)
+        println(A == plain(0.1 + zero, f32(0.1 + zero), f16(0.1 + zero), bf16(0.1 + zero), f128(0.1 + zero)))
+        println(B == plain(-2.5 + zero, f32(-zero), f16(65504.0 + zero), bf16(-1.0e30 + zero), f128(-zero)))
+        """
+
+    val ran = enm_ran(prog)
+
+    assert(ran.starts_with("0.1 0.1 0.1 "), ran)
+    assert(ran.ends_with("\ntrue\ntrue\n"), ran)
+    assert(enm_ir(prog).contains("c\"0.1 0.1 0.1 "), "A was not laid down")
+end cfr_plain_every_width
+
+@test("the renderers under sysl.fmt's public names run while compiling too")
+cfr_public_names()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        import sysl.fmt.{format_real, format_f32, format_int, format_real_plain}
+
+        const show(x: real) -> string =
+            format_real(x, "%.2f", 0, -1) + " " + format_f32(f32(x), "%e", 0, -1) + " " +
+            format_int(-7, 64, "%03d", 0, -1) + " " + format_real_plain(x)
+
+        static val A: string = show(2.675)
+
+        var zero = 0.0
+        println(A)
+        println(A == show(2.675 + zero))
+        """
+
+    assert_eq(enm_ran(prog), "2.67 2.675000e+00 -07 2.675\ntrue\n")
+    assert(enm_ir(prog).contains("c\"2.67 2.675000e+00 -07 2.675\\00\""), "A was not laid down")
+end cfr_public_names
