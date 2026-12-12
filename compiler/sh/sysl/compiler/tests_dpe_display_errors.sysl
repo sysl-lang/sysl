@@ -41,13 +41,17 @@ private dpe_ir(text: string) -> Option[string]
 end dpe_ir
 
 // The body of `@main`, from its `define` to the closing brace.
-private dpe_main_of(ir: string) -> string
-    val at = ir.index_of("define i32 @main(").unwrap_or(0)
+private dpe_main_of(ir: string) -> string = dpe_body_of(ir, "define i32 @main(")
+
+// The body of the function whose `define` line begins `head`, through its closing brace; the whole
+// text where there is none, so a missing function fails the assertion that reads it.
+private dpe_body_of(ir: string, head: string) -> string
+    val at = ir.index_of(head).unwrap_or(0)
     val rest = ir[at..<ir.len]
     val close = rest.index_of("\n}").unwrap_or(rest.len)
 
     rest[0..<close]
-end dpe_main_of
+end dpe_body_of
 
 // How many lines of the text begin with this.
 private dpe_lines_starting(text: string, head: string) -> int
@@ -156,10 +160,15 @@ dpe_str_of_a_scalar_still_renders_without_a_buffer()
     dpe_ir("println((5).to_string())\n") match
         None -> ()
         Some(ir) ->
+            // `to_string` is the library's member, and an integer's is the scalar renderer and nothing
+            // else: no buffer in the member, none at the call.
             val main = dpe_main_of(ir)
+            val member = dpe_body_of(ir, "define { ptr, ptr, i64 } @bound.sysl$Integer.to_string.int(")
 
-            assert(main.contains("  %t3 = call { ptr, ptr, i64 } @sysl.str.int(i64 %t2, i1 1)\n"), main)
+            assert(main.contains(" = call { ptr, ptr, i64 } @bound.sysl$Integer.to_string.int("), main)
             assert(!main.contains("@sysl.w.buf.finish"), main)
+            assert(member.contains("  %t3 = call { ptr, ptr, i64 } @sysl.str.int(i64 %t2, i1 1)\n"), member)
+            assert(!member.contains("@sysl.w.buf.finish"), member)
 end dpe_str_of_a_scalar_still_renders_without_a_buffer
 
 // ---- the sink a print reaches ----
@@ -208,10 +217,11 @@ dpe_is_a_stack_slot_the_render_zeroes_each_time()
     dpe_ir(dpe_point() + "println(Point(1, 2).to_string())\n") match
         None -> ()
         Some(ir) ->
-            val main = dpe_main_of(ir)
+            // The render is in `Display`'s `to_string`, the copy of it this type has.
+            val member = dpe_body_of(ir, "define { ptr, ptr, i64 } @Point.to_string(")
 
-            assert(main.contains("  %t7 = alloca { ptr, i64, i64, [64 x i8] }\n"), main)
-            assert(main.contains("  store { ptr, i64, i64 } zeroinitializer, ptr %t7\n"), main)
+            assert(member.contains("  %t5 = alloca { ptr, i64, i64, [64 x i8] }\n"), member)
+            assert(member.contains("  store { ptr, i64, i64 } zeroinitializer, ptr %t5\n"), member)
 end dpe_is_a_stack_slot_the_render_zeroes_each_time
 
 @test("turns what landed there into a string the statement owns")
@@ -220,8 +230,10 @@ dpe_turns_what_landed_there_into_a_string_the_statement_owns()
         None -> ()
         Some(ir) ->
             val main = dpe_main_of(ir)
+            val member = dpe_body_of(ir, "define { ptr, ptr, i64 } @Point.to_string(")
 
-            assert(main.contains("  %t10 = call { ptr, ptr, i64 } @sysl.w.buf.finish(ptr %t7)\n"), main)
+            assert(member.contains(" = call { ptr, ptr, i64 } @sysl.w.buf.finish(ptr %t5)\n"), member)
+            assert(main.contains(" = call { ptr, ptr, i64 } @Point.to_string(%struct.Point "), main)
             assert(main.contains("  call void @arc.release_maybe("), main)
 end dpe_turns_what_landed_there_into_a_string_the_statement_owns
 
@@ -386,7 +398,7 @@ end dpe_and_a_shape_with_no_parts_gets_no_renderer
 // guards: a struct without Display prints through its Debug
 @test("a struct with no Display prints through its supplied Debug")
 dpe_a_struct_prints_through_its_debug()
-    dpe_ir("struct Q\n    a: int\nprintln(Q(1))\nprintln(Q(2).to_string())\n") match
+    dpe_ir("struct Q\n    a: int\nprintln(Q(1))\nprintln(Q(2).debug_string())\n") match
         None -> ()
         Some(ir) ->
             assert(ir.contains("call void @Q.debug(%struct.Q "), ir)
@@ -422,7 +434,8 @@ dpe_a_trait_object_prints_through_its_debug_slot()
 
     dpe_ir(text) match
         None -> ()
-        Some(ir) -> assert(ir.contains("[2 x ptr] [ptr @R.area.self, ptr @R.debug.self]"), ir)
+        Some(ir) -> assert(ir.contains("[3 x ptr] [ptr @R.area.self, ptr @R.debug.self, " +
+                                       "ptr @R.debug_string.self]"), ir)
 end dpe_a_trait_object_prints_through_its_debug_slot
 
 // ---- a type parameter ----
@@ -437,12 +450,16 @@ dpe_an_unbounded_parameter_prints()
 
 @test("is told the same about 'to_string'")
 dpe_is_told_the_same_about_to_string()
-    dpe_refused("f[T](x: T) -> string = x.to_string()\nprintln(f(1))\n", "'to_string' needs 'T: Display'", "1:26")
+    dpe_refused("f[T](x: T) -> string = x.to_string()\nprintln(f(1))\n",
+                "'to_string' needs 'T: Display' — 'T' has no bound, so nothing declares 'to_string' for it; " +
+                "add 'T: Display'", "1:26")
 
 // No call site at all, which is what tells a definition-time check from a template.
 @test("is told so even where nothing instantiates it")
 dpe_is_told_so_even_where_nothing_instantiates_it()
-    dpe_refused("f[T](x: T) -> string = x.to_string()\n", "'to_string' needs 'T: Display'", "1:26")
+    dpe_refused("f[T](x: T) -> string = x.to_string()\n",
+                "'to_string' needs 'T: Display' — 'T' has no bound, so nothing declares 'to_string' for it; " +
+                "add 'T: Display'", "1:26")
 
 @test("is accepted once the bound is written")
 dpe_is_accepted_once_the_bound_is_written()

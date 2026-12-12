@@ -2372,6 +2372,16 @@ private pointer_receiver_held(wanted: Type, got: Type) -> Type = wanted match
     Ptr(inner, _, _) -> if pointer_self(*inner, got) then Unknown else got
     _ -> got
 
+// Whether `ty` is what one of the type parameters of the body being read stands for in this instance.
+private stands_for_a_parameter(cx: &Analyzer, ty: Type) -> bool
+    for name in subst_names(cx)
+        val bound = bound_type(cx.subst, name)
+
+        if bound.is_some() && bound.unwrap() == ty then return true
+
+    false
+end stands_for_a_parameter
+
 build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
                        member: string, relocates: bool = false, wanted: Type = Unknown) -> TExpr = mode match
     // A by-value receiver is a **copy**, made by the caller, so calling one needs the layout exactly
@@ -2389,7 +2399,12 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
             Enum(_) -> tr
             _ -> auto_deref(cx, tr)
 
-        if !value_layout_known(cx, span, texpr_type(value)) then return bad_expr(span)
+        // **A generic body calling a member of its own type parameter is not another module reaching
+        // into the type**: the instance already holds the value it was handed, the only members a
+        // parameter has are a trait's, and a trait's member is public through the trait. So
+        // `x.debug(out, fmt)` in the library's printing reaches an opaque type's written `Debug`.
+        if !stands_for_a_parameter(cx, texpr_type(value)) && !value_layout_known(cx, span, texpr_type(value)) then
+            return bad_expr(span)
 
         value
     ByPtr -> pointer_receiver_held(wanted, texpr_type(tr)) match

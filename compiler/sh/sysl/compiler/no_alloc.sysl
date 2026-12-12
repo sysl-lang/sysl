@@ -686,8 +686,18 @@ private first_seen(found: &FirstSpan, e: TExpr)
 private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs: &Refs,
                       named: (string, string), held: Promised)
     val (who, seed) = named
-    val far = qualified_name(handle_side(a, who))
-    val through = if who == seed then "" else s" through '${qualified_name(handle_side(a, seed))}'"
+
+    // **`x.to_string()` and `x.debug_string()` are the string a value renders as**, whatever copy of
+    // the library's member the call reached: the refusal is the one an interpolation gets, and says
+    // nothing of the copy's symbol, which no program wrote.
+    if !held.blocking && who == seed && renders_a_string(a, who).is_some()
+        a.fault(scope, at, s"the string a value renders as needs an allocator, and ${held.why} — it " +
+                "may hold and release storage made elsewhere, and may make none of its own")
+        return
+    end if
+
+    val far = qualified_name(reader_side(a, who))
+    val through = if who == seed then "" else s" through '${qualified_name(reader_side(a, seed))}'"
 
     // **A blocking refusal names what the reader called and the declaration marked '@blocks' it
     // arrives at**, and no chain: the far end is where the waiting is, and the near end the line to
@@ -728,12 +738,33 @@ private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs
         route = s", by the call path '${qualified_name(held.func.unwrap())}'"
 
         for step in chain
-            route = route + s" → '${qualified_name(handle_side(a, step))}'"
+            route = route + s" → '${qualified_name(reader_side(a, step))}'"
     end if
 
     a.fault(scope, at, s"this reaches '$far', which makes $what$route, and ${held.why} — an " +
             "allocator-free function may only call what is allocator-free itself")
 end reaches_fault
+
+// The library member a symbol is a copy of, where that member is one of the two that render a value
+// as a string: `Display`'s `to_string` or `Debug`'s `debug_string`, as the trait declares it.
+private renders_a_string(a: &Analysis, name: string) -> Option[string]
+    val members = a.tables.members
+    val made_from = members.func_origin.get(name).unwrap_or(name)
+    val copied = members.default_origin.get(name)
+    val origin = if copied.is_some() then copied else members.default_origin.get(made_from)
+
+    if origin.is_none() then return None
+
+    val written = origin.unwrap()
+
+    if written == "sysl.Display.to_string" || written == "sysl.Debug.debug_string" then Some(written)
+    else None
+end renders_a_string
+
+// A reached symbol as a refusal names it: a rendering member by the trait's declaration of it, and
+// anything else by the handle a reader wrote (`handle_side`).
+private reader_side(a: &Analysis, who: string) -> string =
+    renders_a_string(a, who).unwrap_or(handle_side(a, who))
 
 // The declaration an instantiation was made from, or the name itself where it is no instantiation.
 private declared_as(a: &Analysis, name: string) -> string =

@@ -24,6 +24,7 @@ Reflection is built from forms described on other pages, and this page brings th
 | `x is c`, `x.(c)`, `c::Payload`, `T::Make(c, p)` | testing, reading and building a variant | [variants](#variants) |
 | `T::Partial`, `c::Partial`, `T::Make(p)` | building a value a field at a time | [partial values](#building-a-value-a-field-at-a-time) |
 | `if const T: Trait` | what a type can do | [asking for a trait](#asking-what-a-type-can-do) |
+| `T::SuppliedDebug` | whether a type's `Debug` is the compiler's | [opaque types](#generic-types-and-opaque-ones) |
 | `@annotation`, `f::Annotation[A]` | a program's own marks on a field, variant or type | [annotations](#annotations) |
 
 The other `::` attributes — `Color::First`, `Int::Max`, `T::Min` — are on
@@ -1143,6 +1144,29 @@ y 4
 ```
 
 From another module the same `H` is `Opaque` and `H::Fields` is refused.
+
+**`T::SuppliedDebug` is whether the `Debug` a type is shown with is the one the compiler supplied.**
+It is `false` where the type wrote its own `impl Debug`, where a blanket implementation shows it, and
+where it has none. `println` asks it of an opaque type, whose supplied `Debug` shows only `<Name>`, to
+warn that the value prints as a placeholder; one that wrote its `Debug` chose what it prints.
+
+```sysl
+struct P
+    x: int
+
+struct Q
+    x: int
+
+impl Debug for Q
+    debug(self, out: *Writer, fmt: FormatSpec)
+        out.write("q".bytes)
+
+println(P::SuppliedDebug, Q::SuppliedDebug, int::SuppliedDebug)
+```
+
+```output
+true false false
+```
 
 ## There is no run-time reflection
 
