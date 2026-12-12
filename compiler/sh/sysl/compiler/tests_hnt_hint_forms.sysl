@@ -581,6 +581,48 @@ hnt_tracked_method_through_bound()
     hnt_member_told("by_bound(g)\nby_bound(g)\n", "trait method refused", ["30:7"])
 end hnt_tracked_method_through_bound
 
+// The loop variable is read once at a stand-in `int` to find its type and then for real at the `i64`
+// its first fixing use gives it: the thrown-away reading called `int`'s `pick`, which is no call the
+// program has.
+private val hnt_trial_pick = raw"""
+    trait Pick
+        pick(self) -> int
+
+    impl Pick for int
+        @track_caller
+        pick(self) -> int
+            compile_error("int's pick is refused")
+            0
+
+    impl Pick for i64
+        pick(self) -> int = 1
+
+    var n: i64 = 0
+    val k: i64 = 2
+
+    for i in 0..<3
+        println(i.pick())
+        n += i * k
+
+    """
+
+@test("a call a thrown-away reading made is no caller: a tracked method is told only at the calls the program keeps")
+hnt_trial_call_is_no_caller()
+    if !hnt_ready() then return
+
+    val kept = hnt_build(hnt_trial_pick + "println(n)\n", "aarch64-freestanding")
+
+    assert(kept.0 == "", s"expected no refusal, as nothing the program keeps calls int's pick:\n${kept.0}")
+
+    // A call the program keeps beside it is told, and only it. The fixture is 19 lines.
+    hnt_refused(hnt_build(hnt_trial_pick + "println(5.pick())\n", "aarch64-freestanding").0,
+                "int's pick is refused", 20, 11)
+
+    // A loop whose variable really is an `int` keeps its call.
+    hnt_refused(hnt_build(hnt_trial_pick + "for j in 0..<2\n    println(j.pick())\n    val m: int = j\n    println(m)\n",
+                          "aarch64-freestanding").0, "int's pick is refused", 21, 15)
+end hnt_trial_call_is_no_caller
+
 @test("a library hint refused on this processor is told at the program's call, once for each call")
 hnt_library_refusal_is_the_callers()
     if !hnt_ready() then return

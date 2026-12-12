@@ -53,6 +53,9 @@ private struct Edge
     filled: bool
     // What the calling body is filed under, which is how a function read at no type arguments is found.
     body: string
+    // The instance asked for, and the key `edge_at` finds this call by.
+    name: string
+    key: string
 end Edge
 
 // A notice said while an instance's body was read. It is told once the whole program has been read, at
@@ -93,6 +96,31 @@ private var tracked_members: Map[string, FuncDecl] = map()
 note_tracked_member(name: string, d: FuncDecl)
     if d.marks.track_caller then tracked_members.put(name, d)
 
+// How many calls and notices are filed now: where a trial reading starts (`trial.sysl`).
+filed_edges() -> usize = edge_list.len()
+
+filed_notices() -> usize = pending.len()
+
+// Takes back every call and notice filed since `edges` and `notices`: a reading thrown away asked
+// for nothing, so a call it read -- of the instance a stand-in type chose, say -- is no caller, and
+// a notice it said is not the program's.
+rewind_notices(edges: usize, notices: usize)
+    if notices < pending.len() then pending.truncate(notices)
+
+    // Newest first, so each is the last of its instance's callers when it is taken off.
+    while edge_list.len() > edges
+        val e = edge_list[edge_list.len() - 1]
+        val ids = callers.get(e.name).unwrap()
+
+        ids.truncate(ids.len() - 1)
+
+        // An instance no call is left asking for is one nothing calls, as it was before the trial.
+        if ids.is_empty() then callers.remove(e.name)
+
+        edge_at.remove(e.key)
+        edge_list.truncate(edge_list.len() - 1)
+end rewind_notices
+
 private edge_key(cx: &Analyzer, span: Span, name: string) -> string =
     s"$name|${cx.func_name}|${cx.scope.src.name}|${span.start}|${span.end}"
 
@@ -111,7 +139,7 @@ note_edge(cx: &Analyzer, span: Span, name: string)
         callers.put(name, fresh)
 
     callers.get(name).unwrap().push(edge_list.len())
-    edge_list.push(Edge(cx.func_name, cx.scope, span, buf(), buf(), false, cx.body))
+    edge_list.push(Edge(cx.func_name, cx.scope, span, buf(), buf(), false, cx.body, name, key))
 end note_edge
 
 // The call being read whose arguments are not the ones its instance is asked with: a call of a
@@ -143,7 +171,8 @@ note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
             Field(_, sel, _) -> const_selector(cx.subst, sel)
             _ -> None)
 
-    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, wrote, selected, true, cx.body)
+    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, wrote, selected, true, cx.body, name,
+                                  edge_key(cx, span, name))
 end note_asked_args
 
 // `compile_warning(...)` or `compile_error(...)`, said at the caller where the reading is an instance's.
