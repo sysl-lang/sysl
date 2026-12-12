@@ -520,27 +520,79 @@ tma_a_function_is_not_a_constant()
     tma_refused(tma_err(tma_arm, src), "'{handler}' is not a constant: it names a function. Name the function's symbol in the instructions instead, '@export'ing it", 4, 5, 1)
 end tma_a_function_is_not_a_constant
 
-@test("a placeholder naming a constant that is not an integer is refused")
-tma_a_non_integer_constant()
+@test("a placeholder naming a float or a character constant is refused as a function's block refuses it")
+tma_a_constant_with_no_text()
     if !tma_ready() then return
 
     val src = raw"""
-        const NAME: string = "keel"
-        const ON: bool = true
+        const HALF = 0.5
+        const C = 'a'
 
         asm
             [aarch64]
-                ".ascii {NAME}"
-                "mov x0, #{ON}"
+                "fmov d0, #{HALF}"
+                "mov x0, #{C}"
             [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
 
         println(1)
         """
     val report = tma_err(tma_arm, src)
+    val what = "which cannot be written into the instructions: a constant named in an 'asm' block is an " +
+               "integer or a 'bool', written as a number, a simple enum's variant, written as its name, or " +
+               "a string, written as its text"
 
-    tma_refused(report, "'{NAME}' is a string, and only an integer constant can be written into the instructions, as its decimal value", 5, 5, 2)
-    tma_says(report, "'{ON}' is a boolean, and only an integer constant can be written into the instructions, as its decimal value")
-end tma_a_non_integer_constant
+    tma_refused(report, "'{HALF}' is a float, " + what, 5, 5, 2)
+    tma_says(report, "'{C}' is a character, " + what)
+end tma_a_constant_with_no_text
+
+@test("a string, a 'bool' and a simple enum's variant are written as a function's block writes them")
+tma_every_kind_a_function_writes()
+    if !tma_ready() then return
+
+    val src = raw"""
+        enum Csr
+            mstatus
+            mepc
+
+        const NAME: string = "keel"
+        const ON: bool = true
+        const OFF: bool = false
+        const WHICH = Csr.mepc
+        const BARE: Csr = mstatus
+        const DOWN = -8
+
+        asm
+            [aarch64]
+                "// str {NAME}"
+                "// bool {ON} {OFF}"
+                "// enum {WHICH} {BARE}"
+                "// int {DOWN}"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+        println(1)
+        """
+
+    tma_says(tma_ir(tma_arm, src),
+             "module asm \"// str keel\"\nmodule asm \"// bool 1 0\"\nmodule asm \"// enum mepc mstatus\"\n" +
+             "module asm \"// int -8\"\n")
+end tma_every_kind_a_function_writes
+
+@test("a string constant's own braces reach the assembler and open no placeholder; a doubled brace is one")
+tma_a_string_holding_a_brace()
+    if !tma_ready() then return
+
+    val src = raw"""
+        const REGS = "{x19}"
+
+        asm
+            [aarch64] "// keep {REGS} {{lit}}"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+        println(1)
+        """
+
+    tma_says(tma_ir(tma_arm, src), "module asm \"// keep {x19} {lit}\"\n")
+end tma_a_string_holding_a_brace
 
 @test("'unavailable' carries its reason to the processor that has none")
 tma_unavailable_carries_its_reason()

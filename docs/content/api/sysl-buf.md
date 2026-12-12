@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Buf[T]](#buft-3) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`median`](#median) [`median_by`](#median_by) [`percentile`](#percentile) [`percentile_by`](#percentile_by) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Buf[T]](#buft-3) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -91,6 +91,64 @@ byte_sink() -> ByteSink
 
 A `ByteSink` over a fresh empty buffer; what is written to it is gathered and read back with
 `text`.
+
+### `median`
+
+```sysl
+median[T: Ord](xs: []const T) -> Option[T]
+```
+
+The middle element of a slice in any order, or `None` for an empty one. **For an even count it is
+the LOWER middle element**, so the answer is always an element of the slice and never an average
+of two: `median([4, 1, 3, 2])` is `Some(2)`. That is what lets it work for any ordered type, and
+for an integer without a rounding question.
+
+**`xs` is left as it was.** A copy is sorted, which is one allocation of the slice's size, given
+back before this answers. The allocating form of `slices.median_sorted`, which reads a slice
+already in order and allocates nothing.
+
+**A float is not `Ord`**, so a float slice takes `median_by` with the order it means, or is a
+`[]Total[real]`, which is `Ord`.
+
+### `median_by`
+
+```sysl
+median_by[T](xs: []const T, lt: (T, T) -> bool) -> Option[T]
+```
+
+`median` under a comparison the caller gives, which is the form a float slice takes: a float is
+not `Ord`, and `median_by(xs, (a, b) -> a.total_lt(b))` orders it by IEEE totalOrder, a NaN placed
+where that order puts it (negative ones before everything, positive ones after).
+
+**The copy is not sorted stably**: where `lt` holds several elements equal, which of them is
+answered is not promised.
+
+### `percentile`
+
+```sysl
+percentile[T: Ord](xs: []const T, p: real) -> Option[T]
+```
+
+The `p`th percentile of a slice in any order, by the **nearest-rank** rule, or `None` for an
+empty one: the element at rank `ceil(p / 100 · n)`, counting from 1. So `0` is the least element,
+`100` the greatest, and `percentile(xs, 50)` is `median(xs)`; of four elements, `25` is the first
+and `26` the second. It is always an element, never a value between two.
+
+**`p` must be within `0..100`, and a debug build traps on one that is not** -- a NaN included --
+whether or not the slice is empty. A release build holds the rank within the slice instead.
+
+**`xs` is left as it was.** A copy is sorted, which is one allocation of the slice's size, given
+back before this answers. Several percentiles of one slice are cheaper as one sort and
+`slices.percentile_sorted` for each.
+
+### `percentile_by`
+
+```sysl
+percentile_by[T](xs: []const T, p: real, lt: (T, T) -> bool) -> Option[T]
+```
+
+`percentile` under a comparison the caller gives -- the form a float slice takes, as `median_by`
+is, and with the same unstable sort of the copy.
 
 ### `sorted`
 
