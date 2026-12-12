@@ -3622,16 +3622,6 @@ end qualified_variant
 
 // -- a call of a declared function ----------------------------------------------------------------
 
-// The key of a variant the standard module declares and keeps to itself, where a bare name reached
-// nothing else. It is the enum's reach the variant is held to, which `access_for` already answers.
-private library_variant(cx: &Analyzer, written: string) -> Option[string]
-    val key = module_qualify(AutoImportedModule, written)
-
-    if enum_of_variant(cx.an, key).is_none() || reachable_key(cx.an, key, cx.scope) then return None
-
-    Some(key)
-end library_variant
-
 // The keys the declarations of one written name are filed under, in the reader's own terms.
 function_keys(cx: &Analyzer, written: string) -> Buf[string]
     val found = function_keys_of(cx, written)
@@ -3727,22 +3717,15 @@ function_keys_of(cx: &Analyzer, written: string) -> Buf[string]
     if offered_by(cx.an, cx.scope, written, k -> !overload_keys(cx.an, k).is_empty()).len() > 1
         return buf()
 
-    // **THE LIBRARY IS THE ONE WILDCARD WHOSE RESTRICTION IS REPORTED.** It is reached without an
-    // import and searched after everything else, so a bare name that resolved is a name nothing
-    // questioned -- and where the standard module is what declares the spelling and keeps it,
-    // saying so is a better answer than saying the name does not exist. Every other wildcard offers
-    // only what the reader may name, so a name it keeps is simply not there: `import geom.*` over a
-    // helper `geom` keeps answers `undefined function`, which is the reference's own answer.
-    var kept: Option[string] = None
-
+    // **A wildcard offers only what the reader may name, and the library is a wildcard like any
+    // other.** It is reached without an import, so a name the standard module keeps to itself would
+    // otherwise take a spelling out of every program's hands: a program's bare `hex` is its own name
+    // or an undefined one, never the library's private helper. Only the path written out in full,
+    // `sysl.hex`, is told the name is private.
     for at in im.wildcards
-        val key = module_qualify(at, written)
-        val set = overload_keys(cx.an, key)
+        val set = overload_keys(cx.an, module_qualify(at, written))
 
-        if !set.is_empty()
-            if reachable_key(cx.an, set[0], cx.scope) then return set
-
-            if at == AutoImportedModule && kept.is_none() then kept = Some(key)
+        if !set.is_empty() && reachable_key(cx.an, set[0], cx.scope) then return set
 
     // A name handed over as a key is one already.
     //
@@ -3778,11 +3761,7 @@ function_keys_of(cx: &Analyzer, written: string) -> Buf[string]
         if !set.is_empty() then return set
     end if
 
-    val last = overload_keys(cx.an, here)
-
-    if !last.is_empty() || kept.is_none() then return last
-
-    overload_keys(cx.an, kept.unwrap())
+    overload_keys(cx.an, here)
 end function_keys_of
 
 // Every key a written **dotted** path could name, in the order a call asks them: the alias an
@@ -3932,14 +3911,6 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         val ext = extern_key(cx, written)
 
         if ext.is_some() then return extern_named_call(cx, span, written, ext.unwrap(), args)
-
-        // **A variant of an enum the library keeps is out of reach rather than undefined**, the
-        // same asymmetry a function or a type it keeps has: a variant is named without naming its
-        // enum, and the library is searched after everything else, so nothing else can have
-        // answered.
-        val kept = library_variant(cx, written)
-
-        if kept.is_some() then return cx.err(span, out_of_reach(cx.an, kept.unwrap()))
 
         val rivals = offered_by(cx.an, cx.scope, written,
                                 k -> !overload_keys(cx.an, k).is_empty() || cx.an.tables.types.has(k))
