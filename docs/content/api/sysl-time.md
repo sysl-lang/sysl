@@ -20,7 +20,7 @@ are separate modules.
 
 ## Index
 
-[`us_per_day`](#us_per_day) [`us_per_hour`](#us_per_hour) [`us_per_milli`](#us_per_milli) [`us_per_minute`](#us_per_minute) [`us_per_second`](#us_per_second) [`utc`](#utc) [`at_offset`](#at_offset) [`checked_date`](#checked_date) [`civil_from_days`](#civil_from_days) [`date`](#date) [`date_text`](#date_text) [`date_time`](#date_time) [`datetime_text`](#datetime_text) [`day_of`](#day_of) [`day_of_year`](#day_of_year) [`days`](#days) [`days_from_civil`](#days_from_civil) [`days_in_month`](#days_in_month) [`duration_text`](#duration_text) [`from_offset`](#from_offset) [`hour_of`](#hour_of) [`hours`](#hours) [`instant_text`](#instant_text) [`leap_year`](#leap_year) [`micros`](#micros) [`millis`](#millis) [`minute_of`](#minute_of) [`minutes`](#minutes) [`monotonic`](#monotonic) [`month_name`](#month_name) [`month_of`](#month_of) [`months`](#months) [`now`](#now) [`odd_hours`](#odd_hours) [`odd_minutes`](#odd_minutes) [`odd_seconds`](#odd_seconds) [`odd_us`](#odd_us) [`offset_text`](#offset_text) [`on_or_after`](#on_or_after) [`parse_date`](#parse_date) [`parse_datetime`](#parse_datetime) [`parse_offset`](#parse_offset) [`parse_time`](#parse_time) [`parse_timestamp`](#parse_timestamp) [`period_text`](#period_text) [`plus_days`](#plus_days) [`plus_months`](#plus_months) [`plus_years`](#plus_years) [`second_of`](#second_of) [`seconds`](#seconds) [`since`](#since) [`sleep`](#sleep) [`time`](#time) [`time_text`](#time_text) [`timestamp_text`](#timestamp_text) [`us_of`](#us_of) [`wall_of`](#wall_of) [`wall_us`](#wall_us) [`weekday`](#weekday) [`weekday_name`](#weekday_name) [`whole_days`](#whole_days) [`whole_hours`](#whole_hours) [`whole_micros`](#whole_micros) [`whole_millis`](#whole_millis) [`whole_minutes`](#whole_minutes) [`whole_seconds`](#whole_seconds) [`year_of`](#year_of) [`years`](#years) [`zoned_text`](#zoned_text) [`Date`](#date-1) [`DateTime`](#datetime) [`Duration`](#duration) [`Instant`](#instant) [`Offset`](#offset) [`Period`](#period) [`Resolution`](#resolution) [`Time`](#time-1) [`TimeParseError`](#timeparseerror) [`Weekday`](#weekday-1) [`YearMonthDay`](#yearmonthday) [`Zone`](#zone) [`Zoned`](#zoned) [`DurationUnits`](#durationunits) [Add for Date](#add-for-date) [Add for DateTime](#add-for-datetime) [Add for Duration](#add-for-duration) [Add for Instant](#add-for-instant) [Add for Period](#add-for-period) [Add for Zoned](#add-for-zoned) [Add for Zoned](#add-for-zoned-1) [DateTime](#datetime-1) [Display for Date](#display-for-date) [Display for DateTime](#display-for-datetime) [Display for Duration](#display-for-duration) [Display for Instant](#display-for-instant) [Display for Offset](#display-for-offset) [Display for Period](#display-for-period) [Display for Resolution](#display-for-resolution) [Display for Time](#display-for-time) [Display for TimeParseError](#display-for-timeparseerror) [Display for Zone](#display-for-zone) [Display for Zoned](#display-for-zoned) [DurationUnits for T](#durationunits-for-t) [Eq for Date](#eq-for-date) [Eq for DateTime](#eq-for-datetime) [Eq for Duration](#eq-for-duration) [Eq for Instant](#eq-for-instant) [Eq for Offset](#eq-for-offset) [Eq for Period](#eq-for-period) [Eq for Time](#eq-for-time) [Eq for Zone](#eq-for-zone) [Eq for Zoned](#eq-for-zoned) [Instant](#instant-1) [Mul for Duration](#mul-for-duration) [Mul for N](#mul-for-n) [Mul for Period](#mul-for-period) [Neg for Duration](#neg-for-duration) [Neg for Period](#neg-for-period) [Ord for Date](#ord-for-date) [Ord for DateTime](#ord-for-datetime) [Ord for Duration](#ord-for-duration) [Ord for Instant](#ord-for-instant) [Ord for Offset](#ord-for-offset) [Ord for Time](#ord-for-time) [Ord for Zoned](#ord-for-zoned) [Sub for Date](#sub-for-date) [Sub for DateTime](#sub-for-datetime) [Sub for Duration](#sub-for-duration) [Sub for Instant](#sub-for-instant) [Sub for Instant](#sub-for-instant-1) [Sub for Period](#sub-for-period) [Sub for Zoned](#sub-for-zoned) [Sub for Zoned](#sub-for-zoned-1) [Sub for Zoned](#sub-for-zoned-2) [Zone](#zone-1) [Zoned](#zoned-1)
+[`us_per_day`](#us_per_day) [`us_per_hour`](#us_per_hour) [`us_per_milli`](#us_per_milli) [`us_per_minute`](#us_per_minute) [`us_per_second`](#us_per_second) [`utc`](#utc) [`at_offset`](#at_offset) [`checked_date`](#checked_date) [`civil_from_days`](#civil_from_days) [`date`](#date) [`date_text`](#date_text) [`date_time`](#date_time) [`datetime_text`](#datetime_text) [`day_of`](#day_of) [`day_of_year`](#day_of_year) [`days_from_civil`](#days_from_civil) [`days_in_month`](#days_in_month) [`duration_text`](#duration_text) [`from_offset`](#from_offset) [`hour_of`](#hour_of) [`instant_text`](#instant_text) [`leap_year`](#leap_year) [`micros`](#micros) [`millis`](#millis) [`seconds`](#seconds) [`minutes`](#minutes) [`hours`](#hours) [`days`](#days) [`minute_of`](#minute_of) [`monotonic`](#monotonic) [`month_name`](#month_name) [`month_of`](#month_of) [`months`](#months) [`now`](#now) [`odd_hours`](#odd_hours) [`odd_minutes`](#odd_minutes) [`odd_seconds`](#odd_seconds) [`odd_us`](#odd_us) [`offset_text`](#offset_text) [`on_or_after`](#on_or_after) [`parse_date`](#parse_date) [`parse_datetime`](#parse_datetime) [`parse_offset`](#parse_offset) [`parse_time`](#parse_time) [`parse_timestamp`](#parse_timestamp) [`period_text`](#period_text) [`plus_days`](#plus_days) [`plus_months`](#plus_months) [`plus_years`](#plus_years) [`second_of`](#second_of) [`since`](#since) [`sleep`](#sleep) [`time`](#time) [`time_text`](#time_text) [`timestamp_text`](#timestamp_text) [`us_of`](#us_of) [`wall_of`](#wall_of) [`wall_us`](#wall_us) [`weekday`](#weekday) [`weekday_name`](#weekday_name) [`whole_days`](#whole_days) [`whole_hours`](#whole_hours) [`whole_minutes`](#whole_minutes) [`whole_seconds`](#whole_seconds) [`whole_millis`](#whole_millis) [`whole_micros`](#whole_micros) [`year_of`](#year_of) [`years`](#years) [`zoned_text`](#zoned_text) [`Date`](#date-1) [`DateTime`](#datetime) [`Duration`](#duration) [`Instant`](#instant) [`Offset`](#offset) [`Period`](#period) [`Resolution`](#resolution) [`Time`](#time-1) [`TimeParseError`](#timeparseerror) [`Weekday`](#weekday-1) [`YearMonthDay`](#yearmonthday) [`Zone`](#zone) [`Zoned`](#zoned) [`DurationUnits`](#durationunits) [Add for Date](#add-for-date) [Add for DateTime](#add-for-datetime) [Add for Duration](#add-for-duration) [Add for Instant](#add-for-instant) [Add for Period](#add-for-period) [Add for Zoned](#add-for-zoned) [Add for Zoned](#add-for-zoned-1) [DateTime](#datetime-1) [Display for Date](#display-for-date) [Display for DateTime](#display-for-datetime) [Display for Duration](#display-for-duration) [Display for Instant](#display-for-instant) [Display for Offset](#display-for-offset) [Display for Period](#display-for-period) [Display for Resolution](#display-for-resolution) [Display for Time](#display-for-time) [Display for TimeParseError](#display-for-timeparseerror) [Display for Zone](#display-for-zone) [Display for Zoned](#display-for-zoned) [DurationUnits for T](#durationunits-for-t) [Eq for Date](#eq-for-date) [Eq for DateTime](#eq-for-datetime) [Eq for Duration](#eq-for-duration) [Eq for Instant](#eq-for-instant) [Eq for Offset](#eq-for-offset) [Eq for Period](#eq-for-period) [Eq for Time](#eq-for-time) [Eq for Zone](#eq-for-zone) [Eq for Zoned](#eq-for-zoned) [Instant](#instant-1) [Mul for Duration](#mul-for-duration) [Mul for N](#mul-for-n) [Mul for Period](#mul-for-period) [Neg for Duration](#neg-for-duration) [Neg for Period](#neg-for-period) [Ord for Date](#ord-for-date) [Ord for DateTime](#ord-for-datetime) [Ord for Duration](#ord-for-duration) [Ord for Instant](#ord-for-instant) [Ord for Offset](#ord-for-offset) [Ord for Time](#ord-for-time) [Ord for Zoned](#ord-for-zoned) [Sub for Date](#sub-for-date) [Sub for DateTime](#sub-for-datetime) [Sub for Duration](#sub-for-duration) [Sub for Instant](#sub-for-instant) [Sub for Instant](#sub-for-instant-1) [Sub for Period](#sub-for-period) [Sub for Zoned](#sub-for-zoned) [Sub for Zoned](#sub-for-zoned-1) [Sub for Zoned](#sub-for-zoned-2) [Zone](#zone-1) [Zoned](#zoned-1)
 
 ## Constants
 
@@ -30,11 +30,15 @@ are separate modules.
 const us_per_day: long = 86400000000
 ```
 
+Microseconds in a day of 24 hours; a day in a zone whose clocks move is not this long (see `Duration`).
+
 ### `us_per_hour`
 
 ```sysl
 const us_per_hour: long = 3600000000
 ```
+
+Microseconds in an hour.
 
 ### `us_per_milli`
 
@@ -42,17 +46,23 @@ const us_per_hour: long = 3600000000
 const us_per_milli: long = 1000
 ```
 
+Microseconds in a millisecond.
+
 ### `us_per_minute`
 
 ```sysl
 const us_per_minute: long = 60000000
 ```
 
+Microseconds in a minute.
+
 ### `us_per_second`
 
 ```sysl
 const us_per_second: long = 1000000
 ```
+
+Microseconds in a second.
 
 ## Values
 
@@ -125,6 +135,8 @@ grid -- uses `days_from_civil`, which is pure arithmetic and pays for no range t
 date_text(d: Date) -> string
 ```
 
+A date as `YYYY-MM-DD`, the year padded to four digits and the month and day to two.
+
 ### `date_time`
 
 ```sysl
@@ -138,6 +150,8 @@ A wall clock reading, made of a `date` and a `time` and refused where either wou
 ```sysl
 datetime_text(ldt: DateTime) -> string
 ```
+
+A wall clock reading as its `date_text`, a space, then its `time_text`, as `2026-03-08 09:30`.
 
 ### `day_of`
 
@@ -153,12 +167,6 @@ day_of_year(d: Date) -> int
 
 The day of the year, from 1 on the first of January. It is a subtraction rather than a sum over
 the months, because the day numbers are already what the subtraction needs.
-
-### `days`
-
-```sysl
-days(n: long) -> Duration
-```
 
 ### `days_from_civil`
 
@@ -209,12 +217,6 @@ from_offset(ldt: DateTime, o: Offset) -> Instant
 hour_of(t: Time) -> int
 ```
 
-### `hours`
-
-```sysl
-hours(n: long) -> Duration
-```
-
 ### `instant_text`
 
 ```sysl
@@ -240,8 +242,23 @@ fourth year, except every hundredth, except every four-hundredth.
 
 ### `micros`
 
+### `millis`
+
+### `seconds`
+
+### `minutes`
+
+### `hours`
+
+### `days`
+
 ```sysl
 micros(n: long) -> Duration
+millis(n: long) -> Duration
+seconds(n: long) -> Duration
+minutes(n: long) -> Duration
+hours(n: long) -> Duration
+days(n: long) -> Duration
 ```
 
 The constructors, from the shortest length this representation can name to the longest it should.
@@ -251,22 +268,10 @@ this module rather than of the caller, and a program writing `Duration(n)` has r
 constructors to depend on it. The two short ones are also the only two an embedded program asks
 for -- a blink loop wants 120 milliseconds, and there is no way to spell that in `seconds`.
 
-### `millis`
-
-```sysl
-millis(n: long) -> Duration
-```
-
 ### `minute_of`
 
 ```sysl
 minute_of(t: Time) -> int
-```
-
-### `minutes`
-
-```sysl
-minutes(n: long) -> Duration
 ```
 
 ### `monotonic`
@@ -286,6 +291,8 @@ difference from `now` and the reason a measurement wants this one.
 ```sysl
 month_name(m: int) -> string
 ```
+
+The English name of month `m` (1 is January), or `"?"` for a number outside 1 to 12.
 
 ### `month_of`
 
@@ -319,30 +326,21 @@ compiles against a board's clock as well.
 
 ### `odd_hours`
 
-```sysl
-odd_hours(d: Duration) -> long
-```
-
-…and the remainders, which are what the parts above leave. `odd_minutes` of three and a half hours
-is thirty, not two hundred and ten.
-
 ### `odd_minutes`
 
-```sysl
-odd_minutes(d: Duration) -> long
-```
-
 ### `odd_seconds`
-
-```sysl
-odd_seconds(d: Duration) -> long
-```
 
 ### `odd_us`
 
 ```sysl
+odd_hours(d: Duration) -> long
+odd_minutes(d: Duration) -> long
+odd_seconds(d: Duration) -> long
 odd_us(d: Duration) -> long
 ```
+
+…and the remainders, which are what the parts above leave. `odd_minutes` of three and a half hours
+is thirty, not two hundred and ten.
 
 ### `offset_text`
 
@@ -451,16 +449,12 @@ February. Every library that offers this makes that choice, and clamping is the 
 plus_years(d: Date, n: int) -> Date
 ```
 
+`d` moved by `n` years, as `n * 12` months under `plus_months`: a 29th of February clamps to the 28th in a year that is not leap. `n` may be negative.
+
 ### `second_of`
 
 ```sysl
 second_of(t: Time) -> int
-```
-
-### `seconds`
-
-```sysl
-seconds(n: long) -> Duration
 ```
 
 ### `since`
@@ -543,6 +537,8 @@ us_of(t: Time) -> long
 wall_of(us: long) -> DateTime
 ```
 
+The wall clock reading for a count of microseconds, the inverse of `wall_us`. The count rounds toward minus infinity, so a negative one is a day before the origin rather than a time of day below zero.
+
 ### `wall_us`
 
 ```sysl
@@ -582,43 +578,28 @@ holding.
 
 ### `whole_days`
 
+### `whole_hours`
+
+### `whole_minutes`
+
+### `whole_seconds`
+
+### `whole_millis`
+
+### `whole_micros`
+
 ```sysl
 whole_days(d: Duration) -> long
+whole_hours(d: Duration) -> long
+whole_minutes(d: Duration) -> long
+whole_seconds(d: Duration) -> long
+whole_millis(d: Duration) -> long
+whole_micros(d: Duration) -> long
 ```
 
 The parts a duration is read back in, each truncated toward zero. They are how a length of time is
 stated to somebody who has to check it: "167 hours" is a sentence a reader can hold against a
 calendar, and 601200000000 is not.
-
-### `whole_hours`
-
-```sysl
-whole_hours(d: Duration) -> long
-```
-
-### `whole_micros`
-
-```sysl
-whole_micros(d: Duration) -> long
-```
-
-### `whole_millis`
-
-```sysl
-whole_millis(d: Duration) -> long
-```
-
-### `whole_minutes`
-
-```sysl
-whole_minutes(d: Duration) -> long
-```
-
-### `whole_seconds`
-
-```sysl
-whole_seconds(d: Duration) -> long
-```
 
 ### `year_of`
 
@@ -781,6 +762,8 @@ enum Weekday
     Friday
     Saturday
 ```
+
+A day of the week, from `Sunday` (0) to `Saturday` (6). A simple enum, so it converts to its number and back.
 
 ### `YearMonthDay`
 

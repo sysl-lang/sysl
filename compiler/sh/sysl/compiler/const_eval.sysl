@@ -431,6 +431,31 @@ end const_float_value
 const_wrap_sat(cx: &Analyzer, e: Expr, ty: Option[Type]) -> Option[Const] =
     typed_call(cx, e, ty).and_then(t -> const_fold_typed(t, fold_machine_in(cx)))
 
+// A bare variant written as the value of a constant declared at its enum, `const WHICH: Csr = tpidr`:
+// the declared type says whose variant the name is, as an expected type does wherever a value is
+// written (`variant_from_expected`), so the name is typed at it and is the value `Csr.tpidr` is. `None`
+// where the name is not such a variant, or where something nearer has the name and the typed reading
+// came to that instead.
+const_variant_at(cx: &Analyzer, e: Expr, ty: Type) -> Option[Const]
+    val name = *e.kind match
+        Ident(n) -> n
+        _ -> return None
+
+    if variant_from_expected(cx, name, Some(ty)).is_none() then return None
+
+    val typed = typed_call(cx, e, Some(ty))
+
+    if typed.is_none() then return None
+
+    *typed.unwrap().kind match
+        TEnumNew(_, _, _) -> ()
+        _ -> return None
+
+    evaluate(cx.an, cx.scope, subject_of(cx.an), typed.unwrap(), no_fuse_here(cx)) match
+        EvValue(v) -> v.map(c -> folded_form(c, texpr_type(typed.unwrap())))
+        _ -> None
+end const_variant_at
+
 // The same for an `f128` constant, whose value is its encoding: computed at binary128 at every step,
 // as the program would compute it, and never through a `real`.
 const_quad_value(cx: &Analyzer, e: Expr, ty: Type) -> Option[(u64, u64)]

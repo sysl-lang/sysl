@@ -461,7 +461,7 @@ parameter whose own bounds promise the rest.
 
 ### A block over every callable
 
-The call family is the other family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
+The call family is another family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
 for F` covers every callable: a closure, a named function handed on as one, a `&Fn` object, and a type
 with its own `impl FnN`, at any arity. The block reads its other parameters off the callable, `A`
 as the parameter list and `R` as the result. A fixed-arity bound, `impl[R, F: Fn(int) -> R]`, covers
@@ -524,6 +524,51 @@ through another block over the call family, and the two would cover some callabl
 A callable type's own block for the trait meets the family's block, so it is written `override impl`
 ([`override`](#override-when-the-overlap-is-deliberate)), and it replaces the family's block for that
 one type.
+
+### A block over every simple enum
+
+**`SimpleEnum` is the third family**: every enum whose variants carry nothing, and nothing else. It is
+closed for the reason `Integer` is — the compiler alone says which types belong, so no `impl` of it is
+written — and its one associated type, `Repr: Integer`, is the enum's underlying integer (the type
+after its name, or the one the compiler chose). **A projection that names an integer type converts as
+that type does**, so `E::Repr(v)` is the discriminant of `v` at its own width:
+
+```sysl
+enum Colour: i8
+    Red = -2
+    Green = 3
+
+trait Wire
+    wire(self) -> int
+
+impl[E: SimpleEnum] Wire for E
+    wire(self) -> int = int(E::Repr(self))
+
+println(Colour.Red.wire(), Colour.Green.wire())
+```
+
+```output
+-2 3
+```
+
+The library's `try` is such a block: `Colour.try(n)` takes an integer of any type and answers
+`Some` of the variant whose discriminant equals it, compared by value, or `None` — including for a
+value outside `Repr`'s range ([errors](/reference/errors/#turning-a-trap-back-into-a-value)). A data
+enum is not in the family:
+
+```sysl
+enum Shape
+    Dot
+    Circle(r: int)
+
+needs[E: SimpleEnum](e: E) -> int = 1
+
+println(needs(Shape.Dot))
+```
+
+```error
+'needs' requires its type parameter 'E' to implement 'SimpleEnum', but Shape does not
+```
 
 ### Two traits may declare a member of one name
 

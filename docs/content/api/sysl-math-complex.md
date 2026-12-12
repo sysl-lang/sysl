@@ -61,17 +61,14 @@ that width and nothing else.
 | `unit` | `unit(self) -> Complex[F]` | The point on the unit circle in the same direction. |
 | `recip` | `recip(self) -> Complex[F]` | One over the value, which is the division the operator would do and is worth a name for the reason `Float.recip` is: a loop dividing repeatedly by the same value should multiply instead. |
 | `is_zero` | `is_zero(self) -> bool` |  |
-| `is_real` | `is_real(self) -> bool` | On the real axis, and on the imaginary one. |
-| `is_imaginary` | `is_imaginary(self) -> bool` |  |
+| `is_real`, `is_imaginary` | `is_real(self) -> bool` `is_imaginary(self) -> bool` | On the real axis, and on the imaginary one. |
 | `is_nan` | `is_nan(self) -> bool` | A NaN in either part poisons every arithmetic result the value reaches, so one is enough. |
-| `is_infinite` | `is_infinite(self) -> bool` | Infinite where either part is, and finite only where both are -- so the two are not each other's negation, and a value with a NaN in it is neither. |
-| `is_finite` | `is_finite(self) -> bool` |  |
+| `is_infinite`, `is_finite` | `is_infinite(self) -> bool` `is_finite(self) -> bool` | Infinite where either part is, and finite only where both are -- so the two are not each other's negation, and a value with a NaN in it is neither. |
 | `near` | `near(self, rhs: Complex[F], eps: F) -> bool` | Within `eps` of another value, which is the comparison a float program means almost every time it writes `==`. |
 | `exp` | `exp(self) -> Complex[F]` | `e^z`, which is the magnitude `e^re` turned through the angle `im`. |
 | `ln` | `ln(self) -> Complex[F]` | The principal logarithm: the real part is the logarithm of the magnitude, and the imaginary part is the angle. |
 | `log` | `log(self, base: F) -> Complex[F]` | The logarithm in a real base, which is the general one and the reason `ln` is spelled for what it is rather than as C's bare `log`. |
-| `log2` | `log2(self) -> Complex[F]` | The two bases worth their own names. |
-| `log10` | `log10(self) -> Complex[F]` |  |
+| `log2`, `log10` | `log2(self) -> Complex[F]` `log10(self) -> Complex[F]` | The two bases worth their own names. |
 | `sqrt` | `sqrt(self) -> Complex[F]` | The principal square root, the one with a non-negative real part. |
 | `powc` | `powc(self, w: Complex[F]) -> Complex[F]` | `z^w`, by way of the logarithm -- so it carries `ln`'s branch cut, and `(-1)^(1/2)` is `i` rather than `-i`. |
 | `powf` | `powf(self, x: F) -> Complex[F]` | `z^x` for a real exponent, which is polar rather than logarithmic: the magnitude is raised by the width's own `pow` and the angle is multiplied, so nothing is turned into a logarithm and back. |

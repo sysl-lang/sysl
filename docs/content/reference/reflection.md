@@ -41,6 +41,10 @@ and a closure, which is reached through a reference, is a `Ref`. `never` is `Nev
 instantiated at it — `println`'s, for a call with a diverging argument — asks what it is as any
 instantiation does.
 
+A type whose kind is `SimpleEnum` is exactly a member of the [`SimpleEnum`
+family](/reference/traits/#a-block-over-every-simple-enum): a bound `[E: SimpleEnum]` asks the same
+question at compile time, and `E::Repr` names its underlying integer, which `E::Repr(v)` converts to.
+
 ```sysl
 struct Point
     x: int
