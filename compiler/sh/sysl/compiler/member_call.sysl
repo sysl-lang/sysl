@@ -1440,7 +1440,8 @@ private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
     _ -> has_method_named(cx, rty, name)
 
 // `x.to_string()` / `x.debug_string()` where the type has none of its own: the value, read through a
-// reference as every rendering form reads it, rendered as `s"${x}"` / `f"${x}%?"` render it. (A written
+// reference as every rendering form reads it, rendered as `s"${x}"` / `f"${x}%?"` render it -- the
+// first by a call of the library's own `to string`, the second by the compiler's `debug`. (A written
 // type-argument list never reaches here: brackets after a name the receiver has no method of are a
 // subscript, as `method_written` reads them.)
 private rendered_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string,
@@ -1452,7 +1453,17 @@ private rendered_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string
 
     warn_placeholder_named(cx, span, "this value", v)
 
-    if name == "to_string" then str_of(cx, span, v, "to_string") else debug_of(cx, span, v)
+    if name != "to_string" then return debug_of(cx, span, v)
+    if texpr_type(v) == Unknown then return v
+
+    // The library's `` `to string`[T] ``, which hands the value to the very `hole` that `s"${x}"`
+    // does, so the two spellings cannot differ.
+    var targs: Buf[Type] = buf()
+    var held: Buf[TExpr] = buf()
+
+    targs.push(texpr_type(v))
+    held.push(v)
+    library_generic_call_of(cx, span, "to string", targs, held)
 end rendered_member
 
 // A member the tables hold, called.
