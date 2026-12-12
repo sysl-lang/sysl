@@ -1,0 +1,111 @@
+module sysl
+
+// The single instructions a kernel or a driver writes by name: hints, barriers, system registers and
+// cache, TLB and translation maintenance. Each is a function whose body is the instruction, inlined
+// into its caller at every optimization level, so a call costs what the instruction costs and
+// nothing is on the stack when it runs. A processor without the instruction refuses the call while
+// compiling, naming the target and the `#if` to put the call behind.
+//
+// Every `asm` block answers for every processor, so the ones without the instruction have an
+// `unavailable` arm; it is never read there, because the `#if` around the block leaves only the
+// refusal in the body.
+
+// What a call says on a processor that has no such instruction. The three wordings are the three
+// sets of processors an instruction here is found on.
+private const only_aarch64(name: string) -> string =
+    s"'$name' is an AArch64 instruction, and '${target_name}' is ${cpu_name} — put the code that " +
+    "uses it behind '#if aarch64'"
+
+private const only_arm(name: string) -> string =
+    s"'$name' is an instruction of AArch64 and M-profile Thumb, and '${target_name}' is " +
+    s"${cpu_name} — put the code that uses it behind '#if aarch64' or '#if thumb'"
+
+private const only_arm_riscv(name: string) -> string =
+    s"'$name' is an instruction of AArch64, M-profile Thumb and RISC-V, and '${target_name}' is " +
+    s"${cpu_name} — put the code that uses it behind '#if aarch64', '#if thumb', '#if riscv64' " +
+    "or '#if riscv32'"
+
+/** The instruction that does nothing, `nop`, on AArch64, M-profile Thumb and RISC-V.
+ *
+ * It takes one instruction's time and space and changes no state: padding a sequence whose length
+ * matters, or a delay of a known number of cycles.
+ */
+@inline(always)
+nop()
+#if aarch64 || thumb || riscv64 || riscv32
+    asm
+        [aarch64, thumb, riscv64, riscv32] "nop"
+        [x86_64, x86, wasm32, craft] unavailable "'nop' is not an instruction here"
+#else
+    compile_error(only_arm_riscv("nop"))
+#endif
+
+/** Wait for an interrupt, `wfi`, on AArch64, M-profile Thumb and RISC-V.
+ *
+ * The processor stops until an interrupt is pending, whether or not interrupts are masked. It is
+ * the body of an idle loop.
+ */
+@inline(always)
+wfi()
+#if aarch64 || thumb || riscv64 || riscv32
+    asm
+        [aarch64, thumb, riscv64, riscv32] "wfi"
+        [x86_64, x86, wasm32, craft] unavailable "'wfi' is not an instruction here"
+#else
+    compile_error(only_arm_riscv("wfi"))
+#endif
+
+/** Wait for an event, `wfe`, on AArch64 and M-profile Thumb.
+ *
+ * The processor stops until an event arrives: an interrupt, or another core's `sev()`. A lock that
+ * waits writes it in its loop.
+ */
+@inline(always)
+wfe()
+#if aarch64 || thumb
+    asm
+        [aarch64, thumb] "wfe"
+        [x86_64, x86, riscv64, riscv32, wasm32, craft] unavailable "'wfe' is not an instruction here"
+#else
+    compile_error(only_arm("wfe"))
+#endif
+
+/** Send an event to every core, `sev`, on AArch64 and M-profile Thumb: it wakes the cores stopped
+ * in `wfe()`.
+ */
+@inline(always)
+sev()
+#if aarch64 || thumb
+    asm
+        [aarch64, thumb] "sev"
+        [x86_64, x86, riscv64, riscv32, wasm32, craft] unavailable "'sev' is not an instruction here"
+#else
+    compile_error(only_arm("sev"))
+#endif
+
+/** Send an event to this core alone, `sevl`, on AArch64: the next `wfe()` here returns at once.
+ */
+@inline(always)
+sevl()
+#if aarch64
+    asm
+        [aarch64] "sevl"
+        [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'sevl' is not an instruction here"
+#else
+    compile_error(only_aarch64("sevl"))
+#endif
+
+/** The instruction synchronization barrier, `isb`, on AArch64 and M-profile Thumb.
+ *
+ * Every instruction after it is fetched again, so a change to a system register that the processor
+ * reads while decoding has taken effect by the next instruction.
+ */
+@inline(always)
+isb()
+#if aarch64 || thumb
+    asm
+        [aarch64, thumb] "isb"
+        [x86_64, x86, riscv64, riscv32, wasm32, craft] unavailable "'isb' is not an instruction here"
+#else
+    compile_error(only_arm("isb"))
+#endif
