@@ -229,7 +229,7 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     TAtomic(op, addr, ops, ordering, at, ty) -> gen_atomic(e, op, addr, ops, ordering, at, ty)
     TFence(ordering) -> gen_fence(e, ordering)
     TSlots(op, args, elem, ty) -> gen_slots(e, op, args, elem, ty)
-    TSysOp(op, name, args) -> gen_sysop(e, op, name, args)
+    TSysOp(_, name, args) -> gen_prefetch(e, name, args[0])
     TVariantFail(asked, holds) -> variant_fail(e, asked, holds, x.span)
     TFieldUnset(made, field) -> field_unset(e, made, field, x.span)
     TVariantFailHeld(asked, held) -> variant_fail_held(e, asked, held, x.span)
@@ -2724,15 +2724,14 @@ private gen_fence(e: *Emit, ordering: string) -> Val
     VNothing
 end gen_fence
 
-// An AArch64 system register or barrier, as the intrinsic LLVM's back end turns into the one
-// instruction. A register travels as a metadata string; a barrier's option as its CRm encoding.
-// One read of a system register, as `read_sysreg` makes it: volatile, so two reads are two `mrs`
-// even where nothing between them looks like a write.
+// One read of the AArch64 system register `name`, as a `@per_cpu` access makes it: volatile, so two
+// reads are two `mrs` even where nothing between them looks like a write.
 read_register(e: *Emit, name: string) -> Val
+    val symbol = llvm_read_volatile_register_entry().at([LInt(64)])
     var params: Buf[IrParam] = buf()
 
     params.push(ir_param(LNamed("metadata")))
-    request_intrinsic(e, ir_sig(llvm_sysreg_read(), ir_fn_type(LInt(64), params)))
+    request_intrinsic(e, ir_sig(symbol, ir_fn_type(LInt(64), params)))
 
     var ops: Buf[IrArg] = buf()
 
@@ -2740,70 +2739,10 @@ read_register(e: *Emit, name: string) -> Val
 
     val r = fresh_reg(e)
 
-    emit(e, ir_call(Some(r), LInt(64), VGlobal(llvm_sysreg_read()), ops))
+    emit(e, ir_call(Some(r), LInt(64), VGlobal(symbol), ops))
     r
 end read_register
 
-private gen_sysop(e: *Emit, op: string, name: string, args: Buf[TExpr]) -> Val
-    val wide = LInt(64)
-    val meta = LNamed("metadata")
-
-    if op == "prefetch" then return gen_prefetch(e, name, args[0])
-
-    if op == "read_sysreg"
-        var params: Buf[IrParam] = buf()
-
-        params.push(ir_param(meta))
-        request_intrinsic(e, ir_sig(llvm_sysreg_read(), ir_fn_type(wide, params)))
-
-        var ops: Buf[IrArg] = buf()
-
-        ops.push(ir_arg(meta, VMetaString(name)))
-
-        val r = fresh_reg(e)
-
-        emit(e, ir_call(Some(r), wide, VGlobal(llvm_sysreg_read()), ops))
-        return r
-
-    if op == "write_sysreg"
-        val v = gen_expr(e, args[0])
-
-        var params: Buf[IrParam] = buf()
-
-        params.push(ir_param(meta))
-        params.push(ir_param(wide))
-        request_intrinsic(e, ir_sig(llvm_sysreg_write(), ir_fn_type(LVoid, params)))
-
-        var ops: Buf[IrArg] = buf()
-
-        ops.push(ir_arg(meta, VMetaString(name)))
-        ops.push(ir_arg(wide, v))
-        emit(e, ir_call(None, LVoid, VGlobal(llvm_sysreg_write()), ops))
-        return VNothing
-
-    if op == "tlbi" || op == "dc" || op == "ic" || op == "at" then return gen_maintenance(e, op, name, args)
-
-    val arm = e.target.cpu == Thumb
-
-    val barrier = if arm then llvm_arm_barrier_entry(op) else llvm_aarch64_barrier_entry(op)
-
-    gen_immediate_call(e, barrier.unwrap().base, barrier_option(name).unwrap_or(15))
-end gen_sysop
-
-// A call of an intrinsic whose one operand is an `i32` immediate, a barrier's option. The intrinsic is not one LLVM knows to leave memory alone, which is what keeps the
-// accesses around it in place.
-private gen_immediate_call(e: *Emit, symbol: string, n: int) -> Val
-    var params: Buf[IrParam] = buf()
-
-    params.push(ir_param(LInt(32)))
-    request_intrinsic(e, ir_sig(symbol, ir_fn_type(LVoid, params)))
-
-    var ops: Buf[IrArg] = buf()
-
-    ops.push(ir_arg(LInt(32), VInt(from_int(long(n)))))
-    emit(e, ir_call(None, LVoid, VGlobal(symbol), ops))
-    VNothing
-end gen_immediate_call
 
 // `sysl.hint.prefetch` (`prefetch.sysl`): the address, then the two numbers the analyzer settled --
 // `codes` is read-or-write and locality, one digit each -- and `1`, the data cache. All three are
@@ -2828,33 +2767,6 @@ private gen_prefetch(e: *Emit, codes: string, address: TExpr) -> Val
     emit(e, ir_call(None, LVoid, VGlobal(symbol), ops))
     VNothing
 end gen_prefetch
-
-// A maintenance instruction -- `tlbi`, `dc`, `ic`, `at` -- as one block of inline assembly, LLVM having
-// no intrinsic for most of them. The block is `sideeffect` and clobbers memory, so it is neither moved
-// across a load or store nor merged with an identical one beside it. `at` reads its answer out of
-// PAR_EL1 in the same block, behind the `isb` the architecture asks for before that read.
-private gen_maintenance(e: *Emit, op: string, name: string, args: Buf[TExpr]) -> Val
-    var ops: Buf[IrArg] = buf()
-
-    if !args.is_empty()
-        val v = gen_expr(e, args[0])
-
-        ops.push(ir_arg(lty(e, texpr_type(args[0])), v))
-
-    if op == "at"
-        val r = fresh_reg(e)
-
-        emit(e, InAsm(Some(r), LInt(64), "at " + name + ", $1\\0Aisb\\0Amrs $0, par_el1",
-                      "=r,r,~{memory}", ops))
-        return r
-
-    if ops.is_empty()
-        emit(e, InAsm(None, LVoid, op + " " + name, "~{memory}", ops))
-    else
-        emit(e, InAsm(None, LVoid, op + " " + name + ", $0", "r,~{memory}", ops))
-
-    VNothing
-end gen_maintenance
 
 // The variant a written ordering names. `SeqCst` is what an unrecognised word falls to, which cannot
 // happen: the analyzer refuses anything that is not one of the five by name, so this is the total
