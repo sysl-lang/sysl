@@ -593,9 +593,22 @@ end refuse_pinned_captures
 // Builds the struct, the implementation and the body of one closure, and yields the struct value
 // that *is* the closure -- its captures, in the order the fields hold them. `named` is the function a
 // program passed where the closure stands for one, and empty for a closure literal.
+//
+// The aliases its captures made in the scope around (`interp.sysl`'s `interpolator_local`) are gone
+// again once it is built: the closure holds what they named.
 lower_closure(cx: &Analyzer, span: Span, names: Buf[string], ptypes: Buf[Type],
               result: Option[Type], body: Buf[Stmt], named: string = "", kept: Buf[(string, Type)] = buf(),
               spells: Buf[Option[Spelling]] = buf()) -> TExpr
+    val mark = cx.locals.len()
+    val made = closure_built(cx, span, names, ptypes, result, body, named, kept, spells)
+
+    cx.cut_aliases(mark)
+    made
+end lower_closure
+
+private closure_built(cx: &Analyzer, span: Span, names: Buf[string], ptypes: Buf[Type],
+                      result: Option[Type], body: Buf[Stmt], named: string, kept: Buf[(string, Type)],
+                      spells: Buf[Option[Spelling]]) -> TExpr
     val captured = captures(cx, body, names)
 
     if refuse_ref_captures(cx, span, captured) then return bad_expr(span)
@@ -673,7 +686,7 @@ lower_closure(cx: &Analyzer, span: Span, names: Buf[string], ptypes: Buf[Type],
     refuse_lost_writes(cx, span, st, captured, lowered.body)
 
     TExpr(span, TStructNew(st, args))
-end lower_closure
+end closure_built
 
 // **What a scoped child is lent may not be handed to C through a parameter C could write through**
 // (`docs/design/scoped-lend.md` Q5): the lend promises the other threads of the scope that nothing
@@ -1760,16 +1773,27 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
     // A `TField` names the DECLARED field, as every other one does: the emitter turns it into a stored
     // slot itself, skipping what takes no room. A capture that takes none (a callable with no
     // captures of its own, once its generic body is instantiated) still has a field.
+    //
+    // Each is bound in `capture_order`, an interpolator captured under its alias beneath the nearer
+    // binding of its name.
+    var uniques: Buf[string] = buf()
+
+    for _ in captured
+        uniques.push("")
+
+    for i in capture_order(captured)
+        val outer = cx.lookup(captured[i])
+
+        uniques[i] = bind_capture(inner, outer, captured[i], st.fields[i].1)
+
+        // A capture of a binding whose type its first use fixes is that binding, for the use.
+        if outer.is_some() then carry_open(cx, inner, outer.unwrap().unique, uniques[i])
+
     for i in 0..<captured.len()
         val stored = st.fields[i].1
         val read = TExpr(span, TField(TExpr(span, TDeref(TExpr(span, TLoad("self", self_ty)),
                                                          Struct(st))), int(i), stored))
-
-        val outer = cx.lookup(captured[i])
-        val unique = bind_capture(inner, outer, captured[i], stored)
-
-        // A capture of a binding whose type its first use fixes is that binding, for the use.
-        if outer.is_some() then carry_open(cx, inner, outer.unwrap().unique, unique)
+        val unique = uniques[i]
 
         // A by-name parameter captured is still one: the field holds the callable, and a read of
         // the name calls it.
@@ -2353,14 +2377,17 @@ private read_expr(keep: &Fn(string, bool) -> bool, e: Expr, bound: Buf[string], 
             for item in fields
                 read_expr(keep, item.value, bound, found)
         // A prefix is looked up among interpolators, so a binding of the body that is none does
-        // not hide the one outside it: past such a binding `keep` is asked for an interpolator.
+        // not hide the one outside it: past such a binding `keep` is asked for an interpolator. Where
+        // the innermost binding outside is none either, one further out is captured under its alias.
         Interp(callee, _, holes) ->
             *callee.kind match
                 Ident(n) ->
-                    if !names_hold(bound, n)
-                        read_expr(keep, callee, bound, found)
-                    else if keep(n, true) && !names_hold(*found, n)
-                        found.push(n)
+                    if !names_hold(bound, n) then read_expr(keep, callee, bound, found)
+
+                    val held = if keep(n, true) then n else prefix_alias(n)
+
+                    if (held != n || names_hold(bound, n)) && !names_hold(*found, held) && keep(held, true) then
+                        found.push(held)
                 _ -> read_expr(keep, callee, bound, found)
 
             for h in holes

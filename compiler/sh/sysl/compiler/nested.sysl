@@ -466,6 +466,21 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
     for t in d.tparams
         tparams.push(t)
 
+    // Bound in `capture_order`, an interpolator captured under its alias beneath the nearer binding of
+    // its name.
+    var uniques: Buf[string] = buf()
+
+    for _ in f.captured
+        uniques.push("")
+
+    for i in capture_order(f.captured)
+        val stored = f.env.fields[i].1
+        val ty = stored match
+            Ptr(pointee, _, _) -> *pointee
+            _ -> stored
+
+        uniques[i] = bind_capture(inner, f.locals[i], f.captured[i], ty)
+
     for i in 0..<f.captured.len()
         val stored = f.env.fields[i].1
         val field = TExpr(span, TField(TExpr(span, TDeref(TExpr(span, TLoad("self", self_ty)), env)),
@@ -475,10 +490,8 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
         // the variable itself -- one dereference further, and a place, which is what lets a nested
         // function assign to it.
         val reached = stored match
-            Ptr(pointee, _, _) ->
-                (bind_capture(inner, f.locals[i], f.captured[i], *pointee),
-                 TExpr(span, TDeref(field, *pointee)))
-            _ -> (bind_capture(inner, f.locals[i], f.captured[i], stored), field)
+            Ptr(pointee, _, _) -> (uniques[i], TExpr(span, TDeref(field, *pointee)))
+            _ -> (uniques[i], field)
 
         // A by-name parameter of the frame is one in the nested function too: a read calls it.
         if f.by_name[i] then inner.by_name.push(reached.0)
@@ -767,7 +780,10 @@ end callable_decl
 // **A closure binds its captures the same way** (`closure.sysl`'s `closure_body`), though what it
 // holds of a `val` is a copy: the copy is read-only exactly as the `val` is, so a write to it, or a
 // writable view of an array it holds, is refused rather than landing where nothing reads it.
-bind_capture(inner: &Analyzer, local: Option[Local], name: string, ty: Type) -> string
+//
+// An interpolator captured under its alias is bound under the prefix's own name.
+bind_capture(inner: &Analyzer, local: Option[Local], captured: string, ty: Type) -> string
+    val name = aliased_prefix(captured).unwrap_or(captured)
     val unique = if local.is_some() && local.unwrap().from_pattern then inner.bind_pattern(name, ty)
     else if local.is_some() && local.unwrap().read_only then inner.bind_read_only(name, ty)
     else inner.bind(name, ty)

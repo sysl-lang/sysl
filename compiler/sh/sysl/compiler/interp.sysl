@@ -127,11 +127,62 @@ end interp_expr
 
 // Whether the innermost local of that name is an interpolator -- what a closure or a nested function
 // captures for a prefix its own body binds as something else (`closure.sysl`'s `captures_where`).
+//
+// **Asked of a prefix's alias (`prefix_alias`), it looks past the innermost local**: where a nearer
+// binding of the name is no interpolator and one further out is, that one is the prefix, and a
+// capture is by name, so it is captured under the alias -- a second name for it, made here in the
+// scope around (`Analyzer.alias_local`), and bound inside under the prefix's own name beneath the
+// nearer binding (`capture_order`), where the prefix's lookup finds it as it would outside.
 interpolator_local(cx: &Analyzer, name: string) -> bool
-    val l = cx.lookup(name)
+    val wanted = plain_bound(library_key("Interpolator"), buf())
+    val prefix = aliased_prefix(name)
 
-    l.is_some() && l.unwrap().ty != Unknown &&
-        satisfies(cx.an, plain_bound(library_key("Interpolator"), buf()), l.unwrap().ty)
+    if prefix.is_none()
+        val l = cx.lookup(name)
+
+        return l.is_some() && l.unwrap().ty != Unknown && satisfies(cx.an, wanted, l.unwrap().ty)
+    end if
+
+    var at = cx.innermost_named(prefix.unwrap())
+
+    while at.is_some()
+        val i = at.unwrap()
+        val l = cx.locals[i]
+
+        if l.ty != Unknown && satisfies(cx.an, wanted, l.ty)
+            val held = cx.lookup(name)
+
+            if held.is_none() || held.unwrap().unique != l.unique then cx.alias_local(name, i)
+
+            return true
+        end if
+
+        at = cx.local_hides[i].0
+    end while
+
+    false
+end interpolator_local
+
+// The name a closure or a nested function captures an interpolator under where a nearer binding of
+// its name hides it: one no program can write.
+prefix_alias(name: string) -> string = s"'$name"
+
+// The prefix an alias stands for, where the name is one.
+aliased_prefix(name: string) -> Option[string] = if name.starts_with("'") then Some(name[1..]) else None
+
+// The order a body binds its captures in: every alias first, so the nearer binding of its name,
+// captured too, hides it inside as it does outside.
+capture_order(captured: Buf[string]) -> Buf[usize]
+    var out: Buf[usize] = buf()
+
+    for i in 0..<captured.len()
+        if aliased_prefix(captured[i]).is_some() then out.push(i)
+
+    for i in 0..<captured.len()
+        if aliased_prefix(captured[i]).is_none() then out.push(i)
+
+    out
+end capture_order
 
 // The local a qualified prefix's first name is, where it is one.
 private hidden_qualifier(cx: &Analyzer, written: Expr) -> Option[string] = *written.kind match
