@@ -821,7 +821,6 @@ struct DedupIter[I, T]
 ```
 
 `it.dedup()`; `prev` is the element answered last, which a repeat of it is passed over against.
-(Not `last`: that is `Iterate`'s consumer, and a field may not share a member's name.)
 
 ### `DifferenceIter`
 
