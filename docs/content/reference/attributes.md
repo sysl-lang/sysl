@@ -2701,7 +2701,7 @@ println(measured(1), measured(true))
 ```
 
 ```error
-this reaches 'bool.size', which makes the string a value renders as, and 'measured' declared '@no_alloc' (instance 'measured.bool')
+this reaches 'bool.size', which makes the string a value renders as, by the call path 'measured.bool' → 'bool.size' → 'to_string', and 'measured' declared '@no_alloc' (instance 'measured.bool')
 ```
 
 This is the function's own promise, not the module's: under a module's `@no_alloc` clause a generic
