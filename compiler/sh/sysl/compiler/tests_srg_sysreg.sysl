@@ -7,11 +7,11 @@ import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 import sysl.text.Search
 
-// AArch64's system registers and barriers (`reference/inline-assembly.md § System registers and
-// barriers`): `read_sysreg`, `write_sysreg`, `dsb`, `dmb` and `isb`, lowered to LLVM intrinsics and
-// refused on every other processor. They exist only in this compiler, so the expectations are the
-// design's, and the encodings and instructions are the Arm architecture's, read back off
-// llvm-objdump.
+// AArch64's system registers, barriers and maintenance instructions (`reference/inline-assembly.md
+// § System registers and barriers`): `read_sysreg`, `write_sysreg`, `write_pstate`, `dsb`, `dmb`,
+// `isb`, `tlbi`, `dc`, `ic` and `at`, library functions in `sysl/instructions.sysl` whose bodies are
+// one `asm` block each, refused on every other processor. The expectations are the design's, and the
+// encodings and instructions are the Arm architecture's, read back off llvm-objdump.
 
 // -- the harness ----------------------------------------------------------------------------------
 
@@ -94,10 +94,12 @@ private srg_ir(text: string) -> string
     assert(b.0 == "", s"expected the program to compile for $srg_arm, and it was refused:\n${b.0}")
     b.1
 
-// The LLVM text of a program that reaches all five forms, built for aarch64 whatever the host is, or
-// the refusal -- `tests_irp_llvm_registry.sysl`'s census of what the compiler emits reads it.
+// The LLVM text of a program that reaches the register and barrier functions, built for aarch64
+// whatever the host is, or the refusal -- `tests_irp_llvm_registry.sysl`'s census of what the
+// compiler emits reads it, and must find no LLVM register or barrier intrinsic in it.
 srg_every_form_ir() -> string
-    val b = srg_build("write_sysreg(\"daif\", read_sysreg(\"daif\"))\ndsb(sy)\ndmb(ish)\nisb()\nwfe()\n", srg_arm)
+    val b = srg_build("write_sysreg(\"daif\", read_sysreg(\"daif\"))\nwrite_pstate(\"daifclr\", 2)\n" +
+                      "dsb(sy)\ndmb(ish)\nisb()\nwfe()\n", srg_arm)
 
     if b.0 != "" then b.0 else b.1
 end srg_every_form_ir
@@ -124,9 +126,9 @@ private val srg_arm: string = "aarch64-freestanding"
 
 // -- what the forms become ------------------------------------------------------------------------
 
-// guards: read_sysreg is the volatile register-read intrinsic, a u64
-@test("read_sysreg is the volatile register read, the name a metadata string, the value a u64")
-srg_read_is_the_volatile_intrinsic()
+// guards: read_sysreg is one mrs with the name spelled in, its value a u64, and no LLVM intrinsic
+@test("read_sysreg is one mrs in sideeffect assembly, the name spelled into it, the value a u64")
+srg_read_is_one_mrs()
     if !srg_ready() then return
 
     val ir = srg_ir(raw"""
@@ -134,13 +136,14 @@ srg_read_is_the_volatile_intrinsic()
         println(f)
         """)
 
-    srg_says(ir, "call i64 @llvm.read_volatile_register.i64(metadata !{!\"cntfrq_el0\"})")
-    srg_says(ir, "declare i64 @llvm.read_volatile_register.i64(metadata)")
-end srg_read_is_the_volatile_intrinsic
+    srg_says(ir, "call i64 asm sideeffect \"mrs $0, cntfrq_el0\", \"=&r,~{memory},~{cc}\"()")
+    assert(!ir.contains("llvm.read_volatile_register"), ir)
+    assert(!ir.contains("llvm.read_register"), ir)
+end srg_read_is_one_mrs
 
 // Kept as IR text: an AArch64 system register, which a user-mode host run cannot write.
-@test("write_sysreg hands the register's name and the u64 to llvm.write_register")
-srg_write_is_write_register()
+@test("write_sysreg is one msr in sideeffect assembly, the u64 its register operand")
+srg_write_is_one_msr()
     if !srg_ready() then return
 
     val ir = srg_ir(raw"""
@@ -150,24 +153,36 @@ srg_write_is_write_register()
         set_vbar(0x4008_1000)
         """)
 
-    srg_says(ir, "call void @llvm.write_register.i64(metadata !{!\"vbar_el1\"}, i64 %")
-    srg_says(ir, "declare void @llvm.write_register.i64(metadata, i64)")
-end srg_write_is_write_register
+    srg_says(ir, "call void asm sideeffect \"msr vbar_el1, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    assert(!ir.contains("llvm.write_register"), ir)
+end srg_write_is_one_msr
 
 // guards: a PSTATE write takes its constant as the immediate form
-@test("a PSTATE field is written with its constant in the call, which is the immediate form")
+@test("write_pstate spells its constant into the msr, which is the immediate form")
 srg_pstate_takes_a_constant()
     if !srg_ready() then return
 
     val ir = srg_ir(raw"""
-        const irq_bit: u64 = 2
-        write_sysreg("daifclr", irq_bit)
-        write_sysreg("DAIFSet", 15)
+        const irq_bit: int = 2
+        write_pstate("daifclr", irq_bit)
+        write_pstate("DAIFSet", 15)
         """)
 
-    srg_says(ir, "call void @llvm.write_register.i64(metadata !{!\"daifclr\"}, i64 2)")
-    srg_says(ir, "call void @llvm.write_register.i64(metadata !{!\"DAIFSet\"}, i64 15)")
+    srg_says(ir, "call void asm sideeffect \"msr daifclr, #2\", \"~{memory},~{cc}\"()")
+    srg_says(ir, "call void asm sideeffect \"msr DAIFSet, #15\", \"~{memory},~{cc}\"()")
 end srg_pstate_takes_a_constant
+
+// guards: a PSTATE field written with write_sysreg is refused, naming write_pstate
+@test("write_sysreg refuses a PSTATE field at its name, naming write_pstate and the field's range")
+srg_pstate_through_write_sysreg()
+    if !srg_ready() then return
+
+    srg_refused(srg_build("write_sysreg(\"daifclr\", 2)\n", srg_arm).0,
+                "'daifclr' is a PSTATE field, which 'msr' writes from an immediate inside the " +
+                "instruction — write it with write_pstate(\"daifclr\", n), where n is a constant from " +
+                "0 to 15", 1, 14)
+    srg_refuses(srg_arm, "write_sysreg(\"AllInt\", 1)\n", "write_pstate(\"AllInt\", n), where n is a constant from 0 to 1")
+end srg_pstate_through_write_sysreg
 
 // guards: a system register's name may be a const string
 @test("a register's name may be a 'const' string")
@@ -179,12 +194,13 @@ srg_a_const_name()
         println(read_sysreg(syndrome))
         """)
 
-    srg_says(ir, "@llvm.read_volatile_register.i64(metadata !{!\"esr_el1\"})")
+    srg_says(ir, "asm sideeffect \"mrs $0, esr_el1\"")
 end srg_a_const_name
 
 // Kept as IR text: an AArch64 system instruction, which a user-mode host run cannot execute or observe.
-@test("every barrier option is the architecture's CRm encoding, and isb is sy")
-srg_barrier_encodings()
+// The encodings are the assembler's, and the archive test below reads them back.
+@test("every barrier option is spelled into its instruction, and no LLVM barrier intrinsic is left")
+srg_barrier_spellings()
     if !srg_ready() then return
 
     val ir = srg_ir(raw"""
@@ -203,23 +219,15 @@ srg_barrier_encodings()
         isb()
         """)
 
-    srg_says(ir, "call void @llvm.aarch64.dsb(i32 1)")
-    srg_says(ir, "call void @llvm.aarch64.dsb(i32 2)")
-    srg_says(ir, "call void @llvm.aarch64.dsb(i32 3)")
-    srg_says(ir, "call void @llvm.aarch64.dsb(i32 5)")
-    srg_says(ir, "call void @llvm.aarch64.dsb(i32 6)")
-    srg_says(ir, "call void @llvm.aarch64.dsb(i32 7)")
-    srg_says(ir, "call void @llvm.aarch64.dmb(i32 9)")
-    srg_says(ir, "call void @llvm.aarch64.dmb(i32 10)")
-    srg_says(ir, "call void @llvm.aarch64.dmb(i32 11)")
-    srg_says(ir, "call void @llvm.aarch64.dmb(i32 13)")
-    srg_says(ir, "call void @llvm.aarch64.dmb(i32 14)")
-    srg_says(ir, "call void @llvm.aarch64.dmb(i32 15)")
-    srg_says(ir, "call void @llvm.aarch64.isb(i32 15)")
-    srg_says(ir, "declare void @llvm.aarch64.dsb(i32)")
-    srg_says(ir, "declare void @llvm.aarch64.dmb(i32)")
-    srg_says(ir, "declare void @llvm.aarch64.isb(i32)")
-end srg_barrier_encodings
+    for w in ["oshld", "oshst", "osh", "nshld", "nshst", "nsh"]
+        srg_says(ir, s"call void asm sideeffect \"dsb $w\", \"~{memory},~{cc}\"()")
+
+    for w in ["ishld", "ishst", "ish", "ld", "st", "sy"]
+        srg_says(ir, s"call void asm sideeffect \"dmb $w\", \"~{memory},~{cc}\"()")
+
+    srg_says(ir, "call void asm sideeffect \"isb\", \"~{memory},~{cc}\"()")
+    assert(!ir.contains("@llvm.aarch64."), ir)
+end srg_barrier_spellings
 
 // guards: a user declaration of a register function's name wins over the intrinsic
 @test("a function of the name is what a call reaches: the forms yield to a declaration")
@@ -231,7 +239,7 @@ srg_a_declaration_takes_the_name()
         println(isb())
         """)
 
-    assert(!ir.contains("llvm.aarch64.isb"), ir)
+    assert(!ir.contains("asm sideeffect \"isb\""), ir)
 end srg_a_declaration_takes_the_name
 
 // guards: a #if aarch64 module builds on other processors
@@ -248,7 +256,7 @@ srg_behind_the_conditional()
         """, "x86_64-linux")
 
     assert(b.0 == "", b.0)
-    assert(!b.1.contains("llvm.aarch64"), b.1)
+    assert(!b.1.contains("asm sideeffect"), b.1)
 end srg_behind_the_conditional
 
 // -- what the machine runs ------------------------------------------------------------------------
@@ -294,7 +302,7 @@ srg_the_archive_holds_the_instructions()
         kmain(base: u64) -> u64
             write_sysreg("vbar_el1", base)
             isb()
-            write_sysreg("daifclr", 2)
+            write_pstate("daifclr", 2)
             dsb(sy)
             dmb(ish)
             read_sysreg("cntfrq_el0")
@@ -430,12 +438,13 @@ end srg_body
 
 // -- what is refused ------------------------------------------------------------------------------
 
-@test("a name the back end has no register for is refused at the name, not by LLVM")
+@test("a name the assembler has no register for is refused at the caller's string, not by LLVM")
 srg_unknown_name()
     if !srg_ready() then return
 
     srg_refused(srg_build("println(read_sysreg(\"bogus_el1\"))\n", srg_arm).0,
-                "LLVM's AArch64 back end has no system register 'bogus_el1' it can read", 1, 21)
+                "the assembler for aarch64 does not take 'bogus_el1' here, in 'mrs {value}, bogus_el1': " +
+                "expected readable system register", 1, 21)
 end srg_unknown_name
 
 @test("a register is checked in the direction it is used: CurrentEL reads and icc_eoir1_el1 writes")
@@ -446,21 +455,23 @@ srg_direction_is_checked()
     assert_eq(srg_build("write_sysreg(\"icc_eoir1_el1\", 27)\n", srg_arm).0, "")
 
     srg_refuses(srg_arm, "write_sysreg(\"CurrentEL\", 4)\n",
-                "no system register 'CurrentEL' it can write — it may be read-only")
+                "the assembler for aarch64 does not take 'CurrentEL' here, in 'msr CurrentEL, {value}': " +
+                "expected writable system register or pstate")
     srg_refuses(srg_arm, "println(read_sysreg(\"icc_eoir1_el1\"))\n",
-                "no system register 'icc_eoir1_el1' it can read")
+                "the assembler for aarch64 does not take 'icc_eoir1_el1' here, in 'mrs {value}, " +
+                "icc_eoir1_el1': expected readable system register")
 end srg_direction_is_checked
 
-@test("the generic s<op0>_<op1>_c<n>_c<m>_<op2> spelling is a name the back end takes")
+@test("the generic s<op0>_<op1>_c<n>_c<m>_<op2> spelling is a name the assembler takes")
 srg_generic_name()
     if !srg_ready() then return
 
     val ir = srg_ir("println(read_sysreg(\"s3_3_c14_c0_0\"))\n")
 
-    srg_says(ir, "metadata !{!\"s3_3_c14_c0_0\"}")
+    srg_says(ir, "asm sideeffect \"mrs $0, s3_3_c14_c0_0\"")
 end srg_generic_name
 
-@test("a name computed at run time is refused: it is spelled into the instruction")
+@test("a name computed at run time is refused: it is a 'const' parameter, spelled into the instruction")
 srg_non_literal_name()
     if !srg_ready() then return
 
@@ -468,15 +479,15 @@ srg_non_literal_name()
         val which = "esr_el1"
         println(read_sysreg(which))
         """, srg_arm).0,
-                "'read_sysreg' spells the register into the instruction, so its name has to be " +
-                "known while compiling", 2, 21)
+                "'name' of 'sysl.read_sysreg' is a 'const' parameter, so its argument must be a " +
+                "constant — a literal, a 'const', or an expression over them", 2, 21)
 end srg_non_literal_name
 
 @test("a name that is not a string, or not shaped like a register's, is refused")
 srg_name_shape()
     if !srg_ready() then return
 
-    srg_refuses(srg_arm, "println(read_sysreg(5))\n", "'read_sysreg' takes the register's name as a string")
+    srg_refuses(srg_arm, "println(read_sysreg(5))\n", "'name' of 'read_sysreg' is string, but int was given")
     srg_refuses(srg_arm, "println(read_sysreg(\"esr_el1\\\"})\"))\n",
                 "is not a system register's name — a name is letters, digits and '_'")
     srg_refuses(srg_arm, "println(read_sysreg(\"\"))\n", "is not a system register's name")
@@ -510,10 +521,10 @@ srg_write_widens_an_unsigned_value()
         """)
 
     srg_says(ir, "zext i32 %")
-    srg_says(ir, "call void @llvm.write_register.i64(metadata !{!\"vbar_el1\"}, i64 %")
+    srg_says(ir, "call void asm sideeffect \"msr vbar_el1, $0\", \"r,~{memory},~{cc}\"(i64 %")
 end srg_write_widens_an_unsigned_value
 
-@test("write_sysreg takes a u64, and a value that does not widen to one is refused with the conversion to write")
+@test("write_sysreg takes a u64, and a value that does not widen to one is refused as any parameter's is")
 srg_wrong_value_type()
     if !srg_ready() then return
 
@@ -522,7 +533,7 @@ srg_wrong_value_type()
             write_sysreg("vbar_el1", x)
         set(1)
         """, srg_arm).0,
-                "'write_sysreg' writes a u64, and this value is an int — convert it with u64(...)", 2, 30)
+                "'value' of 'sysl.write_sysreg' is ulong, but int was given", 2, 30)
     srg_refuses(srg_arm, "write_sysreg(\"vbar_el1\", true)\n", "'write_sysreg' writes a u64")
 end srg_wrong_value_type
 
@@ -557,8 +568,9 @@ srg_barrier_option_refused()
     if !srg_ready() then return
 
     srg_refused(srg_build("dsb(full)\n", srg_arm).0,
-                "'dsb' takes one of the architecture's options written here — sy, st, ld, ish, " +
-                "ishst, ishld, nsh, nshst, nshld, osh, oshst, oshld — and this is not one", 1, 5)
+                "'full' is not a variant of BarrierOption — this argument stands where the declaration " +
+                "wrote 'const' of that enum, so it is one of sy, st, ld, ish, ishst, ishld, nsh, nshst, " +
+                "nshld, osh, oshst, oshld", 1, 5)
     srg_refuses(srg_arm, "dmb(15)\n", "'dmb' takes one of the architecture's options")
     srg_refuses(srg_arm, "dmb(SY)\n", "'dmb' takes one of the architecture's options")
 end srg_barrier_option_refused
@@ -605,7 +617,7 @@ private srg_every_maintenance_op(head: string) -> string
     text + "    par\n"
 end srg_every_maintenance_op
 
-// guards: maintenance operations are one sideeffect asm clobbering memory
+// guards: maintenance operations are one sideeffect asm clobbering memory and the flags
 @test("every maintenance operation is one sideeffect asm clobbering memory, its register as $0")
 srg_maintenance_is_inline_asm()
     if !srg_ready() then return
@@ -613,22 +625,22 @@ srg_maintenance_is_inline_asm()
     val ir = srg_ir(srg_every_maintenance_op("") + "println(go(4096))\n")
 
     for w in srg_tlbi_bare
-        srg_says(ir, s"call void asm sideeffect \"tlbi $w\", \"~{memory}\"()")
+        srg_says(ir, s"call void asm sideeffect \"tlbi $w\", \"~{memory},~{cc}\"()")
 
     for w in srg_tlbi_reg
-        srg_says(ir, s"call void asm sideeffect \"tlbi $w, $$0\", \"r,~{memory}\"(i64 ")
+        srg_says(ir, s"call void asm sideeffect \"tlbi $w, $$0\", \"r,~{memory},~{cc}\"(i64 ")
 
     for w in srg_dc_reg
-        srg_says(ir, s"call void asm sideeffect \"dc $w, $$0\", \"r,~{memory}\"(i64 ")
+        srg_says(ir, s"call void asm sideeffect \"dc $w, $$0\", \"r,~{memory},~{cc}\"(i64 ")
 
     for w in srg_ic_bare
-        srg_says(ir, s"call void asm sideeffect \"ic $w\", \"~{memory}\"()")
+        srg_says(ir, s"call void asm sideeffect \"ic $w\", \"~{memory},~{cc}\"()")
 
-    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory}\"(i64 ")
+    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory},~{cc}\"(i64 ")
 
     for w in srg_at_reg
         srg_says(ir, s"call i64 asm sideeffect \"at $w, $$1\\0Aisb\\0Amrs $$0, par_el1\", " +
-                 "\"=r,r,~{memory}\"(i64 ")
+                 "\"=&r,r,~{memory},~{cc}\"(i64 ")
 end srg_maintenance_is_inline_asm
 
 @test("an address may be a raw pointer, which reaches the asm as a ptr")
@@ -710,9 +722,9 @@ srg_maintenance_unknown_op()
     if !srg_ready() then return
 
     srg_refused(srg_build("tlbi(alle1)\n", srg_arm).0,
-                "'tlbi' takes one of the operations written here — vmalle1, vmalle1is, vae1, vae1is, " +
-                "vale1, vale1is, aside1, aside1is, vaae1, vaae1is, vaale1, vaale1is — and this is not one",
-                1, 6)
+                "'alle1' is not a variant of TlbiOp — this argument stands where the declaration wrote " +
+                "'const' of that enum, so it is one of vmalle1, vmalle1is, vae1, vae1is, vale1, vale1is, " +
+                "aside1, aside1is, vaae1, vaae1is, vaale1, vaale1is", 1, 6)
     srg_refuses(srg_arm, "dc(cisw, 0)\n",
                 "'dc' takes one of the operations written here — civac, cvac, cvau, ivac, zva — and this is not one")
     srg_refuses(srg_arm, "ic(IALLU)\n",
@@ -727,8 +739,8 @@ srg_maintenance_arity()
     if !srg_ready() then return
 
     srg_refused(srg_build("tlbi(vae1is)\n", srg_arm).0,
-                "'tlbi(vae1is)' takes a register operand, the u64 naming the page, the ASID or both — " +
-                "tlbi(vae1is, page)", 1, 1)
+                "this 'tlbi' operation takes a register operand, the u64 naming the page, the ASID or " +
+                "both — tlbi(vae1is, page)", 1, 6)
     srg_refused(srg_build("tlbi(vmalle1is, 1)\n", srg_arm).0,
                 "'tlbi(vmalle1is)' takes no register operand — write tlbi(vmalle1is)", 1, 17)
     srg_refuses(srg_arm, "dc(civac)\n", "'dc(civac)' takes a register operand, the address — dc(civac, addr)")
@@ -750,7 +762,7 @@ srg_maintenance_operand_type()
             tlbi(vae1, x)
         flush(1)
         """, srg_arm).0,
-                "'tlbi(vae1)' takes a u64, and this value is an int — convert it with u64(...)", 2, 16)
+                "'page' of 'sysl.tlbi' is ulong, but int was given", 2, 16)
     srg_refuses(srg_arm, "flush(p: *u8)\n    tlbi(vae1, p)\nflush(null)\n", "'tlbi(vae1)' takes a u64")
     srg_refuses(srg_arm, "dc(civac, true)\n",
                 "'dc(civac)' takes an address, a u64 or a raw pointer, and this value is a bool")
@@ -767,7 +779,7 @@ srg_maintenance_widens_an_unsigned_operand()
         """)
 
     srg_says(ir, "zext i32 %")
-    srg_says(ir, "call void asm sideeffect \"tlbi vae1, $0\", \"r,~{memory}\"(i64 ")
+    srg_says(ir, "call void asm sideeffect \"tlbi vae1, $0\", \"r,~{memory},~{cc}\"(i64 ")
 end srg_maintenance_widens_an_unsigned_operand
 
 @test("the maintenance forms yield to a declaration of their name")
