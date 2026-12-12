@@ -141,11 +141,11 @@ taken from, not copies, and may not outlive it.
 |---|---|---|
 | `capacity` | `capacity(self) -> usize` | How many values it can hold, which is `N`. |
 | `len` | `len(self) -> usize` | How many values are in it. |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `is_empty` | `is_empty(self) -> bool` | Whether it holds no values. |
 | `is_full` | `is_full(self) -> bool` | Whether the next `push` would stop the program. |
 | `get` | `get[I: Integer](self, i: I) -> Option[T]` | The `i`th value, or nothing where there is no such value -- `i` at or past the length, or negative. |
-| `first` | `first(self) -> Option[T]` |  |
-| `last` | `last(self) -> Option[T]` |  |
+| `first` | `first(self) -> Option[T]` | The first value, or `None` where there are none. |
+| `last` | `last(self) -> Option[T]` | The last value, or `None` where there are none. |
 | `push` | `push(*self, v: T)` | Adds at the end. |
 | `try_push` | `try_push(*self, v: T) -> Result[unit, T]` | Adds at the end, or hands the value back in `Err` where the buffer is full, which is then left as it was. |
 | `pop` | `pop(*self) -> Option[T]` | The last value, moved out, its slot left holding nothing. |
@@ -206,11 +206,11 @@ A value is moved in and out of its slot with `slot_put` and `slot_take`, exactly
 |---|---|---|
 | `capacity` | `capacity(self) -> usize` | How many values it can hold at once, which is `N`. |
 | `len` | `len(self) -> usize` | How many values are in it. |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `is_empty` | `is_empty(self) -> bool` | Whether it holds no values. |
 | `is_full` | `is_full(self) -> bool` | Whether the next `push_back` will be refused. |
 | `get` | `get[I: Integer](self, i: I) -> Option[T]` | The `i`th value from the front, or nothing where there is no such value -- `i` at or past the length, or negative. |
-| `first` | `first(self) -> Option[T]` |  |
-| `last` | `last(self) -> Option[T]` |  |
+| `first` | `first(self) -> Option[T]` | The first value, or `None` where there are none. |
+| `last` | `last(self) -> Option[T]` | The last value, or `None` where there are none. |
 | `push_back` | `push_back(*self, v: T) -> bool` | Adds to the back and answers whether there was room; a full ring is left unchanged. |
 | `push_front` | `push_front(*self, v: T) -> bool` | Adds to the front and answers whether there was room. |
 | `pop_front` | `pop_front(*self) -> Option[T]` | Takes from the front, moving the value out and leaving its slot empty. |
@@ -245,11 +245,11 @@ it.
 |---|---|---|
 | `capacity` | `capacity(self) -> usize` | How many values the ring can hold at once, which is the storage it was given. |
 | `len` | `len(self) -> usize` | How many values are in it. |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `is_empty` | `is_empty(self) -> bool` | Whether it holds no values. |
 | `is_full` | `is_full(self) -> bool` | Whether the next `push_back` will be refused, which is the question a bounded queue is asked that a growing one never is. |
 | `get` | `get[I: Integer](self, i: I) -> Option[T]` | The `i`th value from the front, or nothing where there is no such value -- `i` at or past the length, or negative. |
-| `first` | `first(self) -> Option[T]` |  |
-| `last` | `last(self) -> Option[T]` |  |
+| `first` | `first(self) -> Option[T]` | The first value, or `None` where there are none. |
+| `last` | `last(self) -> Option[T]` | The last value, or `None` where there are none. |
 | `push_back` | `push_back(*self, v: T) -> bool` | Adds to the back, and answers whether there was room. |
 | `push_front` | `push_front(*self, v: T) -> bool` | Adds to the front, stepping `head` backwards into the space behind it. |
 | `pop_front` | `pop_front(*self) -> Option[T]` | Takes from the front, moving the value out and leaving its slot empty. |

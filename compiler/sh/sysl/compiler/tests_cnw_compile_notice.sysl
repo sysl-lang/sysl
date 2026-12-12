@@ -398,3 +398,51 @@ cnw_println_ordinary()
     cnw_none(cnw_said(cnw_kinds + "println(sh)\nprintln(sh)\n"))
     assert_eq(xvr_ran([("main.sysl", cnw_kinds + "println(sh)\n")]), "Sq(s: 2)\n")
 end cnw_println_ordinary
+
+private val cnw_field: string = raw"""
+    field(const name: string, const v: u64, x: int) -> u64
+        if const v > 15
+            compile_error(s"'$name' holds four bits", at = v)
+        if const v == 0
+            compile_warning("nothing to write", at = name)
+        if const v == 1
+            compile_warning("a plain one", at = x)
+        v
+
+    outer(const w: u64) -> u64 = field("daif", w, 0)
+    """
+
+@test("'at = p' naming a const parameter points at the argument the caller wrote for it")
+cnw_at_const_param()
+    cnw_same(cnw_said(cnw_field + "val a = field(\"daif\", 99, 0)\n"),
+             ["error main.sysl:11:23 'daif' holds four bits"])
+    cnw_none(cnw_said(cnw_field + "val a = field(\"daif\", 9, 0)\n"))
+
+    // The other const parameter, and an ordinary one standing after two that were lifted.
+    cnw_same(cnw_said(cnw_field + "val a = field(\"daif\", 0, 5)\n"),
+             ["warning main.sysl:11:15 nothing to write"])
+    cnw_same(cnw_said(cnw_field + "val a = field(\"daif\", 1, 5)\n"),
+             ["warning main.sysl:11:26 a plain one"])
+end cnw_at_const_param
+
+@test("'at = p' finds a const parameter's argument given by name, and through a function handing it on")
+cnw_at_const_param_named_and_chained()
+    cnw_same(cnw_said(cnw_field + "val a = field(v = 77, name = \"x\", x = 0)\n"),
+             ["error main.sysl:11:19 'x' holds four bits"])
+    cnw_same(cnw_said(cnw_field + "val a = outer(40)\n"),
+             ["error main.sysl:11:15 'daif' holds four bits"])
+
+    // Each bad call is told once, at its own argument.
+    cnw_same(cnw_said(cnw_field + "val a = field(\"a\", 16, 0)\nval b = field(\"b\", 17, 0)\n"),
+             ["error main.sysl:11:20 'a' holds four bits", "error main.sysl:12:20 'b' holds four bits"])
+end cnw_at_const_param_named_and_chained
+
+@test("'at = p' points at the argument of a call that wrote every type argument")
+cnw_at_written_type_arguments()
+    val decl = "g[T](x: T, y: int) -> int\n" +
+               "    compile_error(s\"a ${T::Name}\", at = y)\n" +
+               "    y\n"
+
+    cnw_same(cnw_said(decl + "val a = g[int](1, 22)\n"), ["error main.sysl:4:19 a int"])
+    cnw_same(cnw_said(decl + "val a = g(1, 22)\n"), ["error main.sysl:4:14 a int"])
+end cnw_at_written_type_arguments

@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.math.bigint.to_string
+import sysl.math.bigint.{BigInt, to_string}
 import sysl.text.str_builder
 
 // Inline assembly: which arm this target is built for, and what each operand names.
@@ -38,9 +38,154 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
                 if one.is_some() then bound.push(one.unwrap())
 
             check_no_double_binding(cx, operands)
-            check_placeholders(cx, arm.unwrap().span, lines, operands)
-            TAsm(incbin_lines(cx, arm.unwrap().span, lines), bound, clobbers, span)
+            val written = with_spliced(cx, arm.unwrap().span, lines, operands, false)
+
+            check_placeholders(cx, arm.unwrap().span, written, operands)
+            TAsm(incbin_lines(cx, arm.unwrap().span, written), bound, clobbers, span)
 end type_asm
+
+// **A `{name}` in a function's block that no operand declares, and that names a constant, is written
+// into the text.** A declared operand always wins, so a block that worked keeps its meaning. What is
+// left is asked for a compile-time value -- a `const` parameter or value parameter of the function, a
+// local `const`, a module `const` -- and an integer goes in as its decimal digits, a `bool` as `1` or
+// `0`, a simple enum's variant as the variant's name, and a string as its text. That is how one
+// function spells a family of instructions that differ in a word the assembler wants literally: a
+// barrier's option, a system register's name. A name that is no constant is left as written, and
+// `check_placeholders` refuses it as the undeclared operand it then is.
+//
+// A block at the top of a file (`top`) is written by the same reading. It has no operands, so there
+// every `{name}` is a constant or a mistake, and `constant_text` says which.
+private with_spliced(cx: &Analyzer, span: Span, lines: Buf[string], operands: Buf[AsmOperand],
+                     top: bool) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for item in lines
+        out.push(line_spliced(cx, span, item, operands, top))
+
+    out
+end with_spliced
+
+// One line with each constant's `{name}` replaced, copied in runs cut only at a brace, so a cut never
+// lands inside a character the line spells in more than one byte.
+private line_spliced(cx: &Analyzer, span: Span, line: string, operands: Buf[AsmOperand],
+                     top: bool) -> string
+    val b = line.bytes
+    var s = str_builder()
+    var from: usize = 0
+    var i: usize = 0
+
+    while i < b.len
+        if (b[i] == u8('{') || b[i] == u8('}')) && i + 1 < b.len && b[i + 1] == b[i]
+            i = i + 2
+        else if b[i] == u8('{')
+            var j = i + 1
+
+            while j < b.len && b[j] != u8('}')
+                j = j + 1
+
+            if j < b.len
+                val word = line[i + 1..<j]
+                val text = if declares(operands, word) then None
+                           else if top then Some(constant_text(cx, span, word))
+                           else spliced_text(cx, span, word)
+
+                if text.is_some()
+                    s.push(line[from..<i])
+                    s.push(text.unwrap())
+                    from = j + 1
+
+                i = j + 1
+            else
+                i = i + 1
+        else
+            i = i + 1
+
+    s.push(line[from..<b.len])
+    s.finish()
+end line_spliced
+
+private declares(operands: Buf[AsmOperand], name: string) -> bool
+    for item in operands
+        if item.name == name || item.into.unwrap_or(item.name) == name then return true
+
+    false
+
+// What a constant named in a function's block is written as, or nothing where the name is no constant
+// (or is one whose value awaits an instantiation, the walk over a generic body having no argument).
+// A constant of a kind the instructions cannot take is refused here, and the placeholder kept.
+private spliced_text(cx: &Analyzer, span: Span, name: string) -> Option[string]
+    val local = cx.lookup(name)
+
+    // A variable is a run-time value however a constant further out is named.
+    if local.is_some() && cx.const_local(local.unwrap().unique).is_none() then return None
+
+    val bound = if local.is_some() then None else bound_type(cx.subst, name)
+
+    bound match
+        Some(ConstArg(_, _, stood, _)) -> if stood then return None
+        Some(_) -> return None
+        None -> ()
+
+    val mark = cx.an.complaints()
+    val folded = const_fold(cx, Expr(span, Ident(name)))
+
+    cx.an.restore_complaints(mark)
+
+    if folded.is_none() then return None
+
+    val ty = bound match
+        Some(ConstArg(_, t, _, _)) -> *t
+        _ ->
+            val typed = texpr_type(name_expr(cx, span, name, None))
+
+            cx.an.restore_complaints(mark)
+            typed
+
+    val c = folded.unwrap()
+
+    c match
+        ConstInt(n) -> ty match
+            Enum(d) -> Some(variant_word(d, n))
+            _ -> Some(to_string(n))
+        ConstBool(v) -> Some(if v then "1" else "0")
+        ConstStr(text) -> Some(braces_doubled(text))
+        ConstRecord(at, fields) -> ty match
+            Enum(d) ->
+                if d.simple && at >= 0 && usize(at) < d.variants.len() then Some(d.variants[usize(at)].name)
+                else unspliceable(cx, span, name, "a value of an enum whose variants carry data")
+            _ -> unspliceable(cx, span, name, const_kind(c))
+        _ -> unspliceable(cx, span, name, const_kind(c))
+end spliced_text
+
+private unspliceable(cx: &Analyzer, span: Span, name: string, what: string) -> Option[string]
+    cx.fault(span, s"'{$name}' is $what, which cannot be written into the instructions: a constant " +
+             "named in an 'asm' block is an integer or a 'bool', written as a number, a simple " +
+             "enum's variant, written as its name, or a string, written as its text")
+    Some(s"{{$name}}")
+
+// The name of the variant a simple enum's tag belongs to.
+private variant_word(d: &EnumType, tag: BigInt) -> string
+    for item in d.variants
+        if item.tag == tag then return item.name
+
+    to_string(tag)
+
+// A string's text as the emitter must be handed it: a brace doubled, so that it reaches the assembler
+// as the one brace the string holds instead of opening a placeholder.
+private braces_doubled(text: string) -> string
+    val b = text.bytes
+    var s = str_builder()
+    var from: usize = 0
+
+    for i in 0..<b.len
+        if b[i] == u8('{') || b[i] == u8('}')
+            s.push(text[from..<i + 1])
+            s.push(text[i..<i + 1])
+            from = i + 1
+
+    s.push(text[from..<b.len])
+    s.finish()
+end braces_doubled
 
 // **Every `asm` block written at the top of a file**, its arm chosen for the target and filed in the
 // tables, in the order the files were read.
@@ -49,8 +194,8 @@ end type_asm
 // answered -- so a block missing an architecture is found on the build that has one. What is refused
 // in addition is everything that talks to surrounding code, because there is none: an operand and a
 // `clobbers` line, in EVERY arm, the mistake being the same whichever machine is being built for. A
-// `{NAME}` is not an operand here but a constant, written into the text as its decimal value
-// (`with_constants`); it too is checked in every arm.
+// `{NAME}` is not an operand here but a constant, written into the text as a function's block
+// writes one (`with_spliced`); it too is checked in every arm.
 check_module_asm(a: &Analysis, units: Buf[Program])
     for unit in units
         for j in 0..<unit.body.len()
@@ -80,7 +225,7 @@ private type_module_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm], section: O
             AsmCode(lines, operands, clobbers) ->
                 refuse_module_operands(cx, item.span, operands, clobbers)
 
-                val written = with_constants(cx, item.span, lines)
+                val written = with_spliced(cx, item.span, lines, buf(), true)
 
                 // A `.incbin` is read from this file's directory, and only the arm being built reads
                 // one: another machine's arm may name a file this build never made.
@@ -119,64 +264,19 @@ end refuse_module_operands
 
 // **A `{NAME}` in a block at the top of a file is a constant written into the text.** There is no
 // code around the block to hand a register over, but a `const` is a number while compiling, so it can
-// be laid into the instructions as its decimal value -- which is how a frame size or a field offset
-// the assembly shares with a struct is written once, as `sizeof` or `offsetof`, rather than as a
-// literal kept in step by hand. A doubled brace stays doubled, the emitter collapsing it, so it still
-// means one brace for the assembler. A line whose constant was refused keeps the placeholder as
-// written, the build stopping at the refusal anyway.
-private with_constants(cx: &Analyzer, span: Span, lines: Buf[string]) -> Buf[string]
-    var out: Buf[string] = buf()
-
-    for item in lines
-        out.push(line_with_constants(cx, span, item))
-
-    out
-end with_constants
-
-// One line with each `{NAME}` replaced. It is copied in runs cut only at a brace, so a cut never lands
-// inside a character the line spells in more than one byte.
-private line_with_constants(cx: &Analyzer, span: Span, line: string) -> string
-    val b = line.bytes
-    var s = str_builder()
-    var from: usize = 0
-    var i: usize = 0
-
-    while i < b.len
-        if (b[i] == u8('{') || b[i] == u8('}')) && i + 1 < b.len && b[i + 1] == b[i]
-            i = i + 2
-        else if b[i] == u8('{')
-            var j = i + 1
-
-            while j < b.len && b[j] != u8('}')
-                j = j + 1
-
-            if j < b.len
-                s.push(line[from..<i])
-                s.push(constant_text(cx, span, line[i + 1..<j]))
-                i = j + 1
-                from = i
-            else
-                i = i + 1
-        else
-            i = i + 1
-
-    s.push(line[from..<b.len])
-    s.finish()
-end line_with_constants
-
-// The decimal text a `{NAME}` stands for, or -- where the name is not an integer constant -- a
-// refusal saying what it is instead, and the placeholder unchanged.
+// be laid into the instructions -- which is how a frame size or a field offset the assembly shares
+// with a struct is written once, as `sizeof` or `offsetof`, rather than as a literal kept in step by
+// hand. It is written exactly as a constant named in a function's block is (`spliced_text`): an
+// integer as its decimal digits, a `bool` as `1` or `0`, a simple enum's variant as its name, a string
+// as its text. A doubled brace stays doubled, the emitter collapsing it, so it still means one brace
+// for the assembler. What differs from a function's block is only the name that is no constant: there
+// is no operand for it to be, so it is refused here by what it is instead, and the placeholder kept,
+// the build stopping at the refusal anyway.
 private constant_text(cx: &Analyzer, span: Span, name: string) -> string
-    val kept = s"{$name}"
+    val kept = s"{{$name}}"
+    val text = spliced_text(cx, span, name)
 
-    const_of_name(cx, name) match
-        Some(c) -> c match
-            ConstInt(n) -> return to_string(n)
-            _ ->
-                cx.fault(span, s"'{$name}' is ${const_kind(c)}, and only an integer constant can be " +
-                         "written into the instructions, as its decimal value")
-                return kept
-        None -> ()
+    if text.is_some() then return text.unwrap()
 
     if lookup_value_key(cx, cx.an.tables.consts, name).is_some()
         cx.fault(span, s"'{$name}' names a constant whose value is not settled while compiling, so " +

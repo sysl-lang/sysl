@@ -170,6 +170,10 @@ create(path: string, mode: u32 = file_mode) -> Result[File, IoError]
 create_update(path: string, mode: u32 = file_mode) -> Result[File, IoError]
 ```
 
+A file opened for reading and writing that is **made where it is missing and emptied where it
+exists**: `create`'s answer to the file already there, with `open_update`'s read access added.
+`mode` is the permission bits a new file is born with, as for `create`.
+
 ### `current_dir`
 
 ```sysl
@@ -663,6 +667,10 @@ file as Latin-1 -- reads `read_bytes` and decides for itself.
 readable(path: string) -> bool
 ```
 
+Whether this program may read what `path` names, as POSIX's `access` with `R_OK` answers it for
+the program's own user and groups. Like `exists`, it answers `false` for any failure, a path that
+is not there included.
+
 ### `remove_dir`
 
 ```sysl
@@ -973,6 +981,10 @@ what lets `copy_dir_all` be given either and do the right thing without asking f
 writable(path: string) -> bool
 ```
 
+Whether this program may write what `path` names, as POSIX's `access` with `W_OK` answers it.
+It answers `false` for any failure, a path that is not there included, so it cannot be used to ask
+whether a new file could be created at a missing path.
+
 ### `write_bytes`
 
 ```sysl
@@ -1139,7 +1151,7 @@ easy. While any copy lives the descriptor stays open.
 
 | Member | Signature | Description |
 |---|---|---|
-| `closed` | `closed(*self) -> bool` |  |
+| `closed` | `closed(*self) -> bool` | Whether the file has been closed, through this copy or any other, since every copy shares one open file. |
 | `fd` | `fd(self) -> Result[int, IoError]` | The descriptor the file reads and writes through, for a call this module does not make. |
 | `into_raw_fd` | `into_raw_fd(*self) -> Result[int, IoError]` | The descriptor, given rather than lent: the file lets go of it, and closing it is from now on the caller's to do -- Rust's `into_raw_fd`. |
 | `map` | `map(*self) -> Result[&Mapped, IoError]` | The file's bytes, mapped read-only into memory rather than read -- `map_file`, for a file that is already open. |
@@ -1283,7 +1295,7 @@ empty view.
 | Member | Signature | Description |
 |---|---|---|
 | `len` | `len(self) -> usize` | How many bytes are mapped: the file's size when it was mapped. |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `is_empty` | `is_empty(self) -> bool` | Whether nothing is mapped, which is the case for an empty file. |
 | `bytes` | `bytes(&self) -> []const u8` | The whole file, read-only. |
 | `advise` | `advise(self, advice: Advice, from: usize = 0, len: usize = …) -> Result[unit, IoError]` | Tells the operating system how `len` bytes from offset `from` are about to be used; `len` left out means to the end of the mapping. |
 
@@ -1308,8 +1320,8 @@ a read of a page past the new end a signal. Dropping the last reference unmaps i
 
 | Member | Signature | Description |
 |---|---|---|
-| `len` | `len(self) -> usize` |  |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `len` | `len(self) -> usize` | How many bytes are mapped: the file's size when it was mapped. |
+| `is_empty` | `is_empty(self) -> bool` | Whether nothing is mapped, which is the case for an empty file. |
 | `bytes` | `bytes(&self) -> []u8` | The whole mapping, writable. |
 | `flush` | `flush(self, from: usize = 0, len: usize = …) -> Result[unit, IoError]` | Writes `len` bytes from offset `from` (`len` left out: to the end) to the file and returns once they are there -- `msync(MS_SYNC)`. |
 | `flush_async` | `flush_async(self, from: usize = 0, len: usize = …) -> Result[unit, IoError]` | Schedules the same write-back and returns at once (`msync(MS_ASYNC)`). |
@@ -1359,10 +1371,10 @@ the library's resolution everywhere and is finer than any filesystem here record
 
 | Member | Signature | Description |
 |---|---|---|
-| `kind` | `kind(self) -> Kind` |  |
+| `kind` | `kind(self) -> Kind` | What kind of entry this is, read from the file-type bits of `mode`: `Regular`, `Directory`, `Symlink`, or `Special` carrying the raw type bits for anything else (a FIFO, a socket, a device). |
 | `permissions` | `permissions(self) -> u32` | The permission bits alone -- the low twelve, which are the nine `rwx` plus setuid, setgid and the sticky bit. |
-| `is_file` | `is_file(self) -> bool` |  |
-| `is_dir` | `is_dir(self) -> bool` |  |
+| `is_file` | `is_file(self) -> bool` | Whether the entry is a regular file. |
+| `is_dir` | `is_dir(self) -> bool` | Whether the entry is a directory. |
 | `is_link` | `is_link(self) -> bool` | Whether the entry **itself** is a symbolic link, which only `link_metadata` can ever answer `true` to: `metadata` follows links, so what it describes is never one. |
 | `executable` | `executable(self) -> bool` | Whether the entry is a regular file with any of its three execute bits set -- the owner's, the group's or everyone else's. |
 | `same_file` | `same_file(self, other: Meta) -> bool` | Whether two readings name the same file, which is the inode and the device together and is not the path. |
@@ -1408,16 +1420,16 @@ to an open asking for it.
 
 | Member | Signature | Description |
 |---|---|---|
-| `read` | `read(self) -> OpenOptions` |  |
-| `write` | `write(self) -> OpenOptions` |  |
-| `append` | `append(self) -> OpenOptions` |  |
-| `truncate` | `truncate(self) -> OpenOptions` |  |
-| `create` | `create(self) -> OpenOptions` |  |
-| `create_new` | `create_new(self) -> OpenOptions` |  |
-| `sync` | `sync(self) -> OpenOptions` |  |
-| `dsync` | `dsync(self) -> OpenOptions` |  |
-| `nofollow` | `nofollow(self) -> OpenOptions` |  |
-| `mode` | `mode(self, bits: u32) -> OpenOptions` |  |
+| `read` | `read(self) -> OpenOptions` | The options with read access added. |
+| `write` | `write(self) -> OpenOptions` | The options with write access added. |
+| `append` | `append(self) -> OpenOptions` | The options with every write put at the end of the file; it also adds write access. |
+| `truncate` | `truncate(self) -> OpenOptions` | The options with a file that is there emptied. |
+| `create` | `create(self) -> OpenOptions` | The options with the file made where it is missing. |
+| `create_new` | `create_new(self) -> OpenOptions` | The options with the file made, failing with `AlreadyExists` where anything is there. |
+| `sync` | `sync(self) -> OpenOptions` | The options with every write waiting for the data and the metadata to reach the device. |
+| `dsync` | `dsync(self) -> OpenOptions` | The options with every write waiting for the data to reach the device. |
+| `nofollow` | `nofollow(self) -> OpenOptions` | The options refusing a symbolic link at the last component of the path. |
+| `mode` | `mode(self, bits: u32) -> OpenOptions` | The options with the permission bits for a file this open creates set to `bits`, which is masked to the twelve permission bits; a call replaces an earlier one. |
 
 ### `Space`
 

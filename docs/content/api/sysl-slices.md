@@ -19,7 +19,9 @@ satisfying the bound gets these for nothing.
 **Nothing here allocates and nothing here needs a capability.** The module is reachable from a
 freestanding target, which is deliberate and is what keeps it usable by a C binding: `as_ptr` is
 the first thing a binding reaches for, and acquiring an allocator by asking for it would be a poor
-trade. Sorting is in `sort.sysl` beside this file and holds to the same rule.
+trade. Sorting is in `sort.sysl` beside this file and holds to the same rule, and so do
+`median_sorted` and `percentile_sorted` in `stats.sysl`. The forms of an algorithm here that must
+allocate -- a sorted copy, a median of a slice in any order -- are in `sysl.buf`.
 
 **The byte `copy` reaches libc, and it is gated on the target rather than reaching it everywhere.**
 A bare board is linked `-nostdlib` and has no `memmove` to call, so a hosted target hands the move
@@ -28,7 +30,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`align_up`](#align_up-1) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`align_up`](#align_up-1) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
 
 ## Constants
 
@@ -158,6 +160,10 @@ unspecified rather than wrong in some particular way.
 ```sysl
 const binary_search_by[T](xs: []const T, x: T, lt: (T, T) -> bool) -> (bool, usize)
 ```
+
+`binary_search` under the order `lt`, which must be the order the slice is sorted by: whether
+an element neither below nor above `x` is present, and the index of the first such element or of
+where `x` would be inserted.
 
 ### `binary_search_by_key`
 
@@ -400,6 +406,9 @@ postcondition, which is what the tests assert against.
 const is_sorted_by[T](xs: []const T, lt: (T, T) -> bool) -> bool
 ```
 
+`is_sorted` under the order `lt`: true when no element is `lt` the one before it, so a run of
+equal elements counts as in order. An empty slice and a slice of one are sorted.
+
 ### `is_sorted_by_key`
 
 ```sysl
@@ -463,6 +472,22 @@ const max_index[T: Ord](xs: []const T) -> Option[usize]
 Where the largest element is, or `None`. Ties go to the first, as above -- written `xs[best] <
 xs[i]` rather than `xs[i] > xs[best]` so that an equal element does not displace the one already
 held.
+
+### `median_sorted`
+
+```sysl
+const median_sorted[T](xs: []const T) -> Option[T]
+```
+
+The middle element of a slice that is already in order, or `None` for an empty one.
+
+**For an even count it is the LOWER middle element**: of `[1, 2, 3, 4]` it is `2`. The answer is
+always an element of the slice and never an average of two, which is what lets this work for any
+element type, and for an integer without a rounding question.
+
+One subscript and no allocation. The slice must be in order already -- nothing checks it, and the
+answer for an unsorted slice is merely whichever element is in the middle. A slice in any order
+has `sysl.buf.median`, which sorts a copy.
 
 ### `merge`
 
@@ -547,6 +572,27 @@ element answering `true` before every element answering `false`. That is the ind
 `binary_search` is this with `p` asking "less than the value". Nothing checks that the slice is
 partitioned; the answer for one that is not is some index in `0..=xs.len`.
 
+### `percentile_sorted`
+
+```sysl
+const percentile_sorted[T](xs: []const T, p: real) -> Option[T]
+```
+
+The `p`th percentile of a slice that is already in order, by the **nearest-rank** rule, or `None`
+for an empty one.
+
+The answer is the element at rank `ceil(p / 100 · n)`, counting from 1 and held within `1..n`:
+the least element at or below which at least `p` percent of the slice lies. So `p` of `0` is the
+first element, `100` the last, and `50` exactly what `median_sorted` answers. Of four elements,
+`25` is the first and `26` the second. It is always an element, never a value between two.
+
+**`p` must be within `0..100`, and a debug build traps on one that is not** -- a NaN included. A
+release build holds the rank within the slice instead, so a `p` below the range answers the first
+element and one above it the last.
+
+One subscript and no allocation; the slice must be in order already, and nothing checks it. A
+slice in any order has `sysl.buf.percentile`, which sorts a copy.
+
 ### `reverse`
 
 ```sysl
@@ -613,6 +659,9 @@ caller who cares wants `sort_stable`, which says so in its name.
 const sort_by[T](xs: []T, lt: (T, T) -> bool)
 ```
 
+`sort` under the order `lt`, which must be a strict weak order (`lt(a, a)` false): in place, using
+no extra storage, with the same O(n log n) worst case and the same freedom over equal elements.
+
 ### `sort_by_key`
 
 ```sysl
@@ -644,6 +693,9 @@ O(log n) frames for the same result.
 ```sysl
 const sort_stable_by[T](xs: []T, scratch: []T, lt: (T, T) -> bool) -> bool
 ```
+
+`sort_stable` under the order `lt`: elements neither of which is `lt` the other keep the order
+they were given. Answers false, leaving `xs` untouched, when `scratch` is shorter than `xs`.
 
 ### `sort_stable_by_key`
 

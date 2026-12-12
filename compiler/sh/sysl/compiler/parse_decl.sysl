@@ -168,16 +168,21 @@ parse_field_default(p: *Parser, field: *Param)
 end parse_field_default
 
 // Everything between a declaration's parentheses: the parameters, and whether the call is variadic.
-parse_param_list(p: *Parser, out: *Buf[Param]) -> bool
+// The positions of the parameters written `const` -- fixed from a constant argument at each call
+// (`reference/generics.md § A parameter fixed by its argument`) -- go to `consts`; the parameters
+// themselves stay in `out`, where the declaration that allows them takes them out.
+parse_param_list(p: *Parser, out: *Buf[Param], consts: *Buf[usize]) -> bool
     if p.at_kw(")") then return false
     if p.accept_kw("...") then return true
 
     // **A name that is not there reads as a list that has ended**, so what is owed is the bracket
     // rather than the identifier: an empty parameter list is legal, and the caller's `)` is the
     // complaint a reader can act on.
-    if !names_a_decl(p.peek()) && !at_reserved_binding(p) then return false
+    if !p.at_kw("const") && !names_a_decl(p.peek()) && !at_reserved_binding(p) then return false
 
     loop
+        if p.accept_kw("const") then consts.push(out.len())
+
         out.push(parse_func_param(p))
 
         if !p.accept_kw(",") then break
@@ -190,6 +195,51 @@ parse_param_list(p: *Parser, out: *Buf[Param]) -> bool
 
     false
 end parse_param_list
+
+// **A `const` parameter is a value parameter the call fills from its arguments.** It is taken out of
+// the parameter list and put at the front of the type-parameter list, in the order written, with its
+// default as a value argument; a call moves the argument at each position in `consts` into the
+// bracket list ahead of what it wrote there (`expr_generic.sysl`'s `const_param_call`). So the body,
+// the instantiation and its name are a value parameter's exactly.
+lift_const_params(p: *Parser, params: Buf[Param], consts: Buf[usize], tp: *TypeParams) -> Buf[Param]
+    var kept: Buf[Param] = buf()
+    var names: Buf[string] = buf()
+    var values: Buf[TypeBinding] = buf()
+    var defaults: Buf[TypeBinding] = buf()
+
+    for i in 0..<params.len()
+        val q = params[i]
+        var marked = false
+
+        for c in consts
+            if c == i then marked = true
+
+        if !marked
+            kept.push(q)
+            continue
+        end if
+
+        if q.rest || q.by_name
+            p.fault(q.span, s"'${q.name}' cannot be 'const' — a 'const' parameter takes one constant " +
+                    "argument, and this one takes the rest of the call or a thunk")
+        end if
+
+        names.push(q.name)
+        values.push(TypeBinding(q.name, q.typ))
+
+        if q.default.is_some() then
+            defaults.push(TypeBinding(q.name, type_ref(q.span, ValueArgType(q.default.unwrap()))))
+    end for
+
+    for n in tp.names do names.push(n)
+    for v in tp.values do values.push(v)
+    for d in tp.defaults do defaults.push(d)
+
+    tp.names = names
+    tp.values = values
+    tp.defaults = defaults
+    kept
+end lift_const_params
 
 // -- a function -----------------------------------------------------------------------------------
 
@@ -244,9 +294,12 @@ try_func_decl(p: *Parser, start: Span, vis: Visibility, attrs: Buf[Attr],
     p.expect_kw("(")
 
     var params: Buf[Param] = buf()
-    val variadic = parse_param_list(p, &params)
+    var consts: Buf[usize] = buf()
+    val variadic = parse_param_list(p, &params, &consts)
 
     p.expect_kw(")")
+
+    if !consts.is_empty() then params = lift_const_params(p, params, consts, &tp)
 
     var ret: Option[TypeRef] = None
 
@@ -271,6 +324,8 @@ try_func_decl(p: *Parser, start: Span, vis: Visibility, attrs: Buf[Attr],
 
     accept_end_name(p, name)
     apply_func_attrs(&decl, attrs)
+
+    decl.marks.const_slots = consts
     refuse_misplaced_oom(p, &decl, ret, async_at.is_some())
 
     // A bare `@unchecked` drops the null check an export makes of what C hands it, so a function
@@ -985,9 +1040,14 @@ parse_extern_decl(p: *Parser, start: Span, vis: Visibility, needs: Buf[string],
     p.bump()
 
     var params: Buf[Param] = buf()
-    val variadic = parse_param_list(p, &params)
+    var consts: Buf[usize] = buf()
+    val variadic = parse_param_list(p, &params, &consts)
 
     p.expect_kw(")")
+
+    for i in consts
+        p.fault(params[i].span, s"'${params[i].name}' cannot be a 'const' parameter of an 'extern' — a " +
+                "'const' parameter is fixed per call by instantiating the body, and an 'extern' has none")
 
     var ret: Option[TypeRef] = None
 
