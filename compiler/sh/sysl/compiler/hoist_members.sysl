@@ -706,13 +706,26 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
         end if
 
         // A supplied `Debug` moved aside (`hoist_impl.sysl`'s `supplied_aside`) is filed under a name
-        // of its own, so a field it shares its written name with is no collision.
-        if holds_string(home.taken, m.name) && !(home.alt != "" && supplied_debug(m.params)) then
+        // of its own, so a field it shares its written name with is no collision; so is a default the
+        // block left alone (`hoist_impl.sysl`'s `provided_aside`), unless it is a property, which no
+        // syntax tells from a field.
+        val aside = home.alt != "" && (supplied_debug(m.params) || (!m.is_property && is_left_default(a, home, m)))
+
+        if holds_string(home.taken, m.name) && !aside then
             val both = s"type '${home.label}' has both a ${home.noun} and a member named '$written'"
 
-            part_declared_at(a, home.key, m.name) match
-                Some(part) -> a.fault_redeclared(home.scope, m.span, both, part.0, part.1)
-                None -> a.fault(home.scope, m.span, both)
+            // A default's span is in the trait's file, never the block's: such a complaint points at
+            // the field and notes the default, the way `own_member_clash`'s does.
+            val part = part_declared_at(a, home.key, m.name)
+            val theirs = if is_left_default(a, home, m) then
+                member_declared_at(a, home.from_trait.unwrap(), m.name)
+            else
+                None
+
+            (part, theirs) match
+                (Some(p), Some(t)) -> a.fault_redeclared(p.0, p.1, both, t.0, t.1)
+                (Some(p), None) -> a.fault_redeclared(home.scope, m.span, both, p.0, p.1)
+                _ -> a.fault(home.scope, m.span, both)
 
         check_namespace_share(a, at, m, written)
         check_hides_builtin(a, at, m)
