@@ -202,6 +202,12 @@ const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Fun
             _ -> a)
     end for
 
+    // A `const` parameter with no default that the call left out is a missing argument like any
+    // other, told of the list as it was written.
+    for k in 0..<taken.len()
+        if taken[k].is_none() && !const_param_defaulted(f.decl, f.decl.tparams[k]) then
+            return read_beside_refused(cx, cx.err(span, const_param_arity(written, f.decl, args)), args)
+
     var prefix: Buf[Expr] = buf()
     var gap: Option[usize] = None
 
@@ -226,8 +232,42 @@ const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Fun
 
     for t in targ_exprs do prefix.push(t)
 
+    note_whole_call(span, args)
     written_generic_call_at(cx, span, written, key, prefix, rest, expected)
 end const_param_call
+
+private const_param_defaulted(d: FuncDecl, name: string) -> bool
+    for b in d.tdefaults
+        if b.name == name then return true
+
+    false
+
+// What a call that left out a `const` parameter is told: the ordinary refusal of a call that did not
+// fill its parameter list, over the parameters as the declaration wrote them.
+private const_param_arity(written: string, d: FuncDecl, args: Buf[Expr]) -> string
+    val params = written_params(d)
+    var slots: Buf[Option[Expr]] = buf()
+    var named_seen = false
+    var at: usize = 0
+    var extra: usize = 0
+
+    for _ in params do slots.push(None)
+
+    for a in args
+        *a.kind match
+            NamedArg(n, v) ->
+                named_seen = true
+
+                for i in 0..<params.len()
+                    if params[i].name == n then slots[i] = Some(v)
+            _ ->
+                if at < params.len() then slots[at] = Some(a) else extra += 1
+
+                at += 1
+    end for
+
+    arity_refusal(s"function '$written'", params, args, slots, named_seen, extra, d.variadic)
+end const_param_arity
 
 // Whether an argument of a `const` parameter can be one: every name it reads is a constant. A bare
 // name nothing local binds is let through, since a variant is resolved against the parameter's type
@@ -310,6 +350,9 @@ private written_generic_call_at(cx: &Analyzer, span: Span, written: string, key:
         return bad_expr(span)
 
     val name = asked(cx, span, instantiate_func(cx.an, f.scope, decl, targs, false))
+
+    note_asked_args(cx, span, name, args)
+
     val sig = cx.an.tables.members.func_insts.get(name)
 
     if sig.is_none() then return bad_expr(span)
