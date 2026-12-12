@@ -1,0 +1,236 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, replace_all}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A constant whose declaration was refused is refused ONCE.
+//
+// A constant is its value, so a mistake in the value is the declaration's and is told there
+// (`check_const_admits`). Every use of the constant reads the initializer again -- an expression, another
+// constant, an array length, an `if const`, a value argument, a use from another module -- and each
+// reading must come to the same words at the same place, which the report keeps once, and count as a
+// refusal, so the reader of the constant adds nothing of its own. The binding of the file a program
+// starts in is the case that once broke it: the declaration said "not a constant expression" and a use
+// read the name in a scope without the body's bindings and said "undefined name".
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private cro_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end cro_ready
+
+// What a program of these files (module directory, file name, text) prints, or what the build said.
+private cro_out(files: Buf[(string, string, string)]) -> string
+    val root = make_temp_dir("sysl-cro").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/sysl.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+
+    for f in files
+        val dir = if f.0 == "" then root else root + "/" + replace_all(f.0, ".", "/")
+
+        make_dir_all(dir).unwrap()
+        write_text(dir + "/" + f.1, f.2).unwrap()
+
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end cro_out
+
+private cro_ran(text: string) -> string
+    var fs: Buf[(string, string, string)] = buf()
+
+    fs.push(("", "main.sysl", text))
+    cro_out(fs)
+
+// That the build said this, at this place, and nothing else.
+private cro_once(said: string, part: string, at: string)
+    assert(said.index_of(part).is_some(), s"expected '$part', got: $said")
+    assert(said.index_of(s"main.sysl:$at\n").is_some(), s"expected it at $at, got: $said")
+    assert_eq(said.count_of("error: "), 1, said)
+
+private cro_never(said: string, part: string) =
+    assert(said.index_of(part).is_none(), s"expected no '$part', got: $said")
+
+private val cro_var: string =
+    "the value of 'X' is not a constant expression: 'moving' is a 'var' of the file the program starts " +
+    "in, whose value exists only while the program runs"
+
+// -- a binding of the file the program starts in --------------------------------------------------
+
+@test("a constant naming the body's 'var' is refused once, and its use says nothing more")
+cro_a_body_var_used()
+    if !cro_ready() then return
+
+    val said = cro_ran("var moving = 1\nconst X = moving\n\nprintln(X)\nprintln(moving)\n")
+
+    cro_once(said, cro_var, "2:11")
+    cro_never(said, "undefined name")
+end cro_a_body_var_used
+
+@test("a typed constant naming the body's 'var' is refused once")
+cro_a_typed_constant()
+    if !cro_ready() then return
+
+    val said = cro_ran("var moving = 1\nconst X: int = moving\n\nprintln(X)\nprintln(X + 1)\nprintln(moving)\n")
+
+    cro_once(said, cro_var, "2:16")
+    cro_never(said, "undefined name")
+end cro_a_typed_constant
+
+@test("a body binding inside a larger initializer is refused once, where it is written")
+cro_inside_a_larger_initializer()
+    if !cro_ready() then return
+
+    val said = cro_ran("val low, high = 1, 2\nconst N: int = 3 * high + 1\n\nprintln(N)\nprintln(low)\n")
+
+    cro_once(said, "the value of 'N' is not a constant expression: 'high' is a 'val' of the file the " +
+             "program starts in", "2:20")
+    cro_never(said, "undefined name")
+end cro_inside_a_larger_initializer
+
+@test("an unused constant naming the body's 'var' is refused all the same")
+cro_unused()
+    if !cro_ready() then return
+
+    cro_once(cro_ran("var moving = 1\nconst X = moving\n\nprintln(moving)\n"), cro_var, "2:11")
+end cro_unused
+
+@test("a refused constant read as an array length, by 'if const', by another constant and as a value argument says nothing more")
+cro_every_place_a_constant_is_read()
+    if !cro_ready() then return
+
+    val said = cro_ran(raw"""
+        var moving = 4
+        const X = moving
+        const Y = X + 1
+
+        pick[const N: int]() -> int = N
+
+        val arr: [X]int = [0; X]
+
+        if const X == 1
+            println("one")
+
+        println(Y)
+        println(arr.len)
+        println(pick[X]())
+        println(moving)
+        """)
+
+    cro_once(said, cro_var, "2:11")
+    cro_never(said, "undefined name")
+    cro_never(said, "array length")
+end cro_every_place_a_constant_is_read
+
+// -- the same rule for every other refusal --------------------------------------------------------
+
+@test("a constant refused by its fold is refused once however it is read")
+cro_a_fold_refusal()
+    if !cro_ready() then return
+
+    val said = cro_ran(raw"""
+        const D = 1 / 0
+        const E = D + 1
+
+        val arr: [D]int = [0; 2]
+
+        println(D)
+        println(E)
+        println(arr.len)
+        """)
+
+    cro_once(said, "a constant divided by zero", "1:11")
+end cro_a_fold_refusal
+
+@test("a constant naming nothing is one undefined name however it is read")
+cro_naming_nothing()
+    if !cro_ready() then return
+
+    val said = cro_ran("const Z = nowhere\nconst W: int = Z\n\nprintln(Z)\nprintln(W)\n")
+
+    cro_once(said, "undefined name 'nowhere'", "1:11")
+end cro_naming_nothing
+
+@test("a constant refused in another module is refused once, where it is declared")
+cro_from_another_module()
+    if !cro_ready() then return
+
+    var fs: Buf[(string, string, string)] = buf()
+
+    fs.push(("limits", "limits.sysl", "module limits\n\nconst D: int = 1 / 0\n"))
+    fs.push(("", "main.sysl", "import limits.D\n\nprintln(D)\nprintln(limits.D + 1)\n"))
+
+    val said = cro_out(fs)
+
+    assert(said.index_of("a constant divided by zero").is_some(), said)
+    assert(said.index_of("limits.sysl:3:16\n").is_some(), said)
+    assert_eq(said.count_of("error: "), 1, said)
+end cro_from_another_module
+
+// -- a function's constant ------------------------------------------------------------------------
+
+@test("a function's constant reading the body's binding through its environment names that binding")
+cro_a_nested_function_names_what_it_reads()
+    if !cro_ready() then return
+
+    val said = cro_ran(raw"""
+        var moving = 1
+
+        f() -> int
+            const L = moving
+            L + 1
+
+        println(f())
+        """)
+
+    cro_once(said, "'L' is a constant, so its value is known while compiling, and it reads 'moving', " +
+             "which the body binds", "4:5")
+    cro_never(said, "'self'")
+end cro_a_nested_function_names_what_it_reads
+
+@test("a function's refused constant is refused once however often it is used")
+cro_a_function_constant_used_twice()
+    if !cro_ready() then return
+
+    val said = cro_ran(raw"""
+        f()
+            var here = 1
+            const L = here + 1
+
+            println(L)
+            println(L * 2)
+            println(here)
+
+        f()
+        """)
+
+    cro_once(said, "'L' is a constant, so its value is known while compiling, and it reads 'here'", "3:5")
+end cro_a_function_constant_used_twice

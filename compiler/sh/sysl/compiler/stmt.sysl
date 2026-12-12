@@ -927,7 +927,7 @@ private const_decl(cx: &Analyzer, span: Span, name: string, typ: Option[TypeRef]
     cx.declared = saved
 
     val declared = written.unwrap_or(texpr_type(ti))
-    val read = body_binding_read(cx, ti)
+    val read = body_binding_read(cx, value, ti)
 
     val spelled = binding_spelling(cx, typ, declared, ti)
 
@@ -1018,7 +1018,10 @@ private local_const_storage(t: Type, name: string) -> string =
     s"a constant is a scalar, and ${type_show(t)} is storage — write '$name' as a 'val'"
 
 // The first binding of the body around it that a typed value reads, by its written name.
-private body_binding_read(cx: &Analyzer, t: TExpr) -> Option[string]
+//
+// **The name is the one the reader wrote**: a binding of the body around a nested function is reached
+// through that function's environment, which the typed value loads as `self` -- a name nobody wrote.
+private body_binding_read(cx: &Analyzer, value: Expr, t: TExpr) -> Option[string]
     var found: Buf[string] = buf()
     val sink = &found
 
@@ -1028,8 +1031,26 @@ private body_binding_read(cx: &Analyzer, t: TExpr) -> Option[string]
                 if local.unique == unique then sink.push(local.name)
         _ -> ()))
 
-    if found.is_empty() then None else Some(found[0])
+    if found.is_empty() then return None
+
+    var written: Buf[Stmt] = buf()
+
+    written.push(Stmt(value.span, ExprStmt(value)))
+
+    val named = captures_where(n -> names_body_binding(cx, n), written, buf())
+
+    if named.is_empty() then Some(found[0]) else Some(named[0])
 end body_binding_read
+
+// Whether a written name is a binding of the body -- a variable in scope, or a top-level binding of
+// the file a program starts in -- rather than a constant.
+private names_body_binding(cx: &Analyzer, name: string) -> bool
+    val local = cx.lookup(name)
+
+    if local.is_some() then return cx.const_local(local.unwrap().unique).is_none()
+
+    cx.scope.src.name == cx.an.tables.entry_src && bound_as(cx.an.tables.entry_stmts, name).is_some()
+end names_body_binding
 
 // The type a binding holds: the one it was declared with, and the value's where it was not.
 private settled_binding_type(declared: Option[Type], ti: TExpr) -> Type

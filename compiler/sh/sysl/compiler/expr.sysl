@@ -1139,6 +1139,43 @@ private tell_const_cycle(a: &Analysis, key: string, message: string)
     a.const_refusals += 1
 end tell_const_cycle
 
+// **A binding of the file a program starts in, named in a constant's initializer, refuses the
+// constant** -- the binding exists, so "undefined" would be the wrong mistake; it is that body's
+// variable, in no scope a constant is read in, and its value exists only once the program runs.
+//
+// The refusal is the same words at the same place however the initializer comes to be read -- the
+// declaration's own check, a use of the constant, an array length or `if const` naming it -- so the
+// report keeps it once, and it counts as a refusal, so no reader of the constant adds its own.
+private body_binding_in_const(cx: &Analyzer, span: Span, name: string) -> Option[TExpr]
+    val said = body_binding_refusal(cx, name)
+
+    if said.is_none() then return None
+
+    cx.an.const_refusals += 1
+    Some(cx.err_whatever_the_types(span, said.unwrap()))
+end body_binding_in_const
+
+// What a constant's initializer naming a binding of the file a program starts in is refused with, the
+// fold's reading (`const_fold`) and the typed one alike; nothing where the name is no such binding or
+// no constant is being read.
+body_binding_refusal(cx: &Analyzer, name: string) -> Option[string]
+    val held = cx.an.consts_in_progress
+
+    if held.is_empty() || cx.scope.src.name != cx.an.tables.entry_src || cx.lookup(name).is_some() then
+        return None
+
+    val word = bound_as(cx.an.tables.entry_stmts, name)
+
+    if word.is_none() then return None
+
+    val key = held[held.len() - 1]
+    val d = cx.an.tables.consts.get(key)
+    val shown = if d.is_some() then d.unwrap().name else qualified_name(key)
+
+    Some(s"the value of '$shown' is not a constant expression: '$name' is a '${word.unwrap()}' of the " +
+         "file the program starts in, whose value exists only while the program runs")
+end body_binding_refusal
+
 // The constants the loop is made of, in the order the walk followed them.
 private const_loop(a: &Analysis, key: string) -> Buf[string]
     var out: Buf[string] = buf()
@@ -1528,6 +1565,10 @@ variant_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) ->
         val gone = tombstone_here(cx.an, cx.scope, name, false)
 
         if gone.is_some() then return cx.err_whatever_the_types(span, tombstone_refusal(gone.unwrap()))
+
+        val body = body_binding_in_const(cx, span, name)
+
+        if body.is_some() then return body.unwrap()
 
         return cx.err_whatever_the_types(span, s"undefined name '${qualified_name(module_qualify(cx.scope.module_name, name))}'")
 

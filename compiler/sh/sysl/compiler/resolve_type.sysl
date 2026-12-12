@@ -3496,7 +3496,7 @@ check_const_admits(a: &Analysis)
         if folded.is_none()
             // A call to a function that is not `const` is told how it could have been one.
             if a.complaints() == mark && !const_refused_since(a, refusals) &&
-               !const_misread(a, cx, v, t, mark) then
+               !const_misread(a, cx, key, v, t, mark) then
                 a.fault(v.scope, anchor_of(v.init.unwrap()), s"the value of '${v.name}' is not a constant " +
                         s"expression${const_call_advice(cx, v.init.unwrap())}")
 
@@ -3505,7 +3505,7 @@ check_const_admits(a: &Analysis)
 
         // A simple enum's value folds to the position of its variant, which says nothing of which
         // enum it is a variant of -- so the type is asked of the initializer as it is written.
-        if simple_enum_type(t) && const_misread(a, cx, v, t, mark) then continue
+        if simple_enum_type(t) && const_misread(a, cx, key, v, t, mark) then continue
 
         t match
             Constrained(cd) ->
@@ -3519,23 +3519,21 @@ end check_const_admits
 // type is, which says the name is undefined as it is said everywhere else. An enum's variant where
 // another enum's is declared reads without complaint and is the wrong type, which is said here.
 //
-// **A binding of the file a program starts in is passed over**: it is that body's variable, in no
-// scope a constant is read in, and it does exist -- so an initializer naming one is left as what it
-// is, not a constant expression.
-private const_misread(a: &Analysis, cx: &Analyzer, v: ValueDecl, t: Type, mark: usize) -> bool
-    if v.scope.src.name == a.tables.entry_src
-        var written: Buf[Stmt] = buf()
+// The reading is made as the constant's own, so a binding of the file a program starts in is refused
+// in the words every other reading of the constant uses (`body_binding_in_const`).
+private const_misread(a: &Analysis, cx: &Analyzer, key: string, v: ValueDecl, t: Type, mark: usize) -> bool
+    val refusals = a.const_refusals
 
-        written.push(Stmt(v.init.unwrap().span, ExprStmt(v.init.unwrap())))
-
-        val stmts = a.tables.entry_stmts
-
-        if !captures_where(n -> bound_as(stmts, n).is_some(), written, buf()).is_empty() then return false
-    end if
+    a.consts_in_progress.push(key)
 
     val read = texpr_type(type_expr(cx, v.init.unwrap(), Some(t)))
 
-    if a.complaints() != mark then return true
+    a.consts_in_progress.truncate(a.consts_in_progress.len() - 1)
+
+    // A value with no type was refused where its mistake is -- here, or once already, at another
+    // constant this one reads, whose declaration said it.
+    if a.complaints() != mark || const_refused_since(a, refusals) || (read == Unknown && mark > 0) then
+        return true
 
     if read == t || !simple_enum_type(read) then return false
 

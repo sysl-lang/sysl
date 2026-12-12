@@ -3,7 +3,7 @@ module sh.sysl.compiler
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.math.bigint.{BigInt, to_string}
-import sysl.text.str_builder
+import sysl.text.{from_utf8_unchecked, str_builder}
 
 // Inline assembly: which arm this target is built for, and what each operand names.
 //
@@ -86,8 +86,8 @@ private line_spliced(cx: &Analyzer, span: Span, line: string, operands: Buf[AsmO
             if j < b.len
                 val word = line[i + 1..<j]
                 val text = if declares(operands, word) then None
-                           else if top then Some(constant_text(cx, span, word))
-                           else spliced_text(cx, span, word)
+                           else if top then Some(constant_text(cx, placeholder_span(cx, span, word), word))
+                           else spliced_text(cx, placeholder_span(cx, span, word), word)
 
                 if text.is_some()
                     s.push(line[from..<i])
@@ -158,7 +158,7 @@ private spliced_text(cx: &Analyzer, span: Span, name: string) -> Option[string]
 end spliced_text
 
 private unspliceable(cx: &Analyzer, span: Span, name: string, what: string) -> Option[string]
-    cx.fault(span, s"'{$name}' is $what, which cannot be written into the instructions: a constant " +
+    cx.fault_beside(span, s"'{$name}' is $what, which cannot be written into the instructions: a constant " +
              "named in an 'asm' block is an integer or a 'bool', written as a number, a simple " +
              "enum's variant, written as its name, or a string, written as its text")
     Some(s"{{$name}}")
@@ -659,6 +659,9 @@ private place_word(place: AsmPlace) -> string = place match
 // reach the assembler as a literal brace and fail there, with a message about the text rather than
 // about the name. The other direction is not an error: an operand the instructions do not name is
 // at worst untidy, and at best is how a value is kept alive across a block.
+//
+// **Each undeclared name is told at its own placeholder, once** (`placeholder_span`): two names
+// wrong in one arm are two mistakes, and one name written twice is one.
 private check_placeholders(cx: &Analyzer, span: Span, lines: Buf[string],
                            operands: Buf[AsmOperand])
     for item in lines
@@ -673,7 +676,7 @@ private check_placeholders(cx: &Analyzer, span: Span, lines: Buf[string],
                 if operands[k].name == names[j] || operands[k].into.unwrap_or(operands[k].name) == names[j] then declared = true
 
             if !declared then
-                cx.fault(span, s"'{${names[j]}}' names an operand this assembly does not " +
+                cx.fault_beside(placeholder_span(cx, span, names[j]), s"'{${names[j]}}' names an operand this assembly does not " +
                          s"declare. Add 'in ${names[j]} : reg' or 'out ${names[j]} : reg', " +
                          "or write the brace as part of an instruction some other way" +
                          not_a_constant(cx, names[j]))
@@ -722,6 +725,62 @@ end block_bound_as
 // of the module's, and in no scope of a function that is not seen to read it.
 private entry_bound_as(cx: &Analyzer, name: string) -> Option[string] =
     if cx.scope.src.name == cx.an.tables.entry_src then bound_as(cx.an.tables.entry_stmts, name) else None
+
+// Where `{name}` is first written among the string literals of an arm's source, braces included --
+// the place a mistake about that name is told at, so each name is underlined where it is and once
+// however often it is written. The source is read as the lexer reads it: a literal opens and closes at
+// a quote, a backslash escapes the character after it (a `\u{…}` escape's braces opening nothing), a
+// doubled brace is a literal one, and a comment between the literals is passed over. The arm's own
+// span where the name is not found there.
+private placeholder_span(cx: &Analyzer, arm: Span, name: string) -> Span
+    val b = cx.scope.src.bytes
+
+    if arm.end > b.len || arm.start >= arm.end then return arm
+
+    var quoted = false
+    var i = arm.start
+
+    while i < arm.end
+        val c = b[i]
+
+        if !quoted
+            if c == u8('"')
+                quoted = true
+            else if c == u8('/') && i + 1 < arm.end && b[i + 1] == u8('/')
+                while i + 1 < arm.end && b[i + 1] != u8('\n')
+                    i += 1
+            end if
+
+            i += 1
+        else if c == u8('\\')
+            i += 2
+
+            if i < arm.end && b[i - 1] == u8('u') && b[i] == u8('{')
+                while i < arm.end && b[i] != u8('}')
+                    i += 1
+
+                i += 1
+            end if
+        else if c == u8('"')
+            quoted = false
+            i += 1
+        else if (c == u8('{') || c == u8('}')) && i + 1 < arm.end && b[i + 1] == c
+            i += 2
+        else if c == u8('{')
+            var j = i + 1
+
+            while j < arm.end && b[j] != u8('}') && b[j] != u8('"')
+                j += 1
+
+            if j < arm.end && b[j] == u8('}') && from_utf8_unchecked(cx.scope.src.text(Span(i + 1, j))) == name
+                return Span(i, j + 1)
+
+            i = j
+        else
+            i += 1
+
+    arm
+end placeholder_span
 
 // The `{name}` placeholders one line of instructions carries.
 private placeholders(out: *Buf[string], line: string)
