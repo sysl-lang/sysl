@@ -140,3 +140,78 @@ format_check[const Spec: string, T, const Own: bool]()
         compile_error(s"format '$Spec' expects a string, but the value has type ${T::Name}")
     else
         ()
+
+/** One hole written with a specifier, `${x}%08.3f`, rendered into `out`: the check that the
+ * conversion fits the value, then the renderer the value's kind takes.
+ *
+ * An integer conversion renders the number through `format_int`, at the width of the type the value
+ * is built on, and a subtype that replaced its `Display` is still the number here, since a numeric
+ * conversion asks for it by name. A float conversion renders a float at its own width (`f32`,
+ * `f128`, and every other as a `real`, which widens exactly) and a fixed-point value from the
+ * integer it is stored as, so no bit is rounded away. `%s` over a `string` is `format_str`; over
+ * anything else the value renders itself under the `FormatSpec` the specifier makes, as it would in
+ * a plain hole. `%?` shows the value through its `Debug`.
+ */
+format_hole[const Spec: string, T](x: T, out: *Writer, width: int, prec: int)
+    format_check[Spec, T, T::ReplacesDisplay]()
+
+    if const spec_letter(Spec) == u8('?')
+        `debug part`(x, out, format_spec_at[Spec](width, prec))
+    elif const spec_takes_int(spec_letter(Spec))
+        if const T: Integer
+            int_hole[Spec, T](x, out, width, prec)
+    elif const spec_takes_float(spec_letter(Spec))
+        if const T::Kind == Kind.Float
+            if const sizeof(T) == 16
+                out.write(format_f128(f128(x), Spec, width, prec).bytes)
+            elif const sizeof(T) == 4
+                out.write(format_f32(f32(x), Spec, width, prec).bytes)
+            else
+                out.write(format_real(real(x), Spec, width, prec).bytes)
+        elif const T::Kind == Kind.Fixed
+            fixed_hole[Spec](x.bits, fraction_bits(real(T::Small)), out, width, prec)
+    elif const T::Name == "string"
+        out.write(format_str(x, Spec, width, prec).bytes)
+    else
+        `shown hole`(x, out, format_spec_at[Spec](width, prec))
+end format_hole
+
+// An integer under an integer conversion. One of 128 bits or fewer crosses at `i128`, beside the
+// width of the type it is built on, which an unsigned conversion reads a negative value at; a wider
+// one has no `i128` to cross at and goes to the renderer generic over it. A value above `i128`'s
+// largest would cross as a negative `i128` and print its sign under `%d`, so a type that can hold
+// one is rendered as `%u`.
+private int_hole[const Spec: string, T: Integer](x: T, out: *Writer, width: int, prec: int)
+    if const sizeof(T) > 16
+        out.write(format_int_wide(x, Spec, width, prec).bytes)
+    elif const sizeof(T) == 16 && spec_signed_decimal(Spec) && u128.wrap(T::Max) > u128.wrap(i128::Max)
+        out.write(format_int(i128.wrap(T::Base(x)), 128, spec_as_unsigned(Spec), width, prec).bytes)
+    else
+        out.write(format_int(i128.wrap(T::Base(x)), width_of[T::Base](), Spec, width, prec).bytes)
+
+private const spec_signed_decimal(spec: string) -> bool =
+    spec_letter(spec) == u8('d') || spec_letter(spec) == u8('i')
+
+// The specifier with its conversion letter replaced by `u`.
+private const spec_as_unsigned(spec: string) -> string = spec[0..<spec.len - 1] + "u"
+
+// A fixed-point value under a float conversion, from the integer it is stored as: the value is that
+// integer times 2^-frac exactly, so its decimal is exact too.
+private fixed_hole[const Spec: string, R: Integer](raw: R, frac: int, out: *Writer, width: int, prec: int)
+    val zero: R = 0
+
+    if const sizeof(R) > 16
+        out.write(format_fixed_wide(raw, frac, Spec, width, prec).bytes)
+    else
+        out.write(format_fixed(i128.wrap(raw), width_of[R](), R::Min < zero, frac, Spec, width, prec).bytes)
+
+// How many fraction bits a fixed-point format has, from its smallest step, 2^-F, read as a `real`.
+private const fraction_bits(small: real) -> int
+    var n = 0
+    var v = small
+
+    while v < 1.0 && n < 1100
+        v *= 2.0
+        n += 1
+
+    n
