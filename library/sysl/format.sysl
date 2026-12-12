@@ -11,21 +11,7 @@ module sysl
 
 import sysl.raw.str_cast
 
-/** An integer rendered through a printf specifier, written here rather than handed to C's
- * `snprintf`, so a target with no C library formats `${n}%d` exactly as a hosted one does.
- *
- * `n` is the value at `i128`, and `bits` is the width of the type it came from, up to 128: a `u128`
- * above `i128`'s maximum arrives as its two's complement, which an unsigned conversion reads at `bits`. `spec` is the whole specifier, `%` to conversion letter; a `*` in it
- * reads `width` or `precision`, as C's `*` does — a negative width left-justifies at its magnitude
- * and a negative precision is as though none was written.
- *
- * The rendering is C's, flag for flag: a precision is a minimum count of digits, and a precision of
- * zero renders a zero as nothing; `0` pads with zeros after the sign and the base prefix, and gives
- * way to `-` or to a precision; `+` and a space mark a non-negative signed value; `#` puts a leading
- * zero on an octal and `0x`, `0X` or `0b` on a non-zero hexadecimal or binary. A signed conversion
- * (`d`, `i`) keeps the value's sign, and an unsigned one (`u`, `o`, `x`, `X`, `b`) reads the value at
- * its own width, so `%x` of an `i32 -1` is `ffffffff` and of a `u8 255` is `ff`.
- */
+/** An integer rendered through a printf specifier; `sysl.fmt.format_int` says how. */
 private[sysl] format_int(n: i128, bits: int, spec: string, width: int, precision: int) -> string
     val f = int_field(spec, width, precision)
     val base = int_base(f.conv)
@@ -55,14 +41,7 @@ private[sysl] format_int(n: i128, bits: int, spec: string, width: int, precision
     int_laid(f, negative, mag != 0, digits[at..])
 end format_int
 
-/** `format_int` for an integer wider than 128 bits, which has no `i128` to cross at and so crosses
- * at its own type: `${n}%x` over a `u256`, `${n}%d` over an `i1024`. The rendering is `format_int`'s,
- * flag for flag, and every bit of the value is read: a signed conversion keeps the sign, the most
- * negative value of the width included, and an unsigned one reads a negative value as its two's
- * complement at the width of `T`. The working storage is sized by the type and lives on the stack:
- * the value is taken apart into 32-bit limbs once, and the digits come out of those in `u64`
- * arithmetic. A subtype is rendered in the type it is built on, at that type's width.
- */
+/** `format_int` for an integer wider than 128 bits; `sysl.fmt.format_int_wide` says how. */
 private[sysl] format_int_wide[T: Integer](n: T, spec: string, width: int, precision: int) -> string =
     wide_rendered(T::Base(n), spec, width, precision)
 
@@ -311,19 +290,7 @@ private limb_digits(limbs: []u32, f: IntField, digits: []u8) -> usize
     at
 end limb_digits
 
-/** A float rendered through a printf specifier, written here rather than handed to C's `snprintf`,
- * so a target with no C library formats `${x}%.3f` exactly as a hosted one does -- and a hosted one
- * prints what it printed before.
- *
- * `spec` is the whole specifier, `%` to conversion letter, which is one of `f`, `e`, `g` or an upper
- * case `F`, `E`, `G`; a `*` in it reads `width` or `precision` as `format_int`'s does. The digits are
- * the exact value's, rounded half to even at the position the conversion names, whatever the
- * precision -- `${0.125}%.2f` is `0.12` and `${2.5}%.0f` is `2` -- and the rest is C's, flag for
- * flag: `%e`'s exponent has at least two digits, `%g` takes the precision as significant digits
- * and drops trailing zeros unless `#` keeps them, `0` pads after the sign, and an infinity or a NaN
- * is `inf` or `nan` (upper case under an upper-case letter), never padded with zeros, and signed as
- * C signs one: `-nan` where the sign bit is set, `+nan` or ` nan` under `+` or a space.
- */
+/** A float rendered through a printf specifier; `sysl.fmt.format_real` says how. */
 private[sysl] format_real(x: real, spec: string, width: int, precision: int) -> string =
     float_text(real_value(x), spec, width, precision)
 
@@ -334,12 +301,7 @@ private[sysl] format_real(x: real, spec: string, width: int, precision: int) -> 
 private[sysl] format_f32(x: f32, spec: string, width: int, precision: int) -> string =
     float_text(f32_value(x), spec, width, precision)
 
-/** An `f128` under a printf specifier, rendered as `format_real` renders a `real` -- every digit the
- * exact value's, rounded half to even where the conversion says -- and taken apart at its own width,
- * so `${x}%.30e` prints thirty digits binary128 really holds rather than a `double`'s seventeen and
- * noise. A value that is not a `double`'s works in wider integers, and the digits buffer holds the
- * 11,563 significant digits the longest one has.
- */
+/** An `f128` under a printf specifier, every digit the exact value's. */
 private[sysl] format_f128(x: f128, spec: string, width: int, precision: int) -> string
     var sink = fresh_rendering()
     var digits: [11600]u8
@@ -348,17 +310,8 @@ private[sysl] format_f128(x: f128, spec: string, width: int, precision: int) -> 
     sink.finish()
 end format_f128
 
-/** A fixed-point value under a printf float conversion -- what `${x}%.4f` lowers to when `x` is a `q31`,
- * an `i32q16` or any other `iWqF`/`uWqF`. A program does not call it; it writes the hole.
- *
- * `raw` is the integer the value is stored as (`x.bits`) at `i128` -- a `u128` above `i128`'s maximum
- * arriving as its two's complement, which `bits` and `signed` read back -- and the value is
- * `raw * 2^-frac`. **That is a dyadic rational, so its decimal expansion is finite and is printed
- * exactly**, by the machinery `format_real` uses: the digits are the true value's, rounded half to
- * even at the position the conversion names, never a `double`'s approximation of it. A `q31` or an
- * `i64q60` keeps every one of its bits -- `${q31::Max}%.12f` is `0.999999999534`, and `%.20f` of an
- * `i64q60` prints digits no `double` holds. `spec`, `width` and `precision` are read as `format_real`
- * reads them, flag for flag.
+/** A fixed-point value under a printf float conversion, printed exactly; `sysl.fmt.format_fixed`
+ * says how.
  */
 private[sysl] format_fixed(raw: i128, bits: int, signed: bool, frac: int, spec: string, width: int,
                            precision: int) -> string =
@@ -380,26 +333,9 @@ private[sysl] const float_scratch_len: usize = 800
  */
 private[sysl] const f128_scratch_len: usize = 11600
 
-/** `x` under a printf float conversion, written to `out` -- what `format_real` answers, without the
- * string, so a program that may not allocate, a C library's `printf` among them, prints a float
- * exactly. It allocates nothing: the digits are worked out in `scratch`, which the caller lends.
- *
- * `spec` is the whole specifier, `%` to conversion letter: C's flags (`-`, `+`, space, `#`, `0`), a
- * width, a precision, an `l` or `L` that is read and ignored (so a C format's own specifier can be
- * handed over as it stands), and one of `f F e E g G a A`. **The `width` and `precision` arguments
- * are read only where `spec` carries a `*` for them** -- `%*f` reads `width`, `%.*f` reads
- * `precision` -- and are ignored otherwise, a width or precision written into `spec` itself being the
- * one that counts; a negative `*` width is C's `-` flag and that width, and a negative `*` precision is none. No precision at all is
- * six digits for `%e`, `%f` and `%g` and every digit the value holds for `%a`. The digits are the exact
- * value's, rounded half to even. `%a` writes a first digit of 1 for every value but zero, a subnormal
- * included (`0x1p-1074`), as Apple's and musl's C libraries do. An infinity or a NaN is a word, signed
- * as C signs it (`-nan` for a NaN whose sign bit is set, `+nan` and ` nan` under `+` and a space) and
- * padded with spaces even under `0`.
- *
- * `float_scratch_len` bytes of scratch are always enough, and most requests need far fewer: `%.17g`
- * needs 17, and `%a`, an infinity, a NaN and a zero need none. A scratch that is too short is refused
- * with `Short` before anything is written, naming a length that would do; a specifier that is not a
- * float conversion is `BadSpec`.
+/** `x` under a printf float conversion, written to `out` with nothing allocated; `sysl.fmt.write_real`
+ * says how. A refusal is a byte count: `bad_spec` for a specifier that is not a float conversion, and
+ * otherwise a scratch length that would do.
  */
 private[sysl] write_real(x: real, out: *Writer, spec: string, width: int, precision: int,
                          scratch: []u8) -> Result[unit, usize] =
@@ -420,24 +356,12 @@ private[sysl] write_f128(x: f128, out: *Writer, spec: string, width: int, precis
                          scratch: []u8) -> Result[unit, usize] =
     write_float(quad_value(x), out, spec, width, precision, scratch)
 
-/** A fixed-point value under a printf float conversion, written as `format_fixed` renders it and as
- * `write_real` writes a float -- into `out`, with nothing allocated, so a `@no_alloc` program prints
- * a `q31` exactly. `raw`, `bits`, `signed` and `frac` say what the value is (`i128(x.bits)`, the
- * format's width, whether it is an `iWqF`, and its `F`); the rest is `write_real`'s.
- * `float_scratch_len` bytes of scratch are always enough: the longest exact value of a 128-bit format
- * runs to under two hundred digits.
- */
+/** A fixed-point value under a printf float conversion, written to `out` with nothing allocated. */
 private[sysl] write_fixed(raw: i128, bits: int, signed: bool, frac: int, out: *Writer, spec: string,
                           width: int, precision: int, scratch: []u8) -> Result[unit, usize] =
     write_float(fixed_of(raw, bits, signed, frac), out, spec, width, precision, scratch)
 
-/** A fixed-point value of any width under a printf float conversion -- what `${x}%.4f` lowers to when
- * `x` is wider than 128 bits, an `i256q100` say. `raw` is the integer the value is stored as
- * (`x.bits`) at its own type, `frac` is the format's fraction, and the value is `raw * 2^-frac`. The
- * digits are exact and rounded as `format_fixed`'s are, half to even at the position the conversion
- * names; the arithmetic is the same, over working integers sized by the type, on the stack. `%a` is
- * not offered, as a hole does not offer it, and answers an empty string.
- */
+/** A fixed-point value of any width under a printf float conversion. */
 private[sysl] format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, width: int,
                                             precision: int) -> string
     var limbs: [sizeof(T) / 4 + 2]u32
@@ -587,11 +511,7 @@ private is_float_spec(spec: string) -> bool
     i == last
 end is_float_spec
 
-/** A `real` as `str` and a plain hole write it -- what Rust's `{}` writes: the fewest digits that read
- * back as the same `real`, set out positionally, so `0.1`, `1`, `100000000000000000000` and
- * `0.0000001`, never an exponent and never a trailing `.0`; `-0`, `inf`, `-inf` and `NaN` for the rest.
- * The compiler calls it; a program writes `x.to_string()` or `s"$x"`.
- */
+/** A `real` as `str` and a plain hole write it: the fewest digits that read back, set out positionally. */
 private[sysl] format_real_plain(x: real) -> string
     var sink = fresh_rendering()
 
@@ -639,11 +559,7 @@ private[sysl] format_f128_shortest(x: f128) -> string
  */
 private[sysl] shortest(x: f128) -> string = format_f128_shortest(x)
 
-/** The fewest digits that read back as `x` -- among those, the closest to it, and a tie to the even
- * digit -- spelled as `%g` spells a number: `0.1`, `1e+23`, `5e-324`, `-0`, `inf`, `nan`. It is the
- * text a serializer wants, where `%g`'s six digits lose the value and seventeen print noise. The
- * algorithm is Ryu.
- */
+/** The fewest digits that read back as `x`, spelled as `%g` spells a number. The algorithm is Ryu. */
 private[sysl] shortest(x: real) -> string
     var buf: [32]u8
 
@@ -711,13 +627,7 @@ private float_field(spec: string, width: int, precision: int) -> FloatField
     f
 end float_field
 
-/** An integer in base sixteen, as the string `f"$v%x"` makes, for code that wants the text without
- * writing an `f"…"`. `width` is a minimum count of digits, padded with zeros on the left, and `upper`
- * picks `A`-`F`. A negative value reads at its own width, two's complement, so `hex(i8(-1))` is
- * `"ff"` and `hex(-1)` (an `int`) is `"ffffffff"`. There is no `0x` prefix. Every integer
- * width is exact, a `u256` or an `i1024` as much as a `u8`, with no C library and no 128-bit
- * division.
- */
+/** An integer in base sixteen, as the string `f"$v%x"` makes. */
 private[sysl] hex[T: Integer](v: T, width: int = 0, upper: bool = false) -> string =
     radix(v, if upper then "X" else "x", width)
 
@@ -814,11 +724,7 @@ private is_flag(c: u8) -> bool =
 
 private is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
 
-/** A count as the `int` C's `*` reads, saturated at `int`'s range rather than wrapped into it.
- *
- * The compiler hands every integer over at `i128`, which holds any of them up to 64 bits exactly,
- * so a `usize` past `int` is a very wide field rather than a negative one.
- */
+/** A count as the `int` C's `*` reads, saturated at `int`'s range rather than wrapped into it. */
 private[sysl] format_count(n: i128) -> int =
     if n > int::Max then int::Max
     else if n < -int::Max then -int::Max
