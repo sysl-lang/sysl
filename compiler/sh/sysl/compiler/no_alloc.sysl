@@ -107,7 +107,24 @@ allocates(a: &Analysis, e: TExpr) -> Option[string] = *e.kind match
     TCrossCopy(_, _, said, at_call) -> if at_call then Some(s"handing $said a copy of every view in it") else None
     TBinary(_, _, _, ty) -> joins_into(ty)
     TUpdate(_, op, _, ty, dispatch, _, _) -> update_allocates(op, dispatch, ty)
+    TCall(name, _, _, _) -> call_allocates(a, name)
     _ -> None
+
+// **A call that is itself the making of a rendered string**, wherever the program that holds it was
+// written. `Display`'s `to_string` and `Debug`'s `debug_string`, as the traits write them, render
+// into a fresh string whatever the type: a call to either is the construction an interpolation is,
+// so it is refused in the body that wrote it even where nothing else instantiates the member -- a
+// generic's written body calling `(42).to_string()` names an instance no concrete body asked for.
+// And the three `extern`s the library's `Rendering` reaches the runtime buffer by
+// (`writer_runtime.sysl`'s `is_buffer_symbol`) grow it onto the heap and hand the heap bytes over,
+// so every body that renders into one is where its string is made.
+private call_allocates(a: &Analysis, name: string) -> Option[string]
+    if renders_a_string(a, name).is_some() then return Some("the string a value renders as")
+
+    a.tables.externs.get(name) match
+        Some(d) -> if is_buffer_symbol(extern_symbol(d)) then Some("the string a value renders as") else None
+        None -> None
+end call_allocates
 
 // What a `+` over two values of `ty` makes, where it makes storage: a string from two strings, a buffer
 // from two views.
