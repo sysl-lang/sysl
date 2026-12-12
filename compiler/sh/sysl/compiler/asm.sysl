@@ -43,9 +43,12 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
                 if one.is_some() then bound.push(one.unwrap())
 
             check_no_double_binding(cx, operands)
+            spliced_strings = buf()
+
             val written = with_spliced(cx, arm.unwrap().span, lines, operands)
 
             check_placeholders(cx, arm.unwrap().span, written, operands)
+            check_spliced_strings(cx, arm.unwrap().span, written, operands, spliced_strings)
             TAsm(incbin_lines(cx, arm.unwrap().span, written), bound, clobbers, span)
 end type_asm
 
@@ -57,6 +60,10 @@ end type_asm
 // function spells a family of instructions that differ in a word the assembler wants literally: a
 // barrier's option, a system register's name. A name that is no constant is left as written, and
 // `check_placeholders` refuses it as the undeclared operand it then is.
+// The constant strings the block being read wrote into its instructions, which the assembler is
+// asked about once the lines are whole (`asm_splice.sysl`).
+private var spliced_strings: Buf[SplicedString] = buf()
+
 private with_spliced(cx: &Analyzer, span: Span, lines: Buf[string], operands: Buf[AsmOperand]) -> Buf[string]
     var out: Buf[string] = buf()
 
@@ -144,7 +151,9 @@ private spliced_text(cx: &Analyzer, span: Span, name: string) -> Option[string]
             Enum(d) -> Some(variant_word(d, n))
             _ -> Some(to_string(n))
         ConstBool(v) -> Some(if v then "1" else "0")
-        ConstStr(text) -> Some(braces_doubled(text))
+        ConstStr(text) ->
+            spliced_strings.push(SplicedString(name, text))
+            Some(braces_doubled(text))
         ConstRecord(at, fields) -> ty match
             Enum(d) ->
                 if d.simple && at >= 0 && usize(at) < d.variants.len() then Some(d.variants[usize(at)].name)

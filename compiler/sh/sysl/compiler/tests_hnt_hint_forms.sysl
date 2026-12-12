@@ -147,8 +147,8 @@ hnt_aarch64_ir()
     assert(!ir.contains("llvm.aarch64.hint") && !ir.contains("llvm.aarch64.isb"), ir)
 end hnt_aarch64_ir
 
-// guards: M-profile hints are assembly, and the barriers with an option are llvm.arm.* intrinsics
-@test("on every M-profile core each hint and isb is assembly, and dsb and dmb are llvm.arm.* with sy's 15")
+// guards: M-profile hints and barriers are assembly, the barriers spelling their one option
+@test("on every M-profile core each hint and isb is assembly, and so are dsb sy and dmb sy")
 hnt_thumb_ir()
     if !hnt_ready() then return
 
@@ -159,9 +159,9 @@ hnt_thumb_ir()
         for op in ["nop", "wfe", "wfi", "sev", "isb"]
             hnt_is_asm(ir, op)
 
-        hnt_says(ir, "call void @llvm.arm.dsb(i32 15)")
-        hnt_says(ir, "call void @llvm.arm.dmb(i32 15)")
-        assert(!ir.contains("llvm.aarch64") && !ir.contains("llvm.arm.hint"), ir)
+        hnt_is_asm(ir, "dsb sy")
+        hnt_is_asm(ir, "dmb sy")
+        assert(!ir.contains("llvm.aarch64") && !ir.contains("llvm.arm."), ir)
 end hnt_thumb_ir
 
 @test("on RISC-V wfi and nop are sideeffect assembly clobbering memory")
@@ -288,7 +288,13 @@ hnt_thumb_barrier_only_sy()
                 "an M-profile core's 'dsb' has only the option 'sy' — the architecture reserves every " +
                 "other one there — so it is written dsb(sy)", 1, 5)
     hnt_refuses("thumbv7em-freestanding", "dmb(st)\n", "an M-profile core's 'dmb' has only the option 'sy'")
-    hnt_refuses("thumbv6m-freestanding", "dsb(full)\n", "'dsb' takes one of the architecture's options")
+
+    // A word that is no option anywhere is refused as any argument naming no variant is.
+    val report = hnt_build("dsb(full)\n", "thumbv6m-freestanding").0
+
+    hnt_says(report, "'full' is not a variant of BarrierOption")
+    hnt_says(report, "one of sy, st, ld,")
+    hnt_says(report, " --> main.sysl:1:5\n")
 end hnt_thumb_barrier_only_sy
 
 @test("a hint takes nothing, and an argument is refused as any function's extra argument is")
@@ -301,12 +307,116 @@ hnt_arity()
     hnt_refuses("riscv64-freestanding", "nop(0)\n", "function 'sysl.nop' takes 0 arguments")
     hnt_refuses("thumbv6m-freestanding", "isb(15)\n", "function 'sysl.isb' takes 0 arguments")
 
-    // `sy` is a word of `dsb` and `dmb` alone, so to `isb` it is a name nothing declares.
-    val report = hnt_build("isb(sy)\n", "thumbv6m-freestanding").0
-
-    hnt_says(report, "function 'sysl.isb' takes 0 arguments, but 1 argument was given")
-    hnt_says(report, "undefined name 'sy'")
+    // `sy` is a word of `dsb` and `dmb` alone: to `isb` it is one argument too many and nothing more.
+    hnt_refused(hnt_build("isb(sy)\n", "thumbv6m-freestanding").0,
+                "function 'sysl.isb' takes 0 arguments, but 1 argument was given", 1, 1)
 end hnt_arity
+
+// -- a constant string in the instructions is the assembler's to refuse ---------------------------------
+
+@test("a register name the assembler does not know is refused at the caller's string")
+hnt_unknown_register()
+    if !hnt_ready() then return
+
+    hnt_refused(hnt_build("println(read_sysreg(\"bogus_el1\"))\n", "aarch64-freestanding").0,
+                "the assembler for aarch64 does not take 'bogus_el1' here, in 'mrs {value}, bogus_el1': " +
+                "expected readable system register", 1, 21)
+
+    // A register that is only read is one the write is refused for.
+    hnt_refused(hnt_build("val n: u64 = 1\nwrite_sysreg(\"midr_el1\", n)\n", "aarch64-freestanding").0,
+                "the assembler for aarch64 does not take 'midr_el1' here, in 'msr midr_el1, {value}': " +
+                "expected writable system register or pstate", 2, 14)
+end hnt_unknown_register
+
+@test("each call with an unknown register is refused, a known one beside it is not, and one call in a loop is refused once")
+hnt_unknown_register_each_call()
+    if !hnt_ready() then return
+
+    val report = hnt_build("println(read_sysreg(\"bogus_el1\"))\nprintln(read_sysreg(\"cntfrq_el0\"))\n" +
+                           "println(read_sysreg(\"bogus_el1\"))\nfor i in 0..<3\n" +
+                           "    println(read_sysreg(\"other_el9\"))\n", "aarch64-freestanding").0
+
+    hnt_says(report, " --> main.sysl:1:21\n")
+    hnt_says(report, " --> main.sysl:3:21\n")
+    hnt_says(report, " --> main.sysl:5:25\n")
+    hnt_says(report, "does not take 'other_el9' here")
+    assert_eq(report.count_of("error: "), 3)
+end hnt_unknown_register_each_call
+
+@test("a PSTATE field the build's processor lacks is refused as needing a feature, and taken once --cpu has it")
+hnt_pstate_needs_feature()
+    if !hnt_ready() then return
+
+    hnt_refused(hnt_build("write_pstate(\"pan\", 1)\n", "aarch64-freestanding").0,
+                "'pan' needs a target feature this build does not have: the assembler takes " +
+                "'msr pan, #1' only for a processor with it — name one with '--cpu <name>', or " +
+                "list the feature in the manifest's 'extensions'", 1, 14)
+
+    // A field every AArch64 processor has is taken.
+    hnt_is_asm(hnt_ir("write_pstate(\"daifset\", 3)\n", "aarch64-freestanding"), "msr daifset, #3")
+
+    use_cpu("cortex-a76", buf())
+
+    val b = hnt_build("write_pstate(\"pan\", 1)\n", "aarch64-freestanding")
+
+    use_cpu("", buf())
+    assert(b.0 == "", s"expected 'pan' to be taken for a Cortex-A76, and it was refused:\n${b.0}")
+    hnt_is_asm(b.1, "msr pan, #1")
+end hnt_pstate_needs_feature
+
+private val hnt_spliced = raw"""
+    reads(const reg: string) -> u64
+        var v: u64 = 0
+
+        asm
+            [aarch64]
+                "mrs {v}, {reg}"
+                out v : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "no mrs"
+
+        v
+    end reads
+
+    through(const reg: string) -> u64 = reads(reg)
+
+    """
+
+// A function's own constant: its block is checked whether or not anything calls it.
+private val hnt_own_const = raw"""
+    own() -> u64
+        const name = "nowhere_el1"
+        var v: u64 = 0
+
+        asm
+            [aarch64]
+                "mrs {v}, {name}"
+                out v : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "no mrs"
+
+        v
+    end own
+
+    """
+
+@test("a program's own spliced string is checked the same way: through a second function, and at the block for a local const")
+hnt_own_spliced_string()
+    if !hnt_ready() then return
+
+    // The fixture is 14 lines, so the calls start on line 15.
+    hnt_refused(hnt_build(hnt_spliced + "println(through(\"zzz_el1\"))\n", "aarch64-freestanding").0,
+                "the assembler for aarch64 does not take 'zzz_el1' here, in 'mrs {v}, zzz_el1': " +
+                "expected readable system register", 15, 17)
+
+    // A local const is the block's own word, so it is refused at the block, called or not.
+    val own_refusal = "the assembler for aarch64 does not take 'nowhere_el1' here, in 'mrs {v}, nowhere_el1': " +
+        "expected readable system register"
+
+    hnt_refused(hnt_build(hnt_own_const + "println(own())\n", "aarch64-freestanding").0, own_refusal, 6, 9)
+    hnt_refused(hnt_build(hnt_own_const + "println(1)\n", "aarch64-freestanding").0, own_refusal, 6, 9)
+
+    assert(hnt_ir(hnt_spliced + "println(through(\"cntvct_el0\"))\n", "aarch64-freestanding")
+               .contains(", cntvct_el0\""), "the known register is written into the instruction")
+end hnt_own_spliced_string
 
 // -- a refusal is the caller's ------------------------------------------------------------------------
 
