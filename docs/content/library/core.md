@@ -490,6 +490,32 @@ true
 true
 ```
 
+**`cpu_name` and `target_name` are the same facts as text**, for a sentence: `cpu_name` is the word
+`#if` tests (`"aarch64"`, `"thumb"`), and `target_name` is the name `--target` takes
+(`"thumb-freestanding"`), which is the compiler's
+[`__TARGET__`](/reference/lexical/#target-is-the-target-s-name). Both are constants, so they fold —
+in an `if const`, a `compile_error`, a `const` function — and cost a bare-metal build nothing.
+
+```sysl
+println(cpu_name == "aarch64" || cpu_name == "x86_64" || cpu_name == "riscv64" || cpu_name == "x86")
+println(target_name.starts_with(cpu_name))
+println(target_name == __TARGET__)
+```
+
+```output
+true
+true
+true
+```
+
+```sysl target=thumbv7em-freestanding
+compile_error(s"built for $target_name, a $cpu_name")
+```
+
+```error
+built for thumbv7em-freestanding, a thumb
+```
+
 `Os` is `MacOS`, `Linux`, `Windows`, `Freestanding`, `Android` and `Wasi`; `Cpu` is `Aarch64`, `X86_64`,
 `Riscv64`, `Riscv32`, `Thumb`, `Wasm32`, `X86` and `Craft`. Both derive `Display`, so `os().to_string()`
 is the name it is written with.
