@@ -1118,6 +1118,10 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
         warn_placeholder_named(cx, span, "this value", v)
 
         if debug_by_rule(rty) && !owns_member(cx, rty, name) then return rule_debug_string(cx, span, v)
+
+        // An object of a trait that does not require `Debug` has the `debug` slot every table carries
+        // and no other, so its string is made through that one.
+        if debug_string_through_debug(cx, texpr_type(v)) then return rule_debug_string(cx, span, v)
     end if
 
     // A value that is `Debug` by the compiler's rule has no block to call, so its `debug` is the
@@ -2403,7 +2407,15 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
         // into the type**: the instance already holds the value it was handed, the only members a
         // parameter has are a trait's, and a trait's member is public through the trait. So
         // `x.debug(out, fmt)` in the library's printing reaches an opaque type's written `Debug`.
-        if !stands_for_a_parameter(cx, texpr_type(value)) && !value_layout_known(cx, span, texpr_type(value)) then
+        //
+        // **`debug` and `debug_string` are reached the same way from anywhere**: every type is `Debug`,
+        // an opaque one by the block its module wrote or by the supplied one that shows its name, and
+        // `println(x)` already hands the value to that block — so the member call does what the
+        // printing does.
+        val shows = member == "debug" || member == "debug_string"
+
+        if !shows && !stands_for_a_parameter(cx, texpr_type(value)) &&
+           !value_layout_known(cx, span, texpr_type(value)) then
             return bad_expr(span)
 
         value

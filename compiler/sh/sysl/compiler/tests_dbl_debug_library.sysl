@@ -190,6 +190,50 @@ dbl_warning_span()
     assert(opaque[0].starts_with("main.sysl:4:15 printing this value shows only '<H>'"), opaque[0])
     assert_eq(dbl_warnings("struct P\n    x: int\n\nval s = debug(P(1))\nval t = debug(1)\n").len(), 0)
 
+private val dbl_shut = "module shut\n\nopaque struct Own\n    x: int\n\nopaque struct Plain\n    x: int\n\n" +
+                       "struct Open\n    x: int\n\n" +
+                       "impl Debug for Own\n    debug(self, out: *Writer, fmt: FormatSpec)\n" +
+                       "        out.write(\"own#\".bytes)\n        self.x.debug(out, fmt)\n\n" +
+                       "impl Own\n    twice(self) -> int = self.x * 2\n\n" +
+                       "own(x: int) -> Own = Own(x)\n\nplain(x: int) -> Plain = Plain(x)\n"
+
+@test("another module's opaque type with a written Debug is shown by it, everywhere a value is shown")
+dbl_opaque_written_debug()
+    if xvr_no_library() then return
+
+    val main = "import shut.{Own, Plain, own, plain}\n\nvar o = own(1)\nval p = plain(2)\nval some = Some(own(3))\n" +
+               "val po: *Own = &o\n\nprintln(o)\nprintln(po.debug_string(), [own(7), own(8)])\nprintln(p)\n" +
+               "println(o.debug_string(), p.debug_string(), debug(o), debug(p))\n" +
+               "println(f\"[${o}%8?] [${p}%-14?]\")\nprintln(some)\n"
+
+    assert_eq(xvr_ran([("shut/a.sysl", dbl_shut), ("main.sysl", main)]),
+              "own#1\nown#1 [own#7, own#8]\n<shut.Plain>\nown#1 <shut.Plain> own#1 <shut.Plain>\n" +
+              "[own#       1] [<shut.Plain>  ]\nSome(own#3)\n")
+
+@test("a member of another module's opaque type that takes it by value is still refused")
+dbl_opaque_member_refused()
+    if xvr_no_library() then return
+
+    val said = xvr_ran([("shut/a.sysl", dbl_shut), ("main.sysl", "import shut.{Own, own}\n\nprintln(own(1).twice())\n")])
+
+    assert(said.contains("'shut.Own' is opaque outside 'shut', so its layout is not known here"), said)
+
+@test("T::SuppliedDebug says whether a type's Debug is the one the compiler supplied")
+dbl_supplied_debug()
+    if xvr_no_library() then return
+
+    val main = "import shut.{Own, Plain, Open, own, plain}\n\nstruct Here\n    x: int\n\nstruct Written\n    x: int\n\n" +
+               "impl Debug for Written\n    debug(self, out: *Writer, fmt: FormatSpec) = out.write(\"w\".bytes)\n\n" +
+               "opaque struct Mine\n    x: int\n\nenum Hue\n    Red\n\n" +
+               "supplied[T](x: T) -> bool = T::SuppliedDebug\n\n" +
+               "println(supplied(own(1)), supplied(plain(2)), supplied(Here(1)), supplied(Written(1)), " +
+               "supplied(Mine(1)), supplied(Open(1)), supplied(Hue.Red))\n" +
+               "println(supplied(1), supplied(\"s\"), supplied(Some(1)), supplied([1, 2]))\n" +
+               "println(Own::SuppliedDebug, Plain::SuppliedDebug, Here::SuppliedDebug, int::SuppliedDebug)\n"
+
+    assert_eq(xvr_ran([("shut/a.sysl", dbl_shut), ("main.sysl", main)]),
+              "false true true false true true true\nfalse false false false\nfalse true true false\n")
+
 @test("device memory is shown by its type and not read; a volatile scalar is read")
 dbl_volatile()
     if xvr_no_library() then return

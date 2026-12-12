@@ -411,8 +411,39 @@ private const_call_refusal(a: &Analysis, cx: &ConstSeen, name: string) -> Option
         return None
 
     // Any other function runs while compiling where its own body can.
-    unmarked_refusal(a, cx, name).map(why -> s"it calls '$shown', ${chained_reason(why)}")
+    //
+    // **A chain names what a program wrote.** The library's rendering plumbing between `to_string`
+    // and a type's `display` is no call anybody made, so its frames are left out and the reason
+    // beneath them is said as this frame's; a blanket member is named by its member and its bound.
+    val why = unmarked_refusal(a, cx, name)
+
+    if why.is_none() then return None
+    if rendering_plumbing(shown) then return why
+
+    Some(s"it calls ${chain_name(shown)}, ${chained_reason(why.unwrap())}")
 end const_call_refusal
+
+// Whether a library function is one no program names: a member spelled with a space, which only the
+// compiler's own desugaring reaches, or the helper every rendering goes through.
+private rendering_plumbing(shown: string) -> bool =
+    shown.starts_with("sysl.") && (shown.contains(" ") || shown == "sysl.shown_as")
+
+// A callee as a chain quotes it: `'R.display'`, and a blanket block's member — filed under
+// `bound.<trait>.<member>` — as `'to_string' of every 'Integer'`.
+private chain_name(shown: string) -> string
+    if !shown.starts_with("bound.") then return s"'$shown'"
+
+    val rest = shown[6..]
+    val dot = last_dot_in(rest)
+
+    if dot.is_none() then return s"'$shown'"
+
+    val bound = from_utf8_unchecked(rest.bytes[0..<dot.unwrap()])
+    val member = from_utf8_unchecked(rest.bytes[dot.unwrap() + 1..<rest.len])
+    val bare = last_dot_in(bound).map(at -> from_utf8_unchecked(bound.bytes[at + 1..<bound.len])).unwrap_or(bound)
+
+    s"'$member' of every '$bare'"
+end chain_name
 
 // Whether a call names a trait's member through a bound -- `Ord.cmp` in a body generic over `T: Ord`.
 private names_a_bound_member(a: &Analysis, name: string) -> bool
