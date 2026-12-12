@@ -245,23 +245,36 @@ strings_order_by_their_bytes()
               "}\n")
 end strings_order_by_their_bytes
 
-@test("str of an integer widens to 64 bits and renders through one shared function")
+// `x.to_string()` of a scalar is one call of the library's `` `to string` `` at the value's own type,
+// handed the value unwidened; the instantiation renders into one frame buffer and finishes once
+// (`ts_one_buffer`), as the compiler's own renderers did.
+private ts_caller(name: string, ty: string, lty: string, at: string) -> string =
+    "define { ptr, ptr, i64 } @" + name + "$$sysl(" + lty + " %n.param) {\n" +
+    "entry:\n" +
+    "  %n.addr = alloca " + lty + "\n" +
+    "  store " + lty + " %n.param, ptr %n.addr\n" +
+    "  %t1 = load " + lty + ", ptr %n.addr\n" +
+    "  %t2 = call { ptr, ptr, i64 } @sysl$to$20string." + at + "(" + lty + " %t1)\n" +
+    "  ret { ptr, ptr, i64 } %t2\n" +
+    "}\n"
+
+// The instantiation's body: one buffer in the frame, one `hole`, one `finish` -- no more calls
+// and no more allocation than the compiler's own renderer made.
+private ts_one_buffer(body: string)
+    assert_eq(body.count_of(" = alloca %struct.sysl$Rendering\n"), 2)
+    assert_eq(body.count_of("call void @sysl$fresh_rendering("), 1)
+    assert_eq(body.count_of("call void @sysl$Rendering.hole."), 1)
+    assert_eq(body.count_of("call { ptr, ptr, i64 } @sysl$Rendering.finish("), 1)
+    assert_eq(body.count_of("call "), 3)
+
+@test("str of an integer is one call of the library's to string at its own width")
 an_integer_renders_through_the_shared_renderer()
     if no_str_library() then return
 
-    assert_eq(str_lowered(
-                  "si(n: int) -> string = n.to_string()\n" +
-                  "main() = prints(si(1))\n",
-              "si"),
-              "define { ptr, ptr, i64 } @si$$sysl(i32 %n.param) {\n" +
-              "entry:\n" +
-              "  %n.addr = alloca i32\n" +
-              "  store i32 %n.param, ptr %n.addr\n" +
-              "  %t1 = load i32, ptr %n.addr\n" +
-              "  %t2 = sext i32 %t1 to i64\n" +
-              "  %t3 = call { ptr, ptr, i64 } @sysl.str.int(i64 %t2, i1 1)\n" +
-              "  ret { ptr, ptr, i64 } %t3\n" +
-              "}\n")
+    val text = "si(n: int) -> string = n.to_string()\nmain() = prints(si(1))\n"
+
+    assert_eq(str_lowered(text, "si"), ts_caller("si", "int", "i32", "int"))
+    ts_one_buffer(str_lowered(text, "sysl$to$20string.int"))
 end an_integer_renders_through_the_shared_renderer
 
 // guards: str of an integer over 64 bits renders at its own width
@@ -269,18 +282,10 @@ end an_integer_renders_through_the_shared_renderer
 a_wide_integer_renders_at_its_own_width()
     if no_str_library() then return
 
-    assert_eq(str_lowered(
-                  "sw(n: i128) -> string = n.to_string()\n" +
-                  "main() = prints(sw(1))\n",
-              "sw"),
-              "define { ptr, ptr, i64 } @sw$$sysl(i128 %n.param) {\n" +
-              "entry:\n" +
-              "  %n.addr = alloca i128\n" +
-              "  store i128 %n.param, ptr %n.addr\n" +
-              "  %t1 = load i128, ptr %n.addr\n" +
-              "  %t2 = call { ptr, ptr, i64 } @sysl.str.int128(i128 %t1, i1 1)\n" +
-              "  ret { ptr, ptr, i64 } %t2\n" +
-              "}\n")
+    val text = "sw(n: i128) -> string = n.to_string()\nmain() = prints(sw(1))\n"
+
+    assert_eq(str_lowered(text, "sw"), ts_caller("sw", "i128", "i128", "i128"))
+    ts_one_buffer(str_lowered(text, "sysl$to$20string.i128"))
 end a_wide_integer_renders_at_its_own_width
 
 // guards: str of a bool picks one of two constants, allocates nothing
@@ -288,58 +293,72 @@ end a_wide_integer_renders_at_its_own_width
 a_bool_renders_to_one_of_two_immortal_words()
     if no_str_library() then return
 
-    assert_eq(str_lowered(
-                  "sb(b: bool) -> string = b.to_string()\n" +
-                  "main() = prints(sb(true))\n",
-              "sb"),
-              "define { ptr, ptr, i64 } @sb$$sysl(i1 %b.param) {\n" +
-              "entry:\n" +
-              "  %b.addr = alloca i1\n" +
-              "  store i1 %b.param, ptr %b.addr\n" +
-              "  %t1 = load i1, ptr %b.addr\n" +
-              "  %t2 = select i1 %t1, ptr @.true, ptr @.false\n" +
-              "  %t3 = select i1 %t1, i64 4, i64 5\n" +
-              "  %t4 = insertvalue { ptr, ptr, i64 } undef, ptr null, 0\n" +
-              "  %t5 = insertvalue { ptr, ptr, i64 } %t4, ptr %t2, 1\n" +
-              "  %t6 = insertvalue { ptr, ptr, i64 } %t5, i64 %t3, 2\n" +
-              "  ret { ptr, ptr, i64 } %t6\n" +
-              "}\n")
+    val text = "sb(n: bool) -> string = n.to_string()\nmain() = prints(sb(true))\n"
+    val body = str_lowered(text, "sysl$to$20string.bool")
+
+    assert_eq(str_lowered(text, "sb"), ts_caller("sb", "bool", "i1", "bool"))
+    assert(body.starts_with("define "), body)
+    assert(!body.contains("call "), body)
+    assert(!body.contains("Rendering"), body)
 end a_bool_renders_to_one_of_two_immortal_words
 
-// guards: str of a char writes the UTF-8 bytes, no library call
+// guards: str of a string is the string, nothing copied
+@test("str of a string is the string itself: no buffer, no copy")
+a_string_renders_as_itself()
+    if no_str_library() then return
+
+    val text = "ss(n: string) -> string = n.to_string()\nmain() = prints(ss(\"a\"))\n"
+    val body = str_lowered(text, "ss")
+    val inner = str_lowered(text, "sysl$to$20string.string")
+
+    assert(body.starts_with("define "), body)
+    assert(!body.contains("Rendering"), body)
+    assert(!body.contains("from_bytes"), body)
+    // Where the call reaches the library's `to string`, its body is the string handed back.
+    assert(inner.starts_with("no definition") || !inner.contains("Rendering"), inner)
+end a_string_renders_as_itself
+
+// guards: str of a char writes the UTF-8 bytes into the one buffer
 @test("str of a char lays the codepoint down and copies the bytes out")
 a_char_renders_as_its_utf8_bytes()
     if no_str_library() then return
 
-    assert_eq(str_lowered(
-                  "sc(c: char) -> string = c.to_string()\n" +
-                  "main() = prints(sc('a'))\n",
-              "sc"),
-              "define { ptr, ptr, i64 } @sc$$sysl(i32 %c.param) {\n" +
-              "entry:\n" +
-              "  %c.addr = alloca i32\n" +
-              "  store i32 %c.param, ptr %c.addr\n" +
-              "  %t1 = load i32, ptr %c.addr\n" +
-              "  %t2 = call { ptr, ptr, i64 } @sysl.str.char(i32 %t1)\n" +
-              "  ret { ptr, ptr, i64 } %t2\n" +
-              "}\n")
+    val text = "sc(n: char) -> string = n.to_string()\nmain() = prints(sc('a'))\n"
+
+    assert_eq(str_lowered(text, "sc"), ts_caller("sc", "char", "i32", "char"))
+    ts_one_buffer(str_lowered(text, "sysl$to$20string.char"))
 end a_char_renders_as_its_utf8_bytes
 
-// guards: str of a float calls the library's format_real, as print does
-@test("str of a float is the library's format_real under %g, which is what print renders too")
+// guards: str of a float calls the library's plain_real, as print does
+@test("str of a float is the library's plain_real, which is what print renders too")
 a_float_renders_through_the_library()
     if no_str_library() then return
 
-    val ir = str_lowered("sf(f: f64) -> string = f.to_string()\n" + "main() = prints(sf(1.5))\n", "sf")
+    val text = "sf(f: f64) -> string = f.to_string()\n" + "main() = prints(sf(1.5))\n"
+    val ir = str_lowered(text, "sf")
 
-    assert(ir.contains("format_real"), ir)
-    assert(!ir.contains("@sysl.str.float"), ir)
+    assert(ir.contains("call { ptr, ptr, i64 } @sysl$to$20string.real(double %t1)"), ir)
     assert(!ir.contains("fpext"), ir)
+    ts_one_buffer(str_lowered(text, "sysl$to$20string.real"))
 
 
-// An integer conversion is the library's `format_int`, handed the value at `i128` and the width of
-// its type, which is what an unsigned conversion reads it at; C's `snprintf` is not called.
-@test("format with an integer conversion calls format_int with the value and its width")
+// A hole with a specifier is one call of the builder's `hole_spec` at the specifier (hex in the
+// instantiation's name) and the value's own type, handed the value unwidened and the neutral width
+// and precision where neither is a hole -- between one `start` and one `finish`, so a hole costs one
+// call, never a string of its own. C's `snprintf` is not called.
+private fs_one_call(out: string, spec_hex: string, ty: string, lty: string)
+    assert_eq(out.count_of("call void @sysl$FInterpolator.start("), 1)
+    assert_eq(out.count_of("call void @sysl$Formatting.hole_spec." + spec_hex + "." + ty + "(ptr %$b"), 1)
+    assert(out.contains("." + ty + "(ptr %$b"), out)
+    assert(out.contains(", " + lty + " %t"), out)
+    assert(out.contains(", i32 0, i32 -1)\n"), out)
+    assert_eq(out.count_of("@sysl$Formatting.finish("), 1)
+    assert_eq(out.count_of("call "), 3)
+    assert(!out.contains("snprintf"), out)
+
+// An integer conversion hands the integer at its own width; `format_int` is the library's own
+// business inside `hole_spec`.
+@test("format with an integer conversion is one hole_spec call with the value at its own width")
 an_unsigned_specifier_reads_the_value_at_its_own_width()
     if no_str_library() then return
 
@@ -347,16 +366,12 @@ an_unsigned_specifier_reads_the_value_at_its_own_width()
                           "main() = prints(fx(1))\n",
                           "fx")
 
-    assert(out.contains("zext i32 ") && out.contains(" to i128"), out)
-    assert(out.contains("format_int"), out)
-    assert(out.contains("i32 32"), out)
-    assert(!out.contains("snprintf"), out)
-    assert(!out.contains("fmt_i"), out)
+    fs_one_call(out, "cs12578", "uint", "i32")
+    assert(!out.contains("zext"), out)
 end an_unsigned_specifier_reads_the_value_at_its_own_width
 
-// A string conversion is the library's `format_str`, handed the string and the specifier as written,
-// with the neutral width and precision where neither is a hole; C's `snprintf` is not called.
-@test("format with a string conversion calls format_str with the string and the specifier")
+// A string conversion hands the string and the specifier as written.
+@test("format with a string conversion is one hole_spec call with the string and the specifier")
 a_string_specifier_calls_format_str()
     if no_str_library() then return
 
@@ -364,24 +379,19 @@ a_string_specifier_calls_format_str()
                           "main() = prints(fs(\"a\"))\n",
                           "fs")
 
-    assert(out.contains("format_str"), out)
-    assert(out.contains("i32 0, i32 -1"), out)
-    assert(!out.contains("snprintf"), out)
-    assert(!out.contains("fmt_s"), out)
+    fs_one_call(out, "cs1252d313073", "string", "{ ptr, ptr, i64 }")
 end a_string_specifier_calls_format_str
 
-// guards: formatting an f32 passes it unwidened to format_f32
-@test("format of an f32 hands the f32 and the specifier to format_f32, never widening it")
+// guards: formatting an f32 passes it unwidened
+@test("format of an f32 hands the f32 and the specifier to hole_spec, never widening it")
 a_float_specifier_passes_the_f32()
     if no_str_library() then return
 
     val ir = str_lowered("ff(f: f32) -> string = f\"${f}%.2f\"\n" + "main() = prints(ff(1.0))\n",
                          "ff")
 
-    assert(ir.contains("format_f32"), ir)
-    assert(ir.contains("(float %t"), ir)
+    fs_one_call(ir, "cs1252e3266", "f32", "float")
     assert(!ir.contains("fpext"), ir)
-    assert(!ir.contains("@sysl.str.fmt_f"), ir)
 
 
 // guards: a []u8 taken as a string copies the bytes
@@ -687,36 +697,27 @@ end a_by_value_receiver_reaches_the_implementation_through_its_body
 a_value_renders_into_a_zeroed_stack_slot()
     if no_str_library() then return
 
-    assert_eq(str_lowered(
-                  "struct Pt\n" +
-                  "    x: int\n" +
-                  "    y: int\n" +
-                  "\n" +
-                  "impl Display for Pt\n" +
-                  "    display(self, out: *Writer, spec: FormatSpec)\n" +
-                  "        out.write(\"pt\".bytes)\n" +
-                  "\n" +
-                  "shown(p: Pt) -> string = p.to_string()\n" +
-                  "main() = prints(shown(Pt(1, 2)))\n",
-              "shown"),
+    val text = "struct Pt\n" +
+               "    x: int\n" +
+               "    y: int\n" +
+               "\n" +
+               "impl Display for Pt\n" +
+               "    display(self, out: *Writer, spec: FormatSpec)\n" +
+               "        out.write(\"pt\".bytes)\n" +
+               "\n" +
+               "shown(p: Pt) -> string = p.to_string()\n" +
+               "main() = prints(shown(Pt(1, 2)))\n"
+
+    assert_eq(str_lowered(text, "shown"),
               "define { ptr, ptr, i64 } @shown$$sysl(%struct.Pt %p.param) {\n" +
               "entry:\n" +
               "  %p.addr = alloca %struct.Pt\n" +
-              "  %t5 = alloca { ptr, i64, i64, [64 x i8] }\n" +
               "  store %struct.Pt %p.param, ptr %p.addr\n" +
               "  %t1 = load %struct.Pt, ptr %p.addr\n" +
-              "  %t2 = insertvalue %struct.sysl\u{24}FormatSpec undef, i32 0, 0\n" +
-              "  %t3 = insertvalue %struct.sysl\u{24}FormatSpec %t2, i32 -1, 1\n" +
-              "  %t4 = insertvalue %struct.sysl\u{24}FormatSpec %t3, i1 0, 2\n" +
-              "  call void @llvm.lifetime.start.p0(i64 -1, ptr %t5)\n" +
-              "  store { ptr, i64, i64 } zeroinitializer, ptr %t5\n" +
-              "  %t6 = insertvalue { ptr, ptr } undef, ptr @sysl.vt.buf, 0\n" +
-              "  %t7 = insertvalue { ptr, ptr } %t6, ptr %t5, 1\n" +
-              "  call void @Pt.display(%struct.Pt %t1, { ptr, ptr } %t7, %struct.sysl\u{24}FormatSpec %t4)\n" +
-              "  %t8 = call { ptr, ptr, i64 } @sysl.w.buf.finish(ptr %t5)\n" +
-              "  call void @llvm.lifetime.end.p0(i64 -1, ptr %t5)\n" +
-              "  ret { ptr, ptr, i64 } %t8\n" +
+              "  %t2 = call { ptr, ptr, i64 } @sysl$to$20string.Pt(%struct.Pt %t1)\n" +
+              "  ret { ptr, ptr, i64 } %t2\n" +
               "}\n")
+    ts_one_buffer(str_lowered(text, "sysl$to$20string.Pt"))
 end a_value_renders_into_a_zeroed_stack_slot
 
 @test("on failure a '?' returns at once with the error re-wrapped in this function's own result")

@@ -6,10 +6,10 @@ import sysl.fs.write_text
 import sysl.process.capture
 import sysl.text.Search
 
-// **A whole interpolation is written into one buffer and finished once** (`emit_str.sysl`'s
-// `gen_interp`): the literal pieces are appended as bytes, an integer and a `char` render straight
-// into the buffer, a `Display` or `Debug` hole writes itself into it, a nested interpolation's pieces
-// are this one's, and anything else is read as its string and appended. Up to 64 bytes the buffer is
+// **A whole interpolation is written into one buffer and finished once** (the library's builder,
+// `library/sysl/interp.sysl`): the literal pieces are appended as bytes, every hole renders straight
+// into the buffer, and a nested literal of the library's own is this one's pieces (`interp.sysl`'s
+// `flattened`). Up to 64 bytes the buffer is
 // the frame's scratch, and the interpolation costs the one string `finish` makes -- or nothing, where
 // that string is short; past 64 the buffer's heap storage is handed over as the string's own.
 //
@@ -180,17 +180,17 @@ private val ssx_h_program: string = ssx_h_heap + raw"""
 // block of its string -- the empty one too, which `from_bytes` makes with the form off; past 64 its
 // buffer is handed over as the string, so the 65-byte one and the 194-byte one take one block each
 // (the spill is rounded up to 256, so the `>` after the long hole fits), and the 1000-byte one a block
-// per growth of its buffer (192, 384, 768, 1536), each given back as the next replaces it. The `u128`
-// hole is read as a string of its own (one block) and pushes its interpolation past 64 (one more).
-// What the library's float and specifier renderers take is theirs: the floats' line counts those
-// alone, and `shown` its `%?` and `%5d`. The loop is one block per interpolation and three for the
-// concatenation it is compared with; the closure two strings; the `async` line three strings and
-// three tasks.
+// per growth of its buffer (192, 384, 768, 1536), each given back as the next replaces it. Every hole
+// renders into the one buffer, the `u128` and both floats included, so each of those lines is the
+// one block of its string. What the library's specifier renderers take is theirs: `shown` counts its
+// `%?` and `%5d`. A nested literal is the outer one's pieces, so `<[1x(y)]>` is one block too. The
+// loop is one block per interpolation and three for the concatenation it is compared with; the
+// closure two strings; the `async` line three strings and three tasks.
 private val ssx_h_expected_off: string =
     "len 0 0 1\nlen 15 15 1 abcdefgh1234567\nlen 16 16 1 abcdefgh12345678\nlen 64 64 1 true\n" +
     "len 65 65 1 true\nlen 1000 1000 4 true\n" +
-    "<-9223372036854775808|18446744073709551615|-5|255|1267650600228229401496703205376> 2\n" +
-    "<2.5|0.1> 9\n<true|false|x|é|hi|> 1\nlong 194 1 true\n" +
+    "<-9223372036854775808|18446744073709551615|-5|255|1267650600228229401496703205376> 1\n" +
+    "<2.5|0.1> 1\n<true|false|x|é|hi|> 1\nlong 194 1 true\n" +
     "<nm|Point(x: 1, y: 2)|Point(x: 3, y: 4)|   42> 9\n<[1x(y)]> 1\nloop 100 400\n<5:q> <-6:q> 2\n" +
     "#1-a#+#2-a# 6\ntry true 197 true\nlive 0\n"
 
@@ -200,8 +200,8 @@ private val ssx_h_expected_off: string =
 private val ssx_h_expected_on: string =
     "len 0 0 0\nlen 15 15 0 abcdefgh1234567\nlen 16 16 1 abcdefgh12345678\nlen 64 64 1 true\n" +
     "len 65 65 1 true\nlen 1000 1000 4 true\n" +
-    "<-9223372036854775808|18446744073709551615|-5|255|1267650600228229401496703205376> 2\n" +
-    "<2.5|0.1> 6\n<true|false|x|é|hi|> 1\nlong 194 1 true\n" +
+    "<-9223372036854775808|18446744073709551615|-5|255|1267650600228229401496703205376> 1\n" +
+    "<2.5|0.1> 0\n<true|false|x|é|hi|> 1\nlong 194 1 true\n" +
     "<nm|Point(x: 1, y: 2)|Point(x: 3, y: 4)|   42> 1\n<[1x(y)]> 0\nloop 100 174\n<5:q> <-6:q> 0\n" +
     "#1-a#+#2-a# 3\ntry true 197 true\nlive 0\n"
 
@@ -248,23 +248,19 @@ private ssx_h_counts(flags: []const string, short: bool, want: string)
     assert(ran.0, ran.1)
     assert_eq(ran.1, want)
 
-// TODO: un-ignore when the library interpolator's allocation counts are re-measured and pinned
-// (the output is right; the counts are the compiler's old one-buffer lowering's, which is gone).
-@test("ssx_h: an interpolation of any length and every hole kind builds one buffer, form off", ignore: "old lowering's counts")
+@test("ssx_h: an interpolation of any length and every hole kind builds one buffer, form off")
 ssx_h_counts_off()
     if !ssx_h_ready() then return
 
     ssx_h_counts([], false, ssx_h_expected_off)
 
-// TODO: un-ignore when the library interpolator's allocation counts are re-measured and pinned.
-@test("ssx_h: an interpolation of any length and every hole kind builds one buffer, form on", ignore: "old lowering's counts")
+@test("ssx_h: an interpolation of any length and every hole kind builds one buffer, form on")
 ssx_h_counts_on()
     if !ssx_h_ready() then return
 
     ssx_h_counts([], true, ssx_h_expected_on)
 
-// TODO: un-ignore when the library interpolator's allocation counts are re-measured and pinned.
-@test("ssx_h: the one buffer counts the same at -O2, form off and on", ignore: "old lowering's counts")
+@test("ssx_h: the one buffer counts the same at -O2, form off and on")
 ssx_h_counts_optimized()
     if !ssx_h_ready() then return
 
@@ -303,17 +299,19 @@ ssx_h_panicking_hole()
         assert(!ran.1.contains("after"), ran.1)
 end ssx_h_panicking_hole
 
-// The text: one slot and one `finish` for a whole interpolation, its literal pieces and integer
-// holes appended in place, and no concatenation; a `?` in a hole keeps the join.
-// guards: an interpolation is one slot appending its pieces, joining nothing
-// TODO: un-ignore when this pins the library interpolator's lowering; it reads the compiler's old
-// one-slot text ('sysl.w.buf.int', a slot per interpolation), which no longer exists.
-@test("ssx_h: an interpolation lowers to one slot, appends its pieces and joins nothing", ignore: "old lowering's text")
+// The text: one builder started and one `finish` for a whole interpolation, its literal pieces and
+// holes calls on that builder, and no concatenation -- a nested literal of the library's own
+// included, whose pieces are the outer one's (`interp.sysl`'s `flattened`), and a `?` in a hole,
+// which leaves before the builder exists.
+// guards: an interpolation is one builder appending its pieces, joining nothing
+@test("ssx_h: an interpolation lowers to one builder, appends its pieces and joins nothing")
 ssx_h_one_slot_text()
     if !lbr_ready() then return
 
     val root = lbr_temp("sysl-ssxh-ir")
     val file = s"$root/main.sysl"
+    val start = "call void @sysl$FInterpolator.start("
+    val finish = "call { ptr, ptr, i64 } @sysl$Formatting.finish("
 
     write_text(file, "struct P\n    x: int\n\nimpl Display for P\n" +
         "    display(self, out: *Writer, spec: FormatSpec) = out.write(\"p\".bytes)\n\n" +
@@ -321,19 +319,24 @@ ssx_h_one_slot_text()
 
     val ir = lbr_text(file, [])
 
-    val slot = "{ ptr, i64, i64, [64 x i8] }"
-
-    assert_eq(ir.count_of(s" = alloca $slot\n"), 1)
-    assert_eq(ir.count_of("  store { ptr, i64, i64 } zeroinitializer, ptr "), 1)
-    assert_eq(ir.count_of("@sysl.w.buf.finish(ptr "), 1 + 1)
-    assert_eq(ir.count_of("call void @sysl.w.buf.put(ptr "), 2 + 1 + 1 + 1)
-    assert_eq(ir.count_of("call void @sysl.w.buf.int(ptr "), 1)
-    assert_eq(ir.count_of("call void @sysl.w.buf.char(ptr "), 1)
+    assert_eq(ir.count_of(start), 1)
+    assert_eq(ir.count_of(finish), 1)
+    assert_eq(ir.count_of("call void @sysl$Formatting.literal("), 2)
+    assert_eq(ir.count_of("call void @sysl$Formatting.hole."), 4)
     assert(!ir.contains("@sysl.str.concat("), ir)
-    assert(!ir.contains("call { ptr, ptr, i64 } @sysl.str.int("), ir)
-    assert(ir.contains("  %onheap = icmp ugt i64 %cap, 64\n"), ir)
-    assert(ir.contains("  %padded = add i64 %need, 63\n  %rounded = and i64 %padded, -64\n"), ir)
-    assert(ir.contains("  %base = getelementptr i8, ptr %buf, i64 %backhs\n"), ir)
+
+    // Nested three deep, with a specifier inside: still one builder and one finish.
+    write_text(file, "struct P\n    x: int\n\nimpl Display for P\n" +
+        "    display(self, out: *Writer, spec: FormatSpec) = out.write(\"p\".bytes)\n\n" +
+        "nest(p: P, n: int) -> string = f\"<${f\"[${n}${p}${s\"(${n})\"}${f\"${n}%03d\"}]\"}>\"\n\n" +
+        "main() = println(nest(P(1), 7))\n").unwrap()
+
+    val nested = lbr_text(file, [])
+
+    assert_eq(nested.count_of(start), 1)
+    assert_eq(nested.count_of(finish), 1)
+    assert(!nested.contains("@sysl$SInterpolator.start("), nested)
+    assert(!nested.contains("@sysl.str.concat("), nested)
 
     write_text(file, "pick(ok: bool) -> Result[string, int] = if ok then Ok(\"y\") else Err(7)\n\n" +
         "f(ok: bool) -> Result[string, int] = Ok(f\"a${pick(ok)?}b\")\n\nmain() = println(f(true).unwrap_or(\"\"))\n").unwrap()
@@ -342,9 +345,64 @@ ssx_h_one_slot_text()
 
     lbr_drop([root])
 
-    assert(joined.contains("@sysl.str.concat("), joined)
-    assert(!joined.contains("@sysl.w.buf.put("), joined)
+    assert_eq(joined.count_of(start), 1)
+    assert(!joined.contains("@sysl.str.concat("), joined)
 end ssx_h_one_slot_text
+
+// **What is read into one buffer is the same text, dropped at the same point**: a nested literal
+// whose holes are a borrowed value with a printing `Drop`, a temporary one, and one read after the
+// interpolation. A drop too early shows in the order the lines come out; the value read after shows
+// a freed one. Under the library's `s` inside `f` and the reverse, and a user interpolator inside the
+// library's, which is left as a value.
+@test("ssx_h: a nested literal's holes are dropped where the unnested ones are, and read after")
+ssx_h_nested_drop_order()
+    if !ssx_h_ready() then return
+
+    val program = ssx_h_heap + raw"""
+        struct Loud
+            n: int
+
+        impl Drop for Loud
+            drop(self) = println(f"drop ${self.n}")
+
+        impl Display for Loud
+            display(self, out: *Writer, spec: FormatSpec) = out.write(f"L${self.n}".bytes)
+
+        struct Up
+        end Up
+
+        impl Interpolator for Up
+            type Builder = Rendering
+
+            start(self, literal_bytes: usize, holes: usize) -> Rendering = s.start(literal_bytes, holes)
+
+            whole(self, text: string) -> string = text
+
+        val up = Up()
+
+        main()
+            val a = Loud(1)
+            val one = f"<${s"[${a}|${Loud(2)}]"}|${f"${3}%02d"}>"
+
+            println(one)
+            println(a.n, a)
+
+            val two = s"<${f"[${a}${Loud(4)}]"}>"
+
+            println(two)
+
+            val three = f"<${up"[${a}]"}>"
+
+            println(three, a.n)
+        """
+
+    for short in [false, true]
+        val ran = ssx_h_run(program, [], short)
+
+        assert(ran.0, ran.1)
+        assert_eq(ran.1, "drop 2\n<[L1|L2]|03>\n1 L1\ndrop 4\n<[L1L4]>\n<[L1]> 1\ndrop 1\n")
+    end for
+end ssx_h_nested_drop_order
 
 // guards: str_builder never reaches the rendering buffer
 @test("ssx_h: str_builder never reaches the rendering buffer")

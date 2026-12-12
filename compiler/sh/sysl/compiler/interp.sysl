@@ -30,6 +30,27 @@ import sysl.text.{StrBuilder, str_builder}
 // `hole_spec` points at what the reader wrote there; the rest is positioned at the literal.
 interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes: Buf[InterpHole],
             expected: Option[Type]) -> TExpr
+    val pins = cx.prefix_pins.len()
+    val found = interp_prefix(cx, span, written, false)
+
+    if found.refused.is_some() then return found.refused.unwrap()
+
+    val made = interp_built(cx, span, found.callee, found.head, parts, holes, expected)
+
+    cx.prefix_pins.truncate(pins)
+    made
+end interp_expr
+
+// The prefix a literal calls, found: the expression and its type, or the refusal of a prefix that
+// is no interpolator. The pins it settles are left for the caller to drop.
+private struct PrefixFound
+    callee: Expr
+    head: Type
+    refused: Option[TExpr]
+
+// `quiet` asks only whether the prefix resolves, telling nothing: a nested literal's prefix is asked
+// so (`nested_pieces`), and its own reading tells whatever is wrong with it.
+private interp_prefix(cx: &Analyzer, span: Span, written: Expr, quiet: bool) -> PrefixFound
     val name = interp_name(written)
     val wanted = plain_bound(library_key("Interpolator"), buf())
     val pins = cx.prefix_pins.len()
@@ -102,28 +123,32 @@ interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes:
         discard_trial(cx, tried)
 
         if head == Unknown || !satisfies(cx.an, wanted, head)
-            if holder.is_some()
-                return cx.err(span, s"'${name}' here is ${holder.unwrap()}, not an interpolator, " +
-                              s"and no interpolator '${name}' is in scope — '${name}\"…\"' needs a " +
-                              "value whose type implements 'Interpolator'")
+            if quiet then return PrefixFound(callee, head, Some(bad_expr(span)))
 
-            return cx.err(span, s"no interpolator '${name}' is in scope — '${name}\"…\"' calls the " +
-                          s"value named '${name}', whose type implements 'Interpolator'")
+            if holder.is_some()
+                return PrefixFound(callee, head, Some(cx.err(span,
+                    s"'${name}' here is ${holder.unwrap()}, not an interpolator, " +
+                    s"and no interpolator '${name}' is in scope — '${name}\"…\"' needs a " +
+                    "value whose type implements 'Interpolator'")))
+
+            return PrefixFound(callee, head, Some(cx.err(span,
+                s"no interpolator '${name}' is in scope — '${name}\"…\"' calls the " +
+                s"value named '${name}', whose type implements 'Interpolator'")))
         end if
 
         callee = library
     end if
 
     if head != Unknown && !satisfies(cx.an, wanted, head)
-        return cx.err(span, s"'${name}' here is a value of type '${type_show(head)}', not an " +
-                      s"interpolator — '${name}\"…\"' needs a value whose type implements " +
-                      "'Interpolator'")
+        if quiet then return PrefixFound(callee, head, Some(bad_expr(span)))
 
-    val made = interp_built(cx, span, callee, head, parts, holes, expected)
+        return PrefixFound(callee, head, Some(cx.err(span,
+            s"'${name}' here is a value of type '${type_show(head)}', not an " +
+            s"interpolator — '${name}\"…\"' needs a value whose type implements 'Interpolator'")))
+    end if
 
-    cx.prefix_pins.truncate(pins)
-    made
-end interp_expr
+    PrefixFound(callee, head, None)
+end interp_prefix
 
 // Whether the innermost local of that name is an interpolator -- what a closure or a nested function
 // captures for a prefix its own body binds as something else (`closure.sysl`'s `captures_where`).
@@ -143,12 +168,10 @@ private hidden_qualifier(cx: &Analyzer, written: Expr) -> Option[string] = *writ
 // The literal as calls on the builder of a prefix already found, whose type is `head`.
 private interp_built(cx: &Analyzer, span: Span, callee: Expr, head: Type, parts: Buf[string],
                      holes: Buf[InterpHole], expected: Option[Type]) -> TExpr
-    val builder = if head == Unknown then None else assoc_type_opt(cx.an, head, "Builder")
-    val specs = builder match
-        Some(b) -> satisfies(cx.an, plain_bound(library_key("SpecBuilding"), buf()), b)
-        None -> false
+    val specs = head != Unknown && builds_specs(cx, head)
 
-    val pieces = interp_pieces(parts, holes, specs)
+    val read = interp_pieces(parts, holes, specs)
+    val pieces = if library_interpolator(head) then flattened(cx, read, specs) else read
 
     if pieces.holes == 0
         var text: Buf[Expr] = buf()
@@ -314,6 +337,95 @@ private interp_pieces(parts: Buf[string], holes: Buf[InterpHole], specs: bool) -
 
     flush_text(&items, &text, &bytes)
     InterpPieces(items, count, bytes)
+
+// **A nested literal of the library's own is this one's pieces**, so an interpolation is one buffer
+// however deep its literals nest: `s"<${s"[${n}]"}>"` appends `<`, `[`, the number, `]` and `>` to
+// the one buffer `s"<…>"` started, where reading the inner literal as a value would build a buffer
+// and a string of its own only to copy its bytes into the outer one. It is the same text: the
+// library's `s` and `f` render a hole alike, and a string hole writes its bytes as they are. Only a
+// literal of the library's `s` or `f` inside one of theirs is read so -- any other builder may make
+// anything of its pieces -- and only in a plain hole; one with a specifier inside an `s` is left
+// whole, as `s` takes no specifier. The inner holes are bound where the inner literal stood, in the
+// order written.
+private flattened(cx: &Analyzer, pieces: InterpPieces, specs: bool) -> InterpPieces
+    var items: Buf[InterpItem] = buf()
+    var holes: usize = 0
+    var bytes: usize = 0
+
+    for item in pieces.items
+        val inner = nested_pieces(cx, item, specs)
+
+        if inner.is_some()
+            val more = flattened(cx, inner.unwrap(), specs)
+
+            for piece in more.items
+                put_item(&items, piece)
+
+            holes += more.holes
+            bytes += more.literal_bytes
+        else
+            put_item(&items, item)
+
+            if item.hole.is_some() then holes += 1 else bytes += item.text.bytes.len
+    end for
+
+    InterpPieces(items, holes, bytes)
+end flattened
+
+// The pieces of a plain hole that holds a literal of the library's own interpolator, read with that
+// interpolator's specifiers; none for any other piece.
+private nested_pieces(cx: &Analyzer, item: InterpItem, specs: bool) -> Option[InterpPieces]
+    if item.hole.is_none() || item.hole.unwrap().spec != "" then return None
+
+    val value = item.hole.unwrap().value
+
+    *value.kind match
+        Interp(callee, parts, holes) ->
+            if !(*callee.kind is Ident(_)) then return None
+
+            val pins = cx.prefix_pins.len()
+            val found = interp_prefix(cx, value.span, callee, true)
+
+            cx.prefix_pins.truncate(pins)
+
+            if found.refused.is_some() || !library_interpolator(found.head) then return None
+
+            val inner = interp_pieces(parts, holes, builds_specs(cx, found.head))
+
+            if !specs
+                for piece in inner.items
+                    if piece.hole.is_some() && piece.hole.unwrap().spec != "" then return None
+
+            Some(inner)
+        _ -> None
+end nested_pieces
+
+// Whether a prefix is the library's own `s` or `f`.
+private library_interpolator(head: Type) -> bool
+    val key = owner_key(head)
+
+    key == library_key("SInterpolator") || key == library_key("FInterpolator")
+
+// Whether the builder of a prefix of type `head` takes specifiers.
+private builds_specs(cx: &Analyzer, head: Type) -> bool =
+    assoc_type_opt(cx.an, head, "Builder") match
+        Some(b) -> satisfies(cx.an, plain_bound(library_key("SpecBuilding"), buf()), b)
+        None -> false
+
+// One piece more, a run of text joined to the run before it.
+private put_item(items: *Buf[InterpItem], item: InterpItem)
+    val n = items.len()
+
+    if item.hole.is_none() && n > 0 && items[n - 1].hole.is_none()
+        val joined = items[n - 1].text + item.text
+
+        items.truncate(n - 1)
+        items.push(InterpItem(joined, None))
+        return
+    end if
+
+    items.push(item)
+end put_item
 
 private flush_text(items: *Buf[InterpItem], text: *StrBuilder, bytes: *usize)
     val run = text.finish()
