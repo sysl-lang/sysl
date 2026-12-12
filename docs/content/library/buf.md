@@ -949,7 +949,7 @@ struct Loud
 
 impl Drop for Loud
     drop(self)
-        println(s"drop $(self.n)")
+        println(s"drop ${self.n}")
 
 var b: Buf[&Loud] = buf()
 
@@ -971,9 +971,12 @@ drop 3
 drop 9
 2
 [170, 170, 170, 0, 0]
+drop 0
+drop 1
 ```
 
-The shrink drops the two cut elements; `Loud(9)`, never kept, is given up after the call.
+The shrink drops the two cut elements; `Loud(9)`, never kept, is given up after the call, and the
+two survivors go when `b` does, at the end of the program.
 
 ### Filling the spare room
 

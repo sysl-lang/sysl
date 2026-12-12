@@ -769,8 +769,11 @@ var storage: [16]u8 = [0; 16]
 println(usize(align_up(&storage[0], 3)))
 ```
 
-```output trap
+```output panic
+panic: align_up: the alignment must be a power of two (main.sysl:5)
 ```
+
+The panic names the caller's line, not the library's.
 
 ### Aligning an offset
 
