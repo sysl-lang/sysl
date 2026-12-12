@@ -1,6 +1,8 @@
 module sysl.slices
 @no_alloc
 
+import sysl.math.Bits
+import sysl.math.is_power_of_two
 import sysl.raw.ptr_cast
 import sysl.sys.sysl_memmove
 import sysl.vectors
@@ -18,7 +20,9 @@ import sysl.vectors
  * **Nothing here allocates and nothing here needs a capability.** The module is reachable from a
  * freestanding target, which is deliberate and is what keeps it usable by a C binding: `as_ptr` is
  * the first thing a binding reaches for, and acquiring an allocator by asking for it would be a poor
- * trade. Sorting is in `sort.sysl` beside this file and holds to the same rule.
+ * trade. Sorting is in `sort.sysl` beside this file and holds to the same rule, and so do
+ * `median_sorted` and `percentile_sorted` in `stats.sysl`. The forms of an algorithm here that must
+ * allocate -- a sorted copy, a median of a slice in any order -- are in `sysl.buf`.
  *
  * **The byte `copy` reaches libc, and it is gated on the target rather than reaching it everywhere.**
  * A bare board is linked `-nostdlib` and has no `memmove` to call, so a hosted target hands the move
@@ -76,14 +80,42 @@ as_mut_ptr[T](xs: []T) -> *T = if xs.len == 0 then null else &xs[0]
  * on storage that happens to be aligned already -- the common case on a 64-bit machine, and the one
  * that hides a missing call until the day it does not.
  *
- * **`alignment` must be a power of two and nothing checks it.** The mask this is computed with means
- * something only for a power of two; any other value silently answers an address that is not aligned
- * to anything. It is the caller's to get right, exactly as it is in C.
+ * **`alignment` must be a power of two, and a debug build traps on one that is not.** The mask this
+ * is computed with means something only for a power of two; any other value answers an address that
+ * is not aligned to anything, which is what a release build does, exactly as C would. Zero is not a
+ * power of two.
  */
+@track_caller
 align_up[T](p: *T, alignment: usize) -> *T
+#if debug
+    assert(is_power_of_two(alignment), "align_up: the alignment must be a power of two")
+#endif
     val mask = alignment - 1
 
     ptr_cast((usize(p) + mask) & ~mask)
+
+/** The first multiple of `alignment` at or above `x`: `align_up(13u64, 8)` is `16`.
+ *
+ * **The integer form of the pointer `align_up` above**, for an offset rather than an address -- a
+ * field's place in a layout being computed, a section's start in an image being written, a length
+ * rounded up to a block. It is one overload set with the pointer form, so one import brings both, and
+ * the argument says which is meant. `alignment` is the value's own type, so a literal takes it.
+ *
+ * **`alignment` must be a power of two, and a debug build traps on one that is not**, as the pointer
+ * form does. **An answer past the top of `T` traps in a debug build** -- the sum the mask is applied to
+ * is ordinary checked `+` -- and wraps in a release one, where `align_up(u8(250), 8)` would be `0`.
+ * A value already aligned is answered unchanged, `0` included.
+ *
+ * Meant for the unsigned widths; at a signed one a non-negative value answers the same way.
+ */
+@track_caller
+align_up[T: Integer + Bits + BitAnd + Not](x: T, alignment: T) -> T
+#if debug
+    assert(is_power_of_two(alignment), "align_up: the alignment must be a power of two")
+#endif
+    val mask = alignment - 1
+
+    (x + mask) & ~mask
 
 /** Whether an address is already a multiple of `alignment`.
  *
@@ -93,6 +125,13 @@ align_up[T](p: *T, alignment: usize) -> *T
  * answers a real question about divisibility rather than nonsense.
  */
 is_aligned[T](p: *T, alignment: usize) -> bool = usize(p) % alignment == 0
+
+/** Whether `x` is already a multiple of `alignment` -- the integer form's question, asked on its own.
+ *
+ * A remainder like the pointer form, so it answers a real divisibility question at any non-zero
+ * `alignment`; a zero one traps, as `%` does.
+ */
+is_aligned[T: Integer](x: T, alignment: T) -> bool = x % alignment == 0
 
 /** As much of `src` as fits in `dst`, copied element by element, answering how much moved.
  *

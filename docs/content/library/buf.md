@@ -637,10 +637,13 @@ questions asked by a predicate rather than by a value, which [`sysl.seq`](/libra
 ## Sorting and removing repeats
 
 [`sysl.slices`](/library/slices/) sorts in place and never allocates, so its stable sort asks the
-caller for scratch. A buffer already has an allocator, so three forms bring their own storage:
+caller for scratch. A buffer already has an allocator, so these forms bring their own storage:
 
 - `b.sort_stable()` puts the elements in order, keeping equal ones in the order they had. It
   merges through a copy of the buffer, made for the call and given up after it.
+- `b.sort_stable_by(lt)` and `b.sort_stable_by_key(key)` do the same in the order a closure gives,
+  so they ask nothing of the element type: `lt` is a strict "comes before", and `key` is worked out
+  at each comparison.
 - `b.dedup()` keeps the first of each run of equal neighbours and **truncates** to what is left,
   dropping the elements it took out. On a sorted buffer that leaves each value once.
 - `sorted(xs)` answers a stably sorted copy of a slice in storage of its own, and leaves `xs` as it
@@ -661,16 +664,98 @@ println(b)
 val xs = [(2, "b"), (1, "a"), (2, "a")]
 
 println(sorted(xs), xs)
+
+var words: Buf[string] = buf()
+
+for w in ["pear", "fig", "plum", "kiwi"] do words.push(w)
+
+words.sort_stable_by_key(w -> w.len)
+println(words)
+words.sort_stable_by((a, b) -> a.len > b.len)
+println(words)
 ```
 
 ```output
 [1, 1, 2, 3, 3]
 [1, 2, 3]
 [(1, a), (2, a), (2, b)] [(2, b), (1, a), (2, a)]
+[fig, pear, plum, kiwi]
+[pear, plum, kiwi, fig]
 ```
 
-`sort_stable` and `sorted` need `<` on the element type and `dedup` needs `==`. For the unstable
-sort, and for the forms that take an order or a key, use the slice functions over `b.view_mut()`.
+`sort_stable` and `sorted` need `<` on the element type and `dedup` needs `==`; the `_by` forms
+need neither. For the unstable sort, use the slice functions over `b.view_mut()`.
+
+## The median and the percentiles of a slice in any order
+
+`median(xs)` answers the middle element of a slice and `percentile(xs, p)` its `p`th percentile, each
+`None` for an empty slice. **The answer is always an element of the slice**: nothing is averaged and
+nothing is interpolated, so both ask only for `Ord` and work for an integer, a string or a record
+with no rounding question. The median of an even count is the **lower** of the two middle elements.
+A percentile is the **nearest-rank** one — the element at rank `ceil(p / 100 · n)`, counting from 1 —
+so `0` is the least element, `100` the greatest, and `percentile(xs, 50)` is `median(xs)`:
+
+```sysl
+import sysl.buf.{median, percentile}
+
+val xs = [40, 10, 30, 20]
+
+println(median(xs), percentile(xs, 50))
+println(percentile(xs, 0), percentile(xs, 25), percentile(xs, 26), percentile(xs, 100))
+println(median(["pear", "apple", "fig"]), median(xs[..<0]))
+println(xs)
+```
+
+```output
+Some(20) Some(20)
+Some(10) Some(10) Some(20) Some(40)
+Some(fig) None
+[40, 10, 30, 20]
+```
+
+**The slice is left as it was**, as the last line shows. Each call sorts a copy, which is one
+allocation of the slice's size, given back before the call answers — these are to
+[`median_sorted` and `percentile_sorted`](/library/slices/#the-median-and-the-percentiles) what
+`sorted` is to the sorts there. A slice already in order wants those: they are one subscript each
+and allocate nothing, and one sort followed by `percentile_sorted` for each is the cheaper way to
+several percentiles of one slice.
+
+`p` must be within `0..100`. A debug build stops on one that is not — a NaN included — with
+`panic: percentile: p must be within 0..100` and the place of the call; a release build holds the
+rank within the slice instead:
+
+```sysl
+import sysl.buf.percentile
+
+println(percentile([1, 2, 3], 101))
+```
+
+```output panic
+panic: percentile: p must be within 0..100 (main.sysl:3)
+```
+
+**A float is not `Ord`**, because a NaN is unordered with everything, so a float slice takes the
+`_by` form with the order it means. `total_lt` is IEEE totalOrder, under which every value has a
+place: a negative NaN before everything, a positive one after, and `-0.0` before `0.0`. The copy is
+not sorted stably, so where the order holds several elements equal, which of them is answered is not
+promised.
+
+```sysl
+import sysl.buf.{median_by, percentile_by}
+
+val readings = [2.5, real.nan(), -1.0, 0.5, 7.0]
+
+println(median_by(readings, (a, b) -> a.total_lt(b)))
+println(percentile_by(readings, 100, (a, b) -> a.total_lt(b)))
+```
+
+```output
+Some(2.5)
+Some(NaN)
+```
+
+A `[]Total[real]` ([`sysl.cmp`](/library/cmp/)) is `Ord` by that same order, and takes the plain
+forms.
 
 ## How a push is seen follows from how the `Buf` is held
 
@@ -919,6 +1004,51 @@ println(cells[0].n, cells[1].n, cells[2].n)
 
 A buffer of separate objects is a loop that makes one per element.
 
+### Resizing to a length
+
+`b.resize(n, value)` is the same for a buffer that already exists — Rust's `Vec::resize`, C++'s
+`vector::resize(n, value)`. Below `len()` it cuts the tail exactly as `truncate(n)` does, so each
+element cut is given up and a destructor runs for it; above, it reserves once and appends copies of
+`value`; at `len()` it does nothing. `try_resize` answers `AllocError` where growing needed storage
+the heap refused, with the buffer as it was.
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Loud
+    n: int
+
+impl Drop for Loud
+    drop(self)
+        println(s"drop ${self.n}")
+
+var b: Buf[&Loud] = buf()
+
+for i in 0..<4 do b.push(Loud(i))
+
+b.resize(2, Loud(9))
+println(b.len())
+
+var bytes: Buf[u8] = buf()
+
+bytes.resize(3, 0xAA)
+bytes.resize(5, 0)
+println(bytes)
+```
+
+```output
+drop 2
+drop 3
+drop 9
+2
+[170, 170, 170, 0, 0]
+drop 0
+drop 1
+```
+
+The shrink drops the two cut elements; `Loud(9)`, never kept, is given up after the call, and the
+two survivors go when `b` does, at the end of the program.
+
 ### Filling the spare room
 
 A buffer can be filled by something other than `push` — a C function handed an address, a
@@ -1031,6 +1161,7 @@ fallible twin that answers `Result[_, AllocError]` instead — the type is `sysl
 | `extend(xs)` | `try_extend(xs)` |
 | `insert(i, v)` | `try_insert(i, v)` |
 | `reserve(more)` | `try_reserve(more)` |
+| `resize(n, value)` | `try_resize(n, value)` |
 | `copy()` | `try_copy()` |
 | `buf()`, `buffer()` | `try_buf()` |
 | `buf_with_capacity(n, fill)` | `try_buf_with_capacity(n, fill)` |

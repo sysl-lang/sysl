@@ -277,7 +277,7 @@ private ident_pattern(cx: &Analyzer, span: Span, written: string, ty: Type) -> T
     // -- and letting the name bind instead is precisely the trap this order is written to avoid.
     val vk = visible_value_key(cx, cx.an.tables.vals, written)
 
-    if vk.is_some()
+    if vk.is_some() && !seen_only_by_auto_import(cx, written, vk.unwrap())
         val kind = if is_writable_key(cx, vk.unwrap()) then "var" else "val"
 
         cx.fault(span, s"'$written' is a '$kind', which is read while the program runs, so a bare " +
@@ -327,6 +327,24 @@ private visible_value_key(cx: &Analyzer, from: &Table[ValueDecl], written: strin
 
     None
 end visible_value_key
+
+// **Whether the one thing showing the file a bare name's `val` is the auto-import every file gets.**
+// Such a name is free for a pattern to bind (`reference/patterns.md`): a user name beats a library
+// name, and a program that never asked for the standard module's `sink` cannot be read as meaning
+// it. A `val` of the file's own module, or one the file imported -- by name, or by a wildcard it
+// wrote itself, which `gather_imports` adds beside the auto-import's -- is still refused.
+private seen_only_by_auto_import(cx: &Analyzer, written: string, key: string) -> bool
+    if written != last_segment(written) || cx.scope.module_name == AutoImportedModule then return false
+    if key != module_qualify(AutoImportedModule, written) then return false
+    if cx.scope.imports.name_key(written).is_some() then return false
+
+    var offers = 0
+
+    for m in cx.scope.imports.wildcards
+        if m == AutoImportedModule then offers += 1
+
+    offers <= 1
+end seen_only_by_auto_import
 
 // The declaration of a constant, `val`, `var` or `extern` variable that a name reaches but the file
 // may not see.

@@ -1,6 +1,6 @@
 ---
 title: The slices module
-summary: "`sysl.slices` — the operations over a built-in slice: searching, comparing, reversing, a copy that is right where the two slices overlap, two sorts that neither of them allocates, a binary search that answers where a missing value belongs, a sum and a dot product whose float order is the back end's, a zeroize the optimizer may not remove, and the pointer a C binding hands across."
+summary: "`sysl.slices` — the operations over a built-in slice: searching, comparing, reversing, a copy that is right where the two slices overlap, two sorts that neither of them allocates, a binary search that answers where a missing value belongs, a median and percentiles that are always an element of the slice, a sum and a dot product whose float order is the back end's, a zeroize the optimizer may not remove, and the pointer a C binding hands across."
 weight: 55
 ---
 
@@ -662,6 +662,44 @@ Some((1, b)) Some((3, c))
 None
 ```
 
+## The median and the percentiles
+
+Of a slice that is already in order, `median_sorted(xs)` answers the middle element and
+`percentile_sorted(xs, p)` the `p`th percentile, each `None` for an empty slice. **The answer is
+always an element of the slice**: nothing is averaged and nothing is interpolated, so neither asks
+anything of the element type, and an integer has no rounding question. The median of an even count
+is the **lower** of the two middle elements. A percentile is the **nearest-rank** one — the element
+at rank `ceil(p / 100 · n)`, counting from 1 — so `0` is the first element, `100` the last, and
+`percentile_sorted(xs, 50)` is `median_sorted(xs)`. Each is one subscript, allocates nothing, and is
+what a target with no allocator calls:
+
+```sysl
+import sysl.slices.{sort, median_sorted, percentile_sorted}
+
+var latencies = [31, 12, 250, 18, 22, 15, 19, 14, 90, 17]
+
+sort(latencies)
+println(median_sorted(latencies), percentile_sorted(latencies, 90), percentile_sorted(latencies, 99))
+println(percentile_sorted(latencies, 0), percentile_sorted(latencies, 10), percentile_sorted(latencies, 11))
+println(median_sorted(latencies[..<0]))
+```
+
+```output
+Some(18) Some(90) Some(250)
+Some(12) Some(12) Some(14)
+None
+```
+
+Nothing checks that the slice is in order; the answer for an unsorted one is merely whichever
+element is at that place. `p` must be within `0..100`, and a debug build stops on one that is not —
+a NaN included — with `panic: percentile: p must be within 0..100` and the place of the call; a
+release build holds the rank within the slice instead.
+
+**The forms that take a slice in any order** — `median`, `percentile`, `median_by`,
+`percentile_by` — sort a copy and leave the slice as it was, which takes an allocator, so they are
+in [`sysl.buf`](/library/buf/#the-median-and-the-percentiles-of-a-slice-in-any-order) beside
+`sorted`.
+
 ## Adding a slice up
 
 `sum` adds every element, starting from the type's zero, and `dot` adds the products of the elements
@@ -757,6 +795,53 @@ asks for what the type wants rather than repeating a number.
 aligned already, which is what makes a missing call so easy to ship: it works until the day the
 storage does not start on a boundary.
 
-**`alignment` must be a power of two and nothing checks it.** The arithmetic is a mask, and a mask
-means something only for a power of two — any other value quietly answers an address that is aligned
-to nothing. It is the caller's to get right, exactly as it is in C.
+**`alignment` must be a power of two, and a debug build traps on one that is not.** The arithmetic
+is a mask, and a mask means something only for a power of two — in a release build any other value
+quietly answers an address that is aligned to nothing, exactly as it would in C.
+
+```sysl
+import sysl.slices.align_up
+
+var storage: [16]u8 = [0; 16]
+
+println(usize(align_up(&storage[0], 3)))
+```
+
+```output panic
+panic: align_up: the alignment must be a power of two (main.sysl:5)
+```
+
+The panic names the caller's line, not the library's.
+
+### Aligning an offset
+
+The same two take an integer of any width, for an offset rather than an address — a field's place in
+a layout, a section's start in an image, a length rounded up to a block. They are one overload set
+with the pointer forms, so the one import brings both, and the alignment is the value's own type:
+
+```sysl
+import sysl.slices.{align_up, is_aligned}
+
+println(align_up(13u64, 8), align_up(16u64, 8), align_up(0u64, 8))
+println(align_up(u8(13), 4), align_up(u12(4000), 64))
+println(is_aligned(4096u32, 4096), is_aligned(13u32, 8))
+```
+
+```output
+16 16 0
+16 4032
+true false
+```
+
+The alignment must be a power of two here too, and a debug build traps on one that is not. **An
+answer past the top of the type traps in a debug build**, because the sum the mask is applied to is
+ordinary checked `+`; a release build wraps, so `align_up(u8(250), 8)` is `0` there.
+
+```sysl
+import sysl.slices.align_up
+
+println(align_up(u8(250), 8))
+```
+
+```output trap
+```
