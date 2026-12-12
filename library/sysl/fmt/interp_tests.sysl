@@ -1,0 +1,219 @@
+module sysl.fmt
+@tests
+
+// The interpolators as a program's `s"…"` and `f"…"` reach them, written out by hand: `start`, each
+// piece in order, `finish`. Every expected text is written out, and the cells that have a second
+// spelling compare against it too.
+
+struct IpPoint
+    x: int
+
+impl Display for IpPoint
+    display(self, out: *Writer, fmt: FormatSpec) = out.write(s"P${self.x}".bytes)
+
+struct IpPlain
+    y: int
+
+// One hole under one specifier, alone in an `f`.
+private ip_one[const Spec: string, T](x: T, width: int, prec: int) -> string
+    var b = f.start(0, 1)
+    b.hole_spec[Spec, T](x, width, prec)
+    b.finish()
+
+// One plain hole, alone in an `s`.
+private ip_plain[T](x: T) -> string
+    var b = sysl.s.start(0, 1)
+    b.hole(x)
+    b.finish()
+
+// -- `s` ------------------------------------------------------------------------------------------
+
+@test("an 's' renders each kind of hole as 'println' does")
+ip_s_holes()
+    assert_eq(ip_plain(-42), "-42")
+    assert_eq(ip_plain("alice"), "alice")
+    assert_eq(ip_plain(2.5), "2.5")
+    assert_eq(ip_plain('é'), "é")
+    assert_eq(ip_plain(true), "true")
+    assert_eq(ip_plain(u8(255)), "255")
+    assert_eq(ip_plain(i128(-5)), "-5")
+    assert_eq(ip_plain(IpPoint(3)), "P3")
+    assert_eq(ip_plain(IpPlain(9)), "IpPlain(y: 9)")
+    assert_eq(ip_plain(q15(0.25)), "0.25")
+end ip_s_holes
+
+@test("the pieces of an 's' land in the order written")
+ip_s_pieces()
+    var b = sysl.s.start(6, 2)
+    b.literal("id=")
+    b.hole(7)
+    b.literal(" n=")
+    b.hole("bo")
+    assert_eq(b.finish(), "id=7 n=bo")
+
+@test("an 's' with no holes is the literal itself, and an empty one is empty")
+ip_s_whole()
+    assert_eq(sysl.s.whole("abc"), "abc")
+    assert_eq(sysl.s.whole(""), "")
+
+    var b = sysl.s.start(0, 0)
+    b.literal("")
+    assert_eq(b.finish(), "")
+
+@test("an 's' longer than its scratch moves to the heap and keeps every byte")
+ip_s_past_the_scratch()
+    var b = sysl.s.start(0, 0)
+
+    for i in 0..<40
+        b.literal("0123456789")
+
+    val text = b.finish()
+
+    assert_eq(text.len, 400)
+    assert_eq(text[0..<10], "0123456789")
+    assert_eq(text[390..<400], "0123456789")
+
+    // Exactly the scratch, and one byte past it.
+    var edge = sysl.s.start(0, 0)
+
+    for i in 0..<64
+        edge.literal("x")
+
+    edge.literal("y")
+
+    val at_edge = edge.finish()
+
+    assert_eq(at_edge.len, 65)
+    assert_eq(at_edge[63..<65], "xy")
+end ip_s_past_the_scratch
+
+// The runtime's buffer is three words and 64 bytes of scratch, and the library's struct is that
+// buffer, so its size and where its scratch starts are the runtime's.
+@test("a 'Rendering' is laid out as the runtime's buffer is")
+ip_rendering_layout()
+    var r = sysl.s.start(0, 0)
+    val word = sizeof(usize)
+
+    assert_eq(sizeof(Rendering), 3 * word + 64)
+    assert_eq(usize(&r.bytes), usize(&r))
+    assert_eq(usize(&r.len) - usize(&r), word)
+    assert_eq(usize(&r.cap) - usize(&r), 2 * word)
+    assert_eq(usize(&r.scratch) - usize(&r), 3 * word)
+    assert_eq(r.len, 0)
+    assert_eq(r.cap, 0)
+    assert_eq(r.finish(), "")
+end ip_rendering_layout
+
+// -- `f`: each arm of `format_hole` ---------------------------------------------------------------
+
+@test("an integer conversion renders the number at the width of its type")
+ip_f_integers()
+    assert_eq(ip_one["%d", int](-42, 0, -1), "-42")
+    assert_eq(ip_one["%05d", int](42, 0, -1), "00042")
+    assert_eq(ip_one["%x", int](255, 0, -1), "ff")
+    assert_eq(ip_one["%x", int](-1, 0, -1), "ffffffff")
+    assert_eq(ip_one["%x", i8](-1, 0, -1), "ff")
+    assert_eq(ip_one["%x", i12](-1, 0, -1), "fff")
+    assert_eq(ip_one["%u", u64](u64::Max, 0, -1), "18446744073709551615")
+    assert_eq(ip_one["%d", i128](i128::Min, 0, -1), "-170141183460469231731687303715884105728")
+end ip_f_integers
+
+@test("a 'u128' above the largest 'i128' is not read as negative under '%d'")
+ip_f_u128()
+    assert_eq(ip_one["%d", u128](u128::Max, 0, -1), "340282366920938463463374607431768211455")
+    assert_eq(ip_one["%i", u128](u128::Max, 0, -1), "340282366920938463463374607431768211455")
+    assert_eq(ip_one["%u", u128](u128::Max, 0, -1), "340282366920938463463374607431768211455")
+    assert_eq(ip_one["%d", u128](7, 0, -1), "7")
+    assert_eq(ip_one["%45d", u128](u128::Max, 0, -1), "      340282366920938463463374607431768211455")
+
+@test("an integer wider than 128 bits renders at its own type")
+ip_f_wide_integers()
+    assert_eq(ip_one["%d", i256](i256(1) << 200, 0, -1),
+              "1606938044258990275541962092341162602522202993782792835301376")
+    assert_eq(ip_one["%d", i256](-(i256(1) << 200), 0, -1),
+              "-1606938044258990275541962092341162602522202993782792835301376")
+    assert_eq(ip_one["%x", u256](u256(1) << 130, 0, -1), "400000000000000000000000000000000")
+
+@test("a float conversion renders a float at its own width")
+ip_f_floats()
+    assert_eq(ip_one["%08.3f", real](3.14159, 0, -1), "0003.142")
+    assert_eq(ip_one["%.2f", f32](1.5, 0, -1), "1.50")
+    assert_eq(ip_one["%.3f", f128](2.25, 0, -1), "2.250")
+    assert_eq(ip_one["%e", real](1500.0, 0, -1), "1.500000e+03")
+    // An `f32` is rendered as the `f32` it is, not as the `real` nearest it.
+    assert_eq(ip_one["%.10f", f32](0.1, 0, -1), format_f32(0.1, "%.10f", 0, -1))
+
+@test("a fixed-point value is rendered from the integer it is stored as")
+ip_f_fixed()
+    assert_eq(ip_one["%.4f", q15](0.25, 0, -1), "0.2500")
+    assert_eq(ip_one["%.3f", q15](-0.5, 0, -1), "-0.500")
+    assert_eq(ip_one["%.2f", u16q8](1.5, 0, -1), "1.50")
+    assert_eq(ip_one["%.1f", i16q8](-7, 0, -1), "-7.0")
+    assert_eq(ip_one["%.6f", q31](q31::Small, 0, -1), format_fixed(1, 32, true, 31, "%.6f", 0, -1))
+
+// One unit of a format with 2000 fraction bits is far below the smallest `real`, so the count of
+// fraction bits has to come from the type and not from that unit read as a float.
+@test("a fixed-point format wider than 128 bits, and one with more fraction bits than a real has")
+ip_f_wide_fixed()
+    val one_and_half: i256q200 = 1.5
+
+    assert_eq(ip_one["%.3f", i256q200](one_and_half, 0, -1), "1.500")
+    assert_eq(ip_one["%.3e", i4096q2000](i4096q2000::Small, 0, -1),
+              format_fixed_wide(i4096(1), 2000, "%.3e", 0, -1))
+    assert(ip_one["%.3e", i4096q2000](i4096q2000::Small, 0, -1).ends_with("e-603"),
+           ip_one["%.3e", i4096q2000](i4096q2000::Small, 0, -1))
+
+    val three: i4096q2000 = 3
+
+    assert_eq(ip_one["%.2f", i4096q2000](three, 0, -1), "3.00")
+end ip_f_wide_fixed
+
+@test("'%s' over a string pads and cuts it; over anything else the value renders itself")
+ip_f_strings()
+    assert_eq(ip_one["%s", string]("ab", 0, -1), "ab")
+    assert_eq(ip_one["%6s", string]("ab", 0, -1), "    ab")
+    assert_eq(ip_one["%-6s", string]("ab", 0, -1), "ab    ")
+    assert_eq(ip_one["%.2s", string]("abc", 0, -1), "ab")
+    // A string that is not a literal, so nothing ends it but its length.
+    assert_eq(ip_one["%s", string]("a+b)))"[0..<3], 0, -1), "a+b")
+    assert_eq(ip_one["%s", IpPoint](IpPoint(3), 0, -1), "P3")
+    assert_eq(ip_one["%s", IpPlain](IpPlain(9), 0, -1), "IpPlain(y: 9)")
+
+@test("'%?' shows the value through its Debug")
+ip_f_debug()
+    assert_eq(ip_one["%?", string]("hi", 0, -1), "\"hi\"")
+    assert_eq(ip_one["%?", int](5, 0, -1), "5")
+    assert_eq(ip_one["%?", IpPlain](IpPlain(9), 0, -1), "IpPlain(y: 9)")
+
+@test("a '*' reads its width and its precision from the arguments")
+ip_f_stars()
+    assert_eq(ip_one["%*d", int](42, 5, -1), "   42")
+    assert_eq(ip_one["%-*d", int](42, 5, -1), "42   ")
+    assert_eq(ip_one["%.*f", real](2.5, 0, 1), "2.5")
+    assert_eq(ip_one["%*.*f", real](2.5, 8, 3), "   2.500")
+    assert_eq(ip_one["%*s", string]("ab", 4, -1), "  ab")
+
+@test("an 'f' mixes literal pieces, plain holes and holes with a specifier")
+ip_f_pieces()
+    var b = f.start(8, 3)
+    b.literal("x=")
+    b.hole_spec["%08.3f", real](3.14159, 0, -1)
+    b.literal(" n=")
+    b.hole("bo")
+    b.literal(" k=")
+    b.hole_spec["%x", int](255, 0, -1)
+    assert_eq(b.finish(), "x=0003.142 n=bo k=ff")
+    assert_eq(f.whole("abc"), "abc")
+
+@test("an 'f' longer than its scratch keeps every byte")
+ip_f_past_the_scratch()
+    var b = f.start(0, 30)
+
+    for i in 0..<30
+        b.hole_spec["%04d", int](i, 0, -1)
+
+    val text = b.finish()
+
+    assert_eq(text.len, 120)
+    assert_eq(text[0..<8], "00000001")
+    assert_eq(text[112..<120], "00280029")

@@ -1354,11 +1354,10 @@ end substituted
 // The type an `impl` is for, and where its members belong.
 impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, MemberHome)
     *block.for_type.kind match
-        NamedType(written, inner) ->
-            // The block's own parameter is nearer than any type of its name, so `impl[F: …] … for F`
-            // is for every `F` even where a struct `F` is in scope.
-            if inner.is_empty() && holds_string(block.tparams, written) then
-                return structural_target(a, scope, span, block, block.for_type)
+        NamedType(written, _) ->
+            // **The block's own parameter is the nearest binding of its name**, so a subject written
+            // with one is a blanket over it whatever type of that spelling is in scope.
+            if subject_param(block) then return structural_target(a, scope, span, block, block.for_type)
 
             val key = lookup_type_key(a, scope, written)
             val nom = if key.is_some() then implemented_nominal(a, key.unwrap()) else None
@@ -1377,8 +1376,8 @@ end impl_target
 // of subject whose arguments are the block's own parameters and nothing else.
 private names_generic_type(a: &Analysis, scope: Scope, block: ImplDecl) -> bool
     *block.for_type.kind match
-        NamedType(written, inner) ->
-            if inner.is_empty() && holds_string(block.tparams, written) then return false
+        NamedType(written, _) ->
+            if subject_param(block) then return false
 
             val key = lookup_type_key(a, scope, written)
             val nom = if key.is_some() then implemented_nominal(a, key.unwrap()) else None
@@ -1386,6 +1385,11 @@ private names_generic_type(a: &Analysis, scope: Scope, block: ImplDecl) -> bool
             nom.is_some() && !nom.unwrap().0.is_empty()
         _ -> false
 end names_generic_type
+
+// Whether the block's subject is one of its own type parameters, written bare.
+private subject_param(block: ImplDecl) -> bool = *block.for_type.kind match
+    NamedType(n, args) -> args.is_empty() && holds_string(block.tparams, n) && !has_binding(block.tvalues, n)
+    _ -> false
 
 // What `nominal_of` answers, and besides it **a `new` type declared with parameters**, which a trait's
 // block covers exactly as it covers a generic struct: `impl[T] Ix for Id[T]` is for every `Id`, and

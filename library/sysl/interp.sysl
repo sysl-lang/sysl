@@ -1,7 +1,5 @@
 module sysl
 
-import sysl.fmt.format_hole
-
 /** What the prefix of an interpolated literal names: `id"a${x}b"` evaluates `id`, then every hole in
  * the order written, then hands the pieces to the builder `id.start` makes, and answers what its
  * `finish` answers.
@@ -31,18 +29,55 @@ trait Building
     finish(*self) -> Self::Output
 
 /** The prefix `s`: the string the pieces make, each hole rendered as `println` renders it. */
-struct S
-end S
+struct SInterpolator
+end SInterpolator
 
-impl Interpolator for S
+impl Interpolator for SInterpolator
     type Builder = Rendering
-    start(self, literal_bytes: usize, holes: usize) -> Rendering = Rendering(null, 0, 0, [0; 64])
+    start(self, literal_bytes: usize, holes: usize) -> Rendering = fresh_rendering()
     override whole(self, text: string) -> string = text
 
 /** The interpolator `s"…"` calls. A local or a parameter named `s` hides it, as it hides any name;
  * `sysl.s"…"` still reaches it.
  */
-val s = S()
+val s = SInterpolator()
+
+/** The prefix `f`: `s`'s string, with a specifier allowed after each hole. */
+struct FInterpolator
+end FInterpolator
+
+impl Interpolator for FInterpolator
+    type Builder = Formatting
+    start(self, literal_bytes: usize, holes: usize) -> Formatting = Formatting(fresh_rendering())
+    override whole(self, text: string) -> string = text
+
+/** The interpolator `f"…"` calls; `sysl.f"…"` reaches it past a local of the name. */
+val f = FInterpolator()
+
+/** The buffer an `f"…"` renders into: a `Rendering`, which also takes a hole's specifier. */
+struct Formatting
+    out: Rendering
+
+impl Building for Formatting
+    type Output = string
+
+    @inline
+    literal(*self, text: string) = self.out.literal(text)
+
+    @inline
+    hole[T](*self, x: T) = self.out.hole(x)
+
+    @inline
+    finish(*self) -> string = self.out.finish()
+
+impl SpecBuilding for Formatting
+    @inline
+    hole_spec[const Spec: string, T](*self, x: T, width: int, prec: int) =
+        format_hole[Spec, T](x, &self.out, width, prec)
+
+// A buffer with nothing in it: the zeroed header.
+@inline
+private[sysl] fresh_rendering() -> Rendering = Rendering(null, 0, 0, [0; 64])
 
 /** The buffer an `s"…"` renders into: a header -- the bytes, how many are used, how many fit -- and
  * 64 bytes of scratch the bytes land in before they outgrow the frame. Its layout is the compiler's
@@ -62,17 +97,21 @@ private extern "sysl.w.buf.put" rendering_put(r: *Rendering, src: *const u8, n: 
 private extern "sysl.w.buf.char" rendering_char(r: *Rendering, cp: u32)
 private extern "sysl.w.buf.finish_into" rendering_finish(r: *Rendering, out: *string)
 
+// Where a view's bytes start, `null` for an empty one, which has no first byte to point at.
+@inline
+private first_byte(bytes: []const u8) -> *const u8 = if bytes.len == 0 then null else &bytes[0]
+
 impl Fallible for Rendering
 
 impl Writer for Rendering
     @inline
-    write(*self, bytes: []const u8) = rendering_put(self, sysl.slices.as_ptr(bytes), bytes.len)
+    write(*self, bytes: []const u8) = rendering_put(self, first_byte(bytes), bytes.len)
 
 impl Building for Rendering
     type Output = string
 
     @inline
-    literal(*self, text: string) = rendering_put(self, sysl.slices.as_ptr(text.bytes), text.bytes.len)
+    literal(*self, text: string) = rendering_put(self, first_byte(text.bytes), text.bytes.len)
 
     @inline
     hole[T](*self, x: T) = rendered(self, x)
@@ -153,43 +192,8 @@ end `shown hole`
 trait SpecBuilding: Building
     hole_spec[const Spec: string, T](*self, x: T, width: int, prec: int)
 
-/** The prefix `f`: `s`'s string, with a specifier allowed after each hole. */
-struct F
-end F
-
-impl Interpolator for F
-    type Builder = Formatting
-    start(self, literal_bytes: usize, holes: usize) -> Formatting = Formatting(s.start(literal_bytes, holes))
-    override whole(self, text: string) -> string = text
-
-/** The interpolator `f"…"` calls. A local or a parameter named `f` hides it; `sysl.f"…"` still
- * reaches it.
- */
-val f = F()
-
-/** The buffer an `f"…"` renders into: a `Rendering`, which also takes a hole's specifier. */
-struct Formatting
-    out: Rendering
-
-impl Building for Formatting
-    type Output = string
-
-    @inline
-    literal(*self, text: string) = self.out.literal(text)
-
-    @inline
-    hole[T](*self, x: T) = self.out.hole(x)
-
-    @inline
-    finish(*self) -> string = self.out.finish()
-
-impl SpecBuilding for Formatting
-    @inline
-    hole_spec[const Spec: string, T](*self, x: T, width: int, prec: int) =
-        format_hole[Spec, T](x, &self.out, width, prec)
-
 /** `x.to_string()`: the string `s"${x}"` makes, through the same `hole`. */
 `to string`[T](x: T) -> string
-    var b = s.start(0, 1)
+    var b = fresh_rendering()
     b.hole(x)
     b.finish()
