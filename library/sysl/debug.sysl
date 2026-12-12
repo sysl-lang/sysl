@@ -13,20 +13,28 @@ import sysl.raw.ptr_cast
  * **An `impl Debug` of a program's own replaces the supplied one**, to hide a field or abbreviate a
  * large buffer, and a structure holding the type shows it through that block.
  *
- * `println`, `to_string` and an interpolation hole reach `Display` where a value has one and this where it
- * does not, which is what makes every value printable; `f"${x}%?"` and `x.debug_string()` always reach this.
+ * `println` and an interpolation hole reach `Display` where a value has one and this where it does not,
+ * which is what makes every value printable; `f"${x}%?"` and `x.debug_string()` always reach this.
  * The shape is `Display`'s -- a sink and the field the whole value occupies -- so a debug rendering
  * allocates nothing either.
  */
 trait Debug
     debug(self, out: *Writer, fmt: FormatSpec)
 
+    /** The string `debug` writes, with no width: what `f"${x}%?"` and `debug(x)` make of the value, in
+     * one allocation. A type writes `override debug_string` in its block to answer something else. A
+     * value whose whole rendering is a placeholder (`<fn>`, an opaque type's `<Name>`) is told as a
+     * warning at the call, as `debug(x)` tells it at the argument.
+     */
+    debug_string(self) -> string = f"${self}%?"
+
     /** What every struct and enum is given, and what the compiler instantiates for each one that
      * writes no `Debug` of its own: `Point(x: 1, y: 2)`, `Shape.Circle(r: 3.0)`, `Color.Red`, each part
      * shown through `` `debug part` `` below -- the part's own `Debug`, a pointer's address, a
      * callable's `<fn>`. A union is its name and its bytes (`debug_union`), since nothing records which
      * field it holds; an anonymous block shows as the word that opened it, `union(…)` or
-     * `struct(…)`, with no label in front, and an unnamed `_` bitfield is not shown.
+     * `struct(…)`, with no label in front, and an unnamed `_` bitfield is not shown. An opaque struct
+     * is `<Name>` everywhere, its own module included: its layout is nobody else's to see.
      *
      * **A rendering that nests too deep writes `…` and stops** (`debug_enter`), which is what keeps a
      * structure that refers back to itself through a `&T` from rendering for ever.
@@ -66,7 +74,11 @@ trait Debug
                 sink = out
             end if
 
-            if const T::Kind == Kind.SimpleEnum
+            if const T::Kind == Kind.Opaque
+                sink.write("<".bytes)
+                sink.write(T::Name.bytes)
+                sink.write(">".bytes)
+            elif const T::Kind == Kind.SimpleEnum
                 for const c in T::Variants
                     if self is c then debug_variant_name(T::BaseName, c.name, sink)
             elif const T::Kind == Kind.DataEnum
@@ -294,8 +306,9 @@ impl[T] Display for DebugShown[T]
 
 // How `println`, `debug(x)` and `debug part` show a value that has no arm of its own: a raw pointer
 // as its address -- never followed, since the storage behind it may not be the program's to read --
-// then, where `Display` is preferred, through `Display`; then through `Debug`; and a type with neither,
-// an opaque one whose layout is its own module's, as its name in angle brackets. A raw trait object
+// then, where `Display` is preferred, through `Display`; then through `Debug` -- an opaque type's own
+// written one, or the supplied one that writes its name in angle brackets; and a type with neither
+// as its name in angle brackets. A raw trait object
 // is two words rather than an address, and shows through its table like a counted one.
 private[sysl] shown_as[const Display: bool, T](x: T, out: *Writer, fmt: FormatSpec)
     if const T::Kind == Kind.Pointer && T::Target::Kind != Kind.Trait

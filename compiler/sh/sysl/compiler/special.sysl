@@ -57,18 +57,6 @@ scalar_render(t: Type) -> bool = t match
     Str -> true
     _ -> false
 
-// The rendering of a value that renders itself, for an interpolation hole or an `x.to_string()`
-// (`form` names which, in a bound's refusal).
-//
-// **A scalar is not this**: an integer, a float, a bool, a char and a `string` each have a direct
-// path that does not build a sink, and this is what everything else takes. The value writes itself
-// into a growable buffer through its `Display`, and the bytes that land there become the string.
-str_render(cx: &Analyzer, span: Span, t: TExpr, form: string) -> TExpr
-    val found = renderer(cx, span, t, "make a string of", form)
-
-    TExpr(span, TRender(found.0, found.1, format_spec(cx, span), found.2))
-end str_render
-
 // The rendering of an interpolation hole's value that renders itself: the library's
 // `` `interpolation hole` ``, made real at the value's type, writing into the sink the whole
 // interpolation is written into (`emit_str.sysl`'s `gen_interp`). Its name has a space, so no
@@ -218,6 +206,15 @@ rule_debug(cx: &Analyzer, span: Span, receiver: TExpr, args: Buf[Expr]) -> TExpr
     plan_call(span, debugger(cx, span, through_ref(cx, receiver), "show", "debug"),
               type_expr_bare(cx, args[0]), type_expr_bare(cx, args[1]))
 end rule_debug
+
+// `x.debug_string()` on a value that is `Debug` by rule -- a C function pointer, a task, device
+// memory -- which has no block for `Debug`'s provided member to be copied into: the string the rule
+// shows, as `f"${x}%?"` makes it.
+rule_debug_string(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
+    val found = debugger(cx, span, v, "make a string of", "debug")
+
+    TExpr(span, TRender(found.0, found.1, format_spec(cx, span), found.2))
+end rule_debug_string
 
 // Which `display` a value reaches, and the table slot to read it out of where the value is an
 // object rather than a type -- or, where it has no `Display`, which `debug`: **every value prints**,
@@ -447,16 +444,38 @@ placeholder_of(cx: &Analyzer, ty: Type) -> Option[(string, string)]
         Integer(_, _, _, _) -> return None
         _ -> ()
 
-    if conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here) then return None
+    // An opaque struct's supplied `Debug` shows `<Name>` and nothing more: as much a placeholder as no
+    // `Debug` at all.
+    if (conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here)) && !opaque_shown_supplied(cx.an, here)
+        return None
 
     // A type with a `Display` of its own prints through it wherever a placeholder would be asked.
     val tr = display_bound(cx)
 
     if conforms(cx.an, tr, here) || satisfies(cx.an, tr, here) then return None
 
-    Some((s"<${type_show(here)}>", s"'${type_show(here)}' has no Debug to show it with — an opaque " +
-          "type's layout is its own module's; print it through that module, or hold it by pointer"))
+    val why = if opaque_shown_supplied(cx.an, here) then s"'${type_show(here)}' is opaque, so its Debug " +
+                  "shows only its name — its layout is its own module's; print it through that module, " +
+                  "or hold it by pointer"
+              else s"'${type_show(here)}' has no Debug to show it with — an opaque type's layout is its " +
+                  "own module's; print it through that module, or hold it by pointer"
+
+    Some((s"<${type_show(here)}>", why))
 end placeholder_of
+
+// Whether `ty` is an opaque struct whose every `Debug` block is the one the compiler supplied.
+private opaque_shown_supplied(a: &Analysis, ty: Type) -> bool
+    val opaque = underlying(ty) match
+        Struct(s) -> s.opaque
+        _ -> false
+
+    if !opaque then return false
+
+    for block in impls_of(a, debug_bound().name, owner_key(ty))
+        if !block.decl.derived then return false
+
+    true
+end opaque_shown_supplied
 
 private callable_placeholder_why() -> string =
     "a callable carries nothing to show; print what calling it answers"
@@ -472,10 +491,17 @@ private debug_of_its_own(a: &Analysis, ty: Type) -> bool
 end debug_of_its_own
 
 // Tells a top-level rendering of `e` whose whole form is a placeholder, at `e`.
+//
+// A `self` is never told: a receiver whose whole rendering is a placeholder is a callable or an opaque
+// type, and neither has a body of its own to write `self` in -- the one met is a block over a family
+// (`Debug`'s provided `debug_string` over the callables), and the call that reached it was told at
+// its own site.
 warn_placeholder(cx: &Analyzer, span: Span, e: Expr, t: TExpr)
     val written = *e.kind match
         Ident(n) -> s"'$n'"
         _ -> "this value"
+
+    if written == "'self'" then return
 
     warn_placeholder_named(cx, span, written, t)
 end warn_placeholder
@@ -517,13 +543,18 @@ end lib_fn
 private display_bound(cx: &Analyzer) -> Bound = plain_bound(library_key("Display"), buf())
 
 // The library's `Debug`, which every type has.
-private debug_bound() -> Bound = plain_bound(library_key("Debug"), buf())
+debug_bound() -> Bound = plain_bound(library_key("Debug"), buf())
 
 // Which slot of an object's table holds the renderer, where the trait it was erased at requires one.
 private display_slot(cx: &Analyzer, ty: Type) -> Option[int] = trait_slot(cx, ty, display_bound(cx), "display")
 
 // Which slot holds `debug`, which every table carries (`slotted_members`).
 private debug_slot(cx: &Analyzer, ty: Type) -> Option[int] = trait_slot(cx, ty, debug_bound(), "debug")
+
+// Whether `ty` is an object whose table has a `debug` slot and none for `debug_string`: the trait it
+// was erased at does not require `Debug`, so the string is made through the `debug` slot.
+debug_string_through_debug(cx: &Analyzer, ty: Type) -> bool =
+    debug_slot(cx, ty).is_some() && trait_slot(cx, ty, debug_bound(), "debug_string").is_none()
 
 private trait_slot(cx: &Analyzer, ty: Type, tr: Bound, member: string) -> Option[int]
     val obj = erased_trait(ty)
@@ -621,12 +652,6 @@ end spec_parts_value
 // The call an interpolation hole stands for. The parser writes it under a name no reader can spell,
 // so a program's own `str` can never take the hole away from the rendering.
 const HoleRender: string = "$str"
-
-// The `Debug` string of a value already read -- what `x.debug_string()` becomes.
-debug_of(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
-    val found = debugger(cx, span, v, "make a string of", "debug")
-
-    TExpr(span, TRender(found.0, found.1, format_spec(cx, span), found.2))
 
 // **Device memory handed to the library's `debug(x)` or `` `debug part` `` is not read.** Both are
 // ordinary generic functions, and a parameter is a copy: an array of `volatile` elements would be
