@@ -1,0 +1,179 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **The library's interpolators, reached by a program as a library reaches them.** `sysl.s` and
+// `sysl.f` build into a `Rendering`, whose `put`, `char` and `finish_into` are the compiler's runtime
+// buffer reached by `extern`: a program whose only use of that buffer is the library's has to link
+// each of them. The formatting names live in `sysl.fmt` and nowhere else, a refusal the library
+// composes is reported in the program's own file, and a member a `@tests` file gives a `new` type it
+// declares may be reached by a shipping generic made at that type.
+
+private struct IbsRun
+    ok: bool
+    out: string
+
+private ibs_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end ibs_ready
+
+// The program built and run: whether both went well, and what it printed or was refused with.
+private ibs_run(text: string) -> IbsRun
+    val root = make_temp_dir("sysl-ibs").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                     Some(s"$root/built"))
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return IbsRun(false, failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> IbsRun(false, "could not be started")
+        Ok(o) -> IbsRun(o.status.ok(), o.text)
+end ibs_run
+
+private ibs_prints(text: string, want: string)
+    if !ibs_ready() then return
+
+    val run = ibs_run(text)
+
+    assert(run.ok, run.out)
+    assert_eq(run.out, want)
+end ibs_prints
+
+// The program is refused, with `text` in a diagnostic that points at `at` of its own file.
+private ibs_refused(text: string, want: string, at: string)
+    if !ibs_ready() then return
+
+    val run = ibs_run(text)
+
+    assert(!run.ok, run.out)
+    assert(run.out.contains(want), run.out)
+    assert(run.out.contains(at), run.out)
+end ibs_refused
+
+// -- the names --------------------------------------------------------------------------------------
+
+// The root's own `hex` is `private[sysl]`, and the refusal names it as that rather than as a name
+// nobody declared; either way the program is refused at the call.
+@test("'hex' is not a name a program has without importing it")
+ibs_bare_hex_is_refused()
+    ibs_refused("println(hex(255))\n", "hex", "main.sysl:1:9")
+
+@test("'sysl.fmt.hex' reaches it by its path, and an import by its name")
+ibs_qualified_hex()
+    ibs_prints("println(sysl.fmt.hex(255))\n", "ff\n")
+    ibs_prints("import sysl.fmt.hex\n\nprintln(hex(255, 4, true))\n", "00FF\n")
+end ibs_qualified_hex
+
+// -- the buffer -------------------------------------------------------------------------------------
+
+@test("a program's own use of 'sysl.s' links the runtime buffer")
+ibs_s_links()
+    ibs_prints("var b = sysl.s.start(4, 2)\n\nb.literal(\"n=\")\nb.hole(42)\nb.literal(\", \")\n" +
+               "b.hole(\"alice\")\nprintln(b.finish())\n", "n=42, alice\n")
+
+@test("a program whose only use of the buffer is a 'char' hole links it")
+ibs_char_only()
+    ibs_prints("var b = sysl.s.start(0, 1)\n\nb.hole('é')\nprintln(b.finish())\n", "é\n")
+
+@test("a rendering longer than the scratch moves to the heap and keeps every byte")
+ibs_past_the_scratch()
+    ibs_prints("var b = sysl.s.start(0, 40)\n\nfor i in 0..<40\n    b.hole(i)\n    b.hole('.')\n\n" +
+               "val out = b.finish()\n\nprintln(out.bytes.len)\nprintln(out[0..<12])\n" +
+               "println(out[out.bytes.len - 6..])\n", "110\n0.1.2.3.4.5.\n38.39.\n")
+
+@test("an 'f' builder renders a hole under its specifier")
+ibs_f_links()
+    ibs_prints("var b = sysl.f.start(0, 2)\n\nb.hole_spec[\"%05d\", int](42, 0, -1)\n" +
+               "b.hole_spec[\"%3s\", string](\"x\", 0, -1)\nprintln(b.finish())\n", "00042  x\n")
+
+// -- the refusal ------------------------------------------------------------------------------------
+
+@test("a conversion that does not fit is reported at the program's hole, not in the library")
+ibs_check_points_at_the_hole()
+    ibs_refused("var b = sysl.f.start(0, 1)\n\nb.hole_spec[\"%d\", string](\"x\", 0, -1)\nprintln(b.finish())\n",
+                "format '%d' expects an integer, but the value has type string", "main.sysl:3:")
+
+// TODO: un-ignore when a notice said in `sysl` and reached through a `sysl.fmt` wrapper is told at the
+// program's call: today it is told at the wrapper's own call (`fmt.sysl`), the first one made from a
+// module other than the form's.
+@test("and so is one asked of 'sysl.fmt.format_check' itself", ignore: "told at the sysl.fmt wrapper, not at the program's call")
+ibs_check_called_directly()
+    ibs_refused("println(1)\nsysl.fmt.format_check[\"%f\", bool, false]()\n",
+                "format '%f' expects a float, but the value has type bool", "main.sysl:2:")
+
+// -- a `@tests` file's `new` type ---------------------------------------------------------------------
+
+private ibs_module() -> string =
+    "module m\n\ntrait Scale\n    scale(self, k: int) -> int\n\n" +
+    "twice[T: Scale](x: T) -> int = x.scale(2)\n\nshown[T: Display](x: T) -> string = s\"<$x>\"\n"
+
+private ibs_tests() -> string =
+    "module m\n@tests\n\ntype Count = new int\n\nimpl Scale for Count\n" +
+    "    scale(self, k: int) -> int = int(self) * k\n\n" +
+    "override impl Display for Count\n" +
+    "    display(self, out: *Writer, fmt: FormatSpec) = out.write(\"#\".bytes)\n\n" +
+    "type Tag[T] = new int\n\nimpl[T] Scale for Tag[T]\n    scale(self, k: int) -> int = int(self) + k\n\n" +
+    "struct Box\n    n: int\n\nimpl Scale for Box\n    scale(self, k: int) -> int = self.n * k\n\n" +
+    "enum Side\n    Left\n    Right\n\nimpl Scale for Side\n    scale(self, k: int) -> int = k\n\n" +
+    "@test\nsubtype()\n    assert(twice(Count(3)) == 6)\n\n" +
+    "@test\nsubtype_display()\n    assert(shown(Count(3)) == \"<#>\")\n\n" +
+    "@test\ngeneric_subtype()\n    assert(twice(Tag[bool](3)) == 5)\n\n" +
+    "@test\nstruct_and_enum()\n    assert(twice(Box(4)) == 8)\n    assert(twice(Side.Left) == 2)\n"
+
+private ibs_tree(tests: string) -> string
+    var files: Buf[(string, string)] = buf()
+
+    files.push(("main.sysl", "import m.*\nprintln(1)"))
+    files.push(("m/m.sysl", ibs_module()))
+    files.push(("m/tests.sysl", tests))
+    lbr_project(files)
+end ibs_tree
+
+@test("a shipping generic made at a '@tests' file's 'new' type reaches the members that file gave it")
+ibs_new_type_members_are_the_types()
+    if !ibs_ready() then return
+
+    val root = ibs_tree(ibs_tests())
+    val got = lbr_cli(["sysl", "test", root])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(got.0 == 0, got.1)
+    assert(got.1.contains("4 passed"), got.1)
+end ibs_new_type_members_are_the_types
+
+@test("a member a '@tests' file gives another file's type is still scaffolding to a shipping body")
+ibs_foreign_type_member_still_refused()
+    if !ibs_ready() then return
+
+    val root = ibs_tree("module m\n@tests\n\ntrait Halve\n    halve(self) -> int\n\n" +
+                        "impl Halve for int\n    halve(self) -> int = self / 2\n\n" +
+                        "@test\nhalves()\n    assert(6.halve() == 3)\n")
+
+    write_text(s"$root/m/m.sysl", ibs_module() + "\nhalf(n: int) -> int = n.halve()\n").unwrap()
+
+    val got = lbr_cli(["sysl", "test", root])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(got.0 != 0, got.1)
+    assert(got.1.contains("is declared in a file that said '@tests'"), got.1)
+end ibs_foreign_type_member_still_refused
