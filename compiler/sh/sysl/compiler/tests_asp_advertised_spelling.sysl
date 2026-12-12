@@ -1,0 +1,101 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{join, Search}
+
+// **A library half advertises every function it defines, whatever its name.**
+//
+// A half advertises what its object defines (`std_artifact.sysl`'s `advertised`), and a program
+// declares what is advertised rather than compiling a copy of its own. A signature holds a function's
+// key, which the line spells at printing (`sig_define`), and a key a line cannot hold bare -- a
+// backticked name with a space (`` `debug part` ``), a non-ASCII letter -- differs from its spelling.
+// The check compared the key unspelled with the spelling, so such a function was defined in the half
+// and never advertised: a program compiled its own strong copy beside the archive's, and a bare image,
+// which links the archive's one code member whole, met two definitions of `sysl$debug$20part.int`
+// (`tests_prh`, `tests_ppe`, `tests_sih`).
+//
+// Axes: the name's shape (a space, a non-ASCII letter, a plain name beside them); which half (a source
+// root's, the standard module's); what the program then does (declares, never defines). The bare-image
+// link itself is the three hook files' cells.
+
+private asp_root() -> string = lbr_tree(lbr_one("geo/geo.sysl",
+    "module geo\n\n`item count`() -> int = 3\n\nárea() -> int = 4\n\nplain() -> int = 5\n"))
+
+// What a source root's half at -O0 advertises.
+private asp_advertised(root: string) -> Buf[string]
+    lbr_hand([])
+
+    val t = host_target()
+    var out: Buf[string] = buf()
+
+    packaged_compilation_of(root, t) match
+        Err(why) -> out.push(s"refused: ${failure_text(why)}")
+        Ok(c) ->
+            root_library_half(c.units, c.own, t, "0") match
+                Err(why) -> out.push(s"refused: $why")
+                Ok(h) -> out = h.advertised
+
+    reset_search_paths()
+    out
+end asp_advertised
+
+private asp_has(names: Buf[string], tail: string) -> bool
+    for n in names
+        if n.ends_with(tail) then return true
+
+    false
+end asp_has
+
+// The lines of `text` that start with `head` and name `symbol`.
+private asp_lines(text: string, head: string, symbol: string) -> int
+    var n = 0
+
+    for line in lines_of(text)
+        if line.starts_with(head) && line.contains(symbol) then n += 1
+
+    n
+end asp_lines
+
+@test("a root half advertises a function named with a space and one with a non-ASCII letter, beside a plain one")
+asp_root_advertises_spelled_names()
+    if !lbr_ready() then return
+
+    val root = asp_root()
+    val names = asp_advertised(root)
+
+    assert(asp_has(names, "item count"), join(names.view(), "\n"))
+    assert(asp_has(names, "área"), join(names.view(), "\n"))
+    assert(asp_has(names, "plain"), join(names.view(), "\n"))
+    lbr_drop([root])
+end asp_root_advertises_spelled_names
+
+@test("a program calling the standard module's debug part declares the archive's copy and defines none of its own")
+asp_program_declares_debug_part()
+    if !lbr_ready() then return
+
+    val p = lbr_program("import sysl.buf.byte_sink\n\nvar sink = byte_sink()\n" +
+                        "`debug part`(5, &sink, FormatSpec(0, -1, false))\n" +
+                        "`debug part`(true, &sink, FormatSpec(0, -1, false))\n")
+    val ir = lbr_text(p, [])
+
+    for symbol in ["@sysl$debug$20part.int(", "@sysl$debug$20part.bool("]
+        assert_eq(asp_lines(ir, "declare ", symbol), 1)
+        assert_eq(asp_lines(ir, "define ", symbol), 0)
+
+    lbr_drop([p])
+end asp_program_declares_debug_part
+
+@test("the standard module's half advertises debug part at the scalars a bare image's library reaches")
+asp_std_advertises_debug_part()
+    if !lbr_ready() then return
+
+    val half = std_library_half(host_target())
+
+    assert(half.is_ok(), "the standard module's half was refused")
+
+    val names = half.unwrap().advertised
+
+    for tail in ["debug part.int", "debug part.bool", "debug part.usize"]
+        assert(asp_has(names, tail), s"$tail is not advertised")
+end asp_std_advertises_debug_part
