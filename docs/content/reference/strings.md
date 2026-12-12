@@ -903,12 +903,33 @@ println(s"n is $n, ${n * 2} doubled, $$5")
 n is 7, 14 doubled, $5
 ```
 
-Each spliced value is rendered as `to_string` renders it, so the same rules apply: a primitive renders, a type with a
-`Display` renders through it, and every other value through its `Debug`. The whole form desugars to
-operations already described — `s"a${e}b"` is exactly `"a" + e.to_string() + "b"` — so an interpolation is
-not a new kind of value, only a concise way to write a concatenation. A hole holds a full expression, which may itself
+Each spliced value is rendered by the rules `println` follows ([rendering a value](#rendering-a-value)):
+a primitive renders, a type with a `Display` renders through it, and every other value through its
+`Debug`. For a value with a `Display`, the whole form desugars to operations already described —
+`s"a${e}b"` is exactly `"a" + e.to_string() + "b"` — so an interpolation is not a new kind of value,
+only a concise way to write a concatenation. A hole holds a full expression, which may itself
 interpolate, and an empty literal segment beside a hole is dropped, since it is the identity under
 `+`.
+
+**A raw pointer is where a hole and `to_string` part.** A hole holding a `*P` renders the pointer's
+address, as `println` does, and never reads what it points at, so a null or dangling pointer is safe
+to splice. `p.to_string()` is a member call, and a member call through a `*P` reaches the pointee
+like any other, so it renders `P`'s text — reading the storage, which must be live. `s"${*p}"` puts
+the pointee in a hole.
+
+```sysl
+import sysl.raw.ptr_cast
+
+var n = 7
+val p: *int = &n
+val z: *int = ptr_cast(0)
+
+println(p.to_string(), s"${*p}", s"${p}".starts_with("0x"), s"${z}")
+```
+
+```output
+7 7 true 0x0
+```
 
 **The concatenation is the meaning; the cost is one string.** A whole interpolation is built in one
 buffer: its text is copied in, a number or a character renders straight into it, a value with a
@@ -957,7 +978,8 @@ println(f"${n}%03d|${2.5}%08.2f|${"hi"}%-5s|")
 007|00002.50|hi   |
 ```
 
-A hole with no specifier renders as `to_string` does, exactly as in an `s"…"` string. A specifier binds only
+A hole with no specifier renders exactly as in an `s"…"` string — as `to_string` does, but for a raw
+pointer, whose address it shows. A specifier binds only
 to the `%` written immediately after a hole, so a bare `%` elsewhere in the text — `f"${n}%d done,
 100% sure"` — is ordinary text. Writing the specifier after the hole keeps it beside the value it
 formats.
