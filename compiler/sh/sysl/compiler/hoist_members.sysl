@@ -316,62 +316,6 @@ family_bound(a: &Analysis, scope: Scope, nb: NamedBounds, subst: Buf[Binding], a
     None
 end family_bound
 
-// **A function's type parameter bounded by a closed numeric family is never a type that checks its
-// values.** The family's members are the base's -- `wrap`, a sum that leaves the range -- and a body
-// checked under the bound uses them, so read at a `Small` it would fail inside a declaration the
-// caller did not write. Such a type stays the family's member where a blanket `impl` is looked up;
-// a call binds the parameter to the base instead (`generic.sysl`'s `bind_families`), and one that
-// WRITES the constrained type for it is refused here with the base to write.
-//
-// `written` holds the parameters the call's own list named, and `every` says the list named them
-// all. A parameter the arguments settled is not asked: what `bind_families` left alone -- a `[]Small`
-// at a `[]I`, a `new` type with a range, whose values pass as no base -- is the type as written, and
-// a body reaches its base through `T::Base`.
-//
-// Asked before the bounds themselves, of a function's or a method's own parameters only.
-call_meets_families(a: &Analysis, scope: Scope, span: Span, what: string, tparams: Buf[string],
-                    bounds: Buf[NamedBounds], targs: Buf[Type], seed: Buf[Binding], at: Scope,
-                    written: Buf[Binding], every: bool) -> bool
-    if bounds.is_empty() || (!every && written.is_empty()) then return true
-
-    var subst: Buf[Binding] = buf()
-
-    for item in seed
-        subst.push(item)
-
-    for i in 0..<tparams.len()
-        if i < targs.len() then subst.push(Binding(tparams[i], targs[i]))
-
-    var met = true
-
-    for nb in bounds
-        if !holds_string(tparams, nb.name) then continue
-
-        if !every && bound_type(written, nb.name).is_none() then continue
-
-        val arg = bound_type(subst, nb.name)
-
-        if arg.is_none() || derived_link(arg.unwrap()) then continue
-
-        val base = constrained_base(arg.unwrap())
-
-        if base.is_none() then continue
-
-        val family = family_bound(a, scope, nb, subst, arg.unwrap())
-
-        if family.is_some()
-            val who = quoted_callee_key(a.tables.members.blankets, what)
-
-            a.fault(at, span, s"$who requires its type parameter '${nb.name}' to implement " +
-                    s"'${family.unwrap()}', but ${type_show(arg.unwrap())} does not — a constrained " +
-                    s"type meets '${family.unwrap()}' through its base, so write " +
-                    s"${type_show(base.unwrap())} for '${nb.name}'")
-            met = false
-        end if
-
-    met
-end call_meets_families
-
 // `kept` says the refusal is made at a generic's definition about an argument a call through a bound
 // handed one of the member's own parameters (`abstract_member.sysl`'s `held_to_own_bounds`): nothing
 // will ask it again, so it is kept whatever the argument is.
