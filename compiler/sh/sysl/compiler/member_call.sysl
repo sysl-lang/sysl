@@ -4598,7 +4598,24 @@ private enum_try(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option
 
     val t = type_expr(cx, args[0], None)
 
-    if !unchecked_enum_field(t, ty) then return None
+    if !unchecked_enum_field(t, ty)
+        // An enum handed where an integer is wanted is told what `try` takes in the enum's own
+        // words, rather than as a bound the library's `I: Integer` is not met by.
+        val given = texpr_type(t)
+
+        given match
+            Enum(_) ->
+                val own =
+                    if type_eq(given, ty) then
+                        " — a value of the enum is already one of its variants; only an enum field " +
+                        "of a '@packed' bitfield struct, whose bits nothing has checked, is taken as it is"
+                    else ""
+
+                cx.fault(span, s"'${qualified_name(d.base)}' converts an integer, but the value has " +
+                         s"type ${type_show(given)}$own")
+                return Some(bad_expr(span))
+            _ -> return None
+    end if
 
     var targs: Buf[Type] = buf()
 
