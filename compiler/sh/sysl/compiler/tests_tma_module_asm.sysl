@@ -503,6 +503,80 @@ tma_storage_is_not_a_constant()
     tma_refused(tma_err(tma_arm, src), "'{depth}' is not a constant: it names storage, whose value exists only while the program runs, and the text of an 'asm' block at the top of a file is settled while compiling. Declare it 'const' to write its value here, or name the storage's symbol in the instructions, '@export'ing it", 4, 5, 1)
 end tma_storage_is_not_a_constant
 
+@test("a placeholder naming a 'val' or a 'var' of the file a program starts in is told what it names")
+tma_a_body_binding_is_not_a_constant()
+    if !tma_ready() then return
+
+    val a_val = raw"""
+        val frame = 16
+
+        asm
+            [aarch64] "mov x0, #{frame}"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+        println(frame)
+        """
+    val a_var = raw"""
+        var depth = 3
+
+        asm
+            [aarch64] "mov x0, #{depth}"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+        println(depth)
+        """
+    val a_pair = raw"""
+        val low, high = 1, 2
+
+        asm
+            [aarch64] "mov x0, #{high}"
+            [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+        println(low + high)
+        """
+
+    tma_refused(tma_err(tma_arm, a_val), "'{frame}' is not a constant: it names a 'val', whose value exists only while the program runs, and the text of an 'asm' block at the top of a file is settled while compiling. An 'asm' block writes a constant: declare it 'const' to write its value here", 4, 5, 1)
+    tma_never_says(tma_err(tma_arm, a_val), "nothing here is called that")
+    tma_says(tma_err(tma_arm, a_var), "'{depth}' is not a constant: it names a 'var', whose value exists only while the program runs")
+    tma_says(tma_err(tma_arm, a_pair), "'{high}' is not a constant: it names a 'val'")
+end tma_a_body_binding_is_not_a_constant
+
+@test("a function's block says what an undeclared placeholder's name is, where the program has that name")
+tma_a_function_block_names_what_it_is()
+    if !tma_ready() then return
+
+    val src = raw"""
+        val frame = 16
+        static var depth: u64 = 0
+
+        handler() -> int = 7
+
+        f(n: u64)
+            asm
+                [aarch64]
+                    "mov x0, #{frame}"
+                    "mov x0, #{depth}"
+                    "mov x0, #{n}"
+                    "bl {handler}"
+                    "mov x0, #{nowhere}"
+                [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+        f(1)
+        println(frame + handler())
+        println(depth)
+        """
+    val report = tma_err(tma_arm, src)
+    val undeclared = "names an operand this assembly does not declare"
+    val tail = "or write the brace as part of an instruction some other way"
+
+    tma_says(report, s"'{frame}' $undeclared. Add 'in frame : reg' or 'out frame : reg', $tail. 'frame' is a variable, not a constant, and the only name an 'asm' block writes into its text is a 'const'")
+    tma_says(report, s"$tail. 'depth' is storage, not a constant")
+    tma_says(report, s"$tail. 'n' is a variable, not a constant")
+    tma_says(report, s"$tail. 'handler' is a function, not a constant")
+    tma_says(report, s"'{nowhere}' $undeclared")
+    tma_never_says(report, "'nowhere' is")
+end tma_a_function_block_names_what_it_is
+
 @test("a placeholder naming a function is refused, and its symbol is offered")
 tma_a_function_is_not_a_constant()
     if !tma_ready() then return

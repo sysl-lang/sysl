@@ -38,7 +38,7 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
                 if one.is_some() then bound.push(one.unwrap())
 
             check_no_double_binding(cx, operands)
-            val written = with_spliced(cx, arm.unwrap().span, lines, operands, false)
+            val written = with_spliced(cx, arm.unwrap().span, lines, operands, None)
 
             check_placeholders(cx, arm.unwrap().span, written, operands)
             TAsm(incbin_lines(cx, arm.unwrap().span, written), bound, clobbers, span)
@@ -53,10 +53,10 @@ end type_asm
 // barrier's option, a system register's name. A name that is no constant is left as written, and
 // `check_placeholders` refuses it as the undeclared operand it then is.
 //
-// A block at the top of a file (`top`) is written by the same reading. It has no operands, so there
-// every `{name}` is a constant or a mistake, and `constant_text` says which.
+// A block at the top of a file (`top`, that file's statements) is written by the same reading. It
+// has no operands, so there every `{name}` is a constant or a mistake, and `constant_text` says which.
 private with_spliced(cx: &Analyzer, span: Span, lines: Buf[string], operands: Buf[AsmOperand],
-                     top: bool) -> Buf[string]
+                     top: Option[Buf[Stmt]]) -> Buf[string]
     var out: Buf[string] = buf()
 
     for item in lines
@@ -68,7 +68,7 @@ end with_spliced
 // One line with each constant's `{name}` replaced, copied in runs cut only at a brace, so a cut never
 // lands inside a character the line spells in more than one byte.
 private line_spliced(cx: &Analyzer, span: Span, line: string, operands: Buf[AsmOperand],
-                     top: bool) -> string
+                     top: Option[Buf[Stmt]]) -> string
     val b = line.bytes
     var s = str_builder()
     var from: usize = 0
@@ -86,7 +86,7 @@ private line_spliced(cx: &Analyzer, span: Span, line: string, operands: Buf[AsmO
             if j < b.len
                 val word = line[i + 1..<j]
                 val text = if declares(operands, word) then None
-                           else if top then Some(constant_text(cx, span, word))
+                           else if top.is_some() then Some(constant_text(cx, span, word, top.unwrap()))
                            else spliced_text(cx, span, word)
 
                 if text.is_some()
@@ -205,14 +205,15 @@ check_module_asm(a: &Analysis, units: Buf[Program])
                 ModuleAsm(arms, section, align) ->
                     val cx = analyzer_for(a, scope_of_unit(a, unit))
                     val made = type_module_asm(cx, s.span, arms, section, align, unit.test_only,
-                                               module_of_unit(unit))
+                                               module_of_unit(unit), unit.body)
 
                     if made.is_some() then a.tables.module_asm.push(made.unwrap())
                 _ -> ()
 end check_module_asm
 
 private type_module_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm], section: Option[string],
-                        align: Option[Expr], scaffolding: bool, home: string) -> Option[TModuleAsm]
+                        align: Option[Expr], scaffolding: bool, home: string,
+                        file: Buf[Stmt]) -> Option[TModuleAsm]
     check_arch_names(cx, arms)
     check_no_overlap(cx, arms)
     check_exhaustive(cx, span, arms)
@@ -225,7 +226,7 @@ private type_module_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm], section: O
             AsmCode(lines, operands, clobbers) ->
                 refuse_module_operands(cx, item.span, operands, clobbers)
 
-                val written = with_spliced(cx, item.span, lines, buf(), true)
+                val written = with_spliced(cx, item.span, lines, buf(), Some(file))
 
                 // A `.incbin` is read from this file's directory, and only the arm being built reads
                 // one: another machine's arm may name a file this build never made.
@@ -272,7 +273,7 @@ end refuse_module_operands
 // for the assembler. What differs from a function's block is only the name that is no constant: there
 // is no operand for it to be, so it is refused here by what it is instead, and the placeholder kept,
 // the build stopping at the refusal anyway.
-private constant_text(cx: &Analyzer, span: Span, name: string) -> string
+private constant_text(cx: &Analyzer, span: Span, name: string, file: Buf[Stmt]) -> string
     val kept = s"{{$name}}"
     val text = spliced_text(cx, span, name)
 
@@ -290,6 +291,13 @@ private constant_text(cx: &Analyzer, span: Span, name: string) -> string
     else if cx.an.tables.funcs.has(module_qualify(cx.scope.module_name, name))
         cx.fault(span, s"'{$name}' is not a constant: it names a function. Name the function's " +
                  "symbol in the instructions instead, '@export'ing it")
+    else if body_binding(file, name).is_some()
+        // The file a program starts in is a body, and its bindings that body's variables: the
+        // name exists, in no table of the module's.
+        cx.fault(span, s"'{$name}' is not a constant: it names a '${body_binding(file, name).unwrap()}', " +
+                 "whose value exists only while the program runs, and the text of an 'asm' block " +
+                 "at the top of a file is settled while compiling. An 'asm' block writes a " +
+                 "constant: declare it 'const' to write its value here")
     else
         cx.fault(span, s"'{$name}' names no constant: an 'asm' block at the top of a file writes " +
                  "a 'const' in scope as '{NAME}', and nothing here is called that. Write '{{' and " +
@@ -297,6 +305,22 @@ private constant_text(cx: &Analyzer, span: Span, name: string) -> string
 
     kept
 end constant_text
+
+// `val` or `var`, as the binding of this name at the top of the file was written.
+private body_binding(file: Buf[Stmt], name: string) -> Option[string]
+    for s in file
+        *s.kind match
+            ValDecl(n, _, _, _, _, _, _, _) ->
+                if n == name then return Some("val")
+            VarDecl(n, _, _, _, _, _, _, _) ->
+                if n == name then return Some("var")
+            MultiDecl(names, mutable, _, _) ->
+                for n in names
+                    if n == name then return Some(if mutable then "var" else "val")
+            _ -> ()
+
+    None
+end body_binding
 
 private arm_for(arms: Buf[AsmArm], here: string) -> Option[AsmArm]
     for arm in arms
@@ -670,7 +694,24 @@ private check_placeholders(cx: &Analyzer, span: Span, lines: Buf[string],
             if !declared then
                 cx.fault(span, s"'{${names[j]}}' names an operand this assembly does not " +
                          s"declare. Add 'in ${names[j]} : reg' or 'out ${names[j]} : reg', " +
-                         "or write the brace as part of an instruction some other way")
+                         "or write the brace as part of an instruction some other way" +
+                         not_a_constant(cx, names[j]))
+
+// What an undeclared placeholder's name is, where the program has something of that name: the
+// reader who wrote `{depth}` for a `val` meant its value, and only a `const` is written into the
+// text. Nothing is added for a name the program does not have.
+private not_a_constant(cx: &Analyzer, name: string) -> string
+    val what = if cx.lookup(name).is_some() then "a variable"
+               else if lookup_value_key(cx, cx.an.tables.vals, name).is_some() ||
+                       lookup_value_key(cx, cx.an.tables.extern_vars, name).is_some() then "storage"
+               else if cx.an.tables.funcs.has(module_qualify(cx.scope.module_name, name)) then "a function"
+               else ""
+
+    if what == "" then return ""
+
+    s". '$name' is $what, not a constant, and the only name an 'asm' block writes into its " +
+    "text is a 'const'"
+end not_a_constant
 
 // The `{name}` placeholders one line of instructions carries.
 private placeholders(out: *Buf[string], line: string)
