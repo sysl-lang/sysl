@@ -1,0 +1,75 @@
+module sh.sysl.compiler
+@tests
+
+// **An interpolated string is a call into the library's interpolator** (`s`, `f`): the pieces go to
+// its builder one at a time, and the text is what the builder finishes with. Cells: each kind of
+// plain hole, a hole that is the program's only `char`, each printf conversion under `f`, a hole
+// with no specifier under `f`, a specifier left as text under `s`, the qualified spelling, the
+// function and struct type parameter of an interpolator's name, and a local of an interpolator's
+// name told as the local it is.
+
+private ipl_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
+
+@test("a plain hole renders a scalar, a string, an expression, a struct and an enum")
+ipl_plain_holes()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("struct Point\n    x: int\n    y: int\n\n" +
+                      "val name = \"bob\"\nval n = 42\nval x = 3.14159\nval flag = true\n" +
+                      "val p = Point(1, 2)\nval o: Option[int] = Some(7)\n\n" +
+                      "println(s\"plain\")\n" +
+                      "println(s\"id=${n} name=${name} k=${n * 3} b=$flag x=$x\")\n" +
+                      "println(s\"p=$p o=$o neg=${-n} dollar=$$\")\n"),
+              "plain\nid=42 name=bob k=126 b=true x=3.14159\np=Point(x: 1, y: 2) o=Some(7) neg=-42 dollar=$\n")
+
+@test("a char hole in a program that prints no other char still has its encoder")
+ipl_only_char()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val c = 'x'\nval t = s\"c=${c}|${'é'}\"\nprintln(t.len())\nprintln(t)\n"),
+              "6\nc=x|é\n")
+
+@test("each conversion under 'f' renders as printf's does")
+ipl_conversions()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val name = \"bob\"\nval n = 42\nval x = 3.14159\n\n" +
+                      "println(f\"${n}%5d|${n}%-5d|${n}%05d|${n}%x|${x}%8.3f|${name}%-6s|${name}%6s|\")\n" +
+                      "println(f\"no spec $n and ${x}%.2f and ${x}%e\")\n"),
+              "   42|42   |00042|2a|   3.142|bob   |   bob|\nno spec 42 and 3.14 and 3.141590e+00\n")
+
+@test("under 's' a specifier after a hole is text")
+ipl_spec_is_text_under_s()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val n = 42\nprintln(s\"${n}%d stays text\")\n"), "42%d stays text\n")
+
+@test("the interpolator is reached by its qualified name")
+ipl_qualified()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val n = 42\nprintln(sysl.s\"q ${n}\")\n"), "q 42\n")
+
+@test("a local named as an interpolator is told as that local")
+ipl_local_named_s()
+    if xvr_no_library() then return
+
+    val said = ipl_ran("show(s: int) -> string = s\"got $s\"\n\nprintln(show(1))\n")
+
+    assert(said.contains("'s' here is the local 's: int' (line 1), not an interpolator"), said)
+
+@test("a function's type parameter named as an interpolator's type is the parameter")
+ipl_function_parameter_shadows()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("twice[FInterpolator](x: FInterpolator) -> (FInterpolator, FInterpolator) = (x, x)\n\n" +
+                      "println(twice(4).1)\n"),
+              "4\n")
+
+@test("a struct's type parameter named as an interpolator's type is the parameter")
+ipl_struct_parameter_shadows()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("struct Held[SInterpolator]\n    it: SInterpolator\n\n" +
+                      "val h = Held(5)\nprintln(h.it + 1)\n"),
+              "6\n")
