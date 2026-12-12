@@ -2443,8 +2443,8 @@ not reach it), device memory and an object of a trait whose table carries no `De
 - **a raw pointer `*T` shows its address**, in lower-case hex with no padding, and the null pointer
   as `0x0`. It is not followed, since what it points at may be gone. *This difference is
   deliberate*: a member call sees through one `*` (above), so in generic code a `T: Debug`
-  instantiated at `*P` uses `P`'s `Debug` (the bound is met by what the pointer points at), while
-  `println(p)`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
+  instantiated at `*P` uses `P`'s `Debug` (the bound is met by what the pointer points at), and
+  `p.to_string()` renders `P`'s `Display`, while `println(p)`, `s"${p}"`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
   struct, a slice or an array, an `Option`, a `Result`, a tuple, a `Buf` or any other rendering the
   library composes from parts, through `Display` and `Debug` alike;
 - **a reference `&T` is followed**, since it is a value, and shows as its referent;
