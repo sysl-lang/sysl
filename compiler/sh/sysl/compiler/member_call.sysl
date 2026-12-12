@@ -4538,7 +4538,7 @@ end erased_call
 // Nothing where the receiver is not an integer type, or a parameter bounded by `Integer`, so any
 // other type's own `wrap` is left to the member lookup.
 private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option[TExpr]
-    if !wraps_as_integer(ty) && !integer_type_argument(cx, ty) then return None
+    if !wraps_as_integer(ty) && !requires_integer(cx, ty) && !integer_type_argument(cx, ty) then return None
 
     val shown = type_show(ty)
 
@@ -4552,7 +4552,7 @@ private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Op
 
     if from == Unknown then return Some(bad_expr(span))
 
-    if !wraps_as_integer(from) && !integer_type_argument(cx, from)
+    if !wraps_as_integer(from) && !requires_integer(cx, from) && !integer_type_argument(cx, from)
         cx.fault(span, s"'$shown.wrap' takes an integer, but the value has type ${type_show(texpr_type(t))}")
         return Some(bad_expr(span))
     end if
@@ -4574,26 +4574,52 @@ private wrapped_then_checked(span: Span, bits: TExpr, ty: Type) -> TExpr = ty ma
         if constraint_of(ty).is_some() then TExpr(span, TConstrainedCheck(inner, ty)) else TExpr(span, TCast(inner, ty))
     _ -> TExpr(span, TCast(bits, ty))
 
-// Whether `ty` is a `new` integer that a generic body is being read again at, as the argument of a
-// parameter -- `self` in `impl[T: Integer] Hash for T` read at `type V = new u32`.
+// Whether `ty` is a subtype of an integer that a generic body is being read again at, as the argument
+// of a parameter -- `self` in `impl[T: Integer] Hash for T` read at `type V = new u32`, `T` in
+// `struct Box[T: Integer]` read at `type Small = int within 0..2`.
 //
 // **The bound already admitted it**: `Integer` is asked at a type's base (`core_traits.sysl`), so a
-// `new u32` is a member, and the body was checked once against the parameter, where `u64.wrap(self)`
-// is an integer read at another width. Read again at the argument, it reads the base's bits as the
-// bound promised, exactly as the body's arithmetic does (`refuses_self_product`). A `new` value
-// written as one, outside a generic, is still refused: its base is reached through `u32(v)`.
+// `new u32` and a `Small` are members, and the body was checked once against the parameter, where
+// `u64.wrap(self)` is an integer read at another width. Read again at the argument, it reads the
+// base's bits as the bound promised, exactly as the body's arithmetic does (`refuses_self_product`).
+// A member the family promised is thereby one every instance has. A subtype written as one, outside
+// a generic, is still refused: its base is reached through `u32(v)`.
 //
 // The same holds of the receiver, `T.wrap(n)` read at `T = V`: the bits are the base's, and every
 // one of them is a `V` where the type **checks nothing** (`checks_nothing`); a `new u8 within 0..<8`
-// holds fewer values than its base's bit patterns, so its wrap is followed by the type's check.
+// or an `int within 0..2` holds fewer values than its base's bit patterns, so its wrap is followed
+// by the type's check.
 private integer_type_argument(cx: &Analyzer, ty: Type) -> bool
-    if !is_derivation(ty) || !wraps_as_integer(underlying(ty)) then return false
+    if !is_subtype(ty) || !wraps_as_integer(underlying(ty)) then return false
 
     for item in cx.subst
         if type_eq(item.ty, ty) then return true
 
     false
 end integer_type_argument
+
+// Whether a type is declared over another: a `within` subtype, a `new` type, a second name.
+private is_subtype(ty: Type) -> bool = ty match
+    Constrained(_) -> true
+    Volatile(inner) -> is_subtype(*inner)
+    _ -> false
+
+// Whether a parameter is an integer at every instantiation through a trait one of its bounds
+// REQUIRES: `[I: Tr]` with `trait Tr: Integer` promises what `[I: Integer]` does.
+private requires_integer(cx: &Analyzer, ty: Type) -> bool = ty match
+    Abstract(_, bounds) ->
+        var keys: Buf[string] = buf()
+
+        for b in bounds
+            push_with_required(cx, b.name, &keys)
+
+        for key in keys
+            val spelling = library_spelling(key)
+
+            if spelling.is_some() && core_closed(spelling.unwrap()) then return true
+
+        false
+    _ -> false
 
 // Whether every bit pattern of a subtype's base is one of its values: no range and no predicate at
 // any link of its chain.

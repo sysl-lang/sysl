@@ -459,6 +459,32 @@ picked between:
 A block asking more than the family, `impl[T: Integer + Zed] Cond for T`, is reached only by a
 parameter whose own bounds promise the rest.
 
+**A trait that requires a family carries the family's promise.** With `trait Tr: Integer`, a `[I: Tr]`
+body has what an `[I: Integer]` body has — arithmetic, `I::Max`, `I.wrap` — and a subtype of an
+integer meets `Tr` through its base, where `wrap` answers in the subtype and runs its check
+([Inference is bidirectional](/reference/generics/#inference-is-bidirectional)):
+
+```sysl
+type Small = int within 0..2
+
+trait Tr: Integer
+    tag(self) -> int
+
+impl Tr for int
+    tag(self) -> int = 1
+
+next[I: Tr](xs: []I) -> I = I.wrap(xs[0] + 1)
+
+var xs: [1]Small = [1]
+var ys: [1]int = [5]
+
+println(next(xs[..]), next(ys[..]))
+```
+
+```output
+2 6
+```
+
 ### A block over every callable
 
 The call family is another family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
