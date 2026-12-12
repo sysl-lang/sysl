@@ -20,7 +20,7 @@ were the middle.
 
 ## Index
 
-[`DebugDepth`](#debugdepth) [`esink`](#esink) [`sink`](#sink) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for *const T](#debug-for-const-t) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
+[`DebugDepth`](#debugdepth) [`cpu_name`](#cpu_name) [`esink`](#esink) [`sink`](#sink) [`target_name`](#target_name) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`FromRepr`](#fromrepr) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`SimpleEnum`](#simpleenum) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for *const T](#debug-for-const-t) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [FromRepr for E](#fromrepr-for-e) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
 
 ## Constants
 
@@ -36,6 +36,12 @@ render for ever; the limit is what makes every value safe to show, and it is dee
 only a cycle or a very long chain reaches it.
 
 ## Values
+
+### `cpu_name`
+
+```sysl
+val cpu_name = "aarch64"
+```
 
 ### `esink`
 
@@ -56,6 +62,19 @@ The `*Stdout` that `stdout()` hands out as a `*Writer`.
 A writer with no state has nothing for its data word to point at, so the pointer the sink is built
 on addresses nothing -- and nothing ever reads through it, because `write` above never looks at
 `self`. The type carries the whole of what this sink is.
+
+### `target_name`
+
+```sysl
+val target_name = __TARGET__
+```
+
+The target this program was compiled for, by the name `--target` takes: `"thumb-freestanding"`,
+`"aarch64-macos"` -- the host's own name where the build named none.
+
+**It is finer than `cpu_name` and `os()` together**: two targets may share a processor and a
+system and differ in their floating-point unit, and only the name tells them apart. It is the
+compiler's `__TARGET__`, so it folds wherever a constant does.
 
 ## Functions
 
@@ -1780,6 +1799,20 @@ What `collect` builds: a collection made from a walk of its elements.
 |---|---|---|
 | `from_iter` | `from_iter[I: Iterate[Item = E]](it: I) -> Self` |  |
 
+### `FromRepr`
+
+```sysl
+trait FromRepr: SimpleEnum
+    try[I: Integer](n: I) -> Option[Self]
+```
+
+A simple enum read back from an integer, answering `None` where the integer is none of its
+discriminants.
+
+| Member | Signature | Description |
+|---|---|---|
+| `try` | `try[I: Integer](n: I) -> Option[Self]` |  |
+
 ### `Hash`
 
 ```sysl
@@ -2198,6 +2231,21 @@ trait Shr[Rhs = Self, Out = Self]
 | Member | Signature | Description |
 |---|---|---|
 | `shr` | `shr(self, rhs: Rhs) -> Out` |  |
+
+### `SimpleEnum`
+
+```sysl
+trait SimpleEnum
+    type Repr: Integer
+```
+
+Every simple enum -- one whose variants carry nothing -- and nothing else: a family that is
+**closed** for the reason `Integer` is. Its members are declared one enum at a time, so the blocks
+written over it (`impl[E: SimpleEnum] Tr for E`) are written once, and the compiler alone says
+which types belong: an enum whose variants carry data is not one of them.
+
+`Repr` is the enum's underlying integer, the type written after its name (`enum Colour: i8`), or
+the one the compiler chose for it.
 
 ### `Sub`
 
@@ -2787,6 +2835,19 @@ impl FromIter[char] for string
 ```
 
 The walk's characters, encoded as UTF-8.
+
+### FromRepr for E
+
+```sysl
+impl[E: SimpleEnum] FromRepr for E
+```
+
+`Colour.try(n)` -- the conversion `Colour(n)` is, except that a value the enum does not declare
+answers `None` rather than trapping, which is what a program reading an integer off a wire wants.
+The argument may be any integer: one outside `Repr`'s range is none of the variants, so it answers
+`None` too, compared by value and never truncated. Over an argument of type `Repr` the range test
+folds away, leaving no test at all when every bit pattern is a variant and one membership test
+otherwise.
 
 ### Hash for (..A)
 
