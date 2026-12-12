@@ -152,6 +152,17 @@ private slot_of(slots: Buf[(string, string)], name: string) -> Option[string]
     None
 end slot_of
 
+// **The clobber that says "the condition flags", in the spelling the target's backend reads.** LLVM
+// drops a clobber name it does not know without a word, so the name has to be the backend's own.
+// `{cc}` is the flags on the Arm targets (NZCV, CPSR). The x86 backend has no `{cc}`: its flags are
+// `{flags}`, and with them go the direction flag and the x87 status word, the three clang writes for
+// every x86 block. RISC-V and WebAssembly keep no flags register, so there is nothing to name.
+private flags_clobbers(cpu: Cpu) -> string =
+    match cpu
+        Aarch64 | Thumb | Craft -> "~{cc}"
+        X86_64 | X86 -> "~{dirflag},~{fpsr},~{flags}"
+        Riscv64 | Riscv32 | Wasm32 -> ""
+
 // LLVM's constraint string, in the order the call's operands are passed.
 //
 // Outputs come first because that is the order LLVM reads them in, and it is why the operand
@@ -161,8 +172,8 @@ end slot_of
 // **Memory and the condition flags are clobbered unless the arm claims otherwise**, and that is the
 // conservative direction on purpose: assuming them costs optimization quality across a handful of
 // instructions; not assuming them costs a value kept where the block overwrote it, which is a wrong
-// answer with nothing to point at. `preserves flags` leaves out `~{cc}`, the one spelling of the
-// flags written here for every target. `avoids memory` leaves out `~{memory}`; `preserves memory`
+// answer with nothing to point at. `preserves flags` leaves out the target's flags clobber
+// (`flags_clobbers`). `avoids memory` leaves out `~{memory}`; `preserves memory`
 // keeps it, because the clobber is also how the instruction selector learns the block may LOAD, and
 // what the block does not do -- store -- is said by the call's memory attribute (`asm_reach`).
 //
@@ -195,7 +206,9 @@ private asm_constraints(e: *Emit, operands: Buf[TAsmOperand], effects: AsmEffect
         parts.push(s"~{${clobber}}")
 
     if effects.memory != MemoryAvoided then parts.push("~{memory}")
-    if !effects.keeps_flags then parts.push("~{cc}")
+    val flags = flags_clobbers(e.target.cpu)
+
+    if !effects.keeps_flags && flags != "" then parts.push(flags)
 
     var b = str_builder()
 
