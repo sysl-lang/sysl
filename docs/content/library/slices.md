@@ -1,6 +1,6 @@
 ---
 title: The slices module
-summary: "`sysl.slices` — the operations over a built-in slice: searching, comparing, reversing, a copy that is right where the two slices overlap, two sorts that neither of them allocates, a binary search that answers where a missing value belongs, a sum and a dot product whose float order is the back end's, a zeroize the optimizer may not remove, and the pointer a C binding hands across."
+summary: "`sysl.slices` — the operations over a built-in slice: searching, comparing, reversing, a copy that is right where the two slices overlap, two sorts that neither of them allocates, a binary search that answers where a missing value belongs, a median and percentiles that are always an element of the slice, a sum and a dot product whose float order is the back end's, a zeroize the optimizer may not remove, and the pointer a C binding hands across."
 weight: 55
 ---
 
@@ -661,6 +661,85 @@ Some((1, b)) Some((3, c))
 Some((1, b)) Some((3, c))
 None
 ```
+
+## The median and the percentiles
+
+`median(xs)` answers the middle element and `percentile(xs, p)` the `p`th percentile, each `None` for
+an empty slice. **The answer is always an element of the slice**: nothing is averaged and nothing is
+interpolated, so both ask only for `Ord` and work for an integer, a string or a record with no
+rounding question. The median of an even count is the **lower** of the two middle elements. A
+percentile is the **nearest-rank** one — the element at rank `ceil(p / 100 · n)`, counting from 1 —
+so `0` is the least element, `100` the greatest, and `percentile(xs, 50)` is `median(xs)`:
+
+```sysl
+import sysl.slices.{median, percentile}
+
+val xs = [40, 10, 30, 20]
+
+println(median(xs), percentile(xs, 50))
+println(percentile(xs, 0), percentile(xs, 25), percentile(xs, 26), percentile(xs, 100))
+println(median(["pear", "apple", "fig"]), median(xs[..<0]))
+println(xs)
+```
+
+```output
+Some(20) Some(20)
+Some(10) Some(10) Some(20) Some(40)
+Some(fig) None
+[40, 10, 30, 20]
+```
+
+**The slice is left as it was**, as the last line shows. Each call sorts a copy, which is one
+allocation of the slice's size, given back before the call answers — these are the only functions of
+the module that allocate. A slice that is already in order has `median_sorted` and
+`percentile_sorted`, which are one subscript each, allocate nothing, and are what a target with no
+allocator calls; they are also the cheaper way to several percentiles of one slice:
+
+```sysl
+import sysl.slices.{sort, median_sorted, percentile_sorted}
+
+var latencies = [31, 12, 250, 18, 22, 15, 19, 14, 90, 17]
+
+sort(latencies)
+println(median_sorted(latencies), percentile_sorted(latencies, 90), percentile_sorted(latencies, 99))
+```
+
+```output
+Some(18) Some(90) Some(250)
+```
+
+`p` must be within `0..100`. A debug build stops on one that is not — a NaN included — with
+`panic: percentile: p must be within 0..100` and the place of the call:
+
+```sysl
+import sysl.slices.percentile
+
+println(percentile([1, 2, 3], 101))
+```
+
+```output trap
+```
+
+**A float is not `Ord`**, because a NaN is unordered with everything, so a float slice takes the
+`_by` form with the order it means. `total_lt` is IEEE totalOrder, under which every value has a
+place: a negative NaN before everything, a positive one after, and `-0.0` before `0.0`.
+
+```sysl
+import sysl.slices.{median_by, percentile_by}
+
+val readings = [2.5, real.nan(), -1.0, 0.5, 7.0]
+
+println(median_by(readings, (a, b) -> a.total_lt(b)))
+println(percentile_by(readings, 100, (a, b) -> a.total_lt(b)))
+```
+
+```output
+Some(2.5)
+Some(NaN)
+```
+
+A `[]Total[real]` ([`sysl.cmp`](/library/cmp/)) is `Ord` by that same order, and takes the plain
+forms.
 
 ## Adding a slice up
 
