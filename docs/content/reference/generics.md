@@ -696,6 +696,49 @@ expected, and the reverse. A type parameter is not a value, though. It is the na
 against, and the body may ask it something its base would answer differently. `T::Max` is the only
 such question.
 
+**A parameter bounded by `Integer` or `FixedPoint` is the exception: it is solved to the base.** The
+members those two families promise are the base's — `wrap`, a sum that leaves the range — and they
+are not all meaningful inside a range, so a body written against the bound is never read at a type
+that checks its values. An argument of such a type passes as its base, and the parameter is the base:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+top[I: Integer](n: I) -> I = I::Max
+
+val s: Small = 2
+
+println(past(s), top(s))
+```
+
+```output
+7 2147483647
+```
+
+Naming the constrained type outright is refused at the call, with the base to write:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+
+val s: Small = 2
+
+println(past[Small](s))
+```
+
+```error
+'past' requires its type parameter 'I' to implement 'Integer', but Small does not — a constrained type meets 'Integer' through its base, so write int for 'I'
+```
+
+A subtype that checks nothing — a second name for its base, a plain `new` type — is untouched, and
+so is every blanket `impl`: `impl[T: Integer] Show for T` still answers at a `Small`, whose `Self`
+is the `Small`. A parameter no value settles as the base stays the type written too — a `[]Small`
+handed to a `[]I`, or a `new` type with a range, whose values convert only where a conversion is
+written — and a body reaches such a type's base through
+[`T::Base`](/reference/reflection/).
+
 **`null` is not consulted at all; it waits.** Unlike a literal, it has no default to fall back on.
 The argument that cannot contribute is set aside, the others solve the parameter, and `null` is then
 read against the result:
@@ -2045,7 +2088,8 @@ println(low(65), n)
 `T(b)` is a conversion written with the parameter's name, resolved at each instantiation, so both
 directions follow one rule. An instantiation at a **constrained subtype** or a **simple enum** uses
 that type's own checked cast, since the scalar conversion has no meaning for either: `T(x)` at an
-`Age` is `Age(x)`, including its trap.
+`Age` is `Age(x)`, including its trap. (A function's parameter bounded by `Integer` or `FixedPoint`
+is never a constrained subtype: [it is solved to the base](#inference-is-bidirectional).)
 
 **Construction is deliberately excluded.** A struct's positional constructor takes a field list
 rather than a value, and a generic body should not fill in an unknown struct's fields by position
