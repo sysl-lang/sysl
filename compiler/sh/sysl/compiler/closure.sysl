@@ -1757,17 +1757,6 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
     // passes and the parameters after it are the ones a program wrote.
     params.push((inner.bind("self", self_ty), self_ty))
 
-    for i in 0..<names.len()
-        val unique = inner.bind(names[i], ptypes[i])
-
-        params.push((unique, ptypes[i]))
-
-        if i < spells.len() then inner.spell_binding(unique, spells[i])
-
-        // The registrar a `park` was handed takes the task's waker as its one parameter.
-        if cx.reading_registrar && names.len() == 1 && type_eq(ptypes[i], waker_type(cx))
-            inner.wakers.push(unique)
-
     // A `TField` names the DECLARED field, as every other one does: the emitter turns it into a stored
     // slot itself, skipping what takes no room. A capture that takes none (a callable with no
     // captures of its own, once its generic body is instantiated) still has a field.
@@ -1790,6 +1779,20 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         if holds_waker(cx, captured[i]) then inner.wakers.push(unique)
 
         inner.captured.push((unique, read))
+
+    // The parameters are bound after the captures, being nearer: an interpolator captured for a
+    // prefix shares its name with a parameter that is none, and the name read anywhere else is the
+    // parameter.
+    for i in 0..<names.len()
+        val unique = inner.bind(names[i], ptypes[i])
+
+        params.push((unique, ptypes[i]))
+
+        if i < spells.len() then inner.spell_binding(unique, spells[i])
+
+        // The registrar a `park` was handed takes the task's waker as its one parameter.
+        if cx.reading_registrar && names.len() == 1 && type_eq(ptypes[i], waker_type(cx))
+            inner.wakers.push(unique)
 
     // A closure is a body of its own, so the nested functions of the body it was written in are
     // names it may not reach -- and it is told so rather than told they stand for nothing.
@@ -2185,7 +2188,11 @@ private on_receiver(e: Expr, recv: Expr) -> Expr = *e.kind match
 // body did not declare it: a parameter, a local or a loop variable of the body's own shadows the
 // outer name exactly as it would anywhere else, and a name that resolves to a declaration rather
 // than to a local is reached the way any other function reaches it.
-captures_where(keep: &Fn(string) -> bool, body: Buf[Stmt], bound: Buf[string]) -> Buf[string]
+//
+// `keep` is asked of each such name with `false`, and with `true` of an interpolation prefix the
+// body did declare: whether the scope around has an interpolator under it, which the body's own
+// binding does not hide unless it is one.
+captures_where(keep: &Fn(string, bool) -> bool, body: Buf[Stmt], bound: Buf[string]) -> Buf[string]
     var found: Buf[string] = buf()
 
     read_block(keep, body, bound, &found)
@@ -2194,20 +2201,21 @@ end captures_where
 
 // The same, for a closure: what counts is a name the enclosing scope has something under.
 private captures(cx: &Analyzer, body: Buf[Stmt], bound: Buf[string]) -> Buf[string] =
-    captures_where(n -> cx.lookup(n).is_some(), body, bound)
+    captures_where((n, prefix) -> if prefix then interpolator_local(cx, n) else cx.lookup(n).is_some(),
+                   body, bound)
 
 // A block is its own scope, so what it declares is gone at its end and nothing after it sees one.
 //
 // A binding is in scope for what comes **after** it, so the shadow starts at the declaration and
 // the initializer is still read outside it -- `var n = n` captures the outer `n`.
-private read_block(keep: &Fn(string) -> bool, stmts: Buf[Stmt], bound: Buf[string], found: *Buf[string])
+private read_block(keep: &Fn(string, bool) -> bool, stmts: Buf[Stmt], bound: Buf[string], found: *Buf[string])
     var here = copied(bound)
 
     for item in stmts
         read_stmt(keep, item, &here, found)
 end read_block
 
-private read_stmt(keep: &Fn(string) -> bool, s: Stmt, bound: *Buf[string], found: *Buf[string])
+private read_stmt(keep: &Fn(string, bool) -> bool, s: Stmt, bound: *Buf[string], found: *Buf[string])
     *s.kind match
         ExprStmt(e) -> read_expr(keep, e, *bound, found)
         VarDecl(name, _, init, _, _, _, _, _) ->
@@ -2277,26 +2285,26 @@ private read_stmt(keep: &Fn(string) -> bool, s: Stmt, bound: *Buf[string], found
         _ -> ()
 end read_stmt
 
-private read_each(keep: &Fn(string) -> bool, es: Buf[Expr], bound: Buf[string], found: *Buf[string])
+private read_each(keep: &Fn(string, bool) -> bool, es: Buf[Expr], bound: Buf[string], found: *Buf[string])
     for item in es
         read_expr(keep, item, bound, found)
 
-private read_opt(keep: &Fn(string) -> bool, e: Option[Expr], bound: Buf[string], found: *Buf[string])
+private read_opt(keep: &Fn(string, bool) -> bool, e: Option[Expr], bound: Buf[string], found: *Buf[string])
     e match
         Some(v) -> read_expr(keep, v, bound, found)
         None -> ()
 
-private read_opt_block(keep: &Fn(string) -> bool, ss: Option[Buf[Stmt]], bound: Buf[string],
+private read_opt_block(keep: &Fn(string, bool) -> bool, ss: Option[Buf[Stmt]], bound: Buf[string],
                        found: *Buf[string])
     ss match
         Some(b) -> read_block(keep, b, bound, found)
         None -> ()
 
 // A name is a capture where the body did not bind it and the scope around the closure has one.
-private read_expr(keep: &Fn(string) -> bool, e: Expr, bound: Buf[string], found: *Buf[string])
+private read_expr(keep: &Fn(string, bool) -> bool, e: Expr, bound: Buf[string], found: *Buf[string])
     *e.kind match
         Ident(n) ->
-            if !names_hold(bound, n) && keep(n) && !names_hold(*found, n) then
+            if !names_hold(bound, n) && keep(n, false) && !names_hold(*found, n) then
                 found.push(n)
         // A closure inside this one captures from further out through this one, so what it reads is
         // read here too -- which is what makes capture reach through a nesting.
@@ -2344,8 +2352,16 @@ private read_expr(keep: &Fn(string) -> bool, e: Expr, bound: Buf[string], found:
 
             for item in fields
                 read_expr(keep, item.value, bound, found)
+        // A prefix is looked up among interpolators, so a binding of the body that is none does
+        // not hide the one outside it: past such a binding `keep` is asked for an interpolator.
         Interp(callee, _, holes) ->
-            read_expr(keep, callee, bound, found)
+            *callee.kind match
+                Ident(n) ->
+                    if !names_hold(bound, n)
+                        read_expr(keep, callee, bound, found)
+                    else if keep(n, true) && !names_hold(*found, n)
+                        found.push(n)
+                _ -> read_expr(keep, callee, bound, found)
 
             for h in holes
                 read_expr(keep, h.value, bound, found)
@@ -2459,10 +2475,10 @@ end pattern_binds_into
 
 // Every name a pattern **reads** -- the quoted ones, which reference something already declared
 // rather than binding it.
-private pattern_reads(keep: &Fn(string) -> bool, p: Pattern, bound: Buf[string], found: *Buf[string])
+private pattern_reads(keep: &Fn(string, bool) -> bool, p: Pattern, bound: Buf[string], found: *Buf[string])
     *p.kind match
         EqPattern(name) ->
-            if !names_hold(bound, name) && keep(name) &&
+            if !names_hold(bound, name) && keep(name, false) &&
                !names_hold(*found, name) then
                 found.push(name)
         BindPattern(_, inner) -> pattern_reads(keep, inner, bound, found)

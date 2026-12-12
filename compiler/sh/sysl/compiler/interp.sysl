@@ -68,6 +68,25 @@ interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes:
 
     discard_trial(cx, tried)
 
+    // A qualified prefix whose qualifier a local hides (`sysl.s"…"` beside a local `sysl`) is read
+    // past that local where the local's own member is no interpolator.
+    if head == Unknown || !satisfies(cx.an, wanted, head)
+        val qualifier = hidden_qualifier(cx, written)
+
+        if qualifier.is_some()
+            cx.prefix_pins.push(PrefixPin(written.span.start, qualifier.unwrap(), None))
+            tried = begin_trial(cx)
+
+            val past = texpr_type(type_expr(cx, callee, None))
+
+            discard_trial(cx, tried)
+
+            if past != Unknown && satisfies(cx.an, wanted, past)
+                head = past
+            else
+                cx.prefix_pins.truncate(pins)
+    end if
+
     // Past the locals and what the module and its imports name, the library's own.
     if *written.kind is Ident(_) && (head == Unknown || !satisfies(cx.an, wanted, head))
         if head != Unknown && holder.is_none() then holder = Some(s"a value of type '${type_show(head)}'")
@@ -75,6 +94,9 @@ interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes:
         val library = expr(written.span, Field(expr(written.span, Ident("sysl")), name, written.span))
 
         cx.prefix_pins.truncate(pins)
+
+        if cx.lookup("sysl").is_some() then cx.prefix_pins.push(PrefixPin(written.span.start, "sysl", None))
+
         tried = begin_trial(cx)
         head = texpr_type(type_expr(cx, library, None))
         discard_trial(cx, tried)
@@ -102,6 +124,21 @@ interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes:
     cx.prefix_pins.truncate(pins)
     made
 end interp_expr
+
+// Whether the innermost local of that name is an interpolator -- what a closure or a nested function
+// captures for a prefix its own body binds as something else (`closure.sysl`'s `captures_where`).
+interpolator_local(cx: &Analyzer, name: string) -> bool
+    val l = cx.lookup(name)
+
+    l.is_some() && l.unwrap().ty != Unknown &&
+        satisfies(cx.an, plain_bound(library_key("Interpolator"), buf()), l.unwrap().ty)
+
+// The local a qualified prefix's first name is, where it is one.
+private hidden_qualifier(cx: &Analyzer, written: Expr) -> Option[string] = *written.kind match
+    Field(receiver, _, _) -> *receiver.kind match
+        Ident(q) -> if cx.lookup(q).is_some() then Some(q) else None
+        _ -> hidden_qualifier(cx, receiver)
+    _ -> None
 
 // The literal as calls on the builder of a prefix already found, whose type is `head`.
 private interp_built(cx: &Analyzer, span: Span, callee: Expr, head: Type, parts: Buf[string],

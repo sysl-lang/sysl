@@ -98,7 +98,9 @@ lower_nested_group(cx: &Analyzer, span: Span, group: Buf[FuncDecl]) -> Buf[TStmt
         for j in 0..<d.params.len()
             bound.push(d.params[j].name)
 
-        val reads = captures_where(n -> cx.lookup(n).is_some(), d.body, bound)
+        val reads = captures_where(
+            (n, prefix) -> if prefix then interpolator_local(cx, n) else cx.lookup(n).is_some(),
+            d.body, bound)
 
         for j in 0..<reads.len()
             if !holds_string(captured, reads[j]) then captured.push(reads[j])
@@ -328,7 +330,7 @@ group_needs(group: Buf[FuncDecl], candidates: Buf[string]) -> Buf[string]
         for j in 0..<d.params.len()
             bound.push(d.params[j].name)
 
-        val reads = captures_where(n -> holds_string(candidates, n), d.body, bound)
+        val reads = captures_where((n, prefix) -> !prefix && holds_string(candidates, n), d.body, bound)
 
         for j in 0..<reads.len()
             if !holds_string(out, reads[j]) then out.push(reads[j])
@@ -464,17 +466,6 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
     for t in d.tparams
         tparams.push(t)
 
-    for param in d.params
-        val ty = resolve_type(a, f.scope, param.typ, subst)
-
-        val unique = inner.bind(param.name, ty, written_name(inner, param.span.start, param.name))
-
-        // A parameter `@crossing(copy …)` names is handed over as a copy, as a top-level one is.
-        if holds_string(d.marks.copies, param.name) then inner.copied.push(unique)
-
-        params.push((unique, ty))
-        inner.spell_binding(unique, spelling_of(param.typ, ty, tparams))
-
     for i in 0..<f.captured.len()
         val stored = f.env.fields[i].1
         val field = TExpr(span, TField(TExpr(span, TDeref(TExpr(span, TLoad("self", self_ty)), env)),
@@ -501,6 +492,19 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
         end if
 
         inner.captured.push(reached)
+
+    // The parameters are bound after the captures, being nearer: an interpolator captured for a
+    // prefix shares its name with a parameter that is none.
+    for param in d.params
+        val ty = resolve_type(a, f.scope, param.typ, subst)
+
+        val unique = inner.bind(param.name, ty, written_name(inner, param.span.start, param.name))
+
+        // A parameter `@crossing(copy …)` names is handed over as a copy, as a top-level one is.
+        if holds_string(d.marks.copies, param.name) then inner.copied.push(unique)
+
+        params.push((unique, ty))
+        inner.spell_binding(unique, spelling_of(param.typ, ty, tparams))
 
     // A sibling is in scope throughout the group, so a body may call one written below it. What a
     // body does *not* reach is a nested function of the frame around it, and remembering their
