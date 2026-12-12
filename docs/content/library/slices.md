@@ -664,36 +664,14 @@ None
 
 ## The median and the percentiles
 
-`median(xs)` answers the middle element and `percentile(xs, p)` the `p`th percentile, each `None` for
-an empty slice. **The answer is always an element of the slice**: nothing is averaged and nothing is
-interpolated, so both ask only for `Ord` and work for an integer, a string or a record with no
-rounding question. The median of an even count is the **lower** of the two middle elements. A
-percentile is the **nearest-rank** one — the element at rank `ceil(p / 100 · n)`, counting from 1 —
-so `0` is the least element, `100` the greatest, and `percentile(xs, 50)` is `median(xs)`:
-
-```sysl
-import sysl.slices.{median, percentile}
-
-val xs = [40, 10, 30, 20]
-
-println(median(xs), percentile(xs, 50))
-println(percentile(xs, 0), percentile(xs, 25), percentile(xs, 26), percentile(xs, 100))
-println(median(["pear", "apple", "fig"]), median(xs[..<0]))
-println(xs)
-```
-
-```output
-Some(20) Some(20)
-Some(10) Some(10) Some(20) Some(40)
-Some(fig) None
-[40, 10, 30, 20]
-```
-
-**The slice is left as it was**, as the last line shows. Each call sorts a copy, which is one
-allocation of the slice's size, given back before the call answers — these are the only functions of
-the module that allocate. A slice that is already in order has `median_sorted` and
-`percentile_sorted`, which are one subscript each, allocate nothing, and are what a target with no
-allocator calls; they are also the cheaper way to several percentiles of one slice:
+Of a slice that is already in order, `median_sorted(xs)` answers the middle element and
+`percentile_sorted(xs, p)` the `p`th percentile, each `None` for an empty slice. **The answer is
+always an element of the slice**: nothing is averaged and nothing is interpolated, so neither asks
+anything of the element type, and an integer has no rounding question. The median of an even count
+is the **lower** of the two middle elements. A percentile is the **nearest-rank** one — the element
+at rank `ceil(p / 100 · n)`, counting from 1 — so `0` is the first element, `100` the last, and
+`percentile_sorted(xs, 50)` is `median_sorted(xs)`. Each is one subscript, allocates nothing, and is
+what a target with no allocator calls:
 
 ```sysl
 import sysl.slices.{sort, median_sorted, percentile_sorted}
@@ -702,44 +680,25 @@ var latencies = [31, 12, 250, 18, 22, 15, 19, 14, 90, 17]
 
 sort(latencies)
 println(median_sorted(latencies), percentile_sorted(latencies, 90), percentile_sorted(latencies, 99))
+println(percentile_sorted(latencies, 0), percentile_sorted(latencies, 10), percentile_sorted(latencies, 11))
+println(median_sorted(latencies[..<0]))
 ```
 
 ```output
 Some(18) Some(90) Some(250)
+Some(12) Some(12) Some(14)
+None
 ```
 
-`p` must be within `0..100`. A debug build stops on one that is not — a NaN included — with
-`panic: percentile: p must be within 0..100` and the place of the call:
+Nothing checks that the slice is in order; the answer for an unsorted one is merely whichever
+element is at that place. `p` must be within `0..100`, and a debug build stops on one that is not —
+a NaN included — with `panic: percentile: p must be within 0..100` and the place of the call; a
+release build holds the rank within the slice instead.
 
-```sysl
-import sysl.slices.percentile
-
-println(percentile([1, 2, 3], 101))
-```
-
-```output trap
-```
-
-**A float is not `Ord`**, because a NaN is unordered with everything, so a float slice takes the
-`_by` form with the order it means. `total_lt` is IEEE totalOrder, under which every value has a
-place: a negative NaN before everything, a positive one after, and `-0.0` before `0.0`.
-
-```sysl
-import sysl.slices.{median_by, percentile_by}
-
-val readings = [2.5, real.nan(), -1.0, 0.5, 7.0]
-
-println(median_by(readings, (a, b) -> a.total_lt(b)))
-println(percentile_by(readings, 100, (a, b) -> a.total_lt(b)))
-```
-
-```output
-Some(2.5)
-Some(NaN)
-```
-
-A `[]Total[real]` ([`sysl.cmp`](/library/cmp/)) is `Ord` by that same order, and takes the plain
-forms.
+**The forms that take a slice in any order** — `median`, `percentile`, `median_by`,
+`percentile_by` — sort a copy and leave the slice as it was, which takes an allocator, so they are
+in [`sysl.buf`](/library/buf/#the-median-and-the-percentiles-of-a-slice-in-any-order) beside
+`sorted`.
 
 ## Adding a slice up
 

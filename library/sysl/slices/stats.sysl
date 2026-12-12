@@ -1,22 +1,17 @@
 module sysl.slices
+@no_alloc
 
-// Order statistics: the median of a slice, and any other percentile of it.
+// Order statistics of a slice that is already in order: its median, and any other percentile of it.
 //
 // **Every answer here is an ELEMENT of the slice.** Nothing is averaged and nothing is interpolated,
-// so the functions ask only for an order: they work for an integer with no rounding question, and
-// for a string, a tuple or a record exactly as they do for a number. The median of an even count is
-// the LOWER of the two middle elements, and a percentile is the nearest-rank one.
+// so the functions ask nothing of the element type: they work for an integer with no rounding
+// question, and for a string, a tuple or a record exactly as they do for a number. The median of an
+// even count is the LOWER of the two middle elements, and a percentile is the nearest-rank one.
 //
-// **Three forms of each.** The `_sorted` form reads a slice that is already in order: it is one
-// subscript, allocates nothing, and is the one a freestanding target can reach. The plain form and
-// the `_by` form take a slice in any order and LEAVE IT AS IT WAS: each sorts a copy, which is ONE
-// allocation of the slice's own size, given back before the function answers. These four are the
-// only functions of `sysl.slices` that allocate, which is why this file alone does not say
-// `@no_alloc`; a caller who may not allocate sorts its own storage and calls the `_sorted` form.
-//
-// **A float is not `Ord`**, so a float slice takes the `_by` form with the order it means --
-// `median_by(xs, (a, b) -> a.total_lt(b))` is IEEE totalOrder, under which every NaN has a place
-// (negative ones before everything, positive ones after) -- or is a `[]Total[real]`, which is `Ord`.
+// **These read; they do not sort.** Each is one subscript, allocates nothing, and is what a
+// freestanding target can reach. The forms that take a slice in any order and leave it as it was --
+// `median`, `median_by`, `percentile`, `percentile_by` -- sort a copy, so they are in `sysl.buf`,
+// beside `sorted`, where the allocating forms of this module's algorithms live.
 
 /** The middle element of a slice that is already in order, or `None` for an empty one.
  *
@@ -25,7 +20,8 @@ module sysl.slices
  * element type, and for an integer without a rounding question.
  *
  * One subscript and no allocation. The slice must be in order already -- nothing checks it, and the
- * answer for an unsorted slice is merely whichever element is in the middle.
+ * answer for an unsorted slice is merely whichever element is in the middle. A slice in any order
+ * has `sysl.buf.median`, which sorts a copy.
  */
 const median_sorted[T](xs: []const T) -> Option[T]
     if xs.len == 0 then return None
@@ -44,7 +40,8 @@ const median_sorted[T](xs: []const T) -> Option[T]
  * release build holds the rank within the slice instead, so a `p` below the range answers the first
  * element and one above it the last.
  *
- * One subscript and no allocation; the slice must be in order already, and nothing checks it.
+ * One subscript and no allocation; the slice must be in order already, and nothing checks it. A
+ * slice in any order has `sysl.buf.percentile`, which sorts a copy.
  */
 @track_caller
 const percentile_sorted[T](xs: []const T, p: real) -> Option[T]
@@ -57,7 +54,7 @@ const percentile_sorted[T](xs: []const T, p: real) -> Option[T]
 
 /** The nearest rank of the `p`th percentile among `n` elements, `n` at least 1: `ceil(p / 100 · n)`
  * held within `1..n`. A `p` that is not above zero -- a NaN among them -- answers 1.
- * Visible to the module rather than to this file, so `tests.sysl` can assert its arithmetic directly.
+ * Visible to the module rather than to this file, so its tests can assert the arithmetic directly.
  */
 private[slices] const nearest_rank(n: usize, p: real) -> usize
     if p >= 100.0 then return n
@@ -72,57 +69,3 @@ private[slices] const nearest_rank(n: usize, p: real) -> usize
 
     rank
 end nearest_rank
-
-/** The middle element of a slice in any order, or `None` for an empty one. **For an even count it is
- * the LOWER middle element**, so the answer is always an element of the slice: `median([4, 1, 3, 2])`
- * is `Some(2)`.
- *
- * **`xs` is left as it was.** A copy is sorted, which is one allocation of the slice's size, given
- * back before this answers. A slice already in order wants `median_sorted`, which allocates nothing.
- */
-median[T: Ord](xs: []const T) -> Option[T] = median_by(xs, (a, b) -> a < b)
-
-/** `median` under a comparison the caller gives, which is the form a float slice takes: a float is
- * not `Ord`, and `median_by(xs, (a, b) -> a.total_lt(b))` orders it by IEEE totalOrder, a NaN placed
- * where that order puts it. Where `lt` holds several elements equal, which of them is answered is
- * not promised.
- */
-median_by[T](xs: []const T, lt: (T, T) -> bool) -> Option[T]
-    if xs.len == 0 then return None
-
-    median_sorted(sorted_copy(xs, lt))
-
-/** The `p`th percentile of a slice in any order, by the nearest-rank rule `percentile_sorted`
- * describes, or `None` for an empty one. `percentile(xs, 50)` is `median(xs)`.
- *
- * **`p` must be within `0..100`, and a debug build traps on one that is not**, whether or not the
- * slice is empty.
- *
- * **`xs` is left as it was.** A copy is sorted, which is one allocation of the slice's size, given
- * back before this answers. Several percentiles of one slice are cheaper as one sort and
- * `percentile_sorted` for each.
- */
-@track_caller
-percentile[T: Ord](xs: []const T, p: real) -> Option[T] = percentile_by(xs, p, (a, b) -> a < b)
-
-/** `percentile` under a comparison the caller gives -- the form a float slice takes, as `median_by`
- * is.
- */
-@track_caller
-percentile_by[T](xs: []const T, p: real, lt: (T, T) -> bool) -> Option[T]
-#if debug
-    assert(p >= 0.0 && p <= 100.0, "percentile: p must be within 0..100")
-#endif
-    if xs.len == 0 then return None
-
-    Some(sorted_copy(xs, lt)[nearest_rank(xs.len, p) - 1])
-
-/** The elements of a slice that is not empty, in order, in storage of their own: the one allocation
- * the forms above make.
- */
-private sorted_copy[T](xs: []const T, lt: (T, T) -> bool) -> []T
-    var out: []T = [xs[0]; xs.len]
-
-    for i in 1..<xs.len do out[i] = xs[i]
-    sort_by(out, lt)
-    out
