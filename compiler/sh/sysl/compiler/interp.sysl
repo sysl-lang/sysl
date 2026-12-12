@@ -1,0 +1,231 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.{StrBuilder, str_builder}
+
+// An interpolated literal, `id"a${e1}b${e2}%0${w}d"`, read as calls on `id`'s builder
+// (`reference/strings.md § Interpolation`; the traits are `library/sysl/interp.sysl`'s).
+//
+// **The prefix is a value, resolved as any name is** -- a local, a parameter, an import, the root
+// module's `s` and `f` -- whose type implements `Interpolator`. The literal becomes
+//
+//     { val $i = id; val $h0 = e1; val $h1 = e2; val $c0 = w
+//       var $b = $i.start(<literal bytes>, 2)
+//       $b.literal("a"); $b.hole($h0); $b.literal("b"); $b.hole_spec["%0*d"]($h1, $c0, -1)
+//       $b.finish() }
+//
+// -- the prefix first, then every hole and count in the order written, and only then is anything
+// rendered, so a `?` in a hole leaves before the builder exists. A literal with no holes is
+// `id.whole("text")`, which `s` answers with the literal itself.
+//
+// **A specifier is one only where the builder implements `SpecBuilding`.** The lexer takes a
+// candidate after every hole; for any other builder it is read back as the text it was written as,
+// its count holes becoming ordinary holes (`s"${n}%d"` prints `7%d`).
+//
+// **Each hole's call is positioned at the hole**, so a `compile_error` raised inside `hole` or
+// `hole_spec` points at what the reader wrote there; the rest is positioned at the literal.
+interp_expr(cx: &Analyzer, span: Span, callee: Expr, parts: Buf[string], holes: Buf[InterpHole],
+            expected: Option[Type]) -> TExpr
+    val name = interp_name(callee)
+
+    // Typed on trial first: what the builder is decides how the specifiers read, and a prefix that
+    // is no interpolator is refused here in the literal's own words.
+    val tried = begin_trial(cx)
+    val head = texpr_type(type_expr(cx, callee, None))
+
+    discard_trial(cx, tried)
+
+    if head == Unknown && *callee.kind is Ident(_)
+        return cx.err(span, s"no interpolator '${name}' is in scope — '${name}\"…\"' calls the value " +
+                      s"named '${name}', whose type implements 'Interpolator'")
+
+    if head != Unknown && !satisfies(cx.an, plain_bound(library_key("Interpolator"), buf()), head)
+        return cx.err(span, s"'${name}' here is a value of type '${type_show(head)}', not an " +
+                      s"interpolator — '${name}\"…\"' needs a value whose type implements " +
+                      s"'Interpolator'; rename the local, or write 'sysl.${name}\"…\"'")
+
+    val builder = if head == Unknown then None else assoc_type_opt(cx.an, head, "Builder")
+    val specs = builder match
+        Some(b) -> satisfies(cx.an, plain_bound(library_key("SpecBuilding"), buf()), b)
+        None -> false
+
+    val pieces = interp_pieces(parts, holes, specs)
+
+    if pieces.holes == 0
+        var text: Buf[Expr] = buf()
+
+        text.push(expr(span, StrLit(pieces.text_of_whole())))
+        return type_expr(cx, expr(span, Call(expr(span, Field(callee, "whole", span)), text)), expected)
+
+    val tag = s"${span.start}"
+    val head_name = s"${ModuleSep}i${tag}"
+    val builder_name = s"${ModuleSep}b${tag}"
+    var stmts: Buf[Stmt] = buf()
+
+    stmts.push(val_stmt(span, head_name, callee))
+
+    // Every hole and count is bound before the builder starts, in the order written.
+    var bound = 0
+
+    for item in pieces.items
+        if item.hole.is_some()
+            val h = item.hole.unwrap()
+
+            stmts.push(val_stmt(h.span, s"${ModuleSep}h${tag}_${bound}", h.value))
+            bound += 1
+
+            for c in h.counts
+                stmts.push(val_stmt(c.span, s"${ModuleSep}h${tag}_${bound}", c))
+                bound += 1
+
+    var start_args: Buf[Expr] = buf()
+
+    start_args.push(int_lit(span, pieces.literal_bytes))
+    start_args.push(int_lit(span, pieces.holes))
+    stmts.push(stmt(span, VarDecl(builder_name, None,
+        Some(expr(span, Call(expr(span, Field(expr(span, Ident(head_name)), "start", span)), start_args))),
+        File, None, None, OneCopy, None)))
+
+    var taken = 0
+
+    for item in pieces.items
+        if item.hole.is_none()
+            var args: Buf[Expr] = buf()
+
+            args.push(expr(span, StrLit(item.text)))
+            stmts.push(stmt(span, ExprStmt(builder_call(span, builder_name, "literal", None, args))))
+            continue
+
+        val h = item.hole.unwrap()
+        var args: Buf[Expr] = buf()
+
+        args.push(expr(h.span, Ident(s"${ModuleSep}h${tag}_${taken}")))
+        taken += 1
+
+        if h.spec == ""
+            stmts.push(stmt(h.span, ExprStmt(builder_call(h.span, builder_name, "hole", None, args))))
+            continue
+
+        // The first `*` before the `.` is the width and the one after it the precision; a count not
+        // computed is the stand-in that says so (width 0, precision -1).
+        var width = int_lit(h.span, 0)
+        var prec = expr(h.span, Unary("-", int_lit(h.span, 1)))
+        var after_point = false
+
+        for c in h.spec.chars
+            if c == '.' then after_point = true
+
+            if c == '*'
+                val count = expr(h.span, Ident(s"${ModuleSep}h${tag}_${taken}"))
+
+                taken += 1
+
+                if after_point then prec = count else width = count
+
+        args.push(width)
+        args.push(prec)
+        stmts.push(stmt(h.span, ExprStmt(builder_call(h.span, builder_name, "hole_spec",
+                                                       Some(h.spec), args))))
+    end for
+
+    stmts.push(stmt(span, ExprStmt(builder_call(span, builder_name, "finish", None, buf()))))
+    type_expr(cx, expr(span, Block(stmts)), expected)
+end interp_expr
+
+// The prefix as the reader wrote it, for a diagnostic: `s`, or the last name of `sysl.s`.
+private interp_name(callee: Expr) -> string = *callee.kind match
+    Ident(n) -> n
+    Field(_, n, _) -> n
+    _ -> "?"
+
+// One step of the literal once the specifiers are settled: text, or a hole with its specifier.
+struct InterpItem
+    text: string
+    hole: Option[InterpHole]
+
+struct InterpPieces
+    items: Buf[InterpItem]
+    holes: usize
+    literal_bytes: usize
+
+impl InterpPieces
+    // The literal's text, for one with no holes.
+    text_of_whole(self) -> string
+        var out = str_builder()
+
+        for item in self.items
+            out.push(item.text)
+
+        out.finish()
+
+// The literal as text and holes. Where `specs` is false each specifier is read back as written: its
+// text is literal and each of its `*`s the count hole it stood for. Empty text is not kept, and text
+// run together is joined, so each `literal` call carries a whole run.
+private interp_pieces(parts: Buf[string], holes: Buf[InterpHole], specs: bool) -> InterpPieces
+    var items: Buf[InterpItem] = buf()
+    var text = str_builder()
+    var count: usize = 0
+    var bytes: usize = 0
+
+    text.push(parts[0])
+
+    for i in 0..<holes.len
+        val h = holes[i]
+
+        flush_text(&items, &text, &bytes)
+
+        if specs || h.spec == ""
+            items.push(InterpItem("", Some(h)))
+            count += 1
+        else
+            items.push(InterpItem("", Some(InterpHole(h.span, h.value, "", buf()))))
+            count += 1
+
+            var k = 0
+
+            for c in h.spec.chars
+                if c == '*'
+                    flush_text(&items, &text, &bytes)
+
+                    val n = h.counts[k]
+
+                    items.push(InterpItem("", Some(InterpHole(n.span, n, "", buf()))))
+                    count += 1
+                    k += 1
+                else
+                    text.push_char(c)
+
+        text.push(parts[i + 1])
+
+    flush_text(&items, &text, &bytes)
+    InterpPieces(items, count, bytes)
+
+private flush_text(items: *Buf[InterpItem], text: *StrBuilder, bytes: *usize)
+    val run = text.finish()
+
+    text.clear()
+
+    if run == "" then return
+
+    *bytes += run.bytes.len
+    items.push(InterpItem(run, None))
+
+private val_stmt(span: Span, name: string, value: Expr) -> Stmt =
+    stmt(span, ValDecl(name, None, value, File, None, None, OneCopy, None))
+
+private int_lit(span: Span, n: usize) -> Expr = expr(span, IntLit(s"${n}", 10, ""))
+
+// `$b.name(args)`, or `$b.name["spec"](args)` where a specifier is handed on as the method's
+// `const Spec: string`.
+private builder_call(span: Span, builder: string, name: string, spec: Option[string],
+                     args: Buf[Expr]) -> Expr
+    var callee = expr(span, Field(expr(span, Ident(builder)), name, span))
+
+    if spec.is_some()
+        var targs: Buf[Expr] = buf()
+
+        targs.push(expr(span, StrLit(spec.unwrap())))
+        callee = expr(span, TypeArgs(callee, targs, span))
+
+    expr(span, Call(callee, args))

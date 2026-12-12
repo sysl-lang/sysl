@@ -376,8 +376,9 @@ private nud(t: Spanned[Tok], p: *Parser) -> Expr
         StrLit(v) -> expr(at, StrLit(v))
         CStrLit(v) -> expr(at, CStrLit(v))
         BytesLit(v) -> expr(at, BytesLit(v))
-        StrInterp(parts, exprs, specs, starts, spec_exprs, spec_starts) ->
-            desugar_interp(p, at, parts, exprs, specs, starts, spec_exprs, spec_starts)
+        StrInterp(prefix, parts, exprs, specs, starts, spec_exprs, spec_starts) ->
+            interp_node(p, at, expr(at, Ident(prefix)), parts, exprs, specs, starts, spec_exprs,
+                        spec_starts)
         Ident(n) ->
             if n == "_" then expr(at, Ident(fresh_placeholder(p)))
             else if n == "await" && awaits_here(p) then parse_await(p, at)
@@ -421,7 +422,7 @@ private awaits_here(p: *Parser) -> bool = p.peek() match
     CStrLit(_) -> true
     BytesLit(_) -> true
     CharLit(_) -> true
-    StrInterp(_, _, _, _, _, _) -> true
+    StrInterp(_, _, _, _, _, _, _) -> true
     _ -> false
 
 // `await e`. The operand is read at `TryPower`, which takes every call, index and member access and
@@ -1117,6 +1118,14 @@ private led_field(lhs: Expr, p: *Parser) -> Expr
         QuotedIdent(n) ->
             p.bump()
             expr(from.to(at), Field(lhs, n, at))
+
+        // `sysl.s"…"`, `db.sql"…"`: a qualified interpolator, the member named by the literal's prefix.
+        StrInterp(prefix, parts, exprs, specs, starts, spec_exprs, spec_starts) ->
+            p.bump()
+
+            val callee = expr(from.to(at), Field(lhs, prefix, at))
+
+            interp_node(p, from.to(at), callee, parts, exprs, specs, starts, spec_exprs, spec_starts)
         IntLit(digits, _, suffix) ->
             p.bump()
 
@@ -1394,67 +1403,33 @@ can_begin_pattern(t: Tok) -> bool = t match
 
 // -- string interpolation ----------------------------------------------------------------------------
 
-// `s"a ${x} b"` becomes the concatenation it means, rendered whole -- `$str("a " + $str(x) + " b")`
-// -- and `f"${n}%04d"` renders through `format`.
+// `id"a ${x} b"` is an `Interp` node: the interpolator, the literal pieces and the holes. What it
+// means is settled by the analyzer, which needs the interpolator's type (`interp.sysl`).
 //
 // **The holes are lexed and parsed here**, the lexer having kept each one as the source between its
-// braces: what a hole says is the grammar's business and not that pass's.
-//
-// **What a hole holds is positioned where it was written, and everything built around it is
-// positioned at the literal**: the `str` call, the `+` and the pieces of text are nothing a reader
-// wrote, so a complaint about one of them has only the literal to point at.
-//
-// **A hole inside a specifier becomes an argument after it** -- `${x}%.${n}f` is
-// `$format(x, "%.*f", n)`, one argument per `*`, in the order C reads them.
-private desugar_interp(p: *Parser, at: Span, parts: Buf[string], exprs: Buf[string],
+// braces: what a hole says is the grammar's business and not that pass's. **What a hole holds is
+// positioned where it was written**, and a hole inside a specifier (`${x}%.${n}f`) is kept with the
+// hole it counts for, one per `*`, in the order C reads them.
+private interp_node(p: *Parser, at: Span, callee: Expr, parts: Buf[string], exprs: Buf[string],
         specs: Buf[string], starts: Buf[usize], spec_exprs: Buf[string],
         spec_starts: Buf[usize]) -> Expr
-    var terms: Buf[Expr] = buf()
+    var holes: Buf[InterpHole] = buf()
     var counted: usize = 0
 
-    if parts.len() > 0 && parts[0] != "" then terms.push(expr(at, StrLit(parts[0])))
-
     for i in 0..<exprs.len()
-        val hole = exprs[i]
-        val inner = parse_embedded(p, at, hole, starts[i])
+        val inner = parse_embedded(p, at, exprs[i], starts[i])
         val spec = specs[i]
-        var args: Buf[Expr] = buf()
+        var counts: Buf[Expr] = buf()
 
-        args.push(inner)
+        for c in spec.chars
+            if c == '*'
+                counts.push(parse_embedded(p, at, spec_exprs[counted], spec_starts[counted]))
+                counted += 1
 
-        if spec == ""
-            terms.push(expr(at, Call(expr(at, Ident(HoleRender)), args)))
-        else
-            args.push(expr(at, StrLit(spec)))
+        holes.push(InterpHole(inner.span, inner, spec, counts))
 
-            for c in spec.chars
-                if c == '*'
-                    args.push(parse_embedded(p, at, spec_exprs[counted], spec_starts[counted]))
-                    counted += 1
-
-            terms.push(expr(at, Call(expr(at, Ident("$format")), args)))
-
-        val tail = parts[i + 1]
-
-        if tail != "" then terms.push(expr(at, StrLit(tail)))
-
-    if terms.is_empty() then return expr(at, StrLit(""))
-
-    var out = terms[0]
-
-    if terms.len() == 1 then return out
-
-    for i in 1..<terms.len()
-        out = expr(at, Binary("+", out, terms[i]))
-
-    // **The join is rendered as a whole** -- `$str` of a string is the string -- which is what tells
-    // the lowering to write every piece into one buffer and finish it once (`emit_str.sysl`'s
-    // `gen_interp`) rather than making a string per `+`.
-    var whole: Buf[Expr] = buf()
-
-    whole.push(out)
-    expr(at, Call(expr(at, Ident(HoleRender)), whole))
-end desugar_interp
+    expr(at, Interp(callee, parts, holes))
+end interp_node
 
 // A hole, read as an expression of its own.
 //

@@ -91,8 +91,12 @@ enum Tok derives Eq, Display
     // precision is computed (`${x}%.${n}f`). The specifier carries a `*` in each one's place, which
     // is C's own spelling of a count read at run time, and the holes follow in the order their `*`s
     // do across all of `specs`.
-    StrInterp(parts: Buf[string], exprs: Buf[string], specs: Buf[string], starts: Buf[usize],
-              spec_exprs: Buf[string], spec_starts: Buf[usize])
+    //
+    // `prefix` is the name written before the quote -- `s`, `f`, a user's `sql` -- which names the
+    // value whose type implements `Interpolator`. A specifier is taken after a hole for EVERY prefix;
+    // whether it is one or ordinary text is settled by the interpolator's builder type, not here.
+    StrInterp(prefix: string, parts: Buf[string], exprs: Buf[string], specs: Buf[string],
+              starts: Buf[usize], spec_exprs: Buf[string], spec_starts: Buf[usize])
 
     // `'name` -- the name a loop carries, so that a `break` can say which one it leaves. It is told
     // from a character literal by the absence of a closing quote.
@@ -1203,10 +1207,13 @@ private scan_word(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize) -> Result[unit
         if text == "c".bytes then return scan_string(s, out, m, Quoted.CStr)
         if text == "b".bytes then return scan_string(s, out, m, Quoted.Bytes)
         if text == "raw".bytes then return scan_string(s, out, m, Quoted.Raw)
-        if text == "s".bytes then return scan_interpolated(s, out, m, false)
-        if text == "f".bytes then return scan_interpolated(s, out, m, true)
 
     val name = from_utf8_unchecked(text)
+
+    // **Any other name written against a quote is an interpolator's** -- `s"…"`, `f"…"`, `sql"…"` --
+    // and a reserved word is not a name, unless it follows a `.`, where it is a member's.
+    if s.peek() == Some(u8('"')) && (!is_reserved(name) || after_a_dot(out))
+        return scan_interpolated(s, out, m, name)
     val keyword = is_reserved(name) && !after_a_dot(out)
 
     out.push(Spanned(if keyword then Keyword(name) else Ident(name), s.span_from(m)))

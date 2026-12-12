@@ -735,15 +735,17 @@ private take_join_here(s: *Scanner)
 
 // -- interpolation --------------------------------------------------------------------------------
 
-// `s"..."` and `f"..."`: the literal pieces, the source of each hole, and the specifier written
-// after it.
+// `id"..."`: the literal pieces, the source of each hole, and the specifier candidate written after
+// it. A candidate is read after every hole whatever the prefix; the analyzer keeps it as a specifier
+// only where the interpolator's builder implements `SpecBuilding`, and otherwise reads it back as
+// text and holes.
 //
 // **What the holes say is not read here.** A hole's source is captured and handed on to be lexed and
 // parsed where the token is consumed, because what an expression means is the grammar's business.
 // What this owns is the part every implementation gets wrong the same way: a `}` inside a nested
 // brace pair nests, and a `}` inside a *string* inside the hole is not a brace at all.
 scan_interpolated(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize,
-                          allow_spec: bool) -> Result[unit, Diagnostic]
+                          prefix: string) -> Result[unit, Diagnostic]
     var block = false
     var strip: usize = 0
 
@@ -818,7 +820,7 @@ scan_interpolated(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize,
                 exprs.push(read_braced(s, m)?)
                 parts.push(part.finish())
                 part = str_builder()
-                specs.push(read_spec(s, allow_spec, m, &spec_exprs, &spec_starts)?)
+                specs.push(read_spec(s, m, &spec_exprs, &spec_starts)?)
                 continue
 
             val starts_a_name = s.peek_char() match
@@ -834,7 +836,7 @@ scan_interpolated(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize,
             exprs.push(from_utf8_unchecked(s.text_from(name_at)))
             parts.push(part.finish())
             part = str_builder()
-            specs.push(read_spec(s, allow_spec, m, &spec_exprs, &spec_starts)?)
+            specs.push(read_spec(s, m, &spec_exprs, &spec_starts)?)
             continue
         end if
 
@@ -843,7 +845,7 @@ scan_interpolated(s: *Scanner, out: *Buf[Spanned[Tok]], m: usize,
         part.push_char(read_one_char(s, m, false)?)
     end loop
 
-    out.push(Spanned(StrInterp(parts, exprs, specs, starts, spec_exprs, spec_starts), s.span_from(m)))
+    out.push(Spanned(StrInterp(prefix, parts, exprs, specs, starts, spec_exprs, spec_starts), s.span_from(m)))
     Ok(())
 end scan_interpolated
 
@@ -897,18 +899,18 @@ private step_over_quoted(s: *Scanner, quote: u8)
         s.bump()
 end step_over_quoted
 
-// The printf specifier written after a hole in an `f"..."` literal, or `""` where there is none.
+// The printf specifier candidate written after a hole, or `""` where there is none.
 //
-// **It commits only on a complete specifier ending in a conversion letter**, so a bare percent in an
-// `f"..."` literal prints literally and a `%` that does not form one stays ordinary text.
+// **It commits only on a complete specifier ending in a conversion letter**, so a bare percent
+// prints literally and a `%` that does not form one stays ordinary text.
 //
 // **A width or a precision may be a hole of its own** -- `${x}%${w}.${n}f` -- and is then written
 // into the specifier as a `*`, C's spelling of a count read at run time, with the hole's source
 // added to `holes`. A specifier that does not commit takes its holes back with it, so they are read
 // again as ordinary holes in the text.
-private read_spec(s: *Scanner, allow_spec: bool, m: usize, holes: *Buf[string],
+private read_spec(s: *Scanner, m: usize, holes: *Buf[string],
                   starts: *Buf[usize]) -> Result[string, Diagnostic]
-    if !allow_spec || s.peek() != Some(u8('%')) then return Ok("")
+    if s.peek() != Some(u8('%')) then return Ok("")
 
     val save = s.mark()
     val held = holes.len()
