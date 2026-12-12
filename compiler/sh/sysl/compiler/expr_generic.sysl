@@ -156,6 +156,132 @@ written_generic_call(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf
         if f.is_some() && authored_tparams(f.unwrap().decl.tparams).len() == targ_exprs.len() then
             key = item
 
+    val chosen = cx.an.tables.funcs.get(key).unwrap()
+
+    // The arguments of the `const` parameters go ahead of what the bracket list wrote, since those
+    // parameters lead the type-parameter list.
+    if !chosen.decl.marks.const_slots.is_empty() then
+        return const_param_call(cx, span, written, key, chosen, targ_exprs, args, expected)
+
+    written_generic_call_at(cx, span, written, key, targ_exprs, args, expected)
+end written_generic_call
+
+// **A call of a function with `const` parameters** (`reference/generics.md § A parameter fixed by
+// its argument`): the argument at each `const` position -- or the one naming it -- is taken out of
+// the call and becomes the value argument of the value parameter it stands for, ahead of any written
+// in brackets, and the rest of the call is read as a generic call with that list as its prefix. A
+// trailing `const` parameter left out takes its default; one left out before one that is given has
+// no place in the prefix and is refused.
+const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Func,
+                 targ_exprs: Buf[Expr], args: Buf[Expr], expected: Option[Type]) -> TExpr
+    val slots = f.decl.marks.const_slots
+    var taken: Buf[Option[Expr]] = buf()
+    var rest: Buf[Expr] = buf()
+
+    for _ in slots do taken.push(None)
+
+    for i in 0..<args.len()
+        val a = args[i]
+        var at: Option[usize] = None
+
+        *a.kind match
+            NamedArg(n, _) ->
+                for k in 0..<slots.len()
+                    if f.decl.tparams[k] == n then at = Some(k)
+            _ ->
+                for k in 0..<slots.len()
+                    if slots[k] == i then at = Some(k)
+
+        if at.is_none()
+            rest.push(a)
+            continue
+        end if
+
+        taken[at.unwrap()] = Some(*a.kind match
+            NamedArg(_, v) -> v
+            _ -> a)
+    end for
+
+    // A `const` parameter with no default that the call left out is a missing argument like any
+    // other, told of the list as it was written.
+    for k in 0..<taken.len()
+        if taken[k].is_none() && !const_param_defaulted(f.decl, f.decl.tparams[k]) then
+            return read_beside_refused(cx, cx.err(span, const_param_arity(written, f.decl, args)), args)
+
+    var prefix: Buf[Expr] = buf()
+    var gap: Option[usize] = None
+
+    for k in 0..<taken.len()
+        if taken[k].is_none()
+            if gap.is_none() then gap = Some(k)
+        else if gap.is_some()
+            return read_beside_refused(cx, cx.err(span, s"'${f.decl.tparams[gap.unwrap()]}' of " +
+                s"'$written' is a 'const' parameter left to its default before " +
+                s"'${f.decl.tparams[k]}', which is given — give it too"), args)
+        else if !const_param_arg(cx, taken[k].unwrap())
+            return read_beside_refused(cx, cx.err(taken[k].unwrap().span, s"'${f.decl.tparams[k]}' " +
+                s"of '$written' is a 'const' parameter, so its argument must be a constant — a " +
+                "literal, a 'const', or an expression over them"), args)
+        else
+            prefix.push(taken[k].unwrap())
+    end for
+
+    if !targ_exprs.is_empty() && prefix.len() < slots.len() then
+        return read_beside_refused(cx, cx.err(span, s"'$written' has its type arguments written, so " +
+            "every 'const' parameter ahead of them is given its argument"), args)
+
+    for t in targ_exprs do prefix.push(t)
+
+    note_whole_call(span, args)
+    written_generic_call_at(cx, span, written, key, prefix, rest, expected)
+end const_param_call
+
+private const_param_defaulted(d: FuncDecl, name: string) -> bool
+    for b in d.tdefaults
+        if b.name == name then return true
+
+    false
+
+// What a call that left out a `const` parameter is told: the ordinary refusal of a call that did not
+// fill its parameter list, over the parameters as the declaration wrote them.
+private const_param_arity(written: string, d: FuncDecl, args: Buf[Expr]) -> string
+    val params = written_params(d)
+    var slots: Buf[Option[Expr]] = buf()
+    var named_seen = false
+    var at: usize = 0
+    var extra: usize = 0
+
+    for _ in params do slots.push(None)
+
+    for a in args
+        *a.kind match
+            NamedArg(n, v) ->
+                named_seen = true
+
+                for i in 0..<params.len()
+                    if params[i].name == n then slots[i] = Some(v)
+            _ ->
+                if at < params.len() then slots[at] = Some(a) else extra += 1
+
+                at += 1
+    end for
+
+    arity_refusal(s"function '$written'", params, args, slots, named_seen, extra, d.variadic)
+end const_param_arity
+
+// Whether an argument of a `const` parameter can be one: every name it reads is a constant. A bare
+// name nothing local binds is let through, since a variant is resolved against the parameter's type
+// only when the argument is read there.
+private const_param_arg(cx: &Analyzer, e: Expr) -> bool
+    if names_only_constants(cx, e) then return true
+
+    *e.kind match
+        Ident(n) -> cx.lookup(n).is_none()
+        _ -> false
+end const_param_arg
+
+private written_generic_call_at(cx: &Analyzer, span: Span, written: string, key: string,
+                                targ_exprs: Buf[Expr], args: Buf[Expr], expected: Option[Type]) -> TExpr
     val f = cx.an.tables.funcs.get(key).unwrap()
     val decl = f.decl
     val authored = authored_tparams(decl.tparams)
@@ -224,6 +350,9 @@ written_generic_call(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf
         return bad_expr(span)
 
     val name = asked(cx, span, instantiate_func(cx.an, f.scope, decl, targs, false))
+
+    note_asked_args(cx, span, name, args)
+
     val sig = cx.an.tables.members.func_insts.get(name)
 
     if sig.is_none() then return bad_expr(span)
@@ -264,7 +393,7 @@ written_generic_call(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf
 
     cx.an.uses(name)
     TExpr(span, TCall(name, ts, sig.unwrap().ret, false))
-end written_generic_call
+end written_generic_call_at
 
 // One type argument as a **call** writes it, which is an expression: brackets in an expression are
 // indexing, so what a reader writes between them here is read back as the type it names.

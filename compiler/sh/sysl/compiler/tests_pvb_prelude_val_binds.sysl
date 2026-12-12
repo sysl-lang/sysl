@@ -1,0 +1,124 @@
+module sh.sysl.compiler
+@tests
+
+// **A bare pattern name binds over a `val` the file sees only through the auto-import.** The standard
+// module is a wildcard every file gets, so each of its module `val`s (`sink`) would otherwise refuse
+// that spelling as a pattern binding in every program -- against "a user name beats a library name".
+// The refusal stays where reading the name as a match is plausible: a `val` the file's own module
+// declares, or one the file imported by name or through a wildcard it wrote, of the standard module
+// or of its own project. A constant still matches. Cells: a `match` arm, a nested pattern, a
+// destructuring `val`, a closure's `match`, and the standard module imported by name and by wildcard,
+// a project module imported by name and by wildcard.
+
+private pvb_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
+
+private pvb_refused(said: string, name: string) =
+    assert(said.contains(s"error: '$name' is a 'val', which is read while the program runs, so a " +
+                         s"bare name here would bind rather than match — write it as '`$name`'"), said)
+
+private pvb_parse() -> string =
+    "parse(n: int) -> Result[int, string] = if n > 0 then Ok(n * 2) else Err(\"neg\")\n\n"
+
+@test("a match arm binds 'sink', which only the auto-import shows the file")
+pvb_ok_sink_binds()
+    if xvr_no_library() then return
+
+    assert_eq(pvb_ran(pvb_parse() + "parse(4) match\n    Ok(sink) -> println(sink)\n    Err(e) -> println(e)\n"),
+              "8\n")
+
+@test("and the binding is what the arm's body reads, a second arm's untouched")
+pvb_binding_is_read()
+    if xvr_no_library() then return
+
+    assert_eq(pvb_ran(pvb_parse() +
+                      "for n in [3, -1]\n    parse(n) match\n        Ok(sink) -> println(sink + 1)\n" +
+                      "        Err(sink) -> println(sink)\n"),
+              "7\nneg\n")
+
+@test("a nested pattern binds it too")
+pvb_nested()
+    if xvr_no_library() then return
+
+    assert_eq(pvb_ran("val r: Option[(int, int)] = Some((2, 5))\n\nr match\n" +
+                      "    Some((sink, k)) -> println(sink * k)\n    None -> println(0)\n"),
+              "10\n")
+
+@test("so does a destructuring val")
+pvb_destructuring_val()
+    if xvr_no_library() then return
+
+    assert_eq(pvb_ran("val (sink, k) = (6, 7)\nprintln(sink + k)\n"), "13\n")
+
+@test("and a match inside a closure")
+pvb_in_closure()
+    if xvr_no_library() then return
+
+    assert_eq(pvb_ran(pvb_parse() +
+                      "val f = (n: int) -> parse(n) match\n    Ok(sink) -> sink\n    Err(_) -> 0\n\n" +
+                      "println(f(5))\n"),
+              "10\n")
+
+@test("a val of the file's own module is still refused")
+pvb_own_module_refused()
+    if xvr_no_library() then return
+
+    pvb_refused(pvb_ran("static val limit: int = 4\n\n3 match\n    limit -> println(1)\n    _ -> println(2)\n"),
+                "limit")
+
+@test("the standard module's val imported by name is still refused")
+pvb_std_named_import_refused()
+    if xvr_no_library() then return
+
+    pvb_refused(pvb_ran("import sysl.sink\n\n" + pvb_parse() +
+                        "parse(4) match\n    Ok(sink) -> println(sink)\n    Err(e) -> println(e)\n"),
+                "sink")
+
+@test("and so is one the file's own wildcard over the standard module offers")
+pvb_std_wildcard_refused()
+    if xvr_no_library() then return
+
+    pvb_refused(pvb_ran("import sysl.*\n\n" + pvb_parse() +
+                        "parse(4) match\n    Ok(sink) -> println(sink)\n    Err(e) -> println(e)\n"),
+                "sink")
+
+@test("and a wildcard written inside the body counts as the file's own")
+pvb_block_wildcard_refused()
+    if xvr_no_library() then return
+
+    pvb_refused(pvb_ran(pvb_parse() + "run()\n    import sysl.*\n\n    parse(4) match\n" +
+                        "        Ok(sink) -> println(sink)\n        Err(e) -> println(e)\n\nrun()\n"),
+                "sink")
+
+private pvb_cfg() -> (string, string) = ("cfg/cfg.sysl", "module cfg\n\nval limit: int = 4\n")
+
+@test("a project module's val imported by name is still refused")
+pvb_project_named_refused()
+    if xvr_no_library() then return
+
+    pvb_refused(xvr_ran([("main.sysl", "import cfg.limit\n\n3 match\n    limit -> println(1)\n    _ -> println(2)\n"),
+                         pvb_cfg()]),
+                "limit")
+
+@test("and through a wildcard")
+pvb_project_wildcard_refused()
+    if xvr_no_library() then return
+
+    pvb_refused(xvr_ran([("main.sysl", "import cfg.*\n\n3 match\n    limit -> println(1)\n    _ -> println(2)\n"),
+                         pvb_cfg()]),
+                "limit")
+
+@test("a constant still matches rather than binds")
+pvb_const_matches()
+    if xvr_no_library() then return
+
+    assert_eq(pvb_ran("const Four: int = 4\n\nfor n in [4, 5]\n    n match\n" +
+                      "        Four -> println(\"four\")\n        _ -> println(\"other\")\n"),
+              "four\nother\n")
+
+@test("a qualified name to the standard module's val still cannot bind")
+pvb_qualified_refused()
+    if xvr_no_library() then return
+
+    val said = pvb_ran(pvb_parse() + "parse(4) match\n    Ok(sysl.sink) -> println(1)\n    Err(e) -> println(e)\n")
+
+    assert(said.contains("error: 'sysl.sink' is a 'val', which is read while the program runs"), said)
