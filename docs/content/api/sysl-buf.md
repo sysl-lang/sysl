@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Buf[T]](#buft-3) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -186,6 +186,8 @@ the caller's line.
 | `clear` | `const clear(self)` |  |
 | `insert` | `const insert(self, i: usize, v: T)` |  |
 | `reserve` | `const reserve(self, more: usize)` | Room for at least `more` elements past `len()`, so that many pushes -- or that many slots written through `spare()` -- need no growth. |
+| `resize` | `const resize(self, n: usize, value: T)` | The buffer made `n` long: grown with copies of `value`, or cut to its first `n` with the rest given up, exactly as `truncate` gives them up, so a `Drop` element's destructor runs for each one cut. |
+| `try_resize` | `try_resize(self, n: usize, value: T) -> Result[unit, AllocError]` | `resize`, answering `AllocError` where growing needed storage the heap refused -- the buffer then holds what it held and `value` is not kept. |
 | `try_push` | `try_push(self, v: T) -> Result[unit, AllocError]` | `push`, answering `AllocError` where the storage had to grow and the heap refused it -- the buffer then holds what it held, and `v` is not kept. |
 | `try_extend` | `try_extend(self, xs: []const T) -> Result[unit, AllocError]` | `extend`, answering `AllocError` -- `CapacityOverflow` where the count plus the run passes the largest size -- with nothing appended where it does. |
 | `try_insert` | `try_insert(self, i: usize, v: T) -> Result[unit, AllocError]` | `insert`, answering `AllocError` where the storage had to grow; an index past `len()` still traps, as it does in `insert`. |
@@ -343,6 +345,19 @@ The orderings a buffer has for an element type with `<`, which bring their own s
 | Member | Signature | Description |
 |---|---|---|
 | `sort_stable` | `const sort_stable(self)` | The elements in order, stably -- equal elements keep the order they had -- merging through a copy of the buffer made for the purpose and given up afterwards: `slices.sort_stable` with its scratch supplied. |
+
+### Buf[T]
+
+```sysl
+impl[T] Buf[T]
+```
+
+The stable orderings that bring their own order, so they ask nothing of the element type.
+
+| Member | Signature | Description |
+|---|---|---|
+| `sort_stable_by` | `const sort_stable_by(self, lt: (T, T) -> bool)` | The elements in the order `lt` says, stably -- elements neither of which is `lt` the other keep the order they had: `slices.sort_stable_by` with its scratch supplied, as `sort_stable` does. |
+| `sort_stable_by_key` | `const sort_stable_by_key[K: Ord](self, key: T -> K)` | The elements in order of each one's `key`, stably -- elements whose keys tie keep the order they had: `slices.sort_stable_by_key` with its scratch supplied. |
 
 ### Debug for Buf[T]
 

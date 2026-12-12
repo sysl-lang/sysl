@@ -2917,6 +2917,91 @@ impl Small[300] for S
 this argument does not fit byte: 300
 ```
 
+### A parameter fixed by its argument
+
+A function's ordinary parameter may be marked `const`. It is passed in the call like any other
+argument, in its place or by name, but it is a value parameter: the argument must be a constant,
+and each value makes its own instantiation, exactly as `[const N: usize]` does.
+
+```sysl
+enum Barrier
+    sy
+    ish
+
+fence(const o: Barrier) -> string = s"dmb $o"
+
+scaled(x: int, const k: int = 2) -> int = x * k
+
+const twice = 2 * 3
+
+println(scaled(4, 5), scaled(4), scaled(4, k = 10), scaled(1, twice + 1))
+println(fence(ish), fence(Barrier.sy))
+```
+
+```output
+20 8 40 7
+dmb Barrier.ish dmb Barrier.sy
+```
+
+`scaled(4, 5)` and `scaled(4, k = 10)` call two functions, `scaled` at `k = 5` and at `k = 10`. A
+`const` parameter takes the kinds of value a bracketed one takes ([§ Which values](#which-values)),
+and a default the way any parameter does: `scaled(4)` is `scaled` at `k = 2`. A bare variant is read
+against the parameter's enum, as `fence(ish)` shows.
+
+The declaration is `[const k: int]` written where the reader wants the argument, so the order of the
+call is the order of the parameters. `show` and `sysl doc` print it as it was written:
+`scaled(x: int, const k: int = 2) -> int`.
+
+Inside the body the parameter is a constant, so it may stand wherever one is required: an array
+length, an `if const`.
+
+```sysl
+sized(const n: usize) -> usize
+    val a: [n]int = [0; n]
+    a.len
+
+shown(const verbose: bool, x: int) -> string
+    if const verbose then s"x is $x" else s"$x"
+
+println(sized(4), shown(true, 3), shown(false, 3))
+```
+
+```output
+4 x is 3 3
+```
+
+An argument that is not a constant is refused, since there is no value to instantiate at:
+
+```sysl
+scaled(x: int, const k: int = 2) -> int = x * k
+
+var n = 2
+println(scaled(4, n))
+```
+
+```error
+'k' of 'scaled' is a 'const' parameter, so its argument must be a constant — a literal, a 'const', or an expression over them
+```
+
+The `const` parameters become the leading value arguments of one instantiation, in the order they
+were written. One left to its default ahead of one that is given would leave a hole in that list, so
+it is refused:
+
+```sysl
+clamp(x: int, const lo: int = 0, const hi: int = 10) -> int = x
+
+println(clamp(3, hi = 5))
+```
+
+```error
+'lo' of 'clamp' is a 'const' parameter left to its default before 'hi', which is given — give it too
+```
+
+In an overload set a `const` parameter counts toward the arguments a declaration can take. Where
+only that declaration takes as many arguments as the call passes, its own refusal is the call's
+error. Where the call fits none and several take that many, the list of declarations shows each as
+written, `pick(x: int, const k: int)` included.
+
 ## A parameter may stand for a list of types
 
 A type parameter stands for one type and a `const` parameter for one value. A parameter written `..`

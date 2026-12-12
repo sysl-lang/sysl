@@ -4000,13 +4000,15 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
     // wrong -- so it is made again and allowed to report. Otherwise the mistake is about which
     // function was meant, and the answer is the roster. The arity question alone: a default makes
     // the low end, so a declaration takes any count up to its parameters, and a variadic tail
-    // removes the high one.
+    // removes the high one. A `const` parameter takes an argument in the call like any other, so the
+    // count is of the parameters as written, not of what lifting them left.
     var plausible: Buf[string] = buf()
 
     for i in 0..<keys.len()
         val d = cx.an.tables.funcs.get(keys[i]).unwrap().decl
+        val takes = d.params.len() + d.marks.const_slots.len()
 
-        if args.len() <= d.params.len() || (d.variadic && args.len() >= d.params.len())
+        if args.len() <= takes || (d.variadic && args.len() >= takes)
             plausible.push(keys[i])
 
     if plausible.len() == 1 then return call_key(cx, span, written, plausible[0], args, expected, true)
@@ -4665,12 +4667,16 @@ private signature_list(cx: &Analyzer, keys: Buf[string]) -> string
 
     for i in 0..<keys.len()
         val f = cx.an.tables.funcs.get(keys[i]).unwrap()
+        // The declaration as the reader wrote it, `const` parameters back where they stood.
+        val written = written_params(f.decl)
         var params = ""
 
-        for j in 0..<f.decl.params.len()
-            val p = f.decl.params[j]
+        for j in 0..<written.len()
+            val p = written[j]
 
             if j > 0 then params = params + ", "
+
+            if is_const_slot(f.decl, j) then params = params + "const "
 
             params = params + s"${p.name}: ${type_text(p.typ)}"
 
@@ -4709,6 +4715,9 @@ private call_key_declared(cx: &Analyzer, span: Span, written: string, key: strin
 
     // A generic call works its type arguments out from what it supplies, makes the instantiation
     // real, and checks the arguments against the signature that instantiation has.
+    if !f.decl.marks.const_slots.is_empty() then
+        return const_param_call(cx, span, shown, key, f, buf(), args, expected)
+
     if !f.decl.tparams.is_empty() then
         return generic_call(cx, span, shown, key, f, args, expected, report)
 
