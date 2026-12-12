@@ -18,7 +18,12 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
     val here = cpu_symbol(cx.an.tables.target.cpu)
     val arm = arm_for(arms, here)
 
-    if arm.is_none() then return TAsm(buf(), buf(), buf(), span)
+    for item in arms
+        item.body match
+            AsmCode(_, _, effects) -> check_claims(cx, item.span, effects)
+            AsmUnavailable(_) -> ()
+
+    if arm.is_none() then return TAsm(buf(), buf(), no_asm_effects(), span)
 
     arm.unwrap().body match
         // The reason travels from the arm into the diagnostic, which is the whole of what the form
@@ -27,9 +32,9 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
         // why it cannot.
         AsmUnavailable(reason) ->
             cx.fault_unavailable(arm.unwrap().span, s"this operation has no answer on $here: $reason")
-            TAsm(buf(), buf(), buf(), span)
+            TAsm(buf(), buf(), no_asm_effects(), span)
 
-        AsmCode(lines, operands, clobbers) ->
+        AsmCode(lines, operands, effects) ->
             var bound: Buf[TAsmOperand] = buf()
 
             for item in operands
@@ -41,8 +46,35 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
             val written = with_spliced(cx, arm.unwrap().span, lines, operands, false)
 
             check_placeholders(cx, arm.unwrap().span, written, operands)
-            TAsm(incbin_lines(cx, arm.unwrap().span, written), bound, clobbers, span)
+            TAsm(incbin_lines(cx, arm.unwrap().span, written), bound, effects, span)
 end type_asm
+
+// **A claim is the programmer's promise, and the one part of it that can be checked is whether the
+// arm contradicts itself.** `preserves flags` beside a `clobbers` line naming the flags register,
+// and `preserves memory` or `avoids memory` beside `clobbers "memory"`, each say a thing and its
+// opposite; which was meant is not the compiler's to guess. What the instructions themselves do is
+// not read, so a claim the template breaks is a wrong program nothing reports. Every arm is
+// checked, the mistake being the same whichever machine is being built for.
+private check_claims(cx: &Analyzer, span: Span, effects: AsmEffects)
+    for item in effects.clobbers
+        if effects.keeps_flags && is_flags_register(item)
+            cx.fault(span, s"'preserves flags' says this arm leaves the condition flags as it found " +
+                     s"them, and 'clobbers \"$item\"' says it destroys them. Keep the one that is " +
+                     "true of the instructions")
+
+        if effects.memory != MemoryWritten && item == "memory"
+            val claim = if effects.memory == MemoryAvoided then "avoids" else "preserves"
+
+            cx.fault(span, s"'$claim memory' says this arm writes no memory, and 'clobbers " +
+                     "\"memory\"' says it may write any. Keep the one that is true of the " +
+                     "instructions")
+end check_claims
+
+// The names a `clobbers` line may give the condition flags: LLVM's `cc`, which every target reads,
+// and each assembler's own name for the register that holds them.
+private is_flags_register(name: string) -> bool =
+    name == "cc" || name == "flags" || name == "eflags" || name == "rflags" || name == "nzcv" ||
+        name == "cpsr" || name == "apsr"
 
 // **A `{name}` in a function's block that no operand declares, and that names a constant, is written
 // into the text.** A declared operand always wins, so a block that worked keeps its meaning. What is
@@ -222,8 +254,8 @@ private type_module_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm], section: O
 
     for item in arms
         item.body match
-            AsmCode(lines, operands, clobbers) ->
-                refuse_module_operands(cx, item.span, operands, clobbers)
+            AsmCode(lines, operands, effects) ->
+                refuse_module_operands(cx, item.span, operands, effects)
 
                 val written = with_spliced(cx, item.span, lines, buf(), true)
 
@@ -247,7 +279,7 @@ end type_module_asm
 // What only a block inside a function can mean. Each refusal says what to write instead, since the
 // reader's intent -- reaching a value, or keeping a register -- has a spelling at module level too.
 private refuse_module_operands(cx: &Analyzer, span: Span, operands: Buf[AsmOperand],
-                               clobbers: Buf[string])
+                               effects: AsmEffects)
     for item in operands
         cx.fault(item.span, s"'${item.name}' cannot be an operand here: an " +
                  "'asm' block at the top of a file is outside every function, so there is no " +
@@ -255,11 +287,19 @@ private refuse_module_operands(cx: &Analyzer, span: Span, operands: Buf[AsmOpera
                  "Name a symbol in the instructions instead — module storage the program " +
                  "'@export's, or a label the block defines and sysl declares 'extern'")
 
-    if !clobbers.is_empty()
+    if !effects.clobbers.is_empty()
         cx.fault(span, "'clobbers' tells the code around an 'asm' block which registers it " +
                  "destroys, and a block at the top of a file has no code around it — nothing runs " +
                  "it in the middle of a function. Delete the line; whatever calls into these " +
                  "instructions keeps its own registers by the calling convention")
+
+    if effects.keeps_flags || effects.memory != MemoryWritten
+        val word = if effects.memory == MemoryAvoided then "avoids" else "preserves"
+
+        cx.fault(span, s"'$word' tells the code around an 'asm' block what it may keep across " +
+                 "it, and a block at the top of a file has no code around it — nothing runs it in " +
+                 "the middle of a function. Delete the line; whatever calls into these " +
+                 "instructions assumes what the calling convention says of any call")
 end refuse_module_operands
 
 // **A `{NAME}` in a block at the top of a file is a constant written into the text.** There is no
