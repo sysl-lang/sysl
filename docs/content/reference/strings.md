@@ -761,8 +761,8 @@ grows past them, and that storage becomes the string, so a rendering that outgro
 still costs one allocation. Nothing points into the frame afterwards, so the string may be returned,
 stored or captured like any other. Every number is rendered without the
 C library. An integer's digits are divided out into a scratch buffer, which is correct even for the
-most negative value because the magnitude is taken in unsigned arithmetic. A float goes through the
-library's [`sysl.fmt.format_real_plain`](/library/fmt/#floats) (or its sibling at the float's width),
+most negative value because the magnitude is taken in unsigned arithmetic. A float writes itself
+into the buffer through its `Display`, the library's shortest round-trip renderer at its own width,
 whose digits are the ones `println` writes, so `x.to_string()` and `println(x)` can never disagree and a board
 with no C library renders one the same way.
 
