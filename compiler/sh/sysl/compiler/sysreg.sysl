@@ -51,26 +51,17 @@ import sysl.process.capture
 sysreg_form(cx: &Analyzer, name: string) -> bool =
     sysreg_form_word(name) && form_unclaimed(cx, name)
 
-// The fourteen words, whether or not anything claims them.
+// The eight words, whether or not anything claims them. The instructions that take nothing --
+// `isb`, `wfe`, `wfi`, `sev`, `sevl`, `nop` -- are library functions (`sysl/instructions.sysl`).
 sysreg_form_word(name: string) -> bool =
     name == "read_sysreg" || name == "write_sysreg" || name == "dsb" || name == "dmb" ||
-    name == "isb" || maintenance_form(name) || hint_form(name)
-
-// The five hint forms, each one instruction that takes nothing.
-hint_form(name: string) -> bool =
-    name == "wfe" || name == "wfi" || name == "sev" || name == "sevl" || name == "nop"
+    maintenance_form(name)
 
 // Whether the processor `here` (a `cpu_symbol`) has the form's instruction.
 private exists_on(name: string, here: string) -> bool
     if here == "aarch64" then return true
 
-    if here == "thumb"
-        return name == "dsb" || name == "dmb" || name == "isb" || name == "wfe" || name == "wfi" ||
-               name == "sev" || name == "nop"
-
-    if here == "riscv64" || here == "riscv32" then return name == "wfi" || name == "nop"
-
-    false
+    here == "thumb" && (name == "dsb" || name == "dmb")
 end exists_on
 
 // What a refusal says on a processor without the form's instruction: the ones that have it, and the
@@ -79,11 +70,6 @@ private missing_instruction(name: string, target: string, here: string) -> strin
     if !exists_on(name, "thumb")
         return s"'$name' is an AArch64 instruction, and '$target' is $here — put the code that uses " +
                "it behind '#if aarch64'"
-
-    if exists_on(name, "riscv64")
-        return s"'$name' is an instruction of AArch64, M-profile Thumb and RISC-V, and '$target' is " +
-               s"$here — put the code that uses it behind '#if aarch64', '#if thumb', '#if riscv64' " +
-               "or '#if riscv32'"
 
     s"'$name' is an instruction of AArch64 and M-profile Thumb, and '$target' is $here — put the " +
     "code that uses it behind '#if aarch64' or '#if thumb'"
@@ -105,19 +91,9 @@ sysreg_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
     if name == "read_sysreg" then return read_call(cx, span, args)
     if name == "write_sysreg" then return write_call(cx, span, args)
     if maintenance_form(name) then return maintenance_call(cx, span, name, args)
-    if hint_form(name) then return hint_call(cx, span, name, args)
 
     barrier_call(cx, span, name, args, here)
 end sysreg_call
-
-// `wfe()`, `wfi()`, `sev()`, `sevl()`, `nop()`. The instruction is the whole of the form: which
-// encoding it is on this processor is the emitter's (`gen_sysop`).
-private hint_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
-    if !args.is_empty()
-        return cx.err(span, s"'$name' takes nothing — the instruction has no operand, so it is " +
-                      s"written '$name()'")
-
-    TExpr(span, TSysOp(name, "", buf()))
 
 // `read_sysreg("esr_el1")` -- the register's value, as a `u64`.
 private read_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
@@ -247,19 +223,12 @@ end same_letters
 
 private lower_byte(b: u8) -> u8 = if b >= u8('A') && b <= u8('Z') then b + 32 else b
 
-// `dsb(sy)`, `dmb(ish)`, `isb()`. The option is a word of the instruction -- the shareability domain
+// `dsb(sy)`, `dmb(ish)`. The option is a word of the instruction -- the shareability domain
 // and the accesses ordered -- read as written rather than as a value, so a run-time choice cannot
 // reach an encoding that has to be fixed when the instruction is. An M-profile core's barriers have
 // the one option `sy` -- the architecture reserves every other encoding there -- so on Thumb any
 // other word is refused rather than quietly built as `sy`.
 private barrier_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr], here: string) -> TExpr
-    if name == "isb"
-        if !args.is_empty()
-            return cx.err(span, "'isb' takes no option — 'sy' is the only one the architecture " +
-                          "defines, and it is what 'isb()' is")
-
-        return TExpr(span, TSysOp("isb", "sy", buf()))
-
     if args.len() != 1
         return cx.err(span, s"'$name' takes one option, the domain and the accesses it orders — " +
                       s"$name(sy) for the whole system")

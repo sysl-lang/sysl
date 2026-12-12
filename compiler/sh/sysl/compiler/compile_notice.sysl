@@ -17,6 +17,10 @@ import sysl.container.{Map, map}
 // program's own generic is told at the call that chose its type arguments -- and a body nothing asked
 // for from a call (a function read at no type arguments) is told where the form is written.
 //
+// **A `@track_caller` function hands its notices to its callers as it hands them its panics.** One read
+// at no type arguments is told at each call of it, through tracked callers to the first that is not,
+// and says nothing where nothing calls it. An `asm` block's `unavailable` arm goes the same way.
+//
 // `at = p` names the part of the call that is the reader's mistake: `p` is a parameter of the function
 // the form is written in, or `xs.i` -- one element of a pack parameter at a compile-time index. It is
 // followed down the chain through every call that hands the parameter on unchanged (`f(p)`, `f(xs.i)`,
@@ -47,6 +51,8 @@ private struct Edge
     args: Buf[Expr]
     selected: Buf[Option[int]]
     filled: bool
+    // What the calling body is filed under, which is how a function read at no type arguments is found.
+    body: string
 end Edge
 
 // A notice said while an instance's body was read. It is told once the whole program has been read, at
@@ -59,6 +65,8 @@ private struct Pending
     pos: Option[NoticeArg]
     scope: Scope
     at: Span
+    tracked: bool
+    unavailable: bool
 end Pending
 
 // Every call that asked for each instance, first or later: `edge_list` holds them, `edge_at` finds one
@@ -93,7 +101,7 @@ note_edge(cx: &Analyzer, span: Span, name: string)
         callers.put(name, fresh)
 
     callers.get(name).unwrap().push(edge_list.len())
-    edge_list.push(Edge(cx.func_name, cx.scope, span, buf(), buf(), false))
+    edge_list.push(Edge(cx.func_name, cx.scope, span, buf(), buf(), false, cx.body))
 end note_edge
 
 // The call being read whose arguments are not the ones its instance is asked with: a call of a
@@ -125,7 +133,7 @@ note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
             Field(_, sel, _) -> const_selector(cx.subst, sel)
             _ -> None)
 
-    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, wrote, selected, true)
+    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, wrote, selected, true, cx.body)
 end note_asked_args
 
 // `compile_warning(...)` or `compile_error(...)`, said at the caller where the reading is an instance's.
@@ -170,7 +178,10 @@ compile_notice_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) ->
     // A body read at type arguments is told later, at every call that reaches it (`tell_notices`).
     if any then
         pending.push(Pending(cx.func_name, cx.scope.module_name, said.unwrap(), name == "compile_error",
-                             pos, cx.scope, span))
+                             pos, cx.scope, span, false, false))
+        return TExpr(span, TZero(Unit))
+
+    if file_for_callers(cx, span, said.unwrap(), name == "compile_error", pos, false) then
         return TExpr(span, TZero(Unit))
 
     if name == "compile_error" then cx.an.fault(cx.scope, span, said.unwrap())
@@ -178,6 +189,38 @@ compile_notice_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) ->
 
     TExpr(span, TZero(Unit))
 end compile_notice_call
+
+// **A compile-time refusal in a `@track_caller` function is its caller's**, as its run-time panic is:
+// said in a tracked function read at no type arguments, a notice is told at each call of that function
+// -- through tracked callers to the first that is not -- and not at all where nothing calls it. Answers
+// whether the notice was filed for that; a body that is not tracked is told where the form is written.
+// An `asm` block's `unavailable` arm is such a refusal (`asm.sysl`), and keeps its own kind.
+unavailable_to_callers(cx: &Analyzer, span: Span, message: string) -> bool =
+    file_for_callers(cx, span, message, true, None, true)
+
+private file_for_callers(cx: &Analyzer, span: Span, message: string, error: bool,
+                         pos: Option[NoticeArg], unavailable: bool) -> bool
+    if cx.at_definition || !tracked(cx.an, cx.body) then return false
+
+    for b in cx.subst
+        if b.name != "Self" then return false
+
+    pending.push(Pending(cx.body,cx.scope.module_name, message, error, pos, cx.scope, span, true,
+                         unavailable))
+
+    true
+end file_for_callers
+
+// Whether the function or instance `func` is declared `@track_caller`.
+private tracked(a: &Analysis, func: string) -> bool
+    val inst = a.tables.members.eval_insts.get(func)
+
+    if inst.is_some() then return inst.unwrap().0.decl.marks.track_caller
+
+    val f = a.tables.funcs.get(func)
+
+    f.is_some() && f.unwrap().decl.marks.track_caller
+end tracked
 
 // Tells every notice a body said, once for each call that reaches it: the frame rule of the header,
 // followed through every call that asked for the instance rather than the first alone. Called when
@@ -200,14 +243,26 @@ private walk_notice(a: &Analysis, p: Pending, name: string, arg: Option[NoticeAr
     val ids = callers.get(name)
 
     if ids.is_none()
-        say_notice(a, p, p.scope, p.at)
+        // A tracked function nothing calls has no caller to tell.
+        if !p.tracked then say_notice(a, p, p.scope, p.at)
+
         return
 
     for id in ids.unwrap()
         val e = edge_list[id]
         val written = written_for(a, name, e, arg)
 
-        if e.site.module_name == p.home && e.by != name && callers.has(e.by) && depth < 64
+        val up = if tracked(a, e.body) then e.body else e.by
+
+        if p.tracked && up != name && tracked(a, up) && depth < 64
+            if seen.has(s"$id") then continue
+
+            seen.put(s"$id", true)
+
+            val next = if written.is_some() then handed_on(a, up, written.unwrap(), arg) else None
+
+            walk_notice(a, p, up, next, depth + 1)
+        else if !p.tracked && e.site.module_name == p.home && e.by != name && callers.has(e.by) && depth < 64
             if seen.has(s"$id") then continue
 
             seen.put(s"$id", true)
@@ -226,7 +281,9 @@ private say_notice(a: &Analysis, p: Pending, site: Scope, at: Span)
 
     told.put(key, true)
 
-    if p.error then a.fault(site, at, p.message) else a.caution(site, at, p.message)
+    if p.unavailable then a.fault_unavailable(site, at, p.message)
+    else if p.error then a.fault(site, at, p.message)
+    else a.caution(site, at, p.message)
 end say_notice
 
 // The parameter `at = …` names: `p`, or `xs.i` with `i` a compile-time integer.

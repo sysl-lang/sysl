@@ -2513,6 +2513,33 @@ println(1, f)
 printing this value shows only '<fn>': a callable carries nothing to show; print what calling it answers
 ```
 
+**In a `@track_caller` function the form is the caller's.** A function read at no type arguments has
+no instance to walk back from, so its form is told where it is written — unless the function is
+[`@track_caller`](#track_caller-a-function-that-reports-its-callers-line), which hands its callers
+what goes wrong in it. There the form is told at each call of the function, once for each call, and
+not at all where nothing calls it. Through a chain of `@track_caller` functions it reaches the first
+caller that is not one, as a panic's line does, and `at = p` still names the argument.
+
+```sysl
+@track_caller
+retired()
+    compile_error("'retired' is gone — call 'current' in its place")
+
+@track_caller
+unused()
+    compile_error("nothing calls this, so nothing is said")
+
+retired()
+```
+
+```error
+'retired' is gone — call 'current' in its place
+```
+
+A generic `@track_caller` function is told as every instance is, at the call that chose its type
+arguments. An `asm` block's [`unavailable`](inline-assembly.md#when-there-is-genuinely-no-answer) arm
+is a refusal of the same kind, and in a `@track_caller` function it is told at each call too.
+
 Both are names a program may take for its own: a function or a local called `compile_warning` is
 called in their place.
 
@@ -3295,6 +3322,23 @@ held
 ```
 
 A failed `positive(-1)` prints `panic: not positive (main.sysl:<the line of the call>)`.
+
+**What it refuses while compiling is the caller's as well.** A
+[`compile_error` or `compile_warning`](#compile_warning-and-compile_error-telling-the-caller-while-compiling)
+reached in a `@track_caller` function with no type arguments, or an `asm` block's `unavailable` arm
+there, is told at each call of the function rather than where it is written, and a function nothing
+calls says nothing. The library's `sevl()` is one: its body refuses every processor but AArch64, and
+the refusal points at the program's call.
+
+```sysl target=thumb-freestanding build=c
+@export("signal")
+signal()
+    sevl()
+```
+
+```error
+'sevl' is an AArch64 instruction, and 'thumb-freestanding' is thumb — put the code that uses it behind '#if aarch64'
+```
 
 ### A call that cannot see the location gets the declaration's
 

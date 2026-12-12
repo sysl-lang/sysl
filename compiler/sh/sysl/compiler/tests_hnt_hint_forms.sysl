@@ -130,21 +130,25 @@ private val hnt_every_hint = "nop()\nwfe()\nwfi()\nsev()\n"
 // -- what the forms become ------------------------------------------------------------------------
 
 // Kept as IR text: a cross-target build of instructions a host run cannot execute or observe.
-@test("on AArch64 each hint is llvm.aarch64.hint with its number in the hint space, declared once")
+// A hint is the library's function of the name, whose body is the instruction as `sideeffect`
+// assembly clobbering memory -- which is what keeps the accesses around it in order.
+private hnt_is_asm(ir: string, op: string) =
+    hnt_says(ir, s"call void asm sideeffect \"$op\", \"~{memory},~{cc}\"()")
+
+@test("on AArch64 each hint is its instruction as sideeffect assembly, and no intrinsic")
 hnt_aarch64_ir()
     if !hnt_ready() then return
 
-    val ir = hnt_ir(hnt_every_hint + "sevl()\n", "aarch64-freestanding")
+    val ir = hnt_ir(hnt_every_hint + "sevl()\nisb()\n", "aarch64-freestanding")
 
-    for n in 0..<6
-        if n != 1 then hnt_says(ir, s"call void @llvm.aarch64.hint(i32 $n)")
+    for op in ["nop", "wfe", "wfi", "sev", "sevl", "isb"]
+        hnt_is_asm(ir, op)
 
-    assert_eq(ir.count_of("declare void @llvm.aarch64.hint(i32)"), 1)
-    assert(!ir.contains("asm sideeffect"), ir)
+    assert(!ir.contains("llvm.aarch64.hint") && !ir.contains("llvm.aarch64.isb"), ir)
 end hnt_aarch64_ir
 
-// guards: M-profile hints and barriers are llvm.arm.* intrinsics
-@test("on every M-profile core each hint is llvm.arm.hint, and the barriers are llvm.arm.* with sy's 15")
+// guards: M-profile hints are assembly, and the barriers with an option are llvm.arm.* intrinsics
+@test("on every M-profile core each hint and isb is assembly, and dsb and dmb are llvm.arm.* with sy's 15")
 hnt_thumb_ir()
     if !hnt_ready() then return
 
@@ -152,26 +156,23 @@ hnt_thumb_ir()
                     "thumb-freestanding"]
         val ir = hnt_ir(hnt_every_hint + "dsb(sy)\ndmb(sy)\nisb()\n", machine)
 
-        hnt_says(ir, "call void @llvm.arm.hint(i32 0)")
-        hnt_says(ir, "call void @llvm.arm.hint(i32 2)")
-        hnt_says(ir, "call void @llvm.arm.hint(i32 3)")
-        hnt_says(ir, "call void @llvm.arm.hint(i32 4)")
+        for op in ["nop", "wfe", "wfi", "sev", "isb"]
+            hnt_is_asm(ir, op)
+
         hnt_says(ir, "call void @llvm.arm.dsb(i32 15)")
         hnt_says(ir, "call void @llvm.arm.dmb(i32 15)")
-        hnt_says(ir, "call void @llvm.arm.isb(i32 15)")
-        assert(!ir.contains("llvm.aarch64"), ir)
-        assert(!ir.contains("asm sideeffect"), ir)
+        assert(!ir.contains("llvm.aarch64") && !ir.contains("llvm.arm.hint"), ir)
 end hnt_thumb_ir
 
-@test("on RISC-V wfi and nop are sideeffect assembly clobbering memory, LLVM having no intrinsic for either")
+@test("on RISC-V wfi and nop are sideeffect assembly clobbering memory")
 hnt_riscv_ir()
     if !hnt_ready() then return
 
     for machine in ["riscv32-freestanding", "riscv64-freestanding", "riscv64-linux"]
         val ir = hnt_ir("wfi()\nnop()\n", machine)
 
-        hnt_says(ir, "call void asm sideeffect \"wfi\", \"~{memory}\"()")
-        hnt_says(ir, "call void asm sideeffect \"nop\", \"~{memory}\"()")
+        hnt_is_asm(ir, "wfi")
+        hnt_is_asm(ir, "nop")
 end hnt_riscv_ir
 
 // Kept as IR text: a cross-target build of instructions a host run cannot execute or observe.
@@ -197,9 +198,9 @@ hnt_in_other_shapes()
         Core(1).signal()
         """, "thumbv6m-freestanding")
 
-    hnt_says(ir, "call void @llvm.arm.hint(i32 2)")
-    hnt_says(ir, "call void @llvm.arm.hint(i32 3)")
-    hnt_says(ir, "call void @llvm.arm.hint(i32 4)")
+    hnt_is_asm(ir, "wfe")
+    hnt_is_asm(ir, "wfi")
+    hnt_is_asm(ir, "sev")
 end hnt_in_other_shapes
 
 // guards: a user declaration of a hint's name wins over the intrinsic form
@@ -214,7 +215,7 @@ hnt_yields_to_a_declaration()
         println(wfe() + nop(2))
         """, "thumbv6m-freestanding")
 
-    assert(!ir.contains("llvm.arm.hint"), ir)
+    assert(!ir.contains("asm sideeffect \"wfe\"") && !ir.contains("asm sideeffect \"nop\""), ir)
 end hnt_yields_to_a_declaration
 
 // guards: a thumb-only module under #if thumb builds on other processors
@@ -236,13 +237,14 @@ hnt_behind_the_conditional()
     val host = hnt_build(text, "x86_64-linux")
 
     assert(host.0 == "", host.0)
-    assert(!host.1.contains("llvm.arm") && !host.1.contains("llvm.aarch64"), host.1)
+    assert(!host.1.contains("asm sideeffect \"wfe\"") && !host.1.contains("asm sideeffect \"sevl\""), host.1)
 
     val m0 = hnt_build(text, "thumbv6m-freestanding")
 
     assert(m0.0 == "", m0.0)
-    hnt_says(m0.1, "call void @llvm.arm.hint(i32 2)")
-    assert(!m0.1.contains("llvm.aarch64"), m0.1)
+    hnt_is_asm(m0.1, "wfe")
+    hnt_is_asm(m0.1, "sev")
+    assert(!m0.1.contains("asm sideeffect \"sevl\""), m0.1)
 end hnt_behind_the_conditional
 
 // -- refusals ---------------------------------------------------------------------------------------
@@ -287,18 +289,124 @@ hnt_thumb_barrier_only_sy()
                 "other one there — so it is written dsb(sy)", 1, 5)
     hnt_refuses("thumbv7em-freestanding", "dmb(st)\n", "an M-profile core's 'dmb' has only the option 'sy'")
     hnt_refuses("thumbv6m-freestanding", "dsb(full)\n", "'dsb' takes one of the architecture's options")
-    hnt_refuses("thumbv6m-freestanding", "isb(sy)\n", "'isb' takes no option")
 end hnt_thumb_barrier_only_sy
 
-@test("a hint takes nothing, and an argument is refused")
+@test("a hint takes nothing, and an argument is refused as any function's extra argument is")
 hnt_arity()
     if !hnt_ready() then return
 
     hnt_refused(hnt_build("wfe(1)\n", "thumbv6m-freestanding").0,
-                "'wfe' takes nothing — the instruction has no operand, so it is written 'wfe()'", 1, 1)
-    hnt_refuses("aarch64-freestanding", "sevl(sy)\n", "'sevl' takes nothing")
-    hnt_refuses("riscv64-freestanding", "nop(0)\n", "'nop' takes nothing")
+                "function 'sysl.wfe' takes 0 arguments, but 1 argument was given", 1, 1)
+    hnt_refuses("aarch64-freestanding", "sevl(1)\n", "function 'sysl.sevl' takes 0 arguments")
+    hnt_refuses("riscv64-freestanding", "nop(0)\n", "function 'sysl.nop' takes 0 arguments")
+    hnt_refuses("thumbv6m-freestanding", "isb(15)\n", "function 'sysl.isb' takes 0 arguments")
+
+    // `sy` is a word of `dsb` and `dmb` alone, so to `isb` it is a name nothing declares.
+    val report = hnt_build("isb(sy)\n", "thumbv6m-freestanding").0
+
+    hnt_says(report, "function 'sysl.isb' takes 0 arguments, but 1 argument was given")
+    hnt_says(report, "undefined name 'sy'")
 end hnt_arity
+
+// -- a refusal is the caller's ------------------------------------------------------------------------
+
+private val hnt_tracked = raw"""
+    @track_caller
+    refuses()
+        compile_error("refused here")
+
+    @track_caller
+    through()
+        refuses()
+
+    @track_caller
+    uncalled()
+        compile_error("nobody asked")
+
+    @track_caller
+    picky(n: int)
+        compile_error("this argument", at = n)
+
+    @track_caller
+    no_answer()
+        asm
+            [aarch64] "nop"
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "aarch64 only"
+
+    untracked()
+        compile_error("where it is written")
+
+    @track_caller
+    of_a_type[T](x: T)
+        compile_error("a generic's")
+    """
+
+// The line and column of each error of a report, in order.
+private hnt_positions(report: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for line in report.split("\n")
+        if line.contains(" --> main.sysl:") then out.push(line[line.index_of("main.sysl:").unwrap() + 10..])
+
+    out
+end hnt_positions
+
+private hnt_told(calls: string, message: string, at: []const string)
+    val report = hnt_build(hnt_tracked + calls, "thumbv6m-freestanding").0
+    val found = hnt_positions(report)
+
+    assert(report.contains(message) || at.len == 0, s"expected '$message' in:\n$report")
+    assert_eq(found.len(), at.len)
+
+    for i in 0..<at.len
+        assert_eq(found[i], at[i])
+end hnt_told
+
+@test("a compile_error in a @track_caller function is told at each call of it, and not where nothing calls it")
+hnt_tracked_error_is_the_callers()
+    if !hnt_ready() then return
+
+    // Uncalled, no body says anything: `uncalled`, `refuses`, `picky` and `no_answer` are all silent.
+    // Only the untracked one is told, where it is written.
+    hnt_told("", "where it is written", ["24:5"])
+    hnt_told("refuses()\n", "refused here", ["24:5", "29:1"])
+    hnt_told("refuses()\nrefuses()\n", "refused here", ["24:5", "29:1", "30:1"])
+end hnt_tracked_error_is_the_callers
+
+@test("through a chain of @track_caller functions the refusal reaches the first caller that is not one")
+hnt_tracked_chain()
+    if !hnt_ready() then return
+
+    hnt_told("through()\n", "refused here", ["24:5", "29:1"])
+    hnt_told("f()\n    through()\nf()\n", "refused here", ["24:5", "30:5"])
+end hnt_tracked_chain
+
+@test("at = p still names the argument, and an asm block's unavailable arm is the caller's too")
+hnt_tracked_at_and_unavailable()
+    if !hnt_ready() then return
+
+    hnt_told("picky(7)\n", "this argument", ["24:5", "29:7"])
+    hnt_told("no_answer()\n", "this operation has no answer on thumb: aarch64 only", ["24:5", "29:1"])
+end hnt_tracked_at_and_unavailable
+
+@test("a generic @track_caller function is told as every instance is, at the call that chose its type")
+hnt_tracked_generic()
+    if !hnt_ready() then return
+
+    hnt_told("of_a_type(1)\n", "a generic's", ["24:5", "29:1"])
+end hnt_tracked_generic
+
+@test("a library hint refused on this processor is told at the program's call, once for each call")
+hnt_library_refusal_is_the_callers()
+    if !hnt_ready() then return
+
+    val report = hnt_build("sevl()\nprintln(1)\nsevl()\n", "thumbv6m-freestanding").0
+
+    assert_eq(report.count_of("'sevl' is an AArch64 instruction"), 2)
+    assert_eq(hnt_positions(report).len(), 2)
+    assert_eq(hnt_positions(report)[0], "1:1")
+    assert_eq(hnt_positions(report)[1], "3:1")
+end hnt_library_refusal_is_the_callers
 
 @test("a const function may not wait, since it runs while compiling")
 hnt_not_in_const()
@@ -313,7 +421,8 @@ hnt_not_in_const()
         println(x)
         """, "thumbv6m-freestanding").0
 
-    assert(said.contains("it runs 'wfe'"), said)
+    assert(said.contains("'settle' is 'const', so it runs while compiling, and it calls 'sysl.wfe', which " +
+                         "holds an 'asm' block"), said)
 end hnt_not_in_const
 
 // -- what the machine runs ------------------------------------------------------------------------
