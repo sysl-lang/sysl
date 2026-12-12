@@ -78,6 +78,9 @@ private cbv_with_limits(limits: string, main: string) -> string
 private cbv_refuses(said: string, part: string) =
     assert(said.index_of(part).is_some(), s"expected '$part', got: $said")
 
+private cbv_keeps_quiet(said: string, part: string) =
+    assert(said.index_of(part).is_none(), s"expected no '$part', got: $said")
+
 private val cbv_csr: string = raw"""
     enum Csr
         mstatus
@@ -234,13 +237,82 @@ end cbv_the_other_expected_places
 
 // -- the refusals ---------------------------------------------------------------------------------
 
-@test("a name that is no variant of the type is still no constant expression")
+@test("a name that is no variant of the type and nothing else is an undefined name, as it is anywhere")
 cbv_no_such_variant()
     if !cbv_ready() then return
 
-    cbv_refuses(cbv_ran(cbv_csr + "\nconst X: Csr = nowhere\n\nprintln(name(X))\n"),
-                "the value of 'X' is not a constant expression")
+    val said = cbv_ran(cbv_csr + "\nconst X: Csr = nowhere\n\nprintln(name(X))\n")
+
+    cbv_refuses(said, "undefined name 'nowhere'")
+    cbv_keeps_quiet(said, "is not a constant expression")
+
+    // A misspelt variant is the same mistake, and so is a name inside a larger initializer.
+    cbv_refuses(cbv_ran(cbv_csr + "\nconst X: Csr = mstatuz\n\nprintln(name(X))\n"), "undefined name 'mstatuz'")
+
+    val inside = cbv_ran(cbv_csr + "\nconst N: int = nowhere + 1\n\nprintln(N)\n")
+
+    cbv_refuses(inside, "undefined name 'nowhere'")
+    cbv_keeps_quiet(inside, "is not a constant expression")
+
+    // With no type written the name was already read as one.
+    cbv_refuses(cbv_ran(cbv_csr + "\nconst X = nowhere\n\nprintln(X)\n"), "undefined name 'nowhere'")
 end cbv_no_such_variant
+
+@test("a name the program has that is not a constant is still no constant expression")
+cbv_a_variable_is_no_constant_expression()
+    if !cbv_ready() then return
+
+    // The top-level 'var' of the file a program starts in is that body's variable.
+    val a_var = cbv_ran(cbv_csr + "\nvar moving = mepc\nconst X: Csr = moving\n\nprintln(name(X))\nprintln(name(moving))\n")
+
+    cbv_refuses(a_var, "the value of 'X' is not a constant expression")
+    cbv_keeps_quiet(a_var, "undefined name")
+
+    val a_val = cbv_ran(cbv_csr + "\nval low, high = 1, 2\nconst N: int = high + 1\n\nprintln(N + low)\n")
+
+    cbv_refuses(a_val, "the value of 'N' is not a constant expression")
+    cbv_keeps_quiet(a_val, "undefined name")
+
+    // Module storage is told what it is.
+    cbv_refuses(cbv_ran(cbv_csr + "\nstatic var held: Csr = mepc\nconst X: Csr = held\n\nprintln(name(X))\n"),
+                "'X' cannot be computed while compiling: 'held' is filled when the program runs")
+end cbv_a_variable_is_no_constant_expression
+
+@test("a variant of another enum is refused by its type, written bare or through its enum")
+cbv_a_variant_of_another_enum()
+    if !cbv_ready() then return
+
+    val other = "\nenum Other\n    alpha\n    beta\n"
+
+    cbv_refuses(cbv_ran(cbv_csr + other + "\nconst X: Csr = Other.alpha\n\nprintln(name(X))\n"),
+                "'X' is declared Csr but its value is Other")
+    cbv_refuses(cbv_ran(cbv_csr + other + "\nconst X: Csr = alpha\n\nprintln(name(X))\n"),
+                "'X' is declared Csr but its value is Other")
+
+    // The enum's own variant through its name is still taken.
+    assert_eq(cbv_ran(cbv_csr + other + "\nconst X: Csr = Csr.mepc\nconst Y: Other = beta\n\nprintln(name(X))\n"),
+              "mepc\n")
+end cbv_a_variant_of_another_enum
+
+@test("a function's 'const' says the same three things")
+cbv_the_same_inside_a_function()
+    if !cbv_ready() then return
+
+    val other = "\nenum Other\n    alpha\n    beta\n"
+    val head = cbv_csr + other + "\nf()\n    var here = mepc\n"
+    val tail = "\n    println(name(here))\n\nf()\n"
+
+    val unknown = cbv_ran(head + "    const X: Csr = nowhere\n" + tail)
+
+    cbv_refuses(unknown, "undefined name 'nowhere'")
+    cbv_keeps_quiet(unknown, "is not a constant expression")
+    cbv_refuses(cbv_ran(head + "    const X: Csr = Other.alpha\n" + tail),
+                "cannot initialize 'X': declared Csr but the value is Other")
+    cbv_refuses(cbv_ran(head + "    const X: Csr = alpha\n" + tail),
+                "cannot initialize 'X': declared Csr but the value is Other")
+    cbv_refuses(cbv_ran(head + "    const X: Csr = here\n" + tail),
+                "'X' is a constant, so its value is known while compiling, and it reads 'here', which the body binds")
+end cbv_the_same_inside_a_function
 
 @test("a name that is a constant of another type is read as that constant, and refused by its type")
 cbv_a_constant_of_another_type()
