@@ -994,7 +994,7 @@ accepts.
 
 There are no operands at the top of a file, but there are constants: **`{NAME}` names a `const` in
 scope, and the compiler writes its value into the instructions**, exactly as
-[a function's block](#a-constant-in-a-functions-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
+[a function's block](#a-constant-in-a-function-s-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
 handler reserves a frame and saves registers at fixed offsets; written with `sizeof` and `offsetof`,
 the assembly follows any field added to `Frame`:
 
