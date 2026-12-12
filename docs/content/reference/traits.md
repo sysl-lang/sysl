@@ -743,7 +743,63 @@ type 'Word' already has a member named 'join' of its own, and 'Join' gives it on
 
 A default the block leaves alone is refused the same way at the same parameters, and a **property**
 shares its name with no method, being read with no arguments to tell the two apart. A field shares
-its name with no member at all.
+its name with no member the program writes — a type's own, or one written in an `impl` block — and
+with no property at all.
+
+### A field beside a provided member
+
+**A field or a variant may share its name with a trait's provided member that the block leaves
+alone.** The program never wrote that member, and a call is told from a field by its syntax, so
+`c.map` reads the field while `c.map(f)`, a bound and an object reach the trait's. A cursor may keep
+the map it walks in a field called `map`, though `Iterate` provides a `map`:
+
+```sysl
+struct Cursor
+    map: int
+    at: int
+
+impl Iterate for Cursor
+    type Item = int
+
+    next(*self) -> Option[int]
+        if self.at >= self.map then return None
+        self.at += 1
+        Some(self.at)
+
+total[I: Iterate[Item = int]](i: I) -> int = i.map(x -> x * 10).sum()
+
+val c = Cursor(3, 0)
+println(c.map, c.map(x -> x * 2).sum(), total(c))
+for x in c do println(x)
+```
+
+```output
+3 12 60
+1
+2
+3
+```
+
+Writing the member is what makes it collide: an `override` of the default, like a member of the
+type's own of that name, is refused beside the field, and so is a provided **property**, which is
+read with no arguments to tell it from the field:
+
+```sysl
+trait Named
+    name(self) -> string
+    label(self) -> string = "[" + self.name() + "]"
+
+struct Tag
+    label: int
+
+impl Named for Tag
+    name(self) -> string = "tag"
+    override label(self) -> string = "mine"
+```
+
+```error
+type 'Tag' has both a field and a member named 'label'
+```
 
 **The call traits' `call`s are one set too.** A call names no trait, so every `call` a type has is
 reached by the call syntax, and a type may implement `Fn1` and `Fn2`, or `Fn1` at two parameter

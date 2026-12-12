@@ -74,6 +74,19 @@ struct MemberHome
     shaped(self) -> bool = self.head.is_some() && self.head.unwrap() == self.key
 end MemberHome
 
+// Whether the type a block's members are filed under is itself scaffolding. A struct or an enum is
+// filed under its declaration's key, which is the key scaffolding noted; a `new` type with no
+// parameters is filed under its name as a reader is shown it (`member_owner`), so it is asked by
+// that spelling of each noted key.
+private home_is_scaffolding(a: &Analysis, key: string) -> bool
+    if a.tables.test_only_keys.has(key) then return true
+
+    for noted in a.tables.test_only
+        if module_show(noted) == key then return true
+
+    false
+end home_is_scaffolding
+
 // **Every setter is paired with the property it writes, before anything reads a signature.**
 //
 // A declaration is read from the tables by more than the member hoist: a signature is resolved from
@@ -315,62 +328,6 @@ family_bound(a: &Analysis, scope: Scope, nb: NamedBounds, subst: Buf[Binding], a
 
     None
 end family_bound
-
-// **A function's type parameter bounded by a closed numeric family is never a type that checks its
-// values.** The family's members are the base's -- `wrap`, a sum that leaves the range -- and a body
-// checked under the bound uses them, so read at a `Small` it would fail inside a declaration the
-// caller did not write. Such a type stays the family's member where a blanket `impl` is looked up;
-// a call binds the parameter to the base instead (`generic.sysl`'s `bind_families`), and one that
-// WRITES the constrained type for it is refused here with the base to write.
-//
-// `written` holds the parameters the call's own list named, and `every` says the list named them
-// all. A parameter the arguments settled is not asked: what `bind_families` left alone -- a `[]Small`
-// at a `[]I`, a `new` type with a range, whose values pass as no base -- is the type as written, and
-// a body reaches its base through `T::Base`.
-//
-// Asked before the bounds themselves, of a function's or a method's own parameters only.
-call_meets_families(a: &Analysis, scope: Scope, span: Span, what: string, tparams: Buf[string],
-                    bounds: Buf[NamedBounds], targs: Buf[Type], seed: Buf[Binding], at: Scope,
-                    written: Buf[Binding], every: bool) -> bool
-    if bounds.is_empty() || (!every && written.is_empty()) then return true
-
-    var subst: Buf[Binding] = buf()
-
-    for item in seed
-        subst.push(item)
-
-    for i in 0..<tparams.len()
-        if i < targs.len() then subst.push(Binding(tparams[i], targs[i]))
-
-    var met = true
-
-    for nb in bounds
-        if !holds_string(tparams, nb.name) then continue
-
-        if !every && bound_type(written, nb.name).is_none() then continue
-
-        val arg = bound_type(subst, nb.name)
-
-        if arg.is_none() || derived_link(arg.unwrap()) then continue
-
-        val base = constrained_base(arg.unwrap())
-
-        if base.is_none() then continue
-
-        val family = family_bound(a, scope, nb, subst, arg.unwrap())
-
-        if family.is_some()
-            val who = quoted_callee_key(a.tables.members.blankets, what)
-
-            a.fault(at, span, s"$who requires its type parameter '${nb.name}' to implement " +
-                    s"'${family.unwrap()}', but ${type_show(arg.unwrap())} does not — a constrained " +
-                    s"type meets '${family.unwrap()}' through its base, so write " +
-                    s"${type_show(base.unwrap())} for '${nb.name}'")
-            met = false
-        end if
-
-    met
-end call_meets_families
 
 // `kept` says the refusal is made at a generic's definition about an argument a call through a bound
 // handed one of the member's own parameters (`abstract_member.sysl`'s `held_to_own_bounds`): nothing
@@ -706,13 +663,29 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
         end if
 
         // A supplied `Debug` moved aside (`hoist_impl.sysl`'s `supplied_aside`) is filed under a name
-        // of its own, so a field it shares its written name with is no collision.
-        if holds_string(home.taken, m.name) && !(home.alt != "" && supplied_debug(m.params)) then
+        // of its own, so a field it shares its written name with is no collision; so is a default the
+        // block left alone (`hoist_impl.sysl`'s `provided_aside`), unless it is a property, which no
+        // syntax tells from a field.
+        val aside = home.alt != "" && (supplied_debug(m.params) || (!m.is_property && is_left_default(a, home, m)))
+
+        if holds_string(home.taken, m.name) && !aside then
             val both = s"type '${home.label}' has both a ${home.noun} and a member named '$written'"
 
-            part_declared_at(a, home.key, m.name) match
-                Some(part) -> a.fault_redeclared(home.scope, m.span, both, part.0, part.1)
-                None -> a.fault(home.scope, m.span, both)
+            // A default's span is in the trait's file, never the block's: such a complaint points at
+            // the field and notes the default, the way `own_member_clash`'s does.
+            val part = part_declared_at(a, home.key, m.name)
+
+            if is_left_default(a, home, m) && part.is_some()
+                val p = part.unwrap()
+
+                member_declared_at(a, home.from_trait.unwrap(), m.name) match
+                    Some(t) -> a.fault_redeclared(p.0, p.1, both, t.0, t.1)
+                    None -> a.fault(p.0, p.1, both)
+            else
+                part match
+                    Some(p) -> a.fault_redeclared(home.scope, m.span, both, p.0, p.1)
+                    None -> a.fault(home.scope, m.span, both)
+            end if
 
         check_namespace_share(a, at, m, written)
         check_hides_builtin(a, at, m)
@@ -774,7 +747,7 @@ hoist_member_list(a: &Analysis, home: MemberHome, members: Buf[MethodDecl],
         if is_scaffold(home.scope)
             note_test_only(a, fd.name)
 
-            if !a.tables.test_only_keys.has(home.key) then a.tables.scaffold_members.add(fd.name)
+            if !home_is_scaffolding(a, home.key) then a.tables.scaffold_members.add(fd.name)
 
         // A result left to the body is filed before anything asks for it -- the trait's, where the
         // member supplies one (`conformance.sysl`), and otherwise read off the body once every

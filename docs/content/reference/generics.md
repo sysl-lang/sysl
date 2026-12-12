@@ -696,10 +696,10 @@ expected, and the reverse. A type parameter is not a value, though. It is the na
 against, and the body may ask it something its base would answer differently. `T::Max` is the only
 such question.
 
-**A parameter bounded by `Integer` or `FixedPoint` is the exception: it is solved to the base.** The
-members those two families promise are the base's — `wrap`, a sum that leaves the range — and they
-are not all meaningful inside a range, so a body written against the bound is never read at a type
-that checks its values. An argument of such a type passes as its base, and the parameter is the base:
+**A parameter bounded by `Integer` or `FixedPoint` is the exception: left to inference, it is solved
+to the base.** The members those two families promise are the base's — `wrap`, a sum that leaves the
+range — and a body written against the bound usually means them there, so an argument of a type that
+checks its values passes as its base, and the parameter is the base:
 
 ```sysl
 type Small = int within 0..2
@@ -716,20 +716,23 @@ println(past(s), top(s))
 7 2147483647
 ```
 
-Naming the constrained type outright is refused at the call, with the base to write:
+That is a rule about inference and nothing else. A constrained type meets the bound, so naming it
+outright is accepted and the parameter is the type named — in a call's own list, in the leading
+part of one (`both[Small](s, s)`, the rest inferred), at a function's address (`&past[Small]`), or as a generic type's argument:
 
 ```sysl
 type Small = int within 0..2
 
-past[I: Integer](n: I) -> I = I.wrap(n + 5)
+next[I: Integer](n: I) -> I = I.wrap(n + 1)
+top[I: Integer](n: I) -> I = I::Max
 
-val s: Small = 2
+val s: Small = 1
 
-println(past[Small](s))
+println(next[Small](s), top[Small](s), top[int](s))
 ```
 
-```error
-'past' requires its type parameter 'I' to implement 'Integer', but Small does not — a constrained type meets 'Integer' through its base, so write int for 'I'
+```output
+2 2 2147483647
 ```
 
 A subtype that checks nothing — a second name for its base, a plain `new` type — is untouched, and
@@ -739,11 +742,29 @@ handed to a `[]I`, or a `new` type with a range, whose values convert only where
 written — and a body reaches such a type's base through
 [`T::Base`](/reference/reflection/).
 
-**Whatever the bound promised is there at every instance.** Where the parameter does stay a subtype —
-inside a slice or a `Buf`, as a generic type's argument, at a function's address taken with the type
-written, or a `new` type — `I.wrap` acts on the base's bits and answers in the subtype, running the
-subtype's own check as a construction does. A result that leaves the type traps with the type's
-message; it never becomes a value the type promises not to hold:
+**Whatever the bound promised is there at every instance, however the instance was spelled.** Where
+the parameter is a subtype — written in the call, inside a slice or a `Buf`, as a generic type's
+argument, at a function's address taken with the type written, or a `new` type — `I.wrap` acts on
+the base's bits and answers in the subtype, running the subtype's own check as a construction does.
+A result that leaves the type traps with the type's message; it never becomes a value the type
+promises not to hold:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+
+val s: Small = 2
+
+println(past(s))
+println(past[Small](s))
+```
+
+```output trap
+7
+```
+
+The same holds whichever way a generic type or a slice carries the subtype in:
 
 ```sysl
 type Small = int within 0..2
