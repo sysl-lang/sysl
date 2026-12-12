@@ -69,49 +69,6 @@ str_render(cx: &Analyzer, span: Span, t: TExpr, form: string) -> TExpr
     TExpr(span, TRender(found.0, found.1, format_spec(cx, span), found.2))
 end str_render
 
-// The rendering of an interpolation hole's value that renders itself: the library's
-// `` `interpolation hole` ``, made real at the value's type, writing into the sink the whole
-// interpolation is written into (`emit_str.sysl`'s `gen_interp`). Its name has a space, so no
-// program's own name can take the hole away from it.
-//
-// **What the hole may render is still settled here**, by the same `renderer` `to_string` takes: a
-// bound a type parameter lacks, a placeholder's warning and a value that never finishes are told in
-// the hole's words. Three values keep the compiler's own rendering: a value with no type (already
-// refused), one whose type is a parameter of a generic body (its instantiations render the concrete
-// type), and device memory, which a call would load only to show its type.
-hole_render(cx: &Analyzer, span: Span, t: TExpr) -> TExpr
-    val found = renderer(cx, span, t, "make a string of", "interpolation")
-    val spec = format_spec(cx, span)
-    val vt = texpr_type(t)
-
-    val own = TExpr(span, TRender(found.0, found.1, spec, found.2))
-
-    if found.1 == "" || is_device(vt) || diverges(cx, t) then return own
-
-    rendering_owner(cx.an, display_bound(cx).name, vt) match
-        Abstract(_, _) -> return own
-        _ -> ()
-
-    val key = library_key(cx, "interpolation hole")
-
-    if key.is_none() then return own
-
-    val f = cx.an.tables.funcs.get(key.unwrap())
-
-    if f.is_none() then return bad_expr(span)
-
-    var targs: Buf[Type] = buf()
-
-    targs.push(vt)
-
-    val inst = asked(cx, span, instantiate_func(cx.an, f.unwrap().scope, f.unwrap().decl, targs, false))
-
-    cx.an.uses(inst)
-    // The value goes over as it was read: `renderer` may have planned to hand over something else for
-    // a rendering of its own (a pointer's address), and the library's arms read the type itself.
-    TExpr(span, TRender(t, inst, spec, None))
-end hole_render
-
 // Whether a value has a rendering of its own for a `%s` to hand it to -- a type parameter its
 // bounds promised one, an object, anything else implementing `Display` or `Debug`, which every
 // struct and enum does. A value with none is a mistake in the specifier rather than a missing
@@ -617,10 +574,6 @@ private spec_parts_value(cx: &Analyzer, span: Span, spec: string) -> TExpr
 
     spec_value(cx, span, parts.0, parts.1, parts.2)
 end spec_parts_value
-
-// The call an interpolation hole stands for. The parser writes it under a name no reader can spell,
-// so a program's own `str` can never take the hole away from the rendering.
-const HoleRender: string = "$str"
 
 // The `Debug` string of a value already read -- what `x.debug_string()` becomes.
 debug_of(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
