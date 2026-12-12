@@ -45,6 +45,9 @@ rather than answering a slice off its boundary. Sizes that are a power of two al
 const buf[T]() -> Buf[T]
 ```
 
+An empty buffer with no element storage until the first push. `buffer()` is the same under a longer
+name, and `buf_with_capacity` reserves room up front.
+
 ### `buf_filled`
 
 ```sysl
@@ -85,6 +88,9 @@ const buffer[T]() -> Buf[T]
 ```sysl
 byte_sink() -> ByteSink
 ```
+
+A `ByteSink` over a fresh empty buffer; what is written to it is gathered and read back with
+`text`.
 
 ### `sorted`
 
@@ -173,24 +179,24 @@ the caller's line.
 |---|---|---|
 | `elems` | `elems -> []T` | The storage, spare capacity included -- for a reader that wants the address of an element, as `&b.elems[i]` is. |
 | `count` | `count -> usize` | How many elements there are -- `len()` under the name the field had. |
-| `len` | `const len(self) -> usize` |  |
-| `cap` | `const cap(self) -> usize` |  |
-| `is_empty` | `const is_empty(self) -> bool` |  |
+| `len` | `const len(self) -> usize` | How many elements there are; zero for a buffer that has never been given storage. |
+| `cap` | `const cap(self) -> usize` | How many elements the storage holds before a push must grow it; zero for a buffer with none. |
+| `is_empty` | `const is_empty(self) -> bool` | Whether there are no elements. |
 | `get` | `const get[I: Integer](self, i: I) -> Option[T]` | The element at `i`, or `None` where there is none -- `i` at or past the length, or negative. |
 | `get_unchecked` | `const get_unchecked(self, i: usize) -> T` | `b[i]` and `b[i] = v` with no bounds check: the element at `i`, read or written where it lives, with nothing comparing `i` to the count. |
 | `set_unchecked` | `const set_unchecked(self, i: usize, v: T)` |  |
-| `push` | `const push(self, v: T)` |  |
-| `extend` | `const extend(self, xs: []const T)` |  |
-| `pop` | `const pop(self) -> Option[T]` |  |
-| `truncate` | `const truncate(self, n: usize)` |  |
-| `clear` | `const clear(self)` |  |
-| `insert` | `const insert(self, i: usize, v: T)` |  |
+| `push` | `const push(self, v: T)` | An element added at the end, growing the storage when it is full -- constant time amortized. |
+| `extend` | `const extend(self, xs: []const T)` | Every element of `xs` added at the end, in order, growing the storage once as needed. |
+| `pop` | `const pop(self) -> Option[T]` | The last element removed and returned, or `None` where there are none. |
+| `truncate` | `const truncate(self, n: usize)` | The elements from `n` on given up; a no-op where `n` is at or past `len()`. |
+| `clear` | `const clear(self)` | Every element given up. |
+| `insert` | `const insert(self, i: usize, v: T)` | `v` put at `i`, everything from there on moved up one. |
 | `reserve` | `const reserve(self, more: usize)` | Room for at least `more` elements past `len()`, so that many pushes -- or that many slots written through `spare()` -- need no growth. |
 | `try_push` | `try_push(self, v: T) -> Result[unit, AllocError]` | `push`, answering `AllocError` where the storage had to grow and the heap refused it -- the buffer then holds what it held, and `v` is not kept. |
 | `try_extend` | `try_extend(self, xs: []const T) -> Result[unit, AllocError]` | `extend`, answering `AllocError` -- `CapacityOverflow` where the count plus the run passes the largest size -- with nothing appended where it does. |
 | `try_insert` | `try_insert(self, i: usize, v: T) -> Result[unit, AllocError]` | `insert`, answering `AllocError` where the storage had to grow; an index past `len()` still traps, as it does in `insert`. |
 | `try_reserve` | `try_reserve(self, more: usize) -> Result[unit, AllocError]` | `reserve`, answering `AllocError`: `CapacityOverflow` where `len() + more` passes the largest size, `OutOfMemory` where the heap refused the storage. |
-| `remove` | `const remove(self, i: usize) -> T` |  |
+| `remove` | `const remove(self, i: usize) -> T` | The element at `i` taken out and returned, everything after it moved down one so the order of the rest is kept. |
 | `swap_remove` | `const swap_remove(self, i: usize) -> T` | The element at `i`, taken out by moving the last element into its place: constant time where `remove` shifts everything after `i`, and the order of the rest is not kept. |
 | `copy` | `const copy(self) -> Buf[T]` | A second buffer holding the same elements, sized to them -- the one way to get a buffer that is not this one, every other way of handing a `Buf` on handing on this one. |
 | `try_copy` | `try_copy(self) -> Result[Buf[T], AllocError]` | `copy`, answering `AllocError` where the heap refused the second buffer or its storage, with nothing of either left allocated. |
@@ -217,7 +223,7 @@ stands for standard output and holds no state at all.
 
 | Member | Signature | Description |
 |---|---|---|
-| `text` | `text(self) -> []u8` |  |
+| `text` | `text(self) -> []u8` | What was written so far, a view of the sink's storage. |
 
 ### `Frozen`
 
@@ -254,8 +260,8 @@ lets go of the box's last share.
 
 | Member | Signature | Description |
 |---|---|---|
-| `len` | `const len(self) -> usize` |  |
-| `is_empty` | `const is_empty(self) -> bool` |  |
+| `len` | `const len(self) -> usize` | How many elements it holds. |
+| `is_empty` | `const is_empty(self) -> bool` | Whether it holds none. |
 | `get` | `const get[I: Integer](self, i: I) -> Option[T]` | The element at `i`, or `None` where there is none -- `i` at or past the length, or negative. |
 | `view` | `const view(&self) -> []const T` | The elements as a read-only slice, which keeps them alive however long it is kept. |
 

@@ -19,21 +19,23 @@ comparison, and a program checking a tag should reach for it rather than `==`.
 
 ## Index
 
-[`sha224_init`](#sha224_init) [`sha256_init`](#sha256_init) [`hkdf1`](#hkdf1) [`hkdf1_expand`](#hkdf1_expand) [`hkdf224`](#hkdf224) [`hkdf224_expand`](#hkdf224_expand) [`hkdf256`](#hkdf256) [`hkdf256_expand`](#hkdf256_expand) [`hkdf384`](#hkdf384) [`hkdf384_expand`](#hkdf384_expand) [`hkdf512`](#hkdf512) [`hkdf512_expand`](#hkdf512_expand) [`hmac1`](#hmac1) [`hmac224`](#hmac224) [`hmac256`](#hmac256) [`hmac384`](#hmac384) [`hmac512`](#hmac512) [`hmacmd5`](#hmacmd5) [`md5`](#md5) [`new_md5`](#new_md5) [`new_sha1`](#new_sha1) [`new_sha224`](#new_sha224) [`new_sha256`](#new_sha256) [`new_sha384`](#new_sha384) [`new_sha512`](#new_sha512) [`pbkdf2_hmac1`](#pbkdf2_hmac1) [`pbkdf2_hmac224`](#pbkdf2_hmac224) [`pbkdf2_hmac256`](#pbkdf2_hmac256) [`pbkdf2_hmac384`](#pbkdf2_hmac384) [`pbkdf2_hmac512`](#pbkdf2_hmac512) [`sha1`](#sha1) [`sha224`](#sha224) [`sha256`](#sha256) [`sha256_compress`](#sha256_compress) [`sha384`](#sha384) [`sha512`](#sha512) [`verify`](#verify) [`Fault`](#fault) [`Md5`](#md5-1) [`Sha1`](#sha1-1) [`Sha224`](#sha224-1) [`Sha256`](#sha256-1) [`Sha384`](#sha384-1) [`Sha512`](#sha512-1) [Display for Fault](#display-for-fault) [Display for Md5](#display-for-md5) [Display for Sha1](#display-for-sha1) [Display for Sha224](#display-for-sha224) [Display for Sha256](#display-for-sha256) [Display for Sha384](#display-for-sha384) [Display for Sha512](#display-for-sha512) [Word for u32](#word-for-u32) [Word for u64](#word-for-u64)
+[`sha256_init`](#sha256_init) [`sha224_init`](#sha224_init) [`hkdf1`](#hkdf1) [`hkdf1_expand`](#hkdf1_expand) [`hkdf224`](#hkdf224) [`hkdf224_expand`](#hkdf224_expand) [`hkdf256`](#hkdf256) [`hkdf256_expand`](#hkdf256_expand) [`hkdf384`](#hkdf384) [`hkdf384_expand`](#hkdf384_expand) [`hkdf512`](#hkdf512) [`hkdf512_expand`](#hkdf512_expand) [`hmac1`](#hmac1) [`hmac224`](#hmac224) [`hmac256`](#hmac256) [`hmac384`](#hmac384) [`hmac512`](#hmac512) [`hmacmd5`](#hmacmd5) [`md5`](#md5) [`new_md5`](#new_md5) [`new_sha1`](#new_sha1) [`new_sha224`](#new_sha224) [`new_sha256`](#new_sha256) [`new_sha384`](#new_sha384) [`new_sha512`](#new_sha512) [`pbkdf2_hmac1`](#pbkdf2_hmac1) [`pbkdf2_hmac224`](#pbkdf2_hmac224) [`pbkdf2_hmac256`](#pbkdf2_hmac256) [`pbkdf2_hmac384`](#pbkdf2_hmac384) [`pbkdf2_hmac512`](#pbkdf2_hmac512) [`sha1`](#sha1) [`sha224`](#sha224) [`sha256`](#sha256) [`sha256_compress`](#sha256_compress) [`sha384`](#sha384) [`sha512`](#sha512) [`verify`](#verify) [`Fault`](#fault) [`Md5`](#md5-1) [`Sha1`](#sha1-1) [`Sha224`](#sha224-1) [`Sha256`](#sha256-1) [`Sha384`](#sha384-1) [`Sha512`](#sha512-1) [Display for Fault](#display-for-fault) [Display for Md5](#display-for-md5) [Display for Sha1](#display-for-sha1) [Display for Sha224](#display-for-sha224) [Display for Sha256](#display-for-sha256) [Display for Sha384](#display-for-sha384) [Display for Sha512](#display-for-sha512) [Word for u32](#word-for-u32) [Word for u64](#word-for-u64)
 
 ## Values
+
+### `sha256_init`
 
 ### `sha224_init`
 
 ```sysl
+val sha256_init: [8]u32 = iv256
 val sha224_init: [8]u32 = iv224
 ```
 
-### `sha256_init`
+The state SHA-256 starts from (FIPS 180-4 § 5.3.3) and the state SHA-224 starts from (§ 5.3.2).
 
-```sysl
-val sha256_init: [8]u32 = iv256
-```
+They are what `sha256_compress` is chained from: copy one into an eight-word state, compress each
+padded block into it, and the words are the digest (SHA-224 keeps the first seven).
 
 ## Functions
 
@@ -142,6 +144,10 @@ signing still uses it. It is here to talk to those. A protocol being written now
 hmac224(key: []const u8, msg: []const u8) -> [28]u8
 ```
 
+HMAC over each of the four SHA-2 digests, answering a tag the size of that digest.
+
+A key longer than a block is replaced by its own digest; a shorter one is padded with zeroes.
+
 ### `hmac256`
 
 ```sysl
@@ -221,11 +227,15 @@ A hasher ready for its first `update`.
 new_sha224() -> Sha224
 ```
 
+A hasher ready for its first `update`, for SHA-224.
+
 ### `new_sha256`
 
 ```sysl
 new_sha256() -> Sha256
 ```
+
+A hasher ready for its first `update`, for SHA-256.
 
 ### `new_sha384`
 
@@ -233,11 +243,15 @@ new_sha256() -> Sha256
 new_sha384() -> Sha384
 ```
 
+A hasher ready for its first `update`, for SHA-384.
+
 ### `new_sha512`
 
 ```sysl
 new_sha512() -> Sha512
 ```
+
+A hasher ready for its first `update`, for SHA-512.
 
 ### `pbkdf2_hmac1`
 
@@ -314,6 +328,19 @@ SHA-1 is adequate; everywhere else it is not, and there is no third case.
 sha224(data: []const u8) -> [28]u8
 ```
 
+The four digests, each answering the bytes it is defined to produce.
+
+**A digest is bytes, not text.** The guide program this came from ended every one of these in
+`hex_string(…)`, which is right for something whose job is to print test vectors and wrong for a
+library twice over: it builds a string, so it allocates and the module could not be used where
+there is no allocator — which the `@no_alloc` in this file's header is now the compiler holding
+it to; and a caller who wants the digest *as a digest* — to compare it, to sign
+it, to key an HMAC with it — would have to parse the text back. Rendering is one call away and
+composes, `hex_string(sha256(data))`, which is why this module imports nothing to do it.
+
+The length is in the type rather than in a field, so the array a caller receives is exactly the
+digest and there is no partially-filled buffer to carry a length beside.
+
 ### `sha256`
 
 ```sysl
@@ -325,6 +352,17 @@ sha256(data: []const u8) -> [32]u8
 ```sysl
 sha256_compress(state: *[8]u32, block: []const u8)
 ```
+
+One 64-byte block of SHA-256 into `state`, in place, and nothing more.
+
+This is the compression function alone, for a caller that owns the rest: it does no buffering, no
+padding and no finalisation, so the caller pads the message (FIPS 180-4 § 5.1.1) and feeds the
+blocks in order. The same function serves SHA-224, which differs only in its initial state and in
+keeping seven of the eight result words. The words are big-endian numbers, as in the standard; the
+block is read big-endian.
+
+**Traps unless `block.len == 64`**: a short block is a caller's bug and a long one would silently
+ignore its tail.
 
 ### `sha384`
 
@@ -343,6 +381,32 @@ sha512(data: []const u8) -> [64]u8
 ```sysl
 verify(a: []const u8, b: []const u8) -> bool
 ```
+
+Whether two byte strings are the same, without revealing where they first differ.
+
+**Reach for this wherever one side is a secret a caller supplied** — a message authentication
+code, a session token, a password digest. For two digests of public data `==` is fine and says so
+more plainly.
+
+The **length** is compared first and that comparison does branch, which costs nothing: how long a
+SHA-256 tag is was never a secret. What must not leak is *where* two same-length tags diverge.
+
+## WHAT IS PROMISED HERE, AND WHAT IS NOT
+
+**Promised**: this reads every byte of both inputs and takes no branch on their contents. That is
+a property of the code as written, and `CryptoVerifyCodegenTests` pins it against the compiler's
+own output so that a change which introduced an early exit fails a test rather than shipping.
+
+**Not promised**: that the machine executes it in constant time. sysl has no way to *state* that
+requirement — there is no annotation for it and no check — so nothing here stops a future
+optimizer, or a processor with a data-dependent instruction, from reintroducing a signal. The
+emitted code was read at 0.0.79 on aarch64 and the loop is branchless with the verdict taken by a
+conditional set; anyone wanting to confirm that again on another target can, with
+`SYSL_RELEASE=1 sysl build` and a disassembler.
+
+**Where a hardware-backed guarantee is the requirement** rather than a careful implementation, the
+instruments are the processor's own — AArch64's `DIT`, x86's `DOITM` — and a vetted C
+implementation such as Monocypher's `crypto_verify*`, which the org binds as a package.
 
 ## Types
 
@@ -371,8 +435,8 @@ An MD5 hash in progress. **MD5 is broken** -- see `md5` for what that does and d
 
 | Member | Signature | Description |
 |---|---|---|
-| `update` | `update(*self, data: []const u8)` |  |
-| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
+| `update` | `update(*self, data: []const u8)` | Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). |
+| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` | Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). |
 
 ### `Sha1`
 
@@ -386,8 +450,8 @@ rule out.
 
 | Member | Signature | Description |
 |---|---|---|
-| `update` | `update(*self, data: []const u8)` |  |
-| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
+| `update` | `update(*self, data: []const u8)` | Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). |
+| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` | Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). |
 
 ### `Sha224`
 
@@ -396,10 +460,23 @@ struct Sha224
     private[crypto] inner: Sha[Sha2Narrow]
 ```
 
+A hasher for one of the four digests.
+
+**The genericity stops here, deliberately.** `Sha[C]` is one implementation serving every hash in
+this module, and that is worth having — but it is a fact about how they are *written*, not
+something a caller should have to know. A public generic would drag its bound into the public
+surface with it, and `Compression` and `Word` declare names general enough that the standard
+library claiming them would collide with the next program that wanted one. So the four widths are
+four ordinary types, and the traits behind them are the module's own business.
+
+Each is `update` as often as you like, then `finish` into storage the caller owns. Copying a
+hasher copies the hash in progress, so a common prefix can be hashed once and finished several
+ways.
+
 | Member | Signature | Description |
 |---|---|---|
-| `update` | `update(*self, data: []const u8)` |  |
-| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
+| `update` | `update(*self, data: []const u8)` | Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). |
+| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` | Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). |
 
 ### `Sha256`
 
@@ -410,8 +487,8 @@ struct Sha256
 
 | Member | Signature | Description |
 |---|---|---|
-| `update` | `update(*self, data: []const u8)` |  |
-| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
+| `update` | `update(*self, data: []const u8)` | Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). |
+| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` | Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). |
 
 ### `Sha384`
 
@@ -422,8 +499,8 @@ struct Sha384
 
 | Member | Signature | Description |
 |---|---|---|
-| `update` | `update(*self, data: []const u8)` |  |
-| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
+| `update` | `update(*self, data: []const u8)` | Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). |
+| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` | Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). |
 
 ### `Sha512`
 
@@ -434,8 +511,8 @@ struct Sha512
 
 | Member | Signature | Description |
 |---|---|---|
-| `update` | `update(*self, data: []const u8)` |  |
-| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` |  |
+| `update` | `update(*self, data: []const u8)` | Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). |
+| `finish` | `finish(*self, digest: []u8) -> Result[unit, Fault]` | Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). |
 
 ## Implementations
 
