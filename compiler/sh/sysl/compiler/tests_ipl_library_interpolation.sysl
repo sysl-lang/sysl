@@ -5,8 +5,9 @@ module sh.sysl.compiler
 // its builder one at a time, and the text is what the builder finishes with. Cells: each kind of
 // plain hole, a hole that is the program's only `char`, each printf conversion under `f`, a hole
 // with no specifier under `f`, a specifier left as text under `s`, the qualified spelling, the
-// function and struct type parameter of an interpolator's name, and a local of an interpolator's
-// name told as the local it is.
+// function and struct type parameter of an interpolator's name, and the prefix's lookup among
+// interpolators: a parameter, a loop variable and a module `val` of an interpolator's name that are
+// none, a local that is one, an outer one past an inner that is none, and the two refusals.
 
 private ipl_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
 
@@ -50,13 +51,54 @@ ipl_qualified()
 
     assert_eq(ipl_ran("val n = 42\nprintln(sysl.s\"q ${n}\")\n"), "q 42\n")
 
-@test("a local named as an interpolator is told as that local")
-ipl_local_named_s()
+@test("a parameter named as an interpolator does not hide it, being no interpolator")
+ipl_parameter_named_s()
     if xvr_no_library() then return
 
-    val said = ipl_ran("show(s: int) -> string = s\"got $s\"\n\nprintln(show(1))\n")
+    assert_eq(ipl_ran("show(s: string) -> string = s\"got $s\"\n\n" +
+                      "count(s: int) -> string = s\"n=${s + 1}\"\n\n" +
+                      "println(show(\"hi\"))\nprintln(count(1))\n" +
+                      "for s in [\"a\", \"b\"]\n    println(s\"[${s}]\")\n"),
+              "got hi\nn=2\n[a]\n[b]\n")
 
-    assert(said.contains("'s' here is the local 's: int' (line 1), not an interpolator"), said)
+@test("a module 'val' named as an interpolator does not hide it")
+ipl_module_val_named_s()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val s = 3\n\nprintln(s\"n=${s}\")\n"), "n=3\n")
+
+@test("a local that is an interpolator hides the library's of its name")
+ipl_local_interpolator_wins()
+    if xvr_no_library() then return
+
+    // Under the library's `s` the specifier would be text; the local `s` is `f`, so it is applied.
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    s\"${n}%05d\"\n\nprintln(show(42))\n"),
+              "00042\n")
+
+@test("an outer local interpolator is the prefix past an inner local that is none")
+ipl_nested_scopes()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    if n > 0\n        val s = \"in\"\n\n" +
+                      "        return s\"${n}%05d|${s}\"\n\n    s\"${n}%03d\"\n\n" +
+                      "println(show(42))\nprintln(show(0))\n"),
+              "00042|in\n000\n")
+
+@test("a local of a name no interpolator has is told as that local")
+ipl_local_no_interpolator()
+    if xvr_no_library() then return
+
+    val said = ipl_ran("show(sql: int) -> string = sql\"got $sql\"\n\nprintln(show(1))\n")
+
+    assert(said.contains("'sql' here is the local 'sql: int' (line 1), not an interpolator"), said)
+
+@test("a prefix nothing names is told as no interpolator")
+ipl_no_such_prefix()
+    if xvr_no_library() then return
+
+    val said = ipl_ran("println(zz\"got ${1}\")\n")
+
+    assert(said.contains("no interpolator 'zz' is in scope"), said)
 
 @test("a function's type parameter named as an interpolator's type is the parameter")
 ipl_function_parameter_shadows()
