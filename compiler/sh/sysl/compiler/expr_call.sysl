@@ -2743,43 +2743,26 @@ end one_arg
 // An interpolation hole's value -- what `x.to_string()` becomes too, through `Display`'s provided
 // member, so the two spellings lower to the same code.
 //
-// **A rendering splits on whether the value is a scalar.** A float is written as Rust's `{}` writes it,
-// at its own width: the fewest digits that read back as a value of that type, set out positionally
-// (`sysl.fmt.format_real_plain`). A number, a bool, a character and a `string` each go out directly;
-// every other value writes itself through the library's `` `interpolation hole` `` (`hole_render`), and
-// a `new` type that overrides `Display`, or a subtype narrowing one, renders through that block, never
-// through its scalar's direct path.
+// **A rendering splits on whether the value is a scalar.** An integer, a bool, a character and a
+// `string` each go out directly; every other value -- a float among them -- writes itself through the
+// library's `` `interpolation hole` `` (`hole_render`) into the sink the interpolation is written into,
+// so a hole makes no string of its own. A float's `Display` writes it as Rust's `{}` does, at its own
+// width: the fewest digits that read back as a value of that type, set out positionally. A `new` type
+// that overrides `Display`, or a subtype narrowing one, renders through that block, never through its
+// scalar's direct path.
 hole_of(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
-    if replaces_display(cx, texpr_type(v)) then return hole_render(cx, span, v)
+    val ty = texpr_type(v)
 
-    val plain = plain_float_call(cx, span, v)
+    if replaces_display(cx, ty) then return hole_render(cx, span, v)
 
-    if plain.is_some() then return plain.unwrap()
+    val float = underlying(ty) match
+        Floating(_, _, _) -> true
+        _ -> false
 
-    if scalar_render(texpr_type(v)) then return TExpr(span, TStr(v))
+    if !float && scalar_render(ty) then return TExpr(span, TStr(v))
 
     hole_render(cx, span, v)
 end hole_of
-
-// `str` of a float: the library's plain renderer for its width, the value crossing at that width so
-// that its digits are the ones the width needs. None where the value is not a float.
-private plain_float_call(cx: &Analyzer, span: Span, v: TExpr) -> Option[TExpr]
-    val ty = texpr_type(v)
-
-    val at: (string, Type) = underlying(ty) match
-        Floating(32, _, _) -> ("format_f32_plain", Floating(32, false, None))
-        Floating(16, true, _) -> ("format_bf16_plain", Floating(16, true, None))
-        Floating(16, _, _) -> ("format_f16_plain", Floating(16, false, None))
-        Floating(128, _, _) -> ("format_f128_plain", Floating(128, false, None))
-        Floating(_, _, _) -> ("format_real_plain", real_type())
-        _ -> ("", Unknown)
-
-    if at.0 == "" then return None
-
-    val value = if type_eq(ty, at.1) then v else TExpr(span, TCast(v, at.1))
-
-    Some(library_result_call(cx, span, at.0, value))
-end plain_float_call
 
 // Which of a specifier's two counts is a `*` read at run time: the width, the precision, or both.
 private spec_star_slots(spec: string) -> (bool, bool)
