@@ -3327,7 +3327,9 @@ A failed `positive(-1)` prints `panic: not positive (main.sysl:<the line of the 
 [`compile_error` or `compile_warning`](#compile_warning-and-compile_error-telling-the-caller-while-compiling)
 reached in a `@track_caller` function with no type arguments, or an `asm` block's `unavailable` arm
 there, is told at each call of the function rather than where it is written, and a function nothing
-calls says nothing. The library's `sevl()` is one: its body refuses every processor but AArch64, and
+calls says nothing. A method is no different: its refusal is told at each `x.m()`, at the member's
+name, and where a generic function reaches a trait's member through a bound, at that call in the
+generic's body. The library's `sevl()` is one: its body refuses every processor but AArch64, and
 the refusal points at the program's call.
 
 ```sysl target=thumb-freestanding build=c

@@ -1295,10 +1295,10 @@ an M-profile core's 'dmb' has only the option 'sy' — the architecture reserves
 
 ## Hints: waiting and signalling
 
-Five more forms are the hint instructions a core uses to sleep until something happens and to wake
-the others. Each takes nothing:
+The hint instructions a core uses to sleep until something happens and to wake the others are five
+functions of the library, in scope with no import as `println` is. Each takes nothing:
 
-| form | instruction | AArch64 | M-profile Thumb | RISC-V |
+| function | instruction | AArch64 | M-profile Thumb | RISC-V |
 |---|---|---|---|---|
 | `wfe()` | wait for an event (or an interrupt) | yes | yes | — |
 | `wfi()` | wait for an interrupt | yes | yes | yes |
@@ -1309,11 +1309,11 @@ the others. Each takes nothing:
 The busy-wait hint, `yield` on Arm and `pause` elsewhere, is
 [`sysl.sync.spin_hint()`](/library/sync/#spin-hint), which every processor has an answer for.
 
-On AArch64 each form is `llvm.aarch64.hint` and on Thumb `llvm.arm.hint`, with the instruction's
-number in the architecture's hint space (0 `nop`, 2 `wfe`, 3 `wfi`, 4 `sev`, 5 `sevl`). RISC-V's
-`wfi` and `nop` have no LLVM intrinsic, so each is the instruction as `sideeffect` assembly that
-clobbers memory. This is what clang's `__builtin_arm_wfe()` and Rust's `core::arch::arm::__wfe()` are
-too.
+Each is an ordinary function whose body is an `asm` block holding the one instruction, marked
+[`@inline(always)`](/reference/attributes/#noinline-inline-and-cold-what-the-optimizer-is-told-about-a-definition), so at every optimization
+level the caller holds the instruction itself and no call. `isb()`, among the barriers above, is
+written the same way. Nothing about them is the compiler's: the source is
+`library/sysl/instructions.sysl`, and a program's own function is written as they are.
 
 **Each hint keeps program order, like a barrier.** No load or store is moved across one, and none is
 deleted because it looks unused; a `nop()` written twice is two `nop`s. That is what makes the loop
@@ -1356,9 +1356,12 @@ idle()
 
 ### On other processors
 
-**A processor without an instruction refuses its form**, naming the target and the processors that
+**A processor without an instruction refuses the call**, naming the target and the processors that
 have it, so a module that uses one and is also built for other processors puts those lines behind an
-`#if` for one of them. The system registers and maintenance forms are AArch64's alone:
+`#if` for one of them. A library function's refusal is a `compile_error` in a
+[`@track_caller`](/reference/attributes/#track_caller-a-function-that-reports-its-callers-line)
+function, which is why it is told at the program's call. The system registers and maintenance forms
+are AArch64's alone:
 
 ```sysl target=riscv64-freestanding
 println(read_sysreg("cntfrq_el0"))
@@ -1384,8 +1387,8 @@ sevl()
 'sevl' is an AArch64 instruction, and 'thumbv6m-freestanding' is thumb — put the code that uses it behind '#if aarch64'
 ```
 
-The fourteen names apply only where nothing else claims them: if a function or a local is called
-`isb`, `at` or `nop`, then `isb()`, `at(...)` or `nop()` calls it.
+Every one of these names applies only where nothing else claims it: if a function or a local is
+called `isb`, `at` or `nop`, then `isb()`, `at(...)` or `nop()` calls it.
 
 ## What is not here yet
 

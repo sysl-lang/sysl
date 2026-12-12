@@ -82,6 +82,16 @@ forget_asked_args()
     edge_at = map()
     callers = map()
     pending = buf()
+    tracked_members = map()
+end forget_asked_args
+
+// Every `@track_caller` member whose body has been read, by the name it was lowered to: a member is
+// filed in no table of functions, so this is where its mark and its parameters are found.
+private var tracked_members: Map[string, FuncDecl] = map()
+
+// Files the member `d`, lowered to `name`, as one whose notices are its callers'.
+note_tracked_member(name: string, d: FuncDecl)
+    if d.marks.track_caller then tracked_members.put(name, d)
 
 private edge_key(cx: &Analyzer, span: Span, name: string) -> string =
     s"$name|${cx.func_name}|${cx.scope.src.name}|${span.start}|${span.end}"
@@ -217,6 +227,8 @@ private tracked(a: &Analysis, func: string) -> bool
 
     if inst.is_some() then return inst.unwrap().0.decl.marks.track_caller
 
+    if tracked_members.has(func) then return true
+
     val f = a.tables.funcs.get(func)
 
     f.is_some() && f.unwrap().decl.marks.track_caller
@@ -315,6 +327,16 @@ private params_of(a: &Analysis, func: string) -> Buf[string]
             out.push(p.name)
 
         return out
+
+    // A member's call writes its receiver ahead of the dot, so the arguments begin after `self`.
+    val member = tracked_members.get(func)
+
+    if member.is_some()
+        for p in written_params(member.unwrap())
+            if p.name != "self" then out.push(p.name)
+
+        return out
+    end if
 
     val f = a.tables.funcs.get(func)
 

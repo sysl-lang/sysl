@@ -396,6 +396,81 @@ hnt_tracked_generic()
     hnt_told("of_a_type(1)\n", "a generic's", ["24:5", "29:1"])
 end hnt_tracked_generic
 
+private val hnt_members = raw"""
+    struct Gate
+        n: int
+
+    impl Gate
+        @track_caller
+        refuses(self)
+            compile_error("method refused")
+
+        @track_caller
+        through(self)
+            self.refuses()
+
+        @track_caller
+        picky(self, n: int)
+            compile_error("this argument", at = n)
+
+        @track_caller
+        uncalled(self)
+            compile_error("nobody asked")
+
+    trait Shut
+        close(self)
+
+    impl Shut for Gate
+        @track_caller
+        close(self)
+            compile_error("trait method refused")
+
+    by_bound[T: Shut](x: T)
+        x.close()
+
+    val g = Gate(1)
+    """
+
+private hnt_member_told(calls: string, message: string, at: []const string)
+    val report = hnt_build(hnt_members + calls, "thumbv6m-freestanding").0
+    val found = hnt_positions(report)
+
+    assert(report.contains(message) || at.len == 0, s"expected '$message' in:\n$report")
+    assert_eq(found.len(), at.len)
+
+    for i in 0..<at.len
+        assert_eq(found[i], at[i])
+end hnt_member_told
+
+@test("a compile_error in a @track_caller method is told at each call of the method, and not where nothing calls it")
+hnt_tracked_method()
+    if !hnt_ready() then return
+
+    hnt_member_told("", "", [])
+    hnt_member_told("g.refuses()\n", "method refused", ["33:3"])
+    hnt_member_told("g.refuses()\ng.refuses()\n", "method refused", ["33:3", "34:3"])
+    hnt_member_told("g.close()\n", "trait method refused", ["33:3"])
+end hnt_tracked_method
+
+@test("a tracked method called through another tracked method reaches the outside call, and at = p names its argument")
+hnt_tracked_method_chain()
+    if !hnt_ready() then return
+
+    hnt_member_told("g.through()\n", "method refused", ["33:3"])
+    hnt_member_told("f()\n    g.through()\nf()\n", "method refused", ["34:7"])
+    hnt_member_told("g.picky(7)\n", "this argument", ["33:9"])
+end hnt_tracked_method_chain
+
+// A generic body's call of a bound member is an ordinary call of the member the instance resolves it
+// to, and the generic is not tracked, so that call is where the refusal is told.
+@test("a tracked trait method called through a bound is told at the call in the generic's body")
+hnt_tracked_method_through_bound()
+    if !hnt_ready() then return
+
+    hnt_member_told("by_bound(g)\n", "trait method refused", ["30:7"])
+    hnt_member_told("by_bound(g)\nby_bound(g)\n", "trait method refused", ["30:7"])
+end hnt_tracked_method_through_bound
+
 @test("a library hint refused on this processor is told at the program's call, once for each call")
 hnt_library_refusal_is_the_callers()
     if !hnt_ready() then return
