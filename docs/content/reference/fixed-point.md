@@ -473,19 +473,22 @@ cannot hold, the shift and an `SSAT`.
 
 `T::Min`, `T::Max` and `T::Small` (one unit, 2^-F) are values of `T`; `T::Bits(n)` makes a value from
 the integer it is stored as, and `x.bits` reads that integer back. Neither converts anything.
+`T::Frac` is F itself, the count of fraction bits, a constant `int`.
 
 ```sysl
 println(q31::Min, q31::Max, q31::Small)
 println(q15::Bits(16384), (0.5i32q31).bits)
+println(q15::Frac, i64q43::Frac)
 ```
 
 ```output
 -1 0.9999999995 0.0000000005
 0.5 1073741824
+15 43
 ```
 
 A [`new` type](/reference/types/) over a format is stored as its base is, so it answers the same four,
-each a value of itself — which is how an accumulator that wraps is filled from a raw integer:
+each a value of itself, and the same `Frac` — which is how an accumulator that wraps is filled from a raw integer:
 
 ```sysl
 type Acc = new i64q43 wrapping

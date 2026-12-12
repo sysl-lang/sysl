@@ -4,24 +4,23 @@ layout: api-module
 headingShift: 0
 slugStyle: github
 module: sysl.fmt
-summary: "What an `f\"…\"` hole's computed width or precision comes to — `${x}%.${n}f`, `${s}%${w}s` — and what an integer under a specifier renders as — `${n}%08x`."
+summary: "Formatting by printf specifier, under the names a program imports from `sysl.fmt`."
 ---
 
-A program does not call these; the compiler does, at a specifier whose width or precision is a
-hole of its own, and at every integer conversion. They read a count the way C's `*` does, which is
-the one rule both halves of a specifier follow: a value C formats is handed the count, and a type
-rendering itself through `Display` is handed the `FormatSpec` the same count makes.
+The renderers themselves are the root module's (`sysl/format.sysl`, `format_str.sysl`,
+`format_spec.sysl`), where the interpolator `f` that calls them lives; every name here answers
+exactly what the root's of the same name answers, and each is documented here.
 
 ## Index
 
-[`f128_scratch_len`](#f128_scratch_len) [`float_scratch_len`](#float_scratch_len) [`binary`](#binary) [`fixed_scratch_len`](#fixed_scratch_len) [`format_bf16_plain`](#format_bf16_plain) [`format_check`](#format_check) [`format_count`](#format_count) [`format_f128`](#format_f128) [`format_f128_plain`](#format_f128_plain) [`format_f128_shortest`](#format_f128_shortest) [`format_f16_plain`](#format_f16_plain) [`format_f32`](#format_f32) [`format_f32_plain`](#format_f32_plain) [`format_fixed`](#format_fixed) [`format_fixed_wide`](#format_fixed_wide) [`format_int`](#format_int) [`format_int_wide`](#format_int_wide) [`format_real`](#format_real) [`format_real_plain`](#format_real_plain) [`format_spec_at`](#format_spec_at) [`format_spec_of`](#format_spec_of) [`format_str`](#format_str) [`hex`](#hex) [`octal`](#octal) [`real_digits`](#real_digits) [`real_digits`](#real_digits-1) [`shortest`](#shortest) [`shortest`](#shortest-1) [`shortest`](#shortest-2) [`spec_expects`](#spec_expects) [`spec_left`](#spec_left) [`spec_letter`](#spec_letter) [`spec_prec`](#spec_prec) [`spec_prec_star`](#spec_prec_star) [`spec_takes_float`](#spec_takes_float) [`spec_takes_int`](#spec_takes_int) [`spec_width`](#spec_width) [`spec_width_star`](#spec_width_star) [`write_f128`](#write_f128) [`write_f32`](#write_f32) [`write_fixed`](#write_fixed) [`write_fixed_wide`](#write_fixed_wide) [`write_real`](#write_real) [`FormatError`](#formaterror) [`RealDigits`](#realdigits) [`RealKind`](#realkind) [Display for FormatError](#display-for-formaterror)
+[`f128_scratch_len`](#f128_scratch_len) [`float_scratch_len`](#float_scratch_len) [`binary`](#binary) [`fixed_scratch_len`](#fixed_scratch_len) [`format_bf16_plain`](#format_bf16_plain) [`format_check`](#format_check) [`format_count`](#format_count) [`format_f128`](#format_f128) [`format_f128_plain`](#format_f128_plain) [`format_f128_shortest`](#format_f128_shortest) [`format_f16_plain`](#format_f16_plain) [`format_f32`](#format_f32) [`format_f32_plain`](#format_f32_plain) [`format_fixed`](#format_fixed) [`format_fixed_wide`](#format_fixed_wide) [`format_hole`](#format_hole) [`format_int`](#format_int) [`format_int_wide`](#format_int_wide) [`format_real`](#format_real) [`format_real_plain`](#format_real_plain) [`format_spec_at`](#format_spec_at) [`format_spec_of`](#format_spec_of) [`format_str`](#format_str) [`hex`](#hex) [`octal`](#octal) [`real_digits`](#real_digits) [`real_digits`](#real_digits-1) [`shortest`](#shortest) [`shortest`](#shortest-1) [`shortest`](#shortest-2) [`spec_expects`](#spec_expects) [`spec_left`](#spec_left) [`spec_letter`](#spec_letter) [`spec_prec`](#spec_prec) [`spec_prec_star`](#spec_prec_star) [`spec_takes_float`](#spec_takes_float) [`spec_takes_int`](#spec_takes_int) [`spec_width`](#spec_width) [`spec_width_star`](#spec_width_star) [`write_f128`](#write_f128) [`write_f32`](#write_f32) [`write_fixed`](#write_fixed) [`write_fixed_wide`](#write_fixed_wide) [`write_real`](#write_real) [`FormatError`](#formaterror) [`RealDigits`](#realdigits) [`RealKind`](#realkind) [Display for FormatError](#display-for-formaterror)
 
 ## Constants
 
 ### `f128_scratch_len`
 
 ```sysl
-const f128_scratch_len: usize = 11600
+const f128_scratch_len: usize = sysl.f128_scratch_len
 ```
 
 A scratch this long is enough for `write_f128` under any specifier: an `f128`'s subnormals run to
@@ -30,7 +29,7 @@ A scratch this long is enough for `write_f128` under any specifier: an `f128`'s 
 ### `float_scratch_len`
 
 ```sysl
-const float_scratch_len: usize = 800
+const float_scratch_len: usize = sysl.float_scratch_len
 ```
 
 A scratch this long is enough for `write_real` and `write_f32` under any specifier: the longest
@@ -78,7 +77,8 @@ fixed-point value, and `%s` a string or a value that renders itself. A scalar �
 `bool`, a `char` — has no rendering of its own to hand `%s`, so `${n}%s` is a mistake in the
 specifier rather than a value to convert: the reader meant `%d`. `Own` says the type replaced its
 scalar's `Display` with `override impl`, which then renders under `%s` as it does in a plain hole.
-`%?` takes any value at all.
+`%?` takes any value at all. Any other letter — `%c`, `%z` — is no conversion, and is refused as
+unknown whatever the value is.
 
 ### `format_count`
 
@@ -152,8 +152,8 @@ An `f32` as `str` writes it: `format_real_plain`'s rule in the digits an `f32` n
 format_fixed(raw: i128, bits: int, signed: bool, frac: int, spec: string, width: int, precision: int) -> string
 ```
 
-A fixed-point value under a printf float conversion -- what `${x}%.4f` lowers to when `x` is a `q31`,
-an `i32q16` or any other `iWqF`/`uWqF`. A program does not call it; it writes the hole.
+A fixed-point value under a printf float conversion -- what `${x}%.4f` renders when `x` is a `q31`,
+an `i32q16` or any other `iWqF`/`uWqF`. A program seldom calls it; it writes the hole.
 
 `raw` is the integer the value is stored as (`x.bits`) at `i128` -- a `u128` above `i128`'s maximum
 arriving as its two's complement, which `bits` and `signed` read back -- and the value is
@@ -170,12 +170,29 @@ reads them, flag for flag.
 format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, width: int, precision: int) -> string
 ```
 
-A fixed-point value of any width under a printf float conversion -- what `${x}%.4f` lowers to when
+A fixed-point value of any width under a printf float conversion -- what `${x}%.4f` renders when
 `x` is wider than 128 bits, an `i256q100` say. `raw` is the integer the value is stored as
 (`x.bits`) at its own type, `frac` is the format's fraction, and the value is `raw * 2^-frac`. The
 digits are exact and rounded as `format_fixed`'s are, half to even at the position the conversion
 names; the arithmetic is the same, over working integers sized by the type, on the stack. `%a` is
 not offered, as a hole does not offer it, and answers an empty string.
+
+### `format_hole`
+
+```sysl
+format_hole[const Spec: string, T](x: T, out: *Writer, width: int, prec: int)
+```
+
+One hole written with a specifier, `${x}%08.3f`, rendered into `out`: the check that the
+conversion fits the value, then the renderer the value's kind takes.
+
+An integer conversion renders the number through `format_int`, at the width of the type the value
+is built on, and a subtype that replaced its `Display` is still the number here, since a numeric
+conversion asks for it by name. A float conversion renders a float at its own width (`f32`,
+`f128`, and every other as a `real`, which widens exactly) and a fixed-point value from the
+integer it is stored as, so no bit is rounded away. `%s` over a `string` is `format_str`; over
+anything else the value renders itself under the `FormatSpec` the specifier makes, as it would in
+a plain hole. `%?` shows the value through its `Debug`.
 
 ### `format_int`
 
@@ -183,13 +200,14 @@ not offered, as a hole does not offer it, and answers an empty string.
 format_int(n: i128, bits: int, spec: string, width: int, precision: int) -> string
 ```
 
-An integer rendered through a printf specifier, written here rather than handed to C's
+An integer rendered through a printf specifier, written in sysl rather than handed to C's
 `snprintf`, so a target with no C library formats `${n}%d` exactly as a hosted one does.
 
 `n` is the value at `i128`, and `bits` is the width of the type it came from, up to 128: a `u128`
-above `i128`'s maximum arrives as its two's complement, which an unsigned conversion reads at `bits`. `spec` is the whole specifier, `%` to conversion letter; a `*` in it
-reads `width` or `precision`, as C's `*` does — a negative width left-justifies at its magnitude
-and a negative precision is as though none was written.
+above `i128`'s maximum arrives as its two's complement, which an unsigned conversion reads at
+`bits`. `spec` is the whole specifier, `%` to conversion letter; a `*` in it reads `width` or
+`precision`, as C's `*` does — a negative width left-justifies at its magnitude and a negative
+precision is as though none was written.
 
 The rendering is C's, flag for flag: a precision is a minimum count of digits, and a precision of
 zero renders a zero as nothing; `0` pads with zeros after the sign and the base prefix, and gives
@@ -218,7 +236,7 @@ arithmetic. A subtype is rendered in the type it is built on, at that type's wid
 format_real(x: real, spec: string, width: int, precision: int) -> string
 ```
 
-A float rendered through a printf specifier, written here rather than handed to C's `snprintf`,
+A float rendered through a printf specifier, written in sysl rather than handed to C's `snprintf`,
 so a target with no C library formats `${x}%.3f` exactly as a hosted one does -- and a hosted one
 prints what it printed before.
 
@@ -240,7 +258,7 @@ format_real_plain(x: real) -> string
 A `real` as `str` and a plain hole write it -- what Rust's `{}` writes: the fewest digits that read
 back as the same `real`, set out positionally, so `0.1`, `1`, `100000000000000000000` and
 `0.0000001`, never an exponent and never a trailing `.0`; `-0`, `inf`, `-inf` and `NaN` for the rest.
-The compiler calls it; a program writes `x.to_string()` or `s"$x"`.
+A program usually writes `x.to_string()` or `s"$x"`.
 
 ### `format_spec_at`
 
@@ -270,8 +288,8 @@ left-justifies the field at its magnitude, and a negative precision is as though
 format_str(s: string, spec: string, width: int, precision: int) -> string
 ```
 
-A string rendered through a `%s` specifier, written here rather than handed to C's `snprintf`, so
-a target with no C library pads and cuts `${s}%-6s` exactly as a hosted one does.
+A string rendered through a `%s` specifier, written in sysl rather than handed to C's `snprintf`,
+so a target with no C library pads and cuts `${s}%-6s` exactly as a hosted one does.
 
 `spec` is the whole specifier, `%` to `s`; a `*` in it reads `width` or `precision`, as C's `*`
 does — a negative width left-justifies at its magnitude and a negative precision is as though none
@@ -483,12 +501,12 @@ width, a precision, an `l` or `L` that is read and ignored (so a C format's own 
 handed over as it stands), and one of `f F e E g G a A`. **The `width` and `precision` arguments
 are read only where `spec` carries a `*` for them** -- `%*f` reads `width`, `%.*f` reads
 `precision` -- and are ignored otherwise, a width or precision written into `spec` itself being the
-one that counts; a negative `*` width is C's `-` flag and that width, and a negative `*` precision is none. No precision at all is
-six digits for `%e`, `%f` and `%g` and every digit the value holds for `%a`. The digits are the exact
-value's, rounded half to even. `%a` writes a first digit of 1 for every value but zero, a subnormal
-included (`0x1p-1074`), as Apple's and musl's C libraries do. An infinity or a NaN is a word, signed
-as C signs it (`-nan` for a NaN whose sign bit is set, `+nan` and ` nan` under `+` and a space) and
-padded with spaces even under `0`.
+one that counts; a negative `*` width is C's `-` flag and that width, and a negative `*` precision
+is none. No precision at all is six digits for `%e`, `%f` and `%g` and every digit the value holds
+for `%a`. The digits are the exact value's, rounded half to even. `%a` writes a first digit of 1
+for every value but zero, a subnormal included (`0x1p-1074`), as Apple's and musl's C libraries do.
+An infinity or a NaN is a word, signed as C signs it (`-nan` for a NaN whose sign bit is set, `+nan`
+and ` nan` under `+` and a space) and padded with spaces even under `0`.
 
 `float_scratch_len` bytes of scratch are always enough, and most requests need far fewer: `%.17g`
 needs 17, and `%a`, an infinity, a NaN and a zero need none. A scratch that is too short is refused
