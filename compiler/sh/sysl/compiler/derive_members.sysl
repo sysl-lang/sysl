@@ -106,6 +106,20 @@ in_own_derivation(cx: &Analyzer, base: string) -> bool
     copy.is_some() && copy.unwrap().subject == base
 end in_own_derivation
 
+// Whether the body being read is the `Debug` the compiler supplied for `base` -- no `derives` clause
+// takes `Debug`, so a derived `Debug` is always the supplied one. **An opaque struct's keeps its
+// fields shut even in its own module**: it shows `<Name>` wherever it is printed, as a value with no
+// rendering of its own does.
+in_supplied_debug(cx: &Analyzer, base: string) -> bool
+    val copy = cx.an.tables.members.derived.get(cx.decl_name)
+
+    if copy.is_none() || copy.unwrap().subject != base then return false
+
+    val key = copy.unwrap().trait_key
+
+    trait_name_of(cx.an, key) == "Debug" && module_of(key) == AutoImportedModule
+end in_supplied_debug
+
 // The key of the trait being derived, where the body being read is a derivation and that trait
 // declares a member `name`. **A call of that name in the copy means the trait's member and no
 // other** (`docs/design/reflection.md` § 3): the body was written as if `T: Json`, so `self.(f).encode(w)`
@@ -414,7 +428,7 @@ debug_units(units: Buf[Program]) -> Buf[Program]
 
             val name = declared_name(s)
 
-            if name.bytes.len > 0 && !opaque_decl(s) && !holds_string(written, s"$home.$name")
+            if name.bytes.len > 0 && !holds_string(written, s"$home.$name")
                 body.push(derived_block(s.span, "sysl.Debug", s))
 
                 for item in anonymous_debug_blocks(s)
@@ -429,12 +443,6 @@ debug_units(units: Buf[Program]) -> Buf[Program]
 
     out
 end debug_units
-
-// **An opaque struct gets none**: its layout is its module's alone, and a rendering is reached from
-// wherever the value is printed. It is held through a pointer, which shows its address.
-private opaque_decl(s: Stmt) -> bool = *s.kind match
-    StructDecl(d) -> d.opaque
-    _ -> false
 
 private declares_debug(units: Buf[Program]) -> bool
     for unit in units
