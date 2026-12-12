@@ -26,7 +26,7 @@ import sysl.raw.str_cast
  * (`d`, `i`) keeps the value's sign, and an unsigned one (`u`, `o`, `x`, `X`, `b`) reads the value at
  * its own width, so `%x` of an `i32 -1` is `ffffffff` and of a `u8 255` is `ff`.
  */
-format_int(n: i128, bits: int, spec: string, width: int, precision: int) -> string
+private[sysl] format_int(n: i128, bits: int, spec: string, width: int, precision: int) -> string
     val f = int_field(spec, width, precision)
     val base = int_base(f.conv)
     val negative = int_signed(f.conv) && n < 0
@@ -63,7 +63,7 @@ end format_int
  * the value is taken apart into 32-bit limbs once, and the digits come out of those in `u64`
  * arithmetic. A subtype is rendered in the type it is built on, at that type's width.
  */
-format_int_wide[T: Integer](n: T, spec: string, width: int, precision: int) -> string =
+private[sysl] format_int_wide[T: Integer](n: T, spec: string, width: int, precision: int) -> string =
     wide_rendered(T::Base(n), spec, width, precision)
 
 // `format_int_wide` at a type that is its own base, so the limb arithmetic and `T::Max` are the
@@ -324,14 +324,14 @@ end limb_digits
  * is `inf` or `nan` (upper case under an upper-case letter), never padded with zeros, and signed as
  * C signs one: `-nan` where the sign bit is set, `+nan` or ` nan` under `+` or a space.
  */
-format_real(x: real, spec: string, width: int, precision: int) -> string =
+private[sysl] format_real(x: real, spec: string, width: int, precision: int) -> string =
     float_text(real_value(x), spec, width, precision)
 
 /** An `f32` under a printf specifier, as `format_real` renders the same value: an `f32` holds nothing
  * a `real` cannot, so the text is the same, and it is taken apart at its own width so that no double
  * arithmetic is asked of a machine that has only single precision.
  */
-format_f32(x: f32, spec: string, width: int, precision: int) -> string =
+private[sysl] format_f32(x: f32, spec: string, width: int, precision: int) -> string =
     float_text(f32_value(x), spec, width, precision)
 
 /** An `f128` under a printf specifier, rendered as `format_real` renders a `real` -- every digit the
@@ -340,7 +340,7 @@ format_f32(x: f32, spec: string, width: int, precision: int) -> string =
  * noise. A value that is not a `double`'s works in wider integers, and the digits buffer holds the
  * 11,563 significant digits the longest one has.
  */
-format_f128(x: f128, spec: string, width: int, precision: int) -> string
+private[sysl] format_f128(x: f128, spec: string, width: int, precision: int) -> string
     var sink = fresh_rendering()
     var digits: [11600]u8
 
@@ -360,37 +360,25 @@ end format_f128
  * `i64q60` prints digits no `double` holds. `spec`, `width` and `precision` are read as `format_real`
  * reads them, flag for flag.
  */
-format_fixed(raw: i128, bits: int, signed: bool, frac: int, spec: string, width: int,
-             precision: int) -> string =
+private[sysl] format_fixed(raw: i128, bits: int, signed: bool, frac: int, spec: string, width: int,
+                           precision: int) -> string =
     float_text(fixed_of(raw, bits, signed, frac), spec, width, precision)
 
-/** Why `write_real`, `write_f32` or `write_f128` wrote nothing. */
-enum FormatError derives Eq
-    /** The specifier is not one float conversion -- see `write_real` for what one is. */
-    BadSpec
-
-    /** The scratch is shorter than this request needs, and `needed` bytes would do. */
-    Short(needed: usize)
-
-/** The rendering, so that a refusal can be printed without matching on it. */
-impl Display for FormatError
-    display(self, out: *Writer, fmt: FormatSpec)
-        var text = self match
-            BadSpec -> "not a float conversion"
-            Short(needed) -> s"the scratch needs $needed bytes"
-
-        display_str(text, out, fmt)
-    end display
+// The `write_` functions answer `Err` with a byte count where they wrote nothing: `bad_spec` (0) for a
+// specifier that is not one float conversion, and otherwise the scratch length that would do, which
+// is never 0 -- a scratch is only too short for a request that needs at least one byte. `sysl.fmt`
+// reads the count back into its `FormatError`.
+private[sysl] const bad_spec: usize = 0
 
 /** A scratch this long is enough for `write_real` and `write_f32` under any specifier: the longest
  * exact `real` runs to 767 significant digits.
  */
-const float_scratch_len: usize = 800
+private[sysl] const float_scratch_len: usize = 800
 
 /** A scratch this long is enough for `write_f128` under any specifier: an `f128`'s subnormals run to
  * 11,563 significant digits.
  */
-const f128_scratch_len: usize = 11600
+private[sysl] const f128_scratch_len: usize = 11600
 
 /** `x` under a printf float conversion, written to `out` -- what `format_real` answers, without the
  * string, so a program that may not allocate, a C library's `printf` among them, prints a float
@@ -413,23 +401,23 @@ const f128_scratch_len: usize = 11600
  * with `Short` before anything is written, naming a length that would do; a specifier that is not a
  * float conversion is `BadSpec`.
  */
-write_real(x: real, out: *Writer, spec: string, width: int, precision: int,
-           scratch: []u8) -> Result[unit, FormatError] =
+private[sysl] write_real(x: real, out: *Writer, spec: string, width: int, precision: int,
+                         scratch: []u8) -> Result[unit, usize] =
     write_float(real_value(x), out, spec, width, precision, scratch)
 
 /** An `f32` under a printf float conversion, written as `write_real` writes the same value -- which is
  * what C prints for a `float`, promoted to `double` -- and taken apart at its own width.
  */
-write_f32(x: f32, out: *Writer, spec: string, width: int, precision: int,
-          scratch: []u8) -> Result[unit, FormatError] =
+private[sysl] write_f32(x: f32, out: *Writer, spec: string, width: int, precision: int,
+                        scratch: []u8) -> Result[unit, usize] =
     write_float(f32_value(x), out, spec, width, precision, scratch)
 
 /** An `f128` under a printf float conversion, written as `format_f128` renders it: every digit the
  * exact value's, so `%.30Le` prints thirty digits binary128 really holds. `f128_scratch_len` bytes
  * are always enough.
  */
-write_f128(x: f128, out: *Writer, spec: string, width: int, precision: int,
-           scratch: []u8) -> Result[unit, FormatError] =
+private[sysl] write_f128(x: f128, out: *Writer, spec: string, width: int, precision: int,
+                         scratch: []u8) -> Result[unit, usize] =
     write_float(quad_value(x), out, spec, width, precision, scratch)
 
 /** A fixed-point value under a printf float conversion, written as `format_fixed` renders it and as
@@ -439,8 +427,8 @@ write_f128(x: f128, out: *Writer, spec: string, width: int, precision: int,
  * `float_scratch_len` bytes of scratch are always enough: the longest exact value of a 128-bit format
  * runs to under two hundred digits.
  */
-write_fixed(raw: i128, bits: int, signed: bool, frac: int, out: *Writer, spec: string, width: int,
-            precision: int, scratch: []u8) -> Result[unit, FormatError] =
+private[sysl] write_fixed(raw: i128, bits: int, signed: bool, frac: int, out: *Writer, spec: string,
+                          width: int, precision: int, scratch: []u8) -> Result[unit, usize] =
     write_float(fixed_of(raw, bits, signed, frac), out, spec, width, precision, scratch)
 
 /** A fixed-point value of any width under a printf float conversion -- what `${x}%.4f` lowers to when
@@ -450,7 +438,8 @@ write_fixed(raw: i128, bits: int, signed: bool, frac: int, out: *Writer, spec: s
  * names; the arithmetic is the same, over working integers sized by the type, on the stack. `%a` is
  * not offered, as a hole does not offer it, and answers an empty string.
  */
-format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, width: int, precision: int) -> string
+private[sysl] format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, width: int,
+                                            precision: int) -> string
     var limbs: [sizeof(T) / 4 + 2]u32
     var digits: [sizeof(T) * 8 + 16]u8
     var sink = fresh_rendering()
@@ -478,9 +467,9 @@ end format_fixed_wide
  * formats. `fixed_scratch_len(bits)` bytes of scratch are always enough, and a shorter one is refused
  * with `Short` naming a length that would do, before anything is written.
  */
-write_fixed_wide[T: Integer](raw: T, frac: int, out: *Writer, spec: string, width: int,
-                             precision: int, scratch: []u8) -> Result[unit, FormatError]
-    if !is_float_spec(spec) || (spec.bytes[spec.bytes.len - 1] | 0x20) == u8('a') then return Err(BadSpec)
+private[sysl] write_fixed_wide[T: Integer](raw: T, frac: int, out: *Writer, spec: string, width: int,
+                                           precision: int, scratch: []u8) -> Result[unit, usize]
+    if !is_float_spec(spec) || (spec.bytes[spec.bytes.len - 1] | 0x20) == u8('a') then return Err(bad_spec)
 
     var limbs: [sizeof(T) / 4 + 2]u32
 
@@ -489,7 +478,7 @@ write_fixed_wide[T: Integer](raw: T, frac: int, out: *Writer, spec: string, widt
     val need = scratch_need_of(v, mbits, f)
 
 
-    if scratch.len < need then return Err(Short(need))
+    if scratch.len < need then return Err(need)
 
     if v.kind == Finite
         val req = float_request(f)
@@ -508,7 +497,7 @@ end write_fixed_wide
 /** A scratch this long is enough for `write_fixed_wide` of a fixed-point value stored in `bits` bits,
  * under any specifier: a value never has more significant digits than it has bits.
  */
-fixed_scratch_len(bits: usize) -> usize = bits + 16
+private[sysl] fixed_scratch_len(bits: usize) -> usize = bits + 16
 
 // The magnitude of `raw` as 32-bit limbs, least significant first, and the value taken apart: how many
 // limbs, and how many bits the magnitude takes. The sign stays on until the last moment, as `Display`
@@ -545,13 +534,13 @@ private fixed_of(raw: i128, bits: int, signed: bool, frac: int) -> FloatValue
     fixed_value(magnitude(raw, bits, negative), negative, frac)
 
 private write_float(v: FloatValue, out: *Writer, spec: string, width: int, precision: int,
-                    scratch: []u8) -> Result[unit, FormatError]
-    if !is_float_spec(spec) then return Err(BadSpec)
+                    scratch: []u8) -> Result[unit, usize]
+    if !is_float_spec(spec) then return Err(bad_spec)
 
     val f = float_field(spec, width, precision)
     val need = float_scratch_need(v, f)
 
-    if scratch.len < need then return Err(Short(need))
+    if scratch.len < need then return Err(need)
 
     write_float_field(out, v, f, scratch)
     Ok(())
@@ -603,35 +592,35 @@ end is_float_spec
  * `0.0000001`, never an exponent and never a trailing `.0`; `-0`, `inf`, `-inf` and `NaN` for the rest.
  * The compiler calls it; a program writes `x.to_string()` or `s"$x"`.
  */
-format_real_plain(x: real) -> string
+private[sysl] format_real_plain(x: real) -> string
     var sink = fresh_rendering()
 
     plain_real(x, &sink, FormatSpec(0, -1, false))
     sink.finish()
 
 /** An `f32` as `str` writes it: `format_real_plain`'s rule in the digits an `f32` needs. */
-format_f32_plain(x: f32) -> string
+private[sysl] format_f32_plain(x: f32) -> string
     var sink = fresh_rendering()
 
     plain_f32(x, &sink, FormatSpec(0, -1, false))
     sink.finish()
 
 /** An `f16` as `str` writes it: `format_real_plain`'s rule in the digits an `f16` needs. */
-format_f16_plain(x: f16) -> string
+private[sysl] format_f16_plain(x: f16) -> string
     var sink = fresh_rendering()
 
     plain_f16(x, &sink, FormatSpec(0, -1, false))
     sink.finish()
 
 /** A `bf16` as `str` writes it: `format_real_plain`'s rule in the digits a `bf16` needs. */
-format_bf16_plain(x: bf16) -> string
+private[sysl] format_bf16_plain(x: bf16) -> string
     var sink = fresh_rendering()
 
     plain_bf16(x, &sink, FormatSpec(0, -1, false))
     sink.finish()
 
 /** An `f128` as `str` writes it: `format_real_plain`'s rule in the digits an `f128` needs. */
-format_f128_plain(x: f128) -> string
+private[sysl] format_f128_plain(x: f128) -> string
     var sink = fresh_rendering()
 
     plain_quad(x, &sink, FormatSpec(0, -1, false))
@@ -640,7 +629,7 @@ format_f128_plain(x: f128) -> string
 /** An `f128` in the fewest digits that read back as the same `f128`, spelled as `shortest` spells a
  * `real` -- what `shortest(x)` answers for one.
  */
-format_f128_shortest(x: f128) -> string
+private[sysl] format_f128_shortest(x: f128) -> string
     var buf: [48]u8
 
     str_cast(buf[0..<shortest_quad(x, buf[..])])
@@ -648,14 +637,14 @@ format_f128_shortest(x: f128) -> string
 /** The fewest digits that read back as the same `f128` -- `0.1` for `0.1f128`, and up to thirty-six
  * for a value that needs them.
  */
-shortest(x: f128) -> string = format_f128_shortest(x)
+private[sysl] shortest(x: f128) -> string = format_f128_shortest(x)
 
 /** The fewest digits that read back as `x` -- among those, the closest to it, and a tie to the even
  * digit -- spelled as `%g` spells a number: `0.1`, `1e+23`, `5e-324`, `-0`, `inf`, `nan`. It is the
  * text a serializer wants, where `%g`'s six digits lose the value and seventeen print noise. The
  * algorithm is Ryu.
  */
-shortest(x: real) -> string
+private[sysl] shortest(x: real) -> string
     var buf: [32]u8
 
     str_cast(buf[0..<shortest_real(x, buf[..])])
@@ -663,61 +652,10 @@ shortest(x: real) -> string
 /** The fewest digits that read back as the same `f32`, which is shorter than its widened `real`
  * needs: `shortest(f32(0.1))` is `0.1`, and `shortest(real(f32(0.1)))` is `0.10000000149011612`.
  */
-shortest(x: f32) -> string
+private[sysl] shortest(x: f32) -> string
     var buf: [32]u8
 
     str_cast(buf[0..<shortest_f32(x, buf[..])])
-
-/** What kind of number a `RealDigits` describes. */
-enum RealKind
-    /** A finite, non-zero value: `digits` and `exponent` name it. */
-    Finite
-
-    /** Zero, of either sign. */
-    Zero
-
-    /** Positive or negative infinity. */
-    Infinite
-
-    /** Not a number. */
-    NaN
-
-/** A float's shortest round-trip decimal, taken apart so a program can lay it out in its own style.
- *
- * For a `Finite` value the number is `-`(if `negative`) then `d.ddd` times ten to the `exponent`,
- * where `digits` is `"dddd"` -- ASCII digits, the first non-zero, no trailing zero: `1e20` is digits
- * `"1"`, exponent 20; `123.456` is `"123456"`, exponent 2; `0.001` is `"1"`, exponent -3. A `Zero`
- * has digits `"0"` and exponent 0, and `Infinite` and `NaN` have no digits. `negative` is the sign
- * bit, so it is set for `-0` and `-inf`.
- */
-struct RealDigits
-    kind: RealKind
-    negative: bool
-    digits: string
-    exponent: int
-
-private digits_text(parts: (int, usize, int, bool), buf: []u8) -> RealDigits
-    val kind = if parts.0 == 0 then RealKind.Finite elif parts.0 == 1 then RealKind.Zero
-    elif parts.0 == 2 then RealKind.Infinite else RealKind.NaN
-    val text = if parts.0 == 0 then str_cast(buf[0..<parts.1])
-    elif parts.0 == 1 then "0" else ""
-
-    RealDigits(kind, parts.3, text, parts.2)
-
-/** The fewest digits that read back as `x`, and the decimal exponent of the first -- the same digits
- * `shortest(x)` spells in `%g` style, for a program that writes reals its own way (Java's `1.0E20`,
- * say). See `RealDigits` for how to read the answer.
- */
-real_digits(x: real) -> RealDigits
-    var buf: [24]u8
-
-    digits_text(real_parts(x, buf[..]), buf[..])
-
-/** The fewest digits that read back as the same `f32`: `real_digits(f32(0.1))` is `"1"`, exponent -1. */
-real_digits(x: f32) -> RealDigits
-    var buf: [24]u8
-
-    digits_text(f32_parts(x, buf[..]), buf[..])
 
 private float_text(v: FloatValue, spec: string, width: int, precision: int) -> string
     var sink = fresh_rendering()
@@ -780,18 +718,18 @@ end float_field
  * width is exact, a `u256` or an `i1024` as much as a `u8`, with no C library and no 128-bit
  * division.
  */
-hex[T: Integer](v: T, width: int = 0, upper: bool = false) -> string =
+private[sysl] hex[T: Integer](v: T, width: int = 0, upper: bool = false) -> string =
     radix(v, if upper then "X" else "x", width)
 
 /** An integer in base two, as `f"$v%b"` makes it: `width` zero-pads, and a negative value reads at
  * its own width, so `binary(i8(-6))` is `"11111010"`.
  */
-binary[T: Integer](v: T, width: int = 0) -> string = radix(v, "b", width)
+private[sysl] binary[T: Integer](v: T, width: int = 0) -> string = radix(v, "b", width)
 
 /** An integer in base eight, as `f"$v%o"` makes it: `width` zero-pads, and a negative value reads at
  * its own width, so `octal(i8(-6))` is `"372"`.
  */
-octal[T: Integer](v: T, width: int = 0) -> string = radix(v, "o", width)
+private[sysl] octal[T: Integer](v: T, width: int = 0) -> string = radix(v, "o", width)
 
 // A subtype reads at the width it is built on, so `hex` of an `int within -50..50` holding -1 is an
 // `int`'s `ffffffff` and not a width counted from its upper bound.
@@ -881,7 +819,7 @@ private is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
  * The compiler hands every integer over at `i128`, which holds any of them up to 64 bits exactly,
  * so a `usize` past `int` is a very wide field rather than a negative one.
  */
-format_count(n: i128) -> int =
+private[sysl] format_count(n: i128) -> int =
     if n > int::Max then int::Max
     else if n < -int::Max then -int::Max
     else int(n)
@@ -889,5 +827,5 @@ format_count(n: i128) -> int =
 /** The `FormatSpec` a run-time width and precision make, read as C reads a `*`: a negative width
  * left-justifies the field at its magnitude, and a negative precision is as though none was written.
  */
-format_spec_of(width: int, prec: int, left: bool) -> FormatSpec =
+private[sysl] format_spec_of(width: int, prec: int, left: bool) -> FormatSpec =
     FormatSpec(if width < 0 then -width else width, if prec < 0 then -1 else prec, left || width < 0)
