@@ -56,11 +56,18 @@ side of that bargain.
 char_indices(b: []const u8) -> CharIndices
 ```
 
+The characters of `b` each paired with the byte offset where it starts, decoded exactly as
+`chars_of` decodes them (U+FFFD for ill-formed bytes). An empty run yields nothing.
+
 ### `chars_of`
 
 ```sysl
 chars_of(b: []const u8) -> Chars
 ```
+
+A `Chars` cursor at the start of `b`: each `next` answers one character, and bytes that are not
+well-formed UTF-8 come out as U+FFFD, one per maximal ill-formed run, so the walk covers any input
+and an empty run yields nothing. It is what `s.chars` calls.
 
 ### `cluster_columns`
 
@@ -116,6 +123,10 @@ up most often in practice: a user typing `strasse` expects to find `Straße`.
 ```sysl
 cstring(s: string) -> CString
 ```
+
+`s` copied into a `CString`: its bytes followed by one NUL, in storage the returned value owns. An
+interior NUL in `s` stays where it is, so a C reader stops there; `len` counts the text without the
+terminator.
 
 ### `ends_with_fold`
 
@@ -379,6 +390,8 @@ as the policy they are.
 parse_bool(s: string) -> Result[bool, ParseError]
 ```
 
+`parse_bool` over the bytes of a `string`.
+
 ### `parse_f128`
 
 ```sysl
@@ -394,6 +407,8 @@ reads back as the same `f128`.
 ```sysl
 parse_f128(s: string) -> Result[f128, ParseError]
 ```
+
+`parse_f128` over the bytes of a `string`.
 
 ### `parse_f16`
 
@@ -411,6 +426,8 @@ through a wider float, whose rounding could leave a value on the wrong side of h
 parse_f16(s: string) -> Result[f16, ParseError]
 ```
 
+`parse_f16` over the bytes of a `string`.
+
 ### `parse_f32`
 
 ```sysl
@@ -426,17 +443,23 @@ through a `real`, whose rounding could leave a value on the wrong side of half w
 parse_f32(s: string) -> Result[f32, ParseError]
 ```
 
+`parse_f32` over the bytes of a `string`.
+
 ### `parse_int`
 
 ```sysl
 parse_int(b: []const u8) -> Result[int, ParseError]
 ```
 
+`parse_int_base` in base 10: an optional sign then decimal digits.
+
 ### `parse_int`
 
 ```sysl
 parse_int(s: string) -> Result[int, ParseError]
 ```
+
+`parse_int` over the bytes of a `string`.
 
 ### `parse_int_base`
 
@@ -453,17 +476,23 @@ The same, narrowed to `int`. A value that is a perfectly good `long` and does no
 parse_int_base(s: string, base: int) -> Result[int, ParseError]
 ```
 
+`parse_int_base` over the bytes of a `string`.
+
 ### `parse_long`
 
 ```sysl
 parse_long(b: []const u8) -> Result[long, ParseError]
 ```
 
+`parse_long_base` in base 10: an optional sign then decimal digits.
+
 ### `parse_long`
 
 ```sysl
 parse_long(s: string) -> Result[long, ParseError]
 ```
+
+`parse_long` over the bytes of a `string`.
 
 ### `parse_long_base`
 
@@ -492,6 +521,8 @@ is exactly there.
 parse_long_base(s: string, base: int) -> Result[long, ParseError]
 ```
 
+`parse_long_base` over the bytes of a `string`.
+
 ### `parse_real`
 
 ```sysl
@@ -512,11 +543,16 @@ largest finite one is an infinity, as `strtod` makes it.
 parse_real(s: string) -> Result[real, ParseError]
 ```
 
+`parse_real` over the bytes of a `string`.
+
 ### `parse_uint`
 
 ```sysl
 parse_uint(b: []const u8) -> Result[uint, ParseError]
 ```
+
+A decimal `uint`: `parse_ulong`'s reading, then narrowed. A value that is a good `ulong` but does
+not fit in 32 bits is an `Overflow`. No sign is accepted.
 
 ### `parse_uint`
 
@@ -524,17 +560,23 @@ parse_uint(b: []const u8) -> Result[uint, ParseError]
 parse_uint(s: string) -> Result[uint, ParseError]
 ```
 
+`parse_uint` over the bytes of a `string`.
+
 ### `parse_ulong`
 
 ```sysl
 parse_ulong(b: []const u8) -> Result[ulong, ParseError]
 ```
 
+`parse_ulong_base` in base 10: decimal digits only, no sign.
+
 ### `parse_ulong`
 
 ```sysl
 parse_ulong(s: string) -> Result[ulong, ParseError]
 ```
+
+`parse_ulong` over the bytes of a `string`.
 
 ### `parse_ulong_base`
 
@@ -554,6 +596,8 @@ answer -- wrap, clamp or refuse -- and refusing at the first byte is the one tha
 ```sysl
 parse_ulong_base(s: string, base: int) -> Result[ulong, ParseError]
 ```
+
+`parse_ulong_base` over the bytes of a `string`.
 
 ### `real_prefix`
 
@@ -640,6 +684,8 @@ against an unfolded haystack would be looking for bytes that are not there.
 ```sysl
 const str_builder() -> StrBuilder
 ```
+
+An empty builder, with no byte storage until the first byte goes in.
 
 ### `str_builder_with_capacity`
 
@@ -859,22 +905,22 @@ piece once and grows geometrically.
 | Member | Signature | Description |
 |---|---|---|
 | `as_bytes` | `as_bytes -> []const u8` | The bytes gathered so far, read-only. |
-| `len` | `len -> usize` |  |
-| `is_empty` | `is_empty -> bool` |  |
-| `push` | `const push(*self, s: string)` |  |
+| `len` | `len -> usize` | The number of bytes gathered so far. |
+| `is_empty` | `is_empty -> bool` | Whether nothing has been gathered yet. |
+| `push` | `const push(*self, s: string)` | Append the bytes of `s`; an empty string appends nothing. |
 | `push_char` | `const push_char(*self, c: char)` | A character's bytes, through the library's one encoder rather than `string(c)` -- which would allocate a whole string per character only to copy its bytes back out. |
 | `push_int` | `const push_int(*self, n: long)` | The numbers, rendered straight into the buffer. |
 | `push_uint` | `const push_uint(*self, n: ulong)` |  |
 | `push_real` | `const push_real(*self, x: real)` | The rendering `to_string` and `println` give a float, so that a float gathered into a builder reads the same as theirs. |
 | `push_bool` | `const push_bool(*self, b: bool)` | Two immortal literals, so this allocates nothing either -- and it is here rather than left to the caller so that the set of things a builder takes without a `str` is the set `str` itself renders directly. |
-| `try_push` | `try_push(*self, s: string) -> Result[unit, AllocError]` |  |
-| `try_push_char` | `try_push_char(*self, c: char) -> Result[unit, AllocError]` |  |
-| `try_push_int` | `try_push_int(*self, n: long) -> Result[unit, AllocError]` |  |
-| `try_push_uint` | `try_push_uint(*self, n: ulong) -> Result[unit, AllocError]` |  |
+| `try_push` | `try_push(*self, s: string) -> Result[unit, AllocError]` | `push`, answering `AllocError` where the heap refused the growth. |
+| `try_push_char` | `try_push_char(*self, c: char) -> Result[unit, AllocError]` | `push_char`, answering `AllocError` where the heap refused the growth. |
+| `try_push_int` | `try_push_int(*self, n: long) -> Result[unit, AllocError]` | `push_int`, answering `AllocError` where the heap refused the growth. |
+| `try_push_uint` | `try_push_uint(*self, n: ulong) -> Result[unit, AllocError]` | `push_uint`, answering `AllocError` where the heap refused the growth. |
 | `try_push_real` | `try_push_real(*self, x: real) -> Result[unit, AllocError]` | The rendering is written a run at a time, so a refusal part way through takes back the runs that went in before it. |
-| `try_push_bool` | `try_push_bool(*self, b: bool) -> Result[unit, AllocError]` |  |
+| `try_push_bool` | `try_push_bool(*self, b: bool) -> Result[unit, AllocError]` | `push_bool`, answering `AllocError` where the heap refused the growth. |
 | `try_finish` | `try_finish(self) -> Result[string, AllocError]` | `finish`, answering `AllocError` where the heap refused the string's storage. |
-| `clear` | `const clear(*self)` |  |
+| `clear` | `const clear(*self)` | Forget what has been gathered, keeping the buffer's capacity, so the builder can be filled again without reallocating. |
 | `finish` | `const finish(self) -> string` | Every byte that went in came from a `string` or from `push_char`, so what is held is well-formed by construction and there is nothing left to validate. |
 
 ### `Utf8Error`
@@ -948,17 +994,16 @@ over `code()`, so adding one is one line here and none in either block.
 | Member | Signature | Description |
 |---|---|---|
 | `code` | `code(self) -> u32` | The receiver's value as a code point, which is what every question below is asked of. |
-| `to_upper` | `to_upper(self) -> Self` | The case conversions, which answer in the receiver's own type and so cannot be shared. |
-| `to_lower` | `to_lower(self) -> Self` |  |
+| `to_upper`, `to_lower` | `to_upper(self) -> Self` `to_lower(self) -> Self` | The case conversions, which answer in the receiver's own type and so cannot be shared. |
 | `is_ascii` | `is_ascii(self) -> bool` | Whether the receiver is in the range every other member here speaks for. |
-| `is_digit` | `is_digit(self) -> bool` |  |
-| `is_upper` | `is_upper(self) -> bool` |  |
-| `is_lower` | `is_lower(self) -> bool` |  |
-| `is_alpha` | `is_alpha(self) -> bool` |  |
-| `is_alnum` | `is_alnum(self) -> bool` |  |
+| `is_digit` | `is_digit(self) -> bool` | `0` through `9` only: the ten decimal digits, and nothing else that Unicode calls a digit. |
+| `is_upper` | `is_upper(self) -> bool` | `A` through `Z`. |
+| `is_lower` | `is_lower(self) -> bool` | `a` through `z`. |
+| `is_alpha` | `is_alpha(self) -> bool` | `A`-`Z` or `a`-`z`: `is_upper` or `is_lower`. |
+| `is_alnum` | `is_alnum(self) -> bool` | A letter or a decimal digit: `is_alpha` or `is_digit`. |
 | `is_space` | `is_space(self) -> bool` | Space, tab, newline, vertical tab, form feed, carriage return -- C's `isspace` set, and the one a program hand-rolling the test tends to get wrong by stopping after the first two. |
 | `is_blank` | `is_blank(self) -> bool` | The two characters that separate words on a line without ending it. |
-| `is_hex_digit` | `is_hex_digit(self) -> bool` |  |
+| `is_hex_digit` | `is_hex_digit(self) -> bool` | `0`-`9`, `A`-`F` or `a`-`f`: a digit of base 16 in either case. |
 | `is_punct` | `is_punct(self) -> bool` | Printable and not a space or alphanumeric: the four runs the ASCII table leaves between its named groups. |
 | `is_print` | `is_print(self) -> bool` | Something that occupies a column when written, the space included. |
 | `is_graph` | `is_graph(self) -> bool` | Something that leaves a mark, which is `is_print` minus the space -- the distinction C draws between `isprint` and `isgraph`, and the one a program measuring visible width needs. |
@@ -1056,16 +1101,16 @@ A one-byte needle never builds a table at all -- it is a single byte scan, which
 | `slice` | `slice(self, lo: usize, hi: usize) -> Self` | A piece of the receiver, as the receiver's own type -- what lets a trim answer with a view rather than a copy, and what a default cannot do for itself because it does not know how to build a `Self`. |
 | `is_empty` | `is_empty(self) -> bool` | There is deliberately no `len` here: both implementations already have one the compiler provides, and a trait member of that name would hide it rather than agree with it. |
 | `starts_with` | `starts_with(self, prefix: Self) -> bool` | The empty prefix is a prefix of everything, which falls out of the comparison rather than being said: two slices of no elements are equal. |
-| `ends_with` | `ends_with(self, suffix: Self) -> bool` |  |
+| `ends_with` | `ends_with(self, suffix: Self) -> bool` | Whether the receiver ends with `suffix`; the empty suffix ends everything, and a suffix longer than the receiver is `false`. |
 | `index_of` | `index_of(self, needle: Self) -> Option[usize]` | Where the first occurrence starts, or `None`. |
 | `index_of_from` | `index_of_from(self, needle: Self, from: usize) -> Option[usize]` | The same search begun part-way along, which is what walks every occurrence without cutting the haystack up: `index_of_from(n, k + 1)` is the next one after `k`. |
 | `last_index_of` | `last_index_of(self, needle: Self) -> Option[usize]` | The empty needle is found at the end here rather than at 0, which is the same convention read from the other side: the last place it occurs. |
 | `last_index_of_from` | `last_index_of_from(self, needle: Self, from: usize) -> Option[usize]` | The last occurrence at or after `from` -- the backward search over the same suffix the forward one takes, per the rule on `index_of_from`. |
-| `index_of_byte` | `index_of_byte(self, b: u8) -> Option[usize]` |  |
-| `index_of_byte_from` | `index_of_byte_from(self, b: u8, from: usize) -> Option[usize]` |  |
-| `last_index_of_byte` | `last_index_of_byte(self, b: u8) -> Option[usize]` |  |
-| `last_index_of_byte_from` | `last_index_of_byte_from(self, b: u8, from: usize) -> Option[usize]` |  |
-| `contains` | `contains(self, needle: Self) -> bool` |  |
+| `index_of_byte` | `index_of_byte(self, b: u8) -> Option[usize]` | Where the first byte equal to `b` is, or `None`. |
+| `index_of_byte_from` | `index_of_byte_from(self, b: u8, from: usize) -> Option[usize]` | `index_of_byte` over the suffix starting at `from`, answering an offset in the whole receiver; a `from` past the end answers `None`, as `index_of_from` does. |
+| `last_index_of_byte` | `last_index_of_byte(self, b: u8) -> Option[usize]` | Where the last byte equal to `b` is, or `None`. |
+| `last_index_of_byte_from` | `last_index_of_byte_from(self, b: u8, from: usize) -> Option[usize]` | `last_index_of_byte` over the suffix starting at `from`: the last occurrence at or after `from`, as an offset in the whole receiver, per the rule on `index_of_from`. |
+| `contains` | `contains(self, needle: Self) -> bool` | Whether `needle` occurs anywhere; the empty needle occurs in everything. |
 | `has_byte` | `has_byte(self, b: u8) -> bool` | Whether one byte occurs anywhere. |
 | `count_of` | `count_of(self, needle: Self) -> usize` | How many non-overlapping occurrences there are, counted the way a `replace_all` would find them -- so `count_of` and the number of replacements `replace_all` makes always agree. |
 | `trim_start` | `trim_start(self) -> Self` | ASCII whitespace off the front, the back, or both -- which is the answer for a receiver of BYTES, and is not what a `string` gives. |

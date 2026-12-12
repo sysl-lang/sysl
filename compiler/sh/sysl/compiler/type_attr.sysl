@@ -539,6 +539,14 @@ end enum_attr
 // `T` is another, so a derived subtype can use its own attributes without casting through the base
 // it was declared `new` to stay out of. `Valid` is the one that takes the base, because asking
 // whether a value is a `T` is only a question for something that is not yet one.
+// Whether the nearest link of a subtype's chain that narrows one end does it by a predicate, which
+// says the type is narrower without saying where it stops.
+private unreadable_end(t: Type, low: bool) -> bool = t match
+    Constrained(d) ->
+        if (low && d.lo.is_some()) || (!low && d.hi.is_some()) then false
+        else d.pred_fn.is_some() || unreadable_end(d.base, low)
+    _ -> false
+
 private constrained_attr(cx: &Analyzer, span: Span, d: &ConstrainedType, ty: Type, attr: string,
                          args: Buf[Expr]) -> TExpr
     val shown = module_show(d.name)
@@ -578,7 +586,8 @@ private constrained_attr(cx: &Analyzer, span: Span, d: &ConstrainedType, ty: Typ
         if !args.is_empty() then return cx.err(span, s"'$what' takes no arguments")
 
         // **An end the declaration does not narrow is the base's** for `Min` and `Max`, because
-        // that is what the type can hold; `First` and `Last` name the ends of a range as *written*,
+        // that is what the type can hold -- the base as DECLARED, so a `new Small` over an
+        // `int within 0..2` tops out at 2; `First` and `Last` name the ends of a range as *written*,
         // so an unranged subtype has none. A `where` predicate is the exception to the first: it
         // narrows the type without saying where to, so its extremes are not readable off a
         // declaration.
@@ -592,7 +601,12 @@ private constrained_attr(cx: &Analyzer, span: Span, d: &ConstrainedType, ty: Typ
         if low
             if d.lo.is_some() then
                 return TExpr(span, TIntLit(decimal_to_int(finite_end(d.lo.unwrap())), ty))
-            if d.pred_fn.is_some() then return cx.err(span, s"'$what' needs a 'within' range")
+            if d.pred_fn.is_some() || unreadable_end(d.base, true) then
+                return cx.err(span, s"'$what' needs a 'within' range")
+
+            d.base match
+                Constrained(below) -> return constrained_attr(cx, span, below, ty, attr, args)
+                _ -> ()
 
             return TExpr(span, TIntLit(min_of(bits, signed), ty))
         end if
@@ -605,7 +619,12 @@ private constrained_attr(cx: &Analyzer, span: Span, d: &ConstrainedType, ty: Typ
             return TExpr(span, TIntLit(top, ty))
         end if
 
-        if d.pred_fn.is_some() then return cx.err(span, s"'$what' needs a 'within' range")
+        if d.pred_fn.is_some() || unreadable_end(d.base, false) then
+            return cx.err(span, s"'$what' needs a 'within' range")
+
+        d.base match
+            Constrained(below) -> return constrained_attr(cx, span, below, ty, attr, args)
+            _ -> ()
 
         return TExpr(span, TIntLit(max_of(bits, signed), ty))
     end if

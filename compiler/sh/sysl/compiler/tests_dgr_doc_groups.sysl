@@ -1,0 +1,161 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// A doc comment documents the run of consecutive declarations directly below it, ended by a blank
+// line or by a declaration with a doc comment of its own (`reference/lexical.md § Doc comments`).
+// The model folds such a run into its head's `group`; the page shows it as one entry -- every
+// member's heading and signature, then the prose once.
+
+private dgr_only(text: string, include_private: bool) -> DocModule
+    val ms = build_doc_modules(dgr_units(text), include_private)
+
+    assert_eq(ms.len(), 1)
+    ms[0]
+end dgr_only
+
+private dgr_units(text: string) -> Buf[Program]
+    var us: Buf[Program] = buf()
+
+    us.push(parse(source_of("t.sysl", text)).program)
+    us
+
+private dgr_page(text: string) -> string = doc_module_page(dgr_only(text, false), None).text
+
+private dgr_find(m: DocModule, name: string) -> Option[DocSymbol]
+    for s in m.symbols
+        if s.name == name then return Some(s)
+
+    None
+
+private dgr_names(syms: Buf[DocSymbol]) -> string
+    var out = ""
+
+    for s in syms
+        out = if out.len == 0 then s.name else s"${out} ${s.name}"
+
+    out
+
+private dgr_has(text: string, part: string)
+    if !text.contains(part) then assert_eq(text, s"<a text containing> ${part}")
+
+private dgr_lacks(text: string, part: string)
+    if text.contains(part) then assert_eq(text, s"<a text without> ${part}")
+
+@test("a comment over a run of declarations covers every one of them")
+dgr_group()
+    val m = dgr_only("module m\n\n/** Reads a word. */\nget_u16(b: []const u8) -> u16 = 0\nget_u32(b: []const u8) -> u32 = 0\nget_u64(b: []const u8) -> u64 = 0\n", false)
+
+    assert_eq(dgr_names(m.symbols), "get_u16")
+
+    val head = dgr_find(m, "get_u16").unwrap()
+
+    assert_eq(dgr_names(head.group), "get_u32 get_u64")
+    assert_eq(head.summary(), "Reads a word.")
+end dgr_group
+
+@test("a blank line ends the run")
+dgr_blank_line_ends()
+    val m = dgr_only("module m\n\n/** Reads a word. */\nget_u16() -> u16 = 0\nget_u32() -> u32 = 0\n\nget_u64() -> u64 = 0\n", false)
+
+    assert_eq(dgr_names(dgr_find(m, "get_u16").unwrap().group), "get_u32")
+    assert_eq(dgr_find(m, "get_u64").unwrap().summary(), "")
+    assert(dgr_find(m, "get_u64").unwrap().group.is_empty())
+end dgr_blank_line_ends
+
+@test("a declaration with its own comment is not part of the run above it, and starts its own")
+dgr_documented_decl_ends()
+    val m = dgr_only("module m\n\n/** First. */\na() -> int = 0\nb() -> int = 0\n/** Second. */\nc() -> int = 0\nd() -> int = 0\n", false)
+
+    assert_eq(dgr_names(m.symbols), "a c")
+    assert_eq(dgr_names(dgr_find(m, "a").unwrap().group), "b")
+    assert_eq(dgr_names(dgr_find(m, "c").unwrap().group), "d")
+    assert_eq(dgr_find(m, "c").unwrap().summary(), "Second.")
+end dgr_documented_decl_ends
+
+@test("an undocumented run stays as separate bare declarations")
+dgr_undocumented_run()
+    val m = dgr_only("module m\n\na() -> int = 0\nb() -> int = 0\n", false)
+
+    assert_eq(dgr_names(m.symbols), "a b")
+    assert(dgr_find(m, "a").unwrap().group.is_empty())
+
+@test("a run may mix kinds: a function and a constant share one comment")
+dgr_mixed_kinds()
+    val text = "module m\n\n/** The limit, and how to read it. */\nlimit() -> int = 4\nconst LIMIT: int = 4\n"
+    val m = dgr_only(text, false)
+
+    assert_eq(dgr_names(m.symbols), "limit")
+    assert_eq(dgr_names(dgr_find(m, "limit").unwrap().group), "LIMIT")
+
+    val page = dgr_page(text)
+
+    dgr_has(page, "### `limit`\n\n### `LIMIT`\n\n```sysl\nlimit() -> int\nconst LIMIT")
+    dgr_has(page, "```\n\nThe limit, and how to read it.")
+    // The constant is listed with the function it was written beside, not again under Constants.
+    dgr_lacks(page, "## Constants")
+end dgr_mixed_kinds
+
+@test("annotations between members do not end the run")
+dgr_annotations_continue()
+    val m = dgr_only("module m\n\n/** Both. */\n@inline\na() -> int = 0\n@inline\nb() -> int = 0\n", false)
+
+    assert_eq(dgr_names(dgr_find(m, "a").unwrap().group), "b")
+
+@test("a function with a body followed directly by another continues the run")
+dgr_bodies_continue()
+    val m = dgr_only("module m\n\n/** Both. */\na() -> int\n    0\nb() -> int\n    1\n\nc() -> int = 2\n", false)
+
+    assert_eq(dgr_names(dgr_find(m, "a").unwrap().group), "b")
+    assert(dgr_find(m, "c").is_some())
+
+@test("members in a trait body group as top-level declarations do")
+dgr_trait_members()
+    val text = "module m\n\ntrait Bits\n    /** How many bits are set, and how many are clear. */\n    count_ones(self) -> u32\n    count_zeros(self) -> u32\n\n    /** The width. */\n    width() -> u32\n"
+    val t = dgr_find(dgr_only(text, false), "Bits").unwrap()
+
+    assert_eq(dgr_names(t.members), "count_ones width")
+    assert_eq(dgr_names(t.members[0].group), "count_zeros")
+    dgr_has(dgr_page(text), "| `count_ones`, `count_zeros` | `count_ones(self) -> u32` `count_zeros(self) -> u32` | How many bits are set, and how many are clear. |")
+end dgr_trait_members
+
+@test("members in an impl body group, and a private member hidden from the page does not end the run")
+dgr_impl_members()
+    val text = "module m\n\nstruct S\n    v: int\n\nimpl S\n    /** Reads. */\n    a(self) -> int = 0\n    private h(self) -> int = 0\n    b(self) -> int = 0\n"
+    val m = dgr_only(text, false)
+    var found = false
+
+    for s in m.symbols
+        if s.kind == DocKind.DkImplementation
+            assert_eq(dgr_names(s.members), "a")
+            assert_eq(dgr_names(s.members[0].group), "b")
+            found = true
+
+    assert(found)
+
+    for s in dgr_only(text, true).symbols
+        if s.kind == DocKind.DkImplementation then assert_eq(dgr_names(s.members[0].group), "h b")
+end dgr_impl_members
+
+@test("a run whose documented head is hidden is led by its first shown member, which keeps the prose")
+dgr_hidden_head()
+    val m = dgr_only("module m\n\n/** Shared. */\nprivate a() -> int = 0\nb() -> int = 0\nc() -> int = 0\n", false)
+
+    assert_eq(dgr_names(m.symbols), "b")
+    assert_eq(dgr_find(m, "b").unwrap().summary(), "Shared.")
+    assert_eq(dgr_names(dgr_find(m, "b").unwrap().group), "c")
+end dgr_hidden_head
+
+@test("each member keeps its own anchor, and the index links every one")
+dgr_anchors()
+    val page = dgr_page("module m\n\n/** Reads. */\nget_u16() -> u16 = 0\nget_u32() -> u32 = 0\n\nget_u32(b: int) -> u32 = 0\n")
+
+    dgr_has(page, "[`get_u16`](#get_u16) [`get_u32`](#get_u32) [`get_u32`](#get_u32-1)")
+    dgr_has(page, "### `get_u16`\n\n### `get_u32`\n\n```sysl\nget_u16() -> u16\nget_u32() -> u32\n```\n\nReads.")
+    // The shared prose is said once.
+    assert_eq(page.index_of("Reads.").unwrap(), page.last_index_of("Reads.").unwrap())
+    dgr_lacks(page, "<a ")
+end dgr_anchors

@@ -99,6 +99,9 @@ struct DocSymbol
     members: Buf[DocSymbol]
     fields: Buf[DocField]
     variants: Buf[DocVariant]
+    // The undocumented declarations written directly below this one, which its doc comment covers
+    // too: a page lists their signatures with this one's and gives the prose once.
+    group: Buf[DocSymbol]
     // The line it was declared on, which orders two symbols of one name.
     line: usize
 
@@ -184,10 +187,12 @@ private dm_module(name: string, us: Buf[Program], include_private: bool) -> DocM
     var caps: Buf[string] = buf()
 
     for u in us
+        var found: Buf[DmFound] = buf()
+
         for j in 0..<u.body.len()
             dm_symbol_of(u, u.body[j], include_private) match
-                Some(found) ->
-                    var s = found
+                Some(sym) ->
+                    var s = sym
 
                     // An `impl` has no visibility of its own, so it takes its type's: the block of
                     // a private type is as private as the type, and lists nothing a reader can use.
@@ -195,8 +200,12 @@ private dm_module(name: string, us: Buf[Program], include_private: bool) -> DocM
                         Some(t) -> s.access = dm_type_access(us, t)
                         None -> ()
 
-                    if include_private || s.access == DocAccess.DaPublic then dm_insert_symbol(&symbols, s)
+                    found.push(DmFound(s, dm_end_line(u, u.body[j].span),
+                                       include_private || s.access == DocAccess.DaPublic))
                 None -> ()
+
+        for s in dm_grouped(u, found)
+            dm_insert_symbol(&symbols, s)
 
         for j in 0..<u.capabilities.len()
             val c = dm_capability_text(u.capabilities[j])
@@ -352,7 +361,7 @@ private dm_doc_at(u: Program, at: Span, params: Buf[string], tparams: Buf[string
 
 private dm_symbol(name: string, kind: DocKind, access: DocAccess, signature: string,
                   doc: Option[DocProse], line: usize) -> DocSymbol =
-    DocSymbol(name, kind, access, signature, doc, buf(), buf(), buf(), line)
+    DocSymbol(name, kind, access, signature, doc, buf(), buf(), buf(), buf(), line)
 
 // One top-level statement as a symbol, or nothing where it is not one a page lists.
 private dm_symbol_of(u: Program, s: Stmt, include_private: bool) -> Option[DocSymbol]
@@ -361,6 +370,8 @@ private dm_symbol_of(u: Program, s: Stmt, include_private: bool) -> Option[DocSy
 
     *s.kind match
         FuncDecl(d) ->
+            if !dm_writable_name(d.name) then return None
+
             Some(dm_symbol(d.name, DocKind.DkFunction, dm_access(d.vis), sig,
                            dm_doc_at(u, s.span, dm_param_names(false, d.params), d.tparams), line))
         StructDecl(d) ->
@@ -440,21 +451,96 @@ end dm_symbol_of
 
 private dm_binding_kind(mutable: bool) -> DocKind = if mutable then DocKind.DkVariable else DocKind.DkValue
 
+// Whether a function's name is one a program can write as an identifier. **A name that is not**
+// (`` `interpolation hole` ``, whose space no identifier holds) is the compiler's to call, a hook the
+// library supplies for code the compiler writes, and so is no API: it is left off every page,
+// `--private` included, since no caller of any visibility can name it.
+private dm_writable_name(name: string) -> bool
+    var first = true
+
+    for c in name.chars
+        if !(if first then is_name_start(c) else is_name_cont(c)) then return false
+
+        first = false
+
+    !first
+end dm_writable_name
+
 // A type's or trait's methods, in the order written; private ones only when asked for.
 private dm_members(u: Program, ms: Buf[MethodDecl], include_private: bool) -> Buf[DocSymbol]
-    var out: Buf[DocSymbol] = buf()
+    var found: Buf[DmFound] = buf()
 
     for m in ms
+        if !dm_writable_name(m.name) then continue
+
         val access = dm_access(m.vis)
+        val sym = dm_symbol(m.name, DocKind.DkFunction, access, doc_method(m),
+                            dm_doc_at(u, m.span, dm_param_names(m.receiver.is_some(), m.params), m.tparams),
+                            dm_line(u, m.span))
 
-        if !include_private && access != DocAccess.DaPublic then continue
+        found.push(DmFound(sym, dm_end_line(u, m.span), include_private || access == DocAccess.DaPublic))
 
-        out.push(dm_symbol(m.name, DocKind.DkFunction, access, doc_method(m),
-                           dm_doc_at(u, m.span, dm_param_names(m.receiver.is_some(), m.params), m.tparams),
-                           dm_line(u, m.span)))
+    dm_grouped(u, found)
+end dm_members
+
+// One declaration of a file as read, in the order written: the symbol, the last line it covers,
+// and whether the page shows it. A hidden declaration still carries a group along, so a private
+// member between two public ones does not end the run its doc comment covers.
+private struct DmFound
+    sym: DocSymbol
+    end_line: usize
+    shown: bool
+
+private dm_end_line(u: Program, at: Span) -> usize
+    val first = dm_line(u, at)
+    val last = u.src.locate(if at.end > at.start then at.end - 1 else at.start).line
+
+    doc_last_line(u.src, first, last)
+
+// The shown declarations, each undocumented one written directly below a documented one folded into
+// that one's `group`. A group whose documented head is hidden is led by its first shown member,
+// which takes the shared prose, so the comment is not lost with the declaration it sat on.
+private dm_grouped(u: Program, found: Buf[DmFound]) -> Buf[DocSymbol]
+    var out: Buf[DocSymbol] = buf()
+    var prev_end: Option[usize] = None
+    var shared: Option[DocProse] = None
+    var entry: Option[usize] = None
+
+    for f in found
+        var joins = false
+
+        if f.sym.doc.is_none() && shared.is_some()
+            prev_end match
+                Some(e) -> joins = doc_continues(u.src, e, f.sym.line)
+                None -> ()
+
+        prev_end = Some(f.end_line)
+
+        if !joins
+            shared = f.sym.doc
+            entry = None
+
+        if !f.shown then continue
+
+        entry match
+            Some(at) ->
+                if joins
+                    var head = out[at]
+
+                    head.group.push(f.sym)
+                    out[at] = head
+                    continue
+            None -> ()
+
+        var s = f.sym
+
+        if joins then s.doc = shared
+
+        entry = if s.doc.is_some() then Some(out.len()) else None
+        out.push(s)
 
     out
-end dm_members
+end dm_grouped
 
 // The names a `@param` may name; a receiver counts, being spelled in the declaration.
 private dm_param_names(receiver: bool, params: Buf[Param]) -> Buf[string]

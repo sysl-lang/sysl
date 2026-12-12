@@ -20,7 +20,7 @@ were the middle.
 
 ## Index
 
-[`DebugDepth`](#debugdepth) [`esink`](#esink) [`sink`](#sink) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug`](#debug) [`debug part`](#debug-part) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
+[`DebugDepth`](#debugdepth) [`cpu_name`](#cpu_name) [`esink`](#esink) [`sink`](#sink) [`target_name`](#target_name) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`FromRepr`](#fromrepr) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`Nullable`](#nullable) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`SimpleEnum`](#simpleenum) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Debug for (..A)](#debug-for-a) [Debug for *const T](#debug-for-const-t) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [FromRepr for E](#fromrepr-for-e) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [Nullable for *const T](#nullable-for-const-t) [Nullable for *T](#nullable-for-t) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [Writer for Counting](#writer-for-counting) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
 
 ## Constants
 
@@ -37,17 +37,44 @@ only a cycle or a very long chain reaches it.
 
 ## Values
 
+### `cpu_name`
+
+```sysl
+val cpu_name = "aarch64"
+```
+
 ### `esink`
 
 ```sysl
 val esink: *Stderr = ptr_cast(0)
 ```
 
+The `*Stderr` that `stderr()` hands out as a `*Writer`; stateless for the same reason `sink` is.
+
 ### `sink`
 
 ```sysl
 val sink: *Stdout = ptr_cast(0)
 ```
+
+The `*Stdout` that `stdout()` hands out as a `*Writer`.
+
+A writer with no state has nothing for its data word to point at, so the pointer the sink is built
+on addresses nothing -- and nothing ever reads through it, because `write` above never looks at
+`self`. The type carries the whole of what this sink is.
+
+### `target_name`
+
+```sysl
+val target_name = __TARGET__
+```
+
+The target this program was compiled for, by the name `--target` takes: `"thumb-freestanding"`,
+`"aarch64-macos"` -- the host's own name where the build named none.
+
+**It is finer than `cpu_name` and `os()` together**: two targets may share a processor and a
+system and differ in their floating-point unit, and only the name tells them apart. It is the
+compiler's `__TARGET__`, so it folds wherever a constant does.
 
 ## Functions
 
@@ -148,17 +175,6 @@ whose whole rendering is such a placeholder is told, as a warning, at the argume
 uint>`, and the compiler hands it over without loading it, since reading a register is an act
 with consequences. A `volatile` scalar is read and shown as the number it holds.
 
-### `debug part`
-
-```sysl
-debug part[T](x: T, out: *Writer, fmt: FormatSpec)
-```
-
-One part of a supplied `Debug` -- a field, a payload, an element: written through the part's own
-`Debug`, a raw pointer as its address, a type with none as `<T>`. A reference is followed to what it
-refers to. Its name has a space in it, so no program calls it by accident; the `derive` above and
-the library's own blocks write it.
-
 ### `debug_address`
 
 ```sysl
@@ -182,6 +198,9 @@ deeper. Each call is paired with a `debug_leave`, whatever it answered.
 ```sysl
 debug_leave()
 ```
+
+Leaves the level `debug_enter` entered: lowers the nesting depth by one. Every `debug_enter` is
+paired with exactly one call to this, including when `debug_enter` answered `false`.
 
 ### `debug_padded`
 
@@ -420,6 +439,10 @@ eprintln[..A](xs: ..A)
 eprints(s: string)
 ```
 
+Write a string to standard error exactly as it is: no separator and no newline, and unbuffered, so
+it has left the process when the call returns. An empty string writes nothing. The standard-error
+counterpart of `prints`.
+
 ### `eputbytes`
 
 ```sysl
@@ -599,6 +622,10 @@ goes straight to the sink. Separators go out as bytes rather than strings for th
 prints(s: string)
 ```
 
+Write a string to standard output exactly as it is: no separator and no newline. An interior NUL
+goes out like any other byte, and an empty string writes nothing. It is the bare string form of
+`print`, with no formatting step in between.
+
 ### `putbytes`
 
 ```sysl
@@ -637,11 +664,18 @@ The cursor over all of `xs`.
 stderr() -> *Writer
 ```
 
+Standard error as a `*Writer`, for rendering a value onto the diagnostic stream through its own
+`Display` or `Debug`. The counterpart of `stdout()`: every call answers the same stateless sink.
+
 ### `stdout`
 
 ```sysl
 stdout() -> *Writer
 ```
+
+Standard output as a `*Writer`, for rendering a value into it through its own `Display` or `Debug`
+(`value.display(stdout(), spec)`) rather than through a `print*` call. Every call answers the same
+stateless sink, so it costs nothing and holds nothing.
 
 ### `trap`
 
@@ -990,9 +1024,9 @@ zeroed array of them and a struct field left to its zero all start out `None`.
 
 | Member | Signature | Description |
 |---|---|---|
-| `is_some` | `is_some(self) -> bool` |  |
-| `is_none` | `is_none(self) -> bool` |  |
-| `unwrap_or` | `unwrap_or(self, default: T) -> T` |  |
+| `is_some` | `is_some(self) -> bool` | Whether this is a `Some`. |
+| `is_none` | `is_none(self) -> bool` | Whether this is `None`; the negation of `is_some`. |
+| `unwrap_or` | `unwrap_or(self, default: T) -> T` | The value of a `Some`, or `default` on `None`. |
 | `unwrap` | `unwrap(self) -> T` | The value, or -- on `None` -- a panic naming the line that called `unwrap`. |
 | `expect` | `expect(self, msg: string) -> T` | `unwrap` with the panic line saying `msg`. |
 | `unwrap_or_else` | `unwrap_or_else(self, f: () -> T) -> T` | The default computed rather than passed, for a default that costs something to make. |
@@ -1110,12 +1144,12 @@ Like `Option` this is an ordinary generic enum; `?` reaches it through `Library.
 
 | Member | Signature | Description |
 |---|---|---|
-| `is_ok` | `is_ok(self) -> bool` |  |
-| `is_err` | `is_err(self) -> bool` |  |
-| `unwrap_or` | `unwrap_or(self, default: T) -> T` |  |
+| `is_ok` | `is_ok(self) -> bool` | Whether this is an `Ok`. |
+| `is_err` | `is_err(self) -> bool` | Whether this is an `Err`; the negation of `is_ok`. |
+| `unwrap_or` | `unwrap_or(self, default: T) -> T` | The value of an `Ok`, or `default` on an `Err` (the error is dropped). |
 | `unwrap` | `unwrap(self) -> T` | The success's value, or -- on an `Err` -- a panic that names the error and prints where it came from (`sysl.debug`'s error return trace) before the program exits with status 1. |
 | `expect` | `expect(self, msg: string) -> T` | `unwrap` with the panic line saying `msg`, the error after it. |
-| `unwrap_err` | `unwrap_err(self) -> E` |  |
+| `unwrap_err` | `unwrap_err(self) -> E` | The error of an `Err`, or -- on an `Ok` -- a panic naming the line that called it. |
 | `unwrap_or_else` | `unwrap_or_else(self, f: E -> T) -> T` | The failure computed rather than passed, for a default that costs something to make. |
 | `map` | `map[U](self, f: T -> U) -> Result[U, E]` | The success transformed, the failure carried through. |
 | `map_err` | `map_err[F](self, f: E -> F) -> Result[T, F]` | The failure transformed, the success carried through -- which is how one layer's error type becomes the next one's at a boundary the caller chose. |
@@ -1123,7 +1157,7 @@ Like `Option` this is an ordinary generic enum; `?` reaches it through `Library.
 | `or_else` | `or_else[F](self, f: E -> Result[T, F]) -> Result[T, F]` | Another attempt where this one failed, with the failure in hand to decide by. |
 | `ok` | `ok(self) -> Option[T]` | The success as an `Option`, dropping the failure -- the crossing back from the enum that carries a reason to the one that does not. |
 | `err` | `err(self) -> Option[E]` | And the failure as an `Option`, dropping the success. |
-| `expect_err` | `expect_err(self, msg: string) -> E` |  |
+| `expect_err` | `expect_err(self, msg: string) -> E` | The error of an `Err`, or -- on an `Ok` -- a panic whose message is `msg`. |
 
 ### `RevIter`
 
@@ -1452,6 +1486,7 @@ operators `+%` and `+|`, which say the same thing in the expression itself.
 ```sysl
 trait Debug
     debug(self, out: *Writer, fmt: FormatSpec)
+    debug_string(self) -> string
 ```
 
 How a value is shown to the person debugging it: its structure, with nothing hidden.
@@ -1465,20 +1500,22 @@ and every shape the library builds out of parts.
 **An `impl Debug` of a program's own replaces the supplied one**, to hide a field or abbreviate a
 large buffer, and a structure holding the type shows it through that block.
 
-`println`, `to_string` and an interpolation hole reach `Display` where a value has one and this where it
-does not, which is what makes every value printable; `f"${x}%?"` and `x.debug_string()` always reach this.
+`println` and an interpolation hole reach `Display` where a value has one and this where it does not,
+which is what makes every value printable; `f"${x}%?"` and `x.debug_string()` always reach this.
 The shape is `Display`'s -- a sink and the field the whole value occupies -- so a debug rendering
 allocates nothing either.
 
 | Member | Signature | Description |
 |---|---|---|
 | `debug` | `debug(self, out: *Writer, fmt: FormatSpec)` |  |
+| `debug_string` | `debug_string(self) -> string` | The string `debug` writes, with no width: what `f"${x}%?"` and `debug(x)` make of the value, in one allocation. |
 
 ### `Display`
 
 ```sysl
 trait Display
     display(self, out: *Writer, fmt: FormatSpec)
+    to_string(self) -> string
 ```
 
 How a value renders itself.
@@ -1491,6 +1528,7 @@ one set however many files they came from, so `Writer` is reached here with noth
 | Member | Signature | Description |
 |---|---|---|
 | `display` | `display(self, out: *Writer, fmt: FormatSpec)` |  |
+| `to_string` | `to_string(self) -> string` | The string `display` writes, with no width: what `s"${x}"` makes of the value, in one allocation. |
 
 ### `Div`
 
@@ -1765,6 +1803,20 @@ What `collect` builds: a collection made from a walk of its elements.
 |---|---|---|
 | `from_iter` | `from_iter[I: Iterate[Item = E]](it: I) -> Self` |  |
 
+### `FromRepr`
+
+```sysl
+trait FromRepr: SimpleEnum
+    try[I: Integer](n: I) -> Option[Self]
+```
+
+A simple enum read back from an integer, answering `None` where the integer is none of its
+discriminants.
+
+| Member | Signature | Description |
+|---|---|---|
+| `try` | `try[I: Integer](n: I) -> Option[Self]` |  |
+
 ### `Hash`
 
 ```sysl
@@ -1841,6 +1893,10 @@ from seeing the call.
 trait IndexSet[I, E]
     index_set(*self, i: I, v: E)
 ```
+
+The write half of indexing: `index_set` stores `v` at `i`, which is what `b[i] = v` means for a
+type that has this trait. A type may have `Index` without it, as a view that computes its
+elements does.
 
 | Member | Signature | Description |
 |---|---|---|
@@ -2054,6 +2110,33 @@ trait Not
 |---|---|---|
 | `not` | `not(self) -> Self` |  |
 
+### `Nullable`
+
+```sysl
+trait Nullable
+    type NonNull
+    nonnull(self) -> Option[Self::NonNull]
+```
+
+A raw pointer asked whether it is null: `p.nonnull()` answers `Some` of the same address as a
+pointer that is never null (`*nonnull T`), or `None` for null.
+
+**It costs nothing.** An `Option[*nonnull T]` is the address alone, `None` being the null the
+pointee never has (`reference/memory.md § *nonnull T`), so the answer is the pointer's own bits
+read as the option, with no test made even unoptimized.
+
+**The answer keeps the pointer's write licence**: a `*T` answers a `*nonnull T`, and a `*const T`
+a `*const nonnull T`. A pointee whose own type has a member named `nonnull` keeps it, a call through
+the pointer reaching that member as it always has. A pointer to a trait object is two words, with no
+null to spare, and has no such member.
+
+A C function pointer, `*extern(…) -> R`, answers `nonnull` too, by the compiler's rule: its family
+is no shape a block can be written for.
+
+| Member | Signature | Description |
+|---|---|---|
+| `nonnull` | `nonnull(self) -> Option[Self::NonNull]` |  |
+
 ### `One`
 
 ```sysl
@@ -2179,6 +2262,21 @@ trait Shr[Rhs = Self, Out = Self]
 | Member | Signature | Description |
 |---|---|---|
 | `shr` | `shr(self, rhs: Rhs) -> Out` |  |
+
+### `SimpleEnum`
+
+```sysl
+trait SimpleEnum
+    type Repr: Integer
+```
+
+Every simple enum -- one whose variants carry nothing -- and nothing else: a family that is
+**closed** for the reason `Integer` is. Its members are declared one enum at a time, so the blocks
+written over it (`impl[E: SimpleEnum] Tr for E`) are written once, and the compiler alone says
+which types belong: an enum whose variants carry data is not one of them.
+
+`Repr` is the enum's underlying integer, the type written after its name (`enum Colour: i8`), or
+the one the compiler chose for it.
 
 ### `Sub`
 
@@ -2315,6 +2413,15 @@ impl[A: Debug] Debug for (..A)
 
 A tuple shows each element through its own `Debug`, so `(1, "a")` keeps its quotes.
 
+### Debug for *const T
+
+```sysl
+impl[T] Debug for *const T
+```
+
+A raw pointer is shown as its address (`debug_address`), never followed: the storage behind it may
+be gone, or not the program's to read. A `*T` reaches this block as the `*const T` it reads as.
+
 ### Debug for []T
 
 ```sysl
@@ -2348,6 +2455,16 @@ impl Debug for char
 ```
 
 A character is shown as its literal too, in single quotes.
+
+### Debug for F
+
+```sysl
+impl[A, R, F: Fn(..)[(..A), R]] Debug for F
+```
+
+A callable -- a closure, a function, a callable object -- is shown as `<fn>`: its value is code and
+what it captured, and there is nothing to show of it but that it is one. A type's own `override impl
+Debug` replaces this for that type.
 
 ### Debug for f128
 
@@ -2426,6 +2543,15 @@ A fixed-point value is shown as it is displayed.
 ```sysl
 impl Debug for unit
 ```
+
+### Debug for weak T
+
+```sysl
+impl[T] Debug for weak T
+```
+
+A weak reference is shown as `weak(…)` without being followed: whether its value is still there is
+what `upgrade` answers, and showing it must not keep it alive or find it gone.
 
 ### Display for (..A)
 
@@ -2741,6 +2867,19 @@ impl FromIter[char] for string
 
 The walk's characters, encoded as UTF-8.
 
+### FromRepr for E
+
+```sysl
+impl[E: SimpleEnum] FromRepr for E
+```
+
+`Colour.try(n)` -- the conversion `Colour(n)` is, except that a value the enum does not declare
+answers `None` rather than trapping, which is what a program reading an integer off a wire wants.
+The argument may be any integer: one outside `Repr`'s range is none of the variants, so it answers
+`None` too, compared by value and never truncated. Over an argument of type `Repr` the range test
+folds away, leaving no test at all when every bit pattern is a variant and one membership test
+otherwise.
+
 ### Hash for (..A)
 
 ```sysl
@@ -3003,6 +3142,18 @@ impl[I: Iterate[Item = T], J: Iterate[Item = T], T: Ord] Iterate for UnionIter[I
 
 ```sysl
 impl[I: Iterate, J: Iterate] Iterate for ZipIter[I, J]
+```
+
+### Nullable for *const T
+
+```sysl
+impl[T] Nullable for *const T
+```
+
+### Nullable for *T
+
+```sysl
+impl[T] Nullable for *T
 ```
 
 ### One for bf16

@@ -14,7 +14,7 @@ rendering itself through `Display` is handed the `FormatSpec` the same count mak
 
 ## Index
 
-[`f128_scratch_len`](#f128_scratch_len) [`float_scratch_len`](#float_scratch_len) [`binary`](#binary) [`fixed_scratch_len`](#fixed_scratch_len) [`format_bf16_plain`](#format_bf16_plain) [`format_count`](#format_count) [`format_f128`](#format_f128) [`format_f128_plain`](#format_f128_plain) [`format_f128_shortest`](#format_f128_shortest) [`format_f16_plain`](#format_f16_plain) [`format_f32`](#format_f32) [`format_f32_plain`](#format_f32_plain) [`format_fixed`](#format_fixed) [`format_fixed_wide`](#format_fixed_wide) [`format_int`](#format_int) [`format_int_wide`](#format_int_wide) [`format_real`](#format_real) [`format_real_plain`](#format_real_plain) [`format_spec_of`](#format_spec_of) [`format_str`](#format_str) [`hex`](#hex) [`octal`](#octal) [`real_digits`](#real_digits) [`real_digits`](#real_digits-1) [`shortest`](#shortest) [`shortest`](#shortest-1) [`shortest`](#shortest-2) [`write_f128`](#write_f128) [`write_f32`](#write_f32) [`write_fixed`](#write_fixed) [`write_fixed_wide`](#write_fixed_wide) [`write_real`](#write_real) [`FormatError`](#formaterror) [`RealDigits`](#realdigits) [`RealKind`](#realkind) [Display for FormatError](#display-for-formaterror)
+[`f128_scratch_len`](#f128_scratch_len) [`float_scratch_len`](#float_scratch_len) [`binary`](#binary) [`fixed_scratch_len`](#fixed_scratch_len) [`format_bf16_plain`](#format_bf16_plain) [`format_check`](#format_check) [`format_count`](#format_count) [`format_f128`](#format_f128) [`format_f128_plain`](#format_f128_plain) [`format_f128_shortest`](#format_f128_shortest) [`format_f16_plain`](#format_f16_plain) [`format_f32`](#format_f32) [`format_f32_plain`](#format_f32_plain) [`format_fixed`](#format_fixed) [`format_fixed_wide`](#format_fixed_wide) [`format_int`](#format_int) [`format_int_wide`](#format_int_wide) [`format_real`](#format_real) [`format_real_plain`](#format_real_plain) [`format_spec_at`](#format_spec_at) [`format_spec_of`](#format_spec_of) [`format_str`](#format_str) [`hex`](#hex) [`octal`](#octal) [`real_digits`](#real_digits) [`real_digits`](#real_digits-1) [`shortest`](#shortest) [`shortest`](#shortest-1) [`shortest`](#shortest-2) [`spec_expects`](#spec_expects) [`spec_left`](#spec_left) [`spec_letter`](#spec_letter) [`spec_prec`](#spec_prec) [`spec_prec_star`](#spec_prec_star) [`spec_takes_float`](#spec_takes_float) [`spec_takes_int`](#spec_takes_int) [`spec_width`](#spec_width) [`spec_width_star`](#spec_width_star) [`write_f128`](#write_f128) [`write_f32`](#write_f32) [`write_fixed`](#write_fixed) [`write_fixed_wide`](#write_fixed_wide) [`write_real`](#write_real) [`FormatError`](#formaterror) [`RealDigits`](#realdigits) [`RealKind`](#realkind) [Display for FormatError](#display-for-formaterror)
 
 ## Constants
 
@@ -63,6 +63,22 @@ format_bf16_plain(x: bf16) -> string
 ```
 
 A `bf16` as `str` writes it: `format_real_plain`'s rule in the digits a `bf16` needs.
+
+### `format_check`
+
+```sysl
+format_check[const Spec: string, T, const Own: bool]()
+```
+
+Refuses a specifier whose conversion does not fit a value of type `T`, at the hole that wrote it.
+
+**A conversion asks what the value IS, and a subtype is its base's kind of value**: `%d` and the
+other integer conversions take an integer, `%f` and the other float conversions a float or a
+fixed-point value, and `%s` a string or a value that renders itself. A scalar — a number, a
+`bool`, a `char` — has no rendering of its own to hand `%s`, so `${n}%s` is a mistake in the
+specifier rather than a value to convert: the reader meant `%d`. `Own` says the type replaced its
+scalar's `Display` with `override impl`, which then renders under `%s` as it does in a plain hole.
+`%?` takes any value at all.
 
 ### `format_count`
 
@@ -226,6 +242,19 @@ back as the same `real`, set out positionally, so `0.1`, `1`, `10000000000000000
 `0.0000001`, never an exponent and never a trailing `.0`; `-0`, `inf`, `-inf` and `NaN` for the rest.
 The compiler calls it; a program writes `x.to_string()` or `s"$x"`.
 
+### `format_spec_at`
+
+```sysl
+format_spec_at[const Spec: string](width: int, prec: int) -> FormatSpec
+```
+
+The `FormatSpec` a value rendering itself is handed under `Spec`.
+
+A part written in digits is the constant it always was; a part written as a hole is the count
+beside it — `width` or `prec` — read as C reads a `*`: a negative width left-justifies the field
+at its magnitude, and a negative precision is as though none was written. A specifier with no `*`
+folds to a constant.
+
 ### `format_spec_of`
 
 ```sysl
@@ -323,6 +352,79 @@ shortest(x: f32) -> string
 
 The fewest digits that read back as the same `f32`, which is shorter than its widened `real`
 needs: `shortest(f32(0.1))` is `0.1`, and `shortest(real(f32(0.1)))` is `0.10000000149011612`.
+
+### `spec_expects`
+
+```sysl
+const spec_expects(c: u8) -> string
+```
+
+What a conversion says it renders, in the words a refusal quotes back.
+
+### `spec_left`
+
+```sysl
+const spec_left(spec: string) -> bool
+```
+
+Whether the field is left-justified: a `-` among the flags.
+
+### `spec_letter`
+
+```sysl
+const spec_letter(spec: string) -> u8
+```
+
+The conversion letter: the last character of the specifier, which the lexer commits only once it
+has read one.
+
+### `spec_prec`
+
+```sysl
+const spec_prec(spec: string) -> int
+```
+
+The written precision, or `-1` where none was: `%.f` is a precision of zero, as C reads it.
+
+### `spec_prec_star`
+
+```sysl
+const spec_prec_star(spec: string) -> bool
+```
+
+Whether the precision is a `*`.
+
+### `spec_takes_float`
+
+```sysl
+const spec_takes_float(c: u8) -> bool
+```
+
+Whether a conversion renders a number with a fraction: `e`, `E`, `f`, `g` or `G`.
+
+### `spec_takes_int`
+
+```sysl
+const spec_takes_int(c: u8) -> bool
+```
+
+Whether a conversion renders an integer: `d`, `i`, `o`, `u`, `x`, `X` or `b`.
+
+### `spec_width`
+
+```sysl
+const spec_width(spec: string) -> int
+```
+
+The written width, or `0` where none was.
+
+### `spec_width_star`
+
+```sysl
+const spec_width_star(spec: string) -> bool
+```
+
+Whether the width is a `*`, a count a hole computes at run time.
 
 ### `write_f128`
 

@@ -459,6 +459,32 @@ picked between:
 A block asking more than the family, `impl[T: Integer + Zed] Cond for T`, is reached only by a
 parameter whose own bounds promise the rest.
 
+**A trait that requires a family carries the family's promise.** With `trait Tr: Integer`, a `[I: Tr]`
+body has what an `[I: Integer]` body has — arithmetic, `I::Max`, `I.wrap` — and a subtype of an
+integer meets `Tr` through its base, where `wrap` answers in the subtype and runs its check
+([Inference is bidirectional](/reference/generics/#inference-is-bidirectional)):
+
+```sysl
+type Small = int within 0..2
+
+trait Tr: Integer
+    tag(self) -> int
+
+impl Tr for int
+    tag(self) -> int = 1
+
+next[I: Tr](xs: []I) -> I = I.wrap(xs[0] + 1)
+
+var xs: [1]Small = [1]
+var ys: [1]int = [5]
+
+println(next(xs[..]), next(ys[..]))
+```
+
+```output
+2 6
+```
+
 ### A block over every callable
 
 The call family is another family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
@@ -2263,9 +2289,12 @@ Label(text: "a \"b\"", at: Point(x: 1, y: 2), color: Color.Red)
 The library writes the rest: the scalars (a `char` in single quotes, a `string` in double quotes),
 tuples, arrays, slices, `Buf`, `Option` and `Result`, each shown as its `Display` shows it but with
 the parts through their `Debug`. So `println` of a value with neither block written still prints:
-**`println`, `x.to_string()` and an interpolation hole use `Display` where a value has one and `Debug`
-where it does not**, and `f"${x}%?"` and `x.debug_string()` always use `Debug`
-([strings](/reference/strings/#format-specifiers)). `assert_eq` reports both sides through it, so
+**`println` and an interpolation hole use `Display` where a value has one and `Debug` where it does
+not**, and `f"${x}%?"` and `x.debug_string()` always use `Debug`
+([strings](/reference/strings/#format-specifiers)). **`x.to_string()` is `Display`'s alone**: a
+member `Display` provides, so a type with no `Display` — a struct or an enum that wrote none, a
+`weak T`, an object of a trait that does not require `Display` — has no `to_string`, and is told to
+write `debug_string()` ([strings](/reference/strings/#rendering-a-value)). `assert_eq` reports both sides through it, so
 `got "1", want 1` cannot be mistaken for equal values.
 
 **An `impl Debug` of your own replaces the supplied one**, for example to hide a field or abbreviate
@@ -2368,9 +2397,10 @@ not reach it), device memory and an object of a trait whose table carries no `De
 - **device memory is shown by its type and never read**: a `volatile` field, or an array or a view
   of them, inside a structure shows as `<volatile u32>` and the like, since reading a register can
   have side effects;
-- **an `opaque struct` gets no supplied `Debug`**, since its layout belongs to its own module. It is
-  held through a pointer, which shows its address; one shown by value where its layout is private
-  shows as its type in angle brackets, as does any value whose type has no `Debug` at all;
+- **an `opaque struct`'s supplied `Debug` shows its type in angle brackets** (`<Handle>`), in its own
+  module as everywhere else, since its layout is nobody else's to see: `println(h)`,
+  `h.debug_string()` and `f"${h}%?"` all write `<Handle>`. One held through a pointer shows the
+  pointer's address;
 - **a trait object shows its concrete value**: every object's table carries a `Debug` slot after its
   own members, whether or not the trait requires `Debug`, so `println` of a `*Shape` uses the `Debug`
   of the `Rect` behind it. Two kinds of table carry none: a callable's, shown through the library's

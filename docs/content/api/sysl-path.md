@@ -92,6 +92,8 @@ Whether the path starts at the root.
 is_relative(p: string) -> bool
 ```
 
+Whether the path does not start at the root: the negation of `is_absolute`, so the empty path is relative.
+
 ### `is_valid_pattern`
 
 ```sysl

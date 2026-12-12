@@ -34,11 +34,15 @@ const max_program: u32 = 100000
 char_class() -> CharClass
 ```
 
+An empty, non-negated class, which admits nothing until ranges or names are added.
+
 ### `compile`
 
 ```sysl
 compile(root: &Node, groups: int) -> Result[Program, RegexError]
 ```
+
+Compiles a parsed tree into a `Program`, wrapping the whole in group 0's pair of `Save`s. Answers `Err(PatternTooLarge)` when the program would pass `max_program` instructions.
 
 ### `compile_pattern`
 
@@ -46,11 +50,15 @@ compile(root: &Node, groups: int) -> Result[Program, RegexError]
 compile_pattern(pattern: string) -> Result[Program, RegexError]
 ```
 
+Parses and compiles `pattern` in one step, answering the first `RegexError` from either.
+
 ### `describe`
 
 ```sysl
 describe(e: RegexError) -> string
 ```
+
+A sentence for the refusal, including the offset in the pattern; it is what `Display` prints.
 
 ### `dump`
 
@@ -58,11 +66,15 @@ describe(e: RegexError) -> string
 dump(p: Program) -> string
 ```
 
+The listing of a program, one instruction per line, each with its program counter and a colon. For checking what a pattern became.
+
 ### `exec`
 
 ```sysl
 exec(prog: Program, input: string) -> Option[[]int]
 ```
+
+Runs `prog` over `input` and answers the leftmost-longest match as capture slots (start and end byte offsets per group, negative for a group that took no part), or `None`. Subexpressions follow the greedy path, not POSIX's per-group rule.
 
 ### `exec_from`
 
@@ -70,11 +82,15 @@ exec(prog: Program, input: string) -> Option[[]int]
 exec_from(prog: Program, input: string, from: usize) -> Option[[]int]
 ```
 
+`exec` starting the search at byte `from`. It is a starting position, not a smaller input: `^` still means the start of the whole text and `$` its end.
+
 ### `named_class`
 
 ```sysl
 named_class(name: string) -> Option[NamedClass]
 ```
+
+The class a `[:name:]` spells, or `None` for a name that is not one of the twelve.
 
 ### `parse`
 
@@ -82,11 +98,15 @@ named_class(name: string) -> Option[NamedClass]
 parse(pattern: string) -> Result[&Node, RegexError]
 ```
 
+Parses a whole pattern into its tree, or answers the `RegexError` with the offset in the pattern where it went wrong. A `)` with no open group is `UnmatchedParen`.
+
 ### `parse_counted`
 
 ```sysl
 parse_counted(pattern: string) -> Result[(&Node, int), RegexError]
 ```
+
+`parse` that also answers how many capture groups the pattern has, counted by the parser.
 
 ### `regex`
 
@@ -94,11 +114,15 @@ parse_counted(pattern: string) -> Result[(&Node, int), RegexError]
 regex(pattern: string) -> Result[Regex, RegexError]
 ```
 
+Compiles `pattern`, answering the `RegexError` that says what is wrong with it (and where) if it is refused. Compile once and reuse the `Regex`: compiling is the expensive half.
+
 ### `show`
 
 ```sysl
 show(n: &Node) -> string
 ```
+
+A node as a parenthesised term such as `seq(lit(a), star(any))`, for seeing what a pattern parsed to; it is deliberately not the pattern text.
 
 ## Types
 
@@ -123,6 +147,8 @@ struct CharRange
     hi: u32
 ```
 
+An inclusive range of code points, `lo` through `hi`.
+
 ### `Inst`
 
 ```sysl
@@ -138,6 +164,8 @@ enum Inst
     AssertEnd
 ```
 
+One instruction of a compiled `Program`: a character, any-character or class test, a jump or split, a capture-slot save, a start or end anchor assertion, or accept.
+
 ### `Match`
 
 ```sysl
@@ -145,6 +173,8 @@ struct Match
     src: string
     slots: []int
 ```
+
+A match: byte-offset spans into the input, with the text carried alongside. Group 0 is the whole match; a group that took no part in it has no span (`span` and `group` answer `None`).
 
 | Member | Signature | Description |
 |---|---|---|
@@ -173,6 +203,8 @@ enum NamedClass
     XDigit
 ```
 
+The twelve POSIX classes of a bracket expression (`[[:alpha:]]` and its siblings), each ASCII-only: a character above 127 is in none of them.
+
 ### `Node`
 
 ```sysl
@@ -191,6 +223,8 @@ enum Node
     Group(inner: &Node, index: int)
 ```
 
+A parsed pattern: `Empty`, a literal, any character, the two anchors, a class, a sequence, an alternation, `*`, `+`, `?`, or a numbered capture group.
+
 ### `Program`
 
 ```sysl
@@ -199,6 +233,8 @@ struct Program
     groups: int
     over: bool
 ```
+
+A compiled pattern: its instruction list and the number of capture groups the pattern has (not counting group 0).
 
 | Member | Signature | Description |
 |---|---|---|
@@ -217,6 +253,8 @@ struct Regex
     private fwd: &Dfa
     private rev: &Dfa
 ```
+
+A compiled pattern, used as many times as you like. Its two lazy-DFA caches are shared by every copy, so a state one search builds serves the next.
 
 | Member | Signature | Description |
 |---|---|---|
@@ -245,6 +283,8 @@ enum RegexError
     NothingToRepeat(at: usize)
     PatternTooLarge
 ```
+
+Why a pattern was refused. Every case but `PatternTooLarge` carries the offset in the pattern where the trouble is.
 
 ## Implementations
 
