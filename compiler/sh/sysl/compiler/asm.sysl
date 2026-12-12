@@ -330,6 +330,11 @@ private constant_text(cx: &Analyzer, span: Span, name: string) -> string
     else if cx.an.tables.funcs.has(module_qualify(cx.scope.module_name, name))
         cx.fault(span, s"'{$name}' is not a constant: it names a function. Name the function's " +
                  "symbol in the instructions instead, '@export'ing it")
+    else if entry_bound_as(cx, name).is_some()
+        cx.fault(span, s"'{$name}' is not a constant: it names a '${entry_bound_as(cx, name).unwrap()}', " +
+                 "whose value exists only while the program runs, and the text of an 'asm' block " +
+                 "at the top of a file is settled while compiling. An 'asm' block writes a " +
+                 "constant: declare it 'const' to write its value here")
     else
         cx.fault(span, s"'{$name}' names no constant: an 'asm' block at the top of a file writes " +
                  "a 'const' in scope as '{NAME}', and nothing here is called that. Write '{{' and " +
@@ -710,7 +715,53 @@ private check_placeholders(cx: &Analyzer, span: Span, lines: Buf[string],
             if !declared then
                 cx.fault(span, s"'{${names[j]}}' names an operand this assembly does not " +
                          s"declare. Add 'in ${names[j]} : reg' or 'out ${names[j]} : reg', " +
-                         "or write the brace as part of an instruction some other way")
+                         "or write the brace as part of an instruction some other way" +
+                         not_a_constant(cx, names[j]))
+
+// What an undeclared placeholder's name is, where the program has something of that name: the
+// reader who wrote `{depth}` for a `val` meant its value, and only a `const` is written into the
+// text. Nothing is added for a name the program does not have.
+//
+// **A binding of a block around the function is asked for among what the blocks bind**, not among
+// the names in scope: a nested function's environment holds what its body is seen to read, and a
+// name inside the text of its instructions is no reading, so the top-level `val` of the file a
+// program starts in is in no scope here and still is what the reader named.
+private not_a_constant(cx: &Analyzer, name: string) -> string
+    val here = block_bound_as(cx, name, cx.carried_declares)
+    val outer = block_bound_as(cx, name, 0)
+    val around = if outer.is_some() then outer else entry_bound_as(cx, name)
+    val what = if here.is_some() then s"a '${here.unwrap()}'"
+               else if cx.lookup(name).is_some() then "a variable"
+               else if lookup_value_key(cx, cx.an.tables.vals, name).is_some() ||
+                       lookup_value_key(cx, cx.an.tables.extern_vars, name).is_some() then "storage"
+               else if around.is_some() then s"a '${around.unwrap()}'"
+               else if cx.an.tables.funcs.has(module_qualify(cx.scope.module_name, name)) then "a function"
+               else ""
+
+    if what == "" then return ""
+
+    s". '$name' is $what, not a constant, and the only name an 'asm' block writes into its " +
+    "text is a 'const'"
+end not_a_constant
+
+// The word the nearest block binding of this name was written with, among the blocks from `from`
+// on: the function's own from `carried_declares`, and those around it as well from the first.
+private block_bound_as(cx: &Analyzer, name: string, from: usize) -> Option[string]
+    var i = cx.block_declares.len()
+
+    while i > from
+        i -= 1
+
+        if cx.block_declares[i].name == name then return Some(cx.block_declares[i].word)
+
+    None
+end block_bound_as
+
+// The word a top-level binding of the file a program starts in was written with, asked from that
+// file. That file is a body and its bindings that body's variables: such a name exists, in no table
+// of the module's, and in no scope of a function that is not seen to read it.
+private entry_bound_as(cx: &Analyzer, name: string) -> Option[string] =
+    if cx.scope.src.name == cx.an.tables.entry_src then bound_as(cx.an.tables.entry_stmts, name) else None
 
 // The `{name}` placeholders one line of instructions carries.
 private placeholders(out: *Buf[string], line: string)

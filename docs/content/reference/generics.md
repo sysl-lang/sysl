@@ -739,6 +739,40 @@ handed to a `[]I`, or a `new` type with a range, whose values convert only where
 written — and a body reaches such a type's base through
 [`T::Base`](/reference/reflection/).
 
+**Whatever the bound promised is there at every instance.** Where the parameter does stay a subtype —
+inside a slice or a `Buf`, as a generic type's argument, at a function's address taken with the type
+written, or a `new` type — `I.wrap` acts on the base's bits and answers in the subtype, running the
+subtype's own check as a construction does. A result that leaves the type traps with the type's
+message; it never becomes a value the type promises not to hold:
+
+```sysl
+type Small = int within 0..2
+
+struct Box[T: Integer]
+    v: T
+
+impl[T: Integer] Box[T]
+    next(self) -> T = T.wrap(self.v + 1)
+
+first[I: Integer](xs: []I) -> I = I.wrap(xs[0] + 1)
+
+val one: Small = 1
+var xs: [1]Small = [1]
+
+println(Box(one).next(), first(xs[..]))
+
+val two: Small = 2
+
+println(Box(two).next())
+```
+
+```output trap
+2 2
+```
+
+A bound that *requires* the family promises the same: with `trait Tr: Integer`, a `[I: Tr]` body may
+say `I.wrap` exactly as an `[I: Integer]` body may.
+
 **`null` is not consulted at all; it waits.** Unlike a literal, it has no default to fall back on.
 The argument that cannot contribute is set aside, the others solve the parameter, and `null` is then
 read against the result:

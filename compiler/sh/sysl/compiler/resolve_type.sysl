@@ -3495,18 +3495,54 @@ check_const_admits(a: &Analysis)
         // where the mistake is, and saying this one would be the same mistake told twice.
         if folded.is_none()
             // A call to a function that is not `const` is told how it could have been one.
-            if a.complaints() == mark && !const_refused_since(a, refusals) then
+            if a.complaints() == mark && !const_refused_since(a, refusals) &&
+               !const_misread(a, cx, v, t, mark) then
                 a.fault(v.scope, anchor_of(v.init.unwrap()), s"the value of '${v.name}' is not a constant " +
                         s"expression${const_call_advice(cx, v.init.unwrap())}")
 
             continue
         end if
 
+        // A simple enum's value folds to the position of its variant, which says nothing of which
+        // enum it is a variant of -- so the type is asked of the initializer as it is written.
+        if simple_enum_type(t) && const_misread(a, cx, v, t, mark) then continue
+
         t match
             Constrained(cd) ->
                 if const_fits(a, v, folded.unwrap(), underlying(t)) then const_admitted(a, v, t, cd)
             _ -> const_fits(a, v, folded.unwrap(), t)
 end check_const_admits
+
+// Whether a constant's initializer is wrong as an expression before it is wrong as a constant, said
+// if so. The fold says nothing of a name that stands for nothing, and "not a constant expression"
+// of it would name the wrong mistake: the initializer is read as any expression at the constant's
+// type is, which says the name is undefined as it is said everywhere else. An enum's variant where
+// another enum's is declared reads without complaint and is the wrong type, which is said here.
+//
+// **A binding of the file a program starts in is passed over**: it is that body's variable, in no
+// scope a constant is read in, and it does exist -- so an initializer naming one is left as what it
+// is, not a constant expression.
+private const_misread(a: &Analysis, cx: &Analyzer, v: ValueDecl, t: Type, mark: usize) -> bool
+    if v.scope.src.name == a.tables.entry_src
+        var written: Buf[Stmt] = buf()
+
+        written.push(Stmt(v.init.unwrap().span, ExprStmt(v.init.unwrap())))
+
+        val stmts = a.tables.entry_stmts
+
+        if !captures_where(n -> bound_as(stmts, n).is_some(), written, buf()).is_empty() then return false
+    end if
+
+    val read = texpr_type(type_expr(cx, v.init.unwrap(), Some(t)))
+
+    if a.complaints() != mark then return true
+
+    if read == t || !simple_enum_type(read) then return false
+
+    a.fault(v.scope, anchor_of(v.init.unwrap()), s"'${v.name}' is declared ${type_show(t)} but its " +
+            s"value is ${type_show(read)}")
+    true
+end const_misread
 
 // Whether a constant's declared type is one it may not be, said where it is. A struct, an enum and a
 // `where` predicate are told at the declaration by `check_const_named`, and are only passed over here.

@@ -1095,20 +1095,31 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
     if pointer_own_member(cx, held, rty, name) then
         return call_declared(cx, span, receiver, held, name, args, expected, via, targs)
 
-    // **`nonnull` is every raw pointer's** -- `p.nonnull()` answers `Some` of the same address as a
-    // pointer that is never null, or `None` for null -- unless the pointee's own type has a member of
-    // the name, which a call through the pointer reaches as it always has.
+    // **A C function pointer's `nonnull` is the compiler's**: a raw pointer's is the library's
+    // `Nullable` block for `*T` and `*const T`, but `*extern(…) -> R` is a family no block can name
+    // (`reference/ffi.md`), so its `Option[*nonnull extern(…) -> R]` is made here, as the same
+    // retyping the library's block is.
     if name == "nonnull" && !owns_member(cx, rty, name)
-        val checked = nonnull_call(cx, span, receiver, held, args)
+        val checked = c_fn_nonnull(cx, span, receiver, held, args)
 
         if checked.is_some() then return checked.unwrap()
     end if
 
-    // **Every value answers `to_string()` and `debug_string()`**, by the compiler, where its type has
-    // no member of that name: the string its `Display` writes (its `Debug`, else `<T>`, where it has
-    // none) and the string its `Debug` writes -- what `s"${x}"` and `f"${x}%?"` become.
-    if (name == "to_string" || name == "debug_string") && !owns_member(cx, rty, name) then
-        return rendered_member(cx, span, receiver, name, args)
+    // **`debug_string` is `Debug`'s provided member**, and a value whose whole rendering is a
+    // placeholder is told so at the call, where `debug(x)` tells it at its argument. A value that is
+    // `Debug` by the compiler's rule has no block to provide it from, so it is answered here with what
+    // the rule shows, as its `debug` is below.
+    if name == "debug_string" && args.is_empty()
+        val v = through_ref(cx, receiver)
+
+        warn_placeholder_named(cx, span, "this value", v)
+
+        if debug_by_rule(rty) && !owns_member(cx, rty, name) then return rule_debug_string(cx, span, v)
+
+        // An object of a trait that does not require `Debug` has the `debug` slot every table carries
+        // and no other, so its string is made through that one.
+        if debug_string_through_debug(cx, texpr_type(v)) then return rule_debug_string(cx, span, v)
+    end if
 
     // A value that is `Debug` by the compiler's rule has no block to call, so its `debug` is the
     // rule's (`reference/traits.md § What is shown by rule`).
@@ -1435,22 +1446,6 @@ private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
     Trait(_, _, _) -> unslotted_member(cx, rty, name)
     Weak(_) -> false
     _ -> has_method_named(cx, rty, name)
-
-// `x.to_string()` / `x.debug_string()` where the type has none of its own: the value, read through a
-// reference as every rendering form reads it, rendered as `s"${x}"` / `f"${x}%?"` render it. (A written
-// type-argument list never reaches here: brackets after a name the receiver has no method of are a
-// subscript, as `method_written` reads them.)
-private rendered_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string,
-                        args: Buf[Expr]) -> TExpr
-    if !args.is_empty() then
-        return cx.err(span, s"'$name' takes no arguments — it renders the value it is called on")
-
-    val v = through_ref(cx, receiver)
-
-    warn_placeholder_named(cx, span, "this value", v)
-
-    if name == "to_string" then str_of(cx, span, v, "to_string") else debug_of(cx, span, v)
-end rendered_member
 
 // A member the tables hold, called.
 private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name: string,
@@ -2115,7 +2110,8 @@ private member_dispatch(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, f
                then target.unwrap().recv_mode().unwrap() else m.recv_mode().unwrap()
 
     ts.push(as_read_only(receiver_for(cx, span, base, mode, receiver, written, m.marks.relocates,
-                                      if params.is_empty() then Unknown else params[0].1),
+                                      if params.is_empty() then Unknown else params[0].1,
+                                      debug_shows(cx, base, chosen, m.name)),
                          if params.is_empty() then Unknown else params[0].1))
 
     // A `@relocates` member may move what a live `ref` stands on, whatever mode its receiver is in.
@@ -2383,8 +2379,19 @@ private pointer_receiver_held(wanted: Type, got: Type) -> Type = wanted match
     Ptr(inner, _, _) -> if pointer_self(*inner, got) then Unknown else got
     _ -> got
 
+// Whether `ty` is what one of the type parameters of the body being read stands for in this instance.
+private stands_for_a_parameter(cx: &Analyzer, ty: Type) -> bool
+    for name in subst_names(cx)
+        val bound = bound_type(cx.subst, name)
+
+        if bound.is_some() && bound.unwrap() == ty then return true
+
+    false
+end stands_for_a_parameter
+
 build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
-                       member: string, relocates: bool = false, wanted: Type = Unknown) -> TExpr = mode match
+                       member: string, relocates: bool = false, wanted: Type = Unknown,
+                       shows: bool = false) -> TExpr = mode match
     // A by-value receiver is a **copy**, made by the caller, so calling one needs the layout exactly
     // as building the value does: without the refusal an opaque type's `self` methods would copy the
     // fields as they stood when the caller was compiled. `*self` and `&self` need no shape.
@@ -2400,7 +2407,19 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
             Enum(_) -> tr
             _ -> auto_deref(cx, tr)
 
-        if !value_layout_known(cx, span, texpr_type(value)) then return bad_expr(span)
+        // **A generic body calling a member of its own type parameter is not another module reaching
+        // into the type**: the instance already holds the value it was handed, the only members a
+        // parameter has are a trait's, and a trait's member is public through the trait. So
+        // `x.debug(out, fmt)` in the library's printing reaches an opaque type's written `Debug`.
+        //
+        // **`Debug`'s `debug` and `debug_string` are reached the same way from anywhere** (`shows`):
+        // every type is `Debug`, an opaque one by the block its module wrote or by the supplied one
+        // that shows its name, and `println(x)` already hands the value to that block — so the member
+        // call does what the printing does. It is the trait's member that is let through, never a
+        // type's own member that happens to be called `debug`.
+        if !shows && !stands_for_a_parameter(cx, texpr_type(value)) &&
+           !value_layout_known(cx, span, texpr_type(value)) then
+            return bad_expr(span)
 
         value
     ByPtr -> pointer_receiver_held(wanted, texpr_type(tr)) match
@@ -3722,13 +3741,12 @@ private no_such_member(cx: &Analyzer, span: Span, rty: Type, name: string) -> TE
                             s"cannot read field '$name' of ${type_show(rty)}${data_pointer_hint(rty, name)}")
 end no_such_member
 
-// `p.nonnull()` -- the pointer as one that is never null: `Some` of the same address, or `None` where
-// it is null. It costs nothing, the `Option[*nonnull T]` being the address alone (`layout.sysl`'s
-// `null_niche`), so it is a retyping. A pointer to a trait is two words, with no niche, and has no
-// such member; `None` hands the call on to the lookup that says so.
-private nonnull_call(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, args: Buf[Expr]) -> Option[TExpr]
+// `f.nonnull()` on a C function pointer -- the pointer as one that is never null: `Some` of the same
+// address, or `None` where it is null. It costs nothing, the `Option[*nonnull extern(…) -> R]` being
+// the address alone (`layout.sysl`'s `null_niche`), so it is a retyping. Any other receiver answers
+// `None`, handing the call on to the lookup that finds the library's block or says there is none.
+private c_fn_nonnull(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, args: Buf[Expr]) -> Option[TExpr]
     val target = held match
-        Ptr(inner, ro, _) -> if is_trait(*inner) then return None else Ptr(inner, ro, true)
         CFn(ps, r, marks) -> CFn(ps, r, with_nonnull(marks, true))
         _ -> return None
 
@@ -3740,7 +3758,7 @@ private nonnull_call(cx: &Analyzer, span: Span, receiver: TExpr, held: Type, arg
 
     opt_args.push(target)
     Some(TExpr(span, TCast(receiver, reinstantiate(cx.an, library_key("Option"), opt_args))))
-end nonnull_call
+end c_fn_nonnull
 
 // `r.into_raw()` -- a counted reference given up as the address of its payload, a `*T` that carries
 // one count of the object away with it (`from_raw` in `sysl.raw` adopts it back). It is asked of the
@@ -3917,8 +3935,20 @@ private method_refusal(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
         if written.is_some() && written.unwrap().text != type_show(rty) then shown = spelled_show(rty, written)
 
     member_missing(cx, kept, span, hinted(cx, rty, s"type '$shown' has no method '$name'" +
-                                         removed_accessor_hint(rty, name) + half_lane_hint(rty, name)))
+                                         removed_accessor_hint(rty, name) + half_lane_hint(rty, name) +
+                                         display_hint(cx, rty, name)))
 end method_refusal
+
+// `to_string` asked of a type with no `Display`: the member is `Display`'s provided one, so the type
+// answers it once it implements `Display`, and its `Debug` form, where it has one, is `debug_string`.
+private display_hint(cx: &Analyzer, rty: Type, name: string) -> string
+    if name != "to_string" then return ""
+
+    val way = " — 'to_string' is the 'Display' form: implement 'Display' for the type"
+
+    if !owns_member(cx, rty, "debug_string") && !debug_by_rule(rty) then return way
+
+    way + ", or write 'debug_string()' for its 'Debug' form"
 
 // `exp` and `tanh` asked of a half-width float vector: they are the lane-wise methods of the `f32` and
 // `f64` vectors, and a half-width lane is widened first, as the built-in lane methods say.
@@ -4110,6 +4140,17 @@ private call_erased(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name:
     erased_call(cx, span, receiver, rty, slot.unwrap().0, slot.unwrap().2, m, args)
 end call_erased
 
+// Whether the member filed as `filed` under `base` is `Debug`'s `debug` or `debug_string`: the two
+// members that show a value, which a by-value receiver of another module's opaque type is handed to.
+// A type's own member of either name came from no trait, so it is not one of them.
+//
+// `written` is the name the member was declared by and `filed` the one it is kept under, which
+// differ where the type's own member of that name sits beside the trait's (`debug_string.2`).
+private debug_shows(cx: &Analyzer, base: string, filed: string, written: string) -> bool
+    if written != "debug" && written != "debug_string" then return false
+
+    cx.an.tables.members.from_trait.get(member_key_of(base, filed)).unwrap_or("") == library_key("Debug")
+
 // The receiver a member filed under `base` is handed. **An object is its own receiver** where the
 // member is a default read with `Self` the object: `self` is the object as it stands, never what it
 // points at, so `*self` is a pointer to where the object is held and `&self` has nothing to be --
@@ -4118,8 +4159,8 @@ end call_erased
 // `wanted` is the `self` parameter the instance's signature resolved, which is what says the kind a
 // `&K self` member takes.
 private receiver_for(cx: &Analyzer, span: Span, base: string, mode: RecvMode, tr: TExpr, member: string,
-                     relocates: bool, wanted: Type) -> TExpr
-    if !is_object_home(base) then return build_receiver(cx, span, mode, tr, member, relocates, wanted)
+                     relocates: bool, wanted: Type, shows: bool = false) -> TExpr
+    if !is_object_home(base) then return build_receiver(cx, span, mode, tr, member, relocates, wanted, shows)
 
     mode match
         ByValue -> tr
@@ -4497,7 +4538,7 @@ end erased_call
 // Nothing where the receiver is not an integer type, or a parameter bounded by `Integer`, so any
 // other type's own `wrap` is left to the member lookup.
 private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Option[TExpr]
-    if !wraps_as_integer(ty) && !integer_type_argument(cx, ty) then return None
+    if !wraps_as_integer(ty) && !requires_integer(cx, ty) && !integer_type_argument(cx, ty) then return None
 
     val shown = type_show(ty)
 
@@ -4511,7 +4552,7 @@ private integer_wrap(cx: &Analyzer, span: Span, ty: Type, args: Buf[Expr]) -> Op
 
     if from == Unknown then return Some(bad_expr(span))
 
-    if !wraps_as_integer(from) && !integer_type_argument(cx, from)
+    if !wraps_as_integer(from) && !requires_integer(cx, from) && !integer_type_argument(cx, from)
         cx.fault(span, s"'$shown.wrap' takes an integer, but the value has type ${type_show(texpr_type(t))}")
         return Some(bad_expr(span))
     end if
@@ -4533,26 +4574,52 @@ private wrapped_then_checked(span: Span, bits: TExpr, ty: Type) -> TExpr = ty ma
         if constraint_of(ty).is_some() then TExpr(span, TConstrainedCheck(inner, ty)) else TExpr(span, TCast(inner, ty))
     _ -> TExpr(span, TCast(bits, ty))
 
-// Whether `ty` is a `new` integer that a generic body is being read again at, as the argument of a
-// parameter -- `self` in `impl[T: Integer] Hash for T` read at `type V = new u32`.
+// Whether `ty` is a subtype of an integer that a generic body is being read again at, as the argument
+// of a parameter -- `self` in `impl[T: Integer] Hash for T` read at `type V = new u32`, `T` in
+// `struct Box[T: Integer]` read at `type Small = int within 0..2`.
 //
 // **The bound already admitted it**: `Integer` is asked at a type's base (`core_traits.sysl`), so a
-// `new u32` is a member, and the body was checked once against the parameter, where `u64.wrap(self)`
-// is an integer read at another width. Read again at the argument, it reads the base's bits as the
-// bound promised, exactly as the body's arithmetic does (`refuses_self_product`). A `new` value
-// written as one, outside a generic, is still refused: its base is reached through `u32(v)`.
+// `new u32` and a `Small` are members, and the body was checked once against the parameter, where
+// `u64.wrap(self)` is an integer read at another width. Read again at the argument, it reads the
+// base's bits as the bound promised, exactly as the body's arithmetic does (`refuses_self_product`).
+// A member the family promised is thereby one every instance has. A subtype written as one, outside
+// a generic, is still refused: its base is reached through `u32(v)`.
 //
 // The same holds of the receiver, `T.wrap(n)` read at `T = V`: the bits are the base's, and every
 // one of them is a `V` where the type **checks nothing** (`checks_nothing`); a `new u8 within 0..<8`
-// holds fewer values than its base's bit patterns, so its wrap is followed by the type's check.
+// or an `int within 0..2` holds fewer values than its base's bit patterns, so its wrap is followed
+// by the type's check.
 private integer_type_argument(cx: &Analyzer, ty: Type) -> bool
-    if !is_derivation(ty) || !wraps_as_integer(underlying(ty)) then return false
+    if !is_subtype(ty) || !wraps_as_integer(underlying(ty)) then return false
 
     for item in cx.subst
         if type_eq(item.ty, ty) then return true
 
     false
 end integer_type_argument
+
+// Whether a type is declared over another: a `within` subtype, a `new` type, a second name.
+private is_subtype(ty: Type) -> bool = ty match
+    Constrained(_) -> true
+    Volatile(inner) -> is_subtype(*inner)
+    _ -> false
+
+// Whether a parameter is an integer at every instantiation through a trait one of its bounds
+// REQUIRES: `[I: Tr]` with `trait Tr: Integer` promises what `[I: Integer]` does.
+private requires_integer(cx: &Analyzer, ty: Type) -> bool = ty match
+    Abstract(_, bounds) ->
+        var keys: Buf[string] = buf()
+
+        for b in bounds
+            push_with_required(cx, b.name, &keys)
+
+        for key in keys
+            val spelling = library_spelling(key)
+
+            if spelling.is_some() && core_closed(spelling.unwrap()) then return true
+
+        false
+    _ -> false
 
 // Whether every bit pattern of a subtype's base is one of its values: no range and no predicate at
 // any link of its chain.
