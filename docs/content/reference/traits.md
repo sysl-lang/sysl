@@ -741,6 +741,29 @@ println(Word("a").join(Word("b")))
 type 'Word' already has a member named 'join' of its own, and 'Join' gives it one with parameters this one could not be told from — a call passing 1 argument would fit both
 ```
 
+**A receiver tells two apart as an argument does.** A method and an associated function of one name
+are never in the same call's reach: a value before the dot hands a receiver and reaches the method,
+the type before the dot hands none and reaches the function. So a trait may give a type a
+receiverless member of a name the type, or the library, already uses as a method — `copy` below is
+`sysl.text.Text`'s method on every string — and a call names which by how it is written:
+
+```sysl
+trait Duplicate
+    copy() -> Self
+
+impl Duplicate for string
+    copy() -> string = "fresh"
+
+fresh[T: Duplicate]() -> T = T.copy()
+
+val f: string = fresh()
+println("ab".copy(), string.copy(), f)
+```
+
+```output
+ab fresh fresh
+```
+
 A default the block leaves alone is refused the same way at the same parameters, and a **property**
 shares its name with no method, being read with no arguments to tell the two apart. A field shares
 its name with no member the program writes — a type's own, or one written in an `impl` block — and

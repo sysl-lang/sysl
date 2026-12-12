@@ -249,7 +249,7 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
     // receiver asks it.
     if !by_bound && (member_at(cx.an, found.0, name).is_some() ||
                      cx.an.tables.members.alts.has(member_key_of(found.0, name)))
-        val chosen = chosen_member(cx, ty, found, name, span, args, via)
+        val chosen = chosen_member(cx, ty, found, name, span, args, via, through_type = true)
 
         if chosen.is_none() then return Some(bad_expr(span))
 
@@ -2760,7 +2760,8 @@ end same_types
 // under it.
 private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mname: string, span: Span,
                       args: Buf[Expr], via: Buf[string] = no_bound_traits(),
-                      provided: bool = false, receiver: Option[TExpr] = None) -> Option[string]
+                      provided: bool = false, receiver: Option[TExpr] = None,
+                      through_type: bool = false) -> Option[string]
     val base = found.0
     val alts = cx.an.tables.members.alts.get(member_key_of(base, mname))
     val subject = type_show(rty)
@@ -2788,7 +2789,8 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
             if tr.is_some() && holds_string(via, tr.unwrap()) then named.push(alts.unwrap()[i])
 
-    val all = if named.is_empty() then alts.unwrap() else named
+    val all = by_receiver(cx, base, if named.is_empty() then alts.unwrap() else named, receiver,
+                          through_type)
 
     // **Scope decides before the arguments do**, because two implementations of one trait differ in
     // their argument lists while two *different traits* may declare one name at one parameter list,
@@ -3090,6 +3092,25 @@ private out_of_scope(cx: &Analyzer, span: Span, base: string, mname: string, can
 
     cx.fault(span, s"$subject has '$mname' from ${conjoin(named)}, and $tail")
 end out_of_scope
+
+// **The spelling of a call is its first argument** (`reference/traits.md § A type's own member and a
+// trait's share a name`): `x.copy()` hands a receiver, `string.copy()` hands none, so a method and an
+// associated function of one name are told apart by it as two overloads are by their arguments. The
+// candidates are narrowed to the kind the spelling reaches -- but only where some candidate is of that
+// kind, so a call that reaches only the other kind keeps the refusal that names it.
+private by_receiver(cx: &Analyzer, base: string, cands: Buf[string], receiver: Option[TExpr],
+                    through_type: bool) -> Buf[string]
+    if receiver.is_none() && !through_type then return cands
+
+    var kept: Buf[string] = buf()
+
+    for item in cands
+        val m = member_at(cx.an, base, item)
+
+        if m.is_some() && m.unwrap().recv_mode().is_some() == receiver.is_some() then kept.push(item)
+
+    if kept.is_empty() then cands else kept
+end by_receiver
 
 // The parameter types one candidate takes a call's arguments at, or nothing where it does not take
 // them: each argument is read at its parameter, as a call of that candidate would read it, and has to
