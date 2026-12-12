@@ -472,10 +472,13 @@ struct Buf[T]
      */
     count -> usize = self.len()
 
+    /** How many elements there are; zero for a buffer that has never been given storage. */
     const len(self) -> usize = self.reading().count
 
+    /** How many elements the storage holds before a push must grow it; zero for a buffer with none. */
     const cap(self) -> usize = self.reading().elems.len
 
+    /** Whether there are no elements. */
     const is_empty(self) -> bool = self.len() == 0
 
     /** The element at `i`, or `None` where there is none -- `i` at or past the length, or negative.
@@ -514,24 +517,36 @@ struct Buf[T]
 
     // Every member that can move the storage or give an element up is `@relocates`, so a live `ref`
     // to an element is refused the call.
+    /** An element added at the end, growing the storage when it is full -- constant time amortized. */
     @inline
     @relocates
     const push(self, v: T) = self.reading().push(v)
 
+    /** Every element of `xs` added at the end, in order, growing the storage once as needed. An empty
+     * slice adds nothing.
+     */
     @relocates
     const extend(self, xs: []const T)
         if is_null(self.core) then unassigned(BufUnassigned)
         self.core.extend(xs)
 
+    /** The last element removed and returned, or `None` where there are none. */
     @relocates
     const pop(self) -> Option[T] = self.reading().pop()
 
+    /** The elements from `n` on given up; a no-op where `n` is at or past `len()`. The storage is
+     * kept.
+     */
     @relocates
     const truncate(self, n: usize) = self.reading().truncate(n)
 
+    /** Every element given up. The storage is kept, so the buffer fills again without reallocating. */
     @relocates
     const clear(self) = self.reading().truncate(0)
 
+    /** `v` put at `i`, everything from there on moved up one. `i` equal to `len()` is a `push`; past
+     * it traps.
+     */
     @relocates
     @track_caller
     const insert(self, i: usize, v: T)
@@ -548,6 +563,43 @@ struct Buf[T]
     const reserve(self, more: usize)
         if is_null(self.core) then unassigned(BufUnassigned)
         self.core.reserve(more)
+
+    /** The buffer made `n` long: grown with copies of `value`, or cut to its first `n` with the rest
+     * given up, exactly as `truncate` gives them up, so a `Drop` element's destructor runs for each one
+     * cut. At `len()` already it does nothing. Rust's `Vec::resize` and C++'s
+     * `vector::resize(n, value)`, and the in-place counterpart of `buf_filled`.
+     *
+     * **Growing costs one reservation and `n - len()` stores**, not the doublings of a `push` loop.
+     * Every new element is a copy of `value` the way `buf_filled`'s are: a counted one is shared.
+     * Shrinking keeps the storage, as `truncate` does.
+     */
+    @relocates
+    const resize(self, n: usize, value: T)
+        val len = self.len()
+
+        if n <= len then
+            self.truncate(n)
+            return
+
+        self.reserve(n - len)
+        for _ in len..<n
+            self.push(value)
+
+    /** `resize`, answering `AllocError` where growing needed storage the heap refused -- the buffer
+     * then holds what it held and `value` is not kept. Shrinking never allocates and never fails.
+     */
+    @relocates
+    try_resize(self, n: usize, value: T) -> Result[unit, AllocError]
+        val len = self.len()
+
+        if n <= len then
+            self.truncate(n)
+            return Ok(())
+
+        self.try_reserve(n - len)?
+        for _ in len..<n
+            self.push(value)
+        Ok(())
 
     /** `push`, answering `AllocError` where the storage had to grow and the heap refused it -- the
      * buffer then holds what it held, and `v` is not kept. A buffer never given storage still traps,
@@ -583,6 +635,9 @@ struct Buf[T]
         if is_null(self.core) then unassigned(BufUnassigned)
         self.core.try_reserve(more)
 
+    /** The element at `i` taken out and returned, everything after it moved down one so the order of
+     * the rest is kept. `i` at or past `len()` traps.
+     */
     @relocates
     @track_caller
     const remove(self, i: usize) -> T
@@ -834,6 +889,30 @@ impl[T: Ord] Buf[T]
 
         slices.sort_stable(self.view_mut(), scratch)
 
+/** The stable orderings that bring their own order, so they ask nothing of the element type. */
+impl[T] Buf[T]
+
+    /** The elements in the order `lt` says, stably -- elements neither of which is `lt` the other keep
+     * the order they had: `slices.sort_stable_by` with its scratch supplied, as `sort_stable` does.
+     * `lt` is a strict "comes before".
+     */
+    const sort_stable_by(self, lt: (T, T) -> bool)
+        if self.len() < 2 then return
+
+        val scratch = self.copy().into_view()
+
+        slices.sort_stable_by(self.view_mut(), scratch, lt)
+
+    /** The elements in order of each one's `key`, stably -- elements whose keys tie keep the order they
+     * had: `slices.sort_stable_by_key` with its scratch supplied.
+     */
+    const sort_stable_by_key[K: Ord](self, key: T -> K)
+        if self.len() < 2 then return
+
+        val scratch = self.copy().into_view()
+
+        slices.sort_stable_by_key(self.view_mut(), scratch, key)
+
 /** A buffer hashes as the sequence it holds, so a `Buf` and the view it compares equal to hash alike. */
 impl[T: Hash] Hash for Buf[T]
     const hash(self) -> u64 = self.view().hash()
@@ -911,6 +990,9 @@ impl[T] FromIter[T] for Buf[T]
                 None -> return out
     end from_iter
 
+/** An empty buffer with no element storage until the first push. `buffer()` is the same under a longer
+ * name, and `buf_with_capacity` reserves room up front.
+ */
 const buf[T]() -> Buf[T] = Buf(BufCore([], 0))
 
 /** `Buffer[T]` is `Buf[T]` under its longer name: the same type, so the two are written
@@ -1045,11 +1127,15 @@ private try_core[T](core: BufCore[T]) -> Result[&BufCore[T], AllocError] = try_h
 struct ByteSink
     bytes: &Buf[u8]
 
-    // What was written so far, a view of the sink's storage. It only reads, so it takes the view
-    // itself rather than through `into_view()` -- that member gives its receiver up and is
-    // `@relocates`, which would refuse a `ref` into any `Buf[u8]` across every call reaching `text`.
+    /** What was written so far, a view of the sink's storage. It only reads, so it takes the view
+     * itself rather than through `into_view()` -- that member gives its receiver up and is
+     * `@relocates`, which would refuse a `ref` into any `Buf[u8]` across every call reaching `text`.
+     */
     text(self) -> []u8 = self.bytes.reading().view()
 
+/** A `ByteSink` over a fresh empty buffer; what is written to it is gathered and read back with
+ * `text`.
+ */
 byte_sink() -> ByteSink = ByteSink(buf())
 
 /** A sink shows as how many bytes it holds, `ByteSink(len: 3)`, rather than as the bytes: they are

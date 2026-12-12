@@ -2684,6 +2684,29 @@ println(check(4), check(9))
 at the limit other
 ```
 
+The refusal is for a `val` the file asked to see: one its own module declares, or one it imported —
+by name, through a wildcard it wrote, or as a qualified path. A `val` of the standard module that the
+file sees **only through the auto-import** every file gets is no such thing, and a bare name there
+binds, shadowing it for the arm — a user's name beats a library's. The standard module declares
+`val sink`, and a program binds that spelling like any other:
+
+```sysl
+parse(n: int) -> Result[int, string] = if n > 0 then Ok(n * 2) else Err("negative")
+
+for n in [4, -1]
+    parse(n) match
+        Ok(sink) -> println(sink)
+        Err(why) -> println(why)
+```
+
+```output
+8
+negative
+```
+
+Importing it — `import sysl.sink`, or `import sysl.*` written in the file — makes it a `val` the file
+named, and the bare pattern is refused again.
+
 The rest of what a module-level `val` may hold — read-only at every depth, and the `[]const T` a
 slice of one yields — is on [declarations](/reference/declarations/#a-module-member-takes-its-type-as-a-local-does).
 
