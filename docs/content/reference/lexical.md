@@ -755,6 +755,7 @@ private extern "__errno_location" errno_location() -> *i32
 | `__TIME__` | `string` | build time, `hh:mm:ss` (UTC) |
 | `__NAME__` | `string` | the `name` in the `sysl.hocon` of the package the file belongs to — as a default, the caller's |
 | `__VERSION__` | `string` | the `version` in the `sysl.hocon` of the package the file belongs to — as a default, the caller's |
+| `__TARGET__` | `string` | the name of the target the build is for, as `--target` takes it — the host's own name where none was given |
 | `__CALLER__` | `*u8` | where the enclosing function was called from, as a NUL-terminated `file:line:column` — see [`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line) |
 
 `__LINE__` and `__COLUMN__` are ordinary integer literals, so each takes the type its context asks
@@ -787,6 +788,42 @@ no function called, it is `null`, as it is in a build with `bounds_locations = f
 
 `__DATE__` and `__TIME__` make a build non-reproducible, as C's do. They suit a firmware build stamp
 and are best avoided otherwise.
+
+### `__TARGET__` is the target's name
+
+**`__TARGET__` is the name of the target the program is being compiled for** — the word `--target`
+takes (`thumb-freestanding`, `riscv64-linux`), and the host's own name where the build named none.
+It is one fact about the whole compilation, so it is the same in every file, and the same written as
+a default argument as written at the call.
+
+```sysl
+println(__TARGET__.len > 0)
+
+const HERE = __TARGET__
+
+println(HERE == __TARGET__)
+```
+
+```output
+true
+true
+```
+
+**It is a constant, so it folds**: an `if const` may choose on it, and a `compile_error` may quote
+it — which is how a library says which target it refused:
+
+```sysl target=thumb-freestanding
+if const __TARGET__ != "aarch64-linux"
+    compile_error(s"this driver is written for aarch64-linux, and the build is for ${__TARGET__}")
+```
+
+```error
+this driver is written for aarch64-linux, and the build is for thumb-freestanding
+```
+
+It is finer than `#if`'s processor and system words: two targets may share both and differ in their
+floating-point unit, and only the name tells them apart. The library has it as
+[`sysl.target_name`](/library/core/#which-machine-the-program-was-compiled-for), beside `cpu_name`.
 
 ### `__VERSION__` is the package's version
 
