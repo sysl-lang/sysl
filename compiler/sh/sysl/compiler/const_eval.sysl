@@ -1957,7 +1957,6 @@ private eval_rest(r: &EvRun, e: TExpr) -> Flow
         TStrLit(s) -> EvGave(ConstStr(s))
         TEmbed(file, bytes, align) -> embedded_bytes(r, e, file, bytes, align)
         TStr(arg) -> rendered(r, e.span, arg)
-        TRender(value, method, spec, slot) -> render(r, e.span, value, method, spec, slot)
         TVCall(receiver, slot, args, _, results) -> dispatched(r, e.span, receiver, slot, args, results)
         TErase(operand, vtable, _) -> erased(r, operand, vtable)
         TTypeId(receiver, _) -> erased_identity(r, receiver)
@@ -3330,55 +3329,6 @@ private quad_arg(vals: Buf[Const], i: usize) -> f128 = vals[i] match
     _ -> f128.from_bits(0)
 
 // -- a value rendered through its `Display` --------------------------------------------------------
-
-// `str(v)`, and a hole, over a value whose type supplies its own rendering: the `display` it names
-// runs here with a writer of the evaluation's own, a growable buffer as the program's is, and what
-// lands in it becomes the string. Through a trait object the `display` is chosen at run time.
-@noinline
-private render(r: &EvRun, at: Span, value: TExpr, method: string, spec: TExpr, slot: Option[int]) -> Flow
-    val held = eval_value(r, value) match
-        Ok(v) -> v
-        Err(f) -> return f
-
-    // Through a trait object, the method is the one its table holds in the slot, handed the value
-    // the way that method takes it.
-    val (shown, routine) = if slot.is_none() then (held, method) else
-        held match
-            ConstErased(name, data) -> vtable_named(r, name) match
-                Some(vt) ->
-                    val target = vt.slots[usize(slot.unwrap())]
-
-                    target.recv match
-                        ByValue -> *data match
-                            ConstPtr(cells, i, _, _) -> (cells[i], target.target)
-                            other -> return through_unowned(r, value.span, other)
-                        _ -> (*data, target.target)
-                None -> return refuse_form(r, at, s"the table '$name', which this compilation does not have")
-            other -> return through_unowned(r, value.span, other)
-
-    val fmt = eval_value(r, spec) match
-        Ok(v) -> v
-        Err(f) -> return f
-
-    val k = r.writers.len()
-
-    r.writers.push(byte_sink())
-
-    var vals: Buf[Const] = buf()
-
-    vals.push(shown)
-    vals.push(ConstWriter(int(k)))
-    vals.push(fmt)
-
-    val flow = run_call(r, at, routine, vals)
-    val sink = r.writers[k]
-
-    r.writers.truncate(k)
-
-    flow match
-        EvStop -> EvStop
-        _ -> built(r, at, from_utf8_unchecked(sink.text()))
-end render
 
 // A call through the writer a rendering was handed: `write` appends the bytes, and `failed` is false,
 // since a buffer that grows has nothing to fail at. Any other trait object is not made while

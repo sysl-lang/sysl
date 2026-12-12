@@ -8,9 +8,9 @@ import sysl.process.capture
 import sysl.text.Search
 
 // `x.to_string()` and `x.debug_string()` on the 0.5 line: every value answers both, by the compiler,
-// wherever its type has no member of that name -- the string `str(x)` and `debug(x)` give, through
-// the same code (`member_call.sysl`'s `rendered_member`, `expr_call.sysl`'s `str_of`,
-// `special.sysl`'s `debug_of`). A type's own `to_string` wins. `str(x)`, `debug(x)` and the free
+// wherever its type has no member of that name -- the string `s"${x}"` and `f"${x}%?"` give, through
+// the library's `` `to string` `` and `` `debug string` `` (`member_call.sysl`'s `rendered_member`,
+// `special.sysl`'s `rendered_by_library`). A type's own `to_string` wins. `str(x)`, `debug(x)` and the free
 // `to_string` functions of the library's number types are unchanged.
 
 private var tsb_library_cache: Buf[Program] = buf()
@@ -90,9 +90,35 @@ end tsb_analyzed
 // The LLVM text of one function, lowered the way the driver lowers it -- beside the library, checked
 // and pruned.
 private tsb_lowered(text: string, symbol: string) -> string
+    val ir = tsb_module(text) match
+        Ok(m) -> m
+        Err(why) -> return why
+
+    for item in func_texts(ir)
+        if item.0 == symbol || item.0 == root_symbol(symbol) then return item.1
+
+    s"no definition of '$symbol'"
+end tsb_lowered
+
+// The `define` lines of the whole lowered module whose symbol mentions `part`, one per line.
+private tsb_defines(text: string, part: string) -> string
+    val ir = tsb_module(text) match
+        Ok(m) -> m
+        Err(why) -> return why
+
+    var found = ""
+
+    for item in func_texts(ir)
+        if item.0.contains(part) then found = found + item.0 + "\n"
+
+    found
+end tsb_defines
+
+// The LLVM text of the whole module, or what refused it.
+private tsb_module(text: string) -> Result[string, string]
     val parsed = parse(source_of("test.sysl", text))
 
-    if !parsed.ok() then return parsed.report.at(0).message
+    if !parsed.ok() then return Err(parsed.report.at(0).message)
 
     var units: Buf[Program] = buf()
 
@@ -103,7 +129,7 @@ private tsb_lowered(text: string, symbol: string) -> string
 
     val done = analyze_bodies(units, host_target())
 
-    if !done.reported.is_empty() then return done.reported[0].diag.message
+    if !done.reported.is_empty() then return Err(done.reported[0].diag.message)
 
     val whole = program_of(done, done.main_module)
     var own: Buf[string] = buf()
@@ -113,11 +139,8 @@ private tsb_lowered(text: string, symbol: string) -> string
     val promotions = post_analysis_checks(done.an, whole, own)
     val lowered = codegen_with_gaps(prune(strip_tests(whole), own), host_target(), promotions)
 
-    for item in func_texts(ir_print_module(lowered.0))
-        if item.0 == symbol || item.0 == root_symbol(symbol) then return item.1
-
-    s"no definition of '$symbol'"
-end tsb_lowered
+    Ok(ir_print_module(lowered.0))
+end tsb_module
 
 private tsb_types() -> string =
     "struct P\n    x: int\n    y: int\n\n" +
@@ -205,10 +228,12 @@ tsb_debug_string()
                "val n: &Q = Q(5)\nval w: weak Q = n\n" +
                "println(\"s\".debug_string(), 'c'.debug_string(), P(1, 2).debug_string(), n.debug_string())\n" +
                "println(H(1).debug_string(), w.debug_string(), 42.debug_string())\n" +
-               "println(P(1, 2).debug_string() == debug(P(1, 2)), \"s\".debug_string() == debug(\"s\"))\n"
+               "println(P(1, 2).debug_string() == debug(P(1, 2)), \"s\".debug_string() == debug(\"s\"))\n" +
+               "println(P(1, 2).debug_string() == f\"${P(1, 2)}%?\", n.debug_string() == f\"${n}%?\", " +
+               "w.debug_string() == f\"${w}%?\", 2.5.debug_string() == f\"${2.5}%?\")\n"
 
     assert_eq(tsb_ran(text),
-              "\"s\" 'c' P(x: 1, y: 2) Q(a: 5)\n<H> weak(…) 42\ntrue true\n")
+              "\"s\" 'c' P(x: 1, y: 2) Q(a: 5)\n<H> weak(…) 42\ntrue true\ntrue true true true\n")
 end tsb_debug_string
 
 @test("a type's own to_string and debug_string win over the ones every value has")
@@ -236,23 +261,26 @@ tsb_str_still_works()
                       "println(to_string(b), b.to_string(), to_string(b) == b.to_string())\n"),
               "-12345 -12345 true\n")
 
-// Kept as IR text: a differential of two spellings, pinning no text of its own, so a change cannot stale it.
-@test("x.to_string() lowers to exactly the code x.to_string() does")
+// Kept as IR text: a differential of two spellings, pinning no text of its own, so a change cannot
+// stale it. Each program's `format_hole` instantiations are listed: `x.debug_string()` is the
+// library's `` `debug string`[T] ``, whose body is `format_hole["?", T]`, the very call `f"${x}%?"`'s
+// `hole_spec` makes -- so the two must define the same ones, at the same specifier and type.
+@test("x.debug_string() and f\"${x}%?\" reach the same library format_hole")
 tsb_same_code()
     if !tsb_ready() then return
 
-    val member = tsb_lowered(tsb_types() +
-                             "f(i: int, r: real, p: P, q: Q, c: Color, o: Option[int]) -> string = " +
-                             "i.to_string() + r.to_string() + p.to_string() + q.to_string() + " +
-                             "q.debug_string() + c.to_string() + o.to_string()\n" +
-                             "main() = prints(f(1, 1.5, P(1, 2), Q(3), Color.Red, Some(2)))\n", "f")
-    val form = tsb_lowered(tsb_types() +
-                           "f(i: int, r: real, p: P, q: Q, c: Color, o: Option[int]) -> string = " +
-                           "i.to_string() + r.to_string() + p.to_string() + q.to_string() + f\"${q}%?\" + c.to_string() + o.to_string()\n" +
-                           "main() = prints(f(1, 1.5, P(1, 2), Q(3), Color.Red, Some(2)))\n", "f")
+    val tys = ["Q", "P", "int", "string", "Color", "Option[int]"]
+    val args = ["Q(3)", "P(1, 2)", "7", "\"s\"", "Color.Red", "Some(2)"]
 
-    assert(member.starts_with("define "), member)
-    assert_eq(member, form)
+    for i in 0..<tys.len
+        val head = tsb_types() + "g(q: " + tys[i] + ") -> string = "
+        val tail = "\nmain() = prints(g(" + args[i] + "))\n"
+        val member = tsb_defines(head + "q.debug_string()" + tail, "format_hole")
+        val form = tsb_defines(head + "f\"${q}%?\"" + tail, "format_hole")
+
+        assert(member.contains("format_hole"), tys[i] + ": " + member)
+        assert_eq(member, form)
+    end for
 end tsb_same_code
 
 @test("to_string on a parameter with no bound is refused as str is, naming the bound it needs")
@@ -260,9 +288,38 @@ tsb_unbound_parameter()
     if !tsb_ready() then return
 
     assert_eq(tsb_analyzed("f[T](t: T) -> string = t.to_string()\n").0, "'to_string' needs 'T: Display'")
-    assert_eq(tsb_analyzed("f[T](t: T) -> string = t.to_string()\n").0, "'to_string' needs 'T: Display'")
+    // Read through a reference, the parameter is still the one asked.
+    assert_eq(tsb_analyzed("f[T](t: &T) -> string = t.to_string()\n").0, "'to_string' needs 'T: Display'")
     assert_eq(tsb_analyzed("f[T](t: T) -> string = t.debug_string()\n").0,
               "'debug' needs 'T: Debug'")
+    assert_eq(tsb_analyzed("f[T](t: &T) -> string = t.debug_string()\n").0,
+              "'debug' needs 'T: Debug'")
+    // An instantiation of a refused body raises nothing more: the bound is asked once, of the body.
+    assert_eq(tsb_analyzed("f[T](t: T) -> string = t.to_string()\n\nval s = f(1)\n").0,
+              "'to_string' needs 'T: Display'")
+
+@test("to_string on a parameter bounded by Display, by a trait over it, or by Debug is accepted and runs")
+tsb_bounded_parameter()
+    if !tsb_ready() then return
+
+    val bounds = "trait Shown: Display\n    tag(self) -> int\n\n" +
+                 "impl Shown for int\n    tag(self) -> int = 1\n\n"
+
+    assert_eq(tsb_analyzed("f[T: Display](t: T) -> string = t.to_string()\n").0, "")
+    assert_eq(tsb_analyzed(bounds + "f[T: Shown](t: T) -> string = t.to_string()\n").0, "")
+    assert_eq(tsb_analyzed("f[T: Debug](t: T) -> string = t.to_string()\n").0, "")
+    assert_eq(tsb_analyzed("f[T: Debug](t: T) -> string = t.debug_string()\n").0, "")
+    assert_eq(tsb_analyzed("f[T: Display](t: &T) -> string = t.to_string()\n").0, "")
+    // Display promises no Debug, so a parameter bounded by it alone is still asked for one.
+    assert_eq(tsb_analyzed(bounds + "f[T: Shown](t: T) -> string = t.debug_string()\n").0,
+              "'debug' needs 'T: Debug'")
+    assert_eq(tsb_ran(tsb_types() + bounds +
+                      "f[T: Shown](t: T) -> string = t.to_string() + t.to_string()\n\n" +
+                      "g[T: Display](t: &T) -> string = t.to_string() + t.to_string()\n\n" +
+                      "h[T: Debug](t: T) -> string = t.to_string() + \"|\" + t.debug_string()\n\n" +
+                      "val p: &P = P(1, 2)\n" +
+                      "println(f(42), g(p), h(\"q\"), h(Q(3)))\n"),
+              "4242 <1,2><1,2> q|\"q\" Q(a: 3)|Q(a: 3)\n")
 
 @test("to_string and debug_string take no arguments and no type arguments")
 tsb_takes_nothing()
