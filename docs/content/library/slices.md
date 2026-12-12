@@ -757,6 +757,53 @@ asks for what the type wants rather than repeating a number.
 aligned already, which is what makes a missing call so easy to ship: it works until the day the
 storage does not start on a boundary.
 
-**`alignment` must be a power of two and nothing checks it.** The arithmetic is a mask, and a mask
-means something only for a power of two — any other value quietly answers an address that is aligned
-to nothing. It is the caller's to get right, exactly as it is in C.
+**`alignment` must be a power of two, and a debug build traps on one that is not.** The arithmetic
+is a mask, and a mask means something only for a power of two — in a release build any other value
+quietly answers an address that is aligned to nothing, exactly as it would in C.
+
+```sysl
+import sysl.slices.align_up
+
+var storage: [16]u8 = [0; 16]
+
+println(usize(align_up(&storage[0], 3)))
+```
+
+```output panic
+panic: align_up: the alignment must be a power of two (main.sysl:5)
+```
+
+The panic names the caller's line, not the library's.
+
+### Aligning an offset
+
+The same two take an integer of any width, for an offset rather than an address — a field's place in
+a layout, a section's start in an image, a length rounded up to a block. They are one overload set
+with the pointer forms, so the one import brings both, and the alignment is the value's own type:
+
+```sysl
+import sysl.slices.{align_up, is_aligned}
+
+println(align_up(13u64, 8), align_up(16u64, 8), align_up(0u64, 8))
+println(align_up(u8(13), 4), align_up(u12(4000), 64))
+println(is_aligned(4096u32, 4096), is_aligned(13u32, 8))
+```
+
+```output
+16 16 0
+16 4032
+true false
+```
+
+The alignment must be a power of two here too, and a debug build traps on one that is not. **An
+answer past the top of the type traps in a debug build**, because the sum the mask is applied to is
+ordinary checked `+`; a release build wraps, so `align_up(u8(250), 8)` is `0` there.
+
+```sysl
+import sysl.slices.align_up
+
+println(align_up(u8(250), 8))
+```
+
+```output trap
+```

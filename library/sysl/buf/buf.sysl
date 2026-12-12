@@ -564,6 +564,43 @@ struct Buf[T]
         if is_null(self.core) then unassigned(BufUnassigned)
         self.core.reserve(more)
 
+    /** The buffer made `n` long: grown with copies of `value`, or cut to its first `n` with the rest
+     * given up, exactly as `truncate` gives them up, so a `Drop` element's destructor runs for each one
+     * cut. At `len()` already it does nothing. Rust's `Vec::resize` and C++'s
+     * `vector::resize(n, value)`, and the in-place counterpart of `buf_filled`.
+     *
+     * **Growing costs one reservation and `n - len()` stores**, not the doublings of a `push` loop.
+     * Every new element is a copy of `value` the way `buf_filled`'s are: a counted one is shared.
+     * Shrinking keeps the storage, as `truncate` does.
+     */
+    @relocates
+    const resize(self, n: usize, value: T)
+        val len = self.len()
+
+        if n <= len then
+            self.truncate(n)
+            return
+
+        self.reserve(n - len)
+        for _ in len..<n
+            self.push(value)
+
+    /** `resize`, answering `AllocError` where growing needed storage the heap refused -- the buffer
+     * then holds what it held and `value` is not kept. Shrinking never allocates and never fails.
+     */
+    @relocates
+    try_resize(self, n: usize, value: T) -> Result[unit, AllocError]
+        val len = self.len()
+
+        if n <= len then
+            self.truncate(n)
+            return Ok(())
+
+        self.try_reserve(n - len)?
+        for _ in len..<n
+            self.push(value)
+        Ok(())
+
     /** `push`, answering `AllocError` where the storage had to grow and the heap refused it -- the
      * buffer then holds what it held, and `v` is not kept. A buffer never given storage still traps,
      * as `push` does: that is a mistake in the program, not a refusal.
@@ -851,6 +888,30 @@ impl[T: Ord] Buf[T]
         val scratch = self.copy().into_view()
 
         slices.sort_stable(self.view_mut(), scratch)
+
+/** The stable orderings that bring their own order, so they ask nothing of the element type. */
+impl[T] Buf[T]
+
+    /** The elements in the order `lt` says, stably -- elements neither of which is `lt` the other keep
+     * the order they had: `slices.sort_stable_by` with its scratch supplied, as `sort_stable` does.
+     * `lt` is a strict "comes before".
+     */
+    const sort_stable_by(self, lt: (T, T) -> bool)
+        if self.len() < 2 then return
+
+        val scratch = self.copy().into_view()
+
+        slices.sort_stable_by(self.view_mut(), scratch, lt)
+
+    /** The elements in order of each one's `key`, stably -- elements whose keys tie keep the order they
+     * had: `slices.sort_stable_by_key` with its scratch supplied.
+     */
+    const sort_stable_by_key[K: Ord](self, key: T -> K)
+        if self.len() < 2 then return
+
+        val scratch = self.copy().into_view()
+
+        slices.sort_stable_by_key(self.view_mut(), scratch, key)
 
 /** A buffer hashes as the sequence it holds, so a `Buf` and the view it compares equal to hash alike. */
 impl[T: Hash] Hash for Buf[T]

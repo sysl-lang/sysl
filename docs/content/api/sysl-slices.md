@@ -28,7 +28,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`align_up`](#align_up-1) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
 
 ## Constants
 
@@ -66,9 +66,30 @@ spells it rather than repeating a number the C header already knows.
 on storage that happens to be aligned already -- the common case on a 64-bit machine, and the one
 that hides a missing call until the day it does not.
 
-**`alignment` must be a power of two and nothing checks it.** The mask this is computed with means
-something only for a power of two; any other value silently answers an address that is not aligned
-to anything. It is the caller's to get right, exactly as it is in C.
+**`alignment` must be a power of two, and a debug build traps on one that is not.** The mask this
+is computed with means something only for a power of two; any other value answers an address that
+is not aligned to anything, which is what a release build does, exactly as C would. Zero is not a
+power of two.
+
+### `align_up`
+
+```sysl
+align_up[T: Integer + Bits + BitAnd + Not](x: T, alignment: T) -> T
+```
+
+The first multiple of `alignment` at or above `x`: `align_up(13u64, 8)` is `16`.
+
+**The integer form of the pointer `align_up` above**, for an offset rather than an address -- a
+field's place in a layout being computed, a section's start in an image being written, a length
+rounded up to a block. It is one overload set with the pointer form, so one import brings both, and
+the argument says which is meant. `alignment` is the value's own type, so a literal takes it.
+
+**`alignment` must be a power of two, and a debug build traps on one that is not**, as the pointer
+form does. **An answer past the top of `T` traps in a debug build** -- the sum the mask is applied to
+is ordinary checked `+` -- and wraps in a release one, where `align_up(u8(250), 8)` would be `0`.
+A value already aligned is answered unchanged, `0` included.
+
+Meant for the unsigned widths; at a signed one a non-negative value answers the same way.
 
 ### `as_mut_ptr`
 
@@ -342,6 +363,17 @@ The question `align_up` answers by construction, asked on its own -- for an asse
 raw layer, or to find out whether over-sizing the storage was needed at all. **A power of two is
 assumed here too**, though this one is a remainder rather than a mask, so a value that is not one
 answers a real question about divisibility rather than nonsense.
+
+### `is_aligned`
+
+```sysl
+is_aligned[T: Integer](x: T, alignment: T) -> bool
+```
+
+Whether `x` is already a multiple of `alignment` -- the integer form's question, asked on its own.
+
+A remainder like the pointer form, so it answers a real divisibility question at any non-zero
+`alignment`; a zero one traps, as `%` does.
 
 ### `is_partitioned`
 
