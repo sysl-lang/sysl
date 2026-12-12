@@ -45,12 +45,14 @@ import sysl.time.monotonic
 
 // One step of a path: a field (`.3`, or `.Some:0` for a variant's), the pointee or the element a view
 // reaches (`*`), an element of an array held in place (`[]`), or somewhere at or below here (`~`); with
-// the struct or enum the step lands on, which is what a path is cut at. `id` names the pair `s`, `n`
-// in the analysis's step table (`step`), so a path is compared and looked up by integers.
+// the struct or enum the step lands on, which is what a path is cut at. `rec` names the recursion the
+// struct or enum it lands on takes part in (`rec_of`), or is 0 where it takes part in none. `id` names
+// the step in the analysis's step table (`step`), so a path is compared and looked up by integers.
 struct FStep
     s: string
     n: string
     id: u32
+    rec: u32
 
 // What a value may be made of: `root` along `path`, sitting at `off` within the value. A root is a
 // parameter's value (`p<i>`), the address of a local's storage (`l:<name>`), a heap object made in
@@ -116,6 +118,11 @@ struct Fpa
 
     // How many applications of a summary were answered from the last one (`apply`).
     reapplied: int
+
+    // **The recursions among types** (`rec_of`): each type shown, with the number of the cycle of
+    // types it takes part in (0 for none), and the types of each such cycle.
+    recs: Map[string, u32]
+    rec_members: Map[u32, Buf[Type]]
 
     // The analysis, which is alive for as long as anything asks this one a question.
     an(self) -> &Analysis = self.owner.get().unwrap()
@@ -191,12 +198,12 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
         if !index.has(funcs[i].name) then index.put(funcs[i].name, i)
 
     // One box every walk shares, so the walk counter a cell's `read` is stamped with is one count.
-    val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0)
+    val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0, map(), map())
 
     // The steps every walk takes, first, so the constants below name them.
-    step_in(fx, "~", "")
-    step_in(fx, "*", "")
-    step_in(fx, "[]", "")
+    step_in(fx, "~", "", 0)
+    step_in(fx, "*", "", 0)
+    step_in(fx, "[]", "", 0)
     var callees: Buf[Buf[usize]] = buf()
     var callers: Buf[Buf[usize]] = buf()
 
@@ -778,24 +785,29 @@ private val ELEM: u32 = 3
 private val PLACE_ANSWER: usize = 254
 private val PLACE_STORE: usize = 255
 
-private tilde_step() -> FStep = FStep("~", "", TILDE)
-private star_step() -> FStep = FStep("*", "", STAR)
-private elem_step() -> FStep = FStep("[]", "", ELEM)
+private tilde_step() -> FStep = FStep("~", "", TILDE, 0)
+private star_step() -> FStep = FStep("*", "", STAR, 0)
+private elem_step() -> FStep = FStep("[]", "", ELEM, 0)
 
-// The step `s` landing on `n`, by its id in the step table.
-private step_in(fx: &Fpa, s: string, n: string) -> FStep
-    val k = s + "@" + n
+// The step `s` landing on `n`, in the recursion `rec`, by its id in the step table.
+private step_in(fx: &Fpa, s: string, n: string, rec: u32) -> FStep
+    val k = if rec == 0 then s + "@" + n else s"$s@$n@$rec"
 
     fx.steps.get(k) match
-        Some(id) -> FStep(s, n, id)
+        Some(id) -> FStep(s, n, id, rec)
         None ->
             val id = u32(fx.steps.len() + 1)
 
             fx.steps.put(k, id)
-            FStep(s, n, id)
+            FStep(s, n, id, rec)
 end step_in
 
-private step(fb: &FBody, s: string, n: string) -> FStep = step_in(fb.fx(), s, n)
+private step(fb: &FBody, s: string, n: string) -> FStep = step_in(fb.fx(), s, n, 0)
+
+// The step `s` onto a value of type `landed`, named `n`: in the recursion `landed` takes part in, where
+// it is a struct or an enum that does (`rec_of`).
+private typed_step(fb: &FBody, s: string, n: string, landed: Type) -> FStep =
+    step_in(fb.fx(), s, n, if n == "" then 0 else named_rec(fb.fx(), landed))
 
 // The path one step below the path `parent`, by id.
 private path_child(fx: &Fpa, parent: u32, st: FStep) -> u32
@@ -879,7 +891,7 @@ private cut_offset(off: Buf[FStep]) -> Buf[FStep]
 
         if key != ""
             for j in 0..<i
-                if cut_key(off[j].n) == key
+                if cut_key(off[j].n) == key || (st.rec != 0 && off[j].rec == st.rec)
                     var cut: Buf[FStep] = buf()
 
                     for k in 0..<j + 1
@@ -938,6 +950,13 @@ end tail
 // tuple parts, raw pointers, views -- and a box's whole interior is one heap cell, so `p0.*` into a box
 // stands for every field of it at every depth, and keeping the box keeps everything inside it. A path
 // ending in `~` stands for everything below it too.
+//
+// **A path also stops at the second struct or enum of one recursion** (`rec_of`): `Rel` holding `Expr`
+// holding `Rel` again through a box is one cycle of types, and a step landing on any struct or enum of
+// it after the path already landed on one goes back to that first landing. Cut only by name, a path
+// through several types that hold each other may visit each once in any order, and the paths through
+// a dozen such types are numbered in the hundreds of thousands; cut by recursion they are numbered by
+// the cycles crossed. A type in no cycle is cut by its name alone, as before.
 private extend(p: Buf[FStep], st: FStep) -> Buf[FStep]
     if ends_whole(p) then return p
 
@@ -948,6 +967,7 @@ private extend(p: Buf[FStep], st: FStep) -> Buf[FStep]
         out.push(item)
 
         if key != "" && cut_key(item.n) == key then return out
+        if st.rec != 0 && item.rec == st.rec then return out
 
     out.push(st)
     out
@@ -1119,8 +1139,13 @@ private placed(fb: &FBody, v: Buf[FAtom], at: Buf[FStep]) -> Buf[FAtom]
     out
 end placed
 
-private placed_step(fb: &FBody, v: Buf[FAtom], s: string, n: string) -> Buf[FAtom] =
-    if v.is_empty() then v else placed(fb, v, one_step(step(fb, s, n)))
+// The same atoms, sitting at the field `s` of a value, which holds a `t` there.
+private placed_step(fb: &FBody, v: Buf[FAtom], s: string, t: Type) -> Buf[FAtom] =
+    if v.is_empty() then v else placed(fb, v, one_step(typed_step(fb, s, field_nominal(t), t)))
+
+// The same atoms, sitting at an element of an array.
+private placed_elem(fb: &FBody, v: Buf[FAtom]) -> Buf[FAtom] =
+    if v.is_empty() then v else placed(fb, v, one_step(step(fb, "[]", "")))
 
 // Somewhere inside a value: what a call no body answers for may hand back.
 private anywhere_in(fb: &FBody, v: Buf[FAtom]) -> Buf[FAtom]
@@ -1234,7 +1259,7 @@ private deref_step(fb: &FBody, t: Type) -> FStep = t match
     Ref(inner, _, _) -> step(fb, "*", "&" + nominal(*inner))
     Weak(inner) -> step(fb, "*", "&" + nominal(*inner))
     _ -> pointee_of(t) match
-        Some(inner) -> step(fb, "*", nominal(inner))
+        Some(inner) -> typed_step(fb, "*", nominal(inner), inner)
         None -> step(fb, "*", "")
 
 // Whether a value of this type can hold an address: what a body passes around that is followed at all.
@@ -1529,6 +1554,11 @@ private types_along(fx: &Fpa, root: Type, path: Buf[FStep]) -> Option[Buf[Type]]
             named_in(fx, key, from.unwrap(), &next)
 
             if st.s == "*" && key.starts_with("&") then named_in(fx, without_box_mark(key), from.unwrap(), &next)
+
+            // A landing on a struct or enum of a recursion may stand for one on any of them (`extend`).
+            if st.rec != 0
+                for t in fx.rec_members.get(st.rec).unwrap_or(buf())
+                    next.push(t)
         end if
 
         if next.is_empty() then return None
@@ -1630,6 +1660,126 @@ private named_in(fx: &Fpa, key: string, from: Map[string, bool], out: *Buf[Type]
                 if from.has(t.1) then out.push(t.0)
         None -> ()
 end named_in
+
+// The recursion a struct or enum a step lands on takes part in (`rec_of`); 0 for any other type.
+private named_rec(fx: &Fpa, t: Type) -> u32 = t match
+    Struct(_) -> rec_of(fx, t)
+    Enum(_) -> rec_of(fx, t)
+    _ -> 0
+
+// The types a value of `t` holds or points at, one step away: what a cycle of types is a cycle of.
+private type_succs(t: Type) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    t match
+        Ptr(inner, _, _) -> out.push(*inner)
+        Slice(elem, _) -> out.push(*elem)
+        Ref(inner, _, _) -> out.push(*inner)
+        Weak(inner) -> out.push(*inner)
+        Volatile(inner) -> out.push(*inner)
+        Array(_, elem, _) -> out.push(*elem)
+        Vector(_, elem, _) -> out.push(*elem)
+        Pack(elems) ->
+            for x in elems
+                out.push(x)
+        Struct(d) ->
+            for item in d.fields
+                out.push(item.1)
+        Results(d) ->
+            for item in d.fields
+                out.push(item.1)
+        Enum(d) ->
+            for v in d.variants
+                for item in v.fields
+                    out.push(item.1)
+        Constrained(d) -> out.push(d.base)
+        _ -> ()
+
+    out
+end type_succs
+
+// Tarjan's walk over the types: each type's visit number and the lowest one it reaches back to, and
+// the types visited but not yet placed in a cycle.
+struct RecWalk
+    index: Map[string, int]
+    low: Map[string, int]
+    on: Map[string, bool]
+    stack: Buf[(string, Type)]
+    next: int
+
+// **The cycle of types `t` takes part in**: the strongly connected component of the graph whose edges
+// go from a type to every type it holds or points at -- through boxes too, since a box's interior is
+// reached by a raw pointer inside a `Buf` -- numbered from 1, or 0 where `t` is in no cycle. Each type
+// in exact form, so `Option[Expr]` inside `Expr` takes part in `Expr`'s recursion and `Option[Field]`
+// beside it does not.
+private rec_of(fx: &Fpa, t: Type) -> u32
+    val key = type_show(t)
+
+    fx.recs.get(key) match
+        Some(r) -> return r
+        None -> ()
+
+    var w = RecWalk(map(), map(), map(), buf(), 0)
+
+    rec_visit(fx, &w, t, key)
+    fx.recs.get(key).unwrap_or(0)
+end rec_of
+
+private rec_visit(fx: &Fpa, w: *RecWalk, t: Type, key: string)
+    val mine = w.next
+
+    w.next += 1
+    w.index.put(key, mine)
+    w.low.put(key, mine)
+    w.on.put(key, true)
+    w.stack.push((key, t))
+
+    for s in type_succs(t)
+        val sk = type_show(s)
+
+        // A type placed in a cycle (or in none) by an earlier walk is finished.
+        if fx.recs.has(sk) then continue
+
+        if !w.index.has(sk)
+            rec_visit(fx, w, s, sk)
+
+            val sl = w.low.get(sk).unwrap()
+
+            if sl < w.low.get(key).unwrap() then w.low.put(key, sl)
+        else if w.on.has(sk)
+            val si = w.index.get(sk).unwrap()
+
+            if si < w.low.get(key).unwrap() then w.low.put(key, si)
+        end if
+    end for
+
+    if w.low.get(key).unwrap() != mine then return
+
+    var members: Buf[(string, Type)] = buf()
+
+    loop
+        val top = w.stack.pop().unwrap()
+
+        w.on.remove(top.0)
+        members.push(top)
+
+        if top.0 == key then break
+
+    val rec = if members.len() > 1 then u32(fx.rec_members.len() + 1) else 0
+    var named: Buf[Type] = buf()
+
+    for m in members
+        fx.recs.put(m.0, rec)
+
+        if rec != 0 && named_rec_kind(m.1) then named.push(m.1)
+
+    if rec != 0 then fx.rec_members.put(rec, named)
+end rec_visit
+
+private named_rec_kind(t: Type) -> bool = t match
+    Struct(_) -> true
+    Enum(_) -> true
+    _ -> false
 
 private step_type(t: Type, s: string) -> Option[Type] = t match
     Volatile(inner) -> step_type(*inner, s)
@@ -1796,15 +1946,15 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
 
         if pointee_of(rt).is_some() && !is_slice_t(rt) then v = project(fb, v, deref_step(fb, rt))
 
-        project(fb, v, step(fb, s".$index", field_nominal(ty)))
+        project(fb, v, typed_step(fb, s".$index", field_nominal(ty), ty))
     TIndex(recv, index, ty) ->
         eval(fb, index)
 
         val rt = texpr_type(recv)
         val v = eval(fb, recv)
 
-        if is_array_t(rt) then project(fb, v, step(fb, "[]", nominal(ty)))
-        else project(fb, v, step(fb, "*", nominal(ty)))
+        if is_array_t(rt) then project(fb, v, typed_step(fb, "[]", nominal(ty), ty))
+        else project(fb, v, typed_step(fb, "*", nominal(ty), ty))
     TSlice(base, lo, hi, _, _) ->
         if lo.is_some() then eval(fb, lo.unwrap())
         if hi.is_some() then eval(fb, hi.unwrap())
@@ -1825,18 +1975,18 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         var out: Buf[FAtom] = buf()
 
         for k in 0..<args.len()
-            join_into(&out, placed_step(fb, eval(fb, args[k]), s".$k", field_nominal(texpr_type(args[k]))))
+            join_into(&out, placed_step(fb, eval(fb, args[k]), s".$k", texpr_type(args[k])))
 
         made(fb, e, out)
     TEnumNew(_, variant, args) ->
         var out: Buf[FAtom] = buf()
 
         for k in 0..<args.len()
-            join_into(&out, placed_step(fb, eval(fb, args[k]), variant_step(variant, k), field_nominal(texpr_type(args[k]))))
+            join_into(&out, placed_step(fb, eval(fb, args[k]), variant_step(variant, k), texpr_type(args[k])))
 
         made(fb, e, out)
-    TArrayLit(elems, _) -> placed_step(fb, eval_all(fb, elems), "[]", "")
-    TArrayFill(value, _) -> placed_step(fb, eval(fb, value), "[]", "")
+    TArrayLit(elems, _) -> placed_elem(fb, eval_all(fb, elems))
+    TArrayFill(value, _) -> placed_elem(fb, eval(fb, value))
     TStore(place, value, _, yields) ->
         val v = eval(fb, value)
 
@@ -1861,7 +2011,7 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
 
             // A run's slots each hold an element read out of it, as `src[k]` reads one.
             if op == "slot_place_run" && vals.len() > 2 && fpa_holds(fb.fx(), elem) then
-                store_at(fb, vals[0], distinct(project(fb, vals[2], step(fb, "*", nominal(elem)))))
+                store_at(fb, vals[0], distinct(project(fb, vals[2], typed_step(fb, "*", nominal(elem), elem))))
 
             buf()
     TAtomic(_, address, ops, _, _, _) ->
@@ -1904,7 +2054,7 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         val v = eval(fb, operand)
 
         add_to(fb, "$ret", anywhere_in(fb, v))
-        project(fb, v, step(fb, variant_step(ok, 0), field_nominal(ty)))
+        project(fb, v, typed_step(fb, variant_step(ok, 0), field_nominal(ty), ty))
     TSeq(exprs) ->
         var last: Buf[FAtom] = buf()
 
@@ -1961,8 +2111,8 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         val v = eval(fb, seq)
 
         if fpa_holds(fb.fx(), elem_ty)
-            val elems = if is_array_t(st) then project(fb, v, step(fb, "[]", nominal(elem_ty)))
-            else if pointee_of(st).is_some() then project(fb, v, step(fb, "*", nominal(elem_ty)))
+            val elems = if is_array_t(st) then project(fb, v, typed_step(fb, "[]", nominal(elem_ty), elem_ty))
+            else if pointee_of(st).is_some() then project(fb, v, typed_step(fb, "*", nominal(elem_ty), elem_ty))
             else reachable(fb, v)
 
             add_to(fb, s"l:$name", elems)
@@ -2176,14 +2326,14 @@ private bind(fb: &FBody, p: TPattern, v: Buf[FAtom], vt: Type)
             for k in 0..<args.len()
                 val ft = field_type(variant.fields, k, tpattern_type(args[k]))
 
-                bind(fb, args[k], project(fb, sv, step(fb, variant_step(variant, k), field_nominal(ft))), ft)
+                bind(fb, args[k], project(fb, sv, typed_step(fb, variant_step(variant, k), field_nominal(ft), ft)), ft)
         TStructPattern(decl, args) ->
             val sv = through_pointer(fb, v, vt)
 
             for k in 0..<args.len()
                 val ft = field_type(decl.fields, k, tpattern_type(args[k]))
 
-                bind(fb, args[k], project(fb, sv, step(fb, s".$k", field_nominal(ft))), ft)
+                bind(fb, args[k], project(fb, sv, typed_step(fb, s".$k", field_nominal(ft), ft)), ft)
 
         // One step through the reference, and the shape below meets what it holds -- which is a
         // reference again where two are matched through.
@@ -2209,14 +2359,14 @@ private addr(fb: &FBody, place: TExpr) -> Buf[FAtom] = *place.kind match
     TGlobal(_, _, _) -> single(atom(fb, buf(), "g", buf()))
     TField(recv, index, ty) ->
         val rt = texpr_type(recv)
-        val st = step(fb, s".$index", field_nominal(ty))
+        val st = typed_step(fb, s".$index", field_nominal(ty), ty)
 
         if pointee_of(rt).is_some() && !is_slice_t(rt) then addr_step(fb, eval(fb, recv), st)
         else addr_step(fb, addr(fb, recv), st)
     TIndex(recv, index, ty) ->
         eval(fb, index)
 
-        if is_array_t(texpr_type(recv)) then addr_step(fb, addr(fb, recv), step(fb, "[]", nominal(ty)))
+        if is_array_t(texpr_type(recv)) then addr_step(fb, addr(fb, recv), typed_step(fb, "[]", nominal(ty), ty))
         else eval(fb, recv)
     TDeref(op, _) -> eval(fb, op)
     _ -> eval(fb, place)
