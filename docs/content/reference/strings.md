@@ -635,8 +635,11 @@ through its `.bytes`, never as itself.
 ## Rendering a value
 
 `x.to_string()` is the written conversion from a value to its string form — the counterpart to the
-strict `+`, and what interpolation is built on. **Every value has it**: the compiler supplies the
-member wherever the type does not declare one of that name, so it needs no import and no `impl`.
+strict `+`, and what interpolation is built on. **It is the `Display` form**: a member `Display`
+provides, so every type with a `Display` has it — every scalar, `string`, an `Option` or a tuple of
+such, and each type of yours whose `impl Display` is written — with no import. A type with no
+`Display` has none; its rendering is [`debug_string`](#format-specifiers), the `Debug` form every
+value has.
 
 ```sysl
 val n = 42
@@ -658,14 +661,11 @@ println(n.to_string(), true.to_string(), 'é'.to_string(), 2.5.to_string(), "alr
 | float | the rendering `println` gives it — the fewest digits that read back at its own width, positionally, as Rust's `{}` writes them |
 | `string` | itself, unchanged |
 
-**A name you declare wins over a built-in one of the same spelling.** A type that declares its own
-`to_string` (or `debug_string`) member — in its body, an `impl` block, or a trait it implements —
-has that one called; the compiler's is what a call reaches only where nothing else claims the name.
-So do the forms: `str_cast`, `str_alias`, `ptr_cast` and the `va_` forms
-(the casts imported from `sysl.raw` and the `va_` forms from `sysl.c`) yield to a local, a parameter or a function of the same name, which is ordinary shadowing, and a
-call through it means that name, which is an error at the call if it cannot be called. An
-interpolation hole is the one call that always reaches the rendering, so a parameter called `str`
-can still be spliced in.
+**A type's own `to_string` is its own where the type has no `Display`**, since nothing else claims
+the name; beside a `Display`, the type's own member and the provided one are one overload set that a
+call could not tell apart, so it is refused — the way to keep the type's own is to write it in the
+`impl Display` block as `override to_string`. `debug_string`, which every type's `Debug` provides,
+is the same: a type's own is refused, and an `override debug_string` goes in a written `impl Debug`.
 
 ```sysl
 struct Ticket
@@ -679,6 +679,55 @@ println(Ticket(7).to_string(), Ticket(7))
 ```output
 #7 Ticket(n: 7)
 ```
+
+```sysl
+struct Seat
+    n: int
+
+    to_string(self) -> string = "mine"
+
+impl Display for Seat
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("seat", out, fmt)
+
+println(Seat(1).to_string())
+```
+
+```error
+To keep the type's own, move it into the 'impl Display' block as 'override to_string'
+```
+
+```sysl
+struct Seat
+    n: int
+
+impl Display for Seat
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("seat", out, fmt)
+
+    override to_string(self) -> string = "mine"
+
+println(Seat(1).to_string(), Seat(1))
+```
+
+```output
+mine seat
+```
+
+```sysl
+struct Point
+    x: int
+
+println(Point(1).to_string())
+```
+
+```error
+type 'Point' has no method 'to_string' — 'to_string' is the 'Display' form: implement 'Display' for the type, or write 'debug_string()' for its 'Debug' form
+```
+
+A name you declare wins over a built-in form of the same spelling: `str_cast`, `str_alias`, `ptr_cast` and the `va_` forms
+(the casts imported from `sysl.raw` and the `va_` forms from `sysl.c`) yield to a local, a parameter or a function of the same name, which is ordinary shadowing, and a
+call through it means that name, which is an error at the call if it cannot be called. An
+interpolation hole is the one call that always reaches the rendering, so a parameter called `str`
+can still be spliced in.
 
 ```sysl
 double(str: string) -> string = s"${str}${str}"
@@ -719,8 +768,9 @@ with no C library renders one the same way.
 
 **Every other value renders too: through `Display` where it has one, and through `Debug` where it
 does not.** Every type has a [`Debug`](/reference/traits/#every-type-has-a-debug) — the compiler
-supplies one for each struct and enum that does not write its own — so nothing is refused for having
-no string form. A struct shows its name and its fields, an enum the variant under the enum's name:
+supplies one for each struct and enum that does not write its own — so `println` and a hole refuse
+nothing for having no string form, and `debug_string` is the string of it. A struct shows its name
+and its fields, an enum the variant under the enum's name:
 
 ```sysl
 struct Point
@@ -733,7 +783,7 @@ enum Shape
 
 var p = Point(1, 2)
 
-println(p.to_string())
+println(p.debug_string())
 println(p, Circle(3), Dot)
 ```
 
@@ -1097,8 +1147,8 @@ a width or precision written as a hole is a count, so it has to be an integer �
 **`%?` shows any value through its [`Debug`](/reference/traits/#every-type-has-a-debug)**, even one
 with a `Display` — the structure rather than the presentation, with a string inside it quoted and
 escaped. A width pads the whole rendering. **`x.debug_string()` is the same thing as a string**, with
-no width — a member every value has, as `to_string` is, and one a type's own `debug_string` member
-overrides:
+no width — the member `Debug` provides, so every value has it, as every value with a `Display` has
+`to_string`. An `override debug_string` in a written `impl Debug` replaces it:
 
 ```sysl
 struct Point

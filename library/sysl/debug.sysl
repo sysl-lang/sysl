@@ -33,7 +33,8 @@ trait Debug
      * shown through `` `debug part` `` below -- the part's own `Debug`, a pointer's address, a
      * callable's `<fn>`. A union is its name and its bytes (`debug_union`), since nothing records which
      * field it holds; an anonymous block shows as the word that opened it, `union(…)` or
-     * `struct(…)`, with no label in front, and an unnamed `_` bitfield is not shown.
+     * `struct(…)`, with no label in front, and an unnamed `_` bitfield is not shown. An opaque struct
+     * is `<Name>` everywhere, its own module included: its layout is nobody else's to see.
      *
      * **A rendering that nests too deep writes `…` and stops** (`debug_enter`), which is what keeps a
      * structure that refers back to itself through a `&T` from rendering for ever.
@@ -73,7 +74,11 @@ trait Debug
                 sink = out
             end if
 
-            if const T::Kind == Kind.SimpleEnum
+            if const T::Kind == Kind.Opaque
+                sink.write("<".bytes)
+                sink.write(T::Name.bytes)
+                sink.write(">".bytes)
+            elif const T::Kind == Kind.SimpleEnum
                 for const c in T::Variants
                     if self is c then debug_variant_name(T::BaseName, c.name, sink)
             elif const T::Kind == Kind.DataEnum
@@ -302,14 +307,15 @@ impl[T] Display for DebugShown[T]
 // How `println`, `debug(x)` and `debug part` show a value that has no arm of its own: a raw pointer
 // as its address -- never followed, since the storage behind it may not be the program's to read --
 // then, where `Display` is preferred, through `Display`; then through `Debug`; and a type with neither,
-// an opaque one whose layout is its own module's, as its name in angle brackets. A raw trait object
+// or an opaque one, whose layout is its own module's and whose `self` members no other module may
+// call, as its name in angle brackets. A raw trait object
 // is two words rather than an address, and shows through its table like a counted one.
 private[sysl] shown_as[const Display: bool, T](x: T, out: *Writer, fmt: FormatSpec)
     if const T::Kind == Kind.Pointer && T::Target::Kind != Kind.Trait
         debug_address(usize(x), out, fmt)
     elif const Display && T: Display
         x.display(out, fmt)
-    elif const T: Debug
+    elif const T: Debug && T::Kind != Kind.Opaque
         x.debug(out, fmt)
     else
         var pad = fmt.width - int(T::Name.bytes.len + 2)
