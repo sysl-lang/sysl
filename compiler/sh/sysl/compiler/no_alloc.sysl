@@ -98,16 +98,26 @@ allocates(a: &Analysis, e: TExpr) -> Option[string] = *e.kind match
         else Some("a slice with storage of its own")
     TBufFill(_, _, _) -> Some("a slice with storage of its own")
     TSlots(op, _, _, _) -> if storage_form(op) then Some("a slice with storage of its own") else None
-    TStr(_) -> Some("the string a value renders as")
-    TRender(_, _, _, _) -> Some("the string a value renders as")
+    TStr(_) -> Some(RendersAs)
+    TRender(_, _, _, _) -> Some(RendersAs)
     TFromBytes(_) -> Some("a string built from bytes")
     // Charged at the call, which is where a view was chosen to be handed over; the read in the body
     // that makes the copy is the callee's half of the same allocation.
     TCrossCopy(_, _, said, at_call) -> if at_call then Some(s"handing $said a copy of every view in it") else None
     TBinary(_, _, _, ty) -> joins_into(ty)
     TUpdate(_, op, _, ty, dispatch, _, _) -> update_allocates(op, dispatch, ty)
-    TCall(name, _, _, _) -> renders_into_runtime_buffer(a, name)
+    TCall(name, _, _, _) -> if renders_to_string(a, name) then Some(RendersAs) else renders_into_runtime_buffer(a, name)
     _ -> None
+
+// **`x.to_string()` is the library's `` `to string` `` called on the reader's behalf**
+// (`member_call.sysl`'s `rendered_member`), and it always makes the string it answers, so it is a
+// construction of this body's own -- whether or not the instance it names is still in the program,
+// which it is not in a generic nobody instantiated.
+private renders_to_string(a: &Analysis, name: string) -> bool
+    val key = module_qualify(StdModule, "to string")
+
+    name == key || name.starts_with(s"$key.") || declared_as(a, name) == key
+end renders_to_string
 
 // A call of the runtime buffer's own definitions, which `sysl.Rendering` reaches by `extern`
 // (`const_eval.sysl`'s `rendering_extern`): the buffer grows on the heap, so every builder over it --
@@ -115,7 +125,7 @@ allocates(a: &Analysis, e: TExpr) -> Option[string] = *e.kind match
 private renders_into_runtime_buffer(a: &Analysis, name: string) -> Option[string]
     val x = a.tables.externs.get(name)
 
-    if x.is_some() && rendering_extern(extern_symbol(x.unwrap())) then Some("the string a value renders as") else None
+    if x.is_some() && rendering_extern(extern_symbol(x.unwrap())) then Some(RendersAs) else None
 
 // What a `+` over two values of `ty` makes, where it makes storage: a string from two strings, a buffer
 // from two views.
@@ -200,7 +210,23 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
                 made.push((item.name, what))
             None -> ()
 
-    val walk = reaches_over(graph, vtables, seeds)
+    var walk = reaches_over(graph, vtables, seeds)
+
+    // **A body holding an interpolation that renders onto the heap makes that string itself**, as it
+    // did when the compiler built it: a caller's refusal names that body as where the string is made,
+    // not the library's buffer three calls further on. Which literal renders onto the heap is a
+    // question of what its builder reaches, so it is asked of the first walk.
+    var renderers = 0
+
+    for item in graph
+        if holds_string(seeds, item.name) then continue
+
+        if renders_onto_heap(a, walk, item.body)
+            seeds.push(item.name)
+            made.push((item.name, RendersAs))
+            renderers += 1
+
+    if renderers > 0 then walk = reaches_over(graph, vtables, seeds)
 
     for i in 0..<bodies.len()
         val f = bodies[i]
@@ -296,7 +322,7 @@ check_no_alloc(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         val held = Promised(why, None, made, false, "")
         val skip: &Skipped = Skipped(buf())
         val kept: &Deferred = Deferred(buf(), false)
-        val said: &Counted = Counted(0)
+        val said = blamed()
 
         walk_texpr(v.init.unwrap(), expr_walk(false, e -> scan_one(a, scope, skip, kept, e, why)))
         walk_texpr(v.init.unwrap(), TWalk(false, e -> blame_one(a, walk, scope, e, held, said),
@@ -422,7 +448,7 @@ check_instances(a: &Analysis, walk: &Reaches, funcs: Buf[TFunc], from: usize, wo
         val why = s"'${qualified_name(origin.unwrap())}' declared '@no_$word' (instance " +
                   s"'${qualified_name(f.name)}')"
         val held = Promised(why, Some(f.name), made, blocking, "")
-        val said: &Counted = Counted(0)
+        val said = blamed()
         val deferred: &Deferred = Deferred(buf(), true)
 
         if !blocking
@@ -638,7 +664,7 @@ end scan_one
 // the whole body into whichever parts still arrive and reports where none of them does, so such a
 // body is reported at the first statement that arrives on its own, or where the body begins.
 blame_block(a: &Analysis, walk: &Reaches, scope: Scope, b: TBlock, held: Promised)
-    val said: &Counted = Counted(0)
+    val said = blamed()
 
     walk_block_stmts(b, TWalk(false, e -> blame_one(a, walk, scope, e, held, said),
                               w -> blame_write(a, walk, scope, w, held, said), st -> ()))
@@ -778,7 +804,31 @@ private held_core(t: Type) -> Option[(string, string)] = t match
         _ -> None
     _ -> None
 
-blame_one(a: &Analysis, walk: &Reaches, scope: Scope, e: TExpr, held: Promised, said: &Counted)
+blame_one(a: &Analysis, walk: &Reaches, scope: Scope, e: TExpr, held: Promised, said: &Blamed)
+    if said.skip.covers(e.span) then return
+
+    if !held.blocking
+        // Made by the body itself, so `scan_allocations` has said it; the calls inside go with it.
+        val made_here = *e.kind match
+            TCall(name, _, _, _) -> renders_to_string(a, name)
+            _ -> false
+
+        if made_here
+            said.skip.cover(e.span)
+            said.n += 1
+            return
+        end if
+
+        rendered(a, walk, e, held) match
+            Some((at, what)) ->
+                said.skip.cover(e.span)
+                said.skip.cover(at)
+                said.n += 1
+                a.fault(scope, at, s"$what needs an allocator, and ${held.why} — it may hold and release " +
+                        "storage made elsewhere, and may make none of its own")
+                return
+            None -> ()
+
     val own = unchosen(own_refs(e), held)
     val mine = named_reach(walk, own)
 
@@ -789,10 +839,75 @@ blame_one(a: &Analysis, walk: &Reaches, scope: Scope, e: TExpr, held: Promised, 
     reaches_fault(a, walk, scope, e.span, own, mine.unwrap(), held)
 end blame_one
 
+// What a body's walk has said so far: how many refusals, and the spans already answered for, so the
+// calls an interpolation became are not each told again under the refusal of the literal.
+struct Blamed
+    n: usize
+    skip: &Skipped
+end Blamed
+
+// A fresh tally for one body.
+blamed() -> &Blamed = Blamed(0, Skipped(buf()))
+
+// **What renders a value into a string is refused as the construct the reader wrote**, at where it
+// was written, as the rest of this pass refuses a construction: an interpolated literal whose builder
+// makes heap storage (`s"…"`, `f"…"`, or any prefix whose `start`, `literal`, `hole` or `finish`
+// arrives at an allocation), and `x.to_string()`, which is the library's `` `to string` `` called on
+// the reader's behalf. Answered with where to point and what is made; nothing where neither applies.
+//
+// **The builder's calls are asked, not the holes'.** A hole is the reader's own expression, bound
+// before the builder starts; one that allocates under a builder that does not is refused at the hole
+// by the ordinary walk, which this leaves alone.
+private rendered(a: &Analysis, walk: &Reaches, e: TExpr, held: Promised) -> Option[(Span, string)] =
+    *e.kind match
+        TBlockExpr(b) if b.interp.is_some() ->
+            named_reach(walk, unchosen(builder_refs(b), held)) match
+                Some((_, seed)) -> Some((b.interp.unwrap().span, made_by(held, seed)))
+                None -> None
+        _ -> None
+
+// Whether a body holds an interpolated literal whose builder arrives at an allocation.
+private renders_onto_heap(a: &Analysis, walk: &Reaches, b: TBlock) -> bool
+    val found: &Counted = Counted(0)
+    val anyone = Promised("", None, buf(), false, "")
+
+    walk_block_stmts(b, TWalk(false, e -> if found.n == 0 && rendered(a, walk, e, anyone).is_some() then found.n = 1,
+                              w -> (), st -> ()))
+    found.n > 0
+end renders_onto_heap
+
+// What an allocating function makes, as the refusal says it.
+const RendersAs: string = "the string a value renders as"
+
+private made_by(held: Promised, seed: string) -> string
+    for item in held.made
+        if item.0 == seed then return item.1
+
+    "heap storage"
+end made_by
+
+// The names an interpolation's own builder calls hold: every statement of its block but the bindings
+// of its holes and counts (`$h<at>_<n>`, which `interp.sysl`'s `interp_built` makes).
+private builder_refs(b: TBlock) -> &Refs
+    val out = no_refs()
+
+    for stmt in b.stmts
+        val hole = stmt match
+            TVarDecl(name, _, _, _) -> name.starts_with(s"${ModuleSep}h")
+            _ -> false
+
+        if !hole then walk_stmt(stmt, TWalk(false, e -> node_refs(out, e), w -> write_refs(out, w), st -> ()))
+
+    if b.result.is_some()
+        walk_texpr(b.result.unwrap(), TWalk(false, e -> node_refs(out, e), w -> write_refs(out, w), st -> ()))
+
+    out
+end builder_refs
+
 // A write's own names -- the dispatched operator it goes through, and the invariant it re-establishes
 // -- are reported at the place it writes, which is the nearest thing it has to a position of its own.
 blame_write(a: &Analysis, walk: &Reaches, scope: Scope, w: TWrite, held: Promised,
-                    said: &Counted)
+                    said: &Blamed)
     val out = no_refs()
 
     write_refs(out, w)

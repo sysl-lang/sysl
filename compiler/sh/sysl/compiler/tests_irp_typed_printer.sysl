@@ -26,12 +26,15 @@ private irp_typed_fixture() -> string = raw"""
 
 // The fixture's own declarations, with the standard module's carried by every ordinary compilation
 // left out -- which is how the reference's golden was taken.
-private irp_typed_program() -> TProgram
+private irp_typed_program() -> TProgram = irp_program_of(irp_typed_fixture(), ["add", "f"])
+
+// A fixture's own declarations -- its struct `Point` and the functions named -- as a program.
+private irp_program_of(fixture: string, names: []const string) -> TProgram
     val root = make_temp_dir("sysl-irp-typed").unwrap()
     val file = s"$root/fixture.sysl"
 
     make_dir_all(root).unwrap()
-    write_text(file, irp_typed_fixture()).unwrap()
+    write_text(file, fixture).unwrap()
 
     val (whole, _) = typed_program(typed_compilation(file, None).unwrap())
 
@@ -43,13 +46,13 @@ private irp_typed_program() -> TProgram
     for item in whole.structs
         if type_show(item) == "Point" then structs.push(item)
 
-    for name in ["add", "f"]
+    for name in names
         for i in 0..<whole.funcs.len()
             if whole.funcs[i].name == name then funcs.push(whole.funcs[i])
 
     TProgram(structs, buf(), buf(), buf(), buf(), funcs, buf(), None, buf(), true, false, buf(), buf(), "",
              buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, buf(), false, false, false, true, map(), buf(), false)
-end irp_typed_program
+end irp_program_of
 
 @test("prints the golden text for a small program, exactly, with spans off")
 irp_typed_golden()
@@ -198,6 +201,30 @@ irp_typed_clean_file()
     assert(r.1.contains("TFunc"), "a function is printed")
     assert(r.1.contains("name: \"add\""), "and it is 'add'")
     assert_eq(r.2, "")
+
+// The block an interpolated literal became carries the mark, with the type the literal yields; a
+// written block, and a literal with no holes (the constant itself), carry none.
+@test("the block an interpolation became prints 'interp' with its type, and no other block does")
+irp_typed_interp_mark()
+    if xvr_no_library() then return
+
+    val printed = show_typed_program(irp_program_of(
+        "g(n: int) -> string = s\"n=${n}\"\n\nh(n: int) -> usize = f\"${n}%3d\".len\n\n" +
+        "k(n: int) -> int =\n    val m = n + 1\n\n    if m > 1\n        println(m)\n        m\n    else\n        0\n\nw() -> string = s\"none\"\n", ["g", "h", "k", "w"]))
+    var marks: usize = 0
+    var rest = printed
+
+    loop
+        rest.index_of("interp: string") match
+            Some(at) ->
+                marks += 1
+                rest = rest[at + 1..]
+            None -> break
+
+    assert_eq(marks, 2)
+    assert(printed.contains("name: \"k\""), printed)
+    assert(!printed.contains("interp: int"), printed)
+end irp_typed_interp_mark
 
 // -- every typed node kind is reachable -------------------------------------------------------------
 

@@ -131,6 +131,106 @@ fna_what_the_body_makes()
                     "'@no_alloc' — it may hold and release storage made elsewhere, and may make none " +
                     "of its own")
 
+// -- an interpolation, refused as the construct the reader wrote --------------------------------------
+
+private fna_count(text: string, part: string) -> usize
+    var n: usize = 0
+    var at: usize = 0
+
+    loop
+        text[at..].index_of(part) match
+            Some(i) ->
+                n += 1
+                at += i + part.len
+            None -> break
+
+    n
+end fna_count
+
+private fna_renders(name: string) -> string =
+    s"the string a value renders as needs an allocator, and 'thing.$name' declared '@no_alloc' — it " +
+    "may hold and release storage made elsewhere, and may make none of its own"
+
+// An interpolator whose builder only counts: it makes nothing, so a hole is all that could.
+private const fna_counter: string =
+    "struct Count\nend Count\n\nstruct Counter\n    n: usize\n\nimpl Building for Counter\n" +
+    "    type Output = usize\n    literal(*self, text: string) = self.n += text.len\n" +
+    "    hole[T](*self, x: T) = self.n += 1\n    finish(*self) -> usize = self.n\n\n" +
+    "impl Interpolator for Count\n    type Builder = Counter\n" +
+    "    start(self, literal_bytes: usize, holes: usize) -> Counter = Counter(0)\n\nval tally = Count()\n\n"
+
+@test("an interpolation is refused once, at the literal, as the string it renders, not at each builder call")
+fna_interpolation_at_the_literal()
+    if !fna_ready() then return
+
+    val said = fna_err(fna_helper + "@no_alloc\ntold(n: int) -> usize = s\"a${n}b${n}c\".len\n",
+                       "println(thing.told(3))\n")
+
+    fna_check(said, fna_renders("told"))
+    fna_check(said, "thing/a.sysl:6:25")
+    assert_eq(fna_count(said, "error:"), 1)
+    assert(!said.contains("Rendering"), said)
+
+@test("an 'f' literal with a specifier, and one nested in another's hole, are refused the same way, once each")
+fna_interpolation_neighbours()
+    if !fna_ready() then return
+
+    val said = fna_err(fna_helper + "@no_alloc\nspec(n: int) -> usize = f\"${n}%05d\".len\n\n" +
+                       "@no_alloc\nnested(n: int) -> usize = s\"<${s\"${n}\"}>\".len\n",
+                       "println(thing.spec(3), thing.nested(4))\n")
+
+    fna_check(said, fna_renders("spec"))
+    fna_check(said, fna_renders("nested"))
+    fna_check(said, "thing/a.sysl:6:25")
+    fna_check(said, "thing/a.sysl:9:27")
+    assert_eq(fna_count(said, "error:"), 2)
+
+@test("a literal with no holes is the constant itself, and a builder that makes nothing is accepted")
+fna_interpolation_that_makes_nothing()
+    if !fna_ready() then return
+
+    assert_eq(fna_ran(fna_counter + "@no_alloc\nplain() -> usize = s\"no holes\".len\n\n" +
+                      "@no_alloc\nsized(n: int) -> usize = tally\"n=${n}!\"\n",
+                      "println(thing.plain(), thing.sized(7))\n"),
+              "8 4\n")
+
+@test("under a builder that makes nothing, a hole that allocates is refused at the hole, by what it reaches")
+fna_interpolation_hole_allocates()
+    if !fna_ready() then return
+
+    val said = fna_err(fna_counter + fna_helper + "@no_alloc\nsized(n: int) -> usize = tally\"n=${*helper(n)}\"\n",
+                       "println(thing.sized(7))\n")
+
+    fna_check(said, "this reaches 'thing.helper', which makes a reference, and 'thing.sized' declared " +
+                    "'@no_alloc' — " + fna_tail())
+    assert(!said.contains("renders as"), said)
+    assert_eq(fna_count(said, "error:"), 1)
+
+@test("a callee that interpolates is where the string is made: the refusal stops there, as for to_string")
+fna_interpolating_callee()
+    if !fna_ready() then return
+
+    val said = fna_err(fna_helper + "told(n: int) -> usize = s\"<${n}>\".len\n\n" +
+                       "shown(n: int) -> usize = n.to_string().len\n\n" +
+                       "@no_alloc\non_irq(n: int) -> usize = told(n)\n\n@no_alloc\non_tick(n: int) -> usize = shown(n)\n",
+                       "println(thing.on_irq(3), thing.on_tick(4))\n")
+
+    fna_check(said, "this reaches 'thing.told', which makes the string a value renders as, and " +
+                    "'thing.on_irq' declared '@no_alloc' — " + fna_tail())
+    fna_check(said, "this reaches 'thing.shown', which makes the string a value renders as, and " +
+                    "'thing.on_tick' declared '@no_alloc' — " + fna_tail())
+    assert(!said.contains("Rendering"), said)
+
+@test("a generic's interpolation is refused once, naming the declaration, however many instances")
+fna_interpolation_in_a_generic()
+    if !fna_ready() then return
+
+    val said = fna_err(fna_helper + "@no_alloc\nshown[T](x: T) -> usize = s\"<${42}>\".len\n",
+                       "println(thing.shown(1), thing.shown(true))\n")
+
+    fna_check(said, fna_renders("shown"))
+    assert_eq(fna_count(said, "error:"), 1)
+
 @test("a view that would be promoted to the heap is refused in a '@no_alloc' function")
 fna_a_promoted_view()
     if !fna_ready() then return
