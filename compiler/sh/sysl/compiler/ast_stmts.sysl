@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.slices.contains
 
 // Statements and declarations.
 //
@@ -561,6 +562,74 @@ struct FuncDecl
     // it is called at run time.
     const_fn: bool
 end FuncDecl
+
+// **A function's parameters as its source wrote them**, the `const` ones put back where they stood:
+// `lift_const_params` moved each to the front of the type-parameter list, and a printer that shows
+// the declaration (`show`, `sysl doc`) shows `f(const k: int)` rather than what it became. The
+// parameter at position `i` of the answer was written `const` exactly when `i` is in `const_slots`.
+written_params(d: FuncDecl) -> Buf[Param]
+    val slots = d.marks.const_slots
+
+    if slots.is_empty() then return d.params
+
+    var out: Buf[Param] = buf()
+    var lifted: usize = 0
+    var kept: usize = 0
+
+    for i in 0..<(d.params.len() + slots.len())
+        if !is_const_slot(d, i)
+            out.push(d.params[kept])
+            kept += 1
+            continue
+        end if
+
+        // The lifted parameters lead both lists, in the order written.
+        val name = d.tparams[lifted]
+        val typ = d.tvalues[lifted].typ
+        lifted += 1
+        var default: Option[Expr] = None
+
+        for b in d.tdefaults
+            if b.name == name
+                *b.typ.kind match
+                    ValueArgType(e) -> default = Some(e)
+                    _ -> ()
+        end for
+
+        out.push(Param(typ.span, name, typ, Public, default, false, false))
+    end for
+
+    out
+end written_params
+
+// Whether the parameter at position `i` of the list as written was marked `const`.
+is_const_slot(d: FuncDecl, i: usize) -> bool
+    for c in d.marks.const_slots
+        if c == i then return true
+
+    false
+
+// **A function's bracketed parameter list as its source wrote it**: what `lift_const_params` put at
+// the front taken off again, so a printer shows only what stood between the brackets.
+written_type_params(d: FuncDecl) -> TypeParams
+    val k = d.marks.const_slots.len()
+
+    if k == 0 then return TypeParams(d.tparams, d.bounds, d.tdefaults, d.tvalues, d.tpacks)
+
+    var names: Buf[string] = buf()
+    var values: Buf[TypeBinding] = buf()
+    var defaults: Buf[TypeBinding] = buf()
+
+    for i in k..<d.tparams.len() do names.push(d.tparams[i])
+
+    for v in d.tvalues
+        if contains(names.view(), v.name) then values.push(v)
+
+    for b in d.tdefaults
+        if contains(names.view(), b.name) then defaults.push(b)
+
+    TypeParams(names, d.bounds, defaults, values, d.tpacks)
+end written_type_params
 
 // `@export` -- the symbol a function is visible under from C, and whether it is published `weak`: a
 // default any strong definition of the same symbol in the link replaces (`@export("write", weak)`).

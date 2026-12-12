@@ -203,3 +203,83 @@ cpa_refused_places()
 
     assert(rest.contains("'xs' cannot be 'const'"), rest)
 end cpa_refused_places
+
+// The first function declaration of `text`, as `sysl doc` signs it and as `show` prints it.
+private cpa_printed(text: string) -> (string, string)
+    val r = parse(source_of("t.sysl", text))
+
+    assert(r.ok(), "the file did not parse")
+
+    for item in r.program.body
+        *item.kind match
+            FuncDecl(d) -> return (doc_func(d), show_stmt(item))
+            _ -> ()
+
+    ("", "")
+end cpa_printed
+
+@test("sysl doc and show print a const parameter where it was written, with its default")
+cpa_printed_as_written()
+    val (doc, shown) = cpa_printed("scaled(x: int, const k: int = 2) -> int = x * k\n")
+
+    assert_eq(doc, "scaled(x: int, const k: int = 2) -> int")
+    assert(shown.contains("scaled (x:int const k:int=2)"), shown)
+    assert(!shown.contains("["), shown)
+
+    // Beside a written type parameter, only that one stays in the brackets; the order of several
+    // const parameters, first and last, is the order written.
+    val (both, both_shown) = cpa_printed("tagged[T](const pre: string, x: T, const n: u8) -> T = x\n")
+
+    assert_eq(both, "tagged[T](const pre: string, x: T, const n: u8) -> T")
+    assert(both_shown.contains("tagged [T] (const pre:string x:T const n:u8)"), both_shown)
+end cpa_printed_as_written
+
+// What a program prints, built against a library root holding `demo` written as `lib`.
+private cpa_ran_with_lib(lib: string, program: string) -> string
+    val root = lbr_tree(lbr_one("demo/demo.sysl", lib))
+    val prog = lbr_program(program)
+    val said = lbr_run(prog, [root])
+
+    lbr_drop([root, prog])
+    said
+end cpa_ran_with_lib
+
+private val cpa_lib: string = "module demo\n\nenum Barrier\n    sy\n    ish\n\n" +
+    "scaled(x: int, const k: int = 3) -> int = x * k\n" +
+    "fence(const o: Barrier) -> string = s\"dmb $o\"\n"
+
+@test("a library's const-parameter function is called from a program, instantiated at the program's values")
+cpa_from_a_library()
+    if !cpa_ready() then return
+
+    assert_eq(cpa_ran_with_lib(cpa_lib, "import demo.*\n\nprintln(scaled(2, 5), scaled(2), fence(ish))\n"),
+              "10 6 dmb ish\n")
+end cpa_from_a_library
+
+@test("a bare variant resolves against a library enum the program never imports")
+cpa_variant_of_an_unimported_enum()
+    if !cpa_ready() then return
+
+    assert_eq(cpa_ran_with_lib(cpa_lib, "import demo.fence\n\nprintln(fence(sy), fence(ish))\n"),
+              "dmb sy dmb ish\n")
+end cpa_variant_of_an_unimported_enum
+
+@test("an overload set with a const-parameter candidate: each call picks its own, and only the chosen one reports")
+cpa_overloads()
+    if !cpa_ready() then return
+
+    val src = "pick(x: int, const k: int) -> int = x * k\n" +
+              "pick(s: string) -> string = s\"<$s>\"\n" +
+              "pick(x: int, y: string) -> string = s\"$x$y\"\n" +
+              "println(pick(4, 3), pick(\"a\"), pick(1, \"b\"))\n"
+
+    assert_eq(cpa_ran(src), "12 <a> 1b\n")
+
+    // The const candidate is the one meant, and its refusal is the call's; the other candidates'
+    // trials said nothing.
+    val refused = cpa_emit("pick(x: int, const k: int) -> int = x * k\n" +
+                           "pick(s: string) -> string = s\n" +
+                           "var n = 2\nprintln(pick(4, n))\n")
+
+    assert(refused.contains("of 'pick' is a 'const' parameter, so its argument must be a constant"), refused)
+end cpa_overloads
