@@ -1,0 +1,205 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// An ordinary parameter written `const` (`reference/generics.md § A parameter fixed by its argument`):
+// fixed from a constant argument at each call, a value parameter inside the body, one instantiation
+// per distinct value; a non-constant argument is refused naming the parameter.
+
+private cpa_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end cpa_ready
+
+private cpa_ran(text: string) -> string
+    val root = make_temp_dir("sysl-cpa").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end cpa_ran
+
+// The report, or the LLVM text where there is nothing to report.
+private cpa_emit(text: string) -> string
+    val root = make_temp_dir("sysl-cpa").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end cpa_emit
+
+private cpa_defined(ir: string, part: string) -> int
+    var n = 0
+
+    for name in sta_defines(ir)
+        if name.index_of(part).is_some() then n += 1
+
+    n
+end cpa_defined
+
+@test("each allowed type fixes its const parameter from the argument")
+cpa_each_type()
+    if !cpa_ready() then return
+
+    val src = "enum Barrier\n    sy\n    ish\n\n" +
+              "i(const k: int) -> int = k\n" +
+              "u(const k: u8) -> u8 = k\n" +
+              "b(const k: bool) -> bool = k\n" +
+              "c(const k: char) -> char = k\n" +
+              "s(const k: string) -> string = k\n" +
+              "e(const k: Barrier) -> int = if k == Barrier.sy then 1 else 2\n" +
+              "println(i(-4), u(200), b(true), c('z'), s(\"hi\"), e(ish), e(Barrier.sy))\n"
+
+    assert_eq(cpa_ran(src), "-4 200 true z hi 2 1\n")
+end cpa_each_type
+
+@test("a bare variant is resolved against the const parameter's enum")
+cpa_bare_variant()
+    if !cpa_ready() then return
+
+    val src = "enum Barrier\n    sy\n    ish\n    osh\n\n" +
+              "opt(const k: Barrier) -> string = s\"$k\"\n" +
+              "println(opt(osh), opt(ish))\n"
+
+    assert_eq(cpa_ran(src), "osh ish\n")
+end cpa_bare_variant
+
+@test("a const parameter is a constant in the body: if const, a const fn, compile_error")
+cpa_const_in_body()
+    if !cpa_ready() then return
+
+    val body = "const checked(s: string) -> bool = s.len > 0 && s[0] == u8('c')\n" +
+               "reg(const name: string) -> string\n" +
+               "    if const !checked(name)\n" +
+               "        compile_error(s\"no register '$name'\")\n" +
+               "    s\"reg $name ${name.len}\"\n"
+
+    assert_eq(cpa_ran(body + "println(reg(\"cntfrq_el0\"))\n"), "reg cntfrq_el0 10\n")
+
+    val said = cpa_emit(body + "println(reg(\"xzy\"))\n")
+
+    assert(said.contains("no register 'xzy'"), said)
+end cpa_const_in_body
+
+@test("a compile_error in a const-parameter function fires only when it is called")
+cpa_uncalled_never_fires()
+    if !cpa_ready() then return
+
+    val src = "never(const n: string) -> string\n" +
+              "    compile_error(s\"'$n' is not here\")\n" +
+              "    n\n" +
+              "println(1)\n"
+
+    assert_eq(cpa_ran(src), "1\n")
+end cpa_uncalled_never_fires
+
+@test("a non-constant argument is refused, naming the parameter")
+cpa_non_constant_refused()
+    if !cpa_ready() then return
+
+    val src = "scaled(const k: int, x: int) -> int = k * x\n" +
+              "var n = 3\n" +
+              "println(scaled(n, 5))\n"
+
+    val said = cpa_emit(src)
+
+    assert(said.contains("'k' of 'scaled' is a 'const' parameter, so its argument must be a constant"),
+           said)
+end cpa_non_constant_refused
+
+@test("a value folded from constants is an argument, and equal values share one instantiation")
+cpa_instantiation_sharing()
+    if !cpa_ready() then return
+
+    val src = "const THREE = 3\n" +
+              "scaled(const k: int, x: int) -> int = k * x\n" +
+              "println(scaled(3, 5), scaled(1 + 2, 6), scaled(THREE, 7), scaled(4, 1))\n"
+
+    assert_eq(cpa_ran(src), "15 18 21 4\n")
+    assert_eq(cpa_defined(cpa_emit(src), "scaled"), 2)
+end cpa_instantiation_sharing
+
+@test("a const parameter takes a default, given by position or by name")
+cpa_defaults()
+    if !cpa_ready() then return
+
+    val src = "withdef(x: int, const k: int = 7) -> int = x + k\n" +
+              "println(withdef(1), withdef(1, 2), withdef(x = 1, k = 3))\n"
+
+    assert_eq(cpa_ran(src), "8 3 4\n")
+end cpa_defaults
+
+@test("a const parameter beside a type parameter: the type is still inferred")
+cpa_beside_generic()
+    if !cpa_ready() then return
+
+    val src = "tagged[T: Display](const pre: string, x: T) -> string = s\"$pre$x\"\n" +
+              "println(tagged(\"v=\", 4), tagged(\"s=\", \"x\"), tagged[int](\"w=\", 5))\n"
+
+    assert_eq(cpa_ran(src), "v=4 s=x w=5\n")
+end cpa_beside_generic
+
+@test("a const-parameter function is not a value: it is refused where one is wanted")
+cpa_not_a_value()
+    if !cpa_ready() then return
+
+    val src = "reg(const name: string) -> string = name\n" +
+              "val f = reg\n" +
+              "println(1)\n"
+
+    val said = cpa_emit(src)
+
+    assert(said.contains("'reg' is a function"), said)
+end cpa_not_a_value
+
+@test("a const parameter is refused on an extern, a member, and a rest parameter")
+cpa_refused_places()
+    if !cpa_ready() then return
+
+    val ext = cpa_emit("extern f(const n: int)\nprintln(1)\n")
+
+    assert(ext.contains("'n' cannot be a 'const' parameter of an 'extern'"), ext)
+
+    val member = cpa_emit("struct P\n    v: int\n\n    m(const n: int) -> int = n\n\nprintln(1)\n")
+
+    assert(member.contains("'n' cannot be a 'const' parameter of a member"), member)
+
+    val rest = cpa_emit("f(const xs: ...int) -> int = 0\nprintln(1)\n")
+
+    assert(rest.contains("'xs' cannot be 'const'"), rest)
+end cpa_refused_places
