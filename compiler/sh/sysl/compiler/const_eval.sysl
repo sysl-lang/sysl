@@ -8,7 +8,7 @@ import sysl.math.bigint.{BigInt, add, cmp, from_int, negate, sub, to_string,
                          div_rem as big_div_rem}
 import sysl.text.{Search, from_utf8_unchecked}
 import sysl.fmt.{format_int, format_str, format_fixed, format_real, format_f32, format_f128, format_real_plain,
-                 format_f32_plain, format_f128_plain}
+                 format_f32_plain, format_f128_plain, format_f16_plain, format_bf16_plain}
 
 // The evaluator: a `const` function run while compiling.
 //
@@ -3319,25 +3319,39 @@ end text_of
 // conversion, which is a dyadic rational printed exactly. A float renders the same way, at its own
 // width: `str` and a plain hole through the shortest round-trip renderer, a specifier through the exact
 // one, so a subnormal, `-0`, an infinity and a NaN are spelled as the program spells them.
-const_renderer(shown: string) -> bool = shown match
-    "sysl.fmt.format_int" | "sysl.fmt.format_str" | "sysl.fmt.format_fixed" -> true
-    "sysl.fmt.format_real" | "sysl.fmt.format_f32" | "sysl.fmt.format_f128" -> true
-    "sysl.fmt.format_real_plain" | "sysl.fmt.format_f32_plain" | "sysl.fmt.format_f128_plain" -> true
-    _ -> false
+//
+// Each renderer is known by two names: the root module's own (`sysl.format_real`, which the
+// interpolation builders call) and `sysl.fmt`'s public one that forwards to it.
+const_renderer(shown: string) -> bool = renderer_name(shown).is_some()
+
+// The renderer `shown` names, as its bare name, or nothing where it names none.
+private renderer_name(shown: string) -> Option[string]
+    if !shown.starts_with("sysl.") then return None
+
+    val bare = if shown.starts_with("sysl.fmt.") then shown[9..] else shown[5..]
+
+    bare match
+        "format_int" | "format_str" | "format_fixed" | "format_real" | "format_f32" | "format_f128" -> Some(bare)
+        "format_real_plain" | "format_f32_plain" | "format_f128_plain" -> Some(bare)
+        "format_f16_plain" | "format_bf16_plain" -> Some(bare)
+        _ -> None
+end renderer_name
 
 @noinline
 private library_render(r: &EvRun, at: Span, shown: string, vals: Buf[Const]) -> Flow
-    val text = shown match
-        "sysl.fmt.format_int" ->
+    val text = renderer_name(shown).unwrap_or("") match
+        "format_int" ->
             format_int(wide_arg(vals, 0), small_arg(vals, 1), text_arg(vals, 2), small_arg(vals, 3),
                        small_arg(vals, 4))
-        "sysl.fmt.format_str" -> format_str(text_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_real" -> format_real(real_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_f32" -> format_f32(f32(real_arg(vals, 0)), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_f128" -> format_f128(quad_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
-        "sysl.fmt.format_real_plain" -> format_real_plain(real_arg(vals, 0))
-        "sysl.fmt.format_f32_plain" -> format_f32_plain(f32(real_arg(vals, 0)))
-        "sysl.fmt.format_f128_plain" -> format_f128_plain(quad_arg(vals, 0))
+        "format_str" -> format_str(text_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_real" -> format_real(real_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_f32" -> format_f32(f32(real_arg(vals, 0)), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_f128" -> format_f128(quad_arg(vals, 0), text_arg(vals, 1), small_arg(vals, 2), small_arg(vals, 3))
+        "format_real_plain" -> format_real_plain(real_arg(vals, 0))
+        "format_f32_plain" -> format_f32_plain(f32(real_arg(vals, 0)))
+        "format_f128_plain" -> format_f128_plain(quad_arg(vals, 0))
+        "format_f16_plain" -> format_f16_plain(f16(real_arg(vals, 0)))
+        "format_bf16_plain" -> format_bf16_plain(bf16(real_arg(vals, 0)))
         _ ->
             format_fixed(wide_arg(vals, 0), small_arg(vals, 1), flag_arg(vals, 2), small_arg(vals, 3),
                          text_arg(vals, 4), small_arg(vals, 5), small_arg(vals, 6))
@@ -3538,6 +3552,63 @@ private render_through(r: &EvRun, at: Span, shown: string, vals: Buf[Const], at_
         EvStop -> EvStop
         _ -> EvNone
 end render_through
+
+// The runtime buffer's own definitions, which `sysl.Rendering` -- the builder of `s"…"` and `f"…"` --
+// reaches by `extern`: append bytes, append a character's UTF-8, hand the bytes over as a string. The
+// evaluator keeps such a buffer's bytes itself, as the text in its first field, so an interpolation
+// over constants runs while compiling through the library's own builder, whatever its holes render
+// through.
+rendering_extern(symbol: string) -> bool = symbol match
+    "sysl.w.buf.put" | "sysl.w.buf.char" | "sysl.w.buf.finish_into" -> true
+    _ -> false
+
+@noinline
+private rendering_call(r: &EvRun, at: Span, symbol: string, vals: Buf[Const]) -> Flow
+    val fields = vals[0] match
+        ConstPtr(cells, i, _, _) -> cells[i] match
+            ConstRecord(_, found) -> found
+            _ -> return refuse_form(r, at, "a rendering into a buffer this evaluation did not make")
+        _ -> return refuse_form(r, at, "a rendering into a buffer this evaluation did not make")
+
+    val held = fields[0] match
+        ConstStr(text) -> text
+        _ -> ""
+
+    symbol match
+        "sysl.w.buf.put" ->
+            val n = small_arg(vals, 2)
+
+            if n == 0 then return EvNone
+
+            if !charged(r, at, long(n), s"a rendering of $n bytes") then return EvStop
+
+            var bytes: Buf[u8] = buf()
+
+            vals[1] match
+                ConstPtr(xs, lo, _, _) ->
+                    for k in 0..<usize(n)
+                        xs[lo + k] match
+                            ConstInt(b) -> bytes.push(u8(b.to_long().unwrap_or(0)))
+                            _ -> return refuse_form(r, at, "a rendering of something other than bytes")
+                _ -> return refuse_form(r, at, "a rendering of something other than bytes")
+
+            rendering_holds(fields, held + from_utf8_unchecked(bytes.view()))
+        "sysl.w.buf.char" -> rendering_holds(fields, held + s"${char_arg(vals, 1)}")
+        _ ->
+            vals[1] match
+                ConstPtr(cells, i, _, _) -> written_over(cells, i, ConstStr(held))
+                other -> return through_unowned(r, at, other)
+
+            rendering_holds(fields, "")
+
+    EvNone
+end rendering_call
+
+// A rendering's fields once it holds `text`: the bytes, and how many there are.
+private rendering_holds(fields: Buf[Const], text: string)
+    written_over(fields, 0, ConstStr(text))
+    written_over(fields, 1, ConstInt(from_int(long(text.bytes.len))))
+end rendering_holds
 
 // The `FormatSpec` a rendering routine was handed, which is its last argument.
 private spec_of(vals: Buf[Const]) -> FormatSpec = vals[vals.len() - 1] match
@@ -4621,6 +4692,11 @@ private call_with(r: &EvRun, at: Span, name: string, vals: Buf[Const]) -> Flow
     if writer_routine(routine) then return writer_render(r, at, routine, vals)
 
     if frozen_routine(routine) then return frozen_call(r, at, routine, name, vals)
+
+    val x = r.a.tables.externs.get(name)
+
+    if x.is_some() && rendering_extern(extern_symbol(x.unwrap())) then
+        return rendering_call(r, at, extern_symbol(x.unwrap()), vals)
 
     run_call(r, at, name, vals)
 end call_with

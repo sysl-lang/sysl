@@ -3757,7 +3757,7 @@ value the compiler does not evaluate yet. Each is refused where it was written:
 | any other `extern` | `… it calls 'abs', which is outside the program — nothing outside the program exists while compiling` |
 | an `asm` block | `… it holds an 'asm' block, which is outside the program — nothing outside the program exists while compiling` |
 | a weak reference | `… it uses a 'weak P' — a weak reference answers whether its object is still alive, which is decided by counts kept only when the program runs` |
-| a value rendered through a `display` whose body cannot run | `… it calls 'R.display', which prints, which is outside the program — nothing outside the program exists while compiling` |
+| a value rendered through a `display` whose body cannot run | `… it calls 'R.to_string', which calls 'R.display', which prints, which is outside the program — nothing outside the program exists while compiling` |
 | a pointer converted, a C string | `… it converts a pointer — an address exists only when the program runs` (and `takes the address of a C string`) |
 | module storage filled at run time — a `var`, a `val` computed at startup | `… it reaches 'counter' — 'counter' is filled when the program runs` |
 | C variadic arguments | `… it walks C variadic arguments — C variadic arguments are not evaluated while compiling yet` |
@@ -3835,7 +3835,7 @@ println(f(R(1)))
 ```
 
 ```error
-'f' is 'const', so it runs while compiling, and it calls 'R.display', which prints, which is outside the program — nothing outside the program exists while compiling
+'f' is 'const', so it runs while compiling, and it calls 'R.to_string', which calls 'R.display', which prints, which is outside the program — nothing outside the program exists while compiling
 ```
 
 **Text is rendered while compiling as the program renders it.** A float goes through the library's
