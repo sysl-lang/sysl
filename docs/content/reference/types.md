@@ -845,7 +845,8 @@ function, struct or `impl` may be instantiated at it. A variant whose payload ho
 itself, or through a struct, tuple or enum that must hold one — can never be built, so **a `match`
 may leave it out**; writing the arm anyway stays legal. `never` implements `Eq`, `Ord`, `Hash`,
 `Display` and `Debug`, vacuously, so a type holding it compares, hashes and prints as its other parts
-allow. And **`?` on a `Result[T, never]` needs no `From`**: its failure path is never taken, so it
+allow. An expression that does not finish is still no value to use them on: `exit(1).to_string()`,
+`exit(1) == exit(2)` and `"${exit(1)}"` are refused. And **`?` on a `Result[T, never]` needs no `From`**: its failure path is never taken, so it
 crosses into a function returning any error type.
 
 ```sysl
