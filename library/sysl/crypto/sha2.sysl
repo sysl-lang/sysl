@@ -91,23 +91,25 @@ impl Compression for Sha2Wide
 
     compress(h: *[8]u64, block: []const u8) = sha2_compress(h, block)
 
-// The state SHA-256 starts from (FIPS 180-4 § 5.3.3) and the state SHA-224 starts from (§ 5.3.2).
-//
-// They are what `sha256_compress` is chained from: copy one into an eight-word state, compress each
-// padded block into it, and the words are the digest (SHA-224 keeps the first seven).
+/** The state SHA-256 starts from (FIPS 180-4 § 5.3.3) and the state SHA-224 starts from (§ 5.3.2).
+ *
+ * They are what `sha256_compress` is chained from: copy one into an eight-word state, compress each
+ * padded block into it, and the words are the digest (SHA-224 keeps the first seven).
+ */
 val sha256_init: [8]u32 = iv256
 val sha224_init: [8]u32 = iv224
 
-// One 64-byte block of SHA-256 into `state`, in place, and nothing more.
-//
-// This is the compression function alone, for a caller that owns the rest: it does no buffering, no
-// padding and no finalisation, so the caller pads the message (FIPS 180-4 § 5.1.1) and feeds the
-// blocks in order. The same function serves SHA-224, which differs only in its initial state and in
-// keeping seven of the eight result words. The words are big-endian numbers, as in the standard; the
-// block is read big-endian.
-//
-// **Traps unless `block.len == 64`**: a short block is a caller's bug and a long one would silently
-// ignore its tail.
+/** One 64-byte block of SHA-256 into `state`, in place, and nothing more.
+ *
+ * This is the compression function alone, for a caller that owns the rest: it does no buffering, no
+ * padding and no finalisation, so the caller pads the message (FIPS 180-4 § 5.1.1) and feeds the
+ * blocks in order. The same function serves SHA-224, which differs only in its initial state and in
+ * keeping seven of the eight result words. The words are big-endian numbers, as in the standard; the
+ * block is read big-endian.
+ *
+ * **Traps unless `block.len == 64`**: a short block is a caller's bug and a long one would silently
+ * ignore its tail.
+ */
 sha256_compress(state: *[8]u32, block: []const u8)
     if block.len != 64
         trap()
@@ -115,40 +117,49 @@ sha256_compress(state: *[8]u32, block: []const u8)
     sha2_compress(state, block)
 end sha256_compress
 
-// A hasher for one of the four digests.
-//
-// **The genericity stops here, deliberately.** `Sha[C]` is one implementation serving every hash in
-// this module, and that is worth having — but it is a fact about how they are *written*, not
-// something a caller should have to know. A public generic would drag its bound into the public
-// surface with it, and `Compression` and `Word` declare names general enough that the standard
-// library claiming them would collide with the next program that wanted one. So the four widths are
-// four ordinary types, and the traits behind them are the module's own business.
-//
-// Each is `update` as often as you like, then `finish` into storage the caller owns. Copying a
-// hasher copies the hash in progress, so a common prefix can be hashed once and finished several
-// ways.
+/** A hasher for one of the four digests.
+ *
+ * **The genericity stops here, deliberately.** `Sha[C]` is one implementation serving every hash in
+ * this module, and that is worth having — but it is a fact about how they are *written*, not
+ * something a caller should have to know. A public generic would drag its bound into the public
+ * surface with it, and `Compression` and `Word` declare names general enough that the standard
+ * library claiming them would collide with the next program that wanted one. So the four widths are
+ * four ordinary types, and the traits behind them are the module's own business.
+ *
+ * Each is `update` as often as you like, then `finish` into storage the caller owns. Copying a
+ * hasher copies the hash in progress, so a common prefix can be hashed once and finished several
+ * ways.
+ */
 struct Sha224
     private[crypto] inner: Sha[Sha2Narrow]
 
+    /** Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). */
     update(*self, data: []const u8) = self.inner.update(data)
+    /** Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). */
     finish(*self, digest: []u8) -> Result[unit, Fault] = self.inner.finish(digest)
 
 struct Sha256
     private[crypto] inner: Sha[Sha2Narrow]
 
+    /** Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). */
     update(*self, data: []const u8) = self.inner.update(data)
+    /** Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). */
     finish(*self, digest: []u8) -> Result[unit, Fault] = self.inner.finish(digest)
 
 struct Sha384
     private[crypto] inner: Sha[Sha2Wide]
 
+    /** Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). */
     update(*self, data: []const u8) = self.inner.update(data)
+    /** Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). */
     finish(*self, digest: []u8) -> Result[unit, Fault] = self.inner.finish(digest)
 
 struct Sha512
     private[crypto] inner: Sha[Sha2Wide]
 
+    /** Takes `data` into the hash; may be called as often as you like, with pieces of any length (empty too). */
     update(*self, data: []const u8) = self.inner.update(data)
+    /** Pads the message and writes the digest into the front of `digest`, answering `Err(DigestTooSmall)` if `digest` is shorter than the hash's digest size (and writing nothing). */
     finish(*self, digest: []u8) -> Result[unit, Fault] = self.inner.finish(digest)
 
 // A hasher in progress shows as how many bytes it has taken in, `Sha256(bytes: 3)`: its chaining
@@ -165,23 +176,28 @@ impl Display for Sha384
 impl Display for Sha512
     display(self, out: *Writer, fmt: FormatSpec) = display_fact("Sha512", "bytes: ", self.inner.total, out, fmt)
 
+/** A hasher ready for its first `update`, for SHA-224. */
 new_sha224() -> Sha224 = Sha224(started(iv224, 28))
+/** A hasher ready for its first `update`, for SHA-256. */
 new_sha256() -> Sha256 = Sha256(started(iv256, 32))
+/** A hasher ready for its first `update`, for SHA-384. */
 new_sha384() -> Sha384 = Sha384(started(iv384, 48))
+/** A hasher ready for its first `update`, for SHA-512. */
 new_sha512() -> Sha512 = Sha512(started(iv512, 64))
 
-// The four digests, each answering the bytes it is defined to produce.
-//
-// **A digest is bytes, not text.** The guide program this came from ended every one of these in
-// `hex_string(…)`, which is right for something whose job is to print test vectors and wrong for a
-// library twice over: it builds a string, so it allocates and the module could not be used where
-// there is no allocator — which the `@no_alloc` in this file's header is now the compiler holding
-// it to; and a caller who wants the digest *as a digest* — to compare it, to sign
-// it, to key an HMAC with it — would have to parse the text back. Rendering is one call away and
-// composes, `hex_string(sha256(data))`, which is why this module imports nothing to do it.
-//
-// The length is in the type rather than in a field, so the array a caller receives is exactly the
-// digest and there is no partially-filled buffer to carry a length beside.
+/** The four digests, each answering the bytes it is defined to produce.
+ *
+ * **A digest is bytes, not text.** The guide program this came from ended every one of these in
+ * `hex_string(…)`, which is right for something whose job is to print test vectors and wrong for a
+ * library twice over: it builds a string, so it allocates and the module could not be used where
+ * there is no allocator — which the `@no_alloc` in this file's header is now the compiler holding
+ * it to; and a caller who wants the digest *as a digest* — to compare it, to sign
+ * it, to key an HMAC with it — would have to parse the text back. Rendering is one call away and
+ * composes, `hex_string(sha256(data))`, which is why this module imports nothing to do it.
+ *
+ * The length is in the type rather than in a field, so the array a caller receives is exactly the
+ * digest and there is no partially-filled buffer to carry a length beside.
+ */
 sha224(data: []const u8) -> [28]u8
     var s = new_sha224()
     var out: [28]u8
