@@ -2983,6 +2983,37 @@ println(scaled(4, n))
 'k' of 'scaled' is a 'const' parameter, so its argument must be a constant — a literal, a 'const', or an expression over them
 ```
 
+One with no default that the call leaves out is a missing argument, counted against the parameters
+as they were written:
+
+```sysl
+scaled(x: int, const k: int) -> int = x * k
+
+println(scaled(4))
+```
+
+```error
+function 'scaled' takes 2 arguments, but 1 argument was given
+```
+
+A check in the body may point at the argument: `at = k` in a `compile_error` or a
+`compile_warning` names a `const` parameter as it names any other, and the message lands on what the
+caller wrote there, through every function that hands the parameter on. The length of a `string` one
+is a constant too.
+
+```sysl
+field(const name: string, const v: u64) -> u64
+    if const name.len == 0 || v > 15
+        compile_error(s"'$name' holds four bits", at = v)
+    v
+
+println(field("daif", 99))
+```
+
+```error
+'daif' holds four bits
+```
+
 The `const` parameters become the leading value arguments of one instantiation, in the order they
 were written. One left to its default ahead of one that is given would leave a hole in that list, so
 it is refused:
