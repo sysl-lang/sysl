@@ -562,6 +562,132 @@ Thumb's floating-point registers hold no vectors, RISC-V's vector registers have
 a build with `general_regs_only` has turned the registers off. A float on those machines goes through
 an integer of the same width, as before.
 
+## A constant in a function's block
+
+An operand is a value the program holds while it runs. Some of what an instruction says is not a
+value at all but part of its spelling: an immediate, the option word of a barrier, the name of a
+system register. **A `{name}` that no operand of the arm declares, and that names a constant in
+scope, is written into the instruction's text.** The constant may be a `const` parameter of the
+function, a value parameter in brackets, a `const` in the function, or a `const` of the module:
+
+```sysl
+add(const by: int, n: int) -> int
+    var v = n
+    asm
+        [aarch64]
+            "add {v}, {v}, #{by}"
+            inout v : reg
+        [riscv64, riscv32]
+            "addi {v}, {v}, {by}"
+            inout v : reg
+        [x86_64]
+            "addl ${by}, {v}"
+            inout v : reg
+        [thumb, craft, wasm32] unavailable "not shown here"
+    v
+
+println(add(2, 40))
+println(add(-1, 40))
+```
+
+```output
+42
+39
+```
+
+`{v}` is an operand, and the compiler picks its register. `{by}` is declared by nothing, and it is
+a `const` parameter, so each call's instruction carries its own number: `#2` in one copy of the
+function and `#-1` in the other. What is written depends on the constant's type:
+
+| the constant is | what is written | example |
+|---|---|---|
+| an integer | its decimal digits, with a `-` if negative | `#{by}` → `#2` |
+| a `bool` | `1` or `0` | `#{on}` → `#1` |
+| a variant of a simple enum | the variant's name, whatever number it stands for | `{opt}` → `ish` |
+| a string | its text | `{reg}` → `tpidr_el0` |
+
+A simple enum is how a function takes one of a fixed set of words, and a string is how it takes any
+word. Each is checked by the assembler once it is in place:
+
+```sysl build=c target=aarch64-freestanding
+enum Barrier
+    sy
+    ish
+    ishst
+
+sync(const opt: Barrier)
+    asm
+        [aarch64]
+            "dsb {opt}"
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+read(const reg: string) -> u64
+    var v: u64 = 0
+    asm
+        [aarch64]
+            "mrs {v}, {reg}"
+            out v : reg
+        [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+    v
+
+@export("kmain")
+kmain() -> u64
+    sync(ishst)
+    read("tpidr_el1")
+```
+
+The assembler reads `dsb ishst`, and an `mrs` naming `tpidr_el1`. A brace inside a string is written as that
+brace and opens no placeholder.
+
+**A declared operand always wins.** The operands of the arm are looked at first, so a block's
+`{name}` means the operand wherever one is declared under that name, whatever constants are in
+scope. Among constants the nearest binding is the one written, as everywhere else: a `const` in the
+function, then the function's parameters, then the module's.
+
+**Only a constant is written.** A variable, an ordinary parameter and module storage hold their
+values while the program runs, and the text is settled while compiling. A variable hides a constant
+of its name here as it does in any expression. Such a name must be an operand, and the refusal says
+so:
+
+```sysl
+bump(by: int, n: int) -> int
+    var v = n
+    asm
+        [aarch64, riscv64, riscv32, x86_64]
+            "add {v}, {v}, {by}"
+            inout v : reg
+        [thumb, craft, wasm32] unavailable "not shown here"
+    v
+
+println(bump(2, 40))
+```
+
+```error
+'{by}' names an operand this assembly does not declare. Add 'in by : reg' or 'out by : reg', or write the brace as part of an instruction some other way
+```
+
+A constant of another kind (a float, a `char`) has no text an instruction takes, and is refused:
+
+```sysl
+const HALF = 0.5
+
+load()
+    asm
+        [aarch64, riscv64, riscv32, x86_64]
+            "mov x0, #{HALF}"
+        [thumb, craft, wasm32] unavailable "not shown here"
+
+load()
+```
+
+```error
+'{HALF}' is a float, which cannot be written into the instructions: a constant named in an 'asm' block is an integer or a 'bool', written as a number, a simple enum's variant, written as its name, or a string, written as its text
+```
+
+Only the arm being built is read, so a constant another machine's arm names is not asked for.
+[A block at the top of a file](#a-constant-is-written-into-the-text) has no operands, and writes
+integer constants only.
+
 ## What the block destroys
 
 An arm may name registers it destroys beyond its operands:
