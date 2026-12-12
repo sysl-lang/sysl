@@ -717,8 +717,8 @@ println(past(s), top(s))
 ```
 
 That is a rule about inference and nothing else. A constrained type meets the bound, so naming it
-outright is accepted and the parameter is the type named — in a call's own list, in part of one
-(`both[Small, _](s, s)`), at a function's address (`&past[Small]`), or as a generic type's argument:
+outright is accepted and the parameter is the type named — in a call's own list, in the leading
+part of one (`both[Small](s, s)`, the rest inferred), at a function's address (`&past[Small]`), or as a generic type's argument:
 
 ```sysl
 type Small = int within 0..2
