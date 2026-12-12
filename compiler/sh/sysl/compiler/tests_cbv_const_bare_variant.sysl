@@ -1,0 +1,266 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{Search, replace_all}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A bare variant where a constant's type is written: `const W: Csr = mepc`.
+//
+// A bare variant resolves against the enum type its place expects (`reference/modules.md`), and a
+// constant whose type is annotated is such a place. The value has to arrive wherever a constant is
+// read: an expression, another constant, a pattern, an array bound (read while declarations are still
+// being registered), a value argument, and from another module. The cells beside them pin the places
+// that already took a bare variant, and the refusals that must stay refusals.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private cbv_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end cbv_ready
+
+// What a program of these files (module directory, file name, text) prints, or what the build said.
+private cbv_out(files: Buf[(string, string, string)]) -> string
+    val root = make_temp_dir("sysl-cbv").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/sysl.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+
+    for f in files
+        val dir = if f.0 == "" then root else root + "/" + replace_all(f.0, ".", "/")
+
+        make_dir_all(dir).unwrap()
+        write_text(dir + "/" + f.1, f.2).unwrap()
+
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end cbv_out
+
+private cbv_ran(text: string) -> string
+    var fs: Buf[(string, string, string)] = buf()
+
+    fs.push(("", "main.sysl", text))
+    cbv_out(fs)
+
+private cbv_with_limits(limits: string, main: string) -> string
+    var fs: Buf[(string, string, string)] = buf()
+
+    fs.push(("limits", "limits.sysl", limits))
+    fs.push(("", "main.sysl", main))
+    cbv_out(fs)
+
+private cbv_refuses(said: string, part: string) =
+    assert(said.index_of(part).is_some(), s"expected '$part', got: $said")
+
+private val cbv_csr: string = raw"""
+    enum Csr
+        mstatus
+        mepc
+        mcause
+
+    name(c: Csr) -> string =
+        c match
+            mstatus -> "mstatus"
+            mepc -> "mepc"
+            mcause -> "mcause"
+    """
+
+// -- the constant ---------------------------------------------------------------------------------
+
+@test("a module constant of an annotated enum type takes a bare variant")
+cbv_module_constant()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        const W: Csr = mepc
+
+        println(name(W))
+        println(usize(W).to_string())
+        """), "mepc\n1\n")
+end cbv_module_constant
+
+@test("a constant named by another constant, with and without its type, carries the variant")
+cbv_constant_of_a_constant()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        const B = W
+        const C: Csr = W
+        const W: Csr = mcause
+
+        println(name(B))
+        println(name(C))
+        """), "mcause\nmcause\n")
+end cbv_constant_of_a_constant
+
+@test("a local constant takes a bare variant")
+cbv_local_constant()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        go() -> string
+            const L: Csr = mcause
+
+            name(L)
+
+        println(go())
+        """), "mcause\n")
+end cbv_local_constant
+
+@test("the constant is a pattern, and matches only its own variant")
+cbv_constant_as_a_pattern()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        const W: Csr = mepc
+
+        is_w(c: Csr) -> string =
+            c match
+                W -> "W"
+                _ -> "other"
+
+        println(is_w(Csr.mepc) + " " + is_w(Csr.mstatus))
+        """), "W other\n")
+end cbv_constant_as_a_pattern
+
+@test("the constant is read by an array's length, where declarations are still being registered")
+cbv_constant_in_an_array_length()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(raw"""
+        enum Width
+            narrow = 8
+            wide = 64
+
+        val words: [usize(BITS) / 8]u8 = [1, 2, 3, 4, 5, 6, 7, 8]
+        const BITS: Width = wide
+
+        println(words.len.to_string())
+        """), "8\n")
+end cbv_constant_in_an_array_length
+
+@test("the constant is a value argument")
+cbv_constant_as_a_value_argument()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        const M: Csr = mcause
+
+        pick[const c: Csr]() -> int = int(c)
+
+        println(pick[M]().to_string())
+        """), "2\n")
+end cbv_constant_as_a_value_argument
+
+@test("an imported enum's variant is taken bare, and a constant of another module made so is read")
+cbv_across_modules()
+    if !cbv_ready() then return
+
+    val limits = "module limits\n\nenum Csr\n    mstatus\n    mepc\n    mcause\n\nconst W: Csr = mepc\n"
+
+    assert_eq(cbv_with_limits(limits, raw"""
+        import limits.Csr
+
+        const M: Csr = mcause
+        const N = limits.W
+
+        println(int(M).to_string())
+        println(int(N).to_string())
+        println(int(limits.W).to_string())
+        """), "2\n1\n1\n")
+end cbv_across_modules
+
+@test("a constant that shares a variant's name does not stand in for the variant, nor the variant for it")
+cbv_a_constant_named_as_a_variant()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        const mepc = 7
+        const P: Csr = mstatus
+
+        println(mepc.to_string())
+        println(name(P))
+        """), "7\nmstatus\n")
+end cbv_a_constant_named_as_a_variant
+
+// -- the places that already took one -------------------------------------------------------------
+
+@test("an annotated 'val', a field's default, a parameter's default and an array literal take one too")
+cbv_the_other_expected_places()
+    if !cbv_ready() then return
+
+    assert_eq(cbv_ran(cbv_csr + raw"""
+        struct Reg
+            which: Csr = mcause
+            n: int = 1
+
+        pick(c: Csr = mstatus) -> string = name(c)
+
+        val all: [3]Csr = [mstatus, mepc, mcause]
+        val v: Csr = mepc
+
+        println(name(v))
+        println(name(Reg().which))
+        println(pick())
+        println(name(all[2]))
+        """), "mepc\nmcause\nmstatus\nmcause\n")
+end cbv_the_other_expected_places
+
+// -- the refusals ---------------------------------------------------------------------------------
+
+@test("a name that is no variant of the type is still no constant expression")
+cbv_no_such_variant()
+    if !cbv_ready() then return
+
+    cbv_refuses(cbv_ran(cbv_csr + "\nconst X: Csr = nowhere\n\nprintln(name(X))\n"),
+                "the value of 'X' is not a constant expression")
+end cbv_no_such_variant
+
+@test("a name that is a constant of another type is read as that constant, and refused by its type")
+cbv_a_constant_of_another_type()
+    if !cbv_ready() then return
+
+    cbv_refuses(cbv_ran(cbv_csr + "\nconst b = 7\nconst Y: Csr = b\n\nprintln(name(Y))\n"),
+                "'Y' is declared Csr but its value is an integer")
+end cbv_a_constant_of_another_type
+
+@test("a data-carrying enum's variant with no payload is still storage, not a constant")
+cbv_data_enum_is_storage()
+    if !cbv_ready() then return
+
+    cbv_refuses(cbv_ran(raw"""
+        enum Shape
+            Circle(r: int)
+            Empty
+
+        const E: Shape = Empty
+
+        println(1)
+        """), "a constant is a scalar, and Shape carries data in 'Circle', so it is storage")
+end cbv_data_enum_is_storage

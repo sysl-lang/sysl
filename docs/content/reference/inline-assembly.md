@@ -686,7 +686,7 @@ load()
 
 Only the arm being built is read, so a constant another machine's arm names is not asked for.
 [A block at the top of a file](#a-constant-is-written-into-the-text) has no operands, and writes
-integer constants only.
+the same constants in the same way.
 
 ## What the block destroys
 
@@ -906,8 +906,8 @@ accepts.
 ### A constant is written into the text
 
 There are no operands at the top of a file, but there are constants: **`{NAME}` names a `const` in
-scope, and the compiler writes its value into the instructions as a decimal number.** This lets a
-layout shared between the assembly and a struct be stated once. The entry code of an exception
+scope, and the compiler writes its value into the instructions**, exactly as
+[a function's block](#a-constant-in-a-functions-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
 handler reserves a frame and saves registers at fixed offsets; written with `sizeof` and `offsetof`,
 the assembly follows any field added to `Frame`:
 
@@ -938,10 +938,58 @@ extern "trap_entry" trap_entry()
 kmain() -> int = 0
 ```
 
-The assembler reads `sub sp, sp, #256` and `str x0, [sp, #240]`. **Only an integer constant is
-written**: a literal, a `const`, `sizeof`, `alignof`, `offsetof`, or arithmetic over them, which is
-anything a `const` may be. A name that is anything else is refused, in every arm. Storage has a value
-only while the program runs:
+The assembler reads `sub sp, sp, #256` and `str x0, [sp, #240]`. An integer constant is a literal, a
+`const`, `sizeof`, `alignof`, `offsetof`, or arithmetic over them, and is written as its decimal
+digits. **A `bool`, a variant of a simple enum and a string are written as a function's block writes
+them**: `1` or `0`, the variant's name, the text. A register named once is then named everywhere:
+
+```sysl build=c target=riscv64-freestanding
+enum Csr
+    mtvec
+    mepc
+
+const VECTOR: Csr = mtvec
+const TABLE = "trap_table"
+const DIRECT = false
+
+asm
+    [riscv64]
+        ".globl trap_init"
+        "trap_init:"
+        "la t0, {TABLE}"
+        "ori t0, t0, {DIRECT}"
+        "csrw {VECTOR}, t0"
+        "ret"
+        "{TABLE}:"
+        "j {TABLE}"
+    [x86_64, aarch64, thumb, riscv32, craft, wasm32] unavailable "this kernel boots on riscv64 only"
+
+extern "trap_init" trap_init()
+
+@export("kmain")
+kmain() -> int = 0
+```
+
+The assembler reads `la t0, trap_table`, `ori t0, t0, 0` and `csrw mtvec, t0`. A string's own braces
+reach the assembler as they are and open no placeholder. A float or a `char` has no text an
+instruction takes, and is refused as it is in a function:
+
+```sysl target=aarch64-freestanding
+const HALF = 0.5
+
+asm
+    [aarch64] "fmov d0, #{HALF}"
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+println(1)
+```
+
+```error
+'{HALF}' is a float, which cannot be written into the instructions: a constant named in an 'asm' block is an integer or a 'bool', written as a number, a simple enum's variant, written as its name, or a string, written as its text
+```
+
+A name that is no constant is refused, in every arm. Storage has a value only while the program
+runs:
 
 ```sysl target=aarch64-freestanding
 static var depth: u64 = 0
@@ -957,8 +1005,7 @@ println(depth)
 '{depth}' is not a constant: it names storage, whose value exists only while the program runs
 ```
 
-A string, a `bool`, a `char` or a float is not a number the instructions can take. A name that
-refers to nothing is most likely a brace meant for the assembler, so the diagnostic suggests the
+A name that refers to nothing is most likely a brace meant for the assembler, so the diagnostic suggests the
 doubled form:
 
 ```sysl target=aarch64-freestanding
