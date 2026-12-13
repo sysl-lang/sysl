@@ -1025,3 +1025,38 @@ agc_items_of_a_bad_command_line()
     if !agc_ready() then return
 
     assert_eq(agc_ran(agc_driver(), ["-Ia", "-q"]), "err: unknown option -q\n")
+
+// --- joined values ------------------------------------------------------------------------------
+//
+// A C compiler's `-O`, read from a real `argv`: its value only in its own word, a bare use standing
+// for `1`, and `--std` refusing a bare use. The cases of every edge are `sysl/args/joined_tests.sysl`;
+// these two are the program a user runs, `parse_or_exit` and all.
+private agc_joined() -> string = raw"""
+    import sysl.args.*
+
+    main(args: []string)
+        var opt  = short_option('O', "level", "optimise").joined_value_or("1")
+        var std  = long_option("std", "standard", "the language standard").joined_value()
+        var spec = options("cc", [opt, std], operands = "file...")
+        var p    = parse_or_exit(spec, args)
+
+        println("O", p.values(opt), "std", p.value_or(std, "-"), "files", p.positionals)
+    """
+
+@test("a bare joined option leaves the next word an operand")
+agc_joined_bare_leaves_the_operand()
+    if !agc_ready() then return
+
+    assert_eq(agc_ran(agc_joined(), ["-O", "t.c", "-O2", "--std=c11", "u.c"]),
+              "O [1, 2] std c11 files [t.c, u.c]\n")
+
+@test("and a bare one with no default goes to standard error and exits 2")
+agc_joined_bare_refused()
+    if !agc_ready() then return
+
+    val r = agc_outcome(agc_joined(), ["--std", "c11", "t.c"])
+
+    assert_eq(r.code, 2)
+    assert_eq(r.out, "")
+    assert(r.err.starts_with("cc: error: --std requires its value attached, as in --std=<standard>\n"),
+           s"got: ${r.err}")

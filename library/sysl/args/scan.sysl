@@ -32,7 +32,8 @@ import sysl.text.*
 // **What `value` will take is the next word, whatever it looks like.** `-o --verbose` sets the
 // output to the text `--verbose`, which is what getopt has always done and what every program that
 // has ever had to write out a file called `-` depends on. A user who means an operand writes
-// `--out=--verbose` or moves the word.
+// `--out=--verbose` or moves the word. An option whose value may only stand in its own word -- a C
+// compiler's `-O2`, `-std=c11` -- asks with `joined_value` instead, which never looks past the word.
 //
 // **There is deliberately no `Iterate`, so `for arg in a` does not compile.** A `for` walks a *copy*
 // of its cursor (`sysl.iter`), so the `value` call inside the loop would advance a cursor the loop
@@ -53,15 +54,20 @@ enum Arg
 /** Why a command line could not be read.
  *
  * The first two are the scanner's own and are about *shape*: a value that was asked for and is not
- * there, and one that is there and was never asked for. The last two belong to the layer above,
- * which is the only one that knows what the options are -- they live here so that a program handling
- * failure has one type to match on rather than one per layer.
+ * there, and one that is there and was never asked for. The rest belong to the layer above, which is
+ * the only one that knows what the options are -- they live here so that a program handling failure
+ * has one type to match on rather than one per layer.
+ *
+ * `DetachedValue` is an option whose value may only be written in its own word (`-O2`, `--std=c11`)
+ * given bare, with no value there and no default for a bare use. `form` is how the value should have
+ * been written -- `-O<level>` -- which is what the message offers the user instead.
  */
 enum ArgError derives Eq
     MissingValue(option: string)
     UnexpectedValue(option: string)
     UnknownOption(option: string)
     BadValue(option: string, value: string, want: string)
+    DetachedValue(option: string, form: string)
 
     /** A sentence, in the terms the user wrote rather than in the parser's.
      *
@@ -70,10 +76,11 @@ enum ArgError derives Eq
      * option than the one the user is looking at.
      */
     message(self) -> string = self match
-        MissingValue(o)    -> s"$o requires a value"
-        UnexpectedValue(o) -> s"$o takes no value"
-        UnknownOption(o)   -> s"unknown option $o"
-        BadValue(o, v, w)  -> s"$o: '$v' is not $w"
+        MissingValue(o)     -> s"$o requires a value"
+        UnexpectedValue(o)  -> s"$o takes no value"
+        UnknownOption(o)    -> s"unknown option $o"
+        BadValue(o, v, w)   -> s"$o: '$v' is not $w"
+        DetachedValue(o, f) -> s"$o requires its value attached, as in $f"
 end ArgError
 
 /** So that `println(e)` and `f"$e%s"` say the sentence rather than the shape of the value. */
@@ -192,6 +199,30 @@ struct Scan
 
         Err(MissingValue(self.last))
     end value
+
+    /** The value written in the same word as the option just reported, or `None` where there is none.
+     *
+     * Two places only: after a long option's `=` (`--std=c11`), and as the rest of a short option's
+     * word (`-O2`, or the `2` of `-gO2`). **The next word is never taken**, which is what an option in
+     * the manner of a C compiler's `-O` wants: `-O 1 t.c` is `-O` given bare and two operands, and
+     * `-O t.c` does not make `t.c` the level. A value attached and empty (`--std=`) is `Some("")`,
+     * as it is for `value`.
+     */
+    joined_value(*self) -> Option[string]
+        if self.attached.is_some()
+            var v = self.attached
+
+            self.attached = None
+            return v
+
+        if self.bundle.len > 0
+            var v = self.bundle
+
+            self.bundle = ""
+            return Some(v)
+
+        None
+    end joined_value
 
     /** Every word that is left, read as operands whatever they look like.
      *

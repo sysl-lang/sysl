@@ -238,14 +238,19 @@ enum ArgError
     UnexpectedValue(option: string)
     UnknownOption(option: string)
     BadValue(option: string, value: string, want: string)
+    DetachedValue(option: string, form: string)
 ```
 
 Why a command line could not be read.
 
 The first two are the scanner's own and are about *shape*: a value that was asked for and is not
-there, and one that is there and was never asked for. The last two belong to the layer above,
-which is the only one that knows what the options are -- they live here so that a program handling
-failure has one type to match on rather than one per layer.
+there, and one that is there and was never asked for. The rest belong to the layer above, which is
+the only one that knows what the options are -- they live here so that a program handling failure
+has one type to match on rather than one per layer.
+
+`DetachedValue` is an option whose value may only be written in its own word (`-O2`, `--std=c11`)
+given bare, with no value there and no default for a bare use. `form` is how the value should have
+been written -- `-O<level>` -- which is what the message offers the user instead.
 
 | Member | Signature | Description |
 |---|---|---|
@@ -272,6 +277,8 @@ struct Opt
     long: Option[string]
     arg: Option[string]
     help: string
+    joined: bool
+    bare: Option[string]
 ```
 
 One option a program accepts.
@@ -279,6 +286,11 @@ One option a program accepts.
 Built through the six constructors below rather than by writing the fields, because what varies
 between them is which parts are absent -- and a call that says `flag('v', "verbose", …)` reads as
 what it is, where `Opt(Some('v'), Some("verbose"), None, …)` reads as bookkeeping.
+
+| Member | Signature | Description |
+|---|---|---|
+| `joined_value` | `joined_value(self) -> Opt` | The same option with its value written only in its own word, the way a C compiler reads `-O2` and `-std=c11`: `-O2`, `-gO2` and `--opt=2` give it a value, and a bare `-O` or `--opt` never takes the next word -- `cc -O t.c` compiles `t.c`. |
+| `joined_value_or` | `joined_value_or(self, bare: string) -> Opt` | The same, with a bare use standing for `bare` rather than refused -- gcc's `-O` meaning `-O1`. |
 
 ### `Options`
 
@@ -357,6 +369,7 @@ the fields below are what they are rather than a pointer into something shared.
 | `option` | `option -> string` | The option most recently reported, as it was written -- `-o` or `--output`. |
 | `next` | `next(*self) -> Result[Option[Arg], ArgError]` | The next option or operand, or `None` at the end of the line. |
 | `value` | `value(*self) -> Result[string, ArgError]` | The value belonging to the option just reported, from wherever the user put it. |
+| `joined_value` | `joined_value(*self) -> Option[string]` | The value written in the same word as the option just reported, or `None` where there is none. |
 | `rest` | `rest(*self) -> []string` | Every word that is left, read as operands whatever they look like. |
 
 ## Implementations
