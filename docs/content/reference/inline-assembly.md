@@ -1238,16 +1238,15 @@ cannot include 'user/hello.elf' with '.incbin': there is no file at '
 ## System registers and barriers
 
 On AArch64 most of a kernel's interaction with the processor is a single instruction: `mrs` to read
-a system register, `msr` to write one, and a barrier. Written with `asm`, each would need its own
-function around a block with an `unavailable` arm for every other processor, since the register's
-name is part of the instruction text. Five built-in forms express them directly instead:
+a system register, `msr` to write one, and a barrier. The standard library has a function for each,
+written with `asm` the way this page describes, so a kernel calls them like any other function:
 
 ```sysl build=c target=aarch64-freestanding
 @export("kmain")
 kmain(vectors: u64) -> u64
     write_sysreg("vbar_el1", vectors)
     isb()
-    write_sysreg("daifclr", 2)
+    write_pstate("daifclr", 2)
     dsb(sy)
     dmb(ish)
     read_sysreg("cntfrq_el0")
@@ -1255,29 +1254,30 @@ kmain(vectors: u64) -> u64
 
 - **`read_sysreg(name) -> u64`** is `mrs`, and **`write_sysreg(name, value)`** is `msr`. The value is
   a `u64`; a narrower unsigned value converts to it implicitly.
-- **`dsb(option)`, `dmb(option)` and `isb()`** are the barriers. The option is one of the
-  architecture's twelve words (`sy`, `st`, `ld`, `ish`, `ishst`, `ishld`, `nsh`, `nshst`, `nshld`,
-  `osh`, `oshst`, `oshld`); `isb` has only `sy`, so it takes none.
+- **`write_pstate(field, value)`** is `msr` with an immediate, for a PSTATE field.
+- **`dsb(option)`, `dmb(option)` and `isb()`** are the barriers. The option is a `BarrierOption`,
+  one of the architecture's twelve words (`sy`, `st`, `ld`, `ish`, `ishst`, `ishld`, `nsh`, `nshst`,
+  `nshld`, `osh`, `oshst`, `oshld`); `isb` has only `sy`, so it takes none.
 
-These are not assembly: each becomes the LLVM intrinsic for the instruction
-(`llvm.read_volatile_register`, `llvm.write_register`, `llvm.aarch64.dsb`/`dmb`/`isb`), so the
-optimizer knows what each one does. **A read is never merged with another read or moved past a
-store**: reading `icc_iar1_el1` acknowledges an interrupt, so two reads must remain two `mrs`
-instructions.
+Each is one `asm` block with side effects that clobbers memory, so the optimizer keeps every one
+where the program put it. **A read is never merged with another read or moved past a store**:
+reading `icc_iar1_el1` acknowledges an interrupt, so two reads must remain two `mrs` instructions.
+They are ordinary functions: a declaration of the same name in your own module takes the name, and
+`import sysl.isb` imports one like any other member of `sysl`.
 
-**The name is part of the instruction, so it must be known at compile time**: a string literal or a
-`const` string. It is the Arm architecture's name in any letter case (`CurrentEL`, `cntv_ctl_el0`),
-or the generic `s<op0>_<op1>_c<n>_c<m>_<op2>` (`s3_3_c14_c0_0`). The compiler asks the back end that
-will build the program whether it supports that register **in the direction it is used**
-(`CurrentEL` can be read but not written, `icc_eoir1_el1` written but not read), so an unknown name
-is refused by sysl rather than by LLVM:
+**The name is part of the instruction, so it must be known at compile time**: it is a `const`
+parameter, so the argument is a string literal, a `const` string, or an expression over them. It
+is the Arm architecture's name in any letter case (`CurrentEL`, `cntv_ctl_el0`), or the generic
+`s<op0>_<op1>_c<n>_c<m>_<op2>` (`s3_3_c14_c0_0`). The assembler of the target that will build the
+program checks that register **in the direction it is used** (`CurrentEL` can be read but not
+written, `icc_eoir1_el1` written but not read), and its refusal points at the caller's string:
 
 ```sysl target=aarch64-freestanding
 println(read_sysreg("esr_el9"))
 ```
 
 ```error
-LLVM's AArch64 back end has no system register 'esr_el9' it can read
+the assembler for aarch64 does not take 'esr_el9' here, in 'mrs {value}, esr_el9': expected readable system register
 ```
 
 ```sysl target=aarch64-freestanding
@@ -1286,12 +1286,13 @@ println(read_sysreg(which))
 ```
 
 ```error
-'read_sysreg' spells the register into the instruction, so its name has to be known while compiling
+'name' of 'sysl.read_sysreg' is a 'const' parameter, so its argument must be a constant — a literal, a 'const', or an expression over them
 ```
 
-**A PSTATE field takes a constant.** `daifset`, `daifclr`, `spsel`, `pan`, `uao`, `dit`, `ssbs` and
-`tco` are written by `msr` from an immediate inside the instruction, so the value must be a constant
-from 0 to 15 (`allint` and `pm` take 0 or 1):
+**A PSTATE field is written with `write_pstate`, from a constant.** `daifset`, `daifclr`, `spsel`,
+`pan`, `uao`, `dit`, `ssbs` and `tco` are written by `msr` from an immediate inside the instruction,
+so the value is a `const` parameter from 0 to 15 (`allint` and `pm` take 0 or 1). `write_sysreg`
+refuses a PSTATE field and names the function to use:
 
 ```sysl target=aarch64-freestanding
 mask(bits: u64)
@@ -1301,17 +1302,26 @@ mask(2)
 ```
 
 ```error
-'daifset' is a PSTATE field, which 'msr' writes from an immediate inside the instruction — the value has to be a constant from 0 to 15
+'daifset' is a PSTATE field, which 'msr' writes from an immediate inside the instruction — write it with write_pstate("daifset", n), where n is a constant from 0 to 15
 ```
 
-A barrier's option is a word of the instruction, not a value, so it is written at the call:
+```sysl target=aarch64-freestanding
+write_pstate("daifclr", 16)
+```
+
+```error
+'daifclr' is a PSTATE field that holds 0 to 15, and this constant does not fit
+```
+
+A barrier's option is a word of the instruction, not a value, so it is a `const` enum parameter
+written at the call:
 
 ```sysl target=aarch64-freestanding
 dsb(full)
 ```
 
 ```error
-'dsb' takes one of the architecture's options written here — sy, st, ld, ish, ishst, ishld, nsh, nshst, nshld, osh, oshst, oshld — and this is not one
+'full' is not a variant of BarrierOption — this argument stands where the declaration wrote 'const' of that enum, so it is one of sy, st, ld, ish, ishst, ishld, nsh, nshst, nshld, osh, oshst, oshld
 ```
 
 ### Cache, TLB and translation maintenance
@@ -1345,20 +1355,20 @@ remap(entry: *u64, page: u64, va: u64) -> u64
   barrier the read needs cannot be left out.
 
 An address may be a `u64` or a raw pointer; `tlbi`'s operand is not an address, so it is a `u64`
-only. Each form is one block of inline assembly (LLVM has intrinsics for almost none of them), and it
-clobbers memory: **it is never moved past a load or store, and two identical ones are never merged
-into one**.
+only. Each function is one block of inline assembly, and it clobbers memory: **it is never moved
+past a load or store, and two identical ones are never merged into one**.
 
-The operation is a word of the instruction, written at the call like a barrier's option, and the
-operation determines whether a register operand is read. Leaving the operand off an operation that
-reads one, or adding one to an operation that takes none, is refused:
+The operation is a word of the instruction, a `const` enum parameter written at the call like a
+barrier's option (`TlbiOp`, `DcOp`, `IcOp`, `AtOp`), and the operation determines whether a register
+operand is read. Leaving the operand off an operation that reads one, or adding one to an operation
+that takes none, is refused:
 
 ```sysl target=aarch64-freestanding
 tlbi(vae1is)
 ```
 
 ```error
-'tlbi(vae1is)' takes a register operand, the u64 naming the page, the ASID or both — tlbi(vae1is, page)
+this 'tlbi' operation takes a register operand, the u64 naming the page, the ASID or both — tlbi(vae1is, page)
 ```
 
 ```sysl target=aarch64-freestanding
@@ -1366,15 +1376,15 @@ dc(cisw, 0)
 ```
 
 ```error
-'dc' takes one of the operations written here — civac, cvac, cvau, ivac, zva — and this is not one
+'cisw' is not a variant of DcOp — this argument stands where the declaration wrote 'const' of that enum, so it is one of civac, cvac, cvau, ivac, zva
 ```
 
 ### What the compiler orders, and what the processor still needs
 
-**The compiler keeps program order around every one of these forms.** No load or store written
-before a `read_sysreg`, a `write_sysreg`, a barrier or a maintenance form is moved after it, none
-written after is moved before it, and a store is not dropped as dead because a second store to the
-same word follows: each form is treated as touching all of memory. That is everything the compiler
+**The compiler keeps program order around every one of these functions.** No load or store written
+before a `read_sysreg`, a `write_sysreg`, a barrier or a maintenance operation is moved after it,
+none written after is moved before it, and a store is not dropped as dead because a second store to
+the same word follows: each one's `asm` clobbers memory, so it is treated as touching all of it. That is everything the compiler
 can promise, because it is everything the compiler controls.
 
 **A floating-point operation is not a memory access, so this order does not hold it.** An ordinary
@@ -1414,14 +1424,14 @@ hand_over(job: u64, target: u64)
 
 **The orderings and the barriers are therefore not two levels of one tool.** An `Ordering` is the
 portable answer between two threads accessing memory; a barrier is the answer wherever one side is
-not a memory access. The forms take no `Ordering` argument for the same reason: the barrier is the instruction
+not a memory access. The barriers take no `Ordering` argument for the same reason: the barrier is the instruction
 that does the ordering, and which barrier is right depends on what the register's effect observes,
 which no ordering expresses.
 
 ### Barriers on an M-profile core
 
 A Cortex-M core (Thumb: `thumbv6m`, `thumbv7m`, `thumbv7em` and `thumbv8m` targets) has `dsb`,
-`dmb` and `isb` too, and the same three forms build them, as `llvm.arm.dsb`/`dmb`/`isb`. The
+`dmb` and `isb` too, and the same three functions build them, each with its Thumb `asm` arm. The
 architecture defines one option there, `sy`, so that is the only word a barrier takes on Thumb:
 
 ```sysl build=c target=thumbv6m-freestanding
@@ -1444,10 +1454,10 @@ an M-profile core's 'dmb' has only the option 'sy' — the architecture reserves
 
 ## Hints: waiting and signalling
 
-Five more forms are the hint instructions a core uses to sleep until something happens and to wake
-the others. Each takes nothing:
+The hint instructions a core uses to sleep until something happens and to wake the others are five
+functions of the library, in scope with no import as `println` is. Each takes nothing:
 
-| form | instruction | AArch64 | M-profile Thumb | RISC-V |
+| function | instruction | AArch64 | M-profile Thumb | RISC-V |
 |---|---|---|---|---|
 | `wfe()` | wait for an event (or an interrupt) | yes | yes | — |
 | `wfi()` | wait for an interrupt | yes | yes | yes |
@@ -1458,11 +1468,11 @@ the others. Each takes nothing:
 The busy-wait hint, `yield` on Arm and `pause` elsewhere, is
 [`sysl.sync.spin_hint()`](/library/sync/#spin-hint), which every processor has an answer for.
 
-On AArch64 each form is `llvm.aarch64.hint` and on Thumb `llvm.arm.hint`, with the instruction's
-number in the architecture's hint space (0 `nop`, 2 `wfe`, 3 `wfi`, 4 `sev`, 5 `sevl`). RISC-V's
-`wfi` and `nop` have no LLVM intrinsic, so each is the instruction as `sideeffect` assembly that
-clobbers memory. This is what clang's `__builtin_arm_wfe()` and Rust's `core::arch::arm::__wfe()` are
-too.
+Each is an ordinary function whose body is an `asm` block holding the one instruction, marked
+[`@inline(always)`](/reference/attributes/#noinline-inline-and-cold-what-the-optimizer-is-told-about-a-definition), so at every optimization
+level the caller holds the instruction itself and no call. `isb()`, among the barriers above, is
+written the same way. Nothing about them is the compiler's: the source is
+`library/sysl/instructions.sysl`, and a program's own function is written as they are.
 
 **Each hint keeps program order, like a barrier.** No load or store is moved across one, and none is
 deleted because it looks unused; a `nop()` written twice is two `nop`s. That is what makes the loop
@@ -1505,9 +1515,12 @@ idle()
 
 ### On other processors
 
-**A processor without an instruction refuses its form**, naming the target and the processors that
+**A processor without an instruction refuses the call**, naming the target and the processors that
 have it, so a module that uses one and is also built for other processors puts those lines behind an
-`#if` for one of them. The system registers and maintenance forms are AArch64's alone:
+`#if` for one of them. A library function's refusal is a `compile_error` in a
+[`@track_caller`](/reference/attributes/#track_caller-a-function-that-reports-its-callers-line)
+function, which is why it is told at the program's call. The system registers and maintenance forms
+are AArch64's alone:
 
 ```sysl target=riscv64-freestanding
 println(read_sysreg("cntfrq_el0"))
@@ -1533,8 +1546,8 @@ sevl()
 'sevl' is an AArch64 instruction, and 'thumbv6m-freestanding' is thumb — put the code that uses it behind '#if aarch64'
 ```
 
-The fourteen names apply only where nothing else claims them: if a function or a local is called
-`isb`, `at` or `nop`, then `isb()`, `at(...)` or `nop()` calls it.
+Every one of these names applies only where nothing else claims it: if a function or a local is
+called `isb`, `at` or `nop`, then `isb()`, `at(...)` or `nop()` calls it.
 
 ## What is not here yet
 
