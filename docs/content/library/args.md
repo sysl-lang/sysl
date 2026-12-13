@@ -456,7 +456,7 @@ var feature  = prefix_option("f", "feature", "a code-generation feature")
 var debug    = short_flag('g', "debug information")
 var spec     = options("cc", [pedantic, std, march, warn, linker, feature, debug], operands = "file...")
 
-val line = ["cc", "-pedantic", "-std", "c17", "-march=armv8-a", "-Wall", "-Werror=format",
+var line = ["cc", "-pedantic", "-std", "c17", "-march=armv8-a", "-Wall", "-Werror=format",
             "-Wl,-rpath,/opt/lib", "-fPIC", "-fno-builtin", "-g", "t.c"]
 
 parse(spec, line) match
