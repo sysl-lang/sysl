@@ -2537,7 +2537,26 @@ retired()
 ```
 
 A generic `@track_caller` function is told as every instance is, at the call that chose its type
-arguments. An `asm` block's [`unavailable`](inline-assembly.md#when-there-is-genuinely-no-answer) arm
+arguments. **A `@track_caller` body hands on an instance's form too**: the walk back from the
+instance passes over a call made inside one, in whatever module, as it passes over a call inside
+the form's own module. That is how a wrapper in another module stays out of the message —
+`sysl.fmt.format_check` is a `@track_caller` wrapper of the check the standard library writes, so a
+program calling it is told at its own call:
+
+```sysl
+import sysl.fmt.format_check
+
+@track_caller
+expect_int[T]() = format_check["%d", T, false]()
+
+expect_int[bool]()
+```
+
+```error
+format '%d' expects an integer, but the value has type bool
+```
+
+An `asm` block's [`unavailable`](inline-assembly.md#when-there-is-genuinely-no-answer) arm
 is a refusal of the same kind, and in a `@track_caller` function it is told at each call too.
 
 Both are names a program may take for its own: a function or a local called `compile_warning` is

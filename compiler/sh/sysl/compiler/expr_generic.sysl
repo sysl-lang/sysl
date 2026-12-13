@@ -202,13 +202,17 @@ const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Fun
             _ -> a)
     end for
 
-    // A call that does not fill the list -- a `const` parameter or an ordinary one left out, or more
-    // arguments than parameters -- is miscounted like any other call, told of the list as it was
-    // written: `write_sysreg("daif")` takes 2 arguments and was given 1, not 1 and 0.
+    // A call that does not fill the list is miscounted like any other call, told of the list as it
+    // was written: `write_sysreg("daif")` takes 2 arguments and was given 1, not 1 and 0. A `const`
+    // parameter left out is refused here, having no place in the prefix. An ordinary one left out, or
+    // one argument too many, is found where every call's count is -- after the `const` arguments are
+    // read, so a variant that is not one is still what the call is told first -- and that refusal
+    // takes this wording (`const_call_miscount`).
     val miscount = const_param_arity(written, f.decl, args)
 
-    if miscount.is_some() then
-        return read_beside_refused(cx, cx.err(span, miscount.unwrap()), args)
+    for k in 0..<taken.len()
+        if taken[k].is_none() && !const_param_defaulted(f.decl, f.decl.tparams[k]) && miscount.is_some() then
+            return read_beside_refused(cx, cx.err(span, miscount.unwrap()), args)
 
     var prefix: Buf[Expr] = buf()
     var gap: Option[usize] = None
@@ -235,8 +239,38 @@ const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Fun
     for t in targ_exprs do prefix.push(t)
 
     note_whole_call(span, args)
-    written_generic_call_at(cx, span, written, key, prefix, rest, expected)
+
+    val outer = pending_miscount
+
+    pending_miscount = if miscount.is_some() then Some((cx.scope.src.name, span, miscount.unwrap())) else None
+
+    val read = written_generic_call_at(cx, span, written, key, prefix, rest, expected)
+
+    pending_miscount = outer
+    read
 end const_param_call
+
+// The arity refusal of the `const`-parameter call being read, over its list as written, beside the
+// file and span of the call: what `bind_params` says in place of its count over the lifted list.
+private var pending_miscount: Option[(string, Span, string)] = None
+
+// The wording of a miscount for the call at `span` in the file `cx` reads, where that call is one of a
+// function with `const` parameters: its whole list as written, not the ordinary parameters lifting
+// left. Any other call -- one inside an argument, or in a body read on the way -- is not that call.
+const_call_miscount(cx: &Analyzer, span: Span) -> Option[string]
+    if pending_miscount.is_none() then return None
+
+    val held = pending_miscount.unwrap()
+
+    if held.0 == cx.scope.src.name && held.1.start == span.start && held.1.end == span.end then Some(held.2)
+    else None
+end const_call_miscount
+
+private const_param_defaulted(d: FuncDecl, name: string) -> bool
+    for b in d.tdefaults
+        if b.name == name then return true
+
+    false
 
 // What a call that did not fill its parameter list is told, over the parameters as the declaration
 // wrote them, `const` ones in their places: the ordinary arity refusal. `None` when every parameter
