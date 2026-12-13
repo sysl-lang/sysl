@@ -256,6 +256,31 @@ enum_value(e: *Emit, en: Type, d: &EnumType, v: EnumVariant, vals: Buf[Val]) -> 
         emit(e, InInsert(tagged, enum_lty(d), VUndef, l_i32(), VInt(v.tag), index_list(0)))
         return tagged
 
+    val slot = scratch_slot(e, enum_lty(d))
+
+    enum_tag_store(e, d, v, slot)
+
+    val p = payload_ptr(e, d, slot)
+
+    // A lone integer of a width short of whole bytes (`Some(x)` over a `u2`) is stored widened to
+    // its bytes: the slot is read back as bytes, and LLVM cannot promote a slot written as `i2` and
+    // read as `i8` to a register, so the narrow store would leave a dead stack slot behind.
+    val lone = lone_narrow_int(e, v, vals)
+
+    if lone.is_some()
+        val (b, x) = lone.unwrap()
+        val wide = LInt((b + 7) / 8 * 8)
+        val z = fresh_reg(e)
+
+        emit(e, InCast(z, CastZExt, LInt(b), x, wide))
+        emit(e, InStore(wide, z, p, AccPlain, None))
+
+        val r = fresh_reg(e)
+
+        emit(e, InLoad(r, enum_lty(d), slot, AccPlain, None))
+        return r
+    end if
+
     var payload: Val = VUndef
 
     for i in 0..<vals.len()
@@ -266,12 +291,6 @@ enum_value(e: *Emit, en: Type, d: &EnumType, v: EnumVariant, vals: Buf[Val]) -> 
                              index_list(variant_field_index(e.layout, v, v.slot(i)))))
             payload = r
 
-    val slot = scratch_slot(e, enum_lty(d))
-
-    enum_tag_store(e, d, v, slot)
-
-    val p = payload_ptr(e, d, slot)
-
     emit(e, InStore(variant_lty(d, v), payload, p, AccPlain, None))
 
     val r = fresh_reg(e)
@@ -279,6 +298,21 @@ enum_value(e: *Emit, en: Type, d: &EnumType, v: EnumVariant, vals: Buf[Val]) -> 
     emit(e, InLoad(r, enum_lty(d), slot, AccPlain, None))
     r
 end enum_value
+
+// The width and value of a variant's only stored field, where that field is an integer whose width
+// is not a whole number of bytes.
+private lone_narrow_int(e: *Emit, v: EnumVariant, vals: Buf[Val]) -> Option[(int, Val)]
+    var found: Option[(int, Val)] = None
+    var stored = 0
+
+    for i in 0..<vals.len()
+        if !zero_sized(v.fields[i].1)
+            stored += 1
+            lty(e, v.fields[i].1) match
+                LInt(b) if b % 8 != 0 -> found = Some((b, vals[i]))
+                _ -> ()
+
+    if stored == 1 then found else None
 
 // The declaration behind an enum type, where the type is one.
 enum_decl(t: Type) -> Option[&EnumType] = underlying(t) match

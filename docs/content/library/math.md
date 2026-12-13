@@ -1088,7 +1088,9 @@ trait ByteOrder
 **The membership is every integer whose width is a whole number of bytes** — `u8` through `u64`,
 the signed widths, `usize`, and `u24` and `u40` too, since three bytes have an order as surely as four
 do. One byte is its own reversal, so `u8` is a member and every member is total. As with `Bits`, the
-compiler provides it and the trait has to be imported to be reached.
+compiler provides it, and its members are reached on an integer with no import, since a member an
+`impl` gives a type travels with the type ([traits](/reference/traits/#reaching-a-member-through-its-trait));
+`import sysl.math.ByteOrder` is owed only to name the trait itself, as a bound.
 
 **`to_be` and `from_be` are the same reversal, and naming both is the point.** `x.to_be()` says "this
 value, about to be written most significant byte first"; `x.from_be()` says "these bytes, read off a

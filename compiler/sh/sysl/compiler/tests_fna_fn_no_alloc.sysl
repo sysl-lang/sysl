@@ -194,6 +194,15 @@ fna_interpolation_that_makes_nothing()
                       "println(thing.plain(), thing.sized(7))\n"),
               "8 4\n")
 
+@test("a bool's and a string's to_string make nothing, so an allocator-free function may call them")
+fna_to_string_that_makes_nothing()
+    if !fna_ready() then return
+
+    assert_eq(fna_ran("@no_alloc\nyes(b: bool) -> usize = b.to_string().len\n\n" +
+                      "@no_alloc\nsame(t: string) -> usize = t.to_string().len\n",
+                      "println(thing.yes(true), thing.yes(false), thing.same(\"abc\"))\n"),
+              "4 5 3\n")
+
 @test("under a builder that makes nothing, a hole that allocates is refused at the hole, by what it reaches")
 fna_interpolation_hole_allocates()
     if !fna_ready() then return
@@ -230,6 +239,30 @@ fna_interpolation_in_a_generic()
 
     fna_check(said, fna_renders("shown"))
     assert_eq(fna_count(said, "error:"), 1)
+// A call to `to_string` or `debug_string` is the making of the string, as an interpolation is: the
+// body that wrote the call is what makes it, and where a chain is quoted it ends at the member as the
+// trait declares it, never at the library member's copy's symbol.
+@test("a chain that ends at a rendering names the body that wrote it and the member as declared, never the copy's symbol")
+fna_a_rendering_member_in_a_chain()
+    if !fna_ready() then return
+
+    val said = fna_err("middle(n: int) -> usize = n.to_string().len\n\nwide(n: u8) -> usize = n.debug_string().len\n\n" +
+                       "outer(n: int) -> usize = middle(n) * 2\n\n" +
+                       "@no_alloc\non_irq(n: int) -> usize = middle(n) + 1\n\n" +
+                       "@no_alloc\nother(n: u8) -> usize = wide(n)\n\n" +
+                       "@no_alloc\nfar(n: int) -> usize = outer(n)\n",
+                       "println(thing.on_irq(3), thing.other(4), thing.far(5))\n")
+
+    assert(fna_says(said, "this reaches 'thing.middle', which makes the string a value renders as, and " +
+                          "'thing.on_irq' declared '@no_alloc'"), said)
+    assert(fna_says(said, "this reaches 'thing.wide', which makes the string a value renders as, and " +
+                          "'thing.other' declared '@no_alloc'"), said)
+    assert(fna_says(said, "this reaches 'thing.outer', which makes the string a value renders as, by the " +
+                          "call path 'thing.far' → 'thing.outer' → 'thing.middle' → 'to_string', and " +
+                          "'thing.far' declared"), said)
+    assert(!said.contains("bound."), said)
+    assert(!said.contains("'debug_string'"), said)
+end fna_a_rendering_member_in_a_chain
 
 @test("a view that would be promoted to the heap is refused in a '@no_alloc' function")
 fna_a_promoted_view()

@@ -33,6 +33,18 @@ import sysl.text.{StrBuilder, str_builder}
 // `hole_counted` points at what the reader wrote there; the rest is positioned at the literal.
 interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes: Buf[InterpHole],
             expected: Option[Type]) -> TExpr
+    // **Whether a value is an interpolator is a question about its `impl`s**, which are filed only
+    // once the members are hoisted. A module file's `@assert` meets one earlier, and is settled again
+    // once they are in (`check_top_level_asserts`); anything else read in that window -- a type's
+    // shape, a signature -- is laid out before any `impl` exists, and is told so.
+    if cx.an.members_pending
+        cx.an.early_interps += 1
+
+        return cx.err(span, s"'${interp_name(written)}\"…\"' cannot be read where a type is laid out " +
+                      "or a signature is read: an interpolation calls its interpolator, and what a " +
+                      "type implements is settled after every type's shape is")
+    end if
+
     val pins = cx.prefix_pins.len()
     val found = interp_prefix(cx, span, written, false)
 
@@ -55,18 +67,6 @@ private struct PrefixFound
 // so (`nested_pieces`), and its own reading tells whatever is wrong with it.
 private interp_prefix(cx: &Analyzer, span: Span, written: Expr, quiet: bool) -> PrefixFound
     val name = interp_name(written)
-
-    // **Whether a value is an interpolator is a question about its `impl`s**, which are filed only
-    // once the members are hoisted. A module file's `@assert` meets one earlier, and is settled again
-    // once they are in (`check_top_level_asserts`); anything else read in that window -- a type's
-    // shape, a signature -- is laid out before any `impl` exists, and is told so.
-    if cx.an.members_pending
-        cx.an.early_interps += 1
-
-        return cx.err(span, s"'${name}\"…\"' cannot be read where a type is laid out or a signature " +
-                      "is read: an interpolation calls its interpolator, and what a type implements " +
-                      "is settled after every type's shape is")
-    end if
     val wanted = plain_bound(library_key("Interpolator"), buf())
     val pins = cx.prefix_pins.len()
     var callee = written

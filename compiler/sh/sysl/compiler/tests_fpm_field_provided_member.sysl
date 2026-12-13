@@ -1,0 +1,246 @@
+module sh.sysl.compiler
+@tests
+
+// A field or a variant beside a trait's PROVIDED member (`reference/traits.md § A field beside a
+// provided member`). The program never wrote the trait's member, and a call is told from a field by
+// its syntax, so the implementation steps aside to a suffix: `c.map` is the field, `c.map(f)`, a bound
+// and an object reach the trait's. A member the block or the type WRITES beside a field is still
+// refused. The harness is `tests_enm_enum_run.sysl`'s.
+
+// A cursor whose fields take two names `Iterate` provides: `map`, which a call reaches from outside,
+// and `fold`, which the provided `sum` calls on `self` from inside its own copied body.
+private fpm_cursor(rest: string) -> string = raw"""
+    struct Cur
+        map: int
+        fold: int
+        at: int
+    end Cur
+    impl Iterate for Cur
+        type Item = int
+        next(*self) -> Option[int]
+            if self.at >= self.map then return None
+            self.at += 1
+            Some(self.at)
+        end next
+    """ + rest
+
+private fpm_named(rest: string) -> string = raw"""
+    trait Named
+        name(self) -> string
+        label(self) -> string = "[" + self.name() + "]"
+    """ + rest
+
+@test("a field named like a provided member reads and writes the field")
+fpm_field_reads_and_writes()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_cursor("var c = Cur(3, 7, 0)\nprintln(c.map, c.fold)\nc.map = 4\nprintln(c.map + 1)\n")),
+              "3 7\n5\n")
+
+@test("a call of that name reaches the trait's member")
+fpm_call_reaches_the_provided_member()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_cursor("val c = Cur(4, 0, 0)\nprintln(c.map(x -> x * 2).sum(), c.count(), c.last())\n")),
+              "20 4 Some(4)\n")
+
+// `sum` is `self.fold(...)` in the trait: the copy read for `Cur` must reach the trait's `fold`, not
+// the field.
+@test("a provided member calling another the field shadows by name still reaches the trait's")
+fpm_provided_body_reaches_the_trait_member()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_cursor("println(Cur(3, 0, 0).sum())\n")), "6\n")
+
+@test("a for loop walks the cursor through the stepped-aside next")
+fpm_for_walks_the_stepped_aside_block()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_cursor("for x in Cur(3, 0, 0) do println(x)\n")), "1\n2\n3\n")
+
+@test("a bound reaches the provided member, not the field")
+fpm_bound_reaches_the_provided_member()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_cursor(
+        "total[I: Iterate[Item = int]](i: I) -> int = i.map(x -> x * 10).sum()\nprintln(total(Cur(3, 0, 0)))\n")),
+        "60\n")
+
+@test("a user trait's default beside a field: the field, the call, a bound and an object")
+fpm_user_trait_default_beside_a_field()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_named(raw"""
+        struct Tag
+            label: int
+        impl Named for Tag
+            name(self) -> string = "tag"
+        shown[N: Named](n: N) -> string = n.label()
+        val t = Tag(7)
+        println(t.label, t.label(), shown(t))
+        val o: &Named = Tag(1)
+        println(o.label())
+        """)), "7 [tag] [tag]\n[tag]\n")
+
+@test("a generic type's field beside a default its generic block leaves alone")
+fpm_generic_instance_field_beside_a_default()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_named(raw"""
+        struct Box[T]
+            label: T
+        impl[T] Named for Box[T]
+            name(self) -> string = "box"
+        shown[N: Named](n: N) -> string = n.label()
+        val b = Box("in")
+        println(b.label, b.label(), shown(b))
+        """)), "in [box] [box]\n")
+
+@test("a variant beside a default the block leaves alone")
+fpm_variant_beside_a_default()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(fpm_named(raw"""
+        enum Shade
+            label
+            dark
+        impl Named for Shade
+            name(self) -> string = if self == Shade.label then "l" else "d"
+        println(Shade.label.label(), Shade.dark.label())
+        """)), "[l] [d]\n")
+
+// The operator a library default answers (`le`, which an `impl Ord` writing `lt` alone leaves to
+// the default) and the interpolation `to_string`
+// stands beside: both are reached through the implementation, never through the field's name.
+@test("a field named like an operator's or a rendering's default leaves the operator and the rendering alone")
+fpm_operator_and_rendering_defaults()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        struct V
+            n: int
+            le: int
+        impl Ord for V
+            lt(self, rhs: V) -> bool = self.n < rhs.n
+        struct S
+            to_string: string
+        impl Display for S
+            display(self, out: *Writer, fmt: FormatSpec) = display_str("S!", out, fmt)
+        val a = V(1, 9)
+        val b = V(2, 9)
+        println(a < b, a <= b, b <= a, a.le(b), a.le)
+        val s = S("field")
+        println(s.to_string, s.to_string(), s"${s}")
+        """), "true true false true 9\nfield S! S!\n")
+
+// -- what stays refused ------------------------------------------------------------------------------
+
+@test("a default the block writes as an override beside a field is refused at the override")
+fpm_written_override_beside_a_field_is_refused()
+    if !enm_ready() then return
+
+    val said = enm_outcome(fpm_named(raw"""
+        struct Tag
+            label: int
+        impl Named for Tag
+            name(self) -> string = "tag"
+            override label(self) -> string = "mine"
+        println(1)
+        """)).0
+
+    assert(said.contains("error: type 'Tag' has both a field and a member named 'label'"), said)
+    assert(said.contains("/main.sysl:8:5\n"), said)
+
+// `t.size` cannot say which it means, so a provided PROPERTY still collides -- and where the trait
+// is another file's, the complaint points at the field in this one, not at the default's span read
+// against this file. The trait also provides a method of a field's name, so the block steps aside;
+// the property collides all the same.
+@test("a provided property beside a field is refused at the field, even in a stepped-aside block")
+fpm_provided_property_beside_a_field_is_refused()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        trait Sized
+            size -> int = 0
+            label(self) -> string = "x"
+        struct Tag
+            label: int
+            size: int
+        impl Sized for Tag
+        println(1)
+        """).0
+
+    assert(said.contains("error: type 'Tag' has both a field and a member named 'size'"), said)
+    assert(said.contains("/main.sysl:6:5\n"), said)
+
+// terndb's `PageMapCursor`, reduced: refused before, with the complaint anchored at the library
+// default's line read against this file -- past its end.
+@test("a library trait's provided method beside a field builds")
+fpm_library_default_beside_a_field_builds()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        struct C
+            map: int
+            at: int
+        impl Iterate for C
+            type Item = int
+            next(*self) -> Option[int] = None
+        println(C(1, 0).map)
+        """).0
+
+    assert_eq(said, "1\n")
+
+@test("a required member the block writes beside a field is refused")
+fpm_required_member_beside_a_field_is_refused()
+    if !enm_ready() then return
+
+    val said = enm_outcome(fpm_named(raw"""
+        struct Tag
+            name: int
+        impl Named for Tag
+            name(self) -> string = "tag"
+        println(1)
+        """)).0
+
+    assert(said.contains("error: type 'Tag' has both a field and a member named 'name'"), said)
+
+@test("a type's own method beside its field is refused")
+fpm_own_method_beside_a_field_is_refused()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        struct Tag
+            label: int
+        impl Tag
+            label(self) -> string = "own"
+        println(1)
+        """).0
+
+    assert(said.contains("error: type 'Tag' has both a field and a member named 'label'"), said)
+
+// -- a neighbour: the loop's `next` is the implementation's, whatever else the type has -----------
+
+// Before, a `for` named `Cur.next` outright, so a type's own `next(self, n)` beside the trait's was
+// what the loop called -- with a missing argument, and nothing printed.
+@test("a for loop calls the implementation's next, not a type's own of that name")
+fpm_for_calls_the_implementations_next()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        struct Cur
+            at: int
+        impl Cur
+            next(self, n: int) -> int = self.at + n
+        impl Iterate for Cur
+            type Item = int
+            next(*self) -> Option[int]
+                if self.at >= 3 then return None
+                self.at += 1
+                Some(self.at)
+            end next
+        var c = Cur(0)
+        println(c.next(10))
+        for x in c do println(x)
+        println(c.next())
+        """), "10\n1\n2\n3\nSome(1)\n")

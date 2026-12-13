@@ -1,0 +1,226 @@
+module sh.sysl.compiler
+@tests
+
+// **A function's type parameter bounded by `Integer` or `FixedPoint` binds to the base of a
+// constrained argument** (`generic.sysl`'s `bind_families`). That is inference only: a call that
+// WRITES the constrained type is instantiated at it, as `&w[Small]` and a `[]Small` argument are, and
+// the family's members answer there through the base and then the subtype's own check
+// (`tests_fmi_family_member_instances.sysl`).
+//
+// A parameter no value settles as the base -- held in a slice, or a `new` type with a range -- stays
+// the type written.
+//
+// Axes: how the parameter is settled (an argument, the written list whole or in part, an argument
+// that holds the type inside a slice, a generic type written in a call); whose parameter it is (a
+// function's, a method's own); the bound (`Integer`, `FixedPoint`, none); the subtype (a range, a
+// second name, a plain `new`, a `new` with a range, a `new` over a range, a predicate); what the body
+// asks (`wrap`, `::Max`, a sum, a method); whether the answer stays in the type (runs) or leaves it
+// (traps); a blanket `impl` reached on the constrained value and through a written instance.
+//
+// Skipped: a function whose address is taken at a written list and `SimpleEnum`, which has no
+// subtype to write (both in `tests_fmi_family_member_instances.sysl`); a user trait whose supertrait
+// is the family (there too); separate compilation, the written list taking the same path as the
+// inferred one once the refusal is gone.
+
+private fbb_small() -> string = "type Small = int within 0..2\n\n"
+
+@test("a body's wrap under an Integer bound runs for a constrained argument, at its base")
+fbb_wrap_runs_at_the_base()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "w[I: Integer](n: I) -> I = I.wrap(n + 5)\n" +
+                      "main()\n    val s: Small = 2\n    println(w(s))\n")
+
+    assert(enm_says(out, "7"), out)
+
+@test("the inferred parameter is the base under the family bound, and the subtype without it")
+fbb_inferred_is_the_base()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "top[I: Integer](n: I) -> I = I::Max\n" +
+                      "widest[T](n: T) -> T = T::Max\n" +
+                      "main()\n    val s: Small = 1\n    println(top(s), widest(s))\n")
+
+    assert(enm_says(out, "2147483647 2"), out)
+
+@test("naming the constrained type at a family bound instantiates at it, the members answering in the subtype")
+fbb_explicit_is_the_subtype()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "w[I: Integer](n: I) -> I = I.wrap(n + 1)\n" +
+                      "top[I: Integer](n: I) -> I = I::Max\n" +
+                      "main()\n    val s: Small = 1\n    println(w[Small](s), top[Small](s), top(s))\n")
+
+    assert(enm_says(out, "2 2 2147483647"), out)
+    assert(!enm_says(out, "requires its type parameter"), out)
+
+@test("a member that leaves the range traps at the written subtype, where the inferred base runs")
+fbb_explicit_traps_on_the_range()
+    if !enm_ready() then return
+
+    val program = fbb_small() + "w[I: Integer](n: I) -> I = I.wrap(n + 5)\n" +
+                  "main()\n    val s: Small = 2\n    println(w(s))\n    println(w[Small](s))\n"
+    val out = enm_outcome(program)
+
+    assert(!out.1, out.0)
+    assert(enm_says(out.0, "7"), out.0)
+    assert(enm_says(out.0, "value outside the range of 'Small'"), out.0)
+
+@test("a new type over a constrained type, written, keeps that type's range")
+fbb_explicit_new_over_a_range()
+    if !enm_ready() then return
+
+    val head = fbb_small() + "type NS = new Small\n\nw[I: Integer](n: I) -> I = I.wrap(n +% n)\n" +
+               "top[I: Integer](n: I) -> I = I::Max\n"
+    val out = enm_ran(head + "main()\n    println(int(w[NS](NS(1))), int(top[NS](NS(1))))\n")
+
+    assert(enm_says(out, "2 2"), out)
+
+    val said = enm_outcome(head + "main()\n    println(int(w[NS](NS(2))))\n")
+
+    assert(!said.1, said.0)
+    assert(enm_says(said.0, "value outside the range of"), said.0)
+
+@test("a predicate subtype, written, runs its predicate on what a member answers")
+fbb_explicit_predicate_subtype()
+    if !enm_ready() then return
+
+    val head = "type Even = int where value % 2 == 0\n\nw[I: Integer](n: I, by: I) -> I = I.wrap(n +% by)\n"
+    val out = enm_ran(head + "main()\n    val e: Even = 4\n    println(w[Even](e, e))\n")
+
+    assert(enm_says(out, "8"), out)
+
+    val said = enm_outcome("type Even = int where value % 2 == 0\n\n" +
+                           "half[I: Integer](n: I) -> I = I.wrap(n / 4 + 1)\n" +
+                           "main()\n    val e: Even = 8\n    println(half(e))\n    println(half[Even](e))\n")
+
+    assert(!said.1, said.0)
+    assert(enm_says(said.0, "3"), said.0)
+    assert(enm_says(said.0, "value refused by the 'where' predicate of 'Even'"), said.0)
+
+@test("a generic type written at a constrained type in a call is the instance its inferred form makes")
+fbb_explicit_generic_type()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "struct Box[T: Integer]\n    v: T\n\nimpl[T: Integer] Box[T]\n" +
+                      "    next(self) -> T = T.wrap(self.v + 1)\n    top(self) -> T = T::Max\n\n" +
+                      "main()\n    val one: Small = 1\n" +
+                      "    println(Box[Small](one).next(), Box[Small](one).top(), Box(one).top())\n")
+
+    assert(enm_says(out, "2 2 2"), out)
+
+@test("of two family parameters, the written one is the subtype and the inferred one the base")
+fbb_one_of_two_written()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "tops[I: Integer, J: Integer](a: I, b: J) -> string = s\"${I::Max} ${J::Max}\"\n" +
+                      "main()\n    val s: Small = 1\n" +
+                      "    println(tops[Small](s, s))\n    println(tops[int, Small](s, s))\n" +
+                      "    println(tops[Small, Small](s, s))\n    println(tops(s, s))\n")
+
+    assert(enm_says(out, "2 2147483647\n2147483647 2\n2 2\n2147483647 2147483647"), out)
+
+@test("a method's own parameter written at a constrained type is the subtype")
+fbb_a_methods_parameter_written()
+    if !enm_ready() then return
+
+    val head = fbb_small() + "struct Box\n    k: int\n\nimpl Box\n" +
+               "    put[I: Integer](self, n: I) -> I = I.wrap(self.k + n)\n" +
+               "    top[I: Integer](self, n: I) -> I = I::Max\n\n"
+    val out = enm_ran(head + "main()\n    val s: Small = 2\n" +
+                      "    println(Box(0).put[Small](s), Box(0).top[Small](s), Box(5).put(s))\n")
+
+    assert(enm_says(out, "2 2 7"), out)
+
+    val said = enm_outcome(head + "main()\n    val s: Small = 2\n    println(Box(5).put[Small](s))\n")
+
+    assert(!said.1, said.0)
+    assert(enm_says(said.0, "value outside the range of 'Small'"), said.0)
+
+@test("a blanket member and an explicit instance at the subtype agree on Self")
+fbb_explicit_meets_a_blanket()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "trait Top\n    top(self) -> Self\n\n" +
+                      "impl[T: Integer] Top for T\n    top(self) -> T = T::Max\n\n" +
+                      "via[I: Integer + Top](n: I) -> I = n.top()\n" +
+                      "main()\n    val s: Small = 1\n    println(s.top(), via[Small](s), via(s))\n")
+
+    assert(enm_says(out, "2 2 2147483647"), out)
+
+@test("the base written at the call takes the constrained value")
+fbb_explicit_base_runs()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "w[I: Integer](n: I) -> I = I.wrap(n + 5)\n" +
+                      "main()\n    val s: Small = 2\n    println(w[int](s))\n")
+
+    assert(enm_says(out, "7"), out)
+
+@test("a slice of the constrained type is no slice of the base, so its parameter stays the subtype")
+fbb_a_slice_keeps_the_subtype()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "top[I: Integer](xs: []I) -> I = I::Max\n" +
+                      "main()\n    var xs: [2]Small = [1, 2]\n    println(top(xs[..]))\n")
+
+    assert(enm_says(out, "2"), out)
+
+@test("a second name and a plain new type are the parameter themselves, as before")
+fbb_unconstrained_subtypes_are_untouched()
+    if !enm_ready() then return
+
+    val out = enm_ran("type Meters = i16\ntype Id = new int\n" +
+                      "top[I: Integer](n: I) -> I = I::Max\n" +
+                      "f[T: Integer](a: T, b: T) -> T = a.max(b)\n" +
+                      "main()\n    val m: Meters = -4\n    val a = Id(3)\n" +
+                      "    println(top(m), int(f(a, Id(9))))\n")
+
+    assert(enm_says(out, "32767 9"), out)
+
+@test("a new type with a range passes as no base, so it stays the parameter, inferred or written")
+fbb_a_ranged_new_type_stays()
+    if !enm_ready() then return
+
+    val out = enm_ran("type Lvl = new int within 0..2\n\ntop[I: Integer](n: I) -> I = I::Max\n" +
+                      "main()\n    val l = Lvl(1)\n    println(int(top(l)), int(top[Lvl](l)))\n")
+
+    assert(enm_says(out, "2 2"), out)
+
+@test("a method's own parameter binds to the base too")
+fbb_a_methods_parameter()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "struct Box\n    k: int\n\nimpl Box\n" +
+                      "    put[I: Integer](self, n: I) -> I = I.wrap(n + self.k)\n\n" +
+                      "main()\n    val s: Small = 2\n    println(Box(5).put(s))\n")
+
+    assert(enm_says(out, "7"), out)
+
+@test("a blanket impl over Integer still answers on a constrained value")
+fbb_a_blanket_member_still_answers()
+    if !enm_ready() then return
+
+    val out = enm_ran(fbb_small() + "trait Named\n    named(self) -> string\n\n" +
+                      "impl[T: Integer] Named for T\n    named(self) -> string = \"an integer\"\n\n" +
+                      "main()\n    val s: Small = 2\n    println(s.named(), s)\n")
+
+    assert(enm_says(out, "an integer 2"), out)
+
+@test("the FixedPoint family follows the same rule")
+fbb_fixed_point_follows()
+    if !enm_ready() then return
+
+    val head = "type Half = q15 within 0.0..0.5\n\nsame[F: FixedPoint](x: F) -> F = x\n" +
+               "twice[F: FixedPoint + Add](x: F) -> F = x + x\n"
+    val out = enm_ran(head + "main()\n    val h: Half = 0.25\n    println(same(h), same[Half](h), twice(h))\n")
+
+    assert(enm_says(out, "0.25 0.25 0.5"), out)
+
+    // The inferred base holds 0.75; the written subtype checks the sum against its own range.
+    val said = enm_outcome(head + "main()\n    val h: Half = 0.375\n    println(twice(h))\n" +
+                           "    println(twice[Half](h))\n")
+
+    assert(!said.1, said.0)
+    assert(enm_says(said.0, "0.75"), said.0)
+    assert(enm_says(said.0, "value outside the range of 'Half'"), said.0)

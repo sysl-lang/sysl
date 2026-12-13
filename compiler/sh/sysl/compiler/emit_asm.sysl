@@ -11,7 +11,7 @@ import sysl.text.str_builder
 // built together from one list, because an operand's position in the second is the number its name
 // becomes in the first, and the two disagreeing is exactly the failure this construct removes.
 
-gen_asm(e: *Emit, lines: Buf[string], operands: Buf[TAsmOperand], clobbers: Buf[string])
+gen_asm(e: *Emit, lines: Buf[string], operands: Buf[TAsmOperand], effects: AsmEffects)
     val ins = operands_by(operands, false)
     val outs = operands_by(operands, true)
     val slots = asm_numbering(e, operands)
@@ -27,20 +27,23 @@ gen_asm(e: *Emit, lines: Buf[string], operands: Buf[TAsmOperand], clobbers: Buf[
     e.asm_site += 1
 
     val text = asm_text(lines, e.asm_site, slots)
-    val cons = asm_constraints(e, operands, clobbers)
+    val cons = asm_constraints(e, operands, effects)
+    val reach = asm_reach(effects.memory)
 
     // `sideeffect` says the block matters even where nothing reads its result, which is true of
     // every assembly sysl can express: the instructions worth reaching for here are the ones whose
-    // whole purpose is what they do to the machine rather than what they hand back.
+    // whole purpose is what they do to the machine rather than what they hand back. No claim
+    // removes it -- a `wfi` that avoids memory and preserves the flags is still the point of the
+    // function that holds it.
     if outs.is_empty()
-        emit(e, InAsm(None, LVoid, text, cons, loaded))
+        emit(e, InAsm(None, LVoid, text, cons, loaded, reach))
         return
 
     if outs.len() == 1
         val o = outs[0]
         val r = fresh_reg(e)
 
-        emit(e, InAsm(Some(r), lty(e, o.ty), text, cons, loaded))
+        emit(e, InAsm(Some(r), lty(e, o.ty), text, cons, loaded, reach))
         emit(e, InStore(lty(e, o.ty), r, local_slot(e, o.into_slot), AccPlain, None))
         return
 
@@ -54,7 +57,7 @@ gen_asm(e: *Emit, lines: Buf[string], operands: Buf[TAsmOperand], clobbers: Buf[
     val shape = LStruct(fields)
     val r = fresh_reg(e)
 
-    emit(e, InAsm(Some(r), shape, text, cons, loaded))
+    emit(e, InAsm(Some(r), shape, text, cons, loaded, reach))
 
     for i in 0..<outs.len()
         val o = outs[i]
@@ -149,16 +152,29 @@ private slot_of(slots: Buf[(string, string)], name: string) -> Option[string]
     None
 end slot_of
 
+// **The clobber that says "the condition flags", in the spelling the target's backend reads.** LLVM
+// drops a clobber name it does not know without a word, so the name has to be the backend's own.
+// `{cc}` is the flags on the Arm targets (NZCV, CPSR). The x86 backend has no `{cc}`: its flags are
+// `{flags}`, and with them go the direction flag and the x87 status word, the three clang writes for
+// every x86 block. RISC-V and WebAssembly keep no flags register, so there is nothing to name.
+private flags_clobbers(cpu: Cpu) -> string = cpu match
+    Aarch64 | Thumb | Craft -> "~{cc}"
+    X86_64 | X86 -> "~{dirflag},~{fpsr},~{flags}"
+    Riscv64 | Riscv32 | Wasm32 -> ""
+
 // LLVM's constraint string, in the order the call's operands are passed.
 //
 // Outputs come first because that is the order LLVM reads them in, and it is why the operand
 // numbering in a template counts outputs before inputs -- a fact a programmer never has to know,
 // since they wrote names.
 //
-// **Memory and the condition flags are always clobbered**, and that is the conservative direction on
-// purpose: assuming them costs optimization quality across a handful of instructions; not assuming
-// them costs a value kept in a register the block overwrote, which is a wrong answer with nothing to
-// point at.
+// **Memory and the condition flags are clobbered unless the arm claims otherwise**, and that is the
+// conservative direction on purpose: assuming them costs optimization quality across a handful of
+// instructions; not assuming them costs a value kept where the block overwrote it, which is a wrong
+// answer with nothing to point at. `preserves flags` leaves out the target's flags clobber
+// (`flags_clobbers`). `avoids memory` leaves out `~{memory}`; `preserves memory`
+// keeps it, because the clobber is also how the instruction selector learns the block may LOAD, and
+// what the block does not do -- store -- is said by the call's memory attribute (`asm_reach`).
 //
 // **Every output is early-clobber** (`=&`), for the same reason. A plain `=` lets LLVM give an output
 // the register an input arrives in, which is only right when every input has been read before the
@@ -170,7 +186,7 @@ end slot_of
 // output's number, LLVM's spelling of "arrives in the register the output leaves from". Early-clobber
 // still means what it says for it: the register is written before every OTHER input has been read,
 // so none of them may share it.
-private asm_constraints(e: *Emit, operands: Buf[TAsmOperand], clobbers: Buf[string]) -> string
+private asm_constraints(e: *Emit, operands: Buf[TAsmOperand], effects: AsmEffects) -> string
     var parts: Buf[string] = buf()
 
     for item in operands
@@ -185,11 +201,13 @@ private asm_constraints(e: *Emit, operands: Buf[TAsmOperand], clobbers: Buf[stri
         if item.dir == In then parts.push(asm_place(e, item))
         elif item.dir == InOut then parts.push(s"${output_number(operands, i)}")
 
-    for clobber in clobbers
+    for clobber in effects.clobbers
         parts.push(s"~{${clobber}}")
 
-    parts.push("~{memory}")
-    parts.push("~{cc}")
+    if effects.memory != MemoryAvoided then parts.push("~{memory}")
+    val flags = flags_clobbers(e.target.cpu)
+
+    if !effects.keeps_flags && flags != "" then parts.push(flags)
 
     var b = str_builder()
 
@@ -200,6 +218,18 @@ private asm_constraints(e: *Emit, operands: Buf[TAsmOperand], clobbers: Buf[stri
 
     b.finish()
 end asm_constraints
+
+// The memory attribute of the call, which is where the optimizer reads a block's claim about memory:
+// without one a call to assembly may read and write anything, whatever its constraint string says.
+//
+// **Both forms keep `inaccessiblemem: readwrite`**, memory no pointer in the program reaches. It is
+// what stands for the machine state the block exists to change, and it is why a block that claims
+// everything is still neither deleted as unused nor merged with an identical one beside it: a call
+// that writes nothing at all and returns nothing is dead code to LLVM, `sideeffect` or not.
+private asm_reach(memory: AsmMemory) -> string = memory match
+    MemoryWritten -> ""
+    MemoryPreserved -> "memory(read, inaccessiblemem: readwrite)"
+    MemoryAvoided -> "memory(inaccessiblemem: readwrite)"
 
 // Whether an output names the same machine register as some input, which early-clobber would make
 // impossible to allocate.

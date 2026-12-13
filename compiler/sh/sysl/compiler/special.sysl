@@ -189,11 +189,11 @@ private debugger(cx: &Analyzer, span: Span, t: TExpr, asked: string,
                 lib_fn(cx, "display_pad"), None)
 
     // A `never` that does not finish is not a value at all, so there is nothing to show, and asking is
-    // the mistake. A read of storage of type `never` -- the payload of an `Err` that cannot happen --
-    // is shown through the library's `Display for never`, which nothing ever calls.
+    // the mistake -- not a missing `Display`, which `never` has vacuously. A read of storage of type
+    // `never` -- the payload of an `Err` that cannot happen -- is shown through the library's
+    // `Display for never`, which nothing ever calls.
     if here == Never && diverges(cx, t)
-        cx.fault(span, s"cannot $asked a never value — it does not implement " +
-                 s"'${module_show(library_key("Display"))}'")
+        cx.fault(span, s"cannot $asked an expression that never produces a value — there is nothing to show")
         return (t, "", None)
     end if
 
@@ -270,16 +270,38 @@ placeholder_of(cx: &Analyzer, ty: Type) -> Option[(string, string)]
         Integer(_, _, _, _) -> return None
         _ -> ()
 
-    if conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here) then return None
+    // An opaque struct's supplied `Debug` shows `<Name>` and nothing more: as much a placeholder as no
+    // `Debug` at all.
+    if (conforms(cx.an, dbg, here) || satisfies(cx.an, dbg, here)) && !opaque_shown_supplied(cx.an, here)
+        return None
 
     // A type with a `Display` of its own prints through it wherever a placeholder would be asked.
     val tr = display_bound(cx)
 
     if conforms(cx.an, tr, here) || satisfies(cx.an, tr, here) then return None
 
-    Some((s"<${type_show(here)}>", s"'${type_show(here)}' has no Debug to show it with — an opaque " +
-          "type's layout is its own module's; print it through that module, or hold it by pointer"))
+    val why = if opaque_shown_supplied(cx.an, here) then s"'${type_show(here)}' is opaque, so its Debug " +
+                  "shows only its name — its layout is its own module's; print it through that module, " +
+                  "or hold it by pointer"
+              else s"'${type_show(here)}' has no Debug to show it with — an opaque type's layout is its " +
+                  "own module's; print it through that module, or hold it by pointer"
+
+    Some((s"<${type_show(here)}>", why))
 end placeholder_of
+
+// Whether `ty` is an opaque struct whose every `Debug` block is the one the compiler supplied.
+private opaque_shown_supplied(a: &Analysis, ty: Type) -> bool
+    val opaque = underlying(ty) match
+        Struct(s) -> s.opaque
+        _ -> false
+
+    if !opaque then return false
+
+    for block in impls_of(a, debug_bound().name, owner_key(ty))
+        if !block.decl.derived then return false
+
+    true
+end opaque_shown_supplied
 
 private callable_placeholder_why() -> string =
     "a callable carries nothing to show; print what calling it answers"
@@ -332,10 +354,15 @@ end lib_fn
 private display_bound(cx: &Analyzer) -> Bound = plain_bound(library_key("Display"), buf())
 
 // The library's `Debug`, which every type has.
-private debug_bound() -> Bound = plain_bound(library_key("Debug"), buf())
+debug_bound() -> Bound = plain_bound(library_key("Debug"), buf())
 
 // Which slot holds `debug`, which every table carries (`slotted_members`).
 private debug_slot(cx: &Analyzer, ty: Type) -> Option[int] = trait_slot(cx, ty, debug_bound(), "debug")
+
+// Whether `ty` is an object whose table has a `debug` slot and none for `debug_string`: the trait it
+// was erased at does not require `Debug`, so the string is made through the `debug` slot.
+debug_string_through_debug(cx: &Analyzer, ty: Type) -> bool =
+    debug_slot(cx, ty).is_some() && trait_slot(cx, ty, debug_bound(), "debug_string").is_none()
 
 private trait_slot(cx: &Analyzer, ty: Type, tr: Bound, member: string) -> Option[int]
     val obj = erased_trait(ty)
@@ -350,43 +377,26 @@ private trait_slot(cx: &Analyzer, ty: Type, tr: Bound, member: string) -> Option
     None
 end trait_slot
 
-// `x.to_string()` / `x.debug_string()` of a value already read through its reference: a call of the
-// library's `` `to string`[T] `` / `` `debug string`[T] ``, which hand the value to the very `hole` /
-// `format_hole["?"]` that `s"${x}"` / `f"${x}%?"` do, so the two spellings cannot differ.
-//
-// **A type parameter renders only through what its bounds promise**, as it did when the compiler
-// rendered it: `to_string` asks for `Display` (or `Debug`, which a value with no `Display` prints
-// through), `debug_string` for `Debug`. The complaint is a bound's, kept by a thrown-away walk, and
-// an instantiation -- which meets a concrete type -- raises nothing. **Device memory is not read**:
-// its `debug_string` is its type, as `debug(x)` of it is (`device_shown`).
-rendered_by_library(cx: &Analyzer, span: Span, v: TExpr, name: string) -> TExpr
+// `x.debug_string()` on a value with no block for `Debug`'s provided member to be copied into -- one
+// `Debug` by rule (a C function pointer, a task, device memory), or an object of a trait whose table
+// carries only the `debug` slot, `v` read through its reference: a call of the library's
+// `` `debug string`[T] ``, which hands the value to the very `format_hole["%?"]` `f"${x}%?"` does, so
+// the two spellings cannot differ. **Device memory is not read**: its `debug_string` is its type, as
+// `debug(x)` of it is (`device_shown`).
+rule_debug_string(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
     val vt = texpr_type(v)
 
     if vt == Unknown then return v
 
-    val dbg = debug_bound()
-
-    vt match
-        Abstract(_, _) ->
-            if name == "to_string"
-                val tr = display_bound(cx)
-
-                if !satisfies(cx.an, tr, vt) && !satisfies(cx.an, dbg, vt) then
-                    cx.an.bound_fault(cx.scope, span, s"'to_string' needs '${type_show(vt)}: ${tr.show()}'")
-            elif !satisfies(cx.an, dbg, vt)
-                cx.an.bound_fault(cx.scope, span, s"'debug' needs '${type_show(vt)}: ${dbg.show()}'")
-        _ -> ()
-
-    if name != "to_string" && is_device(vt) then return shown_text(span, s"<${type_show(vt)}>")
+    if is_device(vt) then return shown_text(span, s"<${type_show(vt)}>")
 
     var targs: Buf[Type] = buf()
     var held: Buf[TExpr] = buf()
 
     targs.push(vt)
     held.push(v)
-    library_generic_call_of(cx, span, if name == "to_string" then "to string" else "debug string", targs,
-                            held)
-end rendered_by_library
+    library_generic_call_of(cx, span, "debug string", targs, held)
+end rule_debug_string
 
 // **Device memory handed to the library's `debug(x)` or `` `debug part` `` is not read.** Both are
 // ordinary generic functions, and a parameter is a copy: an array of `volatile` elements would be

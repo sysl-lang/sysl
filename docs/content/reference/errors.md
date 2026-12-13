@@ -1313,6 +1313,29 @@ byte 9 is not a Color
 `Color(9)` would have trapped. `Color.try(9)` returns a `None` that this function turns into a
 reason, so a byte read from the wire is a value the program handles rather than a bug.
 
+**`try` takes an integer of any type and compares it by value**, never truncated to the enum's
+underlying type. A value that type cannot hold is none of the variants, so it answers `None` like any
+other undeclared value — a wider integer read off the wire, a negative one, a literal too big for
+`u8`:
+
+```sysl
+enum Color: u8
+    Red
+    Green
+    Blue
+
+val wide: i32 = 257
+val negative: i64 = -1
+
+println(Color.try(300).is_none(), Color.try(wide).is_none(), Color.try(negative).is_none())
+println(Color::Image(Color.try(i64(2)).unwrap()))
+```
+
+```output
+true true true
+Blue
+```
+
 **The same form reads a bitfield's enum field fallibly.** Reading the field is a checked cast and
 traps on bits that match no variant; passed directly to `try`, the field's bits are read unchecked
 and validated:
@@ -1342,7 +1365,8 @@ true
 
 [`attributes.md`](/reference/attributes/#bitfields-an-in-field-in-exactly-n-bits) has the field
 rule. A value of the enum obtained any other way is already one of its variants, so `try` accepts
-only an integer or such a field.
+only an integer or such a field. `try` is a library member of every [simple
+enum](/reference/traits/#a-block-over-every-simple-enum); a data enum has none.
 
 For a constrained type the equivalent is `T::Valid`, below.
 

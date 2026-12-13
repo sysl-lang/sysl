@@ -21,8 +21,21 @@ import sysl.math.bigint.from_int
 // Whether an attribute is one of those that describe a type's make-up.
 reflection_attr(attr: string) -> bool = attr match
     "Kind" | "Name" | "BaseName" | "Fields" | "Members" | "Variants" | "Annotation" |
-        "ReplacesDisplay" | "Frac" -> true
+        "ReplacesDisplay" | "Frac" | "SuppliedDebug" -> true
     _ -> false
+
+// **`T::SuppliedDebug` is whether the `Debug` a value of `T` is shown with is the one the compiler
+// supplied**: true for a type whose every `Debug` block the compiler wrote from its declaration, and
+// false where the type wrote its own, where a blanket implementation shows it, and where it has none.
+// It is what tells an opaque type showing only `<Name>` from one that chose what it prints.
+debug_is_supplied(a: &Analysis, ty: Type) -> bool
+    val blocks = impls_of(a, debug_bound().name, owner_key(ty))
+
+    for block in blocks
+        if !block.decl.derived then return false
+
+    !blocks.is_empty()
+end debug_is_supplied
 
 // Whether one of them asks only what a type is called and what kind it is, which a trait answers
 // as well as a layout does.
@@ -45,6 +58,7 @@ reflect_attr(cx: &Analyzer, span: Span, written: string, attr: string, args: Buf
         "Annotation" -> annotation_unnamed(cx, span, written)
         "ReplacesDisplay" -> replaces_display_answer(cx, span, ty)
         "Frac" -> frac_answer(cx, span, written, ty)
+        "SuppliedDebug" -> TExpr(span, TBoolLit(debug_is_supplied(cx.an, ty)))
         _ -> variants_answer(cx, span, written, ty)
 end reflect_attr
 
@@ -564,9 +578,10 @@ end fields_answer
 // **Whether an `opaque struct` keeps its parts to itself here.** One that declares its fields has
 // them where its layout is known -- its own module -- and in a derivation it asked for, which is the
 // type's author opting in exactly as for a private field; there it is a struct like any other. One
-// with no body has none anywhere. Every other struct is open.
+// with no body has none anywhere, and the `Debug` the compiler supplied sees none even at home
+// (`in_supplied_debug`). Every other struct is open.
 private opaque_shut(cx: &Analyzer, s: &StructType) -> bool =
-    s.opaque && (s.fields.is_empty() ||
+    s.opaque && (s.fields.is_empty() || in_supplied_debug(cx, s.base) ||
                  (layout_hidden(cx.an, cx.scope, s.base) && !in_own_derivation(cx, s.base)))
 
 // The positions among a struct's declared parts that `T::Members` lists, or `T::Fields`.

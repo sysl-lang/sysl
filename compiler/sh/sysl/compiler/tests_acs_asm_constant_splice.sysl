@@ -1,0 +1,489 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+
+// A constant named in a function's `asm` block (`reference/inline-assembly.md` § "A constant in a
+// function's block"): which names are written into the instructions and as what, that a declared
+// operand still wins, and that a name which is no constant is refused as it always was. Each question
+// is answered by reading the LLVM text a named machine lowers a program to.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private var acs_library_names: Buf[string] = buf()
+private var acs_library_units: Buf[Buf[Program]] = buf()
+
+// The library as one machine reads it, read once per machine.
+private acs_library(t: Target) -> Buf[Program]
+    for i in 0..<acs_library_names.len()
+        if acs_library_names[i] == t.name then return acs_library_units[i]
+
+    var out: Buf[Program] = buf()
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, t) match
+            Err(_) -> ()
+            Ok(units) -> out = units
+
+    acs_library_names.push(t.name)
+    acs_library_units.push(out)
+    out
+end acs_library
+
+private acs_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    true
+
+// The program's own errors, leaving out anything the library had to say.
+private acs_own(said: Buf[Placed]) -> Buf[Placed]
+    var out: Buf[Placed] = buf()
+    val errs = errors_of(said)
+
+    for err in errs
+        if !err.src.name.starts_with("library/") then out.push(err)
+
+    out
+end acs_own
+
+// What a compilation came to on a machine: the report it was refused with, or nothing and its LLVM
+// text.
+private acs_build(text: string, machine: string) -> (string, string)
+    val t = target_named(machine).unwrap()
+    var units: Buf[Program] = buf()
+    val library = acs_library(t)
+
+    for item in library
+        units.push(item)
+
+    val parsed = parse(source_of("main.sysl", text), t)
+
+    if !parsed.ok() then return (parsed.report.at(0).message, "")
+
+    units.push(parsed.program)
+
+    val done = analyze_produced(units, t, buf(), true)
+    val early = acs_own(done.reported)
+
+    if !early.is_empty() then return (analysis_report(early), "")
+
+    val whole = program_of(done, done.main_module)
+    var own: Buf[string] = buf()
+
+    own.push("")
+
+    val pr = post_analysis_checks(done.an, whole, own)
+    val late = acs_own(done.an.diagnostics())
+
+    if !late.is_empty() then return (analysis_report(late), "")
+
+    val kept = prune(strip_tests(whole), own)
+
+    ("", ir_print_module(codegen_with_gaps(kept, t, pr).0))
+end acs_build
+
+private acs_ir(machine: string, text: string) -> string
+    val b = acs_build(text, machine)
+
+    assert(b.0 == "", s"expected the program to compile for $machine, and it was refused:\n${b.0}")
+    b.1
+
+private acs_err(machine: string, text: string) -> string = acs_build(text, machine).0
+
+private acs_says(text: string, part: string) = assert(text.contains(part), s"expected '$part' in:\n$text")
+
+private acs_never_says(text: string, part: string) =
+    assert(!text.contains(part), s"expected no '$part' in:\n$text")
+
+private val acs_intel: string = "x86_64-linux"
+private val acs_arm: string = "aarch64-macos"
+private val acs_risc: string = "riscv64-freestanding"
+
+// -- what is written --------------------------------------------------------------------------------
+
+@test("a 'const' integer parameter is written into the instruction as its digits")
+acs_const_integer_parameter()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        clr(const n: u64)
+            asm
+                [aarch64]
+                    "msr daifclr, #{n}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        clr(3)
+        clr(12)
+        """)
+
+    acs_says(ir, "asm sideeffect \"msr daifclr, #3\"")
+    acs_says(ir, "asm sideeffect \"msr daifclr, #12\"")
+    acs_never_says(ir, "{n}")
+end acs_const_integer_parameter
+
+@test("a 'const' parameter of a simple enum is written as its variant's name, one per variant passed")
+acs_const_enum_parameter()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        enum Tlbi
+            vmalle1
+            vmalle1is
+
+        flush(const o: Tlbi)
+            asm
+                [aarch64]
+                    "tlbi {o}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        flush(vmalle1)
+        flush(Tlbi.vmalle1is)
+        """)
+
+    acs_says(ir, "asm sideeffect \"tlbi vmalle1\"")
+    acs_says(ir, "asm sideeffect \"tlbi vmalle1is\"")
+end acs_const_enum_parameter
+
+@test("an enum whose variants carry numbers is still written by name, not by number")
+acs_enum_with_values_is_named()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        enum Opt
+            sy = 15
+            ish = 11
+
+        barrier(const o: Opt)
+            asm
+                [aarch64]
+                    "dmb {o}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        barrier(ish)
+        """)
+
+    acs_says(ir, "asm sideeffect \"dmb ish\"")
+end acs_enum_with_values_is_named
+
+@test("a 'const' string parameter is written as its text, beside an operand that stays an operand")
+acs_const_string_parameter()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        rd(const name: string) -> u64
+            var v: u64 = 0
+            asm
+                [aarch64]
+                    "mrs {v}, {name}"
+                    out v : reg
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+            v
+
+        println(rd("tpidr_el0"))
+        println(rd("tpidrro_el0"))
+        """)
+
+    acs_says(ir, ", tpidr_el0\"")
+    acs_says(ir, ", tpidrro_el0\"")
+    acs_never_says(ir, "{v}")
+end acs_const_string_parameter
+
+@test("a 'const' bool is written as 1 or 0")
+acs_const_bool_parameter()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        set(const on: bool)
+            asm
+                [aarch64]
+                    "msr pan, #{on}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        set(true)
+        set(false)
+        """)
+
+    acs_says(ir, "asm sideeffect \"msr pan, #1\"")
+    acs_says(ir, "asm sideeffect \"msr pan, #0\"")
+end acs_const_bool_parameter
+
+@test("a value parameter in brackets is written the same way")
+acs_bracket_value_parameter()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_intel, raw"""
+        pad[const N: int]()
+            asm
+                [x86_64]
+                    ".skip {N}"
+                [aarch64, thumb, riscv64, riscv32, craft, wasm32] unavailable "not this test's business"
+
+        pad[5]()
+        """)
+
+    acs_says(ir, "asm sideeffect \".skip 5\"")
+end acs_bracket_value_parameter
+
+@test("module constants are written: an integer, a negative one, a string, an enum's variant")
+acs_module_constants()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_risc, raw"""
+        enum Csr
+            mstatus
+            mepc
+
+        const BITS = 4 * 2
+        const DOWN = -BITS
+        const NAME = "mtvec"
+        const WHICH = Csr.mepc
+
+        go()
+            asm
+                [riscv64]
+                    "csrsi mstatus, {BITS}"
+                    "addi sp, sp, {DOWN}"
+                    "csrw {NAME}, zero"
+                    "csrw {WHICH}, zero"
+                [x86_64, aarch64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        go()
+        """)
+
+    acs_says(ir, "csrsi mstatus, 8")
+    acs_says(ir, "addi sp, sp, -8")
+    acs_says(ir, "csrw mtvec, zero")
+    acs_says(ir, "csrw mepc, zero")
+end acs_module_constants
+
+@test("a constant made of a bare variant under its annotation is written by name, itself or through another")
+acs_bare_variant_constant()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_risc, raw"""
+        enum Csr
+            mstatus
+            mepc
+
+        const WHICH: Csr = mepc
+        const SAME = WHICH
+
+        go()
+            asm
+                [riscv64]
+                    "csrw {WHICH}, zero"
+                    "csrr t0, {SAME}"
+                [x86_64, aarch64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        go()
+        """)
+
+    acs_says(ir, "csrw mepc, zero")
+    acs_says(ir, "csrr t0, mepc")
+end acs_bare_variant_constant
+
+@test("a local 'const' is written")
+acs_local_constant()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_intel, raw"""
+        go()
+            const K = 3 + 4
+            asm
+                [x86_64]
+                    ".skip {K}"
+                [aarch64, thumb, riscv64, riscv32, craft, wasm32] unavailable "not this test's business"
+
+        go()
+        """)
+
+    acs_says(ir, "asm sideeffect \".skip 7\"")
+end acs_local_constant
+
+@test("a string holding a brace reaches the assembler with that brace, opening no placeholder")
+acs_string_with_a_brace()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        save(const regs: string)
+            asm
+                [aarch64]
+                    "// keep {regs}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        save("{x19}")
+        """)
+
+    acs_says(ir, "// keep {x19}")
+end acs_string_with_a_brace
+
+@test("a 'const' function that is never called is checked without a value, and is not refused")
+acs_uncalled_const_function()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_arm, raw"""
+        clr(const n: u64)
+            asm
+                [aarch64]
+                    "msr daifclr, #{n}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        println(1)
+        """)
+
+    acs_never_says(ir, "daifclr")
+end acs_uncalled_const_function
+
+// -- what wins, and what is refused -----------------------------------------------------------------
+
+@test("a declared operand wins over a constant of the same name")
+acs_operand_wins()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_intel, raw"""
+        const v = 9
+
+        go() -> int
+            var v = 0
+            asm
+                [x86_64]
+                    "mov {v}, 1"
+                    out v : reg
+                [aarch64, thumb, riscv64, riscv32, craft, wasm32] unavailable "not this test's business"
+            v
+
+        println(go())
+        """)
+
+    acs_never_says(ir, "mov 9, 1")
+    acs_says(ir, "asm sideeffect \"mov $0, 1\", \"=&r,")
+end acs_operand_wins
+
+@test("a variable hiding a constant is a run-time value, and still needs declaring")
+acs_variable_hides_constant()
+    if !acs_ready() then return
+
+    acs_says(acs_err(acs_intel, raw"""
+        const v = 9
+
+        go()
+            var v = 0
+            asm
+                [x86_64]
+                    "push {v}"
+                [aarch64, thumb, riscv64, riscv32, craft, wasm32] unavailable "not this test's business"
+
+        go()
+        """), "'{v}' names an operand this assembly does not declare. Add 'in v : reg' or 'out v : reg'")
+end acs_variable_hides_constant
+
+@test("an ordinary parameter is not a constant, and keeps the refusal it always had")
+acs_ordinary_parameter_is_refused()
+    if !acs_ready() then return
+
+    acs_says(acs_err(acs_arm, raw"""
+        clr(n: u64)
+            asm
+                [aarch64]
+                    "msr daifclr, #{n}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        clr(3)
+        """), "'{n}' names an operand this assembly does not declare. Add 'in n : reg' or 'out n : reg'")
+end acs_ordinary_parameter_is_refused
+
+@test("module storage is not a constant either")
+acs_module_storage_is_refused()
+    if !acs_ready() then return
+
+    acs_says(acs_err(acs_arm, raw"""
+        static var depth: u64 = 0
+
+        go()
+            asm
+                [aarch64]
+                    "mov x0, #{depth}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        go()
+        println(depth)
+        """), "'{depth}' names an operand this assembly does not declare")
+end acs_module_storage_is_refused
+
+@test("a float constant cannot be written, and the refusal says what can")
+acs_float_is_refused()
+    if !acs_ready() then return
+
+    val report = acs_err(acs_arm, raw"""
+        const HALF = 0.5
+
+        go()
+            asm
+                [aarch64]
+                    "fmov d0, #{HALF}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        go()
+        """)
+
+    acs_says(report, "'{HALF}' is a float, which cannot be written into the instructions: a constant " +
+                     "named in an 'asm' block is an integer or a 'bool', written as a number, a simple " +
+                     "enum's variant, written as its name, or a string, written as its text")
+    assert_eq(report.count_of("error: "), 1)
+end acs_float_is_refused
+
+@test("a character constant cannot be written")
+acs_char_is_refused()
+    if !acs_ready() then return
+
+    acs_says(acs_err(acs_arm, raw"""
+        const C = 'a'
+
+        go()
+            asm
+                [aarch64]
+                    "mov x0, #{C}"
+                [x86_64, riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        go()
+        """), "'{C}' is a character, which cannot be written into the instructions")
+end acs_char_is_refused
+
+@test("the arm of another machine is not read, so its constant is not asked for")
+acs_other_arm_is_not_read()
+    if !acs_ready() then return
+
+    val ir = acs_ir(acs_intel, raw"""
+        clr(const n: u64)
+            asm
+                [aarch64]
+                    "msr daifclr, #{n}"
+                [x86_64]
+                    "nop"
+                [riscv64, riscv32, thumb, wasm32, craft]
+                    ""
+
+        clr(3)
+        """)
+
+    acs_says(ir, "asm sideeffect \"nop\"")
+    acs_never_says(ir, "daifclr")
+end acs_other_arm_is_not_read

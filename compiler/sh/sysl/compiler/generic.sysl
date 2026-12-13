@@ -590,6 +590,64 @@ solve(a: &Analysis, scope: Scope, site: Scope, span: Span, what: string, tparams
     out
 end solve
 
+// **A call binds a parameter bounded by a closed numeric family to the BASE of a constrained
+// argument.** `w[I: Integer](n: I)` called with a `Small` is `w[int]`, the value passing as its base
+// the way it does to an `int` parameter: the family's members (`wrap`, arithmetic that leaves the
+// range) are the base's, so the body a bound licensed is read at a type that has them all.
+//
+// Only what the arguments settled, never a `known` entry the call or a receiver wrote, and only
+// where every parameter naming it is the bare name -- a `[]Small` is no `[]int`, so that parameter
+// stays the type written. A `new` type along the chain stays too, no value of it passing as the base
+// unconverted; a body reaches either's base through `T::Base`.
+bind_families(a: &Analysis, scope: Scope, tparams: Buf[string], param_refs: Buf[TypeRef],
+              bounds: Buf[NamedBounds], known: Buf[Binding], targs: Buf[Type]) -> Buf[Type]
+    if bounds.is_empty() || targs.len() != tparams.len() then return targs
+
+    var subst: Buf[Binding] = buf()
+
+    for item in known
+        subst.push(item)
+
+    for i in 0..<tparams.len()
+        subst.push(Binding(tparams[i], targs[i]))
+
+    var out: Buf[Type] = buf()
+
+    for i in 0..<tparams.len()
+        val base = constrained_base(targs[i])
+
+        if base.is_none() || derived_link(targs[i]) || bound_type(known, tparams[i]).is_some() ||
+                !only_bare(param_refs, tparams[i]) || !names_family(a, scope, bounds, tparams[i], subst, targs[i])
+            out.push(targs[i])
+        else out.push(base.unwrap())
+
+    out
+end bind_families
+
+// Whether every parameter type that names a type parameter is that name and nothing around it.
+private only_bare(param_refs: Buf[TypeRef], tparam: string) -> bool
+    var names: Buf[string] = buf()
+
+    names.push(tparam)
+
+    for item in param_refs
+        val bare = *item.kind match
+            NamedType(n, args) -> n == tparam && args.is_empty()
+            _ -> false
+
+        if !bare && ref_mentions(item, names) then return false
+
+    true
+end only_bare
+
+private names_family(a: &Analysis, scope: Scope, bounds: Buf[NamedBounds], tparam: string,
+                     subst: Buf[Binding], arg: Type) -> bool
+    for nb in bounds
+        if nb.name == tparam && family_bound(a, scope, nb, subst, arg).is_some() then return true
+
+    false
+end names_family
+
 private is_soft(soft: Buf[bool], i: usize) -> bool = if i < soft.len() then soft[i] else false
 
 // Fills each parameter still open from its declared default, left to right, read in the

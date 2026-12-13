@@ -59,7 +59,8 @@ are predeclared identifiers, not reserved.
 
 **`__…__`** — leading and trailing `__` with capitals between — is reserved to the language;
 nothing may declare one. The built-ins are `__FILE__`, `__LINE__`, `__COLUMN__`, `__FUNCTION__`,
-`__DATE__`, `__TIME__`, `__NAME__`, `__VERSION__`. `__NAME__` and `__VERSION__` are the
+`__DATE__`, `__TIME__`, `__NAME__`, `__VERSION__`, `__TARGET__` (the target's name, as `--target`
+takes it; a constant). `__NAME__` and `__VERSION__` are the
 `sysl.hocon` name and version of the package whose file they are written in, and are refused in a
 file that belongs to no package. Written as a **default argument** the location ones, `__NAME__` and
 `__VERSION__` report the caller — its file, its line, its package's name and version.

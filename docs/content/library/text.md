@@ -346,9 +346,11 @@ trait Ascii
     is_alpha(self) -> bool
     is_alnum(self) -> bool
     is_space(self) -> bool
+    is_blank(self) -> bool
     is_hex_digit(self) -> bool
     is_punct(self) -> bool
     is_print(self) -> bool
+    is_graph(self) -> bool
     is_control(self) -> bool
     digit_value(self, base: int) -> Option[int]
 ```
@@ -359,7 +361,13 @@ Adding one is a line in the trait and nothing in either implementation.
 **The name is the promise.** This answers over the ASCII range and nothing else — a value at or above
 128 answers `false` to every question rather than being guessed at. That is what `is_ascii` is for:
 it distinguishes "not a letter" from "not a letter I can see". Real Unicode classification needs
-property tables, which must not be in a kernel, so it belongs to a library above this one.
+property tables, which must not be in a kernel, so it is a module of its own in this library,
+[`sysl.unicode`](/library/unicode/): `is_alpha`, `is_digit`, `is_space` and the rest answered from the
+Unicode Character Database, over a `char` and above 127 too. A program for a board imports `Ascii`
+and pays for no tables.
+
+`is_blank` and `is_graph` are C's narrower pair: `is_blank` is the space and the tab, the two that
+separate fields on a line without ending it, and `is_graph` is `is_print` without the space.
 
 The older sysl called the equivalent module `unicode` and classified nothing above 127, so every
 caller read a promise the code did not keep. This name exists to avoid that.

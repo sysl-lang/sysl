@@ -1,0 +1,175 @@
+module sysl.buf
+@tests
+
+import sysl.slices.{median_sorted, percentile_sorted, sort}
+
+// The allocating forms of the order statistics (`library/buf.md`): `median`, `percentile` and their
+// `_by` forms sort a copy. Every answer is an element of the slice, the median of an even count is
+// the lower middle one, a percentile is the nearest-rank one, the slice asked about is left alone,
+// and each answers what `slices.median_sorted` / `slices.percentile_sorted` do of the slice sorted.
+
+@test("median of none, of one, of an odd count and of an even one, which is the lower middle")
+median_by_count()
+    val none: []int = []
+
+    assert_eq(median(none), None)
+    assert_eq(median([7]), Some(7))
+    assert_eq(median([3, 1, 2]), Some(2))
+    assert_eq(median([4, 1, 3, 2]), Some(2), "the lower middle, never 2.5 and never 3")
+    assert_eq(median([9, 1]), Some(1))
+    assert_eq(median([5, 4, 3, 2, 1]), Some(3))
+
+@test("median with duplicates answers the value the middle rank holds")
+median_with_duplicates()
+    assert_eq(median([2, 2, 2, 2]), Some(2))
+    assert_eq(median([1, 5, 5, 5, 9]), Some(5))
+    assert_eq(median([5, 1, 1, 5]), Some(1), "ranks 1 1 5 5: the lower middle is the second 1")
+    assert_eq(median([1, 5, 5, 1, 5]), Some(5))
+
+@test("median needs only an order: strings, tuples, and any width of integer")
+median_of_other_types()
+    assert_eq(median(["pear", "apple", "fig"]), Some("fig"))
+    assert_eq(median([(2, "a"), (1, "z"), (1, "b"), (3, "c")]), Some((1, "z")))
+    assert_eq(median([u8(255), 0, 128]), Some(128))
+    assert_eq(median([i64(-9223372036854775807), 9223372036854775807, 0, -1]), Some(-1), "no sum is formed, so nothing overflows")
+
+@test("percentile at 0, 50 and 100 is the least, the median and the greatest")
+percentile_at_the_ends_and_the_middle()
+    val xs = [40, 10, 50, 30, 20]
+
+    assert_eq(percentile(xs, 0), Some(10))
+    assert_eq(percentile(xs, 50), Some(30))
+    assert_eq(percentile(xs, 100), Some(50))
+    assert_eq(percentile([7], 0), Some(7))
+    assert_eq(percentile([7], 37.5), Some(7))
+    assert_eq(percentile([7], 100), Some(7))
+
+@test("percentile rounds the rank up: of four, 25 is the first and 26 the second")
+percentile_rank_rounding()
+    val xs = [40, 10, 30, 20]
+
+    assert_eq(percentile(xs, 25), Some(10))
+    assert_eq(percentile(xs, 26), Some(20))
+    assert_eq(percentile(xs, 25.000001), Some(20))
+    assert_eq(percentile(xs, 0.000001), Some(10), "any p above zero is at least the first rank")
+    assert_eq(percentile(xs, 50), Some(20))
+    assert_eq(percentile(xs, 75), Some(30))
+    assert_eq(percentile(xs, 75.5), Some(40))
+    assert_eq(percentile(xs, 99.999), Some(40))
+
+@test("percentile(xs, 50) is median(xs), at every length to 33 and over duplicates")
+percentile_fifty_is_the_median()
+    var xs: [33]int = [0; 33]
+    var seed = 12345
+
+    for i in 0..<xs.len
+        seed = (seed * 1103 + 12345) % 30011
+        xs[i] = seed % 9
+
+    for n in 0..xs.len
+        assert_eq(percentile(xs[..<n], 50), median(xs[..<n]))
+        assert_eq(percentile_by(xs[..<n], 50, (a, b) -> b < a), median_by(xs[..<n], (a, b) -> b < a))
+
+@test("percentile of an empty slice is None at every p in range")
+percentile_of_none()
+    val none: []int = []
+
+    assert_eq(percentile(none, 0), None)
+    assert_eq(percentile(none, 50), None)
+    assert_eq(percentile(none, 100), None)
+    assert_eq(percentile_by(none, 50, (a, b) -> b < a), None)
+    assert_eq(median_by(none, (a, b) -> b < a), None)
+
+@test(should_trap)
+percentile_refuses_a_p_above_100()
+    val x = percentile([1, 2, 3], 100.5)
+    println(x)
+
+@test(should_trap)
+percentile_refuses_a_negative_p()
+    val x = percentile([1, 2, 3], -0.5)
+    println(x)
+
+@test(should_trap)
+percentile_refuses_a_nan_p()
+    val x = percentile([1, 2, 3], real.nan())
+    println(x)
+
+@test(should_trap)
+percentile_refuses_a_p_out_of_range_even_of_an_empty_slice()
+    val none: []int = []
+    val x = percentile(none, 101)
+    println(x)
+
+@test(should_trap)
+percentile_by_refuses_a_p_out_of_range()
+    val x = percentile_by([1, 2, 3], 200, (a, b) -> b < a)
+    println(x)
+
+@test("median and percentile leave the slice they were asked about exactly as it was")
+input_is_unchanged()
+    var xs = [9, 3, 7, 1, 8, 2, 6, 4, 5, 0, 9, 3]
+    val before = xs
+
+    assert_eq(median(xs), Some(4))
+    assert_eq(percentile(xs, 90), Some(9))
+    assert_eq(median_by(xs, (a, b) -> b < a), Some(5))
+    assert_eq(percentile_by(xs, 10, (a, b) -> b < a), Some(9))
+    assert_eq(xs, before)
+
+@test("the _by forms follow the order given: descending, the lower middle is the greater value")
+by_forms_follow_their_order()
+    val xs = [4, 1, 3, 2]
+
+    assert_eq(median_by(xs, (a, b) -> b < a), Some(3))
+    assert_eq(percentile_by(xs, 0, (a, b) -> b < a), Some(4))
+    assert_eq(percentile_by(xs, 25, (a, b) -> b < a), Some(4))
+    assert_eq(percentile_by(xs, 26, (a, b) -> b < a), Some(3))
+    assert_eq(percentile_by(xs, 100, (a, b) -> b < a), Some(1))
+
+    val pairs = [(1, 30), (2, 10), (3, 20)]
+
+    assert_eq(median_by(pairs, (a, b) -> a.1 < b.1), Some((3, 20)), "ordered on the second field")
+
+@test("a float slice takes its total order: NaNs at their ends, the zeros in sign order")
+floats_under_the_total_order()
+    val xs = [2.5, real.nan(), -1.0, 0.0, -0.0, real.infinity(), -real.nan()]
+
+    // In totalOrder: -NaN -1 -0 +0 2.5 +inf +NaN.
+    val mid = median_by(xs, (a, b) -> a.total_lt(b)).unwrap()
+
+    assert(mid == 0.0 && !mid.total_lt(0.0), "the positive zero, fourth of seven")
+    assert(percentile_by(xs, 0, (a, b) -> a.total_lt(b)).unwrap().is_nan())
+    assert(percentile_by(xs, 100, (a, b) -> a.total_lt(b)).unwrap().is_nan())
+    assert(percentile_by(xs, 20, (a, b) -> a.total_lt(b)).unwrap() == -1.0)
+    assert(percentile_by(xs, 80, (a, b) -> a.total_lt(b)).unwrap() == real.infinity())
+
+    val third = percentile_by(xs, 40, (a, b) -> a.total_lt(b)).unwrap()
+
+    assert(third == 0.0 && third.total_lt(0.0), "the negative zero, third of seven")
+
+    val f32s = [3.5f32, 1.5, 2.5]
+
+    assert(median_by(f32s, (a, b) -> a.total_lt(b)).unwrap() == 2.5)
+end floats_under_the_total_order
+
+@test("the sorting forms answer what the _sorted forms do, at every length to 24 and every fifth p")
+sorted_forms_agree()
+    var xs: [24]int = [0; 24]
+    var seed = 777
+
+    for i in 0..<xs.len
+        seed = (seed * 1103 + 12345) % 30011
+        xs[i] = seed % 50
+
+    for n in 0..xs.len
+        var ordered: [24]int = xs
+
+        sort(ordered[..<n])
+        assert_eq(median(xs[..<n]), median_sorted(ordered[..<n]))
+
+        for step in 0..20
+            val p = real(step * 5)
+
+            assert_eq(percentile(xs[..<n], p), percentile_sorted(ordered[..<n], p))
+end sorted_forms_agree

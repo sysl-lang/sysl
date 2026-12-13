@@ -1,0 +1,71 @@
+module sysl.slices
+@no_alloc
+
+// Order statistics of a slice that is already in order: its median, and any other percentile of it.
+//
+// **Every answer here is an ELEMENT of the slice.** Nothing is averaged and nothing is interpolated,
+// so the functions ask nothing of the element type: they work for an integer with no rounding
+// question, and for a string, a tuple or a record exactly as they do for a number. The median of an
+// even count is the LOWER of the two middle elements, and a percentile is the nearest-rank one.
+//
+// **These read; they do not sort.** Each is one subscript, allocates nothing, and is what a
+// freestanding target can reach. The forms that take a slice in any order and leave it as it was --
+// `median`, `median_by`, `percentile`, `percentile_by` -- sort a copy, so they are in `sysl.buf`,
+// beside `sorted`, where the allocating forms of this module's algorithms live.
+
+/** The middle element of a slice that is already in order, or `None` for an empty one.
+ *
+ * **For an even count it is the LOWER middle element**: of `[1, 2, 3, 4]` it is `2`. The answer is
+ * always an element of the slice and never an average of two, which is what lets this work for any
+ * element type, and for an integer without a rounding question.
+ *
+ * One subscript and no allocation. The slice must be in order already -- nothing checks it, and the
+ * answer for an unsorted slice is merely whichever element is in the middle. A slice in any order
+ * has `sysl.buf.median`, which sorts a copy.
+ */
+const median_sorted[T](xs: []const T) -> Option[T]
+    if xs.len == 0 then return None
+
+    Some(xs[(xs.len - 1) / 2])
+
+/** The `p`th percentile of a slice that is already in order, by the **nearest-rank** rule, or `None`
+ * for an empty one.
+ *
+ * The answer is the element at rank `ceil(p / 100 · n)`, counting from 1 and held within `1..n`:
+ * the least element at or below which at least `p` percent of the slice lies. So `p` of `0` is the
+ * first element, `100` the last, and `50` exactly what `median_sorted` answers. Of four elements,
+ * `25` is the first and `26` the second. It is always an element, never a value between two.
+ *
+ * **`p` must be within `0..100`, and a debug build traps on one that is not** -- a NaN included. A
+ * release build holds the rank within the slice instead, so a `p` below the range answers the first
+ * element and one above it the last.
+ *
+ * One subscript and no allocation; the slice must be in order already, and nothing checks it. A
+ * slice in any order has `sysl.buf.percentile`, which sorts a copy.
+ */
+@track_caller
+const percentile_sorted[T](xs: []const T, p: real) -> Option[T]
+#if debug
+    assert(p >= 0.0 && p <= 100.0, "percentile: p must be within 0..100")
+#endif
+    if xs.len == 0 then return None
+
+    Some(xs[nearest_rank(xs.len, p) - 1])
+
+/** The nearest rank of the `p`th percentile among `n` elements, `n` at least 1: `ceil(p / 100 · n)`
+ * held within `1..n`. A `p` that is not above zero -- a NaN among them -- answers 1.
+ * Visible to the module rather than to this file, so its tests can assert the arithmetic directly.
+ */
+private[slices] const nearest_rank(n: usize, p: real) -> usize
+    if p >= 100.0 then return n
+    if !(p > 0.0) then return 1
+
+    val exact = p * real(n) / 100.0
+    var rank = usize(exact)
+
+    if real(rank) < exact then rank += 1
+    if rank < 1 then return 1
+    if rank > n then return n
+
+    rank
+end nearest_rank

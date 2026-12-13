@@ -960,7 +960,7 @@ private parse_asm_body(p: *Parser) -> AsmBody
 
     var lines: Buf[string] = buf()
     var operands: Buf[AsmOperand] = buf()
-    var clobbers: Buf[string] = buf()
+    var effects = no_asm_effects()
 
     p.peek() match
         StrLit(v) ->
@@ -969,7 +969,7 @@ private parse_asm_body(p: *Parser) -> AsmBody
             p.bump()
             lines.push(v)
 
-            if !p.block_ahead() then return AsmCode(lines, operands, clobbers)
+            if !p.block_ahead() then return AsmCode(lines, operands, effects)
 
             // The block is still read, as though the instruction opened it, so what it declares is
             // checked rather than lost to a cascade about the lines that follow.
@@ -977,7 +977,7 @@ private parse_asm_body(p: *Parser) -> AsmBody
                     "under it. Move the instruction into the block, above its operands")
         _ -> ()
 
-    if !p.block_ahead() then return AsmCode(lines, operands, clobbers)
+    if !p.block_ahead() then return AsmCode(lines, operands, effects)
 
     p.bump()
     p.bump()
@@ -988,7 +988,7 @@ private parse_asm_body(p: *Parser) -> AsmBody
 
         val before = p.mark()
 
-        parse_asm_item(p, &lines, &operands, &clobbers)
+        parse_asm_item(p, &lines, &operands, &effects)
         p.skip_newlines()
 
         // **A line nothing here can read leaves the cursor where it was, and the loop would ask the
@@ -1001,13 +1001,18 @@ private parse_asm_body(p: *Parser) -> AsmBody
 
     if !p.accept(Dedent) then p.want("dedent")
 
-    AsmCode(lines, operands, clobbers)
+    AsmCode(lines, operands, effects)
 end parse_asm_body
 
-// A line inside an arm: an instruction, an operand, or what the arm destroys. They are collected by
-// kind rather than kept in order, because only the instructions have an order that matters.
+// A line inside an arm: an instruction, an operand, what the arm destroys, or what it says it leaves
+// alone. They are collected by kind rather than kept in order, because only the instructions have
+// an order that matters.
+//
+// `preserves` takes `memory`, `flags` or both; `avoids` takes `memory` alone, there being no way to
+// avoid the flags that is not preserving them. A claim made twice is the claim, and `avoids memory`
+// beside `preserves memory` is the stronger of the two whichever line comes first.
 private parse_asm_item(p: *Parser, lines: *Buf[string], operands: *Buf[AsmOperand],
-                       clobbers: *Buf[string])
+                       effects: *AsmEffects)
     p.peek() match
         StrLit(v) ->
             p.bump()
@@ -1018,10 +1023,29 @@ private parse_asm_item(p: *Parser, lines: *Buf[string], operands: *Buf[AsmOperan
 
                 loop
                     accept_string(p) match
-                        Some(v) -> clobbers.push(v)
+                        Some(v) -> effects.clobbers.push(v)
                         None -> break
 
                     if !p.accept_kw(",") then break
+            elif p.at_word("preserves")
+                p.bump()
+
+                loop
+                    if p.accept_word("flags")
+                        effects.keeps_flags = true
+                    elif p.accept_word("memory")
+                        if effects.memory == MemoryWritten then effects.memory = MemoryPreserved
+                    else
+                        p.want("'memory' or 'flags'")
+                        break
+                    end if
+
+                    if !p.accept_kw(",") then break
+            elif p.at_word("avoids")
+                p.bump()
+
+                if p.accept_word("memory") then effects.memory = MemoryAvoided
+                else p.want("'memory'")
             else
                 operands.push(parse_asm_operand(p))
 end parse_asm_item

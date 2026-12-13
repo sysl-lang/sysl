@@ -459,9 +459,35 @@ picked between:
 A block asking more than the family, `impl[T: Integer + Zed] Cond for T`, is reached only by a
 parameter whose own bounds promise the rest.
 
+**A trait that requires a family carries the family's promise.** With `trait Tr: Integer`, a `[I: Tr]`
+body has what an `[I: Integer]` body has — arithmetic, `I::Max`, `I.wrap` — and a subtype of an
+integer meets `Tr` through its base, where `wrap` answers in the subtype and runs its check
+([Inference is bidirectional](/reference/generics/#inference-is-bidirectional)):
+
+```sysl
+type Small = int within 0..2
+
+trait Tr: Integer
+    tag(self) -> int
+
+impl Tr for int
+    tag(self) -> int = 1
+
+next[I: Tr](xs: []I) -> I = I.wrap(xs[0] + 1)
+
+var xs: [1]Small = [1]
+var ys: [1]int = [5]
+
+println(next(xs[..]), next(ys[..]))
+```
+
+```output
+2 6
+```
+
 ### A block over every callable
 
-The call family is the other family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
+The call family is another family a block may be written over. `impl[..A, R, F: Fn(..A) -> R] Tr
 for F` covers every callable: a closure, a named function handed on as one, a `&Fn` object, and a type
 with its own `impl FnN`, at any arity. The block reads its other parameters off the callable, `A`
 as the parameter list and `R` as the result. A fixed-arity bound, `impl[R, F: Fn(int) -> R]`, covers
@@ -524,6 +550,51 @@ through another block over the call family, and the two would cover some callabl
 A callable type's own block for the trait meets the family's block, so it is written `override impl`
 ([`override`](#override-when-the-overlap-is-deliberate)), and it replaces the family's block for that
 one type.
+
+### A block over every simple enum
+
+**`SimpleEnum` is the third family**: every enum whose variants carry nothing, and nothing else. It is
+closed for the reason `Integer` is — the compiler alone says which types belong, so no `impl` of it is
+written — and its one associated type, `Repr: Integer`, is the enum's underlying integer (the type
+after its name, or the one the compiler chose). **A projection that names an integer type converts as
+that type does**, so `E::Repr(v)` is the discriminant of `v` at its own width:
+
+```sysl
+enum Colour: i8
+    Red = -2
+    Green = 3
+
+trait Wire
+    wire(self) -> int
+
+impl[E: SimpleEnum] Wire for E
+    wire(self) -> int = int(E::Repr(self))
+
+println(Colour.Red.wire(), Colour.Green.wire())
+```
+
+```output
+-2 3
+```
+
+The library's `try` is such a block: `Colour.try(n)` takes an integer of any type and answers
+`Some` of the variant whose discriminant equals it, compared by value, or `None` — including for a
+value outside `Repr`'s range ([errors](/reference/errors/#turning-a-trap-back-into-a-value)). A data
+enum is not in the family:
+
+```sysl
+enum Shape
+    Dot
+    Circle(r: int)
+
+needs[E: SimpleEnum](e: E) -> int = 1
+
+println(needs(Shape.Dot))
+```
+
+```error
+'needs' requires its type parameter 'E' to implement 'SimpleEnum', but Shape does not
+```
 
 ### Two traits may declare a member of one name
 
@@ -670,9 +741,88 @@ println(Word("a").join(Word("b")))
 type 'Word' already has a member named 'join' of its own, and 'Join' gives it one with parameters this one could not be told from — a call passing 1 argument would fit both
 ```
 
+**A receiver tells two apart as an argument does.** A method and an associated function of one name
+are never in the same call's reach: a value before the dot hands a receiver and reaches the method,
+the type before the dot hands none and reaches the function. So a trait may give a type a
+receiverless member of a name the type, or the library, already uses as a method — `copy` below is
+`sysl.text.Text`'s method on every string — and a call names which by how it is written:
+
+```sysl
+trait Duplicate
+    copy() -> Self
+
+impl Duplicate for string
+    copy() -> string = "fresh"
+
+fresh[T: Duplicate]() -> T = T.copy()
+
+val f: string = fresh()
+println("ab".copy(), string.copy(), f)
+```
+
+```output
+ab fresh fresh
+```
+
 A default the block leaves alone is refused the same way at the same parameters, and a **property**
 shares its name with no method, being read with no arguments to tell the two apart. A field shares
-its name with no member at all.
+its name with no member the program writes — a type's own, or one written in an `impl` block — and
+with no property at all.
+
+### A field beside a provided member
+
+**A field or a variant may share its name with a trait's provided member that the block leaves
+alone.** The program never wrote that member, and a call is told from a field by its syntax, so
+`c.map` reads the field while `c.map(f)`, a bound and an object reach the trait's. A cursor may keep
+the map it walks in a field called `map`, though `Iterate` provides a `map`:
+
+```sysl
+struct Cursor
+    map: int
+    at: int
+
+impl Iterate for Cursor
+    type Item = int
+
+    next(*self) -> Option[int]
+        if self.at >= self.map then return None
+        self.at += 1
+        Some(self.at)
+
+total[I: Iterate[Item = int]](i: I) -> int = i.map(x -> x * 10).sum()
+
+val c = Cursor(3, 0)
+println(c.map, c.map(x -> x * 2).sum(), total(c))
+for x in c do println(x)
+```
+
+```output
+3 12 60
+1
+2
+3
+```
+
+Writing the member is what makes it collide: an `override` of the default, like a member of the
+type's own of that name, is refused beside the field, and so is a provided **property**, which is
+read with no arguments to tell it from the field:
+
+```sysl
+trait Named
+    name(self) -> string
+    label(self) -> string = "[" + self.name() + "]"
+
+struct Tag
+    label: int
+
+impl Named for Tag
+    name(self) -> string = "tag"
+    override label(self) -> string = "mine"
+```
+
+```error
+type 'Tag' has both a field and a member named 'label'
+```
 
 **The call traits' `call`s are one set too.** A call names no trait, so every `call` a type has is
 reached by the call syntax, and a type may implement `Fn1` and `Fn2`, or `Fn1` at two parameter
@@ -2218,9 +2368,12 @@ Label(text: "a \"b\"", at: Point(x: 1, y: 2), color: Color.Red)
 The library writes the rest: the scalars (a `char` in single quotes, a `string` in double quotes),
 tuples, arrays, slices, `Buf`, `Option` and `Result`, each shown as its `Display` shows it but with
 the parts through their `Debug`. So `println` of a value with neither block written still prints:
-**`println`, `x.to_string()` and an interpolation hole use `Display` where a value has one and `Debug`
-where it does not**, and `f"${x}%?"` and `x.debug_string()` always use `Debug`
-([strings](/reference/strings/#format-specifiers)). `assert_eq` reports both sides through it, so
+**`println` and an interpolation hole use `Display` where a value has one and `Debug` where it does
+not**, and `f"${x}%?"` and `x.debug_string()` always use `Debug`
+([strings](/reference/strings/#format-specifiers)). **`x.to_string()` is `Display`'s alone**: a
+member `Display` provides, so a type with no `Display` — a struct or an enum that wrote none, a
+`weak T`, an object of a trait that does not require `Display` — has no `to_string`, and is told to
+write `debug_string()` ([strings](/reference/strings/#rendering-a-value)). `assert_eq` reports both sides through it, so
 `got "1", want 1` cannot be mistaken for equal values.
 
 **An `impl Debug` of your own replaces the supplied one**, for example to hide a field or abbreviate
@@ -2313,8 +2466,8 @@ not reach it), device memory and an object of a trait whose table carries no `De
 - **a raw pointer `*T` shows its address**, in lower-case hex with no padding, and the null pointer
   as `0x0`. It is not followed, since what it points at may be gone. *This difference is
   deliberate*: a member call sees through one `*` (above), so in generic code a `T: Debug`
-  instantiated at `*P` uses `P`'s `Debug` (the bound is met by what the pointer points at), while
-  `println(p)`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
+  instantiated at `*P` uses `P`'s `Debug` (the bound is met by what the pointer points at), and
+  `p.to_string()` renders `P`'s `Display`, while `println(p)`, `s"${p}"`, `f"${p}%?"` and a field, element or payload of type `*P` show the address — in a
   struct, a slice or an array, an `Option`, a `Result`, a tuple, a `Buf` or any other rendering the
   library composes from parts, through `Display` and `Debug` alike;
 - **a reference `&T` is followed**, since it is a value, and shows as its referent;
@@ -2323,9 +2476,10 @@ not reach it), device memory and an object of a trait whose table carries no `De
 - **device memory is shown by its type and never read**: a `volatile` field, or an array or a view
   of them, inside a structure shows as `<volatile u32>` and the like, since reading a register can
   have side effects;
-- **an `opaque struct` gets no supplied `Debug`**, since its layout belongs to its own module. It is
-  held through a pointer, which shows its address; one shown by value where its layout is private
-  shows as its type in angle brackets, as does any value whose type has no `Debug` at all;
+- **an `opaque struct`'s supplied `Debug` shows its type in angle brackets** (`<Handle>`), in its own
+  module as everywhere else, since its layout is nobody else's to see: `println(h)`,
+  `h.debug_string()` and `f"${h}%?"` all write `<Handle>`. One held through a pointer shows the
+  pointer's address;
 - **a trait object shows its concrete value**: every object's table carries a `Debug` slot after its
   own members, whether or not the trait requires `Debug`, so `println` of a `*Shape` uses the `Debug`
   of the `Rect` behind it. Two kinds of table carry none: a callable's, shown through the library's

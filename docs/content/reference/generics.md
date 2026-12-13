@@ -696,6 +696,104 @@ expected, and the reverse. A type parameter is not a value, though. It is the na
 against, and the body may ask it something its base would answer differently. `T::Max` is the only
 such question.
 
+**A parameter bounded by `Integer` or `FixedPoint` is the exception: left to inference, it is solved
+to the base.** The members those two families promise are the base's — `wrap`, a sum that leaves the
+range — and a body written against the bound usually means them there, so an argument of a type that
+checks its values passes as its base, and the parameter is the base:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+top[I: Integer](n: I) -> I = I::Max
+
+val s: Small = 2
+
+println(past(s), top(s))
+```
+
+```output
+7 2147483647
+```
+
+That is a rule about inference and nothing else. A constrained type meets the bound, so naming it
+outright is accepted and the parameter is the type named — in a call's own list, in the leading
+part of one (`both[Small](s, s)`, the rest inferred), at a function's address (`&past[Small]`), or as a generic type's argument:
+
+```sysl
+type Small = int within 0..2
+
+next[I: Integer](n: I) -> I = I.wrap(n + 1)
+top[I: Integer](n: I) -> I = I::Max
+
+val s: Small = 1
+
+println(next[Small](s), top[Small](s), top[int](s))
+```
+
+```output
+2 2 2147483647
+```
+
+A subtype that checks nothing — a second name for its base, a plain `new` type — is untouched, and
+so is every blanket `impl`: `impl[T: Integer] Show for T` still answers at a `Small`, whose `Self`
+is the `Small`. A parameter no value settles as the base stays the type written too — a `[]Small`
+handed to a `[]I`, or a `new` type with a range, whose values convert only where a conversion is
+written — and a body reaches such a type's base through
+[`T::Base`](/reference/reflection/).
+
+**Whatever the bound promised is there at every instance, however the instance was spelled.** Where
+the parameter is a subtype — written in the call, inside a slice or a `Buf`, as a generic type's
+argument, at a function's address taken with the type written, or a `new` type — `I.wrap` acts on
+the base's bits and answers in the subtype, running the subtype's own check as a construction does.
+A result that leaves the type traps with the type's message; it never becomes a value the type
+promises not to hold:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+
+val s: Small = 2
+
+println(past(s))
+println(past[Small](s))
+```
+
+```output trap
+7
+```
+
+The same holds whichever way a generic type or a slice carries the subtype in:
+
+```sysl
+type Small = int within 0..2
+
+struct Box[T: Integer]
+    v: T
+
+impl[T: Integer] Box[T]
+    next(self) -> T = T.wrap(self.v + 1)
+
+first[I: Integer](xs: []I) -> I = I.wrap(xs[0] + 1)
+
+val one: Small = 1
+var xs: [1]Small = [1]
+
+println(Box(one).next(), first(xs[..]))
+
+val two: Small = 2
+
+println(Box(two).next())
+```
+
+```output trap
+2 2
+```
+
+A bound that *requires* the family promises the same: with `trait Tr: Integer`, a `[I: Tr]` body may
+say `I.wrap` exactly as an `[I: Integer]` body may.
+
 **`null` is not consulted at all; it waits.** Unlike a literal, it has no default to fall back on.
 The argument that cannot contribute is set aside, the others solve the parameter, and `null` is then
 read against the result:
@@ -2045,7 +2143,8 @@ println(low(65), n)
 `T(b)` is a conversion written with the parameter's name, resolved at each instantiation, so both
 directions follow one rule. An instantiation at a **constrained subtype** or a **simple enum** uses
 that type's own checked cast, since the scalar conversion has no meaning for either: `T(x)` at an
-`Age` is `Age(x)`, including its trap.
+`Age` is `Age(x)`, including its trap. (A function's parameter bounded by `Integer` or `FixedPoint`
+is never a constrained subtype: [it is solved to the base](#inference-is-bidirectional).)
 
 **Construction is deliberately excluded.** A struct's positional constructor takes a field list
 rather than a value, and a generic body should not fill in an unknown struct's fields by position
@@ -2916,6 +3015,122 @@ impl Small[300] for S
 ```error
 this argument does not fit byte: 300
 ```
+
+### A parameter fixed by its argument
+
+A function's ordinary parameter may be marked `const`. It is passed in the call like any other
+argument, in its place or by name, but it is a value parameter: the argument must be a constant,
+and each value makes its own instantiation, exactly as `[const N: usize]` does.
+
+```sysl
+enum Barrier
+    sy
+    ish
+
+fence(const o: Barrier) -> string = s"dmb $o"
+
+scaled(x: int, const k: int = 2) -> int = x * k
+
+const twice = 2 * 3
+
+println(scaled(4, 5), scaled(4), scaled(4, k = 10), scaled(1, twice + 1))
+println(fence(ish), fence(Barrier.sy))
+```
+
+```output
+20 8 40 7
+dmb Barrier.ish dmb Barrier.sy
+```
+
+`scaled(4, 5)` and `scaled(4, k = 10)` call two functions, `scaled` at `k = 5` and at `k = 10`. A
+`const` parameter takes the kinds of value a bracketed one takes ([§ Which values](#which-values)),
+and a default the way any parameter does: `scaled(4)` is `scaled` at `k = 2`. A bare variant is read
+against the parameter's enum, as `fence(ish)` shows.
+
+The declaration is `[const k: int]` written where the reader wants the argument, so the order of the
+call is the order of the parameters. `show` and `sysl doc` print it as it was written:
+`scaled(x: int, const k: int = 2) -> int`.
+
+Inside the body the parameter is a constant, so it may stand wherever one is required: an array
+length, an `if const`.
+
+```sysl
+sized(const n: usize) -> usize
+    val a: [n]int = [0; n]
+    a.len
+
+shown(const verbose: bool, x: int) -> string
+    if const verbose then s"x is $x" else s"$x"
+
+println(sized(4), shown(true, 3), shown(false, 3))
+```
+
+```output
+4 x is 3 3
+```
+
+An argument that is not a constant is refused, since there is no value to instantiate at:
+
+```sysl
+scaled(x: int, const k: int = 2) -> int = x * k
+
+var n = 2
+println(scaled(4, n))
+```
+
+```error
+'k' of 'scaled' is a 'const' parameter, so its argument must be a constant — a literal, a 'const', or an expression over them
+```
+
+One with no default that the call leaves out is a missing argument, counted against the parameters
+as they were written:
+
+```sysl
+scaled(x: int, const k: int) -> int = x * k
+
+println(scaled(4))
+```
+
+```error
+function 'scaled' takes 2 arguments, but 1 argument was given
+```
+
+A check in the body may point at the argument: `at = k` in a `compile_error` or a
+`compile_warning` names a `const` parameter as it names any other, and the message lands on what the
+caller wrote there, through every function that hands the parameter on. The length of a `string` one
+is a constant too.
+
+```sysl
+field(const name: string, const v: u64) -> u64
+    if const name.len == 0 || v > 15
+        compile_error(s"'$name' holds four bits", at = v)
+    v
+
+println(field("daif", 99))
+```
+
+```error
+'daif' holds four bits
+```
+
+The `const` parameters become the leading value arguments of one instantiation, in the order they
+were written. One left to its default ahead of one that is given would leave a hole in that list, so
+it is refused:
+
+```sysl
+clamp(x: int, const lo: int = 0, const hi: int = 10) -> int = x
+
+println(clamp(3, hi = 5))
+```
+
+```error
+'lo' of 'clamp' is a 'const' parameter left to its default before 'hi', which is given — give it too
+```
+
+In an overload set a `const` parameter counts toward the arguments a declaration can take. Where
+only that declaration takes as many arguments as the call passes, its own refusal is the call's
+error. Where the call fits none and several take that many, the list of declarations shows each as
+written, `pick(x: int, const k: int)` included.
 
 ## A parameter may stand for a list of types
 

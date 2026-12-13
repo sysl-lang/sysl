@@ -105,26 +105,31 @@ allocates(a: &Analysis, e: TExpr) -> Option[string] = *e.kind match
     TCrossCopy(_, _, said, at_call) -> if at_call then Some(s"handing $said a copy of every view in it") else None
     TBinary(_, _, _, ty) -> joins_into(ty)
     TUpdate(_, op, _, ty, dispatch, _, _) -> update_allocates(op, dispatch, ty)
-    TCall(name, _, _, _) -> if renders_to_string(a, name) then Some(RendersAs) else renders_into_runtime_buffer(a, name)
+    TCall(name, _, _, _) -> call_allocates(a, name)
     _ -> None
 
-// **`x.to_string()` is the library's `` `to string` `` called on the reader's behalf**
-// (`member_call.sysl`'s `rendered_member`), and it always makes the string it answers, so it is a
-// construction of this body's own -- whether or not the instance it names is still in the program,
-// which it is not in a generic nobody instantiated.
+// **A call that is itself the making of a rendered string**, wherever the program that holds it was
+// written. `Display`'s `to_string` and `Debug`'s `debug_string`, as the traits write them, and the
+// library's `` `debug string` `` a by-rule value's `debug_string` calls, render into a fresh string whatever the type: a call to any of them is the construction an
+// interpolation is, so it is refused in the body that wrote it even where nothing else instantiates
+// the member -- a generic's written body calling `(42).to_string()` names an instance no concrete
+// body asked for. And the three `extern`s the library's `Rendering` reaches the runtime buffer by
+// (`writer_runtime.sysl`'s `is_buffer_symbol`) grow it onto the heap and hand the heap bytes over,
+// so every body that renders into one is where its string is made.
+private call_allocates(a: &Analysis, name: string) -> Option[string]
+    if renders_a_string(a, name).is_some() || renders_to_string(a, name) then return Some(RendersAs)
+
+    a.tables.externs.get(name) match
+        Some(d) -> if is_buffer_symbol(extern_symbol(d)) then Some(RendersAs) else None
+        None -> None
+end call_allocates
+
+// A call of the library's `` `debug string` `` (a by-rule value's `debug_string`), any instance.
 private renders_to_string(a: &Analysis, name: string) -> bool
-    val key = module_qualify(StdModule, "to string")
+    val key = module_qualify(StdModule, "debug string")
 
     name == key || name.starts_with(s"$key.") || declared_as(a, name) == key
 end renders_to_string
-
-// A call of the runtime buffer's own definitions, which `sysl.Rendering` reaches by `extern`
-// (`const_eval.sysl`'s `rendering_extern`): the buffer grows on the heap, so every builder over it --
-// `s`'s, `f`'s, `to_string`'s -- makes the string it renders, and a body that reaches one is told so.
-private renders_into_runtime_buffer(a: &Analysis, name: string) -> Option[string]
-    val x = a.tables.externs.get(name)
-
-    if x.is_some() && rendering_extern(extern_symbol(x.unwrap())) then Some(RendersAs) else None
 
 // What a `+` over two values of `ty` makes, where it makes storage: a string from two strings, a buffer
 // from two views.
@@ -719,8 +724,18 @@ private first_seen(found: &FirstSpan, e: TExpr)
 private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs: &Refs,
                       named: (string, string), held: Promised)
     val (who, seed) = named
-    val far = qualified_name(handle_side(a, who))
-    val through = if who == seed then "" else s" through '${qualified_name(handle_side(a, seed))}'"
+
+    // **`x.to_string()` and `x.debug_string()` are the string a value renders as**, whatever copy of
+    // the library's member the call reached: the refusal is the one an interpolation gets, and says
+    // nothing of the copy's symbol, which no program wrote.
+    if !held.blocking && who == seed && renders_a_string(a, who).is_some()
+        a.fault(scope, at, s"the string a value renders as needs an allocator, and ${held.why} — it " +
+                "may hold and release storage made elsewhere, and may make none of its own")
+        return
+    end if
+
+    val far = qualified_name(reader_side(a, who))
+    val through = if who == seed then "" else s" through '${qualified_name(reader_side(a, seed))}'"
 
     // **A blocking refusal names what the reader called and the declaration marked '@blocks' it
     // arrives at**, and no chain: the far end is where the waiting is, and the near end the line to
@@ -761,12 +776,34 @@ private reaches_fault(a: &Analysis, walk: &Reaches, scope: Scope, at: Span, refs
         route = s", by the call path '${qualified_name(held.func.unwrap())}'"
 
         for step in chain
-            route = route + s" → '${qualified_name(handle_side(a, step))}'"
+            route = route + s" → '${qualified_name(reader_side(a, step))}'"
     end if
 
     a.fault(scope, at, s"this reaches '$far', which makes $what$route, and ${held.why} — an " +
             "allocator-free function may only call what is allocator-free itself")
 end reaches_fault
+
+// The library member a symbol is a copy of, where that member is one of the two that render a value
+// as a string: `Display`'s `to_string` or `Debug`'s `debug_string`, as the trait declares it.
+private renders_a_string(a: &Analysis, name: string) -> Option[string]
+    val members = a.tables.members
+    val made_from = members.func_origin.get(name).unwrap_or(name)
+    val copied = members.default_origin.get(name)
+    val origin = if copied.is_some() then copied else members.default_origin.get(made_from)
+
+    if origin.is_none() then return None
+
+    val written = qualified_name(origin.unwrap())
+
+    if written == "sysl.Display.to_string" then Some("to_string")
+    else if written == "sysl.Debug.debug_string" then Some("debug_string")
+    else None
+end renders_a_string
+
+// A reached symbol as a refusal names it: a rendering member by the trait's declaration of it, and
+// anything else by the handle a reader wrote (`handle_side`).
+private reader_side(a: &Analysis, who: string) -> string =
+    renders_a_string(a, who).unwrap_or(handle_side(a, who))
 
 // The declaration an instantiation was made from, or the name itself where it is no instantiation.
 private declared_as(a: &Analysis, name: string) -> string =
@@ -809,7 +846,7 @@ blame_one(a: &Analysis, walk: &Reaches, scope: Scope, e: TExpr, held: Promised, 
     if !held.blocking
         // Made by the body itself, so `scan_allocations` has said it; the calls inside go with it.
         val made_here = *e.kind match
-            TCall(name, _, _, _) -> renders_to_string(a, name)
+            TCall(name, _, _, _) -> renders_to_string(a, name) || renders_a_string(a, name).is_some()
             _ -> false
 
         if made_here
@@ -851,8 +888,8 @@ blamed() -> &Blamed = Blamed(0, Skipped(buf()))
 // **What renders a value into a string is refused as the construct the reader wrote**, at where it
 // was written, as the rest of this pass refuses a construction: an interpolated literal whose builder
 // makes heap storage (`s"…"`, `f"…"`, or any prefix whose `start`, `literal`, `hole` or `finish`
-// arrives at an allocation), and `x.to_string()`, which is the library's `` `to string` `` called on
-// the reader's behalf. Answered with where to point and what is made; nothing where neither applies.
+// arrives at an allocation), and `x.to_string()` / `x.debug_string()`, the library members that make
+// one (`call_allocates`). Answered with where to point and what is made; nothing where neither applies.
 //
 // **The builder's calls are asked, not the holes'.** A hole is the reader's own expression, bound
 // before the builder starts; one that allocates under a builder that does not is refused at the hole

@@ -26,11 +26,15 @@ and RocksDB put on a page or a log record.
 const crc32_poly: u32 = 3988292384
 ```
 
+The reflected form of the IEEE 802.3 polynomial 0x04C11DB7, which zip, PNG, gzip and Ethernet all use.
+
 ### `crc32c_poly`
 
 ```sysl
 const crc32c_poly: u32 = 2197175160
 ```
+
+The reflected form of Castagnoli's polynomial 0x1EDC6F41, which iSCSI (RFC 3720), ext4, Btrfs and RocksDB use.
 
 ## Values
 
@@ -40,11 +44,15 @@ const crc32c_poly: u32 = 2197175160
 val crc32_table: [256]u32 = make_crc32_table()
 ```
 
+The table `crc32` and `Crc32` look bytes up in.
+
 ### `crc32c_tables`
 
 ```sysl
 val crc32c_tables: [8][256]u32 = make_crc32c_tables()
 ```
+
+The tables the portable CRC-32C path folds eight bytes at a time with.
 
 ## Functions
 
@@ -99,11 +107,15 @@ of flipped bits that a hash only catches with high probability.
 const make_crc32_table() -> [256]u32
 ```
 
+The 256-entry lookup table for `crc32_poly`: entry n is the remainder of the byte n divided by the polynomial, computed one bit at a time at compile time.
+
 ### `make_crc32c_tables`
 
 ```sysl
 const make_crc32c_tables() -> [8][256]u32
 ```
+
+The eight 256-entry tables for slicing-by-eight over `crc32c_poly`: row 0 is the byte-at-a-time table, and row k is what a byte contributes after k more zero bytes have gone through.
 
 ### `new_crc32`
 

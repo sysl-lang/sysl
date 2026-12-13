@@ -15,7 +15,7 @@ sink is `x.to_string()`, and that goes through storage the compiler lays out rat
 
 ## Index
 
-[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Buf[T]](#buft-3) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
+[`aligned`](#aligned) [`buf`](#buf) [`buf_filled`](#buf_filled) [`buf_with_capacity`](#buf_with_capacity) [`buffer`](#buffer) [`byte_sink`](#byte_sink) [`median`](#median) [`median_by`](#median_by) [`percentile`](#percentile) [`percentile_by`](#percentile_by) [`sorted`](#sorted) [`try_buf`](#try_buf) [`try_buf_filled`](#try_buf_filled) [`try_buf_with_capacity`](#try_buf_with_capacity) [`Buf`](#buf-1) [`ByteSink`](#bytesink) [`Frozen`](#frozen) [`FrozenWalk`](#frozenwalk) [`Buffer`](#buffer-1) [Buf[T]](#buft) [Buf[T]](#buft-1) [Buf[T]](#buft-2) [Buf[T]](#buft-3) [Debug for Buf[T]](#debug-for-buft) [Debug for Frozen[T]](#debug-for-frozent) [Display for Buf[T]](#display-for-buft) [Display for ByteSink](#display-for-bytesink) [Display for Frozen[T]](#display-for-frozent) [Display for FrozenWalk[T]](#display-for-frozenwalkt) [Drop for Frozen[T]](#drop-for-frozent) [Eq for Buf[T]](#eq-for-buft) [Eq for Frozen[T]](#eq-for-frozent) [Fallible for ByteSink](#fallible-for-bytesink) [FromIter for Buf[T]](#fromiter-for-buft) [Hash for Buf[T]](#hash-for-buft) [Hash for Frozen[T]](#hash-for-frozent) [Index for Buf[T]](#index-for-buft) [Index for Frozen[T]](#index-for-frozent) [IndexPlace for Buf[T]](#indexplace-for-buft) [IndexSet for Buf[T]](#indexset-for-buft) [Iterable for Buf[T]](#iterable-for-buft) [Iterate for FrozenWalk[T]](#iterate-for-frozenwalkt) [Walk for Buf[T]](#walk-for-buft) [Walk for Frozen[T]](#walk-for-frozent) [Writer for ByteSink](#writer-for-bytesink)
 
 ## Functions
 
@@ -44,6 +44,9 @@ rather than answering a slice off its boundary. Sizes that are a power of two al
 ```sysl
 const buf[T]() -> Buf[T]
 ```
+
+An empty buffer with no element storage until the first push. `buffer()` is the same under a longer
+name, and `buf_with_capacity` reserves room up front.
 
 ### `buf_filled`
 
@@ -85,6 +88,67 @@ const buffer[T]() -> Buf[T]
 ```sysl
 byte_sink() -> ByteSink
 ```
+
+A `ByteSink` over a fresh empty buffer; what is written to it is gathered and read back with
+`text`.
+
+### `median`
+
+```sysl
+median[T: Ord](xs: []const T) -> Option[T]
+```
+
+The middle element of a slice in any order, or `None` for an empty one. **For an even count it is
+the LOWER middle element**, so the answer is always an element of the slice and never an average
+of two: `median([4, 1, 3, 2])` is `Some(2)`. That is what lets it work for any ordered type, and
+for an integer without a rounding question.
+
+**`xs` is left as it was.** A copy is sorted, which is one allocation of the slice's size, given
+back before this answers. The allocating form of `slices.median_sorted`, which reads a slice
+already in order and allocates nothing.
+
+**A float is not `Ord`**, so a float slice takes `median_by` with the order it means, or is a
+`[]Total[real]`, which is `Ord`.
+
+### `median_by`
+
+```sysl
+median_by[T](xs: []const T, lt: (T, T) -> bool) -> Option[T]
+```
+
+`median` under a comparison the caller gives, which is the form a float slice takes: a float is
+not `Ord`, and `median_by(xs, (a, b) -> a.total_lt(b))` orders it by IEEE totalOrder, a NaN placed
+where that order puts it (negative ones before everything, positive ones after).
+
+**The copy is not sorted stably**: where `lt` holds several elements equal, which of them is
+answered is not promised.
+
+### `percentile`
+
+```sysl
+percentile[T: Ord](xs: []const T, p: real) -> Option[T]
+```
+
+The `p`th percentile of a slice in any order, by the **nearest-rank** rule, or `None` for an
+empty one: the element at rank `ceil(p / 100 · n)`, counting from 1. So `0` is the least element,
+`100` the greatest, and `percentile(xs, 50)` is `median(xs)`; of four elements, `25` is the first
+and `26` the second. It is always an element, never a value between two.
+
+**`p` must be within `0..100`, and a debug build traps on one that is not** -- a NaN included --
+whether or not the slice is empty. A release build holds the rank within the slice instead.
+
+**`xs` is left as it was.** A copy is sorted, which is one allocation of the slice's size, given
+back before this answers. Several percentiles of one slice are cheaper as one sort and
+`slices.percentile_sorted` for each.
+
+### `percentile_by`
+
+```sysl
+percentile_by[T](xs: []const T, p: real, lt: (T, T) -> bool) -> Option[T]
+```
+
+`percentile` under a comparison the caller gives -- the form a float slice takes, as `median_by`
+is, and with the same unstable sort of the copy.
 
 ### `sorted`
 
@@ -173,18 +237,18 @@ the caller's line.
 |---|---|---|
 | `elems` | `elems -> []T` | The storage, spare capacity included -- for a reader that wants the address of an element, as `&b.elems[i]` is. |
 | `count` | `count -> usize` | How many elements there are -- `len()` under the name the field had. |
-| `len` | `const len(self) -> usize` |  |
-| `cap` | `const cap(self) -> usize` |  |
-| `is_empty` | `const is_empty(self) -> bool` |  |
+| `len` | `const len(self) -> usize` | How many elements there are; zero for a buffer that has never been given storage. |
+| `cap` | `const cap(self) -> usize` | How many elements the storage holds before a push must grow it; zero for a buffer with none. |
+| `is_empty` | `const is_empty(self) -> bool` | Whether there are no elements. |
 | `get` | `const get[I: Integer](self, i: I) -> Option[T]` | The element at `i`, or `None` where there is none -- `i` at or past the length, or negative. |
 | `get_unchecked` | `const get_unchecked(self, i: usize) -> T` | `b[i]` and `b[i] = v` with no bounds check: the element at `i`, read or written where it lives, with nothing comparing `i` to the count. |
 | `set_unchecked` | `const set_unchecked(self, i: usize, v: T)` |  |
-| `push` | `const push(self, v: T)` |  |
-| `extend` | `const extend(self, xs: []const T)` |  |
-| `pop` | `const pop(self) -> Option[T]` |  |
-| `truncate` | `const truncate(self, n: usize)` |  |
-| `clear` | `const clear(self)` |  |
-| `insert` | `const insert(self, i: usize, v: T)` |  |
+| `push` | `const push(self, v: T)` | An element added at the end, growing the storage when it is full -- constant time amortized. |
+| `extend` | `const extend(self, xs: []const T)` | Every element of `xs` added at the end, in order, growing the storage once as needed. |
+| `pop` | `const pop(self) -> Option[T]` | The last element removed and returned, or `None` where there are none. |
+| `truncate` | `const truncate(self, n: usize)` | The elements from `n` on given up; a no-op where `n` is at or past `len()`. |
+| `clear` | `const clear(self)` | Every element given up. |
+| `insert` | `const insert(self, i: usize, v: T)` | `v` put at `i`, everything from there on moved up one. |
 | `reserve` | `const reserve(self, more: usize)` | Room for at least `more` elements past `len()`, so that many pushes -- or that many slots written through `spare()` -- need no growth. |
 | `resize` | `const resize(self, n: usize, value: T)` | The buffer made `n` long: grown with copies of `value`, or cut to its first `n` with the rest given up, exactly as `truncate` gives them up, so a `Drop` element's destructor runs for each one cut. |
 | `try_resize` | `try_resize(self, n: usize, value: T) -> Result[unit, AllocError]` | `resize`, answering `AllocError` where growing needed storage the heap refused -- the buffer then holds what it held and `value` is not kept. |
@@ -192,7 +256,7 @@ the caller's line.
 | `try_extend` | `try_extend(self, xs: []const T) -> Result[unit, AllocError]` | `extend`, answering `AllocError` -- `CapacityOverflow` where the count plus the run passes the largest size -- with nothing appended where it does. |
 | `try_insert` | `try_insert(self, i: usize, v: T) -> Result[unit, AllocError]` | `insert`, answering `AllocError` where the storage had to grow; an index past `len()` still traps, as it does in `insert`. |
 | `try_reserve` | `try_reserve(self, more: usize) -> Result[unit, AllocError]` | `reserve`, answering `AllocError`: `CapacityOverflow` where `len() + more` passes the largest size, `OutOfMemory` where the heap refused the storage. |
-| `remove` | `const remove(self, i: usize) -> T` |  |
+| `remove` | `const remove(self, i: usize) -> T` | The element at `i` taken out and returned, everything after it moved down one so the order of the rest is kept. |
 | `swap_remove` | `const swap_remove(self, i: usize) -> T` | The element at `i`, taken out by moving the last element into its place: constant time where `remove` shifts everything after `i`, and the order of the rest is not kept. |
 | `copy` | `const copy(self) -> Buf[T]` | A second buffer holding the same elements, sized to them -- the one way to get a buffer that is not this one, every other way of handing a `Buf` on handing on this one. |
 | `try_copy` | `try_copy(self) -> Result[Buf[T], AllocError]` | `copy`, answering `AllocError` where the heap refused the second buffer or its storage, with nothing of either left allocated. |
@@ -219,7 +283,7 @@ stands for standard output and holds no state at all.
 
 | Member | Signature | Description |
 |---|---|---|
-| `text` | `text(self) -> []u8` |  |
+| `text` | `text(self) -> []u8` | What was written so far, a view of the sink's storage. |
 
 ### `Frozen`
 
@@ -256,8 +320,8 @@ lets go of the box's last share.
 
 | Member | Signature | Description |
 |---|---|---|
-| `len` | `const len(self) -> usize` |  |
-| `is_empty` | `const is_empty(self) -> bool` |  |
+| `len` | `const len(self) -> usize` | How many elements it holds. |
+| `is_empty` | `const is_empty(self) -> bool` | Whether it holds none. |
 | `get` | `const get[I: Integer](self, i: I) -> Option[T]` | The element at `i`, or `None` where there is none -- `i` at or past the length, or negative. |
 | `view` | `const view(&self) -> []const T` | The elements as a read-only slice, which keeps them alive however long it is kept. |
 

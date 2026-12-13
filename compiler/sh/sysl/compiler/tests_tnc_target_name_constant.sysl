@@ -1,0 +1,189 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.read_text
+import sysl.testing.skip
+
+// **`__TARGET__` is the registry name of the target a compilation is for** (`reference/lexical.md §
+// __TARGET__ is the target's name`), and the library's `target_name` is that constant; `cpu_name` is
+// the processor's `#if` word as text. The cells: the host's answer, two cross targets' answers read
+// out of a `compile_error` (a cross program cannot be run here, and a refusal quoting the constant
+// shows what it folded to), the fold deciding an `if const` between two targets that share a
+// processor and a system, a bare-metal archive that reads both, and the library's `#if` chain
+// against the compiler's list of processors.
+
+private val tnc_manifest: string = "package { name = \"probe\", version = \"0.0.1\" }\n"
+
+// What `sysl build-c --target <target>` answers for a one-file package.
+private tnc_archive(target: string, text: string) -> (int, string)
+    find_clang(target_named(target).unwrap(), None) match
+        Err(why) -> skip(s"no clang here has a back end for $target: $why")
+        Ok(_) -> ()
+
+    val p = lbr_tree(lbr_two("probe/probe.sysl", text, "sysl.hocon", tnc_manifest))
+    var args: [7]string = ["sysl", "build-c", "--target", target, "-o", s"$p/probe.a", p]
+    val built = lbr_cli(args[..])
+
+    lbr_drop([p])
+    built
+end tnc_archive
+
+// A package whose one export refuses to compile, quoting all three constants.
+private val tnc_quoting: string = raw"""
+    module probe
+
+    import sysl.{cpu_name, target_name}
+
+    @export("probe_len")
+    probe_len() -> int
+        if const __TARGET__ != ""
+            compile_error(s"built for ${__TARGET__} / $target_name / $cpu_name")
+
+        0
+    """
+
+// One that refuses on `thumb-freestanding` alone.
+private val tnc_choosing: string = raw"""
+    module probe
+
+    import sysl.target_name
+
+    @export("probe_len")
+    probe_len() -> int
+        if const target_name == "thumb-freestanding"
+            compile_error("chosen for the hard-float row")
+
+        int(__TARGET__.len)
+    """
+
+// One that only reads them.
+private val tnc_reading: string = raw"""
+    module probe
+
+    import sysl.{cpu_name, target_name}
+
+    val stamp = __TARGET__
+
+    const both() -> string = target_name + "/" + cpu_name
+
+    @export("probe_len")
+    probe_len() -> int = int(stamp.len + both().len + target_name.len + cpu_name.len)
+    """
+
+@test("on the host __TARGET__, target_name and cpu_name are the host's row and its processor word")
+tnc_host_values()
+    if !lbr_ready() then return
+
+    val path = lbr_program("import sysl.{cpu_name, target_name}\n\n" +
+                           "println(__TARGET__)\nprintln(target_name)\nprintln(cpu_name)\n")
+    val host = host_target()
+
+    assert_eq(lbr_run(path, []), s"${host.name}\n${host.name}\n${cpu_symbol(host.cpu)}\n")
+    lbr_drop([path])
+end tnc_host_values
+
+@test("__TARGET__ folds: a const, a const function, an if const and a module val all take it")
+tnc_host_folds()
+    if !lbr_ready() then return
+
+    val path = lbr_program(raw"""
+        import sysl.{cpu_name, target_name}
+
+        const HERE = __TARGET__
+        val kept = __TARGET__
+
+        const named() -> string = __TARGET__ + "!"
+        const WORD = named()
+
+        pick() -> string
+            if const HERE == target_name && target_name.starts_with(cpu_name) then "same" else "differs"
+
+        println(HERE == kept, WORD == kept + "!", pick())
+        """)
+
+    assert_eq(lbr_run(path, []), "true true same\n")
+    lbr_drop([path])
+end tnc_host_folds
+
+@test("a default argument of __TARGET__ is the same name a use at the call is")
+tnc_default_argument()
+    if !lbr_ready() then return
+
+    val path = lbr_program("where(t: string = __TARGET__) -> string = t\n\n" +
+                           "println(where() == __TARGET__, where(\"x\"))\n")
+
+    assert_eq(lbr_run(path, []), "true x\n")
+    lbr_drop([path])
+end tnc_default_argument
+
+@test("__TARGET__ is not a name a declaration may take")
+tnc_reserved()
+    if !lbr_ready() then return
+
+    val path = lbr_program("val __TARGET__ = \"mine\"\n\nprintln(__TARGET__)\n")
+    val said = lbr_run(path, [])
+
+    assert(said.contains("'__TARGET__' begins and ends with '__'"), said)
+    lbr_drop([path])
+end tnc_reserved
+
+@test("a thumb-freestanding build quotes its own name and processor in a compile_error")
+tnc_thumb_quotes()
+    if !lbr_ready() then return
+
+    val built = tnc_archive("thumb-freestanding", tnc_quoting)
+
+    assert(built.0 != 0, built.1)
+    assert(built.1.contains("built for thumb-freestanding / thumb-freestanding / thumb"), built.1)
+end tnc_thumb_quotes
+
+@test("a riscv64-freestanding build quotes its own name and processor in a compile_error")
+tnc_riscv_quotes()
+    if !lbr_ready() then return
+
+    val built = tnc_archive("riscv64-freestanding", tnc_quoting)
+
+    assert(built.0 != 0, built.1)
+    assert(built.1.contains("built for riscv64-freestanding / riscv64-freestanding / riscv64"), built.1)
+end tnc_riscv_quotes
+
+@test("an if const on the name tells apart two targets that share a processor and a system")
+tnc_if_const_chooses_by_row()
+    if !lbr_ready() then return
+
+    val hard = tnc_archive("thumb-freestanding", tnc_choosing)
+
+    assert(hard.0 != 0, hard.1)
+    assert(hard.1.contains("chosen for the hard-float row"), hard.1)
+
+    val soft = tnc_archive("thumb-freestanding-softfp", tnc_choosing)
+
+    assert(soft.0 == 0, soft.1)
+end tnc_if_const_chooses_by_row
+
+@test("a bare-metal archive that reads __TARGET__, target_name and cpu_name builds")
+tnc_bare_metal_builds()
+    if !lbr_ready() then return
+
+    val built = tnc_archive("thumb-freestanding", tnc_reading)
+
+    assert(built.0 == 0, built.1)
+end tnc_bare_metal_builds
+
+@test("every processor the compiler knows has its cpu_name line in the library")
+tnc_every_cpu_has_a_line()
+    val root = std_root() match
+        Err(_) -> return
+        Ok(r) -> r
+
+    val text = read_text(s"$root/sysl/platform.sysl").unwrap_or(read_text(s"$root/platform.sysl").unwrap_or(""))
+
+    assert(text != "", s"platform.sysl was not found under $root")
+
+    val cpus = all_cpus()
+
+    for i in 0..<cpus.len()
+        val word = cpu_symbol(cpus[i])
+
+        assert(text.contains(s"val cpu_name = \"$word\""), s"no cpu_name line for '$word'")
+end tnc_every_cpu_has_a_line

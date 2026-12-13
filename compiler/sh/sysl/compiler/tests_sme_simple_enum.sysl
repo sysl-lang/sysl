@@ -1,0 +1,359 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **`SimpleEnum`, the closed family of every enum whose variants carry nothing**
+// (`library/sysl/simple_enum.sysl`, `core_traits.sysl`), its associated type `Repr`, the projection
+// conversion `E::Repr(x)` (`type_attr.sysl`), and the library's `try` written once over the family.
+//
+// Axes: the argument's type against `Repr` (the same, wider, narrower, signed against unsigned, an
+// untyped literal outside it, a value that wraps into a variant); the enum (gapped, total, signed,
+// sub-byte, gated by `#if`); where the call is (a function, a `const`, a bitfield field); the
+// refusals (a data enum, a non-integer, an enum value, a wrong count, a constrained type); a user
+// trait declaring its own `Repr`; the quoting of a member whose key starts `bound.` without being a
+// blanket's. The sub-byte payload store (`emit_enum.sysl`'s `lone_narrow_int`) is here too: a variant
+// whose only stored field is a `u2` round-trips, at both levels, and is stored widened to its byte.
+//
+// Skipped: `try` over a `#if`-gated enum on a 16-bit target (the `#if ptr16` variant is checked
+// absent from the host build instead); `try` in a `@no_alloc` module (it allocates nothing and is
+// checked by `etf_freestanding_needs_nothing`).
+
+// What a program built at `level` printed, or what the build said.
+private sme_run_at(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-sme").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"it did not build: ${failure_text(why)}"
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> if out.status.ok() then out.text + out.err.unwrap_or("")
+                   else s"it did not exit zero: ${out.text}${out.err.unwrap_or("")}"
+end sme_run_at
+
+// The same at `-O0` and at the default level, which must agree.
+private sme_ran(text: string) -> string
+    val low = sme_run_at(text, "0")
+    val high = sme_run_at(text, DefaultOptimization)
+
+    if low != high then return s"-O0 printed $low but the default level printed $high"
+
+    low
+end sme_ran
+
+// What a program of a main file and one module named `bound` said when built.
+private sme_bound_module(main: string, text: string) -> string
+    var fs = im_files()
+
+    fs.push(("", "main.sysl", main))
+    fs.push(("bound", "bound.sysl", text))
+
+    val root = im_write(fs)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    remove_dir_all(root).unwrap_or(())
+    "built"
+end sme_bound_module
+
+private sme_colour() -> string = "enum Colour: i8\n    Red = -2\n    Green = 3\n\n"
+
+// -- the library's try: compared by value, never truncated --------------------------------------------
+
+@test("try answers by value for an argument of any integer type, and None outside Repr")
+sme_try_compares_by_value()
+    if !enm_ready() then return
+
+    val text = sme_colour() + raw"""
+        enum Ux: u16
+            A = 1
+            B = 65535
+
+        main()
+            println(Colour.try(300).is_some())
+            val w: i32 = 3
+            println(Colour.try(w).is_some())
+            val w2: i32 = 259
+            println(Colour.try(w2).is_some())
+            val big: u64 = 18446744073709551614
+            println(Colour.try(big).is_some())
+            val neg: i8 = -2
+            println(Colour.try(neg).is_some())
+            val m1: i32 = -1
+            println(Ux.try(m1).is_some())
+            val m3: i64 = 65535
+            println(Ux.try(m3).is_some())
+            val u: u8 = 3
+            println(Colour.try(u).is_some())
+            val n2: i64 = -65535
+            println(Ux.try(n2).is_some())
+        """
+
+    // 300 is no i8; 259 wraps to 3 and u64 max - 1 to -2, and neither is a variant; -1 is no u16.
+    assert_eq(sme_ran(text), "false\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\ntrue\nfalse\n")
+
+@test("try answers the variant itself, at the edges of a signed and an unsigned Repr")
+sme_try_answers_the_variant()
+    if !enm_ready() then return
+
+    val text = raw"""
+        enum Edge: i8
+            Low = -128
+            High = 127
+
+        enum Top: u64
+            Max = 18446744073709551615
+
+        main()
+            println(Edge::Image(Edge.try(-128).unwrap()), Edge::Image(Edge.try(i64(127)).unwrap()))
+            println(Edge.try(128).is_none(), Edge.try(-129).is_none())
+            println(Top.try(u64(18446744073709551615)).is_some(), Top.try(-1).is_none())
+        """
+
+    assert_eq(sme_ran(text), "Low High\ntrue true\ntrue true\n")
+
+@test("a total try over Repr answers every value, and a gapped one tests membership")
+sme_total_and_gapped()
+    if !enm_ready() then return
+
+    val text = raw"""
+        enum Colour: i8
+            Red = -2
+            Green = 3
+            Blue = 7
+
+        enum Nib: u2
+            A
+            B
+            C
+            D
+
+        gapped(n: i8) -> bool = Colour.try(n).is_some()
+
+        total(n: u2) -> u8 = Nib.try(n) match
+            Some(v) -> u8(v)
+            None -> 9
+
+        main()
+            println(gapped(3), gapped(4), total(2), total(3))
+        """
+
+    assert_eq(sme_ran(text), "true false 2 3\n")
+
+@test("try reads a bitfield's enum field, folds in a const, and sees only the variants built")
+sme_try_where_it_is_called()
+    if !enm_ready() then return
+
+    val text = raw"""
+        import sysl.raw.ptr_cast
+
+        enum Ec: u6
+            Unknown = 0x00
+            Brk = 0x3c
+
+        @packed
+        struct Esr
+            low: u26
+            ec: Ec
+            high: u32
+
+        enum G: u8
+            A = 1
+        #if ptr64
+            B = 5
+        #endif
+        #if ptr16
+            Z = 6
+        #endif
+            C = 9
+
+        const Has = G.try(9).is_some()
+
+        main()
+            var raw: u64 = u64(0x2a) << 26
+            val e: *Esr = ptr_cast(&raw)
+            println(Ec.try(e.ec).is_none())
+            raw = u64(0x3c) << 26
+            println(Ec.try(e.ec).is_some())
+            println(G.try(5).is_some(), G.try(6).is_some(), G.try(9).is_some(), Has)
+        """
+
+    assert_eq(sme_ran(text), "true\ntrue\ntrue false true true\n")
+
+// -- Repr and the projection conversion ---------------------------------------------------------------
+
+@test("E::Repr(x) converts to the enum's underlying integer in a body over the family")
+sme_repr_converts()
+    if !enm_ready() then return
+
+    val text = sme_colour() + raw"""
+        trait Wire
+            wire(self) -> int
+
+        impl[E: SimpleEnum] Wire for E
+            wire(self) -> int = int(E::Repr(self))
+
+        reprof[E: SimpleEnum](x: int) -> E::Repr = E::Repr(x)
+
+        enum Wide: u16
+            Hi = 40000
+
+        main()
+            println(Colour.Red.wire(), Colour.Green.wire(), Wide.Hi.wire())
+            println(reprof[Colour](-1), reprof[Wide](65535))
+        """
+
+    assert_eq(sme_ran(text), "-2 3 40000\n-1 65535\n")
+
+@test("a user trait's own Repr on a simple enum stands beside SimpleEnum's")
+sme_a_user_repr_coexists()
+    if !enm_ready() then return
+
+    val text = raw"""
+        enum G: u8
+            A = 1
+            C = 9
+
+        trait Wire
+            type Repr: Integer
+            width() -> int
+
+        impl Wire for G
+            type Repr = u32
+            width() -> int = 4
+
+        main()
+            println(G.width(), G.try(9).is_some())
+        """
+
+    assert_eq(sme_ran(text), "4 true\n")
+
+// -- what is refused ----------------------------------------------------------------------------------
+
+@test("a data enum is not a SimpleEnum, and has no try")
+sme_a_data_enum_is_refused()
+    if !enm_ready() then return
+
+    val shape = "enum Shape\n    Dot\n    Circle(r: int)\n\n"
+    val bound = enm_err(shape + "needs[E: SimpleEnum](e: E) -> int = 1\n\nmain()\n    println(needs(Shape.Dot))\n")
+    val tried = enm_err(shape + "main()\n    println(Shape.try(1).is_some())\n")
+
+    assert(enm_says(bound, "'needs' requires its type parameter 'E' to implement 'SimpleEnum', but Shape does not"),
+           bound)
+    assert(enm_says(tried, "'Shape' carries data, so only a simple enum converts to and from an integer"), tried)
+
+@test("a non-integer argument is told try's own bound, quoted as the family's member")
+sme_a_non_integer_is_refused()
+    if !enm_ready() then return
+
+    val text = enm_err(sme_colour() + "main()\n    println(Colour.try(\"x\").is_some())\n")
+    val float = enm_err(sme_colour() + "main()\n    println(Colour.try(1.5).is_some())\n")
+
+    assert(enm_says(text, "'try' of every 'SimpleEnum' requires its type parameter 'I' to implement 'Integer', " +
+                          "but string does not"), text)
+    assert(!enm_says(text, "bound."), text)
+    assert(enm_says(float, "'try' of every 'SimpleEnum' requires its type parameter 'I' to implement 'Integer', but real does not"), float)
+
+@test("a value of the enum, and a second argument, are refused")
+sme_an_enum_value_and_a_count_are_refused()
+    if !enm_ready() then return
+
+    val value = enm_err(sme_colour() + "struct Plain\n    c: Colour\n\nmain()\n    val p = Plain(Colour.Red)\n" +
+                        "    println(Colour.try(p.c).is_some())\n")
+    val two = enm_err(sme_colour() + "main()\n    println(Colour.try(1, 2).is_some())\n")
+
+    assert(enm_says(value, "'Colour' converts an integer, but the value has type Colour"), value)
+    assert(enm_says(two, "associated function 'FromRepr.try' takes 1 argument, but 2 arguments were given"), two)
+
+@test("a constrained type has no try, and says what to write instead")
+sme_a_constrained_type_has_no_try()
+    if !enm_ready() then return
+
+    val said = enm_err("type Age = int within 0..150\n\nmain()\n    println(Age.try(5))\n")
+
+    assert(enm_says(said, "'Age' is a constrained type and has no 'try'"), said)
+    assert(enm_says(said, "'Age::Valid(x)' asks the question without trapping"), said)
+
+// -- a member keyed `bound.` that is no blanket's ------------------------------------------------------
+
+@test("a type or a module named bound is quoted as written, never as a family's member")
+sme_a_type_named_bound_quotes_normally()
+    if !enm_ready() then return
+
+    val root_type = enm_err("struct bound\n    n: int\n\nimpl bound\n    take[T: Integer](self, x: T) -> int = self.n\n\n" +
+                            "main()\n    println(bound(1).take(\"y\"))\n")
+    val in_module = sme_bound_module("import bound.Box\n\nmain()\n    println(Box(1).put(\"x\"))\n",
+                                     "module bound\n\nstruct Box\n    n: int\n\nimpl Box\n" +
+                                     "    put[T: Integer](self, x: T) -> int = self.n\n")
+
+    assert(enm_says(root_type, "'bound.take' requires its type parameter 'T' to implement 'Integer', but string does not"),
+           root_type)
+    assert(enm_says(in_module, "'bound.Box.put' requires its type parameter 'T' to implement 'Integer', but string does not"),
+           in_module)
+    assert(!enm_says(in_module, "of every"), in_module)
+
+// -- a lone sub-byte payload --------------------------------------------------------------------------
+
+@test("a variant whose only stored field is a sub-byte integer round-trips, signed and unsigned")
+sme_a_narrow_payload_round_trips()
+    if !enm_ready() then return
+
+    val text = raw"""
+        enum Held
+            Two(x: u2)
+            Neg(y: i3)
+            Twelve(z: u12)
+            Pair(a: u2, b: u2)
+            Nothing
+
+        shown(h: Held) -> string = h match
+            Two(x) -> s"two $x"
+            Neg(y) -> s"neg $y"
+            Twelve(z) -> s"twelve $z"
+            Pair(a, b) -> s"pair $a $b"
+            Nothing -> "nothing"
+
+        main()
+            val n: u2 = 3
+            val m: i3 = -4
+            println(shown(Held.Two(n)), shown(Held.Neg(m)), shown(Held.Twelve(4095)))
+            println(shown(Held.Pair(2, 1)), shown(Held.Nothing))
+            val o: Option[u2] = Some(n)
+            println(o.unwrap())
+        """
+
+    assert_eq(sme_ran(text), "two 3 neg -4 twelve 4095\npair 2 1 nothing\n3\n")
+
+@test("a lone sub-byte payload is stored widened to its byte, so its slot can be promoted")
+sme_a_narrow_payload_is_stored_widened()
+    if !enm_ready() then return
+
+    val ir = enm_ir("wrap(n: u2) -> Option[u2] = Some(n)\n\nmain()\n    println(wrap(1).unwrap())\n")
+
+    val head = ir.index_of("@wrap$").unwrap()
+    val rest = ir[head..<ir.len]
+    val body = rest[0..<rest.index_of("\n}").unwrap()]
+
+    // The parameter's own spill (`store i2 %n.param`) may stay; the variant's payload store may not.
+    assert(body.contains(" to i8\n  store i8 "), body)
+    assert(!body.contains("store i2 %t"), body)

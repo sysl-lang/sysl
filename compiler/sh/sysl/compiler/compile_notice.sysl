@@ -96,6 +96,15 @@ note_edge(cx: &Analyzer, span: Span, name: string)
     edge_list.push(Edge(cx.func_name, cx.scope, span, buf(), buf(), false))
 end note_edge
 
+// The call being read whose arguments are not the ones its instance is asked with: a call of a
+// function with `const` parameters, which moves those arguments into the bracket list. What is filed
+// for it is the list as the call wrote it, so `at = p` finds the argument of a `const` parameter
+// where the caller put it.
+private var whole_call: Option[(Span, Buf[Expr])] = None
+
+note_whole_call(span: Span, args: Buf[Expr])
+    whole_call = Some((span, args))
+
 // Files the arguments the call at `span` wrote for `name`.
 note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
     val at = edge_at.get(edge_key(cx, span, name))
@@ -103,13 +112,20 @@ note_asked_args(cx: &Analyzer, span: Span, name: string, args: Buf[Expr])
     if at.is_none() || edge_list[at.unwrap()].filled then return
 
     var selected: Buf[Option[int]] = buf()
+    var wrote = args
 
-    for item in args
+    if whole_call.is_some() && whole_call.unwrap().0.start == span.start &&
+       whole_call.unwrap().0.end == span.end
+        wrote = whole_call.unwrap().1
+        whole_call = None
+    end if
+
+    for item in wrote
         selected.push(*item.kind match
             Field(_, sel, _) -> const_selector(cx.subst, sel)
             _ -> None)
 
-    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, args, selected, true)
+    edge_list[at.unwrap()] = Edge(cx.func_name, cx.scope, span, wrote, selected, true)
 end note_asked_args
 
 // `compile_warning(...)` or `compile_error(...)`, said at the caller where the reading is an instance's.
@@ -238,7 +254,7 @@ private params_of(a: &Analysis, func: string) -> Buf[string]
     val inst = a.tables.members.eval_insts.get(func)
 
     if inst.is_some()
-        for p in inst.unwrap().0.decl.params
+        for p in written_params(inst.unwrap().0.decl)
             out.push(p.name)
 
         return out
@@ -246,7 +262,7 @@ private params_of(a: &Analysis, func: string) -> Buf[string]
     val f = a.tables.funcs.get(func)
 
     if f.is_some()
-        for p in f.unwrap().decl.params
+        for p in written_params(f.unwrap().decl)
             out.push(p.name)
 
     out
@@ -285,7 +301,11 @@ private written_for(a: &Analysis, func: string, e: Edge,
 
     if at.is_none() then return None
 
-    Some((e.args[at.unwrap()], e.selected[at.unwrap()]))
+    val found = *e.args[at.unwrap()].kind match
+        NamedArg(_, v) -> v
+        _ -> e.args[at.unwrap()]
+
+    Some((found, e.selected[at.unwrap()]))
 end written_for
 
 private written_index(a: &Analysis, func: string, e: Edge, arg: Option[NoticeArg]) -> Option[usize]
@@ -293,10 +313,24 @@ private written_index(a: &Analysis, func: string, e: Edge, arg: Option[NoticeArg
 
     val args = e.args
 
+    // Arguments that chose their own slots are found by name; a pack's elements have no place then.
+    var named = false
+
     for item in args
         *item.kind match
-            NamedArg(_, _) -> return None
+            NamedArg(_, _) -> named = true
             _ -> ()
+
+    if named
+        if arg.unwrap().elem.is_some() then return None
+
+        for i in 0..<args.len()
+            *args[i].kind match
+                NamedArg(n, _) -> if n == arg.unwrap().param then return Some(i)
+                _ -> ()
+
+        return None
+    end if
 
     val k = param_index(params_of(a, func), arg.unwrap().param)
 
