@@ -399,3 +399,143 @@ vsw_variant_in_arm_refused()
 
     vsw_refused("f(n: int) -> int = n match\n    0 ->\n        variant n\n    _ -> 1\n\nprintln(f(1))\n",
                 vsw_variant_misplaced(), "3:9")
+
+// ---- an `=` body's block and a closure's block carry no clause head ----
+//
+// Only a function's block with no `=` is a contract block (and a loop's body). After `=` the block is
+// the function's value, and a closure carries neither word, so a call there is a call -- as it is on
+// the `=` line itself.
+
+@test("a call to a function named variant opening an '=' body on the next line is a call")
+vsw_eq_body_next_line_variant_call()
+    if !vsw_ready() then return
+
+    assert_eq(vsw_ran(raw"""
+        enum V
+            Tagged(tag: usize)
+
+        variant(tag: usize, payload: V) -> V = V.Tagged(tag)
+
+        empty(tag: usize) -> V = V.Tagged(tag)
+
+        same_line(b: bool) -> V = variant(6, empty(if b then 1 else 0))
+
+        next_line(b: bool) -> V =
+            variant(6, empty(if b then 1 else 0))
+
+        next_line_plain(b: bool) -> V =
+            variant(7, empty(1))
+
+        println(same_line(true) is Tagged(6))
+        println(next_line(true) is Tagged(6))
+        println(next_line_plain(false) is Tagged(7))
+        """), "true\ntrue\ntrue\n")
+
+@test("a call to a function named invariant opening an '=' body on the next line is a call")
+vsw_eq_body_next_line_invariant_call()
+    if !vsw_ready() then return
+
+    assert_eq(vsw_ran(raw"""
+        invariant(a: int, b: int) -> int = a * b
+
+        f(n: int) -> int =
+            invariant(n, 3)
+
+        g(n: int) -> int =
+            invariant (n, 4)
+
+        println(f(2))
+        println(g(2))
+        """), "6\n8\n")
+
+@test("a parameter named variant or invariant opens an '=' body's block as an operand")
+vsw_eq_body_next_line_operand()
+    if !vsw_ready() then return
+
+    assert_eq(vsw_ran(raw"""
+        f(variant: int) -> int =
+            variant - 1
+
+        g(invariant: int) -> int =
+            invariant - 3
+
+        h(variant: int) -> int =
+            variant * 5
+
+        k(invariant: int) -> int =
+            invariant * invariant
+
+        println(f(10))
+        println(g(10))
+        println(h(2))
+        println(k(4))
+        """), "9\n7\n10\n16\n")
+
+@test("a member's '=' body on the next line may open with a call to variant or invariant")
+vsw_eq_body_member_call()
+    if !vsw_ready() then return
+
+    assert_eq(vsw_ran(raw"""
+        variant(n: int) -> int = n + 100
+
+        invariant(n: int) -> int = n + 200
+
+        struct S
+            k: int
+
+        impl S
+            a(self) -> int =
+                variant(self.k)
+
+            b(self) -> int =
+                invariant(self.k)
+
+        val s = S(1)
+        println(s.a())
+        println(s.b())
+        """), "101\n201\n")
+
+@test("a closure's block may open with a call to variant or invariant")
+vsw_closure_block_call()
+    if !vsw_ready() then return
+
+    assert_eq(vsw_ran(raw"""
+        variant(a: int, b: int) -> int = a + b
+
+        invariant(a: int) -> int = a * 2
+
+        val f = (x: int) ->
+            variant(x, 1)
+
+        val g = (x: int) ->
+            invariant(x)
+
+        println(f(2))
+        println(g(4))
+        """), "3\n8\n")
+
+@test("a bare-name variant opening an '=' body's block is still the clause no expression could carry on")
+vsw_eq_body_bare_measure_clause()
+    if !vsw_ready() then return
+
+    assert_eq(vsw_ran(raw"""
+        f(n: int) -> int =
+            variant n
+            if n == 0 then 0 else f(n - 1) + 1
+
+        println(f(3))
+        """), "3\n")
+
+@test("a variant clause in a function's contract block still refuses a measure that is not an integer")
+vsw_contract_block_tuple_measure_refused()
+    if !vsw_ready() then return
+
+    vsw_refused("variant(a: int, b: int) -> int = a + b\n\nf(n: int) -> int\n    variant(n, 1)\n    n\n\n" +
+                "println(f(1))\n", "a 'variant' is an integer measure, not (int, int)", "4:5")
+
+@test("a variant clause in a loop's head still refuses a measure that is not an integer")
+vsw_loop_head_tuple_measure_refused()
+    if !vsw_ready() then return
+
+    vsw_refused("variant(a: int, b: int) -> int = a + b\n\nf() -> int\n    for i in 0..<1\n        variant(i, 1)\n\n" +
+                "    0\n\nprintln(f())\n", "a 'variant' is an integer measure, not (int, int)", "5:9")
