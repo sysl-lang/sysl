@@ -40,7 +40,10 @@ import sysl.ByAddress
 // kill while it is alive keeps the count -- a local is +0 for the whole of its life or not at all
 // (decision 5), so no merge of differently-counted values is ever needed. A kill after its last read
 // cuts nothing it still needs: Richards' `self.current = current.run_task()` reads `current` in the
-// call and stores after it.
+// call and stores after it. The last read is found per path through an `if` or `match` (`live_ranges`):
+// an arm that never reads the local, or the part of one after its last read there, is dead, so
+// Richards' `self.current_task = current.link` in the arm that is done with `current` cuts nothing.
+// A loop is never entered this way -- it may come round to an earlier read.
 //
 // **Keeping** a +0 value takes the count where it is kept (decision 6): a store, `return`, `break`,
 // a copy into a counted local, an owned argument, a value built from it -- each goes through
@@ -691,7 +694,8 @@ private unroot_stmt(out: &NameSink, s: TStmt) = s match
 // walk is in (`stmt`) of each candidate's last load, and how many loads it has met. `armed` asks the
 // next store to say which event is its own (`top`): the store a statement of the list is. The arms of
 // the `if` and `match` statements the walk is inside (`frames`, outermost first) are told of each load
-// too, against their own statements.
+// too, against their own statements. While `noting`, each load's name is kept in `noted` as well: the
+// subjects a fork's patterns bind out of.
 private struct EventSink
     events: Buf[Event]
     benign: Set[ByAddress[TExprKind]]
@@ -703,10 +707,14 @@ private struct EventSink
     armed: bool
     top: Option[usize]
     frames: Buf[&ArmEvents]
+    noting: bool
+    noted: Buf[string]
 
     used(*self, name: string)
         self.uses_last.put(name, self.stmt)
         self.uses.put(name, self.uses.get(name).unwrap_or(0) + 1)
+
+        if self.noting then self.noted.push(name)
 
         for f in self.frames
             f.uses_last.put(name, f.stmt)
@@ -725,25 +733,44 @@ private struct EventSink
 end EventSink
 
 private event_sink(drops: &DropMemo) -> &EventSink =
-    EventSink(buf(), set(), map(), drops, 0, map(), map(), false, None, buf())
+    EventSink(buf(), set(), map(), drops, 0, map(), map(), false, None, buf(), false, buf())
 
 // **One arm of an `if` or `match` statement of a scope's list, as the walk met it**: where each of its
 // statements' events begin, then its result's, then where it ends (`starts`, two more than the
 // statements); which statements are a plain store, whose own event is moved to the statement's end
-// (`stored`); the statement of the arm each candidate is last read in (`uses_last`, the statement
-// count for the result); and the arms of each statement, then of the result, that is itself an `if`
-// or `match` (`forks`, one more than the statements).
+// (`stored`, and `result_stored` for a result that is one store); the statement of the arm each
+// candidate is last read in (`uses_last`, the statement count for the result); and the arms of each
+// statement, then of the result, that is itself an `if` or `match` (`forks`, one more than the
+// statements).
 private struct ArmEvents
     starts: Buf[usize]
     stored: Buf[bool]
+    result_stored: bool
     uses_last: Map[string, usize]
     forks: Buf[Option[&Fork]]
     stmt: usize
 end ArmEvents
 
-// The arms of one `if` or `match` statement, in the order the walk met them.
+// The arms of one `if` or `match` statement, in the order the walk met them, and the names read in
+// the subjects its patterns bind out of (`subjects`: an `is` test's, the scrutinee). A binding read out
+// of a local still in its slot is backed by that local, so a fork that binds out of one is alive for
+// it throughout.
 private struct Fork
     arms: Buf[&ArmEvents]
+    subjects: Buf[string]
+
+// Walks a subject a fork's patterns bind out of, keeping the names it reads in `into`.
+private walk_subject(x: TExpr, walk: &TWalk, sink: &EventSink, into: *Buf[string])
+    val mark = sink.noted.len()
+
+    sink.noting = true
+    walk_texpr(x, walk)
+    sink.noting = false
+
+    for i in mark..<sink.noted.len()
+        into.push(sink.noted[i])
+
+    sink.noted.truncate(mark)
 
 // Moves a plain store statement's own event (`top`), if the walk met one, to the end of its
 // statement's events -- what its place and value read is read before it -- and answers whether it did.
@@ -778,11 +805,13 @@ private walk_fork(x: TExpr, walk: &TWalk, sink: &EventSink) -> Option[&Fork]
         TIf(cond, then_block, else_block, _) ->
             walk.on_expr(x)
 
+            var subjects: Buf[string] = buf()
+
             for item in cond
                 item match
                     TCondTest(c) -> walk_texpr(c, walk)
                     TCondIs(subject, patterns, _) ->
-                        walk_texpr(subject, walk)
+                        walk_subject(subject, walk, sink, &subjects)
 
                         for p in patterns
                             walk_tpattern(p, walk)
@@ -793,12 +822,15 @@ private walk_fork(x: TExpr, walk: &TWalk, sink: &EventSink) -> Option[&Fork]
 
             if else_block.is_some() then arms.push(walk_arm(else_block.unwrap(), walk, sink))
 
-            val f: &Fork = Fork(arms)
+            val f: &Fork = Fork(arms, subjects)
 
             Some(f)
         TMatch(scrutinee, arms_in, _) ->
             walk.on_expr(x)
-            walk_texpr(scrutinee, walk)
+
+            var subjects: Buf[string] = buf()
+
+            walk_subject(scrutinee, walk, sink, &subjects)
 
             var arms: Buf[&ArmEvents] = buf()
 
@@ -810,7 +842,7 @@ private walk_fork(x: TExpr, walk: &TWalk, sink: &EventSink) -> Option[&Fork]
 
                 arms.push(walk_arm(arm.body, walk, sink))
 
-            val f: &Fork = Fork(arms)
+            val f: &Fork = Fork(arms, subjects)
 
             Some(f)
         _ ->
@@ -821,7 +853,7 @@ end walk_fork
 // Walks one arm's block statement by statement, as `scope_list` walks a list, noting where each
 // statement's events begin and the loads made in it.
 private walk_arm(b: TBlock, walk: &TWalk, sink: &EventSink) -> &ArmEvents
-    val arm: &ArmEvents = ArmEvents(buf(), buf(), map(), buf(), 0)
+    val arm: &ArmEvents = ArmEvents(buf(), buf(), false, map(), buf(), 0)
 
     sink.frames.push(arm)
 
@@ -838,7 +870,11 @@ private walk_arm(b: TBlock, walk: &TWalk, sink: &EventSink) -> &ArmEvents
 
     arm.stmt = b.stmts.len()
     arm.starts.push(sink.events.len())
+    sink.armed = b.result.is_some() && store_result(b.result.unwrap())
+    sink.top = None
     arm.forks.push(if b.result.is_some() then walk_fork(b.result.unwrap(), walk, sink) else None)
+    sink.armed = false
+    arm.result_stored = rotate_store(sink)
     arm.starts.push(sink.events.len())
     sink.frames.truncate(sink.frames.len() - 1)
     arm
@@ -960,9 +996,12 @@ end Scoped
 // it does is the store.
 private plain_store(s: TStmt) -> bool = s match
     TWriteStmt(w) -> w.op == "=" && w.dispatch.is_none() && w.check.is_empty()
-    TExprStmt(x) -> *x.kind match
-        TStore(_, _, _, _) -> true
-        _ -> false
+    TExprStmt(x) -> store_result(x)
+    _ -> false
+
+// A block's result that is one store: an arm whose last line assigns.
+private store_result(x: TExpr) -> bool = *x.kind match
+    TStore(_, _, _, _) -> true
     _ -> false
 
 private scope_list(e: *Emit, g: &Gather, drops: &DropMemo, id: usize, aliases: Set[string], params: Set[string],
@@ -1109,7 +1148,11 @@ private live_ranges(s: Scoped, c: Cand, total: Map[string, usize], extra_uses: u
 end live_ranges
 
 // The stretches of a fork's arms that run after candidate `name`'s last read on their path, ascending.
+// None where the fork binds out of the candidate: the bindings stand on it in every arm.
 private fork_holes(f: &Fork, name: string, holes: *Buf[(usize, usize)])
+    for s in f.subjects
+        if s == name then return
+
     for arm in f.arms
         val n = arm.stored.len()
         val end = arm.starts[n + 1]
@@ -1117,7 +1160,7 @@ private fork_holes(f: &Fork, name: string, holes: *Buf[(usize, usize)])
         arm.uses_last.get(name) match
             None -> if end > arm.starts[0] then holes.push((arm.starts[0], end))
             Some(j) ->
-                val stored = j < n && arm.stored[j]
+                val stored = if j < n then arm.stored[j] else arm.result_stored
 
                 if !stored && arm.forks[j].is_some() then fork_holes(arm.forks[j].unwrap(), name, holes)
 

@@ -44,7 +44,9 @@ private blv_ready() -> bool
 end blv_ready
 
 // A scheduler's run list: `make(5)` is tasks 4, 3, 2, 1, 0, each held only by the one before it (the
-// first by the scheduler), so a store over `s.current` frees the task it held.
+// first by the scheduler), so a store over `s.current` frees the task it held. `sched(5)` builds the
+// scheduler in a call of its own: no temporary of the caller's statement holds the first task too, so
+// a local wrongly left +0 is read after the free, which ASan reports.
 private blv_head() -> string = """
     struct Task
         v: int
@@ -62,6 +64,8 @@ private blv_head() -> string = """
             head = Some(Task(i, head))
 
         head
+
+    sched(n: int) -> &Sched = Sched(make(n))
 
     clear(s: &Sched) -> int
         s.current = None
@@ -192,7 +196,7 @@ private blv_richards() -> string = blv_head() + """
 
         n
 
-    println(step(Sched(make(5))))
+    println(step(sched(5)))
 
     """
 
@@ -211,7 +215,7 @@ private blv_later() -> string = blv_head() + """
         s.current = None
         v
 
-    println(later(Sched(make(5))))
+    println(later(sched(5)))
 
     """
 
@@ -233,7 +237,7 @@ private blv_early() -> string = blv_head() + """
         s.current = None
         0
 
-    println(early(Sched(make(5)), true), early(Sched(make(5)), false))
+    println(early(sched(5), true), early(sched(5), false))
 
     """
 
@@ -254,7 +258,7 @@ private blv_before() -> string = blv_head() + """
 
         n
 
-    println(step(Sched(make(5))))
+    println(step(sched(5)))
 
     """
 
@@ -283,7 +287,7 @@ private blv_loop() -> string = blv_head() + """
 
         n
 
-    println(rounds(Sched(make(5))))
+    println(rounds(sched(5)))
 
     """
 
@@ -302,7 +306,7 @@ private blv_join() -> string = blv_head() + """
             Some(t) -> t.v
             None -> -1
 
-    println(joined(Sched(make(5)), true), joined(Sched(make(5)), false))
+    println(joined(sched(5), true), joined(sched(5), false))
 
     """
 
@@ -323,7 +327,7 @@ private blv_other() -> string = blv_head() + """
                 Some(t) -> t.v
                 None -> -1
 
-    println(either(Sched(make(5)), true), either(Sched(make(5)), false))
+    println(either(sched(5), true), either(sched(5), false))
 
     """
 
@@ -342,7 +346,7 @@ private blv_same() -> string = blv_head() + """
 
         n
 
-    println(same(Sched(make(5))))
+    println(same(sched(5)))
 
     """
 
@@ -361,7 +365,7 @@ private blv_arg() -> string = blv_head() + """
             Some(t) -> pair(t.v, clear(s))
             None -> -1
 
-    println(argued(Sched(make(5))))
+    println(argued(sched(5)))
 
     """
 
@@ -393,7 +397,7 @@ private blv_fork_richards() -> string = blv_head() + """
 
         n
 
-    println(step(Sched(make(6))))
+    println(step(sched(6)))
 
     """
 
@@ -416,7 +420,7 @@ private blv_fork_stmt() -> string = blv_head() + """
 
         n
 
-    println(either(Sched(make(5)), true), either(Sched(make(5)), false))
+    println(either(sched(5), true), either(sched(5), false))
 
     """
 
@@ -432,18 +436,21 @@ private blv_fork_match() -> string = blv_head() + """
 
         k match
             0 -> s.current = None
-            1 if first.is_some() -> n = first.unwrap().v
+            1 if k > 0 ->
+                first match
+                    Some(t) -> n = t.v
+                    None -> n = -1
             _ ->
                 n = 7
                 s.current = None
 
         n
 
-    println(pick(Sched(make(5)), 0), pick(Sched(make(5)), 1), pick(Sched(make(5)), 2))
+    println(pick(sched(5), 0), pick(sched(5), 1), pick(sched(5), 2))
 
     """
 
-@test("a match whose arms that kill never read the local leaves it +0, a guard reading it included")
+@test("a match whose arms that kill never read the local leaves it +0, past a guard")
 blv_fork_match_arms()
     blv_plus0(blv_fork_match(), "first")
     blv_prints(blv_fork_match(), "0 4 7\n")
@@ -459,14 +466,19 @@ private blv_fork_nested() -> string = blv_head() + """
             if b
                 s.current = None
             else
-                n = first.unwrap().v
+                first match
+                    Some(t) -> n = t.v
+                    None -> n = -1
         else
-            n = first.unwrap().v + 10
+            first match
+                Some(t) -> n = t.v + 10
+                None -> n = -1
+
             s.current = None
 
         n
 
-    println(inner(Sched(make(5)), true, true), inner(Sched(make(5)), true, false), inner(Sched(make(5)), false, true))
+    println(inner(sched(5), true, true), inner(sched(5), true, false), inner(sched(5), false, true))
 
     """
 
@@ -482,11 +494,14 @@ private blv_fork_then_read() -> string = blv_head() + """
 
         if c
             s.current = None
-            n = first.unwrap().v
+
+            first match
+                Some(t) -> n = t.v
+                None -> n = -1
 
         n
 
-    println(after(Sched(make(5)), true), after(Sched(make(5)), false))
+    println(after(sched(5), true), after(sched(5), false))
 
     """
 
@@ -502,12 +517,15 @@ private blv_fork_loop() -> string = blv_head() + """
 
         if c
             for i in 0..<3
-                n += first.unwrap().v
+                first match
+                    Some(t) -> n += t.v
+                    None -> n -= 1
+
                 s.current = None
 
         n
 
-    println(again(Sched(make(5)), true), again(Sched(make(5)), false))
+    println(again(sched(5), true), again(sched(5), false))
 
     """
 
@@ -521,11 +539,13 @@ private blv_fork_cond() -> string = blv_head() + """
         val first = s.current
 
         if clear(s) == 0
-            first.unwrap().v
+            first match
+                Some(t) -> t.v
+                None -> -2
         else
             -1
 
-    println(tested(Sched(make(5))))
+    println(tested(sched(5)))
 
     """
 
@@ -547,31 +567,44 @@ private blv_fork_observers() -> string = blv_head() + """
         else
             keep[0].v
 
-    vacate_late(xs: []&Task, c: bool) -> int
+    vacate_late(xs: []&Task, c: bool) -> usize
         val keep = xs
 
         if c
             slot_vacate(xs, 0)
             keep.len
         else
-            0
+            xs.len
 
-    sole(s: &Sched, c: bool) -> bool
-        val first = s.current
+    struct Holder
+        t: &Task
 
-        if c
-            s.current.unwrap().is_unique()
-        else
-            first.is_some()
+        sole(*self, c: bool) -> bool
+            val first = self.t
 
-    sole_later(s: &Sched) -> bool
-        val first = s.current
-        val some = first.is_some()
+            if c
+                self.t.is_unique()
+            else
+                first.v == 0
 
-        s.current.unwrap().is_unique() && some
+        sole_later(*self) -> bool
+            val first = self.t
+            val zero = first.v == 0
 
-    println(vacate([Task(1, None), Task(2, None)], false), vacate_late([Task(3, None)], true),
-            sole(Sched(make(1)), true), sole_later(Sched(make(1))))
+            self.t.is_unique() && zero
+
+    run_sole(c: bool) -> bool
+        var h = Holder(Task(0, None))
+
+        h.sole(c)
+
+    run_sole_later() -> bool
+        var h = Holder(Task(0, None))
+
+        h.sole_later()
+
+    println(vacate([Task(1, None), Task(2, None)], false), vacate_late([Task(3, None)], true), run_sole(true),
+            run_sole_later())
 
     """
 
@@ -604,7 +637,15 @@ private blv_fork_drop() -> string = """
 
         n
 
-    println(step(Sched(Some(Task(2, Some(Task(1, Some(Task(0, None)))))))))
+    chain() -> &Sched
+        var head: Option[&Task] = None
+
+        for i in 0..<3
+            head = Some(Task(i, head))
+
+        Sched(head)
+
+    println(step(chain()))
 
     """
 
