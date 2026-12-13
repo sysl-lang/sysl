@@ -291,7 +291,9 @@ options:
 ```
 
 Six constructors build an option — `flag` and `option` for one written both ways, `long_flag` and
-`long_option` for one with no letter, `short_flag` and `short_option` for one with no word. Only
+`long_option` for one with no letter, `short_flag` and `short_option` for one with no word — and
+three more build the single-dash words of a C compiler's command line, `dash_flag`, `dash_option`
+and `prefix_option` ([below](#single-dash-words-and-families)). Only
 `name` and the table are required of `options`; `about`, `version` and `operands` are
 [defaults](/reference/functions/), so a program writes the ones it has.
 
@@ -432,6 +434,94 @@ options:
 
 The refusal is `ArgError.DetachedValue(option, form)`. A program driving the scanner itself asks for
 such a value with `a.joined_value()`, which answers `None` rather than reading the next word.
+
+### Single-dash words and families
+
+A C compiler spells most of its options as whole words after one dash — `-pedantic`, `-std=c11`,
+`-march=armv8-a` — and gathers two large families under a prefix: `-Wall`, `-Werror=format` and
+`-Wno-unused` are all `-W`, and `-fPIC` and `-fno-builtin` are both `-f`. Read as getopt reads them,
+`-std=c11` is seven letters. **`dash_flag(name, help)`** and **`dash_option(name, arg, help)`** declare
+a single-dash word, and **`prefix_option(prefix, arg, help)`** a family whose every word is one use,
+valued the text after the prefix:
+
+```sysl
+import sysl.args.*
+
+var pedantic = dash_flag("pedantic", "warn about what the standard forbids")
+var std      = dash_option("std", "standard", "the language standard")
+var march    = dash_option("march", "arch", "the target architecture").joined_value()
+var warn     = prefix_option("W", "warning", "turn a warning on or off")
+var linker   = prefix_option("Wl,", "options", "pass these to the linker")
+var feature  = prefix_option("f", "feature", "a code-generation feature")
+var debug    = short_flag('g', "debug information")
+var spec     = options("cc", [pedantic, std, march, warn, linker, feature, debug], operands = "file...")
+
+val line = ["cc", "-pedantic", "-std", "c17", "-march=armv8-a", "-Wall", "-Werror=format",
+            "-Wl,-rpath,/opt/lib", "-fPIC", "-fno-builtin", "-g", "t.c"]
+
+parse(spec, line) match
+    Ok(Ready(p)) ->
+        println("pedantic", p.given(pedantic), "std", p.value_or(std, "-"), "march", p.value_or(march, "-"))
+        println("W", p.values(warn), "Wl,", p.values(linker), "f", p.values(feature))
+        println("g", p.given(debug), "files", p.positionals)
+    Ok(_)  -> println("outcome")
+    Err(e) -> println("error:", e.message())
+
+for bad in [["cc", "-march", "armv8-a"], ["cc", "-W", "t.c"], ["cc", "-pedantic=yes", "t.c"]]
+    parse(spec, bad) match
+        Err(e) -> println("error:", e.message())
+        _      -> println("read")
+
+prints(help(spec))
+```
+
+```output
+pedantic true std c17 march armv8-a
+W [all, error=format] Wl, [-rpath,/opt/lib] f [PIC, no-builtin]
+g true files [t.c]
+error: -march requires its value attached, as in -march=<arch>
+error: -W requires its value attached, as in -W<warning>
+error: -pedantic takes no value
+usage: cc [options] file...
+
+options:
+  -pedantic        warn about what the standard forbids
+  -std <standard>  the language standard
+  -march=<arch>    the target architecture
+  -W<warning>      turn a warning on or off
+  -Wl,<options>    pass these to the linker
+  -f<feature>      a code-generation feature
+  -g               debug information
+  -h, --help       show this help and exit
+```
+
+A single-dash option takes its value after an `=` in its word or, like a long option, as the next
+word — `-std c17` — unless `.joined_value()` says it must be attached; `.joined_value_or(bare)` gives
+a bare use a meaning, for a single-dash word and a family alike (`-W` standing for `-Wextra`). A
+family's value is always in its word, so a bare `-W` is otherwise refused. `-std` and `--std` are
+different options, and a table may declare both.
+
+**Which reading a word gets.** A word reaches this only where it stands on its own — never inside a
+cluster, never as an option's value (`-o -Wall` writes to `-Wall`), never after `--`. Then the first
+of these that applies wins:
+
+1. the whole word after the dash is a declared single-dash name — `-Wall` declared as a `dash_flag`
+   beside the `-W` family is that flag;
+2. the text before its first `=` names a single-dash option that takes a value (`-std=c11`);
+3. it begins with a family's prefix, **the longest where two nest** — `-Wl,-rpath` is `-Wl,` and
+   `-Wall` is `-W`, whichever the table declares first;
+4. the text before its first `=` names a single-dash flag, which is reported as a value given to an
+   option that takes none.
+
+A word matching none is read as letters exactly as before, so `-Wall` with no `-W` family is the
+unknown option `-W`, and a table declaring no single-dash words parses every command line as it did.
+
+**Nothing is refused at declaration.** Two families whose prefixes nest are what gcc itself has
+(`-W` and `-Wl,`, `-Wa,`, `-Wp,`), so refusing them would refuse the program this exists for, and
+longest-match is the rule gcc's own option table follows. A single-dash name that is also a run of
+declared letters is no ambiguity either: the declared word wins, and a word that is not exactly it
+(`-pedant`) is still read as its letters. The same rule then covers every case — the most specific
+declaration that can take the word reads it.
 
 ### Help and version
 
