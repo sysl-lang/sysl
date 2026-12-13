@@ -134,6 +134,61 @@ cdr_a_generic_display()
     assert(enm_ir(prog).contains("c\"(4)(5)(2.5)(t)\\00\""), "G was not laid down")
 end cdr_a_generic_display
 
+// The neighbours of a generic call settled per instance: a generic the program wrote, called at the
+// const function's own parameter, runs for each type that fills it; and a type whose display cannot run
+// is refused at the instance that reaches it, never at the generic definition.
+@test("a generic 'const' function calling another generic at its parameter runs it per instance")
+cdr_a_generic_calls_a_generic()
+    if !enm_ready() then return
+
+    val prog = raw"""
+        struct Q
+            n: int
+
+        impl Display for Q
+            const display(self, out: *Writer, fmt: FormatSpec) = display_int(long(self.n * 2), out, fmt)
+
+        bracket[T: Display](x: T) -> string = s"[${x}]"
+
+        const wrap[T: Display](x: T) -> string = bracket(x) + bracket(x)
+
+        static val G: string = wrap(Q(3)) + wrap(true)
+
+        println(G)
+        """
+
+    assert_eq(enm_ran(prog), "[6][6][true][true]\n")
+    assert(enm_ir(prog).contains("c\"[6][6][true][true]\\00\""), "G was not laid down")
+end cdr_a_generic_calls_a_generic
+
+@test("a generic 'const' function is refused at the instance whose display cannot run, and only there")
+cdr_a_generic_display_refused_per_instance()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        struct R
+            n: int
+
+        impl Display for R
+            display(self, out: *Writer, fmt: FormatSpec)
+                println("rendering")
+                display_pad("r".bytes, out, fmt)
+
+        const show[T: Display](x: T) -> string = s"(${x})"
+
+        const A: string = show(1)
+        const B: string = show(R(1))
+
+        println(A, B)
+        """).0
+
+    assert(said.contains("'B' cannot be computed while compiling: 'R.display' prints, which is outside the " +
+                         "program — nothing outside the program exists while compiling (main.sysl:6:9)"), said)
+    assert(said.contains("inside 'show(R(1))', called at main.sysl:12:19"), said)
+    assert(!said.contains("'A'") && !said.contains("'show' is 'const'"), said)
+    assert(!said.contains("no body that can be read while compiling"), said)
+end cdr_a_generic_display_refused_per_instance
+
 @test("a display that cannot run is refused where the value is rendered")
 cdr_a_display_not_const_is_refused()
     if !enm_ready() then return

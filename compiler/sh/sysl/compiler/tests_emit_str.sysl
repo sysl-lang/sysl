@@ -304,7 +304,10 @@ a_bool_renders_to_one_of_two_immortal_words()
 
     assert_eq(str_lowered(text, "sb"), ts_caller("sb", "i1", "bool.to_string"))
     assert(body.starts_with("define "), body)
-    assert(body.contains(" select i1 "), body)
+    // Two arms, each storing an immortal literal (no owner word), and nothing called.
+    assert(body.contains("  br i1 %t2, label %if.then1, label %if.else2\n"), body)
+    assert(body.contains("  store { ptr, ptr, i64 } { ptr null, ptr @.str1, i64 4 }, ptr %t1\n"), body)
+    assert(body.contains("  store { ptr, ptr, i64 } { ptr null, ptr @.str2, i64 5 }, ptr %t1\n"), body)
     assert(!body.contains("call "), body)
     assert(!body.contains("Rendering"), body)
 end a_bool_renders_to_one_of_two_immortal_words
@@ -317,14 +320,19 @@ a_string_renders_as_itself()
     val text = "ss(n: string) -> string = n.to_string()\nmain() = prints(ss(\"a\"))\n"
     // `ss` hands its parameter back, so the only body laid down is the one that takes it owned.
     val body = str_lowered(text, "ss$$sysl.owned")
-    // `string`'s block overrides `to_string` with the string itself.
-    val inner = str_lowered(text, "string.to_string")
+    // `string`'s block overrides `to_string` with the string itself, which is a place: the member
+    // answers where `self` is, and the caller takes one more share of what is there.
+    val inner = str_lowered(text, "string.to_string-place")
 
     assert(body.starts_with("define "), body)
+    assert(body.contains("  %t1 = call ptr @string.to_string-place(ptr %n.addr)\n"), body)
+    assert(body.contains("  call void @arc.retain_maybe(ptr %t3)\n"), body)
     assert(!body.contains("Rendering"), body)
     assert(!body.contains("from_bytes"), body)
+    assert(!body.contains("@malloc"), body)
     // The string handed back: no buffer, no call.
     assert(inner.starts_with("define "), inner)
+    assert(inner.contains("  %self.addr = getelementptr i8, ptr %self.param, i32 0\n  ret ptr %self.addr\n"), inner)
     assert(!inner.contains("Rendering"), inner)
     assert(!inner.contains("call "), inner)
 end a_string_renders_as_itself
@@ -344,30 +352,30 @@ end a_char_renders_as_its_utf8_bytes
 a_float_renders_through_the_library()
     if no_str_library() then return
 
-    val text = "sf(f: f64) -> string = f.to_string()\n" + "main() = prints(sf(1.5))\n"
+    val text = "sf(n: f64) -> string = n.to_string()\n" + "main() = prints(sf(1.5))\n"
     val ir = str_lowered(text, "sf")
 
     assert(!ir.contains("fpext"), ir)
     ts_through_member(text, "sf", "double", "real.to_string", "real")
 
 
-// A hole with a specifier is one call of the builder's `hole_spec` at the specifier (hex in the
-// instantiation's name) and the value's own type, handed the value unwidened and the neutral width
-// and precision where neither is a hole -- between one `start` and one `finish`, so a hole costs one
-// call, never a string of its own. C's `snprintf` is not called.
-private fs_one_call(out: string, spec_hex: string, ty: string, lty: string)
+// A hole with a specifier is one call of the builder's `hole_counted` at the specifier (hex in the
+// instantiation's name), the value's own type and the two counts' (`int` where neither is a hole),
+// handed the value unwidened and the neutral width and precision -- between one `start` and one
+// `finish`, so a hole costs one call, never a string of its own. `hole_counted` is `SpecBuilding`'s
+// provided member, which hands the counts on to `hole_spec`. C's `snprintf` is not called.
+private fs_one_call(out: string, spec_hex: string, ty: string, lty: string, calls: usize = 3)
     assert_eq(out.count_of("call void @sysl$FInterpolator.start("), 1)
-    assert_eq(out.count_of("call void @sysl$Formatting.hole_spec." + spec_hex + "." + ty + "(ptr %$b"), 1)
-    assert(out.contains("." + ty + "(ptr %$b"), out)
+    assert_eq(out.count_of("call void @sysl$Formatting.hole_counted." + spec_hex + "." + ty + ".int.int(ptr %$b"), 1)
     assert(out.contains(", " + lty + " %t"), out)
     assert(out.contains(", i32 0, i32 -1)\n"), out)
     assert_eq(out.count_of("@sysl$Formatting.finish("), 1)
-    assert_eq(out.count_of("call "), 3)
+    assert_eq(out.count_of("call "), calls)
     assert(!out.contains("snprintf"), out)
 
 // An integer conversion hands the integer at its own width; `format_int` is the library's own
 // business inside `hole_spec`.
-@test("format with an integer conversion is one hole_spec call with the value at its own width")
+@test("format with an integer conversion is one hole_counted call with the value at its own width")
 an_unsigned_specifier_reads_the_value_at_its_own_width()
     if no_str_library() then return
 
@@ -380,7 +388,7 @@ an_unsigned_specifier_reads_the_value_at_its_own_width()
 end an_unsigned_specifier_reads_the_value_at_its_own_width
 
 // A string conversion hands the string and the specifier as written.
-@test("format with a string conversion is one hole_spec call with the string and the specifier")
+@test("format with a string conversion is one hole_counted call with the string and the specifier")
 a_string_specifier_calls_format_str()
     if no_str_library() then return
 
@@ -388,11 +396,15 @@ a_string_specifier_calls_format_str()
                           "main() = prints(fs(\"a\"))\n",
                           "fs")
 
-    fs_one_call(out, "cs1252d313073", "string", "{ ptr, ptr, i64 }")
+    // The hole is bound before the builder starts, so the string takes one share for the binding and
+    // gives it back after `finish` -- the two calls beside the three.
+    fs_one_call(out, "cs1252d313073", "string", "{ ptr, ptr, i64 }", 5)
+    assert_eq(out.count_of("call void @arc.retain_maybe("), 1)
+    assert_eq(out.count_of("call void @arc.release_maybe("), 1)
 end a_string_specifier_calls_format_str
 
 // guards: formatting an f32 passes it unwidened
-@test("format of an f32 hands the f32 and the specifier to hole_spec, never widening it")
+@test("format of an f32 hands the f32 and the specifier to hole_counted, never widening it")
 a_float_specifier_passes_the_f32()
     if no_str_library() then return
 

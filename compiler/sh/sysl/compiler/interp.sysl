@@ -266,11 +266,13 @@ private interp_built(cx: &Analyzer, span: Span, callee: Expr, head: Type, parts:
 
     // Every hole and count is bound before the builder starts, in the order written.
     var bound = 0
+    var hole_names: Buf[string] = buf()
 
     for item in pieces.items
         if item.hole.is_some()
             val h = item.hole.unwrap()
 
+            hole_names.push(s"${ModuleSep}h${tag}_${bound}")
             stmts.push(val_stmt(h.span, s"${ModuleSep}h${tag}_${bound}", h.value))
             bound += 1
 
@@ -344,9 +346,25 @@ private interp_built(cx: &Analyzer, span: Span, callee: Expr, head: Type, parts:
     val typed = type_expr(cx, expr(span, Block(stmts)), expected)
 
     *typed.kind match
-        TBlockExpr(b) -> TExpr(typed.span, TBlockExpr(b with { interp = Some(TInterpMark(span, b.ty)) }))
+        TBlockExpr(b) ->
+            // **A placeholder handed to a library hole is warned about at the hole**, as one handed to
+            // `println` is (`reference/traits.md`): a `&Writer` renders only `<writer>`. A hole the
+            // library writes -- `debug_string`'s own `f"${self}%?"` -- is no hole a program wrote; the
+            // call that reached it is told instead.
+            if library_interpolator(head) && !from_library(cx.an, cx.scope) then
+                warn_placeholder_holes(cx, b.stmts, hole_names)
+
+            TExpr(typed.span, TBlockExpr(b with { interp = Some(TInterpMark(span, b.ty)) }))
         _ -> typed
 end interp_built
+
+// Each hole's bound value, told where it shows only a placeholder.
+private warn_placeholder_holes(cx: &Analyzer, stmts: Buf[TStmt], hole_names: Buf[string])
+    for s in stmts
+        s match
+            TVarDecl(name, _, init, _) -> if holds_string(hole_names, name) then warn_placeholder_named(cx, init.span, "this value", init)
+            _ -> ()
+end warn_placeholder_holes
 
 // The prefix as the reader wrote it, for a diagnostic: `s`, or the last name of `sysl.s`.
 private interp_name(callee: Expr) -> string = *callee.kind match

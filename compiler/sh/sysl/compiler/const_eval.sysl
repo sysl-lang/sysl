@@ -3718,7 +3718,7 @@ private union_cross_read(t: Type, written: int, index: int) -> string = underlyi
 @noinline
 private field_read(r: &EvRun, receiver: TExpr, index: int) -> Flow
     eval_value(r, receiver) match
-        Ok(ConstRecord(-1, fields)) -> EvGave(fields[usize(index)])
+        Ok(ConstRecord(-1, fields)) -> unset_field_read(r, receiver, index, fields[usize(index)])
         Ok(ConstRecord(v, fields)) if v <= -2 ->
             if union_written(v) == index then EvGave(fields[usize(index)])
             else refuse_form(r, receiver.span, union_cross_read(texpr_type(receiver), union_written(v), index))
@@ -3727,6 +3727,19 @@ private field_read(r: &EvRun, receiver: TExpr, index: int) -> Flow
                              "evaluated while compiling yet — a struct's is")
         Err(f) -> f
 end field_read
+
+// **A field nothing was placed in is refused where it is read**, so `p.y` of a `slot_empty` struct
+// whose `y` was never written stops there rather than passing the empty part on as a value.
+private unset_field_read(r: &EvRun, receiver: TExpr, index: int, v: Const) -> Flow
+    if !(v is ConstUnset) then return EvGave(v)
+
+    val field = underlying(texpr_type(receiver)) match
+        Struct(d) -> s"field '${d.fields[usize(index)].0}'"
+        _ -> "a field"
+
+    refuse_form(r, receiver.span, s"$field is read before anything was placed in it — the slot holding " +
+                "it was made empty, and this part of it was never written")
+end unset_field_read
 
 // A struct with an `invariant`, made: the clauses are run over its fields, and a value they do not
 // hold for traps, as the construction would where the program ran.

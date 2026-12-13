@@ -1036,8 +1036,8 @@ format '%s' expects a string, but the value has type int
 **The check is library code.** Every hole written with a specifier makes the library's
 `sysl.fmt.format_check[Spec, T, Own]` real at that specifier — a
 [string value parameter](/reference/generics/#a-string-value-parameter) — and that value's type, and
-its body refuses a pair that does not fit with `compile_error`, said at the literal holding the
-hole. So a hole in a generic body is checked at each type an instantiation chooses, and refused only
+its body refuses a pair that does not fit with `compile_error`, said at the hole itself, so each
+bad hole of a literal is pointed at on its own. So a hole in a generic body is checked at each type an instantiation chooses, and refused only
 where one does not fit:
 
 ```sysl

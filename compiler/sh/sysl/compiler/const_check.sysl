@@ -389,7 +389,9 @@ private const_call_refusal(a: &Analysis, cx: &ConstSeen, name: string) -> Option
     if a.tables.const_fns.has(name) || holds_string(cx.ghosts, name) then return None
     // Through a type parameter's bound: settled by whichever type fills the parameter.
     if names_a_bound_member(a, name) then return None
-
+    // A generic called at a type parameter: settled per instance, as a bound member is -- which body
+    // runs is chosen by the type that fills the parameter.
+    if instance_at_a_parameter(name) then return None
 
     val x = a.tables.externs.get(name)
 
@@ -420,12 +422,13 @@ private const_call_refusal(a: &Analysis, cx: &ConstSeen, name: string) -> Option
 end const_call_refusal
 
 // Whether a library function is one no program names: a member spelled with a space, which only the
-// compiler's own desugaring reaches, the helpers every rendering goes through, or the root
+// compiler's own desugaring reaches, the helpers every rendering goes through (a specifier hole's
+// `format_hole` among them), or the root
 // interpolators' builders an interpolation is desugared into.
 private rendering_plumbing(shown: string) -> bool =
     shown.starts_with("sysl.") &&
         (shown.contains(" ") || shown == "sysl.shown_as" || shown == "sysl.rendered" ||
-         shown == "sysl.fresh_rendering" || shown.starts_with("sysl.Rendering.") ||
+         shown == "sysl.fresh_rendering" || shown == "sysl.format_hole" || shown.starts_with("sysl.Rendering.") ||
          shown.starts_with("sysl.Formatting.") || shown.starts_with("sysl.SInterpolator.") ||
          shown.starts_with("sysl.FInterpolator."))
 
@@ -454,6 +457,22 @@ private names_a_bound_member(a: &Analysis, name: string) -> bool
 
     trait_decl_at(a, from_utf8_unchecked(name.bytes[0..<dot.unwrap()])).is_some()
 end names_a_bound_member
+
+// Whether a call names an instantiation made at a type parameter -- `rendered[T]` in a body generic
+// over `T` -- which has no body of its own until the parameter is filled. The generic body's reading
+// was rewound, so the instantiation is known by its name alone: a stand-in is tagged into it as
+// `{T:bounds}` (`stand_in_tag`), where a closure's tag holds no colon.
+private instance_at_a_parameter(name: string) -> bool
+    val b = name.bytes
+    var open = false
+
+    for i in 0..<b.len
+        if b[i] == u8('{') then open = true
+        elif b[i] == u8('}') then open = false
+        elif open && b[i] == u8(':') then return true
+
+    false
+end instance_at_a_parameter
 
 // An `extern` a `const` function calls: one of the LLVM operations whose result is exactly
 // specified, which the compiler can compute bit for bit; one of the C library's mathematical
