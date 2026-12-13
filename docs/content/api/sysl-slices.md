@@ -30,7 +30,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_up`](#align_up) [`align_up`](#align_up-1) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_down`](#align_down) [`align_up`](#align_up) [`align_up`](#align_up-1) [`align_up_wrapping`](#align_up_wrapping) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
 
 ## Constants
 
@@ -44,6 +44,21 @@ Below this many elements, insertion sort. It is where the recursion bottoms out 
 quadratic sort genuinely wins -- the constant factor is small and the data is in cache.
 
 ## Functions
+
+### `align_down`
+
+```sysl
+align_down[T: Integer + Bits + BitAnd + Not](x: T, alignment: T) -> T
+```
+
+The last multiple of `alignment` at or below `x`: `align_down(13u64, 8)` is `8`.
+
+The rounding-down twin of the integer `align_up`, for the same uses. **It never overflows**: the
+answer is never above `x`. `alignment` must be a power of two, and a debug build traps on one that is
+not; a release build masks with `alignment - 1` regardless, which answers nothing meaningful. A value
+already aligned is answered unchanged, `0` included.
+
+Meant for the unsigned widths; at a signed one a non-negative value answers the same way.
 
 ### `align_up`
 
@@ -92,6 +107,21 @@ is ordinary checked `+` -- and wraps in a release one, where `align_up(u8(250), 
 A value already aligned is answered unchanged, `0` included.
 
 Meant for the unsigned widths; at a signed one a non-negative value answers the same way.
+
+### `align_up_wrapping`
+
+```sysl
+align_up_wrapping[T: Integer + Bits + BitAnd + Not](x: T, alignment: T) -> T
+```
+
+`align_up` that wraps, in every build, where the plain one traps in a debug build.
+
+The sum the mask is applied to is the wrapping `+%`, so an answer past the top of `T` is the
+two's-complement result: `align_up_wrapping(u8(250), 8)` is `0`, as the release build of `align_up`
+answers. Named for the library's wrapping operators (`+%`, `-%`, `*%`). For address arithmetic modulo
+2^N, where a round-up that carries out of the top is meant to come back to zero.
+
+**`alignment` must be a power of two, and a debug build traps on one that is not**, as `align_up` does.
 
 ### `as_mut_ptr`
 

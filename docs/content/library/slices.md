@@ -845,3 +845,19 @@ println(align_up(u8(250), 8))
 
 ```output trap
 ```
+
+`align_down` is the other direction: the last multiple at or below the value, which never overflows.
+`align_up_wrapping` is `align_up` with the sum taken by `+%`, so the answer past the top of the type
+is `0` in every build rather than a trap in a debug one.
+
+```sysl
+import sysl.slices.{align_down, align_up_wrapping}
+
+println(align_down(13u64, 8), align_down(16u64, 8), align_down(u8(255), 8))
+println(align_up_wrapping(13u64, 8), align_up_wrapping(u8(250), 8))
+```
+
+```output
+8 16 248
+16 0
+```
