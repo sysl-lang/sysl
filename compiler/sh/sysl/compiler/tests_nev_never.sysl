@@ -174,9 +174,33 @@ nev_cannot_be_made_into_a_string()
     if nev_skip() then return
 
     nev_refused("println(exit(1).to_string())", "this expression never produces a value, so there is nothing to call 'to_string' on", "1:17")
-    nev_refused("println(s\"${exit(1)}\")", "cannot make a string of an expression that never produces a value — there is nothing to show", "1:9")
-    nev_refused("println(f\"${exit(1)}%5s\")", "cannot make a string of an expression that never produces a value — there is nothing to show", "1:9")
-    nev_refused("println(f\"${exit(1)}%?\")", "cannot make a string of an expression that never produces a value — there is nothing to show", "1:9")
+    // The refusal is the hole's, at the hole: the compiler's binding of its value is never named.
+    nev_refused("println(s\"${exit(1)}\")", nev_no_string(), "1:13")
+    nev_refused("println(f\"${exit(1)}%5s\")", nev_no_string(), "1:13")
+    nev_refused("println(f\"${exit(1)}%?\")", nev_no_string(), "1:13")
+
+// The neighbours: a diverging hole after a good one, a `panic` rather than an `exit`, one inside a
+// nested interpolation, a diverging computed width, and a prefix found past a binding of its name that
+// is no interpolator -- each told as the hole, and none naming the local the compiler binds it to. A
+// program's own `val` of a diverging value keeps the binding's refusal.
+@test("a diverging hole anywhere in an interpolation is refused at the hole, never as a binding")
+nev_diverging_hole_neighbours()
+    if nev_skip() then return
+
+    nev_refused("println(s\"a${1}b${panic(\"x\")}\")", nev_no_string(), "1:19")
+    nev_refused("println(s\"<${s\"${exit(2)}\"}>\")", nev_no_string(), "1:18")
+    nev_refused("val s = 1\nprintln(s\"${exit(1)}\")", nev_no_string(), "2:13")
+    nev_refused("val h0 = exit(1)", "cannot bind 'h0' to an expression that never returns", "1:1")
+
+    // A diverging count is also refused as no integer by the builder, which comes first.
+    for main in ["println(s\"${exit(1)}\")", "println(f\"[${7}%${exit(1)}d]\")"]
+        val said = nev_ir(main)
+
+        assert(said.contains(nev_no_string()), said)
+        assert(!said.contains("'$h"), said)
+        assert(!said.contains("cannot bind"), said)
+
+private nev_no_string() -> string = "cannot make a string of an expression that never produces a value — there is nothing to show"
 
 // `never`'s memberships are vacuous (`reference/types.md § unit and never`), so every member they
 // give it is found, and every one is refused at a receiver that does not finish -- the library's

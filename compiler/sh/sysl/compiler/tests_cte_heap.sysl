@@ -118,6 +118,120 @@ cte_heap_refusals()
         assert(said.contains(part), said)
 end cte_heap_refusals
 
+// A `slot_empty` local of a struct or an array type, filled a part at a time while compiling: what a
+// fresh `Rendering` header does in every interpolation run as a constant. The axes: the aggregate
+// (a struct, a struct inside a struct, an array, an array inside a struct, an array of structs), the
+// fill (every part, every part out of order, one part short), and the read (a whole value, a part).
+// Skipped: an array element read before it is written, and an array of structs filled a field at a
+// time -- the empty-slot analysis refuses both before anything runs (`tests_esa`); a union and an
+// opaque struct are no plain record and keep the old path.
+@test("cte: a slot_empty struct or array filled a part at a time runs while compiling")
+cte_slot_empty_parts_fill()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(raw"""
+        struct P
+            x: int
+            y: int
+
+        struct O
+            a: P
+            n: int
+            xs: [3]int
+
+        pair() -> int
+            var p: P = slot_empty()
+
+            p.y = 2
+            p.x = 1
+            p.x * 10 + p.y
+
+        nested() -> int
+            var o: O = slot_empty()
+
+            o.a.x = 1
+            o.a.y = 2
+            o.n = 3
+            o.xs[0] = 4
+            o.xs[2] = 6
+            o.xs[1] = 5
+            o.a.x * 100000 + o.a.y * 10000 + o.n * 1000 + o.xs[0] * 100 + o.xs[1] * 10 + o.xs[2]
+
+        array() -> int
+            var a: [3]int = slot_empty()
+
+            a[2] = 9
+            a[0] = 7
+            a[1] = 8
+            a[0] * 100 + a[1] * 10 + a[2]
+
+        points() -> int
+            var ps: [2]P = slot_empty()
+
+            ps[1] = P(3, 4)
+            ps[0] = P(1, 2)
+            ps[0].x * 1000 + ps[0].y * 100 + ps[1].x * 10 + ps[1].y
+
+        whole() -> int
+            var p: P = slot_empty()
+
+            p.x = 5
+            p.y = 6
+
+            val q = p
+
+            q.x * 10 + q.y
+
+        const A: int = pair()
+        const B: int = nested()
+        const C: int = array()
+        const D: int = points()
+        const E: int = whole()
+
+        println(A, B, C, D, E)
+        println(A == pair(), B == nested(), C == array(), D == points(), E == whole())
+        """), "12 123456 789 1234 56\ntrue true true true true\n")
+end cte_slot_empty_parts_fill
+
+@test("cte: a part of a slot_empty struct or array read before it is written is refused while compiling")
+cte_slot_empty_parts_unwritten()
+    if !enm_ready() then return
+
+    val said = enm_outcome(raw"""
+        struct P
+            x: int
+            y: int
+
+        struct O
+            a: P
+            n: int
+
+        field() -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            p.y
+
+        deeper() -> int
+            var o: O = slot_empty()
+
+            o.n = 3
+            o.a.x = 1
+            o.a.y
+
+        const F: int = field()
+        const G: int = deeper()
+
+        println(F, G)
+        """).0
+
+    for name in ["F", "G"]
+        assert(said.contains(s"'$name' cannot be computed while compiling: a slot of storage"), said)
+
+    for part in ["inside 'field()'", "inside 'deeper()'"]
+        assert(said.contains(part), said)
+end cte_slot_empty_parts_unwritten
+
 @test("an atomic operation on storage the run owns is the plain one, wrapping as the instruction does")
 cte_atomics_run_while_compiling()
     if !enm_ready() then return
