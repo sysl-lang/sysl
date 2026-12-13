@@ -8,7 +8,10 @@ module sh.sysl.compiler
 // function and struct type parameter of an interpolator's name, and the prefix's lookup among
 // interpolators: a parameter, a loop variable and a module `val` of an interpolator's name that are
 // none, a local that is one, an outer one past an inner that is none -- in a block, a closure, a
-// nested function and a generic body -- a local named `sysl`, and the two refusals.
+// nested function and a generic body -- a local named `sysl`, and the two refusals. As a constant:
+// `s` and `f` (specifiers, a counted width) over constant holes, used as an array length, in
+// `@assert`, `if const` and a value argument; a hole filled at run time in each form refused; and
+// run-time interpolations beside them still code.
 
 private ipl_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
 
@@ -201,3 +204,71 @@ ipl_struct_parameter_shadows()
     assert_eq(ipl_ran("struct Held[SInterpolator]\n    it: SInterpolator\n\n" +
                       "val h = Held(5)\nprintln(h.it + 1)\n"),
               "6\n")
+
+// -- an interpolation as a constant ----------------------------------------------------------------
+
+@test("a 'const' string may be an interpolation whose every hole is constant")
+ipl_const_interpolation()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const N = 3\nconst WHO = \"bob\"\nconst T: bool = true\n" +
+                      "const LABEL: string = s\"n=${N} who=$WHO t=$T sum=${N * 2 + 1} c=${'x'}\"\n" +
+                      "const LEN = LABEL.len\n" +
+                      "val room: [LEN]u8 = [0; LEN]\n" +
+                      "@assert(LABEL == \"n=3 who=bob t=true sum=7 c=x\")\n" +
+                      "println(LABEL)\nprintln(room.len)\n"),
+              "n=3 who=bob t=true sum=7 c=x\n28\n")
+
+@test("a 'const' string's length folds, a literal's and an interpolation's alike")
+ipl_const_string_len()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const A: string = \"héllo\"\nconst B: string = s\"${A}!\"\n" +
+                      "const LA = A.len\nconst LB = B.len\n" +
+                      "val x: [LA]u8 = [0; LA]\nval y: [LB]u8 = [0; LB]\n" +
+                      "println(x.len, y.len)\n"),
+              "6 7\n")
+
+@test("a 'const' string may be an 'f' interpolation with specifiers, a counted one among them")
+ipl_const_interpolation_with_specs()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const N = 42\nconst W = 6\nconst X = 3.14159\n" +
+                      "const SHOWN: string = f\"[${N}%05d] [${N}%x] [${X}%.2f] [${N}%${W}d] [${N}%-${W}d]\"\n" +
+                      "println(SHOWN)\n"),
+              "[00042] [2a] [3.14] [    42] [42    ]\n")
+
+@test("an interpolated constant is usable wherever a constant string is: 'if const' and a value argument")
+ipl_const_interpolation_uses()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const N = 2\nconst NAME: string = s\"item$N\"\n" +
+                      "tag[const S: string]() -> string = S\n" +
+                      "main()\n" +
+                      "    if const NAME == \"item2\" then println(\"folded\") else println(\"not\")\n" +
+                      "    println(tag[NAME]())\n" +
+                      "    println(tag[s\"x${N + 1}\"]())\n"),
+              "folded\nitem2\nx3\n")
+
+@test("an interpolated constant with a hole filled at run time cannot be computed while compiling")
+ipl_const_interpolation_not_constant()
+    if !azb_ready() then return
+
+    val noisy = "noisy() -> int\n    println(\"hi\")\n    3\n\nval k = noisy()\n\n"
+
+    azb_refused(azb_main(noisy + "const L: string = s\"k=${k}\"\n\nmain()\n    println(L)\n"),
+                ["'L' cannot be computed while compiling"])
+    azb_refused(azb_main(noisy + "const F: string = f\"[${k}%05d]\"\n\nmain()\n    println(F)\n"),
+                ["'F' cannot be computed while compiling"])
+    azb_refused(azb_main(noisy + "const W: string = f\"[${7}%${k}d]\"\n\nmain()\n    println(W)\n"),
+                ["'W' cannot be computed while compiling"])
+
+@test("an interpolation over run-time values is still code, in a body and in a module 'val'")
+ipl_runtime_interpolation_neighbours()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("say(n: int) -> string = s\"n=$n\"\n" +
+                      "counted() -> int\n    println(\"once\")\n    5\n" +
+                      "val at = counted()\nval line = s\"at=$at\"\nval folded = s\"k=${2 + 2}\"\n" +
+                      "main()\n    println(say(4))\n    println(line)\n    println(folded)\n"),
+              "once\nn=4\nat=5\nk=4\n")

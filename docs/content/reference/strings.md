@@ -892,6 +892,40 @@ The form is like Scala's interpolators rather than a `printf`-style format strin
 text around it stay together where they are read, and the conversion is `to_string` applied at the splice
 rather than a directive parsed out of a separate string.
 
+**An interpolation whose every hole is constant is a constant.** It is computed while compiling, so
+it may initialize a `const`, be measured for an array's length, or be handed to a value parameter;
+specifiers and counted widths fold with it. A hole read out of storage filled when the program runs
+makes the `const` one that cannot be computed while compiling:
+
+```sysl
+const N = 42
+const W = 6
+const LABEL: string = f"n=${N} [${N}%-${W}x] [${N}%05d]"
+const SIZE = LABEL.len
+
+val room: [SIZE]u8 = [0; SIZE]
+
+println(LABEL, room.len)
+```
+
+```output
+n=42 [2a    ] [00042] 21
+```
+
+```sysl
+noisy() -> int
+    println("starting")
+    3
+
+val k = noisy()
+
+const L: string = s"k=$k"
+```
+
+```error
+'L' cannot be computed while compiling
+```
+
 ### Format specifiers
 
 `f"…"` adds one thing: a hole may be followed by a printf specifier controlling width, precision,
