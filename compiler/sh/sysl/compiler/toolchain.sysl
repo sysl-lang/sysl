@@ -771,6 +771,16 @@ function_attributes(t: Target, flags: Buf[string] = extra_cflags(), libcalls: bo
     for item in sanitizers
         out.push(item)
 
+    // A link-time-optimized build says the whole processor and feature list on every definition, which
+    // holds the `codegen` block's entries and `--cpu` as well (`lto_machine_attributes`).
+    val lto = lto_machine_attributes(t)
+
+    if !lto.is_empty()
+        for item in lto
+            out.push(item)
+
+        return out
+
     // What the project's `codegen` block keeps the code away from, where the machine's features are
     // its processor's to begin with (`codegen_feature_attribute`).
     codegen_feature_attribute(t) match
@@ -1013,7 +1023,7 @@ link_command(cc: string, ll: string, objects: Buf[string], exe: string, target: 
     for lib in libs
         tail.push(lib)
 
-    val linked = static_rewrite(tail, probed.archives)
+    val linked = darwin_unique_libraries(static_rewrite(tail, probed.archives), target)
 
     for item in linked
         out.push(item)
@@ -1027,6 +1037,30 @@ link_command(cc: string, ll: string, objects: Buf[string], exe: string, target: 
     out.push(exe)
     out
 end link_command
+
+// The library tail of a link line for `target`, with **a `-l` named twice kept at its last place only
+// on macOS**: `@link("sqlite3")` and `pkg-config`'s `-lsqlite3` name one library, and Apple's `ld`
+// says "ignoring duplicate libraries: '-lsqlite3'" on every link that names it twice. Its `ld` searches
+// every library for whatever is still undefined, so where a library stands does not matter there. A
+// GNU link reads an archive once, in order, so its line keeps every place it was given (a pair of
+// archives needing each other is spelled `-la -lb -la`).
+darwin_unique_libraries(flags: Buf[string], target: Target) -> Buf[string]
+    if target.os != MacOS then return flags
+
+    var out: Buf[string] = buf()
+
+    for i in 0..<flags.len()
+        val f = flags[i]
+        var later = false
+
+        if f.starts_with("-l")
+            for j in (i + 1)..<flags.len()
+                if flags[j] == f then later = true
+
+        if !later then out.push(f)
+
+    out
+end darwin_unique_libraries
 
 // What the machine needs said to clang **beyond its triple**, on every command line that produces
 // code for it or reads a header as it.

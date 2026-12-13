@@ -30,7 +30,7 @@ leaf that needs nothing, which is what a platform module should be.
 
 ## Index
 
-[`widest_label`](#widest_label) [`args_of`](#args_of) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
+[`widest_label`](#widest_label) [`args_of`](#args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
 
 ## Constants
 
@@ -62,6 +62,25 @@ validated and copied: a `string` owns what it holds, so an argument outlives the
 from and nothing a program does to it reaches memory the platform still owns. An argument that is
 not UTF-8 stops the program the way `unwrap` does, with the offset of the byte that made it
 ill-formed -- `04` puts that check at the boundary, and this is one.
+
+### `dash_flag`
+
+```sysl
+dash_flag(name: string, help: string) -> Opt
+```
+
+An option spelled as a whole word after a single dash, the way a C compiler spells `-pedantic`.
+The word is read whole and never as a cluster of letters, even where the table declares every one
+of them.
+
+### `dash_option`
+
+```sysl
+dash_option(name: string, arg: string, help: string) -> Opt
+```
+
+The same taking a value, the way gcc's `-std=c11` and `-march=armv8-a` do: after an `=` in the
+word, or as the next word -- `-std c11` -- unless `joined_value` says it must be attached.
 
 ### `flag`
 
@@ -161,6 +180,17 @@ getopt, argp and every parser after them reserve for "you invoked me wrongly", a
 
 It exits, and the name is what says so: a caller who would rather decide for itself calls `parse`.
 
+### `prefix_option`
+
+```sysl
+prefix_option(prefix: string, arg: string, help: string) -> Opt
+```
+
+A family of options sharing a prefix, the way gcc's `-W` and `-f` are: `-Wall`, `-Werror=format`
+and `-Wno-unused` are three uses of `prefix_option("W", …)`, valued `all`, `error=format` and
+`no-unused`, kept in order by `values`. The value is always in the word itself, so a bare `-W` is
+refused unless `joined_value_or` gives it a meaning.
+
 ### `scan`
 
 ```sysl
@@ -238,14 +268,19 @@ enum ArgError
     UnexpectedValue(option: string)
     UnknownOption(option: string)
     BadValue(option: string, value: string, want: string)
+    DetachedValue(option: string, form: string)
 ```
 
 Why a command line could not be read.
 
 The first two are the scanner's own and are about *shape*: a value that was asked for and is not
-there, and one that is there and was never asked for. The last two belong to the layer above,
-which is the only one that knows what the options are -- they live here so that a program handling
-failure has one type to match on rather than one per layer.
+there, and one that is there and was never asked for. The rest belong to the layer above, which is
+the only one that knows what the options are -- they live here so that a program handling failure
+has one type to match on rather than one per layer.
+
+`DetachedValue` is an option whose value may only be written in its own word (`-O2`, `--std=c11`)
+given bare, with no value there and no default for a bare use. `form` is how the value should have
+been written -- `-O<level>` -- which is what the message offers the user instead.
 
 | Member | Signature | Description |
 |---|---|---|
@@ -272,13 +307,22 @@ struct Opt
     long: Option[string]
     arg: Option[string]
     help: string
+    joined: bool
+    bare: Option[string]
+    dash: Option[string]
+    prefix: Option[string]
 ```
 
 One option a program accepts.
 
-Built through the six constructors below rather than by writing the fields, because what varies
+Built through the nine constructors below rather than by writing the fields, because what varies
 between them is which parts are absent -- and a call that says `flag('v', "verbose", …)` reads as
 what it is, where `Opt(Some('v'), Some("verbose"), None, …)` reads as bookkeeping.
+
+| Member | Signature | Description |
+|---|---|---|
+| `joined_value` | `joined_value(self) -> Opt` | The same option with its value written only in its own word, the way a C compiler reads `-O2` and `-std=c11`: `-O2`, `-gO2` and `--opt=2` give it a value, and a bare `-O` or `--opt` never takes the next word -- `cc -O t.c` compiles `t.c`. |
+| `joined_value_or` | `joined_value_or(self, bare: string) -> Opt` | The same, with a bare use standing for `bare` rather than refused -- gcc's `-O` meaning `-O1`. |
 
 ### `Options`
 
@@ -357,6 +401,7 @@ the fields below are what they are rather than a pointer into something shared.
 | `option` | `option -> string` | The option most recently reported, as it was written -- `-o` or `--output`. |
 | `next` | `next(*self) -> Result[Option[Arg], ArgError]` | The next option or operand, or `None` at the end of the line. |
 | `value` | `value(*self) -> Result[string, ArgError]` | The value belonging to the option just reported, from wherever the user put it. |
+| `joined_value` | `joined_value(*self) -> Option[string]` | The value written in the same word as the option just reported, or `None` where there is none. |
 | `rest` | `rest(*self) -> []string` | Every word that is left, read as operands whatever they look like. |
 
 ## Implementations

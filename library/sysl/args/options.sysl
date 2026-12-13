@@ -59,7 +59,7 @@ const widest_label: usize = 22
 
 /** One option a program accepts.
  *
- * Built through the six constructors below rather than by writing the fields, because what varies
+ * Built through the nine constructors below rather than by writing the fields, because what varies
  * between them is which parts are absent -- and a call that says `flag('v', "verbose", …)` reads as
  * what it is, where `Opt(Some('v'), Some("verbose"), None, …)` reads as bookkeeping.
  */
@@ -75,38 +75,92 @@ struct Opt
 
     // One line, shown against the option in the help text. It is not wrapped, so it should fit.
     help: string
+
+    // Whether the value may only be written in the option's own word -- `-O2`, `--std=c11` -- so that
+    // a bare `-O` never takes the word after it. Set by `joined_value`.
+    joined: bool
+
+    // What a bare use of a joined option stands for (`-O` meaning `-O1`), or `None` where a bare use
+    // is refused. Set by `joined_value_or`.
+    bare: Option[string]
+
+    // The whole word after a single dash that spells the option -- `pedantic` for `-pedantic`, `std`
+    // for `-std=c11` -- or `None`. An option with one has no letter and no double-dash word.
+    dash: Option[string]
+
+    // What every word of a family begins with after its dash -- `W` for `-Wall` and `-Wno-unused` --
+    // or `None`. Each such word is one use, and its value is the text after the prefix.
+    prefix: Option[string]
+
+    /** The same option with its value written only in its own word, the way a C compiler reads `-O2`
+     * and `-std=c11`: `-O2`, `-gO2` and `--opt=2` give it a value, and a bare `-O` or `--opt` never
+     * takes the next word -- `cc -O t.c` compiles `t.c`. A bare use is refused, naming the option as
+     * it was written and the form its value takes. An option that takes no value is unchanged.
+     */
+    joined_value(self) -> Opt = Opt(self.short, self.long, self.arg, self.help, true, None, self.dash, self.prefix)
+
+    /** The same, with a bare use standing for `bare` rather than refused -- gcc's `-O` meaning `-O1`. */
+    joined_value_or(self, bare: string) -> Opt =
+        Opt(self.short, self.long, self.arg, self.help, true, Some(bare), self.dash, self.prefix)
 end Opt
 
 /** An option written both ways that takes no value. */
-flag(short: char, long: string, help: string) -> Opt = Opt(Some(short), Some(long), None, help)
+flag(short: char, long: string, help: string) -> Opt = spelled(Some(short), Some(long), None, help)
 
 /** An option written both ways that takes one. */
-option(short: char, long: string, arg: string, help: string) -> Opt =
-    Opt(Some(short), Some(long), Some(arg), help)
+option(short: char, long: string, arg: string, help: string) -> Opt = spelled(Some(short), Some(long), Some(arg), help)
 
 /** The same two, for an option with no one-letter spelling. A word that is rarely typed, or one
  * dangerous enough to be worth spelling out (`--force`, `--no-backup`), is better without one.
  */
-long_flag(long: string, help: string) -> Opt = Opt(None, Some(long), None, help)
+long_flag(long: string, help: string) -> Opt = spelled(None, Some(long), None, help)
 
-long_option(long: string, arg: string, help: string) -> Opt = Opt(None, Some(long), Some(arg), help)
+long_option(long: string, arg: string, help: string) -> Opt = spelled(None, Some(long), Some(arg), help)
 
 /** And for an option with no whole-word spelling, which is mostly what a program keeps for
  * compatibility with something older.
  */
-short_flag(short: char, help: string) -> Opt = Opt(Some(short), None, None, help)
+short_flag(short: char, help: string) -> Opt = spelled(Some(short), None, None, help)
 
-short_option(short: char, arg: string, help: string) -> Opt = Opt(Some(short), None, Some(arg), help)
+short_option(short: char, arg: string, help: string) -> Opt = spelled(Some(short), None, Some(arg), help)
+
+/** An option spelled as a whole word after a single dash, the way a C compiler spells `-pedantic`.
+ * The word is read whole and never as a cluster of letters, even where the table declares every one
+ * of them.
+ */
+dash_flag(name: string, help: string) -> Opt = Opt(None, None, None, help, false, None, Some(name), None)
+
+/** The same taking a value, the way gcc's `-std=c11` and `-march=armv8-a` do: after an `=` in the
+ * word, or as the next word -- `-std c11` -- unless `joined_value` says it must be attached.
+ */
+dash_option(name: string, arg: string, help: string) -> Opt =
+    Opt(None, None, Some(arg), help, false, None, Some(name), None)
+
+/** A family of options sharing a prefix, the way gcc's `-W` and `-f` are: `-Wall`, `-Werror=format`
+ * and `-Wno-unused` are three uses of `prefix_option("W", …)`, valued `all`, `error=format` and
+ * `no-unused`, kept in order by `values`. The value is always in the word itself, so a bare `-W` is
+ * refused unless `joined_value_or` gives it a meaning.
+ */
+prefix_option(prefix: string, arg: string, help: string) -> Opt =
+    Opt(None, None, Some(arg), help, true, None, None, Some(prefix))
+
+private spelled(short: Option[char], long: Option[string], arg: Option[string], help: string) -> Opt =
+    Opt(short, long, arg, help, false, None, None, None)
 
 /** Whether two descriptions name the same option.
  *
- * A table has one entry per option, so agreeing on either spelling is agreeing entirely; this is
- * what lets a program hold its `Opt` values in `val`s and ask about them by name.
+ * A table has one entry per option, so agreeing on any spelling is agreeing entirely; this is what
+ * lets a program hold its `Opt` values in `val`s and ask about them by name. A single-dash word and
+ * a double-dash one of the same text are different options, as `-std` and `--std` are.
  */
 private same(a: Opt, b: Opt) -> bool
     if a.long.is_some() && b.long.is_some() then return a.long.unwrap() == b.long.unwrap()
 
     if a.short.is_some() && b.short.is_some() then return a.short.unwrap() == b.short.unwrap()
+
+    if a.dash.is_some() && b.dash.is_some() then return a.dash.unwrap() == b.dash.unwrap()
+
+    if a.prefix.is_some() && b.prefix.is_some() then return a.prefix.unwrap() == b.prefix.unwrap()
 
     false
 end same
@@ -288,14 +342,40 @@ end shown
 /** An option as the help text spells it: `-v, --verbose`, `    --dry-run`, `-o <path>`.
  *
  * An option with no short spelling is indented by the width of one, so that every `--` in the column
- * lines up whether or not its neighbours have a letter.
+ * lines up whether or not its neighbours have a letter. A single-dash word and a family start where a
+ * letter does, as gcc's own help writes them: `-pedantic`, `-std=<standard>`, `-W<warning>`.
+ *
+ * A joined option shows its value against each spelling, in the form it must be written:
+ * `-O<level>, --opt=<level>`. Where a bare use is allowed the value is shown optional, `-O[<level>]`
+ * and `--std[=<value>]`, which is how gcc's own manual writes it.
  */
 private label_of(o: Opt) -> string
     var b = str_builder()
+    val joined = o.joined && o.arg.is_some()
+    val optional = joined && o.bare.is_some()
+
+    if o.dash.is_some()
+        b.push("-")
+        b.push(o.dash.unwrap())
+
+        if o.arg.is_some()
+            val a = o.arg.unwrap()
+
+            b.push(if !joined then " <" + a + ">" elif optional then "[=<" + a + ">]" else "=<" + a + ">")
+
+        return b.finish()
+
+    if o.prefix.is_some()
+        b.push("-")
+        b.push(o.prefix.unwrap())
+        b.push(if optional then "[<" + o.arg.unwrap() + ">]" else "<" + o.arg.unwrap() + ">")
+        return b.finish()
 
     if o.short.is_some()
         b.push("-")
         b.push_char(o.short.unwrap())
+
+        if joined then b.push(if optional then "[<" + o.arg.unwrap() + ">]" else "<" + o.arg.unwrap() + ">")
 
         if o.long.is_some() then b.push(", ")
     elif o.long.is_some()
@@ -305,7 +385,9 @@ private label_of(o: Opt) -> string
         b.push("--")
         b.push(o.long.unwrap())
 
-    if o.arg.is_some()
+        if joined then b.push(if optional then "[=<" + o.arg.unwrap() + ">]" else "=<" + o.arg.unwrap() + ">")
+
+    if o.arg.is_some() && !joined
         b.push(" <")
         b.push(o.arg.unwrap())
         b.push(">")
@@ -419,6 +501,21 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
     var a = scan(argv)
 
     loop
+        // A word the table spells as a single-dash word or a family is read whole, before the scanner
+        // can split it into letters.
+        single_dash(spec, a.fresh_word()) match
+            Some((i, written, carried)) ->
+                val o = spec.opts[i]
+
+                a.took_word(written, carried)
+
+                val v = if o.arg.is_none() then None
+                        elif o.joined then Some(joined_or_bare(o, a.joined_value(), a.option)?)
+                        else Some(a.value()?)
+                items.push(met(spec, i, v, counts, last))
+                continue
+            None -> ()
+
         a.next() match
             Ok(None) -> break
 
@@ -429,7 +526,10 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
             Ok(Some(Long(n))) ->
                 spec.find_long(n) match
                     Some(i) ->
-                        val v = if spec.opts[i].arg.is_some() then Some(a.value()?) else None
+                        val o = spec.opts[i]
+                        val v = if o.arg.is_none() then None
+                                elif o.joined then Some(joined_or_bare(o, a.joined_value(), a.option)?)
+                                else Some(a.value()?)
                         items.push(met(spec, i, v, counts, last))
                     None ->
                         // The program's own table has already had its say, so these are reached only
@@ -445,7 +545,10 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
             Ok(Some(Short(c))) ->
                 spec.find_short(c) match
                     Some(i) ->
-                        val v = if spec.opts[i].arg.is_some() then Some(a.value()?) else None
+                        val o = spec.opts[i]
+                        val v = if o.arg.is_none() then None
+                                elif o.joined then Some(joined_or_bare(o, a.joined_value(), a.option)?)
+                                else Some(a.value()?)
                         items.push(met(spec, i, v, counts, last))
                     None ->
                         if c == 'h'
@@ -460,6 +563,82 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
 
     Ok(Ready(Parsed(spec.opts, counts, last, rest.into_view(), items.into_view())))
 end parse
+
+/** The value of a joined option: what its word carried, else what a bare use stands for, else the
+ * refusal -- naming the option as `written` and the form its value takes in that spelling.
+ */
+private joined_or_bare(o: Opt, carried: Option[string], written: string) -> Result[string, ArgError]
+    if carried.is_some() then return Ok(carried.unwrap())
+
+    if o.bare.is_some() then return Ok(o.bare.unwrap())
+
+    val sep = if written.starts_with("--") || o.dash.is_some() then "=" else ""
+
+    Err(DetachedValue(written, written + sep + "<" + o.arg.unwrap() + ">"))
+end joined_or_bare
+
+/** Which declared single-dash word or family a word on the command line is, if any: the option's
+ * place in the table, the option as the word wrote it (`-std`, `-W`), and the value the word carries.
+ *
+ * In order, the first that applies wins:
+ *
+ * 1. the whole word after the dash is a single-dash name (`-pedantic`, `-std`);
+ * 2. the text before its first `=` names a single-dash option that takes a value (`-std=c11`);
+ * 3. it begins with a family's prefix -- the longest, where two nest (`-Wl,` over `-W`) -- and the
+ *    rest of the word is the value, nothing at all being a bare use;
+ * 4. the text before its first `=` names a single-dash flag, which takes no value, so the scan
+ *    reports it as one given where none is wanted.
+ *
+ * A word matching none is left to the scanner, which reads it as letters as it always has. A word
+ * after `--`, part of a cluster, or taken as an option's value never reaches here.
+ */
+private single_dash(spec: Options, word: Option[string]) -> Option[(usize, string, Option[string])]
+    if word.is_none() then return None
+
+    val w = word.unwrap()
+
+    if w.len < 2 || !w.starts_with("-") || w.starts_with("--") then return None
+
+    val body = w[1..]
+    val eq = body.index_of("=")
+    val name = if eq.is_some() then body[0..<eq.unwrap()] else body
+    val after = if eq.is_some() then Some(body[eq.unwrap() + 1..]) else None
+
+    for i in 0..<spec.opts.len
+        val d = spec.opts[i].dash
+
+        if d.is_some() && d.unwrap() == body then return Some((i, w, None))
+
+    var flag_named: Option[usize] = None
+
+    if eq.is_some()
+        for i in 0..<spec.opts.len
+            val d = spec.opts[i].dash
+
+            if d.is_some() && d.unwrap() == name
+                if spec.opts[i].arg.is_some() then return Some((i, "-" + name, after))
+
+                if flag_named.is_none() then flag_named = Some(i)
+
+    var family: Option[usize] = None
+    var reach: usize = 0
+
+    for i in 0..<spec.opts.len
+        val p = spec.opts[i].prefix
+
+        if p.is_some() && body.starts_with(p.unwrap()) && (family.is_none() || p.unwrap().len > reach)
+            family = Some(i)
+            reach = p.unwrap().len
+
+    if family.is_some()
+        val rest = body[reach..]
+
+        return Some((family.unwrap(), "-" + body[0..<reach], if rest.len > 0 then Some(rest) else None))
+
+    if flag_named.is_some() then return Some((flag_named.unwrap(), "-" + name, after))
+
+    None
+end single_dash
 
 /** The `i`th declared option met, with the value it took: counted, its value kept as the last, and
  * its item made.

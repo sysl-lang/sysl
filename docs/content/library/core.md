@@ -48,7 +48,7 @@ println(maybe.unwrap_or(0), "— and not one import above this line")
 | conversion between two types | `From` | [errors and contracts](/reference/errors/#a-converts-through-from) |
 | a range as a value | `Range` | [expressions](/reference/expressions/), and [seq](/library/seq/) |
 | subscripting and walking | `Index`, `IndexSet`, `Iterate`, `Walk` | below |
-| calling | `Fn0` … `Fn4` | below |
+| calling | `Fn0` … `Fn4`, and `FnN` at every wider arity | below |
 | the platform | `os`, `cpu`, `cpu_count` | below |
 
 **None of it is a language feature.** `Option` is a generic enum, `Display` is a trait, `panic` is a
@@ -1967,7 +1967,10 @@ trait Fn2[A, B, R]
 ```
 
 …and `Fn3`, `Fn4`. **One trait per arity**, because a call's argument types are part of what it
-promises and there is no way to write that variadically.
+promises and there is no way to write that variadically. **There is one at every arity**: the
+library writes these five, and the compiler supplies `Fn5`, `Fn6`, … as `Fn1` widened the first time
+a program asks for one ([function types](/reference/types/#function-types)), so no callable is too
+wide to call.
 
 `call` takes `*self` so a callable may carry mutable state, which is what makes a counter writable:
 

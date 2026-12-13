@@ -473,3 +473,60 @@ lkc_nothing_probed_adds_nothing()
               joined(link_command("clang", "prog.ll", buf(), "prog", linux, DefaultOptimization,
                                   buf(), PkgAnswer(buf(), buf(), buf())), " "))
 end lkc_nothing_probed_adds_nothing
+
+// -- one library named by a directive and by a probe ----------------------------------------------
+
+// The sqlite3 package says `@link("sqlite3")` and its manifest's `pkg_config` answers `-lsqlite3`,
+// and Apple's `ld` said "ignoring duplicate libraries: '-lsqlite3'" on every link of a program using it.
+private lkc_count(line: Buf[string], word: string) -> usize
+    var n: usize = 0
+
+    for item in line
+        if item == word then n += 1
+
+    n
+end lkc_count
+
+private lkc_twice(t: Target, objects: Buf[string] = buf()) -> Buf[string] =
+    link_command("clang", "prog.ll", objects, "prog", t, DefaultOptimization, lkc_one("sqlite3"),
+                 PkgAnswer(buf(), lkc_one("-lsqlite3"), buf()))
+
+@test("a library a directive and a probe both name is named once on a macOS link")
+lkc_macos_names_a_library_once()
+    reset_search_paths()
+
+    val cmd = lkc_twice(lkc_target("aarch64-macos"), lkc_one("std.syslib"))
+
+    assert_eq(lkc_count(cmd, "-lsqlite3"), 1)
+    assert(lkc_index(cmd, "-lsqlite3") > lkc_index(cmd, "std.syslib"), joined(cmd, " "))
+
+@test("and on Intel macOS, the same linker")
+lkc_intel_macos_names_a_library_once()
+    reset_search_paths()
+    assert_eq(lkc_count(lkc_twice(lkc_target("x86_64-macos")), "-lsqlite3"), 1)
+
+// GNU ld reads an archive once, in order: `-la -lb -la` is how a pair needing each other is linked.
+@test("but a GNU link keeps every place a library was given")
+lkc_gnu_keeps_every_place()
+    reset_search_paths()
+    assert_eq(lkc_count(lkc_twice(lkc_target("x86_64-linux")), "-lsqlite3"), 2)
+
+@test("the one kept on macOS is the LAST, after everything that could need it, and others keep their order")
+lkc_macos_keeps_the_last_place()
+    var flags = lkc_two("-la", "-lb")
+
+    flags.push("-la")
+    flags.push("-lc")
+    assert_eq(joined(darwin_unique_libraries(flags, lkc_target("aarch64-macos")), " "), "-lb -la -lc")
+    assert_eq(joined(darwin_unique_libraries(flags, lkc_target("aarch64-linux")), " "), "-la -lb -la -lc")
+
+@test("a framework named twice and a word that is not a library are left as they were")
+lkc_macos_leaves_the_rest()
+    var flags = lkc_two("-framework", "Cocoa")
+
+    flags.push("-framework")
+    flags.push("Cocoa")
+    flags.push("/opt/x/libz.a")
+    flags.push("/opt/x/libz.a")
+    assert_eq(joined(darwin_unique_libraries(flags, lkc_target("aarch64-macos")), " "),
+              "-framework Cocoa -framework Cocoa /opt/x/libz.a /opt/x/libz.a")

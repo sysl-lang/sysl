@@ -20,7 +20,7 @@ were the middle.
 
 ## Index
 
-[`DebugDepth`](#debugdepth) [`cpu_name`](#cpu_name) [`esink`](#esink) [`f`](#f) [`s`](#s) [`sink`](#sink) [`target_name`](#target_name) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`trap`](#trap) [`exit`](#exit) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FInterpolator`](#finterpolator) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`Formatting`](#formatting) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Rendering`](#rendering) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SInterpolator`](#sinterpolator) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Building`](#building) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`FromRepr`](#fromrepr) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Interpolator`](#interpolator) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`Nullable`](#nullable) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`SimpleEnum`](#simpleenum) [`SpecBuilding`](#specbuilding) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Building for Formatting](#building-for-formatting) [Building for Rendering](#building-for-rendering) [Debug for (..A)](#debug-for-a) [Debug for *const T](#debug-for-const-t) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Rendering](#fallible-for-rendering) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [FromRepr for E](#fromrepr-for-e) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Interpolator for FInterpolator](#interpolator-for-finterpolator) [Interpolator for SInterpolator](#interpolator-for-sinterpolator) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [Nullable for *const T](#nullable-for-const-t) [Nullable for *T](#nullable-for-t) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [SpecBuilding for Formatting](#specbuilding-for-formatting) [Writer for Counting](#writer-for-counting) [Writer for Rendering](#writer-for-rendering) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
+[`DebugDepth`](#debugdepth) [`cpu_name`](#cpu_name) [`esink`](#esink) [`f`](#f) [`s`](#s) [`sink`](#sink) [`target_name`](#target_name) [`assert`](#assert) [`assert_eq`](#assert_eq) [`assert_ne`](#assert_ne) [`assert_slice_eq`](#assert_slice_eq) [`at`](#at) [`at`](#at-1) [`caller_location`](#caller_location) [`cpu`](#cpu) [`cpu_count`](#cpu_count) [`dc`](#dc) [`dc`](#dc-1) [`debug`](#debug) [`debug_address`](#debug_address) [`debug_enter`](#debug_enter) [`debug_leave`](#debug_leave) [`debug_padded`](#debug_padded) [`debug_quoted`](#debug_quoted) [`debug_union`](#debug_union) [`display_bf16`](#display_bf16) [`display_bool`](#display_bool) [`display_char`](#display_char) [`display_digits`](#display_digits) [`display_f128`](#display_f128) [`display_f128_shortest`](#display_f128_shortest) [`display_f16`](#display_f16) [`display_f32`](#display_f32) [`display_f32_shortest`](#display_f32_shortest) [`display_fill`](#display_fill) [`display_int`](#display_int) [`display_pad`](#display_pad) [`display_part`](#display_part) [`display_real`](#display_real) [`display_real_shortest`](#display_real_shortest) [`display_str`](#display_str) [`display_uint`](#display_uint) [`dmb`](#dmb) [`dsb`](#dsb) [`encode_utf8`](#encode_utf8) [`eprint`](#eprint) [`eprintln`](#eprintln) [`eprints`](#eprints) [`eputbytes`](#eputbytes) [`flush`](#flush) [`hash_bool`](#hash_bool) [`hash_run`](#hash_run) [`hash_str`](#hash_str) [`hash_u128`](#hash_u128) [`hash_u64`](#hash_u64) [`ic`](#ic) [`ic`](#ic-1) [`ic`](#ic-2) [`isb`](#isb) [`nop`](#nop) [`os`](#os) [`panic`](#panic) [`print`](#print) [`println`](#println) [`prints`](#prints) [`putbytes`](#putbytes) [`read_sysreg`](#read_sysreg) [`sev`](#sev) [`sevl`](#sevl) [`slice_iter`](#slice_iter) [`stderr`](#stderr) [`stdout`](#stdout) [`tlbi`](#tlbi) [`tlbi`](#tlbi-1) [`trap`](#trap) [`wfe`](#wfe) [`wfi`](#wfi) [`write_pstate`](#write_pstate) [`write_sysreg`](#write_sysreg) [`exit`](#exit) [`AtOp`](#atop) [`BarrierOption`](#barrieroption) [`ByAddress`](#byaddress) [`ChainIter`](#chainiter) [`Counting`](#counting) [`CountKind`](#countkind) [`Cpu`](#cpu-1) [`DcOp`](#dcop) [`DedupIter`](#dedupiter) [`DifferenceIter`](#differenceiter) [`Embedded`](#embedded) [`EnumerateIter`](#enumerateiter) [`FilterIter`](#filteriter) [`FilterMapIter`](#filtermapiter) [`FInterpolator`](#finterpolator) [`FlatMapIter`](#flatmapiter) [`FlattenIter`](#flatteniter) [`FormatSpec`](#formatspec) [`Formatting`](#formatting) [`IcOp`](#icop) [`InspectIter`](#inspectiter) [`IntersectionIter`](#intersectioniter) [`Kind`](#kind) [`Location`](#location) [`MapIter`](#mapiter) [`MergeIter`](#mergeiter) [`Option`](#option) [`Order`](#order) [`Os`](#os-1) [`PeekableIter`](#peekableiter) [`Range`](#range) [`Rendering`](#rendering) [`Result`](#result) [`RevIter`](#reviter) [`Rounding`](#rounding) [`SInterpolator`](#sinterpolator) [`SkipIter`](#skipiter) [`SkipWhileIter`](#skipwhileiter) [`SliceIter`](#sliceiter) [`Stderr`](#stderr-1) [`Stdout`](#stdout-1) [`StepByIter`](#stepbyiter) [`SymmetricDifferenceIter`](#symmetricdifferenceiter) [`TakeIter`](#takeiter) [`TakeWhileIter`](#takewhileiter) [`TlbiOp`](#tlbiop) [`UnionIter`](#unioniter) [`ZipIter`](#zipiter) [`Add`](#add) [`AnyBits`](#anybits) [`Back`](#back) [`BitAnd`](#bitand) [`BitOr`](#bitor) [`BitXor`](#bitxor) [`Building`](#building) [`Carrying`](#carrying) [`Checked`](#checked) [`Debug`](#debug-1) [`Display`](#display) [`Div`](#div) [`Drop`](#drop) [`EmbeddedFiles`](#embeddedfiles) [`Eq`](#eq) [`Fallible`](#fallible) [`FixedPoint`](#fixedpoint) [`FloatBits`](#floatbits) [`Fn0`](#fn0) [`Fn1`](#fn1) [`Fn2`](#fn2) [`Fn3`](#fn3) [`Fn4`](#fn4) [`From`](#from) [`FromIter`](#fromiter) [`FromRepr`](#fromrepr) [`Hash`](#hash) [`Index`](#index) [`IndexPlace`](#indexplace) [`IndexSet`](#indexset) [`Integer`](#integer) [`Interpolator`](#interpolator) [`Iterable`](#iterable) [`Iterate`](#iterate) [`Mul`](#mul) [`Neg`](#neg) [`Not`](#not) [`Nullable`](#nullable) [`One`](#one) [`Ord`](#ord) [`PartialOrd`](#partialord) [`Rem`](#rem) [`Send`](#send) [`Share`](#share) [`Shl`](#shl) [`Shr`](#shr) [`SimpleEnum`](#simpleenum) [`SpecBuilding`](#specbuilding) [`Sub`](#sub) [`Walk`](#walk) [`Writer`](#writer) [`Zero`](#zero) [Back for ChainIter[I, J]](#back-for-chainiteri-j) [Back for FilterIter[I, P]](#back-for-filteriteri-p) [Back for FilterMapIter[I, F, U]](#back-for-filtermapiteri-f-u) [Back for InspectIter[I, F]](#back-for-inspectiteri-f) [Back for MapIter[I, F, U]](#back-for-mapiteri-f-u) [Back for Range[T]](#back-for-ranget) [Back for RevIter[I]](#back-for-reviteri) [Back for SliceIter[T]](#back-for-sliceitert) [Building for Formatting](#building-for-formatting) [Building for Rendering](#building-for-rendering) [Debug for (..A)](#debug-for-a) [Debug for *const T](#debug-for-const-t) [Debug for []T](#debug-for-t) [Debug for [N]T](#debug-for-nt) [Debug for bf16](#debug-for-bf16) [Debug for bool](#debug-for-bool) [Debug for char](#debug-for-char) [Debug for F](#debug-for-f) [Debug for f128](#debug-for-f128) [Debug for f16](#debug-for-f16) [Debug for f32](#debug-for-f32) [Debug for never](#debug-for-never) [Debug for Option[T]](#debug-for-optiont) [Debug for real](#debug-for-real) [Debug for Result[T, E]](#debug-for-resultt-e) [Debug for string](#debug-for-string) [Debug for T](#debug-for-t-1) [Debug for T](#debug-for-t-2) [Debug for unit](#debug-for-unit) [Debug for weak T](#debug-for-weak-t) [Display for (..A)](#display-for-a) [Display for []T](#display-for-t) [Display for [N]T](#display-for-nt) [Display for bf16](#display-for-bf16) [Display for bool](#display-for-bool) [Display for char](#display-for-char) [Display for Embedded](#display-for-embedded) [Display for f128](#display-for-f128) [Display for f16](#display-for-f16) [Display for f32](#display-for-f32) [Display for Location](#display-for-location) [Display for never](#display-for-never) [Display for Option[T]](#display-for-optiont) [Display for Range[T]](#display-for-ranget) [Display for real](#display-for-real) [Display for Result[T, E]](#display-for-resultt-e) [Display for string](#display-for-string) [Display for T](#display-for-t-1) [Display for T](#display-for-t-2) [Display for unit](#display-for-unit) [EmbeddedFiles for []const Embedded](#embeddedfiles-for-const-embedded) [Eq for (..A)](#eq-for-a) [Eq for []T](#eq-for-t) [Eq for [N]T](#eq-for-nt) [Eq for ByAddress[T]](#eq-for-byaddresst) [Eq for never](#eq-for-never) [Eq for Option[T]](#eq-for-optiont) [Eq for Result[T, E]](#eq-for-resultt-e) [Eq for unit](#eq-for-unit) [Fallible for Counting](#fallible-for-counting) [Fallible for Rendering](#fallible-for-rendering) [Fallible for Stderr](#fallible-for-stderr) [Fallible for Stdout](#fallible-for-stdout) [FloatBits for bf16](#floatbits-for-bf16) [FloatBits for f128](#floatbits-for-f128) [FloatBits for f16](#floatbits-for-f16) [FloatBits for f32](#floatbits-for-f32) [FloatBits for real](#floatbits-for-real) [FromIter for []T](#fromiter-for-t) [FromIter for string](#fromiter-for-string) [FromRepr for E](#fromrepr-for-e) [Hash for (..A)](#hash-for-a) [Hash for []T](#hash-for-t) [Hash for [N]T](#hash-for-nt) [Hash for bool](#hash-for-bool) [Hash for ByAddress[T]](#hash-for-byaddresst) [Hash for char](#hash-for-char) [Hash for never](#hash-for-never) [Hash for Option[T]](#hash-for-optiont) [Hash for string](#hash-for-string) [Hash for T](#hash-for-t-1) [Hash for unit](#hash-for-unit) [Interpolator for FInterpolator](#interpolator-for-finterpolator) [Interpolator for SInterpolator](#interpolator-for-sinterpolator) [Iterable for []const T](#iterable-for-const-t) [Iterate for ChainIter[I, J]](#iterate-for-chainiteri-j) [Iterate for DedupIter[I, T]](#iterate-for-dedupiteri-t) [Iterate for DifferenceIter[I, J, T]](#iterate-for-differenceiteri-j-t) [Iterate for EnumerateIter[I]](#iterate-for-enumerateiteri) [Iterate for FilterIter[I, P]](#iterate-for-filteriteri-p) [Iterate for FilterMapIter[I, F, U]](#iterate-for-filtermapiteri-f-u) [Iterate for FlatMapIter[I, F, J]](#iterate-for-flatmapiteri-f-j) [Iterate for FlattenIter[I, J]](#iterate-for-flatteniteri-j) [Iterate for InspectIter[I, F]](#iterate-for-inspectiteri-f) [Iterate for IntersectionIter[I, J, T]](#iterate-for-intersectioniteri-j-t) [Iterate for MapIter[I, F, U]](#iterate-for-mapiteri-f-u) [Iterate for MergeIter[I, J, T]](#iterate-for-mergeiteri-j-t) [Iterate for PeekableIter[I, T]](#iterate-for-peekableiteri-t) [Iterate for Range[T]](#iterate-for-ranget) [Iterate for RevIter[I]](#iterate-for-reviteri) [Iterate for SkipIter[I]](#iterate-for-skipiteri) [Iterate for SkipWhileIter[I, P]](#iterate-for-skipwhileiteri-p) [Iterate for SliceIter[T]](#iterate-for-sliceitert) [Iterate for StepByIter[I]](#iterate-for-stepbyiteri) [Iterate for SymmetricDifferenceIter[I, J, T]](#iterate-for-symmetricdifferenceiteri-j-t) [Iterate for TakeIter[I]](#iterate-for-takeiteri) [Iterate for TakeWhileIter[I, P]](#iterate-for-takewhileiteri-p) [Iterate for UnionIter[I, J, T]](#iterate-for-unioniteri-j-t) [Iterate for ZipIter[I, J]](#iterate-for-zipiteri-j) [Nullable for *const T](#nullable-for-const-t) [Nullable for *T](#nullable-for-t) [One for bf16](#one-for-bf16) [One for f16](#one-for-f16) [One for f32](#one-for-f32) [One for real](#one-for-real) [Ord for (..A)](#ord-for-a) [Ord for []T](#ord-for-t) [Ord for [N]T](#ord-for-nt) [Ord for never](#ord-for-never) [Ord for unit](#ord-for-unit) [PartialOrd for (..A)](#partialord-for-a) [PartialOrd for []T](#partialord-for-t) [PartialOrd for [N]T](#partialord-for-nt) [PartialOrd for never](#partialord-for-never) [PartialOrd for unit](#partialord-for-unit) [PeekableIter[I, T]](#peekableiteri-t) [SpecBuilding for Formatting](#specbuilding-for-formatting) [Writer for Counting](#writer-for-counting) [Writer for Rendering](#writer-for-rendering) [Writer for Stderr](#writer-for-stderr) [Writer for Stdout](#writer-for-stdout) [Zero for bf16](#zero-for-bf16) [Zero for f16](#zero-for-f16) [Zero for f32](#zero-for-f32) [Zero for real](#zero-for-real)
 
 ## Constants
 
@@ -135,6 +135,26 @@ The same for a slice, which needs more than `==` to be useful: a report saying t
 sends its reader to find out where, and finding out where is a loop nobody wants to write at each
 call. Length first, since a length mismatch explains every index after the shorter one.
 
+### `at`
+
+```sysl
+at(const op: AtOp, va: u64) -> u64
+```
+
+Translates a virtual address on AArch64 and answers `PAR_EL1`: `at(s1e1r, va)`.
+
+The answer holds the physical address, or bit 0 set and the fault where the translation failed.
+The `isb` the architecture requires between the translation and the read of `PAR_EL1` is part of
+the call.
+
+### `at`
+
+```sysl
+at[T](const op: AtOp, va: *T) -> u64
+```
+
+Translates the address a pointer holds, on AArch64, and answers `PAR_EL1`: `at(s1e1r, p)`.
+
 ### `caller_location`
 
 ```sysl
@@ -176,6 +196,22 @@ It is never less than one, since no program runs on zero processors, and a calle
 by it should not have to say so. **It needs an operating system to ask, and says so**: a module
 that has given up `os` is refused at the call. Where there is no POSIX `sysconf` to ask -- a
 freestanding image, WASI -- the answer is that one.
+
+### `dc`
+
+```sysl
+dc(const op: DcOp, addr: u64)
+```
+
+Maintains the data cache block holding an address, on AArch64: `dc(civac, addr)`.
+
+### `dc`
+
+```sysl
+dc[T](const op: DcOp, addr: *T)
+```
+
+Maintains the data cache block a pointer points into, on AArch64: `dc(zva, block)`.
 
 ### `debug`
 
@@ -415,6 +451,28 @@ display_str(s: string, out: *Writer, fmt: FormatSpec)
 display_uint(n: ulong, out: *Writer, fmt: FormatSpec)
 ```
 
+### `dmb`
+
+```sysl
+dmb(const option: BarrierOption)
+```
+
+The data memory barrier, `dmb`, on AArch64 and M-profile Thumb: `dmb(ish)`.
+
+The memory accesses before it are seen, by everything in the option's domain, before the ones
+after it. It orders accesses; it does not wait for them to finish.
+
+### `dsb`
+
+```sysl
+dsb(const option: BarrierOption)
+```
+
+The data synchronization barrier, `dsb`, on AArch64 and M-profile Thumb: `dsb(sy)`.
+
+Nothing after it runs until the memory accesses and the cache, TLB and branch predictor
+maintenance before it have finished, in the option's domain.
+
 ### `encode_utf8`
 
 ```sysl
@@ -567,6 +625,52 @@ finalizer chain is two multiplies in series, and the hash is on the path of ever
 every run and on every machine. A table fed keys chosen by an adversary can be made to collide;
 one that must stand up to that wraps its key in a type whose `Hash` mixes in a secret.
 
+### `ic`
+
+```sysl
+ic(const op: IcOp)
+```
+
+Invalidates the whole instruction cache, on AArch64: `ic(iallu)`.
+
+### `ic`
+
+```sysl
+ic(const op: IcOp, addr: u64)
+```
+
+Invalidates the instruction cache block holding an address, on AArch64: `ic(ivau, addr)`.
+
+### `ic`
+
+```sysl
+ic[T](const op: IcOp, addr: *T)
+```
+
+Invalidates the instruction cache block a pointer points into, on AArch64: `ic(ivau, code)`.
+
+### `isb`
+
+```sysl
+isb()
+```
+
+The instruction synchronization barrier, `isb`, on AArch64 and M-profile Thumb.
+
+Every instruction after it is fetched again, so a change to a system register that the processor
+reads while decoding has taken effect by the next instruction.
+
+### `nop`
+
+```sysl
+nop()
+```
+
+The instruction that does nothing, `nop`, on AArch64, M-profile Thumb and RISC-V.
+
+It takes one instruction's time and space and changes no state: padding a sequence whose length
+matters, or a delay of a known number of cycles.
+
 ### `os`
 
 ```sysl
@@ -667,6 +771,35 @@ above both is unchanged.
 A short `fwrite` is looped over, and one that wrote nothing ends the loop -- the stream has failed,
 and there is nowhere left to report that to.
 
+### `read_sysreg`
+
+```sysl
+read_sysreg(const name: string) -> u64
+```
+
+The value of an AArch64 system register, `mrs`: `read_sysreg("cntfrq_el0")`.
+
+The name is the Arm architecture's, in any case, or the generic `s<op0>_<op1>_c<n>_c<m>_<op2>`.
+It is part of the instruction, so it is a constant, and the assembler is what knows whether the
+register exists and can be read. Every call reads the register again.
+
+### `sev`
+
+```sysl
+sev()
+```
+
+Send an event to every core, `sev`, on AArch64 and M-profile Thumb: it wakes the cores stopped
+in `wfe()`.
+
+### `sevl`
+
+```sysl
+sevl()
+```
+
+Send an event to this core alone, `sevl`, on AArch64: the next `wfe()` here returns at once.
+
 ### `slice_iter`
 
 ```sysl
@@ -694,6 +827,24 @@ Standard output as a `*Writer`, for rendering a value into it through its own `D
 (`value.display(stdout(), spec)`) rather than through a `print*` call. Every call answers the same
 stateless sink, so it costs nothing and holds nothing.
 
+### `tlbi`
+
+```sysl
+tlbi(const op: TlbiOp)
+```
+
+Invalidates TLB entries on AArch64, with an operation that takes no operand:
+`tlbi(vmalle1is)`.
+
+### `tlbi`
+
+```sysl
+tlbi(const op: TlbiOp, page: u64)
+```
+
+Invalidates TLB entries on AArch64, with an operation that reads a page, an ASID or both:
+`tlbi(vae1is, page)`.
+
 ### `trap`
 
 ```sysl
@@ -703,6 +854,53 @@ trap() -> never
 Stops the program at once, silently, with the target's trap instruction: `udf` on Thumb, `brk`
 on AArch64, `unimp` on RISC-V, `ud2` on x86-64. It never returns, runs no `defer` and flushes nothing, which is what
 a compiler-inserted check does, and it is legal on every target and under `@no_alloc`.
+
+### `wfe`
+
+```sysl
+wfe()
+```
+
+Wait for an event, `wfe`, on AArch64 and M-profile Thumb.
+
+The processor stops until an event arrives: an interrupt, or another core's `sev()`. A lock that
+waits writes it in its loop.
+
+### `wfi`
+
+```sysl
+wfi()
+```
+
+Wait for an interrupt, `wfi`, on AArch64, M-profile Thumb and RISC-V.
+
+The processor stops until an interrupt is pending, whether or not interrupts are masked. It is
+the body of an idle loop.
+
+### `write_pstate`
+
+```sysl
+write_pstate(const field: string, const value: int)
+```
+
+Writes an AArch64 PSTATE field from a constant, `msr` with an immediate:
+`write_pstate("daifset", 3)`.
+
+The fields are `spsel`, `daifset`, `daifclr`, `pan`, `uao`, `dit`, `ssbs` and `tco`, which hold 0
+to 15, and `allint` and `pm`, which hold 0 or 1. The value is part of the instruction, so it is a
+constant, held to the field's range.
+
+### `write_sysreg`
+
+```sysl
+write_sysreg(const name: string, value: u64)
+```
+
+Writes an AArch64 system register, `msr`: `write_sysreg("vbar_el1", base)`.
+
+The name is a constant, as `read_sysreg`'s is. A PSTATE field (`daifset`, `daifclr`, `spsel`,
+`pan`, …) is not written this way: its value is part of the instruction, and `write_pstate` is
+the function that writes one.
 
 ## Externs
 
@@ -725,6 +923,43 @@ has and the linker knows nothing about sysl's modules. So this is keyed under `s
 other name here while going on resolving to `exit`.
 
 ## Types
+
+### `AtOp`
+
+```sysl
+enum AtOp
+    s1e1r
+    s1e1w
+    s1e0r
+    s1e0w
+```
+
+The stage 1 address translations of `at`: as EL1 (`s1e1`) or EL0 (`s1e0`) would see the address,
+for a read (`r`) or a write (`w`).
+
+### `BarrierOption`
+
+```sysl
+enum BarrierOption
+    sy
+    st
+    ld
+    ish
+    ishst
+    ishld
+    nsh
+    nshst
+    nshld
+    osh
+    oshst
+    oshld
+```
+
+What a barrier waits for: the domain it reaches and the accesses it orders.
+
+`sy` is the whole system and every access. `ish`, `nsh` and `osh` are the inner shareable domain,
+this core alone, and the outer shareable domain; a trailing `st` orders stores only, `ld` loads
+only. An M-profile Thumb core has `sy` alone.
 
 ### `ByAddress`
 
@@ -811,6 +1046,21 @@ The processor a program was compiled for, named as `#if` and an `asm` arm name i
 processor has to be right about** -- a Cortex-M executes Thumb and nothing else. The two widths of
 RISC-V are two rows for the same reason a 32-bit and a 64-bit x86 are: an address width is the
 thing most code asking this question is asking about.
+
+### `DcOp`
+
+```sysl
+enum DcOp
+    civac
+    cvac
+    cvau
+    ivac
+    zva
+```
+
+The data cache operations of `dc`, each on the block holding an address: clean and invalidate
+(`civac`), clean to the point of coherency (`cvac`) or of unification (`cvau`), invalidate
+(`ivac`), and zero (`zva`).
 
 ### `DedupIter`
 
@@ -931,6 +1181,19 @@ struct Formatting
 ```
 
 The buffer an `f"…"` renders into: a `Rendering`, which also takes a hole's specifier.
+
+### `IcOp`
+
+```sysl
+enum IcOp
+    iallu
+    ialluis
+    ivau
+```
+
+The instruction cache operations of `ic`: invalidate all of it on this core (`iallu`) or on
+every core of the inner shareable domain (`ialluis`), which take no operand, and invalidate the
+block holding an address (`ivau`).
 
 ### `InspectIter`
 
@@ -1357,6 +1620,28 @@ struct TakeWhileIter[I, P]
 ```
 
 `it.take_while(p)`; `done` once `p` has refused one.
+
+### `TlbiOp`
+
+```sysl
+enum TlbiOp
+    vmalle1
+    vmalle1is
+    vae1
+    vae1is
+    vale1
+    vale1is
+    aside1
+    aside1is
+    vaae1
+    vaae1is
+    vaale1
+    vaale1is
+```
+
+The TLB invalidations of `tlbi`: all of stage 1 (`vmalle1`), by address (`vae1`), by ASID
+(`aside1`), by address in every ASID (`vaae1`); `l` for the last level only, and a trailing `is`
+for every core of the inner shareable domain. The two `vmalle1` operations take no operand.
 
 ### `UnionIter`
 
@@ -1793,6 +2078,10 @@ There is one per arity rather than one variadic trait because a call's argument 
 what it promises, and there is no way to write that variadically. `call` takes `*self` so that a
 closure may carry mutable state -- a counter that answers differently each time is a thing worth
 being able to write.
+
+There is one at **every** arity. These five are written out; the compiler supplies `Fn5`, `Fn6`, …
+the first time a program asks for one, as `Fn1` widened -- `trait FnN[A0, …, A(N-1), R]` declaring
+`call(*self, a0: A0, …) -> R` -- in this module beside them, so no callable is too wide to call.
 
 | Member | Signature | Description |
 |---|---|---|

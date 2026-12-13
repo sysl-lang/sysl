@@ -31,7 +31,12 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
         // and writing it lets the builds that *do* have an answer succeed while this one is told
         // why it cannot.
         AsmUnavailable(reason) ->
-            cx.fault_unavailable(arm.unwrap().span, s"this operation has no answer on $here: $reason")
+            val why = s"this operation has no answer on $here: $reason"
+
+            // In a `@track_caller` function the refusal is each caller's (`compile_notice.sysl`).
+            if !unavailable_to_callers(cx, arm.unwrap().span, why) then
+                cx.fault_unavailable(arm.unwrap().span, why)
+
             TAsm(buf(), buf(), no_asm_effects(), span)
 
         AsmCode(lines, operands, effects) ->
@@ -43,9 +48,12 @@ type_asm(cx: &Analyzer, span: Span, arms: Buf[AsmArm]) -> TStmt
                 if one.is_some() then bound.push(one.unwrap())
 
             check_no_double_binding(cx, operands)
+            spliced_strings = buf()
+
             val written = with_spliced(cx, arm.unwrap().span, lines, operands, false)
 
             check_placeholders(cx, arm.unwrap().span, written, operands)
+            check_spliced_strings(cx, arm.unwrap().span, written, operands, spliced_strings)
             TAsm(incbin_lines(cx, arm.unwrap().span, written), bound, effects, span)
 end type_asm
 
@@ -75,6 +83,10 @@ end check_claims
 private is_flags_register(name: string) -> bool =
     name == "cc" || name == "flags" || name == "eflags" || name == "rflags" || name == "nzcv" ||
         name == "cpsr" || name == "apsr"
+
+// The constant strings the block being read wrote into its instructions, which the assembler is
+// asked about once the lines are whole (`asm_splice.sysl`).
+private var spliced_strings: Buf[SplicedString] = buf()
 
 // **A `{name}` in a function's block that no operand declares, and that names a constant, is written
 // into the text.** A declared operand always wins, so a block that worked keeps its meaning. What is
@@ -180,7 +192,9 @@ private spliced_text(cx: &Analyzer, span: Span, name: string) -> Option[string]
             Enum(d) -> Some(variant_word(d, n))
             _ -> Some(to_string(n))
         ConstBool(v) -> Some(if v then "1" else "0")
-        ConstStr(text) -> Some(braces_doubled(text))
+        ConstStr(text) ->
+            spliced_strings.push(SplicedString(name, text))
+            Some(braces_doubled(text))
         ConstRecord(at, fields) -> ty match
             Enum(d) ->
                 if d.simple && at >= 0 && usize(at) < d.variants.len() then Some(d.variants[usize(at)].name)
