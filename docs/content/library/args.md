@@ -406,7 +406,7 @@ var std = long_option("std", "standard", "the language standard").joined_value()
 var g   = short_flag('g', "debug information")
 var spec = options("cc", [opt, std, g], operands = "file...")
 
-for line in [["cc", "-O2", "t.c"], ["cc", "-O", "t.c"], ["cc", "-gO3", "--std=c11", "t.c"],
+for line in [["cc", "-O2", "t.c", "-g"], ["cc", "-O", "t.c", "-g"], ["cc", "-gO3", "--std=c11", "t.c"],
              ["cc", "--std", "c11", "t.c"]]
     parse(spec, line) match
         Ok(Ready(p)) -> println("O", p.value_or(opt, "0"), "std", p.value_or(std, "-"), "file", p.positionals[0])
