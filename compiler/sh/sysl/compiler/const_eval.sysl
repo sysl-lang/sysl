@@ -2472,6 +2472,20 @@ private filled(v: Const, n: int) -> Buf[Const]
     out
 end filled
 
+// A plain struct's slot that holds nothing yet, as the record of unset fields a write into one field
+// starts from; `None` where the slot holds a value, or its type is no plain struct.
+private unset_struct_fields(s: EvSlot, ty: Type) -> Option[Const]
+    val held = s match
+        SlotElem(xs, i, _, _) -> xs[i]
+        _ -> return None
+
+    if !(held is ConstUnset) then return None
+
+    underlying(ty) match
+        Struct(d) -> if d.union_layout || d.opaque then None else Some(ConstRecord(-1, filled(ConstUnset, int(d.fields.len()))))
+        _ -> None
+end unset_struct_fields
+
 // Charges the steps an array of `n` elements costs, and stops the run where they are more than are
 // left -- naming the size, which is what to change.
 private sized(r: &EvRun, at: Span, n: long) -> bool = charged(r, at, n, s"an array of $n elements")
@@ -5431,6 +5445,13 @@ private slot_of(r: &EvRun, place: TExpr) -> Result[EvSlot, Flow]
             val outer = slot_of(r, receiver) match
                 Ok(s) -> s
                 Err(f) -> return Err(f)
+
+            // **A field of a struct nothing was placed in yet is a place to write**: storage from
+            // `slot_empty` (a fresh `Rendering`'s header) gets its fields one by one, and only a read
+            // of one still unwritten is refused. The struct becomes a record of unset fields first.
+            val blank = unset_struct_fields(outer, texpr_type(receiver))
+
+            if blank.is_some() then slot_write(r, outer, blank.unwrap())
 
             slot_value(r, receiver.span, outer) match
                 Ok(ConstRecord(-1, fields)) -> Ok(SlotElem(fields, usize(index), slot_owner(outer), true))
