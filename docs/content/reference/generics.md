@@ -3744,7 +3744,7 @@ first[F: Fn(int, ..A) -> R, ..A, R](f: F, xs: ..A) -> R = f(1, xs...)
 'Fn(..A)' takes the pack as its whole parameter list — a pack beside other parameters names no one call trait
 ```
 
-A callable still takes at most [four parameters](/reference/types/#function-types). A type may
+A callable may take [any number of parameters](/reference/types/#function-types). A type may
 implement the call traits of several arities, whose `call`s are [one overload
 set](/reference/traits/). A fixed-arity bound reads such a type at its own arity, and the family
 bound at the arity its other arguments settle:

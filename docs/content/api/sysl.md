@@ -2079,6 +2079,10 @@ what it promises, and there is no way to write that variadically. `call` takes `
 closure may carry mutable state -- a counter that answers differently each time is a thing worth
 being able to write.
 
+There is one at **every** arity. These five are written out; the compiler supplies `Fn5`, `Fn6`, …
+the first time a program asks for one, as `Fn1` widened -- `trait FnN[A0, …, A(N-1), R]` declaring
+`call(*self, a0: A0, …) -> R` -- in this module beside them, so no callable is too wide to call.
+
 | Member | Signature | Description |
 |---|---|---|
 | `call` | `call(*self) -> R` |  |
