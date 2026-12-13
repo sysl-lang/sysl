@@ -183,6 +183,21 @@ println(twice(4))
 8
 ```
 
+**A body after `=`, or a closure's, holds no clause at all.** A line there that can only be a clause is
+refused at the word rather than taken as one:
+
+```sysl
+count(n: int) -> int =
+    variant n
+    if n == 0 then 0 else count(n - 1) + 1
+
+println(count(3))
+```
+
+```error
+a 'variant' does not belong in a function's '=' body — it is written in a top-level function's contract block, the block with no '=', where it is what decreases at each recursive call, or at the head of a loop's body
+```
+
 A clause written after ordinary work is not an invariant, and is refused:
 
 ```sysl
