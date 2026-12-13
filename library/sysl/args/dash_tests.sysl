@@ -1,0 +1,309 @@
+module sysl.args
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.*
+
+// Single-dash words and prefix families: a C compiler's `-pedantic`, `-std=c11`, `-Wall` and `-fPIC`,
+// read beside the letters and joined values the module already had. The precedence is the subject:
+// a declared single-dash word, then a family (the longest prefix), then the letters of a cluster.
+
+private adw_cc() -> Options
+    var pedantic = dash_flag("pedantic", "warn about everything the standard forbids")
+    var std      = dash_option("std", "standard", "the language standard")
+    var march    = dash_option("march", "arch", "the target architecture").joined_value()
+    var warn     = prefix_option("W", "warning", "turn a warning on or off")
+    var linker   = prefix_option("Wl,", "options", "pass these to the linker")
+    var feature  = prefix_option("f", "feature", "turn a code-generation feature on or off")
+    var opt      = short_option('O', "level", "optimise").joined_value_or("1")
+    var debug    = short_flag('g', "debug information")
+    var out      = short_option('o', "file", "write here")
+
+    options("cc", [pedantic, std, march, warn, linker, feature, opt, debug, out], operands = "<file...>")
+
+// How an item shows: a letter, `--word`, `-word`, or `-W*` for a family; then `=value` where it took one.
+private adw_key(o: Opt) -> string =
+    if o.short.is_some() then string(o.short.unwrap())
+    elif o.long.is_some() then "--" + o.long.unwrap()
+    elif o.dash.is_some() then "-" + o.dash.unwrap()
+    else "-" + o.prefix.unwrap() + "*"
+
+// Every item in order, one word each, or the error's sentence.
+private adw_in(spec: Options, words: []string) -> string
+    var argv: Buf[string] = buf()
+
+    argv.push("cc")
+
+    for w in words
+        argv.push(w)
+
+    parse(spec, argv.into_view()) match
+        Ok(Ready(p)) ->
+            var b = str_builder()
+
+            for it in p.items
+                if b.len > 0 then b.push(" ")
+
+                it match
+                    Given(o, Some(v)) ->
+                        b.push(adw_key(o))
+                        b.push("=")
+                        b.push(v)
+                    Given(o, None) -> b.push(adw_key(o))
+                    Operand(t) ->
+                        b.push("[")
+                        b.push(t)
+                        b.push("]")
+
+            b.finish()
+        Ok(HelpRequested) -> "help"
+        Ok(VersionRequested) -> "version"
+        Err(e) -> "err: " + e.message()
+end adw_in
+
+private adw(words: []string) -> string = adw_in(adw_cc(), words)
+
+// --- single-dash words -----------------------------------------------------------------------------
+
+@test("adw_ a single-dash flag is read whole")
+adw_dash_flag()
+    assert_eq(adw(["-pedantic", "t.c"]), "-pedantic [t.c]")
+
+@test("adw_ a single-dash option takes what follows its '='")
+adw_dash_option_equals()
+    assert_eq(adw(["-std=c17", "t.c"]), "-std=c17 [t.c]")
+
+@test("adw_ and, not being joined, the next word as well")
+adw_dash_option_next_word()
+    assert_eq(adw(["-std", "c17", "t.c"]), "-std=c17 [t.c]")
+
+@test("adw_ with nothing after it, its value is missing, named as written")
+adw_dash_option_missing()
+    assert_eq(adw(["-std"]), "err: -std requires a value")
+
+@test("adw_ a value keeps every '=' after the one that split it, and may be empty")
+adw_dash_option_equals_inside()
+    assert_eq(adw(["-std=a=b", "-std="]), "-std=a=b -std=")
+
+@test("adw_ a joined single-dash option takes its value only after '='")
+adw_dash_joined()
+    assert_eq(adw(["-march=armv8-a", "t.c"]), "-march=armv8-a [t.c]")
+    assert_eq(adw(["-march=", "t.c"]), "-march= [t.c]")
+
+@test("adw_ and refuses a bare use, naming the form with its '='")
+adw_dash_joined_bare()
+    assert_eq(adw(["-march", "armv8-a"]), "err: -march requires its value attached, as in -march=<arch>")
+    assert_eq(adw(["-march"]), "err: -march requires its value attached, as in -march=<arch>")
+
+@test("adw_ a joined single-dash option with a default stands for it when bare")
+adw_dash_joined_default()
+    var std  = dash_option("std", "standard", "the standard").joined_value_or("gnu17")
+    var spec = options("cc", [std])
+
+    assert_eq(adw_in(spec, ["-std", "c11"]), "-std=gnu17 [c11]")
+    assert_eq(adw_in(spec, ["-std=c11"]), "-std=c11")
+
+@test("adw_ a value given to a single-dash flag is reported, named as written")
+adw_dash_flag_value()
+    assert_eq(adw(["-pedantic=yes"]), "err: -pedantic takes no value")
+
+@test("adw_ a repeated single-dash word counts each use and keeps the last value")
+adw_dash_repeated()
+    var pedantic = dash_flag("pedantic", "p")
+    var std      = dash_option("std", "standard", "s")
+    var spec     = options("cc", [pedantic, std])
+
+    parse(spec, ["cc", "-pedantic", "-std=c99", "-pedantic", "-std", "c11"]) match
+        Ok(Ready(p)) ->
+            assert_eq(p.count(pedantic), 2)
+            assert_eq(p.count(std), 2)
+            assert_eq(p.value(std), Some("c11"))
+            assert_eq(p.values(std), ["c99", "c11"])
+            assert_eq(p.value(pedantic), None)
+        _ -> assert(false)
+
+@test("adw_ a single-dash word is not its double-dash namesake")
+adw_dash_not_long()
+    assert_eq(adw(["--std=c11"]), "err: unknown option --std")
+    assert_eq(adw(["--pedantic"]), "err: unknown option --pedantic")
+
+@test("adw_ and the two may be declared side by side as different options")
+adw_dash_beside_long()
+    var dash = dash_option("std", "standard", "single")
+    var long = long_option("std", "standard", "double")
+    var spec = options("cc", [dash, long])
+
+    parse(spec, ["cc", "--std=a", "-std=b", "--std", "c"]) match
+        Ok(Ready(p)) ->
+            assert_eq(p.values(dash), ["b"])
+            assert_eq(p.values(long), ["a", "c"])
+        _ -> assert(false)
+
+@test("adw_ a word that only begins with a single-dash name is not it")
+adw_dash_prefix_of_name()
+    var spec = options("cc", [dash_flag("pedantic", "p")])
+
+    assert_eq(adw_in(spec, ["-ped"]), "err: unknown option -p")
+    assert_eq(adw_in(spec, ["-pedantics"]), "err: unknown option -p")
+
+// --- prefix families -------------------------------------------------------------------------------
+
+@test("adw_ each word of a family is one use, its value the text after the prefix")
+adw_family()
+    assert_eq(adw(["-Wall", "-Wno-unused", "-fPIC", "-fno-builtin"]),
+              "-W*=all -W*=no-unused -f*=PIC -f*=no-builtin")
+
+@test("adw_ a family's value may hold an '=', and may end in one")
+adw_family_equals()
+    assert_eq(adw(["-Werror=format", "-Werror="]), "-W*=error=format -W*=error=")
+
+@test("adw_ values keeps a family's uses in order, and value the last")
+adw_family_values()
+    var warn = prefix_option("W", "warning", "w")
+    var spec = options("cc", [warn])
+
+    parse(spec, ["cc", "-Wall", "t.c", "-Werror=foo", "-Wno-foo"]) match
+        Ok(Ready(p)) ->
+            assert_eq(p.values(warn), ["all", "error=foo", "no-foo"])
+            assert_eq(p.value(warn), Some("no-foo"))
+            assert_eq(p.count(warn), 3)
+            assert_eq(p.positionals, ["t.c"])
+        _ -> assert(false)
+
+@test("adw_ where two prefixes nest, the longer wins")
+adw_family_longest()
+    assert_eq(adw(["-Wl,-rpath,/x", "-Wall", "-Wl"]), "-Wl,*=-rpath,/x -W*=all -W*=l")
+
+@test("adw_ whatever order the table declares them in")
+adw_family_longest_any_order()
+    var spec = options("cc", [prefix_option("Wl,", "o", "l"), prefix_option("W", "w", "w")])
+
+    assert_eq(adw_in(spec, ["-Wl,x", "-Wx"]), "-Wl,*=x -W*=x")
+
+@test("adw_ a bare family word is refused, naming the form")
+adw_family_bare()
+    assert_eq(adw(["-W", "t.c"]), "err: -W requires its value attached, as in -W<warning>")
+    assert_eq(adw(["-Wl,"]), "err: -Wl, requires its value attached, as in -Wl,<options>")
+
+@test("adw_ unless joined_value_or gives a bare use a meaning, and never takes the next word")
+adw_family_bare_default()
+    var spec = options("cc", [prefix_option("W", "warning", "w").joined_value_or("extra")])
+
+    assert_eq(adw_in(spec, ["-W", "all"]), "-W*=extra [all]")
+
+@test("adw_ with no family declared, a family-looking word is letters as before")
+adw_family_undeclared()
+    var spec = options("cc", [short_flag('g', "debug")])
+
+    assert_eq(adw_in(spec, ["-Wfoo"]), "err: unknown option -W")
+    assert_eq(adw_in(spec, ["-gWall"]), "err: unknown option -W")
+
+// --- precedence ------------------------------------------------------------------------------------
+
+@test("adw_ a declared single-dash word beats a family it would belong to")
+adw_word_beats_family()
+    var spec = options("cc", [prefix_option("W", "warning", "w"), dash_flag("Wall", "all")])
+
+    assert_eq(adw_in(spec, ["-Wall", "-Wextra"]), "-Wall -W*=extra")
+
+@test("adw_ and a valued one beats it on the name before '='")
+adw_valued_word_beats_family()
+    var spec = options("cc", [prefix_option("W", "warning", "w"), dash_option("Werror", "list", "e")])
+
+    assert_eq(adw_in(spec, ["-Werror=foo", "-Werror", "x"]), "-Werror=foo -Werror=x")
+
+@test("adw_ while a flag does not, so the family takes the word with its '='")
+adw_family_beats_flag_equals()
+    var spec = options("cc", [prefix_option("W", "warning", "w"), dash_flag("Werror", "e")])
+
+    assert_eq(adw_in(spec, ["-Werror", "-Werror=foo"]), "-Werror -W*=error=foo")
+
+@test("adw_ a single-dash word beats the letters it is made of, even all declared")
+adw_word_beats_cluster()
+    var letters: Buf[Opt] = buf()
+
+    letters.push(dash_flag("pedantic", "p"))
+
+    for c in "pedantic".chars
+        letters.push(short_flag(c, "letter"))
+
+    var spec = options("cc", letters.into_view())
+
+    assert_eq(adw_in(spec, ["-pedantic"]), "-pedantic")
+    assert_eq(adw_in(spec, ["-pedant"]), "p e d a n t")
+
+@test("adw_ a family beats a cluster, bare word included")
+adw_family_beats_cluster()
+    var spec = options("cc", [short_flag('f', "letter"), short_flag('P', "letter"), prefix_option("f", "feature", "f")])
+
+    assert_eq(adw_in(spec, ["-fP"]), "-f*=P")
+    assert_eq(adw_in(spec, ["-f"]), "err: -f requires its value attached, as in -f<feature>")
+    assert_eq(adw_in(spec, ["-Pf"]), "P f")
+
+// --- interactions ----------------------------------------------------------------------------------
+
+@test("adw_ after '--' every such word is an operand")
+adw_after_separator()
+    assert_eq(adw(["--", "-Wall", "-pedantic", "-std=c11"]), "[-Wall] [-pedantic] [-std=c11]")
+
+@test("adw_ an ordinary option's value is the next word, however it looks")
+adw_as_a_value()
+    assert_eq(adw(["-o", "-Wall", "-std", "-pedantic"]), "o=-Wall -std=-pedantic")
+
+@test("adw_ they sit beside letters and joined values in written order")
+adw_beside_letters()
+    assert_eq(adw(["-O2", "-Wall", "-g", "-O", "t.c", "-std=c11", "-gO3", "-fPIC"]),
+              "O=2 -W*=all g O=1 [t.c] -std=c11 g O=3 -f*=PIC")
+
+@test("adw_ a lone dash is still an operand, and a short letter still its option")
+adw_lone_dash()
+    assert_eq(adw(["-", "-g"]), "[-] g")
+
+@test("adw_ help and version are still reached")
+adw_help()
+    assert_eq(adw(["-Wall", "--help"]), "help")
+    assert_eq(adw(["-h"]), "help")
+
+@test("adw_ the help text shows each the way gcc's does")
+adw_help_text()
+    var a    = dash_flag("pedantic", "everything")
+    var b    = dash_option("std", "standard", "the standard")
+    var c    = dash_option("march", "arch", "the target").joined_value()
+    var d    = dash_option("x", "lang", "read as").joined_value_or("c")
+    var e    = prefix_option("W", "warning", "a warning")
+    var f    = prefix_option("O", "level", "optimise").joined_value_or("1")
+    var spec = options("cc", [a, b, c, d, e, f])
+
+    // The column is set by `-std <standard>`, fifteen wide, so descriptions start at 19.
+    assert_eq(help(spec), "usage: cc [options]\n\noptions:\n" +
+                          "  -pedantic" + adw_sp(8) + "everything\n" +
+                          "  -std <standard>" + adw_sp(2) + "the standard\n" +
+                          "  -march=<arch>" + adw_sp(4) + "the target\n" +
+                          "  -x[=<lang>]" + adw_sp(6) + "read as\n" +
+                          "  -W<warning>" + adw_sp(6) + "a warning\n" +
+                          "  -O[<level>]" + adw_sp(6) + "optimise\n" +
+                          "  -h, --help" + adw_sp(7) + "show this help and exit\n")
+
+private adw_sp(n: int) -> string
+    var b = str_builder()
+
+    for i in 0..<n
+        b.push(" ")
+
+    b.finish()
+
+@test("adw_ a scan of its own still splits a single-dash word into letters")
+adw_scanner_unchanged()
+    var a = scan_all(["-std=c11"])
+
+    assert_eq(adw_next(&a), "-s")
+    assert_eq(adw_next(&a), "-t")
+    assert_eq(adw_next(&a), "-d")
+    assert_eq(adw_next(&a), "-=")
+
+private adw_next(a: *Scan) -> string = a.next() match
+    Ok(Some(Short(c)))      -> "-" + string(c)
+    Ok(Some(Long(n)))       -> "--" + n
+    Ok(Some(Positional(p))) -> "[" + p + "]"
+    Ok(None)                -> "end"
+    Err(e)                  -> e.message()
