@@ -163,8 +163,8 @@ analyze_produced(written: Buf[Program], t: Target, producing: Buf[string],
     check_const_admits(a)
 
     // The entry file's asserts, once every constant has been folded; every other file's were settled
-    // before the eager instantiation.
-    check_top_level_asserts(a, units, true)
+    // before the eager instantiation. The members are in, so none of these is held back.
+    settle_held_asserts(a, check_top_level_asserts(a, units, true))
 
     // Every use of an annotation the program declared, read or not.
     check_annotations(a, units)
@@ -531,7 +531,15 @@ private type_lowered(a: &Analysis, funcs: *Buf[TFunc], held: *HeldQueue[HeldBody
 // is a body, so its asserts are settled with the bodies rather than with the declarations, and what
 // they make real lands there -- `sizeof(Pair)` in a one-file program puts `Pair` after the library's
 // types, where the same assert in a module puts its type ahead of them.
-check_top_level_asserts(a: &Analysis, units: Buf[Program], entry: bool)
+//
+// **An assert that reads an interpolation is settled once the members are in**: whether its prefix is
+// an interpolator is a question about `impl`s, and a module file's asserts are read before any is
+// filed. Such an assert -- in its condition, through a constant it folds, or in its message -- is read
+// on trial, thrown away, and answered back to be settled by `settle_held_asserts`; every other one
+// is settled here, in the order that makes its types real.
+check_top_level_asserts(a: &Analysis, units: Buf[Program], entry: bool) -> Buf[HeldAssert]
+    var held: Buf[HeldAssert] = buf()
+
     for unit in units
         val is_entry = a.tables.entry_src != "" && unit.src.name == a.tables.entry_src && !unit.lifted
 
@@ -544,9 +552,40 @@ check_top_level_asserts(a: &Analysis, units: Buf[Program], entry: bool)
             val s = unit.body[j]
 
             *s.kind match
-                AssertDecl(cond, message) -> check_assert(cx, s.span, cond, message)
+                AssertDecl(cond, message) ->
+                    if !a.members_pending
+                        check_assert(cx, s.span, cond, message)
+                        continue
+                    end if
+
+                    val early = a.early_interps
+                    val tried = begin_trial(cx)
+
+                    check_assert(cx, s.span, cond, message)
+
+                    if a.early_interps == early then keep_trial(cx)
+                    else
+                        discard_trial(cx, tried)
+                        held.push(HeldAssert(scope, s.span, cond, message))
                 _ -> ()
+        end for
+    end for
+
+    held
 end check_top_level_asserts
+
+// A module file's `@assert` that read an interpolation before the members were in, kept to be
+// settled once they are.
+struct HeldAssert
+    scope: Scope
+    span: Span
+    cond: Expr
+    message: Option[Expr]
+
+// Settles each assert `check_top_level_asserts` held back, in the order they were written.
+settle_held_asserts(a: &Analysis, held: Buf[HeldAssert])
+    for item in held
+        check_assert(analyzer_for(a, item.scope), item.span, item.cond, item.message)
 
 // One body waiting for something to reach it: the name it will be analyzed under, the terms it was
 // written in, and either the declaration itself or the member it was lowered from.

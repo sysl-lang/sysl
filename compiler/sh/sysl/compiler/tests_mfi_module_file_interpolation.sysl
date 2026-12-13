@@ -1,0 +1,109 @@
+module sh.sysl.compiler
+@tests
+
+// **An interpolation read while the declarations are** -- a module file's `@assert`, a constant a type
+// is laid out in terms of -- asks whether its prefix is an interpolator, which is a question about
+// `impl`s, and those are filed only once the members are hoisted. Such an assert is settled once they
+// are in (`check_top_level_asserts`), a constant a type needs waits for the next reading of the
+// declarations (`const_decl.sysl`), and module storage read for its type in that window is not
+// remembered at a half-read answer (`storage_type`). Each cell here was refused with "no interpolator
+// 's' is in scope" before, in a file that is not the program's entry.
+
+// A file that is not the entry, holding a constant, an interpolated constant and a function that
+// interpolates; `asserts` is written after them.
+private mfi_limits(asserts: string) -> string =
+    "const WIDTH: int = 3\n\nconst SHOWN: string = s\"w=${WIDTH}\"\n\n" +
+    "side() -> string = s\"side ${WIDTH}\"\n\n" + asserts
+
+// An interpolator whose builder counts what it is fed: a byte per literal byte, one per hole.
+private const mfi_counter: string =
+    "struct Count\nend Count\n\nstruct Counter\n    n: usize\n\nimpl Building for Counter\n" +
+    "    type Output = usize\n    literal(*self, text: string) = self.n += text.len\n" +
+    "    hole[T](*self, x: T) = self.n += 1\n    finish(*self) -> usize = self.n\n\n" +
+    "impl Interpolator for Count\n    type Builder = Counter\n" +
+    "    start(self, literal_bytes: usize, holes: usize) -> Counter = Counter(0)\n\nval tally = Count()\n\n"
+
+@test("a failed assert's interpolated message in a module file is worked out and said")
+mfi_assert_message()
+    if !azb_ready() then return
+
+    azb_refused_without([("", "limits.sysl", mfi_limits("@assert(WIDTH % 2 == 0, s\"a width of ${WIDTH} is not even\")\n")),
+                         ("", "main.sysl", "println(WIDTH, SHOWN, side())\n")],
+                        ["assertion failed: a width of 3 is not even"], ["no interpolator", "not an interpolator"])
+end mfi_assert_message
+
+@test("a passing assert reading an interpolated constant leaves the file's constant and bodies whole")
+mfi_passing_assert_then_bodies()
+    if !azb_ready() then return
+
+    azb_prints([("", "limits.sysl", mfi_limits("@assert(SHOWN == \"w=3\", s\"shown is ${SHOWN}\")\n" +
+                                               "@assert(SHOWN.len == 3)\n")),
+                ("", "main.sysl", "println(WIDTH, SHOWN, side(), s\"main ${SHOWN}\")\n")],
+               "3 w=3 side 3 main w=3\n")
+end mfi_passing_assert_then_bodies
+
+@test("an assert whose condition folds an interpolated constant to false is told, with its message")
+mfi_condition_reads_interpolation()
+    if !azb_ready() then return
+
+    azb_refused_without([("", "limits.sysl", mfi_limits("@assert(SHOWN.len == 4, s\"'${SHOWN}' is not four long\")\n")),
+                         ("", "main.sysl", "println(SHOWN)\n")],
+                        ["assertion failed: 'w=3' is not four long"], ["no interpolator", "constant expression"])
+end mfi_condition_reads_interpolation
+
+@test("a failed assert in a module file leaves the file's later bodies and constants readable")
+mfi_failed_assert_poisons_nothing()
+    if !azb_ready() then return
+
+    // Any complaint but the assertion's would be a read poisoned by the assert's early one.
+    azb_refused_without([("", "limits.sysl", mfi_limits("@assert(false, s\"stop at ${WIDTH}\")\n" +
+                                                        "later() -> string = s\"later ${SHOWN}\"\n")),
+                         ("", "main.sysl", "println(SHOWN, side(), later())\n")],
+                        ["assertion failed: stop at 3"], ["no interpolator", "not an interpolator", "cannot"])
+end mfi_failed_assert_poisons_nothing
+
+@test("the entry file's asserts read interpolations as a module file's do")
+mfi_entry_file()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(mfi_limits("@assert(SHOWN.len == 3, s\"shown is ${SHOWN}\")\n" +
+                                   "println(SHOWN, side())\n")), "w=3 side 3\n")
+    azb_refused(azb_main(mfi_limits("@assert(SHOWN.len == 5, s\"'${SHOWN}' is not five long\")\n" +
+                                    "println(SHOWN)\n")),
+                ["assertion failed: 'w=3' is not five long"])
+end mfi_entry_file
+
+@test("'sysl.s', an imported 's' and 'f' each read in a module file's assert")
+mfi_spellings()
+    if !azb_ready() then return
+
+    azb_refused_without([("", "a.sysl", "const A: int = 1\n\n@assert(A == 0, sysl.s\"qualified ${A}\")\n"),
+                         ("", "b.sysl", "import sysl.s\n\nconst B: int = 2\n\n@assert(B == 0, s\"imported ${B}\")\n"),
+                         ("", "c.sysl", "const C: int = 7\n\n@assert(C == 0, f\"formatted [${C}%03d]\")\n"),
+                         ("", "main.sysl", "println(A + B + C)\n")],
+                        ["assertion failed: qualified 1", "assertion failed: imported 2",
+                         "assertion failed: formatted [007]"], ["no interpolator", "not an interpolator"])
+end mfi_spellings
+
+@test("a program's own interpolator is read in a module file's assert, passing and failing")
+mfi_user_interpolator()
+    if !azb_ready() then return
+
+    azb_prints([("", "count.sysl", mfi_counter + "const N: int = 5\n\n@assert(tally\"ab${N}\" == 3)\n"),
+                ("", "main.sysl", "println(tally\"xyz${N}\")\n")],
+               "4\n")
+    azb_refused_without([("", "count.sysl", mfi_counter + "const N: int = 5\n\n" +
+                                            "@assert(tally\"ab${N}\" == 2, s\"tally is not two with ${N}\")\n"),
+                         ("", "main.sysl", "println(N)\n")],
+                        ["assertion failed: tally is not two with 5"], ["no interpolator", "not an interpolator"])
+end mfi_user_interpolator
+
+@test("a type laid out in terms of an interpolated constant waits for the members, in any file")
+mfi_type_laid_out()
+    if !azb_ready() then return
+
+    azb_prints([("", "limits.sysl", mfi_limits("struct Boxed\n    data: [SHOWN.len]u8\n")),
+                ("", "main.sysl", "println(sizeof(Boxed))\n")],
+               "3\n")
+    azb_prints(azb_main(mfi_limits("struct Boxed\n    data: [SHOWN.len]u8\n\nprintln(sizeof(Boxed))\n")), "3\n")
+end mfi_type_laid_out

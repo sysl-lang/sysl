@@ -108,6 +108,9 @@ read_decls(a: &Analysis, given: Buf[Program], has_entry_point: bool = true) -> B
     // hands over everything it has.
     val entry = entry_file(a, units, has_entry_point)
 
+    // Until every member is hoisted, what a type implements has no answer (`members_pending`).
+    a.members_pending = true
+
     refuse_two_beginnings(a, units, entry)
     refuse_stray_static(a, units, entry)
 
@@ -160,8 +163,9 @@ read_decls(a: &Analysis, given: Buf[Program], has_entry_point: bool = true) -> B
     // instantiation**, and the order is observable: `@assert(sizeof(Cell) <= 32)` makes `Cell` real,
     // and every type its variants name with it, ahead of every other type the compilation has. The
     // record of what was laid out is in the order things were made real, so settling them later
-    // moves those types behind the whole standard library's. The entry file's wait for the bodies.
-    check_top_level_asserts(a, units, false)
+    // moves those types behind the whole standard library's. The entry file's wait for the bodies,
+    // and so does one that reads an interpolation, until the members are in (`held`).
+    val held = check_top_level_asserts(a, units, false)
 
     // Module-level assembly names nothing and nothing names it, so it is settled once, here, in
     // every file -- the one a program starts in included -- and is never subject to reachability.
@@ -206,6 +210,7 @@ read_decls(a: &Analysis, given: Buf[Program], has_entry_point: bool = true) -> B
     // Then the members: every type's own, and the ones an `impl` block gives it. It runs after the
     // eager instantiation because a member's `Self` is that instantiation.
     hoist_all_members(a, units)
+    a.members_pending = false
 
     // What a union may hold, once every `impl` -- a `drop` among them -- is in.
     settle_union_fields(a)
@@ -219,6 +224,10 @@ read_decls(a: &Analysis, given: Buf[Program], has_entry_point: bool = true) -> B
     // A function's or a method's default is held to its parameter's bounds once every `impl` is in.
     for i in 0..<units.len()
         check_solved_defaults(a, scopes[i], units[i].body, true)
+
+    // An assert held back for reading an interpolation is settled once every declaration is read,
+    // every `impl` being filed.
+    settle_held_asserts(a, held)
 
     units
 end read_decls
