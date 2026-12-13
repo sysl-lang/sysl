@@ -99,7 +99,7 @@ coverage_gap(scrut: Type, arms: Buf[TArm], m: FoldMachine) -> Option[Gap]
 
     tys.push(scrut)
 
-    if covers(rows, tys, 0, m) then return None
+    if covers(rows, tys, m) then return None
 
     val ws = witnesses(rows, tys, 0, WitnessLimit + 1, m)
 
@@ -124,7 +124,7 @@ end coverage_gap
 // a pattern per parameter, one alternative of each -- and a column is a parameter, so this is the
 // `match` question with a column per parameter rather than one scrutinee.
 clauses_gap(name: string, tys: Buf[Type], rows: Buf[Buf[TPattern]], m: FoldMachine) -> Option[Gap]
-    if covers(rows, tys, 0, m) then return None
+    if covers(rows, tys, m) then return None
 
     val ws = witnesses(rows, tys, 0, WitnessLimit + 1, m)
 
@@ -400,49 +400,52 @@ private join_types_list(a: Buf[Type], b: Buf[Type]) -> Buf[Type]
     out
 end join_types_list
 
-// Whether the rows cover the types between them -- exactly when `witnesses` would answer an empty
-// list, split cap included, but without naming anything.
+// Whether the rows cover the types between them: the verdict, which `witnesses` then only names.
+//
+// **It takes no split cap**, because it needs none and a cap here is a wrong answer: it splits a
+// column only by the constructors some row heads, and each such split reads a row's pattern one
+// level down, so the descent ends where the patterns do. A cap counted per column read once refused
+// a covering match over a struct of six fields -- `Given(o, Some(v))`, `Given(o, None)` over a
+// variant holding an `Opt` -- because the wildcard `o`'s fields pushed the next column past it, where
+// the rows headed by `Some` and `None` were dropped.
 //
 // A constructor no row heads is not split on. Every row it keeps is a wildcard row, so its fields
-// arrive as wildcard columns, and a wildcard column rules nothing out: all it can change is the
-// depth the rest of the columns are read at, since each column read counts toward the split cap.
-// Reading deeper only ever takes rows away, so the question for every such constructor at once is
-// one question -- the wildcard rows' tails, read at the deepest point any of those constructors
-// reaches. That is the default matrix, and it is what keeps a column nobody narrowed from
-// multiplying the work by every value of its type.
-private covers(rows: Buf[Buf[TPattern]], tys: Buf[Type], depth: int, m: FoldMachine) -> bool
+// arrive as wildcard columns, and a wildcard column rules nothing out. The question for every such
+// constructor at once is one question -- the wildcard rows' tails. That is the default matrix, and it
+// is what keeps a column nobody narrowed from multiplying the work by every value of its type. Its
+// one subtlety is a constructor no value reaches (a field of an empty type): where every absent
+// constructor is one of those, no wildcard row is ever tested.
+private covers(rows: Buf[Buf[TPattern]], tys: Buf[Type], m: FoldMachine) -> bool
     if tys.is_empty() then return !rows.is_empty()
 
     if rows.is_empty() then return false
 
     val rest = tail_types(tys)
-    val cons = if depth < MaxSplitDepth then column_space(tys[0], rows, None) else None
+    val cons = column_space(tys[0], rows, None)
 
     if cons.is_none()
-        val cut = if depth < MaxSplitDepth then pieces(tys[0], rows, m) else None
+        val cut = pieces(tys[0], rows, m)
 
-        if cut.is_none() then return covers(wild_tails(rows), rest, depth + 1, m)
+        if cut.is_none() then return covers(wild_tails(rows), rest, m)
 
         for p in cut.unwrap()
-            if !covers(kept_rows(rows, HeadSpan(p.0, p.0), m), rest, depth + 1, m) then return false
+            if !covers(kept_rows(rows, HeadSpan(p.0, p.0), m), rest, m) then return false
 
         return true
     end if
 
     val list = cons.unwrap()
     var absent = false
-    var reach = -1
+    var inhabited = false
 
     for c in list
         if heads_with(rows, c.con)
-            if !covers(narrow(c, rows), join_types_list(c.args, rest), depth + 1, m) then return false
+            if !covers(narrow(c, rows), join_types_list(c.args, rest), m) then return false
         else
             absent = true
 
-            if !rest.is_empty()
-                val e = seq_end(c.args, depth + 1)
-
-                if e.is_some() && e.unwrap() > reach then reach = e.unwrap()
+            // Read from the top, so whether a value reaches it never depends on where this column is.
+            if !rest.is_empty() && seq_end(c.args, 0).is_some() then inhabited = true
 
     if !absent then return true
 
@@ -452,9 +455,9 @@ private covers(rows: Buf[Buf[TPattern]], tys: Buf[Type], depth: int, m: FoldMach
 
     // With nothing after this column a surviving row is the whole answer; and where every missing
     // constructor has a field with no value at all, a wildcard row is never tested against anything.
-    if rest.is_empty() || reach < 0 then return true
+    if rest.is_empty() || !inhabited then return true
 
-    covers(wild, rest, reach, m)
+    covers(wild, rest, m)
 end covers
 
 // The depth the column after one of type `t` is read at, when `t`'s column holds only wildcards and
@@ -560,7 +563,7 @@ private witnesses(rows: Buf[Buf[TPattern]], tys: Buf[Type], depth: int, room: us
             val narrowed = narrow(c, rows)
             val wider = join_types_list(c.args, rest)
 
-            if covers(narrowed, wider, depth + 1, m) then continue
+            if covers(narrowed, wider, m) then continue
 
             val deeper = witnesses(narrowed, wider, depth + 1, room - out.len(), m)
 
@@ -580,7 +583,7 @@ private witnesses(rows: Buf[Buf[TPattern]], tys: Buf[Type], depth: int, room: us
 
             val kept = kept_rows(rows, HeadSpan(p.0, p.0), m)
 
-            if covers(kept, rest, depth + 1, m) then continue
+            if covers(kept, rest, m) then continue
 
             val deeper = witnesses(kept, rest, depth + 1, room - out.len(), m)
 
