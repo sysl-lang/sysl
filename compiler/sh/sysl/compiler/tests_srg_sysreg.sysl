@@ -534,17 +534,24 @@ srg_wrong_value_type()
         set(1)
         """, srg_arm).0,
                 "'value' of 'sysl.write_sysreg' is ulong, but int was given", 2, 30)
-    srg_refuses(srg_arm, "write_sysreg(\"vbar_el1\", true)\n", "'write_sysreg' writes a u64")
+    srg_refuses(srg_arm, "write_sysreg(\"vbar_el1\", true)\n",
+                "'value' of 'sysl.write_sysreg' is ulong, but bool was given")
 end srg_wrong_value_type
 
-@test("the forms are held to their arity")
+@test("the library functions are held to their arity, counted over the list as written")
 srg_arity()
     if !srg_ready() then return
 
-    srg_refuses(srg_arm, "println(read_sysreg())\n", "'read_sysreg' takes one argument, the register's name")
-    srg_refuses(srg_arm, "write_sysreg(\"daif\")\n", "'write_sysreg' takes two arguments")
-    srg_refuses(srg_arm, "dsb()\n", "'dsb' takes one option")
-    srg_refuses(srg_arm, "isb(sy)\n", "'isb' takes no option")
+    srg_refuses(srg_arm, "println(read_sysreg())\n",
+                "function 'sysl.read_sysreg' takes 1 argument, but 0 arguments were given")
+    srg_refuses(srg_arm, "write_sysreg(\"daif\")\n",
+                "function 'sysl.write_sysreg' takes 2 arguments, but 1 argument was given")
+    srg_refuses(srg_arm, "write_sysreg(\"daif\", 1, 2)\n",
+                "function 'sysl.write_sysreg' takes 2 arguments, but 3 arguments were given")
+    srg_refuses(srg_arm, "write_pstate(\"daifset\")\n",
+                "function 'sysl.write_pstate' takes 2 arguments, but 1 argument was given")
+    srg_refuses(srg_arm, "dsb()\n", "function 'sysl.dsb' takes 1 argument, but 0 arguments were given")
+    srg_refuses(srg_arm, "isb(sy)\n", "function 'sysl.isb' takes 0 arguments, but 1 argument was given")
 end srg_arity
 
 @test("a PSTATE field takes a constant that fits it, since the value is the instruction's immediate")
@@ -552,15 +559,26 @@ srg_pstate_refusals()
     if !srg_ready() then return
 
     srg_refused(srg_build(raw"""
-        mask(m: u64)
-            write_sysreg("daifset", m)
+        mask(m: int)
+            write_pstate("daifset", m)
         mask(2)
         """, srg_arm).0,
-                "'daifset' is a PSTATE field, which 'msr' writes from an immediate inside the " +
-                "instruction — the value has to be a constant from 0 to 15", 2, 29)
-    srg_refuses(srg_arm, "write_sysreg(\"daifclr\", 16)\n",
+                "'value' of 'sysl.write_pstate' is a 'const' parameter, so its argument must be a " +
+                "constant — a literal, a 'const', or an expression over them", 2, 29)
+    srg_refuses(srg_arm, "write_pstate(\"daifclr\", 16)\n",
                 "'daifclr' is a PSTATE field that holds 0 to 15, and this constant does not fit")
-    srg_refuses(srg_arm, "write_sysreg(\"PAN\", 99)\n", "holds 0 to 15")
+    srg_refuses(srg_arm, "write_pstate(\"PAN\", 99)\n", "'PAN' is a PSTATE field that holds 0 to 15")
+    srg_refuses(srg_arm, "write_pstate(\"vbar_el1\", 1)\n",
+                "'vbar_el1' is not a PSTATE field — the fields 'msr' writes from an immediate are spsel, " +
+                "daifset, daifclr, pan, uao, dit, ssbs, tco, allint and pm, and a register is written with " +
+                "write_sysreg")
+
+    // A function's own 'const' parameter is a constant, so it passes one on.
+    srg_says(srg_ir(raw"""
+        mask(const m: int)
+            write_pstate("daifset", m)
+        mask(2)
+        """), "call void asm sideeffect \"msr daifset, #2\", \"~{memory},~{cc}\"()")
 end srg_pstate_refusals
 
 @test("a barrier's option is one of the architecture's twelve words, written at the call")
@@ -571,15 +589,18 @@ srg_barrier_option_refused()
                 "'full' is not a variant of BarrierOption — this argument stands where the declaration " +
                 "wrote 'const' of that enum, so it is one of sy, st, ld, ish, ishst, ishld, nsh, nshst, " +
                 "nshld, osh, oshst, oshld", 1, 5)
-    srg_refuses(srg_arm, "dmb(15)\n", "'dmb' takes one of the architecture's options")
-    srg_refuses(srg_arm, "dmb(SY)\n", "'dmb' takes one of the architecture's options")
+    srg_refuses(srg_arm, "dmb(15)\n", "'option' of 'dmb' is BarrierOption, but int was given")
+    srg_refuses(srg_arm, "dmb(SY)\n",
+                "'SY' is not a variant of BarrierOption — this argument stands where the declaration " +
+                "wrote 'const' of that enum, so it is one of sy, st, ld, ish, ishst, ishld, nsh, nshst, " +
+                "nshld, osh, oshst, oshld")
 end srg_barrier_option_refused
 
-@test("an import naming one of the forms is told it is a built-in form")
+@test("the functions are the library's, so importing one by its module path is an ordinary import")
 srg_import_names_a_form()
     if !srg_ready() then return
 
-    srg_refuses(srg_arm, "import sysl.isb\nisb()\n", "'isb' is a built-in form rather than a member of any module")
+    assert_eq(srg_build("import sysl.isb\nisb()\n", srg_arm).0, "")
 end srg_import_names_a_form
 
 // -- maintenance: tlbi, dc, ic, at -----------------------------------------------------------------
@@ -643,21 +664,25 @@ srg_maintenance_is_inline_asm()
                  "\"=&r,r,~{memory},~{cc}\"(i64 ")
 end srg_maintenance_is_inline_asm
 
-@test("an address may be a raw pointer, which reaches the asm as a ptr")
+@test("an address may be a raw pointer, read as its address: the asm takes the u64")
 srg_maintenance_takes_a_pointer()
     if !srg_ready() then return
 
+    // `dc(cvac, …)`, not `civac`: `sysl.dma` already instantiates `dc(civac, …)`, so the standard
+    // library's artifact defines that one and this module only declares it.
     val ir = srg_ir(raw"""
         clean(p: *u64) -> u64
-            dc(civac, p)
+            dc(cvac, p)
             ic(ivau, p)
             at(s1e1w, p)
         println(clean(null))
         """)
 
-    srg_says(ir, "call void asm sideeffect \"dc civac, $0\", \"r,~{memory}\"(ptr ")
-    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory}\"(ptr ")
-    srg_says(ir, "call i64 asm sideeffect \"at s1e1w, $1")
+    srg_says(ir, "call void @sysl$dc.2.c1.ulong(ptr %")
+    srg_says(ir, "ptrtoint ptr %")
+    srg_says(ir, "call void asm sideeffect \"dc cvac, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    srg_says(ir, "call i64 asm sideeffect \"at s1e1w, $1\\0Aisb\\0Amrs $0, par_el1\", \"=&r,r,~{memory},~{cc}\"(i64 %")
 end srg_maintenance_takes_a_pointer
 
 @test("an aarch64-freestanding archive holds tlbi vae1is, dc civac, ic iallu and at s1e1r, and every operation assembles")
@@ -717,7 +742,7 @@ srg_maintenance_wrong_target()
     srg_refuses("wasm32-freestanding", "println(at(s1e1r, 0))\n", "'at' is an AArch64 instruction")
 end srg_maintenance_wrong_target
 
-@test("an operation outside a form's closed set is refused, listing the set")
+@test("an operation outside its enum is refused, listing the variants")
 srg_maintenance_unknown_op()
     if !srg_ready() then return
 
@@ -726,12 +751,15 @@ srg_maintenance_unknown_op()
                 "'const' of that enum, so it is one of vmalle1, vmalle1is, vae1, vae1is, vale1, vale1is, " +
                 "aside1, aside1is, vaae1, vaae1is, vaale1, vaale1is", 1, 6)
     srg_refuses(srg_arm, "dc(cisw, 0)\n",
-                "'dc' takes one of the operations written here — civac, cvac, cvau, ivac, zva — and this is not one")
+                "'cisw' is not a variant of DcOp — this argument stands where the declaration wrote " +
+                "'const' of that enum, so it is one of civac, cvac, cvau, ivac, zva")
     srg_refuses(srg_arm, "ic(IALLU)\n",
-                "'ic' takes one of the operations written here — iallu, ialluis, ivau — and this is not one")
+                "'IALLU' is not a variant of IcOp — this argument stands where the declaration wrote " +
+                "'const' of that enum, so it is one of iallu, ialluis, ivau")
     srg_refuses(srg_arm, "println(at(s12e1r, 0))\n",
-                "'at' takes one of the operations written here — s1e1r, s1e1w, s1e0r, s1e0w — and this is not one")
-    srg_refuses(srg_arm, "tlbi(\"vmalle1\")\n", "'tlbi' takes one of the operations written here")
+                "'s12e1r' is not a variant of AtOp — this argument stands where the declaration wrote " +
+                "'const' of that enum, so it is one of s1e1r, s1e1w, s1e0r, s1e0w")
+    srg_refuses(srg_arm, "tlbi(\"vmalle1\")\n", "'op' of 'tlbi' is TlbiOp, but string was given")
 end srg_maintenance_unknown_op
 
 @test("whether an operation reads a register is the operation's, and a wrong arity is refused")
@@ -741,16 +769,17 @@ srg_maintenance_arity()
     srg_refused(srg_build("tlbi(vae1is)\n", srg_arm).0,
                 "this 'tlbi' operation takes a register operand, the u64 naming the page, the ASID or " +
                 "both — tlbi(vae1is, page)", 1, 6)
-    srg_refused(srg_build("tlbi(vmalle1is, 1)\n", srg_arm).0,
-                "'tlbi(vmalle1is)' takes no register operand — write tlbi(vmalle1is)", 1, 17)
-    srg_refuses(srg_arm, "dc(civac)\n", "'dc(civac)' takes a register operand, the address — dc(civac, addr)")
-    srg_refuses(srg_arm, "ic(iallu, 0)\n", "'ic(iallu)' takes no register operand")
-    srg_refuses(srg_arm, "ic(ivau)\n", "'ic(ivau)' takes a register operand, the address")
-    srg_refuses(srg_arm, "println(at(s1e1r))\n",
-                "'at(s1e1r)' takes a register operand, the virtual address to translate — at(s1e1r, va)")
-    srg_refuses(srg_arm, "tlbi()\n", "'tlbi' takes the operation and, where the operation reads one, its " +
-                "register operand — tlbi(vmalle1is) or tlbi(vae1is, page)")
-    srg_refuses(srg_arm, "dc(civac, 0, 1)\n", "'dc' takes the operation and")
+    srg_refuses(srg_arm, "tlbi(vmalle1is, 1)\n",
+                "this 'tlbi' operation takes no register operand — tlbi(vmalle1is)")
+    srg_refuses(srg_arm, "ic(iallu, 0)\n", "this 'ic' operation takes no register operand — ic(iallu)")
+    srg_refuses(srg_arm, "ic(ivau)\n", "this 'ic' operation takes a register operand, the address — ic(ivau, addr)")
+
+    // `dc` and `at` have no one-operand overload, nor any a third argument fits: the call matches no
+    // declaration of the name, and the roster says which there are.
+    srg_refuses(srg_arm, "dc(civac)\n", "no 'sysl.dc' takes these arguments — the declarations of that name are:")
+    srg_refuses(srg_arm, "println(at(s1e1r))\n", "no 'sysl.at' takes these arguments")
+    srg_refuses(srg_arm, "tlbi()\n", "no 'sysl.tlbi' takes these arguments")
+    srg_refuses(srg_arm, "dc(civac, 0, 1)\n", "no 'sysl.dc' takes these arguments")
 end srg_maintenance_arity
 
 @test("a maintenance operand is a u64 (or, for an address, a raw pointer), and anything else is refused")
@@ -763,9 +792,9 @@ srg_maintenance_operand_type()
         flush(1)
         """, srg_arm).0,
                 "'page' of 'sysl.tlbi' is ulong, but int was given", 2, 16)
-    srg_refuses(srg_arm, "flush(p: *u8)\n    tlbi(vae1, p)\nflush(null)\n", "'tlbi(vae1)' takes a u64")
-    srg_refuses(srg_arm, "dc(civac, true)\n",
-                "'dc(civac)' takes an address, a u64 or a raw pointer, and this value is a bool")
+    srg_refuses(srg_arm, "flush(p: *u8)\n    tlbi(vae1, p)\nflush(null)\n",
+                "'page' of 'sysl.tlbi' is ulong, but *u8 was given")
+    srg_refuses(srg_arm, "dc(civac, true)\n", "no 'sysl.dc' takes these arguments")
 end srg_maintenance_operand_type
 
 @test("a maintenance operand of a narrower unsigned type is zero-extended to the u64")

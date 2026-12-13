@@ -202,11 +202,13 @@ const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Fun
             _ -> a)
     end for
 
-    // A `const` parameter with no default that the call left out is a missing argument like any
-    // other, told of the list as it was written.
-    for k in 0..<taken.len()
-        if taken[k].is_none() && !const_param_defaulted(f.decl, f.decl.tparams[k]) then
-            return read_beside_refused(cx, cx.err(span, const_param_arity(written, f.decl, args)), args)
+    // A call that does not fill the list -- a `const` parameter or an ordinary one left out, or more
+    // arguments than parameters -- is miscounted like any other call, told of the list as it was
+    // written: `write_sysreg("daif")` takes 2 arguments and was given 1, not 1 and 0.
+    val miscount = const_param_arity(written, f.decl, args)
+
+    if miscount.is_some() then
+        return read_beside_refused(cx, cx.err(span, miscount.unwrap()), args)
 
     var prefix: Buf[Expr] = buf()
     var gap: Option[usize] = None
@@ -236,22 +238,24 @@ const_param_call(cx: &Analyzer, span: Span, written: string, key: string, f: Fun
     written_generic_call_at(cx, span, written, key, prefix, rest, expected)
 end const_param_call
 
-private const_param_defaulted(d: FuncDecl, name: string) -> bool
-    for b in d.tdefaults
-        if b.name == name then return true
-
-    false
-
-// What a call that left out a `const` parameter is told: the ordinary refusal of a call that did not
-// fill its parameter list, over the parameters as the declaration wrote them.
-private const_param_arity(written: string, d: FuncDecl, args: Buf[Expr]) -> string
+// What a call that did not fill its parameter list is told, over the parameters as the declaration
+// wrote them, `const` ones in their places: the ordinary arity refusal. `None` when every parameter
+// with no default has an argument and none is left over. A rest parameter takes any number, so a
+// list ending in one is never over-filled and its own slot never empty; a name no parameter has is
+// left to the ordinary reading, which tells it.
+private const_param_arity(written: string, d: FuncDecl, args: Buf[Expr]) -> Option[string]
     val params = written_params(d)
     var slots: Buf[Option[Expr]] = buf()
     var named_seen = false
     var at: usize = 0
     var extra: usize = 0
+    var rest = false
 
-    for _ in params do slots.push(None)
+    for p in params
+        slots.push(None)
+
+        if p.rest then rest = true
+    end for
 
     for a in args
         *a.kind match
@@ -266,7 +270,16 @@ private const_param_arity(written: string, d: FuncDecl, args: Buf[Expr]) -> stri
                 at += 1
     end for
 
-    arity_refusal(s"function '$written'", params, args, slots, named_seen, extra, d.variadic)
+    var missing = false
+
+    for i in 0..<params.len()
+        if slots[i].is_none() && params[i].default.is_none() && !params[i].rest then missing = true
+
+    if rest || d.variadic then extra = 0
+
+    if !missing && extra == 0 then return None
+
+    Some(arity_refusal(s"function '$written'", params, args, slots, named_seen, extra, d.variadic))
 end const_param_arity
 
 // Whether an argument of a `const` parameter can be one: every name it reads is a constant. A bare
