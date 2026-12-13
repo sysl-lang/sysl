@@ -277,38 +277,39 @@ private lfa_keyed_elsewhere(name: string) -> bool
     m != "" && m != "sysl" && !m.starts_with("sysl.")
 end lfa_keyed_elsewhere
 
-// The module a symbol of the STANDARD module's half is under: `module_of` after a blanket
-// implementation's `bound.` and each built-in type's word (`type_show.sysl`'s `mangle`) are taken off.
-// It reads only the standard module's names, none of whose modules begins with such a word; a
-// package's may (`ptr.sysl`), which is why the compiler never reads a module back out of a symbol.
+// The module a symbol of the STANDARD module's half is under: the dotted run before the first `$` that
+// ends a module's name (not one opening a built-in's, `$tuple2`),
+// from the last `sysl` segment on. Whatever stands in front of that -- a blanket implementation's
+// `bound.` and family (`bound.call0.debug.`), a built-in type's word (`type_show.sysl`'s `mangle`:
+// `constslice.`, `arr16.`), a built-in member's name and length (`arr.debug.c16.`) -- is no module.
+// A name with no `$` is keyed under no declared module at all, and one with no `sysl` segment is
+// answered whole, which is what flags it. It reads only the standard module's names; a package's
+// module may hold any segment, which is why the compiler never reads a module back out of a symbol.
 private lfa_symbol_module(name: string) -> string
-    var rest = if name.starts_with("bound.") then name[6..<name.bytes.len] else name
+    // A `$` opening a segment is a built-in name's (`$tuple2`), not a module's end.
+    val nb = name.bytes
+    var dollar = 0usize
 
-    loop
-        val word = lfa_type_word(rest)
+    while dollar < nb.len && (nb[dollar] != u8('$') || dollar == 0 || nb[dollar - 1] == u8('.'))
+        dollar += 1
 
-        if word == 0 then return module_of(rest)
+    if dollar == nb.len then return ""
 
-        rest = rest[word..<rest.bytes.len]
+    val prefix = name[0..<dollar]
+    val b = prefix.bytes
+    var start = 0usize
+    var from: Option[usize] = None
+
+    for i in 0..b.len
+        if i == b.len || b[i] == u8('.')
+            if prefix[start..<i] == "sysl" then from = Some(start)
+
+            start = i + 1
+
+    from match
+        Some(at) -> prefix[at..<prefix.bytes.len]
+        None -> prefix
 end lfa_symbol_module
-
-// How many bytes of `name` a type constructor's word and its dot take, or 0 where it starts with none.
-private lfa_type_word(name: string) -> usize
-    for word in ["constslice.", "slice.", "constnnptr.", "nnptr.", "constptr.", "ptr.", "sync.", "ref.", "weak.",
-                 "volatile."]
-        if name.starts_with(word) then return word.bytes.len
-
-    // `arr<n>.` and `vec<n>.`: an array's or a vector's length, in digits.
-    if !name.starts_with("arr") && !name.starts_with("vec") then return 0
-
-    val b = name.bytes
-    var i = 3usize
-
-    while i < b.len && b[i] >= u8('0') && b[i] <= u8('9')
-        i += 1
-
-    if i > 3 && i < b.len && b[i] == u8('.') then i + 1 else 0
-end lfa_type_word
 
 @test("a standard module symbol is read as its module through a blanket word and a built-in type's")
 lfa_a_std_symbol_reads_as_its_module()
@@ -318,6 +319,18 @@ lfa_a_std_symbol_reads_as_its_module()
     assert_eq(lfa_symbol_module("slice.sysl.buf$Buf.int.first"), "sysl.buf")
     assert_eq(lfa_symbol_module("constnnptr.ref.weak.sysl$Node.next"), "sysl")
     assert_eq(lfa_symbol_module("arr16.vec4.sysl$Lane.sum"), "sysl")
+    // A built-in array's member, keyed by member and length, over a library type and over none.
+    assert_eq(lfa_symbol_module("arr.debug.c16.sysl.codec$Step"), "sysl.codec")
+    assert_eq(lfa_symbol_module("vec.sum.c4.sysl$Lane"), "sysl")
+    assert_eq(lfa_symbol_module("arr.eq.c16.byte"), "")
+    // A blanket implementation over a family, its member, and a library type among its arguments.
+    assert_eq(lfa_symbol_module("bound.call0.debug.ref.sysl$Fn1.sysl.time$Instant.sysl.time$Offset"), "sysl")
+    // A built-in tuple's `$` is no module's, alone and before a library type.
+    assert_eq(lfa_symbol_module("constslice.debug.$tuple2.string.string"), "")
+    assert_eq(lfa_symbol_module("constslice.debug.$tuple2.sysl.time$Instant.int"), "sysl.time")
+    // And a key under another module is answered as that module, which is what the check flags.
+    assert_eq(lfa_symbol_module("geom$Point.area"), "geom")
+    assert_eq(lfa_symbol_module("slice.geom$Point.first"), "slice.geom")
     // Over no declared type, and a C function: no module at all.
     assert_eq(lfa_symbol_module("constslice.int.contains"), "")
     assert_eq(lfa_symbol_module("sysl_stdout_write"), "")

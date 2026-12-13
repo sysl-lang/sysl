@@ -154,8 +154,11 @@ n is 42, and twice that is 84
 a\nb
 ```
 
-`s"…"` inserts `$name` or `${ expression }`, each rendered by `to_string`, so `s"a${e}b"` is exactly
-`"a" + e.to_string() + "b"`; interpolation does not introduce a new kind of value. `f"…"` adds one thing:
+`s"…"` inserts `$name` or `${ expression }`, each rendered as `println` renders it, so for a value with
+a `Display` `s"a${e}b"` is exactly `"a" + e.to_string() + "b"`; interpolation does not introduce a new
+kind of value. A raw pointer in a hole shows its address and is never followed, while `p.to_string()`,
+a member call, reaches what it points at
+([the reference](/reference/strings/#interpolation)). `f"…"` adds one thing:
 a hole may be followed by a printf-style specifier for width, precision and justification, checked
 against the value's type at compile time. `raw"…"` treats a backslash as an ordinary character.
 

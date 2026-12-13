@@ -20,7 +20,7 @@ name, and each says in its own header why it is not part of this one.
 
 ## Index
 
-[`e`](#e) [`ln10`](#ln10) [`ln2`](#ln2) [`pi`](#pi) [`sqrt2`](#sqrt2) [`tau`](#tau) [`approx_eq`](#approx_eq) [`approx_eq_rel`](#approx_eq_rel) [`assert_approx_eq`](#assert_approx_eq) [`assert_approx_eq_rel`](#assert_approx_eq_rel) [`checked_add`](#checked_add) [`checked_mul`](#checked_mul) [`checked_sub`](#checked_sub) [`clamp`](#clamp) [`div_floor`](#div_floor) [`divmod`](#divmod) [`erf`](#erf) [`erf`](#erf-1) [`erfc`](#erfc) [`erfc`](#erfc-1) [`gcd`](#gcd) [`ilogb`](#ilogb) [`ilogb`](#ilogb-1) [`infinity`](#infinity) [`is_power_of_two`](#is_power_of_two) [`j0`](#j0) [`j0`](#j0-1) [`j1`](#j1) [`j1`](#j1-1) [`jn`](#jn) [`jn`](#jn-1) [`lcm`](#lcm) [`lgamma`](#lgamma) [`lgamma`](#lgamma-1) [`lgamma_sign`](#lgamma_sign) [`lgamma_sign`](#lgamma_sign-1) [`max`](#max) [`min`](#min) [`mod_floor`](#mod_floor) [`nan`](#nan) [`next_power_of_two`](#next_power_of_two) [`nextafter`](#nextafter) [`nextafter`](#nextafter-1) [`nextafter`](#nextafter-2) [`overflowing_add`](#overflowing_add) [`overflowing_mul`](#overflowing_mul) [`overflowing_sub`](#overflowing_sub) [`pow`](#pow) [`scalbln`](#scalbln) [`scalbln`](#scalbln-1) [`tgamma`](#tgamma) [`tgamma`](#tgamma-1) [`ulp`](#ulp) [`ulp`](#ulp-1) [`ulp`](#ulp-2) [`y0`](#y0) [`y0`](#y0-1) [`y1`](#y1) [`y1`](#y1-1) [`yn`](#yn) [`yn`](#yn-1) [`Bits`](#bits) [`ByteOrder`](#byteorder) [`Float`](#float) [`Magnitude`](#magnitude) [`MinMax`](#minmax) [`MulAdd`](#muladd) [`Signed`](#signed) [`VectorFloat`](#vectorfloat) [Float for bf16](#float-for-bf16) [Float for f16](#float-for-f16) [Float for f32](#float-for-f32) [Float for real](#float-for-real) [Magnitude for f32](#magnitude-for-f32) [Magnitude for real](#magnitude-for-real) [Magnitude for T](#magnitude-for-t) [MinMax for T](#minmax-for-t) [MulAdd for f32](#muladd-for-f32) [MulAdd for real](#muladd-for-real) [VectorFloat for <N>f32](#vectorfloat-for-nf32) [VectorFloat for <N>f64](#vectorfloat-for-nf64)
+[`e`](#e) [`ln2`](#ln2) [`ln10`](#ln10) [`pi`](#pi) [`sqrt2`](#sqrt2) [`tau`](#tau) [`approx_eq`](#approx_eq) [`approx_eq_rel`](#approx_eq_rel) [`assert_approx_eq`](#assert_approx_eq) [`assert_approx_eq_rel`](#assert_approx_eq_rel) [`checked_add`](#checked_add) [`checked_mul`](#checked_mul) [`checked_sub`](#checked_sub) [`clamp`](#clamp) [`div_floor`](#div_floor) [`divmod`](#divmod) [`erf`](#erf) [`erf`](#erf-1) [`erfc`](#erfc) [`erfc`](#erfc-1) [`gcd`](#gcd) [`ilogb`](#ilogb) [`ilogb`](#ilogb-1) [`infinity`](#infinity) [`is_power_of_two`](#is_power_of_two) [`j0`](#j0) [`j0`](#j0-1) [`j1`](#j1) [`j1`](#j1-1) [`jn`](#jn) [`jn`](#jn-1) [`lcm`](#lcm) [`lgamma`](#lgamma) [`lgamma`](#lgamma-1) [`lgamma_sign`](#lgamma_sign) [`lgamma_sign`](#lgamma_sign-1) [`max`](#max) [`min`](#min) [`mod_floor`](#mod_floor) [`nan`](#nan) [`next_power_of_two`](#next_power_of_two) [`nextafter`](#nextafter) [`nextafter`](#nextafter-1) [`nextafter`](#nextafter-2) [`overflowing_add`](#overflowing_add) [`overflowing_mul`](#overflowing_mul) [`overflowing_sub`](#overflowing_sub) [`pow`](#pow) [`scalbln`](#scalbln) [`scalbln`](#scalbln-1) [`tgamma`](#tgamma) [`tgamma`](#tgamma-1) [`ulp`](#ulp) [`ulp`](#ulp-1) [`ulp`](#ulp-2) [`y0`](#y0) [`y0`](#y0-1) [`y1`](#y1) [`y1`](#y1-1) [`yn`](#yn) [`yn`](#yn-1) [`Bits`](#bits) [`ByteOrder`](#byteorder) [`Float`](#float) [`Magnitude`](#magnitude) [`MinMax`](#minmax) [`MulAdd`](#muladd) [`Signed`](#signed) [`VectorFloat`](#vectorfloat) [Float for bf16](#float-for-bf16) [Float for f16](#float-for-f16) [Float for f32](#float-for-f32) [Float for real](#float-for-real) [Magnitude for f32](#magnitude-for-f32) [Magnitude for real](#magnitude-for-real) [Magnitude for T](#magnitude-for-t) [MinMax for T](#minmax-for-t) [MulAdd for f32](#muladd-for-f32) [MulAdd for real](#muladd-for-real) [VectorFloat for <N>f32](#vectorfloat-for-nf32) [VectorFloat for <N>f64](#vectorfloat-for-nf64)
 
 ## Constants
 
@@ -32,16 +32,13 @@ const e: real = 2.718281828459045
 
 The base of the natural logarithm.
 
+### `ln2`
+
 ### `ln10`
 
 ```sysl
-const ln10: real = 2.302585092994046
-```
-
-### `ln2`
-
-```sysl
 const ln2: real = 0.6931471805599453
+const ln10: real = 2.302585092994046
 ```
 
 The natural logarithms of the two bases the other logarithms use, which are what a change of base
@@ -731,15 +728,11 @@ questions are a trait of their own, whose membership is the widths that have an 
 | Member | Signature | Description |
 |---|---|---|
 | `width` | `width() -> u32` | How many bits the type has, asked of the **type** rather than of a value: `u32.width()` is `32`, and `T.width()` inside a `[T: Bits]` body is the width the body was instantiated at. |
-| `count_ones` | `count_ones(self) -> u32` | How many bits are set, and how many are clear. |
-| `count_zeros` | `count_zeros(self) -> u32` |  |
-| `leading_zeros` | `leading_zeros(self) -> u32` | How many bits above the highest one, and below the lowest one. |
-| `trailing_zeros` | `trailing_zeros(self) -> u32` |  |
-| `leading_ones` | `leading_ones(self) -> u32` | The same two counted over set bits instead, so that `-1` answers the width and `0` answers nothing -- the mirror of the pair above, and what a run of ones at either end is measured by. |
-| `trailing_ones` | `trailing_ones(self) -> u32` |  |
+| `count_ones`, `count_zeros` | `count_ones(self) -> u32` `count_zeros(self) -> u32` | How many bits are set, and how many are clear. |
+| `leading_zeros`, `trailing_zeros` | `leading_zeros(self) -> u32` `trailing_zeros(self) -> u32` | How many bits above the highest one, and below the lowest one. |
+| `leading_ones`, `trailing_ones` | `leading_ones(self) -> u32` `trailing_ones(self) -> u32` | The same two counted over set bits instead, so that `-1` answers the width and `0` answers nothing -- the mirror of the pair above, and what a run of ones at either end is measured by. |
 | `reverse_bits` | `reverse_bits(self) -> Self` | The bits in the opposite order: the lowest becomes the highest. |
-| `rotate_left` | `rotate_left(self, n: u32) -> Self` | Rotate: the bits shifted off one end arrive at the other. |
-| `rotate_right` | `rotate_right(self, n: u32) -> Self` |  |
+| `rotate_left`, `rotate_right` | `rotate_left(self, n: u32) -> Self` `rotate_right(self, n: u32) -> Self` | Rotate: the bits shifted off one end arrive at the other. |
 
 ### `ByteOrder`
 
@@ -775,10 +768,8 @@ is not in a struct, or a struct whose fields disagree.
 | Member | Signature | Description |
 |---|---|---|
 | `swap_bytes` | `swap_bytes(self) -> Self` | The bytes in the opposite order: `0x1234u16.swap_bytes()` is `0x3412`. |
-| `to_be` | `to_be(self) -> Self` | This value as the bytes a big-endian reader expects to find, and back again. |
-| `from_be` | `from_be(self) -> Self` |  |
-| `to_le` | `to_le(self) -> Self` | This value as the bytes a little-endian reader expects to find, and back again. |
-| `from_le` | `from_le(self) -> Self` |  |
+| `to_be`, `from_be` | `to_be(self) -> Self` `from_be(self) -> Self` | This value as the bytes a big-endian reader expects to find, and back again. |
+| `to_le`, `from_le` | `to_le(self) -> Self` `from_le(self) -> Self` | This value as the bytes a little-endian reader expects to find, and back again. |
 
 ### `Float`
 
@@ -876,55 +867,26 @@ conversions, whose factor is pi over 180.
 
 | Member | Signature | Description |
 |---|---|---|
-| `max_value` | `max_value() -> Self` | The largest finite value, and the smallest step above one. |
-| `epsilon` | `epsilon() -> Self` |  |
-| `infinity` | `infinity() -> Self` | The two values no literal spells. |
-| `nan` | `nan() -> Self` |  |
+| `max_value`, `epsilon` | `max_value() -> Self` `epsilon() -> Self` | The largest finite value, and the smallest step above one. |
+| `infinity`, `nan` | `infinity() -> Self` `nan() -> Self` | The two values no literal spells. |
 | `pi` | `pi() -> Self` | The ratio of a circle's circumference to its diameter, at this width. |
-| `sqrt` | `sqrt(self) -> Self` | Roots. |
-| `cbrt` | `cbrt(self) -> Self` |  |
-| `exp` | `exp(self) -> Self` | Exponentials and their inverses. |
-| `exp2` | `exp2(self) -> Self` |  |
-| `ln` | `ln(self) -> Self` |  |
-| `log2` | `log2(self) -> Self` |  |
-| `expm1` | `expm1(self) -> Self` | The two that stay accurate near zero. |
-| `ln1p` | `ln1p(self) -> Self` |  |
-| `log10` | `log10(self) -> Self` |  |
-| `pow` | `pow(self, exponent: Self) -> Self` | Raising to an arbitrary power, and the length of a two-dimensional vector. |
-| `hypot` | `hypot(self, other: Self) -> Self` |  |
-| `sin` | `sin(self) -> Self` | Circular trigonometry, in radians. |
-| `cos` | `cos(self) -> Self` |  |
-| `tan` | `tan(self) -> Self` |  |
-| `asin` | `asin(self) -> Self` |  |
-| `acos` | `acos(self) -> Self` |  |
-| `atan` | `atan(self) -> Self` |  |
-| `atan2` | `atan2(self, x: Self) -> Self` |  |
-| `sinh` | `sinh(self) -> Self` | Hyperbolic trigonometry, and its inverses. |
-| `cosh` | `cosh(self) -> Self` |  |
-| `tanh` | `tanh(self) -> Self` |  |
-| `asinh` | `asinh(self) -> Self` |  |
-| `acosh` | `acosh(self) -> Self` |  |
-| `atanh` | `atanh(self) -> Self` |  |
-| `floor` | `floor(self) -> Self` | Rounding to an integral value. |
-| `ceil` | `ceil(self) -> Self` |  |
-| `round` | `round(self) -> Self` |  |
-| `trunc` | `trunc(self) -> Self` |  |
+| `sqrt`, `cbrt` | `sqrt(self) -> Self` `cbrt(self) -> Self` | Roots. |
+| `exp`, `exp2`, `ln`, `log2` | `exp(self) -> Self` `exp2(self) -> Self` `ln(self) -> Self` `log2(self) -> Self` | Exponentials and their inverses. |
+| `expm1`, `ln1p`, `log10` | `expm1(self) -> Self` `ln1p(self) -> Self` `log10(self) -> Self` | The two that stay accurate near zero. |
+| `pow`, `hypot` | `pow(self, exponent: Self) -> Self` `hypot(self, other: Self) -> Self` | Raising to an arbitrary power, and the length of a two-dimensional vector. |
+| `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2` | `sin(self) -> Self` `cos(self) -> Self` `tan(self) -> Self` `asin(self) -> Self` `acos(self) -> Self` `atan(self) -> Self` `atan2(self, x: Self) -> Self` | Circular trigonometry, in radians. |
+| `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh` | `sinh(self) -> Self` `cosh(self) -> Self` `tanh(self) -> Self` `asinh(self) -> Self` `acosh(self) -> Self` `atanh(self) -> Self` | Hyperbolic trigonometry, and its inverses. |
+| `floor`, `ceil`, `round`, `trunc` | `floor(self) -> Self` `ceil(self) -> Self` `round(self) -> Self` `trunc(self) -> Self` | Rounding to an integral value. |
 | `round_even` | `round_even(self) -> Self` | The nearest integral value, a half going to the even neighbour (`2.5` is `2`, `3.5` is `4`, `-0.5` is `-0`), in any rounding mode and without raising inexact. |
-| `nearbyint` | `nearbyint(self) -> Self` | The nearest integral value **in the rounding mode in force** (`sysl.fenv`), which is what C's `nearbyint` and `rint` are and what an Arm `vrintr` and `vrintx` compute. |
-| `rint` | `rint(self) -> Self` |  |
-| `max_num` | `max_num(self, other: Self) -> Self` | The larger and the smaller of two, IEEE 754-2008's maxNum and minNum: **a NaN loses to a number**, so `nan.max_num(1.0)` and `1.0.max_num(nan)` are both `1.0`, and only two NaNs answer a NaN. |
-| `min_num` | `min_num(self, other: Self) -> Self` |  |
-| `max` | `max(self, other: Self) -> Self` | The larger and the smaller of two as a method, with `max_num`'s and `min_num`'s answers: **a NaN loses to a number**, so `nan.max(1.0)` and `1.0.max(nan)` are both `1.0`, and only two NaNs answer a NaN. |
-| `min` | `min(self, other: Self) -> Self` |  |
+| `nearbyint`, `rint` | `nearbyint(self) -> Self` `rint(self) -> Self` | The nearest integral value **in the rounding mode in force** (`sysl.fenv`), which is what C's `nearbyint` and `rint` are and what an Arm `vrintr` and `vrintx` compute. |
+| `max_num`, `min_num` | `max_num(self, other: Self) -> Self` `min_num(self, other: Self) -> Self` | The larger and the smaller of two, IEEE 754-2008's maxNum and minNum: **a NaN loses to a number**, so `nan.max_num(1.0)` and `1.0.max_num(nan)` are both `1.0`, and only two NaNs answer a NaN. |
+| `max`, `min` | `max(self, other: Self) -> Self` `min(self, other: Self) -> Self` | The larger and the smaller of two as a method, with `max_num`'s and `min_num`'s answers: **a NaN loses to a number**, so `nan.max(1.0)` and `1.0.max(nan)` are both `1.0`, and only two NaNs answer a NaN. |
 | `clamp` | `clamp(self, lo: Self, hi: Self) -> Self` | The receiver held to `lo ..= hi`, inclusive at both ends. |
-| `maximum` | `maximum(self, other: Self) -> Self` | The larger and the smaller of two, IEEE 754-2019's maximum and minimum: **a NaN wins**, so `nan.maximum(1.0)` and `1.0.maximum(nan)` are both a NaN, and `-0.0` orders below `0.0` -- `(-0.0).maximum(0.0)` is `0.0` and `(-0.0).minimum(0.0)` is `-0.0`, whichever way round. |
-| `minimum` | `minimum(self, other: Self) -> Self` |  |
+| `maximum`, `minimum` | `maximum(self, other: Self) -> Self` `minimum(self, other: Self) -> Self` | The larger and the smaller of two, IEEE 754-2019's maximum and minimum: **a NaN wins**, so `nan.maximum(1.0)` and `1.0.maximum(nan)` are both a NaN, and `-0.0` orders below `0.0` -- `(-0.0).maximum(0.0)` is `0.0` and `(-0.0).minimum(0.0)` is `-0.0`, whichever way round. |
 | `total_lt` | `total_lt(self, other: Self) -> bool` | Whether the receiver comes before `other` in IEEE 754's **total order** (`totalOrder`), the order Rust's `f64::total_cmp` gives: negative NaNs, minus infinity, the negative numbers, `-0.0`, `0.0`, the positive numbers, infinity, positive NaNs. |
 | `fmod` | `fmod(self, divisor: Self) -> Self` | The remainder of a division that truncates, keeping the sign of the receiver. |
-| `abs` | `abs(self) -> Self` | Sign, taken two ways because the two answer differently at the edges. |
-| `copysign` | `copysign(self, sign: Self) -> Self` |  |
-| `to_radians` | `to_radians(self) -> Self` | Degrees are what a person writes down and radians are what the functions above take, so the conversion belongs beside them rather than in each program that reads an angle from a file. |
-| `to_degrees` | `to_degrees(self) -> Self` |  |
+| `abs`, `copysign` | `abs(self) -> Self` `copysign(self, sign: Self) -> Self` | Sign, taken two ways because the two answer differently at the edges. |
+| `to_radians`, `to_degrees` | `to_radians(self) -> Self` `to_degrees(self) -> Self` | Degrees are what a person writes down and radians are what the functions above take, so the conversion belongs beside them rather than in each program that reads an angle from a file. |
 | `signum` | `signum(self) -> Self` | The third reading of a sign, and the one that is arithmetic rather than a bit. |
 | `recip` | `recip(self) -> Self` | One over the receiver, which is worth a name because a loop that divides by the same value repeatedly should multiply by this instead. |
 | `is_infinite` | `is_infinite(self) -> bool` | Whether the receiver is one of the two infinities. |
@@ -994,8 +956,7 @@ surely as `int` -- with the result always the receiver's own type, never a widen
 
 | Member | Signature | Description |
 |---|---|---|
-| `max` | `max(self, other: Self) -> Self` | The larger and the smaller of two, and the receiver when they are equal. |
-| `min` | `min(self, other: Self) -> Self` |  |
+| `max`, `min` | `max(self, other: Self) -> Self` `min(self, other: Self) -> Self` | The larger and the smaller of two, and the receiver when they are equal. |
 | `clamp` | `clamp(self, lo: Self, hi: Self) -> Self` | The receiver held to `lo ..= hi`, inclusive at both ends. |
 
 ### `MulAdd`

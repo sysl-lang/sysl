@@ -161,6 +161,10 @@ unspecified rather than wrong in some particular way.
 const binary_search_by[T](xs: []const T, x: T, lt: (T, T) -> bool) -> (bool, usize)
 ```
 
+`binary_search` under the order `lt`, which must be the order the slice is sorted by: whether
+an element neither below nor above `x` is present, and the index of the first such element or of
+where `x` would be inserted.
+
 ### `binary_search_by_key`
 
 ```sysl
@@ -401,6 +405,9 @@ postcondition, which is what the tests assert against.
 ```sysl
 const is_sorted_by[T](xs: []const T, lt: (T, T) -> bool) -> bool
 ```
+
+`is_sorted` under the order `lt`: true when no element is `lt` the one before it, so a run of
+equal elements counts as in order. An empty slice and a slice of one are sorted.
 
 ### `is_sorted_by_key`
 
@@ -652,6 +659,9 @@ caller who cares wants `sort_stable`, which says so in its name.
 const sort_by[T](xs: []T, lt: (T, T) -> bool)
 ```
 
+`sort` under the order `lt`, which must be a strict weak order (`lt(a, a)` false): in place, using
+no extra storage, with the same O(n log n) worst case and the same freedom over equal elements.
+
 ### `sort_by_key`
 
 ```sysl
@@ -683,6 +693,9 @@ O(log n) frames for the same result.
 ```sysl
 const sort_stable_by[T](xs: []T, scratch: []T, lt: (T, T) -> bool) -> bool
 ```
+
+`sort_stable` under the order `lt`: elements neither of which is `lt` the other keep the order
+they were given. Answers false, leaving `xs` untouched, when `scratch` is shorter than `xs`.
 
 ### `sort_stable_by_key`
 

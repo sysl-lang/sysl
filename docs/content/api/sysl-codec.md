@@ -331,18 +331,7 @@ fault is the one kept.
 
 | Member | Signature | Description |
 |---|---|---|
-| `none` | `none(*self)` | The format's null: `None`, and `unit`. |
-| `bool` | `bool(*self, v: bool)` |  |
-| `int` | `int(*self, v: i128)` |  |
-| `real` | `real(*self, v: real)` |  |
-| `str` | `str(*self, v: string)` |  |
-| `begin_seq` | `begin_seq(*self, n: usize)` |  |
-| `item` | `item(*self)` |  |
-| `end_seq` | `end_seq(*self)` |  |
-| `begin_struct` | `begin_struct(*self, name: string, n: usize)` |  |
-| `field` | `field(*self, key: string)` |  |
-| `end_struct` | `end_struct(*self)` |  |
-| `fail` | `fail(*self, fault: Fault)` |  |
+| `none`, `bool`, `int`, `real`, `str`, `begin_seq`, `item`, `end_seq`, `begin_struct`, `field`, `end_struct`, `fail` | `none(*self)` `bool(*self, v: bool)` `int(*self, v: i128)` `real(*self, v: real)` `str(*self, v: string)` `begin_seq(*self, n: usize)` `item(*self)` `end_seq(*self)` `begin_struct(*self, name: string, n: usize)` `field(*self, key: string)` `end_struct(*self)` `fail(*self, fault: Fault)` | The format's null: `None`, and `unit`. |
 
 ## Implementations
 

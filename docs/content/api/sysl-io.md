@@ -70,6 +70,8 @@ what was asked for.
 bytes_writer() -> BytesWriter
 ```
 
+An empty `BytesWriter`, with no byte storage until the first byte is written.
+
 ### `console_lines`
 
 ```sysl
@@ -87,6 +89,9 @@ the thing a caller actually knows.
 ```sysl
 fd_reader(fd: int) -> FdReader
 ```
+
+A reader over descriptor `fd`. A read that fails marks the reader (`failed` becomes `true`) and
+answers empty, the same answer end of input gives; a request for no bytes reads nothing.
 
 ### `find_byte`
 
@@ -131,6 +136,9 @@ A cursor over a file or a pipe: `\n` ends a line, and a trailing `\r` is trimmed
 ```sysl
 lines_ending(r: *Reader, ending: LineEnding) -> Lines
 ```
+
+A line cursor over `r` with the line ending named: `lines` is this with `Lf` and `console_lines`
+with `CrOrLf`. It buffers a 4096-byte chunk of the input.
 
 ### `read_all`
 
@@ -196,6 +204,9 @@ decide which of the bytes to believe.
 slice_at(b: []u8) -> SliceAt
 ```
 
+A store over `b` with no limit on how much one call handles: it reads and writes as much as the
+request and the slice allow.
+
 ### `slice_at_most`
 
 ```sysl
@@ -209,6 +220,9 @@ A store over `b` that reads and writes **at most `most` bytes per call**.
 ```sysl
 stdin() -> FdReader
 ```
+
+A reader over descriptor 0, standard input. Each call makes a fresh reader, so its `failed` flag starts
+clear; the reader buffers nothing itself (`lines` does).
 
 ### `write_all_at`
 
@@ -256,7 +270,7 @@ for a slice and needs no special mention beyond this one.
 
 | Member | Signature | Description |
 |---|---|---|
-| `remaining` | `remaining(self) -> usize` |  |
+| `remaining` | `remaining(self) -> usize` | How many bytes are left to read: the length of the bytes minus the position. |
 
 ### `BytesWriter`
 
@@ -275,8 +289,8 @@ bytes is the thing under suspicion.
 | Member | Signature | Description |
 |---|---|---|
 | `view` | `view(self) -> []const u8` | Everything written so far. |
-| `len` | `len(self) -> usize` |  |
-| `is_empty` | `is_empty(self) -> bool` |  |
+| `len` | `len(self) -> usize` | How many bytes have been written so far. |
+| `is_empty` | `is_empty(self) -> bool` | Whether nothing has been written yet (or since the last `clear`). |
 | `clear` | `clear(*self)` | Forget what was written, keeping the storage -- so a loop that measures one rendering after another allocates once. |
 
 ### `FdReader`
@@ -349,8 +363,8 @@ caller wanting to read again past the end gets `None` every time rather than a s
 | `line_end` | `line_end(self, b: []const u8) -> Option[usize]` | Where the next line ends in `b`, which is the whole of what the policy decides. |
 | `getline` | `getline(*self) -> Option[string]` | The next line, or nothing once the input has ended -- **or once a line was not text.** A line that is not UTF-8 ends the cursor for good rather than stopping the program: `getline` answers `None` there and on every call after, and `error()` says which byte of that line it was. |
 | `try_getline` | `try_getline(*self) -> Option[Result[string, Utf8Error]]` | The whole of the line-finding, so that the two forms cannot come to disagree about where a line ends. |
-| `held_line` | `held_line(*self) -> Result[string, Utf8Error]` |  |
-| `refill` | `refill(*self)` |  |
+| `held_line` | `held_line(*self) -> Result[string, Utf8Error]` | The line gathered across reads, decoded by `line_text` and then forgotten, so the next line starts empty. |
+| `refill` | `refill(*self)` | Read the next chunk from the source; an empty read marks the input as finished. |
 
 ### `MemoryError`
 

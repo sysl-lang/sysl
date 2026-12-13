@@ -1,0 +1,737 @@
+/** What an `f"…"` hole's computed width or precision comes to — `${x}%.${n}f`, `${s}%${w}s` — and
+ * what an integer under a specifier renders as — `${n}%08x`.
+ *
+ * A program does not call these; the compiler does, at a specifier whose width or precision is a
+ * hole of its own, and at every integer conversion. They read a count the way C's `*` does, which is
+ * the one rule both halves of a specifier follow: a value C formats is handed the count, and a type
+ * rendering itself through `Display` is handed the `FormatSpec` the same count makes.
+ */
+
+module sysl
+
+import sysl.raw.str_cast
+
+/** An integer rendered through a printf specifier; `sysl.fmt.format_int` says how. */
+private[sysl] format_int(n: i128, bits: int, spec: string, width: int, precision: int) -> string
+    val f = int_field(spec, width, precision)
+    val base = int_base(f.conv)
+    val negative = int_signed(f.conv) && n < 0
+    val mag = magnitude(n, bits, negative)
+
+    // The digits, written from the end of room for the longest: a hundred and twenty-eight binary ones.
+    var digits: [128]u8 = [0; 128]
+    var at: usize = 128
+    var rest = mag
+
+    if !(mag == 0 && f.prec == 0)
+        loop
+            // Base ten divides; the others shift and mask, so no 128-bit division is called.
+            val shift = if base == 16 then 4 else if base == 8 then 3 else 1
+            val next = if base == 10 then tenth(rest) else rest >> shift
+            val d = if base == 10 then u8(rest - next * 10) else u8(rest - (next << shift))
+            val ten = if f.conv == u8('X') then u8('A') else u8('a')
+
+            at -= 1
+            digits[at] = if d < 10 then u8('0') + d else ten + d - 10
+            rest = next
+
+            if rest == 0 then break
+    end if
+
+    int_laid(f, negative, mag != 0, digits[at..])
+end format_int
+
+/** `format_int` for an integer wider than 128 bits; `sysl.fmt.format_int_wide` says how. */
+private[sysl] format_int_wide[T: Integer](n: T, spec: string, width: int, precision: int) -> string =
+    wide_rendered(T::Base(n), spec, width, precision)
+
+// `format_int_wide` at a type that is its own base, so the limb arithmetic and `T::Max` are the
+// width's and not a subtype's range.
+private wide_rendered[T: Integer](n: T, spec: string, width: int, precision: int) -> string
+    var limbs: [sizeof(T) / 4 + 2]u32
+    var digits: [sizeof(T) * 8 + 16]u8
+    val f = int_field(spec, width, precision)
+    val zero: T = 0
+    val negative = int_signed(f.conv) && n < zero
+    var count = limbs_of(n, limbs[..])
+
+    if n < zero && !negative
+        val top = limbs_of(T::Max, limbs[..])
+        val bits = (top - 1) * 32 + bits_of(limbs[top - 1]) + 1
+
+        count = complement(limbs[..], limbs_of(n, limbs[..]), bits)
+    end if
+
+    val at = limb_digits(limbs[0..<count], f, digits[..])
+
+    int_laid(f, negative, count != 0, digits[at..])
+end wide_rendered
+
+// An integer specifier's flags, width and precision. A negative width left-justifies at its
+// magnitude and a negative precision is as though none was written, which is `-1` here.
+private struct IntField
+    conv: u8
+    width: int
+    prec: int
+    left: bool
+    plus: bool
+    space: bool
+    zero: bool
+    alt: bool
+
+private int_field(spec: string, width: int, precision: int) -> IntField
+    val b = spec.bytes
+    val last = b.len - 1
+    var f = IntField(b[last], 0, -1, false, false, false, false, false)
+    var i: usize = 1
+
+    while i < last && is_flag(b[i])
+        if b[i] == u8('-') then f.left = true
+        if b[i] == u8('+') then f.plus = true
+        if b[i] == u8(' ') then f.space = true
+        if b[i] == u8('0') then f.zero = true
+        if b[i] == u8('#') then f.alt = true
+
+        i += 1
+
+    if i < last && b[i] == u8('*')
+        f.width = width
+        i += 1
+    else
+        while i < last && is_digit(b[i])
+            f.width = f.width * 10 + int(b[i] - u8('0'))
+            i += 1
+    end if
+
+    if f.width < 0
+        f.left = true
+        f.width = -f.width
+    end if
+
+    if i < last && b[i] == u8('.')
+        i += 1
+
+        if i < last && b[i] == u8('*')
+            f.prec = if precision < 0 then -1 else precision
+        else
+            f.prec = 0
+
+            while i < last && is_digit(b[i])
+                f.prec = f.prec * 10 + int(b[i] - u8('0'))
+                i += 1
+        end if
+    end if
+
+    f
+end int_field
+
+private int_signed(conv: u8) -> bool = conv == u8('d') || conv == u8('i')
+
+private int_base(conv: u8) -> u32 =
+    if conv == u8('o') then 8
+    else if conv == u8('x') || conv == u8('X') then 16
+    else if conv == u8('b') then 2
+    else 10
+
+// The field around an integer's digits: the sign and the base's prefix, the zeros a precision or a
+// `0` flag asks for, and the padding to the width. `digits` is the magnitude's, empty for a zero
+// under a precision of zero, and `nonzero` says whether the magnitude is.
+private int_laid(f: IntField, negative: bool, nonzero: bool, digits: []const u8) -> string
+    val base = int_base(f.conv)
+    val count = int(digits.len)
+    var zeros = if f.prec > count then f.prec - count else 0
+
+    if f.alt && base == 8 && zeros == 0 && (count == 0 || digits[0] != u8('0')) then zeros = 1
+
+    // The sign and the base's prefix, which zeros pad after and spaces pad before.
+    var head: [3]u8 = [0; 3]
+    var h: usize = 0
+
+    if negative || (int_signed(f.conv) && (f.plus || f.space))
+        head[0] = if negative then u8('-') else if f.plus then u8('+') else u8(' ')
+        h = 1
+    end if
+
+    if f.alt && nonzero && (base == 16 || base == 2)
+        head[h] = u8('0')
+        head[h + 1] = if base == 2 then u8('b') else f.conv
+        h += 2
+    end if
+
+    val body = int(h) + zeros + count
+    var pad = if f.width > body then f.width - body else 0
+
+    if f.zero && !f.left && f.prec < 0
+        zeros += pad
+        pad = 0
+    end if
+
+    val field = str_cast(head[0..<h]) + run_of("0", zeros) + str_cast(digits)
+
+    if f.left then field + run_of(" ", pad) else run_of(" ", pad) + field
+end int_laid
+
+// The magnitude of `n` as 32-bit limbs, least significant first, and how many of them there are:
+// none for zero. The sign stays on until the last moment, as `Display` for an integer keeps it, so
+// the most negative value of a width needs no wider type to negate into.
+private limbs_of[T: Integer](n: T, limbs: []u32) -> usize
+    val zero: T = 0
+    val two: T = 2
+    var base: T = 1
+
+    for _ in 0..<32
+        base = base * two
+
+    val neg = n < zero
+    var rest = n
+    var count: usize = 0
+
+    while rest != zero
+        val q = rest / base
+        val r = rest - q * base
+
+        limbs[count] = if neg then u32(zero - r) else u32(r)
+        count += 1
+        rest = q
+
+    count
+end limbs_of
+
+// The two's complement, at `bits` bits, of the magnitude in the first `count` limbs: what an
+// unsigned conversion reads a negative value as. Answers how many limbs the result takes.
+private complement(limbs: []u32, count: usize, bits: usize) -> usize
+    val words = (bits + 31) / 32
+    var carry: u64 = 1
+
+    for k in 0..<words
+        val limb = if k < count then limbs[k] else 0
+        val sum = u64(0xffffffff - limb) + carry
+
+        limbs[k] = u32(sum & 0xffffffff)
+        carry = sum >> 32
+
+    if bits % 32 != 0 then limbs[words - 1] = limbs[words - 1] & ((u32(1) << (bits % 32)) - 1)
+
+    var left = words
+
+    while left > 0 && limbs[left - 1] == 0
+        left -= 1
+
+    left
+end complement
+
+// The digits of the magnitude in `limbs` under `f`'s conversion, written to the end of `digits`;
+// answers where they start. A zero is one `0`, or nothing under a precision of zero. Base ten
+// divides the limbs by 10^9 in place, nine digits a pass; the other bases read the bits.
+private limb_digits(limbs: []u32, f: IntField, digits: []u8) -> usize
+    var at = digits.len
+
+    if limbs.len == 0
+        if f.prec != 0
+            at -= 1
+            digits[at] = u8('0')
+        end if
+
+        return at
+    end if
+
+    val base = int_base(f.conv)
+
+    if base == 10
+        var left = limbs.len
+
+        while left > 0
+            var r: u64 = 0
+            var k = left
+
+            while k > 0
+                k -= 1
+
+                val cur = (r << 32) | u64(limbs[k])
+
+                limbs[k] = u32(cur / 1000000000)
+                r = cur % 1000000000
+
+            while left > 0 && limbs[left - 1] == 0
+                left -= 1
+
+            // Every pass but the last one writes all nine of its digits, zeros included.
+            var d = 0
+
+            while r > 0 || (left > 0 && d < 9)
+                at -= 1
+                digits[at] = u8('0') + u8(r % 10)
+                r /= 10
+                d += 1
+
+        return at
+    end if
+
+    val shift: usize = if base == 16 then 4 else if base == 8 then 3 else 1
+    val top = (limbs.len - 1) * 32 + bits_of(limbs[limbs.len - 1])
+    val ten = if f.conv == u8('X') then u8('A') else u8('a')
+    var bit: usize = 0
+
+    while bit < top
+        var d: u8 = 0
+        var weight: u8 = 1
+
+        for j in 0..<shift
+            val k = bit + j
+
+            if k < top && ((limbs[k / 32] >> (k % 32)) & 1) != 0 then d += weight
+
+            weight *= 2
+
+        at -= 1
+        digits[at] = if d < 10 then u8('0') + d else ten + d - 10
+        bit += shift
+
+    at
+end limb_digits
+
+/** A float rendered through a printf specifier; `sysl.fmt.format_real` says how. */
+private[sysl] format_real(x: real, spec: string, width: int, precision: int) -> string =
+    float_text(real_value(x), spec, width, precision)
+
+/** An `f32` under a printf specifier, as `format_real` renders the same value: an `f32` holds nothing
+ * a `real` cannot, so the text is the same, and it is taken apart at its own width so that no double
+ * arithmetic is asked of a machine that has only single precision.
+ */
+private[sysl] format_f32(x: f32, spec: string, width: int, precision: int) -> string =
+    float_text(f32_value(x), spec, width, precision)
+
+/** An `f128` under a printf specifier, every digit the exact value's. */
+private[sysl] format_f128(x: f128, spec: string, width: int, precision: int) -> string
+    var sink = fresh_rendering()
+    var digits: [11600]u8
+
+    write_float_field(&sink, quad_value(x), float_field(spec, width, precision), digits[..])
+    sink.finish()
+end format_f128
+
+/** A fixed-point value under a printf float conversion, printed exactly; `sysl.fmt.format_fixed`
+ * says how.
+ */
+private[sysl] format_fixed(raw: i128, bits: int, signed: bool, frac: int, spec: string, width: int,
+                           precision: int) -> string =
+    float_text(fixed_of(raw, bits, signed, frac), spec, width, precision)
+
+// The `write_` functions answer `Err` with a byte count where they wrote nothing: `bad_spec` (0) for a
+// specifier that is not one float conversion, and otherwise the scratch length that would do, which
+// is never 0 -- a scratch is only too short for a request that needs at least one byte. `sysl.fmt`
+// reads the count back into its `FormatError`.
+private[sysl] const bad_spec: usize = 0
+
+/** A scratch this long is enough for `write_real` and `write_f32` under any specifier: the longest
+ * exact `real` runs to 767 significant digits.
+ */
+private[sysl] const float_scratch_len: usize = 800
+
+/** A scratch this long is enough for `write_f128` under any specifier: an `f128`'s subnormals run to
+ * 11,563 significant digits.
+ */
+private[sysl] const f128_scratch_len: usize = 11600
+
+/** `x` under a printf float conversion, written to `out` with nothing allocated; `sysl.fmt.write_real`
+ * says how. A refusal is a byte count: `bad_spec` for a specifier that is not a float conversion, and
+ * otherwise a scratch length that would do.
+ */
+private[sysl] write_real(x: real, out: *Writer, spec: string, width: int, precision: int,
+                         scratch: []u8) -> Result[unit, usize] =
+    write_float(real_value(x), out, spec, width, precision, scratch)
+
+/** An `f32` under a printf float conversion, written as `write_real` writes the same value -- which is
+ * what C prints for a `float`, promoted to `double` -- and taken apart at its own width.
+ */
+private[sysl] write_f32(x: f32, out: *Writer, spec: string, width: int, precision: int,
+                        scratch: []u8) -> Result[unit, usize] =
+    write_float(f32_value(x), out, spec, width, precision, scratch)
+
+/** An `f128` under a printf float conversion, written as `format_f128` renders it: every digit the
+ * exact value's, so `%.30Le` prints thirty digits binary128 really holds. `f128_scratch_len` bytes
+ * are always enough.
+ */
+private[sysl] write_f128(x: f128, out: *Writer, spec: string, width: int, precision: int,
+                         scratch: []u8) -> Result[unit, usize] =
+    write_float(quad_value(x), out, spec, width, precision, scratch)
+
+/** A fixed-point value under a printf float conversion, written to `out` with nothing allocated. */
+private[sysl] write_fixed(raw: i128, bits: int, signed: bool, frac: int, out: *Writer, spec: string,
+                          width: int, precision: int, scratch: []u8) -> Result[unit, usize] =
+    write_float(fixed_of(raw, bits, signed, frac), out, spec, width, precision, scratch)
+
+/** A fixed-point value of any width under a printf float conversion. */
+private[sysl] format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, width: int,
+                                            precision: int) -> string
+    var limbs: [sizeof(T) / 4 + 2]u32
+    var digits: [sizeof(T) * 8 + 16]u8
+    var sink = fresh_rendering()
+    val f = float_field(spec, width, precision)
+
+    if (f.conv | 0x20) != u8('a')
+        val (v, n, _) = wide_value(raw, frac, limbs[..])
+
+        if v.kind == Finite
+            val req = float_request(f)
+            var r: Big[sizeof(T) / 4 + 6] = Big([0; sizeof(T) / 4 + 6], 0)
+            var s: Big[sizeof(T) / 4 + 6] = Big([0; sizeof(T) / 4 + 6], 0)
+            val got = wide_digits(&r, &s, limbs[0..<n], -frac, req.0, req.1, digits[..])
+
+            write_float_laid(&sink, v, f, digits[..], Some(got))
+        else
+            write_float_laid(&sink, v, f, digits[..], None)
+        end if
+    end if
+
+    sink.finish()
+end format_fixed_wide
+
+/** `format_fixed_wide` written to `out`, allocating nothing, as `write_fixed` is for the narrow
+ * formats. `fixed_scratch_len(bits)` bytes of scratch are always enough, and a shorter one is refused
+ * with `Short` naming a length that would do, before anything is written.
+ */
+private[sysl] write_fixed_wide[T: Integer](raw: T, frac: int, out: *Writer, spec: string, width: int,
+                                           precision: int, scratch: []u8) -> Result[unit, usize]
+    if !is_float_spec(spec) || (spec.bytes[spec.bytes.len - 1] | 0x20) == u8('a') then return Err(bad_spec)
+
+    var limbs: [sizeof(T) / 4 + 2]u32
+
+    val f = float_field(spec, width, precision)
+    val (v, n, mbits) = wide_value(raw, frac, limbs[..])
+    val need = scratch_need_of(v, mbits, f)
+
+
+    if scratch.len < need then return Err(need)
+
+    if v.kind == Finite
+        val req = float_request(f)
+        var r: Big[sizeof(T) / 4 + 6] = Big([0; sizeof(T) / 4 + 6], 0)
+        var s: Big[sizeof(T) / 4 + 6] = Big([0; sizeof(T) / 4 + 6], 0)
+        val got = wide_digits(&r, &s, limbs[0..<n], -frac, req.0, req.1, scratch)
+
+        write_float_laid(out, v, f, scratch, Some(got))
+    else
+        write_float_laid(out, v, f, scratch, None)
+    end if
+
+    Ok(())
+end write_fixed_wide
+
+/** A scratch this long is enough for `write_fixed_wide` of a fixed-point value stored in `bits` bits,
+ * under any specifier: a value never has more significant digits than it has bits.
+ */
+private[sysl] fixed_scratch_len(bits: usize) -> usize = bits + 16
+
+// The magnitude of `raw` as 32-bit limbs, least significant first, and the value taken apart: how many
+// limbs, and how many bits the magnitude takes. The sign stays on until the last moment, as `Display`
+// for an integer keeps it, so the most negative value of a width needs no wider type to negate into.
+private wide_value[T: Integer](raw: T, frac: int, limbs: []u32) -> (FloatValue, usize, int)
+    val zero: T = 0
+    val two: T = 2
+    var base: T = 1
+
+    for _ in 0..<32
+        base = base * two
+
+    val neg = raw < zero
+    var rest = raw
+    var n: usize = 0
+
+    while rest != zero
+        val q = rest / base
+        val r = rest - q * base
+
+        limbs[n] = if neg then u32(zero - r) else u32(r)
+        n += 1
+        rest = q
+
+    if n == 0 then return (FloatValue(false, Zero, 0, 0), 0, 0)
+
+    (FloatValue(neg, Finite, 0, -frac), n, int((n - 1) * 32 + bits_of(limbs[n - 1])))
+end wide_value
+
+// A fixed-point value's raw integer, read at its own width and signedness, as the value it stands for.
+private fixed_of(raw: i128, bits: int, signed: bool, frac: int) -> FloatValue
+    val negative = signed && raw < 0
+
+    fixed_value(magnitude(raw, bits, negative), negative, frac)
+
+private write_float(v: FloatValue, out: *Writer, spec: string, width: int, precision: int,
+                    scratch: []u8) -> Result[unit, usize]
+    if !is_float_spec(spec) then return Err(bad_spec)
+
+    val f = float_field(spec, width, precision)
+    val need = float_scratch_need(v, f)
+
+    if scratch.len < need then return Err(need)
+
+    write_float_field(out, v, f, scratch)
+    Ok(())
+end write_float
+
+// Whether `spec` is one float conversion's whole specifier: `%`, flags, a width (digits or `*`), a
+// precision (`.` and digits or `*`), an optional `l` or `L`, and one of `f F e E g G a A`.
+private is_float_spec(spec: string) -> bool
+    val b = spec.bytes
+
+    if b.len < 2 || b[0] != u8('%') then return false
+
+    val conv = b[b.len - 1] | 0x20
+
+    if conv != u8('f') && conv != u8('e') && conv != u8('g') && conv != u8('a') then return false
+
+    var last = b.len - 1
+
+    if b[last - 1] == u8('l') || b[last - 1] == u8('L') then last -= 1
+
+    var i: usize = 1
+
+    while i < last && is_flag(b[i])
+        i += 1
+
+    if i < last && b[i] == u8('*')
+        i += 1
+    else
+        while i < last && is_digit(b[i])
+            i += 1
+    end if
+
+    if i < last && b[i] == u8('.')
+        i += 1
+
+        if i < last && b[i] == u8('*')
+            i += 1
+        else
+            while i < last && is_digit(b[i])
+                i += 1
+        end if
+    end if
+
+    i == last
+end is_float_spec
+
+/** A `real` as `str` and a plain hole write it: the fewest digits that read back, set out positionally. */
+private[sysl] format_real_plain(x: real) -> string
+    var sink = fresh_rendering()
+
+    plain_real(x, &sink, FormatSpec(0, -1, false))
+    sink.finish()
+
+/** An `f32` as `str` writes it: `format_real_plain`'s rule in the digits an `f32` needs. */
+private[sysl] format_f32_plain(x: f32) -> string
+    var sink = fresh_rendering()
+
+    plain_f32(x, &sink, FormatSpec(0, -1, false))
+    sink.finish()
+
+/** An `f16` as `str` writes it: `format_real_plain`'s rule in the digits an `f16` needs. */
+private[sysl] format_f16_plain(x: f16) -> string
+    var sink = fresh_rendering()
+
+    plain_f16(x, &sink, FormatSpec(0, -1, false))
+    sink.finish()
+
+/** A `bf16` as `str` writes it: `format_real_plain`'s rule in the digits a `bf16` needs. */
+private[sysl] format_bf16_plain(x: bf16) -> string
+    var sink = fresh_rendering()
+
+    plain_bf16(x, &sink, FormatSpec(0, -1, false))
+    sink.finish()
+
+/** An `f128` as `str` writes it: `format_real_plain`'s rule in the digits an `f128` needs. */
+private[sysl] format_f128_plain(x: f128) -> string
+    var sink = fresh_rendering()
+
+    plain_quad(x, &sink, FormatSpec(0, -1, false))
+    sink.finish()
+
+/** An `f128` in the fewest digits that read back as the same `f128`, spelled as `shortest` spells a
+ * `real` -- what `shortest(x)` answers for one.
+ */
+private[sysl] format_f128_shortest(x: f128) -> string
+    var buf: [48]u8
+
+    str_cast(buf[0..<shortest_quad(x, buf[..])])
+
+/** The fewest digits that read back as the same `f128` -- `0.1` for `0.1f128`, and up to thirty-six
+ * for a value that needs them.
+ */
+private[sysl] shortest(x: f128) -> string = format_f128_shortest(x)
+
+/** The fewest digits that read back as `x`, spelled as `%g` spells a number. The algorithm is Ryu. */
+private[sysl] shortest(x: real) -> string
+    var buf: [32]u8
+
+    str_cast(buf[0..<shortest_real(x, buf[..])])
+
+/** The fewest digits that read back as the same `f32`, which is shorter than its widened `real`
+ * needs: `shortest(f32(0.1))` is `0.1`, and `shortest(real(f32(0.1)))` is `0.10000000149011612`.
+ */
+private[sysl] shortest(x: f32) -> string
+    var buf: [32]u8
+
+    str_cast(buf[0..<shortest_f32(x, buf[..])])
+
+private float_text(v: FloatValue, spec: string, width: int, precision: int) -> string
+    var sink = fresh_rendering()
+    var digits: [800]u8
+
+    write_float_field(&sink, v, float_field(spec, width, precision), digits[..])
+    sink.finish()
+
+// A float specifier's flags, width and precision, read as `format_int` reads an integer's.
+private float_field(spec: string, width: int, precision: int) -> FloatField
+    val b = spec.bytes
+    val last = b.len - 1
+    var f = FloatField(b[last], 0, -1, false, false, false, false, false)
+    var i: usize = 1
+
+    while i < last && is_flag(b[i])
+        if b[i] == u8('-') then f.left = true
+        if b[i] == u8('+') then f.plus = true
+        if b[i] == u8(' ') then f.space = true
+        if b[i] == u8('0') then f.zero = true
+        if b[i] == u8('#') then f.alt = true
+
+        i += 1
+
+    if i < last && b[i] == u8('*')
+        f.width = width
+        i += 1
+    else
+        while i < last && is_digit(b[i])
+            f.width = f.width * 10 + int(b[i] - u8('0'))
+            i += 1
+    end if
+
+    if f.width < 0
+        f.left = true
+        f.width = -f.width
+    end if
+
+    if i < last && b[i] == u8('.')
+        i += 1
+
+        if i < last && b[i] == u8('*')
+            f.prec = if precision < 0 then -1 else precision
+        else
+            f.prec = 0
+
+            while i < last && is_digit(b[i])
+                f.prec = f.prec * 10 + int(b[i] - u8('0'))
+                i += 1
+        end if
+    end if
+
+    f
+end float_field
+
+/** An integer in base sixteen, as the string `f"$v%x"` makes. */
+private[sysl] hex[T: Integer](v: T, width: int = 0, upper: bool = false) -> string =
+    radix(v, if upper then "X" else "x", width)
+
+/** An integer in base two, as `f"$v%b"` makes it: `width` zero-pads, and a negative value reads at
+ * its own width, so `binary(i8(-6))` is `"11111010"`.
+ */
+private[sysl] binary[T: Integer](v: T, width: int = 0) -> string = radix(v, "b", width)
+
+/** An integer in base eight, as `f"$v%o"` makes it: `width` zero-pads, and a negative value reads at
+ * its own width, so `octal(i8(-6))` is `"372"`.
+ */
+private[sysl] octal[T: Integer](v: T, width: int = 0) -> string = radix(v, "o", width)
+
+// A subtype reads at the width it is built on, so `hex` of an `int within -50..50` holding -1 is an
+// `int`'s `ffffffff` and not a width counted from its upper bound.
+private radix[T: Integer](v: T, conv: string, width: int) -> string =
+    if sizeof(T) > 16 then format_int_wide(v, radix_spec(conv, width), 0, -1)
+    else format_int(i128.wrap(T::Base(v)), width_of[T::Base](), radix_spec(conv, width), 0, -1)
+
+// How many bits an integer type of 128 or fewer has, counted from its largest value: an `i24` is
+// stored in four bytes and has twenty-four, which is the width its negative values read at.
+private[sysl] width_of[T: Integer]() -> int
+    val zero: T = 0
+    var top = u128.wrap(T::Max)
+    var bits = if T::Min < zero then 1 else 0
+
+    while top != 0
+        top = top >> 1
+        bits += 1
+
+    bits
+end width_of
+
+// The specifier for one conversion letter and a minimum digit count: `%x`, or `%012x` for twelve.
+private radix_spec(conv: string, width: int) -> string =
+    if width > 0 then "%0" + format_int(i128(width), 32, "%d", 0, -1) + conv else "%" + conv
+
+// The absolute value of a signed negative, or an unsigned conversion's reading of `n` at `bits`. Each
+// step keeps to what `i128` holds, so `i128`'s minimum and a `u128`'s maximum (which arrives as -1)
+// need no wider type.
+private magnitude(n: i128, bits: int, negative: bool) -> u128
+    if negative then return u128(-(n + 1)) + 1
+
+    if n >= 0 then return u128(n)
+
+    if bits < 128 then return u128(n + (i128(1) << bits))
+
+    // n + 2^128, as (n + 1 + (2^127 - 1)) + 2^127
+    val top = i128(1) << 126
+    val most = top - 1 + top
+
+    u128(n + 1 + most) + (u128(1) << 127)
+end magnitude
+
+// `x` divided by ten. Under sixty-four bits it is a 64-bit division; above, the number is divided as
+// four 32-bit limbs in `u64` arithmetic, so a target with no compiler runtime has no 128-bit
+// division to call.
+private tenth(x: u128) -> u128
+    if (x >> 64) == 0 then return u128(u64(x) / 10)
+
+    var r: u64 = 0
+    var out: u128 = 0
+
+    for i in 0..<4
+        val limb = u64((x >> (96 - 32 * i)) & 0xffffffff)
+        val cur = (r << 32) | limb
+
+        out = (out << 32) | u128(cur / 10)
+        r = cur % 10
+
+    out
+end tenth
+
+// `n` copies of the one-byte `s`, by doubling, so a wide field costs a handful of joins. It needs no
+// buffer that could fail and report it, which is what keeps a bare target's formatting free of
+// anything it would have to supply.
+private run_of(s: string, n: int) -> string
+    var out = ""
+    var piece = s
+    var k = n
+
+    while k > 0
+        if k % 2 == 1 then out = out + piece
+
+        k /= 2
+
+        if k > 0 then piece = piece + piece
+
+    out
+end run_of
+
+private is_flag(c: u8) -> bool =
+    c == u8('-') || c == u8('+') || c == u8('0') || c == u8(' ') || c == u8('#')
+
+private is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+/** A count as the `int` C's `*` reads, saturated at `int`'s range rather than wrapped into it. */
+private[sysl] format_count(n: i128) -> int =
+    if n > int::Max then int::Max
+    else if n < -int::Max then -int::Max
+    else int(n)
+
+/** The `FormatSpec` a run-time width and precision make, read as C reads a `*`: a negative width
+ * left-justifies the field at its magnitude, and a negative precision is as though none was written.
+ */
+private[sysl] format_spec_of(width: int, prec: int, left: bool) -> FormatSpec =
+    FormatSpec(if width < 0 then -width else width, if prec < 0 then -1 else prec, left || width < 0)

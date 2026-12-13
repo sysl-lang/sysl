@@ -1,0 +1,334 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// The field-path analysis (`fpa.sysl`) cuts a path at the second struct or enum of one recursion of
+// types, not only at a repeated name. Cut by name alone, a path through several types that hold each
+// other -- a query planner's `Rel` and `Expr`, each holding the other through boxes and `Buf`s -- may
+// visit each type once in any order, and the paths of a dozen such types run to the hundreds of
+// thousands: terndb's planner never finished its field-path check. Cut by recursion, a summary is
+// numbered by the cycles of types its paths cross.
+//
+// The cells cross the shape of the recursion (one type through a raw pointer, two structs through
+// raw pointers, two enums through boxes and `Buf`s, a struct through `&T`, a generic enum, a
+// `Buf[&Node]`) with what the body does (keeps a value below, answers one, writes one through another
+// parameter), plus the planner-shaped program the defect was found in, whose summary size is held to
+// a bound the name-only cut overran by tens. Skipped: arrays of a recursive type held in place, which
+// a type cannot hold of itself.
+
+private var fpr_library_cache: Buf[Program] = buf()
+private var fpr_library_read: bool = false
+
+// The analysis of a program read with the library, so `Buf` and `Option` are the library's own.
+private fpr_of(text: string) -> Option[&Fpa]
+    if !fpr_library_read
+        fpr_library_read = true
+
+        std_root() match
+            Err(_) -> ()
+            Ok(root) -> std_units(root, host_target()) match
+                Err(_) -> ()
+                Ok(units) -> fpr_library_cache = units
+
+    if fpr_library_cache.is_empty()
+        println("skipped: the standard module's source is not on this machine")
+        return None
+
+    var units: Buf[Program] = buf()
+
+    for item in fpr_library_cache
+        units.push(item)
+
+    units.push(parse(source_of("test.sysl", "import sysl.buf.{Buf, buf}\n\nvar spare: u8 = 0\nvar held: *u8 = &spare\n\n" + text)).program)
+
+    val done = analyze_bodies(units, host_target())
+
+    assert(done.reported.is_empty(), if done.reported.is_empty() then "" else done.reported[0].diag.message)
+    Some(fpa_analyze(done.an, program_of(done, "").funcs))
+end fpr_of
+
+// -- the planner the defect was found in ----------------------------------------------------------
+
+private val fpr_planner: string = raw"""
+    struct Item
+        name: string
+        expr: Expr
+
+    struct Key
+        expr: Expr
+        desc: bool
+
+    struct Arm
+        cond: Expr
+        value: Expr
+
+    struct Agg
+        args: Buf[Expr]
+        filter: Option[Expr]
+        order: Buf[Key]
+
+    struct Win
+        args: Buf[Expr]
+        part: Buf[Expr]
+        order: Buf[Key]
+
+    struct Cte
+        name: string
+        rel: Rel
+
+    enum Rel
+        Scan(name: string)
+        Values(rows: Buf[Buf[Expr]])
+        Filter(input: &Rel, pred: Expr)
+        Project(input: &Rel, items: Buf[Item])
+        Join(left: &Rel, right: &Rel, on: Option[Expr])
+        Aggregate(input: &Rel, keys: Buf[Item], aggs: Buf[Agg])
+        Window(input: &Rel, wins: Buf[Win])
+        Sort(input: &Rel, keys: Buf[Key])
+        SetOp(inputs: Buf[Rel])
+        With(ctes: Buf[Cte], body: &Rel)
+
+    enum Expr
+        Col(name: string)
+        Call(f: string, args: Buf[Expr])
+        Cast(e: &Expr)
+        If(arms: Buf[Arm], otherwise: Option[&Expr])
+        Record(fields: Buf[Item])
+        Exists(rel: &Rel)
+        Scalar(rel: &Rel)
+        In(es: Buf[Expr], rel: &Rel)
+
+    struct Domain
+        rel: Rel
+        keys: Buf[Expr]
+
+    struct Lifter
+        cur: Rel
+        names: Buf[string]
+        position: Option[Expr]
+
+    struct Un
+        seen: Buf[Expr]
+        next: usize
+
+    impl Un
+        expr(*self, e: Expr, d: Domain, l: *Lifter) -> Expr = e match
+            Col(_) -> e
+            Call(f, args) -> Call(f, self.exprs(args, d, l))
+            Cast(x) -> Cast(self.expr(*x, d, l))
+            If(arms, o) -> If(self.arms(arms, d, l), self.boxed(o, d, l))
+            Record(fs) -> Record(self.items(fs, d, l))
+            Exists(r) -> self.lift(*r, d.keys, d, l)
+            Scalar(r) -> self.lift(*r, d.keys, d, l)
+            In(es, r) -> self.lift(*r, self.exprs(es, d, l), d, l)
+
+        boxed(*self, o: Option[&Expr], d: Domain, l: *Lifter) -> Option[&Expr] = o match
+            Some(x) -> Some(self.expr(*x, d, l))
+            None -> None
+
+        opt(*self, o: Option[Expr], d: Domain, l: *Lifter) -> Option[Expr] = o match
+            Some(x) -> Some(self.expr(x, d, l))
+            None -> None
+
+        exprs(*self, es: Buf[Expr], d: Domain, l: *Lifter) -> Buf[Expr]
+            var out: Buf[Expr] = buf()
+            for x in es
+                out.push(self.expr(x, d, l))
+            out
+
+        items(*self, xs: Buf[Item], d: Domain, l: *Lifter) -> Buf[Item]
+            var out: Buf[Item] = buf()
+            for x in xs
+                out.push(Item(x.name, self.expr(x.expr, d, l)))
+            out
+
+        keys(*self, xs: Buf[Key], d: Domain, l: *Lifter) -> Buf[Key]
+            var out: Buf[Key] = buf()
+            for x in xs
+                out.push(Key(self.expr(x.expr, d, l), x.desc))
+            out
+
+        arms(*self, xs: Buf[Arm], d: Domain, l: *Lifter) -> Buf[Arm]
+            var out: Buf[Arm] = buf()
+            for x in xs
+                out.push(Arm(self.expr(x.cond, d, l), self.expr(x.value, d, l)))
+            out
+
+        aggs(*self, xs: Buf[Agg], d: Domain, l: *Lifter) -> Buf[Agg]
+            var out: Buf[Agg] = buf()
+            for x in xs
+                out.push(Agg(self.exprs(x.args, d, l), self.opt(x.filter, d, l), self.keys(x.order, d, l)))
+            out
+
+        wins(*self, xs: Buf[Win], d: Domain, l: *Lifter) -> Buf[Win]
+            var out: Buf[Win] = buf()
+            for x in xs
+                out.push(Win(self.exprs(x.args, d, l), self.exprs(x.part, d, l), self.keys(x.order, d, l)))
+            out
+
+        ctes(*self, xs: Buf[Cte], d: Domain, l: *Lifter) -> Buf[Cte]
+            var out: Buf[Cte] = buf()
+            for x in xs
+                out.push(Cte(x.name, self.push(Domain(x.rel, d.keys), l)))
+            out
+
+        lift(*self, r: Rel, es: Buf[Expr], d: Domain, l: *Lifter) -> Expr
+            val inner = self.push(Domain(r, es), l)
+            self.join_in(l, inner, es)
+            self.seen.push(Call("lift", es))
+            l.position match
+                Some(p) -> p
+                None -> Col("x")
+
+        join_in(*self, l: *Lifter, right: Rel, es: Buf[Expr])
+            l.cur = Join(l.cur, right, Some(Call("and", es)))
+            if es.len() > 0 then l.position = Some(es[0])
+
+        push(*self, d: Domain, l: *Lifter) -> Rel = d.rel match
+            Scan(_) -> d.rel
+            Values(rows) ->
+                var out: Buf[Buf[Expr]] = buf()
+                for row in rows
+                    out.push(self.exprs(row, d, l))
+                Values(out)
+            Filter(i, p) -> Filter(self.push(Domain(*i, d.keys), l), self.expr(p, d, l))
+            Project(i, xs) -> Project(self.push(Domain(*i, d.keys), l), self.items(xs, d, l))
+            Join(a, b, on) -> Join(self.push(Domain(*a, d.keys), l), self.push(Domain(*b, d.keys), l), self.opt(on, d, l))
+            Aggregate(i, ks, ags) -> Aggregate(self.push(Domain(*i, d.keys), l), self.items(ks, d, l), self.aggs(ags, d, l))
+            Window(i, ws) -> Window(self.push(Domain(*i, d.keys), l), self.wins(ws, d, l))
+            Sort(i, ks) -> Sort(self.push(Domain(*i, d.keys), l), self.keys(ks, d, l))
+            SetOp(rs) ->
+                var out: Buf[Rel] = buf()
+                for x in rs
+                    out.push(self.push(Domain(x, d.keys), l))
+                SetOp(out)
+            With(cs, b) -> With(self.ctes(cs, d, l), self.push(Domain(*b, d.keys), l))
+
+    main()
+        var u = Un(buf(), 0)
+        var l = Lifter(Scan("t"), buf(), None)
+        var es: Buf[Expr] = buf()
+        es.push(Col("a"))
+        val got = u.push(Domain(Filter(Scan("t"), In(es, Scan("u"))), es), &l)
+        got match
+            Scan(_) -> println("scan")
+            _ -> println(s"${u.seen.len()}")
+    """
+
+@test("a planner of two enums holding each other through boxes and Bufs settles with small summaries")
+fpr_planner_bounded()
+    val got = fpr_of(fpr_planner)
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    // Cut by name alone, `Un.push` grew to a summary of 359 with 137 writes, and `Un.lift` to 128
+    // writes; cut by recursion, every path into `Rel` stops at its first landing on the recursion.
+    assert(fpa_summary_size(fx, "Un.push") > 0, "Un.push has a summary")
+    assert(fpa_summary_size(fx, "Un.push") <= 200, s"Un.push summary ${fpa_summary_size(fx, "Un.push")}")
+    assert(fpa_write_count(fx, "Un.push") <= 20, s"Un.push writes ${fpa_write_count(fx, "Un.push")}")
+    assert(fpa_write_count(fx, "Un.lift") <= 20, s"Un.lift writes ${fpa_write_count(fx, "Un.lift")}")
+
+@test("the planner's write through the lifter is still seen: what is joined in is stored through 'l'")
+fpr_planner_writes_seen()
+    val got = fpr_of(fpr_planner)
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    // Folded, a write is still a write: the expressions handed to `join_in` are stored through `l`.
+    assert(fpa_lets_out(fx, "Un.join_in", 3), "join_in lets out its expressions")
+    assert(fpa_lets_out(fx, "Un.lift", 2), "lift lets out its expressions")
+
+// -- the neighbours -------------------------------------------------------------------------------
+
+@test("one struct through a raw pointer is cut by its name as before: a list's value kept one step in")
+fpr_self_recursion()
+    val got = fpr_of("struct Node\n    next: *Node\n    v: *u8\n\n" +
+                     "last_v(n: *Node)\n    var m = n\n    while m.next != null\n        m = m.next\n    held = m.v\n\n" +
+                     "main()\n    var a = Node(null, &spare)\n    last_v(&a)\n")
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    assert_eq(fpa_kept_text(fx, "last_v", 0), "*.1")
+    assert_eq(fpa_local_text(fx, "last_v", "m"), "p0 p0*.0")
+
+@test("two structs holding each other through raw pointers fold at the second: a field of either, kept below the first")
+fpr_two_structs()
+    val got = fpr_of("struct A\n    b: *B\n    p: *u8\n\nstruct B\n    a: *A\n    q: *u8\n\n" +
+                     "keep_q(x: *A)\n    held = x.b.q\n\nkeep_p(x: *A)\n    held = x.p\n\n" +
+                     "var gb = B(null, &spare)\nvar ga = A(&gb, &spare)\n\nmain()\n    keep_q(&ga)\n    keep_p(&ga)\n")
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    // `x.b.q` lands on `B`, the recursion's second struct, so the path goes back to `x`'s `A` and the
+    // field read there is any `A` or `B` below it at its position.
+    assert_eq(fpa_kept_text(fx, "keep_q", 0), "*.1")
+    assert_eq(fpa_kept_text(fx, "keep_p", 0), "*.1")
+    assert(!fpa_keeps(fx, "keep_q", 0))
+
+@test("two enums holding each other through boxes and Bufs settle, and a payload kept below is still kept")
+fpr_two_enums()
+    val got = fpr_of("enum E\n    Leaf(p: *u8)\n    Many(es: Buf[E])\n    Sub(r: &R)\n\n" +
+                     "enum R\n    Base(p: *u8)\n    Wrap(r: &R, e: E)\n    All(rs: Buf[R])\n\n" +
+                     "walk_e(e: E)\n    e match\n        Leaf(p) -> held = p\n        Many(es) ->\n            for x in es\n                walk_e(x)\n" +
+                     "        Sub(r) -> walk_r(*r)\n\n" +
+                     "walk_r(r: R)\n    r match\n        Base(p) -> held = p\n        Wrap(i, e) ->\n            walk_r(*i)\n            walk_e(e)\n" +
+                     "        All(rs) ->\n            for x in rs\n                walk_r(x)\n\n" +
+                     "main()\n    walk_e(Leaf(&spare))\n")
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    assert(fpa_keeps(fx, "walk_e", 0) || fpa_lets_out(fx, "walk_e", 0), "walk_e lets out its leaf")
+    assert(fpa_lets_out(fx, "walk_r", 0), "walk_r lets out its base")
+    assert(fpa_summary_size(fx, "walk_e") <= 40, s"walk_e summary ${fpa_summary_size(fx, "walk_e")}")
+    assert(fpa_summary_size(fx, "walk_r") <= 40, s"walk_r summary ${fpa_summary_size(fx, "walk_r")}")
+
+@test("a struct holding itself through '&T' children settles, its value kept through the box")
+fpr_box_struct()
+    val got = fpr_of("struct T\n    kids: Buf[&T]\n    v: *u8\n\n" +
+                     "stash(t: &T)\n    held = t.v\n    for k in t.kids\n        stash(k)\n\n" +
+                     "main()\n    stash(T(buf(), &spare))\n")
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    assert(fpa_lets_out(fx, "stash", 0), "stash lets out what its box holds")
+    assert(fpa_summary_size(fx, "stash") <= 40, s"stash summary ${fpa_summary_size(fx, "stash")}")
+
+@test("a generic recursive enum settles per instance, and its leaf is answered")
+fpr_generic_enum()
+    val got = fpr_of("enum Tree[V]\n    Leaf(v: V)\n    Node(l: &Tree[V], r: &Tree[V])\n\n" +
+                     "first(t: Tree[*u8]) -> *u8 = t match\n    Leaf(v) -> v\n    Node(l, _) -> first(*l)\n\n" +
+                     "main()\n    held = first(Leaf(&spare))\n")
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    assert(fpa_answers_text(fx, "first", 0) != "", "first answers its leaf")
+    assert(fpa_summary_size(fx, "first") <= 40, s"first summary ${fpa_summary_size(fx, "first")}")
+
+@test("recursion through a 'Buf[&Node]' settles, a value read two levels down kept")
+fpr_buf_of_boxes()
+    val got = fpr_of("struct Node\n    kids: Buf[&Node]\n    v: *u8\n\n" +
+                     "deep(n: &Node)\n    for k in n.kids\n        for g in k.kids\n            held = g.v\n        deep(k)\n\n" +
+                     "main()\n    deep(Node(buf(), &spare))\n")
+
+    if got.is_none() then return
+
+    val fx = got.unwrap()
+
+    assert(fpa_lets_out(fx, "deep", 0), "deep lets out a grandchild's value")
+    assert(fpa_summary_size(fx, "deep") <= 40, s"deep summary ${fpa_summary_size(fx, "deep")}")

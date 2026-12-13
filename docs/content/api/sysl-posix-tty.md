@@ -56,6 +56,9 @@ the answer cannot change under a running program in any way that matters:
 val tty_sink: *TtyWriter = ptr_cast(0)
 ```
 
+The one `TtyWriter`: a null pointer, since the writer holds no state and `write` never reads
+through `self`. `tty_writer` hands it out as a `*Writer`.
+
 ## Functions
 
 ### `color`
@@ -164,6 +167,9 @@ The size of the terminal standard output is drawn on.
 ```sysl
 tty_writer() -> *Writer
 ```
+
+The flushing standard-output sink as a `*Writer`, for an editor or prompt that writes through a
+`Writer`. Every `write` to it pushes the bytes out and then flushes the C library's buffers.
 
 ### `window_size`
 

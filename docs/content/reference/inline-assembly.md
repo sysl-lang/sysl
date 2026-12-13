@@ -7,8 +7,7 @@ weight: 125
 **Inline assembly is experimental, and outside the [stability promise](/getting-started/stability/).**
 Everything below works and is checked against the compiler like every other page here. What it does
 not have yet is a settled surface: a floating-point register class on the processors with no vector
-registers, and the two forms that hand memory and the flags back to the compiler, are not built, and
-each would add to the notation. Use it where it is needed, expect it to change between releases, and prefer a
+registers is not built, and would add to the notation. Use it where it is needed, expect it to change between releases, and prefer a
 construct from the stable part of the language where one will do.
 
 `asm` reaches the instructions no library can wrap: privileged instructions, instructions that talk
@@ -686,7 +685,7 @@ load()
 
 Only the arm being built is read, so a constant another machine's arm names is not asked for.
 [A block at the top of a file](#a-constant-is-written-into-the-text) has no operands, and writes
-integer constants only.
+the same constants in the same way.
 
 ## What the block destroys
 
@@ -701,13 +700,97 @@ f()
         [aarch64, riscv64, riscv32, thumb, craft, wasm32] unavailable "x86 only here"
 ```
 
-**Memory and the condition flags are always assumed clobbered**, and there is not yet a way to state
-otherwise. This is deliberately conservative: assuming them clobbered costs some optimization across
-a few instructions, while wrongly assuming them preserved leaves a stale value in a register the
-block overwrote, which is a wrong answer that is very hard to trace.
+Registers have to be named. "Everything is clobbered" is a legal assumption but a useless one, so
+the registers an arm destroys are the one part of its effect you must state.
 
-Registers cannot be handled the same way. "Everything is clobbered" is a legal assumption but a
-useless one, so the registers an arm destroys are the one part of its effect you must state.
+**Memory and the condition flags are assumed clobbered unless the arm says otherwise.** The
+assumption is deliberately conservative: it costs some optimization across a few instructions, while
+wrongly assuming them preserved leaves a stale value where the block overwrote it, which is a wrong
+answer that is very hard to trace. An arm whose instructions leave one of them alone says so, on a
+line of its own beside `clobbers`:
+
+| line | what the arm promises | what the code around it may do |
+|---|---|---|
+| `preserves flags` | the condition flags leave as they arrived | keep a comparison's answer in the flags across the block |
+| `preserves memory` | it may read memory and writes none | keep a value it loaded before the block, instead of loading it again |
+| `avoids memory` | it neither reads nor writes memory | that, and treat the block as touching nothing a pointer reaches |
+
+`preserves memory, flags` says both on one line. `avoids memory` is the stronger of the two memory
+claims, and wins where both are written. The processor's own state is not memory: an instruction
+that writes a system register or masks interrupts still `avoids memory`.
+
+```sysl
+quiet()
+    asm
+        [aarch64, x86_64]
+            "nop"
+            avoids memory
+            preserves flags
+        [riscv64, riscv32, thumb, craft, wasm32] unavailable "not shown here"
+
+sum(p: *int) -> int
+    val before = *p
+    quiet()
+    before + *p
+
+var n = 21
+println(sum(&n))
+```
+
+```output
+42
+```
+
+Without the claim `sum` reads `*p` twice, since the block might have written it; with it, once.
+
+**A claim never lets the block be dropped.** A block that claims everything is still run, where it
+is written and as many times as it is written: two `wfi` in a row that avoid memory and preserve
+the flags are two instructions in the program.
+
+**A claim is a promise, and the instructions are not read to check it.** A `preserves flags` over an
+`adds`, or an `avoids memory` over a store through a pointer, compiles and is a wrong program. What
+is checked is that an arm does not contradict itself, in every arm, whichever machine is being
+built for:
+
+```sysl
+f()
+    asm
+        [x86_64]
+            "nop"
+            preserves flags
+            clobbers "eflags"
+        [aarch64, riscv64, riscv32, thumb, craft, wasm32] unavailable "x86 only here"
+
+f()
+```
+
+```error
+'preserves flags' says this arm leaves the condition flags as it found them, and 'clobbers "eflags"' says it destroys them. Keep the one that is true of the instructions
+```
+
+The flags go by `cc`, `flags`, `eflags`, `rflags`, `nzcv`, `cpsr` and `apsr` in a `clobbers` line.
+Either memory claim beside `clobbers "memory"` is refused the same way:
+
+```sysl
+f()
+    asm
+        [aarch64]
+            "nop"
+            avoids memory
+            clobbers "memory"
+        [x86_64, riscv64, riscv32, thumb, craft, wasm32] unavailable "aarch64 only here"
+
+f()
+```
+
+```error
+'avoids memory' says this arm writes no memory, and 'clobbers "memory"' says it may write any. Keep the one that is true of the instructions
+```
+
+**"The flags" are the processor's own.** On AArch64 and Thumb they are NZCV, the top of the status
+register. On x86-64 they are EFLAGS, and with it the direction flag and the x87 status word, which
+are clobbered and preserved together. RISC-V and WebAssembly keep no flags, so nothing is assumed
+clobbered for them and `preserves flags` is accepted and changes nothing.
 
 ## What the compiler owns
 
@@ -775,8 +858,8 @@ whatever arrived there.
 
 ## The words this construct uses
 
-None of them is reserved. `asm`, `unavailable`, `out`, `inout`, `reg`, `vreg` and `clobbers` are
-contextual: each is recognized in exactly one position and is an ordinary identifier everywhere
+None of them is reserved. `asm`, `unavailable`, `out`, `inout`, `reg`, `vreg`, `clobbers`,
+`preserves`, `avoids`, `memory` and `flags` are contextual: each is recognized in exactly one position and is an ordinary identifier everywhere
 else, including in any other position inside an assembly block.
 
 ```sysl
@@ -787,13 +870,17 @@ f() -> int
     var asm = 4
     var inout = 5
     var vreg = 6
-    out + reg + clobbers + asm + inout + vreg
+    var preserves = 7
+    var avoids = 8
+    var memory = 9
+    var flags = 10
+    out + reg + clobbers + asm + inout + vreg + preserves + avoids + memory + flags
 
 println(f())
 ```
 
 ```output
-21
+55
 ```
 
 `in` is already a reserved word, used in `for x in xs`, and is reused here.
@@ -906,8 +993,8 @@ accepts.
 ### A constant is written into the text
 
 There are no operands at the top of a file, but there are constants: **`{NAME}` names a `const` in
-scope, and the compiler writes its value into the instructions as a decimal number.** This lets a
-layout shared between the assembly and a struct be stated once. The entry code of an exception
+scope, and the compiler writes its value into the instructions**, exactly as
+[a function's block](#a-constant-in-a-function-s-block) writes one. This lets a layout shared between the assembly and a struct be stated once. The entry code of an exception
 handler reserves a frame and saves registers at fixed offsets; written with `sizeof` and `offsetof`,
 the assembly follows any field added to `Frame`:
 
@@ -938,10 +1025,58 @@ extern "trap_entry" trap_entry()
 kmain() -> int = 0
 ```
 
-The assembler reads `sub sp, sp, #256` and `str x0, [sp, #240]`. **Only an integer constant is
-written**: a literal, a `const`, `sizeof`, `alignof`, `offsetof`, or arithmetic over them, which is
-anything a `const` may be. A name that is anything else is refused, in every arm. Storage has a value
-only while the program runs:
+The assembler reads `sub sp, sp, #256` and `str x0, [sp, #240]`. An integer constant is a literal, a
+`const`, `sizeof`, `alignof`, `offsetof`, or arithmetic over them, and is written as its decimal
+digits. **A `bool`, a variant of a simple enum and a string are written as a function's block writes
+them**: `1` or `0`, the variant's name, the text. A register named once is then named everywhere:
+
+```sysl build=c target=riscv64-freestanding
+enum Csr
+    mtvec
+    mepc
+
+const VECTOR: Csr = mtvec
+const TABLE = "trap_table"
+const DIRECT = false
+
+asm
+    [riscv64]
+        ".globl trap_init"
+        "trap_init:"
+        "la t0, {TABLE}"
+        "ori t0, t0, {DIRECT}"
+        "csrw {VECTOR}, t0"
+        "ret"
+        "{TABLE}:"
+        "j {TABLE}"
+    [x86_64, aarch64, thumb, riscv32, craft, wasm32] unavailable "this kernel boots on riscv64 only"
+
+extern "trap_init" trap_init()
+
+@export("kmain")
+kmain() -> int = 0
+```
+
+The assembler reads `la t0, trap_table`, `ori t0, t0, 0` and `csrw mtvec, t0`. A string's own braces
+reach the assembler as they are and open no placeholder. A float or a `char` has no text an
+instruction takes, and is refused as it is in a function:
+
+```sysl target=aarch64-freestanding
+const HALF = 0.5
+
+asm
+    [aarch64] "fmov d0, #{HALF}"
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+
+println(1)
+```
+
+```error
+'{HALF}' is a float, which cannot be written into the instructions: a constant named in an 'asm' block is an integer or a 'bool', written as a number, a simple enum's variant, written as its name, or a string, written as its text
+```
+
+A name that is no constant is refused, in every arm. Storage has a value only while the program
+runs:
 
 ```sysl target=aarch64-freestanding
 static var depth: u64 = 0
@@ -957,8 +1092,7 @@ println(depth)
 '{depth}' is not a constant: it names storage, whose value exists only while the program runs
 ```
 
-A string, a `bool`, a `char` or a float is not a number the instructions can take. A name that
-refers to nothing is most likely a brace meant for the assembler, so the diagnostic suggests the
+A name that refers to nothing is most likely a brace meant for the assembler, so the diagnostic suggests the
 doubled form:
 
 ```sysl target=aarch64-freestanding
@@ -1029,6 +1163,21 @@ asm
 
 ```error
 'clobbers' tells the code around an 'asm' block which registers it destroys, and a block at the top of a file has no code around it
+```
+
+A `preserves` or an `avoids` line tells the surrounding code what it may keep across the block, and
+is refused for the same reason:
+
+```sysl target=aarch64-freestanding
+asm
+    [aarch64]
+        "nop"
+        avoids memory
+    [x86_64, thumb, riscv64, riscv32, craft, wasm32] unavailable "aarch64 only"
+```
+
+```error
+'avoids' tells the code around an 'asm' block what it may keep across it, and a block at the top of a file has no code around it
 ```
 
 A block inside a function is part of that function's code, so it cannot be placed in a section of
@@ -1402,8 +1551,6 @@ called `isb`, `at` or `nop`, then `isb()`, `at(...)` or `nop()` calls it.
 
 ## What is not here yet
 
-- **Declaring that memory and the flags are preserved**, which would be an optimization over the
-  current behaviour, which is always correct.
 - **A floating-point register class on Thumb and RISC-V.** On AArch64 and x86-64 a float is a
   [`vreg`](#a-vector-register). The other two need a class of their own, because their
   floating-point registers are a separate file, and bare-metal RISC-V has none to name.

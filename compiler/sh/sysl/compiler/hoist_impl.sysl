@@ -358,6 +358,12 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     // `debug(x)` and a `T: Debug` bound reach the supplied one through the trait.
     if nth == 1 && supplied_aside(a, home, tr, block) then nth = 2
 
+    // **So does a default the block leaves alone, where the type has a field or a variant of its
+    // name** (`reference/traits.md § A field beside a provided member`): the program never wrote the
+    // trait's member, and a call is told from a field by its syntax, so `c.map` keeps meaning the
+    // field while `c.map(f)`, a bound and an object reach the trait's through the suffix.
+    if nth == 1 && provided_aside(home, tr, block) then nth = 2
+
     // **A type's own member of one of the trait's names is no collision either**: the two are one
     // overload set (`reference/traits.md § A type's own member and a trait's share a name`), so the
     // block steps aside to a suffix nobody holds, the type's own keeps the written name, and a bound
@@ -1092,6 +1098,18 @@ private supplied_aside(a: &Analysis, home: MemberHome, tr: TraitDecl, block: Imp
     false
 end supplied_aside
 
+// Whether a block leaves alone a default of the trait's whose name the type holds as a field or a
+// variant. A member the block writes is not counted: it collides with the field as written code does.
+// Nor is a property: `b.size` cannot say whether it means the field or the property, so the two
+// collide whoever wrote the property.
+private provided_aside(home: MemberHome, tr: TraitDecl, block: ImplDecl) -> bool
+    for m in tr.methods
+        if m.body.is_empty() || m.is_property || !holds_string(home.taken, m.name) then continue
+
+        if !block.methods.any(w -> w.name == m.name) then return true
+
+    false
+
 // The subject as the block wrote it, for a message that names it.
 private written_subject(block: ImplDecl) -> string = type_text(block.for_type)
 
@@ -1355,6 +1373,10 @@ end substituted
 impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, MemberHome)
     *block.for_type.kind match
         NamedType(written, _) ->
+            // **The block's own parameter is the nearest binding of its name**, so a subject written
+            // with one is a blanket over it whatever type of that spelling is in scope.
+            if subject_param(block) then return structural_target(a, scope, span, block, block.for_type)
+
             val key = lookup_type_key(a, scope, written)
             val nom = if key.is_some() then implemented_nominal(a, key.unwrap()) else None
 
@@ -1373,12 +1395,19 @@ end impl_target
 private names_generic_type(a: &Analysis, scope: Scope, block: ImplDecl) -> bool
     *block.for_type.kind match
         NamedType(written, _) ->
+            if subject_param(block) then return false
+
             val key = lookup_type_key(a, scope, written)
             val nom = if key.is_some() then implemented_nominal(a, key.unwrap()) else None
 
             nom.is_some() && !nom.unwrap().0.is_empty()
         _ -> false
 end names_generic_type
+
+// Whether the block's subject is one of its own type parameters, written bare.
+private subject_param(block: ImplDecl) -> bool = *block.for_type.kind match
+    NamedType(n, args) -> args.is_empty() && holds_string(block.tparams, n) && !has_binding(block.tvalues, n)
+    _ -> false
 
 // What `nominal_of` answers, and besides it **a `new` type declared with parameters**, which a trait's
 // block covers exactly as it covers a generic struct: `impl[T] Ix for Id[T]` is for every `Id`, and

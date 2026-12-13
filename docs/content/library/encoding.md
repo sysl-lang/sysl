@@ -317,8 +317,9 @@ trait Plain
 
 **The membership is the compiler's**, as `Bits`' is: a type is plain where every part of it is an
 integer of whole bytes, a float, a fixed-point number, a `bool`, a simple enum, or an array or a struct
-of plain things. Nothing is written to join; the trait has to be imported to be reached, and a
-generic body bounded by `Plain` decodes whatever it is instantiated at. **What is shut out is named**,
+of plain things. Nothing is written to join; `decode` and `encode` are reached on a plain type with
+no import, as every member an `impl` gives a type is, the import being owed only to name `Plain` as a
+bound; and a generic body bounded by `Plain` decodes whatever it is instantiated at. **What is shut out is named**,
 part and all:
 
 ```sysl

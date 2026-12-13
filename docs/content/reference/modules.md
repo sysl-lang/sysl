@@ -559,7 +559,11 @@ println(1)
 ```
 
 **Every step is filtered by visibility, the library's included.** A member the library keeps to itself
-is not an answer to a program's bare name, exactly as a sibling file's private helper is not.
+is not an answer to a program's bare name, exactly as a sibling file's private helper is not. The
+library is reached without an import, and what it declares `private` or `private[sysl]` is not part
+of what that reach offers: a bare `hex(255)` is an `undefined function 'hex'` until the program
+imports `sysl.fmt.hex` or declares a `hex` of its own, which is then the one the name means. Only the
+path written out in full, `sysl.hex(255)`, is told that the name is private to module `sysl`.
 
 **A dotted reference names a module by the longest prefix of it that is one.** A program holding both
 `a` and `a.b` reads `a.b.f` as `a.b`'s `f` rather than as `a`'s `b`. Everything left of the module

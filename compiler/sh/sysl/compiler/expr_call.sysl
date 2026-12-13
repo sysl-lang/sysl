@@ -817,6 +817,11 @@ private module_path_of(cx: &Analyzer, receiver: Expr, name: string) -> Option[st
 names_a_function(cx: &Analyzer, written: string) -> bool =
     !function_keys(cx, written).is_empty() || extern_key(cx, written).is_some()
 
+// Whether more than one wildcard offers a function of this spelling, which `function_keys_of` answers
+// with nothing so that the call can report the ambiguity.
+private function_offered_twice(cx: &Analyzer, written: string) -> bool =
+    offered_by(cx.an, cx.scope, written, k -> !overload_keys(cx.an, k).is_empty()).len() > 1
+
 // Whether `written` names a function or `extern` the reader's file may call.
 private names_a_reachable_function(cx: &Analyzer, written: string) -> bool
     if extern_key(cx, written).is_some() then return true
@@ -992,11 +997,22 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
     // name for the reason the nearest binding always does.
     if shadowed then return call_through(cx, span, name, args, expected)
 
+    // **A function the entry file's body keeps is still the program's own name** where the call is
+    // out of its reach (a `static` initializer, a `const`): it is told why it cannot be called rather
+    // than losing the name to a library value of the spelling (the prelude's `f` and `s`).
+    if !names_a_function(cx, name)
+        val captured = body_only_call(cx, span, name)
+
+        if captured.is_some() then return captured.unwrap()
+    end if
+
     // **Module storage holding a callable is called through it** -- the shape every C interface that
     // calls back leaves a binding in, the closure having to be kept somewhere that outlives the call.
     // **The module's own storage beats a library's function of the spelling** (the prelude's `cpu()`
-    // beside a program's `var cpu: &Fn() -> Cpu`), as it does for a read and for `&cpu`.
-    if (!names_a_function(cx, name) || own_module_storage(cx, name)) &&
+    // beside a program's `var cpu: &Fn() -> Cpu`), as it does for a read and for `&cpu`. **Two
+    // wildcards offering a function of the name name one too**, ambiguously, and the call says so: a
+    // third wildcard's storage of the spelling (the standard module's `f`) is no answer to them.
+    if (!(names_a_function(cx, name) || function_offered_twice(cx, name)) || own_module_storage(cx, name)) &&
        (lookup_value_key(cx, cx.an.tables.vals, name).is_some() ||
         lookup_value_key(cx, cx.an.tables.extern_vars, name).is_some()) then
         return call_value(cx, span, callee, args, expected)
@@ -1069,7 +1085,7 @@ private special_form(cx: &Analyzer, span: Span, written: string, args: Buf[Expr]
 
         if va.is_some() then return va
 
-    // Only the interpolation hole's `$str` reaches `str_of`; `str` is an ordinary name.
+    // Only the interpolation hole's `$str` reaches `hole_of`; `str` is an ordinary name.
     if name == HoleRender then
         if args.len() != 1 then return Some(cx.err(span, "a hole takes exactly one value"))
 
@@ -2728,63 +2744,29 @@ private one_arg(v: TExpr) -> Buf[TExpr]
     out
 end one_arg
 
-// The string of a value already read -- what an interpolation hole and `x.to_string()` both become,
-// so the two spellings lower to the same code. `form` is what a bound's refusal names as the
-// reader's own spelling: `"interpolation"` or `"to_string"`.
+// An interpolation hole's value -- what `x.to_string()` becomes too, through `Display`'s provided
+// member, so the two spellings lower to the same code.
 //
-// **A rendering splits on whether the value is a scalar.** A float is written as Rust's `{}` writes it, at
-// its own width: the fewest digits that read back as a value of that type, set out positionally
-// (`sysl.fmt.format_real_plain`). A number, a bool, a character and a `string` each go out directly;
-// everything else writes itself into a buffer through its `Display`, and the bytes that land there
-// become the string.
-str_of(cx: &Analyzer, span: Span, v: TExpr, form: string) -> TExpr
-    // A `new` type that overrides `Display`, and every subtype narrowing one, renders through that
-    // block, never through its scalar's direct path.
-    if replaces_display(cx, texpr_type(v)) then return str_render(cx, span, v, form)
-
-    val plain = plain_float_call(cx, span, v)
-
-    if plain.is_some() then return plain.unwrap()
-
-    if scalar_render(texpr_type(v)) then return TExpr(span, TStr(v))
-
-    str_render(cx, span, v, form)
-end str_of
-
-// An interpolation hole's value, as `str_of` reads it except that a value rendering itself goes
-// through the library's `` `interpolation hole` `` (`hole_render`) rather than its own `Display`
-// named here.
+// **A rendering splits on whether the value is a scalar.** An integer, a bool, a character and a
+// `string` each go out directly; every other value -- a float among them -- writes itself through the
+// library's `` `interpolation hole` `` (`hole_render`) into the sink the interpolation is written into,
+// so a hole makes no string of its own. A float's `Display` writes it as Rust's `{}` does, at its own
+// width: the fewest digits that read back as a value of that type, set out positionally. A `new` type
+// that overrides `Display`, or a subtype narrowing one, renders through that block, never through its
+// scalar's direct path.
 hole_of(cx: &Analyzer, span: Span, v: TExpr) -> TExpr
-    if replaces_display(cx, texpr_type(v)) then return hole_render(cx, span, v)
+    val ty = texpr_type(v)
 
-    val plain = plain_float_call(cx, span, v)
+    if replaces_display(cx, ty) then return hole_render(cx, span, v)
 
-    if plain.is_some() then return plain.unwrap()
+    val float = underlying(ty) match
+        Floating(_, _, _) -> true
+        _ -> false
 
-    if scalar_render(texpr_type(v)) then return TExpr(span, TStr(v))
+    if !float && scalar_render(ty) then return TExpr(span, TStr(v))
 
     hole_render(cx, span, v)
 end hole_of
-
-// `str` of a float: the library's plain renderer for its width, the value crossing at that width so
-// that its digits are the ones the width needs. None where the value is not a float.
-private plain_float_call(cx: &Analyzer, span: Span, v: TExpr) -> Option[TExpr]
-    val ty = texpr_type(v)
-
-    val at: (string, Type) = underlying(ty) match
-        Floating(32, _, _) -> ("format_f32_plain", Floating(32, false, None))
-        Floating(16, true, _) -> ("format_bf16_plain", Floating(16, true, None))
-        Floating(16, _, _) -> ("format_f16_plain", Floating(16, false, None))
-        Floating(128, _, _) -> ("format_f128_plain", Floating(128, false, None))
-        Floating(_, _, _) -> ("format_real_plain", real_type())
-        _ -> ("", Unknown)
-
-    if at.0 == "" then return None
-
-    val value = if type_eq(ty, at.1) then v else TExpr(span, TCast(v, at.1))
-
-    Some(library_result_call(cx, span, at.0, value))
-end plain_float_call
 
 // Which of a specifier's two counts is a `*` read at run time: the width, the precision, or both.
 private spec_star_slots(spec: string) -> (bool, bool)
@@ -3619,16 +3601,6 @@ end qualified_variant
 
 // -- a call of a declared function ----------------------------------------------------------------
 
-// The key of a variant the standard module declares and keeps to itself, where a bare name reached
-// nothing else. It is the enum's reach the variant is held to, which `access_for` already answers.
-private library_variant(cx: &Analyzer, written: string) -> Option[string]
-    val key = module_qualify(AutoImportedModule, written)
-
-    if enum_of_variant(cx.an, key).is_none() || reachable_key(cx.an, key, cx.scope) then return None
-
-    Some(key)
-end library_variant
-
 // The keys the declarations of one written name are filed under, in the reader's own terms.
 function_keys(cx: &Analyzer, written: string) -> Buf[string]
     val found = function_keys_of(cx, written)
@@ -3724,22 +3696,15 @@ function_keys_of(cx: &Analyzer, written: string) -> Buf[string]
     if offered_by(cx.an, cx.scope, written, k -> !overload_keys(cx.an, k).is_empty()).len() > 1
         return buf()
 
-    // **THE LIBRARY IS THE ONE WILDCARD WHOSE RESTRICTION IS REPORTED.** It is reached without an
-    // import and searched after everything else, so a bare name that resolved is a name nothing
-    // questioned -- and where the standard module is what declares the spelling and keeps it,
-    // saying so is a better answer than saying the name does not exist. Every other wildcard offers
-    // only what the reader may name, so a name it keeps is simply not there: `import geom.*` over a
-    // helper `geom` keeps answers `undefined function`, which is the reference's own answer.
-    var kept: Option[string] = None
-
+    // **A wildcard offers only what the reader may name, and the library is a wildcard like any
+    // other.** It is reached without an import, so a name the standard module keeps to itself would
+    // otherwise take a spelling out of every program's hands: a program's bare `hex` is its own name
+    // or an undefined one, never the library's private helper. Only the path written out in full,
+    // `sysl.hex`, is told the name is private.
     for at in im.wildcards
-        val key = module_qualify(at, written)
-        val set = overload_keys(cx.an, key)
+        val set = overload_keys(cx.an, module_qualify(at, written))
 
-        if !set.is_empty()
-            if reachable_key(cx.an, set[0], cx.scope) then return set
-
-            if at == AutoImportedModule && kept.is_none() then kept = Some(key)
+        if !set.is_empty() && reachable_key(cx.an, set[0], cx.scope) then return set
 
     // A name handed over as a key is one already.
     //
@@ -3775,11 +3740,7 @@ function_keys_of(cx: &Analyzer, written: string) -> Buf[string]
         if !set.is_empty() then return set
     end if
 
-    val last = overload_keys(cx.an, here)
-
-    if !last.is_empty() || kept.is_none() then return last
-
-    overload_keys(cx.an, kept.unwrap())
+    overload_keys(cx.an, here)
 end function_keys_of
 
 // Every key a written **dotted** path could name, in the order a call asks them: the alias an
@@ -3929,14 +3890,6 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         val ext = extern_key(cx, written)
 
         if ext.is_some() then return extern_named_call(cx, span, written, ext.unwrap(), args)
-
-        // **A variant of an enum the library keeps is out of reach rather than undefined**, the
-        // same asymmetry a function or a type it keeps has: a variant is named without naming its
-        // enum, and the library is searched after everything else, so nothing else can have
-        // answered.
-        val kept = library_variant(cx, written)
-
-        if kept.is_some() then return cx.err(span, out_of_reach(cx.an, kept.unwrap()))
 
         val rivals = offered_by(cx.an, cx.scope, written,
                                 k -> !overload_keys(cx.an, k).is_empty() || cx.an.tables.types.has(k))

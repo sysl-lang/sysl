@@ -448,6 +448,31 @@ module demo.text
 byte_length(s: []const u8) -> usize = s.len
 ```
 
+**A doc comment documents the run of consecutive declarations directly below it**, so one comment can
+describe a family of functions written together. The run ends at a blank line, or at a declaration that
+has a doc comment of its own, which starts a run of its own. Annotations and `//` lines between two
+members do not end it, and the members may be of different kinds (a function and a constant) or members
+of one `struct`, `enum`, `trait` or `impl` body:
+
+```sysl
+module demo.words
+
+/** Reads a little-endian word from the front of a slice. */
+get_u16(b: []const u8) -> u16 = u16(b[0]) | u16(b[1]) << 8
+get_u32(b: []const u8) -> u32 = u32(get_u16(b)) | u32(get_u16(b[2..])) << 16
+
+/** Answers the length in bytes. */
+byte_length(s: []const u8) -> usize = s.len
+words(s: []const u8) -> usize = s.len / 2
+
+checksum(s: []const u8) -> u8 = 0
+```
+
+`sysl doc` shows each run as one entry: the heading of every member, each with its own anchor, then all
+their signatures in one block, then the shared text once. Here `get_u16` and `get_u32` share the first
+comment, and `byte_length` and `words` the second. `checksum` comes after a blank line, so it is
+undocumented. In a type's member table, a run is one row that lists every name and signature.
+
 ### Tags
 
 A tag is `@name` **at the start of a line**, and nowhere else, so an `@` inside a sentence is plain

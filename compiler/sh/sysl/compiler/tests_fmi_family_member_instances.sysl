@@ -1,0 +1,232 @@
+module sh.sysl.compiler
+@tests
+
+// **A family member named in a bound-checked body exists at every instance.** A body checked under
+// `I: Integer` may say `I.wrap`, and an instance at a subtype -- which a call's bare argument never
+// makes (`tests_fbb_family_base_binding.sysl`) but a slice, a `Buf`, a generic type, a function's
+// address and a `new` type do -- finds it through the base: the base's bits, then the subtype's own
+// check where it has one (`member_call.sysl`'s `integer_type_argument`). A bound that only REQUIRES
+// the family (`trait Tr: Integer`) promises the same (`requires_integer`).
+//
+// Axes: what makes the instance (a `[]I`, a `&Buf[I]`, `struct Box[T: Integer]`, `&w[Small]`, a `new`
+// type inferred); the subtype (a range, a range over a range, a `new` with a range, a `new` over a
+// range, a predicate); the member (`wrap` as receiver, `wrap` of a subtype value, `::Min`/`::Max`, a
+// sum, `max`, a comparison); whether the result stays in the type (runs) or leaves it (traps with the
+// type's own message); the bound (the family, a trait requiring it).
+//
+// Skipped: `FixedPoint`, which promises no receiverless member a subtype lacks; a subtype of an enum
+// under `SimpleEnum`, which cannot be declared (pinned below).
+
+private fmi_small() -> string = "type Small = int within 0..2\n\n"
+
+// What a program that must stop itself said, or why it did not stop.
+private fmi_trapped(text: string) -> string
+    val out = enm_outcome(text)
+
+    if out.1 then return s"it exited cleanly: ${out.0}"
+
+    out.0
+end fmi_trapped
+
+@test("wrap under an Integer bound answers at a slice of a constrained type")
+fmi_wrap_at_a_slice()
+    if !enm_ready() then return
+
+    val out = enm_ran(fmi_small() + "first[I: Integer](xs: []I) -> I = I.wrap(xs[0] + 1)\n" +
+                      "main()\n    var xs: [1]Small = [1]\n    println(first(xs[..]))\n")
+
+    assert(enm_says(out, "2"), out)
+    assert(!enm_says(out, "has no associated function"), out)
+
+@test("wrap at a Buf of a constrained type")
+fmi_wrap_at_a_buf()
+    if !enm_ready() then return
+
+    val out = enm_ran("import sysl.buf.{Buf, buf}\n\n" + fmi_small() +
+                      "last[I: Integer](xs: &Buf[I]) -> I = I.wrap(xs[xs.len() - 1] + 1)\n" +
+                      "main()\n    var b: Buf[Small] = buf()\n    b.push(1)\n    println(last(b))\n")
+
+    assert(enm_says(out, "2"), out)
+
+@test("a generic type's method reaches wrap at a constrained argument, and its own parameter is the base")
+fmi_wrap_in_a_generic_type()
+    if !enm_ready() then return
+
+    val out = enm_ran(fmi_small() + "struct Box[T: Integer]\n    v: T\n\nimpl[T: Integer] Box[T]\n" +
+                      "    next(self) -> T = T.wrap(self.v + 1)\n" +
+                      "    pick[U: Integer](self, u: U) -> U = U.wrap(self.v + 1)\n\n" +
+                      "main()\n    val one: Small = 1\n    val two: Small = 2\n" +
+                      "    val b: Box[Small] = Box(one)\n    println(b.next(), Box(two).pick(two))\n")
+
+    assert(enm_says(out, "2 3"), out)
+
+@test("a function's address at a written constrained type reaches wrap")
+fmi_wrap_through_an_address()
+    if !enm_ready() then return
+
+    val out = enm_ran(fmi_small() + "type Slot = new u8 within 0..<200\n\n" +
+                      "w[I: Integer](n: I) -> I = I.wrap(n + 1)\n" +
+                      "bump[I: Integer](n: I) -> I = I.wrap(n +% n)\n" +
+                      "main()\n    val f = &w[Small]\n    val g = &bump[Slot]\n    val s: Small = 1\n" +
+                      "    println(f(s), u8(g(Slot(60))))\n")
+
+    assert(enm_says(out, "2 120"), out)
+
+@test("a new type with a range, inferred, wraps and stays the new type")
+fmi_wrap_at_a_ranged_new_type()
+    if !enm_ready() then return
+
+    val out = enm_ran("type Slot = new u8 within 0..<200\n\nw[I: Integer](n: I) -> I = I.wrap(n +% n)\n" +
+                      "main()\n    println(u8(w(Slot(60))))\n")
+
+    assert(enm_says(out, "120"), out)
+
+@test("a wrap that leaves a ranged new type traps with the type's own message")
+fmi_wrap_leaving_a_new_type_traps()
+    if !enm_ready() then return
+
+    val said = fmi_trapped("type Slot = new u8 within 0..<200\n\nw[I: Integer](n: I) -> I = I.wrap(n +% n)\n" +
+                           "main()\n    println(u8(w(Slot(120))))\n")
+
+    assert(enm_says(said, "value outside the range of 'Slot'"), said)
+
+@test("a wrap that leaves a constrained type traps at a slice instance")
+fmi_wrap_leaving_the_range_traps()
+    if !enm_ready() then return
+
+    val said = fmi_trapped(fmi_small() + "wr[I: Integer](xs: []I) -> I = I.wrap(xs[0] + 5)\n" +
+                           "main()\n    var xs: [1]Small = [2]\n    println(wr(xs[..]))\n")
+
+    assert(enm_says(said, "value outside the range of 'Small'"), said)
+
+@test("a sum that leaves a constrained type traps at a slice instance")
+fmi_sum_leaving_the_range_traps()
+    if !enm_ready() then return
+
+    val said = fmi_trapped(fmi_small() + "sum[I: Integer](xs: []I) -> I = xs[0] + xs[0]\n" +
+                           "main()\n    var xs: [1]Small = [2]\n    println(sum(xs[..]))\n")
+
+    assert(enm_says(said, "value outside the range of 'Small'"), said)
+
+@test("a generic type's wrap that leaves the range traps")
+fmi_generic_type_wrap_traps()
+    if !enm_ready() then return
+
+    val said = fmi_trapped(fmi_small() + "struct Box[T: Integer]\n    v: T\n\nimpl[T: Integer] Box[T]\n" +
+                           "    next(self) -> T = T.wrap(self.v + 1)\n\n" +
+                           "main()\n    val s: Small = 2\n    println(Box(s).next())\n")
+
+    assert(enm_says(said, "value outside the range of 'Small'"), said)
+
+@test("a predicate subtype's wrap runs the predicate")
+fmi_wrap_runs_a_predicate()
+    if !enm_ready() then return
+
+    val said = fmi_trapped("type Even = int where value % 2 == 0\n\nstruct Box[T: Integer]\n    v: T\n\n" +
+                           "impl[T: Integer] Box[T]\n    next(self) -> T = T.wrap(self.v + 1)\n\n" +
+                           "main()\n    val e: Even = 4\n    println(Box(e).next())\n")
+
+    assert(enm_says(said, "value refused by the 'where' predicate of 'Even'"), said)
+
+@test("every member Integer promises answers at each kind of subtype held in a slice")
+fmi_every_member_at_every_subtype()
+    if !enm_ready() then return
+
+    val out = enm_ran(fmi_small() + "type Slot = new u8 within 0..<200\ntype Tiny = Small within 0..1\n" +
+                      "type NS = new Small\n\n" +
+                      "a1[I: Integer](xs: []I) -> I = I.wrap(xs[0] + 0)\n" +
+                      "a5[I: Integer](xs: []I) -> I = I::Max\n" +
+                      "a6[I: Integer](xs: []I) -> I = I::Min\n" +
+                      "a8[I: Integer](xs: []I) -> I = xs[0] + xs[0]\n" +
+                      "a9[I: Integer](xs: []I) -> I = xs[0].max(xs[0])\n" +
+                      "a11[I: Integer](xs: []I) -> u64 = u64.wrap(xs[0])\n" +
+                      "a12[I: Integer](xs: []I) -> I = xs[0] +% xs[0]\n" +
+                      "a13[I: Integer](xs: []I) -> I = xs[0] * 1\n" +
+                      "a16[I: Integer](xs: []I) -> bool = xs[0] < xs[0]\n\n" +
+                      "all[I: Integer](xs: []I)\n" +
+                      "    println(int(a1(xs)), int(a5(xs)), int(a6(xs)), int(a8(xs)), int(a9(xs)), a11(xs), " +
+                      "int(a12(xs)), int(a13(xs)), a16(xs))\n\n" +
+                      "main()\n    var xs: [1]Small = [1]\n    all(xs[..])\n" +
+                      "    var ys: [1]Slot = [Slot(1)]\n    all(ys[..])\n" +
+                      "    var ts: [1]Tiny = [0]\n    all(ts[..])\n" +
+                      "    var ns: [1]NS = [NS(1)]\n    all(ns[..])\n")
+
+    assert(enm_says(out, "1 2 0 2 1 1 2 1 false\n1 199 0 2 1 1 2 1 false\n0 1 0 0 0 0 0 0 false\n" +
+                         "1 2 0 2 1 1 2 1 false"), out)
+
+@test("a bound that requires Integer promises wrap, at the definition and at a subtype instance")
+fmi_a_trait_requiring_the_family()
+    if !enm_ready() then return
+
+    val out = enm_ran(fmi_small() + "trait Tr: Integer\n    tag(self) -> int\n\n" +
+                      "impl Tr for int\n    tag(self) -> int = 1\n\n" +
+                      "w[I: Tr](n: I) -> I = I.wrap(n + 1)\n" +
+                      "t[I: Tr](xs: []I) -> I = I.wrap(xs[0] + 1)\n" +
+                      "u[I: Tr](xs: []I) -> u64 = u64.wrap(xs[0]) + u64.wrap(xs[0].tag())\n\n" +
+                      "main()\n    val s: Small = 1\n    println(w(s), w(5))\n" +
+                      "    var xs: [1]Small = [1]\n    println(t(xs[..]), u(xs[..]))\n")
+
+    assert(enm_says(out, "2 6\n2 2"), out)
+    assert(!enm_says(out, "no trait declares an associated function 'wrap'"), out)
+
+@test("a new type over a constrained type has that type's extremes, written or through a parameter")
+fmi_extremes_of_a_new_type_over_a_range()
+    if !enm_ready() then return
+
+    val out = enm_ran(fmi_small() + "type NS = new Small\ntype NR = new Small within 0..1\n" +
+                      "type Tiny = Small within 0..1\n\n" +
+                      "top[I: Integer](xs: []I) -> I = I::Max\nwidest[T](xs: []T) -> T = T::Max\n\n" +
+                      "main()\n    var ns: [1]NS = [NS(1)]\n    var nr: [1]NR = [NR(1)]\n" +
+                      "    println(int(NS::Max), int(NS::Min), int(top(ns[..])), int(widest(ns[..])))\n" +
+                      "    println(int(NR::Max), int(top(nr[..])), int(widest(nr[..])), Tiny::Max)\n")
+
+    assert(enm_says(out, "2 0 2 2\n1 1 1 1"), out)
+
+@test("a new type over a predicate subtype has no readable extreme, and is told so under its own name")
+fmi_extremes_under_a_predicate()
+    if !enm_ready() then return
+
+    val said = enm_err("type Even = int where value % 2 == 0\ntype NE = new Even\n\n" +
+                       "main()\n    println(int(NE::Max))\n")
+
+    assert(enm_says(said, "'NE::Max' needs a 'within' range"), said)
+
+    val low = enm_err("type Even = int where value % 2 == 0\ntype NE = new Even\n\n" +
+                      "main()\n    println(int(NE::Min))\n")
+
+    assert(enm_says(low, "'NE::Min' needs a 'within' range"), low)
+
+@test("a new type over a constrained type still checks that type's range")
+fmi_a_new_type_keeps_its_bases_check()
+    if !enm_ready() then return
+
+    val said = fmi_trapped(fmi_small() + "type NS = new Small\n\nmain(args: []string)\n" +
+                           "    println(int(NS(args.len + 4)))\n")
+
+    assert(enm_says(said, "value outside the range of 'Small'"), said)
+
+@test("wrap written on a constrained type's own name, outside a generic, is still refused")
+fmi_wrap_on_the_written_name_is_refused()
+    if !enm_ready() then return
+
+    val said = enm_err(fmi_small() + "main()\n    println(Small.wrap(5))\n")
+
+    assert(enm_says(said, "'Small' is a type, not a value, and has no member 'wrap' — what a constrained " +
+                          "type offers under its own name is written with '::'"), said)
+
+@test("a new type reaching wrap through its base still converts to that base nowhere else")
+fmi_a_new_type_keeps_its_identity()
+    if !enm_ready() then return
+
+    val said = enm_err("type Slot = new u8 within 0..<200\n\nw[I: Integer](n: I) -> I = I.wrap(n +% n)\n" +
+                       "takes(n: u8) -> u8 = n\n\nmain()\n    println(takes(w(Slot(3))))\n")
+
+    assert(enm_says(said, "'n' of 'takes' is u8, but Slot was given"), said)
+
+@test("no subtype of an enum can be declared, so SimpleEnum has no instance to miss a member at")
+fmi_no_subtype_of_an_enum()
+    if !enm_ready() then return
+
+    val said = enm_err("enum Colour\n    Red\n    Green\n\ntype Paint = new Colour\n\nmain()\n    println(1)\n")
+
+    assert(enm_says(said, "a constrained subtype's base must be an integer, a float, or 'char', not Colour"), said)

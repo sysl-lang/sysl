@@ -1,0 +1,92 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// `to_string` and `debug_string` are the library's provided members of `Display` and `Debug`
+// (`library/sysl/display.sysl`, `library/sysl/debug.sysl`), so they meet every place a trait member
+// goes: a const fn, a trait object, a bound, a raw pointer reaching its pointee, a type with a `Drop`,
+// and an `override` in the block.
+
+// What a program prints, or what building it was refused with.
+private lpm_ran(text: string) -> string
+    if !clang_available() then return "skipped"
+
+    val root = make_temp_dir("sysl-lpm").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text + out.err.unwrap_or("")
+end lpm_ran
+
+private lpm_says(text: string, expected: string)
+    val said = lpm_ran(text)
+
+    if said == "skipped" || std_root().is_err()
+        println("skipped: no clang or no standard module source on this machine")
+        return
+
+    assert_eq(said, expected)
+
+private lpm_p() -> string =
+    "struct P\n    x: int\n\n" +
+    "impl Display for P\n    display(self, out: *Writer, fmt: FormatSpec) = display_str(s\"<${self.x}>\", out, fmt)\n\n"
+
+@test("a const fn calling to_string folds to the Display string")
+lpm_const_fn()
+    lpm_says("const named(n: int) -> string = n.to_string()\n\nconst N: string = named(42)\n\n" +
+             "const B: string = true.to_string()\n\nprintln(N, B, N.len)\n", "42 true 2\n")
+
+@test("a trait object of Display answers to_string, held and passed")
+lpm_trait_object()
+    lpm_says(lpm_p() + "shown(d: &Display) -> string = d.to_string()\n\n" +
+             "val dp: &Display = P(4)\nprintln(dp.to_string(), shown(P(5)), shown(7))\n", "<4> <5> 7\n")
+
+@test("a bound reaches both members: T: Display its to_string, T: Debug its debug_string")
+lpm_bounds()
+    lpm_says(lpm_p() + "shown[T: Display](t: T) -> string = t.to_string()\n\n" +
+             "dbg[T: Debug](t: T) -> string = t.debug_string()\n\n" +
+             "println(shown(P(1)), shown(2.5), shown('c'), dbg(P(3)), dbg(\"s\"), dbg(Some(1)))\n",
+             "<1> 2.5 c P(x: 3) \"s\" Some(1)\n")
+
+// A fix: on 0.19 `pk.to_string()` named an undefined `@ptr.int.display` and failed to link.
+@test("a raw pointer's to_string and debug_string reach the pointee, as any pointee member does")
+lpm_pointer_pointee()
+    lpm_says(lpm_p() + "var k = 3\nval pk: *int = &k\nvar p = P(8)\nval pp: *P = &p\nval cp: *const P = &p\n" +
+             "println(pk.to_string(), pk.debug_string(), pp.to_string(), pp.debug_string(), cp.to_string())\n" +
+             "k = 4\nprintln(pk.to_string())\n",
+             "3 3 <8> P(x: 8) <8>\n4\n")
+
+@test("a type with a Drop answers both through its reference, and drops once, after")
+lpm_drop_type()
+    lpm_says("struct D\n    n: int\n\nimpl Drop for D\n    drop(*self) = println(\"drop\")\n\n" +
+             "impl Display for D\n    display(self, out: *Writer, fmt: FormatSpec) = display_str(\"d\", out, fmt)\n\n" +
+             "f()\n    val d: &D = D(1)\n\n    println(d.to_string(), d.debug_string())\n    println(\"after\")\n\nf()\n",
+             "d D(n: 1)\nafter\ndrop\n")
+
+@test("an override replaces the member alone: the hole still asks the trait's own method")
+lpm_override_keeps_holes()
+    lpm_says("struct Own\n    n: int\n\n" +
+             "impl Display for Own\n    display(self, out: *Writer, fmt: FormatSpec) = display_str(\"shown\", out, fmt)\n\n" +
+             "    override to_string(self) -> string = \"mine\"\n\n" +
+             "impl Debug for Own\n    debug(self, out: *Writer, fmt: FormatSpec) = display_str(\"dbg\", out, fmt)\n\n" +
+             "    override debug_string(self) -> string = \"my debug\"\n\n" +
+             "shown[T: Display](t: T) -> string = t.to_string()\n\n" +
+             "println(Own(1).to_string(), Own(1).debug_string(), s\"${Own(1)}\", f\"${Own(1)}%?\", shown(Own(1)))\n",
+             "mine my debug shown dbg mine\n")

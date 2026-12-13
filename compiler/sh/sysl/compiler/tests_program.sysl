@@ -975,7 +975,7 @@ a_specifier_is_handed_to_the_renderer()
     assert(out.contains("TRender"), out)
     assert(!out.contains("TFormat"), out)
     // The specifier travels as format_spec_at's const string argument: "-12.3s" in hex.
-    assert(out.contains("sysl.fmt$format_spec_at.") && out.contains("2d31322e3373"), out)
+    assert(out.contains("$format_spec_at.") && out.contains("2d31322e3373"), out)
 
 // -- what 'derives' writes ----------------------------------------------------------------------
 
@@ -1167,19 +1167,19 @@ an_enum_reads_an_integer_through_try()
 
     val out = shown(src, "use")
 
-    assert(out.contains("result: TEnumTry"), out)
-    assert(out.contains("en: Colour"), out)
-    assert(out.contains("optTy: sysl.Option[Colour]"), out)
-    assert(out.contains("some: EnumVariant"), out)
-    assert(out.contains("none: EnumVariant"), out)
+    // `try` is the library's `FromRepr` member over every simple enum, instantiated at the enum and
+    // the argument's integer type; what it answers at run time is `tests_enm_enum_conversion_run`'s.
+    assert(out.contains("SimpleEnum.try.Colour.int\""), out)
+    assert(out.contains("retTy: sysl.Option[Colour]"), out)
 
-    // It is the conversion `Colour(n)` is, so what it refuses is what that refuses.
+    // It is an ordinary library member, so a wrong call is refused as any member's is.
     assert(says(complaints("enum Colour\n    Red\n\nuse() -> bool = Colour.try(1, 2).is_some()\n"),
-                "'Colour' takes exactly one integer argument"),
+                "associated function 'FromRepr.try' takes 1 argument, but 2 arguments were given"),
            listed(complaints("enum Colour\n    Red\n\nuse() -> bool = Colour.try(1, 2).is_some()\n")))
 
     assert(says(complaints("enum Colour\n    Red\n\nuse() -> bool = Colour.try(\"x\").is_some()\n"),
-                "'Colour' converts an integer, but the value has type string"),
+                "'try' of every 'SimpleEnum' requires its type parameter 'I' to implement 'Integer', " +
+                "but string does not"),
            listed(complaints("enum Colour\n    Red\n\nuse() -> bool = Colour.try(\"x\").is_some()\n")))
 
     // An enum that carries data is refused here rather than left to the member lookup, so the
@@ -1372,17 +1372,28 @@ a_value_renders_through_its_display()
     val text = point() + "impl Display for P\n" +
         "    display(self, out: *Writer, fmt: FormatSpec) = display_str(\"p\", out, fmt)\n\n" +
         "probe(p: P) -> string = p.to_string()\n"
-    val shown_text = shown(text, "probe")
+
+    // `to_string` is `Display`'s own member, so the call reaches P's instance of it, and that is
+    // where the rendering is: into a sink, through the library's interpolation hole, which picks
+    // `Display` while compiling and inlines away (that it reaches `P.display` is
+    // `tests_sfm_special_form_locals`' "P!").
+    assert(shown(text, "probe").contains("name: \"P.to_string\""), shown(text, "probe"))
+
+    val shown_text = shown(text, "P.to_string")
 
     assert(shown_text.index_of("TRender").is_some(), shown_text)
-    assert(shown_text.index_of("method: \"P.display\"").is_some(), shown_text)
+    assert(shown_text.index_of("method: \"sysl$interpolation hole.P\"").is_some(), shown_text)
     assert(shown_text.index_of("struct: sysl.FormatSpec").is_some(), shown_text)
 
 @test("and a scalar goes out directly, since the two render alike and one builds no sink")
 a_scalar_renders_directly()
     if no_library() then return
 
-    val shown_text = shown("probe(n: int) -> string = n.to_string()\n", "probe")
+    val src = "probe(n: int) -> string = n.to_string()\n"
+
+    assert(shown(src, "probe").contains("name: \"bound.sysl$Integer.to_string.int\""), shown(src, "probe"))
+
+    val shown_text = shown(src, "bound.sysl$Integer.to_string.int")
 
     assert(shown_text.index_of("TStr").is_some(), shown_text)
     assert(shown_text.index_of("TRender").is_none(), shown_text)

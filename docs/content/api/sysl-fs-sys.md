@@ -9,71 +9,44 @@ requires: "requires { os }"
 
 ## Index
 
-[`access_execute`](#access_execute) [`access_exists`](#access_exists) [`access_read`](#access_read) [`access_write`](#access_write) [`lock_exclusive`](#lock_exclusive) [`lock_release`](#lock_release) [`lock_shared`](#lock_shared) [`open_append`](#open_append) [`open_create`](#open_create) [`open_dsync`](#open_dsync) [`open_exclusive`](#open_exclusive) [`open_nofollow`](#open_nofollow) [`open_read`](#open_read) [`open_sync`](#open_sync) [`open_truncate`](#open_truncate) [`open_uncached`](#open_uncached) [`open_write`](#open_write) [`seek_current`](#seek_current) [`seek_end`](#seek_end) [`seek_start`](#seek_start) [`stat_created`](#stat_created) [`times_accessed`](#times_accessed) [`times_modified`](#times_modified) [`Stat`](#stat)
+[`access_exists`](#access_exists) [`access_execute`](#access_execute) [`access_write`](#access_write) [`access_read`](#access_read) [`lock_shared`](#lock_shared) [`lock_exclusive`](#lock_exclusive) [`lock_release`](#lock_release) [`open_dsync`](#open_dsync) [`open_exclusive`](#open_exclusive) [`open_nofollow`](#open_nofollow) [`open_read`](#open_read) [`open_write`](#open_write) [`open_create`](#open_create) [`open_truncate`](#open_truncate) [`open_append`](#open_append) [`open_sync`](#open_sync) [`open_uncached`](#open_uncached) [`seek_start`](#seek_start) [`seek_current`](#seek_current) [`seek_end`](#seek_end) [`stat_created`](#stat_created) [`times_accessed`](#times_accessed) [`times_modified`](#times_modified) [`Stat`](#stat)
 
 ## Constants
 
+### `access_exists`
+
 ### `access_execute`
 
-```sysl
-const access_execute: int = 1
-```
+### `access_write`
 
-### `access_exists`
+### `access_read`
 
 ```sysl
 const access_exists: int = 0
+const access_execute: int = 1
+const access_write: int = 2
+const access_read: int = 4
 ```
 
 What `sysl_fs_access` is asked: whether anything is at the path at all, or whether the program may
 read it, write it or execute it. They are POSIX's numbers for the same questions.
 
-### `access_read`
-
-```sysl
-const access_read: int = 4
-```
-
-### `access_write`
-
-```sysl
-const access_write: int = 2
-```
+### `lock_shared`
 
 ### `lock_exclusive`
-
-```sysl
-const lock_exclusive: int = 2
-```
 
 ### `lock_release`
 
 ```sysl
-const lock_release: int = 8
-```
-
-### `lock_shared`
-
-```sysl
 const lock_shared: int = 1
+const lock_exclusive: int = 2
+const lock_release: int = 8
 ```
 
 The bits of `sysl_fs_lock`'s and `sysl_fs_lock_now`'s `how`: a lock others may share, one nobody
 else may hold, or giving up whichever this descriptor holds. They are this interface's own numbers,
 and happen to be `flock`'s `LOCK_SH`, `LOCK_EX` and `LOCK_UN` on Linux, Android and every BSD,
 so a supplier over `flock` passes them through.
-
-### `open_append`
-
-```sysl
-const open_append: u32 = 16
-```
-
-### `open_create`
-
-```sysl
-const open_create: u32 = 4
-```
 
 ### `open_dsync`
 
@@ -104,8 +77,20 @@ without it answers `UNSUPPORTED` rather than follow the link.
 
 ### `open_read`
 
+### `open_write`
+
+### `open_create`
+
+### `open_truncate`
+
+### `open_append`
+
 ```sysl
 const open_read: u32 = 1
+const open_write: u32 = 2
+const open_create: u32 = 4
+const open_truncate: u32 = 8
+const open_append: u32 = 16
 ```
 
 The bits of `sysl_fs_open`'s `flags`. They are this interface's own numbers rather than any
@@ -124,12 +109,6 @@ const open_sync: u32 = 128
 Every write returns once the data and the metadata needed to read it back are on the device:
 `O_SYNC`.
 
-### `open_truncate`
-
-```sysl
-const open_truncate: u32 = 8
-```
-
 ### `open_uncached`
 
 ```sysl
@@ -140,28 +119,16 @@ Bypass the operating system's page cache: `O_DIRECT` on Linux, `fcntl(F_NOCACHE)
 supplier with neither refuses the open rather than hand back a cached file. Linux then requires the
 buffer, the offset and the length of every transfer to be multiples of the device's block size.
 
-### `open_write`
-
-```sysl
-const open_write: u32 = 2
-```
+### `seek_start`
 
 ### `seek_current`
-
-```sysl
-const seek_current: int = 1
-```
 
 ### `seek_end`
 
 ```sysl
-const seek_end: int = 2
-```
-
-### `seek_start`
-
-```sysl
 const seek_start: int = 0
+const seek_current: int = 1
+const seek_end: int = 2
 ```
 
 Where `sysl_fs_seek` counts from: the start of the file, the current position, or the end.
@@ -176,18 +143,15 @@ The bit of `Stat.has` saying `created_s` and `created_ns` hold the entry's birth
 
 ### `times_accessed`
 
+### `times_modified`
+
 ```sysl
 const times_accessed: int = 1
+const times_modified: int = 2
 ```
 
 The bits of `sysl_fs_set_times`'s `given`: which of the two times the call sets. A time whose bit
 is clear is left as it is, and the number passed for it means nothing.
-
-### `times_modified`
-
-```sysl
-const times_modified: int = 2
-```
 
 ## Types
 

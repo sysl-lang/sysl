@@ -2265,24 +2265,16 @@ private type_key_of(a: &Analysis, scope: Scope, name: string) -> Option[string]
 
     var found: Option[string] = None
 
-    // **The library is the one wildcard whose restriction is reported**, being reached without an
-    // import and searched after everything else. A type it keeps is out of reach the way a function
-    // it keeps is, and the refusal says which -- where every other wildcard offers only what the
-    // reader may name, so a type it keeps is simply not there.
-    var kept: Option[string] = None
-
+    // **A wildcard offers only what the reader may name, the library's included**: a type the
+    // standard module keeps to itself is not there for a program's bare name, which stays the
+    // program's own to declare.
     for at in im.wildcards
         val key = module_qualify(at, name)
 
-        if a.tables.types.has(key)
-            if found.is_none() && reachable_key(a, key, scope) then found = Some(key)
-
-            if at == AutoImportedModule && kept.is_none() && !reachable_key(a, key, scope) then
-                kept = Some(key)
+        if found.is_none() && a.tables.types.has(key) && reachable_key(a, key, scope) then
+            found = Some(key)
 
     if found.is_none() && a.tables.types.has(here) then return Some(here)
-
-    if found.is_none() then return kept
 
     found
 end type_key_of
@@ -3495,18 +3487,52 @@ check_const_admits(a: &Analysis)
         // where the mistake is, and saying this one would be the same mistake told twice.
         if folded.is_none()
             // A call to a function that is not `const` is told how it could have been one.
-            if a.complaints() == mark && !const_refused_since(a, refusals) then
+            if a.complaints() == mark && !const_refused_since(a, refusals) &&
+               !const_misread(a, cx, key, v, t, mark) then
                 a.fault(v.scope, anchor_of(v.init.unwrap()), s"the value of '${v.name}' is not a constant " +
                         s"expression${const_call_advice(cx, v.init.unwrap())}")
 
             continue
         end if
 
+        // A simple enum's value folds to the position of its variant, which says nothing of which
+        // enum it is a variant of -- so the type is asked of the initializer as it is written.
+        if simple_enum_type(t) && const_misread(a, cx, key, v, t, mark) then continue
+
         t match
             Constrained(cd) ->
                 if const_fits(a, v, folded.unwrap(), underlying(t)) then const_admitted(a, v, t, cd)
             _ -> const_fits(a, v, folded.unwrap(), t)
 end check_const_admits
+
+// Whether a constant's initializer is wrong as an expression before it is wrong as a constant, said
+// if so. The fold says nothing of a name that stands for nothing, and "not a constant expression"
+// of it would name the wrong mistake: the initializer is read as any expression at the constant's
+// type is, which says the name is undefined as it is said everywhere else. An enum's variant where
+// another enum's is declared reads without complaint and is the wrong type, which is said here.
+//
+// The reading is made as the constant's own, so a binding of the file a program starts in is refused
+// in the words every other reading of the constant uses (`body_binding_in_const`).
+private const_misread(a: &Analysis, cx: &Analyzer, key: string, v: ValueDecl, t: Type, mark: usize) -> bool
+    val refusals = a.const_refusals
+
+    a.consts_in_progress.push(key)
+
+    val read = texpr_type(type_expr(cx, v.init.unwrap(), Some(t)))
+
+    a.consts_in_progress.truncate(a.consts_in_progress.len() - 1)
+
+    // A value with no type was refused where its mistake is -- here, or once already, at another
+    // constant this one reads, whose declaration said it.
+    if a.complaints() != mark || const_refused_since(a, refusals) || (read == Unknown && mark > 0) then
+        return true
+
+    if read == t || !simple_enum_type(read) then return false
+
+    a.fault(v.scope, anchor_of(v.init.unwrap()), s"'${v.name}' is declared ${type_show(t)} but its " +
+            s"value is ${type_show(read)}")
+    true
+end const_misread
 
 // Whether a constant's declared type is one it may not be, said where it is. A struct, an enum and a
 // `where` predicate are told at the declaration by `check_const_named`, and are only passed over here.

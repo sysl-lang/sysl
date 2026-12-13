@@ -696,6 +696,104 @@ expected, and the reverse. A type parameter is not a value, though. It is the na
 against, and the body may ask it something its base would answer differently. `T::Max` is the only
 such question.
 
+**A parameter bounded by `Integer` or `FixedPoint` is the exception: left to inference, it is solved
+to the base.** The members those two families promise are the base's — `wrap`, a sum that leaves the
+range — and a body written against the bound usually means them there, so an argument of a type that
+checks its values passes as its base, and the parameter is the base:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+top[I: Integer](n: I) -> I = I::Max
+
+val s: Small = 2
+
+println(past(s), top(s))
+```
+
+```output
+7 2147483647
+```
+
+That is a rule about inference and nothing else. A constrained type meets the bound, so naming it
+outright is accepted and the parameter is the type named — in a call's own list, in the leading
+part of one (`both[Small](s, s)`, the rest inferred), at a function's address (`&past[Small]`), or as a generic type's argument:
+
+```sysl
+type Small = int within 0..2
+
+next[I: Integer](n: I) -> I = I.wrap(n + 1)
+top[I: Integer](n: I) -> I = I::Max
+
+val s: Small = 1
+
+println(next[Small](s), top[Small](s), top[int](s))
+```
+
+```output
+2 2 2147483647
+```
+
+A subtype that checks nothing — a second name for its base, a plain `new` type — is untouched, and
+so is every blanket `impl`: `impl[T: Integer] Show for T` still answers at a `Small`, whose `Self`
+is the `Small`. A parameter no value settles as the base stays the type written too — a `[]Small`
+handed to a `[]I`, or a `new` type with a range, whose values convert only where a conversion is
+written — and a body reaches such a type's base through
+[`T::Base`](/reference/reflection/).
+
+**Whatever the bound promised is there at every instance, however the instance was spelled.** Where
+the parameter is a subtype — written in the call, inside a slice or a `Buf`, as a generic type's
+argument, at a function's address taken with the type written, or a `new` type — `I.wrap` acts on
+the base's bits and answers in the subtype, running the subtype's own check as a construction does.
+A result that leaves the type traps with the type's message; it never becomes a value the type
+promises not to hold:
+
+```sysl
+type Small = int within 0..2
+
+past[I: Integer](n: I) -> I = I.wrap(n + 5)
+
+val s: Small = 2
+
+println(past(s))
+println(past[Small](s))
+```
+
+```output trap
+7
+```
+
+The same holds whichever way a generic type or a slice carries the subtype in:
+
+```sysl
+type Small = int within 0..2
+
+struct Box[T: Integer]
+    v: T
+
+impl[T: Integer] Box[T]
+    next(self) -> T = T.wrap(self.v + 1)
+
+first[I: Integer](xs: []I) -> I = I.wrap(xs[0] + 1)
+
+val one: Small = 1
+var xs: [1]Small = [1]
+
+println(Box(one).next(), first(xs[..]))
+
+val two: Small = 2
+
+println(Box(two).next())
+```
+
+```output trap
+2 2
+```
+
+A bound that *requires* the family promises the same: with `trait Tr: Integer`, a `[I: Tr]` body may
+say `I.wrap` exactly as an `[I: Integer]` body may.
+
 **`null` is not consulted at all; it waits.** Unlike a literal, it has no default to fall back on.
 The argument that cannot contribute is set aside, the others solve the parameter, and `null` is then
 read against the result:
@@ -2045,7 +2143,8 @@ println(low(65), n)
 `T(b)` is a conversion written with the parameter's name, resolved at each instantiation, so both
 directions follow one rule. An instantiation at a **constrained subtype** or a **simple enum** uses
 that type's own checked cast, since the scalar conversion has no meaning for either: `T(x)` at an
-`Age` is `Age(x)`, including its trap.
+`Age` is `Age(x)`, including its trap. (A function's parameter bounded by `Integer` or `FixedPoint`
+is never a constrained subtype: [it is solved to the base](#inference-is-bidirectional).)
 
 **Construction is deliberately excluded.** A struct's positional constructor takes a field list
 rather than a value, and a generic body should not fill in an unknown struct's fields by position

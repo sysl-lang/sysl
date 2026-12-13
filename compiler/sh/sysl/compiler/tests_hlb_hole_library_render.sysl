@@ -4,14 +4,15 @@ module sh.sysl.compiler
 // An interpolation hole with no specifier, over a value that renders itself, renders through the
 // library's `` `interpolation hole` `` (print.sysl) written into the one buffer the whole
 // interpolation fills (`emit_str.sysl`'s `gen_interp`); the compiler still settles what may be
-// rendered (`special.sysl`'s `hole_render`). A scalar's hole is untouched: its digits go into the
-// buffer directly.
+// rendered (`special.sysl`'s `hole_render`). A float takes the library path too, through its
+// `Display`; an integer's or a `char`'s hole is untouched: its digits go into the buffer directly.
 //
 // The axes: every kind of value that takes the library path (a struct with `Display`, one with only
 // the derived `Debug`, a bare and a payload enum, an array, a `Buf`, an `Option`, a tuple, an object
 // whose trait requires `Display` and one whose trait does not, a `new` type overriding `Display`, a
 // raw pointer, a callable and a closure), nesting, a join one hole of which can leave by `?`, a
-// generic body bounded by `Display`, by `Debug` and by nothing, the value folded while compiling,
+// generic body bounded by `Display`, by `Debug` and by nothing, a float of every width (at run time,
+// folded, in a `const` function, through a `new` type, under `%?`), the value folded while compiling,
 // `@no_alloc` refused and accepted as before, a program's own name `interpolation hole`, and the
 // call reaching the library in the IR.
 // Skipped: device memory (it keeps the compiler's rendering, which never loads it, and
@@ -227,3 +228,73 @@ hlb_library_call()
         """)
 
     assert(ir.contains("@sysl$interpolation$20hole.Q"), ir)
+
+// A float hole writes itself into the interpolation's buffer through its `Display`, rather than being
+// made into a string of its own and appended.
+private val hlb_floats: string = raw"""
+    type Meters = new real
+
+    const tag(x: real) -> string = f"r=${x}"
+
+    const wide(x: f128) -> string = f"q=${x}|${f32(0.5)}"
+
+    val folded: string = f"<${2.5}|${f32(0.1)}|${f16(0.5)}|${bf16(0.25)}|${0.1f128}|${-0.0}|${1e300}>"
+
+    val k: string = tag(0.75) + " " + wide(0.1f128)
+
+    const N: usize = f"${2.5}|${f32(0.1)}".len
+    """
+
+@test("a float hole of every width renders the same at run time, folded, and in a 'const' function")
+hlb_float_widths()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(hlb_floats + raw"""
+        main()
+            val x = 2.5
+            val y = f32(0.1)
+            val room: [N]u8 = [0; N]
+
+            println(folded.len, folded[0..<30])
+            println(k, room.len)
+            println(f"<${x}|${y}|${f16(0.5)}|${bf16(0.25)}|${0.1f128}|${x.to_string()}|${Meters(3.5)}|${x}%?>")
+            println(f"${real.infinity}|${-real.infinity}|${real.nan}|${tag(x)}")
+        """), "327 <2.5|0.1|0.5|0.25|0.1|-0|10000\nr=0.75 q=0.1|0.5 7\n" +
+              "<2.5|0.1|0.5|0.25|0.1|2.5|3.5|2.5>\ninf|-inf|NaN|r=2.5\n")
+
+@test("a float hole calls the library's rendering at its own width, and no string-making renderer")
+hlb_float_library_call()
+    if !azb_ready() then return
+
+    val ir = azb_ir(raw"""
+        main()
+            val x = 2.5
+            val y = f32(0.1)
+
+            println(f"<${x}|${y}|${0.1f128}>")
+        """)
+
+    assert(ir.contains("@sysl$interpolation$20hole.real("), ir)
+    assert(ir.contains("@sysl$interpolation$20hole.f32("), ir)
+    assert(ir.contains("@sysl$interpolation$20hole.f128("), ir)
+    assert(!ir.contains("_plain("), ir)
+    assert_eq(ir.count_of("@sysl.w.buf.finish(ptr "), 1 + 1)
+
+// The standard module's artifact advertises every instantiation it defines, a name that needs
+// escaping (`` `interpolation hole` ``, with its space) as much as any, so a program declares the
+// artifact's copy rather than compiling a second external one beside it.
+@test("a hole the standard module already renders is declared from its artifact, not compiled again")
+hlb_artifact_hole_declared()
+    if !azb_ready() then return
+
+    val ir = azb_ir(raw"""
+        main()
+            val x = 2.5
+            val o = Order.Less
+
+            println(f"<${x}|${o}>")
+        """)
+
+    for name in ["@sysl$interpolation$20hole.real(", "@sysl$interpolation$20hole.sysl$Order("]
+        assert(ir.contains(name), ir)
+        assert(!ir.contains(s"define void $name") && !ir.contains(s"define dso_local void $name"), ir)

@@ -1,0 +1,207 @@
+module sysl
+
+/** What the prefix of an interpolated literal names: `id"a${x}b"` evaluates `id`, then every hole in
+ * the order written, then hands the pieces to the builder `id.start` makes, and answers what its
+ * `finish` answers.
+ *
+ * `start` is told the literal's byte count and its number of holes, both constants, so a builder can
+ * size its storage once. A literal with no holes goes to `whole` instead, which by default is a
+ * builder fed the one piece; a prefix whose answer can be the literal itself (`s"abc"`) says so by
+ * overriding it, and the literal stays the immortal constant it was written as.
+ */
+trait Interpolator
+    type Builder: Building
+    start(self, literal_bytes: usize, holes: usize) -> Self::Builder
+    whole(self, text: string) -> Self::Builder::Output
+        var b = self.start(text.bytes.len, 0)
+        b.literal(text)
+        b.finish()
+
+/** What an interpolation feeds, piece by piece: each literal piece, escape sequences decoded, and
+ * each hole's value, in the order written; then `finish` once for the answer. A hole may hold a value
+ * of any type, so a builder that takes only some refuses the rest with `compile_error` in `hole`,
+ * which the compiler reports at the hole.
+ */
+trait Building
+    type Output
+    literal(*self, text: string)
+    hole[T](*self, x: T)
+    finish(*self) -> Self::Output
+
+/** The prefix `s`: the string the pieces make, each hole rendered as `println` renders it. */
+struct SInterpolator
+end SInterpolator
+
+impl Interpolator for SInterpolator
+    type Builder = Rendering
+    start(self, literal_bytes: usize, holes: usize) -> Rendering = fresh_rendering()
+    override whole(self, text: string) -> string = text
+
+/** The interpolator `s"…"` calls. A local or a parameter named `s` hides it, as it hides any name;
+ * `sysl.s"…"` still reaches it.
+ */
+val s = SInterpolator()
+
+/** The prefix `f`: `s`'s string, with a specifier allowed after each hole. */
+struct FInterpolator
+end FInterpolator
+
+impl Interpolator for FInterpolator
+    type Builder = Formatting
+    start(self, literal_bytes: usize, holes: usize) -> Formatting = Formatting(fresh_rendering())
+    override whole(self, text: string) -> string = text
+
+/** The interpolator `f"…"` calls; `sysl.f"…"` reaches it past a local of the name. */
+val f = FInterpolator()
+
+/** The buffer an `f"…"` renders into: a `Rendering`, which also takes a hole's specifier. */
+struct Formatting
+    out: Rendering
+
+impl Building for Formatting
+    type Output = string
+
+    @inline
+    literal(*self, text: string) = self.out.literal(text)
+
+    @inline
+    hole[T](*self, x: T) = self.out.hole(x)
+
+    @inline
+    finish(*self) -> string = self.out.finish()
+
+impl SpecBuilding for Formatting
+    @inline
+    hole_spec[const Spec: string, T](*self, x: T, width: int, prec: int) =
+        format_hole[Spec, T](x, &self.out, width, prec)
+
+// A buffer with nothing in it: the zeroed header. The scratch is left as it was found, since no
+// byte of it is read before `put` writes it.
+@inline
+private[sysl] fresh_rendering() -> Rendering
+    var r: Rendering = slot_empty()
+
+    r.bytes = null
+    r.len = 0
+    r.cap = 0
+    r
+end fresh_rendering
+
+/** The buffer an `s"…"` renders into: a header -- the bytes, how many are used, how many fit -- and
+ * 64 bytes of scratch the bytes land in before they outgrow the frame. Its layout is the compiler's
+ * runtime buffer (`writer_runtime.sysl`'s `buffer_lty`), and `put`, `put_char` and `finish` are that
+ * buffer's own definitions, reached by `extern`: past the scratch the bytes move to the heap, capacity
+ * doubles, and `finish` hands heap bytes over as the string's storage rather than copying them.
+ * A zeroed header is a fresh buffer.
+ */
+struct Rendering
+    bytes: *u8
+    len: usize
+    cap: usize
+    scratch: [64]u8
+end Rendering
+
+private extern "sysl.w.buf.put" rendering_put(r: *Rendering, src: *const u8, n: usize)
+private extern "sysl.w.buf.char" rendering_char(r: *Rendering, cp: u32)
+private extern "sysl.w.buf.finish_into" rendering_finish(r: *Rendering, out: *string)
+
+// Where a view's bytes start, `null` for an empty one, which has no first byte to point at.
+@inline
+private first_byte(bytes: []const u8) -> *const u8 = if bytes.len == 0 then null else &bytes[0]
+
+impl Fallible for Rendering
+
+impl Writer for Rendering
+    @inline
+    write(*self, bytes: []const u8) = rendering_put(self, first_byte(bytes), bytes.len)
+
+impl Building for Rendering
+    type Output = string
+
+    @inline
+    literal(*self, text: string) = rendering_put(self, first_byte(text.bytes), text.bytes.len)
+
+    @inline
+    hole[T](*self, x: T) = rendered(self, x)
+
+    @inline
+    finish(*self) -> string
+        var out = ""
+        rendering_finish(self, &out)
+        out
+
+// One hole, as `println` shows the value: digits for an integer of a base type, the bytes of a
+// string, a float's shortest reading, a value's own `Display`, and otherwise what `debug` shows.
+@inline
+private rendered[T](b: *Rendering, x: T)
+    if const T: Integer
+        if const T::Name != T::Base::Name
+            x.display(b, FormatSpec(0, -1, false))
+        elif const holds_ten[T::Base]()
+            var d: [digits_room[T::Base]()]u8
+
+            b.write(d[render_int(T::Base(x), d[..])..])
+        else
+            rendered(b, i64(x))
+    elif const T::Name != T::Base::Name
+        if const T: Display
+            x.display(b, FormatSpec(0, -1, false))
+        else
+            rendered(b, T::Base(x))
+    elif const T::Kind == Kind.String
+        b.literal(x)
+    elif const T::Kind == Kind.Bool
+        b.literal(if x then "true" else "false")
+    elif const T::Kind == Kind.Char
+        rendering_char(b, u32(x))
+    elif const T::Kind == Kind.Float
+        if const T::Name == "real"
+            plain_real(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "f32"
+            plain_f32(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "f16"
+            plain_f16(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "bf16"
+            plain_bf16(x, b, FormatSpec(0, -1, false))
+        elif const T::Name == "f128"
+            plain_quad(x, b, FormatSpec(0, -1, false))
+        else
+            x.display(b, FormatSpec(0, -1, false))
+    else
+        `shown hole`(x, b, FormatSpec(0, -1, false))
+end rendered
+
+/** A value that renders itself, written into `out` under `fmt`: what a hole holding anything but a
+ * scalar or a `string` becomes. A callable, and an object of a callable's trait, is `<fn>`;
+ * everything else takes the arms `println` and `debug(x)` share -- a raw pointer's address,
+ * `Display` where the type has one, `Debug` otherwise, an opaque type's name. Its name has a space
+ * in it, so no program calls or shadows it.
+ */
+`shown hole`[T](x: T, out: *Writer, fmt: FormatSpec)
+    if const T::Kind == Kind.Fn
+        out.write("<fn>".bytes)
+    elif const T::Kind == Kind.Ref || T::Kind == Kind.Pointer
+        if const T::Target::Kind == Kind.Trait
+            if const names_a_call(T::Target::Name)
+                out.write("<fn>".bytes)
+            else
+                shown_as[true](x, out, fmt)
+        else
+            shown_as[true](x, out, fmt)
+    else
+        shown_as[true](x, out, fmt)
+end `shown hole`
+
+/** A builder that takes a specifier after a hole, `${x}%08.3f`. Only an interpolator whose builder
+ * implements this reads a `%…` after a hole as one; for any other it is literal text. `Spec` is the
+ * specifier as written; `width` and `prec` are the counts its `*`s read, `0` and `-1` where it has
+ * none.
+ */
+trait SpecBuilding: Building
+    hole_spec[const Spec: string, T](*self, x: T, width: int, prec: int)
+
+/** `x.to_string()`: the string `s"${x}"` makes, through the same `hole`. */
+`to string`[T](x: T) -> string
+    var b = fresh_rendering()
+    b.hole(x)
+    b.finish()

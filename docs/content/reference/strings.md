@@ -635,8 +635,11 @@ through its `.bytes`, never as itself.
 ## Rendering a value
 
 `x.to_string()` is the written conversion from a value to its string form — the counterpart to the
-strict `+`, and what interpolation is built on. **Every value has it**: the compiler supplies the
-member wherever the type does not declare one of that name, so it needs no import and no `impl`.
+strict `+`, and what interpolation is built on. **It is the `Display` form**: a member `Display`
+provides, so every type with a `Display` has it — every scalar, `string`, an `Option` or a tuple of
+such, and each type of yours whose `impl Display` is written — with no import. A type with no
+`Display` has none; its rendering is [`debug_string`](#format-specifiers), the `Debug` form every
+value has.
 
 ```sysl
 val n = 42
@@ -658,14 +661,11 @@ println(n.to_string(), true.to_string(), 'é'.to_string(), 2.5.to_string(), "alr
 | float | the rendering `println` gives it — the fewest digits that read back at its own width, positionally, as Rust's `{}` writes them |
 | `string` | itself, unchanged |
 
-**A name you declare wins over a built-in one of the same spelling.** A type that declares its own
-`to_string` (or `debug_string`) member — in its body, an `impl` block, or a trait it implements —
-has that one called; the compiler's is what a call reaches only where nothing else claims the name.
-So do the forms: `str_cast`, `str_alias`, `ptr_cast` and the `va_` forms
-(the casts imported from `sysl.raw` and the `va_` forms from `sysl.c`) yield to a local, a parameter or a function of the same name, which is ordinary shadowing, and a
-call through it means that name, which is an error at the call if it cannot be called. An
-interpolation hole is the one call that always reaches the rendering, so a parameter called `str`
-can still be spliced in.
+**A type's own `to_string` is its own where the type has no `Display`**, since nothing else claims
+the name; beside a `Display`, the type's own member and the provided one are one overload set that a
+call could not tell apart, so it is refused — the way to keep the type's own is to write it in the
+`impl Display` block as `override to_string`. `debug_string`, which every type's `Debug` provides,
+is the same: a type's own is refused, and an `override debug_string` goes in a written `impl Debug`.
 
 ```sysl
 struct Ticket
@@ -679,6 +679,55 @@ println(Ticket(7).to_string(), Ticket(7))
 ```output
 #7 Ticket(n: 7)
 ```
+
+```sysl
+struct Seat
+    n: int
+
+    to_string(self) -> string = "mine"
+
+impl Display for Seat
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("seat", out, fmt)
+
+println(Seat(1).to_string())
+```
+
+```error
+To keep the type's own, move it into the 'impl Display' block as 'override to_string'
+```
+
+```sysl
+struct Seat
+    n: int
+
+impl Display for Seat
+    display(self, out: *Writer, fmt: FormatSpec) = display_str("seat", out, fmt)
+
+    override to_string(self) -> string = "mine"
+
+println(Seat(1).to_string(), Seat(1))
+```
+
+```output
+mine seat
+```
+
+```sysl
+struct Point
+    x: int
+
+println(Point(1).to_string())
+```
+
+```error
+type 'Point' has no method 'to_string' — 'to_string' is the 'Display' form: implement 'Display' for the type, or write 'debug_string()' for its 'Debug' form
+```
+
+A name you declare wins over a built-in form of the same spelling: `str_cast`, `str_alias`, `ptr_cast` and the `va_` forms
+(the casts imported from `sysl.raw` and the `va_` forms from `sysl.c`) yield to a local, a parameter or a function of the same name, which is ordinary shadowing, and a
+call through it means that name, which is an error at the call if it cannot be called. An
+interpolation hole is the one call that always reaches the rendering, so a parameter called `str`
+can still be spliced in.
 
 ```sysl
 double(str: string) -> string = s"${str}${str}"
@@ -712,15 +761,16 @@ grows past them, and that storage becomes the string, so a rendering that outgro
 still costs one allocation. Nothing points into the frame afterwards, so the string may be returned,
 stored or captured like any other. Every number is rendered without the
 C library. An integer's digits are divided out into a scratch buffer, which is correct even for the
-most negative value because the magnitude is taken in unsigned arithmetic. A float goes through the
-library's [`sysl.fmt.format_real_plain`](/library/fmt/#floats) (or its sibling at the float's width),
+most negative value because the magnitude is taken in unsigned arithmetic. A float writes itself
+into the buffer through its `Display`, the library's shortest round-trip renderer at its own width,
 whose digits are the ones `println` writes, so `x.to_string()` and `println(x)` can never disagree and a board
 with no C library renders one the same way.
 
 **Every other value renders too: through `Display` where it has one, and through `Debug` where it
 does not.** Every type has a [`Debug`](/reference/traits/#every-type-has-a-debug) — the compiler
-supplies one for each struct and enum that does not write its own — so nothing is refused for having
-no string form. A struct shows its name and its fields, an enum the variant under the enum's name:
+supplies one for each struct and enum that does not write its own — so `println` and a hole refuse
+nothing for having no string form, and `debug_string` is the string of it. A struct shows its name
+and its fields, an enum the variant under the enum's name:
 
 ```sysl
 struct Point
@@ -733,7 +783,7 @@ enum Shape
 
 var p = Point(1, 2)
 
-println(p.to_string())
+println(p.debug_string())
 println(p, Circle(3), Dot)
 ```
 
@@ -853,12 +903,33 @@ println(s"n is $n, ${n * 2} doubled, $$5")
 n is 7, 14 doubled, $5
 ```
 
-Each spliced value is rendered as `to_string` renders it, so the same rules apply: a primitive renders, a type with a
-`Display` renders through it, and every other value through its `Debug`. The whole form desugars to
-operations already described — `s"a${e}b"` is exactly `"a" + e.to_string() + "b"` — so an interpolation is
-not a new kind of value, only a concise way to write a concatenation. A hole holds a full expression, which may itself
+Each spliced value is rendered by the rules `println` follows ([rendering a value](#rendering-a-value)):
+a primitive renders, a type with a `Display` renders through it, and every other value through its
+`Debug`. For a value with a `Display`, the whole form desugars to operations already described —
+`s"a${e}b"` is exactly `"a" + e.to_string() + "b"` — so an interpolation is not a new kind of value,
+only a concise way to write a concatenation. A hole holds a full expression, which may itself
 interpolate, and an empty literal segment beside a hole is dropped, since it is the identity under
 `+`.
+
+**A raw pointer is where a hole and `to_string` part.** A hole holding a `*P` renders the pointer's
+address, as `println` does, and never reads what it points at, so a null or dangling pointer is safe
+to splice. `p.to_string()` is a member call, and a member call through a `*P` reaches the pointee
+like any other, so it renders `P`'s text — reading the storage, which must be live. `s"${*p}"` puts
+the pointee in a hole.
+
+```sysl
+import sysl.raw.ptr_cast
+
+var n = 7
+val p: *int = &n
+val z: *int = ptr_cast(0)
+
+println(p.to_string(), s"${*p}", s"${p}".starts_with("0x"), s"${z}")
+```
+
+```output
+7 7 true 0x0
+```
 
 **The concatenation is the meaning; the cost is one string.** A whole interpolation is built in one
 buffer: its text is copied in, a number or a character renders straight into it, a value with a
@@ -907,7 +978,8 @@ println(f"${n}%03d|${2.5}%08.2f|${"hi"}%-5s|")
 007|00002.50|hi   |
 ```
 
-A hole with no specifier renders as `to_string` does, exactly as in an `s"…"` string. A specifier binds only
+A hole with no specifier renders exactly as in an `s"…"` string — as `to_string` does, but for a raw
+pointer, whose address it shows. A specifier binds only
 to the `%` written immediately after a hole, so a bare `%` elsewhere in the text — `f"${n}%d done,
 100% sure"` — is ordinary text. Writing the specifier after the hole keeps it beside the value it
 formats.
@@ -1097,8 +1169,8 @@ a width or precision written as a hole is a count, so it has to be an integer �
 **`%?` shows any value through its [`Debug`](/reference/traits/#every-type-has-a-debug)**, even one
 with a `Display` — the structure rather than the presentation, with a string inside it quoted and
 escaped. A width pads the whole rendering. **`x.debug_string()` is the same thing as a string**, with
-no width — a member every value has, as `to_string` is, and one a type's own `debug_string` member
-overrides:
+no width — the member `Debug` provides, so every value has it, as every value with a `Display` has
+`to_string`. An `override debug_string` in a written `impl Debug` replaces it:
 
 ```sysl
 struct Point
