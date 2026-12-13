@@ -1205,15 +1205,6 @@ end resolve_unboxed_callable
 // the result last.
 private resolve_fn_trait(a: &Analysis, scope: Scope, span: Span, params: Buf[TypeRef],
                          ret: TypeRef, bare: bool, subst: Buf[Binding]) -> Type
-    // **The library declares four of them and no more**, so a wider one names a trait that is not
-    // there — which would be reported as a missing name rather than as the limit it is.
-    if params.len() > MaxCallableParams
-        a.fault(scope, span, s"a callable takes up to $MaxCallableParams parameters and this one " +
-                s"takes ${params.len()} — a call this wide reads better with the arguments named, " +
-                "so pass a struct of them")
-        return Unknown
-    end if
-
     val kept = kept_params(a, scope, params)
     var args = resolve_list(a, scope, kept.0, subst)
 
@@ -1236,8 +1227,10 @@ private resolve_fn_trait(a: &Analysis, scope: Scope, span: Span, params: Buf[Typ
     // its bare spelling would answer no to every question asked of the key -- so a closure standing
     // at a `&Fn() -> unit` would not be seen to implement the very trait the type names. The bare
     // name is kept only where the library is not there to be found, which is where nothing can
-    // implement it either.
-    val key = lookup_trait_key(a, scope, fn_base(params.len()))
+    // implement it either. One wider than the library writes is supplied (`supply_call_trait`), and
+    // **the sugar names the library's trait whatever the file declares**: a program's own `Fn1` is a
+    // type of that spelling, not what `Fn(int) -> int` is written against.
+    val key = catalog_key(a, fn_base(params.len()))
 
     Trait(key.unwrap_or(fn_base(params.len())), args, kept.1)
 end resolve_fn_trait
@@ -2220,6 +2213,16 @@ end without_leading_zeros
 // **The order is the reader's**: what they wrote themselves, what they imported by name, what their
 // own module declares, and only then what a wildcard brought in.
 lookup_type_key(a: &Analysis, scope: Scope, name: string) -> Option[string]
+    // **A call trait the library does not write is supplied before the name is looked up**, so the
+    // lookup finds it with the precedence any library name has: a type of the spelling the program
+    // declares itself still wins. A written `FnN` applies to N + 1 arguments written in the same
+    // file, so an arity past the file's length names nothing any program could apply, and composing
+    // a declaration that wide is not done for it.
+    val arity = call_arity_of(name)
+
+    if arity.is_some() && arity.unwrap() < scope.src.bytes.len
+        val _ = supply_call_trait(a, arity.unwrap())
+
     val found = type_key_of(a, scope, name)
 
     // **Resolution is where a dependency between two modules is MADE**, so it is where one is

@@ -1,0 +1,411 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.buf
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring}
+
+// A callable of ANY number of parameters is callable (`reference/types.md § Function types`). The
+// library writes `Fn0` through `Fn4`; every wider call trait is supplied by the compiler the first
+// time something asks for it (`core_traits.sysl`'s `supply_call_trait`), as `Fn1` widened, filed in
+// the library module under the key a written one would have.
+//
+// The axes: the arity (0 and 4, which the library writes; 5, the first supplied; 8 and 16); what the
+// callable is (a closure, a capturing closure, a named function, a method partially applied with
+// `_`, a type of one's own implementing the trait); where it stands (called directly, a generic bound
+// written as `Fn(…)` and as `FnN[…]` by name, a `&Fn` object, a `&sync Fn` crossing to a thread, a
+// struct field, a `Buf` element); `@no_alloc` (a bound accepted, a box refused as at arity 1); what is
+// refused (a wrong argument count, a closure of another arity, a trait named with the wrong count);
+// name lookup (a program's own type spelled `Fn5` or `Fn1` does not stand in for the sugar, and still
+// wins where the program names it); separate compilation (a library root's function taking a wide
+// callable, and a trait default doing so, linked through its `.syslib`); drops (a capture with a
+// printing `Drop` held by an 8-parameter closure, dropped once, on the counted heap and under
+// AddressSanitizer with instrumentation confirmed — every run cell runs both ways).
+//
+// Skipped, and why: a method value without `_` (`p.m`) is no form of the language at any arity;
+// bare-metal targets — a supplied trait emits nothing of its own, so `build-c` sees only the closure
+// struct and `call`, the same code as at arity 4.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" wfa_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" wfa_c_unsetenv(name: *u8) -> int
+
+private struct WfaRun
+    out: string
+    err: string
+    hooks: usize
+end WfaRun
+
+private wfa_run(text: string, counted: bool, flags: string) -> WfaRun
+    val root = make_temp_dir("sysl-wfa").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+        val v = cstring(flags)
+
+        wfa_c_setenv(n.ptr, v.ptr, 1)
+    end if
+
+    force_alloc_counting(counted)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+
+        wfa_c_unsetenv(n.ptr)
+    end if
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return WfaRun(failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> WfaRun("could not be started", "", hooks)
+        Ok(o) -> WfaRun(o.text, o.err.unwrap_or(""), hooks)
+end wfa_run
+
+// The program prints `want` on the counted heap, giving back everything it took, and again under
+// AddressSanitizer, instrumented, with nothing reported.
+private wfa_prints(text: string, want: string)
+    if !enm_ready() then return
+
+    val got = wfa_run(text, true, "")
+
+    assert_eq(got.out, want)
+    assert_eq(got.err, "")
+
+    val san = wfa_run(text, false, "-fsanitize=address -g")
+
+    assert(san.hooks > 0, s"not instrumented: ${san.out}")
+    assert_eq(san.out, want)
+    assert_eq(san.err, "")
+end wfa_prints
+
+// The build is refused; what it said.
+private wfa_refused(text: string) -> string
+    if !enm_ready() then return ""
+
+    val root = make_temp_dir("sysl-wfa").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                    Some(s"$root/built"))
+
+    remove_dir_all(root).unwrap_or(())
+
+    made match
+        Err(why) -> failure_text(why)
+        Ok(_) ->
+            assert(false, "the program was accepted")
+            ""
+end wfa_refused
+
+private wfa_says(said: string, want: string) = assert(said.contains(want), said)
+
+// -- the name, and what it shows as ---------------------------------------------------------------
+
+@test("a call trait's arity is read off its name and off its library key, and nothing else")
+wfa_call_arity_of()
+    assert_eq(call_arity_of("Fn0"), Some(0))
+    assert_eq(call_arity_of("Fn5"), Some(5))
+    assert_eq(call_arity_of("Fn16"), Some(16))
+    assert_eq(call_arity_of(library_key("Fn7")), Some(7))
+    assert_eq(call_arity_of("Fn07"), None)
+    assert_eq(call_arity_of("Fn"), None)
+    assert_eq(call_arity_of("Fnx"), None)
+    assert_eq(call_arity_of("geom$Fn5"), None)
+    assert_eq(call_arity_of("Fn1234567890123456789"), None)
+
+@test("'sysl doc' shows a bound an 'Fn(…)' stands for by the name a program writes")
+wfa_doc_shows_the_bare_name()
+    assert_eq(doc_bound_text(BoundRef(span_zero(), library_key("Fn5"), buf())), "Fn5")
+    assert_eq(doc_bound_text(BoundRef(span_zero(), "geom$Fn5", buf())), "geom$Fn5")
+
+// -- every arity, every callable ------------------------------------------------------------------
+
+@test("a closure of 5, 8 and 16 parameters is called directly")
+wfa_closures_called_directly() =
+    wfa_prints(raw"""
+        main()
+            val f5 = (a: int, b: int, c: int, d: int, e: int) -> a + b + c + d + e
+            val f8 = (a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> a * h
+            val f16 = (a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int,
+                       i: int, j: int, k: int, l: int, m: int, n: int, o: int, p: int) -> a + p
+            println(f5(1, 2, 3, 4, 5), f8(2, 0, 0, 0, 0, 0, 0, 3))
+            println(f16(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16))
+        """, "15 6\n17\n")
+
+@test("arity 0 and 4, which the library writes, beside 5 in one program")
+wfa_written_beside_supplied() =
+    wfa_prints(raw"""
+        zero[F: Fn() -> int](f: F) -> int = f()
+        four[F: Fn(int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4)
+        five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+
+        main()
+            println(zero(() -> 7), four((a, b, c, d) -> a + d), five((a, b, c, d, e) -> a + e))
+        """, "7 5 6\n")
+
+@test("a named function of 5 and 8 parameters is a value: bound, boxed and called")
+wfa_named_function_values() =
+    wfa_prints(raw"""
+        add5(a: int, b: int, c: int, d: int, e: int) -> int = a + b + c + d + e
+        pick8(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> int = h
+
+        five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+
+        main()
+            val boxed: &Fn(int, int, int, int, int, int, int, int) -> int = pick8
+            println(five(add5), boxed(1, 2, 3, 4, 5, 6, 7, 8))
+        """, "15 8\n")
+
+@test("a method applied to five placeholders is a 5-parameter callable")
+wfa_method_with_placeholders() =
+    wfa_prints(raw"""
+        struct P
+            k: int
+
+        impl P
+            m(self, a: int, b: int, c: int, d: int, e: int) -> int = self.k + a + b + c + d + e
+
+        main()
+            val p = P(10)
+            val mr: &Fn(int, int, int, int, int) -> int = p.m(_, _, _, _, _)
+            println(mr(1, 1, 1, 1, 1))
+        """, "15\n")
+
+@test("a capturing closure of 8 and 16 parameters keeps its string and its scalar")
+wfa_capturing_closures() =
+    wfa_prints(raw"""
+        main()
+            val name = s"n${3}"
+            val k = 100
+            val f8 = (a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> s"$name ${a + h + k}"
+            val f16: &Fn(int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) -> string =
+                (a, b, c, d, e, f, g, h, i, j, k2, l, m, n, o, p) -> s"$name ${p * k}"
+            println(f8(1, 0, 0, 0, 0, 0, 0, 2))
+            println(f16(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2))
+        """, "n3 103\nn3 200\n")
+
+// -- every place a callable stands ----------------------------------------------------------------
+
+@test("a generic bound of 5, 8 and 16 parameters, instantiated twice")
+wfa_generic_bounds() =
+    wfa_prints(raw"""
+        five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+        eight[F: Fn(int, int, int, int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5, 6, 7, 8)
+        sixteen(f: (int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) -> int) -> int =
+            f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
+
+        main()
+            val k = 1000
+            println(five((a, b, c, d, e) -> a + e), five((a, b, c, d, e) -> e * k))
+            println(eight((a, b, c, d, e, f, g, h) -> h), eight((a, b, c, d, e, f, g, h) -> a + k))
+            println(sixteen((a, b, c, d, e, f, g, h, i, j, l, m, n, o, p, q) -> q + k))
+        """, "6 5000\n8 1001\n1016\n")
+
+@test("a bound written by name, 'Fn7[…]', is the trait the compiler supplies")
+wfa_bound_written_by_name() =
+    wfa_prints(raw"""
+        by_name[F: Fn7[int, int, int, int, int, int, int, int]](f: F) -> int = f(1, 2, 3, 4, 5, 6, 7)
+
+        main()
+            println(by_name((a, b, c, d, e, f, g) -> a + b + c + d + e + f + g))
+        """, "28\n")
+
+@test("a type of one's own implementing Fn5 is called, bound and boxed")
+wfa_own_type_implements_fn5() =
+    wfa_prints(raw"""
+        struct Summer
+            base: int
+
+        impl Fn5[int, int, int, int, int, int] for Summer
+            call(*self, a: int, b: int, c: int, d: int, e: int) -> int = self.base + a + b + c + d + e
+
+        five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+
+        main()
+            var s = Summer(100)
+            val o: &Fn(int, int, int, int, int) -> int = Summer(1000)
+            println(s(1, 2, 3, 4, 5), five(Summer(10)), o(1, 2, 3, 4, 5))
+        """, "115 25 1015\n")
+
+@test("a struct field, a Buf element and an Option hold an 8-parameter '&Fn'")
+wfa_stored_objects() =
+    wfa_prints(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Holder
+            f: &Fn(int, int, int, int, int, int, int, int) -> int
+
+        main()
+            val k = 5
+            val h = Holder((a, b, c, d, e, f, g, i) -> a + i + k)
+            var fs: Buf[&Fn(int, int, int, int, int, int, int, int) -> int] = buf()
+            fs.push((a, b, c, d, e, f, g, i) -> a * i)
+            fs.push(h.f)
+            val o: Option[&Fn(int, int, int, int, int, int, int, int) -> int] = Some(fs[0])
+            println(h.f(1, 0, 0, 0, 0, 0, 0, 1), fs[0](3, 0, 0, 0, 0, 0, 0, 4), fs[1](2, 0, 0, 0, 0, 0, 0, 2))
+            println(o.unwrap()(5, 0, 0, 0, 0, 0, 0, 5))
+        """, "7 12 9\n25\n")
+
+@test("a '&sync Fn' of 6 parameters crosses to a scoped thread")
+wfa_sync_fn_crosses() =
+    wfa_prints(raw"""
+        import sysl.threads.scope
+
+        main()
+            val base = 7
+            val job: &sync Fn(int, int, int, int, int, int) -> int = (a, b, c, d, e, f) -> a + f + base
+            println(scope((s) -> s.spawn(() -> job(1, 0, 0, 0, 0, 2)).join()))
+        """, "10\n")
+
+// -- @no_alloc --------------------------------------------------------------------------------------
+
+@test("an '@no_alloc' body calls a 6-parameter bound with a capturing closure")
+wfa_no_alloc_bound() =
+    wfa_prints(raw"""
+        @no_alloc
+        apply6[F: Fn(int, int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5, 6)
+
+        @no_alloc
+        run() -> int
+            val k = 3
+            apply6((a, b, c, d, e, g) -> (a + g) * k)
+
+        main()
+            println(run())
+        """, "21\n")
+
+@test("and boxing a 5-parameter closure there is refused as boxing a 1-parameter one is")
+wfa_no_alloc_box_refused() =
+    wfa_says(wfa_refused(raw"""
+        @no_alloc
+        boxed(k: int) -> &Fn(int, int, int, int, int) -> int = (a, b, c, d, e) -> a + k
+
+        main()
+            println(boxed(1)(1, 1, 1, 1, 1))
+        """), "a reference needs an allocator, and this module declared '@no_alloc'")
+
+// -- what is refused --------------------------------------------------------------------------------
+
+@test("a 5-parameter callable given 4 arguments is refused, counting both")
+wfa_wrong_argument_count() =
+    wfa_says(wfa_refused(raw"""
+        main()
+            val f = (a: int, b: int, c: int, d: int, e: int) -> a + e
+            println(f(1, 2, 3, 4))
+        """), "this callable takes 5 arguments, but 4 arguments were given")
+
+@test("a closure of 2 parameters where 6 are taken is refused")
+wfa_closure_of_another_arity() =
+    wfa_says(wfa_refused(raw"""
+        main()
+            val g: &Fn(int, int, int, int, int, int) -> int = (a, b) -> a + b
+            println(g(1, 2, 3, 4, 5, 6))
+        """), "this closure takes 2 parameters, and what it is being used as takes 6")
+
+@test("a supplied trait named with the wrong count of arguments is told its own count")
+wfa_supplied_trait_arity() =
+    wfa_says(wfa_refused(raw"""
+        wrong[F: Fn6[int, int, int]](f: F) -> int = 0
+
+        main()
+            println(0)
+        """), "trait 'Fn6' takes 7 type arguments, but 3 type arguments were given")
+
+// -- name lookup --------------------------------------------------------------------------------------
+
+@test("a program's own 'Fn5' and 'Fn1' do not stand in for the sugar, and win where it names them")
+wfa_own_type_of_the_name() =
+    wfa_prints(raw"""
+        struct Fn5
+            x: int
+
+        struct Fn1
+            y: int
+
+        five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+
+        main()
+            val g: &Fn(int) -> int = (a) -> a + 1
+            val h: &Fn(int, int, int, int, int) -> int = (a, b, c, d, e) -> a + e
+            println(g(1), h(1, 1, 1, 1, 1), five((a, b, c, d, e) -> a * e), Fn5(3).x + Fn1(4).y)
+        """, "2 2 5 7\n")
+
+// -- separate compilation ---------------------------------------------------------------------------
+
+@test("a library root's function and trait default taking a 6-parameter callable link through the .syslib")
+wfa_across_a_library_root()
+    if !enm_ready() then return
+
+    val lib = lbr_tree(lbr_one("demo/lib.sysl", raw"""
+        module demo
+
+        apply6(f: (int, int, int, int, int, int) -> int) -> int = f(1, 2, 3, 4, 5, 6)
+
+        trait Six
+            base(self) -> int
+
+            with6[F: Fn(int, int, int, int, int, int) -> int](self, f: F) -> int = f(self.base(), 0, 0, 0, 0, 1)
+
+        impl Six for int
+            base(self) -> int = self
+        """))
+    val prog = lbr_program(raw"""
+        import demo.*
+
+        val k = 10
+        var n = 4
+        println(apply6((a, b, c, d, e, f) -> a + f + k), n.with6((a, b, c, d, e, f) -> a * 10 + f))
+        """)
+    val said = lbr_run(prog, [lib])
+
+    lbr_drop([lib, prog])
+    assert_eq(said, "17 41\n")
+end wfa_across_a_library_root
+
+// -- drops ------------------------------------------------------------------------------------------
+
+@test("an 8-parameter closure's captured Drop value lives across every call and is dropped once")
+wfa_drop_of_captures() =
+    wfa_prints(raw"""
+        struct Noisy
+            tag: string
+
+        impl Drop for Noisy
+            drop(self)
+                println(s"drop ${self.tag}")
+
+        run()
+            val n = Noisy(s"x${1}")
+            val f: &Fn(int, int, int, int, int, int, int, int) -> string =
+                (a, b, c, d, e, g, h, i) -> s"${n.tag}:${a + i}"
+            println(f(1, 0, 0, 0, 0, 0, 0, 1))
+            println(f(2, 0, 0, 0, 0, 0, 0, 2))
+            println("end of run")
+
+        main()
+            run()
+            println("after")
+        """, "x1:2\nx1:4\nend of run\ndrop x1\nafter\n")
