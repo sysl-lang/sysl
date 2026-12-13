@@ -327,11 +327,10 @@ private blv_other() -> string = blv_head() + """
 
     """
 
-// No path reads `first` after the kill, but the statement that kills it also reads it, and liveness is
-// asked per statement of the list: the count is kept. Sound, not the tightest answer.
-@test("a kill on one branch whose other branch reads the local keeps the count: one statement does both")
+// No path reads `first` after the kill: the arm that kills never reads it (`live_ranges`' holes).
+@test("a kill on the branch the read is not on leaves the local +0: no path reads it after the kill")
 blv_kill_on_the_branch_the_read_is_not_on()
-    blv_counted(blv_other(), "first", "may write Sched.current")
+    blv_plus0(blv_other(), "first")
     blv_prints(blv_other(), "0 4\n")
 
 private blv_same() -> string = blv_head() + """
@@ -372,3 +371,246 @@ private blv_arg() -> string = blv_head() + """
 blv_kill_in_a_later_argument()
     blv_counted(blv_arg(), "first", "clear' at ")
     blv_prints(blv_arg(), "40\n")
+
+// -- inside an `if` or `match` the local is last read in ---------------------------------------------
+//
+// The statement (or the list's result) that last reads the local is cut per path: an arm that never
+// reads it runs after its last read, and an arm that does is alive to the end of its own statement
+// that last reads it, entered again where that statement is an `if` or `match` itself. The condition,
+// the scrutinee and a guard run before every arm and stay alive; a loop is never entered.
+
+// Richards' `schedule`: one arm moves on past the task, the other runs it.
+private blv_fork_richards() -> string = blv_head() + """
+    step(s: &Sched) -> int
+        var n = 0
+
+        while s.current is Some(current)
+            if current.v % 2 == 0
+                s.current = current.next
+            else
+                n += current.v
+                s.current = current.run_task()
+
+        n
+
+    println(step(Sched(make(6))))
+
+    """
+
+@test("Richards' schedule: a store after the last read in each arm leaves the is binding +0")
+blv_fork_store_in_each_arm()
+    blv_plus0(blv_fork_richards(), "current")
+    blv_prints(blv_fork_richards(), "9\n")
+
+private blv_fork_stmt() -> string = blv_head() + """
+    either(s: &Sched, c: bool) -> int
+        val first = s.current
+        var n = 0
+
+        if c
+            s.current = None
+        else
+            first match
+                Some(t) -> n = t.v
+                None -> n = -1
+
+        n
+
+    println(either(Sched(make(5)), true), either(Sched(make(5)), false))
+
+    """
+
+@test("an if statement whose arm that kills never reads the local leaves it +0")
+blv_fork_kill_in_the_other_arm()
+    blv_plus0(blv_fork_stmt(), "first")
+    blv_prints(blv_fork_stmt(), "0 4\n")
+
+private blv_fork_match() -> string = blv_head() + """
+    pick(s: &Sched, k: int) -> int
+        val first = s.current
+        var n = 0
+
+        k match
+            0 -> s.current = None
+            1 if first.is_some() -> n = first.unwrap().v
+            _ ->
+                n = 7
+                s.current = None
+
+        n
+
+    println(pick(Sched(make(5)), 0), pick(Sched(make(5)), 1), pick(Sched(make(5)), 2))
+
+    """
+
+@test("a match whose arms that kill never read the local leaves it +0, a guard reading it included")
+blv_fork_match_arms()
+    blv_plus0(blv_fork_match(), "first")
+    blv_prints(blv_fork_match(), "0 4 7\n")
+
+private blv_fork_nested() -> string = blv_head() + """
+    inner(s: &Sched, a: bool, b: bool) -> int
+        val first = s.current
+        var n = 0
+
+        if a
+            n = 1
+
+            if b
+                s.current = None
+            else
+                n = first.unwrap().v
+        else
+            n = first.unwrap().v + 10
+            s.current = None
+
+        n
+
+    println(inner(Sched(make(5)), true, true), inner(Sched(make(5)), true, false), inner(Sched(make(5)), false, true))
+
+    """
+
+@test("an if nested in the arm that last reads the local is cut the same way, and a store after the read in an arm")
+blv_fork_nested_and_after()
+    blv_plus0(blv_fork_nested(), "first")
+    blv_prints(blv_fork_nested(), "1 4 14\n")
+
+private blv_fork_then_read() -> string = blv_head() + """
+    after(s: &Sched, c: bool) -> int
+        val first = s.current
+        var n = 0
+
+        if c
+            s.current = None
+            n = first.unwrap().v
+
+        n
+
+    println(after(Sched(make(5)), true), after(Sched(make(5)), false))
+
+    """
+
+@test("a kill before the local's last read in the same arm keeps the count")
+blv_fork_kill_before_read_in_arm()
+    blv_counted(blv_fork_then_read(), "first", "may write Sched.current")
+    blv_prints(blv_fork_then_read(), "4 0\n")
+
+private blv_fork_loop() -> string = blv_head() + """
+    again(s: &Sched, c: bool) -> int
+        val first = s.current
+        var n = 0
+
+        if c
+            for i in 0..<3
+                n += first.unwrap().v
+                s.current = None
+
+        n
+
+    println(again(Sched(make(5)), true), again(Sched(make(5)), false))
+
+    """
+
+@test("a loop in the arm is not entered: a kill after the read in its body keeps the count")
+blv_fork_loop_in_arm()
+    blv_counted(blv_fork_loop(), "first", "may write Sched.current")
+    blv_prints(blv_fork_loop(), "12 0\n")
+
+private blv_fork_cond() -> string = blv_head() + """
+    tested(s: &Sched) -> int
+        val first = s.current
+
+        if clear(s) == 0
+            first.unwrap().v
+        else
+            -1
+
+    println(tested(Sched(make(5))))
+
+    """
+
+@test("a kill in the condition runs before every arm: an arm reading the local keeps the count")
+blv_fork_kill_in_condition()
+    blv_counted(blv_fork_cond(), "first", "clear' at ")
+    blv_prints(blv_fork_cond(), "4\n")
+
+// The count observers a cut stretch may now hold: `slot_vacate` on the slots a copy names, and
+// `is_unique` of the object the local was read from. Neither may run while the local is still to be
+// read; after its last read on the path, the local holds no count, as after its last statement.
+private blv_fork_observers() -> string = blv_head() + """
+    vacate(xs: []&Task, c: bool) -> int
+        val keep = xs
+
+        if c
+            slot_vacate(xs, 0)
+            0
+        else
+            keep[0].v
+
+    vacate_late(xs: []&Task, c: bool) -> int
+        val keep = xs
+
+        if c
+            slot_vacate(xs, 0)
+            keep.len
+        else
+            0
+
+    sole(s: &Sched, c: bool) -> bool
+        val first = s.current
+
+        if c
+            s.current.unwrap().is_unique()
+        else
+            first.is_some()
+
+    sole_later(s: &Sched) -> bool
+        val first = s.current
+        val some = first.is_some()
+
+        s.current.unwrap().is_unique() && some
+
+    println(vacate([Task(1, None), Task(2, None)], false), vacate_late([Task(3, None)], true),
+            sole(Sched(make(1)), true), sole_later(Sched(make(1))))
+
+    """
+
+@test("slot_vacate and is_unique in an arm after the local's last read see what they see after its last statement")
+blv_fork_count_observers()
+    blv_plus0(blv_fork_observers(), "first")
+    blv_prints(blv_fork_observers(), "1 1 true true\n")
+
+private blv_fork_drop() -> string = """
+    struct Task
+        v: int
+        next: Option[&Task]
+
+    impl Drop for Task
+        drop(self) = println("drop", self.v)
+
+    struct Sched
+        current: Option[&Task]
+
+    step(s: &Sched) -> int
+        var n = 0
+
+        while s.current is Some(current)
+            if current.v == 1
+                s.current = current.next
+                println("moved")
+            else
+                n += current.v
+                s.current = current.next
+
+        n
+
+    println(step(Sched(Some(Task(2, Some(Task(1, Some(Task(0, None)))))))))
+
+    """
+
+// A value whose release may run a destructor refuses the cut (the destructor is code nobody can see),
+// so a printing `Drop` shows every task dropped where its last holder lets go, never before a read.
+@test("a destructor in the arms keeps the count, and each drop prints where its holder lets go")
+blv_fork_destructor()
+    blv_counted(blv_fork_drop(), "current", "destructor")
+    blv_prints(blv_fork_drop(), "drop 2\nmoved\ndrop 1\ndrop 0\n2\n")
