@@ -102,6 +102,42 @@ fhp_no_conversion_is_text()
 
 // -- refusals --------------------------------------------------------------------------------------
 
+@test("an i64 count is accepted, and one past int's range saturates rather than wrapping")
+fhp_i64_count_saturates()
+    // 2^32 + 2 wraps to 2 and -(2^32 - 2) to 2 as well; saturated they are no cut and no precision.
+    fhp_prints("val w: i64 = 5\nval up: i64 = 4294967298\nval down: i64 = -4294967294\n" +
+               "println(f\"[${7}%${w}d] [${\"hello\"}%.${up}s] [${\"hello\"}%.${down}s]\")\n",
+               "[    7] [hello] [hello]\n")
+
+@test("a count of every integer width up to 64 bits, signed or not, is taken")
+fhp_every_integer_width()
+    fhp_prints("val a: i8 = 3\nval b: u16 = 4\nval c: u32 = 5\nval d: u64 = 6\nval e: i32 = -3\n" +
+               "println(f\"[${1}%${a}d] [${1}%${b}d] [${1}%${c}d] [${1}%${d}d] [${1}%${e}d]\")\n",
+               "[  1] [   1] [    1] [     1] [1  ]\n")
+
+@test("a constant count that is not negative is taken, zero among them")
+fhp_constant_count_taken()
+    fhp_prints("const N = 4\nprintln(f\"[${7}%${N}d] [${7}%${0}d] [${2.5}%.${0}f]\")\n",
+               "[   7] [7] [2]\n")
+
+@test("a builder that implements only 'hole_spec' is handed int counts made of any integer")
+fhp_user_builder_gets_int_counts()
+    fhp_prints("struct Show\n    out: string\n" +
+               "impl Building for Show\n    type Output = string\n" +
+               "    literal(*self, text: string) = self.out = self.out + text\n" +
+               "    hole[T](*self, x: T) = self.out = self.out + \"#\"\n" +
+               "    finish(*self) -> string = self.out\n" +
+               "impl SpecBuilding for Show\n" +
+               "    hole_spec[const Spec: string, T](*self, x: T, width: int, prec: int) =\n" +
+               "        self.out = self.out + s\"<${Spec} ${width} ${prec}>\"\n" +
+               "struct ShowI\nend ShowI\n" +
+               "impl Interpolator for ShowI\n    type Builder = Show\n" +
+               "    start(self, literal_bytes: usize, holes: usize) -> Show = Show(\"\")\n" +
+               "val show = ShowI()\n" +
+               "val w: i64 = 9000000000\nval p: u8 = 2\n" +
+               "println(show\"a${1}%${w}.${p}d b${2}%x\")\n",
+               "a<%*.*d 2147483647 2> b<%x 0 -1>\n")
+
 @test("a count that is not an integer is refused")
 fhp_non_integer_refused()
     fhp_refused("val x = 1.5\nprintln(f\"${x}%.${x}f\")\n",
@@ -122,6 +158,33 @@ fhp_negative_constant_refused()
     fhp_refused("println(f\"${1.0}%.${0 - 2}f\")\n",
                 "a width or precision may not be a negative constant, and this one is -2 — the " +
                 "'-' flag is what left-justifies a field")
+    fhp_refused("const N = -4\nprintln(f\"${1}%${N}d\")\n",
+                "a width or precision may not be a negative constant, and this one is -4 — the " +
+                "'-' flag is what left-justifies a field")
+
+@test("a bool, a char, a fixed-point value and a struct are no count")
+fhp_non_integer_kinds_refused()
+    fhp_refused("val b = true\nprintln(f\"${1}%${b}d\")\n",
+                "a width or precision written as a hole is a count, so it has to be an integer — " +
+                "but this one has type bool")
+    fhp_refused("val c = 'x'\nprintln(f\"${1.0}%.${c}f\")\n",
+                "a width or precision written as a hole is a count, so it has to be an integer — " +
+                "but this one has type char")
+    fhp_refused("val q: q15 = q15(0.5)\nprintln(f\"${1}%${q}d\")\n",
+                "a width or precision written as a hole is a count, so it has to be an integer — " +
+                "but this one has type q15")
+    fhp_refused("struct P\n    n: int\nval p = P(3)\nprintln(f\"${1}%${p}d\")\n",
+                "a width or precision written as a hole is a count, so it has to be an integer — " +
+                "but this one has type P")
+
+@test("every integer wider than 64 bits is refused, unsigned and odd widths too")
+fhp_wide_kinds_refused()
+    fhp_refused("val w: u128 = 3\nprintln(f\"${1}%${w}d\")\n",
+                "a width or precision written as a hole is read as C's 'int', and u128 is wider " +
+                "than any count it could hold")
+    fhp_refused("val w: u65 = 3\nprintln(f\"${1.0}%.${w}f\")\n",
+                "a width or precision written as a hole is read as C's 'int', and u65 is wider " +
+                "than any count it could hold")
 
 // -- what the literal form still emits -------------------------------------------------------------
 

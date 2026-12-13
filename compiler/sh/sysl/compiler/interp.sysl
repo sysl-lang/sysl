@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{cmp, from_int, to_string as big_text}
 import sysl.text.{StrBuilder, str_builder}
 
 // An interpolated literal, `id"a${e1}b${e2}%0${w}d"`, read as calls on `id`'s builder
@@ -15,7 +16,7 @@ import sysl.text.{StrBuilder, str_builder}
 //
 //     { val $i = id; val $h0 = e1; val $h1 = e2; val $c0 = w
 //       var $b = $i.start(<literal bytes>, 2)
-//       $b.literal("a"); $b.hole($h0); $b.literal("b"); $b.hole_spec["%0*d"]($h1, $c0, -1)
+//       $b.literal("a"); $b.hole($h0); $b.literal("b"); $b.hole_counted["%0*d"]($h1, $c0, -1)
 //       $b.finish() }
 //
 // -- the prefix first, then every hole and count in the order written, and only then is anything
@@ -24,10 +25,12 @@ import sysl.text.{StrBuilder, str_builder}
 //
 // **A specifier is one only where the builder implements `SpecBuilding`.** The lexer takes a
 // candidate after every hole; for any other builder it is read back as the text it was written as,
-// its count holes becoming ordinary holes (`s"${n}%d"` prints `7%d`).
+// its count holes becoming ordinary holes (`s"${n}%d"` prints `7%d`). A count hole goes to the
+// builder as written, through `SpecBuilding`'s provided `hole_counted`, whose `format_count_of` makes
+// it an `int` or refuses its type; only a negative constant count is refused here, by folding.
 //
 // **Each hole's call is positioned at the hole**, so a `compile_error` raised inside `hole` or
-// `hole_spec` points at what the reader wrote there; the rest is positioned at the literal.
+// `hole_counted` points at what the reader wrote there; the rest is positioned at the literal.
 interp_expr(cx: &Analyzer, span: Span, written: Expr, parts: Buf[string], holes: Buf[InterpHole],
             expected: Option[Type]) -> TExpr
     val name = interp_name(written)
@@ -225,6 +228,15 @@ private interp_built(cx: &Analyzer, span: Span, callee: Expr, head: Type, parts:
             bound += 1
 
             for c in h.counts
+                // A negative count at run time is read as C reads a `*`; written as a constant it is
+                // a mistake, the `-` flag being how a field is left-justified.
+                val folded = const_int(cx, c)
+
+                if folded.is_some() && cmp(folded.unwrap(), from_int(0)) < 0
+                    return cx.err(c.span, s"a width or precision may not be a negative constant, and " +
+                                          s"this one is ${big_text(folded.unwrap())} — the '-' flag is what " +
+                                          "left-justifies a field")
+
                 stmts.push(val_stmt(c.span, s"${ModuleSep}h${tag}_${bound}", c))
                 bound += 1
 
@@ -274,7 +286,7 @@ private interp_built(cx: &Analyzer, span: Span, callee: Expr, head: Type, parts:
 
         args.push(width)
         args.push(prec)
-        stmts.push(stmt(h.span, ExprStmt(builder_call(h.span, builder_name, "hole_spec",
+        stmts.push(stmt(h.span, ExprStmt(builder_call(h.span, builder_name, "hole_counted",
                                                        Some(h.spec), args))))
     end for
 

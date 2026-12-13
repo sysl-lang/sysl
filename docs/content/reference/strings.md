@@ -1078,11 +1078,26 @@ for n in [0, 2, 6]
 [3.141593] [000000042]
 ```
 
-The count may be any integer up to 64 bits, saturated at C's `int`. **A negative count is read as C
-reads one**: a negative width left-justifies the field at its magnitude, and a negative precision is
-as though none was written. A negative *constant* is refused, the `-` flag being how a field is
-written left-justified. A value whose type renders itself is handed the counts in its `FormatSpec`,
-exactly as it is handed written digits. A count that is not an integer is refused:
+The count may be any integer up to 64 bits — an `i64`, a `usize`, a `u8` — saturated at C's `int`
+rather than wrapped into it, so a `usize` past `int`'s range is a very wide field, not a negative
+one. **A negative count is read as C reads one**: a negative width left-justifies the field at its
+magnitude, and a negative precision is as though none was written. A negative *constant* is
+refused, the `-` flag being how a field is written left-justified. A value whose type renders
+itself is handed the counts in its `FormatSpec`, exactly as it is handed written digits:
+
+```sysl
+val w: i64 = 6
+val p: u8 = 2
+
+println(f"[${3.14159}%${w}.${p}f] [${42}%-${w}d]")
+```
+
+```output
+[  3.14] [42    ]
+```
+
+A count wider than 64 bits is refused, since no `int` count could hold it, and so is a count that
+is not an integer:
 
 ```sysl
 val x = 1.5
