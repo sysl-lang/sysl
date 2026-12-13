@@ -448,3 +448,81 @@ ncv_zero_sized_payload()
 
     ncv_prints("enum Done\n    Fine(u: unit)\n    Late\nread(d: Done) -> int\n    d match\n        Fine(u) -> 1\n" +
                "        Late -> 2\nprintln(read(Fine(())), read(Late))", "1 2\n")
+
+// == the depth a coverage verdict is read at =======================================================
+//
+// The verdict once carried a split cap counted per column read, so a wide value bound by a name
+// pushed the columns after it past the cap, where every row headed by a constructor was dropped and a
+// covering match was refused. These are the shapes that hit it: `sysl.args`'s `Given(o, Some(v))` /
+// `Given(o, None)` over a six-field `Opt`, a wide struct matched in its last field, and nesting
+// deeper than the cap.
+
+// Six fields, three of them `Option`s and one a `bool`: the shape of `sysl.args.Opt`.
+private ncv_wide() -> string =
+    "struct S\n    a: Option[char]\n    b: Option[string]\n    c: Option[string]\n    h: string\n" +
+    "    j: bool\n    d: Option[string]\nend S\nenum E\n    G(s: S, v: Option[string])\n    K(t: string)\n" +
+    "var s = S(None, None, None, \"\", true, None)\n"
+
+@test("a wide struct bound by a name does not hide the column after it")
+ncv_wide_binding_beside_a_column()
+    if ncv_skip_run() then return
+
+    ncv_prints(ncv_wide() + "show(e: E) -> string = e match\n    G(s, Some(v)) -> v\n    G(s, None) -> \"none\"\n" +
+               "    K(t) -> t\nprintln(show(G(s, Some(\"v\"))), show(G(s, None)), show(K(\"k\")))", "v none k\n")
+
+@test("and a real gap beside it is still refused")
+ncv_wide_binding_gap_still_refused()
+    if ncv_skip() then return
+
+    val out = ncv_report(ncv_wide() + "show(e: E) -> string = e match\n    G(s, Some(v)) -> v\n    K(t) -> t")
+
+    assert(out.starts_with("error: match on 'E' is not exhaustive; missing G("), s"got: $out")
+
+@test("a wide struct matched in its last field covers")
+ncv_wide_struct_last_field()
+    if ncv_skip_run() then return
+
+    var fields = ""
+    var some = ""
+    var none = ""
+    var made = ""
+
+    for i in 0..<16
+        fields += s"    f$i: int\n"
+        some += "_, "
+        none += "_, "
+        made += "0, "
+
+    ncv_prints("struct W\n" + fields + "    last: Option[bool]\nend W\nread(w: W) -> int = w match\n" +
+               s"    W(${some}Some(true)) -> 1\n    W(${some}Some(false)) -> 2\n    W(${none}None) -> 3\n" +
+               s"println(read(W(${made}Some(false))), read(W(${made}None)))", "2 3\n")
+
+@test("nesting deeper than the witness cap covers")
+ncv_nesting_past_the_cap()
+    if ncv_skip_run() then return
+
+    var ty = "bool"
+    var open = ""
+    var close = ""
+
+    for i in 0..<16
+        ty = s"Option[$ty]"
+        open += "Some("
+        close += ")"
+
+    ncv_prints(s"read(o: $ty) -> int = o match\n    ${open}true$close -> 1\n    ${open}false$close -> 2\n" +
+               ncv_nones(16) + s"var x: $ty = ${open}false$close\nprintln(read(x))", "2\n")
+
+// The `None` arms of a sixteen-deep `Option`: `None`, `Some(None)`, `Some(Some(None))`, ….
+private ncv_nones(n: int) -> string
+    var out = ""
+    var open = ""
+    var close = ""
+
+    for i in 0..<n
+        out += s"    ${open}None$close -> 0\n"
+        open += "Some("
+        close += ")"
+
+    out
+end ncv_nones

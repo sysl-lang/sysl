@@ -1,0 +1,222 @@
+module sysl.args
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.*
+
+// Joined values: an option whose value may only stand in its own word (`-O2`, `--std=c11`), and
+// whose bare use never takes the next word. The table is a C compiler's: `-O` joined with a default
+// for a bare use, `--std` joined with none, `-g` a flag to cluster beside them, and `-I` an
+// ordinary valued option that must keep reading both `-Idir` and `-I dir`.
+
+private ajv_spec() -> Options
+    var opt     = short_option('O', "level", "optimise").joined_value_or("1")
+    var std     = long_option("std", "standard", "the language standard").joined_value()
+    var debug   = short_flag('g', "emit debug information")
+    var include = short_option('I', "dir", "search here for headers")
+
+    options("cc", [opt, std, debug, include], operands = "<file...>")
+
+// Every item in order, one word each: `O=2` for an option with its value, `g` for a flag, `[t.c]`
+// for an operand -- or the error's sentence.
+private ajv(words: []string) -> string
+    var argv: Buf[string] = buf()
+
+    argv.push("cc")
+
+    for w in words
+        argv.push(w)
+
+    parse(ajv_spec(), argv.into_view()) match
+        Ok(Ready(p)) ->
+            var b = str_builder()
+
+            for it in p.items
+                if b.len > 0 then b.push(" ")
+
+                it match
+                    Given(o, Some(v)) ->
+                        b.push(if o.short.is_some() then string(o.short.unwrap()) else o.long.unwrap())
+                        b.push("=")
+                        b.push(v)
+                    Given(o, None) -> b.push(string(o.short.unwrap()))
+                    Operand(t) ->
+                        b.push("[")
+                        b.push(t)
+                        b.push("]")
+
+            b.finish()
+        Ok(_) -> "outcome"
+        Err(e) -> "err: " + e.message()
+end ajv
+
+@test("ajv_ a joined short option takes the rest of its word")
+ajv_joined_short()
+    assert_eq(ajv(["-O2", "t.c"]), "O=2 [t.c]")
+
+@test("ajv_ a joined long option takes what follows its '='")
+ajv_joined_long()
+    assert_eq(ajv(["--std=c11", "t.c"]), "std=c11 [t.c]")
+
+@test("ajv_ and an empty value after '=' is a value")
+ajv_joined_long_empty()
+    assert_eq(ajv(["--std=", "t.c"]), "std= [t.c]")
+
+@test("ajv_ a bare joined option with a default stands for it, and the next word is an operand")
+ajv_bare_with_default()
+    assert_eq(ajv(["-O", "t.c"]), "O=1 [t.c]")
+
+@test("ajv_ even where the next word looks like a value")
+ajv_bare_before_a_value_shaped_word()
+    assert_eq(ajv(["-O", "3", "t.c"]), "O=1 [3] [t.c]")
+
+@test("ajv_ and where it looks like an option, which is read as one")
+ajv_bare_before_an_option()
+    assert_eq(ajv(["-O", "-g", "t.c"]), "O=1 g [t.c]")
+
+@test("ajv_ a bare joined option at the end of the line takes its default")
+ajv_bare_at_the_end()
+    assert_eq(ajv(["t.c", "-O"]), "[t.c] O=1")
+
+@test("ajv_ a bare joined option with no default is refused, naming it and the form")
+ajv_bare_without_default()
+    assert_eq(ajv(["--std", "c11", "t.c"]), "err: --std requires its value attached, as in --std=<standard>")
+
+@test("ajv_ and refused at the end of the line too, rather than a missing value")
+ajv_bare_without_default_at_the_end()
+    assert_eq(ajv(["t.c", "--std"]), "err: --std requires its value attached, as in --std=<standard>")
+
+@test("ajv_ a bare short joined option with no default names the short form")
+ajv_bare_short_without_default()
+    var std  = short_option('s', "standard", "the language standard").joined_value()
+    var spec = options("cc", [std])
+
+    parse(spec, ["cc", "-s", "c11"]) match
+        Err(e) ->
+            assert_eq(e, ArgError.DetachedValue("-s", "-s<standard>"))
+            assert_eq(e.message(), "-s requires its value attached, as in -s<standard>")
+        _ -> assert(false)
+
+@test("ajv_ a joined option written both ways reads either spelling, and names the one written")
+ajv_both_spellings()
+    var opt  = option('O', "optimize", "level", "optimise").joined_value()
+    var spec = options("cc", [opt])
+
+    parse(spec, ["cc", "-O3", "--optimize=s"]) match
+        Ok(Ready(p)) -> assert_eq(p.values(opt), ["3", "s"])
+        _ -> assert(false)
+
+    parse(spec, ["cc", "--optimize", "2"]) match
+        Err(e) -> assert_eq(e.message(), "--optimize requires its value attached, as in --optimize=<level>")
+        _ -> assert(false)
+
+    parse(spec, ["cc", "-O", "2"]) match
+        Err(e) -> assert_eq(e.message(), "-O requires its value attached, as in -O<level>")
+        _ -> assert(false)
+
+@test("ajv_ after '--' a joined-looking word is an operand")
+ajv_after_terminator()
+    assert_eq(ajv(["-O2", "--", "-O3", "--std=c99"]), "O=2 [-O3] [--std=c99]")
+
+@test("ajv_ a joined option clusters after a flag and takes the bundle's rest")
+ajv_clustered_after_a_flag()
+    assert_eq(ajv(["-gO2", "t.c"]), "g O=2 [t.c]")
+
+@test("ajv_ and a bare one ending a bundle takes its default, not the next word")
+ajv_clustered_bare()
+    assert_eq(ajv(["-gO", "t.c"]), "g O=1 [t.c]")
+
+@test("ajv_ while the rest of a bundle after a joined option is its value, as with any value")
+ajv_bundle_rest_is_the_value()
+    assert_eq(ajv(["-Og", "t.c"]), "O=g [t.c]")
+
+@test("ajv_ a repeated joined option counts each use and keeps the last value")
+ajv_repeated()
+    val p = parse(ajv_spec(), ["cc", "-O2", "-O", "-O3"]).unwrap()
+
+    p match
+        Ready(r) ->
+            val o = ajv_spec().opts[0]
+
+            assert_eq(r.count(o), 3)
+            assert_eq(r.value(o), Some("3"))
+            assert_eq(r.values(o), ["2", "1", "3"])
+        _ -> assert(false)
+
+@test("ajv_ an ordinary valued option is unchanged: attached or the next word")
+ajv_ordinary_unchanged()
+    assert_eq(ajv(["-Iinc", "-I", "lib", "t.c"]), "I=inc I=lib [t.c]")
+    assert_eq(ajv(["-I", "-O2"]), "I=-O2")
+    assert_eq(ajv(["-I"]), "err: -I requires a value")
+
+@test("ajv_ joined_value on a flag leaves it a flag")
+ajv_flag_unchanged()
+    var g    = short_flag('g', "debug").joined_value_or("x")
+    var spec = options("cc", [g])
+
+    parse(spec, ["cc", "-g", "t.c"]) match
+        Ok(Ready(p)) ->
+            assert_eq(p.count(g), 1)
+            assert_eq(p.value(g), None)
+            assert_eq(p.positionals, ["t.c"])
+        _ -> assert(false)
+
+    assert_eq(help(spec), "usage: cc [options]\n\noptions:\n  -g          debug\n  -h, --help  show this help and exit\n")
+
+@test("ajv_ the help text shows each joined value in the form it is written")
+ajv_help()
+    var a    = short_option('O', "level", "optimise").joined_value_or("1")
+    var b    = long_option("std", "standard", "the language standard").joined_value()
+    var c    = option('W', "warn", "kind", "warn about this").joined_value()
+    var d    = option('x', "lang", "language", "read as this").joined_value_or("c")
+    var e    = short_option('I', "dir", "search here")
+    var spec = options("cc", [a, b, c, d, e])
+
+    // The two labels past `widest_label` take their description on the next line, so the column is
+    // set by `    --std=<standard>`, twenty wide, and descriptions start at 24.
+    assert_eq(help(spec), "usage: cc [options]\n\noptions:\n" +
+                          "  -O[<level>]" + ajv_sp(11) + "optimise\n" +
+                          "      --std=<standard>" + ajv_sp(2) + "the language standard\n" +
+                          "  -W<kind>, --warn=<kind>\n" + ajv_sp(24) + "warn about this\n" +
+                          "  -x[<language>], --lang[=<language>]\n" + ajv_sp(24) + "read as this\n" +
+                          "  -I <dir>" + ajv_sp(14) + "search here\n" +
+                          "  -h, --help" + ajv_sp(12) + "show this help and exit\n")
+
+private ajv_sp(n: int) -> string
+    var b = str_builder()
+
+    for i in 0..<n
+        b.push(" ")
+
+    b.finish()
+
+@test("ajv_ the scanner's joined_value never reads past the word")
+ajv_scanner_joined_value()
+    var a = scan_all(["-O", "2", "-O3", "--std=c11", "--std", "x"])
+
+    assert_eq(ajv_next(&a), "-O")
+    assert_eq(a.joined_value(), None)
+    assert_eq(ajv_next(&a), "[2]")
+    assert_eq(ajv_next(&a), "-O")
+    assert_eq(a.joined_value(), Some("3"))
+    assert_eq(ajv_next(&a), "--std")
+    assert_eq(a.joined_value(), Some("c11"))
+    assert_eq(ajv_next(&a), "--std")
+    assert_eq(a.joined_value(), None)
+    assert_eq(ajv_next(&a), "[x]")
+    assert_eq(ajv_next(&a), "end")
+
+// One step of a scan, spelled: `-O`, `--std`, `[x]`, `end`, or the error.
+private ajv_next(a: *Scan) -> string = a.next() match
+    Ok(Some(Short(c)))      -> "-" + string(c)
+    Ok(Some(Long(n)))       -> "--" + n
+    Ok(Some(Positional(p))) -> "[" + p + "]"
+    Ok(None)                -> "end"
+    Err(e)                  -> e.message()
+
+@test("ajv_ DetachedValue is equal field by field")
+ajv_detached_eq()
+    assert(ArgError.DetachedValue("-O", "-O<l>") == ArgError.DetachedValue("-O", "-O<l>"))
+    assert(ArgError.DetachedValue("-O", "-O<l>") != ArgError.DetachedValue("-P", "-O<l>"))
+    assert(ArgError.DetachedValue("-O", "-O<l>") != ArgError.DetachedValue("-O", "-O<m>"))
+    assert(ArgError.DetachedValue("-O", "-O<l>") != ArgError.MissingValue("-O"))

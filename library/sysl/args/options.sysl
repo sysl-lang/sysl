@@ -75,28 +75,48 @@ struct Opt
 
     // One line, shown against the option in the help text. It is not wrapped, so it should fit.
     help: string
+
+    // Whether the value may only be written in the option's own word -- `-O2`, `--std=c11` -- so that
+    // a bare `-O` never takes the word after it. Set by `joined_value`.
+    joined: bool
+
+    // What a bare use of a joined option stands for (`-O` meaning `-O1`), or `None` where a bare use
+    // is refused. Set by `joined_value_or`.
+    bare: Option[string]
+
+    /** The same option with its value written only in its own word, the way a C compiler reads `-O2`
+     * and `-std=c11`: `-O2`, `-gO2` and `--opt=2` give it a value, and a bare `-O` or `--opt` never
+     * takes the next word -- `cc -O t.c` compiles `t.c`. A bare use is refused, naming the option as
+     * it was written and the form its value takes. An option that takes no value is unchanged.
+     */
+    joined_value(self) -> Opt = Opt(self.short, self.long, self.arg, self.help, true, None)
+
+    /** The same, with a bare use standing for `bare` rather than refused -- gcc's `-O` meaning `-O1`. */
+    joined_value_or(self, bare: string) -> Opt = Opt(self.short, self.long, self.arg, self.help, true, Some(bare))
 end Opt
 
 /** An option written both ways that takes no value. */
-flag(short: char, long: string, help: string) -> Opt = Opt(Some(short), Some(long), None, help)
+flag(short: char, long: string, help: string) -> Opt = Opt(Some(short), Some(long), None, help, false, None)
 
 /** An option written both ways that takes one. */
 option(short: char, long: string, arg: string, help: string) -> Opt =
-    Opt(Some(short), Some(long), Some(arg), help)
+    Opt(Some(short), Some(long), Some(arg), help, false, None)
 
 /** The same two, for an option with no one-letter spelling. A word that is rarely typed, or one
  * dangerous enough to be worth spelling out (`--force`, `--no-backup`), is better without one.
  */
-long_flag(long: string, help: string) -> Opt = Opt(None, Some(long), None, help)
+long_flag(long: string, help: string) -> Opt = Opt(None, Some(long), None, help, false, None)
 
-long_option(long: string, arg: string, help: string) -> Opt = Opt(None, Some(long), Some(arg), help)
+long_option(long: string, arg: string, help: string) -> Opt =
+    Opt(None, Some(long), Some(arg), help, false, None)
 
 /** And for an option with no whole-word spelling, which is mostly what a program keeps for
  * compatibility with something older.
  */
-short_flag(short: char, help: string) -> Opt = Opt(Some(short), None, None, help)
+short_flag(short: char, help: string) -> Opt = Opt(Some(short), None, None, help, false, None)
 
-short_option(short: char, arg: string, help: string) -> Opt = Opt(Some(short), None, Some(arg), help)
+short_option(short: char, arg: string, help: string) -> Opt =
+    Opt(Some(short), None, Some(arg), help, false, None)
 
 /** Whether two descriptions name the same option.
  *
@@ -289,13 +309,21 @@ end shown
  *
  * An option with no short spelling is indented by the width of one, so that every `--` in the column
  * lines up whether or not its neighbours have a letter.
+ *
+ * A joined option shows its value against each spelling, in the form it must be written:
+ * `-O<level>, --opt=<level>`. Where a bare use is allowed the value is shown optional, `-O[<level>]`
+ * and `--std[=<value>]`, which is how gcc's own manual writes it.
  */
 private label_of(o: Opt) -> string
     var b = str_builder()
+    val joined = o.joined && o.arg.is_some()
+    val optional = joined && o.bare.is_some()
 
     if o.short.is_some()
         b.push("-")
         b.push_char(o.short.unwrap())
+
+        if joined then b.push(if optional then "[<" + o.arg.unwrap() + ">]" else "<" + o.arg.unwrap() + ">")
 
         if o.long.is_some() then b.push(", ")
     elif o.long.is_some()
@@ -305,7 +333,9 @@ private label_of(o: Opt) -> string
         b.push("--")
         b.push(o.long.unwrap())
 
-    if o.arg.is_some()
+        if joined then b.push(if optional then "[=<" + o.arg.unwrap() + ">]" else "=<" + o.arg.unwrap() + ">")
+
+    if o.arg.is_some() && !joined
         b.push(" <")
         b.push(o.arg.unwrap())
         b.push(">")
@@ -429,7 +459,10 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
             Ok(Some(Long(n))) ->
                 spec.find_long(n) match
                     Some(i) ->
-                        val v = if spec.opts[i].arg.is_some() then Some(a.value()?) else None
+                        val o = spec.opts[i]
+                        val v = if o.arg.is_none() then None
+                                elif o.joined then Some(joined_or_bare(o, a.joined_value(), a.option)?)
+                                else Some(a.value()?)
                         items.push(met(spec, i, v, counts, last))
                     None ->
                         // The program's own table has already had its say, so these are reached only
@@ -445,7 +478,10 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
             Ok(Some(Short(c))) ->
                 spec.find_short(c) match
                     Some(i) ->
-                        val v = if spec.opts[i].arg.is_some() then Some(a.value()?) else None
+                        val o = spec.opts[i]
+                        val v = if o.arg.is_none() then None
+                                elif o.joined then Some(joined_or_bare(o, a.joined_value(), a.option)?)
+                                else Some(a.value()?)
                         items.push(met(spec, i, v, counts, last))
                     None ->
                         if c == 'h'
@@ -460,6 +496,19 @@ parse(spec: Options, argv: []string) -> Result[Outcome, ArgError]
 
     Ok(Ready(Parsed(spec.opts, counts, last, rest.into_view(), items.into_view())))
 end parse
+
+/** The value of a joined option: what its word carried, else what a bare use stands for, else the
+ * refusal -- naming the option as `written` and the form its value takes in that spelling.
+ */
+private joined_or_bare(o: Opt, carried: Option[string], written: string) -> Result[string, ArgError]
+    if carried.is_some() then return Ok(carried.unwrap())
+
+    if o.bare.is_some() then return Ok(o.bare.unwrap())
+
+    val sep = if written.starts_with("--") then "=" else ""
+
+    Err(DetachedValue(written, written + sep + "<" + o.arg.unwrap() + ">"))
+end joined_or_bare
 
 /** The `i`th declared option met, with the value it took: counted, its value kept as the last, and
  * its item made.

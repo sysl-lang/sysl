@@ -387,6 +387,52 @@ operand -x.o
 `--help` and `--version` are never items: a command line holding them comes back as an `Outcome`
 instead.
 
+### Values in the option's own word
+
+An ordinary valued option reads its value from wherever the user put it: `-Idir` and `-I dir` are the
+same. A C compiler's `-O` is not like that — `cc -O t.c` compiles `t.c`, and `-O 1 t.c` makes `1` an
+input file. **`.joined_value()`** marks an option whose value may only stand in its own word: `-O2`,
+the `2` of a cluster `-gO2`, or after a long option's `=` (`--std=c11`). A bare `-O` or `--std` never
+takes the next word. It is refused, naming the option as it was written and the form its value takes,
+unless the option says what a bare use stands for with **`.joined_value_or(bare)`**, the way gcc's `-O`
+means `-O1`. The help text shows each one in the form it is written, with the value in brackets where
+a bare use is allowed:
+
+```sysl
+import sysl.args.*
+
+var opt = short_option('O', "level", "optimisation level").joined_value_or("1")
+var std = long_option("std", "standard", "the language standard").joined_value()
+var g   = short_flag('g', "debug information")
+var spec = options("cc", [opt, std, g], operands = "file...")
+
+for line in [["cc", "-O2", "t.c", "-g"], ["cc", "-O", "t.c", "-g"], ["cc", "-gO3", "--std=c11", "t.c"],
+             ["cc", "--std", "c11", "t.c"]]
+    parse(spec, line) match
+        Ok(Ready(p)) -> println("O", p.value_or(opt, "0"), "std", p.value_or(std, "-"), "file", p.positionals[0])
+        Ok(_)        -> println("outcome")
+        Err(e)       -> println("error:", e.message())
+
+prints(help(spec))
+```
+
+```output
+O 2 std - file t.c
+O 1 std - file t.c
+O 3 std c11 file t.c
+error: --std requires its value attached, as in --std=<standard>
+usage: cc [options] file...
+
+options:
+  -O[<level>]           optimisation level
+      --std=<standard>  the language standard
+  -g                    debug information
+  -h, --help            show this help and exit
+```
+
+The refusal is `ArgError.DetachedValue(option, form)`. A program driving the scanner itself asks for
+such a value with `a.joined_value()`, which answers `None` rather than reading the next word.
+
 ### Help and version
 
 `--help` is always offered and `--version` whenever a version was given, along with `-h` and `-V` —
