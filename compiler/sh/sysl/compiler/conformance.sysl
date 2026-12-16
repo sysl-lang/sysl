@@ -220,7 +220,12 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
         return
     end if
 
-    if !same_receiver(tm.receiver, im.receiver) then
+    if writes_for_read_only(tm.receiver, im.receiver) then
+        a.fault(impl_scope, at, s"method '$name' of 'impl $trait_name for $for_type' takes '*self', " +
+                s"but trait '$trait_name' declares '*const self', which a 'val' may be called with — " +
+                "an implementation of it may not write through its receiver, so it takes '*const self' " +
+                "or 'self'")
+    else if !same_receiver(tm.receiver, im.receiver) then
         a.fault(impl_scope, at, s"method '$name' of 'impl $trait_name for $for_type' takes a " +
                 "different receiver than the trait declares")
 
@@ -300,14 +305,25 @@ same_receiver(x: Option[RecvMode], y: Option[RecvMode]) -> bool
         ByValue -> y.unwrap() match
             ByValue -> true
             _ -> false
-        ByPtr -> y.unwrap() match
-            ByPtr -> true
+        // **What the trait's caller hands over is an address, and a read-only one where the trait
+        // wrote `*const self`**: an implementation taking the value reads a copy of it and a
+        // `*const self` one reads it in place, so either stands for both; a `*self` one would write
+        // through an address a caller holding a `val` handed it, so it stands only for `*self`.
+        ByPtr(read_only) -> y.unwrap() match
+            ByPtr(only_reads) -> !read_only || only_reads
             ByValue -> true
             _ -> false
         ByRef(s, sk) -> y.unwrap() match
             ByRef(t, tk) -> s == t && sk == tk
             _ -> false
 end same_receiver
+
+// A `*self` implementation of a member the trait declared `*const self`.
+private writes_for_read_only(x: Option[RecvMode], y: Option[RecvMode]) -> bool = x match
+    Some(ByPtr(true)) -> y match
+        Some(ByPtr(false)) -> true
+        _ -> false
+    _ -> false
 
 // -- a `derive` member against the member it writes ------------------------------------------------
 //
