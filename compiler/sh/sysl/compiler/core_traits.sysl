@@ -248,6 +248,11 @@ core_member(trait_name: string, subject: Type) -> bool =
 // tried and the table is searched only where it is not there -- which is the rare case and never
 // the operators.
 catalog_key(a: &Analysis, spelling: string) -> Option[string]
+    // A call trait of any arity is there to be found: one the library does not write is supplied.
+    val arity = call_arity_of(spelling)
+
+    if arity.is_some() then return supply_call_trait(a, arity.unwrap())
+
     val direct = library_key(spelling)
 
     if trait_decl_at(a, direct).is_some() then return Some(direct)
@@ -263,6 +268,78 @@ catalog_key(a: &Analysis, spelling: string) -> Option[string]
 
     None
 end catalog_key
+
+// **The call trait of `n` parameters, supplied where the library does not write it**, and every
+// narrower one missing below it, so the family is always `Fn0` up to the widest anything asked for.
+//
+// A callable of any width is callable: the library writes `Fn0` through `Fn4`, which documents the
+// shape and keeps programs that name them reading as they did, and every wider trait is composed here
+// from `Fn1` the first time something asks -- a closure of that many parameters, an `Fn(…)` of that
+// many, or a program naming `Fn9` outright. The composition is `Fn1` with its one parameter repeated:
+// `trait FnN[A0, …, A(N-1), R]` declaring `call(*self, a0: A0, …) -> R`, filed in the library module
+// beside the written ones, so its key, its mangled name and every rule that reads a trait treat it
+// as a declaration the library could have written. Nothing about it is checked: it is correct by
+// construction, and the signature checks a written trait gets are readings thrown away.
+//
+// Supplying it is idempotent and nothing rewinds it -- the trait is the same whoever asked first --
+// so a trial reading that supplied one leaves behind only a declaration every later reading would
+// have supplied too. Nothing where the library has no `Fn1` (a compilation without the standard
+// module answers as it did before).
+supply_call_trait(a: &Analysis, n: usize) -> Option[string]
+    val key = library_key(fn_base(n))
+
+    if trait_decl_at(a, key).is_some() then return Some(key)
+
+    val home_key = library_key(fn_base(1))
+    val template = trait_decl_at(a, home_key)
+
+    if template.is_none() || template.unwrap().methods.len() != 1 then return None
+
+    val home = a.tables.types.get(home_key).unwrap()
+
+    for k in call_trait_count(a)..<n + 1
+        hoist_supplied_trait(a, home.scope, home.span, composed_call_trait(template.unwrap(), k))
+
+    if trait_decl_at(a, key).is_some() then Some(key) else None
+end supply_call_trait
+
+// How many call traits the compilation has, `Fn0` up: the arities registered without a gap.
+call_trait_count(a: &Analysis) -> usize
+    var n: usize = 0
+
+    while trait_decl_at(a, library_key(fn_base(n))).is_some()
+        n += 1
+
+    n
+end call_trait_count
+
+// `Fn1` widened to `n` parameters.
+private composed_call_trait(template: TraitDecl, n: usize) -> TraitDecl
+    var d = template
+    var tparams: Buf[string] = buf()
+    var params: Buf[Param] = buf()
+    var m = template.methods[0]
+    val one = m.params[0]
+
+    for i in 0..<n
+        var each = one
+
+        each.name = s"a$i"
+        each.typ = named_type(one.typ.span, s"A$i")
+        params.push(each)
+        tparams.push(s"A$i")
+
+    tparams.push("R")
+    m.params = params
+
+    var methods: Buf[MethodDecl] = buf()
+
+    methods.push(m)
+    d.name = fn_base(n)
+    d.tparams = tparams
+    d.methods = methods
+    d
+end composed_call_trait
 
 core_builtin(trait_name: string, subject: Type) -> bool
     // **Plain data is a question about every part of a type**, a struct's fields included, so it is

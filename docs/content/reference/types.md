@@ -2072,8 +2072,8 @@ on the heap otherwise — and dispatched through a table. Both accept the
 same closures; they differ in what the call costs and in what the declaration compiles to.
 
 **The shape may be written as the bound itself**, `[F: Fn(A, B) -> R]`, wherever a bound may be — in
-the list, after `where`, joined to others with `+`. It is the call trait of that arity, `Fn0` to
-`Fn4` in the library, so `F: Fn(int) -> int` and `F: Fn1[int, int]` are one bound; the `+` after the
+the list, after `where`, joined to others with `+`. It is the call trait of that arity, `FnN` for N
+parameters, so `F: Fn(int) -> int` and `F: Fn1[int, int]` are one bound; the `+` after the
 arrow's result belongs to the bound list. A closure, a capturing closure, a named function, a
 counted `&Fn(…)` object and a type of your own implementing the call trait all meet it, and a call
 through `F` is a direct call to the callable's own `call`, monomorphized as the bare arrow's is.
@@ -2108,15 +2108,46 @@ println(shown(Scale(3), 5))
 Scale(3) gives 15
 ```
 
-**A callable takes up to four parameters**, the widest call trait the library declares, and a wider
-shape is refused where it is written, as a bound or as a type:
+**A callable may take any number of parameters.** There is a call trait at every arity: the library
+writes `Fn0` through `Fn4` out, and the compiler supplies each wider one the first time a program
+asks for it — by a closure that wide, an `Fn(…)` that wide, or the name `FnN` written outright. The
+supplied trait is `Fn1` widened, `trait FnN[A0, …, A(N-1), R]` declaring
+`call(*self, a0: A0, …) -> R`, and it lives in the standard module beside the written ones, so a
+bound, a `&Fn` object, a `&sync Fn`, an `impl` of your own and `@no_alloc` treat it exactly as
+they treat `Fn1`. A program's own type spelled `Fn5` is a type of that name; it does not stand in
+for the trait `Fn(…)` is written against.
 
 ```sysl
 five[F: Fn(int, int, int, int, int) -> int](f: F) -> int = f(1, 2, 3, 4, 5)
+by_name[F: Fn6[int, int, int, int, int, int, int]](f: F) -> int = f(1, 2, 3, 4, 5, 6)
+
+struct Sum5
+    base: int
+
+impl Fn5[int, int, int, int, int, int] for Sum5
+    call(*self, a: int, b: int, c: int, d: int, e: int) -> int = self.base + a + b + c + d + e
+
+val k = 1000
+val eight: &Fn(int, int, int, int, int, int, int, int) -> int = (a, b, c, d, e, f, g, h) -> a + h + k
+
+println(five((a, b, c, d, e) -> a * e), five(Sum5(100)), by_name((a, b, c, d, e, f) -> f))
+println(eight(1, 2, 3, 4, 5, 6, 7, 8))
+```
+
+```output
+5 115 6
+1009
+```
+
+A call is held to the callable's own count, however wide:
+
+```sysl
+val f = (a: int, b: int, c: int, d: int, e: int) -> a + e
+println(f(1, 2, 3, 4))
 ```
 
 ```error
-a callable takes up to 4 parameters and this one takes 5
+this callable takes 5 arguments, but 4 arguments were given
 ```
 
 **`Fn(..A) -> R` is a bound over every arity at once**: the parameter list is a

@@ -388,7 +388,7 @@ of a `struct` or `enum`.
 | `Walk` | how `for x in` walks a container: through what its `walk()` answers |
 | `From` | `T.from(u)`, and what `?` converts an error through |
 | `Drop` | destruction |
-| `Fn0` … `Fn4` | calling a value |
+| `Fn0`, `Fn1`, … `FnN` | calling a value — one per arity, any arity: the library writes `Fn0`–`Fn4`, the compiler supplies the rest |
 | `Sequence[T]` | `fold` `any` `all` `find` `position` `count_where` `each` `map` `filter` `flat_map`, on slices and `Buf` |
 
 ## Modules and packages

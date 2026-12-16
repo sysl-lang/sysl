@@ -161,6 +161,43 @@ println(f())
 42
 ```
 
+**A clause head is a loop's body or a function's block with no `=`.** A block after `=` is the
+function's value, and a closure carries neither clause, so a call that opens either of those is a
+call, as it would be on the `=` line itself:
+
+```sysl
+variant(a: int, b: int) -> int = a + b
+
+next_line(n: int) -> int =
+    variant(n, 1)
+
+val twice = (n: int) ->
+    variant(n, n)
+
+println(next_line(5))
+println(twice(4))
+```
+
+```output
+6
+8
+```
+
+**A body after `=`, or a closure's, holds no clause at all.** A line there that can only be a clause is
+refused at the word rather than taken as one:
+
+```sysl
+count(n: int) -> int =
+    variant n
+    if n == 0 then 0 else count(n - 1) + 1
+
+println(count(3))
+```
+
+```error
+a 'variant' does not belong in a function's '=' body — it is written in a top-level function's contract block, the block with no '=', where it is what decreases at each recursive call, or at the head of a loop's body
+```
+
 A clause written after ordinary work is not an invariant, and is refused:
 
 ```sysl

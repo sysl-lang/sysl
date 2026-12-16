@@ -499,7 +499,7 @@ end parse_pattern_text
 // skip stays inside the block it began in, because the block's `Dedent` stops it: without that the
 // statement after the block is read as though it were part of it.
 //
-// **`clauses` says the block is a function's or a loop's body**, whose leading statements may be the
+// **`clauses` says the block is a loop's body or a function's contract block (no `=`)**, whose leading statements may be the
 // clauses that body carries; `head` stays true until the first statement that is not one.
 parse_stmts(p: *Parser, in_block: bool, clauses: bool = false) -> Buf[Stmt]
     var stmts: Buf[Stmt] = buf()
@@ -574,6 +574,26 @@ parse_stmts(p: *Parser, in_block: bool, clauses: bool = false) -> Buf[Stmt]
 
     stmts
 end parse_stmts
+
+// **A body written after `=`, or a closure's, holds no `variant` or `invariant`.** The block opens
+// with no clause head (`parse_func_body`), so a call of either name there is a call; a line that is
+// still clause-shaped (`variant n`, `invariant c`) is refused at the word, saying where clauses go,
+// rather than taken as one. `where` names the body ("a function's '=' body", "a closure's body").
+refuse_value_body_clauses(p: *Parser, body: Buf[Stmt], where: string)
+    for s in body
+        if !is_head_clause(s) then return
+
+        *s.kind match
+            Variant(_) ->
+                p.fault(s.span, s"a 'variant' does not belong in ${where} — it is written in a " +
+                        "top-level function's contract block, the block with no '=', where it is what decreases " +
+                        "at each recursive call, or at the head of a loop's body")
+            Invariant(_, _) ->
+                p.fault(s.span, s"an 'invariant' does not belong in ${where} — it is written at the " +
+                        "head of a loop's body; a condition over a function's arguments is a 'require' " +
+                        "in its contract block, the block with no '='")
+            _ -> ()
+end refuse_value_body_clauses
 
 // A clause a function's or a loop's body may open with, which leaves the statement after it at the
 // head of that body too.
