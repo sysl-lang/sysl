@@ -155,7 +155,7 @@ taken from, not copies, and may not outlive it.
 | `swap_remove` | `swap_remove(*self, i: usize) -> T` | The value at `i`, moved out in constant time by moving the last value into its place. |
 | `truncate` | `truncate(*self, n: usize)` | The values from `n` on, let go of now, lowest index first. |
 | `clear` | `clear(*self)` | Every value let go of, there and then, lowest index first. |
-| `view` | `view(*self) -> []const T` | The values as a read-only slice of the buffer's own storage: the filled part and no more. |
+| `view` | `view(*const self) -> []const T` | The values as a read-only slice of the buffer's own storage: the filled part and no more. |
 | `view_mut` | `view_mut(*self) -> []T` | The same slice, writable: a write through it is a write to the buffer. |
 
 ### `InlineCursor`

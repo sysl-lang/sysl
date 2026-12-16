@@ -137,11 +137,15 @@ yield a pointer something can write through. The empty case answers `null` for t
 ### `as_ptr`
 
 ```sysl
-as_ptr[T](xs: []const T) -> *T
+as_ptr[T](xs: []const T) -> *const T
 ```
 
 A pointer to the first element, for handing a slice to C as the pointer-and-length pair every C
 interface takes.
+
+**It is a `*const T`**: the slice is a `[]const T`, so what it points at may be read through and
+not written. An `extern` that only reads takes its buffer as `*const u8`, as C's `const char *`
+does; one that writes is handed `as_mut_ptr` of a writable slice.
 
 **This exists because every binding was writing it.** `qcbor` and `monocypher` each carried a
 private copy and the QOI survey needed the same one, and each copy had to get the empty case right

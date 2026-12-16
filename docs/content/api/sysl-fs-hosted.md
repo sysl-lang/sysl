@@ -16,7 +16,7 @@ requires: "requires { libc }, requires { os }"
 ### `supply_access`
 
 ```sysl
-supply_access(path: *u8, len: usize, how: int) -> int
+supply_access(path: *const u8, len: usize, how: int) -> int
 ```
 
 ### `supply_advise`
@@ -28,19 +28,19 @@ supply_advise(at: *u8, len: usize, advice: int) -> int
 ### `supply_chdir`
 
 ```sysl
-supply_chdir(path: *u8, len: usize) -> int
+supply_chdir(path: *const u8, len: usize) -> int
 ```
 
 ### `supply_chmod`
 
 ```sysl
-supply_chmod(path: *u8, len: usize, mode: u32) -> int
+supply_chmod(path: *const u8, len: usize, mode: u32) -> int
 ```
 
 ### `supply_chown`
 
 ```sysl
-supply_chown(path: *u8, len: usize, owner: u32, group: u32) -> int
+supply_chown(path: *const u8, len: usize, owner: u32, group: u32) -> int
 ```
 
 ### `supply_close`
@@ -58,7 +58,7 @@ supply_closedir(dir: usize) -> int
 ### `supply_dir_open`
 
 ```sysl
-supply_dir_open(path: *u8, len: usize, fd: *int) -> int
+supply_dir_open(path: *const u8, len: usize, fd: *int) -> int
 ```
 
 ### `supply_fchmod`
@@ -94,25 +94,25 @@ supply_getcwd(into: *u8, room: usize, got: *usize) -> int
 ### `supply_getxattr`
 
 ```sysl
-supply_getxattr(path: *u8, len: usize, name: *u8, name_len: usize, follow: int, into: *u8, room: usize, got: *usize) -> int
+supply_getxattr(path: *const u8, len: usize, name: *const u8, name_len: usize, follow: int, into: *u8, room: usize, got: *usize) -> int
 ```
 
 ### `supply_lchown`
 
 ```sysl
-supply_lchown(path: *u8, len: usize, owner: u32, group: u32) -> int
+supply_lchown(path: *const u8, len: usize, owner: u32, group: u32) -> int
 ```
 
 ### `supply_link`
 
 ```sysl
-supply_link(existing: *u8, existing_len: usize, fresh: *u8, fresh_len: usize) -> int
+supply_link(existing: *const u8, existing_len: usize, fresh: *const u8, fresh_len: usize) -> int
 ```
 
 ### `supply_listxattr`
 
 ```sysl
-supply_listxattr(path: *u8, len: usize, follow: int, into: *u8, room: usize, got: *usize) -> int
+supply_listxattr(path: *const u8, len: usize, follow: int, into: *u8, room: usize, got: *usize) -> int
 ```
 
 ### `supply_lock`
@@ -142,13 +142,13 @@ supply_map_shared(fd: int, len: usize, at: **u8) -> int
 ### `supply_mkdir`
 
 ```sysl
-supply_mkdir(path: *u8, len: usize, mode: u32) -> int
+supply_mkdir(path: *const u8, len: usize, mode: u32) -> int
 ```
 
 ### `supply_mkdir_beneath`
 
 ```sysl
-supply_mkdir_beneath(dir: int, path: *u8, len: usize, mode: u32) -> int
+supply_mkdir_beneath(dir: int, path: *const u8, len: usize, mode: u32) -> int
 ```
 
 ### `supply_msync`
@@ -160,19 +160,19 @@ supply_msync(at: *u8, len: usize, wait: int) -> int
 ### `supply_open`
 
 ```sysl
-supply_open(path: *u8, len: usize, flags: u32, mode: u32, fd: *int) -> int
+supply_open(path: *const u8, len: usize, flags: u32, mode: u32, fd: *int) -> int
 ```
 
 ### `supply_open_beneath`
 
 ```sysl
-supply_open_beneath(dir: int, path: *u8, len: usize, flags: u32, mode: u32, fd: *int) -> int
+supply_open_beneath(dir: int, path: *const u8, len: usize, flags: u32, mode: u32, fd: *int) -> int
 ```
 
 ### `supply_opendir`
 
 ```sysl
-supply_opendir(path: *u8, len: usize, dir: *usize) -> int
+supply_opendir(path: *const u8, len: usize, dir: *usize) -> int
 ```
 
 ### `supply_page_size`
@@ -190,7 +190,7 @@ supply_pread(fd: int, into: *u8, room: usize, offset: long, got: *usize) -> int
 ### `supply_pwrite`
 
 ```sysl
-supply_pwrite(fd: int, from: *u8, len: usize, offset: long, put: *usize) -> int
+supply_pwrite(fd: int, from: *const u8, len: usize, offset: long, put: *usize) -> int
 ```
 
 ### `supply_read`
@@ -208,55 +208,55 @@ supply_readdir(dir: usize, into: *u8, room: usize, got: *usize) -> int
 ### `supply_readlink`
 
 ```sysl
-supply_readlink(path: *u8, len: usize, into: *u8, room: usize, got: *usize) -> int
+supply_readlink(path: *const u8, len: usize, into: *u8, room: usize, got: *usize) -> int
 ```
 
 ### `supply_realpath`
 
 ```sysl
-supply_realpath(path: *u8, len: usize, into: *u8, room: usize, got: *usize) -> int
+supply_realpath(path: *const u8, len: usize, into: *u8, room: usize, got: *usize) -> int
 ```
 
 ### `supply_removexattr`
 
 ```sysl
-supply_removexattr(path: *u8, len: usize, name: *u8, name_len: usize, follow: int) -> int
+supply_removexattr(path: *const u8, len: usize, name: *const u8, name_len: usize, follow: int) -> int
 ```
 
 ### `supply_rename`
 
 ```sysl
-supply_rename(from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
+supply_rename(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> int
 ```
 
 ### `supply_rename_beneath`
 
 ```sysl
-supply_rename_beneath(dir: int, from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
+supply_rename_beneath(dir: int, from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> int
 ```
 
 ### `supply_rename_no_replace`
 
 ```sysl
-supply_rename_no_replace(from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
+supply_rename_no_replace(from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> int
 ```
 
 ### `supply_rename_no_replace_beneath`
 
 ```sysl
-supply_rename_no_replace_beneath(dir: int, from: *u8, from_len: usize, to: *u8, to_len: usize) -> int
+supply_rename_no_replace_beneath(dir: int, from: *const u8, from_len: usize, to: *const u8, to_len: usize) -> int
 ```
 
 ### `supply_rmdir`
 
 ```sysl
-supply_rmdir(path: *u8, len: usize) -> int
+supply_rmdir(path: *const u8, len: usize) -> int
 ```
 
 ### `supply_rmdir_beneath`
 
 ```sysl
-supply_rmdir_beneath(dir: int, path: *u8, len: usize) -> int
+supply_rmdir_beneath(dir: int, path: *const u8, len: usize) -> int
 ```
 
 ### `supply_seek`
@@ -268,43 +268,43 @@ supply_seek(fd: int, offset: long, whence: int, at: *long) -> int
 ### `supply_set_modified`
 
 ```sysl
-supply_set_modified(path: *u8, len: usize, micros: long) -> int
+supply_set_modified(path: *const u8, len: usize, micros: long) -> int
 ```
 
 ### `supply_set_times`
 
 ```sysl
-supply_set_times(path: *u8, len: usize, follow: int, accessed: long, modified: long, given: int) -> int
+supply_set_times(path: *const u8, len: usize, follow: int, accessed: long, modified: long, given: int) -> int
 ```
 
 ### `supply_setxattr`
 
 ```sysl
-supply_setxattr(path: *u8, len: usize, name: *u8, name_len: usize, value: *u8, value_len: usize, follow: int) -> int
+supply_setxattr(path: *const u8, len: usize, name: *const u8, name_len: usize, value: *const u8, value_len: usize, follow: int) -> int
 ```
 
 ### `supply_space`
 
 ```sysl
-supply_space(path: *u8, len: usize, total: *u64, free: *u64, available: *u64) -> int
+supply_space(path: *const u8, len: usize, total: *u64, free: *u64, available: *u64) -> int
 ```
 
 ### `supply_stat`
 
 ```sysl
-supply_stat(path: *u8, len: usize, follow: int, out: *Stat) -> int
+supply_stat(path: *const u8, len: usize, follow: int, out: *Stat) -> int
 ```
 
 ### `supply_stat_beneath`
 
 ```sysl
-supply_stat_beneath(dir: int, path: *u8, len: usize, out: *Stat) -> int
+supply_stat_beneath(dir: int, path: *const u8, len: usize, out: *Stat) -> int
 ```
 
 ### `supply_symlink`
 
 ```sysl
-supply_symlink(target: *u8, target_len: usize, link: *u8, link_len: usize) -> int
+supply_symlink(target: *const u8, target_len: usize, link: *const u8, link_len: usize) -> int
 ```
 
 ### `supply_sync`
@@ -322,13 +322,13 @@ supply_sync_data(fd: int) -> int
 ### `supply_temp_dir`
 
 ```sysl
-supply_temp_dir(prefix: *u8, len: usize, into: *u8, room: usize, got: *usize) -> int
+supply_temp_dir(prefix: *const u8, len: usize, into: *u8, room: usize, got: *usize) -> int
 ```
 
 ### `supply_temp_file`
 
 ```sysl
-supply_temp_file(prefix: *u8, len: usize, into: *u8, room: usize, got: *usize, fd: *int) -> int
+supply_temp_file(prefix: *const u8, len: usize, into: *u8, room: usize, got: *usize, fd: *int) -> int
 ```
 
 ### `supply_temp_root`
@@ -340,19 +340,19 @@ supply_temp_root(into: *u8, room: usize, got: *usize) -> int
 ### `supply_truncate`
 
 ```sysl
-supply_truncate(path: *u8, len: usize, length: long) -> int
+supply_truncate(path: *const u8, len: usize, length: long) -> int
 ```
 
 ### `supply_unlink`
 
 ```sysl
-supply_unlink(path: *u8, len: usize) -> int
+supply_unlink(path: *const u8, len: usize) -> int
 ```
 
 ### `supply_unlink_beneath`
 
 ```sysl
-supply_unlink_beneath(dir: int, path: *u8, len: usize) -> int
+supply_unlink_beneath(dir: int, path: *const u8, len: usize) -> int
 ```
 
 ### `supply_unmap`
@@ -364,7 +364,7 @@ supply_unmap(at: *u8, len: usize) -> int
 ### `supply_watch_add`
 
 ```sysl
-supply_watch_add(handle: usize, path: *u8, len: usize) -> int
+supply_watch_add(handle: usize, path: *const u8, len: usize) -> int
 ```
 
 ### `supply_watch_close`
@@ -394,5 +394,5 @@ supply_watch_remove(handle: usize, id: int) -> int
 ### `supply_write`
 
 ```sysl
-supply_write(fd: int, from: *u8, len: usize, put: *usize) -> int
+supply_write(fd: int, from: *const u8, len: usize, put: *usize) -> int
 ```

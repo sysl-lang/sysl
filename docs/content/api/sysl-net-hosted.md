@@ -28,7 +28,7 @@ net_bind(fd: int, at: *Endpoint) -> int
 ### `net_bind_path`
 
 ```sysl
-net_bind_path(fd: int, path: *u8, path_len: usize) -> int
+net_bind_path(fd: int, path: *const u8, path_len: usize) -> int
 ```
 
 ### `net_close`
@@ -46,7 +46,7 @@ net_connect(fd: int, to: *Endpoint) -> int
 ### `net_connect_path`
 
 ```sysl
-net_connect_path(fd: int, path: *u8, path_len: usize) -> int
+net_connect_path(fd: int, path: *const u8, path_len: usize) -> int
 ```
 
 ### `net_listen`
@@ -88,13 +88,13 @@ net_recv_from(fd: int, into: *u8, room: usize, from: *Endpoint) -> isize
 ### `net_resolve`
 
 ```sysl
-net_resolve(host: *u8, host_len: usize, port: int, passive: int, out: *Endpoint, room: usize) -> int
+net_resolve(host: *const u8, host_len: usize, port: int, passive: int, out: *Endpoint, room: usize) -> int
 ```
 
 ### `net_send`
 
 ```sysl
-net_send(fd: int, from: *u8, len: usize) -> isize
+net_send(fd: int, from: *const u8, len: usize) -> isize
 ```
 
 ### `net_send_file`
@@ -106,13 +106,13 @@ net_send_file(fd: int, file: int, offset: i64, count: usize) -> isize
 ### `net_send_to`
 
 ```sysl
-net_send_to(fd: int, from: *u8, len: usize, to: *Endpoint) -> isize
+net_send_to(fd: int, from: *const u8, len: usize, to: *Endpoint) -> isize
 ```
 
 ### `net_send_vectored`
 
 ```sysl
-net_send_vectored(fd: int, pieces: *Piece, count: usize) -> isize
+net_send_vectored(fd: int, pieces: *const Piece, count: usize) -> isize
 ```
 
 ### `net_shutdown`

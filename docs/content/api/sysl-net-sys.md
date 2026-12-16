@@ -214,7 +214,7 @@ padding.
 
 ```sysl
 struct Piece
-    base: *u8
+    base: *const u8
     len: usize
 ```
 
