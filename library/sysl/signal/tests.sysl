@@ -191,6 +191,89 @@ jsg_new_group_resets_tstp()
     assert_eq(stopped.text, "")
 end jsg_new_group_resets_tstp
 
+// ## A child starts with nothing blocked
+//
+// A signal mask survives the start of a program, and this program blocks signals for reasons of its
+// own -- a listener on Linux blocks the signal its `signalfd` reads -- so every child, in a group or
+// not, starts with an empty mask. Asked of the kernel through the calls themselves: a blocked signal
+// a child sends itself would wait unseen while the shell said `survived` and exited 0.
+
+// Each `sigset_t` below is a `[16]u64`: room for any platform's (four bytes on macOS, 128 on Linux).
+private extern "sigemptyset" smk_empty(set: *u64) -> int
+private extern "sigaddset" smk_add(set: *u64, sig: int) -> int
+private extern "sigismember" smk_member(set: *u64, sig: int) -> int
+private extern "pthread_sigmask" smk_mask(how: int, set: *u64, old: *u64) -> int
+
+#if macos
+private const SMK_BLOCK: int = 1
+#else
+private const SMK_BLOCK: int = 0
+#endif
+
+// `sig` added to the calling thread's mask, which is the thread that starts the child.
+private smk_block(sig: int)
+    var set: [16]u64 = [0; 16]
+    var old: [16]u64 = [0; 16]
+
+    assert_eq(smk_empty(&set[0]), 0)
+    assert_eq(smk_add(&set[0], sig), 0)
+    assert_eq(smk_mask(SMK_BLOCK, &set[0], &old[0]), 0)
+
+// Whether `sig` is in the calling thread's mask.
+private smk_blocked(sig: int) -> bool
+    var none: [16]u64 = [0; 16]
+    var now: [16]u64 = [0; 16]
+
+    assert_eq(smk_empty(&none[0]), 0)
+    assert_eq(smk_mask(SMK_BLOCK, &none[0], &now[0]), 0)
+    smk_member(&now[0], sig) == 1
+
+@test("smk a TERM this program blocks still ends a child left in its group, and stays blocked here")
+smk_blocked_term_inherit_group()
+    smk_block(TERM)
+    assert(smk_blocked(TERM), "the block did not take")
+
+    assert_eq(run("sh", ["-c", jsg_kill_self("TERM")]).unwrap(), Status.Signalled(TERM))
+    assert(smk_blocked(TERM), "starting a child unblocked the signal in this program")
+
+@test("smk a USR1 this program blocks still ends a child started in a new group, and one joining it")
+smk_blocked_usr1_new_and_joined_group()
+    smk_block(USR1)
+    assert_eq(run("sh", ["-c", jsg_kill_self("USR1")], group = Group.New).unwrap(), Status.Signalled(USR1))
+
+    val leader = start("sh", ["-c", "exec sleep 5"], group = Group.New).unwrap()
+    val joined = run("sh", ["-c", jsg_kill_self("USR1")], group = Group.Join(leader.group())).unwrap()
+
+    send(i64(leader.group()), KILL).unwrap()
+    leader.wait().unwrap()
+    assert_eq(joined, Status.Signalled(USR1))
+end smk_blocked_usr1_new_and_joined_group
+
+@test("smk a captured child with a blocked INT is ended by it and prints nothing after")
+smk_blocked_int_captured()
+    smk_block(INT)
+
+    val out = capture("sh", ["-c", jsg_kill_self("INT")]).unwrap()
+
+    assert_eq(out.status, Status.Signalled(INT))
+    assert_eq(out.text, "")
+
+@test("smk a child started while this program listens for TERM gets TERM's default, in its group or a new one")
+smk_listener_does_not_reach_a_child()
+    val l = listen(TERM).unwrap()
+
+    assert_eq(run("sh", ["-c", jsg_kill_self("TERM")]).unwrap(), Status.Signalled(TERM))
+    assert_eq(run("sh", ["-c", jsg_kill_self("TERM")], group = Group.New).unwrap(), Status.Signalled(TERM))
+    assert(!l.take(), "the child's TERM reached this program's listener")
+
+@test("smk a child started while a listener and a block are both held gets the signal it sends itself")
+smk_listener_and_block_together()
+    val l = listen(USR2).unwrap()
+
+    smk_block(USR2)
+    assert_eq(capture("sh", ["-c", jsg_kill_self("USR2")]).unwrap().status, Status.Signalled(USR2))
+    assert_eq(l.signal(), USR2)
+
 // ## Another process
 
 @test("a signal sent to a started child by its pid ends it, and the status names the signal")
