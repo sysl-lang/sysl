@@ -1,0 +1,435 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// An indented block under an assignment's operator, whose trailing expression is the value stored
+// (`reference/expressions.md § An assignment's value may be an indented block`). The operator takes
+// exactly what a binding's `=` takes, for every assignment operator -- `=`, the compound ones, `:=`
+// and its compound forms -- and every place. A line ending in an assignment operator therefore no
+// longer continues onto the next line the way one ending in `+` does.
+//
+// Cells: the place (a local, a field, a field through a pointer, an element, a dereferenced pointer,
+// a tuple field, a tuple of places, `_`); the operator (`=`, each compound family, `:=`); the block
+// (one expression, statements before the value, an `if`, a `match`, a nested block, a `defer`, counted
+// locals released before the store); where the assignment stands (a body, a closure body, a match arm,
+// a loop); what follows the block (a line beginning with `(`); brackets (a named argument broken after
+// its `=` is unchanged); the refusals (nothing after the operator, a block with no value, the same
+// margin after a compound operator); -O0 and -O2.
+//
+// Skipped: an assignment to several places written as a comma list (`a, b =`) takes its values as a
+// comma list on the operator's line, as `val a, b =` does, and neither opens a block.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private avb_skip() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return true
+
+    false
+
+private avb_skip_run() -> bool
+    if avb_skip() then return true
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return true
+
+    false
+
+private avb_write(main: string) -> string
+    val root = make_temp_dir("sysl-avb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(root + "/main.sysl", main).unwrap()
+    root
+
+// What the program PRINTS at an optimization level, or what the build had to say about it.
+private avb_ran_at(main: string, level: string) -> string
+    val root = avb_write(main)
+    val exe = root + "/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            val said = failure_text(why)
+
+            remove_dir_all(root).unwrap_or(())
+            return said
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end avb_ran_at
+
+private avb_ran(main: string) -> string = avb_ran_at(main, DefaultOptimization)
+
+// What `emit-llvm` prints for the program, or what the build had to say about it.
+private avb_ir(main: string) -> string
+    val root = avb_write(main)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+
+// The program is refused with a message beginning with this one, first, at this line and column.
+private avb_refused(main: string, message: string, at: string)
+    val out = avb_ir(main)
+
+    assert(out.starts_with(s"error: $message"), s"expected 'error: $message' first, got: $out")
+    assert(out.index_of(s"/main.sysl:$at\n").is_some(), s"expected it at main.sysl:$at, got: $out")
+
+// -- the places -----------------------------------------------------------------------------------
+
+@test("a local's '=' takes a single expression on the next line")
+avb_a_local_takes_the_next_line()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran("var x = 0\nx =\n    5 + 1\nprintln(x)"), "6\n")
+
+@test("a local's '=' takes a block with statements before the value")
+avb_a_local_takes_a_block()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        var x = 0
+        x =
+            val a = 3
+            var b = a * 2
+            b += 1
+            b
+        println(x)
+        """), "7\n")
+
+@test("a field written through 'self' takes a 'match' block")
+avb_a_field_takes_a_match_block()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        struct S
+            t: Option[int]
+        impl S
+            set(*self, o: Option[int]) =
+                val a =
+                    o match
+                        Some(n) -> Some(n + 1)
+                        None -> None
+                self.t =
+                    o match
+                        Some(n) -> Some(n * 2)
+                        None -> None
+                println(a.is_some())
+        var s = S(None)
+        s.set(Some(4))
+        println(s.t.unwrap())
+        """), "true\n8\n")
+
+@test("a field through a pointer, an element and a dereferenced pointer each take a block")
+avb_pointer_element_and_deref_places()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        struct P
+            x: int
+            y: int
+        bump(p: *P, n: *int)
+            p.y =
+                val d = p.x * 10
+                d + 1
+            *n =
+                if p.y > 5 then 100
+                else 0
+        var q = P(2, 0)
+        var n = 0
+        bump(&q, &n)
+        var xs = [1, 2, 3]
+        xs[n / 50] =
+            val k = n + q.y
+            k
+        println(q.y, n, xs[2])
+        """), "21 100 121\n")
+
+@test("a tuple field, a tuple of places and '_' take a block")
+avb_tuple_places_and_discard()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        side() -> int
+            println("side")
+            9
+        var t = (1, 2)
+        t.1 =
+            val v = t.0 + 40
+            v
+        var a = 0
+        var b = 0
+        (a, b) =
+            val s = 5
+            (s, s + 1)
+        _ =
+            val ignored = side()
+            ignored
+        println(t.1, a, b)
+        """), "side\n41 5 6\n")
+
+// -- the operators --------------------------------------------------------------------------------
+
+@test("every compound assignment operator takes a block")
+avb_compound_operators()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        var a = 10
+        a +=
+            val k = 2
+            k * 3
+        var b = 10
+        b -=
+            4
+        var c = 1
+        c |=
+            val m = 4
+            m | 2
+        var d = 1
+        d <<=
+            if a > 0 then 3 else 0
+        var e: u8 = 250
+        e +%=
+            val w: u8 = 10
+            w
+        var f = 3
+        f *=
+            f + 1
+        println(a, b, c, d, e, f)
+        """), "16 6 7 8 4 12\n")
+
+@test("':=' and its compound forms take a block, and still yield")
+avb_yielding_operators()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        var x = 0
+        val y = x :=
+            val v = 5
+            v * 2
+        var n = 1
+        val m = n +:=
+            val step = 4
+            step
+        println(x, y, n, m)
+        """), "10 10 5 5\n")
+
+@test("a line ending in a compound operator no longer continues at the same margin")
+avb_a_compound_operator_does_not_continue()
+    if avb_skip() then return
+
+    avb_refused("var a = 1\na +=\n1\nprintln(a)", "expression expected", "2:5")
+
+// -- the block ------------------------------------------------------------------------------------
+
+@test("an 'if' block and a nested assignment block")
+avb_if_and_nested_blocks()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        pick(c: bool) -> int
+            var r = 0
+            var inner = 0
+            r =
+                if c then
+                    inner =
+                        val z = 7
+                        z + 1
+                    inner * 2
+                else
+                    -1
+            r + inner
+        println(pick(true), pick(false))
+        """), "24 -1\n")
+
+@test("a block's own names go out of scope with it")
+avb_names_do_not_escape()
+    if avb_skip() then return
+
+    avb_refused("var x = 0\nx =\n    val hidden = 3\n    hidden\nprintln(hidden)", "undefined name 'hidden'", "5:9")
+
+// The order is a binding block's: the locals declared after the `defer` are released first, then the
+// `defer` runs, all before the store.
+@test("counted locals of the block are released at its end, and a 'defer' runs there")
+avb_counted_locals_and_defer()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        struct Node
+            v: int
+        impl Drop for Node
+            drop(self) = println("dropped", self.v)
+        sum() -> int
+            var n = 0
+            n =
+                defer println("deferred")
+                val a: &Node = Node(1)
+                val b: &Node = Node(2)
+                a.v + b.v
+            println("after", n)
+            n
+        println(sum())
+        """), "dropped 2\ndropped 1\ndeferred\nafter 3\n3\n")
+
+@test("a counted value made in the block is stored, and the old one released")
+avb_a_counted_value_is_stored()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        struct Node
+            v: int
+        impl Drop for Node
+            drop(self) = println("dropped", self.v)
+        struct Holder
+            n: &Node
+        f()
+            var h = Holder(Node(1))
+            h.n =
+                val fresh: &Node = Node(2)
+                fresh
+            println("holds", h.n.v)
+        f()
+        println("end")
+        """), "dropped 1\nholds 2\ndropped 2\nend\n")
+
+// -- where the assignment stands ------------------------------------------------------------------
+
+@test("an assignment block inside a closure body and inside a match arm")
+avb_in_a_closure_and_a_match_arm()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        f(o: Option[int]) -> int
+            var total = 0
+            val add = (k: int) ->
+                var local = 0
+                local =
+                    val twice = k * 2
+                    twice
+                local
+            o match
+                Some(n) ->
+                    total =
+                        val got = add(n)
+                        got + 1
+                None ->
+                    total =
+                        -5
+            total
+        println(f(Some(3)), f(None))
+        """), "7 -5\n")
+
+@test("an assignment block inside a loop, with a 'break' after it")
+avb_in_a_loop()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        var i = 0
+        var last = 0
+        loop
+            i += 1
+            last =
+                val sq = i * i
+                sq
+            if last > 10 then break
+        println(i, last)
+        """), "4 16\n")
+
+@test("a line beginning with '(' after the block is the next statement")
+avb_the_next_line_begins_a_statement()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        var x = 0
+        var a = 0
+        var b = 0
+        x =
+            val v = 2
+            v
+        (a, b) = (3, 4)
+        println(x, a, b)
+        """), "2 3 4\n")
+
+// -- brackets -------------------------------------------------------------------------------------
+
+@test("a named argument broken after its '=' inside brackets is unchanged")
+avb_brackets_are_unchanged()
+    if avb_skip_run() then return
+
+    assert_eq(avb_ran(raw"""
+        f(a: int, b: int = 1) -> int = a * 10 + b
+        println(f(2, b =
+            7))
+        """), "27\n")
+
+// -- the refusals ---------------------------------------------------------------------------------
+
+@test("an assignment with nothing after the '=' is still refused")
+avb_nothing_after_the_equals()
+    if avb_skip() then return
+
+    avb_refused("var x = 0\nx =\nprintln(x)", "expression expected", "2:4")
+
+@test("a compound assignment with nothing after it at the end of the file is refused")
+avb_nothing_after_a_compound_operator()
+    if avb_skip() then return
+
+    avb_refused("var x = 0\nx +=", "expression expected", "2:5")
+
+@test("a block that ends in a statement stores 'unit', and the mismatch is told")
+avb_a_block_with_no_value()
+    if avb_skip() then return
+
+    avb_refused("var x = 0\nx =\n    var t = 1\nprintln(x)", "cannot assign unit to 'x' of type int", "2:1")
+
+@test("a block whose last line is an assignment is told the assignment yields nothing")
+avb_a_block_ending_in_an_assignment()
+    if avb_skip() then return
+
+    val out = avb_ir("var x = 0\nx =\n    var t = 1\n    t += 1\nprintln(x)")
+
+    assert(out.starts_with("error: '+=' assigns and yields nothing, so it cannot stand where a value is wanted"), out)
+
+// -- optimization ---------------------------------------------------------------------------------
+
+@test("assignment blocks give the same output at -O0 and -O2")
+avb_both_optimization_levels()
+    if avb_skip_run() then return
+
+    val prog = raw"""
+        struct S
+            v: int
+        run(p: *S, xs: *[4]int) -> int
+            p.v =
+                var acc = 0
+                for i in 0..<4 do acc += xs[i]
+                acc
+            xs[0] +=
+                val k = p.v
+                k
+            *p =
+                S(p.v + xs[0])
+            p.v
+        var s = S(0)
+        var xs = [1, 2, 3, 4]
+        println(run(&s, &xs), xs[0])
+        """
+
+    assert_eq(avb_ran_at(prog, "0"), "21 11\n")
+    assert_eq(avb_ran_at(prog, "2"), "21 11\n")
