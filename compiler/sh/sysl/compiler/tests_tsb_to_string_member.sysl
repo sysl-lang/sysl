@@ -90,9 +90,35 @@ end tsb_analyzed
 // The LLVM text of one function, lowered the way the driver lowers it -- beside the library, checked
 // and pruned.
 private tsb_lowered(text: string, symbol: string) -> string
+    val ir = tsb_module(text) match
+        Ok(m) -> m
+        Err(why) -> return why
+
+    for item in func_texts(ir)
+        if item.0 == symbol || item.0 == root_symbol(symbol) then return item.1
+
+    s"no definition of '$symbol'"
+end tsb_lowered
+
+// The `define` lines of the whole lowered module whose symbol mentions `part`, one per line.
+private tsb_defines(text: string, part: string) -> string
+    val ir = tsb_module(text) match
+        Ok(m) -> m
+        Err(why) -> return why
+
+    var found = ""
+
+    for item in func_texts(ir)
+        if item.0.contains(part) then found = found + item.0 + "\n"
+
+    found
+end tsb_defines
+
+// The LLVM text of the whole module, or what refused it.
+private tsb_module(text: string) -> Result[string, string]
     val parsed = parse(source_of("test.sysl", text))
 
-    if !parsed.ok() then return parsed.report.at(0).message
+    if !parsed.ok() then return Err(parsed.report.at(0).message)
 
     var units: Buf[Program] = buf()
 
@@ -103,7 +129,7 @@ private tsb_lowered(text: string, symbol: string) -> string
 
     val done = analyze_bodies(units, host_target())
 
-    if !done.reported.is_empty() then return done.reported[0].diag.message
+    if !done.reported.is_empty() then return Err(done.reported[0].diag.message)
 
     val whole = program_of(done, done.main_module)
     var own: Buf[string] = buf()
@@ -113,11 +139,8 @@ private tsb_lowered(text: string, symbol: string) -> string
     val promotions = post_analysis_checks(done.an, whole, own)
     val lowered = codegen_with_gaps(prune(strip_tests(whole), own), host_target(), promotions)
 
-    for item in func_texts(ir_print_module(lowered.0))
-        if item.0 == symbol || item.0 == root_symbol(symbol) then return item.1
-
-    s"no definition of '$symbol'"
-end tsb_lowered
+    Ok(ir_print_module(lowered.0))
+end tsb_module
 
 private tsb_types() -> string =
     "struct P\n    x: int\n    y: int\n\n" +

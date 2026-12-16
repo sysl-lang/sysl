@@ -167,6 +167,13 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
 
         if dotted.is_some() then return dotted
 
+        // `LABEL.len` -- a member of a `const` string, a literal or an interpolation, run whole.
+        val held = *receiver.kind match
+            Ident(n) -> const_of_name(cx, n)
+            _ -> None
+
+        if held.is_some() && held.unwrap() is ConstStr(_) then return const_run(cx, e, true)
+
         // A field of what a call answers is run with the call (`const_eval.sysl`).
         if mentions_const_call(cx.an, receiver) then return const_call(cx, e)
 
@@ -211,6 +218,11 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
     // only the branch it chooses is run, so a branch not taken is typed and never computed. An `is`
     // outside a condition is the one-arm `match` it is typed as.
     IfExpr(_, _, _, _) | MatchExpr(_, _) | IsPattern(_, _, _) | ClausesExpr(_, _) -> const_call(cx, e)
+
+    // An interpolation, `s"n=${N}"`, is typed into the calls on its builder and run whole, as a
+    // message's is: where every hole is constant it comes to the string it renders, and where one is
+    // not the run says which.
+    Interp(_, _, _) -> const_call(cx, e)
 
     // A conversion is written, so what it does while compiling is what it does while running: a
     // narrowing wraps and a float-to-integer truncates toward zero.

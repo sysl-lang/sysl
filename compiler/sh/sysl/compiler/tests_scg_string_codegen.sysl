@@ -226,15 +226,16 @@ scg_no_join_no_concatenation_helper()
 
     assert(!out.contains("@sysl.str.concat"), out)
 
-// guards: rendering an integer is one call allocating a buffer
-@test("rendering an integer is one call that allocates a buffer")
+// guards: rendering an integer is one hole into the member's one buffer, and one finish
+@test("rendering an integer is one hole into one buffer and one finish that allocates the string")
 scg_rendering_an_integer_is_one_call()
     if xvr_no_library() then return
 
     val out = scg_ir("println((42).to_string())\n")
 
-    assert(scg_has(out, "call { ptr, ptr, i64 } @sysl.str.int(i64 %t#, i1 1)"), out)
-    assert(out.contains("define private { ptr, ptr, i64 } @sysl.str.from_bytes"), out)
+    assert(scg_has(out, "call void @sysl$Rendering.hole.int(ptr %$b#.addr, i32 %t#)"), out)
+    assert(scg_has(out, "call { ptr, ptr, i64 } @sysl$Rendering.finish(ptr %$b#.addr)"), out)
+    assert(!out.contains("@sysl.str.int"), out)
     assert(out.contains("declare ptr @malloc(i64)"), out)
 
 // guards: rendering a string is the identity, no call or allocation
@@ -254,9 +255,11 @@ scg_rendering_a_bool_selects_a_word()
 
     val out = scg_ir("var b = true\nprintln(b.to_string())\n")
 
-    assert(scg_has(out, "select i1 %t#, ptr @.true, ptr @.false"), out)
-    assert(scg_has(out, "select i1 %t#, i64 4, i64 5"), out)
-    assert(!out.contains("@sysl.str.from_bytes"), out)
+    // `bool`'s block overrides `to_string` with its two literals: an arm for each, storing an
+    // immortal word (no owner), and no rendering at all.
+    assert(scg_has(out, "store { ptr, ptr, i64 } { ptr null, ptr @.str#, i64 4 }, ptr %t#"), out)
+    assert(scg_has(out, "store { ptr, ptr, i64 } { ptr null, ptr @.str#, i64 5 }, ptr %t#"), out)
+    assert(!out.contains("@sysl.str.from_bytes") && !out.contains("@sysl$Rendering.hole.bool"), out)
 
 @test("rendering a char goes through the same UTF-8 encoder printing one does")
 scg_rendering_a_char_goes_through_the_encoder()
@@ -273,7 +276,7 @@ scg_rendering_a_float_goes_through_format_real()
 
     val out = scg_ir("println((1.5).to_string())\n")
 
-    assert(out.contains("@sysl$interpolation$20hole.real("), out)
+    assert(out.contains("call void @sysl$Rendering.hole.real("), out)
     assert(!out.contains("format_real_plain"), out)
     assert(!out.contains("c\"%g\\00\""), out)
     assert(!out.contains("@sysl.str.float"), out)

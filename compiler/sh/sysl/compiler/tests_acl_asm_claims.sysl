@@ -615,3 +615,90 @@ acl_x86_flags_are_really_clobbered()
 
     acl_says(acl_before_the_block(kept), "cmpq")
 end acl_x86_flags_are_really_clobbered
+
+// -- the library's own blocks ---------------------------------------------------------------------
+//
+// The instructions the library wraps make the claims true of them (`library/sysl/instructions.sysl`
+// says which and why). The constraint strings of the hints, barriers, register accesses and
+// maintenance operations are pinned in `tests_hnt_hint_forms`, `tests_srg_sysreg` and
+// `tests_snx_sync`; these cells take the blocks those files do not reach, and show off a
+// disassembly what the claims do to the code around a call.
+
+// The line of `ir` holding `part`, from `part` to the end of the line.
+private acl_line_of(ir: string, part: string) -> string
+    ir.index_of(part) match
+        Some(i) ->
+            val rest = ir[i..]
+
+            rest.index_of("\n") match
+                Some(j) -> rest[0..<j]
+                None -> rest
+        None ->
+            assert(false, s"expected '$part' in:\n$ir")
+            ""
+end acl_line_of
+
+// An exported function reading through a pointer on each side of `call`, a library function.
+private acl_library_reads(call: string) -> string =
+    "@export(\"twice\")\ntwice(p: *u64) -> u64\n    val before = *p\n    " + call + "\n    before + *p\n"
+
+@test("across the library's nop and a system register read a load is kept; across a barrier, a wait, an event and a register write it is read again")
+acl_library_blocks_keep_or_forget_a_load()
+    if !acl_ready() then return
+
+    val plain = acl_disassembly(acl_library_reads("nop()"), "aarch64-freestanding")
+
+    if plain.is_none() then return
+
+    assert_eq(plain.unwrap().count_of("ldr\t"), 1)
+
+    val after_read = acl_disassembly("@export(\"twice\")\ntwice(p: *u64) -> u64\n    val before = *p\n" +
+                                     "    val t = read_sysreg(\"cntvct_el0\")\n    before + *p + t\n",
+                                     "aarch64-freestanding").unwrap()
+
+    assert_eq(after_read.count_of("ldr\t"), 1)
+    assert_eq(after_read.count_of("mrs\t"), 1)
+
+    for call in ["dmb(ish)", "dsb(sy)", "isb()", "wfi()", "wfe()", "sev()", "sevl()",
+                 "write_sysreg(\"tpidr_el0\", 1)", "write_pstate(\"daifset\", 2)", "tlbi(vmalle1)"]
+        val listing = acl_disassembly(acl_library_reads(call), "aarch64-freestanding").unwrap()
+
+        assert(listing.count_of("ldr\t") == 2, s"expected two loads across $call in:\n$listing")
+end acl_library_blocks_keep_or_forget_a_load
+
+@test("an IrqLock's two blocks keep the flags on thumb and clobber memory, which the held data needs")
+acl_irqlock_blocks()
+    if !acl_ready() then return
+
+    val ir = acl_ir("thumb-freestanding", "import sysl.sync.*\n\nvar l: IrqLock = IrqLock(0)\n\nl.lock()\nl.unlock()\n")
+
+    acl_says(ir, "call i32 asm sideeffect \"mrs $0, primask\\0Acpsid i\", \"=&r,~{memory}\"()\n")
+    acl_says(acl_line_of(ir, "asm sideeffect \"msr primask, $0\""),
+             "asm sideeffect \"msr primask, $0\", \"r,~{memory}\"(i32 %")
+    acl_never_says(acl_line_of(ir, "asm sideeffect \"msr primask, $0\""), "memory(")
+    acl_never_says(ir, "~{cc}")
+end acl_irqlock_blocks
+
+@test("cpuid and xgetbv avoid memory and keep EFLAGS, so their blocks clobber nothing on x86-64")
+acl_cpu_detection_blocks()
+    if !acl_ready() then return
+
+    val ir = acl_ir(acl_intel, "println(sysl.cpu.has(\"avx2\"))\n")
+
+    for op in ["cpuid", "xgetbv"]
+        val line = acl_line_of(ir, s"asm sideeffect \"$op\"")
+
+        acl_says(line, " memory(inaccessiblemem: readwrite)")
+        acl_never_says(line, "~{")
+end acl_cpu_detection_blocks
+
+@test("black_box keeps EFLAGS on x86-64 and still reads and writes all of memory")
+acl_black_box_block()
+    if !acl_ready() then return
+
+    val line = acl_line_of(acl_ir(acl_intel, "println(sysl.hint.black_box(3))\n"), "asm sideeffect \"\"")
+
+    acl_says(line, "asm sideeffect \"\", \"r,~{memory}\"(ptr ")
+    acl_never_says(line, "flags}")
+    acl_never_says(line, "memory(")
+end acl_black_box_block
