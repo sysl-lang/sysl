@@ -22,6 +22,10 @@ import sysl.sync.SpinLock
  * space usually copies; one that numbers differently passes its own integers -- every function here
  * takes a plain `int`, the type `sysl.process`'s `Child.kill` and `Status.Signalled` speak too.
  *
+ * **A program asleep in a readiness poller hears a signal through `listen`**: a watch whose descriptor
+ * turns readable when the signal arrives, registered with `sysl.io.poll`'s `Poller` beside the
+ * program's sockets, so the wait ends the moment it lands.
+ *
  * Everything it asks of the machine goes through the hooks of `sysl.signal.sys`, which the library
  * answers over `sigaction` on a POSIX host and a program answers itself, with an `@export` per hook,
  * on a target with no C library.
@@ -189,6 +193,85 @@ watch(sig: int) -> Result[&Watch, IoError]
     if e != 0 then Err(from_status(e)) else Ok(Watch(sig, seen))
 end watch
 
+/** A signal as a descriptor, from `listen`: readable once the signal has arrived, so a readiness
+ * poller (`sysl.io.poll`) -- or `sysl.io.wait.ready` -- wakes the moment it does.
+ *
+ *     val term = listen(TERM)?
+ *
+ *     p.register(term.fd(), [Readable], STOP)?
+ *
+ * **`take` is `Watch.take` with the descriptor emptied first**: it answers whether the signal has
+ * arrived since the last `take` -- or since the listener began -- and leaves the descriptor not readable
+ * until it arrives again. Arrivals between two `take`s are one `true`.
+ *
+ * It owns what a `Watch` owns: the counting handler stays in for as long as it lives, so a listened
+ * `TERM` no longer ends the program, `ignore` and `restore_default` answer `EBUSY`, and dropping the
+ * last watch or listener of a signal puts back what was there before the first. Dropping it also
+ * closes the descriptor.
+ */
+struct Listener
+    private sig: int
+    private desc: int
+    private seen: [2]i64
+
+    /** The signal this listener hears. */
+    signal(self) -> int = self.sig
+
+    /** The descriptor to watch for `Readable`: lent, not given -- the listener closes it when it is
+     * dropped.
+     */
+    fd(self) -> int = self.desc
+
+    /** Whether the signal has arrived since the last `take`, emptying the descriptor. */
+    take(*self) -> bool
+        guard.lock()
+        val n = ssys.listen_take(self.desc, self.sig, &self.seen[0])
+        guard.unlock()
+        n > 0
+end Listener
+
+impl Drop for Listener
+    drop(self)
+        guard.lock()
+        _ = ssys.listen_close(self.desc, self.sig)
+        guard.unlock()
+        released(self.sig)
+
+/** Starts listening for `sig`, answering a `Listener` whose descriptor turns readable when it arrives
+ * -- what lets a program asleep in `Poller.wait` hear a `TERM` at once rather than at its next timeout.
+ *
+ * Refused as `watch` is, and with the system's error where a descriptor cannot be made: the
+ * descriptors have run out, or the target has no way to make one (`sysl.fs.unsupported()`'s error).
+ * **On Linux `sig` is blocked in the calling thread** for as long as a listener of it lives -- the
+ * descriptor is a `signalfd`, which sees only a blocked signal -- and every thread it starts afterwards
+ * inherits that, so a program listens before it starts its threads.
+ */
+@needs(os)
+listen(sig: int) -> Result[&Listener, IoError]
+    if !settable(sig) then return Err(invalid())
+
+    guard.lock()
+
+    val seen = ssys.arrivals(sig)
+    var e = if seen < 0 then int(seen) else 0
+    var d = -1
+
+    // The descriptor first, so an arrival the moment the handler goes in is one it has seen.
+    if e == 0
+        d = ssys.listen(sig)
+        if d < 0 then e = d
+
+    if e == 0 && watchers[sig] == 0
+        e = ssys.watch(sig)
+        if e != 0 then _ = ssys.listen_close(d, sig)
+
+    if e == 0 then watchers[sig] += 1
+
+    guard.unlock()
+
+    if e != 0 then Err(from_status(e)) else Ok(Listener(sig, d, [seen, 0]))
+end listen
+
 private disposed(sig: int, how: int) -> Result[unit, IoError]
     if !settable(sig) then return Err(invalid())
 
@@ -241,7 +324,12 @@ end send
 raise(sig: int) -> Result[unit, IoError]
     if sig < 1 || sig > highest then return Err(invalid())
 
+    // Under the lock, so a listener of `sig` is not closed while the hook wakes it.
+    guard.lock()
+
     val e = ssys.raise(sig)
+
+    guard.unlock()
 
     if e != 0 then Err(from_status(e)) else Ok(())
 end raise
