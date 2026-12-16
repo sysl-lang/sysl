@@ -385,7 +385,9 @@ private pf_seq(w: &PlaceWalk, stmts: Buf[TStmt], result: Option[TExpr], entry: P
 
                 val whole = fills_whole(w, s)
 
-                if whole.is_some() then f = placed_at(f, path_of(whole.unwrap()))
+                // Only a part the check can name is placed: `g[i]` filled by an inner loop is placed
+                // by the loop over `i` around it.
+                if whole.is_some() && exact(whole.unwrap()) then f = placed_at(f, path_of(whole.unwrap()))
 
     if result.is_some() then f = pf_expr(w, result.unwrap(), f)
 
@@ -536,7 +538,7 @@ private fills_whole(w: &PlaceWalk, s: TStmt) -> Option[Buf[string]] = s match
                 TLen(recv, _) -> place_steps(w, recv)
                 _ -> None
 
-            if whole.is_none() || !exact(whole.unwrap()) then return None
+            if whole.is_none() then return None
 
             for b in body
                 val part = fills_whole(w, b)
@@ -633,9 +635,26 @@ private pf_place_read(w: &PlaceWalk, e: TExpr, f: PlaceFlow) -> PlaceFlow
 
     val g = pf_indexes(w, e, f)
 
-    pf_read(w, e.span, steps.unwrap(), false, g)
+    pf_read(w, pf_whole_span(e.span, e), steps.unwrap(), false, g)
     g
 end pf_place_read
+
+// Where a refusal about a place points: from the local's own name to the end of the place, and of
+// `at` -- `p.y`, `out[2]`, `p.get()` -- never a field name or a bracket alone.
+private pf_whole_span(at: Span, place: TExpr) -> Span
+    var root = place
+
+    loop
+        root = *root.kind match
+            TField(recv, _, _) -> recv
+            TIndex(recv, _, _) -> recv
+            _ -> break
+
+    val start = if root.span.start < at.start then root.span.start else at.start
+    val end = if place.span.end > at.end then place.span.end else at.end
+
+    Span(start, end)
+end pf_whole_span
 
 // The storage of a place handed on -- its address or a slice of it -- which code the check does not
 // follow may read: the whole of the part must be placed.
@@ -646,7 +665,7 @@ private pf_handed_on(w: &PlaceWalk, at: Span, place: TExpr, f: PlaceFlow) -> Pla
 
     val g = pf_indexes(w, place, f)
 
-    pf_read(w, at, steps.unwrap(), true, g)
+    pf_read(w, pf_whole_span(at, place), steps.unwrap(), true, g)
     g
 end pf_handed_on
 

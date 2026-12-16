@@ -118,8 +118,10 @@ esa_settled()
     esa_accepted("    out[2] = 1\n    out[0] = 2\n    out[1] = 3")
     esa_accepted("    out[0] = 1\n    out[0] = 4\n    out[1] = 2\n    out[2] = 3")
     esa_accepted("    out[0] = 1\n    out = [1, 2, 3]")
-    // An element's address is a write the program vouches for, as the local's own address is.
-    esa_accepted("    slot_put(&out[0], 1)")
+    // An element placed by `slot_put`, or one the program vouches for, is the element read.
+    esa_accepted("    slot_put(&out[1], 1)")
+    esa_accepted("    slot_vouch(&out[1])")
+    esa_accepted("    slot_vouch(&out)")
     // A read in a later statement of the fill's own body is after the write of the same turn, but
     // still before the rest are written.
     esa_refused("    for i in 0..<out.len\n        out[i] = 1\n        *p = out[0]")
@@ -137,12 +139,19 @@ esa_short_fills()
     esa_refused("    val n: usize = 0\n\n    for i in 0..<out.len do out[n] = 1")
     esa_refused("    if *p > 0\n        for i in 0..<out.len do out[i] = 1")
     esa_refused("    for i in 0..<out.len\n        for j in 0..<out.len do out[i] = 1")
+    // An element placed beside the one read places nothing of it.
+    esa_refused("    slot_put(&out[0], 1)")
+    esa_refused("    slot_vouch(&out[2])")
+    // A write at an index that is no constant names no element.
+    esa_refused("    val k: usize = 1\n\n    out[k] = 1")
 
 @test("esa: a fill whose own value or a compound assignment reads the array is refused there")
 esa_fill_reads()
     esa_refused("    for i in 0..<out.len do out[i] = out[0] + 1")
     esa_refused("    for i in 0..<out.len do out[i] += 1")
-    esa_refused("    out[0] = 1\n    out[1] = out[0]\n    out[2] = 3")
+    esa_refused("    out[0] = 1\n    out[1] = out[2]\n    out[2] = 3")
+    // An element already placed may be read by the next element's write.
+    esa_accepted("    out[0] = 1\n    out[1] = out[0]\n    out[2] = 3")
 
 @test("esa: a partial fill followed by a read is refused where it is read")
 esa_partial_then_read()
@@ -200,10 +209,19 @@ esa_nested_short()
 
     assert_eq(emit_func_text(head + "    for i in 0..<g.len\n        for j in 0..<2 do g[i][j] = 1\n\n" +
                              "    *p = g[0][0]\n", "f"), esa_said("g"))
-    assert_eq(emit_func_text(head + "    for j in 0..<g[0].len do g[0][j] = 1\n\n    *p = g[0][0]\n", "f"),
+    // A row filled whole is placed, so it reads; the row beside it is still empty.
+    assert(emit_func_text(head + "    for j in 0..<g[0].len do g[0][j] = 1\n\n    *p = g[0][2]\n", "f")
+               .starts_with("define"))
+    assert_eq(emit_func_text(head + "    for j in 0..<g[0].len do g[0][j] = 1\n\n    *p = g[1][0]\n", "f"),
               esa_said("g"))
     assert_eq(emit_func_text(head + "    g[0] = [1, 2, 3]\n    g[1][0] = 4\n    g[1][1] = 5\n\n" +
-                             "    *p = g[0][0]\n", "f"), esa_said("g"))
+                             "    *p = g[1][2]\n", "f"), esa_said("g"))
+    // The whole grid read is refused while one element of it is empty.
+    assert_eq(emit_func_text(head + "    g[0] = [1, 2, 3]\n    g[1][0] = 4\n    g[1][1] = 5\n\n" +
+                             "    val h = g\n    *p = h[0][0]\n", "f"), esa_said("g"))
+    // A dynamic row's fill names no part: only the loop over every row places it.
+    assert_eq(emit_func_text(head + "    val k: usize = 1\n\n    for j in 0..<g[k].len do g[k][j] = 1\n\n" +
+                             "    *p = g[1][0]\n", "f"), esa_said("g"))
 
     val whole = emit_func_text(head + "    g[0] = [1, 2, 3]\n    g[1][0] = 4\n    g[1][1] = 5\n    g[1][2] = 6\n\n" +
                                "    *p = g[0][0]\n", "f")

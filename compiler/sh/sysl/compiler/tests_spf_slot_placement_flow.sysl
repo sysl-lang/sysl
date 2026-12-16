@@ -1,0 +1,720 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.replace_all
+
+// **Every part of a `slot_empty` local is placed on every path to a read of it** (`slot_flow.sysl`'s
+// `placement_reads`, called from `slots.sysl`'s `empty_slot_reads`). The check follows each field and
+// each element at a constant index through every branch, loop, exit and `defer`; a read of a part not
+// placed on some path is refused, naming the field in the words evaluation while compiling uses. Code
+// the check does not follow -- an address handed on, a `*self` call, a closure, a slice -- may read the
+// storage, so handing it on reads all of it. `slot_vouch(&part)` is the program's word for a part it
+// fills as it runs; it places the part for the check and emits nothing.
+//
+// Axes: the control-flow shape (if, match, `&&`/`||`, each loop kind, break, continue, return, `?`,
+// defer); the part (a field, a nested field, a constant element, a whole local); how a part is placed
+// (an assignment, `slot_put`, a counted fill, a `ref`, `slot_vouch`) and emptied (`slot_take`); how
+// storage is handed on; the two checks' wording; the build level of the library's partial fills.
+// Skipped: `async` bodies (a `slot_empty` local cannot live across an `await`, which `esl_` refuses).
+
+private spf_ready() -> bool = std_root().is_ok() && clang_available()
+
+private val SpfHead: string = raw"""
+    struct P
+        x: int
+        y: int
+
+        get(*self) -> int = self.y
+
+    struct Q
+        a: P
+        n: int
+
+    enum E
+        A
+        B
+
+    """
+
+private val SpfField: string =
+    "field 'y' is read before anything was placed in it — the slot holding it was made empty, and this " +
+    "part of it was never written"
+
+private val SpfHandsOn: string =
+    " — this hands its storage on, to code that may read it; place it first, or say 'slot_vouch(&…)' where " +
+    "the program answers for it"
+
+private val SpfVouchPart: string =
+    "'slot_vouch' speaks for a part of a local declared 'var name: T = slot_empty()', written as its " +
+    "address — '&name', '&name.field', '&name[0]' — with every index a constant"
+
+private spf_empty(name: string) -> string = s"'$name' is an empty slot, read here before anything was written to it"
+
+// The function `f` among the head's types, lowered: its text, or the first refusal.
+private spf_lowered(body: string) -> string = emit_func_text(SpfHead + body, "f")
+
+private spf_accepted(body: string)
+    val text = spf_lowered(body)
+
+    assert(text.starts_with("define"), s"$body\n$text")
+
+private spf_refused(body: string, said: string) = assert_eq(spf_lowered(body), said)
+
+// A whole program built at `level` and run: whether it built and exited zero, and what it said.
+private spf_run(text: string, level: string) -> (bool, string)
+    val root = make_temp_dir("sysl-spf").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (false, failure_text(why))
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> (false, "the program that was built could not be run")
+        Ok(out) -> (out.status.ok(), out.text + out.err.unwrap_or(""))
+end spf_run
+
+// -- every path places it ----------------------------------------------------------------------------
+
+@test("spf: a part placed on every path through if, match, a logical, loops, exits, ? and defer is read")
+spf_every_path_places()
+    if !spf_ready() then return
+
+    val ran = spf_run(SpfHead + raw"""
+        both_arms(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            if c then p.y = 2 else p.y = 3
+            p.y + p.x
+
+        matched(e: E) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            e match
+                A -> p.y = 2
+                B -> p.y = 3
+            p.y
+
+        arm_returns(e: E) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            e match
+                A -> p.y = 2
+                B -> return 7
+            p.y
+
+        logical(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            p.y = 2
+            if c && p.x > 0 || p.y > 0 then p.y else 0
+
+        loop_breaks() -> int
+            var p: P = slot_empty()
+
+            loop
+                p.x = 1
+                p.y = 2
+                break
+            p.x + p.y
+
+        while_after(n: int) -> int
+            var p: P = slot_empty()
+            var i = 0
+
+            p.x = 0
+            p.y = 0
+            while i < n
+                p.x += i
+                i += 1
+            p.x + p.y
+
+        do_while_places() -> int
+            var p: P = slot_empty()
+
+            do
+                p.x = 4
+                p.y = 5
+            while false
+            p.x + p.y
+
+        nested() -> int
+            var q: Q = slot_empty()
+            ref a = q.a
+
+            a.x = 1
+            a.y = 2
+            q.n = 3
+            q.a.y + q.n
+
+        taken_whole() -> int
+            var p: P = slot_empty()
+
+            p = P(1, 2)
+
+            val y = slot_take(&p.y)
+
+            p.x + y
+
+        put() -> int
+            var p: P = slot_empty()
+
+            slot_put(&p.x, 3)
+            slot_put(&p.y, 4)
+            p.get()
+
+        deferred() -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            p.y = 2
+            defer println(p.y)
+            p.x
+
+        filled() -> usize
+            var a: [4]usize = slot_empty()
+
+            for i in 0..<a.len do a[i] = i
+            a[3]
+
+        constants() -> int
+            var a: [2]P = slot_empty()
+
+            a[1].y = 6
+            a[0] = P(1, 2)
+            a[1].x = 5
+            a[1].get() + a[0].x
+
+        opt(o: Option[int]) -> Option[int]
+            var p: P = slot_empty()
+
+            p.x = o?
+            p.y = 1
+            Some(p.x + p.y)
+
+        println(both_arms(true), both_arms(false), matched(A), matched(B), arm_returns(B), logical(true),
+                loop_breaks(), while_after(3), do_while_places(), nested(), taken_whole(), put(), deferred(),
+                filled(), constants(), opt(Some(2)).unwrap(), opt(None).is_none())
+        """, DefaultOptimization)
+
+    assert(ran.0, ran.1)
+    assert_eq(ran.1, "2\n3 4 2 3 7 2 3 3 9 5 3 4 1 3 7 3 true\n")
+end spf_every_path_places
+
+// -- a path that leaves it empty ----------------------------------------------------------------------
+
+@test("spf: a write on one arm of an if or a match leaves the part empty for the read after it")
+spf_one_arm()
+    spf_refused(raw"""
+        f(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            if c then p.y = 2
+            p.y
+        """, SpfField)
+    spf_refused(raw"""
+        f(e: E) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            e match
+                A -> p.y = 2
+                B -> ()
+            p.y
+        """, SpfField)
+    // An arm that writes only the other field places nothing of this one.
+    spf_refused(raw"""
+        f(c: bool) -> int
+            var p: P = slot_empty()
+
+            if c then p.y = 1 else p.x = 1
+            p.y
+        """, SpfField)
+
+@test("spf: the right side of && and || may not run, and what it reads is read")
+spf_logical()
+    spf_refused(raw"""
+        f(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            if c || p.y > 0 then 1 else 0
+        """, SpfField)
+    spf_refused(raw"""
+        f(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            if c && p.y > 0 then 1 else 0
+        """, SpfField)
+
+@test("spf: a loop body may run no times, and break or continue may leave it before the write")
+spf_loops()
+    spf_refused(raw"""
+        f(n: int) -> int
+            var p: P = slot_empty()
+            var i = 0
+
+            p.x = 1
+            while i < n
+                p.y = i
+                i += 1
+            p.y
+        """, SpfField)
+    spf_refused(raw"""
+        f(n: usize) -> int
+            var p: P = slot_empty()
+
+            p.x = 0
+            for i in 0..<n do p.y = 1
+            p.y
+        """, SpfField)
+    spf_refused(raw"""
+        f(xs: []int) -> int
+            var p: P = slot_empty()
+
+            p.x = 0
+            for v in xs do p.y = v
+            p.y
+        """, SpfField)
+    spf_refused(raw"""
+        f(c: bool) -> int
+            var p: P = slot_empty()
+
+            loop
+                p.x = 1
+                if c then break
+                p.y = 2
+                break
+            p.y
+        """, SpfField)
+    // A body that runs at least once places what it writes; a `continue` before the write takes the
+    // turn to the condition, which may end the loop.
+    spf_accepted(raw"""
+        f() -> int
+            var p: P = slot_empty()
+            var i = 0
+
+            p.x = 0
+            do
+                i += 1
+                p.y = i
+            while i < 3
+            p.y
+        """)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+            var i = 0
+
+            p.x = 0
+            do
+                i += 1
+                if i == 1 then continue
+                p.y = i
+            while i < 3
+            p.y
+        """, SpfField)
+    // A read inside the body, on a turn before the write, is refused there.
+    spf_refused(raw"""
+        f(n: int) -> int
+            var p: P = slot_empty()
+            var i = 0
+
+            p.x = 0
+            while i < n
+                if i > 0 then println(p.y)
+                p.y = i
+                i += 1
+            0
+        """, SpfField)
+
+@test("spf: a return or a defer reads what it names on the way out")
+spf_exits()
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            defer println(p.y)
+            p.x = 1
+            p.x
+        """, SpfField)
+    spf_refused(raw"""
+        f(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            if c then return p.y
+            p.y = 2
+            p.y
+        """, SpfField)
+    // A `?` that leaves the function never reaches the read, but the path past it must still place.
+    spf_refused(raw"""
+        f(o: Option[int]) -> Option[int]
+            var p: P = slot_empty()
+
+            p.x = 1
+            if p.x > 0 then p.y = o?
+            Some(p.y)
+        """, SpfField)
+
+@test("spf: slot_take leaves the part empty again, and a ref places only through itself")
+spf_take_and_ref()
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            p = P(1, 2)
+
+            val y = slot_take(&p.y)
+
+            p.y + y
+        """, SpfField)
+    spf_accepted(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            p = P(1, 2)
+
+            val y = slot_take(&p.y)
+
+            p.y = 3
+            p.y + y
+        """)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+            ref r = p
+
+            r.x = 1
+            p.y
+        """, SpfField)
+    // A ref at an index that is no constant names no element, so binding it hands the storage on.
+    spf_refused(raw"""
+        f(i: usize) -> int
+            var a: [2]P = slot_empty()
+            ref r = a[i]
+
+            r.x = 1
+            0
+        """, spf_empty("a") + SpfHandsOn)
+
+@test("spf: a counted fill and constant indexes place elements, and a dynamic write places none")
+spf_elements()
+    spf_accepted(raw"""
+        f() -> int
+            var a: [3]P = slot_empty()
+
+            for i in 0..<a.len do a[i] = P(1, 2)
+            a[2].y
+        """)
+    spf_accepted(raw"""
+        f() -> int
+            var a: [2]P = slot_empty()
+
+            a[0] = P(1, 2)
+            a[0].y
+        """)
+    spf_refused(raw"""
+        f() -> int
+            var a: [2]P = slot_empty()
+
+            a[0] = P(1, 2)
+            a[1].y
+        """, spf_empty("a"))
+    spf_refused(raw"""
+        f(i: usize) -> int
+            var a: [2]P = slot_empty()
+
+            a[i] = P(1, 2)
+            a[i].y
+        """, spf_empty("a"))
+    // An element's field placed, its sibling field not.
+    spf_refused(raw"""
+        f() -> int
+            var a: [2]P = slot_empty()
+
+            a[0].x = 1
+            a[0].y
+        """, SpfField)
+
+// -- handing storage on --------------------------------------------------------------------------------
+
+@test("spf: an address, a *self call, a closure capture or a slice reads the whole part it hands on")
+spf_handed_on()
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+            val q: *P = &p
+
+            p.x = 1
+            q.x
+        """, spf_empty("p") + SpfHandsOn)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            p.get()
+        """, SpfField + SpfHandsOn)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+
+            val g = () -> p.x
+
+            g()
+        """, SpfField)
+    spf_refused(raw"""
+        f() -> int
+            var a: [3]int = slot_empty()
+
+            a[0] = 1
+            a[1] = 2
+
+            val s = a[0..<2]
+
+            s[0]
+        """, spf_empty("a") + SpfHandsOn)
+    // Handing on a part placed whole is fine; so is a part vouched for.
+    spf_accepted(raw"""
+        f() -> int
+            var q: Q = slot_empty()
+
+            q.a = P(1, 2)
+            q.a.get()
+        """)
+    spf_accepted(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            slot_vouch(&p.y)
+            p.x = 1
+            p.get()
+        """)
+
+@test("spf: a refusal points from the local's name to the end of the place, at the read on the line")
+spf_where()
+    if !spf_ready() then return
+
+    val ran = spf_run(SpfHead + raw"""
+        field(c: bool) -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            if c then p.y = 2
+            p.y
+
+        method() -> int
+            var p: P = slot_empty()
+
+            p.x = 1
+            p.get()
+
+        element() -> int
+            var a: [3]int = slot_empty()
+
+            a[0] = 1
+            a[2]
+
+        println(field(true), method(), element())
+        """, DefaultOptimization)
+
+    assert(!ran.0, ran.1)
+    assert(ran.1.contains(s"error: $SpfField\n"), ran.1)
+    assert(ran.1.contains("main.sysl:21:5\n"), ran.1)
+    assert(ran.1.contains(s"error: $SpfField$SpfHandsOn\n"), ran.1)
+    assert(ran.1.contains("main.sysl:27:5\n"), ran.1)
+    assert(ran.1.contains("27 |     p.get()\n   |     ^^^^^\n"), ran.1)
+    assert(ran.1.contains(s"error: ${spf_empty("a")}\n"), ran.1)
+    assert(ran.1.contains("main.sysl:33:5\n"), ran.1)
+    assert(ran.1.contains("33 |     a[2]\n   |     ^^^^\n"), ran.1)
+end spf_where
+
+// -- slot_vouch -----------------------------------------------------------------------------------------
+
+@test("spf: slot_vouch is refused anywhere but over a part of an empty local named by constants")
+spf_vouch_refused()
+    // A local that was not made empty, even one shadowing an empty local of the same name.
+    spf_refused(raw"""
+        f() -> int
+            var p = P(1, 2)
+
+            slot_vouch(&p)
+            p.x
+        """, SpfVouchPart)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            if true
+                var p = P(3, 4)
+
+                slot_vouch(&p)
+
+            p = P(1, 2)
+            p.x
+        """, SpfVouchPart)
+    // An index that is no constant, a value instead of an address, a pointer parameter, and a part
+    // reached through a reference.
+    spf_refused(raw"""
+        f(i: usize) -> int
+            var a: [2]int = slot_empty()
+
+            slot_vouch(&a[i])
+            0
+        """, SpfVouchPart)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            slot_vouch(p)
+            0
+        """, SpfVouchPart)
+    spf_refused(raw"""
+        f(q: *P) -> int
+            slot_vouch(q)
+            0
+        """, SpfVouchPart)
+    spf_refused(raw"""
+        struct H
+            r: &P
+
+        f() -> int
+            var h: H = slot_empty()
+
+            slot_vouch(&h.r.x)
+            0
+        """, SpfVouchPart)
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            slot_vouch()
+            0
+        """, "'slot_vouch' takes 1 argument — the address of the part of an empty local the program " +
+             "answers for — but 0 arguments were given")
+    spf_refused(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            slot_vouch(&p, &p)
+            0
+        """, "'slot_vouch' takes 1 argument — the address of the part of an empty local the program " +
+             "answers for — but 2 arguments were given")
+
+@test("spf: slot_vouch places the part for the check alone, and emits nothing")
+spf_vouch_emits_nothing()
+    val vouched = spf_lowered(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            slot_vouch(&p)
+            slot_vouch(&p.y)
+            p = P(1, 2)
+            p.x
+        """)
+    val plain = spf_lowered(raw"""
+        f() -> int
+            var p: P = slot_empty()
+
+            p = P(1, 2)
+            p.x
+        """)
+
+    assert(vouched.starts_with("define"), vouched)
+    assert_eq(vouched, plain)
+
+@test("spf: a function named slot_vouch is what a call of the name reaches")
+spf_vouch_shadowed()
+    spf_accepted(raw"""
+        slot_vouch(n: int) -> int = n + 1
+
+        f() -> int = slot_vouch(2)
+        """)
+
+// -- the two checks agree -------------------------------------------------------------------------------
+
+@test("spf: the static check and evaluation while compiling refuse an unplaced field in the same words")
+spf_same_words()
+    if !spf_ready() then return
+
+    // The static check refuses the read; vouched, the same read is left to evaluation, which refuses it.
+    val body = raw"""
+        field() -> int
+            var p: P = slot_empty()
+
+            VOUCH
+            p.x = 1
+            p.y
+
+        const F: int = field()
+
+        println(F)
+        """
+    val checked = spf_run(SpfHead + replace_all(body, "VOUCH", "p.x = 0"), DefaultOptimization)
+    val evaluated = spf_run(SpfHead + replace_all(body, "VOUCH", "slot_vouch(&p)"), DefaultOptimization)
+
+    assert(!checked.0, checked.1)
+    assert(!evaluated.0, evaluated.1)
+    assert(checked.1.contains(s"error: $SpfField\n"), checked.1)
+    assert(evaluated.1.contains(s"error: 'F' cannot be computed while compiling: $SpfField (main.sysl:"),
+           evaluated.1)
+    assert(!evaluated.1.contains(s"error: $SpfField"), evaluated.1)
+end spf_same_words
+
+// -- the library's partial fills --------------------------------------------------------------------------
+
+@test("spf: the inline buffer, the inline ring and the persistent vector vouch and run at -O0 and -O2")
+spf_library_fills()
+    if !spf_ready() then return
+
+    val text = raw"""
+        import sysl.container.ring.{inline, inline_ring}
+        import sysl.container.pvec
+
+        var b = inline[string, 3]()
+
+        b.push("a" + "b")
+        b.push("c")
+
+        var r = inline_ring[int, 4]()
+
+        r.push_back(1)
+        r.push_back(2)
+
+        var v = pvec[string]()
+
+        for i in 0..<100 do v = v.push(s"n$i")
+
+        val w = v.push("x")
+        val front = r.pop_front().unwrap()
+
+        println(b.len(), b.get(0).unwrap(), front, r.len(), v.len(), v[57], w.len(), w[100], v.slice(10, 40)[0])
+        """
+
+    for level in ["0", "2"]
+        val ran = spf_run(text, level)
+
+        assert(ran.0, s"-O$level: ${ran.1}")
+        assert_eq(ran.1, "2 ab 1 1 100 n57 101 x n10\n")
+end spf_library_fills
