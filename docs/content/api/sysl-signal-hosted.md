@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { posix }"
 
 ## Index
 
-[`sig_arrivals`](#sig_arrivals) [`sig_disposition`](#sig_disposition) [`sig_raise`](#sig_raise) [`sig_send`](#sig_send) [`sig_watch`](#sig_watch)
+[`sig_arrivals`](#sig_arrivals) [`sig_disposition`](#sig_disposition) [`sig_listen`](#sig_listen) [`sig_listen_close`](#sig_listen_close) [`sig_listen_take`](#sig_listen_take) [`sig_raise`](#sig_raise) [`sig_send`](#sig_send) [`sig_watch`](#sig_watch)
 
 ## Functions
 
@@ -23,6 +23,24 @@ sig_arrivals(sig: int) -> i64
 
 ```sysl
 sig_disposition(sig: int, how: int) -> int
+```
+
+### `sig_listen`
+
+```sysl
+sig_listen(sig: int) -> int
+```
+
+### `sig_listen_close`
+
+```sysl
+sig_listen_close(fd: int, sig: int) -> int
+```
+
+### `sig_listen_take`
+
+```sysl
+sig_listen_take(fd: int, sig: int, seen: *i64) -> i64
 ```
 
 ### `sig_raise`

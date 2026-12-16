@@ -1859,10 +1859,13 @@ an operator that continues a line goes at the END of the line above
 
 The exclusions follow from the same rule:
 
-- **`=` and `->`** are binary but already open an indented block — a function body, a match arm, a
-  [binding's value](/reference/declarations/#the-value-may-be-an-indented-block) — and one token cannot mean
-  both "a block starts here" and "the line continues". A value too long for its line therefore goes
-  *under* the `=` as a block rather than after it as a continuation.
+- **`=`, every assignment operator and `->`** are binary but already open an indented block — a
+  function body, a match arm, a
+  [binding's value](/reference/declarations/#the-value-may-be-an-indented-block), an
+  [assignment's value](/reference/expressions/#an-assignment-s-value-may-be-an-indented-block) — and
+  one token cannot mean both "a block starts here" and "the line continues". A value too long for its
+  line therefore goes *under* the `=` as a block rather than after it as a continuation, and the same
+  holds of `+=`, `:=` and every other assignment operator, which are assignments as much as `=` is.
 - **`++`, `--` and `?`** are postfix, so a line ending in one is already complete.
 - **`..`, `..<` and `...`** can be complete too: `s[..]` is the whole range, and `int...` is a
   variadic tail.

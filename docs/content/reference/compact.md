@@ -30,7 +30,8 @@ around statement blocks. `;` is a separator only inside a three-clause `for` hea
 - `(`, `[` and `{` **suspend** the off-side rule until they close — with two exceptions, `match` and
   `->`, which open an indented block wherever they are written, brackets included.
 - A line ending in an operator that **cannot finish an expression** (`+`, `&&`, `==`, `<<`, prefix
-  `!`) continues onto the next. Excluded: `=` and `->` (they open a block instead), the postfix `++`,
+  `!`) continues onto the next. Excluded: `=`, every assignment operator (`+=`, `:=` …) and `->` —
+  they open a block instead, a binding's value and an assignment's alike — the postfix `++`,
   `--`, `?`, and `..`, `..<`, `...`, which can be complete.
 - A line **beginning** with `.name` continues the line above it — the one way to break a call chain.
 - `end Name` may close any block-shaped declaration; it is optional, checked when written, and
