@@ -1,0 +1,380 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.replace_all
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A `*const self` member takes its receiver by address and reads it: it may be called on a `val`, a
+// part of one, a `*const T`, an element of a `[]const T` and a temporary, and its body may not write
+// through `self`. A trait member declared `*const self` is implemented by `*const self` or `self`.
+//
+// Beside it, the two roads around a read-only place that the receiver made visible: a view of an
+// array reached through a `*const T` (or held in an element of a `[]const T`) is a `[]const T`, and
+// `&` of such a place is a `*const T`. A `*T` field of the pointee, a writable pointer and a `[]T`
+// element are untouched, and `ptr_cast` is the one road from the read-only pointer to the other.
+
+private cxr_skipped() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return true
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return true
+
+    false
+end cxr_skipped
+
+private cxr_write(text: string) -> string
+    val root = make_temp_dir("sysl-cxr").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end cxr_write
+
+// What the program prints when built at `level`; a failed build or run answers its own words, so
+// the comparison against the expected output shows them.
+private cxr_output(text: string, level: string, counted: bool = false) -> string
+    val root = cxr_write(text)
+    val exe = s"$root/built"
+
+    if counted then force_alloc_counting(true)
+
+    val built = build_native_program(root, None, None, level, Some(exe))
+
+    if counted then force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: ${failure_text(why)}"
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) ->
+            if shell_status(out.status) != 0 then return s"exited ${shell_status(out.status)}: ${out.text}"
+            if counted && alloc_count_reported(out.err.unwrap_or("")) != 0 then
+                return s"leaked: ${out.err.unwrap_or("")}"
+
+            out.text
+end cxr_output
+
+// The same output at -O0 and at -O2: the receiver's address is taken and read in both.
+private cxr_prints(text: string, printed: string)
+    assert_eq(cxr_output(text, "0"), printed)
+    assert_eq(cxr_output(text, "2"), printed)
+
+private cxr_err(text: string) -> string
+    val root = cxr_write(text)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    replace_all(out, replace_all(root, "//", "/") + "/", "")
+end cxr_err
+
+private cxr_refused(text: string, words: string, at: string)
+    val said = cxr_err(text)
+
+    assert(said.contains(words), said)
+    assert(said.contains(s" --> main.sysl:$at\n"), said)
+
+private const cxr_const_int: string =
+    "a '*const int' may be read through and not written, and a '*int' is a licence to write"
+
+private const cxr_const_bytes: string =
+    "a '[]const byte' views elements it may not write, and a '[]byte' is a licence to write them"
+
+private const cxr_id: string = raw"""
+    struct Id
+        bytes: [4]u8
+        n: int
+
+    """
+
+// -- where a `*const self` member may be called --------------------------------------------------
+
+@test("a '*const self' member is called on a val, a var, a part of a val, a '*const T', a '[]const T' element and a temporary")
+cxr_every_receiver_place()
+    if cxr_skipped() then return
+
+    cxr_prints(raw"""
+        struct Id
+            bytes: [20]u8
+            len: u8
+
+        impl Id
+            @views(self)
+            view(*const self) -> []const u8 = self.bytes[..<usize(self.len)]
+            size(*const self) -> int = int(self.len)
+
+        struct Pair
+            a: Id
+            b: Id
+
+        make(n: u8) -> Id = Id([1; 20], n)
+
+        val id = Id([7; 20], 3)
+        println(id.view().len)
+        var v = Id([7; 20], 4)
+        println(v.view().len)
+        val p = Pair(Id([0; 20], 5), Id([0; 20], 6))
+        println(p.b.view().len)
+        val arr = [Id([0; 20], 7), Id([0; 20], 8)]
+        println(arr[1].view().len)
+        val ptr: *const Id = &v
+        println(ptr.size())
+        val sl: []const Id = arr[..]
+        println(sl[0].size())
+        println(make(9).size())
+        val w = v.view()
+        println(v.size() + int(w.len))
+        """, "3\n4\n6\n8\n4\n7\n9\n8\n")
+
+@test("a trait's '*const self' member is met by '*const self' or 'self', reached by a bound, a pointer and an object")
+cxr_trait_members()
+    if cxr_skipped() then return
+
+    cxr_prints(raw"""
+        trait Sized2
+            size(*const self) -> int
+            twice(*const self) -> int = self.size() * 2
+
+        trait Grow
+            grow(*self) -> int
+
+        struct A
+            n: int
+
+        struct B
+            n: int
+
+        impl Sized2 for A
+            size(*const self) -> int = self.n
+
+        impl Sized2 for B
+            size(self) -> int = self.n + 100
+
+        impl Grow for A
+            grow(*const self) -> int = self.n + 1000
+
+        total[T: Sized2](x: T) -> int = x.size() + x.twice()
+        via_ptr[T: Sized2](x: *const T) -> int = x.size()
+
+        val a = A(1)
+        val b = B(2)
+        println(a.size())
+        println(b.size())
+        println(a.twice())
+        println(total(a))
+        println(total(b))
+        var va = A(7)
+        println(via_ptr(&va))
+        val o: &Sized2 = B(3)
+        println(o.size())
+        println(o.twice())
+        println(a.grow())
+        var g = A(5)
+        println(g.grow())
+        """, "1\n102\n2\n3\n306\n7\n103\n206\n1001\n1005\n")
+
+@test("a library member taking '*const self' is called on a val across the .syslib, and temporaries are given back")
+cxr_library_and_temporaries()
+    if cxr_skipped() then return
+
+    val text = raw"""
+        import sysl.container.ring.{Inline, inline}
+
+        struct Named
+            s: string
+
+        impl Named
+            size(*const self) -> int = int(self.s.len)
+
+        struct Res
+            n: int
+
+        impl Drop for Res
+            drop(*self) = println(s"drop ${self.n}")
+
+        impl Res
+            peek(*const self) -> int = self.n
+
+        fill() -> Inline[int, 4]
+            var b = inline[int, 4]()
+            b.push(5)
+            b.push(6)
+            b
+
+        joined(a: string, b: string) -> Named = Named(a + b)
+
+        val b = fill()
+        println(b.view().len, b.view()[1])
+        println(joined("ab", "cde").size())
+        val r = Res(3)
+        println(r.peek())
+        println(Res(4).peek())
+        """
+
+    assert_eq(cxr_output(text, DefaultOptimization, true), "2 6\n5\n3\n4\ndrop 4\ndrop 3\n")
+
+// -- what a `*const self` member and its callers may not do --------------------------------------
+
+@test("a write through self in a '*const self' body is refused, and the hint names the receiver")
+cxr_body_write_refused()
+    if cxr_skipped() then return
+
+    val said = cxr_err("struct S\n    n: int\nimpl S\n    bump(*const self) = self.n = 1\nvar s = S(1)\ns.bump()\n")
+
+    assert(said.contains("this is reached through a '*const S', which may be read and not written"), said)
+    assert(said.contains("This member takes '*const self', so it reads what it is called on and never " +
+                         "writes it; a member that writes takes '*self'"), said)
+    assert(said.contains(" --> main.sysl:4:25\n"), said)
+
+@test("a '*self' member called on self in a '*const self' body is refused")
+cxr_body_ptr_self_call_refused()
+    if cxr_skipped() then return
+
+    cxr_refused("struct S\n    n: int\nimpl S\n    bump(*self) = self.n += 1\n    peek(*const self) -> int\n" +
+                "        self.bump()\n        self.n\nvar s = S(1)\nprintln(s.peek())\n",
+                "'bump' takes '*self', so it writes through what it is called on, and this is reached " +
+                "through a '*const S'", "6:14")
+
+@test("a '*self' implementation of a trait's '*const self' member is refused")
+cxr_trait_impl_ptr_self_refused()
+    if cxr_skipped() then return
+
+    cxr_refused("trait Peek\n    peek(*const self) -> int\nstruct S\n    n: int\nimpl Peek for S\n" +
+                "    peek(*self) -> int = self.n\nvar s = S(1)\nprintln(s.peek())\n",
+                "method 'peek' of 'impl Peek for S' takes '*self', but trait 'Peek' declares '*const self'",
+                "5:1")
+
+@test("a '*self' and a '*const self' member of one name cannot be told apart")
+cxr_same_name_pair_refused()
+    if cxr_skipped() then return
+
+    cxr_refused("struct S\n    n: int\nimpl S\n    peek(*self) -> int = self.n\n" +
+                "    peek(*const self) -> int = self.n\nvar s = S(1)\nprintln(s.peek())\n",
+                "type 'S' already has a member named 'peek' with parameters this one could not be told from",
+                "5:5")
+
+@test("a view a '*const self' member hands out of a local may not leave the function")
+cxr_view_escape_refused()
+    if cxr_skipped() then return
+
+    cxr_refused("struct Id\n    bytes: [4]u8\nimpl Id\n    @views(self)\n" +
+                "    view(*const self) -> []const u8 = self.bytes[..]\nleak() -> []const u8\n" +
+                "    val id = Id([1, 2, 3, 4])\n    id.view()\nprintln(leak().len)\n",
+                "this returns a view borrowed from 'id'", "8:8")
+
+@test("a '*const self' member is refused on a checked union field, whose read checks its bytes")
+cxr_checked_union_field_refused()
+    if cxr_skipped() then return
+
+    cxr_refused("struct Pair\n    on: bool\n    n: u16\nimpl Pair\n    total(*const self) -> u16 = self.n\n" +
+                "union Cell\n    raw: u32\n    pair: Pair\nvar c = Cell(raw = 1)\nprintln(c.pair.total())\n",
+                "the '*const self' method 'total' cannot be called on a field of a union that is Pair", "10:16")
+
+// -- views of an array reached through a read-only place ------------------------------------------
+
+@test("a view of an array reached through '*const T' is a '[]const T'")
+cxr_view_through_const_pointer()
+    if cxr_skipped() then return
+
+    cxr_refused(cxr_id + "first(p: *const Id) -> u8\n    val s: []u8 = p.bytes[..]\n    s[0] = 9\n    s[0]\n",
+                cxr_const_bytes, "6:26")
+
+@test("a view of an array in an element of a '[]const T' is a '[]const T'")
+cxr_view_in_const_element()
+    if cxr_skipped() then return
+
+    cxr_refused(cxr_id + "first(xs: []const Id) -> u8\n    val s: []u8 = xs[0].bytes[1..]\n    s[0]\n",
+                cxr_const_bytes, "6:30")
+
+@test("a '*const self' member may not hand out a writable view of its own array")
+cxr_view_mut_of_const_self()
+    if cxr_skipped() then return
+
+    cxr_refused(cxr_id + "impl Id\n    @views(self)\n    view_mut(*const self) -> []u8 = self.bytes[..]\n",
+                cxr_const_bytes, "7:47")
+
+// -- `&` of a read-only place --------------------------------------------------------------------
+
+@test("'&' of a field reached through '*const T' is a '*const T'")
+cxr_address_through_const_pointer()
+    if cxr_skipped() then return
+
+    cxr_refused(cxr_id + "a1(p: *const Id) -> int\n    val q: *int = &p.n\n    *q = 5\n    p.n\n",
+                cxr_const_int, "6:19")
+
+@test("'&' of a part of a '[]const T' element is a '*const T'")
+cxr_address_in_const_element()
+    if cxr_skipped() then return
+
+    cxr_refused(cxr_id + "a3(xs: []const Id) -> int\n    val q: *int = &xs[0].n\n    *q = 7\n    xs[0].n\n",
+                cxr_const_int, "6:19")
+    cxr_refused("a(xs: []const int) -> int\n    val q: *int = &xs[1]\n    *q\n", cxr_const_int, "2:19")
+    cxr_refused("a(p: *const int) -> int\n    val q: *int = &p[1]\n    *q\n", cxr_const_int, "2:19")
+
+@test("'&' of self's field in a '*const self' member is a '*const T'")
+cxr_address_of_const_self_field()
+    if cxr_skipped() then return
+
+    cxr_refused("struct S\n    n: int\nimpl S\n    peek(*const self) -> int\n        val q: *int = &self.n\n" +
+                "        *q = 9\n        self.n\nvar s = S(1)\nprintln(s.peek())\n", cxr_const_int, "5:23")
+
+@test("a write through an inferred '&' of a '*const T' place is refused where it is written")
+cxr_inferred_address_write_refused()
+    if cxr_skipped() then return
+
+    cxr_refused(cxr_id + "a1(p: *const Id) -> int\n    val q = &p.n\n    *q = 5\n    p.n\n",
+                "this is reached through a '*const int', which may be read and not written", "7:5")
+
+@test("a writable pointer, a '[]T' element and a '*T' field of the pointee stay writable; ptr_cast is the road")
+cxr_writable_neighbours()
+    if cxr_skipped() then return
+
+    cxr_prints(raw"""
+        struct Id
+            bytes: [4]u8
+            n: int
+            out: *int
+
+        fill(s: []u8) = s[0] = 9
+        bump(q: *int) = *q += 1
+
+        w1(p: *Id)
+            fill(p.bytes[..])
+            bump(&p.n)
+
+        w2(xs: []Id)
+            fill(xs[0].bytes[1..])
+            bump(&xs[0].n)
+
+        w3(p: *const Id) -> int
+            bump(p.out)
+            bump(&p.out[0])
+            val q = &p.n
+            *q + p.out[0]
+
+        w4(p: *const Id) = bump(ptr_cast(&p.n))
+
+        var total = 0
+        var id = Id([1, 2, 3, 4], 0, &total)
+        w1(&id)
+        var ids = [Id([1, 2, 3, 4], 0, &total)]
+        w2(ids[..])
+        println(id.bytes[0], id.n, ids[0].bytes[1], ids[0].n)
+        println(w3(&id))
+        w4(&id)
+        println(id.n)
+        """, "9 1 9 1\n3\n2\n")
