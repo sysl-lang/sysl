@@ -1337,6 +1337,7 @@ any name a program can write, a qualified one included:
 
 ```sysl
 struct Shout
+end Shout
 
 impl Interpolator for Shout
     type Builder = Rendering
