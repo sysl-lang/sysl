@@ -131,9 +131,14 @@ private val hnt_every_hint = "nop()\nwfe()\nwfi()\nsev()\n"
 
 // Kept as IR text: a cross-target build of instructions a host run cannot execute or observe.
 // A hint is the library's function of the name, whose body is the instruction as `sideeffect`
-// assembly clobbering memory -- which is what keeps the accesses around it in order.
+// assembly that preserves the flags and clobbers memory -- which is what keeps the accesses around
+// it in order. `nop` alone avoids memory, so it clobbers nothing and touches no memory a pointer
+// reaches.
 private hnt_is_asm(ir: string, op: string) =
-    hnt_says(ir, s"call void asm sideeffect \"$op\", \"~{memory},~{cc}\"()")
+    hnt_says(ir, s"call void asm sideeffect \"$op\", \"~{memory}\"()\n")
+
+private hnt_is_nop(ir: string) =
+    hnt_says(ir, "call void asm sideeffect \"nop\", \"\"() memory(inaccessiblemem: readwrite)\n")
 
 @test("on AArch64 each hint is its instruction as sideeffect assembly, and no intrinsic")
 hnt_aarch64_ir()
@@ -141,8 +146,11 @@ hnt_aarch64_ir()
 
     val ir = hnt_ir(hnt_every_hint + "sevl()\nisb()\n", "aarch64-freestanding")
 
-    for op in ["nop", "wfe", "wfi", "sev", "sevl", "isb"]
+    for op in ["wfe", "wfi", "sev", "sevl", "isb"]
         hnt_is_asm(ir, op)
+
+    hnt_is_nop(ir)
+    assert(!ir.contains("~{cc}"), ir)
 
     assert(!ir.contains("llvm.aarch64.hint") && !ir.contains("llvm.aarch64.isb"), ir)
 end hnt_aarch64_ir
@@ -156,15 +164,17 @@ hnt_thumb_ir()
                     "thumb-freestanding"]
         val ir = hnt_ir(hnt_every_hint + "dsb(sy)\ndmb(sy)\nisb()\n", machine)
 
-        for op in ["nop", "wfe", "wfi", "sev", "isb"]
+        for op in ["wfe", "wfi", "sev", "isb"]
             hnt_is_asm(ir, op)
 
+        hnt_is_nop(ir)
         hnt_is_asm(ir, "dsb sy")
         hnt_is_asm(ir, "dmb sy")
+        assert(!ir.contains("~{cc}"), ir)
         assert(!ir.contains("llvm.aarch64") && !ir.contains("llvm.arm."), ir)
 end hnt_thumb_ir
 
-@test("on RISC-V wfi and nop are sideeffect assembly clobbering memory, and no flags, having none")
+@test("on RISC-V wfi is sideeffect assembly clobbering memory, and no flags, having none; nop clobbers nothing")
 hnt_riscv_ir()
     if !hnt_ready() then return
 
@@ -172,8 +182,8 @@ hnt_riscv_ir()
         val ir = hnt_ir("wfi()\nnop()\n", machine)
 
         // RISC-V has no condition flags, so the block clobbers memory alone.
-        hnt_says(ir, "call void asm sideeffect \"wfi\", \"~{memory}\"()")
-        hnt_says(ir, "call void asm sideeffect \"nop\", \"~{memory}\"()")
+        hnt_is_asm(ir, "wfi")
+        hnt_is_nop(ir)
 end hnt_riscv_ir
 
 // Kept as IR text: a cross-target build of instructions a host run cannot execute or observe.

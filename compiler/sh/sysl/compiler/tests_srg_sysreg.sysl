@@ -136,7 +136,8 @@ srg_read_is_one_mrs()
         println(f)
         """)
 
-    srg_says(ir, "call i64 asm sideeffect \"mrs $0, cntfrq_el0\", \"=&r,~{memory},~{cc}\"()")
+    // An mrs neither touches memory nor the flags, and says so: no clobber, and no memory a pointer reaches.
+    srg_says(ir, "call i64 asm sideeffect \"mrs $0, cntfrq_el0\", \"=&r\"() memory(inaccessiblemem: readwrite)\n")
     assert(!ir.contains("llvm.read_volatile_register"), ir)
     assert(!ir.contains("llvm.read_register"), ir)
 end srg_read_is_one_mrs
@@ -153,9 +154,32 @@ srg_write_is_one_msr()
         set_vbar(0x4008_1000)
         """)
 
-    srg_says(ir, "call void asm sideeffect \"msr vbar_el1, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    // It keeps memory clobbered, since a register write may move what memory an address reaches,
+    // and leaves the flags alone.
+    srg_says(ir, "call void asm sideeffect \"msr vbar_el1, $0\", \"r,~{memory}\"(i64 %")
     assert(!ir.contains("llvm.write_register"), ir)
 end srg_write_is_one_msr
+
+// guards: the one register the flags are keeps the flags clobber, under any case
+@test("write_sysreg of nzcv clobbers the flags, which it writes, and every other register preserves them")
+srg_write_of_nzcv_clobbers_the_flags()
+    if !srg_ready() then return
+
+    val ir = srg_ir(raw"""
+        set(v: u64)
+            write_sysreg("nzcv", v)
+            write_sysreg("NZCV", v)
+            write_sysreg("fpsr", v)
+            write_sysreg("daif", v)
+
+        set(0)
+        """)
+
+    srg_says(ir, "call void asm sideeffect \"msr nzcv, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"msr NZCV, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"msr fpsr, $0\", \"r,~{memory}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"msr daif, $0\", \"r,~{memory}\"(i64 %")
+end srg_write_of_nzcv_clobbers_the_flags
 
 // guards: a PSTATE write takes its constant as the immediate form
 @test("write_pstate spells its constant into the msr, which is the immediate form")
@@ -168,8 +192,10 @@ srg_pstate_takes_a_constant()
         write_pstate("DAIFSet", 15)
         """)
 
-    srg_says(ir, "call void asm sideeffect \"msr daifclr, #2\", \"~{memory},~{cc}\"()")
-    srg_says(ir, "call void asm sideeffect \"msr DAIFSet, #15\", \"~{memory},~{cc}\"()")
+    // No PSTATE field is NZCV, so the flags are kept; masking interrupts keeps memory clobbered,
+    // since a critical section's accesses must not move out past it.
+    srg_says(ir, "call void asm sideeffect \"msr daifclr, #2\", \"~{memory}\"()\n")
+    srg_says(ir, "call void asm sideeffect \"msr DAIFSet, #15\", \"~{memory}\"()\n")
 end srg_pstate_takes_a_constant
 
 // guards: a PSTATE field written with write_sysreg is refused, naming write_pstate
@@ -219,13 +245,15 @@ srg_barrier_spellings()
         isb()
         """)
 
+    // A barrier preserves the flags and never claims memory: what it is for is the order of the
+    // accesses around it, so it stays a memory clobber with no memory attribute.
     for w in ["oshld", "oshst", "osh", "nshld", "nshst", "nsh"]
-        srg_says(ir, s"call void asm sideeffect \"dsb $w\", \"~{memory},~{cc}\"()")
+        srg_says(ir, s"call void asm sideeffect \"dsb $w\", \"~{memory}\"()\n")
 
     for w in ["ishld", "ishst", "ish", "ld", "st", "sy"]
-        srg_says(ir, s"call void asm sideeffect \"dmb $w\", \"~{memory},~{cc}\"()")
+        srg_says(ir, s"call void asm sideeffect \"dmb $w\", \"~{memory}\"()\n")
 
-    srg_says(ir, "call void asm sideeffect \"isb\", \"~{memory},~{cc}\"()")
+    srg_says(ir, "call void asm sideeffect \"isb\", \"~{memory}\"()\n")
     assert(!ir.contains("@llvm.aarch64."), ir)
 end srg_barrier_spellings
 
@@ -521,7 +549,7 @@ srg_write_widens_an_unsigned_value()
         """)
 
     srg_says(ir, "zext i32 %")
-    srg_says(ir, "call void asm sideeffect \"msr vbar_el1, $0\", \"r,~{memory},~{cc}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"msr vbar_el1, $0\", \"r,~{memory}\"(i64 %")
 end srg_write_widens_an_unsigned_value
 
 @test("write_sysreg takes a u64, and a value that does not widen to one is refused as any parameter's is")
@@ -578,7 +606,7 @@ srg_pstate_refusals()
         mask(const m: int)
             write_pstate("daifset", m)
         mask(2)
-        """), "call void asm sideeffect \"msr daifset, #2\", \"~{memory},~{cc}\"()")
+        """), "call void asm sideeffect \"msr daifset, #2\", \"~{memory}\"()")
 end srg_pstate_refusals
 
 @test("a barrier's option is one of the architecture's twelve words, written at the call")
@@ -638,7 +666,7 @@ private srg_every_maintenance_op(head: string) -> string
     text + "    par\n"
 end srg_every_maintenance_op
 
-// guards: maintenance operations are one sideeffect asm clobbering memory and the flags
+// guards: maintenance operations are one sideeffect asm clobbering memory and preserving the flags
 @test("every maintenance operation is one sideeffect asm clobbering memory, its register as $0")
 srg_maintenance_is_inline_asm()
     if !srg_ready() then return
@@ -646,22 +674,22 @@ srg_maintenance_is_inline_asm()
     val ir = srg_ir(srg_every_maintenance_op("") + "println(go(4096))\n")
 
     for w in srg_tlbi_bare
-        srg_says(ir, s"call void asm sideeffect \"tlbi $w\", \"~{memory},~{cc}\"()")
+        srg_says(ir, s"call void asm sideeffect \"tlbi $w\", \"~{memory}\"()\n")
 
     for w in srg_tlbi_reg
-        srg_says(ir, s"call void asm sideeffect \"tlbi $w, $$0\", \"r,~{memory},~{cc}\"(i64 ")
+        srg_says(ir, s"call void asm sideeffect \"tlbi $w, $$0\", \"r,~{memory}\"(i64 ")
 
     for w in srg_dc_reg
-        srg_says(ir, s"call void asm sideeffect \"dc $w, $$0\", \"r,~{memory},~{cc}\"(i64 ")
+        srg_says(ir, s"call void asm sideeffect \"dc $w, $$0\", \"r,~{memory}\"(i64 ")
 
     for w in srg_ic_bare
-        srg_says(ir, s"call void asm sideeffect \"ic $w\", \"~{memory},~{cc}\"()")
+        srg_says(ir, s"call void asm sideeffect \"ic $w\", \"~{memory}\"()\n")
 
-    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory},~{cc}\"(i64 ")
+    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory}\"(i64 ")
 
     for w in srg_at_reg
         srg_says(ir, s"call i64 asm sideeffect \"at $w, $$1\\0Aisb\\0Amrs $$0, par_el1\", " +
-                 "\"=&r,r,~{memory},~{cc}\"(i64 ")
+                 "\"=&r,r,~{memory}\"(i64 ")
 end srg_maintenance_is_inline_asm
 
 @test("an address may be a raw pointer, read as its address: the asm takes the u64")
@@ -680,9 +708,9 @@ srg_maintenance_takes_a_pointer()
 
     srg_says(ir, "call void @sysl$dc.2.c1.ulong(ptr %")
     srg_says(ir, "ptrtoint ptr %")
-    srg_says(ir, "call void asm sideeffect \"dc cvac, $0\", \"r,~{memory},~{cc}\"(i64 %")
-    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory},~{cc}\"(i64 %")
-    srg_says(ir, "call i64 asm sideeffect \"at s1e1w, $1\\0Aisb\\0Amrs $0, par_el1\", \"=&r,r,~{memory},~{cc}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"dc cvac, $0\", \"r,~{memory}\"(i64 %")
+    srg_says(ir, "call void asm sideeffect \"ic ivau, $0\", \"r,~{memory}\"(i64 %")
+    srg_says(ir, "call i64 asm sideeffect \"at s1e1w, $1\\0Aisb\\0Amrs $0, par_el1\", \"=&r,r,~{memory}\"(i64 %")
 end srg_maintenance_takes_a_pointer
 
 @test("an aarch64-freestanding archive holds tlbi vae1is, dc civac, ic iallu and at s1e1r, and every operation assembles")
@@ -808,7 +836,7 @@ srg_maintenance_widens_an_unsigned_operand()
         """)
 
     srg_says(ir, "zext i32 %")
-    srg_says(ir, "call void asm sideeffect \"tlbi vae1, $0\", \"r,~{memory},~{cc}\"(i64 ")
+    srg_says(ir, "call void asm sideeffect \"tlbi vae1, $0\", \"r,~{memory}\"(i64 ")
 end srg_maintenance_widens_an_unsigned_operand
 
 @test("the maintenance forms yield to a declaration of their name")
