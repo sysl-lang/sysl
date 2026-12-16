@@ -1479,6 +1479,45 @@ println(s"${n}%03d", f"${n}%03d")
 7%03d 007
 ```
 
+A builder of a program's own that implements only `Building` receives those characters as the next
+piece of text:
+
+```sysl
+struct Pieces
+    n: int
+
+impl Building for Pieces
+    type Output = int
+
+    literal(*self, text: string)
+        println(s"text [$text]")
+
+    hole[T](*self, x: T)
+        println(s"hole [$x]")
+
+    finish(*self) -> int = self.n
+
+struct Plain
+end Plain
+
+impl Interpolator for Plain
+    type Builder = Pieces
+
+    start(self, literal_bytes: usize, holes: usize) -> Pieces = Pieces(int(holes))
+
+val plain = Plain()
+val n = 7
+
+println(plain"a${n}%03d")
+```
+
+```output
+text [a]
+hole [7]
+text [%03d]
+1
+```
+
 ## Literals
 
 Double-quoted and UTF-8, with the usual escape table. A one-quote literal may not span a line break,

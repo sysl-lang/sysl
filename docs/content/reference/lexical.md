@@ -1319,6 +1319,17 @@ A qualified name is a prefix too: `sysl.s"…"` is the library's `s` whatever a 
 Apart from the quote a prefix's word is an ordinary name, so `s + 1` and `f(x)` are ordinary
 expressions, and `s "x"`, with a space, is the name `s` followed by a string.
 
+```sysl
+val s = 3
+val f = 4
+
+println(s + 1, f - s, sysl.s"${s}")
+```
+
+```output
+4 1 3
+```
+
 The literal kinds are told apart by the lexer, and an interpolation's pieces and holes are handed to the
 analyzer, which finds the prefix's value by name.
 
