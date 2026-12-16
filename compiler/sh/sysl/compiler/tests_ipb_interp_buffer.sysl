@@ -89,15 +89,56 @@ ipb_short_is_one_string()
 
     assert_eq(made, copied)
 
-// TODO: un-ignore when a specifier's renderers (`format_int`, `format_str`, `format_real`) write into
-// the buffer rather than answering a string each: 538 bytes an iteration against a copy's 54, on
-// 0.20.1 as on this tree.
-@test("a specifier's rendering lands in the same one buffer", ignore: "a specified hole renders through a string of its own, so f\"…\" with specifiers allocates per hole")
+// A specifier's renderer writes into the interpolation's own buffer (`format_int_to`, `format_str_to`,
+// `format_real_to` and the rest), so no hole makes a string of its own: every kind of conversion, each
+// flag a field takes, and a width or precision computed at run time, still one result's bytes.
+@test("a specifier's rendering lands in the same one buffer")
 ipb_spec_is_one_string()
     if !ipb_ready() then return
 
     assert_eq(ipb_each(IpbPoint, "f\"[${i % 10}%05d] [${name}%-8s] [${i % 10}%x]\""),
               ipb_each(IpbPoint, "\"[00000] [alice   ] [0]\".copy()"))
+
+// Each hole's text is the same length for every `i`, so each evaluation's result is too.
+@test("every integer and string specifier writes into the one buffer: radix, sign, fill, alignment, precision, wide")
+ipb_spec_int_kinds_are_one_string()
+    if !ipb_ready() then return
+
+    val holes = "f\"${i % 10}%+5d|${i % 10}%-4o|${i % 10 + 10}%#4X|${i % 10}%04b|${i % 10}%.3u|${name}%6.3s|" +
+        "${name}%${i % 1 + 7}s|${i % 10}% d|${i128(i % 10)}%i|${u256(i % 10)}%x|${u8(i % 10)}%3x\""
+    val copied = "\"   +0|0   | 0XA|0000|000|   ali|  alice| 0|0|0|  0\".copy()"
+
+    assert_eq(ipb_each(IpbPoint, holes), ipb_each(IpbPoint, copied))
+
+@test("every float specifier writes into the one buffer: real, f32, f128 and fixed point")
+ipb_spec_float_kinds_are_one_string()
+    if !ipb_ready() then return
+
+    val holes = "f\"${real(i % 10)}%08.2f|${f32(i % 10)}%e|${q15(0.5)}%.3f|${f128(i % 10)}%.1e|" +
+        "${real(i % 10)}%-6g|${real(i % 10)}%+.1f\""
+    val copied = "\"00000.00|0.000000e+00|0.500|0.0e+00|0     |+0.0\".copy()"
+
+    assert_eq(ipb_each(IpbPoint, holes), ipb_each(IpbPoint, copied))
+
+private ipb_run(c: string, n: int) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+@test("fields wider than the scratch grow the one buffer as plain text of the same length does: a padded int, string and float")
+ipb_spec_past_scratch_is_the_grown_storage()
+    if !ipb_ready() then return
+
+    // 212 bytes: past the scratch, then past double it, so the buffer grows twice either way and the
+    // last storage is the result. A specified hole that made a string of its own would add its length.
+    val made = ipb_each(IpbPoint, "f\"${i % 10}%070d ${name}%-70s ${real(i % 10)}%70.3f\"")
+    val plain = ipb_each(IpbPoint, "s\"" + ipb_run("0", 69) + "${i % 10} ${name}" + ipb_run(" ", 65) + " " +
+                         ipb_run(" ", 65) + "${i % 10}.000\"")
+
+    assert_eq(made, plain)
 
 @test("a nested interpolation's pieces land in the outer one's buffer")
 ipb_nested_is_one_string()
