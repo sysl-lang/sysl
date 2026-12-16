@@ -153,9 +153,9 @@ static void job_signal_set(sigset_t *set) {
     for (int i = 0; i < SYSL_PROC_JOB_SIGNALS; i++) sigaddset(set, job_signals[i]);
 }
 
-/* Every job signal at its default disposition and the signal mask emptied, in a forked child before
- * it becomes the program -- the `fork` path's half of what `POSIX_SPAWN_SETSIGDEF` and
- * `POSIX_SPAWN_SETSIGMASK` do on the other. Only async-signal-safe calls. Answers 0 or an `errno`. */
+/* Every job signal at its default disposition, in a forked child before it becomes the program --
+ * the `fork` path's half of what `POSIX_SPAWN_SETSIGDEF` does on the other. Only async-signal-safe
+ * calls. Answers 0 or an `errno`. */
 static int job_signals_reset(void) {
     struct sigaction dfl;
 
@@ -167,6 +167,14 @@ static int job_signals_reset(void) {
         if (sigaction(job_signals[i], &dfl, NULL) != 0) return errno;
     }
 
+    return 0;
+}
+
+/* The signal mask emptied, in every forked child before it becomes the program -- the `fork` path's
+ * half of what `POSIX_SPAWN_SETSIGMASK` does on the other. A mask survives `exec`, and this program
+ * blocks signals for its own reasons (a `sysl.signal.listen` on Linux blocks the one it reads from a
+ * `signalfd`), none of which a child should inherit. Answers 0 or an `errno`. */
+static int child_mask_cleared(void) {
     sigset_t none;
 
     sigemptyset(&none);
@@ -177,8 +185,9 @@ static int job_signals_reset(void) {
  * group made the terminal's foreground -- both before anything else the child does, so the program it
  * becomes runs from its first instruction where a shell's job control expects it. `pgid` is -1 to stay
  * in the parent's group, 0 for a group of its own, or the group to join. A child started in a group
- * is a job, so it is also handed the job signals at their defaults and an empty mask, after the
- * terminal is (the hand-over holds `SIGTTOU` back, which only an ignored or blocked one allows).
+ * is a job, so it is also handed the job signals at their defaults, after the terminal is (the
+ * hand-over holds `SIGTTOU` back, which only an ignored or blocked one allows; the mask is emptied
+ * after this, for every child).
  * Answers 0 or an `errno`. */
 static int child_group(int pgid, int tty) {
     if (pgid < 0) return 0;
@@ -212,6 +221,10 @@ static int child_setup(const char *const *names, const char *const *values, cons
     int grouped = child_group(pgid, tty);
 
     if (grouped != 0) return grouped;
+
+    int unmasked = child_mask_cleared();
+
+    if (unmasked != 0) return unmasked;
 
     /* `setenv` here rather than a whole `envp` handed to `execve`, so that a caller adds to the
      * environment instead of replacing it -- a child that lost PATH, HOME and TMPDIR because its
@@ -677,8 +690,9 @@ static int start_forked(const char *program, char *const *argv,
  * directory, then each stream placed onto its descriptor. A program that cannot be run is the `errno`
  * `posix_spawnp` answers, so there is nothing to reap. A process group is `POSIX_SPAWN_SETPGROUP`,
  * set in the child before it runs, exactly as `child_group` sets it, with the job signals reset by
- * `POSIX_SPAWN_SETSIGDEF` and the mask cleared by `POSIX_SPAWN_SETSIGMASK`; a group that is also to have the
- * terminal takes the `fork` path instead, `posix_spawn` having no portable way to hand one over.
+ * `POSIX_SPAWN_SETSIGDEF`; a group that is also to have the terminal takes the `fork` path instead,
+ * `posix_spawn` having no portable way to hand one over. Every child, in a group or not, has its mask
+ * cleared by `POSIX_SPAWN_SETSIGMASK`.
  */
 static int start_spawned(const char *program, char *const *argv,
                          const char *const *env_names, const char *const *env_values, int inherit,
@@ -745,36 +759,37 @@ static int start_spawned(const char *program, char *const *argv,
         if (e == 0) attrs = &attr;
     }
 
-    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT;
-
-    if (pgid >= 0) flags |= POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
-
-    if (e == 0) e = posix_spawnattr_setflags(&attr, flags);
+    short flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK;
 #else
-    if (e == 0 && pgid >= 0) {
+    if (e == 0) {
         e = posix_spawnattr_init(&attr);
-
-        if (e == 0) {
-            attrs = &attr;
-            e = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF |
-                                                POSIX_SPAWN_SETSIGMASK);
-        }
+        if (e == 0) attrs = &attr;
     }
+
+    short flags = POSIX_SPAWN_SETSIGMASK;
 #endif
 
-    if (e == 0 && pgid >= 0) {
-        if (e == 0) e = posix_spawnattr_setpgroup(&attr, pgid);
+    if (pgid >= 0) flags |= POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF;
 
-        /* A job: the job signals at their defaults and nothing blocked, as `child_group` does on the
-         * `fork` path. */
+    if (e == 0) e = posix_spawnattr_setflags(&attr, flags);
+
+    /* Every child starts with nothing blocked, as `child_mask_cleared` does on the `fork` path: a
+     * mask survives `exec`, and what this program blocks for itself is not the child's business. */
+    sigset_t none;
+
+    sigemptyset(&none);
+
+    if (e == 0) e = posix_spawnattr_setsigmask(&attr, &none);
+
+    if (e == 0 && pgid >= 0) {
+        e = posix_spawnattr_setpgroup(&attr, pgid);
+
+        /* A job: the job signals at their defaults, as `child_group` does on the `fork` path. */
         sigset_t defaults;
-        sigset_t none;
 
         job_signal_set(&defaults);
-        sigemptyset(&none);
 
         if (e == 0) e = posix_spawnattr_setsigdefault(&attr, &defaults);
-        if (e == 0) e = posix_spawnattr_setsigmask(&attr, &none);
     }
 
     pid_t pid = 0;
