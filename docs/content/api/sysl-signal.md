@@ -23,13 +23,17 @@ no C library takes Linux's numbering, which is the one a kernel written for a PO
 space usually copies; one that numbers differently passes its own integers -- every function here
 takes a plain `int`, the type `sysl.process`'s `Child.kill` and `Status.Signalled` speak too.
 
+**A program asleep in a readiness poller hears a signal through `listen`**: a watch whose descriptor
+turns readable when the signal arrives, registered with `sysl.io.poll`'s `Poller` beside the
+program's sockets, so the wait ends the moment it lands.
+
 Everything it asks of the machine goes through the hooks of `sysl.signal.sys`, which the library
 answers over `sigaction` on a POSIX host and a program answers itself, with an `@export` per hook,
 on a target with no C library.
 
 ## Index
 
-[`ALRM`](#alrm) [`CHLD`](#chld) [`CONT`](#cont) [`HUP`](#hup) [`INT`](#int) [`KILL`](#kill) [`PIPE`](#pipe) [`QUIT`](#quit) [`STOP`](#stop) [`TERM`](#term) [`TSTP`](#tstp) [`TTIN`](#ttin) [`TTOU`](#ttou) [`USR1`](#usr1) [`USR2`](#usr2) [`WINCH`](#winch) [`ignore`](#ignore) [`raise`](#raise) [`restore_default`](#restore_default) [`send`](#send) [`watch`](#watch) [`Watch`](#watch-1) [Drop for Watch](#drop-for-watch)
+[`ALRM`](#alrm) [`CHLD`](#chld) [`CONT`](#cont) [`HUP`](#hup) [`INT`](#int) [`KILL`](#kill) [`PIPE`](#pipe) [`QUIT`](#quit) [`STOP`](#stop) [`TERM`](#term) [`TSTP`](#tstp) [`TTIN`](#ttin) [`TTOU`](#ttou) [`USR1`](#usr1) [`USR2`](#usr2) [`WINCH`](#winch) [`ignore`](#ignore) [`listen`](#listen) [`raise`](#raise) [`restore_default`](#restore_default) [`send`](#send) [`watch`](#watch) [`Listener`](#listener) [`Watch`](#watch-1) [Drop for Listener](#drop-for-listener) [Drop for Watch](#drop-for-watch)
 
 ## Constants
 
@@ -176,6 +180,21 @@ for itself, so that only the job in the foreground hears them.
 Refused as `EINVAL` where `watch` would be, and as `IoError.Other(16)` (`EBUSY`) for a signal a
 `Watch` is alive for: the watch owns the disposition until it is dropped.
 
+### `listen`
+
+```sysl
+listen(sig: int) -> Result[&Listener, IoError]
+```
+
+Starts listening for `sig`, answering a `Listener` whose descriptor turns readable when it arrives
+-- what lets a program asleep in `Poller.wait` hear a `TERM` at once rather than at its next timeout.
+
+Refused as `watch` is, and with the system's error where a descriptor cannot be made: the
+descriptors have run out, or the target has no way to make one (`sysl.fs.unsupported()`'s error).
+**On Linux `sig` is blocked in the calling thread** for as long as a listener of it lives -- the
+descriptor is a `signalfd`, which sees only a blocked signal -- and every thread it starts afterwards
+inherits that, so a program listens before it starts its threads.
+
 ### `raise`
 
 ```sysl
@@ -222,6 +241,37 @@ and `STOP`, which nothing may catch.
 
 ## Types
 
+### `Listener`
+
+```sysl
+struct Listener
+    private sig: int
+    private desc: int
+    private seen: [2]i64
+```
+
+A signal as a descriptor, from `listen`: readable once the signal has arrived, so a readiness
+poller (`sysl.io.poll`) -- or `sysl.io.wait.ready` -- wakes the moment it does.
+
+    val term = listen(TERM)?
+
+    p.register(term.fd(), [Readable], STOP)?
+
+**`take` is `Watch.take` with the descriptor emptied first**: it answers whether the signal has
+arrived since the last `take` -- or since the listener began -- and leaves the descriptor not readable
+until it arrives again. Arrivals between two `take`s are one `true`.
+
+It owns what a `Watch` owns: the counting handler stays in for as long as it lives, so a listened
+`TERM` no longer ends the program, `ignore` and `restore_default` answer `EBUSY`, and dropping the
+last watch or listener of a signal puts back what was there before the first. Dropping it also
+closes the descriptor.
+
+| Member | Signature | Description |
+|---|---|---|
+| `signal` | `signal(self) -> int` | The signal this listener hears. |
+| `fd` | `fd(self) -> int` | The descriptor to watch for `Readable`: lent, not given -- the listener closes it when it is dropped. |
+| `take` | `take(*self) -> bool` | Whether the signal has arrived since the last `take`, emptying the descriptor. |
+
 ### `Watch`
 
 ```sysl
@@ -250,6 +300,12 @@ happens once, where the last holder lets go of it.
 | `take` | `take(*self) -> bool` | Whether the signal has arrived since the last `take`, marking it seen. |
 
 ## Implementations
+
+### Drop for Listener
+
+```sysl
+impl Drop for Listener
+```
 
 ### Drop for Watch
 

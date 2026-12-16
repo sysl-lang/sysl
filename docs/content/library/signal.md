@@ -168,9 +168,8 @@ What a `Listener` promises:
   listener dropped unblocks it in the thread that drops it. A program listens before it starts its
   threads: an arrival delivered to a thread that never blocked it runs the handler, so it is counted
   and taken, but wakes nobody. A `take` adds what it reads to the handler's count, which is how a
-  `Watch` of a listened signal sees it. A blocked mask is inherited across `exec`, so a child started
-  while a listener lives has the signal blocked unless it is started in a group of its own (which
-  clears its mask).
+  `Watch` of a listened signal sees it. The block stays in this program: every child `sysl.process`
+  starts begins with an empty signal mask, in a group or not.
 
 ## Ignoring, and giving the default back
 
