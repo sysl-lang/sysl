@@ -1756,6 +1756,51 @@ is a licence to write them — so the one does not become the other
 
 A caller can always give up the ability to write; gaining it is what the type exists to prevent.
 
+**The `const` may be added at more than one level, where every level outside it is `const` too** —
+the rule C++ uses for its qualification conversions. A `[][]int` is accepted as a
+`[]const []const int`, and as a `[]const []int` (only the outer view read-only), at any depth, and a
+`**int` as a `*const *const int` in the same way. It is the same words read with fewer licences, so
+nothing is copied:
+
+```sysl
+total(xs: []const []const int) -> int
+    var s = 0
+    for row in xs do for x in row do s += x
+    s
+
+var a = [1, 2]
+var b = [3, 4]
+var rows: [][]int = [a[..], b[..]]
+
+b[1] = 40
+println(total(rows))
+```
+
+```output
+46
+```
+
+What is refused is a `const` added **under** a level that stays writable. A `[][]int` as a
+`[][]const int` would let a `[]const int` — a view of storage nobody may write, a `val` array's say —
+be stored through the writable outer level into the very elements the `[][]int` still writes through:
+
+```sysl
+inner(xs: [][]const int) -> usize = xs.len
+
+var a = [1, 2]
+var rows: [][]int = [a[..]]
+
+println(inner(rows))
+```
+
+```error
+the outer level would still be writable, so a '[]const int' could be stored through it
+```
+
+The refusal names the type that would be sound — here `[]const []const int`. A callable answering a
+writable view stands where one answering the read-only view is asked, by the same rule
+(§ [Function types](/reference/types/#function-types)).
+
 **Where two of them have to agree, they meet at the read-only view.** A pair of operands, the branches
 of an `if`, the arms of a `match`, a loop's `break` values — each is a place where two types have to
 become one. Apart from the lossless numeric conversions

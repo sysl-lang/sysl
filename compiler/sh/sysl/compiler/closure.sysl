@@ -2195,6 +2195,38 @@ function_as_callable(cx: &Analyzer, span: Span, written: string, ptypes: Buf[Typ
     lower_closure(cx, span, names, ptypes, result, body, written, kept)
 end function_as_callable
 
+// **A callable value whose result gains only a `const` stands at the callable that asks for it** --
+// function types are covariant in the result for exactly the `const` widening a value gets
+// (`requalified`), and nowhere else: the parameters must be the ones asked. A closure in a `val`
+// implements its own `FnN[…, []int]`, never the `FnN[…, []const int]` a bare arrow bound it to, so it
+// is handed on as the closure a declared function would have become: one that calls it and gives
+// the result up to `const`. Only a bound or a callable object asks; a concrete closure type is a
+// type of its own.
+callable_result_widened(cx: &Analyzer, span: Span, name: string, got: Type,
+                        expected: Type) -> Option[TExpr]
+    receiver_type(expected) match
+        Abstract(_, _) -> ()
+        Trait(_, _, _) -> ()
+        _ -> return None
+
+    val want = callable_signature(cx.an, expected)
+    val has = callable_signature(cx.an, got)
+
+    if want.is_none() || has.is_none() then return None
+
+    val (wps, wr) = want.unwrap()
+    val (hps, hr) = has.unwrap()
+
+    if wr.is_none() || hr.is_none() || wps.len() != hps.len() then return None
+
+    for i in 0..<wps.len()
+        if !type_eq(wps[i], hps[i]) then return None
+
+    requalified(hr.unwrap(), wr.unwrap()) match
+        RqWidened -> Some(function_as_callable(cx, span, name, wps, wr, callable_marks(cx.an, expected)))
+        _ -> None
+end callable_result_widened
+
 // `S.get`, `S.pick[int]` with the type's name replaced by the value the member is called on.
 private on_receiver(e: Expr, recv: Expr) -> Expr = *e.kind match
     Field(_, name, at) -> expr(e.span, Field(recv, name, at))

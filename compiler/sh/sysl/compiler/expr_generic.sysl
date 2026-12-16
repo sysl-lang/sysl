@@ -1436,7 +1436,8 @@ provisional_of(cx: &Analyzer, span: Span, scope: Scope, tparams: Buf[string], pa
         if e.is_none()
             tys.push(Unknown)
             soft.push(true)
-        else if callable_arg(inner, e.unwrap())
+        else if callable_arg(inner, e.unwrap()) ||
+                (ref_mentions(p.typ, tparams) && widenable_callable_local(inner, e.unwrap()))
             // Held back: an argument with no type of its own has nothing to unify, so the parameter
             // it stands at is settled by the others or by nothing at all -- and waiting cannot lose
             // the solution.
@@ -2181,6 +2182,26 @@ callable_arg(cx: &Analyzer, e: Expr) -> bool = *written_arg(e).kind match
     TypeArgs(head, _, _) -> applied_function_arg(cx, head) || member_function_named(cx, written_arg(e)).is_some()
     // `S.same`, `S.get` -- a type's member, a callable as a module function's name is.
     Field(_, _, _) -> member_function_named(cx, written_arg(e)).is_some()
+    _ -> false
+
+// **A callable local whose result could still gain a `const`** -- a writable view or pointer at some
+// level -- is read against the bound like a closure literal is, so that a bound asking the
+// `const` result takes it (`callable_result_widened`) where its own type would implement the
+// writable one and be refused.
+private widenable_callable_local(cx: &Analyzer, e: Expr) -> bool = *written_arg(e).kind match
+    Ident(n) ->
+        val local = cx.lookup(n)
+
+        if local.is_none() then return false
+
+        val has = callable_signature(cx.an, local.unwrap().ty)
+
+        has.is_some() && has.unwrap().1.is_some() && could_gain_const(has.unwrap().1.unwrap())
+    _ -> false
+
+private could_gain_const(t: Type) -> bool = t match
+    Slice(e, ro) -> !ro || could_gain_const(*e)
+    Ptr(e, ro, _) -> !ro || could_gain_const(*e)
     _ -> false
 
 // Whether `head[…]` names a declared function rather than indexing something nearer of its spelling.

@@ -2017,6 +2017,47 @@ println(apply(echo[int], 7), g("x", 2).0)
 7 x
 ```
 
+**A callable whose result only gains a `const` stands where the `const` result is asked.** A function
+type is covariant in its result for exactly the widening a value gets — a `[]int` read as a
+`[]const int`, a `[][]int` as a `[]const []const int`
+(§ [the read-only view](/reference/arrays/#const-t-a-view-that-may-not-be-written)) — and nowhere
+else: the parameters are the ones asked, and a result is never given a licence to write it did not
+have. A closure kept in a `val`, a declared function named, and a closure literal written at the call
+all meet a bare arrow, a written `Fn1` bound and a `&Fn` alike:
+
+```sysl
+total(f: int -> []const int) -> int
+    var s = 0
+    for x in f(3) do s += x
+    s
+
+val h: &[4]int = [1, 2, 3, 4]
+val first = (n: int) -> h[0..<n]
+val held: &Fn(int) -> []const int = first
+
+println(total(first), held(2).len)
+```
+
+```output
+6 2
+```
+
+The other way round is refused, as it is for the views themselves:
+
+```sysl
+writes(f: int -> []int) -> usize = f(1).len
+
+fixed(n: int) -> []const int = []
+
+val g = (n: int) -> fixed(n)
+
+println(writes(g))
+```
+
+```error
+but a closure is not one — it implements 'Fn1[int, []const int]'
+```
+
 A type's member named through the type is a value there too. An associated function, `S.make`, is
 the function it is; `Box[int].make` and `S.pick[int]` name a copy as the call would. **A method's
 receiver becomes its first parameter**, taken exactly as the method declares it — `S.get` over
