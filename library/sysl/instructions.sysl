@@ -9,6 +9,16 @@ module sysl
 // Every `asm` block answers for every processor, so the ones without the instruction have an
 // `unavailable` arm; it is never read there, because the `#if` around the block leaves only the
 // refusal in the body.
+//
+// Every instruction here leaves the condition flags alone, so every block says `preserves flags`,
+// except the write of `nzcv`, the register the flags are. Memory is a narrower claim. Only a block
+// that neither touches memory nor exists to order, wait for or change how memory is reached says
+// `avoids memory`: `nop` and the reads of system registers. A barrier orders the accesses around
+// it, a wait returns when a handler or another core has written memory, an event announces a store
+// made before it, a register write may move the translation or mask the interrupts a critical
+// section stands on, cache and TLB maintenance acts on memory, and an address translation walks
+// the tables in memory. Each of those keeps the memory clobber, so the compiler moves no load or
+// store across it.
 
 // What a call says on a processor that has no such instruction. The three wordings are the three
 // sets of processors an instruction here is found on.
@@ -35,7 +45,10 @@ private const only_arm_riscv(name: string) -> string =
 nop()
 #if aarch64 || thumb || riscv64 || riscv32
     asm
-        [aarch64, thumb, riscv64, riscv32] "nop"
+        [aarch64, thumb, riscv64, riscv32]
+            "nop"
+            avoids memory
+            preserves flags
         [x86_64, x86, wasm32, craft] unavailable "'nop' is not an instruction here"
 #else
     compile_error(only_arm_riscv("nop"))
@@ -51,7 +64,9 @@ nop()
 wfi()
 #if aarch64 || thumb || riscv64 || riscv32
     asm
-        [aarch64, thumb, riscv64, riscv32] "wfi"
+        [aarch64, thumb, riscv64, riscv32]
+            "wfi"
+            preserves flags
         [x86_64, x86, wasm32, craft] unavailable "'wfi' is not an instruction here"
 #else
     compile_error(only_arm_riscv("wfi"))
@@ -67,7 +82,9 @@ wfi()
 wfe()
 #if aarch64 || thumb
     asm
-        [aarch64, thumb] "wfe"
+        [aarch64, thumb]
+            "wfe"
+            preserves flags
         [x86_64, x86, riscv64, riscv32, wasm32, craft] unavailable "'wfe' is not an instruction here"
 #else
     compile_error(only_arm("wfe"))
@@ -81,7 +98,9 @@ wfe()
 sev()
 #if aarch64 || thumb
     asm
-        [aarch64, thumb] "sev"
+        [aarch64, thumb]
+            "sev"
+            preserves flags
         [x86_64, x86, riscv64, riscv32, wasm32, craft] unavailable "'sev' is not an instruction here"
 #else
     compile_error(only_arm("sev"))
@@ -94,7 +113,9 @@ sev()
 sevl()
 #if aarch64
     asm
-        [aarch64] "sevl"
+        [aarch64]
+            "sevl"
+            preserves flags
         [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'sevl' is not an instruction here"
 #else
     compile_error(only_aarch64("sevl"))
@@ -110,7 +131,9 @@ sevl()
 isb()
 #if aarch64 || thumb
     asm
-        [aarch64, thumb] "isb"
+        [aarch64, thumb]
+            "isb"
+            preserves flags
         [x86_64, x86, riscv64, riscv32, wasm32, craft] unavailable "'isb' is not an instruction here"
 #else
     compile_error(only_arm("isb"))
@@ -146,7 +169,9 @@ end BarrierOption
 dmb(const option: BarrierOption)
 #if aarch64
     asm
-        [aarch64] "dmb {option}"
+        [aarch64]
+            "dmb {option}"
+            preserves flags
         [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'dmb' is not an instruction here"
 #elif thumb
     if const option != BarrierOption.sy
@@ -154,7 +179,9 @@ dmb(const option: BarrierOption)
                       "reserves every other one there — so it is written dmb(sy)", at = option)
 
     asm
-        [thumb] "dmb sy"
+        [thumb]
+            "dmb sy"
+            preserves flags
         [x86_64, x86, aarch64, riscv64, riscv32, wasm32, craft] unavailable "'dmb' is not an instruction here"
 #else
     compile_error(only_arm("dmb"))
@@ -169,7 +196,9 @@ dmb(const option: BarrierOption)
 dsb(const option: BarrierOption)
 #if aarch64
     asm
-        [aarch64] "dsb {option}"
+        [aarch64]
+            "dsb {option}"
+            preserves flags
         [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'dsb' is not an instruction here"
 #elif thumb
     if const option != BarrierOption.sy
@@ -177,7 +206,9 @@ dsb(const option: BarrierOption)
                       "reserves every other one there — so it is written dsb(sy)", at = option)
 
     asm
-        [thumb] "dsb sy"
+        [thumb]
+            "dsb sy"
+            preserves flags
         [x86_64, x86, aarch64, riscv64, riscv32, wasm32, craft] unavailable "'dsb' is not an instruction here"
 #else
     compile_error(only_arm("dsb"))
@@ -248,6 +279,8 @@ read_sysreg(const name: string) -> u64
             [aarch64]
                 "mrs {value}, {name}"
                 out value : reg
+                avoids memory
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'mrs' is not an instruction here"
 
     value
@@ -271,11 +304,19 @@ write_sysreg(const name: string, value: u64)
         compile_error(s"'$name' is a PSTATE field, which 'msr' writes from an immediate inside the " +
                       s"instruction — write it with write_pstate(\"$name\", n), where n is a " +
                       s"constant from 0 to ${pstate_limit(name)}", at = name)
+    elif const same_letters(name, "nzcv")
+        // The one register `msr` writes the condition flags through.
+        asm
+            [aarch64]
+                "msr {name}, {value}"
+                in value : reg
+            [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'msr' is not an instruction here"
     else
         asm
             [aarch64]
                 "msr {name}, {value}"
                 in value : reg
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'msr' is not an instruction here"
 #else
     compile_error(only_aarch64("write_sysreg"))
@@ -300,7 +341,9 @@ write_pstate(const field: string, const value: int)
                       "this constant does not fit", at = value)
     else
         asm
-            [aarch64] "msr {field}, #{value}"
+            [aarch64]
+                "msr {field}, #{value}"
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'msr' is not an instruction here"
 #else
     compile_error(only_aarch64("write_pstate"))
@@ -336,7 +379,9 @@ tlbi(const op: TlbiOp)
                       "the ASID or both — tlbi(vae1is, page)", at = op)
     else
         asm
-            [aarch64] "tlbi {op}"
+            [aarch64]
+                "tlbi {op}"
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'tlbi' is not an instruction here"
 #else
     compile_error(only_aarch64("tlbi"))
@@ -355,6 +400,7 @@ tlbi(const op: TlbiOp, page: u64)
             [aarch64]
                 "tlbi {op}, {page}"
                 in page : reg
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'tlbi' is not an instruction here"
 #else
     compile_error(only_aarch64("tlbi"))
@@ -379,6 +425,7 @@ dc(const op: DcOp, addr: u64)
         [aarch64]
             "dc {op}, {addr}"
             in addr : reg
+            preserves flags
         [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'dc' is not an instruction here"
 #else
     compile_error(only_aarch64("dc"))
@@ -407,7 +454,9 @@ ic(const op: IcOp)
                       at = op)
     else
         asm
-            [aarch64] "ic {op}"
+            [aarch64]
+                "ic {op}"
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'ic' is not an instruction here"
 #else
     compile_error(only_aarch64("ic"))
@@ -424,6 +473,7 @@ ic(const op: IcOp, addr: u64)
             [aarch64]
                 "ic {op}, {addr}"
                 in addr : reg
+                preserves flags
             [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'ic' is not an instruction here"
 #else
     compile_error(only_aarch64("ic"))
@@ -461,6 +511,7 @@ at(const op: AtOp, va: u64) -> u64
             "mrs {par}, par_el1"
             in va : reg
             out par : reg
+            preserves flags
         [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "'at' is not an instruction here"
 
     par
