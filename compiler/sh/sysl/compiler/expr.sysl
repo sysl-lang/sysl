@@ -310,6 +310,9 @@ analyze_value(cx: &Analyzer, e: Expr, expected: Option[Type]) -> TExpr = *e.kind
     // `base with { bg = 9 }` -- the copy and the writes the reader would otherwise have spelled out.
     WithExpr(base, fields, at) -> with_expr(cx, e.span, at, base, fields, expected)
 
+    // `id"a${x}b"` -- calls on the builder of the interpolator `id` names (`interp.sysl`).
+    Interp(callee, parts, holes) -> interp_expr(cx, e.span, callee, parts, holes, expected)
+
     // `.Error`, `.Circle(5)` -- the forms below with the type's own name left off, resolved against
     // what the context expects (`reference/expressions.md § A leading dot`).
     ImplicitMember(name) -> implicit_member(cx, e.span, name, expected)
@@ -549,7 +552,7 @@ name_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) -> TE
     // not be declared at all, so there is nothing a lookup could find and nothing to shadow one.
     if reserved_shape(name) then return builtin(cx, span, name, expected)
 
-    val local = cx.lookup(name)
+    val local = if cx.prefix_pins.is_empty() then cx.lookup(name) else cx.lookup_at(span, name)
 
     // A nested function is **called** where it is written and is not a value. Its environment is a
     // row of addresses into the frame it was declared in, which is sound exactly because nothing
@@ -1508,7 +1511,12 @@ storage_type(a: &Analysis, key: string, d: ValueDecl, writable: bool) -> Type
     discard_trial(cx, tried)
     a.vals_in_progress.truncate(a.vals_in_progress.len() - 1)
 
-    if !holds_string(a.val_cycles, key) then a.val_types.push((key, ty))
+    // **An answer read before the members are hoisted is remembered only where it is whole**: an
+    // initializer reaching a member or an `impl` comes to `Unknown` then and to its type afterwards,
+    // and remembering the first would hand every later read of the name the half-read answer.
+    val partial = a.members_pending && mentions_unknown(ty)
+
+    if !holds_string(a.val_cycles, key) && !partial then a.val_types.push((key, ty))
 
     ty
 end storage_type

@@ -2738,7 +2738,7 @@ impl Size for int
     size(self) -> usize = 8
 
 impl Size for bool
-    size(self) -> usize = self.to_string().len
+    size(self) -> usize = s"${self}!".len
 
 @no_alloc
 measured[T: Size](x: T) -> usize = x.size()

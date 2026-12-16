@@ -154,22 +154,26 @@ dpe_a_program_that_prints_only_scalars_carries_no_writer()
             assert(!ir.contains("@sysl.w.buf.write"), ir)
 end dpe_a_program_that_prints_only_scalars_carries_no_writer
 
-// guards: str of a scalar renders without a buffer
-@test("str of a scalar still renders without a buffer")
-dpe_str_of_a_scalar_still_renders_without_a_buffer()
+// guards: str of a scalar renders into the member's one stack buffer, none at the call
+@test("str of a scalar renders into its member's one stack buffer, and the call holds none")
+dpe_str_of_a_scalar_renders_into_one_stack_buffer()
     dpe_ir("println((5).to_string())\n") match
         None -> ()
         Some(ir) ->
-            // `to_string` is the library's member, and an integer's is the scalar renderer and nothing
-            // else: no buffer in the member, none at the call.
+            // `to_string` is `Display`'s provided member, `s"${self}"`: the library's `Rendering` on the
+            // member's stack, one hole at the integer's own width, and `finish` -- no compiler buffer in
+            // the member, and none at the call.
             val main = dpe_main_of(ir)
             val member = dpe_body_of(ir, "define { ptr, ptr, i64 } @bound.sysl$Integer.to_string.int(")
 
             assert(main.contains(" = call { ptr, ptr, i64 } @bound.sysl$Integer.to_string.int("), main)
-            assert(!main.contains("@sysl.w.buf.finish"), main)
-            assert(member.contains("  %t3 = call { ptr, ptr, i64 } @sysl.str.int(i64 %t2, i1 1)\n"), member)
-            assert(!member.contains("@sysl.w.buf.finish"), member)
-end dpe_str_of_a_scalar_still_renders_without_a_buffer
+            assert(!main.contains("@sysl.w.buf.finish") && !main.contains("Rendering"), main)
+            assert(member.contains("  %t2 = alloca %struct.sysl$Rendering\n"), member)
+            assert(member.contains("  call void @sysl$SInterpolator.start(ptr sret(%struct.sysl$Rendering) align 8 %t2, i64 0, i64 1)\n"), member)
+            assert(member.contains("  call void @sysl$Rendering.hole.int(ptr %$b"), member)
+            assert(member.contains("  %t5 = call { ptr, ptr, i64 } @sysl$Rendering.finish(ptr %$b"), member)
+            assert(!member.contains("@sysl.w.buf.") && !member.contains("@malloc"), member)
+end dpe_str_of_a_scalar_renders_into_one_stack_buffer
 
 // ---- the sink a print reaches ----
 
@@ -209,20 +213,23 @@ end dpe_through_a_table_pointing_at_the_librarys_own_writer
 
 // ---- the sink a str builds ----
 
-// A stack slot zeroed on arrival rather than once: an alloca is hoisted to the entry block, so a
-// render inside a loop meets the same slot every time round and has to start it empty.
-// guards: the render buffer is a zeroed stack slot, no heap
-@test("is a stack slot the render zeroes each time")
-dpe_is_a_stack_slot_the_render_zeroes_each_time()
+// A stack slot started on arrival rather than once: an alloca is hoisted to the entry block, so a
+// render inside a loop meets the same slot every time round, and the library's `start` writes its
+// header afresh each time.
+// guards: the render buffer is a stack slot the library starts, no heap
+@test("is a stack slot the render starts each time")
+dpe_is_a_stack_slot_the_render_starts_each_time()
     dpe_ir(dpe_point() + "println(Point(1, 2).to_string())\n") match
         None -> ()
         Some(ir) ->
             // The render is in `Display`'s `to_string`, the copy of it this type has.
             val member = dpe_body_of(ir, "define { ptr, ptr, i64 } @Point.to_string(")
 
-            assert(member.contains("  %t5 = alloca { ptr, i64, i64, [64 x i8] }\n"), member)
-            assert(member.contains("  store { ptr, i64, i64 } zeroinitializer, ptr %t5\n"), member)
-end dpe_is_a_stack_slot_the_render_zeroes_each_time
+            assert(member.contains("  %t2 = alloca %struct.sysl$Rendering\n"), member)
+            assert(member.contains("  call void @sysl$SInterpolator.start(ptr sret(%struct.sysl$Rendering) align 8 %t2, i64 0, i64 1)\n"), member)
+            assert(member.contains("  call void @sysl$Rendering.hole.Point(ptr %$b"), member)
+            assert(!member.contains("@malloc"), member)
+end dpe_is_a_stack_slot_the_render_starts_each_time
 
 @test("turns what landed there into a string the statement owns")
 dpe_turns_what_landed_there_into_a_string_the_statement_owns()
@@ -232,7 +239,8 @@ dpe_turns_what_landed_there_into_a_string_the_statement_owns()
             val main = dpe_main_of(ir)
             val member = dpe_body_of(ir, "define { ptr, ptr, i64 } @Point.to_string(")
 
-            assert(member.contains(" = call { ptr, ptr, i64 } @sysl.w.buf.finish(ptr %t5)\n"), member)
+            assert(member.contains("  %t5 = call { ptr, ptr, i64 } @sysl$Rendering.finish(ptr %$b"), member)
+            assert(member.contains("  ret { ptr, ptr, i64 } %t5"), member)
             assert(main.contains(" = call { ptr, ptr, i64 } @Point.to_string(%struct.Point "), main)
             assert(main.contains("  call void @arc.release_maybe("), main)
 end dpe_turns_what_landed_there_into_a_string_the_statement_owns
@@ -240,9 +248,9 @@ end dpe_turns_what_landed_there_into_a_string_the_statement_owns
 // ---- the writers' tables ----
 
 // The order is the one the trait OFFERS rather than the one `Writer` declares: `Writer: Fallible`
-// puts the required trait's members first, so slot 0 is `failed` and slot 1 is `write`. The
-// buffer's table is laid out by hand and the sink's is derived from the library's `impl`, and the
-// two have to agree -- which is why both are checked here.
+// puts the required trait's members first, so slot 0 is `failed` and slot 1 is `write`. The sink's
+// table and the `to_string` buffer's (the library's `Rendering`) are each derived from a library
+// `impl`, and the two have to agree -- which is why both are checked here.
 // guards: the Writer table orders hold-failed before write
 @test("hold failed first and write second, the order the trait offers them")
 dpe_hold_failed_first_and_write_second()
@@ -251,8 +259,8 @@ dpe_hold_failed_first_and_write_second()
         Some(ir) ->
             assert(ir.contains("@vt.sysl$Writer.sysl$Stdout = private constant { i64, [2 x ptr] }"), ir)
             assert(ir.contains("[2 x ptr] [ptr @sysl$Stdout.failed, ptr @sysl$Stdout.write]"), ir)
-            assert(ir.contains("@sysl.vt.buf = private constant { i64, [2 x ptr] }"), ir)
-            assert(ir.contains("[2 x ptr] [ptr @sysl.w.buf.failed, ptr @sysl.w.buf.write]"), ir)
+            assert(ir.contains("@vt.sysl$Writer.sysl$Rendering = private constant { i64, [2 x ptr] }"), ir)
+            assert(ir.contains("[2 x ptr] [ptr @sysl$Rendering.failed, ptr @sysl$Rendering.write]"), ir)
 end dpe_hold_failed_first_and_write_second
 
 @test("are emitted once however many values render")
@@ -641,7 +649,7 @@ end dpe_a_member_at_the_wrong_signature_is_reported
 @test("still refuses the wrong conversion on a built-in")
 dpe_still_refuses_the_wrong_conversion_on_a_built_in()
     dpe_refused("var n = 1\nprintln(f\"${n}%s\")\n",
-                "format '%s' expects a string, but the value has type int", "2:9")
+                "format '%s' expects a string, but the value has type int", "2:13")
 
 @test("refuses a numeric conversion on a type that renders itself")
 dpe_refuses_a_numeric_conversion_on_a_type_that_renders_itself()
@@ -653,7 +661,7 @@ dpe_refuses_a_numeric_conversion_on_a_type_that_renders_itself()
         println(f"${P(1)}%d")
         """
 
-    dpe_refused(text, "format '%d' expects an integer, but the value has type P", "5:9")
+    dpe_refused(text, "format '%d' expects an integer, but the value has type P", "5:13")
 end dpe_refuses_a_numeric_conversion_on_a_type_that_renders_itself
 
 // A `%s` hands a value to its own rendering, and every struct has one now -- its `Debug` where it

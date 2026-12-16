@@ -717,7 +717,7 @@ line of its own beside `clobbers`:
 
 `preserves memory, flags` says both on one line. `avoids memory` is the stronger of the two memory
 claims, and wins where both are written. The processor's own state is not memory: an instruction
-that writes a system register or masks interrupts still `avoids memory`.
+that writes a system register or masks interrupts still `avoids memory`. The instruction alone avoids memory, but a mask used to bound a critical section must keep the memory clobber, which is why `IrqLock` claims only `preserves flags`.
 
 ```sysl
 quiet()

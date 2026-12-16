@@ -1,6 +1,6 @@
 ---
 title: The signal module
-summary: "`sysl.signal` — signals as flags: `watch` and `Watch.take`, `ignore` and `restore_default`, `send` and `raise`, the target's own numbers, and why no sysl code ever runs inside a handler."
+summary: "`sysl.signal` — signals as flags: `watch` and `Watch.take`, `listen` for a descriptor a poller wakes on, `ignore` and `restore_default`, `send` and `raise`, the target's own numbers, and why no sysl code ever runs inside a handler."
 weight: 75
 ---
 
@@ -97,6 +97,80 @@ there before the first** — the default, an ignore a parent left, a handler som
 program that watches `INT` for the length of one long job and lets the watch go afterwards is back to
 a Ctrl-C that ends it.
 
+## Waking a poller
+
+A server asleep in [`Poller.wait`](/library/io/) has no loop top to `take` at. **`listen` answers a
+`Listener`: a watch whose descriptor turns readable when the signal arrives**, registered with a
+poller like any socket, so the wait ends the moment a `TERM` lands rather than at its next timeout:
+
+```sysl
+import sysl.io.poll.{Event, Poller}
+import sysl.io.wait.Readable
+import sysl.signal.{TERM, listen, raise}
+import sysl.time.millis
+
+val term = listen(TERM).unwrap()
+val p = Poller.open().unwrap()
+var got = [Event.none; 8]
+
+p.register(term.fd(), [Readable], 1).unwrap()
+
+println(p.wait(got[..], Some(millis(0))).unwrap())
+
+raise(TERM).unwrap()
+
+val n = p.wait(got[..], None).unwrap()
+
+println(s"$n event, token ${got[0].token}")
+println(term.take())
+println(p.wait(got[..], Some(millis(0))).unwrap())
+```
+
+```output
+0
+1 event, token 1
+true
+0
+```
+
+The shape of a server's loop is one more token beside its sockets:
+
+```sysl
+p.register(term.fd(), [Readable], STOP)?
+
+loop
+    for e in got[0..<p.wait(got[..], None)?]
+        if e.token == STOP && term.take() then return drain_and_stop()
+        serve(e.token)
+```
+
+What a `Listener` promises:
+
+- **Any signal `watch` takes**, one per listener; a program hearing `TERM` and `INT` listens twice and
+  registers both descriptors. `fd()` is lent: the listener closes it when it is dropped.
+- **`take` is `Watch.take` with the descriptor emptied first.** It answers whether the signal has
+  arrived since the last `take` — or since the listener began, so an arrival before `listen` is not
+  reported — and leaves the descriptor not readable until the signal comes again. Arrivals between two
+  `take`s are one readable descriptor and one `true`, never a count.
+- **It is a watch, and owns what a watch owns.** `listen` installs the same counting handler, which is
+  what keeps a listened `TERM` from ending the program; `ignore` and `restore_default` answer `EBUSY`
+  while a listener lives; and **dropping the last watch or listener of a signal puts back what was
+  there before the first**. A `Watch` of the same signal sees every arrival too, and two listeners each
+  wake and each take it.
+- **On kqueue** (macOS and the BSDs) the descriptor is a kqueue of its own holding the signal's
+  `EVFILT_SIGNAL`, which hears a signal sent to the process — by another program, by `send`, by the
+  terminal — beside the handler, without changing the disposition. `raise` sends to the calling thread,
+  which that filter does not hear, so `raise` makes every listener of the signal readable itself; a
+  thread-directed signal from code outside this module (`pthread_kill`) is counted and taken but wakes
+  nobody.
+- **On Linux** the descriptor is a `signalfd`, which sees only a blocked signal, so **`listen` blocks
+  the signal in the calling thread**, and every thread started afterwards inherits that; the last
+  listener dropped unblocks it in the thread that drops it. A program listens before it starts its
+  threads: an arrival delivered to a thread that never blocked it runs the handler, so it is counted
+  and taken, but wakes nobody. A `take` adds what it reads to the handler's count, which is how a
+  `Watch` of a listened signal sees it. The block stays in this program: every child `sysl.process`
+  starts begins with an empty signal mask, in a group or not.
+
 ## Ignoring, and giving the default back
 
 `ignore` makes a signal do nothing at all, and `restore_default` gives it back the action the system
@@ -182,10 +256,12 @@ println(watch(0).unwrap_err().code())
 
 ## The hooks underneath
 
-Everything above reaches the machine through `sysl.signal.sys` and through nothing else: five
+Everything above reaches the machine through `sysl.signal.sys` and through nothing else: eight
 `extern`s — `sysl_sig_watch` (put a signal in the counting handler, keeping what it replaced),
 `sysl_sig_arrivals` (the count so far), `sysl_sig_disposition` (default, ignored, or what `watch`
-replaced), `sysl_sig_send` and `sysl_sig_raise`. They keep the contract of every `*.sys` module: zero
+replaced), `sysl_sig_send`, `sysl_sig_raise`, and the listener's three: `sysl_sig_listen` (a
+descriptor that turns readable on an arrival), `sysl_sig_listen_take` (empty it, and say whether
+anything came) and `sysl_sig_listen_close`. They keep the contract of every `*.sys` module: zero
 or more is success, a negative answer is an `IoError` code negated, and `UNSUPPORTED` is a target that
 cannot make the call at all.
 
@@ -220,9 +296,10 @@ this program reaches 'sysl.signal', and 'aarch64-freestanding' has no operating 
 - **A handler of the program's own.** Not deferred, refused: see [why a flag](#why-a-flag-and-not-a-handler).
   A program that has to *act* on a signal acts on it after the next `take`.
 - **Blocking a signal** (`sigprocmask`). A watched signal is counted whenever it lands, so there is no
-  window to close; a program that wants one deferred simply does not `take` until it is ready.
-- **Waking a blocked call.** The handler is installed with `SA_RESTART`, so a `read` a signal lands
-  in is resumed rather than failed: a program that must notice a signal while it waits gives the wait
-  a timeout and takes between tries.
+  window to close; a program that wants one deferred simply does not `take` until it is ready. (A
+  Linux listener blocks its signal, but as the means to its descriptor, not as an API.)
+- **Interrupting a blocked call.** The handler is installed with `SA_RESTART`, so a `read` a signal
+  lands in is resumed rather than failed. A program that must notice a signal while it waits [waits on
+  a poller](#waking-a-poller) with the listener's descriptor among the ones it watches.
 - **Process groups and the terminal's foreground group** are about starting a child, and belong to
   [`sysl.process`](/library/process/).

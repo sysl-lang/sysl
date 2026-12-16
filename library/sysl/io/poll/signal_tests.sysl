@@ -1,0 +1,256 @@
+module sysl.io.poll
+@requires(posix)
+@tests
+
+import sysl.fs.{IoError, NotOpen}
+import sysl.io.wait.{Readable, ready}
+import sysl.process.pid
+import sysl.signal.{KILL, Listener, STOP, TERM, USR1, USR2, Watch, ignore, listen, raise, restore_default, send, watch}
+import sysl.threads.{ScopeSlot, scope_in}
+import sysl.time.{millis, monotonic, sleep, whole_millis}
+
+// `sysl.signal.listen` under a poller: a signal as a descriptor a `wait` wakes on. Here rather than
+// beside `sysl.signal`'s own tests because `sysl.io.poll` already reaches `sysl.signal` (through
+// `sysl.net`), so a test there importing this module would close a cycle. Every test runs in a process
+// of its own, so a disposition or a blocked signal one leaves is gone before the next begins.
+
+// A poller with `l`'s descriptor registered under `token`.
+private sgl_poller(l: &Listener, token: u64) -> Poller
+    val p = Poller.open().unwrap()
+
+    p.register(l.fd(), [Readable], token).unwrap()
+    p
+
+// What a helper thread does after `after` ms: send `sig` to this process, or raise it in itself.
+private struct SgLater
+    sig: int
+    after: long
+    raised: bool
+
+private sgl_fire(l: *SgLater) -> unit
+    sleep(millis(l.after))
+
+    if l.raised then raise(l.sig).unwrap() else send(i64(pid()), l.sig).unwrap()
+
+// How many events a wait of at most `limit` ms answered, how long it took, and the first event's
+// token, while a helper thread fires `later`.
+private sgl_wait_while(p: Poller, later: SgLater, limit: long) -> (usize, long, u64)
+    var l = later
+    val pl = &l
+    var slots: [1]ScopeSlot = [ScopeSlot.new(); 1]
+    var got = [Event.none; 4]
+    var n: usize = 0
+    var took: long = 0
+
+    scope_in(slots[..], (s) ->
+        s.start(&sgl_fire, pl)
+        val began = monotonic()
+        n = p.wait(got[..], Some(millis(limit))).unwrap()
+        took = whole_millis(monotonic() - began))
+
+    (n, took, got[0].token)
+end sgl_wait_while
+
+@test("sgl a TERM sent to this process from another thread wakes a ten-second wait at once, and is taken once")
+sgl_term_wakes_a_long_wait()
+    val l = listen(TERM).unwrap()
+    val p = sgl_poller(l, 7)
+    val (n, took, token) = sgl_wait_while(p, SgLater(TERM, 100, false), 10000)
+
+    assert_eq(n, 1)
+    assert_eq(token, 7)
+    assert(took >= 90 && took < 2000, s"$took ms")
+    assert(l.take(), "the woken listener did not take the signal")
+    assert(!l.take(), "one arrival was taken twice")
+    assert_eq(l.signal(), TERM)
+end sgl_term_wakes_a_long_wait
+
+@test("sgl a USR1 another thread raises in itself wakes a ten-second wait at once")
+sgl_raised_in_a_thread_wakes()
+    val l = listen(USR1).unwrap()
+    val p = sgl_poller(l, 3)
+    val (n, took, token) = sgl_wait_while(p, SgLater(USR1, 100, true), 10000)
+
+    assert_eq(n, 1)
+    assert_eq(token, 3)
+    assert(took >= 90 && took < 2000, s"$took ms")
+    assert(l.take(), "the raised signal was not taken")
+    assert(!l.take(), "one arrival was taken twice")
+end sgl_raised_in_a_thread_wakes
+
+@test("sgl a signal raised before the wait is an event at once, and the take empties the descriptor")
+sgl_raised_before_the_wait()
+    val l = listen(USR1).unwrap()
+    val p = sgl_poller(l, 1)
+    var got = [Event.none; 4]
+
+    raise(USR1).unwrap()
+
+    val began = monotonic()
+
+    assert_eq(p.wait(got[..], Some(millis(10000))), Ok(1))
+    assert(whole_millis(monotonic() - began) < 1000)
+    assert(l.take(), "the raised signal was not taken")
+    assert_eq(p.wait(got[..], Some(millis(30))), Ok(0))
+end sgl_raised_before_the_wait
+
+@test("sgl two arrivals before a take are one event and one take, by raise and by send alike")
+sgl_two_arrivals_coalesce()
+    val l = listen(USR2).unwrap()
+    val p = sgl_poller(l, 1)
+    var got = [Event.none; 4]
+
+    raise(USR2).unwrap()
+    raise(USR2).unwrap()
+
+    assert_eq(p.wait(got[..], Some(millis(1000))), Ok(1))
+    assert(l.take(), "two raised arrivals were not taken")
+    assert(!l.take(), "two raised arrivals were more than one take")
+    assert_eq(p.wait(got[..], Some(millis(30))), Ok(0))
+
+    send(i64(pid()), USR2).unwrap()
+    send(i64(pid()), USR2).unwrap()
+
+    assert_eq(p.wait(got[..], Some(millis(1000))), Ok(1))
+    assert(l.take(), "two sent arrivals were not taken")
+
+    // A handler that ran on another thread after the descriptor reported it is not a second arrival.
+    sleep(millis(20))
+    assert(!l.take(), "two sent arrivals were more than one take")
+    assert_eq(p.wait(got[..], Some(millis(30))), Ok(0))
+end sgl_two_arrivals_coalesce
+
+@test("sgl a signal nobody listens for does not wake a wait, sent or raised")
+sgl_unlistened_signal_does_not_wake()
+    val l = listen(USR1).unwrap()
+    val other = watch(USR2).unwrap()
+    val p = sgl_poller(l, 1)
+    var got = [Event.none; 4]
+
+    raise(USR2).unwrap()
+    send(i64(pid()), USR2).unwrap()
+
+    val began = monotonic()
+
+    assert_eq(p.wait(got[..], Some(millis(60))), Ok(0))
+    assert(whole_millis(monotonic() - began) >= 50)
+    assert(!l.take(), "the listener took a signal it does not listen for")
+    assert(other.take(), "the watched signal was lost")
+end sgl_unlistened_signal_does_not_wake
+
+@test("sgl a listener begins with nothing to take and its descriptor not readable, whatever came before")
+sgl_begins_clean()
+    val w = watch(USR1).unwrap()
+
+    raise(USR1).unwrap()
+
+    val l = listen(USR1).unwrap()
+
+    assert_eq(ready(l.fd(), Readable, millis(20)), Ok(false))
+    assert(!l.take(), "an arrival from before the listener was taken")
+    assert(w.take(), "the watch lost its arrival")
+
+@test("sgl the descriptor answers sysl.io.wait.ready as it answers a poller")
+sgl_ready_sees_it()
+    val l = listen(USR2).unwrap()
+
+    assert_eq(ready(l.fd(), Readable, millis(0)), Ok(false))
+
+    raise(USR2).unwrap()
+
+    assert_eq(ready(l.fd(), Readable, millis(1000)), Ok(true))
+    assert(l.take(), "the arrival was not taken")
+    assert_eq(ready(l.fd(), Readable, millis(0)), Ok(false))
+
+@test("sgl a listener and a watch of one signal each see it, and dropping the watch leaves the listener's handler in")
+sgl_listener_and_watch_coexist()
+    val l = listen(USR1).unwrap()
+    var w: Option[&Watch] = Some(watch(USR1).unwrap())
+
+    raise(USR1).unwrap()
+
+    assert(w.unwrap().take(), "the watch did not see it")
+    assert(l.take(), "the listener did not see it")
+
+    w = None
+
+    // A USR1 at its default would end this program here.
+    raise(USR1).unwrap()
+    assert(l.take(), "the listener stopped hearing it once the watch went")
+end sgl_listener_and_watch_coexist
+
+@test("sgl two listeners of one signal each wake and each take it")
+sgl_two_listeners_both_hear_it()
+    val a = listen(USR2).unwrap()
+    val b = listen(USR2).unwrap()
+
+    assert(a.fd() != b.fd())
+
+    send(i64(pid()), USR2).unwrap()
+
+    assert_eq(ready(a.fd(), Readable, millis(1000)), Ok(true))
+    assert_eq(ready(b.fd(), Readable, millis(1000)), Ok(true))
+    assert(a.take(), "the first listener did not take it")
+    assert(b.take(), "the second listener did not take it")
+
+    raise(USR2).unwrap()
+
+    assert_eq(ready(a.fd(), Readable, millis(1000)), Ok(true))
+    assert_eq(ready(b.fd(), Readable, millis(1000)), Ok(true))
+end sgl_two_listeners_both_hear_it
+
+@test("sgl a signal a listener is alive for cannot be ignored or reset under it")
+sgl_listened_signal_is_busy()
+    val l = listen(TERM).unwrap()
+
+    assert_eq(ignore(TERM).unwrap_err(), IoError.Other(16))
+    assert_eq(restore_default(TERM).unwrap_err(), IoError.Other(16))
+    assert_eq(l.signal(), TERM)
+
+@test("sgl dropping the last listener closes its descriptor and puts back the disposition it replaced")
+sgl_drop_restores_and_closes()
+    ignore(USR2).unwrap()
+
+    var l: Option[&Listener] = Some(listen(USR2).unwrap())
+    val fd = l.unwrap().fd()
+
+    raise(USR2).unwrap()
+    assert(l.unwrap().take(), "the listener did not see it")
+
+    l = None
+
+    assert_eq(ready(fd, Readable, millis(0)), Err(NotOpen))
+
+    // The ignore is back: a default USR2 would end this program here.
+    raise(USR2).unwrap()
+    sleep(millis(20))
+    assert(ignore(USR2).is_ok(), "the signal is still held after its last listener went")
+end sgl_drop_restores_and_closes
+
+@test("sgl a raise after a listener is dropped wakes the one still alive")
+sgl_raise_after_a_drop()
+    val keep = listen(USR1).unwrap()
+    var gone: Option[&Listener] = Some(listen(USR1).unwrap())
+
+    assert(gone.is_some())
+    gone = None
+    raise(USR1).unwrap()
+
+    assert_eq(ready(keep.fd(), Readable, millis(1000)), Ok(true))
+    assert(keep.take(), "the remaining listener did not take it")
+
+@test("sgl ten thousand listeners opened and dropped leave no descriptor behind")
+sgl_many_listeners_do_not_leak()
+    val first = listen(USR1).unwrap().fd()
+
+    for _ in 0..<10000
+        val l = listen(USR1).unwrap()
+
+        assert(l.fd() >= 0)
+
+    assert_eq(listen(USR1).unwrap().fd(), first)
+
+@test("sgl a number that is no signal here, KILL and STOP are refused by listen")
+sgl_bad_numbers_are_refused()
+    for sig in [0, -1, KILL, STOP, 65, 1000]
+        assert_eq(listen(sig).unwrap_err(), IoError.Other(22))

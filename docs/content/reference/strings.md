@@ -963,6 +963,40 @@ The form is like Scala's interpolators rather than a `printf`-style format strin
 text around it stay together where they are read, and the conversion is `to_string` applied at the splice
 rather than a directive parsed out of a separate string.
 
+**An interpolation whose every hole is constant is a constant.** It is computed while compiling, so
+it may initialize a `const`, be measured for an array's length, or be handed to a value parameter;
+specifiers and counted widths fold with it. A hole read out of storage filled when the program runs
+makes the `const` one that cannot be computed while compiling:
+
+```sysl
+const N = 42
+const W = 6
+const LABEL: string = f"n=${N} [${N}%-${W}x] [${N}%05d]"
+const SIZE = LABEL.len
+
+val room: [SIZE]u8 = [0; SIZE]
+
+println(LABEL, room.len)
+```
+
+```output
+n=42 [2a    ] [00042] 21
+```
+
+```sysl
+noisy() -> int
+    println("starting")
+    3
+
+val k = noisy()
+
+const L: string = s"k=$k"
+```
+
+```error
+'L' cannot be computed while compiling
+```
+
 ### Format specifiers
 
 `f"…"` adds one thing: a hole may be followed by a printf specifier controlling width, precision,
@@ -1002,8 +1036,8 @@ format '%s' expects a string, but the value has type int
 **The check is library code.** Every hole written with a specifier makes the library's
 `sysl.fmt.format_check[Spec, T, Own]` real at that specifier — a
 [string value parameter](/reference/generics/#a-string-value-parameter) — and that value's type, and
-its body refuses a pair that does not fit with `compile_error`, said at the literal holding the
-hole. So a hole in a generic body is checked at each type an instantiation chooses, and refused only
+its body refuses a pair that does not fit with `compile_error`, said at the hole itself, so each
+bad hole of a literal is pointed at on its own. So a hole in a generic body is checked at each type an instantiation chooses, and refused only
 where one does not fit:
 
 ```sysl
@@ -1150,11 +1184,26 @@ for n in [0, 2, 6]
 [3.141593] [000000042]
 ```
 
-The count may be any integer up to 64 bits, saturated at C's `int`. **A negative count is read as C
-reads one**: a negative width left-justifies the field at its magnitude, and a negative precision is
-as though none was written. A negative *constant* is refused, the `-` flag being how a field is
-written left-justified. A value whose type renders itself is handed the counts in its `FormatSpec`,
-exactly as it is handed written digits. A count that is not an integer is refused:
+The count may be any integer up to 64 bits — an `i64`, a `usize`, a `u8` — saturated at C's `int`
+rather than wrapped into it, so a `usize` past `int`'s range is a very wide field, not a negative
+one. **A negative count is read as C reads one**: a negative width left-justifies the field at its
+magnitude, and a negative precision is as though none was written. A negative *constant* is
+refused, the `-` flag being how a field is written left-justified. A value whose type renders
+itself is handed the counts in its `FormatSpec`, exactly as it is handed written digits:
+
+```sysl
+val w: i64 = 6
+val p: u8 = 2
+
+println(f"[${3.14159}%${w}.${p}f] [${42}%-${w}d]")
+```
+
+```output
+[  3.14] [42    ]
+```
+
+A count wider than 64 bits is refused, since no `int` count could hold it, and so is a count that
+is not an integer:
 
 ```sysl
 val x = 1.5

@@ -267,7 +267,7 @@ private block_body_once(cx: &Analyzer, stmts: Buf[Stmt], expected: Option[Type],
         val ty = if discarded && texpr_type(tr) != Never then Unit else texpr_type(tr)
 
         empty_slot_reads(cx, init, Some(tr))
-        return TBlock(init, Some(tr), ty)
+        return TBlock(init, Some(tr), ty, None)
     end if
 
     var out: Buf[TStmt] = buf()
@@ -277,7 +277,7 @@ private block_body_once(cx: &Analyzer, stmts: Buf[Stmt], expected: Option[Type],
 
     cx.unit_tail = tail_ok
     empty_slot_reads(cx, out, None)
-    TBlock(out, None, if last == TrailingJump then Never else Unit)
+    TBlock(out, None, if last == TrailingJump then Never else Unit, None)
 end block_body_once
 
 // A block's trailing expression. A block whose value *is* the enclosing function's result is the
@@ -1037,7 +1037,9 @@ private body_binding_read(cx: &Analyzer, value: Expr, t: TExpr) -> Option[string
 
     written.push(Stmt(value.span, ExprStmt(value)))
 
-    val named = captures_where(n -> names_body_binding(cx, n), written, buf())
+    // A literal's prefix is passed over: what it read is a local only where it is an interpolator, and
+    // that read is in `found` already.
+    val named = captures_where((n, prefix) -> !prefix && names_body_binding(cx, n), written, buf())
 
     if named.is_empty() then Some(found[0]) else Some(named[0])
 end body_binding_read
@@ -1071,8 +1073,13 @@ private check_binding(cx: &Analyzer, at: Span, name: string, declared: Option[Ty
     if declared.is_some() && declared.unwrap() == Unknown then return
 
     // Told at the statement too: the value is fine as an expression, and the binding is the mistake.
-    if diverges(cx, ti) then
+    // An interpolation's hole is bound by the compiler, so its refusal speaks of the hole instead:
+    // a value that never comes has nothing to show.
+    if diverges(cx, ti) && interp_hole_local(name)
+        cx.fault(at, "cannot make a string of an expression that never produces a value — there is nothing to show")
+    else if diverges(cx, ti)
         cx.fault(at, s"cannot bind '$name' to an expression that never returns")
+    end if
 
     // Read at a generic's definition, a value parameter's form that disagrees is wrong for every
     // instantiation, so it is kept (`value_terms.sysl`): `val g: Buf[N] = Buf[N + 1](…)`. Asked
