@@ -67,7 +67,7 @@ The value is stored in a slot of its own, and the slot's address is handed to an
 assembly that the compiler must assume reads and writes memory:
 
 ```
-call void asm sideeffect "", "r,~{memory},~{cc}"(ptr %slot)
+call void asm sideeffect "", "r,~{memory}"(ptr %slot)
 ```
 
 The block contains no instruction. What it costs is a store of the value and a load of it back, which
