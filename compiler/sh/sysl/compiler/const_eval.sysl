@@ -196,6 +196,8 @@ const_call(cx: &Analyzer, e: Expr) -> Option[Const]
         // An `if` or a `match` comes to the branch its settled condition chooses, and an `is` is a
         // `match`.
         IfExpr(_, _, _, _) | MatchExpr(_, _) | IsPattern(_, _, _) | ClausesExpr(_, _) -> true
+        // An interpolation is the block of builder calls it is typed as, run whole.
+        Interp(_, _, _) -> true
         _ -> return None
 
     const_run(cx, e, off_a_call)
@@ -853,6 +855,8 @@ mentions_const_call(a: &Analysis, e: Expr) -> bool = *e.kind match
         false
     // An `if` or a `match` is run as a call is, whatever its branches hold, and an `is` is a `match`.
     IfExpr(_, _, _, _) | MatchExpr(_, _) | IsPattern(_, _, _) | ClausesExpr(_, _) -> true
+    // So is an interpolation, a builder's calls, and so `s"…".len` is run over its answer.
+    Interp(_, _, _) -> true
     _ -> false
 
 // Whether a typed tree has anything in it the evaluator runs rather than the fold settles: a call to
@@ -1982,7 +1986,6 @@ private eval_rest(r: &EvRun, e: TExpr) -> Flow
         TStrLit(s) -> EvGave(ConstStr(s))
         TEmbed(file, bytes, align) -> embedded_bytes(r, e, file, bytes, align)
         TStr(arg) -> rendered(r, e.span, arg)
-        TRender(value, method, spec, slot) -> render(r, e.span, value, method, spec, slot)
         TVCall(receiver, slot, args, _, results) -> dispatched(r, e.span, receiver, slot, args, results)
         TErase(operand, vtable, _) -> erased(r, operand, vtable)
         TTypeId(receiver, _) -> erased_identity(r, receiver)
@@ -2468,6 +2471,22 @@ private filled(v: Const, n: int) -> Buf[Const]
 
     out
 end filled
+
+// A plain struct's or an array's slot that holds nothing yet, as the record of unset fields or the
+// array of unset elements a write into one part starts from; `None` where the slot holds a value, or
+// its type is neither.
+private unset_parts(s: EvSlot, ty: Type) -> Option[Const]
+    val held = s match
+        SlotElem(xs, i, _, _) -> xs[i]
+        _ -> return None
+
+    if !(held is ConstUnset) then return None
+
+    underlying(ty) match
+        Struct(d) -> if d.union_layout || d.opaque then None else Some(ConstRecord(-1, filled(ConstUnset, int(d.fields.len()))))
+        Array(n, _, _) -> Some(ConstArray(filled(ConstUnset, n)))
+        _ -> None
+end unset_parts
 
 // Charges the steps an array of `n` elements costs, and stops the run where they are more than are
 // left -- naming the size, which is what to change.
@@ -3370,55 +3389,6 @@ private quad_arg(vals: Buf[Const], i: usize) -> f128 = vals[i] match
 
 // -- a value rendered through its `Display` --------------------------------------------------------
 
-// `str(v)`, and a hole, over a value whose type supplies its own rendering: the `display` it names
-// runs here with a writer of the evaluation's own, a growable buffer as the program's is, and what
-// lands in it becomes the string. Through a trait object the `display` is chosen at run time.
-@noinline
-private render(r: &EvRun, at: Span, value: TExpr, method: string, spec: TExpr, slot: Option[int]) -> Flow
-    val held = eval_value(r, value) match
-        Ok(v) -> v
-        Err(f) -> return f
-
-    // Through a trait object, the method is the one its table holds in the slot, handed the value
-    // the way that method takes it.
-    val (shown, routine) = if slot.is_none() then (held, method) else
-        held match
-            ConstErased(name, data) -> vtable_named(r, name) match
-                Some(vt) ->
-                    val target = vt.slots[usize(slot.unwrap())]
-
-                    target.recv match
-                        ByValue -> *data match
-                            ConstPtr(cells, i, _, _) -> (cells[i], target.target)
-                            other -> return through_unowned(r, value.span, other)
-                        _ -> (*data, target.target)
-                None -> return refuse_form(r, at, s"the table '$name', which this compilation does not have")
-            other -> return through_unowned(r, value.span, other)
-
-    val fmt = eval_value(r, spec) match
-        Ok(v) -> v
-        Err(f) -> return f
-
-    val k = r.writers.len()
-
-    r.writers.push(byte_sink())
-
-    var vals: Buf[Const] = buf()
-
-    vals.push(shown)
-    vals.push(ConstWriter(int(k)))
-    vals.push(fmt)
-
-    val flow = run_call(r, at, routine, vals)
-    val sink = r.writers[k]
-
-    r.writers.truncate(k)
-
-    flow match
-        EvStop -> EvStop
-        _ -> built(r, at, from_utf8_unchecked(sink.text()))
-end render
-
 // A call through the writer a rendering was handed: `write` appends the bytes, and `failed` is false,
 // since a buffer that grows has nothing to fail at. Any other trait object is not made while
 // compiling, so there is nothing else for a call through one to reach.
@@ -3748,7 +3718,7 @@ private union_cross_read(t: Type, written: int, index: int) -> string = underlyi
 @noinline
 private field_read(r: &EvRun, receiver: TExpr, index: int) -> Flow
     eval_value(r, receiver) match
-        Ok(ConstRecord(-1, fields)) -> EvGave(fields[usize(index)])
+        Ok(ConstRecord(-1, fields)) -> unset_field_read(r, receiver, index, fields[usize(index)])
         Ok(ConstRecord(v, fields)) if v <= -2 ->
             if union_written(v) == index then EvGave(fields[usize(index)])
             else refuse_form(r, receiver.span, union_cross_read(texpr_type(receiver), union_written(v), index))
@@ -3757,6 +3727,19 @@ private field_read(r: &EvRun, receiver: TExpr, index: int) -> Flow
                              "evaluated while compiling yet — a struct's is")
         Err(f) -> f
 end field_read
+
+// **A field nothing was placed in is refused where it is read**, so `p.y` of a `slot_empty` struct
+// whose `y` was never written stops there rather than passing the empty part on as a value.
+private unset_field_read(r: &EvRun, receiver: TExpr, index: int, v: Const) -> Flow
+    if !(v is ConstUnset) then return EvGave(v)
+
+    val field = underlying(texpr_type(receiver)) match
+        Struct(d) -> s"field '${d.fields[usize(index)].0}'"
+        _ -> "a field"
+
+    refuse_form(r, receiver.span, s"$field is read before anything was placed in it — the slot holding " +
+                "it was made empty, and this part of it was never written")
+end unset_field_read
 
 // A struct with an `invariant`, made: the clauses are run over its fields, and a value they do not
 // hold for traps, as the construction would where the program ran.
@@ -5463,6 +5446,12 @@ private slot_of(r: &EvRun, place: TExpr) -> Result[EvSlot, Flow]
                 Ok(s) -> s
                 Err(f) -> return Err(f)
 
+            // An array nothing was placed in yet is written an element at a time, as a struct's
+            // fields are below.
+            val blank = unset_parts(outer, texpr_type(receiver))
+
+            if blank.is_some() then slot_write(r, outer, blank.unwrap())
+
             // A slice's element is a place in the array it views, and the slice's owner is the
             // element's.
             val (xs, lo, n, owner) = slot_value(r, receiver.span, outer) match
@@ -5477,6 +5466,13 @@ private slot_of(r: &EvRun, place: TExpr) -> Result[EvSlot, Flow]
             val outer = slot_of(r, receiver) match
                 Ok(s) -> s
                 Err(f) -> return Err(f)
+
+            // **A field of a struct nothing was placed in yet is a place to write**: storage from
+            // `slot_empty` (a fresh `Rendering`'s header) gets its fields one by one, and only a read
+            // of one still unwritten is refused. The struct becomes a record of unset fields first.
+            val blank = unset_parts(outer, texpr_type(receiver))
+
+            if blank.is_some() then slot_write(r, outer, blank.unwrap())
 
             slot_value(r, receiver.span, outer) match
                 Ok(ConstRecord(-1, fields)) -> Ok(SlotElem(fields, usize(index), slot_owner(outer), true))

@@ -26,12 +26,15 @@ private irp_typed_fixture() -> string = raw"""
 
 // The fixture's own declarations, with the standard module's carried by every ordinary compilation
 // left out -- which is how the reference's golden was taken.
-private irp_typed_program() -> TProgram
+private irp_typed_program() -> TProgram = irp_program_of(irp_typed_fixture(), ["add", "f"])
+
+// A fixture's own declarations -- its struct `Point` and the functions named -- as a program.
+private irp_program_of(fixture: string, names: []const string) -> TProgram
     val root = make_temp_dir("sysl-irp-typed").unwrap()
     val file = s"$root/fixture.sysl"
 
     make_dir_all(root).unwrap()
-    write_text(file, irp_typed_fixture()).unwrap()
+    write_text(file, fixture).unwrap()
 
     val (whole, _) = typed_program(typed_compilation(file, None).unwrap())
 
@@ -43,13 +46,13 @@ private irp_typed_program() -> TProgram
     for item in whole.structs
         if type_show(item) == "Point" then structs.push(item)
 
-    for name in ["add", "f"]
+    for name in names
         for i in 0..<whole.funcs.len()
             if whole.funcs[i].name == name then funcs.push(whole.funcs[i])
 
     TProgram(structs, buf(), buf(), buf(), buf(), funcs, buf(), None, buf(), true, false, buf(), buf(), "",
              buf(), buf(), buf(), buf(), buf(), buf(), buf(), None, buf(), false, false, false, true, map(), buf(), false)
-end irp_typed_program
+end irp_program_of
 
 @test("prints the golden text for a small program, exactly, with spans off")
 irp_typed_golden()
@@ -199,9 +202,33 @@ irp_typed_clean_file()
     assert(r.1.contains("name: \"add\""), "and it is 'add'")
     assert_eq(r.2, "")
 
+// The block an interpolated literal became carries the mark, with the type the literal yields; a
+// written block, and a literal with no holes (the constant itself), carry none.
+@test("the block an interpolation became prints 'interp' with its type, and no other block does")
+irp_typed_interp_mark()
+    if xvr_no_library() then return
+
+    val printed = show_typed_program(irp_program_of(
+        "g(n: int) -> string = s\"n=${n}\"\n\nh(n: int) -> usize = f\"${n}%3d\".len\n\n" +
+        "k(n: int) -> int =\n    val m = n + 1\n\n    if m > 1\n        println(m)\n        m\n    else\n        0\n\nw() -> string = s\"none\"\n", ["g", "h", "k", "w"]))
+    var marks: usize = 0
+    var rest = printed
+
+    loop
+        rest.index_of("interp: string") match
+            Some(at) ->
+                marks += 1
+                rest = rest[at + 1..]
+            None -> break
+
+    assert_eq(marks, 2)
+    assert(printed.contains("name: \"k\""), printed)
+    assert(!printed.contains("interp: int"), printed)
+end irp_typed_interp_mark
+
 // -- every typed node kind is reachable -------------------------------------------------------------
 
-// The reference's 107 -- its `TExpr` (86), `TStmt` (12), `TPattern` (7) and `TCondTerm` (2) -- and the
+// The reference's 105 -- its `TExpr` (84), `TStmt` (12), `TPattern` (7) and `TCondTerm` (2) -- and the
 // eleven this tree adds: `TStrView`, `TSlots`, a write as a statement of its own (`TWrite`), the five
 // `async` lowers through (`TAwait`, `TBlockOn`, `TYieldNow`, `TStep`, `TPark`), AArch64's system
 // registers and barriers (`TSysOp`), a vector's lanes rearranged (`TShuffle`), and a lane-wise
@@ -214,7 +241,7 @@ private irp_typed_kinds() -> []const string = [
     "TBytes", "TSlice", "TCast", "TConstrainedCheck", "TConstrainedValid", "TConstrainedStep",
     "TLoad", "TResult", "TOld", "TGlobal", "TDeref", "TTypeId", "TAddrOf", "TTempAddr", "TStore",
     "TUpdate", "TIncDec", "TBinary", "TUnary", "TIntOp", "TAtomic", "TFence", "TLogical",
-    "TCompare", "TSeq", "TStr", "TFromBytes", "TConstView", "TFormat", "TRender", "TCStrLit",
+    "TCompare", "TSeq", "TStr", "TFromBytes", "TConstView", "TCStrLit",
     "TCall", "TFuncAddr", "TCallPtr", "TErase", "TVCall", "TVaStart", "TVaEnd", "TVaArg", "TVaCopy",
     "TVaPass", "TStructNew", "TStructInvCheck", "TRecheck", "TEnumNew", "TEnumFromInt", "TEnumTry",
     "TEnumAttr", "TTry", "TField", "TIf", "TMatch", "TBlockExpr", "TUnreachable", "TWhile", "TDoWhile", "TLoop",
@@ -254,7 +281,7 @@ private irp_lanes() -> Buf[int]
     out
 end irp_lanes
 
-private irp_blk() -> TBlock = TBlock(irp_body(), Some(irp_x()), irp_int())
+private irp_blk() -> TBlock = TBlock(irp_body(), Some(irp_x()), irp_int(), None)
 
 private irp_variant() -> EnumVariant = EnumVariant("A", from_int(0), buf(), false, false)
 
@@ -313,7 +340,7 @@ private irp_every_expr() -> Buf[TExpr]
               TSlots("take", irp_xs(), i, i), TSysOp("dsb", "sy", irp_xs()),
               TLogical("&&", x, x), TCompare(irp_xs(), cmps),
               TSeq(irp_xs()), TStr(x), TFromBytes(x), TStrView(x), TConstView(x),
-              TFormat(x, "%d", irp_xs()), TRender(x, "fmt", x, None), TCStrLit("s"),
+              TCStrLit("s"),
               TCall("f", irp_xs(), i, false), TFuncAddr("f", "f", i), TCallPtr(x, irp_xs(), buf(), i),
               TErase(x, "vt", i), TVCall(x, 0, irp_xs(), i, false), TVaStart(x), TVaEnd(x),
               TVaArg(x, i), TVaCopy(x, x), TVaPass(x), TStructNew(s, irp_xs()),
@@ -371,18 +398,19 @@ private irp_typed_coverage() -> string
     out.finish()
 end irp_typed_coverage
 
-@test("the reference count is 107, the same total the typed-tree files themselves grep to")
+@test("the reference count is 105, the same total the typed-tree files themselves grep to")
 irp_typed_reference_count()
     val kinds = irp_typed_kinds()
 
-    // 107 of the reference's and the twelve this tree adds, every one named once.
-    assert_eq(kinds.len, 119)
+    // 105 of the reference's (its format and render nodes are gone: a specifier and a value's
+    // `debug_string` are the library's) and the twelve this tree adds, every one named once.
+    assert_eq(kinds.len, 117)
 
     for i in 0..<kinds.len
         for j in (i + 1)..<kinds.len
             assert(kinds[i] != kinds[j], kinds[i])
 
-@test("the reachable set is exactly the 107 node kinds the typed tree can hold")
+@test("the reachable set is exactly the 105 node kinds the typed tree can hold")
 irp_typed_every_kind_reachable()
     val printed = irp_typed_coverage()
     val kinds = irp_typed_kinds()

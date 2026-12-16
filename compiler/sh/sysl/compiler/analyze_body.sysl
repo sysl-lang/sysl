@@ -163,8 +163,8 @@ analyze_produced(written: Buf[Program], t: Target, producing: Buf[string],
     check_const_admits(a)
 
     // The entry file's asserts, once every constant has been folded; every other file's were settled
-    // before the eager instantiation.
-    check_top_level_asserts(a, units, true)
+    // before the eager instantiation. The members are in, so none of these is held back.
+    settle_held_asserts(a, check_top_level_asserts(a, units, true))
 
     // Every use of an annotation the program declared, read or not.
     check_annotations(a, units)
@@ -454,7 +454,7 @@ private with_entry_body(funcs: Buf[TFunc], started: (Buf[TStmt], string)) -> Buf
         out.push(funcs[i])
 
     out.push(TFunc(span_zero(), entry_check_name(started.1), buf(), Unit,
-                   TBlock(started.0, None, Unit), false, buf(), buf(), buf(), false, None, false,
+                   TBlock(started.0, None, Unit, None), false, buf(), buf(), buf(), false, None, false,
                    None, false, false, None, None, None, None, no_marks(), started.1, false, None, false))
 
     out
@@ -491,7 +491,7 @@ private entry_body(a: &Analysis, units: Buf[Program]) -> (Buf[TStmt], string)
 
         // The entry file is a body like any other, so a pointer into its counted storage is held to
         // the same rule (`counted_pointers.sysl`).
-        check_counted_pointers(cx, TBlock(out, None, Unit))
+        check_counted_pointers(cx, TBlock(out, None, Unit, None))
         cx.leave()
         return (out, scope.module_name)
 
@@ -531,7 +531,15 @@ private type_lowered(a: &Analysis, funcs: *Buf[TFunc], held: *HeldQueue[HeldBody
 // is a body, so its asserts are settled with the bodies rather than with the declarations, and what
 // they make real lands there -- `sizeof(Pair)` in a one-file program puts `Pair` after the library's
 // types, where the same assert in a module puts its type ahead of them.
-check_top_level_asserts(a: &Analysis, units: Buf[Program], entry: bool)
+//
+// **An assert that reads an interpolation is settled once the members are in**: whether its prefix is
+// an interpolator is a question about `impl`s, and a module file's asserts are read before any is
+// filed. Such an assert -- in its condition, through a constant it folds, or in its message -- is read
+// on trial, thrown away, and answered back to be settled by `settle_held_asserts`; every other one
+// is settled here, in the order that makes its types real.
+check_top_level_asserts(a: &Analysis, units: Buf[Program], entry: bool) -> Buf[HeldAssert]
+    var held: Buf[HeldAssert] = buf()
+
     for unit in units
         val is_entry = a.tables.entry_src != "" && unit.src.name == a.tables.entry_src && !unit.lifted
 
@@ -544,9 +552,40 @@ check_top_level_asserts(a: &Analysis, units: Buf[Program], entry: bool)
             val s = unit.body[j]
 
             *s.kind match
-                AssertDecl(cond, message) -> check_assert(cx, s.span, cond, message)
+                AssertDecl(cond, message) ->
+                    if !a.members_pending
+                        check_assert(cx, s.span, cond, message)
+                        continue
+                    end if
+
+                    val early = a.early_interps
+                    val tried = begin_trial(cx)
+
+                    check_assert(cx, s.span, cond, message)
+
+                    if a.early_interps == early then keep_trial(cx)
+                    else
+                        discard_trial(cx, tried)
+                        held.push(HeldAssert(scope, s.span, cond, message))
                 _ -> ()
+        end for
+    end for
+
+    held
 end check_top_level_asserts
+
+// A module file's `@assert` that read an interpolation before the members were in, kept to be
+// settled once they are.
+struct HeldAssert
+    scope: Scope
+    span: Span
+    cond: Expr
+    message: Option[Expr]
+
+// Settles each assert `check_top_level_asserts` held back, in the order they were written.
+settle_held_asserts(a: &Analysis, held: Buf[HeldAssert])
+    for item in held
+        check_assert(analyzer_for(a, item.scope), item.span, item.cond, item.message)
 
 // One body waiting for something to reach it: the name it will be analyzed under, the terms it was
 // written in, and either the declaration itself or the member it was lowered from.
@@ -1643,7 +1682,7 @@ private as_written_results(t: Type) -> Type = t match
     _ -> t
 
 // A block with nothing in it, for a function whose signature never resolved.
-private empty_block() -> TBlock = TBlock(buf(), None, Unit)
+private empty_block() -> TBlock = TBlock(buf(), None, Unit, None)
 
 // The body itself, asked for the declared result -- or, where the function owes no value, read in
 // statement position with what it comes to discarded.
@@ -1660,7 +1699,7 @@ body_block(cx: &Analyzer, rest: Buf[Stmt], ret: Type) -> TBlock
 
     cx.an.close_region(outer)
 
-    if gave_up then return TBlock(block.stmts, block.result, Unknown)
+    if gave_up then return TBlock(block.stmts, block.result, Unknown, block.interp)
 
     // A local read after a `@consumes` call emptied it, on any path (`consumes.sysl`).
     check_consumes(cx, block)

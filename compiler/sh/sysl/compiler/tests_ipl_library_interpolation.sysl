@@ -1,0 +1,276 @@
+module sh.sysl.compiler
+@tests
+
+// **An interpolated string is a call into the library's interpolator** (`s`, `f`): the pieces go to
+// its builder one at a time, and the text is what the builder finishes with. Cells: each kind of
+// plain hole, a hole that is the program's only `char`, each printf conversion under `f`, a hole
+// with no specifier under `f`, a specifier left as text under `s`, the qualified spelling, the
+// function and struct type parameter of an interpolator's name, and the prefix's lookup among
+// interpolators: a parameter, a loop variable and a module `val` of an interpolator's name that are
+// none, a local that is one, an outer one past an inner that is none -- in a block, a closure, a
+// nested function and a generic body -- a local named `sysl`, and the two refusals. As a constant:
+// `s` and `f` (specifiers, a counted width) over constant holes, used as an array length, in
+// `@assert`, `if const` and a value argument; a hole filled at run time in each form refused; and
+// run-time interpolations beside them still code.
+
+private ipl_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
+
+@test("a plain hole renders a scalar, a string, an expression, a struct and an enum")
+ipl_plain_holes()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("struct Point\n    x: int\n    y: int\n\n" +
+                      "val name = \"bob\"\nval n = 42\nval x = 3.14159\nval flag = true\n" +
+                      "val p = Point(1, 2)\nval o: Option[int] = Some(7)\n\n" +
+                      "println(s\"plain\")\n" +
+                      "println(s\"id=${n} name=${name} k=${n * 3} b=$flag x=$x\")\n" +
+                      "println(s\"p=$p o=$o neg=${-n} dollar=$$\")\n"),
+              "plain\nid=42 name=bob k=126 b=true x=3.14159\np=Point(x: 1, y: 2) o=Some(7) neg=-42 dollar=$\n")
+
+@test("a char hole in a program that prints no other char still has its encoder")
+ipl_only_char()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val c = 'x'\nval t = s\"c=${c}|${'é'}\"\nprintln(t.len)\nprintln(t)\n"),
+              "6\nc=x|é\n")
+
+@test("each conversion under 'f' renders as printf's does")
+ipl_conversions()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val name = \"bob\"\nval n = 42\nval x = 3.14159\n\n" +
+                      "println(f\"${n}%5d|${n}%-5d|${n}%05d|${n}%x|${x}%8.3f|${name}%-6s|${name}%6s|\")\n" +
+                      "println(f\"no spec $n and ${x}%.2f and ${x}%e\")\n"),
+              "   42|42   |00042|2a|   3.142|bob   |   bob|\nno spec 42 and 3.14 and 3.141590e+00\n")
+
+@test("under 's' a specifier after a hole is text")
+ipl_spec_is_text_under_s()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val n = 42\nprintln(s\"${n}%d stays text\")\n"), "42%d stays text\n")
+
+@test("the interpolator is reached by its qualified name")
+ipl_qualified()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val n = 42\nprintln(sysl.s\"q ${n}\")\n"), "q 42\n")
+
+@test("a parameter named as an interpolator does not hide it, being no interpolator")
+ipl_parameter_named_s()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show(s: string) -> string = s\"got $s\"\n\n" +
+                      "count(s: int) -> string = s\"n=${s + 1}\"\n\n" +
+                      "println(show(\"hi\"))\nprintln(count(1))\n" +
+                      "for s in [\"a\", \"b\"]\n    println(s\"[${s}]\")\n"),
+              "got hi\nn=2\n[a]\n[b]\n")
+
+@test("a module 'val' named as an interpolator does not hide it")
+ipl_module_val_named_s()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("val s = 3\n\nprintln(s\"n=${s}\")\n"), "n=3\n")
+
+@test("a local that is an interpolator hides the library's of its name")
+ipl_local_interpolator_wins()
+    if xvr_no_library() then return
+
+    // Under the library's `s` the specifier would be text; the local `s` is `f`, so it is applied.
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    s\"${n}%05d\"\n\nprintln(show(42))\n"),
+              "00042\n")
+
+@test("an outer local interpolator is the prefix past an inner local that is none")
+ipl_nested_scopes()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    if n > 0\n        val s = \"in\"\n\n" +
+                      "        return s\"${n}%05d|${s}\"\n\n    s\"${n}%03d\"\n\n" +
+                      "println(show(42))\nprintln(show(0))\n"),
+              "00042|in\n000\n")
+
+@test("a closure reaches the interpolator outside it past its own binding that is none")
+ipl_closure_past_its_binding()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    val g = (k: int) ->\n" +
+                      "        val s = \"in\"\n\n        s\"${k}%05d|${s}\"\n\n    g(n)\n\n" +
+                      // A parameter of the closure is such a binding too, and one that is not read
+                      // as a prefix captures nothing.
+                      "each(n: int) -> string\n    val s = f\n    val g = (s: int) -> s\"${s}%03d\"\n" +
+                      "    val h = (s: int) -> s + 1\n\n    g(n) + s\"${h(n)}%4d\"\n\n" +
+                      "println(show(42))\nprintln(each(7))\n"),
+              "00042|in\n007   8\n")
+
+@test("a nested function reaches it the same way")
+ipl_nested_function_past_its_binding()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    inner(k: int) -> string\n" +
+                      "        val s = \"in\"\n\n        s\"${k}%05d|${s}\"\n\n    inner(n)\n\n" +
+                      "each(n: int) -> string\n    val s = f\n\n" +
+                      "    inner(s: int) -> string = s\"${s}%03d\"\n\n    inner(n)\n\n" +
+                      "println(show(42))\nprintln(each(7))\n"),
+              "00042|in\n007\n")
+
+@test("a closure and a nested function capture the interpolator past the innermost binding outside them")
+ipl_capture_past_an_outer_binding()
+    if xvr_no_library() then return
+
+    // The innermost `s` around them is a string; the interpolator further out is captured under an
+    // alias, beside the string when the body reads that too.
+    assert_eq(ipl_ran("show(n: int, c: bool) -> string\n    val s = f\n\n    if c\n        val s = \"x\"\n" +
+                      "        val g = () -> s\"${n}%03d|${s}\"\n        val h = () -> s\"${n}%04d\"\n\n" +
+                      "        inner() -> string = s\"${n}%05d|${s}\"\n\n" +
+                      "        return g() + \",\" + h() + \",\" + inner()\n\n    s\"${n}%02d\"\n\n" +
+                      "println(show(7, true))\nprintln(show(7, false))\n"),
+              "007|x,0007,00007|x\n07\n")
+
+@test("the alias reaches through a closure inside a closure, and where nothing outside is one the library's is")
+ipl_capture_alias_neighbours()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show(n: int) -> string\n    val s = f\n\n    if n > 0\n        val s = 1\n" +
+                      "        val g = () -> (() -> s\"${n}%03d+${s}\")()\n\n        return g()\n\n    \"\"\n\n" +
+                      "plain(n: int) -> string\n    val s = \"x\"\n    val g = () -> s\"${n}%03d\"\n\n    g()\n\n" +
+                      "println(show(7))\nprintln(plain(7))\n"),
+              "007+1\n7%03d\n")
+
+@test("a generic body's prefix is the same binding in every instance")
+ipl_generic_body_prefix()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("show[T](x: T) -> string\n    val s = f\n\n    if true\n        val s = 1\n\n" +
+                      "        return s\"${x}%5d|${s}\"\n\n    s\"${x}\"\n\n" +
+                      "println(show(42))\nprintln(show(7u8))\n"),
+              "   42|1\n    7|1\n")
+
+@test("a local named 'sysl' hides neither the library's interpolator nor its qualified name")
+ipl_local_named_sysl()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("plain(sysl: int) -> string = s\"n=${sysl}\"\n\n" +
+                      "qualified(sysl: int) -> string = sysl.s\"q=${sysl}\"\n\n" +
+                      "println(plain(1))\nprintln(qualified(2))\n"),
+              "n=1\nq=2\n")
+
+@test("a local of a name no interpolator has is told as that local")
+ipl_local_no_interpolator()
+    if xvr_no_library() then return
+
+    val said = ipl_ran("show(sql: int) -> string = sql\"got $sql\"\n\nprintln(show(1))\n")
+
+    assert(said.contains("'sql' here is the local 'sql: int' (line 1), not an interpolator"), said)
+
+@test("a prefix nothing names is told as no interpolator")
+ipl_no_such_prefix()
+    if xvr_no_library() then return
+
+    val said = ipl_ran("println(zz\"got ${1}\")\n")
+
+    assert(said.contains("no interpolator 'zz' is in scope"), said)
+
+// `to_string` is `Display`'s, so a struct with none is reached by `debug_string`, which is what a plain
+// hole of it shows; a raw pointer's hole is its address, while `to_string` through it is a member call
+// that reaches the pointee's `Display` (strings.md, "A raw pointer is where a hole and to_string part").
+@test("'to_string' is the string a plain hole makes, for each kind of value with a Display")
+ipl_to_string_is_the_hole()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("struct Point\n    x: int\n    y: int\n\n" +
+                      "struct Tag\n    n: int\n\n" +
+                      "impl Display for Tag\n    display(self, out: *Writer, fmt: FormatSpec)\n" +
+                      "        out.write(\"#\".bytes)\n\n" +
+                      "val n = 42\nval x = 3.5\nval c = 'é'\nval name = \"bob\"\nval p = Point(1, 2)\n" +
+                      "val o: Option[int] = Some(7)\nval t = Tag(1)\nvar q = Tag(3)\nval r = &q\nval small: u8 = 200\n\n" +
+                      "println(n.to_string() + \"|\" + x.to_string() + \"|\" + c.to_string() + \"|\" + " +
+                      "name.to_string() + \"|\" + true.to_string() + \"|\" + small.to_string())\n" +
+                      "println(p.debug_string() + \"|\" + o.to_string() + \"|\" + t.to_string())\n" +
+                      "println(r.to_string() == \"#\" && s\"${r}\".starts_with(\"0x\"))\n" +
+                      "println(n.to_string() == s\"${n}\" && p.debug_string() == s\"${p}\" && " +
+                      "x.to_string() == s\"${x}\" && t.to_string() == s\"${t}\")\n" +
+                      "println((n + 1).to_string().len)\n"),
+              "42|3.5|é|bob|true|200\nPoint(x: 1, y: 2)|Some(7)|#\ntrue\ntrue\n2\n")
+
+@test("a function's type parameter named as an interpolator's type is the parameter")
+ipl_function_parameter_shadows()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("twice[FInterpolator](x: FInterpolator) -> (FInterpolator, FInterpolator) = (x, x)\n\n" +
+                      "println(twice(4).1)\n"),
+              "4\n")
+
+@test("a struct's type parameter named as an interpolator's type is the parameter")
+ipl_struct_parameter_shadows()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("struct Held[SInterpolator]\n    it: SInterpolator\n\n" +
+                      "val h = Held(5)\nprintln(h.it + 1)\n"),
+              "6\n")
+
+// -- an interpolation as a constant ----------------------------------------------------------------
+
+@test("a 'const' string may be an interpolation whose every hole is constant")
+ipl_const_interpolation()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const N = 3\nconst WHO = \"bob\"\nconst T: bool = true\n" +
+                      "const LABEL: string = s\"n=${N} who=$WHO t=$T sum=${N * 2 + 1} c=${'x'}\"\n" +
+                      "const LEN = LABEL.len\n" +
+                      "val room: [LEN]u8 = [0; LEN]\n" +
+                      "@assert(LABEL == \"n=3 who=bob t=true sum=7 c=x\")\n" +
+                      "println(LABEL)\nprintln(room.len)\n"),
+              "n=3 who=bob t=true sum=7 c=x\n28\n")
+
+@test("a 'const' string's length folds, a literal's and an interpolation's alike")
+ipl_const_string_len()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const A: string = \"héllo\"\nconst B: string = s\"${A}!\"\n" +
+                      "const LA = A.len\nconst LB = B.len\n" +
+                      "val x: [LA]u8 = [0; LA]\nval y: [LB]u8 = [0; LB]\n" +
+                      "println(x.len, y.len)\n"),
+              "6 7\n")
+
+@test("a 'const' string may be an 'f' interpolation with specifiers, a counted one among them")
+ipl_const_interpolation_with_specs()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const N = 42\nconst W = 6\nconst X = 3.14159\n" +
+                      "const SHOWN: string = f\"[${N}%05d] [${N}%x] [${X}%.2f] [${N}%${W}d] [${N}%-${W}d]\"\n" +
+                      "println(SHOWN)\n"),
+              "[00042] [2a] [3.14] [    42] [42    ]\n")
+
+@test("an interpolated constant is usable wherever a constant string is: 'if const' and a value argument")
+ipl_const_interpolation_uses()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("const N = 2\nconst NAME: string = s\"item$N\"\n" +
+                      "tag[const S: string]() -> string = S\n" +
+                      "main()\n" +
+                      "    if const NAME == \"item2\" then println(\"folded\") else println(\"not\")\n" +
+                      "    println(tag[NAME]())\n" +
+                      "    println(tag[s\"x${N + 1}\"]())\n"),
+              "folded\nitem2\nx3\n")
+
+@test("an interpolated constant with a hole filled at run time cannot be computed while compiling")
+ipl_const_interpolation_not_constant()
+    if !azb_ready() then return
+
+    val noisy = "noisy() -> int\n    println(\"hi\")\n    3\n\nval k = noisy()\n\n"
+
+    azb_refused(azb_main(noisy + "const L: string = s\"k=${k}\"\n\nmain()\n    println(L)\n"),
+                ["'L' cannot be computed while compiling"])
+    azb_refused(azb_main(noisy + "const F: string = f\"[${k}%05d]\"\n\nmain()\n    println(F)\n"),
+                ["'F' cannot be computed while compiling"])
+    azb_refused(azb_main(noisy + "const W: string = f\"[${7}%${k}d]\"\n\nmain()\n    println(W)\n"),
+                ["'W' cannot be computed while compiling"])
+
+@test("an interpolation over run-time values is still code, in a body and in a module 'val'")
+ipl_runtime_interpolation_neighbours()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran("say(n: int) -> string = s\"n=$n\"\n" +
+                      "counted() -> int\n    println(\"once\")\n    5\n" +
+                      "val at = counted()\nval line = s\"at=$at\"\nval folded = s\"k=${2 + 2}\"\n" +
+                      "main()\n    println(say(4))\n    println(line)\n    println(folded)\n"),
+              "once\nn=4\nat=5\nk=4\n")
