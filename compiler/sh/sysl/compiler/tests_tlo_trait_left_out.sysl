@@ -1,0 +1,534 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A member of an `impl Trait for T` block may leave out what the trait's member already declares**
+// -- a parameter's type, the result, the receiver, the member's own type parameters -- and takes it
+// from the trait (`reference/traits.md § A member may leave out what its trait declares`). The body is
+// read against the trait's signature exactly as if it had been written; a type that IS written is
+// still compared; and leaving a parameter's type out anywhere else is refused, saying where it is
+// allowed. Every refusal of a member's signature quotes the trait's member as declared.
+//
+// Cells: each omission alone and all together; every receiver spelling (`self`, `*self`, `&self`,
+// `&sync self`; `&K self` is the same `ByRef` arm with a count kind, and is left to its own family);
+// a generic trait, a generic member with a closure parameter, a generic `impl[X]`; a default
+// overridden; a supertrait's member; two traits sharing a member's name; `*T`, `&T`, `[]const T`,
+// `Buf[T]`; dispatch through a bound, a `&Trait` and a `*Trait`; the refusals.
+
+private tlo_outcome(text: string) -> (string, bool)
+    val root = make_temp_dir("sysl-tlo").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", "import sysl.buf.{Buf, buf}\n\n" + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), false)
+        Ok(_) -> ()
+
+    val said = capture("/bin/sh", ["-c", s"'$exe' < /dev/null"], "", [], true, 60000)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", false)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), out.status.ok())
+end tlo_outcome
+
+private tlo_can_run() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end tlo_can_run
+
+private tlo_ran(text: string) -> string
+    val out = tlo_outcome(text)
+
+    if !out.1 then return s"it did not exit zero: ${out.0}"
+
+    out.0
+
+private tlo_refused(text: string, part: string)
+    val out = tlo_outcome(text)
+
+    assert(!out.1, s"it built and ran: ${out.0}")
+    assert(out.0.contains(part), out.0)
+
+// -- each thing left out, alone and together --------------------------------------------------------
+
+@test("a parameter's type left out is the trait's")
+tlo_a_parameter_type_left_out()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Pen
+            dot(self, x: u32, s: string) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(self, x, s) -> i64 = i64(x) + i64(s.len)
+        println(A(1).dot(4, "abc"))
+        """), "7\n")
+
+@test("the result left out is the trait's, and the body is read against it")
+tlo_the_result_left_out()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Pen
+            dot(self, x: u32) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(self, x: u32) = 5000000000
+        println(A(1).dot(4))
+        """), "5000000000\n")
+
+@test("the receiver left out is the trait's *self, and the body writes through it")
+tlo_the_receiver_left_out()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Bump
+            bump(*self, k: int)
+        struct A
+            n: int
+        impl Bump for A
+            bump(k: int)
+                self.n += k
+        var a = A(1)
+        a.bump(4)
+        a.bump(5)
+        println(a.n)
+        """), "10\n")
+
+@test("everything left out at once: receiver, every parameter's type and the result")
+tlo_everything_left_out()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Pen
+            dot(*self, x: u32, s: string) -> i64
+        struct Adapter
+            root: usize
+        impl Pen for Adapter
+            dot(x, s) = i64(x) + 1
+        var a = Adapter(1)
+        val p: *Pen = &a
+        println(a.dot(4, "s"), p.dot(9, "t"))
+        """), "5 10\n")
+
+// -- every receiver -------------------------------------------------------------------------------
+
+@test("a member with no receiver takes the trait's self, a value")
+tlo_no_receiver_takes_self()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Area
+            area(self, k: int) -> int
+        struct Sq
+            s: int
+        impl Area for Sq
+            area(k) = self.s * self.s * k
+        val q = Sq(3)
+        val o: &Area = Sq(2)
+        println(q.area(2), o.area(1))
+        """), "18 4\n")
+
+@test("a member with no receiver, or a bare self, takes the trait's &self")
+tlo_no_receiver_and_bare_self_take_ref()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait View
+            area(&self) -> int
+            name(&self, n: int) -> int
+        struct A
+            n: int
+        impl View for A
+            area(self) = self.n
+            name(n) = self.n + n
+        val v: &A = A(7)
+        val o: &View = v
+        println(v.area(), o.area(), o.name(1))
+        """), "7 7 8\n")
+
+@test("a bare self takes the trait's &sync self")
+tlo_bare_self_takes_sync_ref()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Shared
+            get(&sync self) -> int
+        struct A
+            n: int
+        impl Shared for A
+            get(self) = self.n
+        val v: &sync A = A(4)
+        println(v.get())
+        """), "4\n")
+
+@test("a bare self against the trait's *self still takes a copy, so a val is accepted")
+tlo_bare_self_against_star_self_is_a_copy()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Bump
+            bump(*self, k: int)
+        struct Tally
+            b: Buf[int]
+        impl Bump for Tally
+            bump(self, k) = self.b.push(k)
+        val t = Tally(buf())
+        t.bump(1)
+        t.bump(2)
+        println(t.b.len())
+        """), "2\n")
+
+@test("an associated function leaves its parameters' types and result to the trait")
+tlo_an_associated_function()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Make
+            make(n: int) -> Self
+        struct A
+            n: int
+        impl Make for A
+            make(n) = A(n * 2)
+        println(A.make(4).n)
+        """), "8\n")
+
+// -- generics ---------------------------------------------------------------------------------------
+
+@test("a generic trait's parameter left out is the argument the block wrote, through a bound too")
+tlo_a_generic_trait()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Conv[T]
+            conv(self, x: T) -> T
+        struct A
+            n: int
+        impl Conv[int] for A
+            conv(x) = x + self.n
+        go[C: Conv[int]](c: C) -> int = c.conv(1)
+        println(A(5).conv(2), go(A(5)))
+        """), "7 6\n")
+
+@test("a generic member takes its type parameters, and a closure parameter, from the trait")
+tlo_a_generic_member_with_a_closure()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Mapper
+            map[U](self, x: U, f: &Fn(U) -> U) -> U
+        struct A
+            n: int
+        impl Mapper for A
+            map(x, f) = f(x)
+        val a = A(5)
+        println(a.map(3, (y: int) -> y * 10), a.map("s", (s: string) -> s + "!"))
+        """), "30 s!\n")
+
+@test("a generic member that renames its type parameters and leaves a type naming them out is refused")
+tlo_a_renamed_type_parameter_is_refused()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Mapper
+            map[U](self, x: U) -> U
+        struct A
+            n: int
+        impl Mapper for A
+            map[V](x) = x
+        println(A(1).map(2))
+        """, "parameter 'x' of method 'map' leaves its type to trait 'Mapper', which names the " +
+             "member's own type parameters under other names than this member gives them")
+
+@test("a generic block, impl[X] Conv[X] for Box[X], takes the trait's parameter per instantiation")
+tlo_a_generic_block()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Conv[T]
+            conv(self, x: T) -> T
+        struct Box[T]
+            v: T
+        impl[X] Conv[X] for Box[X]
+            conv(x) = x
+        println(Box(3).conv(6), Box("q").conv("w"))
+        """), "6 w\n")
+
+// -- defaults, supertraits, two traits of one name ----------------------------------------------------
+
+@test("a default replaced with its result and receiver left out")
+tlo_a_default_overridden()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Policy
+            retries(self) -> int = 3
+            scaled(self, k: int) -> int = k
+        struct A
+            n: int
+        struct B
+            n: int
+        impl Policy for A
+            override retries() = self.n
+            override scaled(k) = k * self.n
+        impl Policy for B
+        println(A(5).retries(), A(5).scaled(2), B(5).retries(), B(5).scaled(2))
+        """), "5 10 3 2\n")
+
+@test("a supertrait's member and the subtrait's both leave their types out")
+tlo_a_supertrait()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Base
+            label(self, k: int) -> string
+        trait Derived: Base
+            twice(self, n: int) -> int
+        struct A
+            n: int
+        impl Base for A
+            label(k) = "a" + k.to_string()
+        impl Derived for A
+            twice(n) = n * 2
+        show[D: Derived](d: D) -> string = d.label(d.twice(2))
+        println(show(A(1)))
+        """), "a4\n")
+
+@test("two traits declaring one member name: each member takes its own trait's types")
+tlo_two_traits_one_name()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Wide
+            dot(self, x: u32) -> int
+        trait Narrow
+            dot(self, x: string) -> int
+        struct A
+            n: int
+        impl Wide for A
+            dot(x) = int(x) + 100
+        impl Narrow for A
+            dot(x) = int(x.len) + 200
+        val a = A(1)
+        println(a.dot(1u32), a.dot("xy"))
+        """), "101 202\n")
+
+@test("a trait still declares a member name once, so a member left untyped can match only one")
+tlo_one_name_per_trait()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Pen
+            dot(self, x: u32) -> i64
+            dot(self, x: string) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(x) = 1
+        """, "trait 'Pen' already declares a member named 'dot'")
+
+// -- the shapes of a parameter -------------------------------------------------------------------------
+
+@test("*T, &T, []const T and Buf[T] parameters left out, and a *self member's write")
+tlo_parameter_shapes()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Shapes
+            ptr(self, p: *int) -> int
+            sl(self, s: []const int) -> int
+            bf(self, b: Buf[int]) -> int
+            rf(self, r: &Cell) -> int
+            tot(*self, k: int)
+        struct Cell
+            v: int
+        struct A
+            n: int
+        impl Shapes for A
+            ptr(p) = *p + 1
+            sl(s) = int(s.len) + s[0]
+            bf(b) = int(b.len()) + b[0]
+            rf(r) = r.v
+            tot(k)
+                self.n += k
+        var a = A(5)
+        var i = 7
+        var b: Buf[int] = buf()
+        b.push(9)
+        val arr = [4, 5]
+        println(a.ptr(&i), a.sl(arr), a.bf(b), a.rf(Cell(8)))
+        a.tot(10)
+        println(a.n)
+        """), "8 6 10 8\n15\n")
+
+// -- avin's probes, written the way its generator writes them ------------------------------------------
+
+@test("avin's probe: a View and a Pen adapter, every type left to the trait")
+tlo_avin_probe_one()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait View
+            area(&self) -> int
+        trait Pen
+            dot(*self, x: int) -> int
+        struct Adapter
+            root: usize
+        impl View for Adapter
+            area() = 7
+        impl Pen for Adapter
+            dot(x) = x + 1
+        unwrap_ref(v: &View) -> usize =
+            if v.as[Adapter]() is Some(a) then a.root else 0
+        val a: &View = Adapter(42)
+        var ad = Adapter(9)
+        val p: *Pen = &ad
+        println(a.area(), unwrap_ref(a), p.dot(1))
+        """), "7 42 2\n")
+
+@test("avin's second probe: four parameters of four shapes and a &self property-like member")
+tlo_avin_probe_two()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Pen
+            dot(*self, x: u32, s: string, b: *Buf[i64], q: &Buf[u8]) -> i64
+            size(&self) -> usize
+        struct Adapter
+            root: usize
+        impl Pen for Adapter
+            dot(x, s, b, q) = i64(x) + i64(s.len) + i64(b.len()) + i64(q.len()) + i64(self.root)
+            size(self) = self.root + 1
+        var a: &Adapter = Adapter(10)
+        var b: Buf[i64] = buf()
+        b.push(1)
+        var q: Buf[u8] = buf()
+        q.push(2)
+        q.push(3)
+        val r: &Pen = a
+        println(a.dot(4, "abc", &b, q), a.size(), r.dot(5, "ab", &b, q), r.size())
+        """), "20 11 20 11\n")
+
+@test("avin's third probe: a member called through a *Pen, its types the trait's")
+tlo_avin_probe_three()
+    if !tlo_can_run() then return
+
+    assert_eq(tlo_ran(raw"""
+        trait Pen
+            dot(*self, x: u32, s: string) -> i64
+        struct Adapter
+            root: usize
+        impl Pen for Adapter
+            dot(x, s) = i64(x) * 10 + i64(s.len)
+        var a = Adapter(1)
+        val p: *Pen = &a
+        println(p.dot(4u32, "s"))
+        """), "41\n")
+
+// -- refusals --------------------------------------------------------------------------------------
+
+@test("a written parameter type that disagrees is refused, quoting the trait's member")
+tlo_a_written_type_that_disagrees()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Pen
+            dot(*self, x: u32, s: string) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(x: int, s) = 1
+        """, "parameter 'x' of method 'dot' is int, but trait 'Pen' declares uint, in " +
+             "'dot(*self, x: u32, s: string) -> i64'")
+
+@test("a written result that disagrees is refused, quoting the trait's member")
+tlo_a_written_result_that_disagrees()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Pen
+            dot(*self, x: u32, s: string) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(x, s) -> int = 1
+        """, "method 'dot' returns int, but trait 'Pen' declares long, in " +
+             "'dot(*self, x: u32, s: string) -> i64'")
+
+@test("a wrong parameter count is refused, quoting the trait's member")
+tlo_a_wrong_count()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Pen
+            dot(*self, x: u32, s: string) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(x) = 1
+        """, "method 'dot' of 'impl Pen for A' takes 1 parameter, but the trait declares 2, in " +
+             "'dot(*self, x: u32, s: string) -> i64'")
+
+@test("a written receiver that differs is refused, quoting the trait's member")
+tlo_a_written_receiver_that_differs()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Show
+            show(self, k: int)
+        struct P
+            v: int
+        impl Show for P
+            show(*self, k) = println(self.v)
+        """, "method 'show' of 'impl Show for P' takes a different receiver than the trait " +
+             "declares, in 'show(self, k: int)'")
+
+@test("a member the trait does not declare cannot leave its types out")
+tlo_a_member_the_trait_lacks()
+    if !tlo_can_run() then return
+
+    tlo_refused(raw"""
+        trait Pen
+            dot(self, x: u32) -> i64
+        struct A
+            n: int
+        impl Pen for A
+            dot(x) = 1
+            other(y) = 2
+        """, "trait 'Pen' declares no associated function 'other', so this 'impl' cannot define it")
+
+private val tlo_where ="':' expected — a parameter's type may be left out only in a member of an " +
+                    "'impl Trait for Type' block"
+
+@test("a free function's parameter cannot leave its type out, and the refusal says where it can")
+tlo_a_free_function_is_refused()
+    if !tlo_can_run() then return
+
+    tlo_refused("f(x) -> int = 1\n\nprintln(f(2))\n", tlo_where)
+    tlo_refused("f(x: int, y) -> int = 1\n\nprintln(f(2, 3))\n", tlo_where)
+
+@test("an inherent method, a type's own member and a trait's declaration cannot leave a type out")
+tlo_other_members_are_refused()
+    if !tlo_can_run() then return
+
+    tlo_refused("struct A\n    n: int\n\nimpl A\n    f(self, x) -> int = 1\n", tlo_where)
+    tlo_refused("struct A\n    n: int\n\n    f(self, x) -> int = 1\n", tlo_where)
+    tlo_refused("trait T\n    f(self, x) -> int\n", tlo_where)

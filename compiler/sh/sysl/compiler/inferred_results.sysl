@@ -79,9 +79,22 @@ struct ResultSites
     // of that kind under way.
     instances: &Table[Type]
     instance_reading: Buf[string]
+    // The type each parameter an `impl` member left untyped takes from the trait, by the key its slot
+    // names (`left_out_type_ref`), in the block's own terms.
+    left_out: &Table[Type]
 end ResultSites
 
-result_sites() -> &ResultSites = ResultSites(false, table(), buf(), table(), table(), "", table(), buf())
+result_sites() -> &ResultSites = ResultSites(false, table(), buf(), table(), table(), "", table(), buf(),
+                                             table())
+
+// A parameter left untyped, given the trait's type at its position: its slot is pointed at the entry,
+// which every copy of the declaration shares.
+hold_left_out_param(a: &Analysis, slot: &ResultSlot, member_key: string, at: usize, ty: Type)
+    val key = s"$LeftOutSite:$member_key:$at:${a.results.left_out.len()}"
+
+    a.results.left_out.put(key, ty)
+    slot.site = key
+end hold_left_out_param
 
 // A declaration filed: its slot is pointed at it, and it waits to be asked -- or, where the result is
 // settled already (`held`), it is that.
@@ -115,6 +128,14 @@ hold_trait_result(a: &Analysis, member_key: string, ty: Type)
 
 // What a result left to the body comes to, in the terms of the reading that asks.
 inferred_result(a: &Analysis, slot: &ResultSlot, subst: Buf[Binding]) -> Type
+    // A parameter the trait has not given a type to yet -- one no member of the trait matched, which
+    // the block has been told about -- has none.
+    if slot.site.starts_with(LeftOutSite)
+        val held = a.results.left_out.get(slot.site)
+
+        return if held.is_some() then subst_params(a, held.unwrap(), subst) else Unknown
+    end if
+
     val found = a.results.sites.get(slot.site)
 
     if found.is_none() then return Unknown

@@ -60,6 +60,96 @@ check_conformance(a: &Analysis, scope: Scope, span: Span, tr: TraitDecl, block: 
     inherited
 end check_conformance
 
+// **A member of an `impl` block takes from the trait's member what it leaves out** -- the receiver
+// and the type parameters here, the parameters' types and the result where the block is checked
+// (`check_signature`). It is the trait's member supplied, so what the trait already says need not be
+// said again:
+//
+// - written with no receiver, it takes the trait's, whichever the trait declares;
+// - written with a bare `self` where the trait declares a reference (`&self`, `&sync self`,
+//   `&K self`), it takes that reference. Against a `*self` a bare `self` keeps its own meaning, a
+//   copy where the trait asks for an address, which an implementation may always ask for instead;
+// - written with no type parameters where the trait's member declares some, it takes them, with
+//   their bounds, so a parameter type left out may name them.
+//
+// A property, a setter and a member the trait does not declare are left as written.
+taken_from_trait(tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
+    var out: Buf[MethodDecl] = buf()
+
+    for m in members
+        val found = trait_method(tr, m.name)
+
+        if found.is_none() || m.is_property || found.unwrap().is_property || is_setter_name(m.name)
+            out.push(m)
+            continue
+        end if
+
+        val tm = found.unwrap()
+        var taken = m
+
+        if tm.receiver.is_some()
+            if m.receiver.is_none() then taken.receiver = tm.receiver
+            else if is_by_value(m.receiver) && is_by_ref(tm.receiver) then taken.receiver = tm.receiver
+        end if
+
+        if m.tparams.is_empty() && !tm.tparams.is_empty()
+            taken.tparams = tm.tparams
+            taken.bounds = tm.bounds
+            taken.tvalues = tm.tvalues
+            taken.tpacks = tm.tpacks
+            taken.tdefaults = tm.tdefaults
+        end if
+
+        // **A parameter whose type names the member's own type parameters takes the type as the
+        // trait wrote it**, since a call reads the written type to tell what those parameters are --
+        // `map(x, f)` against `map[U](self, x: U, f: &Fn(U) -> U)` is called `a.map(3, (y: int) -> y)`.
+        // The names it holds are the ones the block's member now has, and `check_signature` still
+        // compares it with the trait's, so a name meaning something else in the block's file is told.
+        if same_names(taken.tparams, tm.tparams) && taken.params.len() == tm.params.len()
+            var ps: Buf[Param] = buf()
+
+            for i in 0..<taken.params.len()
+                val q = taken.params[i]
+
+                if is_left_out_type(q.typ) && ref_mentions(tm.params[i].typ, tm.tparams) then
+                    ps.push(Param(q.span, q.name, tm.params[i].typ, q.vis, q.default, tm.params[i].by_name,
+                                  tm.params[i].rest))
+                else
+                    ps.push(q)
+
+            taken.params = ps
+        end if
+
+        out.push(taken)
+
+    out
+end taken_from_trait
+
+private same_names(x: Buf[string], y: Buf[string]) -> bool
+    if x.len() != y.len() then return false
+
+    for i in 0..<x.len()
+        if x[i] != y[i] then return false
+
+    true
+end same_names
+
+private is_by_value(r: Option[RecvMode]) -> bool = r match
+    Some(ByValue) -> true
+    _ -> false
+
+private is_by_ref(r: Option[RecvMode]) -> bool = r match
+    Some(ByRef(_, _)) -> true
+    _ -> false
+
+// The trait's member as it was declared, which a refusal quotes so the reader sees the whole promise
+// the block failed to keep.
+private declared_text(tm: MethodDecl) -> string
+    if is_setter_name(tm.name) then return s"set ${source_member_name(tm.name)}"
+
+    doc_method(tm)
+end declared_text
+
 private written_method(block: ImplDecl, name: string) -> Option[MethodDecl]
     for item in block.methods
         if item.name == name then return Some(item)
@@ -220,22 +310,27 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
         return
     end if
 
+    // **Every refusal of a signature quotes the trait's member as it was declared**: the one type or
+    // count named is part of a promise, and the reader fixing the member needs the whole of it.
+    val declared = s", in '${declared_text(tm)}'"
+
     if !same_receiver(tm.receiver, im.receiver) then
         a.fault(impl_scope, at, s"method '$name' of 'impl $trait_name for $for_type' takes a " +
-                "different receiver than the trait declares")
+                s"different receiver than the trait declares$declared")
 
     // A member of an `impl` is the trait's member supplied, so its shape is the trait's -- including
     // how many types of its own it is generic over.
     if tm.tparams.len() != im.tparams.len()
         a.fault(impl_scope, at, s"${member_kind(im)} '$name' of 'impl $trait_name for " +
                 s"$for_type' declares ${quantity(im.tparams.len(), "type parameter")}, but trait " +
-                s"'$trait_name' declares ${tm.tparams.len()}")
+                s"'$trait_name' declares ${tm.tparams.len()}$declared")
         return
     end if
 
     if tm.params.len() != im.params.len()
         a.fault(impl_scope, at, s"method '$name' of 'impl $trait_name for $for_type' takes " +
-                s"${quantity(im.params.len(), "parameter")}, but the trait declares ${tm.params.len()}")
+                s"${quantity(im.params.len(), "parameter")}, but the trait declares " +
+                s"${tm.params.len()}$declared")
         return
     end if
 
@@ -244,11 +339,14 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
     if tm.variadic != im.variadic then
         a.fault(impl_scope, at, s"method '$name' of 'impl $trait_name for $for_type' " +
                 s"${if im.variadic then "takes" else "does not take"} a '...', but trait " +
-                s"'$trait_name' declares ${if tm.variadic then "one" else "none"}")
+                s"'$trait_name' declares ${if tm.variadic then "one" else "none"}$declared")
 
     val stand = abstract_subst(a, trait_scope, tm.tparams, tm.bounds, tm.tvalues, tm.tpacks, outer)
     var trait_own = stand
     var impl_own = joined_bindings(outer, renamed_stand_ins(tm.tparams, im.tparams, stand))
+    // The trait's own type parameters under the names the block's member gave them, which is what a
+    // type taken from the trait is held in: each reading of the member binds those names.
+    val to_impl_names = impl_spelled(tm.tparams, im.tparams, stand)
 
     // The two signatures were written in two files -- the trait's and the block's -- so each side is
     // resolved where it was written, under that file's module and its imports.
@@ -258,13 +356,33 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
     // trait's type would be a second complaint about the first one.
     for i in 0..<tm.params.len()
         val want = resolve_type(a, trait_scope, tm.params[i].typ, trait_own)
+        val left_out = left_out_slot(im.params[i].typ)
+
+        // **A parameter written with no type takes the trait's**, resolved where the trait wrote it:
+        // there is nothing to compare, and the body is read against exactly what a written type
+        // would have given it.
+        // A call reads such a type as written to tell what the member's type parameters are, and the
+        // trait wrote it in names the block's member renamed (`taken_from_trait`).
+        if left_out.is_some() && ref_mentions(tm.params[i].typ, tm.tparams)
+            a.fault(impl_scope, at, s"parameter '${im.params[i].name}' of method '$name' leaves its " +
+                    s"type to trait '$trait_name', which names the member's own type parameters " +
+                    "under other names than this member gives them — leave the member's type " +
+                    s"parameters out too, so it takes the trait's, or write the type$declared")
+            continue
+        end if
+
+        if left_out.is_some()
+            hold_left_out_param(a, left_out.unwrap(), held_key, i, subst_params(a, want, to_impl_names))
+            continue
+        end if
+
         val got = restated(a, () -> resolve_type(a, impl_scope, im.params[i].typ, impl_own))
 
         if mentions_unknown(want) || mentions_unknown(got) then continue
 
         if !type_eq(want, got) then
             a.fault(impl_scope, at, s"parameter '${im.params[i].name}' of method '$name' is " +
-                    s"${type_show(got)}, but trait '$trait_name' declares ${type_show(want)}")
+                    s"${type_show(got)}, but trait '$trait_name' declares ${type_show(want)}$declared")
 
     var want = Unit
     var got = Unit
@@ -279,7 +397,7 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
     if is_inferred_result(im.ret_type)
         val held = if im.marks.is_async() then task_result(want).unwrap_or(want) else want
 
-        hold_trait_result(a, held_key, held)
+        hold_trait_result(a, held_key, subst_params(a, held, to_impl_names))
         return
     end if
 
@@ -289,8 +407,23 @@ check_signature(a: &Analysis, at: Span, for_type: string, trait_name: string, tm
 
     if !mentions_unknown(want) && !mentions_unknown(got) && !type_eq(want, got) then
         a.fault(impl_scope, at, s"method '$name' returns ${type_show(got)}, but trait " +
-                s"'$trait_name' declares ${type_show(want)}")
+                s"'$trait_name' declares ${type_show(want)}$declared")
 end check_signature
+
+// Each of the trait member's own type parameters bound to a stand-in under the name the block's member
+// gave it at the same position, carrying the trait's bounds -- the reverse of `renamed_stand_ins`.
+private impl_spelled(from: Buf[string], to: Buf[string], stand: Buf[Binding]) -> Buf[Binding]
+    var out: Buf[Binding] = buf()
+
+    for i in 0..<from.len()
+        if i >= to.len() || from[i] == to[i] then continue
+
+        bound_type(stand, from[i]) match
+            Some(Abstract(_, bounds)) -> out.push(Binding(from[i], Abstract(to[i], bounds)))
+            _ -> ()
+
+    out
+end impl_spelled
 
 same_receiver(x: Option[RecvMode], y: Option[RecvMode]) -> bool
     if x.is_none() then return y.is_none()

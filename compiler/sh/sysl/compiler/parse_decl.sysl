@@ -85,9 +85,24 @@ end parse_binding_name
 // One parameter of a declaration, or a struct's field. **A field is storage and not a call**, so it
 // takes neither form a call site gives meaning to -- a `...T` tail or a by-name `-> T` -- and either
 // is refused by the type it is read as.
-parse_param(p: *Parser, what: string, field: bool = false) -> Param
+parse_param(p: *Parser, what: string, field: bool = false, left_out: bool = false) -> Param
     val start = p.here()
     val name = parse_param_name(p, what)
+
+    // **A member of an `impl Trait for T` block may leave a parameter's type out**: the trait's
+    // member declares it, and the block takes it from there (`conformance.sysl`). Anywhere else the
+    // type is the only place it can come from, so the `:` is owed -- and the refusal says where it
+    // is not.
+    if !field && !p.at_kw(":") && (p.at_kw(",") || p.at_kw(")"))
+        val at = start.to(p.just_taken())
+
+        if !left_out then
+            p.fault(p.here(), "':' expected — a parameter's type may be left out only in a member " +
+                    "of an 'impl Trait for Type' block, which takes it from the member the trait " +
+                    "declares; here it is written, as 'name: Type'")
+
+        return Param(at, name, left_out_type_ref(at), Public, None, false, false)
+    end if
 
     p.expect_kw(":")
 
@@ -135,8 +150,8 @@ end parse_param
 //
 // A parameter that collects the rest of the call declares none: a call that leaves it out gets the
 // empty slice, which is what "the rest" means when there is none.
-parse_func_param(p: *Parser) -> Param
-    var param = parse_param(p, "a parameter's name or a field's")
+parse_func_param(p: *Parser, left_out: bool = false) -> Param
+    var param = parse_param(p, "a parameter's name or a field's", false, left_out)
 
     if p.accept_kw("=")
         if param.rest
@@ -171,7 +186,7 @@ end parse_field_default
 // The positions of the parameters written `const` -- fixed from a constant argument at each call
 // (`reference/generics.md § A parameter fixed by its argument`) -- go to `consts`; the parameters
 // themselves stay in `out`, where the declaration that allows them takes them out.
-parse_param_list(p: *Parser, out: *Buf[Param], consts: *Buf[usize]) -> bool
+parse_param_list(p: *Parser, out: *Buf[Param], consts: *Buf[usize], left_out: bool = false) -> bool
     if p.at_kw(")") then return false
     if p.accept_kw("...") then return true
 
@@ -183,7 +198,7 @@ parse_param_list(p: *Parser, out: *Buf[Param], consts: *Buf[usize]) -> bool
     loop
         if p.accept_kw("const") then consts.push(out.len())
 
-        out.push(parse_func_param(p))
+        out.push(parse_func_param(p, left_out))
 
         if !p.accept_kw(",") then break
         if p.at_kw(")") then break
