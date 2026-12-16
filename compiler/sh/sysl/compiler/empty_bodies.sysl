@@ -10,20 +10,24 @@ import sysl.container.{Set, set}
 // removes them at every level, from the tree rather than by name.
 //
 // A direct call of one is its arguments evaluated for their effects and nothing else
-// (`emit_expr.sysl`'s `gen_call`). The definition is still built, and a program drops it once the
-// finished module names it nowhere (`unnamed_empty_bodies`): a table slot, a test's runner, a hook the
-// compiler calls by symbol all still name it, and keep it.
+// (`emit_expr.sysl`'s `gen_call`). The definition is still built, and is dropped once the finished
+// module names it nowhere (`droppable_symbols`): a table slot, a test's runner, a hook the compiler
+// calls by symbol all still name it, and keep it. A program drops every such body, a precompiled one's
+// declaration included. A library half drops only the ones nothing outside it can name -- file-private,
+// or `private[m]` for one of its own modules, and their instances -- so what it advertises is still
+// every public body; a program that needs one it left out builds its own, whose calls it leaves out too.
+//
+// **A precompiled body is judged from its source like any other**: the artifact was compiled from that
+// same source, so a call the program leaves out is one the artifact's body would have done nothing in.
 //
 // Not one of them, whatever its body:
 // - one whose symbol is a promise beyond its body: `@export` (a strong definition may replace a weak
 //   one at the link), a calling convention, a section;
-// - `@inline(never)`, which asks for the call to be there;
+// - `@noinline`, which asks for the call to be there;
 // - `@track_caller`, `async`, `@abandons`, variadic: each makes a call more than its body;
 // - one with a contract or a measure, which the call or the entry checks;
 // - one whose address is taken, whose symbol is the function's identity (`&f == &f`);
-// - one that owns a parameter, whose entry is where the count is handed over;
-// - a precompiled one: its definition is the artifact's, and what the artifact's body does is the
-//   artifact's to say.
+// - one that owns a parameter, whose entry is where the count is handed over.
 //
 // **A body that only calls such bodies is one too**, with arguments that only read: the set grows
 // until a round adds nothing.
@@ -35,7 +39,7 @@ find_empty_bodies(e: *Emit, p: TProgram) -> Set[string]
         val f = p.funcs[i]
 
         if callable_as_nothing(f) && !e.address_taken.has(f.name) && !e.owning_funcs.has(f.name) &&
-           !e.asyncs.has(f.name) && !holds_string(p.precompiled, f.name) then candidates.push(i)
+           !e.asyncs.has(f.name) then candidates.push(i)
 
     var grew = true
 
@@ -105,19 +109,49 @@ private all_reads(args: Buf[TExpr]) -> bool
     true
 end all_reads
 
-// The symbols an empty body may be defined under: its own and, where it was split, its body's behind a
-// borrowing entry (`owned_params.sysl`).
-empty_body_symbols(e: *Emit) -> Buf[string]
+// The symbols of the empty bodies this module may leave out where nothing names them: every one in a
+// program, and in a library half the ones nothing outside the half can name, and the declarations of
+// the ones another object defines. Each is its own symbol
+// and, where it was split, its body's behind a borrowing entry (`owned_params.sysl`).
+droppable_symbols(e: *Emit, p: TProgram) -> Buf[string]
     var out: Buf[string] = buf()
 
-    for name in e.empty_bodies
-        val symbol = symbol_of(e, name)
+    for f in p.funcs
+        if !e.empty_bodies.has(f.name) then continue
+        if !p.entry_point && !holds_string(p.precompiled, f.name) && !sealed_in_half(f, p.own_modules) then continue
+
+        val symbol = symbol_of(e, f.name)
 
         out.push(symbol)
         out.push(owned_symbol(symbol))
 
     out
-end empty_body_symbols
+end droppable_symbols
+
+// Whether nothing outside a library half whose modules are `own` can name `f`: it is file-private, or
+// `private[m]` where `m` is one of the half's own modules. `m` is a simple name, the last part of a
+// module enclosing the one that declared `f`.
+sealed_in_half(f: TFunc, own: Buf[string]) -> bool
+    if f.internal then return true
+
+    f.scoped_to match
+        None -> false
+        Some(m) -> holds_string(own, enclosing_module(f.declared_in, m))
+end sealed_in_half
+
+// The module enclosing (or equal to) `inner` whose last part is `simple`, or "" where none is.
+private enclosing_module(inner: string, simple: string) -> string
+    var end_at = inner.bytes.len
+
+    loop
+        val head = inner[0..<end_at]
+        val from = head.last_index_of(".").map((i) -> i + 1).unwrap_or(0)
+
+        if head[from..<head.bytes.len] == simple then return head
+        if from == 0 then return ""
+
+        end_at = from - 1
+end enclosing_module
 
 // The ones of `symbols` that `named` does not hold: the empty bodies a program leaves out.
 unnamed_symbols(symbols: Buf[string], named: Set[string]) -> Set[string]
@@ -140,3 +174,15 @@ without_funcs(funcs: Buf[IrFunc], gone: Set[string]) -> Buf[IrFunc]
 
     out
 end without_funcs
+
+// `sigs` without the ones `gone` names: the declarations of another object's bodies left uncalled.
+without_sigs(sigs: Buf[IrFuncSig], gone: Set[string]) -> Buf[IrFuncSig]
+    if gone.is_empty() then return sigs
+
+    var out: Buf[IrFuncSig] = buf()
+
+    for s in sigs
+        if !gone.has(s.name) then out.push(s)
+
+    out
+end without_sigs
