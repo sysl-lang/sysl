@@ -4386,20 +4386,25 @@ nothing is let go of for it until one is put there. Its storage is the frame's, 
   copy through `&out`. An assignment to an empty slot of a counted type lets go of nothing; a later
   one lets go of what the first put there. A `Drop` value put in is dropped once, when the local goes,
   and one never put in is never dropped.
-- **Its first mention writes it.** Read in the order the body is written, the first thing done with
-  the name must be a write — an assignment, `&out`, a `ref` to it — and a read before one is refused;
-  so is a write whose own value reads it (`out = out + 1`, `out += 1`) and a closure capturing it. A
-  write on one arm of an `if` followed by a read after it is the caller's to get right, as a slot
-  past a buffer's live run is.
-- **An empty array is written element by element, and is written once every element is.** An
-  assignment to one element does not settle it; what does is the statements of its own block
-  assigning elements at constant indices that between them cover every one (`out[0] = a`, `out[1] =
-  b`), or a counted loop there, `for i in 0..<out.len`, one of whose own statements assigns `out[i]`
-  — or is itself such a loop over `out[i]`, for an array of arrays — and that holds no `break` or
-  `continue`. Until then any read of it is refused, a read inside the fill included. Its `.len` is its
-  type's and reads nothing. A fill left early by `?` or `return` leaves the rest as the slot did, so
-  the elements written are let go of once and the others not at all. An element's address
-  (`slot_put(&out[0], v)`) is a write the program vouches for, as the local's own address is.
+- **Every part of it is placed on every path before it is read.** The compiler follows each field,
+  and each element at a constant index, through every branch (`if`, `match`, `&&` and `||`), every
+  loop (whose body may run no times, or be left by `break` or `continue` before its write), every
+  `return`, `?` and `defer`. A read of a part that is not placed on some path to it is refused,
+  naming the field, and the refusal points at the whole place read (`p.y`, `out[2]`). A write whose
+  own value reads the local (`out = out + 1`, `out += 1`) reads it first. What places a part is an
+  assignment to it, `slot_put(&part, v)`, `slot_vouch(&part)`, and a write through a `ref` to it;
+  `slot_take(&part)` leaves it empty again.
+- **Handing the storage on reads it.** An address (`&out`, `&out.part`), a `*self` member called on
+  it, a closure capturing it and a slice of it all give code the compiler does not follow the means
+  to read the storage, so the whole of the part handed on must be placed first — or vouched for. An
+  address whose index is no constant names no element, so it hands on the whole array.
+- **An empty array is placed element by element.** Constant indexes place their own element
+  (`out[0] = a`, `out[1] = b`), and a counted loop `for i in 0..<out.len` places the elements when
+  one of its own statements assigns `out[i]` — or is itself such a loop over `out[i]`, for an array
+  of arrays — and it holds no `break` or `continue`. A write at an index that is no constant places
+  no element. Its `.len` is its type's and reads nothing. A fill left early by `?` or `return`
+  leaves the rest as the slot did, so the elements written are let go of once and the others not at
+  all.
 - **It stands only as a `var`'s initial value**, with the type on the declaration or in
   `slot_empty[T]()`: a `val`, an argument, an assignment's value or a `var` with no type is refused.
 
@@ -4488,6 +4493,93 @@ with no zero value as they copy any other, and `sysl.codec` decodes an array of 
 time into one. **A `var out: T` with no initial value at such a `T` is
 refused at the call that chose the type**, naming the instance and the declaration's line, since the
 line in the generic's body is the same for every instance and may be the library's.
+
+```sysl
+struct P
+    x: int
+    y: int
+
+f(c: bool) -> int
+    var p: P = slot_empty()
+
+    p.x = 1
+    if c then p.y = 2
+    p.y
+```
+
+```error
+field 'y' is read before anything was placed in it — the slot holding it was made empty, and this part of it was never written
+```
+
+```sysl
+struct P
+    x: int
+    y: int
+
+    get(*self) -> int = self.y
+
+f() -> int
+    var p: P = slot_empty()
+
+    p.x = 1
+    p.get()
+```
+
+```error
+this hands its storage on, to code that may read it; place it first, or say 'slot_vouch(&…)' where the program answers for it
+```
+
+```sysl
+f() -> usize
+    var out: int = slot_empty()
+
+    usize(&out) % 8
+```
+
+```error
+'out' is an empty slot, read here before anything was written to it — this hands its storage on, to code that may read it; place it first, or say 'slot_vouch(&…)' where the program answers for it
+```
+
+**`slot_vouch(&part)`** is the program's word that it fills a part as it runs, in a way the compiler
+cannot follow — through a pointer handed to a function, a copy made a word at a time. It places the
+part for the check and **emits no code**, so it is a promise: a read of what was in fact never
+written is the program's fault, and evaluation while compiling still refuses it. It takes the address
+of an empty local or of a part of one named by fields and constant indexes, and nothing else.
+
+```sysl
+struct P
+    x: int
+    y: int
+
+fill(p: *int, v: int)
+    *p = v
+
+make() -> P
+    var out: P = slot_empty()
+
+    out.x = 1
+    slot_vouch(&out.y)
+    fill(&out.y, 7)
+    out
+
+println(make().y)
+```
+
+```output
+7
+```
+
+```sysl
+f() -> int
+    var n = 0
+
+    slot_vouch(&n)
+    n
+```
+
+```error
+'slot_vouch' speaks for a part of a local declared 'var name: T = slot_empty()', written as its address — '&name', '&name.field', '&name[0]' — with every index a constant
+```
 
 ### A counted reference given up as a pointer
 

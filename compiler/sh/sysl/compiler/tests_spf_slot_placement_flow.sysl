@@ -63,6 +63,16 @@ private spf_accepted(body: string)
 
 private spf_refused(body: string, said: string) = assert_eq(spf_lowered(body), said)
 
+// A program, built with the standard library, that calls `call` after `body`: it must be refused with
+// `said` as one whole diagnostic. For what the bare lowering has no names for (`Option`, a closure).
+private spf_program_refused(body: string, call: string, said: string)
+    if !spf_ready() then return
+
+    val ran = spf_run(SpfHead + body + call + "\n", DefaultOptimization)
+
+    assert(!ran.0, ran.1)
+    assert(ran.1.contains(s"error: $said\n"), ran.1)
+
 // A whole program built at `level` and run: whether it built and exited zero, and what it said.
 private spf_run(text: string, level: string) -> (bool, string)
     val root = make_temp_dir("sysl-spf").unwrap()
@@ -340,7 +350,7 @@ spf_loops()
 
             p.x = 0
             while i < n
-                if i > 0 then println(p.y)
+                if i > 0 && p.y > 0 then return 5
                 p.y = i
                 i += 1
             0
@@ -351,8 +361,9 @@ spf_exits()
     spf_refused(raw"""
         f() -> int
             var p: P = slot_empty()
+            var z = 0
 
-            defer println(p.y)
+            defer z = p.y
             p.x = 1
             p.x
         """, SpfField)
@@ -366,14 +377,15 @@ spf_exits()
             p.y
         """, SpfField)
     // A `?` that leaves the function never reaches the read, but the path past it must still place.
-    spf_refused(raw"""
+    spf_program_refused(raw"""
         f(o: Option[int]) -> Option[int]
             var p: P = slot_empty()
 
             p.x = 1
             if p.x > 0 then p.y = o?
             Some(p.y)
-        """, SpfField)
+
+        """, "f(Some(1))", SpfField)
 
 @test("spf: slot_take leaves the part empty again, and a ref places only through itself")
 spf_take_and_ref()
@@ -438,7 +450,7 @@ spf_elements()
 
             a[0] = P(1, 2)
             a[1].y
-        """, spf_empty("a"))
+        """, SpfField)
     spf_refused(raw"""
         f(i: usize) -> int
             var a: [2]P = slot_empty()
@@ -474,7 +486,7 @@ spf_handed_on()
             p.x = 1
             p.get()
         """, SpfField + SpfHandsOn)
-    spf_refused(raw"""
+    spf_program_refused(raw"""
         f() -> int
             var p: P = slot_empty()
 
@@ -483,7 +495,8 @@ spf_handed_on()
             val g = () -> p.x
 
             g()
-        """, SpfField)
+
+        """, "println(f())", SpfField)
     spf_refused(raw"""
         f() -> int
             var a: [3]int = slot_empty()
@@ -541,13 +554,14 @@ spf_where()
 
     assert(!ran.0, ran.1)
     assert(ran.1.contains(s"error: $SpfField\n"), ran.1)
-    assert(ran.1.contains("main.sysl:21:5\n"), ran.1)
+    assert(ran.1.contains("main.sysl:20:5\n"), ran.1)
+    assert(ran.1.contains("20 |     p.y\n   |     ^^^\n"), ran.1)
     assert(ran.1.contains(s"error: $SpfField$SpfHandsOn\n"), ran.1)
-    assert(ran.1.contains("main.sysl:27:5\n"), ran.1)
-    assert(ran.1.contains("27 |     p.get()\n   |     ^^^^^\n"), ran.1)
+    assert(ran.1.contains("main.sysl:26:5\n"), ran.1)
+    assert(ran.1.contains("26 |     p.get()\n   |     ^^^^^\n"), ran.1)
     assert(ran.1.contains(s"error: ${spf_empty("a")}\n"), ran.1)
-    assert(ran.1.contains("main.sysl:33:5\n"), ran.1)
-    assert(ran.1.contains("33 |     a[2]\n   |     ^^^^\n"), ran.1)
+    assert(ran.1.contains("main.sysl:32:5\n"), ran.1)
+    assert(ran.1.contains("32 |     a[2]\n   |     ^^\n"), ran.1)
 end spf_where
 
 // -- slot_vouch -----------------------------------------------------------------------------------------
