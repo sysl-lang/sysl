@@ -1207,7 +1207,8 @@ That is one implementation for **every** `Box`, and its members are monomorphize
 exactly as a generic type's own members are.
 
 **Its subject must be the type applied to the block's parameters and nothing else**: each argument a
-single parameter, each parameter used once, and every parameter used:
+single parameter, each parameter used once, and every parameter used. A bare generic name is told
+the block to write:
 
 ```sysl
 struct Box[T]
@@ -1216,7 +1217,7 @@ struct Box[T]
 trait Show2
     show2(self) -> int
 
-impl Show2 for Box[int]
+impl Show2 for Box
     show2(self) -> int = 1
 
 println(1)
@@ -1226,10 +1227,8 @@ println(1)
 'Box' is generic, so an 'impl' for it covers every instantiation at once — write 'impl[T] Show2 for Box[T]'
 ```
 
-A generic type has **one key for all of its instantiations**, so an implementation for *some* of them
-would be a second implementation under a key that already holds one. Overlapping implementations,
-and the specialization rule needed to choose between them, are deliberately left out of the
-language.
+A block with no parameters that fixes every argument is something else: an implementation for **one
+instance** (§ A trait for one instance, below).
 
 The parameters are matched to the arguments **by position in the subject**, not by declaration
 order, so `impl[X, Y] Show for Pair[Y, X]` means what it appears to.
@@ -1296,6 +1295,114 @@ println(Box(N(1)).show())
 Beyond deciding conformance, the bounds make **the members checkable at their definition**: a block
 states what it assumes, so its bodies are checked once against those bounds alone, and a method
 calling something no bound allows is reported on its own line before anything is instantiated.
+
+### A trait for one instance
+
+A block with no parameters of its own may be written for **one instance** of a generic type, with
+every argument fixed, or through an alias of that instance. Each instance is then implemented its own
+way, and a block for one says nothing about any other:
+
+```sysl
+struct Id[T]
+    n: int
+
+struct Slot
+    s: int
+
+struct Func
+    f: int
+
+type SlotId = Id[Slot]
+type FuncId = Id[Func]
+
+trait Show
+    show(self) -> string
+
+impl Show for SlotId
+    show(self) -> string = "slot " + self.n.to_string()
+
+impl Show for Id[Func]
+    show(self) -> string = "func " + self.n.to_string()
+
+say[T: Show](x: T) -> string = x.show()
+
+val f: &Show = FuncId(2)
+
+println(SlotId(1).show())
+println(say(FuncId(3)))
+println(f.show())
+```
+
+```output
+slot 1
+func 3
+func 2
+```
+
+The members are those of a concrete type: each body is read once, with `Self` the instance, and a
+method call, a bound, a generic function and a trait object all reach the block of the instance they
+were handed. A block may supply an associated type, and two instances may supply different ones. The
+instance may be nested, `Id[Buf[Slot]]`, and a `new` type declared with parameters has instances the
+same way.
+
+An instance with no block of its own does not implement the trait, and is refused where it is used:
+
+```sysl
+struct Id[T]
+    n: int
+
+struct Slot
+    s: int
+
+trait Show
+    show(self) -> string
+
+impl Show for Id[Slot]
+    show(self) -> string = "slot"
+
+say[T: Show](x: T) -> string = x.show()
+
+println(say(Id[int](1)))
+```
+
+```error
+'say' requires its type parameter 'T' to implement 'Show', but Id[int] does not
+```
+
+**There is no specialization.** A block for every instance and a block for one would both implement
+the trait for that one, and nothing chooses the more specific, so the second is refused, naming the
+first, whichever order they are written in and whichever modules wrote them. Two blocks for one
+instance are refused the same way, however the instance is spelled:
+
+```sysl
+struct Id[T]
+    n: int
+
+struct Slot
+    s: int
+
+trait Show
+    show(self) -> string
+
+impl[T] Show for Id[T]
+    show(self) -> string = "every"
+
+impl Show for Id[Slot]
+    show(self) -> string = "slot"
+```
+
+```error
+'Id[Slot]' already implements 'Show' through the block for every 'Id', and this block for the one instance would implement it again
+```
+
+A generic trait at another argument list is another promise, so `impl[T] Tag[int] for Id[T]` and
+`impl Tag[string] for Id[Slot]` stand together.
+
+A **destructor** is the one trait a single instance may not have: `Drop` makes the type a reference
+type, which every instance is or none is, so it is written `impl[T] Drop for Id[T]`.
+
+A block that fixes **some** of the arguments and leaves the rest to parameters,
+`impl[T] Show for Pair[T, int]`, is refused (§ above): a parameter stands at every argument or none.
 
 ### A shape is covered the same way
 

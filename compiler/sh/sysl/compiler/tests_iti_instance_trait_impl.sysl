@@ -1,0 +1,319 @@
+module sh.sysl.compiler
+@tests
+
+// A trait implemented for ONE instance of a generic type -- `impl Show for Id[Slot]` -- each instance
+// its own way (`reference/traits.md § A trait for one instance`). Each claim is a whole program, built
+// and run or refused, through the `azb_` helpers.
+//
+// The axes: how the instance is spelled (arguments written out, an alias of the instance, a nested
+// argument, a `new` type's instance), what reaches the member (a method call, a bound, a generic
+// function, a `&Trait` object, an interpolation hole, an associated type), where the blocks are (one
+// file, another module), and every refusal: an instance with no block, the generic block beside an
+// instance's in either order and across modules, one instance twice through an alias, and a
+// destructor for one instance. Not crossed: a `.syslib` build -- the members are a concrete type's,
+// lowered eagerly like any other -- and the partly fixed `impl[T] Show for Pair[T, int]`, still
+// refused (`tests_igx_impl_generic_error`).
+
+private val iti_ids: string = raw"""
+    struct Id[T]
+        n: int
+
+    struct Slot
+        s: int
+
+    struct Func
+        f: int
+
+    type SlotId = Id[Slot]
+    type FuncId = Id[Func]
+
+    trait Show
+        show(self) -> string
+
+    """
+
+// -- what an instance's block gives it ---------------------------------------------------------------
+
+// emit's shape: one trait member that differs per instantiation, reached through the aliases.
+@test("two instances implement one trait each their own way, through their aliases")
+iti_two_instances_through_aliases()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        impl Show for SlotId
+            show(self) -> string = s"slot#${self.n}"
+
+        impl Show for Id[Func]
+            show(self) -> string = s"func#${self.n}"
+
+        val s = SlotId(1)
+        val f: Id[Func] = Id(2)
+
+        println(s.show(), f.show())
+        """), "slot#1 func#2\n")
+
+@test("a bound and a generic function pick each instance's block")
+iti_bound_and_generic_dispatch()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        impl Show for SlotId
+            show(self) -> string = "slot"
+
+        impl Show for FuncId
+            show(self) -> string = "func"
+
+        say[T: Show](x: T) -> string = x.show()
+
+        twice[T: Show](x: T) -> string = say(x) + say(x)
+
+        println(say(SlotId(1)), twice(FuncId(2)))
+        """), "slot funcfunc\n")
+
+@test("a trait object made from each instance calls that instance's member")
+iti_trait_object()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        impl Show for SlotId
+            show(self) -> string = "slot"
+
+        impl Show for FuncId
+            show(self) -> string = "func"
+
+        all(xs: []const &Show) -> string
+            var out = ""
+
+            for x in xs
+                out += x.show()
+
+            out
+
+        val xs: [3]&Show = [SlotId(1), FuncId(2), SlotId(3)]
+
+        println(all(xs))
+        """), "slotfuncslot\n")
+
+@test("a nested argument is one instance, told from the type it holds")
+iti_nested_instance()
+    if !azb_ready() then return
+
+    azb_prints(azb_main("import sysl.buf.{Buf, buf}\n\n" + iti_ids + raw"""
+        impl Show for Id[Buf[Slot]]
+            show(self) -> string = "slots"
+
+        impl Show for Id[Slot]
+            show(self) -> string = "slot"
+
+        impl Show for Id[Id[Slot]]
+            show(self) -> string = "id of slot"
+
+        val many: Id[Buf[Slot]] = Id(1)
+        val inner: Id[Id[Slot]] = Id(2)
+
+        println(many.show(), SlotId(3).show(), inner.show())
+        """), "slots slot id of slot\n")
+
+@test("an associated type is supplied per instance")
+iti_associated_type()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        trait Named
+            type Out
+            name(self) -> Self::Out
+
+        impl Named for SlotId
+            type Out = int
+            name(self) -> int = 7
+
+        impl Named for FuncId
+            type Out = string
+            name(self) -> string = "f"
+
+        first[T: Named](x: T) -> T::Out = x.name()
+
+        println(SlotId(1).name() + 1, FuncId(2).name(), first(SlotId(0)))
+        """), "8 f 7\n")
+
+@test("a library trait for one instance: an interpolation hole reaches its Display")
+iti_display_for_one_instance()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        impl Display for FuncId
+            display(self, out: *Writer, fmt: FormatSpec) = display_pad("a func".bytes, out, fmt)
+
+        val f = FuncId(1)
+
+        println(s"[$f]")
+        """), "[a func]\n")
+
+@test("a new type declared with parameters has instances a block may be for")
+iti_new_type_instances()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        type Ix[T] = new int
+
+        impl Show for Ix[Slot]
+            show(self) -> string = "slot ix"
+
+        impl Show for Ix[Func]
+            show(self) -> string = "func ix"
+
+        say[T: Show](x: T) -> string = x.show()
+
+        println(Ix[Slot](1).show(), say(Ix[Func](2)))
+        """), "slot ix func ix\n")
+
+@test("the trait's own module, the type's, and the argument's each give a block a home")
+iti_blocks_in_other_modules()
+    if !azb_ready() then return
+
+    azb_prints([("", "main.sysl", raw"""
+        import ids.{Id, Show}
+        import kinds.Slot
+
+        struct Func
+            f: int
+
+        impl Show for Id[Func]
+            show(self) -> string = "func here"
+
+        say[T: Show](x: T) -> string = x.show()
+
+        val s: Id[Slot] = Id(1)
+        val f: Id[Func] = Id(2)
+
+        println(say(s), say(f))
+        """), ("ids", "ids.sysl", raw"""
+        module ids
+
+        struct Id[T]
+            n: int
+
+        trait Show
+            show(self) -> string
+        """), ("kinds", "kinds.sysl", raw"""
+        module kinds
+
+        import ids.{Id, Show}
+
+        struct Slot
+            s: int
+
+        impl Show for Id[Slot]
+            show(self) -> string = "slot there"
+        """)], "slot there func here\n")
+
+// -- refusals ----------------------------------------------------------------------------------------
+
+@test("an instance with no block is refused where it is used, by a call and by a bound")
+iti_missing_instance()
+    if !azb_ready() then return
+
+    val prog = iti_ids + raw"""
+        struct Other
+            o: int
+
+        impl Show for SlotId
+            show(self) -> string = "slot"
+
+        say[T: Show](x: T) -> string = x.show()
+
+        val o: Id[Other] = Id(1)
+        """
+
+    azb_refused(azb_main(prog + "println(o.show())\n"), ["has no method 'show'"])
+    azb_refused(azb_main(prog + "println(say(o))\n"),
+                ["'say' requires its type parameter 'T' to implement 'Show', but Id[Other] does not"])
+    azb_refused(azb_main(prog + "val x: &Show = o\n"), ["Id[Other]"])
+
+@test("the block for every instance beside one instance's is refused, naming both, in either order")
+iti_overlap_with_generic_block()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_ids + raw"""
+        impl[T] Show for Id[T]
+            show(self) -> string = "every"
+
+        impl Show for SlotId
+            show(self) -> string = "slot"
+        """), ["'Id[Slot]' already implements 'Show' through the block for every 'Id', and this block " +
+               "for the one instance would implement it again", "main.sysl:16:1"])
+
+    azb_refused(azb_main(iti_ids + raw"""
+        impl Show for SlotId
+            show(self) -> string = "slot"
+
+        impl[T: Show] Show for Id[T]
+            show(self) -> string = "every"
+        """), ["'Id[Slot]' already implements 'Show' through a block of its own, and this block for " +
+               "every 'Id' would implement it again", "main.sysl:16:1"])
+
+@test("and across modules, wherever each block was written")
+iti_overlap_across_modules()
+    if !azb_ready() then return
+
+    azb_refused([("", "main.sysl", raw"""
+        import ids.{Id, Show}
+
+        struct Slot
+            s: int
+
+        impl Show for Id[Slot]
+            show(self) -> string = "slot"
+
+        println(Id[Slot](1).show())
+        """), ("ids", "ids.sysl", raw"""
+        module ids
+
+        struct Id[T]
+            n: int
+
+        trait Show
+            show(self) -> string
+
+        impl[T] Show for Id[T]
+            show(self) -> string = "every"
+        """)], ["'ids.Id[Slot]' already implements 'ids.Show'", "would implement it again"])
+
+@test("two blocks for one instance are refused, however the instance is spelled")
+iti_duplicate_instance()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_ids + raw"""
+        impl Show for Id[Slot]
+            show(self) -> string = "one"
+
+        impl Show for SlotId
+            show(self) -> string = "two"
+        """), ["'Id[Slot]' already implements 'Show'", "main.sysl:16:1"])
+
+@test("two instances of one generic trait at different arguments do not overlap")
+iti_generic_trait_arguments()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        trait Tag[X]
+            tag(self, x: X) -> int
+
+        impl[T] Tag[int] for Id[T]
+            tag(self, x: int) -> int = x
+
+        impl Tag[string] for Id[Slot]
+            tag(self, x: string) -> int = 30
+
+        println(SlotId(1).tag(4), SlotId(1).tag("abc"), FuncId(1).tag(5))
+        """), "4 30 5\n")
+
+@test("a destructor is the generic type's, never one instance's")
+iti_drop_for_one_instance()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_ids + raw"""
+        impl Drop for Id[Slot]
+            drop(self) = println("off")
+        """), ["'Drop' makes 'Id' a reference type, which every instance of it is or none is",
+               "write 'impl[T] Drop for Id[T]'"])

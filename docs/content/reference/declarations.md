@@ -5373,7 +5373,8 @@ println(id.ix(), Id[bool](3).ix(), id == Id[Value](n))
 7 3 true
 ```
 
-An `impl` for one instance alone (`impl Ix for Id[Value]`) is refused, as it is for a generic struct.
+An `impl` for one instance alone (`impl Ix for Id[Value]`) is that instance's and no other's, as it
+is for a generic struct (`traits.md § A trait for one instance`).
 
 A `new` type over an integer is an `Integer` (a bound is asked at the base), so it compares and
 **hashes as its base does**: it keys a `Map` or a `Set` as it stands, and `derives Hash` takes a field

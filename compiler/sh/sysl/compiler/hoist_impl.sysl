@@ -165,6 +165,21 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
         return Impl(block, span, scope, im.joined)
     end if
 
+    // **A destructor is the generic type's, never one instance's**: it makes the type a reference
+    // type, which is what every construction of it yields and what every holder of one releases -- a
+    // fact about the declaration, read wherever any instance is made, so it cannot differ between them.
+    val instance_of = instance_base(ty, home)
+
+    if spelling == Some("Drop") && instance_of.is_some()
+        val whole = module_show(instance_of.unwrap())
+
+        a.fault(scope, span, s"'Drop' makes '$whole' a reference type, which every instance of it is or " +
+                s"none is, so it is implemented for all of them at once — write " +
+                s"'impl[${joined(home_params(a, instance_of.unwrap()), ", ")}] Drop for " +
+                s"$whole[${joined(home_params(a, instance_of.unwrap()), ", ")}]'")
+        return Impl(block, span, scope, im.joined)
+    end if
+
     if written.is_empty() && provides
         // **The one type reaching this that a program declared is a simple enum**, whose `Eq` the
         // compiler supplies for the reason it supplies the open integer family's: the value *is* its
@@ -219,6 +234,9 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
                                second_implementation(key.unwrap(), tr, already[i]), already[i].scope,
                                already[i].span)
             return Impl(block, span, scope, im.joined)
+
+    if instance_overlap(a, scope, span, block, key.unwrap(), bound, ty, home, written) then
+        return Impl(block, span, scope, im.joined)
 
     // **Two blocks over the call family for one trait are refused where they overlap**: where their
     // arities meet (a list `(..A)` meets every arity) and their trait arguments could be the same.
@@ -472,6 +490,16 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
     rows.push(TraitImpl(block, span, scope, written, wkey, home.alt, home.tparams,
                         !home.tparams.is_empty() && !home.bounds.is_empty(), assocs, opaque))
     a.tables.members.impls.put(impl_key_of(key.unwrap(), home.key), rows)
+
+    val base = instance_base(ty, home)
+
+    if base.is_some()
+        val tkey = impl_key_of(key.unwrap(), base.unwrap())
+        var held = a.tables.members.trait_instances.get(tkey).unwrap_or(buf())
+
+        held.push((home.key, ty))
+        a.tables.members.trait_instances.put(tkey, held)
+    end if
 
     // What the trait **requires** is asked of the implementing type here, at the block that makes
     // the promise, rather than at each bound that relies on it: the diagnostic belongs on the
@@ -1371,6 +1399,10 @@ end substituted
 
 // The type an `impl` is for, and where its members belong.
 impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, MemberHome)
+    val instance = instance_target(a, scope, block)
+
+    if instance.is_some() then return instance.unwrap()
+
     *block.for_type.kind match
         NamedType(written, _) ->
             // **The block's own parameter is the nearest binding of its name**, so a subject written
@@ -1389,6 +1421,131 @@ impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, M
             structural_target(a, scope, span, block, block.for_type)
         _ -> structural_target(a, scope, span, block, block.for_type)
 end impl_target
+
+// **A trait's block for ONE instance of a generic type** -- `impl Show for Id[Slot]`, or through an
+// alias of the instance, `impl Show for SlotId` -- is a block for a concrete type: its members are
+// filed under the instance's own key (`instance_owner`), with `Self` that instance, so each body is
+// lowered once for it, and a lookup asks that key ahead of the generic type's (`impl_found`,
+// `member_key`). Two instances are two keys, so each may implement the trait its own way; the generic
+// block covering every instance is refused beside one (`instance_overlap`), there being no rule that
+// picks the more specific.
+//
+// A block with parameters of its own covers more than one instance and is read by `named_target`; so
+// is a bare generic name with a parameter left to fix, which that reading refuses.
+private instance_target(a: &Analysis, scope: Scope, block: ImplDecl) -> Option[(Type, MemberHome)]
+    if !block.tparams.is_empty() || !block.tvalues.is_empty() || !block.tpacks.is_empty() then
+        return None
+
+    val parts = *block.for_type.kind match
+        NamedType(n, args) -> Some((n, args))
+        _ -> None
+
+    if parts.is_none() then return None
+
+    val key = lookup_type_key(a, scope, parts.unwrap().0)
+
+    if key.is_none() then return None
+
+    val nom = implemented_nominal(a, key.unwrap())
+
+    // A generic type written with its arguments (or with none, every one defaulted), or an alias that
+    // names one instance of it.
+    val asks = if nom.is_some() then
+        !nom.unwrap().0.is_empty() && (!parts.unwrap().1.is_empty() || every_parameter_defaulted(a, key.unwrap()))
+    else plain_alias_decl(a, key.unwrap())
+
+    if !asks then return None
+
+    val asked = a.complaints()
+    val ty = resolve_type(a, scope, block.for_type, buf())
+
+    if a.complaints() > asked then return Some((Unknown, unknown_home(scope, block)))
+
+    val ikey = instance_owner(ty)
+
+    if ikey.is_none() then return None
+
+    val base = owner_key(ty)
+    val inner = nominal_of(a, base).unwrap_or((buf(), buf(), "member"))
+
+    Some((ty, MemberHome(ikey.unwrap(), type_show(ty), member_symbol(ty), None, block.for_type, buf(),
+                         buf(), inner.1, inner.2, self_binding(ty), buf(), "", None, false, buf(), buf(),
+                         scope, buf())))
+end instance_target
+
+// A generic type's own parameter names, as its declaration wrote them.
+private home_params(a: &Analysis, key: string) -> Buf[string] =
+    implemented_nominal(a, key).map(n -> n.0).unwrap_or(buf())
+
+// The generic type's key where the block is for one instance of it.
+private instance_base(ty: Type, home: MemberHome) -> Option[string]
+    val ikey = instance_owner(ty)
+
+    if ikey.is_some() && ikey.unwrap() == home.key then Some(owner_key(ty)) else None
+
+// **A block for one instance and a block for every instance of one generic type, implementing one
+// trait at one argument list, overlap**, in whichever order they are met and whichever modules wrote
+// them: both would answer for that instance, and nothing picks the more specific. Refused at the
+// second, naming the first. A conditional generic block overlaps too, its condition read nowhere --
+// whether it holds at the instance is a fact about another type, which a later block can change.
+private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl, trait_key: string,
+                         bound: Bound, ty: Type, home: MemberHome, written: Buf[Type]) -> bool
+    val base = instance_base(ty, home)
+
+    if base.is_some()
+        val targs = member_owner(ty).1
+
+        for row in impls_of(a, trait_key, base.unwrap())
+            if supplied_bound(a, row, trait_key, ty, targs).key() != bound.key() then continue
+
+            a.fault_redeclared(scope, span, s"'${home.label}' already implements '${bound.show()}' through " +
+                               s"the block for every '${qualified_name(base.unwrap())}', and this block for " +
+                               "the one instance would implement it again — there is no rule picking the " +
+                               "more specific of two blocks, so one of them has to go", row.scope, row.span)
+            return true
+        end for
+
+        return false
+    end if
+
+    if home.tparams.is_empty() || home.head.is_some() then return false
+
+    val mine = TraitImpl(block, span, scope, written, "", "", home.tparams, false, buf(), buf())
+
+    for held in a.tables.members.trait_instances.get(impl_key_of(trait_key, home.key)).unwrap_or(buf())
+        val (ikey, ity) = held
+        val promise = supplied_bound(a, mine, trait_key, ity, member_owner(ity).1)
+
+        for row in impls_of(a, trait_key, ikey)
+            if supplied_bound(a, row, trait_key, ity, buf()).key() != promise.key() then continue
+
+            a.fault_redeclared(scope, span, s"'${type_show(ity)}' already implements '${promise.show()}' " +
+                               s"through a block of its own, and this block for every " +
+                               s"'${qualified_name(home.key)}' would implement it again — there is no rule " +
+                               "picking the more specific of two blocks, so one of them has to go",
+                               row.scope, row.span)
+            return true
+        end for
+    end for
+
+    false
+end instance_overlap
+
+// A type declaration that only names another type -- `type SlotId = Id[Slot]` -- with no parameters of
+// its own, which is what an alias of one instance is.
+private plain_alias_decl(a: &Analysis, key: string) -> bool
+    val decl = a.tables.types.get(key)
+
+    if decl.is_none() then return false
+
+    decl.unwrap().kind match
+        TypeOf(d) -> !d.derived && d.range.is_none() && d.pred.is_none() && d.tp.names.is_empty()
+        _ -> false
+end plain_alias_decl
+
+private unknown_home(scope: Scope, block: ImplDecl) -> MemberHome =
+    MemberHome("", "", "", None, block.for_type, buf(), buf(), buf(), "", buf(), buf(), "", None, false,
+               buf(), buf(), scope, buf())
 
 // Whether the block's subject names a struct or an enum that takes type parameters -- the one kind
 // of subject whose arguments are the block's own parameters and nothing else.
@@ -1411,8 +1568,8 @@ private subject_param(block: ImplDecl) -> bool = *block.for_type.kind match
 
 // What `nominal_of` answers, and besides it **a `new` type declared with parameters**, which a trait's
 // block covers exactly as it covers a generic struct: `impl[T] Ix for Id[T]` is for every `Id`, and
-// one instance alone (`impl Ix for Id[Frame]`) is refused as it is for a struct, since an instance is
-// filed under the declaration (`member_owner`) and would otherwise answer for every other instance.
+// one instance alone (`impl Ix for Id[Frame]`) is filed under that instance's key (`instance_target`),
+// as it is for a struct, so it never answers for another instance.
 // A `new` type has no members of its own to add (`hoist_inherent` asks `nominal_of` alone), and one
 // with no parameters is a type like any built-in, implemented for as written.
 private implemented_nominal(a: &Analysis, key: string) -> Option[(Buf[string], Buf[string], string)]

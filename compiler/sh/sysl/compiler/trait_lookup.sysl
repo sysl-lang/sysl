@@ -92,7 +92,33 @@ member_owner(t: Type) -> (string, Buf[Type]) = t match
 instance_owner(t: Type) -> Option[string] = t match
     Struct(d) -> if is_tuple(d) || d.targs.is_empty() then None else Some(instance_key(d.base, d.targs))
     Enum(d) -> if d.targs.is_empty() then None else Some(instance_key(d.base, d.targs))
+    // A `new` type declared with parameters has instances as a generic struct does (`type Id[T] = new
+    // int`), and a trait's block may be for one of them.
+    Constrained(d) -> if d.generic == "" || d.targs.is_empty() then None else Some(instance_key(d.generic, d.targs))
     _ -> None
+
+// The keys a type's own blocks are filed under, nearest first: its instance's (`impl Show for
+// Id[Slot]`), with no arguments left to apply, and then its declaration's (`member_owner`).
+own_owners(t: Type) -> Buf[(string, Buf[Type])]
+    var out: Buf[(string, Buf[Type])] = buf()
+    val instance = instance_owner(t)
+
+    if instance.is_some() then out.push((instance.unwrap(), buf()))
+
+    out.push(member_owner(t))
+    out
+end own_owners
+
+// The blocks implementing a trait filed under the type's own keys (`own_owners`), nearest first.
+own_impls(a: &Analysis, trait_name: string, t: Type) -> Buf[TraitImpl]
+    var out: Buf[TraitImpl] = buf()
+
+    for owner in own_owners(t)
+        for row in impls_of(a, trait_name, owner.0)
+            out.push(row)
+
+    out
+end own_impls
 
 // The key alone -- what an `impl` is filed under, and what a trait bound looks up.
 owner_key(t: Type) -> string = member_owner(t).0
@@ -346,6 +372,8 @@ end call_blanket_clash
 // Whether a block nearer than any blanket -- the type's own, a narrowed subtype's, its shape's -- supplies
 // the promise: the lookups `impl_key` makes before it asks the blankets.
 private found_before_blankets(a: &Analysis, tr: Bound, t: Type) -> bool
+    if instance_impl(a, tr, t).is_some() then return true
+
     val own = member_owner(t)
 
     if impl_at(a, tr, own.0, t, own.1).is_some() || narrowed_impl(a, tr, t).is_some() then return true
@@ -1730,6 +1758,13 @@ impl_key(a: &Analysis, tr: Bound, t: Type) -> Option[(Buf[Type], TraitImpl)]
 // The same, with the key the block is filed under: two blocks over the call family at different trait
 // arguments are filed under two keys, and the member a `&Tr` table points at is the found key's.
 impl_found(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], TraitImpl)]
+    // **One instance's own block is asked first** (`impl Show for Id[Slot]`); it never stands beside a
+    // block for every instance at one argument list (`hoist_impl.sysl`'s `instance_overlap`), so the
+    // order decides where the answer is found, never which of two.
+    val instance = instance_impl(a, tr, t)
+
+    if instance.is_some() then return instance
+
     val own = member_owner(t)
     val here = impl_at(a, tr, own.0, t, own.1)
 
@@ -1767,6 +1802,18 @@ impl_found(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], Trait
 
     None
 end impl_found
+
+// The block written for this one instance of a generic type, filed under the instance's own key with
+// no arguments left to apply.
+private instance_impl(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], TraitImpl)]
+    val ikey = instance_owner(t)
+
+    if ikey.is_none() then return None
+
+    val found = impl_at(a, tr, ikey.unwrap(), t, buf())
+
+    if found.is_some() then Some((ikey.unwrap(), buf(), found.unwrap())) else None
+end instance_impl
 
 // The nearest type along a subtype's chain whose own block implements the bound -- a subtype it
 // narrows, or the scalar at the root (`impl Display for f64`) -- which is what a block written for the
@@ -1833,6 +1880,8 @@ end supplied_bound
 // whether it implements the trait says nothing about whether a *block* was written at the pair in
 // hand.
 written_impl_at(a: &Analysis, tr: Bound, subject: Type) -> bool
+    if instance_impl(a, tr, subject).is_some() then return true
+
     val own = member_owner(subject)
 
     if impl_at(a, tr, own.0, subject, own.1).is_some() then return true
