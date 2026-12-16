@@ -4,7 +4,8 @@ module sh.sysl.compiler
 // **What a run while compiling makes on its heap is frozen into the object file** where it is answered
 // through a type that says nothing writes it -- a `[]const T`, or a frozen buffer -- and laid down as
 // constant data on every target, a board's included. Anything writable is refused, and stays code,
-// except a `&T` a `val` holds (`tests_rsd_ref_static.sysl`).
+// except what a module `val` holds -- a `&T` (`tests_rsd_ref_static.sysl`), a `Buf` or a writable slice
+// (`tests_mvl_module_val_laid.sysl`) -- which is laid down in writable data, once.
 
 private val cte_frozen_decls: string =
     "import sysl.buf.{Buf, buf, Frozen}\n\n" +
@@ -49,23 +50,30 @@ cte_frozen_answers_are_laid_down()
     assert(out.contains("{ i32 1, ptr null, i32 1, "), out)
 end cte_frozen_answers_are_laid_down
 
-@test("a whole 'Buf', a 'Map' and a writable slice are refused, each naming what to answer")
+// A module `val` is one place every use reads and writes, so a whole `Buf` and a writable slice it holds
+// are laid down in writable data, once (`tests_mvl_module_val_laid.sysl`); a `Map` is still refused.
+@test("a whole 'Buf' and a writable slice a module 'val' holds are laid down; a 'Map' is refused, naming what to answer")
 cte_writable_answers_are_refused()
     if ctb_skip() then return
 
-    val out = ctb_freestanding("import sysl.buf.{Buf, buf}\nimport sysl.container.{Map, map}\n\n" +
+    val out = ctb_freestanding("import sysl.buf.{Buf, buf}\n\n" +
                                "struct P\n    x: int\n\n" +
                                "whole() -> Buf[int]\n    var b = buf[int]()\n\n    b.push(1)\n    b\n\n" +
-                               "table() -> Map[int, int]\n    var m: Map[int, int] = map()\n\n    m.put(1, 2)\n    m\n\n" +
                                "boxed() -> &P = P(1)\n\n" +
                                "writable() -> []int\n    var b = buf[int]()\n\n    b.push(1)\n    b.into_view()\n\n" +
-                               "val B: Buf[int] = whole()\nval M: Map[int, int] = table()\nval R: &P = boxed()\n" +
+                               "val B: Buf[int] = whole()\nval R: &P = boxed()\n" +
                                "val W: []int = writable()" +
-                               ctb_main + "int(B.len()) + int(M.len()) + R.x + int(W.len)\n")
+                               ctb_main + "int(B.len()) + R.x + int(W.len)\n")
 
+    ctb_laid_down(out, "@B = private constant")
+    assert(out.contains("@W = private constant { ptr, ptr, i32 } { ptr null, ptr @.view"), out)
+
+    val map = ctb_freestanding("import sysl.container.{Map, map}\n\n" +
+                               "table() -> Map[int, int]\n    var m: Map[int, int] = map()\n\n    m.put(1, 2)\n    m\n\n" +
+                               "val M: Map[int, int] = table()" + ctb_main + "int(M.len())\n")
     val laid = "and what a run while compiling makes is laid into the object file, where nothing may write it"
 
-    assert(out.contains(s"'B' holds a 'Buf', $laid — answer its 'view()' as a '[]const T', or its 'freeze()'"), out)
+    assert(map.contains(s"'M' holds a 'Map', $laid — answer what is read out of it"), map)
 end cte_writable_answers_are_refused
 
 @test("each writable answer, and a 'var' holding a reference, stays code, and the board refusal says why")
@@ -78,10 +86,7 @@ cte_each_writable_answer_says_why()
                   s"'T' holds a 'Map', $laid — answer what is read out of it"),
                  ("struct P\n    x: int\n\nboxed() -> &P = P(1)\n\nvar T: &P = boxed()" + ctb_main + "T.x\n",
                   "'T' holds a reference, and a 'var' gives its share back when it is assigned, so its box " +
-                  "is made when the program starts — a module 'val' holds one laid down"),
-                 ("import sysl.buf.{Buf, buf}\n\nwritable() -> []int\n    var b = buf[int]()\n\n    b.push(1)\n" +
-                  "    b.into_view()\n\nval T: []int = writable()" + ctb_main + "int(T.len)\n",
-                  s"'T' is a writable slice '[]int', $laid — answer it as a '[]const int'")]
+                  "is made when the program starts — a module 'val' holds one laid down")]
 
     for item in cases
         val out = ctb_freestanding(item.0)

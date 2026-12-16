@@ -1,0 +1,139 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.time.{monotonic, whole_millis}
+
+// **A module `val` whose initializer the compiler runs to a value holding a `Buf` keeps that value**:
+// the buffer's box and its elements are laid into the object file, and nothing computes them again
+// when the program starts. A `Buf` is a reference every name of it shares, so the elements are laid
+// down in writable data, once, and a write through any name lands in them; the laid storage is owned
+// by nothing, so a growth that leaves it, a `pop` or a `clear` frees nothing.
+
+private val mvl_desc: string =
+    "import sysl.buf.{Buf, buf}\n\n" +
+    "enum Kind\n    Alu\n    Load(width: u8)\n\n" +
+    "struct Desc\n    name: string\n    kind: Kind\n    imm: Option[int]\n\n" +
+    "table() -> Buf[Desc]\n    var b: Buf[Desc] = buf()\n\n    for i in 0..<5\n" +
+    "        b.push(Desc(s\"op$i\", if i % 2 == 0 then Kind.Alu else Kind.Load(u8(i)), " +
+    "if i > 2 then Some(i) else None))\n\n    b\n\n"
+
+@test("a module 'Buf' of structs, strings, enums and options is laid down whole, with no startup code")
+mvl_buf_is_laid_down()
+    if ctb_skip() then return
+
+    val out = ctb_freestanding(mvl_desc + "val T = table()" + ctb_main + "int(T.len()) + T[3].imm.unwrap_or(0)\n")
+
+    ctb_laid_down(out, "@T = private constant %struct.sysl.buf$Buf.Desc { ptr @.box")
+    // The box is writable, its count the `val`'s one share, its hook null; the elements are writable
+    // data, owned by nothing, and exactly the live ones: no spare capacity is laid.
+    assert(out.contains(" = private global %arc.sysl.buf$BufCore.Desc { i32 1, ptr null, i32 1, "), out)
+    assert(out.contains(" = private global [5 x %struct.Desc] [%struct.Desc { { ptr, ptr, i32 } { ptr null, "), out)
+    assert(out.contains("%enum.Kind { i32 1, [1 x i8] [i8 3] }, %enum.sysl$Option.int { i32 1, [1 x i32] [i32 3] }"), out)
+    // Reading it needs no allocator: the board has none.
+    assert(!out.contains("call ptr @malloc"), out)
+end mvl_buf_is_laid_down
+
+@test("nested buffers are each laid down once, and a 'Buf' of strings keeps its strings")
+mvl_nested_bufs_are_laid_down()
+    if ctb_skip() then return
+
+    val out = ctb_freestanding("import sysl.buf.{Buf, buf}\n\n" +
+                               "grid() -> Buf[Buf[int]]\n    var g: Buf[Buf[int]] = buf()\n\n    for r in 0..<3\n" +
+                               "        var row: Buf[int] = buf()\n\n        for c in 0..<r + 1\n" +
+                               "            row.push(r * 10 + c)\n\n        g.push(row)\n\n    g\n\n" +
+                               "names() -> Buf[string]\n    var b: Buf[string] = buf()\n\n" +
+                               "    b.push(\"alpha\")\n    b.push(\"beta\")\n    b\n\n" +
+                               "val G = grid()\nval N = names()" + ctb_main +
+                               "G[2][1] + int(N[1].bytes.len)\n")
+
+    ctb_laid_down(out, "@G = private constant")
+    assert(out.contains("@N = private constant"), out)
+    assert(out.contains("[3 x i32] [i32 20, i32 21, i32 22]"), out)
+    assert(out.contains("c\"alpha"), out)
+    assert(!out.contains("call ptr @malloc"), out)
+end mvl_nested_bufs_are_laid_down
+
+@test("the laid values read back as the run made them")
+mvl_laid_values_run()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(mvl_desc + "val T = table()\n\n" +
+                      "for d in T\n    println(d.name, d.kind, d.imm)\n"),
+              "op0 Kind.Alu None\nop1 Kind.Load(width: 1) None\nop2 Kind.Alu None\n" +
+              "op3 Kind.Load(width: 3) Some(3)\nop4 Kind.Alu Some(4)\n")
+end mvl_laid_values_run
+
+// A `Buf` is a reference: a write through the `val`, or through a second name for it, is the buffer's
+// own, seen through every name, before and after its growth leaves the laid storage. Each read comes
+// after the point where a wrong free of the laid storage would have happened.
+@test("a laid 'Buf' is written, grown, aliased, popped, cleared and frozen as a buffer made at run time is")
+mvl_laid_buf_is_written_as_any_buffer()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("import sysl.buf.{Buf, buf}\n\n" +
+                      "make(n: int) -> Buf[int]\n    var b: Buf[int] = buf()\n\n    for i in 0..<n\n" +
+                      "        b.push(i)\n\n    b\n\n" +
+                      "words() -> Buf[string]\n    var b: Buf[string] = buf()\n\n" +
+                      "    b.push(\"x\")\n    b.push(\"yy\")\n    b\n\n" +
+                      "rows() -> Buf[Buf[int]]\n    var g: Buf[Buf[int]] = buf()\n\n    g.push(make(2))\n" +
+                      "    g.push(make(3))\n    g\n\n" +
+                      "val T = make(4)\nval W = words()\nval G = rows()\nval F = make(3)\n\n" +
+                      "T[0] = 7\nvar alias = T\nalias[1] = 8\nprintln(T[0], T[1], T.len())\n" +
+                      "T.push(9)\nT[2] = 6\nprintln(T[0], T[1], T[2], T[4], alias.len())\n" +
+                      "println(W.pop(), W.len(), W[0])\nW.clear()\nW.push(\"z\")\nprintln(W[0], W.len())\n" +
+                      "val inner = G[1]\nG.clear()\ninner.push(5)\nprintln(inner.len(), inner[3], G.len())\n" +
+                      "val frozen = F.freeze()\nprintln(frozen.len(), frozen[2], F.len())\n"),
+              "7 8 4\n7 8 6 9 5\nSome(yy) 1 x\nz 1\n4 5 0\n3 2 0\n")
+end mvl_laid_buf_is_written_as_any_buffer
+
+@test("a 'Buf' of a type with a destructor stays code, and its elements drop as the program's do")
+mvl_dropped_elements_stay_code()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran("import sysl.buf.{Buf, buf}\n\n" +
+                      "struct Noisy\n    n: int\n\nimpl Drop for Noisy\n    drop(*self)\n" +
+                      "        println(\"drop\", self.n)\n\n" +
+                      "make() -> Buf[&Noisy]\n    var b: Buf[&Noisy] = buf()\n\n    b.push(Noisy(1))\n" +
+                      "    b.push(Noisy(2))\n    b\n\n" +
+                      "val T = make()\n\nval last = T.pop()\nprintln(\"popped\", T.len())\n" +
+                      "println(T[0].n)\n"),
+              "popped 1\n1\ndrop 2\ndrop 1\n")
+end mvl_dropped_elements_stay_code
+
+@test("an initializer that reads a 'var' is not run while compiling: it fills the 'Buf' when the program starts")
+mvl_unfoldable_buf_stays_code()
+    if !enm_ready() then return
+
+    val decls = "import sysl.buf.{Buf, buf}\n\nvar seed = 3\n\n" +
+                "make() -> Buf[int]\n    var b: Buf[int] = buf()\n\n    for i in 0..<seed\n" +
+                "        b.push(i * 2)\n\n    b\n\n"
+
+    assert_eq(enm_ran(decls + "val T = make()\n\nprintln(T.len(), T[2])\n"), "3 4\n")
+
+    if ctb_skip() then return
+
+    val out = ctb_freestanding(decls + "val T = make()" + ctb_main + "int(T.len())\n")
+
+    assert(out.contains(ctb_refusal), out)
+    assert(out.contains("'seed'"), out)
+end mvl_unfoldable_buf_stays_code
+
+// The evaluator once rendered every call's arguments as text on entry, for a diagnostic it might
+// write, so a loop pushing into a buffer rendered the whole buffer on every push: 50 000 pushes took
+// over a minute. The text is now made only when a diagnostic is.
+@test("a 50 000-entry module table is computed while compiling in seconds, not minutes")
+mvl_large_table_is_quick()
+    if ctb_skip() then return
+
+    val started = monotonic()
+    val out = ctb_freestanding("import sysl.buf.{Buf, buf}\n\n" +
+                               "struct Desc\n    op: u32\n    mask: u32\n    kind: int\n\n" +
+                               "table() -> Buf[Desc]\n    var b: Buf[Desc] = buf()\n\n    for i in 0..<50000\n" +
+                               "        b.push(Desc(u32(i), u32(i) * 3, i % 7))\n\n    b\n\n" +
+                               "val T = table()" + ctb_main + "T[49999].kind\n")
+    val took = whole_millis(monotonic() - started)
+
+    ctb_laid_down(out, "@T = private constant")
+    assert(out.contains("[50000 x %struct.Desc]"), "the table is laid down whole")
+    assert(took < 30000, s"$took ms")
+end mvl_large_table_is_quick
