@@ -183,13 +183,13 @@ write.
 
 ```sysl
 trait Measure
-    size(*const self) -> int
+    size(*const self) -> usize
 
 struct Wide
     cells: [64]int
 
 impl Measure for Wide
-    size(*const self) -> int = self.cells.len
+    size(*const self) -> usize = self.cells.len
 
 val w = Wide([0; 64])
 
@@ -202,13 +202,13 @@ println(w.size())
 
 ```sysl
 trait Measure
-    size(*const self) -> int
+    size(*const self) -> usize
 
 struct Wide
     cells: [64]int
 
 impl Measure for Wide
-    size(*self) -> int = self.cells.len
+    size(*self) -> usize = self.cells.len
 ```
 
 ```error
