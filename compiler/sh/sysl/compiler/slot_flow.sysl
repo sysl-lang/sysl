@@ -1,0 +1,797 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+
+// **Definite placement: every part of an empty local is placed on every path to a read of it.**
+//
+// `var out: T = slot_empty()` (`slots.sysl`) declares a local that holds nothing yet. The check here
+// is the one definite assignment makes, taken down to the parts: it follows the body after the
+// declaration along every path the program can take -- branches, `match` arms, loops turn by turn,
+// `break` and `continue`, an early `return` or `?`, the `defer`s run on each way out -- and keeps, at
+// each point, the parts of the local that are placed on EVERY path to it. A read of a part that is
+// not is refused at the read, naming the field, in the words evaluation while compiling uses for the
+// same read (`unplaced_field_said`), so the two refuse the same programs alike.
+//
+// **A part is a path from the local**: a field (`.k`, its index) or an array element at a constant
+// index (`#k`). A part is placed where it, or a part holding it, was written, or where every part of
+// it is: each field of a struct, one field of a `union`, each element of an array whose length is
+// known here. A write of an element at an index known only as the program runs places nothing the
+// check can name, so an array is placed only whole: by elements at constant indexes that between them
+// cover it, or by a counted loop `for i in 0..<out.len` writing `out[i]` (`fills_whole`). Storage the
+// program fills part by part as it runs -- a buffer's live run, a ring's -- is said to be the
+// program's with `slot_vouch(&out.part)`, which places the part for the check and emits nothing.
+//
+// **What reads a part**: a load of it or of anything holding it, a compound assignment to it, a
+// `slot_take` from it, and handing its storage on -- its address (`&out`, a `*self` call, a closure's
+// capture), a slice of it, a `ref` to an element of it at an index the check cannot name. What
+// places a part: an assignment to it, `slot_put(&part, v)`, `slot_vouch(&part)`, and a write through
+// a `ref` bound to it. `slot_take` leaves the part empty again. A refusal is made once per read, after
+// the walk, whatever number of turns of a loop reached it.
+
+// The parts placed at one point, each as its path, and whether the point is reached at all. **A
+// state is never changed once made** -- every step answers a new one.
+private struct PlaceFlow
+    dead: bool
+    placed: Buf[string]
+end PlaceFlow
+
+private struct PlaceLoop
+    breaks: PlaceFlow
+    conts: PlaceFlow
+end PlaceLoop
+
+private struct PlaceWalk
+    cx: &Analyzer
+    name: string
+    ty: Type
+    aliases: Buf[(string, Buf[string])]
+    loops: Buf[&PlaceLoop]
+    defers: Buf[Buf[TStmt]]
+    faults: Buf[(Span, string)]
+end PlaceWalk
+
+// The body after an empty local's declaration -- the rest of its block and the block's value --
+// followed for reads of parts not placed on every path to them.
+placement_reads(cx: &Analyzer, name: string, ty: Type, stmts: Buf[TStmt], from: usize, tail: Option[TExpr])
+    val w: &PlaceWalk = PlaceWalk(cx, name, ty, buf(), buf(), buf(), buf())
+    var rest: Buf[TStmt] = buf()
+
+    for i in from..<stmts.len()
+        rest.push(stmts[i])
+
+    pf_seq(w, rest, tail, pf_live())
+
+    for item in w.faults
+        cx.fault(item.0, item.1)
+end placement_reads
+
+private pf_live() -> PlaceFlow = PlaceFlow(false, buf())
+
+private pf_dead() -> PlaceFlow = PlaceFlow(true, buf())
+
+// -- paths ------------------------------------------------------------------------------------------
+
+private path_of(steps: Buf[string]) -> string
+    var out = ""
+
+    for s in steps
+        out = out + "/" + s
+
+    out
+end path_of
+
+// The steps of a place made of fields and elements of the local (or of a `ref` bound to a part of
+// it), or none. An element at an index that is no constant is `?` followed by the index's name where
+// it is a local -- which a counted loop's fill is recognised by.
+private place_steps(w: &PlaceWalk, place: TExpr) -> Option[Buf[string]] = *place.kind match
+    TLoad(n, _) ->
+        if n == w.name then return Some(buf())
+
+        for a in w.aliases
+            if a.0 == n then return Some(a.1.copy())
+
+        None
+    TField(recv, index, _) ->
+        if pf_holds_address(texpr_type(recv)) then return None
+
+        val outer = place_steps(w, recv)
+
+        if outer.is_none() then return None
+
+        val steps = outer.unwrap()
+
+        steps.push(s".$index")
+        Some(steps)
+    TIndex(recv, index, _) ->
+        if !pf_holds_elements(texpr_type(recv)) then return None
+
+        val outer = place_steps(w, recv)
+
+        if outer.is_none() then return None
+
+        val steps = outer.unwrap()
+
+        steps.push(*index.kind match
+            TIntLit(v, _) -> s"#$v"
+            TLoad(n, _) -> s"?$n"
+            _ -> "?")
+        Some(steps)
+    _ -> None
+
+// The steps up to the first index the check cannot name: the part a read of the place reads all of.
+private known_prefix(steps: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for s in steps
+        if s.starts_with("?") then return out
+
+        out.push(s)
+
+    out
+end known_prefix
+
+private exact(steps: Buf[string]) -> bool
+    for s in steps
+        if s.starts_with("?") then return false
+
+    true
+end exact
+
+private pf_holds_address(t: Type) -> bool = underlying(t) match
+    Ref(_, _, _) -> true
+    Weak(_) -> true
+    Ptr(_, _, _) -> true
+    _ -> false
+
+private pf_holds_elements(t: Type) -> bool = underlying(t) match
+    Array(_, _, _) -> true
+    Vector(_, _, _) -> true
+    _ -> false
+
+// The type of the part at `steps` below a value of type `t`, and the name of the last field on the
+// way, if any.
+private part_type(t: Type, steps: Buf[string]) -> (Type, string)
+    var at = t
+    var field = ""
+
+    for s in steps
+        if s.starts_with(".")
+            val k = field_number(at, s)
+
+            if k.is_none() then return (Unknown, field)
+
+            underlying(at) match
+                Struct(d) ->
+                    field = d.fields[k.unwrap()].0
+                    at = d.fields[k.unwrap()].1
+                _ -> return (Unknown, field)
+        else
+            at = underlying(at) match
+                Array(_, e, _) -> *e
+                Vector(_, e, _) -> *e
+                _ -> return (Unknown, field)
+
+    (at, field)
+end part_type
+
+// The field of a struct type a step `.k` names, as its position.
+private field_number(t: Type, step: string) -> Option[usize] = underlying(t) match
+    Struct(d) ->
+        for k in 0..<d.fields.len()
+            if s".$k" == step then return Some(k)
+
+        None
+    _ -> None
+
+// -- what is placed ---------------------------------------------------------------------------------
+
+// Whether the part at `key`, of type `t`, is placed: it or a part holding it was, or every part of it
+// is. A struct with no fields holds nothing to place.
+private covered(placed: Buf[string], key: string, t: Type) -> bool
+    var under = false
+
+    for p in placed
+        if p == key || key.starts_with(p + "/") then return true
+        if p.starts_with(key + "/") then under = true
+
+    underlying(t) match
+        Struct(d) ->
+            if d.fields.is_empty() then return true
+            if !under then return false
+
+            if d.union_layout
+                for k in 0..<d.fields.len()
+                    if covered(placed, s"$key/.$k", d.fields[k].1) then return true
+
+                return false
+            end if
+
+            for k in 0..<d.fields.len()
+                if !covered(placed, s"$key/.$k", d.fields[k].1) then return false
+
+            true
+        // A length that is a generic's own parameter stands at zero here, so only a write of the
+        // whole covers it.
+        Array(n, e, term) ->
+            if !under || !term.is_empty() || n == 0 then return false
+
+            for k in 0..<n
+                if !covered(placed, s"$key/#$k", *e) then return false
+
+            true
+        _ -> false
+end covered
+
+private anything_under(placed: Buf[string], key: string) -> bool
+    for p in placed
+        if p == key || key.starts_with(p + "/") || p.starts_with(key + "/") then return true
+
+    false
+end anything_under
+
+// The field a read of the part at `key` comes to first that is not placed: the part's own where
+// nothing in it is, and otherwise the first of its fields, in declaration order, that is not.
+private unplaced_field(placed: Buf[string], key: string, t: Type, own: string) -> string
+    if !anything_under(placed, key) then return own
+
+    underlying(t) match
+        Struct(d) ->
+            if d.union_layout then return own
+
+            for k in 0..<d.fields.len()
+                val sub = s"$key/.$k"
+
+                if !covered(placed, sub, d.fields[k].1) then
+                    return unplaced_field(placed, sub, d.fields[k].1, d.fields[k].0)
+
+            own
+        _ -> own
+end unplaced_field
+
+private placed_at(f: PlaceFlow, key: string) -> PlaceFlow
+    if f.dead then return f
+
+    var out = f.placed.copy()
+
+    out.push(key)
+    PlaceFlow(false, out)
+end placed_at
+
+// `slot_take` leaves a part empty again: the paths at or under it are dropped, and a path holding it
+// is opened up into the parts beside it, which stay placed.
+private emptied_at(w: &PlaceWalk, f: PlaceFlow, steps: Buf[string]) -> PlaceFlow
+    if f.dead then return f
+
+    val key = path_of(steps)
+    var out: Buf[string] = buf()
+
+    for p in f.placed
+        if p == key || p.starts_with(key + "/") then continue
+
+        if !key.starts_with(p + "/")
+            out.push(p)
+            continue
+        end if
+
+        // `p` holds the part taken: what lies beside the way down from it stays placed.
+        var prefix: Buf[string] = buf()
+
+        for s in steps
+            if path_of(prefix).len >= p.len then beside(w, prefix, s, out)
+
+            prefix.push(s)
+
+    PlaceFlow(false, out)
+end emptied_at
+
+// The parts of the part at `prefix` other than its part `step`, pushed as placed.
+private beside(w: &PlaceWalk, prefix: Buf[string], step: string, out: Buf[string])
+    val at = path_of(prefix)
+
+    underlying(part_type(w.ty, prefix).0) match
+        Struct(d) ->
+            for k in 0..<d.fields.len()
+                if s".$k" != step then out.push(s"$at/.$k")
+        Array(n, _, term) ->
+            if term.is_empty()
+                for k in 0..<n
+                    if s"#$k" != step then out.push(s"$at/#$k")
+        _ -> ()
+end beside
+
+// Where two paths meet: what is placed on both.
+private pf_meet(w: &PlaceWalk, a: PlaceFlow, b: PlaceFlow) -> PlaceFlow
+    if a.dead then return b
+    if b.dead then return a
+
+    var out: Buf[string] = buf()
+
+    for p in a.placed
+        if covered(b.placed, p, part_type_at(w, p)) && !holds_path(out, p) then out.push(p)
+
+    for p in b.placed
+        if covered(a.placed, p, part_type_at(w, p)) && !holds_path(out, p) then out.push(p)
+
+    PlaceFlow(false, out)
+end pf_meet
+
+private part_type_at(w: &PlaceWalk, key: string) -> Type
+    var steps: Buf[string] = buf()
+
+    for s in key.split("/")
+        if !s.is_empty() then steps.push(s)
+
+    part_type(w.ty, steps).0
+end part_type_at
+
+private holds_path(xs: Buf[string], p: string) -> bool
+    for x in xs
+        if x == p then return true
+
+    false
+end holds_path
+
+private pf_same(w: &PlaceWalk, a: PlaceFlow, b: PlaceFlow) -> bool
+    if a.dead != b.dead then return false
+
+    for p in a.placed
+        if !covered(b.placed, p, part_type_at(w, p)) then return false
+
+    for p in b.placed
+        if !covered(a.placed, p, part_type_at(w, p)) then return false
+
+    true
+end pf_same
+
+// -- reads ------------------------------------------------------------------------------------------
+
+// A read of the part at `steps` (up to its first index the check cannot name). `hands_on` says the
+// read hands the storage on -- an address, a slice, a capture -- rather than loading it.
+private pf_read(w: &PlaceWalk, at: Span, steps: Buf[string], hands_on: bool, f: PlaceFlow)
+    if f.dead then return
+
+    val known = known_prefix(steps)
+    val key = path_of(known)
+    val part = part_type(w.ty, known)
+
+    if covered(f.placed, key, part.0) then return
+
+    val field = unplaced_field(f.placed, key, part.0, part.1)
+    val said = if field.is_empty() then empty_local_said(written_name(w.cx, w.name)) else unplaced_field_said(field)
+    val why = if hands_on then " — this hands its storage on, to code that may read it; place it first, or " +
+                               "say 'slot_vouch(&…)' where the program answers for it"
+              else ""
+
+    for item in w.faults
+        if item.0.start == at.start && item.0.end == at.end then return
+
+    w.faults.push((at, said + why))
+end pf_read
+
+// -- statements -------------------------------------------------------------------------------------
+
+// A run of statements and what it comes to, with every `defer` among them run after both, last first
+// -- and, while the run is walked, run at every way out of it too.
+private pf_seq(w: &PlaceWalk, stmts: Buf[TStmt], result: Option[TExpr], entry: PlaceFlow) -> PlaceFlow
+    var f = entry
+    val depth = w.defers.len()
+
+    for s in stmts
+        s match
+            TDefer(body, _) -> w.defers.push(body)
+            _ ->
+                f = pf_stmt(w, s, f)
+
+                val whole = fills_whole(w, s)
+
+                if whole.is_some() then f = placed_at(f, path_of(whole.unwrap()))
+
+    if result.is_some() then f = pf_expr(w, result.unwrap(), f)
+
+    while w.defers.len() > depth
+        val body = w.defers.pop().unwrap()
+
+        f = pf_seq(w, body, None, f)
+    end while
+
+    f
+end pf_seq
+
+// A way out of the function: every `defer` still waiting runs on it, so what they read is read.
+private pf_exit(w: &PlaceWalk, f: PlaceFlow)
+    if f.dead then return
+
+    val held = w.defers.copy()
+    var g = f
+    var i = held.len()
+
+    w.defers = buf()
+
+    while i > 0
+        i -= 1
+        g = pf_seq(w, held[i], None, g)
+
+    w.defers = held
+end pf_exit
+
+private pf_block(w: &PlaceWalk, b: TBlock, f: PlaceFlow) -> PlaceFlow = pf_seq(w, b.stmts, b.result, f)
+
+private pf_opt_block(w: &PlaceWalk, b: Option[TBlock], f: PlaceFlow) -> PlaceFlow =
+    if b.is_some() then pf_block(w, b.unwrap(), f) else f
+
+private pf_stmt(w: &PlaceWalk, s: TStmt, f: PlaceFlow) -> PlaceFlow = s match
+    TVarDecl(_, _, init, _) -> pf_expr(w, init, f)
+    TExprStmt(e) -> pf_expr(w, e, f)
+    TInvariant(cond, _) -> pf_expr(w, cond, f)
+    TVariantCheck(_, _, e) -> pf_expr(w, e, f)
+    TRefDecl(name, _, place) -> pf_ref(w, name, place, f)
+    TWriteStmt(write) -> pf_write(w, write, f)
+    TMultiAssign(writes) ->
+        var g = f
+
+        for item in writes
+            g = pf_expr(w, item.value, g)
+
+        for item in writes
+            g = pf_target(w, item.place, item.op, g)
+
+        g
+    TReturn(value) ->
+        pf_exit(w, if value.is_some() then pf_expr(w, value.unwrap(), f) else f)
+        pf_dead()
+    TBecome(call) ->
+        pf_exit(w, pf_expr(w, call, f))
+        pf_dead()
+    TBreak(value, depth) ->
+        val g = if value.is_some() then pf_expr(w, value.unwrap(), f) else f
+        val frame = pf_frame(w, depth)
+
+        pf_exit(w, g)
+
+        if frame.is_some() then frame.unwrap().breaks = pf_meet(w, frame.unwrap().breaks, g)
+
+        pf_dead()
+    TContinue(depth) ->
+        val frame = pf_frame(w, depth)
+
+        pf_exit(w, f)
+
+        if frame.is_some() then frame.unwrap().conts = pf_meet(w, frame.unwrap().conts, f)
+
+        pf_dead()
+    _ -> f
+
+private pf_frame(w: &PlaceWalk, depth: int) -> Option[&PlaceLoop]
+    if depth < 0 || usize(depth) >= w.loops.len() then return None
+
+    Some(w.loops[w.loops.len() - 1 - usize(depth)])
+end pf_frame
+
+// `ref r = place`: where the place is a part of the local the check can name, `r` is a second name
+// for it, and what is written through `r` is placed there. A `ref` to an element at an index the
+// check cannot name hands that storage on.
+private pf_ref(w: &PlaceWalk, name: string, place: TExpr, f: PlaceFlow) -> PlaceFlow
+    val steps = place_steps(w, place)
+
+    if steps.is_none() then return pf_expr(w, place, f)
+
+    val g = pf_indexes(w, place, f)
+
+    if exact(steps.unwrap()) then w.aliases.push((name, steps.unwrap()))
+    else pf_read(w, place.span, steps.unwrap(), true, g)
+
+    g
+end pf_ref
+
+private pf_write(w: &PlaceWalk, write: TWrite, f: PlaceFlow) -> PlaceFlow
+    var g = pf_target(w, write.place, write.op, pf_expr(w, write.value, f))
+
+    for item in write.check
+        g = pf_expr(w, item.value, g)
+
+    g
+end pf_write
+
+// The place an assignment writes, after its value: `=` places it where the check can name it, and
+// a compound assignment reads it first.
+private pf_target(w: &PlaceWalk, place: TExpr, op: string, f: PlaceFlow) -> PlaceFlow
+    val steps = place_steps(w, place)
+
+    if steps.is_none() then return pf_expr(w, place, f)
+
+    val g = pf_indexes(w, place, f)
+
+    if op != "=" then
+        pf_read(w, place.span, steps.unwrap(), false, g)
+        return g
+
+    if exact(steps.unwrap()) then placed_at(g, path_of(steps.unwrap())) else g
+end pf_target
+
+// What a place of the local computes on the way to it: the indexes of its elements.
+private pf_indexes(w: &PlaceWalk, place: TExpr, f: PlaceFlow) -> PlaceFlow = *place.kind match
+    TField(recv, _, _) -> pf_indexes(w, recv, f)
+    TIndex(recv, index, _) -> pf_indexes(w, recv, pf_expr(w, index, f))
+    _ -> f
+
+// **A counted loop that fills an array whole**: `for i in 0..<p.len`, where `p` is the local or a part
+// of it, whose body holds no `break` or `continue` and has, among its own statements, one writing
+// `p[i]` wholly -- an assignment, `slot_put(&p[i], v)`, or such a loop over `p[i]` itself. The
+// answer is `p`'s steps.
+private fills_whole(w: &PlaceWalk, s: TStmt) -> Option[Buf[string]] = s match
+    TWriteStmt(write) -> if write.op == "=" then place_steps(w, write.place) else None
+    TExprStmt(e) -> *e.kind match
+        TStore(place, _, _, _) -> place_steps(w, place)
+        TSlots(op, args, _, _) ->
+            if op != "slot_put" || args.len() != 2 then return None
+
+            *args[0].kind match
+                TAddrOf(place, _) -> place_steps(w, place)
+                _ -> None
+        TFor(var_name, _, lo, hi, inclusive, body, else_block, _) ->
+            if inclusive || else_block.is_some() || !pf_literal_zero(lo) || pf_leaves_turn(body) then return None
+
+            val whole = *hi.kind match
+                TLen(recv, _) -> place_steps(w, recv)
+                _ -> None
+
+            if whole.is_none() || !exact(whole.unwrap()) then return None
+
+            for b in body
+                val part = fills_whole(w, b)
+
+                if part.is_some() && pf_one_step_more(whole.unwrap(), part.unwrap(), var_name) then return whole
+
+            None
+        _ -> None
+    _ -> None
+
+// Whether `part` is `whole` indexed once more, by the loop's variable.
+private pf_one_step_more(whole: Buf[string], part: Buf[string], var_name: string) -> bool
+    if part.len() != whole.len() + 1 || part[whole.len()] != s"?$var_name" then return false
+
+    for i in 0..<whole.len()
+        if part[i] != whole[i] then return false
+
+    true
+end pf_one_step_more
+
+private pf_literal_zero(e: TExpr) -> bool = *e.kind match
+    TIntLit(v, _) -> s"$v" == "0"
+    _ -> false
+
+// Whether a loop body could end a turn, or the loop, before reaching its last statement.
+private pf_leaves_turn(body: Buf[TStmt]) -> bool
+    val seen: &PlaceFlow = PlaceFlow(false, buf())
+
+    walk_stmts(body, stmt_walk(false, s -> s match
+        TBreak(_, _) -> seen.dead = true
+        TContinue(_) -> seen.dead = true
+        _ -> ()))
+
+    seen.dead
+end pf_leaves_turn
+
+// -- expressions ------------------------------------------------------------------------------------
+
+private pf_expr(w: &PlaceWalk, e: TExpr, f: PlaceFlow) -> PlaceFlow
+    val out = *e.kind match
+        TLoad(_, _) -> pf_place_read(w, e, f)
+        TField(_, _, _) -> pf_place_read(w, e, f)
+        TIndex(_, _, _) -> pf_place_read(w, e, f)
+        // An array's length is its type's: the receiver is named, not read.
+        TLen(recv, _) ->
+            val steps = place_steps(w, recv)
+
+            if steps.is_some() && pf_holds_elements(texpr_type(recv)) then pf_indexes(w, recv, f)
+            else pf_all(w, texpr_children(e), f)
+        TAddrOf(place, _) -> pf_handed_on(w, e.span, place, f)
+        TSlice(base, lo, hi, _, _) ->
+            if place_steps(w, base).is_none() then pf_all(w, texpr_children(e), f)
+            else
+                var g = pf_handed_on(w, e.span, base, f)
+
+                if lo.is_some() then g = pf_expr(w, lo.unwrap(), g)
+                if hi.is_some() then g = pf_expr(w, hi.unwrap(), g)
+
+                g
+        TStore(place, value, _, _) -> pf_target(w, place, "=", pf_expr(w, value, f))
+        TUpdate(place, op, value, _, _, _, _) -> pf_target(w, place, op, pf_expr(w, value, f))
+        TIncDec(place, op, _, _, _) -> pf_target(w, place, op, f)
+        TSlots(op, args, _, _) -> pf_slots(w, e, op, args, f)
+        TRecheck(after, _, _, _) -> pf_expr(w, after, f)
+        TLogical(_, left, right) ->
+            val l = pf_expr(w, left, f)
+
+            pf_meet(w, l, pf_expr(w, right, l))
+        TIf(cond, then_block, else_block, _) -> pf_if(w, cond, then_block, else_block, f)
+        TMatch(scrutinee, arms, _) -> pf_match(w, scrutinee, arms, f)
+        TBlockExpr(block) -> pf_block(w, block, f)
+        TWhile(_, _, _, _) -> pf_loop(w, e, f)
+        TDoWhile(_, _, _, _) -> pf_loop(w, e, f)
+        TLoop(_, _) -> pf_loop(w, e, f)
+        TFor(_, _, _, _, _, _, _, _) -> pf_loop(w, e, f)
+        TCFor(_, _, _, _, _, _) -> pf_loop(w, e, f)
+        TForEach(_, _, _, _, _, _) -> pf_loop(w, e, f)
+        TIterate(_, _, _, _, _, _, _, _) -> pf_loop(w, e, f)
+        TCheckedLoop(_, _, loop_expr) -> pf_expr(w, loop_expr, f)
+        TQuantifier(_, _, _, _, _, _, _) -> f
+        _ -> pf_all(w, texpr_children(e), f)
+
+    if texpr_type(e) == Never then return pf_dead()
+
+    out
+end pf_expr
+
+// A load of a place: where it is the local or a part of it, a read of that part, its indexes read
+// first; anything else is read as an expression.
+private pf_place_read(w: &PlaceWalk, e: TExpr, f: PlaceFlow) -> PlaceFlow
+    val steps = place_steps(w, e)
+
+    if steps.is_none() then return pf_all(w, texpr_children(e), f)
+
+    val g = pf_indexes(w, e, f)
+
+    pf_read(w, e.span, steps.unwrap(), false, g)
+    g
+end pf_place_read
+
+// The storage of a place handed on -- its address or a slice of it -- which code the check does not
+// follow may read: the whole of the part must be placed.
+private pf_handed_on(w: &PlaceWalk, at: Span, place: TExpr, f: PlaceFlow) -> PlaceFlow
+    val steps = place_steps(w, place)
+
+    if steps.is_none() then return pf_expr(w, place, f)
+
+    val g = pf_indexes(w, place, f)
+
+    pf_read(w, at, steps.unwrap(), true, g)
+    g
+end pf_handed_on
+
+// The slot forms that name a part of the local by its address: `slot_put` places it, `slot_vouch`
+// says the program answers for it, and `slot_take` reads it and leaves it empty.
+private pf_slots(w: &PlaceWalk, e: TExpr, op: string, args: Buf[TExpr], f: PlaceFlow) -> PlaceFlow
+    val target = if args.is_empty() then None else *args[0].kind match
+        TAddrOf(place, _) -> if place_steps(w, place).is_some() then Some(place) else None
+        _ -> None
+
+    if target.is_none() || (op != "slot_put" && op != "slot_take" && !vouch_form(op)) then
+        return pf_all(w, args, f)
+
+    val place = target.unwrap()
+    val steps = place_steps(w, place).unwrap()
+    var g = pf_indexes(w, place, f)
+
+    for i in 1..<args.len()
+        g = pf_expr(w, args[i], g)
+
+    if op == "slot_take"
+        pf_read(w, e.span, steps, false, g)
+        return emptied_at(w, g, known_prefix(steps))
+    end if
+
+    if exact(steps) then placed_at(g, path_of(steps)) else g
+end pf_slots
+
+private pf_all(w: &PlaceWalk, es: Buf[TExpr], f: PlaceFlow) -> PlaceFlow
+    var g = f
+
+    for item in es
+        g = pf_expr(w, item, g)
+
+    g
+end pf_all
+
+private pf_term(w: &PlaceWalk, term: TCondTerm, f: PlaceFlow) -> PlaceFlow = term match
+    TCondTest(c) -> pf_expr(w, c, f)
+    TCondIs(subject, _, _) -> pf_expr(w, subject, f)
+
+private pf_if(w: &PlaceWalk, cond: Buf[TCondTerm], then_block: TBlock, else_block: Option[TBlock],
+              f: PlaceFlow) -> PlaceFlow
+    var g = f
+    var failed = pf_dead()
+
+    for term in cond
+        g = pf_term(w, term, g)
+        failed = pf_meet(w, failed, g)
+
+    pf_meet(w, pf_block(w, then_block, g), pf_opt_block(w, else_block, failed))
+end pf_if
+
+private pf_match(w: &PlaceWalk, scrutinee: TExpr, arms: Buf[TArm], f: PlaceFlow) -> PlaceFlow
+    var into = pf_expr(w, scrutinee, f)
+    var out = pf_dead()
+
+    for arm in arms
+        var a = into
+
+        if arm.guard.is_some()
+            a = pf_expr(w, arm.guard.unwrap(), a)
+            into = pf_meet(w, into, a)
+        end if
+
+        out = pf_meet(w, out, pf_block(w, arm.body, a))
+
+    out
+end pf_match
+
+// -- loops ------------------------------------------------------------------------------------------
+
+// A loop, walked turn by turn until what is placed at its head stops changing, so a turn after the
+// first sees what an earlier one left empty. What leaves it is every `break` and the way it ends on
+// its own; a body that may run no turn at all places nothing the loop's way out can count on.
+private pf_loop(w: &PlaceWalk, e: TExpr, f: PlaceFlow) -> PlaceFlow
+    val entry = pf_loop_entry(w, e, f)
+    var head = entry
+    var exits = pf_dead()
+    var turns = 0
+
+    loop
+        val frame: &PlaceLoop = PlaceLoop(pf_dead(), pf_dead())
+
+        w.loops.push(frame)
+
+        val turn = pf_turn(w, e, head, frame)
+
+        w.loops.pop()
+        exits = pf_meet(w, frame.breaks, pf_opt_block(w, pf_loop_else(e), turn.1))
+
+        val next = pf_meet(w, entry, turn.0)
+
+        turns += 1
+
+        if pf_same(w, next, head) || turns > 32 then break
+
+        head = next
+
+    exits
+end pf_loop
+
+private pf_loop_entry(w: &PlaceWalk, e: TExpr, f: PlaceFlow) -> PlaceFlow = *e.kind match
+    TFor(_, _, lo, hi, _, _, _, _) -> pf_expr(w, hi, pf_expr(w, lo, f))
+    TCFor(init, _, _, _, _, _) -> pf_seq(w, init, None, f)
+    TForEach(_, _, seq, _, _, _) -> pf_expr(w, seq, f)
+    TIterate(_, _, init, _, _, _, _, _) -> pf_expr(w, init, f)
+    _ -> f
+
+private pf_loop_else(e: TExpr) -> Option[TBlock] = *e.kind match
+    TWhile(_, _, else_block, _) -> else_block
+    TDoWhile(_, _, else_block, _) -> else_block
+    TFor(_, _, _, _, _, _, else_block, _) -> else_block
+    TCFor(_, _, _, _, else_block, _) -> else_block
+    TForEach(_, _, _, _, else_block, _) -> else_block
+    TIterate(_, _, _, _, _, _, else_block, _) -> else_block
+    _ -> None
+
+// One turn from the head: the state it comes back to the head with, and the one it leaves with when
+// it ends on its own.
+private pf_turn(w: &PlaceWalk, e: TExpr, head: PlaceFlow, frame: &PlaceLoop) -> (PlaceFlow, PlaceFlow) =
+    *e.kind match
+        TWhile(cond, body, _, _) ->
+            var g = head
+            var failed = pf_dead()
+
+            for term in cond
+                g = pf_term(w, term, g)
+                failed = pf_meet(w, failed, g)
+
+            (pf_meet(w, pf_seq(w, body, None, g), frame.conts), failed)
+        TDoWhile(body, cond, _, _) ->
+            val c = pf_expr(w, cond, pf_meet(w, pf_seq(w, body, None, head), frame.conts))
+
+            (c, c)
+        TLoop(body, _) -> (pf_meet(w, pf_seq(w, body, None, head), frame.conts), pf_dead())
+        TFor(_, _, _, _, _, body, _, _) -> (pf_meet(w, pf_seq(w, body, None, head), frame.conts), head)
+        TCFor(_, cond, step, body, _, _) ->
+            val c = if cond.is_some() then pf_expr(w, cond.unwrap(), head) else head
+            val stepped = pf_seq(w, step, None, pf_meet(w, pf_seq(w, body, None, c), frame.conts))
+
+            (stepped, if cond.is_some() then c else pf_dead())
+        TForEach(_, _, _, body, _, _) -> (pf_meet(w, pf_seq(w, body, None, head), frame.conts), head)
+        TIterate(_, _, _, next, _, body, _, _) ->
+            val n = pf_expr(w, next, head)
+
+            (pf_meet(w, pf_seq(w, body, None, n), frame.conts), n)
+        _ -> (head, head)
