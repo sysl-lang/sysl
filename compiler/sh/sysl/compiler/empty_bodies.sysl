@@ -1,0 +1,142 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+
+// **A function whose body does nothing once its `if const` arms are chosen is not called.** A generic
+// library body that only speaks while compiling -- `placeholder_told`, whose arms are all
+// `compile_warning` or nothing -- is an empty body in every instance, and at `-O0` each instance was a
+// call and a symbol in every program printing that type. At `-O1` and up the inliner removed them; this
+// removes them at every level, from the tree rather than by name.
+//
+// A direct call of one is its arguments evaluated for their effects and nothing else
+// (`emit_expr.sysl`'s `gen_call`). The definition is still built, and a program drops it once the
+// finished module names it nowhere (`unnamed_empty_bodies`): a table slot, a test's runner, a hook the
+// compiler calls by symbol all still name it, and keep it.
+//
+// Not one of them, whatever its body:
+// - one whose symbol is a promise beyond its body: `@export` (a strong definition may replace a weak
+//   one at the link), a calling convention, a section;
+// - `@inline(never)`, which asks for the call to be there;
+// - `@track_caller`, `async`, `@abandons`, variadic: each makes a call more than its body;
+// - one with a contract or a measure, which the call or the entry checks;
+// - one whose address is taken, whose symbol is the function's identity (`&f == &f`);
+// - one that owns a parameter, whose entry is where the count is handed over;
+// - a precompiled one: its definition is the artifact's, and what the artifact's body does is the
+//   artifact's to say.
+//
+// **A body that only calls such bodies is one too**, with arguments that only read: the set grows
+// until a round adds nothing.
+find_empty_bodies(e: *Emit, p: TProgram) -> Set[string]
+    var out: Set[string] = set()
+    var candidates: Buf[usize] = buf()
+
+    for i in 0..<p.funcs.len()
+        val f = p.funcs[i]
+
+        if callable_as_nothing(f) && !e.address_taken.has(f.name) && !e.owning_funcs.has(f.name) &&
+           !e.asyncs.has(f.name) && !holds_string(p.precompiled, f.name) then candidates.push(i)
+
+    var grew = true
+
+    while grew
+        grew = false
+
+        for i in candidates
+            val f = p.funcs[i]
+
+            if !out.has(f.name) && block_does_nothing(f.body, out)
+                out.add(f.name)
+                grew = true
+
+    out
+end find_empty_bodies
+
+// Whether `f`'s marks leave a call of it nothing but its body.
+private callable_as_nothing(f: TFunc) -> bool =
+    !f.ghost && f.ret_ty == Unit && f.exported.is_none() && f.conv.is_none() && f.section.is_none() &&
+    !f.variadic && f.requires.is_empty() && f.ensures.is_empty() && f.variant.is_none() &&
+    !f.marks.noinline && !f.marks.track_caller && f.marks.async_at.is_none() && !f.marks.abandons
+
+// A block of nothing: statements that are each an expression of nothing, and no value or one of
+// nothing. An `if const` that chose an arm is a block expression of that arm; one that chose none is
+// an empty block; a `compile_warning` is a zero value of `()`, its whole effect said while compiling.
+// `empty` is the bodies already known to do nothing, a call of which with arguments that only read is
+// nothing too.
+private block_does_nothing(b: TBlock, empty: Set[string]) -> bool
+    for s in b.stmts
+        val nothing = s match
+            TExprStmt(x) -> expr_does_nothing(x, empty)
+            _ -> false
+
+        if !nothing then return false
+
+    b.result match
+        Some(x) -> expr_does_nothing(x, empty)
+        None -> true
+end block_does_nothing
+
+private expr_does_nothing(x: TExpr, empty: Set[string]) -> bool = *x.kind match
+    TZero(_) -> true
+    TUnitLit -> true
+    TBlockExpr(b) -> block_does_nothing(b, empty)
+    TSeq(xs) -> all_nothing(xs, empty)
+    TCall(name, args, _, _) -> empty.has(name) && all_reads(args)
+    _ -> false
+
+private all_nothing(xs: Buf[TExpr], empty: Set[string]) -> bool
+    for item in xs
+        if !expr_does_nothing(item, empty) then return false
+
+    true
+end all_nothing
+
+// Arguments that only read: literals, zero values and locals. A local of a body that does nothing is a
+// parameter, never a `ref` over volatile storage, which only a statement could declare.
+private all_reads(args: Buf[TExpr]) -> bool
+    for a in args
+        val reads = *a.kind match
+            TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TBoolLit(_) | TUnitLit |
+            TNullLit(_) | TZero(_) | TLoad(_, _) -> true
+            _ -> false
+
+        if !reads then return false
+
+    true
+end all_reads
+
+// The symbols an empty body may be defined under: its own and, where it was split, its body's behind a
+// borrowing entry (`owned_params.sysl`).
+empty_body_symbols(e: *Emit) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for name in e.empty_bodies
+        val symbol = symbol_of(e, name)
+
+        out.push(symbol)
+        out.push(owned_symbol(symbol))
+
+    out
+end empty_body_symbols
+
+// The ones of `symbols` that `named` does not hold: the empty bodies a program leaves out.
+unnamed_symbols(symbols: Buf[string], named: Set[string]) -> Set[string]
+    var out: Set[string] = set()
+
+    for s in symbols
+        if !named.has(s) then out.add(s)
+
+    out
+end unnamed_symbols
+
+// `funcs` without the ones `gone` names.
+without_funcs(funcs: Buf[IrFunc], gone: Set[string]) -> Buf[IrFunc]
+    if gone.is_empty() then return funcs
+
+    var out: Buf[IrFunc] = buf()
+
+    for f in funcs
+        if !gone.has(f.sig.name) then out.push(f)
+
+    out
+end without_funcs

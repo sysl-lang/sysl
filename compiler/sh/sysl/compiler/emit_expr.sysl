@@ -1895,6 +1895,16 @@ private gen_call(e: *Emit, name: string, args: Buf[TExpr], ty: Type, span: Span)
 
         return checked_answer(e, answered, ty, symbol)
 
+    // **A body that does nothing is not called** (`empty_bodies.sysl`): the call is its arguments,
+    // each evaluated for what it does and let go of with the statement, as a borrowed argument is. A
+    // read that does nothing -- a literal, a local read plainly -- is not even made.
+    if e.empty_bodies.has(name)
+        for a in args
+            if !reads_nothing(e, a) then gen_expr(e, a)
+
+        return VNothing
+    end if
+
     // A factory whose answer this frame holds no longer than itself lays it here (`stack_box.sysl`).
     gen_frame_call(e, name, args, ty, span) match
         Some(v) -> return v
@@ -1951,6 +1961,15 @@ private gen_call(e: *Emit, name: string, args: Buf[TExpr], ty: Type, span: Span)
     assume_ensures(e, name, args, answered)
     r
 end gen_call
+
+// Whether evaluating `a` has no effect at all, so an argument nothing receives need not be produced: a
+// literal, a zero value, or a local read with a plain load (a `ref` over volatile storage is a read the
+// program asked for).
+private reads_nothing(e: *Emit, a: TExpr) -> bool = *a.kind match
+    TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TBoolLit(_) | TUnitLit | TNullLit(_) |
+    TZero(_) -> true
+    TLoad(name, ty) -> is_plain_access(ref_access(e, name, ty))
+    _ -> false
 
 // One end of a varargs walk: the intrinsic call, and the flag that declares the pair.
 private gen_va_intrinsic(e: *Emit, symbol: string, ap: TExpr) -> Val
