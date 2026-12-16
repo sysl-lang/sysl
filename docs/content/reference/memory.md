@@ -3921,6 +3921,86 @@ read-only pointer, and a view taken of a `*const T` is a `[]const T`. What it do
 storage behind an address it leads to: a `*T` field of the pointee is written exactly as that pointer
 allows. `ptr_cast` reaches between the two, as it reaches between any two pointers.
 
+**What is reached through one stays read-only, however it is reached.** `&` of a place reached
+through a `*const T`, or of a part of an element of a `[]const T`, is a `*const T`; a view of an
+array field reached either way is a `[]const T`. Neither is a writable pointer or a writable slice,
+or the `&` and the brackets would be the way around the `const`:
+
+```sysl
+struct Id
+    n: int
+    bytes: [4]u8
+
+first(p: *const Id) -> int
+    val n: *const int = &p.n
+    val s: []const u8 = p.bytes[..]
+    *n + int(s[0])
+
+var id = Id(5, [1, 2, 3, 4])
+
+println(first(&id))
+```
+
+```output
+6
+```
+
+```sysl
+struct Id
+    bytes: [4]u8
+
+poke(p: *const Id)
+    val s: []u8 = p.bytes[..]
+    s[0] = 9
+```
+
+```error
+a '[]const byte' views elements it may not write, and a '[]byte' is a licence to write them
+```
+
+### A member that reads its receiver in place: `*const self`
+
+A method that takes `*const self` is handed the receiver by address, as a `*self` one is, and may
+not write through it, as a `*const T` parameter may not. So it may be called on anything that can be
+read — a `val`, a field or element of one, what a `*const T` points at, an element of a `[]const T`,
+a temporary — and no copy of the receiver is made, which is what a large struct, or one whose view
+is answered (`@views(self)`), wants:
+
+```sysl
+struct Name
+    bytes: [8]u8
+    len: int
+
+impl Name
+    @views(self)
+    view(*const self) -> []const u8 = self.bytes[0..<self.len]
+
+val n = Name([104, 105, 0, 0, 0, 0, 0, 0], 2)
+
+println(n.view().len, n.view()[1])
+```
+
+```output
+2 105
+```
+
+A write in its body is refused at the write, and so is a call of a `*self` member on `self`:
+
+```sysl
+struct C
+    n: int
+
+impl C
+    bump(*const self) = self.n += 1
+```
+
+```error
+This member takes '*const self', so it reads what it is called on and never writes it; a member that writes takes '*self'
+```
+
+How a trait's `*const self` member is implemented is in
+[traits](/reference/traits/#declaring-a-trait).
+
 ### `*nonnull T` — a pointer that is never null
 
 **`*nonnull T` is a raw pointer that is never the null address.** It has every operation a `*T` has
