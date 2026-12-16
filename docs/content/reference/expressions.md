@@ -1168,6 +1168,52 @@ back would evaluate the receiver and the index a second time, and on a place a c
 names, which has no address to read twice. An assignment to several places is a statement whatever
 its spelling, so `a, b := 1, 2` is refused too.
 
+### An assignment's value may be an indented block
+
+An assignment's operator takes what a [binding's `=`](/reference/declarations/#the-value-may-be-an-indented-block)
+takes: one expression, or an **indented block** under it whose trailing expression is the value
+stored. That holds of every assignment operator — `=`, a compound one such as `+=` or `|=`, and `:=`
+with its compound forms — and of every place, a field, an element or a dereferenced pointer as much
+as a local. The block's own bindings go out of scope with it, and a block of one expression is that
+expression:
+
+```sysl
+struct Counter
+    total: int
+    last: Option[int]
+
+impl Counter
+    add(*self, o: Option[int])
+        self.last =
+            o match
+                Some(n) -> Some(n * 2)
+                None -> None
+        self.total +=
+            val step = self.last.unwrap_or(0)
+
+            step + 1
+
+var c = Counter(0, None)
+
+c.add(Some(4))
+c.add(None)
+
+var xs = [1, 2, 3]
+
+xs[1] =
+    if c.total > 5 then 50 else 5
+
+println(c.total, c.last.is_some(), xs[1])
+```
+
+```output
+10 false 50
+```
+
+A line ending in an assignment operator therefore never continues onto the next as a line ending
+in `+` does ([lexical structure](/reference/lexical/#an-unbracketed-line-continues-after-an-operator)):
+the value goes under the operator, indented, or on the operator's own line.
+
 ### Statement position discards a block's value
 
 A block's value is its trailing expression — but where the block's own value is unused, the block has
