@@ -442,6 +442,56 @@ private slr_counted() -> string = raw"""
 slr_counted_snapshot()
     slr_prints(slr_counted(), "first! second!\n")
 
+// A reader of a struct holding a counted reference that renders it through interpolations. The rendering
+// writes only its own buffer, so a reader that does nothing else is lent its caller's storage; one that
+// also runs a closure replacing the reference reads a snapshot, whose count keeps the old tag alive
+// until the frame gives the snapshot back -- an early free would print its drop before the line the
+// reader reads it on, or read freed memory there.
+private slr_rendered() -> string = raw"""
+    struct Tag
+        id: int
+
+    impl Drop for Tag
+        drop(self) = println("drop", self.id)
+
+    struct Named
+        cells: [40]i64
+        t: &Tag
+
+        @noinline
+        label(self) -> string = s"#${self.t.id}:${self.cells[3]}" + f"${self.t.id}%03d"
+
+        @noinline
+        said(self, f: &Fn() -> unit) -> string
+            val before = s"${self.t.id}"
+            f()
+            s"$before/${self.t.id}"
+
+    struct Holder
+        n: Named
+
+        @noinline
+        reads(*self) -> string = self.n.label()
+
+    main()
+        var h = Holder(Named([3; 40], Tag(1)))
+        val p = &h
+        println(h.reads())
+        println(h.n.said(() -> p.n.t = Tag(2)), h.n.t.id)
+        println(h.reads())
+        println("end")
+    """
+
+// guards: a reader rendering a counted field through interpolations is lent, and a writer's snapshot holds
+@test("a reader rendering a counted field through interpolations is lent, and one beside a replacing closure reads its snapshot")
+slr_rendered_counted()
+    val body = slr_body(slr_ir(slr_rendered()), "Holder.reads")
+
+    assert(!body.contains("alloca %struct.Named"), body)
+    assert(!body.contains("llvm.memcpy"), body)
+    slr_prints(slr_rendered(), "#1:3001\n1/1 2\n#2:3002\nend\ndrop 1\ndrop 2\n")
+end slr_rendered_counted
+
 // -- the closed world --------------------------------------------------------------------------------
 
 // A call through a table is judged by every method the slot holds only where the build sees every

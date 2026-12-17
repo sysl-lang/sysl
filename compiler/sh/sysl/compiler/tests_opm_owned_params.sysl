@@ -96,6 +96,55 @@ opm_string_temp_moves()
         assert_eq(opm_takes(ir), 0)
         assert_eq(opm_count(ir, "call void @arc.release_maybe("), 0)
 
+// guards: an interpolated literal's block value is a temporary the frame holds
+@test("an s-string, and one holding another, are temporaries handed over to an owned parameter with no pair")
+opm_block_temp_moves()
+    val src = "struct D\n    m: string\n\nmk(m: string) -> D = D(m)\n\n" +
+              "ss(v: int) -> usize = mk(s\"v=$v\").m.len\n\n" +
+              "lit(a: string) -> usize = mk(s\"<${s\"$a!\"}>\").m.len\n\nprintln(ss(3), lit(\"a\"))\n"
+
+    // The inner literal of `lit` is a hole's temporary, given back once the outer string is built; the
+    // outer one is handed over, so no other count goes back.
+    for item in [("ss", 0), ("lit", 1)]
+        val ir = opm_program_ir(src, item.0)
+
+        if ir == "skipped" then return
+
+        assert(ir.contains("@mk$$sysl.owned("), ir)
+        assert(!ir.contains("@mk$$sysl-zero("), ir)
+        assert_eq(opm_takes(ir), 0)
+        assert_eq(opm_count(ir, "call void @arc.release_maybe("), item.1)
+end opm_block_temp_moves
+
+// The value read after the hand-over is the one the literal made, and every tag goes once,
+// where its last holder lets it go: an early free would print its drop before the line that reads it.
+@test("an s-string or an f-string handed to an owned parameter is read after the call, each tag dropped once and in order")
+opm_block_temp_heap()
+    if !lbr_ready() then return
+
+    val ran = opm_counted(opm_tag + raw"""
+        struct Named
+            t: &Tag
+            m: string
+
+        name(t: &Tag, m: string) -> Named = Named(t, m)
+
+        main()
+            val g: &Tag = Tag(1)
+            val n = name(Tag(3), s"tag ${g.id}")
+            val m = name(g, s"<${n.m}|${s"${n.t.id}"}>")
+            println(n.m, n.t.id, m.m, g.id)
+            var all: Buf[Named] = buf()
+            for i in 0..<2
+                all.push(name(Tag(10 + i), f"${i}%03d"))
+            println(all[0].m, all[1].m, all[1].t.id, n.m)
+            println("end")
+        """, [])
+
+    assert_eq(ran.0, "tag 1 3 <tag 1|3> 1\n000 001 11 tag 1\nend\ndrop 10\ndrop 11\ndrop 3\ndrop 1\n")
+    assert(!ran.1.contains("still live"), ran.1)
+end opm_block_temp_heap
+
 // A call whose argument is not at its last use would retain it for the owned body; `wrap` answers at
 // +0 from its parameter, so the call goes through its +0 entry instead (`zero_entry.sysl`), lending
 // the local, and the answer's count, read in a stretch that releases nothing, is dropped with its

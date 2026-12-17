@@ -185,6 +185,39 @@ lrw_own_buffer()
         println(n, tb.order.len())
         """, "3 1\n")
 
+// guards: the runtime buffer's definitions write only the buffer and the string they hand back
+@test("lrw_ a child renders a lent node's name through an s-string, a specifier, 'to_string' and a callee's own string")
+lrw_renders_lent()
+    lrw_prints(lrw_tree() + raw"""
+        label(t: &Ty, depth: int) -> string
+            var out = s"${t.name}@$depth"
+            for k in t.kids do out = out + s"[${k.name}]"
+            out
+
+        val got: (string, string, string) = scope((s) ->
+            val a = s.spawn(() -> label(tb.types.get("a").unwrap(), 0))
+            val b = s.spawn(() -> f"${tb.order.len()}%03d|${tb.order[0]}%-3s|")
+            val c = s.spawn(() -> (40 + int(tb.order.len())).to_string() + s"[${tb.order[0]}]")
+            (a.join(), b.join(), c.join()))
+
+        println(got.0, got.1, got.2)
+        """, "a@0[a.0][a.1] 001|a  | 41[a]\n")
+
+// The interpolation's string is a value of the child's own; storing it into what the lend reaches is
+// the store's write, refused as any other.
+@test("lrw_ a child storing an s-string into a lent node's field is refused at the store")
+lrw_rendered_into_lent()
+    lrw_refused(raw"""
+        import sysl.threads.scope
+
+        struct Label
+            text: string
+
+        val l: &Label = Label("a")
+
+        scope((s) -> s.spawn(() -> l.text = s"${l.text}!").join())
+        """, lrw_child_tail("'='", "'l.text', a field of a 'Label'", "l", "a 'Label'"))
+
 @test("lrw_ an 'Atomic' and a 'Mutex' the lent graph holds are written, as through a '&sync T'")
 lrw_guarded_writes()
     lrw_prints(raw"""
