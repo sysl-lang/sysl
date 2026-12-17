@@ -58,7 +58,7 @@ end change_of
 // The commands, as `--help` and a mistake show them.
 config_usage() -> string =
     "usage: sysl config <command> [--dry-run] [-C <dir>]\n" +
-    "  dep add <coordinate>[@<version>] [--optional] [--if <cond>] [--label <l>]\n" +
+    "  dep add <coordinate>[@<version>] [--member <name>] [--optional] [--if <cond>] [--label <l>]\n" +
     "  dep remove <label>\n" +
     "  dep <label> [--features +a,-b] [--set <option>=<value>]...\n" +
     "  feature add <f> [--doc <text>] [--default] [--enables a,b] [--if <cond>]\n" +
@@ -259,17 +259,30 @@ end config_get
 
 // -- dependencies ---------------------------------------------------------------------------------
 
+// What was asked for with `--member <name>` taken in: the member's coordinate, labelled by its name.
+private asked_member(asked: Asked, c: &ConfigCommand) -> Result[Asked, string]
+    val member = flag_of(c, "--member") match
+        None -> return Ok(asked)
+        Some(m) -> m
+
+    if !is_member_name(member)
+        return Err(s"'--member $member' is no package's name — it names a member of the " +
+            "repository's workspace by its 'package.name', never by its directory")
+
+    Ok(Asked(member_coordinate(asked.coordinate, member), asked.version, member))
+end asked_member
+
 private planned_dep(text: string, c: &ConfigCommand) -> Result[ConfigChange, string]
     if c.words.len() < 2 then return Err(usage_of("dep"))
 
     val second = c.words[1]
 
     if second == "add"
-        only_flags(c, "--optional,--if,--label", "dep add")?
+        only_flags(c, "--optional,--if,--label,--member", "dep add")?
 
         if c.words.len() != 3 then return Err(usage_of("dep add"))
 
-        val asked = read_add_spec(c.words[2])?
+        val asked = asked_member(read_add_spec(c.words[2])?, c)?
         val version = asked.version match
             Some(v) -> v
             None -> return Err(s"'${asked.coordinate}' names no version — write it as " +
@@ -1051,15 +1064,24 @@ config_carried_out(given: ConfigCommand, say: string -> unit) -> Result[unit, st
                         "'sysl add <coordinate> <member directory>'")
             Err(_) -> ()
 
-        val asked = read_add_spec(c.words[2])?
+        val asked = asked_member(read_add_spec(c.words[2])?, c)?
+        val member = coordinate_member(asked.coordinate)
+        val repository = coordinate_repository(asked.coordinate)
 
+        // A member's releases are its own tags, `<member>/v<version>`.
         if asked.version.is_none()
-            val pinned = newest_release(tags_of(asked.coordinate)?) match
-                None -> return Err(s"${asked.coordinate} has no version tag, so there is nothing " +
-                    "to pin — a package is published by tagging it 'v<major>.<minor>.<patch>'")
+            val pinned = newest_release(member_tags(tags_of(repository)?, member)) match
+                None ->
+                    if !member.is_empty()
+                        return Err(s"$repository has no tag '$member/v<version>', so there is " +
+                            s"nothing to pin — a member is published by tagging it " +
+                            s"'$member/v<major>.<minor>.<patch>'")
+
+                    return Err(s"$repository has no version tag, so there is nothing " +
+                        "to pin — a package is published by tagging it 'v<major>.<minor>.<patch>'")
                 Some(v) -> release_shown(v)
 
-            c.words[2] = s"${asked.coordinate}@$pinned"
+            c.words[2] = s"$repository@$pinned"
 
     val change = config_edited(text, c)?
     val renaming = c.words[0] == "fix" && has_legacy_manifest(c.dir)

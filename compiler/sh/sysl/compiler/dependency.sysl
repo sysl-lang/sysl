@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.hocon.Value
 import sysl.buf.{Buf, buf}
-import sysl.text.{join, split, Search}
+import sysl.text.{join, Search}
 
 // Where a dependency's source comes from.
 //
@@ -230,11 +230,11 @@ is_git_dependency(dep: &Dependency) -> bool = dependency_coordinate(dep).is_some
 // package should be fetchable by someone who has no account anywhere.
 clone_url(coordinate: string) -> string = s"https://${without_major(coordinate)}.git"
 
-// **A member of a repository is named by the repository's coordinate, `//`, and the member's
-// directory** -- `github.com/sysl-lang/sblas//pool-workers`, the spelling Terraform gives a
-// subdirectory of a module source. It is what `member = "pool-workers"` beside `git` reads as, and it
-// is the identity selection, `sysl.sum` and the canonical prefix go by. A written coordinate never
-// holds `//` (`check_coordinate`), so no coordinate is ever mistaken for a member and none is lost.
+// **A member of a repository is keyed by the repository's coordinate, `//`, and the member's
+// `package.name`** -- `github.com/e/mono//geom`, what `member = "geom"` beside `git` reads as. It is
+// the identity selection goes by, and its canonical prefix is `github.com.e.mono.geom`; the member is
+// released by the tag `geom/v1.2.0` (`fetch_tag`). A written coordinate never holds `//`
+// (`check_coordinate`), so no coordinate is ever mistaken for a member and none is lost.
 val MemberSeparator: string = "//"
 
 // The repository part of a coordinate, a member's directory set aside.
@@ -244,8 +244,8 @@ coordinate_repository(coordinate: string) -> string
         Some(at) -> coordinate[0..<at]
 end coordinate_repository
 
-// The member directory a coordinate names inside its repository, or the empty string for the
-// repository's root package.
+// The member a coordinate names inside its repository, by `package.name`, or the empty string for
+// the repository's root package.
 coordinate_member(coordinate: string) -> string
     coordinate.index_of(MemberSeparator) match
         None -> ""
@@ -257,8 +257,35 @@ end coordinate_member
 member_coordinate(repository: string, member: string) -> string =
     if member.is_empty() || member == "." then repository else s"$repository$MemberSeparator$member"
 
-// The coordinate with its `/vN` suffix removed, which is the repository itself. A member's directory
-// is set aside first, since the suffix belongs to the repository and not to the directory.
+// **The git tag a package is fetched at**: `v1.2.0` for a repository's root package, and
+// `geom/v1.2.0` for its member `geom` -- Go's convention for a module in a subdirectory, so each
+// member is released on its own. A pin is its commit, or the tag a fetched member's sibling is read
+// at (`resolve.sysl`'s `siblings_in`), which is carried as a pin.
+fetch_tag(coordinate: string, v: Release) -> string
+    if is_rev(v) then return v.rev
+
+    val member = coordinate_member(coordinate)
+
+    if member.is_empty() then s"v${release_shown(v)}" else s"$member/v${release_shown(v)}"
+end fetch_tag
+
+// Whether a pin names a tag rather than a commit: a fetched member's sibling, read at the tag the
+// member was fetched at.
+is_tag_pin(v: Release) -> bool = is_rev(v) && !is_commit_sha(v.rev)
+
+// A tag read back as what it names: a root release `vX.Y.Z` as that version, and anything else -- a
+// member's `geom/v1.2.0`, a commit -- as a pin of it.
+release_of_fetch_tag(tag: string) -> Release
+    if tag.starts_with("v")
+        release_of(tag[1..<tag.bytes.len]) match
+            Ok(v) -> return v
+            Err(_) -> ()
+
+    release_at_rev(tag)
+end release_of_fetch_tag
+
+// The coordinate with its `/vN` suffix removed, which is the repository itself. A member's name is
+// set aside first, since the suffix belongs to the repository and not to the member.
 without_major(coordinate: string) -> string
     val repository = coordinate_repository(coordinate)
 
@@ -548,10 +575,11 @@ private read_origin(sub: Value, where: string) -> Result[Origin, string]
             return Err(s"'$where' names a 'path' and a 'rev' — a path dependency is the " +
                 "directory as it is now, and there is no repository to pin a commit of")
 
-        // A member picks a directory of a fetched repository; a path already names its directory.
+        // A member is looked up in a fetched repository's workspace; a path already names its
+        // directory.
         if sub.get("member").is_some()
-            return Err(s"'$where' names a 'path' and a 'member' — a member is a directory of the " +
-                "repository a 'git' coordinate fetches, and a path dependency names its directory " +
+            return Err(s"'$where' names a 'path' and a 'member' — a member is a package of the " +
+                "workspace a 'git' coordinate fetches, and a path dependency names its directory " +
                 "itself: write the member's directory into the 'path'")
 
         val dir = scalar_text(sub, "path")
@@ -596,41 +624,28 @@ private read_origin(sub: Value, where: string) -> Result[Origin, string]
     Ok(Git(coordinate, version))
 end read_origin
 
-// An entry's `member`: a directory of the fetched repository, written relative to its root as a
-// workspace's list writes one, or the empty string where the entry names the repository's root
-// package. It may not climb out of the repository, and `.` is refused rather than read as the root,
-// since leaving the key out already says that.
+// An entry's `member`: the `package.name` of one member of the workspace the fetched repository's
+// root declares, or the empty string where the entry names the repository's root package. **It is a
+// name and never a directory**, so a repository may move its members around without breaking a
+// consumer; the fetch looks it up in the root's `workspace` list (`fetch.sysl`'s `member_root`).
 private read_member(sub: Value, where: string) -> Result[string, string]
     if sub.get("member").is_none() then return Ok("")
 
-    val dir = sub.get("member").unwrap()
-
-    val text = text_of(dir) match
+    val text = text_of(sub.get("member").unwrap()) match
         Some(s) -> s
-        None -> return Err(s"'$where.member' is not a string — it is a directory of the repository, " +
-            "in quotes: member = \"pool-workers\"")
+        None -> return Err(s"'$where.member' is not a string — it is the 'package.name' of a member " +
+            "of the repository's workspace, in quotes: member = \"geom\"")
 
-    if !is_member_dir(text)
-        return Err(s"'$where.member' is '$text', which is not a directory below the repository — a " +
-            "member is written relative to the repository's root, as its workspace lists it; leave " +
-            "'member' out to name the root package")
+    if !is_member_name(text)
+        return Err(s"'$where.member' is '$text', which is no package's name — 'member' names a " +
+            "member of the repository's workspace by its 'package.name', never by its directory; " +
+            "leave it out to name the root package")
 
     Ok(text)
 end read_member
 
-// Whether text names a directory strictly below a repository's root: segments joined by single `/`,
-// none of them empty, `.` or `..`, and no `:` or `\`, which a directory meant to be the same on
-// every machine has no use for.
-is_member_dir(text: string) -> bool
-    if text.is_empty() || text.index_of("\\").is_some() || text.index_of(":").is_some() then return false
-
-    val parts = split(text, "/")
-
-    for i in 0..<parts.len
-        if parts[i] == "" || parts[i] == "." || parts[i] == ".." then return false
-
-    true
-end is_member_dir
+// Whether text can be a member's `package.name`: not empty, and not a path (`names_a_path`).
+is_member_name(text: string) -> bool = !text.is_empty() && !names_a_path(text)
 
 // Whether text is a commit's sha as a pin writes one: lowercase hex, from git's usual seven-digit
 // abbreviation up to the whole forty.

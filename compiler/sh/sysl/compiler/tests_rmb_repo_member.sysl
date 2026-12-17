@@ -2,20 +2,24 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{entries, is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.fs.{is_dir, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
 import sysl.process.capture
 import sysl.text.{cstring, join, Search}
 
-// A dependency on a MEMBER of a repository, `member = "<dir>"` beside `git`
-// (`reference/packages.md § A member of a repository`): what the manifest accepts and refuses, the
-// identity it reads as, the one clone two members share, the `sysl.sum` lines, a member's siblings
-// fetched at the same tag, and `sysl add`'s spelling of it.
+// A dependency on one MEMBER of another repository's workspace, `member = "<package.name>"` beside
+// `git` (`reference/packages.md § Depending on one member of another repository`): what the manifest
+// accepts and refuses, the member found through the root's `workspace` list, its own tag
+// `<member>/v<version>`, its modules' names, its siblings read at its tag, the `sysl.sum` line, the
+// naming a member keeps when it moves in or out of its workspace, `sysl deps` and `sysl add --member`.
 //
-// **The repository is a real one, made on this machine**, and `github.com` is redirected to it through
-// git's own `url.<base>.insteadOf` in the environment every `git` this process starts inherits, so
-// nothing reaches the network. At `v0.1.0` it is a workspace: the root package `rep`, a member `pool`
-// naming the root with `workspace = true`, a member `util` naming nothing, a member `sib` naming
-// `util` with `path = "../util"`, and a directory `notpkg` that is no package. `v0.2.0` adds `late`.
+// **The repositories are real ones, made on this machine**, and `github.com` is redirected to them
+// through git's own `url.<base>.insteadOf` in the environment every `git` this process starts
+// inherits, so nothing reaches the network. `e/mono` is a workspace whose root package `mono` lists
+// `libs/*`: `geom` names its sibling `util` with `workspace = true`, `util` names nothing, `shape`
+// and `ring` (which also names `util`) stand alone. Its first commit is tagged `v1.0.0`,
+// `geom/v1.2.0`, `util/v0.1.0`, `shape/v0.3.0`, `ring/v0.1.0` and `nope/v1.0.0` (a tag naming no
+// member); the second changes `shape` and tags `shape/v0.4.0` and `geom/v1.3.0`. `e/plain` is one
+// package with no workspace, tagged `x/v0.1.0`.
 
 private extern "setenv" rmb_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
 
@@ -27,17 +31,6 @@ private rmb_set(name: string, value: string)
 
 private rmb_read(entry: string) -> Result[Manifest, string] =
     read_manifest(s"dependencies { $entry }")
-
-private rmb_v(minor: usize) -> Release = Release(0, minor, 0, "")
-
-private rmb_digest(c: string) -> string
-    var out = DigestPrefix
-
-    for i in 0..<64
-        out = out + c
-
-    out
-end rmb_digest
 
 private rmb_git(dir: string, args: []const string)
     var all: Buf[string] = buf()
@@ -63,31 +56,40 @@ private rmb_package(dir: string, name: string, deps: string, unit: string, body:
     write_text(s"$dir/$unit/$unit.sysl", s"module $unit\n\n$body\n").unwrap()
 end rmb_package
 
-// The repository at `<base>/e/rep.git`, tagged `v0.1.0` and `v0.2.0`; answers `<base>`.
+// Both repositories under one temporary base, which it answers.
 private rmb_repo() -> string
     val base = absolute_path(make_temp_dir("sysl-rmb-git").unwrap())
-    val dir = s"$base/e/rep.git"
+    val dir = s"$base/e/mono.git"
 
     make_dir_all(dir).unwrap()
     rmb_git(dir, ["init", "--quiet"])
-    rmb_package(dir, "rep", "workspace = [\"pool\", \"util\", \"sib\"]\n", "rep", "base() -> int = 40")
-    rmb_package(s"$dir/pool", "rep-pool", "dependencies { rep { workspace = true } }\n", "rep_pool",
-                "answer() -> int = rep.base() + 2")
-    rmb_package(s"$dir/util", "rep-util", "", "rep_util", "seven() -> int = 7")
-    rmb_package(s"$dir/sib", "rep-sib", "dependencies { util { path = \"../util\" } }\n", "rep_sib",
-                "twice() -> int = rep_util.seven() * 2")
-    make_dir_all(s"$dir/notpkg").unwrap()
-    write_text(s"$dir/notpkg/notes.txt", "not a package\n").unwrap()
+    rmb_package(dir, "mono", "workspace = [\"libs/*\"]\n", "mono", "base() -> int = 40")
+    rmb_package(s"$dir/libs/geom", "geom", "dependencies { util { workspace = true } }\n", "geom",
+                "area() -> int = util.seven() * 6")
+    rmb_package(s"$dir/libs/util", "util", "", "util", "seven() -> int = 7")
+    rmb_package(s"$dir/libs/shape", "shape", "", "shape", "sides() -> int = 3")
+    rmb_package(s"$dir/libs/ring", "ring", "dependencies { util { workspace = true } }\n", "ring",
+                "rim() -> int = util.seven()")
     rmb_git(dir, ["add", "-A"])
     rmb_git(dir, ["commit", "--quiet", "-m", "one"])
-    rmb_git(dir, ["tag", "v0.1.0"])
 
-    rmb_package(dir, "rep", "workspace = [\"pool\", \"util\", \"sib\", \"late\"]\n", "rep",
-                "base() -> int = 40")
-    rmb_package(s"$dir/late", "rep-late", "", "rep_late", "late() -> int = 2")
+    for tag in ["v1.0.0", "geom/v1.2.0", "util/v0.1.0", "shape/v0.3.0", "ring/v0.1.0", "nope/v1.0.0"]
+        rmb_git(dir, ["tag", tag])
+
+    rmb_package(s"$dir/libs/shape", "shape", "", "shape", "sides() -> int = 4")
     rmb_git(dir, ["add", "-A"])
     rmb_git(dir, ["commit", "--quiet", "-m", "two"])
-    rmb_git(dir, ["tag", "v0.2.0"])
+    rmb_git(dir, ["tag", "shape/v0.4.0"])
+    rmb_git(dir, ["tag", "geom/v1.3.0"])
+
+    val plain = s"$base/e/plain.git"
+
+    make_dir_all(plain).unwrap()
+    rmb_git(plain, ["init", "--quiet"])
+    rmb_package(plain, "plain", "", "plain", "one() -> int = 1")
+    rmb_git(plain, ["add", "-A"])
+    rmb_git(plain, ["commit", "--quiet", "-m", "one"])
+    rmb_git(plain, ["tag", "x/v0.1.0"])
 
     rmb_set("GIT_CONFIG_COUNT", "1")
     rmb_set("GIT_CONFIG_KEY_0", s"url.file://$base/.insteadOf")
@@ -108,6 +110,8 @@ private rmb_cache() -> string = absolute_path(make_temp_dir("sysl-rmb-cache").un
 private rmb_resolve(root: string, sums: Sums, cache: string) -> Result[Graph, string] =
     resolve_graph(root, manifest_of_package(root).unwrap(), sums, cache)
 
+private val RmbGeom: string = "geom { git = \"github.com/e/mono\", member = \"geom\", version = \"1.2.0\" }"
+
 // Each package of a graph other than the root, as `<canonical>@<version>`, in the graph's order.
 private rmb_packages(g: &Graph) -> string
     var out: Buf[string] = buf()
@@ -125,7 +129,7 @@ private rmb_dir_of(g: &Graph, canonical: string) -> string
     "<none>"
 end rmb_dir_of
 
-// The coordinates `sysl.sum` records, in the order the file is written in.
+// The lines `sysl.sum` would hold, digests left out, in the order the file is written in.
 private rmb_recorded(sums: &Sums) -> string
     var out: Buf[string] = buf()
 
@@ -139,257 +143,6 @@ private rmb_clean(dirs: []const string)
     for d in dirs
         remove_dir_all(d).unwrap_or(())
 
-// -- the manifest -----------------------------------------------------------------------------------
-
-@test("rmb: a member reads as the repository's coordinate, '//', and the directory")
-rmb_member_identity()
-    val m = rmb_read("pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }").unwrap()
-    val d = m.dependencies[0]
-
-    assert_eq(dependency_coordinate(d).unwrap(), "github.com/e/rep//pool")
-    assert_eq(dependency_canonical(d), "github.com.e.rep.pool")
-    assert_eq(coordinate_repository("github.com/e/rep//pool"), "github.com/e/rep")
-    assert_eq(coordinate_member("github.com/e/rep//pool"), "pool")
-    assert_eq(clone_url("github.com/e/rep//pool"), "https://github.com/e/rep.git")
-    assert_eq(fetch_directory("/c", "github.com/e/rep//pool", rmb_v(1)), "/c/github.com/e/rep/@v0.1.0")
-    assert_eq(package_directory("/c", "github.com/e/rep//pool", rmb_v(1)),
-              "/c/github.com/e/rep/@v0.1.0/pool")
-
-    // A nested member keeps its slashes in the coordinate and its dots in the prefix.
-    val nested = rmb_read("w { git = \"github.com/e/rep\", member = \"tools/w\", version = \"0.1.0\" }")
-        .unwrap()
-
-    assert_eq(dependency_canonical(nested.dependencies[0]), "github.com.e.rep.tools.w")
-
-@test("rmb: the root coordinate reads exactly as it did")
-rmb_root_coordinate_unchanged()
-    val m = rmb_read("rep { git = \"github.com/e/rep\", version = \"0.1.0\" }").unwrap()
-    val d = m.dependencies[0]
-
-    assert_eq(dependency_coordinate(d).unwrap(), "github.com/e/rep")
-    assert_eq(dependency_canonical(d), "github.com.e.rep")
-    assert_eq(coordinate_member("github.com/e/rep"), "")
-    assert_eq(package_directory("/c", "github.com/e/rep", rmb_v(1)), "/c/github.com/e/rep/@v0.1.0")
-
-@test("rmb: a member of a /vN coordinate keeps the major on the repository")
-rmb_member_of_a_major()
-    val m = rmb_read("p { git = \"github.com/e/rep/v2\", member = \"pool\", version = \"2.1.0\" }").unwrap()
-
-    assert_eq(dependency_canonical(m.dependencies[0]), "github.com.e.rep.v2.pool")
-    assert_eq(clone_url("github.com/e/rep/v2//pool"), "https://github.com/e/rep.git")
-    assert_eq(repository_name("github.com/e/rep/v2//pool"), "rep")
-    assert(rmb_read("p { git = \"github.com/e/rep/v2\", member = \"pool\", version = \"1.0.0\" }")
-               .unwrap_err().contains("ending '/v2'"))
-
-@test("rmb: a member with a pinned rev reads, and is pinned at the sha")
-rmb_member_with_rev()
-    val m = rmb_read("p { git = \"github.com/e/rep\", member = \"pool\", rev = \"0123456\" }").unwrap()
-
-    assert_eq(dependency_coordinate(m.dependencies[0]).unwrap(), "github.com/e/rep//pool")
-    assert(is_rev(dependency_version(m.dependencies[0]).unwrap()))
-
-@test("rmb: a member beside a path is refused, with the exact error")
-rmb_member_with_path_refused()
-    assert_eq(rmb_read("p { path = \"../rep\", member = \"pool\" }").unwrap_err(),
-              "'dependencies.p' names a 'path' and a 'member' — a member is a directory of the " +
-              "repository a 'git' coordinate fetches, and a path dependency names its directory " +
-              "itself: write the member's directory into the 'path'")
-
-@test("rmb: a member beside workspace = true is refused")
-rmb_member_with_workspace_refused()
-    assert(rmb_read("p { workspace = true, member = \"pool\" }").unwrap_err()
-               .starts_with("'dependencies.p' names 'workspace = true' and a 'git'"))
-
-@test("rmb: a member that is not a directory below the repository is refused, with the exact error")
-rmb_member_not_below_refused()
-    val want = "'dependencies.p.member' is '../x', which is not a directory below the repository — a " +
-               "member is written relative to the repository's root, as its workspace lists it; leave " +
-               "'member' out to name the root package"
-
-    assert_eq(rmb_read("p { git = \"github.com/e/rep\", member = \"../x\", version = \"0.1.0\" }")
-                  .unwrap_err(), want)
-
-    for bad in [".", "", "/abs", "a//b", "a/", "a/./b", "a/../b", "c:d", "a\\\\b"]
-        assert(rmb_read(s"p { git = \"github.com/e/rep\", member = \"$bad\", version = \"0.1.0\" }")
-                   .is_err(), bad)
-
-    assert(rmb_read("p { git = \"github.com/e/rep\", member = [x], version = \"0.1.0\" }").unwrap_err()
-               .starts_with("'dependencies.p.member' is not a string"))
-
-@test("rmb: the root and a member of one repository are two dependencies; one member twice is one too many")
-rmb_unique_by_member()
-    assert(rmb_read("rep { git = \"github.com/e/rep\", version = \"0.1.0\" }, " +
-                    "pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }").is_ok())
-    assert_eq(rmb_read("a { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }, " +
-                       "b { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }")
-                  .unwrap_err(),
-              "'github.com/e/rep//pool' is named by 'a' and 'b' — one package is one dependency, and " +
-              "a module gets one version of it")
-
-@test("rmb: a member's sysl.sum line reads back byte for byte beside the root's")
-rmb_sum_line_is_stable()
-    val text = s"github.com/e/rep v0.1.0 ${rmb_digest("a")}\n" +
-               s"github.com/e/rep//pool v0.1.0 ${rmb_digest("a")}\n"
-    val sums = sums_read(text).unwrap()
-
-    assert_eq(sum_of(sums, "github.com/e/rep//pool", rmb_v(1)).unwrap(), rmb_digest("a"))
-    assert_eq(sums_render(sums), text)
-
-// -- resolution, against the repository made here ---------------------------------------------------
-
-@test("rmb: a member is fetched, read from its directory, and recorded under its own coordinate")
-rmb_member_resolved()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("util { git = \"github.com/e/rep\", member = \"util\", version = \"0.1.0\" }")
-    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
-
-    assert_eq(rmb_packages(g), "github.com.e.rep.util@0.1.0")
-    assert_eq(rmb_dir_of(g, "github.com.e.rep.util"), s"$cache/github.com/e/rep/@v0.1.0/util")
-    assert_eq(rmb_recorded(g.sums), "github.com/e/rep//util v0.1.0")
-    assert_eq(sum_of(g.sums, "github.com/e/rep//util", rmb_v(1)).unwrap(),
-              recorded_hash(fetch_directory(cache, "github.com/e/rep", rmb_v(1))).unwrap())
-
-    // Again against what was recorded: the same answer, and the file unchanged.
-    val again = rmb_resolve(root, g.sums, cache).unwrap()
-
-    assert(!again.sums_changed)
-    assert_eq(rmb_packages(again), "github.com.e.rep.util@0.1.0")
-    rmb_clean([base, cache, root])
-
-@test("rmb: a member naming its root with workspace = true gets the root at the same tag")
-rmb_member_names_root_by_workspace()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }")
-    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
-
-    assert_eq(rmb_packages(g), "github.com.e.rep@0.1.0 github.com.e.rep.pool@0.1.0")
-    assert_eq(rmb_dir_of(g, "github.com.e.rep"), s"$cache/github.com/e/rep/@v0.1.0")
-    assert_eq(rmb_recorded(g.sums), "github.com/e/rep v0.1.0, github.com/e/rep//pool v0.1.0")
-    rmb_clean([base, cache, root])
-
-@test("rmb: a member naming a sibling with path = \"../util\" gets the sibling at the same tag")
-rmb_member_names_sibling_by_path()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("sib { git = \"github.com/e/rep\", member = \"sib\", version = \"0.1.0\" }")
-    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
-
-    assert_eq(rmb_packages(g), "github.com.e.rep.sib@0.1.0 github.com.e.rep.util@0.1.0")
-    assert_eq(rmb_recorded(g.sums), "github.com/e/rep//sib v0.1.0, github.com/e/rep//util v0.1.0")
-    rmb_clean([base, cache, root])
-
-@test("rmb: two members of one repository at one tag share one clone and one cache entry")
-rmb_two_members_one_fetch()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }, " +
-                           "util { git = \"github.com/e/rep\", member = \"util\", version = \"0.1.0\" }")
-    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
-
-    assert_eq(rmb_packages(g),
-              "github.com.e.rep@0.1.0 github.com.e.rep.pool@0.1.0 github.com.e.rep.util@0.1.0")
-    assert_eq(join(sort_names(entries(s"$cache/github.com/e/rep").unwrap()).view(), " "),
-              "@v0.1.0 @v0.1.0.hash")
-
-    // Three lines, one per package, each pinning the one tree that was fetched.
-    val tree = recorded_hash(fetch_directory(cache, "github.com/e/rep", rmb_v(1))).unwrap()
-
-    assert_eq(rmb_recorded(g.sums),
-              "github.com/e/rep v0.1.0, github.com/e/rep//pool v0.1.0, github.com/e/rep//util v0.1.0")
-
-    for e in g.sums.entries
-        assert_eq(e.hash, tree)
-
-    rmb_clean([base, cache, root])
-
-@test("rmb: a member at one tag and the root asked for at a later one are selected apart")
-rmb_member_and_newer_root()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("rep { git = \"github.com/e/rep\", version = \"0.2.0\" }, " +
-                           "pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }")
-    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
-
-    // The root is a package of its own, so its highest minimum wins; the member stays where asked.
-    assert_eq(rmb_packages(g), "github.com.e.rep@0.2.0 github.com.e.rep.pool@0.1.0")
-    assert_eq(rmb_dir_of(g, "github.com.e.rep.pool"), s"$cache/github.com/e/rep/@v0.1.0/pool")
-    rmb_clean([base, cache, root])
-
-@test("rmb: a member that exists only at a later tag is refused at the earlier one, with the exact error")
-rmb_missing_member_refused()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val early = rmb_project("late { git = \"github.com/e/rep\", member = \"late\", version = \"0.1.0\" }")
-
-    assert_eq(rmb_resolve(early, empty_sums(), cache).unwrap_err(),
-              "github.com/e/rep v0.1.0 has no member 'late' — there is no directory 'late' in the " +
-              "repository at that version")
-
-    val later = rmb_project("late { git = \"github.com/e/rep\", member = \"late\", version = \"0.2.0\" }")
-
-    assert_eq(rmb_packages(rmb_resolve(later, empty_sums(), cache).unwrap()), "github.com.e.rep.late@0.2.0")
-    rmb_clean([base, cache, early, later])
-
-@test("rmb: a member directory that is no package is refused, with the exact error")
-rmb_non_package_refused()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("n { git = \"github.com/e/rep\", member = \"notpkg\", version = \"0.1.0\" }")
-
-    assert_eq(rmb_resolve(root, empty_sums(), cache).unwrap_err(),
-              "github.com/e/rep v0.1.0 has a directory 'notpkg' and no sysl.hocon in it — a member is " +
-              "a package, and a package is a directory holding one")
-    rmb_clean([base, cache, root])
-
-@test("rmb: a member's sum line that disagrees is caught, on a fresh clone and on a warm cache")
-rmb_sum_mismatch_caught()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("util { git = \"github.com/e/rep\", member = \"util\", version = \"0.1.0\" }")
-    val bad = sums_read(s"github.com/e/rep//util v0.1.0 ${rmb_digest("0")}\n").unwrap()
-    val want = "'github.com/e/rep//util' does not hash to what sysl.sum records for " +
-               "github.com/e/rep//util v0.1.0\n"
-
-    // Fresh: the clone is checked before it is put in place.
-    val fresh = rmb_resolve(root, bad, cache).unwrap_err()
-
-    assert(fresh.starts_with(want), fresh)
-    assert(!is_dir(fetch_directory(cache, "github.com/e/rep", rmb_v(1))))
-
-    // Warm: the root's clone is in the cache and agrees with its own line, and the member's is wrong.
-    val other = rmb_project("rep { git = \"github.com/e/rep\", version = \"0.1.0\" }")
-
-    rmb_resolve(other, empty_sums(), cache).unwrap()
-
-    val warm = rmb_resolve(root, bad, cache).unwrap_err()
-
-    assert(warm.starts_with(want), warm)
-    rmb_clean([base, cache, root, other])
-
-@test("rmb: vendoring two members of one repository copies the one clone")
-rmb_vendor_two_members()
-    val base = rmb_repo()
-    val cache = rmb_cache()
-    val root = rmb_project("pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }, " +
-                           "util { git = \"github.com/e/rep\", member = \"util\", version = \"0.1.0\" }")
-    val v = vendor_into(root, cache).unwrap()
-
-    assert_eq(v.selected, usize(3))
-    assert_eq(v.copied, usize(1))
-    assert(is_dir(s"$root/vendor/github.com/e/rep/@v0.1.0/pool"))
-
-    // And the project then builds its graph out of vendor/, with the network unreachable.
-    rmb_set("GIT_CONFIG_VALUE_0", "https://nowhere.invalid/")
-
-    val g = rmb_resolve(root, sums_at(root).unwrap(), cache_root(root).unwrap()).unwrap()
-
-    assert_eq(rmb_dir_of(g, "github.com.e.rep.util"), s"$root/vendor/github.com/e/rep/@v0.1.0/util")
-    rmb_clean([base, cache, root])
-
-// -- the build, and `sysl add` ----------------------------------------------------------------------
-
 private rmb_cli(args: []string) -> (int, string)
     var lines: Buf[string] = buf()
     val sink = &lines
@@ -398,7 +151,311 @@ private rmb_cli(args: []string) -> (int, string)
     (code, join(lines.view(), "\n"))
 end rmb_cli
 
-@test("rmb: a library imports a fetched member, and through it the root the member names")
+// -- the manifest -----------------------------------------------------------------------------------
+
+@test("rmb: a member is keyed by the repository and its package.name, and fetched at its own tag")
+rmb_member_identity()
+    val d = rmb_read(RmbGeom).unwrap().dependencies[0]
+    val v = Release(1, 2, 0, "")
+
+    assert_eq(dependency_coordinate(d).unwrap(), "github.com/e/mono//geom")
+    assert_eq(dependency_canonical(d), "github.com.e.mono.geom")
+    assert_eq(fetch_tag("github.com/e/mono//geom", v), "geom/v1.2.0")
+    assert_eq(fetch_tag("github.com/e/mono", v), "v1.2.0")
+    assert_eq(fetch_directory("/c", "github.com/e/mono//geom", v), "/c/github.com/e/mono/@geom/v1.2.0")
+    assert_eq(fetch_directory("/c", "github.com/e/mono", v), "/c/github.com/e/mono/@v1.2.0")
+
+    // The major suffix belongs to the repository, and the member's tag carries the whole version.
+    val two = rmb_read("geom { git = \"github.com/e/mono/v2\", member = \"geom\", version = \"2.0.1\" }")
+        .unwrap().dependencies[0]
+
+    assert_eq(dependency_coordinate(two).unwrap(), "github.com/e/mono/v2//geom")
+    assert_eq(fetch_tag("github.com/e/mono/v2//geom", Release(2, 0, 1, "")), "geom/v2.0.1")
+    assert_eq(clone_url("github.com/e/mono/v2//geom"), "https://github.com/e/mono.git")
+
+@test("rmb: a member with a rev is fetched at that commit, its tag convention aside")
+rmb_member_rev()
+    val d = rmb_read("geom { git = \"github.com/e/mono\", member = \"geom\", rev = \"3f9c2e1\" }")
+        .unwrap().dependencies[0]
+
+    assert_eq(dependency_coordinate(d).unwrap(), "github.com/e/mono//geom")
+    assert_eq(fetch_tag("github.com/e/mono//geom", release_at_rev("3f9c2e1")), "3f9c2e1")
+
+@test("rmb: a member is a package's name, never a directory, and only a git entry's")
+rmb_member_refusals()
+    assert_eq(rmb_read("g { git = \"github.com/e/mono\", member = \"libs/geom\", version = \"1.2.0\" }")
+                  .unwrap_err(),
+              "'dependencies.g.member' is 'libs/geom', which is no package's name — 'member' names a " +
+              "member of the repository's workspace by its 'package.name', never by its directory; " +
+              "leave it out to name the root package")
+    assert(rmb_read("g { git = \"github.com/e/mono\", member = \"..\", version = \"1.2.0\" }")
+               .unwrap_err().contains("is no package's name"))
+    assert(rmb_read("g { git = \"github.com/e/mono\", member = \"\", version = \"1.2.0\" }")
+               .unwrap_err().contains("is no package's name"))
+    assert_eq(rmb_read("g { git = \"github.com/e/mono\", member = [\"geom\"], version = \"1.2.0\" }").unwrap_err(),
+              "'dependencies.g.member' is not a string — it is the 'package.name' of a member of the " +
+              "repository's workspace, in quotes: member = \"geom\"")
+    assert_eq(rmb_read("g { path = \"../geom\", member = \"geom\" }").unwrap_err(),
+              "'dependencies.g' names a 'path' and a 'member' — a member is a package of the " +
+              "workspace a 'git' coordinate fetches, and a path dependency names its directory " +
+              "itself: write the member's directory into the 'path'")
+    assert(rmb_read("g { workspace = true, member = \"geom\" }").unwrap_err()
+               .starts_with("'dependencies.g' names 'workspace = true' and a 'git', 'path' or 'version'"))
+
+// -- fetching ---------------------------------------------------------------------------------------
+
+@test("rmb: a member is fetched at its tag, found by the root's workspace list, and named under the repository")
+rmb_fetch_member()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+    val root = rmb_project(RmbGeom)
+    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
+
+    assert_eq(rmb_packages(g), "github.com.e.mono.geom@1.2.0 github.com.e.mono.util@geom/v1.2.0")
+    assert_eq(rmb_dir_of(g, "github.com.e.mono.geom"), s"$cache/github.com/e/mono/@geom/v1.2.0/libs/geom")
+    assert(is_dir(s"$cache/github.com/e/mono/@geom/v1.2.0"))
+
+    // The sibling is the same clone, so nothing more was fetched.
+    assert_eq(rmb_dir_of(g, "github.com.e.mono.util"), s"$cache/github.com/e/mono/@geom/v1.2.0/libs/util")
+    assert(!is_dir(s"$cache/github.com/e/mono/@util/v0.1.0"))
+    rmb_clean([base, cache, root])
+
+@test("rmb: two members of one repository at two tags are two clones in one graph")
+rmb_two_tags()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+    val root = rmb_project(RmbGeom + "\n shape { git = \"github.com/e/mono\", member = \"shape\", " +
+                           "version = \"0.4.0\" }")
+    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
+
+    assert(rmb_packages(g).contains("github.com.e.mono.shape@0.4.0"), rmb_packages(g))
+    assert(rmb_packages(g).contains("github.com.e.mono.geom@1.2.0"), rmb_packages(g))
+    assert_eq(rmb_dir_of(g, "github.com.e.mono.shape"),
+              s"$cache/github.com/e/mono/@shape/v0.4.0/libs/shape")
+
+    // Each tag is its own tree: shape at shape/v0.4.0 has four sides, geom's tree still says three.
+    assert(read_text(s"$cache/github.com/e/mono/@shape/v0.4.0/libs/shape/shape/shape.sysl").unwrap()
+               .contains("= 4"))
+    assert(read_text(s"$cache/github.com/e/mono/@geom/v1.2.0/libs/shape/shape/shape.sysl").unwrap()
+               .contains("= 3"))
+    assert_eq(rmb_recorded(g.sums), "github.com/e/mono geom/v1.2.0, github.com/e/mono shape/v0.4.0")
+    rmb_clean([base, cache, root])
+
+@test("rmb: a member asked for beside the sibling it names gets the sibling pinned at its own tag")
+rmb_sibling_pin()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+
+    // The member's tag outranks the consumer's version, as any pin does.
+    val root = rmb_project(RmbGeom + "\n util { git = \"github.com/e/mono\", member = \"util\", " +
+                           "version = \"0.1.0\" }")
+    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
+
+    assert(rmb_packages(g).contains("github.com.e.mono.util@geom/v1.2.0"), rmb_packages(g))
+
+    // Two members naming one sibling at two tags pin it twice, which one build cannot hold.
+    val two = rmb_project(RmbGeom + "\n ring { git = \"github.com/e/mono\", member = \"ring\", " +
+                          "version = \"0.1.0\" }")
+    val why = rmb_resolve(two, empty_sums(), cache).unwrap_err()
+
+    assert(why.contains("github.com/e/mono member util is pinned at two commits — "), why)
+    assert(why.contains("github.com/e/mono member geom asks for geom/v1.2.0"), why)
+    assert(why.contains("github.com/e/mono member ring for ring/v0.1.0"), why)
+    rmb_clean([base, cache, root, two])
+
+// -- sysl.sum ---------------------------------------------------------------------------------------
+
+@test("rmb: sysl.sum records the repository at the member's tag, and a tampered line is caught")
+rmb_sum_line()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+    val root = rmb_project(RmbGeom)
+    val g = rmb_resolve(root, empty_sums(), cache).unwrap()
+    val text = sums_render(g.sums)
+
+    // One line: the sibling shares the member's clone, and so its line.
+    assert_eq(rmb_recorded(g.sums), "github.com/e/mono geom/v1.2.0")
+
+    // The file reads back to the same key, so a second build finds its line.
+    val back = sums_read(text).unwrap()
+
+    assert(sum_of(back, "github.com/e/mono//geom", Release(1, 2, 0, "")).is_some())
+    assert(sum_of(back, "github.com/e/mono//util", release_at_rev("geom/v1.2.0")).is_some())
+    assert(rmb_resolve(root, back, cache).is_ok())
+
+    // A digest edited by hand is refused, from the cache and from a fresh clone alike.
+    val digest = text[(text.index_of(DigestPrefix).unwrap())..<(text.bytes.len - 1)]
+    var zeros = DigestPrefix
+
+    for i in 0..<64
+        zeros = zeros + "0"
+
+    val forged = sums_read(sums_render(sums_recording(back, "github.com/e/mono//geom",
+                                                      Release(1, 2, 0, ""), zeros))).unwrap()
+
+    assert(!sums_render(forged).contains(digest))
+
+    val stale = rmb_resolve(root, forged, cache).unwrap_err()
+
+    assert(stale.contains("does not hash to what sysl.sum records for github.com/e/mono geom/v1.2.0"),
+           stale)
+
+    val fresh = rmb_cache()
+
+    assert(rmb_resolve(root, forged, fresh).unwrap_err()
+               .contains("records for github.com/e/mono geom/v1.2.0"))
+
+    // A member's tag that is not '<member>/v<version>' is no line at all.
+    assert(sums_read("github.com/e/mono geom/1.2.0 " + digest + "\n").is_err())
+    rmb_clean([base, cache, fresh, root])
+
+// -- what is refused when fetched -------------------------------------------------------------------
+
+@test("rmb: a member of a repository with no workspace, or of none of that name, is refused")
+rmb_fetch_refusals()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+
+    val plain = rmb_project("x { git = \"github.com/e/plain\", member = \"x\", version = \"0.1.0\" }")
+
+    assert_eq(rmb_resolve(plain, empty_sums(), cache).unwrap_err(),
+              "github.com/e/plain x/v0.1.0 declares no workspace — 'member = \"x\"' names a member " +
+              "of the workspace a repository's root lists, and this root lists none; leave 'member' " +
+              "out to name the root package")
+
+    val nope = rmb_project("nope { git = \"github.com/e/mono\", member = \"nope\", version = \"1.0.0\" }")
+
+    assert_eq(rmb_resolve(nope, empty_sums(), cache).unwrap_err(),
+              "github.com/e/mono nope/v1.0.0 has no member called 'nope' — its workspace's members " +
+              "are 'geom', 'ring', 'shape', 'util'; 'member' names one by its 'package.name'")
+
+    // The root package is no member: it is named by leaving 'member' out.
+    val mono = rmb_project("m { git = \"github.com/e/mono\", member = \"mono\", version = \"1.0.0\" }")
+
+    assert(rmb_resolve(mono, empty_sums(), cache).unwrap_err().contains("no tag 'mono/v1.0.0'"))
+    rmb_clean([base, cache, plain, nope, mono])
+
+@test("rmb: a member's tag that is not there is refused naming the tag looked for")
+rmb_missing_tag()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+    val root = rmb_project("geom { git = \"github.com/e/mono\", member = \"geom\", version = \"1.9.9\" }")
+
+    assert_eq(rmb_resolve(root, empty_sums(), cache).unwrap_err(),
+              "github.com/e/mono has no tag 'geom/v1.9.9' — a member is released by a tag of its own, " +
+              "'<member>/v<version>', so 'member = \"geom\"' at version 1.9.9 is fetched at " +
+              "'geom/v1.9.9'")
+    assert(!is_dir(s"$cache/github.com/e/mono/@geom/v1.9.9"))
+
+    // The root package's tag is not looked for under a member's name, nor the other way round.
+    val util = rmb_project("u { git = \"github.com/e/mono\", member = \"util\", version = \"1.0.0\" }")
+
+    assert(rmb_resolve(util, empty_sums(), cache).unwrap_err().contains("no tag 'util/v1.0.0'"))
+    rmb_clean([base, cache, root, util])
+
+// -- moving a member in and out of its workspace ----------------------------------------------------
+
+@test("rmb: a member giving its repository is named inside its workspace as a consumer fetching it names it")
+rmb_moved_naming()
+    val ws = absolute_path(make_temp_dir("sysl-rmb-ws").unwrap())
+
+    write_text(s"$ws/sysl.hocon", "package { name = \"mono\", version = \"1.0.0\", " +
+               "repository = \"github.com/e/mono\" }\nworkspace = [\"libs/*\", \"app\"]\n").unwrap()
+    make_dir_all(s"$ws/mono").unwrap()
+    write_text(s"$ws/mono/mono.sysl", "module mono\n\nbase() -> int = 40\n").unwrap()
+
+    for name in ["geom", "util"]
+        make_dir_all(s"$ws/libs/$name/$name").unwrap()
+        write_text(s"$ws/libs/$name/sysl.hocon", s"package { name = \"$name\", version = \"1.2.0\", " +
+                   "repository = \"github.com/e/mono\" }\n").unwrap()
+        write_text(s"$ws/libs/$name/$name/$name.sysl", s"module $name\n\nk() -> int = 1\n").unwrap()
+
+    make_dir_all(s"$ws/app").unwrap()
+    write_text(s"$ws/app/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" +
+               "dependencies {\n  geom { workspace = true }\n  mono { workspace = true }\n}\n").unwrap()
+
+    val inside = rmb_resolve(s"$ws/app", empty_sums(), rmb_cache()).unwrap()
+
+    // The member and the root inside the workspace...
+    assert_eq(rmb_dir_of(inside, "github.com.e.mono.geom"), s"$ws/libs/geom")
+    assert_eq(rmb_dir_of(inside, "github.com.e.mono"), ws)
+
+    // ...carry exactly the names a consumer outside gives them.
+    assert_eq(dependency_canonical(rmb_read(RmbGeom).unwrap().dependencies[0]), "github.com.e.mono.geom")
+    assert_eq(dependency_canonical(rmb_read("m { git = \"github.com/e/mono\", version = \"1.0.0\" }")
+                                       .unwrap().dependencies[0]), "github.com.e.mono")
+
+    // The old spelling, a member written onto the coordinate, is refused with the new one named.
+    write_text(s"$ws/libs/util/sysl.hocon", "package { name = \"util\", version = \"1.2.0\", " +
+               "repository = \"github.com/e/mono//util\" }\n").unwrap()
+    assert_eq(manifest_of_package(s"$ws/app").unwrap_err(),
+              "workspace member 'libs/util' gives 'package.repository' as 'github.com/e/mono//util', " +
+              "which is not a coordinate — it is the repository the workspace is in, written as a " +
+              "consumer writes 'git', 'github.com/you/thing', since it is what the member's modules " +
+              "are named by")
+    rmb_clean([ws])
+
+// -- sysl deps, sysl add, and a build ---------------------------------------------------------------
+
+@test("rmb: sysl deps lists a member by its repository and name")
+rmb_deps_listing()
+    val base = rmb_repo()
+    val cache = rmb_cache()
+    val root = rmb_project(RmbGeom)
+    val m = manifest_of_package(root).unwrap()
+    val text = deps_listing(m, resolve_graph(root, m, empty_sums(), cache).unwrap())
+
+    assert_eq(text, "app 0.1.0\n\n" +
+              "github.com/e/mono member geom  1.2.0\n" +
+              "    app asks for 1.2.0\n" +
+              "github.com/e/mono member util  geom/v1.2.0\n" +
+              "    github.com/e/mono member geom asks for geom/v1.2.0\n")
+    rmb_clean([base, cache, root])
+
+@test("rmb: sysl add --member writes git and member, at the member's own newest tag")
+rmb_add_member()
+    val base = rmb_repo()
+    val dir = absolute_path(make_temp_dir("sysl-rmb-add").unwrap())
+
+    write_text(s"$dir/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n").unwrap()
+
+    val got = rmb_cli(["sysl", "add", "github.com/e/mono", "--member", "geom", dir])
+
+    assert_eq(got.0, Fine, got.1)
+
+    val text = read_text(s"$dir/sysl.hocon").unwrap()
+
+    assert(text.contains("geom { git = \"github.com/e/mono\", member = \"geom\", version = \"1.3.0\" }"),
+           text)
+
+    // The root package's newest is its own tag, not a member's.
+    val root = rmb_cli(["sysl", "add", "github.com/e/mono", dir])
+
+    assert_eq(root.0, Fine, root.1)
+    assert(read_text(s"$dir/sysl.hocon").unwrap()
+               .contains("mono { git = \"github.com/e/mono\", version = \"1.0.0\" }"))
+
+    // A version given is taken as written; a directory is refused, as is the old '//' spelling.
+    val pinned = rmb_cli(["sysl", "add", "github.com/e/mono@0.3.0", "--member", "shape", dir])
+
+    assert_eq(pinned.0, Fine, pinned.1)
+    assert(read_text(s"$dir/sysl.hocon").unwrap()
+               .contains("shape { git = \"github.com/e/mono\", member = \"shape\", version = \"0.3.0\" }"))
+
+    val path = rmb_cli(["sysl", "add", "github.com/e/mono", "--member", "libs/geom", dir])
+
+    assert_eq(path.0, Failed)
+    assert(path.1.contains("'--member libs/geom' is no package's name"), path.1)
+    assert(read_add_spec("github.com/e/mono//geom@1.2.0").unwrap_err()
+               .contains("with '--member <name>'"))
+
+    val none = rmb_cli(["sysl", "add", "github.com/e/mono", "--member", "ghost", dir])
+
+    assert_eq(none.0, Failed)
+    assert(none.1.contains("github.com/e/mono has no tag 'ghost/v<version>'"), none.1)
+    rmb_clean([base, dir])
+
+@test("rmb: a library imports a fetched member and the sibling it names, vendored")
 rmb_member_imported()
     if !(std_root().is_ok() && clang_available()) then return
 
@@ -408,41 +465,14 @@ rmb_member_imported()
     make_dir_all(s"$lib/vendor").unwrap()
     make_dir_all(s"$lib/rmb").unwrap()
     write_text(s"$lib/sysl.hocon", "package { name = \"rmb\", version = \"1.0.0\" }\n" +
-               "dependencies {\n" +
-               "  pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }\n" +
-               "  sib { git = \"github.com/e/rep\", member = \"sib\", version = \"0.1.0\" }\n" +
-               "}\n").unwrap()
-    write_text(s"$lib/rmb/rmb.sysl",
-               "module rmb\n\nanswer() -> int = rep_pool.answer() + rep_sib.twice()\n").unwrap()
+               s"dependencies {\n  $RmbGeom\n}\n").unwrap()
+    write_text(s"$lib/rmb/rmb.sysl", "module rmb\n\nanswer() -> int = geom.area()\n").unwrap()
 
     val got = rmb_cli(["sysl", "build-lib", lib])
 
     assert_eq(got.0, Fine, got.1)
     assert_eq(got.1, s"checked $lib")
-    assert(is_dir(s"$lib/vendor/github.com/e/rep/@v0.1.0"))
+    assert(is_dir(s"$lib/vendor/github.com/e/mono/@geom/v1.2.0/libs/geom"))
+    assert(read_text(s"$lib/sysl.sum").unwrap()
+               .starts_with("github.com/e/mono geom/v1.2.0 " + DigestPrefix))
     rmb_clean([base, lib])
-
-@test("rmb: sysl add writes a member as git and member, read back as the same coordinate")
-rmb_add_writes_member()
-    val asked = read_add_spec("github.com/e/rep//tools/w@v0.1.0").unwrap()
-
-    assert_eq(asked.coordinate, "github.com/e/rep//tools/w")
-    assert_eq(asked.label, "w")
-    assert_eq(asked.version.unwrap(), "0.1.0")
-    assert(read_add_spec("github.com/e/rep//../x@0.1.0").unwrap_err()
-               .starts_with("'github.com/e/rep//../x' names the member '../x', which is not a directory"))
-
-    val dir = absolute_path(make_temp_dir("sysl-rmb-add").unwrap())
-
-    write_text(s"$dir/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n").unwrap()
-
-    val got = rmb_cli(["sysl", "add", "github.com/e/rep//pool@0.1.0", dir])
-
-    assert_eq(got.0, Fine, got.1)
-
-    val text = read_text(s"$dir/sysl.hocon").unwrap()
-
-    assert(text.contains("pool { git = \"github.com/e/rep\", member = \"pool\", version = \"0.1.0\" }"), text)
-    assert_eq(dependency_coordinate(read_manifest(text).unwrap().dependencies[0]).unwrap(),
-              "github.com/e/rep//pool")
-    rmb_clean([dir])
