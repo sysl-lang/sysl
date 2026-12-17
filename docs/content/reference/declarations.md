@@ -3946,7 +3946,7 @@ cap(n: int) -> int = n * 2
 
 const L: int = 3
 
-struct Ring[T, const N: int]
+struct Ring[T, const N: usize]
     items: [N]T
 
 f[const N: int]() -> int = N + 1
