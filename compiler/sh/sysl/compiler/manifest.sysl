@@ -233,6 +233,11 @@ struct Manifest
     // `package.only_targets`: the targets this package builds for, each a target's name or a prefix
     // ending in `*`; empty for every target (`only_targets.sysl`).
     only_targets: Buf[string]
+
+    // `package.root`: the directory below this file that module names are read from, in the normal
+    // form `read_source_root` keeps; empty where the project itself is the root (`project.sysl`'s
+    // `source_dir`).
+    source_root: string = ""
 end Manifest
 
 // What a package's `test` block says about running its suite (`read_test_settings`). Each is a
@@ -670,6 +675,7 @@ read_manifest(text: string) -> Result[Manifest, string]
     var floor = ""
     var repository = ""
     var only_targets: Buf[string] = buf()
+    var source_root = ""
     var warnings: Buf[string] = buf()
 
     root.get("package") match
@@ -680,6 +686,7 @@ read_manifest(text: string) -> Result[Manifest, string]
             floor = scalar_text(pkg, "sysl")
             repository = scalar_text(pkg, "repository")
             only_targets = read_only_targets(pkg)?
+            source_root = read_source_root(pkg)?
 
             val keys = pkg.keys()
 
@@ -829,7 +836,7 @@ read_manifest(text: string) -> Result[Manifest, string]
                 images, codegen_read.0, target_codegen, codegen_read.2, target_extensions,
                 codegen_read.1, target_codegen_registers, tests, error_traces, options, feature_targets,
                 read.info, choices, layers, exclude, memory, checked_overflow, frame_limit, binaries,
-                default_run, only_targets)
+                default_run, only_targets, source_root)
 
     only_targets_contradiction(made) match
         Some(why) -> return Err(why)
@@ -1246,6 +1253,41 @@ private read_exclude(root: Value) -> Result[Buf[string], string]
 
     Ok(out)
 end read_exclude
+
+// `package.root`: the one directory below this file that the project's modules sit in, so a file at
+// `<root>/geom/area.sysl` is in `geom` rather than in `<root>.geom`. A leading `./` and a trailing `/`
+// are ignored; `.` is the project itself, which is what an absent key means, and reads as empty.
+// **Written from this file and inside the project**: an absolute path and one through `..` are each
+// refused here, and one naming nothing, or a file, where the tree is walked (`source_dir`), since only
+// that has the directory to look in.
+private read_source_root(pkg: Value) -> Result[string, string]
+    val written = pkg.get("root") match
+        None -> return Ok("")
+        Some(v) -> v
+
+    val text = text_of(written) match
+        Some(t) -> t
+        None -> return Err("'package.root' is not a path — it is written 'root = \"src\"', the directory " +
+                           "below this file that holds the package's modules")
+
+    if text.starts_with("/")
+        return Err(s"'package.root' names '$text', which is an absolute path — the root is written " +
+                   "from this file, as 'root = \"src\"'")
+
+    var entry = text
+
+    while entry.starts_with("./")
+        entry = entry[2..]
+
+    while entry.ends_with("/")
+        entry = entry[0..<entry.len - 1]
+
+    if holds_dotdot(entry)
+        return Err(s"'package.root' names '$text', which leaves the project — the root is a directory " +
+                   "inside it, written with no '..'")
+
+    Ok(if entry == "." then "" else entry)
+end read_source_root
 
 // The `binaries` block: each key an executable's name, each value the path of the file that begins
 // it, from the package root. A name reaches the filesystem as the executable's, so it is held to what
@@ -2322,7 +2364,7 @@ end plain_release
 // The keys each block of a manifest may write -- tables rather than tests, so the cache census
 // (`tests_ckg_cache_key.sysl`) can walk every key the reader accepts.
 val PackageKeys: []const string = ["name", "version", "sysl", "description", "license", "authors",
-                                   "repository", "keywords", "only_targets"]
+                                   "repository", "keywords", "only_targets", "root"]
 
 // What a `targets.<name>` block says: the machine's triple, how its image is linked
 // (`image_link.sysl`), and the `capabilities` and `codegen` blocks layered over the project's. A

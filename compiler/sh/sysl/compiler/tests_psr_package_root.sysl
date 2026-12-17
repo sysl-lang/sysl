@@ -1,0 +1,347 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{exists, make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, join, Search}
+
+// `package.root` (`reference/packages.md § The package block`, `reference/modules.md`): the one
+// directory below the manifest that module names are read from, so `src/geom/area.sysl` is in `geom`.
+// Every way a tree is reached reads it by its own manifest's root -- the project a command names, a
+// library, a path dependency, a workspace member, a fetched package and a `--lib` root -- and the run
+// cache keys it. Each refusal is pinned with its exact text.
+
+private const PsrArea: string = "module geom\n\narea(w: int, h: int) -> int = w * h\n"
+
+// A file at the top of a tree that would not parse: a walk that took it would fail the build.
+private const PsrStray: string = "this is not sysl ((\n"
+
+private psr_manifest(extra: string) -> string = s"package { name = \"geo\", version = \"0.1.0\"$extra }\n"
+
+// The module directories `collect` found under a tree, one per file, with the file's name.
+private psr_found(root: string) -> string
+    var out: Buf[string] = buf()
+
+    collect(root, Some(host_target().os)) match
+        Err(e) -> return s"refused: ${e.message}"
+        Ok(found) ->
+            for item in found
+                out.push(s"${join(item.dir.view(), ".")}:${basename(item.src.name)}")
+
+    join(sort_names(out).view(), " ")
+end psr_found
+
+// A library under `src/`, with a stray file at the top.
+private psr_library() -> string =
+    pkc_tree("sysl-psr-lib", ["sysl.hocon", psr_manifest(", root = \"src\""),
+                              "src/geom/area.sysl", PsrArea,
+                              "stray.sysl", PsrStray])
+
+private psr_drop(dirs: []const string)
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+
+// -- the manifest ----------------------------------------------------------------------------------
+
+@test("psr: package.root is read in its normal form, and '.' is the project itself")
+psr_read_forms()
+    assert_eq(read_manifest(psr_manifest(", root = \"src\"")).unwrap().source_root, "src")
+    assert_eq(read_manifest(psr_manifest(", root = \"./src/\"")).unwrap().source_root, "src")
+    assert_eq(read_manifest(psr_manifest(", root = \"lib/sysl\"")).unwrap().source_root, "lib/sysl")
+    assert_eq(read_manifest(psr_manifest(", root = \".\"")).unwrap().source_root, "")
+    assert_eq(read_manifest(psr_manifest("")).unwrap().source_root, "")
+
+@test("psr: package.root is a known key, so it draws no warning")
+psr_no_warning()
+    assert_eq(read_manifest(psr_manifest(", root = \"src\"")).unwrap().warnings.len(), 0)
+
+@test("psr: a root through '..' is refused, with the exact error")
+psr_dotdot_refused()
+    assert_eq(read_manifest(psr_manifest(", root = \"../src\"")).unwrap_err(),
+              "'package.root' names '../src', which leaves the project — the root is a directory " +
+              "inside it, written with no '..'")
+    assert_eq(read_manifest(psr_manifest(", root = \"src/../..\"")).unwrap_err(),
+              "'package.root' names 'src/../..', which leaves the project — the root is a directory " +
+              "inside it, written with no '..'")
+
+@test("psr: an absolute root is refused, with the exact error")
+psr_absolute_refused()
+    assert_eq(read_manifest(psr_manifest(", root = \"/opt/src\"")).unwrap_err(),
+              "'package.root' names '/opt/src', which is an absolute path — the root is written from " +
+              "this file, as 'root = \"src\"'")
+
+@test("psr: a root that is not a path is refused, with the exact error")
+psr_not_a_path_refused()
+    assert_eq(read_manifest(psr_manifest(", root = [\"src\"]")).unwrap_err(),
+              "'package.root' is not a path — it is written 'root = \"src\"', the directory below this " +
+              "file that holds the package's modules")
+
+// -- the walk --------------------------------------------------------------------------------------
+
+@test("psr: module names are read below the root, and nothing outside it is walked")
+psr_names_below_the_root()
+    val root = psr_library()
+
+    assert_eq(psr_found(root), "geom:area.sysl")
+    psr_drop([root])
+
+@test("psr: with no root the same tree is read as 'src.geom'")
+psr_without_the_root()
+    val root = pkc_tree("sysl-psr-none", ["sysl.hocon", psr_manifest(""), "src/geom/area.sysl", PsrArea])
+
+    assert_eq(psr_found(root), "src.geom:area.sysl")
+    psr_drop([root])
+
+@test("psr: root = \".\" walks exactly what no root does")
+psr_dot_is_no_root()
+    val dot = pkc_tree("sysl-psr-dot", ["sysl.hocon", psr_manifest(", root = \".\""),
+                                        "geom/area.sysl", PsrArea, "main.sysl", "println(1)\n"])
+    val none = pkc_tree("sysl-psr-dot", ["sysl.hocon", psr_manifest(""),
+                                         "geom/area.sysl", PsrArea, "main.sysl", "println(1)\n"])
+
+    assert_eq(psr_found(dot), ":main.sysl geom:area.sysl")
+    assert_eq(psr_found(dot), psr_found(none))
+    psr_drop([dot, none])
+
+@test("psr: the root's examples, vendor and testdata are left out, a nested manifest stops the walk")
+psr_exclusions_are_the_roots()
+    val root = pkc_tree("sysl-psr-ex", ["sysl.hocon", psr_manifest(", root = \"src\""),
+                                        "src/geom/area.sysl", PsrArea,
+                                        "src/examples/demo.sysl", PsrStray,
+                                        "src/vendor/x/x.sysl", PsrStray,
+                                        "src/testdata/t.sysl", PsrStray,
+                                        "src/tool/sysl.hocon", "",
+                                        "src/tool/tool.sysl", PsrStray,
+                                        "src/geom/examples/more.sysl", "module geom.examples\n"])
+
+    assert_eq(psr_found(root), "geom.examples:more.sysl geom:area.sysl")
+    psr_drop([root])
+
+@test("psr: an exclude entry is written from the manifest, so one inside the root leaves it out")
+psr_exclude_from_the_manifest()
+    val root = pkc_tree("sysl-psr-exc", ["sysl.hocon", psr_manifest(", root = \"src\"") +
+                                                       "exclude = [\"src/gen\", \"gen\"]\n",
+                                         "src/geom/area.sysl", PsrArea,
+                                         "src/gen/gen.sysl", PsrStray,
+                                         "src/other/gen/gen.sysl", "module other.gen\n"])
+
+    assert_eq(psr_found(root), "geom:area.sysl other.gen:gen.sysl")
+    psr_drop([root])
+
+@test("psr: a root naming nothing is refused where the tree is walked, with the exact error")
+psr_missing_refused()
+    val root = pkc_tree("sysl-psr-miss", ["sysl.hocon", psr_manifest(", root = \"src\""),
+                                          "geom/area.sysl", PsrArea])
+    val at = absolute_path(root)
+
+    assert_eq(psr_found(root), s"refused: sysl.hocon: 'package.root' names 'src', but there is no 'src' " +
+              s"in '$at' — the root is the directory holding the package's modules")
+
+    val said = pkc_cli(["sysl", "build-lib", root])
+
+    assert(said.0 != 0)
+    assert(said.1.contains("'package.root' names 'src', but there is no 'src'"), said.1)
+    psr_drop([root])
+
+@test("psr: a root naming a file is refused, with the exact error")
+psr_file_refused()
+    val root = pkc_tree("sysl-psr-file", ["sysl.hocon", psr_manifest(", root = \"src\""), "src", "x\n"])
+
+    assert_eq(psr_found(root), "refused: sysl.hocon: 'package.root' names 'src', which is a file, not a " +
+              "directory — the root is the directory holding the package's modules")
+    psr_drop([root])
+
+// -- every way a tree is reached -------------------------------------------------------------------
+
+@test("psr: a program's entry file sits in the root, and a stray file outside it is not compiled")
+psr_program()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-psr-prog", ["sysl.hocon", psr_manifest(", root = \"src\""),
+                                          "src/geom/area.sysl", PsrArea,
+                                          "src/main.sysl", "import geom.area\n\nprintln(area(3, 4))\n",
+                                          "stray.sysl", PsrStray])
+
+    assert_eq(pkc_ran(root), "12\n")
+    psr_drop([root])
+
+@test("psr: a library builds from its root")
+psr_library_builds()
+    if !pkc_ready() then return
+
+    val root = psr_library()
+    val said = pkc_cli(["sysl", "build-lib", root])
+
+    assert_eq(said.0, 0, said.1)
+    psr_drop([root])
+
+@test("psr: sysl test walks the root for the package's tests")
+psr_tests_run()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-psr-test", ["sysl.hocon", psr_manifest(", root = \"src\""),
+                                          "src/geom/area.sysl", PsrArea,
+                                          "src/geom/tests.sysl", "module geom\n@tests\n\n@test\nsquare() =\n" +
+                                                                 "    assert(area(2, 2) == 4)\n",
+                                          "stray.sysl", PsrStray])
+    val said = pkc_cli(["sysl", "test", root])
+
+    assert_eq(said.0, 0, said.1)
+    psr_drop([root])
+
+@test("psr: a program in the root's examples finds the package above the root")
+psr_example_in_the_root()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-psr-exr", ["sysl.hocon", psr_manifest(", root = \"src\""),
+                                         "src/geom/area.sysl", PsrArea,
+                                         "src/examples/demo.sysl", "println(geom.area(5, 5))\n"])
+
+    assert_eq(owning_package(s"$root/src/examples").unwrap_or("<none>"), absolute_path(root))
+    assert_eq(pkc_ran(s"$root/src/examples/demo.sysl"), "25\n")
+    psr_drop([root])
+
+// The program beside a package of its own, the two sharing a parent so `../geo` names it.
+private psr_beside(deps: string) -> (string, string, string)
+    val parent = absolute_path(make_temp_dir("sysl-psr-pair").unwrap())
+
+    make_dir_all(s"$parent/geo/src/geom").unwrap()
+    make_dir_all(s"$parent/app").unwrap()
+    write_text(s"$parent/geo/sysl.hocon", psr_manifest(", root = \"src\"")).unwrap()
+    write_text(s"$parent/geo/src/geom/area.sysl", PsrArea).unwrap()
+    write_text(s"$parent/geo/stray.sysl", PsrStray).unwrap()
+    write_text(s"$parent/app/sysl.hocon", s"package { name = \"app\", version = \"0.1.0\" }\n$deps").unwrap()
+    write_text(s"$parent/app/main.sysl", "println(geom.area(6, 7))\n").unwrap()
+    (parent, s"$parent/app", s"$parent/geo")
+end psr_beside
+
+@test("psr: a path dependency is read by its own manifest's root")
+psr_path_dependency()
+    if !pkc_ready() then return
+
+    val (parent, app, _) = psr_beside("dependencies { geo { path = \"../geo\" } }\n")
+
+    assert_eq(pkc_ran(app), "42\n")
+    psr_drop([parent])
+
+@test("psr: a --lib root with a manifest is read by that manifest's root")
+psr_lib_root()
+    if !pkc_ready() then return
+
+    val (parent, app, geo) = psr_beside("")
+
+    assert_eq(pkc_ran(app, ["--lib", geo]), "42\n")
+    psr_drop([parent])
+
+@test("psr: a workspace member is read by its own root, the workspace's walk by none")
+psr_workspace_member()
+    if !pkc_ready() then return
+
+    val ws = pkc_tree("sysl-psr-ws", ["sysl.hocon", "workspace = [\"app\", \"geo\"]\n",
+                                      "geo/sysl.hocon", psr_manifest(", root = \"src\""),
+                                      "geo/src/geom/area.sysl", PsrArea,
+                                      "geo/stray.sysl", PsrStray,
+                                      "app/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" +
+                                                        "dependencies { geo { workspace = true } }\n",
+                                      "app/main.sysl", "println(geom.area(2, 21))\n"])
+
+    assert_eq(pkc_ran(s"$ws/app"), "42\n")
+    psr_drop([ws])
+
+private extern "setenv" psr_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+
+private psr_set(name: string, value: string)
+    val k = cstring(name)
+    val v = cstring(value)
+
+    psr_c_setenv(k.ptr, v.ptr, 1)
+
+private psr_git(dir: string, args: []const string)
+    var all: Buf[string] = buf()
+
+    all.push("-C")
+    all.push(dir)
+    all.push("-c")
+    all.push("user.name=t")
+    all.push("-c")
+    all.push("user.email=t@t")
+
+    for a in args
+        all.push(a)
+
+    val o = capture("git", all.view(), "", [], true).unwrap()
+
+    assert(o.status.ok(), s"git ${args[0]} failed: ${o.err.unwrap_or("")}")
+end psr_git
+
+// A package published at `github.com/e/rooted`, tag `v1.0.0`, its modules under `src/` and a stray
+// file at its top -- a real repository on this machine that git is pointed at in place of the
+// network. Answers the directory the repository sits under.
+private psr_published() -> string
+    val base = absolute_path(make_temp_dir("sysl-psr-git").unwrap())
+    val dir = s"$base/e/rooted.git"
+
+    make_dir_all(s"$dir/src/rooted").unwrap()
+    psr_git(dir, ["init", "--quiet"])
+    write_text(s"$dir/sysl.hocon", "package { name = \"rooted\", version = \"1.0.0\", root = \"src\" }\n").unwrap()
+    write_text(s"$dir/src/rooted/rooted.sysl", "module rooted\n\nseven() -> int = 7\n").unwrap()
+    write_text(s"$dir/stray.sysl", PsrStray).unwrap()
+    psr_git(dir, ["add", "-A"])
+    psr_git(dir, ["commit", "--quiet", "-m", "one"])
+    psr_git(dir, ["tag", "v1.0.0"])
+
+    psr_set("GIT_CONFIG_COUNT", "1")
+    psr_set("GIT_CONFIG_KEY_0", s"url.file://$base/.insteadOf")
+    psr_set("GIT_CONFIG_VALUE_0", "https://github.com/")
+    base
+end psr_published
+
+@test("psr: a fetched package is read by its own manifest's root")
+psr_fetched_package()
+    if !pkc_ready() then return
+
+    val base = psr_published()
+    val app = pkc_tree("sysl-psr-fetch", ["sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" +
+                                                        "dependencies { rooted { git = \"github.com/e/rooted\", " +
+                                                        "version = \"1.0.0\" } }\n",
+                                          "main.sysl", "println(rooted.seven() * 6)\n",
+                                          "vendor/.keep", ""])
+
+    assert_eq(pkc_ran(app), "42\n")
+    assert(exists(s"$app/vendor/github.com/e/rooted/@v1.0.0/src/rooted/rooted.sysl"))
+    psr_drop([base, app])
+
+// -- sysl doc, and the run cache -------------------------------------------------------------------
+
+@test("psr: sysl doc names each page by the module below the root")
+psr_doc_names()
+    if !pkc_ready() then return
+
+    val root = psr_library()
+    val out = absolute_path(make_temp_dir("sysl-psr-doc").unwrap())
+    val said = pkc_cli(["sysl", "doc", root, "-o", out])
+
+    assert_eq(said.0, 0, said.1)
+    assert(read_text(s"$out/geom.md").unwrap_or("").contains("area"), said.1)
+    assert(!exists(s"$out/src.geom.md"))
+    psr_drop([root, out])
+
+// **Two roots holding the same text are two programs**: each file's own name reaches the binary
+// through `__FILE__`, so a cache keyed on the files' places below the root and their text alone would
+// replay the first root's program for the second.
+@test("psr: changing the root rebuilds, though the two roots hold the same text")
+psr_run_cache_keys_the_root()
+    if !pkc_ready() then return
+
+    val cache = make_temp_dir("sysl-psr-cache").unwrap()
+    val body = "exit(if __FILE__.ends_with(\"/a/main.sysl\") then 1 else 2)\n"
+    val root = pkc_tree("sysl-psr-run", ["sysl.hocon", psr_manifest(", root = \"a\""),
+                                         "a/main.sysl", body, "b/main.sysl", body])
+
+    use_run_cache_dir(Some(cache))
+    assert_eq(pkc_cli(["sysl", "run", root]).0, 1)
+    write_text(s"$root/sysl.hocon", psr_manifest(", root = \"b\"")).unwrap()
+    assert_eq(pkc_cli(["sysl", "run", root]).0, 2)
+    use_run_cache_dir(None)
+    psr_drop([root, cache])
