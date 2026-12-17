@@ -43,21 +43,40 @@ private is_corpus_source(path: string) -> bool = path.ends_with(".sysl") || path
 
 private present(path: string) -> bool = metadata(path).is_ok()
 
+// A package's tree and the trees of the packages its manifest declares, found beside it the way the
+// org's checkouts sit (`<checkouts>/<name>`), each read once however many manifests name it. A dependency
+// with no checkout on the machine is left out, as a missing tree is for the walk as a whole.
+private gather_project(into: *Buf[Program], checkouts: string, name: string, seen: *Buf[string]) -> usize
+    for i in 0..<seen.len()
+        if seen[i] == name then return 0
+
+    seen.push(name)
+
+    val dir = s"$checkouts/$name"
+    var files = gather(into, dir)
+
+    manifest_read_at(dir) match
+        Err(_) -> ()
+        Ok(m) ->
+            for i in 0..<m.dependencies.len()
+                val label = m.dependencies[i].label
+
+                if present(s"$checkouts/$label") then files += gather_project(into, checkouts, label, seen)
+
+    files
+end gather_project
+
 @test("every declaration of every file on this machine that belongs to a sysl project is read, with nothing to report")
 the_whole_corpus_reads()
     var units: Buf[Program] = buf()
     var files = gather(&units, "sh")
 
-    if present("../../parsing") then files += gather(&units, "../../parsing")
+    var seen: Buf[string] = buf()
 
-    if present("../../hocon") then files += gather(&units, "../../hocon")
-
-    if present("../../markdown") then files += gather(&units, "../../markdown")
-
-    if present("../../json") then files += gather(&units, "../../json")
+    for name in ["parsing", "hocon", "markdown", "json", "elf"]
+        if present(s"../../$name") then files += gather_project(&units, "../..", name, &seen)
 
     if present("../../elf") then
-        files += gather(&units, "../../elf")
 
         // The elf package reads its options as constants the build supplies from its manifest; the
         // sweep reads no manifest, so it supplies them here, at their defaults.
