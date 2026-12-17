@@ -1397,7 +1397,8 @@ impl Show for Id[Slot]
 ```
 
 A generic trait at another argument list is another promise, so `impl[T] Tag[int] for Id[T]` and
-`impl Tag[string] for Id[Slot]` stand together.
+`impl Tag[string] for Id[Slot]` stand together. On `Id[Slot]` they are two promises, as two blocks
+for one plain type are: a call there that cannot tell them apart is refused, naming both blocks.
 
 A **destructor** is the one trait a single instance, or the instances a subject below matches, may
 not have: `Drop` makes the type a reference type, which every instance is or none is, so it is

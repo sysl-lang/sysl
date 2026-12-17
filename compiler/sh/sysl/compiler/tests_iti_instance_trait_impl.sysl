@@ -18,8 +18,10 @@ module sh.sysl.compiler
 // repeated); overlap is unification with an occurs check, and a promise naming a parameter is read at
 // the instance both subjects share. A block naming no trait takes the same subjects, its members
 // refused beside a member of one name that the generic type, an instance or a unifying subject has, in
-// either order. Built as a `.syslib` and used through `--lib`. Value and pack parameters are refused
-// in a subject that picks some instances.
+// either order. The block for every instance beside one instance's or a subject's at another promise
+// is two promises on the receiver, so a call no argument, bound or object tells apart is refused naming
+// both, in either order, as for a plain type. Built as a `.syslib` and used through `--lib`. Value and
+// pack parameters are refused in a subject that picks some instances.
 
 private val iti_ids: string = raw"""
     struct Id[T]
@@ -873,7 +875,148 @@ iti_inherent_clash()
         println(Pair(1, 1).kind(), Pair(1, Box(1)).kind())
         """), "1 2\n")
 
-// -- a library, and parameters a subject cannot take -----------------------------------------------
+// -- the block for every instance beside a narrower block, at another promise ---------------------
+
+private val iti_into: string = iti_pairs + raw"""
+    trait Into[R]
+        into(self) -> R
+
+    """
+
+private val iti_every_into: string = raw"""
+    impl[A, B] Into[A] for Pair[A, B]
+        into(self) -> A = self.a
+
+    """
+
+private val iti_one_into: string = raw"""
+    impl Into[string] for Pair[bool, int]
+        into(self) -> string = "one"
+
+    """
+
+// The block for every instance promises `Into[bool]` at `Pair[bool, int]` and the instance's block
+// `Into[string]`: two promises on one type, as two blocks for a plain type are, so a call that cannot
+// tell them apart is refused naming both -- never the instance's taken as the more specific.
+@test("the block for every instance and one instance's at another promise: an ambiguous call, either order")
+iti_every_and_one_ambiguous()
+    if !azb_ready() then return
+
+    val call = raw"""
+        val s: string = Pair(true, 9).into()
+        println(s)
+        """
+
+    for blocks in [iti_every_into + iti_one_into, iti_one_into + iti_every_into]
+        azb_refused(azb_main(iti_into + blocks + call),
+                    ["'Pair[bool, int].into' is ambiguous here", "the block for every 'Pair': Pair[bool, int].into()",
+                     "'Pair[bool, int]': Pair[bool, int].into()"])
+
+    // A plain type with the same two promises is refused at the same call.
+    azb_refused(azb_main(raw"""
+        trait Into[R]
+            into(self) -> R
+
+        struct P
+            a: bool
+
+        impl Into[bool] for P
+            into(self) -> bool = self.a
+
+        impl Into[string] for P
+            into(self) -> string = "one"
+
+        val s: string = P(true).into()
+        println(s)
+        """), ["'into' comes from 2 implementations of one trait on P, and the arguments do not say " +
+               "which was meant"])
+
+// A subject for some instances meets the block for every instance the same way.
+@test("the block for every instance beside a subject's at another promise is ambiguous where both reach")
+iti_every_and_subject_ambiguous()
+    if !azb_ready() then return
+
+    // Every instance the subject covers has `bool` first, where the block for every instance promises
+    // `Into[bool]`, so the two never make one promise.
+    val subject = raw"""
+        impl[T] Into[string] for Pair[bool, T]
+            into(self) -> string = "some"
+
+        """
+
+    for blocks in [iti_every_into + subject, subject + iti_every_into]
+        azb_refused(azb_main(iti_into + blocks + raw"""
+            val s: string = Pair(true, 9).into()
+            """), ["'Pair[bool, int].into' is ambiguous here",
+                   "the block for every 'Pair': Pair[bool, int].into()",
+                   "the block for every 'Pair[bool, T]': Pair[bool, int].into()"])
+
+    // Outside the subject the block for every instance is the one answer.
+    azb_prints(azb_main(iti_into + subject + iti_every_into + raw"""
+        println(Pair("x", true).into(), Pair(2, 2.5).into() + 1)
+        """), "x 3\n")
+
+// What tells the promises apart still does: an argument, an object, an instance no narrower block
+// covers.
+@test("promises an argument or an object tells apart stand, and other instances take the every-instance block")
+iti_every_and_one_told_apart()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_pairs + raw"""
+        trait Tag[X]
+            tag(self, x: X) -> int
+
+        impl[A, B] Tag[int] for Pair[A, B]
+            tag(self, x: int) -> int = x
+
+        impl Tag[string] for Pair[bool, int]
+            tag(self, x: string) -> int = 30
+
+        println(Pair(true, 9).tag(4), Pair(true, 9).tag("abc"), Pair("s", 1).tag(5))
+        """), "4 30 5\n")
+
+    azb_prints(azb_main(iti_into + iti_every_into + iti_one_into + raw"""
+        val o: &Into[string] = Pair(true, 9)
+        val f: &Into[bool] = Pair(false, 9)
+
+        println(o.into(), f.into(), Pair(1, 2).into() + 1, Pair(true, true).into())
+        """), "one false 2 true\n")
+
+// A bound at one of the trait's argument lists names the promise a generic body's call means. Today
+// the body is refused at the instantiation, for the receiver and for a plain type with the same two
+// blocks alike, as the bound named only the trait.
+// TODO: un-ignore when a bound's trait arguments narrow the implementations a call in its body reaches
+@test("a bound at one promise settles the call in a generic body", ignore: "a bound narrows by the trait, not its arguments")
+iti_every_and_one_through_a_bound()
+    if !azb_ready() then return
+
+    val bodies = raw"""
+        named[T: Into[string]](x: T) -> string = x.into()
+        flag[T: Into[bool]](x: T) -> bool = x.into()
+
+        """
+
+    azb_prints(azb_main(iti_into + iti_every_into + iti_one_into + bodies + raw"""
+        println(named(Pair(true, 9)), flag(Pair(false, 9)), flag(Pair(true, "x")))
+        """), "one false true\n")
+
+    azb_prints(azb_main(raw"""
+        trait Into[R]
+            into(self) -> R
+
+        struct P
+            a: bool
+
+        impl Into[bool] for P
+            into(self) -> bool = self.a
+
+        impl Into[string] for P
+            into(self) -> string = "one"
+
+        """ + bodies + raw"""
+        println(named(P(true)), flag(P(false)))
+        """), "one false\n")
+
 
 @test("blocks for some instances built into a library and reached through --lib")
 iti_library_subjects()
@@ -919,6 +1062,54 @@ iti_library_subjects()
 
     assert_eq(lbr_run(prog, [lib]), "int 1 int 2 boxed boxed true\n")
     lbr_drop([lib, prog])
+
+@test("the block for every instance and one instance's at another promise, from a library: ambiguous there too")
+iti_library_every_and_one()
+    if !azb_ready() then return
+
+    val lib = lbr_tree(lbr_one("pairs/pairs.sysl", raw"""
+        module pairs
+
+        struct Pair[A, B]
+            a: A
+            b: B
+
+        trait Into[R]
+            into(self) -> R
+
+        impl[A, B] Into[A] for Pair[A, B]
+            into(self) -> A = self.a
+
+        impl Into[string] for Pair[bool, int]
+            into(self) -> string = "one"
+        """))
+
+    val built = lbr_cli(["sysl", "build-lib", lib])
+
+    assert_eq(built.0, Fine, built.1)
+
+    val ambiguous = lbr_program(raw"""
+        import pairs.*
+
+        val s: string = Pair(true, 9).into()
+        println(s)
+        """)
+    val said = lbr_run(ambiguous, [lib])
+
+    assert(said.contains("'Pair[bool, int].into' is ambiguous here"), said)
+    assert(said.contains("the block for every 'Pair': Pair[bool, int].into()"), said)
+    assert(said.contains("'Pair[bool, int]': Pair[bool, int].into()"), said)
+
+    val told = lbr_program(raw"""
+        import pairs.*
+
+        val o: &Into[string] = Pair(true, 9)
+
+        println(o.into(), Pair(1, 2).into())
+        """)
+
+    assert_eq(lbr_run(told, [lib]), "one 1\n")
+    lbr_drop([lib, ambiguous, told])
 
 @test("a value or pack parameter in a subject that picks some instances is refused, naming it")
 iti_value_and_pack_parameters()

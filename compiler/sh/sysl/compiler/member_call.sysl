@@ -2684,8 +2684,17 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             at.push(o)
             names.push(cand)
             fitted.push(params.unwrap())
-            declared.push(member_at(cx.an, base, cand).unwrap().params.len())
-            generic.push(cx.an.tables.members.generic.get(member_key_of(base, cand)).is_some())
+
+            val d = member_at(cx.an, base, cand).unwrap()
+
+            declared.push(d.params.len())
+            // A member of one of the receiver's own keys is generic only in parameters of its own: the
+            // parameters of the block it was written in are fixed by the receiver, so the block for every
+            // instance is no less specific than one instance's (`impl[A, B] Into[A] for Pair[A, B]` beside
+            // `impl Into[string] for Pair[bool, int]` is two promises on `Pair[bool, int]`, as two
+            // implementations on a plain type are).
+            generic.push(if holds_string(own, base) then !d.tparams.is_empty()
+                         else cx.an.tables.members.generic.get(member_key_of(base, cand)).is_some())
         end for
     end for
 
@@ -2718,7 +2727,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
         val k = tied[i]
         val d = member_at(cx.an, owners[at[k]].0, names[k]).unwrap()
 
-        b.push(s"\n    ${owner_shown(cx.an, owners[at[k]].0)}: $subject.$mname(")
+        b.push(s"\n    ${owner_shown(cx.an, owners[at[k]].0, rty)}: $subject.$mname(")
 
         for j in 0..<d.params.len()
             if j > 0 then b.push(", ")
@@ -2735,9 +2744,12 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
 end owner_for_call
 
 // How a refusal names an owner a member came from: a shape as every type of it, a partly fixed subject
-// as the block for every instance of it, a type as itself.
-private owner_shown(a: &Analysis, key: string) -> string
+// as the block for every instance of it, the generic type an instance receiver is of as the block for
+// every one of its instances, a type as itself.
+private owner_shown(a: &Analysis, key: string, rty: Type) -> string
     if key == SliceShape || key == ArrayShape || is_elements_shape(key) then return every_shape(key)
+
+    if instance_owner(rty).is_some() && key == member_owner(rty).0 then return s"the block for every '$key'"
 
     val patterns = a.tables.members.instance_patterns
 
