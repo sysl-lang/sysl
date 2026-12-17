@@ -2948,8 +2948,13 @@ control character escaped the way `reference/lexical.md` spells it. The quoting 
 ### Debug for T
 
 ```sysl
-impl[T: Integer + Display] Debug for T
+impl[T: Integer] Debug for T
 ```
+
+An integer is shown as the number it holds, in the scalar its type is built on (`T::Base`): a `new`
+type that overrides `Display` keeps that override for a hole and `println`, but its `Debug` -- `%?`,
+`debug_string`, a `&Debug` -- is the number. A type along the chain with an `impl Debug` of its own
+replaces this block.
 
 ### Debug for T
 
