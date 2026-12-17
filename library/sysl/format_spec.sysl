@@ -132,7 +132,11 @@ private[sysl] format_check[const Spec: string, T, const Own: bool]()
 
 /** One hole written with a specifier, `${x}%08.3f`, rendered into `out`: the check that the
  * conversion fits the value, then the renderer the value's kind takes.
+ *
+ * It is inlined, so an interpolation's own buffer is the `out` its caller can see, and the write
+ * through it is a direct call into the buffer rather than one through the `Writer` table.
  */
+@inline
 private[sysl] format_hole[const Spec: string, T](x: T, out: *Writer, width: int, prec: int)
     format_check[Spec, T, T::ReplacesDisplay]()
 
@@ -144,15 +148,15 @@ private[sysl] format_hole[const Spec: string, T](x: T, out: *Writer, width: int,
     elif const spec_takes_float(spec_letter(Spec))
         if const T::Kind == Kind.Float
             if const sizeof(T) == 16
-                out.write(format_f128(f128(x), Spec, width, prec).bytes)
+                format_f128_to(out, f128(x), Spec, width, prec)
             elif const sizeof(T) == 4
-                out.write(format_f32(f32(x), Spec, width, prec).bytes)
+                format_f32_to(out, f32(x), Spec, width, prec)
             else
-                out.write(format_real(real(x), Spec, width, prec).bytes)
+                format_real_to(out, real(x), Spec, width, prec)
         elif const T::Kind == Kind.Fixed
             fixed_hole[Spec](x.bits, T::Frac, out, width, prec)
     elif const T::Name == "string"
-        out.write(format_str(x, Spec, width, prec).bytes)
+        format_str_to(out, x, Spec, width, prec)
     else
         `shown hole`(x, out, format_spec_at[Spec](width, prec))
 end format_hole
@@ -162,13 +166,14 @@ end format_hole
 // one has no `i128` to cross at and goes to the renderer generic over it. A value above `i128`'s
 // largest would cross as a negative `i128` and print its sign under `%d`, so a type that can hold
 // one is rendered as `%u`.
+@inline
 private int_hole[const Spec: string, T: Integer](x: T, out: *Writer, width: int, prec: int)
     if const sizeof(T) > 16
-        out.write(format_int_wide(x, Spec, width, prec).bytes)
+        format_int_wide_to(out, x, Spec, width, prec)
     elif const sizeof(T) == 16 && spec_signed_decimal(Spec) && u128.wrap(T::Max) > u128.wrap(i128::Max)
-        out.write(format_int(i128.wrap(T::Base(x)), 128, spec_as_unsigned(Spec), width, prec).bytes)
+        format_int_to(out, i128.wrap(T::Base(x)), 128, spec_as_unsigned(Spec), width, prec)
     else
-        out.write(format_int(i128.wrap(T::Base(x)), width_of[T::Base](), Spec, width, prec).bytes)
+        format_int_to(out, i128.wrap(T::Base(x)), width_of[T::Base](), Spec, width, prec)
 
 private const spec_signed_decimal(spec: string) -> bool =
     spec_letter(spec) == u8('d') || spec_letter(spec) == u8('i')
@@ -182,6 +187,6 @@ private fixed_hole[const Spec: string, R: Integer](raw: R, frac: int, out: *Writ
     val zero: R = 0
 
     if const sizeof(R) > 16
-        out.write(format_fixed_wide(raw, frac, Spec, width, prec).bytes)
+        format_fixed_wide_to(out, raw, frac, Spec, width, prec)
     else
-        out.write(format_fixed(i128.wrap(raw), width_of[R](), R::Min < zero, frac, Spec, width, prec).bytes)
+        format_fixed_to(out, i128.wrap(raw), width_of[R](), R::Min < zero, frac, Spec, width, prec)

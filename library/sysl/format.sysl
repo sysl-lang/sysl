@@ -13,6 +13,15 @@ import sysl.raw.str_cast
 
 /** An integer rendered through a printf specifier; `sysl.fmt.format_int` says how. */
 private[sysl] format_int(n: i128, bits: int, spec: string, width: int, precision: int) -> string
+    var sink = fresh_rendering()
+
+    format_int_to(&sink, n, bits, spec, width, precision)
+    sink.finish()
+
+/** `format_int` written to `out`: the digits and the field are laid out on the stack, so nothing is
+ * allocated but what `out` itself takes to hold them.
+ */
+private[sysl] format_int_to(out: *Writer, n: i128, bits: int, spec: string, width: int, precision: int)
     val f = int_field(spec, width, precision)
     val base = int_base(f.conv)
     val negative = int_signed(f.conv) && n < 0
@@ -38,16 +47,23 @@ private[sysl] format_int(n: i128, bits: int, spec: string, width: int, precision
             if rest == 0 then break
     end if
 
-    int_laid(f, negative, mag != 0, digits[at..])
-end format_int
+    int_laid(out, f, negative, mag != 0, digits[at..])
+end format_int_to
 
 /** `format_int` for an integer wider than 128 bits; `sysl.fmt.format_int_wide` says how. */
-private[sysl] format_int_wide[T: Integer](n: T, spec: string, width: int, precision: int) -> string =
-    wide_rendered(T::Base(n), spec, width, precision)
+private[sysl] format_int_wide[T: Integer](n: T, spec: string, width: int, precision: int) -> string
+    var sink = fresh_rendering()
+
+    wide_rendered(&sink, T::Base(n), spec, width, precision)
+    sink.finish()
+
+/** `format_int_wide` written to `out`, laid out on the stack as `format_int_to` is. */
+private[sysl] format_int_wide_to[T: Integer](out: *Writer, n: T, spec: string, width: int, precision: int) =
+    wide_rendered(out, T::Base(n), spec, width, precision)
 
 // `format_int_wide` at a type that is its own base, so the limb arithmetic and `T::Max` are the
 // width's and not a subtype's range.
-private wide_rendered[T: Integer](n: T, spec: string, width: int, precision: int) -> string
+private wide_rendered[T: Integer](out: *Writer, n: T, spec: string, width: int, precision: int)
     var limbs: [sizeof(T) / 4 + 2]u32
     var digits: [sizeof(T) * 8 + 16]u8
     val f = int_field(spec, width, precision)
@@ -64,7 +80,7 @@ private wide_rendered[T: Integer](n: T, spec: string, width: int, precision: int
 
     val at = limb_digits(limbs[0..<count], f, digits[..])
 
-    int_laid(f, negative, count != 0, digits[at..])
+    int_laid(out, f, negative, count != 0, digits[at..])
 end wide_rendered
 
 // An integer specifier's flags, width and precision. A negative width left-justifies at its
@@ -135,8 +151,9 @@ private int_base(conv: u8) -> u32 =
 
 // The field around an integer's digits: the sign and the base's prefix, the zeros a precision or a
 // `0` flag asks for, and the padding to the width. `digits` is the magnitude's, empty for a zero
-// under a precision of zero, and `nonzero` says whether the magnitude is.
-private int_laid(f: IntField, negative: bool, nonzero: bool, digits: []const u8) -> string
+// under a precision of zero, and `nonzero` says whether the magnitude is. Each part is written to
+// `out` as it comes, so no part is joined to another first.
+private int_laid(out: *Writer, f: IntField, negative: bool, nonzero: bool, digits: []const u8)
     val base = int_base(f.conv)
     val count = int(digits.len)
     var zeros = if f.prec > count then f.prec - count else 0
@@ -166,9 +183,15 @@ private int_laid(f: IntField, negative: bool, nonzero: bool, digits: []const u8)
         pad = 0
     end if
 
-    val field = str_cast(head[0..<h]) + run_of("0", zeros) + str_cast(digits)
+    if !f.left then write_run(out, u8(' '), pad)
 
-    if f.left then field + run_of(" ", pad) else run_of(" ", pad) + field
+    if h > 0 then out.write(head[0..<h])
+
+    write_run(out, u8('0'), zeros)
+
+    if digits.len > 0 then out.write(digits)
+
+    if f.left then write_run(out, u8(' '), pad)
 end int_laid
 
 // The magnitude of `n` as 32-bit limbs, least significant first, and how many of them there are:
@@ -304,11 +327,25 @@ private[sysl] format_f32(x: f32, spec: string, width: int, precision: int) -> st
 /** An `f128` under a printf specifier, every digit the exact value's. */
 private[sysl] format_f128(x: f128, spec: string, width: int, precision: int) -> string
     var sink = fresh_rendering()
+
+    format_f128_to(&sink, x, spec, width, precision)
+    sink.finish()
+
+/** `format_real` written to `out`: the digits are worked out on the stack, so nothing is allocated
+ * but what `out` itself takes to hold them.
+ */
+private[sysl] format_real_to(out: *Writer, x: real, spec: string, width: int, precision: int) =
+    float_text_to(out, real_value(x), spec, width, precision)
+
+/** `format_f32` written to `out`, as `format_real_to` writes a `real`. */
+private[sysl] format_f32_to(out: *Writer, x: f32, spec: string, width: int, precision: int) =
+    float_text_to(out, f32_value(x), spec, width, precision)
+
+/** `format_f128` written to `out`, its digits worked out on the stack. */
+private[sysl] format_f128_to(out: *Writer, x: f128, spec: string, width: int, precision: int)
     var digits: [11600]u8
 
-    write_float_field(&sink, quad_value(x), float_field(spec, width, precision), digits[..])
-    sink.finish()
-end format_f128
+    write_float_field(out, quad_value(x), float_field(spec, width, precision), digits[..])
 
 /** A fixed-point value under a printf float conversion, printed exactly; `sysl.fmt.format_fixed`
  * says how.
@@ -316,6 +353,11 @@ end format_f128
 private[sysl] format_fixed(raw: i128, bits: int, signed: bool, frac: int, spec: string, width: int,
                            precision: int) -> string =
     float_text(fixed_of(raw, bits, signed, frac), spec, width, precision)
+
+/** `format_fixed` written to `out`, its digits worked out on the stack. */
+private[sysl] format_fixed_to(out: *Writer, raw: i128, bits: int, signed: bool, frac: int, spec: string,
+                              width: int, precision: int) =
+    float_text_to(out, fixed_of(raw, bits, signed, frac), spec, width, precision)
 
 // The `write_` functions answer `Err` with a byte count where they wrote nothing: `bad_spec` (0) for a
 // specifier that is not one float conversion, and otherwise the scratch length that would do, which
@@ -364,9 +406,16 @@ private[sysl] write_fixed(raw: i128, bits: int, signed: bool, frac: int, out: *W
 /** A fixed-point value of any width under a printf float conversion. */
 private[sysl] format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, width: int,
                                             precision: int) -> string
+    var sink = fresh_rendering()
+
+    format_fixed_wide_to(&sink, raw, frac, spec, width, precision)
+    sink.finish()
+
+/** `format_fixed_wide` written to `out`, its limbs and digits worked out on the stack. */
+private[sysl] format_fixed_wide_to[T: Integer](out: *Writer, raw: T, frac: int, spec: string, width: int,
+                                               precision: int)
     var limbs: [sizeof(T) / 4 + 2]u32
     var digits: [sizeof(T) * 8 + 16]u8
-    var sink = fresh_rendering()
     val f = float_field(spec, width, precision)
 
     if (f.conv | 0x20) != u8('a')
@@ -378,14 +427,12 @@ private[sysl] format_fixed_wide[T: Integer](raw: T, frac: int, spec: string, wid
             var s: Big[sizeof(T) / 4 + 6] = Big([0; sizeof(T) / 4 + 6], 0)
             val got = wide_digits(&r, &s, limbs[0..<n], -frac, req.0, req.1, digits[..])
 
-            write_float_laid(&sink, v, f, digits[..], Some(got))
+            write_float_laid(out, v, f, digits[..], Some(got))
         else
-            write_float_laid(&sink, v, f, digits[..], None)
+            write_float_laid(out, v, f, digits[..], None)
         end if
     end if
-
-    sink.finish()
-end format_fixed_wide
+end format_fixed_wide_to
 
 /** `format_fixed_wide` written to `out`, allocating nothing, as `write_fixed` is for the narrow
  * formats. `fixed_scratch_len(bits)` bytes of scratch are always enough, and a shorter one is refused
@@ -575,10 +622,14 @@ private[sysl] shortest(x: f32) -> string
 
 private float_text(v: FloatValue, spec: string, width: int, precision: int) -> string
     var sink = fresh_rendering()
+
+    float_text_to(&sink, v, spec, width, precision)
+    sink.finish()
+
+private float_text_to(out: *Writer, v: FloatValue, spec: string, width: int, precision: int)
     var digits: [800]u8
 
-    write_float_field(&sink, v, float_field(spec, width, precision), digits[..])
-    sink.finish()
+    write_float_field(out, v, float_field(spec, width, precision), digits[..])
 
 // A float specifier's flags, width and precision, read as `format_int` reads an integer's.
 private float_field(spec: string, width: int, precision: int) -> FloatField
@@ -701,23 +752,21 @@ private tenth(x: u128) -> u128
     out
 end tenth
 
-// `n` copies of the one-byte `s`, by doubling, so a wide field costs a handful of joins. It needs no
-// buffer that could fail and report it, which is what keeps a bare target's formatting free of
-// anything it would have to supply.
-private run_of(s: string, n: int) -> string
-    var out = ""
-    var piece = s
+/** `n` copies of the byte `c` written to `out`, sixteen at a time from the stack; nothing for an `n`
+ * of zero or less.
+ */
+private[sysl] write_run(out: *Writer, c: u8, n: int)
+    if n <= 0 then return
+
+    val run = [c; 16]
     var k = n
 
     while k > 0
-        if k % 2 == 1 then out = out + piece
+        val take = if k < 16 then k else 16
 
-        k /= 2
-
-        if k > 0 then piece = piece + piece
-
-    out
-end run_of
+        out.write(run[0..<usize(take)])
+        k -= take
+end write_run
 
 private is_flag(c: u8) -> bool =
     c == u8('-') || c == u8('+') || c == u8('0') || c == u8(' ') || c == u8('#')
