@@ -488,7 +488,7 @@ microsecond, or the interruption itself, matters.
 ### `time`
 
 ```sysl
-time(h: int, m: int, s: int) -> Time
+time(h: int, m: int, sec: int) -> Time
 ```
 
 The time of day with that hour, minute and second, and a fault where a clock never shows it --
