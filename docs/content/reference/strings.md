@@ -1400,6 +1400,30 @@ println(show(7))
 's' is an interpolator bound below the nested function 'inner'
 ```
 
+What counts is where the prefix was found. One the function binds itself as an interpolator — a
+local, a parameter, a closure's inside it — is that binding, and the block below never reached it. A
+binding of the name in the function that is no interpolator is passed over like any other, so the
+prefix past it is still read from outside, and still refused:
+
+```sysl
+show(n: int) -> string
+    inner() -> string
+        val s = "x"
+
+        s + s"${n}%03d"
+
+    val a = inner()
+    val s = f
+
+    a + s"${n}%03d"
+
+println(show(7))
+```
+
+```error
+'s' is an interpolator bound below the nested function 'inner'
+```
+
 **A prefix is the whole word against the quote** ([lexical structure](/reference/lexical/#strings)):
 `ab"x"` is the interpolator `ab`'s literal, never `a` beside `b"x"`. Only `c`, `b` and `raw` are not
 interpolators: they make other kinds of literal, with no holes.
