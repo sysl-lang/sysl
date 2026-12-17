@@ -40,6 +40,6 @@ is not a code of the host's, which is why it is **-38** and not the host's own `
 answering a hook for a target that has no way to perform the call returns it:
 
     @export("sysl_fs_chmod")
-    no_chmod(path: *u8, len: usize, mode: u32) -> int = sysl.sys.UNSUPPORTED
+    no_chmod(path: *const u8, len: usize, mode: u32) -> int = sysl.sys.UNSUPPORTED
 
 The caller hears "not supported on this target".

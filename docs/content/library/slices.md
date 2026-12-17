@@ -735,6 +735,24 @@ Every binding to a C library needs a pointer to a slice's first element, because
 pointer beside a length. `as_ptr` and `as_mut_ptr` are that, and they exist here because every binding
 was otherwise writing them.
 
+**`as_ptr` answers a `*const T`, `as_mut_ptr` a `*T`.** `as_ptr` takes a `[]const T`, so anything can
+be handed to it — a string's bytes, a `val` array — and what it answers may be read through and not
+written. An `extern` that only reads its buffer takes it as `*const u8` (C's `const char *`), and
+`as_ptr` reaches it directly; one that writes takes a `*u8`, which only `as_mut_ptr` of a writable
+slice answers.
+
+```sysl
+import sysl.slices.as_ptr
+
+f(p: *u8) = ()
+
+f(as_ptr("hi".bytes))
+```
+
+```error
+a '*const byte' may be read through and not written, and a '*byte' is a licence to write
+```
+
 ```sysl
 import sysl.slices.as_ptr
 

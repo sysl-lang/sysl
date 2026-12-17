@@ -2326,7 +2326,7 @@ newlib's `open` and `read` are stubs the board answers, not a filesystem.
 
 ```sysl
 @export("sysl_fs_open")
-k_open(path: *u8, len: usize, flags: u32, mode: u32, fd: *int) -> int = -38
+k_open(path: *const u8, len: usize, flags: u32, mode: u32, fd: *int) -> int = -38
 ```
 
 **A hook the program reaches and leaves unanswered is refused when it is compiled**, all of them in

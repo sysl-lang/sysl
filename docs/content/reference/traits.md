@@ -172,6 +172,49 @@ impl Show for P
 method 'show' of 'impl Show for P' takes a different receiver than the trait declares
 ```
 
+**A trait member declared `*const self` takes the receiver by address and promises not to write
+it**, so a caller may hand it a `val`, a field of one, or what a `*const T` points at, and no copy is
+made. Its implementation may take `*const self` or `self` — each only reads — but never `*self`,
+which would write through an address a caller holding a `val` handed it. The rule is about the
+signature, not the body: a module is compiled against the trait, so a `*self` implementation is
+refused even where its body happens only to read. The other way round is allowed: a trait's `*self`
+may be implemented by `*const self`, since an implementation that reads stands for one that may
+write.
+
+```sysl
+trait Measure
+    size(*const self) -> usize
+
+struct Wide
+    cells: [64]int
+
+impl Measure for Wide
+    size(*const self) -> usize = self.cells.len
+
+val w = Wide([0; 64])
+
+println(w.size())
+```
+
+```output
+64
+```
+
+```sysl
+trait Measure
+    size(*const self) -> usize
+
+struct Wide
+    cells: [64]int
+
+impl Measure for Wide
+    size(*self) -> usize = self.cells.len
+```
+
+```error
+method 'size' of 'impl Measure for Wide' takes '*self', but trait 'Measure' declares '*const self', which a 'val' may be called with
+```
+
 **`Self` is the implementing type**, written wherever a signature needs to name it. Inside a generic
 `impl` it is the subject applied to that block's parameters, so conformance treats `-> Self` and
 `-> Box[T]` as the same signature.

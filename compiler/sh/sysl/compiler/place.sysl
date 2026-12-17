@@ -25,6 +25,16 @@ const_self_note(cx: &Analyzer) -> string =
          "because that is what the receiver was. A member writing through 'self' is one only a " +
          "'[]T' can be given, so what has to change is the call on the '[]const T'"
 
+// Whether a place is storage of the receiver of a `*const self` member, reached through `self` itself.
+through_const_self(t: TExpr) -> bool = *t.kind match
+    TLoad(name, ty) -> ty match
+        Ptr(_, read_only, _) -> read_only && name == "self"
+        _ -> false
+    TDeref(inner, _) -> through_const_self(inner)
+    TField(recv, _, _) -> through_const_self(recv)
+    TIndex(recv, _, _) -> through_const_self(recv)
+    _ -> false
+
 analyze_place(cx: &Analyzer, target: Expr, what: string, whole: Span) -> TExpr =
     require_place(cx, type_write_target(cx, target), target, what, true, Some(whole))
 
@@ -32,7 +42,8 @@ analyze_place(cx: &Analyzer, target: Expr, what: string, whole: Span) -> TExpr =
 // before it knew whether a place was what it wanted at all.
 //
 // `writes` separates the two questions. Both need an address, and only one of them *is* a write:
-// `&` hands back a `*T`, and what a program does with a raw pointer is the unsafe tier's business.
+// `&` hands back a pointer, a `*const T` where the storage is reached through a `*const T` or a
+// `[]const T` (`address_expr`), so a write through it is refused where it is written.
 //
 // `anchor` is where a refusal is reported, where that is not the target itself: a `&` is refused at
 // the whole `&x`, which is the form that asked for the address.
@@ -108,9 +119,13 @@ require_place(cx: &Analyzer, t: TExpr, target: Expr, what: string, writes: bool,
     val pointer = if writes then const_pointer_of(cx, t) else None
 
     if pointer.is_some()
+        val fix = if through_const_self(t) then
+                      "This member takes '*const self', so it reads what it is called on and never " +
+                      "writes it; a member that writes takes '*self'"
+                  else s"A pointer that writes is a '*${type_show(pointee_of(pointer.unwrap()))}'"
+
         cx.fault(at, s"this is reached through a '${type_show(pointer.unwrap())}', which may be read " +
-                 "and not written, so there is nothing to assign through. A pointer that writes is " +
-                 s"a '*${type_show(pointee_of(pointer.unwrap()))}'")
+                 s"and not written, so there is nothing to assign through. $fix")
         return t
     end if
 
@@ -355,9 +370,15 @@ read_only_storage(cx: &Analyzer, t: TExpr) -> bool = written_once_place(cx, t) |
 // **An array reached through a `&sync` is read-only the same way** (`sync_writes.sysl`), so its view
 // is a `[]const T` and every write through it is refused. So is an array slot whose stores copy the
 // strings into it (`copy_in.sysl`): a write through the view would be a store nothing copies.
+//
+// **So is an array reached through a `*const T` or held in an element of a `[]const T`** -- `p.bytes`,
+// `xs[0].bytes`, `self.bytes` in a `*const self` member: an assignment to any of those is refused, so
+// a view of them is a `[]const T`, or the brackets would be the way around the `const`.
 read_only_elements(cx: &Analyzer, t: TExpr) -> bool =
-    (owns_its_elements(texpr_type(t)) && read_only_storage(cx, t)) || sync_shared_elements(cx, t) ||
-        copy_in_elements(t)
+    (owns_its_elements(texpr_type(t)) &&
+         (read_only_storage(cx, t) || const_pointer_of(cx, t).is_some() ||
+              const_view_of(cx, t).is_some())) ||
+        sync_shared_elements(cx, t) || copy_in_elements(t)
 
 // Whether a place bottoms out in module storage bound by a `val`. An `extern` variable is the one
 // global that is not, its storage belonging to whoever laid it down.
