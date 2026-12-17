@@ -422,6 +422,89 @@ cgf_floats_only_refused_under_the_setting()
     assert_eq(got_b.0, 0)
 end cgf_floats_only_refused_under_the_setting
 
+// -- a register the setting takes away, where the program reaches it -----------------------------------
+
+// `sysl.fenv` reads and writes FPCR and FPSR, which the assembler takes only with the floating-point
+// unit. The standard module's half is built for every program, so it leaves those bodies to the
+// program; a program that reaches one is refused at the register's name, and one that does not builds.
+private cgf_fenv_build(on: bool, main: string) -> (int, string)
+    val root = cgf_project(if on then "codegen {\n  general_regs_only = true\n}\n" else "", main)
+    var args: [7]string = ["sysl", "build-c", "--target", "aarch64-freestanding", "-o", s"$root/p.a", root]
+    val got = cgf_cli(args[..])
+
+    remove_dir_all(root).unwrap_or(())
+    got
+end cgf_fenv_build
+
+private val cgf_reads_fpcr = "import sysl.fenv.default_nan\n\n@export(\"dn\")\ndn() -> bool = default_nan()\n"
+private val cgf_writes_fpsr = "import sysl.fenv.clear_flags\n\n@export(\"cf\")\ncf()\n    clear_flags()\n"
+
+@test("a program reaching fenv's FPCR read under general_regs_only is refused at the register's name")
+cgf_fenv_read_refused_where_reached()
+    if !cgf_ready() then return
+
+    val got = cgf_fenv_build(true, cgf_reads_fpcr)
+
+    assert_eq(got.0, 1)
+    assert(got.1.contains("'fpcr' needs a target feature this build does not have: the assembler takes " +
+        "'mrs {value}, fpcr' only for a processor with it"), got.1)
+    assert(got.1.contains("fenv.sysl:165:"), got.1)
+    assert_eq(got.1.count_of("error: "), 1)
+end cgf_fenv_read_refused_where_reached
+
+@test("a program reaching fenv's FPSR write under general_regs_only is refused at that register alone")
+cgf_fenv_write_refused_where_reached()
+    if !cgf_ready() then return
+
+    val got = cgf_fenv_build(true, cgf_writes_fpsr)
+
+    assert_eq(got.0, 1)
+    assert(got.1.contains("'fpsr' needs a target feature this build does not have"), got.1)
+    assert(got.1.contains("fenv.sysl:168:"), got.1)
+    assert(!got.1.contains("'fpcr'"), got.1)
+end cgf_fenv_write_refused_where_reached
+
+@test("the same fenv calls build where the setting is off, and a program not reaching fenv builds where it is on")
+cgf_fenv_builds_off_or_unreached()
+    if !cgf_ready() then return
+
+    assert_eq(cgf_fenv_build(false, cgf_reads_fpcr).0, 0)
+    assert_eq(cgf_fenv_build(false, cgf_writes_fpsr).0, 0)
+    assert_eq(cgf_fenv_build(true, "@export(\"three\")\nthree(n: u64) -> u64 = n * 3\n").0, 0)
+end cgf_fenv_builds_off_or_unreached
+
+@test("the standard module's half under general_regs_only leaves fenv's register bodies out, and keeps them without it")
+cgf_std_half_defers_fenv()
+    if !cgf_ready() then return
+
+    val t = target_named("aarch64-freestanding").unwrap()
+
+    use_codegen_features(CodegenFeatures(true, false, buf()))
+
+    val on = cgf_half(t)
+
+    use_codegen_features(no_codegen_features())
+
+    val off = cgf_half(t)
+
+    assert(!on.text.contains("fpcr"), "the half under the setting holds no FPCR access")
+    assert(!on.text.contains("fpsr"), "the half under the setting holds no FPSR access")
+    assert(!cgf_advertises(on.advertised, "default_nan"), "default_nan is left to the program")
+    assert(off.text.contains("fpcr"), "the half without it reads FPCR")
+    assert(cgf_advertises(off.advertised, "default_nan"), "default_nan is the half's without it")
+end cgf_std_half_defers_fenv
+
+private cgf_half(t: Target) -> LibraryHalf = std_library_half(t) match
+    Err(why) -> panic(s"the standard module's half was refused: $why")
+    Ok(half) -> half
+
+private cgf_advertises(names: Buf[string], part: string) -> bool
+    for name in names
+        if name.contains("fenv") && name.contains(part) then return true
+
+    false
+end cgf_advertises
+
 // -- extensions ------------------------------------------------------------------------------------
 
 private cgf_lse() -> string = "codegen {\n  extensions = [\"lse\"]\n}\n"
