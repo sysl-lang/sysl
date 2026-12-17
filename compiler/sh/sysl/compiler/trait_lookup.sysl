@@ -97,23 +97,153 @@ instance_owner(t: Type) -> Option[string] = t match
     Constrained(d) -> if d.generic == "" || d.targs.is_empty() then None else Some(instance_key(d.generic, d.targs))
     _ -> None
 
-// The keys a type's own blocks are filed under, nearest first: its instance's (`impl Show for
-// Id[Slot]`), with no arguments left to apply, and then its declaration's (`member_owner`).
-own_owners(t: Type) -> Buf[(string, Buf[Type])]
-    var out: Buf[(string, Buf[Type])] = buf()
-    val instance = instance_owner(t)
-
-    if instance.is_some() then out.push((instance.unwrap(), buf()))
+// The keys a type's own blocks are filed under, nearest first: its instance's (`instance_owners`) and
+// then its declaration's (`member_owner`).
+own_owners(a: &Analysis, t: Type) -> Buf[(string, Buf[Type])]
+    var out = instance_owners(a, t)
 
     out.push(member_owner(t))
     out
 end own_owners
 
+// The keys the blocks written for **some instances** of a generic type are filed under, for one
+// instance of it: its own key (`impl Show for Id[Slot]`), with no arguments left to apply, and then
+// each partly fixed subject it matches (`impl[T] Show for Pair[T, int]`), with the arguments it
+// matched at in the order that block declared its parameters. Blocks at two of these keys never
+// implement one trait at one argument list for one instance (`hoist_impl.sysl`'s `instance_overlap`),
+// so the order decides where an answer is found, never which of two.
+instance_owners(a: &Analysis, t: Type) -> Buf[(string, Buf[Type])]
+    var out: Buf[(string, Buf[Type])] = buf()
+    val instance = instance_owner(t)
+
+    if instance.is_none() then return out
+
+    out.push((instance.unwrap(), buf()))
+
+    for p in a.tables.members.instance_patterns.get(owner_key(t)).unwrap_or(buf())
+        val args = pattern_args(a, p, t)
+
+        if args.is_some() then out.push((p.key, args.unwrap()))
+
+    out
+end instance_owners
+
+// The key a partly fixed subject's blocks are filed under: never one instance's, since a subject
+// inside a generic body (`Pair[U, int]`) is spelled as one would be.
+pattern_key(ikey: string) -> string = s"$ikey?"
+
+// The arguments a partly fixed subject covers `t` at, in its block's order, or None where it does not
+// cover it: each parameter is read off `t` where the subject places it, and the subject with those put
+// in must then be `t` itself -- which is what tells `Pair[T, T]` from a `Pair[int, str]`.
+pattern_args(a: &Analysis, p: InstancePattern, t: Type) -> Option[Buf[Type]]
+    var sub: Buf[Binding] = buf()
+
+    bind_pattern(p.pattern, nameless(t), &sub)
+
+    var out: Buf[Type] = buf()
+
+    for name in p.params
+        val found = bound_type(sub, name)
+
+        if found.is_none() then return None
+
+        out.push(found.unwrap())
+
+    if type_eq(nameless(subst_params(a, p.pattern, sub)), nameless(t)) then Some(out) else None
+end pattern_args
+
+// Each of a subject's parameters bound to what stands at its place in `t`, the first place it appears.
+bind_pattern(pattern: Type, t: Type, sub: *Buf[Binding])
+    pattern match
+        Abstract(n, _) -> if bound_type(*sub, n).is_none() then sub.push(Binding(n, t))
+        Struct(d) -> t match
+            Struct(e) -> bind_patterns(d.targs, e.targs, sub)
+            _ -> ()
+        Enum(d) -> t match
+            Enum(e) -> bind_patterns(d.targs, e.targs, sub)
+            _ -> ()
+        Results(d) -> t match
+            Results(e) -> bind_patterns(d.targs, e.targs, sub)
+            _ -> ()
+        Constrained(d) -> t match
+            Constrained(e) -> bind_patterns(d.targs, e.targs, sub)
+            _ -> ()
+        Ptr(inner, _, _) -> t match
+            Ptr(other, _, _) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        Ref(inner, _, _) -> t match
+            Ref(other, _, _) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        Weak(inner) -> t match
+            Weak(other) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        Array(_, inner, _) -> t match
+            Array(_, other, _) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        Vector(_, inner, _) -> t match
+            Vector(_, other, _) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        Slice(inner, _) -> t match
+            Slice(other, _) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        _ -> ()
+end bind_pattern
+
+private bind_patterns(patterns: Buf[Type], ts: Buf[Type], sub: *Buf[Binding])
+    if patterns.len() != ts.len() then return
+
+    for i in 0..<patterns.len()
+        bind_pattern(patterns[i], ts[i], sub)
+
+// Whether two subjects of one generic type, each fixing some of its arguments, could be one instance:
+// a parameter on either side meets anything there. Each place is asked on its own, so `Pair[T, T]`
+// is taken to meet `Pair[U, Buf[U]]` -- which only ever refuses a pair of blocks that may not overlap,
+// never lets through a pair that does.
+subjects_meet(x: Type, y: Type) -> bool
+    x match
+        Abstract(_, _) -> return true
+        _ -> ()
+
+    y match
+        Abstract(_, _) -> return true
+        _ -> ()
+
+    if !mentions_abstract(x) && !mentions_abstract(y) then return type_eq(nameless(x), nameless(y))
+
+    x match
+        Struct(d) -> y match
+            Struct(e) -> d.base == e.base && all_meet(d.targs, e.targs)
+            _ -> false
+        Enum(d) -> y match
+            Enum(e) -> d.base == e.base && all_meet(d.targs, e.targs)
+            _ -> false
+        Constrained(d) -> y match
+            Constrained(e) -> d.generic == e.generic && all_meet(d.targs, e.targs)
+            _ -> false
+        Slice(inner, ro) -> y match
+            Slice(other, ro2) -> ro == ro2 && subjects_meet(*inner, *other)
+            _ -> false
+        Ptr(inner, ro, _) -> y match
+            Ptr(other, ro2, _) -> ro == ro2 && subjects_meet(*inner, *other)
+            _ -> false
+        // Anything else holding a parameter is taken to meet what stands opposite it.
+        _ -> true
+end subjects_meet
+
+private all_meet(xs: Buf[Type], ys: Buf[Type]) -> bool
+    if xs.len() != ys.len() then return false
+
+    for i in 0..<xs.len()
+        if !subjects_meet(xs[i], ys[i]) then return false
+
+    true
+end all_meet
+
 // The blocks implementing a trait filed under the type's own keys (`own_owners`), nearest first.
 own_impls(a: &Analysis, trait_name: string, t: Type) -> Buf[TraitImpl]
     var out: Buf[TraitImpl] = buf()
 
-    for owner in own_owners(t)
+    for owner in own_owners(a, t)
         for row in impls_of(a, trait_name, owner.0)
             out.push(row)
 
@@ -561,10 +691,8 @@ member_key(a: &Analysis, t: Type, mname: string) -> (string, Buf[Type])
     // **One instance's own members are asked before the generic type's**, and the two never answer
     // one name: `impl Board[Rp2350]` and `impl[C] Board[C]` are refused the same member together, so
     // the order only decides where the lookup finds it, never which of two it finds.
-    val instance = instance_owner(t)
-
-    if instance.is_some() && has_member_at(a, instance.unwrap(), mname) then
-        return (instance.unwrap(), buf())
+    for owner in instance_owners(a, t)
+        if has_member_at(a, owner.0, mname) then return owner
 
     val own = member_owner(t)
 
@@ -619,9 +747,9 @@ private root_member(a: &Analysis, t: Type, mname: string) -> Option[Type]
 // is found; a call weighs them all (`member_call.sysl`'s `owner_for_call`).
 member_owners(a: &Analysis, t: Type, mname: string) -> Buf[(string, Buf[Type])]
     var out: Buf[(string, Buf[Type])] = buf()
-    val instance = instance_owner(t)
 
-    if instance.is_some() && has_member_at(a, instance.unwrap(), mname) then out.push((instance.unwrap(), buf()))
+    for owner in instance_owners(a, t)
+        if has_member_at(a, owner.0, mname) then out.push(owner)
 
     val own = member_owner(t)
 
@@ -1803,16 +1931,15 @@ impl_found(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], Trait
     None
 end impl_found
 
-// The block written for this one instance of a generic type, filed under the instance's own key with
-// no arguments left to apply.
+// The block written for this one instance of a generic type, or for a partly fixed subject covering
+// it (`instance_owners`), with the key it is filed under and the arguments it applies.
 private instance_impl(a: &Analysis, tr: Bound, t: Type) -> Option[(string, Buf[Type], TraitImpl)]
-    val ikey = instance_owner(t)
+    for owner in instance_owners(a, t)
+        val found = impl_at(a, tr, owner.0, t, owner.1)
 
-    if ikey.is_none() then return None
+        if found.is_some() then return Some((owner.0, owner.1, found.unwrap()))
 
-    val found = impl_at(a, tr, ikey.unwrap(), t, buf())
-
-    if found.is_some() then Some((ikey.unwrap(), buf(), found.unwrap())) else None
+    None
 end instance_impl
 
 // The nearest type along a subtype's chain whose own block implements the bound -- a subtype it

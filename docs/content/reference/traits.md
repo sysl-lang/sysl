@@ -1228,7 +1228,8 @@ println(1)
 ```
 
 A block with no parameters that fixes every argument is something else: an implementation for **one
-instance** (§ A trait for one instance, below).
+instance**, and a trait's block that fixes some arguments and leaves the rest to its parameters is an
+implementation for **some instances** (§ A trait for one instance, below).
 
 The parameters are matched to the arguments **by position in the subject**, not by declaration
 order, so `impl[X, Y] Show for Pair[Y, X]` means what it appears to.
@@ -1398,11 +1399,81 @@ impl Show for Id[Slot]
 A generic trait at another argument list is another promise, so `impl[T] Tag[int] for Id[T]` and
 `impl Tag[string] for Id[Slot]` stand together.
 
-A **destructor** is the one trait a single instance may not have: `Drop` makes the type a reference
-type, which every instance is or none is, so it is written `impl[T] Drop for Id[T]`.
+A **destructor** is the one trait a single instance, or the instances a subject below matches, may
+not have: `Drop` makes the type a reference type, which every instance is or none is, so it is
+written `impl[T] Drop for Id[T]`.
 
-A block that fixes **some** of the arguments and leaves the rest to parameters,
-`impl[T] Show for Pair[T, int]`, is refused (§ above): a parameter stands at every argument or none.
+A trait's block may also fix **some** of the arguments and leave the rest to parameters of its own.
+It implements the trait for every instance its subject matches, and for no other, so two such
+subjects of one type may each implement the trait their own way:
+
+```sysl
+struct Pair[A, B]
+    a: A
+    b: B
+
+trait Show
+    show(self) -> string
+
+impl[T] Show for Pair[T, int]
+    show(self) -> string = "counted " + self.b.to_string()
+
+impl[T: Display] Show for Pair[T, string]
+    show(self) -> string = self.a.to_string() + " named " + self.b
+
+say[T: Show](x: T) -> string = x.show()
+
+val o: &Show = Pair(1.5, "x")
+
+println(Pair(true, 3).show())
+println(say(Pair('k', 4)))
+println(o.show())
+```
+
+```output
+counted 3
+counted 4
+1.5 named x
+```
+
+Each argument is one of the block's own parameters or a type fixed whole, such as `int` or
+`Box[Leaf]`. An argument built out of a parameter, such as `Pair[Box[T], bool]`, is refused. A
+generic alias may spell the subject (`type Keyed[T] = Pair[T, int]`). The members are made real per receiver
+as a generic block's are, with the parameters read off the instance the receiver is; the block's
+conditions, `Self`, associated types, operators and the call traits all work through it as they do
+for one instance. An instance no subject matches does not implement the trait. Every parameter must
+appear in the subject, and one may appear only once, as in a block for every instance.
+
+The same rule against specialization holds. A subject beside the block for every instance, beside a
+block for one instance it matches, or beside another subject that could be the same instance is
+refused, naming both, whichever comes first. A condition on a parameter is not read for this, just as
+a conditional block for every instance is not:
+
+```sysl
+struct Pair[A, B]
+    a: A
+    b: B
+
+trait Show
+    show(self) -> string
+
+impl[T] Show for Pair[T, int]
+    show(self) -> string = "counted"
+
+impl[U] Show for Pair[string, U]
+    show(self) -> string = "named"
+```
+
+```error
+'Show' is already implemented through the block for every 'Pair[T, int]', and this block for every 'Pair[string, U]' would implement it again for an instance both cover
+```
+
+Both blocks would implement `Show` for `Pair[string, int]`. Two subjects that differ at a fixed
+argument, such as `Pair[T, int]` and `Pair[T, string]`, never meet, so they stand together.
+
+A block naming no trait gives members to one instance or to every instance, never to some: an
+inherent `impl[T] Pair[T, int]` is refused
+([§ Members of one instance](/reference/declarations/#members-of-one-instance)).
 
 ### A shape is covered the same way
 

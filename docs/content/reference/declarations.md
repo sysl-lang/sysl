@@ -5012,8 +5012,9 @@ type 'Board[C]' has no method 'otp' — 'otp' belongs to 'Board[Rp2350]' alone, 
 ```
 
 A block fixing some arguments and leaving others to its parameters — `impl[T] Pair[T, int]` — is
-refused, and a trait is still implemented for a generic type as a whole
-([§ An `impl` covers a generic type as a whole](/reference/traits/#an-impl-covers-a-generic-type-as-a-whole)).
+refused. A trait, unlike members of a type's own, may be implemented that way, for every instance
+the subject matches
+([§ A trait for one instance](/reference/traits/#a-trait-for-one-instance)).
 
 ## Enums
 

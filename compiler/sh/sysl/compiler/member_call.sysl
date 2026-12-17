@@ -3956,6 +3956,12 @@ private method_refusal(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
     if alone != "" then
         return alone_refused(cx, span, rty, s"type '${type_show(rty)}' has no method '$name'$alone")
 
+    val some = trait_instances_giving(cx, rty, name)
+
+    if some != "" then
+        return alone_refused(cx, span, rty, s"type '${type_show(rty)}' has no method '$name' — '$name' " +
+                             s"is given by a trait's block for $some, and this instance has none")
+
     // The receiver is named as its declaration wrote it (`f64`, not the canonical `real`), where it
     // is the very type being asked and the spelling reads differently from the canonical name.
     var shown = base
@@ -4029,6 +4035,25 @@ private instance_only(cx: &Analyzer, rty: Type, name: string) -> string
 
     s"$alone, and this body is written for every '${module_bare(member_owner(rty).0)}'"
 end instance_only
+
+// The instances of the receiver's generic type, or the partly fixed subjects (`Pair[T, int]`), whose
+// own trait blocks give a member of the name, quoted and joined -- empty where none does. A receiver
+// with no block of its own is then named as the instance it is, since the generic type's name alone
+// would read as though no instance had the member.
+private trait_instances_giving(cx: &Analyzer, rty: Type, name: string) -> string
+    val base = member_owner(rty).0
+    val held = cx.an.tables.members.trait_instances
+    var shown: Buf[string] = buf()
+
+    for i in 0..<held.len()
+        for item in held.at(i)
+            val (ikey, ity) = item
+
+            if owner_key(ity) == base && has_member_at(cx.an, ikey, name) &&
+               !holds_string(shown, s"'${type_show(ity)}'") then shown.push(s"'${type_show(ity)}'")
+
+    joined(shown, ", ")
+end trait_instances_giving
 
 // The refusal itself. **A receiver still naming a parameter is the walk over a generic body at its
 // definition**, whose complaints are thrown away -- and every instantiation but the one instance's

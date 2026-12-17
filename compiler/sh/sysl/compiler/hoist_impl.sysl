@@ -499,6 +499,8 @@ hoist_impl(a: &Analysis, im: Impl) -> Impl
 
         held.push((home.key, ty))
         a.tables.members.trait_instances.put(tkey, held)
+
+        if home.key != instance_owner(ty).unwrap() then note_pattern(a, base.unwrap(), home, ty)
     end if
 
     // What the trait **requires** is asked of the implementing type here, at the block that makes
@@ -1403,6 +1405,10 @@ impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, M
 
     if instance.is_some() then return instance.unwrap()
 
+    val pattern = pattern_target(a, scope, span, block)
+
+    if pattern.is_some() then return pattern.unwrap()
+
     *block.for_type.kind match
         NamedType(written, _) ->
             // **The block's own parameter is the nearest binding of its name**, so a subject written
@@ -1473,15 +1479,100 @@ private instance_target(a: &Analysis, scope: Scope, block: ImplDecl) -> Option[(
                          scope, buf())))
 end instance_target
 
+// **A trait's block for SOME instances of a generic type** -- `impl[T] Show for Pair[T, int]`, each
+// argument fixed whole or one of the block's own parameters -- covers the instances its subject
+// matches. Its members are filed under a key of the subject's own
+// (`pattern_key`) and made real per receiver like a generic block's, the arguments being the ones the
+// receiver matched at in the order the block declared its parameters (`trait_lookup.sysl`'s
+// `instance_owners`), so two such subjects of one type are two keys and each implements the trait its
+// own way. A block for every instance, or for one, beside a subject it meets is refused
+// (`instance_overlap`), there being no rule that picks the more specific.
+//
+// A subject applying each argument to a parameter of the block's own is the generic type itself, read
+// by `named_target`; so is one with a parameter repeated, which that reading refuses. A block with
+// value or pack parameters is read there too.
+private pattern_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> Option[(Type, MemberHome)]
+    if block.trait_name == "" || block.tparams.is_empty() || !block.tvalues.is_empty() ||
+       !block.tpacks.is_empty() then return None
+
+    val parts = *block.for_type.kind match
+        NamedType(n, args) -> Some((n, args))
+        _ -> None
+
+    if parts.is_none() || holds_string(block.tparams, parts.unwrap().0) then return None
+
+    val key = lookup_type_key(a, scope, parts.unwrap().0)
+
+    if key.is_none() then return None
+
+    val nom = implemented_nominal(a, key.unwrap())
+
+    if nom.is_none() || nom.unwrap().0.is_empty() || nom.unwrap().0.len() != parts.unwrap().1.len() then
+        return None
+
+    // Each argument is one of the block's own parameters or a type fixed whole; one built out of a
+    // parameter (`Pair[Box[T], int]`) is read by `named_target`, which refuses it.
+    var fixes = false
+
+    for arg in parts.unwrap().1
+        val own = *arg.kind match
+            NamedType(n, inner) -> inner.is_empty() && holds_string(block.tparams, n)
+            _ -> false
+
+        if !own
+            if ref_mentions(arg, block.tparams) then return None
+
+            fixes = true
+        end if
+    end for
+
+    if !fixes then return None
+
+    val abstracts = abstract_subst(a, scope, block.tparams, block.bounds, block.tvalues, block.tpacks, buf())
+    val asked = a.complaints()
+    val ty = resolve_result(a, scope, block.for_type, abstracts)
+
+    if a.complaints() > asked then return Some((Unknown, unknown_home(scope, block)))
+
+    val ikey = instance_owner(ty)
+
+    if ikey.is_none() then return None
+
+    var sub: Buf[Binding] = buf()
+
+    bind_pattern(ty, ty, &sub)
+
+    var missing: Buf[string] = buf()
+
+    for tparam in block.tparams
+        if bound_type(sub, tparam).is_none() then missing.push(tparam)
+
+    if !missing.is_empty()
+        a.fault(scope, span, s"'${joined(missing, "', '")}' is declared by this 'impl' but does not " +
+                s"appear in '${type_text(block.for_type)}', so nothing would ever fix it")
+        return Some((Unknown, unknown_home(scope, block)))
+    end if
+
+    val pkey = pattern_key(ikey.unwrap())
+    val inner = nom.unwrap()
+
+    Some((ty, MemberHome(pkey, type_show(ty), s"${member_symbol(ty)}.some", None, block.for_type,
+                         block.tparams, block.bounds, inner.1, inner.2, buf(), buf(), "", None, false,
+                         buf(), buf(), scope, buf())))
+end pattern_target
+
 // A generic type's own parameter names, as its declaration wrote them.
 private home_params(a: &Analysis, key: string) -> Buf[string] =
     implemented_nominal(a, key).map(n -> n.0).unwrap_or(buf())
 
-// The generic type's key where the block is for one instance of it.
+// The generic type's key where the block is for one instance of it, or for a partly fixed subject.
 private instance_base(ty: Type, home: MemberHome) -> Option[string]
     val ikey = instance_owner(ty)
 
-    if ikey.is_some() && ikey.unwrap() == home.key then Some(owner_key(ty)) else None
+    if ikey.is_some() && (ikey.unwrap() == home.key || pattern_key(ikey.unwrap()) == home.key) then
+        Some(owner_key(ty))
+    else None
+end instance_base
 
 // **A block for one instance and a block for every instance of one generic type, implementing one
 // trait at one argument list, overlap**, in whichever order they are met and whichever modules wrote
@@ -1494,15 +1585,48 @@ private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
 
     if base.is_some()
         val targs = member_owner(ty).1
+        val some = mentions_abstract(ty)
+        val this_block = if some then s"this block for every '${home.label}'" else "this block for the one instance"
 
         for row in impls_of(a, trait_key, base.unwrap())
             if supplied_bound(a, row, trait_key, ty, targs).key() != bound.key() then continue
 
             a.fault_redeclared(scope, span, s"'${home.label}' already implements '${bound.show()}' through " +
-                               s"the block for every '${qualified_name(base.unwrap())}', and this block for " +
-                               "the one instance would implement it again — there is no rule picking the " +
+                               s"the block for every '${qualified_name(base.unwrap())}', and $this_block " +
+                               "would implement it again — there is no rule picking the " +
                                "more specific of two blocks, so one of them has to go", row.scope, row.span)
             return true
+        end for
+
+        // **Two blocks for some instances each overlap where one instance is both's**: an instance
+        // and a subject covering it, or two subjects that could be one instance (`Pair[T, int]` and
+        // `Pair[int, U]` are both `Pair[int, int]`'s). Two instances are two keys and never meet.
+        for held in a.tables.members.trait_instances.get(impl_key_of(trait_key, base.unwrap())).unwrap_or(buf())
+            val (okey, oty) = held
+            val other_some = mentions_abstract(oty)
+
+            if okey == home.key || (!some && !other_some) then continue
+
+            val meet = if some && other_some then subjects_meet(ty, oty)
+                       else if some then covers(a, home.key, ty, home.tparams, oty)
+                       else covers_held(a, base.unwrap(), okey, ty)
+
+            if !meet then continue
+
+            for row in impls_of(a, trait_key, okey)
+                val theirs = supplied_bound(a, row, trait_key, oty, buf())
+
+                if theirs.key() != bound.key() && !bound_open(theirs) && !bound_open(bound) then continue
+
+                val other_block = if other_some then s"the block for every '${type_show(oty)}'"
+                                  else s"the block for '${type_show(oty)}' alone"
+
+                a.fault_redeclared(scope, span, s"'${bound.show()}' is already implemented through " +
+                                   s"$other_block, and $this_block would implement it again for " +
+                                   "an instance both cover — there is no rule picking the more specific of " +
+                                   "two blocks, so one of them has to go", row.scope, row.span)
+                return true
+            end for
         end for
 
         return false
@@ -1530,6 +1654,39 @@ private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
 
     false
 end instance_overlap
+
+// Whether a partly fixed subject covers one instance.
+private covers(a: &Analysis, key: string, pattern: Type, params: Buf[string], instance: Type) -> bool =
+    pattern_args(a, InstancePattern(key, pattern, params), instance).is_some()
+
+// The same, for a subject already filed for the generic type `base` under `key`.
+private covers_held(a: &Analysis, base: string, key: string, instance: Type) -> bool
+    for p in a.tables.members.instance_patterns.get(base).unwrap_or(buf())
+        if p.key == key then return pattern_args(a, p, instance).is_some()
+
+    false
+end covers_held
+
+// Whether a promise's arguments still name a block's parameter, so that which argument list it is
+// depends on the instance -- taken to meet any other.
+private bound_open(b: Bound) -> bool
+    for t in b.args
+        if mentions_abstract(t) then return true
+
+    false
+end bound_open
+
+// A partly fixed subject's key filed for its generic type, once, so a lookup matches a receiver
+// against it (`trait_lookup.sysl`'s `instance_owners`).
+private note_pattern(a: &Analysis, base: string, home: MemberHome, ty: Type)
+    var held = a.tables.members.instance_patterns.get(base).unwrap_or(buf())
+
+    for p in held
+        if p.key == home.key then return
+
+    held.push(InstancePattern(home.key, ty, home.tparams))
+    a.tables.members.instance_patterns.put(base, held)
+end note_pattern
 
 // A type declaration that only names another type -- `type SlotId = Id[Slot]` -- with no parameters of
 // its own, which is what an alias of one instance is.
@@ -2133,7 +2290,8 @@ impl_args(a: &Analysis, scope: Scope, span: Span, block: ImplDecl, key: string,
             _ -> None
 
         if own.is_none()
-            fix_refused(a, scope, span, arg_ref, module_show(key), block.trait_name == "")
+            fix_refused(a, scope, span, arg_ref, module_show(key), block.trait_name == "",
+                        ref_mentions(arg_ref, block.tparams) || ref_mentions(arg_ref, block.tpacks))
             return names
 
         names.push(own.unwrap())
@@ -2148,16 +2306,26 @@ end impl_args
 // members of a family of instances, each lowered per receiver and each asked against both the
 // generic block and the single instances, and nothing a receiver needs is missing without it.
 private fix_refused(a: &Analysis, scope: Scope, span: Span, at: TypeRef, written: string,
-                    inherent: bool)
+                    inherent: bool, built: bool)
     var instead = ""
 
     if inherent then
         instead = s", or fix every argument of '$written' and none with a parameter, for members " +
                   "of that one instance alone"
 
+    // A trait's block may fix an argument whole (`pattern_target`), so what it is told about is an
+    // argument built out of its own parameters, which would match instances by their parts.
+    if !inherent && built
+        a.fault(scope, span, s"'${type_text(at)}' builds an argument of '$written' out of the block's " +
+                "parameters, and a trait's 'impl' takes each argument as one of its own parameters or as " +
+                "a type fixed whole — write one of those here")
+        return
+    end if
+
     a.fault(scope, span, s"'${type_text(at)}' fixes an argument of '$written' to one type, and " +
             "an 'impl' covers the whole of a generic type — write one of the block's own parameters " +
             s"here$instead")
+end fix_refused
 
 private check_argument_names(a: &Analysis, scope: Scope, span: Span, block: ImplDecl,
                              names: Buf[string], written: string)

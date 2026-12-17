@@ -10,9 +10,11 @@ module sh.sysl.compiler
 // function, a `&Trait` object, an interpolation hole, an associated type), where the blocks are (one
 // file, another module), and every refusal: an instance with no block, the generic block beside an
 // instance's in either order and across modules, one instance twice through an alias, and a
-// destructor for one instance. Not crossed: a `.syslib` build -- the members are a concrete type's,
-// lowered eagerly like any other -- and the partly fixed `impl[T] Show for Pair[T, int]`, still
-// refused (`tests_igx_impl_generic_error`).
+// destructor for one instance. The partly fixed `impl[T] Show for Pair[T, int]` crosses the same
+// axes, plus a condition on the block's own parameter, `Self`, an operator, a nested fixed argument,
+// a generic alias, a receiver inside a generic body, and every overlap a subject can have: with the
+// generic block, with one instance, and with another subject, each in either order. Not crossed: a
+// `.syslib` build -- a subject's members are made real per receiver, as a generic block's are.
 
 private val iti_ids: string = raw"""
     struct Id[T]
@@ -229,7 +231,9 @@ iti_missing_instance()
         val o: Id[Other] = Id(1)
         """
 
-    azb_refused(azb_main(prog + "println(o.show())\n"), ["has no method 'show'"])
+    azb_refused(azb_main(prog + "println(o.show())\n"),
+                ["type 'Id[Other]' has no method 'show' — 'show' is given by a trait's block for " +
+                 "'Id[Slot]', and this instance has none"])
     azb_refused(azb_main(prog + "println(say(o))\n"),
                 ["'say' requires its type parameter 'T' to implement 'Show', but Id[Other] does not"])
     azb_refused(azb_main(prog + "val x: &Show = o\n"), ["Id[Other]"])
@@ -321,3 +325,298 @@ iti_drop_for_one_instance()
             drop(self) = println("off")
         """), ["'Drop' makes 'Id' a reference type, which every instance of it is or none is",
                "write 'impl[T] Drop for Id[T]'"])
+
+// -- a block for some instances: `impl[T] Show for Pair[T, int]` -------------------------------------
+
+private val iti_pairs: string = raw"""
+    struct Pair[A, B]
+        a: A
+        b: B
+
+    struct Leaf
+        n: int
+
+    trait Show
+        show(self) -> string
+
+    impl Show for Leaf
+        show(self) -> string = s"leaf${self.n}"
+
+    """
+
+@test("two partly fixed subjects implement one trait each their own way, by call, bound and object")
+iti_partial_subjects()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = s"int ${self.b}"
+
+        impl[T] Show for Pair[T, string]
+            show(self) -> string = s"str ${self.b}"
+
+        say[T: Show](x: T) -> string = x.show()
+
+        val p = Pair(1.5, 7)
+        val q = Pair(true, "x")
+        val o: &Show = q
+
+        println(p.show(), q.show(), say(p), say(q), o.show())
+        """), "int 7 str x int 7 str x str x\n")
+
+@test("a generic alias may spell the subject, and a fixed argument may be a nested instance")
+iti_partial_nested_and_alias()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_pairs + raw"""
+        struct Box[T]
+            v: T
+
+        type Keyed[T] = Pair[T, int]
+
+        impl[T] Show for Pair[T, Box[Leaf]]
+            show(self) -> string = s"box ${self.b.v.show()}"
+
+        impl[T] Show for Keyed[T]
+            show(self) -> string = s"keyed ${self.b}"
+
+        println(Pair(true, Box(Leaf(1))).show(), Pair("k", 3).show())
+        """), "box leaf1 keyed 3\n")
+
+@test("an argument built out of the block's parameter is refused, and told what an argument may be")
+iti_partial_built_argument()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        struct Box[T]
+            v: T
+
+        impl[T] Show for Pair[Box[T], bool]
+            show(self) -> string = "box"
+        """), ["'Box[T]' builds an argument of 'Pair' out of the block's parameters, and a trait's 'impl' " +
+               "takes each argument as one of its own parameters or as a type fixed whole — write one of " +
+               "those here"])
+
+@test("the block's own condition, Self, and a receiver inside a generic body")
+iti_partial_condition_self_generic()
+    if !azb_ready() then return
+
+    val prog = iti_pairs + raw"""
+        trait Twice
+            twice(self) -> Self
+
+        impl[T: Show] Show for Pair[T, int]
+            show(self) -> string = s"(${self.a.show()}, ${self.b})"
+
+        impl[T] Twice for Pair[T, int]
+            twice(self) -> Self = Pair(self.a, self.b * 2)
+
+        inner[U: Show](p: Pair[U, int]) -> string = p.twice().show()
+
+        """
+
+    azb_prints(azb_main(prog + "println(inner(Pair(Leaf(2), 5)))\n"), "(leaf2, 10)\n")
+    azb_refused(azb_main(prog + "println(Pair(1.5, 2).show())\n"),
+                ["'show' is a member the 'impl' of 'Show' gives 'Pair[real, int]' only where its condition " +
+                 "holds, and it asks 'Show' of real, which does not implement it"])
+
+@test("an associated type and an operator through a partly fixed subject")
+iti_partial_assoc_and_operator()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_pairs + raw"""
+        trait Named
+            type Out
+            make(self) -> Self::Out
+
+        impl[T] Named for Pair[T, int]
+            type Out = T
+            make(self) -> T = self.a
+
+        impl[T] Add for Pair[T, int]
+            add(self, other: Pair[T, int]) -> Pair[T, int] = Pair(self.a, self.b + other.b)
+
+        val p = Pair(Leaf(4), 7)
+        val m: Leaf = p.make()
+
+        println(m.n, (p + p).b)
+        """), "4 14\n")
+
+@test("a block for some instances in another module, reached from main")
+iti_partial_across_modules()
+    if !azb_ready() then return
+
+    azb_prints([("", "main.sysl", raw"""
+        import pairs.{Pair, Show}
+
+        say[T: Show](x: T) -> string = x.show()
+
+        println(Pair("a", 1).show(), say(Pair(2.5, 2)))
+        """), ("pairs", "pairs.sysl", raw"""
+        module pairs
+
+        struct Pair[A, B]
+            a: A
+            b: B
+
+        trait Show
+            show(self) -> string
+
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = s"int ${self.b}"
+        """)], "int 1 int 2\n")
+
+@test("an instance no subject covers is refused by a call, naming the instance and the subjects")
+iti_partial_missing()
+    if !azb_ready() then return
+
+    val prog = iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "int"
+
+        say[T: Show](x: T) -> string = x.show()
+
+        val o = Pair(1, true)
+        """
+
+    azb_refused(azb_main(prog + "println(o.show())\n"),
+                ["type 'Pair[int, bool]' has no method 'show' — 'show' is given by a trait's block for " +
+                 "'Pair[T, int]', and this instance has none"])
+    azb_refused(azb_main(prog + "println(say(o))\n"),
+                ["'say' requires its type parameter 'T' to implement 'Show', but Pair[int, bool] does not"])
+
+@test("two subjects that could be one instance are refused, naming both, in either order")
+iti_partial_overlap_subjects()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "a"
+
+        impl[U] Show for Pair[string, U]
+            show(self) -> string = "b"
+        """), ["'Show' is already implemented through the block for every 'Pair[T, int]', and this block " +
+               "for every 'Pair[string, U]' would implement it again for an instance both cover",
+               "main.sysl:14:1"])
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[U] Show for Pair[string, U]
+            show(self) -> string = "b"
+
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "a"
+        """), ["'Show' is already implemented through the block for every 'Pair[string, U]', and this " +
+               "block for every 'Pair[T, int]' would implement it again", "main.sysl:14:1"])
+
+    // One subject spelled with another parameter name is the same subject.
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "a"
+
+        impl[U] Show for Pair[U, int]
+            show(self) -> string = "b"
+        """), ["would implement it again", "main.sysl:14:1"])
+
+@test("a subject beside one instance it covers, or beside the block for every instance, is refused")
+iti_partial_overlap_instance_and_generic()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "a"
+
+        impl Show for Pair[bool, int]
+            show(self) -> string = "b"
+        """), ["'Show' is already implemented through the block for every 'Pair[T, int]', and this block " +
+               "for the one instance would implement it again", "main.sysl:14:1"])
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl Show for Pair[bool, int]
+            show(self) -> string = "b"
+
+        impl[T: Show] Show for Pair[T, int]
+            show(self) -> string = "a"
+        """), ["'Show' is already implemented through the block for 'Pair[bool, int]' alone, and this " +
+               "block for every 'Pair[T, int]' would implement it again", "main.sysl:14:1"])
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[A, B] Show for Pair[A, B]
+            show(self) -> string = "every"
+
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "a"
+        """), ["'Pair[T, int]' already implements 'Show' through the block for every 'Pair', and this " +
+               "block for every 'Pair[T, int]' would implement it again", "main.sysl:14:1"])
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "a"
+
+        impl[A, B] Show for Pair[A, B]
+            show(self) -> string = "every"
+        """), ["already implements 'Show' through a block of its own, and this block for every 'Pair' " +
+               "would implement it again", "main.sysl:14:1"])
+
+@test("subjects that never meet stand together, and an instance outside a subject keeps its own block")
+iti_partial_disjoint()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, int]
+            show(self) -> string = "int"
+
+        impl[T] Show for Pair[T, Leaf]
+            show(self) -> string = "leaf"
+
+        impl Show for Pair[int, bool]
+            show(self) -> string = "one"
+
+        println(Pair(1, 2).show(), Pair(1, Leaf(0)).show(), Pair(1, true).show())
+        """), "int leaf one\n")
+
+@test("a subject's parameter must appear in it, a repeated one is refused, and Drop is the type's")
+iti_partial_refusals()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T, U] Show for Pair[T, int]
+            show(self) -> string = "a"
+        """), ["'U' is declared by this 'impl' but does not appear in 'Pair[T, int]', so nothing would " +
+               "ever fix it"])
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T] Show for Pair[T, T]
+            show(self) -> string = "a"
+        """), ["each argument of 'Pair[T, T]' takes a type parameter of its own, and this 'impl' names " +
+               "'T' twice"])
+
+    azb_refused(azb_main(iti_pairs + raw"""
+        impl[T] Drop for Pair[T, int]
+            drop(self) = println("off")
+        """), ["'Drop' makes 'Pair' a reference type, which every instance of it is or none is"])
+
+// -- the call family -----------------------------------------------------------------------------------
+
+@test("the call trait for one instance, and for a partly fixed subject: a call, a bound, an object")
+iti_call_trait()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(iti_ids + raw"""
+        struct Pair[A, B]
+            a: A
+            b: B
+
+        impl Fn(int) -> int for Id[Slot]
+            call(self, a: int) -> int = a * self.n
+
+        impl[T] Fn(int) -> int for Pair[T, int]
+            call(self, a: int) -> int = a + self.b
+
+        apply[F: Fn(int) -> int](f: F, x: int) -> int = f(x)
+
+        val d: Id[Slot] = Id(3)
+        val p = Pair("x", 10)
+        val g: &Fn(int) -> int = p
+
+        println(d(2), apply(d, 5), p(2), apply(p, 5), g(1))
+        """), "6 15 12 15 11\n")
