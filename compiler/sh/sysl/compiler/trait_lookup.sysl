@@ -129,8 +129,10 @@ instance_owners(a: &Analysis, t: Type) -> Buf[(string, Buf[Type])]
 end instance_owners
 
 // The key a partly fixed subject's blocks are filed under: never one instance's, since a subject
-// inside a generic body (`Pair[U, int]`) is spelled as one would be.
-pattern_key(ikey: string) -> string = s"$ikey?"
+// inside a generic body (`Pair[U, int]`) is spelled as one would be. The block's parameters are part
+// of it in the block's order, which is the order a receiver's matched arguments are applied in, so
+// `impl[A, B]` and `impl[B, A]` over one subject are two keys.
+pattern_key(ikey: string, params: Buf[string]) -> string = s"$ikey?${joined(params, ",")}"
 
 // The arguments a partly fixed subject covers `t` at, in its block's order, or None where it does not
 // cover it: each parameter is read off `t` where the subject places it, and the subject with those put
@@ -186,6 +188,25 @@ bind_pattern(pattern: Type, t: Type, sub: *Buf[Binding])
         Slice(inner, _) -> t match
             Slice(other, _) -> bind_pattern(*inner, *other, sub)
             _ -> ()
+        Volatile(inner) -> t match
+            Volatile(other) -> bind_pattern(*inner, *other, sub)
+            _ -> ()
+        Pack(es) -> t match
+            Pack(others) -> bind_patterns(es, others, sub)
+            _ -> ()
+        CFn(ps, r, _) -> t match
+            CFn(others, r2, _) ->
+                bind_patterns(ps, others, sub)
+                bind_pattern(*r, *r2, sub)
+            _ -> ()
+        Trait(_, args, assocs) -> t match
+            Trait(_, others, other_assocs) ->
+                bind_patterns(args, others, sub)
+
+                if assocs.len() == other_assocs.len()
+                    for i in 0..<assocs.len()
+                        bind_pattern(assocs[i].1, other_assocs[i].1, sub)
+            _ -> ()
         _ -> ()
 end bind_pattern
 
@@ -195,49 +216,206 @@ private bind_patterns(patterns: Buf[Type], ts: Buf[Type], sub: *Buf[Binding])
     for i in 0..<patterns.len()
         bind_pattern(patterns[i], ts[i], sub)
 
-// Whether two subjects of one generic type, each fixing some of its arguments, could be one instance:
-// a parameter on either side meets anything there. Each place is asked on its own, so `Pair[T, T]`
-// is taken to meet `Pair[U, Buf[U]]` -- which only ever refuses a pair of blocks that may not overlap,
-// never lets through a pair that does.
-subjects_meet(x: Type, y: Type) -> bool
-    x match
-        Abstract(_, _) -> return true
+// **Whether two blocks' subjects could be one instance at which their promises are one promise**:
+// the subjects are unified, each block's parameters standing apart from the other's even where they
+// share a name, a parameter bound at most once and never to a type holding itself (the occurs check).
+// So `Pair[T, T]` meets `Pair[int, U]` (at `Pair[int, int]`) and never `Pair[U, Box[U]]`, which would
+// need T = U = Box[U]. Each pair of the promises' arguments is then unified under the same binding:
+// `Into[T]` for `Pair[T, int]` and `Into[string]` for `Pair[bool, U]` are two promises, since the one
+// instance both cover makes T `bool`. Either side may be one instance, holding no parameter.
+subjects_unify(x: Type, xargs: Buf[Type], y: Type, yargs: Buf[Type]) -> bool
+    var sub: Buf[(string, Type, int)] = buf()
+
+    if xargs.len() != yargs.len() || !unify(x, 0, y, 1, &sub) then return false
+
+    for i in 0..<xargs.len()
+        if !unify(xargs[i], 0, yargs[i], 1, &sub) then return false
+
+    true
+end subjects_unify
+
+// Whether two promises' arguments, both naming one block's parameters, could be one argument list.
+promises_unify(xs: Buf[Type], ys: Buf[Type]) -> bool
+    var sub: Buf[(string, Type, int)] = buf()
+
+    xs.len() == ys.len() && unify_all(xs, 0, ys, 0, &sub)
+
+// One step of the unification: each side read through what its parameters are bound to so far, a
+// parameter bound to what stands opposite it, and two types of one shape unified part by part. A
+// shape holding a parameter that is not taken apart here (`taken_apart`) is taken to meet what stands
+// opposite it, which only ever refuses a pair of blocks, never lets one through.
+private unify(x: Type, xs: int, y: Type, ys: int, sub: *Buf[(string, Type, int)]) -> bool
+    val (xt, xside) = walked(x, xs, *sub)
+    val (yt, yside) = walked(y, ys, *sub)
+
+    xt match
+        Abstract(n, _) -> return bind_var(s"$xside:$n", yt, yside, sub)
         _ -> ()
 
-    y match
-        Abstract(_, _) -> return true
+    yt match
+        Abstract(n, _) -> return bind_var(s"$yside:$n", xt, xside, sub)
         _ -> ()
 
-    if !mentions_abstract(x) && !mentions_abstract(y) then return type_eq(nameless(x), nameless(y))
+    if !holds_param(xt) && !holds_param(yt) then return type_eq(nameless(xt), nameless(yt))
+    if !taken_apart(xt) || !taken_apart(yt) then return true
 
-    x match
-        Struct(d) -> y match
-            Struct(e) -> d.base == e.base && all_meet(d.targs, e.targs)
+    xt match
+        Struct(d) -> yt match
+            Struct(e) -> d.base == e.base && unify_all(d.targs, xside, e.targs, yside, sub)
             _ -> false
-        Enum(d) -> y match
-            Enum(e) -> d.base == e.base && all_meet(d.targs, e.targs)
+        Enum(d) -> yt match
+            Enum(e) -> d.base == e.base && unify_all(d.targs, xside, e.targs, yside, sub)
             _ -> false
-        Constrained(d) -> y match
-            Constrained(e) -> d.generic == e.generic && all_meet(d.targs, e.targs)
+        Results(d) -> yt match
+            Results(e) -> d.base == e.base && unify_all(d.targs, xside, e.targs, yside, sub)
             _ -> false
-        Slice(inner, ro) -> y match
-            Slice(other, ro2) -> ro == ro2 && subjects_meet(*inner, *other)
+        Constrained(d) -> yt match
+            Constrained(e) -> d.generic == e.generic && unify_all(d.targs, xside, e.targs, yside, sub)
             _ -> false
-        Ptr(inner, ro, _) -> y match
-            Ptr(other, ro2, _) -> ro == ro2 && subjects_meet(*inner, *other)
+        Slice(inner, ro) -> yt match
+            Slice(other, ro2) -> ro == ro2 && unify(*inner, xside, *other, yside, sub)
             _ -> false
-        // Anything else holding a parameter is taken to meet what stands opposite it.
-        _ -> true
-end subjects_meet
+        Ptr(inner, ro, nn) -> yt match
+            Ptr(other, ro2, nn2) -> ro == ro2 && nn == nn2 && unify(*inner, xside, *other, yside, sub)
+            _ -> false
+        Ref(inner, sync, _) -> yt match
+            Ref(other, sync2, _) -> sync == sync2 && unify(*inner, xside, *other, yside, sub)
+            _ -> false
+        Weak(inner) -> yt match
+            Weak(other) -> unify(*inner, xside, *other, yside, sub)
+            _ -> false
+        Array(n, inner, term) -> yt match
+            Array(m, other, term2) -> extents_agree(n, term, m, term2) && unify(*inner, xside, *other, yside, sub)
+            _ -> false
+        Vector(n, inner, term) -> yt match
+            Vector(m, other, term2) -> extents_agree(n, term, m, term2) && unify(*inner, xside, *other, yside, sub)
+            _ -> false
+        Volatile(inner) -> yt match
+            Volatile(other) -> unify(*inner, xside, *other, yside, sub)
+            _ -> false
+        Pack(es) -> yt match
+            Pack(others) -> unify_all(es, xside, others, yside, sub)
+            _ -> false
+        CFn(ps, r, _) -> yt match
+            CFn(others, r2, _) -> unify_all(ps, xside, others, yside, sub) && unify(*r, xside, *r2, yside, sub)
+            _ -> false
+        Trait(n, args, _) -> yt match
+            Trait(m, others, _) -> n == m && unify_all(args, xside, others, yside, sub)
+            _ -> false
+        _ -> false
+end unify
 
-private all_meet(xs: Buf[Type], ys: Buf[Type]) -> bool
+// Whether `unify` takes a type's shape apart: one of the shapes it reads, or a type holding no
+// parameter, which only ever meets its own shape.
+private taken_apart(t: Type) -> bool
+    if !holds_param(t) then return true
+
+    t match
+        Struct(_) -> true
+        Enum(_) -> true
+        Results(_) -> true
+        Constrained(_) -> true
+        Slice(_, _) -> true
+        Ptr(_, _, _) -> true
+        Ref(_, _, _) -> true
+        Weak(_) -> true
+        Array(_, _, _) -> true
+        Vector(_, _, _) -> true
+        Volatile(_) -> true
+        Pack(_) -> true
+        CFn(_, _, keeps) -> keeps.is_empty()
+        // A trait's associated types are not read, so one naming any is taken to meet.
+        Trait(_, _, assocs) -> assocs.is_empty()
+        _ -> false
+end taken_apart
+
+private unify_all(xs: Buf[Type], xside: int, ys: Buf[Type], yside: int, sub: *Buf[(string, Type, int)]) -> bool
     if xs.len() != ys.len() then return false
 
     for i in 0..<xs.len()
-        if !subjects_meet(xs[i], ys[i]) then return false
+        if !unify(xs[i], xside, ys[i], yside, sub) then return false
 
     true
-end all_meet
+end unify_all
+
+// A type read through the parameters bound so far, with the side whose parameters it names.
+private walked(t: Type, side: int, sub: Buf[(string, Type, int)]) -> (Type, int)
+    t match
+        Abstract(n, _) ->
+            for item in sub
+                val (k, bt, bs) = item
+
+                if k == s"$side:$n" then return walked(bt, bs, sub)
+        _ -> ()
+
+    (t, side)
+end walked
+
+// A parameter bound to a type, unless the type holds the parameter itself.
+private bind_var(k: string, t: Type, side: int, sub: *Buf[(string, Type, int)]) -> bool
+    t match
+        Abstract(n, _) -> if s"$side:$n" == k then return true
+        _ -> ()
+
+    if holds_var(k, t, side, *sub) then return false
+
+    sub.push((k, t, side))
+    true
+end bind_var
+
+// The occurs check: whether `t`, read through the bindings, holds the parameter `k`.
+private holds_var(k: string, t: Type, side: int, sub: Buf[(string, Type, int)]) -> bool
+    val (wt, ws) = walked(t, side, sub)
+
+    wt match
+        Abstract(n, _) -> return s"$ws:$n" == k
+        _ -> ()
+
+    for part in type_parts(wt)
+        if holds_var(k, part, ws, sub) then return true
+
+    false
+end holds_var
+
+// The types a type is built out of, one level down.
+private type_parts(t: Type) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    t match
+        Struct(d) -> for item in d.targs do out.push(item)
+        Enum(d) -> for item in d.targs do out.push(item)
+        Results(d) -> for item in d.targs do out.push(item)
+        Constrained(d) -> for item in d.targs do out.push(item)
+        Pack(es) -> for item in es do out.push(item)
+        CFn(ps, r, _) ->
+            for item in ps do out.push(item)
+            out.push(*r)
+        Ptr(inner, _, _) -> out.push(*inner)
+        Ref(inner, _, _) -> out.push(*inner)
+        Weak(inner) -> out.push(*inner)
+        Array(_, elem, _) -> out.push(*elem)
+        Vector(_, elem, _) -> out.push(*elem)
+        Slice(elem, _) -> out.push(*elem)
+        Volatile(inner) -> out.push(*inner)
+        Trait(_, args, assocs) ->
+            for item in args do out.push(item)
+            for item in assocs do out.push(item.1)
+        _ -> ()
+
+    out
+end type_parts
+
+// Whether a type holds a block's parameter anywhere, a trait's arguments included.
+private holds_param(t: Type) -> bool
+    t match
+        Abstract(_, _) -> return true
+        _ -> ()
+
+    for part in type_parts(t)
+        if holds_param(part) then return true
+
+    false
+end holds_param
 
 // The blocks implementing a trait filed under the type's own keys (`own_owners`), nearest first.
 own_impls(a: &Analysis, trait_name: string, t: Type) -> Buf[TraitImpl]

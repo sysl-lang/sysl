@@ -2648,6 +2648,10 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
     var fitted: Buf[Buf[Type]] = buf()
     var declared: Buf[usize] = buf()
     var generic: Buf[bool] = buf()
+    var own: Buf[string] = buf()
+
+    for owner in own_owners(cx.an, rty)
+        own.push(owner.0)
 
     for o in 0..<owners.len()
         val base = owners[o].0
@@ -2665,11 +2669,15 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             if params.is_none() then continue
 
             // **The tie rule**: a farther owner's candidate at the parameter types a nearer one's
-            // already takes is hidden by it, and is no candidate at all.
+            // already takes is hidden by it, and is no candidate at all. Not between two of the
+            // receiver's own keys -- one instance's, a partly fixed subject's, the generic type's --
+            // which are never more specific than one another: the blocks there are refused where they
+            // make one promise, so two members of the name are two promises, weighed as one type's.
             var hidden = false
 
             for i in 0..<fitted.len()
-                if at[i] != o && same_types(fitted[i], params.unwrap()) then hidden = true
+                if at[i] != o && same_types(fitted[i], params.unwrap()) &&
+                   !(holds_string(own, owners[at[i]].0) && holds_string(own, base)) then hidden = true
 
             if hidden then continue
 
@@ -2710,7 +2718,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
         val k = tied[i]
         val d = member_at(cx.an, owners[at[k]].0, names[k]).unwrap()
 
-        b.push(s"\n    ${owner_shown(owners[at[k]].0)}: $subject.$mname(")
+        b.push(s"\n    ${owner_shown(cx.an, owners[at[k]].0)}: $subject.$mname(")
 
         for j in 0..<d.params.len()
             if j > 0 then b.push(", ")
@@ -2726,10 +2734,19 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
     None
 end owner_for_call
 
-// How a refusal names an owner a member came from: a shape as every type of it, a type as itself.
-private owner_shown(key: string) -> string =
-    if key == SliceShape || key == ArrayShape || is_elements_shape(key) then every_shape(key)
-    else s"'$key'"
+// How a refusal names an owner a member came from: a shape as every type of it, a partly fixed subject
+// as the block for every instance of it, a type as itself.
+private owner_shown(a: &Analysis, key: string) -> string
+    if key == SliceShape || key == ArrayShape || is_elements_shape(key) then return every_shape(key)
+
+    val patterns = a.tables.members.instance_patterns
+
+    for i in 0..<patterns.len()
+        for p in patterns.at(i)
+            if p.key == key then return s"the block for every '${type_show(p.pattern)}'"
+
+    s"'$key'"
+end owner_shown
 
 private same_types(a: Buf[Type], b: Buf[Type]) -> bool
     if a.len() != b.len() then return false

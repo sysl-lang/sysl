@@ -734,6 +734,13 @@ hoist_inherent(a: &Analysis, im: Impl)
         return
     end if
 
+    val pattern = pattern_target(a, scope, span, block)
+
+    if pattern.is_some()
+        hoist_pattern_members(a, im, key.unwrap(), pattern.unwrap())
+        return
+    end if
+
     val asked = a.complaints()
     val target = named_target(a, scope, span, block, block.for_type, key.unwrap(), nom.unwrap())
 
@@ -801,13 +808,19 @@ private hoist_instance(a: &Analysis, im: Impl, key: string, nom: (Buf[string], B
     for m in block.methods
         val name = source_member_name(m.name)
 
-        if has_member_at(a, key, m.name) || a.tables.members.alts.has(member_key_of(key, m.name)) then
+        if has_member_at(a, key, m.name) || a.tables.members.alts.has(member_key_of(key, m.name))
             member_fault_again(a, scope, m.span, s"'$whole' already has a member named '$name' for every " +
                                s"instantiation, so '$label' cannot declare one of its own", key, m.name)
+            continue
+        end if
+
+        subject_clash(a, scope, m.span, m.name, key, ikey, ty, label)
+    end for
 
     if a.complaints() > asked then return
 
     note_instance(a, key, ikey, label)
+    note_subject(a, key, ikey, ty)
 
     // The instance's members reach as far as the type does, unless one is marked narrower.
     val reach = a.tables.access.get(key)
@@ -831,18 +844,89 @@ private note_instance(a: &Analysis, key: string, ikey: string, label: string)
     a.tables.members.instances.put(key, held)
 end note_instance
 
-// The instance of the generic type filed under `key` that already has a member `name` of its own:
-// the key it is filed under, and the instance as a diagnostic shows it.
+// The instance of the generic type filed under `key`, or the partly fixed subject, that already has a
+// member `name` of its own: the key it is filed under, and the subject as a diagnostic shows it.
 instance_holding(a: &Analysis, key: string, name: string) -> Option[(string, string)]
-    val held = a.tables.members.instances.get(key)
-
-    if held.is_none() then return None
-
-    for item in held.unwrap()
-        if has_member_at(a, item.0, name) then return Some(item)
+    for item in a.tables.members.inherent_subjects.get(key).unwrap_or(buf())
+        if has_member_at(a, item.0, name) then return Some((item.0, type_show(item.1)))
 
     None
 end instance_holding
+
+// `impl[T] Pair[T, T]`, `impl[T] Pair[Box[T], int]`: members of the instances a partly fixed subject
+// covers (`pattern_target`), made real per receiver as a generic block's are, with the arguments the
+// receiver matched the subject at (`trait_lookup.sysl`'s `instance_owners`). The lookup asks one
+// instance's key and each subject's ahead of the generic type's, so a name may be the generic type's
+// or the subject's but not both, and two blocks whose subjects unify may not both give one name
+// (`subject_clash`): one of the two would never be reached, and nothing written would say so.
+private hoist_pattern_members(a: &Analysis, im: Impl, key: string, target: (Type, MemberHome))
+    val (ty, home) = target
+
+    ty match
+        Unknown -> return
+        _ -> ()
+
+    val scope = im.scope
+    val block = im.decl
+    val asked = a.complaints()
+    val whole = module_show(key)
+
+    for m in block.methods
+        if has_member_at(a, key, m.name) || a.tables.members.alts.has(member_key_of(key, m.name))
+            member_fault_again(a, scope, m.span, s"'$whole' already has a member named " +
+                               s"'${source_member_name(m.name)}' for every instantiation, so " +
+                               s"'${home.label}' cannot declare one of its own", key, m.name)
+            continue
+        end if
+
+        subject_clash(a, scope, m.span, m.name, key, home.key, ty, home.label)
+    end for
+
+    if a.complaints() > asked then return
+
+    note_subject(a, key, home.key, ty)
+    note_pattern(a, key, home, ty)
+
+    val reach = a.tables.access.get(key)
+
+    if reach.is_some() then a.tables.access.put(home.key, reach.unwrap())
+
+    record_impl_members_access(a, scope, home.key, home.label, block.methods)
+
+    val lowered = hoist_member_list(a, home, block.methods)
+
+    if !block.bounds.is_empty()
+        for fd in lowered
+            a.tables.members.block_bounds.put(fd.name, block.bounds)
+end hoist_pattern_members
+
+// A member `name` given by a block for one instance or a partly fixed subject, refused where another
+// such block of the generic type `key` already gives it and the two subjects unify -- some instance
+// is both's, and only one of the two members would ever be reached from it.
+private subject_clash(a: &Analysis, scope: Scope, span: Span, name: string, key: string, own: string,
+                      ty: Type, label: string)
+    for item in a.tables.members.inherent_subjects.get(key).unwrap_or(buf())
+        val (okey, oty) = item
+
+        if okey == own || !has_member_at(a, okey, name) || !subjects_unify(oty, buf(), ty, buf()) then
+            continue
+
+        member_fault_again(a, scope, span, s"'${type_show(oty)}' already has a member named " +
+                           s"'${source_member_name(name)}' of its own, and '$label' covers an instance " +
+                           "it covers too, so one of the two would never be reached", okey, name)
+        return
+    end for
+end subject_clash
+
+private note_subject(a: &Analysis, key: string, own: string, ty: Type)
+    var held = a.tables.members.inherent_subjects.get(key).unwrap_or(buf())
+
+    for item in held
+        if item.0 == own then return
+
+    held.push((own, ty))
+    a.tables.members.inherent_subjects.put(key, held)
+end note_subject
 
 // Which associated type each `some` member settles, read off the **trait's** declaration of that
 // member. A member whose trait counterpart is not a projection has already been refused by
@@ -1405,7 +1489,7 @@ impl_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> (Type, M
 
     if instance.is_some() then return instance.unwrap()
 
-    val pattern = pattern_target(a, scope, span, block)
+    val pattern = if block.trait_name == "" then None else pattern_target(a, scope, span, block)
 
     if pattern.is_some() then return pattern.unwrap()
 
@@ -1479,21 +1563,22 @@ private instance_target(a: &Analysis, scope: Scope, block: ImplDecl) -> Option[(
                          scope, buf())))
 end instance_target
 
-// **A trait's block for SOME instances of a generic type** -- `impl[T] Show for Pair[T, int]`, each
-// argument fixed whole or one of the block's own parameters -- covers the instances its subject
-// matches. Its members are filed under a key of the subject's own
-// (`pattern_key`) and made real per receiver like a generic block's, the arguments being the ones the
-// receiver matched at in the order the block declared its parameters (`trait_lookup.sysl`'s
-// `instance_owners`), so two such subjects of one type are two keys and each implements the trait its
-// own way. A block for every instance, or for one, beside a subject it meets is refused
-// (`instance_overlap`), there being no rule that picks the more specific.
+// **A block for SOME instances of a generic type** -- `impl[T] Show for Pair[T, int]`,
+// `impl[T] Show for Pair[Box[T], bool]`, `impl[T] Pair[T, T]` -- covers the instances its subject
+// matches, each argument any type built out of the block's own parameters, a parameter appearing as
+// often as the subject likes. Its members are filed under a key of the subject's own (`pattern_key`)
+// and made real per receiver like a generic block's, the arguments being the ones the receiver matched
+// at in the order the block declared its parameters (`trait_lookup.sysl`'s `instance_owners`), so two
+// such subjects of one type are two keys and each implements the trait its own way. Two blocks whose
+// subjects unify are refused (`instance_overlap` for a trait, `subject_clash` for members of the
+// type's own), there being no rule that picks the more specific.
 //
-// A subject applying each argument to a parameter of the block's own is the generic type itself, read
-// by `named_target`; so is one with a parameter repeated, which that reading refuses. A block with
-// value or pack parameters is read there too.
+// A subject applying each argument to a distinct parameter of the block's own is the generic type
+// itself, read by `named_target`. **A block with value or pack parameters is for the whole type or
+// refused**: a subject's parameters are matched against a receiver's type arguments, and a value or a
+// pack is not one of those.
 private pattern_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) -> Option[(Type, MemberHome)]
-    if block.trait_name == "" || block.tparams.is_empty() || !block.tvalues.is_empty() ||
-       !block.tpacks.is_empty() then return None
+    if block.tparams.is_empty() && block.tvalues.is_empty() && block.tpacks.is_empty() then return None
 
     val parts = *block.for_type.kind match
         NamedType(n, args) -> Some((n, args))
@@ -1510,23 +1595,36 @@ private pattern_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) 
     if nom.is_none() || nom.unwrap().0.is_empty() || nom.unwrap().0.len() != parts.unwrap().1.len() then
         return None
 
-    // Each argument is one of the block's own parameters or a type fixed whole; one built out of a
-    // parameter (`Pair[Box[T], int]`) is read by `named_target`, which refuses it.
-    var fixes = false
+    // Only a subject placing a distinct parameter of the block's own at every argument is the whole
+    // generic type; anything else -- a fixed argument, one built out of a parameter, a parameter twice
+    // -- picks some instances out of it.
+    var seen: Buf[string] = buf()
+    var whole = true
 
     for arg in parts.unwrap().1
         val own = *arg.kind match
-            NamedType(n, inner) -> inner.is_empty() && holds_string(block.tparams, n)
-            _ -> false
+            NamedType(n, inner) ->
+                if inner.is_empty() && (holds_string(block.tparams, n) || has_binding(block.tvalues, n)) then n
+                else ""
+            _ -> ""
 
-        if !own
-            if ref_mentions(arg, block.tparams) then return None
+        if own == "" || holds_string(seen, own) then whole = false
 
-            fixes = true
-        end if
+        seen.push(own)
     end for
 
-    if !fixes then return None
+    if whole then return None
+
+    if !block.tvalues.is_empty() || !block.tpacks.is_empty()
+        val named = if !block.tvalues.is_empty() then s"value parameter 'const ${block.tvalues[0].name}'"
+                    else s"pack '..${block.tpacks[0]}'"
+
+        a.fault(scope, span, s"'${type_text(block.for_type)}' picks some instances of " +
+                s"'${module_show(key.unwrap())}', and a block for some instances takes type parameters " +
+                s"only — this block's $named can stand only in a subject applying every argument to a " +
+                "parameter of the block's own")
+        return Some((Unknown, unknown_home(scope, block)))
+    end if
 
     val abstracts = abstract_subst(a, scope, block.tparams, block.bounds, block.tvalues, block.tpacks, buf())
     val asked = a.complaints()
@@ -1553,7 +1651,7 @@ private pattern_target(a: &Analysis, scope: Scope, span: Span, block: ImplDecl) 
         return Some((Unknown, unknown_home(scope, block)))
     end if
 
-    val pkey = pattern_key(ikey.unwrap())
+    val pkey = pattern_key(ikey.unwrap(), block.tparams)
     val inner = nom.unwrap()
 
     Some((ty, MemberHome(pkey, type_show(ty), s"${member_symbol(ty)}.some", None, block.for_type,
@@ -1569,7 +1667,7 @@ private home_params(a: &Analysis, key: string) -> Buf[string] =
 private instance_base(ty: Type, home: MemberHome) -> Option[string]
     val ikey = instance_owner(ty)
 
-    if ikey.is_some() && (ikey.unwrap() == home.key || pattern_key(ikey.unwrap()) == home.key) then
+    if ikey.is_some() && (ikey.unwrap() == home.key || pattern_key(ikey.unwrap(), home.tparams) == home.key) then
         Some(owner_key(ty))
     else None
 end instance_base
@@ -1585,11 +1683,11 @@ private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
 
     if base.is_some()
         val targs = member_owner(ty).1
-        val some = mentions_abstract(ty)
+        val some = home.key != instance_owner(ty).unwrap()
         val this_block = if some then s"this block for every '${home.label}'" else "this block for the one instance"
 
         for row in impls_of(a, trait_key, base.unwrap())
-            if supplied_bound(a, row, trait_key, ty, targs).key() != bound.key() then continue
+            if !promises_unify(supplied_bound(a, row, trait_key, ty, targs).args, bound.args) then continue
 
             a.fault_redeclared(scope, span, s"'${home.label}' already implements '${bound.show()}' through " +
                                s"the block for every '${qualified_name(base.unwrap())}', and $this_block " +
@@ -1598,25 +1696,21 @@ private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
             return true
         end for
 
-        // **Two blocks for some instances each overlap where one instance is both's**: an instance
-        // and a subject covering it, or two subjects that could be one instance (`Pair[T, int]` and
-        // `Pair[int, U]` are both `Pair[int, int]`'s). Two instances are two keys and never meet.
+        // **Two blocks for some instances each overlap where one instance is both's at one promise**:
+        // an instance and a subject covering it, or two subjects that unify (`Pair[T, int]` and
+        // `Pair[int, U]` are both `Pair[int, int]`'s; `Pair[T, T]` and `Pair[U, Box[U]]` never are),
+        // each promise read at that instance (`subjects_unify`). Two instances are two keys and never
+        // meet.
         for held in a.tables.members.trait_instances.get(impl_key_of(trait_key, base.unwrap())).unwrap_or(buf())
             val (okey, oty) = held
-            val other_some = mentions_abstract(oty)
+            val other_some = okey != instance_owner(oty).unwrap_or("")
 
             if okey == home.key || (!some && !other_some) then continue
-
-            val meet = if some && other_some then subjects_meet(ty, oty)
-                       else if some then covers(a, home.key, ty, home.tparams, oty)
-                       else covers_held(a, base.unwrap(), okey, ty)
-
-            if !meet then continue
 
             for row in impls_of(a, trait_key, okey)
                 val theirs = supplied_bound(a, row, trait_key, oty, buf())
 
-                if theirs.key() != bound.key() && !bound_open(theirs) && !bound_open(bound) then continue
+                if !subjects_unify(oty, theirs.args, ty, bound.args) then continue
 
                 val other_block = if other_some then s"the block for every '${type_show(oty)}'"
                                   else s"the block for '${type_show(oty)}' alone"
@@ -1641,7 +1735,7 @@ private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
         val promise = supplied_bound(a, mine, trait_key, ity, member_owner(ity).1)
 
         for row in impls_of(a, trait_key, ikey)
-            if supplied_bound(a, row, trait_key, ity, buf()).key() != promise.key() then continue
+            if !promises_unify(supplied_bound(a, row, trait_key, ity, buf()).args, promise.args) then continue
 
             a.fault_redeclared(scope, span, s"'${type_show(ity)}' already implements '${promise.show()}' " +
                                s"through a block of its own, and this block for every " +
@@ -1654,27 +1748,6 @@ private instance_overlap(a: &Analysis, scope: Scope, span: Span, block: ImplDecl
 
     false
 end instance_overlap
-
-// Whether a partly fixed subject covers one instance.
-private covers(a: &Analysis, key: string, pattern: Type, params: Buf[string], instance: Type) -> bool =
-    pattern_args(a, InstancePattern(key, pattern, params), instance).is_some()
-
-// The same, for a subject already filed for the generic type `base` under `key`.
-private covers_held(a: &Analysis, base: string, key: string, instance: Type) -> bool
-    for p in a.tables.members.instance_patterns.get(base).unwrap_or(buf())
-        if p.key == key then return pattern_args(a, p, instance).is_some()
-
-    false
-end covers_held
-
-// Whether a promise's arguments still name a block's parameter, so that which argument list it is
-// depends on the instance -- taken to meet any other.
-private bound_open(b: Bound) -> bool
-    for t in b.args
-        if mentions_abstract(t) then return true
-
-    false
-end bound_open
 
 // A partly fixed subject's key filed for its generic type, once, so a lookup matches a receiver
 // against it (`trait_lookup.sysl`'s `instance_owners`).
@@ -2290,8 +2363,7 @@ impl_args(a: &Analysis, scope: Scope, span: Span, block: ImplDecl, key: string,
             _ -> None
 
         if own.is_none()
-            fix_refused(a, scope, span, arg_ref, module_show(key), block.trait_name == "",
-                        ref_mentions(arg_ref, block.tparams) || ref_mentions(arg_ref, block.tpacks))
+            fix_refused(a, scope, span, arg_ref, module_show(key))
             return names
 
         names.push(own.unwrap())
@@ -2300,32 +2372,12 @@ impl_args(a: &Analysis, scope: Scope, span: Span, block: ImplDecl, key: string,
     names
 end impl_args
 
-//
-// **A block naming no trait may fix every argument** -- `impl Pair[int, int]` gives that one instance
-// members of its own (`hoist_instance`) -- but not some of them: `impl[T] Pair[T, int]` would be
-// members of a family of instances, each lowered per receiver and each asked against both the
-// generic block and the single instances, and nothing a receiver needs is missing without it.
-private fix_refused(a: &Analysis, scope: Scope, span: Span, at: TypeRef, written: string,
-                    inherent: bool, built: bool)
-    var instead = ""
-
-    if inherent then
-        instead = s", or fix every argument of '$written' and none with a parameter, for members " +
-                  "of that one instance alone"
-
-    // A trait's block may fix an argument whole (`pattern_target`), so what it is told about is an
-    // argument built out of its own parameters, which would match instances by their parts.
-    if !inherent && built
-        a.fault(scope, span, s"'${type_text(at)}' builds an argument of '$written' out of the block's " +
-                "parameters, and a trait's 'impl' takes each argument as one of its own parameters or as " +
-                "a type fixed whole — write one of those here")
-        return
-    end if
-
+// An argument that is not one of the block's own parameters, in a subject read as the whole generic
+// type. A subject fixing or building an argument is read by `pattern_target` first, so what reaches
+// here is a block with no parameters of the right kind for it.
+private fix_refused(a: &Analysis, scope: Scope, span: Span, at: TypeRef, written: string) =
     a.fault(scope, span, s"'${type_text(at)}' fixes an argument of '$written' to one type, and " +
-            "an 'impl' covers the whole of a generic type — write one of the block's own parameters " +
-            s"here$instead")
-end fix_refused
+            "an 'impl' covers the whole of a generic type — write one of the block's own parameters here")
 
 private check_argument_names(a: &Analysis, scope: Scope, span: Span, block: ImplDecl,
                              names: Buf[string], written: string)

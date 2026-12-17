@@ -1436,18 +1436,50 @@ counted 4
 1.5 named x
 ```
 
-Each argument is one of the block's own parameters or a type fixed whole, such as `int` or
-`Box[Leaf]`. An argument built out of a parameter, such as `Pair[Box[T], bool]`, is refused. A
-generic alias may spell the subject (`type Keyed[T] = Pair[T, int]`). The members are made real per receiver
-as a generic block's are, with the parameters read off the instance the receiver is; the block's
-conditions, `Self`, associated types, operators and the call traits all work through it as they do
-for one instance. An instance no subject matches does not implement the trait. Every parameter must
-appear in the subject, and one may appear only once, as in a block for every instance.
+Each argument may be any type built out of the block's own parameters: one parameter, a type fixed
+whole (`int`, `Box[Leaf]`), a type holding a parameter at any depth (`Pair[Box[T], bool]`,
+`Pair[Box[Box[T]], int]`, `W[[]T]`, `W[(T, U)]`, `W[&Fn(T) -> T]`), or one parameter repeated
+(`Pair[T, T]`, which covers exactly the instances whose two arguments are one type):
 
-The same rule against specialization holds. A subject beside the block for every instance, beside a
-block for one instance it matches, or beside another subject that could be the same instance is
-refused, naming both, whichever comes first. A condition on a parameter is not read for this, just as
-a conditional block for every instance is not:
+```sysl
+struct Pair[A, B]
+    a: A
+    b: B
+
+struct Box[T]
+    v: T
+
+trait Show
+    show(self) -> string
+
+impl[T: Display] Show for Pair[Box[T], bool]
+    show(self) -> string = "boxed " + self.a.v.to_string()
+
+impl[T] Show for Pair[T, T]
+    show(self) -> string = "twins"
+
+println(Pair(Box(7), true).show(), Pair("a", "b").show())
+```
+
+```output
+boxed 7 twins
+```
+
+A generic alias may spell the subject (`type Keyed[T] = Pair[T, int]`). The members are made real per
+receiver as a generic block's are, with the parameters read off the instance the receiver is; the
+block's conditions, `Self`, associated types, operators and the call traits all work through it as
+they do for one instance, and a library built with `sysl build-lib` carries such blocks to the
+programs that use it. An instance no subject matches does not implement the trait. Every parameter
+must appear in the subject. A block with a value parameter (`const N: usize`) or a pack (`..A`) is a
+block for every instance or is refused: a subject is matched against an instance's type arguments,
+and only a type parameter stands for one of those. A value fixed whole, as in `Ring[T, 4]`, is a type
+argument like any other.
+
+The same rule against specialization holds. Two blocks overlap where their subjects **unify**: where
+one instance is both's, each block's parameters read apart from the other's. A subject beside the
+block for every instance, beside a block for one instance it matches, or beside another subject it
+unifies with is refused, naming both, whichever comes first. A condition on a parameter is not read
+for this, just as a conditional block for every instance is not:
 
 ```sysl
 struct Pair[A, B]
@@ -1469,11 +1501,22 @@ impl[U] Show for Pair[string, U]
 ```
 
 Both blocks would implement `Show` for `Pair[string, int]`. Two subjects that differ at a fixed
-argument, such as `Pair[T, int]` and `Pair[T, string]`, never meet, so they stand together.
+argument, such as `Pair[T, int]` and `Pair[T, string]`, never meet, so they stand together. Neither
+do `Pair[T, T]` and `Pair[U, Box[U]]`: one instance of both would need `T` to be `U` and `U` to be
+`Box[U]`, a type holding itself, which no type is. `Pair[T, T]` and `Pair[int, U]` do meet, at
+`Pair[int, int]`.
 
-A block naming no trait gives members to one instance or to every instance, never to some: an
-inherent `impl[T] Pair[T, int]` is refused
-([§ Members of one instance](/reference/declarations/#members-of-one-instance)).
+For a trait with type parameters, the promises are read at the instance both subjects share.
+`impl[T] Into[T] for Pair[T, int]` and `impl[U] Into[string] for Pair[bool, U]` both cover
+`Pair[bool, int]`, where the first promises `Into[bool]`, so the two stand; with `Into[bool]` in the
+second, they are refused. A call that cannot tell two such promises apart is refused as one type's
+two promises are, naming both blocks.
+
+A block naming no trait takes the same subjects: `impl[T] Pair[T, int]` gives its members to every
+instance it matches
+([§ Members of one instance](/reference/declarations/#members-of-one-instance)). A member name it
+gives may not also be the generic type's own, nor given by a block for one instance or another
+subject that unifies with it, since the receiver they share would reach only one of the two.
 
 ### A shape is covered the same way
 
