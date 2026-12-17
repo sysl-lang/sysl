@@ -51,17 +51,12 @@ machine_cache_root() -> Result[string, string] =
             "or vendor the dependencies so that nothing has to be fetched")
         Some(dir) -> Ok(s"$dir/sysl/pkg")
 
-// Where this coordinate at this version sits, fetched or not: **the repository's clone**, which every
-// member of it at that version shares -- two members of one repository at one tag are one fetch and
-// one cache entry. The member's own directory inside it is `package_directory`.
+// Where this coordinate at this version sits, fetched or not: **the repository's clone at the tag it
+// is fetched at** (`fetch_tag`) -- `@v1.2.0` for the root package, `@geom/v1.2.0` for the member
+// `geom`. A fetched member's siblings are read at the member's tag, so they share its clone; the
+// member's own directory inside it is found by the workspace (`member_root`).
 fetch_directory(cache: string, coordinate: string, version: Release) -> string =
-    s"$cache/${coordinate_repository(coordinate)}/@${release_tag(version)}"
-
-// Where the package a coordinate names sits once its repository is fetched: the clone itself, or the
-// member's directory inside it.
-package_directory(cache: string, coordinate: string, version: Release) -> string =
-    if coordinate_member(coordinate).is_empty() then fetch_directory(cache, coordinate, version)
-    else join_path(fetch_directory(cache, coordinate, version), coordinate_member(coordinate))
+    s"$cache/${coordinate_repository(coordinate)}/@${fetch_tag(coordinate, version)}"
 
 // The package's source on disk, cloning it if this machine has not got it, and checked against
 // `sums` either way.
@@ -85,9 +80,9 @@ fetch_ensure(dep: &Dependency, sums: &Sums, cache: string) -> Result[Fetched, st
             if is_directory(dir) then Ok(Fetched(dir, None))
             else Err(s"'${dep.label}' is a workspace dependency that was never found in a workspace")
 
-        // **A member's line in `sysl.sum` pins the whole repository at the tag**, which is what was
-        // fetched and what the hash beside the cache entry covers, so it is checked exactly as the
-        // root package's line is; it is a line of its own because it is a package of its own.
+        // **A member's line in `sysl.sum` pins the repository at the member's tag**, which is what
+        // was fetched and what the hash beside the cache entry covers, so it is checked exactly as
+        // the root package's line is (`sum_key`).
         Git(coordinate, version) ->
             val dir = fetch_directory(cache, coordinate, version)
 
@@ -98,26 +93,46 @@ fetch_ensure(dep: &Dependency, sums: &Sums, cache: string) -> Result[Fetched, st
             Ok(Fetched(member_root(coordinate, version, dir)?, hash))
 end fetch_ensure
 
-// The directory of the package a coordinate names inside its fetched repository, held to being one:
-// a member that is not there at that version, or is there and holds no manifest, is refused by name.
-private member_root(coordinate: string, version: Release, dir: string) -> Result[string, string]
+// The directory of the package a coordinate names inside its fetched repository: the clone for the
+// root package, and for a member **the directory the root's `workspace` list gives the member of
+// that `package.name`** -- looked up, never written by the consumer, so the repository may move it.
+// A repository with no workspace, or none of that name, is refused by name.
+member_root(coordinate: string, version: Release, dir: string) -> Result[string, string]
     val member = coordinate_member(coordinate)
 
     if member.is_empty() then return Ok(dir)
 
-    val repository = coordinate_repository(coordinate)
-    val tag = release_tag(version)
-    val root = join_path(dir, member)
+    val at = s"${coordinate_repository(coordinate)} ${fetch_tag(coordinate, version)}"
 
-    if !is_directory(root)
-        return Err(s"$repository $tag has no member '$member' — there is no directory '$member' in " +
-            "the repository at that version")
+    val text = read_text(manifest_path(dir)) match
+        Err(_) -> return Err(s"$at has no $ManifestName at its root, so it declares no workspace " +
+            s"for 'member = \"$member\"' to be found in")
+        Ok(t) -> t
 
-    if !has_manifest(root)
-        return Err(s"$repository $tag has a directory '$member' and no $ManifestName in it — a " +
-            "member is a package, and a package is a directory holding one")
+    val m = read_manifest(text) match
+        Err(why) -> return Err(s"$at: ${manifest_refusal(why)}")
+        Ok(got) -> got
 
-    Ok(root)
+    if m.workspace.is_none()
+        return Err(s"$at declares no workspace — 'member = \"$member\"' names a member of the " +
+            "workspace a repository's root lists, and this root lists none; leave 'member' out to " +
+            "name the root package")
+
+    val ws = workspace_declared(dir, m) match
+        Err(why) -> return Err(s"$at: $why")
+        Ok(w) -> w
+
+    var others: Buf[WorkspaceMember] = buf()
+
+    for item in ws.members
+        if item.path == "." then continue
+
+        if item.name == member then return Ok(item.dir)
+
+        others.push(item)
+
+    Err(s"$at has no member called '$member' — its workspace's members are " +
+        s"${member_names(others)}; 'member' names one by its 'package.name'")
 end member_root
 
 // A cache entry checked against `sysl.sum`, by way of the hash recorded when it was written.
@@ -137,7 +152,8 @@ private verify_cached(dep: &Dependency, coordinate: string, version: Release, di
     // or something a person put there. It is not evidence about anything, so it is refused rather
     // than trusted or silently replaced.
     if got.is_none()
-        return Err(s"'$dir' holds $coordinate ${release_tag(version)} but nothing recording what " +
+        return Err(s"'$dir' holds ${coordinate_repository(coordinate)} " +
+            s"${fetch_tag(coordinate, version)} but nothing recording what " +
             s"it hashed to, so $SumsName cannot be checked against it — remove that directory and " +
             "build again")
 
@@ -161,7 +177,7 @@ private clone_at_tag(dep: &Dependency, coordinate: string, version: Release, dir
                      sums: &Sums) -> Result[string, string]
     val partial = pending_name(dir)
     val url = clone_url(coordinate)
-    val tag = release_tag(version)
+    val tag = fetch_tag(coordinate, version)
     val repository = coordinate_repository(coordinate)
 
     make_dir_all(parent_of(dir).unwrap_or(".")).unwrap_or(())
@@ -173,7 +189,7 @@ private clone_at_tag(dep: &Dependency, coordinate: string, version: Release, dir
     //
     // A pinned commit is fetched by its sha the same way, one commit deep: `clone --branch` takes
     // only a ref, so the repository is begun empty and the one commit asked for by name.
-    val fetched = fetch_tree(repository, version, url, partial)
+    val fetched = fetch_tree(coordinate, version, url, partial)
 
     if fetched.is_err()
         remove_dir_all(partial).unwrap_or(())
@@ -211,7 +227,8 @@ end clone_at_tag
 // against the repository's own commits. **Several commits starting with it is refused rather than
 // one picked**, since which was meant is exactly what the shortening threw away.
 full_rev(label: string, coordinate: string, rev: string, sums: &Sums) -> Result[string, string]
-    if rev.bytes.len == 40 then return Ok(rev)
+    // A tag a fetched member's sibling is read at is its own answer as well (`is_tag_pin`).
+    if rev.bytes.len == 40 || !is_commit_sha(rev) then return Ok(rev)
 
     var found = recorded_revs(sums, coordinate, rev)
     val url = clone_url(coordinate)
@@ -259,19 +276,43 @@ private commits_of(coordinate: string, rev: string, url: string,
 end commits_of
 
 // The tree at a tag or a pinned commit, into `partial`.
+//
+// **A member's tag that is not there is refused naming the tag that was looked for**, since a
+// member's tag is spelled by convention (`geom/v1.2.0`) and a repository tagging only `v1.2.0` is the
+// likeliest mistake.
 private fetch_tree(coordinate: string, version: Release, url: string,
                    partial: string) -> Result[unit, string]
-    val tag = release_tag(version)
+    val tag = fetch_tag(coordinate, version)
+    val repository = coordinate_repository(coordinate)
 
-    if !is_rev(version)
-        return git_step(["clone", "--quiet", "--depth", "1", "--branch", tag, url, partial],
-                        coordinate, tag, url)
+    if !is_rev(version) || is_tag_pin(version)
+        val cloned = git_step(["clone", "--quiet", "--depth", "1", "--branch", tag, url, partial],
+                              repository, tag, url)
+        val member = coordinate_member(coordinate)
 
-    git_step(["init", "--quiet", partial], coordinate, tag, url)?
-    git_step(["-C", partial, "fetch", "--quiet", "--depth", "1", url, version.rev], coordinate, tag,
+        if cloned.is_err() && !member.is_empty() && !is_rev(version) && !has_tag(url, tag)
+            return Err(s"$repository has no tag '$tag' — a member is released by a tag of its own, " +
+                s"'<member>/v<version>', so 'member = \"$member\"' at version " +
+                s"${release_shown(version)} is fetched at '$tag'")
+
+        return cloned
+    end if
+
+    git_step(["init", "--quiet", partial], repository, tag, url)?
+    git_step(["-C", partial, "fetch", "--quiet", "--depth", "1", url, version.rev], repository, tag,
              url)?
-    git_step(["-C", partial, "checkout", "--quiet", "--detach", "FETCH_HEAD"], coordinate, tag, url)
+    git_step(["-C", partial, "checkout", "--quiet", "--detach", "FETCH_HEAD"], repository, tag, url)
 end fetch_tree
+
+// Whether a repository answers for a tag, asked of its refs alone. A repository that cannot be
+// reached answers no, and the clone's own complaint is what is shown then.
+private has_tag(url: string, tag: string) -> bool
+    val answer = capture("git", ["ls-remote", "--tags", url, s"refs/tags/$tag"], "", [], true) match
+        Err(_) -> return true
+        Ok(got) -> got
+
+    !answer.status.ok() || !answer.text.trim().is_empty()
+end has_tag
 
 // One `git` command of a fetch, or what it said on the way out.
 private git_step(args: []const string, coordinate: string, tag: string,
@@ -292,8 +333,9 @@ end git_step
 // arrived is not the package.
 private hash_mismatch(dep: &Dependency, coordinate: string, version: Release, want: string,
                       got: string) -> string =
-    s"'${dep.label}' does not hash to what $SumsName records for $coordinate " +
-        s"${release_tag(version)}\n  recorded: $want\n  fetched:  $got\n" +
+    s"'${dep.label}' does not hash to what $SumsName records for " +
+        s"${coordinate_repository(coordinate)} ${fetch_tag(coordinate, version)}\n" +
+        s"  recorded: $want\n  fetched:  $got\n" +
         "A version's content is not supposed to change. Either the tag was moved and the recorded " +
         "line should be replaced deliberately, or what was fetched is not the package that was " +
         "published."

@@ -722,8 +722,9 @@ wsp_repository_not_a_coordinate()
               "package { name = \"geom\", version = \"0.1.0\", repository = \"https://github.com/e/geom\" }\n")
 
     assert_eq(wsp_refused(ws), "workspace member 'geom' gives 'package.repository' as " +
-        "'https://github.com/e/geom', which is not a coordinate — it is written as a consumer writes " +
-        "'git', 'github.com/you/thing', since it is what the member's modules are named by")
+        "'https://github.com/e/geom', which is not a coordinate — it is the repository the workspace " +
+        "is in, written as a consumer writes 'git', 'github.com/you/thing', since it is what the " +
+        "member's modules are named by")
     wsp_drop([ws])
 end wsp_repository_not_a_coordinate
 
@@ -860,7 +861,7 @@ wsp_member_prefix()
     val published = wsp_geom_and_app("github.com/e/geom")
 
     assert_eq(wsp_canonicals(wsp_graph(s"$named/app")), "geom")
-    assert_eq(wsp_canonicals(wsp_graph(s"$published/app")), canonical_prefix("github.com/e/geom"))
+    assert_eq(wsp_canonicals(wsp_graph(s"$published/app")), "github.com.e.geom.geom")
     wsp_drop([named, published])
 end wsp_member_prefix
 
@@ -874,7 +875,7 @@ private wsp_double_symbol(llvm: string) -> string
     "no define of double"
 end wsp_double_symbol
 
-@test("wsp: and the same symbol whether the package is a member or fetched by that coordinate")
+@test("wsp: and the same symbol whether a member is built in its workspace or fetched from its repository")
 wsp_same_symbol_member_or_fetched()
     if !wsp_ready() then return
 
@@ -885,7 +886,30 @@ wsp_same_symbol_member_or_fetched()
     wsp_write(alone, "main.sysl", "println(geom.double(21))\n")
     wsp_vendored(alone, "github.com/e/geom", "0.1.0", "geom", "double(n: int) -> int = n * 2")
 
+    // The member fetched from its repository, `github.com/e/mono` tagged `geom/v0.1.0`.
+    val mono = wsp_temp("sysl-wsp-mono")
+
+    wsp_write(mono, "sysl.hocon", wsp_package("app", wsp_deps("geom { git = \"github.com/e/mono\", " +
+              "member = \"geom\", version = \"0.1.0\" }")))
+    wsp_write(mono, "main.sysl", "println(geom.double(21))\n")
+
+    val clone = s"$mono/vendor/github.com/e/mono/@geom/v0.1.0"
+
+    wsp_write(clone, "sysl.hocon", "workspace = [\"libs/geom\"]\n")
+    wsp_write(clone, "libs/geom/sysl.hocon", "package { name = \"geom\", version = \"0.1.0\" }\n")
+    wsp_write(clone, "libs/geom/geom/geom.sysl", "module geom\n\ndouble(n: int) -> int = n * 2\n")
+    write_text(s"$clone.hash", s"${tree_hash(clone).unwrap()}\n").unwrap()
+
     val as_member = wsp_cli(["sysl", "emit-llvm", s"$ws/app"])
+    val as_mono_member = wsp_cli(["sysl", "emit-llvm", mono])
+    val in_mono = wsp_geom_and_app("github.com/e/mono")
+    val as_in_mono = wsp_cli(["sysl", "emit-llvm", s"$in_mono/app"])
+
+    assert_eq(as_mono_member.0, Fine, as_mono_member.1)
+    assert_eq(as_in_mono.0, Fine, as_in_mono.1)
+    assert(wsp_double_symbol(as_in_mono.1).index_of("github.com.e.mono.geom").is_some(),
+           wsp_double_symbol(as_in_mono.1))
+    assert_eq(wsp_double_symbol(as_in_mono.1), wsp_double_symbol(as_mono_member.1))
     val as_fetched = wsp_cli(["sysl", "emit-llvm", alone])
 
     assert_eq(as_member.0, Fine, as_member.1)
@@ -894,8 +918,8 @@ wsp_same_symbol_member_or_fetched()
     val symbol = wsp_double_symbol(as_member.1)
 
     assert(symbol.index_of("github.com.e.geom").is_some(), symbol)
-    assert_eq(symbol, wsp_double_symbol(as_fetched.1))
-    wsp_drop([ws, alone])
+    assert(symbol != wsp_double_symbol(as_fetched.1), symbol)
+    wsp_drop([ws, alone, mono, in_mono])
 end wsp_same_symbol_member_or_fetched
 
 @test("wsp: two majors of one package declare one path twice, and a diagnostic names each major")

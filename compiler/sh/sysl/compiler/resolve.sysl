@@ -514,8 +514,9 @@ private pinned_claim(state: &ResolveState, coordinate: string, asker: string,
 
     for had in state.claims
         if had.coordinate == coordinate && is_rev(had.version) && had.version != asked
-            return Err(s"$coordinate is pinned at two commits — ${had.asker} asks for " +
-                s"${had.version.rev} and $asker for ${asked.rev}, and one build holds one copy of " +
+            return Err(s"${shown_coordinate(coordinate)} is pinned at two commits — " +
+                s"${shown_coordinate(had.asker)} asks for ${had.version.rev} and " +
+                s"${shown_coordinate(asker)} for ${asked.rev}, and one build holds one copy of " +
                 "a package")
 
     Ok(())
@@ -733,7 +734,8 @@ private select_versions(state: *ResolveState, cache: string) -> Result[unit, str
 
         for dependencie in theirs.dependencies
             if !is_git_dependency(dependencie)
-                return Err(s"$coordinate ${release_tag(version)} has a path dependency, which " +
+                return Err(s"${coordinate_repository(coordinate)} ${fetch_tag(coordinate, version)} " +
+                    "has a path dependency, which " +
                     "only means something in the project it was written in")
 
         with_fetch(state, dep, got)
@@ -743,12 +745,12 @@ private select_versions(state: *ResolveState, cache: string) -> Result[unit, str
 end select_versions
 
 // A fetched package's manifest with every edge to a directory **inside the repository it was fetched
-// from** made an edge to that directory's coordinate at the same version -- a `{ workspace = true }`
+// from** made an edge to that package's coordinate **at the same tag** -- a `{ workspace = true }`
 // sibling member, or a `path = "../x"` that stays within the clone. So a member fetched as
-// `member = "pool-workers"` that names its repository's root package gets that root at the tag it was
-// fetched at, sharing the one clone, selected and summed as a package of its own: the sibling a
-// workspace resolves as a directory is, to a consumer, the same repository at the same version. An
-// edge that leaves the repository is left as it was, and refused as every fetched path dependency is.
+// `member = "geom"` at `geom/v1.2.0` that names its sibling `util` gets `util` as it stood at
+// `geom/v1.2.0`, from the one clone, selected as a package of its own and pinned at that tag: what the
+// member was released with is what it is built with. An edge that leaves the repository is left as
+// it was, and refused as every fetched path dependency is.
 private siblings_fetched(m: Manifest, repository_dir: string, coordinate: string,
                          version: Release) -> Manifest
     var out = m
@@ -773,10 +775,17 @@ private siblings_in(deps: &Buf[Dependency], repository_dir: string, coordinate: 
             continue
         end if
 
+        // The sibling by the name its workspace knows it by, read at the tag this package was fetched
+        // at -- a pin of that tag, so it shares this package's clone and its `sysl.sum` line.
         val member = if dir == repository_dir then ""
-        else dir[(repository_dir.bytes.len + 1)..<dir.bytes.len]
+        else manifest_of_package(dir) match
+            Ok(theirs) -> theirs.name
+            Err(_) -> dir[(repository_dir.bytes.len + 1)..<dir.bytes.len]
 
-        out.push(dep with { origin = Git(member_coordinate(repository, member), version) })
+        out.push(dep with {
+            origin = Git(member_coordinate(repository, member),
+                         release_at_rev(fetch_tag(coordinate, version)))
+        })
 
     out
 end siblings_in

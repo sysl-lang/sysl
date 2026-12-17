@@ -2535,66 +2535,18 @@ the pinned commit is what every claimant gets — the decision a pin exists to m
 coordinate at different commits are refused**, naming both claimants, since nothing orders two
 commits and the build holds one copy of a package.
 
-### A member of a repository
+### The keys of an entry
 
-A coordinate fetches a repository and names its **root** package. A repository that is a
-[workspace](#workspaces) holds other packages too, and `member` names one of them by its directory:
-
-```hocon
-dependencies {
-  sblas-pool { git = "github.com/sysl-lang/sblas", member = "pool-workers", version = "0.5.0" }
-}
-```
-
-The version is the repository's tag — a member is read at the tag its repository is fetched at, so
-`v0.5.0` here — and `rev`, `features`, `optional`, `mount` and `if` read as they do on any other
-entry. The member's directory must hold a `sysl.hocon` at that tag; `member` is written relative to
-the repository's root, as the workspace's own list writes it, and may be nested (`"tools/probe"`).
-
-**A member is a package of its own, named by the repository's coordinate, `//`, and the
-directory**: `github.com/sysl-lang/sblas//pool-workers`. That is what `sysl.sum` records it under,
-what `sysl deps` lists, and what selection goes by, so the root package and each member are
-selected separately, and its modules carry the prefix `github.com.sysl-lang.sblas.pool-workers`. A
-workspace member that gives that coordinate as its `package.repository` is named the same inside its
-own workspace, so moving between the two renames nothing.
-
-**Members of one repository at one tag are one fetch.** The repository is cloned once into
-`<cache>/sysl/pkg/<coordinate>/@v<version>/` and every member is read from its directory there. Each
-member's `sysl.sum` line holds the hash of that whole clone — what was fetched, and what the line is
-checked against — so a member's line and the root's at one tag hold the same digest, and each is
-checked on its own:
-
-```text
-github.com/sysl-lang/sblas v0.5.0 h1:…
-github.com/sysl-lang/sblas//pool-workers v0.5.0 h1:…
-```
-
-**A member's siblings come from the same repository at the same tag.** Inside its workspace a member
-names another with `{ workspace = true }`, or with a `path` such as `"../util"`; fetched, each of those
-is the sibling's own coordinate at the version the member was fetched at — `sblas { workspace = true
-}` in `pool-workers` is `github.com/sysl-lang/sblas` 0.5.0, the root package. A sibling is then a
-dependency like any other: a consumer asking for `sblas` 0.6.0 itself gets 0.6.0, the highest minimum,
-while the member stays at the tag it was asked for. A `path` that leaves the repository is refused, as
-any fetched package's path dependency is.
-
-A member is only a `git` dependency's; beside a `path` or `workspace = true` it is refused, and so is
-a directory that is not below the repository:
-
-```text
-'dependencies.p' names a 'path' and a 'member' — a member is a directory of the repository a 'git' coordinate fetches, and a path dependency names its directory itself: write the member's directory into the 'path'
-'dependencies.p.member' is '../x', which is not a directory below the repository — a member is written relative to the repository's root, as its workspace lists it; leave 'member' out to name the root package
-```
-
-A member not in the repository at that tag, or a directory there that is no package, is refused when
-it is fetched:
-
-```text
-github.com/e/rep v0.1.0 has no member 'late' — there is no directory 'late' in the repository at that version
-github.com/e/rep v0.1.0 has a directory 'notpkg' and no sysl.hocon in it — a member is a package, and a package is a directory holding one
-```
-
-A `--lib` root or a path dependency stands in for a repository's root package by its `package.name`
-([below](#a-source-root-stands-in-for-the-package-it-is)), never for a member.
+| key | says |
+|---|---|
+| `git` | the repository, as a coordinate: `github.com/you/thing` |
+| `version` | the release, read at the tag `v<version>` — or, beside `member`, `<member>/v<version>` |
+| `rev` | a commit in place of a version ([below](#pinning-a-commit)) |
+| `member` | one member of the repository's workspace, by its `package.name` ([depending on one member](#depending-on-one-member-of-another-repository)) |
+| `path` | a directory beside the consumer, in place of `git` |
+| `workspace` | `true`: a member of the workspace the consumer is in ([workspaces](#workspaces)) |
+| `features`, `default_features` | what is asked of the package ([features](#features)) |
+| `optional`, `if`, `mount`, `options` | whether and where it is taken, and what it is set to |
 
 ### Dependencies a test alone needs
 
@@ -3590,11 +3542,13 @@ the newest tag is:
 ```text
 sysl add github.com/sysl-lang/sdl3
 sysl add github.com/sysl-lang/sdl3@0.3.1
-sysl add github.com/sysl-lang/sblas//pool-workers@0.5.0
+sysl add github.com/e/mono --member geom
 ```
 
-A [member of a repository](#a-member-of-a-repository) is written as its coordinate is, after `//`,
-and lands as `git` and `member`, labelled by the last segment of its directory.
+`--member <name>` asks for [one member of the repository's
+workspace](#depending-on-one-member-of-another-repository) by its `package.name`; it lands as `git`
+and `member`, labelled by that name, at the member's own newest tag (`geom/v…`). A directory written
+onto the coordinate (`github.com/e/mono//geom`) is refused, naming `--member`.
 
 The version comes from `git ls-remote --tags`, so it works for any host a build can clone from. The
 manifest is rewritten one run of bytes at a time, which is why your comments and layout survive it,
@@ -3717,17 +3671,114 @@ label: `kairos`'s `sh.sysl.kairos` is `kairos.sh.sysl.kairos` in every member th
 Two members may not share a name, so two members' modules never collide, and a member never meets
 a fetched package of its name, whose modules carry the coordinate instead.
 
-A member that is also published may say where, with `package.repository`, and is then named exactly
-as a consumer fetching it names it ([what a dependency's modules are
-called](#what-a-dependency-s-modules-are-called)): with `repository = "github.com/sysl-lang/kairos"`
-its module is `github.com.sysl-lang.kairos.sh.sysl.kairos`, so moving it into or out of the workspace
+A member that is also published may say where, with `package.repository` — **the repository the
+workspace is in** — and is then named exactly as a consumer fetching it names it ([what a
+dependency's modules are called](#what-a-dependency-s-modules-are-called)). The root package is the
+repository itself: with `repository = "github.com/sysl-lang/kairos"` at the root, its module is
+`github.com.sysl-lang.kairos.sh.sysl.kairos`. Any other member is the repository and its
+`package.name`, as a consumer fetching it [with `member`](#depending-on-one-member-of-another-repository)
+names it: `geom` in `github.com/e/mono` gives `repository = "github.com/e/mono"`, and its
+`sh.e.geom` is `github.com.e.mono.geom.sh.e.geom`. So moving a package into or out of the workspace
 renames none of its symbols. Nothing requires it; a workspace builds the same either way.
 
-`package.repository` is written as a consumer writes `git`; a URL there is refused:
+`package.repository` is written as a consumer writes `git`; a URL there is refused, and so is a
+member written onto the coordinate, which the member's `package.name` already says:
 
 ```text
-workspace member 'geom' gives 'package.repository' as 'https://github.com/e/geom', which is not a coordinate — it is written as a consumer writes 'git', 'github.com/you/thing', since it is what the member's modules are named by
+workspace member 'geom' gives 'package.repository' as 'https://github.com/e/geom', which is not a coordinate — it is the repository the workspace is in, written as a consumer writes 'git', 'github.com/you/thing', since it is what the member's modules are named by
 ```
+
+### Depending on one member of another repository
+
+A coordinate fetches a repository and names its **root** package. A repository that is a workspace
+holds other packages too, and a consumer outside it asks for one of them with `member`, **by its
+`package.name`**:
+
+```hocon
+dependencies {
+  geom { git = "github.com/e/mono", version = "1.2.0", member = "geom" }
+}
+```
+
+`member` is a name, never a directory. The fetch reads the repository's root `sysl.hocon`, expands
+its `workspace` list and takes the member called `geom` — wherever it lives, `libs/geom` or
+`geometry/core` — so the repository can move its members around without breaking a consumer.
+`features`, `optional`, `mount`, `if` and `rev` read as they do on any other entry.
+
+**Each member is released on its own, by a tag of its own**: `version = "1.2.0"` beside `member =
+"geom"` is the tag `geom/v1.2.0`, Go's convention for a module in a subdirectory. The repository's
+root package keeps its plain `v1.2.0`. So the tags of a repository releasing three members might be:
+
+```text
+v1.0.0
+geom/v1.2.0
+geom/v1.3.0
+shape/v0.4.0
+util/v0.1.0
+```
+
+**A member is a package of its own.** Its modules carry the repository's coordinate and its name:
+`geom`'s module `sh.e.geom` is `github.com.e.mono.geom.sh.e.geom` in every consumer. Selection
+treats each member as its own package, so two members of one repository may be in one graph at two
+tags, each in its own clone under `<cache>/sysl/pkg/github.com/e/mono/@geom/v1.2.0/` and
+`…/@shape/v0.4.0/`.
+
+**`sysl.sum` records the repository at the member's tag** — the coordinate as written, the tag
+that was fetched, and the hash of what was fetched — and is checked as any other line is:
+
+```text
+github.com/e/mono geom/v1.2.0 sha256:…
+github.com/e/mono shape/v0.4.0 sha256:…
+```
+
+**A member's siblings come from the same repository at the same tag.** Inside its workspace `geom`
+names `util { workspace = true }`; fetched, that edge is `util` as it stood at `geom/v1.2.0`, read
+from the same clone and covered by the same `sysl.sum` line — what `geom` was released with is what
+it is built with. It is a pin of that tag, and [a pin outranks every version](#pinning-a-commit): a
+consumer asking for `util` 0.1.0 beside `geom` gets the `util` of `geom/v1.2.0`, and two members
+that name `util` at two different tags are refused, since one build holds one copy of it:
+
+```text
+github.com/e/mono member util is pinned at two commits — github.com/e/mono member geom asks for geom/v1.2.0 and github.com/e/mono member ring for ring/v0.1.0, and one build holds one copy of a package
+```
+
+`sysl deps` lists a member by its repository and its name:
+
+```text
+app 0.1.0
+
+github.com/e/mono member geom  1.2.0
+    app asks for 1.2.0
+github.com/e/mono member util  geom/v1.2.0
+    github.com/e/mono member geom asks for geom/v1.2.0
+```
+
+**Moving a member in or out of its workspace renames nothing.** A member giving its repository,
+`package { name = "geom", repository = "github.com/e/mono" }`, is named
+`github.com.e.mono.geom` inside its own workspace too ([above](#depending-on-another-member)), which
+is exactly what a consumer fetching it with `member = "geom"` names it.
+
+`member` is a `package.name`, and only a `git` entry's. A directory, or `member` beside a `path` or
+`workspace = true`, is refused when the manifest is read:
+
+```text
+'dependencies.g.member' is 'libs/geom', which is no package's name — 'member' names a member of the repository's workspace by its 'package.name', never by its directory; leave it out to name the root package
+'dependencies.g' names a 'path' and a 'member' — a member is a package of the workspace a 'git' coordinate fetches, and a path dependency names its directory itself: write the member's directory into the 'path'
+'dependencies.g' names 'workspace = true' and a 'git', 'path' or 'version' as well — a workspace member is the directory the workspace lists, at no version, so it is named by the workspace alone
+```
+
+A missing tag, a repository with no workspace, and a workspace with no member of that name are
+refused when the member is fetched:
+
+```text
+github.com/e/mono has no tag 'geom/v1.9.9' — a member is released by a tag of its own, '<member>/v<version>', so 'member = "geom"' at version 1.9.9 is fetched at 'geom/v1.9.9'
+github.com/e/plain x/v0.1.0 declares no workspace — 'member = "x"' names a member of the workspace a repository's root lists, and this root lists none; leave 'member' out to name the root package
+github.com/e/mono nope/v1.0.0 has no member called 'nope' — its workspace's members are 'geom', 'ring', 'shape', 'util'; 'member' names one by its 'package.name'
+```
+
+`sysl add github.com/e/mono --member geom` writes the entry at `geom`'s newest `geom/v…` tag. A
+`--lib` root or a path dependency stands in for a repository's root package by its `package.name`
+([below](#a-source-root-stands-in-for-the-package-it-is)), never for a member.
 
 ### One resolution
 

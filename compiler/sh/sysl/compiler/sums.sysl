@@ -38,9 +38,19 @@ end Sums
 // A project that records nothing, which is what a missing file means.
 empty_sums() -> Sums = Sums(buf())
 
+// **A line records a repository at the tag that was fetched**: `github.com/e/mono v1.2.0` for the
+// root package, `github.com/e/mono geom/v1.2.0` for its member `geom` (`fetch_tag`). A fetched
+// member's sibling is read at that member's tag, from the same clone, and so is covered by the same
+// line -- one tree, one hash, one record of it.
+sum_key(coordinate: string, version: Release) -> (string, Release) =
+    (coordinate_repository(coordinate), release_of_fetch_tag(fetch_tag(coordinate, version)))
+
 // What this file says a package at a version hashed to, where it says anything.
-sum_of(sums: &Sums, coordinate: string, version: Release) -> Option[string] =
-    sum_in(sums.entries, coordinate, version)
+sum_of(sums: &Sums, coordinate: string, version: Release) -> Option[string]
+    val key = sum_key(coordinate, version)
+
+    sum_in(sums.entries, key.0, key.1)
+end sum_of
 
 // The same, asked of the lines alone -- which is what the reader wants while it still has them and
 // nothing to hold them in.
@@ -54,11 +64,12 @@ end sum_in
 // The sums with one more line in them, or with one line's digest replaced.
 sums_recording(sums: Sums, coordinate: string, version: Release, hash: string) -> Sums
     var out: Buf[SumEntry] = buf()
+    val key = sum_key(coordinate, version)
 
     for entry in sums.entries
-        if entry.coordinate != coordinate || entry.version != version then out.push(entry)
+        if entry.coordinate != key.0 || entry.version != key.1 then out.push(entry)
 
-    out.push(SumEntry(coordinate, version, hash))
+    out.push(SumEntry(key.0, key.1, hash))
     Sums(out)
 end sums_recording
 
@@ -170,7 +181,15 @@ end Tidied
 // A file with nothing left in it is the empty string, and the caller deletes it rather than writing
 // it: a build that resolves no package never writes one, so no file at all is what a project
 // depending on nothing looks like.
-sums_tidied(text: string, current: &Sums, needed: &Buf[(string, Release)]) -> Tidied
+sums_tidied(text: string, current: &Sums, read: &Buf[(string, Release)]) -> Tidied
+    // Each package read as the line that records it; siblings read at one tag share one.
+    var needed: Buf[(string, Release)] = buf()
+
+    for item in read
+        val key = sum_key(item.0, item.1)
+
+        if !holds_key(needed, key) then needed.push(key)
+
     val split_lines = split(text, "\n")
     var lines: Buf[string] = buf()
 
@@ -237,12 +256,23 @@ private line_key(line: string) -> Option[(string, Release)]
         Err(_) -> None
 end line_key
 
-// A line's second field: a version tag, or the whole sha of a pinned commit -- which is how a pin is
-// recorded, since a shortened one could come to name a second commit later.
+// A line's second field: a version tag, a member's `<member>/v<version>` tag, or the whole sha of a
+// pinned commit -- which is how a pin is recorded, since a shortened one could come to name a second
+// commit later.
 private release_of_tag(tag: string) -> Result[Release, string]
     if tag.bytes.len == 40 && is_commit_sha(tag) then return Ok(release_at_rev(tag))
 
-    if !tag.starts_with("v") then return Err(s"'$tag' is not a version tag or a commit's whole sha")
+    tag.index_of("/") match
+        Some(at) ->
+            val bare = tag[(at + 1)..<tag.bytes.len]
+
+            if is_member_name(tag[0..<at]) && bare.starts_with("v") &&
+               release_of(bare[1..<bare.bytes.len]).is_ok()
+                return Ok(release_at_rev(tag))
+        None -> ()
+
+    if !tag.starts_with("v")
+        return Err(s"'$tag' is not a version tag or a commit's whole sha")
 
     release_of(tag[1..<tag.bytes.len])
 end release_of_tag
