@@ -475,6 +475,71 @@ sdy_fstring()
     for level in ["0", "2"]
         assert_eq(sdy_err(main, level), "")
 
+@test("every specifier's renderer in an f-string is bounded, and the bound is still a number held to '@stack'")
+sdy_fstring_renderers()
+    if !sdy_ready() then return
+
+    // Each renderer writes its field through '*Writer' from a body laid down twice, as itself and as
+    // its owned body ('.owned'), and the walk asks the owned body's calls under the function's name.
+    for hole in ["${n}%x", "${n}%+05d", "${n}%-8o", "${s}%-6s", "${s}%8s", "${r}%8.2f", "${r}%e"]
+        val main = "@stack(65536)\nsay(n: u32) -> string\n    val s = \"ab\"\n    val r = f64(n)\n" +
+                   s"    f\"[$hole]\"\n\nmain()\n    println(say(sysl.process.pid()))\n"
+
+        for level in ["0", "2"]
+            assert_eq(sdy_err(main, level), "")
+
+        sdy_check(sdy_err(replace_all(main, "@stack(65536)", "@stack(16)"), "0"), "'say' declared '@stack(16)', and it can need ")
+
+// A body with a struct parameter it reads by address, which is laid down a second time as its owned
+// body (`laid.owned`), calling through a trait object or a function pointer.
+private const sdy_field: string = "struct Field\n    a: usize\n    b: int\n    c: int\n    d: int\n    e: int\n\n"
+
+@test("an owned body's call through a trait object is bounded by the implementations, as its function's is")
+sdy_owned_trait_object()
+    if !sdy_ready() then return
+
+    // A pointer to a local, and a reference the value is boxed into.
+    for receiver in [("*Op", "&s", "&b"), ("&Op", "Small(1)", "Big(n)")]
+        val pointer = receiver.0 == "*Op"
+        val laid = s"@noinline\nlaid(o: ${receiver.0}, f: Field) -> u8 = if f.a > 0 then o.run() else 0\n\n"
+        val small = if pointer then "    var s = Small(1)\n" else ""
+        val big = if pointer then "    var b = Big(n)\n" else ""
+        val shallow = sdy_op + sdy_field + laid + "@stack(65536)\nsay(n: usize) -> u8\n" + small +
+                      s"    laid(${receiver.1}, Field(n, 2, 3, 4, 5))\n\n" +
+                      "main()\n    println(say(usize(sysl.process.pid())))\n"
+
+        for level in ["0", "2"]
+            assert_eq(sdy_err(shallow, level), "")
+
+        // The tables count through the owned body: a bound under the deepest implementation is
+        // refused, naming it.
+        val deep = sdy_deep + sdy_op + sdy_big + sdy_field + laid +
+                   "@stack(2048)\nsay(n: usize) -> u8\n" + small + big +
+                   s"    laid(${receiver.1}, Field(n, 2, 3, 4, 5)) + laid(${receiver.2}, Field(n, 2, 3, 4, 5))\n\n" +
+                   "main()\n    println(say(usize(sysl.process.pid())))\n"
+
+        sdy_check(sdy_err(deep, "0"), "'Big.run.self' (through a trait object) → 'deep'")
+        assert_eq(sdy_err(replace_all(deep, "@stack(2048)", "@stack(65536)"), "0"), "")
+
+@test("an owned body's call through a function pointer is held to its function's '@stack(calls:)', or refused without one")
+sdy_owned_pointer()
+    if !sdy_ready() then return
+
+    val laid = "@noinline\nlaid(f: Field, g: *extern() -> u8) -> u8 = if f.a > 0 then g() else 0\n\n"
+    val rest = "extern get_fp() -> *extern() -> u8\n\n" +
+               "@stack(65536)\nsay(n: usize) -> u8 = laid(Field(n, 2, 3, 4, 5), get_fp())\n\n" +
+               "main()\n    println(say(usize(sysl.process.pid())))\n"
+
+    sdy_check(sdy_err(sdy_field + laid + rest, "0"), "calls through a function pointer whose target is not known")
+
+    val said = sdy_field + "@stack(calls: 64)\n" + laid + rest
+
+    for level in ["0", "2"]
+        assert_eq(sdy_err(said, level), "")
+
+    // What it said is counted: a bound under it is refused.
+    sdy_check(sdy_err(replace_all(said, "@stack(65536)", "@stack(32)"), "0"), "'say' declared '@stack(32)', and it can need ")
+
 @test("a 'Display' handed a '*Writer' is bounded by every Writer the program holds")
 sdy_display()
     if !sdy_ready() then return
