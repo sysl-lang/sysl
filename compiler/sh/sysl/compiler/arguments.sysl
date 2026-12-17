@@ -197,8 +197,12 @@ end by_field_name
 // parameter no positional argument filled, and may name it once -- each checked in that order, the
 // first refusal being the one reported. Answers how many positional arguments ran past the last
 // parameter, or `None` where it refused.
-private place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: Buf[Expr],
-                      report: bool, slots: *Buf[Option[Expr]]) -> Option[usize]
+//
+// **A member's arguments are placed by the same rules** (`bind_member_args`); `member` is whether the
+// refusal is one a generic's definition keeps for its instantiations, and routes each refusal the
+// way a member's are told.
+place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: Buf[Expr], report: bool,
+              slots: *Buf[Option[Expr]], member: Option[bool] = None) -> Option[usize]
     for i in 0..<names.len()
         slots.push(None)
 
@@ -219,9 +223,9 @@ private place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: 
 
     for i in first_named..<n
         if !is_named(args[i])
-            cx.fault(args[i].span, if !report then "misplaced argument" else
-                     "this argument comes after one written by name, so there is no position left " +
-                     "for it to stand at — give it its parameter's name too")
+            placing_fault(cx, args[i].span, subject, member, if !report then "misplaced argument" else
+                          "this argument comes after one written by name, so there is no position " +
+                          "left for it to stand at — give it its parameter's name too")
             return None
     end for
 
@@ -238,8 +242,8 @@ private place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: 
                 val idx = index_of_name(names, name)
 
                 if idx < 0
-                    cx.fault(a.span, if !report then "no such parameter" else
-                             s"$subject declares no parameter named '$name'${names_phrase(names)}")
+                    placing_fault(cx, a.span, subject, member, if !report then "no such parameter" else
+                                  s"$subject declares no parameter named '$name'${names_phrase(names)}")
 
                     if report then read_all_beside_unknown(cx, args)
 
@@ -247,14 +251,15 @@ private place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: 
                 end if
 
                 if usize(idx) < first_named
-                    cx.fault(a.span, if !report then "given by position" else
-                             s"'$name' was already given by position, so this is a second value " +
-                             "for one parameter")
+                    placing_fault(cx, a.span, subject, member, if !report then "given by position" else
+                                  s"'$name' was already given by position, so this is a second value " +
+                                  "for one parameter")
                     return None
                 end if
 
                 if slots[usize(idx)].is_some()
-                    cx.fault(a.span, if !report then "given twice" else s"'$name' is given twice")
+                    placing_fault(cx, a.span, subject, member,
+                                  if !report then "given twice" else s"'$name' is given twice")
                     return None
                 end if
 
@@ -273,10 +278,11 @@ private place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: 
         // With every parameter already written -- or only a variadic's tail left, which stands at
         // no parameter -- there is nothing to read the block against.
         if free < 0
-            cx.fault(args[n].span, if !report then "no parameter for the block" else
-                     "there is no parameter for this trailing block to stand at — a block fills the " +
-                     "parameter its position gives it, exactly as an argument written in the " +
-                     "parentheses does")
+            placing_fault(cx, args[n].span, subject, member,
+                          if !report then "no parameter for the block" else
+                          "there is no parameter for this trailing block to stand at — a block fills " +
+                          "the parameter its position gives it, exactly as an argument written in the " +
+                          "parentheses does")
             return None
         end if
 
@@ -285,6 +291,12 @@ private place_by_name(cx: &Analyzer, subject: string, names: Buf[string], args: 
 
     Some(extra)
 end place_by_name
+
+// A refusal `place_by_name` makes, told as a function's is or as a member's (`member_args_fault`).
+private placing_fault(cx: &Analyzer, span: Span, subject: string, member: Option[bool], message: string) =
+    member match
+        Some(kept) -> member_args_fault(cx, span, kept, subject, message)
+        None -> cx.fault(span, message)
 
 // The parameters a declaration takes, as a refusal lists them -- nothing at all where it takes none.
 private names_phrase(names: Buf[string]) -> string

@@ -1,0 +1,201 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// The arguments of a call through a trait object, held to their parameters exactly as a call to the
+// type's own member is: a slot's function and a provided member's default body were both lowered at
+// the declared types, so an argument of another type that got through was read as their bits
+// (`s.padded("x")` printed `[0,78584808]`). And a member's arguments are placed by the rules a
+// function's are -- a second value for one parameter is refused, never let replace the first.
+
+private toa_ready() -> bool
+    std_root() match
+        Err(_) ->
+            println("skipped: the standard module's source is not on this machine")
+            return false
+        Ok(_) -> ()
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end toa_ready
+
+// What a program prints, from a fresh build; a program that did not build answers its refusal.
+private toa_ran(text: string) -> string
+    val root = make_temp_dir("sysl-toa").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: ${failure_text(why)}"
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end toa_ran
+
+// Everything a source says about itself on the way through the lowering; empty where it lowers.
+private toa_said(text: string) -> string
+    val root = make_temp_dir("sysl-toa").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end toa_said
+
+// The declarations every case shares: a provided member with defaults, one with none, a slotted
+// member whose defaults the trait declares, a `&sync self` member, a generic trait whose default
+// reads its parameter, and a provided member with a type parameter of its own (no slot: it is the
+// trait's body made real at the object). Seventeen lines, so `main` opens on line 18.
+private toa_decls() -> string = raw"""
+    trait Shape
+        padded(&self, top: int = 1, bottom: int = 2) -> string = s"[${top},${bottom}]"
+        plain(&self, k: int) -> int = k * 10
+        owned(&self, top: int = 7) -> string
+        each[U](self, f: (int) -> U, top: int = 1) -> U = f(top)
+    trait Tally
+        count(&sync self, k: int = 3) -> int = k + 100
+    trait Pad[T: Zero]
+        pad(&self, by: T, step: T = T.zero()) -> T
+    struct B
+        n: int
+    impl Shape for B
+        owned(&self, top: int) -> string = s"own ${top}"
+    impl Tally for B
+    impl Pad[f64] for B
+        pad(&self, by: f64, step: f64) -> f64 = by + step
+    show[T: Shape](t: &T) -> string = t.padded(bottom = 9)
+    """
+
+// `extra` is one more declaration, on line 18, which moves `main` down a line.
+private toa_main(lines: string, extra: string = "") -> string =
+    toa_decls() + extra + "main()\n    val b: &B = B(40)\n    val s: &Shape = b\n" +
+    "    val w: &sync Tally = B(5)\n    val p: &Pad[f64] = b\n    val small: u8 = 200\n" + lines
+
+// Refused with this message, at this `line:column` of `main.sysl` (`main`'s own statements start on
+// line 24).
+private toa_refused(lines: string, message: string, at: string, extra: string = "")
+    if xvr_no_library() then return
+
+    val said = toa_said(toa_main(lines, extra))
+
+    assert(said.contains(s"error: $message\n"), said)
+    assert(said.contains(s"main.sysl:$at\n"), said)
+end toa_refused
+
+@test("toa: every accepted call through an object, a sync object and a bound prints its own value")
+toa_accepted()
+    if !toa_ready() then return
+
+    val got = toa_ran(toa_main(raw"""
+            println(s.padded())
+            println(s.padded(5))
+            println(s.padded(bottom = 6))
+            println(s.padded(3, bottom = 4))
+            println(s.padded(small))
+            println(s.plain(small))
+            println(s.owned())
+            println(s.owned(small))
+            println(w.count())
+            println(w.count(small))
+            println(p.pad(1.5))
+            println(p.pad(1.5, 0.25))
+            println(p.pad(1.5, step = 0.75))
+            println(s.each(x -> x + 1))
+            println(s.each(x -> x + 1, top = 4))
+            println(show(b))
+        """))
+
+    assert_eq(got, "[1,2]\n[5,2]\n[1,6]\n[3,4]\n[200,2]\n2000\nown 7\nown 200\n103\n300\n1.5\n1.75\n2.25\n" +
+              "2\n5\n[1,9]\n")
+end toa_accepted
+
+@test("toa: a provided member's argument of the wrong type through an object is refused")
+toa_provided_default() =
+    toa_refused("    println(s.padded(\"x\"))\n", "'top' of method 'Shape.padded' is int, but string was given",
+                "24:22")
+
+@test("toa: a slotted member's argument of the wrong type through an object is refused")
+toa_slotted() =
+    toa_refused("    println(s.owned(\"x\"))\n", "'top' of method 'Shape.owned' is int, but string was given",
+                "24:21")
+
+@test("toa: a member with no defaults is held to its parameter through an object")
+toa_no_defaults() =
+    toa_refused("    println(s.plain(true))\n", "'k' of method 'Shape.plain' is int, but bool was given",
+                "24:21")
+
+@test("toa: a named argument of the wrong type through an object is refused")
+toa_named() =
+    toa_refused("    println(s.padded(bottom = \"x\"))\n",
+                "'bottom' of method 'Shape.padded' is int, but string was given", "24:31")
+
+@test("toa: too many arguments through an object are refused")
+toa_too_many() =
+    toa_refused("    println(s.padded(1, 2, 3))\n",
+                "method 'Shape.padded' takes between 0 and 2 arguments, but 3 arguments were given", "24:15")
+
+@test("toa: a sync object's argument of the wrong type is refused")
+toa_sync() =
+    toa_refused("    println(w.count(\"x\"))\n", "'k' of method 'Tally.count' is int, but string was given",
+                "24:21")
+
+@test("toa: a generic trait's object holds its arguments and a named default slot to the trait's argument")
+toa_generic_trait()
+    toa_refused("    println(p.pad(\"x\"))\n", "'by' of method 'Pad[real].pad' is real, but string was given",
+                "24:19")
+    toa_refused("    println(p.pad(1.0, step = \"x\"))\n",
+                "'step' of method 'Pad[real].pad' is real, but string was given", "24:31")
+end toa_generic_trait
+
+@test("toa: a provided generic member through an object is held to its parameters")
+toa_generic_member() =
+    toa_refused("    println(s.each(x -> x + 1, \"x\"))\n",
+                "'top' of '&Shape.each' is int, but string was given", "24:32")
+
+@test("toa: a member's parameter given by position and then by name is refused, on an object, a type and a bound")
+toa_given_twice_by_position()
+    val message = "'top' was already given by position, so this is a second value for one parameter"
+
+    toa_refused("    println(s.padded(1, top = 2))\n", message, "24:25")
+    toa_refused("    println(b.padded(1, top = 2))\n", message, "24:25")
+    toa_refused("    println(bad(b))\n", message, "18:46",
+                "bad[T: Shape](t: &T) -> string = t.padded(1, top = 2)\n")
+end toa_given_twice_by_position
+
+@test("toa: a member's parameter named twice is refused")
+toa_named_twice() =
+    toa_refused("    println(s.padded(top = 1, top = 2))\n", "'top' is given twice", "24:31")
+
+@test("toa: a member's positional argument after a named one is refused")
+toa_position_after_name() =
+    toa_refused("    println(s.padded(top = 1, 2))\n",
+                "this argument comes after one written by name, so there is no position left for it to " +
+                "stand at — give it its parameter's name too", "24:31")
+
+@test("toa: a member's unknown parameter name is refused, naming the ones it takes")
+toa_unknown_name() =
+    toa_refused("    println(s.padded(depth = 2))\n",
+                "method 'Shape.padded' declares no parameter named 'depth' — it takes 'top' and 'bottom'",
+                "24:22")

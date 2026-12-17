@@ -2242,38 +2242,26 @@ private recheck_after(cx: &Analyzer, span: Span, recv_arg: TExpr, call: TExpr) -
 bind_member_args(cx: &Analyzer, span: Span, shown: string, m: MethodDecl,
                  written_args: Buf[Expr], kept: bool = false) -> Option[Buf[Option[Expr]]]
     val args = pack_rest(cx, shown, m.params, written_args, true)
-    var slots: Buf[Option[Expr]] = buf()
-
-    for i in 0..<m.params.len()
-        slots.push(None)
-
-    var next: usize = 0
-    var extra: usize = 0
+    var names: Buf[string] = buf()
     var named_seen = false
+
+    for p in m.params
+        names.push(p.name)
 
     for a in args
         *a.kind match
-            NamedArg(name, value) ->
-                named_seen = true
+            NamedArg(_, _) -> named_seen = true
+            _ -> ()
 
-                var idx: int = -1
+    // **A member's arguments are placed as a function's are**: a name after every position, naming a
+    // parameter no position filled, and naming it once -- a second value for one parameter would
+    // otherwise replace the first in silence.
+    var slots: Buf[Option[Expr]] = buf()
+    val placed = place_by_name(cx, shown, names, args, true, &slots, Some(kept))
 
-                for j in 0..<m.params.len()
-                    if m.params[j].name == name then idx = int(j)
+    if placed.is_none() then return None
 
-                if idx < 0
-                    member_args_fault(cx, a.span, kept, shown, s"$shown declares no parameter named " +
-                                      s"'$name' — it takes ${name_list(m.params)}")
-                    read_all_beside_unknown(cx, args)
-                    return None
-
-                slots[usize(idx)] = Some(value)
-            _ ->
-                if next >= m.params.len() then extra += 1
-                else
-                    slots[next] = Some(a)
-                    next += 1
-
+    val extra = placed.unwrap()
     var missing: usize = 0
 
     for i in 0..<m.params.len()
@@ -2344,12 +2332,16 @@ end note_scoped_args
 // written call either way, and its mistake is the same one; only the subject differs -- the trait's
 // member at the definition, the instantiated type's at each instantiation -- so the one the reader
 // gets is the trait's, which is the signature the call was read against.
-private member_args_fault(cx: &Analyzer, span: Span, kept: bool, shown: string, message: string)
-    if kept then cx.an.bound_fault(cx.scope, span, message)
-    else if !cx.an.said_through_bound(cx.scope, span,
-                                      from_utf8_unchecked(message.bytes[shown.bytes.len..<
-                                                                        message.bytes.len])) then
-        cx.fault(span, message)
+//
+// A message that does not open with the member's name -- `'top' is given twice` -- is matched whole.
+member_args_fault(cx: &Analyzer, span: Span, kept: bool, shown: string, message: string)
+    if kept then return cx.an.bound_fault(cx.scope, span, message)
+
+    val rest = if message.starts_with(shown)
+               then from_utf8_unchecked(message.bytes[shown.bytes.len..<message.bytes.len]) else message
+
+    if !cx.an.said_through_bound(cx.scope, span, rest) then cx.fault(span, message)
+end member_args_fault
 
 // **The tail of a variadic member**: every positional argument past the ones its parameters took,
 // each read at whatever type it has and passed as C's promotions leave it -- the free function's
@@ -4731,7 +4723,10 @@ private erased_call(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, slot:
     // **A call trait's parameters are named `a`, `b` and `c`** — names the trait's own declaration
     // chose and no reader wrote — so what a message about one can say is where it stood.
     val by_position = shown == "this callable"
+    val before = cx.an.complaints()
     var ts: Buf[TExpr] = buf()
+    var given: Buf[TExpr] = buf()
+    var wants: Buf[Type] = buf()
 
     for i in 0..<slots.unwrap().len()
         val want =
@@ -4739,6 +4734,8 @@ private erased_call(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, slot:
                                                         resolve_type(cx.an, scope, m.params[i].typ,
                                                                      subst)))
             else None
+
+        wants.push(want.unwrap_or(Unknown))
 
         slots.unwrap()[i] match
             Some(e) ->
@@ -4761,7 +4758,7 @@ private erased_call(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, slot:
                              s"${type_show(want.unwrap())}, but ${type_show(texpr_type(t))} was " +
                              "given")
 
-                ts.push(if i < m.params.len() then handed_walk(m.params[i], Some(e), t) else t)
+                given.push(t)
             None ->
                 val inner = analyzer_for(cx.an, scope)
 
@@ -4769,7 +4766,20 @@ private erased_call(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, slot:
                 // in the signature: `by: T = T.zero()` through a `&Pad[f64]` is `f64.zero()`.
                 inner.here = Some(call_site(cx, span))
                 inner.subst = subst
-                ts.push(type_expr(inner, m.params[i].default.unwrap(), want))
+                given.push(type_expr(inner, m.params[i].default.unwrap(), want))
+
+    // **An argument through the table is held to its parameter as one to the type's own member
+    // is**, and so is a default read at the object's trait arguments: the slot's function was
+    // lowered at the declared types, and a value of another type would be read as their bits.
+    if !by_position
+        val refused = refused_argument(cx, span, shown, m.params, slots.unwrap(), given, wants, before)
+
+        if refused.is_some() then return refused.unwrap()
+    end if
+
+    for i in 0..<given.len()
+        ts.push(if i < m.params.len() then handed_walk(m.params[i], slots.unwrap()[i], given[i])
+                else given[i])
 
     val ret =
         if m.ret_type.is_some() then declared_result_type(Some(resolve_result(cx.an, scope, m.ret_type.unwrap(), subst)))
