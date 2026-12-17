@@ -3091,6 +3091,35 @@ Where the candidates take an `f32` and a `real`, a bare literal fits both and ta
 type, `real`. Beyond that nothing ranks candidates: picking the nearest one would be a specialization
 rule, which the language does not have.
 
+**A bound says which implementation a generic body means.** `[T: Into[string]]` promises the
+`Into[string]` block, so at a type that is `Into[bool]` as well, the body's `x.into()` is that
+block's member. The bound's arguments are read where the body is instantiated, so `[T: Into[U], U]`
+means the block at whatever `U` became. A body bounded by both, `[T: Into[string] + Into[bool]]`,
+promises both, and its `x.into()` is refused as the same call on the type itself would be:
+
+```sysl
+trait Into[R]
+    into(self) -> R
+
+struct P
+    a: bool
+
+impl Into[bool] for P
+    into(self) -> bool = self.a
+
+impl Into[string] for P
+    into(self) -> string = "p"
+
+named[T: Into[string]](x: T) -> string = x.into()
+flag[T: Into[bool]](x: T) -> bool = x.into()
+
+println(named(P(true)), flag(P(false)))
+```
+
+```output
+p false
+```
+
 One limit follows from distinguishing several implementations inside one namespace: **a property
 has no arguments**, so when two implementations both supply one there is nothing to select with, and
 reading it is refused. The same set takes in what a block for a whole shape gives a type of that

@@ -1471,8 +1471,9 @@ private owns_member(cx: &Analyzer, rty: Type, name: string) -> bool = rty match
 // A member the tables hold, called.
 private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, name: string,
                       args: Buf[Expr], expected: Option[Type],
-                      via: Buf[string] = no_bound_traits(),
+                      written_via: Buf[string] = no_bound_traits(),
                       targs: Buf[Expr] = no_written_members()) -> TExpr
+    val via = site_bound(cx, span, name, written_via)
     val promised = promised_member(cx, span, rty, name, via)
     var found = if promised.is_some() then promised.unwrap().found else member_key(cx.an, rty, name)
 
@@ -1711,6 +1712,20 @@ private note_receiver_site(cx: &Analyzer, span: Span, rty: Type, name: string)
         _ -> ""
 
     cx.an.tables.receiver_params.put(receiver_site_key(cx, span, name), param)
+
+// What a call's bound reaches where its receiver was written as no bounded name: `val y = x` then
+// `y.into()`, or `(a + b).into()`. The walk at the definition filed which parameter the receiver was
+// (`note_receiver_site`), so an instantiation reaches what that parameter's bound promised exactly as
+// it does through `x.into()`. A receiver written as the bounded name keeps what it was read with.
+private site_bound(cx: &Analyzer, span: Span, name: string, written: Buf[string]) -> Buf[string]
+    if !written.is_empty() || cx.at_definition then return written
+
+    val param = cx.an.tables.receiver_params.get(receiver_site_key(cx, span, name))
+
+    if param.is_none() || param.unwrap() == "" then return written
+
+    bound_reach(cx, param.unwrap())
+end site_bound
 
 // A member call, by its file, its whole span and its name: `a.max(b).max(c)` holds two that start at
 // one place.
@@ -2706,6 +2721,10 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             if !member_reachable(cx, base, cand, via) && !member_reachable(cx, base, cand, via, implicit = true) then
                 continue
 
+            // A bound applied to arguments promised one of the trait's blocks, and another owner's
+            // block at other arguments is not what the body meant.
+            if !promise_kept(cx, rty, owners[o], mname, cand, via) then continue
+
             val params = member_accepts(cx, rty, owners[o], cand, args, arg_tys, receiver)
 
             if params.is_none() then continue
@@ -2854,16 +2873,18 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
     // **A bound answers ahead of everything else.** Inside a generic body a member means the one the
     // bound promised, and at an instantiation the parameter has become an ordinary type whose table
-    // may hold several -- so the traits the parameter was bounded by are what the candidates are
-    // narrowed to first. Without it a body is refused for an ambiguity its own signature already
-    // settled, and which the caller has no way to speak to.
+    // may hold several -- so the traits the parameter was bounded by, at the arguments the bound
+    // applied them to (`promise_kept`), are what the candidates are narrowed to first. Without it a
+    // body is refused for an ambiguity its own signature already settled, and which the caller has no
+    // way to speak to.
     var named: Buf[string] = buf()
 
     if !via.is_empty()
         for i in 0..<alts.unwrap().len()
             val tr = cx.an.tables.members.from_trait.get(member_key_of(base, alts.unwrap()[i]))
 
-            if tr.is_some() && holds_string(via, tr.unwrap()) then named.push(alts.unwrap()[i])
+            if tr.is_some() && holds_string(via, tr.unwrap()) &&
+               promise_kept(cx, rty, found, mname, alts.unwrap()[i], via) then named.push(alts.unwrap()[i])
 
     val all = by_receiver(cx, base, if named.is_empty() then alts.unwrap() else named, receiver,
                           through_type)
@@ -3443,7 +3464,7 @@ receiver_bound(cx: &Analyzer, recv: Expr) -> Buf[string]
     if written == "" then return no_bound_traits()
 
     for pbound in cx.pbounds
-        if pbound.0 == written then return bound_traits(cx, pbound.1)
+        if pbound.0 == written then return bound_reach(cx, pbound.1)
 
     no_bound_traits()
 end receiver_bound
@@ -3451,8 +3472,107 @@ end receiver_bound
 // The same for a **type** written in the position `T.zero()` puts one: the name is the parameter's
 // own, so the bound is read straight off it rather than off a value that was written as one.
 private written_bound(cx: &Analyzer, recv: Expr) -> Buf[string] = *recv.kind match
-    Ident(n) -> bound_traits(cx, n)
+    Ident(n) -> bound_reach(cx, n)
     _ -> no_bound_traits()
+
+// What a call through a bounded parameter reaches: the traits the bound names (`bound_traits`), then
+// the promises it makes at the parameter's type here (`bound_promises`). A trait's key never holds a
+// `[`, so a promise is never mistaken for a trait the call may name, and a lookup asking whether a
+// trait is in reach reads the keys alone.
+private bound_reach(cx: &Analyzer, written: string) -> Buf[string]
+    var keys = bound_traits(cx, written)
+
+    for item in bound_promises(cx, written)
+        keys.push(item)
+
+    keys
+end bound_reach
+
+// The promise each bound on a type parameter makes, **at the arguments it was applied to**, and every
+// promise those traits require, each spelled as the key an implementation's promise is compared by
+// (`Bound.key()`: `Into[string]` is `m.Into[string]`). Only a trait applied to arguments makes one: a
+// trait with none has one promise to make, which its key already names.
+//
+// This is what lets a bound settle which of a type's several implementations of one trait a body
+// means (`reference/traits.md § One implementation per argument list`): `[T: Into[string]]`
+// instantiated at a type that is both `Into[string]` and `Into[bool]` reaches the first block's
+// `into`, as the signature said, where the trait's name alone would leave both standing. The
+// arguments are read at the instantiation, so a bound written over a sibling parameter
+// (`[T: Into[U], U]`) promises at the type `U` became.
+bound_promises(cx: &Analyzer, written: string) -> Buf[string]
+    var out: Buf[string] = buf()
+    val bounds = named_bounds_of(cx.tbounds, written)
+
+    if bounds.is_none() then return out
+
+    var on: Option[Type] = None
+
+    for item in cx.subst
+        if item.name == written && on.is_none() then on = Some(item.ty)
+
+    if on.is_none() then return out
+
+    for i in 0..<bounds.unwrap().len()
+        val bref = bounds.unwrap()[i]
+
+        if lookup_trait_key(cx.an, cx.scope, bref.name).is_none() then continue
+
+        val b = bound_on(cx.an, cx.scope, bref, cx.subst, on.unwrap())
+
+        for item in trait_closure(cx.an, b, self_binding(on.unwrap()))
+            if !item.args.is_empty() && !holds_string(out, item.key()) then out.push(item.key())
+    end for
+
+    out
+end bound_promises
+
+// Whether the promises a bound made leave a member standing as a candidate. A member no impl brought,
+// or one from a trait no bound applied to arguments, is untouched; one from a trait a bound did apply
+// stands only where the block that gave it makes one of the promises the bound asked for -- so
+// `[T: Into[string] + Into[bool]]` keeps both of a type's `into`s, and the call is ambiguous as it is
+// on the type itself.
+private promise_kept(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mname: string,
+                     filed: string, via: Buf[string]) -> bool
+    val tr = cx.an.tables.members.from_trait.get(member_key_of(found.0, filed))
+
+    if tr.is_none() then return true
+
+    val prefix = tr.unwrap() + "["
+    var asked = false
+
+    for item in via
+        if item.starts_with(prefix) then asked = true
+
+    if !asked then return true
+
+    val row = filing_block(cx.an, tr.unwrap(), found.0, mname, filed)
+
+    if row.is_none() then return true
+
+    holds_string(via, supplied_bound(cx.an, row.unwrap(), tr.unwrap(), rty, found.1).key())
+end promise_kept
+
+// The block that filed a member: an implementation's members are filed under the written name with
+// the block's suffix (`TraitImpl.alt`, empty for the first), and an overload within the block adds a
+// slot of its own after it (`into.2`, `into.2.2`). So the block is the one whose suffix is the longest
+// that begins the filed name's tail.
+private filing_block(a: &Analysis, trait_key: string, owner: string, mname: string,
+                     filed: string) -> Option[TraitImpl]
+    var best: Option[TraitImpl] = None
+    var best_len: usize = 0
+
+    for row in impls_of(a, trait_key, owner)
+        val head = mname + row.alt
+        val fits = filed == head || filed.starts_with(head + ".")
+
+        if fits && (best.is_none() || row.alt.len > best_len)
+            best = Some(row)
+            best_len = row.alt.len
+        end if
+    end for
+
+    best
+end filing_block
 
 // The traits a type parameter was bounded by, as keys -- what a use inside the body may reach
 // through it whether or not the file also imported them, the signature having named them.
