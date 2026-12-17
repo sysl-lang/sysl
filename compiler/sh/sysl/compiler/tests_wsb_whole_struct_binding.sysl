@@ -1,0 +1,277 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A name a pattern over a place binds to a WHOLE struct, tuple or enum payload names what the place
+// holds, as one bound to the reference itself does (`reference/memory.md § A pattern over a place names
+// what it holds`: "every enum and struct pattern … at any depth"). So `self.one match Some(s) ->
+// s.conn.is_unique()` asks about the reference in `self.one`, exactly as `Some(Slot(c, _)) ->
+// c.is_unique()` does (`place_binding.sysl`'s `held_root`).
+//
+// Every accepted cell is built at `-O0` and at `-O2`, run on the counted heap, held to the same output
+// at both, to giving back all it took, and to each `Drop` running once. The axes:
+//
+// - where the name is bound: the whole place (`s`), in an `Option`, two deep (`Some(Some(s))`), an
+//   enum payload, a tuple (`t.0`), an `is` test, a `while … is` walk, an `@` name;
+// - how far the question reaches into it: one field, two fields deep (`d.slot.conn`), and through a
+//   reference (`v.node.leaf`), whose target the name holds no share of;
+// - the count: plain `&T` and `&sync T`;
+// - the place: a field through `*self`, a `Buf`'s element;
+// - the holders: one, and two (a local copied out of the place; the name stored into another field);
+// - a `for` name: a holder of its own (`memory.md § Asking whether a reference is the only one`), so
+//   `false` with the buffer still holding the element;
+// - the refusals: a call before the question that may write the place by another name, and a name
+//   bound out of a parameter, which says the bound name.
+//
+// Skipped: codegen units and a library build (the analysis and the lowering are per body).
+
+private struct WsbRun
+    out: string
+    err: string
+end WsbRun
+
+private wsb_run(text: string, level: string) -> WsbRun
+    val root = make_temp_dir("sysl-wsb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    force_alloc_counting(true)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return WsbRun(failure_text(why), "built nothing")
+        Ok(_) -> ()
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> WsbRun("could not be started", "")
+        Ok(o) -> WsbRun(o.text, o.err.unwrap_or(""))
+end wsb_run
+
+private wsb_check(text: string, want: string)
+    for level in ["0", "2"]
+        val got = wsb_run(text, level)
+
+        assert_eq(got.out, want)
+        assert_eq(alloc_count_reported(got.err), 0)
+end wsb_check
+
+private wsb_refused(text: string, part: string)
+    val got = wsb_run(text, "0")
+
+    assert_eq(got.err, "built nothing")
+    assert(got.out.contains(part), s"expected a refusal holding:\n$part\ngot:\n${got.out}")
+end wsb_refused
+
+private const wsb_types: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Conn
+        n: int
+
+    impl Drop for Conn
+        drop(*self) = println("drop", self.n)
+
+    struct Slot
+        conn: &Conn
+        handed: bool
+
+    """
+
+private const wsb_cells: string = raw"""
+    struct Leaf
+        n: int
+
+    struct Node
+        leaf: &Leaf
+
+    struct Deep
+        slot: Slot
+        k: int
+
+    struct Via
+        node: &Node
+
+    struct SyncSlot
+        conn: &sync Leaf
+
+    enum Held
+        Has(s: Slot)
+        Not
+
+    struct Ep
+        top: Slot
+        one: Option[Slot]
+        two: Option[Option[Slot]]
+        deep: Option[Deep]
+        held: Held
+        pair: Option[(&Conn, int)]
+        via: Option[Via]
+        sync: Option[SyncSlot]
+        opts: Buf[Option[Slot]]
+        kept: Option[Slot]
+
+        whole(*self) -> bool = self.top match
+            s -> s.conn.is_unique()
+
+        option(*self) -> bool = self.one match
+            Some(s) -> s.conn.is_unique()
+            None -> false
+
+        nested(*self) -> bool = self.two match
+            Some(Some(s)) -> s.conn.is_unique()
+            _ -> false
+
+        deep_field(*self) -> bool = self.deep match
+            Some(d) -> d.slot.conn.is_unique()
+            None -> false
+
+        payload(*self) -> bool = self.held match
+            Has(s) -> s.conn.is_unique()
+            Not -> false
+
+        tuple(*self) -> bool = self.pair match
+            Some(t) -> t.0.is_unique()
+            None -> false
+
+        through_ref(*self) -> bool = self.via match
+            Some(v) -> v.node.leaf.is_unique()
+            None -> false
+
+        synced(*self) -> bool = self.sync match
+            Some(s) -> s.conn.is_unique()
+            None -> false
+
+        element(*self) -> bool = self.opts[0] match
+            Some(s) -> s.conn.is_unique()
+            None -> false
+
+        is_test(*self) -> bool = if self.one is Some(s) then s.conn.is_unique() else false
+
+        at_name(*self) -> bool = self.one match
+            Some(s @ Slot(_, _)) -> s.conn.is_unique()
+            None -> false
+
+        keeps(*self) -> bool = self.one match
+            Some(s) ->
+                self.kept = Some(s)
+                s.conn.is_unique()
+            None -> false
+
+    main()
+        var e = Ep(Slot(Conn(1), true), Some(Slot(Conn(2), true)), Some(Some(Slot(Conn(3), true))),
+                   Some(Deep(Slot(Conn(4), true), 0)), Has(Slot(Conn(5), true)), Some((Conn(6), 0)),
+                   Some(Via(Node(Leaf(7)))), Some(SyncSlot(Leaf(8))), buf(), None)
+
+        e.opts.push(Some(Slot(Conn(9), true)))
+        println(e.whole(), e.option(), e.nested(), e.deep_field(), e.payload(), e.tuple(),
+                e.through_ref(), e.synced(), e.element(), e.is_test(), e.at_name())
+        println(e.whole(), e.option(), e.element())
+
+        val other = e.one
+
+        println(e.option(), e.is_test(), e.at_name(), other.is_some())
+        println(e.keeps(), e.kept.is_some())
+    """
+
+@test("wsb_ is_unique through a field of a whole struct a pattern over a place bound: the place, Option, two deep, a payload, a tuple, an 'is' test, an '@' name, two fields deep, '&sync', an element; false at two holders; each Drop once")
+wsb_every_whole_binding_asks_the_place()
+    if !enm_ready() then return
+
+    wsb_check(wsb_types + wsb_cells,
+              "true true true true true true true true true true true\ntrue true true\n" +
+              "false false false true\nfalse true\n" +
+              "drop 1\ndrop 3\ndrop 4\ndrop 5\ndrop 6\ndrop 9\ndrop 2\n")
+end wsb_every_whole_binding_asks_the_place
+
+private const wsb_loops: string = raw"""
+    struct Ep
+        one: Option[Slot]
+        all: Buf[Slot]
+
+        looped(*self) -> int
+            var n = 0
+
+            for s in self.all
+                if s.conn.is_unique() then n += 1
+
+            n
+        end looped
+
+        walked(*self) -> int
+            var n = 0
+
+            while self.one is Some(s)
+                if s.conn.is_unique() then n += 1
+                self.one = None
+
+            n
+        end walked
+
+    main()
+        var e = Ep(Some(Slot(Conn(1), true)), buf())
+
+        e.all.push(Slot(Conn(2), true))
+        e.all.push(Slot(Conn(3), true))
+        println(e.looped(), e.walked())
+    """
+
+@test("wsb_ a 'while … is' walk over a place asks the place through a whole struct; a 'for' name holds a count of its own")
+wsb_loops_ask_as_their_bindings_hold()
+    if !enm_ready() then return
+
+    wsb_check(wsb_types + wsb_loops, "drop 1\n0 1\ndrop 2\ndrop 3\n")
+end wsb_loops_ask_as_their_bindings_hold
+
+private const wsb_watched: string = raw"""
+    struct Holder
+        one: Option[Slot]
+
+    clear(h: *Holder) = h.one = None
+
+    asked(h: *Holder, other: *Holder) -> bool = h.one match
+        Some(s) ->
+            clear(other)
+            s.conn.is_unique()
+        None -> false
+
+    main()
+        var a = Holder(Some(Slot(Conn(1), true)))
+        var b = Holder(Some(Slot(Conn(2), true)))
+
+        println(asked(&a, &b))
+    """
+
+private const wsb_lent: string = raw"""
+    asked(o: Option[Slot]) -> bool = o match
+        Some(s) -> s.conn.is_unique()
+        None -> false
+
+    main()
+        println(asked(Some(Slot(Conn(1), true))))
+    """
+
+@test("wsb_ through a whole struct: a call before the question that may write the place is refused; a name bound out of a parameter is refused naming the bound name")
+wsb_the_question_holds_the_place()
+    if !enm_ready() then return
+
+    wsb_refused(wsb_types + wsb_watched,
+                "'s' names what 'h.one' holds and is asked whether it is the only reference, so nothing " +
+                "before the question may write the place")
+    wsb_refused(wsb_types + wsb_lent,
+                "'s' was bound by a pattern over what the parameter 'o' holds, so it names what the " +
+                "parameter holds — lent")
+end wsb_the_question_holds_the_place

@@ -37,6 +37,18 @@ names_a_place(x: TExpr) -> bool = *x.kind match
     TIndex(r, _, _) -> names_a_place(r)
     _ -> false
 
+// The local `x` is read out of by value: `s` for `s`, `s.conn` and `s.inner.conn`, where each step
+// is a field of a struct or tuple the step before holds in its own storage. **A name a pattern over a
+// place bound names the whole of what it bound**, so `s.conn.is_unique()` is asked of the place as
+// `c.is_unique()` is under `Slot(c, _)`. A step through a reference or a pointer reaches storage the
+// name holds no share of, and answers `None`.
+held_root(x: TExpr) -> Option[string] = *x.kind match
+    TLoad(name, _) -> Some(name)
+    TField(r, _, _) -> underlying(texpr_type(r)) match
+        Struct(_) -> held_root(r)
+        _ -> None
+    _ -> None
+
 // Every name a pattern binds, with its type, nested patterns and `@` names included.
 pattern_bindings(p: TPattern, out: *Buf[(string, Type)]) -> unit = p match
     TBindPattern(name, ty) -> out.push((name, ty))
@@ -225,9 +237,9 @@ private scan_node(scan: &RegionScan, x: TExpr)
         scan.first = x.span.start
 
     *x.kind match
-        TIsUnique(value) -> *value.kind match
-            TLoad(name, _) -> if holds_string(scan.names, name) then scan.asks.push((name, x.span))
-            _ -> ()
+        TIsUnique(value) -> held_root(value) match
+            Some(name) -> if holds_string(scan.names, name) then scan.asks.push((name, x.span))
+            None -> ()
         TWhile(_, _, _, _) -> scan.loops.push(x.span)
         TDoWhile(_, _, _, _) -> scan.loops.push(x.span)
         TLoop(_, _) -> scan.loops.push(x.span)

@@ -490,6 +490,63 @@ bls_foreign_call_back()
 
     assert(hw.opaque == "a call through a closure" && hw.opaque_in == bls_key("back"), bls_says(hw))
 
+// The library's `Rendering` reaches the runtime buffer by `extern` (`interp.sysl`); those definitions are
+// the compiler's own, which write only the buffer and call nothing C can call. So rendering a string
+// writes no edge, even where a callback writes one, and in a library too, where every C call is opaque.
+private bls_renders() -> string = bls_head() + raw"""
+    extern "labs" c_labs(x: long) -> long
+
+    @export("bls_back")
+    back(n: &Node)
+        n.next = None
+
+    look(n: &Node) -> int = n.v
+
+    interp(n: &Node) -> usize = s"${n.v}!".len
+
+    formatted(n: &Node) -> usize = f"${n.v}%5d|${n.v}%x".len
+
+    hole_call(n: &Node) -> usize = s"<${look(n)}>".len
+
+    shown(n: &Node) -> usize = n.v.to_string().len
+
+    plain(n: &Node) -> long = c_labs(long(n.v))
+
+    """
+
+private bls_unwritten(u: *Untouched, name: string, build: string)
+    val w = bls_of(u, name)
+
+    assert(w.opaque == "" && w.keys.is_empty() && w.counts.is_empty(), s"$build $name: ${bls_says(w)}")
+
+@test("rendering a string writes no edge, beside a callback that writes one, and in a library")
+bls_rendering_writes_nothing()
+    if bls_no_library() then return
+
+    var p = bls_program(bls_renders())
+    var u = bls_summary(p)
+
+    for name in ["interp", "formatted", "hole_call", "shown"]
+        bls_unwritten(&u, name, "program")
+
+    // The C call beside them still writes what the callback does.
+    assert(bls_has(bls_of(&u, "plain"), "m.Node.next"), bls_says(bls_of(&u, "plain")))
+
+    // In a library a specifier's hole is still opaque, but for its trait object's table, not the buffer.
+    p.entry_point = false
+
+    var lib = bls_summary(p)
+
+    for name in ["interp", "hole_call", "shown"]
+        bls_unwritten(&lib, name, "library")
+
+    assert_eq(bls_of(&lib, "formatted").opaque, "a call through a trait object's table",
+              bls_says(bls_of(&lib, "formatted")))
+
+    assert_eq(bls_of(&lib, "plain").opaque, "a foreign call to 'm.c_labs' (a library cannot see what C calls)",
+              bls_says(bls_of(&lib, "plain")))
+end bls_rendering_writes_nothing
+
 // A program erasing a `Look` and doing `cut_with` to a `Cut` (`go(&a, n)` erases it too).
 private bls_tables(cut_with: string) -> string = bls_head() + s"""
     trait Step

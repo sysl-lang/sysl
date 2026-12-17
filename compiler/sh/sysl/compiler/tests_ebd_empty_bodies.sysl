@@ -1,0 +1,495 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.join
+
+// A function whose body does nothing once its `if const` arms are chosen is not called, and a program
+// nothing names it in does not define it (`empty_bodies.sysl`). The library's `placeholder_told`, empty
+// for every type that prints, was a call and a symbol per printed type at `-O0`.
+//
+// The axes: the build level (`-O0`, `-O2`); how the body comes to be empty (written so, an `if const`
+// choosing no arm, a `compile_warning`, only calls of other empty bodies); what may still need the
+// symbol (its address taken, a trait object's table, `@export`, `@noinline`, `@track_caller`, a
+// `.syslib` that defines it for its users); what the call's arguments do (effects in order, a counted
+// temporary let go of); one generic instantiated twice, empty for one instance only. Skipped: codegen
+// units (the definitions are settled before the module is split, so a unit sees the same list), and
+// bare metal (nothing here emits an instruction; it only leaves calls out).
+
+private ebd_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end ebd_ready
+
+private ebd_project(text: string) -> string
+    val root = make_temp_dir("sysl-ebd").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(root + "/package.hocon", "package {\n  name = \"probe\"\n}\n").unwrap()
+    write_text(root + "/main.sysl", text).unwrap()
+    root
+end ebd_project
+
+// The LLVM text of a one-file program at `level`, or what refused it.
+private ebd_ir(text: string, level: string) -> string
+    val root = ebd_project(text)
+    val out = emit_llvm_text(root, None, level) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end ebd_ir
+
+// What the program prints at `level` on the counted heap, with what it said on stderr after it -- a
+// count left over is said there.
+private ebd_run(text: string, level: string) -> string
+    val root = ebd_project(text)
+
+    force_alloc_counting(true)
+
+    val built = build_native_program(root, None, None, level, Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return s"did not build: ${failure_text(why)}"
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "could not be started"
+        Ok(o) -> if o.status.ok() then o.text + o.err.unwrap_or("") else s"exited badly: ${o.text}"
+end ebd_run
+
+// The program prints `want` at `-O0` and at `-O2`, with nothing left counted.
+private ebd_prints(text: string, want: string)
+    for level in ["0", "2"]
+        assert_eq(ebd_run(text, level), want, s"at -O$level")
+
+// The symbols the program's own `define` lines name, in order: not the runtime's `define private`
+// helpers, and not the standard module's `internal` copies.
+private ebd_defined(ir: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for line in lines_of(ir)
+        if line.starts_with("define") && !line.starts_with("define private") && !line.starts_with("define weak") &&
+           !(line.starts_with("define internal") && (line.contains(" @sysl$") || line.contains(" @\"sysl$") ||
+             line.contains(" @sysl.") || line.contains(" @\"sysl.")))
+            line.index_of("@") match
+                None -> ()
+                Some(at) ->
+                    val rest = line[(at + 1)..<line.bytes.len]
+                    val name = rest[0..<rest.index_of("(").unwrap_or(rest.bytes.len)]
+
+                    if name != "arc.reap" then out.push(name.copy())
+
+    out
+end ebd_defined
+
+// Exactly these definitions, in this order.
+private ebd_defines_exactly(ir: string, want: []const string)
+    var wanted: Buf[string] = buf()
+
+    for i in 0..<want.len
+        wanted.push(want[i])
+
+    assert_eq(join(ebd_defined(ir).view(), " "), join(wanted.view(), " "), ir)
+end ebd_defines_exactly
+
+// How many calls the text makes of `symbol`, as written in it (`@name` or `@"name"`).
+private ebd_calls(ir: string, symbol: string) -> int
+    var n = 0
+
+    for line in lines_of(ir)
+        if line.contains("call ") && (line.contains(s"@$symbol(") || line.contains(s"@\"$symbol\"(")) then n += 1
+
+    n
+end ebd_calls
+
+// -- the case it was made for ----------------------------------------------------------------------
+
+private val ebd_printing: string = raw"""
+    struct Point
+        x: int
+    impl Display for Point
+        display(self, out: *Writer, fmt: FormatSpec)
+            display_str("(", out, fmt)
+            self.x.display(out, fmt)
+            display_str(")", out, fmt)
+    println(Point(3))
+    println(7)
+    println("s", true, 2.5)
+    println(debug(4))
+    """
+
+@test("printing a type at -O0 makes no call and no definition of the placeholder check")
+ebd_printing_at_o0()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_printing, "0")
+
+    assert(!ir.contains("placeholder_told"), ir)
+    assert(ir.contains("define i32 @main("), ir)
+
+@test("and the program prints what it did, at -O0 and -O2")
+ebd_printing_prints()
+    if !ebd_ready() then return
+
+    ebd_prints(ebd_printing, "(3)\n7\ns true 2.5\n4\n")
+
+// -- how a body comes to do nothing ------------------------------------------------------------------
+
+private val ebd_written: string = raw"""
+    ebd_nop() = ()
+    ebd_block()
+        ()
+        ()
+    ebd_only_nops()
+        ebd_nop()
+        ebd_block()
+    ebd_nop()
+    ebd_block()
+    ebd_only_nops()
+    println("ran")
+    """
+
+@test("a body written empty, a block of nothing, and one that only calls those are neither called nor defined")
+ebd_written_empty()
+    if !ebd_ready() then return
+
+    for level in ["0", "2"]
+        ebd_defines_exactly(ebd_ir(ebd_written, level), ["main"])
+
+    ebd_prints(ebd_written, "ran\n")
+
+private val ebd_generic: string = raw"""
+    ebd_say[const Loud: bool](n: int)
+        if const Loud
+            println(n)
+    ebd_say[true](5)
+    ebd_say[false](6)
+    println("done")
+    """
+
+@test("a generic empty for one instance only: that instance is not called, the other is")
+ebd_generic_one_instance()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_generic, "0")
+
+    // An instance at a `const` argument is named by it: `c1` for `true`, `c0` for `false`.
+    ebd_defines_exactly(ir, ["ebd_say.c1", "main"])
+    assert_eq(ebd_calls(ir, "ebd_say.c1"), 1, ir)
+    assert(!ir.contains("ebd_say.c0"), ir)
+    ebd_prints(ebd_generic, "5\ndone\n")
+
+private val ebd_warned: string = raw"""
+    ebd_told[T](x: T)
+        if const T::Name == "bool"
+            compile_warning("a bool told", at = x)
+    ebd_told(true)
+    ebd_told(1)
+    println("told")
+    """
+
+@test("a body that only warns while compiling warns, and is not called")
+ebd_warning_only()
+    if !ebd_ready() then return
+
+    for level in ["0", "2"]
+        ebd_defines_exactly(ebd_ir(ebd_warned, level), ["main"])
+
+    ebd_prints(ebd_warned, "told\n")
+
+// -- what still needs the symbol ---------------------------------------------------------------------
+
+// A function the program's own file declares is defined under its name and the package's
+// (`ebd_quiet$$sysl`) -- the one name of each the text holds.
+private ebd_symbol(ir: string, stem: string) -> string
+    for name in ebd_defined(ir)
+        if name.starts_with(stem + "$$") then return name.copy()
+
+    ""
+end ebd_symbol
+
+private val ebd_addressed: string = raw"""
+    ebd_quiet() = ()
+    val a = &ebd_quiet
+    val b = &ebd_quiet
+    ebd_quiet()
+    println(a == b)
+    """
+
+@test("an empty function whose address is taken is defined, and its direct call is made")
+ebd_address_taken()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_addressed, "0")
+    val quiet = ebd_symbol(ir, "ebd_quiet")
+
+    assert(quiet != "", ir)
+    assert_eq(ebd_calls(ir, quiet), 1, ir)
+    ebd_prints(ebd_addressed, "true\n")
+
+// Passed where a callable is wanted, the function is wrapped in a closure, which is what holds its
+// address; the closure's call of it is a direct call like any other, and so is left out with the body.
+private val ebd_wrapped: string = raw"""
+    ebd_quiet() = ()
+    ebd_twice(f: &Fn() -> unit)
+        f()
+        f()
+    ebd_twice(ebd_quiet)
+    println("ran")
+    """
+
+@test("an empty function handed over as a callable is left out of the closure that wraps it")
+ebd_wrapped_in_a_closure()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_wrapped, "0")
+
+    assert(!ir.contains("ebd_quiet"), ir)
+    assert(ir.contains("define internal void @$closure0.call(ptr %self.param) {"), ir)
+    ebd_prints(ebd_wrapped, "ran\n")
+
+private val ebd_table: string = raw"""
+    trait Hush
+        hush(self)
+    struct Cat
+        n: int
+    impl Hush for Cat
+        hush(self) = ()
+    ebd_through(h: &Hush) = h.hush()
+    val c = Cat(1)
+    c.hush()
+    ebd_through(c)
+    println("hushed")
+    """
+
+@test("an empty method a trait object's table reaches is reached through its defined self form")
+ebd_through_a_table()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_table, "0")
+
+    // The table's slot holds the method's `self` form, which is defined, and whose call of the method
+    // is a direct call of an empty body: so the method itself is neither called nor defined.
+    assert(ir.contains("[ptr @Cat.hush.self, "), ir)
+    assert(ir.contains("define internal void @Cat.hush.self(ptr %self.object) {"), ir)
+    assert(!holds_string(ebd_defined(ir), "Cat.hush"), ir)
+    assert_eq(ebd_calls(ir, "Cat.hush"), 0, ir)
+    ebd_prints(ebd_table, "hushed\n")
+
+private val ebd_marked: string = raw"""
+    @export("ebd_exported")
+    ebd_exp() = ()
+    @noinline
+    ebd_kept() = ()
+    @track_caller
+    ebd_tracked() = ()
+    ebd_exp()
+    ebd_kept()
+    ebd_tracked()
+    println("ran")
+    """
+
+@test("an exported, a @noinline and a @track_caller empty function are each defined and called")
+ebd_marked_functions()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_marked, "0")
+
+    // The exported symbol is a thunk calling the body, so the body is called twice: by it and by main.
+    assert(holds_string(ebd_defined(ir), "ebd_exported"), ir)
+    assert_eq(ebd_calls(ir, "ebd_exp$$sysl"), 2, ir)
+    assert_eq(ebd_calls(ir, "ebd_kept$$sysl"), 1, ir)
+    assert_eq(ebd_calls(ir, "ebd_tracked$$sysl"), 1, ir)
+    ebd_defines_exactly(ir, ["ebd_exp$$sysl", "ebd_kept$$sysl", "ebd_tracked$$sysl", "ebd_exported", "main"])
+
+    ebd_prints(ebd_marked, "ran\n")
+
+// -- what the call's arguments do --------------------------------------------------------------------
+
+private val ebd_effects: string = raw"""
+    ebd_nothing(a: int, b: string, c: int) = ()
+    ebd_side(n: int) -> int
+        println(s"side $n")
+        n
+    ebd_nothing(ebd_side(1), s"made ${ebd_side(2)}", 3)
+    println("end")
+    """
+
+@test("an empty function's arguments are still evaluated, in order, and a counted temporary is let go of")
+ebd_argument_effects()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_effects, "0")
+
+    assert(!holds_string(ebd_defined(ir), "ebd_nothing"), ir)
+    assert_eq(ebd_calls(ir, "ebd_side$$sysl"), 2, ir)
+    ebd_prints(ebd_effects, "side 1\nside 2\nend\n")
+
+private val ebd_effectful: string = raw"""
+    ebd_loud(n: int)
+        println(n)
+    ebd_loud(9)
+    """
+
+@test("a body with a call that does something is called")
+ebd_body_with_an_effect()
+    if !ebd_ready() then return
+
+    val ir = ebd_ir(ebd_effectful, "0")
+
+    assert_eq(ebd_calls(ir, "ebd_loud$$sysl"), 1, ir)
+    ebd_prints(ebd_effectful, "9\n")
+
+// -- across a package's half ------------------------------------------------------------------------
+
+private ebd_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private ebd_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end ebd_write
+
+private ebd_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end ebd_cli
+
+@test("a package's .syslib with public and module-private empty bodies links and runs a program using them")
+ebd_across_a_syslib()
+    if !ebd_ready() then return
+
+    val ws = ebd_temp("sysl-ebd-ws")
+
+    ebd_write(ws, "sysl.hocon", "package { name = \"lib\", version = \"0.1.0\" }\nworkspace = [\"app\"]\n")
+    ebd_write(ws, "lib/lib.sysl", "module lib\n\npub_nop(n: int) = ()\n\nuses_it(n: int) -> int\n    pub_nop(n)\n\n" +
+              "    n + 1\n\ntold[const Loud: bool](n: int)\n    if const Loud\n        println(n)\n\n" +
+              "private[lib] hidden(n: int) = ()\n\nshout[T](x: T)\n    hidden(1)\n    println(x)\n")
+    ebd_write(ws, "app/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n" +
+              "dependencies { lib { workspace = true } }\n")
+    ebd_write(ws, "app/main.sysl", "import lib.*\n\npub_nop(1)\nprintln(uses_it(2))\ntold[false](3)\ntold[true](4)\nshout(5)\n")
+
+    for level in ["-O0", "-O2"]
+        val got = ebd_cli(["sysl", "build-lib", level, ws])
+
+        assert_eq(got.0, Fine, got.1)
+        assert_eq(got.1, s"checked $ws")
+
+    for level in ["0", "2"]
+        val out_dir = ebd_temp("sysl-ebd-exe")
+        val said = build_native_program(s"$ws/app", None, None, level, Some(s"$out_dir/program")) match
+            Err(why) -> s"refused: ${failure_text(why)}"
+            Ok(made) ->
+                capture(made, [], "", [], true) match
+                    Err(_) -> "could not be started"
+                    Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+        remove_dir_all(out_dir).unwrap_or(())
+        assert_eq(said, "3\n4\n5\n", s"at -O$level")
+
+    remove_dir_all(ws).unwrap_or(())
+end ebd_across_a_syslib
+
+// A library whose empty bodies are each nameable from a different distance: from anywhere, from its own
+// modules, from its own file; and a public generic reaching a module-private one.
+private val ebd_half_library: string = raw"""
+    module demo
+
+    pub_nop(n: int) = ()
+
+    private[demo] hidden_nop(n: int) = ()
+
+    private file_nop(n: int) = ()
+
+    uses_all(n: int) -> int
+        pub_nop(n)
+        hidden_nop(n)
+        file_nop(n)
+        n + 1
+
+    told[T](x: T)
+        hidden_told(x)
+        println("told")
+
+    private[demo] hidden_told[T](x: T)
+        if const T::Name == "bool"
+            compile_warning("a bool told", at = x)
+
+    told_int(n: int) = told(n)
+    """
+
+@test("a package half defines and advertises its public empty body, and neither of its private ones")
+ebd_half_keeps_only_the_public()
+    if !lbr_ready() then return
+
+    val root = lfa_root("demo", ebd_half_library)
+    val half = lfa_half_here(root, [])
+
+    assert(holds_string(half.advertised, "demo$pub_nop"), half.text)
+    assert(holds_string(half.advertised, "demo$uses_all"), half.text)
+    assert(holds_string(sta_defines(half.text), "demo$pub_nop"), half.text)
+    assert(!half.text.contains("hidden_nop"), half.text)
+    assert(!half.text.contains("file_nop"), half.text)
+    assert(!half.text.contains("hidden_told"), half.text)
+    assert_eq(ebd_calls(half.text, "demo$pub_nop"), 0, half.text)
+
+    for name in half.advertised
+        assert(!name.contains("hidden") && !name.contains("file_nop"), name)
+
+    lbr_drop([root])
+end ebd_half_keeps_only_the_public
+
+@test("a program against that half calls none of them, declares none, and builds its own generic instance")
+ebd_program_against_the_half()
+    if !lbr_ready() then return
+
+    val root = lfa_root("demo", ebd_half_library)
+    val ir = lfa_against("demo.pub_nop(1)\nprintln(demo.uses_all(2))\ndemo.told(true)\n", [root],
+                         lfa_half_here(root, []).advertised)
+
+    assert(!ir.contains("pub_nop"), ir)
+    assert(!ir.contains("hidden_told"), ir)
+    assert(holds_string(sta_declares(ir), "demo$uses_all"), ir)
+    assert(holds_string(sta_defines(ir), "demo$told.bool"), ir)
+    lbr_drop([root])
+end ebd_program_against_the_half
+
+// -- `sysl doc` ---------------------------------------------------------------------------------------
+
+@test("sysl doc still documents an empty public function")
+ebd_doc_unaffected()
+    if !ebd_ready() then return
+
+    val ws = ebd_temp("sysl-ebd-doc")
+    val out = ebd_temp("sysl-ebd-doc-out")
+
+    ebd_write(ws, "sysl.hocon", "package { name = \"quiet\", version = \"0.1.0\" }\n")
+    ebd_write(ws, "quiet/quiet.sysl", "module quiet\n\n/** Does nothing, on purpose. */\nhush(n: int) = ()\n")
+
+    val got = ebd_cli(["sysl", "doc", ws, "-o", out])
+
+    assert_eq(got.0, Fine, got.1)
+    assert(read_text(s"$out/quiet.md").unwrap_or("").contains("Does nothing, on purpose."), got.1)
+    remove_dir_all(ws).unwrap_or(())
+    remove_dir_all(out).unwrap_or(())
+end ebd_doc_unaffected
