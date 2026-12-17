@@ -13,6 +13,18 @@ import sysl.buf.{Buf, buf}
 // check reads them as scaffolding. What tells the two kinds of scaffolding apart is the scope's
 // `Scaffold`: lifted declarations answer to their module's clause less the allocator, as a `@test`
 // written beside what it tests does, where a `@tests` file states its own.
+//
+// **The lifted file sees its file's imports**, in a signature and in a body, as every other
+// declaration in the file does: it carries a copy of each top-level `import`, ahead of the marked
+// declarations. A copy refused is refused at the file's own span with the file's own words, so the
+// refusal is reported once.
+//
+// **A `@test_only` import is the lifted file's alone**: there it is an ordinary top-level import,
+// and the shipping file never sees it. So a file that writes one has its `@test` functions and hooks
+// lifted too, since they are test code and the import is theirs as much as the marked declarations'.
+// Every other build drops it with the tests and never resolves it; the shipping file's `withheld`
+// list, kept by every build, is what names it when shipping code uses what it brings
+// (`withheld_refusal`).
 
 // The units, each followed by its `@test_only` declarations as a lifted file where it has any.
 lift_test_only(units: Buf[Program]) -> Buf[Program]
@@ -21,13 +33,22 @@ lift_test_only(units: Buf[Program]) -> Buf[Program]
     for unit in units
         var kept: Buf[Stmt] = buf()
         var marked: Buf[Stmt] = buf()
+        var imports: Buf[Stmt] = buf()
+        val withholds = !unit.withheld.is_empty()
 
         for s in unit.body
             *s.kind match
-                TestOnlyDecl(inner) -> marked.push(Stmt(s.span, inner.kind))
+                TestOnlyDecl(inner) -> *inner.kind match
+                    ImportDecl(_) -> imports.push(Stmt(s.span, inner.kind))
+                    _ -> marked.push(Stmt(s.span, inner.kind))
+                ImportDecl(_) ->
+                    imports.push(s)
+                    kept.push(s)
+                FuncDecl(d) ->
+                    if withholds && (d.test.is_some() || d.hook.is_some()) then marked.push(s) else kept.push(s)
                 _ -> kept.push(s)
 
-        if marked.is_empty()
+        if marked.is_empty() && !withholds
             out.push(unit)
             continue
         end if
@@ -41,14 +62,52 @@ lift_test_only(units: Buf[Program]) -> Buf[Program]
         // the module rather than as a `@tests` file's own; its links are the file's, linked once.
         var lifted = unit
 
-        lifted.body = marked
+        for s in marked
+            imports.push(s)
+
+        lifted.body = imports
         lifted.test_only = true
         lifted.lifted = true
         lifted.capabilities = buf()
         lifted.links = buf()
         lifted.includes = buf()
         lifted.docs = buf()
+        lifted.withheld = buf()
         out.push(lifted)
 
     out
 end lift_test_only
+
+// The imports a file's body marks `@test_only`, as written.
+test_only_imports(body: Buf[Stmt]) -> Buf[ImportDecl]
+    var out: Buf[ImportDecl] = buf()
+
+    for s in body
+        *s.kind match
+            TestOnlyDecl(inner) -> *inner.kind match
+                ImportDecl(d) -> out.push(d)
+                _ -> ()
+            _ -> ()
+
+    out
+end test_only_imports
+
+// The name each `@test_only` import of a file binds there, beside the import as written:
+// `a.b.{c, d as e}` binds `c` and `e`, `a.b` binds `b`, `a.b as c` binds `c`. A wildcard is never
+// marked so (`test_only_decl`), so every name is known without resolving anything.
+withheld_names(imports: Buf[ImportDecl]) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    for d in imports
+        val path = joined(d.path, ".")
+
+        if d.selectors.is_empty()
+            out.push((import_bound(d), path))
+            continue
+        end if
+
+        for s in d.selectors
+            out.push((s.alias.unwrap_or(s.name), path))
+
+    out
+end withheld_names

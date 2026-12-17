@@ -75,6 +75,11 @@ struct Imports
     // and of the file's last, so a block's wildcard is asked before a name the file imported by name.
     levels: Buf[(usize, usize, usize)]
 
+    // **What the file's `@test_only` imports would bind, which binds nothing here** -- each name with
+    // the path it was imported from (`withheld_names`). Asked only once a name has been found to
+    // stand for nothing, to say where it would have come from (`withheld_refusal`).
+    withheld: Buf[(string, string)]
+
     is_empty(self) -> bool =
         self.names.is_empty() && self.modules.is_empty() && self.wildcards.is_empty()
 
@@ -94,7 +99,7 @@ struct Imports
         names.extend(self.names.view()[from.0..<to.0])
         modules.extend(self.modules.view()[from.1..<to.1])
         wildcards.extend(self.wildcards.view()[from.2..<to.2])
-        Imports(names, modules, wildcards, buf())
+        Imports(names, modules, wildcards, buf(), buf())
     end level
 
     // Where the k-th level counted from the file's begins, the one past the innermost ending the lists.
@@ -128,7 +133,7 @@ private lookup_pair(pairs: Buf[(string, string)], name: string) -> Option[string
 end lookup_pair
 
 // Nothing imported.
-no_imports() -> Imports = Imports(buf(), buf(), buf(), buf())
+no_imports() -> Imports = Imports(buf(), buf(), buf(), buf(), buf())
 
 // The terms one file's declarations are read in: the module they contribute to, what the file
 // imported, and the file itself -- which is what `private` is measured against, since **`private` is
@@ -1314,7 +1319,8 @@ struct Analysis
     bound_fault(*self, scope: Scope, span: Span, message: string)
         if self.poison.is_some() then return
 
-        val d = placed_error(scope.src, span, names_shown(self.tables, scope, bodies_shown(self.tables, message)))
+        val said = withheld_refusal(scope, message)
+        val d = placed_error(scope.src, span, names_shown(self.tables, scope, bodies_shown(self.tables, said)))
 
         if !already_said(self.kept, d) && !already_said(self.found, d) then self.kept.push(d)
     end bound_fault
@@ -1336,7 +1342,8 @@ struct Analysis
     // recorded, and so is anything after it, because a trial reading counts complaints to learn
     // whether it failed -- but `close_region` takes back everything the region said after it.
     fault(*self, scope: Scope, span: Span, message: string)
-        val d = placed_error(scope.src, span, names_shown(self.tables, scope, bodies_shown(self.tables, message)))
+        val said = withheld_refusal(scope, message)
+        val d = placed_error(scope.src, span, names_shown(self.tables, scope, bodies_shown(self.tables, said)))
         val before = self.found.len()
 
         if !already_said(self.found, d) then self.found.push(d)
@@ -1667,7 +1674,41 @@ analysis_producing(t: Target, producing: Buf[string]) -> &Analysis =
 // Whether a complaint says that a name stands for nothing.
 private names_nothing(message: string) -> bool =
     message.starts_with("undefined name '") || message.starts_with("undefined function '") ||
-        message.starts_with("unknown type '")
+        message.starts_with("unknown type '") || message.contains(WithheldSaid)
+
+// What every complaint `withheld_refusal` makes says, after the name.
+private val WithheldSaid: string = "' comes from a '@test_only' import of '"
+
+// A complaint that a name stands for nothing, said instead as where the name would have come from
+// where a `@test_only` import of the file binds it: **the import is the tests', so the shipping code
+// that used it is told so in every build** -- a test build, where the import reaches only the lifted
+// file, and every other, which never reads it. The name is matched by its first part with the file's
+// own module taken off, so `Thing`, `devdep.Thing` and the `m.devdep` an undefined name is said as are
+// each matched. Anything else, unchanged.
+private withheld_refusal(scope: Scope, message: string) -> string
+    if scope.imports.withheld.is_empty() || !names_nothing(message) then return message
+
+    val open = message.index_of("'")
+    val close = message[open.unwrap() + 1..<message.bytes.len].index_of("'")
+
+    if close.is_none() then return message
+
+    val quoted = message[open.unwrap() + 1..<open.unwrap() + 1 + close.unwrap()]
+    val own = scope.module_name + "."
+    val name = if scope.module_name != "" && quoted.starts_with(own) then quoted[own.bytes.len..<quoted.bytes.len] else quoted
+    val head = name.index_of(".") match
+        Some(at) -> name[0..<at]
+        None -> name
+
+    for w in scope.imports.withheld
+        if w.0 == head then
+            return s"'$name$WithheldSaid${w.1}' — only 'sysl test' reads " +
+                   "that import, and only a '@test' function, a test hook or a '@test_only' declaration " +
+                   "sees what it brings in. This declaration ships, so it may not use it: import " +
+                   "it without '@test_only' if the shipping code needs it"
+
+    message
+end withheld_refusal
 
 // -- how far a declaration reaches ---------------------------------------------------------------
 
