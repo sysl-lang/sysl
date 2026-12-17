@@ -774,3 +774,153 @@ tlo_a_trait_through_a_library()
         Err(_) -> assert(false, "the program that was built could not be run")
         Ok(out) -> assert_eq(out.text, "50 3 trap\n")
 end tlo_a_trait_through_a_library
+
+// -- a value inside a type taken from another file, and a root-module key ------------------------------
+//
+// A length or a value argument a taken type holds is read in the trait's file, as its types are: a
+// constant there, whatever the block's file declares of the name -- a different `const`, a module
+// `val`, or nothing. Cells: a bare length, a struct's value argument (which the parser reads as a
+// name), arithmetic over the trait's constants, and a length that is the member's own value
+// parameter, which stays one. A key of the root module is a bare name another root file may declare
+// file-private as something else, so it is spelled as a key; the same shape in a named module is the
+// control. Skipped: a length mixing the member's own parameter with a constant (`[K + W]T`), which a
+// call cannot solve and the declaration refuses; a vector's lanes, read by the same fold as a length.
+
+private val tlo_counted = raw"""
+    module shapes
+
+    const N: usize = 3
+    const W: usize = 2
+
+    struct Ring[T, const M: usize]
+        v: [M]T
+
+    trait Pen
+        sum[T](self, xs: [N]T, f: (T, int) -> int) -> int
+        ring[T](self, r: Ring[T, N], f: T -> int) -> int
+        wide[T](self, xs: [W * 2 - 1]T, f: T -> int) -> int
+        own[T, const K: usize](self, xs: [K]T, f: T -> int) -> int
+
+    make() -> [N]int = [1, 2, 3]
+    ringed() -> Ring[int, N] = Ring([4, 5, 6])
+    """
+
+private val tlo_counted_block = raw"""
+    struct A
+        k: int
+
+    impl Pen for A
+        sum(xs, f) =
+            var acc = 0
+            for x in xs
+                acc = f(x, acc)
+            acc
+        ring(r, f) = f(r.v[2])
+        wide(xs, f) = f(xs[2])
+        own(xs, f) = f(xs[xs.len - 1])
+
+    val a = A(0)
+    println(a.sum(make(), (x, n) -> n + x), a.ring(ringed(), x -> x * 10), a.wide(make(), x -> x + 7),
+            a.own([4, 5], x -> x + 1))
+    """
+
+@test("a length and a value argument naming the trait's constant are its, a different const of the name notwithstanding")
+tlo_a_constant_same_named_const()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, make, ringed}\n\nconst N: usize = 2\nconst W: usize = 7\n\n" +
+               tlo_counted_block + "println(N, W)\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_counted), ("main.sysl", main)]), "6 60 10 6\n2 7\n")
+
+@test("a length and a value argument naming the trait's constant are its, a module val of the name notwithstanding")
+tlo_a_constant_same_named_val()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, make, ringed}\n\nval N: usize = 5\nval W: usize = 9\n\n" +
+               tlo_counted_block + "println(N, W)\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_counted), ("main.sysl", main)]), "6 60 10 6\n5 9\n")
+
+@test("a length and a value argument naming the trait's constant are its in a block's file that names none")
+tlo_a_constant_no_such_name()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, make, ringed}\n\n" + tlo_counted_block
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_counted), ("main.sysl", main)]), "6 60 10 6\n")
+
+@test("a root-module type is the trait's in a root file declaring a file-private type of its name")
+tlo_a_root_key_shadowed()
+    if !tlo_can_run() then return
+
+    val pen = raw"""
+        struct Pt
+            x: int
+            y: int
+
+        trait Mark
+            weight(self) -> int
+
+        impl Mark for Pt
+            weight(self) = self.x * 100
+
+        trait Pen
+            over[T](self, p: Pt, f: Pt -> T) -> T
+            heavy[M: Mark](self, m: M, f: (M, Pt) -> int) -> int
+
+        make(x: int) -> Pt = Pt(x, x + 1)
+        """
+    val main = raw"""
+        private struct Pt
+            name: string
+
+        private trait Mark
+            weight(self) -> string
+
+        struct A
+            k: int
+
+        impl Pen for A
+            over(p, f) = f(p)
+            heavy(m, f) = f(m, make(1)) + m.weight()
+
+        val a = A(0)
+        println(a.over(make(3), p -> p.x + p.y), a.heavy(make(2), (m, p) -> m.y + p.y), Pt("trap").name)
+        """
+
+    assert_eq(tlo_files_ran([("pen.sysl", pen), ("main.sysl", main)]), "7 205 trap\n")
+
+@test("a named module's type is the trait's in a sibling file declaring a file-private type of its name")
+tlo_a_module_key_shadowed()
+    if !tlo_can_run() then return
+
+    val pen = raw"""
+        module shapes
+
+        struct Pt
+            x: int
+            y: int
+
+        trait Pen
+            over[T](self, p: Pt, f: Pt -> T) -> T
+
+        make(x: int) -> Pt = Pt(x, x + 1)
+        """
+    val block = raw"""
+        module shapes
+
+        private struct Pt
+            name: string
+
+        struct A
+            k: int
+
+        impl Pen for A
+            over(p, f) = f(p)
+
+        run() = println(A(0).over(make(3), p -> p.x + p.y), Pt("trap").name)
+        """
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", pen), ("shapes/b.sysl", block),
+                             ("main.sysl", "import shapes.run\n\nrun()\n")]), "7 trap\n")

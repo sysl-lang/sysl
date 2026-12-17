@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{cmp, negate, to_string, zero as big_zero}
 import sysl.text.{str_builder, StrBuilder}
 
 // Whether an `impl` block supplies what the trait declared, and what it inherits by not writing one.
@@ -77,7 +78,7 @@ end check_conformance
 // **What is taken as the trait wrote it is read where the trait wrote it**: every type it names is
 // spelled by its key (`trait_keyed`), so a name only the trait's file imports, or one private to the
 // trait's module, still means that type in the block's file, and a type of the same spelling there
-// is not the one it reaches.
+// is not the one it reaches; a constant a length or a value argument names is folded there.
 taken_from_trait(a: &Analysis, trait_scope: Scope, tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
     var out: Buf[MethodDecl] = buf()
 
@@ -151,18 +152,22 @@ end trait_own_names
 
 // **A type taken from a trait's member, with every type it names spelled by its key** as the trait's
 // file resolves the name. A key is its own answer wherever it is resolved (`type_key_of`), so the
-// block's file reads the trait's types whatever it imports or declares. A parameter's name, a name
-// the trait's file does not resolve, and a value argument are left as written.
+// block's file reads the trait's types whatever it imports or declares. A parameter's name and a name
+// the trait's file does not resolve are left as written; a value inside the type is `keyed_value`'s.
 private trait_keyed(a: &Analysis, scope: Scope, t: TypeRef, own: Buf[string]) -> TypeRef = *t.kind match
-    NamedType(n, args) -> type_ref(t.span, NamedType(keyed_name(a, scope, n, own), keyed_refs(a, scope, args, own)))
-    ValueArgType(_) | PackType(_) | InferredResult(_) -> t
+    NamedType(n, args) -> type_ref(t.span, NamedType(keyed_name(a, scope, n, own), keyed_args(a, scope, args, own)))
+    ValueArgType(value) -> type_ref(t.span, ValueArgType(keyed_value(a, scope, value, own)))
+    PackType(_) | InferredResult(_) -> t
     PtrType(inner, read_only, non_null, sync) ->
         type_ref(t.span, PtrType(trait_keyed(a, scope, inner, own), read_only, non_null, sync))
     RefType(inner, sync, kind) -> type_ref(t.span, RefType(trait_keyed(a, scope, inner, own), sync, kind))
     WeakType(inner) -> type_ref(t.span, WeakType(trait_keyed(a, scope, inner, own)))
     ArrayType(length, elem, read_only) ->
-        type_ref(t.span, ArrayType(length, trait_keyed(a, scope, elem, own), read_only))
-    VectorType(lanes, elem) -> type_ref(t.span, VectorType(lanes, trait_keyed(a, scope, elem, own)))
+        val n = if length.is_some() then Some(keyed_value(a, scope, length.unwrap(), own)) else None
+
+        type_ref(t.span, ArrayType(n, trait_keyed(a, scope, elem, own), read_only))
+    VectorType(lanes, elem) ->
+        type_ref(t.span, VectorType(keyed_value(a, scope, lanes, own), trait_keyed(a, scope, elem, own)))
     VolatileType(inner) -> type_ref(t.span, VolatileType(trait_keyed(a, scope, inner, own)))
     TupleType(parts, results) -> type_ref(t.span, TupleType(keyed_refs(a, scope, parts, own), results))
     FnType(params, ret, bare) ->
@@ -180,7 +185,86 @@ private trait_keyed(a: &Analysis, scope: Scope, t: TypeRef, own: Buf[string]) ->
 private keyed_name(a: &Analysis, scope: Scope, name: string, own: Buf[string]) -> string
     if own.contains(name) then return name
 
-    lookup_type_key(a, scope, name).unwrap_or(name)
+    lookup_type_key(a, scope, name).map(k -> spelled_as_key(k)).unwrap_or(name)
+
+// **A value inside a taken type -- a length, a value argument, a vector's lanes -- is read where the
+// trait wrote it too.** A part naming none of the member's own parameters is folded in the trait's
+// file and written as the literal it comes to, so neither a constant only that file sees nor one of
+// the same name in the block's file can change it. A part naming one is kept, to be read for each
+// instantiation, with each part beside it folded the same way and each type inside it keyed.
+private keyed_value(a: &Analysis, scope: Scope, e: Expr, own: Buf[string]) -> Expr
+    if !expr_mentions(e, own) then return folded_literal(a, scope, e).unwrap_or(e)
+
+    *e.kind match
+        Unary(op, operand) -> expr(e.span, Unary(op, keyed_value(a, scope, operand, own)))
+        Binary(op, l, r) -> expr(e.span, Binary(op, keyed_value(a, scope, l, own), keyed_value(a, scope, r, own)))
+        Compare(operands, ops) -> expr(e.span, Compare(keyed_values(a, scope, operands, own), ops))
+        Call(callee, args) -> expr(e.span, Call(callee, keyed_values(a, scope, args, own)))
+        LayoutOf(op, typ) -> expr(e.span, LayoutOf(op, trait_keyed(a, scope, typ, own)))
+        OffsetOf(typ, field) -> expr(e.span, OffsetOf(trait_keyed(a, scope, typ, own), field))
+        TypeArg(typ) -> expr(e.span, TypeArg(trait_keyed(a, scope, typ, own)))
+        _ -> e
+end keyed_value
+
+// A type's arguments, taken. **An argument written as a bare name is a value where the trait's file
+// reads it as a constant** (`Ring[T, N]`): the parser cannot tell the two apart, so a name that is
+// not the member's own and no type in the trait's file is folded there like any value.
+private keyed_args(a: &Analysis, scope: Scope, args: Buf[TypeRef], own: Buf[string]) -> Buf[TypeRef]
+    var out: Buf[TypeRef] = buf()
+
+    for t in args
+        val value = *t.kind match
+            NamedType(n, inner) ->
+                if inner.is_empty() && !own.contains(n) && lookup_type_key(a, scope, n).is_none() then
+                    folded_literal(a, scope, name_expr_of(t.span, n))
+                else None
+            _ -> None
+
+        out.push(if value.is_some() then type_ref(t.span, ValueArgType(value.unwrap()))
+                 else trait_keyed(a, scope, t, own))
+
+    out
+end keyed_args
+
+// A name written in a type's place, `N` or `m.N`, as the expression that names a value.
+private name_expr_of(span: Span, name: string) -> Expr
+    val cut = name.last_index_of(".")
+
+    if cut.is_none() then return expr(span, Ident(name))
+
+    expr(span, Field(name_expr_of(span, name[0..<cut.unwrap()]), name[cut.unwrap() + 1..<name.bytes.len], span))
+end name_expr_of
+
+private keyed_values(a: &Analysis, scope: Scope, es: Buf[Expr], own: Buf[string]) -> Buf[Expr]
+    var out: Buf[Expr] = buf()
+
+    for e in es
+        out.push(keyed_value(a, scope, e, own))
+
+    out
+end keyed_values
+
+// The literal a value comes to in the trait's file, where it folds to a number, a `bool`, a `char` or
+// a string; asked without leaving a complaint, since a value that does not fold is kept as written.
+private folded_literal(a: &Analysis, scope: Scope, e: Expr) -> Option[Expr]
+    *e.kind match
+        IntLit(_, _, _) | BoolLit(_) | CharLit(_) | StrLit(_) -> return None
+        _ -> ()
+
+    val mark = a.complaints()
+    val folded = const_fold(analyzer_for(a, scope), e)
+
+    a.restore_complaints(mark)
+
+    folded match
+        Some(ConstInt(n)) ->
+            if cmp(n, big_zero()) >= 0 then Some(expr(e.span, IntLit(to_string(n), 10, "")))
+            else Some(expr(e.span, Unary("-", expr(e.span, IntLit(to_string(negate(n)), 10, "")))))
+        Some(ConstBool(v)) -> Some(expr(e.span, BoolLit(v)))
+        Some(ConstChar(c)) -> Some(expr(e.span, CharLit(c)))
+        Some(ConstStr(s)) -> Some(expr(e.span, StrLit(s)))
+        _ -> None
+end folded_literal
 
 private keyed_refs(a: &Analysis, scope: Scope, ts: Buf[TypeRef], own: Buf[string]) -> Buf[TypeRef]
     var out: Buf[TypeRef] = buf()
