@@ -5593,6 +5593,11 @@ true
 false true
 ```
 
+A name bound to a whole struct, tuple or payload names what the place holds too, so a reference reached
+from it by fields asks the place: `Some(s) -> s.conn.is_unique()` answers as `Some(Slot(c, _)) ->
+c.is_unique()` does. A step through a reference (`s.node.leaf`) reaches an object the place holds no
+share of, and is asked as any other.
+
 A pattern over a value in no place — a call's answer, a value built for the match — binds names that
 hold counts of their own, as before.
 
