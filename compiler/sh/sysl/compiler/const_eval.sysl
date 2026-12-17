@@ -1101,9 +1101,14 @@ private enum EvStopKind
 end EvStopKind
 
 // One call being run.
+//
+// `entry` and `args` are the function and the values it was handed, kept so a diagnostic can show the
+// call (`frame_shown`). They are rendered only when one is written: rendering them on every call
+// walked every argument whole, so a loop pushing into a buffer re-rendered the buffer on every push.
 private struct EvFrame
     func: string
-    shown: string
+    entry: Option[&TFunc]
+    args: Buf[Const]
     call: Span
     caller: Scope
     home: Scope
@@ -1139,7 +1144,7 @@ private evaluate(a: &Analysis, base: Scope, subject: string, t: TExpr, no_fuse: 
 
     // The expression itself is read in a frame of its own, which names no call: what it binds -- a
     // pattern in a `match` -- lands there.
-    r.frames.push(EvFrame("", "", t.span, base, base, map(), buf(), None, map(), no_fuse))
+    r.frames.push(EvFrame("", None, buf(), t.span, base, base, map(), buf(), None, map(), no_fuse))
 
     val f = eval(r, t)
 
@@ -1197,7 +1202,7 @@ private stack_text(r: &EvRun) -> string
             val f = r.frames[i]
 
             out = out + (if out == "" then " — inside" else "; inside") +
-                  s" '${f.shown}', called at ${place_text(f.caller, f.call)}"
+                  s" '${frame_shown(r.a, f)}', called at ${place_text(f.caller, f.call)}"
         end if
 
     out
@@ -1251,7 +1256,7 @@ private out_of_steps(r: &EvRun)
 
         var still = "it was still running"
 
-        if r.frames.len() > 1 then still = s"'${running(r).shown}' was still running"
+        if r.frames.len() > 1 then still = s"'${frame_shown(r.a, running(r))}' was still running"
 
         if !r.loops.is_empty()
             val l = r.loops[r.loops.len() - 1]
@@ -1512,7 +1517,7 @@ private value_literal(ev: &ConstEvaluation, span: Span, v: Const, t: Type) -> Op
     ConstArray(xs) -> underlying(t) match
         Vector(_, _, _) -> vector_literal(ev, span, xs, t)
         _ -> array_literal(ev, span, xs, t)
-    ConstRecord(variant, fields) -> record_literal(ev, span, variant, fields, t)
+    ConstRecord(variant, fields) -> record_literal(ev, span, variant, live_storage(fields, t), t)
     // An address is laid down as the relocation it is: the folded place's address, or the function's.
     ConstLink(image) -> Some(image)
     // Storage the run made, frozen (`answer_refusal` says which may be): a slice's elements as an
@@ -1535,6 +1540,26 @@ private value_literal(ev: &ConstEvaluation, span: Span, v: Const, t: Type) -> Op
                 TExpr(span, TAddrOf(TExpr(span, TIndex(arr, TExpr(span, TIntLit(from_int(0), int_type())), *inner)), t)))
         _ -> None
     _ -> None
+
+// A buffer's storage as it is laid down: its live elements and no spare capacity, which holds nothing
+// the run put there. The first push into the laid buffer grows it onto the heap, as a push into a full
+// buffer does; the laid storage is owned by nothing, so letting go of it frees nothing.
+private live_storage(fields: Buf[Const], t: Type) -> Buf[Const]
+    if container_named(t) != "sysl.buf.BufCore" || fields.len() != 2 then return fields
+
+    (fields[0], fields[1]) match
+        (ConstView(xs, lo, n, owner), ConstInt(count)) ->
+            val live = usize(count.to_long().unwrap_or(0))
+
+            if live >= n then return fields
+
+            var out: Buf[Const] = buf()
+
+            out.push(ConstView(xs, lo, live, owner))
+            out.push(fields[1])
+            out
+        _ -> fields
+end live_storage
 
 // A slice's elements, laid down as the literal of a slice over constant data.
 private frozen_view(ev: &ConstEvaluation, span: Span, xs: Buf[Const], t: Type) -> Option[TExpr]
@@ -1591,9 +1616,20 @@ private struct Laying
 private answer_refusal_in(v: Const, t: Type, in_frozen: bool, laying: *Laying) -> Option[string] = v match
     ConstView(xs, lo, n, _) -> underlying(t) match
         Slice(elem, read_only) ->
-            if !read_only then Some(s"is a writable slice '${type_show(t)}', ${laid_text()} — answer it as a " +
-                                    s"'[]const ${type_show(*elem)}'")
-            else elements_refusal(viewed(xs, lo, n), *elem, in_frozen, laying)
+            if !read_only && !laying.boxes
+                return Some(s"is a writable slice '${type_show(t)}', ${laid_text()} — answer it as a " +
+                            s"'[]const ${type_show(*elem)}'")
+            end if
+
+            // Module storage lays writable elements down in writable data, once: the one array every
+            // use reads and writes. Two views of the same elements would become two arrays.
+            if !read_only && xs.len() > 0
+                val why = once_laid(usize(&xs.elems[0]), laying)
+
+                if why.is_some() then return why
+            end if
+
+            elements_refusal(viewed(xs, lo, n), *elem, in_frozen, laying)
         _ -> None
     ConstPtr(cells, at, _, _) -> underlying(t) match
         Ref(inner, _, _) ->
@@ -1601,16 +1637,9 @@ private answer_refusal_in(v: Const, t: Type, in_frozen: bool, laying: *Laying) -
             else if !laying.boxes then Some(s"holds a reference, ${laid_text()} — answer the value itself, or a " +
                                             "buffer's 'freeze()'")
             else
-                val address = usize(&cells.elems[at])
+                val why = once_laid(usize(&cells.elems[at]), laying)
 
-                for seen in laying.seen
-                    if seen == address
-                        return Some("reaches one object the run made from two places, and each place laid " +
-                                    "down would hold an object of its own — keep one reference to it")
-                    end if
-
-                laying.seen.push(address)
-                answer_refusal_in(cells[at], *inner, in_frozen, laying)
+                if why.is_some() then why else answer_refusal_in(cells[at], *inner, in_frozen, laying)
         Ptr(inner, _, _) ->
             if !in_frozen then Some(s"holds a pointer to storage the run made, ${laid_text()} — answer the value " +
                                     "itself")
@@ -1626,7 +1655,7 @@ private answer_refusal_in(v: Const, t: Type, in_frozen: bool, laying: *Laying) -
     ConstRecord(variant, fields) ->
         val named = container_named(t)
 
-        if named == "sysl.buf.Buf"
+        if named == "sysl.buf.Buf" && !laying.boxes
             return Some(s"holds a 'Buf', ${laid_text()} — answer its 'view()' as a '[]const T', or its 'freeze()'")
         if named == "sysl.container.Map" || named == "sysl.container.Set"
             return Some(s"holds a '${short_name(named)}', ${laid_text()} — " +
@@ -1645,6 +1674,19 @@ private answer_refusal_in(v: Const, t: Type, in_frozen: bool, laying: *Laying) -
     ConstPun(_, _) -> Some(s"holds an address read as another type, ${laid_text()}")
     ConstWriter(_) -> Some("holds a writer, which exists only while a value renders")
     _ -> None
+
+// Why storage the run made at `address` cannot be laid down where it is reached, or nothing where this
+// is the first place reaching it: each place laid down would hold an object of its own.
+private once_laid(address: usize, laying: *Laying) -> Option[string]
+    for seen in laying.seen
+        if seen == address
+            return Some("reaches one object the run made from two places, and each place laid down " +
+                        "would hold an object of its own — keep one reference to it")
+        end if
+
+    laying.seen.push(address)
+    None
+end once_laid
 
 private elements_refusal(xs: Buf[Const], elem: Type, in_frozen: bool, laying: *Laying) -> Option[string]
     for x in xs
@@ -2634,6 +2676,9 @@ end buffer_fill
 // slot until one is placed there, and the run keeps no count for a vacate to let go of.
 @noinline
 private slots(r: &EvRun, at: Span, op: string, args: Buf[TExpr]) -> Flow
+    // `slot_vouch` speaks to the placement check alone: the run reads and writes nothing for it.
+    if vouch_form(op) then return EvNone
+
     var vals: Buf[Const] = buf()
 
     for arg in args
@@ -3734,11 +3779,10 @@ private unset_field_read(r: &EvRun, receiver: TExpr, index: int, v: Const) -> Fl
     if !(v is ConstUnset) then return EvGave(v)
 
     val field = underlying(texpr_type(receiver)) match
-        Struct(d) -> s"field '${d.fields[usize(index)].0}'"
-        _ -> "a field"
+        Struct(d) -> d.fields[usize(index)].0
+        _ -> "?"
 
-    refuse_form(r, receiver.span, s"$field is read before anything was placed in it — the slot holding " +
-                "it was made empty, and this part of it was never written")
+    refuse_form(r, receiver.span, unplaced_field_said(field))
 end unset_field_read
 
 // A struct with an `invariant`, made: the clauses are run over its fields, and a value they do not
@@ -5076,28 +5120,36 @@ private entered(r: &EvRun, at: Span, name: string, vals: Buf[Const], f: &TFunc,
 
     if known.is_some() then return Err(gave(known.unwrap()))
 
-    var shown = s"${source_name(r.a, name)}("
-
-    for i in 0..<vals.len()
-        shown = shown + (if i > 0 then ", " else "") + value_text(vals[i], f.params[i].1)
-
-    shown = shown + ")"
+    val frame: &EvFrame = EvFrame(name, Some(f), vals, at, here(r), func_home(r.a, name), map(), buf(), None, map(),
+                                  f.marks.no_fuse)
 
     if r.frames.len() > EvDepthLimit then
-        return Err(refuse_form(r, at, s"the calls nest more than 512 deep, at '$shown'"))
+        return Err(refuse_form(r, at, s"the calls nest more than 512 deep, at '${frame_shown(r.a, frame)}'"))
 
     // A `@checked` function is a region its body's arithmetic is checked in, and so is every closure
     // written inside it (`checked.sysl`).
     if f.marks.checked && f.src.is_some() then note_checked_region(f.src.unwrap().name, f.span)
-
-    val frame: &EvFrame = EvFrame(name, shown, at, here(r), func_home(r.a, name), map(), buf(), None, map(),
-                                  f.marks.no_fuse)
 
     for i in 0..<f.params.len()
         frame.locals.put(f.params[i].0, cell_of(copied(vals[i])))
 
     Ok(frame)
 end entered
+
+// A call as a diagnostic shows it, `f(1, "a")`: the function's name and the values it was handed. Empty
+// for the frame an expression is read in, which names no call.
+private frame_shown(a: &Analysis, frame: &EvFrame) -> string
+    if frame.entry.is_none() then return ""
+
+    val f = frame.entry.unwrap()
+
+    var shown = s"${source_name(a, frame.func)}("
+
+    for i in 0..<frame.args.len()
+        shown = shown + (if i > 0 then ", " else "") + value_text(frame.args[i], f.params[i].1)
+
+    shown + ")"
+end frame_shown
 
 // The body of a call whose frame is on top: the measure, the preconditions, the snapshots `old`
 // reads, the body, and the postconditions.

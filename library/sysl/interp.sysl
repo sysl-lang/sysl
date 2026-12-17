@@ -84,6 +84,7 @@ private[sysl] fresh_rendering() -> Rendering
     r.bytes = null
     r.len = 0
     r.cap = 0
+    slot_vouch(&r.scratch)
     r
 end fresh_rendering
 
@@ -137,6 +138,13 @@ private rendered[T](b: *Rendering, x: T)
     if const T: Integer
         if const T::Name != T::Base::Name
             x.display(b, FormatSpec(0, -1, false))
+        elif const holds_ten[T::Base]() && sizeof(T::Base) <= 8
+            val zero: T = 0
+
+            if x < zero
+                rendered_word(b, 0 -% u64.wrap(i64(x)), true)
+            else
+                rendered_word(b, u64(x), false)
         elif const holds_ten[T::Base]()
             var d: [digits_room[T::Base]()]u8
 
@@ -170,6 +178,33 @@ private rendered[T](b: *Rendering, x: T)
     else
         `shown hole`(x, b, FormatSpec(0, -1, false))
 end rendered
+
+// An integer of up to 64 bits, `m` its magnitude and `neg` its sign, written into the buffer as
+// digits: one division by ten a digit into a frame array of the 21 bytes the widest such value needs
+// with its sign -- so the array's subscripts never leave it and are not checked -- and then one
+// `put`. A negative value's magnitude is taken as a `u64` (`0 -% u64.wrap(i64(x))`), which holds
+// even the most negative `i64`'s, as no `i64` does.
+@inline
+private rendered_word(b: *Rendering, magnitude: u64, neg: bool)
+    var d: [21]u8 = slot_empty()
+    var i: usize = 21
+    var m = magnitude
+
+    @unchecked
+        loop
+            i -= 1
+            d[i] = u8('0') + u8.wrap(m % 10)
+            m /= 10
+            if m == 0 then break
+
+        if neg
+            i -= 1
+            d[i] = u8('-')
+
+        // Only `d[i..<21]`, the bytes just written, is handed on; the rest is never read.
+        slot_vouch(&d)
+        rendering_put(b, &d[i], 21 - i)
+end rendered_word
 
 /** A value that renders itself, written into `out` under `fmt`: what a hole holding anything but a
  * scalar or a `string` becomes. A callable, and an object of a callable's trait, is `<fn>`;

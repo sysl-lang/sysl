@@ -1,0 +1,260 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{cstring, Search}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// What an interpolated literal's holes make lives to the end of the statement the literal is in
+// (`emit_arc.sysl`'s `hand_outward`, `reference/memory.md`): the literal is lowered as a block of
+// calls on its builder (`interp.sysl`), but it is one expression, so a temporary made in a hole -- a
+// `Noisy(2)` handed to a call -- and a hole's own counted value are let go of where an argument's
+// temporary would be, after the statement has used the string, and last made first.
+//
+// The axes: the statement around the literal (a call, a `val`, a `return`, a loop body's statement,
+// an `if` arm's value, an `await` in an `async` body), what a hole holds (a call's temporary, a counted
+// value, a `?` that fails or succeeds, another literal), and the heap (plain, counted, AddressSanitizer).
+// Cells skipped, with the reason: a specifier hole (`f"%5d"`) -- its count is a hole of the same block
+// and goes the same way; `-O2` -- the order is settled before LLVM sees the body.
+
+private extern "setenv" itl_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" itl_c_unsetenv(name: *u8) -> int
+
+private struct ItlRun
+    out: string
+    err: string
+    code: int
+    hooks: usize
+end ItlRun
+
+// What a program prints and exits with, built on a counted heap or with extra C flags where asked,
+// and how many ASan report hooks it calls. A build that failed is its message and `-1`.
+private itl_run(program: string, counted: bool, flags: string) -> ItlRun
+    val root = make_temp_dir("sysl-itl").unwrap()
+
+    write_text(s"$root/main.sysl", itl_noisy() + program).unwrap()
+
+    val exe = s"$root/built"
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+        val v = cstring(flags)
+
+        itl_c_setenv(n.ptr, v.ptr, 1)
+
+    force_alloc_counting(counted)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    force_alloc_counting(false)
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+
+        itl_c_unsetenv(n.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return ItlRun(failure_text(why), "", -1, 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> ItlRun("the program that was built could not be run", "", -1, hooks)
+        Ok(o) -> ItlRun(o.text, o.err.unwrap_or(""), shell_status(o.status), hooks)
+end itl_run
+
+private itl_prints(program: string, want: string)
+    if xvr_no_library() then return
+
+    val got = itl_run(program, false, "")
+
+    assert_eq(got.out, want)
+    assert_eq(got.err, "")
+    assert_eq(got.code, 0)
+end itl_prints
+
+// A value whose release prints, so the order of releases is the program's output.
+private itl_noisy() -> string = raw"""
+    struct Noisy
+        id: int
+
+    impl Drop for Noisy
+        drop(self)
+            println(s"dropped ${self.id}")
+
+    impl Display for Noisy
+        display(self, out: *Writer, fmt: FormatSpec) = display_str("noisy", out, fmt)
+
+    plain(n: &Noisy) -> int = n.id
+
+    mk(id: int) -> &Noisy = Noisy(id)
+
+    check(n: &Noisy, ok: bool) -> Result[int, string] = if ok then Ok(n.id) else Err("no")
+
+    async keep(n: &Noisy) -> int = n.id
+
+    """
+
+@test("a temporary made in a hole is let go of after the statement has used the string")
+itl_call_temporary()
+    itl_prints(raw"""
+        println(s"plain ${plain(Noisy(2))}")
+        println("end")
+        """, "plain 2\ndropped 2\nend\n")
+
+@test("the memory page's async example: a temporary handed to an awaited task goes at its return, a plain call's after the statement")
+itl_page_async()
+    itl_prints(raw"""
+        async run()
+            println(s"async ${await keep(Noisy(1))}")
+            println(s"plain ${plain(Noisy(2))}")
+
+            val named: &Noisy = Noisy(3)
+
+            println(s"named ${await keep(named)}")
+            println("end of run")
+
+        block_on(run())
+        """, "dropped 1\nasync 1\nplain 2\ndropped 2\nnamed 3\nend of run\ndropped 3\n")
+
+@test("an awaited hole's temporary and a plain hole's in one literal: each goes where its own rule says")
+itl_await_and_plain_holes()
+    itl_prints(raw"""
+        async run()
+            println(s"both ${await keep(Noisy(50))} ${plain(Noisy(51))}")
+            println("run done")
+
+        block_on(run())
+        """, "dropped 50\nboth 50 51\ndropped 51\nrun done\n")
+
+@test("a hole whose own value counts is let go of after the statement, as a temporary argument is")
+itl_counted_hole_value()
+    itl_prints(raw"""
+        println(s"whole ${mk(5)}")
+        println("end")
+        """, "whole noisy\ndropped 5\nend\n")
+
+@test("two holes' temporaries go last made first")
+itl_two_holes()
+    itl_prints(raw"""
+        println(s"two ${plain(Noisy(6))} ${plain(Noisy(7))}")
+        """, "two 6 7\ndropped 7\ndropped 6\n")
+
+@test("a literal bound by 'val' lets its temporaries go at the binding's end, before the next statement")
+itl_bound()
+    itl_prints(raw"""
+        val v = s"bound ${plain(Noisy(70))}"
+
+        println("between")
+        println(v)
+        """, "dropped 70\nbetween\nbound 70\n")
+
+@test("a literal a 'return' hands back lets its temporaries go on the way out")
+itl_return()
+    itl_prints(raw"""
+        early(id: int) -> string
+            return s"early ${plain(Noisy(id))}"
+
+        println(early(10))
+        """, "dropped 10\nearly 10\n")
+
+@test("a '?' that fails in a later hole lets go of the earlier holes' temporaries, last made first, as success does")
+itl_try_hole()
+    itl_prints(raw"""
+        tried(ok: bool) -> Result[string, string]
+            val t = s"try ${plain(Noisy(20))} ${check(Noisy(21), ok)?}"
+
+            println("after try")
+            Ok(t)
+
+        println(tried(true).unwrap())
+        println(tried(false).is_err())
+        """, "dropped 21\ndropped 20\nafter try\ntry 20 21\ndropped 21\ndropped 20\ntrue\n")
+
+@test("a literal in an 'if' arm lets its temporaries go at the arm's end, which is a block of its own")
+itl_if_arm()
+    itl_prints(raw"""
+        nested(c: bool) -> string
+            val r = if c then s"arm ${plain(Noisy(30))}" else "none"
+
+            println("after if")
+            r
+
+        println(nested(true))
+        """, "dropped 30\nafter if\narm 30\n")
+
+@test("a literal nested in a hole hands its temporaries to the outer statement too, in the order made")
+itl_nested_literal()
+    itl_prints(raw"""
+        inner() -> string = s"outer ${s"inner ${plain(Noisy(40))}".len} ${plain(Noisy(41))}"
+
+        println(inner())
+        """, "dropped 41\ndropped 40\nouter 8 41\n")
+
+@test("a literal in a loop body lets its temporaries go each round, after the round's statement")
+itl_loop()
+    itl_prints(raw"""
+        for i in 0..<2
+            println(s"loop ${plain(Noisy(60 + i))}")
+        """, "loop 60\ndropped 60\nloop 61\ndropped 61\n")
+
+// Every cell above in one program, for the heaps.
+private itl_every_cell() -> string = raw"""
+    early(id: int) -> string
+        return s"early ${plain(Noisy(id))}"
+
+    tried(ok: bool) -> Result[string, string]
+        val t = s"try ${plain(Noisy(20))} ${check(Noisy(21), ok)?}"
+
+        Ok(t)
+
+    async run()
+        println(s"async ${await keep(Noisy(1))} ${plain(Noisy(2))} ${mk(3)}")
+
+    println(early(10))
+    println(tried(true).unwrap())
+    println(tried(false).is_err())
+    println(s"outer ${s"inner ${plain(Noisy(40))}".len} ${mk(41)}")
+
+    for i in 0..<2
+        println(s"loop ${plain(Noisy(60 + i))}")
+
+    block_on(run())
+    """
+
+private itl_every_cell_output() -> string =
+    "dropped 10\nearly 10\ndropped 21\ndropped 20\ntry 20 21\ndropped 21\ndropped 20\ntrue\n" +
+    "outer 8 noisy\ndropped 41\ndropped 40\nloop 60\ndropped 60\nloop 61\ndropped 61\n" +
+    "dropped 1\nasync 1 2 noisy\ndropped 3\ndropped 2\n"
+
+@test("every cell on a counted heap: the output in the one order, and nothing left at exit")
+itl_counted_heap()
+    if xvr_no_library() then return
+
+    val got = itl_run(itl_every_cell(), true, "")
+
+    assert_eq(got.out, itl_every_cell_output())
+    assert_eq(got.err, "")
+    assert_eq(got.code, 0)
+end itl_counted_heap
+
+@test("every cell under AddressSanitizer: instrumented, and nothing read after it was freed")
+itl_asan()
+    if xvr_no_library() then return
+
+    val got = itl_run(itl_every_cell(), false, "-fsanitize=address -g")
+
+    assert(got.hooks > 0, s"not instrumented: ${got.out}")
+    assert_eq(got.out, itl_every_cell_output())
+    assert_eq(got.err, "")
+    assert_eq(got.code, 0)
+end itl_asan

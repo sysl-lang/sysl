@@ -1126,8 +1126,20 @@ call_member(cx: &Analyzer, span: Span, receiver: TExpr, name: string, args: Buf[
         if debug_by_rule(rty) && !owns_member(cx, rty, name) then return rule_debug_string(cx, span, v)
 
         // An object of a trait that does not require `Debug` has the `debug` slot every table carries
-        // and no other, so its string is made through that one.
-        if debug_string_through_debug(cx, texpr_type(v)) then return rule_debug_string(cx, span, v)
+        // and no other, so its string is made through that one. An object whose table carries no
+        // `Debug` slot at all -- a bare `Writer`'s -- is shown by rule, as `<writer>`.
+        if debug_string_through_debug(cx, texpr_type(v)) || debug_string_slotless(cx, texpr_type(v)) then
+            return rule_debug_string(cx, span, v)
+    end if
+
+    // The same member on such an object, given arguments, is the member the call misused -- not one
+    // the trait lacks.
+    if name == "debug_string" && !args.is_empty()
+        val vt = texpr_type(through_ref(cx, receiver))
+
+        if debug_string_through_debug(cx, vt) || debug_string_slotless(cx, vt) then
+            return cx.err(span, s"${member_subject(cx, rty, name)} takes 0 arguments, " +
+                          s"but ${supplied_phrase(args.len(), "argument")}")
     end if
 
     // A value that is `Debug` by the compiler's rule has no block to call, so its `debug` is the
@@ -2399,6 +2411,31 @@ private stands_for_a_parameter(cx: &Analyzer, ty: Type) -> bool
     false
 end stands_for_a_parameter
 
+// The receiver a `*const self` member is handed: the address of the place it is called on, which the
+// body may read and never write. **Nothing the caller holds is changed by the call**, so none of what
+// a `*self` call is asked applies -- a `val`, a field of one, an element of a `[]const T` and a `ref`'s
+// storage all take it, and a view a local holds of the place stays good across it. A computed value
+// is given a slot of its own, as `&` gives one, which lives as long as the statement does.
+//
+// What still applies is what any read through an address is asked: a union field whose bytes are
+// checked where they are read is no place to read through a pointer.
+private read_only_receiver(cx: &Analyzer, span: Span, place: TExpr, member: string) -> TExpr
+    val ty = texpr_type(place)
+
+    if !is_place(place)
+        if !value_layout_known(cx, span, ty) then return bad_expr(span)
+
+        return TExpr(span, TTempAddr(place, Ptr(ty, true, false)))
+    end if
+
+    if checked_union_place(place) then
+        cx.fault(span, s"the '*const self' method '$member' cannot be called on a field of a union that " +
+                 s"is ${type_show(ty)} — a read of it checks its bytes, and a read through '*const self' " +
+                 "would not. Read it into a 'val' and call the method on that")
+
+    TExpr(span, TAddrOf(place, Ptr(ty, true, false)))
+end read_only_receiver
+
 build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
                        member: string, relocates: bool = false, wanted: Type = Unknown,
                        shows: bool = false) -> TExpr = mode match
@@ -2432,10 +2469,13 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
             return bad_expr(span)
 
         value
-    ByPtr -> pointer_receiver_held(wanted, texpr_type(tr)) match
+    ByPtr(only_reads) -> pointer_receiver_held(wanted, texpr_type(tr)) match
         // A `*self` method is a licence to write, so a `*const T` is no receiver for one: the
-        // pointer is handed over as it is, and a read-only one would be written through.
+        // pointer is handed over as it is, and a read-only one would be written through. A
+        // `*const self` one writes nothing, so any pointer is its receiver.
         Ptr(_, read_only, _) ->
+            if only_reads then return tr
+
             if read_only then
                 cx.fault(span, s"'$member' takes '*self', so it writes through what it is called on, and " +
                          s"this is reached through a '${type_show(texpr_type(tr))}', which may be read " +
@@ -2450,6 +2490,8 @@ build_receiver(cx: &Analyzer, span: Span, mode: RecvMode, tr: TExpr,
             val place = texpr_type(tr) match
                 Ref(_, _, _) -> auto_deref(cx, tr)
                 _ -> tr
+
+            if only_reads then return read_only_receiver(cx, span, place, member)
 
             // **A callable called where it was produced is given a slot**, as Rust gives a temporary
             // receiver one: `make()(4)`, `fs()[0](3)`. Whatever the call writes into its captures dies
@@ -4195,7 +4237,9 @@ private receiver_for(cx: &Analyzer, span: Span, base: string, mode: RecvMode, tr
 
     mode match
         ByValue -> tr
-        ByPtr ->
+        ByPtr(only_reads) ->
+            if only_reads then return read_only_receiver(cx, span, tr, member)
+
             if !is_place(tr) then
                 cx.fault(span, "'*self' needs a variable, field, or dereference to point at — this " +
                          "receiver has no address")

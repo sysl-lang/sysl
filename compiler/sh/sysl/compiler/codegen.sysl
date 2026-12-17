@@ -162,6 +162,9 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     step_done("place entries")
 
     e.address_taken = addressed_funcs(p)
+
+    // The bodies that do nothing, whose direct calls are only their arguments (`empty_bodies.sysl`).
+    e.empty_bodies = find_empty_bodies(e, p)
     e.dropping = dropping_types(e, p)
     e.untouched = untouched_summary(p, e.dropping, e.owning_funcs, true)
     step_done("untouched")
@@ -520,30 +523,8 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     // names only its owned body and the helpers that retain, so the helpers it asks for are drained
     // after it and nothing new can name another entry.
     if !pending.is_empty()
-        var everything: Buf[IrFunc] = buf()
-
-        for item in funcs
-            everything.push(item)
-
-        for item in thunks
-            everything.push(item)
-
-        if entry.is_some() then everything.push(entry.unwrap())
-        if init.is_some() then everything.push(init.unwrap().func)
-
-        var stored: Buf[IrGlobal] = buf()
-
-        for item in vtables
-            stored.push(item)
-
-        for item in vals
-            stored.push(item)
-
-        for item in e.globals
-            stored.push(item)
-
-        for item in named_entries(pending, everything, built_helpers, stored, module_asm_lines(p.module_asm),
-                                  printed_refs)
+        for item in named_entries(pending, every_func(funcs, thunks, entry, init), built_helpers,
+                                  every_store(e, vtables, vals), asm_lines, printed_refs)
             set_promoted(e, pr, item.f.name)
 
             val parts = split_disjoint(item.f, pending_entry(e, item))
@@ -562,6 +543,21 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
     end if
 
     if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
+
+    // **A body that does nothing is left out where nothing names it** (`empty_bodies.sysl`): its direct
+    // calls were never made, so what could still name it is a table, a test runner, a hook, storage or
+    // `asm`, all written by now. A library half keeps every one a program could call. Another object's
+    // such body is not declared either.
+    var unnamed_empty: Set[string] = set()
+
+    if !e.empty_bodies.is_empty()
+        val symbols = droppable_symbols(e, p)
+        val named = names_among(symbols, every_func(funcs, thunks, entry, init), built_helpers,
+                                every_store(e, vtables, vals), asm_lines, printed_refs)
+
+        unnamed_empty = unnamed_symbols(symbols, named)
+        funcs = without_funcs(funcs, unnamed_empty)
+    end if
 
     // The hand-written blocks go in front of the generated ones, and which of them the module needs
     // is settled only once every helper has been written -- a helper is as much a reason to hold the
@@ -629,7 +625,8 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         funcs = sealed_funcs(funcs, sealed)
 
     val m = IrModule(t.triple, declares(e, p), struct_defs(p, layout), enum_defs(p, layout),
-                     box_defs(e, word_bits), imported_sigs(e, p, imported, carried), globals, helpers, funcs, thunks,
+                     box_defs(e, word_bits), without_sigs(imported_sigs(e, p, imported, carried), unnamed_empty),
+                     globals, helpers, funcs, thunks,
                      entry, used_of(e, p, funcs), init, asm_lines,
                      if sealing.is_empty() then "" else SealedSource)
 
@@ -652,6 +649,40 @@ private compact_from(funcs: Buf[IrFunc], from: usize, refs: *Set[string],
 
     funcs.len()
 end compact_from
+
+// Every function the module defines besides its helpers: the bodies, the thunks, the entry point and
+// the initializer -- what may name a symbol another body is defined under.
+private every_func(funcs: Buf[IrFunc], thunks: Buf[IrFunc], entry: Option[IrFunc], init: Option[IrInit]) -> Buf[IrFunc]
+    var out: Buf[IrFunc] = buf()
+
+    for item in funcs
+        out.push(item)
+
+    for item in thunks
+        out.push(item)
+
+    if entry.is_some() then out.push(entry.unwrap())
+    if init.is_some() then out.push(init.unwrap().func)
+
+    out
+end every_func
+
+// Every piece of storage the module lays down: the tables, the module's `val`s and the interned
+// constants.
+private every_store(e: *Emit, vtables: Buf[IrGlobal], vals: Buf[IrGlobal]) -> Buf[IrGlobal]
+    var out: Buf[IrGlobal] = buf()
+
+    for item in vtables
+        out.push(item)
+
+    for item in vals
+        out.push(item)
+
+    for item in e.globals
+        out.push(item)
+
+    out
+end every_store
 
 // Every helper requested from `made` on, each of which may request another, until nothing new is.
 // Answers how far the queue has been built.

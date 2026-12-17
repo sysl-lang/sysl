@@ -1293,14 +1293,45 @@ There are several other quote forms, each marked by a prefix on the opening quot
 | `"…"` | a `string` — validated UTF-8, with escapes decoded |
 | `c"…"` | a C string — the same value with the terminator C expects, read as `*u8` |
 | `b"…"` | a [byte string](#byte-strings) — bytes that need not be UTF-8, read as `[]const u8` |
-| `s"…"` | interpolated: `${expr}` holes rendered with `str` |
-| `f"…"` | interpolated with a printf specifier allowed after each hole |
 | `raw"…"` | left exactly alone — no escapes decoded and no `${…}` read |
+| `s"…"` | interpolated: `$name` and `${expr}` holes rendered as `println` renders them |
+| `f"…"` | interpolated with a printf specifier allowed after each hole |
+| `id"…"` | interpolated by the value `id`, an [interpolator](/reference/strings/#writing-an-interpolator) |
 
 Any of them may also be written **tripled** as a text block, which spans lines and strips the common
 leading indentation, so the text can be indented with the surrounding code.
 
-The forms are distinguished by the lexer, so later passes see only the resulting value.
+**A prefix is the whole word written against the quote.** `c`, `b` and `raw` are the lexer's own: each
+makes a different kind of literal, with no holes. Any other word is an interpolated literal, and the
+word is the name of the value that builds it — `s` and `f` are two such values, `sysl.s` and `sysl.f`,
+not keywords ([which value a prefix names](/reference/strings/#which-value-a-prefix-names)). So
+`ab"x"` is the interpolator `ab`'s literal, never the name `a` beside the byte string `b"x"`:
+
+```sysl
+println(ab"x")
+```
+
+```error
+no interpolator 'ab' is in scope
+```
+
+A qualified name is a prefix too: `sysl.s"…"` is the library's `s` whatever a program names `s`.
+Apart from the quote a prefix's word is an ordinary name, so `s + 1` and `f(x)` are ordinary
+expressions, and `s "x"`, with a space, is the name `s` followed by a string.
+
+```sysl
+val s = 3
+val f = 4
+
+println(s + 1, f - s, sysl.s"${s}")
+```
+
+```output
+4 1 3
+```
+
+The literal kinds are told apart by the lexer, and an interpolation's pieces and holes are handed to the
+analyzer, which finds the prefix's value by name.
 
 **`raw` leaves everything alone**: it decodes no escapes and reads no `${…}` holes. A plain string
 reads no holes but decodes escapes; `raw` is the form for text that must pass through untouched,

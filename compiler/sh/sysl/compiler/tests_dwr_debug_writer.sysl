@@ -1,0 +1,171 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+
+// `debug_string()` is `Debug`'s provided member, and every value has a `Debug`
+// (`reference/traits.md § Every type has a Debug`). A `Writer` object's table carries no `Debug`
+// slot, so the object is shown by rule as `<writer>`, and its `debug_string()` is that string -- built,
+// with the warning a placeholder printed directly earns, exactly as `debug(w)` and `f"${w}%?"` are.
+// `to_string()` stays the `Display` form, which a trait object without `Display` does not have.
+//
+// The harness is `tests_xvr_extern_var.sysl`'s: `xvr_ran` builds, links and runs a program, and
+// `xvr_ir` answers a program's report.
+
+private dwr_sink() -> string = raw"""
+    struct Tally
+        n: usize
+
+    impl Fallible for Tally
+
+    impl Writer for Tally
+        write(*self, bytes: []const u8)
+            self.n = self.n + bytes.len
+
+    trait LoggedWriter: Writer + Debug
+
+    impl LoggedWriter for Tally
+
+    trait Sub: Writer
+
+    impl Sub for Tally
+
+    """
+
+private dwr_ran(body: string) -> string = xvr_ran([("main.sysl", dwr_sink() + body)])
+
+// A program refused with exactly one error, whose message is `said`.
+private dwr_refused(body: string, said: string)
+    val got = dwr_diagnosed(body).1
+
+    assert_eq(got.len(), 1)
+    assert_eq(got[0], said)
+end dwr_refused
+
+private var dwr_library_cache: Buf[Program] = buf()
+private var dwr_library_read: bool = false
+
+private dwr_library() -> Buf[Program]
+    if dwr_library_read then return dwr_library_cache
+
+    dwr_library_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> dwr_library_cache = units
+
+    dwr_library_cache
+end dwr_library
+
+// The warnings and the errors a program is given, as their messages, in source order.
+private dwr_diagnosed(body: string) -> (Buf[string], Buf[string])
+    var units: Buf[Program] = buf()
+
+    for item in dwr_library()
+        units.push(item)
+
+    units.push(parse(source_of("main.sysl", forms_imported(dwr_sink() + body))).program)
+
+    val done = analyze_bodies(units, host_target())
+    var warned: Buf[string] = buf()
+    var refused: Buf[string] = buf()
+
+    for item in done.an.warnings()
+        warned.push(item.diag.message)
+
+    for item in errors_of(done.an.diagnostics())
+        refused.push(item.diag.message)
+
+    (warned, refused)
+end dwr_diagnosed
+
+@test("debug_string on a bare &Writer builds, warns once, and is <writer>")
+dwr_ref_writer()
+    if xvr_no_library() then return
+
+    val said = dwr_diagnosed("val w: &Writer = Tally(1)\nval s = w.debug_string()\n")
+
+    assert(said.1.is_empty(), if said.1.is_empty() then "" else said.1[0])
+    assert_eq(said.0.len(), 1)
+    assert(said.0[0].contains("printing this value shows only '<writer>': a Writer object carries no " +
+                              "Debug"), said.0[0])
+    assert_eq(dwr_ran("val w: &Writer = Tally(1)\nprintln(w.debug_string())\n" +
+                      "println(w.debug_string() == debug(w), w.debug_string() == f\"${w}%?\")\n"),
+              "<writer>\ntrue true\n")
+
+@test("a *Writer, a &Writer parameter, a field and a trait default's body answer debug_string the same")
+dwr_writer_receivers()
+    if xvr_no_library() then return
+
+    val text = "struct Holder\n    w: &Writer\n\n" +
+               "trait Named\n    name(self) -> string\n\n    shown_name(self) -> string = self.name()\n\n" +
+               "impl Named for Holder\n    name(self) -> string = self.w.debug_string()\n\n" +
+               "of(w: &Writer) -> string = w.debug_string()\n\n" +
+               "var t = Tally(0)\nval pw: *Writer = &t\nval h = Holder(Tally(6))\n" +
+               "println(pw.debug_string(), of(Tally(1)), h.w.debug_string(), h.shown_name())\n" +
+               "println(f\"[${pw.debug_string()}%10s]\", h.debug_string())\n"
+
+    assert_eq(dwr_ran(text), "<writer> <writer> <writer> <writer>\n[  <writer>] Holder(w: <writer>)\n")
+
+@test("a T: Debug instantiated at a writer object reaches debug_string, as a callable's and a sink's do")
+dwr_generic_bound()
+    if xvr_no_library() then return
+
+    val text = "shown[T: Debug](x: T) -> string = x.debug_string()\n\n" +
+               "var t = Tally(0)\nval pw: *Writer = &t\nval w: &Writer = Tally(1)\n" +
+               "val l: &LoggedWriter = Tally(2)\nval f: &Fn(int) -> int = (x: int) -> x + 1\n" +
+               "println(shown(w), shown(pw), shown(l), shown(f), shown(Tally(3)))\n"
+
+    assert_eq(dwr_ran(text), "<writer> <writer> Tally(n: 2) <fn> Tally(n: 3)\n")
+
+@test("an object whose table has a Debug slot shows the sink; a callable object shows <fn>")
+dwr_other_objects()
+    if xvr_no_library() then return
+
+    // The bare writer beside them is what tells this program from one the old refusal stopped.
+    val text = "val w: &Writer = Tally(1)\nval l: &LoggedWriter = Tally(2)\nval s: &Sub = Tally(5)\n" +
+               "val f: &Fn(int) -> int = (x: int) -> x + 1\nval o: Option[&Writer] = Some(Tally(7))\n" +
+               "println(w.debug_string(), l.debug_string(), s.debug_string(), f.debug_string(), " +
+               "o.debug_string())\n"
+
+    assert_eq(dwr_ran(text), "<writer> Tally(n: 2) Tally(n: 5) <fn> Some(<writer>)\n")
+
+    // Only the placeholders warn: the bare writer and the callable, not the sinks that show themselves.
+    val said = dwr_diagnosed(text)
+
+    assert(said.1.is_empty(), if said.1.is_empty() then "" else said.1[0])
+    assert_eq(said.0.len(), 2)
+    assert(said.0[0].contains("shows only '<writer>'"), said.0[0])
+    assert(said.0[1].contains("shows only '<fn>'"), said.0[1])
+
+@test("to_string on a writer object is still refused, since it has no Display, while debug_string builds")
+dwr_to_string_refused()
+    if xvr_no_library() then return
+
+    dwr_refused("val w: &Writer = Tally(1)\nval s = w.to_string()\n",
+                "trait 'Writer' declares no method 'to_string' — it has 'failed', 'write'")
+    dwr_refused("var t = Tally(0)\nval pw: *Writer = &t\nval s = pw.to_string()\n",
+                "trait 'Writer' declares no method 'to_string' — it has 'failed', 'write'")
+
+    val ok = dwr_diagnosed("val w: &Writer = Tally(1)\nval s = w.debug_string()\n").1
+
+    assert(ok.is_empty(), if ok.is_empty() then "" else ok[0])
+
+@test("debug_string given an argument on an object is told it takes none, not that the trait lacks it")
+dwr_argument_refused()
+    if xvr_no_library() then return
+
+    dwr_refused("val w: &Writer = Tally(1)\nval s = w.debug_string(1)\n",
+                "method 'sysl.Writer.debug_string' takes 0 arguments, but 1 argument was given")
+    dwr_refused("var t = Tally(0)\nval pw: *Writer = &t\nval s = pw.debug_string(1, 2)\n",
+                "method 'sysl.Writer.debug_string' takes 0 arguments, but 2 arguments were given")
+    dwr_refused("val s: &Sub = Tally(5)\nval x = s.debug_string(1)\n",
+                "method 'Sub.debug_string' takes 0 arguments, but 1 argument was given")
+    dwr_refused("trait Area\n    area(self) -> int\n\nimpl Area for Tally\n    area(self) -> int = 1\n\n" +
+                "val a: &Area = Tally(5)\nval x = a.debug_string(1)\n",
+                "method 'Area.debug_string' takes 0 arguments, but 1 argument was given")
+    dwr_refused("val s = Tally(5).debug_string(1)\n",
+                "method 'Tally.debug_string' takes 0 arguments, but 1 argument was given")

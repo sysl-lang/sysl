@@ -1,0 +1,194 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{Var, capture}
+import sysl.text.Search
+
+// What `sysl.graphs` promises that one process cannot see, so each claim is a program built and run:
+// how many allocations a call makes, counted by the counted heap at the moment they are all live;
+// that the call gives back everything but its answer; that its bytes grow exactly linearly; and the
+// panic an edge outside the graph, or a negative node count, raises. The rest of the module's claims
+// are `library/sysl/graphs/tests.sysl`.
+//
+// **How a count is taken while a call is running**: the program's successor function calls `exit` the
+// first time it is asked about the last node of a chain, which is after the call has made everything it
+// will make, and a program that exits from inside a function still holds every local up the stack --
+// so the counted heap's report at exit is the graph, plus all the call allocated. The graph alone,
+// exited the same way, is the baseline subtracted.
+
+private grf_program() -> string = """
+    import sysl.graphs.{components, topological_order}
+    import sysl.text.parse_long
+
+    main(args: []const string)
+        val n = int(parse_long(args[2]).unwrap())
+        val mode = args[1]
+
+        // A chain 0 -> 1 -> ... -> n - 1 in one array, and past its end the last node's successor for
+        // a graph with a cycle (itself) and for a broken graph (a node outside it).
+        var next: []int = [0; n + 2]
+
+        for v in 0..<n do next[v] = v + 1
+        next[n] = n - 1
+        next[n + 1] = n
+
+        val at = if mode == "cyclic" || mode == "cycle-held" then n
+                 elif mode == "outside" || mode == "outside-order" then n + 1
+                 else 0
+        val width = if at == 0 then 0 else 1
+
+        mode match
+            "graph" -> holding(next)
+            "components-inside" ->
+                println(components(n, v -> if v == n - 1 then quit() else next[v ..< v + 1]).len())
+            "order-inside" ->
+                println(topological_order(n, v -> if v == n - 1 then quit() else next[v ..< v + 1]).is_ok())
+            "components-held" ->
+                holding(components(n, v -> if v == n - 1 then next[at ..< at + width] else next[v ..< v + 1]))
+            "order-held" | "cycle-held" ->
+                holding(topological_order(n, v -> if v == n - 1 then next[at ..< at + width] else next[v ..< v + 1]))
+            "components" | "cyclic" | "outside" ->
+                println(components(n, v -> if v == n - 1 then next[at ..< at + width] else next[v ..< v + 1]).len())
+                println(topological_order(n, v -> if v == n - 1 then next[at ..< at + width] else next[v ..< v + 1]).is_ok())
+            "order" | "outside-order" ->
+                println(topological_order(n, v -> if v == n - 1 then next[at ..< at + width] else next[v ..< v + 1]).is_ok())
+            "negative" -> println(components(-n, v -> next[0 ..< 0]).len())
+            _ -> println("no such mode")
+
+    // Exits while the caller's locals, and the call's, are all still held.
+    quit() -> []const int
+        exit(0)
+        []
+
+    holding[T](x: T)
+        exit(0)
+    """
+
+private struct GrfRun
+    ok: bool
+    out: string
+    err: string
+
+// The program, built once, counted, into `root`; an empty answer when the toolchain is not here.
+private grf_build(root: string) -> bool
+    if xvr_no_library() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", grf_program()).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            assert(false, s"the counted program did not build: ${failure_text(why)}")
+            false
+        Ok(_) -> true
+end grf_build
+
+private grf_run(root: string, mode: string, n: int) -> GrfRun
+    val said = capture(s"$root/built", [mode, s"$n"], "", [Var(alloc_bytes_variable(), "1")], true).unwrap()
+
+    GrfRun(said.status.ok(), said.text, said.err.unwrap_or(""))
+
+private grf_live(root: string, mode: string, n: int) -> long
+    val run = grf_run(root, mode, n)
+
+    assert(run.ok, s"$mode: ${run.err}")
+    alloc_count_reported(run.err)
+
+private grf_bytes(root: string, mode: string, n: int) -> long
+    val run = grf_run(root, mode, n)
+
+    assert(run.ok, s"$mode: ${run.err}")
+    alloc_bytes_reported(run.err)
+
+@test("a call allocates a fixed few blocks whatever the size, keeps its answer and gives back the rest")
+grf_allocation_count()
+    val root = make_temp_dir("sysl-grf").unwrap()
+
+    if !grf_build(root)
+        remove_dir_all(root).unwrap_or(())
+        return
+
+    for n in [1, 1000, 100000]
+        val graph = grf_live(root, "graph", n)
+
+        assert_eq(graph, 1)
+
+        // `components`: its answer's three arrays and one array of scratch, all live at once.
+        assert_eq(grf_live(root, "components-inside", n) - graph, 4, s"n = $n")
+        assert_eq(grf_live(root, "components-held", n) - graph, 3, s"n = $n")
+
+        // `topological_order`: the order and one array of scratch; a cycle is one array of its own.
+        assert_eq(grf_live(root, "order-inside", n) - graph, 2, s"n = $n")
+        assert_eq(grf_live(root, "order-held", n) - graph, 1, s"n = $n")
+        assert_eq(grf_live(root, "cycle-held", n) - graph, 1, s"n = $n")
+
+        // Run to the end, everything is given back.
+        for (mode, want) in [("components", s"$n\ntrue\n"), ("order", "true\n"), ("cyclic", s"$n\nfalse\n")]
+            val run = grf_run(root, mode, n)
+
+            assert(run.ok, run.err)
+            assert_eq(run.out, want, s"$mode at n = $n")
+            assert_eq(alloc_count_reported(run.err), 0, s"$mode at n = $n")
+
+    remove_dir_all(root).unwrap_or(())
+end grf_allocation_count
+
+@test("the bytes a call asks for are exactly linear in the nodes: nothing grows and nothing is copied")
+grf_bytes_linear()
+    val root = make_temp_dir("sysl-grf").unwrap()
+
+    if !grf_build(root)
+        remove_dir_all(root).unwrap_or(())
+        return
+
+    // What each run asks for beyond the graph's own bytes, at three sizes evenly spaced and between
+    // powers of two: a straight line, each step of 20000 nodes costing the same. A buffer grown by
+    // doubling would step at the powers of two (32768, 65536) and break the line.
+    //
+    // And the slope is exactly the arrays' words, one `int` each: `components` holds seven a node
+    // (three of answer, four of scratch) and `topological_order` four (one, and three), so the run
+    // making both calls asks for 11 and the run making the second alone for 4.
+    for (mode, words) in [("components", 11), ("order", 4)]
+        val one = grf_bytes(root, mode, 30000) - grf_bytes(root, "graph", 30000)
+        val two = grf_bytes(root, mode, 50000) - grf_bytes(root, "graph", 50000)
+        val three = grf_bytes(root, mode, 70000) - grf_bytes(root, "graph", 70000)
+
+        assert_eq(three - two, two - one, s"$mode: $one, $two, $three")
+        assert_eq(two - one, long(20000 * words * sizeof(int)), s"$mode: $one, $two, $three")
+
+    remove_dir_all(root).unwrap_or(())
+end grf_bytes_linear
+
+@test("an edge to a node outside the graph panics, naming the node and the edge, in either call")
+grf_outside_panics()
+    val root = make_temp_dir("sysl-grf").unwrap()
+
+    if !grf_build(root)
+        remove_dir_all(root).unwrap_or(())
+        return
+
+    val c = grf_run(root, "outside", 4)
+
+    assert(!c.ok)
+    assert(c.err.contains("sysl.graphs: node 3 has an edge to 4, which is not a node of a graph of 4"), c.err)
+
+    val t = grf_run(root, "outside-order", 4)
+
+    assert(!t.ok)
+    assert(t.err.contains("sysl.graphs: node 3 has an edge to 4, which is not a node of a graph of 4"), t.err)
+
+    val neg = grf_run(root, "negative", 3)
+
+    assert(!neg.ok)
+    assert(neg.err.contains("sysl.graphs: a graph cannot have -3 nodes"), neg.err)
+
+    remove_dir_all(root).unwrap_or(())
+end grf_outside_panics

@@ -34,5 +34,5 @@ supply_exe(into: *u8, room: usize, got: *usize) -> int
 ### `supply_get`
 
 ```sysl
-supply_get(name: *u8, name_len: usize, into: *u8, room: usize, got: *usize) -> int
+supply_get(name: *const u8, name_len: usize, into: *u8, room: usize, got: *usize) -> int
 ```

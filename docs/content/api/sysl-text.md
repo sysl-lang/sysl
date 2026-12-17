@@ -1030,7 +1030,7 @@ renders through its `Display`.
 ```sysl
 trait Search
     view(self) -> []const u8
-    view_in_place(*self) -> []const u8
+    view_in_place(*const self) -> []const u8
     slice(self, lo: usize, hi: usize) -> Self
     is_empty(self) -> bool
     starts_with(self, prefix: Self) -> bool
@@ -1097,7 +1097,7 @@ A one-byte needle never builds a table at all -- it is a single byte scan, which
 | Member | Signature | Description |
 |---|---|---|
 | `view` | `view(self) -> []const u8` | The bytes to look at. |
-| `view_in_place` | `view_in_place(*self) -> []const u8` | *The same bytes, lent from where the caller holds the receiver**, which is what every member below reads. |
+| `view_in_place` | `view_in_place(*const self) -> []const u8` | *The same bytes, lent from where the caller holds the receiver**, which is what every member below reads. |
 | `slice` | `slice(self, lo: usize, hi: usize) -> Self` | A piece of the receiver, as the receiver's own type -- what lets a trim answer with a view rather than a copy, and what a default cannot do for itself because it does not know how to build a `Self`. |
 | `is_empty` | `is_empty(self) -> bool` | There is deliberately no `len` here: both implementations already have one the compiler provides, and a trait member of that name would hide it rather than agree with it. |
 | `starts_with` | `starts_with(self, prefix: Self) -> bool` | The empty prefix is a prefix of everything, which falls out of the comparison rather than being said: two slices of no elements are equal. |

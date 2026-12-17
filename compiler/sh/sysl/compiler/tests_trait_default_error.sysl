@@ -104,7 +104,8 @@ end def_faults
 // synthesized rather than hoisted, so a reading that had not filed where it was written would stop
 // at the body's first imported name and take the rest of the walk with it -- and what that walk is
 // *for* is the complaints nothing else makes, so a bound the body needed after that line would be
-// asked for by nobody.
+// asked for by nobody. The bound asked for here is `to_string`'s: an interpolation hole asks none
+// (below).
 @test("what a default needs a bound for is asked in an expression that also calls an import")
 what_a_default_needs_a_bound_for_is_asked_beside_an_import()
     if def_no_library() then return
@@ -113,9 +114,72 @@ what_a_default_needs_a_bound_for_is_asked_beside_an_import()
         import sysl.text.cstring
 
         trait Loud
-            say(self) -> string = s"${cstring("x").len} $self"
+            say(self) -> string = s"${cstring("x").len} ${self.to_string()}"
         """).contains("'Self: Display'"),
            "the bound is asked for although the line also calls an import")
+
+@test("and beside a call of the trait's own file, as beside an import")
+what_a_default_needs_a_bound_for_is_asked_beside_a_call_of_its_own_file()
+    if def_no_library() then return
+
+    assert(def_err(raw"""
+        width() -> usize = 1
+
+        trait Loud
+            say(self) -> string = s"${width()} ${self.to_string()}"
+        """).contains("'Self: Display'"),
+           "the bound is asked for although the line also calls a function of the trait's file")
+
+// `sysl.math.decimal`'s `Rounding` is `sysl.Rounding` offered a second time, so the name the body
+// reads first is one the import reaches only through another module's alias.
+@test("and beside a name an import reaches through another module's re-export")
+what_a_default_needs_a_bound_for_is_asked_beside_a_re_export()
+    if def_no_library() then return
+
+    assert(def_err(raw"""
+        import sysl.math.decimal.Rounding
+
+        trait Loud
+            say(self) -> string = s"${Rounding.HalfEven} ${self.to_string()}"
+        """).contains("'Self: Display'"),
+           "the bound is asked for although the line also reads a re-exported name")
+
+// A hole renders through `Display` where the value has one and `Debug` where it does not, chosen at
+// each instance as `println` chooses (`reference/strings.md § Interpolation`), so `$self` needs no
+// bound -- the same body that asks one through `to_string` above.
+@test("a default interpolating its receiver asks no bound, beside an import or not")
+a_default_interpolating_its_receiver_asks_no_bound()
+    if def_no_library() then return
+
+    assert(def_faults(raw"""
+        import sysl.text.cstring
+
+        trait Loud
+            say(self) -> string = s"${cstring("x").len} $self"
+        """) == 0, "a hole beside an import asks no bound")
+    assert(def_faults(raw"""
+        trait Loud
+            say(self) -> string = s"<$self>"
+        """) == 0, "nor one alone")
+
+@test("and a type with no Display inherits it, its hole rendered through Debug")
+a_type_with_no_display_inherits_an_interpolating_default()
+    if def_no_library() then return
+
+    assert(def_ir(raw"""
+        import sysl.text.cstring
+
+        trait Loud
+            say(self) -> string = s"${cstring("x").len} $self"
+
+        struct P
+            x: int
+
+        impl Loud for P
+
+        main()
+            println(P(1).say())
+        """).contains("define"), "the program lowers")
 
 @test("and one calling an imported function correctly is accepted with no impl in sight")
 one_calling_an_imported_function_correctly_is_accepted()

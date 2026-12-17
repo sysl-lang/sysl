@@ -1,0 +1,267 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.testing.skip
+import sysl.text.{Search, split}
+
+// **How an interpolation's buffer moves its bytes, and how an integer hole is written into it.**
+// The runtime buffer's `put` (`writer_runtime.sysl`) copies the bytes it appends, and the ones a
+// growth moves to the heap, with one `llvm.memmove` where the target has a byte move to call, and a
+// byte loop where it has none. An integer hole of up to 64 bits is written by `rendered_word`
+// (`library/sysl/interp.sysl`) from its `u64` magnitude; a wider one goes to the generic renderer. A
+// hole under a specifier is written by `format_hole`, which is inlined so the write is a direct call
+// into the buffer.
+//
+// The axes, and the cells:
+// - the target: the host (`memmove`), Thumb (`memmove`, met by the image's `__aeabi_memmove`) and
+//   RV32 (the loop), each compiled to an object;
+// - where a piece lands: inside the scratch, exactly filling it, one byte past it, one piece far past
+//   it, many growths in a row, and an empty piece -- an empty literal, an empty string, an empty cut,
+//   whose first byte does not exist -- between them; a piece cut from a longer string;
+// - the integer: every width from 8 to 64 bits at its least, its greatest and its unsigned greatest,
+//   -7 and 0; `i8` -128 and `u8` 255 by name; and `i128`, `u128` past the word path;
+// - the build: `-O0` and the default level.
+//
+// Skipped: a piece read from the very buffer being written, which no interpolation can name -- every
+// hole is evaluated before the builder starts.
+
+// -- the harness ------------------------------------------------------------------------------------
+
+// What a program prints, built at `level` and run; a trap says so after whatever did come out.
+private ibm_ran_at(text: string, level: string) -> string
+    val root = make_temp_dir("sysl-ibm").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, level, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.status match
+            Signalled(n) -> s"${out.text}signal $n\n"
+            _ -> out.text
+end ibm_ran_at
+
+// The program prints `want` unoptimized and optimized alike.
+private ibm_both(text: string, want: string)
+    if xvr_no_library() then return
+
+    assert_eq(ibm_ran_at(text, "0"), want)
+    assert_eq(ibm_ran_at(text, DefaultOptimization), want)
+
+// The module `text` makes for the target `name` (the host's for `None`), unoptimized.
+private ibm_ir(text: string, name: Option[string]) -> string
+    val dir = make_temp_dir("sysl-ibm").unwrap()
+
+    write_text(s"$dir/main.sysl", text).unwrap()
+
+    val ir = emit_llvm_text(dir, name, DefaultOptimization, buf(), Some(buf())) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(e) -> if e.report.is_empty() then e.text else s"did not compile: ${analysis_report(e.report)}"
+
+    remove_dir_all(dir).unwrap_or(())
+    ir
+end ibm_ir
+
+// The body of the function whose `define` line names `name`, up to its closing brace.
+private ibm_body(ir: string, name: string) -> string
+    val lines = split(ir, "\n")
+    var out = ""
+    var inside = false
+
+    for i in 0..<lines.len
+        val line = lines[i]
+
+        if !inside && line.starts_with("define") && line.contains(name) then inside = true
+
+        if inside
+            out = out + line + "\n"
+
+            if line == "}" then return out
+    end for
+
+    out
+end ibm_body
+
+// The `define` line of the function whose name holds `name`, or "" where there is none.
+private ibm_define(ir: string, name: string) -> string
+    val lines = split(ir, "\n")
+
+    for i in 0..<lines.len
+        if lines[i].starts_with("define") && lines[i].contains(name) then return lines[i]
+
+    ""
+end ibm_define
+
+private ibm_probe() -> string = "val name = \"alice\"\n\nfor i in 0..<3\n    println(s\"id=${i} name=${name}\")\n"
+
+// -- the copy ---------------------------------------------------------------------------------------
+
+@test("on the host a buffer's put appends and grows with llvm.memmove, and walks no byte loop")
+ibm_host_put_moves()
+    if xvr_no_library() then return
+
+    val ir = ibm_ir(ibm_probe(), None)
+    val put = ibm_body(ir, "@sysl.w.buf.put(")
+
+    assert(put != "", ir)
+    assert(put.contains("call void @llvm.memmove"), put)
+    assert(!put.contains("put.step") && !put.contains("move.step"), put)
+    assert(ir.contains("declare void @llvm.memmove"), ir)
+end ibm_host_put_moves
+
+@test("on Thumb a put is llvm.memmove too, and on RV32, which has no move to call, it walks the bytes")
+ibm_bare_put()
+    if xvr_no_library() then return
+
+    for name in ["thumb-freestanding-softfp", "riscv32-freestanding"]
+        val t = target_named(name).unwrap()
+        val cc = find_backend_clang(t) match
+            Err(why) ->
+                skip(why)
+                return
+            Ok(c) -> c
+
+        val ir = ibm_ir(ibm_probe(), Some(name))
+        val put = ibm_body(ir, "@sysl.w.buf.put(")
+        val thumb = name.starts_with("thumb")
+
+        assert(put != "", s"$name:\n$ir")
+        assert(put.contains("call void @llvm.memmove") == thumb, s"$name:\n$put")
+        assert(put.contains("put.step") == !thumb && put.contains("move.step") == !thumb, s"$name:\n$put")
+
+        val dir = make_temp_dir("sysl-ibm").unwrap()
+        val made = compile_object(cc, ir, s"$dir/probe.o", t, "2")
+
+        remove_dir_all(dir).unwrap_or(())
+        assert(made.is_ok(), s"$name: the module does not compile")
+    end for
+end ibm_bare_put
+
+// `c` written `n` times.
+private ibm_run_of(c: string, n: int) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+@test("pieces inside the scratch, exactly filling it, one byte past it, and far past it keep every byte")
+ibm_scratch_edges()
+    val p63 = ibm_run_of("a", 63)
+    val p64 = ibm_run_of("b", 64)
+    val p200 = ibm_run_of("c", 200)
+    val one = "${one}"
+
+    ibm_both("val one = \"x\"\n" +
+             "val a = s\"" + p63 + one + "\"\nval b = s\"" + p64 + one + "\"\n" +
+             "val c = s\"" + p63 + one + one + "\"\nval d = s\"" + p200 + one + "\"\n" +
+             "val e = s\"" + one + p200 + "\"\n" +
+             "for t in [a, b, c, d, e]\n    println(s\"${t.bytes.len} ${t[0..<2]} ${t[t.bytes.len - 2..]}\")\n",
+             "64 aa ax\n65 bb bx\n65 aa xx\n201 cc cx\n201 xc cc\n")
+end ibm_scratch_edges
+
+@test("many growths in a row, each moving what came before, keep the bytes in order")
+ibm_many_growths()
+    ibm_both("val w = \"abcdefgh\"\nvar t = \"\"\n\nfor i in 0..<6\n" +
+             "    t = s\"${t}${w}${i}${t}\"\n\nprintln(t.bytes.len)\nprintln(t[0..<20])\n" +
+             "println(t[t.bytes.len - 9..])\n",
+             "567\nabcdefgh0abcdefgh1ab\nabcdefgh0\n")
+end ibm_many_growths
+
+@test("an empty literal, an empty string and an empty cut between pieces add nothing, on either side of the scratch")
+ibm_empty_pieces()
+    ibm_both("val e = \"\"\nval word = \"hello world\"\nval cut = word[3..<3]\nval long = \"" +
+             ibm_run_of("z", 70) + "\"\n" +
+             "println(s\"[${e}${cut}${e}]\")\n" +
+             "println(s\"${e}${long}${cut}${e}|${cut}\".bytes.len)\n" +
+             "println(s\"${word[0..<5]}${cut}${word[6..]}\")\n",
+             "[]\n71\nhelloworld\n")
+end ibm_empty_pieces
+
+@test("a piece cut from a longer string copies only the cut, inside the scratch and past it")
+ibm_cut_pieces()
+    ibm_both("val s1 = \"" + ibm_run_of("0123456789", 10) + "\"\nval a = s1[3..<7]\nval b = s1[5..<75]\n" +
+             "println(s\"<${a}>\")\nval t = s\"<${b}>\"\nprintln(t.bytes.len)\nprintln(t[0..<4])\n" +
+             "println(t[t.bytes.len - 4..])\n",
+             "<3456>\n72\n<567\n234>\n")
+end ibm_cut_pieces
+
+// -- the integer hole -------------------------------------------------------------------------------
+
+// A line per width from 8 to 64: the least, the greatest, the unsigned greatest, -7 and two zeros.
+private ibm_widths_program() -> string
+    var text = ""
+
+    for w in 8..<65
+        val i = s"i$w"
+        val u = s"u$w"
+
+        text = text + "println(s\"" + s"$w " + "${" + i + "::Min} ${" + i + "::Max} ${" + u + "::Max} ${" +
+               i + "(-7)} ${" + u + "(0)} ${" + i + "(0)}\")\n"
+    end for
+
+    text
+end ibm_widths_program
+
+// What `ibm_widths_program` prints, worked out in `i128`.
+private ibm_widths_want() -> string
+    var want = ""
+    var p: i128 = 1
+
+    for w in 1..<65
+        p *= 2
+
+        if w >= 8 then want = want + s"$w ${-(p / 2)} ${p / 2 - 1} ${p - 1} -7 0 0\n"
+
+    want
+end ibm_widths_want
+
+@test("an integer hole of every width from 8 to 64 bits renders its least, greatest, -7 and 0")
+ibm_every_width()
+    ibm_both(ibm_widths_program(), ibm_widths_want())
+
+@test("the edges by name: i64 and i8 at their least, u64 and u8 at their greatest, and i128 past the word path")
+ibm_named_edges()
+    ibm_both("val a = i64::Min\nval b = i64::Max\nval c = u64::Max\nval d: i8 = -128\nval e: u8 = 255\n" +
+             "val f = i128::Min\nval g = u128::Max\nval h = i128(-5)\nval k = -7\n" +
+             "println(s\"${a}|${b}|${c}|${d}|${e}|${k}|${0}\")\nprintln(s\"${f}|${g}|${h}\")\n",
+             "-9223372036854775808|9223372036854775807|18446744073709551615|-128|255|-7|0\n" +
+             "-170141183460469231731687303715884105728|340282366920938463463374607431768211455|-5\n")
+end ibm_named_edges
+
+@test("an integer hole of 64 bits or fewer makes no generic renderer; an i128 hole takes it")
+ibm_word_path_only()
+    if xvr_no_library() then return
+
+    val narrow = ibm_ir("val n = 42\nval m: u16 = 7\nprintln(s\"${n} ${m}\")\n", None)
+    val wide = ibm_ir("val n = i128(42)\nprintln(s\"${n}\")\n", None)
+
+    assert(!narrow.starts_with("did not compile") && ibm_define(narrow, "render_int") == "", narrow)
+    assert(ibm_define(wide, "render_int") != "", wide)
+end ibm_word_path_only
+
+@test("a hole under a specifier is written by a format_hole marked to be inlined into its builder")
+ibm_spec_hole_inlined()
+    if xvr_no_library() then return
+
+    val ir = ibm_ir("val n = 42\nprintln(f\"${n}%05d\")\n", None)
+    val line = ibm_define(ir, "format_hole")
+
+    assert(!ir.starts_with("did not compile"), ir)
+    assert(line.contains(" inlinehint "), ir)
+end ibm_spec_hole_inlined

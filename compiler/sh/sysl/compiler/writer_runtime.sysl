@@ -97,6 +97,9 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
     val read_first = str_read_text(str, e.word_bits, "%b")
     val read_ptr = str_ptr_text(str, "%b")
     val read_len = str_len_text(str, e.word_bits, "%b")
+    val moved = buffer_copy_text(e, word, "move", "got", "%bytes", "%old", "%len", "swap")
+    val put_bytes = buffer_copy_text(e, word, "put", "append", "%tail", "%src", "%n", "done")
+    val appended = s"  %some = icmp ne $word %n, 0\n  br i1 %some, label %append, label %done\nappend:\n$put_bytes"
 
     e.traps = true
 
@@ -136,18 +139,7 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
       %newcap = select i1 %bigger, $word %rounded, $word %twice
     ${str_buf_lead(word)}  %size = add $word %hsize, %newcap
     ${str_buf_header(e, "%newcap", "void")}  %old = load ptr, ptr %bufp
-      br label %move
-    move:
-      %i = phi $word [ 0, %got ], [ %inext, %step ]
-      %more = icmp ult $word %i, %len
-      br i1 %more, label %step, label %swap
-    step:
-      %sp = getelementptr i8, ptr %old, $word %i
-      %sb = load i8, ptr %sp
-      %dp = getelementptr i8, ptr %bytes, $word %i
-      store i8 %sb, ptr %dp
-      %inext = add $word %i, 1
-      br label %move
+    ${moved}
     swap:
       %inframe = icmp eq ptr %old, %scratch
       br i1 %inframe, label %install, label %drop
@@ -162,19 +154,8 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
       br label %copy
     copy:
       %buf = load ptr, ptr %bufp
-      br label %append
-    append:
-      %j = phi $word [ 0, %copy ], [ %jnext, %put ]
-      %left = icmp ult $word %j, %n
-      br i1 %left, label %put, label %done
-    put:
-      %ap = getelementptr i8, ptr %src, $word %j
-      %ab = load i8, ptr %ap
-      %at = add $word %len, %j
-      %tp = getelementptr i8, ptr %buf, $word %at
-      store i8 %ab, ptr %tp
-      %jnext = add $word %j, 1
-      br label %append
+      %tail = getelementptr i8, ptr %buf, $word %len
+    ${appended}
     done:
       store $word %need, ptr %lenp
       ret void
@@ -210,6 +191,28 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
     @sysl.vt.buf = private constant { $word, [2 x ptr] } { $word $id, [2 x ptr] [ptr @sysl.w.buf.failed, ptr @sysl.w.buf.write] }
     """
 end writer_buffer
+
+// `n` bytes copied from `src` to `dst`, then a branch to `next`: the bytes a `put` appends, or the
+// ones a growth moves to the heap. The two never overlap -- a growth's bytes go to a block just taken,
+// and an append lands past every byte a `src` read from the buffer itself could hold. Where the target
+// has a byte move to call (`slots.sysl`'s `moves_bytes`), the copy is one `llvm.memmove`, which moves
+// a vector at a time, and, where inlining makes the count a constant, becomes a few loads and stores;
+// a byte loop there was five instructions a byte. A freestanding target with no such move keeps the
+// loop, its labels named by `tag` and entered from the block `from`.
+private buffer_copy_text(e: *Emit, word: string, tag: string, from: string, dst: string, src: string, n: string,
+        next: string) -> string
+    if moves_bytes(e)
+        val fn = request_memmove(e)
+
+        return s"  call void @${fn}(ptr $dst, ptr $src, $word $n, i1 false)\n  br label %$next"
+
+    val i = s"%${tag}.i"
+    val head = s"  br label %$tag\n$tag:\n  $i = phi $word [ 0, %$from ], [ %${tag}.inext, %${tag}.step ]\n"
+    val test = s"  %${tag}.more = icmp ult $word $i, $n\n  br i1 %${tag}.more, label %${tag}.step, label %$next\n"
+    val load = s"${tag}.step:\n  %${tag}.sp = getelementptr i8, ptr $src, $word $i\n  %${tag}.sb = load i8, ptr %${tag}.sp\n"
+    val store = s"  %${tag}.dp = getelementptr i8, ptr $dst, $word $i\n  store i8 %${tag}.sb, ptr %${tag}.dp\n"
+    s"$head$test$load$store  %${tag}.inext = add $word $i, 1\n  br label %$tag"
+end buffer_copy_text
 
 // A `char` appended as its UTF-8 bytes, laid down by the encoder printing one uses -- the length
 // from the codepoint's range, as `sysl.str.char` reads it.

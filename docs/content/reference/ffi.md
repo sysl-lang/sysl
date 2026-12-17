@@ -1147,7 +1147,7 @@ which is this function:
 import sysl.slices.as_ptr
 
 @export("strlen")
-c_strlen(s: *u8) -> usize
+c_strlen(s: *const u8) -> usize
     var n: usize = 0
     while s[n] != 0 do n += 1
     n

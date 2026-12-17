@@ -118,7 +118,7 @@ const list_children: int = 1
 
 ```sysl
 struct Text
-    ptr: *u8
+    ptr: *const u8
     len: usize
 ```
 
