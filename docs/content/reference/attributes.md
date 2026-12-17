@@ -1869,7 +1869,7 @@ println(pid())
 ```
 
 ```error
-error: 'pid' comes from a '@test_only' import of 'sysl.process' — only 'sysl test' reads that import
+error: 'pid' comes from a '@test_only' import of 'sysl.process.pid' — only 'sysl test' reads that import
 ```
 
 A wildcard import may not be marked: what one brings in is whatever its module declares, which only
