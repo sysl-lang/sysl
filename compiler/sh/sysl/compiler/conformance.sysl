@@ -73,7 +73,12 @@ end check_conformance
 //   their bounds, so a parameter type left out may name them.
 //
 // A property, a setter and a member the trait does not declare are left as written.
-taken_from_trait(tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
+//
+// **What is taken as the trait wrote it is read where the trait wrote it**: every type it names is
+// spelled by its key (`trait_keyed`), so a name only the trait's file imports, or one private to the
+// trait's module, still means that type in the block's file, and a type of the same spelling there
+// is not the one it reaches.
+taken_from_trait(a: &Analysis, trait_scope: Scope, tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
     var out: Buf[MethodDecl] = buf()
 
     for m in members
@@ -85,6 +90,7 @@ taken_from_trait(tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
         end if
 
         val tm = found.unwrap()
+        val own = trait_own_names(tr, tm)
         var taken = m
 
         if tm.receiver.is_some()
@@ -94,17 +100,17 @@ taken_from_trait(tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
 
         if m.tparams.is_empty() && !tm.tparams.is_empty()
             taken.tparams = tm.tparams
-            taken.bounds = tm.bounds
-            taken.tvalues = tm.tvalues
+            taken.bounds = keyed_named_bounds(a, trait_scope, tm.bounds, own)
+            taken.tvalues = keyed_bindings(a, trait_scope, tm.tvalues, own)
             taken.tpacks = tm.tpacks
-            taken.tdefaults = tm.tdefaults
+            taken.tdefaults = keyed_bindings(a, trait_scope, tm.tdefaults, own)
         end if
 
         // **A parameter whose type names the member's own type parameters takes the type as the
         // trait wrote it**, since a call reads the written type to tell what those parameters are --
         // `map(x, f)` against `map[U](self, x: U, f: &Fn(U) -> U)` is called `a.map(3, (y: int) -> y)`.
-        // The names it holds are the ones the block's member now has, and `check_signature` still
-        // compares it with the trait's, so a name meaning something else in the block's file is told.
+        // The parameters it names are the ones the block's member now has, every other type is named by
+        // its key, and `check_signature` still compares it with the trait's.
         if same_names(taken.tparams, tm.tparams) && taken.params.len() == tm.params.len()
             var ps: Buf[Param] = buf()
 
@@ -112,8 +118,8 @@ taken_from_trait(tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
                 val q = taken.params[i]
 
                 if is_left_out_type(q.typ) && ref_mentions(tm.params[i].typ, tm.tparams) then
-                    ps.push(Param(q.span, q.name, tm.params[i].typ, q.vis, q.default, tm.params[i].by_name,
-                                  tm.params[i].rest))
+                    ps.push(Param(q.span, q.name, trait_keyed(a, trait_scope, tm.params[i].typ, own), q.vis,
+                                  q.default, tm.params[i].by_name, tm.params[i].rest))
                 else
                     ps.push(q)
 
@@ -124,6 +130,93 @@ taken_from_trait(tr: TraitDecl, members: Buf[MethodDecl]) -> Buf[MethodDecl]
 
     out
 end taken_from_trait
+
+// The names a trait's member reads as parameters rather than types: its own, the trait's, and `Self`.
+private trait_own_names(tr: TraitDecl, tm: MethodDecl) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    out.push("Self")
+
+    for n in tr.tparams
+        out.push(n)
+
+    for n in tm.tparams
+        out.push(n)
+
+    for n in tm.tpacks
+        out.push(n)
+
+    out
+end trait_own_names
+
+// **A type taken from a trait's member, with every type it names spelled by its key** as the trait's
+// file resolves the name. A key is its own answer wherever it is resolved (`type_key_of`), so the
+// block's file reads the trait's types whatever it imports or declares. A parameter's name, a name
+// the trait's file does not resolve, and a value argument are left as written.
+private trait_keyed(a: &Analysis, scope: Scope, t: TypeRef, own: Buf[string]) -> TypeRef = *t.kind match
+    NamedType(n, args) -> type_ref(t.span, NamedType(keyed_name(a, scope, n, own), keyed_refs(a, scope, args, own)))
+    ValueArgType(_) | PackType(_) | InferredResult(_) -> t
+    PtrType(inner, read_only, non_null, sync) ->
+        type_ref(t.span, PtrType(trait_keyed(a, scope, inner, own), read_only, non_null, sync))
+    RefType(inner, sync, kind) -> type_ref(t.span, RefType(trait_keyed(a, scope, inner, own), sync, kind))
+    WeakType(inner) -> type_ref(t.span, WeakType(trait_keyed(a, scope, inner, own)))
+    ArrayType(length, elem, read_only) ->
+        type_ref(t.span, ArrayType(length, trait_keyed(a, scope, elem, own), read_only))
+    VectorType(lanes, elem) -> type_ref(t.span, VectorType(lanes, trait_keyed(a, scope, elem, own)))
+    VolatileType(inner) -> type_ref(t.span, VolatileType(trait_keyed(a, scope, inner, own)))
+    TupleType(parts, results) -> type_ref(t.span, TupleType(keyed_refs(a, scope, parts, own), results))
+    FnType(params, ret, bare) ->
+        type_ref(t.span, FnType(keyed_refs(a, scope, params, own), trait_keyed(a, scope, ret, own), bare))
+    CFnType(params, ret, abandons, non_null) ->
+        type_ref(t.span, CFnType(keyed_refs(a, scope, params, own), trait_keyed(a, scope, ret, own), abandons,
+                                 non_null))
+    AssocType(base, member) -> type_ref(t.span, AssocType(trait_keyed(a, scope, base, own), member))
+    AssocArgType(name, typ) -> type_ref(t.span, AssocArgType(name, trait_keyed(a, scope, typ, own)))
+    AssocBoundArgType(name, bounds, by_where) ->
+        type_ref(t.span, AssocBoundArgType(name, keyed_bounds(a, scope, bounds, own), by_where))
+    KeptParamType(typ, lets_out) -> type_ref(t.span, KeptParamType(trait_keyed(a, scope, typ, own), lets_out))
+    SomeType(bounds) -> type_ref(t.span, SomeType(keyed_bounds(a, scope, bounds, own)))
+
+private keyed_name(a: &Analysis, scope: Scope, name: string, own: Buf[string]) -> string
+    if own.contains(name) then return name
+
+    lookup_type_key(a, scope, name).unwrap_or(name)
+
+private keyed_refs(a: &Analysis, scope: Scope, ts: Buf[TypeRef], own: Buf[string]) -> Buf[TypeRef]
+    var out: Buf[TypeRef] = buf()
+
+    for t in ts
+        out.push(trait_keyed(a, scope, t, own))
+
+    out
+end keyed_refs
+
+private keyed_bounds(a: &Analysis, scope: Scope, bounds: Buf[BoundRef], own: Buf[string]) -> Buf[BoundRef]
+    var out: Buf[BoundRef] = buf()
+
+    for b in bounds
+        out.push(BoundRef(b.span, keyed_name(a, scope, b.name, own), keyed_refs(a, scope, b.args, own)))
+
+    out
+end keyed_bounds
+
+private keyed_named_bounds(a: &Analysis, scope: Scope, named: Buf[NamedBounds], own: Buf[string]) -> Buf[NamedBounds]
+    var out: Buf[NamedBounds] = buf()
+
+    for nb in named
+        out.push(NamedBounds(nb.name, keyed_bounds(a, scope, nb.bounds, own)))
+
+    out
+end keyed_named_bounds
+
+private keyed_bindings(a: &Analysis, scope: Scope, bs: Buf[TypeBinding], own: Buf[string]) -> Buf[TypeBinding]
+    var out: Buf[TypeBinding] = buf()
+
+    for b in bs
+        out.push(TypeBinding(b.name, trait_keyed(a, scope, b.typ, own)))
+
+    out
+end keyed_bindings
 
 private same_names(x: Buf[string], y: Buf[string]) -> bool
     if x.len() != y.len() then return false

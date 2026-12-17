@@ -3,6 +3,7 @@ module sh.sysl.compiler
 
 import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
+import sysl.text.replace_all
 
 // **A member of an `impl Trait for T` block may leave out what the trait's member already declares**
 // -- a parameter's type, the result, the receiver, the member's own type parameters -- and takes it
@@ -532,3 +533,244 @@ tlo_other_members_are_refused()
     tlo_refused("struct A\n    n: int\n\nimpl A\n    f(self, x) -> int = 1\n", tlo_where)
     tlo_refused("struct A\n    n: int\n\n    f(self, x) -> int = 1\n", tlo_where)
     tlo_refused("trait T\n    f(self, x) -> int\n", tlo_where)
+
+// -- a trait written in another file ---------------------------------------------------------------
+//
+// What is left out means the type the trait's file names, whatever the block's file imports or
+// declares: each program below gives the block's file a different type of the same spelling, or none.
+// Cells: a type only the trait's file imports, a generic one, an alias, a type private to the trait's
+// module; a parameter and a result held (no type parameters), and a parameter copied in because it
+// names the member's type parameters -- a bare arrow (its bound), a `&Fn`, a tuple-taking arrow, a
+// generic struct applied to them; a trait reached through `--lib`; and the written type that names
+// the block's own type of that spelling, which is still refused.
+
+// A program of the files given, `main.sysl` among them: what it prints, or the report it was refused with.
+private tlo_files_ran(files: []const (string, string)) -> string
+    val root = make_temp_dir("sysl-tlo-files").unwrap()
+
+    write_text(s"$root/sysl.hocon", "").unwrap()
+
+    for i in 0..<files.len
+        val dir = files[i].0.last_index_of("/")
+
+        if dir.is_some() then make_dir_all(s"$root/${files[i].0[0..<dir.unwrap()]}").unwrap()
+
+        write_text(s"$root/${files[i].0}", files[i].1).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end tlo_files_ran
+
+private val tlo_geo = "module geo\n\nstruct Pt\n    x: int\n    y: int\n\nstruct Box[T]\n    v: T\n\n" +
+                      "type Line = (Pt, Pt)\n"
+
+private val tlo_shapes = raw"""
+    module shapes
+
+    import geo.{Box, Line, Pt}
+
+    trait Pen
+        dot(self, p: Pt) -> Pt
+        sum(self, p: Pt) -> int
+        over[T](self, p: Pt, f: Pt -> T) -> T
+        each[T](self, ps: []const Pt, f: (Pt, T) -> T, start: T) -> T
+        open[T](self, b: Box[T]) -> T
+        pick[T](self, b: Box[Pt], f: &Fn(Pt) -> T) -> T
+        far[T](self, l: Line, f: Line -> T) -> T
+
+    make(x: int) -> Pt = Pt(x, x + 1)
+    boxed[T](v: T) -> Box[T] = Box(v)
+    line(x: int) -> Line = (Pt(x, 0), Pt(0, x))
+    """
+
+private val tlo_pen_block = raw"""
+    impl Pen for A
+        dot(p) = p
+        sum(p) = p.x + p.y + self.k
+        over(p, f) = f(p)
+        each(ps, f, start) =
+            var acc = start
+            for q in ps
+                acc = f(q, acc)
+            acc
+        open(b) = b.v
+        pick(b, f) = f(b.v)
+        far(l, f) = f(l)
+    """
+
+private val tlo_pen_calls = raw"""
+    val a = A(100)
+    val q = a.dot(make(3))
+    println(q.x, q.y, a.sum(make(1)))
+    println(a.over(make(5), p -> p.x * 10), a.each([make(1), make(2)], (p, n) -> n + p.y, 0))
+    println(a.open(boxed("in")), a.pick(boxed(make(7)), p -> p.y), a.far(line(4), l -> l.1.y))
+    """
+
+@test("a type only the trait's file imports is the trait's in the block's file, a same-named type there notwithstanding")
+tlo_another_file_same_named_trap()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, boxed, line, make}\n\nstruct Pt\n    name: string\n\nstruct Box\n" +
+               "    w: int\n\ntype Line = int\n\nstruct A\n    k: int\n\n" + tlo_pen_block + "\n" +
+               tlo_pen_calls + "println(Pt(\"trap\").name, Box(9).w, Line(2))\n"
+
+    assert_eq(tlo_files_ran([("geo/geo.sysl", tlo_geo), ("shapes/a.sysl", tlo_shapes), ("main.sysl", main)]),
+              "3 4 103\n50 5\nin 8 4\ntrap 9 2\n")
+
+@test("a type only the trait's file imports is the trait's in a block's file that names no such type")
+tlo_another_file_no_such_name()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, boxed, line, make}\n\nstruct A\n    k: int\n\n" + tlo_pen_block + "\n" +
+               tlo_pen_calls
+
+    assert_eq(tlo_files_ran([("geo/geo.sysl", tlo_geo), ("shapes/a.sysl", tlo_shapes), ("main.sysl", main)]),
+              "3 4 103\n50 5\nin 8 4\n")
+
+@test("a type private to the trait's module is the trait's in a block in a module below it")
+tlo_a_module_private_type()
+    if !tlo_can_run() then return
+
+    val shapes = raw"""
+        module shapes
+
+        private[shapes] struct Secret
+            v: int
+
+        private[shapes] trait Pen
+            peek[T](self, s: Secret, f: Secret -> T) -> T
+            plain(self, s: Secret) -> Secret
+
+        private[shapes] hide(v: int) -> Secret = Secret(v)
+        """
+    val inner = raw"""
+        module shapes.inner
+
+        import shapes.{Pen, hide}
+
+        struct Secret
+            name: string
+
+        struct A
+            k: int
+
+        impl Pen for A
+            peek(s, f) = f(s)
+            plain(s) = s
+
+        run() =
+            val a = A(1)
+            println(a.peek(hide(4), s -> s.v + 1), a.plain(hide(6)).v, Secret("trap").name)
+        """
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", shapes), ("shapes/inner/b.sysl", inner),
+                             ("main.sysl", "import shapes.inner\n\ninner.run()\n")]),
+              "5 6 trap\n")
+
+@test("a bound a trait's member names only in its file is the trait's in the block's file")
+tlo_a_bound_only_the_trait_file_names()
+    if !tlo_can_run() then return
+
+    val geo = "module geo\n\ntrait Shape\n    area(self) -> int\n"
+    val shapes = raw"""
+        module shapes
+
+        import geo.Shape
+
+        trait Pen
+            measure[S: Shape](self, s: S) -> int
+        """
+    val main = raw"""
+        import geo
+        import shapes.Pen
+
+        trait Shape
+            other(self) -> string
+
+        struct Sq
+            n: int
+
+        impl geo.Shape for Sq
+            area(self) = self.n * self.n
+
+        struct A
+            k: int
+
+        impl Pen for A
+            measure(s) = s.area() + self.k
+
+        println(A(1).measure(Sq(3)))
+        """
+
+    assert_eq(tlo_files_ran([("geo/geo.sysl", geo), ("shapes/a.sysl", shapes), ("main.sysl", main)]), "10\n")
+
+@test("a parameter written with the block's own type of the trait's spelling is still refused")
+tlo_a_written_same_named_type_is_refused()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, boxed, line, make}\n\nstruct Pt\n    name: string\n\nstruct A\n" +
+               "    k: int\n\n" + replace_all(tlo_pen_block, "dot(p) = p", "dot(p: Pt) = make(1)") + "\n"
+    val said = tlo_files_ran([("geo/geo.sysl", tlo_geo), ("shapes/a.sysl", tlo_shapes), ("main.sysl", main)])
+
+    assert(said.contains("parameter 'p' of method 'dot' is Pt, but trait 'shapes.Pen' declares geo.Pt"), said)
+
+@test("a trait reached through --lib takes its types from the library's file, a same-named type in the program notwithstanding")
+tlo_a_trait_through_a_library()
+    if !tlo_can_run() then return
+
+    val lib = absolute_path(make_temp_dir("sysl-tlo-lib").unwrap())
+    val prog = absolute_path(make_temp_dir("sysl-tlo-prog").unwrap())
+
+    make_dir_all(s"$lib/demo/geo").unwrap()
+    write_text(s"$lib/demo/geo/geo.sysl", "module demo.geo\n\nstruct Pt\n    x: int\n    y: int\n").unwrap()
+    write_text(s"$lib/demo/demo.sysl",
+               "module demo\n\nimport demo.geo.Pt\n\ntrait Pen\n    over[T](self, p: Pt, f: Pt -> T) -> T\n" +
+               "    dot(self, p: Pt) -> Pt\n\nmake(x: int) -> Pt = Pt(x, x + 1)\n").unwrap()
+    write_text(s"$prog/sysl.hocon", "").unwrap()
+    write_text(s"$prog/main.sysl", raw"""
+        import demo.{Pen, make}
+
+        struct Pt
+            name: string
+
+        struct A
+            k: int
+
+        impl Pen for A
+            over(p, f) = f(p)
+            dot(p) = p
+
+        val a = A(1)
+        println(a.over(make(5), p -> p.x * 10), a.dot(make(2)).y, Pt("trap").name)
+        """).unwrap()
+
+    val checked = lbr_cli(["sysl", "build-lib", lib])
+
+    assert_eq(checked.0, 0, checked.1)
+
+    val built = lbr_cli(["sysl", "build", "-o", s"$prog/program", prog, "--lib", lib])
+
+    assert_eq(built.0, 0, built.1)
+
+    val ran = capture(s"$prog/program", [], "", [], true)
+
+    remove_dir_all(lib).unwrap_or(())
+    remove_dir_all(prog).unwrap_or(())
+
+    ran match
+        Err(_) -> assert(false, "the program that was built could not be run")
+        Ok(out) -> assert_eq(out.text, "50 3 trap\n")
+end tlo_a_trait_through_a_library
