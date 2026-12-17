@@ -240,6 +240,106 @@ ipl_interpolator_below_formed_group()
                          "'s\"…\"' was read where the nested functions of this block were formed, above " +
                          "it — move 's' above the nested functions, or give it another name"), said)
 
+// The refusal counts only a prefix a nested function reads from outside: one written under a binding
+// of the function's own -- a local, a parameter, one in a scope of its own, a closure's -- is that
+// binding's, and the block's interpolator below never reached it.
+@test("a nested function's own interpolator is no prefix read from outside, so one bound below the group is no refusal")
+ipl_own_interpolator_below_formed_group()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        local(n: int) -> string
+            inner() -> string
+                val s = f
+                s"${n}%03d"
+            val a = inner()
+            val s = f
+            a + "," + s"${n}%04d"
+
+        param(n: int) -> string
+            inner(s: FInterpolator) -> string = s"${n}%03d"
+            val a = inner(f)
+            val s = f
+            a + "," + s"${n}%04d"
+
+        scoped(n: int) -> string
+            inner() -> string
+                if n > 0
+                    val s = f
+                    return s"${n}%03d"
+                "none"
+            val a = inner()
+            val s = f
+            a + "," + s"${n}%04d"
+
+        closure(n: int) -> string
+            inner() -> string
+                val g = () ->
+                    val s = f
+                    s"${n}%03d"
+                val h = (s: FInterpolator) -> s"${n}%02d"
+                g() + h(f)
+            val a = inner()
+            val k = () ->
+                val s = f
+                s"${n}%05d"
+            val s = f
+            a + "," + k() + "," + s"${n}%04d"
+
+        generic(n: int) -> string
+            inner[T](x: T) -> string
+                val s = f
+                s"${x}%03d"
+            val a = inner(n) + inner(7u8)
+            val s = f
+            a + "," + s"${n}%04d"
+
+        println(local(7))
+        println(param(7))
+        println(scoped(7))
+        println(scoped(0))
+        println(closure(7))
+        println(generic(7))
+        """), "007,0007\n007,0007\n007,0007\nnone,0000\n00707,00007,0007\n007007,0007\n")
+
+@test("a nested function reading the prefix from outside as well as binding its own is still refused")
+ipl_outer_and_own_interpolator_below_formed_group()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                if n > 0
+                    val s = f
+                    return s"${n}%05d"
+                s"${n}%03d"
+            val a = inner()
+            val s = f
+            a + s"${n}%03d"
+
+        println(show(7))
+        """)
+
+    assert(said.contains("'s' is an interpolator bound below the nested function 'inner', whose " +
+                         "'s\"…\"' was read where the nested functions of this block were formed, above " +
+                         "it — move 's' above the nested functions, or give it another name"), said)
+
+    // Read from outside only past its own binding, the same: the walk follows the order of the body.
+    val past = ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                val a = s"${n}%03d"
+                val s = f
+                a + s"${n}%05d"
+            val a = inner()
+            val s = f
+            a + s"${n}%03d"
+
+        println(show(7))
+        """)
+
+    assert(past.contains("'s' is an interpolator bound below the nested function 'inner'"), past)
+
 @test("a generic body's prefix is the same binding in every instance")
 ipl_generic_body_prefix()
     if xvr_no_library() then return
