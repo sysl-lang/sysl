@@ -253,6 +253,28 @@ reported at the trait, on its own line, **even when nothing implements the trait
 It may not read a **field** of its receiver either. A bound describes behaviour and a field is
 layout, so no bound can allow one; see [generics](/reference/generics/).
 
+An interpolation hole asks for no bound, since every value renders: through `Display` where the
+implementing type has one and `Debug` where it does not, chosen at each type as `println` chooses
+([strings](/reference/strings/#interpolation)). `self.to_string()` is `Display`'s own member, so
+the same default written with it needs `trait Loud: Display`.
+
+```sysl
+trait Loud
+    say(self) -> string = s"<$self>"
+
+struct P
+    x: int
+
+impl Loud for P
+impl Loud for int
+
+println(P(1).say(), 2.say())
+```
+
+```output
+<P(x: 1)> <2>
+```
+
 **Every name in a default is resolved in the trait's module**, in its signature as well as its body.
 A default returning `Buf[int]`, or taking a struct the trait's module declares, is inherited by an
 `impl` in a module that imports neither, including one in another package. A type of the same name
