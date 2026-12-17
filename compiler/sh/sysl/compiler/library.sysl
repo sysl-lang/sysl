@@ -215,8 +215,25 @@ private library_build_of(units: Buf[Program], own: Buf[string], t: Target,
             vals.push(v)
             within.push(v.symbol)
 
-    val library = whole with { funcs = kept, vtables = tables_without(whole.vtables, dropped), vals = vals,
-                               precompiled = within, entry_point = false, own_modules = own }
+    val split = whole with { funcs = kept, vtables = tables_without(whole.vtables, dropped), vals = vals,
+                             precompiled = within, entry_point = false, own_modules = own }
+
+    // **A body holding an `asm` block whose spliced constant the assembler refuses here is left to the
+    // program** (`asm_splice.sysl`), as a gap is: the refusal is the program's only where it reaches
+    // the body, so this half -- built for every program, the ones that never call it too -- neither
+    // refuses it nor carries instructions that would not assemble. Every caller goes with it, so the
+    // half names nothing a program that does not reach it would leave undefined.
+    val held = splice_held_bodies(done.an)
+    val library = if held.is_empty() then split else library_deferring_gaps(split, held, true)
+
+    if !held.is_empty()
+        var advertised: Buf[string] = buf()
+
+        for name in determined
+            if !holds_string(library.precompiled, name) then advertised.push(name)
+
+        determined = advertised
+    end if
 
     val report = errors_of(done.an.diagnostics())
 
@@ -330,13 +347,16 @@ end sorted_names
 //
 // It is a **second** lowering rather than a prediction, because which forms a body reaches is what
 // the lowering itself answers and nothing before it knows.
-library_deferring_gaps(p: TProgram, gaps: Buf[(string, string)]) -> TProgram
+//
+// `every_caller` leaves every caller of a gap to the program too, and every table naming one, so the
+// half names none of them (`gap_closure`).
+library_deferring_gaps(p: TProgram, gaps: Buf[(string, string)], every_caller: bool = false) -> TProgram
     var gapped: Buf[string] = buf()
 
     for gap in gaps
         if !holds_string(gapped, gap.0) then gapped.push(gap.0)
 
-    val grown = gap_closure(p, gapped)
+    val grown = gap_closure(p, gapped, every_caller)
 
     var kept: Buf[TFunc] = buf()
     var dropped: Buf[string] = buf()
@@ -353,6 +373,7 @@ library_deferring_gaps(p: TProgram, gaps: Buf[(string, string)]) -> TProgram
         else
             kept.push(f)
 
+            if every_caller then dropped.push(f.name)
             if !holds_string(out, f.name) then out.push(f.name)
 
     p with { funcs = kept, vtables = tables_without(p.vtables, dropped), precompiled = out }

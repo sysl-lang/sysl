@@ -70,6 +70,12 @@ private struct Pending
     at: Span
     tracked: bool
     unavailable: bool
+    // For a constant an `asm` block spliced (`splice_refused`): the body holding the block. Such a
+    // refusal is held rather than said (`Analysis.splice_holds`), and said only where the program
+    // reaches the body it would be said in.
+    spliced: Option[string]
+    // Said where it is written, whoever calls the body: a block's own constant.
+    at_block: bool
 end Pending
 
 // Every call that asked for each instance, first or later: `edge_list` holds them, `edge_at` finds one
@@ -217,7 +223,7 @@ compile_notice_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) ->
     // A body read at type arguments is told later, at every call that reaches it (`tell_notices`).
     if any then
         pending.push(Pending(cx.func_name, cx.scope.module_name, said.unwrap(), name == "compile_error",
-                             pos, cx.scope, span, false, false))
+                             pos, cx.scope, span, false, false, None, false))
         return TExpr(span, TZero(Unit))
 
     if file_for_callers(cx, span, said.unwrap(), name == "compile_error", pos, false) then
@@ -241,6 +247,11 @@ unavailable_to_callers(cx: &Analyzer, span: Span, message: string) -> bool =
 // (`asm_splice.sysl`): it is said as a `compile_error(message, at = name)` there would be -- at the
 // argument the outside call wrote, where `name` is a parameter of the function being read -- and at
 // the block where the constant is the function's own.
+//
+// **It is the program's only where the program REACHES it** (`check_splice_holds`): every one is
+// held, with the body it would be said in, and said once the program is pruned. A library body
+// nothing reaches -- the standard module's `fenv` reading `fpcr` in a build that keeps to the general
+// registers -- refuses nothing, and a build OF a library leaves each such body to the program.
 splice_refused(cx: &Analyzer, span: Span, message: string, name: string)
     val pos = notice_arg(cx, Expr(span, Ident(name)))
     var any = false
@@ -250,20 +261,22 @@ splice_refused(cx: &Analyzer, span: Span, message: string, name: string)
 
     if any
         pending.push(Pending(cx.func_name, cx.scope.module_name, message, true, pos, cx.scope, span,
-                             false, false))
-    else if !file_for_callers(cx, span, message, true, pos, false)
-        cx.an.fault(cx.scope, span, message)
+                             false, false, Some(cx.body), false))
+    else if !file_for_callers(cx, span, message, true, pos, false, Some(cx.body))
+        pending.push(Pending(cx.body, cx.scope.module_name, message, true, pos, cx.scope, span,
+                             false, false, Some(cx.body), true))
 end splice_refused
 
 private file_for_callers(cx: &Analyzer, span: Span, message: string, error: bool,
-                         pos: Option[NoticeArg], unavailable: bool) -> bool
+                         pos: Option[NoticeArg], unavailable: bool,
+                         spliced: Option[string] = None) -> bool
     if cx.at_definition || !tracked(cx.an, cx.body) then return false
 
     for b in cx.subst
         if b.name != "Self" then return false
 
     pending.push(Pending(cx.body,cx.scope.module_name, message, error, pos, cx.scope, span, true,
-                         unavailable))
+                         unavailable, spliced, false))
 
     true
 end file_for_callers
@@ -299,11 +312,11 @@ private var told: Map[string, bool] = map()
 private var seen: Map[string, bool] = map()
 
 private walk_notice(a: &Analysis, p: Pending, name: string, arg: Option[NoticeArg], depth: int)
-    val ids = callers.get(name)
+    val ids = if p.at_block then None else callers.get(name)
 
     if ids.is_none()
         // A tracked function nothing calls has no caller to tell.
-        if !p.tracked then say_notice(a, p, p.scope, p.at)
+        if !p.tracked then say_notice(a, p, p.scope, p.at, p.spliced.unwrap_or(name))
 
         return
 
@@ -335,18 +348,20 @@ private walk_notice(a: &Analysis, p: Pending, name: string, arg: Option[NoticeAr
             val next = if written.is_some() then handed_on(a, e.by, written.unwrap(), arg) else None
 
             walk_notice(a, p, e.by, next, depth + 1)
-        else if written.is_some() then say_notice(a, p, e.site, written.unwrap().0.span)
-        else say_notice(a, p, e.site, e.at)
+        else if written.is_some() then say_notice(a, p, e.site, written.unwrap().0.span, e.body)
+        else say_notice(a, p, e.site, e.at, e.body)
 end walk_notice
 
-private say_notice(a: &Analysis, p: Pending, site: Scope, at: Span)
+// Says `p` at `at` in `site`, which the body `within` holds.
+private say_notice(a: &Analysis, p: Pending, site: Scope, at: Span, within: string)
     val key = s"${site.src.name}|${at.start}|${at.end}|${p.error}|${p.message}"
 
     if told.has(key) then return
 
     told.put(key, true)
 
-    if p.unavailable then a.fault_unavailable(site, at, p.message)
+    if p.spliced.is_some() then a.splice_holds.push(SpliceHold(p.spliced.unwrap(), within, site, at, p.message))
+    else if p.unavailable then a.fault_unavailable(site, at, p.message)
     else if p.error then a.fault(site, at, p.message)
     else a.caution(site, at, p.message)
 end say_notice

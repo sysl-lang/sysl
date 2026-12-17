@@ -418,16 +418,86 @@ hnt_own_spliced_string()
                 "the assembler for aarch64 does not take 'zzz_el1' here, in 'mrs {v}, zzz_el1': " +
                 "expected readable system register", 15, 17)
 
-    // A local const is the block's own word, so it is refused at the block, called or not.
+    // A local const is the block's own word, so it is refused at the block -- where the program
+    // reaches the function, and not where nothing does.
     val own_refusal = "the assembler for aarch64 does not take 'nowhere_el1' here, in 'mrs {v}, nowhere_el1': " +
         "expected readable system register"
 
     hnt_refused(hnt_build(hnt_own_const + "println(own())\n", "aarch64-freestanding").0, own_refusal, 6, 9)
-    hnt_refused(hnt_build(hnt_own_const + "println(1)\n", "aarch64-freestanding").0, own_refusal, 6, 9)
+    hnt_ir(hnt_own_const + "println(1)\n", "aarch64-freestanding")
 
     assert(hnt_ir(hnt_spliced + "println(through(\"cntvct_el0\"))\n", "aarch64-freestanding")
                .contains(", cntvct_el0\""), "the known register is written into the instruction")
 end hnt_own_spliced_string
+
+// -- a refusal is the program's where the program reaches it ------------------------------------------
+
+@test("a refused register in a body nothing reaches refuses nothing, however it was typed")
+hnt_unreached_splice_refuses_nothing()
+    if !hnt_ready() then return
+
+    // Typed, since it is written in the program, and pruned: the body holding the call is never kept.
+    hnt_ir(hnt_spliced + "unused() -> u64 = through(\"zzz_el1\")\nprintln(1)\n", "aarch64-freestanding")
+
+    // Two unreached bodies, one calling the other: still nothing.
+    hnt_ir(hnt_spliced + "unused() -> u64 = through(\"zzz_el1\")\nalso() -> u64 = unused()\nprintln(1)\n",
+           "aarch64-freestanding")
+
+    // An unreached refused call beside a reached good one: the good one is emitted.
+    assert(hnt_ir(hnt_spliced + "unused() -> u64 = through(\"zzz_el1\")\nprintln(through(\"cntvct_el0\"))\n",
+                  "aarch64-freestanding").contains(", cntvct_el0\""), "the reached register is emitted")
+end hnt_unreached_splice_refuses_nothing
+
+@test("a refused register reached through a chain of bodies is refused once, at the string the chain was handed")
+hnt_reached_splice_is_refused()
+    if !hnt_ready() then return
+
+    val refusal = "the assembler for aarch64 does not take 'zzz_el1' here, in 'mrs {v}, zzz_el1': " +
+        "expected readable system register"
+
+    // The fixture is 14 lines, so `unused` is line 15 and its string starts at column 27.
+    hnt_refused(hnt_build(hnt_spliced + "unused() -> u64 = through(\"zzz_el1\")\nused() -> u64 = unused()\n" +
+                          "println(used())\n", "aarch64-freestanding").0, refusal, 15, 27)
+
+    // Reached from two places, it is still one refusal at the one string.
+    hnt_refused(hnt_build(hnt_spliced + "unused() -> u64 = through(\"zzz_el1\")\nprintln(unused())\n" +
+                          "println(unused())\n", "aarch64-freestanding").0, refusal, 15, 27)
+
+    // A reached body and an unreached one each writing a refused string: only the reached one is told.
+    hnt_refused(hnt_build(hnt_spliced + "unused() -> u64 = through(\"yyy_el1\")\nused() -> u64 = through(\"zzz_el1\")\n" +
+                          "println(used())\n", "aarch64-freestanding").0, refusal, 16, 25)
+end hnt_reached_splice_is_refused
+
+@test("a refused @track_caller block is told at the reached calls of it, and not at an unreached one")
+hnt_tracked_splice_reach()
+    if !hnt_ready() then return
+
+    val tracked = raw"""
+        @track_caller
+        own() -> u64
+            const name = "nowhere_el1"
+            var v: u64 = 0
+
+            asm
+                [aarch64]
+                    "mrs {v}, {name}"
+                    out v : reg
+                [x86_64, x86, thumb, riscv64, riscv32, wasm32, craft] unavailable "no mrs"
+
+            v
+        end own
+
+        unused() -> u64 = own()
+
+        """
+
+    val refusal = "the assembler for aarch64 does not take 'nowhere_el1' here, in 'mrs {v}, nowhere_el1': " +
+        "expected readable system register"
+
+    // `unused` is line 15 and `println(own())` line 17; only the latter is reached.
+    hnt_refused(hnt_build(tracked + "println(own())\n", "aarch64-freestanding").0, refusal, 17, 9)
+    hnt_ir(tracked + "println(1)\n", "aarch64-freestanding")
+end hnt_tracked_splice_reach
 
 // -- a refusal is the caller's ------------------------------------------------------------------------
 

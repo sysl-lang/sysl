@@ -2,6 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
 import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 import sysl.text.{Search, split, str_builder}
@@ -19,6 +20,56 @@ import sysl.text.{Search, split, str_builder}
 // and Thumb, whose operand registers have one spelling whatever the operand's type; on another
 // machine, or where clang cannot be run, the block goes on unchecked and the back end remains the
 // one that refuses it.
+//
+// **A refusal is the program's only where the program REACHES it** (`check_splice_holds`): the check
+// asks about a body as it is typed, and a library body is typed whether or not anything the program
+// keeps calls it. So each refusal is held with the body it would be said in, and said once the program
+// is pruned -- as a floating-point value under `general_regs_only` is (`codegen_features.sysl`). A
+// build OF a library says none of them: each body holding a refused block is left to the program
+// (`library.sysl`), which compiles it from source and is refused there if it reaches it.
+
+// A refusal kept until the program is pruned: the body whose block was refused (`holder`), the body
+// the refusal is said in (`within`, the holder itself or a caller), and where and what it says.
+struct SpliceHold
+    holder: string
+    within: string
+    scope: Scope
+    at: Span
+    message: string
+end SpliceHold
+
+// Says each held refusal whose body the program keeps. A body the program typed and pruned away
+// is not reached; anything else it is said in -- the entry file's statements -- is.
+check_splice_holds(a: &Analysis, emitted: TProgram, own: Buf[string], pruned: bool)
+    if a.splice_holds.is_empty() || !a.producing.is_empty() then return
+
+    val p = if pruned then emitted else prune(emitted, own)
+    var typed: Set[string] = set()
+    var kept: Set[string] = set()
+
+    for i in 0..<emitted.funcs.len()
+        typed.add(emitted.funcs[i].name)
+
+    for i in 0..<p.funcs.len()
+        kept.add(p.funcs[i].name)
+
+    for h in a.splice_holds
+        if typed.has(h.within) && !kept.has(h.within) then continue
+
+        a.fault(h.scope, h.at, h.message)
+end check_splice_holds
+
+// The bodies a build of a library leaves to the program, each with its first refusal, as the gaps
+// `library_deferring_gaps` defers.
+splice_held_bodies(a: &Analysis) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+    var seen: Set[string] = set()
+
+    for h in a.splice_holds
+        if seen.add(h.holder) then out.push((h.holder, h.message))
+
+    out
+end splice_held_bodies
 
 // One constant string a block's instructions were given: the name in the braces and the text.
 struct SplicedString
