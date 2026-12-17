@@ -1518,7 +1518,7 @@ idle()
 **A processor without an instruction refuses the call**, naming the target and the processors that
 have it, so a module that uses one and is also built for other processors puts those lines behind an
 `#if` for one of them. A library function's refusal is a `compile_error` in a
-[`@track_caller`](/reference/attributes/#track_caller-a-function-that-reports-its-callers-line)
+[`@track_caller`](/reference/attributes/#track-caller-a-function-that-reports-its-caller-s-line)
 function, which is why it is told at the program's call. The system registers and maintenance forms
 are AArch64's alone:
 

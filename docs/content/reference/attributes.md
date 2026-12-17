@@ -2560,7 +2560,7 @@ printing this value shows only '<fn>': a callable carries nothing to show; print
 
 **In a `@track_caller` function the form is the caller's.** A function read at no type arguments has
 no instance to walk back from, so its form is told where it is written — unless the function is
-[`@track_caller`](#track_caller-a-function-that-reports-its-callers-line), which hands its callers
+[`@track_caller`](#track-caller-a-function-that-reports-its-caller-s-line), which hands its callers
 what goes wrong in it. There the form is told at each call of the function, once for each call, and
 not at all where nothing calls it. Through a chain of `@track_caller` functions it reaches the first
 caller that is not one, as a panic's line does, and `at = p` still names the argument.
@@ -2601,7 +2601,7 @@ expect_int[bool]()
 format '%d' expects an integer, but the value has type bool
 ```
 
-An `asm` block's [`unavailable`](inline-assembly.md#when-there-is-genuinely-no-answer) arm
+An `asm` block's [`unavailable`](/reference/inline-assembly/#when-there-is-genuinely-no-answer) arm
 is a refusal of the same kind, and in a `@track_caller` function it is told at each call too.
 
 Both are names a program may take for its own: a function or a local called `compile_warning` is
@@ -3388,7 +3388,7 @@ held
 A failed `positive(-1)` prints `panic: not positive (main.sysl:<the line of the call>)`.
 
 **What it refuses while compiling is the caller's as well.** A
-[`compile_error` or `compile_warning`](#compile_warning-and-compile_error-telling-the-caller-while-compiling)
+[`compile_error` or `compile_warning`](#compile-warning-and-compile-error-telling-the-caller-while-compiling)
 reached in a `@track_caller` function with no type arguments, or an `asm` block's `unavailable` arm
 there, is told at each call of the function rather than where it is written, and a function nothing
 calls says nothing. A method is no different: its refusal is told at each `x.m()`, at the member's
