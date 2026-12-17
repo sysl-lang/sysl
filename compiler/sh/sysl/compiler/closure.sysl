@@ -2245,9 +2245,11 @@ private on_receiver(e: Expr, recv: Expr) -> Expr = *e.kind match
 // outer name exactly as it would anywhere else, and a name that resolves to a declaration rather
 // than to a local is reached the way any other function reaches it.
 //
-// `keep` is asked of each such name with `false`, and with `true` of an interpolation prefix the
-// body did declare: whether the scope around has an interpolator under it, which the body's own
-// binding does not hide unless it is one.
+// `keep` is asked of each such name with `false`, and with `true` of every interpolation prefix:
+// whether the scope around has an interpolator under it, which no binding that is none hides -- the
+// body's own or one around it. A prefix is never asked with `false`, so a binding of its name that is
+// no interpolator is not read by it, and a nested function's group does not wait for one written
+// below it.
 captures_where(keep: &Fn(string, bool) -> bool, body: Buf[Stmt], bound: Buf[string]) -> Buf[string]
     var found: Buf[string] = buf()
 
@@ -2408,18 +2410,16 @@ private read_expr(keep: &Fn(string, bool) -> bool, e: Expr, bound: Buf[string], 
 
             for item in fields
                 read_expr(keep, item.value, bound, found)
-        // A prefix is looked up among interpolators, so a binding of the body that is none does
-        // not hide the one outside it: past such a binding `keep` is asked for an interpolator. Where
-        // the innermost binding outside is none either, one further out is captured under its alias.
+        // A prefix is looked up among interpolators, so a binding that is none -- the body's own or
+        // one around it -- hides nothing and is no read of that binding: `keep` is asked only for an
+        // interpolator. Where the innermost binding outside is none, one further out is captured under
+        // its alias. A walk that asks `keep` nothing for a prefix therefore finds no name in one.
         Interp(callee, _, holes) ->
             *callee.kind match
                 Ident(n) ->
-                    if !names_hold(bound, n) then read_expr(keep, callee, bound, found)
-
                     val held = if keep(n, true) then n else prefix_alias(n)
 
-                    if (held != n || names_hold(bound, n)) && !names_hold(*found, held) && keep(held, true) then
-                        found.push(held)
+                    if !names_hold(*found, held) && keep(held, true) then found.push(held)
                 _ -> read_expr(keep, callee, bound, found)
 
             for h in holes

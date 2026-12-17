@@ -45,6 +45,7 @@ end grouped_block
 struct BlockGroup
     pending: Buf[FuncDecl]
     needs: Buf[string]
+    prefixes: Buf[(string, string)]
     awaiting: bool
     in_view: usize
     declared: usize
@@ -61,7 +62,12 @@ open_group(cx: &Analyzer, stmts: Buf[Stmt]) -> BlockGroup
     for pending_need in cx.pending_needs
         needs.push(pending_need)
 
-    val was = BlockGroup(pending, needs, cx.awaiting_needs, cx.nested.len(),
+    var prefixes: Buf[(string, string)] = buf()
+
+    for item in cx.prefix_waits
+        prefixes.push(item)
+
+    val was = BlockGroup(pending, needs, prefixes, cx.awaiting_needs, cx.nested.len(),
                          cx.block_declares.len())
 
     open_block_group(cx, stmts)
@@ -78,6 +84,11 @@ close_group(cx: &Analyzer, was: BlockGroup)
 
     for need in was.needs
         cx.pending_needs.push(need)
+
+    cx.prefix_waits.truncate(0)
+
+    for item in was.prefixes
+        cx.prefix_waits.push(item)
 
     cx.awaiting_needs = was.awaiting
     cx.nested.truncate(was.in_view)
@@ -122,6 +133,11 @@ open_block_group(cx: &Analyzer, stmts: Buf[Stmt])
 
     for need in needs
         cx.pending_needs.push(need)
+
+    cx.prefix_waits.truncate(0)
+
+    for item in group_prefixes(cx.pending_nested, binds)
+        cx.prefix_waits.push(item)
 
     cx.awaiting_needs = false
 end open_block_group
@@ -199,6 +215,8 @@ end refuse_nested_placement
 // written below it. The lowered environment sits at that point, exactly as it would have sat at the
 // first function.
 settle_needs(cx: &Analyzer, span: Span, s: Stmt) -> Buf[TStmt]
+    refuse_late_interpolator(cx, span, s)
+
     if !cx.pending_needs.is_empty()
         var bound: Buf[string] = buf()
 
@@ -226,6 +244,26 @@ settle_needs(cx: &Analyzer, span: Span, s: Stmt) -> Buf[TStmt]
     cx.awaiting_needs = false
     lower_nested_group(cx, span, group)
 end settle_needs
+
+// **An interpolator bound below a group already lowered is one its prefixes could not name.** A
+// prefix is read where the group is lowered, past every binding of its name that is no interpolator,
+// so a binding further down is no need of the group: it may be called above one. Where that binding
+// turns out to be an interpolator, the prefix would have been it had the group waited, and the
+// library's instead is a meaning nobody wrote -- so it is refused rather than taken silently.
+private refuse_late_interpolator(cx: &Analyzer, span: Span, s: Stmt)
+    if cx.prefix_waits.is_empty() || !cx.pending_nested.is_empty() then return
+
+    var bound: Buf[string] = buf()
+
+    block_binds(s, &bound)
+
+    for (n, fname) in cx.prefix_waits
+        if holds_string(bound, n) && !holds_string(cx.refused_nested, fname) && interpolator_local(cx, n)
+            cx.fault(span, s"'$n' is an interpolator bound below the nested function '$fname', whose " +
+                     s"'$n\"…\"' was read where the nested functions of this block were formed, above " +
+                     s"it — move '$n' above the nested functions, or give it another name")
+    end for
+end refuse_late_interpolator
 
 // The body of a value block, in whatever scope the caller has established -- a match arm runs this
 // after declaring its pattern bindings, so they are visible to the body.
