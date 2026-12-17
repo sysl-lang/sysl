@@ -13,10 +13,12 @@ import sysl.text.{cstring}
 //
 // The axes: the arity (0 and 4, which the library writes; 5, the first supplied; 8 and 16); what the
 // callable is (a closure, a capturing closure, a named function, a method partially applied with
-// `_`, a type of one's own implementing the trait); where it stands (called directly, a generic bound
-// written as `Fn(…)` and as `FnN[…]` by name, a `&Fn` object, a `&sync Fn` crossing to a thread, a
-// struct field, a `Buf` element); `@no_alloc` (a bound accepted, a box refused as at arity 1); what is
-// refused (a wrong argument count, a closure of another arity, a trait named with the wrong count);
+// `_`, a type of one's own implementing the trait, a closure handing back a closure, a function's
+// `&f` address as a C function pointer); where it stands (called directly, inside an interpolation
+// hole, a generic bound written as `Fn(…)` and as `FnN[…]` by name, a `&Fn` object, a `&sync Fn`
+// crossing to a thread, a struct field, a `Buf` element); `@no_alloc` (a bound accepted, a box
+// refused as at arity 1); what is refused (a wrong argument count, a closure of another arity, a trait
+// named with the wrong count, an argument passed by name, as at arity 1);
 // name lookup (a program's own type spelled `Fn5` or `Fn1` does not stand in for the sugar, and still
 // wins where the program names it); separate compilation (a library root's function taking a wide
 // callable, and a trait default doing so, linked through its `.syslib`); drops (a capture with a
@@ -207,6 +209,39 @@ wfa_capturing_closures() =
             println(f16(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2))
         """, "n3 103\nn3 200\n")
 
+@test("a 5-parameter closure called inside an interpolation hole")
+wfa_called_in_interpolation() =
+    wfa_prints(raw"""
+        main()
+            val f = (a: int, b: int, c: int, d: int, e: int) -> a + b + c + d + e
+            println(s"${f(1, 2, 3, 4, 5)}")
+        """, "15\n")
+
+@test("the address of a function of 5 and 8 parameters is a C function pointer, called")
+wfa_function_addresses() =
+    wfa_prints(raw"""
+        add5(a: int, b: int, c: int, d: int, e: int) -> int = a + b + c + d + e
+        pick8(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) -> int = h - a
+
+        main()
+            val p: *extern(int, int, int, int, int) -> int = &add5
+            val q: *extern(int, int, int, int, int, int, int, int) -> int = &pick8
+            println(p(1, 2, 3, 4, 5), q(1, 0, 0, 0, 0, 0, 0, 9))
+        """, "15 8\n")
+
+@test("a 5-parameter closure hands back a capturing 5-parameter closure, inferred and boxed")
+wfa_closure_returning_closure() =
+    wfa_prints(raw"""
+        main()
+            val k = 100
+            val mk = (a: int, b: int, c: int, d: int, e: int) -> (v: int, w: int, x: int, y: int, z: int) -> a + e + v + z + k
+            val g = mk(1, 0, 0, 0, 2)
+            println(g(10, 0, 0, 0, 20))
+            val outer: &Fn(int, int, int, int, int) -> &Fn(int, int, int, int, int) -> int =
+                (a, b, c, d, e) -> (v, w, x, y, z) -> a * v + e * z
+            println(outer(2, 0, 0, 0, 3)(5, 0, 0, 0, 7))
+        """, "133\n31\n")
+
 // -- every place a callable stands ----------------------------------------------------------------
 
 @test("a generic bound of 5, 8 and 16 parameters, instantiated twice")
@@ -333,6 +368,23 @@ wfa_supplied_trait_arity() =
         main()
             println(0)
         """), "trait 'Fn6' takes 7 type arguments, but 3 type arguments were given")
+
+// A call trait carries the types and not the names (`reference/declarations.md`), so a closure
+// takes no argument by name at any arity -- the wide one is told exactly what the narrow one is.
+@test("a named argument to a 5-parameter closure is refused as one to a 1-parameter closure is")
+wfa_named_argument_refused() =
+    val want = "'e = …' names an argument, and this is not a call to a declaration that names its parameters"
+
+    wfa_says(wfa_refused(raw"""
+        main()
+            val f = (a: int, b: int, c: int, d: int, e: int) -> a + b + c + d + e
+            println(f(1, 2, 3, 4, e = 5))
+        """), want)
+    wfa_says(wfa_refused(raw"""
+        main()
+            val f = (e: int) -> e
+            println(f(e = 5))
+        """), want)
 
 // -- name lookup --------------------------------------------------------------------------------------
 
