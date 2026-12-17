@@ -1894,10 +1894,11 @@ println(store[0], store[3], heap[1])
 7 8 9
 ```
 
-**A read-only view still allows `&`.** `&xs[0]` is a `*T` the moment it is written, the tier where
-the guarantees stop, and it is how a view reaches a C function taking a pointer and a length. The
-library's own `find_byte` is `memchr` over exactly this, and a read-only view that could not yield
-an address could not be passed to C at all. This is *not* the rule for a `val` itself, where
+**A read-only view still allows `&`.** `&xs[0]` is a `*const T` — the address, read through and
+not written ([memory](/reference/memory/#const-t-a-pointer-that-is-read-through-and-not-written)) —
+and it is how a view reaches a C function taking a `const T *` and a length. The library's own
+`find_byte` is `memchr` over exactly this, and a read-only view that could not yield an address could
+not be passed to C at all. This is *not* the rule for a `val` itself, where
 `&k[0]` is refused: a `val` is storage whose promise is kept where it was made, and a view is a value
 whose promise is about writing through it.
 

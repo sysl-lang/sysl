@@ -18,8 +18,9 @@ import sysl.process.capture
 // the path (the element, a field of it, an array field's element, a nested field's method, a `ref`
 // of a `ref`); how the method is reached (inherent, through a trait, through a generic `T` bound);
 // where the view lives (a parameter, a local, a nested `[]const []const`, a closure's capture). The
-// controls, accepted with their output: a `(self)` method, a `ref` that only reads, `&xs[0]` (a raw
-// pointer, as `reference/arrays.md` shows), an element that is a `&P` box, a `[]int` field of an
+// controls, accepted with their output: a `(self)` method, a `ref` that only reads, a read through
+// `&xs[0]` (a `*const P`, as `reference/memory.md` says, so a write through it is refused even where
+// the pointer's type is inferred), an element that is a `&P` box, a `[]int` field of an
 // element, a `[]const` of writable `[]P` views, and a `[]P`. Build modes, targets and the counted heap
 // are skipped: the change is in what analysis refuses, and the accepted programs lower as before.
 
@@ -236,19 +237,32 @@ cwh_increments()
         """, cwh_assign, "18:5")
 end cwh_increments
 
-@test("reading through a []const's elements is accepted: a (self) method, a ref that only reads, and &xs[0]")
+@test("reading through a []const's elements is accepted: a (self) method, a ref that only reads, and a read through &xs[0]")
 cwh_reads_accepted()
     cwh_prints(raw"""
         go(xs: []const P) -> int
             ref r = xs[0]
             ref g = xs[0].f
             val p = &xs[0]
-            (*p).n = 40
-            xs[0].get() + r.n + g.n
+            xs[0].get() + r.n + g.n + (*p).n
         var ps = [P(1, In(2), [0, 0], [])]
         println(go(ps))
-        """, "82\n")
+        """, "5\n")
 end cwh_reads_accepted
+
+@test("&xs[0] of a []const is a *const T even where the pointer's type is inferred, so a write through it is refused")
+cwh_address_is_const()
+    cwh_refused(raw"""
+        go(xs: []const P)
+            val p = &xs[0]
+            (*p).n = 40
+        """, "this is reached through a '*const P', which may be read and not written", "19:5")
+    cwh_refused(raw"""
+        go(xs: []const P)
+            val p = &xs[0].f
+            (*p).n += 1
+        """, "this is reached through a '*const In', which may be read and not written", "19:5")
+end cwh_address_is_const
 
 @test("a []const's elements that are boxes, views or a writable view are written through as before")
 cwh_addresses_accepted()
