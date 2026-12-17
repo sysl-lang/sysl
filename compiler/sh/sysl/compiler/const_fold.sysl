@@ -250,6 +250,18 @@ const_fold(cx: &Analyzer, e: Expr) -> Option[Const] = *e.kind match
     TraitTest(subject, bounds) -> trait_test(cx, e.span, subject, bounds)
     OffsetOf(t, field) -> offset_bytes(cx, e.span, measured(cx, t), field)
 
+    // A value read where another declaration wrote it folds in that file's names, under the
+    // reading's own bindings.
+    ReadAt(home, value) ->
+        val here = cx.scope
+
+        cx.scope = trait_scope_of(cx.an, home)
+
+        val folded = const_fold(cx, value)
+
+        cx.scope = here
+        folded
+
     // `T::Min` and `T::Max` on a built-in integer are constants for the reason `sizeof` is: the
     // answer is a property of the type and is known once the type is.
     //
@@ -1103,7 +1115,16 @@ private awaits_instantiation(cx: &Analyzer, e: Expr) -> bool = *e.kind match
     Compare(operands, _) ->
         operands.len() == 2 && (awaits_instantiation(cx, operands[0]) ||
                                 awaits_instantiation(cx, operands[1]))
-    Call(callee, args) -> args.len() == 1 && is_bare_name(callee) && awaits_instantiation(cx, args[0])
+    Call(callee, args) -> args.len() == 1 && is_named_callee(callee) && awaits_instantiation(cx, args[0])
+    ReadAt(home, value) ->
+        val here = cx.scope
+
+        cx.scope = trait_scope_of(cx.an, home)
+
+        val waits = awaits_instantiation(cx, value)
+
+        cx.scope = here
+        waits
     // A choice waits where what it tests, or what a branch comes to, does.
     IfExpr(cond, then_body, else_body, _) ->
         awaits_instantiation(cx, cond) || branch_awaits(cx, then_body) ||
@@ -1128,8 +1149,10 @@ private branch_awaits(cx: &Analyzer, body: Buf[Stmt]) -> bool
     false
 end branch_awaits
 
-private is_bare_name(e: Expr) -> bool = *e.kind match
+// A callee written as a name, bare or reached through its module -- `cells` or `z.cells`.
+private[compiler] is_named_callee(e: Expr) -> bool = *e.kind match
     Ident(_) -> true
+    Field(receiver, _, _) -> is_named_callee(receiver)
     _ -> false
 
 private is_abstract_underlying(t: Type) -> bool = underlying(t) match
