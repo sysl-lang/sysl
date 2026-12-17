@@ -243,6 +243,117 @@ Without the marker a body is still expected (`indent expected`). The library's
 [`AnyBits`](/library/core/#anybits-storage-whose-every-bit-pattern-is-a-value) is such a trait, and
 the compiler decides its membership.
 
+### A member may leave out what its trait declares
+
+**A member of an `impl Trait for T` block takes from the trait's member whatever it leaves out**:
+
+- a parameter's type, written as the name alone;
+- the result;
+- the receiver;
+- the member's own type parameters.
+
+The body is read against the trait's signature exactly as if the types had been written. A
+parameter's type is the one the trait declares at the same position, and the names are the block's
+own:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+trait Pen
+    dot(*self, x: u32, s: string, b: *Buf[i64]) -> i64
+
+struct Adapter
+    root: i64
+
+impl Pen for Adapter
+    dot(x, s, b) = i64(x) + i64(s.len) + i64(b.len()) + self.root
+
+var a = Adapter(100)
+var b: Buf[i64] = buf()
+
+b.push(1)
+
+val p: *Pen = &a
+
+println(a.dot(4, "abc", &b), p.dot(5, "", &b))
+```
+
+```output
+108 106
+```
+
+**A member written with no receiver takes the trait's**, whichever one the trait declares. **A bare
+`self` takes the trait's receiver where that is a reference** (`&self`, `&sync self`, `&K self`).
+Against a `*self`, a bare `self` keeps the meaning described above: the member takes a copy where
+the trait would hand it an address. A member with no type parameters takes the trait member's
+parameters, with their bounds, so a call still works out what they stand for from its arguments:
+
+```sysl
+trait Mapper
+    map[U](&self, x: U, f: &Fn(U) -> U) -> U
+
+struct Twice
+    n: int
+
+impl Mapper for Twice
+    map(x, f) = f(f(x))
+
+val t: &Twice = Twice(0)
+
+println(t.map(3, (y: int) -> y * 10), t.map("a", (s: string) -> s + "!"))
+```
+
+```output
+300 a!!
+```
+
+**What a member does write is still held to the trait.** The number of parameters must match, and
+a parameter left out is left out by position. A written type, result or receiver must agree with
+the trait's, and the refusal quotes the trait's member as it was declared:
+
+```sysl
+trait Pen
+    dot(*self, x: u32, s: string) -> i64
+
+struct A
+    n: int
+
+impl Pen for A
+    dot(x: int, s) = 1
+```
+
+```error
+parameter 'x' of method 'dot' is int, but trait 'Pen' declares uint, in 'dot(*self, x: u32, s: string) -> i64'
+```
+
+```sysl
+trait Pen
+    dot(*self, x: u32, s: string) -> i64
+
+struct A
+    n: int
+
+impl Pen for A
+    dot(x) = 1
+```
+
+```error
+method 'dot' of 'impl Pen for A' takes 1 parameter, but the trait declares 2, in 'dot(*self, x: u32, s: string) -> i64'
+```
+
+A trait declares each member name once, so a member can only take its types from that one member.
+Two traits that both declare `dot` are implemented in two blocks, and each block's `dot` takes its
+own trait's types. **Anywhere else, a parameter's type is the only place it can come from**: in a
+free function, a type's own member, an inherent `impl` or a trait's declaration, it must be written:
+
+```sysl
+scale(x) -> int = 2
+```
+
+```error
+':' expected — a parameter's type may be left out only in a member of an 'impl Trait for Type' block
+```
+
 ### A default may assume exactly what its own trait declares
 
 A default's body must serve every implementing type, and the trait is all they have in common. So
