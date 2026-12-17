@@ -1379,6 +1379,27 @@ println(show(1))
 'sql' here is the local 'sql: int' (line 1), not an interpolator
 ```
 
+**A nested function's prefix is read where its block's nested functions are formed**
+([where a program starts](/reference/modules/)): the environment is built once everything they read is bound,
+and a binding of the prefix's name that is no interpolator is not read, so it is not waited for. A
+nested function may be called above a `val s = 5`, and its `s"…"` is the library's. An interpolator
+bound below that point is one the prefix could not name, and it is refused rather than passed over:
+
+```sysl
+show(n: int) -> string
+    inner() -> string = s"${n}%03d"
+    val a = inner()
+    val s = f
+
+    a + s"${n}%03d"
+
+println(show(7))
+```
+
+```error
+'s' is an interpolator bound below the nested function 'inner'
+```
+
 **A prefix is the whole word against the quote** ([lexical structure](/reference/lexical/#strings)):
 `ab"x"` is the interpolator `ab`'s literal, never `a` beside `b"x"`. Only `c`, `b` and `raw` are not
 interpolators: they make other kinds of literal, with no holes.

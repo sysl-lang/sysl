@@ -8,7 +8,11 @@ module sh.sysl.compiler
 // function and struct type parameter of an interpolator's name, and the prefix's lookup among
 // interpolators: a parameter, a loop variable and a module `val` of an interpolator's name that are
 // none, a local that is one, an outer one past an inner that is none -- in a block, a closure, a
-// nested function and a generic body -- a local named `sysl`, and the two refusals. As a constant:
+// nested function and a generic body -- a local named `sysl`, and the two refusals. A binding of a
+// prefix's name that is none is no read: a nested function is called above one (the entry file, a
+// block, a loop variable inside it), a `ref` of that name is captured by neither a closure nor a
+// nested function, a group waits for its needs and not its prefixes, a call too early names the needs
+// alone, and an interpolator bound below a group already formed is refused. As a constant:
 // `s` and `f` (specifiers, a counted width) over constant holes, used as an array length, in
 // `@assert`, `if const` and a value argument; a hole filled at run time in each form refused; and
 // run-time interpolations beside them still code.
@@ -134,6 +138,107 @@ ipl_capture_alias_neighbours()
                       "plain(n: int) -> string\n    val s = \"x\"\n    val g = () -> s\"${n}%03d\"\n\n    g()\n\n" +
                       "println(show(7))\nprintln(plain(7))\n"),
               "007+1\n7%03d\n")
+
+// A prefix is no read of a binding of its name that is no interpolator, so a nested function's group
+// does not wait for one below it, and a closure or a nested function does not capture one around it.
+@test("a nested function is called above a binding of its prefix's name that is no interpolator")
+ipl_nested_called_above_a_binding_that_is_none()
+    if xvr_no_library() then return
+
+    // The entry file's own statements, a function's block, and a loop variable of the prefix's name
+    // inside the nested function besides.
+    assert_eq(ipl_ran(raw"""
+        show(tag: string)
+            for s in [1, 2]
+                println(s"$tag ${s}")
+
+        show("a")
+        val s = 5
+
+        block(n: int) -> string
+            inner() -> string = s"n=$n"
+            val a = inner()
+            val s = "x"
+            a + s"|$s"
+
+        println(s)
+        println(block(3))
+        """), "a 1\na 2\n5\nn=3|x\n")
+
+@test("a 'ref' named as a prefix is not captured by a closure or a nested function writing the prefix")
+ipl_ref_named_as_prefix_not_captured()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            var x = n
+            ref s = x
+            val g = () -> s"first"
+            inner() -> string = s"second"
+            s += 1
+            g() + " " + inner() + " " + s"${x}"
+
+        println(show(4))
+        """), "first second 5\n")
+
+@test("a group waiting for a need names the interpolator bound above it, and the library's past one that is none")
+ipl_nested_waits_for_needs_not_prefixes()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string = s"${n}%03d|$d"
+            val s = f
+            val d = 1
+            s"${n}%04d" + "," + inner()
+
+        late(n: int) -> string
+            inner() -> string = s"${n}%03d|$d"
+            val d = 2
+            val a = inner()
+            val s = 3
+            a + s"|${s}"
+
+        println(show(7))
+        println(late(7))
+        """), "0007,007|1\n7%03d|2|3\n")
+
+@test("a call above a group's need names that need and not a prefix's binding")
+ipl_nested_early_call_names_only_needs()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        early(n: int) -> string
+            inner() -> string = s"${n}|$d"
+            val a = inner()
+            val s = 3
+            val d = 2
+            a + s"$s"
+
+        println(early(7))
+        """)
+
+    assert(said.contains("'inner' cannot be called here — the nested functions of this block share one " +
+                         "environment, and it is not built until everything they read is bound. 'd' is " +
+                         "bound below this call"), said)
+
+@test("an interpolator bound below a group already formed is refused, not passed over")
+ipl_interpolator_below_formed_group()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string = s"${n}%03d"
+            val a = inner()
+            val s = f
+            a + inner() + s"${n}%03d"
+
+        println(show(7))
+        """)
+
+    assert(said.contains("'s' is an interpolator bound below the nested function 'inner', whose " +
+                         "'s\"…\"' was read where the nested functions of this block were formed, above " +
+                         "it — move 's' above the nested functions, or give it another name"), said)
 
 @test("a generic body's prefix is the same binding in every instance")
 ipl_generic_body_prefix()
