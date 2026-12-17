@@ -395,6 +395,25 @@ nullable_into_nonnull(got: Type, want: Type) -> string =
     s"become the other. Check it with '.nonnull()', which answers an 'Option[${type_show(want)}]' that " +
     "is 'None' for null"
 
+// **A view or pointer given up to `const` at one level or several**: the same words retyped, where
+// `requalified` says the `const` it gains is sound, and the refusal where a level it gains `const` at
+// sits under one the asked type leaves writable. `None` leaves every other pair to the caller.
+private requalified_view(cx: &Analyzer, t: TExpr, got: Type, want: Type) -> Option[TExpr] =
+    requalified(got, want) match
+        RqWidened -> Some(TExpr(t.span, TConstView(t, want)))
+        RqUnsound(depth) -> Some(cx.err(t.span, unsound_const_refusal(got, want, depth)))
+        _ -> None
+
+// Why `[][]T` is not a `[][]const T`, in the two types' own words, and the type that would be sound.
+unsound_const_refusal(got: Type, want: Type, depth: usize) -> string
+    val stored = type_show(writable_level_element(want, depth))
+
+    s"a '${type_show(got)}' does not become a '${type_show(want)}' — the outer level would still " +
+        s"be writable, so a '$stored' could be stored through it into storage the " +
+        s"'${type_show(got)}' still writes through. 'const' is added at a level only where every " +
+        s"level outside it is 'const' too: take '${type_show(const_through(want, depth))}'"
+end unsound_const_refusal
+
 // What a position does to a value of the wrong-but-convertible type.
 //
 // Nothing else coerces -- any other mismatch is left for the caller to diagnose, where the message
@@ -413,9 +432,12 @@ coerce(cx: &Analyzer, t: TExpr, expected: Type) -> TExpr
     expected match
         // **A `*T` is accepted where a `*const T` is wanted, and never the other way round**, as
         // with the two views: a holder may give up the licence to write, and gaining it is what
-        // the type exists to prevent. The two are one pointer, so the conversion is a retyping.
+        // the type exists to prevent. The two are one pointer, so the conversion is a retyping --
+        // deep as well, under `requalified`'s rule (`**T` as `*const *const T`).
         Ptr(want, read_only, non_null) ->
-            if read_only && type_eq(got, Ptr(*want, false, non_null)) then return TExpr(t.span, TConstView(t))
+            val deep = requalified_view(cx, t, got, expected)
+
+            if deep.is_some() then return deep.unwrap()
 
             // **A `*nonnull T` is accepted where a `*T` is wanted, and never the other way round**: a
             // holder may give up the promise that the address is never null, and gaining it is what
@@ -507,8 +529,9 @@ coerce(cx: &Analyzer, t: TExpr, expected: Type) -> TExpr
 
             if widened.is_some() then return coerce(cx, widened.unwrap(), expected)
 
-            if read_only && type_eq(got, Slice(*want, false)) then
-                return TExpr(t.span, TConstView(t))
+            val deep = requalified_view(cx, t, got, expected)
+
+            if deep.is_some() then return deep.unwrap()
 
             if !read_only && type_eq(got, Slice(*want, true)) then
                 return cx.err(t.span, s"a '[]const ${type_show(*want)}' views elements it may not " +

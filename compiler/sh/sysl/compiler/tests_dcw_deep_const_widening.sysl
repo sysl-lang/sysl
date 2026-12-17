@@ -1,0 +1,293 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{Search, replace_all}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **`const` is added deep where it is sound, and a callable's result takes the same widening.** A
+// `[][]int` was refused where a `[]const []const int` was asked, though nothing could be written
+// through the second that the first did not allow; and a closure in a `val` answering `[]int` was
+// refused at a bare arrow answering `[]const int`, which the same lambda written at the call met.
+// The rule is C++'s for qualification conversions (`requalified`): a level may gain `const` only where
+// every level outside it is `const` in the asked type, so `[][]int` as `[][]const int` stays refused
+// -- through the writable outer level a `[]const int` could be stored where the `[][]int` writes.
+//
+// Axes: the depth (2, 3, the middle level of 3), the kind of level (a view, a pointer), the verdict
+// (widened, refused as unsound, `const` taken away), the callable's form (a `val` closure, one with a
+// capture, a declared function by name, a closure literal), the position asking (a bare arrow, a
+// written `Fn1` bound, a `&Fn` object, a generic whose result is solved from the callable), what
+// stays refused (a parameter that differs, a result that loses `const`), and overloads between the
+// two parameter types, where the exact one is still chosen. Every widened case reads its data
+// through the widened view. Build modes and targets are skipped: the conversion is a retyping of the
+// same words, and nothing it changes reaches lowering beyond the type a node answers.
+
+private dcw_skipped() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return true
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return true
+
+    false
+end dcw_skipped
+
+private dcw_write(text: string) -> string
+    val root = make_temp_dir("sysl-dcw").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end dcw_write
+
+private dcw_prints(text: string, printed: string)
+    val root = dcw_write(text)
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            assert_eq(s"did not build: ${failure_text(why)}", printed)
+            return
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> assert(false, "the program that was built could not be run")
+        Ok(out) ->
+            assert_eq(out.text, printed)
+            assert_eq(shell_status(out.status), 0)
+end dcw_prints
+
+private dcw_err(text: string) -> string
+    val root = dcw_write(text)
+
+    val out = emit_llvm_text(root, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    replace_all(out, replace_all(root, "//", "/") + "/", "")
+end dcw_err
+
+private dcw_refused(text: string, words: string, at: string)
+    val said = dcw_err(text)
+
+    assert(said.contains(words), said)
+    assert(said.contains(s" --> main.sysl:$at\n"), said)
+
+// A function handing out a writable view of storage of its own, the result every callable below
+// answers.
+private const dcw_make: string = "make(n: int) -> []int\n    val h: &[5]int = [0, 1, 2, 3, 4]\n    h[0..<n]\n"
+
+@test("a [][]int is read through a []const []const int parameter")
+dcw_depth_two()
+    if dcw_skipped() then return
+
+    dcw_prints(raw"""
+        total(xs: []const []const int) -> int
+            var s = 0
+            for row in xs do for x in row do s += x
+            s
+
+        main()
+            var a = [1, 2]
+            var b = [3, 4]
+            var rows: [][]int = [a[..], b[..]]
+            b[1] = 40
+            println(total(rows), rows.len)
+        """, "46 2\n")
+end dcw_depth_two
+
+@test("a [][][]int is read through a []const []const []const int, and a val of that type holds one")
+dcw_depth_three()
+    if dcw_skipped() then return
+
+    dcw_prints(raw"""
+        corner(xs: []const []const []const int) -> int = xs[1][1][0]
+
+        main()
+            var a = [1, 2]
+            var b = [3, 4]
+            var rows: [][]int = [a[..], b[..]]
+            var cube: [][][]int = [rows, rows]
+            val seen: []const []const []const int = cube
+            a[0] = 7
+            println(corner(cube), seen[0][0][0], seen.len)
+        """, "3 7 2\n")
+end dcw_depth_three
+
+@test("const at the outer level alone is accepted as before, and the inner views still write")
+dcw_outer_only()
+    if dcw_skipped() then return
+
+    dcw_prints(raw"""
+        zero_first(xs: []const []int)
+            for row in xs do row[0] = 0
+
+        main()
+            var a = [1, 2]
+            var rows: [][]int = [a[..]]
+            zero_first(rows)
+            println(a[0], a[1])
+        """, "0 2\n")
+end dcw_outer_only
+
+@test("a [][]int is refused as a [][]const int, saying why and what would be sound")
+dcw_unsound_inner()
+    if dcw_skipped() then return
+
+    dcw_refused("inner(xs: [][]const int) -> usize = xs.len\n\nmain()\n    var a = [1, 2]\n" +
+                "    var rows: [][]int = [a[..]]\n    println(inner(rows))\n",
+                "a '[][]int' does not become a '[][]const int' — the outer level would still be " +
+                "writable, so a '[]const int' could be stored through it into storage the '[][]int' " +
+                "still writes through. 'const' is added at a level only where every level outside it " +
+                "is 'const' too: take '[]const []const int'", "6:19")
+end dcw_unsound_inner
+
+@test("the middle level of three gaining const under a writable one is refused, naming that level")
+dcw_unsound_middle()
+    if dcw_skipped() then return
+
+    dcw_refused("mid(xs: []const [][]const int) -> usize = xs.len\n\nmain()\n    var a = [1, 2]\n" +
+                "    var rows: [][]int = [a[..]]\n    var cube: [][][]int = [rows]\n    println(mid(cube))\n",
+                "a '[][][]int' does not become a '[]const [][]const int' — the outer level would still " +
+                "be writable, so a '[]const int' could be stored", "7:17")
+    dcw_refused("mid(xs: []const [][]const int) -> usize = xs.len\n\nmain()\n    var a = [1, 2]\n" +
+                "    var rows: [][]int = [a[..]]\n    var cube: [][][]int = [rows]\n    println(mid(cube))\n",
+                "take '[]const []const []const int'", "7:17")
+end dcw_unsound_middle
+
+@test("a **int is read through a *const *const int, and refused as a **const int")
+dcw_pointers()
+    if dcw_skipped() then return
+
+    dcw_prints(raw"""
+        twice(p: *const *const int) -> int = **p * 2
+
+        main()
+            var x = 5
+            var px: *int = &x
+            var ppx: **int = &px
+            x = 21
+            println(twice(ppx))
+        """, "42\n")
+
+    dcw_refused("inner(p: **const int) -> int = **p\n\nmain()\n    var x = 5\n    var px: *int = &x\n" +
+                "    var ppx: **int = &px\n    println(inner(ppx))\n",
+                "a '**int' does not become a '**const int' — the outer level would still be writable, " +
+                "so a '*const int' could be stored through it", "7:19")
+end dcw_pointers
+
+@test("const is never taken away at a deep level")
+dcw_never_removed()
+    if dcw_skipped() then return
+
+    dcw_refused("back(xs: [][]int) -> usize = xs.len\n\nmain()\n    var a = [1, 2]\n" +
+                "    var rows: [][]int = [a[..]]\n    val c: []const []const int = rows\n    println(back(c))\n",
+                "'xs' of 'back' is [][]int, but []const []const int was given", "7:18")
+    dcw_refused("back(xs: []const []int) -> usize = xs.len\n\nmain()\n    var a = [1, 2]\n" +
+                "    var rows: [][]int = [a[..]]\n    val c: []const []const int = rows\n    println(back(c))\n",
+                "'xs' of 'back' is []const []int, but []const []const int was given", "7:18")
+end dcw_never_removed
+
+@test("a closure in a val answering []int stands at a bare arrow answering []const int")
+dcw_val_closure()
+    if dcw_skipped() then return
+
+    dcw_prints(dcw_make + raw"""
+        apply(f: int -> []const int) -> int
+            val got = f(3)
+            got[0] + got[1] + got[2] + int(got.len)
+
+        main()
+            val g = (n: int) -> make(n)
+            val k = 1
+            val shifted = (n: int) -> make(n + k)
+            println(apply(g), apply(shifted))
+        """, "6 7\n")
+end dcw_val_closure
+
+@test("a declared function by name and a closure literal stand at the same arrow")
+dcw_by_name_and_inline()
+    if dcw_skipped() then return
+
+    dcw_prints(dcw_make + raw"""
+        apply(f: int -> []const int) -> usize = f(4).len
+
+        main()
+            println(apply(make), apply((n: int) -> make(n)), apply(n -> make(n - 1)))
+        """, "4 4 3\n")
+end dcw_by_name_and_inline
+
+@test("a val closure meets a written Fn1 bound and a &Fn object asking the const result")
+dcw_bound_and_object()
+    if dcw_skipped() then return
+
+    dcw_prints(dcw_make + raw"""
+        bounded[F: Fn1[int, []const int]](f: F) -> int = f(2)[1]
+
+        object(f: &Fn(int) -> []const int) -> usize = f(5).len
+
+        main()
+            val g = (n: int) -> make(n)
+            val held: &Fn(int) -> []const int = g
+            println(bounded(g), object(g), held(1).len)
+        """, "1 5 1\n")
+end dcw_bound_and_object
+
+@test("a val closure still settles a generic's result through the arrow, and meets an exact one")
+dcw_generic_still_solved()
+    if dcw_skipped() then return
+
+    dcw_prints(dcw_make + raw"""
+        count[T](f: () -> []T) -> usize = f().len
+
+        exact(f: int -> []int) -> int
+            val got = f(2)
+            got[1] = 9
+            got[1]
+
+        main()
+            val z = () -> make(3)
+            val g = (n: int) -> make(n)
+            println(count(z), exact(g))
+        """, "3 9\n")
+end dcw_generic_still_solved
+
+@test("a parameter that differs is still refused, and so is a result that would lose its const")
+dcw_still_refused()
+    if dcw_skipped() then return
+
+    dcw_refused(dcw_make + "takes_byte(f: u8 -> []const int) -> usize = f(1).len\n\nmain()\n" +
+                "    val g = (n: int) -> make(n)\n    println(takes_byte(g))\n",
+                "this closure's 'n' is declared int, but 'takes_byte' passes it byte", "7:14")
+    dcw_refused("wants_writable(f: int -> []int) -> usize = f(1).len\n\nfixed(n: int) -> []const int = []\n\n" +
+                "main()\n    val g = (n: int) -> fixed(n)\n    println(wants_writable(g))\n",
+                "'wants_writable' takes a callable int -> []int here, but a closure is not one — it " +
+                "implements 'Fn1[int, []const int]'", "7:13")
+end dcw_still_refused
+
+@test("overloads on [][]int and []const []const int still choose the exact one")
+dcw_overloads()
+    if dcw_skipped() then return
+
+    dcw_prints(raw"""
+        pick(xs: [][]int) -> int = 1
+        pick(xs: []const []const int) -> int = 2
+
+        only(xs: []const []const int) -> int = xs[0][1]
+        only(xs: string) -> int = 0
+
+        main()
+            var a = [1, 2]
+            var rows: [][]int = [a[..]]
+            val c: []const []const int = rows
+            println(pick(rows), pick(c), only(rows))
+        """, "1 2 2\n")
+end dcw_overloads

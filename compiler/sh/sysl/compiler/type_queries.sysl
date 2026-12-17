@@ -488,6 +488,65 @@ read_only_of(t: Type) -> Type = t match
     Ptr(e, _, nn) -> Ptr(e, true, nn)
     _ -> const_view(t)
 
+// How a value of one type stands where another is asked, where the two differ only in the `const`
+// of the views and pointers they are built of. `Unsound` carries the depth (0 for the outermost
+// level's elements) of the first level whose `const` was added under a level the asked type leaves
+// writable.
+enum Requalified
+    RqSame
+    RqWidened
+    RqUnsound(depth: usize)
+    RqApart
+
+// **`const` is added deep only where every level outside it is `const` too** -- C++'s rule for
+// qualification conversions. `[][]T` becomes `[]const []const T` and `[]const []T`, never
+// `[][]const T`: through the outer level, still writable, a `[]const T` could be stored into storage
+// the `[][]T` still writes. A level never loses its `const`, and a pointer's `nonnull` is the same at
+// every level.
+requalified(got: Type, want: Type) -> Requalified = requalified_at(got, want, true, 0)
+
+private requalified_at(got: Type, want: Type, outer_const: bool, depth: usize) -> Requalified = (got, want) match
+    (Slice(ge, gro), Slice(we, wro)) -> requalified_level(*ge, *we, gro, wro, outer_const, depth)
+    (Ptr(ge, gro, gnn), Ptr(we, wro, wnn)) ->
+        if gnn != wnn then RqApart else requalified_level(*ge, *we, gro, wro, outer_const, depth)
+    _ -> if type_eq(got, want) then RqSame else RqApart
+
+private requalified_level(ge: Type, we: Type, gro: bool, wro: bool, outer_const: bool,
+                          depth: usize) -> Requalified
+    if gro && !wro then return RqApart
+
+    val inner = requalified_at(ge, we, outer_const && wro, depth + 1)
+    val added = wro && !gro
+
+    inner match
+        RqApart -> RqApart
+        RqUnsound(d) -> RqUnsound(if added && !outer_const then depth else d)
+        _ ->
+            if added && !outer_const then RqUnsound(depth)
+            else if added then RqWidened
+            else inner
+end requalified_level
+
+// The type a refused deep `const` should have asked for: `want` with every level outside `depth`
+// made `const`.
+const_through(want: Type, depth: usize) -> Type
+    if depth == 0 then return want
+
+    want match
+        Slice(e, _) -> Slice(const_through(*e, depth - 1), true)
+        Ptr(e, _, nn) -> Ptr(const_through(*e, depth - 1), true, nn)
+        _ -> want
+end const_through
+
+// The element of the outermost level `want` leaves writable above `depth`: what could be stored
+// through it.
+writable_level_element(want: Type, depth: usize) -> Type
+    want match
+        Slice(e, ro) -> if !ro || depth <= 1 then *e else writable_level_element(*e, depth - 1)
+        Ptr(e, ro, _) -> if !ro || depth <= 1 then *e else writable_level_element(*e, depth - 1)
+        _ -> want
+end writable_level_element
+
 // The element of anything indexable.
 element(t: Type) -> Option[Type] = t match
     Array(_, e, _) -> Some(*e)
