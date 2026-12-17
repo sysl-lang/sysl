@@ -1573,7 +1573,8 @@ impl Show for Id[Slot]
 ```
 
 A generic trait at another argument list is another promise, so `impl[T] Tag[int] for Id[T]` and
-`impl Tag[string] for Id[Slot]` stand together.
+`impl Tag[string] for Id[Slot]` stand together. On `Id[Slot]` they are two promises, as two blocks
+for one plain type are: a call there that cannot tell them apart is refused, naming both blocks.
 
 A **destructor** is the one trait a single instance, or the instances a subject below matches, may
 not have: `Drop` makes the type a reference type, which every instance is or none is, so it is
@@ -3142,6 +3143,35 @@ calls the `real` one, because an integer literal can be read as a `real` and can
 Where the candidates take an `f32` and a `real`, a bare literal fits both and takes its default float
 type, `real`. Beyond that nothing ranks candidates: picking the nearest one would be a specialization
 rule, which the language does not have.
+
+**A bound says which implementation a generic body means.** `[T: Into[string]]` promises the
+`Into[string]` block, so at a type that is `Into[bool]` as well, the body's `x.into()` is that
+block's member. The bound's arguments are read where the body is instantiated, so `[T: Into[U], U]`
+means the block at whatever `U` became. A body bounded by both, `[T: Into[string] + Into[bool]]`,
+promises both, and its `x.into()` is refused as the same call on the type itself would be:
+
+```sysl
+trait Into[R]
+    into(self) -> R
+
+struct P
+    a: bool
+
+impl Into[bool] for P
+    into(self) -> bool = self.a
+
+impl Into[string] for P
+    into(self) -> string = "p"
+
+named[T: Into[string]](x: T) -> string = x.into()
+flag[T: Into[bool]](x: T) -> bool = x.into()
+
+println(named(P(true)), flag(P(false)))
+```
+
+```output
+p false
+```
 
 One limit follows from distinguishing several implementations inside one namespace: **a property
 has no arguments**, so when two implementations both supply one there is nothing to select with, and
