@@ -340,6 +340,182 @@ ipl_outer_and_own_interpolator_below_formed_group()
 
     assert(past.contains("'s' is an interpolator bound below the nested function 'inner'"), past)
 
+// Whether a nested function's prefix counts as read from outside is what its reading found, not
+// whether the body spells a binding of the name: an own binding that is no interpolator is passed over,
+// so the prefix reached the block or the library, and the block's interpolator bound below the group
+// would have been it.
+private ipl_late(said: string, fname: string) -> bool =
+    said.contains(s"'s' is an interpolator bound below the nested function '$fname', whose " +
+                  "'s\"…\"' was read where the nested functions of this block were formed")
+
+@test("a nested function's own binding that is no interpolator hides nothing from one bound below the group")
+ipl_own_plain_local_below_formed_group()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                val s = "x"
+                s + s"<${n}>"
+            val a = inner()
+            val s = f
+            a + s"${n}%04d"
+
+        println(show(7))
+        """)
+
+    assert(ipl_late(said, "inner"), said)
+
+@test("a nested function's own interpolator is its prefix beside one bound below the group")
+ipl_own_interpolator_local_below_formed_group()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                val s = f
+                s"${n}%03d"
+            val a = inner()
+            val s = f
+            a + "," + s"${n}%04d"
+
+        println(show(7))
+        """), "007,0007\n")
+
+@test("a nested function's parameter that is no interpolator hides nothing from one bound below the group")
+ipl_own_plain_param_below_formed_group()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner(s: string) -> string = s + s"<${n}>"
+            val a = inner("x")
+            val s = f
+            a + s"${n}%04d"
+
+        println(show(7))
+        """)
+
+    assert(ipl_late(said, "inner"), said)
+
+@test("a closure inside a nested function reaching past its own plain binding is refused for the function")
+ipl_closure_plain_local_below_formed_group()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                val g = () ->
+                    val s = "x"
+                    s + s"<${n}>"
+                g()
+            val a = inner()
+            val s = f
+            a + s"${n}%04d"
+
+        println(show(7))
+        """)
+
+    assert(ipl_late(said, "inner"), said)
+
+@test("a closure in the block reads its prefix where it is written, so one bound below it is no refusal")
+ipl_block_closure_plain_local_above_interpolator()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            val g = () ->
+                val s = "x"
+                s + s"<${n}>"
+            val a = g()
+            val s = f
+            a + "," + s"${n}%04d"
+
+        println(show(7))
+        """), "x<7>,0007\n")
+
+@test("a generic nested function's own plain binding hides nothing from one bound below the group")
+ipl_generic_plain_local_below_formed_group()
+    if xvr_no_library() then return
+
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner[T](x: T) -> string
+                val s = "x"
+                s + s"<${x}>"
+            val a = inner(n)
+            val s = f
+            a + s"${n}%04d"
+
+        println(show(7))
+        """)
+
+    assert(ipl_late(said, "inner"), said)
+
+@test("a nested function past its own plain binding takes the block's interpolator bound above the group")
+ipl_own_plain_local_outer_above()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            val s = f
+            inner() -> string
+                val s = "x"
+                s + s"${n}%03d"
+            inner() + "," + s"${n}%04d"
+
+        println(show(7))
+        """), "x007,0007\n")
+
+@test("a nested function past its own plain binding with no interpolator around takes the library's")
+ipl_own_plain_local_no_outer()
+    if xvr_no_library() then return
+
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                val s = "x"
+                s + s"<${n}>"
+            inner()
+
+        println(show(7))
+        """), "x<7>\n")
+
+@test("a prefix two nested functions deep counts for the outer group only where it reached past both")
+ipl_two_deep_below_formed_group()
+    if xvr_no_library() then return
+
+    // The inner function's own interpolator is the deeper one's prefix: nothing reached the block.
+    assert_eq(ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                val s = f
+                deeper() -> string = s"${n}%03d"
+                deeper()
+            val a = inner()
+            val s = f
+            a + "," + s"${n}%04d"
+
+        println(show(7))
+        """), "007,0007\n")
+
+    // Past the deeper one's plain binding and with none in the inner one, it reached the library.
+    val said = ipl_ran(raw"""
+        show(n: int) -> string
+            inner() -> string
+                deeper() -> string
+                    val s = "x"
+                    s + s"<${n}>"
+                deeper()
+            val a = inner()
+            val s = f
+            a + s"${n}%04d"
+
+        println(show(7))
+        """)
+
+    assert(ipl_late(said, "inner"), said)
+
 @test("a generic body's prefix is the same binding in every instance")
 ipl_generic_body_prefix()
     if xvr_no_library() then return

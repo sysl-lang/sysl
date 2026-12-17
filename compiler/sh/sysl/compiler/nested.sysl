@@ -99,7 +99,7 @@ lower_nested_group(cx: &Analyzer, span: Span, group: Buf[FuncDecl]) -> Buf[TStmt
             bound.push(d.params[j].name)
 
         val reads = captures_where(
-            (n, prefix, _) -> if prefix then interpolator_local(cx, n) else cx.lookup(n).is_some(),
+            (n, prefix) -> if prefix then interpolator_local(cx, n) else cx.lookup(n).is_some(),
             d.body, bound)
 
         for j in 0..<reads.len()
@@ -219,15 +219,25 @@ lower_nested_group(cx: &Analyzer, span: Span, group: Buf[FuncDecl]) -> Buf[TStmt
             Some(s) -> told_of_result(cx.an, s)
             None -> ()
 
+    val first_read = cx.an.prefix_reads.len()
+
+    cx.prefix_waits.truncate(0)
+
     for i in 0..<group.len()
         val d = group[i]
         val generic = cx.an.tables.nested_generics.get(lowered[i])
+        val reads = cx.an.prefix_reads.len()
 
         if !d.tparams.is_empty() && generic.is_some()
             check_nested_definition(cx.an, generic.unwrap(), lowered[i])
         else
             cx.an.closure_funcs.push(nested_body_in(cx.an, frame, lowered[i], d, cx.subst,
                                                     cx.at_definition))
+
+        outside_prefixes(cx, reads, d.name)
+
+    // A top-level body's group is the outermost, and nothing further out asks what it read.
+    if cx.frame_depth == 0 then cx.an.prefix_reads.truncate(first_read)
 
     // The environment holds addresses, so nothing in it is counted and nothing is copied: it is a
     // row of pointers into the frame it was built in, which is sound exactly because a nested
@@ -330,7 +340,7 @@ group_needs(group: Buf[FuncDecl], candidates: Buf[string]) -> Buf[string]
         for j in 0..<d.params.len()
             bound.push(d.params[j].name)
 
-        val reads = captures_where((n, prefix, _) -> !prefix && holds_string(candidates, n), d.body, bound)
+        val reads = captures_where((n, prefix) -> !prefix && holds_string(candidates, n), d.body, bound)
 
         for j in 0..<reads.len()
             if !holds_string(out, reads[j]) then out.push(reads[j])
@@ -338,28 +348,29 @@ group_needs(group: Buf[FuncDecl], candidates: Buf[string]) -> Buf[string]
     out
 end group_needs
 
-// The prefixes the group writes that **this** block binds, each with the function writing it. None
-// is a need: the group is lowered where its needs are bound, and a prefix names the interpolator in
-// scope there, so a binding of its name further down is one the group could not see.
+// The prefixes the body of `fname` -- and every body inside it -- read from **outside** the group,
+// filed as the block's `prefix_waits`. None is a need: the group is lowered where its needs are bound,
+// and a prefix names the interpolator in scope there, so a binding of its name further down is one the
+// group could not see.
 //
-// Only a prefix the body reads from **outside** counts: one written where the function binds its
-// name itself -- a parameter, a local, one in a scope of its own -- is that binding's, and a binding
-// in the block below never reached it.
-group_prefixes(group: Buf[FuncDecl], candidates: Buf[string]) -> Buf[(string, string)]
-    var out: Buf[(string, string)] = buf()
+// **It is what the readings found, not what the source spells.** A prefix found among the bindings of
+// the group's own bodies -- a parameter, a local, a closure's, one in a scope of its own -- is that
+// binding's, and the block below never reached it. One whose own binding of the name is no
+// interpolator was read past that binding, to the block or the library, and counts. Only a reading
+// can tell the two apart: whether a binding is an interpolator is its type.
+private outside_prefixes(cx: &Analyzer, from: usize, fname: string)
+    for j in from..<cx.an.prefix_reads.len()
+        val (n, home) = cx.an.prefix_reads[j]
 
-    for d in group
-        var bound: Buf[string] = buf()
+        if home <= cx.frame_depth && !holds_pair(cx.prefix_waits, n, fname) then cx.prefix_waits.push((n, fname))
+end outside_prefixes
 
-        for j in 0..<d.params.len()
-            bound.push(d.params[j].name)
+private holds_pair(pairs: Buf[(string, string)], a: string, b: string) -> bool
+    for (x, y) in pairs
+        if x == a && y == b then return true
 
-        for n in captures_where((n, prefix, own) -> prefix && !own && holds_string(candidates, n), d.body,
-                                bound)
-            out.push((n, d.name))
-
-    out
-end group_prefixes
+    false
+end holds_pair
 
 // The names a top-level statement of a block binds, which is what a group may still be waiting for.
 block_binds(s: Stmt, out: *Buf[string])
@@ -468,6 +479,7 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
     inner.bind_site = Some(span)
     inner.unchecked = f.unchecked
     inner.no_fuse = f.no_fuse || d.marks.no_fuse
+    inner.frame_depth = f.depth + 1
 
     // **A nested function's `@needs(...)` covers its own body**, as a top-level function's does, on
     // top of whatever the function around it already covers -- the body is reached only through it.
@@ -527,7 +539,7 @@ private nested_body_in(a: &Analysis, f: &NestedFrame, fname: string, d: FuncDecl
             Ptr(pointee, _, _) -> *pointee
             _ -> stored
 
-        uniques[i] = bind_capture(inner, f.locals[i], f.captured[i], ty)
+        uniques[i] = bind_capture(inner, f.locals[i], f.captured[i], ty, f.homes[i])
 
     for i in 0..<f.captured.len()
         val stored = f.env.fields[i].1
@@ -676,16 +688,25 @@ struct NestedFrame
 
     // Whether the group is written inside a `@no_fuse` body, which its bodies are read as too.
     no_fuse: bool
+
+    // The frame's own depth (`Analyzer.frame_depth`), and the depth of the body that declared each
+    // capture.
+    depth: int
+    homes: Buf[int]
 end NestedFrame
 
 private nested_frame(cx: &Analyzer, span: Span, st: &StructType, captured: Buf[string],
                      siblings: Buf[(string, &Nested)]) -> &NestedFrame
     var locals: Buf[Option[Local]] = buf()
     var by_name: Buf[bool] = buf()
+    var homes: Buf[int] = buf()
 
     for name in captured
-        locals.push(cx.lookup(name))
+        val local = cx.lookup(name)
+
+        locals.push(local)
         by_name.push(reads_by_name(cx, name))
+        homes.push(local.map(l -> cx.home_of(l.unique)).unwrap_or(-1))
 
     var declares: Buf[BlockBind] = buf()
 
@@ -699,7 +720,7 @@ private nested_frame(cx: &Analyzer, span: Span, st: &StructType, captured: Buf[s
 
     NestedFrame(span, cx.scope, tbounds, cx.func_name, cx.decl_name, nested_owner(cx), st,
                 captured, locals, by_name, siblings, outer_nested_of(cx, siblings), declares,
-                cx.open_vars.copy(), cx.var_fix_log, cx.unchecked, cx.no_fuse)
+                cx.open_vars.copy(), cx.var_fix_log, cx.unchecked, cx.no_fuse, cx.frame_depth, homes)
 end nested_frame
 
 // A generic nested function, kept until a call settles its type parameters: the declaration, what
@@ -711,9 +732,15 @@ struct NestedGeneric
     frame: &NestedFrame
 
 // One instantiation's body, which the queue of instantiations asks for as it asks for a top-level
-// generic's.
-nested_instance_body(a: &Analysis, g: &NestedGeneric, name: string, subst: Buf[Binding]) -> TFunc =
-    nested_body_in(a, g.frame, name, g.decl, subst, false)
+// generic's. What its prefixes reached was filed by the reading at the definition, which the group
+// asked, so an instance files nothing for a later group to take as its own.
+nested_instance_body(a: &Analysis, g: &NestedGeneric, name: string, subst: Buf[Binding]) -> TFunc
+    val reads = a.prefix_reads.len()
+    val out = nested_body_in(a, g.frame, name, g.decl, subst, false)
+
+    a.prefix_reads.truncate(reads)
+    out
+end nested_instance_body
 
 // A generic nested function's body read once where it is written, its type parameters standing for
 // themselves -- the reading a top-level generic gets at its definition -- and everything it
@@ -829,8 +856,9 @@ end callable_decl
 // holds of a `val` is a copy: the copy is read-only exactly as the `val` is, so a write to it, or a
 // writable view of an array it holds, is refused rather than landing where nothing reads it.
 //
-// An interpolator captured under its alias is bound under the prefix's own name.
-bind_capture(inner: &Analyzer, local: Option[Local], captured: string, ty: Type) -> string
+// An interpolator captured under its alias is bound under the prefix's own name. `home` is the depth
+// of the body that declared what it captures (`Analyzer.capture_homes`).
+bind_capture(inner: &Analyzer, local: Option[Local], captured: string, ty: Type, home: int) -> string
     val name = aliased_prefix(captured).unwrap_or(captured)
     val unique = if local.is_some() && local.unwrap().from_pattern then inner.bind_pattern(name, ty)
     else if local.is_some() && local.unwrap().read_only then inner.bind_read_only(name, ty)
@@ -839,6 +867,7 @@ bind_capture(inner: &Analyzer, local: Option[Local], captured: string, ty: Type)
     // A capture of a name deferred to each instantiation is deferred with it.
     if local.is_some() && local.unwrap().deferred then inner.defer_last_binding()
 
+    inner.capture_homes.put(unique, home)
     unique
 end bind_capture
 
