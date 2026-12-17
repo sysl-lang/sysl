@@ -363,6 +363,57 @@ leaving it out is what the entry asks for.
 - A package's `sysl.sum` tree hash still covers every file, excluded or not: it answers whether a
   fetched tree is the one that was published, which is not a question about what compiles.
 
+## Sources under a directory of their own
+
+**`package.root` names the one directory module names are read from**, for a repository that keeps
+its sources apart from everything else it holds:
+
+```hocon
+package {
+  name = "geo"
+  root = "src"
+}
+```
+
+```text
+geo/sysl.hocon
+geo/src/main.sysl          the entry file: the root module
+geo/src/geom/area.sysl     module geom
+geo/src/examples/demo.sysl an example, built against the package
+geo/scripts/gen.sysl       outside the root: no module, never compiled
+```
+
+`src/geom/area.sysl` is in `geom`, not `src.geom`, so a consumer writes `geom.area(3, 4)` whether
+the package keeps a root or not.
+
+- **The entry file sits in the root**, since it is the root module's: `src/main.sysl` above.
+- **Nothing outside the root is walked.** A stray `.sysl` at the top of the repository is not
+  compiled, and the directories beside the root are the repository's own.
+- **`examples/`, `testdata/` and `vendor/` are the root's**, left out where they sit inside it. A
+  program in `src/examples/` finds the package above the root as one in `examples/` finds the
+  package it sits in. `bin/` and the `binaries` block stay the manifest's, written from it.
+- **`exclude` entries are still written from the manifest**: `exclude = ["src/gen"]` leaves out the
+  root's `gen/`. A directory holding its own manifest still stops the walk.
+- **The C the package carries is found as before**, by the walk from the manifest and by each
+  `c.<library>.root`, which is already its own setting.
+- **Every way a tree is reached honours its own manifest's root**: the project a command names (`build`,
+  `run`, `test`, `build-lib`, `doc`), a fetched package, a `path` dependency, a workspace member, and a
+  `--lib` root that has a manifest.
+- **`root = "."` is the project itself**, the same as writing no key. A leading `./` and a trailing `/`
+  are ignored.
+- The key is part of the manifest, so the run cache keys it and a changed root is a rebuild;
+  `sysl.sum` hashes the manifest with the rest of the tree.
+
+What a root may not be, each refused with the manifest named:
+
+```text
+sysl.hocon: 'package.root' names '../src', which leaves the project — the root is a directory inside it, written with no '..'
+sysl.hocon: 'package.root' names '/opt/src', which is an absolute path — the root is written from this file, as 'root = "src"'
+sysl.hocon: 'package.root' names 'src', but there is no 'src' in '/…/geo' — the root is the directory holding the package's modules
+sysl.hocon: 'package.root' names 'src', which is a file, not a directory — the root is the directory holding the package's modules
+sysl.hocon: 'package.root' is not a path — it is written 'root = "src"', the directory below this file that holds the package's modules
+```
+
 ## A package may test what it refuses
 
 **`tests/refused/` at a project root holds programs that `sysl test` requires the compiler to

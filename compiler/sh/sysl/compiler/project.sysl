@@ -174,11 +174,66 @@ collect(root: string, os: Option[Os]) -> Result[Buf[Found], Selection]
         Some(why) -> return Err(Selection(why))
         None -> ()
 
-    walk_tree(root, excluded_dirs(root), named_binary_files(root), absolute_path(root), buf(), os, None,
-              &out)?
+    // **Module names are read from the source root** (`source_dir`), so a file's segments start
+    // below it and nothing outside it is walked; the root's own `examples/`, `vendor/` and the rest
+    // are the source root's (`skipped_at_root`, which asks of the segments).
+    val from = source_dir(root)?
+
+    walk_tree(from, rooted_excludes(root, from), named_binary_files(root), absolute_path(from), buf(), os,
+              None, &out)?
 
     Ok(out)
 end collect
+
+// The directory a project's module names are read from: the project itself, or the one its
+// manifest's `package.root` names below it. **Every way a tree is reached asks this**, through
+// `collect` -- the project a command names, a fetched package, a path dependency, a workspace
+// member, a `--lib` root -- so each is read by its own manifest's root and no consumer's.
+//
+// A path that is no directory, and a project whose manifest will not read, answer with themselves:
+// whatever needed the manifest refuses it where it reads it. A root naming nothing, or a file, is
+// refused here, since this is where the directory is looked for; the shapes a written path may not
+// take are refused where the manifest is read (`read_source_root`).
+source_dir(root: string) -> Result[string, Selection]
+    if !is_directory(root) then return Ok(root)
+
+    val written = manifest_read_at(root) match
+        Ok(m) -> m.source_root
+        Err(_) -> return Ok(root)
+
+    if written == "" then return Ok(root)
+
+    val at = absolute_path(root)
+    val dir = join_path(at, written)
+
+    if is_directory(dir) then return Ok(dir)
+
+    val file = basename(manifest_path(root))
+
+    if metadata(dir).is_ok()
+        return Err(Selection(s"$file: 'package.root' names '$written', which is a file, not a directory — " +
+                             "the root is the directory holding the package's modules"))
+
+    Err(Selection(s"$file: 'package.root' names '$written', but there is no '$written' in '$at' — the " +
+                  "root is the directory holding the package's modules"))
+end source_dir
+
+// The manifest's `exclude` entries as paths from the source root `from`: they are written from the
+// manifest, so under a `package.root` only the entries inside it reach this walk, with the root's
+// own segments taken off. `bin/` is the project's, beside the source root rather than in it.
+private rooted_excludes(root: string, from: string) -> Buf[string]
+    val all = excluded_dirs(root)
+
+    if from == root then return all
+
+    val prefix = relative_to(absolute_path(root), from) + "/"
+    var out: Buf[string] = buf()
+
+    for item in all
+        if item.starts_with(prefix) then out.push(item[prefix.len..])
+
+    out
+end rooted_excludes
 
 // A path written from the root of the filesystem, with `.` and `..` resolved away.
 //

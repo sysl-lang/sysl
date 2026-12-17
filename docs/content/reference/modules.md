@@ -5,10 +5,28 @@ weight: 100
 ---
 
 **A module is a directory** of source files, and its name is that directory's path relative to the
-project root, with the separators read as dots. The files under `oskit/arch/` make up the module
-`oskit.arch`; those under `std/fs/` make up `std.fs`. Every declaration in every file of the
-directory is a member of the one module, so **splitting a growing module into more files adds no new
-module and changes no import.**
+project root, or to `package.root`, with the separators read as dots. The files under `oskit/arch/`
+make up the module `oskit.arch`; those under `std/fs/` make up `std.fs`. Every declaration in every
+file of the directory is a member of the one module, so **splitting a growing module into more files
+adds no new module and changes no import.**
+
+**A project that keeps its sources under one directory names it** with `package { root = "src" }`
+in `sysl.hocon` (`reference/packages.md` §
+[Sources under a directory of their own](/reference/packages/#sources-under-a-directory-of-their-own)).
+The names then start below it, and nothing outside it is a module:
+
+```text
+geo/sysl.hocon              package { name = "geo", root = "src" }
+geo/src/main.sysl           the entry file: the root module
+geo/src/geom/area.sysl      module geom
+geo/tools/gen.sysl          outside the root: not compiled
+```
+
+Without the key, `src/geom/area.sysl` is in `src.geom`, and its `module geom` header is refused:
+
+```text
+error: /…/geo/src/geom/area.sysl declares 'geom', but it sits in 'src.geom' — a module is a directory, so the two must agree
+```
 
 Each file states which module it contributes to, in a header, and the compiler checks the declared
 name against where the file sits:
