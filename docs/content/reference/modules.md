@@ -2403,8 +2403,9 @@ println(SQUARES[3], SQUARES[7])
 **A table the run builds on its heap is frozen into the object file**, where it is answered through a
 type that says nothing writes it: a `[]const T` is laid down as an array of its own with a view of
 it, and a frozen buffer (`b.freeze()`) as its box and its elements — both constant data on a board
-too. A whole `Buf` or `Map`, or a writable `[]T`, answered this way stays code, computed when the
-program starts, and a board build says which of these it is and what to answer instead:
+too. A `Map` or `Set` answered this way stays code, computed when the program starts, and a board
+build says so and what to answer instead. A whole `Buf` or a writable `[]T` a module `val` holds is
+laid down too, as writable data (below):
 
 ```sysl
 import sysl.buf.{Buf, buf, Frozen}
@@ -2475,6 +2476,46 @@ Three answers of reference type stay code, built when the program starts:
 - **an answer that reaches one object from two places** — laid down, each place would hold an
   object of its own;
 - **a box of a type with a `Drop`**, which is not made while compiling at all.
+
+**A `Buf` a module `val` holds is laid down whole**: its box, as a reference's is, and its elements —
+exactly the ones the run pushed, with no spare room — as an array of writable data. A table of fifty
+thousand records costs the program nothing when it starts, and a board needs no allocator to read it.
+A `Buf` is a reference, so the `val` fixes which buffer the name is, not what it holds: a write
+through it, or through a second name for it, lands in the laid elements and is seen through every
+name, and a push past them moves the buffer to the heap as any full buffer's push does. The laid
+storage is owned by nothing, so nothing frees it — not a growth, a `pop` or a `clear`. A writable
+`[]T` a module `val` holds is laid down the same way. Where the initializer cannot run while
+compiling — it reads a `var`, or calls a function that needs the operating system — the buffer is
+built when the program starts, as before.
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Op
+    name: string
+    code: u8
+
+ops() -> Buf[Op]
+    var b: Buf[Op] = buf()
+
+    for i in 0..<4
+        b.push(Op(s"op$i", u8(i * 16)))
+
+    b
+
+val OPS = ops()
+
+OPS[1] = Op("load", 7)
+
+val alias = OPS
+
+alias.push(Op("store", 9))
+println(OPS.len(), OPS[1].name, OPS[4].name, OPS[3].code)
+```
+
+```output
+5 load store 48
+```
 
 **A table of records is laid down the same way**: a struct as the constructor over the literals its
 fields came to, an enum value as its variant — one that carries fields with its payload written as
