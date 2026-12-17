@@ -905,11 +905,74 @@ n is 7, 14 doubled, $5
 
 Each spliced value is rendered by the rules `println` follows ([rendering a value](#rendering-a-value)):
 a primitive renders, a type with a `Display` renders through it, and every other value through its
-`Debug`. For a value with a `Display`, the whole form desugars to operations already described —
-`s"a${e}b"` is exactly `"a" + e.to_string() + "b"` — so an interpolation is not a new kind of value,
-only a concise way to write a concatenation. A hole holds a full expression, which may itself
-interpolate, and an empty literal segment beside a hole is dropped, since it is the identity under
-`+`.
+`Debug`. A hole holds a full expression, which may itself interpolate, and an empty literal segment
+beside a hole is dropped.
+
+**The prefix is a value, and the literal is a call on it.** `s` and `f` are ordinary values of the
+standard library (`sysl.s`, `sysl.f`), whose types implement the trait `Interpolator`; any value whose
+type implements it is a prefix in the same way ([writing an interpolator](#writing-an-interpolator)).
+`id"a${e1}b${e2}"` is read in three steps:
+
+1. the prefix `id` is evaluated;
+2. every hole is evaluated, `e1` then `e2`, in the order written;
+3. the prefix's builder is started, and handed `"a"`, the value of `e1`, `"b"` and the value of
+   `e2` in turn; what its `finish` answers is the literal's value.
+
+For `s`, that value is the string `"a" + e1.to_string() + "b" + e2.to_string()` would make, so an
+interpolation is not a new kind of value. **It is not that expression, though: no value is rendered
+until every hole has been evaluated.** A hole with a side effect, and a `Display` with one, show the
+order:
+
+```sysl
+struct Loud
+    n: int
+
+impl Display for Loud
+    display(self, out: *Writer, fmt: FormatSpec)
+        println(s"rendering ${self.n}")
+        out.write(s"L${self.n}".bytes)
+
+trace(tag: string, v: int) -> int
+    println(s"evaluating $tag")
+    v
+
+println(s"a${Loud(trace("x", 1))}b${Loud(trace("y", 2))}")
+```
+
+```output
+evaluating x
+evaluating y
+rendering 1
+rendering 2
+aL1bL2
+```
+
+**A hole that leaves early leaves before anything is built.** A `?`, a `return` or a `break` in a hole
+runs while the holes are evaluated, so the builder is never started and no rendering happens:
+
+```sysl
+struct Loud
+    n: int
+
+impl Display for Loud
+    display(self, out: *Writer, fmt: FormatSpec)
+        println(s"rendering ${self.n}")
+        out.write(s"L${self.n}".bytes)
+
+parse_one(t: string) -> Result[int, string] =
+    if t == "1" then Ok(1) else Err(s"not a number: $t")
+
+both(a: string, b: string) -> Result[string, string] = Ok(s"${Loud(7)} ${parse_one(a)?} ${parse_one(b)?}")
+
+println(both("1", "1"))
+println(both("1", "x"))
+```
+
+```output
+rendering 7
+Ok(L7 1 1)
+Err(not a number: x)
+```
 
 **A raw pointer is where a hole and `to_string` part.** A hole holding a `*P` renders the pointer's
 address, as `println` does, and never reads what it points at, so a null or dangling pointer is safe
@@ -931,14 +994,13 @@ println(p.to_string(), s"${*p}", s"${p}".starts_with("0x"), s"${z}")
 7 7 true 0x0
 ```
 
-**The concatenation is the meaning; the cost is one string.** A whole interpolation is built in one
-buffer: its text is copied in, a number or a character renders straight into it, a value with a
-`Display` or `Debug` writes itself into it, a nested interpolation's pieces join it, and the string
-comes out once at the end. It starts in the same 64 bytes of frame scratch as any rendering, so an
-interpolation of up to 64 bytes allocates only its result, and a longer one the storage it grew into,
-which becomes the result. No intermediate string is made for each `+`. A hole that can leave the
-expression early, with `?`, is the one exception: there the pieces are joined as written, so that
-nothing built so far is lost on the way out.
+**The cost is one string.** The builder of `s` and `f` is one buffer: its text is copied in, a number
+or a character renders straight into it, a value with a `Display` or `Debug` writes itself into it, a
+nested interpolation's pieces join it, and the string comes out once at the end. It starts in 64 bytes
+of scratch in the caller's frame, so an interpolation of up to 64 bytes allocates only its result, and
+a longer one the storage it grew into, which becomes the result. No intermediate string is made for
+each piece. Since every hole is evaluated before the buffer is started, a hole with a `?` costs the
+same: nothing has been built when it leaves.
 
 ```sysl
 struct Point
@@ -960,8 +1022,9 @@ p=(3, -4) c=é n=-9223372036854775808 nested=[3] ok=true
 ```
 
 The form is like Scala's interpolators rather than a `printf`-style format string: the value and the
-text around it stay together where they are read, and the conversion is `to_string` applied at the splice
-rather than a directive parsed out of a separate string.
+text around it stay together where they are read, the conversion is the builder's, applied at the
+hole, rather than a directive parsed out of a separate string, and the prefix is a value a program may
+define for itself.
 
 **An interpolation whose every hole is constant is a constant.** It is computed while compiling, so
 it may initialize a `const`, be measured for an array's length, or be handed to a value parameter;
@@ -1248,8 +1311,212 @@ function or a local of that name in a program is what a call reaches, and it may
 generic body whose parameter has no bound, each instance showing its own type. An array of `volatile`
 elements handed to it is shown by its type, `<[3]volatile uint>`, and never read.
 
-`s`, `raw` and `f` are only prefixes when written directly against the opening quote. Used as
-ordinary names they are unaffected, so `s + raw` and `f + 1` are ordinary expressions.
+### Which value a prefix names
+
+**A prefix is a name, read where the literal stands, and it names the nearest interpolator of that
+name.** The locals are looked through from the innermost out, and one whose type is no interpolator —
+a parameter `s: int`, a `val f = 3` — is passed over; past them come the module's own names and its
+imports, and last the library's `sysl.s` and `sysl.f`. So naming a parameter `s` or a module value `f`
+changes nothing about `s"…"` and `f"…"`, and `s + 1` is an ordinary expression beside them:
+
+```sysl
+val f = 3
+
+show(s: int) -> string = s"got ${s + f}"
+
+println(show(1), f"${f}%03d")
+```
+
+```output
+got 4 003
+```
+
+**A local that is an interpolator hides the library's of its name**, as any local hides what is
+further out, and **`sysl.s"…"` always reaches the library's**, whatever is in scope — a prefix may be
+any name a program can write, a qualified one included:
+
+```sysl
+struct Shout
+end Shout
+
+impl Interpolator for Shout
+    type Builder = Rendering
+
+    start(self, literal_bytes: usize, holes: usize) -> Rendering = sysl.s.start(literal_bytes, holes)
+
+    override whole(self, text: string) -> string = text + "!"
+
+loud() -> string
+    val s = Shout()
+
+    s"quiet" + " " + sysl.s"quiet ${1}"
+
+println(loud())
+```
+
+```output
+quiet! quiet 1
+```
+
+A name with no interpolator anywhere is refused, and so is one whose only binding is no interpolator,
+told as that binding:
+
+```sysl
+println(zz"got ${1}")
+```
+
+```error
+no interpolator 'zz' is in scope
+```
+
+```sysl
+show(sql: int) -> string = sql"got $sql"
+
+println(show(1))
+```
+
+```error
+'sql' here is the local 'sql: int' (line 1), not an interpolator
+```
+
+**A prefix is the whole word against the quote** ([lexical structure](/reference/lexical/#strings)):
+`ab"x"` is the interpolator `ab`'s literal, never `a` beside `b"x"`. Only `c`, `b` and `raw` are not
+interpolators: they make other kinds of literal, with no holes.
+
+### Writing an interpolator
+
+**An interpolator is a value whose type implements `Interpolator`**, and its builder is a type that
+implements `Building`. Both are in the standard library's root module, so they need no import:
+
+```sysl
+trait Interpolator
+    type Builder: Building
+    start(self, literal_bytes: usize, holes: usize) -> Self::Builder
+    whole(self, text: string) -> Self::Builder::Output
+
+trait Building
+    type Output
+    literal(*self, text: string)
+    hole[T](*self, x: T)
+    finish(*self) -> Self::Output
+```
+
+`start` is told how many bytes of text the literal holds and how many holes, both constants, so a
+builder may size itself once. `literal` receives each piece of text with its escapes already decoded,
+`hole` each value — any type, so a builder chooses with `if const` what to do with each — and `finish`
+answers the literal's value, whose type is the builder's `Output`, not necessarily a string. `whole` is
+what a literal with no holes calls; its default starts a builder, hands it the text and finishes, and
+the library's `s` overrides it to answer the literal itself, which allocates nothing.
+
+**A query builder that never splices a value into the text** is the classic use. Each hole becomes a
+placeholder and its value a bound parameter, so a name holding a quote cannot change the query.
+Because the prefix is a value, it carries configuration — here, whether the placeholders are numbered:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+struct Query
+    text: string
+    params: Buf[string]
+
+struct SqlBuilder
+    numbered: bool
+    text: string
+    params: Buf[string]
+
+impl Building for SqlBuilder
+    type Output = Query
+
+    literal(*self, text: string)
+        self.text = self.text + text
+
+    hole[T](*self, x: T)
+        self.params.push(s"$x")
+        self.text = self.text + (if self.numbered then s"$$${self.params.len()}" else "?")
+
+    finish(*self) -> Query = Query(self.text, self.params)
+
+struct Sql
+    numbered: bool
+
+impl Interpolator for Sql
+    type Builder = SqlBuilder
+
+    start(self, literal_bytes: usize, holes: usize) -> SqlBuilder = SqlBuilder(self.numbered, "", buf())
+
+val sql = Sql(true)
+val lite = Sql(false)
+
+val name = "O'Brien"
+val age = 42
+val q = sql"select * from people where name = $name and age > $age"
+
+println(q.text)
+for p in q.params.view() do println(p)
+println(lite"delete from people where age > $age".text)
+println(sql"select 1".params.len())
+```
+
+```output
+select * from people where name = $1 and age > $2
+O'Brien
+42
+delete from people where age > ?
+0
+```
+
+**A specifier after a hole is the builder's to take.** Only a builder that also implements
+`SpecBuilding` — the library's `f` — reads `%03d` after a hole as a specifier; under `s`, and under a
+builder of a program's own that does not implement it, the same characters are text:
+
+```sysl
+var n = 7
+
+println(s"${n}%03d", f"${n}%03d")
+```
+
+```output
+7%03d 007
+```
+
+A builder of a program's own that implements only `Building` receives those characters as the next
+piece of text:
+
+```sysl
+struct Pieces
+    n: int
+
+impl Building for Pieces
+    type Output = int
+
+    literal(*self, text: string)
+        println(s"text [$text]")
+
+    hole[T](*self, x: T)
+        println(s"hole [$x]")
+
+    finish(*self) -> int = self.n
+
+struct Plain
+end Plain
+
+impl Interpolator for Plain
+    type Builder = Pieces
+
+    start(self, literal_bytes: usize, holes: usize) -> Pieces = Pieces(int(holes))
+
+val plain = Plain()
+val n = 7
+
+println(plain"a${n}%03d")
+```
+
+```output
+text [a]
+hole [7]
+text [%03d]
+1
+```
 
 ## Literals
 
