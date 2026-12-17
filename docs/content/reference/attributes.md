@@ -1820,7 +1820,9 @@ opposite thing: `@test` names a test the runner calls, `@tests` marks a whole fi
 declaration that is neither.
 
 Everything above about a `@tests` file holds of it, as though the declaration were a file of its
-own that shares its file's `private` names. **What it is dropped with is the tests**, after the parse
+own that shares its file's `private` names and its imports: a signature and a body see every
+name the file's `import`s bring in, as any other declaration in the file does. **What it is dropped
+with is the tests**, after the parse
 and before analysis, so `sysl build` never reads it — a helper naming a type nothing declares, or
 importing a [dev dependency](/reference/packages/#dependencies-a-test-alone-needs) in its body, builds:
 

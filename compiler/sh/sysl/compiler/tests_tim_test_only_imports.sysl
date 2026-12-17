@@ -1,0 +1,188 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.remove_dir_all
+import sysl.process.capture
+
+// A `@test_only` declaration sees its file's imports exactly as every other declaration in the file
+// does, in its signature and in its body (`reference/attributes.md § @test_only`). The test build
+// lifts the marked declarations into a file of their own; that file carries the file's imports.
+//
+// Axes: the import's form (selective, renamed selector, whole module, renamed module, wildcard, a
+// standard module), where the name is used (signature only, body only), what is marked (a function,
+// a generic one, a struct's field, an `impl` of an imported trait, a `type`, a module `val`), the
+// file (a module file, a script), and the build (`sysl test`, `sysl build`, `sysl build-lib`).
+//
+// Cells skipped: a dev dependency, which a shipping file may not import at the top (`check_dev_imports`)
+// and a `@test_only` body reaches through a block import (`tests_tov_test_only.sysl`); bare metal and
+// separate compilation, since no build but `sysl test` keeps a marked declaration at all.
+
+private tim_ready() -> bool = std_root().is_ok() && clang_available()
+
+private val tim_shapes: (string, string) =
+    ("shapes/shapes.sysl",
+     "module shapes\n\nstruct Cell\n    n: int\n\nmake_cell(n: int) -> Cell = Cell(n)\n\n" +
+     "trait Weigh\n    weight(self) -> int\n")
+
+private tim_files(files: [](string, string)) -> Buf[(string, string)]
+    var b: Buf[(string, string)] = buf()
+
+    b.push(tim_shapes)
+
+    for i in 0..<files.len
+        b.push(files[i])
+
+    b
+end tim_files
+
+// What `sysl test` answers and says for a tree of these files beside `shapes`.
+private tim_test(files: [](string, string)) -> (int, string)
+    val root = lbr_project(tim_files(files))
+    val ran = lbr_cli(["sysl", "test", root])
+
+    remove_dir_all(root).unwrap_or(())
+    ran
+end tim_test
+
+private tim_passes(files: [](string, string))
+    val (code, said) = tim_test(files)
+
+    assert_eq(code, 0, said)
+
+// One module file `m` holding these imports, `@test_only` declarations and a test body.
+private tim_module(imports: string, marked: string, test: string) -> (string, string) =
+    ("m/m.sysl", s"module m\n\n$imports\n\n$marked\n@test\nt() =\n$test")
+
+// -- each form of import, in a signature and in a body ---------------------------------------------
+
+@test("a selective import from a standard module is seen by a '@test_only' signature and body")
+tim_selective_std()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import sysl.buf.{Buf, buf}",
+                           "@test_only\ncount_of(b: Buf[u64]) -> usize = b.len()\n\n" +
+                           "@test_only\nfilled() -> Buf[u64] =\n    var b: Buf[u64] = buf()\n    b.push(3)\n    b\n",
+                           "    assert_eq(count_of(filled()), 1)\n")])
+
+@test("a selective import of a project module, its type used only in a signature and its function only in a body")
+tim_selective_project()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import shapes.{Cell, make_cell}",
+                           "@test_only\nsize_of(c: Cell) -> int = 7\n\n" +
+                           "@test_only\nmade() -> int = make_cell(5).n\n",
+                           "    assert_eq(size_of(Cell(1)) + made(), 12)\n")])
+
+@test("a renamed selector is seen under its new name")
+tim_renamed_selector()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import shapes.{Cell as Box, make_cell as mk}",
+                           "@test_only\nboxed(b: Box) -> int = mk(b.n + 1).n\n",
+                           "    assert_eq(boxed(Box(2)), 3)\n")])
+
+@test("a whole-module import is seen as the module's name")
+tim_whole_module()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import shapes",
+                           "@test_only\nwhole(c: shapes.Cell) -> int = shapes.make_cell(c.n * 2).n\n",
+                           "    assert_eq(whole(shapes.Cell(4)), 8)\n")])
+
+@test("a renamed module import is seen under its new name")
+tim_renamed_module()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import shapes as sh",
+                           "@test_only\nrenamed(c: sh.Cell) -> int = sh.make_cell(c.n + 10).n\n",
+                           "    assert_eq(renamed(sh.Cell(1)), 11)\n")])
+
+@test("a wildcard import is seen by a '@test_only' signature and body")
+tim_wildcard()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import shapes.*",
+                           "@test_only\nwild(c: Cell) -> int = make_cell(c.n - 1).n\n",
+                           "    assert_eq(wild(Cell(6)), 5)\n")])
+
+// -- each kind of marked declaration ---------------------------------------------------------------
+
+@test("a generic '@test_only' function over an imported type is made at an imported type and a builtin")
+tim_generic()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import sysl.buf.{Buf, buf}\nimport shapes.{Cell}",
+                           "@test_only\nfirst[T](b: Buf[T]) -> T = b[0]\n\n" +
+                           "@test_only\none_of[T](x: T) -> Buf[T] =\n    var b: Buf[T] = buf()\n    b.push(x)\n    b\n",
+                           "    assert_eq(first(one_of(4)), 4)\n    assert_eq(first(one_of(Cell(9))).n, 9)\n")])
+
+@test("a '@test_only' struct, 'impl' of an imported trait, 'type' and 'val' all see the file's imports")
+tim_every_kind()
+    if !tim_ready() then return
+
+    tim_passes([tim_module("import sysl.buf.{Buf, buf}\nimport shapes.{Cell, make_cell, Weigh}",
+                           "@test_only\nstruct Probe\n    c: Cell\n\n" +
+                           "@test_only\nimpl Weigh for Probe\n    weight(self) -> int = self.c.n * 2\n\n" +
+                           "@test_only\ntype Cells = Buf[Cell]\n\n" +
+                           "@test_only\nval seed: Cell = make_cell(9)\n",
+                           "    val w: &Weigh = Probe(make_cell(3))\n    assert_eq(w.weight(), 6)\n" +
+                           "    var cs: Cells = buf()\n    cs.push(seed)\n    assert_eq(cs[0].n, 9)\n")])
+
+// -- a script, and the builds that drop the marked declarations ------------------------------------
+
+private val tim_script: string =
+    "import shapes.{Cell, make_cell}\n\nprintln(\"ran\")\n\n" +
+    "@test_only\nhelper(c: Cell) -> int = make_cell(c.n + 1).n\n\n" +
+    "@test\nt() =\n    assert_eq(helper(Cell(2)), 3)\n"
+
+@test("a script's '@test_only' helper sees the script's imports")
+tim_in_a_script()
+    if !tim_ready() then return
+
+    tim_passes([("main.sysl", tim_script)])
+
+@test("'sysl build' of a script whose import only a '@test_only' helper uses builds and runs, and says nothing more")
+tim_build_drops_it()
+    if !tim_ready() then return
+
+    val root = lbr_project(tim_files([("main.sysl", tim_script)]))
+    val exe = s"$root/built"
+    val built = lbr_cli(["sysl", "build", root, "-o", exe])
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(built.0, 0, built.1)
+    assert(!built.1.contains("warning"), built.1)
+
+    ran match
+        Ok(out) -> assert_eq(out.text, "ran\n")
+        Err(_) -> assert(false, "the program that was built could not be run")
+end tim_build_drops_it
+
+@test("'sysl build-lib' of a module whose imports only '@test_only' declarations use builds, and says nothing more")
+tim_build_lib_drops_it()
+    if !tim_ready() then return
+
+    val (_, text) = tim_module("import sysl.buf.{Buf, buf}\nimport shapes.{Cell}",
+                               "@test_only\nfirst(b: Buf[Cell]) -> Cell = b[0]\n", "    assert(true)\n")
+    val root = lbr_project(tim_files([("m/m.sysl", s"$text\nshipped() -> int = 1\n")]))
+    val got = lbr_cli(["sysl", "build-lib", root])
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(got.0, 0, got.1)
+    assert(!got.1.contains("warning"), got.1)
+
+// -- an import refused is refused once -------------------------------------------------------------
+
+@test("an import naming what its module does not declare is refused once, not again for the '@test_only' declarations")
+tim_refused_once()
+    if !tim_ready() then return
+
+    val (code, said) = tim_test([tim_module("import shapes.{Cell, Missing}",
+                                            "@test_only\nhelper(c: Cell) -> int = c.n\n",
+                                            "    assert_eq(helper(Cell(1)), 1)\n")])
+
+    assert(code != 0, said)
+    assert(said.contains("Missing"), said)
+    assert_eq(said.index_of("error:"), said.last_index_of("error:"), said)

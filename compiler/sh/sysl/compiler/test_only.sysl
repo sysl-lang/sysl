@@ -13,6 +13,11 @@ import sysl.buf.{Buf, buf}
 // check reads them as scaffolding. What tells the two kinds of scaffolding apart is the scope's
 // `Scaffold`: lifted declarations answer to their module's clause less the allocator, as a `@test`
 // written beside what it tests does, where a `@tests` file states its own.
+//
+// **The lifted file sees its file's imports**, in a signature and in a body, as every other
+// declaration in the file does: it carries a copy of each top-level `import`, ahead of the marked
+// declarations. A copy refused is refused at the file's own span with the file's own words, so the
+// refusal is reported once.
 
 // The units, each followed by its `@test_only` declarations as a lifted file where it has any.
 lift_test_only(units: Buf[Program]) -> Buf[Program]
@@ -21,10 +26,14 @@ lift_test_only(units: Buf[Program]) -> Buf[Program]
     for unit in units
         var kept: Buf[Stmt] = buf()
         var marked: Buf[Stmt] = buf()
+        var imports: Buf[Stmt] = buf()
 
         for s in unit.body
             *s.kind match
                 TestOnlyDecl(inner) -> marked.push(Stmt(s.span, inner.kind))
+                ImportDecl(_) ->
+                    imports.push(s)
+                    kept.push(s)
                 _ -> kept.push(s)
 
         if marked.is_empty()
@@ -41,7 +50,10 @@ lift_test_only(units: Buf[Program]) -> Buf[Program]
         // the module rather than as a `@tests` file's own; its links are the file's, linked once.
         var lifted = unit
 
-        lifted.body = marked
+        for s in marked
+            imports.push(s)
+
+        lifted.body = imports
         lifted.test_only = true
         lifted.lifted = true
         lifted.capabilities = buf()
