@@ -1,0 +1,173 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{Var, capture}
+
+// What an interpolation costs, counted: `s` and `f` build in one buffer that starts in 64 bytes of
+// the frame (`library/sysl/interp.sysl`'s `Rendering`), so an interpolation of up to 64 bytes takes
+// from the heap exactly what a copy of its result does, and a longer one only the storage it grew
+// into, which becomes the result. Each cell runs a program making the same interpolation `n` and `2n`
+// times under the counted heap's byte total (never subtracted), so the difference over `n` is what
+// one interpolation asked for, and holds it to what one `.copy()` of a literal of the same length asks.
+
+private val IpbRuns = 400
+
+private ipb_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end ipb_ready
+
+// The program: `helpers` at the top, then `make` evaluated `times` times, each result's length summed
+// and printed so that nothing is thrown away unread.
+private ipb_program(helpers: string, make: string, times: int) -> string =
+    helpers + "\n" + s"""
+    var total: usize = 0
+
+    for i in 0..<${times}
+        val r = ${make}
+        total += r.bytes.len
+
+    println(total)
+    """
+
+// The bytes the program asks the heap for in all, with counting on.
+private ipb_bytes(text: string) -> long
+    val root = make_temp_dir("sysl-ipb").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            assert(false, failure_text(why))
+            return 0
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [Var(alloc_bytes_variable(), "1")], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    assert(said.status.ok(), said.text)
+    alloc_bytes_reported(said.err.unwrap_or(""))
+end ipb_bytes
+
+// What one evaluation of `make` asks the heap for.
+private ipb_each(helpers: string, make: string) -> long
+    val once = ipb_bytes(ipb_program(helpers, make, IpbRuns))
+    val twice = ipb_bytes(ipb_program(helpers, make, 2 * IpbRuns))
+
+    assert(twice > once, s"$once then $twice")
+    (twice - once) / long(IpbRuns)
+end ipb_each
+
+private val IpbPoint = """
+    struct P
+        x: int
+
+    impl Display for P
+        display(self, out: *Writer, fmt: FormatSpec) = out.write("P".bytes)
+
+    val name = "alice"
+    """
+
+@test("an interpolation of every kind of hole, under 64 bytes, asks for exactly what a copy of its result does")
+ipb_short_is_one_string()
+    if !ipb_ready() then return
+
+    val made = ipb_each(IpbPoint, "s\"id=${i % 10} name=${name} ok=${i < 10000} c=${'é'} p=${P(i)}\"")
+    val copied = ipb_each(IpbPoint, "\"id=0 name=alice ok=true c=é p=P\".copy()")
+
+    assert_eq(made, copied)
+
+// A specifier's renderer writes into the interpolation's own buffer (`format_int_to`, `format_str_to`,
+// `format_real_to` and the rest), so no hole makes a string of its own: every kind of conversion, each
+// flag a field takes, and a width or precision computed at run time, still one result's bytes.
+@test("a specifier's rendering lands in the same one buffer")
+ipb_spec_is_one_string()
+    if !ipb_ready() then return
+
+    assert_eq(ipb_each(IpbPoint, "f\"[${i % 10}%05d] [${name}%-8s] [${i % 10}%x]\""),
+              ipb_each(IpbPoint, "\"[00000] [alice   ] [0]\".copy()"))
+
+// Each hole's text is the same length for every `i`, so each evaluation's result is too.
+@test("every integer and string specifier writes into the one buffer: radix, sign, fill, alignment, precision, wide")
+ipb_spec_int_kinds_are_one_string()
+    if !ipb_ready() then return
+
+    val holes = "f\"${i % 10}%+5d|${i % 10}%-4o|${i % 10 + 10}%#4X|${i % 10}%04b|${i % 10}%.3u|${name}%6.3s|" +
+        "${name}%${i % 1 + 7}s|${i % 10}% d|${i128(i % 10)}%i|${u256(i % 10)}%x|${u8(i % 10)}%3x\""
+    val copied = "\"   +0|0   | 0XA|0000|000|   ali|  alice| 0|0|0|  0\".copy()"
+
+    assert_eq(ipb_each(IpbPoint, holes), ipb_each(IpbPoint, copied))
+
+@test("every float specifier writes into the one buffer: real, f32, f128 and fixed point")
+ipb_spec_float_kinds_are_one_string()
+    if !ipb_ready() then return
+
+    val holes = "f\"${real(i % 10)}%08.2f|${f32(i % 10)}%e|${q15(0.5)}%.3f|${f128(i % 10)}%.1e|" +
+        "${real(i % 10)}%-6g|${real(i % 10)}%+.1f\""
+    val copied = "\"00000.00|0.000000e+00|0.500|0.0e+00|0     |+0.0\".copy()"
+
+    assert_eq(ipb_each(IpbPoint, holes), ipb_each(IpbPoint, copied))
+
+private ipb_run(c: string, n: int) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+@test("fields wider than the scratch grow the one buffer as plain text of the same length does: a padded int, string and float")
+ipb_spec_past_scratch_is_the_grown_storage()
+    if !ipb_ready() then return
+
+    // 212 bytes: past the scratch, then past double it, so the buffer grows twice either way and the
+    // last storage is the result. A specified hole that made a string of its own would add its length.
+    val made = ipb_each(IpbPoint, "f\"${i % 10}%070d ${name}%-70s ${real(i % 10)}%70.3f\"")
+    val plain = ipb_each(IpbPoint, "s\"" + ipb_run("0", 69) + "${i % 10} ${name}" + ipb_run(" ", 65) + " " +
+                         ipb_run(" ", 65) + "${i % 10}.000\"")
+
+    assert_eq(made, plain)
+
+@test("a nested interpolation's pieces land in the outer one's buffer")
+ipb_nested_is_one_string()
+    if !ipb_ready() then return
+
+    assert_eq(ipb_each(IpbPoint, "s\"<${s\"[${i % 10} ${name}]\"}>\""),
+              ipb_each(IpbPoint, "\"<[0 alice]>\".copy()"))
+
+private val IpbFallible = """
+    digit(i: int) -> Result[int, string] = if i >= 0 then Ok(i % 10) else Err("negative")
+
+    tagged(i: int) -> Result[string, string] = Ok(s"id=${digit(i)?} of ${digit(i + 1)?}")
+
+    plain(i: int) -> Result[string, string] = Ok("id=0 of 1".copy())
+    """
+
+@test("a hole with a '?' costs what any other hole does: the holes are read before the buffer starts")
+ipb_question_mark_is_one_string()
+    if !ipb_ready() then return
+
+    assert_eq(ipb_each(IpbFallible, "tagged(i).unwrap()"), ipb_each(IpbFallible, "plain(i).unwrap()"))
+
+@test("past 64 bytes the storage the buffer grew into is the result: no second copy is made")
+ipb_long_is_the_grown_storage()
+    if !ipb_ready() then return
+
+    val made = ipb_each(IpbPoint, "s\"a line of text long enough to run past the frame's scratch: id=${i % 10} name=${name}\"")
+    val copied = ipb_each(IpbPoint, "\"a line of text long enough to run past the frame's scratch: id=0 name=alice\".copy()")
+
+    // The grown storage is rounded up to a multiple of the scratch, so it is at most 63 bytes more
+    // than the result needs; a second string beside it would be the result's whole size again.
+    assert(made >= copied && made < copied + 64, s"interpolation $made, copy $copied")

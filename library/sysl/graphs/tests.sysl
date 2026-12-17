@@ -1,0 +1,356 @@
+module sysl.graphs
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.{Rng, rng}
+
+// What the module claims, and the oracles it is held to: the components of every graph by their exact
+// text, where the order of the list is itself the claim (callees first); the reverse-topological
+// property checked on every edge of seeded random graphs; the components against a brute-force answer
+// -- two nodes share a component exactly when each reaches the other, found by a search from every node
+// -- on hundreds of small random graphs; every topological order checked on every edge, and every cycle
+// reported checked to be a closed walk over edges the graph has; the callback and adjacency forms
+// agreeing; and chains and cycles a million nodes long, which a recursive walk could not survive.
+//
+// The axes: the graph's shape (empty, one node, a self-loop, a DAG, one cycle, cycles nested inside one
+// another and sharing nodes, disconnected parts, repeated edges); its size (0, 1, small, a million);
+// the form (callback, adjacency); and the question (components, topological order). What one process
+// cannot see -- the count of allocations a call makes, that it gives back all it took, and the panic
+// an edge outside the graph raises -- is `tests_grf_graphs.sysl` in the compiler's tree.
+
+// An adjacency list out of an edge list, each node's successors in the order the edges are listed.
+private grf_graph(n: int, edges: []const (int, int)) -> [][]int
+    var rows: Buf[Buf[int]] = buf()
+
+    for _ in 0..<n do rows.push(buf())
+    for e in edges do rows[usize(e.0)].push(e.1)
+
+    var out: Buf[[]int] = buf()
+
+    for r in rows do out.push(r.into_view())
+    out.into_view()
+
+// A seeded random graph of `n` nodes and `e` edges, self-loops and repeated edges allowed.
+private grf_random(r: *Rng, n: int, e: int) -> [][]int
+    var edges: Buf[(int, int)] = buf()
+
+    for _ in 0..<e
+        edges.push((int(r.below(u64(n))), int(r.below(u64(n)))))
+
+    grf_graph(n, edges.view())
+
+// Every node in exactly one component, each component's nodes ascending, `component_of` and `same`
+// agreeing with the lists, and every edge going to its own component or to one listed earlier.
+private grf_check(adj: []const []int, c: Components)
+    val n = adj.len
+    var seen = 0
+
+    for i in 0..<c.len()
+        val members = c[i]
+
+        assert(members.len > 0, s"component $i is empty")
+
+        for k in 0..<members.len
+            if k > 0 then assert(members[k - 1] < members[k], s"component $i is not ascending")
+            assert_eq(c.component_of(members[k]), i)
+            seen += 1
+
+    assert_eq(seen, n)
+
+    for v in 0..<n
+        for w in adj[v]
+            assert(c.component_of(w) <= c.component_of(int(v)), s"the edge $v -> $w goes to a later component")
+            assert_eq(c.same(int(v), w), c.component_of(w) == c.component_of(int(v)))
+
+// Every node once, and every edge from an earlier node to a later one.
+private grf_check_order(adj: []const []int, order: []const int)
+    val n = adj.len
+    var at: []int = [-1; n]
+
+    assert_eq(order.len, n)
+
+    for i in 0..<n
+        assert(at[order[i]] < 0, s"node ${order[i]} is placed twice")
+        at[order[i]] = int(i)
+
+    for v in 0..<n
+        for w in adj[v]
+            assert(at[v] < at[w], s"the edge $v -> $w goes backwards")
+
+// A closed walk over edges the graph has: at least one edge, the first node last again.
+private grf_check_cycle(adj: []const []int, cycle: Cycle)
+    val walk = cycle.nodes
+
+    assert(walk.len >= 2, "a cycle has at least one edge")
+    assert_eq(walk[0], walk[walk.len - 1])
+
+    for i in 1..<walk.len
+        var found = false
+
+        for w in adj[walk[i - 1]]
+            if w == walk[i] then found = true
+
+        assert(found, s"${walk[i - 1]} -> ${walk[i]} is not an edge: $cycle")
+
+// Which nodes each node reaches by a path of one edge or more, by a search from every node.
+private grf_reaches(adj: []const []int) -> [][]bool
+    val n = adj.len
+    var out: Buf[[]bool] = buf()
+
+    for s in 0..<n
+        var reached: []bool = [false; n]
+        var todo: Buf[int] = buf()
+
+        for w in adj[s] do todo.push(w)
+
+        loop
+            val v = todo.pop() match
+                Some(x) -> x
+                None -> break
+
+            if reached[v] then continue
+            reached[v] = true
+            for w in adj[v] do todo.push(w)
+
+        out.push(reached)
+
+    out.into_view()
+
+private grf_text(adj: []const []int) -> string = s"${components(adj)}"
+
+private grf_order_text(r: Result[[]int, Cycle]) -> string = r match
+    Ok(order) -> s"$order"
+    Err(cycle) -> s"$cycle"
+
+@test("the graph of no nodes has no components and the empty order")
+grf_empty()
+    val c = components(0, v -> [])
+
+    assert_eq(c.len(), 0)
+    assert(c.is_empty())
+    assert_eq(s"$c", "")
+    assert_eq(components(grf_graph(0, [])).len(), 0)
+    assert_eq(topological_order(0, v -> []).unwrap().len, 0)
+    assert_eq(topological_order(grf_graph(0, [])).unwrap().len, 0)
+
+@test("one node with no edges is one component and its own order")
+grf_one_node()
+    val adj = grf_graph(1, [])
+    val c = components(adj)
+
+    assert_eq(s"$c", "{0}")
+    assert(!c.is_empty())
+    assert_eq(c.component_of(0), 0)
+    assert(c.same(0, 0))
+    assert_eq(grf_order_text(topological_order(adj)), "[0]")
+
+@test("a self-loop is a component of one node, and a cycle to the topological sort")
+grf_self_loop()
+    val adj = grf_graph(1, [(0, 0)])
+
+    assert_eq(grf_text(adj), "{0}")
+    assert_eq(grf_order_text(topological_order(adj)), "cycle: 0 -> 0")
+    assert_eq(topological_order(adj).unwrap_err().nodes.len, 2)
+
+    // Among other nodes, below a DAG and twice over.
+    val among = grf_graph(4, [(0, 1), (1, 2), (2, 2), (2, 2), (2, 3)])
+
+    assert_eq(grf_text(among), "{3} {2} {1} {0}")
+    grf_check(among, components(among))
+    assert_eq(grf_order_text(topological_order(among)), "cycle: 2 -> 2")
+
+@test("a DAG is a component per node, sinks first, and has an order")
+grf_dag()
+    val adj = grf_graph(4, [(0, 1), (0, 2), (1, 3), (2, 3)])
+
+    assert_eq(grf_text(adj), "{3} {1} {2} {0}")
+    grf_check(adj, components(adj))
+    assert_eq(grf_order_text(topological_order(adj)), "[0, 2, 1, 3]")
+    grf_check_order(adj, topological_order(adj).unwrap())
+
+    // Edges listed against the numbering, so the order is not the numbers' own.
+    val back = grf_graph(5, [(4, 3), (3, 2), (2, 1), (1, 0), (4, 0)])
+
+    assert_eq(grf_text(back), "{0} {1} {2} {3} {4}")
+    assert_eq(grf_order_text(topological_order(back)), "[4, 3, 2, 1, 0]")
+
+@test("one big cycle is one component, and the cycle reported is all of it")
+grf_one_cycle()
+    var edges: Buf[(int, int)] = buf()
+
+    for v in 0..<10 do edges.push((v, (v + 1) % 10))
+
+    val adj = grf_graph(10, edges.view())
+
+    assert_eq(grf_text(adj), "{0 1 2 3 4 5 6 7 8 9}")
+    assert_eq(grf_order_text(topological_order(adj)), "cycle: 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 -> 0")
+
+@test("cycles nested in one another and sharing nodes are one component; what they reach comes first")
+grf_nested_cycles()
+    // 0 -> 1 -> 2 -> 0 and 1 -> 3 -> 1 share node 1; 4 <-> 5 hangs below them and 6 below that.
+    val adj = grf_graph(7, [(0, 1), (1, 2), (2, 0), (1, 3), (3, 1), (2, 4), (4, 5), (5, 4), (5, 6)])
+    val c = components(adj)
+
+    assert_eq(s"$c", "{6} {4 5} {0 1 2 3}")
+    grf_check(adj, c)
+    assert(c.same(0, 3))
+    assert(!c.same(3, 4))
+    assert_eq(grf_order_text(topological_order(adj)), "cycle: 0 -> 1 -> 2 -> 0")
+
+    // A cycle inside a larger one through the same nodes, the inner one found first.
+    val inner = grf_graph(4, [(0, 1), (1, 2), (2, 1), (2, 3), (3, 0)])
+
+    assert_eq(grf_text(inner), "{0 1 2 3}")
+    assert_eq(grf_order_text(topological_order(inner)), "cycle: 1 -> 2 -> 1")
+
+@test("disconnected parts are walked each from its lowest node, in the order of their numbers")
+grf_disconnected()
+    val adj = grf_graph(5, [(0, 1), (2, 3), (3, 2)])
+
+    assert_eq(grf_text(adj), "{1} {0} {2 3} {4}")
+    grf_check(adj, components(adj))
+    assert_eq(grf_order_text(topological_order(adj)), "cycle: 2 -> 3 -> 2")
+
+    val dag = grf_graph(5, [(0, 1), (3, 2)])
+
+    assert_eq(grf_order_text(topological_order(dag)), "[4, 3, 2, 0, 1]")
+    grf_check_order(dag, topological_order(dag).unwrap())
+
+@test("repeated edges change nothing")
+grf_parallel_edges()
+    val once = grf_graph(3, [(0, 1), (1, 0), (1, 2)])
+    val thrice = grf_graph(3, [(0, 1), (0, 1), (1, 0), (1, 0), (1, 0), (1, 2), (1, 2)])
+
+    assert_eq(grf_text(thrice), grf_text(once))
+    assert_eq(grf_text(thrice), "{2} {0 1}")
+
+    val dag = grf_graph(3, [(0, 2), (0, 2), (2, 1), (2, 1)])
+
+    assert_eq(grf_order_text(topological_order(dag)), "[0, 2, 1]")
+
+@test("the textbook example: Tarjan's eight nodes and their four components")
+grf_textbook()
+    // The graph of the algorithm's usual illustration, its nodes 1 to 8 numbered from 0 here; its
+    // components are {1 2 3}, {4 5}, {6 7} and {8}.
+    val adj = grf_graph(8, [(0, 1), (1, 2), (2, 0), (3, 1), (3, 2), (3, 4), (4, 3), (4, 5), (5, 2),
+                            (5, 6), (6, 5), (7, 4), (7, 6), (7, 7)])
+    val c = components(adj)
+
+    assert_eq(s"$c", "{0 1 2} {5 6} {3 4} {7}")
+    grf_check(adj, c)
+    assert_eq(c.component_of(7), 3)
+    assert_eq(grf_order_text(topological_order(adj)), "cycle: 0 -> 1 -> 2 -> 0")
+
+@test("the cycle reported is a real one, found as deep in the walk as it lies")
+grf_cycle_is_real()
+    // A long lead-in, then the cycle 4 -> 5 -> 6 -> 4, then more beyond it.
+    val adj = grf_graph(9, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 4), (6, 7), (7, 8)])
+    val cycle = topological_order(adj).unwrap_err()
+
+    assert_eq(s"$cycle", "cycle: 4 -> 5 -> 6 -> 4")
+    grf_check_cycle(adj, cycle)
+
+    // Reached only from the second root, back into a node the first root placed.
+    val later = grf_graph(4, [(0, 1), (2, 3), (3, 2), (3, 0)])
+
+    assert_eq(grf_order_text(topological_order(later)), "cycle: 2 -> 3 -> 2")
+
+@test("on seeded random graphs every edge goes to its own component or an earlier one")
+grf_random_reverse_topological()
+    var r = rng(2026, 12)
+
+    for _ in 0..<20
+        val n = 1 + int(r.below(300))
+        val adj = grf_random(&r, n, int(r.below(u64(3 * n))))
+
+        grf_check(adj, components(adj))
+
+@test("on small random graphs two nodes share a component exactly when each reaches the other")
+grf_random_brute_force()
+    var r = rng(16, 12)
+
+    for round in 0..<400
+        val n = 1 + int(r.below(9))
+        val adj = grf_random(&r, n, int(r.below(u64(n * n / 2 + 2))))
+        val c = components(adj)
+        val reach = grf_reaches(adj)
+
+        grf_check(adj, c)
+
+        for v in 0..<n
+            for w in 0..<n
+                val mutual = v == w || reach[v][w] && reach[w][v]
+
+                assert_eq(c.same(v, w), mutual, s"$v and $w in round $round: $c")
+
+        // The topological sort fails exactly when some node reaches itself, and what it answers holds.
+        var cyclic = false
+
+        for v in 0..<n
+            if reach[v][v] then cyclic = true
+
+        topological_order(adj) match
+            Ok(order) ->
+                assert(!cyclic, s"an order for a cyclic graph in round $round")
+                grf_check_order(adj, order)
+            Err(cycle) ->
+                assert(cyclic, s"a cycle in an acyclic graph in round $round")
+                grf_check_cycle(adj, cycle)
+    end for
+
+@test("the callback form and the adjacency form agree")
+grf_forms_agree()
+    var r = rng(7, 3)
+
+    for _ in 0..<50
+        val n = 1 + int(r.below(40))
+        val adj = grf_random(&r, n, int(r.below(u64(2 * n))))
+
+        assert_eq(s"${components(n, v -> adj[v])}", grf_text(adj))
+        assert_eq(grf_order_text(topological_order(n, v -> adj[v])), grf_order_text(topological_order(adj)))
+
+    // A callback over storage that is not an adjacency list: each node's one successor a window of a
+    // single array.
+    val next = [1, 2, 0, 4, 4]
+
+    assert_eq(s"${components(5, v -> next[v ..< v + 1])}", "{0 1 2} {4} {3}")
+
+@test("a chain of a million nodes is walked without recursion, both ways")
+grf_million_chain()
+    val n = 1000000
+    var next: []int = [0; n]
+
+    for v in 0..<n do next[v] = v + 1
+
+    val c = components(n, v -> if v + 1 < n then next[v ..< v + 1] else next[0 ..< 0])
+
+    assert_eq(c.len(), usize(n))
+    assert_eq(c[0][0], n - 1)
+    assert_eq(c[usize(n - 1)][0], 0)
+    assert_eq(c.component_of(0), usize(n - 1))
+
+    val order = topological_order(n, v -> if v + 1 < n then next[v ..< v + 1] else next[0 ..< 0]).unwrap()
+
+    assert_eq(order.len, usize(n))
+    for v in 0..<n do assert_eq(order[v], v)
+
+@test("a single cycle of a million nodes is one component, and the whole of it is the cycle")
+grf_million_cycle()
+    val n = 1000000
+    var next: []int = [0; n]
+
+    for v in 0..<n do next[v] = (v + 1) % n
+
+    val c = components(n, v -> next[v ..< v + 1])
+
+    assert_eq(c.len(), 1)
+    assert_eq(c[0].len, usize(n))
+    for v in 0..<n do assert_eq(c[0][v], v)
+
+    val cycle = topological_order(n, v -> next[v ..< v + 1]).unwrap_err()
+
+    assert_eq(cycle.nodes.len, usize(n + 1))
+    assert_eq(cycle.nodes[0], 0)
+    assert_eq(cycle.nodes[1], 1)
+    assert_eq(cycle.nodes[n - 1], n - 1)
+    assert_eq(cycle.nodes[n], 0)

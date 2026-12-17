@@ -88,5 +88,5 @@ io_wakefd_wake(fd: int, write: int) -> int
 ### `io_write`
 
 ```sysl
-io_write(fd: int, from: *u8, len: usize) -> isize
+io_write(fd: int, from: *const u8, len: usize) -> isize
 ```

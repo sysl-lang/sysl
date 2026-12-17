@@ -172,6 +172,49 @@ impl Show for P
 method 'show' of 'impl Show for P' takes a different receiver than the trait declares
 ```
 
+**A trait member declared `*const self` takes the receiver by address and promises not to write
+it**, so a caller may hand it a `val`, a field of one, or what a `*const T` points at, and no copy is
+made. Its implementation may take `*const self` or `self` — each only reads — but never `*self`,
+which would write through an address a caller holding a `val` handed it. The rule is about the
+signature, not the body: a module is compiled against the trait, so a `*self` implementation is
+refused even where its body happens only to read. The other way round is allowed: a trait's `*self`
+may be implemented by `*const self`, since an implementation that reads stands for one that may
+write.
+
+```sysl
+trait Measure
+    size(*const self) -> usize
+
+struct Wide
+    cells: [64]int
+
+impl Measure for Wide
+    size(*const self) -> usize = self.cells.len
+
+val w = Wide([0; 64])
+
+println(w.size())
+```
+
+```output
+64
+```
+
+```sysl
+trait Measure
+    size(*const self) -> usize
+
+struct Wide
+    cells: [64]int
+
+impl Measure for Wide
+    size(*self) -> usize = self.cells.len
+```
+
+```error
+method 'size' of 'impl Measure for Wide' takes '*self', but trait 'Measure' declares '*const self', which a 'val' may be called with
+```
+
 **`Self` is the implementing type**, written wherever a signature needs to name it. Inside a generic
 `impl` it is the subject applied to that block's parameters, so conformance treats `-> Self` and
 `-> Box[T]` as the same signature.
@@ -200,6 +243,117 @@ Without the marker a body is still expected (`indent expected`). The library's
 [`AnyBits`](/library/core/#anybits-storage-whose-every-bit-pattern-is-a-value) is such a trait, and
 the compiler decides its membership.
 
+### A member may leave out what its trait declares
+
+**A member of an `impl Trait for T` block takes from the trait's member whatever it leaves out**:
+
+- a parameter's type, written as the name alone;
+- the result;
+- the receiver;
+- the member's own type parameters.
+
+The body is read against the trait's signature exactly as if the types had been written. A
+parameter's type is the one the trait declares at the same position, and the names are the block's
+own:
+
+```sysl
+import sysl.buf.{Buf, buf}
+
+trait Pen
+    dot(*self, x: u32, s: string, b: *Buf[i64]) -> i64
+
+struct Adapter
+    root: i64
+
+impl Pen for Adapter
+    dot(x, s, b) = i64(x) + i64(s.len) + i64(b.len()) + self.root
+
+var a = Adapter(100)
+var b: Buf[i64] = buf()
+
+b.push(1)
+
+val p: *Pen = &a
+
+println(a.dot(4, "abc", &b), p.dot(5, "", &b))
+```
+
+```output
+108 106
+```
+
+**A member written with no receiver takes the trait's**, whichever one the trait declares. **A bare
+`self` takes the trait's receiver where that is a reference** (`&self`, `&sync self`, `&K self`).
+Against a `*self`, a bare `self` keeps the meaning described above: the member takes a copy where
+the trait would hand it an address. A member with no type parameters takes the trait member's
+parameters, with their bounds, so a call still works out what they stand for from its arguments:
+
+```sysl
+trait Mapper
+    map[U](&self, x: U, f: &Fn(U) -> U) -> U
+
+struct Twice
+    n: int
+
+impl Mapper for Twice
+    map(x, f) = f(f(x))
+
+val t: &Twice = Twice(0)
+
+println(t.map(3, (y: int) -> y * 10), t.map("a", (s: string) -> s + "!"))
+```
+
+```output
+300 a!!
+```
+
+**What a member does write is still held to the trait.** The number of parameters must match, and
+a parameter left out is left out by position. A written type, result or receiver must agree with
+the trait's, and the refusal quotes the trait's member as it was declared:
+
+```sysl
+trait Pen
+    dot(*self, x: u32, s: string) -> i64
+
+struct A
+    n: int
+
+impl Pen for A
+    dot(x: int, s) = 1
+```
+
+```error
+parameter 'x' of method 'dot' is int, but trait 'Pen' declares uint, in 'dot(*self, x: u32, s: string) -> i64'
+```
+
+```sysl
+trait Pen
+    dot(*self, x: u32, s: string) -> i64
+
+struct A
+    n: int
+
+impl Pen for A
+    dot(x) = 1
+```
+
+```error
+method 'dot' of 'impl Pen for A' takes 1 parameter, but the trait declares 2, in 'dot(*self, x: u32, s: string) -> i64'
+```
+
+A trait declares each member name once, so a member can only take its types from that one member.
+Two traits that both declare `dot` are implemented in two blocks, and each block's `dot` takes its
+own trait's types. **Anywhere else, a parameter's type is the only place it can come from**: in a
+free function, a type's own member, an inherent `impl` or a trait's declaration, it must be written:
+
+```sysl
+scale(x) -> int = 2
+```
+
+```error
+':' expected — a parameter's type may be left out only in a member of an 'impl Trait for Type' block
+```
+
 ### A default may assume exactly what its own trait declares
 
 A default's body must serve every implementing type, and the trait is all they have in common. So
@@ -209,6 +363,28 @@ reported at the trait, on its own line, **even when nothing implements the trait
 
 It may not read a **field** of its receiver either. A bound describes behaviour and a field is
 layout, so no bound can allow one; see [generics](/reference/generics/).
+
+An interpolation hole asks for no bound, since every value renders: through `Display` where the
+implementing type has one and `Debug` where it does not, chosen at each type as `println` chooses
+([strings](/reference/strings/#interpolation)). `self.to_string()` is `Display`'s own member, so
+the same default written with it needs `trait Loud: Display`.
+
+```sysl
+trait Loud
+    say(self) -> string = s"<$self>"
+
+struct P
+    x: int
+
+impl Loud for P
+impl Loud for int
+
+println(P(1).say(), 2.say())
+```
+
+```output
+<P(x: 1)> <2>
+```
 
 **Every name in a default is resolved in the trait's module**, in its signature as well as its body.
 A default returning `Buf[int]`, or taking a struct the trait's module declares, is inherited by an

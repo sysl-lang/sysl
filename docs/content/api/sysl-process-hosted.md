@@ -16,7 +16,7 @@ requires: "requires { libc }, requires { posix }"
 ### `proc_exec`
 
 ```sysl
-proc_exec(path: *u8, path_len: usize, argv: *Text, argc: usize, envp: *Text, envc: usize, inherit_env: int) -> int
+proc_exec(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize, inherit_env: int) -> int
 ```
 
 ### `proc_exit_now`
@@ -46,7 +46,7 @@ proc_getpgrp() -> i64
 ### `proc_group_id`
 
 ```sysl
-proc_group_id(name: *u8, len: usize) -> i64
+proc_group_id(name: *const u8, len: usize) -> i64
 ```
 
 ### `proc_group_name`
@@ -118,7 +118,7 @@ proc_setsid() -> i64
 ### `proc_spawn`
 
 ```sysl
-proc_spawn(path: *u8, path_len: usize, argv: *Text, argc: usize, envp: *Text, envc: usize, inherit_env: int, dir: *u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int, started: *i64, pgid: i64, foreground: int) -> i64
+proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize, inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int, started: *i64, pgid: i64, foreground: int) -> i64
 ```
 
 ### `proc_tcgetpgrp`
@@ -148,7 +148,7 @@ proc_total_memory(bytes: *u64) -> int
 ### `proc_user_id`
 
 ```sysl
-proc_user_id(name: *u8, len: usize) -> i64
+proc_user_id(name: *const u8, len: usize) -> i64
 ```
 
 ### `proc_user_name`

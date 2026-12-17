@@ -233,3 +233,52 @@ ip_f_past_the_scratch()
     assert_eq(text.len, 120)
     assert_eq(text[0..<8], "00000001")
     assert_eq(text[112..<120], "00280029")
+
+// `n` copies of `c`, the long way, so the expectation does not share the renderers' padding.
+private ip_rep(c: string, n: int) -> string
+    var out = ""
+
+    for _ in 0..<n
+        out = out + c
+
+    out
+
+// The padding is written sixteen bytes at a time, so each count is tried at and around the chunk's
+// edges and the scratch's.
+@test("every specifier kind pads and zero-fills at every count around sixteen and the scratch")
+ip_f_padding_runs()
+    for n in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100]
+        assert_eq(ip_one["%*d", int](7, n + 1, -1), ip_rep(" ", n) + "7")
+        assert_eq(ip_one["%-*d", int](7, n + 1, -1), "7" + ip_rep(" ", n))
+        assert_eq(ip_one["%0*d", int](-7, n + 2, -1), "-" + ip_rep("0", n) + "7")
+        assert_eq(ip_one["%.*x", int](10, 0, n + 1), ip_rep("0", n) + "a")
+        assert_eq(ip_one["%+*.*o", int](8, n + 6, 4), ip_rep(" ", n + 2) + "0010")
+        assert_eq(ip_one["%#*x", u256](u256(255), n + 4, -1), ip_rep(" ", n) + "0xff")
+        assert_eq(ip_one["%0*b", i128](i128(5), n + 3, -1), ip_rep("0", n) + "101")
+        assert_eq(ip_one["%*s", string]("x", n + 1, -1), ip_rep(" ", n) + "x")
+        assert_eq(ip_one["%-*s", string]("x", n + 1, -1), "x" + ip_rep(" ", n))
+        assert_eq(ip_one["%0*s", string]("x", n + 1, -1), ip_rep("0", n) + "x")
+        assert_eq(ip_one["%*.1f", real](2.5, n + 3, -1), ip_rep(" ", n) + "2.5")
+        assert_eq(ip_one["%-*.1e", f32](2.5, n + 7, -1), "2.5e+00" + ip_rep(" ", n))
+        assert_eq(ip_one["%0*.2f", f128](2.5, n + 4, -1), ip_rep("0", n) + "2.50")
+        assert_eq(ip_one["%*.2f", q15](0.5, n + 4, -1), ip_rep(" ", n) + "0.50")
+end ip_f_padding_runs
+
+@test("a field that crosses the scratch's end mid-padding keeps every byte, for each kind")
+ip_f_field_across_the_scratch()
+    val head = ip_rep("h", 60)
+    var b = f.start(0, 0)
+
+    b.literal(head)
+    b.hole_spec["%012d", int](-42, 0, -1)
+    b.hole_spec["%-10s", string]("ab", 0, -1)
+    b.hole_spec["%+10.2f", real](1.25, 0, -1)
+    b.hole_spec["%#10X", u64](u64(255), 0, -1)
+    b.hole_spec["%10.3f", q15](-0.5, 0, -1)
+    b.hole_spec["%70d", i256](i256(9), 0, -1)
+
+    val text = b.finish()
+
+    assert_eq(text, head + "-00000000042" + "ab        " + "     +1.25" + "      0XFF" + "    -0.500" +
+              ip_rep(" ", 69) + "9")
+end ip_f_field_across_the_scratch
