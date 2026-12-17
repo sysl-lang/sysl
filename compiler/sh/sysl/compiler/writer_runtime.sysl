@@ -100,6 +100,7 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
     val moved = buffer_copy_text(e, word, "move", "got", "%bytes", "%old", "%len", "swap")
     val put_bytes = buffer_copy_text(e, word, "put", "append", "%tail", "%src", "%n", "done")
     val appended = s"  %some = icmp ne $word %n, 0\n  br i1 %some, label %append, label %done\nappend:\n$put_bytes"
+    val undo = growth_refused_undo(e, word)
 
     e.traps = true
 
@@ -138,7 +139,7 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
       %bigger = icmp ugt $word %rounded, %twice
       %newcap = select i1 %bigger, $word %rounded, $word %twice
     ${str_buf_lead(word)}  %size = add $word %hsize, %newcap
-    ${str_buf_header(e, "%newcap", "void")}  %old = load ptr, ptr %bufp
+    ${str_buf_header(e, "%newcap", "void", undo)}  %old = load ptr, ptr %bufp
     ${moved}
     swap:
       %inframe = icmp eq ptr %old, %scratch
@@ -191,6 +192,29 @@ writer_buffer(e: *Emit, str: string, slot: string, id: string) -> string
     @sysl.vt.buf = private constant { $word, [2 x ptr] } { $word $id, [2 x ptr] [ptr @sysl.w.buf.failed, ptr @sysl.w.buf.write] }
     """
 end writer_buffer
+
+// **A growth refused where the refusal unwinds gives back the bytes an earlier growth took**: the
+// buffer is a plain struct of words in its owner's frame, which the owner, leaving, abandons without a
+// destructor, so heap bytes still held here would be lost. The buffer is left fresh -- nothing held,
+// nothing written -- so no later reading of it can reach the bytes given back. Where a refusal traps
+// there is nothing to undo.
+private growth_refused_undo(e: *Emit, word: string) -> string
+    val give = heap_give_text(e, "%undo.base", "%undo.size", e.layout.pointer_bytes())
+
+    s"""
+      %undo.old = load ptr, ptr %bufp
+      %undo.inframe = icmp eq ptr %undo.old, %scratch
+      br i1 %undo.inframe, label %undo.fresh, label %undo.give
+    undo.give:
+      %undo.back = sub $word 0, %hsize
+      %undo.base = getelementptr i8, ptr %undo.old, $word %undo.back
+      %undo.size = add $word %hsize, %cap
+    $give  br label %undo.fresh
+    undo.fresh:
+      store $word 0, ptr %capp
+      store $word 0, ptr %lenp
+    """
+end growth_refused_undo
 
 // `n` bytes copied from `src` to `dst`, then a branch to `next`: the bytes a `put` appends, or the
 // ones a growth moves to the heap. The two never overlap -- a growth's bytes go to a block just taken,

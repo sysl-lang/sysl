@@ -375,8 +375,13 @@ oom_after_indirect(e: *Emit, callee: Val)
         _ -> oom_after_call(e)
 end oom_after_indirect
 
+// The runtime helpers the compiler writes itself, which refuse an allocation by setting the bit and
+// returning, whether a body calls them directly or through an `extern` naming their symbol.
+private oom_runtime_symbol(sym: string) -> bool =
+    sym.starts_with("sysl.str.") || sym.starts_with("sysl.w.buf.")
+
 private oom_unwinding_symbol(e: *Emit, sym: string) -> bool
-    if sym.starts_with("sysl.str.") || sym.starts_with("sysl.w.buf.") then return true
+    if oom_runtime_symbol(sym) then return true
     if e.oom_scope.has(sym) then return true
 
     // A body's other entries -- its owned body, its `self` form, its +0, frame and place entries --
@@ -390,12 +395,16 @@ end oom_unwinding_symbol
 
 // Around a call C receives -- an `extern`, or a call through a `*extern` pointer -- the count is
 // hidden: a sysl function C calls back from inside it starts outside every boundary, since the C
-// frames between could not be unwound. Answers what to put back. An LLVM intrinsic is no call into C.
+// frames between could not be unwound. Answers what to put back. An LLVM intrinsic is no call into C,
+// and neither is an `extern` naming one of the compiler's own runtime helpers (the library's
+// interpolation reaches the writer's buffer that way): the helper answers a refusal through the bit,
+// which the call is tested for like any direct call to it.
 oom_hide(e: *Emit, call: Inst) -> Option[Val]
     if !e.oom_here || e.terminated then return None
 
     call match
-        InCall(_, _, VGlobal(sym), _, _, _, _, _) -> if sym.starts_with("llvm.") then return None
+        InCall(_, _, VGlobal(sym), _, _, _, _, _) ->
+            if sym.starts_with("llvm.") || oom_runtime_symbol(sym) then return None
         _ -> ()
 
     oom_hide_count(e)

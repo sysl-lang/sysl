@@ -352,6 +352,114 @@ oom_answering_cells()
     oom_expect(runs, "value", 0, "42 2 0 0\n-1 -2 -3 2001\n")
 end oom_answering_cells
 
+// -- the library's interpolation ------------------------------------------------------------------------
+
+// **The library's interpolation reaches the writer's buffer through an `extern` of each helper's
+// symbol** (`library/sysl/interp.sysl`'s `Rendering`): a call that is no call into C, so the count is
+// not hidden across it and the refusal the helper answers unwinds like any other. One export per way
+// the buffer takes memory: a literal's `put` spilling the scratch, an integer hole's `put`, a `char`
+// hole's, the `finish` that copies a scratch-held text to the heap, a `display` writing through the
+// `*Writer` it is handed, and a second growth -- the first's heap bytes are what that refusal must not
+// leave behind. Each is swept: every allocation refused in turn answers -1 and leaves nothing.
+private val oom_interp: string = raw"""
+    import theap.{live, refuse, refused}
+
+    struct Long
+        n: i32
+
+    impl Display for Long
+        display(self, out: *Writer, fmt: FormatSpec)
+            out.write("abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij".bytes)
+            self.n.display(out, fmt)
+
+    @export("i_literal")
+    @out_of_memory(-1)
+    i_literal(n: i32) -> i32 = i32(s"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij$n".len)
+
+    @export("i_word")
+    @out_of_memory(-1)
+    i_word(n: i32) -> i32 = i32(s"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij$n".len)
+
+    @export("i_char")
+    @out_of_memory(-1)
+    i_char(n: i32) -> i32
+        val c = if n > 0 then 'é' else 'e'
+
+        i32(s"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabc$c".len)
+
+    @export("i_finish")
+    @out_of_memory(-1)
+    i_finish(n: i32) -> i32 = i32(s"n=$n".len)
+
+    @export("i_display")
+    @out_of_memory(-1)
+    i_display(n: i32) -> i32 = i32(s"${Long(n)}".len)
+
+    @export("i_twice")
+    @out_of_memory(-1)
+    i_twice(n: i32) -> i32 =
+        i32(s"abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij$n${n}abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij".len)
+
+    extern "i_literal" c_literal(n: i32) -> i32
+    extern "i_word" c_word(n: i32) -> i32
+    extern "i_char" c_char(n: i32) -> i32
+    extern "i_finish" c_finish(n: i32) -> i32
+    extern "i_display" c_display(n: i32) -> i32
+    extern "i_twice" c_twice(n: i32) -> i32
+
+    call(cell: string, n: i32) -> i32 = cell match
+        "literal" -> c_literal(n)
+        "word" -> c_word(n)
+        "char" -> c_char(n)
+        "finish" -> c_finish(n)
+        "display" -> c_display(n)
+        _ -> c_twice(n)
+
+    main(args: []string)
+        val cell = args[1]
+        val base = live
+
+        println(cell, call(cell, 123456789), live - base)
+
+        var k = 1
+
+        loop
+            refuse(k)
+
+            val r = call(cell, 123456789)
+
+            if refused == 0 then break
+            if r != -1 || live != base then println("refusal", k, "answered", r, "left", live - base)
+
+            k += 1
+
+        refuse(0)
+        println("refused", k - 1, "left", live - base)
+    end main
+    """
+
+private oom_interp_cells(release: bool)
+    if !oom_ready() then return
+
+    val runs = oom_runs_of(oom_interp, oom_heap_c, ["literal", "word", "char", "finish", "display", "twice"],
+                           release)
+
+    oom_expect(runs, "literal", 0, "literal 79 0\nrefused 1 left 0\n")
+    oom_expect(runs, "word", 0, "word 69 0\nrefused 1 left 0\n")
+    oom_expect(runs, "char", 0, "char 65 0\nrefused 1 left 0\n")
+    oom_expect(runs, "finish", 0, "finish 11 0\nrefused 1 left 0\n")
+    oom_expect(runs, "display", 0, "display 79 0\nrefused 1 left 0\n")
+    oom_expect(runs, "twice", 0, "twice 158 0\nrefused 2 left 0\n")
+end oom_interp_cells
+
+@test("an interpolation refused inside an opted export unwinds from every helper the library's buffer calls")
+oom_interp_debug()
+    oom_interp_cells(false)
+
+@test("an interpolation refused inside an opted export unwinds in a release build too")
+oom_interp_release()
+    oom_interp_cells(true)
+
 // -- the cells that trap -------------------------------------------------------------------------------------
 
 private val oom_trapping: string = raw"""
