@@ -70,7 +70,11 @@ private gen_stmt_body(e: *Emit, s: TStmt) = s match
             // into it rather than handed to it.
             val slot = named_alloca(e, s"$name.addr", lty(e, ty), int_align(align))
 
-            gen_into(e, slot, init)
+            val builder = interp_builder_local(name)
+
+            if builder then start_builder(e, slot, ty)
+
+            gen_into(e, slot, init, builder)
             own_slot(e, name, ty)
 
     // `ref name = place`. The walk to the place is made **once**, here, and its result becomes the
@@ -232,10 +236,18 @@ private is_return_slot(e: *Emit, name: string) -> bool = e.return_slot match
 
 // Writes `x`'s value into `dest`. A large one is written where it is going rather than produced and
 // then stored, since that is what the callee of `val k = kernel()` needs.
-gen_into(e: *Emit, dest: Val, x: TExpr)
+//
+// **Where `straight` is asked, a result a body holds as a value but a call hands back through its
+// out-pointer** (`sysl_spilled`) is written where it is going too: the call's out-pointer is `dest`,
+// where the register form makes a slot of its own, loads the value out of it and stores it here --
+// two slots in the frame and a copy between them. An interpolation's builder asks it (`var $b =
+// $i.start(…)`), whose slot is then the one the literal's calls are handed. Any other call keeps the
+// register form, which reaches the entries a register answer has (`gen_call`'s frame, place and +0
+// entries).
+gen_into(e: *Emit, dest: Val, x: TExpr, straight: bool = false)
     val ty = texpr_type(x)
 
-    if !e.layout.indirect(ty)
+    if !e.layout.indirect(ty) && !(straight && spilled_call(e, x, ty))
         val v = gen_expr(e, x)
 
         // The storage owns what is written into it, so it takes a count of its own -- and the slot
@@ -308,6 +320,12 @@ gen_into(e: *Emit, dest: Val, x: TExpr)
     gen_borrowed_into(e, dest, x)
     retain_at(e, ty, dest)
 end gen_into
+
+// Whether `x` is a call of a sysl function whose result of type `ty` crosses through its out-pointer
+// though the body holds it as a value.
+private spilled_call(e: *Emit, x: TExpr, ty: Type) -> bool = *x.kind match
+    TCall(name, _, _, _) -> !is_foreign(e, name) && sysl_spilled(e, ty)
+    _ -> false
 
 // Writes `x`'s value into `dest` without taking a count for anything in it -- what lands there is
 // borrowed, exactly as the register `gen_expr` hands back is.
