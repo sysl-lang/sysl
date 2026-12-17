@@ -924,3 +924,179 @@ tlo_a_module_key_shadowed()
 
     assert_eq(tlo_files_ran([("shapes/a.sysl", pen), ("shapes/b.sysl", block),
                              ("main.sysl", "import shapes.run\n\nrun()\n")]), "7 trap\n")
+
+// **No name in a value a block's member takes is read in the block's file** -- not a callee, not a
+// variant, not a module reached through an alias -- whether or not the value also names the member's
+// own type parameters. Each cell gives the block's file a different thing of the trait's spelling, or
+// nothing of it. Cells: a `const` function as a length's callee beside `sizeof(T)`, and with no
+// parameter of the member's own; a simple enum's variant as a value argument, bare and qualified by
+// its enum; a length naming a constant through a module alias, through a renamed import, and a `const`
+// function reached through the alias beside `sizeof(T)`. Skipped: a struct-valued value argument,
+// which the language refuses (a value parameter is an integer, a `bool`, a `char`, a `string` or a
+// simple enum's variant); a string, `char` or `bool` constant, read by the same `ReadAt` as an integer.
+
+private val tlo_cells = raw"""
+    module shapes
+
+    const cells(n: usize) -> usize = n + 1
+
+    trait Pen
+        pad[T](self, x: T, p: [cells(sizeof(T))]u8, f: T -> int) -> int
+        fill[T](self, xs: [cells(2)]T, f: T -> int) -> int
+    """
+
+private val tlo_cells_block = raw"""
+    struct A
+        k: int
+
+    impl Pen for A
+        pad(x, p, f) = f(x) + int(p.len)
+        fill(xs, f) = f(xs[xs.len - 1]) + int(xs.len)
+
+    val a = A(0)
+    """
+
+@test("a const function a length calls beside sizeof(T) is the trait's, a same-named one in the block's file notwithstanding")
+tlo_a_const_fn_beside_own_parameter()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.Pen\n\nconst cells(n: usize) -> usize = n * 100\n\n" + tlo_cells_block +
+               "println(a.pad(5, [u8(0); 5], x -> x), cells(1))\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_cells), ("main.sysl", main)]), "10 100\n")
+
+@test("a const function a length calls with no parameter of the member's own is the trait's, a same-named one notwithstanding")
+tlo_a_const_fn_no_own_parameter()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.Pen\n\nconst cells(n: usize) -> usize = n * 100\n\n" + tlo_cells_block +
+               "println(a.fill([1, 2, 3], x -> x * 10), cells(1))\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_cells), ("main.sysl", main)]), "33 100\n")
+
+@test("a const function a length calls is the trait's in a block's file that declares none")
+tlo_a_const_fn_no_such_name()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.Pen\n\n" + tlo_cells_block +
+               "println(a.pad(5, [u8(0); 5], x -> x), a.fill([1, 2, 3], x -> x * 10))\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_cells), ("main.sysl", main)]), "10 33\n")
+
+private val tlo_levels = raw"""
+    module shapes
+
+    enum Level
+        Low
+        High
+
+    struct Gauge[T, const L: Level]
+        v: T
+
+    trait Pen
+        bare[T](self, g: Gauge[T, High], f: T -> int) -> int
+        dotted[T](self, g: Gauge[T, Level.High], f: T -> int) -> int
+
+    gauge[T](v: T) -> Gauge[T, High] = Gauge(v)
+    """
+
+private val tlo_levels_block = raw"""
+    struct A
+        k: int
+
+    impl Pen for A
+        bare(g, f) = f(g.v) + 1
+        dotted(g, f) = f(g.v) + 2
+
+    val a = A(0)
+    """
+
+@test("an enum variant as a value argument, bare, is the trait's, a same-named enum in the block's file notwithstanding")
+tlo_an_enum_value_argument_bare()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, gauge}\n\nenum Level\n    High\n    Low\n\n" + tlo_levels_block +
+               "println(a.bare(gauge(10), x -> x), Level.High == Level.Low)\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_levels), ("main.sysl", main)]), "11 false\n")
+
+@test("an enum variant as a value argument, qualified, is the trait's, a same-named enum in the block's file notwithstanding")
+tlo_an_enum_value_argument_qualified()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, gauge}\n\nenum Level\n    High\n    Low\n\n" + tlo_levels_block +
+               "println(a.dotted(gauge(20), x -> x), Level.High == Level.Low)\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_levels), ("main.sysl", main)]), "22 false\n")
+
+@test("an enum variant as a value argument is the trait's in a block's file that names no such enum")
+tlo_an_enum_value_argument_no_such_name()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.{Pen, gauge}\n\n" + tlo_levels_block +
+               "println(a.bare(gauge(10), x -> x), a.dotted(gauge(20), x -> x))\n"
+
+    assert_eq(tlo_files_ran([("shapes/a.sysl", tlo_levels), ("main.sysl", main)]), "11 22\n")
+
+private val tlo_sizes = "module sizes\n\nconst N: usize = 3\n\nconst cells(n: usize) -> usize = n + 1\n"
+
+private val tlo_aliased = raw"""
+    module shapes
+
+    import sizes as z
+    import sizes.{N as M}
+
+    trait Pen
+        dotted[T](self, xs: [z.N]T, f: T -> int) -> int
+        renamed[T](self, xs: [M]T, f: T -> int) -> int
+        called[T](self, x: T, p: [z.cells(sizeof(T))]u8, f: T -> int) -> int
+    """
+
+private val tlo_aliased_block = raw"""
+    struct A
+        k: int
+
+    impl Pen for A
+        dotted(xs, f) = f(xs[xs.len - 1]) + int(xs.len)
+        renamed(xs, f) = f(xs[0]) + int(xs.len)
+        called(x, p, f) = f(x) + int(p.len)
+
+    val a = A(0)
+    println(a.dotted([1, 2, 3], x -> x * 10), a.renamed([4, 5, 6], x -> x), a.called(5, [u8(0); 5], x -> x))
+    """
+
+@test("a length naming a constant through the trait's import alias is the trait's, an alias's spelling in the block's file notwithstanding")
+tlo_an_aliased_constant()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.Pen\n\nstruct Zed\n    N: int\n    cells: int\n\nval z = Zed(5, 6)\n" +
+               "const M: usize = 6\n\n" + tlo_aliased_block + "println(z.N, z.cells, M)\n"
+
+    assert_eq(tlo_files_ran([("sizes/s.sysl", tlo_sizes), ("shapes/a.sysl", tlo_aliased), ("main.sysl", main)]),
+              "33 7 10\n5 6 6\n")
+
+@test("a length naming a constant through the trait's import alias is the trait's in a block's file that names none")
+tlo_an_aliased_constant_no_such_name()
+    if !tlo_can_run() then return
+
+    val main = "import shapes.Pen\n\n" + tlo_aliased_block
+
+    assert_eq(tlo_files_ran([("sizes/s.sysl", tlo_sizes), ("shapes/a.sysl", tlo_aliased), ("main.sysl", main)]),
+              "33 7 10\n")
+
+// A `const` function reached through its module, called over `sizeof(T)` in a generic signature's
+// length, waits for the instantiation as the bare call does -- with no trait involved, at the
+// declaration and through a call.
+@test("a length calling a module-qualified const function over sizeof(T) waits for the instantiation")
+tlo_a_qualified_const_fn_over_sizeof()
+    if !tlo_can_run() then return
+
+    val main = raw"""
+        import sizes as z
+
+        pad[T](x: T, p: [z.cells(sizeof(T))]u8) -> usize = p.len
+
+        println(pad(5, [u8(0); 5]), pad(true, [u8(0); 2]))
+        """
+
+    assert_eq(tlo_files_ran([("sizes/s.sysl", tlo_sizes), ("main.sysl", main)]), "5 2\n")

@@ -581,6 +581,11 @@ end resolve_arg_list
 // `<N>T` -- a vector, whose lane count is a constant on the terms an array's length is.
 private resolve_vector(a: &Analysis, scope: Scope, span: Span, lanes: Expr, elem: TypeRef,
                        subst: Buf[Binding]) -> Type
+    // Lanes read where another declaration wrote them, as an array's length is (`resolve_array`).
+    *lanes.kind match
+        ReadAt(home, inner) -> return resolve_vector(a, trait_scope_of(a, home), span, inner, elem, subst)
+        _ -> ()
+
     if length_is_type_param(a, scope, span, lanes, subst) then return Unknown
 
     // The count is settled when the code is generated, so it has to fold, and to something: an
@@ -655,6 +660,7 @@ names_stand_in(e: Expr, subst: Buf[Binding]) -> bool = *e.kind match
     Compare(operands, _) -> any_names_stand_in(operands, subst)
     Call(_, args) -> any_names_stand_in(args, subst)
     NamedArg(_, value) -> names_stand_in(value, subst)
+    ReadAt(_, value) -> names_stand_in(value, subst)
     IfExpr(cond, then_body, else_body, _) ->
         names_stand_in(cond, subst) || branch_names_stand_in(then_body, subst) ||
             (else_body.is_some() && branch_names_stand_in(else_body.unwrap(), subst))
@@ -691,6 +697,13 @@ private resolve_array(a: &Analysis, scope: Scope, span: Span, length: Option[Exp
         return Slice(under_indirection(a, () -> resolve_qualified(a, scope, elem, subst)), read_only)
 
     val written = length.unwrap()
+
+    // A length read where another declaration wrote it is read in that file throughout, and so is
+    // its element, which was written beside it.
+    *written.kind match
+        ReadAt(home, inner) ->
+            return resolve_array(a, trait_scope_of(a, home), span, Some(inner), elem, read_only, subst)
+        _ -> ()
 
     if length_is_type_param(a, scope, span, written, subst) then return Unknown
 
@@ -805,6 +818,7 @@ private length_has_form(e: Expr) -> bool = *e.kind match
     Compare(operands, _) -> all_have_form(operands)
     Call(_, args) -> all_have_form(args)
     NamedArg(_, value) -> length_has_form(value)
+    ReadAt(_, value) -> length_has_form(value)
     IfExpr(cond, then_body, else_body, _) ->
         else_body.is_some() && length_has_form(cond) && branch_has_form(then_body) &&
             branch_has_form(else_body.unwrap())
@@ -933,10 +947,9 @@ private awaits_instantiation(a: &Analysis, scope: Scope, e: Expr, subst: Buf[Bin
         Compare(operands, _) ->
             operands.len() == 2 && (awaits_instantiation(a, scope, operands[0], subst) ||
                                     awaits_instantiation(a, scope, operands[1], subst))
-        Call(callee, args) -> *callee.kind match
-            Ident(_) ->
-                args.len() == 1 && awaits_instantiation(a, scope, args[0], subst)
-            _ -> false
+        Call(callee, args) -> is_named_callee(callee) && args.len() == 1 &&
+                              awaits_instantiation(a, scope, args[0], subst)
+        ReadAt(home, value) -> awaits_instantiation(a, trait_scope_of(a, home), value, subst)
         // A choice waits where what it tests, or what a branch comes to, does.
         IfExpr(cond, then_body, else_body, _) ->
             awaits_instantiation(a, scope, cond, subst) || branch_awaits(a, scope, then_body, subst) ||
@@ -1759,6 +1772,14 @@ private value_arg(a: &Analysis, scope: Scope, span: Span, arg: TypeRef, ty: Type
 
     val e = written.unwrap()
 
+    // A value read where another declaration wrote it is read in that file throughout: its variant,
+    // its fold, and every refusal of it.
+    *e.kind match
+        ReadAt(home, inner) ->
+            return value_arg(a, trait_scope_of(a, home), span, type_ref(arg.span, ValueArgType(inner)), ty, subst,
+                             what, subject)
+        _ -> ()
+
     // A count argument is one of two words, or a count parameter in reach handed on.
     if is_count_kind(ty) then return count_argument(a, scope, span, e, ty, subst, subject)
 
@@ -2046,7 +2067,7 @@ private expr_text(e: Expr) -> string =
         None -> "this argument"
 
 // A nominal declaration's type parameters and the ones of them it wrote a `const` type for.
-private declared_values(a: &Analysis, key: string) -> (Buf[string], Buf[TypeBinding]) =
+private[compiler] declared_values(a: &Analysis, key: string) -> (Buf[string], Buf[TypeBinding]) =
     a.tables.types.get(key) match
         None -> (buf(), buf())
         Some(d) -> d.kind match
