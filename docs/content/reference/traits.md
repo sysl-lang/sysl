@@ -1470,10 +1470,61 @@ receiver as a generic block's are, with the parameters read off the instance the
 block's conditions, `Self`, associated types, operators and the call traits all work through it as
 they do for one instance, and a library built with `sysl build-lib` carries such blocks to the
 programs that use it. An instance no subject matches does not implement the trait. Every parameter
-must appear in the subject. A block with a value parameter (`const N: usize`) or a pack (`..A`) is a
-block for every instance or is refused: a subject is matched against an instance's type arguments,
-and only a type parameter stands for one of those. A value fixed whole, as in `Ring[T, 4]`, is a type
-argument like any other.
+must appear in the subject.
+
+A **value parameter** is matched the way a type parameter is. In `impl[const N: usize] Show for
+Ring[bool, N]`, `N` takes the value the receiver's own argument has, and inside the block's members
+it is a value like any other: in an expression, in a condition, and in a type such as `[N]bool`. It
+may stand where the type takes a value (`Ring[bool, N]`), at an array's or a vector's length
+(`W[[N]T]`), or more than once (`Grid[N, N]` covers exactly the square grids). Its kind is whatever the
+declaration says, `usize`, `int`, `bool` or any other. A block naming no trait takes one too, and its
+associated functions are reached through an instance (`Ring[bool, 8].make()`):
+
+```sysl
+struct Ring[T, const N: usize]
+    items: [N]T
+
+struct Grid[const R: usize, const C: usize]
+    cells: [R][C]int
+
+trait Show
+    show(self) -> string
+
+impl[const N: usize] Show for Ring[bool, N]
+    show(self) -> string
+        var bits = ""
+
+        for i in 0..<N
+            bits = bits + (if self.items[i] then "1" else "0")
+
+        s"$N bits: $bits"
+    end show
+
+impl[const N: usize] Ring[bool, N]
+    make() -> Ring[bool, N] = Ring([false; N])
+
+impl[const N: usize] Grid[N, N]
+    trace(self) -> int
+        var t = 0
+
+        for i in 0..<N
+            t += self.cells[i][i]
+
+        t
+    end trace
+
+val r: Ring[bool, 3] = Ring([true, false, true])
+val g: Grid[2, 2] = Grid([[1, 2], [3, 4]])
+
+println(r.show(), Ring[bool, 4].make().show(), g.trace())
+```
+
+```output
+3 bits: 101 4 bits: 0000 5
+```
+
+`Grid[2, 3]` has no `trace`. A pack (`..A`) is no single argument, so a block with one is a block for
+every instance or is refused. A value fixed whole, as in `Ring[T, 4]`, is an argument like any other.
 
 The same rule against specialization holds. Two blocks overlap where their subjects **unify**: where
 one instance is both's, each block's parameters read apart from the other's. A subject beside the
@@ -1504,7 +1555,9 @@ Both blocks would implement `Show` for `Pair[string, int]`. Two subjects that di
 argument, such as `Pair[T, int]` and `Pair[T, string]`, never meet, so they stand together. Neither
 do `Pair[T, T]` and `Pair[U, Box[U]]`: one instance of both would need `T` to be `U` and `U` to be
 `Box[U]`, a type holding itself, which no type is. `Pair[T, T]` and `Pair[int, U]` do meet, at
-`Pair[int, int]`.
+`Pair[int, int]`. A value parameter unifies the same way: `Ring[T, 4]` and `Ring[bool, N]` meet at
+`Ring[bool, 4]`, and `Grid[N, 1]` and `Grid[2, M]` at `Grid[2, 1]`, while `Grid[N, N]` never meets
+`Grid[2, 3]`: `N` cannot be two different values.
 
 For a trait with type parameters, the promises are read at the instance both subjects share.
 `impl[T] Into[T] for Pair[T, int]` and `impl[U] Into[string] for Pair[bool, U]` both cover

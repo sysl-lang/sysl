@@ -158,6 +158,11 @@ end pattern_args
 bind_pattern(pattern: Type, t: Type, sub: *Buf[Binding])
     pattern match
         Abstract(n, _) -> if bound_type(*sub, n).is_none() then sub.push(Binding(n, t))
+        // A value parameter placed where the subject takes a value binds the value standing there.
+        ConstArg(_, _, true, term) ->
+            val n = term_param_name(term)
+
+            if n.is_some() && bound_type(*sub, n.unwrap()).is_none() then sub.push(Binding(n.unwrap(), t))
         Struct(d) -> t match
             Struct(e) -> bind_patterns(d.targs, e.targs, sub)
             _ -> ()
@@ -179,11 +184,15 @@ bind_pattern(pattern: Type, t: Type, sub: *Buf[Binding])
         Weak(inner) -> t match
             Weak(other) -> bind_pattern(*inner, *other, sub)
             _ -> ()
-        Array(_, inner, _) -> t match
-            Array(_, other, _) -> bind_pattern(*inner, *other, sub)
+        Array(_, inner, term) -> t match
+            Array(m, other, mterm) ->
+                bind_pattern(extent_type(0, term), extent_type(m, mterm), sub)
+                bind_pattern(*inner, *other, sub)
             _ -> ()
-        Vector(_, inner, _) -> t match
-            Vector(_, other, _) -> bind_pattern(*inner, *other, sub)
+        Vector(_, inner, term) -> t match
+            Vector(m, other, mterm) ->
+                bind_pattern(extent_type(0, term), extent_type(m, mterm), sub)
+                bind_pattern(*inner, *other, sub)
             _ -> ()
         Slice(inner, _) -> t match
             Slice(other, _) -> bind_pattern(*inner, *other, sub)
@@ -256,6 +265,16 @@ private unify(x: Type, xs: int, y: Type, ys: int, sub: *Buf[(string, Type, int)]
         Abstract(n, _) -> return bind_var(s"$yside:$n", xt, xside, sub)
         _ -> ()
 
+    // A value parameter is a variable as a type parameter is: it binds the value opposite it, and two
+    // different values never meet (`type_eq` below).
+    val xv = value_param(xt)
+
+    if xv.is_some() then return bind_var(s"$xside:${xv.unwrap()}", yt, yside, sub)
+
+    val yv = value_param(yt)
+
+    if yv.is_some() then return bind_var(s"$yside:${yv.unwrap()}", xt, xside, sub)
+
     if !holds_param(xt) && !holds_param(yt) then return type_eq(nameless(xt), nameless(yt))
     if !taken_apart(xt) || !taken_apart(yt) then return true
 
@@ -285,10 +304,14 @@ private unify(x: Type, xs: int, y: Type, ys: int, sub: *Buf[(string, Type, int)]
             Weak(other) -> unify(*inner, xside, *other, yside, sub)
             _ -> false
         Array(n, inner, term) -> yt match
-            Array(m, other, term2) -> extents_agree(n, term, m, term2) && unify(*inner, xside, *other, yside, sub)
+            Array(m, other, term2) ->
+                unify(extent_type(n, term), xside, extent_type(m, term2), yside, sub) &&
+                    unify(*inner, xside, *other, yside, sub)
             _ -> false
         Vector(n, inner, term) -> yt match
-            Vector(m, other, term2) -> extents_agree(n, term, m, term2) && unify(*inner, xside, *other, yside, sub)
+            Vector(m, other, term2) ->
+                unify(extent_type(n, term), xside, extent_type(m, term2), yside, sub) &&
+                    unify(*inner, xside, *other, yside, sub)
             _ -> false
         Volatile(inner) -> yt match
             Volatile(other) -> unify(*inner, xside, *other, yside, sub)
@@ -340,22 +363,33 @@ end unify_all
 
 // A type read through the parameters bound so far, with the side whose parameters it names.
 private walked(t: Type, side: int, sub: Buf[(string, Type, int)]) -> (Type, int)
-    t match
-        Abstract(n, _) ->
-            for item in sub
-                val (k, bt, bs) = item
+    val n = var_name(t)
 
-                if k == s"$side:$n" then return walked(bt, bs, sub)
-        _ -> ()
+    if n.is_some()
+        for item in sub
+            val (k, bt, bs) = item
+
+            if k == s"$side:${n.unwrap()}" then return walked(bt, bs, sub)
+    end if
 
     (t, side)
 end walked
 
+// The value parameter a subject places as an argument by itself (`N` in `Ring[bool, N]`).
+private value_param(t: Type) -> Option[string] = t match
+    ConstArg(_, _, true, term) -> term_param_name(term)
+    _ -> None
+
+// The parameter a type is, a type parameter or a value parameter.
+private var_name(t: Type) -> Option[string] = t match
+    Abstract(n, _) -> Some(n)
+    _ -> value_param(t)
+
 // A parameter bound to a type, unless the type holds the parameter itself.
 private bind_var(k: string, t: Type, side: int, sub: *Buf[(string, Type, int)]) -> bool
-    t match
-        Abstract(n, _) -> if s"$side:$n" == k then return true
-        _ -> ()
+    val own = var_name(t)
+
+    if own.is_some() && s"$side:${own.unwrap()}" == k then return true
 
     if holds_var(k, t, side, *sub) then return false
 
@@ -366,10 +400,9 @@ end bind_var
 // The occurs check: whether `t`, read through the bindings, holds the parameter `k`.
 private holds_var(k: string, t: Type, side: int, sub: Buf[(string, Type, int)]) -> bool
     val (wt, ws) = walked(t, side, sub)
+    val n = var_name(wt)
 
-    wt match
-        Abstract(n, _) -> return s"$ws:$n" == k
-        _ -> ()
+    if n.is_some() then return s"$ws:${n.unwrap()}" == k
 
     for part in type_parts(wt)
         if holds_var(k, part, ws, sub) then return true
@@ -393,8 +426,12 @@ private type_parts(t: Type) -> Buf[Type]
         Ptr(inner, _, _) -> out.push(*inner)
         Ref(inner, _, _) -> out.push(*inner)
         Weak(inner) -> out.push(*inner)
-        Array(_, elem, _) -> out.push(*elem)
-        Vector(_, elem, _) -> out.push(*elem)
+        Array(n, elem, term) ->
+            out.push(extent_type(n, term))
+            out.push(*elem)
+        Vector(n, elem, term) ->
+            out.push(extent_type(n, term))
+            out.push(*elem)
         Slice(elem, _) -> out.push(*elem)
         Volatile(inner) -> out.push(*inner)
         Trait(_, args, assocs) ->
@@ -407,9 +444,7 @@ end type_parts
 
 // Whether a type holds a block's parameter anywhere, a trait's arguments included.
 private holds_param(t: Type) -> bool
-    t match
-        Abstract(_, _) -> return true
-        _ -> ()
+    if var_name(t).is_some() then return true
 
     for part in type_parts(t)
         if holds_param(part) then return true
