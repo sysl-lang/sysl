@@ -78,29 +78,32 @@ import sysl.math.bigint.from_int
 //   storage is the frame's, aligned as `T` is, as any local's is.
 //
 // The form stands only as a `var`'s initial value: a slot is storage, and only a local is storage a
-// value can be put into afterwards. **The local's first mention, in reading order, writes it**: an
-// assignment to it (or to a part of it), `&out` -- the address a copy or `slot_put` writes through --
-// or a `ref` to it; a read before that is refused (`empty_slot_reads`). What the check cannot see is
-// the caller's, as a slot past the live run is: a write on one arm of an `if` and a read after it.
-//
-// **An empty ARRAY is written element by element**, so for a local of array type an element
-// assignment is not the write that settles it: the local is written once every element is -- by
-// statements of its own block assigning elements at constant indices, between them covering every
-// one, or by a counted loop `for i in 0..<out.len` there whose body assigns `out[i]` as one of its own
-// statements (or is itself such a loop over `out[i]`, for an array of arrays) and holds no `break` or
-// `continue`. Until then any read of it is refused. Its `.len` is its type's and reads nothing. An
-// early way out of a fill (`?`, `return`) leaves the unwritten elements as the slot left them --
+// value can be put into afterwards. **Every part of the local is placed on every path to a read of
+// it** (`slot_flow.sysl`): a field by an assignment to it, `slot_put(&out.f, v)` or a write through a
+// `ref` bound to it; the whole once each field is; an array once elements at constant indexes cover
+// it or a counted loop `for i in 0..<out.len` writes `out[i]`. A read of a part that is not --
+// a load, a compound assignment, its address handed on -- is refused at the read, naming the field.
+// An early way out of a fill (`?`, `return`) leaves the unwritten parts as the slot left them --
 // zeroed where they hold a count -- so the local's release gives back nothing for them.
+//
+// - `slot_vouch(&out.part)` is the program's word for what the check cannot follow: storage filled
+//   part by part as the program runs (a buffer's live run, a ring's), or written through an address
+//   handed to a copy. It places the part for the check and emits nothing; what is then read of it is
+//   the program's to get right, as a slot past a buffer's live run is.
 
-// The nine names, whatever claims them.
+// The ten names, whatever claims them.
 slot_form_word(name: string) -> bool =
     name == "slot_storage" || name == "slot_place" || name == "slot_place_run" ||
         name == "slot_vacate" || name == "slot_take" || name == "slot_put" ||
-        name == "try_slot_storage" || name == "try_heap" || name == "slot_empty"
+        name == "try_slot_storage" || name == "try_heap" || name == "slot_empty" || name == "slot_vouch"
 
 // The form that makes an empty local. Every analysis asks this rather than naming it: it makes no
 // storage of its own and writes none, so to each of them it is a value nothing is in.
 empty_form(op: string) -> bool = op == "slot_empty"
+
+// The form that speaks for a part of an empty local. It reads nothing, writes nothing and emits
+// nothing, so to every analysis but the placement check it is no operation at all.
+vouch_form(op: string) -> bool = op == "slot_vouch"
 
 // The two forms that make new storage of slots: the trapping one and the one that answers an empty
 // view where the heap refused. Every analysis asks this rather than naming either.
@@ -116,6 +119,7 @@ slot_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr], expected: Op
     if storage_form(name) then return slot_storage_call(cx, span, name, args, expected)
     if name == "try_heap" then return try_heap_call(cx, span, args)
     if empty_form(name) then return slot_empty_call(cx, span, args, expected)
+    if vouch_form(name) then return slot_vouch_call(cx, span, args)
     if name == "slot_take" || name == "slot_put" then return slot_move_call(cx, span, name, args)
 
     slot_write_call(cx, span, name, args)
@@ -197,16 +201,14 @@ private slot_empty_call(cx: &Analyzer, span: Span, args: Buf[Expr], expected: Op
     TExpr(span, TSlots("slot_empty", buf(), ty, ty))
 end slot_empty_call
 
-// **An empty local is written before it is read** -- the refusal `slot_empty` makes the one promise
-// it can check. Each `var` of the block declared over the form is followed through the statements
-// after it, in reading order, to its first mention: a write (an assignment to it or a part of it,
-// its address, a `ref` to it) settles it, and a read is refused. A write's value is read before the
-// write, so `out = out + 1` is a read.
+// **Every part of an empty local is placed on every path to a read of it** -- the promise `slot_empty`
+// makes, checked. Each `var` of the block declared over the form is followed through the rest of the
+// block by the definite-placement check (`slot_flow.sysl`).
 empty_slot_reads(cx: &Analyzer, stmts: Buf[TStmt], tail: Option[TExpr])
     for i in 0..<stmts.len()
         stmts[i] match
             TVarDecl(name, ty, init, _) ->
-                if empty_init(init) then first_mention(cx, name, ty, stmts, i + 1, tail)
+                if empty_init(init) then placement_reads(cx, name, ty, stmts, i + 1, tail)
             _ -> ()
 
 // Whether a `var`'s initial value is written as the form -- `slot_empty()` or `slot_empty[T]()` --
@@ -229,232 +231,76 @@ empty_init(init: TExpr) -> bool = *init.kind match
     TSlots(op, _, _, _) -> empty_form(op)
     _ -> false
 
-private first_mention(cx: &Analyzer, name: string, ty: Type, stmts: Buf[TStmt], from: usize,
-                      tail: Option[TExpr])
-    val settled: &Settled = Settled(false, is_array(ty), false, buf())
-    val walk = TWalk(false, e -> mention_in(cx, name, settled, e), w -> write_stmt(cx, name, settled, w),
-                     s -> ref_stmt(name, settled, s))
-
-    for i in from..<stmts.len()
-        if settled.yes then return
-
-        walk_stmt(stmts[i], walk)
-
-        if !settled.yes && settled.elements then filled_by(name, ty, settled, stmts[i])
-
-    if !settled.yes && tail.is_some() then walk_texpr(tail.unwrap(), walk)
-end first_mention
-
-// What the walk's callbacks share. `yes` is set by the first mention either way. `elements` says the
-// local is an array, written element by element; `skip` passes over the next load of the local, which
-// is the root of a place that names its storage without reading it (`out.len`, `out[i] = v`); and
-// `filled` holds the elements the block's own statements have written so far, each as its path of
-// constant indices (`/#0/#2`).
-private struct Settled
-    yes: bool
-    elements: bool
-    skip: bool
-    filled: Buf[string]
-
-// One expression met before the local was settled, outermost first: a store or an address of it
-// settles it as written, and a load of it is the read the check is for.
-private mention_in(cx: &Analyzer, name: string, settled: &Settled, e: TExpr)
-    if settled.yes then return
-
-    *e.kind match
-        TStore(place, value, _, _) ->
-            if slot_root(place, name)
-                if element_place(settled, place) then settled.skip = true
-                else written(cx, name, settled, value)
-        TAddrOf(place, _) -> if slot_root(place, name) then settled.yes = true
-        // An array's length is its type's: the receiver is named, not read.
-        TLen(recv, _) -> if is_array(texpr_type(recv)) && slot_root(recv, name) then settled.skip = true
-        TLoad(n, _) ->
-            if n == name
-                if settled.skip
-                    settled.skip = false
-                    return
-
-                cx.fault(e.span, s"'${written_name(cx, name)}' is an empty slot, read here before " +
-                         "anything was written to it")
-                settled.yes = true
-        _ -> ()
-end mention_in
-
-// An assignment statement: `out = v` (or to a part of it) writes the local; a compound one reads it
-// first, which the walk of its place then finds. An element of an empty array, assigned, is written
-// but does not settle the local (`filled_by` counts it), and the place names the local without
-// reading it; the value is walked after the place.
-private write_stmt(cx: &Analyzer, name: string, settled: &Settled, w: TWrite)
-    if settled.yes || w.op != "=" || !slot_root(w.place, name) then return
-
-    if element_place(settled, w.place) then settled.skip = true else written(cx, name, settled, w.value)
-
-// A place inside an empty array rather than the whole of it.
-private element_place(settled: &Settled, place: TExpr) -> bool = settled.elements && !whole_local(place)
-
-private whole_local(place: TExpr) -> bool = *place.kind match
-    TLoad(_, _) -> true
-    _ -> false
-
-private is_array(t: Type) -> bool = repr(t) match
-    Array(_, _, _) -> true
-    _ -> false
-
-// After one statement of the local's block: the element it is sure to have written wholly, if any, is
-// counted, and the local is settled once every element has been.
-private filled_by(name: string, ty: Type, settled: &Settled, s: TStmt)
-    val at = fills(name, s)
-
-    if at.is_none() then return
-
-    var key = ""
-
-    for step in at.unwrap()
-        if !step.starts_with("#") then return
-
-        key = key + "/" + step
-
-    settled.filled.push(key)
-
-    if covered(settled.filled, "", ty) then settled.yes = true
-end filled_by
-
-// The place of the local a statement writes wholly, as its index steps from the local -- `#k` for a
-// constant index, a loop variable's name for its turn -- or none. An element assignment writes its
-// element; a counted loop `for i in 0..<p.len` writes all of `p` where its body holds no `break` or
-// `continue` and one of its own statements writes `p[i]` wholly.
-private fills(name: string, s: TStmt) -> Option[Buf[string]] = s match
-    TWriteStmt(w) -> if w.op == "=" then index_steps(name, w.place) else None
-    TExprStmt(e) -> *e.kind match
-        // An assignment written as a statement arrives as a store whose value is thrown away.
-        TStore(place, _, _, _) -> index_steps(name, place)
-        TFor(var_name, _, lo, hi, inclusive, body, else_block, _) ->
-            if inclusive || else_block.is_some() || !literal_zero(lo) || leaves_turn(body) then return None
-
-            val whole = *hi.kind match
-                TLen(recv, _) -> index_steps(name, recv)
-                _ -> None
-
-            if whole.is_none() then return None
-
-            for b in body
-                val part = fills(name, b)
-
-                if part.is_some() && one_step_more(whole.unwrap(), part.unwrap(), var_name) then return whole
-
-            None
-        _ -> None
-    _ -> None
-
-// The index steps of a place made only of indexing the local, or none.
-private index_steps(name: string, place: TExpr) -> Option[Buf[string]] = *place.kind match
-    TLoad(n, _) -> if n == name then Some(buf()) else None
-    TIndex(recv, index, _) ->
-        if !is_array(texpr_type(recv)) then return None
-
-        val outer = index_steps(name, recv)
-
-        if outer.is_none() then return None
-
-        val step = *index.kind match
-            TIntLit(v, _) -> s"#$v"
-            TLoad(n, _) -> n
-            _ -> return None
-
-        val steps: Buf[string] = buf()
-
-        for item in outer.unwrap()
-            steps.push(item)
-
-        steps.push(step)
-        Some(steps)
-    _ -> None
-
-// Whether `part` is `whole` indexed once more, by the loop's variable.
-private one_step_more(whole: Buf[string], part: Buf[string], var_name: string) -> bool
-    if part.len() != whole.len() + 1 || part[whole.len()] != var_name then return false
-
-    for i in 0..<whole.len()
-        if part[i] != whole[i] then return false
-
-    true
-
-private literal_zero(e: TExpr) -> bool = *e.kind match
-    TIntLit(v, _) -> s"$v" == "0"
-    _ -> false
-
-// Whether a loop body could end a turn, or the loop, before reaching its last statement.
-private leaves_turn(body: Buf[TStmt]) -> bool
-    val seen: &Settled = Settled(false, false, false, buf())
-
-    walk_stmts(body, stmt_walk(false, s -> s match
-        TBreak(_, _) -> seen.yes = true
-        TContinue(_) -> seen.yes = true
-        _ -> ()))
-
-    seen.yes
-end leaves_turn
-
-// Whether every element under `key`, a place of type `t`, has been written.
-private covered(filled: Buf[string], key: string, t: Type) -> bool
-    var under = false
-
-    for item in filled
-        if item == key then return true
-        if item.starts_with(key + "/") then under = true
-
-    if !under then return false
-
-    // A length that is a generic's own parameter (`[N]T` read at its declaration) stands at zero, so
-    // only a fill of the whole covers it.
-    repr(t) match
-        Array(n, e, term) ->
-            if !term.is_empty() then return false
-
-            for k in 0..<n
-                if !covered(filled, s"$key/#$k", *e) then return false
-
-            true
-        _ -> false
-end covered
-
-// `ref r = out` is a second name for the storage, and writes through it are the local's.
-private ref_stmt(name: string, settled: &Settled, s: TStmt)
-    if settled.yes then return
-
-    s match
-        TRefDecl(_, _, place) -> if slot_root(place, name) then settled.yes = true
-        _ -> ()
-end ref_stmt
-
 // The local as the program wrote it, rather than the name it was bound under.
-private written_name(cx: &Analyzer, unique: string) -> string
+private[compiler] written_name(cx: &Analyzer, unique: string) -> string
     for item in cx.locals
         if item.unique == unique then return item.name
 
     unique
 
-// A write to the local, its value read first: a read of the local in the value is refused there.
-private written(cx: &Analyzer, name: string, settled: &Settled, value: TExpr)
-    walk_texpr(value, expr_walk(false, e -> mention_in(cx, name, settled, e)))
-    settled.yes = true
+// What a read of an empty local that nothing was placed in is told.
+private[compiler] empty_local_said(name: string) -> string =
+    s"'$name' is an empty slot, read here before anything was written to it"
 
-// Whether a place is the local's own storage or part of it -- a field of it, an element of an array of
-// it -- rather than storage reached through an address it holds.
-private slot_root(place: TExpr, name: string) -> bool = *place.kind match
-    TLoad(n, _) -> n == name
-    TField(recv, _, _) -> !holds_address(texpr_type(recv)) && slot_root(recv, name)
-    TIndex(recv, _, _) -> holds_elements(texpr_type(recv)) && slot_root(recv, name)
+// **What a read of a part nothing was placed in is told, by the check and by evaluation while
+// compiling alike** -- one sentence, so the two refuse the same program in the same words.
+private[compiler] unplaced_field_said(field: string) -> string =
+    s"field '$field' is read before anything was placed in it — the slot holding it was made empty, and " +
+        "this part of it was never written"
+
+// `slot_vouch(&part)` -- the program's word that the part of an empty local is its to answer for. The
+// pointer is written `&` over a part of a `slot_empty` local named by fields and constant indexes, so
+// what the form speaks for is a part the placement check names; it answers nothing.
+private slot_vouch_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
+    if args.len() != 1 then
+        return cx.err(span, s"'slot_vouch' takes 1 argument — the address of the part of an empty local " +
+                      s"the program answers for — but ${supplied(args.len(), "argument")}")
+
+    // The form stores nothing, so the `&` it is given hands out no way to write a string nothing copies.
+    cx.slot_address = *args[0].kind match
+        Unary(op, _) -> op == "&"
+        _ -> false
+
+    val p = type_expr(cx, args[0], None)
+
+    cx.slot_address = false
+
+    val place = *p.kind match
+        TAddrOf(inner, _) -> Some(inner)
+        _ -> None
+
+    if texpr_type(p) == Unknown then return bad_expr(span)
+
+    if place.is_none() || !vouched_part(cx, place.unwrap()) then
+        return cx.err(args[0].span, "'slot_vouch' speaks for a part of a local declared " +
+                      "'var name: T = slot_empty()', written as its address — '&name', '&name.field', " +
+                      "'&name[0]' — with every index a constant")
+
+    TExpr(span, TSlots("slot_vouch", one_texpr(p), texpr_type(place.unwrap()), Unit))
+end slot_vouch_call
+
+// Whether a place is an empty local or a part of it named by fields and constant indexes.
+private vouched_part(cx: &Analyzer, place: TExpr) -> bool = *place.kind match
+    TLoad(n, _) -> holds_name(cx.empty_locals, n)
+    TField(recv, _, _) -> !address_type(texpr_type(recv)) && vouched_part(cx, recv)
+    TIndex(recv, index, _) -> *index.kind match
+        TIntLit(_, _) -> element_type(texpr_type(recv)) && vouched_part(cx, recv)
+        _ -> false
     _ -> false
 
-private holds_address(t: Type) -> bool = repr(t) match
+private holds_name(xs: Buf[string], n: string) -> bool
+    for x in xs
+        if x == n then return true
+
+    false
+
+private address_type(t: Type) -> bool = repr(t) match
     Ref(_, _, _) -> true
     Weak(_) -> true
     Ptr(_, _, _) -> true
     _ -> false
 
-private holds_elements(t: Type) -> bool = repr(t) match
+private element_type(t: Type) -> bool = repr(t) match
     Array(_, _, _) -> true
     Vector(_, _, _) -> true
     _ -> false
@@ -642,6 +488,7 @@ gen_slots(e: *Emit, op: string, args: Buf[TExpr], elem: Type, ty: Type) -> Val
     // release at the end of its block gives back nothing, and otherwise nothing at all -- a store of
     // `undef` is no instruction.
     if empty_form(op) then return if contains_counted(elem) then zero_of(e, elem) else VUndef
+    if vouch_form(op) then return VNothing
 
     if op == "slot_put" then gen_slot_put(e, args[0], args[1], elem)
     else if op == "slot_place" then gen_slot_place(e, args[0], args[1], args[2], elem)

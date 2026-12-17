@@ -140,7 +140,7 @@ esl_method_and_parts()
         println(p.a == Busy, p.b == Busy, Holder(9).pair().b)
         """, "true true 9")
 
-@test("esl: slot_put and a copy through the address fill an empty slot")
+@test("esl: slot_put, and a copy through an address the program vouches for, fill an empty slot")
 esl_put_and_copy()
     if !esl_ready() then return
 
@@ -159,6 +159,9 @@ esl_put_and_copy()
 
         copy[T](src: *T) -> T
             var out: T = slot_empty()
+
+            slot_vouch(&out)
+
             val to: *u8 = ptr_cast(&out)
             val from: *u8 = ptr_cast(src)
 
@@ -288,12 +291,16 @@ esl_over_aligned()
             var b: u8 = 1
             var out: T = slot_empty()
 
+            // Its address is handed on to code the check does not follow, so the program answers
+            // for what is there.
+            slot_vouch(&out)
             usize(&out) % alignof(T) + usize(&b) % 1
 
         run() -> usize
             var b: u8 = 1
             var l: Line = slot_empty()
 
+            slot_vouch(&l)
             usize(&l) % 64 + usize(&b) % 1
 
         println(offset[Line](), offset[Wide](), alignof(Line), run())
@@ -342,7 +349,7 @@ esl_capture_reads()
     esl_refused("f() -> int\n    var x: int = slot_empty()\n    val g = () -> x + 1\n\n    x = 2\n    g()\n\n" +
                     "println(f())\n", [esl_read_said("x"), "main.sysl:3:13"])
 
-@test("esl: a read after a write, its address or a ref is accepted, as is a write on one arm")
+@test("esl: a read after a write on every path, a vouched address or a ref is accepted")
 esl_reads_after_writes()
     if !esl_ready() then return
 
@@ -353,6 +360,7 @@ esl_reads_after_writes()
         a() -> int
             var x: int = slot_empty()
 
+            slot_vouch(&x)
             set(&x)
             x
 
@@ -366,12 +374,23 @@ esl_reads_after_writes()
         c(on: bool) -> int
             var x: int = slot_empty()
 
-            if on then x = 6
+            if on then x = 6 else x = 0
 
-            if on then x else 0
+            x
 
         println(a(), b(), c(true), c(false))
         """, "4 5 6 0")
+
+@test("esl: a write on one arm, or an address handed on unvouched, leaves the slot empty for the read")
+esl_one_arm_refused()
+    if !esl_ready() then return
+
+    esl_refused("f(on: bool) -> int\n    var x: int = slot_empty()\n\n    if on then x = 6\n\n" +
+                    "    if on then x else 0\n\nprintln(f(true))\n", [esl_read_said("x"), "main.sysl:6:16"])
+    esl_refused("set(p: *int)\n    *p = 4\n\nf() -> int\n    var x: int = slot_empty()\n\n    set(&x)\n    x\n\n" +
+                    "println(f())\n",
+                [esl_read_said("x") + " — this hands its storage on, to code that may read it; place it first, " +
+                     "or say 'slot_vouch(&…)' where the program answers for it", "main.sysl:7:9"])
 
 // -- where it stands ---------------------------------------------------------------------------------
 
