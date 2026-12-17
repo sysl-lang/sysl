@@ -1,0 +1,335 @@
+module sh.sysl.compiler
+@tests
+
+// A **value parameter in a subject that picks some instances** -- `impl[const N: usize] Show for
+// Ring[bool, N]` (`reference/traits.md § A trait for one instance`). The parameter binds the value the
+// receiver's argument is, and the block's members read it as a value, in a condition and in a type.
+//
+// The axes: where the parameter stands (a value argument, an array's length, twice in one subject,
+// beside a nested type parameter), its kind (`usize`, `int`, `bool`), what reaches the member (a
+// method, an associated function through an instance, a bound, a generic function at its own value
+// parameter, a `&Trait` object), where the block is (one file, a `.syslib` through `--lib`), and every
+// overlap: a value parameter against a fixed value, two subjects meeting at one instance, a member
+// name given twice, each refused in either order, beside the pairs that never meet. Each claim is a
+// whole program, built and run or refused, through the `azb_` helpers. A pack stays refused
+// (`tests_iti_instance_trait_impl.sysl`).
+
+private val ivx_types: string = raw"""
+    struct Ring[T, const N: usize]
+        items: [N]T
+
+    struct Grid[const R: usize, const C: usize]
+        cells: [R][C]int
+
+    struct Box[T]
+        v: T
+
+    trait Show
+        show(self) -> string
+
+    """
+
+// -- what the block gives the instances it covers -----------------------------------------------------
+
+@test("a value parameter binds the receiver's value: a method, an associated function, a bound, an object")
+ivx_reached_every_way()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(ivx_types + raw"""
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string
+                var bits = ""
+
+                for i in 0..<N
+                    bits = bits + (if self.items[i] then "1" else "0")
+
+                s"$N:$bits"
+            end show
+
+        impl[const N: usize] Ring[bool, N]
+            count(self) -> usize
+                var c: usize = 0
+
+                for i in 0..<N
+                    if self.items[i] then c += 1
+
+                c
+            end count
+
+            make() -> Ring[bool, N] = Ring([false; N])
+
+        say[T: Show](x: T) -> string = x.show()
+
+        tally[const M: usize](r: Ring[bool, M]) -> string = s"${r.count()}/${r.show()}"
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+        val o: &Show = r
+        val five: Ring[bool, 5] = Ring([true, true, false, false, true])
+
+        println(r.show(), r.count(), Ring[bool, 4].make().show(), say(r), o.show(), tally(r), tally(five))
+        """), "3:101 2 4:0000 3:101 3:101 2/3:101 3/5:11001\n")
+
+@test("beside a nested type parameter, as an int and a bool, in a condition and a member's array type")
+ivx_kinds_and_uses()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(ivx_types + raw"""
+        struct Flagged[T, const B: bool]
+            v: T
+
+        struct Off[T, const K: int]
+            v: T
+
+        impl Show for int
+            show(self) -> string = s"$self"
+
+        impl[T: Show, const N: usize] Show for Ring[Box[T], N]
+            show(self) -> string = s"boxes $N first ${self.items[0].v.show()}"
+
+        impl[const B: bool] Show for Flagged[int, B]
+            show(self) -> string = if B then "on" else "off"
+
+        impl[const K: int] Show for Off[bool, K]
+            show(self) -> string = if K < 0 then s"below $K" else s"at $K"
+
+        impl[const N: usize] Ring[int, N]
+            doubled(self) -> [N]int
+                var out: [N]int = [0; N]
+
+                for i in 0..<N
+                    out[i] = self.items[i] * 2
+
+                out
+            end doubled
+
+            big(self) -> bool = N > 2
+
+        val rb: Ring[Box[int], 2] = Ring([Box(7), Box(8)])
+        val on: Flagged[int, true] = Flagged(1)
+        val off: Flagged[int, false] = Flagged(1)
+        val below: Off[bool, -3] = Off(true)
+        val at: Off[bool, 9] = Off(true)
+        val ri: Ring[int, 3] = Ring([1, 2, 3])
+        val two: Ring[int, 2] = Ring([1, 2])
+        val d = ri.doubled()
+
+        println(rb.show(), on.show(), off.show(), below.show(), at.show(), d[0], d[2], d.len, ri.big(),
+                two.big())
+        """), "boxes 2 first 7 on off below -3 at 9 2 6 3 true false\n")
+
+@test("a value parameter repeated covers the instances whose values agree, and an array length binds one")
+ivx_repeated_and_length()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(ivx_types + raw"""
+        struct W[T]
+            x: T
+
+        impl[const N: usize] Grid[N, N]
+            trace(self) -> int
+                var t = 0
+
+                for i in 0..<N
+                    t += self.cells[i][i]
+
+                t
+            end trace
+
+        impl[const R: usize] Grid[R, 1]
+            column(self) -> usize = R
+
+        impl[const N: usize, T] Show for W[[N]T]
+            show(self) -> string = s"array of $N"
+
+        impl[const N: usize] W[[N]bool]
+            first(self) -> bool = self.x[0]
+
+        val sq: Grid[2, 2] = Grid([[1, 2], [3, 4]])
+        val col: Grid[3, 1] = Grid([[1], [2], [3]])
+
+        println(sq.trace(), col.column(), W([true, false]).show(), W([1, 2, 3, 4]).show(),
+                W([true, false]).first())
+        """), "5 3 array of 2 array of 4 true\n")
+
+@test("an instance whose values the subject does not cover has no member, by call and by bound")
+ivx_uncovered_instance()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(ivx_types + raw"""
+        impl[const N: usize] Grid[N, N]
+            trace(self) -> int = 0
+
+        val g: Grid[2, 3] = Grid([[1, 2, 3], [4, 5, 6]])
+        println(g.trace())
+        """), ["type 'Grid[2, 3]' has no method 'trace' — 'trace' belongs to 'Grid[N, N]' alone"])
+
+    azb_refused(azb_main(ivx_types + raw"""
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string = "bools"
+
+        val r: Ring[int, 2] = Ring([1, 2])
+        println(r.show())
+        """), ["type 'Ring[int, 2]' has no method 'show' — 'show' is given by a trait's block for " +
+               "'Ring[bool, N]', and this instance has none"])
+
+// -- overlap ------------------------------------------------------------------------------------------
+
+@test("a value parameter meets a fixed value, and two subjects meet at one instance, in either order")
+ivx_overlap_refused()
+    if !azb_ready() then return
+
+    val fixed = raw"""
+        impl[T] Show for Ring[T, 4]
+            show(self) -> string = "four"
+
+        """
+    val open = raw"""
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string = "bools"
+
+        """
+
+    azb_refused(azb_main(ivx_types + fixed + open),
+                ["'Show' is already implemented through the block for every 'Ring[T, 4]', and this block " +
+                 "for every 'Ring[bool, N]' would implement it again for an instance both cover"])
+    azb_refused(azb_main(ivx_types + open + fixed),
+                ["'Show' is already implemented through the block for every 'Ring[bool, N]', and this " +
+                 "block for every 'Ring[T, 4]' would implement it again for an instance both cover"])
+
+    val column = raw"""
+        impl[const N: usize] Show for Grid[N, 1]
+            show(self) -> string = "column"
+
+        """
+    val pair = raw"""
+        impl[const M: usize] Show for Grid[2, M]
+            show(self) -> string = "two rows"
+
+        """
+
+    azb_refused(azb_main(ivx_types + column + pair), ["through the block for every 'Grid[N, 1]'"])
+    azb_refused(azb_main(ivx_types + pair + column), ["through the block for every 'Grid[2, M]'"])
+
+    // One instance's block inside a value subject.
+    azb_refused(azb_main(ivx_types + open + raw"""
+        impl Show for Ring[bool, 4]
+            show(self) -> string = "four bools"
+        """), ["'Show' is already implemented through the block for every 'Ring[bool, N]', and this block " +
+               "for the one instance would implement it again for an instance both cover"])
+    azb_refused(azb_main(ivx_types + raw"""
+        impl Show for Ring[bool, 4]
+            show(self) -> string = "four bools"
+
+        """ + open), ["through the block for 'Ring[bool, 4]' alone, and this block for every " +
+                      "'Ring[bool, N]' would implement it again"])
+
+@test("a member name a value subject and a fixed-value block both give is refused, in either order")
+ivx_member_clash()
+    if !azb_ready() then return
+
+    val open = raw"""
+        impl[const N: usize] Ring[bool, N]
+            count(self) -> usize = N
+
+        """
+    val fixed = raw"""
+        impl Ring[bool, 4]
+            count(self) -> usize = 99
+
+        """
+
+    azb_refused(azb_main(ivx_types + open + fixed),
+                ["'Ring[bool, N]' already has a member named 'count' of its own, and 'Ring[bool, 4]' covers " +
+                 "an instance it covers too"])
+    azb_refused(azb_main(ivx_types + fixed + open), ["a member named 'count'"])
+
+@test("subjects whose values never agree stand together, each reached at its own instances")
+ivx_never_meet()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(ivx_types + raw"""
+        struct W[T]
+            x: T
+
+        impl Show for Ring[int, 4]
+            show(self) -> string = "int four"
+
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string = s"bools $N"
+
+        impl[const N: usize] Show for Grid[N, N]
+            show(self) -> string = s"square $N"
+
+        impl Show for Grid[2, 3]
+            show(self) -> string = "two by three"
+
+        impl[const N: usize] Show for W[[N]bool]
+            show(self) -> string = s"$N bools"
+
+        impl[const N: usize] Show for W[[N]int]
+            show(self) -> string = s"$N ints"
+
+        impl[const N: usize] Grid[N, 1]
+            column(self) -> usize = N
+
+        impl[const N: usize] Grid[2, N]
+            row(self) -> usize = N
+
+        val a: Ring[int, 4] = Ring([1, 2, 3, 4])
+        val b: Ring[bool, 2] = Ring([true, true])
+        val sq: Grid[1, 1] = Grid([[1]])
+        val wide: Grid[2, 3] = Grid([[1, 2, 3], [4, 5, 6]])
+        val g: Grid[2, 1] = Grid([[1], [2]])
+
+        println(a.show(), b.show(), sq.show(), wide.show(), W([true]).show(), W([1, 2]).show(), g.column(),
+                g.row())
+        """), "int four bools 2 square 1 two by three 1 bools 2 ints 2 1\n")
+
+// -- a library ----------------------------------------------------------------------------------------
+
+@test("value subjects built into a library and reached through --lib")
+ivx_library()
+    if !azb_ready() then return
+
+    val lib = lbr_tree(lbr_one("rings/rings.sysl", raw"""
+        module rings
+
+        struct Ring[T, const N: usize]
+            items: [N]T
+
+        trait Show
+            show(self) -> string
+
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string = s"bools $N"
+
+        impl[const N: usize] Ring[bool, N]
+            make() -> Ring[bool, N] = Ring([true; N])
+
+            count(self) -> usize
+                var c: usize = 0
+
+                for i in 0..<N
+                    if self.items[i] then c += 1
+
+                c
+            end count
+        """))
+
+    val built = lbr_cli(["sysl", "build-lib", lib])
+
+    assert_eq(built.0, Fine, built.1)
+
+    val prog = lbr_program(raw"""
+        import rings.*
+
+        say[T: Show](x: T) -> string = x.show()
+
+        val r = Ring[bool, 3].make()
+        val o: &Show = r
+
+        println(r.show(), say(r), o.show(), r.count())
+        """)
+
+    assert_eq(lbr_run(prog, [lib]), "bools 3 bools 3 bools 3 3\n")
+    lbr_drop([lib, prog])

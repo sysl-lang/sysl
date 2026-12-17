@@ -6,9 +6,9 @@ import sysl.buf.{Buf, buf}
 import sysl.text.Search
 import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 
-// Two things an `impl` block is told about itself, each **once and at the block**: that its subject
-// fixes an argument of a generic type (`reference/generics.md`), and that it defines a member the
-// trait never declared (`reference/traits.md`).
+// Two things an `impl` block is told about itself, each **once and at the block**: what is wrong with
+// a subject built out of the block's parameters (`reference/traits.md § A trait for one instance`),
+// and that it defines a member the trait never declared (`reference/traits.md`).
 //
 // **Every message and every `line:col` quoted here was read out of the reference compiler**
 // (0.0.152), on the program the test holds. Each program is a single file with no `module` header,
@@ -95,9 +95,9 @@ private idf_only(said: string, message: string, at: string)
     idf_told(said, message, at)
     assert_eq(idf_complaints(said), 1, said)
 
-private idf_fixes(written: string, owner: string) -> string =
-    s"'$written' fixes an argument of '$owner' to one type, and an 'impl' covers the whole of a " +
-    "generic type — write one of the block's own parameters here"
+private idf_length(name: string) -> string =
+    s"'$name' is a type parameter, and an array's length is a value rather than a type — a parameter " +
+    s"that stands for a length is declared 'const $name: usize'"
 
 private idf_undeclared(kind: string, name: string) -> string =
     s"trait 'Tr' declares no $kind '$name', so this 'impl' cannot define it"
@@ -107,46 +107,46 @@ private idf_block(params: string, subject: string) -> string =
     "struct W[T]\n    x: T\ntrait Tag\n    tag(self) -> int\n" +
     s"impl[$params] Tag for $subject\n    tag(self) -> int = 1\nprintln(1)\n"
 
-// -- a subject that fixes an argument of a generic type ---------------------------------------------
+// -- a subject built out of the block's parameters ---------------------------------------------------
 
-@test("an array over the block's own parameters fixes the argument it is written at, told at the block")
+@test("an array over a type parameter is told that a length is a value, at the length")
 idf_an_array_over_the_blocks_parameters()
     if !idf_ready() then return
 
-    // `N` is a TYPE parameter here, and a length is a value -- which is a second thing wrong with
-    // the block and not the one it is told: the argument may not be an array at all.
-    idf_only(idf_err(idf_block("N, T", "W[[N]T]")), idf_fixes("[…]T", "W"), "5:1")
+    idf_only(idf_err(idf_block("N, T", "W[[N]T]")), idf_length("N"), "5:22")
+    idf_only(idf_err(idf_block("N, T", "W[<N>T]")), idf_length("N"), "5:22")
 
-@test("and with the length declared as a value")
+@test("and with the length declared as a value, a subject for some instances matches it")
 idf_an_array_over_a_value_parameter()
     if !idf_ready() then return
 
-    idf_only(idf_err(idf_block("const N: usize, T", "W[[N]T]")), idf_fixes("[…]T", "W"), "5:1")
+    assert_eq(idf_err(idf_block("const N: usize, T", "W[[N]T]")), "")
+    assert_eq(idf_err(idf_block("const N: usize, T", "W[<N>T]")), "")
 
-@test("and with the length written out, where nothing is said about the parameter it left unused")
-idf_an_array_of_a_written_length()
-    if !idf_ready() then return
-
-    idf_only(idf_err(idf_block("T", "W[[2]T]")), idf_fixes("[2]T", "W"), "5:1")
-
-@test("a slice, a tuple, a pointer and every other composed argument are told the same way")
+@test("an array of a written length, a slice, a tuple, a pointer and every composed argument is a subject")
 idf_every_composed_argument()
     if !idf_ready() then return
 
-    idf_only(idf_err(idf_block("T", "W[[]T]")), idf_fixes("[]T", "W"), "5:1")
-    idf_only(idf_err(idf_block("T, U", "W[(T, U)]")), idf_fixes("(T, U)", "W"), "5:1")
-    idf_only(idf_err(idf_block("T", "W[*T]")), idf_fixes("*T", "W"), "5:1")
-    idf_only(idf_err(idf_block("T", "W[&T]")), idf_fixes("&T", "W"), "5:1")
-    idf_only(idf_err(idf_block("T", "W[weak T]")), idf_fixes("weak T", "W"), "5:1")
-    idf_only(idf_err(idf_block("N, T", "W[<N>T]")), idf_fixes("<N>T", "W"), "5:1")
-    idf_only(idf_err(idf_block("T", "W[T -> T]")), idf_fixes("T -> T", "W"), "5:1")
-    idf_only(idf_err(idf_block("T", "W[W[T]]")), idf_fixes("W[T]", "W"), "5:1")
+    assert_eq(idf_err(idf_block("T", "W[[2]T]")), "")
+    assert_eq(idf_err(idf_block("T", "W[[]T]")), "")
+    assert_eq(idf_err(idf_block("T, U", "W[(T, U)]")), "")
+    assert_eq(idf_err(idf_block("T", "W[*T]")), "")
+    assert_eq(idf_err(idf_block("T", "W[&T]")), "")
+    assert_eq(idf_err(idf_block("T", "W[weak T]")), "")
+    assert_eq(idf_err(idf_block("T", "W[&Fn(T) -> T]")), "")
+    assert_eq(idf_err(idf_block("T", "W[W[T]]")), "")
 
-@test("the first argument a block fixes is the one it is told about")
-idf_the_first_fixed_argument()
+    // A bare callable is told what it is anywhere a concrete type is wanted.
+    idf_only(idf_err(idf_block("T", "W[T -> T]")),
+             "'T -> T' is a callable a function is passed and does not keep, which only a parameter may " +
+             "be — anywhere a concrete type is required, a callable is boxed, so write '&Fn(T) -> T'",
+             "5:19")
+
+@test("two arguments built out of one parameter")
+idf_two_built_arguments()
     if !idf_ready() then return
 
-    idf_only(idf_err(raw"""
+    assert_eq(idf_err(raw"""
         struct P[A, B]
             a: A
             b: B
@@ -155,7 +155,7 @@ idf_the_first_fixed_argument()
         impl[T] Tag for P[[]T, *T]
             tag(self) -> int = 1
         println(1)
-        """), idf_fixes("[]T", "P"), "6:1")
+        """), "")
 
 @test("a block refused for its subject gives the type nothing, so a call finds no member")
 idf_a_refused_subject_files_nothing()
@@ -166,24 +166,26 @@ idf_a_refused_subject_files_nothing()
             x: T
         trait Tag
             tag(self) -> int
-        impl[T] Tag for W[[2]T]
+        impl[..A] Tag for W[(..A)]
             tag(self) -> int = 1
-        val w = W([1, 2])
+        val w = W((true, false))
         println(w.tag())
         """)
 
-    idf_told(said, idf_fixes("[2]T", "W"), "5:1")
+    idf_told(said, "'W[(..A)]' picks some instances of 'W', and a block for some instances takes type and " +
+             "value parameters only — this block's pack '..A' can stand only in a subject applying every " +
+             "argument to a parameter of the block's own", "5:1")
     idf_told(said, "type 'W' has no method 'tag'", "8:11")
     assert_eq(idf_complaints(said), 2, said)
 
-@test("a block for one instantiation of a generic type is told to declare a parameter, and nothing else")
+@test("a block for one instantiation beside the generic block is told the overlap, and nothing else")
 idf_a_block_for_one_instantiation()
     if !idf_ready() then return
 
-    // The reference's `IndexTraitTests` case, whose point is that there is no overlap to resolve:
-    // the second block is refused outright. `int` fixing the argument is the same mistake seen from
-    // the other side, and is not told as a second one.
-    idf_only(idf_err(raw"""
+    // The reference's `IndexTraitTests` case: there is no specialization to choose the instance's
+    // block over the generic one, so the second is refused outright, once -- the second place named
+    // is the note pointing at the generic block.
+    val said = idf_err(raw"""
         trait Named
             name(self) -> string
         struct Box[T]
@@ -192,8 +194,13 @@ idf_a_block_for_one_instantiation()
             name(self) -> string = "any"
         impl Named for Box[int]
             name(self) -> string = "int"
-        """), "'Box' is generic, so an 'impl' for it covers every instantiation at once — write " +
-              "'impl[T] Named for Box[T]'", "7:1")
+        """)
+
+    idf_told(said, "'Box[int]' already implements 'Named' through the block for every 'Box', and this " +
+             "block for the one instance would implement it again — there is no rule picking the more " +
+             "specific of two blocks, so one of them has to go", "7:1")
+    assert(said.contains("previously declared at"), said)
+    assert_eq(idf_complaints(said), 2, said)
 
 @test("implementing a trait for a generic enum needs the block's own parameters")
 idf_a_generic_enum_needs_the_blocks_parameters()

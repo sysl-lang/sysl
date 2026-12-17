@@ -5011,9 +5011,32 @@ println(Board[Rp2350](1).report())
 type 'Board[C]' has no method 'otp' — 'otp' belongs to 'Board[Rp2350]' alone, and this body is written for every 'Board'
 ```
 
-A block fixing some arguments and leaving others to its parameters — `impl[T] Pair[T, int]` — is
-refused, and a trait is still implemented for a generic type as a whole
-([§ An `impl` covers a generic type as a whole](/reference/traits/#an-impl-covers-a-generic-type-as-a-whole)).
+A block fixing some arguments and leaving others to its parameters gives members to **some**
+instances: every one its subject matches, the arguments built out of the block's parameters as
+deeply as it likes, a parameter repeated if it likes. A name it gives may not also be the generic
+type's own, one instance's, or another such subject's that could be the same instance.
+
+```sysl
+struct Pair[A, B]
+    a: A
+    b: B
+
+impl[T] Pair[T, int]
+    total(self) -> int = self.b * 2
+    make(a: T) -> Pair[T, int] = Pair(a, 1)
+
+impl[T] Pair[T, T]
+    same(self) -> bool = true
+
+println(Pair("x", 4).total(), Pair[bool, int].make(true).total(), Pair(3, 3).same())
+```
+
+```output
+8 2 true
+```
+
+The subjects and the overlap rule are a trait's
+([§ A trait for one instance](/reference/traits/#a-trait-for-one-instance)).
 
 ## Enums
 
@@ -5373,7 +5396,8 @@ println(id.ix(), Id[bool](3).ix(), id == Id[Value](n))
 7 3 true
 ```
 
-An `impl` for one instance alone (`impl Ix for Id[Value]`) is refused, as it is for a generic struct.
+An `impl` for one instance alone (`impl Ix for Id[Value]`) is that instance's and no other's, as it
+is for a generic struct (`traits.md § A trait for one instance`).
 
 A `new` type over an integer is an `Integer` (a bound is asked at the base), so it compares and
 **hashes as its base does**: it keys a `Map` or a `Set` as it stands, and `derives Hash` takes a field

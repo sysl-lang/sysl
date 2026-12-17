@@ -347,8 +347,9 @@ private concrete_assoc(a: &Analysis, t: Type, member: string) -> Result[Type, st
     // read-only view of its elements, so an `impl` written for a `[]const u8` supplies the
     // projection of a `[]u8` exactly as it supplies its members.
     var keys: Buf[(string, Buf[Type])] = buf()
-
-    keys.push(member_owner(t))
+    // One instance's own block (`impl Named for Id[Slot]`) first, as `impl_found` asks it.
+    for owner in own_owners(a, t)
+        keys.push(owner)
 
     val wide = widened_type(t)
 
@@ -421,12 +422,11 @@ assoc_written(a: &Analysis, t: Type, member: string) -> Option[(Scope, TypeRef, 
 
     if through.is_some() then return assoc_written(a, through.unwrap(), member)
 
-    val owner = member_owner(t).0
-
-    for item in traits_declaring(a, member)
-        for row in impls_of(a, item, owner)
-            for bind in row.decl.assocs
-                if bind.name == member then return Some((row.scope, bind.typ, row.tparams))
+    for owner in own_owners(a, t)
+        for item in traits_declaring(a, member)
+            for row in impls_of(a, item, owner.0)
+                for bind in row.decl.assocs
+                    if bind.name == member then return Some((row.scope, bind.typ, row.tparams))
 
     None
 end assoc_written
@@ -771,10 +771,16 @@ callable_of(a: &Analysis, t: Type) -> Option[Bound]
             None
         Trait(n, args, _) ->
             if fn_parts(n, args).is_some() then Some(plain_bound(n, args)) else None
-        Struct(d) -> callable_impl_of(a, d.base)
-        Enum(d) -> callable_impl_of(a, d.base)
+        Struct(_) -> first_callable(a, t)
+        Enum(_) -> first_callable(a, t)
         _ -> None
 end callable_of
+
+private first_callable(a: &Analysis, t: Type) -> Option[Bound]
+    val all = callables_of(a, t)
+
+    if all.is_empty() then None else Some(all[0])
+end first_callable
 
 // **Every call trait a value implements**: a type may implement the call traits of several arities,
 // whose `call`s are one overload set. Anything else implements one at most, `callable_of`'s.
@@ -794,11 +800,20 @@ callables_of(a: &Analysis, t: Type) -> Buf[Bound]
         return out
     end if
 
+    // One instance's own block (`impl Fn(int) -> int for Id[Slot]`), or one for a partly fixed
+    // subject covering it, is asked as `impl_found` asks it, with the arguments it matched at put in.
+    val owners = instance_owners(a, receiver_type(t))
+
     for n in 0..<call_trait_count(a)
         val key = library_key(fn_base(n))
 
+        for owner in owners
+            for row in impls_of(a, key, owner.0)
+                out.push(supplied_bound(a, row, key, receiver_type(t), owner.1))
+
         for row in impls_of(a, key, base)
             out.push(plain_bound(key, row.written))
+    end for
 
     out
 end callables_of
@@ -836,13 +851,3 @@ callable_marks(a: &Analysis, t: Type) -> Buf[(string, Type)]
 
     out
 end callable_marks
-
-private callable_impl_of(a: &Analysis, base: string) -> Option[Bound]
-    for n in 0..<call_trait_count(a)
-        val key = library_key(fn_base(n))
-        val rows = impls_of(a, key, base)
-
-        if !rows.is_empty() then return Some(plain_bound(key, rows[0].written))
-
-    None
-end callable_impl_of

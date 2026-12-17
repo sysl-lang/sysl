@@ -2690,6 +2690,10 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
     var fitted: Buf[Buf[Type]] = buf()
     var declared: Buf[usize] = buf()
     var generic: Buf[bool] = buf()
+    var own: Buf[string] = buf()
+
+    for owner in own_owners(cx.an, rty)
+        own.push(owner.0)
 
     for o in 0..<owners.len()
         val base = owners[o].0
@@ -2707,11 +2711,15 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
             if params.is_none() then continue
 
             // **The tie rule**: a farther owner's candidate at the parameter types a nearer one's
-            // already takes is hidden by it, and is no candidate at all.
+            // already takes is hidden by it, and is no candidate at all. Not between two of the
+            // receiver's own keys -- one instance's, a partly fixed subject's, the generic type's --
+            // which are never more specific than one another: the blocks there are refused where they
+            // make one promise, so two members of the name are two promises, weighed as one type's.
             var hidden = false
 
             for i in 0..<fitted.len()
-                if at[i] != o && same_types(fitted[i], params.unwrap()) then hidden = true
+                if at[i] != o && same_types(fitted[i], params.unwrap()) &&
+                   !(holds_string(own, owners[at[i]].0) && holds_string(own, base)) then hidden = true
 
             if hidden then continue
 
@@ -2752,7 +2760,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
         val k = tied[i]
         val d = member_at(cx.an, owners[at[k]].0, names[k]).unwrap()
 
-        b.push(s"\n    ${owner_shown(owners[at[k]].0)}: $subject.$mname(")
+        b.push(s"\n    ${owner_shown(cx.an, owners[at[k]].0)}: $subject.$mname(")
 
         for j in 0..<d.params.len()
             if j > 0 then b.push(", ")
@@ -2768,10 +2776,19 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
     None
 end owner_for_call
 
-// How a refusal names an owner a member came from: a shape as every type of it, a type as itself.
-private owner_shown(key: string) -> string =
-    if key == SliceShape || key == ArrayShape || is_elements_shape(key) then every_shape(key)
-    else s"'$key'"
+// How a refusal names an owner a member came from: a shape as every type of it, a partly fixed subject
+// as the block for every instance of it, a type as itself.
+private owner_shown(a: &Analysis, key: string) -> string
+    if key == SliceShape || key == ArrayShape || is_elements_shape(key) then return every_shape(key)
+
+    val patterns = a.tables.members.instance_patterns
+
+    for i in 0..<patterns.len()
+        for p in patterns.at(i)
+            if p.key == key then return s"the block for every '${type_show(p.pattern)}'"
+
+    s"'$key'"
+end owner_shown
 
 private same_types(a: Buf[Type], b: Buf[Type]) -> bool
     if a.len() != b.len() then return false
@@ -3998,6 +4015,12 @@ private method_refusal(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, ba
     if alone != "" then
         return alone_refused(cx, span, rty, s"type '${type_show(rty)}' has no method '$name'$alone")
 
+    val some = trait_instances_giving(cx, rty, name)
+
+    if some != "" then
+        return alone_refused(cx, span, rty, s"type '${type_show(rty)}' has no method '$name' — '$name' " +
+                             s"is given by a trait's block for $some, and this instance has none")
+
     // The receiver is named as its declaration wrote it (`f64`, not the canonical `real`), where it
     // is the very type being asked and the spelling reads differently from the canonical name.
     var shown = base
@@ -4071,6 +4094,25 @@ private instance_only(cx: &Analyzer, rty: Type, name: string) -> string
 
     s"$alone, and this body is written for every '${module_bare(member_owner(rty).0)}'"
 end instance_only
+
+// The instances of the receiver's generic type, or the partly fixed subjects (`Pair[T, int]`), whose
+// own trait blocks give a member of the name, quoted and joined -- empty where none does. A receiver
+// with no block of its own is then named as the instance it is, since the generic type's name alone
+// would read as though no instance had the member.
+private trait_instances_giving(cx: &Analyzer, rty: Type, name: string) -> string
+    val base = member_owner(rty).0
+    val held = cx.an.tables.members.trait_instances
+    var shown: Buf[string] = buf()
+
+    for i in 0..<held.len()
+        for item in held.at(i)
+            val (ikey, ity) = item
+
+            if owner_key(ity) == base && has_member_at(cx.an, ikey, name) &&
+               !holds_string(shown, s"'${type_show(ity)}'") then shown.push(s"'${type_show(ity)}'")
+
+    joined(shown, ", ")
+end trait_instances_giving
 
 // The refusal itself. **A receiver still naming a parameter is the walk over a generic body at its
 // definition**, whose complaints are thrown away -- and every instantiation but the one instance's

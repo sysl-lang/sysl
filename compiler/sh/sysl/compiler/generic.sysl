@@ -39,16 +39,43 @@ subst_params(a: &Analysis, t: Type, subst: Buf[Binding]) -> Type
         Ptr(inner, ro, nn) -> Ptr(subst_params(a, *inner, subst), ro, nn)
         Ref(inner, sync, kind) -> settled_ref(subst_params(a, *inner, subst), sync, kind, subst)
         Weak(inner) -> Weak(subst_params(a, *inner, subst))
-        Array(n, elem, term) -> Array(n, subst_params(a, *elem, subst), term)
-        Vector(n, elem, term) -> Vector(n, subst_params(a, *elem, subst), term)
+        Array(n, elem, term) ->
+            val (m, mterm) = extent_put(n, term, subst)
+            Array(m, subst_params(a, *elem, subst), mterm)
+        Vector(n, elem, term) ->
+            val (m, mterm) = extent_put(n, term, subst)
+            Vector(m, subst_params(a, *elem, subst), mterm)
         Slice(elem, ro) -> Slice(subst_params(a, *elem, subst), ro)
         Volatile(inner) -> Volatile(subst_params(a, *inner, subst))
         Pack(es) -> Pack(subst_list(a, es, subst))
         CFn(ps, r, k) -> CFn(subst_list(a, ps, subst), subst_params(a, *r, subst), k)
         Trait(n, args, assocs) -> Trait(n, subst_list(a, args, subst), subst_assocs(a, assocs, subst))
         Results(parts) -> Results(registered_tuple(a, subst_list(a, parts.targs, subst)))
+        // A value parameter standing as an argument by itself is the value the substitution gives it
+        // (`Ring[bool, N]` at `N = 4` is `Ring[bool, 4]`); a form over parameters is left as it is.
+        ConstArg(_, _, true, term) ->
+            val n = term_param_name(term)
+            val found = if n.is_some() then bound_type(subst, n.unwrap()) else None
+
+            if found.is_none() then t
+            else found.unwrap() match
+                ConstArg(_, _, _, _) -> found.unwrap()
+                _ -> t
         _ -> t
 end subst_params
+
+// A length that is a value parameter by itself, at the value the substitution gives it -- the number,
+// and its form where what it is given still stands in (`[N]T` at `N = M` is `[M]T`).
+private extent_put(n: int, term: Buf[Mono], subst: Buf[Binding]) -> (int, Buf[Mono])
+    val name = term_param_name(term)
+    val found = if name.is_some() then bound_type(subst, name.unwrap()) else None
+
+    if found.is_none() then return (n, term)
+
+    found.unwrap() match
+        ConstArg(v, _, _, vterm) -> (int(v.to_long().unwrap_or(long(n))), vterm)
+        _ -> (n, term)
+end extent_put
 
 private subst_list(a: &Analysis, ts: Buf[Type], subst: Buf[Binding]) -> Buf[Type]
     var out: Buf[Type] = buf()
