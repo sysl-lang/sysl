@@ -2,7 +2,7 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.remove_dir_all
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 
 // A `@test_only` declaration sees its file's imports exactly as every other declaration in the file
@@ -14,9 +14,16 @@ import sysl.process.capture
 // a generic one, a struct's field, an `impl` of an imported trait, a `type`, a module `val`), the
 // file (a module file, a script), and the build (`sysl test`, `sysl build`, `sysl build-lib`).
 //
-// Cells skipped: a dev dependency, which a shipping file may not import at the top (`check_dev_imports`)
-// and a `@test_only` body reaches through a block import (`tests_tov_test_only.sysl`); bare metal and
-// separate compilation, since no build but `sysl test` keeps a marked declaration at all.
+// **An `import` may itself be marked `@test_only`**: a test build gives it to the lifted file, where
+// every `@test_only` declaration, `@test` and hook of the file sees it; every other build drops it
+// unread, so a dev dependency it names is never resolved. A shipping declaration using what it brings
+// is refused in every build, in words that name the import. Axes: the form (selective, renamed
+// selector, one declaration, module, renamed module; a wildcard is refused), a dev dependency or a
+// project module, where it is used (a helper's signature, a test's body, shipping code), and the build
+// (`sysl test`, `sysl build`, `sysl build-lib`, the dev dependency absent from the resolve).
+//
+// Cells skipped: bare metal and separate compilation, since no build but `sysl test` keeps a marked
+// declaration at all; a block import, which `@test_only` cannot mark (`tests_tov_test_only.sysl`).
 
 private tim_ready() -> bool = std_root().is_ok() && clang_available()
 
@@ -186,3 +193,208 @@ tim_refused_once()
     assert(code != 0, said)
     assert(said.contains("Missing"), said)
     assert_eq(said.index_of("error:"), said.last_index_of("error:"), said)
+
+// -- an import marked '@test_only' -----------------------------------------------------------------
+
+// What a shipping use of a name a `@test_only` import of `path` brings is refused with.
+private tim_withheld(name: string, path: string) -> string =
+    s"error: '$name' comes from a '@test_only' import of '$path' — only 'sysl test' reads that import"
+
+// `m/m.sysl` holding `text` and a test, refused by `sysl test` with `wanted`.
+private tim_refused(text: string, wanted: string)
+    val (code, said) = tim_test([("m/m.sysl", s"$text\n@test\nt() =\n    assert(true)\n")])
+
+    assert(code != 0, said)
+    assert(said.contains(wanted), said)
+
+// What `sysl build-lib` answers and says for a tree of these files beside `shapes`.
+private tim_build_lib(files: [](string, string)) -> (int, string)
+    val root = lbr_project(tim_files(files))
+    val got = lbr_cli(["sysl", "build-lib", root])
+
+    remove_dir_all(root).unwrap_or(())
+    got
+end tim_build_lib
+
+@test("a '@test_only' import of a project module is seen by a helper's signature and body, a test and a hook")
+tim_marked_import_project()
+    if !tim_ready() then return
+
+    tim_passes([("m/m.sysl", "module m\n\n@test_only\nimport shapes.{Cell, make_cell}\n\n" +
+                             "shipped() -> int = 1\n\n" +
+                             "@test_only\nfixture(c: Cell) -> Cell = make_cell(c.n + shipped())\n\n" +
+                             "@test_only\nvar seen = 0\n\n" +
+                             "@setup\nbefore() =\n    seen = make_cell(2).n\n\n" +
+                             "@test\nt() =\n    val c: Cell = fixture(Cell(1))\n    assert_eq(c.n + seen, 4)\n")])
+
+@test("every form of a '@test_only' import binds in a test build what the plain form would")
+tim_marked_import_every_form()
+    if !tim_ready() then return
+
+    // The import, the type a helper's parameter is written with, its body, and the test's argument.
+    val forms = [("import shapes.{Cell as Box, make_cell as mk}", "Box", "mk(b.n).n", "Box(3)"),
+                 ("import shapes.make_cell", "int", "make_cell(b).n", "3"),
+                 ("import shapes", "shapes.Cell", "shapes.make_cell(b.n).n", "shapes.Cell(3)"),
+                 ("import shapes as sh", "sh.Cell", "sh.make_cell(b.n).n", "sh.Cell(3)")]
+
+    for form in forms
+        tim_passes([("m/m.sysl", s"module m\n\n@test_only\n${form.0}\n\n" +
+                                 s"@test_only\nhelper(b: ${form.1}) -> int = ${form.2}\n\n" +
+                                 s"@test\nt() =\n    assert_eq(helper(${form.3}), 3)\n")])
+
+@test("a shipping use of what a '@test_only' import brings is refused by 'sysl test', naming the import")
+tim_marked_import_refused_in_a_test_build()
+    if !tim_ready() then return
+
+    tim_refused("module m\n\n@test_only\nimport shapes.{Cell}\n\nshipped(c: Cell) -> int = 1\n",
+                tim_withheld("Cell", "shapes"))
+    tim_refused("module m\n\n@test_only\nimport shapes.{make_cell as mk}\n\nshipped() -> int = mk(1).n\n",
+                tim_withheld("mk", "shapes"))
+    tim_refused("module m\n\n@test_only\nimport shapes as sh\n\nshipped() -> int = sh.make_cell(1).n\n",
+                "' comes from a '@test_only' import of 'shapes' — only 'sysl test' reads that import")
+    // A module's full path names it with no import at all, so only a rename can be withheld in a type.
+    tim_refused("module m\n\n@test_only\nimport shapes as sh\n\nshipped(c: sh.Cell) -> int = 1\n",
+                "' comes from a '@test_only' import of 'shapes' — only 'sysl test' reads that import")
+
+@test("and by 'sysl build-lib' and 'sysl build', which never read the import")
+tim_marked_import_refused_in_every_build()
+    if !tim_ready() then return
+
+    val lib = tim_build_lib([("m/m.sysl", "module m\n\n@test_only\nimport shapes.{Cell}\n\nshipped(c: Cell) -> int = 1\n")])
+
+    assert(lib.0 != 0, lib.1)
+    assert(lib.1.contains(tim_withheld("Cell", "shapes")), lib.1)
+
+    val root = lbr_project(tim_files([("main.sysl", "@test_only\nimport shapes.{make_cell}\n\nprintln(make_cell(1).n)\n")]))
+    val built = lbr_cli(["sysl", "build", root, "-o", s"$root/built"])
+
+    remove_dir_all(root).unwrap_or(())
+    assert(built.0 != 0, built.1)
+    assert(built.1.contains(tim_withheld("make_cell", "shapes")), built.1)
+
+@test("a name no '@test_only' import binds is refused in the ordinary words beside one")
+tim_marked_import_other_names_unchanged()
+    if !tim_ready() then return
+
+    val (code, said) = tim_build_lib([("m/m.sysl", "module m\n\n@test_only\nimport shapes.{make_cell}\n\n" +
+                                                   "missing() -> int = nowhere()\n")])
+
+    assert(code != 0, said)
+    assert(said.contains("nowhere"), said)
+    assert(!said.contains("'@test_only' import"), said)
+
+// -- a dev dependency ------------------------------------------------------------------------------
+
+private tim_temp() -> string = absolute_path(make_temp_dir("sysl-tim").unwrap())
+
+private val tim_extra_entry: string = "extra { git = \"github.com/e/extra\", version = \"1.0.0\" }"
+
+// A project `app` whose manifest says `blocks` and whose module `app` is `lib`, with the package
+// `github.com/e/extra` 1.0.0 (module `sh.sysl.extra`) published in its `vendor/` as a fetch would leave
+// it, so nothing reaches the network.
+private tim_dev_project(blocks: string, lib: string) -> string
+    val dir = tim_temp()
+    val extra = s"$dir/vendor/github.com/e/extra/@v1.0.0"
+
+    make_dir_all(s"$dir/app").unwrap()
+    write_text(s"$dir/package.hocon", s"package { name = \"app\", version = \"1.0.0\" }\n$blocks").unwrap()
+    write_text(s"$dir/app/app.sysl", s"module app\n\n$lib\n").unwrap()
+    make_dir_all(s"$extra/sh/sysl/extra").unwrap()
+    write_text(s"$extra/package.hocon", "package { name = \"extra\", version = \"1.0.0\" }\n").unwrap()
+    write_text(s"$extra/sh/sysl/extra/extra.sysl",
+               "module sh.sysl.extra\n\nstruct Thing\n    n: int\n\nmake(n: int) -> Thing = Thing(n)\n").unwrap()
+    write_text(s"$extra.hash", s"${tree_hash(extra).unwrap()}\n").unwrap()
+    dir
+end tim_dev_project
+
+// A command line run in process, with the test flag and the search paths put back afterwards.
+private tim_cli(args: []string) -> (int, string)
+    val got = lbr_cli(args)
+
+    reset_feature_request()
+    got
+end tim_cli
+
+@test("a dev dependency's type in a '@test_only' helper's signature, through a '@test_only' import")
+tim_dev_type_in_a_signature()
+    if !tim_ready() then return
+
+    val project = tim_dev_project(s"dev_dependencies { $tim_extra_entry }\n",
+                                  "@test_only\nimport sh.sysl.extra.{Thing, make}\n\nshipped() -> int = 1\n\n" +
+                                  "@test_only\nfixture() -> Thing = make(4)\n\n" +
+                                  "@test_only\ntake(t: Thing) -> int = t.n\n\n" +
+                                  "@test\nt() =\n    val got: Thing = fixture()\n    assert_eq(take(got) + shipped(), 5)\n")
+    val (code, said) = tim_cli(["sysl", "test", project])
+
+    remove_dir_all(project).unwrap_or(())
+    assert_eq(code, Fine, said)
+
+@test("every form of a '@test_only' import of a dev dependency is allowed and seen by a helper")
+tim_dev_every_form()
+    if !tim_ready() then return
+
+    val forms = [("import sh.sysl.extra.{Thing as T, make as mk}", "T", "mk(4)"),
+                 ("import sh.sysl.extra.make", "int", "make(4).n"),
+                 ("import sh.sysl.extra", "extra.Thing", "extra.make(4)"),
+                 ("import sh.sysl.extra as ex", "ex.Thing", "ex.make(4)")]
+
+    for form in forms
+        val project = tim_dev_project(s"dev_dependencies { $tim_extra_entry }\n",
+                                      s"@test_only\n${form.0}\n\n@test_only\nfixture() -> ${form.1} = ${form.2}\n\n" +
+                                      "@test\nt() =\n    val got = fixture()\n    assert(true)\n")
+        val (code, said) = tim_cli(["sysl", "test", project])
+
+        remove_dir_all(project).unwrap_or(())
+        assert_eq(code, Fine, s"${form.0}: $said")
+
+@test("a shipping use of a dev dependency's name through a '@test_only' import is refused by 'sysl test'")
+tim_dev_shipping_use_refused()
+    if !tim_ready() then return
+
+    val project = tim_dev_project(s"dev_dependencies { $tim_extra_entry }\n",
+                                  "@test_only\nimport sh.sysl.extra.{Thing}\n\nshipped(t: Thing) -> int = 1\n")
+    val (code, said) = tim_cli(["sysl", "test", project])
+
+    remove_dir_all(project).unwrap_or(())
+    assert_eq(code, Failed, said)
+    assert(said.contains(tim_withheld("Thing", "sh.sysl.extra")), said)
+
+@test("a plain top-level import of a dev dependency is still refused, and told to mark it '@test_only'")
+tim_dev_plain_import_refused()
+    if !tim_ready() then return
+
+    val project = tim_dev_project(s"dev_dependencies { $tim_extra_entry }\n",
+                                  "import sh.sysl.extra.{Thing}\n\n@test_only\nfixture() -> Thing = Thing(1)\n")
+    val (code, said) = tim_cli(["sysl", "test", project])
+
+    remove_dir_all(project).unwrap_or(())
+    assert_eq(code, Failed, said)
+    assert(said.contains(dev_import_refusal("sh.sysl.extra", "sh.sysl.extra")), said)
+    assert(said.contains("Mark the import '@test_only' if only the tests use it"), said)
+
+// The dev block names a directory that is not there: a command that resolved it would be refused.
+@test("'sysl build' and 'sysl build-lib' never resolve a dev dependency only a '@test_only' import names")
+tim_dev_absent_from_the_resolve()
+    if !tim_ready() then return
+
+    val scratch = tim_temp()
+    val blocks = s"dev_dependencies { gone { path = \"$scratch/not-there\" } }\n"
+    val marked = "@test_only\nimport sh.sysl.gone.{Thing, make}\n\n@test_only\nfixture() -> Thing = make(1)\n"
+    val project = tim_dev_project(blocks, s"${marked}\nshipped() -> int = 1\n")
+    val lib = tim_cli(["sysl", "build-lib", project])
+
+    write_text(s"$project/main.sysl", s"import app\n\n${marked}\nprintln(app.shipped())\n").unwrap()
+
+    val built = tim_cli(["sysl", "build", project, "-o", s"$scratch/built"])
+    val ran = capture(s"$scratch/built", [], "", [], true)
+
+    remove_dir_all(project).unwrap_or(())
+    remove_dir_all(scratch).unwrap_or(())
+    assert_eq(lib.0, Fine, lib.1)
+    assert(!lib.1.contains("warning"), lib.1)
+    assert_eq(built.0, Fine, built.1)
+
+    ran match
+        Ok(out) -> assert_eq(out.text, "1\n")
+        Err(_) -> assert(false, "the program that was built could not be run")
+end tim_dev_absent_from_the_resolve

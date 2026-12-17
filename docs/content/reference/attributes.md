@@ -1789,7 +1789,8 @@ code that ships.
 function's file — and a helper only that test wants is then an ordinary declaration that ships. **A
 `@test_only` above a declaration makes it scaffolding where it stands**: every build but `sysl test`
 drops it with the tests, and only test code may name it. It marks any top-level declaration — a
-function, a struct, an enum, a trait, an `impl`, a `type`, a module `val`, `var` or `const`:
+function, a struct, an enum, a trait, an `impl`, a `type`, a module `val`, `var` or `const` — and an
+`import` (below):
 
 ```sysl
 module ledger
@@ -1841,6 +1842,48 @@ built
 ```
 
 `sysl doc` does not document it and `sysl build-lib` leaves it out of the artifact.
+
+**An `import` may be marked `@test_only` too**, for what only the tests use — above all a [dev
+dependency](/reference/packages/#dependencies-a-test-alone-needs), which a shipping file may not
+import at the top any other way:
+
+```text
+@test_only
+import sh.sysl.quickjs.{Engine}
+
+@test_only
+fixture() -> Engine = Engine.fresh()
+```
+
+`sysl test` reads it as an ordinary top-level import that only the file's test code sees — its
+`@test_only` declarations, in their signatures and their bodies, and its `@test` functions and hooks.
+Every other build drops it with the tests and never resolves it, so a dev dependency named only so is
+never fetched, never built and never linked. A shipping declaration that uses a name it brings is
+refused in every build, `sysl test` included, in words that name the import:
+
+```sysl
+@test_only
+import sysl.process.pid
+
+println(pid())
+```
+
+```error
+error: 'pid' comes from a '@test_only' import of 'sysl.process' — only 'sysl test' reads that import
+```
+
+A wildcard import may not be marked: what one brings in is whatever its module declares, which only
+resolving the module tells, so no build but `sysl test` could tell a shipping use of one of its names
+from a name nothing declares. Name what the tests use, or import the module:
+
+```sysl
+@test_only
+import sysl.process.*
+```
+
+```error
+error: '@test_only' does not mark a wildcard import
+```
 
 **Only test code may name it** — a `@test` function, a test hook, another `@test_only` declaration,
 or anything in a `@tests` file. A call, a read, a construction, a method it gives, and a type named
@@ -7818,7 +7861,7 @@ because the trees a library ships are now a per-target answer.
 
 | absent | why |
 |---|---|
-| a general annotation mechanism | the set is closed: `@test`, `@test_only` on a top-level declaration, `@tailrec`, `@pure`, `@ghost`, `@export`, `@reads(...)`, `@writes(...)`, `@crossing(...)`, `@noinline`, `@inline`, `@cold`, `@disjoint(...)`, `@setup`, `@teardown`, `@setup_all` and `@teardown_all` on a free function, `@packed`, `@align(n)` and `@export("...")` on a struct, `@export("...")` on a module binding, `@section("...")` on a binding or a function, `@section("...")` and `@align(n)` on an `asm` block at the top of a file, `@no_<capability>`, `@requires`, `@link`, `@include` and `@tests` on a file, and `@assert` on nothing at all. Each was designed and added on its own evidence; there is no way to write one the compiler does not already know |
+| a general annotation mechanism | the set is closed: `@test`, `@test_only` on a top-level declaration or `import`, `@tailrec`, `@pure`, `@ghost`, `@export`, `@reads(...)`, `@writes(...)`, `@crossing(...)`, `@noinline`, `@inline`, `@cold`, `@disjoint(...)`, `@setup`, `@teardown`, `@setup_all` and `@teardown_all` on a free function, `@packed`, `@align(n)` and `@export("...")` on a struct, `@export("...")` on a module binding, `@section("...")` on a binding or a function, `@section("...")` and `@align(n)` on an `asm` block at the top of a file, `@no_<capability>`, `@requires`, `@link`, `@include` and `@tests` on a file, and `@assert` on nothing at all. Each was designed and added on its own evidence; there is no way to write one the compiler does not already know |
 | `@naked`, a function with no frame | code that must run before there is a stack — a reset entry, a vector table — is an [`asm` block at the top of a file](/reference/inline-assembly/), which is not a function and so has no frame to leave out |
 | bitfield syntax | there is nothing to write: inside `@packed` an `iN` field already occupies exactly N bits, so a five-bit register field is `u5` and needs no `: 5` beside it. The open integer family does the work C's declarator syntax was invented for |
 | `#define`, or any project-supplied symbol | the `#if` vocabulary is derived from the target and closed, which is what makes an unknown symbol an error rather than a false |

@@ -2617,7 +2617,7 @@ The difference is entirely in **who resolves them**:
 - `sysl test` on this project resolves them, exactly like an ordinary dependency;
 - `sysl build`, `sysl run`, `sysl build-c`, `sysl emit-llvm` and `sysl build-lib` do not — every
   build but `sysl test` drops the project's tests (each `@tests` file, and every `@test` function,
-  hook and `@test_only` declaration) after the parse and before it analyzes anything, so a test's
+  hook and `@test_only` declaration or import) after the parse and before it analyzes anything, so a test's
   import of one is never read and fetching the package would compile something the compilation
   cannot refer to;
 - **anything that depends on this package does not resolve them at all**, at any command. They are
@@ -2629,15 +2629,28 @@ installed before your package will build for them at all.
 
 **A dev dependency may only be imported from a `@tests` file, a `@test` function or a
 [`@test_only`](/reference/attributes/#test-only-one-declaration-of-scaffolding) declaration** (in its
-body, as a `@test` imports one), which is the same line the resolution is drawn along: those are what
-an ordinary build strips, so they are exactly the source a consumer never compiles. An ordinary module
-importing one is refused:
+body, as a `@test` imports one), **or by a top-level import marked `@test_only`**, which is the same
+line the resolution is drawn along: those are what an ordinary build strips, so they are exactly the
+source a consumer never compiles. A marked import is how a helper names a dev dependency's type in
+its signature:
+
+```text
+@test_only
+import sh.sysl.quickjs.{Engine}
+
+@test_only
+fixture() -> Engine = Engine.fresh()
+```
+
+`sysl test` gives it to the file's test code alone; every other build drops it unread, so the package
+is not resolved for them. A plain import of one in an ordinary module is refused:
 
 ```text
 error: 'sh.sysl.quickjs' comes from 'sh.sysl.quickjs', which this project declares in
 'dev_dependencies' — that is not fetched for anything depending on this project, so only a
-'@tests' file, a '@test' function or a '@test_only' declaration may import it. Move the import
-into the tests, or declare the package in 'dependencies' if the library itself needs it
+'@tests' file, a '@test' function or a '@test_only' declaration may import it. Mark the import
+'@test_only' if only the tests use it, or declare the package in 'dependencies' if the library
+itself needs it
 ```
 
 Without that check the mistake is invisible to the person making it: `sysl test` resolves the package,
