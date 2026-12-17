@@ -1,0 +1,166 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{write_text}
+import sysl.process.{Var, capture}
+
+// **A literal of the library's `s` or `f` with no holes is the plain literal** (`interp.sysl`'s
+// `interp_built`): no builder, no call to `whole`, nothing released, the text a NUL-terminated
+// constant like any `"…"`. Any other interpolator's `whole` is still called, whatever its text.
+
+// The LLVM text of a program, or what stopped it.
+private ihl_ir(root: string, text: string) -> string
+    val file = s"$root/main.sysl"
+
+    write_text(file, text).unwrap()
+    lbr_text(file, [])
+
+// What a program prints, or what stopped it.
+private ihl_ran(text: string) -> string
+    val file = lbr_program(text)
+    val said = lbr_run(file, [])
+
+    lbr_drop([file])
+    said
+
+// The program the IR cells read: a literal of each written form, handed on so it is not thrown away.
+private ihl_forms(a: string, b: string, c: string) -> string =
+    "use(x: string) = println(x)\n\nmain()\n" +
+    s"    use(${a})\n    use(${b})\n    use(${c})\n"
+
+// guards: a hole-less library literal lowers exactly as the plain one
+@test("ihl: s\"…\", f\"…\" and sysl.s\"…\" with no holes lower to exactly the plain literal's IR")
+ihl_lowers_as_the_plain_literal()
+    if !lbr_ready() then return
+
+    val root = lbr_temp("sysl-ihl-ir")
+    val written = ihl_ir(root, ihl_forms("s\"lit!\"", "f\"100% $$5\\t\"", "sysl.s\"x\""))
+    val plain = ihl_ir(root, ihl_forms("\"lit!\"", "\"100% $5\\t\"", "\"x\""))
+
+    lbr_drop([root])
+
+    assert(!written.contains("Interpolator.whole"), written)
+    assert(!written.contains("Interpolator.start("), written)
+    assert(written.contains("c\"lit!\\00\""), written)
+    assert_eq(written, plain)
+
+// The same at the other end of a call and in a field: the constant itself is what is handed on.
+@test("ihl: a hole-less literal returned from a function or stored in a field calls nothing")
+ihl_returned_and_stored()
+    if !lbr_ready() then return
+
+    val root = lbr_temp("sysl-ihl-ret")
+    val ir = ihl_ir(root, "struct H\n    t: string\n\nname() -> string = f\"named\"\n\n" +
+                          "main()\n    val h = H(s\"held\")\n    println(name(), h.t)\n")
+
+    lbr_drop([root])
+
+    assert(!ir.contains("Interpolator.whole"), ir)
+    assert(ir.contains("c\"named\\00\""), ir)
+    assert(ir.contains("c\"held\\00\""), ir)
+
+// Escapes, `$$`, a `%` with no hole before it (text: a specifier is read only after a hole, so `%%`
+// stays two), a block literal of each prefix, and a nested hole-less literal inside a holed one.
+@test("ihl: the text of a hole-less literal is decoded as it always was: escapes, $$, %, blocks, nesting")
+ihl_text_is_decoded()
+    if !lbr_ready() then return
+
+    val text = "main()\n" +
+        "    println(s\"a\\tb$$c\\\\d\")\n" +
+        "    println(f\"100% of $$5, 50%% off, %d\")\n" +
+        "    println(s\"\"\"\n        two\n          lines\n        \"\"\")\n" +
+        "    println(f\"\"\"\n        %s block\n        \"\"\".len)\n" +
+        "    val n = 7\n" +
+        "    println(s\"<${s\"in\"}${n}>\", f\"[${f\"x%\"}]\")\n" +
+        "    println(s\"\".len, f\"\" == \"\")\n"
+
+    assert_eq(ihl_ran(text),
+              "a\tb$c\\d\n100% of $5, 50%% off, %d\ntwo\n  lines\n\n9\n<in7> [x%]\n0 true\n")
+
+// The constant ends in a NUL a C caller may read to, as a plain literal's does.
+@test("ihl: a hole-less s or f literal is NUL-terminated for C")
+ihl_nul_terminated()
+    if !lbr_ready() then return
+
+    val text = "extern strlen(s: *const u8) -> usize\n\n" +
+        "main()\n    val a = s\"seven!!\"\n    val b = f\"four\"\n" +
+        "    println(strlen(&a.bytes[0]), strlen(&b.bytes[0]))\n"
+
+    assert_eq(ihl_ran(text), "7 4\n")
+
+// A user's interpolator: one overriding `whole`, one leaving it to the default (which starts a
+// builder), and a local named `s` that is one, hiding the library's -- each is called with no holes.
+private val IhlUser = """
+    struct Loud
+    end Loud
+
+    impl Interpolator for Loud
+        type Builder = Plain
+        start(self, bytes: usize, holes: usize) -> Plain = Plain("")
+        override whole(self, text: string) -> string = text + "!"
+
+    struct Plain
+        text: string
+
+    impl Building for Plain
+        type Output = string
+        literal(*self, text: string) = self.text = self.text + "<" + text + ">"
+        hole[T](*self, x: T) = ()
+        finish(*self) -> string = self.text
+
+    struct Quiet
+    end Quiet
+
+    impl Interpolator for Quiet
+        type Builder = Plain
+        start(self, bytes: usize, holes: usize) -> Plain = Plain("")
+
+    val loud = Loud()
+    val quiet = Quiet()
+    """
+
+@test("ihl: a user interpolator's whole is still called with no holes, its own or the default")
+ihl_user_whole_is_called()
+    if !lbr_ready() then return
+
+    val text = IhlUser + "\nmain()\n    println(loud\"hi\", quiet\"hi\")\n" +
+        "    val s = Loud()\n    println(s\"hid\")\n"
+
+    assert_eq(ihl_ran(text), "hi! <hi>\nhid!\n")
+
+// What the heap is asked for in all by a program making `make` `n` times and keeping each.
+private ihl_bytes(make: string) -> long
+    val root = lbr_temp("sysl-ihl-heap")
+    val file = s"$root/main.sysl"
+
+    write_text(file, "import sysl.buf.{Buf, buf}\n\nmain()\n    var kept: Buf[string] = buf()\n\n" +
+                     s"    for i in 0..<400\n        kept.push(${make})\n\n    println(kept.len())\n").unwrap()
+    force_alloc_counting(true)
+
+    val built = build_native_program(file, None, None, DefaultOptimization, Some(s"$root/built"))
+
+    force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            lbr_drop([root])
+            assert(false, failure_text(why))
+            return 0
+        Ok(_) -> ()
+
+    val said = capture(s"$root/built", [], "", [Var(alloc_bytes_variable(), "1")], true).unwrap()
+
+    lbr_drop([root])
+    assert(said.status.ok(), said.text)
+    alloc_bytes_reported(said.err.unwrap_or(""))
+end ihl_bytes
+
+// Strict against the plain literal: the only storage either program asks for is the `Buf`'s.
+@test("ihl: a hole-less s or f literal asks the heap for exactly what the plain literal does")
+ihl_allocates_as_the_plain_literal()
+    if !lbr_ready() then return
+
+    val plain = ihl_bytes("\"lit!\"")
+
+    assert_eq(ihl_bytes("s\"lit!\""), plain)
+    assert_eq(ihl_bytes("f\"lit!\""), plain)
