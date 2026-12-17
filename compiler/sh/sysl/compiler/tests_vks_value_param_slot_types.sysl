@@ -1,0 +1,307 @@
+module sh.sysl.compiler
+@tests
+
+// A **value parameter written bare where a value goes is exactly that place's type**
+// (`reference/generics.md § Written where a value goes, it has that place's type`): a type's value
+// argument, a trait's, an array's length. `impl[const N: int] Show for Ring[bool, N]` over
+// `struct Ring[T, const N: usize]` is refused at the block, naming the parameter, its type, the slot
+// and the slot's type, with no widening either way (`int` to `usize`, `usize` to `u8`).
+//
+// The axes: the kind of block (a trait's partial subject, a trait's whole-type subject, an inherent
+// partial one, an inherent whole-type one -- whose subject is never read as a type), the slot (a
+// type's value argument, a trait's, an array's length in a subject, in a signature, in a field), the
+// declaration (an `impl`, a generic function, a struct's field), and where the type is (one file, a
+// `.syslib` through `--lib`). Beside each refusal its control: the matching type is accepted and runs,
+// for `usize`, `u8`, `bool`, `int` and a simple enum, and a constant of another integer type in the
+// slot is still a value checked by its value. A call's explicit value argument (`rep[N]()`) is not a
+// type's slot and is not asked (`tests_cte_body_const.sysl`).
+
+private val vks_types: string = raw"""
+    struct Ring[T, const N: usize]
+        items: [N]T
+
+    struct W[T]
+        x: T
+
+    trait Show
+        show(self) -> string
+
+    """
+
+private vks_said(n: string, declared: string, slot: string, ty: string) -> string =
+    s"the value parameter '$n' is '$declared', but it stands at $slot, which is '$ty' — a value " +
+    s"parameter is exactly the type of the slot it stands at, with no widening, so this one is " +
+    s"declared 'const $n: $ty'"
+
+// -- impl blocks ----------------------------------------------------------------------------------------
+
+@test("a trait's block picking some instances refuses an int parameter at a usize argument")
+vks_trait_partial()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(vks_types + raw"""
+        impl[const N: int] Show for Ring[bool, N]
+            show(self) -> string = s"ring $N"
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+        println(r.show())
+        """), [vks_said("N", "int", "'N' of 'Ring'", "usize")])
+
+@test("a trait's block for the whole type refuses it once")
+vks_trait_whole()
+    if !azb_ready() then return
+
+    val said = azb_refusal(azb_main(vks_types + raw"""
+        impl[T, const N: int] Show for Ring[T, N]
+            show(self) -> string = s"ring $N"
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+        println(r.show())
+        """))
+    assert_eq(said.count_of(vks_said("N", "int", "'N' of 'Ring'", "usize")), 1)
+
+@test("an inherent block refuses it, picking some instances or covering the whole type")
+vks_inherent()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(vks_types + raw"""
+        impl[const N: u8] Ring[bool, N]
+            count(self) -> int = 1
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+        println(r.count())
+        """), [vks_said("N", "byte", "'N' of 'Ring'", "usize")])
+
+    azb_refused(azb_main(vks_types + raw"""
+        impl[T, const N: int] Ring[T, N]
+            size(self) -> int = 1
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+        println(r.size())
+        """), [vks_said("N", "int", "'N' of 'Ring'", "usize")])
+
+@test("a wider parameter at a narrower slot is refused as well: usize at u8")
+vks_no_narrowing()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        struct Tag[const K: u8]
+            x: int
+
+        impl[const K: usize] Tag[K]
+            k(self) -> usize = K
+
+        println(Tag[2](1).k())
+        """), [vks_said("K", "usize", "'K' of 'Tag'", "byte")])
+
+@test("a trait's own value argument is a slot too")
+vks_trait_argument()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(raw"""
+        trait Bytes[const W: usize]
+            width(self) -> usize
+
+        struct Small[const M: u8]
+            x: int
+
+        impl[const M: u8] Bytes[M] for Small[M]
+            width(self) -> usize = 1
+
+        println(Small[3](1).width())
+        """), [vks_said("M", "byte", "'W' of 'Bytes'", "usize")])
+
+// -- an array's length ------------------------------------------------------------------------------------
+
+@test("an array's length is a usize: in a subject, a signature and a field")
+vks_array_length()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(vks_types + raw"""
+        impl[const N: int, T] Show for W[[N]T]
+            show(self) -> string = s"array of $N"
+
+        println(W([true, false]).show())
+        """), [vks_said("N", "int", "an array's length", "usize")])
+
+    azb_refused(azb_main(vks_types + raw"""
+        impl[const N: int] W[[N]bool]
+            first(self) -> bool = self.x[0]
+
+        println(W([true, false]).first())
+        """), [vks_said("N", "int", "an array's length", "usize")])
+
+    azb_refused(azb_main(raw"""
+        total[const N: int](xs: [N]int) -> int = 0
+
+        println(total([1, 2]))
+        """), [vks_said("N", "int", "an array's length", "usize")])
+
+    azb_refused(azb_main(raw"""
+        struct Buf8[const N: u16]
+            bytes: [N]u8
+
+        println(Buf8[2]([1, 2]).bytes.len)
+        """), [vks_said("N", "ushort", "an array's length", "usize")])
+
+// -- outside a block: a generic function, a field -----------------------------------------------------------
+
+@test("a generic function's parameter and a struct's field are held to the same rule")
+vks_function_and_field()
+    if !azb_ready() then return
+
+    azb_refused(azb_main(vks_types + raw"""
+        g[const N: int](r: Ring[bool, N]) -> int = 2
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+        println(g(r))
+        """), [vks_said("N", "int", "'N' of 'Ring'", "usize")])
+
+    azb_refused(azb_main(vks_types + raw"""
+        struct Holder[const N: int]
+            r: Ring[bool, N]
+
+        println(1)
+        """), [vks_said("N", "int", "'N' of 'Ring'", "usize")])
+
+// -- the controls ----------------------------------------------------------------------------------------
+
+@test("the matching type is accepted and runs: usize, u8, bool, int and an enum, every kind of block")
+vks_matching_types_run()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(vks_types + raw"""
+        trait Bytes[const W: u8]
+            width(self) -> u8
+
+        struct Small[const M: u8]
+            x: int
+
+        struct Flag[const B: bool]
+            x: int
+
+        struct Off[const K: int]
+            x: int
+
+        enum Level
+            Low
+            High
+
+        struct Lv[const L: Level]
+            x: int
+
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string = s"bools $N"
+
+        impl[T, const N: usize] Ring[T, N]
+            size(self) -> usize = N
+
+        impl[const N: usize, T] Show for W[[N]T]
+            show(self) -> string = s"array of $N"
+
+        impl[const M: u8] Bytes[M] for Small[M]
+            width(self) -> u8 = M
+
+        impl[const B: bool] Flag[B]
+            on(self) -> bool = B
+
+        impl[const K: int] Off[K]
+            at(self) -> int = K
+
+        impl[const L: Level] Lv[L]
+            high(self) -> bool = L == High
+
+        g[const N: usize](r: Ring[bool, N]) -> usize = N
+
+        val r: Ring[bool, 3] = Ring([true, false, true])
+
+        println(r.show(), r.size(), W([1, 2]).show(), Small[7](1).width(), Flag[true](1).on(),
+                Off[-2](1).at(), Lv[High](1).high(), g(r))
+        """), "bools 3 3 array of 2 7 true -2 true 3\n")
+
+@test("a constant of another integer type in the slot is a value, checked by its value")
+vks_constant_in_the_slot()
+    if !azb_ready() then return
+
+    azb_prints(azb_main(vks_types + raw"""
+        const L: int = 2
+        const S: u8 = 3
+
+        val a: Ring[bool, L] = Ring([true, false])
+        val b = Ring[int, S + 1]([0; 4])
+
+        println(a.items.len, b.items.len)
+        """), "2 4\n")
+
+// -- a library ----------------------------------------------------------------------------------------------
+
+@test("a type from a .syslib: a program's block at the wrong type is refused, and a library's own too")
+vks_library()
+    if !azb_ready() then return
+
+    val lib = lbr_tree(lbr_one("rings/rings.sysl", raw"""
+        module rings
+
+        struct Ring[T, const N: usize]
+            items: [N]T
+        """))
+
+    val built = lbr_cli(["sysl", "build-lib", lib])
+
+    assert_eq(built.0, Fine, built.1)
+
+    val wrong = lbr_program(raw"""
+        import rings.*
+
+        trait Show
+            show(self) -> string
+
+        impl[const N: int] Show for Ring[bool, N]
+            show(self) -> string = "ring"
+
+        trait Size
+            size(self) -> int
+
+        impl[T, const N: u16] Size for Ring[T, N]
+            size(self) -> int = 1
+
+        val r: Ring[bool, 2] = Ring([true, false])
+        println(r.show(), r.size())
+        """)
+    val said = lbr_run(wrong, [lib])
+
+    for part in [vks_said("N", "int", "'N' of 'Ring'", "usize"),
+                 vks_said("N", "ushort", "'N' of 'Ring'", "usize")]
+        assert(said.contains(part), said)
+
+    val right = lbr_program(raw"""
+        import rings.*
+
+        trait Show
+            show(self) -> string
+
+        impl[const N: usize] Show for Ring[bool, N]
+            show(self) -> string = s"ring $N"
+
+        val r: Ring[bool, 2] = Ring([true, false])
+        println(r.show())
+        """)
+
+    assert_eq(lbr_run(right, [lib]), "ring 2\n")
+
+    val bad = lbr_tree(lbr_one("bad/bad.sysl", raw"""
+        module bad
+
+        struct Ring[T, const N: usize]
+            items: [N]T
+
+        impl[const N: int] Ring[bool, N]
+            count(self) -> int = 0
+        """))
+    val refused = lbr_cli(["sysl", "build-lib", bad])
+
+    assert(refused.0 != Fine, refused.1)
+    assert(refused.1.contains(vks_said("N", "int", "'N' of 'Ring'", "usize")), refused.1)
+
+    lbr_drop([lib, bad, wrong, right])
+end vks_library

@@ -2323,6 +2323,30 @@ parameter such as `[T: Ord]`, and only name resolution could tell them apart, by
 name after the colon is a trait or a type. A misspelled trait name that happened to name a type
 would then silently change the kind of parameter.
 
+### Written where a value goes, it has that place's type
+
+A value parameter written bare as a type's value argument, or as an array's length, **is** that
+argument, so it is declared with exactly the type the place declares: a `usize` for `Ring`'s `N`
+below, and a `usize` for any array's length. There is no widening between the two, not even from
+`int` to `usize`, since an `int` parameter would let the place be handed a value it cannot hold.
+The rule is the same in an `impl` block's subject, whether it covers the whole type or picks some
+instances of it, and in a generic function's signature:
+
+```sysl
+struct Ring[T, const N: usize]
+    items: [N]T
+
+impl[const N: int] Ring[bool, N]
+    count(self) -> int = 0
+```
+
+```error
+the value parameter 'N' is 'int', but it stands at 'N' of 'Ring', which is 'usize'
+```
+
+A constant or an expression in that place is a value of its own, and is checked by its value:
+`Ring[int, 3]` and `Ring[int, L + 1]` over a `const L: int` both stand.
+
 ### Which values
 
 **Integers, `bool`, `char`, `string`, and a simple enum's variants.** A value parameter puts a value

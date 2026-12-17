@@ -707,6 +707,8 @@ private resolve_array(a: &Analysis, scope: Scope, span: Span, length: Option[Exp
 
     if length_is_type_param(a, scope, span, written, subst) then return Unknown
 
+    if length_param_mistyped(a, scope, written, subst) then return Unknown
+
     val e = resolve_qualified(a, scope, elem, subst)
 
     // The rule the declaration asks of a written length, asked again of the substitution -- which is
@@ -1783,6 +1785,8 @@ private value_arg(a: &Analysis, scope: Scope, span: Span, arg: TypeRef, ty: Type
     // A count argument is one of two words, or a count parameter in reach handed on.
     if is_count_kind(ty) then return count_argument(a, scope, span, e, ty, subst, subject)
 
+    if value_param_mistyped(a, scope, e, ty, subst, what, subject) then return None
+
     // A variant is read against the enum the parameter names before anything is folded: a bare
     // `High` is that enum's, whatever else the name might mean.
     val tag = variant_tag(a, scope, e, ty)
@@ -1896,6 +1900,90 @@ private value_arg(a: &Analysis, scope: Scope, span: Span, arg: TypeRef, ty: Type
     a.fault(scope, span, "a value argument must be a constant — a literal, or a 'const' naming one")
     None
 end value_arg
+
+// **A value parameter standing bare at a value argument is exactly the type that argument declares**
+// -- `impl[const N: int] Show for Ring[bool, N]` over `struct Ring[T, const N: usize]` is refused,
+// as is a generic function's `fn f[const N: int](r: Ring[bool, N])`. There is no widening: the
+// parameter IS the argument, so the two can only be one type, and an `int` that agreed with a `usize`
+// slot would carry values (a negative) the slot cannot hold. A constant or an expression over a
+// parameter is a value argument of its own, checked by its value (`value_arg_reading`). Told once,
+// naming the parameter, its type, the slot and the slot's type.
+private value_param_mistyped(a: &Analysis, scope: Scope, e: Expr, ty: Type, subst: Buf[Binding],
+                             what: string, subject: string) -> bool
+    val n = *e.kind match
+        Ident(n) -> n
+        _ -> return false
+
+    val declared = bound_type(subst, n) match
+        Some(ConstArg(_, t, true, _)) -> *t
+        _ -> return false
+
+    refuse_value_param_slot(a, scope, e.span, n, declared, if subject.is_empty() then what else subject, ty)
+end value_param_mistyped
+
+// **The one refusal of a value parameter at a slot of another type** -- a value argument, an array's
+// length, a whole-type block's argument (`hoist_impl.sysl`'s `impl_args`) -- told once at the
+// parameter's spelling, so two readings of one subject say it once. Whether it was refused; a slot
+// or a parameter whose type is not a value kind (one a type parameter gives) is not asked.
+refuse_value_param_slot(a: &Analysis, scope: Scope, at: Span, n: string, declared: Type, slot: string,
+                        ty: Type) -> bool
+    if !value_arg_kind_known(declared) || !value_arg_kind_known(ty) || !disagree(declared, ty) then
+        return false
+
+    val message = s"the value parameter '$n' is '${type_show(declared)}', but it stands at $slot, " +
+                  s"which is '${type_show(ty)}' — a value parameter is exactly the type of the slot it " +
+                  s"stands at, with no widening, so this one is declared 'const $n: ${type_show(ty)}'"
+
+    if !a.said_around(scope, at, message) then a.fault(scope, at, message)
+
+    true
+end refuse_value_param_slot
+
+// A **whole-type block's** value parameters, each at the argument of the type's it is written at --
+// `impl[T, const N: u8] Ring[T, N]` -- held to `refuse_value_param_slot`. Such a subject is never
+// read as a type (the block covers every instance), so its arguments are asked here, from the two
+// declarations. `names` is the block's own parameter at each argument, in order. The block's
+// parameter types are read in a trial: one a type parameter gives has no value kind and is not asked.
+check_block_value_slots(a: &Analysis, scope: Scope, key: string, names: Buf[string],
+                        arg_refs: Buf[TypeRef], own: Buf[TypeBinding])
+    val pair = declared_values(a, key)
+
+    if pair.0.is_empty() || own.is_empty() then return
+
+    val home = a.tables.types.get(key).unwrap().scope
+
+    for i in 0..<names.len()
+        if i >= pair.0.len() || i >= arg_refs.len() then return
+
+        val slot = binding_named(pair.1, pair.0[i])
+        val mine = binding_named(own, names[i])
+
+        if slot.is_none() || mine.is_none() then continue
+
+        val mark = a.complaints()
+        val declared = resolve_type(a, scope, mine.unwrap(), no_bindings())
+        val ty = resolve_type(a, home, slot.unwrap(), no_bindings())
+
+        a.restore_complaints(mark)
+        refuse_value_param_slot(a, scope, arg_refs[i].span, names[i], declared,
+                                s"'${pair.0[i]}' of '${generic_type_name(a, key)}'", ty)
+    end for
+end check_block_value_slots
+
+// Whether an array's length is a value parameter standing bare that is not a `usize`, told as
+// `value_param_mistyped` tells a value argument: `[N]T` under `const N: int` is refused.
+private length_param_mistyped(a: &Analysis, scope: Scope, len: Expr, subst: Buf[Binding]) -> bool
+    val n = *len.kind match
+        Ident(n) -> n
+        _ -> return false
+
+    val declared = bound_type(subst, n) match
+        Some(ConstArg(_, t, true, _)) -> *t
+        _ -> return false
+
+    refuse_value_param_slot(a, scope, len.span, n, declared, "an array's length",
+                            usize_type(int(a.tables.target.pointer_bits())))
+end length_param_mistyped
 
 // A value argument read once, as an ordinary expression, at the type its parameter declared -- in a
 // trial, so nothing it registers or says outlives the question. It answers the first complaint the
