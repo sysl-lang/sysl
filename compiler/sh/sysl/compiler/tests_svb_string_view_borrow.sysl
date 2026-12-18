@@ -1,0 +1,161 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A string a call answers over bytes a `@views(self)` member lent (`reference/memory.md § A view
+// borrowed from its receiver`). A string is a view too: `str_view` makes one over a slice's bytes,
+// and `trim` or a slice of a string answers part of the one it was given. Over memory a C library
+// owns, such a string keeps nothing alive, so it is borrowed from the receiver exactly as the bytes
+// were -- refused where it would outlive it. A string the call makes afresh (a copy, a rendering, a
+// concatenation, a conversion) borrows nothing and is not held to it.
+
+private svb_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end svb_ready
+
+private svb_root(text: string) -> string
+    val root = make_temp_dir("sysl-string-view-borrow").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+
+// What a program printed, or what the compiler said instead.
+private svb_ran(text: string) -> string
+    val root = svb_root(text)
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text + out.err.unwrap_or("")
+end svb_ran
+
+// What analysing a program said, all of it.
+private svb_said(text: string) -> string
+    val root = svb_root(text)
+
+    val out = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+
+private svb_refused(text: string, part: string)
+    val out = svb_said(text)
+
+    assert(out.contains(part), s"expected '$part' in: $out")
+
+// An object that owns C memory, frees it when its last count goes, and lends its bytes both as a
+// writable view and as a string made over them in place.
+private svb_owner() -> string =
+    "import sysl.text.{from_utf8, from_utf8_unchecked, str_view}\n\n" +
+    "extern \"malloc\" c_malloc(n: usize) -> *u8\nextern \"free\" c_free(p: *u8)\n\n" +
+    "struct Owner\n    p: *u8\n    n: usize\n\n" +
+    "    @views(self)\n    bytes(&self) -> []u8 = self.p[0..<self.n]\n\n" +
+    "    @views(self)\n    text(&self) -> string = str_view(self.p[0..<self.n])\n\n" +
+    "impl Drop for Owner\n    drop(self)\n        println(\"freed\")\n        c_free(self.p)\n\n" +
+    "open(n: usize) -> &Owner\n    val p = c_malloc(n)\n\n    for i in 0..<n do p[i] = u8(65 + i)\n\n" +
+    "    Owner(p, n)\n\n"
+
+private svb_leak(body: string) -> string =
+    svb_owner() + s"leak() -> string\n$body\nprintln(leak())\n"
+
+@test("a string made in place over a borrowed view and returned from the owner's function is refused")
+svb_str_view_return_refused()
+    if !svb_ready() then return
+
+    svb_refused(svb_leak("    val o = open(3)\n    str_view(o.bytes())\n"), "this returns a view borrowed from 'o'")
+    svb_refused(svb_leak("    val o = open(3)\n    val v = o.bytes()\n\n    return str_view(v)\n"),
+                "this returns a view borrowed from 'o'")
+
+@test("a function of the program's that answers its argument as a string carries the borrow through")
+svb_wrapper_refused()
+    if !svb_ready() then return
+
+    svb_refused(svb_owner() + "as_text(b: []u8) -> string = str_view(b)\n\n" +
+                "leak() -> string\n    val o = open(3)\n    val v = o.bytes()\n\n    as_text(v)\n\nprintln(leak())\n",
+                "this returns a view borrowed from 'o'")
+
+    svb_refused(svb_owner() + "tail(s: string) -> string = s[1..<s.len]\n\n" +
+                "leak() -> string\n    val o = open(3)\n    tail(o.text())\n\nprintln(leak())\n",
+                "this returns a view borrowed from 'o'")
+
+@test("a library member answering part of a borrowed string is borrowed from the same receiver")
+svb_trim_refused()
+    if !svb_ready() then return
+
+    svb_refused(svb_leak("    val o = open(3)\n    o.text().trim()\n"), "this returns a view borrowed from 'o'")
+
+@test("a string made in place over a borrowed view is refused stored where it outlives the receiver")
+svb_store_refused()
+    if !svb_ready() then return
+
+    svb_refused(svb_owner() + "struct Holder\n    s: string\n\n" +
+                "keep(h: &Holder)\n    val o = open(3)\n    h.s = str_view(o.bytes())\n\n" +
+                "val h: &Holder = Holder(\"\")\nkeep(h)\nprintln(h.s)\n",
+                "this stores a view borrowed from 'o'")
+
+@test("a string a closure makes over a borrowed view is taken to hold it")
+svb_closure_refused()
+    if !svb_ready() then return
+
+    svb_refused(svb_leak("    val o = open(3)\n    val f = (b: []u8) -> str_view(b)\n\n    f(o.bytes())\n"),
+                "this returns a view borrowed from 'o'")
+
+@test("a string made afresh from borrowed bytes is accepted returned, and reads what the bytes held")
+svb_fresh_accepted()
+    if !svb_ready() then return
+
+    val out = svb_ran(svb_owner() +
+                      "copied() -> string\n    val o = open(4)\n    from_utf8_unchecked(o.bytes())\n\n" +
+                      "checked() -> string\n    val o = open(4)\n    from_utf8(o.bytes()).unwrap()\n\n" +
+                      "rendered() -> string\n    val o = open(4)\n    s\"${o.text()}!\"\n\n" +
+                      "alone() -> string\n    val o = open(4)\n    s\"${o.text()}\"\n\n" +
+                      "joined() -> string\n    val o = open(4)\n    o.text() + \"?\"\n\n" +
+                      "counted() -> string\n    val o = open(4)\n    o.text().len.to_string()\n\n" +
+                      "lowered() -> string\n    val o = open(4)\n    o.text().to_lower()\n\n" +
+                      "println(copied(), checked(), rendered(), alone(), joined(), counted(), lowered())\n")
+
+    assert_eq(out, "freed\nfreed\nfreed\nfreed\nfreed\nfreed\nfreed\nABCD ABCD ABCD! ABCD ABCD? 4 abcd\n")
+
+@test("a callee answering a string that is not made of its argument borrows nothing from it")
+svb_unrelated_answer_accepted()
+    if !svb_ready() then return
+
+    val out = svb_ran(svb_owner() +
+                      "label(b: []u8) -> string = if b.len > 2 then \"long\" else \"short\"\n\n" +
+                      "named() -> string\n    val o = open(3)\n    label(o.bytes())\n\n" +
+                      "println(named())\n")
+
+    assert_eq(out, "freed\nlong\n")
+
+@test("a string made in place over a borrowed view is read while its receiver lives")
+svb_use_while_alive()
+    if !svb_ready() then return
+
+    val out = svb_ran(svb_owner() +
+                      "run()\n    val o = open(3)\n    val s = str_view(o.bytes())\n\n" +
+                      "    println(s, o.text().trim(), s.len)\n\nrun()\nprintln(\"after\")\n")
+
+    assert_eq(out, "ABC ABC 3\nfreed\nafter\n")
