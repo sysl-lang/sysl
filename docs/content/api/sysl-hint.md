@@ -40,7 +40,7 @@ and it orders nothing between threads.
 ### `prefetch`
 
 ```sysl
-prefetch[T](p: *T, access: Access = Read, locality: Locality = High)
+prefetch[T](p: *const T, access: Access = Read, locality: Locality = High)
 ```
 
 Asks the machine to start bringing the memory at `p` into its cache, so that a read or write of

@@ -831,6 +831,24 @@ panic: align_up: the alignment must be a power of two (main.sysl:5)
 
 The panic names the caller's line, not the library's.
 
+**Both take a pointer to read-only data too.** `as_ptr` answers a `*const T`, and `is_aligned` takes
+one (a `*T` converts to it). `align_up` is an overload pair: a `*T` is answered as a `*T`, and a
+`*const T` as a `*const T`, so the answer never gains write access the argument lacked.
+
+```sysl
+import sysl.slices.{align_up, as_ptr, is_aligned}
+
+val xs: [4]u64 = [1, 2, 3, 4]
+val p: *const u64 = as_ptr(xs[..])
+val q: *const u64 = align_up(p, alignof(u64))
+
+println(is_aligned(p, alignof(u64)), is_aligned(q, 8))
+```
+
+```output
+true true
+```
+
 ### Aligning an offset
 
 The same two take an integer of any width, for an offset rather than an address — a field's place in
