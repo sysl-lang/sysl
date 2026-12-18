@@ -157,6 +157,73 @@ lvr_own_function_beside_wildcard_variant()
                        ("main.sysl", "import m.*\n\nSpin(n: int) -> int = n + 9\n\n" +
                                      "val o: Op = Halt\n\nprintln(Spin(1), o == Op.Halt)\n")]), "10 true\n")
 
+// A wildcard's `enum Expr` with a variant `Arith(n: int)`, beside a program that declares `own` and
+// then runs `body`; `val_of` reads a value of the enum back as a number.
+private lvr_beside(own: string, body: string) -> string =
+    xvr_ran([("m/m.sysl", "module m\n\nenum Expr\n    Arith(n: int)\n    Lit\n"),
+             ("main.sysl", "import m.*\n\n" + own + "\n\nval_of(e: Expr) -> int = e match\n" +
+                           "    Arith(n) -> n\n    Lit -> 0\n\n" + body)])
+
+private lvr_const_arith() -> string = "private const Arith: string = \"x\""
+
+// Nearer storage keeps a bare call, but where the position asks for the variant's enum the call is
+// the variant -- at an annotated binding, inside a payload the position types, at a declared return
+// and at a parameter.
+@test("beside nearer storage, an annotated binding's call constructs the variant")
+lvr_enum_asked_at_binding()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(), "val e: Expr = Arith(3)\n\nprintln(val_of(e), Arith + \"!\")\n"),
+              "3 x!\n")
+
+@test("beside nearer storage, a call inside Some or Err at the enum constructs the variant")
+lvr_enum_asked_in_payload()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(),
+                         "val o: Option[Expr] = Some(Arith(4))\nval r: Result[int, Expr] = Err(Arith(5))\n\n" +
+                         "val got = r match\n    Err(e) -> val_of(e)\n    Ok(n) -> n\n\n" +
+                         "println(val_of(o.unwrap()), got)\n"),
+              "4 5\n")
+
+@test("beside nearer storage, a call at a declared return of the enum constructs the variant")
+lvr_enum_asked_at_return()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(),
+                         "made(n: int) -> Expr = Arith(n * 2)\n\nfrom_block(n: int) -> Expr\n    return Arith(n + 1)\n\n" +
+                         "println(val_of(made(3)), val_of(from_block(6)))\n"),
+              "6 7\n")
+
+@test("beside nearer storage, a call at a parameter of the enum constructs the variant")
+lvr_enum_asked_at_argument()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(), "println(val_of(Arith(8)), Arith)\n"), "8 x\n")
+
+// The same wildcard enum beside a module `p` that declares `own` -- module storage, not a script's
+// top-level local, which would shadow every declaration -- and whose `go()` reads `Arith` three ways.
+private lvr_module_beside(own: string) -> string =
+    xvr_ran([("m/m.sysl", "module m\n\nenum Expr\n    Arith(n: int)\n    Lit\n"),
+             ("p/p.sysl", "module p\n\nimport m.*\n\n" + own + "\n\nval_of(e: Expr) -> int = e match\n" +
+                          "    Arith(n) -> n\n    Lit -> 0\n\ngo()\n    val e: Expr = Arith(2)\n\n" +
+                          "    println(val_of(e), Arith(2), val_of(Arith(9)))\n"),
+             ("main.sysl", "p.go()\n")])
+
+// The nearer kinds that are callable: each is called where no enum is asked for, and the variant is
+// constructed where one is.
+@test("beside a callable module value, the enum's position still picks the variant")
+lvr_enum_asked_beside_callable_value()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_module_beside("private val Arith: &Fn(int) -> int = x -> x * 100"), "2 200 9\n")
+
+@test("beside the module's own function, the enum's position still picks the variant")
+lvr_enum_asked_beside_own_function()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_module_beside("Arith(n: int) -> int = n + 1000"), "2 1002 9\n")
+
 // `reference/modules.md § Resolution` says an import answers before the library, and `offered_by`
 // treats the standard module's auto-import as one more wildcard -- so a wildcard's function and the
 // auto-import's variant are either the import's (this test) or two wildcards offering one name (an
