@@ -1832,8 +1832,10 @@ println(b.len, b[0])
 
 What a view is copied into — a sub-slice, a struct or `Option` around it, a closure capturing it, a
 name a pattern binds, a loop variable over a view of views — is borrowed from the same receiver; a
-value that cannot hold a view (`v.len`, `v[0]`, a rendered string, a `&sync T`) is borrowed from
-nothing. **A call handed the view answers with it only where its body does**: `encode(out.view_mut())`
+value that cannot hold a view (`v.len`, `v[0]`, a rendered or interpolated string, a `&sync T`) is
+borrowed from nothing. A block, an `if` branch or a `match` arm yields only its result and what its
+`break`s carry out: a name it binds from the view on the way there is not part of its value, so
+`f"not an image: $e"` holds nothing of what `e` was matched out of. **A call handed the view answers with it only where its body does**: `encode(out.view_mut())`
 answering a `Result[Buf[u8], string]` it built is borrowed from nothing, while `id(v) -> []u8 = v`
 hands the view straight back. A call through a function value or a trait object names no body, so
 its answer is taken to hold everything it was handed.

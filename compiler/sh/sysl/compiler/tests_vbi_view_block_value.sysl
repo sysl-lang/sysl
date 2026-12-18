@@ -1,0 +1,370 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.replace_all
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// What a value made inside a block, an `if` or a `match` arm holds of a borrowed view
+// (`view_borrow.sysl`'s `value_parts`, `reference/memory.md § A view borrowed from its receiver`).
+//
+// **A block yields its result and what its `break`s carry, never what its statements bind**, and an
+// interpolated `string` is rendered fresh, so it is borrowed from nothing whatever its holes held. The
+// sdl3 shape: `encode(rgb)` matching `image(rgb)`, whose `Ok` holds a view of `rgb`, and answering
+// `Err(f"not an image: $e")` from the other arm, was refused at `encode(out.view_mut())` because the
+// walk of the answer went down into the interpolation's statements, where the hole `e` is bound.
+//
+// Every acceptance runs; every refusal is a real escape -- the error's own payload, a view in the
+// `Ok`, a struct holding it, a block, an arm or a `break` yielding it -- and still names the buffer.
+//
+// Cells left out: a `loop` whose `break` carries a fresh string still walks its whole body (a loop is
+// not read as a block here), which errs on the side of a refusal; a non-`string` interpolation is
+// walked whole, since its builder may keep the holes it was handed.
+
+private vbi_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end vbi_ready
+
+// The reduced sdl3 shape: an image whose `Ok` holds a view of its argument, an error that renders,
+// and `shot(n)` handing `encode` a view of a frame-local buffer of `n` bytes.
+private vbi_program(result: string, encode: string) -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    enum Fault
+        Bad(why: string)
+        Size(n: usize)
+
+    impl Display for Fault
+        display(self, out: *Writer, fmt: FormatSpec) = display_str("a fault", out, fmt)
+
+    struct Image
+        data: []u8
+
+    struct Report
+        text: string
+        n: usize
+
+    enum Lent
+        Held(why: []u8)
+
+    image(data: []u8) -> Result[Image, Fault]
+        if data.len == 0 then return Err(Size(0))
+
+        Ok(Image(data))
+
+    lent_image(data: []u8) -> Result[Image, Lent]
+        if data.len < 2 then return Err(Held(data))
+
+        Ok(Image(data))
+
+    copied(v: []u8) -> Buf[u8]
+        var b: Buf[u8] = buf()
+
+        b.extend(v)
+        b
+
+    """ + encode + replace_all(raw"""
+
+    shot(n: usize) -> RESULT
+        var out: Buf[u8] = buf()
+
+        for i in 0..<n do out.push(u8(i + 7))
+        encode(out.view_mut())
+
+    println(shot(2).is_ok(), shot(0).is_ok())
+    """, "RESULT", result)
+
+private vbi_root(text: string) -> string
+    val root = make_temp_dir("sysl-view-block").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+
+// What a program printed, or what the compiler said instead.
+private vbi_ran(text: string) -> string
+    val root = vbi_root(text)
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text + out.err.unwrap_or("")
+end vbi_ran
+
+// What analysing a program said, all of it.
+private vbi_said(text: string) -> string
+    val root = vbi_root(text)
+
+    val out = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+
+private vbi_prints(result: string, encode: string, expected: string)
+    if !vbi_ready() then return
+
+    assert_eq(vbi_ran(vbi_program(result, encode)), expected)
+
+private vbi_refused(result: string, encode: string)
+    if !vbi_ready() then return
+
+    val out = vbi_said(vbi_program(result, encode))
+
+    assert(out.contains("this returns a view borrowed from 'out', and nothing keeps 'out' alive once " +
+                        "this function returns"), s"expected the escape refused, got: $out")
+
+// -- accepted: an owned value built from a borrowed one ----------------------------------------------
+
+@test("an interpolated error rendered from a matched error borrows nothing (the sdl3 shape)")
+vbi_interpolated_error_returned()
+    vbi_prints("Result[Buf[u8], string]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], string]
+            val im = image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Err(f"not an image: $e")
+
+            Ok(copied(im.data))
+        """, "true false\n")
+
+@test("an interpolated error as a match arm's result, and one beside a hole of the view's length")
+vbi_interpolated_error_as_arm()
+    vbi_prints("Result[Buf[u8], string]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], string] = image(rgb) match
+            Ok(i) -> Ok(copied(i.data))
+            Err(e) -> Err(f"not an image of ${rgb.len}: $e")
+        """, "true false\n")
+
+@test("a match arm that binds the view on the way yields a fresh string, which borrows nothing")
+vbi_arm_statements_bind_view()
+    vbi_prints("Result[Buf[u8], string]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], string]
+            val msg = image(rgb) match
+                Ok(i) ->
+                    val d = i.data
+
+                    if d.len > 1 then "long" else "short"
+                Err(_) -> "bad"
+
+            if msg == "long" then Ok(copied(rgb)) else Err(msg)
+        """, "true false\n")
+
+@test("an if branch that binds a view on the way yields an interpolation, which borrows nothing")
+vbi_if_statements_bind_view()
+    vbi_prints("Result[Buf[u8], string]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], string]
+            val msg = if rgb.len > 1
+                val head = rgb[0..<1]
+
+                f"first ${head[0]}"
+            else
+                "short"
+
+            if rgb.len > 1 then Ok(copied(rgb)) else Err(msg)
+        """, "true false\n")
+
+@test("a struct of owned fields built from an interpolated error borrows nothing")
+vbi_struct_of_owned_fields()
+    vbi_prints("Result[Report, string]", raw"""
+        encode(rgb: []u8) -> Result[Report, string]
+            val im = image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Ok(Report(f"bad: $e", 0))
+
+            Ok(Report(f"${im.data.len} bytes", im.data.len))
+        """, "true true\n")
+
+@test("to_string, concatenation and a Buf copied with extend borrow nothing, as they did before")
+vbi_other_owned_copies()
+    vbi_prints("Result[Buf[u8], string]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], string]
+            val im = image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Err("not an image: " + e.to_string())
+
+            var b: Buf[u8] = buf()
+
+            b.extend(im.data)
+            Ok(b)
+        """, "true false\n")
+
+    vbi_prints("Result[Buf[u8], string]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], string]
+            val im = image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Err(e.to_string())
+
+            Ok(copied(im.data))
+        """, "true false\n")
+
+// The same reading where the view is lent in the function that returns: `out.view_mut()` bound to a
+// local, then an `if` and a `match` that bind parts of it on the way to a fresh string.
+private vbi_local(tail: string) -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    said(n: usize) -> string
+        var out: Buf[u8] = buf()
+
+        for i in 0..<n do out.push(u8(i + 7))
+
+        val v = out.view_mut()
+
+    """ + tail + raw"""
+
+    println(said(2), said(0))
+    """
+
+@test("a local view's if and match arms that bind it on the way yield strings that borrow nothing")
+vbi_local_view_arms()
+    if !vbi_ready() then return
+
+    assert_eq(vbi_ran(vbi_local(raw"""
+            val msg = if v.len > 1
+                val x = v[0..<1]
+
+                f"long ${x[0]}"
+            else
+                "short"
+
+            val tag = v.len match
+                0 ->
+                    val w = v
+
+                    "none"
+                _ -> "some"
+
+            msg + " " + tag
+        """)), "long 7 some short none\n")
+
+@test("a local view's if branch that yields it is still refused")
+vbi_local_view_arm_refused()
+    if !vbi_ready() then return
+
+    val out = vbi_said(raw"""
+        import sysl.buf.{Buf, buf}
+
+        kept(n: usize) -> []u8
+            var out: Buf[u8] = buf()
+
+            for i in 0..<n do out.push(u8(i + 7))
+
+            val v = out.view_mut()
+
+            val w = if v.len > 1
+                val x = v[0..<1]
+
+                x
+            else
+                v
+
+            w
+
+        println(kept(2).len)
+        """)
+
+    assert(out.contains("this returns a view borrowed from 'out'"), s"expected a refusal, got: $out")
+
+// -- refused: the view itself still escapes -----------------------------------------------------------
+
+@test("the error's own payload, holding the view, returned is still refused")
+vbi_payload_returned_refused()
+    vbi_refused("Result[Buf[u8], Lent]", raw"""
+        encode(rgb: []u8) -> Result[Buf[u8], Lent]
+            val im = lent_image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Err(e)
+
+            Ok(copied(im.data))
+        """)
+
+@test("a view returned in the Ok beside an interpolated error is still refused")
+vbi_view_in_ok_refused()
+    vbi_refused("Result[[]u8, string]", raw"""
+        encode(rgb: []u8) -> Result[[]u8, string]
+            val im = image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Err(f"not an image: $e")
+
+            Ok(im.data)
+        """)
+
+    vbi_refused("Result[[]u8, string]", raw"""
+        encode(rgb: []u8) -> Result[[]u8, string] = image(rgb) match
+            Ok(i) -> Ok(i.data)
+            Err(e) -> Err(f"not an image: $e")
+        """)
+
+@test("a struct holding the view returned beside an interpolated error is still refused")
+vbi_struct_holding_view_refused()
+    vbi_refused("Result[Image, string]", raw"""
+        encode(rgb: []u8) -> Result[Image, string]
+            val im = image(rgb) match
+                Ok(i) -> i
+                Err(e) -> return Err(f"not an image: $e")
+
+            Ok(im)
+        """)
+
+@test("a match arm or an if branch whose result is the view, bound on the way, is still refused")
+vbi_block_result_view_refused()
+    vbi_refused("Result[[]u8, string]", raw"""
+        encode(rgb: []u8) -> Result[[]u8, string]
+            val d = image(rgb) match
+                Ok(i) ->
+                    val inner = i.data
+
+                    inner
+                Err(_) -> return Err("bad")
+
+            Ok(d)
+        """)
+
+    vbi_refused("Result[[]u8, string]", raw"""
+        encode(rgb: []u8) -> Result[[]u8, string]
+            val d = if rgb.len > 1
+                val head = rgb[0..<1]
+
+                head
+            else
+                rgb
+
+            Ok(d)
+        """)
+
+@test("a view carried out of an if branch by a break is still refused")
+vbi_break_value_refused()
+    vbi_refused("Result[[]u8, string]", raw"""
+        encode(rgb: []u8) -> Result[[]u8, string]
+            var k = 0
+
+            val d = loop
+                val s = if k == 5
+                    val head = rgb[0..<1]
+
+                    break head
+                else
+                    "again"
+
+                k += s.len
+
+            Ok(d)
+        """)

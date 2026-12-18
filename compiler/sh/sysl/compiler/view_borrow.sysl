@@ -175,8 +175,46 @@ private fresh_string(e: TExpr) -> bool
         TCall(_, _, _, _) -> true
         TCallPtr(_, _, _, _) -> true
         TVCall(_, _, _, _, _) -> true
+        // An interpolated literal is a block of its builder's calls whose answer is `finish`'s.
+        TBlockExpr(b) -> b.interp.is_some()
         _ -> false
 end fresh_string
+
+// **What a block yields is its result and what its `break`s carry out**, and nothing its statements
+// bind or throw away: `{ val d = v[0..<2]; d.len.to_string() }` holds nothing of `v`. A name such a
+// statement binds is filed when it is bound, so a result that reads it is still followed. An `if`
+// yields one of its blocks and a `match` one of its arms; what they test is not their value, and a
+// name a pattern binds out of it is filed by the pattern (`note_pattern_borrow`). Any other node,
+// and an interpolated literal of another type than `string` -- whose builder may keep its holes --
+// answers nothing, and is walked whole.
+private value_parts(e: TExpr) -> Option[Buf[TExpr]]
+    var out: Buf[TExpr] = buf()
+
+    *e.kind match
+        TBlockExpr(b) ->
+            if b.interp.is_some() then return None
+
+            block_parts(b, &out)
+        TIf(_, then_block, else_block, _) ->
+            block_parts(then_block, &out)
+
+            if else_block is Some(eb) then block_parts(eb, &out)
+        TMatch(_, arms, _) ->
+            for arm in arms
+                block_parts(arm.body, &out)
+        _ -> return None
+
+    Some(out)
+end value_parts
+
+// A block's result, and every value a `break` among its statements carries, at any depth.
+private block_parts(b: TBlock, out: *Buf[TExpr])
+    if b.result is Some(r) then out.push(r)
+
+    walk_stmts(b.stmts, stmt_walk(false, s -> s match
+        TBreak(value, _) -> if value is Some(v) then out.push(v)
+        _ -> ()))
+end block_parts
 
 private struct RootSink
     roots: Buf[ViewRoot]
@@ -215,6 +253,15 @@ private visit_root(cx: &Analyzer, sink: &RootSink, x: TExpr)
         end if
 
     if !holds_borrow(texpr_type(x), 0) || fresh_string(x)
+        walk_texpr(x, expr_walk(false, y -> sink.pruned.add(span_key(y.span))))
+        return
+    end if
+
+    if value_parts(x) is Some(parts)
+        for part in parts
+            for r in view_roots(cx, part)
+                add_root(sink, r)
+
         walk_texpr(x, expr_walk(false, y -> sink.pruned.add(span_key(y.span))))
         return
     end if
@@ -445,6 +492,17 @@ private carry_visit(bt: &BodyTaint, sink: &CarrySink, x: TExpr)
     if sink.found || sink.pruned.has(span_key(x.span)) then return
 
     if !holds_borrow(texpr_type(x), 0) || fresh_string(x)
+        walk_texpr(x, expr_walk(false, y -> sink.pruned.add(span_key(y.span))))
+        return
+    end if
+
+    if value_parts(x) is Some(parts)
+        for part in parts
+            if carries(bt, part)
+                sink.found = true
+                return
+            end if
+
         walk_texpr(x, expr_walk(false, y -> sink.pruned.add(span_key(y.span))))
         return
     end if
