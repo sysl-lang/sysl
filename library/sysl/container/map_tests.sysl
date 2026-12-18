@@ -1320,3 +1320,225 @@ map_in_zeroed_storage_will_not_grow()
     val m: *Map[string, int] = ptr_cast(&raw[0])
 
     m.put("a", 1)
+
+// -- where a probe starts, the list's one scan, and what is let go ------------------------------------
+
+/** The slot a probe for `h` starts at in a table of `slots` slots: the hash's top bits. */
+private home_of(h: u64, slots: usize) -> usize
+    var bits = 0
+
+    while usize(1) << bits < slots do bits += 1
+
+    usize(h >> (64 - bits))
+
+@test("a dense run of integer keys lands almost every key at its own home")
+dense_keys_land_at_home()
+    val m: Map[u64, int] = map_with_capacity(1024)
+
+    for i in 0..<1024 do m.put(u64(i), i)
+
+    var displaced = 0
+
+    for i in 0..<m.cell.len
+        m.cell[i] match
+            Slot.Live(h, _, _) -> if home_of(h, m.cell.len) != i then displaced += 1
+            _ -> ()
+
+    // Placed at random, about a fifth of 1024 keys in 2048 slots would sit past their home; the
+    // golden-ratio spacing leaves a handful.
+    assert_eq(m.capacity(), 2048)
+    assert(displaced <= 10)
+
+@test("so do k-mer shaped keys, a sliding window of two-bit codes")
+kmer_keys_land_at_home()
+    val m: Map[u64, int] = map_with_capacity(4096)
+    var key: u64 = 0
+    var x: u64 = 12345
+
+    for i in 0..<20000
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        key = (key << 2 | x >> 62) & 0xfff
+        m.upsert(key, 0, _ + 1)
+
+    var displaced = 0
+
+    for i in 0..<m.cell.len
+        m.cell[i] match
+            Slot.Live(h, _, _) -> if home_of(h, m.cell.len) != i then displaced += 1
+            _ -> ()
+
+    assert(m.len() <= 4096)
+    assert_eq(displaced, 0)
+
+private var map_drops: int = 0
+
+struct MapDropped
+    n: int
+
+impl Drop for MapDropped
+    drop(self)
+        map_drops += 1
+
+/** A map of `n` values with a destructor, grown from a list through every table size, read back
+ * after every growth, a tenth removed and a tenth replaced -- answering how many values were made.
+ * The map dies at the return.
+ */
+private churn_dropped(n: int) -> int
+    val m: Map[int, &MapDropped] = map()
+    val before = map_drops
+
+    for i in 0..<n
+        m.put(i, MapDropped(i))
+
+        if i % 37 == 0
+            for j in 0..i do assert_eq(m.get(j).unwrap().n, j)
+
+    assert_eq(map_drops, before)
+
+    for i in 0..<n / 10 do assert(m.remove(i))
+
+    assert_eq(map_drops, before + n / 10)
+
+    for i in n / 10..<n / 5 do m.put(i, MapDropped(-i))
+
+    assert_eq(map_drops, before + n / 5)
+
+    for i in n / 10..<n do assert_eq(m.get(i).unwrap().n, if i < n / 5 then -i else i)
+
+    n + (n / 5 - n / 10)
+end churn_dropped
+
+@test("a value with a destructor is dropped once: never by growth, at its removal or replacement, the rest with the map")
+values_dropped_once()
+    for n in [5, 9, 100, 1000]
+        val before = map_drops
+        val made = churn_dropped(n)
+
+        assert_eq(map_drops - before, made)
+
+@test("an upsert drops the value it replaces and keeps what f answered, as a list and as a table")
+upsert_drops_the_replaced_value()
+    for n in [4, 9, 40]
+        val m: Map[int, &MapDropped] = map()
+
+        for i in 0..<n do m.put(i, MapDropped(i))
+
+        val before = map_drops
+
+        for i in 0..<n do m.upsert(i, MapDropped(0), old -> MapDropped(old.n + 100))
+
+        // each upsert lets go of the value it replaced and of the unused `init`
+        assert_eq(map_drops - before, 2 * n)
+
+        for i in 0..<n do assert_eq(m.get(i).unwrap().n, i + 100)
+
+@test("the ninth key upserted into a full list builds the table, counted once, every entry kept")
+upsert_ninth_key_builds_the_table()
+    val m: Map[int, int] = map()
+    val asked: Buf[int] = buf()
+
+    for i in 0..<8 do m.upsert(i, 10, v -> v + i)
+
+    assert_eq(m.capacity(), 8)
+
+    m.upsert(8, 10, v ->
+        asked.push(v)
+        v + 8)
+
+    assert_eq(asked.len(), 1)
+    assert(m.capacity() > 8)
+    assert_eq(m.len(), 9)
+
+    for i in 0..<9 do assert_eq(m.get(i), Some(10 + i))
+
+@test("an upsert of a key the list holds rewrites it in place, wherever in the list it sits")
+upsert_in_list_rewrites_in_place()
+    for at in 0..<8
+        val m: Map[int, int] = map()
+
+        for i in 0..<8 do m.put(i, i)
+
+        m.upsert(at, 0, _ + 100)
+
+        assert_eq(m.len(), 8)
+        assert_eq(m.capacity(), 8)
+
+        for i in 0..<8 do assert_eq(m.get(i), Some(if i == at then at + 100 else i))
+
+@test("a table at its load line grows for a new key upserted, and not for a key it holds")
+upsert_at_load_line_grows_only_for_a_new_key()
+    val m: Map[int, int] = map_with_capacity(9)
+
+    assert_eq(m.capacity(), 32)
+
+    for i in 0..<24 do m.upsert(i, 0, _ + 1)
+
+    assert_eq(m.capacity(), 32)
+
+    for i in 0..<24 do m.upsert(i, 0, _ + 1)
+
+    assert_eq(m.capacity(), 32)
+    assert_eq(m.get(23), Some(2))
+
+    m.upsert(24, 0, _ + 1)
+
+    assert_eq(m.capacity(), 64)
+
+    for i in 0..<25 do assert_eq(m.get(i), Some(if i < 24 then 2 else 1))
+
+/** Keys whose hash is all ones (the last slot's home) or zero (the first slot's), so their runs
+ * wrap off the end of the table and onto its start.
+ */
+struct Edge
+    n: int
+
+impl Eq for Edge
+    eq(self, rhs: Edge) -> bool = self.n == rhs.n
+
+impl Hash for Edge
+    hash(self) -> u64 = if self.n % 2 == 0 then 0xffffffffffffffff else 0
+
+@test("a run that wraps off the end of the table finds, removes, reinserts and upserts every key")
+run_wraps_the_table()
+    val m: Map[Edge, int] = map()
+
+    for i in 0..<12 do m.put(Edge(i), i)
+
+    assert(m.capacity() > 8)
+
+    for i in 0..<12 do assert_eq(m.get(Edge(i)), Some(i))
+
+    for i in [0, 3, 6] do assert(m.remove(Edge(i)))
+
+    assert_eq(m.len(), 9)
+
+    for i in 0..<12 do assert_eq(m.get(Edge(i)), if i == 0 || i == 3 || i == 6 then None else Some(i))
+
+    for i in [6, 0] do m.put(Edge(i), 100 + i)
+
+    m.upsert(Edge(3), 7, _ + 1)
+    m.upsert(Edge(11), 0, _ + 1000)
+
+    assert_eq(m.len(), 12)
+
+    for i in 0..<12
+        val want = if i == 0 || i == 6 then 100 + i else if i == 3 then 8 else if i == 11 then 1011 else i
+
+        assert_eq(m.get(Edge(i)), Some(want))
+end run_wraps_the_table
+
+@test("a map of zero-sized values keeps its keys through the list, growth, removal and upsert")
+zero_sized_values()
+    val m: Map[int, unit] = map()
+
+    for i in 0..<100 do m.put(i, ())
+
+    for i in 0..<50 do assert(m.remove(i * 2))
+
+    for i in 0..<120 do m.upsert(i, (), _ -> ())
+
+    assert_eq(m.len(), 120)
+
+    for i in 0..<120 do assert(m.has(i))
+
+    assert(!m.has(120))

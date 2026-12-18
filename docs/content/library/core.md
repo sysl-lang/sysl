@@ -1561,10 +1561,10 @@ for a struct mix its own fields:
 
 | mixer | for | what it is |
 |---|---|---|
-| `hash_u64` | every integer up to 64 bits | a folded 64×64→128-bit multiply |
+| `hash_u64` | every integer up to 64 bits | Fibonacci hashing's multiply: xor a constant, times the golden ratio |
 | `hash_u128` | every integer above 64 bits | the two halves mixed separately, then combined — except a value a 64-bit integer holds, which goes through `hash_u64` |
 | `hash_bool` | `bool` | `hash_u64` of 1 or 0 |
-| `hash_str` | `string` | FNV-1a over the bytes |
+| `hash_str` | `string` | FNV-1a over the bytes, finished through `hash_u64` |
 
 **A value wider than 128 bits is truncated to 128 before it reaches `hash_u128`.** That keeps the law
 a hash owes — equal values hash equal — and gives up only collision resistance among values that
@@ -1573,11 +1573,18 @@ chunks is the fix.
 
 **`hash_u64` is a mixer and not the identity for a reason.** Consecutive integers are the input a
 hash table actually meets — loop counters, row ids, sizes — and an identity hash makes them collide
-in a row rather than spreading them. The mixer xors the value with a constant, multiplies it by the
-golden-ratio constant into all 128 bits of the product, and xors the two halves together: the low
-half carries the low input bits and the high half every input bit, so the low bits a table masks
-with depend on the whole key. It is one multiply — two instructions on a 64-bit machine, side by
-side — because it is on the path of every lookup.
+in a row rather than spreading them. The mixer xors the value with a constant and multiplies it by
+the golden-ratio constant, wrapping: every bit of the key reaches the product's **top** bits, and a
+dense run of keys lands evenly spread across them, a slot apart, so a table filled with counters or
+row ids sees almost no collisions. It is one multiply because it is on the path of every lookup.
+
+**A table indexes by the top bits of a hash**, and `Map` does. A multiply carries a key's bits only
+upwards, so the low bits of `hash_u64` depend on the key's low bits alone: a table of your own that
+masked them would bucket keys differing only in their top bits together. The same rule binds a
+`Hash` you write — its top bits must depend on the whole value. Returning a field as it is
+(`u64(self.id)`) leaves them zero for every small id, and every key then lands in one slot; mix it
+through `hash_u64`, as the built-ins do. That is also why `hash_str` ends with `hash_u64`: FNV's
+multiply carries a difference in the last byte only a little way up.
 
 **No hash here is seeded.** A key hashes to the same number in every run and on every machine, so a
 table fed keys chosen by an adversary can be made to collide. A table that must stand up to that

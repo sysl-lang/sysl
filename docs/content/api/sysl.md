@@ -604,7 +604,8 @@ hash_str(s: string) -> u64
 ```
 
 FNV-1a over the bytes, which is what a string is: a validated `[]u8`, so there is nothing to
-decode and every byte counts once.
+decode and every byte counts once -- finished through `hash_u64`, because FNV's multiply carries a
+difference in the last byte only upwards by a few bits, and a table indexes by the top ones.
 
 ### `hash_u128`
 
@@ -625,16 +626,22 @@ The mixers a built-in's `Hash` membership renders through. A built-in has no `im
 there is no lowered `int.hash` to call; what it has is one of these, chosen by type, and naming
 them is what lets a `Hash` written for a struct mix its own fields.
 
-This is a **folded multiply**: the value, xored with a constant so that zero does not hash to
-zero, is multiplied by the golden-ratio constant into all 128 bits of the product, and the two
-halves are xored together. It is what turns a counter into something a table can bucket on, since
-consecutive integers are the input a hash table actually meets and the identity hash is what makes
-them collide in a row. The low half carries the low input bits and the high half every input bit,
-so the low bits a table masks with depend on the whole key -- keys that differ only in their top
-bits spread as well as a counter does.
+This is **Fibonacci hashing's multiply**: the value, xored with a constant so that zero does not
+hash to zero, times the golden-ratio constant, wrapping. **Its top bits depend on every bit of the
+key, and they are the bits a table indexes by** -- `Map` takes its slot from them. Its low bits
+depend only on the key's low bits, so a table that masks the low bits of this hash buckets keys
+differing only in their top bits together; index by the top bits instead.
 
-It is one multiply (two instructions on a 64-bit machine, which run side by side) where a
-finalizer chain is two multiplies in series, and the hash is on the path of every lookup.
+The top bits are also what makes it fast for the keys a table actually meets. Consecutive
+integers -- counters, row ids, k-mers -- times the golden ratio land evenly spread across the top
+bits, every key a slot apart from its neighbours, so a dense run of keys fills a table with almost
+no collisions; a hash that scattered them at random would collide as random keys do. It is one
+multiply, on the path of every lookup.
+
+**The key's top half is folded onto its bottom half first** (`v ^ v >> 32`), which leaves every
+key below 2^32 as it was. A multiply reaches the top bits from every key bit, but a key differing
+only in its top bits -- `i << 48` -- would meet just the multiplier's low bits, whose spacing is no
+longer the golden ratio's, and crowd a few slots; folded down, it meets the whole multiplier.
 
 **It is not seeded**, and neither is anything else here: the same key hashes to the same number in
 every run and on every machine. A table fed keys chosen by an adversary can be made to collide;
@@ -2213,6 +2220,10 @@ What a value mixes down to when something needs to key on it (`library/core.md Â
 
 A `u64` rather than a `usize`, so a hash means the same thing on every target and a table moved
 between two of them does not resize because the word did.
+
+**A table indexes by the hash's TOP bits**, so a `Hash` owes top bits that depend on the whole
+value. A field returned as it is (`u64(self.id)`) has top bits of zero for every small id, and
+every key lands in one slot; pass it through `hash_u64`, as every built-in does.
 
 | Member | Signature | Description |
 |---|---|---|
