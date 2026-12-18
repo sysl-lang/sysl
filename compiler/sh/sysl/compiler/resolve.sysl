@@ -39,6 +39,9 @@ struct ResolvedPackage
     // What each name this package writes at the head of an import line means.
     imports: Buf[(string, string)]
 
+    // The labels its manifest wrote for packages filed under another name (`Packaging.labels`).
+    labels: Buf[(string, string)]
+
     version: Option[Release]
 end ResolvedPackage
 
@@ -374,12 +377,13 @@ private resolve_once(root: string, written: &Manifest, sums: Sums, cache: string
     var own = config
 
     own.dependencies = standing_edges(state, config.dependencies)
-    packages.push(ResolvedPackage("", root, own, root_table, None))
+    packages.push(ResolvedPackage("", root, own, root_table, labels_of(standing_edges(state, declared), state), None))
 
     for item in settled
         var p = item
 
         p.imports = table_of(package_owner(p), p.root, p.manifest.dependencies, state)?
+        p.labels = labels_of(p.manifest.dependencies, state)
         packages.push(p)
 
     check_floors(packages)?
@@ -877,7 +881,7 @@ private materialize(state: &ResolveState) -> Buf[ResolvedPackage]
             val had = state.manifests[j]
 
             if had.coordinate == name && had.version.unwrap() == version
-                out.push(ResolvedPackage(canonical_prefix(name), had.dir, had.manifest, buf(),
+                out.push(ResolvedPackage(canonical_prefix(name), had.dir, had.manifest, buf(), buf(),
                                          Some(version)))
 
     var labels: Buf[string] = buf()
@@ -892,7 +896,7 @@ private materialize(state: &ResolveState) -> Buf[ResolvedPackage]
             val had = state.locals[j]
 
             if had.canonical == item
-                out.push(ResolvedPackage(item, had.dir, had.manifest, buf(), None))
+                out.push(ResolvedPackage(item, had.dir, had.manifest, buf(), buf(), None))
 
     out
 end materialize
@@ -979,30 +983,32 @@ private declared_bindings(owner: string, dep: &Dependency,
                           state: &ResolveState) -> Result[Buf[MountedName], string]
     val dir = their_root(dep, state)?
 
-    var got = bindings_of(dep, dir) match
-        Err(why) -> return Err(s"$owner: $why")
-        Ok(g) -> g
+    bindings_of(dep, dir) match
+        Err(why) -> Err(s"$owner: $why")
+        Ok(g) -> Ok(g)
+end declared_bindings
 
-    // **A directory filed under a name its edge did not give it** (`named_local`) is still reached by
-    // the name the edge gives it, for the manifest that wrote the edge: a path written from the label,
-    // `obj.…`, means this package's modules here, as it did when the label was the package's identity.
-    val read = if dep.mount.is_none() && dependency_dir(dep).is_some()
-        local_read_at(state, dependency_dir(dep).unwrap())
-    else None
+// **The labels a manifest wrote for directories filed under another name** (`local_identity`), each
+// with the name it was filed under (`Packaging.labels`). For the manifest that wrote the edge, a path
+// written from the label, `obj.…`, means that package's modules, as it did when the label was the
+// package's identity -- and never another directory's that happens to hold the same path.
+private labels_of(deps: &Buf[Dependency], state: &ResolveState) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
 
-    if read.is_some()
+    for dep in deps
+        if dep.mount.is_some() || dependency_dir(dep).is_none() then continue
+
+        val read = local_read_at(state, dependency_dir(dep).unwrap())
+
+        if read.is_none() then continue
+
         val had = read.unwrap()
 
-        var written = false
+        if had.manifest.repository.is_empty() && had.canonical != dep.label
+            out.push((dep.label, had.canonical))
 
-        for item in got
-            if item.written == dep.label then written = true
-
-        if !written && had.manifest.repository.is_empty() && had.canonical != dep.label
-            got.push(MountedName(dep.label, had.canonical, had.canonical))
-
-    Ok(got)
-end declared_bindings
+    out
+end labels_of
 
 // What a stood-in coordinate binds: each of the root's modules as itself, or under the mount. A root
 // whose tree holds a malformed per-OS selector is refused as any package's is.
@@ -1406,6 +1412,10 @@ end resolving_local_paths
 struct PackageSources
     units: Buf[Program]
     root_mounts: Buf[(string, string)]
+
+    // The labels the project's manifest wrote for packages filed under another name.
+    root_labels: Buf[(string, string)]
+
     roots: Buf[string]
 
     // The `#if` symbols the project's own enabled features define, for its own files.
@@ -1436,7 +1446,7 @@ end PackageSources
 
 // A project that depends on nothing, which is what an empty `dependencies` block means.
 no_package_sources() -> PackageSources =
-    PackageSources(buf(), buf(), buf(), buf(), buf(), buf(), "", buf(), buf(), buf())
+    PackageSources(buf(), buf(), buf(), buf(), buf(), buf(), buf(), "", buf(), buf(), buf())
 
 // The option declarations one `--lib` root's files are read with.
 lib_option_lines(s: &PackageSources, dir: string) -> Buf[string]
@@ -1658,6 +1668,7 @@ package_sources(root: string, m: &Manifest, t: Target) -> Result[PackageSources,
     for p in graph.packages
         if is_root_package(p)
             out.root_mounts = p.imports
+            out.root_labels = p.labels
             out.root_features = symbols_of(enabled_of(graph.features, ""), settled_options_of(graph.settled, ""))
             out.root_options = option_lines_of(graph.options, "")
             continue
@@ -1676,7 +1687,7 @@ package_sources(root: string, m: &Manifest, t: Target) -> Result[PackageSources,
         // mean whatever *its* manifest bound -- which is what makes a package's source read the
         // same whoever depends on it.
         val (manifest, name, version) = manifest_of_tree(p.root, p.manifest.name, p.manifest.version)
-        val theirs = Packaging(p.canonical, p.imports, true, manifest, name, version, left_out)
+        val theirs = Packaging(p.canonical, p.imports, p.labels, true, manifest, name, version, left_out)
         val gated = symbols_of(enabled_of(graph.features, p.canonical), settled_options_of(graph.settled, p.canonical))
         val valued = option_lines_of(graph.options, p.canonical)
 

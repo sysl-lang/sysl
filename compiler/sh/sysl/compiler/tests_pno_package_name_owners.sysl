@@ -228,6 +228,95 @@ pno_the_labels_spelling_follows_the_package()
     assert_eq(said, "a-obj\nb-obj\n")
 end pno_the_labels_spelling_follows_the_package
 
+// -- a label path both objs hold ------------------------------------------------------------------------
+
+// Both `obj`s hold a module `bobj`, so `obj.bobj` read as written reaches whichever `obj` arrived
+// first. `a_named` puts a module `obj` in A's (the label is also a module's name) or in B's instead.
+// emu and b8run each write `obj.bobj` from their own label; whichever `obj` is filed apart, one of
+// them is reading a label path to it.
+private pno_shared_path(a_named: bool, emu_first: bool, a_main: string) -> (string, string)
+    val b = pno_temp("sysl-pno-b")
+
+    pno_write(b, "sysl.hocon", "workspace = [\"emu\", \"obj\"]\n")
+    pno_write(b, "obj/sysl.hocon", "package { name = \"obj\", version = \"0.1.0\" }\n")
+    pno_write(b, "obj/bobj/bobj.sysl", "module bobj\n\nname() -> string = \"b-bobj\"\n")
+    pno_write(b, "obj/cobj/cobj.sysl", "module cobj\n\nname() -> string = \"b-cobj\"\n")
+    if !a_named then pno_write(b, "obj/obj/obj.sysl", "module obj\n\nname() -> string = \"b-obj\"\n")
+    pno_write(b, "emu/sysl.hocon", "package { name = \"emu\", version = \"0.1.0\" }\n" +
+              "dependencies { obj { workspace = true } }\n")
+    pno_write(b, "emu/emu/emu.sysl", "module emu\n\nimport obj.bobj.name\n\nrelay() -> string = name()\n\n" +
+              "direct() -> string = obj.bobj.name()\n")
+
+    val a = pno_temp("sysl-pno-a")
+
+    pno_write(a, "sysl.hocon", "workspace = [\"obj\", \"b8run\"]\n")
+    pno_write(a, "obj/sysl.hocon", "package { name = \"obj\", version = \"0.1.0\" }\n")
+    pno_write(a, "obj/bobj/bobj.sysl", "module bobj\n\nname() -> string = \"a-bobj\"\n\nonly_a() -> int = 7\n")
+    if a_named then pno_write(a, "obj/obj/obj.sysl", "module obj\n\nname() -> string = \"a-obj\"\n")
+    val emu = s"emu { path = \"$b/emu\" }"
+    val own = "obj { workspace = true }"
+    val deps = if emu_first then s"$emu\n$own" else s"$own\n$emu"
+
+    pno_write(a, "b8run/sysl.hocon", "package { name = \"b8run\", version = \"0.1.0\" }\n" +
+              s"dependencies { $deps }\n")
+    if !a_main.is_empty() then pno_write(a, "b8run/main.sysl", a_main)
+    (a, b)
+end pno_shared_path
+
+private pno_shared_main() -> string =
+    "println(emu.relay())\nprintln(emu.direct())\nprintln(obj.bobj.name())\n"
+
+@test("a label path both objs hold, obj.bobj, means each consumer's own obj, whichever arrived first")
+pno_a_shared_label_path_reads_per_consumer()
+    if !pno_ready() then return
+
+    val (a, b) = pno_shared_path(true, false, pno_shared_main())
+    val said = pno_run(s"$a/b8run")
+    val (a2, b2) = pno_shared_path(true, true, pno_shared_main())
+    val said2 = pno_run(s"$a2/b8run")
+
+    pno_drop([a, b, a2, b2])
+    assert_eq(said, "b-bobj\nb-bobj\na-bobj\n")
+    assert_eq(said2, "b-bobj\nb-bobj\na-bobj\n")
+end pno_a_shared_label_path_reads_per_consumer
+
+@test("and so it does where the other obj is the one with a module called obj")
+pno_a_shared_label_path_with_the_module_on_the_other_side()
+    if !pno_ready() then return
+
+    val (a, b) = pno_shared_path(false, false, pno_shared_main())
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert_eq(said, "b-bobj\nb-bobj\na-bobj\n")
+end pno_a_shared_label_path_with_the_module_on_the_other_side
+
+@test("a label path only the other obj holds is refused, not answered by the other obj")
+pno_a_label_path_the_own_obj_lacks_is_refused()
+    if !pno_ready() then return
+
+    val (a, b) = pno_shared_path(true, false, "println(obj.cobj.name())\n")
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert(said.contains("undefined name 'obj.cobj'"), said)
+end pno_a_label_path_the_own_obj_lacks_is_refused
+
+@test("build-lib of a library reaching both objs checks a label path against its own obj")
+pno_build_lib_reads_the_label_path_per_consumer()
+    if !pno_ready() then return
+
+    val (a, b) = pno_shared_path(true, false, "")
+
+    pno_write(a, "b8run/run/run.sysl",
+              "module run\n\nown() -> int = obj.bobj.only_a()\n\nrelayed() -> string = emu.direct()\n")
+
+    val (code, said) = pno_cli(["sysl", "build-lib", s"$a/b8run"])
+
+    pno_drop([a, b])
+    assert_eq(if code == 0 then "" else said, "")
+end pno_build_lib_reads_the_label_path_per_consumer
+
 // -- what is still refused ----------------------------------------------------------------------------
 
 @test("two packages offering obj declared side by side are still refused in the existing words")
