@@ -1,0 +1,169 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.buf
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.join
+
+// `sysl import-c`: C's `const` on a pointer's target is a `*const` in what is generated.
+//
+// An extern matches its header's constness, so a read-only input is `*const T` -- at a parameter, a
+// field, a result and inside a callback's signature, at every level of a pointer to a pointer, and
+// through a typedef. A `const` on the pointer itself (`char *const p`) says nothing about the target
+// and is no `*const`. Each case reads one small header; the last builds and runs a program against
+// the module, which is what shows the spellings are the ones the header's own checks accept.
+
+private icq_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end icq_ready
+
+private val icq_header: string = raw"""
+    #include <stddef.h>
+    typedef struct cq_rec { int tag; const char *name; const int *vals; char *const fixed; } cq_rec;
+    typedef const int cq_cint;
+    typedef void (*cq_cb)(const char *msg, void *user);
+    size_t strlen(const char *s);
+    const char *gai_strerror(int code);
+    void cq_text(const char *s, char *out, const void *raw, void *buf);
+    void cq_args(const char *const *argv, char **outs, char *const *names, const char **found);
+    long cq_count(const struct cq_rec *recs, struct cq_rec *into, size_t n);
+    void cq_fixed(char *const p, const int by_value);
+    int cq_sum(const int vals[], int outs[], size_t n);
+    void cq_each(void (*visit)(const char *item, int *count), void (*const done)(int));
+    void cq_hook(cq_cb cb);
+    int cq_typed(cq_cint *p);
+    const cq_rec *cq_first(void);
+    char *cq_dup(const char *s);
+    """
+
+// The generated module's text, and what it said it could not generate.
+private icq_generated(header: string) -> (string, string)
+    val dir = make_temp_dir("sysl-icq").unwrap()
+
+    write_text(s"$dir/t.h", header).unwrap()
+
+    val out = import_c_generate(s"$dir/t.h", IcOptions("cq_", "", "", "", None, buf(), "")).unwrap()
+
+    remove_dir_all(dir).unwrap_or(())
+    (out.text, join(out.refused.view(), "\n"))
+
+@test("a 'const char *' parameter is a '*const u8', and a 'char *' beside it stays a '*u8'")
+icq_const_char_param()
+    if !icq_ready() then return
+
+    val (text, why) = icq_generated(icq_header)
+
+    assert(text.contains("extern \"cq_text\" text(s: *const u8, out: *u8, raw: *const u8, buf: *u8)\n"), text)
+    assert(text.contains("extern strlen(s: *const u8) -> CULong\n"), text)
+    assert_eq(why, "")
+
+@test("each level of a pointer to a pointer is read-only exactly where C says")
+icq_double_pointers()
+    if !icq_ready() then return
+
+    val (text, _) = icq_generated(icq_header)
+
+    assert(text.contains("extern \"cq_args\" args(argv: *const *const u8, outs: **u8, names: *const *u8, " +
+                         "found: **const u8)\n"), text)
+
+@test("a pointer to a const struct is a '*const' to the record, in and out")
+icq_const_struct_pointer()
+    if !icq_ready() then return
+
+    val (text, _) = icq_generated(icq_header)
+
+    assert(text.contains("extern \"cq_count\" count(recs: *const Rec, into: *Rec, n: usize) -> CLong\n"), text)
+    assert(text.contains("extern \"cq_first\" first() -> *const Rec\n"), text)
+
+@test("a 'const' on the pointer itself, or on a value, makes no '*const'")
+icq_const_pointer_itself()
+    if !icq_ready() then return
+
+    val (text, _) = icq_generated(icq_header)
+
+    assert(text.contains("extern \"cq_fixed\" fixed(p: *u8, by_value: i32)\n"), text)
+    assert(text.contains("    fixed: *u8\n"), text)
+
+@test("a const field is a '*const', and a 'const' array parameter decays to one")
+icq_fields_and_arrays()
+    if !icq_ready() then return
+
+    val (text, _) = icq_generated(icq_header)
+
+    assert(text.contains("    name: *const u8\n    vals: *const i32\n"), text)
+    assert(text.contains("extern \"cq_sum\" sum(vals: *const i32, outs: *i32, n: usize) -> i32\n"), text)
+
+@test("a callback's own parameters keep their 'const', named or written in place")
+icq_function_pointers()
+    if !icq_ready() then return
+
+    val (text, _) = icq_generated(icq_header)
+
+    assert(text.contains("type Cb = *extern(*const u8, *u8) -> unit\n"), text)
+    assert(text.contains("extern \"cq_each\" each(visit: *extern(*const u8, *i32) -> unit, done: *extern(i32) -> unit)\n"),
+           text)
+
+@test("a 'const' behind a typedef, and a result's 'const', are kept")
+icq_typedef_and_results()
+    if !icq_ready() then return
+
+    val (text, _) = icq_generated(icq_header)
+
+    assert(text.contains("extern \"cq_typed\" typed(p: *const Cint) -> i32\n"), text)
+    assert(text.contains("extern gai_strerror(code: i32) -> *const u8\n"), text)
+    assert(text.contains("extern \"cq_dup\" dup(s: *const u8) -> *u8\n"), text)
+
+@test("the parsed tree marks 'const' on the target and on the pointer separately")
+icq_parse_marks()
+    val t = ic_parse("const char *const *")
+
+    assert(!t.is_const)
+    assert(t.parts[0].is_const)
+    assert(t.parts[0].parts[0].is_const)
+
+    val u = ic_parse("char *const")
+
+    assert(u.is_const)
+    assert(!u.parts[0].is_const)
+    assert(ic_parse("int const *").parts[0].is_const)
+
+@test("the generated module builds, and a C function's 'const char *' result reads straight into a string")
+icq_builds_and_runs()
+    if !icq_ready() then return
+
+    val dir = make_temp_dir("sysl-icq").unwrap()
+
+    write_text(s"$dir/t.h", icq_header).unwrap()
+
+    val out = import_c_generate(s"$dir/t.h", IcOptions("cq_", "", "", "", None, buf(), "")).unwrap()
+    val uses = raw"""
+        import sysl.text.from_cstring
+
+        var b: [3]u8 = [104u8, 105u8, 0u8]
+        val p: *u8 = &b[0]
+        println(strlen(c"abc"), strlen(p), from_cstring(gai_strerror(0)).is_ok())
+        """
+
+    write_text(s"$dir/sysl.hocon", "package {\n  name = \"icq\"\n  version = \"0.0.1\"\n}\n").unwrap()
+    write_text(s"$dir/main.sysl", out.text + "\n" + uses).unwrap()
+
+    val (code, _, err) = clx_ran(["sysl", "build", dir, "-o", s"$dir/icq"])
+    val got = if code != Fine then Err(err) else Ok(capture(s"$dir/icq", [], "", [], true).unwrap().text)
+
+    remove_dir_all(dir).unwrap_or(())
+
+    got match
+        Ok(text) -> assert_eq(text.trim(), "3 2 true")
+        Err(e) -> assert(false, e)
+end icq_builds_and_runs

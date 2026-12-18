@@ -197,7 +197,7 @@ and no copy.
 ```sysl
 from_utf8(b: []const u8) -> Result[string, Utf8Error]
 from_utf8_lossy(b: []const u8) -> string
-from_cstring(p: *u8) -> Result[string, Utf8Error]
+from_cstring(p: *const u8) -> Result[string, Utf8Error]
 is_utf8(b: []const u8) -> bool
 validate_utf8(b: []const u8) -> Option[int]
 char_from_u32(u: u32) -> Option[char]
@@ -1324,6 +1324,22 @@ any hold on them, and validation is what turns that borrowed run into a `string`
 
 It is fallible for the same reason `from_utf8` is: nothing about a `char *` promises well-formed
 UTF-8, and a C library reporting in a non-UTF-8 locale is the ordinary case rather than a corrupt one.
+
+It takes a **`*const u8`**, because it only reads. A C function's `const char *` result — which is
+what [`sysl import-c`](/getting-started/cli/#import-c) writes as `*const u8` — goes straight in, and a
+`*u8` such as `cs.ptr` converts to it:
+
+```sysl
+import sysl.text.from_cstring
+
+extern strchr(s: *const u8, c: i32) -> *const u8
+
+println(from_cstring(strchr(c"key=value", 61)).unwrap())
+```
+
+```output
+=value
+```
 
 For a **literal**, none of this is needed — `c"…"` is a plain `*u8` pointing at read-only data, with
 no allocation and no copy. That form is on [foreign functions](/reference/ffi/).

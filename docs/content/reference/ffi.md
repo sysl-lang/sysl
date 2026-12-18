@@ -5056,6 +5056,32 @@ int sysl_fx_twice(int x) {
 }
 ```
 
+**C's `const` on a pointer's target is a `*const`**, wherever the pointer is — a parameter, a field,
+a result, a callback's own parameters — and at each level of a pointer to a pointer, through a
+typedef as well. A `const` on the pointer itself says nothing about what it points at, so it writes
+no `*const`:
+
+```c
+typedef struct fx_rec { const char *name; char *const fixed; } fx_rec;
+typedef void (*fx_cb)(const char *msg, void *user);
+const char *fx_label(const fx_rec *r, const char *const *argv, char *const *names, const int vals[]);
+```
+
+becomes, with `--prefix fx_`,
+
+```sysl
+struct Rec
+    name: *const u8
+    fixed: *u8
+
+type Cb = *extern(*const u8, *u8) -> unit
+
+extern "fx_label" label(r: *const Rec, argv: *const *const u8, names: *const *u8, vals: *const i32) -> *const u8
+```
+
+A `*u8` converts to a `*const u8`, so a program passes what it has; and a `const char *` result goes
+straight into [`from_cstring`](/library/text/), which takes a `*const u8`.
+
 **A macro that is a C string is a `c const` at `string`** ([a string is read too](#a-string-is-read-too)),
 its right-hand side the macro's own name, so the joining of adjacent literals, every escape (`\n`,
 `\x41`, octal) and a macro written out of other string macros are C's, settled when the module is built:

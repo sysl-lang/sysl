@@ -1178,7 +1178,10 @@ unnamed record type (`union { … } v;`) gets a type of its own named for both (
 `name: uW in T`; `__attribute__((packed))` is `@packed` and `__attribute__((aligned(16)))` is
 `@align(16)`. A union member sysl cannot express (a `long double`, a record withheld here) is kept as
 its bytes, `_ld: [SIZEOF_ALT_LD]u8`, with the union's boundary said by `@align(ALIGNOF_ALT)`. A plain
-`char` is `i8` as a value and `u8` behind a pointer.
+`char` is `i8` as a value and `u8` behind a pointer. **A `const` target is a `*const`**: `const char *`
+is `*const u8`, `const char *const *` is `*const *const u8` and `char *const *` is `*const *u8` — at a
+parameter, a field, a result and inside a callback's signature — while a `const` on the pointer
+itself (`char *const p`) leaves it a `*u8`.
 
 **`--follow <header>`** brings across the records and enums another header declares where this header
 uses them — `struct timespec` passed to a function by value, say, laid out with the same checks as its
