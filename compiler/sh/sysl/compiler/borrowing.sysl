@@ -268,44 +268,6 @@ private write_at(v: &Verdict, q: &QuietSink, b: Body, place: TExpr)
     if j < 0 || contains_counted(place_type(place)) then q.refuse() else q.note(j)
 end write_at
 
-// **The names a write through which may not reach what the parameter was handed**: every name the
-// body declares (`declared_names`), and every parameter it assigns, takes the address of, or binds a
-// `ref` to -- after which the parameter may lead somewhere else, so a write through it is not its
-// caller's to judge. `call_summary` refuses a body that does any of these, so its own `Body` needs
-// only the declared names; `untouched_summary` judges such a body all the same.
-private rebound_names(f: TFunc) -> Set[string]
-    var out = declared_names(f)
-    val hit = name_sink()
-
-    walk_block_stmts(f.body, TWalk(true, x -> rebinds_node(hit, x), w -> rebinds_place(hit, w.place),
-                                   s -> rebinds_stmt(hit, s)))
-
-    for item in hit.names
-        out.add(item)
-
-    out
-end rebound_names
-
-private rebinds_node(hit: &NameSink, x: TExpr) = *x.kind match
-    TStore(place, _, _, _) -> rebinds_place(hit, place)
-    TIncDec(place, _, _, _, _) -> rebinds_place(hit, place)
-    TUpdate(place, _, _, _, _, _, _) -> rebinds_place(hit, place)
-    TAddrOf(place, _) -> rebinds_place(hit, place)
-    _ -> ()
-
-private rebinds_stmt(hit: &NameSink, s: TStmt) = s match
-    TRefDecl(_, _, place) -> rebinds_place(hit, place)
-    _ -> ()
-
-// The name a place is part of, by fields and array elements of values held in it.
-private rebinds_place(hit: &NameSink, place: TExpr) -> () = *place.kind match
-    TLoad(name, _) -> hit.add(name)
-    TField(r, _, _) -> if pointee(texpr_type(r)).is_none() then rebinds_place(hit, r)
-    TIndex(r, _, _) -> repr(texpr_type(r)) match
-        Array(_, _, _) -> rebinds_place(hit, r)
-        _ -> ()
-    _ -> ()
-
 // One argument of a call, as `Site` records it.
 private own_arg(a: TExpr, b: Body) -> bool = *a.kind match
     TAddrOf(place, _) -> own_place(place, b.locals)
@@ -1202,22 +1164,12 @@ struct Untouched
     // type's answer, `None` where a destructor may run that no name says.
     edge_drops: Buf[Buf[string]]
     drop_named: Map[string, Option[Buf[string]]]
-
-    // **A write through a view or pointer parameter is its caller's business** (`through_summary`):
-    // each body's writes of that kind are kept apart from `roots`, as the types of the objects those
-    // parameters lead to (`through_types`), and the callees whose every call in the body hands each
-    // such parameter a view or address of the caller's own local, or the caller's own parameter
-    // (`covered`). A call to a covered callee is judged without its parameter writes: they land in
-    // the caller's frame, or behind the caller's parameter, which `through_types` already counts.
-    covered: Buf[Set[string]]
-    through_types: Buf[Buf[Type]]
 end Untouched
 
 // An empty summary, for an emitter that has not read a program yet.
 untouched_none() -> Untouched =
     Untouched(buf(), buf(), buf(), buf(), buf(), no_casts(), buf(), map(), buf(), buf(), buf(), buf(), buf(), buf(),
-              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map(), None, buf(), map(),
-              buf(), buf())
+              buf(), map(), 0, 0, buf(), no_casts(), None, false, buf(), map(), map(), None, map(), None, buf(), map())
 
 // The functions one question to `untouched_by` cleared, as one bit a name over the summary's numbering.
 //
@@ -1485,9 +1437,6 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
     for item in p.destructors
         dtors.put(item.0, item.1)
 
-    var through: Buf[Buf[int]] = buf()
-    var sites: Buf[Buf[Site]] = buf()
-
     for i in 0..<p.funcs.len()
         val f = p.funcs[i]
         val calls: &CallSink = CallSink(buf())
@@ -1501,8 +1450,6 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
         val reach = reach_sink(memo)
         val aliases = ref_names(f)
         val fills = fills_of(f)
-        val b = Body(f.params, locals, rebound_names(f), ending)
-        val q: &QuietSink = QuietSink(true, buf(), buf(), buf())
 
         // A parameter is let go of at the return, or handed on, whether or not the body names it.
         for item in f.params
@@ -1512,9 +1459,9 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
 
         val walk = TWalk(true, x -> if !dead.has(x.kind) then touch_node(v, calls, exits, ending, roots, gives, own,
                                                                          reach, dropping, locals, tables, x,
-                                                                         aliases, fills, b, q),
+                                                                         aliases, fills),
                          w -> if !dead.has(w.place.kind) then touch_write(v, calls, roots, gives, locals, w, reach,
-                                                                          aliases, fills, b, q),
+                                                                          aliases, fills),
                          s -> touch_statement(v, reach, s))
 
         walk_block_stmts(f.body, walk)
@@ -1586,10 +1533,6 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
             laundered.add(own.c.into[j], own.c.from[j])
 
         u.casts.push(made)
-        through.push(q.through)
-        sites.push(q.sites)
-
-    through_summary(&u, p, through, sites)
 
     for x in p.externs
         if is_buffer_symbol(x.symbol) then runtime_buffer_body(&u, x)
@@ -1633,88 +1576,7 @@ private runtime_buffer_body(u: *Untouched, x: TExtern)
     u.edge_own.push(buffer_edges(x))
     u.moves.push(None)
     u.casts.push(buf())
-    u.covered.push(set())
-    u.through_types.push(buf())
 end runtime_buffer_body
-
-// **The parameters each body writes through, closed under its calls**, and the callees each body's
-// calls cover (`Untouched.covered`), as `quiet_fix` closes them: a call handing a callee's
-// written-through parameter the caller's own parameter makes the caller write through that one too. A
-// call handing it anything else is not covered, and is judged with the callee's parameter writes, as
-// roots of the callee's (`untouched_by`). `through` and `sites` are each body's own, from the walk.
-//
-// `interp.sysl`'s `rendered` hands `render_int` a view of its own digit array, and `display_int`
-// hands `digits_long` one; without this, every method rendering an integer into a string was taken to
-// write the bytes of whatever a cast pointer to `u8` may reach -- in a program that makes one
-// anywhere, every value -- and each such call made its caller copy the receiver it was handed in place.
-private through_summary(u: *Untouched, p: TProgram, through: Buf[Buf[int]], sites: Buf[Buf[Site]])
-    var bodies: Map[string, Buf[usize]] = map()
-
-    for i in 0..<p.funcs.len()
-        val name = p.funcs[i].name
-        var ks = bodies.get(name).unwrap_or(buf())
-
-        ks.push(i)
-        bodies.put(name, ks)
-
-    var keys: Set[usize] = set()
-
-    for i in 0..<p.funcs.len()
-        for j in through[i]
-            keys.add(through_key(i, usize(j)))
-
-    var moved = true
-
-    while moved
-        moved = false
-
-        for i in 0..<p.funcs.len()
-            for site in sites[i]
-                for k in bodies.get(site.name).unwrap_or(buf())
-                    for j in 0..<p.funcs[k].params.len()
-                        if keys.has(through_key(k, j)) && !(j < site.own.len() && site.own[j])
-                            val from = if j < site.pass.len() then site.pass[j] else -1
-
-                            if from >= 0 && !keys.has(through_key(i, usize(from)))
-                                keys.add(through_key(i, usize(from)))
-                                moved = true
-
-    for i in 0..<p.funcs.len()
-        val f = p.funcs[i]
-        var types: Buf[Type] = buf()
-
-        for j in 0..<f.params.len()
-            if keys.has(through_key(i, j))
-                val t = f.params[j].1
-                types.push(underlying(element(underlying(t)).unwrap_or(pointee(t).unwrap_or(t))))
-
-        // A callee is covered where every call of it in the body is a site whose written-through
-        // arguments are all the caller's own or passed on, and nothing else in the body calls it (a
-        // dispatch, a conversion, a table's slot).
-        var named: Map[string, usize] = map()
-        var held: Map[string, usize] = map()
-
-        for item in u.calls[i]
-            named.put(item, named.get(item).unwrap_or(0) + 1)
-
-        for site in sites[i]
-            var fine = bodies.has(site.name)
-
-            for k in bodies.get(site.name).unwrap_or(buf())
-                for j in 0..<p.funcs[k].params.len()
-                    if keys.has(through_key(k, j)) && !(j < site.own.len() && site.own[j]) &&
-                       !(j < site.pass.len() && site.pass[j] >= 0) then fine = false
-
-            if fine then held.put(site.name, held.get(site.name).unwrap_or(0) + 1)
-
-        var covered: Set[string] = set()
-
-        for site in sites[i]
-            if held.get(site.name).unwrap_or(0) == named.get(site.name).unwrap_or(0) then covered.add(site.name)
-
-        u.covered.push(covered)
-        u.through_types.push(types)
-end through_summary
 
 // What a runtime buffer definition writes, as edges: through each writable pointer to a value holding
 // no count -- the buffer's header and bytes. `finish_into`'s store of the string initialises its slot,
@@ -1765,11 +1627,9 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
 
     var alive: Buf[bool] = buf()
     var bits: Buf[u64] = buf()
-    var whole: Buf[u64] = buf()
 
     for k in 0..<(u.id_count + 63) / 64
         bits.push(0)
-        whole.push(0)
 
     // The same few root and given types recur across thousands of bodies, so each is judged once: 0 is
     // not judged yet, 1 is that it stops the body being cleared, 2 that it does not.
@@ -1797,7 +1657,19 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
 
         for j in 0..<roots.len()
             if !ok then break
-            if root_hit(plan.roots[i][j], roots[j], root_hits, t, lent, parts, u.laundered) then ok = false
+
+            val k = plan.roots[i][j]
+
+            if root_hits[k] == 0
+                val root = roots[j]
+                val lent_root = lent != Unknown && underlying(root) == lent
+                val hit = if lent_root then held_with(underlying(root), t, parts)
+                          else overlaps(root, t, parts, u.laundered)
+
+                root_hits[k] = if hit then 1 else 2
+            end if
+
+            if root_hits[k] == 1 then ok = false
 
         val gives = u.gives[i]
 
@@ -1811,20 +1683,7 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
 
         alive.push(ok)
 
-        if ok
-            set_bit(bits, plan.ids[i])
-            set_bit(whole, plan.ids[i])
-
-    // **A body's writes through its parameters are judged apart** (`Untouched.covered`): `bits` is
-    // each body cleared but for them, which is what a caller covering its call asks, and `whole` is
-    // cleared with them too, which is what every other caller asks, and the answer.
-    for i in 0..<u.names.len()
-        val through = u.through_types[i]
-
-        for j in 0..<through.len()
-            if root_hit(plan.through[i][j], through[j], root_hits, t, lent, parts, u.laundered)
-                clear_bit(whole, plan.ids[i])
-                break
+        if ok then set_bit(bits, plan.ids[i])
 
     // **The greatest set closed under the rule, from a worklist**: a body is not cleared once one of
     // its callees is not, and a body that loses its bit is passed on to its own callers only then.
@@ -1832,54 +1691,33 @@ untouched_by(u: *Untouched, t: Type, lent: Type = Unknown, relocation: bool = fa
     var lost: Buf[usize] = buf()
 
     for i in 0..<u.names.len()
-        if alive[i] && (plan.blind[i] || !callees_cleared(plan.calls[i], plan.inner[i], bits, whole)) then
-            lose(i, plan, alive, bits, whole, &lost)
+        if alive[i] && (plan.blind[i] || !callees_cleared(plan.calls[i], bits)) then lose(i, plan, alive, bits, &lost)
 
     while lost.len() > 0
         val d = lost.pop().unwrap()
 
         for c in plan.callers[d]
-            if alive[c] then lose(c, plan, alive, bits, whole, &lost)
+            if alive[c] then lose(c, plan, alive, bits, &lost)
 
-    val out = Cleared(u.ids, whole)
+    val out = Cleared(u.ids, bits)
 
     u.answers.put(key, out)
     out
 end untouched_by
 
-// Whether a root (or a type written through a parameter) numbered `k` stops a body being cleared of
-// `t`, judged once a question (`hits`: 0 not yet, 1 it does, 2 it does not).
-private root_hit(k: usize, root: Type, hits: Buf[u8], t: Type, lent: Type, parts: Buf[Type],
-                 laundered: Casts) -> bool
-    if hits[k] == 0
-        val lent_root = lent != Unknown && underlying(root) == lent
-        val hit = if lent_root then held_with(underlying(root), t, parts) else overlaps(root, t, parts, laundered)
-
-        hits[k] = if hit then 1 else 2
-    end if
-
-    hits[k] == 1
-end root_hit
-
-// Whether every callee of a body still has its bit: `bits` for a call the body covers, `whole` for
-// any other.
-private callees_cleared(calls: Buf[usize], inner: Buf[bool], bits: Buf[u64], whole: Buf[u64]) -> bool
-    for i in 0..<calls.len()
-        val d = calls[i]
-        val set = if inner[i] then bits else whole
-
-        if ((set[d / 64] >> u64(d % 64)) & 1) == 0 then return false
+// Whether every callee of a body still has its bit.
+private callees_cleared(calls: Buf[usize], bits: Buf[u64]) -> bool
+    for d in calls
+        if ((bits[d / 64] >> u64(d % 64)) & 1) == 0 then return false
 
     true
 end callees_cleared
 
 // The body `i` is not cleared; where that takes its number's bit away, the number is passed on.
-private lose(i: usize, plan: UntouchedPlan, alive: Buf[bool], bits: Buf[u64], whole: Buf[u64], lost: *Buf[usize])
+private lose(i: usize, plan: UntouchedPlan, alive: Buf[bool], bits: Buf[u64], lost: *Buf[usize])
     alive[i] = false
 
     val d = plan.ids[i]
-
-    clear_bit(whole, d)
 
     if ((bits[d / 64] >> u64(d % 64)) & 1) == 0 then return
 
@@ -1893,16 +1731,13 @@ end lose
 // index into the list of their mangled names, which is how a question judges each of them once, and
 // what each given type may free (`given_frees`), read once for every question. Every
 // question walks every body, so reading names and mangling types there was most of what the lowering
-// of a large program spent. `inner` marks each callee a body's calls cover (`Untouched.covered`), and
-// `through` numbers the types it writes through its parameters as `roots` numbers its roots.
+// of a large program spent.
 struct UntouchedPlan
     ids: Buf[usize]
     calls: Buf[Buf[usize]]
-    inner: Buf[Buf[bool]]
     blind: Buf[bool]
     callers: Buf[Buf[usize]]
     roots: Buf[Buf[usize]]
-    through: Buf[Buf[usize]]
     root_count: usize
     gives: Buf[Buf[usize]]
     frees: Buf[GivenFrees]
@@ -1916,7 +1751,6 @@ private plan_of(u: *Untouched) -> UntouchedPlan
 
     var ids: Buf[usize] = buf()
     var calls: Buf[Buf[usize]] = buf()
-    var inner: Buf[Buf[bool]] = buf()
     var blind: Buf[bool] = buf()
     var callers: Buf[Buf[usize]] = buf()
 
@@ -1927,48 +1761,28 @@ private plan_of(u: *Untouched) -> UntouchedPlan
         ids.push(u.ids.get(u.names[i]).unwrap())
 
         var mine: Buf[usize] = buf()
-        var mine_inner: Buf[bool] = buf()
         var unheld = false
 
         for item in u.calls[i]
             u.ids.get(item) match
                 Some(d) ->
                     mine.push(d)
-                    mine_inner.push(u.covered[i].has(item))
                     callers[d].push(i)
                 None -> unheld = true
 
         calls.push(mine)
-        inner.push(mine_inner)
         blind.push(unheld)
 
-    // A body's roots and the types it writes through its parameters are numbered as one list, so a
-    // question judges each type once whichever way a body writes it.
     var root_types: Buf[Type] = buf()
     var given_types: Buf[Type] = buf()
-    var both: Buf[Buf[Type]] = buf()
-
-    for item in u.roots
-        both.push(item)
-
-    for item in u.through_types
-        both.push(item)
-
-    val numbered = type_numbers(both, &root_types)
-    var roots: Buf[Buf[usize]] = buf()
-    var through: Buf[Buf[usize]] = buf()
-
-    for i in 0..<u.roots.len()
-        roots.push(numbered[i])
-        through.push(numbered[u.roots.len() + i])
-
+    val roots = type_numbers(u.roots, &root_types)
     val gives = type_numbers(u.gives, &given_types)
     var frees: Buf[GivenFrees] = buf()
 
     for item in given_types
         frees.push(given_frees(item, u.dropping))
 
-    val made = UntouchedPlan(ids, calls, inner, blind, callers, roots, through, root_types.len(), gives, frees)
+    val made = UntouchedPlan(ids, calls, blind, callers, roots, root_types.len(), gives, frees)
 
     u.plan = Some(made)
     made
@@ -2100,7 +1914,7 @@ private touch_stmt(s: TStmt) -> bool = s match
 private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &KindSink,
                    roots: &TypeSink, gives: &TypeSink, laundered: &CastSink, reach: &ReachSink,
                    dropping: Buf[Type], locals: Set[string], tables: Option[TraitTables], x: TExpr,
-                   aliases: Set[string], fills: Fills, b: Body, q: &QuietSink)
+                   aliases: Set[string], fills: Fills)
     note_laundered(laundered, x)
     edge_node(reach, aliases, fills, tables.is_some(), x)
 
@@ -2114,20 +1928,16 @@ private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &Kin
     *x.kind match
         // A call on a path that ends the program is `quiet_callees`' question, which a call that never
         // returns and is handed nothing a caller could have lent passes whatever it does (`sealed_callees`).
-        TCall(name, args, _, _) ->
-            if ending.has(x.kind) then exits.add(name)
-            else
-                calls.add(name)
-                q.site(site_of(name, args, b))
+        TCall(name, _, _, _) -> if ending.has(x.kind) then exits.add(name) else calls.add(name)
 
         TVCall(recv, slot, _, _, _) -> tables match
             Some(all) -> slot_callees(v, calls, reach, all, recv, slot)
             None -> hidden(v, reach, "a call through a trait object's table")
 
-        TStore(place, _, _, _) -> touch_place(v, roots, gives, locals, place, b, q)
-        TIncDec(place, _, _, _, _) -> touch_place(v, roots, gives, locals, place, b, q)
+        TStore(place, _, _, _) -> touch_place(v, roots, gives, locals, place)
+        TIncDec(place, _, _, _, _) -> touch_place(v, roots, gives, locals, place)
         TUpdate(place, _, _, _, dispatch, _, _) ->
-            touch_place(v, roots, gives, locals, place, b, q)
+            touch_place(v, roots, gives, locals, place)
 
             if dispatch.is_some() then calls.add(dispatch.unwrap().name)
 
@@ -2218,8 +2028,8 @@ private touch_slots(v: &Verdict, roots: &TypeSink, gives: &TypeSink, op: string,
 end touch_slots
 
 private touch_write(v: &Verdict, calls: &CallSink, roots: &TypeSink, gives: &TypeSink, locals: Set[string],
-                    w: TWrite, reach: &ReachSink, aliases: Set[string], fills: Fills, b: Body, q: &QuietSink)
-    touch_place(v, roots, gives, locals, w.place, b, q)
+                    w: TWrite, reach: &ReachSink, aliases: Set[string], fills: Fills)
+    touch_place(v, roots, gives, locals, w.place)
 
     if w.op != "=" || !relocation(fills, w.place, w.value) then note_store(reach.writes, aliases, w.place)
 
@@ -2228,22 +2038,13 @@ end touch_write
 
 // One write: nothing to note where it lands in a local of the body's own; otherwise the object it
 // lands in, the type of the old value where the place holds a count the write gives back (judged per
-// asked type by `gives_back_clear`), and a refusal where the object cannot be named. A value with no
-// count in it written behind a view or pointer parameter is noted as that parameter's index instead
-// (`through_param`), for the caller to judge (`through_summary`).
-private touch_place(v: &Verdict, roots: &TypeSink, gives: &TypeSink, locals: Set[string], place: TExpr,
-                    b: Body, q: &QuietSink)
+// asked type by `gives_back_clear`), and a refusal where the object cannot be named.
+private touch_place(v: &Verdict, roots: &TypeSink, gives: &TypeSink, locals: Set[string], place: TExpr)
     if own_place(place, locals) then return
 
     val pty = place_type(place)
 
     if contains_counted(pty) then gives.add(underlying(pty))
-    else
-        val j = through_param(place, b)
-
-        if j >= 0
-            q.note(j)
-            return
 
     write_root(place) match
         Some(t) -> roots.add(t)
