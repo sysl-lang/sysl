@@ -2982,6 +2982,37 @@ written_by(xs: Buf[TExpr]) -> Set[string]
     out.names
 end written_by
 
+// For each expression of a list worked out in order, whether one after it can write anything at all
+// -- an assignment, a call -- before the list is in hand. A place read out of a part before such a
+// write is not still for the rest of the list unless something keeps it (`part_needs_count`).
+writes_after(xs: Buf[TExpr]) -> Buf[bool]
+    var out: Buf[bool] = buf()
+    var later = false
+    var i = xs.len()
+
+    for _ in 0..<xs.len()
+        out.push(false)
+
+    while i > 0
+        i -= 1
+        out[i] = later
+        later = later || !changes_nothing(xs[i])
+
+    out
+end writes_after
+
+// Whether a part of a list worked out in order (`gen_parts`, `part_into`, a comparison's operands)
+// needs a count of the statement's own, taken as it is read. It does where something after it can
+// write (`after`) and nothing already holds it for the length of the list: a local a later part
+// assigns by name (`written`), and a place a later part can reach without naming it -- a captured or
+// exposed local, a global, a field or element behind a pointer -- whose count the write gives back
+// while the part still stands on it.
+part_needs_count(e: *Emit, part: TExpr, written: Set[string], after: bool) -> bool
+    val ty = texpr_type(part)
+
+    after && contains_counted(ty) && !e.layout.indirect(ty) && !held_unless(e, part, written)
+end part_needs_count
+
 // -- the edge-write summary ----------------------------------------------------------------------------
 
 // An **edge**: a counted field of a struct, of an enum's payload or of a results tuple, keyed by its
