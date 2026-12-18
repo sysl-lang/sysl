@@ -772,6 +772,12 @@ name_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) -> TE
             return function_as_callable(cx, span, name, want.unwrap().0, want.unwrap().1,
                                         callable_marks(cx.an, expected.unwrap()))
 
+        // **A function cannot stand where an enum is asked for**, so where the position's enum
+        // declares a variant of the spelling that reaches here, the variant is what the name means:
+        // `dmb(ld)` beside a program's own `ld(a, b)` is the barrier's option.
+        if variant_from_expected(cx, name, expected).is_some() then
+            return variant_expr(cx, span, name, expected)
+
         // **The name is not undefined**, the declaration being in front of the reader, so what the
         // message owes is the context that is missing rather than a typo to go looking for. Where
         // the position asks for C's function pointer outright, the missing `&` is the whole of the
@@ -1087,6 +1093,37 @@ private callable_rank(cx: &Analyzer, name: string) -> int
 
     best
 end callable_rank
+
+// **Whether a function or storage of this spelling is nearer than every enum variant a bare call of
+// it could mean** (`reference/modules.md § Resolution`: a program's own answers before an import's,
+// and an import's before the library's, whichever kind each one is). The standard module's
+// `BarrierOption` declares `ld` and `st`, and a program's own `ld(a, b)` is still the program's
+// function, as a function imported by name is, and the module's own `val st: &Fn(int) -> int` is
+// called through. Two wildcards at one level -- the standard module's auto-import is one -- tie, and
+// the tie is left as it was. A variant the module declares itself is never passed over: beside a
+// function of its spelling that is a duplicate, reported as one.
+variant_outranked(cx: &Analyzer, name: string) -> bool
+    if !may_name_variant(cx, name) then return false
+
+    for key in enums_declaring(cx.an, name)
+        if module_of(key) == cx.scope.module_name && reachable_key(cx.an, key, cx.scope) then
+            return false
+
+    if own_function_name(cx, name) || cx.an.tables.externs.has(module_qualify(cx.scope.module_name, name))
+        return true
+
+    val variant_at = import_rank(cx.an, cx.scope, name, k -> enum_of_variant(cx.an, k).is_some())
+    val function_at = import_rank(cx.an, cx.scope, name,
+                                  k -> !overload_keys(cx.an, k).is_empty() || cx.an.tables.externs.has(k))
+
+    if function_at < variant_at then return true
+
+    // Storage a sibling file keeps private ranks just inside `NoAnswer` so that it can be refused by
+    // name; it is no candidate here, and the variant keeps the name.
+    val storage_at = best_storage_rank(cx, name)
+
+    storage_at < NoAnswer - 1 && storage_at < variant_at
+end variant_outranked
 
 // **Two wildcards offering one spelling in a table of storage refuse the use and name both**, as a
 // call's and a type's do, where falling through would report the name as undefined -- which the

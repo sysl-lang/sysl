@@ -428,6 +428,22 @@ the library's
 8
 ```
 
+An enum variant the library declares yields the same way. The barriers' `BarrierOption` has variants
+`sy`, `st` and `ld`, and a program's own function of one of those names is what a call reaches. Where
+a barrier asks for the option, the bare name is still the option, because a function cannot stand
+there:
+
+```sysl
+ld(a: int, b: int) -> int = a + b
+sy() -> int = 40
+
+println(ld(1, 2), sy())
+```
+
+```output
+3 40
+```
+
 | situation | result |
 |---|---|
 | a wildcard offers a name that is also defined locally or imported selectively | the more specific one wins |
