@@ -871,11 +871,26 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
     // asked about: a variant and a struct may share a spelling, and `ImplDecl(d)` at a parameter
     // whose type is the enum is the variant however many structs are called that. Nothing else
     // could have decided it, and the expected type was there to be read.
+    //
+    // **A function or storage nearer than every variant of the spelling keeps every other call**
+    // (`variant_outranked`): with no enum asked for, a program's own `ld(a, b)` is not the standard
+    // module's `BarrierOption.ld`. Where the position does ask for the variant's enum, the variant is
+    // still what the name means, nearer storage or not -- `val e: Expr = Arith(3)` beside a module's
+    // own `const Arith: string`, as a bare `dmb(ld)` beside a function `ld` is the option.
+    val outranked = !shadowed && variant_outranked(cx, name)
+
     if !shadowed
         val wanted = variant_from_expected(cx, name, expected)
 
         if wanted.is_some() then
             return variant_call(cx, span, wanted.unwrap().0, wanted.unwrap().1, args)
+
+        // **A variant one wildcard offers beside another's function or storage of its spelling** --
+        // the standard module's auto-import being one of the wildcards -- is the two-wildcard case,
+        // which nothing but the enum's position above settles.
+        val tie = wildcard_kind_tie(cx, name)
+
+        if !tie.is_empty() then return cx.err(span, ambiguous_offer(name, tie))
 
         // **A module value beside a variant of its name is called through only where it holds
         // something callable**: a constant `Limit` cannot be called, so `Limit(3)` is the variant
@@ -960,7 +975,7 @@ private named_call(cx: &Analyzer, span: Span, callee: Expr, name: string, args: 
                 return constrained_call(cx, span, tkey.unwrap(), name, args, expected)
             _ -> ()
 
-    if !shadowed
+    if !shadowed && !outranked
         val settled = variant_from_expected(cx, name, expected)
 
         if settled.is_some() then

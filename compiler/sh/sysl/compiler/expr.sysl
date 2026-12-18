@@ -691,6 +691,16 @@ name_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) -> TE
     // belongs is the same mismatch a `usize` variable would be, not a silent adaptation. **An untyped
     // one is the literal it stands for** and takes the context's type as that literal would
     // (`untyped_const_read`).
+    //
+    // **A variant one wildcard offers and a function or storage another offers is the two-wildcard
+    // case** (`wildcard_kind_tie`), settled only by a position that asks for the variant's enum, and
+    // refused naming both wildcards everywhere else -- a call's refusal is the same.
+    if !wildcard_kind_tie(cx, name).is_empty()
+        if variant_from_expected(cx, name, expected).is_some() then
+            return variant_expr(cx, span, name, expected)
+
+        return cx.err(span, ambiguous_offer(name, wildcard_kind_tie(cx, name)))
+
     val beside = variant_beside_value(cx, span, name, expected)
 
     if beside.is_some() then return beside.unwrap()
@@ -771,6 +781,12 @@ name_expr(cx: &Analyzer, span: Span, name: string, expected: Option[Type]) -> TE
         if want.is_some() then
             return function_as_callable(cx, span, name, want.unwrap().0, want.unwrap().1,
                                         callable_marks(cx.an, expected.unwrap()))
+
+        // **A function cannot stand where an enum is asked for**, so where the position's enum
+        // declares a variant of the spelling that reaches here, the variant is what the name means:
+        // `dmb(ld)` beside a program's own `ld(a, b)` is the barrier's option.
+        if variant_from_expected(cx, name, expected).is_some() then
+            return variant_expr(cx, span, name, expected)
 
         // **The name is not undefined**, the declaration being in front of the reader, so what the
         // message owes is the context that is missing rather than a typo to go looking for. Where
@@ -1087,6 +1103,78 @@ private callable_rank(cx: &Analyzer, name: string) -> int
 
     best
 end callable_rank
+
+// **Whether a function or storage of this spelling is nearer than every enum variant a bare call of
+// it could mean** (`reference/modules.md § Resolution`: a program's own answers before an import's,
+// and an import's before the library's, whichever kind each one is). The standard module's
+// `BarrierOption` declares `ld` and `st`, and a program's own `ld(a, b)` is still the program's
+// function, as a function imported by name is, and the module's own `val st: &Fn(int) -> int` is
+// called through. Two wildcards at one level -- the standard module's auto-import is one -- tie, and
+// the tie is refused by `wildcard_kind_tie`. A variant the module declares itself is never passed
+// over: beside a function of its spelling that is a duplicate, reported as one.
+variant_outranked(cx: &Analyzer, name: string) -> bool
+    if !may_name_variant(cx, name) then return false
+
+    for key in enums_declaring(cx.an, name)
+        if module_of(key) == cx.scope.module_name && reachable_key(cx.an, key, cx.scope) then
+            return false
+
+    if own_function_name(cx, name) || cx.an.tables.externs.has(module_qualify(cx.scope.module_name, name))
+        return true
+
+    val variant_at = import_rank(cx.an, cx.scope, name, k -> enum_of_variant(cx.an, k).is_some())
+    val function_at = import_rank(cx.an, cx.scope, name,
+                                  k -> !overload_keys(cx.an, k).is_empty() || cx.an.tables.externs.has(k))
+
+    if function_at < variant_at then return true
+
+    // Storage a sibling file keeps private ranks just inside `NoAnswer` so that it can be refused by
+    // name; it is no candidate here, and the variant keeps the name.
+    val storage_at = best_storage_rank(cx, name)
+
+    storage_at < NoAnswer - 1 && storage_at < variant_at
+end variant_outranked
+
+// **A variant one wildcard offers and a function or storage another offers at the same level are two
+// offers of one name** (`reference/modules.md § Resolution`: the standard module counts as one of
+// those wildcards, so `import m.*` with a function `cvau` meets the library's `DcOp.cvau` as an
+// equal). The keys offered, in the order the wildcards were written, where that is the case --
+// nothing where the module itself declares the name, a selector binds it, or one side is nearer.
+// The caller lets a position asking for the variant's enum settle it first, and refuses the rest
+// naming both wildcards.
+wildcard_kind_tie(cx: &Analyzer, name: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    if !may_name_variant(cx, name) then return out
+
+    val own = module_qualify(cx.scope.module_name, name)
+
+    if declares(cx.an, own) || declares(cx.an, file_private_key(cx.an, cx.scope.src.name, own)) then
+        return out
+
+    val is_variant: &Fn(string) -> bool = k -> enum_of_variant(cx.an, k).is_some()
+    val is_other: &Fn(string) -> bool = k ->
+        !overload_keys(cx.an, k).is_empty() || cx.an.tables.externs.has(k) || a_consts(cx).has(k) ||
+            a_vals(cx).has(k) || a_extern_vars(cx).has(k)
+
+    val variant_at = import_rank(cx.an, cx.scope, name, is_variant)
+    val other_at = import_rank(cx.an, cx.scope, name, is_other)
+
+    // Equal and even: both are wildcard offers of one level, neither a selector's.
+    if variant_at >= NoAnswer || variant_at != other_at || variant_at % 2 != 0 then return out
+
+    val offers = offered_by(cx.an, cx.scope, name, k -> is_variant(k) || is_other(k))
+    var variants = 0
+    var others = 0
+
+    for key in offers
+        if is_variant(key) then variants += 1
+        if is_other(key) then others += 1
+
+    if variants > 0 && others > 0 && offers.len() > 1 then out = offers
+
+    out
+end wildcard_kind_tie
 
 // **Two wildcards offering one spelling in a table of storage refuse the use and name both**, as a
 // call's and a type's do, where falling through would report the name as undefined -- which the

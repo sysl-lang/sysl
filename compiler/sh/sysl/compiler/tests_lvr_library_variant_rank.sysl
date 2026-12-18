@@ -1,0 +1,346 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+
+// A bare name is ranked by where it was written, not by what kind of declaration it is
+// (`reference/modules.md § Resolution`): a program's own answers before an import's, and an import's
+// before the library's. The standard module's register and cache forms brought five enums into every
+// program -- `BarrierOption` (`sy`, `st`, `ld`, `ish`…), `TlbiOp`, `DcOp`, `IcOp` and `AtOp` -- and a
+// call asked the variant tables before the function table, so a program's own `ld(a, b)` was refused
+// as "variant 'ld' carries nothing". The function, the extern and the storage nearer than the variant
+// keep the call now; the variant still answers where nothing nearer claims the spelling, and wherever
+// the position asks for its enum.
+
+private lvr_ran(text: string) -> string = xvr_ran([("main.sysl", text)])
+
+private lvr_said(text: string) -> string = xvr_ir([("main.sysl", text)])
+
+// Every variant the standard module's register and cache forms declare, enum by enum.
+private lvr_variants() -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for name in ["sy", "st", "ld", "ish", "ishst", "ishld", "nsh", "nshst", "nshld", "osh", "oshst",
+                 "oshld", "vmalle1", "vmalle1is", "vae1", "vae1is", "vale1", "vale1is", "aside1",
+                 "aside1is", "vaae1", "vaae1is", "vaale1", "vaale1is", "civac", "cvac", "cvau", "ivac",
+                 "zva", "iallu", "ialluis", "ivau", "s1e1r", "s1e1w", "s1e0r", "s1e0w"]
+        out.push(name)
+
+    out
+end lvr_variants
+
+// The same program on an AArch64 machine, where the barriers are instructions: its own errors, or
+// nothing and its LLVM text.
+private lvr_aarch64(text: string) -> (string, string) = lvr_aarch64_files([("main.sysl", text)])
+
+private lvr_aarch64_files(files: []const (string, string)) -> (string, string)
+    val t = target_named("aarch64-freestanding").unwrap()
+    var units: Buf[Program] = buf()
+
+    std_units(std_root().unwrap(), t) match
+        Err(why) -> return (why, "")
+        Ok(library) ->
+            for item in library
+                units.push(item)
+
+    for i in 0..<files.len
+        val parsed = parse(source_of(files[i].0, files[i].1), t)
+
+        if !parsed.ok() then return (parsed.report.at(0).message, "")
+
+        units.push(parsed.program)
+
+    val done = analyze_produced(units, t, buf(), true)
+
+    if !errors_of(done.reported).is_empty() then return (analysis_report(errors_of(done.reported)), "")
+
+    val whole = program_of(done, done.main_module)
+    var own: Buf[string] = buf()
+
+    own.push("")
+
+    val pr = post_analysis_checks(done.an, whole, own)
+
+    if !errors_of(done.an.diagnostics()).is_empty() then
+        return (analysis_report(errors_of(done.an.diagnostics())), "")
+
+    ("", ir_print_module(codegen_with_gaps(prune(strip_tests(whole), own), t, pr).0))
+end lvr_aarch64_files
+
+// EMIT's helpers, reduced: the shape that passed on 0.20 and was refused on 0.21.0.
+@test("a program's own function named like a barrier option is called")
+lvr_own_function()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_ran("ld(a: int, b: int) -> int = a + b\n" +
+                      "st(x: int) -> int = x * 2\n\n" +
+                      "println(ld(1, 2), st(3))\n"), "3 6\n")
+
+// Every variant of all five enums, each beside a function of its spelling, called with one value.
+@test("every register and cache option's spelling may be a program's own function")
+lvr_every_variant_spelling()
+    if xvr_no_library() then return
+
+    var text = ""
+    var call = "println("
+    var want = ""
+
+    for i in 0..<lvr_variants().len()
+        val name = lvr_variants()[i]
+
+        text += s"$name(x: int) -> int = x + $i\n"
+
+        if i > 0
+            call += ", "
+            want += " "
+
+        call += s"$name($i)"
+        want += s"${2 * i}"
+
+    assert_eq(lvr_ran(text + "\n" + call + ")\n"), want + "\n")
+
+// The empty pair names a variant only where nothing nearer has the spelling: a nullary function of
+// one is the call.
+@test("a nullary function named like a barrier option is called, not read as the option")
+lvr_nullary_function()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_ran("sy() -> int = 40\nvmalle1() -> string = \"tlb\"\n\nprintln(sy(), vmalle1())\n"),
+              "40 tlb\n")
+
+@test("an extern named like a barrier option is the call")
+lvr_own_extern()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_ran("extern \"abs\" ld(x: int) -> int\nprivate extern \"abs\" civac(x: int) -> int\n\n" +
+                      "println(ld(-4), civac(-5))\n"), "4 5\n")
+
+// A module `val` holding a callable is called through, as the module's own storage always is.
+@test("module storage holding a callable, named like an option, is called through")
+lvr_module_storage_callable()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_ran("val ish: &Fn(int) -> int = x -> x + 1000\nvar ivau: &Fn(int) -> int = x -> x - 1\n\n" +
+                      "println(ish(1), ivau(1))\n"), "1001 0\n")
+
+@test("module storage of a plain value named like an option reads as the value")
+lvr_module_storage_value()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_ran("val osh: int = 77\nconst zva = 5\n\nprintln(osh + 1, zva * 2)\n"), "78 10\n")
+
+// The nearer bindings never met the bug; they are held here beside the ones that did.
+@test("a local, a parameter, a nested function and a method named like an option")
+lvr_nearer_bindings()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_ran("struct Cpu\n    base: int\n\nimpl Cpu\n    ld(self, a: int) -> int = self.base + a\n\n" +
+                      "twice(st: (int) -> int, x: int) -> int = st(st(x))\n\n" +
+                      "main() =\n" +
+                      "  nsh(a: int) -> int = a * 3\n\n" +
+                      "  val vae1 = (a: int) -> a - 1\n\n" +
+                      "  println(nsh(5), vae1(10), twice(x -> x + 1, 0), Cpu(10).ld(5))\n"),
+              "15 9 2 15\n")
+
+// A name imported by name is nearer than any wildcard, the standard module's auto-import included.
+@test("a function imported by name, named like an option, is called")
+lvr_imported_function()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("m/m.sysl", "module m\n\nld(a: int, b: int) -> int = a * b\n\nst(x: int) -> int = x + 500\n"),
+                       ("main.sysl", "import m.ld\nimport m.st\n\nprintln(ld(6, 7), st(1))\n")]), "42 501\n")
+
+// The program's own function is nearer than a wildcard's variant as it is than the library's.
+@test("a program's own function is called beside a wildcard's variant of its spelling")
+lvr_own_function_beside_wildcard_variant()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("m/m.sysl", "module m\n\nenum Op\n    Spin\n    Halt\n"),
+                       ("main.sysl", "import m.*\n\nSpin(n: int) -> int = n + 9\n\n" +
+                                     "val o: Op = Halt\n\nprintln(Spin(1), o == Op.Halt)\n")]), "10 true\n")
+
+// A wildcard's `enum Expr` with a variant `Arith(n: int)`, beside a program that declares `own` and
+// then runs `body`; `val_of` reads a value of the enum back as a number.
+private lvr_beside(own: string, body: string) -> string =
+    xvr_ran([("m/m.sysl", "module m\n\nenum Expr\n    Arith(n: int)\n    Lit\n"),
+             ("main.sysl", "import m.*\n\n" + own + "\n\nval_of(e: Expr) -> int = e match\n" +
+                           "    Arith(n) -> n\n    Lit -> 0\n\n" + body)])
+
+private lvr_const_arith() -> string = "private const Arith: string = \"x\""
+
+// Nearer storage keeps a bare call, but where the position asks for the variant's enum the call is
+// the variant -- at an annotated binding, inside a payload the position types, at a declared return
+// and at a parameter.
+@test("beside nearer storage, an annotated binding's call constructs the variant")
+lvr_enum_asked_at_binding()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(), "val e: Expr = Arith(3)\n\nprintln(val_of(e), Arith + \"!\")\n"),
+              "3 x!\n")
+
+@test("beside nearer storage, a call inside Some or Err at the enum constructs the variant")
+lvr_enum_asked_in_payload()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(),
+                         "val o: Option[Expr] = Some(Arith(4))\nval r: Result[int, Expr] = Err(Arith(5))\n\n" +
+                         "val got = r match\n    Err(e) -> val_of(e)\n    Ok(n) -> n\n\n" +
+                         "println(val_of(o.unwrap()), got)\n"),
+              "4 5\n")
+
+@test("beside nearer storage, a call at a declared return of the enum constructs the variant")
+lvr_enum_asked_at_return()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(),
+                         "made(n: int) -> Expr = Arith(n * 2)\n\nfrom_block(n: int) -> Expr\n    return Arith(n + 1)\n\n" +
+                         "println(val_of(made(3)), val_of(from_block(6)))\n"),
+              "6 7\n")
+
+@test("beside nearer storage, a call at a parameter of the enum constructs the variant")
+lvr_enum_asked_at_argument()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_beside(lvr_const_arith(), "println(val_of(Arith(8)), Arith)\n"), "8 x\n")
+
+// The same wildcard enum beside a module `p` that declares `own` -- module storage, not a script's
+// top-level local, which would shadow every declaration -- and whose `go()` reads `Arith` three ways.
+private lvr_module_beside(own: string) -> string =
+    xvr_ran([("m/m.sysl", "module m\n\nenum Expr\n    Arith(n: int)\n    Lit\n"),
+             ("p/p.sysl", "module p\n\nimport m.*\n\n" + own + "\n\nval_of(e: Expr) -> int = e match\n" +
+                          "    Arith(n) -> n\n    Lit -> 0\n\ngo()\n    val e: Expr = Arith(2)\n\n" +
+                          "    println(val_of(e), Arith(2), val_of(Arith(9)))\n"),
+             ("main.sysl", "p.go()\n")])
+
+// The nearer kinds that are callable: each is called where no enum is asked for, and the variant is
+// constructed where one is.
+@test("beside a callable module value, the enum's position still picks the variant")
+lvr_enum_asked_beside_callable_value()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_module_beside("private val Arith: &Fn(int) -> int = x -> x * 100"), "2 200 9\n")
+
+@test("beside the module's own function, the enum's position still picks the variant")
+lvr_enum_asked_beside_own_function()
+    if xvr_no_library() then return
+
+    assert_eq(lvr_module_beside("Arith(n: int) -> int = n + 1000"), "2 1002 9\n")
+
+// The standard module counts as one of a file's wildcards (`reference/modules.md § Resolution`), so a
+// wildcard's function, constant or value named like one of its variants is two wildcards offering one
+// name: refused naming both, never the variant's "carries nothing" and never a silent pick.
+private lvr_offer_clash(m: string, main: string) -> string =
+    xvr_ir([("m/m.sysl", "module m\n\n" + m + "\n"), ("main.sysl", "import m.*\n\n" + main)])
+
+private lvr_both_named() -> string =
+    "'cvau' is offered by 'sysl.*' and 'm.*' — import it selectively, or write the module it comes from"
+
+@test("a wildcard's function named like a library variant is refused naming both wildcards")
+lvr_wildcard_function()
+    if xvr_no_library() then return
+
+    val said = lvr_offer_clash("cvau(x: int) -> int = x * 10", "println(cvau(4))\n")
+
+    assert(said.contains(lvr_both_named()), said)
+    assert(!said.contains("carries nothing"), said)
+
+@test("and so is the bare name, read as a value")
+lvr_wildcard_function_bare()
+    if xvr_no_library() then return
+
+    val said = lvr_offer_clash("cvau(x: int) -> int = x * 10", "val c = cvau\n\nprintln(c == c)\n")
+
+    assert(said.contains(lvr_both_named()), said)
+
+@test("a wildcard's constant named like a library variant is refused naming both, read or called")
+lvr_wildcard_const()
+    if xvr_no_library() then return
+
+    val read = lvr_offer_clash("const cvau: int = 3", "println(cvau + 1)\n")
+    val called = lvr_offer_clash("const cvau: int = 3", "println(cvau(1))\n")
+
+    assert(read.contains(lvr_both_named()), read)
+    assert(called.contains(lvr_both_named()), called)
+    assert(!called.contains("carries nothing"), called)
+
+@test("a selective import of the wildcard's function settles it for the function")
+lvr_selective_settles()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("m/m.sysl", "module m\n\ncvau(x: int) -> int = x * 10\n\nhalf(x: int) -> int = x / 2\n"),
+                       ("main.sysl", "import m.*\nimport m.{cvau}\n\nprintln(cvau(4), half(8))\n")]), "40 4\n")
+
+@test("where the position asks for the library's enum, it settles the tie")
+lvr_position_settles_tie()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("m/m.sysl", "module m\n\ncvau(x: int) -> int = x * 10\n"),
+                       ("main.sysl", "import m.*\n\nval o: DcOp = cvau\n\nprintln(o == DcOp.cvau, m.cvau(4))\n")]),
+              "true 40\n")
+
+// A callable position is no enum, so it settles nothing: only a selector or the module's path does.
+@test("a callable position is still the two-wildcard refusal")
+lvr_callable_position_still_refused()
+    if xvr_no_library() then return
+
+    val said = lvr_offer_clash("cvau(x: int) -> int = x * 10", "val f: &Fn(int) -> int = cvau\n\nprintln(f(4))\n")
+
+    assert(said.contains(lvr_both_named()), said)
+
+// `dmb(ld)` beside a wildcard's own `ld(a, b)`: the barrier asks for its option, which settles it.
+@test("the barrier's option is still the bare name beside a wildcard's function of its spelling")
+lvr_barrier_beside_wildcard_function()
+    if std_root().is_err() then return
+
+    val built = lvr_aarch64_files([("m/m.sysl", "module m\n\nld(a: int, b: int) -> int = a + b\n"),
+                                   ("main.sysl", "import m.*\n\n@export(\"go\")\ngo() -> int\n" +
+                                                 "    dmb(ld)\n    dsb(ld)\n    7\n")])
+
+    assert_eq(built.0, "")
+    assert(built.1.contains("dmb ld"), built.1)
+    assert(built.1.contains("dsb ld"), built.1)
+
+// The neighbour that must not move: with nothing nearer, the name is still the option, and the call
+// is refused in the words it always was.
+@test("with nothing nearer, a call of an option's name is still told it carries nothing")
+lvr_variant_still_answers()
+    if xvr_no_library() then return
+
+    val said = lvr_said("println(ld(1, 2))\n")
+
+    assert(said.contains("variant 'ld' carries nothing, so it is written as a name on its own"), said)
+
+// A function cannot stand where the barrier's enum is asked for, so the bare name there is the option
+// whatever the program declares of its spelling.
+@test("the bare option still reaches the barrier beside functions of its spelling")
+lvr_barrier_beside_functions()
+    if std_root().is_err() then return
+
+    val built = lvr_aarch64("sy() -> int = 1\nld(a: int, b: int) -> int = a + b\nst(x: int) -> int = x\n" +
+                            "ish(x: int) -> int = x\n\n" +
+                            "@export(\"go\")\ngo() -> int\n" +
+                            "    dmb(sy)\n    dmb(ld)\n    dsb(st)\n    dmb(ish)\n" +
+                            "    sy() + ld(1, 2) + st(3) + ish(4)\n")
+
+    assert_eq(built.0, "")
+    assert(built.1.contains("dmb sy"), built.1)
+    assert(built.1.contains("dmb ld"), built.1)
+    assert(built.1.contains("dsb st"), built.1)
+    assert(built.1.contains("dmb ish"), built.1)
+
+// Storage and nested functions of an option's spelling, beside the barrier asking for the option.
+@test("the bare option still reaches the barrier beside storage and a nested function of its spelling")
+lvr_barrier_beside_storage()
+    if std_root().is_err() then return
+
+    val built = lvr_aarch64("val osh: int = 7\nval ish: &Fn(int) -> int = x -> x\n\n" +
+                            "@export(\"go\")\ngo() -> int\n" +
+                            "    nsh(a: int) -> int = a\n\n" +
+                            "    dmb(osh)\n    dmb(ish)\n    dmb(nsh)\n" +
+                            "    osh + ish(1) + nsh(2)\n")
+
+    assert_eq(built.0, "")
+    assert(built.1.contains("dmb osh"), built.1)
+    assert(built.1.contains("dmb ish"), built.1)
+    assert(built.1.contains("dmb nsh"), built.1)
