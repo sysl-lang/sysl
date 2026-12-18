@@ -150,7 +150,7 @@ the call.
 ### `at`
 
 ```sysl
-at[T](const op: AtOp, va: *T) -> u64
+at[T](const op: AtOp, va: *const T) -> u64
 ```
 
 Translates the address a pointer holds, on AArch64, and answers `PAR_EL1`: `at(s1e1r, p)`.
@@ -659,7 +659,7 @@ Invalidates the instruction cache block holding an address, on AArch64: `ic(ivau
 ### `ic`
 
 ```sysl
-ic[T](const op: IcOp, addr: *T)
+ic[T](const op: IcOp, addr: *const T)
 ```
 
 Invalidates the instruction cache block a pointer points into, on AArch64: `ic(ivau, code)`.

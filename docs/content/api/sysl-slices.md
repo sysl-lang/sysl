@@ -30,7 +30,7 @@ between the two; only what it costs does.
 
 ## Index
 
-[`INSERTION_LIMIT`](#insertion_limit) [`align_down`](#align_down) [`align_up`](#align_up) [`align_up`](#align_up-1) [`align_up_wrapping`](#align_up_wrapping) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
+[`INSERTION_LIMIT`](#insertion_limit) [`align_down`](#align_down) [`align_up`](#align_up) [`align_up`](#align_up-1) [`align_up`](#align_up-2) [`align_up_wrapping`](#align_up_wrapping) [`as_mut_ptr`](#as_mut_ptr) [`as_ptr`](#as_ptr) [`binary_search`](#binary_search) [`binary_search_by`](#binary_search_by) [`binary_search_by_key`](#binary_search_by_key) [`contains`](#contains) [`copy`](#copy) [`copy`](#copy-1) [`copy_exact`](#copy_exact) [`copy_exact`](#copy_exact-1) [`dedup`](#dedup) [`dedup_by`](#dedup_by) [`dedup_by_key`](#dedup_by_key) [`dot`](#dot) [`ends_with`](#ends_with) [`equal`](#equal) [`fill`](#fill) [`index_of`](#index_of) [`index_of_from`](#index_of_from) [`is_aligned`](#is_aligned) [`is_aligned`](#is_aligned-1) [`is_partitioned`](#is_partitioned) [`is_sorted`](#is_sorted) [`is_sorted_by`](#is_sorted_by) [`is_sorted_by_key`](#is_sorted_by_key) [`last_index_of`](#last_index_of) [`last_index_of_from`](#last_index_of_from) [`max`](#max) [`max_by`](#max_by) [`max_by_key`](#max_by_key) [`max_index`](#max_index) [`median_sorted`](#median_sorted) [`merge`](#merge) [`merge_by`](#merge_by) [`min`](#min) [`min_by`](#min_by) [`min_by_key`](#min_by_key) [`min_index`](#min_index) [`partition`](#partition) [`partition_point`](#partition_point) [`percentile_sorted`](#percentile_sorted) [`reverse`](#reverse) [`rotate_left`](#rotate_left) [`rotate_right`](#rotate_right) [`sort`](#sort) [`sort_by`](#sort_by) [`sort_by_key`](#sort_by_key) [`sort_stable`](#sort_stable) [`sort_stable_by`](#sort_stable_by) [`sort_stable_by_key`](#sort_stable_by_key) [`split_at`](#split_at) [`starts_with`](#starts_with) [`sum`](#sum) [`swap`](#swap) [`zeroize`](#zeroize) [`Elements`](#elements) [Elements for []const E](#elements-for-const-e) [Elements for [N]E](#elements-for-ne)
 
 ## Constants
 
@@ -87,6 +87,18 @@ that hides a missing call until the day it does not.
 is computed with means something only for a power of two; any other value answers an address that
 is not aligned to anything, which is what a release build does, exactly as C would. Zero is not a
 power of two.
+
+### `align_up`
+
+```sysl
+align_up[T](p: *const T, alignment: usize) -> *const T
+```
+
+`align_up` for a pointer to read-only data: a `*const T` in, a `*const T` out.
+
+One overload set with the mutable form, so one import brings both and the argument's own type
+picks: a `*T` is answered as a `*T`, a `*const T` (what `as_ptr` answers) as a `*const T`, and the
+answer never gains write access it was not given. Everything else is as the mutable form says.
 
 ### `align_up`
 
@@ -403,6 +415,9 @@ The question `align_up` answers by construction, asked on its own -- for an asse
 raw layer, or to find out whether over-sizing the storage was needed at all. **A power of two is
 assumed here too**, though this one is a remainder rather than a mask, so a value that is not one
 answers a real question about divisibility rather than nonsense.
+
+**It takes a `*const T`, which a `*T` converts to**, so a pointer to read-only data (`as_ptr`) and a
+mutable one are both asked the same way.
 
 ### `is_aligned`
 
