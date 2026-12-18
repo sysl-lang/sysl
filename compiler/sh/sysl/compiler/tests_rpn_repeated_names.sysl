@@ -1,0 +1,225 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A name taken twice in one list is refused at the second, and the diagnostic says on which line
+// the first was: a struct's or union's fields, an enum's variants and a variant's payload fields, and
+// the parameters of a function, a method and a closure.
+
+private rpn_outcome(text: string) -> (string, int)
+    val root = make_temp_dir("sysl-rpn").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(root, None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), -1)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", -1)
+        Ok(out) -> (out.text + out.err.unwrap_or(""), shell_status(out.status))
+end rpn_outcome
+
+private rpn_prints(text: string, want: string)
+    if xvr_no_library() then return
+
+    val out = rpn_outcome(text)
+
+    assert_eq(out.0, want)
+    assert_eq(out.1, 0)
+
+private rpn_refused(text: string, part: string)
+    if xvr_no_library() then return
+
+    val out = rpn_outcome(text)
+
+    assert_eq(out.1, -1, out.0)
+    assert(out.0.index_of(part).is_some(), out.0)
+
+@test("a field written twice in a struct is refused at the second, naming the first")
+rpn_struct_field()
+    rpn_refused(raw"""
+struct P
+    a: int
+    a: string
+
+main()
+    val p = P(1, "x")
+    println(p.a)
+""", "the field 'a' is declared twice — it is already one on line 2")
+
+@test("the second declaration is the one the diagnostic points at")
+rpn_struct_field_position()
+    rpn_refused(raw"""
+struct P
+    a: int
+    a: string
+
+main()
+    println(1)
+""", "main.sysl:3:")
+
+@test("a field is refused twice in a generic struct")
+rpn_generic_struct_field()
+    rpn_refused(raw"""
+struct P[T]
+    a: T
+    a: int
+
+main()
+    println(1)
+""", "the field 'a' is declared twice — it is already one on line 2")
+
+@test("and in a struct closed by an 'end' marker, where the repeat is not adjacent")
+rpn_struct_field_with_end()
+    rpn_refused(raw"""
+struct P
+    a: int
+    b: int
+    a: int
+end P
+
+main()
+    println(1)
+""", "the field 'a' is declared twice — it is already one on line 2")
+
+@test("and in a union")
+rpn_union_field()
+    rpn_refused(raw"""
+union U
+    a: u32
+    a: f32
+
+main()
+    println(1)
+""", "the field 'a' is declared twice — it is already one on line 2")
+
+@test("a field written twice in one variant's payload is refused")
+rpn_payload_field()
+    rpn_refused(raw"""
+enum Shape
+    Circle(r: int, r: int)
+    Square(s: int)
+
+main()
+    println(1)
+""", "the field 'r' is declared twice — it is already one on line 2")
+
+@test("the same payload field name in two different variants is not a repeat")
+rpn_payload_field_in_two_variants()
+    rpn_prints(raw"""
+enum Shape
+    Circle(side: int)
+    Square(side: int)
+
+main()
+    val s = Square(4)
+
+    s match
+        Square(side) -> println(side)
+        Circle(_) -> println(0)
+""", "4\n")
+
+@test("a variant name used twice in one enum is refused")
+rpn_variant_name()
+    rpn_refused(raw"""
+enum Shape
+    Circle(r: int)
+    Square(s: int)
+    Circle(q: int)
+
+main()
+    println(1)
+""", "the variant 'Circle' is declared twice — it is already one on line 2")
+
+@test("a parameter written twice in a function is refused")
+rpn_function_parameter()
+    rpn_refused(raw"""
+f(x: int, x: int) -> int = x
+
+main()
+    println(f(1, 2))
+""", "the parameter 'x' is declared twice — it is already one on line 1")
+
+@test("and in a method")
+rpn_method_parameter()
+    rpn_refused(raw"""
+struct P
+    n: int
+
+    m(self, x: int, x: int) -> int = x
+
+main()
+    println(P(1).m(1, 2))
+""", "the parameter 'x' is declared twice — it is already one on line 4")
+
+@test("and in a closure, parenthesised and typed")
+rpn_closure_parameter()
+    rpn_refused(raw"""
+main()
+    val f = (x: int, x: int) -> x
+
+    println(f(1, 2))
+""", "the parameter 'x' is declared twice — it is already one on line 2")
+
+@test("and in a closure whose parameters carry no types")
+rpn_closure_parameter_untyped()
+    rpn_refused(raw"""
+main()
+    val f: &Fn(int, int) -> int = (a, a) -> a
+
+    println(f(1, 2))
+""", "the parameter 'a' is declared twice")
+
+@test("distinct names in each of those lists are still accepted")
+rpn_distinct_names_run()
+    rpn_prints(raw"""
+struct P
+    a: int
+    b: int
+
+    sum(self, x: int, y: int) -> int = self.a + self.b + x + y
+
+main()
+    val f = (u: int, v: int) -> u + v
+
+    println(P(1, 2).sum(3, 4) + f(5, 6))
+""", "21\n")
+
+@test("a name written twice in a call's named arguments, a generic list or beside a method stays refused")
+rpn_neighbours_stay_refused()
+    rpn_refused(raw"""
+struct P
+    a: int
+    b: int
+
+main()
+    val p = P(a = 1, a = 2)
+""", "'a' is given twice")
+    rpn_refused(raw"""
+struct S[T, T]
+    a: int
+
+main()
+    println(1)
+""", "'T' is already a parameter of this list")
+    rpn_refused(raw"""
+struct P
+    a: int
+
+    a(self) -> int = 5
+
+main()
+    println(1)
+""", "type 'P' has both a field and a member named 'a'")
