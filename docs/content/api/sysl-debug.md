@@ -107,7 +107,7 @@ is named after the function it was written in.
 ```sysl
 struct ErrorTrace
     count: usize
-    sites: [32]*u8
+    sites: [32]*const u8
 ```
 
 A copy of the current thread's trace, origin first. It holds the sites by address -- they are

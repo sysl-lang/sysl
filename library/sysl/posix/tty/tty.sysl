@@ -1,7 +1,7 @@
 module sysl.posix.tty
 @requires(posix, libc)
 
-import sysl.text.{cstring, from_cstring}
+import sysl.env
 
 /** Whether escapes should be written at all.
  *
@@ -49,8 +49,10 @@ import sysl.text.{cstring, from_cstring}
 // Declared in this file rather than added to `sysl.sys`, following `sysl.fs`: `sysl.sys` is the
 // printing-and-reading core, it carries no capability, and a POSIX-only symbol in it would be a
 // requirement filed where nothing declares one.
+//
+// The environment is read through `sysl.env`, whose hook is the library's one `getenv` declaration,
+// so no second declaration of the C symbol can disagree with it.
 private[sysl] extern "isatty" c_isatty(fd: int) -> int
-private[sysl] extern "getenv" c_getenv(name: *u8) -> *u8
 
 /** The two descriptors POSIX fixes. Named rather than written as 1 and 2 at each call, so no caller
  * has to know which is which.
@@ -66,21 +68,11 @@ private stderr_fd() -> int = 2
  */
 is_tty(fd: int) -> bool = c_isatty(fd) != 0
 
-/** What the environment says, as the pointer C hands back -- null where the name is unset, which is a
- * different thing from set-and-empty and is why the two callers below check different things.
- */
-private env(name: string) -> *u8
-    val n = cstring(name)
-
-    c_getenv(n.ptr)
-
 /** `NO_COLOR` disables colour by being **present and non-empty**, whatever it contains. A program
- * looking for a particular value has misread the convention: `NO_COLOR=0` means no colour.
+ * looking for a particular value has misread the convention: `NO_COLOR=0` means no colour. A value
+ * that is not UTF-8 is set and not empty, so it disables colour too.
  */
-private no_color() -> bool
-    val p = env("NO_COLOR")
-
-    p != null && p[0] != 0
+private no_color() -> bool = env.is_set("NO_COLOR") && env.get("NO_COLOR") != Some("")
 
 /** A terminal that cannot render an escape says so as `TERM=dumb`.
  *
@@ -88,15 +80,7 @@ private no_color() -> bool
  * environment rather than the program's input, this is a question with only two useful answers, and
  * refusing to colour because a locale wrote a non-UTF-8 `TERM` would be a worse outcome than either.
  */
-private dumb_term() -> bool
-    val p = env("TERM")
-
-    if p == null then return false
-
-    from_cstring(p) match
-        Ok(s)  -> s == "dumb"
-        Err(_) -> false
-end dumb_term
+private dumb_term() -> bool = env.get("TERM") == Some("dumb")
 
 /** The environment's half of the answer: whether colour is wanted here at all, said without reference
  * to any descriptor.
