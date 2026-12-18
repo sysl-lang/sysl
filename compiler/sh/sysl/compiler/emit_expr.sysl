@@ -1096,14 +1096,15 @@ end gen_logical
 // overwhelming majority of comparisons are. A **chain** stops at the first comparison that fails,
 // with each operand still evaluated exactly once.
 private gen_compare(e: *Emit, operands: Buf[TExpr], cmps: Buf[TCmp]) -> Val
-    // An operand a later one assigns the local of is held by a count of its own (`gen_parts`).
+    // An operand a later one can write the place of is held by a count of its own (`gen_parts`).
     val written = written_by(operands)
+    val after = writes_after(operands)
 
     if cmps.len() == 1
-        val lv = gen_part(e, operands[0], written)
+        val lv = gen_part(e, operands[0], written, after[0])
 
         return identity_link(e, cmps[0], texpr_type(operands[0]), texpr_type(operands[1]), lv,
-                             gen_part(e, operands[1], written))
+                             gen_part(e, operands[1], written, after[1]))
 
     val slot = alloca(e, fresh_reg(e), l_i1())
 
@@ -1125,9 +1126,9 @@ private gen_compare(e: *Emit, operands: Buf[TExpr], cmps: Buf[TCmp]) -> Val
         push_temps(e)
         push_owned(e)
 
-        if k == 0 then left = gen_part(e, operands[0], written)
+        if k == 0 then left = gen_part(e, operands[0], written, after[0])
 
-        val right = gen_part(e, operands[k + 1], written)
+        val right = gen_part(e, operands[k + 1], written, after[k + 1])
         val c = identity_link(e, cmps[k], texpr_type(operands[k]), texpr_type(operands[k + 1]), left,
                               right)
 
@@ -1672,28 +1673,29 @@ end gen_struct_new
 // The parts of a value being built, worked out in order.
 //
 // A part is read borrowed from wherever it is held, and the value built from it takes its counts only
-// once every part is in hand. **A later part that assigns the local an earlier one was read from**
-// gives that local's count back in between -- `Wrap(m, k match _ -> (m = other; 2))` would build a
-// value around an object already freed -- so there the part is held by a count of the statement's
-// own, taken as it is read (`held_unless`), which the destination then takes over or the statement
-// gives back.
+// once every part is in hand. **A later part that can write what an earlier one was read from** gives
+// that count back in between -- `Wrap(m, k match _ -> (m = other; 2))` would build a value around an
+// object already freed, and so would `g + bump()` where `bump` assigns the captured `g` -- so there
+// the part is held by a count of the statement's own, taken as it is read (`part_needs_count`), which
+// the destination then takes over or the statement gives back.
 gen_parts(e: *Emit, parts: Buf[TExpr]) -> Buf[Val]
     var vals: Buf[Val] = buf()
     val written = written_by(parts)
+    val after = writes_after(parts)
 
-    for item in parts
-        vals.push(gen_part(e, item, written))
+    for i in 0..<parts.len()
+        vals.push(gen_part(e, parts[i], written, after[i]))
 
     vals
 end gen_parts
 
-// One of them, where `written` is what the whole list assigns.
-private gen_part(e: *Emit, item: TExpr, written: Set[string]) -> Val
+// One of them, where `written` is what the whole list assigns by name and `after` says whether a
+// later part can write anything at all.
+private gen_part(e: *Emit, item: TExpr, written: Set[string], after: bool) -> Val
     val v = gen_expr(e, item)
     val ty = texpr_type(item)
 
-    if !written.is_empty() && contains_counted(ty) && !e.layout.indirect(ty) && held(e, item) &&
-       !held_unless(e, item, written) then
+    if part_needs_count(e, item, written, after)
         retain_value(e, ty, v)
         own_temp(e, v, ty)
     end if

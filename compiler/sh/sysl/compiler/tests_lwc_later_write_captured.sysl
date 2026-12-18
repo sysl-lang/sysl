@@ -1,0 +1,282 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A part read from a place a later part can write without naming it.**
+//
+// The parts of a string `+`, a comparison, a struct, enum or array literal are worked out left to
+// right and read borrowed, the value taking its counts only once every part is in hand. A local a
+// nested function captures, a field or element behind a pointer, or a field of such a local is not
+// still while a later part runs: a call there can assign it, and the assignment gives back the count
+// the earlier part was read under. Each program here reads such a part, lets a later part replace
+// it, and uses what was read; a use after free shows as garbage text, a `drop` printed before the
+// use, or a wrong value -- and under ASan as a report.
+//
+// `Node` prints when it is freed, so the order of the `drop` lines is part of what is pinned.
+
+private lwc_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end lwc_ready
+
+private lwc_prelude() -> string = raw"""
+    struct Node
+        value: int
+
+    impl Drop for Node
+        drop(self) = println(s"drop ${self.value}")
+
+    struct Pair
+        a: &Node
+        b: int
+
+    struct Holder
+        name: string
+        node: &Node
+
+    var k = 0
+
+    """
+
+// What a program prints and whether it came back cleanly.
+private lwc_ran(text: string) -> (string, bool)
+    val root = make_temp_dir("sysl-lwc").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", lwc_prelude() + text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return (failure_text(why), false)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> ("the program that was built could not be run", false)
+        Ok(out) -> (out.text, out.status.ok())
+end lwc_ran
+
+private lwc_prints(text: string, expected: string)
+    if !lwc_ready() then return
+
+    val got = lwc_ran(text)
+
+    assert_eq(got.0, expected)
+    assert(got.1, "the program printed what was expected and did not exit cleanly")
+end lwc_prints
+
+// -- a captured local ----------------------------------------------------------------------------
+
+@test("a string + whose right side calls a function that assigns the captured left local")
+lwc_concat_call_assigns_captured()
+    lwc_prints(raw"""
+        var t = s"aaa${k}"
+
+        bump() -> string
+            t = s"bbb${k}"
+            "!"
+
+        println(t + bump(), t)
+        """, "aaa0! bbb0\n")
+
+@test("a string + whose right side assigns the left local by name, the local captured elsewhere")
+lwc_concat_assigns_captured_by_name()
+    lwc_prints(raw"""
+        var t = s"aaa${k}"
+
+        peek() -> int
+            println(t)
+            0
+
+        val joined = t + (k match
+            _ ->
+                t = s"bbb${k}"
+                "!")
+        println(joined, t)
+        """, "aaa0! bbb0\n")
+
+@test("a module 'var s' captured through an s-prefixed literal, then assigned in the right side")
+lwc_concat_s_named_local()
+    lwc_prints(raw"""
+        peek(n: int) -> int
+            println(s"peek ${n}")
+            n
+
+        var s = s"aaa${k}"
+        val joined = s + (k match
+            _ ->
+                s = s"bbb${k}"
+                "!")
+        println(joined, s)
+        """, "aaa0! bbb0\n")
+
+@test("a comparison whose right side calls a function that assigns the captured left local")
+lwc_compare_call_assigns_captured()
+    lwc_prints(raw"""
+        var t = s"aaa${k}"
+
+        same() -> string
+            t = s"ccc${k}"
+            "aaa0"
+
+        println(t == same(), t)
+        println(t != same(), t)
+        """, "true ccc0\ntrue ccc0\n")
+
+@test("a comparison chain whose last operand assigns the captured middle one")
+lwc_compare_chain_assigns_captured()
+    lwc_prints(raw"""
+        var t = s"mmm${k}"
+
+        later() -> string
+            t = s"aaa${k}"
+            "zzz"
+
+        println("bbb" < t < later(), t)
+        """, "true aaa0\n")
+
+@test("an s-prefixed and an f-prefixed literal whose later hole assigns the captured earlier one")
+lwc_interpolation_holes_assign_captured()
+    lwc_prints(raw"""
+        var t = s"aaa${k}"
+
+        bump() -> string
+            t = s"bbb${k}"
+            "!"
+
+        println(s"${t}${bump()}", t)
+        t = s"ccc${k}"
+        println(f"${t}${bump()}", t)
+        """, "aaa0! bbb0\nccc0! bbb0\n")
+
+// -- a field, an element -------------------------------------------------------------------------
+
+@test("a string + whose left side is a field of a captured struct the right side reassigns")
+lwc_concat_captured_field()
+    lwc_prints(raw"""
+        var h = Holder(s"hhh${k}", Node(5))
+
+        rename() -> string
+            h.name = s"iii${k}"
+            "?"
+
+        println(h.name + rename(), h.name)
+        """, "hhh0? iii0\ndrop 5\n")
+
+@test("a string + whose left side is an element of a captured array the right side reassigns")
+lwc_concat_captured_element()
+    lwc_prints(raw"""
+        var arr = [s"e0${k}", s"e1${k}"]
+
+        reelem() -> string
+            arr[0] = s"f0${k}"
+            "#"
+
+        println(arr[0] + reelem(), arr[0])
+        """, "e00# f00\n")
+
+@test("a string + whose left side is a field behind a pointer a call on the right writes through")
+lwc_concat_field_through_pointer()
+    lwc_prints(raw"""
+        retitle(o: *Holder) -> string
+            o.name = s"jjj${k}"
+            "+"
+
+        var h = Holder(s"hhh${k}", Node(10))
+        val o = &h
+        println(o.name + retitle(o), o.name)
+        """, "hhh0+ jjj0\ndrop 10\n")
+
+// -- literals that build a value ----------------------------------------------------------------
+
+@test("a struct literal whose later field calls a function that replaces the captured earlier one")
+lwc_struct_literal_call_replaces_captured()
+    lwc_prints(raw"""
+        var n = Node(1)
+
+        renode() -> int
+            n = Node(n.value + 1)
+            7
+
+        val p = Pair(n, renode())
+        println(p.a.value, p.b)
+        println(Pair(n, renode()).a.value)
+        """, "1 7\n2\ndrop 2\ndrop 1\ndrop 3\n")
+
+@test("an array literal whose later element calls a function that replaces the captured earlier one")
+lwc_array_literal_call_replaces_captured()
+    lwc_prints(raw"""
+        var n = Node(1)
+
+        renode() -> int
+            n = Node(n.value + 1)
+            7
+
+        val q = [n, Node(renode())]
+        println(q[0].value, q[1].value)
+        """, "1 7\ndrop 1\ndrop 7\ndrop 2\n")
+
+@test("an enum literal whose later field calls a function that replaces the captured earlier one")
+lwc_enum_literal_call_replaces_captured()
+    lwc_prints(raw"""
+        enum Opt
+            Has(n: &Node, k: int)
+            Nil
+
+        var n = Node(1)
+
+        renode() -> int
+            n = Node(n.value + 1)
+            7
+
+        val o = Opt.Has(n, renode())
+        o match
+            Has(x, y) -> println(x.value, y)
+            Nil -> println("nil")
+        """, "1 7\ndrop 1\ndrop 2\n")
+
+@test("a struct literal whose earlier field is read out of a large captured value a later one replaces")
+lwc_struct_literal_large_captured()
+    lwc_prints(raw"""
+        struct Big
+            cells: [16]i64
+            node: &Node
+
+        var big = Big([0; 16], Node(7))
+
+        rebig() -> int
+            big = Big([0; 16], Node(8))
+            3
+
+        val bb = Pair(big.node, rebig())
+        println(bb.a.value, bb.b)
+        """, "7 3\ndrop 7\ndrop 8\n")
+
+// -- what stays as it was ------------------------------------------------------------------------
+
+@test("a captured local followed by parts that write nothing is read as it lies")
+lwc_captured_then_inert()
+    lwc_prints(raw"""
+        var t = s"aaa${k}"
+
+        peek() -> int
+            println(t)
+            0
+
+        println(t + "!" + t, t == "aaa0")
+        """, "aaa0!aaa0 true\n")
