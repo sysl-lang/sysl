@@ -414,6 +414,38 @@ sysl.hocon: 'package.root' names 'src', which is a file, not a directory — the
 sysl.hocon: 'package.root' is not a path — it is written 'root = "src"', the directory below this file that holds the package's modules
 ```
 
+## Embed roots
+
+The `embed_roots` block names the directories that
+[`embed("@name/…")`](/reference/arrays/#a-file-another-build-made-named-roots) reads from. Each key
+is a root's name, and each value is a directory, written from the package root or as an absolute
+path:
+
+```hocon
+embed_roots {
+  programs = "scratch/programs"
+  fonts = "assets/fonts"
+}
+```
+
+- **Each package's roots are its own.** A file is read through the roots of the package it belongs
+  to, so a dependency's `@fonts` is the dependency's `fonts` directory, wherever it is used.
+- **`--embed-root <name>=<dir>` replaces a root for one build.** It reaches the project being built
+  and none of its dependencies ([the flag](/getting-started/cli/#embed-root-names-where-another-build-s-output-is)).
+- **The directory need not exist when the manifest is read.** A root is usually where another build
+  puts its output. An `embed` that reads through the root refuses a file that is not there, and names
+  the path it tried.
+- The whole block is part of every cache key, as the rest of the manifest is.
+
+What the block refuses, with the manifest named:
+
+```text
+sysl.hocon: 'embed_roots' is a block naming each root and its directory — it is written 'embed_roots { programs = "scratch/programs" }', each path from the package root
+sysl.hocon: 'embed_roots' names '1st', which an embed path writes as '@1st/…' — a root's name is letters, digits, '_' and '-', starting with a letter
+sysl.hocon: 'embed_roots.programs' is not a path — 'embed_roots' is a block naming each root and its directory — …
+sysl.hocon: 'embed_roots.programs' is empty — it is the directory '@programs/…' reads from, from the package root
+```
+
 ## A package may test what it refuses
 
 **`tests/refused/` at a project root holds programs that `sysl test` requires the compiler to

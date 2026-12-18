@@ -72,15 +72,17 @@ embed_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
 
     if boundary == 0 then return bad_expr(span)
 
-    val at = beside(cx.scope.src.name, rel)
+    val at = embed_target(cx.scope.src.name, rel, embed_place(cx.scope.pkg)) match
+        Ok(p) -> p
+        Err(why) -> return cx.err(arg.span, s"cannot embed '$rel': $why")
 
     if is_dir(at)
         return cx.err(arg.span, s"'$at' is a directory, and 'embed' takes a file — " +
                       s"embed_dir(\"$rel\") embeds every file in it")
 
     if !exists(at)
-        return cx.err(arg.span, s"cannot embed '$rel': there is no file at '$at' — a relative path " +
-                      "is read from the directory of the file that writes it")
+        return cx.err(arg.span, s"cannot embed '$rel': there is no file at '$at' — " +
+                      where_read(rel))
 
     read_bytes(at) match
         Ok(bytes) -> TExpr(span, TEmbed(at, bytes, int(boundary)))
@@ -200,11 +202,13 @@ private embed_dir_call(cx: &Analyzer, span: Span, args: Buf[Expr]) -> TExpr
 
     if boundary == 0 then return bad_expr(span)
 
-    val at = beside(cx.scope.src.name, rel)
+    val at = embed_target(cx.scope.src.name, rel, embed_place(cx.scope.pkg)) match
+        Ok(p) -> p
+        Err(why) -> return cx.err(arg.span, s"cannot embed '$rel': $why")
 
     if !exists(at)
-        return cx.err(arg.span, s"cannot embed '$rel': there is no directory at '$at' — a relative " +
-                      "path is read from the directory of the file that writes it")
+        return cx.err(arg.span, s"cannot embed '$rel': there is no directory at '$at' — " +
+                      where_read(rel))
 
     if !is_dir(at)
         return cx.err(arg.span, s"'$at' is a file, and 'embed_dir' takes a directory — " +
@@ -342,10 +346,103 @@ private bytes_before(a: []const u8, b: []const u8) -> bool
     a.len < b.len
 end bytes_before
 
+// How a missing file's path was read, for the refusal that says it is missing.
+private where_read(written: string) -> string =
+    if written.starts_with("@") then "a path beginning '@name' is read from that embed root's directory"
+    else "a relative path is read from the directory of the file that writes it"
+
 // Where a path written in `file` names: from the root as written, or from the file's own directory.
 beside(file: string, written: string) -> string =
     if written.starts_with("/") then absolute_path(written)
     else absolute_path(join_path(parent_of(file).unwrap_or("."), written))
+
+// -- named roots: `embed("@programs/init.elf")` -------------------------------------------------------
+//
+// **A path beginning `@name` reads from a directory the build names, not from the source file's.** An
+// image built from another package's output -- a kernel carrying its user programs' ELF files -- has
+// its input wherever that build put it, which is the build's business and no source file's. The path
+// is still a literal, so a replayed build still finds every file in the text; what `@name` stands for
+// is in the key as the directory it resolved to (`push_input`).
+//
+// The name is looked up in the roots **of the package the file belongs to**: the command line's
+// `--embed-root name=dir` for the project being built, then its manifest's `embed_roots` block, read
+// from the manifest's directory. A dependency's files read their own manifest's roots, so a package
+// means the same thing by `@name` wherever it is used. The rest of the path is held below the root: a
+// `..` segment is refused, since a root is the one directory a build agreed to hand over.
+
+// Where a file stands for `@name`: the manifest of the package it belongs to (empty where none
+// stands at its tree's root), and whether it is the project's own, which the command line reaches.
+struct EmbedPlace
+    manifest: string
+    own: bool
+end EmbedPlace
+
+// The place of a file analyzed under `pkg`.
+embed_place(pkg: Packaging) -> EmbedPlace = EmbedPlace(pkg.manifest, !pkg.supplied)
+
+// The place of every file of the tree at `root`, as a cache that has not analyzed anything sees it:
+// the manifest is found as the driver finds the one it files the tree's units under.
+embed_place_of_tree(root: string, own: bool) -> EmbedPlace =
+    EmbedPlace(manifest_of_tree(root, "", "").0, own)
+
+// Where a path written in `file` names, with `@name` read through the roots of `place` -- or why it
+// names nothing.
+embed_target(file: string, written: string, place: EmbedPlace) -> Result[string, string]
+    if !written.starts_with("@") then return Ok(beside(file, written))
+
+    val slash = written.index_of("/")
+    val name = if slash.is_some() then written[1..<slash.unwrap()] else written[1..]
+    val rest = if slash.is_some() then written[slash.unwrap() + 1..] else ""
+
+    if !header_name(name)
+        return Err(s"'$written' begins with '@', which names an embed root, and '$name' is not a " +
+                   "root's name — letters, digits, '_' and '-', starting with a letter; a file whose " +
+                   s"name begins with '@' is written './$written'")
+
+    for part in split(rest, "/")
+        if part == ".."
+            return Err(s"'$written' climbs out of the root '@$name' — a path below a root has no " +
+                       "'..', since the root is the one directory the build hands over")
+
+    val dir = rooted_at(name, place) match
+        Some(d) -> d
+        None -> return Err(unknown_root(name, place))
+
+    Ok(if rest == "" then absolute_path(dir) else absolute_path(join_path(dir, rest)))
+end embed_target
+
+// The directory `@name` stands for in `place`: the command line's, then the manifest's.
+private rooted_at(name: string, place: EmbedPlace) -> Option[string]
+    if place.own
+        val given = embed_root_flag(name)
+
+        if given.is_some() then return given
+
+    if place.manifest == "" then return None
+
+    val home = parent_of(place.manifest).unwrap_or(".")
+
+    manifest_read_at(home) match
+        Ok(m) ->
+            for item in m.embed_roots
+                if item.0 == name
+                    return Some(if item.1.starts_with("/") then item.1 else join_path(home, item.1))
+        Err(_) -> ()
+
+    None
+end rooted_at
+
+// What an `@name` no root answers is refused with: both ways to give one, or, in a dependency's file,
+// the one way that reaches it.
+private unknown_root(name: string, place: EmbedPlace) -> string
+    if place.own
+        return s"there is no embed root '@$name' — declare it in $ManifestName as " +
+            s"'embed_roots { $name = \"<dir>\" }', or give it with '--embed-root $name=<dir>'"
+
+    s"there is no embed root '@$name' in this package — its $ManifestName declares the roots its " +
+        s"files read, as 'embed_roots { $name = \"<dir>\" }'; '--embed-root' reaches only the project " +
+        "being built"
+end unknown_root
 
 // -- `.incbin` in an `asm` block ---------------------------------------------------------------------
 
@@ -365,7 +462,11 @@ incbin_line(cx: &Analyzer, span: Span, line: string) -> string
     val to = found.unwrap().1
     val rel = found.unwrap().2
 
-    val at = beside(cx.scope.src.name, rel)
+    val at = embed_target(cx.scope.src.name, rel, embed_place(cx.scope.pkg)) match
+        Ok(p) -> p
+        Err(why) ->
+            cx.fault(span, s"cannot include '$rel' with '.incbin': $why")
+            return line
 
     if is_dir(at) || !exists(at)
         cx.fault(span, s"cannot include '$rel' with '.incbin': there is no file at '$at' — a " +
@@ -421,7 +522,12 @@ end incbin_path_in
 // before anything is analyzed; that is why the path has to be a literal. A word that only looks like
 // one -- `embed(` in a comment, a function of the user's own called `embed` -- adds a file the build
 // did not need to the key, which costs a rebuild when that file changes and never a stale replay.
-embedded_inputs(file: string, text: []const u8) -> Buf[(string, string)]
+//
+// **An `@name` path is keyed by the directory it resolved to**, read through `place` exactly as the
+// analyzer reads it (`embed_target`): a root pointed somewhere else is a different key even where the
+// file there holds the same bytes, and one that resolves to nothing is keyed by the path as written,
+// as a refusal.
+embedded_inputs(file: string, text: []const u8, place: EmbedPlace) -> Buf[(string, string)]
     var out: Buf[(string, string)] = buf()
     var i: usize = 0
 
@@ -434,23 +540,27 @@ embedded_inputs(file: string, text: []const u8) -> Buf[(string, string)]
             val lit = embed_literal(text, i + 9)
 
             if lit.is_some()
-                push_dir_input(&out, file, lit.unwrap(), glob_literal(text, i + 9).unwrap_or(""))
+                push_dir_input(&out, file, lit.unwrap(), glob_literal(text, i + 9).unwrap_or(""), place)
         else if starts && word_at(text, i, "embed")
             val lit = embed_literal(text, i + 5)
 
-            if lit.is_some() then push_input(&out, file, lit.unwrap())
+            if lit.is_some() then push_input(&out, file, lit.unwrap(), place)
         else if c == u8('.') && word_at(text, i, ".incbin")
             val lit = quoted_after(text, skip_blanks(text, i + 7))
 
-            if lit.is_some() then push_input(&out, file, lit.unwrap())
+            if lit.is_some() then push_input(&out, file, lit.unwrap(), place)
 
         i += 1
 
     out
 end embedded_inputs
 
-private push_input(out: *Buf[(string, string)], file: string, written: string)
-    val at = beside(file, written)
+private push_input(out: *Buf[(string, string)], file: string, written: string, place: EmbedPlace)
+    val at = embed_target(file, written, place) match
+        Ok(p) -> p
+        Err(_) ->
+            out.push((s"embed:unresolved:$written", "absent"))
+            return
 
     val mark = if is_dir(at) || !exists(at) then "absent"
     else read_bytes(at) match
@@ -463,8 +573,13 @@ end push_input
 // A directory embed keyed by its LISTING as well as its bytes: every file the pattern matches, by its
 // path below the directory and its own fingerprint, so a file added, removed or renamed is a different
 // key exactly as an edit to one is.
-private push_dir_input(out: *Buf[(string, string)], file: string, written: string, glob: string)
-    val at = beside(file, written)
+private push_dir_input(out: *Buf[(string, string)], file: string, written: string, glob: string,
+                       place: EmbedPlace)
+    val at = embed_target(file, written, place) match
+        Ok(p) -> p
+        Err(_) ->
+            out.push((s"embed_dir:unresolved:$written:$glob", "absent"))
+            return
 
     val mark = if !is_dir(at) then "absent"
     else dir_listing(at, glob) match

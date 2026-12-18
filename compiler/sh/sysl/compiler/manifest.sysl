@@ -238,6 +238,10 @@ struct Manifest
     // form `read_source_root` keeps; empty where the project itself is the root (`project.sysl`'s
     // `source_dir`).
     source_root: string = ""
+
+    // The `embed_roots` block: each root's name and its directory as written, from the package root
+    // or absolute, in the block's order (`embed.sysl`'s `rooted_at`).
+    embed_roots: Buf[(string, string)] = buf()
 end Manifest
 
 // What a package's `test` block says about running its suite (`read_test_settings`). Each is a
@@ -818,6 +822,7 @@ read_manifest(text: string) -> Result[Manifest, string]
     val binaries = read_binaries(root)?
     val default_run = read_default_run(root)?
     val memory = read_memory_map(root)?
+    val embed_roots = read_embed_roots(root)?
 
     // **A workspace root with no `package` block compiles nothing of its own**, so a dependency
     // named there would reach no code -- and a reader would believe every member had it.
@@ -830,13 +835,15 @@ read_manifest(text: string) -> Result[Manifest, string]
     for i in 0..<keys.len()
         if !known_top_key(keys[i]) then warnings.push(unknown_key(keys[i]))
 
-    val made = Manifest(name, version, floor, default_target, requires, dependencies, dev, capabilities,
+    var made = Manifest(name, version, floor, default_target, requires, dependencies, dev, capabilities,
                 target_capabilities, pkg_config, headers, defines, c_libraries, targets, allocator, features,
                 optimization, link, lto, warnings, bounds_locations, has_package, repository, workspace,
                 images, codegen_read.0, target_codegen, codegen_read.2, target_extensions,
                 codegen_read.1, target_codegen_registers, tests, error_traces, options, feature_targets,
                 read.info, choices, layers, exclude, memory, checked_overflow, frame_limit, binaries,
                 default_run, only_targets, source_root)
+
+    made.embed_roots = embed_roots
 
     only_targets_contradiction(made) match
         Some(why) -> return Err(why)
@@ -1351,6 +1358,40 @@ private read_default_run(root: Value) -> Result[Option[string], string]
         None -> Err("'default_run' is not a name — it is written 'default_run = \"tool\"', naming " +
                     "the binary a 'sysl run' with no '--bin' runs")
 end read_default_run
+
+// The `embed_roots` block: each key a root's name, which an `embed("@name/file")` begins with, and
+// each value the directory it stands for, from the package root or absolute (`embed.sysl`). **A root
+// is where somebody else's output lands** -- another build's, a generator's -- so the directory need
+// not exist while the manifest is read; an `embed` that reads through it is what asks.
+private read_embed_roots(root: Value) -> Result[Buf[(string, string)], string]
+    var out: Buf[(string, string)] = buf()
+
+    val block = root.get("embed_roots") match
+        None -> return Ok(out)
+        Some(b) -> b
+
+    val shape = "'embed_roots' is a block naming each root and its directory — it is written " +
+        "'embed_roots { programs = \"scratch/programs\" }', each path from the package root"
+
+    if text_of(block).is_some() || block.as_text_list().is_some() then return Err(shape)
+
+    for name in block.keys()
+        if !header_name(name)
+            return Err(s"'embed_roots' names '$name', which an embed path writes as '@$name/…' — a " +
+                "root's name is letters, digits, '_' and '-', starting with a letter")
+
+        val written = text_of(block.get(name).unwrap()) match
+            Some(text) -> text
+            None -> return Err(s"'embed_roots.$name' is not a path — $shape")
+
+        if written == ""
+            return Err(s"'embed_roots.$name' is empty — it is the directory '@$name/…' reads from, " +
+                "from the package root")
+
+        out.push((name, written))
+
+    Ok(out)
+end read_embed_roots
 
 // Whether a path has a `..` segment.
 private holds_dotdot(entry: string) -> bool
@@ -2376,7 +2417,7 @@ val TopKeys: []const string = ["package", "dependencies", "dev_dependencies", "r
                                "targets", "allocator", "defines", "links", "features", "optimization",
                                "link", "lto", "bounds_locations", "error_traces", "checked_overflow", "workspace", "codegen",
                                "c", "test", "options", "choices", "config", "exclude", "memory", "sections",
-                               "symbols", "frame_limit", "binaries", "default_run"]
+                               "symbols", "frame_limit", "binaries", "default_run", "embed_roots"]
 
 private known_package_key(key: string) -> bool = holds_key(PackageKeys, key)
 
