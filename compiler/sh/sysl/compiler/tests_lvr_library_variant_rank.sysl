@@ -32,7 +32,9 @@ end lvr_variants
 
 // The same program on an AArch64 machine, where the barriers are instructions: its own errors, or
 // nothing and its LLVM text.
-private lvr_aarch64(text: string) -> (string, string)
+private lvr_aarch64(text: string) -> (string, string) = lvr_aarch64_files([("main.sysl", text)])
+
+private lvr_aarch64_files(files: []const (string, string)) -> (string, string)
     val t = target_named("aarch64-freestanding").unwrap()
     var units: Buf[Program] = buf()
 
@@ -42,11 +44,12 @@ private lvr_aarch64(text: string) -> (string, string)
             for item in library
                 units.push(item)
 
-    val parsed = parse(source_of("main.sysl", text), t)
+    for i in 0..<files.len
+        val parsed = parse(source_of(files[i].0, files[i].1), t)
 
-    if !parsed.ok() then return (parsed.report.at(0).message, "")
+        if !parsed.ok() then return (parsed.report.at(0).message, "")
 
-    units.push(parsed.program)
+        units.push(parsed.program)
 
     val done = analyze_produced(units, t, buf(), true)
 
@@ -63,7 +66,7 @@ private lvr_aarch64(text: string) -> (string, string)
         return (analysis_report(errors_of(done.an.diagnostics())), "")
 
     ("", ir_print_module(codegen_with_gaps(prune(strip_tests(whole), own), t, pr).0))
-end lvr_aarch64
+end lvr_aarch64_files
 
 // EMIT's helpers, reduced: the shape that passed on 0.20 and was refused on 0.21.0.
 @test("a program's own function named like a barrier option is called")
@@ -224,19 +227,79 @@ lvr_enum_asked_beside_own_function()
 
     assert_eq(lvr_module_beside("Arith(n: int) -> int = n + 1000"), "2 1002 9\n")
 
-// `reference/modules.md § Resolution` says an import answers before the library, and `offered_by`
-// treats the standard module's auto-import as one more wildcard -- so a wildcard's function and the
-// auto-import's variant are either the import's (this test) or two wildcards offering one name (an
-// ambiguity naming both). Today the variant answers and the call is told it carries nothing, which is
-// neither.
-// TODO: un-ignore when the rank of a wildcard against the standard module's auto-import is decided
-@test("a wildcard's function named like a barrier option is called",
-      ignore: "whether a wildcard is nearer than the standard module's auto-import is undecided")
+// The standard module counts as one of a file's wildcards (`reference/modules.md § Resolution`), so a
+// wildcard's function, constant or value named like one of its variants is two wildcards offering one
+// name: refused naming both, never the variant's "carries nothing" and never a silent pick.
+private lvr_offer_clash(m: string, main: string) -> string =
+    xvr_ir([("m/m.sysl", "module m\n\n" + m + "\n"), ("main.sysl", "import m.*\n\n" + main)])
+
+private lvr_both_named() -> string =
+    "'cvau' is offered by 'sysl.*' and 'm.*' — import it selectively, or write the module it comes from"
+
+@test("a wildcard's function named like a library variant is refused naming both wildcards")
 lvr_wildcard_function()
     if xvr_no_library() then return
 
+    val said = lvr_offer_clash("cvau(x: int) -> int = x * 10", "println(cvau(4))\n")
+
+    assert(said.contains(lvr_both_named()), said)
+    assert(!said.contains("carries nothing"), said)
+
+@test("and so is the bare name, read as a value")
+lvr_wildcard_function_bare()
+    if xvr_no_library() then return
+
+    val said = lvr_offer_clash("cvau(x: int) -> int = x * 10", "val c = cvau\n\nprintln(c == c)\n")
+
+    assert(said.contains(lvr_both_named()), said)
+
+@test("a wildcard's constant named like a library variant is refused naming both, read or called")
+lvr_wildcard_const()
+    if xvr_no_library() then return
+
+    val read = lvr_offer_clash("const cvau: int = 3", "println(cvau + 1)\n")
+    val called = lvr_offer_clash("const cvau: int = 3", "println(cvau(1))\n")
+
+    assert(read.contains(lvr_both_named()), read)
+    assert(called.contains(lvr_both_named()), called)
+    assert(!called.contains("carries nothing"), called)
+
+@test("a selective import of the wildcard's function settles it for the function")
+lvr_selective_settles()
+    if xvr_no_library() then return
+
+    assert_eq(xvr_ran([("m/m.sysl", "module m\n\ncvau(x: int) -> int = x * 10\n\nhalf(x: int) -> int = x / 2\n"),
+                       ("main.sysl", "import m.*\nimport m.{cvau}\n\nprintln(cvau(4), half(8))\n")]), "40 4\n")
+
+@test("where the position asks for the library's enum, it settles the tie")
+lvr_position_settles_tie()
+    if xvr_no_library() then return
+
     assert_eq(xvr_ran([("m/m.sysl", "module m\n\ncvau(x: int) -> int = x * 10\n"),
-                       ("main.sysl", "import m.*\n\nprintln(cvau(4))\n")]), "40\n")
+                       ("main.sysl", "import m.*\n\nval o: DcOp = cvau\n\nprintln(o == DcOp.cvau, m.cvau(4))\n")]),
+              "true 40\n")
+
+// A callable position is no enum, so it settles nothing: only a selector or the module's path does.
+@test("a callable position is still the two-wildcard refusal")
+lvr_callable_position_still_refused()
+    if xvr_no_library() then return
+
+    val said = lvr_offer_clash("cvau(x: int) -> int = x * 10", "val f: &Fn(int) -> int = cvau\n\nprintln(f(4))\n")
+
+    assert(said.contains(lvr_both_named()), said)
+
+// `dmb(ld)` beside a wildcard's own `ld(a, b)`: the barrier asks for its option, which settles it.
+@test("the barrier's option is still the bare name beside a wildcard's function of its spelling")
+lvr_barrier_beside_wildcard_function()
+    if std_root().is_err() then return
+
+    val built = lvr_aarch64_files([("m/m.sysl", "module m\n\nld(a: int, b: int) -> int = a + b\n"),
+                                   ("main.sysl", "import m.*\n\n@export(\"go\")\ngo() -> int\n" +
+                                                 "    dmb(ld)\n    dsb(ld)\n    7\n")])
+
+    assert_eq(built.0, "")
+    assert(built.1.contains("dmb ld"), built.1)
+    assert(built.1.contains("dsb ld"), built.1)
 
 // The neighbour that must not move: with nothing nearer, the name is still the option, and the call
 // is refused in the words it always was.
