@@ -1,8 +1,9 @@
 module sysl.process.hosted
 @requires(posix, libc)
 
-import sysl.process.sys.{Text, Usage, ended_exited, ended_signalled, ended_timed_out, id_group,
-                         id_process, id_real_group, id_real_user, id_user}
+import sysl.process.sys.{Text, Usage, changed_continued, changed_stopped, ended_exited,
+                         ended_signalled, ended_timed_out, id_group, id_process, id_real_group,
+                         id_real_user, id_user}
 import sysl.slices.as_mut_ptr
 import sysl.sys.host_status
 
@@ -126,6 +127,37 @@ proc_poll_usage(pid: i64, how: *int, value: *int, usage: *Usage) -> int
 
     1
 end proc_poll_usage
+
+private extern "sysl_proc_posix_wait_change" c_wait_change(pid: i32, block: int, stops: int,
+                                                           changed: *i32, kind: *i32,
+                                                           value: *i32) -> int
+
+/** `wait_change` and `poll_change` are one `waitpid`, `block` telling them apart: the pid that
+ * changed, with how written in the `sysl.process.sys` constants the shim's four kinds stand for.
+ */
+private changed(pid: i64, block: int, stops: int, how: *int, value: *int) -> i64
+    var got: i32 = 0
+    var kind: i32 = 0
+    var v: i32 = 0
+    val e = c_wait_change(i32(pid), block, stops, &got, &kind, &v)
+
+    if e != 0 then return i64(host_status(e))
+    if got == 0 then return 0
+
+    how[0] = kind match
+        0 -> ended_exited
+        1 -> ended_signalled
+        2 -> changed_stopped
+        _ -> changed_continued
+    value[0] = int(v)
+    i64(got)
+end changed
+
+@export("sysl_proc_wait_change")
+proc_wait_change(pid: i64, stops: int, how: *int, value: *int) -> i64 = changed(pid, 1, stops, how, value)
+
+@export("sysl_proc_poll_change")
+proc_poll_change(pid: i64, stops: int, how: *int, value: *int) -> i64 = changed(pid, 0, stops, how, value)
 
 @export("sysl_proc_kill")
 proc_kill(pid: i64, signal: int) -> int

@@ -1077,6 +1077,68 @@ println(new_session().unwrap_err() == IoError.NotPermitted)
 true
 ```
 
+### A job that stops, goes on, and ends
+
+**A job is not only running or ended: Ctrl-Z stops it, and `fg` or `bg` sets it going again.** A
+shell has to hear both, to take the terminal back when its foreground job stops and to list it as
+stopped. `wait_change(of: Children, stops: bool = true) -> Result[(int, Change), IoError]` waits until
+a child changes and answers which one, by pid, and how; `try_wait_change` takes the same arguments and
+answers `Ok(None)` at once when nothing has changed.
+
+| `Children` | waits for |
+|---|---|
+| `Pid(pid)` | the one child of that number |
+| `InGroup(pgid)` | any child in that process group — every stage of a job |
+| `Any` | any child of this program |
+
+| `Change` | what happened |
+|---|---|
+| `Ended(status: Status)` | it ended, and it is reaped: `status` is what `Spawned.wait` would have answered |
+| `Stopped(signal: int)` | a signal stopped it — `SIGTSTP` from Ctrl-Z, `SIGSTOP`, or `SIGTTIN`/`SIGTTOU` for a background job that touched the terminal |
+| `Continued` | a `SIGCONT` set it going again |
+
+Only `Ended` reaps: a stopped or continued child is still this program's, and is waited for again.
+With `stops = false` a stop or a continue is waited past, and the answer is always `Ended`. A signal
+arriving during the wait does not end it. Here a child stops itself, is continued, and exits:
+
+```sysl
+import sysl.process.{Change, Children, Status, spawn, wait_change}
+import sysl.signal.{CONT, STOP, send}
+
+val job = spawn("sh", ["-c", "kill -STOP $$; sleep 1; exit 7"]).unwrap().detach()
+
+for _ in 0..<3
+    val (pid, how) = wait_change(Children.Pid(job)).unwrap()
+
+    println(pid == job, how match
+        Stopped(n) -> if n == STOP then "stopped by SIGSTOP" else "stopped"
+        Continued -> "continued"
+        Ended(s) -> s"$s")
+
+    if how == Change.Stopped(STOP) then send(i64(job), CONT).unwrap()
+```
+
+```output
+true stopped by SIGSTOP
+true continued
+true exited 7
+```
+
+**A child reaped here must be one no handle holds**, so `detach` a `Spawned` first: a handle still
+held would wait for a pid that is gone, and its destructor would signal one that may by then be
+another program's. `InGroup` waits for whichever stage of a job changes first, so a shell waits for a
+pipeline by its group until every stage has ended, and a wait for a pid or group with no child of this
+program in it is `Other(10)`, POSIX's `ECHILD`. A `Pid` or `InGroup` of a number that is not above
+zero is `Other(22)`, and so is `InGroup(1)`, whose number POSIX reads as "any child".
+
+**Everything else a job-control shell does is already here.** In a group of its own
+(`set_process_group()`), holding the terminal (`set_foreground_group(process_group())`), and ignoring
+the signals that would stop it — `sysl.signal.ignore` of `TSTP`, `TTIN` and `TTOU`, which a job then
+starts without — it starts each job with `Group.New` and `foreground = true`, signals a whole job with
+`sysl.signal.send(-pgid, sig)`, and waits for it with `wait_change(Children.InGroup(pgid))`. The
+terminal's own mode, which a stopped editor leaves as it set it, is saved and put back whole by
+`sysl.tty`'s [`save_mode` and `restore_mode`](/library/term/#saving-a-whole-mode-and-putting-it-back).
+
 ## On a target with no C library
 
 Everything the module asks of the machine goes through the hooks in `sysl.process.sys` — start a
@@ -1112,6 +1174,8 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 | `sysl_proc_tcsetpgrp(pgid) -> int` | zero, having given the terminal to `pgid`, from the background too |
 | `sysl_proc_setpgid(pgid) -> int` | zero, having moved the program into group `pgid`, or with 0 into a new group it leads |
 | `sysl_proc_setsid() -> i64` | the new session's id, having made the program the leader of a new session and group |
+| `sysl_proc_wait_change(pid, stops, how, value) -> i64` | the pid of the child that changed — `pid` read as `waitpid` reads it, `-pgid` a group and `-1` any — having written how: `0` exited, `1` signalled (reaped), and with `stops` 1 also `3` stopped (its signal) and `4` continued |
+| `sysl_proc_poll_change(pid, stops, how, value) -> i64` | what `wait_change` answers, without waiting: zero while nothing has changed |
 
 **Each answers zero or more for success and the `IoError` code negated for a failure**, and
 `UNSUPPORTED` (`sysl.sys`, -38 on every platform, not the host's `ENOSYS`; `-1` is `EPERM`) for a
@@ -1127,7 +1191,7 @@ target with no process groups answers the five group and session hooks with `UNS
 the terminal**, so a kernel without them answers nothing it does not have. `poll` is reached only by
 `try_wait`, and writes `how` and `value` as `wait` does, never `2`; a supplier that cannot ask without
 blocking answers `UNSUPPORTED`. `wait_usage` and `poll_usage` are reached only by `wait_usage` and
-`try_wait_usage`; `usage` points at a `sysl.process.sys.Usage` — `user_us` and `system_us`, the
+`try_wait_usage`, and `wait_change` and `poll_change` only by `wait_change` and `try_wait_change`; `usage` points at a `sysl.process.sys.Usage` — `user_us` and `system_us`, the
 processor time in microseconds counting the descendants the child reaped, and `peak_resident` in
 bytes — and a supplier that cannot measure one writes zero there.
 **`kill` and `wait` are reached by any program that reaches the module**, `Child`'s destructor being

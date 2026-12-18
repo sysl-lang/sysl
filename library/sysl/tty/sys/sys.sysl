@@ -1,7 +1,7 @@
 module sysl.tty.sys
 
 // The calls `sysl.tty` makes of whatever owns the terminal underneath it: what mode a terminal is in,
-// and putting it in another.
+// putting it in another, and saving a whole mode to put back.
 //
 // **Each is an `extern` naming a symbol no module here defines**, so what answers it is decided by
 // what the program is linked with (`reference/ffi.md § A module may supply another module's extern`),
@@ -24,7 +24,8 @@ module sysl.tty.sys
 // **The mode crosses as a `Mode` behind a pointer**, a record of the few settings a program asks
 // about rather than a platform's `struct termios`, which is laid out differently everywhere. An
 // answerer reads its own terminal's settings into it, and writes back from it **only** what it
-// names: every other setting the terminal has is left exactly as it was found.
+// names: every other setting the terminal has is left exactly as it was found. A whole mode saved and
+// put back crosses as a `SavedMode`, storage the answerer fills and reads as it likes.
 
 /** The settings of a terminal a program changes, each named for what it does rather than for the
  * POSIX flag that does it.
@@ -57,3 +58,26 @@ private[sysl] extern "sysl_tty_get" get(fd: int, into: *Mode) -> int
  * else: zero, or the code of the failure negated.
  */
 private[sysl] extern "sysl_tty_set" set(fd: int, mode: *Mode) -> int
+
+/** A terminal's **whole** mode, every setting it has, held as the platform holds it -- for putting
+ * back exactly, not for reading.
+ *
+ * **It is storage, and what is in it is the answerer's**: a hosted POSIX one copies its `struct
+ * termios` into `words` and back, and a freestanding one keeps whatever its console needs. 128 bytes
+ * hold the `struct termios` of every platform this library builds for (72 on Darwin, 60 on Linux),
+ * which the C answering it checks when it is compiled; what an answerer does not use stays zero, so two
+ * saves of one mode are equal.
+ */
+struct SavedMode derives Eq
+    words: [16]u64
+
+/** The whole mode of the terminal at descriptor `fd`, written into `into`: zero, or the code of the
+ * failure negated.
+ */
+private[sysl] extern "sysl_tty_save" save(fd: int, into: *SavedMode) -> int
+
+/** Puts the terminal at descriptor `fd` back into a mode `save` wrote, **at once** -- not after the
+ * output already written has drained, which a slow reader of the terminal could make wait for ever:
+ * zero, or the code of the failure negated.
+ */
+private[sysl] extern "sysl_tty_restore" restore(fd: int, from: *SavedMode) -> int
