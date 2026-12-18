@@ -2450,8 +2450,10 @@ tree of packages checked out side by side builds with no [workspace](#workspaces
 directory reached twice is read once, under whatever labels it is reached by. Two different
 directories reached under one name are two packages: each consumer's imports find the one it declared
 or inherited, by [the precedence below](#imports-are-transitive), and the build keeps their modules,
-types and symbols apart. A *fetched* package may not name a path: it would be
-relative to a checkout that exists only on the machine that published it.
+types and symbols apart. A path written from a label, `obj.bobj`, means the package that file's
+manifest labelled `obj`, even where the other `obj` holds a `bobj` too; where the labelled package
+has no such path, the name is undefined rather than answered by the other. A *fetched* package may
+not name a path: it would be relative to a checkout that exists only on the machine that published it.
 
 A third kind names **a member of the workspace the project is in**, by its `package.name`, and is
 resolved to that member's directory ([workspaces](#workspaces)):

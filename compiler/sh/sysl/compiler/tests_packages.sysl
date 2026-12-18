@@ -159,7 +159,7 @@ a_mount_matches_by_longest_key()
     mounts.push(("sh.sysl", "github.com.e.outer.sh.sysl"))
     mounts.push(("sh.sysl.table", "github.com.sysl-lang.table.sh.sysl.table"))
 
-    val pkg = Packaging("", mounts, false, "", "", "", "")
+    val pkg = Packaging("", mounts, buf(), false, "", "", "", "")
 
     assert_eq(mounted(pkg, "sh.sysl.table").unwrap(), "github.com.sysl-lang.table.sh.sysl.table")
     assert_eq(mounted(pkg, "sh.sysl.table.sub").unwrap(),
@@ -178,7 +178,7 @@ a_path_inside_a_package_means_its_own_tree()
     names.push("sysl.text")
 
     val a = pkg_analysis(names)
-    val pkg = Packaging("github.com.e.mine", buf(), true, "", "", "", "")
+    val pkg = Packaging("github.com.e.mine", buf(), buf(), true, "", "", "", "")
 
     assert_eq(in_package(a, pkg, "sh.sysl.mine"), "github.com.e.mine.sh.sysl.mine")
 
@@ -194,7 +194,7 @@ a_path_its_tree_lacks_falls_through()
 
     val a = pkg_analysis(names)
     val pkg = Packaging("github.com.e.mine",
-                        pkg_mounts("sh.sysl.dep", "github.com.e.dep.sh.sysl.dep"), true, "", "", "", "")
+                        pkg_mounts("sh.sysl.dep", "github.com.e.dep.sh.sysl.dep"), buf(), true, "", "", "", "")
 
     assert_eq(in_package(a, pkg, "sh.sysl.dep"), "github.com.e.dep.sh.sysl.dep")
 
@@ -217,6 +217,57 @@ a_path_that_leads_nowhere_is_handed_back()
     val a = pkg_analysis(pkg_one("sysl.text"))
 
     assert_eq(in_package(a, no_packaging(), "nope.at.all"), "nope.at.all")
+
+// Two directories called `obj`: the first to arrive is filed as `obj` and holds `bobj` and `cobj`;
+// this manifest's own `obj` was filed as `obj_h` and holds `obj` and `bobj`.
+private pkg_two_objs() -> &Analysis
+    var names: Buf[string] = buf()
+
+    names.push("obj.bobj")
+    names.push("obj.cobj")
+    names.push("obj_h.obj")
+    names.push("obj_h.bobj")
+    pkg_analysis(names)
+end pkg_two_objs
+
+private pkg_labelled(prefix: string) -> Packaging
+    var mounts = pkg_mounts("obj", "obj_h.obj")
+
+    mounts.push(("bobj", "obj_h.bobj"))
+    Packaging(prefix, mounts, pkg_mounts("obj", "obj_h"), prefix != "", "", "", "", "")
+end pkg_labelled
+
+@test("a path written from a label means the label's package, not another directory holding the same path")
+pkg_a_label_path_reads_its_own_package()
+    val a = pkg_two_objs()
+
+    assert_eq(in_package(a, pkg_labelled(""), "obj.bobj"), "obj_h.bobj")
+    assert_eq(in_package(a, pkg_labelled(""), "obj.bobj.name"), "obj_h.bobj.name")
+    assert_eq(in_package(a, pkg_labelled("emu"), "obj.bobj"), "obj_h.bobj")
+    assert_eq(module_in_package(a, pkg_labelled("emu"), "obj.bobj", "name"), "obj_h.bobj")
+
+@test("and the label alone, or a member of its module of that name, still reads through the mount")
+pkg_a_label_alone_reads_through_the_mount()
+    val a = pkg_two_objs()
+
+    assert_eq(in_package(a, pkg_labelled(""), "obj"), "obj_h.obj")
+    assert_eq(in_package(a, pkg_labelled(""), "obj.name"), "obj_h.obj.name")
+    assert_eq(in_package(a, pkg_labelled(""), "bobj"), "obj_h.bobj")
+
+@test("a label path only the other directory holds is not answered by it")
+pkg_a_label_path_the_package_lacks_is_not_borrowed()
+    val a = pkg_two_objs()
+    val got = in_package(a, pkg_labelled(""), "obj.cobj")
+
+    assert(!got.starts_with("obj."), got)
+    assert(!a.tables.has_module(got), got)
+
+@test("a manifest that wrote no such label still reads the path as written")
+pkg_no_label_reads_as_written()
+    val a = pkg_two_objs()
+
+    assert_eq(in_package(a, no_packaging(), "obj.bobj"), "obj.bobj")
+    assert_eq(in_package(a, no_packaging(), "obj.cobj.name"), "obj.cobj.name")
 
 @test("a name is a module where it is one or begins one, and a path where it names a declaration")
 what_names_and_what_reaches()
