@@ -1,0 +1,466 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.write_text
+import sysl.process.capture
+
+// **A recursive body's frame holds only what its calls need.** Three things grew it in 0.21.0, and
+// a program recursing a million levels deep (EMIT's a64 interpreter) ran out of stack on them:
+//
+// - An interpolation binds each hole to a slot bounded by its region (`emit_lifetime.sysl`), but no
+//   end was put before a `ret`, and `join_returns` turns every aggregate `ret` into a branch to one
+//   shared block, so every early-return arm's slots were alive there beside every other arm's. A
+//   `ret` now leaves every region, except right after a `musttail` call.
+// - `finish_into`'s `*string` was counted a write root (`borrowing.sysl`'s `runtime_buffer_body`), so
+//   on a receiver holding a `string`, every `(self)` method that formats, called through a pointer,
+//   copied the whole receiver with its counts around the call.
+// - `format_int_to`, `int_laid` and `write_run` wrote through a `*Writer`, and in a closed program a
+//   call through the trait object reaches every `Writer.write`: one that writes a receiver's type
+//   made every `(self)` method of that type calling `fmt.hex` copy its receiver. They are generic over
+//   the writer now, so `format_int`'s own sink is the only one they reach from there.
+//
+// The cells pin each in the IR (the slots' ends, the receiver copies), and run every program, whose
+// output must be the same. A copy dropped where the callee CAN write the receiver would read freed
+// storage, so the alias cells write the receiver through the writer a formatting method is handed,
+// with a printing `Drop` on a field the write replaces: the snapshot must still hold the old value,
+// and its drop come after the method has read it. Run them under ASan as well.
+//
+// Skipped cells, and why: an interpolation hole with a spec (`f"${n}%x"`) still writes through a
+// `*Writer` (the rendering's own buffer, erased), so its caller still copies a receiver a `Writer`
+// can reach -- resolving that call to the erased concrete local is a larger change; a 32-bit word
+// changes the slots' sizes, not their lives.
+
+// The program's text built with `flags` and run: what it printed, or why it did not.
+private drf_run(program: string, flags: []const string) -> string
+    val root = lbr_temp("sysl-drf")
+    val out = lbr_temp("sysl-drf-exe")
+
+    write_text(s"$root/main.sysl", program).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("build")
+
+    for f in flags
+        args.push(f)
+
+    args.push("-o")
+    args.push(s"$out/program")
+    args.push(s"$root/main.sysl")
+
+    val said = lbr_cli(args.view())
+    val ran = if said.0 != 0 then s"refused: ${said.1}"
+    else capture(s"$out/program", [], "", [], true) match
+        Ok(o) -> if o.status.ok() then o.text else s"stopped: ${o.text}${o.err.unwrap_or("")}"
+        Err(_) -> "it could not be run"
+
+    lbr_drop([root, out])
+    ran
+end drf_run
+
+// The IR of a program's text.
+private drf_ir(program: string) -> string
+    val root = lbr_temp("sysl-drf-ir")
+    val file = s"$root/main.sysl"
+
+    write_text(file, program).unwrap()
+
+    val ir = lbr_text(file, [])
+
+    lbr_drop([root])
+    ir
+end drf_ir
+
+// The definition of the program's function `name`, from its `define` line to its closing brace.
+private drf_body(ir: string, name: string) -> string
+    val head = "@" + name + "$" + "$sysl("
+
+    for part in ir.split("\ndefine ")
+        val line = part.index_of("\n") match
+            Some(e) -> part[..e]
+            None -> part
+
+        if line.contains(head)
+            return part.index_of("\n}\n") match
+                Some(e) -> part[..e]
+                None -> part
+
+    ""
+end drf_body
+
+private drf_ready() -> bool = lbr_ready() && (host_os() == MacOS || host_os() == Linux)
+
+// -- a `ret` ends its region's slots -----------------------------------------------------------------
+
+private val drf_returns: string = raw"""
+struct E
+    msg: string
+
+hex(v: u64) -> string = s"${v}"
+
+@noinline
+four_arms(n: u64, a: u64, b: u64, name: string) -> Result[u64, E]
+    if a % 7 == 3 then return Err(E(s"@${name}: moves sp to ${hex(a)}, more than a page"))
+    if b % 11 == 5 then return Err(E(s"@${name}: probes with sp ${hex(b)}, not aligned"))
+    if a % 13 == 9 then return Err(E(s"@${name}: reaches with sp ${hex(a)}, ${b} not aligned"))
+    if b % 17 == 2 then return Err(E(s"@${name}: calls ${hex(b)}, which is no function"))
+    if n == 0 then return Ok(0)
+
+    Ok(n + a + b)
+end four_arms
+
+@noinline
+pick(a: u64, name: string) -> usize
+    if a % 3 == 0 then return s"@${name}: ${hex(a)} by three".bytes.len
+    if a % 5 == 0 then return s"@${name}: ${a} by five".bytes.len
+
+    0
+
+@noinline
+first_bad(xs: []const u64, name: string) -> Option[string]
+    for x in xs
+        if x % 4 == 1 then return Some(s"${name}[${x}] = ${hex(x * 3)}")
+
+    None
+
+walk(n: u64, k: u64) -> Result[u64, E]
+    if n == 0 then return Ok(k)
+    if k > 5000000 then return Err(E(s"walked ${k} at ${n}"))
+
+    become walk(n - 1, k + 1)
+
+main()
+    var total: u64 = 0
+
+    for i in 0..<20
+        four_arms(1, i, i, "f") match
+            Ok(v) -> total += v
+            Err(e) -> println(e.msg)
+
+    println(total)
+
+    var picks: usize = 0
+
+    for i in 0..<16
+        picks += pick(i, "p")
+
+    println(picks)
+    println(first_bad([4, 8, 9, 13], "xs").unwrap_or("none"))
+    println(first_bad([4, 8], "ys").unwrap_or("none"))
+
+    walk(1000000, 0) match
+        Ok(v) -> println(v)
+        Err(e) -> println(e.msg)
+end main
+"""
+
+private val drf_returns_expected: string =
+    "@f: calls 2, which is no function\n@f: moves sp to 3, more than a page\n" +
+    "@f: probes with sp 5, not aligned\n@f: reaches with sp 9, 9 not aligned\n" +
+    "@f: moves sp to 10, more than a page\n@f: probes with sp 16, not aligned\n" +
+    "@f: moves sp to 17, more than a page\n@f: calls 19, which is no function\n" +
+    "230\n113\nxs[9] = 27\nnone\n1000000\n"
+
+// How many hole slots a body starts, and how many it ends.
+private drf_hole_marks(body: string) -> (usize, usize) =
+    (body.count_of("@llvm.lifetime.start.p0(i64 -1, ptr %$h"), body.count_of("@llvm.lifetime.end.p0(i64 -1, ptr %$h"))
+
+@test("drf: every early return ends its hole slots before the shared return block")
+drf_returns_end_slots()
+    if !drf_ready() then return
+
+    val ir = drf_ir(drf_returns)
+
+    for name in ["four_arms", "pick", "first_bad", "walk"]
+        val body = drf_body(ir, name)
+        val marks = drf_hole_marks(body)
+
+        assert(marks.0 > 0, s"$name starts no hole slot\n$body")
+        assert_eq(marks.1, marks.0, s"$name\n$body")
+end drf_returns_end_slots
+
+@test("drf: a become beside an interpolating early return keeps its ret right after the musttail call")
+drf_become_keeps_musttail()
+    if !drf_ready() then return
+
+    val body = drf_body(drf_ir(drf_returns), "walk")
+
+    assert(body.contains("musttail call"), body)
+
+    // Nothing may come between the `musttail` call and its `ret`.
+    val at = body.index_of("musttail call").unwrap()
+    val after = body[at..]
+    val line_end = after.index_of("\n").unwrap()
+
+    assert(after[line_end + 1..].starts_with("  ret "), body)
+end drf_become_keeps_musttail
+
+@test("drf: every rendering an early return carries out is whole, at -O0, -O1 and -O2")
+drf_returns_run()
+    if !drf_ready() then return
+
+    assert_eq(drf_run(drf_returns, ["-O0"]), drf_returns_expected)
+    assert_eq(drf_run(drf_returns, []), drf_returns_expected)
+    assert_eq(drf_run(drf_returns, ["-O2"]), drf_returns_expected)
+
+// -- a formatting `(self)` method on a receiver holding a `string` --------------------------------------
+
+private val drf_receiver: string = raw"""
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.fmt
+
+struct M
+    mem: Buf[u8]
+    file: Buf[u64]
+    sp: u64
+    name: string
+
+    plain(self, a: u64) -> u64 = a + self.sp
+
+    hexed(self, a: u64) -> string = s"${a}"
+
+    hexed_field(self, a: u64) -> string = s"${self.sp} at ${a} in ${self.name}"
+
+    write(self, a: u64, v: u8)
+        self.mem[usize(a)] = v
+
+    fmt_hexed(self, a: u64) -> string = "0x" + fmt.hex(a)
+
+    interp_hexed(self, a: u64) -> string = s"at ${fmt.hex(a)} is outside"
+
+    outside_of(self, a: u64) -> string = outside(a)
+end M
+
+outside(a: u64) -> string = if a > 4 then s"an access at ${fmt.hex(a)} is outside" else ""
+
+@noinline
+c_plain(m: *M) -> u64 = m.plain(1)
+
+@noinline
+c_hexed(m: *M) -> string = m.hexed(1)
+
+@noinline
+c_hexed_field(m: *M) -> string = m.hexed_field(1)
+
+@noinline
+c_fmt_hexed(m: *M) -> string = m.fmt_hexed(26)
+
+@noinline
+c_interp_hexed(m: *M) -> string = m.interp_hexed(27)
+
+@noinline
+c_outside_of(m: *M) -> string = m.outside_of(28)
+
+@noinline
+c_write(m: *M)
+    m.write(1, 2)
+
+main()
+    var m = M(buf_filled(8, u8(0)), buf(), 3, s"m${4}")
+
+    c_write(&m)
+    println(s"${c_plain(&m)} ${c_hexed(&m)} ${c_hexed_field(&m)} ${m.mem[1]}")
+    println(c_fmt_hexed(&m) + " " + c_interp_hexed(&m) + " " + c_outside_of(&m))
+end main
+"""
+
+@test("drf: a (self) method that formats, called through a pointer, lends a string-holding receiver in place")
+drf_receiver_lent()
+    if !drf_ready() then return
+
+    val ir = drf_ir(drf_receiver)
+
+    for name in ["c_plain", "c_hexed", "c_hexed_field", "c_fmt_hexed", "c_interp_hexed", "c_outside_of"]
+        val body = drf_body(ir, name)
+
+        assert(body.len > 0, s"$name is not in the IR\n$ir")
+        assert_eq(body.count_of("call void @arc.copy.M("), 0, s"$name\n$body")
+
+    // `write` writes the receiver's own buffer through its copy, so its caller still takes one.
+    assert_eq(drf_body(ir, "c_write").count_of("call void @arc.copy.M("), 1, drf_body(ir, "c_write"))
+end drf_receiver_lent
+
+@test("drf: the string-holding receiver's methods answer alike at -O0, -O1 and -O2")
+drf_receiver_run()
+    if !drf_ready() then return
+
+    val want = "4 1 3 at 1 in m4 2\n0x1a at 1b is outside an access at 1c is outside\n"
+
+    assert_eq(drf_run(drf_receiver, ["-O0"]), want)
+    assert_eq(drf_run(drf_receiver, []), want)
+    assert_eq(drf_run(drf_receiver, ["-O2"]), want)
+end drf_receiver_run
+
+// -- `fmt.hex` reaches only its own sink -------------------------------------------------------------
+
+private val drf_writer: string = raw"""
+import sysl.buf.{Buf, buf}
+import sysl.fmt
+
+struct M
+    sp: u64
+    mem: Buf[u8]
+
+    hexed(self, a: u64) -> string = "0x" + fmt.hex(a + self.sp)
+
+    binary_of(self, a: u64) -> string = fmt.binary(a + self.sp)
+
+    spec_hexed(self, a: u64) -> string = f"${a + self.sp}%x"
+
+struct Tally
+    n: usize
+    m: *M
+
+impl Fallible for Tally
+
+impl Writer for Tally
+    write(*self, bytes: []const u8)
+        self.n = self.n + bytes.len
+        self.m.sp = self.m.sp + 1
+
+@noinline
+c_hexed(m: *M) -> string = m.hexed(9)
+
+@noinline
+c_binary(m: *M) -> string = m.binary_of(9)
+
+@noinline
+c_spec(m: *M) -> string = m.spec_hexed(9)
+
+main()
+    var m = M(1, buf())
+    var t = Tally(0, &m)
+    val w: *Writer = &t
+
+    w.write("abc".bytes)
+    println(c_hexed(&m))
+    println(c_binary(&m))
+    println(c_spec(&m))
+    println(s"${t.n} ${m.sp}")
+end main
+"""
+
+@test("drf: fmt.hex and fmt.binary lend the receiver in place though a Writer in the program writes its type")
+drf_writer_lent()
+    if !drf_ready() then return
+
+    val ir = drf_ir(drf_writer)
+
+    for name in ["c_hexed", "c_binary"]
+        val body = drf_body(ir, name)
+
+        assert(body.len > 0, s"$name is not in the IR\n$ir")
+        assert_eq(body.count_of("call void @arc.copy.M("), 0, s"$name\n$body")
+
+    // A hole with a spec renders through the erased `*Writer`, which can reach `Tally.write`.
+    assert_eq(drf_body(ir, "c_spec").count_of("call void @arc.copy.M("), 1, drf_body(ir, "c_spec"))
+end drf_writer_lent
+
+@test("drf: the Writer-reaching receiver's methods answer alike at -O0, -O1 and -O2")
+drf_writer_run()
+    if !drf_ready() then return
+
+    val want = "0xb\n1011\nb\n3 2\n"
+
+    assert_eq(drf_run(drf_writer, ["-O0"]), want)
+    assert_eq(drf_run(drf_writer, []), want)
+    assert_eq(drf_run(drf_writer, ["-O2"]), want)
+end drf_writer_run
+
+// -- a write that DOES reach the receiver keeps the copy ------------------------------------------------
+
+// `Back` writes the very receiver whose `(self)` method formats into it: the number, the name (a
+// fresh string, freeing the old) and the token (whose printing `Drop` shows when the old one goes).
+// The method reads all three after the write, and must see the values of its copy, the old token
+// being dropped only once the method is done with it.
+private val drf_alias: string = raw"""
+import sysl.fmt
+
+struct Tok
+    id: int
+
+impl Drop for Tok
+    drop(self) = println(s"drop tok ${self.id}")
+
+struct M
+    n: u64
+    name: string
+    tok: &Tok
+
+    show(self, out: *Writer) -> string
+        out.write(f"${self.n}%x".bytes)
+        s"${self.name} ${self.tok.id} ${fmt.hex(self.n)}"
+
+    hex_show(self, out: *Writer) -> string
+        val h = fmt.hex(self.n)
+
+        out.write(h.bytes)
+        s"${self.name} ${self.tok.id} $h"
+end M
+
+struct Back
+    m: *M
+
+impl Fallible for Back
+
+impl Writer for Back
+    write(*self, bytes: []const u8)
+        self.m.n = self.m.n + bytes.len
+        self.m.name = s"renamed after ${bytes.len} bytes"
+        self.m.tok = Tok(int(self.m.n))
+
+@noinline
+via_ptr(m: *M, out: *Writer) -> string = m.show(out)
+
+@noinline
+hex_via_ptr(m: *M, out: *Writer) -> string = m.hex_show(out)
+
+main()
+    var m = M(255, s"first ${3}", Tok(1))
+    var b = Back(&m)
+
+    println(via_ptr(&m, &b))
+    println(s"${m.n} ${m.name} ${m.tok.id}")
+    println(hex_via_ptr(&m, &b))
+    println(s"${m.n} ${m.name} ${m.tok.id}")
+    println(m.show(&b))
+    println(s"${m.n} ${m.name} ${m.tok.id}")
+end main
+"""
+
+private val drf_alias_expected: string =
+    "drop tok 1\nfirst 3 1 ff\n257 renamed after 2 bytes 257\n" +
+    "drop tok 257\nrenamed after 2 bytes 257 101\n260 renamed after 3 bytes 260\n" +
+    "renamed after 3 bytes 260 104\ndrop tok 260\n263 renamed after 3 bytes 263\ndrop tok 263\n"
+
+@test("drf: a formatting method whose writer writes its own receiver reads its copy, at -O0")
+drf_alias_debug()
+    if !drf_ready() then return
+
+    assert_eq(drf_run(drf_alias, ["-O0"]), drf_alias_expected)
+
+@test("drf: a formatting method whose writer writes its own receiver reads its copy, at -O1")
+drf_alias_default()
+    if !drf_ready() then return
+
+    assert_eq(drf_run(drf_alias, []), drf_alias_expected)
+
+@test("drf: a formatting method whose writer writes its own receiver reads its copy, at -O2")
+drf_alias_optimized()
+    if !drf_ready() then return
+
+    assert_eq(drf_run(drf_alias, ["-O2"]), drf_alias_expected)
+
+@test("drf: the writer-aliased receiver is copied at each call through a pointer")
+drf_alias_copied()
+    if !drf_ready() then return
+
+    val ir = drf_ir(drf_alias)
+
+    for name in ["via_ptr", "hex_via_ptr"]
+        val body = drf_body(ir, name)
+
+        assert_eq(body.count_of("call void @arc.copy.M("), 1, s"$name\n$body")
+end drf_alias_copied
