@@ -464,3 +464,97 @@ drf_alias_copied()
 
         assert_eq(body.count_of("call void @arc.copy.M("), 1, s"$name\n$body")
 end drf_alias_copied
+
+// -- the writer is a field of the receiver itself -----------------------------------------------------
+
+// The same writes as `drf_alias`, but the `Writer` is not an argument: it is the receiver's own `out`
+// field, set after construction to a `Back` that points at the receiver. The method's write lands in
+// the very object it was called on while it formats, so a lend in place would read the new name, the
+// new token and the new number (and the old name and token after their release).
+private val drf_field: string = raw"""
+import sysl.fmt
+
+struct Tok
+    id: int
+
+impl Drop for Tok
+    drop(self) = println(s"drop tok ${self.id}")
+
+struct Quiet
+    n: usize
+
+impl Fallible for Quiet
+
+impl Writer for Quiet
+    write(*self, bytes: []const u8)
+        self.n = self.n + bytes.len
+
+struct M
+    n: u64
+    name: string
+    tok: &Tok
+    out: *Writer
+
+    show(self) -> string
+        self.out.write(f"${self.n}%x".bytes)
+        s"${self.name} ${self.tok.id} ${fmt.hex(self.n)}"
+
+    hex_show(self) -> string
+        val h = fmt.hex(self.n)
+
+        self.out.write(h.bytes)
+        s"${self.name} ${self.tok.id} $h"
+end M
+
+struct Back
+    m: *M
+
+impl Fallible for Back
+
+impl Writer for Back
+    write(*self, bytes: []const u8)
+        self.m.n = self.m.n + bytes.len
+        self.m.name = s"renamed after ${bytes.len} bytes"
+        self.m.tok = Tok(int(self.m.n))
+
+@noinline
+via_ptr(m: *M) -> string = m.show()
+
+@noinline
+hex_via_ptr(m: *M) -> string = m.hex_show()
+
+main()
+    var q = Quiet(0)
+    var m = M(255, s"first ${3}", Tok(1), &q)
+    var b = Back(&m)
+
+    m.out = &b
+    println(via_ptr(&m))
+    println(s"${m.n} ${m.name} ${m.tok.id}")
+    println(hex_via_ptr(&m))
+    println(s"${m.n} ${m.name} ${m.tok.id}")
+    println(m.show())
+    println(s"${m.n} ${m.name} ${m.tok.id}")
+end main
+"""
+
+@test("drf: a formatting method whose receiver's own Writer field writes the receiver reads its copy, at -O0, -O1 and -O2")
+drf_field_run()
+    if !drf_ready() then return
+
+    assert_eq(drf_run(drf_field, ["-O0"]), drf_alias_expected)
+    assert_eq(drf_run(drf_field, []), drf_alias_expected)
+    assert_eq(drf_run(drf_field, ["-O2"]), drf_alias_expected)
+end drf_field_run
+
+@test("drf: the receiver whose own Writer field writes it is copied at each call through a pointer")
+drf_field_copied()
+    if !drf_ready() then return
+
+    val ir = drf_ir(drf_field)
+
+    for name in ["via_ptr", "hex_via_ptr"]
+        val body = drf_body(ir, name)
+
+        assert_eq(body.count_of("call void @arc.copy.M("), 1, s"$name\n$body")
+end drf_field_copied
