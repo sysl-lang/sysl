@@ -118,4 +118,15 @@ Toolchains: Apple clang 21.0.0 (`-O3 -fwrapv -flto`), rustc 1.94.0 (`opt-level=3
 (`-Ounchecked`), Nim 2.4.2 (`-d:release -d:lto`, checks off), LDC 1.43.0 (`-O3 -release`), and sysl
 0.19.0 (`--release -O3 --lto full`).
 
+## What sysl 0.21.0 changed
+
+The figures above were timed on sysl 0.19.0 and are not re-timed for 0.21.0. Two measured
+improvements landed since, both in what a program carries rather than in the speed of its loops:
+
+- **An empty function body nothing can name is no longer emitted in a library half.** A hello program
+  built at `-O0` that uses ten types went from 122 symbols to 112 and from 88,616 bytes to 88,008
+  bytes, because the ten `placeholder_told` symbols (empty private bodies) are gone.
+- **An interpolation hole's slot frame shrank from 480 to 208 bytes.** A function with many
+  holes needs that much less stack.
+
 Further speed improvements are an active area of research and development.
