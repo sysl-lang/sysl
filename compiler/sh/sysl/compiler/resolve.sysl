@@ -3,7 +3,7 @@ module sh.sysl.compiler
 import sh.sysl.parsing.Source
 import sysl.buf.{Buf, buf}
 import sysl.fs.{is_file, read_text}
-import sysl.text.Search
+import sysl.text.{from_utf8_unchecked, Search}
 
 // The dependency graph, resolved.
 //
@@ -575,16 +575,16 @@ private collect_locals(deps: &Buf[Dependency], state: *ResolveState, cache: stri
     for dep in deps
         if is_git_dependency(dep) then continue
 
-        // The project and a source root, or two roots, naming one directory under one label is one
-        // package read once.
-        if already_local(*state, dep)? then continue
+        // One directory is one package read once, whoever names it and under whatever label.
+        if local_read_at(*state, dependency_dir(dep).unwrap_or("")).is_some() then continue
 
         val got = fetch_ensure(dep, state.sums, cache)?
         val read = manifest_of_package(got.root)?
+        val identity = local_identity(*state, dep)
         val theirs = if state.everything then read
-        else pruned_manifest(read, state.enabled, dependency_canonical(dep))
+        else pruned_manifest(read, state.enabled, identity)
 
-        state.locals.push(ReadPackage(dependency_canonical(dep), "", None, got.root, theirs))
+        state.locals.push(ReadPackage(identity, "", None, got.root, theirs))
         pending.push((dep.label, theirs.dependencies))
         collect_locals(theirs.dependencies, state, cache, pending)?
 
@@ -599,21 +599,56 @@ private demand_locals(state: *ResolveState, pending: &Buf[(string, Buf[Dependenc
     Ok(())
 end demand_locals
 
-// Whether `dep` names a directory already read under its name -- or, refused, a different directory
-// under the same one: a package's modules are named by it, so one build cannot hold two of them.
-private already_local(state: &ResolveState, dep: &Dependency) -> Result[bool, string]
-    val canonical = dependency_canonical(dep)
+// The directory read as a package already, where one was.
+private local_read_at(state: &ResolveState, dir: string) -> Option[ReadPackage]
+    for had in state.locals
+        if had.dir == dir then return Some(had)
+
+    None
+end local_read_at
+
+// **The identity a directory's modules are filed under**: the name its edge gives it
+// (`dependency_canonical`), unless a different directory already holds that name, when it is that
+// name qualified by the directory (`directory_qualified`).
+//
+// **Imports are resolved per consumer**, so two packages that both call themselves `obj` -- one
+// workspace's own, and another's reached through a path dependency -- are two packages, each found by
+// the consumers that declared or inherited it under the precedence `inherit` applies. What must keep
+// them apart is everything keyed by a module's name: the symbols it emits, its types, the run cache,
+// the features and options settled for it. Only the second directory to arrive is qualified, so every
+// program without such a pair keeps exactly the names it had.
+private local_identity(state: &ResolveState, dep: &Dependency) -> string
+    val base = dependency_canonical(dep)
     val dir = dependency_dir(dep).unwrap_or("")
 
     for had in state.locals
-        if had.canonical == canonical
-            if had.dir == dir then return Ok(true)
+        if had.canonical == base && had.dir != dir then return directory_qualified(base, dir)
 
-            return Err(s"'${dep.label}' names two directories, '${had.dir}' and '$dir' — a package's " +
-                s"modules are named by it, so one build holds one package called '$canonical'")
+    base
+end local_identity
 
-    Ok(false)
-end already_local
+// A package name made particular to one directory: the name, `_`, and sixteen hex digits of an FNV-1a
+// hash of the directory's absolute path -- a single segment of the characters a module name is made
+// of, whatever the path holds.
+directory_qualified(name: string, dir: string) -> string
+    var h: u64 = 0xcbf29ce484222325
+
+    for b in dir.bytes
+        h = (h ^ u64(b)) *% 0x100000001b3
+
+    val digits = "0123456789abcdef".bytes
+    var out: Buf[u8] = buf()
+
+    for b in name.bytes
+        out.push(b)
+
+    out.push(u8('_'))
+
+    for i in 0..<16
+        out.push(digits[usize((h >> u64(60 - 4 * i)) & 15)])
+
+    from_utf8_unchecked(out.view())
+end directory_qualified
 
 // **The path dependency that IS the package a coordinate names**, where the graph holds one: the rule
 // a `--lib` root stands in by (`stood_in_by`), its `package.name` against the coordinate's repository
@@ -644,11 +679,27 @@ private standing_edges(state: &ResolveState, deps: &Buf[Dependency]) -> Buf[Depe
 
     for dep in deps
         standing_local(state, dep) match
-            None -> out.push(dep)
+            None -> out.push(named_local(state, dep))
             Some(had) -> out.push(dep with { origin = Member(had.dir, had.canonical) })
 
     out
 end standing_edges
+
+// An edge to a directory under the identity the directory was read by (`local_identity`), where that
+// is not the name the edge gives it -- the second of two packages of one name, or a directory a second
+// label reaches -- so every reader asking `dependency_canonical` of the edge gets the package it reads.
+// Its label, mount and features are kept.
+private named_local(state: &ResolveState, dep: &Dependency) -> Dependency
+    val dir = dependency_dir(dep) match
+        None -> return *dep
+        Some(d) -> d
+
+    val had = local_read_at(state, dir) match
+        None -> return *dep
+        Some(h) -> h
+
+    if had.canonical == dependency_canonical(dep) then *dep else (*dep) with { origin = Member(dir, had.canonical) }
+end named_local
 
 // Every manifest the state read with its edges to stood-in coordinates redirected (`standing_edges`),
 // which is done once selection is over and before anything binds a name.
@@ -928,9 +979,29 @@ private declared_bindings(owner: string, dep: &Dependency,
                           state: &ResolveState) -> Result[Buf[MountedName], string]
     val dir = their_root(dep, state)?
 
-    bindings_of(dep, dir) match
-        Err(why) -> Err(s"$owner: $why")
-        Ok(got) -> Ok(got)
+    var got = bindings_of(dep, dir) match
+        Err(why) -> return Err(s"$owner: $why")
+        Ok(g) -> g
+
+    // **A directory filed under a name its edge did not give it** (`named_local`) is still reached by
+    // the name the edge gives it, for the manifest that wrote the edge: a path written from the label,
+    // `obj.…`, means this package's modules here, as it did when the label was the package's identity.
+    val read = if dep.mount.is_none() && dependency_dir(dep).is_some()
+        local_read_at(state, dependency_dir(dep).unwrap())
+    else None
+
+    if read.is_some()
+        val had = read.unwrap()
+
+        var written = false
+
+        for item in got
+            if item.written == dep.label then written = true
+
+        if !written && had.manifest.repository.is_empty() && had.canonical != dep.label
+            got.push(MountedName(dep.label, had.canonical, had.canonical))
+
+    Ok(got)
 end declared_bindings
 
 // What a stood-in coordinate binds: each of the root's modules as itself, or under the mount. A root

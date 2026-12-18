@@ -1,0 +1,283 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// **Two packages of one name in one build, each found by the consumers that asked for it.** The shape
+// is EMIT's: workspace A has members `obj` and `b8run`, workspace B has `emu` and `obj`, `emu` takes
+// B's `obj`, and A's `b8run` takes A's `obj` and B's `emu`. Imports are resolved per consumer, so the
+// two `obj`s coexist: everything keyed by a module's name -- symbols, types, the run cache -- keeps
+// them apart, and only a tie inside one consumer's own level is refused.
+
+private pno_temp(prefix: string) -> string = absolute_path(make_temp_dir(prefix).unwrap())
+
+private pno_ready() -> bool = std_root().is_ok() && clang_available()
+
+private pno_write(root: string, at: string, text: string)
+    val file = s"$root/$at"
+
+    make_dir_all(parent_of(file).unwrap_or(root)).unwrap()
+    write_text(file, text).unwrap()
+
+// B's `obj`: a `Thing` holding an int, and a `name` that says whose it is.
+private pno_b_obj(name: string) -> string =
+    "module obj\n\nstruct Thing\n    v: int\n\n" +
+    "make_thing(v: int) -> Thing = Thing(v)\n\n" +
+    s"name() -> string = \"$name\"\n"
+
+// Workspace B: `emu` takes B's own `obj`, and hands one of its `Thing`s out through its API.
+private pno_workspace_b() -> string
+    val b = pno_temp("sysl-pno-b")
+
+    pno_write(b, "sysl.hocon", "workspace = [\"emu\", \"obj\"]\n")
+    pno_write(b, "obj/sysl.hocon", "package { name = \"obj\", version = \"0.1.0\" }\n")
+    pno_write(b, "obj/obj/obj.sysl", pno_b_obj("b-obj"))
+    pno_write(b, "emu/sysl.hocon", "package { name = \"emu\", version = \"0.1.0\" }\n" +
+              "dependencies { obj { workspace = true } }\n")
+    pno_write(b, "emu/emu/emu.sysl", "module emu\n\n" +
+              "make() -> obj.Thing = obj.make_thing(7)\n\n" +
+              "label(t: obj.Thing) -> string = s\"b:${t.v}\"\n\n" +
+              "relay() -> string = obj.name()\n")
+    b
+end pno_workspace_b
+
+// Workspace A: its own `obj` with a `Thing` of another shape and a `name` of the same signature, and
+// `b8run`, whose manifest is `deps` and whose program is `main`.
+private pno_workspace_a(deps: string, main: string) -> string
+    val a = pno_temp("sysl-pno-a")
+
+    pno_write(a, "sysl.hocon", "workspace = [\"obj\", \"b8run\"]\n")
+    pno_write(a, "obj/sysl.hocon", "package { name = \"obj\", version = \"0.1.0\" }\n")
+    pno_write(a, "obj/obj/obj.sysl", "module obj\n\nstruct Thing\n    w: string\n\nname() -> string = \"a-obj\"\n")
+    pno_write(a, "b8run/sysl.hocon", "package { name = \"b8run\", version = \"0.1.0\" }\n" +
+              s"dependencies { $deps }\n")
+    pno_write(a, "b8run/main.sysl", main)
+    a
+end pno_workspace_a
+
+private pno_main() -> string =
+    "println(obj.name())\nprintln(emu.relay())\nval t = emu.make()\nprintln(emu.label(t))\n" +
+    "println(obj.Thing(\"x\").w)\n"
+
+private pno_run(root: string) -> string
+    val out_dir = pno_temp("sysl-pno-exe")
+
+    val said = build_native_program(root, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    remove_dir_all(out_dir).unwrap_or(())
+    said
+end pno_run
+
+private pno_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end pno_cli
+
+private pno_drop(dirs: []string)
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+
+private pno_imports(g: &Graph, canonical: string) -> string
+    for item in g.packages
+        if item.canonical != canonical then continue
+
+        var rows: Buf[string] = buf()
+
+        for j in 0..<item.imports.len()
+            rows.push(s"${item.imports[j].0}->${item.imports[j].1}")
+
+        return join(sorted_labels(rows).view(), " ")
+
+    s"no package '$canonical'"
+end pno_imports
+
+// -- EMIT's shape ----------------------------------------------------------------------------------------
+
+@test("two packages called obj coexist: each consumer gets its own, and both obj.name link apart")
+pno_emit_shape_builds_and_runs()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nemu { path = \"$b/emu\" }", pno_main())
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert_eq(said, "a-obj\nb-obj\nb:7\nx\n")
+end pno_emit_shape_builds_and_runs
+
+@test("the inherited obj arriving first changes nothing: the declared obj is still the one b8run gets")
+pno_order_of_the_edges_does_not_matter()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"emu { path = \"$b/emu\" }\nobj { workspace = true }", pno_main())
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert_eq(said, "a-obj\nb-obj\nb:7\nx\n")
+end pno_order_of_the_edges_does_not_matter
+
+@test("a Thing from B's obj crossing emu's API is B's type: A's obj.Thing does not name it")
+pno_the_crossing_type_is_bs()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nemu { path = \"$b/emu\" }",
+                            "val t: obj.Thing = emu.make()\nprintln(t.w)\n")
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert(said.starts_with("refused: "))
+    assert(said.contains("Thing"))
+end pno_the_crossing_type_is_bs
+
+@test("a mount on B's obj names the same one copy emu hands out")
+pno_a_mount_is_one_copy()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nb8obj { path = \"$b/obj\", mount = \"b8obj\" }\n" +
+                            s"emu { path = \"$b/emu\" }",
+                            "val t: b8obj.obj.Thing = emu.make()\nprintln(t.v)\nprintln(b8obj.obj.name())\n" +
+                            "println(obj.name())\n")
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert_eq(said, "7\nb-obj\na-obj\n")
+end pno_a_mount_is_one_copy
+
+@test("changing B's obj rebuilds A's program rather than replaying the cached one")
+pno_the_run_cache_sees_bs_obj()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nemu { path = \"$b/emu\" }", pno_main())
+    val first = pno_run(s"$a/b8run")
+
+    pno_write(b, "obj/obj/obj.sysl", pno_b_obj("b-obj-2"))
+
+    val second = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert_eq(first, "a-obj\nb-obj\nb:7\nx\n")
+    assert_eq(second, "a-obj\nb-obj-2\nb:7\nx\n")
+end pno_the_run_cache_sees_bs_obj
+
+@test("sysl test of b8run runs its tests against both objs")
+pno_sysl_test_in_a()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nemu { path = \"$b/emu\" }", pno_main())
+
+    pno_write(a, "b8run/check/check.sysl", "module check\n@tests\n\n@test(\"both\")\nboth()\n" +
+              "    assert_eq(obj.name(), \"a-obj\")\n    assert_eq(emu.relay(), \"b-obj\")\n")
+
+    val (code, said) = pno_cli(["sysl", "test", s"$a/b8run"])
+
+    pno_drop([a, b])
+    assert_eq(if code == 0 then "" else said, "")
+end pno_sysl_test_in_a
+
+@test("sysl doc of b8run documents it with both objs in the graph")
+pno_sysl_doc_in_a()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nemu { path = \"$b/emu\" }", pno_main())
+    val out = pno_temp("sysl-pno-doc")
+
+    pno_write(a, "b8run/run/run.sysl", "module run\n\n/// What B's obj is called, through emu.\nrelayed() -> string = emu.relay()\n\n" +
+              "/// What A's obj is called.\nown() -> string = obj.name()\n")
+
+    val (code, said) = pno_cli(["sysl", "doc", s"$a/b8run", "-o", out])
+
+    pno_drop([a, b, out])
+    assert_eq(if code == 0 then "" else said, "")
+end pno_sysl_doc_in_a
+
+@test("a path written from the label, obj.bobj, still means emu's obj once that obj is filed apart")
+pno_the_labels_spelling_follows_the_package()
+    if !pno_ready() then return
+
+    val b = pno_temp("sysl-pno-b")
+
+    pno_write(b, "sysl.hocon", "workspace = [\"emu\", \"obj\"]\n")
+    pno_write(b, "obj/sysl.hocon", "package { name = \"obj\", version = \"0.1.0\" }\n")
+    pno_write(b, "obj/bobj/bobj.sysl", "module bobj\n\nname() -> string = \"b-obj\"\n")
+    pno_write(b, "emu/sysl.hocon", "package { name = \"emu\", version = \"0.1.0\" }\n" +
+              "dependencies { obj { workspace = true } }\n")
+    pno_write(b, "emu/emu/emu.sysl", "module emu\n\nimport obj.bobj.name\n\nrelay() -> string = name()\n")
+
+    val a = pno_workspace_a(s"obj { workspace = true }\nemu { path = \"$b/emu\" }",
+                            "println(obj.name())\nprintln(emu.relay())\n")
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert_eq(said, "a-obj\nb-obj\n")
+end pno_the_labels_spelling_follows_the_package
+
+// -- what is still refused ----------------------------------------------------------------------------
+
+@test("two packages offering obj declared side by side are still refused in the existing words")
+pno_a_same_level_tie_is_refused()
+    if !pno_ready() then return
+
+    val b = pno_workspace_b()
+    val a = pno_workspace_a(s"obj { workspace = true }\nobj2 { path = \"$b/obj\" }", "println(obj.name())\n")
+    val said = pno_run(s"$a/b8run")
+
+    pno_drop([a, b])
+    assert(said.contains("'obj' and 'obj' cannot both be imported"))
+end pno_a_same_level_tie_is_refused
+
+// -- the graph -----------------------------------------------------------------------------------------
+
+@test("one label for two directories: each consumer's obj is its own, the second filed by its directory")
+pno_one_label_two_directories_resolves_per_consumer()
+    val cache = pno_temp("sysl-pno-cache")
+    val first = pno_temp("sysl-pno-util1")
+    val second = pno_temp("sysl-pno-util2")
+    val side = pno_temp("sysl-pno-side")
+    val app = pno_temp("sysl-pno-app")
+
+    pno_write(first, "sysl.hocon", "package { name = \"util\" }\n")
+    pno_write(first, "util/util.sysl", "module util\n")
+    pno_write(second, "sysl.hocon", "package { name = \"util\" }\n")
+    pno_write(second, "util/util.sysl", "module util\n")
+    pno_write(side, "sysl.hocon", s"package { name = \"side\" }\ndependencies { util { path = \"$first\" } }\n")
+    pno_write(side, "side/side.sysl", "module side\n")
+    pno_write(app, "sysl.hocon", s"package { name = \"app\" }\n" +
+              s"dependencies { side { path = \"$side\" }, util { path = \"$second\" } }\n")
+
+    val said = resolve_graph(app, manifest_of_package(app).unwrap(), empty_sums(), cache) match
+        Err(why) -> why
+        Ok(g) -> s"${pno_imports(g, "")} | ${pno_imports(g, "side")}"
+
+    val q = directory_qualified("util", second)
+
+    pno_drop([cache, first, second, side, app])
+    assert_eq(said, s"side->side.side util->$q.util | util->util.util")
+end pno_one_label_two_directories_resolves_per_consumer
+
+@test("a directory's qualified name is one segment of hex after the name, and differs by directory")
+pno_the_qualified_name()
+    val one = directory_qualified("obj", "/a/obj")
+    val two = directory_qualified("obj", "/b/obj")
+
+    assert(one.starts_with("obj_"))
+    assert_eq(one.bytes.len, 20)
+    assert(one != two)
+    assert_eq(one, directory_qualified("obj", "/a/obj"))
+end pno_the_qualified_name
