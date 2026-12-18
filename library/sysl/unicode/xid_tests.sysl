@@ -1,0 +1,139 @@
+module sysl.unicode
+@tests
+
+// The oracle is `DerivedCoreProperties.txt` itself: `xid_oracle_tests.sysl` holds its XID_Start and
+// XID_Continue lines exactly as listed, while `xid_data.sysl` holds them with adjacent lines joined.
+// A boundary the join got wrong, or a line the generator dropped, shows here.
+
+private val last_scalar: u32 = 0x10ffff
+
+private in_lines(t: []const (u32, u32), u: u32) -> bool
+    for (a, b) in t do
+        if u >= a && u <= b then return true
+
+    false
+end in_lines
+
+private answer(start: bool, u: u32) -> bool
+    if start then is_xid_start(char(u)) else is_xid_continue(char(u))
+end answer
+
+private lines_of(start: bool) -> []const (u32, u32) = if start then xid_start_lines else xid_continue_lines
+
+// Every line's four boundaries: first, last, first - 1 and last + 1. The two outside ones are expected
+// by what the oracle says about them, which is `true` where a neighbouring line begins or ends there.
+private check_boundaries(start: bool)
+    val t = lines_of(start)
+
+    for (a, b) in t do
+        assert(answer(start, a), s"first of $a..$b")
+        assert(answer(start, b), s"last of $a..$b")
+        assert(answer(start, a + (b - a) / 2), s"middle of $a..$b")
+
+        if a > 0 && is_valid(a - 1)
+            assert_eq(answer(start, a - 1), in_lines(t, a - 1), s"before $a..$b")
+
+        if b < last_scalar && is_valid(b + 1)
+            assert_eq(answer(start, b + 1), in_lines(t, b + 1), s"after $a..$b")
+end check_boundaries
+
+// Every scalar value, walked against the oracle's sorted lines with one cursor.
+private check_every_scalar(start: bool)
+    val t = lines_of(start)
+    var i: usize = 0
+    var u: u32 = 0
+
+    while u <= last_scalar
+        while i < t.len && u > t[i].1 do i += 1
+        val want = i < t.len && u >= t[i].0
+
+        if is_valid(u) then assert_eq(answer(start, u), want, s"U+$u")
+        u += 1
+end check_every_scalar
+
+@test("xid_ every XID_Start line of the data file has the boundaries it states")
+xid_start_boundaries() = check_boundaries(true)
+
+@test("xid_ every XID_Continue line of the data file has the boundaries it states")
+xid_continue_boundaries() = check_boundaries(false)
+
+@test("xid_ XID_Start agrees with the data file at every scalar value")
+xid_start_everywhere() = check_every_scalar(true)
+
+@test("xid_ XID_Continue agrees with the data file at every scalar value")
+xid_continue_everywhere() = check_every_scalar(false)
+
+@test("xid_ ASCII: letters start and continue, digits and underscore only continue")
+xid_ascii()
+    for u in 0..<0x80u32 do
+        val letter = (u >= 0x41 && u <= 0x5a) || (u >= 0x61 && u <= 0x7a)
+        val digit = u >= 0x30 && u <= 0x39
+        assert_eq(is_xid_start(char(u)), letter, s"start $u")
+        assert_eq(is_xid_continue(char(u)), letter || digit || u == 0x5f, s"continue $u")
+end xid_ascii
+
+@test("xid_ the underscore continues an identifier but does not start one")
+xid_underscore()
+    assert(!is_xid_start('_'))
+    assert(is_xid_continue('_'))
+    assert(!is_xid_start('$'))
+    assert(!is_xid_continue('$'))
+    assert(!is_xid_continue('-'))
+end xid_underscore
+
+@test("xid_ Other_ID_Start characters that survive NFKC start an identifier")
+xid_other_id_start()
+    for u in [0x2118u32, 0x212e, 0x1885, 0x1886] do
+        assert(is_xid_start(char(u)), s"start $u")
+        assert(is_xid_continue(char(u)), s"continue $u")
+end xid_other_id_start
+
+@test("xid_ the NFKC exceptions are refused although the general category would admit them")
+xid_nfkc_exceptions()
+    // U+037A is Lm and U+309B/U+309C are Sk and Other_ID_Start: ID_Start, but their NFKC forms
+    // begin with a space, so the closure under NFKC drops them.
+    for u in [0x037au32, 0x309b, 0x309c] do
+        assert(!is_xid_start(char(u)), s"start $u")
+        assert(!is_xid_continue(char(u)), s"continue $u")
+
+    // The halfwidth voiced marks are Lm: they continue an identifier and do not start one.
+    assert(!is_xid_start(char(0xff9eu32)))
+    assert(is_xid_continue(char(0xff9eu32)))
+    assert(!is_xid_start(char(0xff9fu32)))
+    assert(is_xid_continue(char(0xff9fu32)))
+end xid_nfkc_exceptions
+
+@test("xid_ Other_ID_Continue characters continue an identifier and never start one")
+xid_other_id_continue()
+    val cs: [13]u32 = [0xb7, 0x387, 0x1369, 0x136a, 0x1370, 0x1371, 0x19da, 0x200c, 0x200d, 0x30fb, 0xff65, 0x1368, 0x1372]
+
+    for i in 0..<11 do
+        assert(is_xid_continue(char(cs[i])), s"continue ${cs[i]}")
+        assert(!is_xid_start(char(cs[i])), s"start ${cs[i]}")
+
+    // U+1368 and U+1372 sit just outside U+1369..U+1371.
+    assert(!is_xid_continue(char(cs[11])))
+    assert(!is_xid_continue(char(cs[12])))
+end xid_other_id_continue
+
+@test("xid_ the digits, marks and top of the range")
+xid_digits_marks_top()
+    assert(is_xid_continue('٣'))
+    assert(!is_xid_start('٣'))
+    assert(is_xid_continue(char(0x0301u32)))
+    assert(!is_xid_start(char(0x0301u32)))
+    assert(is_xid_start('é'))
+    assert(is_xid_start('日'))
+    assert(!is_xid_start(char(0x10ffffu32)))
+    assert(!is_xid_continue(char(0x10ffffu32)))
+    assert(!is_xid_continue(char(0x10fffeu32)))
+    assert(!is_xid_start(char(0xe0001u32)))
+    assert(is_xid_continue(char(0xe0100u32)))
+end xid_digits_marks_top
+
+@test("xid_ every XID_Start character is also XID_Continue")
+xid_start_within_continue()
+    for (a, b) in xid_start_lines do
+        assert(is_xid_continue(char(a)), s"first of $a..$b")
+        assert(is_xid_continue(char(b)), s"last of $a..$b")
+end xid_start_within_continue

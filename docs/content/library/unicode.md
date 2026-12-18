@@ -236,6 +236,32 @@ holding a number that has not been made into a character yet: a field out of a b
 text has to be able to record: normalization is stable across versions for characters that were
 already assigned, and says nothing about ones that were not.
 
+## Identifier characters, which no category answers
+
+`is_xid_start` and `is_xid_continue` are the `XID_Start` and `XID_Continue` properties UAX #31 builds
+identifiers from, and what C23 6.4.2 and most other languages' lexers are defined by. **They cannot
+be written on top of `category`.** `XID_Start` is the letters and `Nl` *plus* a handful of
+`Other_ID_Start` characters (`℘`, `℮`) *minus* the ones whose NFKC form would not itself start an
+identifier (`ͺ`, U+037A, is a letter and does not). `XID_Continue` adds the marks, digits and
+connector punctuation, `Other_ID_Continue` (`·`, U+00B7) and the NFKC closure, and the underscore is
+`XID_Continue` only: a language that lets an identifier begin with `_` says so beside the rule.
+
+```sysl
+import sysl.unicode.{is_xid_start, is_xid_continue}
+
+println(is_xid_start('é'), is_xid_start('_'), is_xid_continue('_'))
+println(is_xid_start('℘'), is_xid_start('\u{37a}'), is_xid_continue('·'))
+```
+
+```output
+true false true
+true false true
+```
+
+The answer is a binary search of a range table generated from `DerivedCoreProperties.txt` at the
+Unicode version of the rest of the module (`library/sysl/unicode/README.md` records the source and
+its checksum), with ASCII answered without a search. Nothing allocates.
+
 ## What is not here: display width
 
 utf8proc answers it and this module does not expose it. [`sysl.text.char_columns`](/library/text/#how-wide-is-it-on-screen-columns) has
