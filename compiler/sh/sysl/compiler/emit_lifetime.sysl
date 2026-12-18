@@ -34,10 +34,10 @@ import sysl.math.bigint.from_int
 //   region holding its uses.
 //
 // **An end goes on an edge that leaves the region**: before each branch whose every target lies
-// outside it, or is its first block again (the next round of a loop's body). A branch with one
-// target inside and one outside gets none, nor does a `ret` -- a missing end only keeps a slot alive
-// longer, which costs frame and never correctness. A function that may suspend or return twice is
-// left as it was.
+// outside it, or is its first block again (the next round of a loop's body), and before each `ret`
+// but one following a `musttail` call. A branch with one target inside and one outside gets none --
+// a missing end only keeps a slot alive longer, which costs frame and never correctness. A function
+// that may suspend or return twice is left as it was.
 
 // One region of a body, by the labels of its first and last blocks, and the region it lies in (-1
 // for none). A region whose last block was never recorded bounds nothing.
@@ -315,7 +315,7 @@ place_slot_lives(blocks: Buf[IrBlock], regions: Buf[SlotRegion], made_in: Map[st
             heads[lo].push(s)
 
         for j in lo..hi
-            if leaves(blocks[j].terminator, index, lo, hi)
+            if leaves(blocks[j], index, lo, hi)
                 for s in starts[ri]
                     tails[j].push(s)
 
@@ -447,10 +447,23 @@ private[compiler] successors(t: Option[Inst]) -> Buf[string]
     out
 end successors
 
-// Whether a block ending in `t` leaves the region of blocks `lo` to `hi`: a branch every target of
-// which is outside it, or is its first block again.
-private leaves(t: Option[Inst], index: Map[string, usize], lo: usize, hi: usize) -> bool
-    val targets = successors(t)
+// Whether block `b` leaves the region of blocks `lo` to `hi`: a branch every target of which is
+// outside it, or is its first block again, or a `ret`. A `ret` leaves every region, and its end is
+// needed: `join_returns` turns each aggregate `ret` into a branch to one shared block, and a slot
+// still alive there is alive beside every other arm's, so the arms of a function with many early
+// returns could share no frame. A `ret` right after a `musttail` call gets none, as nothing may
+// come between the two.
+private leaves(b: IrBlock, index: Map[string, usize], lo: usize, hi: usize) -> bool
+    b.terminator match
+        Some(InRet(_, _)) ->
+            if b.instrs.is_empty() then return true
+
+            return b.instrs[b.instrs.len() - 1] match
+                InCall(_, _, _, _, _, _, _, true) -> false
+                _ -> true
+        _ -> ()
+
+    val targets = successors(b.terminator)
 
     if targets.is_empty() then return false
 
