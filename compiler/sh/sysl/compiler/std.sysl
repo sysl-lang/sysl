@@ -237,30 +237,34 @@ std_usable_units(root: string, t: Target) -> Result[Buf[Program], string] =
 // or, in a process that analyzes again and again (`sysl lsp`, `keep_std_units`), the ones an earlier
 // compilation made for the same library and target.
 //
-// **They are a function of the library's files and the target alone**, so a process that keeps them
-// pays for the parse and the `c const` measuring once instead of on every keystroke. A library file an
-// editor holds unsaved text for is the one way the files can change under a running process, so while
-// any is held the units are made afresh and not kept.
+// **They are a function of the library's files, the target and what the build itself defines for
+// `#if`** -- `debug` and the sanitizers (`build_symbols`) -- so a process that keeps them pays for the
+// parse and the `c const` measuring once instead of on every keystroke, and a process that builds in
+// both modes keeps one set for each rather than handing a debug build the release gating. A library
+// file an editor holds unsaved text for is the one way the files can change under a running process,
+// so while any is held the units are made afresh and not kept.
 std_prepared(root: string, t: Target) -> Result[Buf[Program], string]
     val reusable = keeping_std && !editor_holds_under(root)
+    val gated = build_symbols()
 
     if reusable
         for k in kept_std
-            if k.root == root && k.target == t.name
+            if k.root == root && k.target == t.name && k.gated == gated
                 kept_std_hits = kept_std_hits + 1
                 return Ok(k.units)
 
     val units = std_usable_units(root, t)?
 
-    if reusable then kept_std.push(KeptStd(root, t.name, units))
+    if reusable then kept_std.push(KeptStd(root, t.name, gated, units))
 
     Ok(units)
 end std_prepared
 
-// One library's prepared units, for one target.
+// One library's prepared units, for one target and one set of build symbols.
 struct KeptStd
     root: string
     target: string
+    gated: Buf[string]
     units: Buf[Program]
 end KeptStd
 

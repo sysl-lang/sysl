@@ -1,0 +1,201 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// A parse kept across compilations in one process -- the standard module's (`keep_std_units`, which
+// the site's sweep and `sysl lsp` turn on) and a file's (`keep_parses`, the language server's) -- is
+// keyed by what the build itself defines for `#if` as well as by the target: `debug` and the
+// sanitizers (`build_symbols`). The sweep compiles a refusal in release and runs a printing block in
+// debug in one process, and a library function whose check is `#if debug` ran unchecked in a debug
+// build that followed a release one.
+
+private ksm_ready() -> bool = std_root().is_ok() && clang_available()
+
+// The program the library page shows: `percentile` checks its `p` under `#if debug` and clamps it
+// otherwise.
+private val ksm_program = "import sysl.buf.percentile\n\nprintln(percentile([1, 2, 3], 101))\n"
+
+// What `ksm_program` does built as `command` builds it, in this process: "panic: <message>" where it
+// panicked, what it printed where it came back, or the refusal.
+private ksm_run(command: string) -> string
+    val root = make_temp_dir("sysl-ksm").unwrap()
+
+    write_text(s"$root/main.sysl", ksm_program).unwrap()
+    use_command_mode(command)
+
+    val exe = s"$root/built"
+    val built = build_native_program(root, None, None, DefaultOptimization, Some(exe))
+
+    use_command_mode("")
+
+    var out = ""
+
+    built match
+        Err(why) -> out = s"!${failure_text(why)}"
+        Ok(_) ->
+            capture(exe, [], "", [], true) match
+                Err(_) -> out = "!could not run"
+                Ok(said) ->
+                    if said.status.ok() then out = said.text.trim()
+                    else out = said.err.unwrap_or("").trim()
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end ksm_run
+
+private ksm_panicked(said: string) -> bool = said.contains("panic: percentile: p must be within 0..100")
+
+@test("ksm: a debug build after a release build in one process keeping the standard module runs the library's debug checks")
+ksm_debug_after_release()
+    if !ksm_ready() then return
+
+    keep_std_units(true)
+
+    val release = ksm_run("build")
+    val debug = ksm_run("run")
+
+    keep_std_units(false)
+
+    assert(!ksm_panicked(release), release)
+    assert(ksm_panicked(debug), debug)
+end ksm_debug_after_release
+
+@test("ksm: a release build after a debug build in one process keeping the standard module leaves them out")
+ksm_release_after_debug()
+    if !ksm_ready() then return
+
+    keep_std_units(true)
+
+    val debug = ksm_run("run")
+    val release = ksm_run("build")
+
+    keep_std_units(false)
+
+    assert(ksm_panicked(debug), debug)
+    assert(!ksm_panicked(release), release)
+    assert(!release.starts_with("!"), release)
+end ksm_release_after_debug
+
+@test("ksm: a kept standard module is one per mode, and each mode is answered from its own")
+ksm_one_kept_module_per_mode()
+    if !ksm_ready() then return
+
+    val was = overflow_checks()
+    val root = std_root().unwrap()
+    val t = host_target()
+
+    keep_std_units(true)
+    use_overflow_checks(false)
+    std_prepared(root, t).unwrap()
+    use_overflow_checks(true)
+    std_prepared(root, t).unwrap()
+
+    assert_eq(kept_std_count(), 2)
+    assert_eq(kept_std_hit_count(), 0)
+
+    std_prepared(root, t).unwrap()
+    use_overflow_checks(false)
+    std_prepared(root, t).unwrap()
+
+    assert_eq(kept_std_count(), 2)
+    assert_eq(kept_std_hit_count(), 2)
+
+    keep_std_units(false)
+    use_overflow_checks(was)
+end ksm_one_kept_module_per_mode
+
+@test("ksm: a sanitizer in the extra clang flags is a kept standard module of its own")
+ksm_a_sanitizer_is_its_own_module()
+    if !ksm_ready() then return
+
+    val was = overflow_checks()
+    val root = std_root().unwrap()
+    val t = host_target()
+
+    keep_std_units(true)
+    use_overflow_checks(false)
+    pkc_unset_env("SYSL_EXTRA_CFLAGS")
+    std_prepared(root, t).unwrap()
+    pkc_set_env("SYSL_EXTRA_CFLAGS", "-fsanitize=address")
+    std_prepared(root, t).unwrap()
+    pkc_unset_env("SYSL_EXTRA_CFLAGS")
+
+    assert_eq(kept_std_count(), 2)
+    assert_eq(kept_std_hit_count(), 0)
+
+    keep_std_units(false)
+    use_overflow_checks(was)
+end ksm_a_sanitizer_is_its_own_module
+
+// The build symbols for one flag (none where it is empty) and one mode, a space after each.
+private ksm_symbols(flag: string, debugging: bool) -> string
+    var flags: Buf[string] = buf()
+
+    if flag != "" then flags.push(flag)
+
+    var out = ""
+
+    for s in build_symbols(flags, debugging)
+        out += s + " "
+
+    out
+end ksm_symbols
+
+@test("ksm: the build symbols are debug where the build is, and each sanitizer its flags instrument for")
+ksm_build_symbols()
+    assert_eq(ksm_symbols("", false), "")
+    assert_eq(ksm_symbols("", true), "debug ")
+    assert_eq(ksm_symbols("-fsanitize=address", false), "sanitize_address ")
+    assert_eq(ksm_symbols("-fsanitize=thread", true), "sanitize_thread debug ")
+    assert_eq(ksm_symbols("-O2", true), "debug ")
+
+// A file whose two halves are told apart by `#if debug`.
+private val ksm_gated = "#if debug\nf() -> int = 1\n#else\nf() -> int = 2\n#endif\n"
+
+@test("ksm: a file's kept parse is parsed again when the build mode changes, and answered from the keeping when it comes back")
+ksm_kept_parse_follows_the_mode()
+    val was = overflow_checks()
+    val src = source_of("/ksm/gated.sysl", ksm_gated)
+    val t = host_target()
+
+    keep_parses(true)
+    use_overflow_checks(true)
+    parse_kept(src, t, buf(), buf())
+    use_overflow_checks(false)
+    parse_kept(src, t, buf(), buf())
+
+    assert_eq(kept_parse_miss_count(), 2)
+    assert_eq(kept_parse_hit_count(), 0)
+
+    parse_kept(src, t, buf(), buf())
+
+    assert_eq(kept_parse_hit_count(), 1)
+
+    keep_parses(false)
+    use_overflow_checks(was)
+end ksm_kept_parse_follows_the_mode
+
+@test("ksm: a file's kept parse is parsed again when a sanitizer is asked for")
+ksm_kept_parse_follows_a_sanitizer()
+    val was = overflow_checks()
+    val src = source_of("/ksm/gated.sysl", "#if sanitize_address\nf() -> int = 1\n#endif\n")
+    val t = host_target()
+
+    keep_parses(true)
+    use_overflow_checks(false)
+    pkc_unset_env("SYSL_EXTRA_CFLAGS")
+    parse_kept(src, t, buf(), buf())
+    pkc_set_env("SYSL_EXTRA_CFLAGS", "-fsanitize=address")
+    parse_kept(src, t, buf(), buf())
+    pkc_unset_env("SYSL_EXTRA_CFLAGS")
+
+    assert_eq(kept_parse_miss_count(), 2)
+    assert_eq(kept_parse_hit_count(), 0)
+
+    keep_parses(false)
+    use_overflow_checks(was)
+end ksm_kept_parse_follows_a_sanitizer
