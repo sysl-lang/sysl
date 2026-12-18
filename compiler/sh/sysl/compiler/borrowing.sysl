@@ -1534,12 +1534,60 @@ untouched_summary(p: TProgram, dropping: Buf[Type], owning: Set[string] = set(),
 
         u.casts.push(made)
 
+    for x in p.externs
+        if is_buffer_symbol(x.symbol) then runtime_buffer_body(&u, x)
+
     u.laundered = laundered.c
     u.edge_casts = wlaundered.c
     u.edge_program = Some(p)
     u.edge_closed = tables.is_some()
     u
 end untouched_summary
+
+// **The runtime buffer's own definitions are bodies of the summary** (`writer_runtime.sysl`'s
+// `is_buffer_symbol`, which the library's `Rendering` reaches by `extern`): this compiler writes them,
+// so what they do is known exactly, as a body's walk would find it. Each calls nothing but the
+// allocator, reads no module storage, lets go of nothing, and writes only what its writable pointers
+// lead to: the buffer's header and scratch, and the bytes it owns -- its scratch, or a block it
+// allocated, which nothing but the buffer reaches -- and, for `finish_into`, the string it stores. That
+// store is an initialisation of the slot it is handed, giving back nothing the slot held.
+private runtime_buffer_body(u: *Untouched, x: TExtern)
+    var roots: Buf[Type] = buf()
+
+    for t in x.params
+        repr(t) match
+            Ptr(inner, false, _) -> roots.push(underlying(*inner))
+            _ -> ()
+
+    u.open_answering.push(false)
+    u.names.push(x.name)
+    u.calls.push(buf())
+    u.roots.push(roots)
+    u.gives.push(buf())
+    u.open.push(false)
+    u.exits.push(buf())
+    u.reads.push(set())
+    u.opaque.push(false)
+    u.releases.push(buf())
+    u.edge_drops.push(buf())
+    u.edge_own.push(buffer_edges(x))
+    u.moves.push(None)
+    u.casts.push(buf())
+end runtime_buffer_body
+
+// What a runtime buffer definition writes, as edges: through each writable pointer to a value holding
+// no count -- the buffer's header and bytes. `finish_into`'s store of the string initialises its slot,
+// giving back nothing it held, so it cuts no chain.
+private buffer_edges(x: TExtern) -> EdgeWrites
+    val sink = edge_sink()
+
+    for t in x.params
+        repr(t) match
+            Ptr(inner, false, _) -> if !holds_count(*inner) then sink.pointer(*inner)
+            _ -> ()
+
+    sink.w
+end buffer_edges
 
 // The functions that cannot write a value of type `t` held anywhere, nor give back a count one holds,
 // before they return: the greatest set closed under the rule, as `inert_callees` computes it.
@@ -3535,10 +3583,8 @@ end unseen_edges
 // library cannot see what C calls, since the program it is linked into may hand C anything: there every
 // foreign call is opaque.
 //
-// **The runtime buffer's own definitions are not C's** (`writer_runtime.sysl`'s `is_buffer_symbol`, which
-// the library's `Rendering` reaches by `extern`): this compiler writes their bodies, which write the
-// buffer they are handed and the bytes it owns, initialise the string `finish_into` stores, and call
-// nothing but the allocator. So, in a library as in a program, each writes only the buffer, and none
+// **The runtime buffer's own definitions are not C's**: they are bodies of the summary
+// (`runtime_buffer_body`), so in a library as in a program each writes only the buffer, and none
 // reaches what C can call -- or every interpolation and `to_string` would cut every chain a body walks.
 private edge_fixpoint(u: *Untouched)
     val p = u.edge_program.unwrap()
@@ -3551,15 +3597,12 @@ private edge_fixpoint(u: *Untouched)
     for f in p.funcs
         if f.marks.abandons then abandoning.add(f.name)
 
-    var runtime: Set[string] = set()
-
     for item in p.externs
         if item.abandons then abandoning.add(item.name)
-        if is_buffer_symbol(item.symbol) then runtime.add(item.name)
 
     if !p.entry_point
         u.edge_foreign = foreign_edges(p, u.edge_casts, "a library cannot see what C calls")
-        u.edge_fix = edge_solve(u, abandoning, None, runtime)
+        u.edge_fix = edge_solve(u, abandoning, None)
         return
     end if
 
@@ -3571,7 +3614,7 @@ private edge_fixpoint(u: *Untouched)
             None -> ()
 
     u.edge_foreign = foreign_edges(p, u.edge_casts, "")
-    u.edge_fix = edge_solve(u, abandoning, Some(back), runtime)
+    u.edge_fix = edge_solve(u, abandoning, Some(back))
 end edge_fixpoint
 
 private edge_quiet(w: EdgeWrites) -> bool =
@@ -3587,14 +3630,7 @@ private foreign_edges(p: TProgram, casts: Casts, distrust: string) -> Map[string
     for x in p.externs
         val sink = edge_sink()
 
-        if is_buffer_symbol(x.symbol)
-            // The buffer's header and bytes hold no count; `finish_into`'s store of the string is an
-            // initialisation, giving back nothing its slot held, so it cuts no chain.
-            for t in x.params
-                repr(t) match
-                    Ptr(inner, false, _) -> if !holds_count(*inner) then sink.pointer(*inner)
-                    _ -> ()
-        else if distrust != ""
+        if distrust != ""
             sink.hide(s"a foreign call to '${qualified_name(x.name)}' ($distrust)")
         else if x.variadic || x.abandons || x.returns_twice
             sink.hide(s"a foreign call to '${qualified_name(x.name)}'")
@@ -3628,12 +3664,9 @@ private foreign_into(sink: &EdgeSink, name: string, elem: Type, read_only: bool)
 // into its callers again each time it grew joined the program's largest answers thousands of times.
 //
 // **`back`, where given, is what C can call**: one node past the bodies calls each of them, and every
-// call to a foreign function calls that node too.
-//
-// `runtime` is the foreign functions this compiler defines itself (`edge_fixpoint`), which call nothing C
-// can call, so a call to one alone does not reach `back`.
-private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usize]],
-                   runtime: Set[string]) -> Buf[EdgeWrites]
+// call to a foreign function calls that node too. The runtime buffer's definitions are bodies of the
+// summary (`runtime_buffer_body`), not foreign calls, so a call to one does not reach it.
+private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usize]]) -> Buf[EdgeWrites]
     var fix: Buf[EdgeWrites] = buf()
     var callees: Buf[Buf[usize]] = buf()
     val hub = u.names.len()
@@ -3684,7 +3717,7 @@ private edge_solve(u: *Untouched, abandoning: Set[string], back: Option[Buf[usiz
 
                     w.join(other)
                     fix[i] = w
-                    foreign = foreign || (known.is_some() && !runtime.has(item))
+                    foreign = foreign || known.is_some()
 
         if foreign && back.is_some() then callees[i].push(hub)
 
