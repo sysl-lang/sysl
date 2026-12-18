@@ -1101,10 +1101,10 @@ private gen_compare(e: *Emit, operands: Buf[TExpr], cmps: Buf[TCmp]) -> Val
     val after = writes_after(operands)
 
     if cmps.len() == 1
-        val lv = gen_part(e, operands[0], written, after[0])
+        val lv = gen_part(e, operands, 0, written, after[0])
 
         return identity_link(e, cmps[0], texpr_type(operands[0]), texpr_type(operands[1]), lv,
-                             gen_part(e, operands[1], written, after[1]))
+                             gen_part(e, operands, 1, written, after[1]))
 
     val slot = alloca(e, fresh_reg(e), l_i1())
 
@@ -1126,9 +1126,9 @@ private gen_compare(e: *Emit, operands: Buf[TExpr], cmps: Buf[TCmp]) -> Val
         push_temps(e)
         push_owned(e)
 
-        if k == 0 then left = gen_part(e, operands[0], written, after[0])
+        if k == 0 then left = gen_part(e, operands, 0, written, after[0])
 
-        val right = gen_part(e, operands[k + 1], written, after[k + 1])
+        val right = gen_part(e, operands, k + 1, written, after[k + 1])
         val c = identity_link(e, cmps[k], texpr_type(operands[k]), texpr_type(operands[k + 1]), left,
                               right)
 
@@ -1684,18 +1684,19 @@ gen_parts(e: *Emit, parts: Buf[TExpr]) -> Buf[Val]
     val after = writes_after(parts)
 
     for i in 0..<parts.len()
-        vals.push(gen_part(e, parts[i], written, after[i]))
+        vals.push(gen_part(e, parts, i, written, after[i]))
 
     vals
 end gen_parts
 
-// One of them, where `written` is what the whole list assigns by name and `after` says whether a
-// later part can write anything at all.
-private gen_part(e: *Emit, item: TExpr, written: Set[string], after: bool) -> Val
+// The `i`th of them, where `written` is what the whole list assigns by name and `after` says whether
+// a later part can write anything at all.
+private gen_part(e: *Emit, parts: Buf[TExpr], i: usize, written: Set[string], after: bool) -> Val
+    val item = parts[i]
     val v = gen_expr(e, item)
     val ty = texpr_type(item)
 
-    if part_needs_count(e, item, written, after)
+    if part_needs_count(e, parts, i, written, after)
         retain_value(e, ty, v)
         own_temp(e, v, ty)
     end if
@@ -2093,7 +2094,7 @@ end lends_in_place
 // (`lends_in_place`). A place lent to the callee is lent from the moment it is read, so a later argument
 // that writes it -- `f(*p, bump(p))` -- would otherwise reach the callee instead of the snapshot; one
 // that only reads, `vm.stack.push(vm.stack.at(i))`, leaves it where it was.
-private quiet_after(e: *Emit, args: Buf[TExpr], i: usize) -> bool
+private[compiler] quiet_after(e: *Emit, args: Buf[TExpr], i: usize) -> bool
     val ty = texpr_type(args[i])
 
     for j in i + 1..<args.len()
