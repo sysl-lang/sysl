@@ -394,7 +394,7 @@ above safe to write at the last element without a bound test of its own.
 ### `is_aligned`
 
 ```sysl
-is_aligned[T](p: *T, alignment: usize) -> bool
+is_aligned[T](p: *const T, alignment: usize) -> bool
 ```
 
 Whether an address is already a multiple of `alignment`.
