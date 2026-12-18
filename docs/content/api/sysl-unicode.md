@@ -44,7 +44,7 @@ opted into. Width is inherited; case mapping is asked for.
 
 ## Index
 
-[`category`](#category) [`fold`](#fold) [`grapheme_count`](#grapheme_count) [`graphemes_of`](#graphemes_of) [`is_alpha`](#is_alpha) [`is_digit`](#is_digit) [`is_lower`](#is_lower) [`is_mark`](#is_mark) [`is_space`](#is_space) [`is_upper`](#is_upper) [`is_valid`](#is_valid) [`normalize`](#normalize) [`simple_fold`](#simple_fold) [`to_lower`](#to_lower) [`to_title`](#to_title) [`to_upper`](#to_upper) [`unicode_version`](#unicode_version) [`Category`](#category-1) [`Form`](#form) [`Graphemes`](#graphemes) [Display for Graphemes](#display-for-graphemes) [Iterate for Graphemes](#iterate-for-graphemes)
+[`category`](#category) [`fold`](#fold) [`grapheme_count`](#grapheme_count) [`graphemes_of`](#graphemes_of) [`is_alpha`](#is_alpha) [`is_digit`](#is_digit) [`is_lower`](#is_lower) [`is_mark`](#is_mark) [`is_space`](#is_space) [`is_upper`](#is_upper) [`is_valid`](#is_valid) [`is_xid_continue`](#is_xid_continue) [`is_xid_start`](#is_xid_start) [`normalize`](#normalize) [`simple_fold`](#simple_fold) [`to_lower`](#to_lower) [`to_title`](#to_title) [`to_upper`](#to_upper) [`unicode_version`](#unicode_version) [`Category`](#category-1) [`Form`](#form) [`Graphemes`](#graphemes) [Display for Graphemes](#display-for-graphemes) [Iterate for Graphemes](#iterate-for-graphemes)
 
 ## Functions
 
@@ -190,6 +190,41 @@ in the same runtime-safety category as a bounds check. So a `char` overload coul
 `true`, and the caller who needs this question answered is holding a number that has not been made
 into a character yet -- a field out of a binary format, a `\u` escape being decoded, an index
 arriving from somewhere else. Asking here is how they find out before the conversion traps.
+
+### `is_xid_continue`
+
+```sysl
+is_xid_continue(c: char) -> bool
+```
+
+Whether `c` may CONTINUE an identifier under UAX #31 -- the `XID_Continue` derived property.
+
+It is `XID_Start` plus the marks (`Mn`, `Mc`), decimal digits (`Nd`), connector punctuation
+(`Pc`, which includes `_`), and `Other_ID_Continue` (U+00B7, U+0387, U+1369 through U+1371,
+U+19DA, U+200C, U+200D, U+30FB, U+FF65), less the same NFKC exceptions. Every `XID_Start`
+character is also `XID_Continue`.
+
+### `is_xid_start`
+
+```sysl
+is_xid_start(c: char) -> bool
+```
+
+Whether `c` may START an identifier under UAX #31 -- the `XID_Start` derived property.
+
+**This is not a question the general category answers.** `XID_Start` is the letters (`L*`) and
+`Nl`, plus `Other_ID_Start` (U+1885, U+1886, U+2118, U+212E, U+309B, U+309C), minus the characters
+whose NFKC form would not itself start an identifier: U+037A, U+309B and U+309C are
+`Other_ID_Start` or letters and still answer `false`. A caller deriving it from `category` is
+wrong at every one of them, and wrong the other way at U+2118 and U+212E.
+
+`_` is not here: it is `XID_Continue` only, and a language that lets an identifier begin with it
+says so itself (C23 6.4.2 does, as a rule beside this one). The ASCII answer is read straight off
+the character without a search.
+
+The data is `DerivedCoreProperties.txt` of the Unicode version `README.md` names, kept as a sorted
+range table and searched by bisection, so a call costs at most ten comparisons and allocates
+nothing.
 
 ### `normalize`
 
