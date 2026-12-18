@@ -70,11 +70,87 @@ end close_region
 lifetime_start_symbol() -> string = llvm_lifetime_start_entry().at([LPtr])
 lifetime_end_symbol() -> string = llvm_lifetime_end_entry().at([LPtr])
 
+// **An interpolated literal's builder slot is bounded by the literal itself** (`start_builder`): its
+// address is handed to every builder call as `*self`, a plain argument, so the pass below never
+// bounds it, and a literal is no region -- in straight-line code it opens no block. Yet its life is
+// known exactly: the slot is written by `start` and read by the calls up to `finish`, and nothing
+// the program can name holds it after the block of the literal ends. A function with many
+// interpolations then shares one stretch of frame between them, and one in a loop meets its slot
+// afresh every round.
+//
+// The start is laid just before `start` writes the slot; the end where the literal's block gives back
+// its locals. A builder whose type holds anything to release is left unbounded, as its release may
+// come later, with the statement around the literal (`hand_outward`).
+start_builder(e: *Emit, slot: Val, ty: Type)
+    if e.interp_marks.is_empty() || owns_value(e, ty) || value_drops(e, ty) then return
+
+    val r = slot match
+        VReg(n) -> n
+        _ -> return
+
+    emit(e, lifetime_marker(lifetime_start_symbol(), r))
+    e.interp_builders.push(r)
+    e.self_bounded.add(r)
+end start_builder
+
+// Ends the life of each builder slot the innermost literal started, where control still reaches.
+end_builders(e: *Emit)
+    val at = e.interp_marks.pop().unwrap_or(0)
+
+    if !e.terminated
+        for i in at..<e.interp_builders.len()
+            emit(e, lifetime_marker(lifetime_end_symbol(), e.interp_builders[i]))
+
+    e.interp_builders.truncate(at)
+end end_builders
+
 // The finished function's blocks with every slot that can be bounded bounded. `before` is every slot
 // the blocks held before the large-value pass ran.
 bound_slot_lives(e: *Emit, blocks: Buf[IrBlock], before: Set[string]) -> Buf[IrBlock]
-    if e.regions.is_empty() then return blocks
+    val held = bound_builders(e, blocks)
 
+    if e.regions.is_empty() then return held
+
+    let_slot_lives(e, held, before)
+end bound_slot_lives
+
+// The blocks with the markers `start_builder` laid kept where the function may bound a slot, and
+// taken out where it may suspend or return twice, which keeps every slot alive throughout.
+private bound_builders(e: *Emit, blocks: Buf[IrBlock]) -> Buf[IrBlock]
+    if e.self_bounded.is_empty() then return blocks
+
+    if may_bound(blocks)
+        e.uses_lifetime = true
+        return blocks
+    end if
+
+    var out: Buf[IrBlock] = buf()
+
+    for b in blocks
+        var instrs: Buf[Inst] = buf()
+
+        for inst in b.instrs
+            if !builder_marker(e, inst) then instrs.push(inst)
+
+        out.push(IrBlock(b.label, instrs, b.terminator))
+
+    out
+end bound_builders
+
+// Whether `inst` is a marker `start_builder` or `end_builders` laid.
+private builder_marker(e: *Emit, inst: Inst) -> bool
+    inst match
+        InCall(_, _, VGlobal(h), args, _, _, _, _) ->
+            if h != lifetime_start_symbol() && h != lifetime_end_symbol() || args.len() != 2 then return false
+
+            args[1].value match
+                VReg(n) -> e.self_bounded.has(n)
+                _ -> false
+        _ -> false
+end builder_marker
+
+// The regions' slots bounded, by `place_slot_lives`.
+private let_slot_lives(e: *Emit, blocks: Buf[IrBlock], before: Set[string]) -> Buf[IrBlock]
     var made_in: Map[string, int] = map()
 
     for i in 0..<e.prologue.len()
@@ -92,7 +168,7 @@ bound_slot_lives(e: *Emit, blocks: Buf[IrBlock], before: Set[string]) -> Buf[IrB
     if placed.1 then e.uses_lifetime = true
 
     placed.0
-end bound_slot_lives
+end let_slot_lives
 
 // The pass itself, over blocks and regions handed to it: `made_in` names the region open when each
 // slot was made (-1 for none, -2 for a slot whose life is unknown); a slot it does not name is a

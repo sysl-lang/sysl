@@ -1,0 +1,330 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{read_text, write_text}
+import sysl.process.capture
+import sysl.text.{Search, parse_int}
+
+// **An interpolation's builder slot lives from `start` to the end of its literal**
+// (`emit_lifetime.sysl`'s `start_builder`): the markers bound it, so LLVM's stack colouring lets the
+// interpolations of one function share one stretch of frame, and `start` writes the slot itself
+// rather than a temporary copied into it.
+//
+// A slot whose life ends too early is a use-after-free of the frame, so every cell reads a rendering
+// after its slot's end, once other renderings have had the chance to write over the same bytes: an
+// interpolation's result returned, stored in a `Buf` across a loop, handed to a parameter that keeps
+// it, captured by a closure, held by a value whose printing `Drop` reads it when the scope ends, the
+// two of one function read after both, and one with an awaited hole, whose slot lives in a task's
+// frame. Each is short (the scratch) and long (spilled to the heap), and each program is built at
+// -O0, -O1, -O2 and under thin LTO. A builder whose type holds a count (a user `Building` with a
+// `string` field) is left unbounded and must render the same.
+//
+// The -O2 frame cell measures the sharing: a function of four interpolations takes no more frame
+// than one of a single interpolation plus less than one more slot.
+//
+// Skipped cells, and why: a 32-bit word changes the slot's size, not its life, and the cross-target
+// sweep (`tests_xtb_cross_target_build.sysl`) verifies every target's IR; a `@no_alloc` function
+// cannot interpolate (`no_alloc.sysl`), so it has no slot to bound.
+
+private val isl_program: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    val text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_" +
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
+
+    var held: Buf[string] = buf()
+
+    struct Loud
+        name: string
+
+    impl Drop for Loud
+        drop(self) = println(s"drop ${self.name}")
+
+    // A builder of the program's own, holding a count: its slot is left unbounded.
+    struct Joiner
+    end Joiner
+
+    struct Joining
+        acc: string
+
+    impl Interpolator for Joiner
+        type Builder = Joining
+        start(self, literal_bytes: usize, holes: usize) -> Joining = Joining("")
+
+    impl Building for Joining
+        type Output = string
+        literal(*self, text: string) = self.acc = self.acc + text
+        hole[T](*self, x: T) = self.acc = self.acc + s"<${x}>"
+        finish(*self) -> string = self.acc
+
+    val j = Joiner()
+
+    made(n: int) -> string = f"r${n}:${text[0..<n]}"
+
+    stash(t: string) = held.push(t)
+
+    kept(n: int) -> &Fn() -> string
+        val t = s"c${n}:${text[0..<n]}"
+        () -> t
+    end kept
+
+    pair(a: int, b: int) -> string
+        val x = f"${a}:${text[0..<a]}"
+        val y = s"${b}:${text[0..<b]}|${x.bytes.len}"
+        x + "/" + y
+    end pair
+
+    churn(depth: int) -> usize
+        if depth == 0 then return 0
+
+        val r = f"${depth}%08d ${text[0..<depth % 100]}"
+        r.bytes.len + churn(depth - 1)
+    end churn
+
+    async part(n: int) -> int
+        await yield_now()
+        n * 2
+
+    async awaited(n: int) -> string = f"a${n}=${await part(n)}:${text[0..<n]}"
+
+    scoped(n: int)
+        val l = Loud(f"loud ${n}:${text[0..<n]}")
+        println(s"made ${l.name.bytes.len}")
+    end scoped
+
+    var keep: Buf[string] = buf()
+
+    for i in 0..<4
+        keep.push(f"k${i}:${text[0..<i * 30]}")
+
+    val short = made(5)
+    val long = made(90)
+
+    stash(s"o${7}:${text[0..<7]}")
+    stash(s"o${80}:${text[0..<80]}")
+
+    val c1 = kept(3)
+    val c2 = kept(100)
+    val p = pair(4, 70)
+    val sum = churn(150)
+
+    scoped(6)
+    scoped(75)
+
+    println(short == "r5:" + text[0..<5], long == "r90:" + text[0..<90])
+
+    for k in keep
+        println(k.bytes.len, k == f"k${(k.bytes.len - 3) / 30}:${text[0..<k.bytes.len - 3]}")
+
+    println(held[0], held[1].bytes.len, held[1] == "o80:" + text[0..<80])
+    println(c1(), c2().bytes.len, c2() == "c100:" + text[0..<100])
+    println(p == "4:abcd/70:" + text[0..<70] + "|6", sum)
+    println(block_on(awaited(4)), block_on(awaited(70)).bytes.len)
+    println(j"x${3}y${s"${4}"}z", j"${text[0..<70]}".bytes.len)
+    """
+
+// What it prints: every rendering whole, each `Drop` after the line its scope printed.
+private val isl_expected: string =
+    "made 13\ndrop loud 6:abcdef\nmade 83\ndrop loud 75:" + "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_" +
+    "abcdefghijk\ntrue true\n3 true\n33 true\n63 true\n93 true\no7:abcdefg 84 true\nc3:abc 105 true\n" +
+    "true 7575\na4=8:abcd 78\nx<3>y<4>z 72\n"
+
+// The program built with `flags` and run: what it printed, or why it did not.
+private isl_run(flags: []const string) -> string
+    val root = lbr_temp("sysl-isl")
+    val out = lbr_temp("sysl-isl-exe")
+
+    write_text(s"$root/main.sysl", isl_program).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("sysl")
+    args.push("build")
+
+    for f in flags
+        args.push(f)
+
+    args.push("-o")
+    args.push(s"$out/program")
+    args.push(s"$root/main.sysl")
+
+    val said = lbr_cli(args.view())
+    val ran = if said.0 != 0 then s"refused: ${said.1}"
+    else capture(s"$out/program", [], "", [], true) match
+        Ok(o) -> if o.status.ok() then o.text else s"stopped: ${o.text}${o.err.unwrap_or("")}"
+        Err(_) -> "it could not be run"
+
+    lbr_drop([root, out])
+    ran
+end isl_run
+
+private isl_ready() -> bool = lbr_ready() && (host_os() == MacOS || host_os() == Linux)
+
+@test("isl: every rendering read after its slot's end is whole, at -O0")
+isl_after_end_debug()
+    if !isl_ready() then return
+
+    assert_eq(isl_run(["-O0"]), isl_expected)
+
+@test("isl: every rendering read after its slot's end is whole, at -O1")
+isl_after_end_default()
+    if !isl_ready() then return
+
+    assert_eq(isl_run([]), isl_expected)
+
+@test("isl: every rendering read after its slot's end is whole, at -O2")
+isl_after_end_optimized()
+    if !isl_ready() then return
+
+    assert_eq(isl_run(["-O2"]), isl_expected)
+
+@test("isl: every rendering read after its slot's end is whole, under thin LTO")
+isl_after_end_lto()
+    if !isl_ready() then return
+
+    assert_eq(isl_run(["-O2", "--lto", "thin"]), isl_expected)
+
+// The IR of `body`, a program's text.
+private isl_ir(body: string) -> string
+    val root = lbr_temp("sysl-isl-ir")
+    val file = s"$root/main.sysl"
+
+    write_text(file, body).unwrap()
+
+    val ir = lbr_text(file, [])
+
+    lbr_drop([root])
+    ir
+end isl_ir
+
+// The lines of `ir` from the definition of the function whose symbol starts `head` to its end.
+private isl_body(ir: string, head: string) -> string
+    val at = ir.index_of(s"@${head}") match
+        Some(i) -> i
+        None -> return ""
+
+    val rest = ir[at..]
+
+    rest.index_of("\n}\n") match
+        Some(end_at) -> rest[0..<end_at]
+        None -> rest
+
+private val isl_point = "struct P\n    x: int\n\nimpl Display for P\n" +
+    "    display(self, out: *Writer, spec: FormatSpec) = out.write(\"p\".bytes)\n\n"
+
+@test("isl: each builder slot is started before 'start' writes it and ended after 'finish', once each")
+isl_markers_pair()
+    if !lbr_ready() then return
+
+    val ir = isl_ir(isl_point + "two(p: P) -> string\n    val a = f\"${p}-${p}\"\n    val b = s\"${p}\"\n" +
+        "    a + b\n\nmain() = println(two(P(1)))\n")
+    val body = isl_body(ir, "two$")
+
+    assert_eq(body.count_of("call void @llvm.lifetime.start.p0(i64 -1, ptr %$b"), 2, body)
+    assert_eq(body.count_of("call void @llvm.lifetime.end.p0(i64 -1, ptr %$b"), 2, body)
+
+    // The start comes before `start` writes the slot, and the end after `finish` has read it.
+    val first_start = body.index_of("@llvm.lifetime.start.p0(i64 -1, ptr %$b").unwrap()
+    val first_write = body.index_of("@sysl$FInterpolator.start(ptr sret(%struct.sysl$Formatting) align 8 %$b").unwrap()
+    val first_finish = body.index_of("@sysl$Formatting.finish(ptr %$b").unwrap()
+    val first_end = body.index_of("@llvm.lifetime.end.p0(i64 -1, ptr %$b").unwrap()
+
+    assert(first_start < first_write && first_write < first_finish && first_finish < first_end, body)
+
+@test("isl: 'start' writes the builder's slot itself: one slot per interpolation and no copy into it")
+isl_start_writes_the_slot()
+    if !lbr_ready() then return
+
+    val body = isl_body(isl_ir(isl_point + "two(p: P) -> string = f\"${p}-${p}\"\n\nmain() = println(two(P(1)))\n"),
+                        "two$")
+
+    assert_eq(body.count_of(" = alloca %struct.sysl$Formatting\n"), 1, body)
+    assert_eq(body.count_of("load %struct.sysl$Formatting"), 0, body)
+    assert_eq(body.count_of("store %struct.sysl$Formatting"), 0, body)
+
+@test("isl: an interpolation in a loop starts and ends its slot every round")
+isl_loop_round()
+    if !lbr_ready() then return
+
+    val body = isl_body(isl_ir(isl_point + "many(p: P, n: int) -> int\n    var t = 0\n\n" +
+        "    for i in 0..<n\n        t += f\"${p}${i}\".bytes.len\n\n    t\nend many\n\n" +
+        "main() = println(many(P(1), 3))\n"), "many$")
+
+    assert_eq(body.count_of("@llvm.lifetime.start.p0(i64 -1, ptr %$b"), 1, body)
+    assert_eq(body.count_of("@llvm.lifetime.end.p0(i64 -1, ptr %$b"), 1, body)
+
+@test("isl: a builder holding a count is left unbounded, its release coming with the statement")
+isl_counted_builder_unbounded()
+    if !lbr_ready() then return
+
+    val body = isl_body(isl_ir("struct Joiner\nend Joiner\n\nstruct Joining\n    acc: string\n\n" +
+        "impl Interpolator for Joiner\n    type Builder = Joining\n" +
+        "    start(self, literal_bytes: usize, holes: usize) -> Joining = Joining(\"\")\n\n" +
+        "impl Building for Joining\n    type Output = string\n" +
+        "    literal(*self, text: string) = self.acc = self.acc + text\n" +
+        "    hole[T](*self, x: T) = self.acc = self.acc + s\"<${x}>\"\n" +
+        "    finish(*self) -> string = self.acc\n\nval j = Joiner()\n\n" +
+        "joined(n: int) -> string = j\"a${n}b\"\n\nmain() = println(joined(3))\n"), "joined$")
+
+    assert(body.contains("@sysl$Joiner.start") || body.contains("Joiner.start"), body)
+    assert_eq(body.count_of("@llvm.lifetime.start.p0(i64 -1, ptr %$b"), 0, body)
+
+@test("isl: an awaited hole's task keeps every slot alive, as any task's frame does")
+isl_task_unbounded()
+    if !lbr_ready() then return
+
+    val ir = isl_ir("async part(n: int) -> int\n    await yield_now()\n    n * 2\n\n" +
+        "async awaited(n: int) -> string = f\"a${n}=${await part(n)}\"\n\n" +
+        "println(block_on(awaited(4)))\n")
+
+    assert(ir.contains("llvm.coro."), ir)
+    assert_eq(ir.count_of("@llvm.lifetime.start.p0(i64 -1, ptr %$b"), 0, ir)
+
+// The frame of the function named `name` in a `--stack-usage` report.
+private isl_frame(report: string, name: string) -> int
+    for line in report.split("\n")
+        val cols = line.split("\t")
+
+        if cols.len >= 3 && cols[2] == name then return parse_int(cols[0]).unwrap_or(-1)
+
+    -1
+end isl_frame
+
+@test("isl: at -O2 four interpolations in one function share one slot's frame")
+isl_four_share_a_frame()
+    if !isl_ready() then return
+
+    val root = lbr_temp("sysl-isl-frame")
+    val out = lbr_temp("sysl-isl-frame-exe")
+
+    write_text(s"$root/main.sysl", isl_point +
+        "@noinline\none(p: P, n: int) -> usize = f\"${p}${n}\".bytes.len\n\n" +
+        "@noinline\nfour(p: P, n: int) -> usize\n" +
+        "    val a = f\"${p}${n}\"\n    val b = f\"${n}${p}\"\n    val c = s\"${p}-${n}\"\n" +
+        "    val d = f\"${n}-${p}\"\n    a.bytes.len + b.bytes.len + c.bytes.len + d.bytes.len\nend four\n\n" +
+        "main() = println(one(P(1), 2) + four(P(1), 2))\n").unwrap()
+
+    val said = lbr_cli(["sysl", "build", "-O2", "--stack-usage", s"$out/frames.txt", "-o", s"$out/program",
+                        s"$root/main.sysl"])
+
+    assert_eq(said.0, 0, said.1)
+
+    val report = read_text(s"$out/frames.txt").unwrap()
+    val one = isl_frame(report, "one")
+    val four = isl_frame(report, "four")
+
+    lbr_drop([root, out])
+
+    // A sanitized build (`SYSL_EXTRA_CFLAGS=-fsanitize=address`) moves the slots to the sanitizer's own
+    // stack, and the frame it reports is that build's, not this one's.
+    if report.contains("\tdynamic\tfour\t")
+        println("skipped: the frames are an instrumented build's")
+        return
+    end if
+
+    assert(one > 0 && four > 0, report)
+
+    // A `Rendering` is 88 bytes: four slots kept apart would be 264 more than one.
+    assert(four - one < 88, s"one $one, four $four\n$report")
+end isl_four_share_a_frame

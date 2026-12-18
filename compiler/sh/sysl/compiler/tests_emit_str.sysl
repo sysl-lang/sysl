@@ -259,14 +259,16 @@ private ts_caller(name: string, lty: string, callee: string) -> string =
     "}\n"
 
 // The member's body, `s"${self}"`: one buffer in the frame, one `start`, one `hole` at `at`, one
-// `finish` -- no more calls and no more allocation than the compiler's own renderer made.
+// `finish` -- no more calls and no more allocation than the compiler's own renderer made. `start`
+// writes the buffer's own slot, and the two markers bounding its life are the only other calls.
 private ts_one_buffer(body: string, at: string)
     assert(body.starts_with("define "), body)
-    assert_eq(body.count_of(" = alloca %struct.sysl$Rendering\n"), 2)
+    assert_eq(body.count_of(" = alloca %struct.sysl$Rendering\n"), 1)
     assert_eq(body.count_of("call void @sysl$SInterpolator.start("), 1)
     assert_eq(body.count_of("call void @sysl$Rendering.hole." + at + "("), 1)
     assert_eq(body.count_of("call { ptr, ptr, i64 } @sysl$Rendering.finish("), 1)
-    assert_eq(body.count_of("call "), 3)
+    assert_eq(body.count_of("call void @llvm.lifetime."), 2)
+    assert_eq(body.count_of("call "), 5)
 
 // Both halves of `x.to_string()` for a scalar: the caller's one call of the member, and the member's
 // one buffer.
@@ -363,14 +365,16 @@ a_float_renders_through_the_library()
 // instantiation's name), the value's own type and the two counts' (`int` where neither is a hole),
 // handed the value unwidened and the neutral width and precision -- between one `start` and one
 // `finish`, so a hole costs one call, never a string of its own. `hole_counted` is `SpecBuilding`'s
-// provided member, which hands the counts on to `hole_spec`. C's `snprintf` is not called.
+// provided member, which hands the counts on to `hole_spec`. C's `snprintf` is not called. `calls`
+// leaves out the two markers bounding the builder slot's life.
 private fs_one_call(out: string, spec_hex: string, ty: string, lty: string, calls: usize = 3)
     assert_eq(out.count_of("call void @sysl$FInterpolator.start("), 1)
     assert_eq(out.count_of("call void @sysl$Formatting.hole_counted." + spec_hex + "." + ty + ".int.int(ptr %$b"), 1)
     assert(out.contains(", " + lty + " %t"), out)
     assert(out.contains(", i32 0, i32 -1)\n"), out)
     assert_eq(out.count_of("@sysl$Formatting.finish("), 1)
-    assert_eq(out.count_of("call "), calls)
+    assert_eq(out.count_of("call void @llvm.lifetime."), 2)
+    assert_eq(out.count_of("call "), calls + 2)
     assert(!out.contains("snprintf"), out)
 
 // An integer conversion hands the integer at its own width; `format_int` is the library's own
