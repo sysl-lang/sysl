@@ -64,6 +64,7 @@ parse_struct_decl(p: *Parser, start: Span, vis: Visibility, opaque: bool,
     if p.block_ahead()
         parse_struct_body(p, &decl)
         accept_end_name(p, name)
+        refuse_repeated_params(p, "field", decl.fields)
 
         if !decl.anon.is_empty() then refuse_names_across_levels(p, decl)
 
@@ -93,6 +94,14 @@ parse_struct_decl(p: *Parser, start: Span, vis: Visibility, opaque: bool,
     skip_line(p)
     stmt(start.to(p.just_taken()), Bad)
 end parse_struct_decl
+
+// Each name of a list of fields or payload fields that an earlier one of the list took.
+private refuse_repeated_params(p: *Parser, what: string, items: Buf[Param])
+    for i in 1..<items.len()
+        for k in 0..<i
+            if items[k].name == items[i].name
+                refuse_repeated_name(p, what, items[i].name, items[i].span, items[k].span)
+                break
 
 // Whether an `end` marker follows, without taking it.
 private at_end_marker(p: *Parser) -> bool
@@ -460,6 +469,14 @@ parse_enum_decl(p: *Parser, start: Span, vis: Visibility) -> Stmt
     if !p.accept(Dedent) then p.want("dedent")
 
     accept_end_name(p, name)
+
+    for i in 1..<decl.variants.len()
+        for k in 0..<i
+            if decl.variants[k].name == decl.variants[i].name
+                refuse_repeated_name(p, "variant", decl.variants[i].name, decl.variants[i].span,
+                                     decl.variants[k].span)
+                break
+
     stmt(start.to(p.just_taken()), EnumDecl(decl))
 end parse_enum_decl
 
@@ -758,6 +775,7 @@ private parse_enum_variant(p: *Parser, into: *Buf[AnnotUse]) -> EnumVariantDecl
             if !names_a_field(p.peek()) && !p.at_kw("@") then break
 
     p.expect_kw(")")
+    refuse_repeated_params(p, "field", fields)
     EnumVariantDecl(start.to(p.just_taken()), name, None, fields)
 end parse_enum_variant
 
@@ -953,6 +971,8 @@ private parse_derive_member(p: *Parser) -> Option[DeriveDecl]
         if p.at_kw(")") then break
 
         decl.params.push(parse_func_param(p))
+
+    refuse_repeated_params(p, "parameter", decl.params)
 
     p.expect_kw(")")
 
@@ -1761,6 +1781,8 @@ private parse_method_tail(p: *Parser, start: Span, name: string, params: TypePar
             end if
 
             decl.params.push(parse_func_param(p, left_out))
+
+        refuse_repeated_params(p, "parameter", decl.params)
 
     p.expect_kw(")")
 

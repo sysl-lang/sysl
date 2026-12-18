@@ -182,6 +182,16 @@ parse_field_default(p: *Parser, field: *Param)
     field.span = field.span.to(p.just_taken())
 end parse_field_default
 
+// A name taken twice in one list — a struct's fields, a payload's fields, a function's parameters, an
+// enum's variants — is refused at the second, which says where the first was. A name `_` is the one
+// that means "no name", so it may repeat; the callers leave it out.
+refuse_repeated_name(p: *Parser, what: string, name: string, at: Span, first: Span)
+    if name == "_" || name.starts_with("#") then return
+
+    p.fault(at, s"the $what '${name}' is declared twice — it is already one on line " +
+            s"${p.src.locate(first.start).line}, and each takes a name of its own")
+end refuse_repeated_name
+
 // Everything between a declaration's parentheses: the parameters, and whether the call is variadic.
 // The positions of the parameters written `const` -- fixed from a constant argument at each call
 // (`reference/generics.md § A parameter fixed by its argument`) -- go to `consts`; the parameters
@@ -195,10 +205,17 @@ parse_param_list(p: *Parser, out: *Buf[Param], consts: *Buf[usize], left_out: bo
     // complaint a reader can act on.
     if !p.at_kw("const") && !names_a_decl(p.peek()) && !at_reserved_binding(p) then return false
 
+    val first = out.len()
+
     loop
         if p.accept_kw("const") then consts.push(out.len())
 
-        out.push(parse_func_param(p, left_out))
+        val param = parse_func_param(p, left_out)
+
+        for k in first..<out.len()
+            if out[k].name == param.name then refuse_repeated_name(p, "parameter", param.name, param.span, out[k].span)
+
+        out.push(param)
 
         if !p.accept_kw(",") then break
         if p.at_kw(")") then break
