@@ -321,13 +321,9 @@ impl[K: Hash + Eq, V] Walk for Map[K, V]
  * every insert; counting tombstones would be a walk of the whole table to answer a question about
  * one slot.
  *
- * `shift` is how far a hash moves right to leave the bits that index the table: **a probe starts at
- * the hash's top bits**, not its low ones. A multiplicative hash -- `hash_u64`, Fibonacci hashing's
- * multiply -- carries every key bit into its top bits and only the low key bits into its low ones,
- * and it spreads a dense run of keys evenly over the top bits, a slot apart: k-mers, counters and row
- * ids fill the table with almost no collisions, where low bits masked would scatter them as random
- * keys collide. It is set with the table's length (`shift_for`) and read by nothing while the map
- * is a list.
+ * `shift` is how far a mixed hash moves right to leave the bits that index the table: **a probe
+ * starts at the top bits of `table_mix(h)`**, not at the hash's low ones. It is set with the table's
+ * length (`shift_for`) and read by nothing while the map is a list.
  */
 private[container] struct MapCore[K: Hash + Eq, V]
     cell: []Slot[K, V]
@@ -340,9 +336,11 @@ private[container] struct MapCore[K: Hash + Eq, V]
      */
     hashed(self) -> bool = self.cell.len > list_room
 
-    /** The slot a probe for hash `h` starts at: the hash's top bits, as many as index the table. */
+    /** The slot a probe for hash `h` starts at: the top bits of `table_mix(h)`, as many as index the
+     * table.
+     */
     @inline(always)
-    home(self, h: u64) -> usize = usize(h >> self.shift)
+    home(self, h: u64) -> usize = usize(table_mix(h) >> self.shift)
 
     /** The index a key's entry sits at, or `None`.
      *
@@ -678,7 +676,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
      * its live count is what put it over the line.
      *
      * Nothing is hashed when a table is rebuilt. Every entry carries the `u64` it mixed down to, and a
-     * table's index is that number's top bits, so re-placing an entry is a shift and a walk.
+     * table's index is computed from that number alone, so re-placing an entry is a multiply and a walk.
      *
      * **This is also where a full list becomes a table**, and there every key is hashed, once, since
      * a list never hashed any. The `+ 1` is the entry whose arrival prompted it, so the table built
@@ -767,6 +765,26 @@ const map_with_capacity[K: Hash + Eq, V](n: usize) -> Map[K, V]
 
     Map(core)
 end map_with_capacity
+
+/** What a table's index is taken from: **any** `u64` a `Hash` answers, multiplied by the golden ratio
+ * (Fibonacci hashing), whose top bits are the index. The table does this mixing itself, so a `Hash`
+ * owes only distinct values for distinct keys: an id returned as it is (`u64(self.id)`) spreads as
+ * well as a mixed one, and the integer path pays one multiply in all, here.
+ *
+ * - **The multiply carries every bit of its operand into its top bits**, and it spreads a dense run
+ *   of keys evenly over them, a slot apart: counters, row ids and k-mers fill a table with almost no
+ *   collisions, where a hash that scattered them at random would collide as random keys do. A `Hash`
+ *   that multiplies too loses this: the second multiply scatters what the first spaced.
+ * - **A counter in any field still spreads.** An odd multiplier maps keys that differ in bits
+ *   `s..s+b` onto values that differ in bits `s..63`, the top ones included, so no shape of key
+ *   gathers at one slot. Where the multiplier shifted by `s` sits near a fraction with a small
+ *   denominator (a counter at bit 25 is the worst), the keys share buckets about three to one: a
+ *   probe run of a few slots. A fold first (`h ^ h >> 32`) would trade that for other weak shifts and
+ *   cost every lookup two instructions on the multiply's path (seven per cent of the tuned
+ *   k-nucleotide).
+ */
+@inline(always)
+private[container] table_mix(h: u64) -> u64 = h *% 0x9e3779b97f4a7c15
 
 /** How far a hash is shifted right to leave the top bits that index a table of `slots` slots, a power
  * of two: 64 less the bits an index needs.
