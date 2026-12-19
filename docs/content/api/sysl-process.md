@@ -63,7 +63,7 @@ the vector as it is given, so a path is a path whatever is in it.
 
 ## Index
 
-[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_pid`](#wait_pid) [`Child`](#child) [`Forked`](#forked) [`Group`](#group-1) [`Output`](#output) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Child](#display-for-child) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Status](#eq-for-status)
+[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Output`](#output) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
 
 ## Functions
 
@@ -524,6 +524,16 @@ The physical memory the machine has, in bytes: macOS's `hw.memsize`, Linux's `sy
 
 **A target with no way to ask** (`UNSUPPORTED` from its supplier) fails with that error.
 
+### `try_wait_change`
+
+```sysl
+try_wait_change(of: Children, stops: bool = true) -> Result[Option[(int, Change)], IoError]
+```
+
+`wait_change` **without waiting for it**: `Ok(None)` while no child in `of` has changed since it
+was last asked, and otherwise the same answer, a child that `Ended` reaped at that moment. The
+errors are `wait_change`'s.
+
 ### `try_wait_pid`
 
 ```sysl
@@ -573,6 +583,27 @@ The name the system's user database gives user `id`, as POSIX's `getpwuid_r`: `u
 system's own error) and from a name that is not valid UTF-8 (`InvalidUtf8`). **A target with no user
 database** (`UNSUPPORTED` from its supplier) fails with that error.
 
+### `wait_change`
+
+```sysl
+wait_change(of: Children, stops: bool = true) -> Result[(int, Change), IoError]
+```
+
+Waits until a child in `of` changes, and answers which one -- its pid -- and how.
+
+**This is the wait a job-control shell is built on.** With `stops`, the default, a job stopped by
+Ctrl-Z comes back as `Stopped` and the shell takes the terminal back and prompts again; a `fg` or
+`bg` sends it `SIGCONT` and it comes back as `Continued`; and only `Ended` reaps it. `InGroup` waits
+for whichever stage of a job changes first, so a shell waits for a pipeline by its group until every
+stage has ended. With `stops` false a stop or a continue is waited past, and the answer is always
+`Ended`.
+
+**A child this reaps must be one nobody holds a handle for**: a `Spawned` or `Child` that is still
+held would wait for a pid that is gone, and stop one that may by then be another program's -- so
+`detach` a `Spawned` before waiting for it here. A signal arriving during the wait does not end it.
+A pid or group with no child of this program in it is `Other(10)` (`ECHILD`); a `Pid` or `InGroup`
+of a number that names nothing -- zero or less, or group 1 -- is `Other(22)`.
+
 ### `wait_pid`
 
 ```sysl
@@ -589,6 +620,23 @@ is what says so, as it is for any pid that never was. `pid` of zero or less is `
 than waitpid's process-group meanings, which are not offered.
 
 ## Types
+
+### `Change`
+
+```sysl
+enum Change
+    Ended(status: Status)
+    Stopped(signal: int)
+    Continued
+```
+
+How a child changed, as `wait_change` reports it.
+
+**`Ended` is the only one that reaps**: the child is gone, and `status` says how, as `Spawned.wait`
+would have. `Stopped` is a child a signal stopped -- Ctrl-Z's `SIGTSTP` (18 on Darwin, 20 on Linux),
+`SIGSTOP`, or `SIGTTIN`/`SIGTTOU` for a background job that touched the terminal -- with that signal's
+number; `Continued` is a stopped child a `SIGCONT` set going again. Both leave it this program's
+child, to be waited for again.
 
 ### `Child`
 
@@ -629,6 +677,20 @@ end on its own and `wait` reads what it wrote afterwards, in whatever order the 
 | `wait` | `wait(*self) -> Result[Output, IoError]` | Wait for the child to end, and answer what `capture` would have answered for it. |
 | `try_wait` | `try_wait(*self) -> Result[Option[Output], IoError]` | Whether the child has ended, **without waiting for it**: `Ok(None)` while it runs, and once it has ended, what `wait` would have answered -- the same `Output`, its files read and removed. |
 | `kill` | `kill(*self, signal: int = 15) -> Result[unit, IoError]` | Sends the child the signal numbered `signal` -- 15, the default, asks it to stop, and 9 makes it -- without waiting for it; `wait` then answers `Signalled` with the number, if the signal was what ended it. |
+
+### `Children`
+
+```sysl
+enum Children
+    Pid(pid: int)
+    InGroup(pgid: int)
+    Any
+```
+
+Which children `wait_change` waits for.
+
+`Pid` is the one child of that number; `InGroup` is any child of this program in process group
+`pgid` -- a job, every stage of a pipeline included; `Any` is any child at all.
 
 ### `Forked`
 
@@ -855,6 +917,14 @@ was asked to inherit nothing.
 
 ## Implementations
 
+### Display for Change
+
+```sysl
+impl Display for Change
+```
+
+`Ended` shows as its `Status` does; the other two say what happened, `stopped by signal 19`.
+
 ### Display for Child
 
 ```sysl
@@ -888,6 +958,12 @@ impl Drop for Child
 
 ```sysl
 impl Drop for Spawned
+```
+
+### Eq for Change
+
+```sysl
+impl Eq for Change
 ```
 
 ### Eq for Status

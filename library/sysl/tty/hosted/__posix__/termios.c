@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <termios.h>
 
 // A terminal's mode as one integer each way, and putting back what was found when the program ends.
@@ -78,4 +79,34 @@ int sysl_tty_hosted_set(int fd, int mode) {
     if (tcsetattr(fd, TCSANOW, &t) != 0) return -errno;
 
     return 0;
+}
+
+// The room `sysl.tty.sys.SavedMode` gives a whole mode: sixteen 64-bit words.
+#define SYSL_TTY_SAVED_BYTES 128
+
+_Static_assert(sizeof(struct termios) <= SYSL_TTY_SAVED_BYTES,
+               "sysl.tty.sys.SavedMode has no room for this platform's struct termios");
+
+// The whole `struct termios` of the terminal at `fd`, copied into the record's storage; the bytes the
+// struct does not use, and its padding, are zero, so two saves of one mode are equal. Zero, or -errno.
+int sysl_tty_hosted_save(int fd, unsigned char *into) {
+    struct termios t;
+
+    memset(&t, 0, sizeof t);
+
+    if (tcgetattr(fd, &t) != 0) return -errno;
+
+    memset(into, 0, SYSL_TTY_SAVED_BYTES);
+    memcpy(into, &t, sizeof t);
+    return 0;
+}
+
+// The terminal at `fd` put back into a mode `sysl_tty_hosted_save` copied out, with `TCSANOW`: waiting
+// for output to drain would leave a shell taking its terminal back behind a slow reader of it.
+int sysl_tty_hosted_restore(int fd, const unsigned char *from) {
+    struct termios t;
+
+    memcpy(&t, from, sizeof t);
+
+    return tcsetattr(fd, TCSANOW, &t) != 0 ? -errno : 0;
 }

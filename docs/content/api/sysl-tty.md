@@ -4,12 +4,12 @@ layout: api-module
 headingShift: 0
 slugStyle: github
 module: sysl.tty
-summary: "A terminal's mode: line by line or a keystroke at a time, echoing or not, and putting back what was there."
+summary: "A terminal's mode: line by line or a keystroke at a time, echoing or not, putting back what was there, and a whole mode saved to be put back later (`save_mode`, `restore_mode`)."
 requires: "requires { os }"
 ---
 
 **This is the half of terminal handling a kernel can answer**, which is why it is not in
-`sysl.posix.tty`: every call goes through the two hooks of `sysl.tty.sys`, answered over `termios`
+`sysl.posix.tty`: every call goes through the hooks of `sysl.tty.sys`, answered over `termios`
 on a hosted POSIX target and by the program -- a kernel, a board's console -- with an `@export` on a
 freestanding one. `sysl.posix.tty`'s `raw` and `cooked` are these same two functions.
 
@@ -44,7 +44,7 @@ terminal's mode past a process -- as a POSIX one does -- keeps whatever it was l
 
 ## Index
 
-[`cooked`](#cooked) [`hidden`](#hidden) [`hidden_of`](#hidden_of) [`mode`](#mode) [`raw`](#raw) [`raw_of`](#raw_of) [`set_mode`](#set_mode) [`Mode`](#mode-1)
+[`cooked`](#cooked) [`hidden`](#hidden) [`hidden_of`](#hidden_of) [`mode`](#mode) [`raw`](#raw) [`raw_of`](#raw_of) [`restore_mode`](#restore_mode) [`save_mode`](#save_mode) [`set_mode`](#set_mode) [`Mode`](#mode-1) [`SavedMode`](#savedmode)
 
 ## Functions
 
@@ -122,6 +122,33 @@ have them -- a program killed before it could restore, an earlier `stty` -- and 
 should not depend on the mode it found. Without them a hosted program's output walks diagonally
 down the screen.
 
+### `restore_mode`
+
+```sysl
+restore_mode(saved: SavedMode) -> bool
+```
+
+Puts the terminal on standard input back into `saved`, every setting of it, and answers whether it
+did. **It takes effect at once**, not after the output already written has drained: a shell taking
+its terminal back would otherwise wait behind whatever slow reader of the terminal there is.
+
+It changes nothing `raw`, `hidden` and `cooked` keep: a `cooked` after it still puts back the mode
+the first `raw` or `hidden` found. Like any change of a terminal's mode, made from a background
+process group it stops the program with `SIGTTOU` unless the program ignores that signal -- which a
+job-control shell does (`sysl.signal.ignore(TTOU)`).
+
+### `save_mode`
+
+```sysl
+save_mode() -> Option[SavedMode]
+```
+
+The whole mode of the terminal on standard input, or `None` where there is none -- as `mode`.
+
+**This is what a job-control shell keeps per job**: its own mode when it starts, and a job's when it
+stops, since a program stopped by Ctrl-Z -- an editor, a pager -- leaves the terminal in whatever
+mode it set, and must find it so again when it is brought back.
+
 ### `set_mode`
 
 ```sysl
@@ -140,3 +167,12 @@ type Mode = tsys.Mode
 ```
 
 The settings of a terminal this module reads and changes -- `sysl.tty.sys.Mode`, named here.
+
+### `SavedMode`
+
+```sysl
+type SavedMode = tsys.SavedMode
+```
+
+A terminal's whole mode -- `sysl.tty.sys.SavedMode`, named here: every setting it has, not only
+the few `Mode` names, kept to be put back exactly by `restore_mode`. What is in it is the platform's.

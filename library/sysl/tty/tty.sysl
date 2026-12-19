@@ -3,11 +3,11 @@ module sysl.tty
 
 import sysl.tty.sys as tsys
 
-/** A terminal's mode: line by line or a keystroke at a time, echoing or not, and putting back what
- * was there.
+/** A terminal's mode: line by line or a keystroke at a time, echoing or not, putting back what was
+ * there, and a whole mode saved to be put back later (`save_mode`, `restore_mode`).
  *
  * **This is the half of terminal handling a kernel can answer**, which is why it is not in
- * `sysl.posix.tty`: every call goes through the two hooks of `sysl.tty.sys`, answered over `termios`
+ * `sysl.posix.tty`: every call goes through the hooks of `sysl.tty.sys`, answered over `termios`
  * on a hosted POSIX target and by the program -- a kernel, a board's console -- with an `@export` on a
  * freestanding one. `sysl.posix.tty`'s `raw` and `cooked` are these same two functions.
  *
@@ -140,3 +140,37 @@ cooked()
 
     set_mode(found)
     entered = false
+
+/** A terminal's whole mode -- `sysl.tty.sys.SavedMode`, named here: every setting it has, not only
+ * the few `Mode` names, kept to be put back exactly by `restore_mode`. What is in it is the platform's.
+ */
+type SavedMode = tsys.SavedMode
+
+/** The whole mode of the terminal on standard input, or `None` where there is none -- as `mode`.
+ *
+ * **This is what a job-control shell keeps per job**: its own mode when it starts, and a job's when it
+ * stops, since a program stopped by Ctrl-Z -- an editor, a pager -- leaves the terminal in whatever
+ * mode it set, and must find it so again when it is brought back.
+ */
+save_mode() -> Option[SavedMode]
+    var s = SavedMode([0; 16])
+
+    if tsys.save(stdin_fd(), &s) != 0 then return None
+
+    Some(s)
+end save_mode
+
+/** Puts the terminal on standard input back into `saved`, every setting of it, and answers whether it
+ * did. **It takes effect at once**, not after the output already written has drained: a shell taking
+ * its terminal back would otherwise wait behind whatever slow reader of the terminal there is.
+ *
+ * It changes nothing `raw`, `hidden` and `cooked` keep: a `cooked` after it still puts back the mode
+ * the first `raw` or `hidden` found. Like any change of a terminal's mode, made from a background
+ * process group it stops the program with `SIGTTOU` unless the program ignores that signal -- which a
+ * job-control shell does (`sysl.signal.ignore(TTOU)`).
+ */
+restore_mode(saved: SavedMode) -> bool
+    var s = saved
+
+    tsys.restore(stdin_fd(), &s) == 0
+end restore_mode

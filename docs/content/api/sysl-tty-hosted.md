@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { os }"
 
 ## Index
 
-[`supply_get`](#supply_get) [`supply_set`](#supply_set)
+[`supply_get`](#supply_get) [`supply_restore`](#supply_restore) [`supply_save`](#supply_save) [`supply_set`](#supply_set)
 
 ## Functions
 
@@ -17,6 +17,18 @@ requires: "requires { libc }, requires { os }"
 
 ```sysl
 supply_get(fd: int, into: *Mode) -> int
+```
+
+### `supply_restore`
+
+```sysl
+supply_restore(fd: int, from: *SavedMode) -> int
+```
+
+### `supply_save`
+
+```sysl
+supply_save(fd: int, into: *SavedMode) -> int
 ```
 
 ### `supply_set`

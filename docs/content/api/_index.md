@@ -91,7 +91,7 @@ These pages are generated from the library's own doc comments: every declaration
 | [`sysl.threads.sys`](sysl-threads-sys/) |  |
 | [`sysl.time`](sysl-time/) | Points on the timeline, lengths of it, and the calendar that turns one into a date. |
 | [`sysl.time.tzif`](sysl-time-tzif/) | Reading a zone out of the bytes of a TZif file (RFC 8536), which is what the IANA time zone database is distributed as. |
-| [`sysl.tty`](sysl-tty/) | A terminal's mode: line by line or a keystroke at a time, echoing or not, and putting back what was there. |
+| [`sysl.tty`](sysl-tty/) | A terminal's mode: line by line or a keystroke at a time, echoing or not, putting back what was there, and a whole mode saved to be put back later (`save_mode`, `restore_mode`). |
 | [`sysl.tty.hosted`](sysl-tty-hosted/) |  |
 | [`sysl.tty.sys`](sysl-tty-sys/) |  |
 | [`sysl.unicode`](sysl-unicode/) | What the Unicode Character Database says about a character, and the operations over text that only that database can answer. |
