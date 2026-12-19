@@ -668,13 +668,21 @@ memory the compile left behind. Its notes and errors appear exactly as they woul
 at least 8 MB of text, `sysl test` deals its files into shards by a hash of each file's path, builds
 one binary per shard concurrently (as many at once as `--build-jobs` allows, the shards sharing its
 count), and runs every test in the binary of its own shard. The report is the one a single binary
-gives — same order, same counts, same output. Each shard compiles what its tests reach of the
-package's other modules again, so sharding costs memory and total CPU for a shorter wait, and only
-pays on a suite that large. Each shard's binary is cached under its own files, so an unchanged tree
-replays every shard. Where shards disagree in what they say, or one fails to compile, the suite is
-built again as one binary, so a build error reads exactly as before. `SYSL_TEST_SHARDS=<n>` sets the
-number of shards (`1` is one binary); `--std`, a binary's suite, `--keep-binary`, a sanitizer in
-`SYSL_EXTRA_CFLAGS`, `--explain-*` and `SYSL_TEST_EVERY_FILE=1` always build one.
+gives — same order, same counts, same output. The package's code outside its `@tests` files is
+compiled once, into a shared half every shard links, as a `--lib` root's kept half is: each shard
+still analyzes all of it, so its tests are checked against the code as any build checks them, but
+lowers and compiles only its own tests and what the half leaves to it — a generic only a test
+instantiates, a file-private function, a body reading storage the entry point fills, and the small
+functions it copies to inline. The shards lower while the half's clang runs, and only their links
+wait for its archive. The half is cached under the package's code, so a run after editing only tests
+compiles none of it again; where it cannot be made, every shard compiles that code itself, and
+`--verbose` says why; a half whose clang fails after the shards have declared it fails their links,
+saying why. Sharding still costs memory for a shorter wait, and only pays on a suite that large.
+Each shard's binary is cached under its own files, so an unchanged tree replays every shard. Where
+shards disagree in what they say, or one fails to compile, the suite is built again as one binary,
+so a build error reads exactly as before. `SYSL_TEST_SHARDS=<n>` sets the number of shards (`1` is
+one binary); `--std`, a binary's suite, `--keep-binary`, a sanitizer in `SYSL_EXTRA_CFLAGS`,
+`--explain-*` and `SYSL_TEST_EVERY_FILE=1` always build one.
 
 **`--features <list>` and `--option <name=value>`** choose what the package's own suite is built
 with. The `test` block's `features` and `options` are the defaults, `--features` replaces the block's
@@ -1853,7 +1861,8 @@ lines. `--verbose` reports what the build did, not how long it took; for phase t
 
 **A memory budget for the children a command starts.** `build`, `build-lib`, `build-c` and `run`
 compile a large program as several clangs at once, and `test` also runs one process per test and,
-for a very large suite, builds several shards at once. Each of those pools is sized by the processor
+for a very large suite, builds several shards at once (their shared half is one more build in that
+pool, started first). Each of those pools is sized by the processor
 count. `--max-mem <size>` also holds each to what fits the budget: a child starts only where the
 ones already running, plus it, fit at the pool's estimate of one child, in what is left of the budget
 once the command's own memory is taken out of it. So a pool runs as many at
