@@ -516,27 +516,41 @@ than a guess.
     end Found
 
     private[regex] dfa_find(prog: Program, fwd: &Dfa, rev: &Dfa, input: string, from: usize) -> Found
-        val src = input.bytes
+        val sp = dfa_span(fwd, rev, input.bytes, from)
 
-        if from > src.len || (from < src.len && !is_char_boundary(src[from])) then return AskTheVm
-
-        val e = fwd.find_end(src, from, false)
-
-        if e < 0 then return Nothing
-
-        val b = rev.find_start(src, from, usize(e))
-
-        if b < 0 then return AskTheVm
+        if sp.0 == no_match then return Nothing
+        if sp.0 < 0 then return AskTheVm
 
         if prog.groups == 0
-            var slots: []int = [b, e]
+            var slots: []int = [sp.0, sp.1]
 
             return Spans(slots)
 
-        exec_span(prog, input, usize(b), usize(e)) match
+        exec_span(prog, input, usize(sp.0), usize(sp.1)) match
             Some(slots) -> Spans(slots)
             None -> AskTheVm
     end dfa_find
+
+The same search answering only where the whole match lies, which is all a walk that needs no groups
+asks — `split`, and a `replace_all` whose replacement names none. It allocates nothing, where a
+`Found` carries its slots on the heap, and a text with a match on every line makes that one
+allocation per line. The pair is the match's start and end, or `no_match` twice, or `ask_the_vm`
+twice where `dfa_find` would have answered `AskTheVm`.
+
+    private[regex] const no_match: int = -1
+    private[regex] const ask_the_vm: int = -2
+
+    private[regex] dfa_span(fwd: &Dfa, rev: &Dfa, src: []const u8, from: usize) -> (int, int)
+        if from > src.len || (from < src.len && !is_char_boundary(src[from])) then return (ask_the_vm, ask_the_vm)
+
+        val e = fwd.find_end(src, from, false)
+
+        if e < 0 then return (no_match, no_match)
+
+        val b = rev.find_start(src, from, usize(e))
+
+        if b < 0 then (ask_the_vm, ask_the_vm) else (b, e)
+    end dfa_span
 
 The capture positions come from the VM, run from where the match begins and stopped where it ends.
 Starting it there rather than at `from` gives the same groups: a thread the full run would have

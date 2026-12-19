@@ -179,16 +179,17 @@ for i in 0..<all.len()
 
 A pattern that can match the empty string would otherwise be found at the same place for ever, so
 the walk resumes one character past an empty match. `a*` over `"bb"` therefore finds three: before
-each `b`, and after the last.
+each `b`, and after the last. It is the match being empty that decides, not where the search began:
+`$` over `"ab"` is found once, at the end, though the search that found it started at 0.
 
 ```sysl
 import sysl.regex.regex
 
-println(regex("a*").unwrap().find_all("bb").len())
+println(regex("a*").unwrap().find_all("bb").len(), regex("$").unwrap().find_all("ab").len())
 ```
 
 ```output
-3
+3 1
 ```
 
 **The anchors keep speaking about the whole text**, not about where a search resumed. That is why
@@ -207,7 +208,9 @@ println(regex("^ab").unwrap().find_all("abab").len())
 
 ## Replacing and splitting
 
-Both are written in terms of `find_all`, so all three agree about what the matches are.
+Both walk the text by `find_all`'s rule, so all three agree about what the matches are. Neither lists
+the matches first: `split` reads only where each lies, and `replace_all` builds a `Match` for each
+only when its replacement names a group.
 
 ```sysl
 import sysl.regex.regex
