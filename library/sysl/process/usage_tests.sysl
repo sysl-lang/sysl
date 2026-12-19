@@ -162,3 +162,115 @@ ut_reaped_elsewhere_fails()
     assert(s.wait_usage().unwrap_err() == IoError.Other(10))
     assert(s.wait().unwrap_err() == IoError.Other(10))
 end ut_reaped_elsewhere_fails
+
+// `Child.wait_usage` and `try_wait_usage`: the same two forms for a child `start` began, answering
+// the `Output` `wait` answers with a `Usage` beside it.
+
+// A child that builds a 64 MiB string, which awk fills, and prints its length.
+private val ut_big_awk: string = "awk 'BEGIN { s = sprintf(\"%67108864s\", \"x\"); print length(s) }'"
+
+@test("Child.wait_usage reports the kernel's peak memory for a child that held 64 MiB")
+ut_child_peak_resident()
+    val c = start("sh", ["-c", ut_big_awk]).unwrap()
+    val (out, cost) = c.wait_usage().unwrap()
+
+    assert_eq(out.status, Status.Exited(0))
+    assert_eq(out.text, "67108864\n")
+    assert(cost.peak_resident >= 64 * 1024 * 1024, s"a child holding 64 MiB peaked at ${cost.peak_resident}")
+end ut_child_peak_resident
+
+@test("Child.try_wait_usage is None while the child runs, then the output and cost, remembered after")
+ut_child_try_wait_usage()
+    val c = start("sh", ["-c", "sleep 0.3; echo done"]).unwrap()
+
+    assert(c.try_wait_usage().unwrap().is_none(), "a running child answered Some")
+
+    var got = c.try_wait_usage().unwrap()
+    val t0 = monotonic()
+
+    while got.is_none() && whole_millis(monotonic() - t0) < 10000
+        sleep(millis(10))
+        got = c.try_wait_usage().unwrap()
+
+    assert(got.is_some(), "the child never ended")
+
+    val (out, cost) = got.unwrap()
+
+    assert_eq(out.status, Status.Exited(0))
+    assert_eq(out.text, "done\n")
+    assert(cost.peak_resident > 0, "a child that ran held no memory")
+
+    val (again, cost2) = c.wait_usage().unwrap()
+
+    assert_eq(again.text, "done\n")
+    assert_eq(cost2.peak_resident, cost.peak_resident)
+    assert_eq(c.wait().unwrap().text, "done\n")
+end ut_child_try_wait_usage
+
+@test("Child wait and wait_usage answer the same status for an exit, a signal and a timeout")
+ut_child_same_status_either_way()
+    assert_eq(start("sh", ["-c", "exit 3"]).unwrap().wait_usage().unwrap().0.status, Status.Exited(3))
+
+    val k = start("sleep", ["5"]).unwrap()
+
+    assert(k.kill(9).is_ok())
+    assert_eq(k.wait_usage().unwrap().0.status, Status.Signalled(9))
+
+    val t0 = monotonic()
+    val (out, _) = start("sleep", ["5"], timeout = 100).unwrap().wait_usage().unwrap()
+
+    assert_eq(out.status, Status.TimedOut)
+    assert(whole_millis(monotonic() - t0) < 3000, "the deadline was not kept")
+end ut_child_same_status_either_way
+
+@test("Child: waiting again after a usage wait answers as a second plain wait does; a plain wait first leaves no cost")
+ut_child_second_waits()
+    val c = start("sh", ["-c", "echo hi; exit 2"]).unwrap()
+    val (first, cost) = c.wait_usage().unwrap()
+    val (second, again) = c.wait_usage().unwrap()
+
+    assert_eq(first.status, Status.Exited(2))
+    assert_eq(second.text, "hi\n")
+    assert_eq(again.peak_resident, cost.peak_resident)
+    assert_eq(c.wait().unwrap().status, Status.Exited(2))
+    assert(c.kill(9).is_ok(), "a child already waited for answers Ok and is not signalled")
+
+    val plain = start("sh", ["-c", "exit 5"]).unwrap()
+
+    assert_eq(plain.wait().unwrap().status, Status.Exited(5))
+    assert(plain.wait_usage().unwrap_err() == IoError.Other(10))
+    assert(plain.try_wait_usage().unwrap_err() == IoError.Other(10))
+    assert_eq(plain.wait().unwrap().status, Status.Exited(5))
+
+    val polled = start("sh", ["-c", "exit 6"]).unwrap()
+
+    while polled.try_wait().unwrap().is_none() do sleep(millis(10))
+
+    assert(polled.wait_usage().unwrap_err() == IoError.Other(10))
+end ut_child_second_waits
+
+@test("Child.wait_usage drains captured stdout and stderr and removes the files")
+ut_child_drains_output()
+    val c = start("sh", ["-c", "echo out; echo err >&2"], stderr = true).unwrap()
+    val (out, _) = c.wait_usage().unwrap()
+
+    assert_eq(out.text, "out\n")
+    assert_eq(out.err, Some("err\n"))
+
+    // A child writing more than a pipe holds still ends, because its streams are files.
+    val big = start("sh", ["-c", "head -c 300000 /dev/zero | tr '\\0' x"]).unwrap()
+    val (o, cost) = big.wait_usage().unwrap()
+
+    assert_eq(o.text.len, 300000)
+    assert(cost.peak_resident > 0)
+end ut_child_drains_output
+
+@test("Child.wait_usage on a child the kernel no longer has fails as wait does, and stays failed")
+ut_child_reaped_elsewhere_fails()
+    val c = start("sh", ["-c", "exit 0"]).unwrap()
+
+    assert_eq(wait_pid(c.pid()).unwrap(), Status.Exited(0))
+    assert(c.wait_usage().unwrap_err() == IoError.Other(10))
+    assert(c.wait_usage().unwrap_err() == IoError.Other(10))
+    assert(c.wait().unwrap_err() == IoError.Other(10))
+end ut_child_reaped_elsewhere_fails

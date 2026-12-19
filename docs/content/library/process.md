@@ -739,6 +739,31 @@ exited
 true
 ```
 
+**`Child` has both forms too**, answering an `Output` where `Spawned` answers a `Status`: a program
+that `start`s several children and wants each one's true peak memory -- the kernel's, not a sample
+taken while polling -- asks `wait_usage()` or `try_wait_usage()` of each. The files are read and
+removed as `wait` reads and removes them, and the same rules hold: one reap, the first answer
+again, and `Other(10)` for a child a plain `wait` already reaped.
+
+```sysl
+import sysl.process.start
+
+val c = start("sh", ["-c", "echo built"]).unwrap()
+val (out, cost) = c.wait_usage().unwrap()
+
+println(out.status)
+print(out.text)
+println(cost.peak_resident > 0)
+println(c.wait_usage().unwrap().0.text == out.text)
+```
+
+```output
+exited
+built
+true
+true
+```
+
 ## Who is in a group, and whose child a process is
 
 **`group_members(pgid)` lists the live processes in a process group, and `children(pid)` the live
