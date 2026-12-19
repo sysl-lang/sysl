@@ -1,7 +1,8 @@
 module sh.sysl.compiler
 
+import sysl.buf.{Buf, buf}
 import sysl.env.get as env_var
-import sysl.process.resident_bytes
+import sysl.process.{pid, resident_bytes, Var}
 
 // **How many children may be out at once, by memory as well as by processors.** A build starts a
 // clang for each codegen unit, `sysl test` a process for each test and a child for each shard of a
@@ -21,9 +22,14 @@ import sysl.process.resident_bytes
 //   3. Otherwise none: the processor cap alone (`mem_budget_of`, where the machine's free memory
 //      would be read as a third source).
 //
-// ==The estimate== of one child is the running mean of the peaks seen so far, seeded with one sample
-// of a conservative constant per pool, so the first children start as if each were that large and
-// the estimate comes down to what the run really costs as they end. A clang's or a test's peak is
+// ==What is left== for the children is the budget less what this process holds itself (a compile's
+// analysis sits beside its clangs), and ==each child it starts gets a share== of it handed down as
+// `MARSHAL_MEM_BYTES` (`mem_share`), so a test's own compiles and a shard's own clangs are held to
+// that share and not to the whole budget again.
+//
+// ==The estimate== of one child is a conservative constant per pool until a child has ended, then the
+// running mean of the peaks seen, so the first children start as if each were that large and the
+// estimate comes down to what the run really costs as they end. A clang's or a test's peak is
 // the most of its resident set seen while it was polled (`resident_bytes`); a shard child's is the
 // kernel's own `ru_maxrss` from its reaping, which counts the largest process it reaped itself. A
 // grandchild -- a clang a test starts -- is its own process and is not in its parent's resident set.
@@ -59,8 +65,10 @@ struct MemGate
     seen: u64
     said: bool
 
-    // One child's expected peak: the mean over the seed and every peak seen.
-    estimate(self) -> u64 = (self.seed + self.total) / (self.seen + 1)
+    // One child's expected peak: the seed until a peak has been seen, then the mean of the peaks seen.
+    // The seed is not one of the samples: a pool of four shards would otherwise carry it as a quarter
+    // of its estimate to the end, holding every shard after the first to a size none of them was.
+    estimate(self) -> u64 = if self.seen == 0 then self.seed else self.total / self.seen
 
     // A child that ended, at its peak. A peak of zero was never measured and teaches nothing.
     observe(*self, peak: u64)
@@ -70,11 +78,12 @@ struct MemGate
         self.seen += 1
 
     // How many children may be out at once: `most` (the processor cap), held to what `budget` fits at
-    // `each` apiece, and never under one. No budget is no hold.
-    room(self, most: usize, budget: u64, each: u64) -> usize
+    // `each` apiece once the `held` this process holds itself is taken out, and never under one. No
+    // budget is no hold.
+    room(self, most: usize, budget: u64, each: u64, held: u64 = 0) -> usize
         if budget == 0 || each == 0 then return most
 
-        val fits = budget / each
+        val fits = mem_left(budget, held) / each
         val n = if fits < 1 then 1 else fits
 
         if n < u64(most) then usize(n) else most
@@ -229,19 +238,44 @@ mem_budget() -> u64
     b
 end mem_budget
 
-// **A shard's child holds its share of the budget**, as its clangs hold their share of the jobs
-// (`shard_unit_jobs`): the shards are built at once, each under the whole command line.
-share_mem_budget(count: usize)
-    if count <= 1 then return
+// What is left of `budget` once `held` is taken out of it, zero where nothing is.
+mem_left(budget: u64, held: u64) -> u64 = if held >= budget then 0 else budget - held
 
+// **A child the gate admitted runs under its share of the budget**, handed down as `MARSHAL_MEM_BYTES`
+// in its environment: what is left of the budget once this process's own resident set is taken out,
+// divided among the `room` children the pool lets out at once. So the children out together, each
+// gating the clangs it starts at its share, add up to the budget and not to `room` times it -- where
+// without a share every test child would gate its own compiles against the whole of it. The share is
+// the budget over the room rather than the child's own estimate: the estimate is the child's own
+// resident set, which leaves out the clangs it starts, and where the processors and not memory hold
+// the pool back the estimates would leave the rest of the budget unused. None where there is no
+// budget, and then nothing is handed down.
+mem_share(pool: MemPool, most: usize) -> Option[u64]
     val b = mem_budget()
 
-    if b == 0 then return
+    if b == 0 then return None
 
-    val share = b / u64(count)
+    val room = mem_room(pool, most)
+    val share = mem_left(b, mem_held_here()) / u64(room)
 
-    mg_settled = Some(if share < 1 then 1 else share)
-end share_mem_budget
+    Some(if share < 1 then 1 else share)
+end mem_share
+
+// The variable a child is started with to carry `share`, or none for none.
+mem_vars(share: Option[u64]) -> Buf[Var]
+    var out: Buf[Var] = buf()
+
+    share match
+        Some(n) -> out.push(Var(MarshalMemVariable, s"$n"))
+        None -> ()
+
+    out
+end mem_vars
+
+// **A shard's child takes the share its parent handed it** (`mem_share`), not the `--max-mem` it was
+// started with -- that is the whole command line's, repeated on its own.
+take_handed_mem_budget()
+    mg_settled = Some(mem_budget_of(None, env_var(MarshalMemVariable)))
 
 // The budget and the estimate a test runs a pool under, in place of the command line's and the
 // learned one; None gives each back.
@@ -267,9 +301,21 @@ private set_gate(pool: MemPool, g: MemGate)
 // One child of `pool`, at its expected peak: the pinned estimate where a test pinned one.
 mem_estimate(pool: MemPool) -> u64 = mg_pinned.unwrap_or(gate_of(pool).estimate())
 
-// How many of `pool`'s children may be out at once, of the `most` the processors allow.
-mem_room(pool: MemPool, most: usize) -> usize =
-    gate_of(pool).room(most, mem_budget(), mem_estimate(pool))
+// How many of `pool`'s children may be out at once, of the `most` the processors allow: the budget is
+// the whole run's, so what this process holds itself -- a compilation's analysis, beside its clangs --
+// comes out of it first.
+mem_room(pool: MemPool, most: usize) -> usize
+    val b = mem_budget()
+
+    if b == 0 then return most
+
+    gate_of(pool).room(most, b, mem_estimate(pool), mem_held_here())
+end mem_room
+
+// What this process holds itself, which a pinned budget leaves out so a test's own size does not move
+// what it pins.
+private mem_held_here() -> u64 =
+    if mg_forced_budget.is_some() then 0 else resident_bytes(int(pid())).unwrap_or(0)
 
 // Whether there is a budget, and so whether a pool samples what its children hold.
 mem_gated() -> bool = mem_budget() > 0
@@ -302,14 +348,23 @@ mem_held(pool: MemPool, room: usize, most: usize)
     g.said = true
     set_gate(pool, g)
 
-    val what = pool match
-        Clangs -> "clangs"
-        Tests -> "tests"
-        Shards -> "shard builds"
-
-    trace(s"the ${mem_shown(mem_budget())} memory budget holds $what to $room at once of $most, " +
+    trace(s"the ${mem_shown(mem_budget())} memory budget holds ${pool_name(pool)} to $room at once " +
+          s"of $most, " +
           s"each estimated at ${mem_shown(mem_estimate(pool))}")
 end mem_held
+
+// Said under `--verbose` once a gated pool is done: where its estimate ended, over how many children,
+// and the most of them that were out together.
+mem_pool_done(pool: MemPool, most_out: usize)
+    if !mem_gated() then return
+
+    trace(s"the memory budget's ${pool_name(pool)} ended estimated at ${mem_shown(mem_estimate(pool))} " +
+          s"each, over ${mem_seen(pool)} seen, $most_out at most out at once")
+
+private pool_name(pool: MemPool) -> string = pool match
+    Clangs -> "clangs"
+    Tests -> "tests"
+    Shards -> "shard builds"
 
 // A size as a person reads it: whole mebibytes, or gibibytes to one place.
 mem_shown(bytes: u64) -> string

@@ -1855,7 +1855,8 @@ lines. `--verbose` reports what the build did, not how long it took; for phase t
 compile a large program as several clangs at once, and `test` also runs one process per test and,
 for a very large suite, builds several shards at once. Each of those pools is sized by the processor
 count. `--max-mem <size>` also holds each to what fits the budget: a child starts only where the
-ones already running, plus it, fit at the pool's estimate of one child. So a pool runs as many at
+ones already running, plus it, fit at the pool's estimate of one child, in what is left of the budget
+once the command's own memory is taken out of it. So a pool runs as many at
 once as the fewer of the processors and the budget allow. At least one always runs, so a budget
 smaller than any child makes the run slower, never stuck. The size is a whole number with a binary
 unit — `K`, `M`, `G` or `T`, in either case:
@@ -1866,12 +1867,16 @@ sysl build . --max-mem=512M
 ```
 
 Anything else, `0G` included, is refused before the command starts. The estimate of one child begins at a
-deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — and
-becomes the mean of that figure and the peak of every child that has ended, so it comes down to what
-the run really uses. A clang's or test's peak is the most of its resident memory seen while it ran;
-a process it starts in turn is counted on its own, not in its parent's figure. A suite built as
-shards gives each shard's build its share of the budget. With no budget, nothing is measured, and a
-run starts exactly what it did before.
+deliberately high figure — 2 GiB for a clang, 1 GiB for a test, 6 GiB for a shard's build — until
+the first child has ended, then becomes the mean of the peaks of the children that have ended, so it
+comes down to what the run really uses. A clang's or test's peak is the most of its resident memory
+seen while it ran; a process it starts in turn is counted on its own, not in its parent's figure.
+
+**Each test process and each shard's build is handed its share of the budget**, as
+`MARSHAL_MEM_BYTES` in its environment: the budget, less the command's own memory, divided among the
+children that may run at once. The compiles a test makes, and a shard's clangs, are held to that
+share, so the children together stay within the budget instead of each holding the whole of it again.
+With no budget, nothing is measured or handed down, and a run starts exactly what it did before.
 
 **Where no `--max-mem` is given, `MARSHAL_MEM_BYTES` is the budget**: the memory, in decimal bytes,
 that a job manager reserved for the job this command is. A value that is not a whole number of bytes
@@ -1881,6 +1886,13 @@ would have allowed, one line says so:
 
 ```
 sysl: the 8.0G memory budget holds clangs to 4 at once of 10, each estimated at 2.0G
+```
+
+and, once a test run's tests or a suite's shard builds are done, one more says where the estimate
+ended and the most that ran at once:
+
+```
+sysl: the memory budget's tests ended estimated at 310M each, over 258 seen, 18 at most out at once
 ```
 
 The budget changes how many children run at once, never what any of them makes, so it is in no
