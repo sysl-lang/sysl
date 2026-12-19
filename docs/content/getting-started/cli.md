@@ -1892,7 +1892,7 @@ and, once a test run's tests or a suite's shard builds are done, one more says w
 ended and the most that ran at once:
 
 ```
-sysl: the memory budget's tests ended estimated at 310M each, over 258 seen, 18 at most out at once
+sysl: the memory budget's tests ended estimated at 350M each, over 258 seen, 18 at most out at once
 ```
 
 The budget changes how many children run at once, never what any of them makes, so it is in no
