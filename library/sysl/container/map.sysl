@@ -320,16 +320,27 @@ impl[K: Hash + Eq, V] Walk for Map[K, V]
  * `dead` is carried rather than recomputed because it decides when to rehash and is asked for on
  * every insert; counting tombstones would be a walk of the whole table to answer a question about
  * one slot.
+ *
+ * `shift` is how far a mixed hash moves right to leave the bits that index the table: **a probe
+ * starts at the top bits of `table_mix(h)`**, not at the hash's low ones. It is set with the table's
+ * length (`shift_for`) and read by nothing while the map is a list.
  */
 private[container] struct MapCore[K: Hash + Eq, V]
     cell: []Slot[K, V]
     count: usize
     dead: usize
+    shift: usize
 
     /** Whether the entries are in a table rather than a list. A list is `list_room` slots and a table
      * at least `initial_slots`, so the length answers it; a map with no storage is a list of nothing.
      */
     hashed(self) -> bool = self.cell.len > list_room
+
+    /** The slot a probe for hash `h` starts at: the top bits of `table_mix(h)`, as many as index the
+     * table.
+     */
+    @inline(always)
+    home(self, h: u64) -> usize = usize(table_mix(h) >> self.shift)
 
     /** The index a key's entry sits at, or `None`.
      *
@@ -355,7 +366,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
 
         val h = k.hash()
         val mask = self.cell.len - 1
-        var i = usize(h) & mask
+        var i = self.home(h)
 
         loop
             self.cell[i] match
@@ -380,7 +391,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
 
         val h = k.hash()
         val mask = self.cell.len - 1
-        var i = usize(h) & mask
+        var i = self.home(h)
 
         loop
             self.cell[i] match
@@ -417,9 +428,11 @@ private[container] struct MapCore[K: Hash + Eq, V]
      *
      * **Only a table with room and no tombstone on the probe is inlined into the caller**, as
      * `get`'s probe is. A list, and a table that must grow first, take the call to `put_slow`; a
-     * probe that meets a tombstone starts again in `insert`, which knows to reclaim it.
+     * probe that meets a tombstone starts again in `insert`, which knows to reclaim it. **Always
+     * inlined**: with a hint alone the optimizer left it out of line for a `u64` key, and the probe
+     * never reached the caller's loop.
      */
-    @inline
+    @inline(always)
     put(*self, k: K, v: V)
         if !self.hashed() || (self.count + self.dead + 1) * load_den > self.cell.len * load_num
             self.put_slow(k, v)
@@ -427,7 +440,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
 
         val h = k.hash()
         val mask = self.cell.len - 1
-        var i = usize(h) & mask
+        var i = self.home(h)
 
         loop
             self.cell[i] match
@@ -491,7 +504,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
 
         val h = k.hash()
         val mask = self.cell.len - 1
-        var i = usize(h) & mask
+        var i = self.home(h)
 
         loop
             self.cell[i] match
@@ -510,25 +523,89 @@ private[container] struct MapCore[K: Hash + Eq, V]
             i = (i + 1) & mask
     end upsert
 
-    /** `upsert` into a list, into a table that has to grow, or past a tombstone: the old value found
-     * by `find`, `f` asked once, and the answer placed by `put_slow`, which grows the table or
-     * reclaims the tombstone. Never inlined, for the reason `put_slow` is not.
+    /** `upsert` into a list, into a table that has to grow, or past a tombstone, with `f` asked once.
+     * Never inlined, for the reason `put_slow` is not.
+     *
+     * **A list is scanned once**: the entry found is rewritten where it lies, and a key not there is
+     * placed at the end of the run the scan just walked. A counter of a few keys lives on this path
+     * -- every one of its updates comes here -- so a second scan to place what the first one found
+     * would double the cost of the commonest small map there is.
+     *
+     * **A table over its load grows only for a new key.** A key already there is rewritten in place,
+     * which adds no entry, so the table is left the size it is.
      */
     @noinline
     private upsert_slow(*self, k: K, init: V, f: V -> V)
-        val v = self.find(k) match
-            Some(i) -> f(self.cell[i].value().unwrap_or(init))
-            None -> f(init)
+        if !self.hashed()
+            var at = self.count
 
-        self.put_slow(k, v)
+            for i in 0..<self.count
+                self.cell[i] match
+                    Slot.Live(_, sk, _) -> if sk == k then at = i
+                    _ -> ()
+
+            if at < self.count
+                self.cell[at] = Slot.Live(0, k, f(self.cell[at].value().unwrap_or(init)))
+                return
+
+            if self.cell.len == 0 then self.rehash()
+
+            if self.count < list_room
+                self.cell[self.count] = Slot.Live(0, k, f(init))
+                self.count += 1
+                return
+
+            self.rehash()
+            self.place(k.hash(), k, f(init))
+            self.count += 1
+            return
+
+        val h = k.hash()
+
+        if (self.count + self.dead + 1) * load_den > self.cell.len * load_num
+            self.find(k) match
+                Some(i) ->
+                    self.cell[i] = Slot.Live(h, k, f(self.cell[i].value().unwrap_or(init)))
+                    return
+                None -> self.rehash()
+
+        self.upsert_probe(h, k, init, f)
     end upsert_slow
+
+    /** `insert`'s probe for `upsert`: past tombstones to the key's entry, whose value `f` rewrites,
+     * or to the empty slot that ends its chain, where `f(init)` goes in at the first tombstone passed.
+     */
+    private upsert_probe(*self, h: u64, k: K, init: V, f: V -> V)
+        val mask = self.cell.len - 1
+        var i = self.home(h)
+        var vacant: Option[usize] = None
+
+        loop
+            self.cell[i] match
+                Slot.Empty ->
+                    vacant match
+                        Some(d) ->
+                            self.cell[d] = Slot.Live(h, k, f(init))
+                            self.dead -= 1
+                        None -> self.cell[i] = Slot.Live(h, k, f(init))
+
+                    self.count += 1
+                    break
+                Slot.Dead -> if vacant.is_none() then vacant = Some(i)
+                Slot.Live(sh, sk, old) ->
+                    if sh == h && sk == k
+                        self.cell[i] = Slot.Live(h, k, f(old))
+                        break
+
+            i = (i + 1) & mask
+    end upsert_probe
 
     /** A key whose hash is `h` given a value, in a table that has room for one more entry, probing
      * past tombstones and placing a new key at the first one it passed.
      */
     private insert(*self, h: u64, k: K, v: V)
         val mask = self.cell.len - 1
-        var i = usize(h) & mask
+        var i = self.home(h)
         var vacant: Option[usize] = None
 
         loop
@@ -599,7 +676,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
      * its live count is what put it over the line.
      *
      * Nothing is hashed when a table is rebuilt. Every entry carries the `u64` it mixed down to, and a
-     * table's index is that number masked, so re-placing an entry is a mask and a walk.
+     * table's index is computed from that number alone, so re-placing an entry is a multiply and a walk.
      *
      * **This is also where a full list becomes a table**, and there every key is hashed, once, since
      * a list never hashed any. The `+ 1` is the entry whose arrival prompted it, so the table built
@@ -617,6 +694,8 @@ private[container] struct MapCore[K: Hash + Eq, V]
 
         while want < (self.count + 1) * 2
             want *= 2
+
+        self.shift = shift_for(want)
 
         val old = self.cell
         val listed = !self.hashed()
@@ -636,7 +715,7 @@ private[container] struct MapCore[K: Hash + Eq, V]
      */
     private place(*self, h: u64, k: K, v: V)
         val mask = self.cell.len - 1
-        var i = usize(h) & mask
+        var i = self.home(h)
 
         while self.cell[i].is_live()
             i = (i + 1) & mask
@@ -662,7 +741,7 @@ end MapCore
  * and neither can go first.
  */
 const map[K: Hash + Eq, V]() -> Map[K, V]
-    val core: &MapCore[K, V] = MapCore([], 0, 0)
+    val core: &MapCore[K, V] = MapCore([], 0, 0, 0)
 
     Map(core)
 
@@ -673,7 +752,7 @@ const map[K: Hash + Eq, V]() -> Map[K, V]
  */
 const map_with_capacity[K: Hash + Eq, V](n: usize) -> Map[K, V]
     if n <= list_room
-        val small: &MapCore[K, V] = MapCore([Slot.Empty; list_room], 0, 0)
+        val small: &MapCore[K, V] = MapCore([Slot.Empty; list_room], 0, 0, 0)
 
         return Map(small)
 
@@ -682,10 +761,40 @@ const map_with_capacity[K: Hash + Eq, V](n: usize) -> Map[K, V]
     while want < n * 2
         want *= 2
 
-    val core: &MapCore[K, V] = MapCore([Slot.Empty; want], 0, 0)
+    val core: &MapCore[K, V] = MapCore([Slot.Empty; want], 0, 0, shift_for(want))
 
     Map(core)
 end map_with_capacity
+
+/** What a table's index is taken from: **any** `u64` a `Hash` answers, multiplied by the golden ratio
+ * (Fibonacci hashing), whose top bits are the index. The table does this mixing itself, so a `Hash`
+ * owes only distinct values for distinct keys: an id returned as it is (`u64(self.id)`) spreads as
+ * well as a mixed one, and the integer path pays one multiply in all, here.
+ *
+ * - **The multiply carries every bit of its operand into its top bits**, and it spreads a dense run
+ *   of keys evenly over them, a slot apart: counters, row ids and k-mers fill a table with almost no
+ *   collisions, where a hash that scattered them at random would collide as random keys do. A `Hash`
+ *   that multiplies too loses this: the second multiply scatters what the first spaced.
+ * - **A counter in any field still spreads.** An odd multiplier maps keys that differ in bits
+ *   `s..s+b` onto values that differ in bits `s..63`, the top ones included, so no shape of key
+ *   gathers at one slot. Where the multiplier shifted by `s` sits near a fraction with a small
+ *   denominator (a counter at bit 25 is the worst), the keys share buckets about three to one: a
+ *   probe run of a few slots. A fold first (`h ^ h >> 32`) would trade that for other weak shifts and
+ *   cost every lookup two instructions on the multiply's path (seven per cent of the tuned
+ *   k-nucleotide).
+ */
+@inline(always)
+private[container] table_mix(h: u64) -> u64 = h *% 0x9e3779b97f4a7c15
+
+/** How far a hash is shifted right to leave the top bits that index a table of `slots` slots, a power
+ * of two: 64 less the bits an index needs.
+ */
+private const shift_for(slots: usize) -> usize
+    var bits: usize = 0
+
+    while usize(1) << bits < slots do bits += 1
+
+    64 - bits
 
 /** `collect` into a map from a walk of `(key, value)` pairs. A key met twice keeps its **last**
  * value, as a `put` of each pair in turn would; the room is the walk's lower size hint.
