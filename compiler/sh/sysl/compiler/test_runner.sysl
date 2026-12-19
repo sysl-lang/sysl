@@ -146,7 +146,12 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
     val most = if opts.jobs == 0 then 1 else opts.jobs
 
     loop
-        run.start_up_to(most)
+        // Held to what the memory budget fits as well (`mem_gate.sysl`), learned as tests end.
+        val room = mem_room(Tests, most)
+
+        run.start_up_to(room)
+
+        if run.flights.len() >= room then mem_held(Tests, room, most)
 
         while reported < run.rows.len() && run.settled[reported]
             run.rows[reported] match
@@ -295,15 +300,27 @@ private struct Schedule
     // next to end. A sweep that finds none ended sleeps a millisecond, which is nothing beside what one
     // test costs. A process past its limit is waited for outright, which is what stops it
     // (`Child.wait`).
+    //
+    // Under a memory budget each process's resident set is sampled every tenth sweep -- the first
+    // sweep included -- and its peak teaches the estimate the next start is admitted by
+    // (`mem_gate.sysl`). Without one nothing is sampled.
     land_any(*self)
+        val gated = mem_gated()
+        var sweeps: usize = 0
+
         loop
             var still: Buf[Flight] = buf()
             var landed: Buf[(Flight, BoundedRun)] = buf()
+            val sampling = gated && sweeps % 10 == 0
 
-            for f in self.flights
+            for item in self.flights
+                var f = item
+
                 f.child match
                     None -> landed.push((f, BoundedRun(NotStarted, "", false)))
                     Some(child) ->
+                        if sampling then f.peak = mem_sampled(child.pid(), f.peak)
+
                         val over = f.limit > 0 &&
                             whole_millis(monotonic() - f.began) >= long(f.limit) * 1000
                         val answer = if over then child.wait().map((o) -> Some(o)) else child.try_wait()
@@ -316,10 +333,13 @@ private struct Schedule
             self.flights = still
 
             for item in landed
+                if gated && item.0.child.is_some() then mem_observed(Tests, item.0.peak)
+
                 self.take(item.0, item.1)
 
             if !landed.is_empty() then return
 
+            sweeps += 1
             sleep(millis(1))
     end land_any
 
@@ -393,7 +413,7 @@ private struct Schedule
                     process_started(row, file, name, c.pid())
             None -> ()
 
-        self.flights.push(Flight(lane, row, kind, child, began, limit, alone))
+        self.flights.push(Flight(lane, row, kind, child, began, limit, alone, 0))
     end launch
 
     // The binary `file`'s tests run in.
@@ -479,6 +499,9 @@ private struct Flight
 
     // A test running with nothing beside it.
     alone: bool
+
+    // The most its process has been seen to hold, sampled only under a memory budget (`mem_gate.sysl`).
+    peak: u64
 end Flight
 
 private enum FlightKind

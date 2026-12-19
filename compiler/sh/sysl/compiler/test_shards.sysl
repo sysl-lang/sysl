@@ -435,7 +435,12 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
     var out: usize = 0
 
     loop
-        while out < at_once && next < count
+        // Held to what the memory budget fits as well, at a shard's learned peak (`mem_gate.sysl`).
+        val room = mem_room(Shards, at_once)
+
+        if out >= room && next < count then mem_held(Shards, room, at_once)
+
+        while out < room && next < count
             val child = shard_child(dir, file, next, count, false)
 
             if child.is_none()
@@ -459,9 +464,13 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
                 None -> continue
                 Some(c) -> c
 
-            val ended = child.try_wait() match
+            // Reaped with what it cost, so its peak -- `ru_maxrss`, its largest reaped descendant's
+            // where that held more -- teaches the gate.
+            val ended = child.try_wait_usage() match
                 Ok(None) -> continue
-                Ok(Some(state)) -> shell_status(state)
+                Ok(Some(done_with)) ->
+                    mem_observed(Shards, done_with.1.peak_resident)
+                    shell_status(done_with.0)
                 Err(_) -> Failed
 
             builder_ended(child.pid())
