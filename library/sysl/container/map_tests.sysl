@@ -1110,7 +1110,7 @@ top_bit_keys_spread()
     for i in 0..<1000u64 do assert_eq(m.get(i << 52), Some(i))
 end top_bit_keys_spread
 
-/** The counter above, run while compiling, over integer keys -- the mixer's 128-bit multiply is
+/** The counter above, run while compiling, over integer keys -- the table's wrapping multiply is
  * evaluated by the compiler here, not by the machine.
  */
 const counted_while_compiling(n: int) -> int
@@ -1320,3 +1320,383 @@ map_in_zeroed_storage_will_not_grow()
     val m: *Map[string, int] = ptr_cast(&raw[0])
 
     m.put("a", 1)
+
+// -- where a probe starts, the list's one scan, and what is let go ------------------------------------
+
+/** The slot a probe for `h` starts at in a table of `slots` slots: the top bits of the table's mix. */
+private home_of(h: u64, slots: usize) -> usize
+    var bits = 0
+
+    while usize(1) << bits < slots do bits += 1
+
+    usize(table_mix(h) >> (64 - bits))
+
+// The table's mix spreads every shape of key over its top bits. What is asserted is how many of 1024
+// buckets 1024 keys of one shape reach. Thrown at random they reach about 647; a mix whose top bits
+// ignore part of the key reaches a handful. The shapes are a counter, a counter in a middle field,
+// keys that differ only in their top bits, and a counter scaled by the table's own size -- each both
+// as an integer key's hash and as a raw `u64` a hand-written `Hash` returns unmixed.
+
+private buckets_reached(shift: u64, stride: u64, raw: bool) -> int
+    var seen: [1024]bool = [false; 1024]
+    var reached = 0
+
+    for i in 0..<1024u64
+        val k = (i * stride) << shift
+        val b = usize(table_mix(if raw then k else k.hash()) >> 54)
+
+        if !seen[b]
+            seen[b] = true
+            reached += 1
+
+    reached
+
+private spreads(shift: u64, stride: u64) -> bool =
+    buckets_reached(shift, stride, false) >= 600 && buckets_reached(shift, stride, true) >= 600
+
+@test("consecutive integers spread over a table's top bits")
+mix_spreads_a_counter()
+    assert(spreads(0, 1))
+
+@test("and so do keys that differ only in a middle field")
+mix_spreads_a_middle_field()
+    assert(spreads(20, 1))
+    assert(spreads(40, 1))
+
+@test("no counter in any field gathers: every shift reaches hundreds of buckets, never a handful")
+mix_gathers_no_shift()
+    // Some shifts of the golden ratio sit near a fraction with a small denominator -- a counter at bit
+    // 25 is the worst, about 306 buckets -- and there the keys share buckets about three to one. That
+    // is a probe run of a few slots, not the one slot of every key an unmixed index would give.
+    for s in 0..<55u64
+        assert(buckets_reached(s, 1, false) >= 250)
+        assert(buckets_reached(s, 1, true) >= 250)
+
+@test("and keys that differ only in their top bits")
+mix_spreads_the_top_bits()
+    assert(spreads(52, 1))
+    assert(spreads(54, 1))
+
+@test("and a counter scaled by the table's own size")
+mix_spreads_a_scaled_counter()
+    assert(spreads(0, 1024))
+    assert(spreads(0, 4096))
+
+@test("string keys numbered by a counter spread over a table's top bits")
+mix_spreads_strings()
+    var seen: [1024]bool = [false; 1024]
+    var reached = 0
+
+    for i in 0..<1024
+        val b = usize(table_mix(s"key-${i}".hash()) >> 54)
+
+        if !seen[b]
+            seen[b] = true
+            reached += 1
+
+    assert(reached >= 600)
+
+@test("a dense run of integer keys lands almost every key at its own home")
+dense_keys_land_at_home()
+    val m: Map[u64, int] = map_with_capacity(1024)
+
+    for i in 0..<1024 do m.put(u64(i), i)
+
+    var displaced = 0
+
+    for i in 0..<m.cell.len
+        m.cell[i] match
+            Slot.Live(h, _, _) -> if home_of(h, m.cell.len) != i then displaced += 1
+            _ -> ()
+
+    // Placed at random, about a fifth of 1024 keys in 2048 slots would sit past their home; the
+    // golden-ratio spacing leaves a handful.
+    assert_eq(m.capacity(), 2048)
+    assert(displaced <= 10)
+
+@test("so do k-mer shaped keys, a sliding window of two-bit codes")
+kmer_keys_land_at_home()
+    val m: Map[u64, int] = map_with_capacity(4096)
+    var key: u64 = 0
+    var x: u64 = 12345
+
+    for i in 0..<20000
+        x = x *% 6364136223846793005 +% 1442695040888963407
+        key = (key << 2 | x >> 62) & 0xfff
+        m.upsert(key, 0, _ + 1)
+
+    var displaced = 0
+
+    for i in 0..<m.cell.len
+        m.cell[i] match
+            Slot.Live(h, _, _) -> if home_of(h, m.cell.len) != i then displaced += 1
+            _ -> ()
+
+    assert(m.len() <= 4096)
+    assert_eq(displaced, 0)
+
+private var map_drops: int = 0
+
+struct MapDropped
+    n: int
+
+impl Drop for MapDropped
+    drop(self)
+        map_drops += 1
+
+/** A map of `n` values with a destructor, grown from a list through every table size, read back
+ * after every growth, a tenth removed and a tenth replaced -- answering how many values were made.
+ * The map dies at the return.
+ */
+private churn_dropped(n: int) -> int
+    val m: Map[int, &MapDropped] = map()
+    val before = map_drops
+
+    for i in 0..<n
+        m.put(i, MapDropped(i))
+
+        if i % 37 == 0
+            for j in 0..i do assert_eq(m.get(j).unwrap().n, j)
+
+    assert_eq(map_drops, before)
+
+    for i in 0..<n / 10 do assert(m.remove(i))
+
+    assert_eq(map_drops, before + n / 10)
+
+    for i in n / 10..<n / 5 do m.put(i, MapDropped(-i))
+
+    assert_eq(map_drops, before + n / 5)
+
+    for i in n / 10..<n do assert_eq(m.get(i).unwrap().n, if i < n / 5 then -i else i)
+
+    n + (n / 5 - n / 10)
+end churn_dropped
+
+@test("a value with a destructor is dropped once: never by growth, at its removal or replacement, the rest with the map")
+values_dropped_once()
+    for n in [5, 9, 100, 1000]
+        val before = map_drops
+        val made = churn_dropped(n)
+
+        assert_eq(map_drops - before, made)
+
+@test("an upsert drops the value it replaces and keeps what f answered, as a list and as a table")
+upsert_drops_the_replaced_value()
+    for n in [4, 9, 40]
+        val m: Map[int, &MapDropped] = map()
+
+        for i in 0..<n do m.put(i, MapDropped(i))
+
+        val before = map_drops
+
+        for i in 0..<n do m.upsert(i, MapDropped(0), old -> MapDropped(old.n + 100))
+
+        // each upsert lets go of the value it replaced and of the unused `init`
+        assert_eq(map_drops - before, 2 * n)
+
+        for i in 0..<n do assert_eq(m.get(i).unwrap().n, i + 100)
+
+@test("the ninth key upserted into a full list builds the table, counted once, every entry kept")
+upsert_ninth_key_builds_the_table()
+    val m: Map[int, int] = map()
+    val asked: Buf[int] = buf()
+
+    for i in 0..<8 do m.upsert(i, 10, v -> v + i)
+
+    assert_eq(m.capacity(), 8)
+
+    m.upsert(8, 10, v ->
+        asked.push(v)
+        v + 8)
+
+    assert_eq(asked.len(), 1)
+    assert(m.capacity() > 8)
+    assert_eq(m.len(), 9)
+
+    for i in 0..<9 do assert_eq(m.get(i), Some(10 + i))
+
+@test("an upsert of a key the list holds rewrites it in place, wherever in the list it sits")
+upsert_in_list_rewrites_in_place()
+    for at in 0..<8
+        val m: Map[int, int] = map()
+
+        for i in 0..<8 do m.put(i, i)
+
+        m.upsert(at, 0, _ + 100)
+
+        assert_eq(m.len(), 8)
+        assert_eq(m.capacity(), 8)
+
+        for i in 0..<8 do assert_eq(m.get(i), Some(if i == at then at + 100 else i))
+
+@test("a table at its load line grows for a new key upserted, and not for a key it holds")
+upsert_at_load_line_grows_only_for_a_new_key()
+    val m: Map[int, int] = map_with_capacity(9)
+
+    assert_eq(m.capacity(), 32)
+
+    for i in 0..<24 do m.upsert(i, 0, _ + 1)
+
+    assert_eq(m.capacity(), 32)
+
+    for i in 0..<24 do m.upsert(i, 0, _ + 1)
+
+    assert_eq(m.capacity(), 32)
+    assert_eq(m.get(23), Some(2))
+
+    m.upsert(24, 0, _ + 1)
+
+    assert_eq(m.capacity(), 64)
+
+    for i in 0..<25 do assert_eq(m.get(i), Some(if i < 24 then 2 else 1))
+
+/** The hash whose `table_mix` is `m`: the golden multiply undone by its inverse modulo 2^64 (Newton's
+ * iteration, each step doubling the bits that are right).
+ */
+private unmix(m: u64) -> u64
+    val phi: u64 = 0x9e3779b97f4a7c15
+    var inv = phi
+
+    for _ in 0..<6 do inv = inv *% (2 -% phi *% inv)
+
+    m *% inv
+
+@test("unmix undoes the table's mix, so the keys below land where they say")
+unmix_inverts_the_mix()
+    for m in [0u64, 1, 0xffffffffffffffff, 0x8000000000000000, 0x123456789abcdef0]
+        assert_eq(table_mix(unmix(m)), m)
+
+/** Keys whose mixed hash is all ones (the last slot's home) or zero (the first slot's), so their runs
+ * wrap off the end of the table and onto its start.
+ */
+struct Edge
+    n: int
+
+impl Eq for Edge
+    eq(self, rhs: Edge) -> bool = self.n == rhs.n
+
+impl Hash for Edge
+    hash(self) -> u64 = if self.n % 2 == 0 then unmix(0xffffffffffffffff) else 0
+
+@test("the wrapping keys' homes are the table's last slot and its first")
+edge_keys_sit_at_the_ends()
+    assert_eq(home_of(Edge(0).hash(), 16), 15)
+    assert_eq(home_of(Edge(1).hash(), 16), 0)
+
+@test("a run that wraps off the end of the table finds, removes, reinserts and upserts every key")
+run_wraps_the_table()
+    val m: Map[Edge, int] = map()
+
+    for i in 0..<12 do m.put(Edge(i), i)
+
+    assert(m.capacity() > 8)
+
+    for i in 0..<12 do assert_eq(m.get(Edge(i)), Some(i))
+
+    for i in [0, 3, 6] do assert(m.remove(Edge(i)))
+
+    assert_eq(m.len(), 9)
+
+    for i in 0..<12 do assert_eq(m.get(Edge(i)), if i == 0 || i == 3 || i == 6 then None else Some(i))
+
+    for i in [6, 0] do m.put(Edge(i), 100 + i)
+
+    m.upsert(Edge(3), 7, _ + 1)
+    m.upsert(Edge(11), 0, _ + 1000)
+
+    assert_eq(m.len(), 12)
+
+    for i in 0..<12
+        val want = if i == 0 || i == 6 then 100 + i else if i == 3 then 8 else if i == 11 then 1011 else i
+
+        assert_eq(m.get(Edge(i)), Some(want))
+end run_wraps_the_table
+
+@test("a map of zero-sized values keeps its keys through the list, growth, removal and upsert")
+zero_sized_values()
+    val m: Map[int, unit] = map()
+
+    for i in 0..<100 do m.put(i, ())
+
+    for i in 0..<50 do assert(m.remove(i * 2))
+
+    for i in 0..<120 do m.upsert(i, (), _ -> ())
+
+    assert_eq(m.len(), 120)
+
+    for i in 0..<120 do assert(m.has(i))
+
+    assert(!m.has(120))
+
+// -- a Hash written the plain way: the id as it is --------------------------------------------------
+
+/** A key whose `Hash` returns its id unmixed, the way a user writes one first. */
+struct RawId
+    id: u64
+
+impl Eq for RawId
+    eq(self, rhs: RawId) -> bool = self.id == rhs.id
+
+impl Hash for RawId
+    hash(self) -> u64 = self.id
+
+/** The longest run of slots in use, the walk a probe for a missing key may take. It is counted from
+ * an empty slot, so a run that wraps off the end is measured whole.
+ */
+private longest_run[K: Hash + Eq, V](m: Map[K, V]) -> usize
+    val n = m.cell.len
+    var start = 0
+
+    while start < n && !(m.cell[start] is Slot.Empty) do start += 1
+
+    var run: usize = 0
+    var worst: usize = 0
+
+    for j in 1..n
+        if m.cell[(start + j) % n] is Slot.Empty
+            run = 0
+        else
+            run += 1
+            if run > worst then worst = run
+
+    worst
+
+/** 1000 `RawId` keys `i << shift` in a table of 2048 slots, every one found again; the longest run. */
+private raw_id_run(shift: u64) -> usize
+    val m: Map[RawId, u64] = map_with_capacity(1000)
+
+    for i in 0..<1000u64 do m.put(RawId(i << shift), i)
+
+    assert_eq(m.len(), 1000)
+    assert_eq(m.capacity(), 2048)
+
+    for i in 0..<1000u64 do assert_eq(m.get(RawId(i << shift)), Some(i))
+
+    assert_eq(m.get(RawId(1000 << shift)), None)
+
+    longest_run(m)
+
+@test("a Hash that returns a dense id as it is spreads over the table, no long run")
+raw_dense_ids_spread()
+    // Gathered at one home, the run would be all 1000 keys; spread a slot apart, it is a few.
+    assert(raw_id_run(0) <= 8)
+
+@test("and so do raw ids that differ only in a middle field or in their top bits")
+raw_shifted_ids_spread()
+    for shift in [12u64, 32, 40, 54]
+        assert(raw_id_run(shift) <= 16)
+
+@test("a raw id whose low bits are all zero still finds a table built from it and grown")
+raw_ids_through_growth()
+    val m: Map[RawId, int] = map()
+
+    for i in 0..<5000 do m.put(RawId(u64(i) << 40), i)
+
+    for i in 0..<2500 do assert(m.remove(RawId(u64(2 * i) << 40)))
+
+    assert_eq(m.len(), 2500)
+
+    for i in 0..<5000 do assert_eq(m.get(RawId(u64(i) << 40)), if i % 2 == 0 then None else Some(i))
+
+    assert(longest_run(m) <= 64)

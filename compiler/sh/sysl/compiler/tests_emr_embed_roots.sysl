@@ -1,0 +1,308 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.text.Search
+
+// Named embed roots (`embed.sysl § named roots`, `reference/arrays.md § A file's bytes, embedded`):
+// `embed("@name/file")` reads from a directory the build names -- the command line's
+// `--embed-root name=dir` for the project being built, then the manifest's `embed_roots` -- and the
+// directory it resolved to is in every key that replays the build.
+//
+// The axes: where the root is given (manifest, flag, both), which package's file writes it (the
+// project's, a dependency's), the form (`embed`, `embed_dir`, `.incbin` shares the path), the path
+// below the root (one file, nested, `..`, none), and the cache (the bytes, the directory). Skipped:
+// a `--lib` root's own manifest roots, which take the dependency's road (`embed_place` reads
+// `supplied` alike for both), and a cross target, which reads its files the same way.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private emr_put(root: string, name: string, text: string)
+    val at = s"$root/$name"
+
+    parent_of(at) match
+        Some(dir) -> make_dir_all(dir).unwrap()
+        None -> ()
+
+    write_text(at, text).unwrap()
+end emr_put
+
+// A directory of its own holding the files named, outside every project, as another build's output is.
+private emr_output(files: []const (string, string)) -> string
+    val dir = absolute_path(make_temp_dir("sysl-emr-out").unwrap())
+
+    for i in 0..<files.len
+        emr_put(dir, files[i].0, files[i].1)
+
+    dir
+end emr_output
+
+private emr_drop(dirs: []const string)
+    for i in 0..<dirs.len
+        remove_dir_all(dirs[i]).unwrap_or(())
+
+// -- the manifest's roots -------------------------------------------------------------------------
+
+@test("emr: a manifest's embed_roots names a directory below the package that '@name/…' reads from")
+emr_manifest_root()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"out/programs\" }\n",
+                                     "out/programs/init.elf", "seven!!",
+                                     "init.elf", "the source's neighbour, which is not the one meant",
+                                     "main.sysl", "println(embed(\"@programs/init.elf\").len)\n"])
+
+    assert_eq(pkc_ran(root), "7\n")
+    emr_drop([root])
+
+@test("emr: a manifest root may be absolute, and a nested path below a root is read through it")
+emr_manifest_root_absolute_nested()
+    if !pkc_ready() then return
+
+    val out = emr_output([("user/bin/init.elf", "abc")])
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", s"embed_roots { programs = \"$out\" }\n",
+                                     "main.sysl", "println(embed(\"@programs/user/bin/init.elf\").len)\n"])
+
+    assert_eq(pkc_ran(root), "3\n")
+    emr_drop([root, out])
+
+@test("emr: embed_dir reads a whole root, and a directory below one")
+emr_embed_dir_root()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"out\" }\n",
+                                     "out/a.elf", "a", "out/b.elf", "bb", "out/sub/c.elf", "ccc",
+                                     "main.sysl",
+                                     "println(embed_dir(\"@programs\").len, embed_dir(\"@programs/sub\")[0].path)\n"])
+
+    assert_eq(pkc_ran(root), "3 c.elf\n")
+    emr_drop([root])
+
+// -- the command line's -------------------------------------------------------------------------------
+
+@test("emr: --embed-root gives a root the manifest does not, read against where the command runs")
+emr_flag_root()
+    if !pkc_ready() then return
+
+    val out = emr_output([("init.elf", "12345")])
+    val root = pkc_tree("sysl-emr", ["main.sysl", "println(embed(\"@programs/init.elf\").len)\n"])
+
+    assert_eq(pkc_ran(root, ["--embed-root", s"programs=$out"]), "5\n")
+    emr_drop([root, out])
+
+@test("emr: --embed-root overrides the manifest's root of the same name, and leaves its others")
+emr_flag_overrides_manifest()
+    if !pkc_ready() then return
+
+    val out = emr_output([("init.elf", "from the flag")])
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"mine\", fonts = \"f\" }\n",
+                                     "mine/init.elf", "manifest",
+                                     "f/a.ttf", "ab",
+                                     "main.sysl",
+                                     "println(embed(\"@programs/init.elf\").len, embed(\"@fonts/a.ttf\").len)\n"])
+
+    assert_eq(pkc_ran(root), "8 2\n", "the manifest's, with no flag")
+    assert_eq(pkc_ran(root, ["--embed-root", s"programs=$out"]), "13 2\n", "the flag's programs, the manifest's fonts")
+    emr_drop([root, out])
+
+// -- refusals -------------------------------------------------------------------------------------
+
+@test("emr: an @name no root answers is refused, naming the root and both ways to give it")
+emr_unknown_root()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"out\" }\n",
+                                     "main.sysl", "println(embed(\"@progams/init.elf\").len)\n"])
+    val said = pkc_ran(root)
+
+    assert(said.contains("cannot embed '@progams/init.elf': there is no embed root '@progams' — declare it " +
+                         "in sysl.hocon as 'embed_roots { progams = \"<dir>\" }', or give it with " +
+                         "'--embed-root progams=<dir>'"), said)
+    emr_drop([root])
+
+@test("emr: a '..' below a root is refused, since the root is the one directory handed over")
+emr_dotdot_refused()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"out/programs\" }\n",
+                                     "out/secret.bin", "secret",
+                                     "main.sysl", "println(embed(\"@programs/../secret.bin\").len)\n"])
+    val said = pkc_ran(root)
+
+    assert(said.contains("cannot embed '@programs/../secret.bin': '@programs/../secret.bin' climbs out of " +
+                         "the root '@programs' — a path below a root has no '..'"), said)
+
+    // A `..` inside a name is a name, not a climb.
+    emr_put(root, "out/programs/a..b", "xy")
+    emr_put(root, "main.sysl", "println(embed(\"@programs/a..b\").len)\n")
+    assert_eq(pkc_ran(root), "2\n")
+    emr_drop([root])
+
+@test("emr: an '@' with no root's name after it is refused, and './@file' reaches a file named so")
+emr_at_not_a_name()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-emr", ["@odd.bin", "four",
+                                     "main.sysl", "println(embed(\"@/odd.bin\").len)\n"])
+    val said = pkc_ran(root)
+
+    assert(said.contains("'@/odd.bin' begins with '@', which names an embed root, and '' is not a root's " +
+                         "name"), said)
+    assert(said.contains("is written './@/odd.bin'"), said)
+
+    emr_put(root, "main.sysl", "println(embed(\"./@odd.bin\").len)\n")
+    assert_eq(pkc_ran(root), "4\n")
+    emr_drop([root])
+
+@test("emr: a root whose directory is missing says the file is missing there, as a root reads")
+emr_missing_file_in_root()
+    if !pkc_ready() then return
+
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"not-built-yet\" }\n",
+                                     "main.sysl", "println(embed(\"@programs/init.elf\").len)\n"])
+    val said = pkc_ran(root)
+
+    assert(said.contains("not-built-yet/init.elf' — a path beginning '@name' is read from that embed " +
+                         "root's directory"), said)
+    emr_drop([root])
+
+// -- a dependency's files read their own package's roots ------------------------------------------
+
+// An app beside a package `geo` whose module `geom` embeds through `@assets`, the two sharing a parent.
+private emr_pair(geo_roots: string, app_roots: string) -> (string, string)
+    val parent = absolute_path(make_temp_dir("sysl-emr-pair").unwrap())
+
+    emr_put(parent, "geo/sysl.hocon", s"package { name = \"geo\", version = \"0.1.0\" }\n$geo_roots")
+    emr_put(parent, "geo/geom/blob.sysl", "module geom\n\nsize() -> usize = embed(\"@assets/x.bin\").len\n")
+    emr_put(parent, "geo/data/x.bin", "geo's")
+    emr_put(parent, "app/sysl.hocon", s"package { name = \"app\", version = \"0.1.0\" }\n" +
+                                      s"dependencies { geo { path = \"../geo\" } }\n$app_roots")
+    emr_put(parent, "app/assets/x.bin", "the app's own")
+    emr_put(parent, "app/main.sysl", "println(geom.size(), embed(\"@assets/x.bin\").len)\n")
+    (parent, s"$parent/app")
+end emr_pair
+
+@test("emr: a dependency's '@name' is its own manifest's root, whatever the app or the command line names")
+emr_dependency_reads_its_own()
+    if !pkc_ready() then return
+
+    val (parent, app) = emr_pair("embed_roots { assets = \"data\" }\n", "embed_roots { assets = \"assets\" }\n")
+    val out = emr_output([("x.bin", "the flag's")])
+
+    assert_eq(pkc_ran(app), "5 13\n")
+    assert_eq(pkc_ran(app, ["--embed-root", s"assets=$out"]), "5 10\n", "the flag reaches the app's files alone")
+    emr_drop([parent, out])
+
+@test("emr: a dependency's undeclared root is refused, and the command line cannot supply it")
+emr_dependency_undeclared()
+    if !pkc_ready() then return
+
+    val (parent, app) = emr_pair("", "embed_roots { assets = \"assets\" }\n")
+    val said = pkc_ran(app, ["--embed-root", s"assets=$parent/app/assets"])
+
+    assert(said.contains("there is no embed root '@assets' in this package — its sysl.hocon declares the " +
+                         "roots its files read"), said)
+    assert(said.contains("'--embed-root' reaches only the project being built"), said)
+    emr_drop([parent])
+
+// -- the key a replayed build is asked by -----------------------------------------------------------
+
+private emr_key(root: string) -> string =
+    run_cache_key_of("run", root, host_target(), DefaultOptimization, None).unwrap_or("<no key>")
+
+@test("emr: the run cache's key follows a root's file, and where the root points")
+emr_replay_key()
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"out\" }\n",
+                                     "out/init.elf", "one",
+                                     "main.sysl", "println(embed(\"@programs/init.elf\").len)\n"])
+    val other = emr_output([("init.elf", "one")])
+    val first = emr_key(root)
+
+    assert_eq(emr_key(root), first, "nothing changed")
+
+    emr_put(root, "out/init.elf", "two")
+    val edited = emr_key(root)
+
+    assert(edited != first, "the root's file was rebuilt")
+
+    // The same bytes at another directory are another input: the key holds where the root resolved.
+    emr_put(root, "out/init.elf", "one")
+    assert_eq(emr_key(root), first, "back to the first bytes")
+    took_search_flag(["--embed-root", s"programs=$other"], 0)
+
+    val flagged = emr_key(root)
+
+    reset_search_paths()
+    assert(flagged != first, "a root pointed elsewhere")
+    assert_eq(emr_key(root), first, "the flag gone")
+    emr_drop([root, other])
+
+@test("emr: the text-read inputs resolve @name as the analyzer does, and key a root that answers nothing")
+emr_inputs()
+    val root = pkc_tree("sysl-emr", ["sysl.hocon", "embed_roots { programs = \"out\" }\n",
+                                     "out/a.bin", "a", "out/d/b.bin", "b"])
+    val place = EmbedPlace(manifest_file(root), true)
+    val text = "val a = embed(\"@programs/a.bin\")\nval d = embed_dir(\"@programs/d\")\n" +
+               "val n = embed(\"@nowhere/x.bin\")\nval up = embed(\"@programs/../a.bin\")\n"
+    val got = embedded_inputs(s"$root/main.sysl", text.bytes, place)
+
+    assert_eq(got.len(), 4)
+    assert_eq(got[0].0, s"embed:${absolute_path(root)}/out/a.bin")
+    assert(got[0].1 != "absent")
+    assert_eq(got[1].0, s"embed_dir:${absolute_path(root)}/out/d:")
+    assert_eq(got[2], ("embed:unresolved:@nowhere/x.bin", "absent"))
+    assert_eq(got[3], ("embed:unresolved:@programs/../a.bin", "absent"))
+
+    // A dependency's file is not reached by the command line.
+    took_search_flag(["--embed-root", "nowhere=/tmp"], 0)
+    assert_eq(embedded_inputs(s"$root/main.sysl", "embed(\"@nowhere/x\")".bytes, EmbedPlace("", false))[0].0,
+              "embed:unresolved:@nowhere/x")
+    assert_eq(embedded_inputs(s"$root/main.sysl", "embed(\"@nowhere/x\")".bytes, EmbedPlace("", true))[0].0,
+              s"embed:${absolute_path("/tmp")}/x")
+    reset_search_paths()
+    emr_drop([root])
+
+// -- the manifest block and the flag, held to their shapes -------------------------------------------
+
+private emr_manifest_said(text: string) -> string = read_manifest(text) match
+    Ok(m) ->
+        var out = ""
+
+        for item in m.embed_roots
+            out = out + s"${item.0}=${item.1};"
+
+        out
+    Err(why) -> why
+
+@test("emr: the embed_roots block reads names and paths in order, and refuses what is not one")
+emr_manifest_block()
+    assert_eq(emr_manifest_said("embed_roots { programs = \"out/p\", fonts = \"/abs/f\" }"),
+              "programs=out/p;fonts=/abs/f;")
+    assert_eq(emr_manifest_said(""), "")
+    assert(emr_manifest_said("embed_roots = \"out\"").contains("'embed_roots' is a block naming each root"))
+    assert(emr_manifest_said("embed_roots { \"1st\" = \"out\" }").contains("'embed_roots' names '1st'"))
+    assert(emr_manifest_said("embed_roots { p = [\"a\"] }").contains("'embed_roots.p' is not a path"))
+    assert(emr_manifest_said("embed_roots { p = \"\" }").contains("'embed_roots.p' is empty"))
+
+    // Known, so no warning that it is not understood.
+    read_manifest("embed_roots { p = \"out\" }") match
+        Ok(m) -> assert_eq(m.warnings.len(), 0)
+        Err(why) -> panic(why)
+
+@test("emr: --embed-root is refused unless it is <name>=<dir>, once per root, before the program's own arguments")
+emr_flag_shape()
+    assert_eq(embed_root_flag_refusal(["build", ".", "--embed-root", "p=out", "--embed-root", "q=o2"]).unwrap_or(""), "")
+    assert(embed_root_flag_refusal(["--embed-root", "out"]).unwrap_or("").contains("is written '--embed-root <name>=<dir>'"))
+    assert(embed_root_flag_refusal(["--embed-root", "p="]).is_some(), "no directory")
+    assert(embed_root_flag_refusal(["--embed-root", "=out"]).is_some(), "no name")
+    assert(embed_root_flag_refusal(["--embed-root", "a/b=out"]).is_some(), "a path is not a name")
+    assert_eq(embed_root_flag_refusal(["--embed-root", "p=a", "--embed-root", "p=b"]).unwrap_or(""),
+              "'--embed-root' names the root 'p' twice — a root is one directory, so give it once")
+    assert_eq(embed_root_flag_refusal(["run", ".", "--", "--embed-root", "junk"]).unwrap_or(""), "",
+              "a program's own argument")
+
+    val said = pkc_cli(["sysl", "build", "/does/not/exist", "--embed-root", "junk"])
+
+    assert(said.0 != 0)
+    assert(said.1.contains("'--embed-root junk' is not a root"), said.1)

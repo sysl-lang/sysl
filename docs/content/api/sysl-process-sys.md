@@ -8,9 +8,26 @@ module: sysl.process.sys
 
 ## Index
 
-[`ended_exited`](#ended_exited) [`ended_signalled`](#ended_signalled) [`ended_timed_out`](#ended_timed_out) [`group_inherit`](#group_inherit) [`group_new`](#group_new) [`id_group`](#id_group) [`id_process`](#id_process) [`id_real_group`](#id_real_group) [`id_real_user`](#id_real_user) [`id_user`](#id_user) [`list_group`](#list_group) [`list_children`](#list_children) [`Text`](#text) [`Usage`](#usage)
+[`changed_continued`](#changed_continued) [`changed_stopped`](#changed_stopped) [`ended_exited`](#ended_exited) [`ended_signalled`](#ended_signalled) [`ended_timed_out`](#ended_timed_out) [`group_inherit`](#group_inherit) [`group_new`](#group_new) [`id_group`](#id_group) [`id_process`](#id_process) [`id_real_group`](#id_real_group) [`id_real_user`](#id_real_user) [`id_user`](#id_user) [`list_group`](#list_group) [`list_children`](#list_children) [`Text`](#text) [`Usage`](#usage)
 
 ## Constants
+
+### `changed_continued`
+
+```sysl
+const changed_continued: int = 4
+```
+
+What `wait_change` writes into `how` for a stopped child a `SIGCONT` set going again: `value` is
+zero.
+
+### `changed_stopped`
+
+```sysl
+const changed_stopped: int = 3
+```
+
+What `wait_change` writes into `how` for a child a signal stopped: `value` is the signal's number.
 
 ### `ended_exited`
 

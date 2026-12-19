@@ -215,7 +215,7 @@ slower and no clearer.
 ### `from_cstring`
 
 ```sysl
-from_cstring(p: *u8) -> Result[string, Utf8Error]
+from_cstring(p: *const u8) -> Result[string, Utf8Error]
 ```
 
 A `string` copied out of the NUL-terminated bytes a C function handed back -- the other direction
@@ -234,6 +234,9 @@ line.
 Fallible for the same reason `from_utf8` is, and it goes through it rather than around it: nothing
 about a `char *` promises well-formed UTF-8, and a C library reporting in a non-UTF-8 locale is
 the ordinary case rather than a corrupt one.
+
+**It takes a `*const u8`**, since it only reads: the `const char *` a C function returns, as
+`sysl import-c` writes it, is passed as it is, and a `*u8` converts to it.
 
 ### `from_utf8`
 

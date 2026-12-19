@@ -8,7 +8,7 @@ module: sysl.tty.sys
 
 ## Index
 
-[`Mode`](#mode)
+[`Mode`](#mode) [`SavedMode`](#savedmode)
 
 ## Types
 
@@ -36,3 +36,19 @@ POSIX flag that does it.
 - `crlf` -- a `\n` written goes out as `\r\n` (`ONLCR`), which only means something with `output`.
 - `min` and `time` -- with `canonical` off, how many bytes a read waits for and how many tenths of
   a second it waits (`VMIN`, `VTIME`).
+
+### `SavedMode`
+
+```sysl
+struct SavedMode
+    words: [16]u64
+```
+
+A terminal's **whole** mode, every setting it has, held as the platform holds it -- for putting
+back exactly, not for reading.
+
+**It is storage, and what is in it is the answerer's**: a hosted POSIX one copies its `struct
+termios` into `words` and back, and a freestanding one keeps whatever its console needs. 128 bytes
+hold the `struct termios` of every platform this library builds for (72 on Darwin, 60 on Linux),
+which the C answering it checks when it is compiled; what an answerer does not use stays zero, so two
+saves of one mode are equal.

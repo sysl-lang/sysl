@@ -43,6 +43,10 @@ private var sp_defines: Buf[string] = buf()
 // reaches the C compiler exactly as a bare one does, which is why both lists carry it.
 private var sp_named: Buf[(string, string)] = buf()
 
+// Every `--embed-root <name>=<dir>`: the root's name and its directory, made absolute against where
+// the command was run, since that is what a path typed on a command line is read against.
+private var sp_embed_roots: Buf[(string, string)] = buf()
+
 // What a run that was given no flags looks for, which is what every command starts from.
 //
 // **Called by the CLI before each command's flags are read**, so that one process running two
@@ -52,6 +56,7 @@ reset_search_paths()
     sp_link = buf()
     sp_defines = buf()
     sp_named = buf()
+    sp_embed_roots = buf()
     sp_libs = buf()
     sp_std_from_source = false
     sp_lend_from_source = false
@@ -501,6 +506,52 @@ end add_include_path
 // One `--link-path`.
 add_link_path(dir: string) = sp_link.push(dir)
 
+// The directory the command line gave the embed root `name`, absolute, where it gave one.
+embed_root_flag(name: string) -> Option[string]
+    for item in sp_embed_roots
+        if item.0 == name then return Some(item.1)
+
+    None
+end embed_root_flag
+
+// Why an `--embed-root` on this command line is refused, where one is: its operand is not
+// `<name>=<dir>` with a root's name and a directory, or it names a root a second time. Asked before
+// any command reads its flags, so every command says it in the same words.
+embed_root_flag_refusal(args: []const string) -> Option[string]
+    var seen: Buf[string] = buf()
+    var i: usize = 0
+
+    while i + 1 < args.len
+        // A program's own arguments, after `--`, are its own.
+        if args[i] == "--" then break
+
+        if args[i] != "--embed-root"
+            i += 1
+            continue
+        end if
+
+        val operand = args[i + 1]
+        val shape = s"'--embed-root $operand' is not a root — it is written '--embed-root <name>=<dir>', " +
+            "as in '--embed-root programs=out/programs', and 'embed(\"@programs/init.elf\")' reads from it"
+
+        val at = operand.index_of("=") match
+            Some(n) -> n
+            None -> return Some(shape)
+
+        val name = operand[0..<at]
+
+        if !header_name(name) || at + 1 >= operand.len then return Some(shape)
+
+        if holds_string(seen, name)
+            return Some(s"'--embed-root' names the root '$name' twice — a root is one directory, so " +
+                "give it once")
+
+        seen.push(name)
+        i += 2
+
+    None
+end embed_root_flag_refusal
+
 // One `-D`/`--define`, as written.
 add_define(macro: string) = sp_defines.push(macro)
 
@@ -522,6 +573,20 @@ took_search_flag(args: []const string, i: usize) -> int
         else if arg == "--link-path" then add_link_path(args[i + 1])
         else if arg == "--lib" then add_lib_root(args[i + 1])
         else add_define(args[i + 1])
+
+        return 2
+    end if
+
+    // A root an `embed("@name/…")` of the project's own reads from, over its manifest's. The operand
+    // was held to its shape before the command ran (`embed_root_flag_refusal`).
+    if arg == "--embed-root"
+        if i + 1 >= args.len then return 0
+
+        val operand = args[i + 1]
+
+        operand.index_of("=") match
+            Some(at) -> sp_embed_roots.push((operand[0..<at], absolute_path(operand[at + 1..])))
+            None -> return 0
 
         return 2
     end if

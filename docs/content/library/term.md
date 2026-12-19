@@ -288,6 +288,45 @@ else
 no terminal: nothing to hide
 ```
 
+### Saving a whole mode and putting it back
+
+**A job-control shell keeps a terminal mode per job.** An editor or a pager stopped by Ctrl-Z leaves
+the terminal in whatever mode it set, and the shell has to put its own back before it prompts, then
+the job's back when `fg` brings it in again — every setting, not the few `Mode` names, since a
+program may have changed any of them. `save_mode() -> Option[SavedMode]` copies the terminal's whole
+mode out, and `restore_mode(saved: SavedMode) -> bool` puts it back:
+
+| call | what it does |
+|---|---|
+| `save_mode()` | the whole mode of the terminal on standard input, or `None` where there is none |
+| `restore_mode(saved)` | that mode put back, every setting of it, **at once**; whether it worked |
+
+`SavedMode` is storage the size of every platform's mode (a `struct termios`, on a host), and what is
+in it is the platform's: it is for putting back, and two saves of one mode compare equal. **The
+restore takes effect at once** rather than after the output already written has drained, which a slow
+reader of the terminal could make a shell wait behind. It touches nothing `raw`, `hidden` and `cooked`
+keep, so a `cooked` after it still puts back what the first `raw` or `hidden` found. Made from a
+background process group, a change of mode stops the program with `SIGTTOU` unless it ignores that
+signal, as a shell does (`sysl.signal.ignore(TTOU)`).
+
+```sysl
+import sysl.tty
+
+tty.save_mode() match
+    Some(saved) ->
+        tty.raw()
+        println("put back:", tty.restore_mode(saved))
+    None -> println("no terminal: nothing to save")
+```
+
+```output
+no terminal: nothing to save
+```
+
+A freestanding program answers two more hooks to have it: `sysl_tty_save(fd, into: *SavedMode) ->
+int` and `sysl_tty_restore(fd, from: *SavedMode) -> int`, each zero or the failure's code negated,
+keeping in the record's sixteen words whatever its console needs.
+
 ## Reading keys — `sysl.term.keys`
 
 A terminal in raw mode sends one byte for an ordinary key and a short **escape sequence** for the

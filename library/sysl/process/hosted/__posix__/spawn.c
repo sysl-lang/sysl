@@ -1051,6 +1051,43 @@ int sysl_proc_posix_poll(int pid, int *ended, int *code, int *sig, long long *us
     return 0;
 }
 
+/* Waits for a change in `pid`, read as `waitpid` reads it: a child, `-pgid` any child in that group,
+ * `-1` any child. `block` 0 asks without waiting; `stops` 1 also reports a child stopped or set going
+ * again. `*changed` is the pid that changed, or 0 when `block` is 0 and none has; `*kind` is 0 for an
+ * exit (code in `*value`), 1 for a signal that ended it, 2 for a stop (the signal in `*value`) and 3
+ * for a continue. `EINTR` is retried: a signal arriving during the wait is not the child's doing.
+ * Answers zero or an `errno`.
+ */
+int sysl_proc_posix_wait_change(int pid, int block, int stops, int *changed, int *kind, int *value) {
+    int options = (block ? 0 : WNOHANG) | (stops ? WUNTRACED | WCONTINUED : 0);
+    int status = 0;
+    pid_t got;
+
+    do got = waitpid((pid_t) pid, &status, options); while (got < 0 && errno == EINTR);
+
+    if (got < 0) return errno;
+
+    *changed = (int) got;
+    *kind = 0;
+    *value = 0;
+
+    if (got == 0) return 0;
+
+    if (WIFSTOPPED(status)) {
+        *kind = 2;
+        *value = WSTOPSIG(status);
+    } else if (WIFCONTINUED(status)) {
+        *kind = 3;
+    } else if (WIFSIGNALED(status)) {
+        *kind = 1;
+        *value = WTERMSIG(status);
+    } else {
+        *value = WEXITSTATUS(status);
+    }
+
+    return 0;
+}
+
 /* A pipe whose two descriptors close when a program is started, answering zero or an `errno`.
  *
  * Close-on-exec is the whole of what makes a pipeline end: a child is started with every descriptor

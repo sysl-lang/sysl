@@ -1181,7 +1181,10 @@ unnamed record type (`union { … } v;`) gets a type of its own named for both (
 `name: uW in T`; `__attribute__((packed))` is `@packed` and `__attribute__((aligned(16)))` is
 `@align(16)`. A union member sysl cannot express (a `long double`, a record withheld here) is kept as
 its bytes, `_ld: [SIZEOF_ALT_LD]u8`, with the union's boundary said by `@align(ALIGNOF_ALT)`. A plain
-`char` is `i8` as a value and `u8` behind a pointer.
+`char` is `i8` as a value and `u8` behind a pointer. **A `const` target is a `*const`**: `const char *`
+is `*const u8`, `const char *const *` is `*const *const u8` and `char *const *` is `*const *u8` — at a
+parameter, a field, a result and inside a callback's signature — while a `const` on the pointer
+itself (`char *const p`) leaves it a `*u8`.
 
 **`--follow <header>`** brings across the records and enums another header declares where this header
 uses them — `struct timespec` passed to a function by value, say, laid out with the same checks as its
@@ -1530,6 +1533,7 @@ grammars.
 | `--include-path <dir>` | where to look for a header the C beside a module includes; may be given more than once |
 | `--include-path <name>=<dir>` | the same, and it answers the header requirement a package declared under that name |
 | `-D NAME` or `-D NAME=value` | a macro the C beside a module is compiled with; may be given more than once |
+| `--embed-root <name>=<dir>` | the directory [`embed("@name/…")`](/reference/arrays/#a-file-another-build-made-named-roots) reads from in the project's own files, replacing the manifest's [`embed_roots`](/reference/packages/#embed-roots) entry of that name; the directory is read from where the command runs; one flag per root |
 | `-O <level>` | the optimization level handed to clang; `-Os` also marks every function `optsize` and `-Oz` marks it `optsize minsize`, as clang does for C, so the optimizer keeps fixed-count loops rolled |
 | `--debug`, `--release` | the [build mode](#debug-and-release): whether integer overflow of a plain operator stops the program or wraps |
 | `--lto <mode>` | optimize across every object at the link: `thin` or `full` |
@@ -1760,6 +1764,23 @@ A **package** whose C includes headers it does not carry can declare them, which
 failure above into a clear message. Written as `--include-path <name>=<dir>`, the flag satisfies a
 requirement the package declared, and a build missing one is refused by name before clang runs. See
 [packages](/reference/packages/#headers-a-package-needs-and-does-not-carry).
+
+### `--embed-root` names where another build's output is
+
+A program can embed a file that another build made, such as a kernel's user programs. Where that
+file lands is up to the build script, so the source names a root, `embed("@programs/init.elf")`, and
+the script says where the root is:
+
+```text
+sysl build programs/init -o "$OUT/programs/init.elf"
+sysl build kernel --embed-root programs="$OUT/programs"
+```
+
+The flag replaces a root of the same name in the project's `embed_roots` block, and it reaches only
+the project being built. A dependency reads its own manifest's roots. An operand that is not
+`<name>=<dir>`, or a root named twice, is refused before anything is built. Every cache that replays
+the build keys each embedded file by the directory its root resolved to, so pointing a root
+somewhere else gives a different program.
 
 ### `--lib` takes a source tree
 

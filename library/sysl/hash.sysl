@@ -4,6 +4,11 @@ module sysl
  *
  * A `u64` rather than a `usize`, so a hash means the same thing on every target and a table moved
  * between two of them does not resize because the word did.
+ *
+ * **A `Hash` owes distinct values for distinct keys, and nothing about which bits differ**: `Map`
+ * mixes whatever it is given before indexing (a fold and Fibonacci hashing's multiply), so a field
+ * returned as it is (`u64(self.id)`) spreads over a table as well as a mixed one. Two keys that are
+ * not `==` but hash alike share a probe run; that, not the shape of the bits, is the cost to avoid.
  */
 trait Hash
     hash(self) -> u64
@@ -52,26 +57,21 @@ trait Hash
  * there is no lowered `int.hash` to call; what it has is one of these, chosen by type, and naming
  * them is what lets a `Hash` written for a struct mix its own fields.
  *
- * This is a **folded multiply**: the value, xored with a constant so that zero does not hash to
- * zero, is multiplied by the golden-ratio constant into all 128 bits of the product, and the two
- * halves are xored together. It is what turns a counter into something a table can bucket on, since
- * consecutive integers are the input a hash table actually meets and the identity hash is what makes
- * them collide in a row. The low half carries the low input bits and the high half every input bit,
- * so the low bits a table masks with depend on the whole key -- keys that differ only in their top
- * bits spread as well as a counter does.
- *
- * It is one multiply (two instructions on a 64-bit machine, which run side by side) where a
- * finalizer chain is two multiplies in series, and the hash is on the path of every lookup.
+ * **It is the value xored with a constant, and nothing more**, so that zero does not hash to zero
+ * and a fold of several hashes (`derives Hash`, a tuple) does not cancel a zero field. The mixing a
+ * table needs is the table's own: `Map` folds the hash and multiplies it by the golden ratio before
+ * taking its slot from the top bits, whatever `Hash` produced it. Doing it there rather than here is
+ * what keeps the integer path to one multiply in all -- a multiply here and another in the table
+ * would place a dense run of keys at random, where one multiply spaces them a slot apart -- and what
+ * lets a hand-written `Hash` return a raw id.
  *
  * **It is not seeded**, and neither is anything else here: the same key hashes to the same number in
  * every run and on every machine. A table fed keys chosen by an adversary can be made to collide;
  * one that must stand up to that wraps its key in a type whose `Hash` mixes in a secret.
  */
-hash_u64(v: u64) -> u64
-    val m = u128(v ^ 0x243f6a8885a308d3) * 0x9e3779b97f4a7c15
-    u64.wrap(m) ^ u64(m >> 64)
+hash_u64(v: u64) -> u64 = v ^ 0x243f6a8885a308d3
 
-/** Past 64 bits the two halves are mixed separately and combined, because the mixer above is
+/** Past 64 bits the two halves are hashed separately and combined, because the mixer above is
  * defined on a word and a wider integer has no single one.
  */
 hash_u128(v: u128) -> u64
@@ -91,7 +91,9 @@ hash_u128(v: u128) -> u64
 hash_bool(b: bool) -> u64 = hash_u64(if b then 1 else 0)
 
 /** FNV-1a over the bytes, which is what a string is: a validated `[]u8`, so there is nothing to
- * decode and every byte counts once.
+ * decode and every byte counts once. It is not finished by a mixer: FNV's multiply carries a
+ * difference in the last byte only a few bits up, but the table's own fold and multiply reach its top
+ * bits from every bit.
  */
 hash_str(s: string) -> u64
     var h = 0xcbf29ce484222325u64

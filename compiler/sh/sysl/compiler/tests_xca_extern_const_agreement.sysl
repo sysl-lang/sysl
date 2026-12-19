@@ -1,0 +1,174 @@
+module sh.sysl.compiler
+@tests
+
+// **The standard library's own `extern`s of a C library symbol say what C's header says**, pointee
+// `const` included, because an `@export` of the symbol is held to every one of them.
+//
+// A board's C library written in sysl (cstd is one) exports `getenv`, `unlink`, `mkdir` and the rest
+// at C's own signatures, and `sysl build-c` for a bare target compiles the standard library from
+// source into the same compilation. Had a library declaration read `path: *u8` where C has
+// `const char *`, that export would be refused — and where two library declarations of one symbol
+// disagreed, as `getenv`'s once did, no export could have satisfied both.
+
+// An archive for a bare Cortex-M machine, holding `program` as its one file.
+private xca_build(program: string) -> (int, string) = xca_build_for(program, true)
+
+// The same archive, for a bare Cortex-M machine or for the host.
+private xca_build_for(program: string, bare: bool) -> (int, string)
+    val root = lbr_tree(lbr_two("main.sysl", program, "sysl.hocon",
+                                "package { name = \"xca\", version = \"0.0.1\" }\n"))
+    val archive = s"$root/xca.a"
+    val said = if bare then lbr_cli(["sysl", "build-c", "--target", "thumb-freestanding", "-o", archive, root])
+    else lbr_cli(["sysl", "build-c", "-o", archive, root])
+
+    lbr_drop([root])
+    said
+end xca_build_for
+
+// The opening every refusal of this kind shares, for the export `name` and the extern `ext`.
+private xca_lead(name: string, symbol: string, ext: string) -> string =
+    s"the exported '$name' defines '$symbol', which the 'extern' '$ext' declares — so every call " +
+    "through that declaration reaches this definition, and the linker joins the two by name alone. " +
+    "They have to agree: "
+
+@test("a C library exporting getenv, unlink, mkdir, chdir and rmdir at C's const signatures builds")
+xca_c_const_signatures_build()
+    if !lbr_ready() then return
+
+    val said = xca_build(raw"""
+        @export("getenv")
+        c_getenv(name: *const u8) -> *u8 = null
+
+        @export("unlink")
+        c_unlink(path: *const u8) -> int = -1
+
+        @export("mkdir")
+        c_mkdir(path: *const u8, mode: u32) -> int = -1
+
+        @export("chdir")
+        c_chdir(path: *const u8) -> int = -1
+
+        @export("rmdir")
+        c_rmdir(path: *const u8) -> int = -1
+        """)
+
+    assert_eq(said.0, 0, said.1)
+end xca_c_const_signatures_build
+
+@test("the rest of the file-system calls the library declares build at C's const signatures too")
+xca_the_other_path_calls_build()
+    if !lbr_ready() then return
+
+    val said = xca_build(raw"""
+        @export("rename")
+        c_rename(from: *const u8, to: *const u8) -> int = -1
+
+        @export("access")
+        c_access(path: *const u8, how: int) -> int = -1
+
+        @export("symlink")
+        c_symlink(target: *const u8, link: *const u8) -> int = -1
+
+        @export("link")
+        c_link(existing: *const u8, fresh: *const u8) -> int = -1
+
+        @export("readlink")
+        c_readlink(path: *const u8, into: *u8, room: usize) -> isize = -1
+
+        @export("opendir")
+        c_opendir(path: *const u8) -> *u8 = null
+        """)
+
+    assert_eq(said.0, 0, said.1)
+end xca_the_other_path_calls_build
+
+@test("an export answering a read-only path as a writable '*u8' is refused, naming the library's extern")
+xca_a_writable_path_is_refused()
+    if !lbr_ready() then return
+
+    val said = xca_build(raw"""
+        @export("rename")
+        c_rename(from: *u8, to: *const u8) -> int = -1
+        """)
+
+    assert(said.0 != 0, "built with rename's source path answered as writable")
+    assert(said.1.contains(xca_lead("c_rename", "rename", "sysl.fs.hosted.c_rename") +
+        "its parameter 1, 'from', is *byte, where 'sysl.fs.hosted.c_rename' declares 'from: *const byte'"),
+        said.1)
+end xca_a_writable_path_is_refused
+
+// `sysl.env.hosted`'s declaration is compiled only for a hosted target, so that is where the export
+// meets it; a bare target has no library declaration of `getenv` left to disagree with.
+@test("getenv has one library declaration: a writable name is refused against it, and only it")
+xca_getenv_has_one_declaration()
+    if !lbr_ready() then return
+
+    val said = xca_build_for(raw"""
+        @export("getenv")
+        c_getenv(name: *u8) -> *u8 = null
+        """, false)
+
+    assert(said.0 != 0, "built with getenv's name answered as writable")
+    assert(said.1.contains(xca_lead("c_getenv", "getenv", "sysl.env.hosted.c_getenv") +
+        "its parameter 1, 'name', is *byte, where 'sysl.env.hosted.c_getenv' declares 'name: *const byte'"),
+        said.1)
+    assert(!said.1.contains("sysl.posix.tty"), said.1)
+
+    // And C's own signature agrees with it there.
+    val c_const = xca_build_for(raw"""
+        @export("getenv")
+        c_getenv(name: *const u8) -> *u8 = null
+        """, false)
+
+    assert_eq(c_const.0, 0, c_const.1)
+end xca_getenv_has_one_declaration
+
+// The network hooks are sysl-to-sysl, and the three that only read an address take it `*const`.
+@test("the network hooks that only read an address build answered with '*const Endpoint'")
+xca_net_hooks_take_a_const_endpoint()
+    if !lbr_ready() then return
+
+    val said = xca_build(raw"""
+        import sysl.net.sys.Endpoint
+
+        @export("sysl_net_connect")
+        k_connect(fd: int, to: *const Endpoint) -> int = 0
+
+        @export("sysl_net_bind")
+        k_bind(fd: int, at: *const Endpoint) -> int = 0
+
+        @export("sysl_net_send_to")
+        k_send_to(fd: int, from: *const u8, len: usize, to: *const Endpoint) -> isize = isize(len)
+        """)
+
+    assert_eq(said.0, 0, said.1)
+end xca_net_hooks_take_a_const_endpoint
+
+@test("a network hook answered with the old writable '*Endpoint' is refused, naming its extern")
+xca_net_hooks_with_a_writable_endpoint_are_refused()
+    if !lbr_ready() then return
+
+    val said = xca_build(raw"""
+        import sysl.net.sys.Endpoint
+
+        @export("sysl_net_connect")
+        k_connect(fd: int, to: *Endpoint) -> int = 0
+
+        @export("sysl_net_bind")
+        k_bind(fd: int, at: *Endpoint) -> int = 0
+
+        @export("sysl_net_send_to")
+        k_send_to(fd: int, from: *const u8, len: usize, to: *Endpoint) -> isize = isize(len)
+        """)
+
+    assert(said.0 != 0, "built with the network hooks' addresses answered as writable")
+    assert(said.1.contains(xca_lead("k_connect", "sysl_net_connect", "sysl.net.sys.connect") +
+        "its parameter 2, 'to', is *Endpoint, where 'sysl.net.sys.connect' declares 'to: *const Endpoint'"),
+        said.1)
+    assert(said.1.contains(xca_lead("k_bind", "sysl_net_bind", "sysl.net.sys.bind") +
+        "its parameter 2, 'at', is *Endpoint, where 'sysl.net.sys.bind' declares 'at: *const Endpoint'"),
+        said.1)
+    assert(said.1.contains(xca_lead("k_send_to", "sysl_net_send_to", "sysl.net.sys.send_to") +
+        "its parameter 4, 'to', is *Endpoint, where 'sysl.net.sys.send_to' declares 'to: *const Endpoint'"),
+        said.1)
+end xca_net_hooks_with_a_writable_endpoint_are_refused

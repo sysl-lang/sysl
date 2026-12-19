@@ -14,7 +14,9 @@ import sysl.process.sys as psys
 // or a Ctrl-C typed as the job starts goes to the shell. `foreground = true` on `spawn` and the rest
 // does it in the child before its program runs and in this program straight after, which is the
 // window a shell that called `tcsetpgrp` itself after starting the job would leave open. When the job
-// ends or stops, the shell takes the terminal back with `set_foreground_group(process_group())`.
+// ends or stops, the shell takes the terminal back with `set_foreground_group(process_group())`, and
+// `wait_change` is how it learns which: it reports a job that stopped or went on as well as one that
+// ended.
 
 /** Which process group a child is started in.
  *
@@ -117,3 +119,118 @@ set_foreground_group(pgid: int) -> Result[unit, IoError]
     val e = psys.tcsetpgrp(i64(pgid))
 
     if e != 0 then Err(from_status(e)) else Ok(())
+
+/** Which children `wait_change` waits for.
+ *
+ * `Pid` is the one child of that number; `InGroup` is any child of this program in process group
+ * `pgid` -- a job, every stage of a pipeline included; `Any` is any child at all.
+ */
+enum Children
+    Pid(pid: int)
+    InGroup(pgid: int)
+    Any
+
+/** How a child changed, as `wait_change` reports it.
+ *
+ * **`Ended` is the only one that reaps**: the child is gone, and `status` says how, as `Spawned.wait`
+ * would have. `Stopped` is a child a signal stopped -- Ctrl-Z's `SIGTSTP` (18 on Darwin, 20 on Linux),
+ * `SIGSTOP`, or `SIGTTIN`/`SIGTTOU` for a background job that touched the terminal -- with that signal's
+ * number; `Continued` is a stopped child a `SIGCONT` set going again. Both leave it this program's
+ * child, to be waited for again.
+ */
+enum Change
+    Ended(status: Status)
+    Stopped(signal: int)
+    Continued
+
+impl Eq for Change
+    eq(self, other: Change) -> bool = self match
+        Ended(a) -> other match
+            Ended(b) -> a == b
+            _ -> false
+        Stopped(a) -> other match
+            Stopped(b) -> a == b
+            _ -> false
+        Continued -> other match
+            Continued -> true
+            _ -> false
+end Eq
+
+/** `Ended` shows as its `Status` does; the other two say what happened, `stopped by signal 19`. */
+impl Display for Change
+    display(self, out: *Writer, fmt: FormatSpec)
+        val s = self match
+            Ended(st) -> s"$st"
+            Stopped(n) -> f"stopped by signal $n%d"
+            Continued -> "continued"
+
+        display_str(s, out, fmt)
+end Display
+
+/** The number `waitpid` is handed for `of`, or the refusal of one that names nothing: a pid or a
+ * group number is above zero, and group 1 is refused too, `-1` being POSIX's "any child".
+ */
+private waited(of: Children) -> Result[i64, IoError]
+    of match
+        Pid(p) -> if p > 0 then Ok(i64(p)) else Err(IoError.Other(no_group))
+        InGroup(g) -> if g > 1 then Ok(-i64(g)) else Err(IoError.Other(no_group))
+        Any -> Ok(-1)
+
+/** What a change hook answered, read: the pid that changed and how, or `None` for zero. */
+private change_told(e: i64, how: int, value: int) -> Result[Option[(int, Change)], IoError]
+    if e < 0 then return Err(from_status(int(e)))
+    if e == 0 then return Ok(None)
+
+    val change = if how == psys.changed_stopped then Change.Stopped(value)
+    elif how == psys.changed_continued then Change.Continued
+    elif how == psys.ended_signalled then Change.Ended(Status.Signalled(value))
+    else Change.Ended(Status.Exited(value))
+
+    Ok(Some((int(e), change)))
+end change_told
+
+/** Waits until a child in `of` changes, and answers which one -- its pid -- and how.
+ *
+ * **This is the wait a job-control shell is built on.** With `stops`, the default, a job stopped by
+ * Ctrl-Z comes back as `Stopped` and the shell takes the terminal back and prompts again; a `fg` or
+ * `bg` sends it `SIGCONT` and it comes back as `Continued`; and only `Ended` reaps it. `InGroup` waits
+ * for whichever stage of a job changes first, so a shell waits for a pipeline by its group until every
+ * stage has ended. With `stops` false a stop or a continue is waited past, and the answer is always
+ * `Ended`.
+ *
+ * **A child this reaps must be one nobody holds a handle for**: a `Spawned` or `Child` that is still
+ * held would wait for a pid that is gone, and stop one that may by then be another program's -- so
+ * `detach` a `Spawned` before waiting for it here. A signal arriving during the wait does not end it.
+ * A pid or group with no child of this program in it is `Other(10)` (`ECHILD`); a `Pid` or `InGroup`
+ * of a number that names nothing -- zero or less, or group 1 -- is `Other(22)`.
+ */
+@blocks
+wait_change(of: Children, stops: bool = true) -> Result[(int, Change), IoError]
+    val pid = waited(of)?
+    var how = 0
+    var value = 0
+
+    val e = psys.wait_change(pid, if stops then 1 else 0, &how, &value)
+
+    change_told(e, how, value) match
+        Ok(Some(c)) -> Ok(c)
+        Ok(None) -> Err(IoError.Other(misread))
+        Err(why) -> Err(why)
+end wait_change
+
+/** `wait_change` **without waiting for it**: `Ok(None)` while no child in `of` has changed since it
+ * was last asked, and otherwise the same answer, a child that `Ended` reaped at that moment. The
+ * errors are `wait_change`'s.
+ */
+try_wait_change(of: Children, stops: bool = true) -> Result[Option[(int, Change)], IoError]
+    val pid = waited(of)?
+    var how = 0
+    var value = 0
+
+    val e = psys.poll_change(pid, if stops then 1 else 0, &how, &value)
+
+    change_told(e, how, value)
+end try_wait_change
+
+/** `EIO`: a blocking wait whose hook answered that nothing changed, which a wait cannot. */
+private const misread: int = 5

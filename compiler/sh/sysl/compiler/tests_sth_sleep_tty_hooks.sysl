@@ -11,6 +11,7 @@ import sysl.text.Search
 // `sysl.posix.time` answers it over `nanosleep` on a host. **`sysl.tty` changes a terminal's mode
 // through the hooks of `sysl.tty.sys`** -- `sysl_tty_get` and `sysl_tty_set` over a `Mode` record --
 // which `sysl.tty.hosted` answers over `termios` and a freestanding program answers with `@export`s.
+// `sysl_tty_save` and `sysl_tty_restore` carry a terminal's whole mode, which a shell keeps per job.
 // And **a module requiring `posix` and `libc` together is refused on a machine that is not a POSIX
 // operating system**, whatever its manifest grants: its C is compiled for a POSIX system and nowhere
 // else, so a freestanding build granted `libc = true` used to pass analysis and fail at a board's link
@@ -366,3 +367,54 @@ sth_posix_tty_is_sysl_tty()
     assert(shown.contains("hidden: true false"), shown)
     assert(shown.contains("cooked: true"), shown)
 end sth_posix_tty_is_sysl_tty
+
+// What a job-control shell keeps per job: the terminal's whole mode, settings `Mode` does not name
+// among them. `stty` changes flow control and the interrupt key, which only a whole mode carries, and
+// `stty -a` afterwards, in the same terminal, says whether they came back.
+@test("a whole mode saved is put back exactly, settings Mode does not name included")
+sth_saved_mode_round_trip()
+    val shown = sth_on_tty(raw"""
+        import sysl.tty
+        import sysl.process.run
+
+        val saved = tty.save_mode().unwrap()
+        val _ = run("stty", ["-ixon", "intr", "^X", "-echo"])
+        val changed = tty.save_mode().unwrap()
+
+        println("differs:", changed != saved, tty.mode().unwrap().echo)
+        println("back:", tty.restore_mode(saved))
+        println("same:", tty.save_mode().unwrap() == saved, tty.mode().unwrap().echo)
+        """, "stty -a | tr ' ;' '\\n\\n' | grep -E '^-?ixon$'; stty -a | grep -o 'intr = [^;]*'") match
+        None -> return
+        Some(s) -> s
+
+    assert(shown.contains("differs: true false"), shown)
+    assert(shown.contains("back: true"), shown)
+    assert(shown.contains("same: true true"), shown)
+    assert(shown.contains("intr = ^C"), shown)
+    assert(!shown.contains("-ixon"), shown)
+    assert(shown.contains("ixon"), shown)
+end sth_saved_mode_round_trip
+
+// After a restore that turns line editing back on, a kernel may mark the terminal's own pending-input
+// flag (Darwin's `PENDIN`), so the whole mode afterwards is compared as the settings `Mode` names.
+@test("a mode saved before raw undoes raw when restored, and cooked afterwards leaves it as found")
+sth_saved_mode_survives_raw()
+    val shown = sth_on_tty(raw"""
+        import sysl.tty
+
+        val saved = tty.save_mode().unwrap()
+        val found = tty.mode().unwrap()
+
+        println("raw:", tty.raw(), tty.mode().unwrap().canonical)
+        println("back:", tty.restore_mode(saved), tty.mode().unwrap().canonical)
+        tty.cooked()
+        println("cooked:", tty.mode().unwrap().canonical, tty.mode().unwrap() == found)
+        """, "") match
+        None -> return
+        Some(s) -> s
+
+    assert(shown.contains("raw: true false"), shown)
+    assert(shown.contains("back: true true"), shown)
+    assert(shown.contains("cooked: true true"), shown)
+end sth_saved_mode_survives_raw

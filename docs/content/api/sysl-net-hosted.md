@@ -22,7 +22,7 @@ net_accept(fd: int, peer: *Endpoint) -> int
 ### `net_bind`
 
 ```sysl
-net_bind(fd: int, at: *Endpoint) -> int
+net_bind(fd: int, at: *const Endpoint) -> int
 ```
 
 ### `net_bind_path`
@@ -40,7 +40,7 @@ net_close(fd: int) -> int
 ### `net_connect`
 
 ```sysl
-net_connect(fd: int, to: *Endpoint) -> int
+net_connect(fd: int, to: *const Endpoint) -> int
 ```
 
 ### `net_connect_path`
@@ -106,7 +106,7 @@ net_send_file(fd: int, file: int, offset: i64, count: usize) -> isize
 ### `net_send_to`
 
 ```sysl
-net_send_to(fd: int, from: *const u8, len: usize, to: *Endpoint) -> isize
+net_send_to(fd: int, from: *const u8, len: usize, to: *const Endpoint) -> isize
 ```
 
 ### `net_send_vectored`

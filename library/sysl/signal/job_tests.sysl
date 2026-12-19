@@ -1,0 +1,157 @@
+module sysl.signal
+@requires(posix)
+@tests
+
+import sysl.fs.IoError
+import sysl.process.{Change, Children, Group, Status, spawn, try_wait_change, wait_change}
+
+// Job control: `sysl.process`'s `wait_change` and `try_wait_change` seen through the signals that
+// stop, continue and end a job -- here rather than beside them because `sysl.process` may not depend on
+// this module, which its tests would make it. Asserted against real children: a child that stops itself, is against real children: a child that stops itself, is
+// set going again and then exits, each change observed in turn; a whole group waited for by its
+// number; the non-blocking path answering "nothing yet"; and a wait that a signal interrupts going on.
+// Every child is `detach`ed before it is waited for here, as the docstring asks, so no handle waits for
+// or stops a pid this file reaped. Each test runs in a process of its own, so `Any` sees only the
+// children the test started.
+
+// A child started and let go of, answered by its pid.
+private wc_start(program: string, args: []const string, group: Group = Group.Inherit) -> int =
+    spawn(program, args, group = group).unwrap().detach()
+
+// C's `siginterrupt`: `sysl.signal.watch` installs its handler with `SA_RESTART`, which the kernel
+// honours by restarting `waitpid` itself; turning it off makes the wait see `EINTR`, which is what the
+// library has to retry.
+private extern "siginterrupt" wc_siginterrupt(sig: int, flag: int) -> int
+
+// Asserts a wait answered child `pid` changing as `want`.
+private wc_is(got: (int, Change), pid: int, want: Change)
+    assert_eq(got.0, pid)
+    assert(got.1 == want, s"child $pid: ${got.1}, not $want")
+
+// Asks without waiting until child `pid` changes, and answers how.
+private wc_polled(pid: int, stops: bool) -> Change
+    loop
+        try_wait_change(Children.Pid(pid), stops).unwrap() match
+            Some(got) ->
+                assert_eq(got.0, pid)
+                return got.1
+            None -> ()
+end wc_polled
+
+@test("a child that stops itself, is continued and exits is seen Stopped, Continued, then Ended")
+wc_stop_continue_exit()
+    val child = wc_start("sh", ["-c", "kill -STOP $$; sleep 1; exit 7"])
+
+    wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Stopped(STOP))
+
+    send(i64(child), CONT).unwrap()
+    wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Continued)
+    wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Ended(Status.Exited(7)))
+
+    // Reaped: the pid is no longer this program's child.
+    assert(wait_change(Children.Pid(child)).unwrap_err() == IoError.Other(10), "a reaped child was waited for")
+end wc_stop_continue_exit
+
+@test("a stop sent from outside is reported with its signal, and a kill while stopped ends it Signalled")
+wc_stopped_then_killed()
+    val child = wc_start("sleep", ["30"])
+
+    send(i64(child), STOP).unwrap()
+    wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Stopped(STOP))
+
+    send(i64(child), KILL).unwrap()
+    wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Ended(Status.Signalled(KILL)))
+
+@test("with stops false a stopped child has not changed, and its continue is waited past to its end")
+wc_stops_off_waits_past()
+    val child = wc_start("sh", ["-c", "kill -STOP $$; sleep 0.5; exit 3"])
+
+    assert(wc_polled(child, true) == Change.Stopped(STOP), "the child did not stop")
+    assert(try_wait_change(Children.Pid(child), stops = false).unwrap().is_none(), "a stopped child ended")
+
+    send(i64(child), CONT).unwrap()
+    wc_is(wait_change(Children.Pid(child), stops = false).unwrap(), child, Change.Ended(Status.Exited(3)))
+
+@test("try_wait_change answers None while nothing has changed, and the change once it has")
+wc_try_answers_none()
+    val child = wc_start("sleep", ["30"])
+
+    assert(try_wait_change(Children.Pid(child)).unwrap().is_none(), "a sleeping child changed")
+    assert(try_wait_change(Children.Pid(child), stops = false).unwrap().is_none(), "a sleeping child ended")
+
+    send(i64(child), TERM).unwrap()
+
+    // The signal is delivered on its own time: ask until the change is there.
+    assert(wc_polled(child, true) == Change.Ended(Status.Signalled(TERM)), "the child was not ended by TERM")
+
+@test("a group is waited for by its number: every stage of it, then no child is left in it")
+wc_group_wait()
+    val leader = wc_start("sh", ["-c", "sleep 0.3; exit 3"], Group.New)
+    val stage = wc_start("sh", ["-c", "exit 4"], Group.Join(leader))
+    var seen: [2]int = [0, 0]
+
+    for _ in 0..<2
+        val got = wait_change(Children.InGroup(leader)).unwrap()
+
+        if got.0 == leader
+            assert(got.1 == Change.Ended(Status.Exited(3)), s"the leader ${got.1}")
+            seen[0] += 1
+        else
+            wc_is(got, stage, Change.Ended(Status.Exited(4)))
+            seen[1] += 1
+        end if
+    end for
+
+    assert(seen[0] == 1 && seen[1] == 1, "each stage ended once")
+    assert(wait_change(Children.InGroup(leader)).unwrap_err() == IoError.Other(10), "the group still had a child")
+    assert(try_wait_change(Children.InGroup(leader)).unwrap_err() == IoError.Other(10), "the group still had a child")
+end wc_group_wait
+
+@test("a group's stop is reported for the stage that stopped, and a child outside it is not waited for")
+wc_group_stop_and_outsider()
+    val outsider = wc_start("sh", ["-c", "exit 9"])
+    val leader = wc_start("sleep", ["30"], Group.New)
+
+    send(-i64(leader), STOP).unwrap()
+    wc_is(wait_change(Children.InGroup(leader)).unwrap(), leader, Change.Stopped(STOP))
+
+    send(-i64(leader), KILL).unwrap()
+    wc_is(wait_change(Children.InGroup(leader)).unwrap(), leader, Change.Ended(Status.Signalled(KILL)))
+
+    // The outsider ended long ago and is still there for a wait that asks for any child.
+    wc_is(wait_change(Children.Any).unwrap(), outsider, Change.Ended(Status.Exited(9)))
+    assert(try_wait_change(Children.Any).unwrap_err() == IoError.Other(10), "a child was left")
+end wc_group_stop_and_outsider
+
+@test("a signal arriving during a blocking wait does not end it: the wait goes on to the child's end")
+wc_interrupted_wait_goes_on()
+    val w = watch(USR1).unwrap()
+
+    assert_eq(wc_siginterrupt(USR1, 1), 0)
+
+    val child = wc_start("sh", ["-c", "sleep 0.3; kill -USR1 $PPID; sleep 0.3; kill -USR1 $PPID; sleep 0.3; exit 5"])
+
+    wc_is(wait_change(Children.Pid(child)).unwrap(), child, Change.Ended(Status.Exited(5)))
+    assert(w.take(), "the signal never arrived, so nothing interrupted the wait")
+end wc_interrupted_wait_goes_on
+
+@test("a pid or group that names nothing is refused before anything is waited for")
+wc_refusals()
+    for which in [Children.Pid(0), Children.Pid(-4), Children.InGroup(0), Children.InGroup(1),
+                  Children.InGroup(-2)]
+        assert(wait_change(which).unwrap_err() == IoError.Other(22), "a wait was made")
+        assert(try_wait_change(which).unwrap_err() == IoError.Other(22), "an ask was made")
+
+    // A pid that is no child of this program.
+    assert(wait_change(Children.Pid(1)).unwrap_err() == IoError.Other(10), "init is not this program's child")
+end wc_refusals
+
+@test("a change shows as what happened, an end as its Status shows")
+wc_display()
+    assert_eq(s"${Change.Stopped(STOP)}", s"stopped by signal $STOP")
+    assert_eq(s"${Change.Continued}", "continued")
+    assert_eq(s"${Change.Ended(Status.Exited(0))}", "exited")
+    assert_eq(s"${Change.Ended(Status.Signalled(9))}", "killed by signal 9")
+    assert(Change.Stopped(STOP) != Change.Stopped(CONT), "two stops by different signals are equal")
+    assert(Change.Continued != Change.Ended(Status.Exited(0)), "a continue equals an end")
+end wc_display

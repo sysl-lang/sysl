@@ -413,6 +413,67 @@ jcc_answered_group_hooks_build()
     assert(code == 0, said)
 end jcc_answered_group_hooks_build
 
+// A shell's wait for a job that may stop, blocking and not, for an archive.
+private val jcc_change_program: string = raw"""
+    import sysl.process.{Children, try_wait_change, wait_change}
+
+    @export("job_changed")
+    job_changed() -> int
+        if try_wait_change(Children.InGroup(5)).is_err() then return 1
+
+        wait_change(Children.Pid(7)) match
+            Ok((pid, _)) -> pid
+            Err(_) -> -1
+
+    @export("img_alloc")
+    img_alloc(n: usize, a: usize) -> *u8 = ptr_cast(usize(0x4100_0000))
+
+    @export("img_free")
+    img_free(p: *u8, n: usize, a: usize) = ()
+    """
+
+// The two change hooks, answered as a kernel's `waitpid` with `WUNTRACED` would for a stopped child.
+private val jcc_change_hooks: string = raw"""
+    @export("sysl_proc_wait_change")
+    k_wait_change(pid: i64, stops: int, how: *int, value: *int) -> i64
+        how[0] = 3
+        value[0] = 19
+        pid
+
+    @export("sysl_proc_poll_change")
+    k_poll_change(pid: i64, stops: int, how: *int, value: *int) -> i64 = 0
+    """
+
+@test("a freestanding program waiting for a job's changes with neither change hook answered is refused")
+jcc_unanswered_change_hooks_are_refused()
+    if !lbr_ready() then return
+
+    val (code, said, root) = jcc_build_c(jcc_change_program)
+
+    lbr_drop([root])
+    assert(code != 0, "built with the change hooks unanswered")
+    assert(said.contains(jcc_missing + "'sysl_proc_poll_change', 'sysl_proc_wait_change' with '@export'"), said)
+end jcc_unanswered_change_hooks_are_refused
+
+@test("a freestanding program answering the two change hooks builds, carrying its own answers")
+jcc_answered_change_hooks_build()
+    if !lbr_ready() then return
+
+    val (code, said, root) = jcc_build_c(jcc_change_program + jcc_change_hooks)
+
+    assert(code == 0, said)
+
+    if is_file(jcc_nm)
+        val listed = capture(jcc_nm, [s"$root/img.a"], "", [], true).unwrap()
+
+        assert(listed.text.contains(" T sysl_proc_wait_change"), listed.text)
+        assert(listed.text.contains(" T sysl_proc_poll_change"), listed.text)
+        assert(!listed.text.contains("sysl_proc_posix_wait_change"), listed.text)
+    end if
+
+    lbr_drop([root])
+end jcc_answered_change_hooks_build
+
 // -- the three hooks held to their signatures ------------------------------------------------------
 
 private jcc_wrong(hook: string) -> string
