@@ -246,6 +246,19 @@ private ic_func_of(t: IcType, m: *IcModel, depth: int) -> Option[IcType]
         Some(k) -> ic_func_of(ic_parse(m.typedefs[k].qual), m, depth + 1)
         None -> None
 
+// Whether a pointer's target is read-only: C said `const` on it, or on the typedef it names
+// (`typedef const struct fx_rec fx_crec`), or on the elements of the array it is.
+private ic_pointee_const(t: IcType, m: *IcModel, depth: int) -> bool
+    if t.is_const then return true
+
+    if t.kind == IcArr then return ic_pointee_const(t.parts[0], m, depth)
+
+    if t.kind != IcNamed || depth > 32 then return false
+
+    ic_find_typedef(m, t.name) match
+        Some(k) -> ic_pointee_const(ic_parse(m.typedefs[k].qual), m, depth + 1)
+        None -> false
+
 // The last part of a path: what `--follow` is told to name a header by.
 private ic_base_name(file: string) -> string
     val parts = split(file, "/")
@@ -401,18 +414,25 @@ ic_map(t: IcType, pos: int, m: *IcModel, depth: int) -> Result[string, string]
         IcPtr ->
             val p = t.parts[0]
 
+            // C's `const` on the target, at this level only: `char *const` stays a `*u8`.
+            val star = if ic_pointee_const(p, m, depth) then "*const " else "*"
+
             if p.kind == IcNamed
-                if p.name == "void" || p.name == "char" || p.name == "unsigned char" then return Ok("*u8")
-                if p.name == "signed char" then return Ok("*i8")
+                if p.name == "void" || p.name == "char" || p.name == "unsigned char" then return Ok(star + "u8")
+                if p.name == "signed char" then return Ok(star + "i8")
             end if
 
             ic_func_of(p, m, depth) match
                 Some(f) -> return ic_fnptr(f, m, depth)
                 None -> ()
 
-            Ok("*" + ic_map(p, IcAtPointee, m, depth)?)
+            Ok(star + ic_map(p, IcAtPointee, m, depth)?)
         IcArr ->
-            if pos == IcAtParam then return Ok("*" + ic_map(t.parts[0], IcAtPointee, m, depth)?)
+            if pos == IcAtParam
+                val star = if ic_pointee_const(t.parts[0], m, depth) then "*const " else "*"
+
+                return Ok(star + ic_map(t.parts[0], IcAtPointee, m, depth)?)
+            end if
 
             if pos != IcAtField then return Err("an array where C has none")
 
@@ -997,7 +1017,7 @@ ic_render(m: *IcModel, spelled: string, opts: IcOptions, macros: Buf[string], ba
 
         val stripped = ic_value_name(mac.name, m.prefix)
         val name = ic_ident(if to_upper(stripped) == stripped then to_lower(stripped) else stripped)
-        val q = IcType(IcFunc, "", 0, parts, false)
+        val q = IcType(IcFunc, "", 0, parts, false, false)
 
         ic_wrapped(name, mac.name, "a function-like macro", callee.qual, q, call_params, mac.name, opts, m) match
             Ok((line, c)) ->

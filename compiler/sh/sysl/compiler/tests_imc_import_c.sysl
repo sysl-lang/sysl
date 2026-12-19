@@ -5,7 +5,7 @@ import sysl.buf.{Buf, buf}
 import sysl.env.get as imc_env
 import sysl.fs.{is_file, make_temp_dir, read_text, remove_dir_all, write_text}
 import sysl.process.capture
-import sysl.text.{Search, join, split}
+import sysl.text.{Search, join, replace_all, split}
 
 // `sysl import-c` (`import_c.sysl`, `import_c_render.sysl`, `import_c_type.sysl`): a header in, the
 // raw layer of a binding out.
@@ -136,7 +136,7 @@ private val imc_expected: string = raw"""
     struct Rec
         tag: u8
         when: u64
-        name: *u8
+        name: *const u8
         at: [2]Point
         user: *u8
 
@@ -202,7 +202,7 @@ private val imc_expected: string = raw"""
 
     struct Tagged
         code: [4]i8
-        label: *u8
+        label: *const u8
 
     type Cb = *extern(*Ctx, i32, *u8) -> unit
     type Sym = u16
@@ -324,14 +324,14 @@ private val imc_expected: string = raw"""
     @assert(offsetof(Tagged, code) == OFFSETOF_TAGGED_CODE, "struct fx_tagged.code moved")
     @assert(offsetof(Tagged, label) == OFFSETOF_TAGGED_LABEL, "struct fx_tagged.label moved")
 
-    extern "fx_open" open(path: *u8, len: usize) -> *Ctx
+    extern "fx_open" open(path: *const u8, len: usize) -> *Ctx
     extern "fx_close" close(ctx: *Ctx)
     extern "fx_point_sum" point_sum(p: Point) -> i32
     extern "fx_origin" origin() -> Point
     extern "fx_set" set(ctx: *Ctx, mode: Mode, cb: Cb, user: *u8) -> bool
-    extern "fx_count" count(recs: *Rec, n: CULong) -> CLong
+    extern "fx_count" count(recs: *const Rec, n: CULong) -> CLong
     extern "fx_scale" scale(f: f32, d: f64) -> f64
-    extern "fx_log" log(ctx: *Ctx, fmt: *u8, ...) -> i32
+    extern "fx_log" log(ctx: *Ctx, fmt: *const u8, ...) -> i32
     extern "fx_bytes" bytes(out: *u8, `in`: *i16, n: isize) -> u16
     extern "fx_sign" sign(c: i8) -> i8
     extern "fx_widen" widen(s: Span, c: Colour, y: Sym) -> Span
@@ -555,7 +555,7 @@ imc_shim_runs()
     val refused = join(out.refused.view(), "\n")
 
     assert_eq(out.shim, imc_shim)
-    assert(out.text.contains("extern \"fx_log\" log(ctx: *Ctx, fmt: *u8, ...) -> i32\n" +
+    assert(out.text.contains("extern \"fx_log\" log(ctx: *Ctx, fmt: *const u8, ...) -> i32\n" +
                              "extern \"sysl_fx_twice\" twice(x: i32) -> i32\n" +
                              "extern \"sysl_fx_bits_a\" bits_a(b: Bits) -> u32\n"), out.text)
     assert(out.text.contains("extern \"fx_level\" level: i32\nextern \"sysl_FX_SUM_OF\" sum_of(p: Point) -> i32\n"),
@@ -632,7 +632,7 @@ imc_no_prefix()
 
     remove_dir_all(dir).unwrap_or(())
     assert(out.text.contains("struct FxPoint\n"), out.text)
-    assert(out.text.contains("extern fx_open(path: *u8, len: usize) -> *FxCtx\n"), out.text)
+    assert(out.text.contains("extern fx_open(path: *const u8, len: usize) -> *FxCtx\n"), out.text)
     assert(out.text.contains("    FX_MODE_ON: FxMode = \"FX_MODE_ON\"\n"), out.text)
 end imc_no_prefix
 
@@ -812,7 +812,9 @@ imc_tree_sitter_agrees()
             if g.0 == h.0
                 found = true
                 compared += 1
-                assert_eq(imc_read_as(g.1, same), h.1, h.0)
+                // The hand binding was written before an extern's `*const` had to match its header,
+                // so constness is not what this compares: the generator's is pinned in tests_icq.
+                assert_eq(replace_all(imc_read_as(g.1, same), "*const ", "*"), replace_all(h.1, "*const ", "*"), h.0)
             end if
 
         assert(found, s"${h.0} is not generated")

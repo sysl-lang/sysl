@@ -12,8 +12,11 @@ import sysl.text.{Search, join, parse_long, replace_all}
 // inner declarator if there is one, then the array and function suffixes, which bind tighter than
 // the pointers before them and looser than the declarator inside the parentheses.
 //
-// Qualifiers are dropped -- `const`, `volatile`, `restrict` and Apple's nullability words change
-// nothing about what crosses the boundary. A spelling the reader does not understand comes back as
+// `const` is kept, on the type it qualifies: `const char *` is a pointer to a const `char`, and
+// `char *const *` a pointer to a const pointer, so a mapping writes `*const` wherever C's pointee is
+// read-only and never where only the pointer itself is. The other qualifiers -- `volatile`,
+// `restrict` and Apple's nullability words -- change nothing about what crosses the boundary and are
+// dropped. A spelling the reader does not understand comes back as
 // `IcBad` holding the text, so a declaration that names one is refused by name rather than guessed
 // at.
 
@@ -26,23 +29,26 @@ enum IcKind
 
 // One C type. `name` is a named type's specifiers with the qualifiers dropped (`unsigned long`,
 // `struct fx_rec`, `size_t`) or a bad one's text; `count` is an array's length, `-1` for `[]`;
-// `parts` is the pointee or element, or a function's result followed by its parameters.
+// `parts` is the pointee or element, or a function's result followed by its parameters. `is_const`
+// is C's `const` on this type itself: on a named type its specifiers said so (`const char`), on a
+// pointer the `const` came after its `*` (`char *const`).
 struct IcType
     kind: IcKind
     name: string
     count: long
     parts: Buf[IcType]
     variadic: bool
+    is_const: bool
 
-ic_named(name: string) -> IcType = IcType(IcNamed, name, 0, buf(), false)
+ic_named(name: string) -> IcType = IcType(IcNamed, name, 0, buf(), false, false)
 
-ic_bad(why: string) -> IcType = IcType(IcBad, why, 0, buf(), false)
+ic_bad(why: string) -> IcType = IcType(IcBad, why, 0, buf(), false, false)
 
 ic_wrap(kind: IcKind, inner: IcType, count: long) -> IcType
     var parts: Buf[IcType] = buf()
 
     parts.push(inner)
-    IcType(kind, "", count, parts, false)
+    IcType(kind, "", count, parts, false, false)
 
 // The first `IcBad` anywhere in a type, or nothing where the whole of it was understood.
 ic_bad_part(t: IcType) -> Option[string]
@@ -141,9 +147,11 @@ end ic_group
 
 // **The specifiers**: every word up to the declarator, qualifiers dropped. A tag type whose name
 // clang made up -- `struct (unnamed struct at fx.h:3:9)`, `union fx_holder::(unnamed at ...)` --
-// keeps its text, which names nothing a header declared and is refused where it is used.
-private ic_specifiers(p: *IcParser) -> string
+// keeps its text, which names nothing a header declared and is refused where it is used. The flag is
+// whether one of the qualifiers was `const`.
+private ic_specifiers(p: *IcParser) -> (string, bool)
     var words: Buf[string] = buf()
+    var is_const = false
 
     loop
         val t = ic_peek(p)
@@ -166,14 +174,22 @@ private ic_specifiers(p: *IcParser) -> string
 
         ic_take(p)
 
+        if t == "const" then is_const = true
+
         if !ic_qualifier(t) then words.push(t)
 
     // `struct fx_holder :: (unnamed ...)` rejoined without the spaces the tokens lost.
-    replace_all(join(words.view(), " "), " :: ", "::")
+    (replace_all(join(words.view(), " "), " :: ", "::"), is_const)
 end ic_specifiers
 
-private ic_skip_qualifiers(p: *IcParser)
-    while ic_qualifier(ic_peek(p)) do ic_take(p)
+// The qualifiers after a `*`, skipped; whether one was `const`, which makes the pointer itself const.
+private ic_skip_qualifiers(p: *IcParser) -> bool
+    var is_const = false
+
+    while ic_qualifier(ic_peek(p))
+        if ic_take(p) == "const" then is_const = true
+
+    is_const
 
 // `(params)` on the parser's `(`: the parameter types, and whether there is a `...`. `(void)` is no
 // parameters at all.
@@ -185,7 +201,7 @@ private ic_params(p: *IcParser, result: IcType) -> IcType
     parts.push(result)
 
     if inner.len() == 1 && inner[0] == "void"
-        return IcType(IcFunc, "", 0, parts, false)
+        return IcType(IcFunc, "", 0, parts, false, false)
 
     var one: Buf[string] = buf()
     var depth = 0
@@ -206,7 +222,7 @@ private ic_params(p: *IcParser, result: IcType) -> IcType
         else
             one.push(t)
 
-    IcType(IcFunc, "", 0, parts, variadic)
+    IcType(IcFunc, "", 0, parts, variadic, false)
 end ic_params
 
 // The suffixes after a declarator, applied to `base` innermost first: `T [2][3]` is an array of two
@@ -283,8 +299,11 @@ private ic_declarator(p: *IcParser, base: IcType) -> IcType
 
         if next == "*"
             ic_take(p)
-            ic_skip_qualifiers(p)
+
+            val is_const = ic_skip_qualifiers(p)
+
             t = ic_wrap(IcPtr, t, 0)
+            t.is_const = is_const
         else if next == "^"
             return ic_bad("a block pointer ('^'), which is Apple's closure extension to C")
         else
@@ -309,11 +328,15 @@ end ic_declarator
 
 private ic_parse_tokens(toks: Buf[string]) -> IcType
     var p = IcParser(toks, 0)
-    val spec = ic_specifiers(&p)
+    val (spec, is_const) = ic_specifiers(&p)
 
     if spec == "" then return ic_bad(s"a type with no name in '${join(toks.view(), " ")}'")
 
-    val t = ic_declarator(&p, ic_named(spec))
+    var base = ic_named(spec)
+
+    base.is_const = is_const
+
+    val t = ic_declarator(&p, base)
 
     if t.kind == IcBad then return t
 
