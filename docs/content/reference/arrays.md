@@ -438,7 +438,8 @@ hello true
 
 - **A relative path is read from the directory of the file that writes it**, never from wherever the
   build was started, so a source file and the data beside it move together and the tree builds from
-  any directory. An absolute path is taken as written.
+  any directory. An absolute path is taken as written. A path beginning `@name` is read from a
+  directory the build names ([named roots](#a-file-another-build-made-named-roots)).
 - **The bytes start on a 16-byte boundary**, as aligned as any scalar a target has, so a header read
   in place from the start of an image is aligned even on a machine that faults on an unaligned load.
   `embed("disk.img", align = 4096)` asks for more; the boundary is a constant power of two.
@@ -462,7 +463,8 @@ cannot embed 'logo.bin': there is no file at '
 
 **The path is a string literal and nothing else.** A build that is replayed has to know which files
 it read without being compiled again, and a literal is what can be found in the source text; a
-`const` or a computed string is refused:
+`const` or a computed string is refused. A file whose directory is the build's to choose is reached
+through a [named root](#a-file-another-build-made-named-roots), not a computed path:
 
 ```sysl
 val name = "logo.bin"
@@ -603,6 +605,62 @@ static val LIBC = embed_dir(".", glob = "*.cc", allow_empty = true)
 
 ```error
 assertion failed: run git submodule update --init — the left side is 0
+```
+
+### A file another build made: named roots
+
+Sometimes the file to embed is another build's output. A kernel that carries its first user programs
+is one case: each program is built by its own package, and where its ELF file lands is that build's
+business, not the kernel's source. **A path that begins `@name` is read from a directory the build
+names**, called an embed root. The path is still a literal:
+
+```sysl
+// kernel/src/programs.sysl
+val init = embed("@programs/init.elf")
+val shell = embed_dir("@programs/bin")
+```
+
+The package's manifest declares the root, as a path from the package root or an absolute one:
+
+```hocon
+embed_roots { programs = "scratch/programs" }
+```
+
+A build script that keeps its output somewhere else passes the root on the command line instead.
+`--embed-root programs=$OUT/programs` works on `build`, `build-c`, `build-lib`, `run` and `test`,
+and its directory is read from where the command runs. The flag takes the place of the manifest's
+root of the same name and leaves the manifest's other roots alone.
+
+- **A name is looked up in the roots of the package whose file writes it.** A dependency's files
+  read its own manifest's `embed_roots`, so a package means the same directory by `@assets` wherever
+  it is used. `--embed-root` reaches only the project being built: it cannot hand a dependency a root
+  that the dependency's own manifest does not declare.
+- **The rest of the path stays below the root.** A `..` segment is refused, because the root is the
+  one directory the build agreed to hand over. `@programs` alone is the root itself, which
+  `embed_dir` takes. The roots work the same way for a `.incbin` in an `asm` block.
+- **The build depends on where the root points.** Every cache that replays a build keys each file by
+  the directory its root resolved to and by its bytes. Pointing a root somewhere else gives a
+  different program, even if the bytes there are the same.
+- Ordering the two builds is the caller's job. The build that writes a root's files runs before the
+  build that embeds them.
+- A file whose name really begins with `@` is reached as `./@name`.
+
+An `@name` that no root answers is refused. The error names the root and both ways to give it:
+
+```sysl
+println(embed("@programs/init.elf").len)
+```
+
+```error
+there is no embed root '@programs' — declare it in sysl.hocon as 'embed_roots { programs = "<dir>" }', or give it with '--embed-root programs=<dir>'
+```
+
+```sysl
+val secret = embed("@programs/../secret.bin")
+```
+
+```error
+'@programs/../secret.bin' climbs out of the root '@programs' — a path below a root has no '..'
 ```
 
 ## Storage sized while running
