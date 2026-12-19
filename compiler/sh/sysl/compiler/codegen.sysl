@@ -969,6 +969,37 @@ private importable(f: TFunc) -> bool =
     !f.marks.noinline && (f.marks.inline || !f.marks.cold) && !f.marks.is_async() &&
         f.conv.is_none() && f.section.is_none() && !f.variadic
 
+// **What a program would keep a copy of, asked of the half that defines it** (`test_half.sysl`): the
+// advertised functions of a lowered half that are `importable` and whose own lowered body
+// `keeps_import` would keep. A program handed the list as `only` lowers a copy of those alone, rather
+// than lowering every precompiled body it reaches to find out -- which, for a project's own half, is
+// lowering the project again. The half's body is the one the copy would be made from, so the answer
+// is the program's; and a copy is only ever an offer to the optimizer, so the list decides what is
+// inlined, never what a program does.
+copies_kept(p: TProgram, m: IrModule, advertised: Buf[string]) -> Buf[string]
+    var funcs: Map[string, usize] = map()
+    var built: Map[string, usize] = map()
+
+    for i in 0..<p.funcs.len()
+        funcs.put(p.funcs[i].name, i)
+
+    for i in 0..<m.funcs.len()
+        if !built.has(m.funcs[i].sig.name) then built.put(m.funcs[i].sig.name, i)
+
+    var out: Buf[string] = buf()
+
+    for name in advertised
+        val f = funcs.get(name) match
+            None -> continue
+            Some(i) -> p.funcs[i]
+
+        built.get(name) match
+            Some(j) -> if importable(f) && keeps_import(f, m.funcs[j]) then out.push(name)
+            None -> ()
+
+    out
+end copies_kept
+
 // Whether a lowered precompiled body is kept as a copy: one marked `@inline` whatever its length,
 // otherwise one of at most `ImportLimit` instructions, or of at most `ImportScanLimit` whose cost to the
 // optimizer is at most `ImportCost`.

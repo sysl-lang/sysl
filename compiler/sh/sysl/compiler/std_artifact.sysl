@@ -497,6 +497,23 @@ write_root_artifact(built: LibraryBuild, out: string, key: string, t: Target,
     if !t.builds_with_clang() then return Err(t.no_toolchain())
 
     val half = half_of(built, t, "the source root", level)?
+
+    root_half_written(half, out, key, t, level)?
+    Ok(half.advertised)
+end write_root_artifact
+
+// A source root's kept half lowered and not yet compiled: what `write_root_artifact` hands clang, and
+// what it advertises, known before clang is asked anything (`test_half.sysl` says it to the shards
+// then, so only a link waits for the archive).
+root_half_lowered(built: LibraryBuild, t: Target, level: string) -> Result[LibraryHalf, string]
+    if !t.builds_with_clang() then return Err(t.no_toolchain())
+
+    half_of(built, t, "the source root", level, true)
+end root_half_lowered
+
+// A lowered kept half compiled and archived at `out`, under a pending name renamed onto it.
+root_half_written(half: LibraryHalf, out: string, key: string, t: Target,
+                  level: string) -> Result[unit, string]
     val clang = find_clang(t, named_cc())?
     val archiver = find_ar(None)?
     val staging = make_temp_dir("sysl-root-") match
@@ -507,9 +524,8 @@ write_root_artifact(built: LibraryBuild, out: string, key: string, t: Target,
                             syslib_metadata_ir(syslib_metadata(t, key, half.advertised), t), t, level)
 
     remove_dir_all(staging).unwrap_or(())
-    made?
-    Ok(half.advertised)
-end write_root_artifact
+    made
+end root_half_written
 
 private root_members(clang: string, archiver: string, staging: string, out: string, ir: string,
                      meta_ir: string, t: Target, level: string) -> Result[unit, string]
@@ -575,6 +591,10 @@ end write_half
 struct LibraryHalf
     text: string
     advertised: Buf[string]
+
+    // Where asked for (`root_half_lowered`), the advertised functions a program at an optimizing level
+    // would keep a copy of (`codegen.sysl`'s `copies_kept`).
+    copies: Buf[string] = buf()
 end LibraryHalf
 
 // The standard module's object half for a machine, as text -- what `build-lib --std` hands clang,
@@ -618,8 +638,8 @@ end library_half
 // **Only another artifact's functions are copied** (`built.foreign`). The half also declares its own
 // deferred functions, and those are left to the program precisely because their bodies cannot be
 // compiled here.
-private half_of(built: LibraryBuild, t: Target, who: string,
-                level: string) -> Result[LibraryHalf, string]
+private half_of(built: LibraryBuild, t: Target, who: string, level: string,
+                copied: bool = false) -> Result[LibraryHalf, string]
     val imports = imports_bodies(level)
     var foreign: Set[string] = set()
 
@@ -651,6 +671,7 @@ private half_of(built: LibraryBuild, t: Target, who: string,
     end loop
 
     val defined = advertised(built.determined, lowered.0)
+    val copies = if copied then copies_kept(built.program, lowered.0, defined) else buf()
     val text = ir_print_module(lowered.0)
 
     // **An artifact that would not assemble is refused here rather than by the back end**, which
@@ -663,7 +684,7 @@ private half_of(built: LibraryBuild, t: Target, who: string,
         return Err(s"$who's compiled half would name ${loose.len()} symbol(s) it " +
             s"neither defines nor declares, the first of them '${loose[0]}'")
 
-    Ok(LibraryHalf(text, defined))
+    Ok(LibraryHalf(text, defined, copies))
 end half_of
 
 // The steps that make the file, kept apart from the call above so that the staging members are
@@ -768,34 +789,36 @@ end member_collision
 // told the artifact holds it declares it and never emits it, and the link fails naming a symbol
 // nothing in the program mentions. What is left out here is compiled by the program instead, which
 // is what it does with a generic.
-private advertised(determined: Buf[string], m: IrModule) -> Buf[string]
-    var out: Buf[string] = buf()
-
-    for item in determined
-        if defines(m, item) then out.push(item)
-
-    out
-end advertised
-
+//
 // **Both are compared as the line spells them.** A signature holds its name as written --
 // `sig_define` spells it at printing, as `global_render` spells storage -- and a name a line cannot
 // hold bare (the library's `` `interpolation hole` `` and `` `debug part` `` at every type, `área`)
 // differs from its spelling. Compared one side spelled and one not, such a function was defined
 // here and never advertised, so a program compiled a second strong copy of it, and a bare image
 // linking the archive's one code member (an ELF image, a WASI module) met both.
-private defines(m: IrModule, symbol: string) -> bool
-    val spelled = llvm_safe(symbol)
+//
+// **What the module defines is gathered once**, and each name asked of the set: asked of the module
+// name by name, a project's half of four thousand advertised functions spelled every one of its
+// thirty thousand definitions four thousand times over.
+private advertised(determined: Buf[string], m: IrModule) -> Buf[string]
+    var funcs: Set[string] = set()
+    var globals: Set[string] = set()
 
     for i in 0..<m.funcs.len()
-        if llvm_safe(m.funcs[i].sig.name) == spelled then return true
+        funcs.add(llvm_safe(m.funcs[i].sig.name))
 
     for i in 0..<m.globals.len()
         val g = m.globals[i]
 
-        if g.name == symbol && g.value.is_some() && g.linkage == LinkDefault then return true
+        if g.value.is_some() && g.linkage == LinkDefault then globals.add(g.name)
 
-    false
-end defines
+    var out: Buf[string] = buf()
+
+    for item in determined
+        if funcs.has(llvm_safe(item)) || globals.has(item) then out.push(item)
+
+    out
+end advertised
 
 private modules_of(units: Buf[Program]) -> Buf[string]
     var out: Buf[string] = buf()

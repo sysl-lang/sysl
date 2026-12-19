@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
 import sysl.env.get as env_var
 import sysl.fs.{is_file, make_dir_all, read_text, write_text_atomic}
 import sysl.text.{join, split}
@@ -28,11 +29,21 @@ import sysl.time.{millis, sleep}
 //
 // What a test reaches that the half does not define, the shard lowers itself, as a program does with a
 // root: a generic instantiated only by a test, a file-private function, a body that reads storage the
-// shard's entry point fills, an `@export`, and every `@test` and `@test_only` declaration.
+// shard's entry point fills, an `@export`, and every `@test` and `@test_only` declaration. Of what the
+// half defines, a shard lowers only the copies it would keep to inline (`copies_of`), as the half
+// listed them.
+//
+// ==Two answers==
+//
+// The half's names are said as soon as it is lowered (`.answer`, `.symbols`, `.copies`), so the shards
+// lower their own part while the half's clang runs; the archive is said after (`.archived`), and only a
+// shard's link waits for it. A half whose clang fails after its names are out refuses its shards'
+// links with the reason: they declared bodies nothing will define.
 //
 // ==What is never shared==
 //
-// Nothing here fails a build. Where the half cannot be made -- its code does not analyze without the
+// Nothing here fails a build but a half whose clang failed after its names were out (above). Where the
+// half cannot be made -- its code does not analyze without the
 // tests, the cache cannot be written, its child did not finish -- the runner's answer says why, and every
 // shard compiles the shared code as it did before (`--verbose` says which). A shard whose analysis lends a
 // scoped child a reference compiles everything itself, as a program does with a root.
@@ -68,35 +79,81 @@ answer_of(prefix: string) -> string = s"$prefix.answer"
 
 private symbols_of(prefix: string) -> string = s"$prefix.symbols"
 
+// **What a shard keeps a copy of**, beside the symbols: the half's functions a build at an optimizing
+// level would carry an `available_externally` copy of to inline (`codegen.sysl`'s `copies_kept`). A
+// shard told nothing lowers every half function it reaches to find out which -- the shared code
+// lowered in every shard again, which is what the half is there to stop.
+private copies_of(prefix: string) -> string = s"$prefix.copies"
+
+// The list of copies kept beside a half in the cache, after its archive's name.
+const CopiesSidecar: string = ".copies"
+
+private lines_of(text: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for line in split(text, "\n")
+        if line != "" then out.push(line)
+
+    out
+end lines_of
+
+// The second answer, which only a shard's link waits for: empty once the archive the first answer named is
+// in place, or the reason it is not.
+archived_of(prefix: string) -> string = s"$prefix.archived"
+
 // Written where the half's child ended without answering, so no shard waits for it.
 write_half_unanswered(prefix: string, why: string)
     if !is_file(answer_of(prefix)) then write_text_atomic(answer_of(prefix), s"\n$why").unwrap_or(())
+    if !is_file(archived_of(prefix)) then write_text_atomic(archived_of(prefix), why).unwrap_or(())
 
 // --- the half's child -------------------------------------------------------------------------------
 
-// **The half's child**: the half made, or found in the cache, and the answer written. The status is
+// **The half's child**: the half made, or found in the cache, and both answers written. The status is
 // always `Fine` -- a half that cannot be made is an answer, not a failure.
+//
+// **The first answer is written as soon as the half is lowered**, before clang compiles it: a shard needs
+// only the names to declare, and lowers its own part while the half's clang runs. What the archive needs
+// is waited for by the shard's link alone (`test_half_archived`).
 test_half_answered(file: string, named: Option[string], level: string) -> int
     val prefix = test_half_place()
 
     phase_start()
 
-    val answer = test_half_made(file, named, level, prefix) match
-        Ok(made) ->
-            if write_text_atomic(symbols_of(prefix), join(made.1.view(), "\n")).is_err()
-                "\nits list of symbols could not be written"
-            else
-                made.0 + "\n"
-        Err(why) -> s"\n$why"
+    val archived = test_half_made(file, named, level, prefix) match
+        Ok(_) -> ""
+        Err(why) -> why
 
-    if write_text_atomic(answer_of(prefix), answer).is_err() then return Failed
+    // A half refused before its first answer is refused in it; one refused after, in the second alone.
+    if !is_file(answer_of(prefix)) && write_text_atomic(answer_of(prefix), s"\n$archived").is_err()
+        return Failed
+
+    if write_text_atomic(archived_of(prefix), archived).is_err() then return Failed
 
     Fine
 end test_half_answered
 
-// The half's archive and what it advertises.
+// The first answer: the archive's path, once the list of what it advertises is beside it, and the list
+// of what a shard keeps a copy of where there is one.
+private half_announced(prefix: string, place: string, symbols: Buf[string],
+                       copies: Option[Buf[string]]) -> Result[unit, string]
+    if write_text_atomic(symbols_of(prefix), join(symbols.view(), "\n")).is_err()
+        return Err("its list of symbols could not be written")
+
+    copies match
+        Some(names) ->
+            if write_text_atomic(copies_of(prefix), join(names.view(), "\n")).is_err()
+                return Err("its list of copies could not be written")
+        None -> ()
+
+    if write_text_atomic(answer_of(prefix), place + "\n").is_err()
+        return Err("its answer could not be written")
+
+    Ok(())
+end half_announced
+
+// The half's archive made, or found, with the first answer written on the way.
 private test_half_made(file: string, named: Option[string], level: string,
-                       prefix: string) -> Result[(string, Buf[string]), string]
+                       prefix: string) -> Result[unit, string]
     val t = target_for(file, named).map_err((r) -> r.message)?
 
     if std_from_source() then return Err("the standard module is compiled from source")
@@ -133,7 +190,12 @@ private test_half_made(file: string, named: Option[string], level: string,
                         Ok(symbols) ->
                             touch_used(listed)
                             trace(s"the suite's shared half: found at $place")
-                            return Ok((place, symbols))
+
+                            // An entry kept without its list of copies is linked as it is, every
+                            // copy lowered in the shard.
+                            val copies = read_text(place + CopiesSidecar).ok().map((text) -> lines_of(text))
+
+                            return half_announced(prefix, place, symbols, copies)
                         Err(_) -> ()
     end if
 
@@ -145,14 +207,12 @@ private test_half_made(file: string, named: Option[string], level: string,
     if !built.report.is_empty()
         return Err(s"the project does not analyze without its tests: ${built.report[0].render().trim_end()}")
 
-    dir match
-        None ->
-            val place = prefix + SyslibExtension
-            val symbols = write_root_artifact(built, place, "test-half", t, level)?
+    val half = root_half_lowered(built, t, level)?
 
-            phase_done("codegen")
-            trace(s"the suite's shared half: compiled into $place")
-            Ok((place, symbols))
+    phase_done("codegen")
+
+    val (place, key) = dir match
+        None -> (prefix + SyslibExtension, "test-half")
         Some(d) ->
             val read = files_read_sorted(mark)
             val key = files_key(first, read) match
@@ -161,14 +221,22 @@ private test_half_made(file: string, named: Option[string], level: string,
 
             make_dir_all(d).unwrap_or(())
             keep_list(s"$d/$first.reads", join(read.view(), "\n"))
+            (s"$d/$key$SyslibExtension", key)
 
-            val place = s"$d/$key$SyslibExtension"
-            val symbols = write_root_artifact(built, place, key, t, level)?
+    half_announced(prefix, place, half.advertised, Some(half.copies))?
+    root_half_written(half, place, key, t, level)?
 
-            keep_root_sum(place)?
-            phase_done("codegen")
-            trace(s"the suite's shared half: compiled into $place")
-            Ok((place, symbols))
+    // The list of copies is beside the entry before its sum makes it whole, so a hit reads both.
+    if dir.is_some()
+        if write_text_atomic(place + CopiesSidecar, join(half.copies.view(), "\n")).is_err()
+            return Err("its list of copies could not be kept")
+
+        keep_root_sum(place)?
+    end if
+
+    phase_done("clang")
+    trace(s"the suite's shared half: compiled into $place")
+    Ok(())
 end test_half_made
 
 // --- a shard ----------------------------------------------------------------------------------------
@@ -204,10 +272,7 @@ test_half_linked() -> Option[RootsLinked]
             return None
         Ok(found) -> found
 
-    var symbols: Buf[string] = buf()
-
-    for line in split(listed, "\n")
-        if line != "" then symbols.push(line)
+    val symbols = lines_of(listed)
 
     trace(s"the suite's shared half: linked from $archive")
 
@@ -216,6 +281,54 @@ test_half_linked() -> Option[RootsLinked]
     archives.push(archive)
     Some(RootsLinked(symbols, archives))
 end test_half_linked
+
+// **A shard's link waits for the half's archive**, and only where the shard declared what the half
+// advertises -- the first answer named an archive and `archives` holds it. The half's child said its
+// names before its clang ran (`test_half_answered`), so the shard lowered beside that clang; the link is
+// the first thing that reads the archive. A half whose clang failed after the names were out leaves its
+// shards declaring bodies nothing defines, so the link is refused with the reason rather than tried.
+test_half_archived(archives: Buf[string]) -> Result[unit, string] =
+    if building_test_half() then Ok(()) else half_archived_at(test_half_place(), archives)
+
+// The same for the half answered at `prefix`, where there is one.
+half_archived_at(prefix: string, archives: Buf[string]) -> Result[unit, string]
+    if prefix == "" then return Ok(())
+
+    val archive = read_text(answer_of(prefix)) match
+        Err(_) -> return Ok(())
+        Ok(text) -> text[0..<text.index_of("\n").unwrap_or(text.bytes.len)]
+
+    if archive == "" || !holds_string(archives, archive) then return Ok(())
+
+    val archived = archived_of(prefix)
+
+    // The runner writes the second answer for a child that ended without one, so this ends.
+    while !is_file(archived)
+        sleep(millis(50))
+
+    val why = read_text(archived).unwrap_or("its answer could not be read")
+
+    if why != "" then return Err(s"the suite's shared half could not be compiled, since $why")
+
+    Ok(())
+end half_archived_at
+
+// **The copies a shard that linked the half may lower** (`copies_of`), as the codegen's `only`: the
+// half's list with every other precompiled name of the build (`others`, the standard module's), whose
+// copies are decided as before. None -- every copy lowered and decided in the shard -- where the half
+// left no list.
+test_half_copies(others: Buf[string]) -> Option[Set[string]]
+    val listed = read_text(copies_of(test_half_place())).ok()?
+    var out: Set[string] = set()
+
+    for name in others
+        out.add(name)
+
+    for name in lines_of(listed)
+        out.add(name)
+
+    Some(out)
+end test_half_copies
 
 // `roots` with the half's symbols and archive added.
 with_test_half(roots: RootsLinked, half: Option[RootsLinked]) -> RootsLinked = half match

@@ -3,7 +3,7 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.get as env_var
-import sysl.fs.{make_dir_all, make_temp_dir, metadata, remove_dir_all, write_text}
+import sysl.fs.{make_dir_all, make_temp_dir, metadata, read_text, remove_dir_all, remove_file, write_text}
 import sysl.process.{capture, Var}
 import sysl.text.{split, Search}
 
@@ -26,7 +26,12 @@ import sysl.text.{split, Search}
 //
 // And the cache: an unchanged project's half is not compiled again, nor is it after an edit to a test
 // alone; an edit to the project's code compiles it again; with the cache off it is made in the run's
-// own directory.
+// own directory. The list of what a shard keeps a copy of is kept beside the half -- a small function in
+// it, a `@noinline` one not -- and an entry kept without it is still linked.
+//
+// And the two answers: the half's names are out before its clang runs, so a link waits for the archive
+// only where its shard declared the half, and a half whose clang fails after its names are out refuses
+// every shard's link, saying why, rather than linking bodies nothing defines.
 //
 // Cells left out, and why: a shard whose analysis lends a scoped child a reference compiles everything
 // itself before and after (`test_build_from`), as a `--lib` root does; the half's child killed because
@@ -66,6 +71,9 @@ private const ShhMain: string = raw"""
     uses_loud() -> string = said(Loud(1)) + "/" + heard(Loud(2))
 
     twice(n: int) -> int = n * 2
+
+    @noinline
+    thrice(n: int) -> int = n * 3
 
     private[shh] hidden(n: int) -> int = n + 100
 
@@ -209,7 +217,7 @@ private struct ShhAnswer
 // -- `--verbose` alone makes the shards' words differ, and a suite whose shards differ is built again
 // as one binary. `cache` off is `SYSL_NO_CACHE=1`.
 private shh_cli(root: string, shards: string, observed: bool = false, cache: bool = true,
-                show: bool = false) -> ShhAnswer
+                show: bool = false, cc: string = "") -> ShhAnswer
     var line: Buf[string] = buf()
     var env: Buf[Var] = buf()
 
@@ -218,6 +226,11 @@ private shh_cli(root: string, shards: string, observed: bool = false, cache: boo
     env.push(Var("SYSL_TEST_SHARDS", shards))
 
     if show then line.push("--show-output")
+
+    if cc != ""
+        line.push("--cc")
+        line.push(cc)
+    end if
 
     if observed
         line.push("--verbose")
@@ -347,12 +360,26 @@ shh_cache_kept()
 
     val written = shh_written(place)
 
+    // Kept beside it, what a shard keeps a copy of: a small function, never a `@noinline` one.
+    val copies = read_text(place + ".copies").unwrap()
+
+    assert((copies + "\n").contains("shh$twice\n"), copies)
+    assert(!copies.contains("shh$thrice"), copies)
+
     // Unchanged: every shard replays, and the half's child finds the half it made.
     val again = shh_cli(root, "3", observed = true)
 
     shh_ended(again, Fine)
     assert_eq(shh_said(again.err, "found at"), place)
     assert_eq(shh_said(again.err, "compiled into"), "")
+
+    // An entry with no list of copies beside it is still linked, each copy decided in the shard.
+    remove_file(place + ".copies").unwrap()
+
+    val listless = shh_cli(root, "3", observed = true)
+
+    shh_ended(listless, Fine)
+    assert_eq(shh_said(listless.err, "found at"), place)
 
     // A test edited: its shard builds again against the half already kept.
     shh_write(root, "tests_e.sysl", ShhE + "\n@test(\"e: one more\")\ne_one_more()\n    assert_eq(twice(4), 8)\n")
@@ -378,3 +405,88 @@ shh_cache_kept()
     assert_eq(shh_said(changed.err, "linked from"), moved)
     remove_dir_all(root).unwrap_or(())
 end shh_cache_kept
+
+// --- the two answers ----------------------------------------------------------------------------------
+
+// A half's prefix in a directory of its own, with its first answer naming `archive` and, where `archived`
+// is some, its second.
+private shh_answered(tag: string, archive: string, archived: Option[string]) -> (string, string)
+    val dir = make_temp_dir(s"sysl-shh-$tag").unwrap()
+    val prefix = s"$dir/half"
+
+    write_text(answer_of(prefix), archive + "\n").unwrap()
+
+    archived match
+        Some(why) -> write_text(archived_of(prefix), why).unwrap()
+        None -> ()
+
+    (dir, prefix)
+end shh_answered
+
+// The archives a shard's link was handed.
+private shh_archives(xs: []const string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for x in xs
+        out.push(x)
+
+    out
+end shh_archives
+
+@test("shh: a link waits for the half's archive only where it declared the half")
+shh_archived_cells()
+    // No half at all: nothing is waited for.
+    assert(half_archived_at("", shh_archives(["/a.syslib"])).is_ok())
+
+    // The shard linked something else -- the half refused, or a root's half alone: no second answer is
+    // read, so none written does not hold it.
+    val (none_dir, none_at) = shh_answered("narch", "/x/half.syslib", None)
+
+    assert(half_archived_at(none_at, shh_archives(["/y/root.syslib"])).is_ok())
+    assert(half_archived_at(none_at, buf()).is_ok())
+    remove_dir_all(none_dir).unwrap_or(())
+
+    // A half that answered with no archive: the shard compiled everything, and nothing is waited for.
+    val (empty_dir, empty_at) = shh_answered("earch", "", None)
+
+    assert(half_archived_at(empty_at, shh_archives(["/x/half.syslib"])).is_ok())
+    remove_dir_all(empty_dir).unwrap_or(())
+
+    // The archive in place.
+    val (ok_dir, ok_at) = shh_answered("oarch", "/x/half.syslib", Some(""))
+
+    assert(half_archived_at(ok_at, shh_archives(["/y/root.syslib", "/x/half.syslib"])).is_ok())
+    remove_dir_all(ok_dir).unwrap_or(())
+
+    // Its clang failed after the names were out: the link is refused, saying why.
+    val (bad_dir, bad_at) = shh_answered("barch", "/x/half.syslib", Some("clang said no"))
+
+    half_archived_at(bad_at, shh_archives(["/x/half.syslib"])) match
+        Ok(_) -> assert(false, "a half that was never archived was linked")
+        Err(why) -> assert_eq(why, "the suite's shared half could not be compiled, since clang said no")
+
+    remove_dir_all(bad_dir).unwrap_or(())
+end shh_archived_cells
+
+@test("shh: a half whose clang fails after its names are out refuses every shard's link, saying why")
+shh_half_clang_fails()
+    if !shh_ready() then return
+
+    // A clang that refuses the half's own compile alone (`root_half_written` stages it in `sysl-root-*`)
+    // and is clang for everything else -- a wrapper, since clang finds its headers beside its own path.
+    val clang = find_clang(host_target(), None).unwrap()
+    val dir = make_temp_dir("sysl-shh-cc").unwrap()
+
+    write_text(s"$dir/clang", "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *sysl-root-*) " +
+        "echo 'refused for the test' >&2; exit 1;; esac; done\nexec " + clang + " \"$@\"\n").unwrap()
+    capture("/bin/chmod", ["+x", s"$dir/clang"], "", [], true).unwrap()
+
+    val root = shh_suite("ccfail")
+    val got = shh_cli(root, "3", cache = false, cc = s"$dir/clang")
+
+    assert(got.code != Fine, s"${got.out}\n${got.err}")
+    assert((got.out + got.err).contains("the suite's shared half could not be compiled, since "),
+           s"${got.out}\n${got.err}")
+    remove_dir_all(root).unwrap_or(())
+    remove_dir_all(dir).unwrap_or(())
+end shh_half_clang_fails
