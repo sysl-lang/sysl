@@ -61,7 +61,9 @@ private const ShardsVariable: string = "SYSL_TEST_SHARDS"
 // the work**: measured on the compiler's own suite (18 MB of `@tests` text), one binary took 700 s to
 // its first test, and each of four shards still 475 s -- some 400 s of it the shared code, and 16 s for
 // every megabyte of tests. So a shard is worth its duplicated work only for 4 MB of tests or more, and
-// past four the shared floor leaves little to gain while each shard holds some 8 GB.
+// past four the shared floor leaves little to gain while each shard holds some 8 GB. The shared code's
+// lowering and clang are now done once, in the suite's shared half (`test_half.sysl`); its analysis is
+// still every shard's.
 const ShardFromTestFiles: usize = 64
 const ShardBytes: usize = 4000000
 const MostShards: usize = 4
@@ -371,6 +373,9 @@ private shards_answered(dir: string, file: string, shards: Buf[Buf[string]], at_
         Some(merged) -> merged
 
     if timings
+        // The shared half's phases first, as it was built first (`test_half.sysl`).
+        said_again(said_by(s"$dir/half.out"), said_by(s"$dir/half.err"))
+
         for k in 0..<count
             said_again(outs[k], errs[k])
     else
@@ -435,6 +440,18 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
     var out: usize = 0
     var most_out: usize = 0
 
+    // **The shared half's child goes first** (`test_half.sysl`), so a budget that lets one child out at a
+    // time compiles it before any shard, and each shard finds it ready once its own analysis is done.
+    val half_at = s"$dir/half"
+    var half = half_child(dir, file, mem_share(Shards, at_once))
+
+    if half.is_none()
+        write_half_unanswered(half_at, "its child could not be started")
+    else
+        out = 1
+        most_out = 1
+    end if
+
     loop
         // Held to what the memory budget fits as well, at a shard's learned peak (`mem_gate.sysl`).
         val room = mem_room(Shards, at_once)
@@ -458,6 +475,29 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
         if out == 0 then break
 
         var landed = false
+
+        // The half's child ended: an answer is left for the shards whether or not it wrote one, so none
+        // waits for ever, and its peak teaches the gate as a shard's does -- it is the same analysis.
+        val half_ended = half match
+            None -> false
+            Some(c) ->
+                c.try_wait_usage() match
+                    Ok(None) -> false
+                    Ok(Some(done_with)) ->
+                        mem_observed(Shards, done_with.1.peak_resident)
+                        write_half_unanswered(half_at, s"its child ended with status ${shell_status(done_with.0)}")
+                        builder_ended(c.pid())
+                        true
+                    Err(_) ->
+                        write_half_unanswered(half_at, "its child could not be waited for")
+                        builder_ended(c.pid())
+                        true
+
+        if half_ended
+            half = None
+            out -= 1
+            landed = true
+        end if
 
         for k in 0..<count
             if done[k] then continue
@@ -499,6 +539,14 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
             out -= 1
         end for
 
+        // Every shard ended before the half did -- each stopped short of its lowering -- so nothing is
+        // left to read it.
+        if next >= count && out == 1
+            half match
+                Some(c) -> c.kill().unwrap_or(())
+                None -> ()
+        end if
+
         if !landed then sleep(millis(20))
     end loop
 
@@ -519,6 +567,7 @@ private shard_child(dir: string, file: string, k: usize, count: usize, link: boo
     env.push(Var(BinaryVariable, ""))
     env.push(Var(ShardVariable, s"$k/$count"))
     env.push(Var(ShardFilesVariable, s"$dir/$k.files"))
+    env.push(Var(HalfVariable, s"$dir/half"))
 
     if link then env.push(Var(BuiltVariable, stash_of(plan)))
 
@@ -527,6 +576,23 @@ private shard_child(dir: string, file: string, k: usize, count: usize, link: boo
 
     started_child(env.view(), s"$dir/$k.$step.out", s"$dir/$k.$step.err")
 end shard_child
+
+// The child compiling the suite's shared half (`test_half.sysl`), under `share` of the memory budget; its
+// streams go to files of its own.
+private half_child(dir: string, file: string, share: Option[u64]) -> Option[&Spawned]
+    var env: Buf[Var] = buf()
+
+    env.push(Var(PlanVariable, s"$dir/half.plan"))
+    env.push(Var(ProjectVariable, file))
+    env.push(Var(BinaryVariable, ""))
+    env.push(Var(HalfVariable, s"$dir/half"))
+    env.push(Var(HalfBuildVariable, "1"))
+
+    for v in mem_vars(share)
+        env.push(v)
+
+    started_child(env.view(), s"$dir/half.out", s"$dir/half.err")
+end half_child
 
 // **The shards' lists read as one**: every shard lists every test of the tree in the same order, and
 // each test is taken from the shard its file was dealt to, which built it; a file none was dealt

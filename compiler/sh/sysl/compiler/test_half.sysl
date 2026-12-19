@@ -1,0 +1,235 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{is_file, make_dir_all, read_text, write_text_atomic}
+import sysl.text.{join, split}
+import sysl.time.{millis, sleep}
+
+// **A sharded suite's shared half**: the project's code without its tests, compiled once for every shard.
+//
+// Every shard of a suite (`test_shards.sysl`) builds all of the project's files that are not `@tests`
+// beside the `@tests` files dealt to it, so each one lowered and compiled the shared code again -- on the
+// compiler's own suite three minutes of lowering and two of clang a shard, of some eight. So before the
+// shards are lowered, one more child of the runner compiles the project with its tests taken out, the way
+// a `--lib` root's kept half is compiled (`root_artifact.sysl`), and every shard DECLARES what that half
+// defines rather than lowering it, and links the half's archive. A shard still analyzes the whole of what
+// it builds: its tests are checked against the code exactly as any build checks them, and every
+// whole-program check reads the program the shard's binary is.
+//
+// ==Why the project's code can be compiled without its tests==
+//
+// A root is kept only where nothing else declares into its modules, since a file that adds to a module
+// makes a different module. A `@tests` file adds to its module, but nothing it adds can change what the
+// rest of the module means: no other build has the tests at all (`reference/attributes.md § What is
+// dropped, and when`), so code outside them may not name what they declare, and an `impl` in one is for a
+// type the tests declare. The half is therefore the code that ships, compiled as it ships, which is what
+// the tests are meant to be run against.
+//
+// What a test reaches that the half does not define, the shard lowers itself, as a program does with a
+// root: a generic instantiated only by a test, a file-private function, a body that reads storage the
+// shard's entry point fills, an `@export`, and every `@test` and `@test_only` declaration.
+//
+// ==What is never shared==
+//
+// Nothing here fails a build. Where the half cannot be made -- its code does not analyze without the
+// tests, the cache cannot be written, its child did not finish -- the runner's answer says why, and every
+// shard compiles the shared code as it did before (`--verbose` says which). A shard whose analysis lends a
+// scoped child a reference compiles everything itself, as a program does with a root.
+//
+// ==The cache==
+//
+// The half is a root's kept half in the same cache (`root_cache_dir`), under a key of its own over the
+// project's files that are not `@tests` and everything else a root's key covers, so a run after an edit to
+// a test alone compiles no shared code at all. With the cache off (`SYSL_NO_CACHE`) it is made in the
+// run's own directory and goes with it.
+
+// Where a shard finds the half, and where its own child writes it: a path to which `.answer` and
+// `.symbols` are added.
+const HalfVariable: string = "SYSL_TEST_HALF"
+
+// Set in the child that builds the half.
+const HalfBuildVariable: string = "SYSL_TEST_HALF_BUILD"
+
+// What the key's root part says, so a project's half and a root at the project's own path never share an
+// entry.
+private const HalfKeyRoot: string = "test-half:"
+
+// The path prefix this process reads or writes the half at; empty where it is neither a shard nor the
+// half's child.
+test_half_place() -> string = env_var(HalfVariable).unwrap_or("")
+
+// Whether this process is the child that builds the half.
+building_test_half() -> bool = env_var(HalfBuildVariable).unwrap_or("") == "1" && test_half_place() != ""
+
+// The answer the half's child leaves at `prefix`: the archive's path on the first line, or an empty first
+// line and the reason there is none.
+answer_of(prefix: string) -> string = s"$prefix.answer"
+
+private symbols_of(prefix: string) -> string = s"$prefix.symbols"
+
+// Written where the half's child ended without answering, so no shard waits for it.
+write_half_unanswered(prefix: string, why: string)
+    if !is_file(answer_of(prefix)) then write_text_atomic(answer_of(prefix), s"\n$why").unwrap_or(())
+
+// --- the half's child -------------------------------------------------------------------------------
+
+// **The half's child**: the half made, or found in the cache, and the answer written. The status is
+// always `Fine` -- a half that cannot be made is an answer, not a failure.
+test_half_answered(file: string, named: Option[string], level: string) -> int
+    val prefix = test_half_place()
+
+    phase_start()
+
+    val answer = test_half_made(file, named, level, prefix) match
+        Ok(made) ->
+            if write_text_atomic(symbols_of(prefix), join(made.1.view(), "\n")).is_err()
+                "\nits list of symbols could not be written"
+            else
+                made.0 + "\n"
+        Err(why) -> s"\n$why"
+
+    if write_text_atomic(answer_of(prefix), answer).is_err() then return Failed
+
+    Fine
+end test_half_answered
+
+// The half's archive and what it advertises.
+private test_half_made(file: string, named: Option[string], level: string,
+                       prefix: string) -> Result[(string, Buf[string]), string]
+    val t = target_for(file, named).map_err((r) -> r.message)?
+
+    if std_from_source() then return Err("the standard module is compiled from source")
+    if !t.builds_with_clang() then return Err(t.no_toolchain())
+
+    val program = packaged_compilation_of(file, t, false).map_err((f) -> f.message)?
+
+    phase_done("parse program")
+
+    var files: Buf[string] = buf()
+
+    for unit in program.units
+        if holds_string(program.own, module_written(unit)) && !unit.test_only then files.push(unit.src.name)
+
+    if files.is_empty() then return Err("the project has no code outside its tests")
+
+    val project = absolute_path(file)
+    val dir = root_cache_dir()
+    var first = ""
+
+    // **A hit**: the entry one of the kept lists comes to, whole, read back and held to its key.
+    if dir.is_some()
+        first = root_key(program, file, HalfKeyRoot + project, level, true)?
+
+        val listed = s"${dir.unwrap()}/$first.reads"
+
+        for text in read_lists(listed)
+            files_key(first, listed_files(text)) match
+                None -> ()
+                Some(key) ->
+                    val place = s"${dir.unwrap()}/$key$SyslibExtension"
+
+                    root_entry_matching(place, key, t) match
+                        Ok(symbols) ->
+                            touch_used(listed)
+                            trace(s"the suite's shared half: found at $place")
+                            return Ok((place, symbols))
+                        Err(_) -> ()
+    end if
+
+    val mark = files_read_mark()
+    val built = library_build(program.units, program.own, t, Some(files), true)
+
+    phase_done("bodies")
+
+    if !built.report.is_empty()
+        return Err(s"the project does not analyze without its tests: ${built.report[0].render().trim_end()}")
+
+    dir match
+        None ->
+            val place = prefix + SyslibExtension
+            val symbols = write_root_artifact(built, place, "test-half", t, level)?
+
+            phase_done("codegen")
+            trace(s"the suite's shared half: compiled into $place")
+            Ok((place, symbols))
+        Some(d) ->
+            val read = files_read_sorted(mark)
+            val key = files_key(first, read) match
+                Some(k) -> k
+                None -> return Err("a file its C read was gone before it could be kept")
+
+            make_dir_all(d).unwrap_or(())
+            keep_list(s"$d/$first.reads", join(read.view(), "\n"))
+
+            val place = s"$d/$key$SyslibExtension"
+            val symbols = write_root_artifact(built, place, key, t, level)?
+
+            keep_root_sum(place)?
+            phase_done("codegen")
+            trace(s"the suite's shared half: compiled into $place")
+            Ok((place, symbols))
+end test_half_made
+
+// --- a shard ----------------------------------------------------------------------------------------
+
+// **The half as a shard links it**, waited for: the symbols to declare and the archive to link, or none
+// where this is no shard, or the half could not be made -- and then `--verbose` says why. A shard asks
+// after its own analysis, so the two analyses run side by side.
+test_half_linked() -> Option[RootsLinked]
+    val prefix = test_half_place()
+
+    if prefix == "" || building_test_half() then return None
+
+    val answer = answer_of(prefix)
+
+    // The runner writes an answer for a child that ended without one, so this ends.
+    while !is_file(answer)
+        sleep(millis(50))
+
+    val text = read_text(answer).unwrap_or("\nits answer could not be read")
+    val cut = text.index_of("\n").unwrap_or(text.bytes.len)
+    val archive = text[0..<cut]
+
+    if archive == ""
+        val why = if cut < text.bytes.len then text[cut + 1..<text.bytes.len] else "it did not say"
+
+        trace(s"the suite's shared half: compiled in every shard, since $why")
+        return None
+    end if
+
+    val listed = read_text(symbols_of(prefix)) match
+        Err(_) ->
+            trace("the suite's shared half: compiled in every shard, since its symbols could not be read")
+            return None
+        Ok(found) -> found
+
+    var symbols: Buf[string] = buf()
+
+    for line in split(listed, "\n")
+        if line != "" then symbols.push(line)
+
+    trace(s"the suite's shared half: linked from $archive")
+
+    var archives: Buf[string] = buf()
+
+    archives.push(archive)
+    Some(RootsLinked(symbols, archives))
+end test_half_linked
+
+// `roots` with the half's symbols and archive added.
+with_test_half(roots: RootsLinked, half: Option[RootsLinked]) -> RootsLinked = half match
+    None -> roots
+    Some(h) -> RootsLinked(both(roots.precompiled, h.precompiled), both(roots.archives, h.archives))
+
+private both(a: Buf[string], b: Buf[string]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for s in a
+        out.push(s)
+
+    for s in b
+        out.push(s)
+
+    out
+end both

@@ -1,0 +1,380 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{make_dir_all, make_temp_dir, metadata, remove_dir_all, write_text}
+import sysl.process.{capture, Var}
+import sysl.text.{split, Search}
+
+// **A sharded suite links the project's code compiled once** (`test_half.sysl`). Every cell here is a
+// way a test can meet the project's code that the half might answer differently from a shard compiling
+// it itself, run sharded and as one binary, which must say the same byte for byte, and the sharded run
+// must have linked the half (`--verbose` says so) -- before the half, no shard did:
+//
+//   - a project generic at a type only a `@tests` file declares, and a test-only `impl` of a project
+//     trait for it, called statically and through a trait object;
+//   - a trait a `@tests` file declares, implemented for a project type;
+//   - a `private[m]` function, an empty one among them (a half drops an empty body nothing outside can
+//     name), and a `@test` beside the code calling a file-private helper;
+//   - module storage the entry point fills (a `val` over a `var`), and a `var` the tests write;
+//   - a generic the project and a test both instantiate, at the same type, and a closure the project
+//     made;
+//   - an `@export` called by a test;
+//   - a project type with a printing `Drop`, read after the point where a wrong free would show, its
+//     drop order printed (`--show-output`).
+//
+// And the cache: an unchanged project's half is not compiled again, nor is it after an edit to a test
+// alone; an edit to the project's code compiles it again; with the cache off it is made in the run's
+// own directory.
+//
+// Cells left out, and why: a shard whose analysis lends a scoped child a reference compiles everything
+// itself before and after (`test_build_from`), as a `--lib` root does; the half's child killed because
+// every shard ended first has no observable output beyond the shards' own failure, which
+// `tests_shd_test_shards` checks; `--std`, sanitizers and `--keep-binary` are never sharded.
+//
+// The command line is the compiler under test (`SYSL`); a run with no such variable returns.
+
+private shh_compiler() -> Option[string] = env_var("SYSL")
+
+private shh_ready() -> bool = std_root().is_ok() && clang_available() && shh_compiler().is_some()
+
+// A file of module `shh`, which is the directory of that name; the manifest stays at the root.
+private shh_write(root: string, rel: string, text: string)
+    make_dir_all(s"$root/shh").unwrap()
+    write_text(if rel == "sysl.hocon" then s"$root/$rel" else s"$root/shh/$rel", text).unwrap()
+end shh_write
+
+private const ShhMain: string = raw"""
+    module shh
+
+    import sysl.buf.{Buf, buf}
+
+    trait Speaks
+        speak(self) -> string
+
+    struct Loud
+        n: int
+
+    impl Speaks for Loud
+        speak(self) -> string = s"loud ${self.n}"
+
+    said[T: Speaks](x: T) -> string = x.speak()
+
+    heard(x: &Speaks) -> string = x.speak()
+
+    uses_loud() -> string = said(Loud(1)) + "/" + heard(Loud(2))
+
+    twice(n: int) -> int = n * 2
+
+    private[shh] hidden(n: int) -> int = n + 100
+
+    private[shh] nothing_yet() = ()
+
+    var calls: int = 0
+
+    val base: int = twice(calls + 20)
+
+    bump() -> int
+        calls += 1
+        calls
+
+    struct Noisy
+        name: string
+
+    impl Drop for Noisy
+        drop(self)
+            println(s"drop ${self.name}")
+
+    noisy(name: string) -> &Noisy = Noisy(name)
+
+    first_of[T](xs: Buf[T]) -> T = xs[0]
+
+    uses_first() -> int
+        var xs: Buf[int] = buf()
+
+        xs.push(7)
+        first_of(xs)
+
+    adder(k: int) -> &Fn(int) -> int = (n) -> n + k
+
+    @export("shh_add")
+    shh_add(a: i32, b: i32) -> i32 = a + b
+
+    private local(n: int) -> int = n + 1
+
+    @test("main: a test beside the code reads its file-private helper")
+    main_private()
+        assert_eq(local(4), 5)
+    """
+
+private const ShhA: string = raw"""
+    module shh
+    @tests
+
+    struct Quiet
+        n: int
+
+    impl Speaks for Quiet
+        speak(self) -> string = s"quiet ${self.n}"
+
+    @test("a: a project generic at a type only the tests declare, statically and through a trait object")
+    a_generic_at_test_type()
+        assert_eq(said(Quiet(3)), "quiet 3")
+        assert_eq(heard(Quiet(4)), "quiet 4")
+        assert_eq(uses_loud(), "loud 1/loud 2")
+    """
+
+private const ShhB: string = raw"""
+    module shh
+    @tests
+
+    @test("b: module-wide private names, an empty one too, and storage the entry point fills")
+    b_private_and_storage()
+        assert_eq(hidden(1), 101)
+        nothing_yet()
+        assert_eq(base, 40)
+        assert_eq(bump(), 1)
+        assert_eq(bump(), 2)
+    """
+
+private const ShhC: string = raw"""
+    module shh
+    @tests
+
+    @test("c: a project type's drop runs after its last read, in order")
+    c_drop_order()
+        val a = noisy("a")
+        val b = noisy("b")
+
+        println(s"read ${a.name}")
+        println(s"read ${b.name}")
+    """
+
+private const ShhD: string = raw"""
+    module shh
+    @tests
+
+    import sysl.buf.{Buf, buf}
+
+    @test("d: a generic both sides instantiate, a closure the project made, an export")
+    d_shared_instances()
+        var xs: Buf[int] = buf()
+
+        xs.push(9)
+        assert_eq(uses_first(), 7)
+        assert_eq(first_of(xs), 9)
+        val add_two = adder(2)
+
+        assert_eq(add_two(3), 5)
+        assert_eq(shh_add(2, 3), 5)
+    """
+
+private const ShhE: string = raw"""
+    module shh
+    @tests
+
+    trait Shout
+        shout(self) -> string
+
+    impl Shout for Loud
+        shout(self) -> string = s"LOUD ${self.n}"
+
+    @test("e: a trait of the tests' own, for a project type")
+    e_test_trait()
+        assert_eq(Loud(5).shout(), "LOUD 5")
+    """
+
+// The package: its code, and five `@tests` files, each a cell of the list above.
+private shh_suite(tag: string) -> string
+    val root = make_temp_dir(s"sysl-shh-$tag").unwrap()
+
+    shh_write(root, "sysl.hocon", "package { name = \"shh\", version = \"0.1.0\" }\n")
+    shh_write(root, "main.sysl", ShhMain)
+    shh_write(root, "tests_a.sysl", ShhA)
+    shh_write(root, "tests_b.sysl", ShhB)
+    shh_write(root, "tests_c.sysl", ShhC)
+    shh_write(root, "tests_d.sysl", ShhD)
+    shh_write(root, "tests_e.sysl", ShhE)
+    root
+end shh_suite
+
+private struct ShhAnswer
+    code: int
+    out: string
+    err: string
+
+// `sysl test <root>` as the command-line program, with `SYSL_TEST_SHARDS` at `shards`. `observed` adds
+// `--verbose` and `SYSL_TIMINGS=1`, under which every shard's words are said whether or not they agree
+// -- `--verbose` alone makes the shards' words differ, and a suite whose shards differ is built again
+// as one binary. `cache` off is `SYSL_NO_CACHE=1`.
+private shh_cli(root: string, shards: string, observed: bool = false, cache: bool = true,
+                show: bool = false) -> ShhAnswer
+    var line: Buf[string] = buf()
+    var env: Buf[Var] = buf()
+
+    line.push("test")
+    line.push(root)
+    env.push(Var("SYSL_TEST_SHARDS", shards))
+
+    if show then line.push("--show-output")
+
+    if observed
+        line.push("--verbose")
+        env.push(Var("SYSL_TIMINGS", "1"))
+    end if
+
+    if !cache then env.push(Var("SYSL_NO_CACHE", "1"))
+
+    val ran = capture(shh_compiler().unwrap(), line.view(), env = env.view(), stderr = true).unwrap()
+
+    ShhAnswer(shell_status(ran.status), ran.text, ran.err.unwrap_or(""))
+end shh_cli
+
+// The archive an observed run said it did `what` with (`linked from`, `found at`, `compiled into`),
+// or empty where it said no such thing.
+private shh_said(err: string, what: string) -> string
+    val said = s"the suite's shared half: $what "
+
+    for line in split(err, "\n")
+        val at = line.index_of(said)
+
+        if at.is_some() then return line[at.unwrap() + said.bytes.len..<line.bytes.len]
+
+    ""
+end shh_said
+
+// How many lines of an observed run say the shards linked `place`.
+private shh_linked_by(err: string, place: string) -> usize
+    var n: usize = 0
+
+    for line in split(err, "\n")
+        if line.ends_with(s"the suite's shared half: linked from $place") then n += 1
+
+    n
+end shh_linked_by
+
+// A report with every time (`19ms`) taken out, which is all two runs of one suite may differ by.
+private shh_untimed(text: string) -> string
+    var out = ""
+
+    for line in split(text, "\n")
+        var end_at = line.bytes.len
+
+        if line.ends_with("ms")
+            end_at -= 2
+
+            while end_at > 0 && line.bytes[end_at - 1] >= u8('0') && line.bytes[end_at - 1] <= u8('9')
+                end_at -= 1
+        end if
+
+        out = out + line[0..<end_at] + "\n"
+
+    out
+end shh_untimed
+
+// That a run ended with `code`, and what it said where it did not.
+private shh_ended(a: ShhAnswer, code: int) = assert(a.code == code, s"status ${a.code}:\n${a.out}\n${a.err}")
+
+// The time an archive was last written, in microseconds.
+private shh_written(place: string) -> i64 = i64(metadata(place).unwrap().modified.us)
+
+// --- the cells ----------------------------------------------------------------------------------------
+
+@test("shh: three shards linking the shared half report exactly as one binary, every cell passing")
+shh_same_as_one_binary()
+    if !shh_ready() then return
+
+    val root = shh_suite("same")
+    val one = shh_cli(root, "1", show = true)
+    val three = shh_cli(root, "3", show = true)
+
+    shh_ended(one, Fine)
+    shh_ended(three, Fine)
+    assert(one.out.contains("6 passed, 0 failed"), one.out)
+    assert(shh_untimed(three.out) == shh_untimed(one.out), s"three shards:\n${three.out}\nagainst one binary:\n${one.out}")
+    assert(shh_untimed(three.err) == shh_untimed(one.err), s"three shards:\n${three.err}\nagainst one binary:\n${one.err}")
+
+    // Each value read before it goes, and each gone once.
+    for name in ["a", "b"]
+        val read = one.out.index_of(s"> read $name\n")
+        val dropped = one.out.index_of(s"> drop $name\n")
+
+        assert(read.is_some() && dropped.is_some() && read.unwrap() < dropped.unwrap(), one.out)
+        assert(!one.out[dropped.unwrap() + 1..<one.out.bytes.len].contains(s"> drop $name\n"), one.out)
+
+    // Built again with nothing replayed, every shard links the half; one binary links none.
+    val seen = shh_cli(root, "3", observed = true, cache = false, show = true)
+    val place = shh_said(seen.err, "linked from")
+
+    shh_ended(seen, Fine)
+    assert(shh_untimed(seen.out) == shh_untimed(one.out), s"linked:\n${seen.out}\nagainst one binary:\n${one.out}")
+    assert(place != "" && shh_linked_by(seen.err, place) >= 2, seen.err)
+    assert_eq(shh_said(shh_cli(root, "1", observed = true, cache = false).err, "linked from"), "")
+    remove_dir_all(root).unwrap_or(())
+end shh_same_as_one_binary
+
+@test("shh: with the cache off the half is made in the run's own directory, and gone with it")
+shh_cache_off()
+    if !shh_ready() then return
+
+    val root = shh_suite("nocache")
+    val got = shh_cli(root, "3", observed = true, cache = false)
+    val place = shh_said(got.err, "linked from")
+
+    shh_ended(got, Fine)
+    assert_eq(shh_said(got.err, "compiled into"), place)
+    assert(place.contains("sysl-test-shards"), got.err)
+    assert(place.ends_with("/half.syslib"), place)
+    assert(!metadata(place).is_ok(), s"$place outlived its run")
+    remove_dir_all(root).unwrap_or(())
+end shh_cache_off
+
+@test("shh: the half is kept: unchanged, or a test edited, it is not compiled again; the code edited, it is")
+shh_cache_kept()
+    if !shh_ready() then return
+
+    // A run whose caches are off cannot keep it, and says nothing about this.
+    if env_var("SYSL_NO_CACHE").unwrap_or("") == "1" then return
+
+    val root = shh_suite("kept")
+    val first = shh_cli(root, "3", observed = true)
+    val place = shh_said(first.err, "compiled into")
+
+    shh_ended(first, Fine)
+    assert(place.ends_with(".syslib") && !place.contains("sysl-test-shards"), first.err)
+    assert_eq(shh_said(first.err, "linked from"), place)
+
+    val written = shh_written(place)
+
+    // Unchanged: every shard replays, and the half's child finds the half it made.
+    val again = shh_cli(root, "3", observed = true)
+
+    shh_ended(again, Fine)
+    assert_eq(shh_said(again.err, "found at"), place)
+    assert_eq(shh_said(again.err, "compiled into"), "")
+
+    // A test edited: its shard builds again against the half already kept.
+    shh_write(root, "tests_e.sysl", ShhE + "\n@test(\"e: one more\")\ne_one_more()\n    assert_eq(twice(4), 8)\n")
+
+    val edited = shh_cli(root, "3", observed = true)
+
+    shh_ended(edited, Fine)
+    assert(edited.out.contains("7 passed, 0 failed"), edited.out)
+    assert_eq(shh_said(edited.err, "found at"), place)
+    assert_eq(shh_said(edited.err, "linked from"), place)
+    assert_eq(shh_said(edited.err, "compiled into"), "")
+    assert_eq(shh_written(place), written)
+
+    // The project's code edited: a half of its own, and the test that reads it sees the change.
+    shh_write(root, "main.sysl", ShhMain.replace_all("n + 100", "n + 200"))
+
+    val changed = shh_cli(root, "3", observed = true)
+    val moved = shh_said(changed.err, "compiled into")
+
+    shh_ended(changed, Failed)
+    assert(changed.out.contains("FAIL  b: module-wide private names"), changed.out)
+    assert(moved != "" && moved != place, changed.err)
+    assert_eq(shh_said(changed.err, "linked from"), moved)
+    remove_dir_all(root).unwrap_or(())
+end shh_cache_kept
