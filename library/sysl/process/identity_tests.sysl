@@ -7,7 +7,9 @@ import sysl.posix.time.sleep
 import sysl.time.millis
 import sysl.fs.{IoError, executable, link_metadata, make_temp_dir, metadata, remove_dir_all}
 import sysl.fs.{set_link_owner, set_owner, set_permissions, space, symlink, unchanged, write_text}
+import sysl.process.hosted.{meminfo_available, meminfo_field}
 import sysl.process.sys as psys
+import sysl.hint.black_box
 import sysl.slices.as_mut_ptr
 import sysl.testing.skip
 
@@ -755,3 +757,76 @@ id_space_matches_df()
 
     remove_dir_all(dir)
 end id_space_matches_df
+
+@test("available_memory answers a size: positive, and no more than the machine has")
+avm_is_positive_and_within_total()
+    val avail = available_memory().unwrap()
+    val total = total_memory().unwrap()
+
+    assert(avail > 0, "the machine has no memory to give")
+    assert(avail <= total, s"available $avail is more than total $total")
+
+@test("available_memory asked twice a moment apart answers a sane size both times")
+avm_twice_is_sane()
+    val total = total_memory().unwrap()
+    val first = available_memory().unwrap()
+    val second = available_memory().unwrap()
+
+    assert(first > 0 && first <= total, s"first answer $first of $total")
+    assert(second > 0 && second <= total, s"second answer $second of $total")
+
+@test("available_memory falls when the program holds and touches 256 MiB, and the memory comes back")
+avm_falls_when_touched()
+    val size: usize = 256 * 1024 * 1024
+    val before = available_memory().unwrap()
+    var block: []u8 = [0; 256 * 1024 * 1024]
+
+    var i: usize = 0
+
+    loop
+        if i >= size then break
+        block[i] = u8(1)
+        i += 4096
+    end loop
+
+    var held = black_box(as_mut_ptr(block))
+    val during = available_memory().unwrap()
+
+    assert_eq(held[4096], u8(1))
+    assert(during + 64 * 1024 * 1024 <= before, s"available went from $before to $during with 256 MiB held")
+
+private const meminfo_modern = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nMemAvailable:    8000000 kB\nBuffers:           20000 kB\nCached:           300000 kB\n"
+private const meminfo_old = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nBuffers:           20000 kB\nCached:           300000 kB\nSwapCached:            0 kB\n"
+
+@test("meminfo_available reads MemAvailable when the kernel has it, in bytes")
+avm_meminfo_prefers_mem_available()
+    assert_eq(meminfo_available(meminfo_modern), Some(u64(8000000) * 1024))
+
+@test("meminfo_available sums MemFree, Buffers and Cached where there is no MemAvailable")
+avm_meminfo_old_kernel_sums()
+    assert_eq(meminfo_available(meminfo_old), Some(u64(100000 + 20000 + 300000) * 1024))
+
+@test("meminfo_available does not take SwapCached for Cached")
+avm_meminfo_names_are_whole()
+    assert_eq(meminfo_available("MemFree: 10 kB\nSwapCached: 99 kB\n"), Some(u64(10) * 1024))
+
+@test("meminfo_available with no Buffers or Cached line is MemFree alone")
+avm_meminfo_missing_optional_lines()
+    assert_eq(meminfo_available("MemFree: 7 kB\n"), Some(u64(7) * 1024))
+
+@test("meminfo_available is None with neither MemAvailable nor MemFree, or for empty text")
+avm_meminfo_nothing_to_say()
+    assert_eq(meminfo_available(""), None)
+    assert_eq(meminfo_available("MemTotal: 5 kB\nBuffers: 1 kB\n"), None)
+
+@test("meminfo_available is None for a line with no number, and reads a last line with no newline")
+avm_meminfo_malformed_and_unterminated()
+    assert_eq(meminfo_field("MemAvailable: kB\n", "MemAvailable"), None)
+    assert_eq(meminfo_field("MemAvailable:\n", "MemAvailable"), None)
+    assert_eq(meminfo_field("A: 1 kB\nMemAvailable: 42 kB", "MemAvailable"), Some(u64(42) * 1024))
+    assert_eq(meminfo_field("MemAvailable:\t5 kB\n", "MemAvailable"), Some(u64(5) * 1024))
+
+@test("meminfo_field is None for a name that is only a prefix of a line's, and for a number too big")
+avm_meminfo_prefix_and_overflow()
+    assert_eq(meminfo_field("MemAvailableX: 5 kB\n", "MemAvailable"), None)
+    assert_eq(meminfo_field("MemAvailable: 99999999999999999999 kB\n", "MemAvailable"), None)

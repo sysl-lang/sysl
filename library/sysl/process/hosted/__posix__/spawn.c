@@ -1242,6 +1242,7 @@ int sysl_proc_posix_tcsetpgrp(int pgid) {
 #if defined(__APPLE__)
 #include <libproc.h>
 #include <sys/sysctl.h>
+#include <mach/mach.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
 #include <dirent.h>
@@ -1270,6 +1271,63 @@ int sysl_proc_posix_total_memory(unsigned long long *out) {
     (void)out;
     return ENOSYS;
 #endif
+}
+
+/* The memory the machine can hand a program without swapping, in bytes, written to `out`; an `errno`
+ * where it cannot be told. macOS adds the free, inactive and speculative pages `host_statistics64`
+ * counts and multiplies by the page size. Linux answers `ENOSYS` here: `/proc/meminfo` is read by
+ * `sysl_proc_posix_read_meminfo` and parsed in sysl. */
+int sysl_proc_posix_available_memory(unsigned long long *out) {
+#if defined(__APPLE__)
+    mach_port_t host = mach_host_self();
+    vm_statistics64_data_t stats;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page = 0;
+    kern_return_t k = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&stats, &count);
+
+    if (k == KERN_SUCCESS) k = host_page_size(host, &page);
+
+    mach_port_deallocate(mach_task_self(), host);
+
+    if (k != KERN_SUCCESS) return EIO;
+
+    *out = ((unsigned long long)stats.free_count + stats.inactive_count + stats.speculative_count) * page;
+    return 0;
+#else
+    (void)out;
+    return ENOSYS;
+#endif
+}
+
+/* Reads `/proc/meminfo` into `into` (at most `room` bytes) and writes the length read to `len`; 0 or an
+ * `errno`. A machine with no `/proc/meminfo` answers `ENOENT`. */
+int sysl_proc_posix_read_meminfo(unsigned char *into, unsigned long long room, unsigned long long *len) {
+    int fd = open("/proc/meminfo", O_RDONLY);
+
+    if (fd < 0) return errno;
+
+    unsigned long long n = 0;
+
+    while (n < room) {
+        ssize_t got = read(fd, into + n, (size_t)(room - n));
+
+        if (got < 0) {
+            if (errno == EINTR) continue;
+
+            int e = errno;
+
+            close(fd);
+            return e;
+        }
+
+        if (got == 0) break;
+
+        n += (unsigned long long)got;
+    }
+
+    close(fd);
+    *len = n;
+    return 0;
 }
 
 /* The resident set of process `pid`, in bytes, written to `out`; an `errno` where it cannot be read:
