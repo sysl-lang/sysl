@@ -90,8 +90,11 @@ the thing a caller actually knows.
 fd_reader(fd: int) -> FdReader
 ```
 
-A reader over descriptor `fd`. A read that fails marks the reader (`failed` becomes `true`) and
-answers empty, the same answer end of input gives; a request for no bytes reads nothing.
+A reader over descriptor `fd`. A read answering empty is the end of the input while `failed` is
+false. **A read that fails** marks the reader for good: `failed` stays `true`. **A read of a
+non-blocking descriptor with nothing there yet** also answers empty with `failed` true, but
+`would_block` is true with it, and the next read tries again. A request for no bytes reads
+nothing and changes neither answer.
 
 ### `find_byte`
 
@@ -299,12 +302,22 @@ bytes is the thing under suspicion.
 struct FdReader
     fd: int
     bad: bool
+    private[sysl] waited: bool
+    private[sysl] fault: int
 ```
 
 A reader over a file descriptor, through `sysl.io.sys`'s `read` hook -- which a hosted target's
 library answers over C's `read`, and a target with no C library answers with an `@export` of its
 own, a `read` system call usually being the whole of it. Whichever answers, the surface above it is
 unchanged.
+
+`bad` latches the first time a read fails and `fault` is the status of the latest failure, as the
+hook answered it. `waited` says the last read came back empty because nothing had arrived yet,
+which is not a failure and is forgotten by the next read.
+
+| Member | Signature | Description |
+|---|---|---|
+| `would_block` | `would_block(self) -> bool` | Whether the last read came back empty only because nothing had arrived yet: the descriptor is in non-blocking mode, so the read answered instead of waiting. |
 
 ### `LineEnding`
 
@@ -356,6 +369,9 @@ the two could have disagreed, and there is now nowhere for them to.
 An empty read ends the cursor for good. That is right for the sources `read(2)` serves, where zero
 means end of file and a failure arrives as `-1` instead -- so nothing is being conflated, and a
 caller wanting to read again past the end gets `None` every time rather than a second chance.
+
+**"Nothing yet" ends it too**, so over a non-blocking source the last line may be a part of one:
+ask the reader whether it `failed` and whether that was `would_block`.
 
 | Member | Signature | Description |
 |---|---|---|
@@ -474,6 +490,12 @@ already *is* a count and a pointer: the length is `got.len` and there is no way 
 and forget to apply it to the other. Returning empty says end of input and nothing more -- whether
 input *ended badly* is what `failed` is for, and the two questions are separate because a caller
 that does not care should not have to ask.
+
+**A source that does not wait has a third answer, "nothing yet"**: an empty read with `failed`
+true, which is no failure and does not stay. A descriptor in non-blocking mode gives it, and
+`FdReader.would_block` or `File.read_failure` tells it apart. Everything built on a `Reader` here
+-- `lines`, `read_all`, `read_exact` -- stops at any empty read, so it belongs over a source that
+waits, and a caller of one over a source that does not asks afterwards which it was.
 
 **A TERMINAL DOES NOT END A LINE THE WAY A FILE DOES, and the failure used to be silent.** A
 terminal sends a bare `\r` when Enter is pressed, so a cursor splitting on `\n` never sees a line
