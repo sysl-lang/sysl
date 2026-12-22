@@ -239,11 +239,25 @@ end open_dir
  * collapsing to nothing is `.`, the directory itself -- the one way `.` survives.
  */
 private confined[P: PathLike](path: P) -> Result[P, IoError]
-    val b = path.path_bytes()
+    collapsed(path.path_bytes())? match
+        None -> Ok(path)
+        Some((kept, slashed)) ->
+            if kept.len() == 0 then return Ok(P.from_path_text("."))
 
+            var parts: Buf[P] = buf()
+
+            for (lo, hi) in kept.view() do parts.push(path.path_slice(lo, hi))
+
+            Ok(separated(parts.view(), "", if slashed then "/" else ""))
+end confined
+
+/** Where in the path `b` each component left once `.` and `..` are collapsed starts and ends, and
+ * whether a separator follows the last; `None` where it holds neither, or the escape it would be.
+ */
+private collapsed(b: []const u8) -> Result[Option[(Buf[(usize, usize)], bool)], IoError]
     if b.len > 0 && b[0] == u8('/') then return Err(Other(escape_code))
 
-    var kept: Buf[P] = buf()
+    var kept: Buf[(usize, usize)] = buf()
     var dotted = false
     var last_dotted = false
     var start: usize = 0
@@ -261,17 +275,14 @@ private confined[P: PathLike](path: P) -> Result[P, IoError]
                 dotted = true
                 last_dotted = true
             elif part.len > 0
-                kept.push(path.path_slice(start, i))
+                kept.push((start, i))
                 last_dotted = false
 
             start = i + 1
         end if
 
-    if !dotted then return Ok(path)
-    if kept.len() == 0 then return Ok(P.from_path_text("."))
-
-    Ok(separated(kept.view(), "", if last_dotted || b[b.len - 1] == u8('/') then "/" else ""))
-end confined
+    Ok(if dotted then Some((kept, last_dotted || b[b.len - 1] == u8('/'))) else None)
+end collapsed
 
 /** `confined`'s answer, where it names something beneath the directory; a path naming the directory
  * itself refused, for a call that needs a name to act on.

@@ -1,0 +1,42 @@
+module sysl.net
+@requires(posix)
+@tests
+
+import sysl.fs.{Other, exists, make_temp_dir, remove_dir_all}
+import sysl.path.join
+
+// A Unix domain socket whose path is given as bytes: one holding 255 on Linux, and `_` in its place
+// where the filesystem refuses that byte.
+
+#if linux || android
+private odd() -> u8 = 255
+#else
+private odd() -> u8 = u8('_')
+#endif
+
+@test("udb_ a socket listens and is connected to at a path of bytes")
+udb_listen_and_connect()
+    val root = make_temp_dir("sysl-udb-").unwrap()
+    val name: []u8 = [u8('s'), odd()]
+    val at = unix(join(root.bytes, name)).unwrap()
+    var l = unix_listen(at).unwrap()
+    var c = unix_connect(at).unwrap()
+
+    assert(at.path() == join(root.bytes, name), "the address changed the path")
+    assert(exists(at.path()), "there is no socket file")
+    c.close().unwrap()
+    l.close().unwrap()
+    remove_dir_all(root).unwrap()
+end udb_listen_and_connect
+
+@test("udb_ an address of bytes refuses an empty path and a zero byte, and shows what is not UTF-8")
+udb_address()
+    val none: []u8 = []
+    val cut: []u8 = [u8('a'), 0, u8('b')]
+    val bad: []u8 = [u8('a'), 255]
+
+    assert_eq(unix(none).unwrap_err(), unix("").unwrap_err())
+    assert_eq(unix(cut).unwrap_err(), unix("a\0b").unwrap_err())
+    assert_eq(s"${unix(bad).unwrap()}", "a\u{FFFD}")
+    assert_eq(s"${unix("/tmp/s").unwrap()}", "/tmp/s")
+end udb_address

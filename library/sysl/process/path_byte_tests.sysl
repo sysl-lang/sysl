@@ -1,0 +1,85 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.fs.{NotFound, canonicalize, create, make_dir, make_temp_dir, open, read_text,
+                remove_dir_all, set_permissions, write_text}
+import sysl.path.join
+import sysl.testing.compiler
+
+// A program and a starting directory named by bytes: a name holding 255 on Linux, and `_` in its place
+// where the filesystem refuses that byte.
+
+private raw(text: string) -> []u8
+    val from = text.bytes
+    var b: []u8 = [0; from.len]
+
+    for i in 0..<b.len do b[i] = if from[i] == u8('?') then odd() else from[i]
+
+    b
+
+#if linux || android
+private odd() -> u8 = 255
+private val shell_odd = "\\377"
+#else
+private odd() -> u8 = u8('_')
+private val shell_odd = "_"
+#endif
+
+@test("pbp_ a program and a directory named by bytes are run and started in")
+pbp_program_and_dir()
+    val root = canonicalize(make_temp_dir("sysl-pbp-").unwrap()).unwrap()
+    val dir = join(raw(root), raw("d?"))
+    val prog = join(raw(root), raw("p?"))
+
+    make_dir(dir).unwrap()
+    write_text(prog, "#!/bin/sh\npwd -P\n").unwrap()
+    set_permissions(prog, 0o700).unwrap()
+
+    val o = capture(prog, dir = dir).unwrap()
+
+    assert(o.bytes[0..<o.bytes.len - 1] == dir, "the child was started somewhere else")
+    assert_eq(capture(prog, dir = root).unwrap().text, root + "\n")
+    assert_eq(run("true", dir = dir).unwrap(), Status.Exited(0))
+    assert_eq(run(join(raw(root), raw("none?"))).unwrap_err(), NotFound)
+    remove_dir_all(root).unwrap()
+end pbp_program_and_dir
+
+@test("pbp_ a stream goes to a byte path opened first")
+pbp_streams()
+    val root = make_temp_dir("sysl-pbp-").unwrap()
+    val f = join(raw(root), raw("o?"))
+
+    assert_eq(run("echo", ["hi"], stdout = Stdio.ToFile(create(f).unwrap())).unwrap(), Status.Exited(0))
+    assert_eq(read_text(f).unwrap(), "hi\n")
+    assert_eq(capture("cat", stdin = Stdio.FromFile(open(f).unwrap())).unwrap().text, "hi\n")
+    remove_dir_all(root).unwrap()
+end pbp_streams
+
+private val pbp_source = raw"""
+    import sysl.process.capture
+
+    capture("sh", ["-c", "echo out; echo err >&2"], stderr = true) match
+        Ok(o) -> prints(o.text + o.err.unwrap_or("none"))
+        Err(e) -> println(e)
+    """
+
+@test("pbp_ capture works where TMPDIR is a path no string holds")
+pbp_capture_under_a_byte_tmpdir()
+    val root = make_temp_dir("sysl-pbp-").unwrap()
+
+    write_text(join(root, "main.sysl"), pbp_source).unwrap()
+
+    val built = capture(compiler(), ["build", "-o", join(root, "prog"), join(root, "main.sysl")],
+                        stderr = true).unwrap()
+
+    assert_eq(built.status, Status.Exited(0), built.err.unwrap_or(""))
+
+    val script = "d=$(printf \"$1/t" + shell_odd + "\"); mkdir \"$d\"; TMPDIR=\"$d\" \"$1/prog\"; " +
+                 "ls -A \"$d\" | wc -l | tr -d ' '"
+    val o = capture("/bin/sh", ["-c", script, "sh", root]).unwrap()
+
+    // The last line is how many files `capture` left in the directory.
+    assert_eq(o.text, "out\nerr\n0\n")
+    remove_dir_all(root).unwrap()
+end pbp_capture_under_a_byte_tmpdir

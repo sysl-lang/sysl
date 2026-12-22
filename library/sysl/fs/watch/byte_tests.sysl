@@ -1,0 +1,75 @@
+module sysl.fs.watch
+@requires(posix)
+@tests
+
+import sysl.fs.{InvalidUtf8, make_temp_dir, remove_dir_all, rename, write_text}
+import sysl.path.join
+import sysl.time.millis
+
+// Events read as bytes. As in `sysl.fs`'s own byte tests, a name here holds the byte 255 on Linux and
+// `_` where the filesystem refuses it.
+
+private raw(text: string) -> []u8
+    val from = text.bytes
+    var b: []u8 = [0; from.len]
+
+    for i in 0..<b.len do b[i] = if from[i] == u8('?') then odd() else from[i]
+
+    b
+
+#if linux || android
+private odd() -> u8 = 255
+#else
+private odd() -> u8 = u8('_')
+#endif
+
+@test("fwb a directory watched and read by bytes names each entry exactly, a rename's both ends")
+fwb_bytes()
+    val root = make_temp_dir("sysl-fs-watch-bytes").unwrap()
+    val dir = raw(root)
+    val w = Watcher.open().unwrap()
+    val id = w.add(dir).unwrap()
+
+    write_text(join(dir, raw("a?")), "").unwrap()
+    assert(w.readable(millis(5000)).unwrap(), "the watcher never became readable")
+
+    val made = w.read[[]u8]().unwrap()
+
+    assert(made.any((e) -> e == Event(Created, join(dir, raw("a?")), None, Some(id))), "no Created")
+
+    rename(join(dir, raw("a?")), join(dir, raw("?b"))).unwrap()
+    assert(w.readable(millis(5000)).unwrap(), "the watcher never became readable")
+
+    val moved = w.read[[]u8]().unwrap()
+
+    assert(moved.any((e) -> e == Event(Renamed, join(dir, raw("a?")), Some(join(dir, raw("?b"))), Some(id))),
+           "no Renamed")
+    remove_dir_all(root).unwrap()
+end fwb_bytes
+
+@test("fwb what add was given does not decide what read answers")
+fwb_mixed()
+    val root = make_temp_dir("sysl-fs-watch-mixed").unwrap()
+    val w = Watcher.open().unwrap()
+    val id = w.add(root).unwrap()
+
+    write_text(join(root, "f"), "").unwrap()
+    assert(w.readable(millis(5000)).unwrap(), "the watcher never became readable")
+    assert(w.read[[]u8]().unwrap().any((e) -> e == Event(Created, raw(join(root, "f")), None, Some(id))),
+           "no Created")
+    remove_dir_all(root).unwrap()
+end fwb_mixed
+
+#if linux || android
+@test("fwb read as text, a name that is not UTF-8 is InvalidUtf8")
+fwb_text_refuses()
+    val root = make_temp_dir("sysl-fs-watch-text").unwrap()
+    val w = Watcher.open().unwrap()
+
+    _ = w.add(root).unwrap()
+    write_text(join(raw(root), raw("a?")), "").unwrap()
+    assert(w.readable(millis(5000)).unwrap(), "the watcher never became readable")
+    assert_eq(w.read().unwrap_err(), InvalidUtf8(root.bytes.len + 2))
+    remove_dir_all(root).unwrap()
+end fwb_text_refuses
+#endif
