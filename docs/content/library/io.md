@@ -215,6 +215,7 @@ caller who does should not have to unwrap a `Result` at every read to find out.
 
 That mapping is `read(2)`'s own — zero for the end, `-1` for a failure — so nothing is being conflated
 to make the surface tidy.
+A descriptor in non-blocking mode has a third answer, [nothing yet](#nothing-yet-a-descriptor-that-does-not-wait).
 
 ```sysl
 import sysl.io.{Reader, lines}
@@ -664,6 +665,54 @@ reaches and leaves unanswered is refused when it is compiled**, naming every suc
 it reaches, rather than surfacing at the link as a symbol nobody wrote. Everything above the hooks is
 unchanged: every renderer, every `Display`, the whole of `lines`, and every `impl Reader` a program
 wrote for itself.
+
+### Nothing yet: a descriptor that does not wait
+
+A descriptor in non-blocking mode — put there by [`File.non_blocking`](/library/fs/), by C, or by
+another program sharing it — answers a read at once when nothing has arrived. **That is not the end
+of the input and not a failure.** The read is empty and `failed` is true, as for a `File`, and two
+calls say why: `would_block()` on the reader, and `read_failure()`, which `sysl.fs.ReadFailure` adds
+with the same `IoError` a `File` answers. Neither stays: the next read tries again.
+
+```sysl
+import sysl.fs.ReadFailure
+import sysl.io.{Reader, fd_reader}
+import sysl.process.pipe
+
+var (r, w) = pipe().unwrap()
+
+r.non_blocking().unwrap()
+
+var input = fd_reader(r.fd().unwrap())
+var window: [8]u8
+
+println(input.read(window).len, input.would_block(), input.read_failure().unwrap().would_block())
+
+w.write_some("abc".bytes).unwrap()
+println(input.read(window).len, input.failed())
+
+w.close().unwrap()
+println(input.read(window).len, input.failed())
+```
+
+```output
+0 true true
+3 false
+0 false
+```
+
+| after an empty read | `failed()` | `would_block()` | `read_failure()` |
+|---|---|---|---|
+| the input has ended | false | false | `None` |
+| nothing has arrived yet | true, until the next read | true | an error whose `would_block()` is true |
+| the read failed | true, for good | false | that failure |
+
+**`lines`, `read_all`, `read_all_text` and `read_exact` stop at any empty read**, so none of them
+spins on a source with nothing yet, and none of them waits for it either: what they had is what they
+answer, and a last line may be a part of one. Use them over a descriptor that waits, or ask the reader
+afterwards which it was and wait with [`sysl.io.wait`](#waiting-with-a-time-limit--sysliowait).
+`read_failure` needs the `os` capability, as `sysl.fs` does; `would_block` needs nothing, so a board
+whose `sysl_io_read` hook answers `EWOULDBLOCK` negated gets the same three answers.
 
 ## Waiting with a time limit — `sysl.io.wait`
 

@@ -1,0 +1,175 @@
+module sysl.posix.tty
+@requires(posix, libc)
+@tests
+
+import sysl.fs.{ReadFailure, create_update, make_temp_dir, open, remove_dir_all}
+import sysl.io.{FdReader, Reader, fd_reader, lines, read_all, read_all_text, read_exact}
+import sysl.io.wait.Wait
+import sysl.process.pipe
+import sysl.time.millis
+
+// `FdReader` over a descriptor in non-blocking mode: "nothing yet", bytes, the end and a failure are
+// four different answers, and everything built on a `Reader` stops at "nothing yet" rather than
+// spinning on it. Every test has a time limit, because the way most of these go wrong is to wait or
+// to spin for ever.
+
+// `f` said "nothing yet".
+private fdr_nothing_yet(f: FdReader)
+    var g = f
+
+    assert(g.failed(), "nothing yet read as the end of the input")
+    assert(g.would_block(), "nothing yet was not told apart")
+    assert(g.read_failure().unwrap().would_block(), g.read_failure().unwrap().message())
+end fdr_nothing_yet
+
+// `f` has neither failed nor is waiting.
+private fdr_clean(f: FdReader)
+    var g = f
+
+    assert(!g.failed(), "failed")
+    assert(!g.would_block(), "would_block")
+    assert_eq(g.read_failure(), None)
+end fdr_clean
+
+@test("fdr_ nothing yet is not a failure: the bytes that follow and the end are read clean", timeout: 30)
+fdr_nothing_yet_does_not_latch()
+    var (r, w) = pipe().unwrap()
+
+    r.non_blocking().unwrap()
+
+    var f = fd_reader(r.fd().unwrap())
+    var into: [8]u8
+
+    fdr_clean(f)
+    assert_eq(f.read(into[..]).len, 0)
+    fdr_nothing_yet(f)
+    assert_eq(f.read(into[..]).len, 0)
+    fdr_nothing_yet(f)
+    w.write_some("abc".bytes).unwrap()
+    assert_eq(f.read(into[..]).len, 3)
+    fdr_clean(f)
+    assert_eq(f.read(into[..]).len, 0)
+    fdr_nothing_yet(f)
+    assert(f.readable(millis(0)).unwrap() == false, "an empty pipe was readable")
+    w.close().unwrap()
+    assert(f.readable(millis(5000)).unwrap(), "a closed pipe was not readable")
+    assert_eq(f.read(into[..]).len, 0)
+    fdr_clean(f)
+end fdr_nothing_yet_does_not_latch
+
+@test("fdr_ a read of no bytes neither forgets nor makes nothing yet", timeout: 30)
+fdr_empty_request()
+    var (r, w) = pipe().unwrap()
+
+    r.non_blocking().unwrap()
+
+    var f = fd_reader(r.fd().unwrap())
+    var into: [8]u8
+
+    assert_eq(f.read(into[0..<0]).len, 0)
+    fdr_clean(f)
+    assert_eq(f.read(into[..]).len, 0)
+    assert_eq(f.read(into[0..<0]).len, 0)
+    fdr_nothing_yet(f)
+    w.close().unwrap()
+end fdr_empty_request
+
+@test("fdr_ a failed read latches and says why, and nothing yet is not it", timeout: 30)
+fdr_failure_latches()
+    val dir = make_temp_dir("fdr_").unwrap()
+
+    defer remove_dir_all(dir).unwrap()
+
+    var made = create_update(dir + "/f").unwrap()
+
+    made.close().unwrap()
+
+    var wo = open(dir + "/f").unwrap()
+    var bad = fd_reader(-1)
+    var into: [8]u8
+
+    assert_eq(bad.read(into[..]).len, 0)
+    assert(bad.failed(), "a bad descriptor did not fail")
+    assert(!bad.would_block(), "a failure read as nothing yet")
+    assert_eq(bad.read_failure().unwrap().code(), 9)
+    assert_eq(bad.read(into[..]).len, 0)
+    assert(bad.failed(), "the failure did not stay")
+
+    var ok = fd_reader(wo.fd().unwrap())
+
+    assert_eq(ok.read(into[..]).len, 0)
+    fdr_clean(ok)
+end fdr_failure_latches
+
+@test("fdr_ a failure latched before is answered again once nothing yet is past", timeout: 30)
+fdr_nothing_yet_keeps_an_earlier_failure()
+    var (r, w) = pipe().unwrap()
+
+    r.non_blocking().unwrap()
+
+    var f = fd_reader(-1)
+    var into: [8]u8
+
+    assert_eq(f.read(into[..]).len, 0)
+    f.fd = r.fd().unwrap()
+    assert_eq(f.read(into[..]).len, 0)
+    fdr_nothing_yet(f)
+    w.write_some("z".bytes).unwrap()
+    assert_eq(f.read(into[..]).len, 1)
+    assert(f.failed(), "the earlier failure was forgotten")
+    assert(!f.would_block(), "would_block outlived its read")
+    assert_eq(f.read_failure().unwrap().code(), 9)
+end fdr_nothing_yet_keeps_an_earlier_failure
+
+@test("fdr_ lines stops at nothing yet, hands out what it had, and a new cursor goes on", timeout: 30)
+fdr_lines()
+    var (r, w) = pipe().unwrap()
+
+    r.non_blocking().unwrap()
+    w.write_some("one\ntw".bytes).unwrap()
+
+    var f = fd_reader(r.fd().unwrap())
+    var first = lines(&f)
+
+    assert_eq(first.getline(), Some("one"))
+    assert_eq(first.getline(), Some("tw"))
+    assert_eq(first.getline(), None)
+    fdr_nothing_yet(f)
+
+    w.write_some("o\n".bytes).unwrap()
+    w.close().unwrap()
+
+    var rest = lines(&f)
+
+    assert_eq(rest.getline(), Some("o"))
+    assert_eq(rest.getline(), None)
+    fdr_clean(f)
+end fdr_lines
+
+@test("fdr_ read_all, read_all_text and read_exact stop at nothing yet and at the end", timeout: 30)
+fdr_whole_reads()
+    var (r, w) = pipe().unwrap()
+
+    r.non_blocking().unwrap()
+
+    var f = fd_reader(r.fd().unwrap())
+    var into: [8]u8
+
+    assert_eq(read_all(&f).len(), 0)
+    fdr_nothing_yet(f)
+
+    w.write_some("abc".bytes).unwrap()
+    assert_eq(read_all_text(&f).unwrap(), "abc")
+    fdr_nothing_yet(f)
+
+    w.write_some("de".bytes).unwrap()
+    assert_eq(read_exact(&f, into[..]).len, 2)
+    fdr_nothing_yet(f)
+
+    w.write_some("fg".bytes).unwrap()
+    w.close().unwrap()
+    assert_eq(read_exact(&f, into[..]).len, 2)
+    fdr_clean(f)
+    assert_eq(read_all(&f).len(), 0)
+    fdr_clean(f)
+end fdr_whole_reads
