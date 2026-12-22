@@ -42,6 +42,10 @@
 #include <crt_externs.h>
 #else
 extern char **environ;
+/* A glibc as old as 2.35 declares this only under `_GNU_SOURCE`, which would change what this file's
+ * other declarations mean; a later one declares it by default, and this repeats it. */
+extern int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *__restrict,
+                                                const char *__restrict);
 #endif
 #else
 #define SYSL_PROC_SPAWNS 0

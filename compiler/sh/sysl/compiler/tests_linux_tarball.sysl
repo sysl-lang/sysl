@@ -3,6 +3,7 @@ module sh.sysl.compiler
 
 import sysl.fs.{make_temp_dir, remove_dir_all}
 import sysl.process.{capture, Output}
+import sysl.testing.skip
 
 // The scripts of a release's Linux leg: `scripts/linux_sysroot.sh`, `scripts/glibc_limit.sh` and
 // `scripts/linux_tarball.sh`. Nothing here builds a compiler or reaches the network. A mirror is a
@@ -104,6 +105,22 @@ lxt_a_missing_package_is_refused()
     assert(answer.err.unwrap_or("").contains("cannot fetch"), answer.err.unwrap_or(""))
     assert_eq(answer.text, "")
 end lxt_a_missing_package_is_refused
+
+// The sysroot is the real one here, and is not fetched for a test: where no release has cached it on this
+// machine the test skips.
+@test("the library's C compiles against the headers of the oldest glibc supported")
+lxt_the_librarys_c_compiles_on_the_oldest_glibc()
+    val answer = scripted(raw"""
+    if ! root=$(SYSL_SYSROOT_MIRROR=file:///nowhere sh $s/linux_sysroot.sh 2>/dev/null); then echo none; exit 0; fi
+    find ../library -name '*.c' | while read -r file; do
+        clang --target=aarch64-linux-gnu --sysroot=$root -fsyntax-only -w "$file" || echo "$file"
+    done
+    """)
+
+    if answer.text == "none\n" then skip("scripts/linux_sysroot.sh has not been run on this machine")
+
+    assert(answer.status.ok() && answer.text == "", answer.text + answer.err.unwrap_or(""))
+end lxt_the_librarys_c_compiles_on_the_oldest_glibc
 
 // Everything `linux_tarball.sh` asks for, faked under `$1`: a compiler that writes the header of an
 // aarch64 ELF file where `-o` says, a readelf, a linker's name on the PATH, and a sysroot's landmarks.
