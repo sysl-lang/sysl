@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { posix }"
 
 ## Index
 
-[`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage)
+[`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_get_open_files`](#proc_get_open_files) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_raise_open_files`](#proc_raise_open_files) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_set_open_files`](#proc_set_open_files) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage)
 
 ## Functions
 
@@ -35,6 +35,12 @@ proc_fork() -> i64
 
 ```sysl
 proc_get_id(which: int) -> i64
+```
+
+### `proc_get_open_files`
+
+```sysl
+proc_get_open_files(soft: *u64, hard: *u64) -> int
 ```
 
 ### `proc_getpgrp`
@@ -97,6 +103,12 @@ proc_poll_change(pid: i64, stops: int, how: *int, value: *int) -> i64
 proc_poll_usage(pid: i64, how: *int, value: *int, usage: *Usage) -> int
 ```
 
+### `proc_raise_open_files`
+
+```sysl
+proc_raise_open_files(to: u64, now: *u64) -> int
+```
+
 ### `proc_resident`
 
 ```sysl
@@ -107,6 +119,12 @@ proc_resident(pid: i64, bytes: *u64) -> int
 
 ```sysl
 proc_set_id(which: int, id: u32) -> int
+```
+
+### `proc_set_open_files`
+
+```sysl
+proc_set_open_files(to: u64) -> int
 ```
 
 ### `proc_setpgid`

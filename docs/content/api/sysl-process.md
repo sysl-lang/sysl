@@ -63,7 +63,7 @@ the vector as it is given, so a path is a path whatever is in it.
 
 ## Index
 
-[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
+[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`open_file_limit`](#open_file_limit) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`raise_open_file_limit`](#raise_open_file_limit) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_open_file_limit`](#set_open_file_limit) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Limit`](#limit) [`OpenFileLimit`](#openfilelimit) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Limit](#display-for-limit) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
 
 ## Functions
 
@@ -291,6 +291,20 @@ does in the child it starts a shell in, so that the terminal the shell then open
 session's. A program that already leads a process group -- a job a shell started with `Group.New`,
 or one that called `set_process_group()` -- is `NotPermitted`, and stays where it was.
 
+### `open_file_limit`
+
+```sysl
+open_file_limit() -> Result[OpenFileLimit, IoError]
+```
+
+The program's limit on open files: POSIX's `getrlimit` of `RLIMIT_NOFILE`.
+
+**Both halves are what the system will really give.** macOS lets the soft and the hard limit be
+any number, or none, and stops every process at `kern.maxfilesperproc` whatever they say; there
+each is answered as that where it is higher, so it can be less than `ulimit -n` prints.
+
+**Fails** with `UNSUPPORTED`'s error on a target with no such limit.
+
 ### `pid`
 
 ```sysl
@@ -331,6 +345,38 @@ process_group() -> int
 
 The process group this program is in. It is a number above zero; **a target with no process
 groups answers zero**, as it answers user 0 for `user()`, everything there being one group.
+
+### `raise_open_file_limit`
+
+```sysl
+raise_open_file_limit(to: Limit = Unlimited) -> Result[Limit, IoError]
+```
+
+Raises the limit on open files to `to`, or as near to it as the hard limit allows, and answers the
+limit now in force. With no argument that is as high as it goes. **It never lowers the limit**: one
+already as high is left alone, and is the answer.
+
+This is a server's first line. A shell on macOS starts a program with room for 256 descriptors and
+one on Linux commonly with 1024, far below what either system allows, and a server holds one for
+every connection:
+
+    raise_open_file_limit() match
+        Ok(now) -> println(s"room for $now")
+        Err(e) -> eprintln(s"the limit stays as it is: $e")
+
+**The children keep the limit there was before.** The low one is there for programs that call
+`select`, which has room for 1024 descriptors, and for those that close every descriptor they might
+have one by one; a child started under a server's limit can break or crawl. So `run`, `capture`,
+`start`, `spawn` and `exec` hand on the soft limit from before the first raise, and
+`set_open_file_limit` is how a program chooses one for its children as well. `fork` copies this
+program, raised limit included.
+
+**It has a price where a very large program starts many children**: putting the limit back takes a
+step inside the child that `posix_spawn` has no way to ask for, so from the first raise a child is
+started with `fork` and `exec`, which takes longer the more memory this program holds. Setting the
+limit instead of raising it keeps `posix_spawn`.
+
+**Fails** with `UNSUPPORTED`'s error on a target with no such limit. A failure changes nothing.
 
 ### `real_group`
 
@@ -428,6 +474,21 @@ set_group(id: u32) -> Result[unit, IoError]
 
 The program made to act as group `id`, as POSIX's `setgid`, with `set_user`'s rule: a program
 acting as user 0 may take any group, and any other only one it already has.
+
+### `set_open_file_limit`
+
+```sysl
+set_open_file_limit(soft: Limit) -> Result[unit, IoError]
+```
+
+Sets the limit on open files, up or down, **for this program and every program it starts from now
+on**. The hard limit stays as it is. A program that wants more room for itself wants
+`raise_open_file_limit`, which never lowers the limit and leaves its children's alone.
+
+Descriptors already open above a lowered limit stay open; it is the next one that fails.
+
+**Fails** with `Other(22)` (`EINVAL`) for a limit above the hard one, having changed nothing, and
+with `UNSUPPORTED`'s error on a target with no such limit.
 
 ### `set_process_group`
 
@@ -736,6 +797,31 @@ alike. `New` makes it the leader of a group of its own, numbered by its process 
 puts it in an existing group, `pgid` being that group's number: a later stage of a pipeline joins the
 group its first stage leads, so the whole pipeline is one job.
 
+### `Limit`
+
+```sysl
+enum Limit
+    AtMost(count: u64)
+    Unlimited
+```
+
+A limit on how many of something there may be: a number, or none. The ordering is the one it
+reads as, `Unlimited` being above every `AtMost`.
+
+### `OpenFileLimit`
+
+```sysl
+struct OpenFileLimit
+    soft: Limit
+    hard: Limit
+```
+
+How many descriptors the program may have open at once -- files, sockets, pipes and terminals
+alike -- as `open_file_limit` answers it.
+
+`soft` is the limit in force: opening one more fails with `Other(24)` (`EMFILE`). `hard` is the
+most `soft` may be made, and nothing here changes it.
+
 ### `Output`
 
 ```sysl
@@ -971,6 +1057,14 @@ impl Display for Child
 
 A child shows as its process id, `Child(pid 4242)`: the paths and the answer it keeps are its own
 bookkeeping until it is waited for.
+
+### Display for Limit
+
+```sysl
+impl Display for Limit
+```
+
+The number, or `unlimited`, as a shell's `ulimit` prints it.
 
 ### Display for Spawned
 
