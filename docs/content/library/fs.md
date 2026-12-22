@@ -777,6 +777,82 @@ arrives after some bytes were already read is held back until those are handed o
 once the read that tells it has returned. `failed` is one latch for reads and writes, so a failed write
 is answered here as well.
 
+### Not waiting: `non_blocking` and `write_some`
+
+A pipe or a [pseudo-terminal](/library/term/) makes a program wait: a read until something arrives, a
+write until the other side has made room. A program with a loop of its own — a terminal emulator, a
+shell's front end — cannot stop there. **`non_blocking()` puts a file in non-blocking mode**, where the
+call says so instead, and `non_blocking(false)` takes it out again. **`write_some(bytes)` takes what
+fits now and answers how many bytes that was**; with no room at all it answers an error whose
+`would_block()` is true. They are the shape of a [socket's](/library/net/) `non_blocking` and `send`.
+
+```sysl
+import sysl.io.Reader
+import sysl.process.pipe
+
+var (r, w) = pipe().unwrap()
+
+r.non_blocking().unwrap()
+w.non_blocking().unwrap()
+
+var window: [8]u8
+
+// Nothing has arrived yet, which is not the end.
+println(r.read(window).len, r.read_failure().unwrap().would_block(), r.at_end())
+
+// Some of what was asked for has.
+println(w.write_some("abc".bytes).unwrap())
+println(r.read(window).len, r.failed())
+
+// More than any pipe holds: part of it goes, and then none.
+val big: []u8 = [120; 2000000]
+val sent = w.write_some(big).unwrap()
+
+println(sent > 0 && sent < big.len)
+println(w.write_some(big[sent..]).unwrap_err().would_block())
+```
+
+```output
+0 true false
+3
+3 false
+true
+true
+```
+
+The buffered calls keep their meaning, and **no byte is lost or sent twice** when a write is partial
+or refused:
+
+| call | on a non-blocking file |
+|---|---|
+| `read` | hands out what has arrived, so a short answer is no longer the end. With nothing there it is empty, `failed()` is true and `read_failure()` says `would_block()`; the next read or write forgets that, since nothing failed. The end is an empty read with `failed()` false and `at_end()` true |
+| `write` | takes every byte. What there is no room for is kept, in order, ahead of whatever is written next, and `failed()` stays false |
+| `flush` | hands over what it can. While some is still kept it answers `would_block()`; call it again when there is room |
+| `close`, `into_raw_fd` | the same, and the file stays open until they succeed |
+| `seek`, `size` and the others that hand over the buffer first | answer `would_block()`, with nothing done |
+| the last copy going | does not wait: what does not fit at once is discarded |
+
+**What `write` keeps has no limit**, so a program whose reader may stop reading for good uses
+`write_some`, and holds the rest itself. The bytes `write` left behind go first, so the two mix without
+changing the order. Kept output never holds up a `read`: a program on a terminal may be waiting for its
+own output to be read before it reads any more.
+
+**To wait with a time limit**, ask [`sysl.io.wait.ready`](/library/io/) for `Readable` or `Writable`.
+Bytes already read ahead are the file's and not the descriptor's, so read until `would_block()` before
+waiting to read. A pipe takes a write of up to `PIPE_BUF` bytes (512 on macOS, 4096 on Linux) whole or
+not at all, so a small write may be refused while a little room remains. `lines` and the other cursors
+take any empty read for the end, so they belong over a file that waits.
+
+**The mode belongs to the open file description, not to the `File`.** Every duplicate of the
+descriptor shares it, in this process and in any other that inherited one. A program that sets it on its
+standard output has set it for the shell that started it, whose terminal then answers errors where it
+used to wait: set it only on a descriptor that is the program's alone, or take it off before ending. The
+two ends of a pipe, and the two sides of a pseudo-terminal, are separate descriptions.
+
+A reader that has gone is not a reason to wait: a write to it raises `SIGPIPE`, or answers `EPIPE` in a
+program that [ignores](/library/signal/) that signal. A regular file never waits in this sense, so the
+mode changes nothing there. A target without it answers *not supported on this target*.
+
 ### Copies share one handle
 
 A `File` is a struct and therefore a value, so passing one to a function makes a second `File`. It
@@ -2301,7 +2377,7 @@ and outlives it; the `Dir`'s descriptor is closed when its last reference goes.
 ## Answering the filesystem on a freestanding target
 
 **Everything above reaches the filesystem through `sysl.fs.sys` and through nothing else**: one
-`extern` per call — `sysl_fs_open`, `_read`, `_write`, `_pread`, `_pwrite`, `_sync`, `_close`, `_seek`, `_fstat`, `_ftruncate`, `_map`, `_unmap`, `_advise` and `_page_size` (the last two asked only by a program that advises a mapping; `_page_size` answers `usize`, zero meaning 4096; `_sync_data`, `_full_sync`, `_map_shared` and `_msync` asked only by a program that calls `sync_data`, `full_sync`, `map_mut` or a flush; `_lock`, which may wait, asked only by `File.lock`, and `_lock_now`, which may not, by `try_lock` and `unlock`, both taking `how` as `sysl.fs.sys`'s `lock_shared`, `lock_exclusive` or `lock_release`; and the `open` flags carry an uncached bit and, from `open_with`, an exclusive, a sync, a dsync and a nofollow bit),
+`extern` per call — `sysl_fs_open`, `_read`, `_write`, `_pread`, `_pwrite`, `_sync`, `_close`, `_seek`, `_fstat`, `_ftruncate`, `_map`, `_unmap`, `_advise` and `_page_size` (the last two asked only by a program that advises a mapping; `_page_size` answers `usize`, zero meaning 4096; `_sync_data`, `_full_sync`, `_map_shared` and `_msync` asked only by a program that calls `sync_data`, `full_sync`, `map_mut` or a flush; `_lock`, which may wait, asked only by `File.lock`, and `_lock_now`, which may not, by `try_lock` and `unlock`, both taking `how` as `sysl.fs.sys`'s `lock_shared`, `lock_exclusive` or `lock_release`; `_non_blocking`, taking the descriptor and 1 or 0, asked only by `File.non_blocking`; and the `open` flags carry an uncached bit and, from `open_with`, an exclusive, a sync, a dsync and a nofollow bit),
 `_stat`, `_truncate`, `_mkdir`, `_rmdir`, `_unlink`, `_rename`, `_rename_no_replace` (asked only by a program that calls `rename_no_replace`), `_access`, `_chmod`, `_fchmod` (asked only by a program that calls `File.set_permissions`), `_chown`, `_lchown` and `_space` (asked only by a program that calls `set_link_owner` or `space`), `_opendir`,
 `_readdir`, `_closedir`, `_getcwd`, `_chdir`, `_temp_root`, `_temp_dir`, `_temp_file`, `_symlink`, `_link`, `_readlink` and
 `_realpath`, and for a `Dir` `_dir_open`, `_open_beneath`, `_stat_beneath`, `_unlink_beneath`,

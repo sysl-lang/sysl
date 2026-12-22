@@ -1,0 +1,597 @@
+module sysl.process
+@requires(posix, libc)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{File, IoError, NotOpen, create_update, make_temp_dir, open, open_update, remove_dir_all}
+import sysl.io.{Reader, read_all_text}
+import sysl.io.sys.fd_read
+import sysl.io.wait.{Readable, ready}
+import sysl.signal.{PIPE, ignore}
+import sysl.time.{millis, monotonic, whole_millis}
+
+// `File.non_blocking` and `File.write_some` over pipes, a FIFO and a regular file. A pseudo-terminal's
+// are `sysl/posix/tty/non_blocking_tests.sysl`. They are here rather than in `sysl.fs` because that
+// module may not import `pipe`.
+//
+// What every one of them turns on is that no byte is lost, repeated or moved: what is written is a
+// pattern whose every position is known (`nbf_byte`), and what arrives is compared with it whole. The
+// axes: `write_some`, `write`, `flush`, `close`, `into_raw_fd` and the last copy going, against a full
+// pipe, one with some room and one nobody reads; `read` against nothing yet, some bytes, the end, and
+// a failure latched before; the mode on, off again, and shared with a duplicate.
+//
+// Every test has a time limit, because the way most of these go wrong is to wait for ever.
+
+private extern "dup" nbf_dup(fd: int) -> int
+
+#if bsd
+private extern "mkfifo" nbf_c_mkfifo(at: *const u8, mode: u16) -> int
+#else
+private extern "mkfifo" nbf_c_mkfifo(at: *const u8, mode: u32) -> int
+#endif
+
+// The byte at position `i` of every stream here. The period is a prime, so a piece dropped or sent
+// twice moves everything after it, whatever power of two it is long.
+private nbf_byte(i: usize) -> u8 = u8(i % 251)
+
+private nbf_pattern(from: usize, n: usize) -> []u8
+    var out: []u8 = [0; n]
+
+    for i in 0..<n do out[i] = nbf_byte(from + i)
+
+    out
+end nbf_pattern
+
+// `got` is the stream from position `from` on.
+private nbf_same(got: []const u8, from: usize)
+    for i in 0..<got.len
+        if got[i] != nbf_byte(from + i)
+            assert(false, s"byte ${from + i} is ${got[i]} and not ${nbf_byte(from + i)}")
+end nbf_same
+
+private nbf_blocked(r: Result[unit, IoError]) -> bool = r match
+    Ok(_) -> false
+    Err(e) -> e.would_block()
+
+// `f` said "nothing yet", in every way it has of saying it.
+private nbf_nothing_yet(f: File)
+    var g = f
+
+    assert(g.failed(), "nothing yet read as the end of the input")
+    assert(g.read_failure().unwrap().would_block(), g.read_failure().unwrap().message())
+    assert(!g.at_end(), "nothing yet was taken for the end")
+end nbf_nothing_yet
+
+// `f` said its input has ended, and nothing else.
+private nbf_ended(f: File)
+    var g = f
+
+    assert(!g.failed(), "the end of the input read as a failure")
+    assert_eq(g.read_failure(), None)
+    assert(g.at_end(), "the end was not noticed")
+end nbf_ended
+
+// Bytes written to `f` until it has no room, from position `from`: how many went.
+private nbf_fill(f: File, from: usize) -> usize
+    var at = from
+
+    for _ in 0..<100000
+        f.write_some(nbf_pattern(at, 1000)) match
+            Ok(n) ->
+                assert(n > 0 && n <= 1000, s"$n bytes of 1000")
+                at += n
+            Err(e) ->
+                assert(e.would_block(), e.message())
+                return at - from
+
+    assert(false, "the pipe never filled")
+    0
+end nbf_fill
+
+// Exactly `n` bytes read from `f`, which is waited for, and which are the stream from `from`.
+private nbf_expect(f: File, from: usize, n: usize)
+    var g = f
+    var into: []u8 = [0; n]
+    var got: usize = 0
+
+    while got < n
+        val piece = g.read(into[got..]).len
+
+        if piece == 0
+            assert(g.failed() && g.read_failure().unwrap().would_block(), s"the input ended at ${from + got}")
+            assert(ready(g.fd().unwrap(), Readable, millis(5000)).unwrap(), s"nothing more after ${from + got}")
+
+        got += piece
+
+    nbf_same(into, from)
+end nbf_expect
+
+// `f` gives exactly the stream from `from` to `to`, and then ends.
+private nbf_expect_rest(f: File, from: usize, to: usize)
+    var g = f
+
+    nbf_expect(f, from, to - from)
+
+    var one: [1]u8 = [0]
+
+    assert_eq(g.read(one[..]).len, 0)
+    nbf_ended(g)
+end nbf_expect_rest
+
+// -- write_some --------------------------------------------------------------------------------------
+
+@test("nbf_ a full pipe answers would_block, takes nothing, and takes more once read", timeout: 30)
+nbf_full_pipe()
+    val (r, w) = pipe().unwrap()
+
+    w.non_blocking().unwrap()
+
+    val first = nbf_fill(w, 0)
+
+    assert(first > 0, "an empty pipe took nothing")
+    assert(w.write_some(nbf_pattern(first, 1000)).unwrap_err().would_block(), "a full pipe took more")
+
+    var g = w
+
+    assert(!g.failed(), "no room was latched as a failure")
+
+    nbf_expect(r, 0, first)
+
+    val second = nbf_fill(w, first)
+
+    assert(second > 0, "a pipe that was read took nothing")
+    g.close().unwrap()
+    nbf_expect_rest(r, first, first + second)
+end nbf_full_pipe
+
+@test("nbf_ a write larger than the room is partial, and resumed from its count arrives whole", timeout: 30)
+nbf_partial_then_resumed()
+    val (r, w) = pipe().unwrap()
+    val all = nbf_pattern(0, 400000)
+    var sent: usize = 0
+    var read: usize = 0
+    var short = 0
+    var refused = 0
+
+    w.non_blocking().unwrap()
+
+    while sent < all.len
+        w.write_some(all[sent..]) match
+            Ok(n) ->
+                assert(n > 0, "took nothing and did not say so")
+                if n < all.len - sent then short += 1
+                sent += n
+            Err(e) ->
+                assert(e.would_block(), e.message())
+                refused += 1
+
+                // An odd amount, so the pipe's room never falls on a round boundary.
+                nbf_expect(r, read, 7001)
+                read += 7001
+
+    assert(short > 0, "no write was partial, so nothing was resumed")
+    assert(refused > 0, "no write was refused")
+
+    var g = w
+
+    g.close().unwrap()
+    nbf_expect_rest(r, read, all.len)
+end nbf_partial_then_resumed
+
+@test("nbf_ write_some sends what write left buffered first, and none of its own while some is kept",
+      timeout: 30)
+nbf_write_some_after_write()
+    val (r, w) = pipe().unwrap()
+    var g = w
+
+    // On a pipe that waits, too: the order does not depend on the mode.
+    g.write(nbf_pattern(0, 10))
+    assert_eq(w.write_some(nbf_pattern(10, 5)), Ok(5usize))
+    nbf_expect(r, 0, 15)
+
+    w.non_blocking().unwrap()
+
+    val full = 15 + nbf_fill(w, 15)
+
+    g.write(nbf_pattern(full, 3000))
+    assert(!g.failed(), "a kept write was latched as a failure")
+    assert(w.write_some(nbf_pattern(full + 3000, 10)).unwrap_err().would_block(), "went ahead of kept bytes")
+
+    nbf_expect(r, 15, full - 15)
+    assert_eq(w.write_some(nbf_pattern(full + 3000, 10)), Ok(10usize))
+    g.close().unwrap()
+    nbf_expect_rest(r, full, full + 3010)
+end nbf_write_some_after_write
+
+@test("nbf_ write_some of nothing is Ok(0), full or not, and a closed file is NotOpen", timeout: 30)
+nbf_write_some_edges()
+    val (r, w) = pipe().unwrap()
+    var g = w
+
+    assert_eq(w.write_some([]), Ok(0usize))
+    w.non_blocking().unwrap()
+
+    val full = nbf_fill(w, 0)
+
+    assert_eq(w.write_some([]), Ok(0usize))
+    g.close().unwrap()
+
+    assert_eq(w.write_some("x".bytes), Err(NotOpen))
+    assert_eq(w.non_blocking(), Err(NotOpen))
+    assert_eq(w.non_blocking(false), Err(NotOpen))
+    nbf_expect_rest(r, 0, full)
+end nbf_write_some_edges
+
+// -- the buffered calls, writing ---------------------------------------------------------------------
+
+@test("nbf_ write keeps what a full pipe does not take, and flush hands it over piece by piece", timeout: 30)
+nbf_write_is_kept()
+    val (r, w) = pipe().unwrap()
+    var g = w
+    var read: usize = 0
+    var waits = 0
+
+    w.non_blocking().unwrap()
+    g.write(nbf_pattern(0, 300000))
+    assert(!g.failed(), "a kept write was latched as a failure")
+    assert_eq(g.read_failure(), None)
+
+    while nbf_blocked(g.flush())
+        waits += 1
+        nbf_expect(r, read, 5003)
+        read += 5003
+
+    assert(waits > 10, s"flushed after $waits waits, so nothing much was kept")
+    g.flush().unwrap()
+    g.close().unwrap()
+    nbf_expect_rest(r, read, 300000)
+end nbf_write_is_kept
+
+@test("nbf_ many small writes against a slow reader arrive in order, none twice", timeout: 60)
+nbf_small_writes_slow_reader()
+    val (r, w) = pipe().unwrap()
+    var g = w
+    var sent: usize = 0
+    var read: usize = 0
+    var turn: usize = 0
+
+    w.non_blocking().unwrap()
+
+    // Sizes from one byte to past the buffer; the reader takes less than is written, then catches up
+    // now and then, so what is kept grows, shrinks from the front and is moved down.
+    while sent < 1500000
+        val n = if turn % 97 == 0 then 9001 else 1 + turn * 37 % 700
+
+        g.write(nbf_pattern(sent, n))
+        assert(!g.failed(), s"latched at $sent")
+        sent += n
+        turn += 1
+
+        if turn % 3 == 0 && sent - read > 80000
+            val take: usize = if turn % 301 == 0 then 70000 else 900
+
+            nbf_expect(r, read, take)
+            read += take
+
+    while nbf_blocked(g.flush())
+        nbf_expect(r, read, 20011)
+        read += 20011
+
+    g.close().unwrap()
+    nbf_expect_rest(r, read, sent)
+end nbf_small_writes_slow_reader
+
+@test("nbf_ close and into_raw_fd with no room answer would_block and leave the file open", timeout: 30)
+nbf_close_loses_nothing()
+    val (r, w) = pipe().unwrap()
+    var g = w
+
+    w.non_blocking().unwrap()
+
+    val full = nbf_fill(w, 0)
+
+    g.write(nbf_pattern(full, 100))
+
+    assert(nbf_blocked(g.close()), "closed with bytes still kept")
+    assert(!g.closed(), "closed, having said it would block")
+    assert(g.into_raw_fd().unwrap_err().would_block(), "gave its descriptor up with bytes still kept")
+    assert(!g.closed(), "closed by into_raw_fd")
+
+    nbf_expect(r, 0, full)
+    g.close().unwrap()
+    assert(g.closed(), "not closed")
+    nbf_expect_rest(r, full, full + 100)
+end nbf_close_loses_nothing
+
+@test("nbf_ the last copy going does not wait for room, and what went is the start of what was written",
+      timeout: 30)
+nbf_drop_does_not_wait()
+    val (r, full) = nbf_dropped_full()
+
+    nbf_expect_rest(r, 0, full)
+
+// The read end of a pipe filled and written past, whose write end goes here; and how much it held.
+private nbf_dropped_full() -> (File, usize)
+    val (r, w) = pipe().unwrap()
+    var g = w
+
+    w.non_blocking().unwrap()
+
+    val full = nbf_fill(w, 0)
+
+    g.write(nbf_pattern(full, 100000))
+    (r, full)
+end nbf_dropped_full
+
+@test("nbf_ taking the mode off keeps what is buffered, and flush then waits until it is gone", timeout: 30)
+nbf_off_again_writing()
+    val (r, w) = pipe().unwrap()
+    val (back, out) = pipe().unwrap()
+    var g = w
+
+    w.non_blocking().unwrap()
+    g.write(nbf_pattern(0, 200000))
+    assert(nbf_blocked(g.flush()), "200000 bytes fitted a pipe nobody reads")
+
+    val child = nbf_counter(r, out)
+
+    w.non_blocking(false).unwrap()
+    g.flush().unwrap()
+    g.close().unwrap()
+
+    var b = back
+
+    assert_eq(read_all_text(&b).unwrap().trim(), "200000")
+    assert_eq(child.wait().unwrap(), Status.Exited(0))
+end nbf_off_again_writing
+
+// A child counting what arrives on `r`, after a pause long enough for a flush to have to wait. This
+// program's copies of both ends go when it returns, as far as the callee's do.
+private nbf_counter(r: File, out: File) -> &Spawned
+    var a = r
+    var b = out
+    val child = spawn("sh", ["-c", "sleep 0.3; wc -c"], timeout = 20000, stdin = Stdio.FromFile(r),
+                      stdout = Stdio.FromFile(out)).unwrap()
+
+    a.close().unwrap()
+    b.close().unwrap()
+    child
+end nbf_counter
+
+// -- nobody reading ----------------------------------------------------------------------------------
+
+@test("nbf_ a closed reader is EPIPE and not would_block, from write_some, flush and kept bytes", timeout: 30)
+nbf_closed_reader()
+    ignore(PIPE).unwrap()
+
+    val (r, w) = pipe().unwrap()
+    var a = r
+    var g = w
+
+    w.non_blocking().unwrap()
+
+    val full = nbf_fill(w, 0)
+
+    g.write(nbf_pattern(full, 100))
+    assert(nbf_blocked(g.flush()), "not full")
+    a.close().unwrap()
+
+    // The kept bytes cannot go any more: the flush says why, and lets go of them.
+    assert_eq(g.flush().unwrap_err().code(), 32)
+    assert_eq(g.flush(), Ok(()))
+
+    val e = w.write_some("x".bytes).unwrap_err()
+
+    assert_eq(e.code(), 32)
+    assert(!e.would_block(), "a reader that has gone is no reason to wait")
+    assert(!g.failed(), "write_some latched what it had answered")
+
+    // A `write` that goes straight through has nobody to answer, so it latches.
+    g.write(nbf_pattern(0, 10000))
+    assert_eq(g.read_failure().unwrap().code(), 32)
+    g.close().unwrap()
+end nbf_closed_reader
+
+// -- reading -----------------------------------------------------------------------------------------
+
+@test("nbf_ nothing yet, some bytes, nothing yet again and the end are four different answers", timeout: 30)
+nbf_read_answers()
+    val (r, w) = pipe().unwrap()
+    var a = r
+    var g = w
+    var into: [100]u8 = [0; 100]
+
+    r.non_blocking().unwrap()
+
+    for _ in 0..<3
+        assert_eq(a.read(into[..]).len, 0)
+        nbf_nothing_yet(r)
+
+    g.write(nbf_pattern(0, 10))
+    g.flush().unwrap()
+
+    // Fewer than were asked for: what has arrived, with nothing latched and nothing held back.
+    assert_eq(a.read(into[..]).len, 10)
+    nbf_same(into[0..<10], 0)
+    assert(!a.failed(), "a short read was latched")
+    assert_eq(a.read_failure(), None)
+    assert(!a.at_end(), "a short read was taken for the end")
+
+    // Bytes arriving after a short read are found by the very next one.
+    g.write(nbf_pattern(10, 5))
+    g.flush().unwrap()
+    assert_eq(a.read(into[..]).len, 5)
+    nbf_same(into[0..<5], 10)
+
+    assert_eq(a.read(into[..]).len, 0)
+    nbf_nothing_yet(r)
+
+    // A read of nothing asks nothing, and leaves the answer as it was.
+    assert_eq(a.read(into[0..<0]).len, 0)
+    nbf_nothing_yet(r)
+
+    g.write(nbf_pattern(15, 3))
+    g.close().unwrap()
+    assert_eq(a.read(into[..]).len, 3)
+    nbf_same(into[0..<3], 15)
+    assert_eq(a.read(into[..]).len, 0)
+    nbf_ended(r)
+end nbf_read_answers
+
+@test("nbf_ bytes read ahead are served before the pipe is asked again, by small and large reads", timeout: 30)
+nbf_read_ahead()
+    val (r, w) = pipe().unwrap()
+    var a = r
+    var into: [20000]u8 = [0; 20000]
+
+    r.non_blocking().unwrap()
+    assert_eq(w.write_some(nbf_pattern(0, 1000)), Ok(1000usize))
+
+    for i in 0usize..<9
+        assert_eq(a.read(into[0..<100]).len, 100)
+        nbf_same(into[0..<100], i * 100)
+
+    // Larger than the buffer, so past it -- but what the buffer holds goes first.
+    assert_eq(a.read(into[..]).len, 100)
+    nbf_same(into[0..<100], 900)
+    assert_eq(a.read(into[..]).len, 0)
+    nbf_nothing_yet(r)
+end nbf_read_ahead
+
+@test("nbf_ nothing yet does not hide a failure latched before it, nor outlive the next write", timeout: 30)
+nbf_nothing_yet_and_a_failure()
+    val (r, _w) = pipe().unwrap()
+    var a = r
+    var into: [4]u8 = [0; 4]
+
+    // The read end takes no writes; one this large goes straight to the descriptor and latches.
+    a.write(nbf_pattern(0, 10000))
+    assert_eq(a.read_failure().unwrap().code(), 9)
+
+    r.non_blocking().unwrap()
+    assert_eq(a.read(into[..]).len, 0)
+    nbf_nothing_yet(r)
+
+    a.write([])
+    assert(a.failed(), "the failure was forgotten")
+    assert_eq(a.read_failure().unwrap().code(), 9)
+end nbf_nothing_yet_and_a_failure
+
+@test("nbf_ closing a file that found nothing yet leaves no failure behind", timeout: 30)
+nbf_close_after_nothing_yet()
+    val (r, _w) = pipe().unwrap()
+    var a = r
+    var into: [4]u8 = [0; 4]
+
+    r.non_blocking().unwrap()
+    assert_eq(a.read(into[..]).len, 0)
+    a.close().unwrap()
+    assert(!a.failed())
+    assert_eq(a.read_failure(), None)
+end nbf_close_after_nothing_yet
+
+@test("nbf_ with the mode off again a read waits; the other end's mode never made it answer early", timeout: 30)
+nbf_off_again_reading()
+    val (r, w) = pipe().unwrap()
+    var a = r
+    var g = w
+    var into: [6]u8 = [0; 6]
+
+    r.non_blocking().unwrap()
+    assert_eq(a.read(into[..]).len, 0)
+    nbf_nothing_yet(r)
+
+    r.non_blocking(false).unwrap()
+    w.non_blocking().unwrap()
+
+    val began = monotonic()
+    val child = spawn("sh", ["-c", "sleep 0.3; printf later"], timeout = 20000, stdout = Stdio.FromFile(w)).unwrap()
+
+    g.close().unwrap()
+
+    // It waits for the first byte, and then until it is full or the input ends, as it always did.
+    assert_eq(a.read(into[..]).len, 5)
+    assert(whole_millis(monotonic() - began) >= 250, "the read did not wait")
+    assert(into[0..<5] == "later".bytes)
+    nbf_ended(r)
+    assert_eq(child.wait().unwrap(), Status.Exited(0))
+end nbf_off_again_reading
+
+@test("nbf_ a duplicate of the descriptor shares the mode, on and off", timeout: 30)
+nbf_shared_with_a_duplicate()
+    val (r, w) = pipe().unwrap()
+    val other = nbf_dup(r.fd().unwrap())
+    var into: [4]u8 = [0; 4]
+
+    assert(other >= 0)
+
+    // Asked of the file, answered through the duplicate: 35 on a BSD and 11 elsewhere, negated.
+    r.non_blocking().unwrap()
+    assert(IoError.Other(-int(fd_read(other, &into[0], 4))).would_block(), "the duplicate has a mode of its own")
+
+    r.non_blocking(false).unwrap()
+    assert_eq(w.write_some("ab".bytes), Ok(2usize))
+    assert_eq(fd_read(other, &into[0], 4), isize(2))
+    nbf_c_close(other)
+end nbf_shared_with_a_duplicate
+
+private extern "close" nbf_close_fd(fd: int) -> int
+
+private nbf_c_close(fd: int) = assert_eq(nbf_close_fd(fd), 0)
+
+@test("nbf_ a FIFO that ended and has a writer again is not at its end", timeout: 30)
+nbf_fifo_reopened()
+    val dir = make_temp_dir("sysl-fnb-").unwrap()
+    val at = s"$dir/fifo"
+    var name: Buf[u8] = buf()
+
+    for b in at.bytes do name.push(b)
+
+    name.push(0)
+    assert_eq(nbf_c_mkfifo(&name.view()[0], 0o600), 0)
+
+    // Open both ways, so that neither open waits for the other end.
+    var w = open_update(at).unwrap()
+    var r = open(at).unwrap()
+    var into: [4]u8 = [0; 4]
+
+    r.non_blocking().unwrap()
+    w.close().unwrap()
+    assert_eq(r.read(into[..]).len, 0)
+    nbf_ended(r)
+
+    val again = open_update(at).unwrap()
+
+    assert_eq(r.read(into[..]).len, 0)
+    nbf_nothing_yet(r)
+    assert_eq(again.write_some("on".bytes), Ok(2usize))
+    assert_eq(r.read(into[..]).len, 2)
+    remove_dir_all(dir).unwrap()
+end nbf_fifo_reopened
+
+// -- a regular file ----------------------------------------------------------------------------------
+
+@test("nbf_ a regular file is unchanged by the mode, and write_some lands where the program stands", timeout: 30)
+nbf_regular_file()
+    val dir = make_temp_dir("sysl-fnb-").unwrap()
+    var f = create_update(s"$dir/a").unwrap()
+    var into: [30000]u8 = [0; 30000]
+
+    f.non_blocking().unwrap()
+    f.write(nbf_pattern(0, 20000))
+    f.seek(0).unwrap()
+
+    // What is read ahead is given back, so the write replaces bytes 10 to 12 and not some later ones.
+    assert_eq(f.read(into[0..<10]).len, 10)
+    assert_eq(f.write_some("XYZ".bytes), Ok(3usize))
+    assert_eq(f.tell(), Ok(13L))
+    f.seek(0).unwrap()
+
+    assert_eq(f.read(into[..]).len, 20000)
+    nbf_same(into[0..<10], 0)
+    assert(into[10..<13] == "XYZ".bytes)
+    nbf_same(into[13..<20000], 13)
+    nbf_ended(f)
+    f.close().unwrap()
+    remove_dir_all(dir).unwrap()
+end nbf_regular_file

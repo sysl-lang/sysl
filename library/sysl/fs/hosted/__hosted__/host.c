@@ -141,6 +141,25 @@ int sysl_fs_host_full_sync(int fd) {
     return fsync(fd);
 }
 
+// What `File.non_blocking` asks: `O_NONBLOCK`, whose value only a header says, set or cleared among the
+// flags the open file already has. `ENOTSUP` where the C library has no such mode.
+int sysl_fs_host_non_blocking(int fd, int on) {
+#if defined(O_NONBLOCK) && defined(F_SETFL)
+    int flags = fcntl(fd, F_GETFL);
+
+    if (flags < 0) return -1;
+
+    int want = on ? flags | O_NONBLOCK : flags & ~O_NONBLOCK;
+
+    return want == flags || fcntl(fd, F_SETFL, want) != -1 ? 0 : -1;
+#else
+    (void) fd;
+    (void) on;
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
 // The five calls that take or answer an `off_t`, whose width is the platform's: 64 bits on every
 // 64-bit host and on wasm32, 32 on a 32-bit Linux. The sysl side always speaks 64.
 long long sysl_fs_host_lseek(int fd, long long offset, int whence) {
