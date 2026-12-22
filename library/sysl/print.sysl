@@ -2,7 +2,7 @@ module sysl
 
 import sysl.io.sys.fd_flush
 import sysl.raw.ptr_cast
-import sysl.sys.{sysl_putchar, sysl_stderr_write, sysl_stdout_write, sysl_write}
+import sysl.sys.{sysl_putchar, sysl_stdout_write, sysl_write, sysl_write_waits}
 
 /** The printing surface, which lives in the library rather than in the compiler: `println` and its
  * neighbours below are ordinary functions, and the compiler implements no printing of its own.
@@ -117,18 +117,25 @@ flush() = fd_flush(1)
  * there is nowhere left to report *that* to.
  */
 eputbytes(b: []const u8)
-#if hosted
-    if b.len > 0 then sysl_stderr_write(&b[0], b.len)
-#else
     var at: usize = 0
+#if hosted
+    var again = 0
+#endif
 
     while at < b.len
-        var k = sysl_write(2, &b[at], b.len - at)
+        val k = sysl_write(2, &b[at], b.len - at)
+
+#if hosted
+        if k < 0 && sysl_write_waits(2, again) != 0
+            again = 1
+            continue
+
+        again = 0
+#endif
 
         if k <= 0 then return
 
         at += usize(k)
-#endif
 end eputbytes
 
 /** Write a string to standard error exactly as it is: no separator and no newline, and unbuffered, so

@@ -1,5 +1,5 @@
-/* Standard output and standard error as one call per buffer, which is what `sysl.putbytes` and
- * `sysl.eputbytes` write through on a machine with a C library under it.
+/* Standard output as one call per buffer, which is what `sysl.putbytes` writes through on a machine with
+ * a C library under it, and the wait `sysl.eputbytes` makes where standard error is full.
  *
  * **It is C because `stdout` is a macro.** Darwin's `<stdio.h>` defines it to `__stdoutp`, glibc and
  * musl to their own names, so no `extern` written in sysl reaches the stream by one spelling
@@ -38,13 +38,6 @@
 
 /* No descriptor here is put in non-blocking mode behind a program's back, so stdio does the writing. */
 
-#if defined(_WIN32)
-#include <io.h>
-#define write _write
-#else
-#include <unistd.h>
-#endif
-
 size_t sysl_stdout_write(const unsigned char *p, size_t n) {
     return fwrite(p, 1, n, stdout);
 }
@@ -57,17 +50,10 @@ int sysl_flush_all(void) {
     return fflush(NULL);
 }
 
-void sysl_stderr_write(const unsigned char *p, size_t n) {
-    size_t at = 0;
-
-    while (at < n) {
-        size_t left = n - at;
-        long k = (long)write(2, p + at, left > (1 << 30) ? (1 << 30) : (unsigned)left);
-
-        if (k <= 0) return;
-
-        at += (size_t)k;
-    }
+int sysl_write_waits(int fd, int again) {
+    (void)fd;
+    (void)again;
+    return 0;
 }
 
 #else
@@ -400,10 +386,16 @@ __attribute__((destructor)) static void at_exit(void) {
     funlockfile(stdout);
 }
 
-/* Writes `n` bytes to standard error, which has no buffer in front of it: they have left when this
- * returns. A real error ends it, there being nowhere left to report that to. */
-void sysl_stderr_write(const unsigned char *p, size_t n) {
-    send_all(2, p, n, NULL, 0);
+/* Whether a `write` to `fd` that has just failed is to be tried again: a full descriptor, which has been
+ * waited for when this answers, and a signal. `again` is non-zero where the write before it failed too.
+ * Asked straight after the call, so nothing can have overwritten `errno`. */
+int sysl_write_waits(int fd, int again) {
+    if (errno == EINTR) return 1;
+
+    if (errno != EAGAIN && errno != EWOULDBLOCK) return 0;
+
+    wait_writable(fd, again);
+    return 1;
 }
 
 #endif
