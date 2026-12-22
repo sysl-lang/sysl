@@ -662,6 +662,7 @@ struct Child
     private err_path: string
     private answer: Option[Result[Output, IoError]]
     private pgid: i64
+    private cost: Option[Usage]
 ```
 
 A child that has been started and not yet waited for.
@@ -689,6 +690,8 @@ end on its own and `wait` reads what it wrote afterwards, in whatever order the 
 | `pid` | `pid(self) -> int` | The process id of this child: the number `kill` and a wait by pid name. |
 | `wait` | `wait(*self) -> Result[Output, IoError]` | Wait for the child to end, and answer what `capture` would have answered for it. |
 | `try_wait` | `try_wait(*self) -> Result[Option[Output], IoError]` | Whether the child has ended, **without waiting for it**: `Ok(None)` while it runs, and once it has ended, what `wait` would have answered -- the same `Output`, its files read and removed. |
+| `wait_usage` | `wait_usage(*self) -> Result[(Output, Usage), IoError]` | `wait`, answering beside the `Output` what the child cost: its processor time, its own and that of every descendant it waited for, and the most memory it held (`Usage`) -- the kernel's own peak, not a sample. |
+| `try_wait_usage` | `try_wait_usage(*self) -> Result[Option[(Output, Usage)], IoError]` | `try_wait`, answering beside the `Output` what the child cost once it has ended: `Ok(None)` while it runs, then `Some` of what `wait_usage` would have said. |
 | `kill` | `kill(*self, signal: int = 15) -> Result[unit, IoError]` | Sends the child the signal numbered `signal` -- 15, the default, asks it to stop, and 9 makes it -- without waiting for it; `wait` then answers `Signalled` with the number, if the signal was what ended it. |
 
 ### `Children`

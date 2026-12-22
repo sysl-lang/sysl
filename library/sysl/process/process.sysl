@@ -579,6 +579,7 @@ struct Child
     private err_path: string
     private answer: Option[Result[Output, IoError]]
     private pgid: i64
+    private cost: Option[Usage]
 
     /** The process group the child was started in: its own pid for `Group.New`, the joined group's
      * number for `Join`, and this program's for `Inherit`. A `Join` of a later child names it.
@@ -624,6 +625,61 @@ struct Child
             Some(s) -> self.finished(Ok(s)).map((o) -> Some(o))
             None -> Ok(None)
     end try_wait
+
+    /** `wait`, answering beside the `Output` what the child cost: its processor time, its own and
+     * that of every descendant it waited for, and the most memory it held (`Usage`) -- the kernel's
+     * own peak, not a sample.
+     *
+     *     val (out, cost) = start("make", ["-j8"])?.wait_usage()?
+     *
+     * The deadline is kept and the files are read and removed as `wait` does them, and a child
+     * stopped at its deadline is `TimedOut` with what it had cost by then. **It is the same wait as
+     * `wait`**, the child reaped once: waiting again -- either way -- answers the first answer, and
+     * `wait_usage` again answers the same `Usage`. A child a plain `wait` or `try_wait` already
+     * reaped is `Other(10)` (`ECHILD`) here, its cost gone with it; ask this way from the start to
+     * have both.
+     */
+    @blocks
+    wait_usage(*self) -> Result[(Output, Usage), IoError]
+        self.answer match
+            Some(r) -> return self.recalled(r)
+            None -> ()
+
+        ended_usage(self.id, self.began, self.timeout) match
+            Ok((s, u)) -> self.settled(s, u)
+            Err(x) -> Err(self.finished(Err(x)).unwrap_err())
+    end wait_usage
+
+    /** `try_wait`, answering beside the `Output` what the child cost once it has ended: `Ok(None)`
+     * while it runs, then `Some` of what `wait_usage` would have said. Like `try_wait` it reaps the
+     * child at that moment and does not enforce `timeout`.
+     */
+    try_wait_usage(*self) -> Result[Option[(Output, Usage)], IoError]
+        self.answer match
+            Some(r) -> return self.recalled(r).map((t) -> Some(t))
+            None -> ()
+
+        polled_usage(self.id)? match
+            Some((s, u)) -> self.settled(s, u).map((t) -> Some(t))
+            None -> Ok(None)
+    end try_wait_usage
+
+    // The answer a usage wait gives for a child that ended with `s` costing `u`: the output read and
+    // the files removed, the cost remembered beside it.
+    private settled(*self, s: Status, u: Usage) -> Result[(Output, Usage), IoError]
+        self.cost = Some(u)
+
+        self.finished(Ok(s)).map((o) -> (o, u))
+    end settled
+
+    // What an earlier wait answered, with the cost it recorded -- none if a plain wait reaped it.
+    private recalled(self, r: Result[Output, IoError]) -> Result[(Output, Usage), IoError]
+        val o = r?
+
+        self.cost match
+            Some(u) -> Ok((o, u))
+            None -> Err(IoError.Other(unaccounted))
+    end recalled
 
     // What the child left, once it has ended: removed whatever happened, so that a failed child
     // leaves nothing behind, and kept as the answer every later wait gives.
@@ -701,7 +757,7 @@ start(program: string, args: []const string = [], dir: string = "", env: []const
 
     begun_to(program, args, env, inherit_env, dir, stdin, Stdio.ToPath(out_path), err_to, pgid,
              foreground) match
-        Ok((pid, at)) -> Ok(Child(pid, at, timeout, out_path, e, None, pgid))
+        Ok((pid, at)) -> Ok(Child(pid, at, timeout, out_path, e, None, pgid, None))
         Err(x) ->
             _ = remove_file(out_path)
 
