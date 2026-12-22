@@ -93,10 +93,10 @@ What happened to a watched file or directory, or to an entry of a watched direct
 ### `Event`
 
 ```sysl
-struct Event
+struct Event[P: PathLike = string]
     change: Change
-    path: string
-    to: Option[string]
+    path: P
+    to: Option[P]
     watch: Option[Watch]
 ```
 
@@ -104,7 +104,8 @@ One change: what it was, the path it concerns, the new path of a rename where it
 the watch that saw it.
 
 `path` is built from the path the watch was added with -- the path itself for a watched object, or
-that path joined to an entry's name -- so a relative path added is a relative path reported.
+that path joined to an entry's name -- so a relative path added is a relative path reported. `Event`
+written alone holds `string` paths, and `Event[[]u8]` the bytes `read[[]u8]()` answers.
 
 ### `Watch`
 
@@ -132,9 +133,9 @@ program's to order, as it is in C.
 | Member | Signature | Description |
 |---|---|---|
 | `open` | `open() -> Result[Watcher, IoError]` | A watcher watching nothing yet. |
-| `add` | `add(self, path: string) -> Result[Watch, IoError]` | Start watching the file or directory at `path`, answering the watch its events will name. |
+| `add` | `add[P: PathLike](self, path: P) -> Result[Watch, IoError]` | Start watching the file or directory at `path`, answering the watch its events will name. |
 | `remove` | `remove(self, w: Watch) -> Result[unit, IoError]` | Stop a watch: no event of it is read afterwards, including one that happened before the call and was not yet read. |
-| `read` | `read(self) -> Result[Buf[Event], IoError]` | Every change there is to report, in the order it was seen -- or none, at once, where there is nothing. |
+| `read` | `read[P: PathLike = string](self) -> Result[Buf[Event[P]], IoError]` | Every change there is to report, in the order it was seen -- or none, at once, where there is nothing. |
 | `fd` | `fd(self) -> Result[int, IoError]` | The watcher's descriptor, lent: readable while there is something to `read`, for registering with a `sysl.io.poll.Poller` or waiting on with `sysl.io.wait.ready`. |
 | `close` | `close(self) -> Result[unit, IoError]` | Close the descriptor and every watch now, rather than when the last copy goes, and say whether that worked. |
 

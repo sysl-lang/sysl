@@ -49,7 +49,7 @@ so leaving them out costs a later release nothing.
 
 ## Index
 
-[`max_unix_path`](#max_unix_path) [`ipv4`](#ipv4) [`ipv6`](#ipv6) [`peer_closed`](#peer_closed) [`resolve`](#resolve) [`resolve_passive`](#resolve_passive) [`socket`](#socket) [`timed_out`](#timed_out) [`udp_socket`](#udp_socket) [`unix`](#unix) [`unix_connect`](#unix_connect) [`unix_listen`](#unix_listen) [`would_block`](#would_block) [`Address`](#address) [`Family`](#family) [`PeerCredentials`](#peercredentials) [`Shutdown`](#shutdown) [`Socket`](#socket-1) [`UdpSocket`](#udpsocket) [`UnixAddress`](#unixaddress) [`UnixListener`](#unixlistener) [Display for Address](#display-for-address) [Display for Socket](#display-for-socket) [Display for UdpSocket](#display-for-udpsocket) [Display for UnixAddress](#display-for-unixaddress) [Display for UnixListener](#display-for-unixlistener)
+[`max_unix_path`](#max_unix_path) [`ipv4`](#ipv4) [`ipv6`](#ipv6) [`peer_closed`](#peer_closed) [`resolve`](#resolve) [`resolve_passive`](#resolve_passive) [`socket`](#socket) [`timed_out`](#timed_out) [`udp_socket`](#udp_socket) [`unix`](#unix) [`unix_connect`](#unix_connect) [`unix_listen`](#unix_listen) [`would_block`](#would_block) [`Address`](#address) [`Family`](#family) [`PeerCredentials`](#peercredentials) [`Shutdown`](#shutdown) [`Socket`](#socket-1) [`UdpSocket`](#udpsocket) [`UnixAddress`](#unixaddress) [`UnixListener`](#unixlistener) [Display for Address](#display-for-address) [Display for Socket](#display-for-socket) [Display for UdpSocket](#display-for-udpsocket) [Display for UnixAddress[P]](#display-for-unixaddressp) [Display for UnixListener](#display-for-unixlistener)
 
 ## Constants
 
@@ -159,7 +159,7 @@ A datagram socket of the family an address belongs to, ready to be bound or conn
 ### `unix`
 
 ```sysl
-unix(path: string) -> Result[UnixAddress, IoError]
+unix[P: PathLike](path: P) -> Result[UnixAddress[P], IoError]
 ```
 
 The Unix domain address at `path`, absolute or relative to the working directory.
@@ -172,7 +172,7 @@ Linux's abstract namespace, a path starting with a zero byte, is not offered.
 ### `unix_connect`
 
 ```sysl
-unix_connect(to: UnixAddress) -> Result[Socket, IoError]
+unix_connect[P: PathLike](to: UnixAddress[P]) -> Result[Socket, IoError]
 ```
 
 A stream connected to the Unix domain socket at `to`. Nothing listening there is `NotFound` when
@@ -181,7 +181,7 @@ there is no file, and refused (`ECONNREFUSED`) when the file is a socket nobody 
 ### `unix_listen`
 
 ```sysl
-unix_listen(at: UnixAddress, backlog: int = 128) -> Result[UnixListener, IoError]
+unix_listen[P: PathLike](at: UnixAddress[P], backlog: int = 128) -> Result[UnixListener, IoError]
 ```
 
 Make the socket file at `at` and listen on it, with `backlog` connections allowed to queue.
@@ -362,8 +362,8 @@ It closes itself when its last copy goes, exactly as `Socket` does, and is share
 ### `UnixAddress`
 
 ```sysl
-struct UnixAddress
-    private at: string
+struct UnixAddress[P: PathLike = string]
+    private at: P
 ```
 
 Where a Unix domain socket is: a path in the filesystem, which `unix` checks the platform's
@@ -373,9 +373,12 @@ The socket file it names is made by `unix_listen` and **is not removed by anythi
 `sysl.fs.remove_file` is the call, before listening again at the same path and after the listener
 is closed. Who may connect is the file's permission bits, which `sysl.fs.set_permissions` sets.
 
+`UnixAddress` written alone is one made from a `string`; one made from a path's bytes is a
+`UnixAddress[[]u8]`.
+
 | Member | Signature | Description |
 |---|---|---|
-| `path` | `path(self) -> string` | The path, exactly as it was given. |
+| `path` | `path(self) -> P` | The path, exactly as it was given. |
 
 ### `UnixListener`
 
@@ -419,13 +422,13 @@ impl Display for Socket
 impl Display for UdpSocket
 ```
 
-### Display for UnixAddress
+### Display for UnixAddress[P]
 
 ```sysl
-impl Display for UnixAddress
+impl[P: PathLike] Display for UnixAddress[P]
 ```
 
-So that printing one prints the path.
+So that printing one prints the path, bytes that are not UTF-8 shown as `from_utf8_lossy` shows them.
 
 ### Display for UnixListener
 

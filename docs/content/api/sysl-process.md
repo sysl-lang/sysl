@@ -70,7 +70,7 @@ the vector as it is given, so a path is a path whatever is in it.
 ### `capture`
 
 ```sysl
-capture(program: string, args: []const string = [], dir: string = "", env: []const Var = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Output, IoError]
+capture[P: PathLike, D: PathLike = string](program: P, args: []const string = [], dir: D = D.from_path_text(""), env: []const Var = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Output, IoError]
 ```
 
 Run a program, wait for it, and collect what it wrote to its standard output.
@@ -122,7 +122,7 @@ or less fails** with `Other(22)`. The answer is a snapshot, and a target with no
 ### `exec`
 
 ```sysl
-exec(program: string, args: []const string = [], env: []const Var = [], inherit_env: bool = true) -> IoError
+exec[P: PathLike](program: P, args: []const string = [], env: []const Var = [], inherit_env: bool = true) -> IoError
 ```
 
 Replaces this program with `program`, run with `args`, and answers only if that failed.
@@ -366,7 +366,7 @@ A target with no processes fails with `UNSUPPORTED`'s error.
 ### `run`
 
 ```sysl
-run(program: string, args: []const string = [], dir: string = "", env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdout: Stdio = Inherit, stderr: Stdio = Inherit, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Status, IoError]
+run[P: PathLike, D: PathLike = string](program: P, args: []const string = [], dir: D = D.from_path_text(""), env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdout: Stdio = Inherit, stderr: Stdio = Inherit, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Status, IoError]
 ```
 
 Run a program, wait for it, and say how it ended.
@@ -376,7 +376,8 @@ anything it reads comes from the same place. That is what makes this the call fo
 install or anything else whose output a person is watching go by.
 
 `dir` is where the child starts, and an empty one means wherever this program is. The child's
-directory is its own -- this program does not move.
+directory is its own -- this program does not move. `program` and `dir` are each a `string` or a
+path's bytes, as every path `sysl.fs` takes is.
 
 `timeout` is how many milliseconds the child may take, and zero -- the default -- means it may
 take as long as it likes. A child that outstays it is asked to stop and then made to, and the
@@ -461,7 +462,7 @@ it may not change its group either.
 ### `spawn`
 
 ```sysl
-spawn(program: string, args: []const string = [], dir: string = "", env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit, stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Spawned, IoError]
+spawn[P: PathLike, D: PathLike = string](program: P, args: []const string = [], dir: D = D.from_path_text(""), env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit, stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Spawned, IoError]
 ```
 
 Start a program with its three streams where the caller says, and answer it without waiting for it
@@ -496,7 +497,7 @@ there is none of -- and a program that ran and failed is a `Status` at the wait.
 ### `start`
 
 ```sysl
-start(program: string, args: []const string = [], dir: string = "", env: []const Var = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Child, IoError]
+start[P: PathLike, D: PathLike = string](program: P, args: []const string = [], dir: D = D.from_path_text(""), env: []const Var = [], stderr: bool = false, timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Child, IoError]
 ```
 
 Start a program and answer it as a `Child`, without waiting for it.
@@ -645,8 +646,8 @@ struct Child
     private[process] id: i32
     private began: i64
     private timeout: int
-    private out_path: string
-    private err_path: string
+    private out_path: []u8
+    private err_path: []u8
     private answer: Option[Result[Output, IoError]]
     private pgid: i64
 ```
@@ -858,6 +859,9 @@ meant to read, and `FromPath` as an output would open one it cannot write.
 **A `ToFile` or `FromFile` file stays open and stays the caller's to close**, the child having a copy
 of its own by the time the call returns; a file this module opened for a path is closed again. Both
 output streams may be pointed at one file, and then they share it as a shell's `>f 2>&1` does.
+
+`ToPath` and `FromPath` take a path that is text; one that is only bytes is opened first, as
+`ToFile(create(path)?)` or `FromFile(open(path)?)`.
 
 ### `Usage`
 

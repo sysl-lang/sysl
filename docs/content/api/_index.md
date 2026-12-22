@@ -56,7 +56,7 @@ These pages are generated from the library's own doc comments: every declaration
 | [`sysl.net`](sysl-net/) | Sockets -- a TCP stream, a UDP socket, a Unix domain stream -- and the names a host resolves to. |
 | [`sysl.net.hosted`](sysl-net-hosted/) |  |
 | [`sysl.net.sys`](sysl-net-sys/) |  |
-| [`sysl.path`](sysl-path/) | Path handling that is decided by the string alone. |
+| [`sysl.path`](sysl-path/) | Path handling that is decided by the path's own bytes alone. |
 | [`sysl.posix.rand`](sysl-posix-rand/) | A seed taken from the host, for a program that wants a different sequence on every run. |
 | [`sysl.posix.threads`](sysl-posix-threads/) | `sysl.threads` under the name it had when its threads were pthreads, kept for the programs that import it. |
 | [`sysl.posix.time`](sysl-posix-time/) | Reading the two clocks the host keeps, which is the one thing `sysl.time` deliberately cannot do. |

@@ -51,7 +51,7 @@ by being **present**, whatever it contains, so `NO_COLOR=0` means no colour and 
 ### `current_exe`
 
 ```sysl
-current_exe() -> Option[string]
+current_exe[P: PathLike = string]() -> Option[P]
 ```
 
 The absolute path of the running executable with every symbolic link resolved, or `None` where the
@@ -61,6 +61,8 @@ target cannot say or the path is not UTF-8.
 path or through a symlink (a Homebrew `bin/` entry) answers the real file, so a program can find
 what is installed beside it. macOS asks the loader and Linux reads `/proc/self/exe`; both are then
 passed through `realpath`. Any other target answers `None`.
+
+`current_exe[[]u8]()` answers the path's bytes, so a path that is not UTF-8 is answered too.
 
 ### `get`
 

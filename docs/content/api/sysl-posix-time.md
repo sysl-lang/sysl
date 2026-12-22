@@ -312,7 +312,7 @@ why nothing here parses it: the database's own layout is the naming scheme.
 ### `zone_data_in`
 
 ```sysl
-zone_data_in(root: string, name: string) -> Result[[]u8, IoError]
+zone_data_in[P: PathLike](root: P, name: string) -> Result[[]u8, IoError]
 ```
 
 The same, from a database somewhere else -- a copy shipped with an application, a mount, or a

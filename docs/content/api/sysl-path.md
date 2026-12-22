@@ -4,7 +4,7 @@ layout: api-module
 headingShift: 0
 slugStyle: github
 module: sysl.path
-summary: "Path handling that is decided by the string alone."
+summary: "Path handling that is decided by the path's own bytes alone."
 ---
 
 **This module requires nothing, and that is the whole reason it is not part of `sysl.fs`.** A
@@ -31,19 +31,23 @@ to something.**
 
 One separator, `/`, and no drive letters. That is the whole of the platform question for every
 target this compiler has, and stating it is cheaper than an abstraction over a Windows nobody here
-can test. A path is a plain `string` rather than a type of its own, which is what `sysl.fs` takes
-everywhere and what lets the whole of `sysl.text` apply to one for free.
+can test. A path is a plain `string` rather than a type of its own, which is what lets the whole of
+`sysl.text` apply to one for free.
+
+**A path that is not text is its bytes.** Every function here, as every call of `sysl.fs`, takes a
+`string`, a `[]u8` or a `[]const u8` and answers the type it was given; `PathLike` is the trait that
+says so, and why a file name may not be text at all.
 
 ## Index
 
-[`components`](#components) [`extension`](#extension) [`file_name`](#file_name) [`is_absolute`](#is_absolute) [`is_relative`](#is_relative) [`is_valid_pattern`](#is_valid_pattern) [`join`](#join) [`join_all`](#join_all) [`matches`](#matches) [`normalize`](#normalize) [`parent`](#parent) [`relative_to`](#relative_to) [`separator`](#separator) [`stem`](#stem)
+[`components`](#components) [`extension`](#extension) [`file_name`](#file_name) [`is_absolute`](#is_absolute) [`is_relative`](#is_relative) [`is_valid_pattern`](#is_valid_pattern) [`join`](#join) [`join_all`](#join_all) [`matches`](#matches) [`normalize`](#normalize) [`parent`](#parent) [`relative_to`](#relative_to) [`separator`](#separator) [`stem`](#stem) [`PathLike`](#pathlike) [PathLike for []const u8](#pathlike-for-const-u8) [PathLike for []u8](#pathlike-for-u8) [PathLike for string](#pathlike-for-string)
 
 ## Functions
 
 ### `components`
 
 ```sysl
-components(p: string) -> []string
+components[P: PathLike](p: P) -> []P
 ```
 
 The pieces between the separators, with empty ones dropped.
@@ -56,7 +60,7 @@ and doing it silently here would leave no way to see a path as written.
 ### `extension`
 
 ```sysl
-extension(p: string) -> Option[string]
+extension[P: PathLike](p: P) -> Option[P]
 ```
 
 What follows the final dot in the file name, where there is one to follow.
@@ -69,7 +73,7 @@ says it is extended and then does not say with what.
 ### `file_name`
 
 ```sysl
-file_name(p: string) -> Option[string]
+file_name[P: PathLike](p: P) -> Option[P]
 ```
 
 The last component, or nothing where the path names no file.
@@ -81,7 +85,7 @@ back something no caller can use as a name.
 ### `is_absolute`
 
 ```sysl
-is_absolute(p: string) -> bool
+is_absolute[P: PathLike](p: P) -> bool
 ```
 
 Whether the path starts at the root.
@@ -89,7 +93,7 @@ Whether the path starts at the root.
 ### `is_relative`
 
 ```sysl
-is_relative(p: string) -> bool
+is_relative[P: PathLike](p: P) -> bool
 ```
 
 Whether the path does not start at the root: the negation of `is_absolute`, so the empty path is relative.
@@ -97,7 +101,7 @@ Whether the path does not start at the root: the negation of `is_absolute`, so t
 ### `is_valid_pattern`
 
 ```sysl
-is_valid_pattern(pattern: string) -> bool
+is_valid_pattern[G: PathLike](pattern: G) -> bool
 ```
 
 Whether `pattern` is one `matches` can act on: every `[` closed, and no `\` at the end.
@@ -109,7 +113,7 @@ left a bracket open, rather than letting them read an empty result as "nothing h
 ### `join`
 
 ```sysl
-join(a: string, b: string) -> string
+join[P: PathLike](a: P, b: P) -> P
 ```
 
 Two paths laid end to end.
@@ -122,10 +126,12 @@ putting the first in front of it would name somewhere neither of them meant.
 An empty piece on either side contributes nothing, and exactly one separator is written between
 two non-empty ones however many the first one ended with.
 
+Both are the one type, so text is joined to a byte name as its bytes: `join(dir.bytes, name)`.
+
 ### `join_all`
 
 ```sysl
-join_all(parts: []const string) -> string
+join_all[P: PathLike = string](parts: []const P) -> P
 ```
 
 Every piece joined in turn, which is what building a path out of parts actually looks like:
@@ -135,7 +141,7 @@ Every piece joined in turn, which is what building a path out of parts actually 
 ### `matches`
 
 ```sysl
-matches(pattern: string, p: string) -> bool
+matches[G: PathLike, P: PathLike](pattern: G, p: P) -> bool
 ```
 
 Whether `p` matches `pattern`.
@@ -167,7 +173,7 @@ before running a walk that will silently find nothing.
 ### `normalize`
 
 ```sysl
-normalize(p: string) -> string
+normalize[P: PathLike](p: P) -> P
 ```
 
 `.` and `..` resolved by string surgery, with no disk touched. **Read the warning at the head of
@@ -184,7 +190,7 @@ answering with it would hand back something no other function here accepts.
 ### `parent`
 
 ```sysl
-parent(p: string) -> Option[string]
+parent[P: PathLike](p: P) -> Option[P]
 ```
 
 Everything above the last component, or nothing where there is nothing above it.
@@ -196,7 +202,7 @@ since naming it would mean asking where the program is.
 ### `relative_to`
 
 ```sysl
-relative_to(p: string, base: string) -> Option[string]
+relative_to[P: PathLike](p: P, base: P) -> Option[P]
 ```
 
 One path expressed against another, or nothing where it cannot be.
@@ -205,7 +211,7 @@ Both are normalized first, so `relative_to("/a/./b", "/a")` is `b`. It answers n
 two do not agree about starting at the root -- an absolute path has no expression against a
 relative one without knowing where the program is, which is a question for `sysl.fs` -- and when
 the base climbs above what is written, since a `..` in the base names a directory whose name is
-not in the string.
+not in the path.
 
 A path expressed against itself is `.`, which is `normalize`'s answer for a path that cancels to
 nothing and is what every caller then joins onto.
@@ -221,8 +227,71 @@ The byte that separates one component from the next.
 ### `stem`
 
 ```sysl
-stem(p: string) -> Option[string]
+stem[P: PathLike](p: P) -> Option[P]
 ```
 
 The file name with its extension and the dot before it taken off. `/a/b.tar.gz` has `b.tar`,
 since the extension is what follows the *final* dot.
+
+## Traits
+
+### `PathLike`
+
+```sysl
+trait PathLike
+    path_bytes(*const self) -> []const u8
+    path_slice(self, lo: usize, hi: usize) -> Self
+    path_concat(parts: []const Self) -> Self
+    from_path_text(text: string) -> Self
+    from_path_bytes(bytes: []u8) -> Result[Self, Utf8Error]
+```
+
+What a path may be given as: a `string`, or the bytes of one (`[]u8`, `[]const u8`).
+
+**A file name is bytes, and on Linux it is any bytes but `/` and NUL**, so a name that is not UTF-8
+is a legal one that no `string` can hold. Every call of this module, of `sysl.fs` and of the others
+that take a path takes either, and **answers with what it was given**: `join` of two strings is a
+`string`, and `sysl.fs.entries` of a byte path lists byte names. A program that has to reach every
+file whatever it is called works in bytes from the start, and one that shows names to people works
+in `string` and is told, with `InvalidUtf8`, about the name it cannot show.
+
+```
+for name in entries("inbox".bytes)?.view() do remove_file(join("inbox".bytes, name))?
+```
+
+A call that answers a path without taking one (`sysl.fs.current_dir`) answers a `string` unless it
+is asked for the bytes: `current_dir[[]u8]()`.
+
+Where a call answers bytes, they may be a view of the bytes it was given rather than a copy, as a
+piece of a `string` is; a caller that goes on writing to its buffer copies the answer first.
+
+The members are for writing a function that is generic as these are. A program calling the functions
+needs none of them, nor the trait's name.
+
+| Member | Signature | Description |
+|---|---|---|
+| `path_bytes` | `path_bytes(*const self) -> []const u8` | The path's bytes, viewed where the caller holds it. |
+| `path_slice` | `path_slice(self, lo: usize, hi: usize) -> Self` | The bytes from `lo` up to `hi`. |
+| `path_concat` | `path_concat(parts: []const Self) -> Self` | The parts one after another, with nothing between them. |
+| `from_path_text` | `from_path_text(text: string) -> Self` | Text as a path, which it always is. |
+| `from_path_bytes` | `from_path_bytes(bytes: []u8) -> Result[Self, Utf8Error]` | Bytes the platform answered, as a path; a `string` refuses them where they are not UTF-8. |
+
+## Implementations
+
+### PathLike for []const u8
+
+```sysl
+impl PathLike for []const u8
+```
+
+### PathLike for []u8
+
+```sysl
+impl PathLike for []u8
+```
+
+### PathLike for string
+
+```sysl
+impl PathLike for string
+```

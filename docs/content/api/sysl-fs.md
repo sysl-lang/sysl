@@ -21,7 +21,7 @@ handling away from every program with no operating system to ask. Deciding what 
 
 ## Index
 
-[`unchanged`](#unchanged) [`append`](#append) [`append_bytes`](#append_bytes) [`append_text`](#append_text) [`cache_dir`](#cache_dir) [`canonicalize`](#canonicalize) [`config_dir`](#config_dir) [`copy_dir_all`](#copy_dir_all) [`copy_file`](#copy_file) [`create`](#create) [`create_update`](#create_update) [`current_dir`](#current_dir) [`data_dir`](#data_dir) [`entries`](#entries) [`entry_bytes`](#entry_bytes) [`executable`](#executable) [`exists`](#exists) [`from_errno`](#from_errno) [`get_xattr`](#get_xattr) [`hard_link`](#hard_link) [`home_dir`](#home_dir) [`is_dir`](#is_dir) [`is_file`](#is_file) [`is_link`](#is_link) [`link_get_xattr`](#link_get_xattr) [`link_list_xattrs`](#link_list_xattrs) [`link_metadata`](#link_metadata) [`link_remove_xattr`](#link_remove_xattr) [`link_set_times`](#link_set_times) [`link_set_xattr`](#link_set_xattr) [`list_xattrs`](#list_xattrs) [`make_dir`](#make_dir) [`make_dir_all`](#make_dir_all) [`make_temp_dir`](#make_temp_dir) [`map_file`](#map_file) [`metadata`](#metadata) [`open`](#open) [`open_dir`](#open_dir) [`open_options`](#open_options) [`open_uncached`](#open_uncached) [`open_update`](#open_update) [`open_with`](#open_with) [`page_size`](#page_size) [`pending_name`](#pending_name) [`publish_dir`](#publish_dir) [`publish_file`](#publish_file) [`read_bytes`](#read_bytes) [`read_link`](#read_link) [`read_text`](#read_text) [`readable`](#readable) [`remove_dir`](#remove_dir) [`remove_dir_all`](#remove_dir_all) [`remove_file`](#remove_file) [`remove_xattr`](#remove_xattr) [`rename`](#rename) [`rename_no_replace`](#rename_no_replace) [`set_current_dir`](#set_current_dir) [`set_link_owner`](#set_link_owner) [`set_modified`](#set_modified) [`set_owner`](#set_owner) [`set_permissions`](#set_permissions) [`set_times`](#set_times) [`set_xattr`](#set_xattr) [`size_of`](#size_of) [`space`](#space) [`symlink`](#symlink) [`temp_dir`](#temp_dir) [`temp_file`](#temp_file) [`temp_root`](#temp_root) [`truncate`](#truncate) [`walk`](#walk) [`writable`](#writable) [`write_bytes`](#write_bytes) [`write_bytes_atomic`](#write_bytes_atomic) [`write_text`](#write_text) [`write_text_atomic`](#write_text_atomic) [`Advice`](#advice) [`Dir`](#dir) [`Entry`](#entry) [`File`](#file) [`FileState`](#filestate) [`IoError`](#ioerror) [`Kind`](#kind) [`LockKind`](#lockkind) [`Mapped`](#mapped) [`MappedMut`](#mappedmut) [`Matching`](#matching) [`Meta`](#meta) [`OpenOptions`](#openoptions) [`Space`](#space-1) [`Walk`](#walk-1) [Display for Dir](#display-for-dir) [Display for File](#display-for-file) [Display for FileState](#display-for-filestate) [Display for IoError](#display-for-ioerror) [Display for Kind](#display-for-kind) [Display for Mapped](#display-for-mapped) [Display for MappedMut](#display-for-mappedmut) [Display for Matching](#display-for-matching) [Display for Walk](#display-for-walk) [Drop for Dir](#drop-for-dir) [Drop for FileState](#drop-for-filestate) [Drop for Mapped](#drop-for-mapped) [Drop for MappedMut](#drop-for-mappedmut) [Eq for IoError](#eq-for-ioerror) [Eq for Kind](#eq-for-kind) [Fallible for File](#fallible-for-file) [Iterate for Matching](#iterate-for-matching) [Iterate for Walk](#iterate-for-walk) [Positioned for File](#positioned-for-file) [ReadAt for File](#readat-for-file) [Reader for File](#reader-for-file) [WriteAt for File](#writeat-for-file) [Writer for File](#writer-for-file)
+[`unchanged`](#unchanged) [`append`](#append) [`append_bytes`](#append_bytes) [`append_text`](#append_text) [`cache_dir`](#cache_dir) [`canonicalize`](#canonicalize) [`config_dir`](#config_dir) [`copy_dir_all`](#copy_dir_all) [`copy_file`](#copy_file) [`create`](#create) [`create_update`](#create_update) [`current_dir`](#current_dir) [`data_dir`](#data_dir) [`entries`](#entries) [`entry_bytes`](#entry_bytes) [`executable`](#executable) [`exists`](#exists) [`from_errno`](#from_errno) [`get_xattr`](#get_xattr) [`hard_link`](#hard_link) [`home_dir`](#home_dir) [`is_dir`](#is_dir) [`is_file`](#is_file) [`is_link`](#is_link) [`link_get_xattr`](#link_get_xattr) [`link_list_xattrs`](#link_list_xattrs) [`link_metadata`](#link_metadata) [`link_remove_xattr`](#link_remove_xattr) [`link_set_times`](#link_set_times) [`link_set_xattr`](#link_set_xattr) [`list_xattrs`](#list_xattrs) [`make_dir`](#make_dir) [`make_dir_all`](#make_dir_all) [`make_temp_dir`](#make_temp_dir) [`map_file`](#map_file) [`metadata`](#metadata) [`open`](#open) [`open_dir`](#open_dir) [`open_options`](#open_options) [`open_uncached`](#open_uncached) [`open_update`](#open_update) [`open_with`](#open_with) [`page_size`](#page_size) [`pending_name`](#pending_name) [`publish_dir`](#publish_dir) [`publish_file`](#publish_file) [`read_bytes`](#read_bytes) [`read_link`](#read_link) [`read_text`](#read_text) [`readable`](#readable) [`remove_dir`](#remove_dir) [`remove_dir_all`](#remove_dir_all) [`remove_file`](#remove_file) [`remove_xattr`](#remove_xattr) [`rename`](#rename) [`rename_no_replace`](#rename_no_replace) [`set_current_dir`](#set_current_dir) [`set_link_owner`](#set_link_owner) [`set_modified`](#set_modified) [`set_owner`](#set_owner) [`set_permissions`](#set_permissions) [`set_times`](#set_times) [`set_xattr`](#set_xattr) [`size_of`](#size_of) [`space`](#space) [`symlink`](#symlink) [`temp_dir`](#temp_dir) [`temp_file`](#temp_file) [`temp_root`](#temp_root) [`truncate`](#truncate) [`walk`](#walk) [`writable`](#writable) [`write_bytes`](#write_bytes) [`write_bytes_atomic`](#write_bytes_atomic) [`write_text`](#write_text) [`write_text_atomic`](#write_text_atomic) [`Advice`](#advice) [`Dir`](#dir) [`Entry`](#entry) [`File`](#file) [`FileState`](#filestate) [`IoError`](#ioerror) [`Kind`](#kind) [`LockKind`](#lockkind) [`Mapped`](#mapped) [`MappedMut`](#mappedmut) [`Matching`](#matching) [`Meta`](#meta) [`OpenOptions`](#openoptions) [`Space`](#space-1) [`Walk`](#walk-1) [Display for Dir](#display-for-dir) [Display for File](#display-for-file) [Display for FileState](#display-for-filestate) [Display for IoError](#display-for-ioerror) [Display for Kind](#display-for-kind) [Display for Mapped](#display-for-mapped) [Display for MappedMut](#display-for-mappedmut) [Display for Matching[P]](#display-for-matchingp) [Display for Walk[P]](#display-for-walkp) [Drop for Dir](#drop-for-dir) [Drop for FileState](#drop-for-filestate) [Drop for Mapped](#drop-for-mapped) [Drop for MappedMut](#drop-for-mappedmut) [Eq for IoError](#eq-for-ioerror) [Eq for Kind](#eq-for-kind) [Fallible for File](#fallible-for-file) [Iterate for Matching[P]](#iterate-for-matchingp) [Iterate for Walk[P]](#iterate-for-walkp) [Positioned for File](#positioned-for-file) [ReadAt for File](#readat-for-file) [Reader for File](#reader-for-file) [WriteAt for File](#writeat-for-file) [Writer for File](#writer-for-file)
 
 ## Constants
 
@@ -40,13 +40,13 @@ has that id.
 ### `append`
 
 ```sysl
-append(path: string, mode: u32 = file_mode) -> Result[File, IoError]
+append[P: PathLike](path: P, mode: u32 = file_mode) -> Result[File, IoError]
 ```
 
 ### `append_bytes`
 
 ```sysl
-append_bytes(path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
+append_bytes[P: PathLike](path: P, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
 ```
 
 Writes the bytes at the end of the file, making it if it is not there. Each call lands after
@@ -58,7 +58,7 @@ is already there keeps its own.
 ### `append_text`
 
 ```sysl
-append_text(path: string, text: string, mode: u32 = file_mode) -> Result[unit, IoError]
+append_text[P: PathLike](path: P, text: string, mode: u32 = file_mode) -> Result[unit, IoError]
 ```
 
 `append_bytes` for text, with the same `mode`.
@@ -66,7 +66,7 @@ append_text(path: string, text: string, mode: u32 = file_mode) -> Result[unit, I
 ### `cache_dir`
 
 ```sysl
-cache_dir() -> Option[string]
+cache_dir[P: PathLike = string]() -> Option[P]
 ```
 
 Where a program's own cache belongs -- the things it can regenerate and would rather not.
@@ -82,7 +82,7 @@ the program's identity.
 ### `canonicalize`
 
 ```sysl
-canonicalize(path: string) -> Result[string, IoError]
+canonicalize[P: PathLike](path: P) -> Result[P, IoError]
 ```
 
 The path the filesystem agrees on: every `.`, every `..` and every symbolic link resolved, and
@@ -96,7 +96,7 @@ has to exist, which is the price of the real answer and is also a useful check i
 ### `config_dir`
 
 ```sysl
-config_dir() -> Option[string]
+config_dir[P: PathLike = string]() -> Option[P]
 ```
 
 Where a program's configuration belongs -- what a person edits, and what survives a reinstall.
@@ -112,7 +112,7 @@ to make the four look symmetrical would be putting files where nothing else on t
 ### `copy_dir_all`
 
 ```sysl
-copy_dir_all(from: string, to: string) -> Result[unit, IoError]
+copy_dir_all[P: PathLike, Q: PathLike](from: P, to: Q) -> Result[unit, IoError]
 ```
 
 A directory and everything under it copied, making the destination and everything under it.
@@ -135,12 +135,14 @@ needs the destination to appear whole or not at all copies to `pending_name(to)`
 `publish_dir` -- a copy built beside its destination rather than in `make_temp_dir`, since a rename
 only moves a directory within one filesystem, and that rename is the only atomicity a filesystem has.
 
-The source may be a plain file, in which case this is `copy_file` with the mode carried.
+The source may be a plain file, in which case this is `copy_file` with the mode carried. As in
+`remove_dir_all`, the names inside need not be UTF-8, nor need what a link inside points at; each is
+reproduced byte for byte.
 
 ### `copy_file`
 
 ```sysl
-copy_file(from: string, to: string) -> Result[unit, IoError]
+copy_file[P: PathLike, Q: PathLike](from: P, to: Q) -> Result[unit, IoError]
 ```
 
 One file copied to another path, replacing whatever was at the destination.
@@ -161,13 +163,13 @@ intended is the kind of surprise a library should not spring.
 ### `create`
 
 ```sysl
-create(path: string, mode: u32 = file_mode) -> Result[File, IoError]
+create[P: PathLike](path: P, mode: u32 = file_mode) -> Result[File, IoError]
 ```
 
 ### `create_update`
 
 ```sysl
-create_update(path: string, mode: u32 = file_mode) -> Result[File, IoError]
+create_update[P: PathLike](path: P, mode: u32 = file_mode) -> Result[File, IoError]
 ```
 
 A file opened for reading and writing that is **made where it is missing and emptied where it
@@ -177,7 +179,7 @@ exists**: `create`'s answer to the file already there, with `open_update`'s read
 ### `current_dir`
 
 ```sysl
-current_dir() -> Result[string, IoError]
+current_dir[P: PathLike = string]() -> Result[P, IoError]
 ```
 
 Where the program is, which nothing in the library could ask before.
@@ -189,10 +191,13 @@ should be and not where it was itself. This is the other half.
 thread is calling `set_current_dir` gets one of the two answers and no promise about which.
 Building an absolute path once at start-up is the shape that avoids the question.
 
+It answers a `string`, and `InvalidUtf8` where the directory's path is not one; `current_dir[[]u8]()`
+answers the exact bytes. Every call below that answers a path without taking one reads the same way.
+
 ### `data_dir`
 
 ```sysl
-data_dir() -> Option[string]
+data_dir[P: PathLike = string]() -> Option[P]
 ```
 
 Where a program's own data belongs -- what it wrote and cannot regenerate.
@@ -203,7 +208,7 @@ Where a program's own data belongs -- what it wrote and cannot regenerate.
 ### `entries`
 
 ```sysl
-entries(path: string) -> Result[Buf[string], IoError]
+entries[P: PathLike](path: P) -> Result[Buf[P], IoError]
 ```
 
 Every name in a directory, with `.` and `..` left out.
@@ -217,31 +222,34 @@ recursive walk that forgets the filter does not terminate.
 stable between two listings of one directory. A program that wants an order applies one; there is
 no order here to be relied on by accident.
 
-**A name that is not UTF-8 makes the whole call answer `InvalidUtf8`**, carrying the offset within
-that name. A POSIX name is bytes, and Linux will store any of them, so a program listing a directory
-it did not make can meet one. The whole call fails rather than the name being skipped, because a
-listing with a name silently missing is a wrong answer that looks like a right one -- a copy that
-leaves a file behind, a clean-up that leaves it in place. A program that has to carry on through
-such a directory lists it with `entry_bytes`, which answers every name as the bytes it is.
+**The names are what the path was**: `string`s for a `string`, and the exact bytes the filesystem
+holds for a path given as bytes (`entries("inbox".bytes)`), ready to `join` onto it.
+
+**Asked for text, a name that is not UTF-8 makes the whole call answer `InvalidUtf8`**, carrying the
+offset within that name. A POSIX name is bytes, and Linux will store any of them, so a program listing
+a directory it did not make can meet one. The whole call fails rather than the name being skipped,
+because a listing with a name silently missing is a wrong answer that looks like a right one -- a copy
+that leaves a file behind, a clean-up that leaves it in place. Asked for bytes, it never does.
 
 ### `entry_bytes`
 
 ```sysl
-entry_bytes(path: string) -> Result[Buf[[]u8], IoError]
+entry_bytes[P: PathLike](path: P) -> Result[Buf[[]u8], IoError]
 ```
 
 Every name in a directory as the bytes the filesystem holds, with `.` and `..` left out and in the
 same unpromised order as `entries`.
 
-**This is `entries` for a directory whose names need not be text** -- the one a program did not
-make, on a filesystem that stores whatever bytes it was given. It never answers `InvalidUtf8`; a
-caller decodes each name itself with `sysl.text.from_utf8`, and decides what a name that does not
-decode should become. The bytes are a copy, so they outlive the listing.
+**This is `entries` for a directory whose path is text and whose names need not be** -- the one a
+program did not make, on a filesystem that stores whatever bytes it was given. It never answers
+`InvalidUtf8`; a caller decodes each name itself with `sysl.text.from_utf8`, and decides what a name
+that does not decode should become. To reach what such a name names, join it to the directory's own
+bytes: `open(join(dir.bytes, name))`. The bytes are a copy, so they outlive the listing.
 
 ### `executable`
 
 ```sysl
-executable(path: string) -> bool
+executable[P: PathLike](path: P) -> bool
 ```
 
 Whether this program may execute what `path` names, as POSIX's `access` with `X_OK` answers it for
@@ -253,7 +261,7 @@ with any execute bit set. A path that is not there answers `false`.
 ### `exists`
 
 ```sysl
-exists(path: string) -> bool
+exists[P: PathLike](path: P) -> bool
 ```
 
 Whether there is anything at all at this path.
@@ -284,7 +292,7 @@ one that is not is `not_empty` above, which is why it is a call rather than a li
 ### `get_xattr`
 
 ```sysl
-get_xattr(path: string, name: string) -> Result[[]u8, IoError]
+get_xattr[P: PathLike](path: P, name: string) -> Result[[]u8, IoError]
 ```
 
 The value of the extended attribute `name` of what `path` names, following a symbolic link.
@@ -301,7 +309,7 @@ bytes. A value that grew between the two asks is asked for again rather than han
 ### `hard_link`
 
 ```sysl
-hard_link(existing: string, fresh: string) -> Result[unit, IoError]
+hard_link[P: PathLike, Q: PathLike](existing: P, fresh: Q) -> Result[unit, IoError]
 ```
 
 A second name for a file that already exists, in the same filesystem.
@@ -313,7 +321,7 @@ directory, both of which are the kernel's rules rather than this module's.
 ### `home_dir`
 
 ```sysl
-home_dir() -> Option[string]
+home_dir[P: PathLike = string]() -> Option[P]
 ```
 
 Where the user's home directory is, or `None` where the environment does not say.
@@ -323,10 +331,13 @@ as unset here**, which is where this differs from `sysl.env.get`: an empty strin
 reading of an environment and is not a place, and every specification that mentions the case says
 to treat it as absent.
 
+Asked for a `string`, one that is not UTF-8 is `None` as well, as `sysl.env.get` answers it, and
+`home_dir[[]u8]()` answers its bytes. The three below read the same way.
+
 ### `is_dir`
 
 ```sysl
-is_dir(path: string) -> bool
+is_dir[P: PathLike](path: P) -> bool
 ```
 
 Whether the path names a directory, asked of `stat` -- which follows a symbolic link, as every
@@ -338,7 +349,7 @@ directory instead.
 ### `is_file`
 
 ```sysl
-is_file(path: string) -> bool
+is_file[P: PathLike](path: P) -> bool
 ```
 
 Whether the path names a regular file, asked of `stat` and so following a symbolic link. A
@@ -349,7 +360,7 @@ not open as a directory.
 ### `is_link`
 
 ```sysl
-is_link(path: string) -> bool
+is_link[P: PathLike](path: P) -> bool
 ```
 
 Whether the path itself is a symbolic link. It follows nothing, so a link to a directory answers
@@ -359,7 +370,7 @@ questions and both answers are right.
 ### `link_get_xattr`
 
 ```sysl
-link_get_xattr(path: string, name: string) -> Result[[]u8, IoError]
+link_get_xattr[P: PathLike](path: P, name: string) -> Result[[]u8, IoError]
 ```
 
 `get_xattr` about a symbolic link itself rather than what it points at. On a path that is not a
@@ -368,7 +379,7 @@ link, the two are the same question.
 ### `link_list_xattrs`
 
 ```sysl
-link_list_xattrs(path: string) -> Result[Buf[string], IoError]
+link_list_xattrs[P: PathLike](path: P) -> Result[Buf[string], IoError]
 ```
 
 `list_xattrs` about a symbolic link itself.
@@ -376,7 +387,7 @@ link_list_xattrs(path: string) -> Result[Buf[string], IoError]
 ### `link_metadata`
 
 ```sysl
-link_metadata(path: string) -> Result[Meta, IoError]
+link_metadata[P: PathLike](path: P) -> Result[Meta, IoError]
 ```
 
 The same, about the path **itself** -- so a symbolic link is described rather than followed.
@@ -388,7 +399,7 @@ behaviour available.
 ### `link_remove_xattr`
 
 ```sysl
-link_remove_xattr(path: string, name: string) -> Result[unit, IoError]
+link_remove_xattr[P: PathLike](path: P, name: string) -> Result[unit, IoError]
 ```
 
 `remove_xattr` on a symbolic link itself.
@@ -396,7 +407,7 @@ link_remove_xattr(path: string, name: string) -> Result[unit, IoError]
 ### `link_set_times`
 
 ```sysl
-link_set_times(path: string, accessed: Option[Instant], modified: Option[Instant]) -> Result[unit, IoError]
+link_set_times[P: PathLike](path: P, accessed: Option[Instant], modified: Option[Instant]) -> Result[unit, IoError]
 ```
 
 The same, on the path **itself**: a symbolic link's own times are set, and what it points at is
@@ -406,7 +417,7 @@ sets it, and a link that points nowhere is still a link whose times can be set.
 ### `link_set_xattr`
 
 ```sysl
-link_set_xattr(path: string, name: string, value: []const u8) -> Result[unit, IoError]
+link_set_xattr[P: PathLike](path: P, name: string, value: []const u8) -> Result[unit, IoError]
 ```
 
 `set_xattr` on a symbolic link itself, leaving what it points at untouched. macOS keeps attributes
@@ -415,7 +426,7 @@ on a link; Linux refuses a `user.` attribute there with `NotPermitted`.
 ### `list_xattrs`
 
 ```sysl
-list_xattrs(path: string) -> Result[Buf[string], IoError]
+list_xattrs[P: PathLike](path: P) -> Result[Buf[string], IoError]
 ```
 
 The names of every extended attribute of what `path` names, following a symbolic link, in the
@@ -425,12 +436,12 @@ none answers an empty list.
 **The list holds what this process may see**, not everything there is: Linux leaves out a
 `trusted.` attribute for a process without the privilege to read it, and macOS may hold names the
 system itself set (`com.apple.provenance`). A name that is not UTF-8 makes the whole call answer
-`InvalidUtf8` at the offset within that name, as `entries` does for a directory.
+`InvalidUtf8` at the offset within that name, whether the path was text or bytes.
 
 ### `make_dir`
 
 ```sysl
-make_dir(path: string) -> Result[unit, IoError]
+make_dir[P: PathLike](path: P) -> Result[unit, IoError]
 ```
 
 Makes one directory. The parent has to be there already: making a chain is a loop over path
@@ -440,7 +451,7 @@ filesystem, which this module does not answer.
 ### `make_dir_all`
 
 ```sysl
-make_dir_all(path: string) -> Result[unit, IoError]
+make_dir_all[P: PathLike](path: P) -> Result[unit, IoError]
 ```
 
 Every directory on the path made, from the topmost one that is missing down.
@@ -461,7 +472,7 @@ file) reports `AlreadyExists`. Neither is silently accepted.
 ### `make_temp_dir`
 
 ```sysl
-make_temp_dir(prefix: string) -> Result[string, IoError]
+make_temp_dir[P: PathLike](prefix: P) -> Result[P, IoError]
 ```
 
 `temp_dir` under the name it had first; the two are one call.
@@ -469,7 +480,7 @@ make_temp_dir(prefix: string) -> Result[string, IoError]
 ### `map_file`
 
 ```sysl
-map_file(path: string) -> Result[&Mapped, IoError]
+map_file[P: PathLike](path: P) -> Result[&Mapped, IoError]
 ```
 
 The file at `path`, mapped read-only into memory. The file is closed before this answers; the
@@ -482,7 +493,7 @@ and a target whose C library has no `mmap` answers "not supported on this target
 ### `metadata`
 
 ```sysl
-metadata(path: string) -> Result[Meta, IoError]
+metadata[P: PathLike](path: P) -> Result[Meta, IoError]
 ```
 
 Everything one `stat` answers about what a path names, following symbolic links.
@@ -494,7 +505,7 @@ make and the reason this answers a `Result` rather than an `Option`: "there is n
 ### `open`
 
 ```sysl
-open(path: string) -> Result[File, IoError]
+open[P: PathLike](path: P) -> Result[File, IoError]
 ```
 
 The three ways a program opens a file, named for what it means rather than for the flags it
@@ -511,7 +522,7 @@ exists keeps the mode it has. Bits above the twelve permission bits are dropped,
 ### `open_dir`
 
 ```sysl
-open_dir(path: string) -> Result[&Dir, IoError]
+open_dir[P: PathLike](path: P) -> Result[&Dir, IoError]
 ```
 
 The directory at `path`, held open to reach what is beneath it.
@@ -531,7 +542,7 @@ The empty set of options: a file opened with it is read, and must already be the
 ### `open_uncached`
 
 ```sysl
-open_uncached(path: string, create: bool = false) -> Result[File, IoError]
+open_uncached[P: PathLike](path: P, create: bool = false) -> Result[File, IoError]
 ```
 
 A file opened for reading and writing that **bypasses the operating system's page cache**:
@@ -549,7 +560,7 @@ mechanism answers "not supported on this target".
 ### `open_update`
 
 ```sysl
-open_update(path: string) -> Result[File, IoError]
+open_update[P: PathLike](path: P) -> Result[File, IoError]
 ```
 
 A file opened for reading **and** writing, which the three above cannot express between them: each
@@ -560,7 +571,7 @@ one that exists.
 ### `open_with`
 
 ```sysl
-open_with(path: string, options: OpenOptions) -> Result[File, IoError]
+open_with[P: PathLike](path: P, options: OpenOptions) -> Result[File, IoError]
 ```
 
 A file opened with exactly the options in `options` -- see `OpenOptions` for what each asks of the
@@ -577,7 +588,7 @@ The size in bytes of a page of memory, which a mapping is made and advised in.
 ### `pending_name`
 
 ```sysl
-pending_name(target: string) -> string
+pending_name[P: PathLike](target: P) -> P
 ```
 
 A name beside `target` that no other call -- in this process or in any other -- will answer.
@@ -589,7 +600,7 @@ says which entry it was going to become.
 ### `publish_dir`
 
 ```sysl
-publish_dir(pending: string, target: string) -> Result[unit, IoError]
+publish_dir[P: PathLike, Q: PathLike](pending: P, target: Q) -> Result[unit, IoError]
 ```
 
 Moves a finished directory from `pending` onto `target` -- unless another writer got there first.
@@ -609,7 +620,7 @@ wherever `sysl.fs` does.
 ### `publish_file`
 
 ```sysl
-publish_file(pending: string, target: string) -> Result[unit, IoError]
+publish_file[P: PathLike, Q: PathLike](pending: P, target: Q) -> Result[unit, IoError]
 ```
 
 Moves a finished file from `pending` onto `target`, replacing whatever was there.
@@ -622,7 +633,7 @@ the pending name is still one when it arrives.
 ### `read_bytes`
 
 ```sysl
-read_bytes(path: string) -> Result[[]u8, IoError]
+read_bytes[P: PathLike](path: P) -> Result[[]u8, IoError]
 ```
 
 Every byte of the file.
@@ -638,7 +649,7 @@ when the read ends. The loop stops on the first empty read, and asks afterwards 
 ### `read_link`
 
 ```sysl
-read_link(path: string) -> Result[string, IoError]
+read_link[P: PathLike](path: P) -> Result[P, IoError]
 ```
 
 What a symbolic link points at, exactly as it was written -- which may be relative, and may name
@@ -647,10 +658,14 @@ nothing at all.
 A path that is not a link reports `Other(22)`, which is `EINVAL`: "this is not the kind of thing
 that has a target". Ask `is_link` first where the difference matters.
 
+The answer is what the path was, and a link may point at any bytes: a `string` path whose link's
+target is not UTF-8 answers `InvalidUtf8`, and `read_link(p.bytes)` answers the target. `canonicalize`
+is the same.
+
 ### `read_text`
 
 ```sysl
-read_text(path: string) -> Result[string, IoError]
+read_text[P: PathLike](path: P) -> Result[string, IoError]
 ```
 
 The file as text, or `InvalidUtf8` carrying the offset of the first byte that is not.
@@ -664,7 +679,7 @@ file as Latin-1 -- reads `read_bytes` and decides for itself.
 ### `readable`
 
 ```sysl
-readable(path: string) -> bool
+readable[P: PathLike](path: P) -> bool
 ```
 
 Whether this program may read what `path` names, as POSIX's `access` with `R_OK` answers it for
@@ -674,7 +689,7 @@ is not there included.
 ### `remove_dir`
 
 ```sysl
-remove_dir(path: string) -> Result[unit, IoError]
+remove_dir[P: PathLike](path: P) -> Result[unit, IoError]
 ```
 
 Removes a directory, which has to be empty. A directory with anything in it reports
@@ -684,7 +699,7 @@ about, which is why `error.sysl` reads it through a call rather than a literal.
 ### `remove_dir_all`
 
 ```sysl
-remove_dir_all(path: string) -> Result[unit, IoError]
+remove_dir_all[P: PathLike](path: P) -> Result[unit, IoError]
 ```
 
 A directory and everything under it removed.
@@ -698,6 +713,9 @@ something outside the tree it was pointed at. `entries` says what is in a direct
 follows links, so the test here is `link_metadata` -- the one reading in the module that describes
 the path itself.
 
+**Whatever the names inside are, they go**: the tree is walked as bytes even where the path given is a
+`string`, so a name that is not UTF-8 is removed like any other.
+
 A path that is not there at all is success, except one holding a zero byte, which is `Other(22)`:
 it names nothing the filesystem could lack. A caller tearing down after a failure should not have
 to know how far the failure got.
@@ -705,7 +723,7 @@ to know how far the failure got.
 ### `remove_file`
 
 ```sysl
-remove_file(path: string) -> Result[unit, IoError]
+remove_file[P: PathLike](path: P) -> Result[unit, IoError]
 ```
 
 Removes a file, and refuses a directory rather than removing it: `unlink` is the call that draws
@@ -715,7 +733,7 @@ a program that meant one of them find out it had the other.
 ### `remove_xattr`
 
 ```sysl
-remove_xattr(path: string, name: string) -> Result[unit, IoError]
+remove_xattr[P: PathLike](path: P, name: string) -> Result[unit, IoError]
 ```
 
 The extended attribute `name` of what `path` names removed, following a symbolic link. One that is
@@ -725,7 +743,7 @@ it so and a caller that wants it to be matches the case away.
 ### `rename`
 
 ```sysl
-rename(from: string, to: string) -> Result[unit, IoError]
+rename[P: PathLike, Q: PathLike](from: P, to: Q) -> Result[unit, IoError]
 ```
 
 Moves a path to another name, replacing whatever was at the destination.
@@ -737,7 +755,7 @@ and worth knowing, since a program moving a file across devices has to read and 
 ### `rename_no_replace`
 
 ```sysl
-rename_no_replace(from: string, to: string) -> Result[unit, IoError]
+rename_no_replace[P: PathLike, Q: PathLike](from: P, to: Q) -> Result[unit, IoError]
 ```
 
 Moves a path to another name **only where nothing is there**, and reports `AlreadyExists` where
@@ -755,7 +773,7 @@ failure rather than a copy across filesystems.
 ### `set_current_dir`
 
 ```sysl
-set_current_dir(path: string) -> Result[unit, IoError]
+set_current_dir[P: PathLike](path: P) -> Result[unit, IoError]
 ```
 
 Moves the program. **It is process-wide**, which is the thing to know before reaching for it: a
@@ -768,7 +786,7 @@ the shell-like thing at the top, genuinely needs it.
 ### `set_link_owner`
 
 ```sysl
-set_link_owner(path: string, owner: u32, group: u32) -> Result[unit, IoError]
+set_link_owner[P: PathLike](path: P, owner: u32, group: u32) -> Result[unit, IoError]
 ```
 
 The owner and group of `path` **itself** set to `owner` and `group`, as `lchown(2)`: a symbolic link
@@ -780,7 +798,7 @@ path that is not there is `NotFound`; a target whose filesystem has no owners re
 ### `set_modified`
 
 ```sysl
-set_modified(path: string, when: Instant) -> Result[unit, IoError]
+set_modified[P: PathLike](path: P, when: Instant) -> Result[unit, IoError]
 ```
 
 The modification time of what `path` names -- a file or a directory -- set to `when`, and its
@@ -794,7 +812,7 @@ Times are kept to the resolution of the filesystem, so reading back with `metada
 ### `set_owner`
 
 ```sysl
-set_owner(path: string, owner: u32, group: u32) -> Result[unit, IoError]
+set_owner[P: PathLike](path: P, owner: u32, group: u32) -> Result[unit, IoError]
 ```
 
 The owner and group of what `path` names set to exactly `owner` and `group` -- the two numbers
@@ -808,7 +826,7 @@ whose filesystem has no owners reports `unsupported()`.
 ### `set_permissions`
 
 ```sysl
-set_permissions(path: string, mode: u32) -> Result[unit, IoError]
+set_permissions[P: PathLike](path: P, mode: u32) -> Result[unit, IoError]
 ```
 
 The permission bits set to exactly what is given. It is not a mask to add: `0o644` means the file
@@ -818,7 +836,7 @@ ends up `0o644` whatever it was, which is `chmod(2)`'s own meaning and the one a
 ### `set_times`
 
 ```sysl
-set_times(path: string, accessed: Option[Instant], modified: Option[Instant]) -> Result[unit, IoError]
+set_times[P: PathLike](path: P, accessed: Option[Instant], modified: Option[Instant]) -> Result[unit, IoError]
 ```
 
 The access time and the modification time of what `path` names set, following a symbolic link --
@@ -838,7 +856,7 @@ all keep exactly. A target whose filesystem cannot be told a time reports `unsup
 ### `set_xattr`
 
 ```sysl
-set_xattr(path: string, name: string, value: []const u8) -> Result[unit, IoError]
+set_xattr[P: PathLike](path: P, name: string, value: []const u8) -> Result[unit, IoError]
 ```
 
 The extended attribute `name` of what `path` names set to `value`, following a symbolic link. The
@@ -852,7 +870,7 @@ is `Other(22)`, as for `get_xattr`.
 ### `size_of`
 
 ```sysl
-size_of(path: string) -> Result[long, IoError]
+size_of[P: PathLike](path: P) -> Result[long, IoError]
 ```
 
 How many bytes the file holds. It opens the file to ask, so it reports the same failures an open
@@ -862,7 +880,7 @@ sizing a buffer needs and the one a bare number could not carry.
 ### `space`
 
 ```sysl
-space(path: string) -> Result[Space, IoError]
+space[P: PathLike](path: P) -> Result[Space, IoError]
 ```
 
 The size and the unused bytes of the filesystem that holds `path`, which may name a file or a
@@ -876,7 +894,7 @@ path that is not there is `NotFound`; a target that cannot say reports `unsuppor
 ### `symlink`
 
 ```sysl
-symlink(target: string, link: string) -> Result[unit, IoError]
+symlink[P: PathLike, Q: PathLike](target: P, link: Q) -> Result[unit, IoError]
 ```
 
 A symbolic link created at `link`, pointing at `target`.
@@ -890,7 +908,7 @@ made the link.
 ### `temp_dir`
 
 ```sysl
-temp_dir(prefix: string = "") -> Result[string, IoError]
+temp_dir[P: PathLike = string](prefix: P = P.from_path_text("")) -> Result[P, IoError]
 ```
 
 A directory that did not exist a moment ago and that nobody else can take, made with mode `0700`
@@ -908,10 +926,12 @@ A root that is not there answers `NotFound`, and one this process may not write 
 `PermissionDenied`. **A prefix holding a `/` or a NUL is refused** with `Other(22)`, `EINVAL`,
 before anything is made: it would name something other than one entry of the root.
 
+The path is what the prefix was, text or bytes; `temp_dir[[]u8]()` is the bytes with no prefix.
+
 ### `temp_file`
 
 ```sysl
-temp_file(prefix: string = "") -> Result[(File, string), IoError]
+temp_file[P: PathLike = string](prefix: P = P.from_path_text("")) -> Result[(File, P), IoError]
 ```
 
 A regular file that did not exist a moment ago and that nobody else can take, made inside
@@ -934,7 +954,7 @@ A root that is not there answers `NotFound`, and one this process may not write 
 ### `temp_root`
 
 ```sysl
-temp_root() -> string
+temp_root[P: PathLike = string]() -> P
 ```
 
 The directory temporary files go in, which `temp_dir` and `temp_file` make things inside.
@@ -948,13 +968,14 @@ Trailing slashes are dropped, so `s"${temp_root()}/name"` is the path the system
 It is read afresh at every call rather than once, so a program that sets `TMPDIR` for itself is
 answered with what it set. It is not checked: a `TMPDIR` naming nothing is answered as it is, and
 the failure is `temp_dir`'s or `temp_file`'s, where there is something to fail. A target whose
-hooks cannot answer, and a root whose name is not UTF-8 and so cannot be a `string`, are answered
+hooks cannot answer, and a root whose name is not UTF-8 where a `string` is asked for, are answered
 `/tmp`; `temp_dir` and `temp_file` report the second as `InvalidUtf8` and leave nothing behind.
+`temp_root[[]u8]()` answers the root's bytes whatever they are.
 
 ### `truncate`
 
 ```sysl
-truncate(path: string, length: long) -> Result[unit, IoError]
+truncate[P: PathLike](path: P, length: long) -> Result[unit, IoError]
 ```
 
 A file cut to a length, or extended to one with zeroes. It makes nothing: a path that is not
@@ -967,7 +988,7 @@ do not store.
 ### `walk`
 
 ```sysl
-walk(root: string) -> Walk
+walk[P: PathLike](root: P) -> Walk[P]
 ```
 
 Everything at or under a path, the path itself first.
@@ -978,7 +999,7 @@ what lets `copy_dir_all` be given either and do the right thing without asking f
 ### `writable`
 
 ```sysl
-writable(path: string) -> bool
+writable[P: PathLike](path: P) -> bool
 ```
 
 Whether this program may write what `path` names, as POSIX's `access` with `W_OK` answers it.
@@ -988,7 +1009,7 @@ whether a new file could be created at a missing path.
 ### `write_bytes`
 
 ```sysl
-write_bytes(path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
+write_bytes[P: PathLike](path: P, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
 ```
 
 Writes the bytes, replacing whatever was there and making the file if it was not.
@@ -1002,7 +1023,7 @@ included, whichever mode was asked for.
 ### `write_bytes_atomic`
 
 ```sysl
-write_bytes_atomic(path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
+write_bytes_atomic[P: PathLike](path: P, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
 ```
 
 Writes the bytes to `path` by way of a pending name, so a reader of `path` sees the whole of the
@@ -1021,7 +1042,7 @@ for here.
 ### `write_text`
 
 ```sysl
-write_text(path: string, text: string, mode: u32 = file_mode) -> Result[unit, IoError]
+write_text[P: PathLike](path: P, text: string, mode: u32 = file_mode) -> Result[unit, IoError]
 ```
 
 `write_bytes` for text, with the same `mode`.
@@ -1029,7 +1050,7 @@ write_text(path: string, text: string, mode: u32 = file_mode) -> Result[unit, Io
 ### `write_text_atomic`
 
 ```sysl
-write_text_atomic(path: string, text: string, mode: u32 = file_mode) -> Result[unit, IoError]
+write_text_atomic[P: PathLike](path: P, text: string, mode: u32 = file_mode) -> Result[unit, IoError]
 ```
 
 `write_bytes_atomic` for text, with the same `mode`.
@@ -1088,29 +1109,29 @@ own, and stays open after the directory is gone.
 | Member | Signature | Description |
 |---|---|---|
 | `fd` | `fd(self) -> int` | The descriptor, lent for a call this module does not make; the directory still closes it. |
-| `open` | `open(self, path: string) -> Result[File, IoError]` | The five ways a file is opened, as `sysl.fs.open`, `create`, `append`, `open_update` and `create_update` open one, with `path` beneath this directory. |
-| `create` | `create(self, path: string, mode: u32 = file_mode) -> Result[File, IoError]` |  |
-| `append` | `append(self, path: string, mode: u32 = file_mode) -> Result[File, IoError]` |  |
-| `open_update` | `open_update(self, path: string) -> Result[File, IoError]` |  |
-| `create_update` | `create_update(self, path: string, mode: u32 = file_mode) -> Result[File, IoError]` |  |
-| `open_with` | `open_with(self, path: string, options: OpenOptions) -> Result[File, IoError]` | A file opened with exactly the options in `options`, as `sysl.fs.open_with` opens one and with the same errors -- `create_new`'s `AlreadyExists` and `truncate`'s `Other(22)` without `write` among them -- with `path` beneath this directory and refused exactly as `open` refuses it. |
-| `read_bytes` | `read_bytes(self, path: string) -> Result[[]u8, IoError]` | The whole-file functions, as `sysl.fs.read_bytes`, `read_text`, `write_bytes` and `write_text` do them and with the same errors (the OS's reason for a failed write included), with `path` beneath this directory and refused exactly as `open` and `create` refuse it. |
-| `read_text` | `read_text(self, path: string) -> Result[string, IoError]` |  |
-| `write_bytes` | `write_bytes(self, path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]` |  |
-| `write_text` | `write_text(self, path: string, text: string, mode: u32 = file_mode) -> Result[unit, IoError]` |  |
-| `link_metadata` | `link_metadata(self, path: string) -> Result[Meta, IoError]` | What is at `path`, described as `sysl.fs.link_metadata` describes it: a link as the last component is reported as a link (`is_link()`), never followed. |
-| `exists` | `exists(self, path: string) -> bool` | Whether anything is at `path`, a link included. |
-| `remove_file` | `remove_file(self, path: string) -> Result[unit, IoError]` | Removes the file at `path`. |
-| `make_dir` | `make_dir(self, path: string) -> Result[unit, IoError]` | Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already, and it is born with `0o777` narrowed by the umask. |
-| `remove_dir` | `remove_dir(self, path: string) -> Result[unit, IoError]` | Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does: `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is never followed. |
-| `rename` | `rename(self, from: string, to: string) -> Result[unit, IoError]` | Moves `from` to `to`, **both beneath this directory**, replacing whatever was at `to`, as `sysl.fs.rename` does. |
-| `rename_no_replace` | `rename_no_replace(self, from: string, to: string) -> Result[unit, IoError]` | `rename` **only where nothing is at `to`**, as `sysl.fs.rename_no_replace` does it: the check and the move one operation in the kernel (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux, each between the two paths' directories), `AlreadyExists` where anything is there -- a link, even a dangling one, and the file being moved itself -- with both left untouched, and "not supported on this target" where neither call exists. |
+| `open` | `open[P: PathLike](self, path: P) -> Result[File, IoError]` | The five ways a file is opened, as `sysl.fs.open`, `create`, `append`, `open_update` and `create_update` open one, with `path` beneath this directory. |
+| `create` | `create[P: PathLike](self, path: P, mode: u32 = file_mode) -> Result[File, IoError]` |  |
+| `append` | `append[P: PathLike](self, path: P, mode: u32 = file_mode) -> Result[File, IoError]` |  |
+| `open_update` | `open_update[P: PathLike](self, path: P) -> Result[File, IoError]` |  |
+| `create_update` | `create_update[P: PathLike](self, path: P, mode: u32 = file_mode) -> Result[File, IoError]` |  |
+| `open_with` | `open_with[P: PathLike](self, path: P, options: OpenOptions) -> Result[File, IoError]` | A file opened with exactly the options in `options`, as `sysl.fs.open_with` opens one and with the same errors -- `create_new`'s `AlreadyExists` and `truncate`'s `Other(22)` without `write` among them -- with `path` beneath this directory and refused exactly as `open` refuses it. |
+| `read_bytes` | `read_bytes[P: PathLike](self, path: P) -> Result[[]u8, IoError]` | The whole-file functions, as `sysl.fs.read_bytes`, `read_text`, `write_bytes` and `write_text` do them and with the same errors (the OS's reason for a failed write included), with `path` beneath this directory and refused exactly as `open` and `create` refuse it. |
+| `read_text` | `read_text[P: PathLike](self, path: P) -> Result[string, IoError]` |  |
+| `write_bytes` | `write_bytes[P: PathLike](self, path: P, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]` |  |
+| `write_text` | `write_text[P: PathLike](self, path: P, text: string, mode: u32 = file_mode) -> Result[unit, IoError]` |  |
+| `link_metadata` | `link_metadata[P: PathLike](self, path: P) -> Result[Meta, IoError]` | What is at `path`, described as `sysl.fs.link_metadata` describes it: a link as the last component is reported as a link (`is_link()`), never followed. |
+| `exists` | `exists[P: PathLike](self, path: P) -> bool` | Whether anything is at `path`, a link included. |
+| `remove_file` | `remove_file[P: PathLike](self, path: P) -> Result[unit, IoError]` | Removes the file at `path`. |
+| `make_dir` | `make_dir[P: PathLike](self, path: P) -> Result[unit, IoError]` | Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already, and it is born with `0o777` narrowed by the umask. |
+| `remove_dir` | `remove_dir[P: PathLike](self, path: P) -> Result[unit, IoError]` | Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does: `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is never followed. |
+| `rename` | `rename[P: PathLike, Q: PathLike](self, from: P, to: Q) -> Result[unit, IoError]` | Moves `from` to `to`, **both beneath this directory**, replacing whatever was at `to`, as `sysl.fs.rename` does. |
+| `rename_no_replace` | `rename_no_replace[P: PathLike, Q: PathLike](self, from: P, to: Q) -> Result[unit, IoError]` | `rename` **only where nothing is at `to`**, as `sysl.fs.rename_no_replace` does it: the check and the move one operation in the kernel (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE` on Linux, each between the two paths' directories), `AlreadyExists` where anything is there -- a link, even a dangling one, and the file being moved itself -- with both left untouched, and "not supported on this target" where neither call exists. |
 
 ### `Entry`
 
 ```sysl
-struct Entry
-    path: string
+struct Entry[P: PathLike = string]
+    path: P
     depth: usize
     meta: Meta
 ```
@@ -1124,6 +1145,9 @@ The depth is from the root the walk was given, which is itself depth zero. A cal
 the tree somewhere else wants `sysl.path.relative_to` rather than this, but a caller that only
 needs to know how deep it has got -- a printer indenting, a search bounding itself -- would
 otherwise have to count separators.
+
+`Entry` written alone is the one a walk of a `string` reports, whose path is a `string`; a walk of
+bytes reports `Entry[[]u8]`.
 
 | Member | Signature | Description |
 |---|---|---|
@@ -1329,9 +1353,9 @@ a read of a page past the new end a signal. Dropping the last reference unmaps i
 ### `Matching`
 
 ```sysl
-struct Matching
-    private inner: Walk
-    private root: string
+struct Matching[P: PathLike = string]
+    private inner: Walk[P]
+    private root: P
     private pattern: string
 ```
 
@@ -1450,12 +1474,12 @@ total` on every filesystem, and the two are equal where nothing is held back.
 ### `Walk`
 
 ```sysl
-struct Walk
-    private stack: Buf[Frame]
-    private root: string
+struct Walk[P: PathLike = string]
+    private stack: Buf[Frame[P]]
+    private root: P
     private started: bool
     private up: bool
-    private open_next: Option[Entry]
+    private open_next: Option[Entry[P]]
     private pruned: bool
 ```
 
@@ -1477,11 +1501,15 @@ in between -- a lock directory, a temporary file. Such a name is skipped, and a 
 after it was reported is walked as an empty one. A root that does not exist when the walk starts
 is still an `Err`, since that is a path the caller named rather than one the walk found.
 
+**A walk of a `string` meeting a name that is not UTF-8 reports `InvalidUtf8` for the directory that
+holds it** and passes the directory's contents over, as `entries` does; `walk(root.bytes)` reports
+every entry whatever it is called.
+
 | Member | Signature | Description |
 |---|---|---|
-| `bottom_up` | `bottom_up(self) -> Walk` | The same walk, reporting a directory *after* everything under it. |
+| `bottom_up` | `bottom_up(self) -> Walk[P]` | The same walk, reporting a directory *after* everything under it. |
 | `skip_dir` | `skip_dir(*self) -> unit` | Do not descend into the directory just reported. |
-| `matching` | `matching(self, pattern: string) -> Matching` | The same walk, reporting only the entries whose path matches a glob. |
+| `matching` | `matching(self, pattern: string) -> Matching[P]` | The same walk, reporting only the entries whose path matches a glob. |
 
 ## Implementations
 
@@ -1542,18 +1570,18 @@ A mapping shows as how many bytes it maps, `Mapped(len: 4096)`, rather than as t
 impl Display for MappedMut
 ```
 
-### Display for Matching
+### Display for Matching[P]
 
 ```sysl
-impl Display for Matching
+impl[P: PathLike] Display for Matching[P]
 ```
 
 A filtered walk shows as its name and its pattern, quoted: `Matching("*.c")`.
 
-### Display for Walk
+### Display for Walk[P]
 
 ```sysl
-impl Display for Walk
+impl[P: PathLike] Display for Walk[P]
 ```
 
 A walk shows as its name and the root it walks, quoted: `Walk("src")`. Its stack of open
@@ -1638,16 +1666,16 @@ one type -- allowed, but a call could not say which it meant, since `failed` tak
 and a program that reads and writes a file has both traits in scope. Both requiring `Fallible`
 instead leaves this the single answer each of them reaches.
 
-### Iterate for Matching
+### Iterate for Matching[P]
 
 ```sysl
-impl Iterate for Matching
+impl[P: PathLike] Iterate for Matching[P]
 ```
 
-### Iterate for Walk
+### Iterate for Walk[P]
 
 ```sysl
-impl Iterate for Walk
+impl[P: PathLike] Iterate for Walk[P]
 ```
 
 ### Positioned for File
