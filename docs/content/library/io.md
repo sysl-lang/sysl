@@ -710,7 +710,7 @@ println(input.read(window).len, input.failed())
 **`lines`, `read_all`, `read_all_text` and `read_exact` stop at any empty read**, so none of them
 spins on a source with nothing yet, and none of them waits for it either: what they had is what they
 answer, and a last line may be a part of one. Use them over a descriptor that waits, or ask the reader
-afterwards which it was and wait with [`sysl.io.wait`](#waiting-with-a-time-limit--sysliowait).
+afterwards which it was and wait with [`sysl.io.wait`](#waiting-with-a-time-limit-sysl-io-wait).
 `read_failure` needs the `os` capability, as `sysl.fs` does; `would_block` needs nothing, so a board
 whose `sysl_io_read` hook answers `EWOULDBLOCK` negated gets the same three answers.
 
