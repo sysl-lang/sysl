@@ -5,6 +5,7 @@ module sysl.process
 import sysl.buf.{Buf, buf}
 import sysl.posix.time.sleep
 import sysl.time.millis
+import sysl.text.join
 import sysl.fs.{IoError, executable, link_metadata, make_temp_dir, metadata, remove_dir_all}
 import sysl.fs.{set_link_owner, set_owner, set_permissions, space, symlink, unchanged, write_text}
 import sysl.process.hosted.{meminfo_available, meminfo_field}
@@ -775,11 +776,17 @@ avm_twice_is_sane()
     assert(first > 0 && first <= total, s"first answer $first of $total")
     assert(second > 0 && second <= total, s"second answer $second of $total")
 
-@test("available_memory falls when the program holds and touches 256 MiB, and the memory comes back")
-avm_falls_when_touched()
-    val size: usize = 256 * 1024 * 1024
-    val before = available_memory().unwrap()
-    var block: []u8 = [0; 256 * 1024 * 1024]
+// macOS answers a program asking for its page counts more than a few times a second, or while other
+// programs are asking, with the answer it gave last, up to a second old.
+private avm_fresh() -> u64
+    sleep(millis(1100))
+    available_memory().unwrap()
+end avm_fresh
+
+// The answer while 512 MiB is allocated and every page of it written; the block is freed on return.
+private avm_while_holding() -> u64
+    val size: usize = 512 * 1024 * 1024
+    var block: []u8 = [0; 512 * 1024 * 1024]
 
     var i: usize = 0
 
@@ -790,10 +797,76 @@ avm_falls_when_touched()
     end loop
 
     var held = black_box(as_mut_ptr(block))
-    val during = available_memory().unwrap()
+    val during = avm_fresh()
 
     assert_eq(held[4096], u8(1))
-    assert(during + 64 * 1024 * 1024 <= before, s"available went from $before to $during with 256 MiB held")
+    during
+end avm_while_holding
+
+// Other programs take and give back memory all the time, so one round proves nothing either way. A
+// round counts when the answer fell by half the block or more and then rose by as much again; an
+// answer that does not follow the machine's memory never has such a round, and nor does one in KiB
+// or in pages.
+@test("available_memory falls when the program holds and touches 512 MiB, and the memory comes back")
+avm_falls_when_touched()
+    val half: u64 = 256 * 1024 * 1024
+    var seen: Buf[string] = buf()
+
+    for round in 0..<20
+        val before = avm_fresh()
+        val during = avm_while_holding()
+        val after = avm_fresh()
+
+        if during + half <= before && during + half <= after then return
+
+        seen.push(s"$before/$during/$after")
+    end for
+
+    assert(false, s"no round of 20 fell and rose by 256 MiB (before/during/after): ${join(seen.view(), " ")}")
+end avm_falls_when_touched
+
+#if macos
+// The digits of `text`, read as one number.
+private avm_number(text: string) -> u64
+    var n: u64 = 0
+
+    for b in text.bytes
+        if b >= u8('0') && b <= u8('9') then n = n * 10 + u64(b - u8('0'))
+
+    n
+end avm_number
+
+// The count on the line of `vm_stat`'s output that begins with `name`.
+private avm_pages(text: string, name: string) -> u64
+    for line in text.lines()
+        if line.starts_with(name) then return avm_number(line)
+
+    panic(s"vm_stat has no '$name' line in '$text'")
+end avm_pages
+
+// `vm_stat` prints the same counts from the same kernel call, its free pages without the speculative
+// ones, under a first line naming the page size. The two are read a moment apart on a busy machine,
+// so they agree when within a third; a unit out by a factor of two or more, the machine's total, and
+// the free pages alone do not.
+@test("available_memory agrees with what vm_stat counts")
+avm_agrees_with_vm_stat()
+    var seen: Buf[string] = buf()
+
+    for round in 0..<5
+        val answer = avm_fresh()
+        val text = capture("vm_stat", []).unwrap().text
+        val page = avm_number(text.lines()[0])
+        val pages = avm_pages(text, "Pages free") + avm_pages(text, "Pages inactive") + avm_pages(text, "Pages speculative")
+        val counted = pages * page
+
+        if answer * 4 >= counted * 3 && answer * 3 <= counted * 4 then return
+
+        seen.push(s"$answer/$counted")
+    end for
+
+    assert(false, s"no reading of 5 agreed (available_memory/vm_stat): ${join(seen.view(), " ")}")
+end avm_agrees_with_vm_stat
+#endif
 
 private const meminfo_modern = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nMemAvailable:    8000000 kB\nBuffers:           20000 kB\nCached:           300000 kB\n"
 private const meminfo_old = "MemTotal:       16384000 kB\nMemFree:          100000 kB\nBuffers:           20000 kB\nCached:           300000 kB\nSwapCached:            0 kB\n"
