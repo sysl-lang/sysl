@@ -75,8 +75,10 @@ The release platforms are:
 | `linux-arm64` | |
 | `linux-x86_64` | |
 
-**sysl 0.13.0 ships a binary for `darwin-arm64` only.** On Linux, build the compiler from source as
-described in [installation](/getting-started/installation/#build-from-source).
+**No `linux-x86_64` binary is shipped yet.** On that platform, build the compiler from source as
+described in [installation](/getting-started/installation/#build-from-source). The `linux-arm64` binary
+is a [tarball](/getting-started/installation/#install-on-linux), and the Homebrew formula is for
+`darwin-arm64`.
 
 There is **no darwin-x86_64 build and no Windows build**, by design. Building from source reaches
 more platforms than this list; the table describes what is downloadable, not what the compiler
