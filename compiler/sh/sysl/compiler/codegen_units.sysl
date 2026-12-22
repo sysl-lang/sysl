@@ -1074,17 +1074,23 @@ end compile_units
 
 // Each command line run as a clang, with at most `unit_jobs` out at once (all of them where it is
 // zero), and what each came to, in the order given. **Whichever clang ends first frees its place**,
-// not the oldest: one long unit at the head would otherwise hold the rest of the window idle.
-private units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[Output, IoError]]
+// not the oldest: one long unit at the head would otherwise hold the rest of the window idle. Under a
+// memory budget fewer may be out (`mem_gate.sysl`): each clang's resident set is sampled as it is
+// polled, and its peak teaches the estimate the next start is admitted by.
+private[compiler] units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[Output, IoError]]
     val count = lines.len()
     val most = if unit_jobs == 0 || unit_jobs > count then count else unit_jobs
+    val gated = mem_gated()
     var children: Buf[Option[&Child]] = buf()
     var ran: Buf[Option[Result[Output, IoError]]] = buf()
+    var peaks: Buf[u64] = buf()
     var started: usize = 0
     var landed: usize = 0
 
     while landed < count
-        while started < count && started - landed < most
+        val room = mem_room(Clangs, most)
+
+        while started < count && started - landed < room
             start(cc, lines[started].view(), stderr = true) match
                 Ok(child) ->
                     children.push(Some(child))
@@ -1094,18 +1100,27 @@ private units_ran(cc: string, lines: Buf[Buf[string]]) -> Buf[Result[Output, IoE
                     ran.push(Some(Err(e)))
                     landed += 1
 
+            peaks.push(0)
             started += 1
 
             if started - landed > units_most_at_once then units_most_at_once = started - landed
+
+        if started < count then mem_held(Clangs, room, most)
 
         var moved = false
 
         for k in 0..<started
             if ran[k].is_some() then continue
 
-            children[k].unwrap().try_wait() match
+            val child = children[k].unwrap()
+
+            if gated then peaks[k] = mem_sampled(child.pid(), peaks[k])
+
+            child.try_wait() match
                 Ok(None) -> ()
                 Ok(Some(out)) ->
+                    if gated then mem_observed(Clangs, peaks[k])
+
                     ran[k] = Some(Ok(out))
                     landed += 1
                     moved = true

@@ -4,7 +4,7 @@ import sysl.buf.{Buf, buf}
 import sysl.container.{Map, map}
 import sysl.env.get
 import sysl.fs.{append_bytes, IoError}
-import sysl.process.{start, Child, Group, Output, Status}
+import sysl.process.{start, Child, Group, Output, Status, Var}
 import sysl.signal.{send, KILL}
 import sysl.text.{from_utf8_unchecked, repeat, split, Search}
 import sysl.time.{millis, monotonic, sleep, whole_millis, Duration}
@@ -146,7 +146,14 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
     val most = if opts.jobs == 0 then 1 else opts.jobs
 
     loop
-        run.start_up_to(most)
+        // Held to what the memory budget fits as well (`mem_gate.sysl`), learned as tests end.
+        // Each test started is handed its share, which its own compiles are held to in turn.
+        val room = mem_room(Tests, most)
+
+        run.share = mem_share(Tests, most)
+        run.start_up_to(room)
+
+        if run.flights.len() >= room then mem_held(Tests, room, most)
 
         while reported < run.rows.len() && run.settled[reported]
             run.rows[reported] match
@@ -160,6 +167,8 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
         if run.flights.is_empty() then break
 
         run.land_any()
+
+    mem_pool_done(Tests, run.most_out)
 
     for item in refused
         if run.stopped then break
@@ -193,6 +202,11 @@ private struct Schedule
 
     // The first lane not yet finished, so a long run does not walk the finished ones on every start.
     live: usize
+
+    // The share of the memory budget each process started now is handed (`mem_share`), and the most
+    // that have been out at once.
+    share: Option[u64]
+    most_out: usize
 
     // Start whatever may start now, until `most` processes are out or nothing more may.
     //
@@ -295,15 +309,27 @@ private struct Schedule
     // next to end. A sweep that finds none ended sleeps a millisecond, which is nothing beside what one
     // test costs. A process past its limit is waited for outright, which is what stops it
     // (`Child.wait`).
+    //
+    // Under a memory budget each process's resident set is sampled every tenth sweep -- the first
+    // sweep included -- and its peak teaches the estimate the next start is admitted by
+    // (`mem_gate.sysl`). Without one nothing is sampled.
     land_any(*self)
+        val gated = mem_gated()
+        var sweeps: usize = 0
+
         loop
             var still: Buf[Flight] = buf()
             var landed: Buf[(Flight, BoundedRun)] = buf()
+            val sampling = gated && sweeps % 10 == 0
 
-            for f in self.flights
+            for item in self.flights
+                var f = item
+
                 f.child match
                     None -> landed.push((f, BoundedRun(NotStarted, "", false)))
                     Some(child) ->
+                        if sampling then f.peak = mem_sampled(child.pid(), f.peak)
+
                         val over = f.limit > 0 &&
                             whole_millis(monotonic() - f.began) >= long(f.limit) * 1000
                         val answer = if over then child.wait().map((o) -> Some(o)) else child.try_wait()
@@ -316,10 +342,13 @@ private struct Schedule
             self.flights = still
 
             for item in landed
+                if gated && item.0.child.is_some() then mem_observed(Tests, item.0.peak)
+
                 self.take(item.0, item.1)
 
             if !landed.is_empty() then return
 
+            sweeps += 1
             sleep(millis(1))
     end land_any
 
@@ -378,8 +407,8 @@ private struct Schedule
         val began = monotonic()
         val from = if kind == OneTest then self.groups[lane][row - self.lanes[lane].first - self.lanes[lane].lead()].file
                    else self.groups[lane][0].file
-        val child = start(self.exe_for(from), [name], "", running_compiler_env().view(), true, limit * 1000,
-                          group = Group.New).ok()
+        val child = start(self.exe_for(from), [name], "", test_child_env(self.share).view(), true,
+                          limit * 1000, group = Group.New).ok()
 
         child match
             Some(c) ->
@@ -393,7 +422,9 @@ private struct Schedule
                     process_started(row, file, name, c.pid())
             None -> ()
 
-        self.flights.push(Flight(lane, row, kind, child, began, limit, alone))
+        self.flights.push(Flight(lane, row, kind, child, began, limit, alone, 0))
+
+        if self.flights.len() > self.most_out then self.most_out = self.flights.len()
     end launch
 
     // The binary `file`'s tests run in.
@@ -428,7 +459,8 @@ private schedule_of(exe: string, exes: Map[string, string], groups: Buf[Buf[TTes
 
         lanes.push(lane)
 
-    Schedule(exe, exes, seconds, opts.fail_fast, opts.alone, groups, lanes, rows, settled, buf(), false, 0)
+    Schedule(exe, exes, seconds, opts.fail_fast, opts.alone, groups, lanes, rows, settled, buf(), false, 0,
+             None, 0)
 end schedule_of
 
 // Whether a test is one of those `alone` names, each read as `--filter` reads its text.
@@ -479,6 +511,9 @@ private struct Flight
 
     // A test running with nothing beside it.
     alone: bool
+
+    // The most its process has been seen to hold, sampled only under a memory budget (`mem_gate.sysl`).
+    peak: u64
 end Flight
 
 private enum FlightKind
@@ -698,9 +733,22 @@ end BoundedRun
 // part is only the limit it set. Output goes to files rather than pipes (`sysl.process`), so what a
 // stopped test printed before it was stopped is all still there to show.
 private run_bounded(exe: string, name: string, seconds: int) -> BoundedRun =
-    start(exe, [name], "", running_compiler_env().view(), true, seconds * 1000, group = Group.New) match
+    start(exe, [name], "", test_child_env(mem_share(Tests, 1)).view(), true, seconds * 1000,
+          group = Group.New) match
         Err(_) -> BoundedRun(NotStarted, "", false)
         Ok(child) -> bounded(child, child.wait())
+
+// What a process of the test binary is started with: the running compiler's variables, and `share` of
+// the memory budget as `MARSHAL_MEM_BYTES` where there is a budget (`mem_share`) -- so a test's own
+// compiles are held to its share and not to the whole budget the runner was given.
+test_child_env(share: Option[u64]) -> Buf[Var]
+    var vars = running_compiler_env()
+
+    for v in mem_vars(share)
+        vars.push(v)
+
+    vars
+end test_child_env
 
 // What a child of the test binary came to, from what its wait answered -- and, where it was stopped
 // for outlasting its limit, the rest of its group stopped too. A wait that failed is a run with no
