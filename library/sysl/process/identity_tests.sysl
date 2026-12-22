@@ -843,19 +843,20 @@ end avm_follows_a_held_block
 
 @test("vm_available takes the speculative pages off once, though free and file-backed both count them")
 avm_vm_counts_speculative_once()
-    assert_eq(vm_available(1000, 200, 5000, 30, 0), 5830)
+    assert_eq(vm_available(1000, 200, 5000, 30), 5830)
 
-@test("vm_available counts only the file-backed pages above those the kernel keeps")
-avm_vm_leaves_the_kept_cache()
-    assert_eq(vm_available(1000, 200, 5000, 30, 4000), 1830)
-    assert_eq(vm_available(1000, 200, 5000, 30, 5000), 830)
-    assert_eq(vm_available(1000, 200, 5000, 30, 9000), 830)
+@test("vm_available counts the free, the file-backed and the purgeable pages, each once")
+avm_vm_counts_each_once()
+    assert_eq(vm_available(1000, 0, 0, 0), 1000)
+    assert_eq(vm_available(0, 0, 5000, 0), 5000)
+    assert_eq(vm_available(0, 0, 0, 30), 30)
+    assert_eq(vm_available(1000, 0, 5000, 30), 6030)
 
 @test("vm_available with every free page speculative, and with nothing at all")
 avm_vm_edges()
-    assert_eq(vm_available(200, 200, 5000, 30, 4900), 130)
-    assert_eq(vm_available(100, 200, 0, 0, 0), 0)
-    assert_eq(vm_available(0, 0, 0, 0, 0), 0)
+    assert_eq(vm_available(200, 200, 5000, 30), 5030)
+    assert_eq(vm_available(100, 200, 0, 0), 0)
+    assert_eq(vm_available(0, 0, 0, 0), 0)
 
 #if macos
 // The digits of `text`, read as one number.
@@ -877,14 +878,12 @@ private avm_pages(text: string, name: string) -> u64
 end avm_pages
 
 // The same sum from `vm_stat`, which prints the kernel's counts under a first line naming the page
-// size, its free pages without the speculative ones; and from `sysctl`, for the file cache kept.
+// size, its free pages without the speculative ones.
 private avm_counted() -> u64
     val text = capture("vm_stat", []).unwrap().text
-    val kept = avm_number(capture("sysctl", ["-n", "vm.vm_page_filecache_min"]).unwrap().text)
-    val cached = avm_pages(text, "File-backed pages")
-    val spare = if cached > kept then cached - kept else 0
+    val pages = avm_pages(text, "Pages free") + avm_pages(text, "File-backed pages") + avm_pages(text, "Pages purgeable")
 
-    (avm_pages(text, "Pages free") + avm_pages(text, "Pages purgeable") + spare) * avm_number(text.lines()[0])
+    pages * avm_number(text.lines()[0])
 end avm_counted
 
 // Whether `a` and `b` are within one part in `part` of `b`.
@@ -895,8 +894,9 @@ private avm_near(a: u64, b: u64, part: u64) -> bool
 end avm_near
 
 // A busy machine's counts move between two readings, so the answer is read between two countings, and
-// judged only where those agree to a tenth: it must then be within a quarter of both. Half the answer,
-// double it, another unit, the machine's total, and a sum with the inactive pages in it are not.
+// judged only where those agree to one part in fifty: it must then be within one in twenty-five of both.
+// Half the answer, double it, another unit and the machine's total are far outside that. It is so close
+// because a sum of the free, inactive and speculative pages can come within a sixth of the right one.
 @test("available_memory agrees with what vm_stat counts")
 avm_agrees_with_vm_stat()
     var seen: Buf[string] = buf()
@@ -908,7 +908,7 @@ avm_agrees_with_vm_stat()
         val answer = available_memory().unwrap()
         val after = avm_counted()
 
-        if avm_near(before, after, 10) && avm_near(answer, before, 4) && avm_near(answer, after, 4) then return
+        if avm_near(before, after, 50) && avm_near(answer, before, 25) && avm_near(answer, after, 25) then return
 
         seen.push(s"$before/$answer/$after")
     end for

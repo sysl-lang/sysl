@@ -1611,18 +1611,11 @@ int sysl_proc_posix_total_memory(unsigned long long *out) {
 #endif
 }
 
-/* macOS's page counts, written to `out`, which has room for six: the page size in bytes, then in
- * pages what `host_statistics64` counts as free, speculative, file-backed and purgeable, then the
- * file-backed pages the kernel keeps (`vm.vm_page_filecache_min`; it works the number out afresh when
- * it looks for pages to reclaim). Answers 0 or an `errno`; `ENOSYS` on any other system. The sum is made in
- * sysl, by `vm_available`. */
+/* macOS's page counts, written to `out`, which has room for five: the page size in bytes, then in
+ * pages what `host_statistics64` counts as free, speculative, file-backed and purgeable. Answers 0 or
+ * an `errno`; `ENOSYS` on any other system. The sum is made in sysl, by `vm_available`. */
 int sysl_proc_posix_page_counts(unsigned long long *out) {
 #if defined(__APPLE__)
-    unsigned int kept = 0;
-    size_t size = sizeof kept;
-
-    if (sysctlbyname("vm.vm_page_filecache_min", &kept, &size, NULL, 0) != 0) return errno;
-
     mach_port_t host = mach_host_self();
     vm_statistics64_data_t stats;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -1640,7 +1633,6 @@ int sysl_proc_posix_page_counts(unsigned long long *out) {
     out[2] = stats.speculative_count;
     out[3] = stats.external_page_count;
     out[4] = stats.purgeable_count;
-    out[5] = kept;
     return 0;
 #else
     (void)out;

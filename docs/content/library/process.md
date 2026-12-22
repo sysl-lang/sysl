@@ -686,11 +686,9 @@ true
 from `/proc/meminfo`, or `MemFree + Buffers + Cached` before kernel 3.14). It is a moment's answer, so
 it moves as other programs allocate, and it is never more than `total_memory()`.
 
-On macOS it is what can be handed out without compressing memory either: the free pages, the purgeable
-ones, and the file cache above the size the system keeps it at. Memory that programs hold, idle or not,
-is not in it. A Mac that has been busy keeps little memory free and compresses idle memory when more is
-asked for, so a small answer there does not mean that an allocation will fail or swap. An answer may be
-up to a second old.
+On macOS it is the free pages, the file cache and the purgeable pages. Memory that programs hold, idle or
+not, is not counted. The system may choose to compress programs' idle memory to supply what is asked
+for, rather than drop file cache. An answer may be up to a second old.
 
 A program that starts one job per gigabyte asks it before each start:
 

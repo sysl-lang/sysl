@@ -227,10 +227,9 @@ proc_wait_usage(pid: i64, started: i64, timeout_ms: i64, how: *int, value: *int,
 ### `vm_available`
 
 ```sysl
-vm_available(free: u64, speculative: u64, file_backed: u64, purgeable: u64, kept: u64) -> u64
+vm_available(free: u64, speculative: u64, file_backed: u64, purgeable: u64) -> u64
 ```
 
-The pages macOS can reuse without compressing or swapping any, from its own counts of pages: the
-free ones, the purgeable ones, and the file-backed ones above the `kept` that it holds on to,
-compressing programs' memory instead. `free` and `file_backed` both count the `speculative` pages
-(read from a file ahead of need), so they are taken off once.
+The pages macOS has free or can drop, from its own counts of pages: the free ones, the file-backed
+ones and the purgeable ones. `free` and `file_backed` both count the `speculative` pages (read from
+a file ahead of need), so they are taken off once.
