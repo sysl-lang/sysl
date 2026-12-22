@@ -2,6 +2,10 @@ module sysl.posix.tty
 @requires(posix, libc)
 
 import sysl.env
+import sysl.fs.{File, IoError, adopted, answered, from_status}
+import sysl.slices.as_mut_ptr
+import sysl.sys.host_status
+import sysl.text.from_utf8
 
 /** Whether escapes should be written at all.
  *
@@ -137,3 +141,93 @@ end window_size
 
 /** The size of the terminal standard output is drawn on. */
 size() -> Option[WindowSize] = window_size(stdout_fd())
+
+// `ioctl(TIOCSWINSZ)`, beside `size.c`'s reading half in `pty.c`, for the reason that one is C: the
+// request, the struct and `ioctl` itself are each platform's own. 0 or an `errno`.
+private[sysl] extern "sysl_tty_set_window_size" c_set_window_size(fd: int, rows: int, cols: int) -> int
+
+/** `EINVAL`: a size `set_window_size` will not set, refused before the terminal is asked. */
+private const bad_size: int = 22
+
+/** The terminal at a descriptor told it is `size` -- `window_size`'s counterpart.
+ *
+ * **It is how a terminal emulator tells the program it hosts that its window changed**: set on either
+ * side of a pseudo-terminal, it is what `window_size` then reads on both, and when the size is new the
+ * kernel sends `WINCH` to the terminal's foreground process group. The pixel size the terminal
+ * holds is kept.
+ *
+ * Rows from 1 to 32767 and columns from 1 to 65535 are set -- the sizes `window_size` reads back --
+ * and any other is refused as `Other(22)` before the terminal is touched. A descriptor that is not a
+ * terminal is the system's `ENOTTY`, `Other(25)`; **a target with no terminals to size** fails with
+ * `UNSUPPORTED`.
+ */
+set_window_size(fd: int, size: WindowSize) -> Result[unit, IoError]
+    if size.rows < 1 || size.rows > 32767 || size.cols < 1 || size.cols > 65535 then
+        return Err(IoError.Other(bad_size))
+
+    answered(host_status(c_set_window_size(fd, size.rows, size.cols)))
+end set_window_size
+
+// -- A pseudo-terminal ---------------------------------------------------------------------------------
+
+// `posix_openpt`, `grantpt`, `unlockpt`, the secondary's name and its `open`, in `pty.c`: the name is
+// read per C library, and both descriptors are made close-on-exec there. 0 or an `errno`.
+private[sysl] extern "sysl_tty_open_pty" c_open_pty(controller: *int, secondary: *int, name: *u8,
+                                                    room: usize, len: *usize) -> int
+
+/** A pseudo-terminal: a terminal with no screen and no keyboard, whose screen and keyboard are another
+ * program -- a terminal emulator, a test driving a full-screen program, `script` or `ssh`.
+ *
+ * **Two open files and the terminal's name.** `secondary` is the terminal: a program run on it (a
+ * shell, given it by `sysl.process.spawn(.., session = Session.New(pty.secondary))`) sees a
+ * terminal like any other, `is_tty` and all. `controller` is the other side: what that program writes is read from it,
+ * and what is written to it reaches the program as if typed -- through the terminal's line
+ * discipline, so a written `\r` is the Enter key and a `^C` byte is an interrupt. `name` is the
+ * secondary's path (`/dev/ttys004`, `/dev/pts/3`), what `tty` prints inside it.
+ *
+ * **When the program on the secondary ends, reading the controller says so** -- end-of-file, or the
+ * system's `EIO` -- but only once nothing holds the secondary open, this program's copy included: close
+ * `secondary` once the program has its own, as with a pipe's end.
+ *
+ * **A `File`'s `read` waits until the slice it is given is full** or the input ends, so a program
+ * taking a shell's output as it comes reads the controller a byte at a time: the file's own buffer
+ * takes whatever one system call answers, and the bytes after the first are served from it.
+ *
+ * Neither file is inherited by a child that is not handed it, and opening one made neither this
+ * program's controlling terminal.
+ */
+struct Pty
+    /** The side a terminal emulator holds: read the program's output here, write its input. */
+    controller: File
+
+    /** The terminal itself, for the program run on it. */
+    secondary: File
+
+    /** The secondary's path. */
+    name: string
+end Pty
+
+/** A new pseudo-terminal pair (`Pty`), unsized: `set_window_size` before starting a program on it, or
+ * a full-screen program starts out drawing into zero rows and zero columns.
+ *
+ * Its failures are the system's: `TooManyOpenFiles`, or `Other` with the code for a system out of
+ * pseudo-terminals (`EAGAIN`, 35 on macOS and 11 on Linux); **a target with no pseudo-terminals**
+ * fails with `UNSUPPORTED`. Nothing is left open by a failure.
+ */
+open_pty() -> Result[Pty, IoError]
+    var controller = -1
+    var secondary = -1
+    var raw: []u8 = [0; 128]
+    var len: usize = 0
+
+    val e = c_open_pty(&controller, &secondary, as_mut_ptr(raw), raw.len, &len)
+
+    if e != 0 then return Err(from_status(host_status(e)))
+
+    val c = adopted(controller)
+    val s = adopted(secondary)
+
+    from_utf8(raw[0..<len]) match
+        Ok(name) -> Ok(Pty(c, s, name))
+        Err(bad) -> Err(IoError.InvalidUtf8(bad.offset))
+end open_pty

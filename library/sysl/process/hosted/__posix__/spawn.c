@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -210,15 +211,30 @@ static int child_group(int pgid, int tty) {
     return e != 0 ? e : job_signals_reset();
 }
 
+/* The child made the leader of a new session, and so of a new process group numbered by its pid,
+ * whose controlling terminal is `ctty` -- what a terminal emulator does for the shell it hosts, and
+ * `login_tty` does for a login. `TIOCSCTTY` also makes the child's group that terminal's foreground,
+ * so its keys reach the child. A session's leader is a job like any other, so it is handed the job
+ * signals at their defaults too. Answers 0 or an `errno`: `EPERM` for a terminal that is already
+ * another session's. */
+static int child_session(int ctty) {
+    if (setsid() < 0) return errno;
+    if (ioctl(ctty, TIOCSCTTY, 0) != 0) return errno;
+
+    return job_signals_reset();
+}
+
 /* Everything the child does before it becomes the other program, as one function so that the
- * caller below is a straight line. Answers an `errno`, or zero.
+ * caller below is a straight line. Answers an `errno`, or zero. `ctty` is -1, or the terminal the
+ * child leads a new session on -- and then `pgid` and `tty` are not read, the session's group being
+ * the child's own.
  *
  * It allocates nothing and opens nothing, which is the constraint the whole between-fork-and-exec
  * window is written under: the descriptors were opened by the parent, the terminal's among them.
  */
 static int child_setup(const char *const *names, const char *const *values, const char *dir,
-                       int in_fd, int out_fd, int err_fd, int pgid, int tty) {
-    int grouped = child_group(pgid, tty);
+                       int in_fd, int out_fd, int err_fd, int pgid, int tty, int ctty) {
+    int grouped = ctty >= 0 ? child_session(ctty) : child_group(pgid, tty);
 
     if (grouped != 0) return grouped;
 
@@ -551,12 +567,16 @@ static const char *search_dirs(const char *const *names, const char *const *valu
  * `EACCES`) is no failure. **What fails a start is the child's**, reported through the pipe like a
  * failed exec; the terminal is then handed back to whichever group had it, since the group it was
  * given to has just ended. `tty` is -1 unless the group is to be the foreground.
+ *
+ * **A new session is the child's alone to make**: `ctty` is -1, or the terminal the child leads a
+ * session on (`child_session`), and then the parent sets no group -- a `setpgid` that won the race
+ * would make the child a group leader, which `setsid` refuses.
  */
 __attribute__((unused))
 static int start_forked(const char *program, char *const *argv,
                         const char *const *env_names, const char *const *env_values, int inherit,
                         const char *dir, int in_fd, int out_fd, int err_fd,
-                        int *pid_out, long long *started_ms, int pgid, int tty) {
+                        int *pid_out, long long *started_ms, int pgid, int tty, int ctty) {
     char **env = NULL;
     char **made = NULL;
     char where[4096];
@@ -623,8 +643,8 @@ static int start_forked(const char *program, char *const *argv,
     if (pid == 0) {
         close(report[0]);
 
-        int e = inherit ? child_setup(env_names, env_values, dir, in_fd, out_fd, err_fd, pgid, tty)
-                        : child_setup(NULL, NULL, dir, in_fd, out_fd, err_fd, pgid, tty);
+        int e = inherit ? child_setup(env_names, env_values, dir, in_fd, out_fd, err_fd, pgid, tty, ctty)
+                        : child_setup(NULL, NULL, dir, in_fd, out_fd, err_fd, pgid, tty, ctty);
 
         if (e == 0) {
             if (inherit) execvp(program, argv);
@@ -644,7 +664,7 @@ static int start_forked(const char *program, char *const *argv,
     close(report[1]);
     release_environment(env, made);
 
-    if (pgid >= 0) {
+    if (pgid >= 0 && ctty < 0) {
         pid_t group = pgid == 0 ? pid : pgid;
 
         (void) setpgid(pid, group);
@@ -875,7 +895,7 @@ static int controlling_terminal(int *fd) {
 static int begin(const char *program, char *const *argv,
                  const char *const *env_names, const char *const *env_values, int inherit,
                  const char *dir, int in_fd, int out_fd, int err_fd,
-                 int *pid_out, long long *started_ms, int pgid, int foreground) {
+                 int *pid_out, long long *started_ms, int pgid, int foreground, int terminal) {
     /* **Everything this program has written, written, before anything else can write.**
      *
      * A C library buffers standard output, and it buffers it *fully* rather than by line whenever
@@ -895,6 +915,15 @@ static int begin(const char *program, char *const *argv,
      */
     fflush(NULL);
 
+    /* A child that leads a session on a terminal is started by `fork` too: `TIOCSCTTY` is a step in
+     * the child after `setsid`, and `posix_spawn` has no file action for it. (`POSIX_SPAWN_SETSID`
+     * makes the session, but a terminal then opened in it becomes the controlling one only where the
+     * kernel does that on `open` -- Linux, not the BSDs -- and the terminal here is already open.) */
+    if (terminal >= 0) {
+        return start_forked(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
+                            pid_out, started_ms, pgid, -1, terminal);
+    }
+
     /* A group that is to have the terminal is started by `fork`, which is the one path that can hand
      * it over in the child before the program runs. With no terminal nothing is started at all. */
     if (foreground && pgid >= 0) {
@@ -904,7 +933,7 @@ static int begin(const char *program, char *const *argv,
         if (e != 0) return e;
 
         e = start_forked(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
-                         pid_out, started_ms, pgid, tty);
+                         pid_out, started_ms, pgid, tty, -1);
         close(tty);
         return e;
     }
@@ -914,7 +943,7 @@ static int begin(const char *program, char *const *argv,
                          pid_out, started_ms, pgid);
 #else
     return start_forked(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
-                        pid_out, started_ms, pgid, -1);
+                        pid_out, started_ms, pgid, -1, -1);
 #endif
 }
 
@@ -929,7 +958,7 @@ int sysl_proc_posix_start(const char *program, size_t program_len,
                           const sysl_text *argv, size_t argc, const sysl_text *envp, size_t envc,
                           int inherit, const char *dir, size_t dir_len,
                           int in_fd, int out_fd, int err_fd, int *pid_out, long long *started_ms,
-                          int pgid, int foreground) {
+                          int pgid, int foreground, int terminal) {
     made_strings m = { calloc(2 + argc + 2 * envc, sizeof(char *)), 0 };
     char **args = calloc(argc + 1, sizeof(char *));
     const char **names = calloc(envc + 1, sizeof(char *));
@@ -960,7 +989,7 @@ int sysl_proc_posix_start(const char *program, size_t program_len,
 
     if (e == 0) {
         e = begin(path, args, names, values, inherit, where, in_fd, out_fd, err_fd, pid_out,
-                  started_ms, pgid, foreground);
+                  started_ms, pgid, foreground, terminal);
     }
 
     if (m.owned) release_strings(&m);

@@ -237,7 +237,7 @@ private failure(answer: i64) -> IoError = from_status(int(answer))
  */
 private begun(program: string, args: []const string, env: []const Var, inherit_env: bool,
               dir: string, in_fd: int, out_fd: int, err_fd: int, pgid: i64,
-              foreground: bool) -> Result[(i32, i64), IoError]
+              foreground: bool, terminal: int) -> Result[(i32, i64), IoError]
     // The bytes of every argument and every `NAME=VALUE` are held here until the call is over, so no
     // text lent below outlives what it points into.
     var args_held: Buf[[]const u8] = buf()
@@ -257,7 +257,7 @@ private begun(program: string, args: []const string, env: []const Var, inherit_e
     val pid = psys.spawn(as_ptr(program.bytes), program.bytes.len, as_ptr(argv.view()), argv.len(),
                          as_ptr(envp.view()), envp.len(), if inherit_env then 1 else 0,
                          as_ptr(dir.bytes), dir.bytes.len, in_fd, out_fd, err_fd, &at, pgid,
-                         if foreground then 1 else 0)
+                         if foreground then 1 else 0, terminal)
 
     if pid < 0 then return Err(failure(pid))
 
@@ -420,12 +420,12 @@ end opened
 /** `begun`, with the child's three streams where `stdin`, `stdout` and `stderr` say. */
 private placed(program: string, args: []const string, env: []const Var, inherit_env: bool,
                dir: string, stdin: Stdio, stdout: Stdio, stderr: Stdio, pgid: i64, foreground: bool,
-               made: *Buf[File]) -> Result[(i32, i64), IoError]
+               terminal: int, made: *Buf[File]) -> Result[(i32, i64), IoError]
     val in_fd = opened(stdin, true, made)?
     val out_fd = opened(stdout, false, made)?
     val err_fd = opened(stderr, false, made)?
 
-    begun(program, args, env, inherit_env, dir, in_fd, out_fd, err_fd, pgid, foreground)
+    begun(program, args, env, inherit_env, dir, in_fd, out_fd, err_fd, pgid, foreground, terminal)
 end placed
 
 /** `placed`, and every file it opened closed again whatever became of the child: the child holds its
@@ -433,10 +433,10 @@ end placed
  */
 private begun_to(program: string, args: []const string, env: []const Var, inherit_env: bool,
                  dir: string, stdin: Stdio, stdout: Stdio, stderr: Stdio, pgid: i64,
-                 foreground: bool) -> Result[(i32, i64), IoError]
+                 foreground: bool, terminal: int = -1) -> Result[(i32, i64), IoError]
     var made: Buf[File] = buf()
     val began = placed(program, args, env, inherit_env, dir, stdin, stdout, stderr, pgid, foreground,
-                       &made)
+                       terminal, &made)
 
     for i in 0..<made.len()
         var g = made[i]
@@ -949,17 +949,37 @@ end try_wait_pid
  * The error half is for a child that could not be started -- `NotFound` for a program that is not
  * there, a stream handed the wrong direction refused before anything starts (`Stdio`), a terminal
  * there is none of -- and a program that ran and failed is a `Status` at the wait.
+ *
+ * `session = Session.New(terminal)` starts the child as the leader of a session of its own on
+ * `terminal`, its controlling terminal and every stream left at `Inherit` (`Session`) -- a shell
+ * hosted on a pseudo-terminal:
+ *
+ *     var pty = tty.open_pty()?
+ *     tty.set_window_size(pty.controller.fd()?, tty.WindowSize(24, 80))?
+ *     val shell = spawn("sh", session = Session.New(pty.secondary))?
+ *     pty.secondary.close()?
+ *
+ * after which what the shell writes is read from `pty.controller`, and what is written there is typed.
  */
 spawn(program: string, args: []const string = [], dir: string = "", env: []const Var = [],
       timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit,
-      stderr: Stdio = Inherit, group: Group = Inherit,
-      foreground: bool = false) -> Result[&Spawned, IoError]
-    val pgid = group_request(group, foreground)?
-    val (pid, at) = begun_to(program, args, env, inherit_env, dir, stdin, stdout, stderr, pgid,
-                             foreground)?
+      stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false,
+      session: Session = Inherit) -> Result[&Spawned, IoError]
+    val terminal = session_terminal(session, group, foreground)?
+    val pgid = if terminal >= 0 then psys.group_new else group_request(group, foreground)?
+    val (pid, at) = begun_to(program, args, env, inherit_env, dir, on_terminal(stdin, session, true),
+                             on_terminal(stdout, session, false), on_terminal(stderr, session, false),
+                             pgid, foreground, terminal)?
 
     Ok(Spawned(pid, at, timeout, None, pgid, false, None))
 end spawn
+
+/** A child's stream `s` in `session`: a stream left at `Inherit` in a new session is its terminal. */
+private on_terminal(s: Stdio, session: Session, input: bool) -> Stdio = session match
+    Session.Inherit -> s
+    New(t) -> s match
+        Stdio.Inherit -> if input then FromFile(t) else ToFile(t)
+        _ -> s
 
 /** Which side of a `fork` a program is on.
  *

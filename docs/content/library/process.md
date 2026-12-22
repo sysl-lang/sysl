@@ -1152,7 +1152,7 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 
 | hook | what it answers |
 |---|---|
-| `sysl_proc_spawn(path, path_len, argv, argc, envp, envc, inherit_env, dir, dir_len, stdin_fd, stdout_fd, stderr_fd, started, pgid, foreground) -> i64` | the child's process id, the child started in group `pgid` (-1 this program's, 0 a new one, above zero that one) and, with `foreground` 1, that group given the terminal before the child's program runs |
+| `sysl_proc_spawn(path, path_len, argv, argc, envp, envc, inherit_env, dir, dir_len, stdin_fd, stdout_fd, stderr_fd, started, pgid, foreground, terminal) -> i64` | the child's process id, the child started in group `pgid` (-1 this program's, 0 a new one, above zero that one) and, with `foreground` 1, that group given the terminal before the child's program runs; with `terminal` a descriptor rather than -1, the child the leader of a new session whose controlling terminal it is |
 | `sysl_proc_pipe(read_end, write_end) -> int` | zero, having written the two descriptors, each closing when a program is started |
 | `sysl_proc_wait(pid, started, timeout_ms, how, value) -> int` | zero, having written how it ended |
 | `sysl_proc_poll(pid, how, value) -> int` | zero while the child runs, without waiting; one once it has ended, having reaped it and written how |
