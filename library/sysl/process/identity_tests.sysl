@@ -878,12 +878,16 @@ private avm_pages(text: string, name: string) -> u64
 end avm_pages
 
 // The same sum from `vm_stat`, which prints the kernel's counts under a first line naming the page
-// size, its free pages without the speculative ones.
-private avm_counted() -> u64
+// size, its free pages without the speculative ones. Beside it, a wrong sum that is often near it: the
+// inactive pages in place of the file-backed and purgeable ones, and the speculative counted twice.
+private avm_counted() -> (u64, u64)
     val text = capture("vm_stat", []).unwrap().text
-    val pages = avm_pages(text, "Pages free") + avm_pages(text, "File-backed pages") + avm_pages(text, "Pages purgeable")
+    val page = avm_number(text.lines()[0])
+    val free = avm_pages(text, "Pages free")
+    val right = free + avm_pages(text, "File-backed pages") + avm_pages(text, "Pages purgeable")
+    val wrong = free + avm_pages(text, "Pages inactive") + 2 * avm_pages(text, "Pages speculative")
 
-    pages * avm_number(text.lines()[0])
+    (right * page, wrong * page)
 end avm_counted
 
 // Whether `a` and `b` are within one part in `part` of `b`.
@@ -894,26 +898,37 @@ private avm_near(a: u64, b: u64, part: u64) -> bool
 end avm_near
 
 // A busy machine's counts move between two readings, so the answer is read between two countings, and
-// judged only where those agree to one part in fifty: it must then be within one in twenty-five of both.
-// Half the answer, double it, another unit and the machine's total are far outside that. It is so close
-// because a sum of the free, inactive and speculative pages can come within a sixth of the right one.
+// judged only where those agree to one part in a hundred: it must then be within one in fifty of both.
+// Half the answer, double it, another unit and the machine's total are far outside that. The wrong sum
+// of `avm_counted` is outside it only while it is not itself near the right one, so a round that agrees
+// ends the test when the two are apart by more than one in twenty. Where they stay together for every
+// round, no reading can tell them apart, and an answer that agreed with both passes.
 @test("available_memory agrees with what vm_stat counts")
 avm_agrees_with_vm_stat()
     var seen: Buf[string] = buf()
+    var agreed = false
+    var refuted = false
 
     for round in 0..<20
         sleep(millis(1100))
 
-        val before = avm_counted()
+        val (before, wrong) = avm_counted()
         val answer = available_memory().unwrap()
-        val after = avm_counted()
+        val (after, _) = avm_counted()
 
-        if avm_near(before, after, 50) && avm_near(answer, before, 25) && avm_near(answer, after, 25) then return
+        if avm_near(before, after, 100) then
+            val right = avm_near(answer, before, 50) && avm_near(answer, after, 50)
+            val apart = !avm_near(wrong, before, 20)
+
+            if right && apart then return
+            if right then agreed = true
+            if apart then refuted = true
+        end if
 
         seen.push(s"$before/$answer/$after")
     end for
 
-    assert(false, s"no reading of 20 agreed (vm_stat/available_memory/vm_stat): ${join(seen.view(), " ")}")
+    assert(agreed && !refuted, s"no reading of 20 agreed (vm_stat/available_memory/vm_stat): ${join(seen.view(), " ")}")
 end avm_agrees_with_vm_stat
 #endif
 
