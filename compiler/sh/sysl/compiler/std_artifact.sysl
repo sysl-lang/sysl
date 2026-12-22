@@ -571,10 +571,12 @@ private write_half(half: LibraryHalf, root: string, out: string, fingerprint: st
 end write_half
 
 // A library's object half before anything is assembled: the text its code member is compiled from,
-// and the functions of it a program may declare rather than define.
+// the functions of it a program may declare rather than define, and how many times the library was
+// lowered to settle what it holds.
 struct LibraryHalf
     text: string
     advertised: Buf[string]
+    lowerings: int
 end LibraryHalf
 
 // The standard module's object half for a machine, as text -- what `build-lib --std` hands clang,
@@ -618,36 +620,38 @@ end library_half
 // **Only another artifact's functions are copied** (`built.foreign`). The half also declares its own
 // deferred functions, and those are left to the program precisely because their bodies cannot be
 // compiled here.
-private half_of(built: LibraryBuild, t: Target, who: string,
-                level: string) -> Result[LibraryHalf, string]
+half_of(built: LibraryBuild, t: Target, who: string, level: string) -> Result[LibraryHalf, string]
     val imports = imports_bodies(level)
     var foreign: Set[string] = set()
 
     for name in built.foreign
         foreign.add(name)
 
-    val first = codegen_with_gaps(built.program, t, built.promotions, imports, Some(foreign))
-
-    // **A body the fiber-switch check would refuse once lowered is deferred as a gap is**
-    // (`abandons.sysl`'s `library_half_refusals`): the program compiles it from source and its own
-    // lowering answers, so the answer is the same whether this half is linked or not. A deferral can
-    // change what a body still here keeps, so the half is lowered again until none is refused.
+    // **A body the fiber-switch check would refuse is deferred as a gap is** (`abandons.sysl`'s
+    // `library_half_refusals`): the program compiles it from source and its own lowering answers, so
+    // the answer is the same whether this half is linked or not. A refusal that does not wait for the
+    // lowering -- a local's count, held whatever the lowering decides -- is deferred before the first
+    // one; what is left is a parameter the lowering says is kept, and a form it could not finish.
     var deferred: Buf[(string, string)] = buf()
+    var settled: Set[string] = set()
 
-    deferred.extend(first.1.view())
-    deferred.extend(library_half_refusals(built.switch_holds, first.2).view())
+    _ = defer_new(library_half_refusals(built.switch_holds, SwitchKept(set(), set())), deferred, &settled)
 
-    var lowered = codegen_with_gaps(library_deferring_gaps(built.program, deferred), t,
-                                    built.promotions, imports, Some(foreign))
+    var lowered = lowered_deferring(built, deferred, t, imports, foreign)
+    var lowerings = 1
 
+    // **The half is lowered again only where the lowering found something new to defer**, which is
+    // hardly ever: a lowering of the program it was just given is the same module, at the full price
+    // of one. A deferral can change what a body still here keeps, so it is asked again until nothing
+    // is new. A body already deferred is never new, though its refusal is still in the list.
     loop
-        val more = library_half_refusals(built.switch_holds, lowered.2)
+        val gapped = defer_new(lowered.1, deferred, &settled)
+        val refused = defer_new(library_half_refusals(built.switch_holds, lowered.2), deferred, &settled)
 
-        if more.is_empty() then break
+        if !gapped && !refused then break
 
-        deferred.extend(more.view())
-        lowered = codegen_with_gaps(library_deferring_gaps(built.program, deferred), t,
-                                    built.promotions, imports, Some(foreign))
+        lowered = lowered_deferring(built, deferred, t, imports, foreign)
+        lowerings += 1
     end loop
 
     val defined = advertised(built.determined, lowered.0)
@@ -663,8 +667,29 @@ private half_of(built: LibraryBuild, t: Target, who: string,
         return Err(s"$who's compiled half would name ${loose.len()} symbol(s) it " +
             s"neither defines nor declares, the first of them '${loose[0]}'")
 
-    Ok(LibraryHalf(text, defined))
+    Ok(LibraryHalf(text, defined, lowerings))
 end half_of
+
+// The library lowered with `deferred` left to the program.
+private lowered_deferring(built: LibraryBuild, deferred: Buf[(string, string)], t: Target, imports: bool,
+                          foreign: Set[string]) -> (IrModule, Buf[(string, string)], SwitchKept)
+    val p = if deferred.is_empty() then built.program else library_deferring_gaps(built.program, deferred)
+
+    codegen_with_gaps(p, t, built.promotions, imports, Some(foreign))
+end lowered_deferring
+
+// Every body of `found` not deferred yet, added to `deferred`. Answers whether there was one.
+private defer_new(found: Buf[(string, string)], deferred: Buf[(string, string)],
+                  settled: *Set[string]) -> bool
+    var grew = false
+
+    for item in found
+        if settled.add(item.0)
+            deferred.push(item)
+            grew = true
+
+    grew
+end defer_new
 
 // The steps that make the file, kept apart from the call above so that the staging members are
 // discarded whichever of them failed.
