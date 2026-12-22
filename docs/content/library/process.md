@@ -686,6 +686,81 @@ true
 has), with `NotPermitted` for one the program may not look at, and for a pid of zero or less. A target with no way to ask fails with
 `UNSUPPORTED`'s error.
 
+## How many files may be open
+
+A system limits how many descriptors a program may have open at once — files, sockets, pipes and
+terminals together — and the limit a program starts with is a low one: a macOS shell commonly hands
+it 256, a Linux one 1024. A server holds a descriptor for every connection, so its first line is
+**`raise_open_file_limit()`, which raises the limit as far as the system allows and answers the limit
+now in force**:
+
+```sysl
+import sysl.process.{open_file_limit, raise_open_file_limit}
+
+val now = raise_open_file_limit().unwrap()
+val limit = open_file_limit().unwrap()
+
+println(limit.soft == now, now == limit.hard)
+```
+
+```output
+true true
+```
+
+`open_file_limit()` answers both halves: `soft`, the limit in force, past which the next `open` fails
+with `Other(24)` (`EMFILE`), and `hard`, the most `soft` may be made. Each is a `Limit`, `AtMost(n)` or
+`Unlimited`, which compare as they read and print as the number or `unlimited`. Nothing here changes
+the hard limit. A raise takes a number too, never lowers the limit, and stops at the hard one:
+
+```sysl
+import sysl.process.{AtMost, raise_open_file_limit, set_open_file_limit}
+
+set_open_file_limit(AtMost(256)).unwrap()
+
+println(raise_open_file_limit(AtMost(1000)).unwrap())
+println(raise_open_file_limit(AtMost(500)).unwrap())
+```
+
+```output
+1000
+1000
+```
+
+**On macOS both halves stop at `kern.maxfilesperproc`.** `setrlimit` there takes any number up to a
+hard limit that is usually none at all, and `open` fails at `kern.maxfilesperproc` whatever it was
+told, so a limit is answered as what the program will really get — which can be less than `ulimit -n`
+prints.
+
+**A raised limit is this program's own, and a limit that was set is its children's too.** The low
+limit is there for programs that call `select`, which has room for 1024 descriptors, and for those
+that close every descriptor they might have one by one; under a server's limit the first can break
+and the second crawl. So `run`, `capture`, `start`, `spawn` and `exec` hand on the limit from before
+the first raise, while `set_open_file_limit` chooses one for this program and everything it starts:
+
+```sysl
+import sysl.process.{AtMost, capture, raise_open_file_limit, set_open_file_limit}
+
+child_limit() -> string = capture("sh", ["-c", "ulimit -n"]).unwrap().text.trim()
+
+set_open_file_limit(AtMost(256)).unwrap()
+raise_open_file_limit(AtMost(1000)).unwrap()
+println(child_limit())
+
+set_open_file_limit(AtMost(1000)).unwrap()
+println(child_limit())
+```
+
+```output
+256
+1000
+```
+
+`fork` copies this program, raised limit included. **From the first raise a child is started with
+`fork` and `exec` rather than `posix_spawn`**, which has no way to give a child a limit; that takes
+longer the more memory this program holds, so a very large program that starts many children may
+prefer to set the limit. `set_open_file_limit` fails with `Other(22)` (`EINVAL`) above the hard limit,
+and all three fail with `UNSUPPORTED`'s error on a target with no such limit.
+
 ## What a child cost
 
 **`Spawned.wait_usage()` is `wait` answering, beside the `Status`, what the child cost**: a `Usage`
@@ -1201,6 +1276,9 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 | `sysl_proc_setsid() -> i64` | the new session's id, having made the program the leader of a new session and group |
 | `sysl_proc_wait_change(pid, stops, how, value) -> i64` | the pid of the child that changed — `pid` read as `waitpid` reads it, `-pgid` a group and `-1` any — having written how: `0` exited, `1` signalled (reaped), and with `stops` 1 also `3` stopped (its signal) and `4` continued |
 | `sysl_proc_poll_change(pid, stops, how, value) -> i64` | what `wait_change` answers, without waiting: zero while nothing has changed |
+| `sysl_proc_get_open_files(soft, hard) -> int` | zero, having written how many descriptors the program may have open and the most it may make that, each the number the target really keeps, all bits set for no limit |
+| `sysl_proc_set_open_files(to: u64) -> int` | zero, having set the first of those, for the program and what it starts; `EINVAL` negated above the second |
+| `sysl_proc_raise_open_files(to: u64, now) -> int` | zero, having raised the limit to `to` or as near as it may go, never lowered it, and written the one in force to `now`; what the program starts is given the limit from before |
 
 **Each answers zero or more for success and the `IoError` code negated for a failure**, and
 `UNSUPPORTED` (`sysl.sys`, -38 on every platform, not the host's `ENOSYS`; `-1` is `EPERM`) for a

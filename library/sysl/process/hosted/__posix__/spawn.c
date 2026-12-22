@@ -19,6 +19,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
@@ -47,6 +49,141 @@ extern char **environ;
 #else
 #define SYSL_PROC_SPAWNS 0
 #endif
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+/* The soft limit on open files this program had before it first raised it, and `RLIM_INFINITY` while
+ * it never has -- a program with no limit having nothing to raise.
+ *
+ * **A raised limit is this program's own, and a child is started with the one from before.** A
+ * program that calls `select` has room for 1024 descriptors, and one that closes every descriptor it
+ * might have counts up to its limit: both work under the limit a shell hands them and break, or crawl,
+ * under a server's. A limit that was *set* is another matter -- somebody chose it -- and is inherited
+ * as POSIX has it, so setting one forgets this.
+ *
+ * `files_lock` guards it and the limit together. Raising and setting take it alone, which is what
+ * makes reading the limit and then changing it one step; starting a child shares it, so that no child
+ * is started between the look at `files_before` and the start with a limit raised in the meantime. */
+static rlim_t files_before = RLIM_INFINITY;
+static pthread_rwlock_t files_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+/* The most this program may have open at once under `l`, whatever its soft limit says.
+ *
+ * It is the hard limit, except on macOS. There `setrlimit` accepts any soft limit up to the hard one,
+ * which is usually none at all, and `open` stops at `kern.maxfilesperproc` regardless: a limit above
+ * that is a number and not a promise. */
+static rlim_t files_ceiling(const struct rlimit *l) {
+#if defined(__APPLE__)
+    int most = 0;
+    size_t size = sizeof most;
+
+    if (sysctlbyname("kern.maxfilesperproc", &most, &size, NULL, 0) == 0 && most > 0 &&
+        (rlim_t) most < l->rlim_max)
+        return (rlim_t) most;
+#endif
+
+    return l->rlim_max;
+}
+
+/* A limit as `sysl.process.sys` writes one, where the largest number is no limit, and back. */
+static unsigned long long files_told(rlim_t n) {
+    return n == RLIM_INFINITY ? ULLONG_MAX : (unsigned long long) n;
+}
+
+static rlim_t files_asked(unsigned long long n) {
+    return n >= (unsigned long long) RLIM_INFINITY ? RLIM_INFINITY : (rlim_t) n;
+}
+
+/* The soft limit put back to what it was before this program raised it, for a child about to become
+ * another program, or this program about to. Nothing where it was never raised. `setrlimit` is a
+ * system call and nothing more, so this is safe between `fork` and `exec`. Answers 0 or an `errno`. */
+static int files_restored(void) {
+    if (files_before == RLIM_INFINITY) return 0;
+
+    struct rlimit l;
+
+    if (getrlimit(RLIMIT_NOFILE, &l) != 0) return errno;
+
+    l.rlim_cur = files_before < l.rlim_max ? files_before : l.rlim_max;
+    return setrlimit(RLIMIT_NOFILE, &l) == 0 ? 0 : errno;
+}
+
+/* The soft and hard limits on open files, each at most what this program could really have open.
+ * Answers 0 or an `errno`, as the two below do. */
+int sysl_proc_posix_get_open_files(unsigned long long *soft, unsigned long long *hard) {
+    struct rlimit l;
+
+    if (getrlimit(RLIMIT_NOFILE, &l) != 0) return errno;
+
+    rlim_t most = files_ceiling(&l);
+
+    *soft = files_told(l.rlim_cur < most ? l.rlim_cur : most);
+    *hard = files_told(most);
+    return 0;
+}
+
+/* The soft limit made `to`, up or down. One above the ceiling is `EINVAL`, on macOS as well, where
+ * the system would take the number and not keep it. */
+int sysl_proc_posix_set_open_files(unsigned long long to) {
+    struct rlimit l;
+    int e = 0;
+
+    pthread_rwlock_wrlock(&files_lock);
+
+    if (getrlimit(RLIMIT_NOFILE, &l) != 0) e = errno;
+
+    if (e == 0 && files_asked(to) > files_ceiling(&l)) e = EINVAL;
+
+    if (e == 0) {
+        l.rlim_cur = files_asked(to);
+
+        if (setrlimit(RLIMIT_NOFILE, &l) != 0) e = errno;
+        else files_before = RLIM_INFINITY;
+    }
+
+    pthread_rwlock_unlock(&files_lock);
+    return e;
+}
+
+/* The soft limit raised to `to`, or to the ceiling where that is lower, and left alone where it is
+ * already as high. `*now` is the limit then in force. */
+int sysl_proc_posix_raise_open_files(unsigned long long to, unsigned long long *now) {
+    struct rlimit l;
+    int e = 0;
+
+    pthread_rwlock_wrlock(&files_lock);
+
+    if (getrlimit(RLIMIT_NOFILE, &l) != 0) e = errno;
+
+    if (e == 0) {
+        rlim_t most = files_ceiling(&l);
+        rlim_t had = l.rlim_cur;
+        rlim_t wanted = files_asked(to) < most ? files_asked(to) : most;
+
+        if (wanted > had) {
+            l.rlim_cur = wanted;
+
+            if (setrlimit(RLIMIT_NOFILE, &l) != 0) e = errno;
+            else if (files_before == RLIM_INFINITY) files_before = had;
+        }
+
+        *now = files_told(l.rlim_cur < most ? l.rlim_cur : most);
+    }
+
+    pthread_rwlock_unlock(&files_lock);
+    return e;
+}
+
+/* What the child does first of all when this program copies itself (`fork` as a hook, not as a step of
+ * starting a program). It goes on as this program, with the limit it has and what it was before; only
+ * the lock is made afresh, since a thread that held it is not in the child to let it go. */
+void sysl_proc_posix_forked(void) {
+    static const pthread_rwlock_t fresh = PTHREAD_RWLOCK_INITIALIZER;
+
+    files_lock = fresh;
+}
 
 /* How long a child that has been asked to stop is given before it is made to.
  *
@@ -538,6 +675,52 @@ static const char *search_dirs(const char *const *names, const char *const *valu
     return buf;
 }
 
+#if defined(__APPLE__) && defined(POSIX_SPAWN_CLOEXEC_DEFAULT)
+#define SYSL_PROC_SETEXEC 1
+
+/* What `posix_spawn` is handed to become a program rather than start one (`POSIX_SPAWN_SETEXEC`),
+ * keeping the three standard streams and closing everything else, as `start_spawned`'s children are
+ * started: a program does not begin to leak a linked C library's descriptors into its children by
+ * raising its limit. Made in the parent, since the child may not allocate. */
+typedef struct {
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+} become;
+
+static void become_released(become *b) {
+    posix_spawnattr_destroy(&b->attr);
+    posix_spawn_file_actions_destroy(&b->actions);
+}
+
+/* Answers 0 or an `errno`, and then there is nothing to release. */
+static int become_made(become *b, const int fds[3]) {
+    int e = posix_spawn_file_actions_init(&b->actions);
+
+    if (e != 0) return e;
+
+    e = posix_spawnattr_init(&b->attr);
+
+    if (e != 0) {
+        posix_spawn_file_actions_destroy(&b->actions);
+        return e;
+    }
+
+    /* A stream this program has closed is closed in the child too, and cannot be kept. */
+    for (int i = 0; i < 3 && e == 0; i++)
+        if (fds[i] >= 0 || fcntl(i, F_GETFD) >= 0)
+            e = posix_spawn_file_actions_addinherit_np(&b->actions, i);
+
+    if (e == 0)
+        e = posix_spawnattr_setflags(&b->attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+    if (e != 0) become_released(b);
+
+    return e;
+}
+#else
+#define SYSL_PROC_SETEXEC 0
+#endif
+
 /* Start `program` and answer which child it became, without waiting for it.
  *
  * Returns 0 having set `*pid_out` and `*started_ms`, or an `errno` if the child could not be
@@ -571,6 +754,9 @@ static const char *search_dirs(const char *const *names, const char *const *valu
  * **A new session is the child's alone to make**: `ctty` is -1, or the terminal the child leads a
  * session on (`child_session`), and then the parent sets no group -- a `setpgid` that won the race
  * would make the child a group leader, which `setsid` refuses.
+ *
+ * **A program that raised its limit on open files has the old one put back in the child**
+ * (`files_restored`), last of all, when every descriptor is where it belongs.
  */
 __attribute__((unused))
 static int start_forked(const char *program, char *const *argv,
@@ -622,6 +808,22 @@ static int start_forked(const char *program, char *const *argv,
         return e;
     }
 
+#if SYSL_PROC_SETEXEC
+    become how;
+    int raised = files_before != RLIM_INFINITY;
+
+    if (raised) {
+        int e = become_made(&how, (const int[3]) { in_fd, out_fd, err_fd });
+
+        if (e != 0) {
+            close(report[0]);
+            close(report[1]);
+            release_environment(env, made);
+            return e;
+        }
+    }
+#endif
+
     /* Who has the terminal now, to give it back to if the child never becomes the program. */
     pid_t had = tty >= 0 ? tcgetpgrp(tty) : -1;
 
@@ -637,6 +839,9 @@ static int start_forked(const char *program, char *const *argv,
         close(report[0]);
         close(report[1]);
         release_environment(env, made);
+#if SYSL_PROC_SETEXEC
+        if (raised) become_released(&how);
+#endif
         return e;
     }
 
@@ -646,6 +851,34 @@ static int start_forked(const char *program, char *const *argv,
         int e = inherit ? child_setup(env_names, env_values, dir, in_fd, out_fd, err_fd, pgid, tty, ctty)
                         : child_setup(NULL, NULL, dir, in_fd, out_fd, err_fd, pgid, tty, ctty);
 
+        if (e == 0) e = files_restored();
+
+#if SYSL_PROC_SETEXEC
+        if (e == 0 && raised) {
+            e = inherit ? posix_spawnp(NULL, program, &how.actions, &how.attr, argv, *_NSGetEnviron())
+                        : posix_spawn(NULL, run, &how.actions, &how.attr, argv, env);
+        } else
+#elif SYSL_PROC_SPAWNS
+        /* A child that is here only because the limit was raised is one `posix_spawnp` would have
+         * started, and glibc's runs what it finds or fails: it does not hand a script with no `#!`
+         * line to a shell, as `execvp` does. So the search is made here and what it finds is run. */
+        if (e == 0 && inherit && files_before != RLIM_INFINITY && tty < 0 && ctty < 0) {
+            if (!strchr(program, '/')) {
+                char dirs[1024];
+                const char *search = getenv("PATH");
+
+                if (!search) search = search_dirs(NULL, NULL, 0, dirs, sizeof dirs);
+
+                e = found_on(program, search, where, sizeof where);
+                run = where;
+            }
+
+            if (e == 0) {
+                execve(run, argv, environ);
+                e = errno;
+            }
+        } else
+#endif
         if (e == 0) {
             if (inherit) execvp(program, argv);
             else execve(run, argv, env);
@@ -663,6 +896,9 @@ static int start_forked(const char *program, char *const *argv,
 
     close(report[1]);
     release_environment(env, made);
+#if SYSL_PROC_SETEXEC
+    if (raised) become_released(&how);
+#endif
 
     if (pgid >= 0 && ctty < 0) {
         pid_t group = pgid == 0 ? pid : pgid;
@@ -892,29 +1128,11 @@ static int controlling_terminal(int *fd) {
     return 0;
 }
 
-static int begin(const char *program, char *const *argv,
-                 const char *const *env_names, const char *const *env_values, int inherit,
-                 const char *dir, int in_fd, int out_fd, int err_fd,
-                 int *pid_out, long long *started_ms, int pgid, int foreground, int terminal) {
-    /* **Everything this program has written, written, before anything else can write.**
-     *
-     * A C library buffers standard output, and it buffers it *fully* rather than by line whenever
-     * the destination is not a terminal -- a pipe, a file, a CI log. The child writes to the same
-     * file description directly and is not buffered by anything of ours, so without this its output
-     * lands ahead of text the parent printed first and the log reads in the wrong order. It looks
-     * like the parent forgot to say what it was doing.
-     *
-     * `NULL` flushes every output stream rather than just `stdout`, which is what makes it correct
-     * for a program writing to both channels: they are separately buffered and would otherwise be
-     * separately out of order.
-     *
-     * It is also the reason this belongs to the fork rather than to the caller. Any buffered bytes
-     * still held here are duplicated into the child by `fork`, and a child that did something other
-     * than `exec` immediately would print them a second time -- flushing first is what makes that
-     * unreachable rather than merely unlikely.
-     */
-    fflush(NULL);
-
+/* The child started on whichever path can make it, `files_lock` held shared by the caller. */
+static int begin_locked(const char *program, char *const *argv,
+                        const char *const *env_names, const char *const *env_values, int inherit,
+                        const char *dir, int in_fd, int out_fd, int err_fd,
+                        int *pid_out, long long *started_ms, int pgid, int foreground, int terminal) {
     /* A child that leads a session on a terminal is started by `fork` too: `TIOCSCTTY` is a step in
      * the child after `setsid`, and `posix_spawn` has no file action for it. (`POSIX_SPAWN_SETSID`
      * makes the session, but a terminal then opened in it becomes the controlling one only where the
@@ -939,12 +1157,49 @@ static int begin(const char *program, char *const *argv,
     }
 
 #if SYSL_PROC_SPAWNS
-    return start_spawned(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
-                         pid_out, started_ms, pgid);
-#else
+    /* `posix_spawn` has no attribute for a resource limit, and lowering this program's around the
+     * call would fail another thread's `open`, so a program that raised its limit on open files
+     * starts its children by `fork`, where the old one is put back in the child. */
+    if (files_before == RLIM_INFINITY) {
+        return start_spawned(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
+                             pid_out, started_ms, pgid);
+    }
+#endif
+
     return start_forked(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
                         pid_out, started_ms, pgid, -1, -1);
-#endif
+}
+
+static int begin(const char *program, char *const *argv,
+                 const char *const *env_names, const char *const *env_values, int inherit,
+                 const char *dir, int in_fd, int out_fd, int err_fd,
+                 int *pid_out, long long *started_ms, int pgid, int foreground, int terminal) {
+    /* **Everything this program has written, written, before anything else can write.**
+     *
+     * A C library buffers standard output, and it buffers it *fully* rather than by line whenever
+     * the destination is not a terminal -- a pipe, a file, a CI log. The child writes to the same
+     * file description directly and is not buffered by anything of ours, so without this its output
+     * lands ahead of text the parent printed first and the log reads in the wrong order. It looks
+     * like the parent forgot to say what it was doing.
+     *
+     * `NULL` flushes every output stream rather than just `stdout`, which is what makes it correct
+     * for a program writing to both channels: they are separately buffered and would otherwise be
+     * separately out of order.
+     *
+     * It is also the reason this belongs to the fork rather than to the caller. Any buffered bytes
+     * still held here are duplicated into the child by `fork`, and a child that did something other
+     * than `exec` immediately would print them a second time -- flushing first is what makes that
+     * unreachable rather than merely unlikely.
+     */
+    fflush(NULL);
+
+    pthread_rwlock_rdlock(&files_lock);
+
+    int e = begin_locked(program, argv, env_names, env_values, inherit, dir, in_fd, out_fd, err_fd,
+                         pid_out, started_ms, pgid, foreground, terminal);
+
+    pthread_rwlock_unlock(&files_lock);
+    return e;
 }
 
 /* Start `program` with `argv` (`argc` texts, its own name first) and the `envc` `NAME=VALUE` texts
@@ -1222,8 +1477,22 @@ static int replace_image(const char *program, char *const *argv,
 
     if (err == 0) {
         fflush(NULL);
-        execve(run, argv, env ? env : current);
-        err = errno;
+
+        /* The new image is another program, so a limit on open files this one raised is not handed to
+         * it -- and is put back where the image could not be run, this program going on as it was. */
+        pthread_rwlock_wrlock(&files_lock);
+
+        struct rlimit had;
+
+        err = getrlimit(RLIMIT_NOFILE, &had) == 0 ? files_restored() : errno;
+
+        if (err == 0) {
+            execve(run, argv, env ? env : current);
+            err = errno;
+            (void) setrlimit(RLIMIT_NOFILE, &had);
+        }
+
+        pthread_rwlock_unlock(&files_lock);
     }
 
     release_environment(env, made);
@@ -1307,7 +1576,6 @@ int sysl_proc_posix_tcsetpgrp(int pgid) {
 
 #if defined(__APPLE__)
 #include <libproc.h>
-#include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <sys/sysinfo.h>
 #include <dirent.h>

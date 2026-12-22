@@ -5,7 +5,7 @@ module sysl.net
 import sysl.buf.{Buf, buf}
 import sysl.fs.{IoError, exists, make_temp_dir, remove_dir_all}
 import sysl.path.join
-import sysl.process.pid
+import sysl.process.{AtMost, pid, set_open_file_limit}
 
 // A socket closing itself when its last copy goes (`SocketState`'s destructor), on every socket type,
 // and `into_raw_fd` taking the descriptor away from it.
@@ -235,26 +235,7 @@ ncd_into_raw_fd_keeps()
 
 // The process's descriptor limit lowered to 256, so a leak runs out inside a loop of ten thousand:
 // the limit a shell hands a test may be a million.
-private struct NcdLimit
-    cur: u64
-    max: u64
-
-private extern "getrlimit" ncd_getrlimit(which: int, into: *NcdLimit) -> int
-private extern "setrlimit" ncd_setrlimit(which: int, from: *const NcdLimit) -> int
-
-#if bsd
-private ncd_nofile() -> int = 8
-#else
-private ncd_nofile() -> int = 7
-#endif
-
-private ncd_few_descriptors()
-    var l = NcdLimit(0, 0)
-
-    assert_eq(ncd_getrlimit(ncd_nofile(), &l), 0)
-    l.cur = 256
-    assert_eq(ncd_setrlimit(ncd_nofile(), &l), 0)
-end ncd_few_descriptors
+private ncd_few_descriptors() = set_open_file_limit(AtMost(256)).unwrap()
 
 @test("ncd_ ten thousand sockets made and never closed do not run out of descriptors")
 ncd_many_sockets()
