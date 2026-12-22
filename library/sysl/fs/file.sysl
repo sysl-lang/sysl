@@ -59,11 +59,17 @@ private const invalid: int = -22
  * written once, and every copy sees it. It is also what gives the descriptor one point of death: the
  * last copy going is the state's last reference going, and its destructor closes what nobody closed.
  *
- * The buffer holds one direction at a time. Reading, `held[at..<filled]` is what arrived and has not
- * been handed out; writing, `held[0..<pending]` is what was written and has not been handed over.
+ * There is a buffer for each direction, made the first time that direction needs it. Reading,
+ * `held[at..<filled]` is what arrived and has not been handed out; writing, the `pending` bytes of
+ * `kept` from `sent` on are what was written and has not been handed over. They are apart because a
+ * non-blocking terminal can have both at once: output nobody has taken yet, and input to be read
+ * meanwhile. `kept` grows past `buffer_bytes` only for a non-blocking descriptor that is not taking
+ * what is written to it.
+ *
  * `fault` is the status of the last thing that went wrong (a code, negated, as a hook answers it),
- * zero while nothing has, and `ended` says a
- * read has run off the end since the position was last set.
+ * zero while nothing has, and `ended` says a read has run off the end since the position was last
+ * set. `waited` says the last read came back empty because nothing had arrived yet, which is not a
+ * failure and is forgotten by the next read or write.
  */
 struct FileState
     fd: int
@@ -72,22 +78,29 @@ struct FileState
     fault: int
     ended: bool
     erred: bool
+    waited: bool
     held: []u8
     at: usize
     filled: usize
+    kept: []u8
+    sent: usize
     pending: usize
 
 /** The descriptor closed when the last `File` sharing it goes, unless `close` or `into_raw_fd` already
  * gave it up. What is still buffered is handed over first, and a failure doing either is not
  * reported: a destructor has nobody to report it to (`sysl.Drop`), so a program that cares whether
- * its output arrived calls `close` and reads the answer.
+ * its output arrived calls `close` and reads the answer. A non-blocking descriptor is not waited for
+ * here: what it does not take at once is discarded.
  */
 impl Drop for FileState
     drop(self)
         if self.shut then return
 
-        _ = handed(self.fd, self.held, self.pending)
+        var done: usize = 0
+
+        _ = handed(self.fd, self.kept[self.sent..<self.sent + self.pending], &done)
         _ = fsys.close(self.fd)
+    end drop
 
 /** An open file's state shows as its descriptor, `File(fd 4)`, or `File(closed)` once it has been
  * given up -- the buffer and the latches beside it are the file's own bookkeeping.
@@ -160,6 +173,7 @@ struct File
         if back != 0 then return Err(from_status(back))
 
         self.inner.shut = true
+        self.inner.waited = false
         Ok(self.inner.fd)
     end into_raw_fd
 
@@ -286,7 +300,85 @@ struct File
         answered(if written != 0 then written else released)
     end unlock
 
+    /** Put this file in non-blocking mode, or take it out again: a read with nothing to read, or a
+     * write with no room, then says so instead of waiting. It is what a program with a loop of its own
+     * wants of a pipe or a pseudo-terminal; a regular file never waits in this sense and is unchanged.
+     *
+     * - **`write_some`** takes what fits and says how many bytes that was; where nothing fits it
+     *   answers an error whose `would_block()` is true.
+     * - **`read`** hands out what has arrived, so a short answer is no longer the end of the input. With
+     *   nothing there it answers empty, `failed()` is true and `read_failure()` holds an error whose
+     *   `would_block()` is true; `at_end()` is false. That is no failure and does not stay: the next
+     *   read or write forgets it. The end of the input is an empty read with `failed()` false.
+     * - **`write`** still takes every byte. What the descriptor has no room for is kept, in order, and
+     *   goes ahead of whatever is written next; `failed()` stays false. **What is kept has no limit**,
+     *   so a program whose reader may stop reading uses `write_some` instead.
+     * - **`flush`**, and every member that hands over what is buffered first, answers an error whose
+     *   `would_block()` is true while some of it is still kept, and is called again when there is room.
+     *   `close` and `into_raw_fd` do the same and leave the file open. Reading goes ahead regardless.
+     *   The last copy going does not wait: what does not fit then is discarded.
+     *
+     * `sysl.io.wait.ready` waits for either direction with a time limit. Bytes already read ahead are
+     * the file's and not the descriptor's, so read until `would_block()` before waiting to read.
+     *
+     * **The mode belongs to the open file description, not to this `File`.** Every descriptor
+     * duplicated from this one or inherited by a child shares it, in this process and in others: a
+     * program that sets it on its standard output sets it for the shell that started it, which is
+     * left with a terminal that answers errors where it used to wait. Set it on a descriptor that is
+     * this program's alone, or take it off again before ending. The two ends of a pipe, and the two
+     * sides of a pseudo-terminal, are separate descriptions, so setting one leaves the other alone.
+     *
+     * Taking the mode off keeps what is buffered; the next `flush` waits until it is gone. A target
+     * without the mode answers "not supported on this target", and a closed file `NotOpen`.
+     */
+    non_blocking(self, on: bool = true) -> Result[unit, IoError]
+        if self.inner.shut then return Err(NotOpen)
+
+        answered(fsys.non_blocking(self.inner.fd, if on then 1 else 0))
+
+    /** Write some of `bytes`, and say how many: one call to the system, past the buffer, so what is
+     * counted has left the program.
+     *
+     * **A short write is not an error**; the caller comes back with the rest. On a `non_blocking` file
+     * with no room the answer is an error whose `would_block()` is true, and none of `bytes` was taken;
+     * on any other file the call waits, as `write` does. A pipe takes a write of up to `PIPE_BUF` bytes
+     * (512 on macOS, 4096 on Linux) whole or not at all, so a small write may be refused while a few
+     * bytes of room remain.
+     *
+     * What `write` left buffered goes first, so the bytes arrive in the order they were written; while
+     * some of that is still kept the answer is `would_block()` too. A failure is answered here and not
+     * latched. Writing nothing answers `Ok(0)`. As with `write`, a pipe nobody reads any more raises
+     * `SIGPIPE`, and answers `EPIPE` in a program that ignores that signal.
+     */
+    write_some(self, bytes: []const u8) -> Result[usize, IoError]
+        val s = self.inner
+
+        if s.shut then return Err(NotOpen)
+
+        val back = unread(s)
+
+        // No position means what was read ahead has nothing to do with where a write goes.
+        if back != 0 && back != no_position then return Err(from_status(back))
+
+        val written = drain(s)
+
+        if written != 0 then return Err(from_status(written))
+
+        if bytes.len == 0 then return Ok(0)
+
+        var put: usize = 0
+        var code = fsys.write(s.fd, &bytes[0], bytes.len, &put)
+
+        if code == 0 && put == 0 then code = stalled
+
+        if code != 0 then Err(from_status(code)) else Ok(put)
+    end write_some
+
     /** Hands over what is buffered.
+     *
+     * On a `non_blocking` file with no room for all of it, what is left is kept and the answer is an
+     * error whose `would_block()` is true: call it again once there is room. Any other failure drops
+     * what was buffered.
      *
      * **Every member below asks whether the file is closed first, and none of them may be dropped.**
      * `close` releases the descriptor, so the number this struct holds afterwards names nothing --
@@ -310,15 +402,22 @@ struct File
      * A failure here is a real one: handing over what was buffered is where a full disk finally
      * reports, so a program that cares about its output checks this and not only the writes. The
      * first failure is the one reported.
+     *
+     * **A `non_blocking` file with no room for what is buffered is not closed**: the answer is an error
+     * whose `would_block()` is true, nothing is lost, and `close` is called again once there is room.
+     * A program giving those bytes up lets the last copy of the file go instead.
      */
     close(*self) -> Result[unit, IoError]
         if self.inner.shut then return Ok(())
 
         val written = drain(self.inner)
 
+        if would_wait(written) then return Err(from_status(written))
+
         // Set before the call, not after: a failed close has released the descriptor all the same,
         // so a retry would be closing a number that may by then be somebody else's.
         self.inner.shut = true
+        self.inner.waited = false
 
         val released = fsys.close(self.inner.fd)
 
@@ -420,7 +519,8 @@ struct File
     end set_permissions
 
     /** What went wrong, for a caller that has just been told by `failed` that something did. */
-    private[sysl] failure(*self) -> IoError = from_status(self.inner.fault)
+    private[sysl] failure(*self) -> IoError =
+        from_status(if self.inner.waited then -would_block_code() else self.inner.fault)
 
     /** What the file latched when a read failed, as the same `IoError` -- the system's own wording and
      * `errno` -- that a whole-file read answers, or `None` while `failed` is false. `read` returns an
@@ -434,43 +534,90 @@ struct File
      * on nothing leaves it `None`. A failure arriving after some bytes had already been read is
      * held back until those are handed out, so it shows here only once the read that tells it has
      * returned. `failed` is one latch for reads and writes, so a failed write is answered here too.
+     *
+     * On a `non_blocking` file a read that found nothing yet is answered here with an error whose
+     * `would_block()` is true. That one is not a failure and does not stay: the next read or write
+     * forgets it, and a failure latched before it is then answered again.
      */
-    read_failure(*self) -> Option[IoError] = if self.inner.bad then Some(from_status(self.inner.fault)) else None
+    read_failure(*self) -> Option[IoError] = if self.failed() then Some(self.failure()) else None
 end File
 
 /** A file shows as its descriptor, `File(fd 4)`, or `File(closed)`: every copy shares the one state. */
 impl Display for File
     display(self, out: *Writer, fmt: FormatSpec) = self.inner.display(out, fmt)
 
+/** Whether a hook's answer is a non-blocking descriptor saying the call would have had to wait. */
+private would_wait(code: int) -> bool = code == -would_block_code()
+
 /** Hands everything buffered for writing to the descriptor, and answers zero or the code of what
- * stopped it. What could not be handed over is dropped either way: keeping it would only have it
- * fail again at every later call.
+ * stopped it. **A non-blocking descriptor with no room keeps what it did not take**, to be handed over
+ * by a later call from exactly where this one stopped. After any other failure what is left is
+ * dropped: keeping it would only have it fail again at every later call.
  */
 private drain(s: &FileState) -> int
-    val code = handed(s.fd, s.held, s.pending)
+    if s.pending == 0 then return 0
 
-    s.pending = 0
+    var done: usize = 0
+    val code = handed(s.fd, s.kept[s.sent..<s.sent + s.pending], &done)
+
+    if would_wait(code)
+        s.sent += done
+        s.pending -= done
+    else
+        s.sent = 0
+        s.pending = 0
+
+        // Room made for a reader that was not reading is given back once it has caught up.
+        if s.kept.len > buffer_bytes then s.kept = [0; 0]
+    end if
+
     code
 end drain
 
-/** The first `pending` bytes of `held` written to `fd`, however many calls that takes: zero, or the
- * code of what stopped it. `drain`, the destructor and a write the buffer cannot take are its callers.
+/** `bytes` written to `fd`, however many calls that takes, and how many went added to `done`: zero, or
+ * the code of what stopped it. `drain`, the destructor and a write the buffer cannot take are its
+ * callers.
  */
-private handed(fd: int, held: []const u8, pending: usize) -> int
-    var done: usize = 0
+private handed(fd: int, bytes: []const u8, done: *usize) -> int
     var code = 0
 
-    while done < pending && code == 0
+    while *done < bytes.len && code == 0
         var put: usize = 0
 
-        code = fsys.write(fd, &held[done], pending - done, &put)
+        code = fsys.write(fd, &bytes[*done], bytes.len - *done, &put)
 
         if code == 0 && put == 0 then code = stalled
 
-        done += put
+        *done += put
 
     code
 end handed
+
+/** `bytes` put after what is already waiting to be handed over. The buffer grows where they do not
+ * fit, to at least twice its size, so a long run of small writes nobody is taking copies each byte a
+ * bounded number of times.
+ */
+private keep(s: &FileState, bytes: []const u8)
+    if bytes.len == 0 then return
+
+    val need = s.pending + bytes.len
+
+    if s.kept.len - s.sent < need
+        var room = if s.kept.len == 0 then buffer_bytes else s.kept.len
+
+        // Moving what is left down to the start is enough where that frees half the buffer.
+        while room < need || s.pending > room / 2 do room *= 2
+
+        var into = if room == s.kept.len then s.kept else [0; room]
+
+        copy(into, s.kept[s.sent..<s.sent + s.pending])
+        s.kept = into
+        s.sent = 0
+    end if
+
+    copy(s.kept[s.sent + s.pending..], bytes)
+    s.pending = need
+end keep
 
 /** Gives up what was read ahead and not handed out, moving the descriptor back to where the program
  * thinks it is -- which is what a write has to start from. Zero, or the code of what stopped it, and
@@ -497,7 +644,7 @@ private fresh(s: &FileState) -> int
     unread(s)
 end fresh
 
-/** The buffer, made the first time the file needs one. */
+/** The buffer reads are served from, made the first time the file needs one. */
 private buffer(s: &FileState) -> []u8
     if s.held.len == 0 then s.held = [0; buffer_bytes]
 
@@ -515,7 +662,7 @@ end buffer
  * instead leaves this the single answer each of them reaches.
  */
 impl Fallible for File
-    override failed(*self) -> bool = self.inner.bad
+    override failed(*self) -> bool = self.inner.bad || self.inner.waited
 
 /** Reading bytes out of a file is the `Reader` of `sysl.io`, whole and unmodified, which is what lets
  * `lines(&f)` work over a file with nothing here knowing about lines.
@@ -525,7 +672,10 @@ impl Fallible for File
  * should not have to ask -- the same split `FdReader` makes.
  *
  * **It fills `into` unless the file ends first**, as C's `fread` did, so a short answer is the end of
- * the file or a failure and never merely a slow device.
+ * the file or a failure and never merely a slow device. A `non_blocking` file is the exception: it
+ * answers what has arrived, and an empty answer with `failed` true and `read_failure` saying
+ * `would_block()` is "nothing yet". A cursor such as `lines` takes any empty read for the end, so it
+ * belongs over a file that waits.
  */
 impl Reader for File
     read(*self, into: []u8) -> []const u8
@@ -542,6 +692,8 @@ impl Reader for File
 
         if into.len == 0 then return into
 
+        s.waited = false
+
         // A failure after some bytes had already arrived was held back so that they could be handed
         // out; it is told now, as an empty read.
         if s.erred
@@ -552,7 +704,9 @@ impl Reader for File
 
         val written = drain(s)
 
-        if written != 0
+        // Output a non-blocking descriptor has no room for stays kept and does not hold up a read: a
+        // terminal's program may be waiting for its own output to be read before it reads any more.
+        if written != 0 && !would_wait(written)
             s.bad = true
             s.fault = written
             return into[0..<0]
@@ -583,6 +737,15 @@ impl Reader for File
 
                 s.at = taken
                 got += taken
+            end if
+
+            // Nothing more yet. What had arrived is the answer, and the next read asks again; where
+            // nothing had, the empty answer is told apart from the end, which this input has not
+            // reached whatever an earlier read found.
+            if would_wait(code)
+                s.ended = false
+                s.waited = got == 0
+                break
             end if
 
             if code != 0
@@ -619,43 +782,37 @@ impl Writer for File
 
         if bytes.len == 0 then return
 
+        s.waited = false
+
         var code = unread(s)
 
         // A terminal, a pseudo-terminal's controller and a FIFO open both ways have no position:
         // what was read ahead has nothing to do with where a write goes, so it stays to be read, and
-        // the write passes by the buffer holding it.
-        if code == no_position
-            code = handed(s.fd, bytes, bytes.len)
+        // the write goes to the descriptor at once.
+        val at_once = code == no_position
 
-            if code != 0
-                s.bad = true
-                s.fault = code
-            end if
-
-            return
-        end if
+        if at_once then code = 0
 
         // What does not fit beside what is already held is worth handing over first; and a write as
         // large as the buffer then goes straight through rather than being copied into it.
-        if code == 0 && s.pending + bytes.len > buffer_bytes then code = drain(s)
+        if code == 0 && (at_once || s.pending + bytes.len > buffer_bytes) then code = drain(s)
 
-        if code == 0 && bytes.len >= buffer_bytes
-            var done: usize = 0
+        var done: usize = 0
 
-            while done < bytes.len && code == 0
-                var put: usize = 0
-
-                code = fsys.write(s.fd, &bytes[done], bytes.len - done, &put)
-
-                if code == 0 && put == 0 then code = stalled
-
-                done += put
+        if code == 0 && (at_once || bytes.len >= buffer_bytes)
+            code = handed(s.fd, bytes, &done)
         elif code == 0
-            var b = buffer(s)
+            keep(s, bytes)
+            done = bytes.len
 
-            s.pending += copy(b[s.pending..], bytes)
+            if s.pending == buffer_bytes then code = drain(s)
+        end if
 
-            if s.pending == b.len then code = drain(s)
+        // A non-blocking descriptor with no room: what it did not take is kept, behind whatever was
+        // already waiting, and nothing has failed.
+        if would_wait(code)
+            keep(s, bytes[done..])
+            code = 0
         end if
 
         if code != 0
@@ -908,4 +1065,4 @@ end opened
  * `sysl.process.pipe` makes -- and which is this `File`'s to close from now on.
  */
 private[sysl] adopted(fd: int) -> File =
-    File(FileState(fd, false, false, 0, false, false, [0; 0], 0, 0, 0))
+    File(FileState(fd, false, false, 0, false, false, false, [0; 0], 0, 0, [0; 0], 0, 0))

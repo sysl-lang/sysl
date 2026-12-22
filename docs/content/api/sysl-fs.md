@@ -1161,6 +1161,8 @@ easy. While any copy lives the descriptor stays open.
 | `lock` | `lock(self, kind: LockKind) -> Result[unit, IoError]` | Takes an advisory lock on the whole file, waiting until no other open file holds one that conflicts: a `Shared` lock waits out an `Exclusive` one, and an `Exclusive` lock waits out both. |
 | `try_lock` | `try_lock(self, kind: LockKind) -> Result[unit, IoError]` | `lock` without the wait: the lock is taken now, or the answer is an `IoError` whose `would_block()` says another open file holds one that conflicts, and nothing new is held. |
 | `unlock` | `unlock(self) -> Result[unit, IoError]` | Gives up the lock this file holds, of either kind, **handing over what is buffered first**, as `close` does: bytes written under the lock are in the file before anybody waiting for it gets in. |
+| `non_blocking` | `non_blocking(self, on: bool = true) -> Result[unit, IoError]` | Put this file in non-blocking mode, or take it out again: a read with nothing to read, or a write with no room, then says so instead of waiting. |
+| `write_some` | `write_some(self, bytes: []const u8) -> Result[usize, IoError]` | Write some of `bytes`, and say how many: one call to the system, past the buffer, so what is counted has left the program. |
 | `flush` | `flush(*self) -> Result[unit, IoError]` | Hands over what is buffered. |
 | `close` | `close(*self) -> Result[unit, IoError]` | Releases the descriptor, handing over what is still buffered. |
 | `tell` | `tell(*self) -> Result[long, IoError]` | Where the next read or write will happen, in bytes from the start. |
@@ -1181,9 +1183,12 @@ struct FileState
     fault: int
     ended: bool
     erred: bool
+    waited: bool
     held: []u8
     at: usize
     filled: usize
+    kept: []u8
+    sent: usize
     pending: usize
 ```
 
@@ -1197,11 +1202,17 @@ was buffered. Every copy sharing **one** `FileState` is what makes `close` answe
 written once, and every copy sees it. It is also what gives the descriptor one point of death: the
 last copy going is the state's last reference going, and its destructor closes what nobody closed.
 
-The buffer holds one direction at a time. Reading, `held[at..<filled]` is what arrived and has not
-been handed out; writing, `held[0..<pending]` is what was written and has not been handed over.
+There is a buffer for each direction, made the first time that direction needs it. Reading,
+`held[at..<filled]` is what arrived and has not been handed out; writing, the `pending` bytes of
+`kept` from `sent` on are what was written and has not been handed over. They are apart because a
+non-blocking terminal can have both at once: output nobody has taken yet, and input to be read
+meanwhile. `kept` grows past `buffer_bytes` only for a non-blocking descriptor that is not taking
+what is written to it.
+
 `fault` is the status of the last thing that went wrong (a code, negated, as a hook answers it),
-zero while nothing has, and `ended` says a
-read has run off the end since the position was last set.
+zero while nothing has, and `ended` says a read has run off the end since the position was last
+set. `waited` says the last read came back empty because nothing had arrived yet, which is not a
+failure and is forgotten by the next read or write.
 
 ### `IoError`
 
@@ -1576,7 +1587,8 @@ impl Drop for FileState
 The descriptor closed when the last `File` sharing it goes, unless `close` or `into_raw_fd` already
 gave it up. What is still buffered is handed over first, and a failure doing either is not
 reported: a destructor has nobody to report it to (`sysl.Drop`), so a program that cares whether
-its output arrived calls `close` and reads the answer.
+its output arrived calls `close` and reads the answer. A non-blocking descriptor is not waited for
+here: what it does not take at once is discarded.
 
 ### Drop for Mapped
 
@@ -1688,7 +1700,10 @@ what `failed` reports, and the two are separate questions because a caller that 
 should not have to ask -- the same split `FdReader` makes.
 
 **It fills `into` unless the file ends first**, as C's `fread` did, so a short answer is the end of
-the file or a failure and never merely a slow device.
+the file or a failure and never merely a slow device. A `non_blocking` file is the exception: it
+answers what has arrived, and an empty answer with `failed` true and `read_failure` saying
+`would_block()` is "nothing yet". A cursor such as `lines` takes any empty read for the end, so it
+belongs over a file that waits.
 
 ### WriteAt for File
 
