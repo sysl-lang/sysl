@@ -191,9 +191,7 @@ Starts listening for `sig`, answering a `Listener` whose descriptor turns readab
 
 Refused as `watch` is, and with the system's error where a descriptor cannot be made: the
 descriptors have run out, or the target has no way to make one (`sysl.fs.unsupported()`'s error).
-**On Linux `sig` is blocked in the calling thread** for as long as a listener of it lives -- the
-descriptor is a `signalfd`, which sees only a blocked signal -- and every thread it starts afterwards
-inherits that, so a program listens before it starts its threads.
+No thread's signal mask is touched, so a program may listen before or after it starts its threads.
 
 ### `raise`
 
