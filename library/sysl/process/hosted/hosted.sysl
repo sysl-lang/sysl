@@ -6,6 +6,7 @@ import sysl.process.sys.{Text, Usage, changed_continued, changed_stopped, ended_
                          id_real_user, id_user}
 import sysl.slices.as_mut_ptr
 import sysl.sys.host_status
+import sysl.text.from_utf8
 
 // `sysl.process.sys`'s hooks answered over a POSIX host -- `posix_spawn`, or `fork` and `exec` where
 // the C library is too old for a child's directory to be given to `posix_spawn`. **Call
@@ -372,6 +373,92 @@ proc_total_memory(bytes: *u64) -> int
     val e = c_total_memory(bytes)
 
     if e != 0 then host_status(e) else 0
+
+private extern "sysl_proc_posix_available_memory" c_available_memory(out: *u64) -> int
+private extern "sysl_proc_posix_read_meminfo" c_read_meminfo(into: *u8, room: u64, len: *u64) -> int
+
+/** The value of the `/proc/meminfo` line `name` (`MemFree`, say) in bytes: the line reads
+ * `Name:   <n> kB`, and the count is in kibibytes. `None` where no line has that name or its number is
+ * missing or does not fit.
+ */
+meminfo_field(text: string, name: string) -> Option[u64]
+    var at: usize = 0
+
+    loop
+        if at >= text.len then return None
+
+        var eol = at
+
+        loop
+            if eol >= text.len || text[eol] == u8('\n') then break
+            eol += 1
+        end loop
+
+        val line = text[at..<eol]
+
+        if line.len > name.len && line.starts_with(name) && line[name.len] == u8(':') then
+            var i = name.len + 1
+
+            loop
+                if i >= line.len || (line[i] != u8(' ') && line[i] != u8('\t')) then break
+                i += 1
+            end loop
+
+            var n: u64 = 0
+            var digits = 0
+
+            loop
+                if i >= line.len || line[i] < u8('0') || line[i] > u8('9') then break
+                if n > 4503599627370495 then return None
+                n = n * 10 + u64(line[i] - u8('0'))
+                digits += 1
+                i += 1
+            end loop
+
+            return if digits == 0 then None else Some(n * 1024)
+        end if
+
+        at = eol + 1
+    end loop
+end meminfo_field
+
+/** What `/proc/meminfo`'s text says is available, in bytes: `MemAvailable`, or `MemFree + Buffers +
+ * Cached` where the kernel (before 3.14) has no such line. `None` where neither can be had.
+ */
+meminfo_available(text: string) -> Option[u64]
+    meminfo_field(text, "MemAvailable") match
+        Some(n) -> return Some(n)
+        None -> ()
+
+    meminfo_field(text, "MemFree") match
+        None -> None
+        Some(free) -> Some(free + meminfo_field(text, "Buffers").unwrap_or(0) + meminfo_field(text, "Cached").unwrap_or(0))
+end meminfo_available
+
+#if bsd
+@export("sysl_proc_available_memory")
+proc_available_memory(bytes: *u64) -> int
+    val e = c_available_memory(bytes)
+
+    if e != 0 then host_status(e) else 0
+#else
+@export("sysl_proc_available_memory")
+proc_available_memory(bytes: *u64) -> int
+    var raw: []u8 = [0; 16384]
+    var len: u64 = 0
+    val e = c_read_meminfo(as_mut_ptr(raw), 16384, &len)
+
+    if e != 0 then return host_status(e)
+
+    from_utf8(raw[0..<usize(len)]) match
+        Err(_) -> host_status(5)
+        Ok(text) -> meminfo_available(text) match
+            Some(n) ->
+                bytes[0] = n
+                0
+            None -> host_status(5)
+end proc_available_memory
+#endif
 
 @export("sysl_proc_resident")
 proc_resident(pid: i64, bytes: *u64) -> int
