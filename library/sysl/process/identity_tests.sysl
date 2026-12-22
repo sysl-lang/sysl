@@ -10,7 +10,6 @@ import sysl.fs.{IoError, executable, link_metadata, make_temp_dir, metadata, rem
 import sysl.fs.{set_link_owner, set_owner, set_permissions, space, symlink, unchanged, write_text}
 import sysl.process.hosted.{meminfo_available, meminfo_field}
 import sysl.process.sys as psys
-import sysl.hint.black_box
 import sysl.slices.as_mut_ptr
 import sysl.testing.skip
 
@@ -783,33 +782,49 @@ private avm_fresh() -> u64
     available_memory().unwrap()
 end avm_fresh
 
-// The answer while 512 MiB is allocated and every page of it written; the block is freed on return.
+private extern "mmap" avm_mmap(at: *u8, length: usize, protection: int, flags: int, fd: int, offset: i64) -> *u8
+private extern "munmap" avm_munmap(at: *u8, length: usize) -> int
+
+// `MAP_PRIVATE | MAP_ANON`: memory of no file, whose second bit each system numbers for itself.
+#if linux
+private const avm_anonymous: int = 0x22
+#else
+private const avm_anonymous: int = 0x1002
+#endif
+
+// The answer while 1 GiB of fresh pages is mapped and each one written; they are unmapped on
+// return. The pages come from the kernel rather than the heap, because a heap that is given a large
+// block back keeps it resident and hands it out again, still counted as available.
 private avm_while_holding() -> u64
-    val size: usize = 512 * 1024 * 1024
-    var block: []u8 = [0; 512 * 1024 * 1024]
+    val size: usize = 1024 * 1024 * 1024
+    val held = avm_mmap(null, size, 3, avm_anonymous, -1, 0)
+
+    assert(usize(held) != usize::Max, "mmap refused 1 GiB")
 
     var i: usize = 0
 
     loop
         if i >= size then break
-        block[i] = u8(1)
+        held[i] = u8(1)
         i += 4096
     end loop
 
-    var held = black_box(as_mut_ptr(block))
     val during = avm_fresh()
 
     assert_eq(held[4096], u8(1))
+    assert_eq(avm_munmap(held, size), 0)
     during
 end avm_while_holding
 
 // Other programs take and give back memory all the time, so one round proves nothing either way. A
-// round counts when the answer fell by half the block or more and then rose by as much again; an
-// answer that does not follow the machine's memory never has such a round, and nor does one in KiB
-// or in pages.
-@test("available_memory falls when the program holds and touches 512 MiB, and the memory comes back")
+// round counts when the answer fell by a quarter of the block or more and then rose by as much
+// again; an answer that does not follow the machine's memory never has such a round, and nor does
+// one in KiB or in pages. No more than a quarter is asked, because macOS keeps its inactive pages
+// about as many as its active ones: holding a block moves other pages over to inactive, and the
+// answer falls by only half of what is held.
+@test("available_memory falls when the program holds and touches 1 GiB, and the memory comes back")
 avm_falls_when_touched()
-    val half: u64 = 256 * 1024 * 1024
+    val quarter: u64 = 256 * 1024 * 1024
     var seen: Buf[string] = buf()
 
     for round in 0..<20
@@ -817,7 +832,7 @@ avm_falls_when_touched()
         val during = avm_while_holding()
         val after = avm_fresh()
 
-        if during + half <= before && during + half <= after then return
+        if during + quarter <= before && during + quarter <= after then return
 
         seen.push(s"$before/$during/$after")
     end for
