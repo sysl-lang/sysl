@@ -32,6 +32,9 @@
 #include <unistd.h>
 #include <pthread.h>
 
+/* `fflush(stdout)`, waiting where the descriptor is full (`library/sysl/__hosted__/stdout.c`). */
+int sysl_stdout_flush(void);
+
 /* The alternate stack the handler runs on. The ordinary one is what has just run out, so a handler
  * without this is entered on a stack that cannot hold it and faults again -- which is why an
  * overflow is silent by default rather than merely undiagnosed.
@@ -169,7 +172,7 @@ static void sysl_fault(int sig, siginfo_t *info, void *ctx) {
    * last rather than first because `fflush` is not async-signal-safe -- a fault raised *inside*
    * stdio would deadlock on its lock -- so the diagnostic above is already out by the time this is
    * attempted, and the worst case is that it is the only thing that appears. */
-  fflush(stdout);
+  sysl_stdout_flush();
 
   _exit(139);
 }

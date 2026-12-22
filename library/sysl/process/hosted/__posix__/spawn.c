@@ -34,6 +34,9 @@
 #include <time.h>
 #include <unistd.h>
 
+/* `fflush(NULL)`, waiting where standard output is full (`library/sysl/__hosted__/stdout.c`). */
+int sysl_flush_all(void);
+
 /* Whether a child is started with `posix_spawnp` rather than `fork` and `execvp` -- see
  * `start_spawned`. It needs `posix_spawn_file_actions_addchdir_np` for a child's directory, which
  * macOS has had since 10.15 and glibc since 2.29; anywhere else keeps the `fork` path. */
@@ -1195,7 +1198,7 @@ static int begin(const char *program, char *const *argv,
      * than `exec` immediately would print them a second time -- flushing first is what makes that
      * unreachable rather than merely unlikely.
      */
-    fflush(NULL);
+    sysl_flush_all();
 
     pthread_rwlock_rdlock(&files_lock);
 
@@ -1480,7 +1483,7 @@ static int replace_image(const char *program, char *const *argv,
     }
 
     if (err == 0) {
-        fflush(NULL);
+        sysl_flush_all();
 
         /* The new image is another program, so a limit on open files this one raised is not handed to
          * it -- and is put back where the image could not be run, this program going on as it was. */
