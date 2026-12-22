@@ -15,7 +15,7 @@ version=$2
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
-mkdir "$work/prefix" "$work/hello" "$work/package"
+mkdir "$work/prefix" "$work/hello" "$work/package" "$work/package/smoke"
 tar -xzf "$tarball" -C "$work/prefix"
 sysl=$work/prefix/bin/sysl
 unset SYSL_LIB
@@ -43,16 +43,15 @@ said=$("$sysl" run hello.sysl)
 cat > "$work/package/sysl.hocon" <<'EOF'
 package {
   name = "smoke"
-  module = "smoke"
   version = "0.0.1"
 }
 EOF
-cat > "$work/package/smoke.sysl" <<'EOF'
+cat > "$work/package/smoke/smoke.sysl" <<'EOF'
 module smoke
 
 double(n: int) -> int = n * 2
 EOF
-cat > "$work/package/tests.sysl" <<'EOF'
+cat > "$work/package/smoke/tests.sysl" <<'EOF'
 module smoke
 @tests
 

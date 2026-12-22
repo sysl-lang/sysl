@@ -39,8 +39,30 @@ sysl --version
 sysl --help
 ```
 
-**The formula supports macOS on Apple silicon only.** sysl 0.13.0 ships a single binary,
-`darwin-arm64`. On any other platform, build from source as described below.
+**The formula supports macOS on Apple silicon only.** For Linux on arm64 there is a tarball, described
+next. On any other platform, build from source as described below.
+
+## Install on Linux
+
+Each release has a tarball for **Linux on arm64**, `sysl-<version>-linux-arm64.tar.gz`, on the
+[releases page](https://github.com/sysl-lang/sysl/releases). It is a prefix, holding `bin/sysl` and the
+standard library under `share/sysl`, so it can be unpacked anywhere as long as the two stay together.
+On Ubuntu 24.04, `clang` is the only package it needs:
+
+```bash
+sudo apt install clang
+mkdir -p ~/.local/sysl
+tar -xzf sysl-<version>-linux-arm64.tar.gz -C ~/.local/sysl
+export PATH="$HOME/.local/sysl/bin:$PATH"
+sysl --version
+```
+
+The `clang` package brings `llvm-ar`, the linker and the C library's headers with it. A package that
+names an installed C library through `pkg-config` also needs the `pkg-config` package.
+
+**The binary needs glibc 2.35 or newer**, which is Ubuntu 22.04's. It also needs clang 16 or newer, and
+the newest clang Ubuntu 22.04 packages is 15, so that system needs a newer LLVM from somewhere else, with
+its `bin` directory first on the `PATH`.
 
 ## Your first compile
 
@@ -189,11 +211,12 @@ from the command line.
 ## If something goes wrong
 
 **`clang: command not found`** — sysl emitted the IR and found no `clang` to hand it to. Install
-clang and try again. The tap installs LLVM with the compiler, so this only affects a build from
-source.
+clang and try again. The tap installs LLVM with the compiler, so this only affects the Linux tarball
+and a build from source.
 
 **`cannot find llvm-ar`** — the platform's own `ar` is not a substitute, so sysl looks for LLVM's:
-`llvm-ar` on the `PATH`, then `/opt/homebrew/opt/llvm/bin` and `/usr/local/opt/llvm/bin`. Install
+`llvm-ar` on the `PATH`, then the one beside the `clang` on the `PATH`, then
+`/opt/homebrew/opt/llvm/bin` and `/usr/local/opt/llvm/bin`. Install
 LLVM, or put its `bin` directory on the `PATH`.
 
 **`cannot find the standard module's source`** — the compiler could not find the library it ships

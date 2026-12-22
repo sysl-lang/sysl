@@ -31,7 +31,8 @@ fi
 [ -n "$readelf" ] || die "no readelf: install LLVM, or set SYSL_READELF"
 
 said=$("$readelf" --version-info "$binary") || die "$readelf cannot read '$binary'"
-names=$(printf '%s\n' "$said" | grep -oE 'GLIBC_[A-Za-z0-9.]+' | sort -u) || die "'$binary' names no glibc version"
+names=$(printf '%s\n' "$said" | grep -oE 'GLIBC_[A-Za-z0-9.]+' | sort -u)
+[ -n "$names" ] || die "'$binary' names no glibc version"
 
 case "$names" in
     *GLIBC_PRIVATE*) die "'$binary' needs a GLIBC_PRIVATE symbol" ;;
