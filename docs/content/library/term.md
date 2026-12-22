@@ -251,9 +251,12 @@ waits for ever. **Read the controller to its end, or close it, before waiting fo
 letting its `Spawned` go: macOS holds a program in its exit until its terminal output has been read,
 and no signal ends that. Closing the controller hangs the terminal up, which discards the output and
 sends the session `HUP`. **The controller is read through `fd_reader`**, whose `read` answers as soon
-as there is anything, where a `File`'s waits until the slice it was given is full. A new pair has no
-size until one is set, and a full-screen program started on it would draw into zero rows: size it
-first.
+as there is anything, where a `File`'s waits until the slice it was given is full. A program with a
+loop of its own instead puts the controller in
+[non-blocking mode](/library/fs/#not-waiting-non_blocking-and-write_some), reads what there is, and
+types with `write_some`, so a program that is not taking its input cannot stop the emulator. A new
+pair has no size until one is set, and a full-screen program started on it would draw into zero rows:
+size it first.
 
 ## Taking the terminal over — `sysl.tty`
 
