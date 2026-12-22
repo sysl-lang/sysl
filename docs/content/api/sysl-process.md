@@ -63,7 +63,7 @@ the vector as it is given, so a path is a path whatever is in it.
 
 ## Index
 
-[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Output`](#output) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
+[`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
 
 ## Functions
 
@@ -461,7 +461,7 @@ it may not change its group either.
 ### `spawn`
 
 ```sysl
-spawn(program: string, args: []const string = [], dir: string = "", env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit, stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Spawned, IoError]
+spawn(program: string, args: []const string = [], dir: string = "", env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit, stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false, session: Session = Inherit) -> Result[&Spawned, IoError]
 ```
 
 Start a program with its three streams where the caller says, and answer it without waiting for it
@@ -492,6 +492,19 @@ refused before anything starts, `Other(22)`, the terminal being this program's g
 The error half is for a child that could not be started -- `NotFound` for a program that is not
 there, a stream handed the wrong direction refused before anything starts (`Stdio`), a terminal
 there is none of -- and a program that ran and failed is a `Status` at the wait.
+
+`session = Session.New(terminal)` starts the child as the leader of a session of its own on
+`terminal`, its controlling terminal and every stream left at `Inherit` (`Session`) -- a shell
+hosted on a pseudo-terminal:
+
+    var pty = tty.open_pty()?
+    tty.set_window_size(pty.controller.fd()?, tty.WindowSize(24, 80))?
+    val shell = spawn("sh", session = Session.New(pty.secondary))?
+    pty.secondary.close()?
+
+after which what the shell writes is read from `pty.controller`, and what is written there is typed.
+Read the controller to its end or close it before `wait`, or before the `Spawned` is dropped: macOS
+does not let a program finish exiting while its terminal output is unread (`sysl.posix.tty.Pty`).
 
 ### `start`
 
@@ -760,6 +773,31 @@ bytes included. `err_bytes` is `None` exactly where `err` is.
 three values `status`, `text` and `err` is still an `Output`. Such a value's `bytes` are not read
 from its `text`: a program that builds one and also reads `bytes` writes both. Every `Output` that
 `capture` and `wait` hand back has all five filled in, and agreeing.
+
+### `Session`
+
+```sysl
+enum Session
+    Inherit
+    New(terminal: File)
+```
+
+Which session a child is started in, and so which terminal is its controlling one.
+
+`Inherit`, the default, leaves it in this program's session, on this program's terminal. `New` makes
+it the leader of a session of its own whose controlling terminal is `terminal` -- the session's one
+process group is the child's, numbered by its pid, and is that terminal's foreground, so the keys
+typed into the terminal reach it and a resize sends it `WINCH`. It is what a terminal emulator does
+for the shell it hosts, with the secondary side of a pseudo-terminal (`sysl.posix.tty.open_pty`).
+
+**Each standard stream left at `Inherit` is the terminal**, read and written as a login on it
+would: a stream given explicitly goes where it says. **Close this program's copy of the terminal
+once the child has started** -- as with a pipe's end, the controller side reads end-of-file only
+when nobody holds the terminal open any more.
+
+The child leads its own group, so a `spawn` that also asks `group = Join(..)` or `foreground =
+true` is refused before anything starts, `Other(22)`; `group = New` says what happens anyway and is
+allowed. A terminal that is already another session's is `NotPermitted`.
 
 ### `Spawned`
 

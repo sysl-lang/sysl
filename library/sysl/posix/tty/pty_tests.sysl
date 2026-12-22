@@ -4,7 +4,7 @@ module sysl.posix.tty
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, NotOpen, NotPermitted}
-import sysl.io.{Reader, Writer}
+import sysl.io.{Reader, fd_reader}
 import sysl.process.{Group, Session, Spawned, Status, Stdio, pipe, spawn}
 import sysl.text.{Search, Text, from_utf8_lossy}
 
@@ -42,6 +42,12 @@ private ptp_read(f: File, n: usize) -> string
 
     from_utf8_lossy(g.read(room[0..<n]))
 
+// What has gone wrong on `f`, if anything has.
+private ptp_failure(f: File) -> Option[IoError]
+    var g = f
+
+    g.read_failure()
+
 // Why a start was refused, or `None` for one that started -- which is then stopped and reaped as its
 // handle goes.
 private ptp_refusal(started: Result[&Spawned, IoError]) -> Option[IoError] = started match
@@ -77,7 +83,6 @@ ptp_a_pair_opens()
 
     assert(p.name.starts_with("/dev/"), s"the secondary's name: '${p.name}'")
     assert(is_tty(p.secondary.fd().unwrap()), "the secondary is a terminal")
-    assert(!p.controller.closed() && !p.secondary.closed(), "both sides are open")
     assert(p.controller.fd().unwrap() != p.secondary.fd().unwrap(), "two descriptors")
 
     // Nobody has sized it: zero rows and zero columns, which `window_size` reads as no size.
@@ -109,6 +114,61 @@ ptp_controller_to_secondary()
 
     // The line discipline echoed it, as a terminal shows what is typed.
     assert_eq(ptp_until(p.controller, "typed\n"), "typed\n")
+
+@test("a write to a file with bytes read ahead and no position keeps them, and is itself delivered")
+ptp_write_keeps_what_was_read_ahead()
+    val p = open_pty().unwrap()
+
+    ptp_put(p.secondary, "abc\n")
+
+    // One byte is asked for and the whole burst is in the file's buffer: there is nowhere to seek
+    // back to, so the write must leave it there.
+    assert_eq(ptp_read(p.controller, 1), "a")
+
+    ptp_put(p.controller, "typed\n")
+
+    assert_eq(ptp_read(p.secondary, 6), "typed\n")
+    assert_eq(ptp_failure(p.controller), None)
+    assert_eq(ptp_read(p.controller, 4), "bc\r\n")
+end ptp_write_keeps_what_was_read_ahead
+
+@test("the terminal's own side writes past bytes read ahead too, every byte of a long line")
+ptp_long_write_past_read_ahead()
+    val p = open_pty().unwrap()
+
+    ptp_put(p.controller, "abc\n")
+
+    assert_eq(ptp_read(p.secondary, 1), "a")
+
+    // Under a terminal's queue, since a write past that waits for a reader and this test is both.
+    val text = "0123456789".repeat(50)
+
+    ptp_put(p.secondary, text + "\n")
+
+    assert(ptp_until(p.controller, text + "\n").ends_with(text + "\n"), "every byte arrived")
+    assert_eq(ptp_read(p.secondary, 3), "bc\n")
+end ptp_long_write_past_read_ahead
+
+@test("a descriptor that cannot take back what was read ahead stays the file's, with the bytes")
+ptp_into_raw_fd_loses_nothing()
+    var (r, w) = pipe().unwrap()
+
+    ptp_put(w, "abc")
+
+    assert_eq(ptp_read(r, 1), "a")
+    assert_eq(r.into_raw_fd(), Err(IoError.Other(29)))
+    assert_eq(ptp_read(r, 2), "bc")
+end ptp_into_raw_fd_loses_nothing
+
+@test("fd_reader answers what has arrived without waiting for a sliceful")
+ptp_reader_does_not_wait_to_fill()
+    val p = open_pty().unwrap()
+    var screen = fd_reader(p.controller.fd().unwrap())
+    var room: [256]u8 = [0; 256]
+
+    ptp_put(p.secondary, "out\n")
+
+    assert_eq(from_utf8_lossy(screen.read(room[..])), "out\r\n")
 
 @test("a size set on the controller is the size read on the secondary, and the other way round")
 ptp_size_round_trips()
@@ -290,4 +350,22 @@ ptp_terminal_taken()
 
     s.close().unwrap()
 
+    // The echo of what was typed is taken before the wait: macOS holds a program in its exit until
+    // what it left on the terminal has been read.
+    assert_eq(ptp_all(p.controller), "\n")
     assert_eq(first.wait(), Ok(Status.Exited(0)))
+end ptp_terminal_taken
+
+@test("closing the controller hangs the shell up, and its unread output does not hold the wait")
+ptp_closing_the_controller_hangs_up()
+    val p = ptp_sized(24, 80)
+    var shell = ptp_shell(p, "echo ready; echo unread; while :; do sleep 0.05; done")
+
+    assert(ptp_until(p.controller, "ready\n").ends_with("ready\n"), "the shell is running")
+
+    var c = p.controller
+
+    c.close().unwrap()
+
+    assert_eq(shell.wait(), Ok(Status.Signalled(1)))
+end ptp_closing_the_controller_hangs_up

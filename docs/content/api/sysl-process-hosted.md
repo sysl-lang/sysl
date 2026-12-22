@@ -124,7 +124,7 @@ proc_setsid() -> i64
 ### `proc_spawn`
 
 ```sysl
-proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize, inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int, started: *i64, pgid: i64, foreground: int) -> i64
+proc_spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize, envp: *const Text, envc: usize, inherit_env: int, dir: *const u8, dir_len: usize, stdin_fd: int, stdout_fd: int, stderr_fd: int, started: *i64, pgid: i64, foreground: int, terminal: int) -> i64
 ```
 
 ### `proc_tcgetpgrp`

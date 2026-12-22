@@ -1077,6 +1077,31 @@ println(new_session().unwrap_err() == IoError.NotPermitted)
 true
 ```
 
+**Starting a child in a session of its own is `spawn`'s `session = Session.New(terminal)`.** The
+child calls `setsid` and makes `terminal` its controlling terminal before its program runs, and each
+stream left at `Inherit` is that terminal — what a terminal emulator does for the shell it hosts on a
+pseudo-terminal (`library/term.md § Being the terminal`). The session's one group is the child's, so
+`Spawned.group()` is its pid; asking for `foreground` or `Join` as well is refused before anything
+starts, `Other(22)`, and a terminal that is already another session's is `NotPermitted`.
+
+```sysl
+import sysl.process.{Session, spawn}
+import sysl.posix.tty.open_pty
+
+var pty = open_pty().unwrap()
+var shell = spawn("sh", ["-c", "exit 0"], session = Session.New(pty.secondary)).unwrap()
+
+pty.secondary.close().unwrap()
+
+println(shell.group() == shell.pid())
+println(shell.wait().unwrap().ok())
+```
+
+```output
+true
+true
+```
+
 ### A job that stops, goes on, and ends
 
 **A job is not only running or ended: Ctrl-Z stops it, and `fg` or `bg` sets it going again.** A
