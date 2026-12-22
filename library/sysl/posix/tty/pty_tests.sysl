@@ -5,7 +5,8 @@ module sysl.posix.tty
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, NotOpen, NotPermitted}
 import sysl.io.{Reader, fd_reader}
-import sysl.process.{Group, Session, Spawned, Status, Stdio, pipe, spawn}
+import sysl.process.{AtMost, Group, Session, Spawned, Status, Stdio, pipe, raise_open_file_limit,
+                     set_open_file_limit, spawn}
 import sysl.text.{Search, Text, from_utf8_lossy}
 
 // A pseudo-terminal, its size, and a program hosted on it as a session's leader, asserted against
@@ -355,6 +356,18 @@ ptp_terminal_taken()
     assert_eq(ptp_all(p.controller), "\n")
     assert_eq(first.wait(), Ok(Status.Exited(0)))
 end ptp_terminal_taken
+
+@test("a shell on a terminal is given the limit on open files from before this program raised its own")
+ptp_a_raised_limit_is_not_the_shells()
+    set_open_file_limit(AtMost(100)).unwrap()
+    raise_open_file_limit(AtMost(300)).unwrap()
+
+    val p = ptp_sized(24, 80)
+    val shell = ptp_shell(p, "ulimit -Sn; stty size; ps -o tpgid= -p $$ | tr -d ' '")
+
+    assert_eq(ptp_all(p.controller), s"100\n24 80\n${shell.pid()}\n")
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+end ptp_a_raised_limit_is_not_the_shells
 
 @test("closing the controller hangs the shell up, and its unread output does not hold the wait")
 ptp_closing_the_controller_hangs_up()

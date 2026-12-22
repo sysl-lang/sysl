@@ -5,7 +5,6 @@ module sysl.fs
 import sysl.buf.{Buf, buf}
 import sysl.fs.sys as fsys
 import sysl.path.parent
-import sysl.process.{AtMost, set_open_file_limit}
 
 // A `File` closing itself when its last copy goes (`FileState`'s destructor), and `into_raw_fd`
 // taking the descriptor away from it.
@@ -299,7 +298,26 @@ fcd_into_raw_fd_closed()
 
 // The process's descriptor limit lowered to 256, so a leak runs out inside a loop of ten thousand:
 // the limit a shell hands a test may be a million.
-private fcd_few_descriptors() = set_open_file_limit(AtMost(256)).unwrap()
+private struct FcdLimit
+    cur: u64
+    max: u64
+
+private extern "getrlimit" fcd_getrlimit(which: int, into: *FcdLimit) -> int
+private extern "setrlimit" fcd_setrlimit(which: int, from: *const FcdLimit) -> int
+
+#if bsd
+private fcd_nofile() -> int = 8
+#else
+private fcd_nofile() -> int = 7
+#endif
+
+private fcd_few_descriptors()
+    var l = FcdLimit(0, 0)
+
+    assert_eq(fcd_getrlimit(fcd_nofile(), &l), 0)
+    l.cur = 256
+    assert_eq(fcd_setrlimit(fcd_nofile(), &l), 0)
+end fcd_few_descriptors
 
 @test("fcd_ ten thousand files opened and never closed do not run out of descriptors")
 fcd_many_files()

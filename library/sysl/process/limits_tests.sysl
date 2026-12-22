@@ -7,9 +7,8 @@ import sysl.env.is_set
 import sysl.fs.{File, IoError, make_temp_dir, open, read_text, remove_dir_all, write_text}
 import sysl.io.read_all_text
 import sysl.path.join
-import sysl.posix.tty.open_pty
 import sysl.text.Text
-import sysl.threads as th
+import sysl.threads.scope
 
 // The limit on open files: read, set and raised, and what a program started afterwards is given.
 //
@@ -20,11 +19,11 @@ import sysl.threads as th
 // The cells: a raise used by really opening the descriptors; twice; below the limit in force; above the
 // hard limit; from several threads at once. The children of a program that raised, set, raised and
 // then set, and did neither, through each call that starts one -- `run`, `capture`, `start` and
-// `spawn`, in a group and leading a session on a terminal -- and through `exec` and `fork`. And since a
-// raise changes how a child is started, everything else a start promises, asserted again after one.
+// `spawn`, in a group -- and through `exec` and `fork`. And since a raise changes how a child is
+// started, everything else a start promises, asserted again after one.
 //
-// Skipped here: a child given the foreground of a terminal, which needs the runner's own and takes
-// the path a session's leader does; a target with no such limit and a kernel's own answer, which are
+// Skipped here: a child leading a session on a terminal, which is `sysl/posix/tty/pty_tests.sysl`'s,
+// and one given the foreground, which needs the runner's own terminal and takes the same path; a target with no such limit and a kernel's own answer, which are
 // `compiler/tests_ofl_open_file_limit.sysl`'s.
 
 // `body` in a copy of this program, which must end by itself: a failed assertion in it ends the copy
@@ -154,30 +153,18 @@ lim_raise_twice_and_never_lowers()
         assert_eq(lim_soft(), AtMost(500)))
 end lim_raise_twice_and_never_lowers
 
-// Each thread raises to a number of its own, over and over, and says whether any answer was lower
-// than it asked for.
-private struct LimRaiser
-    to: u64
-    low: bool
-
-private lim_raising(r: *LimRaiser) -> unit
-    for i in 0..<200
-        if raise_open_file_limit(AtMost(r.to + u64(i))).unwrap() < AtMost(r.to + u64(i)) then r.low = true
+// The limit raised a step at a time from `low`, no answer lower than what was asked for.
+private lim_climb(low: u64, steps: u64)
+    for i in 0..<steps
+        assert(raise_open_file_limit(AtMost(low + i)).unwrap() >= AtMost(low + i))
 
 @test("lim_ threads raising to different limits at once leave the highest")
 lim_threads_raise_together()
     lim_apart(() ->
         set_open_file_limit(AtMost(100)).unwrap()
 
-        var raisers: [4]LimRaiser = [LimRaiser(0, false); 4]
-        var threads: [4]Option[th.Thread] = [None; 4]
-
-        for i in 0..<4
-            raisers[i].to = 300 + u64(i) * 50
-            threads[i] = th.spawn(&lim_raising, &raisers[i])
-
-        for i in 0..<4 do assert(threads[i].unwrap().join())
-        for i in 0..<4 do assert(!raisers[i].low, s"thread $i was answered less than it asked for")
+        scope((s) ->
+            for i in 0..<4u64 do s.spawn(() -> lim_climb(300 + i * 50, 200)))
 
         assert_eq(lim_soft(), AtMost(649))
         assert_eq(lim_of_child(), "100"))
@@ -233,10 +220,10 @@ lim_refused_set_after_a_raise()
         if open_file_limit().unwrap().hard != Unlimited
             assert(set_open_file_limit(Unlimited).is_err())
             assert_eq(lim_soft(), AtMost(300))
-            assert_eq(lim_of_child(), "100")))
+            assert_eq(lim_of_child(), "100"))
 end lim_refused_set_after_a_raise
 
-@test("lim_ run, start and spawn give the old limit too, in a group and on a terminal")
+@test("lim_ run, start and spawn give the old limit too, in a group as out of one")
 lim_every_way_to_start()
     val dir = make_temp_dir("sysl-lim").unwrap()
     val said = join(dir, "said")
@@ -254,23 +241,10 @@ lim_every_way_to_start()
                             stdout = Stdio.ToPath(said), group = Group.New).unwrap()
 
         assert_eq(grouped.wait().unwrap(), Status.Exited(0))
-        assert_eq(read_text(said).unwrap(), s"100\n${grouped.pid()}\n${grouped.pid()}\n")
-
-        val pty = open_pty().unwrap()
-        val led = spawn("sh", ["-c", s"ulimit -Sn > $said; test -t 0"],
-                        session = Session.New(pty.secondary)).unwrap()
-
-        assert_eq(led.wait().unwrap(), Status.Exited(0))
-        assert_eq(read_text(said).unwrap(), "100\n"))
+        assert_eq(read_text(said).unwrap(), s"100\n${grouped.pid()}\n${grouped.pid()}\n"))
 
     remove_dir_all(dir).unwrap()
 end lim_every_way_to_start
-
-// A child started while another thread is raising the limit has the old one, whichever came first.
-private lim_climb(done: *u64) -> unit
-    for i in 0..<400u64 do raise_open_file_limit(AtMost(101 + i)).unwrap()
-
-    *done = 1
 
 @test("lim_ no child started while another thread raises the limit is given the raised one")
 lim_start_beside_a_raise()
@@ -278,13 +252,11 @@ lim_start_beside_a_raise()
         lim_apart(() ->
             set_open_file_limit(AtMost(100)).unwrap()
 
-            var done: u64 = 0
-            val t = th.spawn(&lim_climb, &done).unwrap()
+            scope((s) ->
+                s.spawn(() -> lim_climb(101, 400))
 
-            for _ in 0..<6 do assert_eq(lim_of_child(), "100")
+                for _ in 0..<6 do assert_eq(lim_of_child(), "100"))
 
-            assert(t.join())
-            assert_eq(done, 1)
             assert_eq(lim_soft(), AtMost(500)))
 end lim_start_beside_a_raise
 
