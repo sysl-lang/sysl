@@ -9,7 +9,7 @@ requires: "requires { libc }, requires { posix }"
 
 ## Index
 
-[`meminfo_available`](#meminfo_available) [`meminfo_field`](#meminfo_field) [`proc_available_memory`](#proc_available_memory) [`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_get_open_files`](#proc_get_open_files) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_raise_open_files`](#proc_raise_open_files) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_set_open_files`](#proc_set_open_files) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage)
+[`meminfo_available`](#meminfo_available) [`meminfo_field`](#meminfo_field) [`proc_available_memory`](#proc_available_memory) [`proc_exec`](#proc_exec) [`proc_exit_now`](#proc_exit_now) [`proc_fork`](#proc_fork) [`proc_get_id`](#proc_get_id) [`proc_get_open_files`](#proc_get_open_files) [`proc_getpgrp`](#proc_getpgrp) [`proc_group_id`](#proc_group_id) [`proc_group_name`](#proc_group_name) [`proc_hostname`](#proc_hostname) [`proc_kill`](#proc_kill) [`proc_list`](#proc_list) [`proc_pipe`](#proc_pipe) [`proc_poll`](#proc_poll) [`proc_poll_change`](#proc_poll_change) [`proc_poll_usage`](#proc_poll_usage) [`proc_raise_open_files`](#proc_raise_open_files) [`proc_resident`](#proc_resident) [`proc_set_id`](#proc_set_id) [`proc_set_open_files`](#proc_set_open_files) [`proc_setpgid`](#proc_setpgid) [`proc_setsid`](#proc_setsid) [`proc_spawn`](#proc_spawn) [`proc_tcgetpgrp`](#proc_tcgetpgrp) [`proc_tcsetpgrp`](#proc_tcsetpgrp) [`proc_temp_path`](#proc_temp_path) [`proc_total_memory`](#proc_total_memory) [`proc_user_id`](#proc_user_id) [`proc_user_name`](#proc_user_name) [`proc_wait`](#proc_wait) [`proc_wait_change`](#proc_wait_change) [`proc_wait_usage`](#proc_wait_usage) [`vm_available`](#vm_available)
 
 ## Functions
 
@@ -223,3 +223,14 @@ proc_wait_change(pid: i64, stops: int, how: *int, value: *int) -> i64
 ```sysl
 proc_wait_usage(pid: i64, started: i64, timeout_ms: i64, how: *int, value: *int, usage: *Usage) -> int
 ```
+
+### `vm_available`
+
+```sysl
+vm_available(free: u64, speculative: u64, file_backed: u64, purgeable: u64, kept: u64) -> u64
+```
+
+The pages macOS can reuse without compressing or swapping any, from its own counts of pages: the
+free ones, the purgeable ones, and the file-backed ones above the `kept` that it holds on to,
+compressing programs' memory instead. `free` and `file_backed` both count the `speculative` pages
+(read from a file ahead of need), so they are taken off once.

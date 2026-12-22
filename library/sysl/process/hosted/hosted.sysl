@@ -377,7 +377,7 @@ proc_total_memory(bytes: *u64) -> int
 
     if e != 0 then host_status(e) else 0
 
-private extern "sysl_proc_posix_available_memory" c_available_memory(out: *u64) -> int
+private extern "sysl_proc_posix_page_counts" c_page_counts(out: *u64) -> int
 private extern "sysl_proc_posix_read_meminfo" c_read_meminfo(into: *u8, room: u64, len: *u64) -> int
 
 /** The value of the `/proc/meminfo` line `name` (`MemFree`, say) in bytes: the line reads
@@ -438,12 +438,29 @@ meminfo_available(text: string) -> Option[u64]
         Some(free) -> Some(free + meminfo_field(text, "Buffers").unwrap_or(0) + meminfo_field(text, "Cached").unwrap_or(0))
 end meminfo_available
 
+/** The pages macOS can reuse without compressing or swapping any, from its own counts of pages: the
+ * free ones, the purgeable ones, and the file-backed ones above the `kept` that it holds on to,
+ * compressing programs' memory instead. `free` and `file_backed` both count the `speculative` pages
+ * (read from a file ahead of need), so they are taken off once.
+ */
+vm_available(free: u64, speculative: u64, file_backed: u64, purgeable: u64, kept: u64) -> u64
+    val unused = if free > speculative then free - speculative else 0
+    val spare = if file_backed > kept then file_backed - kept else 0
+
+    unused + spare + purgeable
+end vm_available
+
 #if bsd
 @export("sysl_proc_available_memory")
 proc_available_memory(bytes: *u64) -> int
-    val e = c_available_memory(bytes)
+    var counts: []u64 = [0; 6]
+    val e = c_page_counts(as_mut_ptr(counts))
 
-    if e != 0 then host_status(e) else 0
+    if e != 0 then return host_status(e)
+
+    bytes[0] = vm_available(counts[1], counts[2], counts[3], counts[4], counts[5]) * counts[0]
+    0
+end proc_available_memory
 #else
 @export("sysl_proc_available_memory")
 proc_available_memory(bytes: *u64) -> int
