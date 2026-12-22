@@ -9,6 +9,7 @@ import sysl.io.read_all_text
 import sysl.path.join
 import sysl.text.Text
 import sysl.threads.scope
+import sysl.time.{micros, millis, monotonic, sleep}
 
 // The limit on open files: read, set and raised, and what a program started afterwards is given.
 //
@@ -153,20 +154,31 @@ lim_raise_twice_and_never_lowers()
         assert_eq(lim_soft(), AtMost(500)))
 end lim_raise_twice_and_never_lowers
 
-// The limit raised a step at a time from `low`, no answer lower than what was asked for.
-private lim_climb(low: u64, steps: u64)
-    for i in 0..<steps
-        assert(raise_open_file_limit(AtMost(low + i)).unwrap() >= AtMost(low + i))
+// The limit raised `step` above wherever it is, over and over, and never found lower than this thread
+// has just raised it -- which is what another thread's look at the limit, made before this one's raise
+// and acted on after it, would leave. Starting from the limit in force keeps every thread at the front,
+// where each raise has something to do.
+private lim_climb(step: u64)
+    for _ in 0..<4000
+        val from = lim_soft() match
+            AtMost(n) -> n
+            Unlimited -> return
 
-@test("lim_ threads raising to different limits at once leave the highest")
+        val now = raise_open_file_limit(AtMost(from + step)).unwrap()
+        val found = lim_soft()
+
+        assert(found >= now, s"raised to $now and found at $found")
+end lim_climb
+
+@test("lim_ threads raising the limit at once never lower it")
 lim_threads_raise_together()
     lim_apart(() ->
         set_open_file_limit(AtMost(100)).unwrap()
 
         scope((s) ->
-            for i in 0..<4u64 do s.spawn(() -> lim_climb(300 + i * 50, 200)))
+            for i in 0..<4u64 do s.spawn(() -> lim_climb(1 + i)))
 
-        assert_eq(lim_soft(), AtMost(649))
+        assert(lim_soft() > AtMost(100))
         assert_eq(lim_of_child(), "100"))
 end lim_threads_raise_together
 
@@ -248,16 +260,22 @@ end lim_every_way_to_start
 
 @test("lim_ no child started while another thread raises the limit is given the raised one")
 lim_start_beside_a_raise()
-    for _ in 0..<8
-        lim_apart(() ->
-            set_open_file_limit(AtMost(100)).unwrap()
+    lim_apart(() ->
+        scope((s) ->
+            s.spawn(() ->
+                val end = monotonic() + millis(400)
 
-            scope((s) ->
-                s.spawn(() -> lim_climb(101, 400))
+                loop
+                    if monotonic() > end then break
 
-                for _ in 0..<6 do assert_eq(lim_of_child(), "100"))
+                    raise_open_file_limit(AtMost(300)).unwrap()
+                    sleep(micros(50)))
 
-            assert_eq(lim_soft(), AtMost(500)))
+            // Setting the limit is what makes the next raise a first one, and the next child one
+            // that `posix_spawn` starts unless that raise comes before it.
+            for _ in 0..<80
+                set_open_file_limit(AtMost(100)).unwrap()
+                assert_eq(lim_of_child(), "100")))
 end lim_start_beside_a_raise
 
 @test("lim_ a copy fork makes keeps the raised limit, can raise it, and gives its children the old one")
