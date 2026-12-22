@@ -205,6 +205,29 @@ nbf_write_some_after_write()
     nbf_expect_rest(r, full, full + 3010)
 end nbf_write_some_after_write
 
+@test("nbf_ a small write_some does not slip into room too small for the kept bytes ahead of it", timeout: 30)
+nbf_write_some_waits_its_turn()
+    val (r, w) = pipe().unwrap()
+    var g = w
+    var into: [100]u8 = [0; 100]
+
+    w.non_blocking().unwrap()
+
+    val full = nbf_fill(w, 0)
+
+    // A hundred bytes of room, asked of the descriptor so that nothing more is read ahead. The 400
+    // kept are fewer than `PIPE_BUF`, so they go whole or not at all; 50 would fit.
+    assert_eq(fd_read(r.fd().unwrap(), &into[0], 100), isize(100))
+    g.write(nbf_pattern(full, 400))
+    assert(nbf_blocked(g.flush()), "400 bytes went into the room for 100")
+    assert(w.write_some(nbf_pattern(full + 400, 50)).unwrap_err().would_block(), "went ahead of kept bytes")
+
+    nbf_expect(r, 100, full - 100)
+    assert_eq(w.write_some(nbf_pattern(full + 400, 50)), Ok(50usize))
+    g.close().unwrap()
+    nbf_expect_rest(r, full, full + 450)
+end nbf_write_some_waits_its_turn
+
 @test("nbf_ write_some of nothing is Ok(0), full or not, and a closed file is NotOpen", timeout: 30)
 nbf_write_some_edges()
     val (r, w) = pipe().unwrap()
