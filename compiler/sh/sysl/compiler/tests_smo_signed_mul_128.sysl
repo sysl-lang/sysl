@@ -1,0 +1,111 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+
+// **A signed 128-bit product that checks for overflow calls no runtime routine** (`emit_checked.sysl`,
+// `signed_product_128`). LLVM lowers `llvm.smul.with.overflow.i128` on AArch64 to `__muloti4`, which
+// compiler-rt has and libgcc does not, so on a Linux host every debug build that multiplied an `i128`
+// -- the standard module's own JSON decoder and big integers among them -- failed to link. The
+// product is now the exact 256-bit one, truncated, and compared.
+//
+// The three ways in are the cells: a checked member (`checked_mul`), a plain `*` in a debug build
+// (which traps), and a saturating `*|`. Each is run at the boundaries of the width, with each sign
+// on each side, and the IR is read for the call that is no longer there. The neighbours that keep
+// the intrinsic -- a signed word, an unsigned 128 -- are pinned beside it. The helpers are
+// `tests_enm_enum_run.sysl`'s.
+//
+// Skipped, with the reason: a width other than 128 (LLVM expands every other `smul.with.overflow`
+// itself, and `ckm_a_256_bit_width` runs 256); a product evaluated while compiling (the constant
+// evaluator never lowers, so there is no call to make).
+
+private val SmoKeep: string = "@noinline\nk[T](x: T) -> T = x\n\n" + raw"""
+    show[T: Display](o: Option[T]) -> string = o match
+        Some(v) -> s"$v"
+        None -> "-"
+
+    val hi: i128 = 170141183460469231731687303715884105727
+    val lo: i128 = -170141183460469231731687303715884105728
+    val p63: i128 = 1 << 63
+    val p64: i128 = 1 << 64
+    val one: i128 = 1
+    val m1: i128 = -1
+    val two: i128 = 2
+    val zero: i128 = 0
+    """
+
+// Runs `body` with `--debug` given, which is what makes a plain `*` checked: every build settles its
+// mode from the flag, as `tests_bmd_build_modes.sysl`'s builds do.
+private smo_debug[T](body: () -> T) -> T
+    var flags: [1]string = ["--debug"]
+
+    assert_eq(took_search_flag(flags[..], 0), 1)
+
+    val out = body()
+
+    reset_search_paths()
+    out
+
+@test("checked_mul at i128 answers at both ends of the width, with every pairing of signs")
+smo_checked_mul_boundaries()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(SmoKeep + raw"""
+        println(show(k(lo).checked_mul(one)), show(k(lo).checked_mul(m1)), show(k(m1).checked_mul(lo)))
+        println(show(k(hi).checked_mul(m1)), show(k(hi).checked_mul(two)), show(k(hi).checked_mul(zero)))
+        println(show(k(p63).checked_mul(p64)), show(k(-p63).checked_mul(p64)), show(k(p64).checked_mul(-p63)))
+        println(show(k(p64).checked_mul(p64)), show(k(hi).checked_mul(hi)), show(k(lo).checked_mul(lo)))
+        println(show(k(i128(-3)).checked_mul(5)), show(k(i128(-3)).checked_mul(-5)), show(k(-p63).checked_mul(p63)))
+        """), "-170141183460469231731687303715884105728 - -\n" +
+              "-170141183460469231731687303715884105727 - 0\n" +
+              "- -170141183460469231731687303715884105728 -170141183460469231731687303715884105728\n" +
+              "- - -\n" +
+              "-15 15 -85070591730234615865843651857942052864\n")
+
+@test("a plain i128 product in a debug build keeps its value where it fits")
+smo_debug_product_fits()
+    if !enm_ready() then return
+
+    val out = smo_debug(() -> enm_ran(SmoKeep + raw"""
+        println(k(-p63) * k(p64), k(lo) * k(one), k(hi) * k(m1), k(i128(-7)) * k(i128(6)))
+        """))
+
+    assert_eq(out, "-170141183460469231731687303715884105728 -170141183460469231731687303715884105728 " +
+                   "-170141183460469231731687303715884105727 -42\n")
+
+@test("and stops the program where it does not, at either sign")
+smo_debug_product_traps()
+    if !enm_ready() then return
+
+    val up = smo_debug(() -> enm_exits(SmoKeep + "println(k(p63) * k(p64))\n"))
+    val down = smo_debug(() -> enm_exits(SmoKeep + "println(k(lo) * k(m1))\n"))
+    val square = smo_debug(() -> enm_exits(SmoKeep + "println(k(lo) * k(lo))\n"))
+
+    assert_eq(up, "")
+    assert_eq(down, "")
+    assert_eq(square, "")
+
+@test("a saturating i128 product stops at the bound on the side of its true sign")
+smo_saturating_product()
+    if !enm_ready() then return
+
+    assert_eq(enm_ran(SmoKeep + raw"""
+        println(k(hi) *| k(two), k(lo) *| k(two), k(lo) *| k(m1), k(hi) *| k(-two), k(i128(-3)) *| k(i128(5)))
+        """), "170141183460469231731687303715884105727 -170141183460469231731687303715884105728 " +
+              "170141183460469231731687303715884105727 -170141183460469231731687303715884105728 -15\n")
+
+@test("none of the three lowers to the intrinsic that needs __muloti4; its neighbours keep theirs")
+smo_no_runtime_call()
+    if !enm_ready() then return
+
+    val ir = smo_debug(() -> enm_ir(SmoKeep + raw"""
+        println(show(k(hi).checked_mul(two)), k(lo) * k(one), k(hi) *| k(two))
+        val w: long = 3
+        val u: u128 = 3
+        println(k(w) * k(w), k(u) *| k(u))
+        """))
+
+    assert(!ir.contains("smul.with.overflow.i128"), "the i128 product still calls the intrinsic")
+    assert(ir.contains("mul i256 "), "no exact 256-bit product")
+    assert(ir.contains("@llvm.smul.with.overflow.i64("), "the word's product lost its intrinsic")
+    assert(ir.contains("@llvm.umul.with.overflow.i128("), "the unsigned 128 product lost its intrinsic")
