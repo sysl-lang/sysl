@@ -149,8 +149,9 @@ hlo_borrowed_parameter()
 hlo_module_storage()
     if !lbr_ready() then return
 
-    val half = hlo_half(hlo_built(hlo_rt("private start(n: int) -> string = s\"from $n\"\n\n" +
-                                         "val base: string = start(plain(4))\n\n" +
+    val half = hlo_half(hlo_built(hlo_rt("var seed = 4\n\n" +
+                                         "private start(n: int) -> string = s\"from $n\"\n\n" +
+                                         "val base: string = start(seed)\n\n" +
                                          "from_base() -> usize = base.len\n")))
 
     assert_eq(half.lowerings, 1)
@@ -215,7 +216,7 @@ hlo_private_holder()
     if !lbr_ready() then return
 
     val half = hlo_half(hlo_built(hlo_rt("private " + hlo_local() +
-                                         "calls(q: *Pair) -> int = local(q, None) + 1\n")))
+                                         "calls(q: *Pair, p: Option[&Node]) -> int = local(q, p) + 1\n")))
 
     assert_eq(half.lowerings, 1)
     assert(!half.text.contains("rt$local"), "the half never names the private body")
@@ -270,29 +271,21 @@ hlo_private_gap()
     hlo_left(half, "rt$uses")
     hlo_kept(half, "rt$plain")
 
-// The deferral reaches a program: it links the half, runs what the half holds, and is refused for the
-// held local only when it calls that body.
-@test("a program links the half of a root that holds a local across a switch, and is refused once it calls it")
+// The refusal reaches the reader: a program over the root is told what is held, whether it calls that
+// body or not, where the root's half used to be lowered for ever before anything was said.
+@test("a program over a root that holds a local across a switch is refused, naming the local")
 hlo_program()
     if !lbr_ready() then return
 
     val lib = lbr_tree(lbr_one("rt/rt.sysl", hlo_rt(hlo_local())))
     val prog = lbr_program("import rt\n\nprintln(rt.plain(4))\n")
-    val calls = lbr_program("import rt\nimport sysl.fiber.Context\n\nheld(q: *rt.Pair) -> int = rt.local(q, None)\n\n" +
-                            "main()\n    var pair = rt.Pair(Context.new(), Context.new())\n\n    println(held(&pair))\n")
     val cache = lbr_temp("sysl-hlo-cache")
 
     use_root_cache_dir(Some(cache))
-    clear_root_artifact_counts()
 
-    val ran = lbr_run(prog, [lib])
-    val counts = root_artifact_counts()
-    val refused = lbr_run(calls, [lib])
+    val refused = lbr_run(prog, [lib])
 
     use_root_cache_dir(None)
-    lbr_drop([lib, prog, calls, cache])
-    assert_eq(ran, "12\n")
-    assert_eq(counts.1, 1)
-    assert_eq(counts.2, 0)
+    lbr_drop([lib, prog, cache])
     assert(refused.contains("'rt.wait' can reach 'sysl.fiber.switch'"), refused)
     assert(refused.contains("holds 'mine' across the call"), refused)
