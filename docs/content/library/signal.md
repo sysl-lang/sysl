@@ -296,8 +296,7 @@ this program reaches 'sysl.signal', and 'aarch64-freestanding' has no operating 
 - **A handler of the program's own.** Not deferred, refused: see [why a flag](#why-a-flag-and-not-a-handler).
   A program that has to *act* on a signal acts on it after the next `take`.
 - **Blocking a signal** (`sigprocmask`). A watched signal is counted whenever it lands, so there is no
-  window to close; a program that wants one deferred simply does not `take` until it is ready. (A
-  Linux listener blocks its signal, but as the means to its descriptor, not as an API.)
+  window to close; a program that wants one deferred simply does not `take` until it is ready.
 - **Interrupting a blocked call.** The handler is installed with `SA_RESTART`, so a `read` a signal
   lands in is resumed rather than failed. A program that must notice a signal while it waits [waits on
   a poller](#waking-a-poller) with the listener's descriptor among the ones it watches.

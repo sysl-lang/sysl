@@ -1,0 +1,495 @@
+module sh.sysl.compiler
+
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, lines_of, replace_all, Search}
+import sysl.time.monotonic
+
+// **A large type zeroed is laid as bytes** (`emit_large.sysl`'s `lay_large_zeros`). `var out:
+// [20000]u8` was `store [20000 x i8] zeroinitializer`, which held `clang -O2` for twenty-three seconds
+// and grew as the square of the length. It is one `memset` where a C library is under the program, and
+// a loop of 64-byte stores where there may be none.
+//
+// The axes and the cells skipped:
+// - **the type**: arrays of bytes, words, floats, `bool`, an odd-width and a wide integer, strings,
+//   tuples, padded structs; a struct and a tuple holding a large array; an over-aligned one.
+// - **where it lands**: a local, a local of a loop's body, an out-pointer, an element's field in a
+//   `@packed` struct. A fill (`[0; n]`) was a `memset` already and is `tests_zfl_zero_fill.sysl`'s.
+// - **the line**: 128 bytes is still one store, 129 is not.
+// - **the build**: `-O0`, `-O2`, AddressSanitizer, and freestanding Thumb. `-Os` and LTO are skipped:
+//   the text is the same and nothing in it depends on the level.
+
+private lzs_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+    end if
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+    end if
+
+    true
+end lzs_ready
+
+private extern "setenv" lzs_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" lzs_c_unsetenv(name: *u8) -> int
+
+private lzs_root(text: string) -> string
+    val root = replace_all(make_temp_dir("sysl-lzs").unwrap(), "//", "/")
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+    root
+end lzs_root
+
+private lzs_ir(text: string, target: Option[string] = None) -> string
+    val root = lzs_root(text)
+
+    val ir = emit_llvm_text(root, target) match
+        Err(why) -> s"did not compile: ${failure_text(why)}"
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    ir
+end lzs_ir
+
+// Builds and runs a program at a level, with `flags` for every clang: what it printed, and how many
+// whole seconds the build took.
+private lzs_run(text: string, level: string, flags: string = "") -> (string, long)
+    val root = lzs_root(text)
+    val exe = s"$root/built"
+    val name = cstring("SYSL_EXTRA_CFLAGS")
+
+    if flags != ""
+        val v = cstring(flags)
+
+        lzs_c_setenv(name.ptr, v.ptr, 1)
+    end if
+
+    val began = monotonic().us
+    val built = build_native_program(root, None, None, level, Some(exe))
+    val took = (monotonic().us - began) / 1000000
+
+    if flags != "" then lzs_c_unsetenv(name.ptr)
+
+    val said = built match
+        Err(why) -> s"did not build: ${failure_text(why)}"
+        Ok(_) -> capture(exe, [], "", [], true) match
+            Ok(out) -> out.text + out.err.unwrap_or("")
+            Err(_) -> "the program that was built could not be run"
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(out) -> out.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    remove_dir_all(root).unwrap_or(())
+
+    if flags.contains("address") && hooks < 2 then return (s"the binary calls $hooks ASan report hooks", took)
+
+    (said, took)
+end lzs_run
+
+// The stores of a whole zero, every one but a loop's own 64-byte turn and what is left after it.
+private lzs_zero_stores(ir: string) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for line in lines_of(ir)
+        if line.contains(" zeroinitializer, ptr ") && line.contains("store ") then out.push(line)
+
+    out
+end lzs_zero_stores
+
+// =================================================================================================
+// What is emitted
+// =================================================================================================
+
+// `decl` declares what the type needs, `ty` is the local's type.
+private lzs_local(decl: string, ty: string) -> string = s"""
+$decl
+fill(p: *$ty) -> unit = ()
+
+main()
+    var a: $ty
+    fill(&a)
+"""
+
+private lzs_says(decl: string, ty: string, bytes: int, align: int)
+    val ir = lzs_ir(lzs_local(decl, ty))
+
+    assert_eq(ir.count_of("call void @llvm.memset.p0.i64("), 1, s"$ty:\n$ir")
+    assert(ir.contains(s"call void @llvm.memset.p0.i64(ptr align $align %a.addr, i8 0, i64 $bytes, i1 false)"),
+           s"$ty:\n$ir")
+    assert(lzs_zero_stores(ir).is_empty(), s"$ty:\n$ir")
+end lzs_says
+
+// guards: a large zeroed local is one memset of its size at its boundary, whatever it is made of
+@test("a large zeroed local is one memset of its own size and boundary, whatever it is made of")
+lzs_a_large_local_is_a_memset()
+    if !lzs_ready() then return
+
+    lzs_says("", "[20000]u8", 20000, 1)
+    lzs_says("", "[20000]bool", 20000, 1)
+    lzs_says("", "[2000]u16", 4000, 2)
+    lzs_says("", "[2000]u24", 8000, 4)
+    lzs_says("", "[2000]f16", 4000, 2)
+    lzs_says("", "[2000]f64", 16000, 8)
+    lzs_says("", "[200]u128", 3200, 16)
+    lzs_says("", "[200]<4>f32", 3200, 16)
+    lzs_says("", "[200][3]u32", 2400, 4)
+    lzs_says("", "[200]string", 4800, 8)
+    lzs_says("", "[200](u8, u32)", 1600, 4)
+    lzs_says("struct E\n    a: u8\n    b: u32\n    c: u8", "[200]E", 2400, 4)
+    lzs_says("struct Big\n    data: [20000]u8\n    n: u64", "Big", 20008, 8)
+    lzs_says("", "([20000]u8, u32)", 20004, 4)
+    lzs_says("@align(64)\nstruct Lane\n    data: [1000]u8", "Lane", 1024, 64)
+end lzs_a_large_local_is_a_memset
+
+// guards: the line is 128 bytes
+@test("a zeroed local of 128 bytes is still one store, and one of 129 is a memset")
+lzs_the_line()
+    if !lzs_ready() then return
+
+    val at = lzs_ir(lzs_local("", "[128]u8"))
+
+    assert(at.contains("store [128 x i8] zeroinitializer, ptr %a.addr"), at)
+    assert(!at.contains("llvm.memset"), at)
+    lzs_says("", "[129]u8", 129, 1)
+end lzs_the_line
+
+// guards: a function answering a large type through its out-pointer zeroes it with a memset
+@test("a function that answers a large type stores no zero of it, by a local or by the out-pointer")
+lzs_an_answer()
+    if !lzs_ready() then return
+
+    val ir = lzs_ir(raw"""
+        struct Big
+            data: [20000]u8
+            n: u64
+
+        made(k: int) -> Big
+            var b: Big
+            b.data[k] = 3
+            b
+
+        row(k: int) -> [20000]u8
+            var a: [20000]u8
+            a[k] = 3
+            a
+
+        main()
+            println(made(5).data[5] + row(6)[6])
+        """)
+
+    assert(lzs_zero_stores(ir).is_empty(), ir)
+    assert(ir.contains("i8 0, i64 20008, i1 false)"), ir)
+    assert(ir.contains("i8 0, i64 20000, i1 false)"), ir)
+end lzs_an_answer
+
+// The one store `ty` of `v` at `p`, as the pass leaves it on the machine named.
+private lzs_lowered(machine: string, ty: LType, v: Val, acc: IrAccess, stated: Option[int]) -> string
+    var e = emitter(target_named(machine).unwrap())
+    var instrs: Buf[Inst] = buf()
+    var blocks: Buf[IrBlock] = buf()
+
+    instrs.push(InStore(ty, v, VReg("p"), acc, stated))
+    blocks.push(IrBlock("entry", instrs, Some(InRet(None, None))))
+
+    var out = ""
+
+    for b in lower_large_values(&e, blocks)
+        for inst in b.instrs
+            out = out + inst_render(inst) + "\n"
+
+    out
+end lzs_lowered
+
+// No program can ask for these accesses of an aggregate -- `volatile` and an atomic are a scalar's --
+// so the pass is asked directly.
+// guards: a volatile or an atomic store of a large zero is left as it was
+@test("a volatile or an atomic store of a large zero is left as it was, on either kind of machine")
+lzs_volatile_is_left()
+    val row = LArr(4000, LInt(8))
+
+    for machine in ["aarch64-macos", "thumb-freestanding"]
+        assert_eq(lzs_lowered(machine, row, VZero, AccVolatile, None),
+                  "store volatile [4000 x i8] zeroinitializer, ptr %p\n")
+        assert(lzs_lowered(machine, row, VZero, AccAtomic(OrdRelease), Some(1)).starts_with("store atomic "))
+end lzs_volatile_is_left
+
+// guards: the boundary a store states is the one its bytes are laid at
+@test("a store that states its boundary is laid at that boundary, below the type's own or above it")
+lzs_a_stated_boundary()
+    val row = LArr(1000, LInt(32))
+    val said = (n: int) ->
+        s"call void @llvm.memset.p0.i64(ptr align $n %p, i8 0, i64 4000, i1 false)\n"
+
+    assert_eq(lzs_lowered("aarch64-macos", row, VZero, AccPlain, None), said(4))
+    assert_eq(lzs_lowered("aarch64-macos", row, VZero, AccPlain, Some(1)), said(1))
+    assert_eq(lzs_lowered("aarch64-macos", row, VZero, AccPlain, Some(256)), said(256))
+
+    // A loop's turn is 64 bytes on from the last, so no more than that is claimed for it.
+    assert(lzs_lowered("thumb-freestanding", row, VZero, AccPlain, Some(1)).contains(", align 1\n"))
+    assert(lzs_lowered("thumb-freestanding", row, VZero, AccPlain, Some(256)).contains(", align 64\n"))
+end lzs_a_stated_boundary
+
+// guards: a large copy into a packed struct's field claims no more than the field's boundary
+@test("a large value copied into a field of a packed struct is copied at the field's boundary")
+lzs_a_packed_field()
+    if !lzs_ready() then return
+
+    val ir = lzs_ir(raw"""
+        struct Big
+            data: [200]u8
+            n: u64
+
+        @packed
+        struct Held
+            tag: u8
+            big: Big
+
+        put(h: *Held, b: *Big)
+            h.big = *b
+
+        main()
+            var h: Held
+            var b: Big
+            b.n = 7
+            put(&h, &b)
+            println(h.big.n)
+        """)
+
+    var into = 0
+
+    for line in lines_of(ir)
+        if line.contains("@llvm.memcpy.p0.p0.i64(ptr align ") && line.contains("i64 208, i1 false)")
+            into += 1
+            assert(line.contains("(ptr align 1 %"), line)
+
+    assert(into > 0, ir)
+end lzs_a_packed_field
+
+// =================================================================================================
+// A bare machine
+// =================================================================================================
+
+// guards: a bare machine's large zero is a loop, with no call to a memset it may not have
+@test("on a bare machine a large zero is a loop of 64-byte stores and calls no memset")
+lzs_a_bare_machine_loops()
+    if !lzs_ready() then return
+
+    val program = raw"""
+        @export("probe")
+        probe(k: u32) -> u8
+            var a: [20003]u8
+            a[k] = 3
+            a[k + 1]
+        """
+
+    val ir = lzs_ir(program, Some("thumb-freestanding"))
+
+    assert(!ir.contains("llvm.memset"), ir)
+    assert(ir.contains("zero.step"), ir)
+    assert(ir.contains("store [64 x i8] zeroinitializer, ptr "), ir)
+    // 312 turns are 19968 bytes, and the other 35 are one store more.
+    assert(ir.contains(", 19968"), ir)
+    assert(ir.contains("store [35 x i8] zeroinitializer, ptr "), ir)
+    assert(!ir.contains("store [20003 x i8]"), ir)
+
+    val whole = lzs_ir(replace_all(program, "20003", "640"), Some("thumb-freestanding"))
+
+    assert_eq(lzs_zero_stores(whole).len(), 1, whole)
+
+    val small = lzs_ir(replace_all(program, "20003", "128"), Some("thumb-freestanding"))
+
+    assert(small.contains("store [128 x i8] zeroinitializer, ptr "), small)
+    assert(!small.contains("zero.step"), small)
+end lzs_a_bare_machine_loops
+
+// guards: a loop split into a bare machine's block leaves the slot's life bounded by its region
+@test("on a bare machine a zeroed local of a branch is still alive for its own branch alone")
+lzs_a_bare_machine_bounds_the_slot()
+    if !lzs_ready() then return
+
+    val ir = lzs_ir(raw"""
+        @export("probe")
+        probe(n: u32) -> u32
+            if n > 3
+                var a: [640]u8
+                a[5] = u8(n)
+                u32(a[7])
+            else
+                var b: [640]u8
+                b[6] = 3
+                u32(b[8])
+        """, Some("thumb-freestanding"))
+
+    assert(ir.contains("zero.step"), ir)
+
+    for name in ["a", "b"]
+        assert_eq(ir.count_of(s"call void @llvm.lifetime.start.p0(i64 -1, ptr %$name.addr)"), 1, ir)
+        assert_eq(ir.count_of(s"call void @llvm.lifetime.end.p0(i64 -1, ptr %$name.addr)"), 1, ir)
+end lzs_a_bare_machine_bounds_the_slot
+
+// guards: the freestanding archive compiles in bounded time and names no memset
+@test("a bare machine's archive with a large zeroed local builds quickly and needs no symbol for it")
+lzs_a_bare_archive()
+    if !lzs_ready() then return
+
+    val root = lzs_root(raw"""
+        @export("probe")
+        probe(k: u32) -> u8
+            var a: [20003]u8
+            a[k] = 3
+            a[k + 1]
+        """)
+    val lib = s"$root/libprobe.a"
+    val began = monotonic().us
+    val built = build_c_archive(root, Some("thumb-freestanding"), None, "2", Some(lib), None, (m) -> ())
+    val took = (monotonic().us - began) / 1000000
+
+    val names = built match
+        Err(why) -> s"did not build: ${failure_text(why)} memset"
+        Ok(_) -> capture("nm", ["-u", lib], "", [], true) match
+            Ok(out) -> out.text
+            Err(_) -> "nm did not run: memset"
+
+    remove_dir_all(root).unwrap_or(())
+    assert(!names.contains("memset") && !names.contains("memclr"), names)
+    assert(took < 60, s"building took $took s")
+end lzs_a_bare_archive
+
+// =================================================================================================
+// The storage reads zero
+// =================================================================================================
+
+// Every zeroed local is written over in full at the end of its turn, so a turn that found anything but
+// zeros would say so.
+private lzs_program() -> string = raw"""
+    struct Pad
+        a: u8
+        b: u64
+        c: u8
+
+    struct Big
+        data: [3001]u8
+        n: int
+
+    @align(64)
+    struct Lane
+        data: [1000]u8
+
+    bytes_of(p: *u8, n: usize) -> int
+        var s = 0
+
+        for i in 0..<n do s += int(p[i])
+
+        s
+    end bytes_of
+
+    dirty(p: *u8, n: usize)
+        for i in 0..<n do p[i] = 0xA5
+    end dirty
+
+    turn(k: int) -> int
+        var s = 0
+
+        for _ in 0..<k
+            var a: [20003]u8
+            s += bytes_of(ptr_cast[*u8](&a), sizeof([20003]u8))
+            dirty(ptr_cast[*u8](&a), sizeof([20003]u8))
+            var p: [100]Pad
+            s += bytes_of(ptr_cast[*u8](&p), sizeof([100]Pad))
+            dirty(ptr_cast[*u8](&p), sizeof([100]Pad))
+            var b: Big
+            s += bytes_of(ptr_cast[*u8](&b), sizeof(Big))
+            dirty(ptr_cast[*u8](&b), sizeof(Big))
+            var l: Lane
+            s += bytes_of(ptr_cast[*u8](&l), sizeof(Lane))
+            s += int(usize(&l) % 64)
+            dirty(ptr_cast[*u8](&l), sizeof(Lane))
+            var w: [40]u128
+            s += bytes_of(ptr_cast[*u8](&w), sizeof([40]u128))
+            dirty(ptr_cast[*u8](&w), sizeof([40]u128))
+        end for
+
+        s
+    end turn
+
+    cleared(k: int) -> Big
+        var b: Big
+        b.n = k
+        b
+
+    main()
+        println(turn(3))
+        println(turn(1))
+        var names: [50]string
+        names[3] = "x" + str(names[4].len)
+        println(names[3])
+        names = [names[3]; 50]
+        println(names[49])
+        var b = cleared(7)
+        println(b.n + int(b.data[3000]))
+        dirty(ptr_cast[*u8](&b.data), 3001)
+        b = cleared(8)
+        println(b.n + int(b.data[3000]))
+    """
+
+private lzs_said() -> string = "0\n0\nx0\nx0\n7\n8\n"
+
+// guards: the zeroed storage reads zero on every turn of a loop, padding and all, at -O0
+@test("every zeroed local reads zero on each turn of a loop, padding and all, at -O0")
+lzs_reads_zero_unoptimized()
+    if !lzs_ready() then return
+
+    assert_eq(lzs_run(lzs_program(), "0").0, lzs_said())
+
+// guards: the same at -O2
+@test("and at -O2")
+lzs_reads_zero_optimized()
+    if !lzs_ready() then return
+
+    assert_eq(lzs_run(lzs_program(), "2").0, lzs_said())
+
+// guards: the same under AddressSanitizer
+@test("and under AddressSanitizer, which sees no byte past the storage written")
+lzs_reads_zero_sanitized()
+    if !lzs_ready() then return
+
+    assert_eq(lzs_run(lzs_program(), "1", "-fsanitize=address").0, lzs_said())
+
+// =================================================================================================
+// It builds quickly
+// =================================================================================================
+
+// The minute is a bound on finishing, not a speed: the build is about a second, while one such store of
+// 20,000 bytes held clang for twenty-three, and the time grew as the square of the length.
+@test("a program with 200,000-element zeroed locals builds in well under a minute")
+lzs_builds_quickly()
+    if !lzs_ready() then return
+
+    val got = lzs_run(raw"""
+        struct Big
+            data: [200000]u8
+            n: int
+
+        main()
+            var a: [200000]u8
+            var b: [200000]f64
+            var c: Big
+            var d: [20000]string
+            for i in 0..<a.len
+                a[i] = u8(i % 251)
+                b[i] = f64(i)
+            c.data[5] = a[5]
+            println(int(a[199999]) + int(b[7]) + int(c.data[5]) + int(d[9].len))
+        """, "2")
+
+    assert_eq(got.0, "215\n")
+    assert(got.1 < 60, s"building took ${got.1} s")
+end lzs_builds_quickly
