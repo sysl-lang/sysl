@@ -1,0 +1,384 @@
+module sysl.posix.tty
+@requires(posix, libc)
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{File, IoError, NotOpen, NotPermitted}
+import sysl.io.{Reader, fd_reader}
+import sysl.process.{AtMost, Group, Session, Spawned, Status, Stdio, pipe, raise_open_file_limit,
+                     set_open_file_limit, spawn}
+import sysl.text.{Search, Text, from_utf8_lossy}
+
+// A pseudo-terminal, its size, and a program hosted on it as a session's leader, asserted against
+// what the kernel and the program on the terminal say: `tty`, `stty size` and `ps` run by a shell
+// on the secondary report its terminal, its size and its own pid, group and foreground group.
+//
+// The controller is read a byte at a time (`ptp_until`), because `File.read` waits for its whole
+// slice: a byte is what one burst of the program's output always fills.
+
+// Bytes read from `f` until `want` has been seen, or the input has ended -- with the terminal's
+// carriage returns taken out, so lines compare as `\n` alone. An empty `want` reads to the end.
+private ptp_until(f: File, want: string) -> string
+    var g = f
+    var out: Buf[u8] = buf()
+    var room: [1]u8 = [0; 1]
+
+    loop
+        val got = g.read(room[..])
+
+        if got.len == 0 then break
+        if got[0] != 13 then out.push(got[0])
+        if want.len > 0 && from_utf8_lossy(out.view()).contains(want) then break
+
+    from_utf8_lossy(out.view())
+end ptp_until
+
+// Everything `f` gives until it ends.
+private ptp_all(f: File) -> string = ptp_until(f, "")
+
+// What one read of up to `n` bytes from `f` answers, as text.
+private ptp_read(f: File, n: usize) -> string
+    var g = f
+    var room: [16]u8 = [0; 16]
+
+    from_utf8_lossy(g.read(room[0..<n]))
+
+// What has gone wrong on `f`, if anything has.
+private ptp_failure(f: File) -> Option[IoError]
+    var g = f
+
+    g.read_failure()
+
+// Why a start was refused, or `None` for one that started -- which is then stopped and reaped as its
+// handle goes.
+private ptp_refusal(started: Result[&Spawned, IoError]) -> Option[IoError] = started match
+    Ok(_) -> None
+    Err(e) -> Some(e)
+
+// `text` written to `f` and handed over at once.
+private ptp_put(f: File, text: string)
+    var g = f
+
+    g.write(text.bytes)
+    g.flush().unwrap()
+
+// A new pair whose terminal is `rows` by `cols`.
+private ptp_sized(rows: int, cols: int) -> Pty
+    val p = open_pty().unwrap()
+
+    set_window_size(p.controller.fd().unwrap(), WindowSize(rows, cols)).unwrap()
+    p
+
+// `sh -c script` started on `p`'s secondary as a session's leader, this program's copy of the
+// secondary closed once the shell has its own, as a terminal emulator closes it.
+private ptp_shell(p: Pty, script: string) -> &Spawned
+    val child = spawn("sh", ["-c", script], session = Session.New(p.secondary)).unwrap()
+    var s = p.secondary
+
+    s.close().unwrap()
+    child
+
+@test("a new pair is open on both sides, and its secondary is a terminal under /dev with no size yet")
+ptp_a_pair_opens()
+    val p = open_pty().unwrap()
+
+    assert(p.name.starts_with("/dev/"), s"the secondary's name: '${p.name}'")
+    assert(is_tty(p.secondary.fd().unwrap()), "the secondary is a terminal")
+    assert(p.controller.fd().unwrap() != p.secondary.fd().unwrap(), "two descriptors")
+
+    // Nobody has sized it: zero rows and zero columns, which `window_size` reads as no size.
+    assert_eq(window_size(p.secondary.fd().unwrap()), None)
+
+@test("two pairs are two terminals")
+ptp_two_pairs_differ()
+    val a = open_pty().unwrap()
+    val b = open_pty().unwrap()
+
+    assert(a.name != b.name, s"both named '${a.name}'")
+
+@test("what the secondary writes is read on the controller, a newline turned into CR LF")
+ptp_secondary_to_controller()
+    val p = open_pty().unwrap()
+
+    ptp_put(p.secondary, "out\n")
+
+    // `ONLCR` is on in a new terminal's output modes: the raw bytes carry the carriage return.
+    assert_eq(ptp_read(p.controller, 5), "out\r\n")
+
+@test("what the controller writes is typed: the secondary reads the line, and the echo comes back")
+ptp_controller_to_secondary()
+    val p = open_pty().unwrap()
+
+    ptp_put(p.controller, "typed\n")
+
+    assert_eq(ptp_read(p.secondary, 6), "typed\n")
+
+    // The line discipline echoed it, as a terminal shows what is typed.
+    assert_eq(ptp_until(p.controller, "typed\n"), "typed\n")
+
+@test("a write to a file with bytes read ahead and no position keeps them, and is itself delivered")
+ptp_write_keeps_what_was_read_ahead()
+    val p = open_pty().unwrap()
+
+    ptp_put(p.secondary, "abc\n")
+
+    // One byte is asked for and the whole burst is in the file's buffer: there is nowhere to seek
+    // back to, so the write must leave it there.
+    assert_eq(ptp_read(p.controller, 1), "a")
+
+    ptp_put(p.controller, "typed\n")
+
+    assert_eq(ptp_read(p.secondary, 6), "typed\n")
+    assert_eq(ptp_failure(p.controller), None)
+    assert_eq(ptp_read(p.controller, 4), "bc\r\n")
+end ptp_write_keeps_what_was_read_ahead
+
+@test("the terminal's own side writes past bytes read ahead too, every byte of a long line")
+ptp_long_write_past_read_ahead()
+    val p = open_pty().unwrap()
+
+    ptp_put(p.controller, "abc\n")
+
+    assert_eq(ptp_read(p.secondary, 1), "a")
+
+    // Under a terminal's queue, since a write past that waits for a reader and this test is both.
+    val text = "0123456789".repeat(50)
+
+    ptp_put(p.secondary, text + "\n")
+
+    assert(ptp_until(p.controller, text + "\n").ends_with(text + "\n"), "every byte arrived")
+    assert_eq(ptp_read(p.secondary, 3), "bc\n")
+end ptp_long_write_past_read_ahead
+
+@test("a descriptor that cannot take back what was read ahead stays the file's, with the bytes")
+ptp_into_raw_fd_loses_nothing()
+    var (r, w) = pipe().unwrap()
+
+    ptp_put(w, "abc")
+
+    assert_eq(ptp_read(r, 1), "a")
+    assert_eq(r.into_raw_fd(), Err(IoError.Other(29)))
+    assert_eq(ptp_read(r, 2), "bc")
+end ptp_into_raw_fd_loses_nothing
+
+@test("fd_reader answers what has arrived without waiting for a sliceful")
+ptp_reader_does_not_wait_to_fill()
+    val p = open_pty().unwrap()
+    var screen = fd_reader(p.controller.fd().unwrap())
+    var room: [256]u8 = [0; 256]
+
+    ptp_put(p.secondary, "out\n")
+
+    assert_eq(from_utf8_lossy(screen.read(room[..])), "out\r\n")
+
+@test("a size set on the controller is the size read on the secondary, and the other way round")
+ptp_size_round_trips()
+    val p = open_pty().unwrap()
+    val c = p.controller.fd().unwrap()
+    val s = p.secondary.fd().unwrap()
+
+    set_window_size(c, WindowSize(24, 80)).unwrap()
+
+    assert_eq(window_size(s), Some(WindowSize(24, 80)))
+
+    set_window_size(s, WindowSize(50, 132)).unwrap()
+
+    assert_eq(window_size(c), Some(WindowSize(50, 132)))
+    assert_eq(window_size(s), Some(WindowSize(50, 132)))
+
+@test("the largest size window_size can read back is set exactly, and so is the smallest")
+ptp_size_edges()
+    val p = open_pty().unwrap()
+    val s = p.secondary.fd().unwrap()
+
+    set_window_size(s, WindowSize(32767, 65535)).unwrap()
+
+    assert_eq(window_size(s), Some(WindowSize(32767, 65535)))
+
+    set_window_size(s, WindowSize(1, 1)).unwrap()
+
+    assert_eq(window_size(s), Some(WindowSize(1, 1)))
+
+@test("a size with no rows, no columns or too many is refused before the terminal is touched")
+ptp_size_refused()
+    val p = ptp_sized(24, 80)
+    val s = p.secondary.fd().unwrap()
+
+    for size in [WindowSize(0, 80), WindowSize(24, 0), WindowSize(-1, 80), WindowSize(32768, 80),
+                 WindowSize(24, 65536)]
+        assert_eq(set_window_size(s, size), Err(IoError.Other(22)))
+
+    // Refused, not half-done: the terminal kept the size it had.
+    assert_eq(window_size(s), Some(WindowSize(24, 80)))
+
+@test("sizing something that is not a terminal is the system's ENOTTY, and a closed one EBADF")
+ptp_size_not_a_terminal()
+    val (r, w) = pipe().unwrap()
+
+    assert_eq(set_window_size(r.fd().unwrap(), WindowSize(24, 80)), Err(IoError.Other(25)))
+    assert_eq(set_window_size(9999, WindowSize(24, 80)), Err(IoError.Other(9)))
+
+@test("a shell hosted on the pair runs on its secondary, at its size, leading its own session")
+ptp_shell_is_a_session_leader()
+    val p = ptp_sized(24, 80)
+    var shell = ptp_shell(p, "tty; stty size; ps -o pid=,pgid=,tpgid= -p $$; echo via > /dev/tty")
+    val out = ptp_all(p.controller).lines()
+
+    assert_eq(out.len, 4, s"the shell printed ${out}")
+    assert_eq(out[0], p.name)
+    assert_eq(out[1], "24 80")
+
+    // Its pid, its group and its terminal's foreground group are one number: it leads a group of its
+    // own, and that group has the terminal -- which only a session's leader can have made its own.
+    var numbers: Buf[string] = buf()
+
+    for i in out[2].split(" ")
+        if i.len > 0 then numbers.push(i)
+
+    assert_eq(numbers.len(), 3, s"ps printed '${out[2]}'")
+    assert_eq(numbers[0], s"${shell.pid()}")
+    assert_eq(numbers[1], numbers[0])
+    assert_eq(numbers[2], numbers[0])
+
+    // `/dev/tty` is the controlling terminal, and what was written to it arrived here.
+    assert_eq(out[3], "via")
+    assert_eq(shell.group(), shell.pid())
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+
+@test("a child that exits ends the controller's input instead of leaving a read waiting")
+ptp_exit_ends_the_input()
+    val p = ptp_sized(24, 80)
+    var shell = ptp_shell(p, "echo bye; exit 3")
+
+    assert_eq(ptp_all(p.controller), "bye\n")
+
+    // The end is the end: a second read is empty too. Linux says so with `EIO`, which the file
+    // latches as a failure; macOS with an end-of-file. Either is an end, and neither waits.
+    assert_eq(ptp_read(p.controller, 4), "")
+    assert_eq(shell.wait(), Ok(Status.Exited(3)))
+
+@test("a resize while the shell runs sends it WINCH, and it reads the new size")
+ptp_resize_sends_winch()
+    val p = ptp_sized(24, 80)
+    var shell = ptp_shell(p, "trap 'stty size; exit 0' WINCH; echo ready; while :; do sleep 0.05; done")
+
+    assert(ptp_until(p.controller, "ready\n").ends_with("ready\n"), "the trap is set")
+
+    set_window_size(p.controller.fd().unwrap(), WindowSize(30, 100)).unwrap()
+
+    assert(ptp_all(p.controller).contains("30 100\n"), "the trap read the new size")
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+
+@test("typing on the controller reaches the hosted shell as its input")
+ptp_typed_input_reaches_the_shell()
+    val p = ptp_sized(24, 80)
+    var shell = ptp_shell(p, "stty -echo; echo ready; read line; echo \"got:$line\"")
+
+    assert(ptp_until(p.controller, "ready\n").ends_with("ready\n"), "the shell is reading")
+
+    ptp_put(p.controller, "hello\r")
+
+    assert_eq(ptp_all(p.controller), "got:hello\n")
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+
+@test("a stream given explicitly goes where it says; only those left at Inherit are the terminal")
+ptp_explicit_stream_kept()
+    val p = ptp_sized(24, 80)
+    var (r, w) = pipe().unwrap()
+    var shell = spawn("sh", ["-c", "echo out; echo err >&2"], session = Session.New(p.secondary),
+                      stderr = Stdio.ToFile(w)).unwrap()
+    var s = p.secondary
+
+    s.close().unwrap()
+    w.close().unwrap()
+
+    assert_eq(ptp_all(p.controller), "out\n")
+    assert_eq(ptp_read(r, 4), "err\n")
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+
+@test("a new group is what a session's leader leads anyway, and is allowed")
+ptp_session_with_a_new_group()
+    val p = ptp_sized(24, 80)
+    var shell = spawn("sh", ["-c", "exit 0"], session = Session.New(p.secondary),
+                      group = Group.New).unwrap()
+
+    assert_eq(shell.group(), shell.pid())
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+
+@test("a session with foreground, or joining a group, is refused before anything starts")
+ptp_session_contradictions_refused()
+    val p = ptp_sized(24, 80)
+
+    assert_eq(ptp_refusal(spawn("sh", ["-c", "exit 0"], session = Session.New(p.secondary),
+                                group = Group.New, foreground = true)), Some(IoError.Other(22)))
+    assert_eq(ptp_refusal(spawn("sh", ["-c", "exit 0"], session = Session.New(p.secondary),
+                                group = Group.Join(1))), Some(IoError.Other(22)))
+
+    // Nothing started: the terminal is nobody's yet, so a session can still be led on it.
+    var shell = ptp_shell(p, "exit 0")
+
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+
+@test("a session on a closed terminal is NotOpen, and on something that is no terminal ENOTTY")
+ptp_session_on_no_terminal()
+    val p = open_pty().unwrap()
+    var s = p.secondary
+
+    s.close().unwrap()
+
+    assert_eq(ptp_refusal(spawn("sh", ["-c", "exit 0"], session = Session.New(s))), Some(NotOpen))
+
+    // The child cannot make a pipe its controlling terminal: the failure is reported from the child
+    // as a failed start is, and nothing is left running.
+    val (r, _) = pipe().unwrap()
+
+    assert_eq(ptp_refusal(spawn("sh", ["-c", "exit 0"], session = Session.New(r))),
+              Some(IoError.Other(25)))
+
+@test("a terminal that is already another session's controlling terminal is NotPermitted")
+ptp_terminal_taken()
+    val p = ptp_sized(24, 80)
+    var first = spawn("sh", ["-c", "echo ready; read line"], session = Session.New(p.secondary)).unwrap()
+
+    assert(ptp_until(p.controller, "ready\n").ends_with("ready\n"), "the first shell has it")
+
+    assert_eq(ptp_refusal(spawn("sh", ["-c", "exit 0"], session = Session.New(p.secondary))),
+              Some(NotPermitted))
+
+    ptp_put(p.controller, "\r")
+
+    var s = p.secondary
+
+    s.close().unwrap()
+
+    // The echo of what was typed is taken before the wait: macOS holds a program in its exit until
+    // what it left on the terminal has been read.
+    assert_eq(ptp_all(p.controller), "\n")
+    assert_eq(first.wait(), Ok(Status.Exited(0)))
+end ptp_terminal_taken
+
+@test("a shell on a terminal is given the limit on open files from before this program raised its own")
+ptp_a_raised_limit_is_not_the_shells()
+    set_open_file_limit(AtMost(100)).unwrap()
+    raise_open_file_limit(AtMost(300)).unwrap()
+
+    val p = ptp_sized(24, 80)
+    val shell = ptp_shell(p, "ulimit -Sn; stty size; ps -o tpgid= -p $$ | tr -d ' '")
+
+    assert_eq(ptp_all(p.controller), s"100\n24 80\n${shell.pid()}\n")
+    assert_eq(shell.wait(), Ok(Status.Exited(0)))
+end ptp_a_raised_limit_is_not_the_shells
+
+@test("closing the controller hangs the shell up, and its unread output does not hold the wait")
+ptp_closing_the_controller_hangs_up()
+    val p = ptp_sized(24, 80)
+    var shell = ptp_shell(p, "echo ready; echo unread; while :; do sleep 0.05; done")
+
+    assert(ptp_until(p.controller, "ready\n").ends_with("ready\n"), "the shell is running")
+
+    var c = p.controller
+
+    c.close().unwrap()
+
+    assert_eq(shell.wait(), Ok(Status.Signalled(1)))
+end ptp_closing_the_controller_hangs_up

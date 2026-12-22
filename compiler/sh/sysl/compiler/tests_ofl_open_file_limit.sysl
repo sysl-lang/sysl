@@ -1,0 +1,145 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **The open-file limit where something other than the library answers for it**: a program on a hosted
+// target defining the three hooks itself -- as a target with no such limit answers them, and as one
+// with no ceiling does -- and a program on a target with no operating system, which answers them or is
+// refused by name. What the hosted answer does is `library/sysl/process/limits_tests.sysl`'s.
+
+private val ofl_program: string = raw"""
+    import sysl.process.{AtMost, open_file_limit, raise_open_file_limit, set_open_file_limit}
+
+    open_file_limit() match
+        Ok(l) -> println(s"${l.soft} of ${l.hard}")
+        Err(e) -> println(e)
+
+    set_open_file_limit(AtMost(9)) match
+        Ok(_) -> println("set")
+        Err(e) -> println(e)
+
+    raise_open_file_limit() match
+        Ok(now) -> println(now)
+        Err(e) -> println(e)
+    """
+
+// Every hook answering `UNSUPPORTED`, having written something nobody should read.
+private val ofl_unsupported: string = raw"""
+    @export("sysl_proc_get_open_files")
+    k_get(soft: *u64, hard: *u64) -> int
+        *soft = 1
+        -38
+
+    @export("sysl_proc_set_open_files")
+    k_set(to: u64) -> int = -38
+
+    @export("sysl_proc_raise_open_files")
+    k_raise(to: u64, now: *u64) -> int
+        *now = 1
+        -38
+    """
+
+// A target whose hard limit is none, and which says what it was handed.
+private val ofl_unlimited: string = raw"""
+    @export("sysl_proc_get_open_files")
+    k_get(soft: *u64, hard: *u64) -> int
+        *soft = 40
+        *hard = 0xFFFF_FFFF_FFFF_FFFF
+        0
+
+    @export("sysl_proc_set_open_files")
+    k_set(to: u64) -> int = if to == 9 then 0 else -22
+
+    @export("sysl_proc_raise_open_files")
+    k_raise(to: u64, now: *u64) -> int
+        *now = to
+        0
+    """
+
+// What the program printed, built with `hooks` beside it.
+private ofl_said(hooks: string) -> string
+    val root = make_temp_dir("sysl-ofl").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(ofl_program + hooks)).unwrap()
+
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization,
+                                    Some(s"$root/built"))
+    val said = made match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(_) -> capture(s"$root/built").unwrap().text
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end ofl_said
+
+@test("ofl_ on a target with no such limit all three calls fail as unsupported")
+ofl_unsupported_target()
+    if !lbr_ready() then return
+
+    val no = "not supported on this target\n"
+
+    assert_eq(ofl_said(ofl_unsupported), no + no + no)
+
+@test("ofl_ a supplier's largest number is Unlimited, and a raise with no argument asks for it")
+ofl_unlimited_target()
+    if !lbr_ready() then return
+
+    assert_eq(ofl_said(ofl_unlimited), "40 of unlimited\nset\nunlimited\n")
+
+// -- a target with no C library -------------------------------------------------------------------
+
+private val ofl_target: string = "aarch64-freestanding"
+
+private val ofl_manifest: string =
+    "package { name = \"img\", version = \"0.0.1\" }\n" +
+    "allocator {\n  alloc = \"img_alloc\"\n  free  = \"img_free\"\n}\n"
+
+private val ofl_kernel: string = raw"""
+    import sysl.process.{AtMost, open_file_limit, raise_open_file_limit, set_open_file_limit}
+
+    @export("room")
+    room() -> int
+        if open_file_limit().is_err() then return 1
+        if set_open_file_limit(AtMost(9)).is_err() then return 2
+        if raise_open_file_limit().is_err() then return 3
+
+        0
+
+    @export("img_alloc")
+    img_alloc(n: usize, a: usize) -> *u8 = ptr_cast(usize(0x4100_0000))
+
+    @export("img_free")
+    img_free(p: *u8, n: usize, a: usize) = ()
+    """
+
+private ofl_build_c(program: string) -> (int, string)
+    val root = lbr_tree(lbr_two("main.sysl", program, "package.hocon", ofl_manifest))
+    val said = lbr_cli(["sysl", "build-c", "--target", ofl_target, "-o", s"$root/img.a", root])
+
+    lbr_drop([root])
+    said
+end ofl_build_c
+
+@test("ofl_ a freestanding program that asks for its limit unanswered is refused, naming the three hooks")
+ofl_unanswered_hooks_are_refused()
+    if !lbr_ready() then return
+
+    val (code, said) = ofl_build_c(ofl_kernel)
+
+    assert(code != 0, "built with the hooks unanswered")
+    assert(said.contains("define 'sysl_proc_get_open_files', 'sysl_proc_raise_open_files', " +
+        "'sysl_proc_set_open_files' with '@export'"), said)
+    assert(!said.contains("undefined symbol"), said)
+end ofl_unanswered_hooks_are_refused
+
+@test("ofl_ a freestanding program answering the three hooks itself builds")
+ofl_answered_hooks_build()
+    if !lbr_ready() then return
+
+    val (code, said) = ofl_build_c(ofl_kernel + ofl_unlimited)
+
+    assert(code == 0, said)
+end ofl_answered_hooks_build

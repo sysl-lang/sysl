@@ -140,6 +140,8 @@ is now visible in the import line rather than only in the module's own header. W
 | `color_on(fd)` | both, for one descriptor |
 | `color()` / `color_err()` | both, for standard output and standard error |
 | `window_size(fd)` / `size()` | the terminal's rows and columns as a `WindowSize`, or `None` — for a descriptor, and for standard output |
+| `set_window_size(fd, size)` | tells a terminal its new size, which sends `WINCH` to whatever runs on it |
+| `open_pty()` | a new pseudo-terminal: a `Pty` holding its `controller`, its `secondary` and the secondary's `name` |
 
 **Ask once and keep the answer.** Each of these is a system call or an environment scan, and nothing
 a running program does changes what they say.
@@ -192,6 +194,66 @@ main()
 None
 false
 ```
+
+### Being the terminal — a pseudo-terminal
+
+A terminal emulator, a test driving a full-screen program and `ssh` are each the *other* side of a
+terminal: they draw what a program writes and type what a person presses. `open_pty` makes that pair.
+The `secondary` is a terminal like any other; the `controller` is where what the program writes is
+read, and where bytes written arrive as typing. `sysl.process.spawn` with `session =
+Session.New(terminal)` starts a program as the leader of a session of its own on it, so the terminal is
+its controlling one, its streams, and the group its keys and `WINCH` go to — what a terminal emulator
+does for the shell it hosts.
+
+```sysl
+import sysl.buf.{Buf, buf}
+import sysl.io.{Reader, fd_reader}
+import sysl.posix.tty.{WindowSize, open_pty, set_window_size}
+import sysl.process.{Session, spawn}
+import sysl.text.from_utf8_lossy
+
+main()
+    var pty = open_pty().unwrap()
+
+    set_window_size(pty.controller.fd().unwrap(), WindowSize(24, 80)).unwrap()
+
+    var shell = spawn("sh", ["-c", "stty size; test -t 0 && echo on a terminal"],
+                      session = Session.New(pty.secondary)).unwrap()
+
+    pty.secondary.close().unwrap()
+
+    var screen = fd_reader(pty.controller.fd().unwrap())
+    var seen: Buf[u8] = buf()
+    var room: [256]u8 = [0; 256]
+
+    loop
+        val got = screen.read(room[..])
+
+        if got.len == 0 then break
+
+        for b in got
+            if b != u8('\r') then seen.push(b)
+
+    print(from_utf8_lossy(seen.view()))
+    println(shell.wait().unwrap().ok())
+```
+
+```output
+24 80
+on a terminal
+true
+```
+
+**Close this program's copy of the secondary once the child has its own.** As with a pipe's write
+end, the controller's input ends only when nobody holds the secondary open — and then it ends cleanly,
+an end-of-file (or Linux's `EIO`, which the reader reports as a failed read) rather than a read that
+waits for ever. **Read the controller to its end, or close it, before waiting for the child** or
+letting its `Spawned` go: macOS holds a program in its exit until its terminal output has been read,
+and no signal ends that. Closing the controller hangs the terminal up, which discards the output and
+sends the session `HUP`. **The controller is read through `fd_reader`**, whose `read` answers as soon
+as there is anything, where a `File`'s waits until the slice it was given is full. A new pair has no
+size until one is set, and a full-screen program started on it would draw into zero rows: size it
+first.
 
 ## Taking the terminal over — `sysl.tty`
 

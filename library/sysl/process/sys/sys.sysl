@@ -4,7 +4,8 @@ module sysl.process.sys
 // ask whether it has ended without waiting, wait for any child of a group to stop, go on or end, send it a signal, become one in place of this program, copy
 // this program into a child and end one at once, name a file nothing else holds for a captured stream to go into, make a pipe for one child's output to be
 // another's input, say -- or change -- which user and group the program runs as, say -- or change --
-// which process group and session it is in, and which group its terminal is giving its keys to.
+// which process group and session it is in, which group its terminal is giving its keys to, and how
+// many descriptors it may have open.
 //
 // **Each is an `extern` naming a symbol no module here defines**, so what answers it is decided by
 // what the program is linked with (`reference/ffi.md § A module may supply another module's extern`),
@@ -92,12 +93,20 @@ const ended_timed_out: int = 2
  * itself (a `sysl.signal.listen` on Linux blocks its signal) is never the child's. A freestanding
  * supplier with signals of its own owes every child the empty mask and a job the reset; one with none
  * has nothing to do.
+ *
+ * **`terminal` is -1, or a terminal's descriptor the child leads a new session on**: the child
+ * calls `setsid` and makes `terminal` its controlling terminal before its program runs, so it is a
+ * session's leader, the leader of that session's one group (numbered by its pid), and that terminal's
+ * foreground -- what a terminal emulator does for the shell it hosts. It is only ever asked with
+ * `pgid` `group_new` and `foreground` 0, and it is a job, so the reset above applies. A terminal
+ * that is already another session's is the failure `NotPermitted`; a supplier with no sessions
+ * answers `UNSUPPORTED` and starts nothing.
  */
 private[sysl] extern "sysl_proc_spawn" spawn(path: *const u8, path_len: usize, argv: *const Text, argc: usize,
                                              envp: *const Text, envc: usize, inherit_env: int, dir: *const u8,
                                              dir_len: usize, stdin_fd: int, stdout_fd: int,
                                              stderr_fd: int, started: *i64, pgid: i64,
-                                             foreground: int) -> i64
+                                             foreground: int, terminal: int) -> i64
 
 /** What `spawn` is handed as `pgid` to leave the child in this program's process group. */
 const group_inherit: i64 = -1
@@ -344,6 +353,32 @@ private[sysl] extern "sysl_proc_available_memory" available_memory(bytes: *u64) 
  * look at, `EINVAL` for a `pid` no process can have. A target with no processes answers `UNSUPPORTED`.
  */
 private[sysl] extern "sysl_proc_resident" resident(pid: i64, bytes: *u64) -> int
+
+/** What the open-file hooks read and write for "no limit". */
+const files_unlimited: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/** Writes how many descriptors the program may have open at once to `soft`, and the most it may make
+ * that to `hard`, answering zero or the failure's code negated. `files_unlimited` is no limit. **Each
+ * is a number the target keeps**: a supplier whose system accepts a limit higher than it will ever
+ * honour writes the one it honours. It is POSIX's `getrlimit(RLIMIT_NOFILE)`. A target with no such
+ * limit answers `UNSUPPORTED`, as it does to the two below.
+ */
+private[sysl] extern "sysl_proc_get_open_files" get_open_files(soft: *u64, hard: *u64) -> int
+
+/** The soft limit made `to`, up or down, answering zero or the failure's code negated: `-22`, `EINVAL`,
+ * for one above `hard`. **What is set is inherited** by every child `spawn` starts afterwards and by
+ * the program `exec` becomes.
+ */
+private[sysl] extern "sysl_proc_set_open_files" set_open_files(to: u64) -> int
+
+/** The soft limit raised to `to`, or to `hard` where that is lower, and left as it is where it is
+ * already as high -- the look and the change being one step to any other thread -- with the limit then
+ * in force written to `now`. Answers zero or the failure's code negated, the limit then unchanged.
+ *
+ * **What is raised is this program's own**: a supplier starts a child with the soft limit the program
+ * had before it first raised it, and `exec` hands the same one over, until `set_open_files` sets another.
+ */
+private[sysl] extern "sysl_proc_raise_open_files" raise_open_files(to: u64, now: *u64) -> int
 
 /** `list_group` asks for the processes in the group `id`; `list_children` for those whose parent is `id`. */
 const list_group: int = 0

@@ -1,0 +1,111 @@
+module sysl.process
+@requires(posix)
+
+import sysl.fs.{IoError, from_status}
+import sysl.process.sys as psys
+
+// How many files the program may have open at once, and changing it.
+//
+// **It is two calls that change it and not one, because a child is treated differently by each.**
+// `raise_open_file_limit` is a server making room for itself, and what it starts is still started with
+// the limit there was before; `set_open_file_limit` is a choice about this program and everything it
+// starts. The bookkeeping is the supplier's (`sysl.process.sys`), which is what starts the children.
+
+/** A limit on how many of something there may be: a number, or none. The ordering is the one it
+ * reads as, `Unlimited` being above every `AtMost`.
+ */
+enum Limit derives Eq, Ord
+    AtMost(count: u64)
+    Unlimited
+
+/** The number, or `unlimited`, as a shell's `ulimit` prints it. */
+impl Display for Limit
+    display(self, out: *Writer, fmt: FormatSpec)
+        val s = self match
+            AtMost(n) -> s"$n"
+            Unlimited -> "unlimited"
+
+        display_str(s, out, fmt)
+end Display
+
+/** How many descriptors the program may have open at once -- files, sockets, pipes and terminals
+ * alike -- as `open_file_limit` answers it.
+ *
+ * `soft` is the limit in force: opening one more fails with `Other(24)` (`EMFILE`). `hard` is the
+ * most `soft` may be made, and nothing here changes it.
+ */
+struct OpenFileLimit
+    soft: Limit
+    hard: Limit
+
+private limit_of(n: u64) -> Limit = if n == psys.files_unlimited then Unlimited else AtMost(n)
+
+private count_of(l: Limit) -> u64 = l match
+    AtMost(n) -> n
+    Unlimited -> psys.files_unlimited
+
+/** The program's limit on open files: POSIX's `getrlimit` of `RLIMIT_NOFILE`.
+ *
+ * **Both halves are what the system will really give.** macOS lets the soft and the hard limit be
+ * any number, or none, and stops every process at `kern.maxfilesperproc` whatever they say; there
+ * each is answered as that where it is higher, so it can be less than `ulimit -n` prints.
+ *
+ * **Fails** with `UNSUPPORTED`'s error on a target with no such limit.
+ */
+open_file_limit() -> Result[OpenFileLimit, IoError]
+    var soft: u64 = 0
+    var hard: u64 = 0
+
+    val code = psys.get_open_files(&soft, &hard)
+
+    if code < 0 then Err(from_status(code)) else Ok(OpenFileLimit(limit_of(soft), limit_of(hard)))
+end open_file_limit
+
+/** Sets the limit on open files, up or down, **for this program and every program it starts from now
+ * on**. The hard limit stays as it is. A program that wants more room for itself wants
+ * `raise_open_file_limit`, which never lowers the limit and leaves its children's alone.
+ *
+ * Descriptors already open above a lowered limit stay open; it is the next one that fails.
+ *
+ * **Fails** with `Other(22)` (`EINVAL`) for a limit above the hard one, having changed nothing, and
+ * with `UNSUPPORTED`'s error on a target with no such limit.
+ */
+set_open_file_limit(soft: Limit) -> Result[unit, IoError]
+    val code = psys.set_open_files(count_of(soft))
+
+    if code < 0 then Err(from_status(code)) else Ok(())
+end set_open_file_limit
+
+/** Raises the limit on open files to `to`, or as near to it as the hard limit allows, and answers the
+ * limit now in force. With no argument that is as high as it goes. **It never lowers the limit**: one
+ * already as high is left alone, and is the answer.
+ *
+ * This is a server's first line. A shell on macOS starts a program with room for 256 descriptors and
+ * one on Linux commonly with 1024, far below what either system allows, and a server holds one for
+ * every connection:
+ *
+ *     raise_open_file_limit() match
+ *         Ok(now) -> println(s"room for $now")
+ *         Err(e) -> eprintln(s"the limit stays as it is: $e")
+ *
+ * **The children keep the limit there was before.** The low one is there for programs that call
+ * `select`, which has room for 1024 descriptors, and for those that close every descriptor they might
+ * have one by one; a child started under a server's limit can break or crawl. So `run`, `capture`,
+ * `start`, `spawn` and `exec` hand on the soft limit from before the first raise, and
+ * `set_open_file_limit` is how a program chooses one for its children as well. `fork` copies this
+ * program, raised limit included.
+ *
+ * **It has a price where a very large program starts many children**: putting the limit back takes a
+ * step inside the child that `posix_spawn` has no way to ask for, so from the first raise a child is
+ * started with `fork` and `exec`, which takes longer the more memory this program holds. Setting the
+ * limit instead of raising it keeps `posix_spawn`.
+ *
+ * **Fails** with `UNSUPPORTED`'s error on a target with no such limit. A failure changes nothing.
+ */
+raise_open_file_limit(to: Limit = Unlimited) -> Result[Limit, IoError]
+    var now: u64 = 0
+
+    val code = psys.raise_open_files(count_of(to), &now)
+
+    if code < 0 then Err(from_status(code)) else Ok(limit_of(now))
+end raise_open_file_limit

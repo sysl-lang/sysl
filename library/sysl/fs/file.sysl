@@ -39,6 +39,11 @@ private[fs] const file_mode: u32 = 0o666
  */
 private const stalled: int = -5
 
+/** `ESPIPE`, the same number on every platform: what moving a descriptor that has no position -- a
+ * pipe, a terminal -- is answered with.
+ */
+private const no_position: int = -29
+
 /** `EINVAL`, the same number on every platform: what an offset too large for the platform's own
  * offset type is answered with, as the platform answers one.
  */
@@ -449,9 +454,9 @@ private drain(s: &FileState) -> int
 end drain
 
 /** The first `pending` bytes of `held` written to `fd`, however many calls that takes: zero, or the
- * code of what stopped it. `drain` and the destructor are its two callers.
+ * code of what stopped it. `drain`, the destructor and a write the buffer cannot take are its callers.
  */
-private handed(fd: int, held: []u8, pending: usize) -> int
+private handed(fd: int, held: []const u8, pending: usize) -> int
     var done: usize = 0
     var code = 0
 
@@ -468,19 +473,19 @@ private handed(fd: int, held: []u8, pending: usize) -> int
 end handed
 
 /** Gives up what was read ahead and not handed out, moving the descriptor back to where the program
- * thinks it is -- which is what a write has to start from. Zero, or the code of what stopped it.
+ * thinks it is -- which is what a write has to start from. Zero, or the code of what stopped it, and
+ * then the bytes are still here to be read: a descriptor with no position cannot take them back.
  */
 private unread(s: &FileState) -> int
     val ahead = s.filled - s.at
-
-    s.at = 0
-    s.filled = 0
-
-    if ahead == 0 then return 0
-
     var at: long = 0
+    val code = if ahead == 0 then 0 else fsys.seek(s.fd, -long(ahead), fsys.seek_current, &at)
 
-    fsys.seek(s.fd, -long(ahead), fsys.seek_current, &at)
+    if code == 0
+        s.at = 0
+        s.filled = 0
+
+    code
 end unread
 
 /** What a lock just taken leaves: nothing read before it kept, and no end reached before it
@@ -615,6 +620,20 @@ impl Writer for File
         if bytes.len == 0 then return
 
         var code = unread(s)
+
+        // A terminal, a pseudo-terminal's controller and a FIFO open both ways have no position:
+        // what was read ahead has nothing to do with where a write goes, so it stays to be read, and
+        // the write passes by the buffer holding it.
+        if code == no_position
+            code = handed(s.fd, bytes, bytes.len)
+
+            if code != 0
+                s.bad = true
+                s.fault = code
+            end if
+
+            return
+        end if
 
         // What does not fit beside what is already held is worth handing over first; and a write as
         // large as the buffer then goes straight through rather than being copied into it.
