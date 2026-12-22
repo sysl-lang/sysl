@@ -61,8 +61,8 @@ The `clang` package brings `llvm-ar`, the linker and the C library's headers wit
 names an installed C library through `pkg-config` also needs the `pkg-config` package.
 
 **The binary needs glibc 2.35 or newer**, which is Ubuntu 22.04's. It also needs clang 16 or newer, and
-the newest clang Ubuntu 22.04 packages is 15, so that system needs a newer LLVM from somewhere else, with
-its `bin` directory first on the `PATH`.
+the newest clang Ubuntu 22.04 packages is 15. On that system, install `clang-18` from
+[apt.llvm.org](https://apt.llvm.org) and put `/usr/lib/llvm-18/bin` first on the `PATH`.
 
 ## Your first compile
 
