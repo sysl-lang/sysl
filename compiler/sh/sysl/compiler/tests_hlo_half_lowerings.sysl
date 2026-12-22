@@ -1,0 +1,298 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
+import sysl.text.Search
+
+// How many times a library is lowered to make its object half (`std_artifact.sysl`'s `half_of`): once
+// where nothing new is found to defer, again only where the lowering itself finds a body to leave to
+// the program -- a parameter it keeps a count for across a fiber switch, or a form it cannot finish.
+// Each case reads the count beside what the half came to, so a half lowered too few times shows as a
+// body that should not be there. The standard module's own count is `tests_std_artifact.sysl`'s.
+
+private hlo_rt(extra: string) -> string = raw"""
+    module rt
+
+    import sysl.fiber.{Context, switch}
+
+    struct Pair
+        home: Context
+        away: Context
+
+    struct Node
+        v: int
+        next: Option[&Node]
+
+    wait(q: *Pair)
+        switch(&q.away, &q.home)
+
+    plain(n: int) -> int = n * 3
+
+    """ + extra
+
+// Refused only once lowered: `s` is assigned, so the lowering keeps a count for it.
+private hlo_grow() -> string = raw"""
+    grow(q: *Pair, s: string) -> usize
+        s = s + "x"
+        wait(q)
+        s.len
+
+    """
+
+// Refused whatever the lowering decides: `mine` is a local's count. It has a counted parameter too,
+// which is what makes the refusal wait for the half rather than fail the library.
+private hlo_local() -> string = raw"""
+    local(q: *Pair, p: Option[&Node]) -> int
+        val mine = Node(5, p)
+
+        wait(q)
+        mine.v
+
+    """
+
+// Both refusals in one body, at one call.
+private hlo_twice() -> string = raw"""
+    twice(q: *Pair, s: string) -> usize
+        val mine = Node(5, None)
+
+        s = s + "x"
+        wait(q)
+        s.len + usize(mine.v)
+
+    """
+
+// Asked about, and not refused: the lowering borrows `p`.
+private hlo_walk() -> string = raw"""
+    walk(q: *Pair, p: Option[&Node]) -> int
+        var sum = 0
+
+        while p is Some(n)
+            sum += n.v
+            p = n.next
+
+        wait(q)
+        sum
+
+    """
+
+// A root of the one file `text`, analyzed as a library.
+private hlo_built(text: string) -> LibraryBuild
+    val lib = lbr_tree(lbr_one("rt/rt.sysl", text))
+
+    lbr_hand([])
+
+    val t = host_target()
+    val c = packaged_compilation_of(lib, t).unwrap()
+    val built = library_build(c.units, c.own, t, Some(project_files(c.units)))
+
+    reset_search_paths()
+    lbr_drop([lib])
+    assert(built.report.is_empty(), "the library analyzes")
+    built
+end hlo_built
+
+private hlo_half(built: LibraryBuild, level: string = "0") -> LibraryHalf =
+    half_of(built, host_target(), "the library", level).unwrap()
+
+// The library lowered with the bodies `names` left to the program, printed: what the half has to be,
+// said without `half_of`.
+private hlo_lowered(built: LibraryBuild, names: []const string, level: string = "0") -> string
+    var gaps: Buf[(string, string)] = buf()
+    var foreign: Set[string] = set()
+
+    for name in names
+        gaps.push((name, ""))
+
+    for name in built.foreign
+        foreign.add(name)
+
+    ir_print_module(codegen_with_gaps(library_deferring_gaps(built.program, gaps), host_target(),
+                                      built.promotions, imports_bodies(level), Some(foreign)).0)
+end hlo_lowered
+
+private hlo_kept(half: LibraryHalf, name: string)
+    assert(lfa_defines(half.text, name), s"$name is compiled into the half")
+    assert(holds_string(half.advertised, name), s"$name is advertised")
+
+private hlo_left(half: LibraryHalf, name: string)
+    assert(!lfa_defines(half.text, name), s"$name is left to the program")
+    assert(!holds_string(half.advertised, name), s"$name is not advertised")
+
+@test("a library with nothing to defer is lowered once, to the text a second lowering would write")
+hlo_nothing_deferred()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt(""))
+
+    for level in ["0", "2"]
+        val half = hlo_half(built, level)
+
+        assert_eq(half.lowerings, 1)
+        assert(half.text == hlo_lowered(built, [], level), s"the half at -O$level is the second lowering's text")
+        hlo_kept(half, "rt$plain")
+        hlo_kept(half, "rt$wait")
+
+@test("a parameter that is asked about and not kept costs no second lowering")
+hlo_borrowed_parameter()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt(hlo_walk()))
+    val half = hlo_half(built)
+
+    assert(!built.switch_holds.is_empty(), "the parameter is asked about")
+    assert_eq(half.lowerings, 1)
+    hlo_kept(half, "rt$walk")
+
+// Module storage filled at run time is settled by the split, before anything is lowered.
+@test("a body the split already leaves to the program costs no second lowering")
+hlo_module_storage()
+    if !lbr_ready() then return
+
+    val half = hlo_half(hlo_built(hlo_rt("private start(n: int) -> string = s\"from $n\"\n\n" +
+                                         "val base: string = start(plain(4))\n\n" +
+                                         "from_base() -> usize = base.len\n")))
+
+    assert_eq(half.lowerings, 1)
+    hlo_left(half, "rt$from_base")
+    hlo_kept(half, "rt$plain")
+
+@test("a parameter the lowering keeps is deferred, and the library lowered again without it")
+hlo_kept_parameter()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt(hlo_grow() + hlo_walk()))
+
+    for level in ["0", "2"]
+        val half = hlo_half(built, level)
+
+        assert_eq(half.lowerings, 2)
+        assert(half.text == hlo_lowered(built, ["rt$grow"], level), s"the half at -O$level leaves grow out")
+        hlo_left(half, "rt$grow")
+        hlo_kept(half, "rt$walk")
+        hlo_kept(half, "rt$plain")
+
+// guards: a refusal that no lowering takes back was found again after every one, and the half was
+// lowered for ever.
+@test("a local held across a switch is deferred before the first lowering, and the half is finished")
+hlo_held_local()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt(hlo_local() + hlo_walk()))
+    val half = hlo_half(built)
+
+    assert_eq(half.lowerings, 1)
+    assert(half.text == hlo_lowered(built, ["rt$local"]), "the half leaves the holding body out")
+    hlo_left(half, "rt$local")
+    hlo_kept(half, "rt$walk")
+
+@test("a body refused for a local and for a kept parameter is deferred once")
+hlo_both_in_one_body()
+    if !lbr_ready() then return
+
+    val half = hlo_half(hlo_built(hlo_rt(hlo_twice())))
+
+    assert_eq(half.lowerings, 1)
+    hlo_left(half, "rt$twice")
+    hlo_kept(half, "rt$plain")
+
+@test("a held local in one body and a kept parameter in another are both deferred")
+hlo_both_in_two_bodies()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt(hlo_local() + hlo_grow()))
+    val half = hlo_half(built)
+
+    assert_eq(half.lowerings, 2)
+    assert(half.text == hlo_lowered(built, ["rt$local", "rt$grow"]), "the half leaves both out")
+    hlo_left(half, "rt$local")
+    hlo_left(half, "rt$grow")
+    hlo_kept(half, "rt$plain")
+
+// A file-private body cannot be declared, so whatever calls it goes with it.
+@test("a private body holding a local takes its caller out of the half too")
+hlo_private_holder()
+    if !lbr_ready() then return
+
+    val half = hlo_half(hlo_built(hlo_rt("private " + hlo_local() +
+                                         "calls(q: *Pair) -> int = local(q, None) + 1\n")))
+
+    assert_eq(half.lowerings, 1)
+    assert(!half.text.contains("rt$local"), "the half never names the private body")
+    hlo_left(half, "rt$calls")
+    hlo_kept(half, "rt$plain")
+
+// A form nothing lowers, put in the typed body by hand: no source the analyzer accepts is meant to
+// reach one, so none can be written.
+private hlo_break(built: LibraryBuild, name: string)
+    for i in 0..<built.program.funcs.len()
+        val f = built.program.funcs[i]
+
+        if qualified_name(f.name) != name then continue
+
+        val e = f.body.result.unwrap()
+
+        built.program.funcs[i] = f with {
+            body = f.body with { result = Some(TExpr(e.span, TUnary("unlowered", e, f.ret_ty))) } }
+
+        return
+
+    assert(false, s"$name is in the library")
+end hlo_break
+
+@test("a body the lowering cannot finish is deferred, and the library lowered again without it")
+hlo_gap()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt("flip(n: int) -> int = n - 7\n\nuses(n: int) -> int = flip(n) + 1\n"))
+
+    hlo_break(built, "rt.flip")
+
+    val half = hlo_half(built)
+
+    assert_eq(half.lowerings, 2)
+    hlo_left(half, "rt$flip")
+    assert(lfa_declares(half.text, "rt$flip"), "its caller names the program's copy")
+    hlo_kept(half, "rt$uses")
+    hlo_kept(half, "rt$plain")
+
+@test("a private body the lowering cannot finish takes its caller with it")
+hlo_private_gap()
+    if !lbr_ready() then return
+
+    val built = hlo_built(hlo_rt("private flip(n: int) -> int = n - 7\n\nuses(n: int) -> int = flip(n) + 1\n"))
+
+    hlo_break(built, "rt.flip")
+
+    val half = hlo_half(built)
+
+    assert_eq(half.lowerings, 2)
+    hlo_left(half, "rt$uses")
+    hlo_kept(half, "rt$plain")
+
+// The deferral reaches a program: it links the half, runs what the half holds, and is refused for the
+// held local only when it calls that body.
+@test("a program links the half of a root that holds a local across a switch, and is refused once it calls it")
+hlo_program()
+    if !lbr_ready() then return
+
+    val lib = lbr_tree(lbr_one("rt/rt.sysl", hlo_rt(hlo_local())))
+    val prog = lbr_program("import rt\n\nprintln(rt.plain(4))\n")
+    val calls = lbr_program("import rt\nimport sysl.fiber.Context\n\nheld(q: *rt.Pair) -> int = rt.local(q, None)\n\n" +
+                            "main()\n    var pair = rt.Pair(Context.new(), Context.new())\n\n    println(held(&pair))\n")
+    val cache = lbr_temp("sysl-hlo-cache")
+
+    use_root_cache_dir(Some(cache))
+    clear_root_artifact_counts()
+
+    val ran = lbr_run(prog, [lib])
+    val counts = root_artifact_counts()
+    val refused = lbr_run(calls, [lib])
+
+    use_root_cache_dir(None)
+    lbr_drop([lib, prog, calls, cache])
+    assert_eq(ran, "12\n")
+    assert_eq(counts.1, 1)
+    assert_eq(counts.2, 0)
+    assert(refused.contains("'rt.wait' can reach 'sysl.fiber.switch'"), refused)
+    assert(refused.contains("holds 'mine' across the call"), refused)
