@@ -110,7 +110,8 @@ nothing, and programs had already declared their own `sqrt` before there was a m
 
 | symbol | what the library uses it for |
 |---|---|
-| `sysl_stdout_write` | every buffer `println` and `prints` emit on a hosted target — one `fwrite` to `stdout`, in a line of the library's own C, since `stdout` is a macro on Darwin that no `extern` reaches |
+| `sysl_stdout_write` | every buffer `println` and `prints` emit on a hosted target — into the buffer of C's `stdout`, in the library's own C, since `stdout` is a macro on Darwin that no `extern` reaches |
+| `sysl_stderr_write` | every buffer `eprintln` and `eprints` emit on a hosted target, unbuffered |
 | `putchar` | every byte `println` and `prints` emit on a freestanding target, where the board supplies it |
 | `read` | `sysl.io`'s `FdReader`, and `stdin()` under it |
 | `memchr` | `find_byte`, and the line splitting built on it |

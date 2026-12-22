@@ -752,7 +752,7 @@ exports — the deepest stack a call can need, at the level and for the machine 
 down that needs it:
 
 ```text
-main: 896 bytes, by 'main' → 'sysl.println' → 'sysl.digits_long', not counting the C it calls: 'fflush', 'sysl_install_stack_guard', 'sysl_stdout_write', 'write'
+main: 896 bytes, by 'main' → 'sysl.println' → 'sysl.digits_long', not counting the C it calls: 'sysl_flush_all', 'sysl_install_stack_guard', 'sysl_stderr_write', 'sysl_stdout_write'
 handler: 4192 bytes, by 'handler' → 'deep'
 rec: unbounded — 'fib' recurses by the cycle 'fib' → 'fib'
 render: 2160 bytes, by 'render' → 'Shown.display' → 'sysl.Stderr.write' (through a trait object)

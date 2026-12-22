@@ -541,8 +541,9 @@ written just before the program stops has to have left, and C's standard error i
 the same reason. That also makes it the one printing path whose output cannot be lost to a trap,
 which is worth knowing when a program is being debugged.
 
-A short write is looped over rather than ignored, since a signal may cut one anywhere; a write
-that reports failure ends the loop, because there is nowhere left to report *that* to.
+A short write is looped over rather than ignored, since a signal may cut one anywhere, and a full
+descriptor is waited for, as `putbytes` waits; a write that reports failure ends the loop, because
+there is nowhere left to report *that* to.
 
 ### `flush`
 
@@ -559,7 +560,7 @@ still runs -- can otherwise sit on everything already printed until the process 
 `putbytes` writes through C's buffered `stdout`. This is the call that pushes it out early.
 
 It goes through `sysl.io.sys`'s `fd_flush` hook for descriptor 1. On a hosted target the library
-answers it with `fflush(NULL)`, which flushes every open output stream rather than naming one --
+answers it as `fflush(NULL)` does, which flushes every open output stream rather than naming one --
 `stdout` is a `#define` on Darwin (`reference/ffi.md § An extern also declares a variable`), so an
 `extern` naming it by pointer would not link there, and flushing everything costs nothing a program
 would notice, since there is normally only the one stream open to flush. A target with no C library
@@ -772,7 +773,7 @@ neighbours below are ordinary functions, and the compiler implements no printing
 
 Everything goes out through the single sink `putbytes`, and that is not incidental: two mechanisms
 means two buffers, and output emerging in the wrong order. Where there is a C library it hands the
-whole buffer to stdio's `fwrite` in one call -- counted rather than terminated, so an interior NUL
+whole buffer to stdio's `stdout` in one call -- counted rather than terminated, so an interior NUL
 goes out like any other byte, which `puts`, `%s` and even `%.*s` would all stop at. It stays on
 stdio rather than a raw `write(1, ...)` because C in the same program writing through `printf`
 shares that buffer, and one queue is what keeps the two in order.
@@ -782,8 +783,12 @@ board supplies. That is also one of the two things such a target has to supply: 
 with a `write` syscall, and `sysl.io.sys`'s `fd_read` hook with a `read` one, and the whole surface
 above both is unchanged.
 
-A short `fwrite` is looped over, and one that wrote nothing ends the loop -- the stream has failed,
-and there is nowhere left to report that to.
+**A full descriptor is waited for, in non-blocking mode too.** The mode is shared with whoever else
+holds the same terminal or pipe, so another process can turn it on; the bytes that do not fit wait
+until they do, and arrive once and in order.
+
+A short answer is looped over, and one that took nothing ends the loop -- the stream has failed, and
+there is nowhere left to report that to.
 
 ### `read_sysreg`
 
