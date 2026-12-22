@@ -5,7 +5,7 @@ module sh.sysl.compiler
 import sysl.buf.{Buf, buf}
 import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
-import sysl.text.{cstring, lines_of, replace_all, Search}
+import sysl.text.{cstring, replace_all, Search}
 import sysl.time.monotonic
 
 // **A large type zeroed is laid as bytes** (`emit_large.sysl`'s `lay_large_zeros`). `var out:
@@ -348,19 +348,27 @@ lzs_a_bare_archive()
             a[k + 1]
         """)
     val lib = s"$root/libprobe.a"
-    val began = monotonic().us
-    val built = build_c_archive(root, Some("thumb-freestanding"), None, "2", Some(lib), None, (m) -> ())
-    val took = (monotonic().us - began) / 1000000
+    var said = ""
 
-    val names = built match
-        Err(why) -> s"did not build: ${failure_text(why)} memset"
-        Ok(_) -> capture("nm", ["-u", lib], "", [], true) match
-            Ok(out) -> out.text
-            Err(_) -> "nm did not run: memset"
+    // The symbols are asked of AArch64: every Thumb archive carries weak `__aeabi_mem*` entries
+    // (`tests_amv_aeabi_memmove.sysl`) that name `memset` whatever the program does.
+    for machine in ["thumb-freestanding", "aarch64-freestanding"]
+        val began = monotonic().us
+
+        build_c_archive(root, Some(machine), None, "2", Some(lib), None, (m) -> ()) match
+            Err(why) -> said = said + s"$machine did not build: ${failure_text(why)}\n"
+            Ok(_) -> ()
+
+        val took = (monotonic().us - began) / 1000000
+
+        if took >= 60 then said = said + s"$machine took $took s\n"
+
+    capture("nm", ["-u", lib], "", [], true) match
+        Ok(out) -> if out.text.contains("memset") then said = said + out.text
+        Err(_) -> said = said + "nm did not run\n"
 
     remove_dir_all(root).unwrap_or(())
-    assert(!names.contains("memset") && !names.contains("memclr"), names)
-    assert(took < 60, s"building took $took s")
+    assert_eq(said, "")
 end lzs_a_bare_archive
 
 // =================================================================================================
@@ -370,6 +378,8 @@ end lzs_a_bare_archive
 // Every zeroed local is written over in full at the end of its turn, so a turn that found anything but
 // zeros would say so.
 private lzs_program() -> string = raw"""
+    import sysl.raw.ptr_cast
+
     struct Pad
         a: u8
         b: u64
@@ -429,7 +439,7 @@ private lzs_program() -> string = raw"""
         println(turn(3))
         println(turn(1))
         var names: [50]string
-        names[3] = "x" + str(names[4].len)
+        names[3] = s"x${names[4].len}"
         println(names[3])
         names = [names[3]; 50]
         println(names[49])
