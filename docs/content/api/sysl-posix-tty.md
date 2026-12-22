@@ -249,7 +249,9 @@ session is sent `HUP`.
 
 **A `File`'s `read` waits until the slice it is given is full** or the input ends, so a program
 taking a shell's output as it comes reads the controller through `sysl.io.fd_reader(fd)`, whose
-`read` answers what one system call does -- up to a sliceful, as soon as there is anything.
+`read` answers what one system call does -- up to a sliceful, as soon as there is anything. A
+program with a loop of its own puts the controller in non-blocking mode instead
+(`File.non_blocking`) and types with `File.write_some`, so neither direction can stop it.
 
 Neither file is inherited by a child that is not handed it, and opening one made neither this
 program's controlling terminal.

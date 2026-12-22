@@ -1,4 +1,4 @@
-module sysl.process
+module sysl.posix.tty
 @requires(posix, libc)
 @tests
 
@@ -7,12 +7,14 @@ import sysl.fs.{File, IoError, NotOpen, create_update, make_temp_dir, open, open
 import sysl.io.{Reader, read_all_text}
 import sysl.io.sys.fd_read
 import sysl.io.wait.{Readable, ready}
+import sysl.process.{Spawned, Status, Stdio, pipe, spawn}
 import sysl.signal.{PIPE, ignore}
+import sysl.text.Text
 import sysl.time.{millis, monotonic, whole_millis}
 
 // `File.non_blocking` and `File.write_some` over pipes, a FIFO and a regular file. A pseudo-terminal's
-// are `sysl/posix/tty/non_blocking_tests.sysl`. They are here rather than in `sysl.fs` because that
-// module may not import `pipe`.
+// are in `non_blocking_pty_tests.sysl` beside this file. They are here rather than in `sysl.fs` because
+// that module may import neither `pipe`, `ready` nor `ignore`, and `sysl.process` not the last two.
 //
 // What every one of them turns on is that no byte is lost, repeated or moved: what is written is a
 // pattern whose every position is known (`nbf_byte`), and what arrives is compared with it whole. The
@@ -257,8 +259,11 @@ nbf_small_writes_slow_reader()
 
     w.non_blocking().unwrap()
 
-    // Sizes from one byte to past the buffer; the reader takes less than is written, then catches up
-    // now and then, so what is kept grows, shrinks from the front and is moved down.
+    // So that reading more than is there is told, rather than waited for.
+    r.non_blocking().unwrap()
+
+    // Sizes from one byte to past the buffer; the reader takes less than is written, and more now and
+    // then, so what is kept grows, shrinks from the front and is moved down.
     while sent < 1500000
         val n = if turn % 97 == 0 then 9001 else 1 + turn * 37 % 700
 
@@ -268,7 +273,7 @@ nbf_small_writes_slow_reader()
         turn += 1
 
         if turn % 3 == 0 && sent - read > 80000
-            val take: usize = if turn % 301 == 0 then 70000 else 900
+            val take: usize = if turn % 30 == 0 then 12000 else 900
 
             nbf_expect(r, read, take)
             read += take
@@ -351,7 +356,7 @@ private nbf_counter(r: File, out: File) -> &Spawned
     var a = r
     var b = out
     val child = spawn("sh", ["-c", "sleep 0.3; wc -c"], timeout = 20000, stdin = Stdio.FromFile(r),
-                      stdout = Stdio.FromFile(out)).unwrap()
+                      stdout = Stdio.ToFile(out)).unwrap()
 
     a.close().unwrap()
     b.close().unwrap()
@@ -472,7 +477,10 @@ nbf_nothing_yet_and_a_failure()
     assert_eq(a.read(into[..]).len, 0)
     nbf_nothing_yet(r)
 
+    // Writing nothing asks nothing; writing something forgets that there was nothing to read.
     a.write([])
+    nbf_nothing_yet(r)
+    a.write("x".bytes)
     assert(a.failed(), "the failure was forgotten")
     assert_eq(a.read_failure().unwrap().code(), 9)
 end nbf_nothing_yet_and_a_failure
@@ -488,6 +496,14 @@ nbf_close_after_nothing_yet()
     a.close().unwrap()
     assert(!a.failed())
     assert_eq(a.read_failure(), None)
+
+    val (other, _x) = pipe().unwrap()
+    var b = other
+
+    other.non_blocking().unwrap()
+    assert_eq(b.read(into[..]).len, 0)
+    nbf_c_close(b.into_raw_fd().unwrap())
+    assert_eq(b.read_failure(), None)
 end nbf_close_after_nothing_yet
 
 @test("nbf_ with the mode off again a read waits; the other end's mode never made it answer early", timeout: 30)
@@ -505,7 +521,7 @@ nbf_off_again_reading()
     w.non_blocking().unwrap()
 
     val began = monotonic()
-    val child = spawn("sh", ["-c", "sleep 0.3; printf later"], timeout = 20000, stdout = Stdio.FromFile(w)).unwrap()
+    val child = spawn("sh", ["-c", "sleep 0.3; printf later"], timeout = 20000, stdout = Stdio.ToFile(w)).unwrap()
 
     g.close().unwrap()
 
@@ -584,7 +600,7 @@ nbf_regular_file()
     // What is read ahead is given back, so the write replaces bytes 10 to 12 and not some later ones.
     assert_eq(f.read(into[0..<10]).len, 10)
     assert_eq(f.write_some("XYZ".bytes), Ok(3usize))
-    assert_eq(f.tell(), Ok(13L))
+    assert_eq(f.tell(), Ok(long(13)))
     f.seek(0).unwrap()
 
     assert_eq(f.read(into[..]).len, 20000)
