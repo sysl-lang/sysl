@@ -1614,11 +1614,10 @@ int sysl_proc_posix_total_memory(unsigned long long *out) {
 #endif
 }
 
-/* The memory the machine can hand a program without swapping, in bytes, written to `out`; an `errno`
- * where it cannot be told. macOS adds the free, inactive and speculative pages `host_statistics64`
- * counts and multiplies by the page size. Linux answers `ENOSYS` here: `/proc/meminfo` is read by
- * `sysl_proc_posix_read_meminfo` and parsed in sysl. */
-int sysl_proc_posix_available_memory(unsigned long long *out) {
+/* macOS's page counts, written to `out`, which has room for five: the page size in bytes, then in
+ * pages what `host_statistics64` counts as free, speculative, file-backed and purgeable. Answers 0 or
+ * an `errno`; `ENOSYS` on any other system. The sum is made in sysl, by `vm_available`. */
+int sysl_proc_posix_page_counts(unsigned long long *out) {
 #if defined(__APPLE__)
     mach_port_t host = mach_host_self();
     vm_statistics64_data_t stats;
@@ -1632,7 +1631,11 @@ int sysl_proc_posix_available_memory(unsigned long long *out) {
 
     if (k != KERN_SUCCESS) return EIO;
 
-    *out = ((unsigned long long)stats.free_count + stats.inactive_count + stats.speculative_count) * page;
+    out[0] = page;
+    out[1] = stats.free_count;
+    out[2] = stats.speculative_count;
+    out[3] = stats.external_page_count;
+    out[4] = stats.purgeable_count;
     return 0;
 #else
     (void)out;

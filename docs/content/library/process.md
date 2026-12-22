@@ -682,11 +682,15 @@ true true
 true
 ```
 
-**`available_memory()` is what the machine can hand out now without swapping** (macOS: the free,
-inactive and speculative pages `host_statistics64` counts; Linux: `MemAvailable` from `/proc/meminfo`,
-or `MemFree + Buffers + Cached` before kernel 3.14). It is a moment's answer, so it moves as other
-programs allocate, and it is never more than `total_memory()`. A program that starts one job per gigabyte
-asks it before each start:
+**`available_memory()` is what the machine can hand out now without swapping** (Linux: `MemAvailable`
+from `/proc/meminfo`, or `MemFree + Buffers + Cached` before kernel 3.14). It is a moment's answer, so
+it moves as other programs allocate, and it is never more than `total_memory()`.
+
+On macOS it is the free pages, the file cache and the purgeable pages. Memory that programs hold, idle or
+not, is not counted. The system may choose to compress programs' idle memory to supply what is asked
+for, rather than drop file cache. An answer may be up to a second old.
+
+A program that starts one job per gigabyte asks it before each start:
 
 ```sysl
 import sysl.process.{available_memory, total_memory}

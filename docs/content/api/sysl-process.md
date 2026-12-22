@@ -73,14 +73,16 @@ the vector as it is given, so a path is a path whatever is in it.
 available_memory() -> Result[u64, IoError]
 ```
 
-The memory the machine can hand a program now without swapping, in bytes. macOS adds the free,
-inactive and speculative pages `host_statistics64` counts; Linux reads `MemAvailable` from
-`/proc/meminfo`, or `MemFree + Buffers + Cached` on a kernel before 3.14 that has no such line. It
-is a moment's answer: it moves as other programs allocate, and is never more than `total_memory()`.
-macOS limits how often its page counts are computed afresh, so an answer there may be up to a
-second old, and need not yet show memory the program has just allocated or freed. Nor does it
-fall by all a program takes: macOS moves other pages to inactive to make up for them, so holding a
-block may lower the answer by only half its size.
+The memory the machine can hand a program now without swapping, in bytes. Linux reads `MemAvailable`
+from `/proc/meminfo`, or `MemFree + Buffers + Cached` on a kernel before 3.14 that has no such line.
+It is a moment's answer: it moves as other programs allocate, and is never more than
+`total_memory()`.
+
+**On macOS it is the free pages, the file cache and the purgeable pages.** Memory that programs hold,
+idle or not, is not counted. The system may choose to compress programs' idle memory to supply what
+is asked for, rather than drop file cache. It limits how often its page counts are computed afresh,
+so an answer may be up to a second old, and need not yet show memory the program has just allocated
+or freed.
 
 **A target with no way to ask** (`UNSUPPORTED` from its supplier) fails with that error.
 
