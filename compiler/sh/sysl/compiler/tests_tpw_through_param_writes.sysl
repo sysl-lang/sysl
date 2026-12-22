@@ -1,0 +1,483 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.cstring
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A write through a view or pointer parameter is judged at each call** (`borrowing.sysl`'s
+// `through_summary`): a callee that only writes what its caller handed it, where every call of it in a
+// body hands it a view or the address of that body's own local (or passes on the body's own view or
+// pointer parameter), writes nothing a caller of that body can name. So `show` filling an array of its
+// own through `fill(a[..])` may be lent a place as it stands (`lends_in_place`), where before it took a
+// count -- or a snapshot -- for every call, since `fill`'s byte writes were read as writes of whatever a
+// byte may lie in.
+//
+// The proof is the count of shares a run takes (`SYSL_COUNT_RETAINS`): a loop of 1000 calls lending a
+// global's string takes one share for the whole program where the call is cleared, and 1001 where it is
+// not. Every program is also run on the counted heap at -O0 and -O2 and under AddressSanitizer, with
+// the instrumentation confirmed, printing exactly what it should.
+//
+// The axes and their cells:
+// - how the write reaches the caller's local: a view of its array handed straight to the writer
+//   (`tpw_own_array`), through a function passing its parameter on (`tpw_passed_on`), a recursive writer
+//   (`tpw_recursive`), a generic writer (`tpw_generic`), a pointer to a local struct and a `*self`
+//   member on it (`tpw_pointer_and_self`), a closure made at the call (`tpw_closure`), a nested function
+//   (`tpw_nested`), a writer called with a default argument (`tpw_default`);
+// - what is handed instead, still refused: a view of a global array (`tpw_global_view`), the body's own
+//   array at one call and a global's at another (`tpw_mixed_sites`), a parameter the passing body
+//   rebinds first (`tpw_rebound`), a call through a trait object (`tpw_trait_object`), the address of a
+//   global (`tpw_global_pointer`);
+// - what the lent value is: a string field of a global, a struct holding a string, a struct holding a
+//   `&T` with a printing destructor (`tpw_drop_order`);
+// - correctness where the write DOES land in what was lent: the caller's own pointer parameter passed
+//   on, from a global and from a local whose address the caller hands over (`tpw_lent_and_written`), and
+//   the address of the very global lent (`tpw_global_lent_and_written`).
+// Cells not written: a call through a C function pointer (names no body, so never cleared, as before);
+// a `.syslib` callee (its summary is opaque, `tests_bls_borrow_edge_summary.sysl`); the `ref` and view
+// refusals of `checks.sysl` -- every shape tried there is already cleared by the callee's answer
+// (`unreachable_to`) before `untouched_by` is asked, so their diagnostics do not move.
+
+private extern "setenv" tpw_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" tpw_c_unsetenv(name: *u8) -> int
+
+private struct TpwRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private tpw_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end tpw_ready
+
+// `counting` is "retains", "allocs" or "".
+private tpw_run(text: string, level: string, counting: string, flags: string) -> TpwRun
+    val root = make_temp_dir("sysl-tpw").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    if counting == "retains" then force_retain_counting(true)
+    if counting == "allocs" then force_alloc_counting(true)
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+        val v = cstring(flags)
+
+        tpw_c_setenv(n.ptr, v.ptr, 1)
+    end if
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+
+        tpw_c_unsetenv(n.ptr)
+
+    if counting == "retains" then force_retain_counting(false)
+    if counting == "allocs" then force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return TpwRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> TpwRun(false, "could not be started", "", 0)
+        Ok(o) -> TpwRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end tpw_run
+
+// The program prints `expected` on the counted heap at both ends of the optimizer, giving everything
+// back, and under AddressSanitizer with the instrumentation in the binary; and a run counting shares
+// takes exactly `retains`.
+private tpw_check(text: string, expected: string, retains: long)
+    if !tpw_ready() then return
+
+    val counted = tpw_run(text, "0", "retains", "")
+
+    assert(counted.ok, s"counted: ${counted.out}${counted.err}")
+    assert_eq(counted.out, expected)
+
+    retain_count_reported(counted.err) match
+        Some(c) -> assert_eq(c.retains, retains)
+        None -> panic(s"no count was reported: '${counted.err}'")
+
+    for level in ["0", "2"]
+        val run = tpw_run(text, level, "allocs", "")
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}")
+        assert_eq(run.out, expected)
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+
+    val asan = tpw_run(text, "0", "", "-fsanitize=address -g")
+
+    assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+    assert(asan.ok, s"asan: ${asan.out}${asan.err}")
+    assert_eq(asan.out, expected)
+end tpw_check
+
+// A global holding a string, lent to `show` 1000 times; `body` declares `show(s: string) -> usize` and
+// what it calls.
+private tpw_lent(body: string) -> string = """
+    struct S
+        name: string
+
+    var g: S = S("")
+
+    """ + body + """
+
+    main()
+        g = S(s"hello ${1 + 2} world, a long string")
+        var t: usize = 0
+        for i in 0..<1000
+            t += show(g.name)
+        println(t)
+    """
+
+private const TpwFill: string = """
+    fill(out: []u8, n: usize)
+        for i in 0..<out.len
+            out[i] = u8(48 + n % 10)
+
+    """
+
+// -- cleared: the write lands in the caller's own frame ------------------------------------------------
+
+@test("tpw: a writer handed a view of the caller's own array leaves a lent string as it stands")
+tpw_own_array()
+    tpw_check(tpw_lent(TpwFill + """
+        show(s: string) -> usize
+            var a: [8]u8
+            fill(a[..], s.len)
+            usize(a[0]) + s.len
+        """), "84000\n", 1)
+end tpw_own_array
+
+@test("tpw: a body passing its view parameter on writes where its own caller's view leads")
+tpw_passed_on()
+    tpw_check(tpw_lent(TpwFill + """
+        mid(out: []u8, n: usize) = fill(out, n + 1)
+
+        show(s: string) -> usize
+            var a: [8]u8
+            mid(a[..], s.len)
+            usize(a[0]) + s.len
+        """), "85000\n", 1)
+end tpw_passed_on
+
+@test("tpw: a recursive writer passing its view to itself is closed over its own calls")
+tpw_recursive()
+    tpw_check(tpw_lent("""
+        fill(out: []u8, i: usize, n: usize)
+            if i < out.len
+                out[i] = u8(48 + n % 10)
+                fill(out, i + 1, n / 10)
+
+        show(s: string) -> usize
+            var a: [8]u8
+            fill(a[..], 0, s.len)
+            usize(a[0]) + s.len
+        """), "84000\n", 1)
+end tpw_recursive
+
+@test("tpw: a generic writer's instance is judged as a plain one")
+tpw_generic()
+    tpw_check(tpw_lent("""
+        fill[T](out: []T, v: T)
+            for i in 0..<out.len
+                out[i] = v
+
+        show(s: string) -> usize
+            var a: [8]u8
+            fill(a[..], u8(48 + s.len % 10))
+            usize(a[0]) + s.len
+        """), "84000\n", 1)
+end tpw_generic
+
+@test("tpw: a pointer to the caller's local struct and a *self member on it leave a lent struct as it stands")
+tpw_pointer_and_self()
+    tpw_check("""
+        struct Inner
+            n: int
+
+            bump(*self) = self.n += 1
+
+        struct S
+            inner: Inner
+            name: string
+
+        var g = S(Inner(0), "")
+
+        touch(p: *Inner) = p.n += 2
+
+        show(s: S) -> int
+            var mine = Inner(s.inner.n)
+            touch(&mine)
+            mine.bump()
+            mine.n + int(s.name.len)
+
+        main()
+            g = S(Inner(1), s"name ${1 + 2}")
+            var t = 0
+            for i in 0..<1000
+                t += show(g)
+            println(t)
+        """, "10000\n", 1)
+end tpw_pointer_and_self
+
+@test("tpw: a closure made at the call writing through its view parameter")
+tpw_closure()
+    tpw_check("""
+        struct S
+            name: string
+
+        var g: S = S("")
+
+        show(s: string, f: ([]u8, usize) -> unit) -> usize
+            var a: [8]u8
+            f(a[..], s.len)
+            usize(a[0]) + s.len
+
+        main()
+            g = S(s"hello ${1 + 2} world, a long string")
+            var t: usize = 0
+            for i in 0..<1000
+                t += show(g.name, (out, n) -> out[0] = u8(48 + n % 10))
+            println(t)
+        """, "84000\n", 1)
+end tpw_closure
+
+@test("tpw: a nested function writing through its view parameter into the enclosing body's array")
+tpw_nested()
+    tpw_check(tpw_lent("""
+        show(s: string) -> usize
+            var a: [8]u8
+
+            fill(out: []u8, n: usize)
+                for i in 0..<out.len
+                    out[i] = u8(48 + n % 10)
+
+            fill(a[..], s.len)
+            usize(a[0]) + s.len
+        """), "84000\n", 1)
+end tpw_nested
+
+@test("tpw: a writer called with its default argument filled in")
+tpw_default()
+    tpw_check(tpw_lent("""
+        fill(out: []u8, n: usize = 7)
+            for i in 0..<out.len
+                out[i] = u8(48 + n % 10)
+
+        show(s: string) -> usize
+            var a: [8]u8
+            fill(a[..])
+            usize(a[0]) + s.len
+        """), "83000\n", 1)
+end tpw_default
+
+@test("tpw: a lent struct holding a &T with a printing destructor drops it when the global lets it go, not before")
+tpw_drop_order()
+    tpw_check("""
+        struct Tag
+            n: int
+
+        impl Drop for Tag
+            drop(self) = println("drop", self.n)
+
+        struct S
+            tag: &Tag
+            name: string
+
+        var g = S(Tag(0), "")
+
+        fill(out: []u8, n: int)
+            for i in 0..<out.len
+                out[i] = u8(48 + n % 10)
+
+        show(s: S) -> int
+            var a: [4]u8
+            fill(a[..], s.tag.n)
+            int(a[0]) * 1000 + s.tag.n * 100 + int(s.name.len)
+
+        main()
+            g = S(Tag(3), s"name ${1 + 2}")
+            val k = show(g)
+            g = S(Tag(4), "")
+            println("after", k)
+        """, "drop 0\ndrop 3\nafter 51306\n", 1)
+end tpw_drop_order
+
+// -- still refused: the write may land somewhere a caller can name -----------------------------------
+
+@test("tpw: a writer handed a view of a global array still costs the lent string a count")
+tpw_global_view()
+    tpw_check(tpw_lent(TpwFill + """
+        var spare: [8]u8
+
+        show(s: string) -> usize
+            fill(spare[..], s.len)
+            usize(spare[0]) + s.len
+        """), "84000\n", 1001)
+end tpw_global_view
+
+@test("tpw: one call handing the body's own array and one a global's is not covered")
+tpw_mixed_sites()
+    tpw_check(tpw_lent(TpwFill + """
+        var spare: [8]u8
+
+        show(s: string) -> usize
+            var a: [8]u8
+            fill(a[..], s.len)
+            fill(spare[..], s.len)
+            usize(a[0]) + s.len
+        """), "84000\n", 1001)
+end tpw_mixed_sites
+
+@test("tpw: a body rebinding its view parameter before passing it on is not trusted to pass it on")
+tpw_rebound()
+    tpw_check(tpw_lent(TpwFill + """
+        mid(out: []u8, n: usize)
+            var o = out
+            fill(o, n)
+
+        show(s: string) -> usize
+            var a: [8]u8
+            mid(a[..], s.len)
+            usize(a[0]) + s.len
+        """), "84000\n", 1001)
+end tpw_rebound
+
+@test("tpw: a call through a trait object names no site, so its writes stay the body's")
+tpw_trait_object()
+    tpw_check("""
+        struct S
+            name: string
+
+        var g: S = S("")
+
+        trait Filler
+            fill(self, out: []u8, n: usize)
+
+        struct Digits
+            k: int
+
+        impl Filler for Digits
+            fill(self, out: []u8, n: usize)
+                for i in 0..<out.len
+                    out[i] = u8(48 + n % 10)
+
+        show(s: string, f: &Filler) -> usize
+            var a: [8]u8
+            f.fill(a[..], s.len)
+            usize(a[0]) + s.len
+
+        main()
+            g = S(s"hello ${1 + 2} world, a long string")
+            val f: &Filler = Digits(1)
+            var t: usize = 0
+            for i in 0..<1000
+                t += show(g.name, f)
+            println(t)
+        """, "84000\n", 1001)
+end tpw_trait_object
+
+@test("tpw: a writer handed the address of a global still costs a lent struct a count")
+tpw_global_pointer()
+    tpw_check("""
+        struct Inner
+            n: int
+
+        struct S
+            inner: Inner
+            name: string
+
+        var g = S(Inner(0), "")
+        var spare = Inner(0)
+
+        touch(p: *Inner) = p.n += 2
+
+        show(s: S) -> int
+            touch(&spare)
+            int(s.name.len)
+
+        main()
+            g = S(Inner(1), s"name ${1 + 2}")
+            var t = 0
+            for i in 0..<1000
+                t += show(g)
+            println(t)
+        """, "6000\n", 1001)
+end tpw_global_pointer
+
+// -- the write lands in what was lent: the value handed over must not change -------------------------
+
+@test("tpw: a pointer parameter passed on to the writer, aimed into what was lent, from a global and a local")
+tpw_lent_and_written()
+    tpw_check("""
+        struct Inner
+            n: int
+
+        struct S
+            inner: Inner
+            name: string
+
+        var g = S(Inner(0), "")
+
+        touch(p: *Inner) = p.n += 2
+
+        show(s: S, p: *Inner) -> int
+            val before = s.inner.n
+            touch(p)
+            before * 100 + s.inner.n
+
+        main()
+            g = S(Inner(1), s"name ${1 + 2}")
+            println(show(g, &g.inner), g.inner.n)
+            var l = S(Inner(5), s"local ${1 + 2}")
+            println(show(l, &l.inner), l.inner.n)
+        """, "101 3\n505 7\n", 4)
+end tpw_lent_and_written
+
+@test("tpw: the writer handed the address of the very global lent")
+tpw_global_lent_and_written()
+    tpw_check("""
+        struct Inner
+            n: int
+
+        struct S
+            inner: Inner
+            name: string
+
+        var g = S(Inner(0), "")
+
+        touch(p: *Inner) = p.n += 2
+
+        show(s: S) -> int
+            val before = s.inner.n
+            touch(&g.inner)
+            before * 100 + s.inner.n
+
+        main()
+            g = S(Inner(1), s"name ${1 + 2}")
+            println(show(g), g.inner.n)
+        """, "101 3\n", 2)
+end tpw_global_lent_and_written

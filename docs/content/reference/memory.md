@@ -5069,6 +5069,14 @@ reads it through the caller's count — Swift's `guaranteed` convention. The cal
   library's build cannot see them all, and a C function pointer names no body: there the count stays.
   A global's value, a `&sync` or `weak` one, and an argument that crosses by address keep the count.
 
+**A write through a view or pointer parameter is judged where the call is made.** Where every call
+of the writer in a body hands that parameter a view or the address of the body's own local, or passes
+on the body's own view or pointer parameter, the write lands in that body's frame or behind what its
+own caller handed it, and a caller of the body is asked about nothing else. So a function that renders
+a number into an array of its own through `fill(digits[..])` can still be handed a field with no
+count; one that hands `fill` a global's array, the address of a global, or a parameter it reassigned
+first is asked about what `fill` writes, as is a call through a trait object.
+
 Which of the two a call is changes nothing it prints: the count left out could never have been the one
 keeping the value alive. `length(a.b.next)` below takes no count, since `length` writes no field;
 `replace(a.b)` takes one, since `replace` overwrites `A.b` through the global, and reads what it was
