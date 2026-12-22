@@ -90,7 +90,8 @@ true
 
 macOS asks the loader and Linux reads `/proc/self/exe`; both are then passed through `realpath`. It
 reads through the `sysl_env_exe` hook, answered by `sysl.env.hosted`, so a target the hosted supplier
-cannot answer for gets `None`, as does a path that is not UTF-8.
+cannot answer for gets `None`, as does a path that is not UTF-8 — which `current_exe[[]u8]()` answers as
+its bytes.
 
 ## Unset, empty, and not text are three different answers
 

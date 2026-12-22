@@ -2,8 +2,8 @@ module sysl.fs
 @requires(os)
 
 import sysl.fs.sys as fsys
-import sysl.slices.as_ptr
-import sysl.text.from_utf8
+import sysl.path.PathLike
+import sysl.slices.{as_ptr, copy}
 
 // Symbolic and hard links, and the path the filesystem itself agrees on.
 //
@@ -21,7 +21,7 @@ import sysl.text.from_utf8
  * The name says what it is a bound on -- the *bytes* of a path, not its components -- because a
  * caller reading `ENAMETOOLONG` back wants to know which.
  */
-private const path_bytes: usize = 4096
+private const path_room: usize = 4096
 
 /** A symbolic link created at `link`, pointing at `target`.
  *
@@ -31,8 +31,9 @@ private const path_bytes: usize = 4096
  * the link is in, every time it is followed, rather than against wherever the program was when it
  * made the link.
  */
-symlink(target: string, link: string) -> Result[unit, IoError] =
-    answered(fsys.symlink(as_ptr(target.bytes), target.bytes.len, as_ptr(link.bytes), link.bytes.len))
+symlink[P: PathLike, Q: PathLike](target: P, link: Q) -> Result[unit, IoError] =
+    answered(fsys.symlink(as_ptr(target.path_bytes()), target.path_bytes().len,
+                          as_ptr(link.path_bytes()), link.path_bytes().len))
 
 /** A second name for a file that already exists, in the same filesystem.
  *
@@ -40,19 +41,24 @@ symlink(target: string, link: string) -> Result[unit, IoError] =
  * them does, which is what `Meta.links` counts. It fails across filesystems, and it fails on a
  * directory, both of which are the kernel's rules rather than this module's.
  */
-hard_link(existing: string, fresh: string) -> Result[unit, IoError] =
-    answered(fsys.link(as_ptr(existing.bytes), existing.bytes.len, as_ptr(fresh.bytes), fresh.bytes.len))
+hard_link[P: PathLike, Q: PathLike](existing: P, fresh: Q) -> Result[unit, IoError] =
+    answered(fsys.link(as_ptr(existing.path_bytes()), existing.path_bytes().len,
+                       as_ptr(fresh.path_bytes()), fresh.path_bytes().len))
 
 /** What a symbolic link points at, exactly as it was written -- which may be relative, and may name
  * nothing at all.
  *
  * A path that is not a link reports `Other(22)`, which is `EINVAL`: "this is not the kind of thing
  * that has a target". Ask `is_link` first where the difference matters.
+ *
+ * The answer is what the path was, and a link may point at any bytes: a `string` path whose link's
+ * target is not UTF-8 answers `InvalidUtf8`, and `read_link(p.bytes)` answers the target. `canonicalize`
+ * is the same.
  */
-read_link(path: string) -> Result[string, IoError]
-    var into: [path_bytes]u8 = [0; path_bytes]
+read_link[P: PathLike](path: P) -> Result[P, IoError]
+    var into: [path_room]u8 = [0; path_room]
     var n: usize = 0
-    val code = fsys.readlink(as_ptr(path.bytes), path.bytes.len, &into[0], path_bytes, &n)
+    val code = fsys.readlink(as_ptr(path.path_bytes()), path.path_bytes().len, &into[0], path_room, &n)
 
     if code != 0 then return Err(from_status(code))
 
@@ -60,9 +66,9 @@ read_link(path: string) -> Result[string, IoError]
     // filled the buffer exactly is indistinguishable from one that was cut short, so a full buffer
     // is refused rather than answered. Nothing here can grow and retry, since there is no size that
     // would be enough on a filesystem that allowed more.
-    if n >= path_bytes then return Err(name_too_long())
+    if n >= path_room then return Err(name_too_long())
 
-    text(into[0..<n])
+    answered_path(into[0..<n])
 end read_link
 
 /** The path the filesystem agrees on: every `.`, every `..` and every symbolic link resolved, and
@@ -73,14 +79,14 @@ end read_link
  * `a/b/../c` normalizes to `a/c` and canonicalizes to `/c` -- two different files. Every path so far
  * has to exist, which is the price of the real answer and is also a useful check in itself.
  */
-canonicalize(path: string) -> Result[string, IoError]
-    var into: [path_bytes]u8 = [0; path_bytes]
+canonicalize[P: PathLike](path: P) -> Result[P, IoError]
+    var into: [path_room]u8 = [0; path_room]
     var n: usize = 0
-    val code = fsys.realpath(as_ptr(path.bytes), path.bytes.len, &into[0], path_bytes, &n)
+    val code = fsys.realpath(as_ptr(path.path_bytes()), path.path_bytes().len, &into[0], path_room, &n)
 
     if code != 0 then return Err(from_status(code))
 
-    text(into[0..<n])
+    answered_path(into[0..<n])
 end canonicalize
 
 /** `ENAMETOOLONG`, which is 63 on a BSD and 36 under glibc -- one of the few codes the two disagree
@@ -92,10 +98,12 @@ private name_too_long() -> IoError = Other(63)
 private name_too_long() -> IoError = Other(36)
 #endif
 
-/** Bytes from the filesystem as a `string`, or `InvalidUtf8` at the byte where they stop being one --
- * the same answer `read_text` gives for a file and `entries` for a name.
+/** What a hook wrote into a buffer sized for any path, copied out of it as a path of the type the
+ * caller asked for, or `InvalidUtf8` where that is text and these bytes are not.
  */
-private text(bytes: []const u8) -> Result[string, IoError]
-    from_utf8(bytes) match
-        Ok(s) -> Ok(s)
-        Err(e) -> Err(InvalidUtf8(e.offset))
+private[fs] answered_path[P: PathLike](bytes: []const u8) -> Result[P, IoError]
+    var own: []u8 = [0; bytes.len]
+
+    copy(own, bytes)
+    platform_path(own)
+end answered_path

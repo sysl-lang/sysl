@@ -1,11 +1,10 @@
 module sysl.fs
 @requires(os)
 
-import sysl.env.get
+import sysl.env.var_bytes
 import sysl.fs.sys as fsys
-import sysl.path.{join, parent, relative_to}
+import sysl.path.{PathLike, join, parent, path_copy, relative_to}
 import sysl.slices.{as_mut_ptr, as_ptr}
-import sysl.text.from_utf8
 
 // Where the program is, where it can put something nobody else will take, and the two directory
 // operations that are loops rather than calls.
@@ -20,7 +19,7 @@ import sysl.text.from_utf8
 // there. The first question needs no operating system and the second is nothing else.
 
 /** How much storage a path answer is given, which `links.sysl` explains at length. */
-private const path_bytes: usize = 4096
+private const path_room: usize = 4096
 
 /** Where the program is, which nothing in the library could ask before.
  *
@@ -30,17 +29,18 @@ private const path_bytes: usize = 4096
  * **It is a global the whole process shares**, so a threaded program that reads this while another
  * thread is calling `set_current_dir` gets one of the two answers and no promise about which.
  * Building an absolute path once at start-up is the shape that avoids the question.
+ *
+ * It answers a `string`, and `InvalidUtf8` where the directory's path is not one; `current_dir[[]u8]()`
+ * answers the exact bytes. Every call below that answers a path without taking one reads the same way.
  */
-current_dir() -> Result[string, IoError]
-    var into: []u8 = [0; path_bytes]
+current_dir[P: PathLike = string]() -> Result[P, IoError]
+    var into: []u8 = [0; path_room]
     var n: usize = 0
     val code = fsys.getcwd(as_mut_ptr(into), into.len, &n)
 
     if code != 0 then return Err(from_status(code))
 
-    from_utf8(into[0..<n]) match
-        Ok(s) -> Ok(s)
-        Err(e) -> Err(InvalidUtf8(e.offset))
+    answered_path(into[0..<n])
 end current_dir
 
 /** Moves the program. **It is process-wide**, which is the thing to know before reaching for it: a
@@ -50,7 +50,8 @@ end current_dir
  * Prefer building an absolute path. This exists because a program that drives a build, or that is
  * the shell-like thing at the top, genuinely needs it.
  */
-set_current_dir(path: string) -> Result[unit, IoError] = answered(fsys.chdir(as_ptr(path.bytes), path.bytes.len))
+set_current_dir[P: PathLike](path: P) -> Result[unit, IoError] =
+    answered(fsys.chdir(as_ptr(path.path_bytes()), path.path_bytes().len))
 
 // ## Where a directory BELONGS, as against where one IS
 //
@@ -76,8 +77,11 @@ set_current_dir(path: string) -> Result[unit, IoError] = answered(fsys.chdir(as_
  * as unset here**, which is where this differs from `sysl.env.get`: an empty string is a truthful
  * reading of an environment and is not a place, and every specification that mentions the case says
  * to treat it as absent.
+ *
+ * Asked for a `string`, one that is not UTF-8 is `None` as well, as `sysl.env.get` answers it, and
+ * `home_dir[[]u8]()` answers its bytes. The three below read the same way.
  */
-home_dir() -> Option[string] =
+home_dir[P: PathLike = string]() -> Option[P] =
     os() match
         Windows -> named("USERPROFILE")
         _ -> named("HOME")
@@ -92,7 +96,7 @@ home_dir() -> Option[string] =
  * `cache_dir().map((d) -> join(d, "myprogram"))`. A library that guessed the leaf would be guessing
  * the program's identity.
  */
-cache_dir() -> Option[string] =
+cache_dir[P: PathLike = string]() -> Option[P] =
     os() match
         MacOS -> under_home("Library/Caches")
         Windows -> named("LOCALAPPDATA")
@@ -108,7 +112,7 @@ cache_dir() -> Option[string] =
  * and does not draw one between configuration and data; a library that invented a `~/Library/Config`
  * to make the four look symmetrical would be putting files where nothing else on the machine looks.
  */
-config_dir() -> Option[string] =
+config_dir[P: PathLike = string]() -> Option[P] =
     os() match
         MacOS -> under_home("Library/Application Support")
         Windows -> named("APPDATA")
@@ -119,17 +123,23 @@ config_dir() -> Option[string] =
  * `~/Library/Application Support` on macOS, `%APPDATA%` on Windows, `$XDG_DATA_HOME` or
  * `~/.local/share` elsewhere. See `config_dir` for why two of those three are the same answer.
  */
-data_dir() -> Option[string] =
+data_dir[P: PathLike = string]() -> Option[P] =
     os() match
         MacOS -> under_home("Library/Application Support")
         Windows -> named("APPDATA")
         _ -> named("XDG_DATA_HOME").or_else(() -> under_home(".local/share"))
 
 /** An environment variable read as a directory, where set-to-empty is the same answer as unset. */
-private named(name: string) -> Option[string] = get(name).filter((s) -> s.len > 0)
+private named[P: PathLike](name: string) -> Option[P]
+    val b = var_bytes(name)?
+
+    if b.len == 0 then None else P.from_path_bytes(b).ok()
 
 /** A leaf under the home directory, or `None` where there is no home to put it under. */
-private under_home(leaf: string) -> Option[string] = home_dir().map((h) -> join(h, leaf))
+private under_home[P: PathLike](leaf: string) -> Option[P]
+    val home = home_dir[P]()?
+
+    Some(join(home, P.from_path_text(leaf)))
 
 /** The directory temporary files go in, which `temp_dir` and `temp_file` make things inside.
  *
@@ -142,16 +152,17 @@ private under_home(leaf: string) -> Option[string] = home_dir().map((h) -> join(
  * It is read afresh at every call rather than once, so a program that sets `TMPDIR` for itself is
  * answered with what it set. It is not checked: a `TMPDIR` naming nothing is answered as it is, and
  * the failure is `temp_dir`'s or `temp_file`'s, where there is something to fail. A target whose
- * hooks cannot answer, and a root whose name is not UTF-8 and so cannot be a `string`, are answered
+ * hooks cannot answer, and a root whose name is not UTF-8 where a `string` is asked for, are answered
  * `/tmp`; `temp_dir` and `temp_file` report the second as `InvalidUtf8` and leave nothing behind.
+ * `temp_root[[]u8]()` answers the root's bytes whatever they are.
  */
-temp_root() -> string
-    var into: []u8 = [0; path_bytes]
+temp_root[P: PathLike = string]() -> P
+    var into: []u8 = [0; path_room]
     var n: usize = 0
 
-    if fsys.temp_root(as_mut_ptr(into), into.len, &n) != 0 then return "/tmp"
+    if fsys.temp_root(as_mut_ptr(into), into.len, &n) != 0 then return P.from_path_text("/tmp")
 
-    from_utf8(into[0..<n]).unwrap_or("/tmp")
+    answered_path(into[0..<n]).unwrap_or(P.from_path_text("/tmp"))
 end temp_root
 
 /** A directory that did not exist a moment ago and that nobody else can take, made with mode `0700`
@@ -168,22 +179,26 @@ end temp_root
  * A root that is not there answers `NotFound`, and one this process may not write in
  * `PermissionDenied`. **A prefix holding a `/` or a NUL is refused** with `Other(22)`, `EINVAL`,
  * before anything is made: it would name something other than one entry of the root.
+ *
+ * The path is what the prefix was, text or bytes; `temp_dir[[]u8]()` is the bytes with no prefix.
  */
-temp_dir(prefix: string = "") -> Result[string, IoError] = make_temp_dir(prefix)
+temp_dir[P: PathLike = string](prefix: P = P.from_path_text("")) -> Result[P, IoError] =
+    make_temp_dir(prefix)
 
 /** `temp_dir` under the name it had first; the two are one call. */
-make_temp_dir(prefix: string) -> Result[string, IoError]
-    if !one_name(prefix) then return Err(Other(invalid_argument))
+make_temp_dir[P: PathLike](prefix: P) -> Result[P, IoError]
+    if !one_name(prefix.path_bytes()) then return Err(Other(invalid_argument))
 
-    var into: []u8 = [0; path_bytes]
+    var into: []u8 = [0; path_room]
     var n: usize = 0
-    val code = fsys.temp_dir(as_ptr(prefix.bytes), prefix.bytes.len, as_mut_ptr(into), into.len, &n)
+    val code = fsys.temp_dir(as_ptr(prefix.path_bytes()), prefix.path_bytes().len, as_mut_ptr(into),
+                             into.len, &n)
 
     if code != 0 then return Err(from_status(code))
 
     // A root whose name is not UTF-8 makes a directory no `string` can name, so it is taken back
     // rather than left where nobody can be told to remove it.
-    answered_path(into[0..<n]) match
+    answered_path[P](into[0..<n]) match
         Ok(p) -> Ok(p)
         Err(e) ->
             _ = fsys.rmdir(as_ptr(into), n)
@@ -207,14 +222,14 @@ end make_temp_dir
  * A root that is not there answers `NotFound`, and one this process may not write in
  * `PermissionDenied`. A prefix holding a `/` or a NUL is refused as `temp_dir` refuses it.
  */
-temp_file(prefix: string = "") -> Result[(File, string), IoError]
-    if !one_name(prefix) then return Err(Other(invalid_argument))
+temp_file[P: PathLike = string](prefix: P = P.from_path_text("")) -> Result[(File, P), IoError]
+    if !one_name(prefix.path_bytes()) then return Err(Other(invalid_argument))
 
-    var into: []u8 = [0; path_bytes]
+    var into: []u8 = [0; path_room]
     var n: usize = 0
     var fd = 0
-    val code = fsys.temp_file(as_ptr(prefix.bytes), prefix.bytes.len, as_mut_ptr(into), into.len, &n,
-                              &fd)
+    val code = fsys.temp_file(as_ptr(prefix.path_bytes()), prefix.path_bytes().len, as_mut_ptr(into),
+                              into.len, &n, &fd)
 
     if code != 0 then return Err(from_status(code))
 
@@ -222,7 +237,7 @@ temp_file(prefix: string = "") -> Result[(File, string), IoError]
 
     // As in `make_temp_dir`: a name no `string` can hold is removed rather than left behind, and the
     // `File` closes as it goes.
-    answered_path(into[0..<n]) match
+    answered_path[P](into[0..<n]) match
         Ok(p) -> Ok((f, p))
         Err(e) ->
             _ = fsys.unlink(as_ptr(into), n)
@@ -236,13 +251,7 @@ private const invalid_argument: int = 22
  * reaches into some other directory, below the root or, with `..`, out of it; a NUL would end the
  * name early where C reads it, so a different name from the one asked for would be made.
  */
-private one_name(prefix: string) -> bool = !prefix.has_byte(u8('/')) && !prefix.has_byte(0)
-
-/** A path the platform wrote, read as text. */
-private answered_path(b: []u8) -> Result[string, IoError] =
-    from_utf8(b) match
-        Ok(s) -> Ok(s)
-        Err(e) -> Err(InvalidUtf8(e.offset))
+private one_name(prefix: []const u8) -> bool = !prefix.has_byte(u8('/')) && !prefix.has_byte(0)
 
 /** Every directory on the path made, from the topmost one that is missing down.
  *
@@ -259,8 +268,8 @@ private answered_path(b: []u8) -> Result[string, IoError] =
  * answers `ENOTDIR`. **A file standing at the leaf itself** (`make_dir_all("x")` with `x` a regular
  * file) reports `AlreadyExists`. Neither is silently accepted.
  */
-make_dir_all(path: string) -> Result[unit, IoError]
-    if path.len == 0 || is_dir(path) then return Ok(())
+make_dir_all[P: PathLike](path: P) -> Result[unit, IoError]
+    if path.path_bytes().len == 0 || is_dir(path) then return Ok(())
 
     make_dir(path) match
         Ok(_) -> Ok(())
@@ -297,11 +306,14 @@ end make_dir_all
  * follows links, so the test here is `link_metadata` -- the one reading in the module that describes
  * the path itself.
  *
+ * **Whatever the names inside are, they go**: the tree is walked as bytes even where the path given is a
+ * `string`, so a name that is not UTF-8 is removed like any other.
+ *
  * A path that is not there at all is success, except one holding a zero byte, which is `Other(22)`:
  * it names nothing the filesystem could lack. A caller tearing down after a failure should not have
  * to know how far the failure got.
  */
-remove_dir_all(path: string) -> Result[unit, IoError]
+remove_dir_all[P: PathLike](path: P) -> Result[unit, IoError]
     // A target that cannot read an entry without following it cannot say whether anything is there,
     // and that is reported rather than taken for "nothing to remove".
     val linked = link_metadata(path) match
@@ -310,7 +322,7 @@ remove_dir_all(path: string) -> Result[unit, IoError]
 
     if !exists(path) && !linked then return Ok(())
 
-    for item in walk(path).bottom_up()
+    for item in walk(path_copy(path)).bottom_up()
         val e = item?
 
         if e.is_dir() then remove_dir(e.path)? else remove_file(e.path)?
@@ -338,20 +350,25 @@ end remove_dir_all
  * `publish_dir` -- a copy built beside its destination rather than in `make_temp_dir`, since a rename
  * only moves a directory within one filesystem, and that rename is the only atomicity a filesystem has.
  *
- * The source may be a plain file, in which case this is `copy_file` with the mode carried.
+ * The source may be a plain file, in which case this is `copy_file` with the mode carried. As in
+ * `remove_dir_all`, the names inside need not be UTF-8, nor need what a link inside points at; each is
+ * reproduced byte for byte.
  */
-copy_dir_all(from: string, to: string) -> Result[unit, IoError]
-    for item in walk(from)
+copy_dir_all[P: PathLike, Q: PathLike](from: P, to: Q) -> Result[unit, IoError]
+    val source = path_copy(from)
+    val target = path_copy(to)
+
+    for item in walk(source)
         val e = item?
 
         // `e.path` is the root or was built from it by `join`, so the two always agree about
         // starting at the root and `relative_to` always answers. It is checked rather than assumed
         // because a walk that ever reported something else should say so rather than go on.
-        val rel = relative_to(e.path, from)
+        val rel = relative_to(e.path, source)
 
         if rel.is_none() then return Err(Other(22))
 
-        val dst = if e.depth == 0 then to else join(to, rel.unwrap())
+        val dst = if e.depth == 0 then target else join(target, rel.unwrap())
 
         if e.is_link()
             symlink(read_link(e.path)?, dst)?

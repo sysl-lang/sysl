@@ -1,0 +1,75 @@
+module sysl.path
+@tests
+
+// Paths given as their bytes. Every call answers the type it was given, and a byte that is not UTF-8 is
+// carried through untouched: `n(…)` here is a name holding 255, which no UTF-8 text does.
+
+/** `text` with every `?` made the byte 255. */
+private n(text: string) -> []u8
+    var b = path_copy(text)
+
+    for i in 0..<b.len do if b[i] == u8('?') then b[i] = 255
+
+    b
+
+private same(got: []const u8, want: string) = assert(got == n(want), "the bytes are not the ones wanted")
+
+@test("pby join, join_all and normalize keep bytes that are not UTF-8")
+pby_building()
+    same(join(n("a?"), n("?b")), "a?/?b")
+    same(join(n("a?/"), n("b")), "a?/b")
+    same(join(n("a?"), n("/?b")), "/?b")
+    same(join(n(""), n("?")), "?")
+    same(join_all([n("?"), n("b"), n("c?")]), "?/b/c?")
+    same(normalize(n("a?/./x/../b?//c")), "a?/b?/c")
+    same(normalize(n("")), ".")
+
+@test("pby parent, file_name, extension and stem cut the bytes they were given")
+pby_parts()
+    val p = n("/d?/f?.t?")
+
+    same(parent(p).unwrap(), "/d?")
+    same(file_name(p).unwrap(), "f?.t?")
+    same(extension(p).unwrap(), "t?")
+    same(stem(p).unwrap(), "f?")
+    assert(file_name(n("/")).is_none(), "the root has no file name")
+    assert(is_absolute(p), "a leading slash is absolute")
+    assert(is_relative(n("?")), "a name alone is relative")
+end pby_parts
+
+@test("pby components and relative_to answer bytes")
+pby_components()
+    val c = components(n("/a?//b"))
+
+    assert_eq(c.len, 2)
+    same(c[0], "a?")
+    same(c[1], "b")
+    same(relative_to(n("/r?/x/y?"), n("/r?")).unwrap(), "x/y?")
+    same(relative_to(n("/r?/x"), n("/r?/z")).unwrap(), "../x")
+
+@test("pby a read-only slice is a path too, and is answered as one")
+pby_const_slice()
+    val whole = n("a?/b")
+    val p: []const u8 = whole
+    val name: []const u8 = file_name(p).unwrap()
+
+    same(name, "b")
+    same(join(p, name), "a?/b/b")
+
+@test("pby a text pattern matches bytes, '?' standing for one byte and '*' for any run")
+pby_matches()
+    assert(matches("*.txt", n("a?.txt")), "* takes a byte that is not UTF-8")
+    assert(matches("a?c", n("a?c")), "? takes one byte that is not UTF-8")
+    assert(!matches("a?c", n("a??c")), "? takes one byte only")
+    assert(matches("**/x", n("d?/e/x")), "** crosses directories")
+    assert(matches(n("a?"), "ab"), "the pattern may be bytes and the path text")
+
+@test("pby a literal, an if and a named argument still give text")
+pby_text_is_unchanged()
+    val deep = true
+    val p = join("a", if deep then "b" else "c")
+
+    assert_eq(p, "a/b")
+    assert_eq(join(a = "x", b = "y"), "x/y")
+    assert_eq(join_all([]), "")
+    assert_eq(file_name("a/é").unwrap(), "é")

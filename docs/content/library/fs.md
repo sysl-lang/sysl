@@ -50,6 +50,40 @@ been written any other way. Keeping it apart from `File` is what lets the middle
 opening and reading in chunks needs only a buffer the caller brought, and works in a module that must
 not allocate.
 
+## A path is text, or it is bytes
+
+**Every call here that takes a path takes a `string`, a `[]u8` or a `[]const u8`.** Linux stores a name
+as bytes, any of them but `/` and zero, and a `string` is always UTF-8, so a program working in a
+directory it did not make can meet a file no `string` names. The three types are the ones with an
+`impl` of [`sysl.path.PathLike`](/library/path/#a-path-that-is-only-bytes), and a call that answers a
+path answers the type it was given: `entries` of a `string` is a list of `string`s, and `entries` of
+bytes a list of bytes.
+
+```sysl
+import sysl.fs.{entries, make_temp_dir, read_text, remove_dir_all, write_text}
+import sysl.path.join
+
+val dir = make_temp_dir("sysl-fs-doc-raw").unwrap().bytes
+
+write_text(join(dir, "naïve".bytes), "found").unwrap()
+
+for name in entries(dir).unwrap().view()
+    println(name.len, read_text(join(dir, name)).unwrap())
+
+remove_dir_all(dir).unwrap()
+```
+
+```output
+6 found
+```
+
+**A call that answers a path without being given one answers a `string` unless asked for bytes**, by
+name: `current_dir()` is text and `current_dir[[]u8]()` the exact bytes, and `home_dir`, `cache_dir`,
+`config_dir`, `data_dir`, `temp_root`, `temp_dir` and `temp_file` are the same. A path holding a zero
+byte is `Other(22)`, `EINVAL`, in either type: C would read it only as far as the zero.
+
+The signatures on this page write `path: P` for a path of any of the three.
+
 ## The whole-file tier
 
 ```sysl
@@ -255,7 +289,8 @@ current and a program could not extend — and the number is what a reader looks
 first is an operation this process may not perform at all, the second a file whose mode or owner refuses it.
 
 **`InvalidUtf8` is the one case no `errno` produces.** It is what `read_text`, `entries`, `read_link`,
-`canonicalize`, `current_dir`, `temp_dir` and `temp_file` answer when bytes that had to be text are not UTF-8,
+`canonicalize`, `current_dir`, `temp_dir` and `temp_file` answer when bytes that had to be text are not UTF-8
+— all but `read_text` answer the bytes themselves [when asked for them](#a-path-is-text-or-it-is-bytes) —
 and its `offset` is the byte at which the decode stopped. Its `code()` is `EILSEQ` (92 on macOS, 84 on
 Linux); two of them are equal when they stopped at the same byte, and one is never equal to an `Other`.
 
@@ -377,12 +412,12 @@ impl Fallible for File
 impl Reader for File
 impl Writer for File
 
-open(path: string) -> Result[File, IoError]          // an existing file, for reading
-create(path: string, mode: u32 = 0o666) -> Result[File, IoError] // makes one, or empties one that was there
-append(path: string, mode: u32 = 0o666) -> Result[File, IoError] // writes at the end
-open_update(path: string) -> Result[File, IoError]   // read and write; fails if it is not there
-create_update(path: string, mode: u32 = 0o666) -> Result[File, IoError] // read and write; empties what was there
-open_with(path: string, options: OpenOptions) -> Result[File, IoError] // exactly the options asked
+open(path: P) -> Result[File, IoError]               // an existing file, for reading
+create(path: P, mode: u32 = 0o666) -> Result[File, IoError] // makes one, or empties one that was there
+append(path: P, mode: u32 = 0o666) -> Result[File, IoError] // writes at the end
+open_update(path: P) -> Result[File, IoError]        // read and write; fails if it is not there
+create_update(path: P, mode: u32 = 0o666) -> Result[File, IoError] // read and write; empties what was there
+open_with(path: P, options: OpenOptions) -> Result[File, IoError] // exactly the options asked
 
 struct OpenOptions                                   // open_options() is the empty set
     read(self) -> OpenOptions
@@ -983,7 +1018,7 @@ struct Mapped
     @views(self)
     bytes(&self) -> []const u8
 
-map_file(path: string) -> Result[&Mapped, IoError]
+map_file(path: P) -> Result[&Mapped, IoError]
 ```
 
 **A mapping is a file's bytes made readable in place**: the operating system hands back an address
@@ -1098,7 +1133,7 @@ file mapping**, so the call succeeds and the pages stay. On a freestanding targe
 File.sync_data(*self) -> Result[unit, IoError]
 File.full_sync(*self) -> Result[unit, IoError]
 File.map_mut(*self, len: usize = usize::Max) -> Result[&MappedMut, IoError]
-open_uncached(path: string, create: bool = false) -> Result[File, IoError]
+open_uncached(path: P, create: bool = false) -> Result[File, IoError]
 
 struct MappedMut
     len(self) -> usize
@@ -1285,6 +1320,8 @@ standing above the leaf (`x/y` with `x` a file) is `NotADirectory`, and a file a
 that is not empty. A **symbolic link is unlinked rather than followed**, which is what keeps it from
 deleting something outside the tree it was pointed at, and a path that is not there at all is
 success — a caller tearing down after a failure should not have to know how far the failure got.
+**The names inside need not be UTF-8**, even where the path given is a `string`: the tree is walked as
+bytes, and `copy_dir_all` copies one the same way.
 
 **`remove_dir_all` needs one thing `make_dir_all` does not**: to know whether an entry is a symbolic
 link *without following it*, and the only reading that answers that is `link_metadata` — the `stat`
@@ -1674,15 +1711,15 @@ there is. Reach for this one whenever the answer decides access to something.
 ### Extended attributes
 
 ```sysl
-get_xattr(path: string, name: string) -> Result[[]u8, IoError]
-set_xattr(path: string, name: string, value: []const u8) -> Result[unit, IoError]
-remove_xattr(path: string, name: string) -> Result[unit, IoError]
-list_xattrs(path: string) -> Result[Buf[string], IoError]
+get_xattr(path: P, name: string) -> Result[[]u8, IoError]
+set_xattr(path: P, name: string, value: []const u8) -> Result[unit, IoError]
+remove_xattr(path: P, name: string) -> Result[unit, IoError]
+list_xattrs(path: P) -> Result[Buf[string], IoError]
 
-link_get_xattr(path: string, name: string) -> Result[[]u8, IoError]
-link_set_xattr(path: string, name: string, value: []const u8) -> Result[unit, IoError]
-link_remove_xattr(path: string, name: string) -> Result[unit, IoError]
-link_list_xattrs(path: string) -> Result[Buf[string], IoError]
+link_get_xattr(path: P, name: string) -> Result[[]u8, IoError]
+link_set_xattr(path: P, name: string, value: []const u8) -> Result[unit, IoError]
+link_remove_xattr(path: P, name: string) -> Result[unit, IoError]
+link_list_xattrs(path: P) -> Result[Buf[string], IoError]
 ```
 
 An extended attribute is a named value a filesystem keeps beside a file's contents: a download's
@@ -1815,7 +1852,7 @@ platform's `ENAMETOOLONG` as an `Other`. **A prefix holding a `/` or a NUL is re
 `Other(22)`, `EINVAL`, before anything is made: it would name something other than one entry of the
 root. A root whose name is not UTF-8 makes a path no `string` can
 hold: the two calls take back what they made and answer `InvalidUtf8`, and `temp_root` answers
-`/tmp` for it.
+`/tmp` for it. Asked for bytes — `temp_root[[]u8]()`, or a prefix that is bytes — all three use it.
 
 ### Where a directory *belongs*
 
@@ -1914,13 +1951,13 @@ asking what is *in* it, and a recursive walk that forgets the filter does not te
 is the filesystem's** — not sorted, and not stable between two listings of one directory. A program
 that wants an order applies one.
 
-**A name that is not UTF-8 makes the whole listing answer `InvalidUtf8`**, the offset counted within
+**Listing a `string`, a name that is not UTF-8 makes the whole call answer `InvalidUtf8`**, the offset counted within
 that name. POSIX names are bytes — Linux stores any of them, though macOS's APFS refuses to create one —
 so this is reachable rather than theoretical. The whole call fails rather than the name being skipped,
 because a listing with a name silently missing is a wrong answer that looks like a right one: a copy
-that leaves a file behind, a clean-up that leaves it in place. **`entry_bytes` is the listing for a
-directory whose names need not be text** — every name as the bytes the filesystem holds, the same
-`.`-and-`..` rule, never `InvalidUtf8`:
+that leaves a file behind, a clean-up that leaves it in place. **Listing bytes never answers it**, and
+`entry_bytes` answers bytes for a directory whose own path is a `string` — every name as the filesystem
+holds it, the same `.`-and-`..` rule:
 
 ```sysl
 import sysl.fs.{entry_bytes, make_temp_dir, remove_dir_all, write_text}

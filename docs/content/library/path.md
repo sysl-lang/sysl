@@ -27,6 +27,30 @@ Some(archive.tar) Some(gz)
 /home/me/notes.txt
 ```
 
+## A path that is only bytes
+
+**Every function here takes a `string`, a `[]u8` or a `[]const u8`, and answers the type it was given.**
+A name on Linux is any bytes but `/` and zero, so one listed as bytes by
+[`sysl.fs.entries`](/library/fs/#a-path-is-text-or-it-is-bytes) can be joined, taken apart and matched
+without ever being decoded:
+
+```sysl
+import sysl.path.{file_name, join, matches}
+
+val name: []u8 = [u8('a'), 255, u8('.'), u8('c')]
+val p = join("src".bytes, name)
+
+println(p.len, file_name(p).unwrap() == name, matches("**/*.c", p))
+```
+
+```output
+8 true true
+```
+
+The three types are the ones with an `impl` of the trait `PathLike`, and a function of your own that
+takes a path the same way is bounded by it: `size[P: PathLike](path: P)`. A pattern given to `matches`
+may be text while the path is bytes; `?` then stands for one byte.
+
 ## It is not part of `sysl.fs`, and the reason is the capability
 
 [`sysl.fs`](/library/fs/) requires `os`. Lexical path handling requires nothing — it touches no

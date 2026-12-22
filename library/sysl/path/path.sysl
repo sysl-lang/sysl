@@ -1,9 +1,9 @@
 module sysl.path
 
 import sysl.buf.{Buf, buf}
-import sysl.text.{Search, join as join_with, str_builder_with_capacity}
+import sysl.text.Search
 
-/** Path handling that is decided by the string alone.
+/** Path handling that is decided by the path's own bytes alone.
  *
  * **This module requires nothing, and that is the whole reason it is not part of `sysl.fs`.** A
  * requirement is module-wide, so one `getcwd` filed beside `join` would take path handling away from
@@ -29,18 +29,25 @@ import sysl.text.{Search, join as join_with, str_builder_with_capacity}
  *
  * One separator, `/`, and no drive letters. That is the whole of the platform question for every
  * target this compiler has, and stating it is cheaper than an abstraction over a Windows nobody here
- * can test. A path is a plain `string` rather than a type of its own, which is what `sysl.fs` takes
- * everywhere and what lets the whole of `sysl.text` apply to one for free.
+ * can test. A path is a plain `string` rather than a type of its own, which is what lets the whole of
+ * `sysl.text` apply to one for free.
+ *
+ * **A path that is not text is its bytes.** Every function here, as every call of `sysl.fs`, takes a
+ * `string`, a `[]u8` or a `[]const u8` and answers the type it was given; `PathLike` is the trait that
+ * says so, and why a file name may not be text at all.
  */
 
 /** The byte that separates one component from the next. */
 separator() -> u8 = u8('/')
 
 /** Whether the path starts at the root. */
-is_absolute(p: string) -> bool = p.len > 0 && p.bytes[0] == separator()
+is_absolute[P: PathLike](p: P) -> bool
+    val b = p.path_bytes()
+
+    b.len > 0 && b[0] == separator()
 
 /** Whether the path does not start at the root: the negation of `is_absolute`, so the empty path is relative. */
-is_relative(p: string) -> bool = !is_absolute(p)
+is_relative[P: PathLike](p: P) -> bool = !is_absolute(p)
 
 /** The pieces between the separators, with empty ones dropped.
  *
@@ -49,9 +56,9 @@ is_relative(p: string) -> bool = !is_absolute(p)
  * name. `.` and `..` are components like any other, since removing them is what `normalize` is for
  * and doing it silently here would leave no way to see a path as written.
  */
-components(p: string) -> []string
-    var out: Buf[string] = buf()
-    var b = p.bytes
+components[P: PathLike](p: P) -> []P
+    var out: Buf[P] = buf()
+    val b = p.path_bytes()
     var i: usize = 0
 
     while i < b.len
@@ -65,7 +72,7 @@ components(p: string) -> []string
         while i < b.len && b[i] != separator()
             i += 1
 
-        out.push(p[start..<i])
+        out.push(p.path_slice(start, i))
 
     out.into_view()
 end components
@@ -79,35 +86,38 @@ end components
  *
  * An empty piece on either side contributes nothing, and exactly one separator is written between
  * two non-empty ones however many the first one ended with.
+ *
+ * Both are the one type, so text is joined to a byte name as its bytes: `join(dir.bytes, name)`.
  */
-join(a: string, b: string) -> string
-    if b.len == 0 then return a
-    if a.len == 0 || is_absolute(b) then return b
+join[P: PathLike](a: P, b: P) -> P
+    if b.path_bytes().len == 0 then return a
+    if a.path_bytes().len == 0 || is_absolute(b) then return b
 
-    var end = a.len
-
-    while end > 0 && a.bytes[end - 1] == separator()
-        end -= 1
+    val end = unended(a.path_bytes())
 
     // The first path was nothing but separators, so it is the root and has no name to keep -- the
     // answer is the second path rooted, and taking the loop's `end` of zero as "nothing to join
     // onto" would quietly turn `join("/", "etc")` into a relative path.
-    if end == 0 then return "/" + b
+    if end == 0 then return P.path_concat([P.from_path_text("/"), b])
 
-    var out = str_builder_with_capacity(end + 1 + b.len)
-
-    out.push(a[0..<end])
-    out.push("/")
-    out.push(b)
-    out.finish()
+    P.path_concat([a.path_slice(0, end), P.from_path_text("/"), b])
 end join
+
+/** Where a path ends once the separators it ends with are left out. */
+private unended(b: []const u8) -> usize
+    var end = b.len
+
+    while end > 0 && b[end - 1] == separator()
+        end -= 1
+
+    end
 
 /** Every piece joined in turn, which is what building a path out of parts actually looks like:
  * `join_all([home, ".config", "thing"])`. An absolute piece discards everything before it, by
  * `join`'s rule applied at each step.
  */
-join_all(parts: []const string) -> string
-    var out = ""
+join_all[P: PathLike = string](parts: []const P) -> P
+    var out = P.from_path_text("")
 
     for p in parts
         out = join(out, p)
@@ -120,8 +130,8 @@ join_all(parts: []const string) -> string
  * path with one component has nothing either: `a` sits in a directory this module cannot name,
  * since naming it would mean asking where the program is.
  */
-parent(p: string) -> Option[string]
-    var b = p.bytes
+parent[P: PathLike](p: P) -> Option[P]
+    val b = p.path_bytes()
     var end = b.len
 
     while end > 0 && b[end - 1] == separator()
@@ -133,7 +143,7 @@ parent(p: string) -> Option[string]
     while end > 1 && b[end - 1] == separator()
         end -= 1
 
-    if end == 0 then None else Some(p[0..<end])
+    if end == 0 then None else Some(p.path_slice(0, end))
 end parent
 
 /** The last component, or nothing where the path names no file.
@@ -142,14 +152,17 @@ end parent
  * directory by where it is rather than by what it is called, so answering with the dots would hand
  * back something no caller can use as a name.
  */
-file_name(p: string) -> Option[string]
+file_name[P: PathLike](p: P) -> Option[P]
     val parts = components(p)
 
     if parts.len == 0 then return None
 
     val last = parts[parts.len - 1]
 
-    if last == "." || last == ".." then None else Some(last)
+    if is(last, ".") || is(last, "..") then None else Some(last)
+
+/** Whether a component is the one `text` spells. */
+private is[P: PathLike](c: P, text: string) -> bool = c.path_bytes() == text.bytes
 
 /** What follows the final dot in the file name, where there is one to follow.
  *
@@ -158,24 +171,25 @@ file_name(p: string) -> Option[string]
  * it. A name ending in a dot has an extension of nothing, which is the honest reading of a name that
  * says it is extended and then does not say with what.
  */
-extension(p: string) -> Option[string]
+extension[P: PathLike](p: P) -> Option[P]
     val name = file_name(p)?
+    val b = name.path_bytes()
 
-    name.bytes.last_index_of_byte(u8('.')) match
+    b.last_index_of_byte(u8('.')) match
         None -> None
         Some(0) -> None
-        Some(at) -> Some(name[at + 1..])
+        Some(at) -> Some(name.path_slice(at + 1, b.len))
 
 /** The file name with its extension and the dot before it taken off. `/a/b.tar.gz` has `b.tar`,
  * since the extension is what follows the *final* dot.
  */
-stem(p: string) -> Option[string]
+stem[P: PathLike](p: P) -> Option[P]
     val name = file_name(p)?
 
-    name.bytes.last_index_of_byte(u8('.')) match
+    name.path_bytes().last_index_of_byte(u8('.')) match
         None -> Some(name)
         Some(0) -> Some(name)
-        Some(at) -> Some(name[0..<at])
+        Some(at) -> Some(name.path_slice(0, at))
 
 /** `.` and `..` resolved by string surgery, with no disk touched. **Read the warning at the head of
  * this module before using it to decide access to anything.**
@@ -188,26 +202,43 @@ stem(p: string) -> Option[string]
  * relative one that cancels down to nothing is `.` -- there is no such path as the empty one, and
  * answering with it would hand back something no other function here accepts.
  */
-normalize(p: string) -> string
+normalize[P: PathLike](p: P) -> P
     val rooted = is_absolute(p)
-    var out: Buf[string] = buf()
+    var out: Buf[P] = buf()
 
     for c in components(p)
-        if c == "." then continue
+        if is(c, ".") then continue
 
-        if c != ".."
+        if !is(c, "..")
             out.push(c)
             continue
 
-        if out.len() > 0 && out[out.len() - 1] != ".."
+        if out.len() > 0 && !is(out[out.len() - 1], "..")
             out.truncate(out.len() - 1)
         else if !rooted
-            out.push("..")
+            out.push(c)
 
-    val body = join_with(out.view(), "/")
+    if out.len() == 0 then return P.from_path_text(if rooted then "/" else ".")
 
-    if rooted then "/" + body else if body.len == 0 then "." else body
+    separated(out.view(), if rooted then "/" else "", "")
 end normalize
+
+/** The parts with one separator between each and the next, `before` in front and `after` behind. */
+private[sysl] separated[P: PathLike](parts: []const P, before: string, after: string) -> P
+    var pieces: Buf[P] = buf()
+    val slash = P.from_path_text("/")
+
+    if before.len > 0 then pieces.push(P.from_path_text(before))
+
+    for i in 0..<parts.len
+        if i > 0 then pieces.push(slash)
+
+        pieces.push(parts[i])
+
+    if after.len > 0 then pieces.push(P.from_path_text(after))
+
+    P.path_concat(pieces.view())
+end separated
 
 /** One path expressed against another, or nothing where it cannot be.
  *
@@ -215,32 +246,32 @@ end normalize
  * two do not agree about starting at the root -- an absolute path has no expression against a
  * relative one without knowing where the program is, which is a question for `sysl.fs` -- and when
  * the base climbs above what is written, since a `..` in the base names a directory whose name is
- * not in the string.
+ * not in the path.
  *
  * A path expressed against itself is `.`, which is `normalize`'s answer for a path that cancels to
  * nothing and is what every caller then joins onto.
  */
-relative_to(p: string, base: string) -> Option[string]
+relative_to[P: PathLike](p: P, base: P) -> Option[P]
     if is_absolute(p) != is_absolute(base) then return None
 
     val here = components(normalize(p))
     val from = components(normalize(base))
 
     for c in from
-        if c == ".." then return None
+        if is(c, "..") then return None
 
     var same: usize = 0
 
-    while same < here.len && same < from.len && here[same] == from[same]
+    while same < here.len && same < from.len && here[same].path_bytes() == from[same].path_bytes()
         same += 1
 
-    var out: Buf[string] = buf()
+    var out: Buf[P] = buf()
 
     for i in same..<from.len
-        out.push("..")
+        out.push(P.from_path_text(".."))
 
     for i in same..<here.len
         out.push(here[i])
 
-    if out.len() == 0 then Some(".") else Some(join_with(out.view(), "/"))
+    Some(if out.len() == 0 then P.from_path_text(".") else separated(out.view(), "", ""))
 end relative_to

@@ -3,11 +3,12 @@ module sysl.process
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{File, IoError, NotOpen, create, from_status, read_bytes, remove_file}
+import sysl.path.{PathLike, path_copy}
 import sysl.sys.UNSUPPORTED
 import sysl.process.sys as psys
 import sysl.process.sys.Text
 import sysl.slices.{as_ptr, as_mut_ptr}
-import sysl.text.{from_utf8, from_utf8_lossy}
+import sysl.text.from_utf8_lossy
 import sysl.time.{Duration, micros}
 import sysl.fs.{adopted, open}
 
@@ -201,6 +202,9 @@ struct Output
  * **A `ToFile` or `FromFile` file stays open and stays the caller's to close**, the child having a copy
  * of its own by the time the call returns; a file this module opened for a path is closed again. Both
  * output streams may be pointed at one file, and then they share it as a shell's `>f 2>&1` does.
+ *
+ * `ToPath` and `FromPath` take a path that is text; one that is only bytes is opened first, as
+ * `ToFile(create(path)?)` or `FromFile(open(path)?)`.
  */
 enum Stdio
     Inherit
@@ -235,14 +239,14 @@ private failure(answer: i64) -> IoError = from_status(int(answer))
  * own -- or failed to, in which case it has already been reaped. The descriptors are the caller's,
  * and the child has its own copies of them by then too.
  */
-private begun(program: string, args: []const string, env: []const Var, inherit_env: bool,
-              dir: string, in_fd: int, out_fd: int, err_fd: int, pgid: i64,
+private begun(program: []u8, args: []const string, env: []const Var, inherit_env: bool,
+              dir: []u8, in_fd: int, out_fd: int, err_fd: int, pgid: i64,
               foreground: bool) -> Result[(i32, i64), IoError]
     // The bytes of every argument and every `NAME=VALUE` are held here until the call is over, so no
     // text lent below outlives what it points into.
     var args_held: Buf[[]const u8] = buf()
 
-    args_held.push(program.bytes)
+    args_held.push(program)
 
     for a in args do args_held.push(a.bytes)
 
@@ -254,9 +258,9 @@ private begun(program: string, args: []const string, env: []const Var, inherit_e
     val envp = lent(env_held)
 
     var at: i64 = 0
-    val pid = psys.spawn(as_ptr(program.bytes), program.bytes.len, as_ptr(argv.view()), argv.len(),
+    val pid = psys.spawn(as_ptr(program), program.len, as_ptr(argv.view()), argv.len(),
                          as_ptr(envp.view()), envp.len(), if inherit_env then 1 else 0,
-                         as_ptr(dir.bytes), dir.bytes.len, in_fd, out_fd, err_fd, &at, pgid,
+                         as_ptr(dir), dir.len, in_fd, out_fd, err_fd, &at, pgid,
                          if foreground then 1 else 0)
 
     if pid < 0 then return Err(failure(pid))
@@ -418,8 +422,8 @@ private opened(s: Stdio, input: bool, made: *Buf[File]) -> Result[int, IoError]
 end opened
 
 /** `begun`, with the child's three streams where `stdin`, `stdout` and `stderr` say. */
-private placed(program: string, args: []const string, env: []const Var, inherit_env: bool,
-               dir: string, stdin: Stdio, stdout: Stdio, stderr: Stdio, pgid: i64, foreground: bool,
+private placed(program: []u8, args: []const string, env: []const Var, inherit_env: bool,
+               dir: []u8, stdin: Stdio, stdout: Stdio, stderr: Stdio, pgid: i64, foreground: bool,
                made: *Buf[File]) -> Result[(i32, i64), IoError]
     val in_fd = opened(stdin, true, made)?
     val out_fd = opened(stdout, false, made)?
@@ -429,10 +433,11 @@ private placed(program: string, args: []const string, env: []const Var, inherit_
 end placed
 
 /** `placed`, and every file it opened closed again whatever became of the child: the child holds its
- * own copy by then, and one that never started needs none.
+ * own copy by then, and one that never started needs none. The program and the directory are copies of
+ * the caller's paths, whichever type they were given in.
  */
-private begun_to(program: string, args: []const string, env: []const Var, inherit_env: bool,
-                 dir: string, stdin: Stdio, stdout: Stdio, stderr: Stdio, pgid: i64,
+private begun_to(program: []u8, args: []const string, env: []const Var, inherit_env: bool,
+                 dir: []u8, stdin: Stdio, stdout: Stdio, stderr: Stdio, pgid: i64,
                  foreground: bool) -> Result[(i32, i64), IoError]
     var made: Buf[File] = buf()
     val began = placed(program, args, env, inherit_env, dir, stdin, stdout, stderr, pgid, foreground,
@@ -453,7 +458,8 @@ end begun_to
  * install or anything else whose output a person is watching go by.
  *
  * `dir` is where the child starts, and an empty one means wherever this program is. The child's
- * directory is its own -- this program does not move.
+ * directory is its own -- this program does not move. `program` and `dir` are each a `string` or a
+ * path's bytes, as every path `sysl.fs` takes is.
  *
  * `timeout` is how many milliseconds the child may take, and zero -- the default -- means it may
  * take as long as it likes. A child that outstays it is asked to stop and then made to, and the
@@ -484,10 +490,10 @@ end begun_to
  * same reason and with `TimedOut`: this call did what it was asked, and what happened is about the
  * child.
  */
-run(program: string, args: []const string = [], dir: string = "",
-    env: []const Var = [], timeout: int = 0, inherit_env: bool = true, stdout: Stdio = Inherit,
-    stderr: Stdio = Inherit, stdin: Stdio = Inherit, group: Group = Inherit,
-    foreground: bool = false) -> Result[Status, IoError] =
+run[P: PathLike, D: PathLike = string](program: P, args: []const string = [],
+    dir: D = D.from_path_text(""), env: []const Var = [], timeout: int = 0,
+    inherit_env: bool = true, stdout: Stdio = Inherit, stderr: Stdio = Inherit,
+    stdin: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[Status, IoError] =
     spawn(program, args, dir, env, timeout, inherit_env, stdin, stdout, stderr, group,
           foreground)?.wait()
 
@@ -523,9 +529,9 @@ run(program: string, args: []const string = [], dir: string = "",
  * It is `start` followed at once by `wait`, and is written as exactly that, so the two can never
  * come to answer differently.
  */
-capture(program: string, args: []const string = [], dir: string = "", env: []const Var = [],
-        stderr: bool = false, timeout: int = 0, inherit_env: bool = true,
-        stdin: Stdio = Inherit, group: Group = Inherit,
+capture[P: PathLike, D: PathLike = string](program: P, args: []const string = [],
+        dir: D = D.from_path_text(""), env: []const Var = [], stderr: bool = false,
+        timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, group: Group = Inherit,
         foreground: bool = false) -> Result[Output, IoError]
     val child = start(program, args, dir, env, stderr, timeout, inherit_env, stdin, group,
                       foreground)?
@@ -540,11 +546,11 @@ end capture
  * that cannot be read answers its own error -- **never an empty output**, which would say the child
  * wrote nothing when nobody knows what it wrote.
  */
-private[process] collected(status: Result[Status, IoError], out_path: string,
-                           err_path: string) -> Result[Output, IoError]
+private[process] collected[P: PathLike](status: Result[Status, IoError], out_path: P,
+                                        err_path: P) -> Result[Output, IoError]
     val s = status?
     val bytes = read_bytes(out_path)?
-    val err_bytes: Option[[]u8] = if err_path.len == 0 then None else Some(read_bytes(err_path)?)
+    val err_bytes: Option[[]u8] = if err_path.path_bytes().len == 0 then None else Some(read_bytes(err_path)?)
     val err = err_bytes match
         Some(b) -> Some(from_utf8_lossy(b))
         None -> None
@@ -575,8 +581,8 @@ struct Child
     private[process] id: i32
     private began: i64
     private timeout: int
-    private out_path: string
-    private err_path: string
+    private out_path: []u8
+    private err_path: []u8
     private answer: Option[Result[Output, IoError]]
     private pgid: i64
 
@@ -683,13 +689,15 @@ impl Drop for Child
  * `timeout` bounds the child's whole life from this call, but it is kept by `wait`: a child is only
  * stopped for outstaying it while somebody is waiting for it, or when its `Child` is dropped.
  */
-start(program: string, args: []const string = [], dir: string = "", env: []const Var = [],
+start[P: PathLike, D: PathLike = string](program: P, args: []const string = [],
+      dir: D = D.from_path_text(""), env: []const Var = [],
       stderr: bool = false, timeout: int = 0, inherit_env: bool = true,
       stdin: Stdio = Inherit, group: Group = Inherit,
       foreground: bool = false) -> Result[&Child, IoError]
     val pgid = group_request(group, foreground)?
     val out_path = temp_path()?
-    val err_path = if stderr then temp_path() else Ok("")
+    val none: []u8 = []
+    val err_path = if stderr then temp_path() else Ok(none)
 
     if err_path.is_err()
         _ = remove_file(out_path)
@@ -697,10 +705,8 @@ start(program: string, args: []const string = [], dir: string = "", env: []const
 
     val e = err_path.unwrap()
 
-    val err_to = if stderr then Stdio.ToPath(e) else Stdio.Inherit
-
-    begun_to(program, args, env, inherit_env, dir, stdin, Stdio.ToPath(out_path), err_to, pgid,
-             foreground) match
+    begun_into(path_copy(program), args, env, inherit_env, path_copy(dir), stdin, out_path, e, pgid,
+               foreground) match
         Ok((pid, at)) -> Ok(Child(pid, at, timeout, out_path, e, None, pgid))
         Err(x) ->
             _ = remove_file(out_path)
@@ -709,6 +715,19 @@ start(program: string, args: []const string = [], dir: string = "", env: []const
 
             Err(x)
 end start
+
+/** `begun_to` with the output streams going to the files at `out_path` and `err_path`, the second only
+ * where it is not empty. The files are opened here rather than named to `begun_to`, since a temporary
+ * directory's path need not be text, and each closes as its last copy goes, when this returns.
+ */
+private begun_into(program: []u8, args: []const string, env: []const Var, inherit_env: bool,
+                   dir: []u8, stdin: Stdio, out_path: []u8, err_path: []u8, pgid: i64,
+                   foreground: bool) -> Result[(i32, i64), IoError]
+    val out = Stdio.ToFile(create(out_path)?)
+    val err = if err_path.len > 0 then Stdio.ToFile(create(err_path)?) else Stdio.Inherit
+
+    begun_to(program, args, env, inherit_env, dir, stdin, out, err, pgid, foreground)
+end begun_into
 
 /** A pipe: the end its bytes are read from, then the end they are written into.
  *
@@ -950,13 +969,13 @@ end try_wait_pid
  * there, a stream handed the wrong direction refused before anything starts (`Stdio`), a terminal
  * there is none of -- and a program that ran and failed is a `Status` at the wait.
  */
-spawn(program: string, args: []const string = [], dir: string = "", env: []const Var = [],
-      timeout: int = 0, inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit,
-      stderr: Stdio = Inherit, group: Group = Inherit,
-      foreground: bool = false) -> Result[&Spawned, IoError]
+spawn[P: PathLike, D: PathLike = string](program: P, args: []const string = [],
+      dir: D = D.from_path_text(""), env: []const Var = [], timeout: int = 0,
+      inherit_env: bool = true, stdin: Stdio = Inherit, stdout: Stdio = Inherit,
+      stderr: Stdio = Inherit, group: Group = Inherit, foreground: bool = false) -> Result[&Spawned, IoError]
     val pgid = group_request(group, foreground)?
-    val (pid, at) = begun_to(program, args, env, inherit_env, dir, stdin, stdout, stderr, pgid,
-                             foreground)?
+    val (pid, at) = begun_to(path_copy(program), args, env, inherit_env, path_copy(dir), stdin, stdout,
+                             stderr, pgid, foreground)?
 
     Ok(Spawned(pid, at, timeout, None, pgid, false, None))
 end spawn
@@ -1036,16 +1055,10 @@ end fork
 exit_now(code: int) -> never = psys.exit_now(code)
 
 /** A file nothing else holds, made empty, for a child to write one of its streams into. */
-private temp_path() -> Result[string, IoError]
+private temp_path() -> Result[[]u8, IoError]
     var raw: []u8 = [0; 512]
 
     val made = psys.temp_path(as_mut_ptr(raw), raw.len)
 
-    if made < 0 then return Err(failure(i64(made)))
-
-    // The path came from `TMPDIR` and a template of this module's own, so a `TMPDIR` that is not
-    // valid UTF-8 is the only way this can fail -- and `InvalidUtf8` is the case that says so.
-    from_utf8(raw[0..<usize(made)]) match
-        Ok(p) -> Ok(p)
-        Err(e) -> Err(IoError.InvalidUtf8(e.offset))
+    if made < 0 then Err(failure(i64(made))) else Ok(raw[0..<usize(made)])
 end temp_path

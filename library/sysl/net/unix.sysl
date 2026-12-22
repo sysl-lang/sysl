@@ -3,6 +3,7 @@ module sysl.net
 
 import sysl.fs.{IoError, from_status}
 import sysl.net.sys as nsys
+import sysl.path.{PathLike, path_shown}
 import sysl.slices.as_ptr
 
 // Unix domain sockets: a stream between two processes on one machine, addressed by a path in the
@@ -20,16 +21,19 @@ import sysl.slices.as_ptr
  * The socket file it names is made by `unix_listen` and **is not removed by anything here** --
  * `sysl.fs.remove_file` is the call, before listening again at the same path and after the listener
  * is closed. Who may connect is the file's permission bits, which `sysl.fs.set_permissions` sets.
+ *
+ * `UnixAddress` written alone is one made from a `string`; one made from a path's bytes is a
+ * `UnixAddress[[]u8]`.
  */
-struct UnixAddress derives Eq, Hash
-    private at: string
+struct UnixAddress[P: PathLike = string] derives Eq, Hash
+    private at: P
 
     /** The path, exactly as it was given. */
-    path(self) -> string = self.at
+    path(self) -> P = self.at
 
-/** So that printing one prints the path. */
-impl Display for UnixAddress
-    display(self, out: *Writer, fmt: FormatSpec) = display_str(self.at, out, fmt)
+/** So that printing one prints the path, bytes that are not UTF-8 shown as `from_utf8_lossy` shows them. */
+impl[P: PathLike] Display for UnixAddress[P]
+    display(self, out: *Writer, fmt: FormatSpec) = display_str(path_shown(self.at), out, fmt)
 
 /** The Unix domain address at `path`, absolute or relative to the working directory.
  *
@@ -38,11 +42,13 @@ impl Display for UnixAddress
  * terminator) is `ENAMETOOLONG`'s code, and an empty one or one holding a zero byte is `EINVAL`'s.
  * Linux's abstract namespace, a path starting with a zero byte, is not offered.
  */
-unix(path: string) -> Result[UnixAddress, IoError]
-    if path.bytes.len > max_unix_path then return Err(from_status(-name_too_long_code()))
-    if path.bytes.len == 0 then return Err(from_status(-22))
+unix[P: PathLike](path: P) -> Result[UnixAddress[P], IoError]
+    val bytes = path.path_bytes()
 
-    for b in path.bytes do if b == 0 then return Err(from_status(-22))
+    if bytes.len > max_unix_path then return Err(from_status(-name_too_long_code()))
+    if bytes.len == 0 then return Err(from_status(-22))
+
+    for b in bytes do if b == 0 then return Err(from_status(-22))
 
     Ok(UnixAddress(path))
 end unix
@@ -112,12 +118,12 @@ impl Display for UnixListener
  * under Linux -- rather than replaced, because what is there may be another program's live socket or
  * not a socket at all. A server that owns its path removes it first with `sysl.fs.remove_file`.
  */
-unix_listen(at: UnixAddress, backlog: int = 128) -> Result[UnixListener, IoError]
+unix_listen[P: PathLike](at: UnixAddress[P], backlog: int = 128) -> Result[UnixListener, IoError]
     val s = nsys.socket(nsys.unix_domain, nsys.stream)
 
     if s < 0 then return Err(failure(s))
 
-    val bound = nsys.bind_path(s, as_ptr(at.at.bytes), at.at.bytes.len)
+    val bound = nsys.bind_path(s, as_ptr(at.at.path_bytes()), at.at.path_bytes().len)
     val answer = if bound < 0 then bound else nsys.listen(s, backlog)
 
     if answer < 0
@@ -131,12 +137,12 @@ end unix_listen
  * there is no file, and refused (`ECONNREFUSED`) when the file is a socket nobody is listening on.
  */
 @blocks
-unix_connect(to: UnixAddress) -> Result[Socket, IoError]
+unix_connect[P: PathLike](to: UnixAddress[P]) -> Result[Socket, IoError]
     val s = nsys.socket(nsys.unix_domain, nsys.stream)
 
     if s < 0 then return Err(failure(s))
 
-    val answer = nsys.connect_path(s, as_ptr(to.at.bytes), to.at.bytes.len)
+    val answer = nsys.connect_path(s, as_ptr(to.at.path_bytes()), to.at.path_bytes().len)
 
     if answer < 0
         val _ = nsys.close(s)

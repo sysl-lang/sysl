@@ -1,6 +1,7 @@
 module sysl.fs
 @requires(os)
 
+import sysl.path.PathLike
 import sysl.sync.Atomic
 import sysl.time.now
 #if posix
@@ -44,7 +45,10 @@ private var publish_minted: Atomic[usize] = Atomic(0)
  * suffix, so it is in the target's directory and on the target's filesystem, and a directory listing
  * says which entry it was going to become.
  */
-pending_name(target: string) -> string = s"$target.pending-${pending_token()}-${publish_minted.add(1) + 1}"
+pending_name[P: PathLike](target: P) -> P = P.path_concat([target, P.from_path_text(pending_suffix())])
+
+/** What the next pending name puts after its target. */
+private pending_suffix() -> string = s".pending-${pending_token()}-${publish_minted.add(1) + 1}"
 
 /** Moves a finished file from `pending` onto `target`, replacing whatever was there.
  *
@@ -53,7 +57,7 @@ pending_name(target: string) -> string = s"$target.pending-${pending_token()}-${
  * the removal could overwrite it. The permission bits travel with the rename, so a binary linked under
  * the pending name is still one when it arrives.
  */
-publish_file(pending: string, target: string) -> Result[unit, IoError] = rename(pending, target) match
+publish_file[P: PathLike, Q: PathLike](pending: P, target: Q) -> Result[unit, IoError] = rename(pending, target) match
     Ok(_) -> Ok(())
     Err(e) ->
         remove_file(pending).unwrap_or(())
@@ -73,7 +77,7 @@ publish_file(pending: string, target: string) -> Result[unit, IoError] = rename(
  * Clearing away the losing copy is `remove_dir_all`, which walks a tree over the hooks, so this exists
  * wherever `sysl.fs` does.
  */
-publish_dir(pending: string, target: string) -> Result[unit, IoError] = rename(pending, target) match
+publish_dir[P: PathLike, Q: PathLike](pending: P, target: Q) -> Result[unit, IoError] = rename(pending, target) match
     Ok(_) -> Ok(())
     Err(e) ->
         remove_dir_all(pending).unwrap_or(())
@@ -92,7 +96,7 @@ publish_dir(pending: string, target: string) -> Result[unit, IoError] = rename(p
  * already at `path` does not keep its mode**: it is replaced by a new file, which has the mode asked
  * for here.
  */
-write_bytes_atomic(path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
+write_bytes_atomic[P: PathLike](path: P, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError]
     val pending = pending_name(path)
 
     write_bytes(pending, bytes, mode) match
@@ -103,7 +107,7 @@ write_bytes_atomic(path: string, bytes: []const u8, mode: u32 = file_mode) -> Re
 end write_bytes_atomic
 
 /** `write_bytes_atomic` for text, with the same `mode`. */
-write_text_atomic(path: string, text: string, mode: u32 = file_mode) -> Result[unit, IoError] =
+write_text_atomic[P: PathLike](path: P, text: string, mode: u32 = file_mode) -> Result[unit, IoError] =
     write_bytes_atomic(path, text.bytes, mode)
 
 /** This process's token, drawn the first time it is asked for.

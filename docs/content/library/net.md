@@ -494,7 +494,9 @@ A Unix domain socket is a stream between two processes on one machine, addressed
 filesystem. **`unix(path)` is the address, `unix_listen` makes the socket file and listens on it, and
 `unix_connect` answers a `Socket`** — the type a TCP connection is — so the connection is read and
 written exactly as a TCP one is. `UnixListener.accept` answers the connection alone: a Unix client is
-ordinarily unnamed, so there is no peer address worth handing back.
+ordinarily unnamed, so there is no peer address worth handing back. The path may be a `string` or
+[a path's bytes](/library/fs/#a-path-is-text-or-it-is-bytes), and the address made from bytes is a
+`UnixAddress[[]u8]`.
 
 ```sysl
 import sysl.fs.{make_temp_dir, metadata, remove_dir_all, remove_file, set_permissions}

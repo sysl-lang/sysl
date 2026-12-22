@@ -3,8 +3,9 @@ module sysl.fs
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.sys as fsys
+import sysl.path.{PathLike, separated}
 import sysl.slices.as_ptr
-import sysl.text.{from_utf8, join as join_with}
+import sysl.text.from_utf8
 
 // A directory held open, and the files beneath it reached through it and through nothing else.
 //
@@ -72,18 +73,18 @@ struct Dir
      * `create_update` take the `mode` a new file is born with, exactly as their namesakes do: `0o666`
      * by default, narrowed by the umask, and a file already there keeps its own.
      */
-    open(self, path: string) -> Result[File, IoError] = self.opened(path, fsys.open_read)
+    open[P: PathLike](self, path: P) -> Result[File, IoError] = self.opened(path, fsys.open_read)
 
-    create(self, path: string, mode: u32 = file_mode) -> Result[File, IoError] =
+    create[P: PathLike](self, path: P, mode: u32 = file_mode) -> Result[File, IoError] =
         self.opened(path, fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
 
-    append(self, path: string, mode: u32 = file_mode) -> Result[File, IoError] =
+    append[P: PathLike](self, path: P, mode: u32 = file_mode) -> Result[File, IoError] =
         self.opened(path, fsys.open_write | fsys.open_create | fsys.open_append, mode)
 
-    open_update(self, path: string) -> Result[File, IoError] =
+    open_update[P: PathLike](self, path: P) -> Result[File, IoError] =
         self.opened(path, fsys.open_read | fsys.open_write)
 
-    create_update(self, path: string, mode: u32 = file_mode) -> Result[File, IoError] =
+    create_update[P: PathLike](self, path: P, mode: u32 = file_mode) -> Result[File, IoError] =
         self.opened(path, fsys.open_read | fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
 
     /** A file opened with exactly the options in `options`, as `sysl.fs.open_with` opens one and with
@@ -96,7 +97,7 @@ struct Dir
      * the last component is refused even by `create_new`, which never follows one: its answer there is
      * `AlreadyExists` on Linux and macOS alike, as it is for `sysl.fs.open_with`.
      */
-    open_with(self, path: string, options: OpenOptions) -> Result[File, IoError]
+    open_with[P: PathLike](self, path: P, options: OpenOptions) -> Result[File, IoError]
         val flags = options.flags
 
         if flags & fsys.open_truncate != 0 && flags & fsys.open_write == 0 then return Err(Other(22))
@@ -109,9 +110,9 @@ struct Dir
      * beneath this directory and refused exactly as `open` and `create` refuse it. `write_bytes` and
      * `write_text` take the `mode` a new file is born with, as `sysl.fs.write_bytes` does.
      */
-    read_bytes(self, path: string) -> Result[[]u8, IoError] = read_all(self.open(path)?)
+    read_bytes[P: PathLike](self, path: P) -> Result[[]u8, IoError] = read_all(self.open(path)?)
 
-    read_text(self, path: string) -> Result[string, IoError]
+    read_text[P: PathLike](self, path: P) -> Result[string, IoError]
         var b = self.read_bytes(path)?
 
         from_utf8(b) match
@@ -119,20 +120,20 @@ struct Dir
             Err(e) -> Err(InvalidUtf8(e.offset))
     end read_text
 
-    write_bytes(self, path: string, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError] =
+    write_bytes[P: PathLike](self, path: P, bytes: []const u8, mode: u32 = file_mode) -> Result[unit, IoError] =
         put(self.create(path, mode)?, bytes)
 
-    write_text(self, path: string, text: string, mode: u32 = file_mode) -> Result[unit, IoError] =
+    write_text[P: PathLike](self, path: P, text: string, mode: u32 = file_mode) -> Result[unit, IoError] =
         self.write_bytes(path, text.bytes, mode)
 
     /** What is at `path`, described as `sysl.fs.link_metadata` describes it: a link as the last
      * component is reported as a link (`is_link()`), never followed. A link above it is refused.
      */
-    link_metadata(self, path: string) -> Result[Meta, IoError]
+    link_metadata[P: PathLike](self, path: P) -> Result[Meta, IoError]
         val p = confined(path)?
 
         var st = fsys.unread()
-        val code = fsys.stat_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, &st)
+        val code = fsys.stat_beneath(self.handle, as_ptr(p.path_bytes()), p.path_bytes().len, &st)
 
         if code != 0 then return Err(refusal(code))
 
@@ -140,42 +141,44 @@ struct Dir
     end link_metadata
 
     /** Whether anything is at `path`, a link included. A path the directory refuses is not there. */
-    exists(self, path: string) -> bool = self.link_metadata(path).is_ok()
+    exists[P: PathLike](self, path: P) -> bool = self.link_metadata(path).is_ok()
 
     /** Removes the file at `path`. A link there is the link removed, never what it names. */
-    remove_file(self, path: string) -> Result[unit, IoError]
+    remove_file[P: PathLike](self, path: P) -> Result[unit, IoError]
         val p = named(path)?
 
-        refused(fsys.unlink_beneath(self.handle, as_ptr(p.bytes), p.bytes.len))
+        refused(fsys.unlink_beneath(self.handle, as_ptr(p.path_bytes()), p.path_bytes().len))
 
     /** Makes one directory at `path`, as `sysl.fs.make_dir` does: the parent has to be there already,
      * and it is born with `0o777` narrowed by the umask. A link as the last component is something
      * already there (`AlreadyExists`), never followed; the directory itself is `AlreadyExists` too.
      */
-    make_dir(self, path: string) -> Result[unit, IoError]
+    make_dir[P: PathLike](self, path: P) -> Result[unit, IoError]
         val p = confined(path)?
 
-        refused(fsys.mkdir_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, dir_mode))
+        refused(fsys.mkdir_beneath(self.handle, as_ptr(p.path_bytes()), p.path_bytes().len, dir_mode))
 
     /** Removes the directory at `path`, which has to be empty, as `sysl.fs.remove_dir` does:
      * `DirectoryNotEmpty` where it is not, `NotADirectory` for a file or a link there -- a link is
      * never followed.
      */
-    remove_dir(self, path: string) -> Result[unit, IoError]
+    remove_dir[P: PathLike](self, path: P) -> Result[unit, IoError]
         val p = named(path)?
 
-        refused(fsys.rmdir_beneath(self.handle, as_ptr(p.bytes), p.bytes.len))
+        refused(fsys.rmdir_beneath(self.handle, as_ptr(p.path_bytes()), p.path_bytes().len))
 
     /** Moves `from` to `to`, **both beneath this directory**, replacing whatever was at `to`, as
      * `sysl.fs.rename` does. Each path is refused exactly as `open` refuses one, so nothing moves into
      * or out of the directory and no link above either last component is passed through. A link as
      * either last component is the link itself, moved or replaced, never what it names.
      */
-    rename(self, from: string, to: string) -> Result[unit, IoError]
+    rename[P: PathLike, Q: PathLike](self, from: P, to: Q) -> Result[unit, IoError]
         val a = named(from)?
         val b = named(to)?
 
-        refused(fsys.rename_beneath(self.handle, as_ptr(a.bytes), a.bytes.len, as_ptr(b.bytes), b.bytes.len))
+        refused(fsys.rename_beneath(self.handle, as_ptr(a.path_bytes()), a.path_bytes().len,
+            as_ptr(b.path_bytes()), b.path_bytes().len))
+    end rename
 
     /** `rename` **only where nothing is at `to`**, as `sysl.fs.rename_no_replace` does it: the check
      * and the move one operation in the kernel (`renameatx_np` with `RENAME_EXCL` on macOS, `renameat2`
@@ -183,19 +186,19 @@ struct Dir
      * where anything is there -- a link, even a dangling one, and the file being moved itself -- with
      * both left untouched, and "not supported on this target" where neither call exists.
      */
-    rename_no_replace(self, from: string, to: string) -> Result[unit, IoError]
+    rename_no_replace[P: PathLike, Q: PathLike](self, from: P, to: Q) -> Result[unit, IoError]
         val a = named(from)?
         val b = named(to)?
 
-        refused(fsys.rename_no_replace_beneath(self.handle, as_ptr(a.bytes), a.bytes.len, as_ptr(b.bytes),
-            b.bytes.len))
+        refused(fsys.rename_no_replace_beneath(self.handle, as_ptr(a.path_bytes()), a.path_bytes().len,
+            as_ptr(b.path_bytes()), b.path_bytes().len))
     end rename_no_replace
 
-    private opened(self, path: string, flags: u32, mode: u32 = file_mode) -> Result[File, IoError]
+    private opened[P: PathLike](self, path: P, flags: u32, mode: u32 = file_mode) -> Result[File, IoError]
         val p = confined(path)?
 
         var fd = 0
-        val code = fsys.open_beneath(self.handle, as_ptr(p.bytes), p.bytes.len, flags, mode & 0o7777, &fd)
+        val code = fsys.open_beneath(self.handle, as_ptr(p.path_bytes()), p.path_bytes().len, flags, mode & 0o7777, &fd)
 
         if code != 0 then return Err(refusal(code))
 
@@ -218,9 +221,9 @@ impl Display for Dir
  * is `NotADirectory`. The components above it are the caller's own path and are followed as any path
  * is -- `/tmp` is a link on macOS.
  */
-open_dir(path: string) -> Result[&Dir, IoError]
+open_dir[P: PathLike](path: P) -> Result[&Dir, IoError]
     var fd = 0
-    val code = fsys.dir_open(as_ptr(path.bytes), path.bytes.len, &fd)
+    val code = fsys.dir_open(as_ptr(path.path_bytes()), path.path_bytes().len, &fd)
 
     if code != 0 then return Err(refusal(code))
 
@@ -235,49 +238,48 @@ end open_dir
  * One ending in `.` or `..` keeps a trailing separator, since what it names must be a directory; one
  * collapsing to nothing is `.`, the directory itself -- the one way `.` survives.
  */
-private confined(path: string) -> Result[string, IoError]
-    val b = path.bytes
+private confined[P: PathLike](path: P) -> Result[P, IoError]
+    val b = path.path_bytes()
 
     if b.len > 0 && b[0] == u8('/') then return Err(Other(escape_code))
 
-    var kept: Buf[string] = buf()
+    var kept: Buf[P] = buf()
     var dotted = false
     var last_dotted = false
     var start: usize = 0
 
     for i in 0..b.len
         if i == b.len || b[i] == u8('/')
-            val part = path[start..<i]
+            val part = b[start..<i]
 
-            start = i + 1
-
-            if part == ".."
+            if part == "..".bytes
                 if kept.len() == 0 then return Err(Other(escape_code))
 
                 kept.truncate(kept.len() - 1)
 
-            if part == "." || part == ".."
+            if part == ".".bytes || part == "..".bytes
                 dotted = true
                 last_dotted = true
             elif part.len > 0
-                kept.push(part)
+                kept.push(path.path_slice(start, i))
                 last_dotted = false
 
+            start = i + 1
+        end if
+
     if !dotted then return Ok(path)
-    if kept.len() == 0 then return Ok(".")
+    if kept.len() == 0 then return Ok(P.from_path_text("."))
 
-    val body = join_with(kept.view(), "/")
-
-    Ok(if last_dotted || b[b.len - 1] == u8('/') then body + "/" else body)
+    Ok(separated(kept.view(), "", if last_dotted || b[b.len - 1] == u8('/') then "/" else ""))
 end confined
 
 /** `confined`'s answer, where it names something beneath the directory; a path naming the directory
  * itself refused, for a call that needs a name to act on.
  */
-private named(path: string) -> Result[string, IoError]
+private named[P: PathLike](path: P) -> Result[P, IoError]
     val p = confined(path)?
 
-    if p == "." then Err(Other(itself_code)) else Ok(p)
+    if p.path_bytes() == ".".bytes then Err(Other(itself_code)) else Ok(p)
 
 /** A status as the answer of a call that returns nothing, refusals read as `refusal` reads them. */
 private refused(status: int) -> Result[unit, IoError] = if status != 0 then Err(refusal(status)) else Ok(())

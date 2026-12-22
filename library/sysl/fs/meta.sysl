@@ -2,6 +2,7 @@ module sysl.fs
 @requires(os)
 
 import sysl.fs.sys as fsys
+import sysl.path.PathLike
 import sysl.slices.as_ptr
 import sysl.time.Instant
 
@@ -200,7 +201,7 @@ end Meta
  * make and the reason this answers a `Result` rather than an `Option`: "there is nothing there" and
  * "the directory above it is not searchable" are different facts and lead to different programs.
  */
-metadata(path: string) -> Result[Meta, IoError] = stat_of(path, 1)
+metadata[P: PathLike](path: P) -> Result[Meta, IoError] = stat_of(path.path_bytes(), 1)
 
 /** The same, about the path **itself** -- so a symbolic link is described rather than followed.
  *
@@ -208,13 +209,13 @@ metadata(path: string) -> Result[Meta, IoError] = stat_of(path, 1)
  * `metadata` all follow one silently, which is the right default and was until now the only
  * behaviour available.
  */
-link_metadata(path: string) -> Result[Meta, IoError] = stat_of(path, 0)
+link_metadata[P: PathLike](path: P) -> Result[Meta, IoError] = stat_of(path.path_bytes(), 0)
 
 /** Whether the path itself is a symbolic link. It follows nothing, so a link to a directory answers
  * `true` here and `is_dir` answers `true` about the same path -- the two are asking different
  * questions and both answers are right.
  */
-is_link(path: string) -> bool
+is_link[P: PathLike](path: P) -> bool
     link_metadata(path) match
         Ok(m) -> m.is_link()
         Err(_) -> false
@@ -223,8 +224,8 @@ is_link(path: string) -> bool
  * ends up `0o644` whatever it was, which is `chmod(2)`'s own meaning and the one a program that read
  * `permissions()` first is expecting.
  */
-set_permissions(path: string, mode: u32) -> Result[unit, IoError] =
-    answered(fsys.chmod(as_ptr(path.bytes), path.bytes.len, mode & 0o7777))
+set_permissions[P: PathLike](path: P, mode: u32) -> Result[unit, IoError] =
+    answered(fsys.chmod(as_ptr(path.path_bytes()), path.path_bytes().len, mode & 0o7777))
 
 /** What `set_owner` and `set_link_owner` take for an owner or a group to leave as it is: `4294967295`,
  * which is `(uid_t)-1` and `(gid_t)-1`, the value `chown(2)` itself reads as "no change". No account
@@ -240,8 +241,8 @@ const unchanged: u32 = u32::Max
  * `chown(2)`'s own rule. A symbolic link is followed, as `set_permissions` follows one. A target
  * whose filesystem has no owners reports `unsupported()`.
  */
-set_owner(path: string, owner: u32, group: u32) -> Result[unit, IoError] =
-    answered(fsys.chown(as_ptr(path.bytes), path.bytes.len, owner, group))
+set_owner[P: PathLike](path: P, owner: u32, group: u32) -> Result[unit, IoError] =
+    answered(fsys.chown(as_ptr(path.path_bytes()), path.path_bytes().len, owner, group))
 
 /** The owner and group of `path` **itself** set to `owner` and `group`, as `lchown(2)`: a symbolic link
  * is given the ids and what it names keeps its own, which is the writing half of `link_metadata`'s
@@ -249,8 +250,8 @@ set_owner(path: string, owner: u32, group: u32) -> Result[unit, IoError] =
  * link is changed exactly as `set_owner` changes it, with `set_owner`'s privilege rule: giving it away is `NotPermitted` to a program not acting as user 0. A
  * path that is not there is `NotFound`; a target whose filesystem has no owners reports `unsupported()`.
  */
-set_link_owner(path: string, owner: u32, group: u32) -> Result[unit, IoError] =
-    answered(fsys.lchown(as_ptr(path.bytes), path.bytes.len, owner, group))
+set_link_owner[P: PathLike](path: P, owner: u32, group: u32) -> Result[unit, IoError] =
+    answered(fsys.lchown(as_ptr(path.path_bytes()), path.path_bytes().len, owner, group))
 
 /** The modification time of what `path` names -- a file or a directory -- set to `when`, and its
  * access time with it, following a symbolic link. It is what makes "last used" a thing a program can
@@ -260,8 +261,8 @@ set_link_owner(path: string, owner: u32, group: u32) -> Result[unit, IoError] =
  *
  * Times are kept to the resolution of the filesystem, so reading back with `metadata` may round `when`.
  */
-set_modified(path: string, when: Instant) -> Result[unit, IoError] =
-    answered(fsys.set_modified(as_ptr(path.bytes), path.bytes.len, when.us))
+set_modified[P: PathLike](path: P, when: Instant) -> Result[unit, IoError] =
+    answered(fsys.set_modified(as_ptr(path.path_bytes()), path.path_bytes().len, when.us))
 
 /** The access time and the modification time of what `path` names set, following a symbolic link --
  * each to the `Instant` given, and left exactly as it was where `None` is given, which is what lets a
@@ -277,22 +278,22 @@ set_modified(path: string, when: Instant) -> Result[unit, IoError] =
  * to the resolution of the filesystem; an `Instant` is microseconds, which APFS, ext4, btrfs and xfs
  * all keep exactly. A target whose filesystem cannot be told a time reports `unsupported()`.
  */
-set_times(path: string, accessed: Option[Instant], modified: Option[Instant]) -> Result[unit, IoError] =
-    times_of(path, 1, accessed, modified)
+set_times[P: PathLike](path: P, accessed: Option[Instant], modified: Option[Instant]) -> Result[unit, IoError] =
+    times_of(path.path_bytes(), 1, accessed, modified)
 
 /** The same, on the path **itself**: a symbolic link's own times are set, and what it points at is
  * left untouched -- `link_metadata` reads them back. A path that is not a link is set as `set_times`
  * sets it, and a link that points nowhere is still a link whose times can be set.
  */
-link_set_times(path: string, accessed: Option[Instant],
+link_set_times[P: PathLike](path: P, accessed: Option[Instant],
                modified: Option[Instant]) -> Result[unit, IoError] =
-    times_of(path, 0, accessed, modified)
+    times_of(path.path_bytes(), 0, accessed, modified)
 
 /** One `set_times` hook with the bits saying which of the two it sets. Where it sets neither, the
  * path is read instead: `utimensat` with both left alone answers success on Linux whether or not
  * anything is there, and the answer should not depend on the platform.
  */
-private times_of(path: string, follow: int, accessed: Option[Instant],
+private times_of(path: []const u8, follow: int, accessed: Option[Instant],
                  modified: Option[Instant]) -> Result[unit, IoError]
     var given = 0
     var a = 0
@@ -310,7 +311,7 @@ private times_of(path: string, follow: int, accessed: Option[Instant],
         stat_of(path, follow)?
         return Ok(())
 
-    answered(fsys.set_times(as_ptr(path.bytes), path.bytes.len, follow, a, m, given))
+    answered(fsys.set_times(as_ptr(path), path.len, follow, a, m, given))
 end times_of
 
 /** One reading, turned from sixteen numbers into the struct. The inode and device are identities,
@@ -320,9 +321,9 @@ end times_of
  * **The reading is a local and the hook writes into it**, which is the caller-supplied-storage
  * shape: there is no allocation, and nothing outlives the call.
  */
-private stat_of(path: string, follow: int) -> Result[Meta, IoError]
+private stat_of(path: []const u8, follow: int) -> Result[Meta, IoError]
     var st = fsys.unread()
-    val code = fsys.stat(as_ptr(path.bytes), path.bytes.len, follow, &st)
+    val code = fsys.stat(as_ptr(path), path.len, follow, &st)
 
     if code != 0 then return Err(from_status(code))
 

@@ -42,16 +42,16 @@ Renamed draft final
 ```sysl
 struct Watcher
     open() -> Result[Watcher, IoError]
-    add(self, path: string) -> Result[Watch, IoError]
+    add[P: PathLike](self, path: P) -> Result[Watch, IoError]
     remove(self, w: Watch) -> Result[unit, IoError]
-    read(self) -> Result[Buf[Event], IoError]
+    read[P: PathLike = string](self) -> Result[Buf[Event[P]], IoError]
     fd(self) -> Result[int, IoError]
     close(self) -> Result[unit, IoError]
 
-struct Event
+struct Event[P: PathLike = string]
     change: Change
-    path: string
-    to: Option[string]
+    path: P
+    to: Option[P]
     watch: Option[Watch]
 
 enum Change
@@ -66,6 +66,11 @@ enum Change
 `Watch` is what `add` answers: the watch an event names, and what `remove` takes. `Watcher` has
 [`sysl.io.wait.Wait`](/library/io/#waiting-with-a-time-limit-sysl-io-wait), so `readable(timeout)` waits
 on it directly.
+
+**`read()` answers paths as `string`s, and `read[[]u8]()` as the bytes the kernel reported.** Linux stores
+names that are not UTF-8, and `read()` meeting one answers `InvalidUtf8` and loses the events read with
+it, so a watcher over a directory other programs write in reads bytes. What `add` was given makes no
+difference: a watch added by a `string` may be read as bytes, and the other way round.
 
 ## What is reported
 

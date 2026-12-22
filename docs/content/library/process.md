@@ -222,6 +222,10 @@ stream — or a file. `ToPath` names one by its path and starts it empty, a shel
 hands over a file this program already has open, opened with `create` to start it afresh or `append`
 to add to it, and stays this program's to close.
 
+A program, and the `dir` it starts in, may each be a `string` or
+[a path's bytes](/library/fs/#a-path-is-text-or-it-is-bytes). `ToPath` and `FromPath` hold a `string`;
+a path that is only bytes is opened first, `ToFile(create(path)?)`. Arguments are `string`s.
+
 ```sysl
 import sysl.fs.{append, read_text, remove_file}
 import sysl.process.{Stdio, run}

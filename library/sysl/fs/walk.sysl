@@ -2,7 +2,7 @@ module sysl.fs
 @requires(os)
 
 import sysl.buf.{Buf, buf}
-import sysl.path.{join, matches, relative_to}
+import sysl.path.{PathLike, join, matches, path_shown, relative_to}
 
 // Walking a directory tree, and the two operations that are a walk with a leaf action.
 //
@@ -38,9 +38,12 @@ import sysl.path.{join, matches, relative_to}
  * the tree somewhere else wants `sysl.path.relative_to` rather than this, but a caller that only
  * needs to know how deep it has got -- a printer indenting, a search bounding itself -- would
  * otherwise have to count separators.
+ *
+ * `Entry` written alone is the one a walk of a `string` reports, whose path is a `string`; a walk of
+ * bytes reports `Entry[[]u8]`.
  */
-struct Entry
-    path: string
+struct Entry[P: PathLike = string]
+    path: P
     depth: usize
     meta: Meta
 
@@ -54,9 +57,9 @@ end Entry
 /** A directory the walk has opened and not yet finished with, and how far through it the walk has
  * got.
  */
-private struct Frame
-    dir: string
-    names: Buf[string]
+private struct Frame[P: PathLike]
+    dir: P
+    names: Buf[P]
     at: usize
     depth: usize
     meta: Meta
@@ -78,13 +81,17 @@ private struct Frame
  * in between -- a lock directory, a temporary file. Such a name is skipped, and a directory removed
  * after it was reported is walked as an empty one. A root that does not exist when the walk starts
  * is still an `Err`, since that is a path the caller named rather than one the walk found.
+ *
+ * **A walk of a `string` meeting a name that is not UTF-8 reports `InvalidUtf8` for the directory that
+ * holds it** and passes the directory's contents over, as `entries` does; `walk(root.bytes)` reports
+ * every entry whatever it is called.
  */
-struct Walk
-    private stack: Buf[Frame]
-    private root: string
+struct Walk[P: PathLike = string]
+    private stack: Buf[Frame[P]]
+    private root: P
     private started: bool
     private up: bool
-    private open_next: Option[Entry]
+    private open_next: Option[Entry[P]]
     private pruned: bool
 
     /** The same walk, reporting a directory *after* everything under it.
@@ -92,7 +99,7 @@ struct Walk
      * `skip_dir` does nothing in this order and cannot: by the time a directory is reported its
      * contents have already been walked, so there is nothing left to prune.
      */
-    bottom_up(self) -> Walk =
+    bottom_up(self) -> Walk[P] =
         Walk(self.stack, self.root, self.started, true, self.open_next, false)
 
     /** Do not descend into the directory just reported.
@@ -148,10 +155,10 @@ struct Walk
      * **An `Err` passes through unfiltered**, since a directory that could not be read is not an
      * entry with a path to test and losing it would turn a permission failure into an empty result.
      */
-    matching(self, pattern: string) -> Matching = Matching(self, self.root, pattern)
+    matching(self, pattern: string) -> Matching[P] = Matching(self, self.root, pattern)
 
     /** A directory opened and pushed, so that the walk has somewhere to go next. */
-    private open(*self, dir: string, depth: usize, m: Meta) -> Result[unit, IoError]
+    private open(*self, dir: P, depth: usize, m: Meta) -> Result[unit, IoError]
         val names = entries(dir)?
 
         self.stack.push(Frame(dir, names, 0, depth, m))
@@ -164,12 +171,12 @@ end Walk
  * The root is reported whatever it is, so a walk of a plain file yields that one entry -- which is
  * what lets `copy_dir_all` be given either and do the right thing without asking first.
  */
-walk(root: string) -> Walk = Walk(buf(), root, false, false, None, false)
+walk[P: PathLike](root: P) -> Walk[P] = Walk(buf(), root, false, false, None, false)
 
-impl Iterate for Walk
-    type Item = Result[Entry, IoError]
+impl[P: PathLike] Iterate for Walk[P]
+    type Item = Result[Entry[P], IoError]
 
-    next(*self) -> Option[Result[Entry, IoError]]
+    next(*self) -> Option[Result[Entry[P], IoError]]
         if !self.started
             self.started = true
 
@@ -248,15 +255,15 @@ end Iterate
  * pattern is matched against a relative path. That is one string per filtered walk rather than per
  * entry, since `relative_to` is what allocates here and it allocates once per entry either way.
  */
-struct Matching
-    private inner: Walk
-    private root: string
+struct Matching[P: PathLike = string]
+    private inner: Walk[P]
+    private root: P
     private pattern: string
 
-impl Iterate for Matching
-    type Item = Result[Entry, IoError]
+impl[P: PathLike] Iterate for Matching[P]
+    type Item = Result[Entry[P], IoError]
 
-    next(*self) -> Option[Result[Entry, IoError]]
+    next(*self) -> Option[Result[Entry[P], IoError]]
         loop
             val item = self.inner.next() match
                 None -> return None
@@ -275,9 +282,10 @@ end Iterate
 /** A walk shows as its name and the root it walks, quoted: `Walk("src")`. Its stack of open
  * directories is the walk's own bookkeeping.
  */
-impl Display for Walk
-    display(self, out: *Writer, fmt: FormatSpec) = display_quoted("Walk", self.root, "", 0, out, fmt)
+impl[P: PathLike] Display for Walk[P]
+    display(self, out: *Writer, fmt: FormatSpec) =
+        display_quoted("Walk", path_shown(self.root), "", 0, out, fmt)
 
 /** A filtered walk shows as its name and its pattern, quoted: `Matching("*.c")`. */
-impl Display for Matching
+impl[P: PathLike] Display for Matching[P]
     display(self, out: *Writer, fmt: FormatSpec) = display_quoted("Matching", self.pattern, "", 0, out, fmt)

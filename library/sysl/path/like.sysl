@@ -1,0 +1,118 @@
+module sysl.path
+
+import sysl.slices.copy
+import sysl.text.{Utf8Error, from_utf8, from_utf8_lossy, str_builder_with_capacity}
+
+/** What a path may be given as: a `string`, or the bytes of one (`[]u8`, `[]const u8`).
+ *
+ * **A file name is bytes, and on Linux it is any bytes but `/` and NUL**, so a name that is not UTF-8
+ * is a legal one that no `string` can hold. Every call of this module, of `sysl.fs` and of the others
+ * that take a path takes either, and **answers with what it was given**: `join` of two strings is a
+ * `string`, and `sysl.fs.entries` of a byte path lists byte names. A program that has to reach every
+ * file whatever it is called works in bytes from the start, and one that shows names to people works
+ * in `string` and is told, with `InvalidUtf8`, about the name it cannot show.
+ *
+ * ```
+ * for name in entries("inbox".bytes)?.view() do remove_file(join("inbox".bytes, name))?
+ * ```
+ *
+ * A call that answers a path without taking one (`sysl.fs.current_dir`) answers a `string` unless it
+ * is asked for the bytes: `current_dir[[]u8]()`.
+ *
+ * Where a call answers bytes, they may be a view of the bytes it was given rather than a copy, as a
+ * piece of a `string` is; a caller that goes on writing to its buffer copies the answer first.
+ *
+ * The members are for writing a function that is generic as these are. A program calling the functions
+ * needs none of them, nor the trait's name.
+ */
+trait PathLike
+    /** The path's bytes, viewed where the caller holds it. */
+    @views(self)
+    path_bytes(*const self) -> []const u8
+
+    /** The bytes from `lo` up to `hi`. In a `string` both must be character boundaries, which a
+     * separator and either end always are.
+     */
+    path_slice(self, lo: usize, hi: usize) -> Self
+
+    /** The parts one after another, with nothing between them. */
+    path_concat(parts: []const Self) -> Self
+
+    /** Text as a path, which it always is. */
+    from_path_text(text: string) -> Self
+
+    /** Bytes the platform answered, as a path; a `string` refuses them where they are not UTF-8. The
+     * caller gives the bytes up: a byte path is these bytes and not a copy.
+     */
+    from_path_bytes(bytes: []u8) -> Result[Self, Utf8Error]
+end PathLike
+
+impl PathLike for string
+    @views(self)
+    path_bytes(*const self) -> []const u8 = self.bytes
+
+    path_slice(self, lo: usize, hi: usize) -> string = self[lo..<hi]
+
+    path_concat(parts: []const string) -> string
+        var out = str_builder_with_capacity(length(parts))
+
+        for p in parts do out.push(p)
+
+        out.finish()
+    end path_concat
+
+    from_path_text(text: string) -> string = text
+
+    from_path_bytes(bytes: []u8) -> Result[string, Utf8Error] = from_utf8(bytes)
+end PathLike
+
+impl PathLike for []const u8
+    @views(self)
+    path_bytes(*const self) -> []const u8 = *self
+
+    path_slice(self, lo: usize, hi: usize) -> []const u8 = self[lo..<hi]
+
+    path_concat(parts: []const []const u8) -> []const u8 = joined(parts)
+
+    from_path_text(text: string) -> []const u8 = text.bytes
+
+    from_path_bytes(bytes: []u8) -> Result[[]const u8, Utf8Error] = Ok(bytes)
+end PathLike
+
+impl PathLike for []u8
+    @views(self)
+    path_bytes(*const self) -> []const u8 = *self
+
+    path_slice(self, lo: usize, hi: usize) -> []u8 = self[lo..<hi]
+
+    path_concat(parts: []const []u8) -> []u8 = joined(parts)
+
+    from_path_text(text: string) -> []u8 = joined([text])
+
+    from_path_bytes(bytes: []u8) -> Result[[]u8, Utf8Error] = Ok(bytes)
+end PathLike
+
+/** A copy of a path's bytes, for a caller that keeps them past its own use of the path. */
+private[sysl] path_copy[P: PathLike](p: P) -> []u8 = joined([p])
+
+/** A path as text to show, each run of bytes that is not UTF-8 replaced as `from_utf8_lossy` does. */
+private[sysl] path_shown[P: PathLike](p: P) -> string = from_utf8_lossy(p.path_bytes())
+
+/** How many bytes the parts come to together. */
+private length[P: PathLike](parts: []const P) -> usize
+    var n: usize = 0
+
+    for p in parts do n += p.path_bytes().len
+
+    n
+end length
+
+/** The parts' bytes in one new buffer. */
+private joined[P: PathLike](parts: []const P) -> []u8
+    var out: []u8 = [0; length(parts)]
+    var at: usize = 0
+
+    for p in parts do at += copy(out[at..], p.path_bytes())
+
+    out
+end joined

@@ -68,9 +68,10 @@ module sysl.fs.watch
  */
 
 import sysl.buf.{Buf, buf}
-import sysl.fs.{File, IoError, NotOpen, from_status, name_text}
+import sysl.fs.{File, IoError, NotOpen, from_status, platform_path}
 import sysl.fs.sys.{watch_add, watch_close, watch_open, watch_read, watch_remove}
 import sysl.io.wait.{Readable, Wait, Writable, ready}
+import sysl.path.PathLike
 import sysl.slices.{as_mut_ptr, as_ptr}
 import sysl.sync.Atomic
 import sysl.time.Duration
@@ -105,12 +106,13 @@ struct Watch derives Eq, Hash
  * the watch that saw it.
  *
  * `path` is built from the path the watch was added with -- the path itself for a watched object, or
- * that path joined to an entry's name -- so a relative path added is a relative path reported.
+ * that path joined to an entry's name -- so a relative path added is a relative path reported. `Event`
+ * written alone holds `string` paths, and `Event[[]u8]` the bytes `read[[]u8]()` answers.
  */
-struct Event derives Eq
+struct Event[P: PathLike = string] derives Eq
     change: Change
-    path: string
-    to: Option[string]
+    path: P
+    to: Option[P]
     watch: Option[Watch]
 
 /** A watcher's descriptor and the supplier's state behind it, shared by every copy of the watcher and
@@ -162,8 +164,8 @@ struct Watcher
      * a watch past its limit -- 8,192 per user by default on older kernels -- as a lack of space
      * (`ENOSPC`).
      */
-    add(self, path: string) -> Result[Watch, IoError]
-        val got = watch_add(self.live()?, as_ptr(path.bytes), path.bytes.len)
+    add[P: PathLike](self, path: P) -> Result[Watch, IoError]
+        val got = watch_add(self.live()?, as_ptr(path.path_bytes()), path.path_bytes().len)
 
         if got < 0 then Err(from_status(got)) else Ok(Watch(got))
 
@@ -179,12 +181,14 @@ struct Watcher
     /** Every change there is to report, in the order it was seen -- or none, at once, where there is
      * nothing. **It never waits**: wait with `readable`, `sysl.io.wait.ready` or a poller first.
      *
-     * A path that is not UTF-8 makes the call answer `InvalidUtf8`, as `sysl.fs.entries` does; the
-     * events read with it are gone, and the next `read` goes on from there.
+     * The paths are `string`s, and one that is not UTF-8 makes the call answer `InvalidUtf8`, as
+     * `sysl.fs.entries` does; the events read with it are gone, and the next `read` goes on from there.
+     * **`read[[]u8]()` answers every path as its bytes** and loses nothing, which is the one to use on a
+     * directory other programs write in.
      */
-    read(self) -> Result[Buf[Event], IoError]
+    read[P: PathLike = string](self) -> Result[Buf[Event[P]], IoError]
         val handle = self.live()?
-        var events: Buf[Event] = buf()
+        var events: Buf[Event[P]] = buf()
         var size: usize = 16384
         var room: []u8 = [0; size]
 
@@ -260,16 +264,16 @@ private const too_small: isize = -34
 private word(b: []const u8, at: usize) -> u32 =
     u32(b[at]) | u32(b[at + 1]) << 8 | u32(b[at + 2]) << 16 | u32(b[at + 3]) << 24
 
-/** A path's bytes copied out of the room, which the next read writes over, as text. */
-private text(b: []const u8, at: usize, n: usize) -> Result[string, IoError]
+/** A path's bytes copied out of the room, which the next read writes over. */
+private path_at[P: PathLike](b: []const u8, at: usize, n: usize) -> Result[P, IoError]
     var p: []u8 = [0; n]
 
     for i in 0..<n do p[i] = b[at + i]
 
-    name_text(p)
+    platform_path(p)
 
 /** Every record in `b` decoded onto `into` (`sysl.fs.sys § watching for changes`). */
-private decode(b: []const u8, into: *Buf[Event]) -> Result[unit, IoError]
+private decode[P: PathLike](b: []const u8, into: *Buf[Event[P]]) -> Result[unit, IoError]
     var at: usize = 0
 
     while at + 16 <= b.len
@@ -282,8 +286,8 @@ private decode(b: []const u8, into: *Buf[Event]) -> Result[unit, IoError]
             4 -> Renamed
             5 -> Attributes
             _ -> Overflow
-        val path = text(b, at + 16, from_len)?
-        val to = if b[at + 1] == 1 then Some(text(b, at + 16 + from_len, to_len)?) else None
+        val path = path_at[P](b, at + 16, from_len)?
+        val to = if b[at + 1] == 1 then Some(path_at[P](b, at + 16 + from_len, to_len)?) else None
         val watch = if change == Overflow then None else Some(Watch(int(word(b, at + 4))))
 
         into.push(Event(change, path, to, watch))

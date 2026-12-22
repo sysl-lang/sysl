@@ -3,6 +3,7 @@ module sysl.fs
 
 import sysl.io.{Reader, Positioned, ReadAt, WriteAt}
 import sysl.fs.sys as fsys
+import sysl.path.PathLike
 import sysl.slices.{as_ptr, copy}
 
 // An open file, and the two directions it can be read and written in.
@@ -742,27 +743,28 @@ end WriteAt
  * exists keeps the mode it has. Bits above the twelve permission bits are dropped, as in
  * `set_permissions`. A target with no permission bits ignores the mode.
  */
-open(path: string) -> Result[File, IoError] = opened(path, fsys.open_read)
+open[P: PathLike](path: P) -> Result[File, IoError] = opened(path.path_bytes(), fsys.open_read)
 
-create(path: string, mode: u32 = file_mode) -> Result[File, IoError] =
-    opened(path, fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
+create[P: PathLike](path: P, mode: u32 = file_mode) -> Result[File, IoError] =
+    opened(path.path_bytes(), fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
 
-append(path: string, mode: u32 = file_mode) -> Result[File, IoError] =
-    opened(path, fsys.open_write | fsys.open_create | fsys.open_append, mode)
+append[P: PathLike](path: P, mode: u32 = file_mode) -> Result[File, IoError] =
+    opened(path.path_bytes(), fsys.open_write | fsys.open_create | fsys.open_append, mode)
 
 /** A file opened for reading **and** writing, which the three above cannot express between them: each
  * update mode is a different answer to "and what about what is already there", and naming them apart
  * is what keeps a caller from having to know that one fails on a missing file while the other empties
  * one that exists.
  */
-open_update(path: string) -> Result[File, IoError] = opened(path, fsys.open_read | fsys.open_write)
+open_update[P: PathLike](path: P) -> Result[File, IoError] =
+    opened(path.path_bytes(), fsys.open_read | fsys.open_write)
 
 /** A file opened for reading and writing that is **made where it is missing and emptied where it
  * exists**: `create`'s answer to the file already there, with `open_update`'s read access added.
  * `mode` is the permission bits a new file is born with, as for `create`.
  */
-create_update(path: string, mode: u32 = file_mode) -> Result[File, IoError] =
-    opened(path, fsys.open_read | fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
+create_update[P: PathLike](path: P, mode: u32 = file_mode) -> Result[File, IoError] =
+    opened(path.path_bytes(), fsys.open_read | fsys.open_write | fsys.open_create | fsys.open_truncate, mode)
 
 /** A file opened for reading and writing that **bypasses the operating system's page cache**:
  * `O_DIRECT` on Linux, `fcntl(F_NOCACHE)` on macOS. A database that keeps its own buffer pool opens
@@ -776,10 +778,10 @@ create_update(path: string, mode: u32 = file_mode) -> Result[File, IoError] =
  * on older Linux kernels) answers `Other(22)` at the open. A target whose C library has neither
  * mechanism answers "not supported on this target".
  */
-open_uncached(path: string, create: bool = false) -> Result[File, IoError]
+open_uncached[P: PathLike](path: P, create: bool = false) -> Result[File, IoError]
     val how = fsys.open_read | fsys.open_write | fsys.open_uncached
 
-    opened(path, if create then how | fsys.open_create else how)
+    opened(path.path_bytes(), if create then how | fsys.open_create else how)
 end open_uncached
 
 /** What `open_with` is asked to do, said one option at a time: `open_options()` is the empty set, and
@@ -859,13 +861,13 @@ open_options() -> OpenOptions = OpenOptions(0, file_mode)
 /** A file opened with exactly the options in `options` -- see `OpenOptions` for what each asks of the
  * operating system and what each failure is.
  */
-open_with(path: string, options: OpenOptions) -> Result[File, IoError]
+open_with[P: PathLike](path: P, options: OpenOptions) -> Result[File, IoError]
     val flags = options.flags
 
     if flags & fsys.open_truncate != 0 && flags & fsys.open_write == 0 then return Err(Other(22))
 
     var fd = 0
-    val code = fsys.open(as_ptr(path.bytes), path.bytes.len, flags, options.bits, &fd)
+    val code = fsys.open(as_ptr(path.path_bytes()), path.path_bytes().len, flags, options.bits, &fd)
 
     if code == -eloop && flags & fsys.open_nofollow != 0 then return Err(Other(link_refused_code))
     if code != 0 then return Err(from_status(code))
@@ -876,9 +878,9 @@ end open_with
 /** The flags are a constant at every call above, which is also why this is private: a combination the
  * names above do not cover is `open_with`'s, which says each option out loud.
  */
-private opened(path: string, flags: u32, mode: u32 = file_mode) -> Result[File, IoError]
+private opened(path: []const u8, flags: u32, mode: u32 = file_mode) -> Result[File, IoError]
     var fd = 0
-    val code = fsys.open(as_ptr(path.bytes), path.bytes.len, flags, mode & 0o7777, &fd)
+    val code = fsys.open(as_ptr(path), path.len, flags, mode & 0o7777, &fd)
 
     if code != 0 then return Err(from_status(code))
 
