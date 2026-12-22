@@ -3,7 +3,7 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.env.{get as env_var}
-import sysl.fs.{make_temp_dir, remove_dir_all, symlink}
+import sysl.fs.{make_temp_dir, make_dir_all, remove_dir_all, symlink, write_text, canonicalize}
 import sysl.text.{cstring, Search}
 
 // **The refusal for a missing `llvm-ar` gives advice the compiler takes.** It used to say "name one
@@ -82,3 +82,110 @@ arx_the_advice_is_followed()
         Ok(p) -> assert(p == "llvm-ar", p)
         Err(why) -> assert(false, s"an llvm-ar on the PATH was not found: $why")
 end arx_the_advice_is_followed
+
+// **A Debian or Ubuntu LLVM, laid out in a temporary directory.** The PATH holds `bin/clang`, a link
+// into `llvm/bin` where the real clang and the only `llvm-ar` live -- the archiver is on no PATH by
+// that name, which is what refused every library build on Ubuntu 24.04 before `ar_beside_clang`.
+// The files only have to exist: where the archiver is looked for is under test, not that it runs.
+private arx_debian_layout(root: string) -> string
+    make_dir_all(s"$root/llvm/bin").unwrap()
+    make_dir_all(s"$root/bin").unwrap()
+    write_text(s"$root/llvm/bin/clang", "").unwrap()
+    write_text(s"$root/llvm/bin/llvm-ar", "").unwrap()
+    symlink("../llvm/bin/clang", s"$root/bin/clang").unwrap()
+    canonicalize(s"$root/llvm/bin/llvm-ar").unwrap()
+
+@test("the archiver is looked for beside the file a linked clang really is")
+arx_beside_a_linked_clang()
+    val root = make_temp_dir("sysl-arx-deb").unwrap()
+    val want = arx_debian_layout(root)
+
+    val saved = env_var("PATH").unwrap_or("")
+
+    arx_set_path(s"$root/bin")
+
+    val found = ar_beside_clang("clang")
+
+    arx_set_path(saved)
+    remove_dir_all(root).unwrap()
+
+    assert(found == Some(want), s"$found")
+
+@test("a clang that is no link has its archiver looked for in its own directory")
+arx_beside_an_unlinked_clang()
+    val root = make_temp_dir("sysl-arx-plain").unwrap()
+    val want = arx_debian_layout(root)
+
+    val found = ar_beside_clang(s"$root/llvm/bin/clang")
+
+    remove_dir_all(root).unwrap()
+    assert(found == Some(want), s"$found")
+
+@test("a clang name that finds no file names no place to look for an archiver")
+arx_no_clang_no_place()
+    val empty = make_temp_dir("sysl-arx-none").unwrap()
+    val saved = env_var("PATH").unwrap_or("")
+
+    arx_set_path(empty)
+
+    val bare = ar_beside_clang("clang")
+
+    arx_set_path(saved)
+    remove_dir_all(empty).unwrap()
+
+    assert(bare.is_none(), s"$bare")
+    assert(ar_beside_clang("/nonexistent/sysl-arx/clang").is_none())
+
+@test("a link to a clang that is gone names no place either")
+arx_dangling_clang_link()
+    val root = make_temp_dir("sysl-arx-dangle").unwrap()
+
+    symlink(s"$root/nowhere/clang", s"$root/clang").unwrap()
+
+    val found = ar_beside_clang(s"$root/clang")
+
+    remove_dir_all(root).unwrap()
+    assert(found.is_none(), s"$found")
+
+@test("and the search finds that archiver with no llvm-ar on the PATH by name")
+arx_the_search_finds_the_linked_archiver()
+    val real = find_ar(None) match
+        Err(_) ->
+            println("skipped: no llvm-ar on this machine to stand in for the Debian one")
+            return
+        Ok(p) -> if p.starts_with("/") then p else ""
+
+    if real == ""
+        println("skipped: the llvm-ar here is found on the PATH by name, so there is no file to link to")
+        return
+
+    val root = make_temp_dir("sysl-arx-deb-run").unwrap()
+
+    make_dir_all(s"$root/llvm/bin").unwrap()
+    make_dir_all(s"$root/bin").unwrap()
+    write_text(s"$root/llvm/bin/clang", "").unwrap()
+    symlink(real, s"$root/llvm/bin/llvm-ar").unwrap()
+    symlink("../llvm/bin/clang", s"$root/bin/clang").unwrap()
+
+    val saved = env_var("PATH").unwrap_or("")
+
+    arx_set_path(s"$root/bin")
+
+    var tried = arx_bare()
+
+    ar_beside_clang("clang") match
+        Some(at) -> tried.push(at)
+        None -> ()
+
+    val found = find_ar_in(None, tried)
+
+    arx_set_path(saved)
+
+    val want = canonicalize(s"$root/llvm/bin").unwrap()
+
+    remove_dir_all(root).unwrap()
+
+    found match
+        Ok(p) -> assert(p == s"$want/llvm-ar", p)
+        Err(why) -> assert(false, s"the archiver beside the linked clang was not found: $why")
+end arx_the_search_finds_the_linked_archiver

@@ -4,15 +4,16 @@ module sysl.io.poll
 
 import sysl.fs.{IoError, NotOpen}
 import sysl.io.wait.{Readable, ready}
-import sysl.process.pid
+import sysl.process.{InChild, InParent, Status, exit_now, fork, pid, pipe}
 import sysl.signal.{KILL, Listener, STOP, TERM, USR1, USR2, Watch, ignore, listen, raise, restore_default, send, watch}
+import sysl.sync.Atomic
 import sysl.threads.{ScopeSlot, scope_in}
 import sysl.time.{millis, monotonic, sleep, whole_millis}
 
 // `sysl.signal.listen` under a poller: a signal as a descriptor a `wait` wakes on. Here rather than
 // beside `sysl.signal`'s own tests because `sysl.io.poll` already reaches `sysl.signal` (through
 // `sysl.net`), so a test there importing this module would close a cycle. Every test runs in a process
-// of its own, so a disposition or a blocked signal one leaves is gone before the next begins.
+// of its own, so a disposition one leaves is gone before the next begins.
 
 // A poller with `l`'s descriptor registered under `token`.
 private sgl_poller(l: &Listener, token: u64) -> Poller
@@ -249,6 +250,131 @@ sgl_many_listeners_do_not_leak()
         assert(l.fd() >= 0)
 
     assert_eq(listen(USR1).unwrap().fd(), first)
+
+@test("sgl a listener made after a thread was started hears a signal that thread raises in itself")
+sgl_thread_started_before_the_listener()
+    var later = SgLater(USR1, 200, true)
+    val pl = &later
+    var slots: [1]ScopeSlot = [ScopeSlot.new(); 1]
+    var heard = false
+    var taken = false
+
+    scope_in(slots[..], (s) ->
+        s.start(&sgl_fire, pl)
+
+        val l = listen(USR1).unwrap()
+
+        heard = ready(l.fd(), Readable, millis(10000)).unwrap()
+        taken = l.take())
+
+    assert(heard, "the raise in an older thread woke nobody")
+    assert(taken, "the raise in an older thread was not taken")
+end sgl_thread_started_before_the_listener
+
+// ## A listener dropped while its signal is arriving
+//
+// The handler may be running on another thread at the moment a listener closes its descriptor, and the
+// next file opened is given the same number: nothing the handler does may reach that file. Signals are
+// sent with C's own `raise`, since this library's holds the lock a drop takes too.
+
+private extern "raise" sgl_c_raise(sig: int) -> int
+private extern "dup" sgl_dup(fd: int) -> int
+private extern "close" sgl_close(fd: int) -> int
+
+private struct SgHammer
+    done: Atomic[usize]
+
+private sgl_hammer(h: *SgHammer) -> unit
+    for _ in 0..<100000
+        _ = sgl_c_raise(USR1)
+
+    _ = h.done.add(1)
+
+@test("sgl listeners dropped while two threads raise their signal never let the handler write to the file opened next")
+sgl_drop_under_fire()
+    // The watch keeps the handler in, so a USR1 between two listeners does not end the program.
+    val w = watch(USR1).unwrap()
+    val (r, into) = pipe().unwrap()
+    val out = into.fd().unwrap()
+    var h = SgHammer(Atomic(0))
+    val ph = &h
+    var slots: [2]ScopeSlot = [ScopeSlot.new(); 2]
+    var reused = 0
+
+    scope_in(slots[..], (s) ->
+        s.start(&sgl_hammer, ph)
+        s.start(&sgl_hammer, ph)
+
+        while ph.done.load() < 2
+            var l: Option[&Listener] = Some(listen(USR1).unwrap())
+            val fd = l.unwrap().fd()
+
+            l = None
+
+            // The pipe's writing end under the number the listener had.
+            val again = sgl_dup(out)
+
+            if again == fd then reused += 1
+
+            assert_eq(sgl_close(again), 0))
+
+    assert(reused > 0, "no descriptor was given the number of a closed listener")
+    assert_eq(ready(r.fd().unwrap(), Readable, millis(0)), Ok(false))
+    assert(w.take(), "the watch saw none of the signals")
+end sgl_drop_under_fire
+
+// ## Across a fork
+
+@test("sgl a signal a forked child raises is not an arrival here, and the child drops, listens and hears for itself")
+sgl_forked_child_is_its_own()
+    val l = listen(USR1).unwrap()
+
+    fork().unwrap() match
+        InChild ->
+            raise(USR1).unwrap()
+
+            val own = listen(USR1).unwrap()
+
+            raise(USR1).unwrap()
+
+            val heard = ready(own.fd(), Readable, millis(1000)) == Ok(true) && own.take() && !own.take()
+
+            exit_now(if heard then 0 else 1)
+        InParent(child) ->
+            assert_eq(child.wait().unwrap(), Status.Exited(0))
+            assert_eq(ready(l.fd(), Readable, millis(20)), Ok(false))
+            assert(!l.take(), "the child's signal was taken here")
+
+    raise(USR1).unwrap()
+    assert(l.take(), "the listener stopped hearing after the fork")
+end sgl_forked_child_is_its_own
+
+#if linux
+private extern "__errno_location" sgl_errno() -> *i32
+private extern "write" sgl_write(fd: int, from: *const u64, len: usize) -> isize
+
+// The one write the handler makes that fails is to a listener whose counter is full, which this test
+// fills: `write` then sets `errno`, and the handler has to put back what the interrupted code had.
+@test("sgl the handler leaves errno as it found it, even where its write to the listener fails")
+sgl_handler_keeps_errno()
+    val l = listen(USR1).unwrap()
+    var full = 0xfffffffffffffffeu64
+
+    assert_eq(sgl_write(l.fd(), &full, 8), 8)
+
+    *sgl_errno() = 77
+    assert_eq(sgl_c_raise(USR1), 0)
+    assert_eq(*sgl_errno(), 77)
+
+    assert(l.take(), "a full listener was not taken")
+    assert(!l.take(), "a full listener was taken twice")
+
+    *sgl_errno() = 78
+    assert_eq(sgl_c_raise(USR1), 0)
+    assert_eq(*sgl_errno(), 78)
+    assert(l.take(), "the listener stopped hearing once it had been full")
+end sgl_handler_keeps_errno
+#endif
 
 @test("sgl a number that is no signal here, KILL and STOP are refused by listen")
 sgl_bad_numbers_are_refused()

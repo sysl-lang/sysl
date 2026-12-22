@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.process.{capture, run, Output, Status}
-import sysl.fs.{IoError, remove_file, write_text, is_file, is_dir, entries}
+import sysl.fs.{IoError, remove_file, write_text, is_file, is_dir, entries, canonicalize}
 import sysl.text.{join, split, repeat, str_builder, StrBuilder, Search}
 import sysl.env.{get as env_var}
 
@@ -1319,14 +1319,39 @@ end compile_object
 // Where an archiver is looked for, in the order tried. The same list `clang_candidates` is and for
 // the same reason: Homebrew keeps its LLVM off the PATH so as not to shadow the system clang, so on
 // a Mac the capable archiver is commonly installed, working, and invisible to `which`.
+//
+// **Second comes the `llvm-ar` in the directory the PATH's `clang` really lives in.** A Debian or
+// Ubuntu LLVM puts no unversioned `llvm-ar` on the PATH -- only `llvm-ar-18` -- while its `clang` is a
+// link into `/usr/lib/llvm-18/bin`, where an `llvm-ar` sits beside the real one. Found that way, the
+// archiver is also the clang's own version, which is what an archive of bitcode needs.
 private ar_candidates() -> Buf[string]
     var out: Buf[string] = buf()
 
     out.push("llvm-ar")
+
+    ar_beside_clang("clang") match
+        Some(at) -> out.push(at)
+        None -> ()
+
     out.push("/opt/homebrew/opt/llvm/bin/llvm-ar")
     out.push("/usr/local/opt/llvm/bin/llvm-ar")
     out
 end ar_candidates
+
+// The `llvm-ar` beside the file a clang name finally runs -- the PATH searched, every symbolic link
+// followed -- or `None` when the name finds no file. Whether an archiver is there is the caller's
+// question: this names the place only.
+ar_beside_clang(clang: string) -> Option[string]
+    val found = resolved_tool(clang)
+
+    if !is_file(found) then return None
+
+    val real = canonicalize(found) match
+        Ok(p) -> p
+        Err(_) -> return None
+
+    parent_of(real).map((dir) -> join_path(dir, "llvm-ar"))
+end ar_beside_clang
 
 // The archiver to use, or why there is none.
 //

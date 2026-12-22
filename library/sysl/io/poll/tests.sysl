@@ -532,6 +532,28 @@ iop_fewer_slots_than_ready()
     assert_eq(waited(p, got[..], 1000), 2)
     assert_eq(waited(p, got[..], 30), 0)
 
+// A kernel record smaller than an `Event` (epoll's is 16 bytes) once let the kernel be asked for
+// twice the room, and the events written past the slice into whatever followed it.
+@test("iop a wait writes no event past the slice it was handed, however many are ready")
+iop_no_event_past_the_slice()
+    val p = opened()
+    var ends = buf[File]()
+    var got = [Event.none; 8]
+
+    for i in 0..<6
+        val (r, w) = pipe().unwrap()
+
+        p.register(fd_of(w), [Writable], u64(i + 1), OneShot).unwrap()
+        ends.push(r)
+        ends.push(w)
+
+    assert_eq(waited(p, got[0..<1], 1000), 1)
+    assert_eq(waited(p, got[0..<2], 1000), 2)
+
+    for e in got[2..]
+        assert_eq(e.token, Event.none.token)
+        assert(!e.writable)
+
 private poller_fd() -> int
     val p = opened()
     val fd = p.state.fd

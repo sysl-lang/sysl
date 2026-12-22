@@ -163,13 +163,13 @@ What a `Listener` promises:
   which that filter does not hear, so `raise` makes every listener of the signal readable itself; a
   thread-directed signal from code outside this module (`pthread_kill`) is counted and taken but wakes
   nobody.
-- **On Linux** the descriptor is a `signalfd`, which sees only a blocked signal, so **`listen` blocks
-  the signal in the calling thread**, and every thread started afterwards inherits that; the last
-  listener dropped unblocks it in the thread that drops it. A program listens before it starts its
-  threads: an arrival delivered to a thread that never blocked it runs the handler, so it is counted
-  and taken, but wakes nobody. A `take` adds what it reads to the handler's count, which is how a
-  `Watch` of a listened signal sees it. The block stays in this program: every child `sysl.process`
-  starts begins with an empty signal mask, in a group or not.
+- **On Linux** the descriptor is an `eventfd` of its own that the counting handler writes to, so it
+  hears an arrival on whichever thread the system picks to run the handler — a signal sent to the
+  process, one `raise` or `pthread_kill` sends to a single thread, and one that reaches a thread started
+  before the listener was. A signal the program has blocked in every thread is not an arrival until it
+  is unblocked.
+- **No thread's signal mask is touched**, on either system, so a program may listen before or after it
+  starts its threads.
 
 ## Ignoring, and giving the default back
 

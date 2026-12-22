@@ -157,8 +157,15 @@ private divisible(e: *Emit, ll: LType, bits: int, signed: bool, l: Val, r: Val) 
 end divisible
 
 // The `with.overflow` call for `name` (`add`, `sub`, `mul`) at `bits`, taken apart into the wrapped
-// result and the overflow flag.
+// result and the overflow flag. Every checked or trapping sum, difference and product is made here.
+//
+// **A signed 128-bit product is the one exception, made without the intrinsic.** LLVM lowers
+// `llvm.smul.with.overflow.i128` on AArch64 to a call to `__muloti4`, which compiler-rt has and
+// libgcc does not -- so on a Linux host every debug build that multiplied an `i128` failed to link.
+// Every other width LLVM expands itself. `signed_product_128` is that expansion, written here.
 with_overflow(e: *Emit, name: string, bits: int, signed: bool, lv: Val, rv: Val) -> (Val, Val)
+    if name == "mul" && signed && bits == 128 then return signed_product_128(e, lv, rv)
+
     val ity = LInt(bits)
     val fn = llvm_with_overflow(name, signed, ity)
 
@@ -193,6 +200,38 @@ with_overflow(e: *Emit, name: string, bits: int, signed: bool, lv: Val, rv: Val)
     emit(e, InExtract(flag, both, pair, one_index(1)))
     (v, flag)
 end with_overflow
+
+// `l * r` at `i128` and whether it overflowed, with no runtime call: the operands sign-extended to 256
+// bits, whose product is exact, and the product truncated. It overflowed exactly where the truncated
+// product, sign-extended again, is not the exact one.
+private signed_product_128(e: *Emit, lv: Val, rv: Val) -> (Val, Val)
+    val narrow = LInt(128)
+    val wide = LInt(256)
+    val l = fresh_reg(e)
+
+    emit(e, InCast(l, CastSExt, narrow, lv, wide))
+
+    val r = fresh_reg(e)
+
+    emit(e, InCast(r, CastSExt, narrow, rv, wide))
+
+    val exact = fresh_reg(e)
+
+    emit(e, InBin(exact, OpMul, wide, l, r))
+
+    val v = fresh_reg(e)
+
+    emit(e, InCast(v, CastTrunc, wide, exact, narrow))
+
+    val back = fresh_reg(e)
+
+    emit(e, InCast(back, CastSExt, narrow, v, wide))
+
+    val flag = fresh_reg(e)
+
+    emit(e, InIntCmp(flag, INe, wide, back, exact))
+    (v, flag)
+end signed_product_128
 
 // The slot an option is built in, and the label its two arms meet at.
 private struct OptionArms

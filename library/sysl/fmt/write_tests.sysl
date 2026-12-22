@@ -2,7 +2,9 @@ module sysl.fmt
 @tests
 
 import sysl.buf.byte_sink
-import sysl.text.{Search, from_utf8_unchecked}
+import sysl.text.{Search, cstring, from_utf8_unchecked}
+
+private extern "strtod" fwf_strtod(p: *const u8, end: **u8) -> real
 
 // A float written to a sink under a printf conversion, with scratch the caller lends. Two oracles: the
 // host's own `snprintf` for what C prints (`float_tests.sysl`'s `c_format`), and `format_real` -- the
@@ -118,10 +120,33 @@ fwf_hex_matches_c()
     var bad = 0
     var said = ""
 
+    val denormalizing = c_format(5e-324, "%a").starts_with("0x0.")
+
     for i in 0..<5000
         // Every fourth value a subnormal, which `%a` writes normalized.
         val bits = g.next()
         val x = real.from_bits(if i % 4 == 0 then bits & 0x800fffffffffffff else bits)
+
+        // **C leaves a subnormal's leading hex digit unspecified, and glibc writes it denormalized**
+        // (`0x0.7fb32c9efb5e4p-1022` where macOS and sysl write `0x1.feccb27bed79p-1024`). On such a host
+        // a subnormal is no oracle's: it is checked as normalized, and as reading back to itself.
+        if denormalizing && (x.bits() >> 52) & 0x7ff == 0 && x != 0.0
+            val text = written(x, "%a")
+            val body = if text.starts_with("-") then text[1..] else text
+            var end_at: *u8 = null
+
+            if !body.starts_with("0x1.") && body != "0x1p-1074"
+                bad += 1
+                if bad <= 5 then said = said + s"[%a of ${x.bits()}: sysl '$text' is not normalized] "
+
+            val c = cstring(text)
+
+            if fwf_strtod(c.ptr, &end_at) != x
+                bad += 1
+                if bad <= 5 then said = said + s"[%a of ${x.bits()}: sysl '$text' does not read back] "
+
+            continue
+        end if
 
         for spec in specs
             val want = c_format(x, spec)

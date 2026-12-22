@@ -1002,13 +1002,13 @@ println(s[0], s[1], s[2], s[3])
 0.11920291 0.5 0.8807971 0.9820138
 ```
 
-**Each lane is within one ulp of the scalar method's answer** — checked over every `f32` and over a
-dense sweep of `f64` — and is exact wherever the answer is: `exp` of either zero is `1`, of `inf` is
+**Each lane is within one ulp of the correctly rounded answer** — checked over a dense sweep of every
+exponent at both widths — and is exact wherever the answer is: `exp` of either zero is `1`, of `inf` is
 `inf` and of `-inf` is `0`; an answer past the largest finite value is an infinity and one below the
 smallest subnormal is zero, with a subnormal answer rounded once; `tanh` of either zero is that zero,
 of a subnormal is the subnormal, and of an infinity is `±1`; a NaN lane answers a NaN. Where a
-program needs the scalar's exact bits, it calls the scalar; two good implementations of a function
-that is not correctly rounded agree only to the last bit.
+program needs the scalar's exact bits, it calls the scalar: that is the system's libm, whose own answer
+is an ulp or two out and differs between systems, where a lane's bits are the same on all of them.
 
 Being sysl rather than libm, they need no C library and are there on a target without one. A
 half-width lane has no `impl`, as it has no lane-wise square root: widen it to `f32` first.

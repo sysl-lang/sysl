@@ -171,9 +171,9 @@ static int job_signals_reset(void) {
 }
 
 /* The signal mask emptied, in every forked child before it becomes the program -- the `fork` path's
- * half of what `POSIX_SPAWN_SETSIGMASK` does on the other. A mask survives `exec`, and this program
- * blocks signals for its own reasons (a `sysl.signal.listen` on Linux blocks the one it reads from a
- * `signalfd`), none of which a child should inherit. Answers 0 or an `errno`. */
+ * half of what `POSIX_SPAWN_SETSIGMASK` does on the other. A mask survives `exec`, and this program may
+ * block signals for its own reasons (C code of its own that reads one from a `signalfd`, say), none of
+ * which a child should inherit. Answers 0 or an `errno`. */
 static int child_mask_cleared(void) {
     sigset_t none;
 

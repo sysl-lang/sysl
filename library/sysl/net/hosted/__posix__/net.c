@@ -448,6 +448,15 @@ int sysl_net_posix_send_file(int fd, int file, int64_t offset, size_t n, size_t 
     off_t at = (off_t) offset;
 
     if (n > 0x7ffff000) n = 0x7ffff000;
+
+    // Linux refuses a range whose end overflows a 64-bit offset (`EINVAL`), where past the end of the
+    // file is an answer of what was there: no byte lies beyond `INT64_MAX`, so the count stops there.
+    if (offset >= 0 && (uint64_t) n > (uint64_t) (INT64_MAX - offset)) n = (size_t) (INT64_MAX - offset);
+    if (n == 0) {
+        *sent = 0;
+        return 0;
+    }
+
     sigemptyset(&pipe_only);
     sigaddset(&pipe_only, SIGPIPE);
     sigemptyset(&pending);
@@ -471,6 +480,14 @@ int sysl_net_posix_send_file(int fd, int file, int64_t offset, size_t n, size_t 
         *sent = (size_t) k;
         return 0;
     }
+
+    // An offset at or past the most the file system lets a file hold is `EOVERFLOW` -- and as far
+    // past the end of this file as any offset can be, so it answers nothing.
+    if (e == EOVERFLOW) {
+        *sent = 0;
+        return 0;
+    }
+
     errno = e;
     if (e == EINVAL || e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP) return ENOTSUP;
     return failed(fd);
