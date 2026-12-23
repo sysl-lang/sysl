@@ -2786,7 +2786,7 @@ after
 ```
 
 - **A temporary is dropped at the end of its statement**, a value made only to be handed to a call
-  among them.
+  among them; a call that answers a task [lets go of some sooner](/reference/async/#dropping-a-task-cancels-it).
 - **Assigning to a variable drops what it held**, at the assignment. A write to a field of a struct
   with an `invariant` drops it once the struct has been re-checked
   ([errors](/reference/errors/#what-a-write-replaces-is-released-after-the-check)).
@@ -5183,6 +5183,9 @@ named 3
 end of run
 dropped 3
 ```
+
+A plain function whose answer is a `Task` takes over a temporary **task** the same way, and no other
+temporary ([async](/reference/async/#dropping-a-task-cancels-it)).
 
 **Before a tail call between functions of a recursion, a plain counted value is released early.** A
 string, a `Buf`, a weak reference or a `&T` whose type has no `Drop`, dead once the call is made, is

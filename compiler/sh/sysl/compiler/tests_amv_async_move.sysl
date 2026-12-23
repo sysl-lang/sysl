@@ -136,3 +136,296 @@ amv_try_early_return_and_plain_call()
 
         block_on(b())
         """, "dropped 4\nerr bad\ndropped 5\nearly 0\nplain 6\ndropped 6\n")
+
+@test("a task handed to a plain call that answers a task is cancelled when the callee lets go of it")
+amv_forwarders()
+    amv_expect(raw"""
+        struct Own
+            id: int
+
+        impl Drop for Own
+            drop(self)
+                println(s"drop ${self.id}")
+
+        async parked(id: int)
+            defer println(s"  cancelled $id")
+            await park((w) -> ())
+
+        async give_up(t: Task[unit]) -> Option[int]
+            step(t, () -> ())
+            None
+
+        forward(t: Task[unit]) -> Task[Option[int]] = give_up(t)
+        forward2(t: Task[unit]) -> Task[Option[int]] = forward(t)
+
+        struct Fw
+            k: int
+
+            go(self, t: Task[unit]) -> Task[Option[int]] = give_up(t)
+            async ago(self, t: Task[unit]) -> Option[int]
+                step(t, () -> ())
+                None
+
+        trait Fwd
+            run(self, t: Task[unit]) -> Task[Option[int]]
+
+        impl Fwd for Fw
+            run(self, t: Task[unit]) -> Task[Option[int]] = give_up(t)
+
+        trait AFwd
+            async arun(self, t: Task[unit]) -> Option[int]
+
+        impl AFwd for Fw
+            async arun(self, t: Task[unit]) -> Option[int]
+                step(t, () -> ())
+                None
+
+        gen[T](t: Task[T]) -> Task[Option[int]] = giveg(t)
+
+        async giveg[T](t: Task[T]) -> Option[int]
+            step(t, () -> ())
+            None
+
+        say(what: string, o: Option[int]) = println(s"  body $what")
+
+        async run()
+            println("direct")
+            (await give_up(parked(1))) match
+                _ -> println("  body")
+            println("forward")
+            (await forward(parked(2))) match
+                _ -> println("  body")
+            println("forward2")
+            (await forward2(parked(3))) match
+                _ -> println("  body")
+            println("method")
+            (await Fw(1).go(parked(4))) match
+                _ -> println("  body")
+            println("async method")
+            (await Fw(1).ago(parked(5))) match
+                _ -> println("  body")
+            println("dyn")
+            val d: &Fwd = Fw(1)
+            (await d.run(parked(6))) match
+                _ -> println("  body")
+            println("async dyn")
+            val a: &AFwd = Fw(1)
+            (await a.arun(parked(7))) match
+                _ -> println("  body")
+            println("generic")
+            (await gen(parked(8))) match
+                _ -> println("  body")
+            println("closure over plain")
+            val c = (t: Task[unit]) -> forward(t)
+            (await c(parked(9))) match
+                _ -> println("  body")
+            println("boxed closure over async")
+            val b: &Fn(Task[unit]) -> Task[Option[int]] = (t) -> give_up(t)
+            (await b(parked(10))) match
+                _ -> println("  body")
+            println("call argument")
+            say("x", await forward(parked(11)))
+            println("end")
+
+        block_on(run())
+        """, "direct\n  cancelled 1\n  body\nforward\n  cancelled 2\n  body\nforward2\n  cancelled 3\n  body\n" +
+            "method\n  cancelled 4\n  body\nasync method\n  cancelled 5\n  body\ndyn\n  cancelled 6\n  body\n" +
+            "async dyn\n  cancelled 7\n  body\ngeneric\n  cancelled 8\n  body\nclosure over plain\n" +
+            "  cancelled 9\n  body\nboxed closure over async\n  cancelled 10\n  body\ncall argument\n" +
+            "  cancelled 11\n  body x\nend\n")
+
+@test("a forwarded task goes before each use of the awaited answer; a named one and any other owner do not")
+amv_forwarded_positions()
+    amv_expect(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Own
+            id: int
+
+        impl Drop for Own
+            drop(self)
+                println(s"  dropped ${self.id}")
+
+        async parked(id: int)
+            defer println(s"  cancelled $id")
+            await park((w) -> ())
+
+        async give_up(t: Task[unit]) -> Option[int]
+            step(t, () -> ())
+            None
+
+        forward(t: Task[unit]) -> Task[Option[int]] = give_up(t)
+
+        async more(t: Task[unit], n: int) -> bool
+            step(t, () -> ())
+            n < 2
+
+        fmore(t: Task[unit], n: int) -> Task[bool] = more(t, n)
+
+        async list(t: Task[unit]) -> Buf[int]
+            step(t, () -> ())
+            var b: Buf[int] = buf()
+            b.push(7)
+            b.push(8)
+            b
+
+        flist(t: Task[unit]) -> Task[Buf[int]] = list(t)
+
+        async res(t: Task[unit]) -> Result[int, string]
+            step(t, () -> ())
+            Ok(5)
+
+        fres(t: Task[unit]) -> Task[Result[int, string]] = res(t)
+
+        say(o: Option[int]) = println(s"  said ${o.unwrap_or(-1)}")
+
+        async tries() -> Result[int, string]
+            (await fres(parked(6)))? match
+                n ->
+                    println("  body")
+                    Ok(n)
+
+        id(o: &Own) -> &Own = o
+        num(o: &Own) -> int = o.id
+
+        async run()
+            println("val")
+            val v = await forward(parked(1))
+            println("  next")
+            println("if")
+            if (await forward(parked(2))).is_none() then println("  body")
+            println("while")
+            var n = 0
+            while await fmore(parked(3), n)
+                println("  body")
+                n += 1
+            println("for")
+            for x in await flist(parked(4))
+                println(s"  body $x")
+            println("argument")
+            say(await forward(parked(5)))
+            println("?")
+            println(s"  got ${(await tries()).unwrap_or(0)}")
+            println("interpolation")
+            println(s"  hole ${(await forward(parked(7))).is_none()}")
+            println("ordinary")
+            num(id(Own(8))) match
+                k -> println(s"  body $k")
+            println("unawaited")
+            forward(parked(9))
+            println("  next")
+            println("held")
+            val h = forward(parked(10))
+            println("  made")
+            await h
+            println("  awaited")
+            println("named")
+            val p = parked(11)
+            (await forward(p)) match
+                _ -> println("  body")
+            println("end")
+
+        block_on(run())
+        println("done")
+        """, "val\n  cancelled 1\n  next\nif\n  cancelled 2\n  body\nwhile\n  cancelled 3\n  body\n  cancelled 3\n" +
+            "  body\n  cancelled 3\nfor\n  cancelled 4\n  body 7\n  body 8\nargument\n  cancelled 5\n  said -1\n" +
+            "?\n  cancelled 6\n  body\n  got 5\ninterpolation\n  cancelled 7\n  hole true\nordinary\n  body 8\n" +
+            "  dropped 8\nunawaited\n  next\nheld\n  made\n  cancelled 10\n  awaited\nnamed\n  body\nend\n" +
+            "  cancelled 11\ndone\n")
+
+@test("what a forwarder's answer keeps outlives the call: the argument itself, a part of one, one kept elsewhere, an object read through a pointer")
+amv_forwarded_kept()
+    amv_expect(raw"""
+        struct Own
+            id: int
+
+        impl Drop for Own
+            drop(self)
+                println(s"  dropped ${self.id}")
+
+        async work(id: int) -> &Own
+            val o: &Own = Own(id)
+            defer println(s"  left $id")
+            await yield_now()
+            o
+
+        same(t: Task[&Own]) -> Task[&Own] = t
+        first(a: Task[&Own], b: Task[&Own]) -> Task[&Own] = a
+        async pass(t: Task[&Own]) -> &Own = await t
+        fpass(t: Task[&Own]) -> Task[&Own] = pass(t)
+
+        async over(p: *int) -> int
+            await yield_now()
+            *p
+
+        raw(o: &Own) -> Task[int] = over(&o.id)
+
+        struct Two
+            a: Task[&Own]
+            b: Option[Task[&Own]]
+
+        second(t: Two) -> Task[&Own] = t.b.unwrap()
+        left(t: (Task[&Own], Task[&Own])) -> Task[&Own] = pass(t.0)
+        arr(ts: [2]Task[&Own]) -> Task[&Own] = fpass(ts[1])
+        mixed(o: &Own, t: Task[&Own]) -> Task[int] = both(&o.id, t)
+
+        async both(p: *int, t: Task[&Own]) -> int
+            val o = await t
+            await yield_now()
+            *p + o.id
+
+        var kept: Option[Task[&Own]] = None
+
+        keeps(t: Task[&Own]) -> Task[&Own]
+            kept = Some(t)
+            fpass(t)
+
+        pair(a: Task[&Own], b: Task[&Own]) -> Task[int] = sum(a, b)
+        async sum(a: Task[&Own], b: Task[&Own]) -> int = (await a).id + (await b).id
+
+        async run()
+            println("same")
+            (await same(work(1))) match
+                o -> println(s"  read ${o.id}")
+            println("first")
+            (await first(work(2), work(3))) match
+                o -> println(s"  read ${o.id}")
+            println("fpass")
+            (await fpass(work(4))) match
+                o -> println(s"  read ${o.id}")
+            println("raw")
+            (await raw(Own(5))) match
+                n -> println(s"  read $n")
+            println("struct")
+            (await second(Two(work(6), Some(work(7))))) match
+                o -> println(s"  read ${o.id}")
+            println("tuple")
+            (await left((work(8), work(9)))) match
+                o -> println(s"  read ${o.id}")
+            println("array")
+            (await arr([work(10), work(11)])) match
+                o -> println(s"  read ${o.id}")
+            println("mixed")
+            (await mixed(Own(12), work(13))) match
+                n -> println(s"  read $n")
+            println("held")
+            val t = fpass(same(work(14)))
+            val o = await t
+            println(s"  read ${o.id}")
+            println("kept")
+            (await keeps(work(15))) match
+                q -> println(s"  read ${q.id}")
+            println(s"  still ${(await kept.unwrap()).id}")
+            kept = None
+            println("nested")
+            println(s"  sum ${await pair(work(16), fpass(same(work(17))))}")
+            println("end")
+
+        block_on(run())
+        println("done")
+        """, "same\n  left 1\n  read 1\n  dropped 1\nfirst\n  left 2\n  read 2\n  dropped 2\nfpass\n  left 4\n" +
+            "  read 4\n  dropped 4\nraw\n  read 5\n  dropped 5\nstruct\n  left 7\n  read 7\n  dropped 7\ntuple\n" +
+            "  left 8\n  read 8\n  dropped 8\narray\n  left 11\n  read 11\n  dropped 11\nmixed\n  left 13\n" +
+            "  read 25\n  dropped 13\n  dropped 12\nheld\n  left 14\n  read 14\nkept\n  left 15\n  read 15\n" +
+            "  still 15\n  dropped 15\nnested\n  left 16\n  left 17\n  sum 33\n  dropped 17\n  dropped 16\nend\n" +
+            "  dropped 14\ndone\n")
