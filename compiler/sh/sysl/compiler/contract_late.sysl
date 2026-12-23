@@ -211,22 +211,27 @@ private late_stmt(e: *Emit, k: &LateSink, s: TStmt, written: Set[string]) = s ma
     TVarDecl(name, ty, init, _) ->
         k.placed.push(init.kind)
 
-        // New storage nothing else was ever put in is a plain buffer, so only its elements can run
-        // anything; any other view may be keeping an object alive.
-        val made = *init.kind match
-            TSlots(op, _, _, _) -> op == "slot_storage" || op == "try_slot_storage"
-            TBufLit(_, _) -> true
-            TBufFill(_, _, _) -> true
-            _ -> false
-
-        val fresh = made && !written.has(name) && !written.has(OPAQUE)
-        val held = underlying(ty) match
-            Slice(elem, _) -> if fresh then *elem else ty
-            _ -> ty
+        // The variable holds that storage only while nothing else is ever put in it.
+        val held = if written.has(name) || written.has(OPAQUE) then ty else let_go_as(init, ty)
 
         if ends_with_code(e, held, k.viewed && name != k.kept) then k.late.yes = true
     TReturn(value) -> if value.is_some() then k.placed.push(value.unwrap().kind)
     _ -> ()
+
+// What letting go of `x`'s value, a `ty`, may run the teardown of. New storage nothing else was ever put
+// in is a plain buffer, so only its elements can run anything; any other view may be keeping an object
+// alive.
+private let_go_as(x: TExpr, ty: Type) -> Type
+    val made = *x.kind match
+        TSlots(op, _, _, _) -> op == "slot_storage" || op == "try_slot_storage"
+        TBufLit(_, _) -> true
+        TBufFill(_, _, _) -> true
+        _ -> false
+
+    underlying(ty) match
+        Slice(elem, _) -> if made then *elem else ty
+        _ -> ty
+end let_go_as
 
 // One node. A place read on the way to a part of it holds nothing; one read for its value holds a count
 // to the end of its statement, and to the end of the frame where it is too large for a register; a
@@ -278,7 +283,7 @@ private late_expr(e: *Emit, k: &LateSink, x: TExpr)
         if holds_kind(k.places, x.kind) then return
         if !k.ending && !e.layout.indirect(ty) then return
 
-    if ends_with_code(e, ty, k.viewed) then k.late.yes = true
+    if ends_with_code(e, let_go_as(x, ty), k.viewed) then k.late.yes = true
 end late_expr
 
 // The run a `slot_place_run` copies out of: a cut of a place, read where that lies.
