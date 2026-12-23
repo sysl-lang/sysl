@@ -3319,28 +3319,30 @@ private place_image(cx: &Analyzer, place: TExpr) -> Option[TExpr] = *place.kind 
 // `where` predicate is a function, and storage behind one stays code.
 private constrained_image(cx: &Analyzer, name: string, t: TExpr, value: TExpr,
                           target: Type) -> Option[TExpr]
-    val d = target match
-        Constrained(found) -> found
-        _ -> return None
-
-    if d.pred_fn.is_some() then return None
+    if predicated(target) then return None
 
     val inner = static_image(cx, name, value)
 
     if inner.is_none() then return None
 
-    if d.lo.is_some() || d.hi.is_some()
-        val v = const_fold_typed(inner.unwrap(), fold_machine_in(cx))
+    val links = value_checks(value, target)
 
-        if v.is_none() then return None
+    if links.is_empty() then return inner
 
-        if !range_admits(d, v.unwrap())
-            cx.fault(t.span, s"${shown_value(v.unwrap(), target)} is not a value '${type_show(target)}' " +
-                     "admits — module storage over a constant is laid down while compiling, so the " +
-                     "conversion is checked here rather than at startup")
-            return None
-        end if
-    end if
+    val v = const_fold_typed(inner.unwrap(), fold_machine_in(cx))
+
+    if v.is_none() then return None
+
+    for link in links
+        link match
+            Constrained(d) ->
+                if !range_admits(d, v.unwrap())
+                    cx.fault(t.span, s"${shown_value(v.unwrap(), link)} is not a value '${type_show(link)}' " +
+                             "admits — module storage over a constant is laid down while compiling, so the " +
+                             "conversion is checked here rather than at startup")
+                    return None
+                end if
+            _ -> ()
 
     inner
 end constrained_image

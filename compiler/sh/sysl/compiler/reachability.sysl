@@ -985,12 +985,15 @@ private node_names(out: &Live, e: TExpr, tables: Option[Buf[TVtable]])
             if convert.is_some() then add_call(out, convert.unwrap())
         TStructInvCheck(_, _, inv_fn) -> add_call(out, inv_fn)
         TRecheck(_, _, _, inv_fn) -> add_call(out, inv_fn)
-        TConstrainedCheck(_, target) -> take_predicate(out, target)
+        TConstrainedCheck(value, target) -> take_calls(out, value_predicates(value, target))
+        TField(_, _, _) | TIndex(_, _, _) -> if read_under_union(e) then take_calls(out, read_predicates(texpr_type(e)))
+        TConstrainedValid(_, target) -> take_calls(out, checked_with(Some(target)))
+        TConstrainedStep(_, target, _, _) -> take_calls(out, checked_with(Some(target)))
+        TAtomic(op, addr, _, _, _, _) -> take_calls(out, checked_with(atomic_result_check(op, addr)))
         TUpdate(_, _, _, _, dispatch, check, _) ->
             take_dispatch(out, dispatch)
-
-            if check.is_some() then take_predicate(out, check.unwrap())
-        TIncDec(_, _, _, _, check) -> if check.is_some() then take_predicate(out, check.unwrap())
+            take_calls(out, checked_with(check))
+        TIncDec(_, _, _, _, check) -> take_calls(out, checked_with(check))
         TCompare(_, cmps) ->
             for cmp in cmps
                 take_dispatch(out, cmp.dispatch)
@@ -1005,16 +1008,16 @@ private take_write(out: &Live, w: TWrite)
     for item in w.check
         add_call(out, item.inv_fn)
 
-    if w.constraint.is_some() then take_predicate(out, w.constraint.unwrap())
+    take_calls(out, checked_with(w.constraint))
 end take_write
 
 private take_dispatch(out: &Live, d: Option[TDispatch])
     if d.is_some() then add_call(out, d.unwrap().name)
 
-private take_predicate(out: &Live, t: Type) = t match
-    Constrained(d) ->
-        if d.pred_fn.is_some() then add_call(out, d.pred_fn.unwrap())
-    _ -> ()
+private take_calls(out: &Live, names: Buf[string])
+    for name in names
+        add_call(out, name)
+end take_calls
 
 // A call at a slot is answered with the functions every implementation of the trait put there.
 private take_dynamic(out: &Live, tables: Option[Buf[TVtable]], recv: Type, slot: int)

@@ -39,7 +39,7 @@ end atomic_operands
 // The five that are read-modify-write arithmetic, which is the set a pointer is **not** allowed at:
 // adding to an address atomically is a question about pointer arithmetic that the raw tier has no
 // answer for.
-private atomic_arithmetic(name: string) -> bool =
+atomic_arithmetic(name: string) -> bool =
     name == "atomic_add" || name == "atomic_sub" || name == "atomic_and" || name == "atomic_or" ||
     name == "atomic_xor"
 
@@ -75,6 +75,11 @@ atomic_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
 
     var ops: Buf[TExpr] = buf()
 
+    // Which operand the word is left holding: the last, which for a compare-and-swap is the value it
+    // stores and not the one it looks for. An arithmetic form stores what it computes from its operand
+    // (`atomic_result_check`), so none of its operands is one, and a load has none.
+    val stored = if values == 0 || atomic_arithmetic(name) then values else values - 1
+
     for i in 0..<values
         val op = type_expr(cx, args[i + 1], Some(at))
 
@@ -83,7 +88,7 @@ atomic_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
                      s"so argument ${i + 2} is a ${type_show(at)} — this one is a " +
                      s"${type_show(texpr_type(op))}")
 
-        ops.push(op)
+        ops.push(if i == stored then held_by(op, addr) else op)
 
     val ord = atomic_ordering(cx, span, name, args[args.len() - 1])
 
@@ -94,6 +99,16 @@ atomic_call(cx: &Analyzer, span: Span, name: string, args: Buf[Expr]) -> TExpr
 
     TExpr(span, TAtomic(name, addr, ops, ord, at, out))
 end atomic_call
+
+// A value a form stores, checked into the subtype its address points at where that asks something: a
+// write through a pointer is checked however it is spelled (`reference/errors.md`). One that is of the
+// subtype already was checked where it was made.
+private held_by(op: TExpr, addr: TExpr) -> TExpr = underlying(texpr_type(addr)) match
+    Ptr(inner, _, _) ->
+        if checks_values(*inner) && !type_eq(texpr_type(op), *inner) then
+            TExpr(op.span, TConstrainedCheck(op, *inner))
+        else op
+    _ -> op
 
 // `atomic_fence(ord)` -- a barrier with no address, ordering everything around it rather than one
 // access. The one form here that is about the thread instead of about a location.

@@ -821,9 +821,10 @@ private struct CallSink
     add(*self, name: string)
         self.names.push(name)
 
-    // The `where` predicate a check runs, where it runs one (`predicate_of`).
-    check(*self, predicate: Option[string])
-        if predicate.is_some() then self.names.push(predicate.unwrap())
+    // The `where` predicates a check runs (`predicates_of`).
+    check(*self, predicates: Buf[string])
+        for name in predicates
+            self.names.push(name)
 end CallSink
 
 // The names whose slots are this body's own: every `var`/`val` it declares, less any spelling a
@@ -899,11 +900,12 @@ private inert_node(v: &Verdict, calls: &CallSink, exits: &CallSink, q: &QuietSin
 
         _ -> if !inert_leaf(x) then both_refuse(v, q)
 
-// The `where` predicate a compound assignment or a `++` checks its answer with: a call as any other.
-private inert_check(calls: &CallSink, q: &QuietSink, predicate: Option[string])
-    calls.check(predicate)
+// The `where` predicates a compound assignment or a `++` checks its answer with: calls as any other.
+private inert_check(calls: &CallSink, q: &QuietSink, predicates: Buf[string])
+    calls.check(predicates)
 
-    if predicate.is_some() then q.site(Site(predicate.unwrap(), buf(), buf()))
+    for name in predicates
+        q.site(Site(name, buf(), buf()))
 end inert_check
 
 // The place a write lands in, where that is one of `locals` reached without a dereference.
@@ -2270,8 +2272,17 @@ private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &Kin
             calls.check(checked_with(check))
 
         // A subtype's check is a call of its `where` predicate, or two comparisons with a range's ends.
-        TConstrainedCheck(_, target) ->
-            calls.check(predicate_of(target))
+        TConstrainedCheck(value, target) ->
+            calls.check(value_predicates(value, target))
+            v.refuse()
+        TConstrainedValid(_, target) ->
+            calls.check(checked_with(Some(target)))
+            v.refuse()
+        TConstrainedStep(_, target, _, _) ->
+            calls.check(checked_with(Some(target)))
+            v.refuse()
+        TAtomic(op, addr, _, _, _, _) ->
+            calls.check(checked_with(atomic_result_check(op, addr)))
             v.refuse()
 
         TCompare(_, cmps) ->

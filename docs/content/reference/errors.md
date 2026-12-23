@@ -1581,6 +1581,31 @@ A predicate may read module constants, so a range and a table's size can share o
 Where both a range and a predicate are written, **the range is checked first**, so a value the range
 rejects never reaches the predicate.
 
+**A subtype declared over another one asks everything both ask.** The base may itself be a constrained
+type, at any depth, through an alias or a `new`; a value of the type passes the checks of every
+declaration along the way, the innermost first, and the message names the one that refused it:
+
+```sysl
+type Even = int where value % 2 == 0
+type Small = Even within 0..9
+
+var s: Small = 4
+
+s += 2
+println(s, Small::Valid(8), Small::Valid(5), Small::Valid(10))
+
+s++
+println(s)
+```
+
+```output trap
+6 true false false
+```
+
+The increment stops with `value refused by the 'where' predicate of 'Even'`. Two ranges leave what is
+inside both, so `Wide::Last` is 5 for a `type Wide = Narrow within 0..9` over a
+`type Narrow = int within 0..5`.
+
 A non-boolean predicate is reported against the type, without exposing the name of the function the
 compiler generates to hold it:
 
@@ -2126,7 +2151,8 @@ Raw integer arithmetic wraps, and a wrapped result that reaches a produce site i
 range check may not catch. On a `Slot = u8 within 0..<200`, `Slot(150) + Slot(150)` is 300, which
 wraps to 44, and 44 is in range.
 
-So **where an operand came through a `within` type and the operands' declared ranges permit a result
+So **where an operand came through a `within` type (its own range, or that of a type it is declared
+over) and the operands' declared ranges permit a result
 the base width cannot hold, `+`, `-` and `*` detect overflow and trap.** A range narrow enough that
 its results always fit keeps the plain instruction, so a counter, an index and an `x + 1` cost
 nothing extra. A left shift is checked separately: it has no overflow intrinsic, so a bit pushed out
@@ -2199,7 +2225,12 @@ The two sites that come from the type itself rather than from a slot are:
 - **a compound assignment and an increment**, which compute and store in one step and so are checked
   between the two. `a += e` produces exactly what `a = a + e` produces: the operator is applied to a
   base value either way, so `t += 120` on a `Temp = int within -100..100` holding `-50` gives `70`,
-  rather than an error because 120 is out of range.
+  rather than an error because 120 is out of range. An [atomic](/library/sync/) `add`, `sub`, `and`,
+  `or` or `xor` of a word of the type is checked the same way, before the word is written.
+
+A value is asked **every** check of its type, those of the types it is declared over included. A
+value that already has one of those types has passed that type's checks, so only the remaining ones
+run: making a `Small` of an `Even` above asks the range alone.
 
 A value that **already has** the type is not re-checked when it is merely read, passed along, or
 copied — it could not have got there unchecked. Passing one to a *different* subtype over the same
@@ -2328,7 +2359,7 @@ The set is small and closed, and every attribute in it concerns **integer bounds
 |---|---|---|
 | `T::First` | the lower bound | a `T`, a constant, no argument |
 | `T::Last` | the upper bound | a `T`; one *below* the written bound where the range is exclusive |
-| `T::Valid(x)` | whether `x` is in range | takes the **base**; a `bool`, and **total** — it never traps |
+| `T::Valid(x)` | whether `T(x)` would succeed: every range and every predicate holds | takes the **base**; a `bool`, and **total** — it does not trap |
 | `T::Succ(x)` | the next value | a `T` from a `T`; traps at `T::Last` |
 | `T::Pred(x)` | the previous value | a `T` from a `T`; traps at `T::First` |
 | `T::Range` | the range itself | only as a `for` loop's iterable, `First..Last` inclusive, the variable a `T` |
@@ -2393,6 +2424,21 @@ cast after `Valid` returns true is the ordinary way to obtain a value of the typ
 `Succ` and `Pred` **trap** rather than saturating or wrapping, for the same reason: a step past the
 end is not a value of the type, so producing one is the mistake, and no single alternative result
 would suit every caller.
+
+**On a type with a `where` predicate**, `First`, `Last`, `Min`, `Max`, `Succ` and `Pred` give a `T` like
+any other, so they trap where the predicate refuses the integer they arrive at: the predicate says
+nothing about where the next admitted value is. `T::Range` walks every integer between the ends, so it
+is refused for such a type while compiling, as a counted `for` over two of its values is:
+
+```sysl
+type Even = int within 0..9 where value % 2 == 0
+
+for k in Even::Range do println(k)
+```
+
+```error
+'Even::Range' walks every integer between its bounds, and Even's 'where' predicate need not hold for each of them
+```
 
 Two forms are refused. `Range` is meaningful only as an iterable; it names nothing a program can
 hold, because a range is not a type a program can name:

@@ -1,0 +1,406 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.Search
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A subtype declared over another subtype asks everything its chain asks** (`subtype_checks.sysl`):
+// `type Small = Base within 0..9` over `type Base = int where value % 2 == 0` holds no `5`, however the
+// `5` was made. Each site that makes or changes a value is met here with a value one link refuses and
+// the others admit, and with one every link admits (the control).
+//
+// Axes: the site (an initializer, an assignment, an argument, a result, a cast, every compound
+// operator, `++`/`--`, a write through a pointer, a `ref`, a field, an element, a container's slot, an
+// arm of a multi-assignment, a tuple part, a payload, a closure's result, a generic body, a module
+// `var`, a `match` arm's value); the shape (`within` over `where`, `where` over `within`, `where` over
+// `where`, a wider `within` over a narrower one, three links, `new` over a constrained type, through an
+// alias, floats); the `::` attributes; atomics; union reads; constants; the build (debug and
+// `--release`). Skipped, with the reason: a string (a subtype's base is a scalar, which `sbe_` pins) and
+// a decode (a type that checks its values is refused as plain data, which `pln_` pins).
+
+private struct WchCase
+    // What the case is called where it fails.
+    name: string
+
+    // The statements of one arm of `main`, `one` being a 1 no build knows.
+    body: string
+
+    // What it prints, or a part of the report it stops with.
+    want: string
+    stops: bool
+end WchCase
+
+private wch_ok(name: string, body: string, want: string) -> WchCase = WchCase(name, body, want + "\n", false)
+private wch_stop(name: string, body: string, want: string) -> WchCase = WchCase(name, body, want, true)
+
+private wch_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end wch_ready
+
+private wch_head() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.sync.{Atomic, SeqCst}
+
+    type Base = int where value % 2 == 0
+    type Small = Base within 0..9
+    type Digit = int within 0..9
+    type EvenDigit = Digit where value % 2 == 0
+    type Four = Base where value % 4 == 0
+    type Deep = Four within 0..100
+    type Narrow = int within 0..5
+    type Wide = Narrow within 0..9
+    type NewSmall = new Base within 0..9
+    type NewBase = new Base
+    type NewNew = new NewSmall
+    type Alias = Base
+    type Aliased = Alias within 0..9
+    type NotTwo = real where value != 2.0
+    type Real5 = NotTwo within 0.0..5.0
+    type Byte200 = u8 within 0..200
+    type EvenByte = Byte200 where value % 2 == 0
+    type NewByte = new Byte200
+
+    struct Holder
+        s: Small
+
+    struct Box1[T]
+        v: T
+
+    union Cell
+        s: Small
+        i: int
+
+    var kept: Small = 4
+
+    made(n: int) -> Small = n
+    taken(s: Small) = println(s)
+    back[T: Integer](n: int) -> T = T.wrap(n)
+
+    """
+
+// The program of these cases: `main` runs the one its argument numbers.
+private wch_program(cases: []const WchCase) -> string
+    var text = wch_head() + "main(args: []string)\n    var one = int(args.len) - 1\n    var e: Small = 4\n\n" +
+               "    args[1] match\n"
+
+    for i in 0..<cases.len
+        text = text + s"        \"$i\" ->\n"
+
+        for line in cases[i].body.split("\n")
+            text = text + s"            $line\n"
+
+    text + "        else println(one, e)\n"
+end wch_program
+
+// Every case, in a debug build and a `--release` one.
+private wch_all(cases: []const WchCase)
+    if !wch_ready() then return
+
+    for flag in ["--debug", "--release"]
+        val root = make_temp_dir("sysl-wch").unwrap()
+
+        write_text(s"$root/main.sysl", wch_program(cases)).unwrap()
+
+        var flags: [1]string = [flag]
+
+        assert_eq(took_search_flag(flags[..], 0), 1)
+
+        val exe = s"$root/built"
+        val built = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+        reset_search_paths()
+
+        if built.is_err()
+            val why = failure_text(built.unwrap_err())
+
+            remove_dir_all(root).unwrap_or(())
+            assert(false, why)
+        end if
+
+        for i in 0..<cases.len
+            val c = cases[i]
+            val out = capture(exe, [s"$i"], "", [], true).unwrap()
+            val said = out.text + out.err.unwrap_or("")
+
+            if c.stops then assert(!out.status.ok() && said.contains(c.want), s"$flag ${c.name}: $said")
+            else assert(out.status.ok() && said == c.want, s"$flag ${c.name}: $said")
+        end for
+
+        remove_dir_all(root).unwrap_or(())
+    end for
+end wch_all
+
+private wch_refused(text: string, want: string)
+    if !wch_ready() then return
+
+    val root = make_temp_dir("sysl-wch").unwrap()
+
+    write_text(s"$root/main.sysl", wch_head() + text).unwrap()
+
+    val said = emit_llvm_text(s"$root/main.sysl", None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    assert(said.contains(want), said)
+end wch_refused
+
+private wch_by_base() -> string = "value refused by the 'where' predicate of 'Base'"
+
+@test("a value made into 'within' over 'where' is asked the predicate at every place it is made")
+wch_made()
+    val no = wch_by_base()
+
+    wch_all([
+        wch_stop("initializer", "val x: Small = one\nprintln(x)", no),
+        wch_ok("initializer, admitted", "val x: Small = one + 1\nprintln(x)", "2"),
+        wch_stop("initializer, the range", "val x: Small = one + 9\nprintln(x)", "value outside the range of 'Small'"),
+        wch_stop("assignment", "e = one\nprintln(e)", no),
+        wch_stop("argument", "taken(one)", no),
+        wch_ok("argument, admitted", "taken(one + 5)", "6"),
+        wch_stop("result", "println(made(one))", no),
+        wch_stop("cast", "println(int(Small(one)))", no),
+        wch_stop("closure", "val f: &Fn(int) -> Small = x -> x\nprintln(f(one))", no),
+        wch_stop("field at construction", "println(Holder(one).s)", no),
+        wch_stop("element at a literal", "val a: [2]Small = [2, one]\nprintln(a[1])", no),
+        wch_stop("tuple part", "val t: (Small, int) = (one, 1)\nprintln(t.0)", no),
+        wch_stop("payload", "val o: Option[Small] = Some(one)\nprintln(o.unwrap())", no),
+        wch_stop("container", "var b: Buf[Small] = buf()\nb.push(one)\nprintln(b[0])", no),
+        wch_stop("module storage", "kept = one\nprintln(kept)", no),
+        wch_stop("a literal", "val x: Small = 7\nprintln(x)", no),
+        wch_stop("from a wider sibling", "val d: Digit = one\nval x: Small = d\nprintln(x)", no),
+        wch_stop("generic wrap", "println(back[Small](one))", no),
+        wch_stop("match value", "val x: Small = if one == 1 then 3 else 4\nprintln(x)", no)])
+end wch_made
+
+@test("a value changed in place in 'within' over 'where' is asked the predicate, whatever the place")
+wch_changed()
+    val no = wch_by_base()
+
+    wch_all([
+        wch_stop("+=", "e += one\nprintln(e)", no),
+        wch_ok("+=, admitted", "e += one + 1\nprintln(e)", "6"),
+        wch_stop("+=, the range", "e += one + 7\nprintln(e)", "value outside the range of 'Small'"),
+        wch_stop("-=", "e -= one\nprintln(e)", no),
+        wch_stop("/=", "e /= 4 * one\nprintln(e)", no),
+        wch_ok("*=, admitted", "e *= 2 * one\nprintln(e)", "8"),
+        wch_stop("%=", "e %= 3 * one\nprintln(e)", no),
+        wch_stop("^=", "e ^= one\nprintln(e)", no),
+        wch_stop("|=", "e |= one\nprintln(e)", no),
+        wch_ok("&=, admitted", "e &= 6 * one\nprintln(e)", "4"),
+        wch_stop(">>=", "e >>= 2 * one\nprintln(e)", no),
+        wch_ok("<<=, admitted", "e <<= one\nprintln(e)", "8"),
+        wch_stop("++", "e++\nprintln(e)", no),
+        wch_stop("prefix ++", "println(++e)", no),
+        wch_stop("--", "e--\nprintln(e)", no),
+        wch_stop("through a pointer", "val p = &e\n*p = one\nprintln(e)", no),
+        wch_stop("+= through a pointer", "val p = &e\n*p += one\nprintln(e)", no),
+        wch_stop("a ref", "ref r = e\nr += one\nprintln(e)", no),
+        wch_stop("a field", "var h = Holder(4)\nh.s += one\nprintln(h.s)", no),
+        wch_stop("a field, stored", "var h = Holder(4)\nh.s = one\nprintln(h.s)", no),
+        wch_stop("an element", "var a: [2]Small = [2, 4]\na[one] += one\nprintln(a[1])", no),
+        wch_stop("a view's element", "var a: [2]Small = [2, 4]\nval v = a[..]\nv[one] = one\nprintln(a[1])", no),
+        wch_stop("a container's slot", "var b: Buf[Small] = buf()\nb.push(4)\nb[0]++\nprintln(b[0])", no),
+        wch_stop("a generic's field", "var g = Box1[Small](4)\ng.v += one\nprintln(g.v)", no),
+        wch_stop("module storage", "kept++\nprintln(kept)", no),
+        wch_stop("a multi-assignment", "var f: Small = 2\ne, f = 6, one\nprintln(e, f)", no),
+        wch_stop("a compound multi-assignment", "var f: Small = 2\ne, f += 2, one\nprintln(e, f)", no),
+        wch_ok("a compound multi-assignment, admitted", "var f: Small = 2\ne, f += 2, 2\nprintln(e, f)", "6 4")])
+end wch_changed
+
+@test("every shape of chain is asked link by link, base first")
+wch_shapes()
+    wch_all([
+        wch_stop("where over within, the range", "var x: EvenDigit = 4\nx += 5 + one\nprintln(x)",
+                 "value outside the range of 'Digit'"),
+        wch_stop("where over within, the predicate", "var x: EvenDigit = 4\nx += one\nprintln(x)",
+                 "value refused by the 'where' predicate of 'EvenDigit'"),
+        wch_stop("where over within, stored", "val x: EvenDigit = 13 + one\nprintln(x)",
+                 "value outside the range of 'Digit'"),
+        wch_ok("where over within, admitted", "var x: EvenDigit = 4\nx += 3 + one\nprintln(x)", "8"),
+        wch_stop("where over where, the base", "var x: Four = 4\nx++\nprintln(x)", wch_by_base()),
+        wch_stop("where over where, its own", "var x: Four = 4\nx += 1 + one\nprintln(x)",
+                 "value refused by the 'where' predicate of 'Four'"),
+        wch_ok("where over where, admitted", "var x: Four = 4\nx += 3 + one\nprintln(x)", "8"),
+        wch_stop("three links, the first", "var x: Deep = 4\nx += one\nprintln(x)", wch_by_base()),
+        wch_stop("three links, the second", "var x: Deep = 4\nx = 5 + one\nprintln(x)",
+                 "value refused by the 'where' predicate of 'Four'"),
+        wch_stop("three links, the third", "var x: Deep = 100\nx += 3 + one\nprintln(x)",
+                 "value outside the range of 'Deep'"),
+        wch_ok("three links, admitted", "var x: Deep = 4\nx *= 4 * one\nprintln(x)", "16"),
+        wch_stop("a wider range over a narrower", "var x: Wide = 5\nx++\nprintln(x)",
+                 "value outside the range of 'Narrow'"),
+        wch_ok("a wider range, admitted", "var x: Wide = 4\nx++\nprintln(x)", "5"),
+        wch_stop("through an alias", "var x: Aliased = 4\nx++\nprintln(x)", wch_by_base()),
+        wch_ok("through an alias, admitted", "var x: Aliased = 4\nx += 1 + one\nprintln(x)", "6"),
+        wch_stop("a float, the predicate", "var x: Real5 = 1.0\nx += real(one)\nprintln(x)",
+                 "value refused by the 'where' predicate of 'NotTwo'"),
+        wch_stop("a float, the range", "var x: Real5 = 1.0\nx += 4.5 * real(one)\nprintln(x)",
+                 "value outside the range of 'Real5'"),
+        wch_ok("a float, admitted", "var x: Real5 = 1.0\nx += 0.5 * real(one)\nprintln(x)", "1.5")])
+end wch_shapes
+
+@test("a 'new' type over a constrained one asks what it is declared over")
+wch_derived()
+    val no = wch_by_base()
+
+    wch_all([
+        wch_stop("new within over where, ++", "var x = NewSmall(4)\nx++\nprintln(int(x))", no),
+        wch_stop("new within over where, an operator", "val x = NewSmall(4)\nprintln(int(x / 4))", no),
+        wch_ok("new within over where, admitted", "var x = NewSmall(4)\nx += NewSmall(1 + one)\nprintln(int(x + 2))", "8"),
+        wch_stop("a plain new over where, ++", "var x = NewBase(4)\nx++\nprintln(int(x))", no),
+        wch_stop("a plain new over where, an operator", "val x = NewBase(4)\nprintln(int(~x))", no),
+        wch_ok("a plain new over where, admitted", "var x = NewBase(4)\nx += NewBase(8 * one)\nprintln(int(x))", "12"),
+        wch_stop("new over new, the range", "val x = NewNew(8)\nprintln(int(x + x))",
+                 "value outside the range of 'NewSmall'"),
+        wch_stop("new over new, the predicate", "var x = NewNew(8)\nx--\nprintln(int(x))", no),
+        wch_ok("new over new, admitted", "val x = NewNew(4)\nprintln(int(x + x))", "8"),
+        wch_stop("the compiler's own integer methods", "println(int(NewSmall(4).rotate_left(one)))\n" +
+                 "println(int(NewSmall(4).rotate_left(one + one)))", "value outside the range of 'NewSmall'"),
+        wch_ok("those of a transparent subtype are the base's", "val d: Digit = 8\nprintln(d.rotate_left(one))", "16"),
+        wch_stop("stored back into it", "val d: Digit = 8\nval x: Digit = d.rotate_left(one)\nprintln(x)",
+                 "value outside the range of 'Digit'")])
+end wch_derived
+
+// 200 + 156 is 356, which a `u8` holds as 100: even, and inside the range.
+@test("arithmetic wrapping past the base is detected where the range is a link further down")
+wch_overflow()
+    wch_all([
+        wch_stop("where over within", "var x: EvenByte = 200\nx += u8(155 + one)\nprintln(x)", "overflow"),
+        wch_stop("an expression", "val x: EvenByte = 200\nval y: EvenByte = x + u8(155 + one)\nprintln(y)", "overflow"),
+        wch_stop("new over within", "val x = NewByte(200)\nprintln(u8(x + x))", "overflow"),
+        wch_ok("admitted", "var x: EvenByte = 100\nx += u8(99 + one)\nprintln(x)", "200")])
+end wch_overflow
+
+@test("the attributes answer for the whole chain")
+wch_attributes()
+    val no = wch_by_base()
+
+    wch_all([
+        wch_ok("Valid", "println(Small::Valid(4), Small::Valid(one), Small::Valid(9 + one), Small::Valid(8 * one))",
+               "true false false true"),
+        wch_ok("Valid, a wider range", "println(Wide::Valid(4 + one), Wide::Valid(6 * one))", "true false"),
+        wch_ok("Valid, a new type", "println(NewSmall::Valid(4 * one), NewSmall::Valid(3 * one))", "true false"),
+        wch_stop("Succ", "println(Small::Succ(e))", no),
+        wch_stop("Pred", "println(Small::Pred(e))", no),
+        wch_stop("Succ at the narrower end", "val w: Wide = 5\nprintln(Wide::Succ(w))", "'Succ' past the last value"),
+        wch_ok("Succ, admitted", "val w: Wide = 4\nprintln(Wide::Succ(w), Wide::Pred(w))", "5 3"),
+        wch_ok("the ends of a wider range", "println(Wide::First, Wide::Last, Wide::Min, Wide::Max)", "0 5 0 5"),
+        wch_stop("an end the predicate refuses", "println(Small::Last)", no),
+        wch_ok("an end the predicate admits", "println(Small::First)", "0"),
+        wch_ok("Range", "var n = 0\nfor k in Wide::Range do n += k\nprintln(n)", "15")])
+
+    wch_refused("main() = for k in Small::Range do println(k)\n",
+                "'Small::Range' walks every integer between its bounds, and Small's 'where' predicate need not hold " +
+                "for each of them")
+end wch_attributes
+
+@test("an atomic update of a constrained word is checked before the word is written")
+wch_atomics()
+    val no = wch_by_base()
+
+    wch_all([
+        wch_stop("add", "var a: Atomic[Small] = Atomic(4)\nprintln(a.v)\na.add(6)\nprintln(a.v)",
+                 "value outside the range of 'Small'"),
+        wch_stop("sub", "var a: Atomic[Digit] = Atomic(4)\na.sub(5)\nprintln(a.v)", "value outside the range of 'Digit'"),
+        wch_stop("xor", "var a: Atomic[Four] = Atomic(4)\na.xor(8)\natomic_xor(&a.v, one, SeqCst)\nprintln(a.v)", no),
+        wch_stop("wrapping", "var a: Atomic[EvenByte] = Atomic(200)\na.add(156)\nprintln(a.v)", "overflow"),
+        wch_ok("admitted", "var a: Atomic[Small] = Atomic(4)\nprint(a.add(4), a.v, a.sub(2), a.v, a.and(4), a.v, \"\")\n" +
+               "println(a.or(2), a.v, a.xor(2), a.v)", "4 8 8 6 6 4 4 6 6 4"),
+        wch_stop("the raw store", "atomic_store(&e, one, SeqCst)\nprintln(e)", no),
+        wch_stop("the raw swap", "atomic_swap(&e, one, SeqCst)\nprintln(e)", no),
+        wch_stop("the raw compare-and-swap", "atomic_cas(&e, 4, one, SeqCst)\nprintln(e)", no),
+        wch_ok("what a compare-and-swap looks for is no value stored", "println(atomic_cas(&e, one, 6, SeqCst), e)", "4 4")])
+end wch_atomics
+
+@test("a constrained field read out of a union is asked the whole chain, though nothing else makes one")
+wch_union()
+    if !wch_ready() then return
+
+    wch_all([
+        wch_stop("refused", "var u: Cell = Cell(i = one)\nprintln(u.s)", wch_by_base()),
+        wch_ok("admitted", "var u: Cell = Cell(i = 6 * one)\nprintln(u.s)", "6")])
+end wch_union
+
+// The predicate is named by no other node, so the program links only where the read itself reaches it.
+@test("a union field is the only thing that names a predicate, and the program links")
+wch_union_alone()
+    if !wch_ready() then return
+
+    val root = make_temp_dir("sysl-wch").unwrap()
+
+    write_text(s"$root/main.sysl", "type Even = u32 where value % 2 == 0\n\nstruct Pair\n    a: Even\n    b: u32\n\n" +
+               "union U\n    s: Pair\n    i: u64\n\nmain()\n    var u: U = U(i = 6)\n    println(u.s.a)\n").unwrap()
+
+    val exe = s"$root/built"
+    val said = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> capture(exe, [], "", [], true).unwrap().text
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "6\n")
+end wch_union_alone
+
+@test("a constant and module data are held to every link")
+wch_constants()
+    wch_refused("const K: Small = 3\nprintln(K)\n", "'K' is a Small, which is declared over a type whose 'where' predicate")
+    wch_refused("const K = NewSmall(4)\nprintln(int(K))\n", "'where' predicate")
+    wch_refused("const K: Wide = 7\nprintln(K)\n",
+                "'K' is 7, which Wide does not admit — Narrow, which it is declared over, holds 0 to 5")
+    wch_refused("const K: Wide = 11\nprintln(K)\n", "'K' is 11, which Wide does not admit")
+    wch_refused("val t: [2]Wide = [1, 7]\nprintln(t[0])\n", "7 is not a value 'Narrow' admits")
+
+    wch_all([
+        wch_ok("a constant every link admits", "println(int(Wide(5)))", "5"),
+        wch_stop("module storage", "kept = 6\nkept -= one\nprintln(kept)", wch_by_base())])
+end wch_constants
+
+// A value of the base's own type passed its checks when it was made, so going one link further asks
+// that link alone; a predicate that counts its calls says how many ran.
+@test("a link the value's type already stands on is not asked again")
+wch_not_twice()
+    if !wch_ready() then return
+
+    val root = make_temp_dir("sysl-wch").unwrap()
+
+    write_text(s"$root/main.sysl", raw"""
+        var asked = 0
+
+        even(n: int) -> bool
+            asked++
+            n % 2 == 0
+
+        type Even = int where even(value)
+        type Small = Even within 0..9
+        type Four = Small where value % 4 == 0
+
+        main()
+            var n = 4
+            val e: Even = n
+            println(asked)
+
+            val s: Small = e
+            val f: Four = s
+            println(asked, f)
+
+            var t: Small = n
+            println(asked)
+
+            t += 2
+            println(asked, t)
+        """).unwrap()
+
+    val exe = s"$root/built"
+    val said = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) -> failure_text(why)
+        Ok(_) -> capture(exe, [], "", [], true).unwrap().text
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "1\n1 4\n2\n3 6\n")
+end wch_not_twice

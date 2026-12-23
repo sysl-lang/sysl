@@ -1,0 +1,129 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.math.bigint.{BigInt, from_int, sub, cmp}
+
+// **Which checks a value owes to be a value of a constrained subtype** (`reference/errors.md § Where a
+// constraint is checked`).
+//
+// A subtype may be declared over another, so what it asks of a value is written along a chain:
+// `type Small = Base within 0..9` over `type Base = int where even(value)` asks for the range AND for
+// the predicate. Each declaration that asks something is one **link** of the chain, itself a type, and
+// the links are answered here, base first, so that every site that makes or changes a value -- and
+// every walk that has to know which predicates such a site calls -- reads the same list.
+
+// Whether a type asks anything of its values, at any link of its chain. A `new` type that is only
+// `new` asks what its base asks.
+checks_values(t: Type) -> bool = t match
+    Constrained(d) -> !constraint_free(d) || checks_values(d.base)
+    Volatile(inner) -> checks_values(*inner)
+    _ -> false
+
+// Every link of `t`'s chain that asks something, base first: what a value nothing is known of owes.
+all_checks(t: Type) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    push_links(&out, Unknown, t, true)
+    out
+end all_checks
+
+// The links a value of type `from` owes to become a `to`: those of `to`'s chain `from` does not itself
+// stand on, whose checks the value passed when it became a `from`.
+//
+// The link `to` itself is always asked, so passing a value to a different subtype is checked whichever
+// way it goes. A value whose type is already `to` is an operation's result nothing has checked, and
+// owes the whole chain.
+private checks_between(from: Type, to: Type) -> Buf[Type]
+    var out: Buf[Type] = buf()
+
+    push_links(&out, if type_eq(from, to) then Unknown else from, to, true)
+    out
+end checks_between
+
+// What making `value` into a `target` checks (`TConstrainedCheck`).
+//
+// **A literal and an operator's result carry a type nobody checked them against**, so theirs says
+// nothing: a check around them asks everything.
+value_checks(value: TExpr, target: Type) -> Buf[Type] = *value.kind match
+    TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) -> all_checks(target)
+    TBinary(_, _, _, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) | TCast(_, _) -> all_checks(target)
+    _ -> checks_between(texpr_type(value), target)
+
+private push_links(out: *Buf[Type], from: Type, t: Type, itself: bool)
+    t match
+        Constrained(d) ->
+            if !itself && stands_on(from, t) then return
+
+            push_links(out, from, d.base, false)
+
+            if !constraint_free(d) then out.push(t)
+        Volatile(inner) -> push_links(out, from, *inner, itself)
+        _ -> ()
+end push_links
+
+// Whether `link` is `from` or one of the subtypes `from` is declared over.
+private stands_on(from: Type, link: Type) -> bool = from match
+    Constrained(d) -> type_eq(from, link) || stands_on(d.base, link)
+    Volatile(inner) -> stands_on(*inner, link)
+    _ -> false
+
+// The functions a run of checks calls, in the order it calls them: each link's `where` predicate, an
+// ordinary function that may do anything one may. A range is two comparisons and calls nothing.
+predicates_of(links: Buf[Type]) -> Buf[string]
+    var out: Buf[string] = buf()
+
+    for link in links
+        link match
+            Constrained(d) -> if d.pred_fn.is_some() then out.push(d.pred_fn.unwrap())
+            _ -> ()
+
+    out
+end predicates_of
+
+// The predicates making `value` into a `target` calls.
+value_predicates(value: TExpr, target: Type) -> Buf[string] = predicates_of(value_checks(value, target))
+
+// The same for the type a compound assignment or a `++` checks its answer against, where it has one.
+// The answer is the operator's, so it owes the whole chain.
+checked_with(t: Option[Type]) -> Buf[string] =
+    if t.is_some() then predicates_of(all_checks(t.unwrap())) else buf()
+
+// The ends an integer subtype's ranges leave, both included: the higher of the lower ends along the
+// chain and the lower of the upper ones, a value having to be inside every range. An end no link
+// states is `None`.
+subtype_ends(t: Type) -> (Option[BigInt], Option[BigInt])
+    var lo: Option[BigInt] = None
+    var hi: Option[BigInt] = None
+
+    for link in all_checks(t)
+        link match
+            Constrained(d) ->
+                if d.lo.is_some()
+                    val end = decimal_int(finite_end(d.lo.unwrap()))
+
+                    if lo.is_none() || cmp(end, lo.unwrap()) > 0 then lo = Some(end)
+                end if
+
+                if d.hi.is_some()
+                    val written = decimal_int(finite_end(d.hi.unwrap()))
+                    val end = if d.exclusive_hi then sub(written, from_int(1)) else written
+
+                    if hi.is_none() || cmp(end, hi.unwrap()) < 0 then hi = Some(end)
+                end if
+            _ -> ()
+    end for
+
+    (lo, hi)
+end subtype_ends
+
+// The subtype whose checks a read-modify-write form owes the value it stores: the type its address
+// points at, where that asks something. The word is stored at the scalar the subtype is laid out as,
+// so the answer is an operator's and nothing else checks it. The forms that store a value they are
+// handed have it checked as it is handed (`atomics.sysl`).
+atomic_result_check(op: string, addr: TExpr) -> Option[Type]
+    if !atomic_arithmetic(op) then return None
+
+    underlying(texpr_type(addr)) match
+        Ptr(inner, _, _) -> if checks_values(*inner) then Some(*inner) else None
+        _ -> None
+end atomic_result_check

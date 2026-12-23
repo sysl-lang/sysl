@@ -101,19 +101,24 @@ const PredicatesCountEverywhere: bool = false
 // The `where` predicate ONE node runs on a value it makes or changes, which nothing in the tree calls:
 // the type it converts to names it, or the type of the place it writes.
 predicate_refs(out: &Refs, e: TExpr) = *e.kind match
-    TConstrainedCheck(_, target) -> predicate_ref(out, target)
-    TUpdate(_, _, _, _, _, check, _) -> if check.is_some() then predicate_ref(out, check.unwrap())
-    TIncDec(_, _, _, _, check) -> if check.is_some() then predicate_ref(out, check.unwrap())
+    TConstrainedCheck(value, target) -> call_refs(out, value_predicates(value, target))
+    TField(_, _, _) | TIndex(_, _, _) -> if read_under_union(e) then call_refs(out, read_predicates(texpr_type(e)))
+    TConstrainedValid(_, target) -> call_refs(out, checked_with(Some(target)))
+    TConstrainedStep(_, target, _, _) -> call_refs(out, checked_with(Some(target)))
+    TAtomic(op, addr, _, _, _, _) -> call_refs(out, checked_with(atomic_result_check(op, addr)))
+    TUpdate(_, _, _, _, _, check, _) -> call_refs(out, checked_with(check))
+    TIncDec(_, _, _, _, check) -> call_refs(out, checked_with(check))
     _ -> ()
 
 // The same for a write.
 predicate_write_refs(out: &Refs, w: TWrite)
-    if w.constraint.is_some() then predicate_ref(out, w.constraint.unwrap())
+    call_refs(out, checked_with(w.constraint))
 end predicate_write_refs
 
-private predicate_ref(out: &Refs, t: Type) = t match
-    Constrained(d) -> if d.pred_fn.is_some() then out.call(d.pred_fn.unwrap())
-    _ -> ()
+private call_refs(out: &Refs, names: Buf[string])
+    for name in names
+        out.call(name)
+end call_refs
 
 // The same for a write, which carries its dispatched operator and its re-checks as data.
 write_refs(out: &Refs, w: TWrite)

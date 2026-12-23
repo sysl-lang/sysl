@@ -2,8 +2,7 @@ module sh.sysl.compiler
 
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
-import sysl.math.bigint.{BigInt, from_int, mul, sub, add as add_big}
-import sysl.math.decimal.{Decimal, rescale, Rounding}
+import sysl.math.bigint.{BigInt, from_int, mul, add as add_big}
 
 // `T::Attr` -- what a type's own name offers.
 //
@@ -420,11 +419,15 @@ range_subject(cx: &Analyzer, span: Span, iter: Expr) -> Option[Result[(Type, Big
     if d.lo.is_none() || d.hi.is_none() then
         return Some(Err(cx.err(span, s"'$shown::Range' needs a 'within' range")))
 
-    var last = decimal_to_int(finite_end(d.hi.unwrap()))
+    // In the words a counted range of the subtype is refused in (`expr_flow.sysl`'s `counted_type`),
+    // for the same reason.
+    if predicated(ty) then
+        return Some(Err(cx.err(span, s"'$shown::Range' walks every integer between its bounds, and " +
+                                     s"$shown's 'where' predicate need not hold for each of them")))
 
-    if d.exclusive_hi then last = sub(last, from_int(1))
+    val (first, last) = subtype_ends(ty)
 
-    Some(Ok((ty, decimal_to_int(finite_end(d.lo.unwrap())), last)))
+    Some(Ok((ty, first.unwrap(), last.unwrap())))
 end range_subject
 
 // `T::Attr` where `T` is a type parameter of the body being read, whatever this reading bound it to.
@@ -598,35 +601,17 @@ private constrained_attr(cx: &Analyzer, span: Span, d: &ConstrainedType, ty: Typ
 
         val low = attr == "First" || attr == "Min"
 
-        if low
-            if d.lo.is_some() then
-                return TExpr(span, TIntLit(decimal_to_int(finite_end(d.lo.unwrap())), ty))
-            if d.pred_fn.is_some() || unreadable_end(d.base, true) then
-                return cx.err(span, s"'$what' needs a 'within' range")
+        if unreadable_end(ty, low) then return cx.err(span, s"'$what' needs a 'within' range")
 
-            d.base match
-                Constrained(below) -> return constrained_attr(cx, span, below, ty, attr, args)
-                _ -> ()
+        // A range over a narrower one leaves what both hold, so an end is the tightest along the chain.
+        val (first, last) = subtype_ends(ty)
+        val value = if low then first.unwrap_or(min_of(bits, signed)) else last.unwrap_or(max_of(bits, signed))
 
-            return TExpr(span, TIntLit(min_of(bits, signed), ty))
-        end if
+        // The end is a `T`, so a predicate is asked of it as it is of any value made: nothing says an
+        // end of a range is a value the predicate admits.
+        if predicated(ty) then return TExpr(span, TConstrainedCheck(TExpr(span, TIntLit(value, base)), ty))
 
-        if d.hi.is_some()
-            var top = decimal_to_int(finite_end(d.hi.unwrap()))
-
-            if d.exclusive_hi then top = sub(top, from_int(1))
-
-            return TExpr(span, TIntLit(top, ty))
-        end if
-
-        if d.pred_fn.is_some() || unreadable_end(d.base, false) then
-            return cx.err(span, s"'$what' needs a 'within' range")
-
-        d.base match
-            Constrained(below) -> return constrained_attr(cx, span, below, ty, attr, args)
-            _ -> ()
-
-        return TExpr(span, TIntLit(max_of(bits, signed), ty))
+        return TExpr(span, TIntLit(value, ty))
     end if
 
     if attr != "Valid" && attr != "Succ" && attr != "Pred" then
@@ -643,10 +628,6 @@ private constrained_attr(cx: &Analyzer, span: Span, d: &ConstrainedType, ty: Typ
 
     TExpr(span, TConstrainedStep(x.unwrap(), ty, attr == "Succ", ty))
 end constrained_attr
-
-// A bound written on an integer subtype, as the whole number it is. An integer subtype's range is
-// written in integers, so the scale is nothing to round away.
-private decimal_to_int(d: Decimal) -> BigInt = rescale(d, 0, Rounding.Down).coefficient()
 
 // The one operand an attribute that carries one takes, read at the type it wants. Both refusals sit
 // at the attribute's `::` (`span`), where the reference puts them.
