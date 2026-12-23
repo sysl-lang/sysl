@@ -978,6 +978,26 @@ run() -> *int
 'field(&s)' is returned, but it holds the address of a local of 'run', whose storage ends when 'run' returns
 ```
 
+**A `?` is a way out as a `return` is**: what it reads out of a success is still made of the arguments,
+and a failure it hands back may not hold this frame's storage either:
+
+```sysl
+struct At
+    p: *int
+
+check(p: *int) -> Result[int, At] = if *p < 0 then Err(At(p)) else Ok(*p)
+
+run() -> Result[int, At]
+    var n = -1
+    val k = check(&n)?
+
+    Ok(k + 1)
+```
+
+```error
+a failure of 'check(&n)' is returned by '?', but it holds the address of a local of 'run'
+```
+
 **What a value is built of goes wherever any part of it is read out**: a field of a struct or a
 tuple, and an element of an array, a literal's or a local's, is the value it was built from. So
 `[&y][0]` is `&y`, and a closure placed in an array literal and read back out of it is the same closure
@@ -991,6 +1011,50 @@ leak(n: int) -> *int
 
 ```error
 '[&y][0]' is returned, but it holds the address of a local of 'leak', whose storage ends when 'leak' returns
+```
+
+**A call or a store the source does not spell is followed as one it does.** An operator or a comparison
+an `impl` answers is a call of that member, a `?` between two error types a call of `From`, and the end
+of a value with a destructor a call of `drop`; `slot_put`, `atomic_store`, `atomic_swap` and `atomic_cas`
+store what they are given, and the name an `errdefer` binds is the failure on its way out. So an address
+published by an atomic is refused unless the frame takes it back before it ends, as it is with `=`:
+
+```sysl
+import sysl.sync.*
+
+var head: *int = null
+
+published()
+    var n = 4
+
+    atomic_store(&head, &n, Release)
+    println(*head)
+    atomic_store(&head, null, Release)
+
+published()
+println(head == null)
+```
+
+```output
+4
+true
+```
+
+```sysl
+import sysl.sync.*
+
+var head: *int = null
+
+published()
+    var n = 4
+
+    atomic_store(&head, &n, Release)
+
+published()
+```
+
+```error
+'&n' is the address of a local of 'published', and it is stored in 'head', which outlives 'published'
 ```
 
 ```sysl

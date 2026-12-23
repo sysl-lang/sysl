@@ -176,6 +176,9 @@ struct KeepsCx
     drawn: int
     by_rounds: bool
 
+    // The destructor of each type that has one, by the type's `mangle` (`with_effects`).
+    drops: Map[string, string]
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> None
@@ -214,7 +217,8 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsC
                                map(), map(), map(), map(), map(), map(), vtables,
                                map(), buf(), map(), map(), map(), map(), buf(), false, map(), false, map(),
                                0, false, buf(), map(), map(), map(), map(), map(),
-                               if a.closed then tables_by_trait(vtables) else map(), 0, false)
+                               if a.closed then tables_by_trait(vtables) else map(), 0, false,
+                               destructors_by_type(a))
 
     // Every method an `impl` of a trait brought, by the function it was lowered to, and every slot of
     // every table -- an instance of a generic one among them.
@@ -764,6 +768,13 @@ private val WritesQ = "*"
 // body a starter may run past its own return, and of every callee such a body hands the parameter to.
 private val EndlessQ = ";"
 
+// **Put before a question of what a body answers, it asks only of the answers that are failures** --
+// what a `?` on the call hands back. `first(p: *Node) -> Result[*Node, &Error] = Ok(p)` answers `p`,
+// and none of its failures holds it (`fails_with`).
+private val FailsQ = "?"
+
+private answers_asked(q: string, failing: bool) -> string = if failing then FailsQ + q else q
+
 // **Whether `name` may store an address in what the pointer at `i` points at** -- `redirect(pp) = *pp =
 // &slot` -- which a caller handing `&p` must take to leave `p` pointing anywhere (`keeps_flow.sysl`'s
 // `repoint_exposed`). A store through the parameter, or through a pointer nobody can name, writes; so
@@ -798,6 +809,16 @@ end body_keeps_of
 // Whether what `name` answers can be made of the argument at position `i`.
 answers_of(cx: &KeepsCx, name: string, i: usize) -> bool = summary(cx, name, i, AnswersQ).kept
 
+// Whether a failure `name` answers can be made of the argument at position `i` (`FailsQ`).
+private fails_of(cx: &KeepsCx, name: string, i: usize) -> bool =
+    summary(cx, name, i, answers_asked(AnswersQ, true)).kept
+
+// Whether what a `?` hands back, through the conversion between the two error types where there is one,
+// may still be made of the error it read.
+private converted(cx: &KeepsCx, convert: Option[string]) -> bool = convert match
+    Some(name) -> answers_of(cx, name, 0) || through_answers_of(cx, name, 0)
+    None -> true
+
 // The same, following an address through the integers it is computed with -- which is where a store
 // through the answer lands, not what the answer keeps.
 raw_answers_of(cx: &KeepsCx, name: string, i: usize) -> bool = summary(cx, name, i, RawAnswersQ).kept
@@ -822,7 +843,8 @@ borrow_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, i
 through_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, i, ThroughQ)
 
 // Whether what `name` answers can be made of a value it read through the parameter at `i`.
-through_answers_of(cx: &KeepsCx, name: string, i: usize) -> bool = summary(cx, name, i, ThroughAnswersQ).kept
+through_answers_of(cx: &KeepsCx, name: string, i: usize, failing: bool = false) -> bool =
+    summary(cx, name, i, answers_asked(ThroughAnswersQ, failing)).kept
 
 // **What a body lets out of what it reads EXACTLY `steps` steps through the pointer or view at `i`**
 // -- one step: the pointee's own fields and elements; two: what is read through an address one of
@@ -866,9 +888,9 @@ vessel_of(cx: &KeepsCx, name: string, i: usize) -> KeptWhy = summary(cx, name, i
 
 // Whether what `name` answers can be made of a value it read `steps` steps through the parameter at
 // `i` -- past what its type can hold (`reads_past`), of anything it read through it.
-read_answers_of(cx: &KeepsCx, name: string, i: usize, steps: int) -> bool =
-    if reads_past(cx, name, i, steps) then through_answers_of(cx, name, i)
-    else summary(cx, name, i, s"$ReadAnswersQ$steps").kept
+read_answers_of(cx: &KeepsCx, name: string, i: usize, steps: int, failing: bool = false) -> bool =
+    if reads_past(cx, name, i, steps) then through_answers_of(cx, name, i, failing)
+    else summary(cx, name, i, answers_asked(s"$ReadAnswersQ$steps", failing)).kept
 
 // **The same, where the first step goes through one field of the pointee** (`path`, as `read_path_of`
 // takes it): a closure body answering what it reads along one capture's field of its environment
@@ -1084,8 +1106,10 @@ private answer_from_the_top(cx: &KeepsCx, name: string, i: usize, q: string) -> 
         end if
 end answer_from_the_top
 
-private answer(cx: &KeepsCx, name: string, i: usize, q: string) -> KeptWhy
-    val key = s"$q$name|$i"
+private answer(cx: &KeepsCx, name: string, i: usize, asked: string) -> KeptWhy
+    val key = s"$asked$name|$i"
+    val failing = asked.starts_with(FailsQ)
+    val q = if failing then asked[FailsQ.bytes.len..<asked.bytes.len] else asked
     val keeping = q == KeepsQ || q == EndlessQ
     val reading = q.starts_with(ReadQ)
     val read_answering = q.starts_with(ReadAnswersQ)
@@ -1163,7 +1187,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, q: string) -> KeptWhy
     if cx.busy.len() >= MaxNesting
         cx.cuts += 1
         cx.cutting = true
-        cx.deferred.push((name, i, q))
+        cx.deferred.push((name, i, asked))
         return assumed_answer(key)
     end if
 
@@ -1184,10 +1208,10 @@ private answer(cx: &KeepsCx, name: string, i: usize, q: string) -> KeptWhy
     else if q == WritesQ then walk_writes(cx, f, i)
     else if q == ThroughQ then walk_through(cx, f, i)
     else if deep then walk_deep(cx, f, i, path_of(q))
-    else if q == ThroughAnswersQ then walk_answers_through(cx, f, i)
+    else if q == ThroughAnswersQ then walk_answers_through(cx, f, i, failing)
     else if reading then walk_track(read_track(cx, f, i, q), i)
-    else if read_answering then answered(track_along(cx, f, i, false, true, steps_of(q), path_of(q)), f)
-    else walk_answers(cx, f, i, q == RawAnswersQ)
+    else if read_answering then answered(track_along(cx, f, i, false, true, steps_of(q), path_of(q)), f, failing)
+    else walk_answers(cx, f, i, q == RawAnswersQ, failing)
 
     val held_on = keeping || q == ThroughQ || q == VesselQ || reading || deep
     val out = if held_on && f.marks.is_async() then task_held(walked) else walked
@@ -1208,7 +1232,7 @@ private answer(cx: &KeepsCx, name: string, i: usize, q: string) -> KeptWhy
         cx.round.put(key, out)
         cx.assumed.push(key)
         cx.deps.put(key, logged_since(cx, logged))
-        cx.questions.put(key, (name, i, q))
+        cx.questions.put(key, (name, i, asked))
     end if
 
     cx.reads.truncate(logged)
@@ -1524,22 +1548,20 @@ private pointer_deep(cx: &KeepsCx, callee: TExpr, j: usize, path: string) -> Buf
 pointer_reads(cx: &KeepsCx, callee: TExpr, j: usize, steps: int, path: string) -> Buf[(string, KeptAt)] =
     pointer_marked(callee, j, true)
 
-// Whether a call through a function pointer may answer with a value it read through its argument at
-// `j`: it may, since its type cannot say otherwise -- the answer is followed as a call's whose body is
-// not in sight.
-private pointer_through_answers(cx: &KeepsCx, callee: TExpr, j: usize) -> bool = true
-
 // **Whether something can be read through a value of this type**: a pointer to storage with a layout,
 // a view, or an aggregate holding one in place. A box (`&T`) is not one here -- what is read out of a
-// box is the box's own, and every walk follows it already (`carries`).
+// box is the box's own, and every walk follows it already (`carries`). A type nested deeper than this
+// looks may be read through.
 read_through(t: Type, depth: int) -> bool
-    if depth > 6 then return false
+    if depth > 6 then return true
 
     t match
         Ptr(inner, _, _) -> !is_opaque_struct(*inner)
         Slice(_, _) -> true
         Volatile(inner) -> read_through(*inner, depth + 1)
         Array(_, elem, _) -> read_through(*elem, depth + 1)
+        Results(d) -> read_through(Struct(d), depth)
+        Constrained(d) -> read_through(d.base, depth)
         Struct(d) ->
             if is_closure_literal(t) then return false
 
@@ -1674,7 +1696,7 @@ private lent_by_rule(cx: &KeepsCx, f: TFunc, i: usize) -> bool
     // An object -- a callback among them -- is not an address anyone lent, so a body that stores one
     // says so to a call that sees it, whatever reaches it besides. A closure's body is no exception:
     // the closure handed to it may live in the caller's frame, or hold its variables' addresses.
-    if !holds_raw_pointer(f.params[i].1, 0) then return false
+    if !holds_raw_pointer(f.params[i].1) then return false
     if is_closure_body(f) then return true
 
     // **A task cannot keep a trait's promise to borrow**: an async method's body runs after the call
@@ -2591,7 +2613,8 @@ end walk_vessel
 private walk_writes(cx: &KeepsCx, f: TFunc, i: usize) -> KeptWhy
     val w: &Writes = Writes(cx, origins_of(cx, f), s"p$i:", None)
 
-    walk_block_stmts(f.body, expr_walk(false, e -> if w.at.is_none() then write_through(w, e)))
+    walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> if w.at.is_none() then write_through(w, e),
+        x -> if w.at.is_none() then writes_place(w, x.place, x.value, x.value.span), s -> ())))
 
     if w.at.is_none() then not_kept() else KeptWhy(true, "it may write through it", w.at.unwrap(), buf())
 end walk_writes
@@ -2605,14 +2628,7 @@ end Writes
 
 private write_through(w: &Writes, e: TExpr)
     *e.kind match
-        TStore(place, v, _, _) ->
-            val ty = texpr_type(v)
-
-            if !may_hold_pointer(w.cx, ty) && !is_integer_type(ty) then return
-
-            val loc = place_loc(w.org, place)
-
-            if loc == "" || loc.starts_with(w.prefix) || loc.starts_with("d:") then w.at = Some(e.span)
+        TStore(place, v, _, _) -> writes_place(w, place, v, e.span)
         TCall(name, args, _, _) ->
             for k in 0..<args.len()
                 if handed_on(w, args[k]) && writes_of(w.cx, name, k)
@@ -2627,6 +2643,16 @@ private write_through(w: &Writes, e: TExpr)
                 if handed_on(w, arg) then w.at = Some(e.span)
         _ -> ()
 end write_through
+
+private writes_place(w: &Writes, place: TExpr, v: TExpr, at: Span)
+    val ty = texpr_type(v)
+
+    if !may_hold_pointer(w.cx, ty) && !is_integer_type(ty) then return
+
+    val loc = place_loc(w.org, place)
+
+    if loc == "" || loc.starts_with(w.prefix) || loc.starts_with("d:") then w.at = Some(at)
+end writes_place
 
 // Whether an argument may be the parameter's pointer, or one nobody can tell from it.
 private handed_on(w: &Writes, arg: TExpr) -> bool
@@ -2648,8 +2674,8 @@ private walk_deep(cx: &KeepsCx, f: TFunc, i: usize, path: string) -> KeptWhy
 end walk_deep
 
 // Whether what `f` answers can be made of a value it reads through its parameter at `i`.
-private walk_answers_through(cx: &KeepsCx, f: TFunc, i: usize) -> KeptWhy =
-    answered(track_as(cx, f, i, false, true, 0), f)
+private walk_answers_through(cx: &KeepsCx, f: TFunc, i: usize, failing: bool) -> KeptWhy =
+    answered(track_as(cx, f, i, false, true, 0), f, failing)
 
 // `endless` makes a `loop` nothing leaves a way out (`FlowWalk.endless`).
 private walk_track(t: &Track, i: usize, endless: bool = false) -> KeptWhy
@@ -2754,17 +2780,19 @@ private track_stmt_events(t: &Track, s: TStmt) -> Buf[FlowEv]
     note_made(t, v -> walk_stmt(s, v))
 
     s match
-        TWriteStmt(w) -> clear_store(t, evs, w.place, w.value)
+        // A compound write leaves what its place held in what it stores (`whole_write`).
+        TWriteStmt(w) -> clear_store(t, evs, w.place, whole_write(w).value)
         TMultiAssign(writes) ->
             for item in writes
-                clear_store(t, evs, item.place, item.value)
+                clear_store(t, evs, item.place, whole_write(item).value)
         TExprStmt(e) -> top_clears(t, evs, e)
         TVarDecl(n, _, init, _) ->
             top_clears(t, evs, init)
             copy_overwrite(t, evs, n, init)
         _ -> ()
 
-    walk_stmt(s, TWalk(false, e -> kept_at(t, evs, e), w -> stored(t, evs, w.place, w.value), x -> ()))
+    walk_stmt(s, with_effects(t.cx.drops, false, TWalk(false, e -> kept_at(t, evs, e),
+                                                       w -> stored(t, evs, w.place, w.value), x -> ())))
     t.hs.at = ""
     evs.items
 end track_stmt_events
@@ -2777,7 +2805,8 @@ private track_expr_events(t: &Track, e: TExpr) -> Buf[FlowEv]
     rebinds(t, v -> walk_texpr(e, v), evs)
     note_made(t, v -> walk_texpr(e, v))
     top_clears(t, evs, e)
-    walk_texpr(e, TWalk(false, x -> kept_at(t, evs, x), w -> stored(t, evs, w.place, w.value), s -> ()))
+    walk_texpr(e, with_effects(t.cx.drops, false, TWalk(false, x -> kept_at(t, evs, x),
+                                                        w -> stored(t, evs, w.place, w.value), s -> ())))
     t.hs.at = ""
     evs.items
 end track_expr_events
@@ -2790,14 +2819,16 @@ struct EvBuf
 // memory, a store one of its value's type, and a declaration binds its local afresh.
 private stmt_moves(cx: &KeepsCx, evs: &EvBuf, s: TStmt)
     stmt_decl_moves(cx, evs, s)
-    walk_stmt(s, TWalk(false, x -> expr_moves(cx, evs, x), w -> value_moves(cx, evs, texpr_type(w.value)),
-                       x -> stmt_decl_moves(cx, evs, x)))
+    walk_stmt(s, with_effects(cx.drops, false, TWalk(false, x -> expr_moves(cx, evs, x),
+                                                     w -> value_moves(cx, evs, texpr_type(w.value)),
+                                                     x -> stmt_decl_moves(cx, evs, x))))
 end stmt_moves
 
 private piece_moves(cx: &KeepsCx, evs: &EvBuf, e: TExpr)
     expr_moves(cx, evs, e)
-    walk_texpr(e, TWalk(false, x -> expr_moves(cx, evs, x), w -> value_moves(cx, evs, texpr_type(w.value)),
-                        x -> stmt_decl_moves(cx, evs, x)))
+    walk_texpr(e, with_effects(cx.drops, false, TWalk(false, x -> expr_moves(cx, evs, x),
+                                                      w -> value_moves(cx, evs, texpr_type(w.value)),
+                                                      x -> stmt_decl_moves(cx, evs, x))))
 end piece_moves
 
 private stmt_decl_moves(cx: &KeepsCx, evs: &EvBuf, s: TStmt)
@@ -2844,7 +2875,10 @@ private top_clears(t: &Track, evs: &EvBuf, e: TExpr)
                 val loc = translate_loc(t.org, args, c.loc)
 
                 if loc != "" && !loc.starts_with("l:") then evs.items.push(cleared_ev(loc, e.span))
-        _ -> ()
+        _ ->
+            overwrites(e) match
+                Some(w) -> clear_store(t, evs, w.place, w.value)
+                None -> ()
 end top_clears
 
 // A store of something not tracked overwrites what its place held.
@@ -2861,7 +2895,8 @@ private clear_store(t: &Track, evs: &EvBuf, place: TExpr, v: TExpr)
 end clear_store
 
 // Whether what `f` answers can be made of its parameter at `i`.
-private walk_answers(cx: &KeepsCx, f: TFunc, i: usize, raw: bool) -> KeptWhy = answered(track(cx, f, i, raw), f)
+private walk_answers(cx: &KeepsCx, f: TFunc, i: usize, raw: bool, failing: bool) -> KeptWhy =
+    answered(track(cx, f, i, raw), f, failing)
 
 // **What a body answers is asked along its ways** where a local holds a copy of what is tracked: an
 // answer made of a copy every way to it has overwritten -- `var b = a`, `b = &spare`, then `b` -- is not
@@ -2869,14 +2904,14 @@ private walk_answers(cx: &KeepsCx, f: TFunc, i: usize, raw: bool) -> KeptWhy = a
 // arm of an `if` or a `match`, a block's result, a sequence's last), each asked as the walk of the body's
 // ways reaches it as a piece of its own. One it never reaches so -- inside a larger piece, in a loop's
 // value, after a way out -- is asked with no copy overwritten.
-private answered(t: &Track, f: TFunc) -> KeptWhy
-    val ans: &Answers = Answers(buf(), buf())
+//
+// **What a `?` hands back is an answer as a `return`'s value is** (`ways_answered`). With `failing`,
+// only the answers that are failures are asked of (`FailsQ`).
+private answered(t: &Track, f: TFunc, failing: bool) -> KeptWhy
+    val ans: &Answers = Answers(buf(), buf(), failing)
 
-    walk_block_stmts(f.body, stmt_walk(false, s -> s match
-        TReturn(v) -> if v.is_some() then ans.items.push(v.unwrap())
-        _ -> ()))
-
-    if f.body.result.is_some() then answer_leaves(f.body.result.unwrap(), ans)
+    for w in ways_answered(f)
+        if w.failure.is_some() then ans.items.push(w) else answer_leaves(w.value, ans)
 
     t.copies = copy_locals(t)
 
@@ -2889,16 +2924,43 @@ private answered(t: &Track, f: TFunc) -> KeptWhy
         t.gone = buf()
     end if
 
-    for x in ans.items
-        if !holds_node(ans.seen, node_id(x)) && carries(t, x) then keep(t, "", x.span)
+    for w in ans.items
+        if !holds_node(ans.seen, node_id(w.value)) && way_carries(t, ans, w) then keep(t, "", w.value.span)
 
     t.why
 end answered
 
-// What a body answers (`answered`), and the ones the walk of its ways has asked.
+// What a body answers (`answered`), the ones the walk of its ways has asked, and whether only the
+// failures among them count.
 private struct Answers
-    items: Buf[TExpr]
+    items: Buf[WayOut]
     seen: Buf[usize]
+    failing: bool
+
+// Whether what leaves by one way out is made of what is tracked.
+private way_carries(t: &Track, ans: &Answers, w: WayOut) -> bool = w.failure match
+    Some(f) -> (t.raw || may_hold_pointer(t.cx, f.error)) && fails_with(t, w.value) && converted(t.cx, f.convert)
+    None -> if ans.failing then fails_with(t, w.value) else carries(t, w.value)
+
+// **Whether the failure in a result is made of what is tracked**: a result built as a success holds
+// none, and a call's is what the callee's own failures are made of (`fails_of`). A local bound once
+// is what it was bound to. Any other result may hold in its failure whatever it holds.
+private fails_with(t: &Track, e: TExpr) -> bool = *e.kind match
+    TEnumNew(_, v, _) -> !goes_on(v) && carries(t, e)
+    TCall(name, args, ty, _) -> call_answer_carries(t, e, name, args, ty, true)
+    TLoad(n, _) ->
+        if !carries(t, e) then return false
+        if stable_name(t.org, n) == "" then return true
+
+        t.org.inits.get(n) match
+            Some(init) -> fails_with(t, init)
+            None -> true
+    TIf(_, _, _, _) | TMatch(_, _, _) | TBlockExpr(_) | TSeq(_) ->
+        for v in value_parts(e)
+            if fails_with(t, v) then return true
+
+        false
+    _ -> carries(t, e)
 
 // The leaves of an answer the walk of the body's ways reaches as pieces of their own, as `carries`
 // takes them apart.
@@ -2913,7 +2975,7 @@ private answer_leaves(e: TExpr, out: &Answers)
                 block_leaves(arm.body, out)
         TBlockExpr(b) -> block_leaves(b, out)
         TSeq(exprs) -> if !exprs.is_empty() then answer_leaves(exprs[exprs.len() - 1], out)
-        _ -> out.items.push(e)
+        _ -> out.items.push(WayOut(e, None))
 end answer_leaves
 
 private block_leaves(b: TBlock, out: &Answers) = if b.result.is_some() then answer_leaves(b.result.unwrap(), out)
@@ -2924,13 +2986,12 @@ private answer_events(t: &Track, ans: &Answers, e: TExpr) -> Buf[FlowEv]
     val evs = track_expr_events(t, e)
     val id = node_id(e)
 
-    for x in ans.items
-        if node_id(x) == id
+    // One node may be two ways out: `return f(p)?` in a body whose `f(p)?` hands its failure back.
+    for w in ans.items
+        if node_id(w.value) == id
             ans.seen.push(id)
 
-            if carries(t, e) then keep(t, "", e.span)
-
-            break
+            if way_carries(t, ans, w) then keep(t, "", e.span)
         end if
 
     evs
@@ -3536,22 +3597,20 @@ private gather_steps(t: &Track, e: TExpr, out: *Buf[int], depth: int)
             for v in elems
                 element_steps(t, v, out, depth)
         TBufFill(v, _, _) -> element_steps(t, v, out, depth)
-        TSeq(exprs) -> if !exprs.is_empty() then gather_steps(t, exprs[exprs.len() - 1], out, depth + 1)
-        TBlockExpr(b) -> if b.result.is_some() then gather_steps(t, b.result.unwrap(), out, depth + 1)
-        TIf(_, then_block, else_block, _) ->
-            if then_block.result.is_some() then gather_steps(t, then_block.result.unwrap(), out, depth + 1)
-
-            if else_block.is_some() && else_block.unwrap().result.is_some()
-                gather_steps(t, else_block.unwrap().result.unwrap(), out, depth + 1)
-        TMatch(_, arms, _) ->
-            for arm in arms
-                if arm.body.result.is_some() then gather_steps(t, arm.body.result.unwrap(), out, depth + 1)
         TCall(name, args, ty, _) ->
             if may_hold_pointer(t.cx, ty) then call_steps(t, name, args, ty, out, depth)
             if slots_address(t, args, ty) then push_step(out, t.steps - 1)
         TVCall(recv, _, args, ty, _) -> if may_hold_pointer(t.cx, ty) then any_steps(t, with_receiver(recv, args), out, depth)
         TCallPtr(_, args, _, ty) -> if may_hold_pointer(t.cx, ty) then any_steps(t, args, out, depth)
-        _ -> ()
+
+        // A value built around a pointer on the way is not itself one.
+        TStructNew(_, _) | TEnumNew(_, _, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBox(_, _) | TTempAddr(_, _) -> ()
+
+        // Anything else made of a pointer on the way -- a branch, a loop's `break`, what a `?` reads out
+        // -- is that pointer.
+        _ ->
+            for v in value_parts(e)
+                gather_steps(t, v, out, depth + 1)
 end gather_steps
 
 // **A view or a pointer read out of a buffer holding what is tracked is the address of its slots**, as
@@ -3864,8 +3923,10 @@ private track_locals(t: &Track, body: TBlock)
     while t.changed
         t.changed = false
 
-        walk_block_stmts(body, TWalk(false, e -> bind_expr(t, e), w -> bind_store(t, w.place, w.value),
-                                     s -> bind_stmt(t, s)))
+        walk_block_stmts(body, with_effects(t.cx.drops, false, TWalk(false, e -> bind_expr(t, e),
+                                                                     w -> bind_store(t, w.place, w.value),
+                                                                     s -> bind_stmt(t, s))))
+        walk_failure_binders(t.func, s -> bind_stmt(t, s))
 end track_locals
 
 // **The locals whose copy a whole store may overwrite**: each one the body holds what is tracked in,
@@ -3963,7 +4024,8 @@ private rebinds(t: &Track, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
     t.noting = true
     t.noted = buf()
-    walk(TWalk(false, e -> bind_expr(t, e), w -> bind_store(t, w.place, w.value), s -> bind_stmt(t, s)))
+    walk(with_effects(t.cx.drops, false, TWalk(false, e -> bind_expr(t, e), w -> bind_store(t, w.place, w.value),
+                                               s -> bind_stmt(t, s))))
     t.noting = false
 
     var still: Buf[string] = buf()
@@ -4315,15 +4377,11 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
     // its arguments its answer is made of; one through an object or a pointer may be made of any. An
     // answer that is a pointer on the way, read further in than what the walk follows, carries it too
     // (`call_steps`). Only a raw walk follows an integer, and only through a body.
-    TCall(name, args, ty, _) ->
-        (may_hold_pointer(t.cx, ty) || (t.raw && is_integer_type(ty) && t.cx.find(name).is_some())) &&
-            (call_carries(t, name, args, ty) || (t.steps > 0 && !ptr_steps(t, e).is_empty()) ||
-             (may_hold_pointer(t.cx, ty) && reads_vessel(t, args)) || closure_answers(t, name, args))
+    TCall(name, args, ty, _) -> call_answer_carries(t, e, name, args, ty, false)
     TVCall(recv, _, args, ty, _) ->
         may_hold_pointer(t.cx, ty) && (carries(t, recv) || any_carries(t, args))
     TCallPtr(callee, args, _, ty) ->
         may_hold_pointer(t.cx, ty) && (carries(t, callee) || any_carries(t, args))
-    TTry(operand, _, _, _, _, _, _) -> carries(t, operand)
 
     // A field of a value that carries it may be it, and so may a closure's capture read inside its
     // body. A field read through a pointer is somebody else's storage -- but one read out of a box
@@ -4342,28 +4400,13 @@ private carries(t: &Track, e: TExpr) -> bool = *e.kind match
     TSlice(base, _, _, _, ty) -> (t.through || is_array_type(texpr_type(base))) && may_hold_pointer(t.cx, ty) && carries(t, base)
     TConstView(v, _) -> (t.through || is_array_type(texpr_type(v))) && carries(t, v)
     TViewAs(v, ty) -> (t.through || is_array_type(texpr_type(v))) && may_hold_pointer(t.cx, ty) && carries(t, v)
-    TRecheck(after, _, _, _) -> carries(t, after)
-    TSeq(exprs) -> !exprs.is_empty() && carries(t, exprs[exprs.len() - 1])
-    TIf(_, then_block, else_block, _) ->
-        block_carries(t, then_block) || (else_block.is_some() && block_carries(t, else_block.unwrap()))
-    TBlockExpr(b) -> block_carries(t, b)
-    TMatch(_, arms, _) ->
-        var any = false
 
-        for arm in arms
-            if block_carries(t, arm.body) then any = true
+    // A sequence is typed `unit` whatever its last yields.
+    TSeq(_) -> any_carries(t, value_parts(e))
 
-        any
-
-    // A loop's value comes from its `break`s and its `else`.
-    TWhile(_, body, else_block, _) -> loop_carries(t, body, else_block)
-    TDoWhile(body, _, else_block, _) -> loop_carries(t, body, else_block)
-    TLoop(body, _) -> loop_carries(t, body, None)
-    TFor(_, _, _, _, _, body, else_block, _) -> loop_carries(t, body, else_block)
-    TForEach(_, _, _, body, else_block, _) -> loop_carries(t, body, else_block)
-    TIterate(_, _, _, _, _, body, else_block, _) -> loop_carries(t, body, else_block)
-    TCFor(_, _, _, body, else_block, _) -> loop_carries(t, body, else_block)
-    _ -> false
+    // Everything else that is made of other values holds what they do: what a `?` reads out, a branch,
+    // a loop's `break`s. One read out of storage nothing above follows has no parts.
+    _ -> holds_it(t, e) && any_carries(t, value_parts(e))
 
 // Whether a step through `x` reads the value a walk of the value itself follows: `*c`, where `c` holds
 // the address of a copy of the parameter.
@@ -4418,15 +4461,22 @@ is_array_type(ty: Type) -> bool = ty match
     Array(_, _, _) -> true
     _ -> false
 
-private call_carries(t: &Track, name: string, args: Buf[TExpr], ty: Type) -> bool
+// Whether what a call answers is made of what is tracked -- or, with `failing`, what a failure it
+// answers is (`fails_with`).
+private call_answer_carries(t: &Track, e: TExpr, name: string, args: Buf[TExpr], ty: Type, failing: bool) -> bool =
+    (may_hold_pointer(t.cx, ty) || (t.raw && is_integer_type(ty) && t.cx.find(name).is_some())) &&
+        (call_carries(t, name, args, ty, failing) || (t.steps > 0 && !ptr_steps(t, e).is_empty()) ||
+         (may_hold_pointer(t.cx, ty) && reads_vessel(t, args)) || closure_answers(t, name, args))
+
+private call_carries(t: &Track, name: string, args: Buf[TExpr], ty: Type, failing: bool) -> bool
     for i in 0..<args.len()
         if !carries(t, args[i]) then continue
-        if answers_arg(t.cx, name, args, i, ty, t.raw) then return true
-        if reads_on(t, args[i]) && answers_read(t, name, args, i) then return true
+        if answers_arg(t.cx, name, args, i, ty, t.raw) && (!failing || fails_of(t.cx, name, i)) then return true
+        if reads_on(t, args[i]) && answers_read(t, name, args, i, failing) then return true
 
         // An answer read out as far in as the value sits is the value: `get(&b)` answering `*p`.
         for k in value_reads(t, args[i])
-            if read_answers_of(t.cx, name, i, k) then return true
+            if read_answers_of(t.cx, name, i, k, failing) then return true
     end for
 
     false
@@ -4473,11 +4523,11 @@ private is_ptr_type(ty: Type) -> bool = ty match
     Ptr(_, _, _) -> true
     _ -> false
 
-private answers_read(t: &Track, name: string, args: Buf[TExpr], i: usize) -> bool
-    if t.steps == 0 then return through_answers_of(t.cx, name, i)
+private answers_read(t: &Track, name: string, args: Buf[TExpr], i: usize, failing: bool) -> bool
+    if t.steps == 0 then return through_answers_of(t.cx, name, i, failing)
 
     for k in steps_left(t, args[i])
-        if read_answers_of(t.cx, name, i, k) then return true
+        if read_answers_of(t.cx, name, i, k, failing) then return true
 
     false
 end answers_read
@@ -4488,15 +4538,6 @@ private any_carries(t: &Track, es: Buf[TExpr]) -> bool
 
     false
 end any_carries
-
-private block_carries(t: &Track, b: TBlock) -> bool = b.result.is_some() && carries(t, b.result.unwrap())
-
-private loop_carries(t: &Track, body: Buf[TStmt], else_block: Option[TBlock]) -> bool
-    for v in own_break_values(body)
-        if carries(t, v) then return true
-
-    else_block.is_some() && block_carries(t, else_block.unwrap())
-end loop_carries
 
 // Whether a value of this type can hold a raw pointer, through a box as well as in place: a box of a
 // struct that holds one holds it too. **An object behind a trait holds one where some type the
@@ -4523,6 +4564,17 @@ may_hold_pointer(cx: &KeepsCx, t: Type) -> bool = t match
     Slice(elem, _) -> may_hold_pointer(cx, *elem)
     Struct(d) -> aggregate_holds(cx, t, if d.targs.is_empty() then d.base else type_show(t))
     Enum(d) -> aggregate_holds(cx, t, if d.targs.is_empty() then d.base else type_show(t))
+    Results(d) -> may_hold_pointer(cx, Struct(d))
+    Constrained(d) -> may_hold_pointer(cx, d.base)
+    Vector(_, elem, _) -> may_hold_pointer(cx, *elem)
+    _ -> !pointerless(t)
+
+// **The types no value of which holds a pointer, each by name**, so that a type listed neither here nor
+// where this is asked is one that may. A C function pointer names code; an abstract type is asked about
+// where it is instantiated, which is the body a program runs.
+private pointerless(t: Type) -> bool = t match
+    Integer(_, _, _, _) | Floating(_, _, _) | Fixed(_, _, _) | Char | Bool | Unit | VaList | Never | Unknown | Str |
+    CFn(_, _, _) | Abstract(_, _) | ConstArg(_, _, _, _) | Pack(_) | Descriptor(_, _, _) -> true
     _ -> false
 
 private aggregate_holds(cx: &KeepsCx, t: Type, key: string) -> bool
@@ -4555,7 +4607,10 @@ private holds_pointer_within(cx: &KeepsCx, t: Type, seen: *Buf[string]) -> bool 
         None -> (is_closure_literal(t) && !d.fields.is_empty()) ||
             (first_visit(t, seen) && fields_hold_pointer(cx, d.fields, seen))
     Enum(d) -> first_visit(t, seen) && variants_hold_pointer(cx, d.variants, seen)
-    _ -> false
+    Results(d) -> holds_pointer_within(cx, Struct(d), seen)
+    Constrained(d) -> holds_pointer_within(cx, d.base, seen)
+    Vector(_, elem, _) -> holds_pointer_within(cx, *elem, seen)
+    _ -> !pointerless(t)
 
 // **Whether an object of the trait type `tr` may hold a raw pointer, in a build that sees every
 // table**: an object holds what the value it was made from holds, and every such value's type has a
@@ -4575,33 +4630,43 @@ private is_opaque_struct(t: Type) -> bool = t match
 // Whether a value of this type can BE, or hold in place, an address somebody lent -- as against an
 // object behind a reference, which holds only what was captured or stored into it when it was made,
 // and is checked there.
-private holds_raw_pointer(t: Type, depth: int) -> bool
-    if depth > 6 then return false
+private holds_raw_pointer(t: Type) -> bool
+    var seen: Buf[string] = buf()
 
+    holds_raw_within(t, &seen)
+end holds_raw_pointer
+
+// The same, with the structs and enums already being asked about: one that reaches itself through a
+// view answers nothing new for the second asking.
+private holds_raw_within(t: Type, seen: *Buf[string]) -> bool
     t match
         Ptr(inner, _, _) -> !is_opaque_struct(*inner)
-        Volatile(inner) -> holds_raw_pointer(*inner, depth + 1)
-        Array(_, elem, _) -> holds_raw_pointer(*elem, depth + 1)
-        Slice(elem, _) -> holds_raw_pointer(*elem, depth + 1)
+        Volatile(inner) -> holds_raw_within(*inner, seen)
+        Array(_, elem, _) -> holds_raw_within(*elem, seen)
+        Slice(elem, _) -> holds_raw_within(*elem, seen)
+        Results(d) -> holds_raw_within(Struct(d), seen)
+        Constrained(d) -> holds_raw_within(d.base, seen)
         Struct(d) ->
-            if is_closure_literal(t) then return false
+            if is_closure_literal(t) || !first_visit(t, seen) then return false
 
             frozen_element(t) match
-                Some(elem) -> return holds_raw_pointer(elem, depth + 1)
+                Some(elem) -> return holds_raw_within(elem, seen)
                 None -> ()
 
             for item in d.fields
-                if holds_raw_pointer(item.1, depth + 1) then return true
+                if holds_raw_within(item.1, seen) then return true
 
             false
         Enum(d) ->
+            if !first_visit(t, seen) then return false
+
             for v in d.variants
                 for item in v.fields
-                    if holds_raw_pointer(item.1, depth + 1) then return true
+                    if holds_raw_within(item.1, seen) then return true
 
             false
         _ -> false
-end holds_raw_pointer
+end holds_raw_within
 
 // **A frozen buffer holds an address only where its elements do** (`library/sysl/buf/frozen.sysl`),
 // as a view does: its `*T` names the storage `freeze()` took out of a buffer, which is the heap's and
@@ -4820,11 +4885,13 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
         _ -> ()))
 
     if !probe
-        walk_block_stmts(f.body, TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value),
-                                       s -> s match
+        val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
             TVarDecl(n, ty, init, _) ->
                 if may_hold_pointer(cx, ty) then ft.binds.push((n, init, false)) else ft.flat.push(n)
-            _ -> ()))
+            _ -> ())
+
+        walk_block_stmts(f.body, with_effects(cx.drops, true, points))
+        walk_failure_binders(f, points.on_stmt)
 
         for p in f.params
             if !may_hold_pointer(cx, p.1) then ft.flat.push(p.0)
@@ -4835,9 +4902,10 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     while ft.changed
         ft.changed = false
 
-        walk_block_stmts(f.body, TWalk(false, e -> frame_bind_expr(ft, e),
-                                       w -> frame_bind_store(ft, w.place, w.value),
-                                       s -> frame_bind_stmt(ft, s)))
+        walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> frame_bind_expr(ft, e),
+                                                                    w -> frame_bind_store(ft, w.place, w.value),
+                                                                    s -> frame_bind_stmt(ft, s))))
+        walk_failure_binders(f, s -> frame_bind_stmt(ft, s))
 
     // What is handed somewhere that a clear may yet take back is refused only if it is still there
     // at a way out.
@@ -4852,16 +4920,91 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     // **Only an answer that can hold an address hands one back**: a body whose last expression is a
     // call answering a pointer, in a function that answers nothing, throws the pointer away. An
     // address answered as an integer is a number.
-    if may_hold_pointer(cx, f.ret_ty)
-        walk_block_stmts(f.body, stmt_walk(false, s -> s match
-            TReturn(v) -> if v.is_some() then returned_frame(ft, v.unwrap())
-            _ -> ()))
+    for way in ways_answered(f)
+        way.failure match
+            Some(failed) ->
+                if may_hold_pointer(cx, failed.error) && converted(cx, failed.convert) then returned_failure(ft, way.value)
+            None -> if may_hold_pointer(cx, f.ret_ty) then returned_frame(ft, way.value)
 
-        if f.body.result.is_some() then returned_frame(ft, f.body.result.unwrap())
-    end if
+    if probe
+        walk_block_stmts(f.body, stmt_walk(false, s -> s match
+            TBecome(call) -> probe_become(ft, call)
+            _ -> ()))
 
     w.taken_back
 end frame_walk
+
+// **A `become` leaves the frame before its callee runs**, so every closure handed to the callee is one
+// something reaches after the frame, whatever the callee does with it.
+private probe_become(ft: &FrameTrack, call: TExpr)
+    var handed: Buf[TExpr] = buf()
+
+    *call.kind match
+        TCall(_, args, _, _) -> handed = args
+        TVCall(recv, _, args, _, _) -> handed = with_receiver(recv, args)
+        TCallPtr(_, args, _, _) -> handed = args
+        _ -> handed = value_parts(call)
+
+    for arg in handed
+        val core = frame_core(ft, arg)
+
+        if core.is_some()
+            ft.faults.items.push((ft.scope, arg.span, probe_why(core.unwrap(),
+                s"it is handed on by a 'become' ${probe_line(ft.scope, arg.span)}, after which '${ft.owner}' is gone")))
+        end if
+    end for
+end probe_become
+
+// **What a `?` hands back leaves as a `return`'s value does**: a failure holding this frame's storage
+// outlives it.
+private returned_failure(ft: &FrameTrack, v: TExpr)
+    val core = failure_core(ft, v)
+
+    if core.is_none() then return
+
+    if ft.probe
+        ft.faults.items.push((ft.scope, v.span, probe_why(core.unwrap(),
+            s"a failure holding it is returned from '${ft.owner}' ${probe_line(ft.scope, v.span)}")))
+        return
+    end if
+
+    ft.faults.items.push((ft.scope, v.span,
+        s"a failure of '${value_text(ft.scope, v)}' is returned by '?', but it holds ${core.unwrap()}, whose " +
+        s"storage ends when '${ft.owner}' returns — return the value itself, or take the storage from the " +
+        "caller as a '*T' parameter"))
+end returned_failure
+
+// What frame storage the failure in a result is, or holds the address of (`fails_with`, asked of a
+// frame).
+private failure_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
+    TEnumNew(_, v, _) -> if goes_on(v) then None else frame_core(ft, e)
+    TCall(name, args, ty, _) ->
+        if ft.probe then held_text(probe_answer(ft, name, args, ty, true)) else answer_core(ft, name, args, ty, true)
+    TLoad(n, _) ->
+        val whole = frame_core(ft, e)
+
+        if whole.is_none() then return None
+
+        for item in ft.inits
+            if item.0 == n then return failure_core(ft, item.1)
+
+        whole
+    TIf(_, _, _, _) | TMatch(_, _, _) | TBlockExpr(_) | TSeq(_) ->
+        var all = ""
+
+        for v in value_parts(e)
+            val c = failure_core(ft, v)
+
+            if c.is_some() && !ft.probe then return c
+
+            all = all + c.unwrap_or("")
+        end for
+
+        held_text(all)
+    _ -> frame_core(ft, e)
+
+// The closures a probe's text names, or none.
+private held_text(text: string) -> Option[string] = if text == "" then None else Some(text)
 
 // **A pointer handed back is lent for as long as what it was made of**, so a function may not hand
 // back one made of its own frame's storage -- through a local that holds the address, a struct built
@@ -5091,16 +5234,16 @@ private frame_stmt_events(ft: &FrameTrack, s: TStmt) -> Buf[FlowEv]
     ft.hs.at = stmt_handle(ft.hs, s)
 
     s match
-        TWriteStmt(w) -> frame_clear_store(ft, evs, w.place, w.value)
+        TWriteStmt(w) -> frame_clear_store(ft, evs, w.place, whole_write(w).value)
         TMultiAssign(writes) ->
             for item in writes
-                frame_clear_store(ft, evs, item.place, item.value)
+                frame_clear_store(ft, evs, item.place, whole_write(item).value)
         TExprStmt(e) -> frame_top_clears(ft, evs, e)
         TVarDecl(_, _, init, _) -> frame_top_clears(ft, evs, init)
         _ -> ()
 
-    walk_stmt(s, TWalk(false, e -> frame_event_at(ft, evs, e), w -> frame_stored(ft, evs, w.place, w.value),
-                       x -> ()))
+    walk_stmt(s, with_effects(ft.cx.drops, true, TWalk(false, e -> frame_event_at(ft, evs, e),
+                                                       w -> frame_stored(ft, evs, w.place, w.value), x -> ())))
     ft.hs.at = ""
     evs.items
 end frame_stmt_events
@@ -5111,8 +5254,8 @@ private frame_expr_events(ft: &FrameTrack, e: TExpr) -> Buf[FlowEv]
     piece_moves(ft.cx, evs, e)
     ft.hs.at = expr_handle(ft.hs, e)
     frame_top_clears(ft, evs, e)
-    walk_texpr(e, TWalk(false, x -> frame_event_at(ft, evs, x), w -> frame_stored(ft, evs, w.place, w.value),
-                        s -> ()))
+    walk_texpr(e, with_effects(ft.cx.drops, true, TWalk(false, x -> frame_event_at(ft, evs, x),
+                                                        w -> frame_stored(ft, evs, w.place, w.value), s -> ())))
     ft.hs.at = ""
     evs.items
 end frame_expr_events
@@ -5125,7 +5268,10 @@ private frame_top_clears(ft: &FrameTrack, evs: &EvBuf, e: TExpr)
                 val loc = translate_loc(ft.org, args, c.loc)
 
                 if loc != "" && !loc.starts_with("l:") then evs.items.push(cleared_ev(loc, e.span))
-        _ -> ()
+        _ ->
+            overwrites(e) match
+                Some(w) -> frame_clear_store(ft, evs, w.place, w.value)
+                None -> ()
 end frame_top_clears
 
 private frame_clear_store(ft: &FrameTrack, evs: &EvBuf, place: TExpr, v: TExpr)
@@ -6164,58 +6310,31 @@ private frame_core(ft: &FrameTrack, e: TExpr) -> Option[string] =
 // The closure literals a value is, or is built around, each by its marker. **Every one is named**,
 // not the first, since each is decided on its own -- and a closure capturing another holds it, by
 // value or by address, so the inner one goes wherever the outer one does.
-private probe_core(ft: &FrameTrack, e: TExpr) -> Option[string]
-    val text = probe_text(ft, e)
-
-    if text == "" then None else Some(text)
-end probe_core
+private probe_core(ft: &FrameTrack, e: TExpr) -> Option[string] = held_text(probe_text(ft, e))
 
 private probe_text(ft: &FrameTrack, e: TExpr) -> string = *e.kind match
     TStructNew(st, args) ->
         val own = if is_followed(ft.cx.an, st.base) then closure_marker(st.base) else ""
 
         own + probe_all(ft, args)
-    TLoad(n, _) -> ft.core_of(n).unwrap_or("")
 
-    // The address of a local holding a closure reaches the closure through it.
-    TAddrOf(place, _) -> local_root(ft.refs, place) match
-        Some(n) -> ft.core_of(n).unwrap_or("")
-        None -> ""
-    TEnumNew(_, _, args) -> probe_all(ft, args)
-    TArrayLit(elems, _) -> probe_all(ft, elems)
-    TArrayFill(v, _) -> probe_text(ft, v)
-    TBufLit(elems, _) -> probe_all(ft, elems)
-    TBufFill(v, _, _) -> probe_text(ft, v)
-    TBox(v, _) -> probe_text(ft, v)
-    TErase(v, _, _) -> probe_text(ft, v)
-    TCast(v, _) -> probe_text(ft, v)
-    TField(r, _, _) -> probe_text(ft, r)
+    // A `ref` stands for the place it names.
+    TLoad(n, _) ->
+        for item in ft.refs
+            if item.0 == n then return probe_text(ft, item.1)
 
-    // An element of an array is part of the array's value, as a field is of a struct's: what
-    // `[make(f)][0]` answers is whatever the literal was built around.
-    TIndex(r, _, _) -> if is_array_type(texpr_type(r)) then probe_text(ft, r) else ""
+        ft.core_of(n).unwrap_or("")
+
+    // The address of storage holding a closure reaches the closure through it.
+    TAddrOf(place, _) -> probe_text(ft, place)
+
+    // An element of an array or a view may be any the storage holds: what `[make(f)][0]` answers is
+    // whatever the literal was built around.
+    TIndex(r, _, _) -> probe_text(ft, r)
     TDeref(r, _) -> probe_text(ft, r)
-    TSeq(exprs) -> if exprs.is_empty() then "" else probe_text(ft, exprs[exprs.len() - 1])
-    TBlockExpr(b) -> probe_block(ft, b)
-    TIf(_, then_block, else_block, _) ->
-        probe_block(ft, then_block) + (if else_block.is_some() then probe_block(ft, else_block.unwrap()) else "")
-    TMatch(_, arms, _) ->
-        var all = ""
-
-        for arm in arms
-            all = all + probe_block(ft, arm.body)
-
-        all
-    TCall(name, args, ty, _) ->
-        var all = ""
-
-        for i in 0..<args.len()
-            if answers_arg(ft.cx, name, args, i, ty, false) || probe_answers_through(ft, name, args[i], i) ||
-               (i == 0 && reads_buffer_slots(ft, name, ty))
-                all = all + probe_text(ft, args[i])
-        end for
-
-        all
+    TSlots(_, args, _, _) -> probe_all(ft, args)
+    TAtomic(_, addr, ops, _, _, _) -> probe_text(ft, addr) + probe_all(ft, ops)
+    TCall(name, args, ty, _) -> probe_answer(ft, name, args, ty, false)
 
     // A call through an object answers with its receiver as readily as a direct one with an argument:
     // `reactive(() -> …).on_tap(f)` hands back the object holding the closure.
@@ -6231,28 +6350,40 @@ private probe_text(ft: &FrameTrack, e: TExpr) -> string = *e.kind match
         end for
 
         all
-    TCallPtr(callee, args, _, ty) ->
-        var all = ""
 
-        for j in 0..<args.len()
-            val read = may_hold_pointer(ft.cx, ty) && asks_through(ft.cx, texpr_type(args[j]))
+    // A function pointer's type cannot say what the call answers with, so it may be any argument.
+    TCallPtr(_, args, _, ty) -> if may_hold_pointer(ft.cx, ty) then probe_all(ft, args) else ""
 
-            if read && pointer_through_answers(ft.cx, callee, j) then all = all + probe_text(ft, args[j])
-        end for
+    // **Everything else holds what it is made of** (`value_parts`, which every node is listed in): what
+    // `?` or `await` reads out, a loop's `break`s, a weak reference asked for its object. A node read as
+    // holding nothing would leave its closure in a frame it outlives.
+    _ -> probe_all(ft, value_parts(e))
 
-        all
-    _ -> ""
+// The closures a call's answer may hold: an argument's, where the callee answers with it or with what
+// it reads through it -- or, with `failing`, where a failure it answers does (`fails_of`).
+private probe_answer(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type, failing: bool) -> string
+    var all = ""
+
+    for i in 0..<args.len()
+        val itself = answers_arg(ft.cx, name, args, i, ty, false) && (!failing || fails_of(ft.cx, name, i))
+
+        if itself || probe_reads_through(ft.cx, name, args[i], i) || (i == 0 && reads_buffer_slots(ft.cx, name, ty))
+            all = all + probe_text(ft, args[i])
+    end for
+
+    all
+end probe_answer
 
 // **What a `Buf`'s own member answers out of its slots may be what was put in them** (for a probe):
 // `handed(f)[0]` is `*index_place(handed(f), 0)`, and the closure the answered buffer holds is in
 // that slot.
-private reads_buffer_slots(ft: &FrameTrack, name: string, ty: Type) -> bool =
-    may_hold_pointer(ft.cx, ty) && name.starts_with(module_qualify("sysl.buf", "Buf") + ".")
+reads_buffer_slots(cx: &KeepsCx, name: string, ty: Type) -> bool =
+    may_hold_pointer(cx, ty) && name.starts_with(module_qualify("sysl.buf", "Buf") + ".")
 
 // **A call answering with a value it read through a pointer or a view it was handed answers with the
 // closures that argument reaches** (for a probe): `first([f, g])`, `get(&s)`.
-private probe_answers_through(ft: &FrameTrack, name: string, arg: TExpr, i: usize) -> bool =
-    asks_through(ft.cx, texpr_type(arg)) && through_answers_of(ft.cx, name, i)
+probe_reads_through(cx: &KeepsCx, name: string, arg: TExpr, i: usize) -> bool =
+    asks_through(cx, texpr_type(arg)) && through_answers_of(cx, name, i)
 
 private probe_all(ft: &FrameTrack, es: Buf[TExpr]) -> string
     var all = ""
@@ -6262,9 +6393,6 @@ private probe_all(ft: &FrameTrack, es: Buf[TExpr]) -> string
 
     all
 end probe_all
-
-private probe_block(ft: &FrameTrack, b: TBlock) -> string =
-    if b.result.is_some() then probe_text(ft, b.result.unwrap()) else ""
 
 // Whether a closure literal is one a probe decides: one with a capture it could hold by reference.
 is_probe_candidate(a: &Analysis, base: string) -> bool = a.closure_refs.get(base) match
@@ -6284,9 +6412,6 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
     TAddrOf(place, _) -> frame_place(ft, place)
     TTempAddr(_, _) -> Some(s"the address of a value made in place in '${ft.owner}'")
     TLoad(n, ty) -> if may_hold_pointer(ft.cx, ty) then ft.core_of(n) else None
-    TStructNew(_, args) -> if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, args) else None
-    TEnumNew(_, _, args) -> if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, args) else None
-    TArrayLit(elems, _) -> if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, elems) else None
     TBox(v, _) -> frame_core(ft, v)
     TErase(v, _, _) -> frame_core(ft, v)
 
@@ -6298,20 +6423,10 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
     // An element of an array in place is part of its value, as a field is: `[&y][0]` is `&y`.
     TIndex(r, _, ty) ->
         if may_hold_pointer(ft.cx, ty) && is_array_type(texpr_type(r)) then frame_core(ft, r) else None
-    TSeq(exprs) -> if exprs.is_empty() then None else frame_core(ft, exprs[exprs.len() - 1])
-    TBlockExpr(b) -> block_core(ft, b)
-    TIf(_, then_block, else_block, _) ->
-        val c = block_core(ft, then_block)
 
-        if c.is_some() || else_block.is_none() then c else block_core(ft, else_block.unwrap())
-    TMatch(_, arms, _) ->
-        var found: Option[string] = None
-
-        for arm in arms
-            if found.is_none() then found = block_core(ft, arm.body)
-
-        found
-    TCall(name, args, ty, _) -> if may_hold_pointer(ft.cx, ty) then answer_core(ft, name, args, ty) else None
+    // A sequence is typed `unit` whatever its last yields.
+    TSeq(_) -> first_core(ft, value_parts(e))
+    TCall(name, args, ty, _) -> if may_hold_pointer(ft.cx, ty) then answer_core(ft, name, args, ty, false) else None
     TVCall(recv, slot, args, ty, _) ->
         if !may_hold_pointer(ft.cx, ty) then return None
 
@@ -6323,21 +6438,26 @@ private rule_core(ft: &FrameTrack, e: TExpr) -> Option[string] = *e.kind match
             if c.is_some() && vcall_answers(ft.cx, recv, slot, k, ty) then return c
 
         None
-    _ -> None
+
+    // Everything else that is made of other values holds what they do (`value_parts`).
+    _ -> if may_hold_pointer(ft.cx, texpr_type(e)) then first_core(ft, value_parts(e)) else None
 
 // The frame storage a call's answer may be made of: an argument's, where the callee answers with it,
 // or what the storage an argument points at holds, where the callee answers with what it reads
 // through it (`get(&h)` answering `h.p`).
-private answer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type) -> Option[string]
+//
+// With `failing`, what a failure it answers may be made of (`failure_core`).
+private answer_core(ft: &FrameTrack, name: string, args: Buf[TExpr], ty: Type, failing: bool) -> Option[string]
     for i in 0..<args.len()
         val c = frame_core(ft, args[i])
+        val itself = c.is_some() && answers_arg(ft.cx, name, args, i, ty, false)
 
-        if c.is_some() && answers_arg(ft.cx, name, args, i, ty, false) then return c
+        if itself && (!failing || fails_of(ft.cx, name, i)) then return c
 
         if !asks_through(ft.cx, texpr_type(args[i])) || ft.cx.find(name).is_none() then continue
 
         for r in read_cores(ft, args[i])
-            if read_answers_of(ft.cx, name, i, r.0) then return Some(r.1)
+            if read_answers_of(ft.cx, name, i, r.0, failing) then return Some(r.1)
     end for
 
     None
@@ -6796,18 +6916,7 @@ private addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int
         TErase(v, _, _) -> addrs(ft, v, out, depth + 1)
         TCast(v, _) -> addrs(ft, v, out, depth + 1)
         TFloorCast(v, _) -> addrs(ft, v, out, depth + 1)
-        TTry(operand, _, _, _, _, _, _) -> addrs(ft, operand, out, depth + 1)
-        TRecheck(after, _, _, _) -> addrs(ft, after, out, depth + 1)
-        TStore(_, v, _, _) -> addrs(ft, v, out, depth + 1)
-        TSeq(exprs) -> if !exprs.is_empty() then addrs(ft, exprs[exprs.len() - 1], out, depth + 1)
-        TBlockExpr(b) -> block_addrs(ft, b, out, depth)
-        TIf(_, then_block, else_block, _) ->
-            block_addrs(ft, then_block, out, depth)
-
-            if else_block.is_some() then block_addrs(ft, else_block.unwrap(), out, depth)
-        TMatch(_, arms, _) ->
-            for arm in arms
-                block_addrs(ft, arm.body, out, depth)
+        TSeq(_) -> all_addrs(ft, value_parts(e), out, depth)
         TBinary(_, left, right, ty) ->
             if may_hold_pointer(ft.cx, ty)
                 addrs(ft, left, out, depth + 1)
@@ -6823,15 +6932,20 @@ private addrs(ft: &FrameTrack, e: TExpr, out: *Buf[(string, string)], depth: int
         TNullLit(_) -> ()
         TZero(_) -> ()
         TFuncAddr(_, _, _) -> ()
-        _ -> if may_hold_pointer(ft.cx, texpr_type(e)) then push_point(out, ("?", ""))
+
+        // Everything else holds what it is made of (`value_parts`), and an address from anywhere else
+        // where it is made of nothing named there.
+        _ ->
+            if !may_hold_pointer(ft.cx, texpr_type(e)) then return
+
+            val parts = value_parts(e)
+
+            if parts.is_empty() then push_point(out, ("?", "")) else all_addrs(ft, parts, out, depth)
 end addrs
 
 private all_addrs(ft: &FrameTrack, es: Buf[TExpr], out: *Buf[(string, string)], depth: int)
     for item in es
         addrs(ft, item, out, depth + 1)
-
-private block_addrs(ft: &FrameTrack, b: TBlock, out: *Buf[(string, string)], depth: int) =
-    if b.result.is_some() then addrs(ft, b.result.unwrap(), out, depth + 1)
 
 private contents_into(ft: &FrameTrack, name: string, out: *Buf[(string, string)])
     for item in ft.points
@@ -7331,9 +7445,6 @@ private first_core(ft: &FrameTrack, es: Buf[TExpr]) -> Option[string]
     None
 end first_core
 
-private block_core(ft: &FrameTrack, b: TBlock) -> Option[string] =
-    if b.result.is_some() then frame_core(ft, b.result.unwrap()) else None
-
 // The frame storage an address names: a local, a parameter's place, or a field or element of one.
 private frame_place(ft: &FrameTrack, place: TExpr) -> Option[string]
     val root = frame_root_of(ft.refs, place)
@@ -7411,7 +7522,7 @@ private refuse_promised(cx: &KeepsCx, faults: &KeepFaults, f: TFunc)
         // A trait method declared `@keeps(p)` may keep `p`: every call through an object is held to
         // the declaration instead (`declared_kept`), and a call that sees the body, to what it keeps.
         val declared = trait_declares(cx, f, i, true)
-        val raw = holds_raw_pointer(f.params[i].1, 0)
+        val raw = holds_raw_pointer(f.params[i].1)
 
         // **A closure made at a callable type that marks the parameter `@keeps` may keep it**: every
         // call through that type is held to the mark instead (`object_marks_kept`), and a call that
