@@ -1,0 +1,384 @@
+module sh.sysl.compiler
+@tests
+
+// A body whose result is read off it, where one of its values has no type of its own
+// (`return_meet.sysl`, `reference/declarations.md § The result type`): an early `return None` beside a
+// `return Some(r)` takes its type from the others, as the arms of a `match` do. It was refused, in a
+// function and a closure alike, though the body's other values said the type.
+//
+// The axes: **the open value** (`None`, `Err`, `Ok`, `[]`, `buf()`, a name for one, one inside
+// another) × **where it stands** (first, between, last, in a loop, an arm, a branch) × **the form** (a
+// function, a member, a generic, a nested function, a closure alone, at a generic parameter and at
+// `and_then`) × **what settles it** (the last line, an earlier or later `return`, several between
+// them, a box, nothing).
+
+private rmt_prints(text: string, expected: string)
+    if !rng_ready() then return
+
+    rng_prints(rmt_decls + text, expected)
+
+// Asserts the whole list of diagnostics, one `line:col message` per line.
+private rmt_says(text: string, want: string)
+    if !lbr_ready() then return
+
+    assert_eq(isc_diags(text), want)
+
+private val rmt_decls = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Cell
+        n: int
+
+    enum E
+        Bad
+        Worse
+
+    s(v: Option[&Cell]) = println(v.map(c -> c.n).unwrap_or(-1))
+
+    """
+
+@test("a 'return None' beside a 'return Some' takes its type, whichever is first, last or between")
+rmt_none() =
+    rmt_prints(raw"""
+        between(i: int, r: &Cell) =
+            if i == 0 then return Some(r)
+            if i == 1 then return None
+            Some(r)
+
+        first(i: int) =
+            if i == 0 then return None
+            Some(i)
+
+        last(i: int) =
+            if i == 0 then return Some("s")
+            None
+
+        late(i: int) =
+            if i == 0 then return None
+            if i == 1 then return Some(1.5)
+            None
+
+        for i in 0..2 do s(between(i, Cell(8)))
+        println(first(0), first(3), last(0), last(1), late(0), late(1), late(2))
+        """, "8\n-1\n8\nNone Some(3) Some(s) None None Some(1.5) None\n")
+
+@test("a closure's early returns settle each other: alone, at a generic result, at and_then, nested")
+rmt_closure() =
+    rmt_prints(raw"""
+        apply[R](f: int -> R, n: int) -> R = f(n)
+
+        run(k: int, r: &Cell)
+            val g = (i: int) ->
+                if i == 0 then return Some(r)
+                if i == 1 then return None
+                Some(r)
+
+            for i in 0..2 do s(g(i))
+
+            for n in [2, 6]
+                println(apply(i ->
+                    if i > 3 then return None
+
+                    Some(i * k), n))
+
+                println(Some(n).and_then(i ->
+                    if i > 3 then return None
+
+                    Some(s"n$i")))
+            end for
+
+            val outer = (i: int) ->
+                val inner = (j: int) ->
+                    if j == 1 then return None
+
+                    Some(j + k)
+
+                if i == 0 then return None
+
+                inner(i)
+
+            println(outer(0), outer(1), outer(2))
+
+        run(5, Cell(8))
+        """, "8\n-1\n8\nSome(10)\nSome(n2)\nNone\nNone\nNone None Some(7)\n")
+
+@test("an Err and an Ok that each settle one parameter are one Result between them")
+rmt_result() =
+    rmt_prints(raw"""
+        three(i: int, n: u8) =
+            if i == 0 then return Err(E.Bad)
+            if i == 1 then return Ok(n)
+            Ok(7)
+
+        wide(n: u8) -> bool = n > 5
+
+        println(three(0, 4).is_err(), three(1, 4), three(2, 4), wide(three(2, 4).unwrap()))
+
+        errlast(i: int) =
+            if i == 0 then return Ok("s")
+            Err(E.Worse)
+
+        println(errlast(0), errlast(1).is_err())
+
+        run(k: int)
+            val h = (i: int) ->
+                if i == 0 then return Err("bad")
+
+                for j in 0..<i
+                    if j == k then return Ok(j)
+
+                Err("short")
+
+            println(h(0), h(2), h(9))
+
+        run(3)
+        """, "true Ok(4) Ok(7) true\nOk(s) true\nErr(bad) Err(short) Ok(3)\n")
+
+@test("a value that is open inside another, an empty array, an empty Buf and a name for a None")
+rmt_other_forms() =
+    rmt_prints(raw"""
+        nested(i: int) =
+            if i == 0 then return Some(None)
+            if i == 1 then return None
+            Some(Some(i))
+
+        empty(i: int, xs: []int) =
+            if i == 0 then return []
+            xs
+
+        bufs(i: int) =
+            if i == 0 then return buf()
+            val b: Buf[int] = buf()
+            b.push(i)
+            b
+
+        named(i: int) =
+            val e = None
+            if i == 0 then return e
+            Some(i)
+
+        println(nested(0), nested(1), nested(2))
+        println(empty(0, [1, 2]).len, empty(1, [1, 2]).len, bufs(0).len(), bufs(4).len())
+        println(named(0), named(4))
+        """, "Some(None) None Some(Some(2))\n0 2 0 1\nNone Some(4)\n")
+
+@test("a return in a loop, a match arm and a branch, and a body whose loop only a return leaves")
+rmt_places() =
+    rmt_prints(raw"""
+        looped(xs: []int) =
+            if xs.len == 0 then return None
+
+            for x in xs
+                if x == 0 then return None
+                if x > 2 then return Some(x)
+
+            None
+
+        root(n: int) =
+            var i = 0
+
+            loop
+                i += 1
+
+                if i > 10 then return None
+                if i * i == n then return Some(i)
+            end loop
+
+        plain(n: int) =
+            var i = 0
+
+            loop
+                i += 1
+                if i * i >= n then return i
+
+        matched(i: int) =
+            i match
+                0 -> return None
+                1 -> return Some("one")
+                _ -> println("other")
+
+            if i > 5 then None else Some("small")
+
+        run(k: int)
+            val f = (n: int) ->
+                var i = k
+
+                loop
+                    i += 1
+                    if i * i >= n then return i
+
+            println(f(50))
+
+        println(looped([]), looped([1, 0]), looped([1, 5]), looped([1]))
+        println(root(49), root(50), plain(50))
+        println(matched(0), matched(1), matched(2), matched(6))
+        run(0)
+        """, "None None Some(5) None\nSome(7) None 8\nother\nother\nNone Some(one) Some(small) None\n8\n")
+
+@test("a member, a generic function and a nested function read the same way")
+rmt_forms() =
+    rmt_prints(raw"""
+        struct Box[T]
+            v: T
+
+        impl[T] Box[T]
+            get(self, c: bool) =
+                if c then return None
+                Some(self.v)
+
+        gen[T](x: T, c: bool) =
+            if c then return None
+            Some(x)
+
+        run(k: int)
+            nest(i: int) =
+                if i == 0 then return None
+                Some(k + i)
+
+            println(nest(0), nest(1))
+
+        println(Box("s").get(true), Box("s").get(false), gen(3, true), gen("t", false))
+        run(4)
+        """, "None Some(s) None Some(t)\nNone Some(5)\n")
+
+@test("beside an open value the others still meet at a box, and a literal gives way to a typed one")
+rmt_meets() =
+    rmt_prints(raw"""
+        boxed(i: int, r: &Cell) =
+            if i == 0 then return None
+            if i == 1 then return Some(r)
+            Some(Cell(9))
+
+        early(i: int, r: &Cell) =
+            if i == 0 then return Some(Cell(5))
+            if i == 1 then return Some(r)
+            None
+
+        results(i: int, r: &Cell) =
+            if i == 0 then return Ok(Cell(1))
+            if i == 1 then return Err("e")
+            Ok(r)
+
+        byte(i: int, b: u8) =
+            if i == 0 then return Some(0)
+            if i == 1 then return Some(b)
+            None
+
+        for i in 0..2 do s(boxed(i, Cell(3)))
+        for i in 0..2 do s(early(i, Cell(3)))
+        for i in 0..2 do s(results(i, Cell(3)).ok())
+
+        val got: Option[u8] = byte(0, 9)
+
+        println(got, byte(1, 9), byte(2, 9))
+        """, "-1\n3\n9\n5\n3\n-1\n1\n-1\n3\nSome(0) Some(9) None\n")
+
+@test("a '?' converts into the error an early 'return Err' names")
+rmt_try() =
+    rmt_prints(raw"""
+        enum Io
+            Gone
+
+        enum Fault
+            Disk(cause: Io)
+            Parse(what: string)
+
+        impl From[Io] for Fault
+            from(value: Io) -> Fault = Fault.Disk(value)
+
+        open(ok: bool) -> Result[int, Io] = if ok then Ok(7) else Err(Io.Gone)
+
+        show(r: Result[int, Fault]) = println(r match
+            Ok(n) -> s"ok $n"
+            Err(Fault.Disk(_)) -> "disk"
+            Err(Fault.Parse(w)) -> w)
+
+        val q = (ok: bool, n: int) ->
+            if n == 0 then return Err(Fault.Parse("zero"))
+
+            Ok(open(ok)? + n)
+
+        show(q(true, 0))
+        show(q(true, 1))
+        show(q(false, 1))
+        """, "zero\nok 8\ndisk\n")
+
+@test("a closure that a generic overload can now read still chooses the one that names its result")
+rmt_overload() =
+    rmt_prints(raw"""
+        pick(f: &Fn(int) -> Option[int]) -> string = "exact"
+        pick[R](f: &Fn(int) -> R) -> string = "generic"
+
+        println(pick(i ->
+            if i > 3 then return None
+
+            Some(i)))
+        """, "exact\n")
+
+@test("values none of which settles the type are refused as before, each where it stands and once")
+rmt_unsettled() =
+    rmt_says(raw"""
+        none(i: int) =
+            if i == 0 then return None
+            None
+
+        val c = (i: int) ->
+            if i == 0 then return None
+            None
+
+        part(i: int) =
+            if i == 0 then return Err("a")
+            Err("b")
+
+        println(none(0).is_none(), c(0).is_none(), part(0).is_err())
+        """, "2:27 cannot infer the type argument 'T' of 'None' here — annotate the expected type\n" +
+             "3:5 cannot infer the type argument 'T' of 'None' here — annotate the expected type\n" +
+             "6:27 cannot infer the type argument 'T' of 'None' here — annotate the expected type\n" +
+             "7:5 cannot infer the type argument 'T' of 'None' here — annotate the expected type\n" +
+             "10:27 cannot infer the type argument 'T' of 'Err' here — annotate the expected type\n" +
+             "11:5 cannot infer the type argument 'T' of 'Err' here — annotate the expected type\n")
+
+@test("values that settle it differently are refused at the one that disagrees with the last line")
+rmt_disagree() =
+    rmt_says(raw"""
+        clash(i: int) =
+            if i == 0 then return None
+            if i == 1 then return Some("a")
+            Some(i)
+
+        val d = (i: int) ->
+            if i == 0 then return None
+            if i == 1 then return Some("a")
+            Some(i)
+
+        println(clash(0).is_none(), d(0).is_none())
+        """, "3:32 'value' of 'Some' is int, but string was given\n" +
+             "8:32 'value' of 'Some' is int, but string was given\n")
+
+// Each closure is read on trial and again held to its result, and an open value adds no reading to
+// that.
+@test("closures nested in one another, each with an open return, cost no more than with none open")
+rmt_nested_closures() =
+    rmt_prints(rmt_nest(8) + "\nrun(3)\n", "Some(3)\n")
+
+private rmt_nest(depth: int) -> string
+    var out = "run(k: int)\n"
+    var pad = "    "
+
+    for d in 0..<depth
+        out = out + s"${pad}val g$d = (i$d: int) ->\n"
+        pad = pad + "    "
+        out = out + s"${pad}if i$d == $d then return None\n"
+    end for
+
+    out = out + s"${pad}Some(k)\n"
+
+    for d in 0..<depth
+        val e = depth - 1 - d
+
+        pad = pad[4..<pad.len]
+        out = out + s"$pad${if e == 0 then "println(g0(50))" else s"g$e(50)"}\n"
+    end for
+
+    out
+end rmt_nest

@@ -1232,6 +1232,37 @@ A generic function's result is the body's type in terms of its parameters, so `p
 `(T, T)` and each call fixes `T`. A literal body takes the literal's own type, as a `val`'s
 initializer does — `byte() = 255` is an `int`; a function that wants a `u8` writes `-> u8`.
 
+**A body's last line and its early `return`s are alternatives of one type**, as the branches of an `if`
+are. The last line says the type and each `return` is held to it. A value that has no type of its own —
+a `None`, an `Err(e)` beside an `Ok(n)`, an empty `buf()` — takes the type the others settle, wherever
+it stands, and so does the result of a body whose last line does not finish, such as a `loop` that
+only a `return` leaves. A closure's body is read the same way.
+
+```sysl
+find(xs: []int, big: int) =
+    if xs.len == 0 then return None
+
+    for x in xs
+        if x > big then return Some(x)
+
+    None
+
+half(n: int) =
+    if n % 2 == 1 then return Err("odd")
+
+    Ok(n / 2)
+
+println(find([], 3), find([1, 5], 3), find([1], 3))
+println(half(8), half(7))
+```
+
+```output
+None Some(5) None
+Ok(4) Err(odd)
+```
+
+Where none of them settles it, each is refused as it would be alone.
+
 A `return` earlier in the body is held to the type its last line comes to. Where the two differ only
 in a box — a last line that is a `Cell` and a `return` of a `&Cell` — the result is the reference,
 and the value [is boxed](/reference/statements/#a-value-beside-a-reference-is-boxed).

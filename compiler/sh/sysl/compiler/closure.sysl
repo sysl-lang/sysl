@@ -1868,10 +1868,20 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
         inner.try_shape = shape
         inner.open_try = false
         inner.try_seen = buf()
-        inner.early_tys = buf()
+        inner.early_values = buf()
+        inner.merging += 1
 
+        val seeded = inner.variant_seed
         val opened = begin_trial(inner)
         var first = closure_block(inner, rest, None)
+
+        inner.merging -= 1
+
+        // A body refused over a `return None` whose type its other values say (`return_meet.sysl`).
+        val settled = settled_by_returns(inner, opened, rest, body_yields(first), inner.early_values)
+
+        if inner.merging == 0 then inner.partials.clear()
+
         var still_open = false
 
         // A body with neither in it was read the one way it is ever read, so that reading is kept.
@@ -1880,7 +1890,7 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
             read = Some(first)
         else
             var refused = refused_since(inner, opened)
-            var early = inner.early_tys.copy()
+            var early = inner.early_values.copy()
 
             discard_trial(inner, opened)
 
@@ -1914,15 +1924,25 @@ private closure_body(cx: &Analyzer, span: Span, st: &StructType, fname: string,
 
                         first = closure_block(inner, rest, None)
                         refused = refused_since(inner, again)
-                        early = inner.early_tys.copy()
+                        early = inner.early_values.copy()
                         discard_trial(inner, again)
                 end if
             end if
 
+            var yields = body_yields(first)
+
+            // **Where the `?`s did not settle the body, its own values may have**: they say the result
+            // before a `?` does, and each `?` converts into the error they name.
+            if (refused || yields == Never) && settled.is_some()
+                refused = false
+                clash = None
+                yields = settled.unwrap()
+                early = buf()
+                inner.variant_seed = seeded
+            end if
+
             // **A trial that complained keeps its `?` on trial**, so what it is told again is the
             // complaint and not a second one about a result it never reached.
-            val yields = if first.result.is_some() then first.ty else Unit
-
             if refused then still_open = true
             // Where nothing said which enum, what the body yields is the result, and a `?` it cannot
             // carry is told so in the words a declared result gets.
@@ -2023,6 +2043,8 @@ private closure_block(inner: &Analyzer, rest: Buf[Stmt], result: Option[Type]) -
     inner.unit_tail = was
     block
 end closure_block
+
+private body_yields(b: TBlock) -> Type = if b.result.is_some() then b.ty else Unit
 
 // Which generic enum the callable this closure is written at yields, where its context says that much
 // and no more: the closure must be the argument itself, not one written inside it, and nothing may
