@@ -110,6 +110,7 @@ if_expr(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf[Stmt],
     // where the trap lies outside the condition itself.
     cx.choices.push(cond)
 
+    val said = cx.an.complaints()
     val else_guesses = else_body.is_some() && guessing(cx, else_body.unwrap())
     val then_guesses = guessing_in(cx, then_body, then_scope(cond))
     val else_leans = else_body.is_some() && leaning(cx, else_body.unwrap())
@@ -203,9 +204,8 @@ if_expr(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf[Stmt],
 
     val ty = if_type(cx, span, then_block, t_else)
 
-    if expected.is_none() && !discarded && ty == Unknown && t_else.is_some() then
-        cx.box_miss = chain_types(cx, span, cond, then_body, else_body.unwrap(), then_block.ty,
-                                  t_else.unwrap().ty)
+    if expected.is_none() && !discarded && t_else.is_some() && cx.an.complaints() > said then
+        cx.box_miss = chain_types(cx, else_body.unwrap(), then_block.ty, t_else.unwrap().ty, ty)
 
     cx.choices.truncate(cx.choices.len() - 1)
     TExpr(span, TIf(tc, then_block, t_else, ty))
@@ -223,21 +223,23 @@ private shared_branch_type(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf
                                                              then_body, else_body, i, want, discarded))))
 end shared_branch_type
 
-// The types an `if`'s branches could not meet at. An `elif` chain whose later branches could not meet
-// by themselves is asked branch by branch, since a type before them may be the one they meet at.
-private chain_types(cx: &Analyzer, span: Span, cond: Expr, then_body: Buf[Stmt], else_body: Buf[Stmt],
-                    then_ty: Type, else_ty: Type) -> Option[Buf[Type]]
+// The types an `if`'s branches could not meet at, where it came to `ty`. An `elif` chain whose later
+// branches could not meet by themselves is asked about branch by branch, since a type before them may
+// be the one they meet at; what those came to was left by the reading that refused them, so none is
+// read again to ask.
+private chain_types(cx: &Analyzer, else_body: Buf[Stmt], then_ty: Type, else_ty: Type,
+                    ty: Type) -> Option[Buf[Type]]
+    val later = elif_of(else_body).and_then(e -> chain_unmet(cx, e))
     var tys: Buf[Type] = buf()
-    val n = chain_branches(else_body)
 
-    if else_ty != Unknown || n == 2
-        tys.push(then_ty)
-        tys.push(else_ty)
-        return Some(tys)
-    end if
+    if later.is_none() && ty != Unknown then return None
 
-    for i in 0..<n
-        tys.push(trial(cx, () -> branch_reading(cx, span, cond, then_body, else_body, i, None, false))?)
+    tys.push(then_ty)
+
+    if later.is_none() then tys.push(else_ty)
+    else
+        for item in later.unwrap()
+            tys.push(item)
 
     Some(tys)
 end chain_types
@@ -1411,7 +1413,7 @@ end joined_types
 // Results that know their types and differ only in a box are read again at it (`box_meet.sysl`).
 loop_reading(cx: &Analyzer, e: Expr, expected: Option[Type], discarded: bool) -> TExpr =
     if expected.is_some() then loop_once(cx, e, expected, discarded)
-    else met_at_box(cx, want -> if want.is_some() then loop_once(cx, e, want, discarded)
+    else met_at_box(cx, e, want -> if want.is_some() then loop_once(cx, e, want, discarded)
                                 else loop_settled(cx, e, discarded))
 
 private loop_settled(cx: &Analyzer, e: Expr, discarded: bool) -> TExpr
