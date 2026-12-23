@@ -79,8 +79,7 @@ private evf_run(text: string, level: string, asan: bool) -> EvfRun
         Ok(o) -> EvfRun(o.text, o.err.unwrap_or(""), hooks)
 end evf_run
 
-// The program prints `want` at both levels, giving back everything it took, and under
-// AddressSanitizer, instrumented, with nothing reported.
+// The program prints `want` at both levels, giving back everything it took.
 private evf_prints(text: string, want: string)
     if !enm_ready() then return
 
@@ -89,14 +88,21 @@ private evf_prints(text: string, want: string)
 
         assert_eq(got.out, want)
         assert_eq(got.err, "")
-
-        val checked = evf_run(text, level, true)
-
-        assert(checked.hooks > 0, s"not instrumented: ${checked.out}")
-        assert_eq(checked.out, want)
-        assert_eq(checked.err, "")
     end for
 end evf_prints
+
+// And under AddressSanitizer, instrumented, with nothing reported.
+private evf_asan(text: string, want: string)
+    if !enm_ready() then return
+
+    for level in ["0", "2"]
+        val got = evf_run(text, level, true)
+
+        assert(got.hooks > 0, s"not instrumented: ${got.out}")
+        assert_eq(got.out, want)
+        assert_eq(got.err, "")
+    end for
+end evf_asan
 
 // What `--explain-escapes` says of a program, one line each, and what refused it.
 private evf_explained(text: string) -> string
@@ -239,6 +245,10 @@ private const evf_try: string = raw"""
 evf_through_try()
     evf_prints(evf_shared + evf_try, evf_cells(1, 6))
 
+@test("a view that leaves its frame through '?' is read safely after it")
+evf_through_try_asan()
+    evf_asan(evf_shared + evf_try, evf_cells(1, 6))
+
 // -- bound by a pattern or a loop -----------------------------------------------------------------
 
 private const evf_bound: string = raw"""
@@ -314,6 +324,10 @@ private const evf_bound: string = raw"""
 @test("a view bound by 'is', 'match', a struct pattern, 'name @ p' or 'for' keeps the array it views")
 evf_bound_by_a_pattern()
     evf_prints(evf_shared + evf_bound, evf_cells(1, 7))
+
+@test("a view bound by a pattern or a loop is read safely after its frame")
+evf_bound_by_a_pattern_asan()
+    evf_asan(evf_shared + evf_bound, evf_cells(1, 7))
 
 // -- through a place ------------------------------------------------------------------------------
 
@@ -399,6 +413,10 @@ private const evf_places: string = raw"""
 evf_through_a_place()
     evf_prints(evf_shared + evf_places, evf_cells(1, 8))
 
+@test("a view that leaves its frame through a place is read safely after it")
+evf_through_a_place_asan()
+    evf_asan(evf_shared + evf_places, evf_cells(1, 8))
+
 // -- types with no limit on their depth -----------------------------------------------------------
 
 private const evf_deep: string = raw"""
@@ -472,6 +490,10 @@ private const evf_deep: string = raw"""
 @test("a view behind a pointer seven structs down, in an enum, an array or a list keeps its array")
 evf_behind_a_deep_type()
     evf_prints(evf_shared + evf_deep, evf_cells(1, 4))
+
+@test("a view behind a deep type is read safely after its frame")
+evf_behind_a_deep_type_asan()
+    evf_asan(evf_shared + evf_deep, evf_cells(1, 4))
 
 // -- a container's own bytes ----------------------------------------------------------------------
 
@@ -576,9 +598,7 @@ end evf_own_bytes_nested
 
 // The same bodies over storage that is not the container's: nothing is refused, and the view outlives
 // the container.
-@test("a view of an element in static storage or a buffer leaves by any body, and is read after")
-evf_other_bytes_leave()
-    evf_prints(evf_shared + evf_ring + raw"""
+private val evf_elsewhere: string = evf_ring + raw"""
         struct Static
             base: usize
 
@@ -633,8 +653,15 @@ evf_other_bytes_leave()
             say(2, r_rows())
             say(3, r_nested())
             kept = []
-        """, evf_cells(1, 3))
-end evf_other_bytes_leave
+        """
+
+@test("a view of an element in static storage or a buffer leaves by any body, and is read after")
+evf_other_bytes_leave()
+    evf_prints(evf_shared + evf_elsewhere, evf_cells(1, 3))
+
+@test("a view of an element in static storage or a buffer is read safely after its container is gone")
+evf_other_bytes_leave_asan()
+    evf_asan(evf_shared + evf_elsewhere, evf_cells(1, 3))
 
 // -- what the program's own members do with a view ------------------------------------------------
 
@@ -663,17 +690,16 @@ private const evf_members: string = raw"""
 
         Err(Bad(v))
 
-    r_answers(n: int) -> Hold
-        var a: [4]int = [n, n + 1, n + 2, n + 3]
-        var h = Hold(kept)
-
-        h += a[1..<3]
-        h
     """
 
-@test("a view kept by a call the program does not write as one keeps its array, here or in a callee")
-evf_kept_by_a_hidden_call()
-    evf_prints(evf_shared + evf_members + raw"""
+private val evf_hidden: string = evf_members + raw"""
+        r_answers(n: int) -> Hold
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var h = Hold(kept)
+
+            h += a[1..<3]
+            h
+
         struct Letting
             v: V
 
@@ -701,7 +727,10 @@ evf_kept_by_a_hidden_call()
 
             x.v[0]
 
+        // A slot is taken before it is put into: `slot_put` gives back nothing it writes over.
         by_put(v: V) -> int
+            val old = slot_take(&kept)
+
             slot_put(&kept, v)
             1
 
@@ -772,8 +801,15 @@ evf_kept_by_a_hidden_call()
             if !r_by_from(6) then say(10, kept)
 
             kept = []
-        """, evf_cells(1, 10))
-end evf_kept_by_a_hidden_call
+        """
+
+@test("a view kept by a call the program does not write as one keeps its array, here or in a callee")
+evf_kept_by_a_hidden_call()
+    evf_prints(evf_shared + evf_hidden, evf_cells(1, 10))
+
+@test("a view kept by a call the program does not write as one is read safely after its frame")
+evf_kept_by_a_hidden_call_asan()
+    evf_asan(evf_shared + evf_hidden, evf_cells(1, 10))
 
 // -- the negative cells ---------------------------------------------------------------------------
 
