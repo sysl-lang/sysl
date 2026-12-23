@@ -3112,6 +3112,110 @@ fpa_answers_from(fx: &Fpa, name: string, i: usize) -> bool
     i < sum.answers.len() && !sum.answers[i].is_empty()
 end fpa_answers_from
 
+// **Where the answer of `name` holds the pointer it was handed at `i` itself, as somewhere to write**:
+// the pointer, or an address or a view into what it points at held in place (`&self.a`,
+// `self.items[..]`), rather than anything read through it (`self.next`). `self_alias.sysl` asks it of a
+// `*self` receiver. What sits in the answer as a read-only pointer or view, or as a string, is nowhere
+// to write. A path cut short (`~`) is of the pointer or of anything below it, so it counts where the
+// answer's type there could point at `to` or into it. A function with no summary answers yes.
+fpa_answers_writable(fx: &Fpa, name: string, i: usize, answer: Type, to: Type) -> bool
+    val fi = fx.index.get(name)
+
+    if fi.is_none() then return true
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if i >= sum.answers.len() then return false
+
+    for item in sum.answers[i]
+        if !is_whole_path(item.0) then continue
+
+        val there = types_along(fx, answer, item.1)
+
+        if there.is_none() then return true
+
+        for t in there.unwrap()
+            if writes_through(t) && (item.0.is_empty() || may_point_at(fx, t, to)) then return true
+    end for
+
+    false
+end fpa_answers_writable
+
+// Whether `name` keeps the pointer it was handed at `i` itself, or an address or a view into what it
+// points at held in place, past the call: stored in module storage, on the heap, or through another
+// parameter. A function with no summary may.
+fpa_keeps_whole(fx: &Fpa, name: string, i: usize) -> bool
+    val fi = fx.index.get(name)
+
+    if fi.is_none() then return true
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if i < sum.kept.len()
+        for p in sum.kept[i]
+            if is_whole_path(p) then return true
+
+    for w in sum.writes
+        if w.1 == i && is_whole_path(w.2) then return true
+
+    false
+end fpa_keeps_whole
+
+// A path that takes no step from the pointer it is of, or that says no more than "at or below here".
+private is_whole_path(p: Buf[FStep]) -> bool = p.is_empty() || p[0].s == "~"
+
+// Whether a pointer or a view of this type is somewhere to write. Any other type is one that holds the
+// pointer somewhere inside, and is taken to be.
+private writes_through(t: Type) -> bool = t match
+    Ptr(_, read_only, _) -> !read_only
+    Slice(_, read_only) -> !read_only
+    Str -> false
+    Volatile(inner) -> writes_through(*inner)
+    _ -> true
+
+// Whether a pointer or a view of type `t` could be of `to` or of a part of it held in place, by the
+// types alone. Bytes stand for any storage.
+private may_point_at(fx: &Fpa, t: Type, to: Type) -> bool
+    val inner = t match
+        Ptr(p, _, _) -> *p
+        Slice(e, _) -> *e
+        _ -> return true
+
+    if type_eq(inner, byte_type()) then return true
+
+    val want = type_show(inner)
+    var work: Buf[Type] = buf()
+    var seen: Map[string, bool] = map()
+
+    work.push(to)
+
+    while !work.is_empty()
+        val at = work[work.len() - 1]
+        val key = type_show(at)
+
+        work.truncate(work.len() - 1)
+
+        if key == want then return true
+        if seen.has(key) then continue
+
+        seen.put(key, true)
+
+        at match
+            Struct(d) ->
+                for item in d.fields
+                    work.push(item.1)
+            Enum(d) ->
+                for v in d.variants
+                    for item in v.fields
+                        work.push(item.1)
+            Array(_, elem, _) -> work.push(*elem)
+            Volatile(v) -> work.push(*v)
+            _ -> ()
+    end while
+
+    false
+end may_point_at
+
 // Whether `name` answers parameter `i` only from inside a heap object it made.
 fpa_answers_boxed(fx: &Fpa, name: string, i: usize) -> bool
     val fi = fpa_index(fx, name)
