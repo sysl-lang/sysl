@@ -3126,7 +3126,23 @@ An element here is byte, and none of these takes it at that type
 
 **A named argument is weighed at the parameter it names**, whatever order the names are written in:
 over a `long` and a `u64`, `g(n = 3)` means the `long` one as `g(3)` does, and `g(x = [1u8, 2])`
-chooses as `g([1u8, 2])` does.
+chooses as `g([1u8, 2])` does. **A name gives a literal no type**: it says which parameter the
+argument fills and nothing else, so a bare literal that chooses nothing by position chooses nothing
+by name:
+
+```sysl
+g(s: string, n: u32) -> string = "u32"
+g(s: string, n: u64) -> string = "u64"
+
+println(g(n = 3, s = "a"))
+```
+
+```error
+'g' is ambiguous here — 2 of its declarations take these arguments:
+    g(s: string, n: u32)
+    g(s: string, n: u64)
+Annotate an argument, or name the type a literal is meant at
+```
 
 **An address chooses by the type the context wants**, which is the mechanism a generic function's
 address already uses. With no expected type there is nothing to read, and the address is refused

@@ -2465,7 +2465,7 @@ private binary_expr(cx: &Analyzer, span: Span, op: string, l: Expr, r: Expr,
 
     if texpr_type(read_l) == Unknown || texpr_type(tr) == Unknown then return bad_expr(span)
 
-    val tl = if is_literal(l) then read_l else scalar_subject_widened(cx, span, op, l, read_l, tr)
+    val tl = if is_literal(l) then read_l else scalar_subject_widened(cx, span, op, l, read_l, r, tr)
 
     if texpr_type(tl) == Unknown then return bad_expr(span)
 
@@ -2542,7 +2542,9 @@ private literal_subject_operands(cx: &Analyzer, span: Span, op: string, l: Expr,
     if own.is_none() || rty == Unknown || literal_fits(cx, l, rty) then return None
 
     var reached: Buf[Type] = buf()
-    val scalars = scalar_impls_at(cx.an, op, rty)
+    val own_type = scalar_impls_at(cx.an, op, rty)
+    val scalars = if own_type.is_empty() then converted_scalar_impls(cx, op, r, through_reference(cx, read))
+                  else own_type
 
     for s in scalars
         if literal_fits(cx, l, s) then reached.push(s)
@@ -2572,7 +2574,7 @@ end literal_subject_operands
 // The operand comes back as it was where its own type is one of them or none is reached, and as an
 // `Unknown` where several are and the rule leaves more than one.
 private scalar_subject_widened(cx: &Analyzer, span: Span, op: string, l: Expr, tl: TExpr,
-                               tr: TExpr) -> TExpr
+                               r: Expr, tr: TExpr) -> TExpr
     val got = texpr_type(tl)
     // **A name for a scalar that checks nothing is that scalar** (`repr`): a measured `c type` over
     // `unsigned long` is the `ulong` whose implementation it reaches, as it is as an argument.
@@ -2585,7 +2587,8 @@ private scalar_subject_widened(cx: &Analyzer, span: Span, op: string, l: Expr, t
 
     if !scalar then return tl
 
-    val found = scalar_impls_at(cx.an, op, texpr_type(tr))
+    val own_type = scalar_impls_at(cx.an, op, texpr_type(tr))
+    val found = if own_type.is_empty() then converted_scalar_impls(cx, op, r, tr) else own_type
     var reached: Buf[Type] = buf()
 
     for s in found
@@ -2977,7 +2980,12 @@ analyze_operands(cx: &Analyzer, operands: Buf[Expr], expected: Option[Type],
                       .or_else(() -> firmest(cx, operands, own, widen, rescales))
     val dispatched = dispatch != "" && held == "" && operands.len() == 2 && settled.is_some() &&
                      !is_literal(operands[0]) && !soft[0]
-    val rhs_at = if dispatched then literal_operand_head(cx, dispatch, settled.unwrap(), operands[1]) else None
+    val literal_at = if dispatched then literal_operand_head(cx, dispatch, settled.unwrap(), operands[1]) else None
+    // A right operand that could not be read alone -- `[]`, `None`, a closure -- is read at the
+    // right-hand type the left one's implementation takes, as an argument is at its parameter.
+    val unread = dispatched && literal_at.is_none() && own[0].is_some() && own[1].is_none() &&
+                 !is_literal(operands[1])
+    val rhs_at = if unread then unread_operand_head(cx, dispatch, texpr_type(own[0].unwrap())) else literal_at
     val misfit = if !dispatched || rhs_at.is_some() then None
                  else literal_operand_misfit(cx, dispatch, settled.unwrap(), operands[1])
 
@@ -3019,7 +3027,7 @@ analyze_operands(cx: &Analyzer, operands: Buf[Expr], expected: Option[Type],
 
     for i in 0..<operands.len()
         if i == 1 && rhs_at.is_some()
-            out.push(type_expr(cx, operands[i], rhs_at))
+            out.push(if unread then told[i].unwrap() else type_expr(cx, operands[i], rhs_at))
             continue
 
         told[i] match

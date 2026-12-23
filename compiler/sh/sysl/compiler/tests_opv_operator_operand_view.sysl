@@ -1,0 +1,384 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **An operator's right operand converts as the argument of the call would**
+// (`reference/expressions.md § Operator dispatch`): `s + a` is `s.add(a)`, so an array is the view an
+// implementation takes, a written-out list or tuple is read at its right-hand type, and among several
+// implementations the one the call would reach is the operator's.
+
+private opv_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end opv_ready
+
+// What a program prints, built and run.
+private opv_ran(text: string) -> string
+    val root = make_temp_dir("sysl-opv").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end opv_ran
+
+// Everything a source has to say for itself, taken through the lowering.
+private opv_err(text: string) -> string
+    val root = make_temp_dir("sysl-opv").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None) match
+        Err(why) -> why.message
+        Ok(made) -> if made.report.is_empty() then "" else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end opv_err
+
+private opv_two_views() -> string = raw"""
+    struct S
+        n: int
+
+    impl Add[[]const u8, S] for S
+        add(self, v: []const u8) -> S = S(self.n + int(v.len))
+
+    impl Add[[]const u16, S] for S
+        add(self, v: []const u16) -> S = S(self.n + 100 * int(v.len))
+
+    val a: [2]u8 = [1, 2]
+    val b: [1]u16 = [1]
+
+    """
+
+@test("every operator converts an array to the view its implementation takes, as its member does")
+opv_every_operator()
+    if !opv_ready() then return
+
+    for (tr, member, op) in [("Add", "add", "+"), ("Sub", "sub", "-"), ("Mul", "mul", "*"), ("Div", "div", "/"),
+                             ("Rem", "rem", "%"), ("BitAnd", "bitand", "&"), ("BitOr", "bitor", "|"),
+                             ("BitXor", "bitxor", "^"), ("Shl", "shl", "<<"), ("Shr", "shr", ">>")]
+        val head = s"struct S\n    n: int\n\nimpl $tr[[]const u8] for S\n" +
+                   s"    $member(self, v: []const u8) -> S = S(self.n * 10 + int(v.len))\n\n"
+
+        assert_eq(opv_ran(head + s"val a: [2]u8 = [1, 2]\nvar m: [3]u8 = [1, 2, 3]\nvar s = S(1)\n" +
+                          s"println(s.$member(a).n, (s $op a).n, (s $op m).n, (s $op m[..]).n)\n" +
+                          s"println((s $op [1u8, 2]).n, (s $op [1, 2]).n, (s $op [0; 4]).n, (s $op []).n)\n" +
+                          s"s $op= a\nprintln(s.n)\ns $op= [1]\nprintln(s.n)\n"),
+                  "12 12 13 13\n12 12 14 10\n12\n121\n")
+end opv_every_operator
+
+@test("among several views the operand chooses as an argument does")
+opv_several_views()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(opv_two_views() + raw"""
+        val s = S(0)
+        val c = a[0] == 1
+
+        println(s.add(a).n, (s + a).n, (s + b).n, (s + a[..]).n)
+        println((s + [1u8, 2]).n, (s + [1, 2u16]).n, (s + [1, 300]).n, (s + (if c then [1u8] else [2])).n)
+        println((s + a + b + [1u8]).n)
+        """), "2 2 100 2\n2 200 200 1\n103\n")
+end opv_several_views
+
+@test("a list of bare literals over several views is refused, as the call is")
+opv_bare_is_ambiguous()
+    if !opv_ready() then return
+
+    for use in ["println((S(0) + [1, 2]).n)", "var s = S(0)\ns += [1, 2]"]
+        val said = opv_err(opv_two_views() + use + "\n")
+
+        assert(said.contains("comes from 2 implementations of one trait on S") &&
+               said.contains("do not say which was meant"), said)
+
+    val far = opv_err(raw"""
+        struct S
+            n: int
+
+        impl Add[[]const u16, int] for S
+            add(self, v: []const u16) -> int = 1
+
+        impl Add[[]const u32, int] for S
+            add(self, v: []const u32) -> int = 2
+
+        println(S(1) + [1u8, 2])
+        """)
+
+    assert(far.contains("comes from 2 implementations") && far.contains("An element here is"), far)
+end opv_bare_is_ambiguous
+
+@test("an implementation at the operand's own type is still the one meant")
+opv_exact_first()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct S
+            n: int
+
+        impl Add[[]const u8, string] for S
+            add(self, v: []const u8) -> string = "view"
+
+        impl Add[[2]u8, string] for S
+            add(self, v: [2]u8) -> string = "array"
+
+        val s = S(1)
+        val a: [2]u8 = [1, 2]
+        val b: [3]u8 = [1, 2, 3]
+
+        println(s + a, s.add(a), s + [1u8, 2], s + b, s.add(b), s + a[..])
+        """), "array array array view view view\n")
+end opv_exact_first
+
+@test("a compound assignment converts wherever its place is, and in a list of places")
+opv_compound_places()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(opv_two_views() + raw"""
+        struct H
+            s: S
+
+        var h = H(S(1))
+        var ss = [S(0), S(0)]
+        var x = S(0)
+        var y = S(0)
+
+        h.s += a
+        h.s += b
+        h.s += [1u8]
+        ss[1] += a
+        x, y += a, b
+
+        println(h.s.n, ss[1].n, x.n, y.n)
+        """), "104 2 2 100\n")
+end opv_compound_places
+
+@test("a type parameter's operator converts to the type its bound names, and a generic type's to its own")
+opv_generic()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct S
+            n: int
+
+        impl Add[[]const u8, string] for S
+            add(self, v: []const u8) -> string = s"add ${v.len}"
+
+        struct G[T]
+            n: T
+
+        impl[T] Add[[]const T, string] for G[T]
+            add(self, v: []const T) -> string = s"generic ${v.len}"
+
+        join[T: Add[[]const u8, string]](t: T) -> string
+            val a: [3]u8 = [1, 2, 3]
+
+            s"${t + [1u8, 2]} ${t + a} ${t + [1]} ${t + []}"
+
+        val a: [2]u8 = [1, 2]
+
+        println(join(S(1)))
+        println(G(1u8) + a, G(1u8) + [1, 2, 3], G("a") + ["b"])
+        """), "add 2 add 3 add 1 add 0\ngeneric 2 generic 3 generic 1\n")
+end opv_generic
+
+@test("a scalar on the left reaches an implementation that takes a view")
+opv_scalar_left()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct P
+            n: int
+
+        impl Mul[[]const P, string] for real
+            mul(self, v: []const P) -> string = s"$self*${v.len}"
+
+        val a: [2]P = [P(1), P(2)]
+        val x = 1.5
+        val k = 3
+
+        println(x.mul(a), x * a, 2.0 * a, 2 * a, k * a, 2 * [P(1)], x * a[..])
+        """), "1.5*2 1.5*2 2*2 2*2 3*2 2*1 1.5*2\n")
+end opv_scalar_left
+
+@test("a tuple, a constructor, a variant and a closure are read at the right-hand type")
+opv_other_operands()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct S
+            n: int
+
+        impl Add[(u8, long), string] for S
+            add(self, v: (u8, long)) -> string = s"${v.0} ${v.1}"
+
+        impl Sub[Option[u8], int] for S
+            sub(self, v: Option[u8]) -> int = int(v.unwrap_or(0))
+
+        impl Mul[int -> int, int] for S
+            mul(self, f: int -> int) -> int = f(self.n)
+
+        val s = S(4)
+        val k = 10
+
+        println(s.add((1, 2)), s + (1, 2))
+        println(s - Some(1), s - None)
+        println(s * (x -> x + k))
+        """), "1 2 1 2\n1 0\n14\n")
+end opv_other_operands
+
+@test("an operand read again at its implementation's type is evaluated once and made once")
+opv_evaluated_once()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct S
+            n: int
+
+        impl Add[[]const int, int] for S
+            add(self, v: []const int) -> int
+                var t = self.n
+
+                for x in v do t += x
+
+                t
+            end add
+
+        var calls = 0
+
+        next() -> int
+            calls += 1
+            calls
+
+        apply(f: int -> int, n: int) -> int = f(n)
+        two(f: int -> int) -> [2]int = [f(1), f(2)]
+
+        val k = 10
+        val s = S(1)
+
+        println(s + [next(), next()], calls)
+        println(s + [apply(x -> x + k, 1), 2], s + two(x -> x * k))
+        """), "4 2\n14 31\n")
+end opv_evaluated_once
+
+@test("a view an implementation keeps outlives the frame of the array it was made from")
+opv_view_kept()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct S
+            n: int
+
+        struct Keep
+            v: []const u8
+
+        impl Add[[]const u8, Keep] for S
+            add(self, v: []const u8) -> Keep = Keep(v)
+
+        impl Add[[]const u16, int] for S
+            add(self, v: []const u16) -> int = 0
+
+        @noinline
+        made() -> Keep
+            var a: [4]u8 = [1, 2, 3, 4]
+
+            a[0] = 9
+            S(1) + a
+
+        @noinline
+        noise() -> int
+            var a: [64]u8 = [7; 64]
+            var t = 0
+
+            for x in a do t += x
+
+            t
+        end noise
+
+        val k = made()
+
+        println(noise(), k.v[0], k.v[3])
+        """), "448 9 4\n")
+end opv_view_kept
+
+@test("a 'val' array is not the writable view an implementation takes, by the operator as by the call")
+opv_writable_view()
+    if !opv_ready() then return
+
+    val decl = raw"""
+        struct S
+            n: int
+
+        impl Add[[]u8, int] for S
+            add(self, v: []u8) -> int
+                v[0] = 7
+                int(v.len)
+
+        var m: [2]u8 = [1, 2]
+        val f: [2]u8 = [1, 2]
+
+        """
+
+    assert_eq(opv_ran(decl + "println(S(1) + m, m[0])\n"), "2 7\n")
+    assert(opv_err(decl + "println(S(1).add(f))\n") != "", "the call takes a 'val' array")
+    assert(opv_err(decl + "println(S(1) + f)\n").contains("'+' between S and [2]byte needs"), "the operator")
+end opv_writable_view
+
+@test("a comparison converts its right side to the view the left one is")
+opv_comparisons()
+    if !opv_ready() then return
+
+    assert_eq(opv_ran(raw"""
+        struct P
+            n: int
+
+        override impl Eq for []const P
+            eq(self, o: []const P) -> bool = self.len == o.len
+
+        val a: [2]P = [P(1), P(2)]
+        val v: []const P = a[..]
+        val b: [2]u8 = [1, 2]
+        val w: []const u8 = b[..]
+
+        println(v.eq(a), v == a, v != a, v == [P(3)], v == [])
+        println(w == b, w == [1, 2], w != [1, 3])
+        """), "true true false false false\ntrue true true\n")
+end opv_comparisons
+
+@test("an operand no implementation takes by any conversion is refused as it was")
+opv_still_refused()
+    if !opv_ready() then return
+
+    val decl = "struct S\n    n: int\n\nimpl Add[[]const u8, int] for S\n    add(self, v: []const u8) -> int = 1\n\n"
+
+    for (operand, shown) in [("[1u16]", "[1]ushort"), ("\"a\"", "string"), ("[300]", "[1]int"), ("3", "int")]
+        val said = opv_err(decl + s"println(S(1) + $operand)\n")
+
+        assert(said.contains(s"'+' between S and $shown needs 'Add[$shown]' — it implements 'Add[[]const byte, int]'"),
+               s"$operand: $said")
+end opv_still_refused
