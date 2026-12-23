@@ -1879,9 +1879,8 @@ analyze_contract(cx: &Analyzer, at: Span, body: Buf[Stmt], upto: usize, ret: Typ
 
         *c.kind match
             Require(cond, msg) ->
-                val tc = analyze_bool(cx, cond, at)
+                val tc = clause_staying(cx, cond.span, analyze_bool(cx, cond, at), "require")
 
-                refuse_leaving_clause(cx, cond.span, tc, "require")
                 requires.push(TClause(tc, clause_text(cx, at, msg, "require")))
 
             Ensure(cond, msg) ->
@@ -1890,15 +1889,15 @@ analyze_contract(cx: &Analyzer, at: Span, body: Buf[Stmt], upto: usize, ret: Typ
                 cx.olds_base = cx.locals.len()
 
                 val taken = olds.len()
-                val tc = analyze_bool(cx, cond, at)
+                var tc = analyze_bool(cx, cond, at)
 
                 olds = cx.olds.unwrap()
                 cx.olds = None
                 cx.ensure_result = None
-                refuse_leaving_clause(cx, cond.span, tc, "ensure")
+                tc = clause_staying(cx, cond.span, tc, "ensure")
 
                 for k in taken..<olds.len()
-                    refuse_leaving_clause(cx, cond.span, olds[k], "ensure")
+                    olds[k] = clause_staying(cx, cond.span, olds[k], "ensure")
 
                 ensures.push(TClause(tc, clause_text(cx, at, msg, "ensure")))
 
@@ -1924,7 +1923,10 @@ end analyze_contract
 // **A clause says what must hold and leaves nowhere.** A `?` or a `return` in one would answer the
 // caller from the middle of the check: past the body, for a `require`, and past the clauses after it,
 // for an `ensure`. A closure written in a clause is a body of its own, whose `return` is its own.
-private refuse_leaving_clause(cx: &Analyzer, at: Span, clause: TExpr, word: string)
+//
+// A refused program is lowered all the same, for what only the lowering can refuse, and a way out of a
+// clause checks the clauses, this one among them. So the clause is answered without what left it.
+private clause_staying(cx: &Analyzer, at: Span, clause: TExpr, word: string) -> TExpr
     val found: &LeavingClause = LeavingClause(None, "")
 
     walk_texpr(clause, expr_walk(true, x -> *x.kind match
@@ -1935,14 +1937,15 @@ private refuse_leaving_clause(cx: &Analyzer, at: Span, clause: TExpr, word: stri
         TBecome(_) -> found.note(at, "become")
         _ -> ()))
 
-    if found.at.is_none() then return
+    if found.at.is_none() then return clause
 
     val article = if word == "ensure" then "an" else "a"
     val cure = if found.what == "?" then "Test the value instead, with 'is' or 'match'" else "Leave from the body"
 
     cx.fault(found.at.unwrap(), s"a '${found.what}' in $article '$word' would leave the function from the middle " +
              s"of the check — a clause says what must hold, and answers nothing. $cure")
-end refuse_leaving_clause
+    bad_expr(clause.span)
+end clause_staying
 
 private struct LeavingClause
     at: Option[Span]
