@@ -1,0 +1,82 @@
+module sysl.softfloat.brain
+@tests
+
+import sysl.math.Bits
+import sysl.rand.rng
+
+// The two narrowings, called on encodings on every machine, the ones whose processor needs no call
+// included. **The oracle is arithmetic that rounds nothing**: every `bf16` widens to an `f32` and to a
+// double exactly, and so does the midpoint of two neighbours, so where each rounding must fall is known
+// without asking another narrowing.
+
+// The encodings of the largest `bf16` and of infinity.
+private const Largest: u32 = 0x7F7F
+private const Infinity: u32 = 0x7F80
+
+@test("a bf16 widened and narrowed is itself, from an f32 and from a double")
+round_trips()
+    for i in 0..<65536
+        val b = u16(i)
+        val wide = f32.from_bits(u32(b) << 16)
+
+        if wide == wide
+            assert_eq(narrow_single(wide.bits()), b)
+            assert_eq(narrow_double(real(wide).bits()), b)
+        else
+            assert_eq(narrow_single(wide.bits()), b | 0x40)
+            assert((narrow_double(real(wide).bits()) & 0x7FFF) > 0x7F80, s"$i is a NaN")
+end round_trips
+
+// The largest is included: past the midpoint of it and the power of two above it is infinity.
+@test("a midpoint goes to the even neighbour, and a value either side of one to the nearer, at each sign")
+midpoints()
+    for i in 0..<Infinity
+        val below = u16(i)
+        val above = u16(i + 1)
+        val even = if i % 2 == 0 then below else above
+        val tie = (i << 16) | 0x8000
+        val double_tie = real(f32.from_bits(tie)).bits()
+
+        for negative in [false, true]
+            val sign: u16 = if negative then 0x8000 else 0
+            val s32 = u32(sign) << 16
+            val s64 = u64(sign) << 48
+
+            assert_eq(narrow_single(tie | s32), even | sign)
+            assert_eq(narrow_single((tie - 1) | s32), below | sign)
+            assert_eq(narrow_single((tie + 1) | s32), above | sign)
+
+            // One place either side in a double, which an `f32` rounded on the way would lose.
+            assert_eq(narrow_double(double_tie | s64), even | sign)
+            assert_eq(narrow_double((double_tie - 1) | s64), below | sign)
+            assert_eq(narrow_double((double_tie + 1) | s64), above | sign)
+end midpoints
+
+@test("a double past the f32 range is infinity, and one below it zero, each with its sign")
+outside_an_f32()
+    for (x, wanted) in [(1.0e300, 0x7F80), (-1.0e300, 0xFF80), (1.0e-300, 0), (-1.0e-300, 0x8000), (5.0e-324, 0),
+                        (0.0, 0), (-0.0, 0x8000), (real.infinity, 0x7F80), (-real.infinity, 0xFF80)]
+        assert_eq(narrow_double(x.bits()), u16(wanted))
+
+    // Half the smallest `bf16`, 2^-134, is a tie with zero, and the double after it is not.
+    val half = u64(1023 - 134) << 52
+
+    assert_eq(narrow_double(half), 0)
+    assert_eq(narrow_double(half + 1), 1)
+    assert_eq(narrow_double(half - 1), 0)
+end outside_an_f32
+
+@test("a random double lies no further from its bf16 than from either neighbour")
+random_doubles()
+    var g = rng(16, 8)
+
+    for step in 0..<20000
+        // An exponent within `bf16`'s own range, subnormals included.
+        val exponent = 1023 - 140 + g.next_u64() % 266
+        val x = real.from_bits((exponent << 52) | (g.next_u64() >> 12))
+        val b = u32(narrow_double(x.bits()))
+        val off = (x - real(f32.from_bits(b << 16))).abs()
+
+        if b < Largest then assert(off <= (real(f32.from_bits((b + 1) << 16)) - x).abs(), s"$x is nearer the next")
+        if b > 0 && b <= Largest then assert(off <= (x - real(f32.from_bits((b - 1) << 16))).abs(), s"$x is nearer the last")
+end random_doubles

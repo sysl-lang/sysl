@@ -132,15 +132,24 @@ end edge_roundings
 
 // -- the extrema -------------------------------------------------------------------------------------
 
+// Whether `x` is a NaN of the kind that signals: its fraction's top bit clear.
+private signals(x: real) -> bool = x != x && x.bits() & 0x0008_0000_0000_0000 == 0
+
+// **Two pairs are not asked of the host**, C leaving their answers open; sysl settles both, which the test
+// below pins itself. Of two zeros either may come back, and glibc on x86-64 answers whichever was written
+// second. A signalling NaN may lose or be answered, and there the call need not reach libm at all: LLVM
+// knows `fmax` by name and writes it out in place, where it loses. (Narrowed to an `f32` it is quiet.)
 private extrema_as_host(x: real, y: real)
-    assert(same(extremum(x.bits(), y.bits(), 64, 52, true), host_fmax(x, y)), s"fmax($x, $y)")
-    assert(same(extremum(x.bits(), y.bits(), 64, 52, false), host_fmin(x, y)), s"fmin($x, $y)")
+    if (x != 0.0 || y != 0.0) && !signals(x) && !signals(y)
+        assert(same(extremum(x.bits(), y.bits(), 64, 52, true), host_fmax(x, y)), s"fmax($x, $y)")
+        assert(same(extremum(x.bits(), y.bits(), 64, 52, false), host_fmin(x, y)), s"fmin($x, $y)")
 
     val a = f32(x)
     val b = f32(y)
 
-    assert(same_single(extremum(u64(a.bits()), u64(b.bits()), 32, 23, true), host_fmaxf(a, b)), s"fmaxf($a, $b)")
-    assert(same_single(extremum(u64(a.bits()), u64(b.bits()), 32, 23, false), host_fminf(a, b)), s"fminf($a, $b)")
+    if a != 0.0 || b != 0.0
+        assert(same_single(extremum(u64(a.bits()), u64(b.bits()), 32, 23, true), host_fmaxf(a, b)), s"fmaxf($a, $b)")
+        assert(same_single(extremum(u64(a.bits()), u64(b.bits()), 32, 23, false), host_fminf(a, b)), s"fminf($a, $b)")
 end extrema_as_host
 
 @test("fmax and fmin agree with the host's libm: one NaN loses, and +0 is the greater zero")
@@ -160,9 +169,20 @@ extrema_agree_with_host()
     assert(extremum(nan.bits(), (2.0).bits(), 64, 52, true) == (2.0).bits())
     assert(extremum((2.0).bits(), nan.bits(), 64, 52, false) == (2.0).bits())
     assert(real.from_bits(extremum(nan.bits(), nan.bits(), 64, 52, true)) != real.from_bits(extremum(nan.bits(), nan.bits(), 64, 52, true)))
-    assert(extremum((-0.0).bits(), (0.0).bits(), 64, 52, true) == (0.0).bits())
-    assert(extremum((0.0).bits(), (-0.0).bits(), 64, 52, false) == (-0.0).bits())
-    assert(extremum(u64((-0.0f32).bits()), u64((0.0f32).bits()), 32, 23, true) == u64((0.0f32).bits()))
+    for (x, y) in [(0.0, -0.0), (-0.0, 0.0)]
+        assert(extremum(x.bits(), y.bits(), 64, 52, true) == (0.0).bits())
+        assert(extremum(x.bits(), y.bits(), 64, 52, false) == (-0.0).bits())
+
+        val a = u64(f32(x).bits())
+        val b = u64(f32(y).bits())
+
+        assert(extremum(a, b, 32, 23, true) == u64((0.0f32).bits()))
+        assert(extremum(a, b, 32, 23, false) == u64((-0.0f32).bits()))
+
+    for zero in [0.0, -0.0]
+        assert(extremum(zero.bits(), zero.bits(), 64, 52, true) == zero.bits())
+        assert(extremum(zero.bits(), zero.bits(), 64, 52, false) == zero.bits())
+
     assert(extremum(u64(nan.bits() >> 32), u64((1.0f32).bits()), 32, 23, false) == u64((1.0f32).bits()))
 
     // A signalling NaN is not missing data: it comes back quieted, on either side.

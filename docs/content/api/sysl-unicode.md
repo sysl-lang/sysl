@@ -44,7 +44,7 @@ opted into. Width is inherited; case mapping is asked for.
 
 ## Index
 
-[`category`](#category) [`fold`](#fold) [`grapheme_count`](#grapheme_count) [`graphemes_of`](#graphemes_of) [`is_alpha`](#is_alpha) [`is_digit`](#is_digit) [`is_lower`](#is_lower) [`is_mark`](#is_mark) [`is_space`](#is_space) [`is_upper`](#is_upper) [`is_valid`](#is_valid) [`is_xid_continue`](#is_xid_continue) [`is_xid_start`](#is_xid_start) [`normalize`](#normalize) [`simple_fold`](#simple_fold) [`to_lower`](#to_lower) [`to_title`](#to_title) [`to_upper`](#to_upper) [`unicode_version`](#unicode_version) [`Category`](#category-1) [`Form`](#form) [`Graphemes`](#graphemes) [Display for Graphemes](#display-for-graphemes) [Iterate for Graphemes](#iterate-for-graphemes)
+[`category`](#category) [`combining_class`](#combining_class) [`fold`](#fold) [`grapheme_count`](#grapheme_count) [`graphemes_of`](#graphemes_of) [`is_alpha`](#is_alpha) [`is_digit`](#is_digit) [`is_lower`](#is_lower) [`is_mark`](#is_mark) [`is_space`](#is_space) [`is_upper`](#is_upper) [`is_valid`](#is_valid) [`is_xid_continue`](#is_xid_continue) [`is_xid_start`](#is_xid_start) [`normalize`](#normalize) [`simple_fold`](#simple_fold) [`to_lower`](#to_lower) [`to_title`](#to_title) [`to_upper`](#to_upper) [`unicode_version`](#unicode_version) [`Category`](#category-1) [`Form`](#form) [`Graphemes`](#graphemes) [Display for Graphemes](#display-for-graphemes) [Iterate for Graphemes](#iterate-for-graphemes)
 
 ## Functions
 
@@ -59,6 +59,41 @@ What `c` is, as the database's own General_Category.
 An unassigned code point answers `Cn`, which is the database's answer rather than a failure: the
 question *what is this character* has an answer for every code point, and for most of them it is
 *nothing yet*.
+
+### `combining_class`
+
+```sysl
+combining_class(c: char) -> u8
+```
+
+The Canonical_Combining_Class of `c`, as the number Unicode gives it, from 0 to 254.
+
+It says where a combining mark sits on its base, which is what a text renderer asks to place one
+and what canonical ordering sorts by. The numbers are the standard's own, and these are the ones
+met most:
+
+| class | meaning |
+|---|---|
+| 0 | not reordered: every base character, and the marks that stay where they are written |
+| 1 | overlays and interiors |
+| 7 | nuktas |
+| 9 | viramas |
+| 202 | attached below |
+| 216 | attached above right |
+| 220 | below |
+| 230 | above |
+| 232 | above right |
+| 233, 234 | double marks, spanning two bases, below and above |
+| 240 | the Greek iota subscript |
+
+The values from 10 to 132 are *fixed position* classes, one apiece for particular Hebrew, Arabic,
+Syriac, Thai, Lao and other marks.
+
+`normalize` with `Nfd` puts each run of marks whose class is not zero into ascending order of it,
+leaving marks of equal class in the order written, since their order is what tells them apart.
+
+A mark is not the same thing as a non-zero class: many marks (`is_mark`) have class 0. An
+unassigned code point answers 0.
 
 ### `fold`
 

@@ -1,8 +1,9 @@
 #!/bin/sh
-# Cross-build this compiler for linux-arm64 and package it as `sysl-<version>-linux-arm64.tar.gz`, laid
-# out as the macOS tarball is: `bin/sysl`, `share/sysl/library`, and the TextMate grammar.
+# Cross-build this compiler for Linux on one processor and package it as
+# `sysl-<version>-linux-<processor>.tar.gz`, laid out as the macOS tarball is: `bin/sysl`,
+# `share/sysl/library`, and the TextMate grammar.
 #
-#   scripts/linux_tarball.sh <version> <compiler> <out> [-O<level>]
+#   scripts/linux_tarball.sh arm64|x86_64 <version> <compiler> <out> [-O<level>]
 #
 # `<compiler>` is the binary that builds it -- `release.sh` hands over its stage 2, the one the macOS
 # tarball ships. The project, the library and the grammar are the checkout's that holds this script.
@@ -12,8 +13,8 @@
 #
 # **A tarball of the finished name is a finished tarball.** One from an earlier run is removed before
 # anything else, the new one is written as `<asset>.part`, and it takes its own name only when every
-# check has passed: the binary is an aarch64 Linux one, it needs no glibc newer than 2.35 (Ubuntu
-# 22.04's), and what the archive unpacks to is what was put in.
+# check has passed: the binary is a Linux one for that processor, it needs no glibc newer than 2.35
+# (Ubuntu 22.04's), and what the archive unpacks to is what was put in.
 #
 # Nothing here runs the binary, which this machine cannot; `linux_smoke.sh` does, on Linux.
 
@@ -23,11 +24,19 @@ die() { echo "linux_tarball.sh: $*" >&2; exit 1; }
 
 glibc=2.35
 
-[ $# -ge 3 ] || die "usage: linux_tarball.sh <version> <compiler> <out> [-O<level>]"
-version=$1
-compiler=$2
-out=$3
-opt=${4:-}
+[ $# -ge 4 ] || die "usage: linux_tarball.sh arm64|x86_64 <version> <compiler> <out> [-O<level>]"
+cpu=$1
+version=$2
+compiler=$3
+out=$4
+opt=${5:-}
+
+# The processor as an LLVM triple, a Debian directory and sysl's target spell it, and as `file` does.
+case "$cpu" in
+    arm64) arch=aarch64; elf=aarch64 ;;
+    x86_64) arch=x86_64; elf=x86-64 ;;
+    *) die "'$cpu' is not a processor a Linux tarball is made for: arm64 or x86_64" ;;
+esac
 
 scripts=$(cd "$(dirname "$0")" && pwd)
 repo=$(dirname "$scripts")
@@ -36,10 +45,9 @@ grammar=$repo/docs/grammars/sysl.tmLanguage.json
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-asset=sysl-$version-linux-arm64.tar.gz
+asset=sysl-$version-linux-$cpu.tar.gz
 part=$out/$asset.part
 rm -rf "$out/$asset" "$out/$asset.sha256" "$part" "$out/linux-sysl" "$out/linux-stage" "$out/linux-prefix"
-
 [ -x "$compiler" ] || die "no compiler at '$compiler'"
 [ -d "$library/sysl" ] || die "no library at '$library'"
 [ -f "$grammar" ] || die "no grammar at '$grammar'"
@@ -47,11 +55,11 @@ command -v ld.lld > /dev/null 2>&1 || die "no ld.lld on the PATH, which links th
 
 sysroot=${SYSL_RELEASE_SYSROOT:-}
 if [ -z "$sysroot" ]; then
-    sysroot=$(sh "$scripts/linux_sysroot.sh") || die "the sysroot could not be made"
+    sysroot=$(sh "$scripts/linux_sysroot.sh" "$cpu") || die "the sysroot could not be made"
 fi
-for each in usr/include/stdio.h usr/include/linux/version.h usr/lib/aarch64-linux-gnu/crt1.o \
-            lib/aarch64-linux-gnu/libc.so.6 usr/lib/gcc/aarch64-linux-gnu; do
-    [ -e "$sysroot/$each" ] || die "'$sysroot' is not a linux-arm64 sysroot: it has no $each"
+for each in usr/include/stdio.h usr/include/linux/version.h usr/lib/$arch-linux-gnu/crt1.o \
+            lib/$arch-linux-gnu/libc.so.6 usr/lib/gcc/$arch-linux-gnu; do
+    [ -e "$sysroot/$each" ] || die "'$sysroot' is not a linux-$cpu sysroot: it has no $each"
 done
 # `SYSL_EXTRA_CFLAGS` is split at spaces.
 case "$sysroot" in
@@ -68,14 +76,14 @@ built() {
 }
 
 built env SYSL_LIB="$library" SYSL_EXTRA_CFLAGS="--sysroot=$sysroot -fuse-ld=lld" \
-    "$compiler" build . --target aarch64-linux $opt -o "$out/linux-sysl" || die "the Linux build failed"
+    "$compiler" build . --target "$arch-linux" $opt -o "$out/linux-sysl" || die "the Linux build failed"
 [ -f "$out/linux-sysl" ] || die "the Linux build wrote no binary"
 
 what=$(file -b "$out/linux-sysl")
 echo "$what"
 case "$what" in
-    ELF\ 64-bit*aarch64*) ;;
-    *) die "the build is not an aarch64 Linux binary: $what" ;;
+    ELF\ 64-bit*"$elf"*) ;;
+    *) die "the build is not a Linux binary for $cpu: $what" ;;
 esac
 
 newest=$(sh "$scripts/glibc_limit.sh" $glibc "$out/linux-sysl") || die "the binary would not run on glibc $glibc"

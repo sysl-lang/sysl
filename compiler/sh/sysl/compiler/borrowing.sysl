@@ -820,6 +820,10 @@ private struct CallSink
 
     add(*self, name: string)
         self.names.push(name)
+
+    // The `where` predicate a check runs, where it runs one (`predicate_of`).
+    check(*self, predicate: Option[string])
+        if predicate.is_some() then self.names.push(predicate.unwrap())
 end CallSink
 
 // The names whose slots are this body's own: every `var`/`val` it declares, less any spelling a
@@ -849,7 +853,7 @@ private own_decl(declared: &CallSink, refs: &NameSink, s: TStmt) = s match
 // A statement a body that releases nothing may hold. A local's own storage is the function's, and
 // the count it holds is one the function took, so giving it back at the end of the block gives back
 // nothing the caller was relying on.
-private inert_stmt(s: TStmt) -> bool = s match
+inert_stmt(s: TStmt) -> bool = s match
     TVarDecl(_, _, _, _) -> true
     TRefDecl(_, _, _) -> true
     TExprStmt(_) -> true
@@ -874,13 +878,17 @@ private inert_node(v: &Verdict, calls: &CallSink, exits: &CallSink, q: &QuietSin
             q.site(site)
 
         TStore(place, _, _, _) -> write_at(v, q, b, place)
-        TIncDec(place, _, _, _, _) -> write_at(v, q, b, place)
-        TUpdate(place, _, _, _, dispatch, _, _) ->
+        TIncDec(place, _, _, _, check) ->
+            write_at(v, q, b, place)
+            inert_check(calls, q, checked_with(check))
+        TUpdate(place, _, _, _, dispatch, check, _) ->
             write_at(v, q, b, place)
 
             if dispatch.is_some()
                 calls.add(dispatch.unwrap().name)
                 q.site(Site(dispatch.unwrap().name, buf(), buf()))
+
+            inert_check(calls, q, checked_with(check))
 
         // A comparison may be a trait method rather than an instruction, and then it is a call.
         TCompare(_, cmps) ->
@@ -890,6 +898,13 @@ private inert_node(v: &Verdict, calls: &CallSink, exits: &CallSink, q: &QuietSin
                     q.site(Site(cmp.dispatch.unwrap().name, buf(), buf()))
 
         _ -> if !inert_leaf(x) then both_refuse(v, q)
+
+// The `where` predicate a compound assignment or a `++` checks its answer with: a call as any other.
+private inert_check(calls: &CallSink, q: &QuietSink, predicate: Option[string])
+    calls.check(predicate)
+
+    if predicate.is_some() then q.site(Site(predicate.unwrap(), buf(), buf()))
+end inert_check
 
 // The place a write lands in, where that is one of `locals` reached without a dereference.
 private own_place(place: TExpr, locals: Set[string]) -> bool = *place.kind match
@@ -1009,7 +1024,10 @@ inert_leaf(x: TExpr) -> bool = *x.kind match
 // `var` of the function's own; plain assignment statements, which a function body is refused for, are
 // judged by where they land the same way. A write to a local the sequence names is refused, since an
 // array walked in place is that local's storage, and so is a write to the variable itself, which is no
-// `var` of the function's own and whose old value the assignment would give back.
+// `var` of the function's own and whose old value the assignment would give back. A write into an array
+// of the element's type refuses as well: a view or a pointer may walk that array and name no local.
+//
+// **What the body lets go of may run a destructor**, which is judged as a call is (`lent_release`).
 //
 // **Each call must release nothing** (`inert_callees`), **or reach no storage a value of the element's
 // type, or of any type the sequence is made of, could be in** (`untouched_by`) -- the second is what
@@ -1059,18 +1077,20 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
     val none: &KindSink = KindSink(buf())
     val b = Body(buf(), locals, set(), none)
 
-    walk_stmts(body, TWalk(true, x -> inert_node(v, calls, calls, q, b, x),
-                           w -> lent_write(v, calls, locals, w),
-                           s -> if !lent_stmt(s) then v.refuse()))
-
-    if !v.ok then return None
-
     // The types whose storage could hold the element: its own, and every type the sequence's
     // expression is made of -- the `Buf` a view of it was taken from among them.
     val types = type_sink()
 
     types.add(elem_ty)
     walk_texpr(seq, expr_walk(true, x -> if contains_counted(texpr_type(x)) then types.add(texpr_type(x))))
+
+    val walked = types.types
+
+    walk_stmts(body, TWalk(true, x -> lent_node(e, v, calls, q, b, roots, walked, x),
+                           w -> lent_write(e, v, calls, locals, walked, w),
+                           s -> lent_stmt(e, v, calls, parts, s)))
+
+    if !v.ok then return None
 
     for callee in calls.names
         if e.inert.has(callee) then continue
@@ -1097,16 +1117,129 @@ private note_load(into: &NameSink, x: TExpr) = *x.kind match
 
 // A write a lent loop's body makes: to a `var` of the function's own, through no operator but one the
 // loop can also call, and with no invariant to re-establish.
-private lent_write(v: &Verdict, calls: &CallSink, locals: Set[string], w: TWrite)
+private lent_write(e: *Emit, v: &Verdict, calls: &CallSink, locals: Set[string], walked: Buf[Type], w: TWrite)
     if !own_place(w.place, locals) || !w.check.is_empty() then v.refuse()
     if w.dispatch.is_some() then calls.add(w.dispatch.unwrap().name)
 
+    calls.check(checked_with(w.constraint))
+    lent_store(e, v, calls, walked, w.place)
+end lent_write
+
+// One node of a lent loop's body: judged as an inert body's is, and by what it lets go of. A store lets
+// go of what the place held; a value made here, or a call's answer, of itself at the statement's end;
+// and a local matched on may have its count handed to the arm that binds it (`emit_moves.sysl`), which
+// gives it back. Reading a place gives nothing back.
+private lent_node(e: *Emit, v: &Verdict, calls: &CallSink, q: &QuietSink, b: Body, roots: Set[string],
+                  walked: Buf[Type], x: TExpr)
+    inert_node(v, calls, calls, q, b, x)
+
+    *x.kind match
+        TLoad(_, _) | TGlobal(_, _, _) | TField(_, _, _) | TIndex(_, _, _) | TDeref(_, _) -> ()
+        TStore(place, _, _, _) -> lent_store(e, v, calls, walked, place)
+        TIncDec(place, _, _, _, _) -> lent_store(e, v, calls, walked, place)
+        TUpdate(place, _, _, _, _, _, _) -> lent_store(e, v, calls, walked, place)
+        TMatch(scrutinee, _, ty) ->
+            lent_matched(e, v, calls, roots, scrutinee)
+            lent_release(e, v, calls, ty)
+        TIf(cond, _, _, ty) ->
+            lent_tested(e, v, calls, roots, cond)
+            lent_release(e, v, calls, ty)
+        TWhile(cond, _, _, ty) ->
+            lent_tested(e, v, calls, roots, cond)
+            lent_release(e, v, calls, ty)
+        _ -> lent_release(e, v, calls, texpr_type(x))
+end lent_node
+
+private lent_tested(e: *Emit, v: &Verdict, calls: &CallSink, roots: Set[string], cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, _, _) -> lent_matched(e, v, calls, roots, subject)
+            TCondTest(_) -> ()
+
+private lent_matched(e: *Emit, v: &Verdict, calls: &CallSink, roots: Set[string], subject: TExpr) = *subject.kind match
+    TLoad(name, ty) -> if !roots.has(name) then lent_release(e, v, calls, ty)
+    _ -> ()
+
+// A store a lent loop's body makes to a local of its own: the old value it lets go of, and the array it
+// may be part of. **An array of the element's type may be the very storage the loop walks**, through a
+// view of it or a pointer to it that names no such local, so a write into one refuses the loan. **So
+// may a local whose address is out be what the sequence is read through** -- `for x in *p` where `p` is
+// `&xs`, `for x in r` where `r` is a `ref` to it -- and then the store lets go of the sequence itself:
+// one that holds a value of a type the sequence is made of refuses too. `walked` is those types, the
+// element's first.
+private lent_store(e: *Emit, v: &Verdict, calls: &CallSink, walked: Buf[Type], place: TExpr)
+    lent_release(e, v, calls, place_type(place))
+
+    val base = base_local(place)
+
+    if holds_array_of(texpr_type(base), walked[0]) then v.refuse()
+    if v.ok && address_out(e, base) && holds_any(texpr_type(base), walked) then v.refuse()
+end lent_store
+
+// The whole local a place is part of, reached without a dereference.
+private base_local(place: TExpr) -> TExpr = *place.kind match
+    TField(r, _, _) -> base_local(r)
+    TIndex(r, _, _) -> base_local(r)
+    _ -> place
+
+// Whether something may already reach a local by its address (`expose_through`).
+private address_out(e: *Emit, local: TExpr) -> bool = *local.kind match
+    TLoad(name, _) -> e.exposed_now.has(OPAQUE) || e.exposed_now.has(name)
+    _ -> true
+
+// Whether a value of `t` holds one of any of `wanted` by value.
+private holds_any(t: Type, wanted: Buf[Type]) -> bool
+    var parts: Buf[Type] = buf()
+
+    by_value_parts(t, &parts)
+
+    for item in wanted
+        if has_type(parts, underlying(item)) then return true
+
+    false
+end holds_any
+
+// Whether a value of `t` lays out an array whose elements lay out an `elem`.
+private holds_array_of(t: Type, elem: Type) -> bool
+    var parts: Buf[Type] = buf()
+
+    by_value_parts(t, &parts)
+
+    for part in parts
+        repr(part) match
+            Array(_, inner, _) ->
+                var held: Buf[Type] = buf()
+
+                by_value_parts(*inner, &held)
+
+                if has_type(held, underlying(elem)) then return true
+            _ -> ()
+
+    false
+end holds_array_of
+
+// **Letting go of a value may run a destructor, and a destructor is code that may write the very storage
+// the loop walks**: each one a value of `t` may run is judged as a call the body makes, and one that no
+// name says refuses the loan.
+private lent_release(e: *Emit, v: &Verdict, calls: &CallSink, t: Type)
+    if !contains_counted(t) then return
+
+    var names: Buf[string] = buf()
+
+    if !released_by(&e.untouched, t, &names) then v.refuse()
+
+    for item in names
+        calls.add(item)
+end lent_release
+
 // The statements a lent loop's body may hold: an inert function body's, and an assignment, whose write
-// is judged on its own (`lent_write`).
-private lent_stmt(s: TStmt) -> bool = s match
-    TWriteStmt(_) -> true
-    TMultiAssign(_) -> true
-    _ -> inert_stmt(s)
+// is judged on its own (`lent_write`). A local of the body's is let go of where its block ends, unless
+// it is a part of the variable lent with it (`parts`).
+private lent_stmt(e: *Emit, v: &Verdict, calls: &CallSink, parts: Set[string], s: TStmt) = s match
+    TWriteStmt(_) -> ()
+    TMultiAssign(_) -> ()
+    TVarDecl(name, ty, _, _) -> if !parts.has(name) then lent_release(e, v, calls, ty)
+    _ -> if !inert_stmt(s) then v.refuse()
 
 // -- the callee: a body that cannot reach a value of one type ---------------------------------------
 
@@ -2126,11 +2259,20 @@ private touch_node(v: &Verdict, calls: &CallSink, exits: &CallSink, ending: &Kin
             None -> hidden(v, reach, "a call through a trait object's table")
 
         TStore(place, _, _, _) -> touch_place(v, roots, gives, locals, place, b, q)
-        TIncDec(place, _, _, _, _) -> touch_place(v, roots, gives, locals, place, b, q)
-        TUpdate(place, _, _, _, dispatch, _, _) ->
+        TIncDec(place, _, _, _, check) ->
+            touch_place(v, roots, gives, locals, place, b, q)
+            calls.check(checked_with(check))
+        TUpdate(place, _, _, _, dispatch, check, _) ->
             touch_place(v, roots, gives, locals, place, b, q)
 
             if dispatch.is_some() then calls.add(dispatch.unwrap().name)
+
+            calls.check(checked_with(check))
+
+        // A subtype's check is a call of its `where` predicate, or two comparisons with a range's ends.
+        TConstrainedCheck(_, target) ->
+            calls.check(predicate_of(target))
+            v.refuse()
 
         TCompare(_, cmps) ->
             for cmp in cmps
@@ -2225,6 +2367,11 @@ private touch_write(v: &Verdict, calls: &CallSink, roots: &TypeSink, gives: &Typ
     if w.op != "=" || !relocation(fills, w.place, w.value) then note_store(reach.writes, aliases, w.place)
 
     if w.dispatch.is_some() then calls.add(w.dispatch.unwrap().name)
+
+    for item in w.check
+        calls.add(item.inv_fn)
+
+    calls.check(checked_with(w.constraint))
 end touch_write
 
 // One write: nothing to note where it lands in a local of the body's own; otherwise the object it
@@ -2526,6 +2673,20 @@ private drop_bodies(u: *Untouched, t: Type, dtors: Map[string, string], out: *Bu
     true
 end drop_bodies
 
+// The same, asked once the summary is whole: the destructors letting go of a value of `t` may run, added
+// to `out`; false where one may run that no name says.
+private released_by(u: *Untouched, t: Type, out: *Buf[string]) -> bool
+    if !drops(u, t) then return true
+
+    var dtors: Map[string, string] = map()
+
+    if !u.drop_named.has(mangle(t)) && u.edge_program.is_some()
+        for item in u.edge_program.unwrap().destructors
+            dtors.put(item.0, item.1)
+
+    drop_bodies(u, t, dtors, out)
+end released_by
+
 // Every destructor a value of `t` holds, by value or through what keeps its object alive -- as
 // `holds_dropping` finds one -- with a trait object opened into the types its tables were built for
 // where every table is known (`closed_erased`). False at what no table opens: a trait object in a
@@ -2817,16 +2978,21 @@ read_by_address(e: *Emit, f: TFunc, owned: Set[string]) -> Buf[string]
     out
 end read_by_address
 
-// The local a writable view is taken inside of. A view of a slice or a string reaches storage the
-// local does not hold, so only an array's counts; and a `[]const T` writes nothing, so it lets nothing
-// out.
-private viewed_root(out: &NameSink, x: TExpr) = *x.kind match
+// The array a writable view is taken of, where `x` takes one: the array's address under another
+// spelling. A view of a slice or a string reaches storage its place does not hold, so only an array's
+// counts; and a `[]const T` writes nothing, so it lets nothing out.
+viewed_array(x: TExpr) -> Option[TExpr] = *x.kind match
     TSlice(base, _, _, _, slice_ty) -> repr(slice_ty) match
         Slice(_, false) -> repr(texpr_type(base)) match
-            Array(_, _, _) -> add_root(out, base)
-            _ -> ()
-        _ -> ()
-    _ -> ()
+            Array(_, _, _) -> Some(base)
+            _ -> None
+        _ -> None
+    _ -> None
+
+// The local a writable view is taken inside of.
+private viewed_root(out: &NameSink, x: TExpr) = viewed_array(x) match
+    Some(base) -> add_root(out, base)
+    None -> ()
 
 // -- the callee: which parameters it keeps a count of its own for ------------------------------------
 
@@ -2999,6 +3165,8 @@ private rebound_node(out: &NameSink, x: TExpr) = *x.kind match
     TUpdate(place, _, _, _, _, _, _) -> add_root(out, place)
     TIncDec(place, _, _, _, _) -> add_root(out, place)
     TAddrOf(place, _) -> add_root(out, place)
+    // Through a writable view of an array its elements are written as through its address.
+    TSlice(_, _, _, _, _) -> viewed_root(out, x)
     _ -> ()
 
 private rebound_stmt(out: &NameSink, s: TStmt) = s match
@@ -3273,8 +3441,7 @@ part_needs_count(e: *Emit, parts: Buf[TExpr], i: usize, written: Set[string], af
     val part = parts[i]
     val ty = texpr_type(part)
 
-    after && contains_counted(ty) && !e.layout.indirect(ty) && !held_unless(e, part, written) &&
-        !quiet_after(e, parts, i)
+    after && contains_counted(ty) && !held_unless(e, part, written) && !quiet_after(e, parts, i)
 end part_needs_count
 
 // -- the edge-write summary ----------------------------------------------------------------------------
@@ -3570,7 +3737,36 @@ private edge_node(reach: &ReachSink, aliases: Set[string], fills: Fills, closed:
     TVCall(recv, _, _, _, _) -> if !closed && closure_table(texpr_type(recv)) then reach.writes.hide("a call through a closure")
     TCast(_, _) -> note_wcast(reach.wcasts, x)
     TViewAs(_, _) -> note_wcast(reach.wcasts, x)
-    _ -> ()
+
+    // **The code a node runs writes what that code writes**: the functions one names -- a call, an
+    // operator's `impl`, a conversion, an invariant, a `where` predicate -- are the body's callees, joined
+    // to its answer as those are, and hidden code makes the answer opaque (`touch_node`).
+    TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TCompare(_, _) | TTry(_, _, _, _, _, _, _) | TRecheck(_, _, _, _) |
+    TStructInvCheck(_, _, _) | TConstrainedCheck(_, _) | TConstrainedValid(_, _) | TConstrainedStep(_, _, _, _) |
+    TAwait(_, _) | TBlockOn(_, _) | TStep(_, _) | TPark(_) | TYieldNow -> ()
+
+    // C moves its own walk along and writes the place it is handed for one.
+    TVaStart(_) | TVaEnd(_) | TVaArg(_, _) | TVaCopy(_, _) | TVaPass(_) -> ()
+
+    // **Every other node is named, and there is no arm for the rest**, as in `event_node`: these write no
+    // storage themselves, and what is inside one is walked as nodes of its own. Letting go of a value is
+    // the walk's own question (`ReachSink.release`).
+    TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TBoolLit(_) | TUnitLit | TNullLit(_) |
+    TCStrLit(_) | TZero(_) | TEmbed(_, _, _) | TGlobal(_, _, _) | TFuncAddr(_, _, _) | TResult(_) | TOld(_, _) |
+    TBox(_, _) | TDowngrade(_, _) | TUpgrade(_, _, _, _) | TDowncast(_, _, _, _, _, _) | TIntoRaw(_, _) |
+    TFromRaw(_, _) | TArrayLit(_, _) | TArrayFill(_, _) | TVectorLit(_, _) | TSplat(_, _) | TLanesAs(_, _) |
+    TLane(_, _, _) | TVecCompare(_, _, _, _) | TSelect(_, _, _, _) | TShuffle(_, _, _, _) |
+    TLaneSet(_, _, _, _) | TReduce(_, _, _) | TVecOp(_, _, _) | TVecLoad(_, _, _) | TBufLit(_, _) |
+    TBufFill(_, _, _) | TIndex(_, _, _) | TLen(_, _) | TBytes(_) | TSlice(_, _, _, _, _) | TFloorCast(_, _) |
+    TLoad(_, _) | TField(_, _, _) | TDeref(_, _) | TTypeId(_, _) | TAddrOf(_, _) | TTempAddr(_, _) |
+    TBinary(_, _, _, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) | TCarryOp(_, _, _, _) | TFence(_) |
+    TSysOp(_, _, _) | TVariantFail(_, _) | TVariantFailHeld(_, _) | TFieldUnset(_, _) | TLogical(_, _, _) |
+    TSeq(_) | TStr(_) | TFromBytes(_) | TStrView(_) | TConstView(_, _) | TCrossCopy(_, _, _, _) |
+    TErase(_, _, _) | TStructNew(_, _) | TEnumNew(_, _, _) | TEnumFromInt(_, _) | TEnumTry(_, _, _, _, _) |
+    TDecode(_, _, _, _, _) | TEncode(_, _) | TEnumAttr(_, _, _, _) | TIf(_, _, _, _) | TMatch(_, _, _) |
+    TBlockExpr(_) | TUnreachable | TFallthrough | TWhile(_, _, _, _) | TDoWhile(_, _, _, _) | TLoop(_, _) |
+    TFor(_, _, _, _, _, _, _, _) | TCFor(_, _, _, _, _, _) | TForEach(_, _, _, _, _, _) |
+    TIterate(_, _, _, _, _, _, _, _) | TQuantifier(_, _, _, _, _, _, _) | TCheckedLoop(_, _, _) -> ()
 
 // -- filling and relocating a buffer's storage ------------------------------------------------------
 

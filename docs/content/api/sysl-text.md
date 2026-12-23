@@ -30,7 +30,13 @@ char_columns(c: char) -> usize
 ```
 
 How many terminal columns one character occupies -- **two** for the East Asian wide and fullwidth
-forms, **none** for a combining mark or a format character, and one for everything else.
+forms, **none** for a combining mark, a format character or a conjoining Hangul vowel or final
+consonant, and one for everything else.
+
+**The Hangul jamo at U+1160..U+11FF and U+D7B0..U+D7FB are letters that take no column**, because
+they are never drawn beside the leading consonant before them: the two or three join into one
+syllable, in the two columns the leading consonant already has. So a syllable written decomposed
+measures 2, as the composed one does.
 
 A control character answers zero, which is the honest answer to a question it does not really
 have: a terminal does not draw `\n` in a column, it acts on it. A caller laying out a field is
@@ -319,7 +325,7 @@ it occupies two. `cluster_columns` carries the rule and the cases.
 
 **`columns` is the one to reach for by default, and this is the one to reach for when the text
 might hold emoji.** The reason is a cost rather than a preference. Segmenting text into clusters
-needs the Unicode Character Database -- 330 KB of tables -- and `columns` needs 499 ranges of its
+needs the Unicode Character Database -- 330 KB of tables -- and `columns` needs 502 ranges of its
 own and nothing else. `columns` is what lays out a diagnostic's caret and a table of numbers, on
 a board as much as on a workstation; a program that measures user-supplied text with emoji in it
 has asked for the database and gets it. `library/unicode.md` is where that trade is stated in

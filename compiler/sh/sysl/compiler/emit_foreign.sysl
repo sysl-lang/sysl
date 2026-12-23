@@ -58,8 +58,10 @@ foreign_signature(e: *Emit, ret_ty: Type, params: Buf[Type], variadic: bool) -> 
         CrSret(ty, align) -> out.push(IrParam(LPtr, sret_attrs(ty, align), None))
         _ -> ()
 
-    for p in params
-        if c_crosses(e.layout, p, e.target) then foreign_params(e, p, &out)
+    val passed = c_params(e.layout, ret_ty, params, e.target)
+
+    for i in 0..<params.len()
+        if c_crosses(e.layout, params[i], e.target) then foreign_params(e, params[i], passed[i], &out)
 
     val form = foreign_result(e, ret_ty)
 
@@ -74,8 +76,8 @@ foreign_result(e: *Emit, ret_ty: Type) -> CallForm = c_result(e.layout, ret_ty, 
     CrCoerced(l) -> plain_form(l)
     CrSret(_, _) -> plain_form(LVoid)
 
-private foreign_params(e: *Emit, p: Type, out: *Buf[IrParam])
-    c_param(e.layout, p, e.target) match
+private foreign_params(e: *Emit, p: Type, passed: CParam, out: *Buf[IrParam])
+    passed match
         CpPlain -> out.push(IrParam(c_lty(e.layout, p), c_extension(p, e.target), None))
         CpCoerced(pieces) ->
             for item in pieces
@@ -128,7 +130,7 @@ gen_foreign_call(e: *Emit, what: CallForm, callee: Val, args: Buf[TExpr], ty: Ty
 
     result match
         CrSret(sty, align) ->
-            val slot = alloca(e, fresh_reg(e), sty)
+            val slot = c_storage(e, ty, sty, align)
 
             returned = Some(slot)
             arguments.push(IrArg(LPtr, slot, sret_attrs(sty, align)))
@@ -136,6 +138,13 @@ gen_foreign_call(e: *Emit, what: CallForm, callee: Val, args: Buf[TExpr], ty: Ty
 
     // An argument past the declared parameters is a variadic extra, and C classifies one exactly as
     // it classifies a declared parameter -- so both take the same path, each at its own type.
+    var types: Buf[Type] = buf()
+
+    for a in args
+        types.push(texpr_type(a))
+
+    val passed = c_params(e.layout, ty, types, e.target)
+
     for i in 0..<args.len()
         val a = args[i]
         val at = texpr_type(a)
@@ -145,7 +154,7 @@ gen_foreign_call(e: *Emit, what: CallForm, callee: Val, args: Buf[TExpr], ty: Ty
         // slot is filled with nothing in particular, as clang fills it from an uninitialised local.
         if zero_sized(at)
             if c_hollow(e.layout, at, e.target).is_some()
-                c_param(e.layout, at, e.target) match
+                passed[i] match
                     CpCoerced(pieces) ->
                         for item in pieces
                             arguments.push(IrArg(item.ty, VUndef, buf()))
@@ -153,15 +162,15 @@ gen_foreign_call(e: *Emit, what: CallForm, callee: Val, args: Buf[TExpr], ty: Ty
                         arguments.push(IrArg(LPtr, alloca(e, fresh_reg(e), cty), align_attrs(align)))
                     CpPlain -> ()
         else
-            c_param(e.layout, at, e.target) match
+            passed[i] match
                 // The extension is stated at the call as well as on the declaration, because it is
                 // the **caller's** obligation and the call is where the caller is.
                 CpPlain -> arguments.push(IrArg(c_lty(e.layout, at), v, proved_nonnull(c_extension(at, e.target), at)))
                 CpCoerced(pieces) -> spread(e, v, at, pieces, &arguments)
                 CpIndirect(cty, align, byval) ->
-                    val slot = alloca(e, fresh_reg(e), cty)
+                    val slot = c_storage(e, at, cty, align)
 
-                    emit(e, InStore(cty, v, slot, AccPlain, None))
+                    c_stored(e, v, at, cty, slot, align)
                     arguments.push(IrArg(LPtr, slot,
                                          if byval then byval_attrs(cty, align)
                                          else align_attrs(align)))
@@ -176,13 +185,9 @@ gen_foreign_call(e: *Emit, what: CallForm, callee: Val, args: Buf[TExpr], ty: Ty
         return zero_of(e, ty)
 
     result match
-        CrSret(coerced, _) ->
+        CrSret(coerced, align) ->
             emit_c_call(e, form_call(what,None, callee, arguments, twice))
-
-            val r = fresh_reg(e)
-
-            emit(e, InLoad(r, coerced, returned.unwrap(), AccPlain, None))
-            own_temp(e, from_c(e, r, ty), ty)
+            own_temp(e, from_c(e, c_loaded(e, ty, coerced, returned.unwrap(), align), ty), ty)
 
         CrCoerced(coerced) ->
             val r = fresh_reg(e)
@@ -260,12 +265,83 @@ private from_c(e: *Emit, v: Val, ty: Type) -> Val
     v
 end from_c
 
+// **An integer in C's storage is written widened to the whole of it and read back at its own width.**
+// C gives a `_BitInt(N)` whole eightbytes (`cabi.sysl`'s `c_int_storage`), which LLVM may have no
+// integer of the same size for, so the storage is not always the value's own type; and its boundary is
+// eight where LLVM assumes sixteen of a wide integer, so every access here states it. Anything else is
+// stored and loaded as the aggregate it is.
+
+// A slot for a value of `t` in the shape `cty`.
+c_storage(e: *Emit, t: Type, cty: LType, align: int) -> Val =
+    emit_alloca(e, fresh_reg(e), cty, if c_int_bits(t).is_some() then Some(align) else None)
+
+c_stored(e: *Emit, v: Val, t: Type, cty: LType, slot: Val, align: int)
+    if c_int_bits(t).is_none()
+        emit(e, InStore(cty, v, slot, AccPlain, None))
+        return
+
+    val (wide, ty) = c_widened(e, v, t, l_bytes(cty) * 8)
+
+    emit(e, InStore(ty, wide, slot, AccPlain, Some(align)))
+end c_stored
+
+c_loaded(e: *Emit, t: Type, cty: LType, slot: Val, align: int) -> Val
+    val r = fresh_reg(e)
+
+    c_int_bits(t) match
+        None ->
+            emit(e, InLoad(r, cty, slot, AccPlain, None))
+            r
+        // **The whole of C's storage is read and then cut down**: LLVM takes the bits above an `i7` in
+        // its byte to be zero, and C leaves whatever it likes there -- the sign, for a negative one.
+        Some(own) ->
+            val held = l_bytes(cty) * 8
+
+            emit(e, InLoad(r, LInt(held), slot, AccPlain, Some(align)))
+
+            if held <= own.0 then return r
+
+            val cut = fresh_reg(e)
+
+            emit(e, InCast(cut, CastTrunc, LInt(held), r, LInt(own.0)))
+            cut
+end c_loaded
+
+// The bytes of the storage or the registers an integer crosses in.
+private l_bytes(t: LType) -> int = t match
+    LInt(bits) -> bits / 8
+    LArr(n, _) -> n
+    LVec(n, elem) -> n * l_bytes(*elem)
+    LStruct(fields) -> int(fields.len()) * 8
+    _ -> 0
+
+// An integer extended by its own signedness to `bits`, and the type it then is.
+private c_widened(e: *Emit, v: Val, t: Type, bits: int) -> (Val, LType)
+    val (own, signed) = c_int_bits(t).unwrap()
+
+    if own >= bits then return (v, c_lty(e.layout, t))
+
+    val r = fresh_reg(e)
+
+    emit(e, InCast(r, if signed then CastSExt else CastZExt, LInt(own), v, LInt(bits)))
+    (r, LInt(bits))
+end c_widened
+
+// A value of `t` in a slot of the coerced shape `to`, which is what a call or a `ret` reads it out of.
+c_reshaped(e: *Emit, v: Val, t: Type, to: LType) -> Val
+    if c_int_bits(t).is_none() then return reinterpret(e, v, c_lty(e.layout, t), to, int(e.layout.size(t)))
+
+    val (wide, ty) = c_widened(e, v, t, l_bytes(to) * 8)
+
+    reinterpret(e, wide, ty, to, l_bytes(to))
+end c_reshaped
+
 // A value of `t`, spread into the registers the convention hands it over in. Several registers are
 // read back out of a literal struct of them, which lays each piece out at the offset of the
 // eightbyte it stands for.
 private spread(e: *Emit, v: Val, t: Type, pieces: Buf[IrParam], out: *Buf[IrArg])
     val holder = if pieces.len() == 1 then pieces[0].ty else LStruct(piece_types(pieces))
-    val slot = reinterpret(e, v, c_lty(e.layout, t), holder, int(e.layout.size(t)))
+    val slot = c_reshaped(e, v, t, holder)
 
     if pieces.len() == 1
         val r = fresh_reg(e)
@@ -299,6 +375,13 @@ end piece_types
 
 // A value that arrived in the registers the convention names, read back as the `t` it stands for.
 private gather(e: *Emit, v: Val, coerced: LType, t: Type) -> Val
+    if c_int_bits(t).is_some()
+        val held = alloca(e, fresh_reg(e), coerced)
+
+        emit(e, InStore(coerced, v, held, AccPlain, None))
+        return c_loaded(e, t, coerced, held, 1)
+    end if
+
     val slot = reinterpret(e, v, coerced, c_lty(e.layout, t), int(e.layout.size(t)))
     val r = fresh_reg(e)
 

@@ -75,6 +75,7 @@ These pages are generated from the library's own doc comments: every declaration
 | [`sysl.slices`](sysl-slices/) | Operations over a built-in slice, and the pointer a C binding needs to hand one across. |
 | [`sysl.softfloat`](sysl-softfloat/) |  |
 | [`sysl.softfloat.binary64`](sysl-softfloat-binary64/) |  |
+| [`sysl.softfloat.brain`](sysl-softfloat-brain/) |  |
 | [`sysl.softfloat.libm`](sysl-softfloat-libm/) |  |
 | [`sysl.softint`](sysl-softint/) |  |
 | [`sysl.softint.aeabi`](sysl-softint-aeabi/) |  |

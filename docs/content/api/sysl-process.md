@@ -63,7 +63,7 @@ the vector as it is given, so a path is a path whatever is in it.
 
 ## Index
 
-[`available_memory`](#available_memory) [`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`open_file_limit`](#open_file_limit) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`raise_open_file_limit`](#raise_open_file_limit) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_open_file_limit`](#set_open_file_limit) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Limit`](#limit) [`OpenFileLimit`](#openfilelimit) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Limit](#display-for-limit) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
+[`available_memory`](#available_memory) [`capture`](#capture) [`children`](#children) [`exec`](#exec) [`exit_now`](#exit_now) [`foreground_group`](#foreground_group) [`foreground_group`](#foreground_group-1) [`fork`](#fork) [`group`](#group) [`group_id`](#group_id) [`group_members`](#group_members) [`group_name`](#group_name) [`hostname`](#hostname) [`new_session`](#new_session) [`open_file_limit`](#open_file_limit) [`pid`](#pid) [`pipe`](#pipe) [`process_group`](#process_group) [`raise_open_file_limit`](#raise_open_file_limit) [`real_group`](#real_group) [`real_user`](#real_user) [`resident_bytes`](#resident_bytes) [`run`](#run) [`set_foreground_group`](#set_foreground_group) [`set_group`](#set_group) [`set_open_file_limit`](#set_open_file_limit) [`set_process_group`](#set_process_group) [`set_user`](#set_user) [`spawn`](#spawn) [`start`](#start) [`total_memory`](#total_memory) [`try_wait_change`](#try_wait_change) [`try_wait_pid`](#try_wait_pid) [`user`](#user) [`user_account`](#user_account) [`user_account`](#user_account-1) [`user_id`](#user_id) [`user_name`](#user_name) [`wait_change`](#wait_change) [`wait_pid`](#wait_pid) [`Account`](#account) [`Change`](#change) [`Child`](#child) [`Children`](#children-1) [`Forked`](#forked) [`Group`](#group-1) [`Limit`](#limit) [`OpenFileLimit`](#openfilelimit) [`Output`](#output) [`Session`](#session) [`Spawned`](#spawned) [`Status`](#status) [`Stdio`](#stdio) [`Usage`](#usage) [`Var`](#var) [Display for Change](#display-for-change) [Display for Child](#display-for-child) [Display for Limit](#display-for-limit) [Display for Spawned](#display-for-spawned) [Display for Status](#display-for-status) [Drop for Child](#drop-for-child) [Drop for Spawned](#drop-for-spawned) [Eq for Change](#eq-for-change) [Eq for Status](#eq-for-status)
 
 ## Functions
 
@@ -192,6 +192,23 @@ The process group the controlling terminal gives its keys to -- the foreground j
 The controlling terminal is the one this program's session belongs to, whatever its standard
 streams have been pointed at. **A program with none -- started by a service manager, a test runner,
 anything not sitting at a terminal -- is an error**: `Other(6)` on a POSIX host, `ENXIO`.
+
+### `foreground_group`
+
+```sysl
+foreground_group(fd: int) -> Result[int, IoError]
+```
+
+The process group the terminal at descriptor `fd` gives its keys to, as POSIX's `tcgetpgrp`.
+
+**A terminal emulator asks the controller of its pseudo-terminal**
+(`foreground_group(pty.controller.fd()?)`) and is told the job in front of the shell it hosts: it is
+the shell's own group at a prompt, and a command's while the command runs. A terminal that is this
+program's controlling terminal answers too, as `foreground_group()` does.
+
+A descriptor that is not a terminal is `Other(25)`, `ENOTTY`, and so is another session's terminal
+asked from the terminal's own side (a pseudo-terminal's `secondary`). A target with no terminals or
+no process groups fails with `unsupported()`.
 
 ### `fork`
 
@@ -659,6 +676,33 @@ The user the program acts as: the effective user id, the one a filesystem checks
 against and makes a new file's owner. Compare it with `sysl.fs.Meta.owner` to ask whether a file is
 the program's own.
 
+### `user_account`
+
+```sysl
+user_account[P: PathLike = string](id: u32) -> Result[Account[P], IoError]
+```
+
+The entry the system's user database has for user `id`, as POSIX's `getpwuid_r`: the login name,
+the home directory, the login shell and the primary group. `user_account(user())?.shell` is the
+shell a terminal emulator starts.
+
+**This is the database's answer, not the environment's**: `HOME` and `SHELL` may say otherwise
+(`sysl.fs.home_dir` reads `HOME`).
+
+`user_account[[]u8](id)` answers the paths as bytes. **An id with no entry is `NotFound`**; a name,
+or a path asked for as a `string`, that is not valid UTF-8 is `InvalidUtf8`; a lookup that failed is
+the system's own error; and a target with no user database fails with `unsupported()`.
+
+### `user_account`
+
+```sysl
+user_account[P: PathLike = string](name: string) -> Result[Account[P], IoError]
+```
+
+The entry for the user the database calls `name`, as POSIX's `getpwnam_r`, with the answers of
+`user_account(id)`. A name with no entry is `NotFound`, and whether case matters is the database's
+own, as for `user_id`. Where two names share an id, each is answered with its own entry.
+
 ### `user_id`
 
 ```sysl
@@ -724,6 +768,23 @@ is what says so, as it is for any pid that never was. `pid` of zero or less is `
 than waitpid's process-group meanings, which are not offered.
 
 ## Types
+
+### `Account`
+
+```sysl
+struct Account[P]
+    name: string
+    id: u32
+    group: u32
+    home: P
+    shell: P
+```
+
+A user's entry in the system's user database, as `user_account` answers it.
+
+`home` and `shell` are paths, so they are a `string` or the bytes of one, whichever was asked for
+(`sysl.path.PathLike`). `home` is what the entry holds, which may name a directory that does not
+exist, or be empty.
 
 ### `Change`
 

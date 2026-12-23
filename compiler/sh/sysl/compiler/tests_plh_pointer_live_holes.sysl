@@ -102,6 +102,110 @@ private plh_filled() -> string = "    val b: Buf[int] = buf()\n    b.push(41)\n"
 
 private plh_grow() -> string = "    for i in 0..<100 do b.push(i)\n"
 
+// -- how deep a type holds a pointer ------------------------------------------------------------------
+
+// Structs `D0` to `D<n>`, each holding the one before it, and `D0` a pointer.
+private plh_chain(n: int) -> string
+    var out = "struct D0\n    p: *int\n\n"
+
+    for k in 1..n
+        out = out + s"struct D$k\n    d: D${k - 1}\n\n"
+
+    out
+end plh_chain
+
+// `D<n>(...(D0(&b[0])))`.
+private plh_wrapped(n: int) -> string
+    var out = "D0(&b[0])"
+
+    for k in 1..n
+        out = s"D$k($out)"
+
+    out
+end plh_wrapped
+
+private plh_path(n: int) -> string
+    var out = "h"
+
+    for _ in 0..<n
+        out = out + ".d"
+
+    out + ".p"
+end plh_path
+
+@test("a pointer held at any depth of a struct is held to the rule: one, seven, eight and forty structs down")
+plh_deep_struct_refused()
+    if !plh_ready() then return
+
+    for n in [1, 5, 6, 7, 8, 40]
+        plh_refused(plh_head() + plh_chain(n) + "run() -> int\n" + plh_filled() +
+                    s"    val h = ${plh_wrapped(n)}\n" + plh_grow() + s"    *${plh_path(n)}\n\nprintln(run())\n",
+                    plh_holds("h", "push"))
+end plh_deep_struct_refused
+
+@test("a pointer held deep in an enum's payload, in nested options, and in an array of structs is held to the rule")
+plh_deep_others_refused()
+    if !plh_ready() then return
+
+    plh_refused(plh_head() + plh_chain(6) + "enum E\n    Nothing\n    Held(d: D6)\n\nrun() -> int\n" +
+                plh_filled() + s"    val h = Held(${plh_wrapped(6)})\n" + plh_grow() +
+                "    h match\n        Held(x) -> *x.d.d.d.d.d.d.p\n        Nothing -> 0\n\nprintln(run())\n",
+                plh_holds("x", "push"))
+
+    var some = "&b[0]"
+    var back = "h"
+
+    for _ in 0..<9
+        some = s"Some($some)"
+        back = back + ".unwrap()"
+
+    plh_refused(plh_head() + "run() -> int\n" + plh_filled() + s"    val h = $some\n" + plh_grow() +
+                s"    *$back\n\nprintln(run())\n", plh_holds("h", "push"))
+    plh_refused(plh_head() + plh_chain(7) + "run() -> int\n" + plh_filled() +
+                s"    val h = [${plh_wrapped(7)}]\n" + plh_grow() + "    *h[0].d.d.d.d.d.d.d.p\n\nprintln(run())\n",
+                plh_holds("h", "push"))
+end plh_deep_others_refused
+
+@test("a pointer in a program's own generic struct is held to the rule where the type argument is no pointer")
+plh_generic_field_refused()
+    if !plh_ready() then return
+
+    plh_refused(plh_head() + "struct W[T]\n    p: *int\n    t: T\n\nrun() -> int\n" + plh_filled() +
+                "    val h = W(&b[0], 3)\n" + plh_grow() + "    *h.p\n\nprintln(run())\n",
+                plh_holds("h", "push"))
+    plh_refused(plh_head() + "enum W[T]\n    Off(t: T)\n    On(p: *int, t: T)\n\nrun() -> int\n" + plh_filled() +
+                "    val h: W[int] = On(&b[0], 3)\n" + plh_grow() +
+                "    h match\n        On(p, _) -> *p\n        Off(_) -> 0\n\nprintln(run())\n",
+                plh_moves("p", "push"))
+end plh_generic_field_refused
+
+@test("a type that reaches itself, and one that reaches many others, is asked once and answered")
+plh_recursive_types_accepted()
+    if !plh_ready() then return
+
+    // `Node` reaches itself before the field that holds the pointer, by either way in.
+    val node = "struct Node\n    next: Option[&Node]\n    pair: Option[&Pair]\n    p: *int\n\n" +
+               "struct Pair\n    a: Option[&Node]\n    b: Option[&Pair]\n\n"
+
+    plh_refused(plh_head() + node + "run() -> int\n" + plh_filled() + "    val h = Node(None, None, &b[0])\n" +
+                plh_grow() + "    *h.p\n\nprintln(run())\n", plh_holds("h", "push"))
+
+    // No pointer anywhere below: the aggregate is made of what the pointer read, not of the pointer.
+    val tree = "struct Tree\n    left: Option[&Tree]\n    right: Option[&Tree]\n    v: int\n\n"
+
+    assert_eq(plh_ran(plh_head() + tree + "run() -> int\n" + plh_filled() + "    val p = &b[0]\n" +
+                      "    val h = Tree(None, Some(Tree(None, None, *p)), *p)\n" + plh_grow() +
+                      "    h.v + h.right.unwrap().v\n\nprintln(run())\n"), "82\n")
+end plh_recursive_types_accepted
+
+@test("a struct holding a pointer deep inside is accepted where the buffer does not move under it")
+plh_deep_accepted()
+    if !plh_ready() then return
+
+    assert_eq(plh_ran(plh_head() + plh_chain(8) + "run() -> int\n" + plh_filled() + plh_grow() +
+                      s"    val h = ${plh_wrapped(8)}\n    val n = *${plh_path(8)}\n" + plh_grow() +
+                      "    n + int(b.len())\n\nprintln(run())\n"), "242\n")
+
 // -- a result read off the body ----------------------------------------------------------------------
 
 @test("a function whose result is read off its body is held to the rule, as a free function, a method, a generic and a recursive one")

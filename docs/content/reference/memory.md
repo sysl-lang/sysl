@@ -978,6 +978,26 @@ run() -> *int
 'field(&s)' is returned, but it holds the address of a local of 'run', whose storage ends when 'run' returns
 ```
 
+**A `?` is a way out as a `return` is**: what it reads out of a success is still made of the arguments,
+and a failure it hands back may not hold this frame's storage either:
+
+```sysl
+struct At
+    p: *int
+
+check(p: *int) -> Result[int, At] = if *p < 0 then Err(At(p)) else Ok(*p)
+
+run() -> Result[int, At]
+    var n = -1
+    val k = check(&n)?
+
+    Ok(k + 1)
+```
+
+```error
+a failure of 'check(&n)' is returned by '?', but it holds the address of a local of 'run'
+```
+
 **What a value is built of goes wherever any part of it is read out**: a field of a struct or a
 tuple, and an element of an array, a literal's or a local's, is the value it was built from. So
 `[&y][0]` is `&y`, and a closure placed in an array literal and read back out of it is the same closure
@@ -991,6 +1011,50 @@ leak(n: int) -> *int
 
 ```error
 '[&y][0]' is returned, but it holds the address of a local of 'leak', whose storage ends when 'leak' returns
+```
+
+**A call or a store the source does not spell is followed as one it does.** An operator or a comparison
+an `impl` answers is a call of that member, a `?` between two error types a call of `From`, and the end
+of a value with a destructor a call of `drop`; `slot_put`, `atomic_store`, `atomic_swap` and `atomic_cas`
+store what they are given, and the name an `errdefer` binds is the failure on its way out. So an address
+published by an atomic is refused unless the frame takes it back before it ends, as it is with `=`:
+
+```sysl
+import sysl.sync.*
+
+var head: *int = null
+
+published()
+    var n = 4
+
+    atomic_store(&head, &n, Release)
+    println(*head)
+    atomic_store(&head, null, Release)
+
+published()
+println(head == null)
+```
+
+```output
+4
+true
+```
+
+```sysl
+import sysl.sync.*
+
+var head: *int = null
+
+published()
+    var n = 4
+
+    atomic_store(&head, &n, Release)
+
+published()
+```
+
+```error
+'&n' is the address of a local of 'published', and it is stored in 'head', which outlives 'published'
 ```
 
 ```sysl
@@ -1408,7 +1472,11 @@ the compiler finds the views for which that matters:
 A view of a local array **escapes** when it is returned (directly or inside a struct, an enum, an
 `Option`, a tuple or one slot of a multi-result list), stored into anything that outlives the frame,
 passed to a parameter the callee keeps, captured by a closure that escapes, or assigned into a local
-that escapes (resolved as a fixed point over the function's locals). Indexing, iterating, sub-slicing
+that escapes (resolved as a fixed point over the function's locals). It is followed through whatever
+holds it on the way: a `?`, both the value it reads on with and the failure it hands back; a name bound
+by `match`, `is`, `name @ p` or `for`; a `ref` or a pointer to the local that holds it; a `break` value;
+a task awaited where it is made; and a call the program does not write as one — an `impl`'s operator or
+comparison, the `From` a `?` needs, a destructor, the name an `errdefer` binds. Indexing, iterating, sub-slicing
 into a local that stays local, comparing and passing to a callee that only reads allocate nothing.
 Field by field: a callee storing `s.a` lets out the view in `s.a` and not the one in `s.b` — of a
 struct built where it is passed (`keep(Pair(xs[0..<2], ys[0..<2]))`), or bound to a local never
@@ -1463,7 +1531,10 @@ println(l.len, l[0], l[1])
   written for it, and a view of part of an element through the trait's default is refused
   ([arrays](/reference/arrays/)); one whose elements are its own bytes is
   the frame's where it is, so a view of part of one may leave a frame only when the container lives in
-  module storage or behind a `*T`.
+  module storage or behind a `*T`. Which of the two a container is comes from what its members' whole
+  bodies answer, through any branch, local or call; and a container of its own bytes that is itself an
+  element (`grid[0][1][..]`) is where the outer one keeps it, a `Buf`'s storage included, which such a
+  view does not keep alive.
 
 **Two roots have nowhere to be promoted to**, and are refused: an array a caller passed **by value**,
 which is the caller's layout, and an array that is a **field** of a **named** struct on the frame,
@@ -2786,7 +2857,7 @@ after
 ```
 
 - **A temporary is dropped at the end of its statement**, a value made only to be handed to a call
-  among them.
+  among them; a call that answers a task [lets go of some sooner](/reference/async/#dropping-a-task-cancels-it).
 - **Assigning to a variable drops what it held**, at the assignment. A write to a field of a struct
   with an `invariant` drops it once the struct has been re-checked
   ([errors](/reference/errors/#what-a-write-replaces-is-released-after-the-check)).
@@ -5183,6 +5254,9 @@ named 3
 end of run
 dropped 3
 ```
+
+A plain function whose answer is a `Task` takes over a temporary **task** the same way, and no other
+temporary ([async](/reference/async/#dropping-a-task-cancels-it)).
 
 **Before a tail call between functions of a recursion, a plain counted value is released early.** A
 string, a `Buf`, a weak reference or a `&T` whose type has no `Drop`, dead once the call is made, is

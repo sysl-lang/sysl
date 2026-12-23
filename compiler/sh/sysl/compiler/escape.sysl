@@ -645,8 +645,8 @@ private walk_body(p: TProgram, keeps: &KeptParams, stmts: Buf[TStmt], result: Op
     while changed
         val before: &Counted = Counted(0)
 
-        walk_stmts(whole, TWalk(false, e -> bind_stored(prog, kp, w, before, e), x -> (),
-                                s -> bind_one(prog, kp, w, before, s)))
+        walk_stmts(whole, TWalk(false, e -> bind_expr(prog, kp, w, before, e),
+                                x -> bind_written(prog, kp, w, before, x), s -> bind_one(prog, kp, w, before, s)))
         changed = before.n > 0
 
     walk_stmts(whole, stmt_walk(false, s -> check_one(prog, kp, w, s)))
@@ -676,35 +676,142 @@ end with_result
 // One statement's bindings: a local views whatever it was given, and a `ref` name views whatever its
 // place views.
 private bind_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, s: TStmt) = s match
-    TVarDecl(name, _, init, _) -> bind_view(p, keeps, w, changed, name, init)
-    TRefDecl(name, _, place) -> bind_view(p, keeps, w, changed, name, place)
-    TExprStmt(e) -> *e.kind match
-        TStore(place, v, _, _) -> *place.kind match
-            TLoad(name, _) -> bind_view(p, keeps, w, changed, name, v)
-            _ -> ()
-        _ -> ()
-
-    // A multi-assignment's arms are stores, and one landing in a plain local binds that local to
-    // what it was given for the same reason a single one does.
-    TMultiAssign(writes) ->
-        for write in writes
-            *write.place.kind match
-                TLoad(name, _) -> bind_view(p, keeps, w, changed, name, write.value)
-                _ -> ()
+    TVarDecl(name, _, init, _) -> bind_view(w, changed, name, views(p, keeps, w, init))
+    TRefDecl(name, _, place) -> bind_view(w, changed, name, views(p, keeps, w, place))
     _ -> ()
 
-// A store that is not a statement of its own -- the value of a block, as the one line of an
-// `@unchecked` block or of a one-line `if` is -- binds the local it lands in all the same.
-private bind_stored(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, e: TExpr) =
+// A write binds the local it lands in: each arm of a multiple assignment is one, as a single store is.
+private bind_written(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, x: TWrite) =
+    bind_place(w, changed, x.place, written_views(p, keeps, w, x.place, x.op, x.value, x.dispatch))
+
+// The names an expression binds, wherever it is written: the local a store lands in (as a statement, or
+// as the value of a block), the names a pattern takes out of what it matched, and a loop's variable.
+private bind_expr(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, e: TExpr) =
     *e.kind match
-        TStore(place, v, _, _) -> *place.kind match
-            TLoad(name, _) -> bind_view(p, keeps, w, changed, name, v)
+        TStore(place, v, _, _) -> bind_place(w, changed, place, views(p, keeps, w, v))
+        TUpdate(place, op, v, _, dispatch, _, _) ->
+            bind_place(w, changed, place, written_views(p, keeps, w, place, op, v, dispatch))
+        TIf(cond, _, _, _) -> bind_terms(p, keeps, w, changed, cond)
+        TWhile(cond, _, _, _) -> bind_terms(p, keeps, w, changed, cond)
+        TMatch(subject, arms, _) ->
+            for arm in arms
+                for j in 0..<arm.patterns.len()
+                    bind_pattern(p, keeps, w, changed, arm.patterns[j], subject)
+
+        // The variable holds a copy of an element, so it views what the elements do and nothing of the
+        // array they sit in, where that array is in sight.
+        TForEach(name, elem_ty, seq, _, _, _) ->
+            bind_typed(w, changed, name, elem_ty, views(p, keeps, w, elements_of(seq).unwrap_or(seq)))
+        TIterate(cursor, _, init, next, bind, _, _, _) ->
+            bind_view(w, changed, cursor, views(p, keeps, w, init))
+            bind_pattern(p, keeps, w, changed, bind, next)
+        _ -> ()
+
+private bind_terms(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, cond: Buf[TCondTerm])
+    for term in cond
+        term match
+            TCondIs(subject, patterns, _) ->
+                for j in 0..<patterns.len()
+                    bind_pattern(p, keeps, w, changed, patterns[j], subject)
+            TCondTest(_) -> ()
+end bind_terms
+
+// **A name a pattern binds views what the subject does.** A struct taken apart where it is built is
+// its fields side by side, so each pattern is given its own field's; any other subject is one value.
+private bind_pattern(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, pat: TPattern,
+                     subject: TExpr)
+    *subject.kind match
+        TStructNew(_, given) -> pat match
+            TStructPattern(_, args) ->
+                if args.len() == given.len()
+                    for i in 0..<args.len()
+                        bind_pattern(p, keeps, w, changed, args[i], given[i])
+
+                    return
+                end if
             _ -> ()
         _ -> ()
 
-private bind_view(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, changed: &Counted, name: string,
-                  from: TExpr)
-    val v = views(p, keeps, w, from)
+    bind_names(w, changed, pat, views(p, keeps, w, subject))
+end bind_pattern
+
+private bind_names(w: &EscapeWalk, changed: &Counted, pat: TPattern, v: EView)
+    pat match
+        TBindPattern(name, ty) -> bind_typed(w, changed, name, ty, v)
+        TAtPattern(name, inner) ->
+            bind_typed(w, changed, name, tpattern_type(*inner), v)
+            bind_names(w, changed, *inner, v)
+        TVariantPattern(_, _, args) ->
+            for item in args
+                bind_names(w, changed, item, v)
+        TStructPattern(_, args) ->
+            for item in args
+                bind_names(w, changed, item, v)
+
+        // What a counted box holds left the frame when the box was made (`escaping_one`), so nothing
+        // read out of one views the frame.
+        TDerefPattern(ref_ty, inner) -> if is_raw_pointer(ref_ty) then bind_names(w, changed, *inner, v)
+        TWildPattern(_) | TLitPattern(_) | TRangePattern(_, _, _) -> ()
+end bind_names
+
+// A name taken out of a value that views `v`: it views that much where its type can carry a view, and
+// only the bytes a raw pointer was taken to where that is all it can hold.
+private bind_typed(w: &EscapeWalk, changed: &Counted, name: string, ty: Type, v: EView)
+    if carries_view(ty) || points_at_view(ty)
+        bind_view(w, changed, name, v)
+    else if !v.raw.is_empty() && holds_raw_pointer(ty)
+        var bytes = no_view()
+
+        bytes.raw = v.raw
+        bind_view(w, changed, name, bytes)
+    end if
+end bind_typed
+
+// **A store through a `ref` lands in the place the `ref` names**, so the local it stands for is bound
+// as well as the name itself.
+private bind_place(w: &EscapeWalk, changed: &Counted, place: TExpr, v: EView) -> unit = *place.kind match
+    TLoad(name, _) ->
+        bind_view(w, changed, name, v)
+
+        ref_place(w, name) match
+            Some(target) -> bind_place(w, changed, target, v)
+            None -> ()
+    _ -> ()
+
+// What a write leaves in its place. `p += v` leaves what the operator answers, which an `impl`'s may
+// make of either side, and joining two views is a buffer whose elements are theirs (`joined_views`).
+private written_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, place: TExpr, op: string, v: TExpr,
+                      dispatch: Option[TDispatch]) -> EView
+    if op == "=" then return views(p, keeps, w, v)
+
+    dispatch match
+        Some(d) ->
+            var args: Buf[TExpr] = buf()
+
+            args.push(place)
+            args.push(v)
+
+            if carries_slice(texpr_type(place)) then any_view(p, keeps, w, args)
+            else if carries_view(texpr_type(place)) then join_views(views(p, keeps, w, place), views(p, keeps, w, v))
+            else no_view()
+        None -> joined_views(p, keeps, w, place, v, texpr_type(place))
+end written_views
+
+// **Two views joined are a buffer of their own** (`view_join.sysl`), so the join views none of the
+// storage its sides were read from -- only what their elements view, where an element is a view itself,
+// which is taken to be whatever the sides view.
+private joined_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, l: TExpr, r: TExpr, ty: Type) -> EView =
+    underlying(ty) match
+        Slice(elem, _) -> if carries_view(*elem) then join_views(views(p, keeps, w, l), views(p, keeps, w, r))
+                          else no_view()
+
+        // An address moved along its storage is in the same storage.
+        Ptr(_, _, _) -> join_views(views(p, keeps, w, l), views(p, keeps, w, r))
+
+        // A number, or a string built of both sides' bytes.
+        _ -> no_view()
+
+private bind_view(w: &EscapeWalk, changed: &Counted, name: string, v: EView)
     val had = confined_of(w, name)
     val now = join_views(had, v)
 
@@ -762,15 +869,10 @@ private check_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, s: TStmt) = s
     TMultiAssign(writes) ->
         for write in writes
             escaping(p, keeps, w, write.value)
+            escaping(p, keeps, w, write.place)
+            landed(p, keeps, w, write.place, write.value)
 
-            *write.place.kind match
-                TLoad(name, _) ->
-                    escaping(p, keeps, w, write.place)
-                    kept_in_local(p, keeps, w, name,write.value)
-                _ ->
-                    if views(p, keeps, w, write.value).non_empty()
-                        gets_out(p, keeps, w, write.value,
-                                 "is stored somewhere the frame does not own")
+            if write.dispatch.is_some() then hidden_lets_out(p, keeps, w, fpa_write_call(keeps.fx, write))
 
     // A `break value` carries the value out of the loop; walk it for the escape sites it may
     // contain. Whether it then leaves the frame is decided where the loop's own value is used.
@@ -949,11 +1051,23 @@ private struct ScopeList
     decls: Buf[(string, Span)]
     blocks: Buf[Span]
 
+// What is returned leaves by itself, and what it was computed from may leave on the way.
 private returned(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, v: TExpr)
-    if views(p, keeps, w, v).non_empty() then gets_out(p, keeps, w, v,
-                                                                             "is returned")
-    else escaping(p, keeps, w, v)
+    if views(p, keeps, w, v).non_empty() then gets_out(p, keeps, w, v, "is returned")
+
+    escaping(p, keeps, w, v)
 end returned
+
+// A value stored in a place: kept by the local the place is -- through a `ref`, the local it stands
+// for -- and otherwise out of the frame.
+private landed(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, place: TExpr, v: TExpr) -> unit =
+    *place.kind match
+        TLoad(name, _) -> ref_place(w, name) match
+            Some(target) -> landed(p, keeps, w, target, v)
+            None -> kept_in_local(p, keeps, w, name, v)
+        _ ->
+            if views(p, keeps, w, v).non_empty()
+                gets_out(p, keeps, w, v, "is stored somewhere the frame does not own")
 
 // Walks an expression for the places a confined view stops being confined: the heap, a store into
 // anything but a plain local of this function, and an argument the callee keeps.
@@ -962,8 +1076,31 @@ private escaping(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr)
     val kp = keeps
     val walk = w
 
-    walk_texpr(e, expr_walk(false, x -> escaping_one(prog, kp, walk, x)))
+    walk_texpr(e, expr_walk(false, x -> escaping_node(prog, kp, walk, x)))
 end escaping
+
+// One node, and the calls it makes that the tree does not show: an operator or a comparison an `impl`
+// answers, the conversion of a `?`, a predicate, an invariant. A value built with a destructor is on the
+// heap already (`escaping_one`), so its destructor lets out nothing more.
+private escaping_node(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr)
+    escaping_one(p, keeps, w, e)
+
+    *e.kind match
+        TStructNew(_, _) | TEnumNew(_, _, _) -> ()
+        _ ->
+            for x in fpa_hidden_calls(keeps.fx, e)
+                hidden_lets_out(p, keeps, w, x)
+end escaping_node
+
+private hidden_lets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, made: TExpr)
+    *made.kind match
+        TCall(name, args, _, _) ->
+            for i in 0..<args.len()
+                if kept_by(p, keeps, name, i)
+                    let_out(p, keeps, w, args[i], kept_paths(keeps, name, i),
+                            s"is passed to '$name', which holds on to it")
+        _ -> ()
+end hidden_lets_out
 
 private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) = *e.kind match
     TBox(v, _) -> if views(p, keeps, w, v).non_empty() then gets_out(p, keeps, w, v,
@@ -972,11 +1109,19 @@ private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) 
     // A store into a plain local keeps the value in the frame, which is no escape -- but it may keep
     // it past the statement or the scope its storage belongs to (`kept_in_local`). It is met here
     // rather than as a statement, because `if c then keep = …` stores as an `if` branch's value.
-    TStore(place, v, _, _) -> *place.kind match
-        TLoad(name, _) -> kept_in_local(p, keeps, w, name, v)
-        _ ->
-            if views(p, keeps, w, v).non_empty()
-                gets_out(p, keeps, w, v, "is stored somewhere the frame does not own")
+    TStore(place, v, _, _) -> landed(p, keeps, w, place, v)
+
+    // What is joined onto a view is copied out of its storage, so only what its elements view stays.
+    TUpdate(place, op, v, _, dispatch, _, _) ->
+        if written_views(p, keeps, w, place, op, v, dispatch).non_empty() then landed(p, keeps, w, place, v)
+
+    // **A `?` returns its operand's failure**, so what the failure views leaves the frame there.
+    // Through a conversion, that is only what its answer is made of.
+    TTry(operand, ok, _, _, ret_fail, _, convert) ->
+        val handed = convert.is_none() || answered_by(keeps, convert.unwrap(), 0)
+        val out = if handed then failure_views(p, keeps, w, operand, ok, ret_fail) else no_view()
+
+        if out.non_empty() then let_go(w, operand, out, "is in the failure this '?' returns")
 
     // A value placed into a buffer's slot lives as long as the buffer does, which is the store into
     // a place the frame does not own written as a form.
@@ -1080,9 +1225,35 @@ private view_anchor(at: TExpr) -> Span = *at.kind match
     TIndex(receiver, _, _) -> Span(receiver.span.end, at.span.end)
     _ -> at.span
 
-private gets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, at: TExpr, how: string)
-    val v = views(p, keeps, w, at)
+private gets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, at: TExpr, how: string) =
+    let_go(w, at, views(p, keeps, w, at), how)
 
+// What the failure of a `?`'s operand views: nothing where a failure can hold no view, and for a call
+// whose body is here, the arguments its answer may be made of anywhere but in the success.
+private failure_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, operand: TExpr, ok: EnumVariant,
+                      handed: EnumVariant) -> EView
+    var held = false
+
+    for item in handed.fields
+        if carries_view(item.1) || points_at_view(item.1) then held = true
+
+    if !held then return no_view()
+
+    *operand.kind match
+        TCall(name, args, _, _) ->
+            if !keeps.index.has(name) then return views(p, keeps, w, operand)
+
+            var out = no_view()
+
+            for i in 0..<args.len()
+                if fpa_answers_outside(keeps.fx, name, i, ok) then out = join_views(out, views(p, keeps, w, args[i]))
+
+            out
+        _ -> views(p, keeps, w, operand)
+end failure_views
+
+// The view `v` of the value `at` has left the frame, `how` saying by which way.
+private let_go(w: &EscapeWalk, at: TExpr, v: EView, how: string)
     for name in v.named
         if !holds_string(w.promoted, name)
             w.sites.push(EscapeSite(name, "", view_anchor(at), how, "the frame"))
@@ -1113,7 +1284,7 @@ private gets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, at: TExpr, how
             s"storage is not this body's to move — ${v.why}. " +
             "Declare it as a '[]T', which makes a buffer of its own and owns it, or as a '&[N]T' " +
             "where the length is fixed"))
-end gets_out
+end let_go
 
 // The paths of its parameter `i` a callee lets out: its summary's, and the whole value where no body
 // answers.
@@ -1487,7 +1658,10 @@ carries_slice(t: Type) -> bool = carries(t, false)
 carries_string(t: Type) -> bool = t match
     Str -> true
     Array(_, elem, _) -> carries_string(*elem)
+    Constrained(d) -> carries_string(d.base)
+    Volatile(inner) -> carries_string(*inner)
     Struct(d) -> fields_carry_string(d.fields)
+    Results(d) -> fields_carry_string(d.fields)
     Enum(d) ->
         for item in d.variants
             if fields_carry_string(item.fields) then return true
@@ -1506,8 +1680,13 @@ private carries(t: Type, strings: bool) -> bool = t match
     Slice(_, _) -> true
     Str -> strings
     Array(_, elem, _) -> carries(*elem, strings)
+    Constrained(d) -> carries(d.base, strings)
+    Volatile(inner) -> carries(*inner, strings)
     Struct(d) -> fields_carry_view(d.fields, strings)
+    Results(d) -> fields_carry_view(d.fields, strings)
     Enum(d) -> variants_carry_view(d.variants, strings)
+
+    // An address is `points_at_view`'s question, and the rest hold no view in place.
     _ -> false
 
 private fields_carry_view(fields: Buf[(string, Type)], strings: bool) -> bool
@@ -1537,7 +1716,7 @@ private views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EVie
     val t = texpr_type(e)
 
     if carries_view(t) then return views_value(p, keeps, w, e)
-    if !points_at_view(t, 0) then return raw_bytes_views(p, keeps, w, e)
+    if !points_at_view(t) then return raw_bytes_views(p, keeps, w, e)
 
     *e.kind match
         TAddrOf(place, _) -> views(p, keeps, w, place)
@@ -1550,7 +1729,7 @@ end views
 // compiler made and the reader never wrote, so the pointer is tracked to the slot (`EView.raw`) and
 // refused where it would outlive it (`raw_refusal`). Nothing is tracked with the short form off.
 private raw_bytes_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EView
-    if w.bytes_sites.is_empty() || !holds_raw_pointer(texpr_type(e), 0) then return no_view()
+    if w.bytes_sites.is_empty() || !holds_raw_pointer(texpr_type(e)) then return no_view()
 
     val all = pointer_source_views(p, keeps, w, e)
     var out = no_view()
@@ -1579,18 +1758,18 @@ private pointer_source_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e:
         _ -> views_value(p, keeps, w, e)
 
 private raw_or_view(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EView =
-    if holds_raw_pointer(texpr_type(e), 0) then pointer_source_views(p, keeps, w, e) else views(p, keeps, w, e)
+    if holds_raw_pointer(texpr_type(e)) then pointer_source_views(p, keeps, w, e) else views(p, keeps, w, e)
 
 private answer_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, args: Buf[TExpr], answer: Type) -> EView
     var out = no_view()
     var held: Buf[Type] = buf()
 
-    pointees(answer, 0, &held)
+    pointees(answer, &held)
 
     for arg in args
         var given: Buf[Type] = buf()
 
-        pointees(texpr_type(arg), 0, &given)
+        pointees(texpr_type(arg), &given)
 
         if shares_pointee(held, given) then out = join_views(out, views(p, keeps, w, arg))
 
@@ -1599,19 +1778,24 @@ end answer_views
 
 // What a value of this type may point at: the target of each raw pointer and the element of each
 // view in it, through the fields of a struct or an enum.
-private pointees(t: Type, depth: int, into: *Buf[Type])
-    if depth > 4 then return
-
+private pointees(t: Type, into: *Buf[Type])
     t match
         Ptr(inner, _, _) -> into.push(*inner)
         Slice(elem, _) -> into.push(*elem)
+        Str -> into.push(Integer(8, false, false, None))
+        Array(_, elem, _) -> pointees(*elem, into)
+        Constrained(d) -> pointees(d.base, into)
+        Volatile(inner) -> pointees(*inner, into)
         Struct(d) ->
             for item in d.fields
-                pointees(item.1, depth + 1, into)
+                pointees(item.1, into)
+        Results(d) ->
+            for item in d.fields
+                pointees(item.1, into)
         Enum(d) ->
             for v in d.variants
                 for item in v.fields
-                    pointees(item.1, depth + 1, into)
+                    pointees(item.1, into)
         _ -> ()
 end pointees
 
@@ -1630,40 +1814,83 @@ private is_byte(t: Type) -> bool = t match
 
 // Whether a value of this type can carry a raw pointer: one, or a struct or enum with one among its
 // fields. The depth bounds the walk through a type that holds itself.
-private holds_raw_pointer(t: Type, depth: int) -> bool
-    if depth > 4 then return false
+//
+// What a value holds in place is finite, so the walk needs no bound; a pointer or a reference ends it.
+private holds_raw_pointer(t: Type) -> bool = t match
+    Ptr(_, _, _) -> true
+    Array(_, elem, _) -> holds_raw_pointer(*elem)
+    Constrained(d) -> holds_raw_pointer(d.base)
+    Volatile(inner) -> holds_raw_pointer(*inner)
+    Struct(d) -> any_field(d.fields, holds_raw_pointer)
+    Results(d) -> any_field(d.fields, holds_raw_pointer)
+    Enum(d) ->
+        for v in d.variants
+            if any_field(v.fields, holds_raw_pointer) then return true
 
-    t match
-        Ptr(_, _, _) -> true
-        Struct(d) ->
-            for item in d.fields
-                if holds_raw_pointer(item.1, depth + 1) then return true
+        false
+    _ -> may_be_address(t)
 
-            false
-        Enum(d) ->
-            for v in d.variants
-                for item in v.fields
-                    if holds_raw_pointer(item.1, depth + 1) then return true
+private any_field(fields: Buf[(string, Type)], asks: &Fn(Type) -> bool) -> bool
+    for item in fields
+        if asks(item.1) then return true
 
-            false
-        _ -> false
-end holds_raw_pointer
+    false
+end any_field
+
+// **The types that hold no address of somebody's storage**, for the walks above and below: a number, a
+// flag, a counted reference (what it reaches left the frame when it was boxed), a function's address.
+// The rest -- a type nothing has settled, or one a walk does not name -- may hold one.
+private may_be_address(t: Type) -> bool = t match
+    Integer(_, _, _, _) | Floating(_, _, _) | Fixed(_, _, _) | Char | Bool | Unit | Never | VaList |
+    CFn(_, _, _) | Ref(_, _, _) | Weak(_) | Vector(_, _, _) | ConstArg(_, _, _, _) | Descriptor(_, _, _) -> false
+    Slice(_, _) | Str -> false
+    _ -> true
 
 // Whether a value of this type can reach a view through a raw pointer: a pointer to something that
-// carries one or reaches one, or a struct with such a pointer among its fields. The depth bounds the
-// walk through a type that points at itself.
-private points_at_view(t: Type, depth: int) -> bool
-    if depth > 4 then return false
+// carries one or reaches one, in place or in an element, a field or a variant.
+//
+// **A type that points at itself is asked about once**: `seen` holds the structs and enums the walk is
+// already inside of, so it ends whatever the depth, and says no only of a type it has read whole.
+private points_at_view(t: Type) -> bool
+    var seen: Buf[Type] = buf()
 
-    t match
-        Ptr(inner, _, _) -> carries_view(*inner) || points_at_view(*inner, depth + 1)
-        Struct(d) ->
-            for item in d.fields
-                if points_at_view(item.1, depth + 1) then return true
-
-            false
-        _ -> false
+    reaches_view(t, &seen)
 end points_at_view
+
+private reaches_view(t: Type, seen: *Buf[Type]) -> bool = t match
+    Ptr(inner, _, _) -> *inner match
+        // A `*Trait` may stand for anything.
+        Trait(_, _, _) -> true
+        _ -> carries_view(*inner) || reaches_view(*inner, seen)
+    Array(_, elem, _) -> reaches_view(*elem, seen)
+    Constrained(d) -> reaches_view(d.base, seen)
+    Volatile(inner) -> reaches_view(*inner, seen)
+    Results(d) -> fields_reach_view(d.fields, seen)
+    Struct(d) -> !entered(t, seen) && fields_reach_view(d.fields, seen)
+    Enum(d) ->
+        if entered(t, seen) then return false
+
+        for v in d.variants
+            if fields_reach_view(v.fields, seen) then return true
+
+        false
+    _ -> may_be_address(t)
+
+private fields_reach_view(fields: Buf[(string, Type)], seen: *Buf[Type]) -> bool
+    for item in fields
+        if reaches_view(item.1, seen) then return true
+
+    false
+end fields_reach_view
+
+// Whether the walk has been in this type, which it is from here on.
+private entered(t: Type, seen: *Buf[Type]) -> bool
+    for i in 0..<seen.len()
+        if type_eq(seen[i], t) then return true
+
+    seen.push(t)
+    false
+end entered
 
 private views_value(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -> EView = *e.kind match
     // A **whole** temporary array, viewed. It has no declaration to promote, so what it is instead
@@ -1712,8 +1939,11 @@ private views_value(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -
 
         join_views(given, container_bytes(p, keeps, w, e))
     TVCall(recv, slot, args, ty, _) ->
-        if carries_slice(ty) || !borrowed_through(texpr_type(recv)) then any_view(p, keeps, w, args)
+        // A `*Trait` may stand for a local that holds a view, which the method may answer with.
+        val given = if carries_slice(ty) || !borrowed_through(texpr_type(recv)) then any_view(p, keeps, w, args)
         else table_answer_views(p, keeps, w, slot, args)
+
+        join_views(given, views(p, keeps, w, recv))
 
     // Bytes made into a string in place are the same storage: the string views what they did.
     TStrView(v) -> views(p, keeps, w, v)
@@ -1731,13 +1961,7 @@ private views_value(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -
     TBufLit(elems, _) -> any_view(p, keeps, w, elems)
     TBufFill(v, _, _) -> views(p, keeps, w, v)
 
-    // **Two views joined are a buffer of their own** (`view_join.sysl`), so the join views none of
-    // the storage its sides were read from -- only what their elements view, where an element is a
-    // view itself, which is taken to be whatever the sides view.
-    TBinary(_, l, r, ty) -> underlying(ty) match
-        Slice(elem, _) -> if carries_slice(*elem) then join_views(views(p, keeps, w, l), views(p, keeps, w, r))
-                          else no_view()
-        _ -> no_view()
+    TBinary(_, l, r, ty) -> joined_views(p, keeps, w, l, r, ty)
     TField(r, _, _) -> views(p, keeps, w, r)
     TIndex(r, _, _) -> views(p, keeps, w, r)
     // The bytes of a string that may be short are a slot of the frame (`bytes_temp`).
@@ -1786,7 +2010,81 @@ private views_value(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) -
     TFor(_, _, _, _, _, body, els, _) -> loop_views(p, keeps, w, body, els)
     TForEach(_, _, _, body, els, _) -> loop_views(p, keeps, w, body, els)
     TIterate(_, _, _, _, _, body, els, _) -> loop_views(p, keeps, w, body, els)
-    _ -> no_view()
+    TCheckedLoop(_, _, loop_expr) -> views(p, keeps, w, loop_expr)
+
+    // **What `?` reads on with was in its operand.**
+    TTry(operand, _, _, _, _, _, _) -> views(p, keeps, w, operand)
+
+    // A task driven where its call is written answers as the call does. Any other task let go of what
+    // it was handed when it was made (`escaping_one`), so nothing it ends with is the frame's.
+    TAwait(task, ty) -> driven_views(p, keeps, w, task, ty)
+    TBlockOn(task, ty) -> driven_views(p, keeps, w, task, ty)
+
+    // **A place read through a raw pointer** views what the pointer reaches, where the pointer was
+    // taken to a local of this body (`views`). What a counted box holds left the frame when it was
+    // put there, so a place read through a reference views nothing.
+    TDeref(operand, _) -> if is_raw_pointer(texpr_type(operand)) then views(p, keeps, w, operand) else no_view()
+    TAddrOf(place, _) -> views(p, keeps, w, place)
+    TTempAddr(v, _) -> views(p, keeps, w, v)
+
+    // The same value as another type, or checked on its way.
+    TCast(v, _) -> views(p, keeps, w, v)
+    TFloorCast(v, _) -> views(p, keeps, w, v)
+    TConstrainedCheck(v, _) -> views(p, keeps, w, v)
+    TConstrainedStep(v, _, _, _) -> views(p, keeps, w, v)
+    TErase(v, _, _) -> views(p, keeps, w, v)
+    TBox(v, _) -> views(p, keeps, w, v)
+    TDowngrade(v, _) -> views(p, keeps, w, v)
+    TUpgrade(v, _, _, _) -> views(p, keeps, w, v)
+    TDowncast(v, _, _, _, _, _) -> views(p, keeps, w, v)
+    TIntoRaw(v, _) -> views(p, keeps, w, v)
+    TFromRaw(v, _) -> views(p, keeps, w, v)
+
+    // An assignment used as a value is what it left in its place.
+    TUpdate(place, op, v, _, dispatch, _, _) -> written_views(p, keeps, w, place, op, v, dispatch)
+    TIncDec(place, _, _, _, _) -> views(p, keeps, w, place)
+    TSeq(exprs) -> if exprs.is_empty() then no_view() else views(p, keeps, w, exprs[exprs.len() - 1])
+
+    // Read out of the storage they are handed, or an address in it.
+    TSlots(_, args, _, _) -> any_view(p, keeps, w, args)
+    TAtomic(_, addr, ops, _, _, _) -> join_views(views(p, keeps, w, addr), any_view(p, keeps, w, ops))
+
+    // A `@crossing` argument is copied into storage of its own before anything reads it.
+    TCrossCopy(_, _, _, _) -> no_view()
+
+    // Module storage: what is stored there left the frame at the store.
+    TGlobal(_, _, _) -> no_view()
+
+    // Stands for the answer or for a value on entry inside a clause, where nothing is kept.
+    TResult(_) | TOld(_, _) -> no_view()
+
+    // Static storage, or a buffer of its own that holds no view.
+    TStrLit(_) | TCStrLit(_) | TEmbed(_, _, _) | TFromBytes(_) | TFuncAddr(_, _, _) | TNullLit(_) | TZero(_) -> no_view()
+
+    // Read out of bytes as plain data or a bare enum, which hold no address; and what C hands over is
+    // C's to keep alive.
+    TDecode(_, _, _, _, _) | TEnumFromInt(_, _) | TEnumTry(_, _, _, _, _) | TEnumAttr(_, _, _, _) |
+    TVaArg(_, _) -> no_view()
+
+    // Numbers, lanes, flags, and forms that yield nothing.
+    TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TBoolLit(_) | TUnitLit | TVectorLit(_, _) | TSplat(_, _) |
+    TLanesAs(_, _) | TLane(_, _, _) | TVecCompare(_, _, _, _) | TSelect(_, _, _, _) | TShuffle(_, _, _, _) |
+    TLaneSet(_, _, _, _) | TReduce(_, _, _) | TVecOp(_, _, _) | TVecLoad(_, _, _) | TVecStore(_, _, _) |
+    TLen(_, _) | TConstrainedValid(_, _) | TTypeId(_, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) |
+    TCarryOp(_, _, _, _) | TFence(_) | TSysOp(_, _, _) | TLogical(_, _, _) | TCompare(_, _) | TIsUnique(_) |
+    TVaStart(_) | TVaEnd(_) | TVaCopy(_, _) | TVaPass(_) | TEncode(_, _) | TYieldNow | TStep(_, _) | TPark(_) |
+    TQuantifier(_, _, _, _, _, _, _) | TVariantFail(_, _) | TVariantFailHeld(_, _) | TFieldUnset(_, _) |
+    TUnreachable | TFallthrough -> no_view()
+
+// What the value a task ends with views, where its call is written straight under the `await` or the
+// `block_on`: whatever the same call answering at once would.
+private driven_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, task: TExpr, ty: Type) -> EView =
+    *task.kind match
+        TCall(name, args, _, _) ->
+            if carries_slice(ty) then any_view(p, keeps, w, args) else string_answer_views(p, keeps, w, name, args)
+        TVCall(recv, _, args, _, _) -> join_views(views(p, keeps, w, recv), any_view(p, keeps, w, args))
+        TCallPtr(_, args, _, _) -> any_view(p, keeps, w, args)
+        _ -> no_view()
 
 private any_view(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, xs: Buf[TExpr]) -> EView
     var out = no_view()
@@ -1876,11 +2174,11 @@ private struct_value_named(r: TExpr) -> string = *r.kind match
 private container_bytes(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, call: TExpr) -> EView =
     *call.kind match
         TCall(name, args, _, _) ->
-            if args.is_empty() || !element_member(name) || !answers_own_bytes(p, keeps, name, 0)
+            if args.is_empty() || !element_member(name) || !answers_own_bytes(p, keeps, name)
                 return no_view()
 
             *args[0].kind match
-                TAddrOf(place, _) -> container_storage(w, place)
+                TAddrOf(place, _) -> container_storage(p, keeps, w, place)
                 _ ->
                     if is_raw_pointer(texpr_type(args[0])) then no_view()
                     else unnamed_view(own_bytes_why("a container this body reached"))
@@ -1892,15 +2190,60 @@ private element_member(name: string) -> bool =
 
 // Whether the storage a container lives in is the frame's: module storage is not, and neither is a
 // container reached through a raw pointer. A `ref` names the place it was bound to.
-private container_storage(w: &EscapeWalk, place: TExpr) -> EView
+//
+// **A container that is an element of another** (`grid[0][1][..]`) is where that one keeps its elements:
+// in its own bytes, or in storage a count keeps, which a view that owns nothing does not hold on to.
+private container_storage(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, place: TExpr) -> EView
+    outer_element(place) match
+        Some(call) ->
+            val outer = container_bytes(p, keeps, w, call)
+
+            if outer.non_empty() then return outer
+
+            if keeps_elements_counted(call) then return unnamed_view(own_bytes_why("a container this body reached"))
+        None -> ()
+
     if in_module_storage(place) || through_raw_pointer(place) then return no_view()
 
     *place.kind match
         TLoad(name, _) -> ref_place(w, name) match
-            Some(bound) -> container_storage(w, bound)
+            Some(bound) -> container_storage(p, keeps, w, bound)
             None -> unnamed_view(own_bytes_why(s"'${shown_block_local(name)}'"))
         _ -> unnamed_view(own_bytes_why("a container this body reached"))
 end container_storage
+
+// The element member's call a place is reached through, by fields and fixed arrays' subscripts alone.
+private outer_element(place: TExpr) -> Option[TExpr] = *place.kind match
+    TField(r, _, _) -> outer_element(r)
+    TIndex(r, _, _) -> if is_array(texpr_type(r)) then outer_element(r) else None
+    TDeref(operand, _) -> *operand.kind match
+        TCall(name, _, _, _) -> if element_member(name) then Some(operand) else None
+        _ -> None
+    _ -> None
+
+// Whether the container an element member is called on holds a count, as a `Buf` does: one that holds
+// numbers and raw pointers alone keeps its elements in static storage or where the pointer says.
+private keeps_elements_counted(call: TExpr) -> bool = *call.kind match
+    TCall(_, args, _, _) -> !args.is_empty() && holds_count(container_type(texpr_type(args[0])))
+    _ -> true
+
+private container_type(t: Type) -> Type = t match
+    Ptr(inner, _, _) -> *inner
+    _ -> t
+
+private holds_count(t: Type) -> bool = t match
+    Ref(_, _, _) | Weak(_) | Slice(_, _) | Trait(_, _, _) -> true
+    Array(_, elem, _) -> holds_count(*elem)
+    Constrained(d) -> holds_count(d.base)
+    Volatile(inner) -> holds_count(*inner)
+    Struct(d) -> any_field(d.fields, holds_count)
+    Results(d) -> any_field(d.fields, holds_count)
+    Enum(d) ->
+        for v in d.variants
+            if any_field(v.fields, holds_count) then return true
+
+        false
+    _ -> false
 
 private own_bytes_why(what: string) -> string =
     s"it is an element of $what, a container whose elements are its own bytes, so a view of part of " +
@@ -1916,47 +2259,22 @@ private is_raw_pointer(t: Type) -> bool = t match
     Ptr(_, _, _) -> true
     _ -> false
 
-// Whether an element member's answer is an address in, or a view of, its receiver's own bytes: read
-// from its body's last expression, through a forwarding to another element member of a part of the
-// receiver. A body that is not here (a library compiled already) answers no.
-private answers_own_bytes(p: TProgram, keeps: &KeptParams, name: string, depth: int) -> bool
-    if depth > 8 then return false
+// Whether an element member's answer may be an address in, or a view of, its receiver's own bytes. The
+// receiver is handed by address, and an address or a view inside what it points at is made of the
+// receiver itself, where one read out of a field -- a buffer's, a pointer's -- is made of what the
+// receiver holds. **The field-path summary tells the two apart** (`fpa_answers_in_place`) over the whole
+// body: every branch, local, early `return` and call on the way. A receiver taken by value is a copy,
+// whose own bytes no member can answer.
+private answers_own_bytes(p: TProgram, keeps: &KeptParams, name: string) -> bool =
+    keeps.index.get(name) match
+        Some(id) ->
+            val params = p.funcs[id].params
 
-    val f = keeps.index.get(name) match
-        Some(id) -> p.funcs[id]
-        None -> return false
+            !params.is_empty() && is_address(params[0].1) && fpa_answers_in_place(keeps.fx, name, 0)
+        None -> true
 
-    if f.params.is_empty() then return false
-
-    f.body.result match
-        Some(last) -> self_answer(p, keeps, f.params[0].0, last, depth)
-        None -> false
-end answers_own_bytes
-
-private self_answer(p: TProgram, keeps: &KeptParams, me: string, e: TExpr, depth: int) -> bool =
-    *e.kind match
-        TAddrOf(place, _) -> in_self(me, place)
-        TSlice(base, _, _, _, _) ->
-            if is_array(texpr_type(base)) then in_self(me, base) else self_answer(p, keeps, me, base, depth)
-        TCall(name, args, _, _) ->
-            !args.is_empty() && element_member(name) && passes_self(me, args[0]) &&
-                answers_own_bytes(p, keeps, name, depth + 1)
-        _ -> false
-
-// Whether a place is part of the receiver's own bytes: reached from it by fields and fixed arrays'
-// subscripts alone.
-private in_self(me: string, place: TExpr) -> bool = *place.kind match
-    TLoad(name, _) -> name == me
-    TDeref(operand, _) -> *operand.kind match
-        TLoad(name, _) -> name == me
-        _ -> false
-    TField(r, _, _) -> in_self(me, r)
-    TIndex(r, _, _) -> is_array(texpr_type(r)) && in_self(me, r)
-    _ -> false
-
-private passes_self(me: string, arg: TExpr) -> bool = *arg.kind match
-    TLoad(name, _) -> name == me
-    TAddrOf(place, _) -> in_self(me, place)
+private is_address(t: Type) -> bool = t match
+    Ptr(_, _, _) | Ref(_, _, _) -> true
     _ -> false
 
 // Whether a place is rooted at module storage through fields and elements alone. A step through a
@@ -2038,11 +2356,12 @@ private break_values(stmts: Buf[TStmt]) -> Buf[TExpr]
 end break_values
 
 private note_break(found: &ExprList, s: TStmt) = s match
-    TBreak(v, depth) ->
-        if depth == 0
-            v match
-                Some(x) -> found.exprs.push(x)
-                None -> ()
+    // One written in a loop inside may name this one, so every `break` of the body is taken for its own,
+    // which can only name more.
+    TBreak(v, _) ->
+        v match
+            Some(x) -> found.exprs.push(x)
+            None -> ()
     _ -> ()
 
 // The four little boxes a closure writes its findings into. A closure captures by value, so what a
@@ -2061,7 +2380,8 @@ private rebound_locals(stmts: Buf[TStmt]) -> Buf[string]
     val found: &RefList = RefList(buf())
     val refs = ref_bindings(stmts)
 
-    walk_stmts(stmts, expr_walk(false, x -> note_rebound(found, refs, x)))
+    walk_stmts(stmts, TWalk(false, x -> note_rebound(found, refs, x), x -> note_bound_name(found, refs, x.place),
+                            s -> ()))
 
     var out: Buf[string] = buf()
 
@@ -2073,6 +2393,7 @@ end rebound_locals
 
 private note_rebound(found: &RefList, refs: Buf[(string, TExpr)], x: TExpr) = *x.kind match
     TStore(place, _, _, _) -> note_bound_name(found, refs, place)
+    TUpdate(place, _, _, _, _, _, _) -> note_bound_name(found, refs, place)
     TAddrOf(place, _) -> note_bound_name(found, refs, place)
     _ -> ()
 

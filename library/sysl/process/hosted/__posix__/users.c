@@ -117,6 +117,84 @@ int sysl_proc_posix_user_id(const unsigned char *name, size_t len, unsigned int 
     }
 }
 
+// `sysl.process.sys.UserEntry`, as C lays it out.
+struct sysl_user_entry {
+    unsigned int id;
+    unsigned int group;
+    size_t name;
+    size_t home;
+    size_t shell;
+};
+
+// `from`'s name, home directory and shell written one after another into `into` (`room` bytes), with
+// their lengths and the two ids in `*entry`. Too little room is `ENAMETOOLONG`, with nothing written.
+static int sysl_users_entry(const struct passwd *from, unsigned char *into, size_t room,
+                            struct sysl_user_entry *entry) {
+    const char *name = from->pw_name ? from->pw_name : "";
+    const char *home = from->pw_dir ? from->pw_dir : "";
+    const char *shell = from->pw_shell ? from->pw_shell : "";
+    size_t n = strlen(name);
+    size_t h = strlen(home);
+    size_t s = strlen(shell);
+
+    if (n > room || h > room - n || s > room - n - h) return ENAMETOOLONG;
+
+    memcpy(into, name, n);
+    memcpy(into + n, home, h);
+    memcpy(into + n + h, shell, s);
+    entry->id = (unsigned int) from->pw_uid;
+    entry->group = (unsigned int) from->pw_gid;
+    entry->name = n;
+    entry->home = h;
+    entry->shell = s;
+    return 0;
+}
+
+// The entry looked up by `name` where it is not null, and by `id` where it is.
+static int sysl_users_account(const char *name, unsigned int id, unsigned char *into, size_t room,
+                              struct sysl_user_entry *out) {
+    size_t size = SYSL_USERS_FIRST;
+
+    for (;;) {
+        char *scratch = malloc(size);
+
+        if (scratch == NULL) return ENOMEM;
+
+        struct passwd entry;
+        struct passwd *found = NULL;
+        int e = name != NULL ? getpwnam_r(name, &entry, scratch, size, &found)
+                             : getpwuid_r((uid_t) id, &entry, scratch, size, &found);
+
+        if (e == ERANGE && size < SYSL_USERS_CEILING) {
+            free(scratch);
+            size *= 2;
+            continue;
+        }
+
+        if (e == 0) e = found == NULL ? ENOENT : sysl_users_entry(found, into, room, out);
+
+        free(scratch);
+        return e;
+    }
+}
+
+int sysl_proc_posix_user_account(unsigned int id, unsigned char *into, size_t room,
+                                 struct sysl_user_entry *entry) {
+    return sysl_users_account(NULL, id, into, room, entry);
+}
+
+int sysl_proc_posix_user_account_named(const unsigned char *name, size_t len, unsigned char *into,
+                                       size_t room, struct sysl_user_entry *entry) {
+    int e = 0;
+    char *c = sysl_users_terminated(name, len, &e);
+
+    if (c == NULL) return e;
+
+    e = sysl_users_account(c, 0, into, room, entry);
+    free(c);
+    return e;
+}
+
 int sysl_proc_posix_group_id(const unsigned char *name, size_t len, unsigned int *id) {
     int e = 0;
     char *c = sysl_users_terminated(name, len, &e);

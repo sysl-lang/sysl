@@ -1,0 +1,248 @@
+module sh.sysl.compiler
+
+import sh.sysl.parsing.Span
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+
+// **What a node does with a value it is handed, where the node does not say so itself.** An operator
+// an `impl` answers is a call of that member; `?` calls the `From` that turns one error into the
+// other; a value whose type has a destructor is handed to it; a slot form and an atomic store what they
+// are given. None of these is a `TCall` or a `TStore` in the tree, so a walk that asks where a value
+// goes only of those two never sees the member keep it -- and a value whose keeper is not seen is
+// judged to stay in a frame it leaves.
+//
+// So a walk that asks where a value goes is made over these as well (`with_effects`): each is said as
+// the call or the write it is, in the walk's own terms.
+//
+// **Every node is listed, and there is no arm for the rest**, as in `value_parts`: a node added to the
+// tree says here what it runs and what it stores before the compiler builds.
+enum NodeEffect
+    // A function the node calls, with what it is handed.
+    ERuns(call: TExpr)
+
+    // A place the node writes.
+    EWrites(write: TWrite)
+end NodeEffect
+
+// The body of the destructor of each type that has one, by the type's `mangle`.
+destructors_by_type(a: &Analysis) -> Map[string, string]
+    var out: Map[string, string] = map()
+
+    for item in destructors_of(a)
+        out.put(item.0, item.1)
+
+    out
+end destructors_by_type
+
+node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
+    var out: Buf[NodeEffect] = buf()
+
+    *e.kind match
+        // A comparison an `impl` answers, each link a call of its own.
+        TCompare(operands, cmps) ->
+            for i in 0..<cmps.len()
+                val c = cmps[i]
+
+                if c.dispatch.is_some() then
+                    out.push(ERuns(dispatched_call(c.dispatch.unwrap(), referent(operands[i], c.through),
+                                                   referent(operands[i + 1], c.through), Bool)))
+            end for
+
+        // A compound assignment stores what the operator answers, and an `impl`'s operator is a call.
+        TUpdate(place, op, v, ty, dispatch, check, _) ->
+            val w = TWrite(place, op, v, dispatch, buf(), check)
+
+            if dispatch.is_some() then out.push(ERuns(updated_value(w)))
+
+            out.push(EWrites(whole_write(w)))
+
+        // The error a `?` read, handed to the conversion between the two error types.
+        TTry(operand, _, _, _, ret_fail, _, convert) ->
+            if convert.is_some()
+                val to = if ret_fail.fields.is_empty() then Unit else ret_fail.fields[0].1
+
+                out.push(ERuns(TExpr(e.span, TCall(convert.unwrap(), one_texpr(operand), to, false))))
+            end if
+
+        // A value with a destructor is handed to it, wherever the last count of it goes.
+        TStructNew(st, _) -> note_dropped(drops, &out, e, Struct(st))
+        TEnumNew(ty, _, _) -> note_dropped(drops, &out, e, ty)
+
+        // A slot form writes the slot it is handed the address of, or one of the storage it is handed.
+        TSlots(op, args, elem, _) ->
+            if op == "slot_put" && args.len() == 2 then out.push(EWrites(plain_write(pointed_at(args[0], elem), args[1])))
+
+            val placed = slot_value(op, args, elem)
+
+            if placed.is_some()
+                out.push(EWrites(plain_write(TExpr(args[0].span, TIndex(args[0], args[1], elem)), placed.unwrap())))
+            end if
+
+        // An atomic may store its operand in what it is handed the address of: `atomic_cas` its second, for
+        // the first is what it expects to find there.
+        TAtomic(_, addr, ops, _, at, _) ->
+            if !ops.is_empty() then out.push(EWrites(plain_write(pointed_at(addr, at), ops[ops.len() - 1])))
+
+        // A call, a store and a waker handed on are read as themselves by every walk.
+        TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TVCall(_, _, _, _, _) | TStore(_, _, _, _) | TStep(_, _) -> ()
+
+        // Lanes are numbers, and what C's `va_arg` reads is C's.
+        TVecStore(_, _, _) | TVaStart(_) | TVaEnd(_) | TVaCopy(_, _) | TVaPass(_) | TVaArg(_, _) -> ()
+
+        // A pointer moved along its storage is still made of the pointer.
+        TIncDec(_, _, _, _, _) | TConstrainedStep(_, _, _, _) -> ()
+
+        // An invariant and a predicate are handed what they check.
+        TStructInvCheck(v, _, inv_fn) -> out.push(ERuns(checking_call(inv_fn, v)))
+        TRecheck(_, recv, _, inv_fn) -> out.push(ERuns(checking_call(inv_fn, recv)))
+        TConstrainedCheck(v, ty) -> note_predicate(&out, v, ty)
+        TConstrainedValid(v, ty) -> note_predicate(&out, v, ty)
+
+        // Made of what it is given, or read out of it: `value_parts`.
+        TBox(_, _) | TArrayLit(_, _) | TArrayFill(_, _) | TBufLit(_, _) | TBufFill(_, _, _) | TErase(_, _, _) |
+        TTempAddr(_, _) | TVectorLit(_, _) | TSplat(_, _) | TDowngrade(_, _) | TUpgrade(_, _, _, _) |
+        TDowncast(_, _, _, _, _, _) | TIntoRaw(_, _) | TFromRaw(_, _) | TCast(_, _) | TFloorCast(_, _) |
+        TCrossCopy(_, _, _, _) | TLanesAs(_, _) | TSlice(_, _, _, _, _) | TConstView(_, _) | TViewAs(_, _) |
+        TField(_, _, _) | TLane(_, _, _) | TLaneSet(_, _, _, _) | TShuffle(_, _, _, _) | TSelect(_, _, _, _) |
+        TAwait(_, _) | TBlockOn(_, _) | TPark(_) | TBinary(_, _, _, _) | TLoad(_, _) | TGlobal(_, _, _) |
+        TDeref(_, _) | TIndex(_, _, _) | TAddrOf(_, _) | TVecLoad(_, _, _) | TResult(_) | TOld(_, _) -> ()
+
+        // The statements and expressions inside are walked as nodes of their own.
+        TSeq(_) | TBlockExpr(_) | TIf(_, _, _, _) | TMatch(_, _, _) | TWhile(_, _, _, _) | TDoWhile(_, _, _, _) |
+        TLoop(_, _) | TFor(_, _, _, _, _, _, _, _) | TCFor(_, _, _, _, _, _) | TForEach(_, _, _, _, _, _) |
+        TIterate(_, _, _, _, _, _, _, _) | TCheckedLoop(_, _, _) -> ()
+
+        // Runs nothing of the program's, and stores nothing.
+        TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TCStrLit(_) | TBoolLit(_) | TUnitLit |
+        TNullLit(_) | TZero(_) | TFuncAddr(_, _, _) | TEmbed(_, _, _) | TIsUnique(_) | TLen(_, _) | TTypeId(_, _) |
+        TVecCompare(_, _, _, _) | TReduce(_, _, _) | TVecOp(_, _, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) |
+        TCarryOp(_, _, _, _) | TFence(_) | TSysOp(_, _, _) | TLogical(_, _, _) | TBytes(_) | TStr(_) |
+        TFromBytes(_) | TStrView(_) | TEnumFromInt(_, _) | TEnumTry(_, _, _, _, _) | TDecode(_, _, _, _, _) |
+        TEncode(_, _) | TEnumAttr(_, _, _, _) | TYieldNow | TQuantifier(_, _, _, _, _, _, _) | TVariantFail(_, _) |
+        TVariantFailHeld(_, _) | TFieldUnset(_, _) | TUnreachable | TFallthrough -> ()
+
+    out
+end node_effects
+
+private checking_call(name: string, v: TExpr) -> TExpr = TExpr(v.span, TCall(name, one_texpr(v), Bool, false))
+
+private note_predicate(out: *Buf[NodeEffect], v: TExpr, ty: Type)
+    ty match
+        Constrained(d) -> if d.pred_fn.is_some() then out.push(ERuns(checking_call(d.pred_fn.unwrap(), v)))
+        _ -> ()
+end note_predicate
+
+private note_dropped(drops: Map[string, string], out: *Buf[NodeEffect], e: TExpr, ty: Type)
+    if drops.is_empty() then return
+
+    drops.get(mangle(ty)) match
+        Some(body) -> out.push(ERuns(TExpr(e.span, TCall(body, one_texpr(e), Unit, false))))
+        None -> ()
+end note_dropped
+
+private dispatched_call(d: TDispatch, left: TExpr, right: TExpr, ty: Type) -> TExpr
+    var args: Buf[TExpr] = buf()
+
+    args.push(if d.swap then right else left)
+    args.push(if d.swap then left else right)
+
+    TExpr(right.span, TCall(d.name, args, ty, false))
+end dispatched_call
+
+// The write a node makes whatever else happens, over what the place held: an atomic store or swap, and
+// a `slot_put`. A compare-and-swap may leave what was there.
+overwrites(e: TExpr) -> Option[TWrite] = *e.kind match
+    TAtomic(op, addr, ops, _, at, _) ->
+        if op == "atomic_store" || op == "atomic_swap" then Some(plain_write(pointed_at(addr, at), ops[0])) else None
+    TSlots(op, args, elem, _) ->
+        if op == "slot_put" && args.len() == 2 then Some(plain_write(pointed_at(args[0], elem), args[1])) else None
+    _ -> None
+
+// An operand read through its references, as a comparison of what they reach reads it.
+private referent(e: TExpr, levels: int) -> TExpr
+    if levels == 0 then return e
+
+    pointee(texpr_type(e)) match
+        Some(inner) -> referent(TExpr(e.span, TDeref(e, inner)), levels - 1)
+        None -> e
+end referent
+
+// The place an address names: `x` for `&x`.
+private pointed_at(p: TExpr, ty: Type) -> TExpr = *p.kind match
+    TAddrOf(place, _) -> place
+    _ -> TExpr(p.span, TDeref(p, ty))
+
+private plain_write(place: TExpr, v: TExpr) -> TWrite = TWrite(place, "=", v, None, buf(), None)
+
+// What a compound assignment leaves in its place: what the operator's member answers, or what the
+// operator makes of both.
+updated_value(w: TWrite) -> TExpr = w.dispatch match
+    Some(d) -> dispatched_call(d, w.place, w.value, texpr_type(w.place))
+    None -> TExpr(w.value.span, TBinary(w.op, w.place, w.value, texpr_type(w.place)))
+
+// A write as the plain one it amounts to: `p += v` is `p = p + v`.
+whole_write(w: TWrite) -> TWrite =
+    if w.op == "=" then w else TWrite(w.place, "=", updated_value(w), None, w.check, w.constraint)
+
+// **The same walk, told of every node's effects as well** (`node_effects`), with each compound write
+// said whole (`whole_write`).
+//
+// `slots` says whether the walk is told of what a slot form or an atomic writes: one that reads those
+// nodes itself, by the storage they name, is not told twice.
+with_effects(drops: Map[string, string], slots: bool, v: &TWalk) -> &TWalk =
+    TWalk(v.clauses, e -> run_effects(drops, slots, v, e), w -> run_write(v, w), v.on_stmt)
+
+private run_effects(drops: Map[string, string], slots: bool, v: &TWalk, e: TExpr)
+    v.on_expr(e)
+
+    if !slots && writes_storage(e) then return
+
+    for x in node_effects(drops, e)
+        x match
+            ERuns(call) -> v.on_expr(call)
+            EWrites(w) -> v.on_write(w)
+end run_effects
+
+private writes_storage(e: TExpr) -> bool = *e.kind match
+    TSlots(_, _, _, _) -> true
+    TAtomic(_, _, _, _, _, _) -> true
+    _ -> false
+
+private run_write(v: &TWalk, w: TWrite)
+    val whole = whole_write(w)
+
+    v.on_write(whole)
+
+    if w.dispatch.is_some() then v.on_expr(whole.value)
+
+    for c in w.check
+        v.on_expr(checking_call(c.inv_fn, c.value))
+end run_write
+
+// **The name an `errdefer` binds is the failure on its way out**: bound to each value the body may
+// fail with, told to a walk as a declaration is. A success built where it is answered is none.
+walk_failure_binders(f: TFunc, on_stmt: &Fn(TStmt) -> unit)
+    var names: Buf[(string, Type)] = buf()
+    val into = &names
+
+    walk_block_stmts(f.body, stmt_walk(false, s -> note_failure_binder(into, s)))
+
+    if names.is_empty() then return
+
+    for w in ways_answered(f)
+        if w.failure.is_none() && succeeds(w.value) then continue
+
+        for n in names
+            on_stmt(TVarDecl(n.0, n.1, w.value, None))
+    end for
+end walk_failure_binders
+
+private note_failure_binder(out: *Buf[(string, Type)], s: TStmt)
+    s match
+        TDefer(_, TFailureExit(Some(bound))) -> out.push(bound)
+        _ -> ()
+end note_failure_binder
+
+private succeeds(e: TExpr) -> bool = *e.kind match
+    TEnumNew(_, v, _) -> goes_on(v)
+    _ -> false
