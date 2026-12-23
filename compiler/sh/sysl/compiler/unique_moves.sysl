@@ -577,8 +577,18 @@ check_unique_moves(cx: &Analyzer, block: TBlock, result: bool)
 
     val w: &MoveWalk = MoveWalk(cx, buf(), buf(), buf(), buf(), owns_receiver(cx.an, cx.func_name))
 
-    flow_seq(w, block.stmts, block.result, if result then "the result" else "", flow_live())
+    flow_ensured(w, flow_seq(w, block.stmts, block.result, if result then "the result" else "", flow_live()))
 end check_unique_moves
+
+// What the body `ensure`s is read as it is left, after everything it moved.
+private flow_ensured(w: &MoveWalk, f: MoveFlow)
+    if f.dead || f.gone.is_empty() then return
+
+    for item in w.cx.ensured
+        walk_texpr(item.cond, expr_walk(true, x -> *x.kind match
+            TLoad(unique, _) -> flow_read(w, x.span, unique, f)
+            _ -> ()))
+end flow_ensured
 
 // The declaration a function's lowered name was made from: its own, or the generic it instantiates.
 private callee_decl(a: &Analysis, name: string) -> Option[FuncDecl]
@@ -968,8 +978,7 @@ private flow_stmt(w: &MoveWalk, s: TStmt, f: MoveFlow) -> MoveFlow = s match
     TWriteStmt(write) -> flow_write(w, write, f)
     TMultiAssign(writes) -> flow_writes(w, writes, f)
     TReturn(value) ->
-        if value.is_some() then flow_move(w, value.unwrap(), f, "the result")
-
+        flow_ensured(w, if value.is_some() then flow_move(w, value.unwrap(), f, "the result") else f)
         flow_dead()
     TBecome(call) ->
         *call.kind match
@@ -1150,6 +1159,12 @@ private flow_expr(w: &MoveWalk, e: TExpr, f: MoveFlow) -> MoveFlow
         TVCall(receiver, _, args, _, _) ->
             handed_indirectly(w, args, "a call through a trait object")
             flow_all(w, args, flow_place(w, receiver, f), "a call through a trait object")
+        // A failure leaves the body from here.
+        TTry(_, _, _, _, _, _, _) ->
+            val g = flow_all(w, texpr_children(e), f, "this expression")
+
+            flow_ensured(w, g)
+            g
         _ -> flow_all(w, texpr_children(e), f, "this expression")
 
     library_holder(w, e)

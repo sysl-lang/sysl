@@ -569,13 +569,15 @@ something the program would do. Nor is an argument the call can change under the
 read out of a global, a local whose address the same call was handed, or one a later argument assigns
 (`f(n, n++)`), is not the value the promise was made about.
 
-**Nor is a clause that something running after its check may have made false.** An `ensure` is checked
-before the function's `defer`s run and before its locals are let go of, so a function that sets
-`g.open = 1`, promises `g.open == 1` and has `defer g.open = 0` passes its check and hands the caller a
-closed gate. A clause that reads through a pointer, a reference or a module `var` is therefore repeated
-only where the function has no `defer` and lets go of nothing with a destructor behind it. One over the
-answer and the parameters alone — `ensure result >= 0` — is out of reach of both. A function that a `?`
-can leave says nothing to its caller, because the clause is not checked on that way out.
+**A clause holds when the caller goes on, because it is checked last**: after the function's `defer`s and
+the destructors of its locals, and on every way out, a failing `?` among them
+([when an `ensure` is checked](/reference/errors/#when-an-ensure-is-checked)). What is let go of after
+the check is what the clauses themselves read — a parameter they name that the function holds a count
+of, and what `old` kept. Where a destructor may run there, a clause that reads through a pointer, a
+reference or a module `var` is not repeated, since that destructor could have changed it, and neither
+is one a later clause could have changed by calling something. A clause over the answer and the
+parameters alone — `ensure result >= 0` — is out of reach of both and always is. An `async` function's
+clauses are checked as its task finishes, so the call that made the task is told nothing.
 
 **A clause that puts an index below a view's length also says the view has storage.** `i < xs.len`
 cannot hold of an empty view, and a view of one element or more points into a buffer, an array or a

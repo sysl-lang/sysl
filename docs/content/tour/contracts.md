@@ -189,8 +189,9 @@ rejected: a precondition checked after part of the work is not a precondition, a
 belongs at the top because that is where a reader looks for what the function guarantees, not because
 that is when it runs.
 
-`require` is checked on entry. `ensure` is checked before **every** return, including early ones.
-Both accept an optional message. A clause that does not hold stops the program, and first writes
+`require` is checked on entry. `ensure` is checked before **every** return, including early ones and a
+failing `?`, once the function's `defer`s have run and its locals are gone — it describes what the
+caller gets. Both accept an optional message. A clause that does not hold stops the program, and first writes
 what failed, the message, and where to standard error: `half(-1)` above says `require failed: x
 must be non-negative (main.sysl:2:13)`, and a clause with no message says `require failed` and the
 place.

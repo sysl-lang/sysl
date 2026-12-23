@@ -1,0 +1,643 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.Search
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **When an `ensure` is checked** (`leave_ensured.sysl`): after the function's `defer`s and the
+// destructors of its locals, on every way out that answers a caller, over parameters and snapshots kept
+// alive for it.
+//
+// Axes: what runs before the check (a `defer`, an `errdefer`, a local's destructor, a temporary's, a
+// view's owner, an unnamed parameter's) x the way out (the body's value, a `return` in nested blocks, a
+// loop's value, a `?`, an async body's end) x how the answer leaves (none, a register, the caller's
+// storage, a task) x what a clause reads (a parameter, one the body assigned, `old`, a counted or viewed
+// `result`, a captured local) x `-O0`, `-O2` and ASan.
+//
+// Skipped: `become`, refused beside an `ensure` (`tests_tcx_tail_call.sysl`); an `@abandons` exit, which
+// answers nobody and lays the same releases it always did; codegen units and `build-lib`, since the
+// check is laid inside one body.
+
+private extern
+    eal_c_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32 = "setenv"
+    eal_c_unsetenv(name: *const u8) -> i32 = "unsetenv"
+
+private struct EalRan
+    built: bool
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private eal_run(text: string, level: string, flags: string = "") -> EalRan
+    val root = make_temp_dir("sysl-eal").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring(flags)
+
+    if flags != "" then eal_c_setenv(n.ptr, v.ptr, 1)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if flags != "" then eal_c_unsetenv(n.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return EalRan(false, false, "", failure_text(why), 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [], true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    EalRan(true, ran.status.ok(), ran.text, ran.err.unwrap_or(""), hooks)
+end eal_run
+
+private eal_no_library() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return true
+
+    false
+end eal_no_library
+
+// The program runs to its end at both levels and under ASan, and prints `want` each time.
+private eal_prints(text: string, want: string)
+    if eal_no_library() then return
+
+    for level in ["0", "2"]
+        val r = eal_run(text, level)
+
+        assert(r.built && r.ok, s"at -O$level: ${r.out}${r.err}")
+        assert_eq(r.out, want, s"at -O$level")
+
+    if !azd_ready() then return
+
+    val a = eal_run(text, "0", "-fsanitize=address -g")
+
+    assert(a.built && a.ok, s"under ASan: ${a.out}${a.err}")
+    assert_eq(a.out, want, "under ASan")
+    assert(a.hooks > 0, "the ASan build carries no instrumentation")
+end eal_prints
+
+// The program prints `want` and then stops at a failed `ensure`, whose report names `at`.
+private eal_traps(text: string, want: string, at: string)
+    if eal_no_library() then return
+
+    for level in ["0", "2"]
+        val r = eal_run(text, level)
+
+        assert(r.built, s"at -O$level: ${r.err}")
+        assert(!r.ok, s"at -O$level it ran to the end: ${r.out}")
+        assert_eq(r.out, want, s"at -O$level")
+        assert(r.err.contains(at), s"at -O$level: ${r.err}")
+end eal_traps
+
+private eal_refused(text: string, said: string)
+    if eal_no_library() then return
+
+    val r = eal_run(text, "0")
+
+    assert(!r.built && r.err.contains(said), s"${r.err}${r.out}")
+end eal_refused
+
+private eal_kit() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Gate
+        open: int
+        n: int
+
+    struct Guard
+        gate: *Gate
+        id: int
+
+    impl Drop for Guard
+        drop(self)
+            println("drop", self.id)
+            self.gate.open = 0
+
+    fails(n: int) -> Result[int, string] = if n > 3 then Err("big") else Ok(n)
+
+    """
+
+// -- a promise a later step breaks ----------------------------------------------------------------------
+
+@test("an 'ensure' a deferred statement breaks traps, at the clause")
+eal_a_defer_breaks_it()
+    eal_traps(raw"""
+        struct Lock
+            held: int
+
+            enter(*self) -> int
+                ensure self.held == 1, "held"
+
+                self.held = 1
+
+                defer self.held = 0
+                defer println("deferred")
+
+                5
+
+        var l = Lock(0)
+
+        println(l.enter())
+        """, "deferred\n", "ensure failed: held (main.sysl:5:26)")
+
+@test("one a local's destructor breaks traps, and so does one a temporary's does")
+eal_a_destructor_breaks_it()
+    eal_traps(eal_kit() + raw"""
+        run(g: *Gate) -> int
+            ensure g.open == 1
+
+            val h: &Guard = Guard(g, 7)
+
+            g.open = 1
+            h.id
+
+        var g = Gate(5, 2)
+
+        println(run(&g))
+        """, "drop 7\n", "ensure failed (main.sysl:")
+
+    eal_traps(eal_kit() + raw"""
+        made(g: *Gate) -> &Guard = Guard(g, 8)
+
+        run(g: *Gate) -> int
+            ensure g.open == 1
+
+            g.open = 1
+            made(g).id
+
+        var g = Gate(5, 2)
+
+        println(run(&g))
+        """, "drop 8\n", "ensure failed (main.sysl:")
+end eal_a_destructor_breaks_it
+
+@test("one that a '?' leaves unkept traps, over a small answer, a large one and a converted failure")
+eal_a_question_mark_is_checked()
+    val tail = "\nvar g = Gate(5, 2)\n\nprintln(run(&g, 2).is_ok(), g.open)\nprintln(run(&g, 9).is_ok())\n"
+
+    eal_traps(eal_kit() + raw"""
+        run(g: *Gate, n: int) -> Result[int, string]
+            ensure g.open == 1
+
+            g.open = 5
+
+            val x = fails(n)?
+
+            g.open = 1
+            Ok(x)
+        """ + tail, "true 1\n", "ensure failed (main.sysl:")
+
+    eal_traps(eal_kit() + raw"""
+        struct Wide
+            cells: [12]int
+            name: string
+
+        run(g: *Gate, n: int) -> Result[Wide, string]
+            ensure g.open == 1
+
+            g.open = 5
+
+            val x = fails(n)?
+
+            g.open = 1
+            Ok(Wide([x; 12], "w"))
+        """ + tail, "true 1\n", "ensure failed (main.sysl:")
+
+    eal_traps(eal_kit() + raw"""
+        enum Why
+            Text(s: string)
+
+        impl From[string] for Why
+            from(s: string) -> Why = Text(s)
+
+        run(g: *Gate, n: int) -> Result[int, Why]
+            ensure g.open == 1
+
+            g.open = 5
+
+            val x = fails(n)?
+
+            g.open = 1
+            Ok(x)
+        """ + tail, "true 1\n", "ensure failed (main.sysl:")
+end eal_a_question_mark_is_checked
+
+@test("a failing '?' of an Option is checked too, and in an async body as its task finishes")
+eal_an_option_and_a_task()
+    eal_traps(raw"""
+        part(n: int) -> Option[int] = if n > 3 then None else Some(n)
+
+        run(n: int) -> Option[int]
+            ensure result.is_some()
+
+            Some(part(n)? + 1)
+
+        println(run(1).unwrap())
+        println(run(9).is_some())
+        """, "2\n", "ensure failed (main.sysl:")
+
+    eal_traps(eal_kit() + raw"""
+        async run(g: *Gate, n: int) -> Result[int, string]
+            ensure g.open == 1
+
+            defer println("deferred")
+
+            g.open = 5
+
+            val x = fails(n)?
+
+            g.open = 1
+            Ok(x)
+
+        var g = Gate(5, 2)
+
+        println(block_on(run(&g, 2)).is_ok(), g.open)
+        println(block_on(run(&g, 9)).is_ok())
+        """, "deferred\ntrue 1\ndeferred\n", "ensure failed (main.sysl:")
+
+    eal_traps(eal_kit() + raw"""
+        async run(g: *Gate) -> int
+            ensure g.open == 1
+
+            defer g.open = 0
+
+            g.open = 1
+            4
+
+        var g = Gate(5, 2)
+
+        println(block_on(run(&g)))
+        """, "", "ensure failed (main.sysl:")
+end eal_an_option_and_a_task
+
+@test("every other way out is checked: a nested 'return', a loop's value, and no value at all")
+eal_every_way_out()
+    for (body, call) in [("while true\n        for i in 0..<9\n            if i == n\n                defer g.open = 0\n\n                g.open = 1\n\n                return i\n\n    0\n", "run(&g, 3)"),
+                         ("g.open = 1\n\n    defer g.open = n\n\n    loop\n        if n > 2 then break n\n\n        break 0\n", "run(&g, 3)"),
+                         ("g.open = 1\n\n    defer g.open = 0\n\n    n match\n        3 -> return 8\n        _ -> 4\n", "run(&g, 3)")]
+        eal_traps(eal_kit() + s"run(g: *Gate, n: int) -> int\n    ensure g.open == 1\n\n    $body\nvar g = Gate(5, 2)\n\nprintln($call)\n",
+                  "", "ensure failed (main.sysl:")
+
+    eal_traps(eal_kit() + raw"""
+        run(g: *Gate, n: int)
+            ensure g.open == 1
+
+            defer g.open = 0
+
+            g.open = 1
+
+            if n > 2 then return
+
+            println("not here")
+
+        var g = Gate(5, 2)
+
+        run(&g, 3)
+        """, "", "ensure failed (main.sysl:")
+end eal_every_way_out
+
+@test("an 'errdefer' has run by the check, on a written failure and on a '?'")
+eal_an_errdefer_is_seen()
+    eal_prints(eal_kit() + raw"""
+        run(g: *Gate, n: int) -> Result[int, string]
+            ensure result.is_ok() == (g.open == 1)
+
+            errdefer why -> g.open = int(why.len)
+
+            g.open = 1
+
+            if n == 0 then return Err("zero")
+
+            val x = fails(n)?
+
+            Ok(x)
+
+        var g = Gate(5, 2)
+
+        println(run(&g, 0).is_ok(), g.open)
+        println(run(&g, 2).is_ok(), g.open)
+        println(run(&g, 9).is_ok(), g.open)
+        """, "false 4\ntrue 1\nfalse 3\n")
+
+// -- a promise a later step keeps -----------------------------------------------------------------------
+
+@test("a clause reads the storage as the caller finds it")
+eal_what_the_caller_gets()
+    eal_prints(eal_kit() + raw"""
+        locked(g: *Gate) -> int
+            ensure g.open == 0 && result == old(g.n) + 1
+
+            g.open = 1
+
+            defer g.open = 0
+
+            g.n += 1
+            g.n
+
+        guarded(g: *Gate) -> int
+            ensure g.open == 0
+
+            val h: &Guard = Guard(g, 3)
+
+            g.open = 1
+            h.id
+
+        nested(g: *Gate) -> int
+            ensure g.open == 4
+
+            defer g.open += 1
+
+            if g.n > 0
+                defer g.open = 3
+
+                val h: &Guard = Guard(g, 4)
+
+                g.open = 9
+
+                return h.id
+
+            0
+
+        var g = Gate(5, 2)
+
+        println(locked(&g), guarded(&g), nested(&g), g.open)
+        """, "drop 3\ndrop 4\n3 3 4 4\n")
+
+// -- what a clause reads is alive -----------------------------------------------------------------------
+
+@test("a counted answer, a view and a large one are read whole after the locals are gone")
+eal_the_answer_is_alive()
+    eal_prints(eal_kit() + raw"""
+        struct Wide
+            cells: [12]int
+            name: string
+            xs: Buf[string]
+
+        node(n: int) -> &Wide
+            ensure result.name == s"node $n" && result.xs[0] == "x"
+
+            val w: &Wide = Wide([n; 12], s"node $n", buf())
+
+            w.xs.push("x")
+            w
+
+        view(n: int) -> []string
+            ensure result.len == 2 && result[1] == s"b$n"
+
+            var xs: [3]string = ["a", s"b$n", "c"]
+
+            xs[0..<2]
+
+        wide(n: int) -> Wide
+            ensure result.cells[11] == n && result.name == s"wide $n" && result.xs[0] == s"in $n"
+
+            var xs: Buf[string] = buf()
+
+            xs.push(s"in $n")
+
+            val name = s"wide $n"
+
+            Wide([n; 12], name, xs)
+
+        failed(n: int) -> Result[Wide, string]
+            ensure result match
+                Ok(w) -> w.name == s"wide $n"
+                Err(why) -> why == s"no $n"
+
+            val name = s"no $n"
+
+            if n > 3 then return Err(name)
+
+            Ok(wide(n))
+
+        async later(n: int) -> string
+            ensure result == s"later $n"
+
+            val s = s"later $n"
+
+            s
+
+        println(node(1).name, view(2)[1], wide(3).xs[0])
+        println(failed(4).is_ok(), failed(2).unwrap().name, block_on(later(6)))
+        """, "node 1 b2 in 3\nfalse wide 2 later 6\n")
+
+@test("a parameter the clauses name outlives the check, and one they do not goes before it")
+eal_a_parameter_named()
+    eal_prints(eal_kit() + raw"""
+        say(what: string) -> bool
+            println(what)
+            true
+
+        named(g: *Gate, h: &Guard) -> int
+            ensure say("check") && h.id == 2 && g.open == 1
+
+            h = Guard(g, 2)
+            g.open = 1
+            6
+
+        unnamed(g: *Gate, h: &Guard) -> int
+            ensure say("check") && g.open == 0
+
+            h = Guard(g, 4)
+            g.open = 1
+            h.id
+
+        given(g: *Gate, h: &Guard) -> &Guard
+            ensure say("check") && h.id == 5 && result.id == 5
+
+            h
+
+        var g = Gate(5, 2)
+        val one: &Guard = Guard(&g, 1)
+
+        println(named(&g, one), g.open)
+        println(unnamed(&g, one))
+        println(given(&g, Guard(&g, 5)).id)
+        """, "check\ndrop 2\n6 0\ndrop 4\ncheck\n4\ncheck\n5\ndrop 5\ndrop 1\n")
+
+@test("a parameter the body stores and then lets go of is still the clause's to read")
+eal_a_parameter_handed_on()
+    eal_prints(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Node
+            name: string
+
+        impl Drop for Node
+            drop(self) = println("drop", self.name)
+
+        keep(xs: Buf[&Node], p: &Node, n: int) -> int
+            ensure p.name == s"n$n"
+
+            p = Node(s"n$n")
+            xs.push(p)
+            xs.clear()
+            n
+
+        val xs: Buf[&Node] = buf()
+
+        println(keep(xs, Node("first"), 3))
+        """, "drop n3\ndrop first\n3\n")
+
+@test("what 'old' kept is alive for the check and let go of after it, on every way out")
+eal_old_outlives_the_body()
+    eal_prints(raw"""
+        import sysl.buf.{Buf, buf}
+
+        struct Node
+            id: int
+
+        impl Drop for Node
+            drop(self) = println("drop", self.id)
+
+        struct Shelf
+            top: Option[&Node]
+
+            take(*self, n: int) -> Result[int, string]
+                ensure old(self.top).unwrap().id == n && self.top.is_none()
+
+                defer println("deferred")
+
+                self.top = None
+
+                if n > 1 then return Err("late")
+
+                Ok(n)
+
+        var s = Shelf(Some(Node(1)))
+
+        println(s.take(1).is_ok())
+        s.top = Some(Node(2))
+        println(s.take(2).is_ok())
+        """, "deferred\ndrop 1\ntrue\ndeferred\ndrop 2\nfalse\n")
+
+@test("a nested function's clause reads what it captured, after its own locals are gone")
+eal_a_nested_functions_clause()
+    eal_prints(eal_kit() + raw"""
+        outer(g: *Gate, n: int) -> int
+            val name = s"n$n"
+            var seen = 0
+
+            inner(k: int) -> int
+                ensure name == s"n$n" && seen == k && g.open == 0
+
+                val h: &Guard = Guard(g, k)
+
+                defer seen = k
+
+                g.open = 1
+                h.id + int(name.len)
+
+            inner(5) + inner(6) + seen
+
+        var g = Gate(5, 2)
+
+        println(outer(&g, 7))
+        """, "drop 5\ndrop 6\n21\n")
+
+@test("a local of a parameter's name leaves the clause reading the parameter")
+eal_a_shadowed_parameter()
+    eal_prints(raw"""
+        run(s: string) -> string
+            ensure s == "in" && result == "out 3"
+
+            val s = s"out ${s.len + 1}"
+
+            s
+
+        println(run("in"))
+        """, "out 3\n")
+
+@test("a clause that makes and lets go of things of its own balances, on both edges of a branch")
+eal_a_clause_with_temporaries()
+    eal_prints(eal_kit() + raw"""
+        names(n: int) -> Buf[string]
+            ensure for all k in 0..<result.len do result[k] == s"${n}-${k}"
+            ensure result.len == 2 && (result[0] + "!").len == 4 || result.is_empty()
+
+            var out: Buf[string] = buf()
+
+            defer println("deferred", out.len())
+
+            if n == 0 then return out
+
+            out.push(s"$n-0")
+            out.push(s"$n-1")
+            out
+
+        println(names(4).len(), names(0).len())
+        """, "deferred 2\ndeferred 0\n2 0\n")
+
+// -- what a clause may not do ---------------------------------------------------------------------------
+
+private eal_handle() -> string = "@unique\nstruct Handle\n    fd: int\n\nimpl Drop for Handle\n    drop(self) = println(\"shut\", self.fd)\n\n" +
+    "shut(h: Handle) -> int = h.fd\n\npart(n: int) -> Result[int, string] = if n > 3 then Err(\"big\") else Ok(n)\n\n"
+
+@test("a '@unique' parameter given away is refused in a clause, on any way out that gave it away")
+eal_a_moved_parameter()
+    val said = "'h' is read here after it was moved into"
+    val tail = "\nprintln(run(Handle(3), 2).is_ok())\n"
+
+    for body in ["Ok(shut(h))\n", "if n > 1 then return Ok(shut(h))\n\n    Ok(1)\n",
+                 "val k = shut(h)\n    val x = part(n)?\n\n    Ok(x + k)\n"]
+        eal_refused(eal_handle() + s"run(h: Handle, n: int) -> Result[int, string]\n    ensure h.fd > 0\n\n    $body$tail", said)
+
+    // Kept to the end, it is dropped after the check; and `old` says what one given away was.
+    eal_prints(eal_handle() + raw"""
+        seen(n: int) -> bool
+            println("check", n)
+            true
+
+        whole(h: Handle) -> int
+            ensure seen(h.fd)
+
+            h.fd + 1
+
+        given(h: Handle) -> int
+            ensure result == old(h.fd)
+
+            shut(h)
+
+        println(whole(Handle(3)))
+        println(given(Handle(4)))
+        """, "check 3\nshut 3\n4\nshut 4\n4\n")
+end eal_a_moved_parameter
+
+@test("a '?' or a 'return' in a clause is refused, in a 'require', an 'ensure' and an 'old'")
+eal_a_clause_leaves_nowhere()
+    val f = "f(n: int) -> Result[int, int] = if n > 3 then Err(n) else Ok(n)\n\n"
+    val tail = "\n\n    Ok(n)\n\nprintln(g(1).is_ok())\n"
+
+    eal_refused(f + "g(n: int) -> Result[int, int]\n    ensure f(n)? == n" + tail,
+                "a '?' in an 'ensure' would leave the function from the middle of the check")
+    eal_refused(f + "g(n: int) -> Result[int, int]\n    ensure old(f(n)?) == n" + tail, "a '?' in an 'ensure'")
+    eal_refused(f + "g(n: int) -> Result[int, int]\n    require f(n)? == n" + tail, "a '?' in a 'require'")
+    eal_refused("g(n: int) -> int\n    ensure (n match\n        1 -> return 5\n        _ -> true)\n\n    n\n\nprintln(g(2))\n",
+                "a 'return' in an 'ensure'")
+    eal_prints(f + "g(n: int) -> int\n    ensure f(n) match\n        Ok(k) -> k == n\n        Err(_) -> n > 3\n\n    n\n\nprintln(g(2), g(9))\n",
+               "2 9\n")
+end eal_a_clause_leaves_nowhere
+
+// -- the other readers of a contract --------------------------------------------------------------------
+
+@test("a call computed while compiling checks a '?' and a 'return' as the program would")
+eal_while_compiling()
+    val text = "part(n: int) -> Option[int] = if n > 3 then None else Some(n)\n\nrun(n: int) -> Option[int]\n" +
+        "    ensure result.is_some()\n\n    Some(part(n)? + 1)\n\n"
+
+    eal_prints(text + "const A = run(2).is_some()\n\nprintln(A)\n", "true\n")
+    eal_refused(text + "const A = run(9).is_some()\n\nprintln(A)\n", "an 'ensure' of 'run' failed")
+end eal_while_compiling

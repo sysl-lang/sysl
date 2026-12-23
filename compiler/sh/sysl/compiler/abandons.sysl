@@ -240,10 +240,13 @@ struct Abandoning
     named: Set[string]
     strict: Set[string]
 
-    // The body being walked: its name, what it `ensure`s, what its open blocks undo as they are left,
-    // where in that each open loop begins, and how many branches and loops deep the walk is.
+    // The body being walked: its name, what it `ensure`s, what it held as it began, what its open blocks
+    // undo as they are left, where in that each open loop begins, and how many branches and loops deep
+    // the walk is.
     func: string
     ensures: Buf[TClause]
+
+    entered: string
     undone: Buf[&Undone]
     loops: Buf[usize]
     depth: int
@@ -253,7 +256,7 @@ private walk_state(seeds: Set[string], maybe: Set[string], graph: ArrivalGraph, 
                    fiber: bool) -> &Abandoning =
     Abandoning(seeds, maybe, graph.reach, vtables, empty_scope(), false, set(), fiber, set(), set(), set(),
                false, buf(), set(), "", Releases(map(), map(), map()), map(), false, false, set(), set(), "",
-               buf(), buf(), buf(), 0)
+               buf(), "", buf(), buf(), 0)
 
 // A refusal `check_switch_holds` keeps until the lowering has answered: the frame of `func` holds its
 // parameter `key` across the call at `at` only if a body of it keeps a count of its own for it after
@@ -750,18 +753,18 @@ private variant_holds(a: &Analysis, cx: &Abandoning, v: EnumVariant) -> bool
     false
 end variant_holds
 
-// Leaving the body with an answer: what its scopes owe, and then what it `ensure`s, which is read while
-// the body's locals are still held.
-private leave_with(a: &Analysis, cx: &Abandoning, from: usize, value: Option[TExpr], held: string, whole: bool)
+// Leaving a block with an answer: what its scopes owe, and then, where the body itself is left, what it
+// `ensure`s -- read once its locals are gone, with the answer in hand (`leave_ensured.sysl`).
+private leave_with(a: &Analysis, cx: &Abandoning, from: usize, value: Option[TExpr], whole: bool)
     // Almost every block owes nothing, and its answer is then not read again.
     if cx.undone.len() == from && (!whole || cx.ensures.is_empty()) then return
 
     val ok = if value.is_some() && answer_holds(a, cx, value.unwrap()) then Answered else ""
 
-    if whole then scan_clauses(a, cx, cx.ensures, if held != "" then held else ok)
-
     leave_to(a, cx, from, value, ok,
              if whole && value.is_some() && failure_holds(a, cx, value.unwrap()) then Failure else "", whole)
+
+    if whole then scan_clauses(a, cx, cx.ensures, if cx.entered != "" then cx.entered else ok)
 end leave_with
 
 private scan_clauses(a: &Analysis, cx: &Abandoning, clauses: Buf[TClause], held: string)
@@ -770,7 +773,9 @@ private scan_clauses(a: &Analysis, cx: &Abandoning, clauses: Buf[TClause], held:
 
 // One body, with everything it runs that is not a statement of it: what it `require`s at entry, what it
 // `ensure`s on the way out, and the letting go of the parameters it owns.
-private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
+private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, on_entry: string)
+    var held = on_entry
+
     cx.func = f.name
     cx.undone = buf()
     cx.loops = buf()
@@ -779,8 +784,13 @@ private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
 
     scan_clauses(a, cx, f.requires, held)
 
+    // A snapshot is held from here until the last clause has read it.
     for item in f.olds
         scan(a, cx, item, held)
+
+        if held == "" && held_here(a, cx, texpr_type(item)) then held = "what an 'old' in its contract kept"
+
+    cx.entered = held
 
     if !cx.releases.dtors.is_empty()
         val foreign = foreign_callable(f) || f.marks.is_async()
@@ -802,9 +812,9 @@ private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
 
     if f.body.result.is_some()
         scan(a, cx, f.body.result.unwrap(), h)
-        leave_with(a, cx, 0, f.body.result, h, true)
+        leave_with(a, cx, 0, f.body.result, true)
     else if !leaves_at_end(f.body.stmts)
-        leave_with(a, cx, 0, None, h, true)
+        leave_with(a, cx, 0, None, true)
 
     cx.undone = buf()
 end scan_body
@@ -985,9 +995,9 @@ private scan_block(a: &Analysis, cx: &Abandoning, b: TBlock, held: string)
 
     if b.result.is_some()
         scan(a, cx, b.result.unwrap(), h)
-        leave_with(a, cx, from, b.result, h, false)
+        leave_with(a, cx, from, b.result, false)
     else if !leaves_at_end(b.stmts)
-        leave_with(a, cx, from, None, h, false)
+        leave_with(a, cx, from, None, false)
 
     cx.undone.truncate(from)
     cx.depth -= 1
@@ -998,7 +1008,7 @@ private scan_stmts(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], held: strin
     val from = cx.undone.len()
     val h = scan_list(a, cx, stmts, None, buf(), held)
 
-    if !leaves_at_end(stmts) then leave_with(a, cx, from, None, h, false)
+    if !leaves_at_end(stmts) then leave_with(a, cx, from, None, false)
 
     cx.undone.truncate(from)
     h
@@ -1046,7 +1056,7 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
             TReturn(value) ->
                 if value.is_some() then scan(a, cx, value.unwrap(), h)
 
-                leave_with(a, cx, 0, value, h, true)
+                leave_with(a, cx, 0, value, true)
 
             // A `become` gives the frame back before it jumps, so the call it makes holds nothing;
             // only what its arguments do on the way, and what giving the frame back does with the
@@ -1063,8 +1073,8 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
             TBreak(value, depth) ->
                 if value.is_some() then scan(a, cx, value.unwrap(), h)
 
-                leave_with(a, cx, loop_start(cx, depth), value, h, false)
-            TContinue(depth) -> leave_with(a, cx, loop_start(cx, depth), None, h, false)
+                leave_with(a, cx, loop_start(cx, depth), value, false)
+            TContinue(depth) -> leave_with(a, cx, loop_start(cx, depth), None, false)
 
             // A deferred statement runs when the block is left, so the frame owes it from here on --
             // and it is itself read with what the block holds by then: this, since everything declared
@@ -1175,7 +1185,7 @@ private scan(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
 
             if else_block.is_some() then scan_block(a, cx, else_block.unwrap(), h)
 
-            leave_with(a, cx, from, None, h, false)
+            leave_with(a, cx, from, None, false)
             cx.undone.truncate(from)
             cx.depth -= 1
         TForEach(name, elem_ty, seq, body, else_block, _) ->
@@ -1235,8 +1245,8 @@ private scan_kids(a: &Analysis, cx: &Abandoning, e: TExpr, held: string)
         TTry(_, _, _, _, fail, _, _) ->
             val failed = if variant_holds(a, cx, fail) then Failure else ""
 
-            scan_clauses(a, cx, cx.ensures, if held != "" then held else failed)
             leave_to(a, cx, 0, None, failed, failed, true)
+            scan_clauses(a, cx, cx.ensures, if cx.entered != "" then cx.entered else failed)
         _ -> ()
 end scan_kids
 

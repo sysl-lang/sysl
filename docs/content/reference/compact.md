@@ -548,8 +548,9 @@ println(half(10))
 5
 ```
 
-- `require` is checked on entry, `ensure` before every return. Both form **one block at the top of
-  the body**, before any other statement.
+- `require` is checked on entry, `ensure` before every return, a failing `?` included, after the
+  function's `defer`s and its locals' destructors. Both form **one block at the top of the body**,
+  before any other statement.
 - `invariant <bool>` clauses sit among a struct's fields and are re-checked on every write.
 - **Constrained types**: `type Name = [new] Base [within lo..hi] [where predicate]`. `new` makes a
   distinct type; `within` and `where` constrain; all three omitted is a plain alias.
