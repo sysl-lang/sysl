@@ -477,6 +477,95 @@ tfe_instructions_emitted()
         assert(!refused.0 && refused.1.contains("instruction requires"), s"$insn: ${refused.1}")
 end tfe_instructions_emitted
 
+private tfe_x86_crc(call: string) -> string =
+    "private extern \"llvm.x86.sse42.crc32.64.64\" crc_word(crc: u64, w: u64) -> u64\n\n" +
+    "@extensions(\"sse4.2\")\nstep(crc: u64, w: u64) -> u64 = crc_word(crc, w)\n\n" + call + "\n"
+
+// guards: +sse4.2 in a function's list brings LLVM's separate crc32 and popcnt
+@test("the back end emits SSE 4.2's crc32 in a body marked sse4.2, and where the build promises it")
+tfe_x86_crc32_emitted()
+    val t = tfe_row("x86_64-linux")
+    val marked = tfe_asm(t, tfe_said(t, tfe_x86_crc("@unchecked(\"sse4.2\")\n    println(step(1, 2))")))
+
+    assert(marked.0, marked.1)
+    assert(marked.1.contains("crc32q"), marked.1)
+
+    // An `asm` block's instructions are held to the same list, under an extension built on SSE 4.2.
+    val assembled = tfe_asm(t, tfe_said(t, "@extensions(\"avx2\")\nf()\n    asm\n        [x86_64]\n" +
+                                "            \"crc32q %rax, %rcx\"\n            clobbers \"rcx\"\n" +
+                                "        [aarch64, riscv64, riscv32, thumb, craft, wasm32] unavailable \"x86\"\n\n" +
+                                "@unchecked(\"avx2\")\n    f()\n"))
+
+    assert(assembled.0, assembled.1)
+    assert(assembled.1.contains("crc32q"), assembled.1)
+
+    // `codegen.extensions` writes the list on every definition, in an unmarked body too.
+    var xs: Buf[string] = buf()
+
+    xs.push("sse4.2")
+    use_codegen_features(CodegenFeatures(false, false, xs))
+
+    val plain = tfe_for(t, "private extern \"llvm.x86.sse42.crc32.64.64\" crc_word(crc: u64, w: u64) -> u64\n\n" +
+                           "println(crc_word(1, 2))\n")
+
+    tfe_reset()
+
+    val built = tfe_asm(t, plain)
+
+    assert(built.0, built.1)
+    assert(built.1.contains("crc32q"), built.1)
+end tfe_x86_crc32_emitted
+
+// clang's command line is the authority on which extensions bring the two, so it is asked of each.
+@test("an x86-64 function's list has crc32 and popcnt exactly where clang's own flag brings them")
+tfe_x86_sse42_brings()
+    val t = tfe_row("x86_64-linux")
+    val clang = find_clang(t, None).unwrap()
+    val dir = make_temp_dir("sysl-tfe").unwrap()
+    val crc = s"$dir/crc.ll"
+    val pop = s"$dir/pop.ll"
+
+    write_text(crc, "declare i64 @llvm.x86.sse42.crc32.64.64(i64, i64)\ndefine i64 @f(i64 %a, i64 %b) {\n" +
+                    "  %r = call i64 @llvm.x86.sse42.crc32.64.64(i64 %a, i64 %b)\n  ret i64 %r\n}\n").unwrap()
+    write_text(pop, "declare i64 @llvm.ctpop.i64(i64)\ndefine i64 @f(i64 %a) {\n" +
+                    "  %r = call i64 @llvm.ctpop.i64(i64 %a)\n  ret i64 %r\n}\n").unwrap()
+    tfe_reset()
+
+    for name in ["sse3", "sse4.1", "sse4.2", "sse4a", "avx", "avx2", "avx512f", "avx512vnni", "avxvnni", "f16c",
+                 "fma", "fma4", "xop", "vaes", "vpclmulqdq", "sha512", "sm3", "sm4", "aes", "pclmul", "sha", "gfni",
+                 "bmi", "bmi2", "lzcnt", "cx16"]
+        var names: Buf[string] = buf()
+
+        names.push(name)
+
+        val text = function_feature_text(t, buf(), names)
+
+        for each in [(crc, "crc32q", "+crc32"), (pop, "popcntq", "+popcnt")]
+            val got = capture(clang, [s"--target=${t.triple}", "-Xclang", "-target-feature", "-Xclang", s"+$name",
+                                      "-S", "-O1", "-Wno-override-module", "-o", "-", each.0], "", [], true).unwrap()
+
+            assert_eq(text.contains(each.2), got.status.ok() && got.text.contains(each.1), s"$name, ${each.2}: $text")
+    end for
+
+    // With no SSE there is no SSE 4.2, and nothing it would bring.
+    var xs: Buf[string] = buf()
+
+    xs.push("sse4.2")
+    use_codegen_features(CodegenFeatures(true, false, xs))
+
+    val closed = function_feature_text(t, buf(), buf())
+
+    tfe_reset()
+    assert(!closed.contains("crc32") && !closed.contains("popcnt"), closed)
+
+    // The names are x86-64's alone: AArch64 has `sm4` and `sha512` of its own.
+    var arm: Buf[string] = buf()
+
+    arm.push("sm4")
+    assert_eq(function_feature_text(tfe_row("aarch64-linux"), buf(), arm), "+sm4")
+    remove_dir_all(dir).unwrap_or(())
+end tfe_x86_sse42_brings
+
 // guards: a plain helper inlines into a feature body, not the reverse
 @test("a plain helper is inlined into a marked body, and the marked body into no plain caller")
 tfe_inlining_follows_the_features()

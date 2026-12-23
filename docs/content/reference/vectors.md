@@ -1,6 +1,6 @@
 ---
 title: Vectors
-summary: `<N>T` is an array that computes lane-wise — one instruction for N additions, one kernel for every register width, and it still compiles where there is no vector unit at all.
+summary: '`<N>T` is an array that computes lane-wise — one instruction for N additions, one kernel for every register width, and it still compiles where there is no vector unit at all.'
 weight: 77
 ---
 

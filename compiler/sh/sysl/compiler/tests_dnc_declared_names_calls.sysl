@@ -1,0 +1,121 @@
+module sh.sysl.compiler
+@tests
+
+// What a CALL quotes of its callee's declaration (`type_spelling.sysl`): a parameter or result that
+// names none of the callee's type parameters is spelled as written, whether the callee is generic, a
+// member or nested, and one that names a type parameter is shown canonically.
+//
+// The axes: the callee (free generic, plain member, static member, member of a generic struct,
+// generic member, trait object, nested); the position (a refused parameter, a call's result, a
+// body's yield); and whether the written type names a type or value parameter.
+
+private dnc_says(text: string, part: string)
+    val said = isc_diags(text)
+
+    assert(said.contains(part), s"expected '$part', got: $said")
+end dnc_says
+
+private dnc_ready() -> bool = std_root().is_ok()
+
+// -- a refused parameter ----------------------------------------------------------------------------
+
+@test("a generic function's parameter is quoted as written where it names no type parameter")
+dnc_generic_parameter()
+    if !dnc_ready() then return
+
+    val g = "g[T](t: T, x: []const u8)\n    ()\n\nval n: int = 1\n"
+
+    dnc_says(g + "g(1, n)\n", "'x' of 'g' is []const u8, but int was given")
+    dnc_says(g + "g[int](1, n)\n", "'x' of 'g' is []const u8, but int was given")
+
+@test("a member's parameter is quoted as written, the member plain or static")
+dnc_member_parameter()
+    if !dnc_ready() then return
+
+    val p = "struct P\n    t: int\n\n    m(self, x: []const u8)\n        ()\n\n    s(x: []const u16)\n        ()\n\nval n: int = 1\n"
+
+    dnc_says(p + "P(1).m(n)\n", "'x' of 'P.m' is []const u8, but int was given")
+    dnc_says(p + "P.s(n)\n", "'x' of 'P.s' is []const u16, but int was given")
+
+@test("a generic member's parameter, and a member's of a generic struct, are quoted as written")
+dnc_generic_member_parameter()
+    if !dnc_ready() then return
+
+    dnc_says("struct P\n    t: int\n\n    m[U](self, u: U, x: []const u8)\n        ()\n\nval n: int = 1\nP(1).m(1, n)\n",
+             "'x' of 'P.m' is []const u8, but int was given")
+    dnc_says("struct G[T]\n    t: T\n\n    m(self, x: []const u8)\n        ()\n\nval n: int = 1\nG(1).m(n)\n",
+             "is []const u8, but int was given")
+
+@test("a trait object's and a nested function's parameter are quoted as written")
+dnc_trait_and_nested_parameter()
+    if !dnc_ready() then return
+
+    dnc_says("trait R\n    m(self, x: []const u8)\n\nstruct P\n    t: int\n\nimpl R for P\n    m(self, x: []const u8)\n        ()\n\nval p: &R = P(1)\nval n: int = 1\np.m(n)\n",
+             "is []const u8, but int was given")
+    dnc_says("f()\n    g(x: []const u8)\n        ()\n\n    val n: int = 1\n    g(n)\n\nf()\n",
+             "'x' of 'g' is []const u8, but int was given")
+
+@test("an alias in such a parameter is named with its aka")
+dnc_alias_parameter()
+    if !dnc_ready() then return
+
+    dnc_says("type Celsius = real\n\ng[T](t: T, x: Celsius)\n    ()\n\nval w: string = \"\"\ng(1, w)\n",
+             "'x' of 'g' is Celsius (aka real), but string was given")
+
+@test("a parameter naming a type or value parameter is shown canonically")
+dnc_parameter_naming_a_type_parameter()
+    if !dnc_ready() then return
+
+    dnc_says("g[T](a: T, x: []const T)\n    ()\n\nval a: u8 = 1\nval n: int = 1\ng(a, n)\n",
+             "is []const byte, but int was given")
+    dnc_says("g[const N: usize](a: [N]u8, x: [N]u8)\n    ()\n\nvar a: [2]u8 = [0, 0]\nval n: int = 1\ng(a, n)\n",
+             "'x' of 'g' is [2]byte, but int was given")
+
+@test("a member naming its owner's or its block's type parameter is shown canonically")
+dnc_member_naming_the_owners_parameter()
+    if !dnc_ready() then return
+
+    val associated ="struct Box[T]\n    v: T\n\n    of(x: T) -> Box[T] = Box(x)\n\nval w: string = \"\"\nval b = Box[int].of(w)\n"
+    val method = "struct G[T]\n    t: T\n\n    put(self, x: T)\n        ()\n\nval w: string = \"\"\nG(1).put(w)\n"
+    val block = "struct G[T]\n    t: T\n\nimpl[E] G[E]\n    put(self, x: E)\n        ()\n\nval w: string = \"\"\nG(1).put(w)\n"
+
+    dnc_says(associated,"'x' of 'Box.of' is int, but string was given")
+    dnc_says(method, "is int, but string was given")
+    dnc_says(block, "is int, but string was given")
+    dnc_says("struct G[T]\n    t: T\n\n    get(self) -> T = self.t\n\n    bad(self) -> string = self.get()\n\nprintln(G(u8(1)).bad())\n",
+             "should return string, but its body yields byte")
+
+// -- a call's result ---------------------------------------------------------------------------------
+
+@test("a generic function's result is quoted as written, directly and through a local")
+dnc_generic_result()
+    if !dnc_ready() then return
+
+    val g = "g[T](t: T, x: []const u8) -> []const u8 = x\n\n"
+
+    dnc_says(g + "val s: string = g(1, \"a\".bytes)\n", "declared string but the value is []const u8")
+    dnc_says(g + "h()\n    val r = g(1, \"a\".bytes)\n    val s: string = r\n\nh()\n",
+             "declared string but the value is []const u8")
+    dnc_says("type Celsius = real\n\ng[T](t: T) -> Celsius = 1.0\n\nval s: string = g(1)\n",
+             "declared string but the value is Celsius (aka real)")
+
+@test("a generic result naming a type parameter is shown canonically")
+dnc_generic_result_naming_a_type_parameter()
+    if !dnc_ready() then return
+
+    dnc_says("g[T](x: []const T) -> []const T = x\n\nval s: string = g(\"a\".bytes)\n",
+             "declared string but the value is []const byte")
+
+// -- a body's yield ----------------------------------------------------------------------------------
+
+@test("a generic's or a member's body is quoted by its declared result and what it yields")
+dnc_body_yield()
+    if !dnc_ready() then return
+
+    val said = "should return string, but its body yields []const u8"
+
+    dnc_says("f[T](t: T, x: []const u8) -> string = x\n\nprintln(f(1, \"a\".bytes))\n", said)
+    dnc_says("struct P\n    t: int\n\n    m(self, x: []const u8) -> string = x\n\nprintln(P(1).m(\"a\".bytes))\n", said)
+    dnc_says("struct G[T]\n    t: T\n\n    m(self, x: []const u8) -> string = x\n\nprintln(G(1).m(\"a\".bytes))\n", said)
+    dnc_says("f[T](t: T, x: []const u16) -> []const u8 = x\n\nval a: [1]u16 = [1]\nval r = f(1, a[..])\n",
+             "should return []const u8, but its body yields []const u16")
