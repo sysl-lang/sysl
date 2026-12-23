@@ -288,10 +288,23 @@ end c_stored
 c_loaded(e: *Emit, t: Type, cty: LType, slot: Val, align: int) -> Val
     val r = fresh_reg(e)
 
-    if c_int_bits(t).is_some() then emit(e, InLoad(r, c_lty(e.layout, t), slot, AccPlain, Some(align)))
-    else emit(e, InLoad(r, cty, slot, AccPlain, None))
+    c_int_bits(t) match
+        None ->
+            emit(e, InLoad(r, cty, slot, AccPlain, None))
+            r
+        // **The whole of C's storage is read and then cut down**: LLVM takes the bits above an `i7` in
+        // its byte to be zero, and C leaves whatever it likes there -- the sign, for a negative one.
+        Some(own) ->
+            val held = l_bytes(cty) * 8
 
-    r
+            emit(e, InLoad(r, LInt(held), slot, AccPlain, Some(align)))
+
+            if held <= own.0 then return r
+
+            val cut = fresh_reg(e)
+
+            emit(e, InCast(cut, CastTrunc, LInt(held), r, LInt(own.0)))
+            cut
 end c_loaded
 
 // The bytes of the storage or the registers an integer crosses in.
@@ -362,6 +375,13 @@ end piece_types
 
 // A value that arrived in the registers the convention names, read back as the `t` it stands for.
 private gather(e: *Emit, v: Val, coerced: LType, t: Type) -> Val
+    if c_int_bits(t).is_some()
+        val held = alloca(e, fresh_reg(e), coerced)
+
+        emit(e, InStore(coerced, v, held, AccPlain, None))
+        return c_loaded(e, t, coerced, held, 1)
+    end if
+
     val slot = reinterpret(e, v, coerced, c_lty(e.layout, t), int(e.layout.size(t)))
     val r = fresh_reg(e)
 
