@@ -113,3 +113,29 @@ bfl_bare_metal_needs_no_memset()
                 if !name.starts_with("thumb") then assert(!got.1.contains("U memset"), name)
     end for
 end bfl_bare_metal_needs_no_memset
+
+private val BflTried: string = raw"""
+    module demo
+
+    import sysl.buf.{Buf, buf}
+
+    main()
+        var bytes: Buf[u8] = buf()
+        var nested: Buf[Buf[int]] = buf()
+        val one: Buf[int] = buf()
+
+        println(bytes.try_extend("abc".bytes).is_ok(), nested.try_extend([one]).is_ok())
+    """
+
+// Kept as IR text: one memmove for a tried run of bytes is a performance promise no run can see.
+@test("Buf.try_extend places its run as extend does, one memmove for bytes and slot by slot for Bufs")
+bfl_try_extend_is_a_run()
+    if xvr_no_library() then return
+
+    val ir = xvr_ir([("main.sysl", BflTried)])
+    val bytes = spr_body(ir, "@sysl.buf$BufCore.try_extend.byte(")
+    val nested = spr_body(ir, "@sysl.buf$BufCore.try_extend.sysl.buf$Buf.byte")
+
+    assert(bytes.contains("call void @llvm.memmove") && !bytes.contains("slot.each"), bytes)
+    assert(!nested.contains("call void @llvm.memmove") && nested.contains("slot.each"), nested)
+end bfl_try_extend_is_a_run
