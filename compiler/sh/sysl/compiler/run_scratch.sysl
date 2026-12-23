@@ -1,0 +1,298 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{File, LockKind, create_update, entries, link_metadata, make_dir, make_temp_dir, open, remove_dir,
+                remove_dir_all, remove_file, rename, set_permissions, temp_root}
+import sysl.process.Var
+import sysl.sync.Atomic
+import sysl.text.cstring
+import sysl.threads.spawn
+import sysl.time.{millis, monotonic, sleep, whole_millis}
+
+// **Everything one run of `sysl` puts in the temporary directory is in one directory of its own.**
+//
+// `main` makes it before anything else and points `TMPDIR` at it, so every scratch directory the
+// compiler makes, every file a child's output is collected in, and everything a clang or a linker
+// makes for itself -- `clang -flto=thin` leaves a `thinlto-…` behind every link -- land inside it. One
+// removal takes the lot away, whichever way the run ends: `main` on the way out of a run that
+// finished or was refused, the watcher (`test_progress.sysl`) on a signal.
+//
+//     $TMPDIR/sysl-501/            one per user, made once and left
+//         s-k3x9Qa/                a run's
+//             lock                 held, shared, for as long as the run lives
+//             t/                   the `TMPDIR` its tests are given
+//         d-Vb81zR/                a run's that has ended, being taken away
+//
+// **What a run could not take away -- it was killed outright, or crashed -- the next one sweeps**, and
+// the lock is what tells it so: the system lets go of a lock when its last holder ends, however it
+// ended, so a lock that can be taken exclusively is a dead run's and one that cannot is alive. A
+// process id would not do, since a system uses them again. The sweep reads the one directory all runs
+// share, which holds an entry per live run and per dead one, and never lists the temporary directory
+// itself. It is on a thread of its own, so a run never waits for it; one that ends first leaves the
+// rest to the run after.
+//
+// The rules that keep a sweep off a live run:
+//
+//   - **a run holds its lock before it uses its directory.** A sweep that got to the lock in the
+//     moment between the file's being made and the lock's being taken makes `try_lock` fail, and the
+//     run makes another directory;
+//   - **a directory is emptied with its `lock` last**, so one with no lock file in it is either empty or
+//     not ours, and is only ever removed as an empty directory is;
+//   - only an entry named as a run names one is looked at.
+//
+// A build child of `sysl test` works inside its runner's directory and holds the same lock, so an
+// orphaned child still counts as alive.
+//
+// **A program `sysl run` starts has the `TMPDIR` the reader had**: what it leaves is its own. A test's
+// is `t`, taken away with the run, since a test that fails is a process that ends without tidying.
+
+private const LockName: string = "lock"
+private const LivePrefix: string = "s-"
+private const DeadPrefix: string = "d-"
+
+/** The directory in a run's own that its tests are given as `TMPDIR`. */
+const TestTemp: string = "t"
+
+// How long a stopped run spends emptying its directory. A job runner that asks a process to stop kills
+// it a few seconds later, and what is left then is swept as a killed run's is.
+const StopMillis: long = 2000
+
+// `setenv` changes storage every thread may be reading, which is why `sysl.env` has none; this one
+// call is made while the process has one thread.
+private extern "setenv" c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "getuid" c_getuid() -> u32
+
+// Whether this process has a directory of its own: not made, made, being taken away, gone.
+private const Unmade: i32 = 0
+private const Made: i32 = 1
+private const Going: i32 = 2
+private const Gone: i32 = 3
+
+private var scratch_state: Atomic[i32] = Atomic(0)
+
+// The run's lock, held by the open file: closing it would let go.
+private var scratch_lock: Option[File] = None
+
+// The `TMPDIR` a program of the reader's is started with.
+private var readers_temp: string = ""
+
+// --- one run's directory --------------------------------------------------------------------------
+
+/** The directory every run of this user keeps its own in, under `root`, made where it is not there;
+ * nothing where it cannot be, or is somebody else's -- a shared `/tmp` is one anybody can put a name in.
+ */
+scratch_home(root: string) -> Option[string]
+    val user = c_getuid()
+    val home = s"$root/sysl-$user"
+
+    // Whether this made it or found it, what is there is what is checked.
+    if make_dir(home).is_ok() then _ = set_permissions(home, 0o700)
+
+    val m = link_metadata(home).ok()?
+
+    if m.is_dir() && m.owner == user && (m.mode & 0o022) == 0 then Some(home) else None
+end scratch_home
+
+/** A directory of this run's own in `home` and the lock that says it is in use, which the caller keeps
+ * open for as long as it is. `make` makes a new directory in `home`.
+ */
+open_scratch(home: string, make: () -> Option[string]) -> Option[(string, File)]
+    for _ in 0..<8
+        val dir = make()?
+        val lock = create_update(s"$dir/$LockName", 0o600) match
+            Ok(f) -> f
+
+            // A sweep took the directory for an empty leftover before there was a file in it.
+            Err(_) -> continue
+
+        // A filesystem with no locks cannot say a run is alive, so its runs are not kept here.
+        lock.try_lock(LockKind.Shared) match
+            Ok(_) -> if link_metadata(s"$dir/$LockName").is_ok() then return Some((dir, lock))
+            Err(e) ->
+                if !e.would_block()
+                    _ = remove_dir_all(dir)
+                    return None
+                end if
+
+    None
+end open_scratch
+
+/** Removes `dir`, a run's directory whose lock the caller holds: renamed first, which is at once and is
+ * what stops a process still running from making anything more under the name it knows, then emptied,
+ * `lock` last. Gives up once `monotonic` milliseconds pass `until`, where that is not zero, leaving what
+ * is left to a later sweep. Answers whether it is gone.
+ */
+take_scratch_away(dir: string, until: long = 0) -> bool
+    val home = parent_of(dir).unwrap_or(".")
+    val name = basename(dir)
+    var at = dir
+
+    if name.starts_with(LivePrefix)
+        val dead = s"$home/$DeadPrefix${name[LivePrefix.len..]}"
+
+        if rename(dir, dead).is_ok() then at = dead
+
+    // The tests' own directory entry by entry: a large suite leaves thousands of them.
+    if !emptied(s"$at/$TestTemp", until) || !emptied(at, until) then return false
+
+    _ = remove_file(s"$at/$LockName")
+    remove_dir(at).is_ok()
+end take_scratch_away
+
+// Everything in `dir` but a `lock`, removed; false where the time ran out first or something would not go.
+private emptied(dir: string, until: long) -> bool
+    val names = entries(dir) match
+        Ok(found) -> found
+        Err(_) -> return true
+
+    var all = true
+
+    for name in names
+        if name == LockName then continue
+
+        if until != 0 && whole_millis(monotonic()) >= until then return false
+
+        val one = s"$dir/$name"
+        val is_dir = link_metadata(one).map((m) -> m.is_dir()).unwrap_or(false)
+
+        if (if is_dir then remove_dir_all(one) else remove_file(one)).is_err() then all = false
+
+    all
+end emptied
+
+/** Removes from `home` the directory of every run that has ended, and answers how many it removed. A
+ * live run's is left, and so is anything not named as a run names its own.
+ */
+sweep_scratch(home: string) -> int
+    var swept = 0
+    val names = entries(home) match
+        Ok(found) -> found
+        Err(_) -> return 0
+
+    for name in names
+        if !runs_own_name(name) then continue
+
+        val dir = s"$home/$name"
+
+        // Not a link to a directory somewhere else, whatever its name.
+        if !link_metadata(dir).map((m) -> m.is_dir()).unwrap_or(false) then continue
+
+        val lock = open(s"$dir/$LockName") match
+            Ok(f) -> f
+            Err(_) ->
+                if remove_dir(dir).is_ok() then swept += 1
+
+                continue
+
+        if lock.try_lock(LockKind.Exclusive).is_ok() && take_scratch_away(dir) then swept += 1
+
+    swept
+end sweep_scratch
+
+// `s-` or `d-` and the six letters and digits `mkdtemp` chooses.
+private runs_own_name(name: string) -> bool
+    if name.len != LivePrefix.len + 6 then return false
+
+    if !name.starts_with(LivePrefix) && !name.starts_with(DeadPrefix) then return false
+
+    for c in name.bytes[LivePrefix.len..]
+        val letter = (c >= u8('a') && c <= u8('z')) || (c >= u8('A') && c <= u8('Z'))
+
+        if !letter && !(c >= u8('0') && c <= u8('9')) then return false
+
+    true
+end runs_own_name
+
+// --- this process's --------------------------------------------------------------------------------
+
+/** Gives this process a scratch directory and points `TMPDIR` at it, and starts the sweep of what
+ * killed runs left. Called by the command-line program alone, while it has one thread. Where the
+ * directory cannot be made nothing changes, and scratch goes straight in the temporary directory.
+ */
+own_scratch()
+    val root = temp_root()
+
+    readers_temp = root
+
+    val home = scratch_home(root) match
+        Some(found) -> found
+        None -> return
+
+    // `make_temp_dir` makes its directory in `TMPDIR`, read at each call.
+    set_temp(home)
+
+    open_scratch(home, () -> make_temp_dir(LivePrefix).ok()) match
+        Some((dir, lock)) ->
+            scratch_lock = Some(lock)
+            set_temp(dir)
+            _ = make_dir(s"$dir/$TestTemp")
+            scratch_state.store(Made)
+            _ = spawn(&sweeping, &scratch_state, 1024 * 1024)
+        None -> set_temp(root)
+end own_scratch
+
+/** A build child's share in its runner's scratch directory, which its `TMPDIR` already names: the lock
+ * held beside the runner's, so the directory counts as in use for as long as either lives.
+ */
+share_scratch()
+    val lock = open(s"${temp_root()}/$LockName") match
+        Ok(f) -> f
+        Err(_) -> return
+
+    if lock.try_lock(LockKind.Shared).is_ok() then scratch_lock = Some(lock)
+
+private set_temp(dir: string)
+    val name = cstring("TMPDIR")
+    val value = cstring(dir)
+
+    _ = c_setenv(name.ptr, value.ptr, 1)
+
+// The thread's own reading of where it is: a string shared with the main thread would be counted by
+// both. The run's own directory is locked, so the sweep passes over it.
+private sweeping(state: *Atomic[i32])
+    parent_of(temp_root()) match
+        Some(home) -> _ = sweep_scratch(home)
+        None -> ()
+
+/** Takes this process's scratch directory away, or waits while another thread does. `within` bounds it
+ * in milliseconds; zero is as long as it takes.
+ */
+drop_scratch(within: long = 0)
+    val until = if within == 0 then 0 else whole_millis(monotonic()) + within
+    val was = scratch_state.swap(Going)
+
+    if was == Made
+        _ = take_scratch_away(temp_root(), until)
+        scratch_state.store(Gone)
+        return
+    end if
+
+    if was != Going
+        scratch_state.store(was)
+        return
+    end if
+
+    while scratch_state.load() == Going && (until == 0 || whole_millis(monotonic()) < until)
+        sleep(millis(1))
+end drop_scratch
+
+/** What a program of the reader's is started with beside its other variables: the `TMPDIR` the reader
+ * had, where this process has changed its own.
+ */
+readers_temp_vars() -> Buf[Var]
+    var out: Buf[Var] = buf()
+
+    if scratch_state.load() != Unmade then out.push(Var("TMPDIR", readers_temp))
+
+    out
+end readers_temp_vars
+
+/** What a test is started with: a `TMPDIR` that goes when the run does. */
+test_temp_vars() -> Buf[Var]
+    var out: Buf[Var] = buf()
+
+    if scratch_state.load() == Made then out.push(Var("TMPDIR", s"${temp_root()}/$TestTemp"))
+
+    out
+end test_temp_vars

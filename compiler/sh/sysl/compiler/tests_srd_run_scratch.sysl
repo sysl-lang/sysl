@@ -1,0 +1,534 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{File, LockKind, entries, exists, is_dir, link_metadata, make_dir, make_dir_all, make_temp_dir, open,
+                read_text, remove_dir_all, set_permissions, symlink, write_text}
+import sysl.process.{capture, start, Child, Status, Var}
+import sysl.signal.{send, HUP, INT, KILL, TERM}
+import sysl.slices.sort
+import sysl.testing.compiler
+import sysl.text.Search
+import sysl.time.{sleep, millis}
+
+// Nothing of a run of `sysl` stays in the temporary directory (`run_scratch.sysl`).
+//
+// The first half asks the functions, over a directory standing for the one every run shares. The second
+// starts the real compiler with a `TMPDIR` of the test's own, sends it to each way out -- finished, refused,
+// SIGINT, SIGTERM, SIGHUP in a compile, in a test and in a program, SIGKILL -- and lists what is left.
+//
+// Cells not written: a crash of the compiler, which leaves what SIGKILL leaves and by the same way; another
+// user's directory, which one account cannot make -- `scratch_home` refuses it by its owner, beside the
+// refusals that are tested.
+
+// --- the functions ----------------------------------------------------------------------------------
+
+private srd_home() -> string = absolute_path(make_temp_dir("sysl-srd-").unwrap())
+
+// A run's directory under `home` with a file in it and one its tests made, its lock held by the answer.
+private srd_run(home: string, name: string) -> (string, File)
+    val (dir, lock) = open_scratch(home, () ->
+        val made = s"$home/$name"
+
+        if make_dir(made).is_ok() then Some(made) else None).unwrap()
+
+    make_dir_all(s"$dir/t/left-by-a-test").unwrap()
+    write_text(s"$dir/t/left-by-a-test/file", "x").unwrap()
+    make_dir_all(s"$dir/sysl-test-abc").unwrap()
+    write_text(s"$dir/sysl-test-abc/tests", "x").unwrap()
+    (dir, lock)
+end srd_run
+
+private srd_names(dir: string) -> string
+    var names = entries(dir).unwrap()
+
+    sort(names.view_mut())
+
+    var out = ""
+
+    for n in names
+        out = if out == "" then n else s"$out $n"
+
+    out
+end srd_names
+
+@test("the directory every run shares is made once, for this user alone")
+srd_home_is_private()
+    val root = srd_home()
+    val home = scratch_home(root).unwrap()
+
+    assert_eq(link_metadata(home).unwrap().permissions(), 0o700)
+    assert_eq(scratch_home(root), Some(home))
+    assert_eq(srd_names(root), basename(home))
+    remove_dir_all(root).unwrap()
+
+// A shared `/tmp` is one anybody can put this name in first.
+@test("a name somebody else could have put there is not used: a link, a file, a directory others write in")
+srd_home_is_refused()
+    val root = srd_home()
+    val home = scratch_home(root).unwrap()
+
+    set_permissions(home, 0o777).unwrap()
+    assert_eq(scratch_home(root), None)
+
+    remove_dir_all(home).unwrap()
+    make_dir(s"$root/elsewhere").unwrap()
+    symlink(s"$root/elsewhere", home).unwrap()
+    assert_eq(scratch_home(root), None)
+    remove_dir_all(root).unwrap()
+
+    val other = srd_home()
+
+    write_text(s"$other/${basename(home)}", "").unwrap()
+    assert_eq(scratch_home(other), None)
+    assert_eq(scratch_home(s"$other/absent"), None)
+    remove_dir_all(other).unwrap()
+end srd_home_is_refused
+
+@test("a sweep takes a dead run's directory and leaves a live one's, whole")
+srd_sweep_tells_dead_from_live()
+    val home = srd_home()
+    var (live, held) = srd_run(home, "s-live00")
+    var (_, dead) = srd_run(home, "s-dead00")
+
+    assert_eq(sweep_scratch(home), 0, "both are held")
+    dead.close().unwrap()
+    assert_eq(sweep_scratch(home), 1)
+    assert_eq(srd_names(home), "s-live00")
+    assert_eq(srd_names(live), "lock sysl-test-abc t")
+    assert(exists(s"$live/t/left-by-a-test/file"))
+
+    held.close().unwrap()
+    assert_eq(sweep_scratch(home), 1)
+    assert_eq(srd_names(home), "")
+    remove_dir_all(home).unwrap()
+end srd_sweep_tells_dead_from_live
+
+// A build child holds its runner's lock beside it: the directory is in use until both have gone.
+@test("a directory two processes share is live until the second lets go")
+srd_shared_lock()
+    val home = srd_home()
+    var (dir, runner) = srd_run(home, "s-pair00")
+    var child = open(s"$dir/lock").unwrap()
+
+    child.try_lock(LockKind.Shared).unwrap()
+    runner.close().unwrap()
+    assert_eq(sweep_scratch(home), 0)
+    child.close().unwrap()
+    assert_eq(sweep_scratch(home), 1)
+    remove_dir_all(home).unwrap()
+end srd_shared_lock
+
+@test("a sweep looks only at names a run makes, and never through a link")
+srd_sweep_leaves_other_names()
+    val home = srd_home()
+
+    // Unlocked, each of them, as a dead run's is.
+    for name in ["s-short", "s-toolong0", "s-dash-0", "x-abcdef", "sysl-hashAb12", "notes"]
+        make_dir(s"$home/$name").unwrap()
+        write_text(s"$home/$name/lock", "").unwrap()
+
+    write_text(s"$home/s-file00", "").unwrap()
+    make_dir(s"$home/target").unwrap()
+    write_text(s"$home/target/lock", "").unwrap()
+    write_text(s"$home/target/kept", "").unwrap()
+    symlink(s"$home/target", s"$home/s-link00").unwrap()
+
+    // The right name and no lock, with something in it: nothing says whose it is.
+    make_dir(s"$home/s-nolock").unwrap()
+    write_text(s"$home/s-nolock/kept", "").unwrap()
+
+    val before = srd_names(home)
+
+    assert_eq(sweep_scratch(home), 0)
+    assert_eq(srd_names(home), before)
+    assert(exists(s"$home/target/kept"))
+    remove_dir_all(home).unwrap()
+end srd_sweep_leaves_other_names
+
+@test("a run killed before it had its lock, and a removal cut short, are swept")
+srd_sweep_takes_part_made()
+    val home = srd_home()
+
+    make_dir(s"$home/s-empty0").unwrap()
+    make_dir(s"$home/d-empty0").unwrap()
+    make_dir_all(s"$home/d-half00/t/x").unwrap()
+    write_text(s"$home/d-half00/lock", "").unwrap()
+    assert_eq(sweep_scratch(home), 3)
+    assert_eq(srd_names(home), "")
+    remove_dir_all(home).unwrap()
+end srd_sweep_takes_part_made
+
+@test("a removal out of time leaves a directory the next sweep takes, and no live name")
+srd_removal_out_of_time()
+    val home = srd_home()
+    var (dir, lock) = srd_run(home, "s-slow00")
+
+    assert(!take_scratch_away(dir, 1), "the time was long past")
+    assert_eq(srd_names(home), "d-slow00")
+    assert_eq(sweep_scratch(home), 0, "its run has not let go")
+    lock.close().unwrap()
+    assert_eq(sweep_scratch(home), 1)
+    assert_eq(srd_names(home), "")
+    remove_dir_all(home).unwrap()
+end srd_removal_out_of_time
+
+// A sweep that finds the lock between its being made and its being taken holds it when the run asks.
+@test("a run that loses its new directory to a sweep makes another")
+srd_a_lost_directory_is_made_again()
+    val home = srd_home()
+
+    make_dir(s"$home/s-first0").unwrap()
+    write_text(s"$home/s-first0/lock", "").unwrap()
+
+    val holding = open(s"$home/s-first0/lock").unwrap()
+
+    holding.try_lock(LockKind.Exclusive).unwrap()
+
+    // The first asking is told by the directory it makes beside the two.
+    val (dir, _) = open_scratch(home, () ->
+        val name = if make_dir(s"$home/asked").is_ok() then "s-first0" else "s-second"
+
+        _ = make_dir(s"$home/$name")
+        Some(s"$home/$name")).unwrap()
+
+    assert_eq(basename(dir), "s-second")
+    remove_dir_all(home).unwrap()
+end srd_a_lost_directory_is_made_again
+
+// --- the compiler, by each way out --------------------------------------------------------------------
+
+private struct SrdPlace
+    root: string
+    temp: string
+
+    env(self) -> Buf[Var]
+        var out: Buf[Var] = buf()
+
+        out.push(Var("TMPDIR", self.temp))
+        out.push(Var("SYSL_NO_CACHE", "1"))
+        out.push(Var("SRD_MARK", s"${self.root}/clang"))
+        out
+
+    // What is in the temporary directory, the directory every run shares aside.
+    left(self) -> string
+        var out = ""
+
+        for name in entries(self.temp).unwrap()
+            if name.starts_with("sysl-") && !name[5..].contains("-") && is_dir(s"${self.temp}/$name")
+                for one in entries(s"${self.temp}/$name").unwrap()
+                    out += s" $one"
+            else
+                out += s" $name"
+
+        out
+    end left
+
+    // Waits for `found` to answer true, for two minutes at most.
+    awaited(self, what: string, found: () -> bool)
+        var waited = 0
+
+        while !found()
+            assert(waited < 2400, s"$what never came")
+            sleep(millis(50))
+            waited += 1
+    end awaited
+
+    file(self, name: string, text: string) -> string
+        val at = s"${self.root}/$name"
+
+        write_text(at, text).unwrap()
+        at
+    end file
+
+    done(self) = remove_dir_all(self.root).unwrap()
+end SrdPlace
+
+private srd_place() -> SrdPlace
+    val root = srd_home()
+
+    make_dir(s"$root/tmp").unwrap()
+    SrdPlace(root, s"$root/tmp")
+
+private srd_hello() -> string = "main()\n    println(\"up\")\n"
+
+private srd_spins(mark: string) -> string =
+    "import sysl.env.get\nimport sysl.fs.write_text\nimport sysl.time.{sleep, millis}\n\nmain()\n" +
+    s"    write_text(\"$mark\", get(\"TMPDIR\").unwrap_or(\"\")).unwrap()\n\n    loop\n        sleep(millis(10))\n"
+
+// A suite that passes one test, fails one, and with a `mark` hangs in a third; each makes a directory in
+// `TMPDIR` and leaves it.
+private srd_suite(mark: string) -> string =
+    "import sysl.fs.{temp_dir, write_text}\nimport sysl.time.{sleep, millis}\n\n" +
+    "@test\npasses()\n    _ = temp_dir(\"left-\").unwrap()\n    assert(true)\n\n" +
+    "@test\nfails()\n    _ = temp_dir(\"left-\").unwrap()\n    assert(false)\n" +
+    (if mark == "" then ""
+     else s"\n@test\nhangs()\n    write_text(\"$mark\", temp_dir(\"left-\").unwrap()).unwrap()\n\n    loop\n        sleep(millis(10))\n")
+
+// A clang that hangs where it would compile the program, having written its pid: `probe` is the name of
+// every file the compiler asks a clang questions with.
+private srd_slow_clang(p: SrdPlace) -> string
+    val at = p.file("slow-clang", "#!/bin/sh\ncase \"$*\" in\n  *probe*) exec clang \"$@\" ;;\n" +
+        "  *.ll*\" -o \"*|*\" -o \"*.ll*) echo $$ > \"$SRD_MARK.new\"; mv \"$SRD_MARK.new\" \"$SRD_MARK\"; exec sleep 600 ;;\n" +
+        "  *) exec clang \"$@\" ;;\nesac\n")
+
+    set_permissions(at, 0o755).unwrap()
+    at
+end srd_slow_clang
+
+private srd_number(text: string) -> int
+    var n = 0
+
+    for c in text.bytes
+        if c >= u8('0') && c <= u8('9') then n = n * 10 + int(c - u8('0'))
+
+    n
+end srd_number
+
+private srd_gone(pid: int) -> bool
+    for _ in 0..<50
+        if send(i64(pid), 0).is_err() then return true
+
+        sleep(millis(100))
+
+    false
+end srd_gone
+
+@test("a run that finishes, one that is refused, and one whose tests fail each leave nothing")
+srd_ends_leave_nothing()
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val good = p.file("good.sysl", srd_hello())
+    val bad = p.file("bad.sysl", "main()\n    println(nothing_here)\n")
+    val suite = p.file("suite.sysl", srd_suite(""))
+    val out = s"${p.root}/out"
+
+    srd_leaves_nothing(p, ["build", good, "-o", out], true)
+
+    // The linker's ThinLTO objects go in a directory clang makes and never removes.
+    srd_leaves_nothing(p, ["build", "--lto=thin", good, "-o", out], true)
+    srd_leaves_nothing(p, ["build", bad, "-o", out], false)
+    srd_leaves_nothing(p, ["build", s"${p.root}/absent.sysl"], false)
+    srd_leaves_nothing(p, ["run", good], true)
+    srd_leaves_nothing(p, ["test", suite], false)
+    srd_leaves_nothing(p, ["test", suite, "--filter", "passes"], true)
+    srd_leaves_nothing(p, ["targets"], true)
+    srd_leaves_nothing(p, ["--version"], true)
+    p.done()
+end srd_ends_leave_nothing
+
+private srd_leaves_nothing(p: SrdPlace, args: []const string, ok: bool)
+    val out = capture(compiler(), args, env = p.env().view(), stderr = true).unwrap()
+
+    assert_eq(out.status.ok(), ok, s"${args[0]}: ${out.text}${out.err.unwrap_or("")}")
+    assert_eq(p.left(), "", s"${args[0]} ${args[args.len - 1]}")
+
+// A build stopped inside its compile: the clang is ended, the directory goes, and the signal is what ends sysl.
+private srd_stopped_build(sig: int)
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val good = p.file("good.sysl", srd_hello())
+    val cc = srd_slow_clang(p)
+    val mark = s"${p.root}/clang"
+    val c = start(compiler(), ["build", good, "-o", s"${p.root}/out", "--cc", cc], env = p.env().view(), stderr = true).unwrap()
+
+    p.awaited("the compile", () -> exists(mark))
+    assert(p.left() != "", "the run has no directory to take away")
+    send(i64(c.pid()), sig).unwrap()
+
+    val out = c.wait().unwrap()
+    val clang = srd_number(read_text(mark).unwrap())
+    val gone = srd_gone(clang)
+
+    if !gone then _ = send(i64(clang), KILL)
+
+    assert_eq(out.status, Status.Signalled(sig))
+    assert(gone, s"the clang $clang outlived the run")
+    assert_eq(s"${out.text}${out.err.unwrap_or("")}", "", "a stop is not a failure to report")
+    assert_eq(p.left(), "")
+    p.done()
+end srd_stopped_build
+
+@test("a build stopped by SIGTERM ends its clang and leaves nothing")
+srd_build_term() = srd_stopped_build(TERM)
+
+@test("and by SIGINT")
+srd_build_int() = srd_stopped_build(INT)
+
+@test("and by SIGHUP")
+srd_build_hup() = srd_stopped_build(HUP)
+
+// The same stop where the clang is a build child's, which the runner cannot see.
+private srd_stopped_test_build(sig: int, code: int)
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val suite = p.file("suite.sysl", srd_suite(""))
+    val cc = srd_slow_clang(p)
+    val mark = s"${p.root}/clang"
+    val c = start(compiler(), ["test", suite, "--cc", cc], env = p.env().view(), stderr = true).unwrap()
+
+    p.awaited("the compile", () -> exists(mark))
+    send(i64(c.pid()), sig).unwrap()
+
+    val out = c.wait().unwrap()
+    val clang = srd_number(read_text(mark).unwrap())
+    val gone = srd_gone(clang)
+
+    if !gone then _ = send(i64(clang), KILL)
+
+    assert_eq(out.status, Status.Exited(code))
+    assert(out.text.contains("compiling"), out.text)
+    assert(gone, s"the clang $clang outlived the run")
+    assert_eq(p.left(), "")
+    p.done()
+end srd_stopped_test_build
+
+@test("a test run stopped in its build leaves nothing, the build child's clang included")
+srd_test_build_term() = srd_stopped_test_build(TERM, 143)
+
+@test("and by SIGINT there")
+srd_test_build_int() = srd_stopped_test_build(INT, 130)
+
+private srd_stopped_test(sig: int, code: int)
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val mark = s"${p.root}/mark"
+    val suite = p.file("suite.sysl", srd_suite(mark))
+    val c = start(compiler(), ["test", suite, "--timeout", "0"], env = p.env().view(), stderr = true).unwrap()
+
+    p.awaited("the hanging test", () -> exists(mark) && read_text(mark).unwrap_or("") != "")
+
+    val made = read_text(mark).unwrap()
+
+    assert(made.starts_with(p.temp) && is_dir(made), made)
+    send(i64(c.pid()), sig).unwrap()
+    assert_eq(c.wait().unwrap().status, Status.Exited(code))
+    assert_eq(p.left(), "")
+    p.done()
+end srd_stopped_test
+
+@test("a test run stopped by SIGTERM leaves nothing of its own or its tests'")
+srd_test_term() = srd_stopped_test(TERM, 143)
+
+@test("and by SIGINT there too")
+srd_test_int() = srd_stopped_test(INT, 130)
+
+@test("and by SIGHUP there too")
+srd_test_hup() = srd_stopped_test(HUP, 129)
+
+private srd_stopped_run(sig: int)
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val mark = s"${p.root}/mark"
+    val prog = p.file("prog.sysl", srd_spins(mark))
+    val c = start(compiler(), ["run", prog], env = p.env().view(), stderr = true).unwrap()
+
+    p.awaited("the program", () -> read_text(mark).unwrap_or("") != "")
+
+    // The program has the reader's own directory, not the run's.
+    assert_eq(read_text(mark).unwrap(), p.temp)
+    send(i64(c.pid()), sig).unwrap()
+    assert_eq(c.wait().unwrap().status, Status.Signalled(sig))
+    assert_eq(p.left(), "")
+    p.done()
+end srd_stopped_run
+
+@test("a runner stopped by SIGTERM leaves nothing, and its program had the reader's TMPDIR")
+srd_run_term() = srd_stopped_run(TERM)
+
+@test("and a runner stopped by SIGINT")
+srd_run_int() = srd_stopped_run(INT)
+
+@test("and a runner stopped by SIGHUP")
+srd_run_hup() = srd_stopped_run(HUP)
+
+@test("what SIGKILL leaves the next runs sweep, several at once, and a live run's directory stays")
+srd_killed_is_swept()
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val mark = s"${p.root}/mark"
+    val killed_mark = s"${p.root}/killed"
+    val good = p.file("good.sysl", srd_hello())
+    val live = start(compiler(), ["test", p.file("live.sysl", srd_suite(mark)), "--timeout", "0"], env = p.env().view(),
+                     stderr = true).unwrap()
+
+    p.awaited("the live run's test", () -> read_text(mark).unwrap_or("") != "")
+
+    val kept = p.left()
+    val killed = start(compiler(), ["test", p.file("killed.sysl", srd_suite(killed_mark)), "--timeout", "0"],
+                       env = p.env().view(), stderr = true).unwrap()
+
+    p.awaited("the killed run's test", () -> read_text(killed_mark).unwrap_or("") != "")
+    send(i64(killed.pid()), KILL).unwrap()
+    assert_eq(killed.wait().unwrap().status, Status.Signalled(KILL))
+    assert(p.left() != kept, "a killed run left nothing, so there is nothing to sweep")
+
+    for _ in 0..<3
+        var together: Buf[&Child] = buf()
+
+        for _ in 0..<4
+            together.push(start(compiler(), ["emit-ast", good], env = p.env().view(), stderr = true).unwrap())
+
+        for c in together
+            val out = c.wait().unwrap()
+
+            assert(out.status.ok(), out.err.unwrap_or(""))
+
+    val after = p.left()
+    val whole = is_dir(read_text(mark).unwrap())
+
+    live.kill(TERM).unwrap()
+
+    val stopped = live.wait().unwrap()
+
+    assert_eq(after, kept)
+    assert(whole, "the live run's test lost its directory")
+    assert_eq(stopped.status, Status.Exited(143))
+    assert_eq(p.left(), "")
+    p.done()
+end srd_killed_is_swept
+
+// `nohup` starts a program with SIGHUP ignored, and it is to stay ignored.
+@test("a run started with SIGHUP ignored is not stopped by one")
+srd_nohup_is_heeded()
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val mark = s"${p.root}/mark"
+    val suite = p.file("suite.sysl", srd_suite(mark))
+    val c = start("/bin/sh", ["-c", "trap '' HUP; exec \"$0\" \"$@\"", compiler(), "test", suite, "--timeout", "0"],
+                  env = p.env().view(), stderr = true).unwrap()
+
+    p.awaited("the hanging test", () -> read_text(mark).unwrap_or("") != "")
+    send(i64(c.pid()), HUP).unwrap()
+    sleep(millis(500))
+    assert_eq(c.try_wait().unwrap().is_none(), true)
+    send(i64(c.pid()), TERM).unwrap()
+    assert_eq(c.wait().unwrap().status, Status.Exited(143))
+    assert_eq(p.left(), "")
+    p.done()
+end srd_nohup_is_heeded
+
+@test("a temporary directory that cannot hold a run's own is still built in")
+srd_no_home()
+    if !clx_ready() then return
+
+    val p = srd_place()
+    val good = p.file("good.sysl", srd_hello())
+    val home = scratch_home(p.temp).unwrap()
+
+    remove_dir_all(home).unwrap()
+    write_text(home, "in the way").unwrap()
+
+    val out = capture(compiler(), ["build", good, "-o", s"${p.root}/out"], env = p.env().view(), stderr = true).unwrap()
+
+    assert(out.status.ok(), out.err.unwrap_or(""))
+    assert_eq(read_text(home).unwrap(), "in the way")
+    p.done()
+end srd_no_home

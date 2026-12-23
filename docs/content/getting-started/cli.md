@@ -707,11 +707,17 @@ the runner stops — interrupted, killed, or its terminal closed — the test en
 it started, so a stopped run leaves nothing running.
 
 **A stopped run says what it was doing.** The report is written as the run goes, at most twice a
-second, so a log followed from outside is never more than half a second behind. On `SIGTERM` or
-`SIGINT` the runner writes what it still holds, then `interrupted by SIGTERM after 12.3s` and an
-`in flight:` list — the file, the test and how long it had been running, or the project and
-`compiling` where the stop came during the build — kills the test processes, and exits non-zero
-(143 for `SIGTERM`, 130 for `SIGINT`) within a few milliseconds.
+second, so a log followed from outside is never more than half a second behind. On `SIGTERM`,
+`SIGINT` or `SIGHUP` the runner writes what it still holds, then `interrupted by SIGTERM after 12.3s`
+and an `in flight:` list — the file, the test and how long it had been running, or the project and
+`compiling` where the stop came during the build — kills the test processes, removes the run's
+[temporary files](#temporary-files), and exits non-zero (143 for `SIGTERM`, 130 for `SIGINT`, 129 for
+`SIGHUP`), in well under a second unless the tests left thousands of files, and in about two at most.
+
+**A test's `TMPDIR` is a directory of the run's own, removed when the run ends.** What a test makes with
+[`temp_dir` or `temp_file`](/library/fs/) and does not remove — because it failed, or trapped, or was
+stopped — goes then, so a suite leaves nothing in the system's temporary directory. A file you want to
+look at after the run is written somewhere else.
 
 **The exit status is 0 if and only if every test that ran passed.** A tree with no tests, and a
 filter that matched none of the tests present, both exit 0. Neither is a failure, and the report
@@ -2127,6 +2133,21 @@ Every command refuses `--std-lib` with the same message, before reading its own 
 ```
 sysl: error: --std-lib names a '.syslib', and a '.syslib' is this compiler's cache, which nobody names — to compile against another standard module, set SYSL_LIB to the root its source is in
 ```
+
+## Temporary files
+
+**Everything a run of `sysl` puts in the temporary directory is in one directory of its own**,
+`sysl-<user id>/s-…` under `$TMPDIR`, and so is whatever the clang and the linker it starts put there.
+It is removed when the run ends: finished, refused, or stopped by `SIGINT`, `SIGTERM` or `SIGHUP`. A
+stopped `build` or `run` ends the compiles it has out, removes the directory, and then ends as the signal
+would have ended it.
+
+**A run that was killed outright, or that crashed, cannot remove its own, and the next `sysl` command
+does.** Each run holds a lock on a file in its directory, which the system lets go of when the run ends
+however it ended, so a directory in use is never taken for one that was left behind. Runs may go on side
+by side.
+
+A program started by `sysl run` has the `TMPDIR` you had; what it leaves there is its own.
 
 ## Exit statuses
 

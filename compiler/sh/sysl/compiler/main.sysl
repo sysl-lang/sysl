@@ -2564,19 +2564,32 @@ end targets_command
 // Where `main` writes one line: a refusal about the command, and a mistake in the command line with
 // the usage under it, go to standard error, as the reference writes them, and everything else to
 // standard output.
+//
+// A run that is being stopped says nothing more: what it would say is what the stop did to it.
 private said_to_terminal(line: string)
+    if run_stopping() then parked()
+
     if line.starts_with(RefusalLead) || line.starts_with(OptionLead) then eprints(line + "\n")
     else prints(line + "\n")
 
 main(args: []string)
     // A `sysl test` builds in a child of its own (`test_child.sysl`), which leaves the stops to the
     // runner that started it.
-    if args.len > 1 && args[1] == "test"
-        if test_build_child().is_some()
-            hold_stops()
-        else
-            watch_for_stop()
-            build_tests_with(executable_path())
+    //
+    // Any other run has a scratch directory of its own, made here while there is one thread
+    // (`run_scratch.sysl`), and a watcher that takes it away if the run is stopped.
+    val testing = args.len > 1 && args[1] == "test"
+
+    if testing && test_build_child().is_some()
+        note_stops(testing)
+        share_scratch()
+        hold_stops()
+    elif makes_scratch(args)
+        note_stops(testing)
+        own_scratch()
+        watch_for_stop(testing)
+
+        if testing then build_tests_with(executable_path())
     end if
 
     val run: &sync CliRun = CliRun(as_ptr(args), args.len, Atomic(i32(Fine)))
@@ -2586,8 +2599,17 @@ main(args: []string)
 
     val code = int(run.code.load())
 
+    drop_scratch()
+
+    if run_stopping() then parked()
+
     if code != Fine then exit(code)
 end main
+
+// Whether a command line could need somewhere to put a file: every command but the ones that only answer
+// a question about sysl itself.
+private makes_scratch(args: []const string) -> bool =
+    args.len > 1 && args[1] != "targets" && asked_outright(args) == ""
 
 // What the thread the command line runs on is handed (`compiler_stack.sysl`): the arguments, as their
 // storage and their count -- a slice may not cross to another thread, a pointer may, and `main` waits
