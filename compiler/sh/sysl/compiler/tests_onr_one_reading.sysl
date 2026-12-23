@@ -1,0 +1,460 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{exists, make_dir_all, make_temp_dir, metadata, pending_name, read_text, remove_dir_all, remove_file, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A kept binary is of the text its key was made from** (`build_reads.sysl`). Every case edits a file
+// at one named moment of a build -- between the key and the compile, under clang, between the compile
+// and the link -- and asks what is kept. No case waits for anything: the edit is made between two calls,
+// or by the C compiler itself, a `--cc` script that edits the file as it is run and then runs clang.
+
+private onr_ready() -> bool = std_root().is_ok() && clang_available()
+
+private onr_dir() -> string = absolute_path(make_temp_dir("sysl-onr").unwrap())
+
+private onr_put(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap()).unwrap()
+    write_text(at, text).unwrap()
+end onr_put
+
+// A C compiler that copies `from` over `to` the first time its command line holds `word`, before clang
+// runs or after it.
+private onr_cc(dir: string, word: string, from: string, to: string, before: bool) -> string
+    val edit = s"case \"$$*\" in *$word*) if [ ! -e $dir/edited ]; then : > $dir/edited; cp $from $to; fi ;; esac\n"
+    val file = s"$dir/cc"
+
+    write_text(file, "#!/bin/sh\n" + (if before then edit else "") + "clang \"$@\"\nanswer=$?\n" +
+                     (if before then "" else edit) + "exit $answer\n").unwrap()
+    assert(capture("chmod", ["+x", file]).unwrap().status.ok(), "chmod failed")
+    file
+end onr_cc
+
+private onr_header(n: int) -> string = s"#define ONR_H $n\n"
+
+private onr_measured(name: string, more: string) -> string =
+    s"module $name\n@include(\"onr.h\")\n\nc const\n    H: int = \"ONR_H\"\n\nvalue() -> int = H\n$more"
+
+private onr_cli(args: []const string) -> (int, string)
+    var said = ""
+    val sink = &said
+    val code = run_cli(args, piece -> *sink = *sink + piece + "\n")
+
+    (code, said)
+end onr_cli
+
+private onr_drop(dirs: []const string)
+    use_run_cache_dir(None)
+    use_c_object_cache_dir(None)
+    end_build_reads()
+
+    for d in dirs
+        remove_dir_all(d).unwrap_or(())
+end onr_drop
+
+private onr_caches(dir: string)
+    use_run_cache_dir(Some(s"$dir/cache"))
+    use_c_object_cache_dir(Some(s"$dir/cache"))
+end onr_caches
+
+private onr_key(root: string) -> string = run_cache_key_for("run", root, None, "1", None).unwrap()
+
+private onr_ir(root: string) -> string = emit_llvm_text(root, None, "1", buf(), None, true, false, true) match
+    Ok(made) -> made.text
+    Err(f) -> failure_text(f)
+
+// --- the reported case ------------------------------------------------------------------------------
+
+@test("onr: a source edited after 'sysl test' compiled it and before it linked is not replayed as the new text")
+onr_edited_between_compile_and_link()
+    val sysl = env_var("SYSL").unwrap_or("")
+
+    if !onr_ready() || sysl == "" then return
+
+    val root = onr_dir()
+    val side = onr_dir()
+    val says = (n: int) -> onr_measured("onr", s"\n@test(\"says\")\nsays() = assert_eq($n, 1)\n")
+
+    onr_put(root, "sysl.hocon", "package { name = \"onr\", version = \"0.1.0\" }\n")
+    onr_put(root, "onr.sysl", says(1))
+    onr_put(side, "new", says(2))
+    onr_put(side, "include/onr.h", onr_header(7))
+
+    val cc = onr_cc(side, "sysl-cprobe", s"$side/new", s"$root/onr.sysl", true)
+    val line: []const string = ["test", root, "--cc", cc, "--include-path", s"$side/include"]
+    val first = capture(sysl, line, stderr = true).unwrap()
+    val second = capture(sysl, line, stderr = true).unwrap()
+
+    // The first run is of the text it read; the second is of the edited one, whose test fails.
+    assert(exists(s"$side/edited"), "the probe did not run")
+    assert(first.status.ok(), first.text + first.err.unwrap_or(""))
+    assert(!second.status.ok(), s"the edited suite was answered with the old one:\n${second.text}")
+
+    // Putting the text back finds the first build again, or builds it: it passes either way.
+    onr_put(root, "onr.sysl", says(1))
+    assert(capture(sysl, line, stderr = true).unwrap().status.ok(), "the first text put back")
+    onr_drop([root, side])
+end onr_edited_between_compile_and_link
+
+// --- between the key and the compile ----------------------------------------------------------------
+
+// The IR of a build whose tree `edit` changes after its key is made; the key made again afterwards
+// must be another where the disk is read again.
+private onr_seam(root: string, edit: () -> unit) -> string
+    begin_build_reads()
+
+    val key = onr_key(root)
+
+    edit()
+
+    val ir = onr_ir(root)
+
+    assert(moved_reason().is_none(), moved_reason().unwrap_or(""))
+    begin_build_reads()
+    assert(onr_key(root) != key, "the edit does not reach the key")
+    end_build_reads()
+    ir
+end onr_seam
+
+@test("onr: an edit between the key and the compile is of the next build -- a source, a file added, one removed")
+onr_source_after_key()
+    if !onr_ready() then return
+
+    val root = onr_dir()
+
+    onr_put(root, "sysl.hocon", "package { name = \"onr\", version = \"0.1.0\" }\n")
+    onr_put(root, "main.sysl", "import m.*\n\nprintln(said())\n")
+    onr_put(root, "m/m.sysl", "module m\n\nsaid() -> string = \"onr old text\"\n")
+
+    val edited = onr_seam(root, () -> onr_put(root, "m/m.sysl", "module m\n\nsaid() -> string = \"onr new text\"\n"))
+
+    assert(edited.contains("onr old text") && !edited.contains("onr new text"), "an edited source")
+
+    // A second definition of one name is refused, so a file taken in unkeyed could not compile.
+    val added = onr_seam(root, () -> onr_put(root, "m/n.sysl", "module m\n\nsaid() -> string = \"twice\"\n"))
+
+    assert(added.contains("onr new text"), "a file added")
+    remove_file(s"$root/m/n.sysl").unwrap()
+
+    val removed = onr_seam(root, () -> remove_file(s"$root/m/m.sysl").unwrap())
+
+    assert(removed.contains("onr new text"), "a file removed")
+    onr_drop([root])
+end onr_source_after_key
+
+@test("onr: an edit between the key and the compile is of the next build -- embed, embed_dir's bytes and its listing")
+onr_embed_after_key()
+    if !onr_ready() then return
+
+    val root = onr_dir()
+
+    onr_put(root, "sysl.hocon", "package { name = \"onr\", version = \"0.1.0\" }\n")
+    onr_put(root, "main.sysl", "val one = embed(\"one.txt\")\nval all = embed_dir(\"d\")\n\n" +
+                               "println(one.len)\n\nfor f in all\n    println(f.name, f.bytes.len)\n")
+    onr_put(root, "one.txt", "onr-one-old")
+    onr_put(root, "d/a.txt", "onr-a-old")
+
+    val one = onr_seam(root, () -> onr_put(root, "one.txt", "onr-one-new"))
+
+    assert(one.contains("onr-one-old") && !one.contains("onr-one-new"), "an embedded file")
+
+    val a = onr_seam(root, () -> onr_put(root, "d/a.txt", "onr-a-new"))
+
+    assert(a.contains("onr-a-old") && !a.contains("onr-a-new"), "a file of an embedded directory")
+
+    val listed = onr_seam(root, () -> onr_put(root, "d/b.txt", "onr-b-added"))
+
+    assert(!listed.contains("onr-b-added"), "a file added to an embedded directory")
+    onr_drop([root])
+end onr_embed_after_key
+
+@test("onr: an edit between the key and the compile is of the next build -- the manifest")
+onr_manifest_after_key()
+    val root = onr_dir()
+    val named = (n: string) -> s"package { name = \"$n\", version = \"0.1.0\" }\n"
+
+    onr_put(root, "sysl.hocon", named("before"))
+    begin_build_reads()
+
+    val part = manifest_config_part(root)
+
+    onr_put(root, "sysl.hocon", named("after"))
+    assert_eq(manifest_at(root).unwrap().name, "before")
+    assert_eq(manifest_config_part(root), part)
+    end_build_reads()
+    assert_eq(manifest_at(root).unwrap().name, "after")
+
+    // One that was not there when it was asked for, and is now, is another tree.
+    remove_file(s"$root/sysl.hocon").unwrap()
+    begin_build_reads()
+    assert_eq(manifest_at(root).unwrap().name, "")
+    onr_put(root, "sysl.hocon", named("late"))
+    _ = manifest_at(root)
+    assert(moved_reason().is_some(), "a manifest that appeared")
+    onr_drop([root])
+end onr_manifest_after_key
+
+// --- under clang ------------------------------------------------------------------------------------
+
+@test("onr: a header edited while clang compiles a C file, before or after it is read, keeps no object")
+onr_header_under_clang()
+    if !onr_ready() then return
+
+    for before in [true, false]
+        val dir = onr_dir()
+
+        onr_caches(dir)
+        onr_put(dir, "onr.h", onr_header(1))
+        onr_put(dir, "new", onr_header(2))
+        onr_put(dir, "c.c", "#include \"onr.h\"\nint onr(void) { return ONR_H; }\n")
+
+        val cc = onr_cc(dir, "c.c", s"$dir/new", s"$dir/onr.h", before)
+        var args: Buf[string] = buf()
+
+        args.push("-c")
+        clear_c_object_counts()
+
+        for _ in 0..<3
+            begin_build_reads()
+            clear_files_read()
+            cached_c_compile(cc, s"$dir/c.c", s"$dir/c.o", args).unwrap()
+
+        // The first is not kept, the second is, and the third is the second's.
+        assert_eq(c_object_counts(), (1, 2))
+        onr_drop([dir])
+end onr_header_under_clang
+
+@test("onr: a program built while its header was edited is run and not kept, a --lib root's header alike")
+onr_program_moved_under_probe()
+    if !onr_ready() then return
+
+    for rooted in [false, true]
+        val dir = onr_dir()
+        val root = s"$dir/app"
+
+        onr_caches(dir)
+        onr_put(root, "sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n")
+        onr_put(root, "main.sysl", "import cm\n\nexit(cm.value())\n")
+        onr_put(if rooted then s"$dir/lib" else root, "cm/cm.sysl", onr_measured("cm", ""))
+        onr_put(dir, "include/onr.h", onr_header(4))
+        onr_put(dir, "new", onr_header(5))
+
+        val cc = onr_cc(dir, "sysl-cprobe", s"$dir/new", s"$dir/include/onr.h", false)
+        var line: Buf[string] = buf()
+
+        for item in ["sysl", "run", root, "--cc", cc, "--include-path", s"$dir/include"]
+            line.push(item)
+
+        if rooted
+            line.push("--lib")
+            line.push(s"$dir/lib")
+
+        clear_run_cache_counts()
+
+        val first = onr_cli(line.view())
+
+        assert_eq(first.0, 4)
+        assert_eq(onr_cli(line.view()).0, 5)
+        assert_eq(run_cache_counts().0, 0)
+
+        // An unmoved build is kept and found.
+        assert_eq(onr_cli(line.view()).0, 5)
+        assert_eq(run_cache_counts().0, 1)
+
+        // The old header put back is not answered with either.
+        onr_put(dir, "include/onr.h", onr_header(4))
+        assert_eq(onr_cli(line.view()).0, 4)
+        onr_drop([dir])
+    end for
+end onr_program_moved_under_probe
+
+@test("onr: a header edited between its probe and the link is keyed as the probe read it")
+onr_header_after_probe()
+    val dir = onr_dir()
+
+    onr_caches(dir)
+    onr_put(dir, "onr.h", onr_header(1))
+
+    var files: Buf[string] = buf()
+
+    files.push(s"$dir/onr.h")
+    clear_files_read()
+    note_digests(files, files_digests(files).unwrap())
+    onr_put(dir, "onr.h", onr_header(2))
+
+    val exe = onr_kept("k", "one")
+
+    assert(run_cache_hit("k").is_none(), "the edited header answered with the old program")
+    onr_put(dir, "onr.h", onr_header(1))
+    assert_eq(run_cache_hit("k").unwrap(), exe)
+    clear_files_read()
+    onr_drop([dir])
+end onr_header_after_probe
+
+@test("onr: a library's C edited while its artifact is compiled is refused, and nothing is kept")
+onr_library_moved()
+    if !onr_ready() then return
+
+    val dir = onr_dir()
+    val lib = s"$dir/geo"
+
+    onr_caches(dir)
+    onr_put(lib, "sysl.hocon", "package { name = \"geo\", version = \"0.1.0\" }\n")
+    onr_put(lib, "geo/geo.sysl", "module geo\n\ntwice(n: int) -> int = n * 2\n")
+    onr_put(lib, "geo/shim.c", "int onr_shim(void) { return 1; }\n")
+    onr_put(dir, "new", "int onr_shim(void) { return 2; }\n")
+
+    val cc = onr_cc(dir, "shim.c", s"$dir/new", s"$lib/geo/shim.c", true)
+    val first = onr_cli(["sysl", "build-lib", lib, "--cc", cc])
+
+    assert(exists(s"$dir/edited"), first.1)
+    assert(first.0 != 0 && first.1.contains("changed while the library was being compiled"), first.1)
+
+    val second = onr_cli(["sysl", "build-lib", lib, "--cc", cc])
+
+    assert_eq(second.0, 0)
+    onr_drop([dir])
+end onr_library_moved
+
+// --- a file a tool reads for itself -----------------------------------------------------------------
+
+@test("onr: a profile or an .incbin rewritten during the build moves it, under its old modification time too")
+onr_held_file()
+    val dir = onr_dir()
+
+    onr_put(dir, "p", "one")
+    onr_put(dir, "stamp", "")
+    capture("touch", ["-r", s"$dir/p", s"$dir/stamp"]).unwrap()
+    begin_build_reads()
+    held_on_disk(s"$dir/p")
+    _ = build_bytes(s"$dir/p")
+    assert_eq(build_moves(), 0)
+    onr_put(dir, "p", "two")
+    capture("touch", ["-r", s"$dir/stamp", s"$dir/p"]).unwrap()
+    assert_eq(build_moves(), 1)
+    onr_caches(dir)
+
+    val pending = pending_name(run_cache_reserve("k").unwrap())
+
+    write_text(pending, "binary").unwrap()
+    assert_eq(settle_run_entry(pending, run_cache_reserve("k").unwrap()).unwrap(), pending)
+    assert(run_cache_hit("k").is_none(), "a build that moved was kept")
+    onr_drop([dir])
+end onr_held_file
+
+// --- the hand-over ----------------------------------------------------------------------------------
+
+// What the linking process finds where `edit` came between it and the compiling one: whether it moved.
+private onr_handed(dir: string, edit: () -> unit) -> bool
+    val look = () ->
+        _ = build_bytes(s"$dir/a")
+        _ = build_bytes(s"$dir/none")
+        _ = build_names(s"$dir/d")
+
+    onr_put(dir, "a", "one")
+    onr_put(dir, "d/x", "")
+    onr_put(dir, "h", "held")
+    remove_file(s"$dir/none").unwrap_or(())
+    remove_file(s"$dir/d/y").unwrap_or(())
+    begin_build_reads()
+    held_on_disk(s"$dir/h")
+    look()
+
+    val handed = reads_handed()
+
+    edit()
+    begin_build_reads()
+    take_reads(handed)
+    look()
+
+    val moved = moved_reason().is_some()
+
+    end_build_reads()
+    moved
+end onr_handed
+
+@test("onr: the link holds what it reads to what the compile read: bytes, a listing, an absence, a held file")
+onr_hand_over()
+    val dir = onr_dir()
+
+    assert(!onr_handed(dir, () -> ()), "nothing was edited")
+    assert(onr_handed(dir, () -> onr_put(dir, "a", "two")), "bytes")
+    assert(onr_handed(dir, () -> onr_put(dir, "d/y", "")), "a listing")
+    assert(onr_handed(dir, () -> onr_put(dir, "none", "")), "an absence")
+    assert(onr_handed(dir, () -> onr_put(dir, "h", "other")), "a held file")
+
+    // A compile that had moved is a link that has.
+    begin_build_reads()
+    build_moved("said so")
+
+    val handed = reads_handed()
+
+    begin_build_reads()
+    take_reads(handed)
+    assert_eq(moved_reason().unwrap(), "said so")
+    onr_drop([dir])
+end onr_hand_over
+
+// --- what was already right -------------------------------------------------------------------------
+
+@test("onr: other content under the same modification time is another key")
+onr_same_time()
+    if !onr_ready() then return
+
+    val root = onr_dir()
+
+    onr_put(root, "main.sysl", "exit(1)\n")
+    capture("touch", ["-r", s"$root/main.sysl", s"$root/stamp"]).unwrap()
+
+    val was = metadata(s"$root/main.sysl").unwrap().modified.us
+    val key = onr_key(root)
+
+    onr_put(root, "main.sysl", "exit(2)\n")
+    capture("touch", ["-t", "202001010000", s"$root/main.sysl"]).unwrap()
+    capture("touch", ["-r", s"$root/stamp", s"$root/main.sysl"]).unwrap()
+    assert_eq(metadata(s"$root/main.sysl").unwrap().modified.us, was)
+    assert(onr_key(root) != key, "keyed by the time and not by the bytes")
+    onr_drop([root])
+end onr_same_time
+
+// A program holding `text` kept under `key` as a build keeps one.
+private onr_kept(key: string, text: string) -> string
+    val slot = run_cache_reserve(key).unwrap()
+    val pending = pending_name(slot)
+
+    write_text(pending, text).unwrap()
+    assert(capture("chmod", ["+x", pending]).unwrap().status.ok(), "chmod failed")
+    settle_run_entry(pending, slot).unwrap()
+end onr_kept
+
+@test("onr: a build stopped before its seal or its test list, and one written over by another, are misses")
+onr_stopped_between_writes()
+    val dir = onr_dir()
+
+    onr_caches(dir)
+    clear_files_read()
+
+    // Published, sealed, and stopped before the list of tests.
+    val exe = onr_kept("k", "one")
+
+    assert_eq(run_cache_hit("k").unwrap(), exe)
+    assert(cached_test_build(Some("k")).is_none(), "a suite with no list of its tests")
+    write_test_list_at(exe, buf())
+    assert(cached_test_build(Some("k")).is_some(), "a whole entry")
+
+    // Another process's program put over it, its seal not yet written.
+    write_text(exe, "two").unwrap()
+    assert(run_cache_hit("k").is_none(), "a program its seal does not describe")
+
+    // Published and stopped before the seal.
+    onr_kept("k", "one")
+    remove_file(s"$exe$SealSuffix").unwrap()
+    assert(run_cache_hit("k").is_none(), "a program with no seal")
+    assert_eq(read_text(exe).unwrap(), "one")
+    onr_drop([dir])
+end onr_stopped_between_writes
