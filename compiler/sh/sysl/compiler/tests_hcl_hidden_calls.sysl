@@ -9,15 +9,7 @@ module sh.sysl.compiler
 // failure, nothing); how a value is let go of (scope, temporary, assignment, container, closure,
 // parameter, loop); the object (on the heap, a `@unique` value). Each has a control that builds.
 
-private hcl_abandons() -> string = raw"""
-    @abandons
-    leave(code: int) -> never
-        loop
-            ()
-
-    check(n: int)
-        if n == 0 then leave(1)
-
+private hcl_kit() -> string = raw"""
     passes(n: int) -> bool
         check(n)
         true
@@ -56,7 +48,22 @@ private hcl_abandons() -> string = raw"""
 
     """
 
+private hcl_leaves() -> string = raw"""
+    module kit
+
+    @abandons
+    leave(code: int) -> never
+        loop
+            ()
+
+    check(n: int)
+        if n == 0 then leave(1)
+
+    """
+
 private hcl_switches() -> string = raw"""
+    module kit
+
     import sysl.fiber.{Context, switch}
 
     struct Pair
@@ -68,52 +75,19 @@ private hcl_switches() -> string = raw"""
     check(n: int)
         if n == 0 then switch(&pair.away, &pair.home)
 
-    passes(n: int) -> bool
-        check(n)
-        true
-
-    struct Scope
-        n: int
-
-    impl Drop for Scope
-        drop(self) = check(self.n)
-
-    @unique
-    struct Guard
-        n: int
-
-    impl Drop for Guard
-        drop(self) = check(self.n)
-
-    struct Calm
-        n: int
-
-    impl Drop for Calm
-        drop(self) = println(self.n)
-
-    type Checked = int where passes(value)
-
-    struct Node
-        size: u32
-
-    var disk: [4]u8 = [1, 0, 0, 0]
-
-    bytes(n: int) -> []const u8
-        check(n)
-        disk[..]
-
-    text(n: int) -> string = n.to_string() + "x"
-
     """
 
-private val hcl_import: string ="import sysl.buf.{Buf, buf}\n\n"
+// What a build says of `body`, beside a module `kit` whose `check` may abandon (`hcl_leaves`) or switch
+// (`hcl_switches`). The kit is a module of its own, so its storage is no local of the entry file's.
+private hcl_said(head: string, body: string) -> string =
+    xvr_ir_unpruned([("main.sysl", "import kit.*\nimport sysl.buf.{Buf, buf}\n\n" + body), ("kit/kit.sysl", head + hcl_kit())])
 
 // Both checks refuse `body`, and each says `said`.
 private hcl_refused(body: string, said: string)
     if xvr_no_library() then return
 
-    val left = xvr_ir_unpruned([("main.sysl", hcl_import + hcl_abandons() + body)])
-    val switched = xvr_ir_unpruned([("main.sysl", hcl_import + hcl_switches() + body)])
+    val left = hcl_said(hcl_leaves(), body)
+    val switched = hcl_said(hcl_switches(), body)
 
     assert(left.contains("abandons every frame below it") && left.contains(said), "abandon: " + left[0..<left.len.min(400)])
     assert(switched.contains("can reach 'sysl.fiber.switch'") && switched.contains(said), "switch: " + switched[0..<switched.len.min(400)])
@@ -122,8 +96,8 @@ end hcl_refused
 private hcl_accepted(body: string)
     if xvr_no_library() then return
 
-    val left = xvr_ir_unpruned([("main.sysl", hcl_import + hcl_abandons() + body)])
-    val switched = xvr_ir_unpruned([("main.sysl", hcl_import + hcl_switches() + body)])
+    val left = hcl_said(hcl_leaves(), body)
+    val switched = hcl_said(hcl_switches(), body)
 
     assert(!left.contains("error:"), "abandon: " + left[0..<left.len.min(400)])
     assert(!switched.contains("error:"), "switch: " + switched[0..<switched.len.min(400)])
@@ -136,7 +110,7 @@ hcl_control()
 
 @test("a heap object's destructor is refused wherever the object is let go of, whatever else is held")
 hcl_heap_destructor()
-    val said = "'Scope.drop'"
+    val said = "Scope.drop'"
 
     hcl_refused("run(n: int)\n    val s: &Scope = Scope(n)\n\n    println(s.n)\n", said)
     hcl_refused("run(n: int) -> int = Scope(n).n\n", said)
@@ -147,10 +121,10 @@ end hcl_heap_destructor
 
 @test("a destructor reached through a container, a generic function and a closure is refused")
 hcl_destructor_behind()
-    hcl_refused("run(n: int)\n    val b: Buf[&Scope] = buf()\n\n    b.push(Scope(n))\n", "'Scope.drop'")
+    hcl_refused("run(n: int)\n    val b: Buf[&Scope] = buf()\n\n    b.push(Scope(n))\n", "Scope.drop'")
     hcl_refused("run(b: Buf[&Scope]) = b.clear()\n", "lets go of a value whose destructor")
-    hcl_refused("gone[T](x: T)\n    val y = x\n\n    println(1)\n\nrun(n: int) = gone[&Scope](Scope(n))\n", "'Scope.drop'")
-    hcl_refused("run(n: int)\n    val c: &Scope = Scope(n)\n    val f: &Fn() -> int = () -> c.n\n\n    println(f())\n", "'Scope.drop'")
+    hcl_refused("gone[T](x: T)\n    val y = x\n\n    println(1)\n\nrun(n: int) = gone[&Scope](Scope(n))\n", "Scope.drop'")
+    hcl_refused("run(n: int)\n    val c: &Scope = Scope(n)\n    val f: &Fn() -> int = () -> c.n\n\n    println(f())\n", "Scope.drop'")
 end hcl_destructor_behind
 
 @test("a destructor that reaches neither is let go of anywhere, and one that does is made and handed out")
@@ -204,10 +178,11 @@ hcl_defer_controls()
 hcl_rebound()
     if xvr_no_library() then return
 
-    val head = hcl_import + hcl_switches()
-    val last = xvr_ir_unpruned([("main.sysl", head + "run(n: int) -> int\n    var s = \"none\"\n\n    if n > 0\n        s = text(n)\n        check(n)\n        println(s)\n        1\n    else 0\n")])
-    val kept = xvr_ir_unpruned([("main.sysl", head + "run(n: int) -> int\n    var s = \"none\"\n\n    if n > 0\n        s = \"some\"\n        check(n)\n        println(s)\n        1\n    else 0\n")])
+    val last = hcl_said(hcl_switches(), "run(n: int) -> int\n    var s = \"none\"\n\n    if n > 0\n        s = text(n)\n        check(n)\n        println(s)\n        1\n    else 0\n")
+    val step = hcl_said(hcl_switches(), "run(n: int)\n    for var s = \"none\"; s.bytes.len < 9; s = text(n)\n        check(n)\n")
+    val kept = hcl_said(hcl_switches(), "run(n: int) -> int\n    var s = \"none\"\n\n    if n > 0\n        s = \"some\"\n        check(n)\n        println(s)\n        1\n    else 0\n")
 
+    assert(step.contains("holds 's'"), step[0..<step.len.min(400)])
     assert(last.contains("holds 's'"), last[0..<last.len.min(400)])
     assert(!kept.contains("error:"), kept[0..<kept.len.min(400)])
 end hcl_rebound
