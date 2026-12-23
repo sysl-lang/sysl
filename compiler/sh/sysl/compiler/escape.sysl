@@ -1257,7 +1257,7 @@ private let_go(w: &EscapeWalk, at: TExpr, v: EView, how: string)
             s"storage is not this body's to move — ${v.why}. " +
             "Declare it as a '[]T', which makes a buffer of its own and owns it, or as a '&[N]T' " +
             "where the length is fixed"))
-end gets_out
+end let_go
 
 // The paths of its parameter `i` a callee lets out: its summary's, and the whole value where no body
 // answers.
@@ -2147,11 +2147,11 @@ private struct_value_named(r: TExpr) -> string = *r.kind match
 private container_bytes(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, call: TExpr) -> EView =
     *call.kind match
         TCall(name, args, _, _) ->
-            if args.is_empty() || !element_member(name) || !answers_own_bytes(p, keeps, name, 0)
+            if args.is_empty() || !element_member(name) || !answers_own_bytes(p, keeps, name)
                 return no_view()
 
             *args[0].kind match
-                TAddrOf(place, _) -> container_storage(w, place)
+                TAddrOf(place, _) -> container_storage(p, keeps, w, place)
                 _ ->
                     if is_raw_pointer(texpr_type(args[0])) then no_view()
                     else unnamed_view(own_bytes_why("a container this body reached"))
@@ -2163,15 +2163,60 @@ private element_member(name: string) -> bool =
 
 // Whether the storage a container lives in is the frame's: module storage is not, and neither is a
 // container reached through a raw pointer. A `ref` names the place it was bound to.
-private container_storage(w: &EscapeWalk, place: TExpr) -> EView
+//
+// **A container that is an element of another** (`grid[0][1][..]`) is where that one keeps its elements:
+// in its own bytes, or in storage a count keeps, which a view that owns nothing does not hold on to.
+private container_storage(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, place: TExpr) -> EView
+    outer_element(place) match
+        Some(call) ->
+            val outer = container_bytes(p, keeps, w, call)
+
+            if outer.non_empty() then return outer
+
+            if keeps_elements_counted(call) then return unnamed_view(own_bytes_why("a container this body reached"))
+        None -> ()
+
     if in_module_storage(place) || through_raw_pointer(place) then return no_view()
 
     *place.kind match
         TLoad(name, _) -> ref_place(w, name) match
-            Some(bound) -> container_storage(w, bound)
+            Some(bound) -> container_storage(p, keeps, w, bound)
             None -> unnamed_view(own_bytes_why(s"'${shown_block_local(name)}'"))
         _ -> unnamed_view(own_bytes_why("a container this body reached"))
 end container_storage
+
+// The element member's call a place is reached through, by fields and fixed arrays' subscripts alone.
+private outer_element(place: TExpr) -> Option[TExpr] = *place.kind match
+    TField(r, _, _) -> outer_element(r)
+    TIndex(r, _, _) -> if is_array(texpr_type(r)) then outer_element(r) else None
+    TDeref(operand, _) -> *operand.kind match
+        TCall(name, _, _, _) -> if element_member(name) then Some(operand) else None
+        _ -> None
+    _ -> None
+
+// Whether the container an element member is called on holds a count, as a `Buf` does: one that holds
+// numbers and raw pointers alone keeps its elements in static storage or where the pointer says.
+private keeps_elements_counted(call: TExpr) -> bool = *call.kind match
+    TCall(_, args, _, _) -> !args.is_empty() && holds_count(container_type(texpr_type(args[0])))
+    _ -> true
+
+private container_type(t: Type) -> Type = t match
+    Ptr(inner, _, _) -> *inner
+    _ -> t
+
+private holds_count(t: Type) -> bool = t match
+    Ref(_, _, _) | Weak(_) | Slice(_, _) | Trait(_, _, _) -> true
+    Array(_, elem, _) -> holds_count(*elem)
+    Constrained(d) -> holds_count(d.base)
+    Volatile(inner) -> holds_count(*inner)
+    Struct(d) -> any_field(d.fields, holds_count)
+    Results(d) -> any_field(d.fields, holds_count)
+    Enum(d) ->
+        for v in d.variants
+            if any_field(v.fields, holds_count) then return true
+
+        false
+    _ -> false
 
 private own_bytes_why(what: string) -> string =
     s"it is an element of $what, a container whose elements are its own bytes, so a view of part of " +
@@ -2187,50 +2232,22 @@ private is_raw_pointer(t: Type) -> bool = t match
     Ptr(_, _, _) -> true
     _ -> false
 
-// Whether an element member's answer is an address in, or a view of, its receiver's own bytes: read
-// from its body's last expression, through a forwarding to another element member of a part of the
-// receiver. A body that is not here (a library compiled already) answers no.
-//
-// A chain of forwardings longer than the walk follows answers yes, which costs a refusal and never a
-// view of storage that is gone.
-private answers_own_bytes(p: TProgram, keeps: &KeptParams, name: string, depth: int) -> bool
-    if depth > 8 then return true
+// Whether an element member's answer may be an address in, or a view of, its receiver's own bytes. The
+// receiver is handed by address, and an address or a view inside what it points at is made of the
+// receiver itself, where one read out of a field -- a buffer's, a pointer's -- is made of what the
+// receiver holds. **The field-path summary tells the two apart** (`fpa_answers_in_place`) over the whole
+// body: every branch, local, early `return` and call on the way. A receiver taken by value is a copy,
+// whose own bytes no member can answer.
+private answers_own_bytes(p: TProgram, keeps: &KeptParams, name: string) -> bool =
+    keeps.index.get(name) match
+        Some(id) ->
+            val params = p.funcs[id].params
 
-    val f = keeps.index.get(name) match
-        Some(id) -> p.funcs[id]
-        None -> return false
+            !params.is_empty() && is_address(params[0].1) && fpa_answers_in_place(keeps.fx, name, 0)
+        None -> true
 
-    if f.params.is_empty() then return false
-
-    f.body.result match
-        Some(last) -> self_answer(p, keeps, f.params[0].0, last, depth)
-        None -> false
-end answers_own_bytes
-
-private self_answer(p: TProgram, keeps: &KeptParams, me: string, e: TExpr, depth: int) -> bool =
-    *e.kind match
-        TAddrOf(place, _) -> in_self(me, place)
-        TSlice(base, _, _, _, _) ->
-            if is_array(texpr_type(base)) then in_self(me, base) else self_answer(p, keeps, me, base, depth)
-        TCall(name, args, _, _) ->
-            !args.is_empty() && element_member(name) && passes_self(me, args[0]) &&
-                answers_own_bytes(p, keeps, name, depth + 1)
-        _ -> false
-
-// Whether a place is part of the receiver's own bytes: reached from it by fields and fixed arrays'
-// subscripts alone.
-private in_self(me: string, place: TExpr) -> bool = *place.kind match
-    TLoad(name, _) -> name == me
-    TDeref(operand, _) -> *operand.kind match
-        TLoad(name, _) -> name == me
-        _ -> false
-    TField(r, _, _) -> in_self(me, r)
-    TIndex(r, _, _) -> is_array(texpr_type(r)) && in_self(me, r)
-    _ -> false
-
-private passes_self(me: string, arg: TExpr) -> bool = *arg.kind match
-    TLoad(name, _) -> name == me
-    TAddrOf(place, _) -> in_self(me, place)
+private is_address(t: Type) -> bool = t match
+    Ptr(_, _, _) | Ref(_, _, _) -> true
     _ -> false
 
 // Whether a place is rooted at module storage through fields and elements alone. A step through a
