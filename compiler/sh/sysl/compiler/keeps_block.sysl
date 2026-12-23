@@ -366,14 +366,17 @@ private block_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
         TRefDecl(n, _, place) -> bt.refs.push((n, place))
         _ -> ()))
 
-    val walk = TWalk(false, e -> block_expr_event(bt, e), w -> block_store(bt, w.place, w.value),
+    val base = TWalk(false, e -> block_expr_event(bt, e), w -> block_store(bt, w.place, w.value),
                      s -> s match
                          TVarDecl(n, ty, init, _) -> if may_hold_pointer(cx, ty) then kept_in(bt, n, init, "")
                          _ -> ())
+    val walk = with_effects(cx.drops, true, base)
 
     while bt.changed
         bt.changed = false
         walk_block_stmts(f.body, walk)
+        walk_failure_binders(f, base.on_stmt)
+    end while
 
     bt.checking = true
     walk_block_stmts(f.body, walk)
@@ -663,6 +666,14 @@ private roots_of(bt: &BlockTrack, e: TExpr, out: *Buf[string])
         TIndex(r, _, ty) ->
             if may_hold_pointer(bt.cx, ty) && (bt.probe || is_array_type(texpr_type(r))) then roots_of(bt, r, out)
         TDeref(r, ty) -> if bt.probe && may_hold_pointer(bt.cx, ty) then roots_of(bt, r, out)
+
+        // What is taken out of a slot, or answered by an atomic, is what the storage holds.
+        TSlots(_, args, _, ty) -> if bt.probe && may_hold_pointer(bt.cx, ty) then roots_of_all(bt, args, out)
+        TAtomic(_, addr, ops, _, _, ty) ->
+            if !bt.probe || !may_hold_pointer(bt.cx, ty) then return
+
+            roots_of(bt, addr, out)
+            roots_of_all(bt, ops, out)
         TCallPtr(_, args, _, ty) -> if bt.probe && may_hold_pointer(bt.cx, ty) then roots_of_all(bt, args, out)
 
         // A sequence is typed `unit` whatever its last yields.

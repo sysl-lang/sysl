@@ -176,6 +176,9 @@ struct KeepsCx
     drawn: int
     by_rounds: bool
 
+    // The destructor of each type that has one, by the type's `mangle` (`with_effects`).
+    drops: Map[string, string]
+
     find(self, name: string) -> Option[TFunc] = self.index.get(name) match
         Some(i) -> Some(self.funcs[i])
         None -> None
@@ -214,7 +217,8 @@ settled_keeps(a: &Analysis, funcs: Buf[TFunc], vtables: Buf[TVtable]) -> &KeepsC
                                map(), map(), map(), map(), map(), map(), vtables,
                                map(), buf(), map(), map(), map(), map(), buf(), false, map(), false, map(),
                                0, false, buf(), map(), map(), map(), map(), map(),
-                               if a.closed then tables_by_trait(vtables) else map(), 0, false)
+                               if a.closed then tables_by_trait(vtables) else map(), 0, false,
+                               destructors_by_type(a))
 
     // Every method an `impl` of a trait brought, by the function it was lowered to, and every slot of
     // every table -- an instance of a generic one among them.
@@ -1546,15 +1550,18 @@ pointer_reads(cx: &KeepsCx, callee: TExpr, j: usize, steps: int, path: string) -
 
 // **Whether something can be read through a value of this type**: a pointer to storage with a layout,
 // a view, or an aggregate holding one in place. A box (`&T`) is not one here -- what is read out of a
-// box is the box's own, and every walk follows it already (`carries`).
+// box is the box's own, and every walk follows it already (`carries`). A type nested deeper than this
+// looks may be read through.
 read_through(t: Type, depth: int) -> bool
-    if depth > 6 then return false
+    if depth > 6 then return true
 
     t match
         Ptr(inner, _, _) -> !is_opaque_struct(*inner)
         Slice(_, _) -> true
         Volatile(inner) -> read_through(*inner, depth + 1)
         Array(_, elem, _) -> read_through(*elem, depth + 1)
+        Results(d) -> read_through(Struct(d), depth)
+        Constrained(d) -> read_through(d.base, depth)
         Struct(d) ->
             if is_closure_literal(t) then return false
 
@@ -2606,7 +2613,8 @@ end walk_vessel
 private walk_writes(cx: &KeepsCx, f: TFunc, i: usize) -> KeptWhy
     val w: &Writes = Writes(cx, origins_of(cx, f), s"p$i:", None)
 
-    walk_block_stmts(f.body, expr_walk(false, e -> if w.at.is_none() then write_through(w, e)))
+    walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> if w.at.is_none() then write_through(w, e),
+        x -> if w.at.is_none() then writes_place(w, x.place, x.value, x.value.span), s -> ())))
 
     if w.at.is_none() then not_kept() else KeptWhy(true, "it may write through it", w.at.unwrap(), buf())
 end walk_writes
@@ -2620,14 +2628,7 @@ end Writes
 
 private write_through(w: &Writes, e: TExpr)
     *e.kind match
-        TStore(place, v, _, _) ->
-            val ty = texpr_type(v)
-
-            if !may_hold_pointer(w.cx, ty) && !is_integer_type(ty) then return
-
-            val loc = place_loc(w.org, place)
-
-            if loc == "" || loc.starts_with(w.prefix) || loc.starts_with("d:") then w.at = Some(e.span)
+        TStore(place, v, _, _) -> writes_place(w, place, v, e.span)
         TCall(name, args, _, _) ->
             for k in 0..<args.len()
                 if handed_on(w, args[k]) && writes_of(w.cx, name, k)
@@ -2642,6 +2643,16 @@ private write_through(w: &Writes, e: TExpr)
                 if handed_on(w, arg) then w.at = Some(e.span)
         _ -> ()
 end write_through
+
+private writes_place(w: &Writes, place: TExpr, v: TExpr, at: Span)
+    val ty = texpr_type(v)
+
+    if !may_hold_pointer(w.cx, ty) && !is_integer_type(ty) then return
+
+    val loc = place_loc(w.org, place)
+
+    if loc == "" || loc.starts_with(w.prefix) || loc.starts_with("d:") then w.at = Some(at)
+end writes_place
 
 // Whether an argument may be the parameter's pointer, or one nobody can tell from it.
 private handed_on(w: &Writes, arg: TExpr) -> bool
@@ -2769,17 +2780,19 @@ private track_stmt_events(t: &Track, s: TStmt) -> Buf[FlowEv]
     note_made(t, v -> walk_stmt(s, v))
 
     s match
-        TWriteStmt(w) -> clear_store(t, evs, w.place, w.value)
+        // A compound write leaves what its place held in what it stores (`whole_write`).
+        TWriteStmt(w) -> clear_store(t, evs, w.place, whole_write(w).value)
         TMultiAssign(writes) ->
             for item in writes
-                clear_store(t, evs, item.place, item.value)
+                clear_store(t, evs, item.place, whole_write(item).value)
         TExprStmt(e) -> top_clears(t, evs, e)
         TVarDecl(n, _, init, _) ->
             top_clears(t, evs, init)
             copy_overwrite(t, evs, n, init)
         _ -> ()
 
-    walk_stmt(s, TWalk(false, e -> kept_at(t, evs, e), w -> stored(t, evs, w.place, w.value), x -> ()))
+    walk_stmt(s, with_effects(t.cx.drops, false, TWalk(false, e -> kept_at(t, evs, e),
+                                                       w -> stored(t, evs, w.place, w.value), x -> ())))
     t.hs.at = ""
     evs.items
 end track_stmt_events
@@ -2792,7 +2805,8 @@ private track_expr_events(t: &Track, e: TExpr) -> Buf[FlowEv]
     rebinds(t, v -> walk_texpr(e, v), evs)
     note_made(t, v -> walk_texpr(e, v))
     top_clears(t, evs, e)
-    walk_texpr(e, TWalk(false, x -> kept_at(t, evs, x), w -> stored(t, evs, w.place, w.value), s -> ()))
+    walk_texpr(e, with_effects(t.cx.drops, false, TWalk(false, x -> kept_at(t, evs, x),
+                                                        w -> stored(t, evs, w.place, w.value), s -> ())))
     t.hs.at = ""
     evs.items
 end track_expr_events
@@ -2805,14 +2819,16 @@ struct EvBuf
 // memory, a store one of its value's type, and a declaration binds its local afresh.
 private stmt_moves(cx: &KeepsCx, evs: &EvBuf, s: TStmt)
     stmt_decl_moves(cx, evs, s)
-    walk_stmt(s, TWalk(false, x -> expr_moves(cx, evs, x), w -> value_moves(cx, evs, texpr_type(w.value)),
-                       x -> stmt_decl_moves(cx, evs, x)))
+    walk_stmt(s, with_effects(cx.drops, false, TWalk(false, x -> expr_moves(cx, evs, x),
+                                                     w -> value_moves(cx, evs, texpr_type(w.value)),
+                                                     x -> stmt_decl_moves(cx, evs, x))))
 end stmt_moves
 
 private piece_moves(cx: &KeepsCx, evs: &EvBuf, e: TExpr)
     expr_moves(cx, evs, e)
-    walk_texpr(e, TWalk(false, x -> expr_moves(cx, evs, x), w -> value_moves(cx, evs, texpr_type(w.value)),
-                        x -> stmt_decl_moves(cx, evs, x)))
+    walk_texpr(e, with_effects(cx.drops, false, TWalk(false, x -> expr_moves(cx, evs, x),
+                                                      w -> value_moves(cx, evs, texpr_type(w.value)),
+                                                      x -> stmt_decl_moves(cx, evs, x))))
 end piece_moves
 
 private stmt_decl_moves(cx: &KeepsCx, evs: &EvBuf, s: TStmt)
@@ -3904,8 +3920,10 @@ private track_locals(t: &Track, body: TBlock)
     while t.changed
         t.changed = false
 
-        walk_block_stmts(body, TWalk(false, e -> bind_expr(t, e), w -> bind_store(t, w.place, w.value),
-                                     s -> bind_stmt(t, s)))
+        walk_block_stmts(body, with_effects(t.cx.drops, false, TWalk(false, e -> bind_expr(t, e),
+                                                                     w -> bind_store(t, w.place, w.value),
+                                                                     s -> bind_stmt(t, s))))
+        walk_failure_binders(t.func, s -> bind_stmt(t, s))
 end track_locals
 
 // **The locals whose copy a whole store may overwrite**: each one the body holds what is tracked in,
@@ -4003,7 +4021,8 @@ private rebinds(t: &Track, walk: &Fn(&TWalk) -> unit, evs: &EvBuf)
 
     t.noting = true
     t.noted = buf()
-    walk(TWalk(false, e -> bind_expr(t, e), w -> bind_store(t, w.place, w.value), s -> bind_stmt(t, s)))
+    walk(with_effects(t.cx.drops, false, TWalk(false, e -> bind_expr(t, e), w -> bind_store(t, w.place, w.value),
+                                               s -> bind_stmt(t, s))))
     t.noting = false
 
     var still: Buf[string] = buf()
@@ -4542,6 +4561,17 @@ may_hold_pointer(cx: &KeepsCx, t: Type) -> bool = t match
     Slice(elem, _) -> may_hold_pointer(cx, *elem)
     Struct(d) -> aggregate_holds(cx, t, if d.targs.is_empty() then d.base else type_show(t))
     Enum(d) -> aggregate_holds(cx, t, if d.targs.is_empty() then d.base else type_show(t))
+    Results(d) -> may_hold_pointer(cx, Struct(d))
+    Constrained(d) -> may_hold_pointer(cx, d.base)
+    Vector(_, elem, _) -> may_hold_pointer(cx, *elem)
+    _ -> !pointerless(t)
+
+// **The types no value of which holds a pointer, each by name**, so that a type listed neither here nor
+// where this is asked is one that may. A C function pointer names code; an abstract type is asked about
+// where it is instantiated, which is the body a program runs.
+private pointerless(t: Type) -> bool = t match
+    Integer(_, _, _, _) | Floating(_, _, _) | Fixed(_, _, _) | Char | Bool | Unit | VaList | Never | Unknown | Str |
+    CFn(_, _, _) | Abstract(_, _) | ConstArg(_, _, _, _) | Pack(_) | Descriptor(_, _, _) -> true
     _ -> false
 
 private aggregate_holds(cx: &KeepsCx, t: Type, key: string) -> bool
@@ -4574,7 +4604,10 @@ private holds_pointer_within(cx: &KeepsCx, t: Type, seen: *Buf[string]) -> bool 
         None -> (is_closure_literal(t) && !d.fields.is_empty()) ||
             (first_visit(t, seen) && fields_hold_pointer(cx, d.fields, seen))
     Enum(d) -> first_visit(t, seen) && variants_hold_pointer(cx, d.variants, seen)
-    _ -> false
+    Results(d) -> holds_pointer_within(cx, Struct(d), seen)
+    Constrained(d) -> holds_pointer_within(cx, d.base, seen)
+    Vector(_, elem, _) -> holds_pointer_within(cx, *elem, seen)
+    _ -> !pointerless(t)
 
 // **Whether an object of the trait type `tr` may hold a raw pointer, in a build that sees every
 // table**: an object holds what the value it was made from holds, and every such value's type has a
@@ -4839,11 +4872,13 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
         _ -> ()))
 
     if !probe
-        walk_block_stmts(f.body, TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value),
-                                       s -> s match
+        val points = TWalk(false, e -> note_point_expr(ft, e), w -> note_point_store(ft, w.place, w.value), s -> s match
             TVarDecl(n, ty, init, _) ->
                 if may_hold_pointer(cx, ty) then ft.binds.push((n, init, false)) else ft.flat.push(n)
-            _ -> ()))
+            _ -> ())
+
+        walk_block_stmts(f.body, with_effects(cx.drops, true, points))
+        walk_failure_binders(f, points.on_stmt)
 
         for p in f.params
             if !may_hold_pointer(cx, p.1) then ft.flat.push(p.0)
@@ -4854,9 +4889,10 @@ private frame_walk(cx: &KeepsCx, faults: &KeepFaults, f: TFunc, probe: bool) -> 
     while ft.changed
         ft.changed = false
 
-        walk_block_stmts(f.body, TWalk(false, e -> frame_bind_expr(ft, e),
-                                       w -> frame_bind_store(ft, w.place, w.value),
-                                       s -> frame_bind_stmt(ft, s)))
+        walk_block_stmts(f.body, with_effects(cx.drops, true, TWalk(false, e -> frame_bind_expr(ft, e),
+                                                                    w -> frame_bind_store(ft, w.place, w.value),
+                                                                    s -> frame_bind_stmt(ft, s))))
+        walk_failure_binders(f, s -> frame_bind_stmt(ft, s))
 
     // What is handed somewhere that a clear may yet take back is refused only if it is still there
     // at a way out.
@@ -5185,16 +5221,16 @@ private frame_stmt_events(ft: &FrameTrack, s: TStmt) -> Buf[FlowEv]
     ft.hs.at = stmt_handle(ft.hs, s)
 
     s match
-        TWriteStmt(w) -> frame_clear_store(ft, evs, w.place, w.value)
+        TWriteStmt(w) -> frame_clear_store(ft, evs, w.place, whole_write(w).value)
         TMultiAssign(writes) ->
             for item in writes
-                frame_clear_store(ft, evs, item.place, item.value)
+                frame_clear_store(ft, evs, item.place, whole_write(item).value)
         TExprStmt(e) -> frame_top_clears(ft, evs, e)
         TVarDecl(_, _, init, _) -> frame_top_clears(ft, evs, init)
         _ -> ()
 
-    walk_stmt(s, TWalk(false, e -> frame_event_at(ft, evs, e), w -> frame_stored(ft, evs, w.place, w.value),
-                       x -> ()))
+    walk_stmt(s, with_effects(ft.cx.drops, true, TWalk(false, e -> frame_event_at(ft, evs, e),
+                                                       w -> frame_stored(ft, evs, w.place, w.value), x -> ())))
     ft.hs.at = ""
     evs.items
 end frame_stmt_events
@@ -5205,8 +5241,8 @@ private frame_expr_events(ft: &FrameTrack, e: TExpr) -> Buf[FlowEv]
     piece_moves(ft.cx, evs, e)
     ft.hs.at = expr_handle(ft.hs, e)
     frame_top_clears(ft, evs, e)
-    walk_texpr(e, TWalk(false, x -> frame_event_at(ft, evs, x), w -> frame_stored(ft, evs, w.place, w.value),
-                        s -> ()))
+    walk_texpr(e, with_effects(ft.cx.drops, true, TWalk(false, x -> frame_event_at(ft, evs, x),
+                                                        w -> frame_stored(ft, evs, w.place, w.value), s -> ())))
     ft.hs.at = ""
     evs.items
 end frame_expr_events
