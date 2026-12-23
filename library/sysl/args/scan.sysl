@@ -154,26 +154,26 @@ struct Scan[A: PathLike = string]
 
             if self.rest_are_positional then return Ok(Some(Positional(w)))
 
-            val text = w.path_bytes()
+            val end = length(w)
 
-            if text == "--".bytes
+            if spells(w, 0, end, "--")
                 self.rest_are_positional = true
                 continue
 
-            if text.starts_with("--".bytes)
+            if begins(w, 0, "--")
                 // The first `=` splits the word, and neither dash is one.
-                text.index_of_byte(u8('=')) match
+                equals_in(w) match
                     Some(i) ->
-                        self.attached = Some(w.path_slice(i + 1, text.len))
+                        self.attached = Some(w.path_slice(i + 1, end))
                         self.last = path_shown(w.path_slice(0, i))
                         return Ok(Some(Long(path_shown(w.path_slice(2, i)))))
                     None ->
                         self.last = path_shown(w)
-                        return Ok(Some(Long(path_shown(w.path_slice(2, text.len)))))
+                        return Ok(Some(Long(path_shown(w.path_slice(2, end)))))
 
             // A lone `-` falls past this, which is the convention that makes it standard input.
-            if text.len > 1 && text[0] == '-'
-                self.bundle = w.path_slice(1, text.len)
+            if end > 1 && begins(w, 0, "-")
+                self.bundle = w.path_slice(1, end)
                 return Ok(Some(self.take_short()))
 
             return Ok(Some(Positional(w)))
@@ -275,7 +275,7 @@ struct Scan[A: PathLike = string]
 
             self.at += 1
 
-            if !self.rest_are_positional && w.path_bytes() == "--".bytes
+            if !self.rest_are_positional && spells(w, 0, length(w), "--")
                 self.rest_are_positional = true
             else
                 out.push(w)
@@ -284,22 +284,40 @@ struct Scan[A: PathLike = string]
     end rest
 
     /** One character off the front of a short bundle. Only called with a non-empty one, which is why
-     * the `unwrap` cannot fire: `Chars` yields a character for every run of bytes, U+FFFD where they
-     * are not text.
+     * the `unwrap` in `first_char` cannot fire: `Chars` yields a character for every run of bytes,
+     * U+FFFD where they are not text.
      */
     private take_short(*self) -> Arg[A]
-        val text = self.bundle.path_bytes()
-        var cur = chars_of(text)
-        var c = cur.next().unwrap()
+        val held = self.bundle
+        val (c, width) = first_char(held.path_bytes())
 
-        self.bundle = self.bundle.path_slice(cur.offset, text.len)
+        self.bundle = held.path_slice(width, length(held))
         self.last = "-" + string(c)
         Short(c)
     end take_short
 end Scan
 
 /** How many bytes a word holds. */
-private length[A: PathLike](w: A) -> usize = w.path_bytes().len
+private[args] length[A: PathLike](w: A) -> usize = w.path_bytes().len
+
+/** Whether the bytes of a word from `lo` up to `hi` are `text` exactly. */
+private[args] spells[A: PathLike](w: A, lo: usize, hi: usize, text: string) -> bool =
+    w.path_bytes()[lo..<hi] == text.bytes
+
+/** Whether the bytes of a word from `lo` on begin with `text`. */
+private[args] begins[A: PathLike](w: A, lo: usize, text: string) -> bool =
+    w.path_bytes()[lo..].starts_with(text.bytes)
+
+/** Where a word's first `=` is. */
+private[args] equals_in[A: PathLike](w: A) -> Option[usize] = w.path_bytes().index_of_byte(u8('='))
+
+/** The character a run of bytes begins with, and how many of them it takes. */
+private first_char(text: []const u8) -> (char, usize)
+    var cur = chars_of(text)
+    val c = cur.next().unwrap()
+
+    (c, cur.offset)
+end first_char
 
 /** A scan shows as the word it has reached, `Scan(at: 2)`, rather than as every word and the state of
  * a bundle of short options part-way through.

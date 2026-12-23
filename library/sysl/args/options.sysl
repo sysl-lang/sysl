@@ -604,25 +604,23 @@ end joined_or_bare
  * A word matching none is left to the scanner, which reads it as letters as it always has. A word
  * after `--`, part of a cluster, or taken as an option's value never reaches here.
  *
- * Names are compared as the bytes they are, so a word holding bytes that are not UTF-8 is an option
+ * Names are compared byte for byte, so a word holding bytes that are not UTF-8 is an option
  * only where they stand in its value.
  */
 private single_dash[A: PathLike](spec: Options, word: Option[A]) -> Option[(usize, string, Option[A])]
     if word.is_none() then return None
 
     val w = word.unwrap()
-    val text = w.path_bytes()
+    val end = length(w)
 
-    if text.len < 2 || text[0] != '-' || text[1] == '-' then return None
+    if end < 2 || !begins(w, 0, "-") || begins(w, 0, "--") then return None
 
-    val body = text[1..]
-    val eq = body.index_of_byte(u8('='))
-    val name = if eq.is_some() then body[0..<eq.unwrap()] else body
+    val eq = equals_in(w)
 
     for i in 0..<spec.opts.len
         val d = spec.opts[i].dash
 
-        if d.is_some() && d.unwrap().bytes == body then return Some((i, path_shown(w), None))
+        if d.is_some() && spells(w, 1, end, d.unwrap()) then return Some((i, path_shown(w), None))
 
     var flag_named: Option[usize] = None
 
@@ -630,8 +628,8 @@ private single_dash[A: PathLike](spec: Options, word: Option[A]) -> Option[(usiz
         for i in 0..<spec.opts.len
             val d = spec.opts[i].dash
 
-            if d.is_some() && d.unwrap().bytes == name
-                if spec.opts[i].arg.is_some() then return Some(split_at(w, i, 1 + name.len))
+            if d.is_some() && spells(w, 1, eq.unwrap(), d.unwrap())
+                if spec.opts[i].arg.is_some() then return Some(split_at(w, i, eq.unwrap()))
 
                 if flag_named.is_none() then flag_named = Some(i)
 
@@ -641,24 +639,24 @@ private single_dash[A: PathLike](spec: Options, word: Option[A]) -> Option[(usiz
     for i in 0..<spec.opts.len
         val p = spec.opts[i].prefix
 
-        if p.is_some() && body.starts_with(p.unwrap().bytes) && (family.is_none() || p.unwrap().len > reach)
+        if p.is_some() && begins(w, 1, p.unwrap()) && (family.is_none() || p.unwrap().len > reach)
             family = Some(i)
             reach = p.unwrap().len
 
     if family.is_some()
         val cut = 1 + reach
-        val rest = if text.len > cut then Some(w.path_slice(cut, text.len)) else None
+        val rest = if end > cut then Some(w.path_slice(cut, end)) else None
 
         return Some((family.unwrap(), path_shown(w.path_slice(0, cut)), rest))
 
-    if flag_named.is_some() then return Some(split_at(w, flag_named.unwrap(), 1 + name.len))
+    if flag_named.is_some() then return Some(split_at(w, flag_named.unwrap(), eq.unwrap()))
 
     None
 end single_dash
 
 /** What `single_dash` answers for the option at `i` whose word has its `=` at `eq`. */
 private split_at[A: PathLike](w: A, i: usize, eq: usize) -> (usize, string, Option[A]) =
-    (i, path_shown(w.path_slice(0, eq)), Some(w.path_slice(eq + 1, w.path_bytes().len)))
+    (i, path_shown(w.path_slice(0, eq)), Some(w.path_slice(eq + 1, length(w))))
 
 /** The `i`th declared option met, with the value it took: counted, its value kept as the last, and
  * its item made.
