@@ -232,6 +232,10 @@ needs to know the other's flags. [`main(args: []string)`](/library/args/) receiv
 own path followed by those two words, so `args.len` is 3 and `args[0]` is the program, as C's
 `argv[0]` is.
 
+**What follows the `--` is passed on byte for byte**, so a file name that is not UTF-8 reaches a program
+whose [`main` takes bytes](/library/args/#the-three-signatures-and-nothing-else). An argument of sysl's
+own that is not UTF-8 is a mistake in the command line: sysl names it on stderr and exits 2.
+
 **`run` exits with the program's exit status.** sysl exits 1 on its own behalf only when the
 compilation fails.
 

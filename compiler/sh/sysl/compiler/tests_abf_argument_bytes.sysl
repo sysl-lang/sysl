@@ -1,0 +1,240 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.{get as env_var}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Exited, Output}
+import sysl.text.{join, Search}
+
+// Arguments that are not UTF-8, through the compiler (`command_line.sysl`) and through `sysl.args`.
+//
+// The cells: what follows a `run`'s `--` and what stands before it; every other command; the program's
+// name; a second `--`; an empty argument; a run built, and a run replayed from the cache; a `main` of
+// bytes and one of text at the far end; and the `sysl` binary itself (`SYSL_STAGE2`), whose entry reads
+// the platform's vector. `parse_or_exit` is run in a process of its own, since it ends one.
+//
+// The binary's entry is an `@export("main")`, so a project with one is tested here too: `sysl test`
+// starts at its own dispatcher, and the export's name is not defined a second time beside it.
+//
+// `sysl test` forwards no arguments to the tests, so there is nothing of it to carry.
+
+private val abf_odd: []const u8 = [255, u8('a'), 0xC3, u8('b')]
+
+private abf_said(words: []const []const u8) -> string = command_line(words) match
+    Ok(_) -> "read"
+    Err(why) -> why
+
+@test("a command line that is text is read as it is")
+abf_text()
+    val read = command_line(["sysl".bytes, "build".bytes, "é.sysl".bytes, "".bytes]).unwrap()
+
+    assert_eq(join(read.view(), "|"), "sysl|build|é.sysl|")
+    assert_eq(command_line([]).unwrap().len(), 0)
+
+@test("what follows the '--' of a run is kept byte for byte, a second '--' and an empty argument too")
+abf_forwarded()
+    val read = command_line(["sysl".bytes, "run".bytes, "p".bytes, "--".bytes, abf_odd, "--".bytes, "".bytes,
+                             abf_odd]).unwrap()
+
+    assert_eq(read.len(), 8)
+    assert_eq(read.at(4).bytes, abf_odd)
+    assert_eq(read.at(5), "--")
+    assert_eq(read.at(6), "")
+    assert_eq(read.at(7).bytes, abf_odd)
+end abf_forwarded
+
+@test("an argument of the compiler's own that is not UTF-8 is refused, naming it and the byte")
+abf_refused()
+    val bad: []const u8 = [u8('x'), 255, u8('y')]
+    val why = "argument 2, 'x\u{FFFD}y', is not UTF-8 at byte 1"
+
+    assert_eq(abf_said(["sysl".bytes, "run".bytes, bad]), why)
+    assert_eq(abf_said(["sysl".bytes, "run".bytes, bad, "--".bytes, bad]), why)
+    assert_eq(abf_said(["sysl".bytes, "build".bytes, bad]), why)
+    assert_eq(abf_said(["sysl".bytes, bad]), "argument 1, 'x\u{FFFD}y', is not UTF-8 at byte 1")
+end abf_refused
+
+@test("no other command forwards, so its '--' keeps nothing")
+abf_other_commands()
+    assert_eq(abf_said(["sysl".bytes, "test".bytes, "--".bytes, abf_odd]),
+              "argument 3, '\u{FFFD}a\u{FFFD}b', is not UTF-8 at byte 0")
+    assert_eq(abf_said(["sysl".bytes, "--".bytes, "run".bytes, abf_odd]),
+              "argument 3, '\u{FFFD}a\u{FFFD}b', is not UTF-8 at byte 0")
+
+@test("the compiler may itself be installed under a name that is not UTF-8")
+abf_own_name()
+    val read = command_line([abf_odd, "targets".bytes]).unwrap()
+
+    assert_eq(read.at(0), "\u{FFFD}a\u{FFFD}b")
+    assert_eq(read.at(1), "targets")
+
+// Exits 7 where its arguments are exactly the odd bytes, `--` and nothing, and 9 where they are not.
+private abf_checker() -> string = raw"""
+    main(args: [][]u8)
+        val odd: []const u8 = [255, u8('a'), 0xC3, u8('b')]
+        val same = args.len == 4 && args[1] == odd && args[2] == "--".bytes && args[3].len == 0
+
+        exit(if same then 7 else 9)
+    """
+
+@test("'sysl run' hands them to the program unchanged, built now or replayed")
+abf_run()
+    if !azd_ready() then return
+
+    val root = make_temp_dir("sysl-abf").unwrap()
+    val file = s"$root/main.sysl"
+
+    write_text(file, abf_checker()).unwrap()
+
+    val line = command_line(["sysl".bytes, "run".bytes, file.bytes, "--".bytes, abf_odd, "--".bytes, "".bytes]).unwrap()
+    val first = clx_ran(line.view())
+    val again = clx_ran(line.view())
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(first.0, 7, first.2)
+    assert_eq(again.0, 7, again.2)
+end abf_run
+
+// -- the binary itself -----------------------------------------------------------------------------
+
+private abf_binary() -> Option[string]
+    if !azd_ready() then return None
+
+    val named = env_var("SYSL_STAGE2")
+
+    if named.is_none() then println("skipped: SYSL_STAGE2 names no sysl binary on this machine")
+
+    named
+end abf_binary
+
+@test("the sysl binary forwards them, to a main of bytes and to one of text, which stops as it does alone")
+abf_binary_runs()
+    val sysl = abf_binary() match
+        Some(b) -> b
+        None -> return
+
+    val root = make_temp_dir("sysl-abf").unwrap()
+    val file = s"$root/main.sysl"
+    val text = s"$root/text.sysl"
+
+    write_text(file, abf_checker()).unwrap()
+    write_text(text, "main(args: []string)\n    println(args.len)\n").unwrap()
+
+    val whole = capture(sysl, ["run".bytes, file.bytes, "--".bytes, abf_odd, "--".bytes, "".bytes], stderr = true).unwrap()
+    val stopped = capture(sysl, ["run".bytes, text.bytes, "--".bytes, "a".bytes, abf_odd], stderr = true).unwrap()
+    val fine = capture(sysl, ["run", text, "--", "é", ""], stderr = true).unwrap()
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(whole.status, Exited(7), whole.err.unwrap_or(""))
+    assert(!stopped.status.ok(), "a main of text took bytes that are not")
+    assert(stopped.err.unwrap_or("").contains("command-line argument 2 is not UTF-8 at byte 0"),
+           stopped.err.unwrap_or(""))
+    assert_eq(fine.text, "3\n", fine.err.unwrap_or(""))
+end abf_binary_runs
+
+@test("and refuses one of its own with status 2 and a sentence")
+abf_binary_refuses()
+    val sysl = abf_binary() match
+        Some(b) -> b
+        None -> return
+
+    val bad: []const u8 = [u8('x'), 255]
+    val out = capture(sysl, ["build".bytes, bad], stderr = true).unwrap()
+
+    assert_eq(out.status, Exited(2))
+    assert_eq(out.text, "")
+    assert_eq(out.err.unwrap(), "sysl: error: argument 2, 'x\u{FFFD}', is not UTF-8 at byte 1\n")
+    assert_eq(capture(sysl, ["--version"]).unwrap().status, Exited(0))
+end abf_binary_refuses
+
+// -- sysl.args over a main's bytes ------------------------------------------------------------------
+
+// A small C compiler's line, read from `main`'s own bytes and echoed exactly.
+private abf_driver() -> string = raw"""
+    import sysl.args.*
+
+    main(args: [][]u8)
+        var define  = short_option('D', "macro", "define this")
+        var include = short_option('I', "dir", "look here")
+        var out     = short_option('o', "file", "write here")
+        var warn    = prefix_option("W", "warning", "a warning")
+        val p = parse_or_exit(options("cc", [define, include, out, warn], operands = "<file...>"), args)
+
+        for d in p.values(define) do line("D", d)
+        for i in p.values(include) do line("I", i)
+
+        line("o", p.value(out).unwrap_or(args[0][0..<0]))
+
+        for f in p.positionals do line("f", f)
+
+    line(name: string, bytes: []const u8)
+        print(name, "")
+        putbytes(bytes)
+        println()
+    """
+
+private abf_built(program: string, runs: []const []const []const u8) -> []Output
+    val root = make_temp_dir("sysl-abf").unwrap()
+    val exe = s"$root/built"
+
+    write_text(s"$root/main.sysl", forms_imported(program)).unwrap()
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            assert(false, failure_text(why))
+        Ok(_) -> ()
+
+    var out: []Output = []
+
+    for args in runs do out = out + [capture(exe, args, stderr = true).unwrap()]
+
+    remove_dir_all(root).unwrap_or(())
+    out
+end abf_built
+
+@test("a program parses its byte arguments, and an unknown option of them is refused readably")
+abf_parses()
+    if !azd_ready() then return
+
+    val file: []const u8 = [255, u8('.'), u8('c')]
+    val joined: []const u8 = [u8('-'), u8('D'), u8('N'), u8('='), 255]
+    val unknown: []const u8 = [u8('-'), u8('-'), u8('n'), 255]
+    val out = abf_built(abf_driver(), [
+        [joined, "-DM".bytes, "-I".bytes, file, "-o".bytes, file, "-Wall".bytes, file, "--".bytes, joined, "".bytes],
+        [unknown]])
+
+    val want: []const u8 = "D N=".bytes + [255] + "\nD M\nI ".bytes + file + "\no ".bytes + file + "\nf ".bytes +
+        file + "\nf ".bytes + joined + "\nf \n".bytes
+
+    assert_eq(out[0].status, Exited(0), out[0].err.unwrap_or(""))
+    assert_eq(out[0].bytes, want)
+    assert_eq(out[1].status, Exited(2))
+    assert_eq(out[1].text, "")
+    assert_eq(out[1].err.unwrap(), "cc: error: unknown option --n\u{FFFD}\nusage: cc [options] <file...>\n" +
+                                   "try 'cc --help' for more information.\n")
+end abf_parses
+
+// -- a project whose entry is an exported main, under 'sysl test' -----------------------------------
+
+@test("'sysl test' runs beside an exported main, which a test may call, and keeps the other exports")
+abf_tests_beside_an_exported_main()
+    if !azd_ready() then return
+
+    val root = clx_project("seed() -> int = 41\n\nval base: int = seed() + 1\n\n" +
+                           "@export(\"main\")\nstart(argc: i32, argv: **u8) -> i32 = argc + i32(base)\n\n" +
+                           "@export(\"abf_other\")\nother() -> i32 = 5\n")
+
+    write_text(s"$root/some_tests.sysl", "@tests\n\nprivate extern \"abf_other\" c_other() -> i32\n\n" +
+                                         "@test(\"calls the entry\")\ncalls()\n    assert_eq(start(1, null), 43)\n" +
+                                         "    assert_eq(c_other(), 5)\n").unwrap()
+
+    val tested = clx_ran(["sysl", "test", root])
+    val ran = clx_ran(["sysl", "run", root])
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(tested.0, 0, tested.1 + tested.2)
+    assert(tested.1.contains("calls the entry"), tested.1)
+    assert_eq(ran.0, 43, ran.2)
+end abf_tests_beside_an_exported_main

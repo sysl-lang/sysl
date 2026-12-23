@@ -1,0 +1,51 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, from_utf8_lossy, from_utf8_unchecked}
+
+// What the shell handed over, as the text the commands read.
+//
+// **The compiler's own arguments are text, and a program's are whatever they are.** A file name on Linux
+// may be bytes no `string` should hold, and `sysl run prog.sysl -- <name>` is only passing it on, so
+// everything after the `--` of a `run` is kept byte for byte. Anything else that is not UTF-8 is a
+// mistake in the command line, said as one.
+//
+// **A forwarded argument travels as a `string` whose bytes were not checked** (`from_utf8_unchecked`),
+// and that is sound for what is done with it: `run_command` puts it in the child's argument vector and
+// nothing between here and there reads it as characters. It is a `string` because `sysl.process.run`
+// takes only that in the release that builds this compiler; where that release takes bytes too, the
+// program's arguments may be a `Buf[[]u8]` of their own.
+//
+// The program's own name is the one word that is neither: no command reads it, so it is only made
+// showable.
+command_line(words: []const []const u8) -> Result[Buf[string], string]
+    val runs = words.len > 1 && words[1] == "run".bytes
+    var out: Buf[string] = buf()
+    var forwarding = false
+
+    for i in 0..<words.len
+        val w = words[i]
+
+        if i == 0 then
+            out.push(from_utf8_lossy(w))
+        else if forwarding then
+            out.push(from_utf8_unchecked(w))
+        else
+            from_utf8(w) match
+                Ok(text) -> out.push(text)
+                Err(e) ->
+                    return Err(s"argument $i, '${from_utf8_lossy(w)}', is not UTF-8 at byte ${e.offset}")
+
+            forwarding = runs && w == "--".bytes
+
+    Ok(out)
+end command_line
+
+// The bytes of one of C's strings, where they lie.
+c_text(p: *const u8) -> []const u8
+    var n: usize = 0
+
+    while p[n] != 0 do n += 1
+
+    p[0..<n]
+end c_text

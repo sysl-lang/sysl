@@ -2568,7 +2568,21 @@ private said_to_terminal(line: string)
     if line.starts_with(RefusalLead) || line.starts_with(OptionLead) then eprints(line + "\n")
     else prints(line + "\n")
 
-main(args: []string)
+// Where the compiler starts: the platform's own `main`, at C's signature, because a declared
+// `main(args: []string)` is stopped by an argument that is not UTF-8 before its first line, and `run`
+// has to pass such an argument on (`command_line.sysl`).
+@export("main")
+compiler_main(argc: i32, argv: **u8) -> i32
+    var words: Buf[[]const u8] = buf()
+
+    for i in 0..<int(argc) do words.push(c_text(argv[i]))
+
+    val args = command_line(words.view()) match
+        Ok(read) -> read.into_view()
+        Err(why) ->
+            eprints(refused(why) + "\n")
+            return i32(Misused)
+
     // A `sysl test` builds in a child of its own (`test_child.sysl`), which leaves the stops to the
     // runner that started it.
     if args.len > 1 && args[1] == "test"
@@ -2584,10 +2598,8 @@ main(args: []string)
     on_compiler_stack(&run_cli_here, &*run)
     flush_report()
 
-    val code = int(run.code.load())
-
-    if code != Fine then exit(code)
-end main
+    run.code.load()
+end compiler_main
 
 // What the thread the command line runs on is handed (`compiler_stack.sysl`): the arguments, as their
 // storage and their count -- a slice may not cross to another thread, a pointer may, and `main` waits

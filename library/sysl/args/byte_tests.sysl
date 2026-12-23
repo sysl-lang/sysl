@@ -1,0 +1,286 @@
+module sysl.args
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.*
+
+// A command line of bytes: `parse` and the scanner over a `[][]u8`. Names are matched as text; values
+// and operands come back as the bytes that stood there, UTF-8 or not; a message is always printable.
+// The text form is the same code, so a line that is text must read the same way at either type.
+
+private val abt_odd: []const u8 = [255, u8('a'), 0xC3, u8('b')]
+
+private abt_cat(parts: []const []const u8) -> []const u8
+    var out: Buf[u8] = buf()
+
+    for p in parts do out.extend(p)
+
+    out.into_view()
+end abt_cat
+
+private abt_out() -> Opt = option('o', "out", "file", "write here")
+private abt_define() -> Opt = short_option('D', "macro", "define this")
+private abt_warn() -> Opt = prefix_option("W", "warning", "a warning")
+
+private abt_cc() -> Options
+    var verbose = flag('v', "verbose", "say more")
+    var accent  = short_flag('é', "a letter of two bytes")
+    var std     = dash_option("std", "edition", "the edition")
+    var quiet   = dash_flag("quiet", "say less")
+    var linker  = prefix_option("Wl,", "options", "for the linker")
+    var level   = short_option('O', "level", "optimise").joined_value_or("1")
+    var mode    = long_option("mode", "mode", "how").joined_value()
+
+    options("cc", [abt_out(), abt_define(), abt_warn(), verbose, accent, std, quiet, linker, level, mode],
+            version = "1")
+end abt_cc
+
+private abt_key(o: Opt) -> string =
+    if o.short.is_some() then string(o.short.unwrap())
+    elif o.long.is_some() then "--" + o.long.unwrap()
+    elif o.dash.is_some() then "-" + o.dash.unwrap()
+    else "-" + o.prefix.unwrap() + "*"
+
+// Every item in order as bytes, one word each -- `o=value`, `[operand]` -- or the error's sentence.
+private abt[A: PathLike](words: []const A) -> []const u8
+    var argv: Buf[A] = buf()
+
+    argv.push(A.from_path_text("cc"))
+    argv.extend(words)
+
+    var out: Buf[u8] = buf()
+
+    parse(abt_cc(), argv.into_view()) match
+        Ok(Ready(p)) ->
+            for it in p.items
+                if out.len() > 0 then out.push(u8(' '))
+
+                it match
+                    Given(o, v) ->
+                        out.extend(abt_key(o).bytes)
+
+                        if v.is_some()
+                            out.push(u8('='))
+                            out.extend(v.unwrap().path_bytes())
+                    Operand(t) ->
+                        out.push(u8('['))
+                        out.extend(t.path_bytes())
+                        out.push(u8(']'))
+        Ok(HelpRequested) -> out.extend("help".bytes)
+        Ok(VersionRequested) -> out.extend("version".bytes)
+        Err(e) -> out.extend(("err: " + e.message()).bytes)
+
+    out.into_view()
+end abt
+
+private abt_err(word: []const u8) -> string = from_utf8(abt([word])).unwrap()
+
+@test("abt_ a value that is not UTF-8 arrives exactly, at each way of writing it")
+abt_values()
+    val want = abt_cat(["o=".bytes, abt_odd])
+
+    assert_eq(abt(["-o".bytes, abt_odd]), want)
+    assert_eq(abt([abt_cat(["-o".bytes, abt_odd])]), want)
+    assert_eq(abt(["--out".bytes, abt_odd]), want)
+    assert_eq(abt([abt_cat(["--out=".bytes, abt_odd])]), want)
+    assert_eq(abt([abt_cat(["-vo".bytes, abt_odd])]), abt_cat(["v o=".bytes, abt_odd]))
+end abt_values
+
+@test("abt_ so does a single-dash option's, a joined option's and a family's")
+abt_joined()
+    assert_eq(abt([abt_cat(["-std=".bytes, abt_odd])]), abt_cat(["-std=".bytes, abt_odd]))
+    assert_eq(abt(["-std".bytes, abt_odd]), abt_cat(["-std=".bytes, abt_odd]))
+    assert_eq(abt([abt_cat(["-O".bytes, abt_odd])]), abt_cat(["O=".bytes, abt_odd]))
+    assert_eq(abt([abt_cat(["--mode=".bytes, abt_odd])]), abt_cat(["--mode=".bytes, abt_odd]))
+    assert_eq(abt([abt_cat(["-W".bytes, abt_odd])]), abt_cat(["-W*=".bytes, abt_odd]))
+    assert_eq(abt([abt_cat(["-Wl,".bytes, abt_odd])]), abt_cat(["-Wl,*=".bytes, abt_odd]))
+end abt_joined
+
+@test("abt_ only the first '=' splits, whatever stands on either side of the next")
+abt_equals()
+    assert_eq(abt([abt_cat(["--out=".bytes, abt_odd, "=".bytes, abt_odd])]),
+              abt_cat(["o=".bytes, abt_odd, "=".bytes, abt_odd]))
+    assert_eq(abt([abt_cat(["-DNAME=".bytes, abt_odd])]), abt_cat(["D=NAME=".bytes, abt_odd]))
+end abt_equals
+
+@test("abt_ operands arrive exactly, before '--' and after it, and an empty argument is one")
+abt_operands()
+    val dashed = abt_cat(["-".bytes, abt_odd])
+
+    assert_eq(abt([abt_odd, "".bytes, "-".bytes, "--".bytes, dashed, "".bytes, "--".bytes]),
+              abt_cat(["[".bytes, abt_odd, "] [] [-] [".bytes, dashed, "] [] [--]".bytes]))
+end abt_operands
+
+@test("abt_ an empty value is a value, and a bare joined option's stand-in is bytes too")
+abt_empty()
+    assert_eq(abt(["-o".bytes, "".bytes, "--out=".bytes, "-O".bytes, "x".bytes]), "o= o= O=1 [x]".bytes)
+
+@test("abt_ an unknown option is named with U+FFFD where its bytes are not text")
+abt_unknown()
+    assert_eq(abt_err(abt_cat(["-".bytes, abt_odd])), "err: unknown option -\u{FFFD}")
+    assert_eq(abt_err(abt_cat(["-v".bytes, abt_odd])), "err: unknown option -\u{FFFD}")
+    assert_eq(abt_err(abt_cat(["--".bytes, abt_odd])), "err: unknown option --\u{FFFD}a\u{FFFD}b")
+    assert_eq(abt_err(abt_cat(["--".bytes, abt_odd, "=1".bytes])), "err: unknown option --\u{FFFD}a\u{FFFD}b")
+end abt_unknown
+
+@test("abt_ a declared name with other bytes after it is not that name")
+abt_near_names()
+    assert_eq(abt_err(abt_cat(["--out".bytes, [255]])), "err: unknown option --out\u{FFFD}")
+    assert_eq(abt_err(abt_cat(["-std".bytes, [255], "=c11".bytes])), "err: unknown option -s")
+    assert_eq(abt_err(abt_cat(["-quiet".bytes, [255]])), "err: unknown option -q")
+end abt_near_names
+
+@test("abt_ a value nobody asked for, and one that is missing, name the option alone")
+abt_shape_errors()
+    assert_eq(abt_err(abt_cat(["--verbose=".bytes, abt_odd])), "err: --verbose takes no value")
+    assert_eq(abt_err(abt_cat(["-quiet=".bytes, abt_odd])), "err: -quiet takes no value")
+    assert_eq(abt_err("-o".bytes), "err: -o requires a value")
+    assert_eq(abt_err("--mode".bytes), "err: --mode requires its value attached, as in --mode=<mode>")
+end abt_shape_errors
+
+@test("abt_ a letter of two bytes is still one option, and half of one is not it")
+abt_letters()
+    assert_eq(abt(["-év".bytes]), "é v".bytes)
+    assert_eq(abt_err([u8('-'), 0xC3]), "err: unknown option -\u{FFFD}")
+    assert_eq(abt_err([u8('-'), 0xC3, u8('v')]), "err: unknown option -\u{FFFD}")
+end abt_letters
+
+@test("abt_ what was parsed answers in bytes: value, values, value_or, count and the operands")
+abt_asked()
+    val more: []const u8 = [254]
+    val argv: []const []const u8 = ["cc".bytes, "-D".bytes, abt_odd, "-Dx".bytes, abt_cat(["-D".bytes, more]),
+                                    "-Wall".bytes, more]
+
+    parse(abt_cc(), argv) match
+        Ok(Ready(p)) ->
+            assert_eq(p.count(abt_define()), 3)
+            assert_eq(p.value(abt_define()).unwrap(), more)
+            assert_eq(p.values(abt_define()).len, 3)
+            assert_eq(p.values(abt_define())[0], abt_odd)
+            assert_eq(p.values(abt_define())[1], "x".bytes)
+            assert_eq(p.values(abt_warn())[0], "all".bytes)
+            assert(p.value(abt_out()).is_none())
+            assert_eq(p.value_or(abt_out(), "a.out".bytes), "a.out".bytes)
+            assert_eq(p.positionals.len, 1)
+            assert_eq(p.positionals[0], more)
+        _ -> assert(false, "the line should read")
+end abt_asked
+
+@test("abt_ a writable vector of writable bytes, as main is given, reads the same")
+abt_writable()
+    var name: []u8 = [255, u8('.'), u8('c')]
+    var argv: [][]u8 = [[u8('c')], [u8('-'), u8('v')], name]
+
+    parse(abt_cc(), argv) match
+        Ok(Ready(p)) ->
+            val held: []u8 = p.positionals[0]
+
+            assert_eq(held, name)
+        _ -> assert(false, "the line should read")
+end abt_writable
+
+// The same words at both types. What differs is only the type of what comes back.
+@test("abt_ a line that is text reads the same as text and as bytes")
+abt_same_as_text()
+    val lines: []const []const string = [
+        [], [""], ["-"], ["--"], ["-v"], ["-vv", "a"], ["-vofile"], ["-o"], ["-o", "--", "-v"], ["--out=a=b"],
+        ["--out"], ["--verbose=yes"], ["--none"], ["--=x"], ["-z"], ["-vz"], ["-é"], ["-ü"], ["-std=c11", "t.c"],
+        ["-std", "c11"], ["-std="], ["-quiet"], ["-quiet=1"], ["-W"], ["-Wall", "-Wl,-z"], ["-Wl,"], ["-O"], ["-O2"],
+        ["--mode"], ["--mode="], ["--mode=é"], ["-DA=1", "-DB"], ["--", "-v", "--"], ["é", "-oé"], ["--help"], ["-h"],
+        ["--version"], ["-V"], ["-vh"]]
+
+    for line in lines
+        var bytes: Buf[[]const u8] = buf()
+
+        for w in line do bytes.push(w.bytes)
+
+        assert_eq(abt(bytes.view()), abt(line))
+end abt_same_as_text
+
+@test("abt_ a read-only vector of text is taken as a writable one is")
+abt_const_text()
+    val argv: []const string = ["cc", "-v", "a"]
+
+    parse(abt_cc(), argv) match
+        Ok(Ready(p)) -> assert_eq(p.positionals[0], "a")
+        _ -> assert(false, "the line should read")
+end abt_const_text
+
+// --- the scanner -----------------------------------------------------------------------------------
+
+@test("abt_ the scanner hands out names as text and the rest as bytes")
+abt_scan()
+    var a = scan(["cc".bytes, "-x".bytes, abt_cat(["--out=".bytes, abt_odd]), abt_odd])
+
+    a.next().unwrap().unwrap() match
+        Short(c) -> assert_eq(c, 'x')
+        _ -> assert(false, "a letter")
+
+    a.next().unwrap().unwrap() match
+        Long(n) -> assert_eq(n, "out")
+        _ -> assert(false, "a name")
+
+    assert_eq(a.option, "--out")
+    assert_eq(a.joined_value().unwrap(), abt_odd)
+
+    a.next().unwrap().unwrap() match
+        Positional(w) -> assert_eq(w, abt_odd)
+        _ -> assert(false, "an operand")
+
+    assert(a.next().unwrap().is_none())
+end abt_scan
+
+private abt_rest(a: *Scan) -> string = join(a.rest(), "|")
+
+@test("abt_ rest hands over each word whole, however it is spelled")
+abt_rest_whole()
+    var a = scan_all(["-abc", "--name=value", "x", "--two"])
+
+    assert_eq(abt_rest(&a), "-abc|--name=value|x|--two")
+    assert(a.next().unwrap().is_none())
+
+    var b = scan_all([abt_cat(["-".bytes, abt_odd]), abt_cat(["--n=".bytes, abt_odd])])
+    val left = b.rest()
+
+    assert_eq(left.len, 2)
+    assert_eq(left[0], abt_cat(["-".bytes, abt_odd]))
+    assert_eq(left[1], abt_cat(["--n=".bytes, abt_odd]))
+end abt_rest_whole
+
+@test("abt_ rest leaves out one '--', and none where one has gone past")
+abt_rest_separator()
+    var a = scan_all(["x", "--", "-v", "--"])
+
+    assert_eq(abt_rest(&a), "x|-v|--")
+
+    var b = scan_all(["--", "x", "--"])
+
+    _ = b.next()
+    assert_eq(abt_rest(&b), "--")
+
+    var none = scan_all[string]([])
+
+    assert_eq(none.rest().len, 0)
+end abt_rest_separator
+
+@test("abt_ rest part-way through a word gives what is left of it as one word")
+abt_rest_bundle()
+    var a = scan_all(["-vab", "x"])
+
+    _ = a.next()
+    assert_eq(abt_rest(&a), "-ab|x")
+
+    var b = scan_all([abt_cat(["-v".bytes, abt_odd])])
+
+    _ = b.next()
+    assert_eq(b.rest()[0], abt_cat(["-".bytes, abt_odd]))
+end abt_rest_bundle
+
+@test("abt_ rest loses no word to a value nobody asked for, which next still reports")
+abt_rest_attached()
+    var a = scan_all(["--verbose=yes", "x"])
+
+    _ = a.next()
+    assert_eq(abt_rest(&a), "x")
+    assert_eq(a.next().unwrap_err().message(), "--verbose takes no value")
+end abt_rest_attached
