@@ -1022,7 +1022,7 @@ published by an atomic is refused unless the frame takes it back before it ends,
 ```sysl
 import sysl.sync.*
 
-var head: *int = null
+static var head: *int = null
 
 published()
     var n = 4
@@ -1043,7 +1043,7 @@ true
 ```sysl
 import sysl.sync.*
 
-var head: *int = null
+static var head: *int = null
 
 published()
     var n = 4
