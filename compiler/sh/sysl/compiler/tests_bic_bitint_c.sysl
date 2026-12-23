@@ -1,0 +1,420 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.*
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.testing.skip
+import sysl.text.{join, replace_all, Search}
+
+// **An integer of any width crosses to C and back, by value and in memory** (`cabi.sysl`'s
+// `c_int_form`, `layout.sysl`'s `WideInts`, `int_storage.sysl`). `tests_abc_abi_against_clang.sysl`
+// compares declarations; here a C file built by clang holds the other end of every call and the other
+// end of every struct.
+//
+// The cells: widths whose bits do not fill their bytes (7, 12, 33, 63, 65, 100, 127), whole-byte widths
+// LLVM rounds (24, 40, 96) and 128; an extern, an export C calls, a function pointer each way, a C
+// variadic tail, and more arguments than there are registers; a struct with the integer behind a byte
+// and in an array, filled by C, read by C, and passed and returned by value; every value both negative
+// and with no two words alike. Debug and release. On x86-64 the widths past 128 (129, 136, 192, 256,
+// 300) go through the same program, run here where this machine can run that machine's programs.
+
+private val BicNarrow: []const int = [7, 12, 24, 33, 40, 63, 65, 96, 100, 127, 128]
+private val BicWide: []const int = [96, 100, 127, 128, 129, 136, 192, 256, 300]
+
+private bic_ready() -> bool = std_root().is_ok() && clang_available()
+
+private bic_fill(text: string, widths: []const int) -> string
+    var out = ""
+
+    for n in widths
+        out += replace_all(text, "@N", s"$n")
+
+    out
+end bic_fill
+
+private bic_sysl(widths: []const int) -> string
+    val each = raw"""
+        struct S@N
+            a: u8
+            b: i@N
+            c: u8
+            d: [2]i@N
+            e: u@N
+        end S@N
+
+        mk@N(seed: int) -> i@N
+            var v = u@N(seed)
+
+            for k in 0..<45
+                v = v *% 31 +% u@N(k)
+
+            i@N.wrap(v)
+        end mk@N
+
+        extern c_less@N(k: int, x: i@N) -> i@N
+        extern c_many@N(p: long, q: long, r: long, s: long, t: long, x: i@N, y: i@N, z: u8, w: i@N) -> i@N
+        extern c_fill@N(s: *S@N)
+        extern c_check@N(s: *S@N) -> int
+        extern c_swap@N(s: S@N) -> S@N
+        extern c_tail@N(n: int, ...) -> int
+        extern c_apply@N(f: *extern(i@N) -> i@N, x: i@N) -> i@N
+        extern c_give@N() -> *extern(i@N, int) -> i@N
+        extern c_back@N() -> int
+
+        @export("s_less@N")
+        s_less@N(k: int, x: i@N) -> i@N = x -% i@N.wrap(k)
+
+        @export("s_many@N")
+        s_many@N(p: long, q: long, r: long, s: long, t: long, x: i@N, y: i@N, z: u8, w: i@N) -> i@N =
+            if p + q + r + s + t == 15 && z == 9 && w == mk@N(4) then x -% y else 0
+
+        @export("s_swap@N")
+        s_swap@N(s: S@N) -> S@N = S@N(s.c, s.d[0], s.a, [s.b, s.d[1]], s.e)
+
+        @export("s_neg@N")
+        s_neg@N(x: i@N) -> i@N = x -% 7
+
+        near@N[T: Eq](a: T, b: T) -> bool = a == b
+
+        t@N() -> int
+            var bad = 0
+            var s: S@N
+
+            if c_less@N(3, mk@N(1)) != mk@N(1) -% 3 then bad |= 1
+            if c_less@N(1, -5) != -6 then bad |= 2
+            if c_many@N(1, 2, 3, 4, 5, mk@N(1), mk@N(2), 9, mk@N(3)) != mk@N(1) -% mk@N(2) then bad |= 4
+
+            c_fill@N(&s)
+
+            if s.a != 1 || s.c != 2 || s.b != -5 || s.d[0] != mk@N(1) || s.d[1] != -7 then bad |= 8
+            if !near@N(s.b, -5) || !near@N(s.d[1], -7) || s.b >= 0 || s.e != u@N.wrap(mk@N(2)) then bad |= 16
+
+            val copy = s
+            val part = copy.d
+
+            if copy.b != -5 || part[1] != -7 || !near@N(part[1], -7) then bad |= 32
+
+            s = S@N(3, mk@N(4), 4, [-9, mk@N(5)], 11)
+
+            if c_check@N(&s) != 0 then bad |= 64
+
+            val back = c_swap@N(s)
+
+            if back.a != 4 || back.b != -9 || back.c != 3 || back.d[0] != mk@N(4) || back.d[1] != mk@N(5) || back.e != 11
+                bad |= 128
+
+            if c_tail@N(4, 1, mk@N(1), 2.5, i@N(-5), mk@N(2), 77) != 0 then bad |= 256
+            if c_apply@N(s_neg@N, mk@N(6)) != mk@N(6) -% 7 then bad |= 512
+            if c_give@N()(mk@N(6), 5) != mk@N(6) -% 5 then bad |= 1024
+
+            bad |= c_back@N() << 12
+
+            if bad != 0 then println(s"width @N: $bad")
+
+            bad
+        end t@N
+
+        """
+    var sum = ""
+
+    for n in widths
+        sum += s"bad |= t$n()\n"
+
+    bic_fill(each, widths) + "var bad = 0\n\n" + sum + "println(if bad == 0 then \"ok\" else \"wrong\")\n"
+end bic_sysl
+
+private bic_c(widths: []const int) -> string
+    val each = raw"""
+        typedef signed INT(@N) i@N; typedef unsigned INT(@N) u@N;
+        struct S@N { unsigned char a; i@N b; unsigned char c; i@N d[2]; u@N e; };
+        static i@N mk@N(int seed) { u@N v = seed; for (int k = 0; k < 45; k++) v = v * 31 + (u@N)k; return (i@N)v; }
+        static i@N sub@N(i@N x, i@N y) { return (i@N)((u@N)x - (u@N)y); }
+        i@N c_less@N(int k, i@N x) { return sub@N(x, k); }
+        i@N c_many@N(long long p, long long q, long long r, long long s, long long t, i@N x, i@N y, unsigned char z, i@N w)
+            { return p + q + r + s + t == 15 && z == 9 && w == mk@N(3) ? sub@N(x, y) : 0; }
+        void c_fill@N(struct S@N *s) { s->a = 1; s->b = -5; s->c = 2; s->d[0] = mk@N(1); s->d[1] = -7; s->e = (u@N)mk@N(2); }
+        int c_check@N(struct S@N *s)
+            { return !(s->a == 3 && s->b == mk@N(4) && s->c == 4 && s->d[0] == -9 && s->d[1] == mk@N(5) && s->e == 11); }
+        struct S@N c_swap@N(struct S@N s)
+            { struct S@N r; __builtin_memset(&r, 0xff, sizeof r);
+              r.a = s.c; r.b = s.d[0]; r.c = s.a; r.d[0] = s.b; r.d[1] = s.d[1]; r.e = s.e; return r; }
+        int c_tail@N(int n, ...) {
+            va_list ap; va_start(ap, n);
+            int one = va_arg(ap, int); TAIL(@N) x = va_arg(ap, TAIL(@N)); double d = va_arg(ap, double);
+            TAIL(@N) y = va_arg(ap, TAIL(@N)); TAIL(@N) z = va_arg(ap, TAIL(@N)); int last = va_arg(ap, int);
+            va_end(ap);
+            return !(one == 1 && x == mk@N(1) && d == 2.5 && y == -5 && z == mk@N(2) && last == 77);
+        }
+        i@N c_apply@N(i@N (*f)(i@N), i@N x) { return f(x); }
+        static i@N given@N(i@N x, int k) { return sub@N(x, k); }
+        i@N (*c_give@N(void))(i@N, int) { return given@N; }
+        extern i@N s_less@N(int k, i@N x);
+        extern i@N s_many@N(long long, long long, long long, long long, long long, i@N, i@N, unsigned char, i@N);
+        extern struct S@N s_swap@N(struct S@N s);
+        extern i@N s_neg@N(i@N);
+        int c_back@N(void) {
+            int bad = 0; struct S@N s, r;
+            if (s_less@N(3, mk@N(1)) != sub@N(mk@N(1), 3)) bad |= 1;
+            if (s_less@N(1, -5) != -6) bad |= 2;
+            if (s_many@N(1, 2, 3, 4, 5, mk@N(1), mk@N(2), 9, mk@N(4)) != sub@N(mk@N(1), mk@N(2))) bad |= 4;
+            __builtin_memset(&s, 0xff, sizeof s);
+            s.a = 1; s.b = -5; s.c = 2; s.d[0] = mk@N(1); s.d[1] = -7; s.e = 12;
+            r = s_swap@N(s);
+            if (r.a != 2 || r.b != mk@N(1) || r.c != 1 || r.d[0] != -5 || r.d[1] != -7 || r.e != 12) bad |= 8;
+            if (s_neg@N(mk@N(6)) != sub@N(mk@N(6), 7)) bad |= 16;
+            return bad;
+        }
+
+        """
+    var head = "#include <stdarg.h>\n"
+
+    // `_BitInt(128)` is a different type from `__int128` where a machine has both, and sysl's is the
+    // second. A narrow integer in a tail is promoted by sysl, as C's own narrow types are.
+    for n in widths
+        head += s"#define INT_$n " + (if n == 128 then "__int128" else s"_BitInt($n)") + "\n"
+        head += s"#define TAIL_$n " + (if n < 32 then "int" else s"i$n") + "\n"
+
+    head + "#define INT(n) INT_##n\n#define TAIL(n) TAIL_##n\n" + bic_fill(each, widths)
+end bic_c
+
+// The program with the C beside it, built for `t` and run.
+private bic_run(widths: []const int, target: Option[string], level: string) -> string
+    val root = make_temp_dir("sysl-bic").unwrap()
+
+    write_text(s"$root/main.sysl", bic_sysl(widths)).unwrap()
+    write_text(s"$root/other.c", bic_c(widths)).unwrap()
+
+    val exe = s"$root/built"
+    val said = build_native_program(root, target, None, level, Some(exe)) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> out.text
+
+    remove_dir_all(root).unwrap_or(())
+    said
+end bic_run
+
+@test("an integer of any width up to 128 bits crosses to C and back, by value, in a struct, in a tail and through a function pointer, unoptimized")
+bic_crosses_unoptimized()
+    if !bic_ready() then return
+
+    assert_eq(bic_run(BicNarrow, None, "0"), "ok\n")
+
+@test("an integer of any width up to 128 bits crosses to C and back, by value, in a struct, in a tail and through a function pointer, optimized")
+bic_crosses_optimized()
+    if !bic_ready() then return
+
+    assert_eq(bic_run(BicNarrow, None, "2"), "ok\n")
+
+// Whether this machine is a Mac that runs an x86-64 Mac's programs, itself or through its translator.
+private bic_runs_x86() -> bool =
+    host_target().os == MacOS && (capture("arch", ["-x86_64", "/usr/bin/true"], "", [], true) match
+        Ok(out) -> out.status.ok()
+        Err(_) -> false)
+
+@test("on x86-64 an integer wider than 128 bits crosses to C and back too, unoptimized")
+bic_wide_crosses_unoptimized()
+    if !bic_ready() then return
+    if !bic_runs_x86() then skip("this machine runs no x86-64 Mac program")
+
+    assert_eq(bic_run(BicWide, Some("x86_64-macos"), "0"), "ok\n")
+
+@test("on x86-64 an integer wider than 128 bits crosses to C and back too, optimized")
+bic_wide_crosses_optimized()
+    if !bic_ready() then return
+    if !bic_runs_x86() then skip("this machine runs no x86-64 Mac program")
+
+    assert_eq(bic_run(BicWide, Some("x86_64-macos"), "2"), "ok\n")
+
+@test("the round trip can fail: C storing another value in one field is told so")
+bic_a_wrong_value_is_caught()
+    if !bic_ready() then return
+
+    val root = make_temp_dir("sysl-bic").unwrap()
+
+    write_text(s"$root/main.sysl", bic_sysl([12])).unwrap()
+    write_text(s"$root/other.c", replace_all(bic_c([12]), "s->d[1] = -7", "s->d[1] = -8")).unwrap()
+
+    val said = build_native_program(root, None, None, "0", Some(s"$root/built")) match
+        Err(why) -> failure_text(why)
+        Ok(made) -> capture(made, [], "", [], true).unwrap().text
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(said, "width 12: 56\nwrong\n")
+
+// ---- where one sits --------------------------------------------------------------------------
+
+private val BicLaid: []const int = [2, 7, 12, 24, 33, 40, 63, 65, 72, 96, 100, 127, 128, 129, 136, 192, 256, 300]
+
+private bic_laid_sysl(n: int) -> string = bic_fill(raw"""
+    struct W@N
+        a: u8
+        b: u@N
+        c: u8
+        d: [2]u@N
+        e: u8
+    end W@N
+
+    """, [n])
+
+// The numbers of the one `[7 x i32]` global a module defines.
+private bic_numbers(ir: string) -> string
+    for line in lines_of(ir)
+        if line.starts_with("@z = ") then line.index_of("[7 x i32] ") match
+            Some(at) ->
+                val rest = line.slice(at + 10, line.bytes.len)
+
+                rest.index_of("]") match
+                    Some(stop) -> return rest.slice(0, stop + 1)
+                    None -> ()
+            None -> ()
+
+    s"no numbers in:\n$ir"
+end bic_numbers
+
+private bic_clang(cc: string, t: Target, file: string, text: string) -> string
+    write_text(file, text).unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push(s"--target=${t.triple}")
+    args.extend(machine_flags(t).view())
+    args.extend(["-S", "-emit-llvm", "-O1", "-Wno-override-module", "-o", "-", file])
+
+    val got = capture(cc, args.view(), "", [], true).unwrap()
+
+    assert(got.status.ok(), s"clang refused for ${t.triple}:\n$text")
+    got.text
+end bic_clang
+
+private bic_seven(ns: []const usize) -> string
+    var out = "["
+
+    for i in 0..<ns.len
+        out += (if i > 0 then ", i32 " else "i32 ") + s"${ns[i]}"
+
+    out + "]"
+end bic_seven
+
+// **Three answers for one struct on each machine**: the layout sysl computes, the layout LLVM gives the
+// type sysl emits, and the layout clang gives the same struct in C. The first two disagreeing is a field
+// written past the end of its struct; the last, a struct C reads the wrong bytes of.
+@test("a struct holding an integer of any width is laid out by sysl, by LLVM and by C alike, on every machine")
+bic_every_layout_agrees()
+    if std_root().is_err() then skip("the standard module's source is not on this machine")
+
+    val cc = cbl_oracle()
+    val backends = clang_backends(cc)
+    val dir = make_temp_dir("sysl-bic-").unwrap()
+    var triples: Buf[string] = buf()
+    var asked = 0
+    var wrong: Buf[string] = buf()
+
+    for t in all_targets()
+        if !t.supported() || !t.builds_with_clang() || cbl_has(triples, t.triple) then continue
+        if !cbl_has(backends, cpu_backend(t.cpu)) then continue
+
+        triples.push(t.triple)
+
+        val l = memo_layout_for(t)
+        val c_stops = t.cpu == Aarch64 || t.cpu == Thumb || t.cpu == Wasm32
+
+        for n in BicLaid
+            var units: Buf[Program] = buf()
+
+            units.push(parse(source_of("bic.sysl", bic_laid_sysl(n)), t).program)
+
+            val d = cbl_find(analyze_bodies(units, t), s"W$n").unwrap()
+            val at = (f: string) -> l.field_offset(d, f).unwrap()
+            val ours = bic_seven([l.size(Struct(d)), l.size(d.fields[1].1), l.size(d.fields[3].1), at("b"), at("c"), at("d"), at("e")])
+
+            // LLVM's: the type as it is emitted, measured from null.
+            var defs: Buf[IrTypeDef] = buf()
+
+            defs.push(struct_type_def(d, l).unwrap())
+
+            val def = type_def_render(held_type_defs(l, defs)[0])
+            val name = def.slice(0, def.index_of(" = ").unwrap())
+            val step = (path: string) -> s"i32 ptrtoint (ptr getelementptr ($name, ptr null, $path) to i32)"
+            val index = (k: usize) -> s"i32 0, i32 ${struct_field_index(l, d, k)}"
+            val theirs = bic_numbers(bic_clang(cc, t, s"$dir/x.ll", s"$def\n@z = global [7 x i32] [" +
+                                               step("i32 1") + s", i32 ${l.size(d.fields[1].1)}, " +
+                                               s"i32 ptrtoint (ptr getelementptr ($name, ptr null, i32 0, i32 " +
+                                               s"${struct_field_index(l, d, 3)}, i32 2) to i32), " +
+                                               step(index(1)) + ", " + step(index(2)) + ", " + step(index(3)) + ", " +
+                                               step(index(4)) + "]\n"))
+            // The array's own size is where its third element would be, less where it begins.
+            val ours_in_llvm = bic_seven([l.size(Struct(d)), l.size(d.fields[1].1), at("d") + l.size(d.fields[3].1),
+                                          at("b"), at("c"), at("d"), at("e")])
+
+            if ours_in_llvm != theirs then wrong.push(s"${t.triple} $n: sysl $ours_in_llvm, LLVM $theirs of $def")
+
+            if n > 128 && c_stops then continue
+
+            val c = bic_numbers(bic_clang(cc, t, s"$dir/x.c", bic_fill("""
+                #if @N == 128 && defined(__SIZEOF_INT128__)
+                typedef unsigned __int128 T;
+                #else
+                typedef unsigned _BitInt(@N) T;
+                #endif
+                struct W { unsigned char a; T b; unsigned char c; T d[2]; unsigned char e; };
+                int z[] = { sizeof(struct W), sizeof(T), sizeof(T[2]), __builtin_offsetof(struct W, b),
+                    __builtin_offsetof(struct W, c), __builtin_offsetof(struct W, d), __builtin_offsetof(struct W, e) };
+                """, [n])))
+
+            if ours != c then wrong.push(s"${t.triple} $n: sysl $ours, clang $c")
+
+            asked += 1
+
+    remove_dir_all(dir).unwrap_or(())
+
+    if triples.is_empty() then skip("this clang has none of the back ends these machines need")
+
+    assert(wrong.is_empty(), join(wrong.view(), "\n"))
+    assert(asked > 100)
+end bic_every_layout_agrees
+
+// ---- refused where C has no such integer ------------------------------------------------------
+
+private bic_said(target: string, text: string) -> string
+    val t = target_named(target).unwrap()
+    var units = std_units(std_root().unwrap(), t).unwrap()
+    val parsed = parse(source_of("t.sysl", text), t)
+
+    assert(parsed.ok())
+    units.push(parsed.program)
+
+    val done = analyze_bodies(units, t)
+
+    if !done.reported.is_empty() then return done.reported[0].diag.message
+
+    val whole = program_of(done, "")
+
+    _ = post_analysis_checks(done.an, whole, buf())
+    analysis_report(errors_of(done.an.diagnostics()))
+end bic_said
+
+@test("an integer wider than C has on a machine is refused by name in an extern, an export, a function pointer and a tail, and taken where C has one")
+bic_too_wide_is_refused()
+    if std_root().is_err() then skip("the standard module's source is not on this machine")
+
+    val cases: []const string = [
+        "extern f(x: i256)\nf(1)\n",
+        "extern f() -> i136\nprintln(f() == 0)\n",
+        "@export(\"g\") g(x: u129) -> int = 1\n",
+        "@export(\"g\") g() -> u300 = 1\n",
+        "extern f(h: *extern(i256) -> int)\nh(x: i256) -> int = 1\nf(h)\n",
+        "extern f(n: int, ...)\nf(1, i256(1))\n"]
+
+    for c in cases
+        for t in ["aarch64-macos", "wasm32-wasi"]
+            val said = bic_said(t, c)
+
+            assert(said.contains("has no integer that wide"), s"$t: '$said' for\n$c")
+
+        assert_eq(bic_said("x86_64-linux", c), "")
+end bic_too_wide_is_refused

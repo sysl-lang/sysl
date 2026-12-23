@@ -1,0 +1,526 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.math.bigint.{BigInt, from_int, mod_floor, pow, shr}
+
+// **An integer as memory holds it, where LLVM's own answer is not the layout's** -- a pass over each
+// finished function and over the module's types and constants, run last.
+//
+// Two things LLVM says about an `iN` in memory are not what sysl and C say.
+//
+// **The bits above an odd width.** A `u12` takes two bytes, and C leaves the four bits above it
+// unspecified: clang writes a negative `_BitInt(12)` with them set, and reads one by cutting them off.
+// LLVM takes a `load i12` to find them clear, and builds a comparison on that, so an `i12` of -5 that C
+// wrote was `-5` when printed and not equal to `-5`. The whole storage is therefore what is read, and cut
+// down; and what is written, with the bits above the value clear.
+//
+// **Where a wide integer sits.** `TargetLayout` gives an integer of more than 64 bits the boundary C's
+// ABI gives `_BitInt(N)` (`WideInts`), which on x86-64 and RISC-V is 8 where LLVM's is 16: LLVM would put
+// an `i96` behind a byte at offset 16 and end an `i136` at 32 bytes, and no spelling of a type says
+// otherwise. So inside an aggregate, and as the element an address steps over, such an integer is an
+// array of words with the size and the boundary the layout has, and every access to one states its
+// boundary.
+//
+// A register always holds the integer itself. What changes is a type an aggregate is made of, and the
+// values going in and out of one, which is why it is said here once rather than at every place that
+// builds, takes apart, indexes or stores an aggregate. An anonymous aggregate in a register is left as
+// it is written (`{ i12, i1 }` is what LLVM's own checked arithmetic answers); one in memory is not.
+
+// What the pass knows of the module: its layout, the fields of each named type as the emitter wrote
+// them, and the function being rewritten.
+struct IntStorage
+    layout: TargetLayout
+    fields: Map[string, Buf[LType]]
+    n: int
+    out: Buf[Inst]
+
+    // One slot per word array the function converts through, by the rendered type.
+    slots: Map[string, Val]
+    allocas: Buf[Inst]
+end IntStorage
+
+// A pass over a module whose named types are `defs`.
+int_storage(l: TargetLayout, defs: Buf[IrTypeDef]) -> &IntStorage
+    var fields: Map[string, Buf[LType]] = map()
+
+    for d in defs
+        fields.put(d.name, d.fields)
+
+    IntStorage(l, fields, 0, buf(), map(), buf())
+end int_storage
+
+// ---- the types ------------------------------------------------------------------------------
+
+// The integer an access to an `iN` in memory names: itself where its bits fill its bytes, and
+// otherwise the whole of its storage. A `bool`'s bit is written as a byte of 0 or 1 by both languages.
+private is_moved(l: TargetLayout, n: int) -> int =
+    if n == 1 || n % 8 == 0 then n else int(l.int_room(n)) * 8
+
+// The type an `iN` has inside an aggregate and as an element stepped over: one whose LLVM size and
+// boundary are the layout's.
+private is_elem_int(l: TargetLayout, n: int) -> LType
+    val m = is_moved(l, n)
+
+    if n <= 64 then return LInt(m)
+
+    val a = l.int_boundary(n)
+
+    if a == l.llvm_int_boundary(n) then return LInt(m)
+
+    LArr(int(l.int_room(n) / a), LInt(int(a) * 8))
+end is_elem_int
+
+// The type of a member of an aggregate, or of an element.
+private is_elem(l: TargetLayout, t: LType) -> LType = t match
+    LInt(n) -> is_elem_int(l, n)
+    LArr(n, e) -> LArr(n, is_elem(l, *e))
+    LStruct(fs) -> LStruct(is_elems(l, fs))
+    LPackedStruct(fs) -> LPackedStruct(is_elems(l, fs))
+    other -> other
+
+private is_elems(l: TargetLayout, ts: Buf[LType]) -> Buf[LType]
+    var out: Buf[LType] = buf()
+
+    for t in ts
+        out.push(is_elem(l, t))
+
+    out
+end is_elems
+
+// The type of a value in a register: an integer is itself, an array's elements are held as memory holds
+// them, and an anonymous aggregate keeps its members.
+private is_reg_ty(l: TargetLayout, t: LType) -> LType = t match
+    LArr(n, e) -> LArr(n, is_elem(l, *e))
+    LStruct(fs) ->
+        var out: Buf[LType] = buf()
+
+        for f in fs
+            out.push(is_reg_ty(l, f))
+
+        LStruct(out)
+    other -> other
+
+// The type storage is made at: an integer whose bits do not fill its bytes is its whole storage, and
+// a byte-wide one keeps its own type, whose room is never less than the layout's.
+private is_slot_ty(l: TargetLayout, t: LType) -> LType = t match
+    LInt(n) -> LInt(is_moved(l, n))
+    other -> is_elem(l, other)
+
+// Whether a member of this type is held as anything but itself.
+private is_elem_odd(l: TargetLayout, t: LType) -> bool = t match
+    LInt(n) -> is_int_odd(l, n)
+    LArr(_, e) -> is_elem_odd(l, *e)
+    LStruct(fs) -> is_any_odd(l, fs)
+    LPackedStruct(fs) -> is_any_odd(l, fs)
+    _ -> false
+
+private is_any_odd(l: TargetLayout, ts: Buf[LType]) -> bool
+    for t in ts
+        if is_elem_odd(l, t) then return true
+
+    false
+end is_any_odd
+
+private is_int_odd(l: TargetLayout, n: int) -> bool =
+    n != 1 && (n % 8 != 0 || n > 64 && l.int_boundary(n) != l.llvm_int_boundary(n))
+
+// ---- the constants --------------------------------------------------------------------------
+
+// A constant `iN` as the member type `to` that `is_elem_int` or `is_moved` gave it.
+private is_const(v: Val, n: int, to: LType) -> Val = v match
+    VInt(x) ->
+        val bits = mod_floor(x, pow(from_int(2), usize(n)))
+
+        to match
+            LArr(count, word) ->
+                val width = *word match
+                    LInt(w) -> w
+                    _ -> 64
+                var words: Buf[IrArg] = buf()
+
+                for k in 0..<count
+                    words.push(ir_arg(*word, VInt(mod_floor(shr(bits, usize(k * width)), pow(from_int(2), usize(width))))))
+
+                VArray(words)
+            _ -> if n % 8 == 0 then v else VInt(bits)
+    other -> other
+
+// A constant of type `t` as storage holds one, or, where `held` is false, as a register does.
+private is_value(l: TargetLayout, v: Val, t: LType, held: bool) -> Val = v match
+    VInt(_) -> t match
+        LInt(n) -> if held && is_int_odd(l, n) then is_const(v, n, is_elem_int(l, n)) else v
+        _ -> v
+    VAgg(fs) -> VAgg(is_members(l, fs, held || !is_anonymous(t)))
+    VPackedAgg(fs) -> VPackedAgg(is_members(l, fs, true))
+    VArray(es) -> VArray(is_members(l, es, true))
+    VGep(ty, base, idx) -> VGep(is_elem(l, ty), base, idx)
+    VPtrToInt(ty, x) -> VPtrToInt(ty, is_value(l, *x, LPtr, false))
+    VConstArith(op, ty, a, b) -> VConstArith(op, ty, is_value(l, *a, ty, false), is_value(l, *b, ty, false))
+    _ -> v
+
+private is_anonymous(t: LType) -> bool = t match
+    LStruct(_) -> true
+    _ -> false
+
+private is_members(l: TargetLayout, args: Buf[IrArg], held: bool) -> Buf[IrArg]
+    var out: Buf[IrArg] = buf()
+
+    for a in args
+        out.push(IrArg(if held then is_elem(l, a.ty) else is_reg_ty(l, a.ty), is_value(l, a.value, a.ty, held), a.attrs))
+
+    out
+end is_members
+
+// ---- signatures, type definitions, storage --------------------------------------------------
+
+private is_attrs(l: TargetLayout, attrs: Buf[IrAttr]) -> Buf[IrAttr]
+    var out: Buf[IrAttr] = buf()
+
+    for a in attrs
+        out.push(a match
+            AttrSRet(t) -> AttrSRet(is_named_storage(l, t))
+            AttrByVal(t) -> AttrByVal(is_named_storage(l, t))
+            other -> other)
+
+    out
+end is_attrs
+
+// What an attribute says is behind a pointer: an aggregate as memory holds it. A lone integer there was
+// already named by its storage (`cabi.sysl`).
+private is_named_storage(l: TargetLayout, t: LType) -> LType = t match
+    LInt(_) -> t
+    _ -> is_elem(l, t)
+
+private is_fn_type(l: TargetLayout, f: IrFnType) -> IrFnType
+    var params: Buf[IrParam] = buf()
+
+    for p in f.params
+        params.push(p with { ty = is_reg_ty(l, p.ty), attrs = is_attrs(l, p.attrs) })
+
+    f with { ret = is_reg_ty(l, f.ret), params = params, ret_attrs = is_attrs(l, f.ret_attrs) }
+end is_fn_type
+
+private is_sig(l: TargetLayout, s: IrFuncSig) -> IrFuncSig = s with { ty = is_fn_type(l, s.ty) }
+
+// The named types as memory holds them, a type holding no such integer as it was.
+held_type_defs(l: TargetLayout, defs: Buf[IrTypeDef]) -> Buf[IrTypeDef]
+    var out: Buf[IrTypeDef] = buf()
+
+    for d in defs
+        out.push(if is_any_odd(l, d.fields) then d with { fields = is_elems(l, d.fields) } else d)
+
+    out
+end held_type_defs
+
+private is_global(l: TargetLayout, g: IrGlobal) -> IrGlobal
+    val value: Option[Val] = g.value match
+        Some(v) ->
+            g.ty match
+                LInt(n) if is_moved(l, n) != n -> Some(is_const(v, n, LInt(is_moved(l, n))))
+                LInt(_) -> Some(v)
+                _ -> Some(is_value(l, v, g.ty, true))
+        None -> None
+
+    g with { ty = is_slot_ty(l, g.ty), value = value }
+end is_global
+
+// The module with every type, constant and function of it as memory holds them. A function already
+// printed was rewritten before it was (`codegen.sysl`'s `compact_from`), and has its signature left.
+int_storage_lower(s: &IntStorage, m: IrModule) -> IrModule
+    val l = s.layout
+    var funcs: Buf[IrFunc] = buf()
+    var thunks: Buf[IrFunc] = buf()
+    var runtime: Buf[IrRuntime] = buf()
+    var imports: Buf[IrFuncSig] = buf()
+    var globals: Buf[IrGlobal] = buf()
+
+    for f in m.funcs
+        funcs.push(int_storage_func(s, f))
+
+    for f in m.thunks
+        thunks.push(int_storage_func(s, f))
+
+    for item in m.runtime
+        runtime.push(item match
+            RtEmitted(f) -> RtEmitted(int_storage_func(s, f))
+            other -> other)
+
+    for sig in m.imports
+        imports.push(is_sig(l, sig))
+
+    for g in m.globals
+        globals.push(is_global(l, g))
+
+    m with
+        structs = held_type_defs(l, m.structs)
+        enums = held_type_defs(l, m.enums)
+        boxes = held_type_defs(l, m.boxes)
+        imports = imports
+        globals = globals
+        runtime = runtime
+        funcs = funcs
+        thunks = thunks
+        entry = m.entry.map((f) -> int_storage_func(s, f))
+        init = m.init.map((i) -> i with { func = int_storage_func(s, i.func) })
+end int_storage_lower
+
+// ---- one function ---------------------------------------------------------------------------
+
+// The function with every access to an integer, and every aggregate holding one, as memory holds it. A
+// function touching none is the one handed in.
+int_storage_func(s: &IntStorage, f: IrFunc) -> IrFunc
+    val sig = is_sig(s.layout, f.sig)
+
+    if !is_touched(s, f) then return f with { sig = sig }
+
+    s.n = 0
+    s.slots = map()
+    s.allocas = buf()
+
+    var blocks: Buf[IrBlock] = buf()
+
+    for b in f.blocks
+        s.out = buf()
+
+        for i in b.instrs
+            is_inst(s, i)
+
+        val term = b.terminator.map((t) -> t match
+            InRet(Some(ty), Some(v)) -> InRet(Some(is_reg_ty(s.layout, ty)), Some(is_value(s.layout, v, ty, false)))
+            other -> other)
+
+        blocks.push(IrBlock(b.label, s.out, term))
+
+    if !s.allocas.is_empty()
+        var first: Buf[Inst] = buf()
+
+        for a in s.allocas
+            first.push(a)
+
+        for i in blocks[0].instrs
+            first.push(i)
+
+        blocks[0] = blocks[0] with { instrs = first }
+    end if
+
+    ir_func(sig, blocks)
+end int_storage_func
+
+// Whether anything in the function is rewritten.
+private is_touched(s: &IntStorage, f: IrFunc) -> bool
+    for b in f.blocks
+        for i in b.instrs
+            if is_touching(s, i) then return true
+
+        b.terminator match
+            Some(InRet(Some(ty), Some(v))) -> if is_reg_odd(s.layout, ty) || is_const_agg(v) then return true
+            _ -> ()
+
+    false
+end is_touched
+
+private is_touching(s: &IntStorage, i: Inst) -> bool
+    val l = s.layout
+
+    i match
+        InAlloca(_, t, _) -> is_elem_odd(l, t)
+        InLoad(_, t, _, _, _) -> is_elem_odd(l, t)
+        InStore(t, v, _, _, _) -> is_elem_odd(l, t) || is_const_agg(v)
+        InGep(_, t, _, _) -> is_elem_odd(l, t)
+        InGepInBounds(_, t, _, _) -> is_elem_odd(l, t)
+        InExtract(_, t, agg, idx) -> is_reg_odd(l, t) || is_const_agg(agg) || is_member_odd(s, t, idx)
+        InInsert(_, t, agg, vt, v, idx) ->
+            is_reg_odd(l, t) || is_const_agg(agg) || is_const_agg(v) || is_elem_odd(l, vt)
+        InSelect(_, _, t, a, b, _) -> is_reg_odd(l, t) || is_const_agg(a) || is_const_agg(b)
+        InCall(_, ret, _, args, _, _, _, _) ->
+            if is_reg_odd(l, ret) then return true
+
+            for a in args
+                if is_reg_odd(l, a.ty) || is_const_agg(a.value) then return true
+
+            false
+        InAsm(_, _, _, _, args, _) ->
+            for a in args
+                if is_reg_odd(l, a.ty) then return true
+
+            false
+        _ -> false
+end is_touching
+
+// Whether a value of this type is held in a register as anything but what it says.
+private is_reg_odd(l: TargetLayout, t: LType) -> bool = t match
+    LArr(_, e) -> is_elem_odd(l, *e)
+    LStruct(fs) ->
+        for f in fs
+            if is_reg_odd(l, f) then return true
+
+        false
+    _ -> false
+
+private is_const_agg(v: Val) -> bool = v match
+    VAgg(_) -> true
+    VPackedAgg(_) -> true
+    VArray(_) -> true
+    VGep(_, _, _) -> true
+    VPtrToInt(_, _) -> true
+    VConstArith(_, _, _, _) -> true
+    _ -> false
+
+private is_member_odd(s: &IntStorage, t: LType, idx: Buf[int]) -> bool = is_member(s, t, idx) match
+    Some(m) -> is_elem_odd(s.layout, m)
+    None -> false
+
+// The integer width of the member of `t` these indices reach, where it is one held as something else: a
+// member of an anonymous aggregate in a register is not.
+private is_member(s: &IntStorage, t: LType, idx: Buf[int]) -> Option[LType]
+    var at = t
+    var held = false
+
+    for i in idx
+        at match
+            LNamed(name) ->
+                s.fields.get(name) match
+                    Some(fs) -> at = fs[usize(i)]
+                    None -> return None
+
+                held = true
+            LArr(_, e) ->
+                at = *e
+                held = true
+            LStruct(fs) -> at = fs[usize(i)]
+            _ -> return None
+
+    if held then Some(at) else None
+end is_member
+
+private is_fresh(s: &IntStorage) -> Val
+    s.n += 1
+    VReg(s"int.held.${s.n}")
+end is_fresh
+
+// The slot a word array is turned into its integer through, made once in the function's first block.
+private is_slot(s: &IntStorage, t: LType, align: int) -> Val
+    val key = l_render(t)
+
+    s.slots.get(key) match
+        Some(v) -> return v
+        None -> ()
+
+    val slot = VReg(s"int.words.${s.slots.len()}")
+
+    s.slots.put(key, slot)
+    s.allocas.push(InAlloca(slot, t, Some(align)))
+    slot
+end is_slot
+
+// The boundary to state on an access to an `iN` that states none, where LLVM would assume a larger.
+private is_align(l: TargetLayout, n: int, align: Option[int]) -> Option[int] =
+    if align.is_none() && n > 64 && l.int_boundary(n) < l.llvm_int_boundary(n) then Some(int(l.int_boundary(n))) else align
+
+// The register `v` of `iN`, or a constant, widened to `im`.
+private is_widened(s: &IntStorage, v: Val, n: int, m: int) -> Val = v match
+    VReg(_) ->
+        if n == m then return v
+
+        val wide = is_fresh(s)
+
+        s.out.push(InCast(wide, CastZExt, LInt(n), v, LInt(m)))
+        wide
+    _ -> is_const(v, n, LInt(m))
+
+private is_inst(s: &IntStorage, i: Inst)
+    val l = s.layout
+
+    i match
+        InAlloca(d, t, align) -> s.out.push(InAlloca(d, is_slot_ty(l, t), align))
+        InLoad(d, LInt(n), p, acc, align) if is_int_odd(l, n) ->
+            val m = is_moved(l, n)
+
+            if m == n
+                s.out.push(InLoad(d, LInt(n), p, acc, is_align(l, n, align)))
+                return
+            end if
+
+            val whole = is_fresh(s)
+
+            s.out.push(InLoad(whole, LInt(m), p, acc, is_align(l, n, align)))
+            s.out.push(InCast(d, CastTrunc, LInt(m), whole, LInt(n)))
+        InStore(LInt(n), v, p, acc, align) if is_int_odd(l, n) ->
+            val m = is_moved(l, n)
+
+            s.out.push(InStore(LInt(m), is_widened(s, v, n, m), p, acc, is_align(l, n, align)))
+        InLoad(d, t, p, acc, align) -> s.out.push(InLoad(d, is_reg_ty(l, t), p, acc, align))
+        InStore(t, v, p, acc, align) -> s.out.push(InStore(is_reg_ty(l, t), is_value(l, v, t, false), p, acc, align))
+        InGep(d, t, p, idx) -> s.out.push(InGep(d, is_elem(l, t), p, idx))
+        InGepInBounds(d, t, p, idx) -> s.out.push(InGepInBounds(d, is_elem(l, t), p, idx))
+        InExtract(d, t, agg, idx) -> is_extract(s, d, t, agg, idx)
+        InInsert(d, t, agg, vt, v, idx) -> is_insert(s, i)
+        InSelect(d, c, t, a, b, ct) ->
+            s.out.push(InSelect(d, c, is_reg_ty(l, t), is_value(l, a, t, false), is_value(l, b, t, false), ct))
+        InCall(d, ret, callee, args, ret_attrs, callee_type, fast, must_tail) ->
+            var handed: Buf[IrArg] = buf()
+
+            for a in args
+                handed.push(IrArg(is_reg_ty(l, a.ty), is_value(l, a.value, a.ty, false), is_attrs(l, a.attrs)))
+
+            s.out.push(InCall(d, is_reg_ty(l, ret), callee, handed, is_attrs(l, ret_attrs),
+                              callee_type.map((f) -> is_fn_type(l, f)), fast, must_tail))
+        InAsm(d, ret, text, cons, args, reach) ->
+            s.out.push(InAsm(d, is_reg_ty(l, ret), text, cons, is_members(l, args, false), reach))
+        _ -> s.out.push(i)
+end is_inst
+
+private is_extract(s: &IntStorage, d: Val, t: LType, agg: Val, idx: Buf[int])
+    val l = s.layout
+    val from = is_value(l, agg, t, false)
+
+    is_member(s, t, idx) match
+        Some(LInt(n)) if is_int_odd(l, n) ->
+            val held = is_elem_int(l, n)
+            val part = is_fresh(s)
+            val m = is_moved(l, n)
+
+            s.out.push(InExtract(part, is_reg_ty(l, t), from, idx))
+
+            // The storage as one integer, which a word array becomes in memory.
+            val whole = held match
+                LArr(_, _) ->
+                    val a = int(l.int_boundary(n))
+                    val slot = is_slot(s, held, a)
+                    val r = if m == n then d else is_fresh(s)
+
+                    s.out.push(InStore(held, part, slot, AccPlain, Some(a)))
+                    s.out.push(InLoad(r, LInt(m), slot, AccPlain, Some(a)))
+                    r
+                _ -> part
+
+            if m != n then s.out.push(InCast(d, CastTrunc, LInt(m), whole, LInt(n)))
+        _ -> s.out.push(InExtract(d, is_reg_ty(l, t), from, idx))
+end is_extract
+
+private is_insert(s: &IntStorage, i: Inst) = i match
+    InInsert(d, t, agg, vt, v, idx) ->
+        val l = s.layout
+        val into = is_value(l, agg, t, false)
+
+        is_member(s, t, idx) match
+            Some(LInt(n)) if is_int_odd(l, n) ->
+                val held = is_elem_int(l, n)
+                val part = (held, v) match
+                    (LArr(_, _), VReg(_)) ->
+                        val a = int(l.int_boundary(n))
+                        val m = is_moved(l, n)
+                        val wide = is_widened(s, v, n, m)
+                        val slot = is_slot(s, held, a)
+                        val r = is_fresh(s)
+
+                        s.out.push(InStore(LInt(m), wide, slot, AccPlain, Some(a)))
+                        s.out.push(InLoad(r, held, slot, AccPlain, Some(a)))
+                        r
+                    (LInt(m), VReg(_)) -> is_widened(s, v, n, m)
+                    _ -> is_const(v, n, held)
+
+                s.out.push(InInsert(d, is_reg_ty(l, t), into, held, part, idx))
+            _ -> s.out.push(InInsert(d, is_reg_ty(l, t), into, is_reg_ty(l, vt), is_value(l, v, vt, false), idx))
+    _ -> s.out.push(i)
