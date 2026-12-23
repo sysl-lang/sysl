@@ -2,7 +2,7 @@ module sh.sysl.compiler
 
 import sysl.buf.{Buf, buf}
 import sysl.container.{Set, set}
-import sysl.fs.{entries, make_dir_all, make_temp_dir, metadata, pending_name, publish_file, read_bytes, remove_dir_all, remove_file}
+import sysl.fs.{entries, make_dir_all, make_temp_dir, metadata, pending_name, publish_file, remove_dir_all, remove_file}
 import sysl.slices.sort_by
 import sysl.text.{from_utf8_unchecked, Search}
 
@@ -36,6 +36,10 @@ private var std_held_for: string = ""
 private var std_held: Buf[string] = buf()
 private var std_held_archive: string = ""
 private var std_held_ok: bool = false
+
+// What a library's build says where a file of it was edited under the build.
+const StdMoved: string = "a file of the library changed while the library was being compiled, so what was built is of " +
+    "neither text and was not kept — run the command again"
 
 // The artifact for a machine at an optimization level, built at the path both ends agree on when what
 // is there is not one.
@@ -219,6 +223,7 @@ std_artifact_at(root: string, path: string, fingerprint: string, t: Target,
 
         write_std_artifact(units, root, path, fingerprint, machine, level) match
             Ok(made) -> Ok(made)
+            Err(err) if err == StdMoved -> Err(err)
             Err(err) -> Err(std_rebuild_failure(err, std_toolchain(t)))
 
 // What a compilation is told when the artifact it needed was not there and could not be built: the
@@ -373,7 +378,7 @@ std_files(root: string, t: Target) -> Result[Buf[(string, string)], string]
 
     for item in carried
         // C is bytes, not text: a Latin-1 byte in a copyright comment is still a file to hash.
-        val bytes = read_bytes(item) match
+        val bytes = build_bytes(item) match
             Err(e) -> return Err(s"cannot read ${io_refusal(item, e)}")
             Ok(got) -> got
 
@@ -534,6 +539,13 @@ private root_members(clang: string, archiver: string, staging: string, out: stri
             return Err(why)
         Ok(_) -> ()
 
+    // A profile or an `.incbin` clang read for itself, edited since the key was made.
+    moved_reason() match
+        Some(why) ->
+            _ = remove_file(pending)
+            return Err(why)
+        None -> ()
+
     publish_file(pending, out) match
         Err(_) ->
             _ = remove_file(pending)
@@ -559,7 +571,7 @@ private write_half(half: LibraryHalf, root: string, out: string, fingerprint: st
     var members: Buf[string] = buf()
 
     val made = build_members(clang, archiver, staging, root, out, half.text,
-                             syslib_metadata_ir(meta, t), &members, t, probed, level)
+                             syslib_metadata_ir(meta, t), &members, t, probed, level, fingerprint)
 
     discard_members(members)
 
@@ -692,7 +704,8 @@ end defer_new
 // discarded whichever of them failed.
 private build_members(clang: string, archiver: string, staging: string, root: string, out: string,
                       ir: string, meta_ir: string, members: *Buf[string], t: Target,
-                      probed: PkgAnswer, level: string) -> Result[unit, string]
+                      probed: PkgAnswer, level: string, fingerprint: string) -> Result[unit, string]
+    val moves = build_moves()
     val code = s"$staging/$SyslibCodeMember"
     val smeta = s"$staging/$SyslibMetadataMember"
 
@@ -725,6 +738,11 @@ private build_members(clang: string, archiver: string, staging: string, root: st
         // another matter, which is why the answer arrives as an argument.
         compile_c(clang, unit.src, obj, t, level, probed, unit.macros, unit.includes)?
         members.push(obj)
+
+    // **An artifact is of one text of its library, the one its fingerprint names.** A build that reads
+    // each file once has only that one (`build_reads.sysl`), so for it this asks what clang read;
+    // anywhere else the library is read again and held to the fingerprint.
+    if build_moves() != moves || std_fingerprint(root, t).unwrap_or("") != fingerprint then return Err(StdMoved)
 
     val pending = pending_name(out)
 

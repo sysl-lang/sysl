@@ -151,6 +151,12 @@ private run_cli_command(args: []const string, say: string -> unit, note: string 
     // reached by no command's arguments -- builds with the compiler the person chose.
     name_cc(named_cc_of(args))
 
+    // A command that keeps what it builds reads each file once (`build_reads.sysl`). One that writes
+    // the project, or answers an editor, reads the disk each time.
+    if keeps_builds(args[1]) then begin_build_reads()
+
+    defer end_build_reads()
+
     args[1] match
         "emit-ast" -> emit_ast_command(args, say, note)
         "emit-typed" -> emit_typed_command(args, say, note)
@@ -1839,6 +1845,21 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
         return tested_in_child(file, note, report, within, shards, build_jobs)
     end if
 
+    // From here each file is read once, for the key and the compilation alike (`build_reads.sysl`).
+    begin_build_reads()
+
+    // The link child takes the suite the build child compiled (`test_child.sysl`) rather than compiling
+    // it, and holds what it reads of the project to what that process read.
+    val stashed = test_build_stashed() match
+        None -> None
+        Some(at) -> stash_read(at) match
+            None ->
+                note(refused(s"the compiled tests at $at could not be read"))
+                return Failed
+            Some(s) ->
+                take_reads(s.reads)
+                Some(s)
+
     // In a shard's child, the files this shard builds stand where `--file`'s names do for the build,
     // and `--file`'s own still choose what runs (`test_shards.sysl`).
     val shard = test_shard()
@@ -1887,8 +1908,12 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     //
     // **A `--file` run builds only the files it needs** (`test_selection.sysl`), so it has an entry of
     // its own, under its names; the whole tree's binary holds every test and answers it too.
+    //
+    // **The link child is handed the key** the suite was compiled under, and asks for no binary: the one
+    // it is to make is the answer (`StashedBuild.key`).
     val narrowing = !std && narrows_tests(building)
-    val keys = if narrowing then run_cache_keys_for(narrowed_test_command("test", building), "test", file,
+    val keys = if stashed.is_some() then twice(stashed.unwrap().key)
+    else if narrowing then run_cache_keys_for(narrowed_test_command("test", building), "test", file,
                                                      named, level, cc)
     else twice(run_cache_key_for(if std then "test --std" else "test", file, named, level, cc))
 
@@ -1901,7 +1926,7 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
 
     // A cached suite was compiled without the report being asked for, so one that wants
     // `--explain-escapes` or `--explain-borrows` compiles again, as `run` does.
-    val replay = !explaining()
+    val replay = !explaining() && stashed.is_none()
 
     if replay
         cached_test_build(keys.0) match
@@ -1918,9 +1943,6 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
 
     // What this build's C reads is gathered afresh: it is part of where the binary is kept.
     clear_files_read()
-
-    // The link child takes the suite the build child compiled (`test_child.sysl`) rather than compiling it.
-    val stashed = test_build_stashed()
 
     val made_build = if std then std_test_build_of(file, named)
     else if stashed.is_some() then test_build_restored(file, named, stashed.unwrap())
@@ -1968,19 +1990,22 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     if selected_in(build.tests, opts.filters, building).is_empty()
         return tests_run(file, "", build.tests, opts, seconds, false, run, note, report, within, keep, shard)
 
+    // A narrowing that left nothing out built the whole tree, which is kept as the whole tree's.
+    val key = if build.dropped_files > 0 then keys.0 else keys.1
+
     // **A build child links nothing itself**: it hands the compiled suite to a fresh child and exits
     // (`test_child.sysl`), so the link's clangs never run beside what the compilation left behind.
     if !std && stashed.is_none()
         test_build_child() match
             Some(child) ->
+                val read = files_read_since(0)
+
                 return stash_written(child.0, StashedBuild(build.emitted.text, build.emitted.links,
-                                                           build.emitted.archives, build.tests,
-                                                           files_read_since(0), build.dropped_files), note)
+                                                           build.emitted.archives, build.tests, read,
+                                                           noted_digests(read), key, reads_handed(),
+                                                           build.dropped_files), note)
             None -> ()
     end if
-
-    // A narrowing that left nothing out built the whole tree, which is kept as the whole tree's.
-    val key = if build.dropped_files > 0 then keys.0 else keys.1
 
     val made = build_test_binary_cached(file, build, cc, level, key) match
         Err(refusal) ->
