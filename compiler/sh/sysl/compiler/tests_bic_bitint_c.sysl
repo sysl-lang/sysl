@@ -261,20 +261,38 @@ private bic_laid_sysl(n: int) -> string = bic_fill(raw"""
 
     """, [n])
 
-// The numbers of the one `[7 x i32]` global a module defines.
-private bic_numbers(ir: string) -> string
-    for line in lines_of(ir)
-        if line.starts_with("@z = ") then line.index_of("[7 x i32] ") match
-            Some(at) ->
-                val rest = line.slice(at + 10, line.bytes.len)
+// The seven words the global `z` is laid down as in a machine's assembly, each a line of its own:
+// `.long 48`, or whatever the machine calls a word. Read there and not in the IR, where an offset may
+// stay the expression that computes it.
+private bic_numbers(asm_text: string) -> string
+    var out: Buf[usize] = buf()
+    var inside = false
 
-                rest.index_of("]") match
-                    Some(stop) -> return rest.slice(0, stop + 1)
-                    None -> ()
-            None -> ()
+    for line in lines_of(asm_text)
+        if line.starts_with("z:") || line.starts_with("_z:")
+            inside = true
+        else if inside && out.len() < 7
+            out.push(bic_word(line))
 
-    s"no numbers in:\n$ir"
+    bic_seven(out.view())
 end bic_numbers
+
+// The number behind a data directive.
+private bic_word(line: string) -> usize
+    val b = line.bytes
+    var i: usize = 0
+    var n: usize = 0
+
+    while i < b.len && (b[i] == u8(' ') || b[i] == u8('\t')) do i += 1
+    while i < b.len && b[i] != u8(' ') && b[i] != u8('\t') do i += 1
+    while i < b.len && (b[i] == u8(' ') || b[i] == u8('\t')) do i += 1
+
+    while i < b.len && b[i] >= u8('0') && b[i] <= u8('9')
+        n = n * 10 + usize(b[i] - u8('0'))
+        i += 1
+
+    n
+end bic_word
 
 private bic_clang(cc: string, t: Target, file: string, text: string) -> string
     write_text(file, text).unwrap()
@@ -283,7 +301,7 @@ private bic_clang(cc: string, t: Target, file: string, text: string) -> string
 
     args.push(s"--target=${t.triple}")
     args.extend(machine_flags(t).view())
-    args.extend(["-S", "-emit-llvm", "-O1", "-Wno-override-module", "-o", "-", file])
+    args.extend(["-S", "-O1", "-Wno-override-module", "-o", "-", file])
 
     val got = capture(cc, args.view(), "", [], true).unwrap()
 
