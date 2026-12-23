@@ -1,0 +1,307 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{join, Search}
+
+// **A `--lib` root standing in for a coordinate is importable by whoever could import the
+// coordinate**, a dependency that reaches it only through another included. A dependency's files see
+// the project's modules, a root's among them, through their own import table and in no other way, so
+// the table of a package that never names the coordinate has to hold it too.
+//
+// The coordinate is `github.com/e/sparse`, module `sh.x.sparse`. `low` names it; `tool` depends on
+// `low` alone and imports `sh.x.sparse`. The root answers 7 and the published copy 1, so what a program
+// prints says which of the two it was built against.
+
+private lbt_temp() -> string = absolute_path(make_temp_dir("sysl-lbt").unwrap())
+
+private lbt_ready() -> bool = std_root().is_ok() && clang_available()
+
+private lbt_write(root: string, rel: string, text: string)
+    val at = s"$root/$rel"
+
+    make_dir_all(parent_of(at).unwrap_or(root)).unwrap()
+    write_text(at, text).unwrap()
+end lbt_write
+
+private lbt_manifest(name: string, deps: string) -> string =
+    s"package { name = \"$name\", version = \"1.0.0\" }\ndependencies { $deps }\n"
+
+private lbt_sparse_text(n: int) -> string =
+    "module sh.x.sparse\n\nstruct Source\n    n: int\n\n" +
+    s"source() -> Source = Source($n)\n\nsize(s: Source) -> int = s.n\n"
+
+private val lbt_coordinate = "sparse { git = \"github.com/e/sparse\", version = \"1.0.0\" }"
+
+// The source root, in `at/root`, whose manifest names it `name`.
+private lbt_root(at: string, name: string) -> string
+    lbt_write(at, "root/sysl.hocon", lbt_manifest(name, ""))
+    lbt_write(at, "root/sh/x/sparse/sparse.sysl", lbt_sparse_text(7))
+    s"$at/root"
+end lbt_root
+
+// The published copy, in the `vendor/` of `project`, sealed as a fetch leaves it.
+private lbt_published(project: string)
+    val dir = s"$project/vendor/github.com/e/sparse/@v1.0.0"
+
+    lbt_write(dir, "sysl.hocon", lbt_manifest("sparse", ""))
+    lbt_write(dir, "sh/x/sparse/sparse.sysl", lbt_sparse_text(1))
+    write_text(s"$dir.hash", s"${tree_hash(dir).unwrap()}\n").unwrap()
+end lbt_published
+
+private lbt_tool_text() -> string =
+    "module tool\n\nimport sh.x.sparse.{Source, source, size}\n\n" +
+    "made() -> Source = source()\n\nmeasured() -> int = size(made())\n"
+
+// `low`, `tool` and `app` side by side in `at`, with `block` the one of `app`'s that names `tool`.
+// `app`'s program hands `tool`'s value to the module it imports itself, so the two are one type.
+private lbt_chain(at: string, block: string)
+    lbt_write(at, "low/sysl.hocon", lbt_manifest("low", lbt_coordinate))
+    lbt_write(at, "low/low/low.sysl", "module low\n\nimport sh.x.sparse.source\n\nlow_n() -> int = source().n\n")
+    lbt_write(at, "tool/sysl.hocon", lbt_manifest("tool", "low { path = \"../low\" }"))
+    lbt_write(at, "tool/tool/tool.sysl", lbt_tool_text())
+    lbt_write(at, "app/sysl.hocon",
+              s"package { name = \"app\", version = \"1.0.0\" }\n$block { tool { path = \"../tool\" } }\n")
+    lbt_write(at, "app/app/tests_app.sysl", "module app\n@tests\n\nimport tool.measured\n\n" +
+              "@test(\"measures\")\nmeasures()\n    println(s\"measured ${measured()}\")\n    assert_eq(measured(), 7)\n")
+end lbt_chain
+
+private lbt_program(at: string)
+    lbt_write(at, "app/main.sysl", "import sh.x.sparse.size\n\nprintln(s\"${tool.measured()} ${size(tool.made())}\")\n")
+
+private lbt_cli(args: []string) -> (int, string)
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(args, (line) -> sink.push(line))
+
+    (code, join(lines.view(), "\n"))
+end lbt_cli
+
+// What a build of `project` with `libs` handed over prints, or what stopped it.
+private lbt_run(project: string, libs: []string) -> string
+    reset_search_paths()
+
+    for l in libs
+        add_lib_root(l)
+
+    val out_dir = lbt_temp()
+    val said = build_native_program(project, None, None, DefaultOptimization, Some(s"$out_dir/program")) match
+        Err(why) -> s"refused: ${failure_text(why)}"
+        Ok(made) ->
+            capture(made, [], "", [], true) match
+                Err(_) -> "the program that was built could not be run"
+                Ok(out) -> if out.status.ok() then out.text else s"exited badly: ${out.text}"
+
+    reset_search_paths()
+    remove_dir_all(out_dir).unwrap_or(())
+    said
+end lbt_run
+
+private lbt_drop(dir: string)
+    remove_dir_all(dir).unwrap_or(())
+
+// -- sysl test ----------------------------------------------------------------------------------------
+
+// `front` names the coordinate and takes `tool` for its tests; `tool` depends back on `front`.
+private lbt_cycle(expected: int) -> string
+    val ws = lbt_temp()
+
+    lbt_write(ws, "sysl.hocon", "workspace = [\"front\", \"tool\"]\n")
+    lbt_write(ws, "front/sysl.hocon", lbt_manifest("front", lbt_coordinate) +
+              "dev_dependencies { tool { workspace = true } }\n")
+    lbt_write(ws, "front/front/front.sysl", "module front\n\nimport sh.x.sparse.source\n\nfront_n() -> int = source().n\n")
+    lbt_write(ws, "front/front/tests_front.sysl", "module front\n@tests\n\nimport tool.measured\n\n" +
+              s"@test(\"measures\")\nmeasures()\n    assert_eq(measured(), $expected)\n    assert_eq(front_n(), $expected)\n")
+    lbt_write(ws, "tool/sysl.hocon", lbt_manifest("tool", "front { workspace = true }"))
+    lbt_write(ws, "tool/tool/tool.sysl", lbt_tool_text())
+    ws
+end lbt_cycle
+
+@test("lbt: a dev dependency that depends back on the member under test imports the root's module")
+lbt_a_dev_cycle_reaches_the_root()
+    if !lbt_ready() then return
+
+    val ws = lbt_cycle(7)
+    val root = lbt_root(ws, "sparse")
+    val got = lbt_cli(["sysl", "test", s"$ws/front", "--lib", root])
+
+    lbt_drop(ws)
+    assert_eq(got.0, Fine, got.1)
+end lbt_a_dev_cycle_reaches_the_root
+
+@test("lbt: and with no --lib the same cycle reads the published copy")
+lbt_a_dev_cycle_with_no_root()
+    if !lbt_ready() then return
+
+    val ws = lbt_cycle(1)
+
+    lbt_published(ws)
+
+    val got = lbt_cli(["sysl", "test", s"$ws/front"])
+
+    lbt_drop(ws)
+    assert_eq(got.0, Fine, got.1)
+end lbt_a_dev_cycle_with_no_root
+
+@test("lbt: sysl test reaches the root through a dev dependency and an ordinary one, with no cycle")
+lbt_tests_with_no_cycle()
+    if !lbt_ready() then return
+
+    for block in ["dev_dependencies", "dependencies"]
+        val at = lbt_temp()
+
+        lbt_chain(at, block)
+
+        val root = lbt_root(at, "sparse")
+        val got = lbt_cli(["sysl", "test", s"$at/app", "--lib", root])
+
+        lbt_drop(at)
+        assert_eq(got.0, Fine, s"$block: ${got.1}")
+end lbt_tests_with_no_cycle
+
+// -- sysl build ---------------------------------------------------------------------------------------
+
+@test("lbt: a built program and its dependency reach one copy of the root's module")
+lbt_a_build_reaches_the_root()
+    if !lbt_ready() then return
+
+    val at = lbt_temp()
+
+    lbt_chain(at, "dependencies")
+    lbt_program(at)
+
+    val said = lbt_run(s"$at/app", [lbt_root(at, "sparse")])
+
+    lbt_drop(at)
+    assert_eq(said, "7 7\n")
+end lbt_a_build_reaches_the_root
+
+@test("lbt: with no --lib the build reads the published copy")
+lbt_a_build_with_no_root()
+    if !lbt_ready() then return
+
+    val at = lbt_temp()
+
+    lbt_chain(at, "dependencies")
+    lbt_program(at)
+    lbt_published(s"$at/app")
+
+    val said = lbt_run(s"$at/app", [])
+
+    lbt_drop(at)
+    assert_eq(said, "1 1\n")
+end lbt_a_build_with_no_root
+
+// The root holds the module and names itself something else, so it is not the coordinate's package:
+// the dependency goes on reading the published copy, and never the root's module of the same name.
+@test("lbt: a root whose name matches no coordinate is not what the dependency imports")
+lbt_a_root_of_another_name()
+    if !lbt_ready() then return
+
+    val at = lbt_temp()
+
+    lbt_chain(at, "dependencies")
+    lbt_write(at, "app/main.sysl", "println(tool.measured())\n")
+    lbt_published(s"$at/app")
+
+    val said = lbt_run(s"$at/app", [lbt_root(at, "other")])
+
+    lbt_drop(at)
+    assert_eq(said, "1\n")
+end lbt_a_root_of_another_name
+
+// -- the import table ---------------------------------------------------------------------------------
+
+// What the graph of `at/app`, with the root `root`, has the package `tool` importing.
+private lbt_tool_imports(at: string, root: string) -> string
+    reset_search_paths()
+    add_lib_root(root)
+
+    val project = s"$at/app"
+    val said = resolve_graph(project, manifest_of_package(project).unwrap(), empty_sums(), s"$at/cache") match
+        Err(why) -> why
+        Ok(g) ->
+            var rows: Buf[string] = buf()
+
+            for p in g.packages
+                if p.canonical != "tool" then continue
+
+                for item in p.imports
+                    rows.push(s"${item.0}->${item.1}")
+
+            join(sorted_labels(rows).view(), " ")
+
+    reset_search_paths()
+    said
+end lbt_tool_imports
+
+@test("lbt: a mount on the stood-in coordinate does not travel, and the root's own dependency does")
+lbt_what_travels()
+    val at = lbt_temp()
+
+    lbt_chain(at, "dependencies")
+    lbt_write(at, "low/sysl.hocon", lbt_manifest("low",
+              "sparse { git = \"github.com/e/sparse\", version = \"1.0.0\", mount = \"sp\" }"))
+
+    val root = lbt_root(at, "sparse")
+
+    lbt_write(at, "root/sysl.hocon", lbt_manifest("sparse", "inner { path = \"../inner\" }"))
+    lbt_write(at, "inner/sysl.hocon", lbt_manifest("inner", ""))
+    lbt_write(at, "inner/inner/inner.sysl", "module inner\n")
+
+    val said = lbt_tool_imports(at, root)
+
+    lbt_drop(at)
+    assert_eq(said, "inner->inner.inner low->low.low sh.x.sparse->sh.x.sparse")
+end lbt_what_travels
+
+@test("lbt: a dependency's own module keeps its name over the root's")
+lbt_an_own_module_wins()
+    val at = lbt_temp()
+
+    lbt_chain(at, "dependencies")
+    lbt_write(at, "tool/sh/x/sparse/sparse.sysl", lbt_sparse_text(3))
+
+    val said = lbt_tool_imports(at, lbt_root(at, "sparse"))
+
+    lbt_drop(at)
+    assert_eq(said, "low->low.low")
+end lbt_an_own_module_wins
+
+// `tool` depending on `low` and on `side`, a package whose dependencies are `deps`.
+private lbt_beside(at: string, deps: string)
+    lbt_chain(at, "dependencies")
+    lbt_write(at, "tool/sysl.hocon", lbt_manifest("tool", "low { path = \"../low\" }, side { path = \"../side\" }"))
+    lbt_write(at, "side/sysl.hocon", lbt_manifest("side", deps))
+    lbt_write(at, "side/side/side.sysl", "module side\n")
+end lbt_beside
+
+@test("lbt: two major versions one root stands in for are one module, not a collision")
+lbt_two_majors_one_root()
+    val at = lbt_temp()
+
+    lbt_beside(at, "sparse { git = \"github.com/e/sparse/v2\", version = \"2.0.0\" }")
+
+    val said = lbt_tool_imports(at, lbt_root(at, "sparse"))
+
+    lbt_drop(at)
+    assert_eq(said, "low->low.low sh.x.sparse->sh.x.sparse side->side.side")
+end lbt_two_majors_one_root
+
+@test("lbt: another inherited package offering the root's module is refused, as beside the coordinate")
+lbt_an_inherited_tie_is_refused()
+    val at = lbt_temp()
+
+    lbt_beside(at, "twin { path = \"../twin\" }")
+    lbt_write(at, "twin/sysl.hocon", lbt_manifest("twin", ""))
+    lbt_write(at, "twin/sh/x/sparse/sparse.sysl", lbt_sparse_text(5))
+
+    val said = lbt_tool_imports(at, lbt_root(at, "sparse"))
+
+    lbt_drop(at)
+    assert_eq(said, "tool: 'sh.x.sparse' and 'sh.x.sparse' cannot both be imported — " +
+        "github.com.e.sparse and twin claim the same module, and both arrived through something else this " +
+        "project depends on. Name one of them in sysl.hocon with a 'mount' to say which name it takes here")
+end lbt_an_inherited_tie_is_refused
