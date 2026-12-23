@@ -877,8 +877,10 @@ private dck_destinations(prose: string) -> Buf[string]
                 j += 1
 
             var k = j
+            // A shortcode, `{{< ref "traits" >}}`, holds spaces and is taken whole.
+            val shortcode = dck_bytes_at(b, j, "{{")
 
-            while k < b.len && b[k] != u8(')') && !dck_is_space(b[k])
+            while k < b.len && b[k] != u8(')') && (shortcode || !dck_is_space(b[k]))
                 k += 1
 
             if k > j
@@ -913,11 +915,11 @@ private dck_published(root: string) -> Buf[DckPage]
         out.push(DckPage(dck_url_of(page), page, dck_heading_ids(lines), dck_destinations(dck_prose(lines))))
 
     // What the site copies as it stands, beside the pages' directory: a link may name one of these.
-    val static = root + "/../static"
+    val assets = root + "/../static"
 
-    if metadata(static).is_ok()
-        for file in dck_files(static, "").view()
-            val name = dck_relative(static, file)
+    if metadata(assets).is_ok()
+        for file in dck_files(assets, "").view()
+            val name = dck_relative(assets, file)
 
             out.push(DckPage(dck_target("/", name), name, buf(), buf()))
         end for
@@ -950,11 +952,39 @@ end dck_target
 
 private dck_dashless(s: string) -> string = dck_without(s, u8('-'))
 
+// A destination as the path it stands for, in the two forms juicer rewrites: a `ref` shortcode names
+// a page beside this one, and a relative `.md` names a FILE, read from this page's directory rather
+// than from the address the page is published at.
+private dck_written(page: string, dest: string) -> string
+    val opening = "{{< ref \""
+
+    if dest.starts_with(opening)
+        val named = dest[opening.len..]
+
+        return (named.index_of("\""), named.index_of(">}}")) match
+            (Some(quote), Some(close)) -> s"../${named[0..<quote]}/${named[(close + 3)..]}"
+            _ -> dest
+    end if
+
+    val cut = dest.index_of("#").unwrap_or(dest.len)
+    val file = dest[0..<cut]
+
+    if !file.ends_with(".md") || file.starts_with("/") || file.contains("://") then return dest
+
+    var at: usize = 0
+
+    for i in 0..<page.len
+        if page.bytes[i] == u8('/') then at = i + 1
+
+    dck_url_of(page[0..<at] + file) + dest[cut..]
+end dck_written
+
 // What is wrong with one link, if anything. A link to another site is not looked at; one written with
 // this site's own address is read as the path it is.
 private dck_complaint(from: DckPage, dest: string, pages: Buf[DckPage]) -> Option[string]
     val own = "https://sysl.sh/"
-    val local = if dest.starts_with(own) then dest[(own.len - 1)..] else dest
+    val written = dck_written(from.page, dest)
+    val local = if written.starts_with(own) then written[(own.len - 1)..] else written
 
     if local.contains("://") || local.starts_with("mailto:") then return None
 
@@ -1109,6 +1139,9 @@ dck_a_broken_anchor_is_named()
     write_text(dir + "/static/mark.svg", "<svg/>").unwrap()
     write_text(dir + "/content/reference/errors.md",
                "---\ntitle: Errors\n---\n## Guarded arms\n\n## Other\n").unwrap()
+    write_text(dir + "/content/reference/generics.md",
+               "[a]({{< ref \"errors\" >}}), [b]({{< ref \"errors\" >}}#nope), [c]({{< ref \"gone\" >}}),\n" +
+               "[d](errors.md#other), [e](../tour/_index.md) and [f](missing.md).\n").unwrap()
     write_text(dir + "/content/tour/_index.md",
                "See [arms](/reference/errors/#guarded-arm), [other](../reference/errors/#other),\n" +
                "[gone](/reference/gone/#x), [plain](/reference/nowhere/) and [top](#).\n\n" +
@@ -1123,6 +1156,9 @@ dck_a_broken_anchor_is_named()
     remove_dir_all(dir).unwrap()
 
     assert_eq(join(broken.view(), "\n"),
+              "reference/generics.md: [..]({{< ref \"errors\" >}}#nope) names no heading on /reference/errors/\n" +
+              "reference/generics.md: [..]({{< ref \"gone\" >}}) is on no page — /reference/gone/ is not published\n" +
+              "reference/generics.md: [..](missing.md) is on no page — /reference/missing/ is not published\n" +
               "tour/_index.md: [..](/reference/errors/#guarded-arm) names no heading on /reference/errors/" +
               " — did you mean guarded-arms?\n" +
               "tour/_index.md: [..](/reference/gone/#x) is on no page — /reference/gone/ is not published\n" +
