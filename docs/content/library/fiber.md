@@ -329,7 +329,9 @@ here — and so is one the body only ever assigns what it was handed, walking a 
 caller holds, which the compiler reads without a count of its own. **Whether a parameter holds a
 count is what the compiled body does**: the question is asked of each function the build compiles,
 after it is compiled, and a function nothing calls is not asked. So a refusal at a call a parameter
-may be held across is said only once the rest of the program has no error. A scalar, a `*T` and a `&sync T` are not
+may be held across is said only once the rest of the program has no error. `sysl build-lib` refuses a
+local held across the call at the function in the library, since every program over the library would
+be refused for it; a parameter the function keeps is left to the program that calls the function. A scalar, a `*T` and a `&sync T` are not
 — the last has an atomic count. Nor is a local holding a view that owns no count: a literal's bytes,
 a view of a `*T`, of an array laid in the frame or in module storage, or of another such local, so
 long as nothing writes it a counted value, takes its address or binds a `ref` to it. Nor is a local

@@ -1,6 +1,6 @@
 ---
 title: The foreign interface
-summary: `extern`, link names, intrinsics, function addresses, variadics, opaque handles, interrupt handlers, and a library that carries C.
+summary: '`extern`, link names, intrinsics, function addresses, variadics, opaque handles, interrupt handlers, and a library that carries C.'
 weight: 120
 ---
 
