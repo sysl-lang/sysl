@@ -1,0 +1,185 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **What a value is made of**: the expressions whose value `e` hands on, or is built around -- a
+// literal's elements, a box's payload, what `?` or `await` reads out of its operand, a branch's
+// result, what a loop's `break` hands out. A walk that follows a value -- where a closure goes, what
+// holds the address of a local -- follows it through each of these, whatever the node does besides.
+//
+// **Every node is listed, and there is no arm for the rest**: a walk with a catch-all of its own reads a
+// node nobody thought of as one that holds nothing, and a value lost there is judged to stay in a
+// frame it leaves. A node added to the tree has to say here what its value is made of before the
+// compiler builds.
+//
+// **Two groups have no parts here.** A node made of nothing a walk follows -- a number, a flag, a
+// string, the answer of a comparison. And a node whose value is **read out of storage or answered by a
+// call**, which is each walk's own question: what a local holds, what a pointer reaches, which
+// argument a callee answers with. A walk answers those itself, by name.
+value_parts(e: TExpr) -> Buf[TExpr]
+    var out: Buf[TExpr] = buf()
+
+    *e.kind match
+        // Built around what it is given.
+        TBox(v, _) -> out.push(v)
+        TArrayLit(elems, _) -> out.extend(elems[..])
+        TArrayFill(v, _) -> out.push(v)
+        TBufLit(elems, _) -> out.extend(elems[..])
+        TBufFill(v, _, _) -> out.push(v)
+        TStructNew(_, args) -> out.extend(args[..])
+        TEnumNew(_, _, args) -> out.extend(args[..])
+        TErase(v, _, _) -> out.push(v)
+        TTempAddr(v, _) -> out.push(v)
+        TVectorLit(lanes, _) -> out.extend(lanes[..])
+        TSplat(v, _) -> out.push(v)
+
+        // The same value as another type, or checked on its way.
+        TDowngrade(v, _) -> out.push(v)
+        TUpgrade(v, _, _, _) -> out.push(v)
+        TDowncast(v, _, _, _, _, _) -> out.push(v)
+        TIntoRaw(v, _) -> out.push(v)
+        TFromRaw(p, _) -> out.push(p)
+        TCast(v, _) -> out.push(v)
+        TFloorCast(v, _) -> out.push(v)
+        TConstrainedCheck(v, _) -> out.push(v)
+        TStructInvCheck(v, _, _) -> out.push(v)
+        TRecheck(after, _, _, _) -> out.push(after)
+        TCrossCopy(v, _, _, _) -> out.push(v)
+        TLanesAs(v, _) -> out.push(v)
+
+        // A view holds what the storage it is a view of does.
+        TSlice(base, _, _, _, _) -> out.push(base)
+        TConstView(v, _) -> out.push(v)
+        TViewAs(v, _) -> out.push(v)
+
+        // A part of a value in place, or a value with a part replaced.
+        TField(r, _, _) -> out.push(r)
+        TLane(r, _, _) -> out.push(r)
+        TLaneSet(r, _, v, _) ->
+            out.push(r)
+            out.push(v)
+        TShuffle(r, second, _, _) ->
+            out.push(r)
+
+            if second.is_some() then out.push(second.unwrap())
+        TSelect(_, a, b, _) ->
+            out.push(a)
+            out.push(b)
+
+        // Read out of a result or a task that holds it.
+        TTry(operand, _, _, _, _, _, _) -> out.push(operand)
+        TAwait(task, _) -> out.push(task)
+        TBlockOn(task, _) -> out.push(task)
+        TPark(register) -> out.push(register)
+
+        // An address moved along is made of the address.
+        TBinary(_, left, right, _) ->
+            out.push(left)
+            out.push(right)
+        TConstrainedStep(v, _, _, _) -> out.push(v)
+
+        // An assignment used as a value is the value it stored.
+        TStore(_, v, _, _) -> out.push(v)
+        TUpdate(place, _, v, _, _, _, _) ->
+            out.push(place)
+            out.push(v)
+        TIncDec(place, _, _, _, _) -> out.push(place)
+
+        // The value of whichever way was taken.
+        TSeq(exprs) -> if !exprs.is_empty() then out.push(exprs[exprs.len() - 1])
+        TBlockExpr(b) -> block_part(&out, b)
+        TIf(_, then_block, else_block, _) ->
+            block_part(&out, then_block)
+            else_part(&out, else_block)
+        TMatch(_, arms, _) ->
+            for arm in arms
+                block_part(&out, arm.body)
+        TWhile(_, body, else_block, _) -> loop_parts(&out, body, else_block)
+        TDoWhile(body, _, else_block, _) -> loop_parts(&out, body, else_block)
+        TLoop(body, _) -> loop_parts(&out, body, None)
+        TFor(_, _, _, _, _, body, else_block, _) -> loop_parts(&out, body, else_block)
+        TCFor(_, _, _, body, else_block, _) -> loop_parts(&out, body, else_block)
+        TForEach(_, _, _, body, else_block, _) -> loop_parts(&out, body, else_block)
+        TIterate(_, _, _, _, _, body, else_block, _) -> loop_parts(&out, body, else_block)
+        TCheckedLoop(_, _, loop_expr) -> out.push(loop_expr)
+
+        // Read out of storage, the address of storage, or a call's answer: each walk's own question.
+        TLoad(_, _) | TGlobal(_, _, _) | TDeref(_, _) | TIndex(_, _, _) | TAddrOf(_, _) | TSlots(_, _, _, _) |
+        TAtomic(_, _, _, _, _, _) | TVecLoad(_, _, _) | TVaArg(_, _) | TResult(_) | TOld(_, _) |
+        TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TVCall(_, _, _, _, _) -> ()
+
+        // Made of nothing a walk follows.
+        TIntLit(_, _) | TFloatLit(_, _) | TQuadLit(_, _, _) | TStrLit(_) | TCStrLit(_) | TBoolLit(_) | TUnitLit |
+        TNullLit(_) | TZero(_) | TFuncAddr(_, _, _) | TEmbed(_, _, _) | TIsUnique(_) | TLen(_, _) | TTypeId(_, _) |
+        TVecCompare(_, _, _, _) | TReduce(_, _, _) | TVecOp(_, _, _) | TVecStore(_, _, _) |
+        TConstrainedValid(_, _) | TUnary(_, _, _) | TIntOp(_, _, _, _, _) | TCarryOp(_, _, _, _) | TFence(_) |
+        TSysOp(_, _, _) | TLogical(_, _, _) | TCompare(_, _) | TBytes(_) | TStr(_) | TFromBytes(_) |
+        TStrView(_) | TVaStart(_) | TVaEnd(_) | TVaCopy(_, _) | TVaPass(_) | TEnumFromInt(_, _) |
+        TEnumTry(_, _, _, _, _) | TDecode(_, _, _, _, _) | TEncode(_, _) | TEnumAttr(_, _, _, _) | TYieldNow |
+        TStep(_, _) | TQuantifier(_, _, _, _, _, _, _) | TVariantFail(_, _) | TVariantFailHeld(_, _) |
+        TFieldUnset(_, _) | TUnreachable | TFallthrough -> ()
+
+    out
+end value_parts
+
+private block_part(out: *Buf[TExpr], b: TBlock) = if b.result.is_some() then out.push(b.result.unwrap())
+
+private else_part(out: *Buf[TExpr], b: Option[TBlock]) = if b.is_some() then block_part(out, b.unwrap())
+
+// A loop's value comes from its `break`s and its `else`. **A `break` is one wherever it is written in
+// the body**, under a block, a branch, or a loop inside that names this one -- so one that leaves only
+// a loop inside is taken for this one's as well, which can only name more.
+private loop_parts(out: *Buf[TExpr], body: Buf[TStmt], else_block: Option[TBlock])
+    walk_stmts(body, stmt_walk(false, s -> note_break(out, s)))
+    else_part(out, else_block)
+end loop_parts
+
+private note_break(out: *Buf[TExpr], s: TStmt)
+    s match
+        TBreak(v, _) -> if v.is_some() then out.push(v.unwrap())
+        _ -> ()
+end note_break
+
+// What a `?` hands back where its operand failed: an error of this type, through the conversion the
+// two error types need where they differ.
+struct FailedWay
+    error: Type
+    convert: Option[string]
+
+// One way a body answers: with the value itself, or, where `failure` is there, with what a `?` hands
+// back of it.
+struct WayOut
+    value: TExpr
+    failure: Option[FailedWay]
+
+// **The ways a body answers**: every `return`'s value, the call a `become` leaves by, the operand of
+// every `?` whose failure carries something -- **a `?` is a way out as a `return` is**, and what the
+// failure holds leaves by it -- and the body's result.
+ways_answered(f: TFunc) -> Buf[WayOut]
+    var out: Buf[WayOut] = buf()
+    val into = &out
+
+    walk_block_stmts(f.body, TWalk(false, e -> note_try(into, e), w -> (), s -> note_way_out(into, s)))
+
+    if f.body.result.is_some() then out.push(WayOut(f.body.result.unwrap(), None))
+
+    out
+end ways_answered
+
+// A `?` whose failure carries something: an `Option`'s `None` hands nothing back.
+private note_try(out: *Buf[WayOut], e: TExpr)
+    *e.kind match
+        TTry(operand, _, fail, _, _, _, convert) ->
+            if !fail.fields.is_empty() then out.push(WayOut(operand, Some(FailedWay(fail.fields[0].1, convert))))
+        _ -> ()
+end note_try
+
+private note_way_out(out: *Buf[WayOut], s: TStmt)
+    s match
+        TReturn(v) -> if v.is_some() then out.push(WayOut(v.unwrap(), None))
+        TBecome(call) -> out.push(WayOut(call, None))
+        _ -> ()
+end note_way_out
+
+// Whether a variant is the one `?` reads on through, rather than the failure it hands back.
+goes_on(v: EnumVariant) -> bool = v.name == "Ok" || v.name == "Some"

@@ -1,0 +1,765 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.{cstring, Search}
+
+// **A closure that outlives its frame holds its captures by value, whatever it leaves through**
+// (`value_parts.sysl`). The walk that decides it once read every node it did not name as one that holds
+// nothing, and `?` was such a node: `val i = wrap(p -> at + p)?` and then `Ok(i)` answered a closure
+// holding the address of a dead `at`, whose string had been given back.
+//
+// The axes: **what the value passes through** (`?` on a `Result` and on an `Option`, the failure `?`
+// hands back, plain and through `From`, a loop's `break`, `await`, `block_on`, an element of a view, a
+// view cut from one, a weak reference asked for its object, a `ref`, `become`, a `match`, `unwrap`,
+// `unwrap_or`, `pop`) × **what keeps it** (a struct, a box, an enum, a tuple, a generic struct, a
+// `Buf`, a module `var`, another closure, a local of an outer block) × **who** (a function, one behind
+// another, a method, a trait object's method, a generic, an async function) × **the capture** (a string,
+// a `Buf`, a `&T`, a `&Trait`, a closure, a slice, a struct, a number, several). Each cell is run twice
+// with different captures, so a closure left in a dead frame prints the second call's capture, or
+// garbage, for the first; and at `-O0` and `-O2`, on the counted heap and under AddressSanitizer.
+//
+// The negative cells: the same calls, with the closure used only in the frame, still hold by reference.
+//
+// Skipped cells, and why: a function pointer taking a `&Fn` (there is no address of such a function); a
+// closure made for a `&sync Fn`, which has always held by value (`probe_synced`) -- one cell says it
+// still does; a named function, which captures nothing.
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private extern "setenv" cul_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" cul_c_unsetenv(name: *u8) -> int
+
+private struct CulRun
+    out: string
+    err: string
+    hooks: usize
+end CulRun
+
+// The program built at `level` and run: on the counted heap, or under AddressSanitizer.
+private cul_run(text: string, level: string, asan: bool) -> CulRun
+    val root = make_temp_dir("sysl-cul").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring("-fsanitize=address -g")
+
+    if asan then cul_c_setenv(n.ptr, v.ptr, 1)
+
+    force_alloc_counting(!asan)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    force_alloc_counting(false)
+
+    if asan then cul_c_unsetenv(n.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return CulRun(failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val ran = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    ran match
+        Err(_) -> CulRun("could not be started", "", hooks)
+        Ok(o) -> CulRun(o.text, o.err.unwrap_or(""), hooks)
+end cul_run
+
+// The program prints `want` at both levels, giving back everything it took.
+private cul_prints(text: string, want: string)
+    if !enm_ready() then return
+
+    for level in ["0", "2"]
+        val got = cul_run(text, level, false)
+
+        assert_eq(got.out, want)
+        assert_eq(got.err, "")
+    end for
+end cul_prints
+
+// And under AddressSanitizer, instrumented, with nothing reported.
+private cul_asan(text: string, want: string)
+    if !enm_ready() then return
+
+    for level in ["0", "2"]
+        val got = cul_run(text, level, true)
+
+        assert(got.hooks > 0, s"not instrumented: ${got.out}")
+        assert_eq(got.out, want)
+        assert_eq(got.err, "")
+    end for
+end cul_asan
+
+// What `--explain-escapes` says of a program's closures, one line each.
+private cul_explained(text: string) -> string
+    val root = make_temp_dir("sysl-cul").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(text)).unwrap()
+
+    var notes: Buf[string] = buf()
+    val noted = &notes
+
+    run_cli_noted(["sysl", "emit-llvm", "--explain-escapes", s"$root/main.sysl"], line -> (), line -> noted.push(line))
+    remove_dir_all(root).unwrap_or(())
+
+    var said = ""
+
+    for line in notes
+        said = said + line + "\n"
+
+    said
+end cul_explained
+
+// -- the regression -------------------------------------------------------------------------------
+
+// The program as it was reported.
+private const cul_reported: string = raw"""
+    struct Images
+        link: &Fn(string) -> string
+
+    wrap(link: &Fn(string) -> string) -> Result[Images, string] = Ok(Images(link))
+
+    images_for(s: string) -> Result[Images, string]
+        val at = s + "/p"
+        val i = wrap(p -> at + p)?
+
+        Ok(i)
+
+    main(args: []string) = println(images_for("a").unwrap().link("/x"))
+    """
+
+@test("a closure kept by an answer '?' read out, and returned, answers its own capture")
+cul_reported_runs()
+    cul_prints(cul_reported, "a/p/x\n")
+
+@test("and under AddressSanitizer")
+cul_reported_under_asan()
+    cul_asan(cul_reported, "a/p/x\n")
+
+@test("--explain-escapes says it holds its capture by value, because it is returned")
+cul_reported_is_explained()
+    if xvr_no_library() then return
+
+    val said = cul_explained(cul_reported)
+
+    assert(said.contains("a closure holds 'at' by value, because it is returned from 'images_for'"), said)
+
+// -- what the value passes through ------------------------------------------------------------------
+
+private const cul_paths: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Images
+        link: &Fn(string) -> string
+
+    enum Held
+        Empty
+        Full(link: &Fn(string) -> string)
+
+    struct Pr[T]
+        v: T
+
+    struct Bad
+        link: &Fn(string) -> string
+
+    impl From[Images] for Bad
+        from(i: Images) -> Bad = Bad(i.link)
+
+    type R = Result[Images, string]
+
+    wrap(link: &Fn(string) -> string) -> R = Ok(Images(link))
+    wrap_opt(link: &Fn(string) -> string) -> Option[Images] = Some(Images(link))
+    wrap_two(link: &Fn(string) -> string) -> R = wrap(link)
+    wrap_ref(link: &Fn(string) -> string) -> Result[&Images, string] = Ok(Images(link))
+    wrap_enum(link: &Fn(string) -> string) -> Result[Held, string] = Ok(Full(link))
+    wrap_tuple(link: &Fn(string) -> string) -> Result[(int, &Fn(string) -> string), string] = Ok((1, link))
+    wrap_gen[T](v: T) -> Result[Pr[T], string] = Ok(Pr(v))
+    plain(link: &Fn(string) -> string) -> Images = Images(link)
+    fails(link: &Fn(string) -> string) -> Result[int, Images] = Err(Images(link))
+    no(p: string) -> string = p
+
+    wrap_buf(link: &Fn(string) -> string) -> Result[Buf[&Fn(string) -> string], string]
+        var b: Buf[&Fn(string) -> string] = buf()
+        b.push(link)
+        Ok(b)
+
+    pass[T](r: Result[T, string]) -> Result[T, string]
+        val x = r?
+        Ok(x)
+
+    async later(link: &Fn(string) -> string) -> R
+        await yield_now()
+        Ok(Images(link))
+
+    struct Mk
+        n: int
+        make(self, link: &Fn(string) -> string) -> R = Ok(Images(link))
+
+    trait Maker
+        @answers(link)
+        made(self, link: &Fn(string) -> string) -> R
+
+    impl Maker for Mk
+        made(self, link: &Fn(string) -> string) -> R = Ok(Images(link))
+
+    s_opt(s: string) -> Option[Images]
+        val at = s + "/p"
+        val i = wrap_opt(p -> at + p)?
+        Some(i)
+
+    s_two(s: string) -> R
+        val at = s + "/p"
+        val i = wrap_two(p -> at + p)?
+        Ok(i)
+
+    s_ref(s: string) -> Result[&Images, string]
+        val at = s + "/p"
+        val i = wrap_ref(p -> at + p)?
+        Ok(i)
+
+    s_enum(s: string) -> Result[Held, string]
+        val at = s + "/p"
+        val i = wrap_enum(p -> at + p)?
+        Ok(i)
+
+    s_tuple(s: string) -> Result[&Fn(string) -> string, string]
+        val at = s + "/p"
+        val i = wrap_tuple(p -> at + p)?
+        Ok(i.1)
+
+    s_gen(s: string) -> Result[Pr[&Fn(string) -> string], string]
+        val at = s + "/p"
+        val f: &Fn(string) -> string = p -> at + p
+        val i = wrap_gen(f)?
+        Ok(i)
+
+    s_buf(s: string) -> Result[Buf[&Fn(string) -> string], string]
+        val at = s + "/p"
+        val i = wrap_buf(p -> at + p)?
+        Ok(i)
+
+    s_method(s: string) -> R
+        val at = s + "/p"
+        val i = Mk(1).make(p -> at + p)?
+        Ok(i)
+
+    s_dyn(s: string) -> R
+        val at = s + "/p"
+        val m: &Maker = Mk(1)
+        val i = m.made(p -> at + p)?
+        Ok(i)
+
+    s_nobind(s: string) -> Result[&Fn(string) -> string, string]
+        val at = s + "/p"
+        Ok(wrap(p -> at + p)?.link)
+
+    s_early(s: string) -> R
+        val at = s + "/p"
+        if s != "" then return Ok(wrap(p -> at + p)?)
+        Err("none")
+
+    s_err(s: string) -> Result[int, Images]
+        val at = s + "/p"
+        val n = fails(p -> at + p)?
+        Ok(n + 1)
+
+    s_err_conv(s: string) -> Result[int, Bad]
+        val at = s + "/p"
+        val n = fails(p -> at + p)?
+        Ok(n + 1)
+
+    err_inner(link: &Fn(string) -> string) -> Result[int, Images]
+        val n = fails(link)?
+        Ok(n + 1)
+
+    s_err_two(s: string) -> Result[int, Images]
+        val at = s + "/p"
+        val r = err_inner(p -> at + p)
+        r
+
+    s_loop(s: string) -> Images
+        val at = s + "/p"
+        var n = 0
+        val i = loop
+            n += 1
+            if n == 3 then break plain(p -> at + p)
+        i
+
+    s_while(s: string) -> Option[Images]
+        val at = s + "/p"
+        var n = 0
+        val i: Option[Images] = while n < 5
+            n += 1
+            if n == 3 then break wrap_opt(p -> at + p)
+        else
+            None
+        i
+
+    s_for(s: string) -> Option[Images]
+        val at = s + "/p"
+        val i: Option[Images] = for k in 0..<5
+            if k == 3 then break wrap_opt(p -> at + p)
+        else
+            None
+        i
+
+    s_match(s: string) -> Images
+        val at = s + "/p"
+        val i = wrap(p -> at + p) match
+            Ok(x) -> x
+            Err(_) -> plain(no)
+        i
+
+    s_view(s: string) -> &Fn(string) -> string
+        val at = s + "/p"
+        val fs: []&Fn(string) -> string = [p -> at + p, p -> p]
+        val f = fs[0]
+        f
+
+    s_view_cut(s: string) -> []&Fn(string) -> string
+        val at = s + "/p"
+        val fs: []&Fn(string) -> string = [p -> p, p -> at + p]
+        val g = fs[1..<2]
+        g
+
+    s_weak(s: string) -> &Images
+        val at = s + "/p"
+        val i: &Images = Images(p -> at + p)
+        val w: weak Images = i
+        val back = w.get()
+        back.unwrap()
+
+    s_assign(s: string) -> R
+        val at = s + "/p"
+        var i = plain(p -> p)
+        i = wrap(p -> at + p)?
+        Ok(i)
+
+    s_unwrap(s: string) -> R
+        val at = s + "/p"
+        val i = wrap(p -> at + p).unwrap()
+        Ok(i)
+
+    s_with(s: string) -> R
+        val at = s + "/p"
+        val i = plain(p -> p)
+        val j = i with { link = wrap(p -> at + p)?.link }
+        Ok(j)
+
+    s_nest(s: string) -> Result[&Fn(string) -> string, string]
+        val at = s + "/p"
+        val i = wrap(p -> at + p)?
+        Ok(q -> i.link(q))
+
+    s_many(s: string) -> Result[Buf[Images], string]
+        var out: Buf[Images] = buf()
+        for k in 0..<3
+            val at = s + (if k == 1 then "/p" else "/other")
+            out.push(wrap(p -> at + p)?)
+        Ok(out)
+
+    s_generic(s: string) -> R
+        val at = s + "/p"
+        val i = pass(wrap(p -> at + p))?
+        Ok(i)
+
+    s_held_result(s: string) -> R
+        val at = s + "/p"
+        val r = wrap(p -> at + p)
+        val i = r?
+        Ok(i)
+
+    async s_await(s: string) -> R
+        val at = s + "/p"
+        val i = (await later(p -> at + p))?
+        Ok(i)
+
+    s_block_on(s: string) -> R
+        val at = s + "/p"
+        val i = block_on(later(p -> at + p))?
+        Ok(i)
+
+    become_on(l: &Fn(string) -> string) -> Images
+        val at = l("")
+        become plain(p -> at + p)
+
+    s_become(s: string) -> Images
+        val at = s + "/p"
+        become_on(p -> at + p)
+
+    s_refname(s: string) -> &Fn(string) -> string
+        val at = s + "/p"
+        var i = plain(p -> at + p)
+        ref l = i.link
+        l
+
+    s_pop(s: string) -> Option[&Fn(string) -> string]
+        val at = s + "/p"
+        var b: Buf[&Fn(string) -> string] = buf()
+        b.push(p -> at + p)
+        val f = b.pop()?
+        Some(f)
+
+    s_unwrap_or(s: string) -> Images
+        val at = s + "/p"
+        wrap(p -> at + p).unwrap_or(plain(no))
+
+    var kept: Option[&Fn(string) -> string] = None
+
+    s_global(s: string) -> Result[int, string]
+        val at = s + "/p"
+        kept = Some(wrap(p -> at + p)?.link)
+        Ok(1)
+
+    s_outer(s: string) -> Result[string, string]
+        var h = plain(no)
+        if s != ""
+            val at = s + "/p"
+            h = wrap(p -> at + p)?
+        end if
+        Ok(h.link("/x"))
+
+    s_outer_loop(s: string) -> Result[string, string]
+        var h = plain(no)
+        for k in 0..<2
+            val at = s + "/p"
+            if k == 0 then h = wrap(p -> at + p)?
+        end for
+        Ok(h.link("/x"))
+
+    all(s: string)
+        println("1", s_opt(s).unwrap().link("/x"))
+        println("2", s_two(s).unwrap().link("/x"))
+        println("3", s_ref(s).unwrap().link("/x"))
+        println("4", s_enum(s).unwrap() match
+            Full(f) -> f("/x")
+            Empty -> "empty")
+        println("5", s_tuple(s).unwrap()("/x"))
+        println("6", s_gen(s).unwrap().v("/x"))
+        println("7", s_buf(s).unwrap()[0]("/x"))
+        println("8", s_method(s).unwrap().link("/x"))
+        println("9", s_dyn(s).unwrap().link("/x"))
+        println("10", s_nobind(s).unwrap()("/x"))
+        println("11", s_early(s).unwrap().link("/x"))
+        println("12", s_err(s).unwrap_err().link("/x"))
+        println("13", s_err_conv(s).unwrap_err().link("/x"))
+        println("14", s_err_two(s).unwrap_err().link("/x"))
+        println("15", s_loop(s).link("/x"))
+        println("16", s_while(s).unwrap().link("/x"))
+        println("17", s_for(s).unwrap().link("/x"))
+        println("18", s_match(s).link("/x"))
+        println("19", s_view(s)("/x"))
+        println("20", s_view_cut(s)[0]("/x"))
+        println("21", s_weak(s).link("/x"))
+        println("22", s_assign(s).unwrap().link("/x"))
+        println("23", s_unwrap(s).unwrap().link("/x"))
+        println("24", s_with(s).unwrap().link("/x"))
+        println("25", s_nest(s).unwrap()("/x"))
+        println("26", s_many(s).unwrap()[1].link("/x"))
+        println("27", s_generic(s).unwrap().link("/x"))
+        println("28", s_held_result(s).unwrap().link("/x"))
+        println("29", block_on(s_await(s)).unwrap().link("/x"))
+        println("30", s_block_on(s).unwrap().link("/x"))
+        println("31", s_become(s).link("/x"))
+        println("32", s_refname(s)("/x"))
+        println("33", s_pop(s).unwrap()("/x"))
+        println("34", s_unwrap_or(s).link("/x"))
+        s_global(s).unwrap()
+        println("35", kept.unwrap()("/x"))
+        kept = None
+        println("36", s_outer(s).unwrap())
+        println("37", s_outer_loop(s).unwrap())
+
+    main()
+        all("a")
+        all("bb")
+    """
+
+// The cells in the order the program prints them: every cell for one capture, then for the other.
+private cul_in_turn(cells: int) -> string
+    var out = ""
+
+    for s in ["a", "bb"]
+        for n in 1..cells
+            out = out + s"$n $s/p/x\n"
+
+    out
+end cul_in_turn
+
+@test("a closure that leaves its frame through any of these answers its own capture, and leaks nothing")
+cul_paths_run()
+    cul_prints(cul_paths, cul_in_turn(37))
+
+@test("and none of them reads a dead frame or a freed capture under AddressSanitizer")
+cul_paths_under_asan()
+    cul_asan(cul_paths, cul_in_turn(37))
+
+// -- what is captured --------------------------------------------------------------------------------
+
+private const cul_captures: string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Rec
+        name: string
+
+    trait Named
+        named(self) -> string
+
+    impl Named for Rec
+        named(self) -> string = self.name
+
+    struct Plain
+        name: string
+        n: int
+
+    struct Keep
+        link: &Fn(string) -> string
+
+    struct KeepRec
+        r: &Rec
+
+    struct KeepNamed
+        n: &Named
+
+    struct KeepSync
+        link: &sync Fn(int) -> int
+
+    type R = Result[Keep, string]
+
+    wrap(link: &Fn(string) -> string) -> R = Ok(Keep(link))
+    wrap_rec(r: &Rec) -> Result[KeepRec, string] = Ok(KeepRec(r))
+    wrap_named(n: &Named) -> Result[KeepNamed, string] = Ok(KeepNamed(n))
+    wrap_sync(link: &sync Fn(int) -> int) -> Result[KeepSync, string] = Ok(KeepSync(link))
+
+    c_buf(s: string) -> R
+        var b: Buf[string] = buf()
+        b.push(s + "/p")
+        val i = wrap(p -> b[0] + p)?
+        Ok(i)
+
+    c_ref(s: string) -> R
+        val r: &Rec = Rec(s + "/p")
+        val i = wrap(p -> r.name + p)?
+        Ok(i)
+
+    c_dyn(s: string) -> R
+        val r: &Named = Rec(s + "/p")
+        val i = wrap(p -> r.named() + p)?
+        Ok(i)
+
+    c_closure(s: string) -> R
+        val at = s + "/p"
+        val f: &Fn(string) -> string = p -> at + p
+        val i = wrap(p -> f(p))?
+        Ok(i)
+
+    c_slice(s: string) -> R
+        var b: Buf[string] = buf()
+        b.push(s + "/p")
+        val v = b[..]
+        val i = wrap(p -> v[0] + p)?
+        Ok(i)
+
+    c_several(s: string) -> R
+        val at = s + "/"
+        val r: &Rec = Rec("p")
+        var n = 0
+        val i = wrap(p -> at + r.name + p + (if n == 0 then "" else "!"))?
+        Ok(i)
+
+    c_struct(s: string) -> R
+        val x = Plain(s + "/p", 3)
+        val i = wrap(p -> x.name + p)?
+        Ok(i)
+
+    c_number(s: string) -> R
+        var n = s.bytes.len
+        val i = wrap(p -> (if n == 1 then "a/p" else if n == 2 then "bb/p" else "dangling") + p)?
+        Ok(i)
+
+    c_fresh_ref(s: string) -> Result[KeepRec, string]
+        val i = wrap_rec(Rec(s + "/p"))?
+        Ok(i)
+
+    c_fresh_dyn(s: string) -> Result[KeepNamed, string]
+        val i = wrap_named(Rec(s + "/p"))?
+        Ok(i)
+
+    c_sync(s: string) -> Result[KeepSync, string]
+        val n = s.bytes.len
+        val i = wrap_sync(p -> int(n) + p)?
+        Ok(i)
+
+    c_never_called(s: string) -> Result[string, string]
+        val at = s + "/p"
+        val i = wrap(p -> at + p)?
+        if at != "" then return Ok(at + "/x")
+        Ok(i.link("/x"))
+
+    c_error_path(s: string) -> Result[string, string]
+        val at = s + "/p"
+        val i = wrap(p -> at + p)?
+        if s != "" then return Err(i.link("/x"))
+        Ok("none")
+
+    all(s: string)
+        println("1", c_buf(s).unwrap().link("/x"))
+        println("2", c_ref(s).unwrap().link("/x"))
+        println("3", c_dyn(s).unwrap().link("/x"))
+        println("4", c_closure(s).unwrap().link("/x"))
+        println("5", c_slice(s).unwrap().link("/x"))
+        println("6", c_several(s).unwrap().link("/x"))
+        println("7", c_struct(s).unwrap().link("/x"))
+        println("8", c_number(s).unwrap().link("/x"))
+        println("9", c_fresh_ref(s).unwrap().r.name + "/x")
+        println("10", c_fresh_dyn(s).unwrap().n.named() + "/x")
+        println("11", if c_sync(s).unwrap().link(1) == int(s.bytes.len) + 1 then s + "/p/x" else "wrong")
+        println("12", c_never_called(s).unwrap())
+        println("13", c_error_path(s).unwrap_err())
+
+    main()
+        all("a")
+        all("bb")
+    """
+
+@test("every kind of capture lives as long as the closure '?' read out, and is given back once")
+cul_captures_run()
+    cul_prints(cul_captures, cul_in_turn(13))
+
+@test("and under AddressSanitizer")
+cul_captures_under_asan()
+    cul_asan(cul_captures, cul_in_turn(13))
+
+// -- what still holds by reference --------------------------------------------------------------------
+
+private const cul_stays: string = raw"""
+    struct Images
+        link: &Fn(string) -> string
+
+    wrap(link: &Fn(string) -> string) -> Result[Images, string] = Ok(Images(link))
+
+    ask(f: &Fn(string) -> string) -> Result[string, string] = Ok(f("/x"))
+
+    used(s: string) -> Result[string, string]
+        val at = s + "/p"
+        val i = wrap(p -> at + p)?
+        Ok(i.link("/x"))
+
+    asked(s: string) -> Result[string, string]
+        val at = s + "/p"
+        val t = ask(p -> at + p)?
+        Ok(t)
+
+    looped(s: string) -> string
+        val at = s + "/p"
+        val i = loop
+            break wrap(p -> at + p)
+        i.unwrap().link("/x")
+
+    main()
+        println(used("a").unwrap(), asked("b").unwrap(), looped("c"))
+    """
+
+@test("a closure '?' read out and used only in its frame still holds its capture by reference")
+cul_used_in_the_frame()
+    if xvr_no_library() then return
+
+    val said = cul_explained(cul_stays)
+
+    assert_eq(int(said.count_of("a closure holds 'at' by reference")), 3)
+    assert(!said.contains("by value"), said)
+    cul_prints(cul_stays, "a/p/x b/p/x c/p/x\n")
+end cul_used_in_the_frame
+
+// -- the borrow rule, which reads the same tree --------------------------------------------------------
+
+private cul_refuses(text: string, part: string)
+    if !lbr_ready() then return
+
+    val said = isc_diags(text)
+
+    assert(said.contains(part), said)
+end cul_refuses
+
+@test("the address of a local read back out by '?' and returned is refused, as it is without the '?'")
+cul_rule_through_try()
+    cul_refuses(raw"""
+        struct H
+            p: *int
+
+        hold(p: *int) -> Result[H, string] = Ok(H(p))
+
+        f() -> Result[H, string]
+            var n = 1
+            val h = hold(&n)?
+            Ok(h)
+
+        println(f().is_ok())
+        """, "but it holds the address of a local of 'f'")
+
+@test("and so is one a failure holds, which '?' hands to the caller")
+cul_rule_through_failure()
+    cul_refuses(raw"""
+        struct H
+            p: *int
+
+        fails(p: *int) -> Result[int, H] = Err(H(p))
+
+        f() -> Result[int, H]
+            var n = 1
+            val k = fails(&n)?
+            Ok(k)
+
+        println(f().is_ok())
+        """, "a failure of 'fails(&n)' is returned by '?', but it holds the address of a local of 'f'")
+
+@test("and one a loop's 'break' hands out")
+cul_rule_through_break()
+    cul_refuses(raw"""
+        f() -> *int
+            var n = 1
+            val p = loop
+                break &n
+            p
+
+        println(usize(f()) == 0)
+        """, "but it holds the address of a local of 'f'")
+
+@test("a callee that answers the pointer in its success, and never in its failure, is not refused at '?'")
+cul_rule_success_only()
+    if !lbr_ready() then return
+
+    assert_eq(isc_diags(raw"""
+        struct Why
+            at: *u8
+
+        after(p: *int, bad: bool) -> Result[*int, Why]
+            if bad then return Err(Why(null))
+            Ok(p)
+
+        next(p: *int) -> Result[*int, Why]
+            val q = after(p, false)?
+            Ok(q)
+
+        f() -> Result[int, Why]
+            var n = 41
+            val p = next(&n)?
+            *p += 1
+            val r = after(&n, false)
+            val q = r?
+            Ok(*q)
+
+        println(f().unwrap())
+        """), "")
