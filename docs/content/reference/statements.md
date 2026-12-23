@@ -684,6 +684,32 @@ println(at, code)
 2 14
 ```
 
+**A value that leaves a type argument open is settled by its siblings in the same way**: a `None`, an
+`Ok` or an `Err`, an empty `[]` beside a view. It may stand in a `break` or in the `else`, and where
+each result knows a different part, as `Ok(k)` and `Err("…")` do, the parts are put together:
+
+```sysl
+half(n: int) -> Option[int] = if n % 2 == 0 then Some(n / 2) else None
+
+val first = for n in [3, 5, 8]
+    if n % 2 == 0 then break half(n)
+else None
+
+val found = for n in [3, 5, 7]
+    if n > 9 then break Ok(n)
+else Err("none above nine")
+
+println(first, found)
+```
+
+```output
+Some(4) Err(none above nine)
+```
+
+Results that all leave the same argument open settle nothing between them. The binding's
+[first use](/reference/declarations/#a-generic-value-takes-its-type-arguments-from-its-first-use) may
+then say it, and with no such use each is refused where it stands.
+
 ### `do … while`
 
 The test comes at the end, so the body runs at least once. The body is an indented block with the
