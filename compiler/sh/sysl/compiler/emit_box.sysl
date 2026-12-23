@@ -387,10 +387,10 @@ lty_size(e: *Emit, t: LType) -> Val
 end lty_size
 
 // `try_heap(v)`: the box `gen_box` makes, as `Some(box)`, where the heap answered -- and `None`, with
-// nothing stored and no count taken, where it answered null. The value is produced before the heap is
-// asked, so a temporary it made is released at the statement's end on either arm; the box takes its
-// own share of what the value holds (`retain_value`) on the arm that has a box, rather than taking a
-// temporary's share over, which the other arm would then have to give back.
+// nothing stored and no count left behind, where it answered null. The value is produced before the
+// heap is asked, and **what it holds is handed over before the branch** (`hand_over_ahead`): that takes
+// it out of what the frame gives back on both arms, so the arm with a box stores it there and the arm
+// without lets go of it. A value with nothing to hand over is copied on the arm that has a box alone.
 gen_try_heap(e: *Emit, boxed: TExpr, opt_ty: Type) -> Val
     val (value, ref_ty) = *boxed.kind match
         TBox(v, rt) -> (v, rt)
@@ -415,6 +415,7 @@ gen_try_heap(e: *Emit, boxed: TExpr, opt_ty: Type) -> Val
     val given = fresh_label(e, "trybox.given")
     val refused = fresh_label(e, "trybox.refused")
     val joined = fresh_label(e, "trybox.end")
+    val handed = hand_over_ahead(e, value, inner, v)
 
     emit(e, InIntCmp(got, INe, LPtr, p, VNull))
     emit_term(e, InCondBr(got, given, refused))
@@ -434,7 +435,7 @@ gen_try_heap(e: *Emit, boxed: TExpr, opt_ty: Type) -> Val
         idx.push(ir_arg(l_i32(), VInt(from_int(0))))
         idx.push(ir_arg(l_i32(), VInt(from_int(long(box_payload_field(e, inner))))))
         emit(e, InGep(slot, bn, p, idx))
-        retain_value(e, inner, v)
+        if !handed then retain_value(e, inner, v)
         emit(e, InStore(lty(e, inner), v, slot, AccPlain, None))
     end if
 
@@ -444,6 +445,7 @@ gen_try_heap(e: *Emit, boxed: TExpr, opt_ty: Type) -> Val
     emit(e, InStore(olt, enum_value(e, opt_ty, d.unwrap(), some.unwrap(), carried), result, AccPlain, None))
     emit_term(e, InBr(joined))
     emit_label(e, refused)
+    if handed then release_value(e, inner, v)
 
     var empty: Buf[Val] = buf()
 

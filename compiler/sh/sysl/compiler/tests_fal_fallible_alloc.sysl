@@ -541,6 +541,99 @@ fal_try_heap_answers_an_option()
     assert_eq(out, "true 0 1\n8\n")
 end fal_try_heap_answers_an_option
 
+// guards: a value handed over to a box the heap then refuses is let go of there, once, whatever it is made of
+@test("try_heap hands a fresh value over, and a refused heap lets go of it once: nothing leaked, nothing dropped twice")
+fal_try_heap_hands_over()
+    if !fal_ready() then return
+
+    val ran = fal_project_run(raw"""
+        import theap
+
+        struct Tag
+            id: int
+
+        impl Drop for Tag
+            drop(self) = println("drop", self.id)
+
+        struct Held
+            tag: &Tag
+            elems: []int
+            count: usize
+            invariant count <= elems.len
+
+        @unique
+        struct Uni
+            id: int
+
+        impl Drop for Uni
+            drop(self) = println("drop uni", self.id)
+
+        @noinline
+        tag(n: int) -> &Tag = Tag(n)
+
+        @noinline
+        fresh(n: usize, v: int) -> []int = [v; n]
+
+        said(got: Option[&Held]) = got match
+            Some(h) -> println("some", h.tag.id, h.elems[2])
+            None -> println("none")
+
+        // Two values made for the box.
+        made(n: int, k: int)
+            theap.refuse(k)
+            said(try_heap(Held(tag(n), fresh(3, n), 1)))
+
+        // One a local's last use, one a local read again.
+        locals(n: int, k: int)
+            val t = tag(n)
+            val s = fresh(3, n)
+
+            theap.refuse(k)
+
+            val got = try_heap(Held(t, s, 1))
+
+            println("still", t.id)
+            said(got)
+
+        // Nothing the frame may hand over: both are the caller's.
+        lent(t: &Tag, s: []int, k: int)
+            theap.refuse(k)
+            said(try_heap(Held(t, s, 1)))
+
+        uni(n: int, k: int)
+            theap.refuse(k)
+
+            val got = try_heap(Uni(n))
+
+            println("uni", got.is_some())
+
+        main()
+            val before = theap.live
+
+            made(1, 3)
+            made(2, 0)
+            locals(3, 1)
+            locals(4, 0)
+
+            if true
+                val t = tag(5)
+                val s = fresh(3, 5)
+
+                lent(t, s, 1)
+                lent(t, s, 0)
+                println("lent", t.id, s[2])
+
+            uni(6, 1)
+            uni(7, 0)
+            println("refused", theap.refused, "leaked", theap.live - before)
+        """)
+
+    assert_eq(ran.1, "drop 1\nnone\nsome 2 2\ndrop 2\nstill 3\nnone\ndrop 3\nstill 4\nsome 4 4\ndrop 4\n" +
+                     "none\nsome 5 5\nlent 5 5\ndrop 5\ndrop uni 6\nuni false\nuni true\ndrop uni 7\n" +
+                     "refused 4 leaked 0\n")
+    assert_eq(ran.0, 0)
+end fal_try_heap_hands_over
+
 @test("the raw forms are refused with the wrong number of arguments or no element type")
 fal_raw_forms_refused()
     if !fal_ready() then return
