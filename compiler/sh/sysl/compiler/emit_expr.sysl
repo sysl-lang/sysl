@@ -2122,6 +2122,11 @@ private quiet_stmt(e: *Emit, s: TStmt) -> bool = s match
 private reads_only_for(e: *Emit, x: TExpr, ty: Type) -> bool = *x.kind match
     TCall(name, _, _, _) -> lends_in_place(e, name, ty)
     TTry(_, _, _, _, _, _, _) -> true
+    TCompare(_, cmps) ->
+        for cmp in cmps
+            if cmp.dispatch.is_some() && !lends_in_place(e, cmp.dispatch.unwrap().name, ty) then return false
+
+        true
     _ -> inert_leaf(x)
 
 // Whether working out this expression can change nothing: no call and no write, a statement's own write
@@ -2129,10 +2134,19 @@ private reads_only_for(e: *Emit, x: TExpr, ty: Type) -> bool = *x.kind match
 changes_nothing(a: TExpr) -> bool
     val v: &Verdict = Verdict(true)
 
-    walk_texpr(a, TWalk(true, x -> if !inert_leaf(x) then v.refuse(), w -> v.refuse(),
+    walk_texpr(a, TWalk(true, x -> if !still_node(x) then v.refuse(), w -> v.refuse(),
                         s -> if !still_stmt(s) then v.refuse()))
     v.ok
 end changes_nothing
+
+// A comparison the machine makes is no call; one an `impl` makes is.
+private still_node(x: TExpr) -> bool = *x.kind match
+    TCompare(_, cmps) ->
+        for cmp in cmps
+            if cmp.dispatch.is_some() then return false
+
+        true
+    _ -> inert_leaf(x)
 
 private still_stmt(s: TStmt) -> bool = s match
     TVarDecl(_, ty, _, _) -> !contains_counted(ty)
