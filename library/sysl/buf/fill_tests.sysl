@@ -250,3 +250,65 @@ end summed
 @test("a fill and a resize are worked out while compiling as they are while running")
 fill_at_compile_time()
     assert_eq(laid, 35)
+
+// `try_extend` places its run as `extend` does, so the same questions are asked of it: one share per
+// element appended, and a run that is a view of the buffer's own storage, whether it is appended where
+// it stands or the storage has to be replaced under it.
+
+private tried_extension(n: usize) -> Buf[&Kept]
+    val v: &Kept = Kept(31)
+    val run: Buf[&Kept] = buf()
+    val b: Buf[&Kept] = buf()
+
+    run.resize(n, v)
+    b.try_extend(run.view()).unwrap()
+    b
+
+@test("try_extend of counted elements takes exactly one share per element")
+try_extend_counted_exact()
+    for n in [1usize, 7, 8, 9, 64]
+        val before = fill_drops
+
+        assert_eq(early_drops(tried_extension(n), 31), 0, f"$n: none before the last")
+        assert_eq(fill_drops, before + 1, f"$n: once, at the last")
+end try_extend_counted_exact
+
+private self_extended(start: usize, room: usize) -> Buf[&Kept]
+    val b: Buf[&Kept] = buf()
+
+    b.reserve(room)
+    b.resize(start, Kept(33))
+    b.try_extend(b.view()).unwrap()
+    b
+
+@test("try_extend with a view of the buffer itself, in place and past its storage")
+try_extend_self_view()
+    for start in [1usize, 5, 8, 40]
+        for room in [start, start * 2]
+            val before = fill_drops
+            val b = self_extended(start, room)
+
+            assert_eq(b.len(), start * 2)
+            assert_eq(early_drops(b, 33), 0, f"$start in $room: none before the last")
+            assert_eq(fill_drops, before + 1, f"$start in $room: once, at the last")
+end try_extend_self_view
+
+@test("try_extend of plain elements from the buffer's own view keeps their order")
+try_extend_self_plain()
+    for start in [1usize, 3, 8, 9, 100]
+        val b: Buf[int] = buf()
+
+        for i in 0..<start
+            b.push(int(i))
+
+        b.try_extend(b.view()).unwrap()
+        b.try_extend(b.view()[1..]).unwrap()
+
+        assert_eq(b.len(), start * 4 - 1)
+
+        for i in 0..<start * 2
+            assert_eq(b[i], int(i % start), f"$start at $i")
+
+        for i in 0..<start * 2 - 1
+            assert_eq(b[start * 2 + i], int((i + 1) % start), f"$start at the tail $i")
+end try_extend_self_plain
