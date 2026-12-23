@@ -715,6 +715,43 @@ true
 true
 ```
 
+**`user_account(id)` is the user's whole entry** (`getpwuid_r`): an `Account` holding the login
+`name`, the `id`, the primary `group`, the `home` directory and the login `shell`.
+`user_account(name)` looks the user up by name (`getpwnam_r`), so two names sharing an id are each
+answered with their own entry.
+
+```sysl
+import sysl.fs.IoError
+import sysl.process.{user, user_account}
+
+val root = user_account(0).unwrap()
+
+println(root.name, root.id, root.group)
+println(root.shell.len > 0)
+
+val me = user_account(user()).unwrap()
+
+println(user_account(me.name).unwrap().home == me.home)
+println(user_account[[]u8](user()).unwrap().home.len == me.home.len)
+println(user_account("no-such-user-here").err() == Some(IoError.NotFound))
+```
+
+```output
+root 0 0
+true
+true
+true
+true
+```
+
+**`home` and `shell` are paths**: a `string`, or the bytes under `user_account[[]u8]`
+([a path is text or bytes](/library/fs/)). **An entry whose shell field is empty answers `/bin/sh`**,
+which is what the empty field means to POSIX's `login`; an account that may not log in names a shell
+that refuses (`/usr/bin/false`, `nologin`), and that is answered as it stands. `home` is what the
+entry says, which need not exist. These are the database's answers, and the environment's `HOME` and
+`SHELL` may say otherwise. The errors are `user_name`'s: an id or name with no entry is `NotFound`,
+and a name, or a path asked for as a `string`, that is not UTF-8 is `InvalidUtf8`.
+
 ## How much memory
 
 **`total_memory()` is the physical memory the machine has, in bytes** (macOS's `hw.memsize`, Linux's
@@ -1135,7 +1172,10 @@ val how = job.wait()?
 set_foreground_group(process_group())?
 ```
 
-`foreground_group()` answers which group has the terminal now. **The terminal is the program's
+`foreground_group()` answers which group has the terminal now, and `foreground_group(fd)` the same
+of the terminal at a descriptor (`tcgetpgrp`), which is how a terminal emulator asks about the shell
+it hosts ([Being the terminal](/library/term/#being-the-terminal--a-pseudo-terminal)); a descriptor that is no terminal
+is `Other(25)`. **Without one the terminal is the program's
 *controlling* terminal** — the one its session belongs to, whatever its standard streams have been
 pointed at — so a program with none (started by a service manager, a test runner, a pipe from another
 machine) is refused where it asks: `foreground_group()`, `set_foreground_group(…)` and a `spawn` with
@@ -1365,6 +1405,8 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 | `sysl_proc_group_name(id, into, room) -> isize` | the length of the group's name written to `into`; `ENOENT` negated for an id with no entry |
 | `sysl_proc_user_id(name, len) -> i64` | the id of the user called `name`; `ENOENT` negated for a name with no entry |
 | `sysl_proc_group_id(name, len) -> i64` | the id of the group called `name`; `ENOENT` negated for a name with no entry |
+| `sysl_proc_user_account(id, into, room, entry) -> int` | zero, having written the user's name, home and shell into `into`, one after another, and the ids and lengths into `entry` (a `sysl.process.sys.UserEntry`) |
+| `sysl_proc_user_account_named(name, len, into, room, entry) -> int` | the same for the user called `name` |
 | `sysl_proc_get_id(which) -> i64` | the id: `which` is `id_user` 0 or `id_group` 1 (effective), `id_real_user` 2 or `id_real_group` 3 |
 | `sysl_proc_set_id(which, id: u32) -> int` | zero, having made the program act as user or group `id` (`which` 0 or 1) |
 | `sysl_proc_exec(path, path_len, argv, argc, envp, envc, inherit_env) -> int` | only a failure: a success does not return |
@@ -1372,6 +1414,7 @@ with an `@export`**, over whatever its kernel provides, and `run`, `capture`, `s
 | `sysl_proc_exit_now(code) -> never` | nothing: it writes out what was buffered and ends the program with `code`, running nothing else |
 | `sysl_proc_getpgrp() -> i64` | the program's process group |
 | `sysl_proc_tcgetpgrp() -> i64` | the controlling terminal's foreground group |
+| `sysl_proc_tcgetpgrp_of(fd) -> i64` | the foreground group of the terminal at `fd`; `ENOTTY` negated where it is none |
 | `sysl_proc_tcsetpgrp(pgid) -> int` | zero, having given the terminal to `pgid`, from the background too |
 | `sysl_proc_setpgid(pgid) -> int` | zero, having moved the program into group `pgid`, or with 0 into a new group it leads |
 | `sysl_proc_setsid() -> i64` | the new session's id, having made the program the leader of a new session and group |

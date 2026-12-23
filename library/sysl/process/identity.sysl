@@ -3,6 +3,7 @@ module sysl.process
 
 import sysl.buf.{Buf, buf}
 import sysl.fs.{IoError, from_status}
+import sysl.path.{PathLike, path_copy}
 import sysl.sys.UNSUPPORTED
 import sysl.process.sys as psys
 import sysl.slices.{as_mut_ptr, as_ptr}
@@ -94,6 +95,95 @@ user_name(id: u32) -> Result[string, IoError]
 
     name_answer(psys.user_name(id, as_mut_ptr(raw), raw.len), raw)
 end user_name
+
+/** A user's entry in the system's user database, as `user_account` answers it.
+ *
+ * `home` and `shell` are paths, so they are a `string` or the bytes of one, whichever was asked for
+ * (`sysl.path.PathLike`). `home` is what the entry holds, which may name a directory that does not
+ * exist, or be empty.
+ */
+struct Account[P]
+    /** The login name, as `user_name` answers it. */
+    name: string
+
+    /** The user id. */
+    id: u32
+
+    /** The primary group's id: the one a login of this user starts in (`group_name` names it). */
+    group: u32
+
+    /** The home directory. */
+    home: P
+
+    /** The login shell: the program a terminal or a login runs for this user. **It is `/bin/sh` where
+     * the entry's field is empty**, which is what an empty field means to POSIX's `login`. An account
+     * that may not log in names a shell that refuses (`/usr/bin/false`, `nologin`), and that is
+     * answered as it stands.
+     */
+    shell: P
+end Account
+
+/** The entry the system's user database has for user `id`, as POSIX's `getpwuid_r`: the login name,
+ * the home directory, the login shell and the primary group. `user_account(user())?.shell` is the
+ * shell a terminal emulator starts.
+ *
+ * **This is the database's answer, not the environment's**: `HOME` and `SHELL` may say otherwise
+ * (`sysl.fs.home_dir` reads `HOME`).
+ *
+ * `user_account[[]u8](id)` answers the paths as bytes. **An id with no entry is `NotFound`**; a name,
+ * or a path asked for as a `string`, that is not valid UTF-8 is `InvalidUtf8`; a lookup that failed is
+ * the system's own error; and a target with no user database fails with `unsupported()`.
+ */
+user_account[P: PathLike = string](id: u32) -> Result[Account[P], IoError]
+    var raw: []u8 = [0; account_room]
+    var entry = psys.UserEntry(0, 0, 0, 0, 0)
+
+    val code = psys.user_account(id, as_mut_ptr(raw), raw.len, &entry)
+
+    account_answer[P](code, entry, raw)
+end user_account
+
+/** The entry for the user the database calls `name`, as POSIX's `getpwnam_r`, with the answers of
+ * `user_account(id)`. A name with no entry is `NotFound`, and whether case matters is the database's
+ * own, as for `user_id`. Where two names share an id, each is answered with its own entry.
+ */
+user_account[P: PathLike = string](name: string) -> Result[Account[P], IoError]
+    var raw: []u8 = [0; account_room]
+    var entry = psys.UserEntry(0, 0, 0, 0, 0)
+
+    val code = psys.user_account_named(as_ptr(name.bytes), name.bytes.len, as_mut_ptr(raw), raw.len, &entry)
+
+    account_answer[P](code, entry, raw)
+end user_account
+
+/** The room an entry's name, home and shell are given between them. */
+private const account_room: usize = 16384
+
+/** What a user-account hook answered, as the `Account`: the name, home and shell lie back to back in
+ * `raw`, each as long as `entry` says.
+ */
+private account_answer[P: PathLike](code: int, entry: psys.UserEntry, raw: []u8) -> Result[Account[P], IoError]
+    if code < 0 then return Err(from_status(code))
+
+    val home = entry.name
+    val shell = home + entry.home
+    val end = shell + entry.shell
+
+    val name = text_of(path_copy[[]u8](raw[0..<home]))?
+    val dir = path_of[P](path_copy[[]u8](raw[home..<shell]))?
+    val program =
+        if entry.shell == 0 then P.from_path_text("/bin/sh") else path_of[P](path_copy[[]u8](raw[shell..<end]))?
+
+    Ok(Account(name, entry.id, entry.group, dir, program))
+end account_answer
+
+private text_of(bytes: []u8) -> Result[string, IoError] = path_of[string](bytes)
+
+private path_of[P: PathLike](bytes: []u8) -> Result[P, IoError]
+    P.from_path_bytes(bytes) match
+        Ok(p) -> Ok(p)
+        Err(e) -> Err(IoError.InvalidUtf8(e.offset))
+end path_of
 
 /** The name the system's group database gives group `id`, as POSIX's `getgrgid_r`: `group_name(0)` is
  * `"wheel"` on macOS and `"root"` on Linux, and `group_name(group())` is the program's own group's.

@@ -1,0 +1,114 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+import sysl.text.Search
+
+// **A call writing its type arguments picks among a name's declarations by its value arguments**, as
+// the same call leaving them to be solved does (`reference/declarations.md § Overloading`).
+
+private ogx_ready() -> bool
+    if std_root().is_err()
+        println("skipped: the standard module's source is not on this machine")
+        return false
+
+    if !clang_available()
+        println("skipped: there is no clang on this machine")
+        return false
+
+    true
+end ogx_ready
+
+// What a program prints, built and run, or what it was refused with.
+private ogx_ran(text: string) -> string
+    val root = make_temp_dir("sysl-ogx").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe)) match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return failure_text(why)
+        Ok(_) -> ()
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> "the program that was built could not be run"
+        Ok(out) -> out.text
+end ogx_ran
+
+@test("a call writing its type arguments picks the declaration its value arguments fit")
+ogx_the_arguments_decide()
+    if !ogx_ready() then return
+
+    assert_eq(ogx_ran(raw"""
+        g[T](x: int) -> string = s"int $x"
+        g[T](x: string) -> string = s"string $x"
+
+        println(g[bool](1))
+        println(g[bool]("a"))
+        println(g(1.5) == "")
+        println(g[bool](x = "named"))
+
+        g(x: f64) -> string = s"plain $x"
+        """), "int 1\nstring a\nfalse\nstring named\n")
+end ogx_the_arguments_decide
+
+@test("the number of type arguments still chooses first, and a prefix is read by the arguments")
+ogx_the_count_first()
+    if !ogx_ready() then return
+
+    assert_eq(ogx_ran(raw"""
+        h[A](x: int) -> string = "one"
+        h[A, B](x: string) -> string = "two"
+
+        k[A, B](x: int, y: B) -> string = "int first"
+        k[A, B](x: string, y: B) -> string = "string first"
+
+        println(h[bool](1))
+        println(h[bool, int]("a"))
+        println(h[bool]("a"))
+        println(k[bool](1, 2))
+        println(k[bool]("a", 2))
+        """), "one\ntwo\ntwo\nint first\nstring first\n")
+end ogx_the_count_first
+
+@test("overloaded members writing their type arguments pick by the arguments too")
+ogx_members()
+    if !ogx_ready() then return
+
+    assert_eq(ogx_ran(raw"""
+        struct S
+            n: int
+
+            m[T](self, x: int) -> string = "m int"
+            m[T](self, x: string) -> string = "m string"
+            of[T](x: int) -> string = "of int"
+            of[T](x: string) -> string = "of string"
+
+        println(S(1).m[bool](1))
+        println(S(1).m[bool]("a"))
+        println(S.of[bool](1))
+        println(S.of[bool]("a"))
+        """), "m int\nm string\nof int\nof string\n")
+end ogx_members
+
+@test("arguments no declaration takes are refused with the roster, type arguments written or not")
+ogx_none_fits()
+    if !ogx_ready() then return
+
+    val said = ogx_ran(raw"""
+        g[T](x: int) -> string = "int"
+        g[T](x: string) -> string = "string"
+
+        println(g[bool](true))
+        """)
+
+    assert(said.contains("no 'g' takes these arguments — the declarations of that name are:"), said)
+end ogx_none_fits
