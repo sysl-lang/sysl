@@ -2782,6 +2782,22 @@ str a
 pair 1 2
 ```
 
+**A call writing its type arguments is decided the same way.** How many it writes chooses among
+declarations first, and the value arguments among those that take that many:
+
+```sysl
+tell[T](x: int) -> string = s"int $x"
+tell[T](x: string) -> string = s"str $x"
+
+println(tell[bool](1))
+println(tell[bool]("a"))
+```
+
+```output
+int 1
+str a
+```
+
 **The result is never part of it.** A pair differing only in what they return is refused where the
 second is written. sysl reads an expected type *inwards*, from the context to the expression, so a
 call whose meaning depended on its own result would need its context typed before it could be
