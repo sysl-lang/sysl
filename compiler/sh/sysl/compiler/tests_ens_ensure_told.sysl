@@ -1,6 +1,7 @@
 module sh.sysl.compiler
 @tests
 
+import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.text.{Search, str_builder}
 import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
@@ -673,20 +674,39 @@ end ens_an_argument_left_alone_is_told
 // out of a growth that holds no object with one.
 private ens_pushes(elem: string, value: string) -> string =
     "import sysl.buf.{Buf, buf}\n\nstruct Guard\n    id: int\n\nimpl Drop for Guard\n" +
-    s"    drop(self) = println(self.id)\n\nval keep: &Guard = Guard(1)\nvar b: Buf[$elem] = buf()\n\n" +
-    s"b.push($value)\nprintln(b.len(), keep.id)\n"
+    s"    drop(self) = println(self.id)\n\nstruct Gate\n    open: int\n\nstruct Named\n    name: string\n\n" +
+    s"val keep: &Guard = Guard(1)\nvar b: Buf[$elem] = buf()\n\nb.push($value)\nprintln(b.len(), keep.id)\n"
 
+private ens_facts(out: string, symbol: string) -> int
+    var told = 0
+
+    for line in lines_of(ens_body(out, symbol))
+        if line.contains("call void @llvm.assume(") then told += 1
+
+    told
+end ens_facts
+
+// Three each: the core's own invariant, the promise of room, and that the storage is there.
 @test("a buffer's growth still tells push there is room, in a program with destructors")
 ens_growth_still_tells_push()
     if ens_no_library() then return
 
-    for (elem, value) in [("int", "1"), ("string", "\"a\""), ("&Guard", "keep")]
+    for (elem, name, value) in [("Gate", "Gate", "Gate(1)"), ("Named", "Named", "Named(\"a\")"),
+                                ("&Gate", "ref.Gate", "Gate(1)"), ("Buf[Gate]", "sysl.buf$Buf.Gate", "buf()")]
         val out = ens_ir(ens_pushes(elem, value))
-        var told = 0
 
-        for line in lines_of(out)
-            if line.contains("call void @llvm.assume(") then told += 1
+        for member in ["push", "grow_store"]
+            val facts = ens_facts(out, s"sysl.buf$$BufCore.$member.$name")
 
-        println(s"$elem: $told")
-        assert(told > 0, s"Buf[$elem]")
+            assert(facts == 3, s"Buf[$elem].$member is told $facts facts")
 end ens_growth_still_tells_push
+
+// An element with a destructor is let go of on growth's way out, and that is code.
+@test("and says nothing where an element's destructor may run on the way out")
+ens_growth_of_dropping_elements_is_quiet()
+    if ens_no_library() then return
+
+    val facts = ens_facts(ens_ir(ens_pushes("&Guard", "keep")), "sysl.buf$BufCore.push.ref.Guard")
+
+    assert(facts == 1, s"$facts")
+end ens_growth_of_dropping_elements_is_quiet
