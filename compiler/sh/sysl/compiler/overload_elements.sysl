@@ -1,0 +1,333 @@
+module sh.sysl.compiler
+
+import sysl.buf.{Buf, buf}
+
+// **What the parts of a written-out literal say about which overload was meant**
+// (`reference/declarations.md § Overloading`).
+//
+// An array literal, a tuple or a generic constructor fits a parameter by having each of its parts read
+// at the part the parameter has there, so `[1u8, 2]` fits a `[]const u8` and, by widening, a
+// `[]const u16`. The first is what was written: **a part with a type of its own has that type**, and a
+// candidate whose parameter holds another one there does not take the literal while a candidate that
+// holds it is in the running. A part that has no type until a position gives one -- a bare literal,
+// arithmetic over bare literals, an untyped constant, `None`, `.Ripe`, a closure -- says nothing, so
+// `[1, 2]` leaves the candidates where it found them.
+//
+// It is asked last, of candidates every other tie-break left standing, and so decides only a call
+// that would have been refused as ambiguous.
+
+// The candidates of `at` whose parameters hold what the arguments' parts are, each candidate's
+// parameters in `fitted`; every one of `at` where no argument has a part that says anything.
+element_candidates(cx: &Analyzer, fitted: Buf[Buf[Type]], at: Buf[usize], args: Buf[Expr],
+                   natural: Buf[Option[Type]]) -> Buf[usize]
+    var kept: Buf[usize] = buf()
+
+    for r in at
+        if element_clash(cx, fitted[r], args, natural).is_none() then kept.push(r)
+
+    kept
+end element_candidates
+
+// The tie-breaks (`narrowed_at`), then the parts of the literals among the arguments, and then the
+// tie-breaks again over what those left: `g([1u8], 3)` over a `[]const u8` beside a `long`, a
+// `[]const u8` beside a `u64` and a `[]const u16` beside a `long` is the first, the array choosing
+// two of them and the bare `3` one of those.
+narrowed_by_elements(cx: &Analyzer, declared: Buf[usize], generic: Buf[bool], fitted: Buf[Buf[Type]],
+                     args: Buf[Expr], natural: Buf[Option[Type]]) -> Buf[usize]
+    val chosen = narrowed_at(cx, declared, generic, fitted, args, natural)
+
+    if chosen.len() < 2 then return chosen
+
+    val kept = element_candidates(cx, fitted, chosen, args, natural)
+
+    if kept.is_empty() || kept.len() == chosen.len() then return chosen
+    if kept.len() == 1 then return kept
+
+    var declared_here: Buf[usize] = buf()
+    var generic_here: Buf[bool] = buf()
+    var fitted_here: Buf[Buf[Type]] = buf()
+
+    for k in kept
+        declared_here.push(declared[k])
+        generic_here.push(generic[k])
+        fitted_here.push(fitted[k])
+
+    var out: Buf[usize] = buf()
+
+    for i in narrowed_by_elements(cx, declared_here, generic_here, fitted_here, args, natural)
+        out.push(kept[i])
+
+    out
+end narrowed_by_elements
+
+// What an ambiguity adds where a part of a literal has a type none of the candidates holds there, so
+// that each takes it by a conversion: the type, which is what the reader has to match. Empty where the
+// parts are not the reason.
+element_note(cx: &Analyzer, fitted: Buf[Buf[Type]], args: Buf[Expr], natural: Buf[Option[Type]]) -> string
+    var first: Option[Type] = None
+
+    for f in fitted
+        val clash = element_clash(cx, f, args, natural)
+
+        if clash.is_none() then return ""
+        if first.is_none() then first = clash
+
+    first match
+        Some(t) -> s"\nAn element here is ${type_show(t)}, and none of these takes it at that type"
+        None -> ""
+end element_note
+
+// The type of the first part of an argument that a candidate's parameter does not hold, or nothing
+// where it holds them all.
+private element_clash(cx: &Analyzer, params: Buf[Type], args: Buf[Expr],
+                      natural: Buf[Option[Type]]) -> Option[Type]
+    for i in 0..<args.len()
+        if i >= params.len() then break
+
+        var one: Buf[Expr] = buf()
+
+        one.push(args[i])
+
+        val clash = parts_clash(cx, one, if i < natural.len() then natural[i] else None, params[i], false)
+
+        if clash.is_some() then return clash
+
+    None
+end element_clash
+
+// The same for expressions that stand in one place -- the elements of an array, the arms of an `if`
+// -- and so have one type between them: `known`, where the reading around them settled it. `inside`
+// is whether the place is a part of a literal; an argument that is no literal is the other tie-breaks'
+// to weigh.
+private parts_clash(cx: &Analyzer, es: Buf[Expr], known: Option[Type], want: Type,
+                    inside: bool) -> Option[Type]
+    if want == Unknown then return None
+
+    var here: Buf[Expr] = buf()
+
+    for e in es
+        spread_branches(cx, e, &here)
+
+    val element = sequence_element(want)
+    val tuple = tuple_parts(want)
+    var elements: Buf[Expr] = buf()
+    var tuples: Buf[Buf[Expr]] = buf()
+    var plain: Buf[Expr] = buf()
+
+    for e in here
+        if says_nothing(cx, e) then continue
+
+        *e.kind match
+            ArrayLit(items) if element.is_some() ->
+                for item in items
+                    elements.push(item)
+            ArrayFill(value, _) if element.is_some() -> elements.push(value)
+            Tuple(parts) if tuple.is_some() && parts.len() == tuple.unwrap().len() -> tuples.push(parts)
+            _ ->
+                val made = made_of(cx, e, known, want)
+
+                if made.is_none()
+                    plain.push(e)
+                    continue
+
+                for part in made.unwrap()
+                    var one: Buf[Expr] = buf()
+
+                    one.push(part.value)
+
+                    val clash = parts_clash(cx, one, Some(part.own), part.want, true)
+
+                    if clash.is_some() then return clash
+    end for
+
+    if !elements.is_empty()
+        val clash = parts_clash(cx, elements, known.and_then(t -> sequence_element(t)), element.unwrap(), true)
+
+        if clash.is_some() then return clash
+    end if
+
+    if !tuples.is_empty()
+        val wanted = tuple.unwrap()
+        val own = known.and_then(t -> tuple_parts(t))
+
+        for k in 0..<wanted.len()
+            var column: Buf[Expr] = buf()
+
+            for parts in tuples
+                column.push(parts[k])
+
+            val settled = if own.is_some() && k < own.unwrap().len() then Some(own.unwrap()[k]) else None
+            val clash = parts_clash(cx, column, settled, wanted[k], true)
+
+            if clash.is_some() then return clash
+        end for
+    end if
+
+    if !inside || plain.is_empty() then return None
+
+    val own = if known.is_some() then known else met_reading(cx, plain)
+
+    own match
+        Some(t) -> if t == Unknown || t == Never || same_parts(t, want) then None else Some(t)
+        None -> None
+end parts_clash
+
+// An expression, or what each finishing branch of it comes to where it is an `if`, a `match` or a
+// block.
+private spread_branches(cx: &Analyzer, e: Expr, out: *Buf[Expr])
+    *e.kind match
+        IfExpr(_, then_body, Some(else_body), _) ->
+            spread_value(cx, then_body, out)
+            spread_value(cx, else_body, out)
+        MatchExpr(_, arms) ->
+            for arm in arms
+                spread_value(cx, arm.body, out)
+        Block(stmts) -> spread_value(cx, stmts, out)
+        _ -> out.push(e)
+end spread_branches
+
+private spread_value(cx: &Analyzer, body: Buf[Stmt], out: *Buf[Expr])
+    if body.is_empty() then return ()
+
+    *body[body.len() - 1].kind match
+        ExprStmt(inner) -> spread_branches(cx, inner, out)
+        _ -> ()
+end spread_value
+
+// Whether an expression has no type until its position gives it one.
+private says_nothing(cx: &Analyzer, e: Expr) -> bool
+    if literal_valued(cx, e) || typed_by_position(cx, e) then return true
+
+    *e.kind match
+        Lambda(_, _, _) -> true
+        BlockArg(_) -> true
+        _ -> false
+end says_nothing
+
+// One value a generic constructor was given: the type its field has as it was written, and the type
+// it has at the parameter.
+private struct MadePart
+    value: Expr
+    own: Type
+    want: Type
+end MadePart
+
+// The values a construction of a generic type was given, where the parameter is that type at
+// arguments of its own -- `Some([1u8])` at an `Option[[]const u8]` -- and nothing for anything else.
+// A type that takes no arguments has none for a value to settle, so it is itself whatever it holds.
+private made_of(cx: &Analyzer, e: Expr, known: Option[Type], want: Type) -> Option[Buf[MadePart]]
+    val args = *e.kind match
+        Call(callee, given) -> *callee.kind match
+            Ident(_) -> given
+            Field(_, _, _) -> given
+            _ -> return None
+        _ -> return None
+
+    val read = sandboxed_reading(cx, e)
+
+    if read.1 then return None
+
+    *read.0.kind match
+        TEnumNew(en, v, _) ->
+            val own = payload_at(known.unwrap_or(en), en, v.name)
+            val wanted = payload_at(want, en, v.name)
+
+            if own.is_none() || wanted.is_none() then None else made_parts(args, own.unwrap(), wanted.unwrap())
+        TStructNew(d, _) ->
+            val own = fields_at(known.unwrap_or(Struct(d)), d)
+            val wanted = fields_at(want, d)
+
+            if own.is_none() || wanted.is_none() then None else made_parts(args, own.unwrap(), wanted.unwrap())
+        _ -> None
+end made_of
+
+// What the variant `name` carries in `t`, where `t` is the generic enum `en` is.
+private payload_at(t: Type, en: Type, name: string) -> Option[Buf[(string, Type)]] = (repr(t), repr(en)) match
+    (Enum(a), Enum(b)) ->
+        if a.base != b.base || a.targs.is_empty() then None else a.variant(name).map(v -> v.fields)
+    _ -> None
+
+// The fields of `t`, where `t` is the generic struct `d` is.
+private fields_at(t: Type, d: &StructType) -> Option[Buf[(string, Type)]] = repr(t) match
+    Struct(a) -> if a.base != d.base || a.targs.is_empty() then None else Some(a.fields)
+    _ -> None
+
+// Each written argument beside the field it fills, by its name where it was given one.
+private made_parts(args: Buf[Expr], own: Buf[(string, Type)], want: Buf[(string, Type)]) -> Option[Buf[MadePart]]
+    if own.len() != want.len() then return None
+
+    var out: Buf[MadePart] = buf()
+
+    for i in 0..<args.len()
+        val (value, at) = *args[i].kind match
+            NamedArg(name, given) -> (given, field_named(own, name))
+            _ -> (args[i], i)
+
+        if at >= own.len() then return None
+
+        out.push(MadePart(value, own[at].1, want[at].1))
+
+    Some(out)
+end made_parts
+
+private field_named(fields: Buf[(string, Type)], name: string) -> usize
+    for i in 0..<fields.len()
+        if fields[i].0 == name then return i
+
+    fields.len()
+end field_named
+
+// The one type these expressions meet at, each read alone, or nothing where one cannot be or they
+// have none.
+private met_reading(cx: &Analyzer, es: Buf[Expr]) -> Option[Type]
+    var tys: Buf[Type] = buf()
+
+    for e in es
+        val read = sandboxed_reading(cx, e)
+
+        if read.1 || texpr_type(read.0) == Unknown then return None
+
+        tys.push(texpr_type(read.0))
+
+    meet_all(tys)
+end met_reading
+
+// Whether a part of this type is what a parameter holds there. A view and an array of one element
+// type are, since the literal is laid out as whichever was asked for, at any depth.
+private same_parts(own: Type, want: Type) -> bool
+    val a = repr(own)
+    val b = repr(want)
+
+    if type_eq(a, b) then return true
+
+    val from = sequence_element(a)
+    val to = sequence_element(b)
+
+    if from.is_some() && to.is_some() then return same_parts(from.unwrap(), to.unwrap())
+
+    (a, b) match
+        (Struct(x), Struct(y)) -> x.base == y.base && same_arguments(x.targs, y.targs)
+        (Enum(x), Enum(y)) -> x.base == y.base && same_arguments(x.targs, y.targs)
+        _ -> false
+end same_parts
+
+private same_arguments(own: Buf[Type], want: Buf[Type]) -> bool
+    if own.is_empty() || own.len() != want.len() then return false
+
+    for i in 0..<own.len()
+        if !same_parts(own[i], want[i]) then return false
+
+    true
+end same_arguments
+
+// The element type of an array, a view or a vector.
+private sequence_element(t: Type) -> Option[Type] = repr(t) match
+    Array(_, e, _) -> Some(*e)
+    Slice(e, _) -> Some(*e)
+    Vector(_, e, _) -> Some(*e)
+    _ -> None
+
+// The types of a tuple's parts.
+private tuple_parts(t: Type) -> Option[Buf[Type]] = repr(t) match
+    Struct(d) -> if is_tuple(d) then Some(d.targs) else None
+    _ -> None

@@ -249,7 +249,8 @@ associated_on(cx: &Analyzer, span: Span, ty: Type, name: string, args: Buf[Expr]
     // receiver asks it.
     if !by_bound && (member_at(cx.an, found.0, name).is_some() ||
                      cx.an.tables.members.alts.has(member_key_of(found.0, name)))
-        val chosen = chosen_member(cx, ty, found, name, span, args, via, through_type = true)
+        val chosen = chosen_member(cx, ty, found, name, span, args, via, through_type = true,
+                                   targs = targs)
 
         if chosen.is_none() then return Some(bad_expr(span))
 
@@ -1542,7 +1543,8 @@ private call_declared(cx: &Analyzer, span: Span, receiver: TExpr, rty: Type, nam
     val provided = declaring.is_some() && core_member(declaring.unwrap(), rty) && deriving.is_none()
     if refuse_bound_clash(cx, rty, found.0, name, span, via) then return bad_expr(span)
 
-    val chosen = chosen_member(cx, rty, found, name, span, args, through, provided, Some(receiver))
+    val chosen = chosen_member(cx, rty, found, name, span, args, through, provided, Some(receiver),
+                               targs = targs)
 
     if chosen.is_none() then return bad_expr(span)
 
@@ -2769,7 +2771,7 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
 
     if one then return Some(owners[at[0]])
 
-    val chosen = narrowed_at(cx, declared, generic, fitted, args, arg_tys)
+    val chosen = narrowed_by_elements(cx, declared, generic, fitted, args, arg_tys)
 
     if chosen.len() == 1 then return Some(owners[at[chosen[0]]])
 
@@ -2800,7 +2802,8 @@ private owner_for_call(cx: &Analyzer, span: Span, rty: Type, mname: string,
     end for
 
     cx.fault(span, s"'$subject.$mname' is ambiguous here — ${tied.len()} members of that name, given " +
-             s"by different owners, take these arguments:${b.finish()}\nAnnotate an argument, or name " +
+             s"by different owners, take these arguments:${b.finish()}" +
+             s"${element_note(cx, fitted, args, arg_tys)}\nAnnotate an argument, or name " +
              "the type a literal is meant at")
     None
 end owner_for_call
@@ -2857,7 +2860,8 @@ end same_types
 private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mname: string, span: Span,
                       args: Buf[Expr], via: Buf[string] = no_bound_traits(),
                       provided: bool = false, receiver: Option[TExpr] = None,
-                      through_type: bool = false) -> Option[string]
+                      through_type: bool = false,
+                      targs: Buf[Expr] = no_written_members()) -> Option[string]
     val base = found.0
     val alts = cx.an.tables.members.alts.get(member_key_of(base, mname))
     val subject = type_show(rty)
@@ -2939,6 +2943,8 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
         return None
     end if
 
+    if !targs.is_empty() then cands = taking_type_args(cx, base, cands, targs.len())
+
     // An argument given by name is read off no position, so it weighs no candidate against another:
     // a call writing one keeps what the file names.
     for arg in args
@@ -2987,7 +2993,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
     var generic: Buf[bool] = buf()
 
     for cand in cands
-        val params = member_accepts(cx, rty, found, cand, args, arg_tys, receiver)
+        val params = member_accepts(cx, rty, found, cand, args, arg_tys, receiver, targs)
 
         if params.is_some()
             fits.push(cand)
@@ -3001,7 +3007,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
     // ambiguity a call naming none of their traits is refused with.
     if fits.is_empty() && !fallback.is_empty()
         for cand in fallback
-            val params = member_accepts(cx, rty, found, cand, args, arg_tys, receiver)
+            val params = member_accepts(cx, rty, found, cand, args, arg_tys, receiver, targs)
 
             if params.is_some()
                 fits.push(cand)
@@ -3030,7 +3036,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
     end if
 
     if fits.len() > 1
-        val chosen = narrowed_at(cx, declared, generic, fitted, args, arg_tys)
+        val chosen = narrowed_by_elements(cx, declared, generic, fitted, args, arg_tys)
 
         if chosen.len() == 1 then return Some(fits[chosen[0]])
     end if
@@ -3039,7 +3045,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
     if overloads && !provided
         if fits.len() > 1
-            val chosen = narrowed_at(cx, declared, generic, fitted, args, arg_tys)
+            val chosen = narrowed_by_elements(cx, declared, generic, fitted, args, arg_tys)
             var tied: Buf[string] = buf()
 
             for i in chosen
@@ -3049,6 +3055,7 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
 
             cx.fault(span, s"'$subject.$mname' is ambiguous here — ${tied.len()} of its " +
                      s"declarations take these arguments:\n${member_signatures(cx, base, subject, mname, tied)}" +
+                     element_note(cx, fitted, args, arg_tys) +
                      "\nAnnotate an argument, or name the type a literal is meant at")
             return None
         end if
@@ -3113,7 +3120,8 @@ private chosen_member(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), mnam
         return None
     end if
 
-    cx.fault(span, s"$from, and the arguments do not say which was meant")
+    cx.fault(span, s"$from, and the arguments do not say which was meant" +
+             element_note(cx, fitted, args, arg_tys))
     None
 end chosen_member
 
@@ -3219,7 +3227,8 @@ end by_receiver
 // downwards, and for the same reason -- a call may stop where the defaults begin.
 private member_accepts(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), filed: string,
                        args: Buf[Expr], arg_tys: Buf[Option[Type]],
-                       receiver: Option[TExpr]) -> Option[Buf[Type]]
+                       receiver: Option[TExpr],
+                       targs: Buf[Expr] = no_written_members()) -> Option[Buf[Type]]
     val m = member_at(cx.an, found.0, filed)
 
     if m.is_none() then return None
@@ -3232,7 +3241,7 @@ private member_accepts(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), fil
 
     if generic.is_some() && generic.unwrap().tparams.len() > found.1.len() &&
        (receiver.is_some() || m.unwrap().recv_mode().is_none())
-        return generic_member_accepts(cx, rty, found, m.unwrap(), generic.unwrap(), args, receiver)
+        return generic_member_accepts(cx, rty, found, m.unwrap(), generic.unwrap(), args, receiver, targs)
 
     // **Weighing a generic candidate makes it real, and that is put back**: the candidate may not be
     // the one chosen, and an instantiation left queued is a body analyzed for a call nobody made --
@@ -3287,10 +3296,11 @@ end member_accepts
 // The parameter types a member with type parameters of its own takes a call's arguments at, read
 // off the instantiation a trial call of it arrived at -- or nothing, where that call was refused.
 private generic_member_accepts(cx: &Analyzer, rty: Type, found: (string, Buf[Type]), m: MethodDecl,
-                               fd: FuncDecl, args: Buf[Expr], receiver: Option[TExpr]) -> Option[Buf[Type]]
+                               fd: FuncDecl, args: Buf[Expr], receiver: Option[TExpr],
+                               targs: Buf[Expr]) -> Option[Buf[Type]]
     val tried = begin_trial(cx)
     val trial = call_generic_member(cx, span_zero(), receiver, rty, found.0, m, fd, found.1, args, None,
-                                    source_member_name(m.name), buf())
+                                    source_member_name(m.name), targs)
     val said = refused_since(cx, tried)
     val sig = if said then None else called_sig(cx, trial)
 
@@ -3721,6 +3731,31 @@ end refuse_bound_clash
 
 // No bound at all, named so that a default argument can say which kind of run of names it means.
 no_bound_traits() -> Buf[string] = buf()
+
+// The overloads a list of `count` type arguments can be written for, chosen as a function's are:
+// those with exactly that many parameters of their own, or failing any, those it is a prefix of or
+// spreads over a pack of. Where there is none every candidate stays, and the call says why.
+private taking_type_args(cx: &Analyzer, base: string, cands: Buf[string], count: usize) -> Buf[string]
+    var exact: Buf[string] = buf()
+    var longer: Buf[string] = buf()
+
+    for cand in cands
+        val m = member_at(cx.an, base, cand)
+
+        if m.is_none() then continue
+
+        val authored = authored_tparams(m.unwrap().tparams)
+
+        if authored.len() == count then exact.push(cand)
+        else if !m.unwrap().tparams.is_empty() &&
+                (authored.len() > count || reaches_a_pack(authored, m.unwrap().tpacks, count))
+            longer.push(cand)
+    end for
+
+    if !exact.is_empty() then exact
+    else if !longer.is_empty() then longer
+    else cands
+end taking_type_args
 
 // No written type-argument list, which is what nearly every member call has.
 no_written_members() -> Buf[Expr] = buf()

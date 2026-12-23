@@ -148,14 +148,41 @@ written_generic_call(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf
         return read_beside_refused(cx, cx.err_whatever_the_types(span, undefined_function_message(written)), args)
     end if
 
-    var key = keys[0]
+    // The declarations the list can be written for: those with exactly that many parameters, or
+    // failing any, those it is a prefix of or spreads over a pack of. Among several the arguments
+    // decide, as they do in a call writing no list.
+    var exact: Buf[string] = buf()
+    var longer: Buf[string] = buf()
 
     for item in keys
         val f = cx.an.tables.funcs.get(item)
 
-        if f.is_some() && authored_tparams(f.unwrap().decl.tparams).len() == targ_exprs.len() then
-            key = item
+        if f.is_none() then continue
 
+        val d = f.unwrap().decl
+        val authored = authored_tparams(d.tparams)
+
+        if authored.len() == targ_exprs.len() then exact.push(item)
+        else if !d.tparams.is_empty() &&
+                (authored.len() > targ_exprs.len() || reaches_a_pack(authored, d.tpacks, targ_exprs.len()))
+            longer.push(item)
+    end for
+
+    val fits = if exact.is_empty() then longer else exact
+
+    if fits.len() > 1 then
+        return among_overloads(cx, span, written, fits, args,
+                               (key, _) -> written_generic_call_of(cx, span, written, key, targ_exprs, args,
+                                                                   expected))
+
+    val only = if fits.is_empty() then keys[0] else fits[0]
+
+    written_generic_call_of(cx, span, written, only, targ_exprs, args, expected)
+end written_generic_call
+
+// A call writing its type arguments, read against the one declaration filed under `key`.
+private written_generic_call_of(cx: &Analyzer, span: Span, written: string, key: string,
+                                targ_exprs: Buf[Expr], args: Buf[Expr], expected: Option[Type]) -> TExpr
     val chosen = cx.an.tables.funcs.get(key).unwrap()
 
     // The arguments of the `const` parameters go ahead of what the bracket list wrote, since those
@@ -164,7 +191,7 @@ written_generic_call(cx: &Analyzer, span: Span, written: string, targ_exprs: Buf
         return const_param_call(cx, span, written, key, chosen, targ_exprs, args, expected)
 
     written_generic_call_at(cx, span, written, key, targ_exprs, args, expected)
-end written_generic_call
+end written_generic_call_of
 
 // **A call of a function with `const` parameters** (`reference/generics.md § A parameter fixed by
 // its argument`): the argument at each `const` position -- or the one naming it -- is taken out of
@@ -2486,7 +2513,7 @@ end position_asks
 // Whether two types differ only in that the second holds in a `&T` what the first holds by value, or
 // behind a `&Trait` what the first holds as an implementation of it -- at the outside, or in the
 // arguments of the struct, tuple or variant around it.
-private boxes_into(from: Type, to: Type) -> bool
+boxes_into(from: Type, to: Type) -> bool
     if type_eq(from, to) then return true
 
     (from, to) match

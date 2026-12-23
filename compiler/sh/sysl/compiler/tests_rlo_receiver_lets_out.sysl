@@ -1,0 +1,376 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.text.{replace_all, Search}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A `*self` method may not let a pointer into its receiver outlive the call** (`self_alias.sysl`,
+// `reference/errors.md § Struct invariants`), whatever form the pointer leaves in. The receiver may be a
+// field of a struct whose invariant reads it; a pointer that leaves is somewhere to write that names no such
+// struct, so the clause is broken with no check, and a member then answers from the fact the optimizer
+// was told.
+//
+// The axes. How the pointer is made: an address of a field, of an element, a writable view of an array
+// held in place, the receiver itself. What it passes through: a call that answers it (one deep, down a
+// chain, through a recursion, a method, a function pointer, a closure), a tuple's or a struct's field,
+// an `Option`'s payload by a method, by a `match`, by `is`, a `?`, a destructuring, a loop over an
+// array of them, a local a callee fills or moves it about in, a cast, an assembly block, a branch or a
+// loop that yields one. Where it goes: the answer (bare, in a struct, in a `Buf`, in the failure `?`
+// hands back), module storage, a parameter's pointee, a `Buf` handed in, the receiver's own field, each
+// written here and by a callee.
+//
+// Each refusal has the control the message asks for beside it: the same shape carrying what a field
+// points at, a copy, a read-only view, or the pointer used and dropped inside the call.
+//
+// Skipped: an operator's implementation that keeps its operand (the trait's promise refuses it where it
+// is written, `tests_kps_keeps`); an `extern` that keeps or answers one without saying so (`@keeps` and
+// `@answers` are the declaration's promise); bare metal (the refusal is analysis).
+
+// -- the harness ----------------------------------------------------------------------------------
+
+private val rlo_head: string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.raw.ptr_cast
+
+    static var spare: int = 0
+    static var held: *int = &spare
+
+    struct Slot
+        p: *int
+
+    struct Two
+        p: *int
+        q: *int
+
+    enum Bad
+        AtPlace(at: *int)
+        Plain
+
+    same(p: *int) -> *int = p
+    wrap(p: *int) -> Two = Two(p, null)
+    deep(p: *int, n: int) -> *int = if n == 0 then p else deep(p, n - 1)
+    stash(p: *int) = held = p
+    relay(p: *int) = stash(p)
+    put(s: *Slot, p: *int) = s.p = p
+    move(w: *Two) = w.q = w.p
+    reads(p: *int) -> int = *p + 1
+    ok_or(p: *int) -> Result[*int, string] = Ok(p)
+    bad_or(p: *int) -> Result[int, Bad] = Err(AtPlace(p))
+    view(xs: []int) -> []int = xs
+    tie(l: *Low) = l.far = &l.a
+
+    struct Low
+        a: int
+        xs: [2]int
+        far: *int
+        next: *Low
+
+        pick(*self, o: *int) -> *int = o
+        total(*self) -> int = self.a + reads(&self.a)
+        other(*self) -> *int = self.far
+
+    """
+
+private val rlo_tail: string = raw"""
+
+    struct Pair
+        low: Low
+        hi: int
+        invariant low.a < hi
+
+    var pair = Pair(Low(1, [1, 2], &spare, null), 5)
+
+    pair.hi = 6
+    """
+
+// A program whose `Low`, held inline by a struct with an invariant, has the one more member `member`,
+// written with its first line at the margin.
+private rlo_program(member: string) -> string =
+    rlo_head + "    " + replace_all(member, "\n", "\n    ") + "\n" + rlo_tail
+
+// Refused once, as a pointer into the receiver getting out, `how` said of it.
+private rlo_refused(member: string, how: string)
+    if !azd_ready() then return
+
+    val said = azd_err(rlo_program(member))
+    val want = s"a '*self' method may not let a pointer into the receiver's own storage outlive the call, " +
+               s"and this one $how — the receiver may be a field of a struct whose invariant reads it"
+
+    assert(said.contains(want), s"$member\n--- wanted ---\n$want\n--- got ---\n$said")
+    assert_eq(said.count_of("error:"), 1)
+end rlo_refused
+
+private rlo_returned(member: string) = rlo_refused(member, "is returned")
+
+private rlo_accepted(member: string)
+    if !azd_ready() then return
+
+    val said = azd_err(rlo_program(member))
+
+    assert(said == "", s"$member\n--- was refused ---\n$said")
+end rlo_accepted
+
+// -- through a call's answer ----------------------------------------------------------------------
+
+@test("a pointer into the receiver answered by a function it was handed to is refused")
+rlo_a_calls_answer()
+    rlo_returned("at(*self) -> *int = same(&self.a)")
+    rlo_returned("at(*self) -> *int = same(&self.xs[1])")
+    rlo_returned("at(*self) -> *int = deep(&self.a, 3)")
+    rlo_returned("at(*self) -> *int = self.pick(&self.a)")
+    rlo_returned("at(*self) -> *u8 = ptr_cast[*u8](same(&self.a))")
+    rlo_returned("at(*self) -> Two = wrap(&self.a)")
+end rlo_a_calls_answer
+
+@test("and one answered by a call that sees no body")
+rlo_an_unseen_bodys_answer()
+    rlo_returned("at(*self, f: *extern(*int) -> *int) -> *int = f(&self.a)")
+    rlo_returned("at(*self, f: &Fn(*int) -> *int) -> *int = f(&self.a)")
+
+@test("a call handed what a field points at, or answering a number, is not refused")
+rlo_a_harmless_call()
+    rlo_accepted("at(*self) -> int = reads(&self.a)")
+    rlo_accepted("at(*self) -> int = self.total()")
+    rlo_accepted("at(*self) -> *int = same(self.far)")
+    rlo_accepted("at(*self) -> *int = self.other()")
+    rlo_accepted("at(*self) -> *Low = self.next")
+    rlo_accepted("at(*self) -> *int = &self.next.a")
+    rlo_accepted("at(*self, f: &Fn(*int) -> int) -> int = f(&self.a)")
+end rlo_a_harmless_call
+
+// -- through a part of a value ----------------------------------------------------------------------
+
+@test("a pointer into the receiver read out of a tuple, a struct or an option is refused")
+rlo_a_part_of_a_value()
+    rlo_returned("at(*self) -> *int = (&self.a, 1).0")
+    rlo_returned("at(*self) -> *int\n    val t = (&self.a, 1)\n\n    t.0")
+    rlo_returned("at(*self) -> *int = wrap(&self.a).p")
+    rlo_returned("at(*self) -> *int = Some(&self.a).unwrap()")
+end rlo_a_part_of_a_value
+
+@test("the same parts are accepted where they carry what a field points at")
+rlo_a_part_that_is_harmless()
+    rlo_accepted("at(*self) -> *int = (self.far, 1).0")
+    rlo_accepted("at(*self) -> *int = Some(self.far).unwrap()")
+
+// A local holding both is followed as one value, as `keeps.sysl` follows it: which part is read back is
+// not told apart, so either is refused.
+@test("a part read out of a value that also carries the receiver's address is refused")
+rlo_a_value_carrying_both()
+    rlo_returned("at(*self) -> *int\n    val t = (&self.a, self.far)\n\n    t.1")
+
+@test("a pointer into the receiver bound by a pattern is refused")
+rlo_a_pattern()
+    rlo_returned("at(*self) -> *int\n    Some(&self.a) match\n        Some(p) -> p\n        None -> null")
+    rlo_returned("at(*self) -> *int\n    if Some(&self.a) is Some(p) then return p\n\n    null")
+    rlo_returned("at(*self) -> *int\n    val (p, n) = (&self.a, 1)\n\n    p")
+    rlo_returned("at(*self) -> *int\n    val ps = [&self.a, &spare]\n\n    for p in ps\n        return p\n\n    null")
+end rlo_a_pattern
+
+@test("a pointer into the receiver taken out by '?', or handed back in its failure, is refused")
+rlo_a_question_mark()
+    rlo_returned("at(*self) -> Result[*int, string]\n    val p = ok_or(&self.a)?\n\n    Ok(p)")
+    rlo_returned("at(*self) -> Result[int, Bad]\n    val n = bad_or(&self.a)?\n\n    Ok(n)")
+    rlo_accepted("at(*self) -> Result[int, string]\n    val p = ok_or(&self.a)?\n\n    *p += 1\n    Ok(*p)")
+end rlo_a_question_mark
+
+@test("a branch or a loop that yields one through a call is refused")
+rlo_a_branch()
+    rlo_returned("at(*self) -> *int = if self.a > 0 then same(&self.a) else null")
+    rlo_returned("at(*self) -> *int = self.a match\n    0 -> null\n    _ -> same(&self.a)")
+    rlo_returned("at(*self) -> *int\n    loop\n        break same(&self.a)")
+    rlo_accepted("at(*self) -> *int\n    val n = reads(&self.a)\n\n    if n > 1 then same(self.far) else null")
+end rlo_a_branch
+
+// -- through a local another function writes ------------------------------------------------------------
+
+@test("a pointer into the receiver a callee puts in a local, or moves about in one, is refused")
+rlo_a_local_a_callee_fills()
+    rlo_returned("at(*self) -> *int\n    var s = Slot(null)\n\n    put(&s, &self.a)\n    s.p")
+    rlo_returned("at(*self) -> *int\n    var w = Two(&self.a, null)\n\n    move(&w)\n    w.q")
+    rlo_returned("at(*self) -> Buf[*int]\n    var b: Buf[*int] = buf()\n\n    b.push(&self.a)\n    b")
+end rlo_a_local_a_callee_fills
+
+@test("and used and dropped inside the call it is accepted")
+rlo_a_local_that_stays()
+    rlo_accepted("at(*self) -> int\n    var s = Slot(null)\n\n    put(&s, &self.a)\n    *s.p")
+    rlo_accepted("at(*self) -> int\n    val t = (&self.a, 1)\n\n    *t.0 = 3\n    *t.0")
+    rlo_accepted("at(*self) -> usize\n    var b: Buf[*int] = buf()\n\n    b.push(&self.a)\n    b.len()")
+end rlo_a_local_that_stays
+
+// -- a writable view ----------------------------------------------------------------------------------
+
+@test("a writable view of an array the receiver holds in place is refused as its address is")
+rlo_a_view()
+    rlo_returned("at(*self) -> []int = self.xs[..]")
+    rlo_returned("at(*self) -> []int = view(self.xs[..])")
+    rlo_returned("at(*self) -> *int\n    val v = self.xs[..]\n\n    &v[0]")
+    rlo_accepted("at(*self) -> []const int = self.xs[..]")
+end rlo_a_view
+
+// -- stored rather than returned ------------------------------------------------------------------------
+
+@test("a pointer into the receiver put in module storage is refused, here or by a callee")
+rlo_module_storage()
+    rlo_refused("at(*self)\n    held = &self.a", "is stored somewhere the call does not own")
+    rlo_refused("at(*self)\n    held = same(&self.a)", "lets one out (it is stored in 'held')")
+    rlo_refused("at(*self)\n    stash(&self.a)", "lets one out (it is passed to 'stash', which keeps it)")
+    rlo_refused("at(*self)\n    relay(&self.a)", "lets one out (it is passed to 'relay', which keeps it)")
+    rlo_accepted("at(*self)\n    stash(self.far)")
+end rlo_module_storage
+
+@test("and one put through a parameter or into a buffer handed in")
+rlo_through_a_parameter()
+    rlo_refused("at(*self, s: *Slot)\n    s.p = same(&self.a)", "lets one out (it is stored in 's.p')")
+    rlo_refused("at(*self, s: *Slot)\n    put(s, &self.a)", "lets one out (it is passed to 'put', which keeps it)")
+    rlo_refused("at(*self, s: *Slot)\n    val t = (&self.a, 1)\n\n    s.p = t.0", "lets one out (it is stored in 's.p')")
+    rlo_refused("at(*self, b: *Buf[*int])\n    b.push(&self.a)", "lets one out (it is passed to 'push', which keeps it)")
+    rlo_accepted("at(*self, s: *Slot)\n    put(s, self.far)")
+end rlo_through_a_parameter
+
+@test("and one left in the receiver's own field, which its next reader is handed")
+rlo_in_its_own_field()
+    rlo_refused("at(*self)\n    self.far = same(&self.a)", "lets one out (it is stored in 'self.far')")
+    rlo_refused("at(*self)\n    tie(self)", "lets one out (it is passed to 'tie', which keeps it)")
+    rlo_accepted("at(*self, q: *int)\n    self.far = same(q)")
+end rlo_in_its_own_field
+
+// -- an assembly block --------------------------------------------------------------------------------
+
+private rlo_moved_by_asm(from: string) -> string =
+    s"at(*self) -> *int\n    val p = $from\n    var q: *int = null\n\n    asm\n        [aarch64]\n" +
+    "            \"mov {q}, {p}\"\n            in p : reg\n            out q : reg\n        [x86_64]\n" +
+    "            \"movq {p}, {q}\"\n            in p : reg\n            out q : reg\n" +
+    "        [riscv64, riscv32, thumb, craft, wasm32] unavailable \"not this test's business\"\n\n    q"
+
+@test("what an assembly block leaves in a pointer may be the one it was handed")
+rlo_an_asm_block()
+    rlo_returned(rlo_moved_by_asm("&self.a"))
+    rlo_accepted(rlo_moved_by_asm("self.far"))
+
+// -- which structs are held to it ------------------------------------------------------------------------
+
+@test("a struct nothing places inside one with an invariant is not held to it")
+rlo_an_uncovered_struct()
+    if !azd_ready() then return
+
+    val free = replace_all(rlo_program("at(*self) -> *int = same(&self.a)"), "    invariant low.a < hi\n", "")
+
+    assert_eq(azd_err(free), "")
+end rlo_an_uncovered_struct
+
+// -- what the hole did ----------------------------------------------------------------------------------
+
+// **The shape the refusal protects, run at -O2**: a member told the invariant answers from it, so the
+// write has to go through the struct that states it. The pointer's route is the method the refusal
+// asks for, a value handed in, and the write is checked.
+private val rlo_checked: string = raw"""
+    struct Low
+        a: int
+        b: int
+
+        get(*self) -> int = same(self.a)
+        set(*self, n: int) = store(&self.a, n)
+
+    @noinline
+    same(n: int) -> int = n
+
+    @noinline
+    store(p: *int, n: int) = *p = n
+
+    struct Pair
+        low: Low
+        hi: int
+        invariant low.a < hi
+
+        @noinline
+        below(*self) -> bool = self.low.a < self.hi
+
+    main()
+        var p = Pair(Low(1, 2), 5)
+
+        p.low.set(4)
+        println(p.low.get(), p.below())
+        p.low.set(9)
+        println("written", p.low.a, p.below())
+    """
+
+@test("a write through a member is checked against the outer invariant, at every level")
+rlo_the_checked_write()
+    if !azd_ready() then return
+
+    for level in ["0", "1", "2"]
+        val root = replace_all(make_temp_dir("sysl-rlo").unwrap(), "//", "/")
+
+        write_text(s"$root/main.sysl", rlo_checked).unwrap()
+
+        val exe = s"$root/built"
+
+        build_native_program(s"$root/main.sysl", None, None, level, Some(exe)) match
+            Err(why) -> assert(false, failure_text(why))
+            Ok(_) -> ()
+
+        val ran = capture(exe, [], "", [], true)
+
+        remove_dir_all(root).unwrap_or(())
+
+        ran match
+            Err(_) -> assert(false, "the program that was built could not be run")
+            Ok(o) ->
+                assert(o.text.starts_with("4 true\n"), o.text)
+                assert(!o.text.contains("written"), o.text)
+    end for
+end rlo_the_checked_write
+
+// -- a shared object's member that writes through assembly ----------------------------------------------
+
+private val rlo_ticking: string = raw"""
+    trait Tick
+        tick(*self) -> long
+
+    struct Cell
+        n: long
+
+    impl Tick for Cell
+        tick(*self) -> long
+            val p = &self.n
+            var one: long = 1
+
+            asm
+                [aarch64]
+                    "OP"
+                    in p : reg
+                    inout one : reg
+    CLAIM
+                [x86_64, riscv64, riscv32, thumb, craft, wasm32] unavailable "not this test's business"
+
+            one
+
+    main()
+        var c = Cell(0)
+        val t: *sync Tick = &c
+
+        println(t.tick())
+    """
+
+private rlo_tick(claim: string, op: string) -> string =
+    replace_all(replace_all(rlo_ticking, "OP", op), "CLAIM\n", if claim == "" then "" else s"                $claim\n")
+
+// **`asm` handed the address of a shared object's field writes it from every thread holding the
+// object**, exactly as `self.n = 1` does (`sync_objects.sysl`).
+@test("a '*self' member of a '*sync Trait' that hands its field's address to an asm block is refused")
+rlo_a_shared_write_in_asm()
+    if !azd_ready() then return
+
+    if !host_target().triple.contains("arm64") && !host_target().triple.contains("aarch64")
+        println("skipped: the assembly here is aarch64's")
+        return
+    end if
+
+    val said = azd_err(rlo_tick("", "str {one}, [{p}]"))
+
+    assert(said.contains("it hands the address of its receiver to an 'asm' block that does not say " +
+                         "'preserves memory', so it may write a field reached through a '*sync Tick'"), said)
+    assert_eq(azd_err(rlo_tick("preserves memory", "ldr {one}, [{p}]")), "")
+end rlo_a_shared_write_in_asm

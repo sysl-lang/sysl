@@ -552,7 +552,8 @@ at the limit
 
 A local `val` or `var` with no type written whose value is a generic form that nothing in it settles
 — a bare `None`, a call such as `fail(at, msg)` whose `Result[T, E]` names a `T` no argument
-decides, a `mk()` whose result is its type parameter, a generic struct built from `None`s — takes
+decides, a `mk()` whose result is its type parameter, a generic struct built from `None`s, a loop, an
+`if`, a `match`, an array or a tuple that yields or holds one — takes
 its type from its **first use that fixes one**, by the rule a literal binding follows: a `return` or
 the body's result, an argument (at a generic parameter, the type the call solves it as), a typed binding or place it is assigned to, a comparison with an
 operand of a type of its own, a value assigned to it, a use inside a closure or a nested function.
@@ -1230,6 +1231,10 @@ true
 A generic function's result is the body's type in terms of its parameters, so `pair` above is
 `(T, T)` and each call fixes `T`. A literal body takes the literal's own type, as a `val`'s
 initializer does — `byte() = 255` is an `int`; a function that wants a `u8` writes `-> u8`.
+
+A `return` earlier in the body is held to the type its last line comes to. Where the two differ only
+in a box — a last line that is a `Cell` and a `return` of a `&Cell` — the result is the reference,
+and the value [is boxed](/reference/statements/#a-value-beside-a-reference-is-boxed).
 
 **A body that is an assignment written `=` is `unit`**, plain or compound, to a variable, a field or
 an element, because [that assignment is](/reference/expressions/#assignment): the store is what the
@@ -2144,6 +2149,12 @@ releases, so a share of it stranded by the abandoning call strands nothing; the 
 field or element laid inside one by value. A module `var` is different: assigning it gives its share
 back, so a frame passing one is refused as holding *a share of the module 'var'*.
 
+**A call the compiler writes is followed as one you write is**: a `where` predicate, a `require` or
+an `ensure`, a `defer` — which runs with the function's answer already in hand — and a destructor.
+A destructor that can reach an `@abandons` call is refused wherever an object on the heap is let go
+of, whatever else is held, since the object is freed only once its destructor returns. A `@unique`
+value's destructor runs on the value itself, and is refused only where something else is held.
+
 ```sysl
 @abandons
 leave(code: int) -> never
@@ -2775,6 +2786,22 @@ str a
 pair 1 2
 ```
 
+**A call writing its type arguments is decided the same way.** How many it writes chooses among
+declarations first, and the value arguments among those that take that many:
+
+```sysl
+tell[T](x: int) -> string = s"int $x"
+tell[T](x: string) -> string = s"str $x"
+
+println(tell[bool](1))
+println(tell[bool]("a"))
+```
+
+```output
+int 1
+str a
+```
+
 **The result is never part of it.** A pair differing only in what they return is refused where the
 second is written. sysl reads an expected type *inwards*, from the context to the expression, so a
 call whose meaning depended on its own result would need its context typed before it could be
@@ -3052,6 +3079,54 @@ plain
 **Where the candidates fitted at *different* types it stays ambiguous**, which is the same refusal
 as before: two routes out of one argument, and nothing to choose between them that is not a
 preference among conversions.
+
+**Last of all, a part of a literal that has a type of its own chooses by it.** An array literal, a
+tuple or a value given to a generic constructor is read part by part at whichever parameter it is
+passed to, so `[1u8, 2]` fits a `[]const u8` and, by widening each element, a `[]const u16`. The
+suffix names the type, so the first is meant. A typed variable, a call, a conversion, a character or
+arithmetic with a typed operand names one as a suffix does, wherever in the literal it stands: in a
+repeat, a nested array, or one arm of an `if`:
+
+```sysl
+g(x: []const u8) -> string = "u8"
+g(x: []const u16) -> string = "u16"
+h(x: Option[[]const u8]) -> string = "u8"
+h(x: Option[[]const u16]) -> string = "u16"
+t(x: (u8, long)) -> string = "u8"
+t(x: (u16, long)) -> string = "u16"
+
+val b: u8 = 3
+
+println(g([1u8, 2]), g([1, 2u16]), g([b * 2]), g([0u8; 4]))
+println(g(if b > 2 then [1u8] else [2]), h(Some([1u8])), t((1u8, 2)))
+```
+
+```output
+u8 u16 u8 u8
+u8 u8 u8
+```
+
+A literal whose parts are all bare says nothing, and its call stays ambiguous where no rule above
+decides it. Where a part's type is one that none of the declarations holds there, each would take it
+by a conversion, and the refusal names the type:
+
+```sysl
+g(x: []const u16) -> string = "u16"
+g(x: []const u32) -> string = "u32"
+
+println(g([1u8, 2]))
+```
+
+```error
+'g' is ambiguous here — 2 of its declarations take these arguments:
+    g(x: []const u16)
+    g(x: []const u32)
+An element here is byte, and none of these takes it at that type
+```
+
+**A named argument is weighed at the parameter it names**, whatever order the names are written in:
+over a `long` and a `u64`, `g(n = 3)` means the `long` one as `g(3)` does, and `g(x = [1u8, 2])`
+chooses as `g([1u8, 2])` does.
 
 **An address chooses by the type the context wants**, which is the mechanism a generic function's
 address already uses. With no expected type there is nothing to read, and the address is refused

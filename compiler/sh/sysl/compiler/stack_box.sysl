@@ -596,6 +596,20 @@ private struct BoxWalk
     // The first way out the walk met, set with `escaped` (`sb_escape`).
     why: Option[BoxWhy]
 
+    // The names the body's `errdefer`s bind the function's failure to, and whether some way out may
+    // answer what is followed inside that failure -- in which case each of them holds it.
+    binders: Set[string]
+    fails: bool
+
+    fail(*self)
+        if self.fails then return
+
+        self.fails = true
+
+        for name in self.binders
+            self.hold(name)
+    end fail
+
     hold(*self, name: string)
         if !self.holders.has(name)
             self.holders.add(name)
@@ -638,7 +652,7 @@ end BoxWalk
 // parameter, to a fixed point over the locals that may hold it.
 private follow_site(cx: &BoxCx, f: TFunc, site: Span, call_site: bool, factory: bool) -> &BoxWalk
     val w: &BoxWalk = BoxWalk(cx, site, call_site, false, factory, set(), set(), map(), buf(), 0, -1, false,
-                              false, true, true, set(), None)
+                              false, true, true, set(), None, set(), false)
 
     run_walk(w, f)
     w
@@ -655,7 +669,7 @@ private follow_param(cx: &BoxCx, f: TFunc, j: usize, env: Option[Set[string]]) -
     end if
 
     val w: &BoxWalk = BoxWalk(cx, span_zero(), false, true, false, set(), set(), map(), buf(), 0, -1, false,
-                              false, true, env.is_some(), given, None)
+                              false, true, env.is_some(), given, None, set(), false)
 
     w.holders.add(f.params[j].0)
     run_walk(w, f)
@@ -671,7 +685,7 @@ private run_walk(w: &BoxWalk, f: TFunc)
         w.next_loop = 0
         w.loops.clear()
 
-        if sb_block(w, f.body) then sb_returned(w, body_value_span(f))
+        if sb_block(w, f.body) then sb_returned(w, body_value_span(f), f.body.result)
     end while
 
     // A loop builds into one slot every turn: every holder has to be gone by the next.
@@ -696,8 +710,33 @@ private body_value_span(f: TFunc) -> Span = f.body.result match
     Some(v) -> v.span
     None -> f.span
 
-private sb_returned(w: &BoxWalk, at: Span) =
+// A way out answers what is followed, inside `value`. Where that may be the function's failure, every
+// name an `errdefer` binds it to may hold it as well (`BoxWalk.binders`).
+private sb_returned(w: &BoxWalk, at: Span, value: Option[TExpr])
+    if value.is_none() || !certain_success(value.unwrap()) then w.fail()
     if w.param || w.factory then w.answers = true else sb_escape(w, WhyReturned(at))
+end sb_returned
+
+// Whether a value is written as the success of a `Result` or an `Option`, which runs no `errdefer`.
+private certain_success(x: TExpr) -> bool = *x.kind match
+    TEnumNew(ty, variant, _) ->
+        val parts = fallible_parts(ty)
+
+        parts.is_some() && variant.name == parts.unwrap().0.name
+    _ -> false
+
+// **The name an `errdefer` binds holds the function's failure** on its way out, so it may be whatever
+// a failing way out answers -- written before the `errdefer` or after it, since the walk runs to a
+// fixed point. It is read while its statement runs, inside every loop the `errdefer` stands in.
+private sb_binder(w: &BoxWalk, name: string, ty: Type)
+    w.declare(name)
+
+    if !may_carry(ty) then return
+
+    w.binders.add(name)
+
+    if w.fails then w.hold(name)
+end sb_binder
 
 private sb_block(w: &BoxWalk, b: TBlock) -> bool
     for s in b.stmts
@@ -730,11 +769,16 @@ private sb_stmt(w: &BoxWalk, s: TStmt) = s match
     TMultiAssign(writes) ->
         for wr in writes
             sb_write(w, wr)
-    TReturn(v) -> if v.is_some() && sb_carry(w, v.unwrap()) then sb_returned(w, v.unwrap().span)
-    TBecome(call) -> if sb_carry(w, call) then sb_returned(w, call.span)
+    TReturn(v) -> if v.is_some() && sb_carry(w, v.unwrap()) then sb_returned(w, v.unwrap().span, v)
+    TBecome(call) -> if sb_carry(w, call) then sb_returned(w, call.span, Some(call))
     TBreak(v, _) -> if v.is_some() && sb_carry(w, v.unwrap()) then sb_escape(w, WhyBreak(v.unwrap().span))
     TContinue(_) -> ()
-    TDefer(stmts, _) -> sb_stmts(w, stmts)
+    TDefer(stmts, when) ->
+        when match
+            TFailureExit(Some(binder)) -> sb_binder(w, binder.0, binder.1)
+            _ -> ()
+
+        sb_stmts(w, stmts)
     TAsm(_, _, _, _) -> sb_escape(w, WhyAsm)
 
 private sb_write(w: &BoxWalk, wr: TWrite)

@@ -300,6 +300,76 @@ pgr_hosted_group_hooks_are_weak()
         assert(said.1.contains(shim), s"the hosted answer does not call $shim")
 end pgr_hosted_group_hooks_are_weak
 
+// -- the foreground group of a descriptor's terminal ---------------------------------------------------
+
+// `foreground_group(fd)` has a hook of its own, so a kernel answering the three above owes nothing
+// new until a program asks about a descriptor -- which the tests above, linking with the three alone,
+// show for one that never does.
+private val pgr_of_program: string = raw"""
+    import sysl.process.foreground_group
+
+    go() -> int = if foreground_group(3) == Ok(1) then 1 else 0
+    """
+
+private val pgr_of_hook: string = raw"""
+    @export("sysl_proc_tcgetpgrp_of")
+    k_tcgetpgrp_of(fd: int) -> i64 = 1
+    """
+
+@test("a freestanding program asking a descriptor's foreground group answers its own hook")
+pgr_descriptor_hook_links()
+    if !pgr_link_ready() then return
+
+    val p = pgr_tree(pgr_of_program + pgr_runtime + pgr_of_hook)
+    val (said, out) = pgr_build(p)
+
+    assert(said.0 == 0, said.1)
+
+    val elf = s"$out/img.elf"
+
+    assert_eq(pgr_symbols(elf, true).trim(), "")
+    assert(pgr_symbols(elf, false).contains(" T sysl_proc_tcgetpgrp_of"), pgr_symbols(elf, false))
+
+    lbr_drop([p, out])
+end pgr_descriptor_hook_links
+
+@test("a freestanding program asking a descriptor's foreground group with no hook is refused, naming it")
+pgr_descriptor_hook_unanswered()
+    if !lbr_ready() then return
+
+    val p = pgr_tree(pgr_of_program + pgr_runtime)
+    val (said, out) = pgr_build(p)
+
+    assert(said.0 != 0, "built with the hook unanswered")
+    assert(said.1.contains("so the program answers it: define 'sysl_proc_tcgetpgrp_of' with '@export'"),
+           said.1)
+
+    lbr_drop([p, out])
+end pgr_descriptor_hook_unanswered
+
+@test("on a hosted target the library answers the descriptor's foreground group weakly, over tcgetpgrp")
+pgr_hosted_descriptor_hook_is_weak()
+    if !lbr_ready() then return
+
+    val p = lbr_program(raw"""
+        import sysl.process.foreground_group
+
+        println(foreground_group(0).is_ok())
+        """)
+    val said = lbr_cli(["sysl", "emit-llvm", "--no-std-lib", "--target", "x86_64-linux", p])
+
+    lbr_drop([p])
+    assert(said.0 == 0, said.1)
+
+    var defined = ""
+
+    for line in lines_of(said.1)
+        if line.starts_with("define ") && line.contains(" @sysl_proc_tcgetpgrp_of(") then defined = line
+
+    assert(defined.starts_with("define weak "), defined)
+    assert(said.1.contains("@tcgetpgrp("), "the hosted answer does not call tcgetpgrp")
+end pgr_hosted_descriptor_hook_is_weak
+
 // The program the terminal test runs: a job given the terminal reports, through `ps`, its group and
 // the terminal's foreground group from inside itself; a job NOT given it reports the same two, which
 // is the control; then the terminal is taken back.

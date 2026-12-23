@@ -50,7 +50,7 @@ The module is seven files, and the boundaries between them are arguments rather 
 | `edit.sysl` | `split`, `fields`, `lines`, `join` (and trait `Join`, the same as a member of `[]const string`), `repeat`, `replace_all`, `replace_first`, `to_upper`, `to_lower` | everything that **does** — so it needs an allocator |
 | `parse.sysl` | `ParseError`, `parse_bool`/`int`/`long`/`uint`/`ulong`/`real` and the `_base` forms, each over a `string` and over a `[]const u8` | the direction `x.to_string()` does not go |
 | `build.sysl` | `StrBuilder`, `CString`, `str_builder_with_capacity` | gathering text, and the copy C reads |
-| `width.sysl` | `char_columns`, `columns` | **data, not algorithm** — 499 ranges of the Unicode Character Database |
+| `width.sysl` | `char_columns`, `columns` | **data, not algorithm** — 502 ranges of the Unicode Character Database |
 
 Two of those rows carry the module's whole design, and they are worth reading before anything else.
 
@@ -1365,15 +1365,16 @@ println(columns("日本".bytes))
 ```
 
 - **`char_columns(c: char) -> usize`** — **two** for the East Asian wide and fullwidth forms, **none**
-  for a combining mark or a format character, one for everything else. A control character answers
-  zero, which is the honest answer to a question it does not really have: a terminal does not draw
-  `\n` in a column, it acts on it.
+  for a combining mark, a format character or a conjoining Hangul vowel or final consonant
+  (U+1160..U+11FF, U+D7B0..U+D7FB, which join the syllable before them, so a decomposed syllable
+  measures 2), one for everything else. A control character answers zero, which is the honest answer
+  to a question it does not really have: a terminal does not draw `\n` in a column, it acts on it.
 - **`columns(text: []const u8) -> usize`** — the sum over a run of UTF-8. It takes bytes rather than a
   `string` so that text being assembled can be measured without being copied into one first;
   `s.bytes` is what a caller holding a `string` passes.
 
 **This is data rather than algorithm**, which is the whole reason it belongs to the library. The rule
-is two lines long; what makes it right is 499 ranges out of the Unicode Character Database, and no
+is two lines long; what makes it right is 502 ranges out of the Unicode Character Database, and no
 program should be carrying its own copy of those.
 
 **A format specifier cannot answer this and is not meant to.** `f"${s}%-10s"` counts *bytes*, exactly
@@ -1413,7 +1414,7 @@ presentation, or begins with a regional indicator, which is a letter never drawn
 
 **`columns` is the one to reach for by default and this is the one for text that might hold emoji**,
 and the reason is a cost rather than a preference. Segmenting into clusters needs the whole Unicode
-Character Database — about 330 KB of tables — where `columns` needs 499 ranges and nothing else.
+Character Database — about 330 KB of tables — where `columns` needs 502 ranges and nothing else.
 `columns` is what lays out a diagnostic's caret and a table of numbers, on a board as much as on a
 workstation; a program measuring user-supplied text with emoji in it has asked for the database and
 gets it.

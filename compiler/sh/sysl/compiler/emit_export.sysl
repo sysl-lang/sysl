@@ -194,13 +194,9 @@ private thunk_argument(e: *Emit, t: Type, crossing: CParam, incoming: Buf[Val]) 
         // that the copy is the callee's, and an indirect parameter without it is one the caller made
         // for this call. Sysl's own indirect lowering copies at entry, exactly as the definition's
         // prologue does for any other caller, so nothing here has to copy first.
-        CpIndirect(coerced, _, _) ->
+        CpIndirect(coerced, align, _) ->
             if e.layout.indirect(t) then ir_arg(LPtr, incoming[0])
-            else
-                val v = fresh_reg(e)
-
-                emit(e, InLoad(v, coerced, incoming[0], AccPlain, None))
-                ir_arg(lty(e, t), v)
+            else ir_arg(lty(e, t), c_loaded(e, t, coerced, incoming[0], align))
 
         CpCoerced(pieces) -> thunk_gather(e, t, pieces, incoming)
 end thunk_argument
@@ -221,6 +217,8 @@ private thunk_gather(e: *Emit, t: Type, pieces: Buf[IrParam], incoming: Buf[Val]
             idx.push(ir_arg(l_i32(), VInt(from_int(long(i)))))
             emit(e, InGep(at, holder, from, idx))
             emit(e, InStore(pieces[i].ty, incoming[i], at, AccPlain, None))
+
+    if c_int_bits(t).is_some() then return ir_arg(lty(e, t), c_loaded(e, t, holder, from, 1))
 
     val slot = alloca(e, fresh_reg(e), lty(e, t))
 
@@ -257,12 +255,15 @@ private gen_thunk_call(e: *Emit, f: TFunc, symbol: string, passed: Buf[IrArg], s
     // sysl and the value is never a first-class LLVM value at any point -- which is the whole of
     // what an out-parameter buys, and copying it into a slot of this function's own to copy it back
     // out would give that up for nothing.
+    //
+    // An integer is the exception: C's storage for a wide one is on a narrower boundary than sysl's,
+    // and may be smaller, so the definition answers into a slot of sysl's own.
     var sysl_slot: Option[Val] = None
 
     if sysl_indirect(e, f.ret_ty)
         sysl_slot = sret match
-            Some(s) -> Some(s)
-            None -> Some(alloca(e, fresh_reg(e), lty(e, f.ret_ty)))
+            Some(s) if c_int_bits(f.ret_ty).is_none() -> Some(s)
+            _ ->Some(alloca(e, fresh_reg(e), lty(e, f.ret_ty)))
 
     var args: Buf[IrArg] = buf()
 
@@ -330,6 +331,29 @@ private gen_thunk_return(e: *Emit, ret_ty: Type, returned: Option[Val], sysl_slo
             _ -> emit_term(e, InRet(None, None))
 
         return
+
+    if c_int_bits(ret_ty).is_some()
+        val answered = returned match
+            Some(v) -> v
+            None ->
+                val r = fresh_reg(e)
+
+                emit(e, InLoad(r, lty(e, ret_ty), sysl_slot.unwrap(), AccPlain, None))
+                r
+
+        c_result(e.layout, ret_ty, e.target) match
+            CrSret(coerced, align) ->
+                c_stored(e, answered, ret_ty, coerced, sret.unwrap(), align)
+                emit_term(e, InRet(None, None))
+            CrCoerced(coerced) ->
+                val v = fresh_reg(e)
+
+                emit(e, InLoad(v, coerced, c_reshaped(e, answered, ret_ty, coerced), AccPlain, None))
+                emit_term(e, InRet(Some(coerced), Some(v)))
+            CrPlain -> emit_term(e, InRet(Some(lty(e, ret_ty)), Some(answered)))
+
+        return
+    end if
 
     c_result(e.layout, ret_ty, e.target) match
         CrSret(coerced, align) ->

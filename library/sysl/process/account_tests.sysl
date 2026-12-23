@@ -1,0 +1,106 @@
+module sysl.process
+@requires(posix)
+@tests
+
+import sysl.fs.{IoError, is_dir}
+import sysl.text.split
+
+// `user_account`, checked against what the system's own tools say of the account running the tests:
+// `id` for who that is, and `dscl` on macOS or `getent` elsewhere for what the database holds.
+
+private acct_output(program: string, args: []const string) -> string
+    val out = capture(program, args).unwrap()
+
+    assert(out.status.ok(), s"$program failed")
+
+    out.text.trim()
+end acct_output
+
+#if macos
+// The value `dscl` prints for `key` in the entry of `name`: `Key: value`.
+private acct_field(name: string, key: string) -> string
+    val said = acct_output("dscl", [".", "-read", s"/Users/$name", key])
+
+    assert(said.starts_with(s"$key:"), said)
+
+    said[key.len + 1..<said.len].trim()
+end acct_field
+
+private acct_home(name: string) -> string = acct_field(name, "NFSHomeDirectory")
+
+private acct_shell(name: string) -> string = acct_field(name, "UserShell")
+
+private acct_group(name: string) -> string = acct_field(name, "PrimaryGroupID")
+#else
+// Field `n` of the line `getent passwd` prints: name, password, id, group, comment, home, shell.
+private acct_field(name: string, n: usize) -> string =
+    acct_output("getent", ["passwd", name]).split(":")[n]
+
+private acct_home(name: string) -> string = acct_field(name, 5)
+
+private acct_shell(name: string) -> string = acct_field(name, 6)
+
+private acct_group(name: string) -> string = acct_field(name, 3)
+#endif
+
+@test("user_account of this user agrees with id and with the system's own reading of the database")
+acct_matches_the_database()
+    val name = acct_output("id", ["-un"])
+    val a = user_account(user()).unwrap()
+
+    assert_eq(a.name, name)
+    assert_eq(a.id, user())
+    assert_eq(a.home, acct_home(name))
+    assert_eq(a.shell, acct_shell(name))
+    assert_eq(s"${a.group}", acct_group(name))
+    assert(is_dir(a.home), s"the home directory '${a.home}'")
+end acct_matches_the_database
+
+@test("user_account by name answers what it answers by id, and root's is user 0")
+acct_by_name()
+    val mine = user_account(user()).unwrap()
+    val named = user_account(mine.name).unwrap()
+
+    assert_eq(named.name, mine.name)
+    assert_eq(named.id, mine.id)
+    assert_eq(named.group, mine.group)
+    assert_eq(named.home, mine.home)
+    assert_eq(named.shell, mine.shell)
+
+    val root = user_account("root").unwrap()
+
+    assert_eq(root.id, 0)
+    assert_eq(root.group, 0)
+    assert_eq(root.name, "root")
+    assert_eq(root.shell, acct_shell("root"))
+end acct_by_name
+
+@test("user_account[[]u8] answers the home and shell as the same bytes, by id and by name")
+acct_as_bytes()
+    val text = user_account(user()).unwrap()
+    val by_id = user_account[[]u8](user()).unwrap()
+    val by_name = user_account[[]u8](text.name).unwrap()
+
+    for a in [by_id, by_name]
+        assert_eq(a.name, text.name)
+        assert(a.home.len == text.home.len && a.home.len > 0, "home")
+        assert(a.shell.len == text.shell.len && a.shell.len > 0, "shell")
+
+        for i in 0..<a.home.len do assert_eq(a.home[i], text.home.bytes[i])
+        for i in 0..<a.shell.len do assert_eq(a.shell[i], text.shell.bytes[i])
+    end for
+end acct_as_bytes
+
+@test("an id and a name the database does not have are NotFound, as is a name holding a zero byte")
+acct_absent()
+    assert_eq(user_account(4_000_000_001).err(), Some(IoError.NotFound))
+
+    for name in ["sysl-no-such-account-x7", "", "root\0", "\0root"]
+        assert_eq(user_account(name).err(), Some(IoError.NotFound))
+
+    // Not followed by a zero: a shim that read past the slice would look up `rootless-sysl`.
+    val longer = "rootless-sysl"
+
+    assert_eq(user_account(longer[0..<4]).unwrap().id, 0)
+    assert_eq(user_account(longer).err(), Some(IoError.NotFound))
+end acct_absent

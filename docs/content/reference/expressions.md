@@ -2124,7 +2124,8 @@ wider of their types as two operands do. **The bounds of a range and the element
 array literal meet the same way**: `i..<n` over an `int` and a `long` is a `long` range, and `[a, b]`
 over an `int` and a `long` is a `[2]long`. A pair neither of whose types holds the other — a `u32` and
 an `int` — is refused; an `int` and a `usize` [meet where the value of one
-fits](#an-int-and-a-usize-meet-where-the-value-fits).
+fits](#an-int-and-a-usize-meet-where-the-value-fits). A branch or an element that is a value beside a
+reference to one [is boxed](/reference/statements/#a-value-beside-a-reference-is-boxed).
 
 ```sysl
 struct Sample

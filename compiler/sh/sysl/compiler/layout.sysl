@@ -240,6 +240,9 @@ struct TargetLayout
     bitfield_rule: BitfieldRule
     unit_align_cap: usize
 
+    // Where an integer of more than 64 bits sits (`int_boundary`).
+    wide_ints: WideInts
+
     pointer_bytes(self) -> usize = self.word_bits / 8
 
     // A pointer that carries a table beside it.
@@ -249,8 +252,8 @@ struct TargetLayout
     size(self, t: Type) -> usize = underlying(t) match
         Bool -> 1
         Char -> 4
-        Integer(bits, _, _, _) -> int_alloc(bits)
-        Fixed(bits, _, _) -> int_alloc(bits)
+        Integer(bits, _, _, _) -> self.int_room(bits)
+        Fixed(bits, _, _) -> self.int_room(bits)
         Floating(bits, _, _) -> usize(bits / 8)
         Unit -> 0
         Never -> 0
@@ -273,6 +276,25 @@ struct TargetLayout
 
     private enum_size_of(self, d: &EnumType) -> usize =
         if d.simple then self.size(d.underlying) else self.enum_size(d)
+
+    // The boundary an integer sits on: the next power of two at or above its bytes up to eight, and past
+    // 64 bits what the target's C compiler gives `_BitInt(N)` and `__int128` (`WideInts`).
+    int_boundary(self, bits: int) -> usize =
+        if bits <= 64 then int_align(bits)
+        else self.wide_ints match
+            WideSixteen -> 16
+            WideEight -> 8
+            WideEightBut128 -> if bits == 128 then 16 else 8
+            WideEightBelow128 -> if bits >= 128 then 16 else 8
+
+    // The boundary LLVM gives the same integer, which its data layout settles: eight where the layout
+    // names no 128-bit integer, sixteen where it does. Where the two differ, `int_storage.sysl` holds the
+    // integer as words.
+    llvm_int_boundary(self, bits: int) -> usize =
+        if bits <= 64 then int_align(bits) else if self.wide_ints == WideEight then 8 else 16
+
+    // The room an integer takes: its bytes rounded up onto its own boundary.
+    int_room(self, bits: int) -> usize = round_up(usize(bits + 7) / 8, self.int_boundary(bits))
 
     // Whether a value of the type is handed to a function by address rather than in registers.
     //
@@ -302,8 +324,8 @@ struct TargetLayout
     align(self, t: Type) -> usize = underlying(t) match
         Bool -> 1
         Char -> 4
-        Integer(bits, _, _, _) -> int_align(bits)
-        Fixed(bits, _, _) -> int_align(bits)
+        Integer(bits, _, _, _) -> self.int_boundary(bits)
+        Fixed(bits, _, _) -> self.int_boundary(bits)
         Floating(bits, _, _) -> usize(bits / 8)
         Unit -> 1
         Never -> 1
@@ -636,15 +658,17 @@ end TargetLayout
 // The layout a target measures with, remembering nothing: the one the analysis uses, while the
 // records it measures are still being filled in.
 layout_for(t: Target) -> TargetLayout =
-    TargetLayout(t.pointer_bits(), None, t.little_endian(), bitfield_rule_of(t.os, t.cpu), struct_int_align_cap(t.cpu))
+    TargetLayout(t.pointer_bits(), None, t.little_endian(), bitfield_rule_of(t.os, t.cpu), struct_int_align_cap(t.cpu),
+                 wide_ints_of(t.cpu))
 
 // The layout a target measures with over a finished program, remembering every struct and enum it
 // has measured.
 memo_layout_for(t: Target) -> TargetLayout =
     TargetLayout(t.pointer_bits(), Some(layout_memo()), t.little_endian(), bitfield_rule_of(t.os, t.cpu),
-                 struct_int_align_cap(t.cpu))
+                 struct_int_align_cap(t.cpu), wide_ints_of(t.cpu))
 
-// An integer's alignment: the next power of two at or above its byte count, capped at sixteen.
+// The next power of two at or above an integer's byte count, capped at sixteen: its boundary up to 64
+// bits, and past them only the widest any target gives (`TargetLayout.int_boundary` has the target's).
 int_align(bits: int) -> usize
     var a: usize = 1
 
@@ -654,7 +678,7 @@ int_align(bits: int) -> usize
     a
 end int_align
 
-// The room an integer takes: its bytes rounded up onto its own alignment.
+// The room an integer takes on that boundary.
 int_alloc(bits: int) -> usize = round_up(usize(bits + 7) / 8, int_align(bits))
 
 // The next multiple of `to` at or above `n`.

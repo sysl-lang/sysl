@@ -282,6 +282,9 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
 
     val cycle = cycle_returns(e, p, sealing, cycle_defs)
 
+    // Each function is written for its integers' storage before it is printed (`int_storage.sysl`).
+    val storage = int_storage(layout, cycle_defs)
+
     step_done("before the bodies")
 
     // **A build that wants only the text prints each body as soon as it is built and lets go of its
@@ -313,7 +316,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         val heading = if compact then f with { body = TBlock(buf(), None, f.body.ty, None) } else f
 
         // What the function before this one added, let go of before this one is built.
-        if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
+        if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle, storage)
 
         if !declared_elsewhere(p, f)
             e.switch_lowered.add(f.name)
@@ -389,7 +392,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
 
         if compact then bodies[i] = heading
 
-    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
+    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle, storage)
 
     step_done("bodies")
 
@@ -542,7 +545,7 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
         made = drain_helpers(e, made, built_helpers, gaps)
     end if
 
-    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle)
+    if compact then compacted = compact_from(funcs, compacted, &printed_refs, &printed_calls, cycle, storage)
 
     // **A body that does nothing is left out where nothing names it** (`empty_bodies.sysl`): its direct
     // calls were never made, so what could still name it is a table, a test runner, a hook, storage or
@@ -624,11 +627,12 @@ private codegen_into(e: *Emit, p: TProgram, t: Target, pr: Promotions,
 
         funcs = sealed_funcs(funcs, sealed)
 
-    val m = IrModule(t.triple, declares(e, p), struct_defs(p, layout), enum_defs(p, layout),
+    val built = IrModule(t.triple, declares(e, p), struct_defs(p, layout), enum_defs(p, layout),
                      box_defs(e, word_bits), without_sigs(imported_sigs(e, p, imported, carried), unnamed_empty),
                      globals, helpers, funcs, thunks,
                      entry, used_of(e, p, funcs), init, asm_lines,
                      if sealing.is_empty() then "" else SealedSource)
+    val m = int_storage_lower(storage, built)
 
     step_done("after the bodies")
 
@@ -639,13 +643,14 @@ end codegen_into
 // it names kept beside for `named_entries`, and the calls it makes for the seal (`call_sites`). Answers
 // how far `funcs` is compacted. Each is written for `cycle` first (`cycle_returns.sysl`).
 private compact_from(funcs: Buf[IrFunc], from: usize, refs: *Set[string],
-                     calls: *Map[string, Buf[(string, bool)]], cycle: CycleReturns) -> usize
+                     calls: *Map[string, Buf[(string, bool)]], cycle: CycleReturns,
+                     storage: &IntStorage) -> usize
     for i in from..<funcs.len()
         val f = cycle_return_func(funcs[i], cycle)
 
         referenced_globals(f, refs)
         calls.put(f.sig.name, call_sites(f))
-        funcs[i] = printed_func(f)
+        funcs[i] = printed_func(int_storage_func(storage, f))
 
     funcs.len()
 end compact_from
