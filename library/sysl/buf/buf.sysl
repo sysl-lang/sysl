@@ -240,6 +240,14 @@ private[buf] struct BufCore[T]
         self.count = need
     end extend
 
+    /** The count raised to `n`, each slot on the way filled with a copy of `v`: what a `resize` that
+     * grows is once there is room. `n` must be at least the count, and the storage must already reach
+     * it; the cut below traps where either does not hold.
+     */
+    fill_to(*self, n: usize, v: T)
+        place_all(self.elems[self.count..<n], v)
+        self.count = n
+
     /** The last element, taken out. The buffer gives up its own count of it here, so what the
      * caller is handed is the only one left unless something else holds the value too.
      */
@@ -582,8 +590,7 @@ struct Buf[T]
             return
 
         self.reserve(n - len)
-        for _ in len..<n
-            self.push(value)
+        self.core.fill_to(n, value)
 
     /** `resize`, answering `AllocError` where growing needed storage the heap refused -- the buffer
      * then holds what it held and `value` is not kept. Shrinking never allocates and never fails.
@@ -597,8 +604,7 @@ struct Buf[T]
             return Ok(())
 
         self.try_reserve(n - len)?
-        for _ in len..<n
-            self.push(value)
+        self.core.fill_to(n, value)
         Ok(())
 
     /** `push`, answering `AllocError` where the storage had to grow and the heap refused it -- the
@@ -1021,13 +1027,23 @@ const buf_with_capacity[T](n: usize, fill: T) -> Buf[T] = Buf(BufCore(slot_stora
  * and a counted one is shared -- `n` elements naming one object, holding `n` counts of it.
  */
 const buf_filled[T](n: usize, value: T) -> Buf[T]
-    var out: Buf[T] = Buf(BufCore(slot_storage(n), 0))
+    val elems: []T = slot_storage(n)
 
-    for _ in 0..<n
-        out.push(value)
+    place_all(elems, value)
+    Buf(BufCore(elems, n))
 
-    out
-end buf_filled
+/** Every slot of `run` filled with a copy of `value`, in order, where `run` is the slots from the first
+ * free one of storage a buffer is making or has just reserved.
+ *
+ * **The room is settled before the first store, so nothing in the loop asks about it**, and the
+ * buffer's count is written once, after the last. That is what makes this a fill rather than a run of
+ * appends: an element that holds no count is one store a turn into storage whose address and length
+ * stay in registers, which the optimizer makes a `memset` or a run of vector stores, and an element
+ * that holds one takes its share and its slot and nothing else.
+ */
+private const place_all[T](run: []T, value: T)
+    for i in 0..<run.len
+        slot_place(run, i, value)
 
 /** A sorted copy of `xs`, in storage of its own, with `xs` left as it was. **Stable**: equal
  * elements keep the order they had in `xs`. The allocating form of `slices.sort_stable`, which sorts
@@ -1152,13 +1168,10 @@ try_buf_with_capacity[T](n: usize, fill: T) -> Result[Buf[T], AllocError] =
 
 /** `buf_filled(n, value)`, answering `AllocError` as `try_buf_with_capacity` does. */
 try_buf_filled[T](n: usize, value: T) -> Result[Buf[T], AllocError]
-    var out: Buf[T] = try_buf_with_capacity(n, value)?
+    val elems: []T = try_storage(n)?
 
-    for _ in 0..<n
-        out.push(value)
-
-    Ok(out)
-end try_buf_filled
+    place_all(elems, value)
+    Ok(Buf(try_core(BufCore(elems, n))?))
 
 /** `n` slots of storage from `try_slot_storage`, or why there are none: the form answers an empty
  * view where the heap refused it or the bytes do not fit in a word, and which one is told by the size.

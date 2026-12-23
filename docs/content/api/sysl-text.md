@@ -627,6 +627,9 @@ repeat(s: string, n: usize) -> string
 
 The text repeated `n` times, and nothing when `n` is zero.
 
+Laid once and then copied from itself, twice as much each time, so it costs one block move per
+doubling rather than one per copy: a long run of a short text costs what its bytes do.
+
 ### `replace_all`
 
 ```sysl
