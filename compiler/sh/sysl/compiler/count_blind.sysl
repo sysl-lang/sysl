@@ -213,6 +213,13 @@ private blind_write(sink: &NameSink, w: TWrite)
     for c in w.check
         sink.add(c.inv_fn)
 
+    blind_check(sink, checked_with(w.constraint))
+end blind_write
+
+// The `where` predicate a check runs, where it runs one.
+private blind_check(sink: &NameSink, predicate: Option[string]) =
+    if predicate.is_some() then sink.add(predicate.unwrap())
+
 // Every statement is blind but inline assembly, which may read anything.
 private blind_stmt(s: TStmt) -> bool = s match
     TAsm(_, _, _, _) -> false
@@ -225,7 +232,11 @@ private blind_node(objs: &Verdict, bufs: &Verdict, sink: &NameSink, addressed: &
     *x.kind match
         TCall(name, _, _, _) -> sink.add(name)
         TFuncAddr(name, _, _) -> addressed.add(name)
-        TUpdate(_, _, _, _, dispatch, _, _) -> if dispatch.is_some() then sink.add(dispatch.unwrap().name)
+        TUpdate(_, _, _, _, dispatch, check, _) ->
+            if dispatch.is_some() then sink.add(dispatch.unwrap().name)
+
+            blind_check(sink, checked_with(check))
+        TIncDec(_, _, _, _, check) -> blind_check(sink, checked_with(check))
         TCompare(_, cmps) ->
             for cmp in cmps
                 if cmp.dispatch.is_some() then sink.add(cmp.dispatch.unwrap().name)
@@ -246,7 +257,6 @@ private blind_node(objs: &Verdict, bufs: &Verdict, sink: &NameSink, addressed: &
 // hand the thread to any task.
 private blind_leaf(x: TExpr) -> bool = *x.kind match
     TStore(_, _, _, _) -> true
-    TIncDec(_, _, _, _, _) -> true
     TBox(_, _) -> true
     TIntoRaw(_, _) -> true
     TFromRaw(_, _) -> true

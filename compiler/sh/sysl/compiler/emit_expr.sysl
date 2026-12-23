@@ -694,12 +694,7 @@ private gen_buf_lit(e: *Emit, elems: Buf[TExpr], slice_ty: Type) -> Val
     if elems.is_empty() then return VZero
 
     val elem = element(slice_ty).unwrap_or(int_type())
-
-    var vals: Buf[Val] = buf()
-
-    for item in elems
-        vals.push(gen_expr(e, item))
-
+    val vals = gen_parts(e, elems)
     val n = VInt(from_int(long(vals.len())))
     val made = gen_buffer(e, elem, n)
 
@@ -2104,12 +2099,19 @@ private[compiler] quiet_after(e: *Emit, args: Buf[TExpr], i: usize) -> bool
     for j in i + 1..<args.len()
         val v: &Verdict = Verdict(true)
 
-        walk_texpr(args[j], expr_walk(true, x -> if !reads_only_for(e, x, ty) then v.refuse()))
+        walk_texpr(args[j], TWalk(true, x -> if !reads_only_for(e, x, ty) then v.refuse(), w -> v.refuse(),
+                                  s -> if !quiet_stmt(e, s) then v.refuse()))
 
         if !v.ok then return false
 
     true
 end quiet_after
+
+// One statement of a block inside a later argument. A local of the block's is let go of where the block
+// ends, before the call, so one whose release runs a destructor is no quiet one.
+private quiet_stmt(e: *Emit, s: TStmt) -> bool = s match
+    TVarDecl(_, ty, _, _) -> !drops(&e.untouched, ty)
+    _ -> inert_stmt(s)
 
 // One node of a later argument, as `quiet_after` judges it.
 //
@@ -2122,13 +2124,19 @@ private reads_only_for(e: *Emit, x: TExpr, ty: Type) -> bool = *x.kind match
     TTry(_, _, _, _, _, _, _) -> true
     _ -> inert_leaf(x)
 
-// Whether working out this expression can change nothing: no call, no write.
+// Whether working out this expression can change nothing: no call and no write, a statement's own write
+// among them, and no local of a block inside it, whose release where the block ends may run a destructor.
 changes_nothing(a: TExpr) -> bool
     val v: &Verdict = Verdict(true)
 
-    walk_texpr(a, expr_walk(true, x -> if !inert_leaf(x) then v.refuse()))
+    walk_texpr(a, TWalk(true, x -> if !inert_leaf(x) then v.refuse(), w -> v.refuse(),
+                        s -> if !still_stmt(s) then v.refuse()))
     v.ok
 end changes_nothing
+
+private still_stmt(s: TStmt) -> bool = s match
+    TVarDecl(_, ty, _, _) -> !contains_counted(ty)
+    _ -> inert_stmt(s)
 
 // One argument evaluated, with the caller's side of the convention discharged (`borrowing.sysl`):
 // the callee reads it through a count somebody holds for the length of the call, and where that is
