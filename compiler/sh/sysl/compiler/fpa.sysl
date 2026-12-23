@@ -356,12 +356,8 @@ private may_hide_calls(fx: &Fpa, e: TExpr) -> bool = *e.kind match
         false
     TUpdate(_, _, _, _, dispatch, _, _) -> dispatch.is_some()
     TTry(_, _, _, _, _, _, convert) -> convert.is_some()
-    TStructNew(_, _) | TEnumNew(_, _, _) -> !fx.drops.is_empty() && is_ref_t(texpr_type(e))
+    TStructNew(_, _) | TEnumNew(_, _, _) -> !fx.drops.is_empty()
     TStructInvCheck(_, _, _) | TRecheck(_, _, _, _) | TConstrainedCheck(_, _) | TConstrainedValid(_, _) -> true
-    _ -> false
-
-private is_ref_t(t: Type) -> bool = t match
-    Ref(_, _, _) -> true
     _ -> false
 
 // The call an operator's write makes, one node however often it is walked.
@@ -2046,9 +2042,20 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         if is_array_t(bt) then addr_step(fb, addr(fb, base), elem_step()) else eval(fb, base)
     TBox(value, _) ->
         val name = heap_site(e)
+        val held = eval(fb, value)
 
-        add_to(fb, name, eval(fb, value))
-        single(atom(fb, buf(), name, buf()))
+        add_to(fb, name, held)
+
+        val made = single(atom(fb, buf(), name, buf()))
+
+        // A value with a destructor is handed to it wherever the last count of the box goes.
+        *value.kind match
+            TStructNew(_, _) | TEnumNew(_, _, _) ->
+                for x in fpa_hidden_calls(fb.fx(), value)
+                    destroyed(fb, x, made, held)
+            _ -> ()
+
+        made
     TBufLit(elems, _) -> fresh_of(fb, e, eval_all(fb, elems))
     TBufFill(value, count, _) ->
         eval(fb, count)
@@ -2325,6 +2332,24 @@ private hidden_call(fb: &FBody, made: TExpr, argv: Buf[Buf[FAtom]]) -> Buf[FAtom
         if out.is_empty() || !fpa_holds(fb.fx(), ty) then buf() else distinct(out)
     _ -> buf()
 
+// A destructor run on a box: handed the box's address, or a copy of what it holds, as its receiver is
+// declared.
+private destroyed(fb: &FBody, made: TExpr, box: Buf[FAtom], held: Buf[FAtom])
+    *made.kind match
+        TCall(name, _, _, _) ->
+            val by_address = fb.fx().index.get(name) match
+                Some(i) ->
+                    val params = fb.fx().funcs[i].params
+
+                    !params.is_empty() && pointee_of(params[0].1).is_some()
+                None -> true
+            var argv: Buf[Buf[FAtom]] = buf()
+
+            argv.push(if by_address then box else held)
+            hidden_call(fb, made, argv)
+        _ -> ()
+end destroyed
+
 // An operator's two sides, as its member takes them.
 private in_order(d: TDispatch, left: Buf[FAtom], right: Buf[FAtom]) -> Buf[Buf[FAtom]]
     var out: Buf[Buf[FAtom]] = buf()
@@ -2406,8 +2431,7 @@ end eval_each
 // A value constructed: in place, or -- a type with a destructor, whose construction yields `&T` -- in
 // a heap object made here.
 private made(fb: &FBody, e: TExpr, parts: Buf[FAtom]) -> Buf[FAtom] = texpr_type(e) match
-    // Its destructor is handed the object wherever the last count of it goes.
-    Ref(_, _, _) -> checked(fb, e, fresh_of(fb, e, parts))
+    Ref(_, _, _) -> fresh_of(fb, e, parts)
     _ -> parts
 
 // A heap object made here, holding `held` as what it points at.

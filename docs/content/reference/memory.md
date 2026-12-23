@@ -1472,7 +1472,11 @@ the compiler finds the views for which that matters:
 A view of a local array **escapes** when it is returned (directly or inside a struct, an enum, an
 `Option`, a tuple or one slot of a multi-result list), stored into anything that outlives the frame,
 passed to a parameter the callee keeps, captured by a closure that escapes, or assigned into a local
-that escapes (resolved as a fixed point over the function's locals). Indexing, iterating, sub-slicing
+that escapes (resolved as a fixed point over the function's locals). It is followed through whatever
+holds it on the way: a `?`, both the value it reads on with and the failure it hands back; a name bound
+by `match`, `is`, `name @ p` or `for`; a `ref` or a pointer to the local that holds it; a `break` value;
+a task awaited where it is made; and a call the program does not write as one — an `impl`'s operator or
+comparison, the `From` a `?` needs, a destructor, the name an `errdefer` binds. Indexing, iterating, sub-slicing
 into a local that stays local, comparing and passing to a callee that only reads allocate nothing.
 Field by field: a callee storing `s.a` lets out the view in `s.a` and not the one in `s.b` — of a
 struct built where it is passed (`keep(Pair(xs[0..<2], ys[0..<2]))`), or bound to a local never
@@ -1527,7 +1531,10 @@ println(l.len, l[0], l[1])
   written for it, and a view of part of an element through the trait's default is refused
   ([arrays](/reference/arrays/)); one whose elements are its own bytes is
   the frame's where it is, so a view of part of one may leave a frame only when the container lives in
-  module storage or behind a `*T`.
+  module storage or behind a `*T`. Which of the two a container is comes from what its members' whole
+  bodies answer, through any branch, local or call; and a container of its own bytes that is itself an
+  element (`grid[0][1][..]`) is where the outer one keeps it, a `Buf`'s storage included, which such a
+  view does not keep alive.
 
 **Two roots have nowhere to be promoted to**, and are refused: an array a caller passed **by value**,
 which is the caller's layout, and an array that is a **field** of a **named** struct on the frame,
