@@ -145,7 +145,7 @@ private const evf_shared: string = raw"""
     struct Bad
         v: V
 
-    var kept: V = [1, 2]
+    var kept: V = []
 
     good(v: V) -> Result[V, Bad] = Ok(v)
 
@@ -496,26 +496,24 @@ private val evf_own_why = "a container whose elements are its own bytes"
 // A container `Held` whose element members are written as `place` and `view`, and a function that answers
 // a view of part of an element of a local one.
 private evf_own(place: string, view: string) -> string =
-    evf_ring + s"    struct Held\n        cells: Cells\n\n" +
-    "        at(*self, i: usize) -> *[4]int = &self.cells[i]\n\n" +
-    "        one(*self, i: usize) -> [][4]int = self.cells[i..<i + 1]\n\n" +
-    "    pick(cells: *Cells, i: usize) -> [][4]int = (*cells)[i..<i + 1]\n\n" +
-    "    impl IndexPlace[usize, [4]int] for Held\n" +
-    s"        index_place(*self, i: usize) -> *[4]int$place\n\n" +
-    s"        override index_view(*self, i: usize) -> [][4]int$view\n\n" +
-    "    row() -> []int\n        var r = Held(cells())\n\n        r[1][1..<3]\n\n" +
-    "    main() = println(row()[0])\n"
+    evf_ring + "struct Held\n    cells: Cells\n\n" +
+    "    at(*self, i: usize) -> *[4]int = &self.cells[i]\n\n" +
+    "    one(*self, i: usize) -> [][4]int = self.cells[i..<i + 1]\n\n" +
+    "pick(cells: *Cells, i: usize) -> [][4]int = (*cells)[i..<i + 1]\n\n" +
+    "impl IndexPlace[usize, [4]int] for Held\n" +
+    s"    index_place(*self, i: usize) -> *[4]int$place\n\n" +
+    s"    override index_view(*self, i: usize) -> [][4]int$view\n\n" +
+    "row() -> []int\n    var r = Held(cells())\n\n    r[1][1..<3]\n\n" +
+    "main() = println(row()[0])\n"
 
 @test("a view into a container's own bytes is refused where its member branches, names a local or returns early")
 evf_own_bytes_by_any_body()
     val place = " = &self.cells[i]"
 
     evf_refused(evf_own(place, " = if i < 2 then self.cells[i..<i + 1] else table[0..<1]"), evf_own_why)
-    evf_refused(evf_own(place, " = i match\n            0 -> table[0..<1]\n            _ -> self.cells[1..<2]"),
-                evf_own_why)
-    evf_refused(evf_own(place, "\n            val v = self.cells[i..<i + 1]\n\n            v"), evf_own_why)
-    evf_refused(evf_own(place, "\n            if i < 2 then return self.cells[i..<i + 1]\n\n            table[0..<1]"),
-                evf_own_why)
+    evf_refused(evf_own(place, " = i match\n        0 -> table[0..<1]\n        _ -> self.cells[1..<2]"), evf_own_why)
+    evf_refused(evf_own(place, "\n        val v = self.cells[i..<i + 1]\n\n        v"), evf_own_why)
+    evf_refused(evf_own(place, "\n        if i < 2 then return self.cells[i..<i + 1]\n\n        table[0..<1]"), evf_own_why)
 end evf_own_bytes_by_any_body
 
 @test("a view into a container's own bytes is refused where its member asks another member or a function")
@@ -528,21 +526,20 @@ end evf_own_bytes_by_a_call
 // Twelve containers, each forwarding to the one inside it.
 @test("a view into a container's own bytes is refused through a chain of twelve containers")
 evf_own_bytes_forwarded()
-    var text = evf_ring + "    type C0 = Ring\n\n"
+    var text = evf_ring + "type C0 = Ring\n\n"
 
     for i in 1..12
-        text = text + s"    struct C$i\n        inner: C${i - 1}\n\n" +
-               s"    impl IndexPlace[usize, [4]int] for C$i\n" +
-               "        index_place(*self, i: usize) -> *[4]int = &self.inner[i]\n" +
-               "        override index_view(*self, i: usize) -> [][4]int = self.inner.index_view(i)\n\n"
+        text = text + s"struct C$i\n    inner: C${i - 1}\n\n" +
+               s"impl IndexPlace[usize, [4]int] for C$i\n" +
+               "    index_place(*self, i: usize) -> *[4]int = &self.inner[i]\n" +
+               "    override index_view(*self, i: usize) -> [][4]int = self.inner.index_view(i)\n\n"
 
     var made = "Ring(cells())"
 
     for i in 1..12
         made = s"C$i($made)"
 
-    evf_refused(text + s"    row() -> []int\n        var r = $made\n\n        r[1][1..<3]\n\n" +
-                "    main() = println(row()[0])\n", evf_own_why)
+    evf_refused(text + s"row() -> []int\n    var r = $made\n\n    r[1][1..<3]\n\nmain() = println(row()[0])\n", evf_own_why)
 end evf_own_bytes_forwarded
 
 // An inner container is the outer one's element: in the outer one's own bytes, or in a buffer's
@@ -674,13 +671,109 @@ private const evf_members: string = raw"""
         h
     """
 
-@test("a view an 'impl' of '+=' answers with keeps the array it views")
-evf_answered_by_an_operator()
+@test("a view kept by a call the program does not write as one keeps its array, here or in a callee")
+evf_kept_by_a_hidden_call()
     evf_prints(evf_shared + evf_members + raw"""
+        struct Letting
+            v: V
+
+        struct Wide
+            v: V
+
+        impl Drop for Letting
+            drop(self) = kept = self.v
+
+        impl From[Bad] for Wide
+            from(b: Bad) -> Wide
+                kept = b.v
+                Wide([1, 2])
+
+        by_eq(v: V) -> bool = Same([1, 2]) == Same(v)
+
+        by_add(v: V) -> int
+            var k = Keeper(0)
+
+            k += v
+            k.n
+
+        by_drop(v: V) -> int
+            val x: &Letting = Letting(v)
+
+            x.v[0]
+
+        by_put(v: V) -> int
+            slot_put(&kept, v)
+            1
+
+        by_from(v: V) -> Result[int, Wide]
+            val x = fails(v)?
+
+            Ok(x)
+
+        r_eq(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            Same(kept) == Same(a[1..<3])
+
+        r_add(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            var k = Keeper(0)
+
+            k += a[1..<3]
+            k.n
+
+        r_from(n: int) -> Result[int, Wide]
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+            val x = fails(a[1..<3])?
+
+            Ok(x)
+
+        r_undone(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            undone(a[1..<3]).is_ok()
+
+        r_by_eq(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_eq(a[1..<3])
+
+        r_by_add(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_add(a[1..<3])
+
+        r_by_drop(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_drop(a[1..<3])
+
+        r_by_put(n: int) -> int
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_put(a[1..<3])
+
+        r_by_from(n: int) -> bool
+            var a: [4]int = [n, n + 1, n + 2, n + 3]
+
+            by_from(a[1..<3]).is_ok()
+
         main()
             say(1, r_answers(6).v)
+
+            if r_eq(6) then say(2, kept)
+            if r_add(6) == 1 then say(3, kept)
+            if r_from(6).is_err() then say(4, kept)
+            if !r_undone(6) then say(5, kept)
+            if r_by_eq(6) then say(6, kept)
+            if r_by_add(6) == 1 then say(7, kept)
+            if r_by_drop(6) == 7 then say(8, kept)
+            if r_by_put(6) == 1 then say(9, kept)
+            if !r_by_from(6) then say(10, kept)
+
             kept = []
-        """, evf_cells(1, 1))
+        """, evf_cells(1, 10))
+end evf_kept_by_a_hidden_call
 
 // -- the negative cells ---------------------------------------------------------------------------
 

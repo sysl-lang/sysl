@@ -872,6 +872,8 @@ private check_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, s: TStmt) = s
             escaping(p, keeps, w, write.place)
             landed(p, keeps, w, write.place, write.value)
 
+            if write.dispatch.is_some() then hidden_lets_out(p, keeps, w, fpa_write_call(keeps.fx, write))
+
     // A `break value` carries the value out of the loop; walk it for the escape sites it may
     // contain. Whether it then leaves the frame is decided where the loop's own value is used.
     TBreak(v, _) -> v match
@@ -1074,8 +1076,31 @@ private escaping(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr)
     val kp = keeps
     val walk = w
 
-    walk_texpr(e, expr_walk(false, x -> escaping_one(prog, kp, walk, x)))
+    walk_texpr(e, expr_walk(false, x -> escaping_node(prog, kp, walk, x)))
 end escaping
+
+// One node, and the calls it makes that the tree does not show: an operator or a comparison an `impl`
+// answers, the conversion of a `?`, a predicate, an invariant. A value built with a destructor is on the
+// heap already (`escaping_one`), so its destructor lets out nothing more.
+private escaping_node(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr)
+    escaping_one(p, keeps, w, e)
+
+    *e.kind match
+        TStructNew(_, _) | TEnumNew(_, _, _) -> ()
+        _ ->
+            for x in fpa_hidden_calls(keeps.fx, e)
+                hidden_lets_out(p, keeps, w, x)
+end escaping_node
+
+private hidden_lets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, made: TExpr)
+    *made.kind match
+        TCall(name, args, _, _) ->
+            for i in 0..<args.len()
+                if kept_by(p, keeps, name, i)
+                    let_out(p, keeps, w, args[i], kept_paths(keeps, name, i),
+                            s"is passed to '$name', which holds on to it")
+        _ -> ()
+end hidden_lets_out
 
 private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) = *e.kind match
     TBox(v, _) -> if views(p, keeps, w, v).non_empty() then gets_out(p, keeps, w, v,
@@ -1091,8 +1116,10 @@ private escaping_one(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, e: TExpr) 
         if written_views(p, keeps, w, place, op, v, dispatch).non_empty() then landed(p, keeps, w, place, v)
 
     // **A `?` returns its operand's failure**, so what the failure views leaves the frame there.
-    TTry(operand, ok, fail, _, _, _, _) ->
-        val out = failure_views(p, keeps, w, operand, ok, fail)
+    // Through a conversion, that is only what its answer is made of.
+    TTry(operand, ok, _, _, ret_fail, _, convert) ->
+        val handed = convert.is_none() || answered_by(keeps, convert.unwrap(), 0)
+        val out = if handed then failure_views(p, keeps, w, operand, ok, ret_fail) else no_view()
 
         if out.non_empty() then let_go(w, operand, out, "is in the failure this '?' returns")
 
@@ -1204,10 +1231,10 @@ private gets_out(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, at: TExpr, how
 // What the failure of a `?`'s operand views: nothing where a failure can hold no view, and for a call
 // whose body is here, the arguments its answer may be made of anywhere but in the success.
 private failure_views(p: TProgram, keeps: &KeptParams, w: &EscapeWalk, operand: TExpr, ok: EnumVariant,
-                      fail: EnumVariant) -> EView
+                      handed: EnumVariant) -> EView
     var held = false
 
-    for item in fail.fields
+    for item in handed.fields
         if carries_view(item.1) || points_at_view(item.1) then held = true
 
     if !held then return no_view()
