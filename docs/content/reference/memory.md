@@ -978,6 +978,26 @@ run() -> *int
 'field(&s)' is returned, but it holds the address of a local of 'run', whose storage ends when 'run' returns
 ```
 
+**A `?` is a way out as a `return` is**: what it reads out of a success is still made of the arguments,
+and a failure it hands back may not hold this frame's storage either:
+
+```sysl
+struct At
+    p: *int
+
+check(p: *int) -> Result[int, At] = if *p < 0 then Err(At(p)) else Ok(*p)
+
+run() -> Result[int, At]
+    var n = -1
+    val k = check(&n)?
+
+    Ok(k + 1)
+```
+
+```error
+a failure of 'check(&n)' is returned by '?', but it holds the address of a local of 'run'
+```
+
 **What a value is built of goes wherever any part of it is read out**: a field of a struct or a
 tuple, and an element of an array, a literal's or a local's, is the value it was built from. So
 `[&y][0]` is `&y`, and a closure placed in an array literal and read back out of it is the same closure
