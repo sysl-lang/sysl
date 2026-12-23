@@ -8,7 +8,7 @@
 #
 # Every package is named in `linux_sysroot.<processor>.pins` by its exact version and SHA-256, and one
 # whose hash differs is refused. The sysroot goes in a cache outside the repository, under a name that
-# holds the hash of the pins, so changing a pin makes a new one. It is unpacked beside its final name
+# holds the hash of the pins and the layout, so changing either makes a new one. It is unpacked beside its final name
 # and renamed into place last: a directory of that name is always a whole sysroot.
 #
 #   SYSL_SYSROOT_CACHE    the cache directory; `$XDG_CACHE_HOME/sysl-release` or `~/.cache/sysl-release`
@@ -34,7 +34,9 @@ mirror=${SYSL_SYSROOT_MIRROR:-$home}
 [ -f "$pins" ] || die "no pins file at '$pins'"
 
 listed=$(grep -vE '^[[:space:]]*(#|$)' "$pins") || die "'$pins' names no package"
-key=$(printf '%s\n' "$listed" | shasum -a 256 | cut -c1-12)
+# Raised when the same packages are laid out differently, so that a sysroot cached before is not used.
+layout=2
+key=$(printf '%s\n' "$layout" "$listed" | shasum -a 256 | cut -c1-12)
 sysroot=$cache/ubuntu-22.04-$cpu-$key
 
 if [ -d "$sysroot" ]; then
@@ -62,6 +64,16 @@ printf '%s\n' "$listed" | while read -r want file; do
     ar p "$deb" "$data" > "$work/data.tar" || die "cannot read $data in $file"
     tar -xf "$work/data.tar" -C "$work/root" || die "cannot unpack $file"
     rm -f "$deb" "$work/data.tar"
+done
+
+# A package's link to an absolute path means that path in the installed system, and here it would leave the
+# sysroot for this machine's own files. x86_64's `lib64/ld-linux-x86-64.so.2`, which `libc.so` names, is one.
+(cd "$work/root" && find . -type l) | while read -r link; do
+    target=$(readlink "$work/root/$link")
+    case "$target" in
+        /*) up=$(dirname "${link#./}" | sed -e 's|^\.$||' -e 's|[^/][^/]*|..|g')
+            ln -sfn "${up:-.}$target" "$work/root/$link" ;;
+    esac
 done
 
 # Two runs at once each unpack their own; the loser of the rename uses the winner's.

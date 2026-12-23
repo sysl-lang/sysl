@@ -4,6 +4,7 @@ module sh.sysl.compiler
 import sysl.fs.{make_temp_dir, remove_dir_all}
 import sysl.process.{capture, Output}
 import sysl.testing.skip
+import sysl.text.replace_all
 
 // The scripts of a release's Linux leg: `scripts/linux_sysroot.sh`, `scripts/glibc_limit.sh` and
 // `scripts/linux_tarball.sh`. Nothing here builds a compiler or reaches the network. A mirror is a
@@ -111,6 +112,24 @@ lxt_the_pins_agree()
     test "$(named arm64 arm64)" = "$(named x86_64 amd64)"
     """)
 
+// x86_64's `libc.so` names `lib64/ld-linux-x86-64.so.2`, a link to `/lib/x86_64-linux-gnu/…`, and a link
+// left as it was packaged is broken on this machine, or reads this machine's own file.
+@test("a package's absolute links lead inside the sysroot, and its relative ones are left alone")
+lxt_a_sysroots_links_stay_inside()
+    holds(raw"""
+    mkdir -p $1/files/lib64 $1/files/usr/lib/deep
+    ln -s /usr/include/here.h $1/files/top.h
+    ln -s /usr/include/here.h $1/files/lib64/one.h
+    ln -s /usr/include/here.h $1/files/usr/lib/deep/three.h
+    ln -s ../include/here.h $1/files/usr/lib/near.h
+    """ + Mirror + raw"""
+    made=$(sh $s/linux_sysroot.sh x86_64 $1/pins)
+    for link in top.h lib64/one.h usr/lib/deep/three.h usr/lib/near.h; do
+        test "$(cat $made/$link)" = 'int here;'
+    done
+    test "$(readlink $made/usr/lib/near.h)" = ../include/here.h
+    """)
+
 @test("a package that is not the pinned one is refused, and leaves no sysroot")
 lxt_a_changed_package_is_refused()
     val answer = scripted(Mirror + raw"""
@@ -198,7 +217,9 @@ private refused(change: string, said: string)
     find $1/out -name '*.tar.gz' -o -name '*.sha256'
     """)
 
-        assert(answer.err.unwrap_or("").contains(said.replace("$cpu", cpu).replace("$arch", arch)), answer.err.unwrap_or(""))
+        val wanted = replace_all(replace_all(said, "$cpu", cpu), "$arch", arch)
+
+        assert(answer.err.unwrap_or("").contains(wanted), answer.err.unwrap_or(""))
         assert_eq(answer.text, "")
 end refused
 

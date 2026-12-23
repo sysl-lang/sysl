@@ -4,7 +4,7 @@ module sh.sysl.compiler
 import sh.sysl.parsing.*
 import sysl.buf.{Buf, buf}
 import sysl.env.get as env_var
-import sysl.text.{parse_int_base, replace_all, str_builder, Search}
+import sysl.text.{parse_int_base, replace_all, split, str_builder, Search}
 import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
 import sysl.process.capture
 import sysl.testing.skip
@@ -219,11 +219,16 @@ end abc_oracle
 // What clang makes of the shape, as its `declare` lines. The `go` body is what forces both to be
 // emitted. `machine_flags` and not the triple alone: an FPU-less row carries `-mfpu=none`.
 private abc_clang_says(cc: string, t: Target, dir: string, s: AbcShape) -> string
-    val src = s"$dir/x.c"
     val attr = if s.packed then " __attribute__((packed))" else ""
 
-    write_text(src, s"${s.c_before}${s.kind}$attr S { ${s.c} };\nextern ${s.kind} S give(void);\n" +
-                    s"extern void take(${s.kind} S v);\nvoid go(void) { take(give()); }\n").unwrap()
+    abc_clang_compiles(cc, t, dir, s"${s.c_before}${s.kind}$attr S { ${s.c} };\nextern ${s.kind} S give(void);\n" +
+                                   s"extern void take(${s.kind} S v);\nvoid go(void) { take(give()); }\n")
+end abc_clang_says
+
+private abc_clang_compiles(cc: string, t: Target, dir: string, text: string) -> string
+    val src = s"$dir/x.c"
+
+    write_text(src, text).unwrap()
 
     var args: Buf[string] = buf()
 
@@ -235,7 +240,7 @@ private abc_clang_says(cc: string, t: Target, dir: string, s: AbcShape) -> strin
 
     assert(got.status.ok(), s"clang refused the C for ${t.triple}")
     got.text
-end abc_clang_says
+end abc_clang_compiles
 
 private abc_has(xs: Buf[string], x: string) -> bool
     for item in xs
@@ -245,9 +250,11 @@ private abc_has(xs: Buf[string], x: string) -> bool
 end abc_has
 
 // sysl's half, compiled in-process against the standard module parsed for this machine.
-private abc_sysl_says(t: Target, library: Buf[Program], s: AbcShape) -> string
-    val text = s.sysl_before + (if s.packed then "@packed\n" else "") +
-               s"${s.kind} S\n${s.sysl}\nextern give() -> S\nextern take(v: S)\ntake(give())\n"
+private abc_sysl_says(t: Target, library: Buf[Program], s: AbcShape) -> string =
+    abc_sysl_compiles(t, library, s.sysl_before + (if s.packed then "@packed\n" else "") +
+                                  s"${s.kind} S\n${s.sysl}\nextern give() -> S\nextern take(v: S)\ntake(give())\n")
+
+private abc_sysl_compiles(t: Target, library: Buf[Program], text: string) -> string
     val parsed = parse(source_of("t.sysl", text), t)
 
     if !parsed.ok() then return parsed.first().message
@@ -270,7 +277,170 @@ private abc_sysl_says(t: Target, library: Buf[Program], s: AbcShape) -> string
     if !said.is_empty() then return analysis_report(said)
 
     ir_print_module(codegen_with_gaps(prune(strip_tests(whole), program_own(units)), t, promotions).0)
-end abc_sysl_says
+end abc_sysl_compiles
+
+// **Whole signatures, where what is left of the registers decides.** A shape alone always finds every
+// register free, so nothing above can tell a convention that counts them from one that does not. Each
+// kind of parameter below is a letter or two, and a signature a list of them.
+private val AbcKinds: []const (string, string, string, string) = [
+    ("l", "i64", "long long", "1"), ("d", "f64", "double", "1.0"),
+    ("LD", "LD", "struct LD", "LD(1, 1.0)"), ("DL", "DL", "struct DL", "DL(1.0, 1)"),
+    ("LL", "LL", "struct LL", "LL(1, 1)"), ("DD", "DD", "struct DD", "DD(1.0, 1.0)"),
+    ("FI", "FI", "struct FI", "FI(1.0, 1)"), ("I", "I", "struct I", "I(1)"), ("F", "F", "struct F", "F(1.0)"),
+    ("B", "B", "struct B", "B([1, 2, 3])"), ("LLL", "LLL", "struct LLL", "LLL(1, 1, 1)"),
+    ("P", "P", "struct P", "P(1, 1)")]
+
+private val AbcKindsInSysl: string = raw"""
+    struct LD
+        n: i64
+        d: f64
+    struct DL
+        d: f64
+        n: i64
+    struct LL
+        a: i64
+        b: i64
+    struct DD
+        a: f64
+        b: f64
+    struct FI
+        f: f32
+        n: i32
+    struct I
+        n: i32
+    struct F
+        f: f32
+    struct B
+        b: [3]u8
+    struct LLL
+        a: i64
+        b: i64
+        c: i64
+    @packed
+    struct P
+        a: u8
+        n: i32
+
+    """
+
+private val AbcKindsInC: string = raw"""
+    struct LD { long long n; double d; }; struct DL { double d; long long n; };
+    struct LL { long long a, b; }; struct DD { double a, b; }; struct FI { float f; int n; };
+    struct I { int n; }; struct F { float f; }; struct B { unsigned char b[3]; };
+    struct LLL { long long a, b, c; }; struct __attribute__((packed)) P { unsigned char a; int n; };
+
+    """
+
+// What each is made to say, then the kinds it takes; an answer in front of the arrow.
+private val AbcSignatures: []const (string, string, string) = [
+    ("one integer register left, then none, for a struct of a long and a double", "", "l l l l l LD LD LD"),
+    ("one integer register left for two longs, which a long after them takes", "", "l l l l l LL l LL"),
+    ("one floating register left for two doubles, which a float after them takes", "", "d d d d d d d DD F DD F DL"),
+    ("no integer register left for a small aggregate, a floating one or a large one", "", "l l l l l l I B P F DD LL LLL DL"),
+    ("no floating register left, though integer ones are", "", "d d d d d d d d F DD DL I FI"),
+    ("neither kind left", "", "l l l l l l l l d d d d d d d d F I B LD DD"),
+    ("the last integer register of eight, for a struct of a float and an int", "", "l l l l l l l FI FI F"),
+    ("two longs beginning at an odd register", "", "l LL LL LL LL"),
+    ("a result through storage, which takes the first integer register", "LLL", "l l l l LL LD I"),
+    ("the same where the aggregate would otherwise be the last to fit", "LLL", "l l l LL LD l I"),
+    ("a result in registers, which takes none", "LD", "l l l l LL LD I")]
+
+private abc_kind(name: string) -> (string, string, string, string)
+    for item in AbcKinds
+        if item.0 == name then return item
+
+    panic(s"no kind '$name'")
+end abc_kind
+
+// The signature in each language: sysl's program calling `take`, and C's.
+private abc_signature(result: string, kinds: string) -> (string, string)
+    var in_sysl = str_builder()
+    var values = str_builder()
+    var in_c = str_builder()
+    var globals = str_builder()
+    var passed = str_builder()
+    var i = 0
+
+    for name in split(kinds, " ")
+        val (_, sysl, c, value) = abc_kind(name)
+        val comma = if i == 0 then "" else ", "
+
+        in_sysl.push(s"${comma}p$i: $sysl")
+        values.push(comma + value)
+        in_c.push(comma + c)
+        globals.push(s"extern $c g$i;\n")
+        passed.push(s"${comma}g$i")
+        i += 1
+
+    val answer = if result == "" then "" else s" -> $result"
+    val c_answer = if result == "" then "void" else s"struct $result"
+
+    (AbcKindsInSysl + s"extern take(${in_sysl.finish()})$answer\ntake(${values.finish()})\n",
+     AbcKindsInC + s"extern $c_answer take(${in_c.finish()});\n${globals.finish()}void go(void) { take(${passed.finish()}); }\n")
+end abc_signature
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 1")
+abc_signatures_agree_with_clang_1() = abc_ask_signatures(0)
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 2")
+abc_signatures_agree_with_clang_2() = abc_ask_signatures(1)
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 3")
+abc_signatures_agree_with_clang_3() = abc_ask_signatures(2)
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 4")
+abc_signatures_agree_with_clang_4() = abc_ask_signatures(3)
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 5")
+abc_signatures_agree_with_clang_5() = abc_ask_signatures(4)
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 6")
+abc_signatures_agree_with_clang_6() = abc_ask_signatures(5)
+
+@test("every machine agrees with clang about a signature that runs out of registers, part 7")
+abc_signatures_agree_with_clang_7() = abc_ask_signatures(6)
+
+// Every signature on each machine of this part, dealt as the shapes are.
+private abc_ask_signatures(part: usize)
+    val root = std_root() match
+        Err(why) -> skip(s"the standard module's source is not on this machine: $why")
+        Ok(r) -> r
+    val cc = abc_oracle()
+    val backends = clang_backends(cc)
+    val dir = make_temp_dir("sysl-abi-").unwrap()
+    var dealt: usize = 0
+    var asked = 0
+
+    for t in all_targets()
+        if !t.supported() || !t.builds_with_clang() then continue
+
+        dealt += 1
+
+        if (dealt - 1) % AbcParts != part then continue
+
+        if !abc_has(backends, cpu_backend(t.cpu))
+            println(s"not asked: '$cc' has no '${cpu_backend(t.cpu)}' back end, which '${t.name}' needs")
+            continue
+        end if
+
+        asked += 1
+
+        val library = std_units(root, t).unwrap()
+
+        for (what, result, kinds) in AbcSignatures
+            val (in_sysl, in_c) = abc_signature(result, kinds)
+            val c = abc_clang_compiles(cc, t, dir, in_c)
+            val m = abc_sysl_compiles(t, library, in_sysl)
+
+            assert(abc_declaring(t, c, "take").is_some(), s"${t.name}: clang declared no 'take' for $what")
+            assert_eq(s"${t.name}, $what: ${abc_declaring(t, m, "take")}",
+                      s"${t.name}, $what: ${abc_declaring(t, c, "take")}")
+    end for
+
+    remove_dir_all(dir).unwrap_or(())
+
+    if asked == 0 then skip(s"'$cc' has none of the back ends these machines need")
+end abc_ask_signatures
 
 // **The machines are dealt into `AbcParts` tests, each asking every shape of three of them.** Each
 // question is a clang run and an analysis of the standard module with the shape beside it, about a

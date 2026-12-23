@@ -195,6 +195,42 @@ fhc_x86_64_signatures()
     assert(fhc_defines(ir, " half @__truncsfhf2(float "), ir)
     assert(fhc_defines(ir, " half @__truncdfhf2(double "), ir)
 
+// Hosted x86-64 included, in each system's name for the machine: libgcc has these two from GCC 13 only.
+// A program without a `bf16` keeps neither.
+@test("x86-64 defines the two roundings to bf16, hosted and not, the bf16 in a floating register")
+fhc_x86_64_brain()
+    if std_root().is_err() || !clang_available() then return
+
+    val program = "@export(\"n\")\nn(x: real, y: f32) -> bf16 = bf16(x) + bf16(y)\n"
+
+    for target in ["x86_64-freestanding", "x86_64-linux", "x86_64-macos"]
+        val ir = fhc_emitted(program, target)
+
+        assert(fhc_defines(ir, " bfloat @__truncsfbf2(float "), s"$target: $ir")
+        assert(fhc_defines(ir, " bfloat @__truncdfbf2(double "), s"$target: $ir")
+        assert(!fhc_defines(fhc_emitted("println(1.5)\n", target), "@__truncsfbf2("), s"$target: kept unasked")
+    end for
+
+    assert(!fhc_defines(fhc_emitted(program, "aarch64-linux"), "@__truncsfbf2("), "aarch64 has an instruction")
+end fhc_x86_64_brain
+
+// `sysl emit-llvm` of `text` for `target`, the standard module compiled in, which asks no sysroot of a
+// machine that is not this one.
+private fhc_emitted(text: string, target: string) -> string
+    val root = make_temp_dir("sysl-fhc").unwrap()
+
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    var lines: Buf[string] = buf()
+    val sink = &lines
+    val code = run_cli(["sysl", "emit-llvm", s"$root/main.sysl", "--target", target, "--no-std-lib"],
+                       (line) -> sink.push(line))
+
+    remove_dir_all(root).unwrap_or(())
+    assert_eq(code, Fine)
+    join(lines.view(), "\n")
+end fhc_emitted
+
 @test("wasm32 freestanding defines them with the half as an i16, LLVM's signature for the calls")
 fhc_wasm32_signatures()
     if std_root().is_err() || !clang_available() then return
