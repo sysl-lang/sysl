@@ -1232,6 +1232,10 @@ A generic function's result is the body's type in terms of its parameters, so `p
 `(T, T)` and each call fixes `T`. A literal body takes the literal's own type, as a `val`'s
 initializer does — `byte() = 255` is an `int`; a function that wants a `u8` writes `-> u8`.
 
+A `return` earlier in the body is held to the type its last line comes to. Where the two differ only
+in a box — a last line that is a `Cell` and a `return` of a `&Cell` — the result is the reference,
+and the value [is boxed](/reference/statements/#a-value-beside-a-reference-is-boxed).
+
 **A body that is an assignment written `=` is `unit`**, plain or compound, to a variable, a field or
 an element, because [that assignment is](/reference/expressions/#assignment): the store is what the
 function is for, so `bump() = count += 1` is `bump()`, not an `int` function. A body written `:=`
