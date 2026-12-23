@@ -3097,8 +3097,9 @@ println(g([1u8, 2]))
 An element here is byte, and none of these takes it at that type
 ```
 
-**A named argument is weighed as its value is**, at the parameter it names, so writing `n = 3` for
-`3`, in any order, chooses the same declaration.
+**A named argument is weighed at the parameter it names**, whatever order the names are written in:
+over a `long` and a `u64`, `g(n = 3)` means the `long` one as `g(3)` does, and `g(x = [1u8, 2])`
+chooses as `g([1u8, 2])` does.
 
 **An address chooses by the type the context wants**, which is the mechanism a generic function's
 address already uses. With no expected type there is nothing to read, and the address is refused
