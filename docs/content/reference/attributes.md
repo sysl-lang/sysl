@@ -2688,6 +2688,36 @@ A value handed in already made has been checked, so taking a `Code` instead of a
 nothing. A clause that names a `@ghost` function is never evaluated ([errors](/reference/errors/)),
 and is not asked about.
 
+**So does a destructor a body runs.** `drop` is called where the last share of a value is let go of: at
+the end of a scope, where a field is written over, after a call whose answer nobody kept. Where the
+destructor would break the promise, each of those is refused:
+
+```sysl
+struct Session
+    id: int
+
+impl Drop for Session
+    drop(self) = println(s"closed ${self.id.to_string()}")
+
+struct Slot
+    now: &Session
+
+@no_alloc
+replace(s: *Slot, next: &Session)
+    s.now = next
+
+var s = Slot(Session(1))
+replace(&s, Session(2))
+```
+
+```error
+is let go of in this body
+```
+
+Letting go of a share runs nothing while something else holds the value, so reading `s.now` into a local
+and returning is not refused, and neither is a value the function hands back. Where a body has to replace
+one, it can answer the old value and leave the caller to let go of it.
+
 **A closure handed on as a `&Fn` makes nothing when nothing keeps it past the frame.** Its box is
 built in the frame of the function that writes the closure — the header a heap box has, in a slot of
 the frame — so a callee that only calls it, or takes a share and gives it back, allocates nothing
