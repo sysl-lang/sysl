@@ -78,10 +78,10 @@ node_effects(drops: Map[string, string], e: TExpr) -> Buf[NodeEffect]
                 out.push(EWrites(plain_write(TExpr(args[0].span, TIndex(args[0], args[1], elem)), placed.unwrap())))
             end if
 
-        // An atomic may store any of its operands in what it is handed the address of.
+        // An atomic may store its operand in what it is handed the address of: `atomic_cas` its second, for
+        // the first is what it expects to find there.
         TAtomic(_, addr, ops, _, at, _) ->
-            for op in ops
-                out.push(EWrites(plain_write(pointed_at(addr, at), op)))
+            if !ops.is_empty() then out.push(EWrites(plain_write(pointed_at(addr, at), ops[ops.len() - 1])))
 
         // A call, a store and a waker handed on are read as themselves by every walk.
         TCall(_, _, _, _) | TCallPtr(_, _, _, _) | TVCall(_, _, _, _, _) | TStore(_, _, _, _) | TStep(_, _) -> ()
@@ -148,6 +148,15 @@ private dispatched_call(d: TDispatch, left: TExpr, right: TExpr, ty: Type) -> TE
 
     TExpr(right.span, TCall(d.name, args, ty, false))
 end dispatched_call
+
+// The write a node makes whatever else happens, over what the place held: an atomic store or swap, and
+// a `slot_put`. A compare-and-swap may leave what was there.
+overwrites(e: TExpr) -> Option[TWrite] = *e.kind match
+    TAtomic(op, addr, ops, _, at, _) ->
+        if op == "atomic_store" || op == "atomic_swap" then Some(plain_write(pointed_at(addr, at), ops[0])) else None
+    TSlots(op, args, elem, _) ->
+        if op == "slot_put" && args.len() == 2 then Some(plain_write(pointed_at(args[0], elem), args[1])) else None
+    _ -> None
 
 // An operand read through its references, as a comparison of what they reach reads it.
 private referent(e: TExpr, levels: int) -> TExpr
