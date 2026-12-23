@@ -191,8 +191,34 @@ private visit_stmt(w: &BodyWalk, s: TStmt)
             account(w, init)
             w.rw.roots.add(name)
         TReturn(value) -> if value.is_some() then account(w, value.unwrap())
+        TAsm(_, operands, effects, at) -> visit_asm(w, operands, effects, at)
         _ -> ()
 end visit_stmt
+
+// **An assembly block handed the pointer may write through it**, unless it says it writes no memory
+// (`preserves memory`, `avoids memory`). What it leaves in a pointer may be the pointer it was handed,
+// so that is the pointer again.
+private visit_asm(w: &BodyWalk, operands: Buf[TAsmOperand], effects: AsmEffects, at: Span)
+    var handed_one = false
+
+    for op in operands
+        if op.dir != Out && w.rw.roots.has(op.slot) then handed_one = true
+
+    if !handed_one || w.first.is_some() then return
+
+    if effects.memory == MemoryWritten
+        w.first = Some(SyncWrite(s"${line_of(w, at)} it hands the address of its receiver to an 'asm' " +
+                                 "block that does not say 'preserves memory', so it may write", buf()))
+        return
+    end if
+
+    for op in operands
+        if op.dir != In && is_pointer(op.ty) then w.rw.roots.add(op.into_slot)
+end visit_asm
+
+private is_pointer(t: Type) -> bool = repr(t) match
+    Ptr(_, _, _) -> true
+    _ -> false
 
 private visit_write(w: &BodyWalk, wr: TWrite) = wrote(w, wr.place, s"'${wr.op}'", wr.place.span)
 

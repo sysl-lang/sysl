@@ -1,6 +1,8 @@
 module sh.sysl.compiler
 
+import sh.sysl.parsing.Span
 import sysl.buf.{Buf, buf}
+import sysl.container.{Set, set}
 
 // A `*self` method that lets a pointer into its receiver's own storage outlive the call.
 //
@@ -80,7 +82,13 @@ end covered_structs
 // It runs once over the whole program, because the set above is only complete when every type the
 // program mentions has been instantiated. Each finding is reported and the walk goes on, so a body
 // with two escapes names both rather than the first.
-check_self_aliasing(a: &Analysis, funcs: Buf[TFunc])
+//
+// **A body is asked twice.** The walk below reads the forms a pointer is written out in -- the address
+// itself, a struct or a branch around one, the locals it passes through -- and names each place one
+// leaves. What it does not read, it does not clear: a body it finds nothing in is asked of the two
+// analyses that follow a pointer through every form there is and into every function it is handed to,
+// `keeps.sysl` for an address and `fpa.sysl` for a view as well (`followed_out`).
+check_self_aliasing(a: &Analysis, funcs: Buf[TFunc], cx: &KeepsCx, fx: &Fpa)
     val covered = covered_structs(a)
 
     if covered.is_empty() then return
@@ -90,15 +98,19 @@ check_self_aliasing(a: &Analysis, funcs: Buf[TFunc])
 
         if f.params.is_empty() || f.params[0].0 != "self" then continue
 
-        val base = f.params[0].1 match
+        val held = f.params[0].1 match
             Ptr(inner, _, _) -> *inner match
-                Struct(d) -> Some(d.base)
+                Struct(d) -> Some(d)
                 _ -> None
             _ -> None
 
-        if base.is_none() || !holds_string(covered, base.unwrap()) then continue
+        if held.is_none() || !holds_string(covered, held.unwrap().base) then continue
 
-        check_one_self_alias(a, func_home(a, f.name), f)
+        val scope = func_home(a, f.name)
+
+        if !check_one_self_alias(a, scope, f) && !cx.mistaken.has(f.name)
+            followed_out(a, scope, cx, fx, f, Struct(held.unwrap()))
+    end for
 end check_self_aliasing
 
 // What a body carries out of a `*self` method, tracked through the locals it passes through.
@@ -115,6 +127,9 @@ struct SelfAlias
     // Whether the last round of the fixpoint learned anything.
     changed: bool
 
+    // Whether anything was found to leave.
+    told: bool
+
     holds(self, name: string) -> bool = holds_string(self.confined, name)
 
     ref_place(self, name: string) -> Option[TExpr]
@@ -125,11 +140,13 @@ struct SelfAlias
     end ref_place
 end SelfAlias
 
-private check_one_self_alias(a: &Analysis, scope: Scope, f: TFunc)
-    val st: &SelfAlias = SelfAlias(buf(), buf(), false)
+// Whether the body was found to let one out, each place it does told.
+private check_one_self_alias(a: &Analysis, scope: Scope, f: TFunc) -> bool
+    val st: &SelfAlias = SelfAlias(buf(), buf(), false, false)
 
     st.confined.push("self")
     alias_walk(a, scope, st, f.body)
+    st.told
 end check_one_self_alias
 
 // Whether a value of this type can hold a raw pointer: an integer made of one, or a counted box, is a
@@ -204,8 +221,25 @@ private bind_confined(st: &SelfAlias, s: TStmt)
                 *w.place.kind match
                     TLoad(n, _) -> bind_one(st, n, w.value)
                     _ -> ()
+
+        // What an assembly block leaves in a pointer may be any pointer it was handed.
+        TAsm(_, operands, _, _) ->
+            if asm_reads(st.confined, operands)
+                for op in operands
+                    if op.dir != In && can_write(op.ty) && !st.holds(op.into_slot)
+                        st.confined.push(op.into_slot)
+                        st.changed = true
+                    end if
         _ -> ()
 end bind_confined
+
+// Whether an assembly block is handed one of these locals.
+private asm_reads(names: Buf[string], operands: Buf[TAsmOperand]) -> bool
+    for op in operands
+        if op.dir != Out && holds_string(names, op.slot) then return true
+
+    false
+end asm_reads
 
 private bind_one(st: &SelfAlias, name: string, value: TExpr)
     if st.holds(name) || !carries(st, value) then return
@@ -217,9 +251,15 @@ end bind_one
 // Whether a value carries a pointer into the receiver's inline storage -- directly, or inside
 // something built around one. A struct made of it, a branch that yields it and a box holding it are
 // all the same pointer with a wrapper on.
+//
+// **A form with no arm here is not one that carries nothing**: a call's answer, a part read out of a
+// value, what `?` hands on are each answered by `followed_out`, which asks of the whole body.
 private carries(st: &SelfAlias, e: TExpr) -> bool = *e.kind match
     TLoad(n, _) -> st.holds(n)
     TAddrOf(place, _) -> own_storage(st, place)
+
+    // A writable view of an array the receiver holds in place is somewhere to write as well.
+    TSlice(base, _, _, _, ty) -> can_write(ty) && is_array_type(texpr_type(base)) && own_storage(st, base)
 
     // The slot a `&value` makes is this frame's and is not the receiver's -- but what was written
     // into it may still be a pointer into the receiver, so the question is asked of the value.
@@ -397,9 +437,355 @@ private returned_out(a: &Analysis, scope: Scope, st: &SelfAlias, v: TExpr) =
 private got_out(a: &Analysis, scope: Scope, st: &SelfAlias, at: TExpr, how: string)
     if !carries(st, at) then return
 
-    a.fault(scope, at.span, "a '*self' method may not let a pointer into the receiver's own " +
+    st.told = true
+    let_out(a, scope, at.span, how)
+end got_out
+
+private let_out(a: &Analysis, scope: Scope, at: Span, how: string) =
+    a.fault(scope, at, "a '*self' method may not let a pointer into the receiver's own " +
             s"storage outlive the call, and this one $how — the receiver may be a field of a " +
             "struct whose invariant reads it, and a pointer that gets out is somewhere to write " +
             "that names no such struct. Hand back a copy of the value, or an index into it, and " +
             "let the caller reach the storage through the receiver it already has")
-end got_out
+
+// -- what the walk above has no arm for ------------------------------------------------------------
+
+// Whether a value of this type can hold somewhere to write: a writable pointer or view, or anything
+// that may have one inside. A number, a string, a read-only view and a function's address cannot. A
+// type met again on the way round answers with what its other parts say.
+private can_write(t: Type) -> bool
+    var seen: Buf[string] = buf()
+
+    can_write_in(t, &seen)
+end can_write
+
+private can_write_in(t: Type, seen: *Buf[string]) -> bool = t match
+    Ptr(inner, read_only, _) -> !read_only || can_write_in(*inner, seen)
+    Slice(elem, read_only) -> !read_only || can_write_in(*elem, seen)
+    Trait(_, _, _) -> true
+    Abstract(_, _) -> true
+    Ref(inner, _, _) -> can_write_in(*inner, seen)
+    Weak(inner) -> can_write_in(*inner, seen)
+    Volatile(inner) -> can_write_in(*inner, seen)
+    Array(_, elem, _) -> can_write_in(*elem, seen)
+    Struct(d) ->
+        if is_closure_literal(t) then return !d.fields.is_empty()
+
+        met_first(t, seen) && any_can_write(d.fields, seen)
+    Enum(d) ->
+        if !met_first(t, seen) then return false
+
+        for v in d.variants
+            if any_can_write(v.fields, seen) then return true
+
+        false
+    _ -> false
+
+private any_can_write(fields: Buf[(string, Type)], seen: *Buf[string]) -> bool
+    for item in fields
+        if can_write_in(item.1, seen) then return true
+
+    false
+end any_can_write
+
+private met_first(t: Type, seen: *Buf[string]) -> bool
+    val key = type_show(t)
+
+    if holds_string(*seen, key) then return false
+
+    seen.push(key)
+    true
+end met_first
+
+// Refuses a body the whole-program analyses say lets out its receiver's address, or an address or a
+// writable view inside what it points at.
+//
+// **They say whether, and this says where**: each expression that hands something on -- a way out of
+// the body, a store, an argument -- is a candidate where its type can hold somewhere to write and it
+// mentions anything the receiver's address may have reached (`Mentions`). That is read off the tree
+// and errs towards yes, so where no expression is a candidate, what left was nowhere to write.
+private followed_out(a: &Analysis, scope: Scope, cx: &KeepsCx, fx: &Fpa, f: TFunc, held: Type)
+    val m = mentions_of(f)
+
+    if can_write(f.ret_ty) &&
+       (answers_of(cx, f.name, 0) || fpa_answers_writable(fx, f.name, 0, f.ret_ty, held))
+        for e in ways_out(f.body)
+            if can_write(texpr_type(e)) && mentions(m, e)
+                let_out(a, scope, e.span, "is returned")
+                return
+            end if
+
+    // Where the receiver is still held once the call is over, what the receiver itself points at
+    // included: a field left pointing at the storage it lies in is somewhere to write that the next
+    // reader of the field is handed.
+    for item in body_keeps_of(cx, f.name, 0).locs
+        val by = node_at(f, item.site)
+
+        if by.is_some() && !can_write(texpr_type(by.unwrap())) then continue
+
+        let_out(a, scope, item.at, s"lets one out (${item.how})")
+        return
+    end for
+
+    if !fpa_keeps_whole(fx, f.name, 0) then return
+
+    for item in handed_on(a, fx, f)
+        if can_write(texpr_type(item.0)) && mentions(m, item.0)
+            let_out(a, scope, item.0.span, item.1)
+            return
+        end if
+end followed_out
+
+// The expression of a body a `node_id` names.
+private node_at(f: TFunc, site: usize) -> Option[TExpr]
+    val out: &Found = Found(site, None)
+
+    if site != 0 then walk_block_stmts(f.body, expr_walk(false, e -> if node_id(e) == out.site then out.at = Some(e)))
+
+    out.at
+end node_at
+
+private struct Found
+    site: usize
+    at: Option[TExpr]
+
+private struct Gathered
+    out: Buf[TExpr]
+
+// Every value a body may end with: its result, each `return`, the call a `become` jumps to, and the
+// failure a `?` hands straight back.
+private ways_out(body: TBlock) -> Buf[TExpr]
+    val g: &Gathered = Gathered(buf())
+
+    walk_block_stmts(body, TWalk(false, e -> failure_out(g, e), w -> (), s -> way_out(g, s)))
+
+    if body.result.is_some() then g.out.push(body.result.unwrap())
+
+    g.out
+end ways_out
+
+private way_out(g: &Gathered, s: TStmt)
+    s match
+        TReturn(v) -> if v.is_some() then g.out.push(v.unwrap())
+        TBecome(call) -> g.out.push(call)
+        _ -> ()
+end way_out
+
+private failure_out(g: &Gathered, e: TExpr)
+    *e.kind match
+        TTry(operand, _, fail, _, _, _, _) ->
+            var seen: Buf[string] = buf()
+
+            if any_can_write(fail.fields, &seen) then g.out.push(operand)
+        _ -> ()
+end failure_out
+
+private struct HandedOn
+    a: &Analysis
+    fx: &Fpa
+    out: Buf[(TExpr, string)]
+end HandedOn
+
+// Every value a body puts where it may stay: stored into anything but a local of its own, or handed to
+// a call that may keep it.
+private handed_on(a: &Analysis, fx: &Fpa, f: TFunc) -> Buf[(TExpr, string)]
+    val h: &HandedOn = HandedOn(a, fx, buf())
+
+    walk_block_stmts(f.body, TWalk(false, e -> handed_in(h, e), w -> put_in(h, w.place, w.value),
+                                   s -> multi_in(h, s)))
+    h.out
+end handed_on
+
+private put_in(h: &HandedOn, place: TExpr, v: TExpr)
+    *place.kind match
+        TLoad(_, _) -> ()
+        _ -> h.out.push((v, "is stored somewhere the call does not own"))
+end put_in
+
+private multi_in(h: &HandedOn, s: TStmt)
+    s match
+        TMultiAssign(writes) ->
+            for w in writes
+                put_in(h, w.place, w.value)
+        _ -> ()
+end multi_in
+
+private handed_in(h: &HandedOn, e: TExpr)
+    *e.kind match
+        TStore(place, v, _, _) -> put_in(h, place, v)
+        TUpdate(place, _, v, _, _, _, _) -> put_in(h, place, v)
+        TCall(name, args, _, _) ->
+            for k in 0..<args.len()
+                if call_may_keep(h, name, k)
+                    h.out.push((args[k], s"lets one out (it is passed to ${callee_said(h.a, name)}, which keeps it)"))
+        TVCall(_, _, args, _, _) -> all_in(h, args)
+        TCallPtr(_, args, _, _) -> all_in(h, args)
+        TAtomic(_, _, ops, _, _, _) -> all_in(h, ops)
+        TSlots(_, args, _, _) -> all_in(h, args)
+        TStep(_, wake) -> h.out.push((wake, "lets one out (it is handed to a task)"))
+        TPark(register) -> h.out.push((register, "lets one out (it is handed to a task)"))
+        _ -> ()
+end handed_in
+
+private all_in(h: &HandedOn, args: Buf[TExpr])
+    for arg in args
+        h.out.push((arg, "lets one out (it is handed to a call that may keep it)"))
+end all_in
+
+// Whether the function called may keep its parameter `k`: an `extern` keeps what its `@keeps` names.
+private call_may_keep(h: &HandedOn, name: string, k: usize) -> bool = h.a.tables.externs.get(name) match
+    Some(d) -> k < d.params.len() && holds_string(d.keeps, d.params[k].name)
+    None -> fpa_keeps_whole(h.fx, name, k)
+
+// -- where the receiver's address may have reached -------------------------------------------------
+
+// The locals of a body that anything made of the receiver's address may be in, worked out from what
+// each is made of by name alone: a local is in where an expression put into it, or matched against
+// it, or handed to a call beside its address, mentions one that already is.
+private struct Mentions
+    st: &SelfAlias
+    changed: bool
+
+    // The uses of `self` a read goes straight through, which hand on what is read and not the address.
+    through: Set[usize]
+end Mentions
+
+private mentions_of(f: TFunc) -> &Mentions
+    val st: &SelfAlias = SelfAlias(buf(), buf(), false, false)
+    val m: &Mentions = Mentions(st, true, set())
+
+    st.confined.push("self")
+    walk_block_stmts(f.body, TWalk(false, e -> read_through(m, e), w -> (), s -> note_ref(st, s)))
+
+    while m.changed
+        m.changed = false
+        walk_block_stmts(f.body, TWalk(false, e -> reach_expr(m, e), w -> reach_place(m, w.place, w.value),
+                                       s -> reach_stmt(m, s)))
+
+    m
+end mentions_of
+
+private read_through(m: &Mentions, e: TExpr)
+    val from = *e.kind match
+        TDeref(op, _) -> op
+        TField(r, _, _) -> r
+        TIndex(r, _, _) -> r
+        _ -> return
+
+    *from.kind match
+        TLoad(n, _) -> if n == "self" then m.through.add(node_id(from))
+        _ -> ()
+end read_through
+
+private struct Said
+    yes: bool
+
+private mentions(m: &Mentions, e: TExpr) -> bool
+    val out: &Said = Said(false)
+
+    walk_texpr(e, expr_walk(false, x -> if !out.yes && names_one(m, x) then out.yes = true))
+    out.yes
+end mentions
+
+private names_one(m: &Mentions, e: TExpr) -> bool = *e.kind match
+    TLoad(n, _) -> m.st.holds(n) && !m.through.has(node_id(e))
+    TAddrOf(place, _) -> own_storage(m.st, place)
+    TSlice(base, _, _, _, _) -> own_storage(m.st, base)
+    TConstView(base, _) -> own_storage(m.st, base)
+    TViewAs(base, _) -> own_storage(m.st, base)
+    _ -> false
+
+private reached(m: &Mentions, name: string)
+    if m.st.holds(name) then return
+
+    m.st.confined.push(name)
+    m.changed = true
+end reached
+
+private reach_place(m: &Mentions, place: TExpr, v: TExpr)
+    if !mentions(m, v) then return
+
+    local_root(m.st.refs, place) match
+        Some(n) -> reached(m, n)
+        None -> ()
+end reach_place
+
+private reach_pattern(m: &Mentions, p: TPattern)
+    var names: Buf[string] = buf()
+
+    pattern_names(p, &names)
+
+    for n in names
+        reached(m, n)
+end reach_pattern
+
+private reach_terms(m: &Mentions, terms: Buf[TCondTerm])
+    for t in terms
+        t match
+            TCondIs(subject, patterns, _) ->
+                if mentions(m, subject)
+                    for p in patterns
+                        reach_pattern(m, p)
+            _ -> ()
+end reach_terms
+
+private reach_stmt(m: &Mentions, s: TStmt)
+    s match
+        TVarDecl(n, _, init, _) -> if mentions(m, init) then reached(m, n)
+        TRefDecl(n, _, place) -> if mentions(m, place) then reached(m, n)
+        TMultiAssign(writes) ->
+            for w in writes
+                reach_place(m, w.place, w.value)
+        TAsm(_, operands, _, _) ->
+            if asm_reads(m.st.confined, operands)
+                for op in operands
+                    if op.dir != In then reached(m, op.into_slot)
+
+        // The failure a deferred statement is handed is one of the body's own ways out.
+        TDefer(_, TFailureExit(Some((n, _)))) -> reached(m, n)
+        _ -> ()
+end reach_stmt
+
+private reach_expr(m: &Mentions, e: TExpr)
+    *e.kind match
+        TStore(place, v, _, _) -> reach_place(m, place, v)
+        TUpdate(place, _, v, _, _, _, _) -> reach_place(m, place, v)
+        TIf(cond, _, _, _) -> reach_terms(m, cond)
+        TWhile(cond, _, _, _) -> reach_terms(m, cond)
+        TMatch(scrutinee, arms, _) ->
+            if mentions(m, scrutinee)
+                for arm in arms
+                    for p in arm.patterns
+                        reach_pattern(m, p)
+        TForEach(n, _, seq, _, _, _) -> if mentions(m, seq) then reached(m, n)
+        TIterate(cursor, _, init, next, bind, _, _, _) ->
+            if mentions(m, init) then reached(m, cursor)
+            if mentions(m, next) then reach_pattern(m, bind)
+        TCall(_, args, _, _) -> reach_args(m, args)
+        TVCall(recv, _, args, _, _) -> reach_args(m, with_receiver(recv, args))
+        TCallPtr(_, args, _, _) -> reach_args(m, args)
+        TSlots(_, args, _, _) -> reach_args(m, args)
+        TAtomic(_, addr, ops, _, _, _) -> reach_args(m, with_receiver(addr, ops))
+        _ -> ()
+end reach_expr
+
+// A call handed one may put it in whatever else it is handed: a local by its address, or through a
+// pointer, a reference or a buffer a local holds.
+private reach_args(m: &Mentions, args: Buf[TExpr])
+    var any = false
+
+    for arg in args
+        if mentions(m, arg) then any = true
+
+    if !any then return
+
+    for arg in args
+        val place = *arg.kind match
+            TAddrOf(p, _) -> p
+            TTempAddr(v, _) -> v
+            _ -> arg
+
+        local_root(m.st.refs, place) match
+            Some(n) -> reached(m, n)
+            None -> ()
+end reach_args
