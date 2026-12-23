@@ -1020,6 +1020,42 @@ A timeout written this way, `(await timeout(d, conn.read())) match …`, release
 soon as the timeout drops it. A task held in a named local belongs to the caller as well as the
 callee, and lives until the local's block ends.
 
+**The same holds at every call that answers a `Task`**, since a caller cannot tell an async function
+from a plain one that passes its argument on to it: a function, a method, a closure, or a member
+called through a trait object:
+
+```sysl
+async parked()
+    defer println("parked task cancelled")
+    await park((w) -> ())
+
+async give_up(t: Task[unit]) -> Option[int]
+    step(t, () -> ())
+    None
+
+struct Limiter
+    tries: int
+
+    limit(self, t: Task[unit]) -> Task[Option[int]] = give_up(t)
+
+async caller()
+    (await Limiter(1).limit(parked())) match
+        None -> println("gave up")
+        Some(n) -> println(s"got $n")
+
+block_on(caller())
+```
+
+```output
+parked task cancelled
+gave up
+```
+
+A tuple, a struct, an enum or an array passed by value whose only counted parts are tasks goes the
+same way. A temporary of any other type passed to a plain function, a `Buf` of tasks among them,
+[lasts to the end of the statement](/reference/memory/), as at every plain call. So does one passed to
+an async member through a trait object, whose implementation may be a plain function.
+
 ## A task crossing a concurrency domain
 
 **A task may be passed to another thread, or anywhere a [`@crossing`](/library/threads/) parameter

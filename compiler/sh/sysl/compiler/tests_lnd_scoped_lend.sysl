@@ -359,6 +359,82 @@ lnd_upgrade_races_release()
         println(r, wt.w.get().is_some())
         """, "100000 true\n")
 
+// -- a '*Trait' in what is lent ---------------------------------------------------------------------
+
+// A trait with a `*self` member, the object behind it, and structs `D0` to `D<n>`, each holding the one
+// before it, `D0` holding `held`.
+private lnd_chain(n: int, held: string) -> string
+    var out = "import sysl.threads.scope\n\ntrait Bump\n    bump(*self) -> int\n\nstruct Count\n    n: int\n\n" +
+              "impl Bump for Count\n    bump(*self) -> int\n        self.n += 1\n        self.n\n\n" +
+              s"struct D0\n    p: $held\n\n"
+
+    for k in 1..n
+        out = out + s"struct D$k\n    d: D${k - 1}\n\n"
+
+    out
+end lnd_chain
+
+// A `D<n>` round `inner`, and the way back to it from `r`.
+private lnd_wrapped(n: int, inner: string) -> (string, string)
+    var made = s"D0($inner)"
+    var back = "r"
+
+    for k in 1..n
+        made = s"D$k($made)"
+        back = back + ".d"
+
+    (made, back + ".p")
+end lnd_wrapped
+
+private lnd_nothing_asked(path: string) -> string =
+    s"but the '$path' it captures reaches a '*Bump', which points at a value nothing asked about. Hold it as a " +
+    "'*sync Bump', whose value is asked where"
+
+@test("lnd_ a '*Trait' at any depth of what is lent is refused: one, eight, nine and forty structs down")
+lnd_deep_trait_pointer_refused()
+    for n in [1, 7, 8, 9, 10, 40]
+        val (made, back) = lnd_wrapped(n, "&c")
+
+        lnd_refused(lnd_chain(n, "*Bump") + s"var c = Count(0)\nval r: &D$n = $made\n\n" +
+                    s"println(scope((s) -> s.spawn(() -> $back.bump()).join()))\n", lnd_nothing_asked(back))
+end lnd_deep_trait_pointer_refused
+
+@test("lnd_ a '*Trait' behind a 'weak', and one past a type that reaches itself, is refused")
+lnd_weak_trait_pointer_refused()
+    lnd_refused(lnd_chain(0, "*Bump") + "struct Watch\n    w: weak D0\n\nvar c = Count(0)\nval o: &D0 = D0(&c)\n" +
+                "val r: &Watch = Watch(o)\n\n" +
+                "println(scope((s) -> s.spawn(() -> r.w.get().unwrap().p.bump()).join()))\n",
+                lnd_nothing_asked("r.w.p"))
+    lnd_refused(lnd_chain(0, "*Bump") + "struct Node\n    next: Option[&Node]\n    d: D0\n\nvar c = Count(0)\n" +
+                "val r: &Node = Node(None, D0(&c))\n\nprintln(scope((s) -> s.spawn(() -> r.d.p.bump()).join()))\n",
+                "it captures reaches a '*Bump', which points at a value nothing asked about")
+end lnd_weak_trait_pointer_refused
+
+@test("lnd_ a graph with no '*Trait' in it is lent at any depth, and so is one that reaches itself")
+lnd_deep_graph_accepted()
+    val (made, back) = lnd_wrapped(12, "7")
+
+    lnd_prints(lnd_chain(12, "int") + s"val r: &D12 = $made\n\n" +
+               s"println(scope((s) -> s.spawn(() -> $back).join()))\n", "7\n")
+    lnd_prints(raw"""
+        import sysl.threads.scope
+
+        struct Node
+            next: Option[&Node]
+            v: int
+
+        struct Watch
+            first: &Node
+            last: weak Node
+
+        val a: &Node = Node(None, 3)
+        val b: &Node = Node(Some(a), 4)
+        val r: &Watch = Watch(b, a)
+
+        println(scope((s) -> s.spawn(() -> r.first.v + r.last.get().unwrap().v).join()))
+        """, "7\n")
+end lnd_deep_graph_accepted
+
 // -- C --------------------------------------------------------------------------------------------
 
 @test("lnd_ a lent value handed to C through a pointer C may write is refused")

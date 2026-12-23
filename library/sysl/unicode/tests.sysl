@@ -249,6 +249,108 @@ fold_of_empty()
 fold_reorders_casefold_introduced_mark()
     assert_eq(fold("\u{1FA4}\u{0350}"), "\u{1F64}\u{0350}\u{03B9}")
 
+// -- canonical combining class --------------------------------------------------------------------
+
+// Each value is UnicodeData.txt 17.0.0's field 3 for that code point, one or more for every class a
+// renderer places by: below, attached, overlay, nukta, virama, above, the double marks, a fixed
+// position class, and the spacing marks outside the BMP.
+@test("combining_class answers the database's own numbers")
+combining_class_values()
+    assert_eq(combining_class('\u{300}'), 230)
+    assert_eq(combining_class('\u{316}'), 220)
+    assert_eq(combining_class('\u{321}'), 202)
+    assert_eq(combining_class('\u{31b}'), 216)
+    assert_eq(combining_class('\u{315}'), 232)
+    assert_eq(combining_class('\u{302a}'), 218)
+    assert_eq(combining_class('\u{302e}'), 224)
+    assert_eq(combining_class('\u{35c}'), 233)
+    assert_eq(combining_class('\u{35d}'), 234)
+    assert_eq(combining_class('\u{345}'), 240)
+    assert_eq(combining_class('\u{334}'), 1)
+    assert_eq(combining_class('\u{93c}'), 7)
+    assert_eq(combining_class('\u{3099}'), 8)
+    assert_eq(combining_class('\u{94d}'), 9)
+    assert_eq(combining_class('\u{5b0}'), 10)
+    assert_eq(combining_class('\u{e38}'), 103)
+    assert_eq(combining_class('\u{f71}'), 129)
+    assert_eq(combining_class('\u{1d165}'), 216)
+    assert_eq(combining_class('\u{1d16d}'), 226)
+
+// Class 0 is most characters, and being a mark does not take one out of it.
+@test("a base, a class-0 mark and an unassigned code point answer 0")
+combining_class_zero()
+    assert_eq(combining_class('a'), 0)
+    assert_eq(combining_class('\0'), 0)
+    assert_eq(combining_class('é'), 0)
+    // A spacing mark, a nonspacing one and an enclosing one, all of class 0.
+    assert(is_mark('\u{903}') && combining_class('\u{903}') == 0)
+    assert(is_mark('\u{e31}') && combining_class('\u{e31}') == 0)
+    assert(is_mark('\u{20dd}') && combining_class('\u{20dd}') == 0)
+    assert_eq(combining_class('\u{378}'), 0)
+    assert_eq(combining_class('\u{10ffff}'), 0)
+
+// Every code point at once, against what UnicodeData.txt 17.0.0 (the SHA-256 is in `unicode.sysl`)
+// gives: how many have a class, how many classes there are, the sum of the classes, and the sum of
+// each code point times its class, which moves if a class lands on a neighbor. Every one of them is
+// a mark.
+@test("combining_class agrees with the database over every code point")
+combining_class_every_code_point()
+    var seen = [false; 256]
+    var marked = 0
+    var classes = 0
+    var total = 0u64
+    var weighted = 0u64
+
+    for u in 0u32..<0x110000u32
+        if is_valid(u)
+            val c = char(u)
+            val k = combining_class(c)
+
+            if k != 0
+                assert(is_mark(c))
+
+                if !seen[k]
+                    seen[k] = true
+                    classes += 1
+
+                marked += 1
+                total += u64(k)
+                weighted += u64(k) * u64(u)
+
+    assert_eq(marked, 968)
+    assert_eq(classes, 55)
+    assert_eq(total, 181285u64)
+    assert_eq(weighted, 5274668163u64)
+
+@test("NFD puts marks in ascending order of class")
+nfd_orders_by_combining_class()
+    // 230 then 220 as written, 220 then 230 in order.
+    assert_eq(normalize(Form.Nfd, "a\u{301}\u{316}"), "a\u{316}\u{301}")
+    // Three, reversed.
+    assert_eq(normalize(Form.Nfd, "a\u{345}\u{301}\u{334}"), "a\u{334}\u{301}\u{345}")
+    // Equal classes keep the order written, whichever it is.
+    assert_eq(normalize(Form.Nfd, "a\u{301}\u{300}"), "a\u{301}\u{300}")
+    assert_eq(normalize(Form.Nfd, "a\u{300}\u{301}"), "a\u{300}\u{301}")
+    // A class-0 mark is a wall that nothing moves across.
+    assert_eq(normalize(Form.Nfd, "a\u{301}\u{20dd}\u{316}"), "a\u{301}\u{20dd}\u{316}")
+
+// The same over every mark that has a class and no decomposition of its own: set after the highest
+// class it moves ahead of it, and set before the lowest it moves behind.
+@test("NFD orders every mark by the class combining_class answers")
+nfd_orders_every_mark()
+    for u in 0u32..<0x110000u32
+        if is_valid(u) && combining_class(char(u)) != 0
+            val m = char(u)
+            val k = combining_class(m)
+            val alone = s"${m}"
+
+            if normalize(Form.Nfd, alone) == alone
+                if k < 240
+                    assert_eq(normalize(Form.Nfd, s"a\u{345}${m}"), s"a${m}\u{345}")
+
+                if k > 1
+                    assert_eq(normalize(Form.Nfd, s"a${m}\u{334}"), s"a\u{334}${m}")
+
 // -- grapheme clusters ----------------------------------------------------------------------------
 
 // The third answer to *how long is this text*, and the one a person would give. `s.len` is bytes and

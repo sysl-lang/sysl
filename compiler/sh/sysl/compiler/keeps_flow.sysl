@@ -799,22 +799,22 @@ origins_of(cx: &KeepsCx, f: TFunc) -> &Origins
         TRefDecl(n, _, place) -> o.refs.push((n, place))
         _ -> ()))
 
-    walk_block_stmts(f.body, TWalk(false, e -> binding_expr(o, e), w -> written_name(o, w.place),
-                                   s -> binding_stmt(o, s)))
+    walk_block_stmts(f.body, with_effects(cx.drops, false, TWalk(false, e -> binding_expr(o, e),
+                                                                 w -> written_name(o, w.place),
+                                                                 s -> binding_stmt(o, s))))
 
     repoint_exposed(o, f)
 
-    var rounds = 0
-
     o.changed = true
 
-    while o.changed && rounds < 8
+    // Walked until nothing changes: a local's origin only ever widens -- none, one, that one at an offset
+    // nobody can name, anywhere (`origin_assign`) -- so the walks end.
+    while o.changed
         o.changed = false
-        rounds += 1
 
-        walk_block_stmts(f.body, TWalk(false, e -> origin_bind_expr(o, e),
-                                       w -> origin_bind_store(o, w.place, w.value),
-                                       s -> origin_bind_stmt(o, s)))
+        walk_block_stmts(f.body, with_effects(cx.drops, false, TWalk(false, e -> origin_bind_expr(o, e),
+                                                                     w -> origin_bind_store(o, w.place, w.value),
+                                                                     s -> origin_bind_stmt(o, s))))
 
     // A gathering that read a question put off (`keeps.sysl`'s `answer_from_the_top`) read a stand-in,
     // and is made again by the walk that asks it once that question is answered.
@@ -1520,7 +1520,9 @@ private may_point_into(a: Type, b: Type, depth: int) -> bool
     // of somebody's struct.
     if bytey(a) then return bytey(b)
     if type_show(a) == type_show(b) then return true
-    if depth > 4 then return false
+
+    // A type nested deeper than this looks may hold one.
+    if depth > 8 then return true
 
     underlying(b) match
         Array(_, elem, _) -> may_point_into(a, *elem, depth + 1)

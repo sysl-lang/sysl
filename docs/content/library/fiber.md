@@ -340,7 +340,15 @@ bytes, an array inside a `&T` parameter's referent — which the caller holds fo
 which takes no count
 ([A view of a parameter's storage takes no count](/reference/memory/#a-view-of-a-parameter-s-storage-takes-no-count)
 says when). A view of a slice reached through a `&T`, as `room` is above, is held: the referent may
-let go of that slice while the fiber is parked. A value whose block has ended before the call is not
+let go of that slice while the fiber is parked.
+
+**A call the compiler writes counts as one you write does**: a `where` predicate, a `require` or an
+`ensure`, a `defer` — which runs with the function's answer already in hand — and a destructor. A
+destructor that can reach `switch` is refused wherever an object on the heap is let go of, whatever
+else is held: until it returns, everything its thread lets go of waits behind it. A `@unique` value's
+destructor runs on the value itself, and is refused only where a count is held.
+
+A value whose block has ended before the call is not
 held either, so the fix is usually to give the value a block of its own:
 
 ```sysl

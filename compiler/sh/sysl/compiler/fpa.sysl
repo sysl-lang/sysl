@@ -124,6 +124,11 @@ struct Fpa
     recs: Map[string, u32]
     rec_members: Map[u32, Buf[Type]]
 
+    // The destructor of each type that has one, and the calls each node makes that the tree does not
+    // show (`fpa_hidden_calls`), by the node: one call is one node however often it is walked.
+    drops: Map[string, string]
+    hidden: Map[usize, Buf[TExpr]]
+
     // The analysis, which is alive for as long as anything asks this one a question.
     an(self) -> &Analysis = self.owner.get().unwrap()
 end Fpa
@@ -198,7 +203,8 @@ fpa_analyze(a: &Analysis, funcs: Buf[TFunc]) -> &Fpa
         if !index.has(funcs[i].name) then index.put(funcs[i].name, i)
 
     // One box every walk shares, so the walk counter a cell's `read` is stamped with is one count.
-    val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0, map(), map())
+    val fx: &Fpa = Fpa(a, funcs, index, buf(), map(), map(), 0, fpa_tracing(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), map(), 0, map(), map(),
+                       destructors_by_type(a), map())
 
     // The steps every walk takes, first, so the constants below name them.
     step_in(fx, "~", "", 0)
@@ -305,9 +311,68 @@ end FCallees
 private fpa_callees(fx: &Fpa, f: TFunc) -> Buf[usize]
     val c: &FCallees = FCallees(fx, map(), buf())
 
-    walk_block_stmts(f.body, expr_walk(false, e -> note_fpa_callee(c, e)))
+    walk_block_stmts(f.body, TWalk(false, e -> note_fpa_callees(c, e), w -> note_write_callee(c, w), s -> ()))
     c.out
 end fpa_callees
+
+private note_fpa_callees(c: &FCallees, e: TExpr)
+    note_fpa_callee(c, e)
+
+    for x in fpa_hidden_calls(c.fx, e)
+        note_fpa_callee(c, x)
+end note_fpa_callees
+
+private note_write_callee(c: &FCallees, w: TWrite) =
+    if w.dispatch.is_some() then note_fpa_callee(c, fpa_write_call(c.fx, w))
+
+// **The calls a node makes that the tree does not show**, in the order `node_effects` says them: the
+// member an operator or a comparison is, the conversion a `?` needs, the destructor of a value built,
+// a predicate or an invariant checked.
+fpa_hidden_calls(fx: &Fpa, e: TExpr) -> Buf[TExpr]
+    if !may_hide_calls(fx, e) then return buf()
+
+    val id = node_id(e)
+
+    fx.hidden.get(id) match
+        Some(got) -> return got
+        None -> ()
+
+    var out: Buf[TExpr] = buf()
+
+    for x in node_effects(fx.drops, e)
+        x match
+            ERuns(call) -> out.push(call)
+            EWrites(_) -> ()
+
+    fx.hidden.put(id, out)
+    out
+end fpa_hidden_calls
+
+private may_hide_calls(fx: &Fpa, e: TExpr) -> bool = *e.kind match
+    TCompare(_, cmps) ->
+        for c in cmps
+            if c.dispatch.is_some() then return true
+
+        false
+    TUpdate(_, _, _, _, dispatch, _, _) -> dispatch.is_some()
+    TTry(_, _, _, _, _, _, convert) -> convert.is_some()
+    TStructNew(_, _) | TEnumNew(_, _, _) -> !fx.drops.is_empty()
+    TStructInvCheck(_, _, _) | TRecheck(_, _, _, _) | TConstrainedCheck(_, _) | TConstrainedValid(_, _) -> true
+    _ -> false
+
+// The call an operator's write makes, one node however often it is walked.
+fpa_write_call(fx: &Fpa, w: TWrite) -> TExpr
+    val id = node_id(w.place)
+
+    fx.hidden.get(id) match
+        Some(got) -> return got[0]
+        None -> ()
+
+    val call = updated_value(w)
+
+    fx.hidden.put(id, one_texpr(call))
+    call
+end fpa_write_call
 
 private note_fpa_callee(c: &FCallees, e: TExpr)
     *e.kind match
@@ -1910,14 +1975,27 @@ private eval_stmt(fb: &FBody, s: TStmt)
             var vals: Buf[Buf[FAtom]] = buf()
 
             for w in writes
-                vals.push(eval(fb, w.value))
+                val v = eval(fb, w.value)
+
+                vals.push(if w.dispatch.is_none() then v
+                          else hidden_call(fb, fpa_write_call(fb.fx(), w),
+                                           in_order(w.dispatch.unwrap(), eval(fb, w.place), v)))
 
             for i in 0..<writes.len()
                 store(fb, writes[i].place, vals[i])
         TReturn(value) -> if value.is_some() then add_to(fb, "$ret", eval(fb, value.unwrap()))
         TBecome(call) -> add_to(fb, "$ret", eval(fb, call))
         TBreak(value, _) -> if value.is_some() then add_to(fb, "$brk", eval(fb, value.unwrap()))
-        TDefer(stmts, _) -> eval_stmts(fb, stmts)
+        TDefer(stmts, when) ->
+            // The name an `errdefer` binds is the error in whatever failure the body answers with.
+            when match
+                TFailureExit(Some(bound)) ->
+                    val failed = project(fb, cell(fb, "$ret"), typed_step(fb, ".Err:0", field_nominal(bound.1), bound.1))
+
+                    if fpa_holds(fb.fx(), bound.1) then add_to(fb, s"l:${bound.0}", failed)
+                _ -> ()
+
+            eval_stmts(fb, stmts)
         _ -> ()
 end eval_stmt
 
@@ -1964,9 +2042,20 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         if is_array_t(bt) then addr_step(fb, addr(fb, base), elem_step()) else eval(fb, base)
     TBox(value, _) ->
         val name = heap_site(e)
+        val held = eval(fb, value)
 
-        add_to(fb, name, eval(fb, value))
-        single(atom(fb, buf(), name, buf()))
+        add_to(fb, name, held)
+
+        val made = single(atom(fb, buf(), name, buf()))
+
+        // A value with a destructor is handed to it wherever the last count of the box goes.
+        *value.kind match
+            TStructNew(_, _) | TEnumNew(_, _, _) ->
+                for x in fpa_hidden_calls(fb.fx(), value)
+                    destroyed(fb, x, made, held)
+            _ -> ()
+
+        made
     TBufLit(elems, _) -> fresh_of(fb, e, eval_all(fb, elems))
     TBufFill(value, count, _) ->
         eval(fb, count)
@@ -1992,9 +2081,17 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
 
         store(fb, place, v)
         if yields then v else buf()
-    TUpdate(place, _, value, _, _, _, _) ->
+    TUpdate(place, _, value, _, dispatch, _, _) ->
         val v = eval(fb, value)
         val old = eval(fb, place)
+
+        // An operator an `impl` answers is a call of it, and what it answers is what is stored.
+        if dispatch.is_some()
+            val made = hidden_call(fb, fpa_hidden_calls(fb.fx(), e)[0], in_order(dispatch.unwrap(), old, v))
+
+            store(fb, place, made)
+            return made
+        end if
 
         store(fb, place, v)
 
@@ -2008,6 +2105,8 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         if storage_form(op) || op == "try_heap" then fresh_of(fb, e, buf())
         else
             if op == "slot_place" && vals.len() > 2 then store_at(fb, vals[0], vals[2])
+
+            if op == "slot_put" && vals.len() == 2 then store_at(fb, vals[0], vals[1])
 
             // A run's slots each hold an element read out of it, as `src[k]` reads one.
             if op == "slot_place_run" && vals.len() > 2 && fpa_holds(fb.fx(), elem) then
@@ -2050,10 +2149,25 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
     TPark(register) ->
         keep(fb, eval(fb, register))
         buf()
-    TTry(operand, ok, _, _, _, ty, _) ->
+    TTry(operand, ok, fail, _, ret_fail, ty, convert) ->
         val v = eval(fb, operand)
 
-        add_to(fb, "$ret", anywhere_in(fb, v))
+        // The failure is handed back as it is, or as what the conversion between the two errors answers.
+        if convert.is_some() && fail.fields.len() == 1 && ret_fail.fields.len() == 1
+            val from = fail.fields[0].1
+            val to = ret_fail.fields[0].1
+            val given = project(fb, v, typed_step(fb, variant_step(fail, 0), field_nominal(from), from))
+            var argv: Buf[Buf[FAtom]] = buf()
+
+            argv.push(given)
+
+            val made = hidden_call(fb, fpa_hidden_calls(fb.fx(), e)[0], argv)
+
+            add_to(fb, "$ret", placed_step(fb, made, variant_step(ret_fail, 0), to))
+        else
+            add_to(fb, "$ret", anywhere_in(fb, v))
+        end if
+
         project(fb, v, typed_step(fb, variant_step(ok, 0), field_nominal(ty), ty))
     TSeq(exprs) ->
         var last: Buf[FAtom] = buf()
@@ -2129,6 +2243,34 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
         bind(fb, pattern, got, texpr_type(next))
         eval_stmts(fb, body)
         loop_result(fb, else_block)
+    TCompare(operands, cmps) ->
+        val vals = eval_each(fb, operands)
+        val calls = fpa_hidden_calls(fb.fx(), e)
+        var k: usize = 0
+
+        for i in 0..<cmps.len()
+            if cmps[i].dispatch.is_none() then continue
+
+            val left = read_through(fb, vals[i], texpr_type(operands[i]), cmps[i].through)
+            val right = read_through(fb, vals[i + 1], texpr_type(operands[i + 1]), cmps[i].through)
+
+            hidden_call(fb, calls[k], in_order(cmps[i].dispatch.unwrap(), left, right))
+            k += 1
+        end for
+
+        buf()
+
+    // A value handed to the predicate or the invariant that checks it.
+    TRecheck(after, recv, _, _) ->
+        var out = copy_of(eval(fb, after))
+
+        join_into(&out, checked(fb, e, eval(fb, recv)))
+        out
+    TStructInvCheck(v, _, _) -> checked(fb, e, eval(fb, v))
+    TConstrainedCheck(v, _) -> checked(fb, e, eval(fb, v))
+    TConstrainedValid(v, _) ->
+        checked(fb, e, eval(fb, v))
+        buf()
     TQuantifier(_, _, _, lo, hi, _, pred) ->
         eval(fb, lo)
         eval(fb, hi)
@@ -2178,6 +2320,65 @@ private eval_kind(fb: &FBody, e: TExpr) -> Buf[FAtom] = *e.kind match
 
         out
 end eval_kind
+
+// -- calls the tree does not show --------------------------------------------------------------------
+
+// A call `fpa_hidden_calls` named, over arguments already worked out: what they are made of is known,
+// and working them out again would double the walk at every level of a nested expression.
+private hidden_call(fb: &FBody, made: TExpr, argv: Buf[Buf[FAtom]]) -> Buf[FAtom] = *made.kind match
+    TCall(name, args, ty, _) ->
+        val out = call(fb, made, name, args, argv)
+
+        if out.is_empty() || !fpa_holds(fb.fx(), ty) then buf() else distinct(out)
+    _ -> buf()
+
+// A destructor run on a box: handed the box's address, or a copy of what it holds, as its receiver is
+// declared.
+private destroyed(fb: &FBody, made: TExpr, box: Buf[FAtom], held: Buf[FAtom])
+    *made.kind match
+        TCall(name, _, _, _) ->
+            val by_address = fb.fx().index.get(name) match
+                Some(i) ->
+                    val params = fb.fx().funcs[i].params
+
+                    !params.is_empty() && pointee_of(params[0].1).is_some()
+                None -> true
+            var argv: Buf[Buf[FAtom]] = buf()
+
+            argv.push(if by_address then box else held)
+            hidden_call(fb, made, argv)
+        _ -> ()
+end destroyed
+
+// An operator's two sides, as its member takes them.
+private in_order(d: TDispatch, left: Buf[FAtom], right: Buf[FAtom]) -> Buf[Buf[FAtom]]
+    var out: Buf[Buf[FAtom]] = buf()
+
+    out.push(if d.swap then right else left)
+    out.push(if d.swap then left else right)
+    out
+end in_order
+
+// A comparison's operand, read through as many references as it compares behind.
+private read_through(fb: &FBody, v: Buf[FAtom], t: Type, levels: int) -> Buf[FAtom]
+    if levels == 0 then return v
+
+    pointee(t) match
+        Some(inner) -> read_through(fb, project(fb, v, deref_step(fb, t)), inner, levels - 1)
+        None -> v
+end read_through
+
+// The value `v` of the node `e`, once what the node hands it to has run.
+private checked(fb: &FBody, e: TExpr, v: Buf[FAtom]) -> Buf[FAtom]
+    for x in fpa_hidden_calls(fb.fx(), e)
+        var argv: Buf[Buf[FAtom]] = buf()
+
+        argv.push(v)
+        hidden_call(fb, x, argv)
+    end for
+
+    v
+end checked
 
 private is_slice_t(t: Type) -> bool = t match
     Slice(_, _) -> true
@@ -3111,6 +3312,129 @@ fpa_answers_from(fx: &Fpa, name: string, i: usize) -> bool
 
     i < sum.answers.len() && !sum.answers[i].is_empty()
 end fpa_answers_from
+
+// Whether what `name` answers can be made of anything parameter `i` holds anywhere but in the payload of
+// the variant `ok` -- what a `?` asks of the failure it returns (`escape.sysl`'s `failure_views`). A
+// place in the answer the summary does not say may be in the failure, and so may anything of a function
+// with no summary.
+fpa_answers_outside(fx: &Fpa, name: string, i: usize, ok: EnumVariant) -> bool
+    val fi = fx.index.get(name)
+
+    if fi.is_none() then return true
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if i >= sum.answers.len() then return false
+
+    for item in sum.answers[i]
+        if item.1.is_empty() || item.1[0].s != variant_step(ok, 0) then return true
+
+    false
+end fpa_answers_outside
+
+// **Where the answer of `name` holds the pointer it was handed at `i` itself, as somewhere to write**:
+// the pointer, or an address or a view into what it points at held in place (`&self.a`,
+// `self.items[..]`), rather than anything read through it (`self.next`). `self_alias.sysl` asks it of a
+// `*self` receiver. What sits in the answer as a read-only pointer or view, or as a string, is nowhere
+// to write. A path cut short (`~`) is of the pointer or of anything below it, so it counts where the
+// answer's type there could point at `to` or into it. A function with no summary answers yes.
+fpa_answers_writable(fx: &Fpa, name: string, i: usize, answer: Type, to: Type) -> bool
+    val fi = fx.index.get(name)
+
+    if fi.is_none() then return true
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if i >= sum.answers.len() then return false
+
+    for item in sum.answers[i]
+        if !is_whole_path(item.0) then continue
+
+        val there = types_along(fx, answer, item.1)
+
+        if there.is_none() then return true
+
+        for t in there.unwrap()
+            if writes_through(t) && (item.0.is_empty() || may_point_at(fx, t, to)) then return true
+    end for
+
+    false
+end fpa_answers_writable
+
+// Whether `name` keeps the pointer it was handed at `i` itself, or an address or a view into what it
+// points at held in place, past the call: stored in module storage, on the heap, or through another
+// parameter. A function with no summary may.
+fpa_keeps_whole(fx: &Fpa, name: string, i: usize) -> bool
+    val fi = fx.index.get(name)
+
+    if fi.is_none() then return true
+
+    val sum = fx.sums[fi.unwrap()]
+
+    if i < sum.kept.len()
+        for p in sum.kept[i]
+            if is_whole_path(p) then return true
+
+    for w in sum.writes
+        if w.1 == i && is_whole_path(w.2) then return true
+
+    false
+end fpa_keeps_whole
+
+// A path that takes no step from the pointer it is of, or that says no more than "at or below here".
+private is_whole_path(p: Buf[FStep]) -> bool = p.is_empty() || p[0].s == "~"
+
+// Whether a pointer or a view of this type is somewhere to write. Any other type is one that holds the
+// pointer somewhere inside, and is taken to be.
+private writes_through(t: Type) -> bool = t match
+    Ptr(_, read_only, _) -> !read_only
+    Slice(_, read_only) -> !read_only
+    Str -> false
+    Volatile(inner) -> writes_through(*inner)
+    _ -> true
+
+// Whether a pointer or a view of type `t` could be of `to` or of a part of it held in place, by the
+// types alone. Bytes stand for any storage.
+private may_point_at(fx: &Fpa, t: Type, to: Type) -> bool
+    val inner = t match
+        Ptr(p, _, _) -> *p
+        Slice(e, _) -> *e
+        _ -> return true
+
+    if type_eq(inner, byte_type()) then return true
+
+    val want = type_show(inner)
+    var work: Buf[Type] = buf()
+    var seen: Map[string, bool] = map()
+
+    work.push(to)
+
+    while !work.is_empty()
+        val at = work[work.len() - 1]
+        val key = type_show(at)
+
+        work.truncate(work.len() - 1)
+
+        if key == want then return true
+        if seen.has(key) then continue
+
+        seen.put(key, true)
+
+        at match
+            Struct(d) ->
+                for item in d.fields
+                    work.push(item.1)
+            Enum(d) ->
+                for v in d.variants
+                    for item in v.fields
+                        work.push(item.1)
+            Array(_, elem, _) -> work.push(*elem)
+            Volatile(v) -> work.push(*v)
+            _ -> ()
+    end while
+
+    false
+end may_point_at
 
 // Whether `name` answers parameter `i` only from inside a heap object it made.
 fpa_answers_boxed(fx: &Fpa, name: string, i: usize) -> bool

@@ -3587,6 +3587,16 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
 
     if keys.len() == 1 then return call_key(cx, span, written, keys[0], args, expected, true)
 
+    among_overloads(cx, span, written, keys, args,
+                    (key, report) -> call_key(cx, span, written, key, args, expected, report))
+end function_call
+
+// **Which of several declarations of one name a call means, and the call read against it**
+// (`reference/declarations.md § Overloading`). `read` reads the call against one declaration,
+// reporting as it goes: each is tried and put back, and the one the arguments pick is read again.
+// A call writing its type arguments and a call leaving them to be solved are decided alike.
+among_overloads(cx: &Analyzer, span: Span, written: string, keys: Buf[string], args: Buf[Expr],
+                read: (string, bool) -> TExpr) -> TExpr
     var fitting: Buf[string] = buf()
     var fitted: Buf[Buf[Type]] = buf()
     // The first thing each refused candidate said, so a refusal no candidate is the cause of -- an
@@ -3600,7 +3610,7 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         // from scratch. So the whole trial is rewound, not only what it had to say: a name a
         // discarded reading registered is a body the program never calls.
         val tried = begin_trial(cx)
-        val trial = call_key(cx, span, written, keys[i], args, expected, false)
+        val trial = read(keys[i], false)
         val said = refused_since(cx, tried)
 
         // The signature the fit arrived at is read before the instantiation it made is dropped:
@@ -3619,19 +3629,19 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
     // where it is what the candidates differ in, it is no reason to prefer either -- `name(.Ripe)`
     // over a `Colour` and a `Fruit` that both declare `Ripe` is the ambiguity
     // (`reference/declarations.md § Overloading`), not a call meaning whichever was written first.
-    // That step is asked first; only where it leaves nothing tied do the three tie-breaks run.
-    val tie = position_tie(cx, fitting, args)
-    val chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
+    // That step is asked first; only where it leaves nothing tied do the three tie-breaks run, and
+    // the parts of a written-out literal are asked last (`overload_elements.sysl`).
+    val chosen = settled_overload(cx, fitting, fitted, args)
 
-    if chosen.len() == 1 then return call_key(cx, span, written, chosen[0], args, expected, true)
+    if chosen.len() == 1 then return read(chosen[0], true)
 
     // **Several fit, and the language does not guess.** A literal is the usual cause: `0` is an
     // `int` and an `i64`, so a name declared at both is ambiguous at a bare `0` and is not at `0i64`.
     if chosen.len() > 1
         return cx.err(span, s"'${qualified_callee(keys[0], written)}' is ambiguous here — " +
                       s"${chosen.len()} of its declarations take these arguments:\n" +
-                      s"${signature_list(cx, chosen)}\nAnnotate an argument, or name the type a " +
-                      "literal is meant at")
+                      s"${signature_list(cx, chosen)}${overload_element_note(cx, fitting, fitted, args)}" +
+                      "\nAnnotate an argument, or name the type a literal is meant at")
 
     // **Nothing fits, and where exactly one declaration could have taken this many arguments, its
     // own complaint is the message** -- the reader wrote a call meaning that one and got an argument
@@ -3649,18 +3659,18 @@ private function_call(cx: &Analyzer, span: Span, callee_at: Span, written: strin
         if args.len() <= takes || (d.variadic && args.len() >= takes)
             plausible.push(keys[i])
 
-    if plausible.len() == 1 then return call_key(cx, span, written, plausible[0], args, expected, true)
+    if plausible.len() == 1 then return read(plausible[0], true)
 
     // **Every candidate refused for one and the same reason, so the reason is not which one was
     // meant** -- an argument that cannot be read at all, whatever it is passed to -- and that reason
     // is the message. Read again with reporting on, it says exactly what each trial said.
     if same_refusal(first_said, keys.len(), args)
-        return call_key(cx, span, written, keys[0], args, expected, true)
+        return read(keys[0], true)
 
     // No candidate is the one meant, so what the arguments name is read with nothing to be passed to.
     read_beside_refused(cx, cx.err(span, s"no '${qualified_callee(keys[0], written)}' takes these " +
                                    s"arguments — the declarations of that name are:\n${signature_list(cx, keys)}"), args)
-end function_call
+end among_overloads
 
 // Whether every one of `count` candidates was refused, each first saying the same thing at the same
 // place **inside one of the arguments** -- a complaint at the call itself (a count no declaration
@@ -3681,6 +3691,127 @@ private same_refusal(said: Buf[Placed], count: usize, args: Buf[Expr]) -> bool
 
     false
 end same_refusal
+
+// The declarations a call that fits `fitting` is left meaning: one where it is decided, several where
+// it is ambiguous, none where nothing fits. The arguments their position types are asked first
+// (`position_tie`), then the tie-breaks (`narrowed`), and what those leave tied is told apart by the
+// parts of the literals written out among the arguments (`element_candidates`), after which the same
+// questions are asked again of the declarations still standing.
+private settled_overload(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
+                         args: Buf[Expr]) -> Buf[string]
+    val tie = position_tie(cx, fitting, args)
+    var chosen = if tie.is_empty() then narrowed(cx, fitting, fitted, args) else tie
+
+    if chosen.len() > 1 && tie.is_empty() then chosen = narrowed_by_name(cx, fitting, fitted, args, chosen)
+    if chosen.len() < 2 then return chosen
+
+    var at: Buf[usize] = buf()
+
+    for i in 0..<fitting.len()
+        if holds_string(chosen, fitting[i]) then at.push(i)
+
+    val values = argument_values(args)
+    val kept = element_candidates(cx, types_beside(cx, fitting, fitted, args), at, values,
+                                  natural_types(cx, values))
+
+    if kept.is_empty() || kept.len() == chosen.len() then return chosen
+
+    var fitted_here: Buf[Buf[Type]] = buf()
+
+    for k in kept
+        fitted_here.push(fitted[k])
+
+    settled_overload(cx, keys_at(fitting, kept), fitted_here, args)
+end settled_overload
+
+// **What a call leaves tied is weighed again with each named argument put as the value it is, at the
+// parameter it names**: `g(n = 3)` over a
+// `long` and a `u64` means the `long` one, as `g(3)` does, whatever order the names are written in.
+// `tied` as it was where nothing is named, or a declaration takes another count of parameters.
+private narrowed_by_name(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]], args: Buf[Expr],
+                         tied: Buf[string]) -> Buf[string]
+    var named = false
+
+    for a in args
+        *a.kind match
+            NamedArg(_, _) -> named = true
+            _ -> ()
+
+    if !named then return tied
+
+    var declared: Buf[usize] = buf()
+    var generic: Buf[bool] = buf()
+
+    for key in fitting
+        val d = cx.an.tables.funcs.get(key).unwrap().decl
+
+        if d.params.len() != args.len() then return tied
+
+        declared.push(d.params.len())
+        generic.push(!d.tparams.is_empty())
+
+    val values = argument_values(args)
+
+    keys_at(fitting, narrowed_at(cx, declared, generic, types_beside(cx, fitting, fitted, args), values,
+                                 natural_types(cx, values)))
+end narrowed_by_name
+
+// What an ambiguous call is told of a part of its literals that no declaration it fits holds.
+private overload_element_note(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
+                              args: Buf[Expr]) -> string
+    val values = argument_values(args)
+
+    element_note(cx, types_beside(cx, fitting, fitted, args), values, natural_types(cx, values))
+end overload_element_note
+
+// The arguments of a call, each without the name it may have been given.
+private argument_values(args: Buf[Expr]) -> Buf[Expr]
+    var out: Buf[Expr] = buf()
+
+    for a in args
+        out.push(*a.kind match
+            NamedArg(_, value) -> value
+            _ -> a
+        )
+
+    out
+end argument_values
+
+// For each declaration, the type of the parameter each argument fills, argument by argument:
+// `Unknown` where that is a `const` parameter, which is no part of the signature it fitted at, or
+// the variadic tail.
+private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
+                     args: Buf[Expr]) -> Buf[Buf[Type]]
+    var out: Buf[Buf[Type]] = buf()
+
+    for k in 0..<fitting.len()
+        val d = cx.an.tables.funcs.get(fitting[k]).unwrap().decl
+        var row: Buf[Type] = buf()
+        // How many `const` parameters stand before this argument's, which the signature left out.
+        var lifted: usize = 0
+
+        for i in 0..<args.len()
+            var at = i - lifted
+
+            *args[i].kind match
+                NamedArg(name, _) ->
+                    at = fitted[k].len()
+
+                    for j in 0..<d.params.len()
+                        if d.params[j].name == name then at = j
+                _ ->
+                    if is_const_slot(d, i)
+                        lifted += 1
+                        at = fitted[k].len()
+
+            row.push(if at < fitted[k].len() then fitted[k][at] else Unknown)
+        end for
+
+        out.push(row)
+    end for
+
+    out
+end types_beside
 
 // Which of the declarations a call fits is the one meant (`reference/declarations.md §
 // Overloading`): the three tie-breaks, in order, stopping as soon as one leaves a single answer.
@@ -4952,16 +5083,25 @@ variadic_extra(cx: &Analyzer, a: Expr, foreign: bool) -> TExpr
     val t = type_expr_bare(cx, a)
     val ty = texpr_type(t)
 
+    if foreign && !mentions_unknown(ty)
+        c_too_wide(ty, cx.an.tables.target) match
+            Some(wide) ->
+                return cx.err(t.span, "an argument for '...' is " +
+                              c_too_wide_reason(ty, wide, cx.an.tables.target))
+            None -> ()
+
     ty match
         Integer(bits, signed, _, _) ->
             if bits < 32 then return TExpr(a.span, TCast(t, Integer(32, signed, false, None)))
 
+            // C passes a `_BitInt(N)` in a tail as it does to a declared parameter, at its own width.
+            if bits > 64 && foreign then return t
             if bits > 64 && bits < 128 then return TExpr(a.span, TCast(t, Integer(128, signed, false, None)))
 
             if bits > 128
-                return cx.err(t.span, s"a ${type_show(ty)} cannot be passed to '...' — C passes an integer " +
-                              "wider than 128 bits by address, and a variadic tail carries nothing wider " +
-                              "than a register pair")
+                return cx.err(t.span, s"a ${type_show(ty)} cannot be passed to a sysl function's '...' — " +
+                              "C passes an integer wider than 128 bits by address, and a walk over the " +
+                              "tail reads back nothing wider than a register pair")
 
             t
         Floating(bits, _, _) -> if bits < 64 then TExpr(a.span, TCast(t, real_type())) else t

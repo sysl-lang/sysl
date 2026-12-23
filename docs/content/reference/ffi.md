@@ -469,6 +469,34 @@ convention asks for, and the call converts each value into and out of them. The 
 wrote is unchanged, nothing about it is visible in a program, and nothing about it applies to a
 struct handed over behind a `*T`.
 
+**An integer of any width crosses as C's `_BitInt(N)`**: a `u24` is an `unsigned _BitInt(24)` and an
+`i96` a `_BitInt(96)`, in registers, on the stack or by address, and extended or not, as clang passes
+one on that machine. The widths `stdint.h` names cross as its types and 128 bits as `__int128`; where a
+32-bit machine has no `__int128`, as `_BitInt(128)`. The same holds of one inside a struct: the struct
+is laid out as C lays it out, so `*S` over a C struct reads the fields C wrote. A generated header spells
+each of them the same way.
+
+| | clang's widest `_BitInt` | an integer past 64 bits sits on |
+|---|---|---|
+| x86-64, 64-bit RISC-V | 8388608 bits | 8 bytes, and 16 at exactly 128 bits |
+| 32-bit RISC-V | 8388608 bits | 8 bytes |
+| 32-bit Arm | 128 bits | 8 bytes |
+| WebAssembly | 128 bits | 8 bytes below 128 bits, 16 from there |
+| AArch64 | 128 bits | 16 bytes |
+
+An integer wider than C has on the machine being built for is refused wherever a C signature names it: an
+`extern`, an `@export`, a `*extern` type, a variadic tail, or a struct crossing by value.
+
+```sysl target=aarch64-linux
+extern hash(seed: u256) -> u64
+
+println(hash(1))
+```
+
+```error
+u256, and C on 'aarch64-linux' has no integer that wide — clang takes a '_BitInt' of at most 128 bits there. Pass a pointer to it
+```
+
 **On Windows x64, a struct holding an empty struct does not cross by value.** An empty struct
 occupies no bytes in sysl, and none in C on every other target here — but Microsoft's C gives one
 four. An empty struct on its own still crosses, in the slot that C gives it; held as a field inside a
@@ -3775,8 +3803,8 @@ System V a 128-bit integer travels as a register pair or not at all, and on 32-b
 the machine's C compiler would, so a function reads the same arguments at `aarch64-linux` or
 `aarch64-freestanding` as it does here.
 
-**Past 64 bits an integer travels at one width, 128.** That is the widest a register pair holds, so
-an integer between the two is widened to it at the call — as a narrow one is widened to 32 — and read
+**To a sysl function, an integer past 64 bits travels at one width, 128.** That is the widest a register
+pair holds, so an integer between the two is widened to it at the call — as a narrow one is widened to 32 — and read
 back as an `i128` or a `u128`:
 
 ```sysl
@@ -3825,17 +3853,23 @@ println(first(0))
 a variadic argument wider than 64 bits is promoted to 128, so it cannot be read as
 ```
 
-and an integer wider than 128 bits cannot go in a tail at all — C passes one by address:
+and an integer wider than 128 bits cannot go in a sysl function's tail at all:
 
 ```sysl
-extern printf(fmt: *u8, ...) -> int
+count(n: int, ...) -> int = n
 
-println(printf(null, i256(1)))
+println(count(1, i256(1)))
 ```
 
 ```error
-cannot be passed to '...' — C passes an integer wider than 128 bits by address
+a i256 cannot be passed to a sysl function's '...' — C passes an integer wider than 128 bits by address
 ```
+
+A C function's tail is C's own: `va_arg(ap, _BitInt(96))` there reads a `_BitInt(96)`, so that is what an
+`i96` arrives as. **The other way round, C promotes no `_BitInt`**, and a `_BitInt(96)` it hands an exported
+variadic function does not travel as an `__int128` does — on x86-64 it may straddle no register pair and
+sits on eight bytes of stack rather than sixteen. Such a caller casts to `__int128`, which `va_arg` reads
+as an `i128`.
 
 **A [`c type`](#c-type-a-width-only-the-c-compiler-can-work-out) is read as what C measured it
 as**, the same way it is passed. `long` is four bytes on a 32-bit Arm machine and eight on an LP64

@@ -1,0 +1,1527 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{cstring, str_builder}
+import sysl.fs.{make_dir_all, make_temp_dir, remove_dir_all, write_text}
+import sysl.process.capture
+
+// **A counted value read out of storage is held for as long as it is read**, whatever runs between the
+// read and the last use of it. Three places left the count out where hidden code could overwrite the
+// storage, and each is a program of cells here that reads the value after the overwrite:
+//
+// - a part of a value being built, read before a later part that writes where it was read from
+//   (`plus0_locals.sysl`'s `late_events`, `emit_expr.sysl`'s `gen_parts`, `emit_stmt.sysl`'s
+//   `part_into`): a tuple, a struct, an enum, a slice literal, a large part, nested, taken apart by a
+//   pattern, assigned, handed to a call;
+// - a value read before a check whose `where` predicate writes (`predicate_of`): a conversion, `++`, a
+//   compound assignment, a multiple assignment, a field, a parameter, an answer, in the body itself and
+//   in a callee, beside the invariants, which were seen already;
+// - the variable of a `for` whose body lets go of a value with a destructor that writes the slot the
+//   element is in (`borrowing.sysl`'s `lent_release`), and one whose body writes the array a view of it
+//   is being walked through (`holds_array_of`), or the local a pointer or a `ref` walks (`address_out`);
+// - any of them where the overwrite is spelled as no store to a name: a writable view of the array
+//   (`viewed_array`), or a statement of a block inside a later part (`changes_nothing`, `quiet_after`).
+//
+// Each cell answers the text it read, "old!", so a wrong free is a wrong answer or a report by
+// AddressSanitizer; every program runs on the counted heap at both ends of the optimizer, giving
+// everything back, and again under AddressSanitizer with the instrumentation confirmed.
+//
+// The other half is what must still cost nothing: a part with nothing after it that writes, a check with
+// no predicate and one whose predicate only reads, and a `for` body that lets go of values whose
+// destructors reach no storage of the element's type.
+//
+// Cells not written: an `async` body, where a suspension already refuses every loan; and separate
+// compilation, a library's bodies being judged by these same passes, with every unnamed destructor
+// refused.
+
+private extern "setenv" cvr_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" cvr_c_unsetenv(name: *u8) -> int
+
+private struct CvrRun
+    ok: bool
+    out: string
+    err: string
+    hooks: usize
+
+private cvr_ready() -> bool
+    if std_root().is_err() || !clang_available()
+        println("skipped: the library or the toolchain is not on this machine")
+        return false
+    end if
+
+    true
+end cvr_ready
+
+private cvr_run(text: string, level: string, counted: bool, flags: string) -> CvrRun
+    val root = make_temp_dir("sysl-cvr").unwrap()
+
+    make_dir_all(root).unwrap()
+    write_text(s"$root/main.sysl", text).unwrap()
+
+    val exe = s"$root/built"
+
+    if counted then force_alloc_counting(true)
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+        val v = cstring(flags)
+
+        cvr_c_setenv(n.ptr, v.ptr, 1)
+    end if
+
+    val built = build_native_program(s"$root/main.sysl", None, None, level, Some(exe))
+
+    if flags != ""
+        val n = cstring("SYSL_EXTRA_CFLAGS")
+
+        cvr_c_unsetenv(n.ptr)
+
+    if counted then force_alloc_counting(false)
+
+    built match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            return CvrRun(false, failure_text(why), "", 0)
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe], "", [], true) match
+        Ok(o) -> o.text.count_of("__asan_report")
+        Err(_) -> 0
+
+    val said = capture(exe, [], "", [], true)
+
+    remove_dir_all(root).unwrap_or(())
+
+    said match
+        Err(_) -> CvrRun(false, "could not be started", "", 0)
+        Ok(o) -> CvrRun(o.status.ok(), o.text, o.err.unwrap_or(""), hooks)
+end cvr_run
+
+// Every cell of `text` reads what it was given at both ends of the optimizer on the counted heap, giving
+// everything back, and again under AddressSanitizer.
+private cvr_reads(text: string)
+    if !cvr_ready() then return
+
+    for level in ["0", "2"]
+        val run = cvr_run(text, level, true, "")
+
+        assert(run.ok, s"-O$level: ${run.out}${run.err}")
+        assert_eq(run.out, "wrong: 0\n")
+        assert(alloc_count_reported(run.err) == 0, s"-O$level: ${run.err}")
+
+        val asan = cvr_run(text, level, false, "-fsanitize=address -g")
+
+        assert(asan.hooks > 0, "the AddressSanitizer build carries no instrumentation")
+        assert(asan.ok, s"asan -O$level: ${asan.out}${asan.err}")
+        assert_eq(asan.out, "wrong: 0\n")
+end cvr_reads
+
+// One function's unoptimized text, from its `define` to the brace that closes it.
+private cvr_body(text: string, name: string) -> string
+    val root = make_temp_dir("sysl-cvr").unwrap()
+    val src = s"$root/main.sysl"
+
+    make_dir_all(root).unwrap()
+    write_text(src, text).unwrap()
+
+    val out = emit_llvm_text(src, None, "0") match
+        Err(why) -> failure_text(why)
+        Ok(made) -> if made.report.is_empty() then made.text else analysis_report(made.report)
+
+    remove_dir_all(root).unwrap_or(())
+
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(out)
+        if !inside && line.starts_with("define ") && line.contains("@" + name + "$$sysl") then inside = true
+
+        if inside
+            if line == "}" then return b.finish()
+
+            b.push(line)
+            b.push_char('\n')
+
+    if inside then b.finish() else s"no definition of '$name' in:\n$out"
+end cvr_body
+
+// Whether a body takes or gives back a count of anything.
+private cvr_counts(body: string) -> bool =
+    body.contains("@arc.copy") || body.contains("@arc.dispose") || body.contains("@arc.retain") ||
+        body.contains("@arc.release")
+
+private cvr_free(text: string, name: string)
+    if !cvr_ready() then return
+
+    val f = cvr_body(text, name)
+
+    assert(f.starts_with("define"), f)
+    assert(!cvr_counts(f), f)
+end cvr_free
+
+private cvr_counted(text: string, name: string)
+    if !cvr_ready() then return
+
+    val f = cvr_body(text, name)
+
+    assert(f.starts_with("define"), f)
+    assert(cvr_counts(f), f)
+end cvr_counted
+
+// -- a part of a value being built -------------------------------------------------------------------
+
+private cvr_parts() -> string = raw"""
+    struct Item
+        name: string
+
+    struct Cell
+        item: &Item
+        opt: Option[&Item]
+        text: string
+        big: Big
+
+    struct Big
+        a: &Item
+        b: &Item
+        c: &Item
+        d: &Item
+        e: &Item
+
+    struct Pair
+        a: &Item
+        n: int
+
+    struct Nest
+        p: Pair
+        n: int
+
+    struct Boxy
+        o: Option[&Item]
+        n: int
+
+    enum Shape
+        One(a: &Item, n: int)
+        Two(s: string, n: int)
+        Zero
+
+    fresh(s: string) -> &Item = Item(s + "!")
+
+    cut(c: &Cell) -> int
+        c.item = fresh("new")
+        c.opt = Some(fresh("new"))
+        c.text = "new" + "?"
+        c.big = Big(fresh("n"), fresh("n"), fresh("n"), fresh("n"), fresh("n"))
+        1
+
+    c_val_tuple(c: &Cell) -> string
+        val (a, n) = (c.item, cut(c))
+        a.name
+
+    c_tuple_whole(c: &Cell) -> string
+        val t = (c.item, cut(c))
+        t.0.name
+
+    c_tuple_three(c: &Cell) -> string
+        val (n, a, m) = (1, c.item, cut(c))
+        a.name
+
+    c_struct(c: &Cell) -> string
+        val p = Pair(c.item, cut(c))
+        p.a.name
+
+    c_struct_nested(c: &Cell) -> string
+        val p = Nest(Pair(c.item, 1), cut(c))
+        p.p.a.name
+
+    c_struct_nested_in(c: &Cell) -> string
+        val p = Nest(Pair(c.item, cut(c)), 1)
+        p.p.a.name
+
+    c_struct_option(c: &Cell) -> string
+        val p = Boxy(c.opt, cut(c))
+        p.o match
+            Some(x) -> x.name
+            None -> "no"
+
+    c_struct_wrapped(c: &Cell) -> string
+        val p = Boxy(Some(c.item), cut(c))
+        p.o match
+            Some(x) -> x.name
+            None -> "no"
+
+    c_enum(c: &Cell) -> string
+        val s = One(c.item, cut(c))
+        s match
+            One(a, _) -> a.name
+            _ -> "no"
+
+    c_enum_text(c: &Cell) -> string
+        val s = Two(c.text, cut(c))
+        s match
+            Two(t, _) -> t
+            _ -> "no"
+
+    c_match_tuple(c: &Cell) -> string = (c.item, cut(c)) match
+        (a, n) -> a.name
+
+    c_match_tuple_option(c: &Cell) -> string = (c.opt, cut(c)) match
+        (Some(a), n) -> a.name
+        _ -> "no"
+
+    c_is(c: &Cell) -> string
+        if One(c.item, cut(c)) is One(a, n) then return a.name
+        "no"
+
+    c_is_tuple(c: &Cell) -> string
+        if (c.opt, cut(c)) is (Some(a), n) then return a.name
+        "no"
+
+    c_while_is(c: &Cell) -> string
+        while One(c.item, cut(c)) is One(a, n)
+            return a.name
+        "no"
+
+    c_field_of(c: &Cell) -> string
+        val a = Pair(c.item, cut(c)).a
+        a.name
+
+    c_field_of_nested(c: &Cell) -> string
+        val p = Nest(Pair(c.item, 1), cut(c)).p
+        p.a.name
+
+    c_assign(c: &Cell) -> string
+        var p = Pair(fresh("none"), 0)
+        p = Pair(c.item, cut(c))
+        p.a.name
+
+    c_assign_arm(c: &Cell, on: bool) -> string
+        var p = Pair(c.item, 0)
+        if on
+            p = Pair(c.item, cut(c))
+        else
+            p = Pair(c.item, 1)
+        p.a.name
+
+    c_assign_loop(c: &Cell) -> string
+        var p = Pair(c.item, 0)
+        var said = ""
+        for i in 0..<2
+            said = p.a.name
+            if i == 0 then p = Pair(c.item, cut(c))
+        said
+
+    c_multi(c: &Cell) -> string
+        var a = fresh("none")
+        var b = fresh("none")
+        var n = 0
+        a, n, b = c.item, cut(c), c.item
+        if b.name == "new!" then a.name else "no"
+
+    c_array(c: &Cell) -> string
+        val xs = [c.item, if cut(c) == 1 then fresh("x") else fresh("y")]
+        xs[0].name
+
+    c_slice(c: &Cell) -> string
+        val xs: []&Item = [c.item, if cut(c) == 1 then fresh("x") else fresh("y")]
+        xs[0].name
+
+    c_slice_large(c: &Cell) -> string
+        val xs: []Big = [c.big, if cut(c) == 1 then c.big else c.big]
+        if xs[1].a.name == "n!" then xs[0].a.name else "no"
+
+    read2(a: &Item, n: int) -> string = a.name
+
+    c_call(c: &Cell) -> string = read2(c.item, cut(c))
+
+    c_call_name(c: &Cell) -> string
+        val a = c.item
+        read2(a, cut(c))
+
+    read_pair(p: Pair, n: int) -> string = p.a.name
+
+    c_call_built(c: &Cell) -> string = read_pair(Pair(c.item, 1), cut(c))
+
+    c_call_built_in(c: &Cell) -> string = read_pair(Pair(c.item, cut(c)), 1)
+
+    c_interp(c: &Cell) -> string = s"${c.item.name}${if cut(c) == 1 then "" else "x"}"
+
+    c_concat(c: &Cell) -> string = c.text + (if cut(c) == 1 then "" else "x")
+
+    c_compare(c: &Cell) -> string
+        if c.text == (if cut(c) == 1 then "zzz" else "x") then "no" else "old!"
+
+    gives(c: &Cell) -> (&Item, int) = (c.item, cut(c))
+
+    c_return(c: &Cell) -> string
+        val (a, n) = gives(c)
+        a.name
+
+    gives_after(c: &Cell) -> (&Item, int)
+        val a = c.item
+        return (a, cut(c))
+
+    c_return_name(c: &Cell) -> string = gives_after(c).0.name
+
+    c_large(c: &Cell) -> string
+        val (b, n) = (c.big, cut(c))
+        b.a.name
+
+    c_large_boxed(c: &Cell) -> string
+        val w: &(Big, int) = (c.big, cut(c))
+        w.0.e.name
+
+    c_param_loop(c: &Cell) -> string = turns(c, c.item, 0, 0)
+
+    turns(c: &Cell, a: &Item, n: int, i: int) -> string
+        if i == 2 then return a.name
+        turns(c, c.item, if i == 1 then cut(c) else 0, i + 1)
+
+    c_param_loop_built(c: &Cell) -> string = turns_built(c, Pair(c.item, 0), 0)
+
+    turns_built(c: &Cell, p: Pair, i: int) -> string
+        if i == 2 then return p.a.name
+        turns_built(c, Pair(c.item, if i == 1 then cut(c) else 0), i + 1)
+
+    c_store_part(c: &Cell) -> string
+        val (a, n) = (c.item, (c.item := fresh("new")).name.len)
+        a.name
+
+    c_closure(c: &Cell) -> string
+        val f: &Fn() -> int = () -> cut(c)
+        val (a, n) = (c.item, f())
+        a.name
+
+    c_local_part(c: &Cell) -> string
+        var a = c.item
+        val (b, n) = (a, (a := fresh("new")).name.len + usize(cut(c)))
+        b.name
+
+    c_box(c: &Cell) -> string
+        val p: &Pair = Pair(c.item, cut(c))
+        p.a.name
+
+    run(i: int, c: &Cell) -> string = i match
+        1 -> c_val_tuple(c)
+        2 -> c_tuple_whole(c)
+        3 -> c_tuple_three(c)
+        4 -> c_struct(c)
+        5 -> c_struct_nested(c)
+        6 -> c_struct_nested_in(c)
+        7 -> c_struct_option(c)
+        8 -> c_struct_wrapped(c)
+        9 -> c_enum(c)
+        10 -> c_enum_text(c)
+        11 -> c_match_tuple(c)
+        12 -> c_match_tuple_option(c)
+        13 -> c_is(c)
+        14 -> c_is_tuple(c)
+        15 -> c_while_is(c)
+        16 -> c_field_of(c)
+        17 -> c_field_of_nested(c)
+        18 -> c_assign(c)
+        19 -> c_assign_arm(c, i > 1)
+        20 -> c_assign_loop(c)
+        21 -> c_multi(c)
+        22 -> c_array(c)
+        23 -> c_slice(c)
+        24 -> c_slice_large(c)
+        25 -> c_call(c)
+        26 -> c_call_name(c)
+        27 -> c_call_built(c)
+        28 -> c_call_built_in(c)
+        29 -> c_interp(c)
+        30 -> c_concat(c)
+        31 -> c_compare(c)
+        32 -> c_return(c)
+        33 -> c_return_name(c)
+        34 -> c_large(c)
+        35 -> c_large_boxed(c)
+        36 -> c_param_loop(c)
+        37 -> c_param_loop_built(c)
+        38 -> c_store_part(c)
+        39 -> c_closure(c)
+        40 -> c_local_part(c)
+        41 -> c_box(c)
+        _ -> "none"
+
+    old() -> &Cell
+        val o = "ol" + "d"
+        Cell(fresh(o), Some(fresh(o)), o + "!", Big(fresh(o), fresh(o), fresh(o), fresh(o), fresh(o)))
+
+    main()
+        var bad = 0
+
+        for i in 1..41
+            val got = run(i, old())
+
+            if got != "old!"
+                println(s"$i reads $got")
+                bad += 1
+
+        println(s"wrong: $bad")
+    """
+
+@test("a part of a value being built is held across the parts after it")
+cvr_a_part_is_held() = cvr_reads(cvr_parts())
+
+private cvr_still_parts() -> string = raw"""
+    struct Item
+        n: int
+
+    struct Cell
+        item: &Item
+        n: int
+
+    struct Pair
+        a: &Item
+        n: int
+
+    twice(n: int) -> int = n * 2
+
+    still(c: &Cell) -> int
+        val p = Pair(c.item, twice(c.n))
+        p.a.n + p.n
+
+    first(c: &Cell) -> int
+        val p = Pair(c.item, c.n + 1)
+        p.a.n + p.n
+
+    cut(c: &Cell) -> int
+        c.item = Item(9)
+        1
+
+    held(c: &Cell) -> int
+        val p = Pair(c.item, cut(c))
+        p.a.n + p.n
+
+    main() = println(still(Cell(Item(1), 2)) + first(Cell(Item(1), 2)) + held(Cell(Item(1), 2)))
+    """
+
+@test("a part with nothing after it that writes costs no count")
+cvr_a_still_part_is_free()
+    cvr_free(cvr_still_parts(), "still")
+    cvr_free(cvr_still_parts(), "first")
+    cvr_counted(cvr_still_parts(), "held")
+end cvr_a_still_part_is_free
+
+// -- a predicate that writes -------------------------------------------------------------------------
+
+private cvr_predicates() -> string = raw"""
+    struct Item
+        name: string
+
+    struct Cell
+        item: &Item
+        opt: Option[&Item]
+        n: Checked
+        g: Guarded
+
+    fresh(s: string) -> &Item = Item(s + "!")
+
+    var held: Option[&Cell] = None
+
+    cut()
+        held match
+            Some(c) ->
+                c.item = fresh("new")
+                c.opt = Some(fresh("new"))
+            None -> ()
+
+    passes(n: int) -> bool
+        cut()
+        n >= 0
+
+    type Checked = int where passes(value)
+    type Ranged = int within 0..100 where passes(value)
+    type Derived = new int where passes(value)
+    type Again = Checked
+    type Narrow = Checked within 0..50
+    type Real = f64 where passes(int(value))
+
+    struct Guarded
+        n: int
+        invariant passes(n)
+
+        bump(*self)
+            self.n += 1
+
+        set(*self, n: int)
+            self.n = n
+
+    struct Holder
+        k: Checked
+        a: &Item
+
+    c_convert(c: &Cell, n: int) -> string
+        val a = c.item
+        val k: Checked = Checked(n)
+        a.name
+
+    c_ranged(c: &Cell, n: int) -> string
+        val a = c.item
+        val k = Ranged(n)
+        a.name
+
+    c_derived(c: &Cell, n: int) -> string
+        val a = c.item
+        val k = Derived(n)
+        a.name
+
+    c_alias(c: &Cell, n: int) -> string
+        val a = c.item
+        val k = Again(n)
+        a.name
+
+    c_narrow(c: &Cell, n: int) -> string
+        val a = c.item
+        val k = Narrow(n)
+        a.name
+
+    c_real(c: &Cell, n: int) -> string
+        val a = c.item
+        val k = Real(f64(n))
+        a.name
+
+    c_inc(c: &Cell, k0: Checked) -> string
+        var k = k0
+        c.item = fresh("old")
+        val a = c.item
+        k++
+        a.name
+
+    c_dec(c: &Cell, k0: Checked) -> string
+        var k = k0
+        c.item = fresh("old")
+        val a = c.item
+        --k
+        a.name
+
+    c_update(c: &Cell, k0: Checked) -> string
+        var k = k0
+        c.item = fresh("old")
+        val a = c.item
+        k += 1
+        a.name
+
+    c_update_value(c: &Cell, k0: Checked) -> string
+        var k = k0
+        c.item = fresh("old")
+        val a = c.item
+        val n = (k +:= 1)
+        a.name
+
+    c_field(c: &Cell, n: int) -> string
+        val a = c.item
+        c.n = Checked(n)
+        a.name
+
+    c_field_update(c: &Cell, n: int) -> string
+        val a = c.item
+        c.n += 1
+        a.name
+
+    c_multi(c: &Cell, n: int) -> string
+        val a = c.item
+        var x = 0
+        var k: Checked = Checked(1)
+        x, k = 1, Checked(n)
+        a.name
+
+    c_multi_compound(c: &Cell, k0: Checked) -> string
+        var k = k0
+        var x = 0
+        c.item = fresh("old")
+        val a = c.item
+        x, k += 1, 1
+        a.name
+
+    takes(k: Checked) -> int = int(k)
+
+    c_param(c: &Cell, n: int) -> string
+        val a = c.item
+        val x = takes(n)
+        a.name
+
+    gives(n: int) -> Checked = n
+
+    c_answer(c: &Cell, n: int) -> string
+        val a = c.item
+        val x = gives(n)
+        a.name
+
+    c_struct_field(c: &Cell, n: int) -> string
+        val a = c.item
+        val h = Holder(n, fresh("x"))
+        a.name
+
+    c_tuple(c: &Cell, n: int) -> string
+        val (a, k) = (c.item, Checked(n))
+        a.name
+
+    c_is(c: &Cell, n: int) -> string
+        if c.opt is Some(x)
+            val k: Checked = Checked(n)
+            return x.name
+        "no"
+
+    c_match(c: &Cell, n: int) -> string = c.opt match
+        Some(x) ->
+            val k = Checked(n)
+            x.name
+        None -> "no"
+
+    c_callee(c: &Cell, n: int) -> string = checks(c.item, n)
+
+    checks(a: &Item, n: int) -> string
+        val k: Checked = Checked(n)
+        a.name
+
+    c_callee_inc(c: &Cell, k: Checked) -> string
+        c.item = fresh("old")
+        steps(c.item, k)
+
+    steps(a: &Item, k0: Checked) -> string
+        var k = k0
+        k++
+        a.name
+
+    c_callee_update(c: &Cell, k: Checked) -> string
+        c.item = fresh("old")
+        updates(c.item, k)
+
+    updates(a: &Item, k0: Checked) -> string
+        var k = k0
+        k += 1
+        a.name
+
+    c_callee_multi(c: &Cell, k: Checked) -> string
+        c.item = fresh("old")
+        updates_two(c.item, k)
+
+    updates_two(a: &Item, k0: Checked) -> string
+        var k = k0
+        var x = 0
+        x, k += 1, 1
+        a.name
+
+    c_callee_pointer(c: &Cell, k0: Checked) -> string
+        var k = k0
+        c.item = fresh("old")
+        through(c.item, &k)
+
+    through(a: &Item, k: *Checked) -> string
+        *k += 1
+        a.name
+
+    c_later_arg(c: &Cell, n: int) -> string = named(c.item, Checked(n))
+
+    named(a: &Item, k: int) -> string = a.name
+
+    c_later_arg_inc(c: &Cell, k0: Checked) -> string
+        var k = k0
+        c.item = fresh("old")
+        named(c.item, k++)
+
+    c_inv_new(c: &Cell, n: int) -> string
+        val a = c.item
+        val g = Guarded(n)
+        a.name
+
+    c_inv_method(c: &Cell, n: int) -> string
+        var g = Guarded(n)
+        c.item = fresh("old")
+        val a = c.item
+        g.bump()
+        a.name
+
+    c_inv_field(c: &Cell, n: int) -> string
+        val a = c.item
+        c.g.set(n)
+        a.name
+
+    c_inv_callee(c: &Cell, n: int) -> string = guards(c.item, n)
+
+    guards(a: &Item, n: int) -> string
+        val g = Guarded(n)
+        a.name
+
+    c_inv_callee_set(c: &Cell, n: int) -> string
+        var g = Guarded(n)
+        c.item = fresh("old")
+        guards_set(c.item, &g)
+
+    guards_set(a: &Item, g: *Guarded) -> string
+        g.set(3)
+        a.name
+
+    c_loop(c: &Cell, k0: Checked) -> string
+        var k = k0
+        var said = ""
+        c.item = fresh("old")
+        val a = c.item
+        while k < 6
+            said = a.name
+            k++
+        said
+
+    run(i: int, c: &Cell) -> string
+        val n = i / i + 3
+        i match
+            1 -> c_convert(c, n)
+            2 -> c_ranged(c, n)
+            3 -> c_derived(c, n)
+            4 -> c_alias(c, n)
+            5 -> c_narrow(c, n)
+            6 -> c_real(c, n)
+            7 -> c_inc(c, n)
+            8 -> c_dec(c, n)
+            9 -> c_update(c, n)
+            10 -> c_update_value(c, n)
+            11 -> c_field(c, n)
+            12 -> c_field_update(c, n)
+            13 -> c_multi(c, n)
+            14 -> c_multi_compound(c, n)
+            15 -> c_param(c, n)
+            16 -> c_answer(c, n)
+            17 -> c_struct_field(c, n)
+            18 -> c_tuple(c, n)
+            19 -> c_is(c, n)
+            20 -> c_match(c, n)
+            21 -> c_callee(c, n)
+            22 -> c_callee_inc(c, n)
+            23 -> c_callee_update(c, n)
+            24 -> c_callee_multi(c, n)
+            25 -> c_callee_pointer(c, n)
+            26 -> c_later_arg(c, n)
+            27 -> c_later_arg_inc(c, n)
+            28 -> c_inv_new(c, n)
+            29 -> c_inv_method(c, n)
+            30 -> c_inv_field(c, n)
+            31 -> c_inv_callee(c, n)
+            32 -> c_inv_callee_set(c, n)
+            33 -> c_loop(c, n)
+            _ -> "none"
+
+    main()
+        var bad = 0
+
+        for i in 1..33
+            val c: &Cell = Cell(fresh("none"), None, 1, Guarded(1))
+
+            c.item = fresh("ol" + "d")
+            c.opt = Some(fresh("ol" + "d"))
+            held = Some(c)
+
+            val got = run(i, c)
+
+            held = None
+
+            if got != "old!"
+                println(s"$i reads $got")
+                bad += 1
+
+        println(s"wrong: $bad")
+    """
+
+@test("a value read before a 'where' predicate that replaces it is held across the check")
+cvr_a_predicate_is_a_call() = cvr_reads(cvr_predicates())
+
+private cvr_quiet_predicates() -> string = raw"""
+    struct Item
+        n: int
+
+    struct Cell
+        item: &Item
+        n: int
+
+    even(n: int) -> bool = n % 2 == 0
+
+    type Even = int where even(value)
+    type Small = int within 0..100
+
+    reads(c: &Cell, k0: Even) -> int
+        var k = k0
+        val a = c.item
+        val m = Even(c.n)
+        k += 2
+        a.n + k + m
+
+    ranges(c: &Cell, k0: Small) -> int
+        var k = k0
+        val a = c.item
+        val m = Small(c.n)
+        k++
+        a.n + k + m
+
+    main() = println(reads(Cell(Item(1), 2), 4) + ranges(Cell(Item(1), 2), 4))
+    """
+
+@test("a range, and a predicate that only reads, cost no count")
+cvr_a_quiet_check_is_free()
+    cvr_free(cvr_quiet_predicates(), "reads")
+    cvr_free(cvr_quiet_predicates(), "ranges")
+end cvr_a_quiet_check_is_free
+
+// -- a loop over what a destructor writes ------------------------------------------------------------
+
+private cvr_loops() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.container.{Map, map}
+
+    struct Item
+        name: string
+
+    struct Cutter
+        n: int
+
+    struct Holds
+        c: Option[&Cutter]
+        n: int
+
+    fresh(s: string) -> &Item = Item(s + "!")
+
+    var items: Buf[&Item] = buf()
+    var table: Map[int, &Item] = map()
+    var words: Buf[string] = buf()
+    var rows: Buf[(int, &Item)] = buf()
+    var fixed: [2]Option[&Item] = [None, None]
+
+    cut()
+        if items.len() > 0 then items[0] = fresh("new")
+        if words.len() > 0 then words[0] = "new" + "?"
+        if rows.len() > 0 then rows[0] = (1, fresh("new"))
+        if table.len() > 0 then table.put(1, fresh("new"))
+        if fixed[0].is_some() then fixed[0] = Some(fresh("new"))
+
+    impl Drop for Cutter
+        drop(self) = cut()
+
+    cutter() -> &Cutter = Cutter(1)
+
+    c_assign() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for x in items
+            cur = None
+            return x.name
+        "no"
+
+    c_assign_ref() -> string
+        var cur = cutter()
+        val spare = cutter()
+        for x in items
+            cur = spare
+            return x.name
+        "no"
+
+    c_assign_field() -> string
+        var h = Holds(Some(cutter()), 1)
+        for x in items
+            h.c = None
+            return x.name
+        "no"
+
+    c_assign_whole() -> string
+        var h = Holds(Some(cutter()), 1)
+        val none = Holds(None, 1)
+        for x in items
+            h = none
+            return x.name
+        "no"
+
+    c_assign_array() -> string
+        var hs = [Some(cutter()), None]
+        for x in items
+            hs[0] = None
+            return x.name
+        "no"
+
+    c_assign_multi() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        var n = 0
+        for x in items
+            n, cur = 1, None
+            return x.name
+        "no"
+
+    c_assign_value() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        var n = 0
+        for x in items
+            n = if (cur := None).is_none() then 1 else 0
+            return x.name
+        "no"
+
+    c_scope_end() -> string
+        for x in items
+            if x.name != ""
+                val mine = cutter()
+            return x.name
+        "no"
+
+    c_temporary() -> string
+        for x in items
+            val n = cutter().n
+            return x.name
+        "no"
+
+    c_clear() -> string
+        var cs: Buf[&Cutter] = buf()
+        cs.push(cutter())
+        for x in items
+            cs.clear()
+            return x.name
+        "no"
+
+    c_pop() -> string
+        var cs: Buf[&Cutter] = buf()
+        cs.push(cutter())
+        for x in items
+            cs.pop()
+            return x.name
+        "no"
+
+    c_element() -> string
+        var cs: Buf[&Cutter] = buf()
+        cs.push(cutter())
+        val spare = cutter()
+        for x in items
+            cs[0] = spare
+            return x.name
+        "no"
+
+    c_call() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for x in items
+            wipe(&cur)
+            return x.name
+        "no"
+
+    wipe(cur: *Option[&Cutter])
+        *cur = None
+
+    c_call_makes() -> string
+        for x in items
+            makes()
+            return x.name
+        "no"
+
+    makes() -> int
+        val c = cutter()
+        c.n
+
+    c_call_answers() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for x in items
+            take(&cur)
+            return x.name
+        "no"
+
+    take(cur: *Option[&Cutter]) -> Option[&Cutter]
+        val was = *cur
+        *cur = None
+        was
+
+    c_matched() -> string
+        val cur: Option[&Cutter] = Some(cutter())
+        for x in items
+            val n = cur match
+                Some(c) -> c.n
+                None -> 0
+            return x.name
+        "no"
+
+    c_slice() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for x in items[..]
+            cur = None
+            return x.name
+        "no"
+
+    c_words() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for x in words
+            cur = None
+            return x
+        "no"
+
+    c_rows() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for (k, x) in rows
+            cur = None
+            return x.name
+        "no"
+
+    c_row_part() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for r in rows
+            val x = r.1
+            cur = None
+            return x.name
+        "no"
+
+    c_array() -> string
+        fixed[0] = Some(fresh("ol" + "d"))
+        var cur: Option[&Cutter] = Some(cutter())
+        var said = "no"
+        for x in fixed
+            cur = None
+            if x is Some(i) then said = i.name
+            break
+        fixed[0] = None
+        said
+
+    c_map() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for (k, x) in table
+            cur = None
+            return x.name
+        "no"
+
+    c_map_walk() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for (k, x) in table.walk()
+            cur = None
+            return x.name
+        "no"
+
+    c_closure() -> string
+        var f = hides()
+        val g: &Fn() -> int = () -> 1
+        for x in items
+            f = g
+            return x.name
+        "no"
+
+    hides() -> &Fn() -> int
+        val kept = cutter()
+        () -> kept.n
+
+    c_nested() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        for x in items
+            for y in items
+                cur = None
+                return x.name
+        "no"
+
+    c_break() -> string
+        var cur: Option[&Cutter] = Some(cutter())
+        val got = for x in items
+            cur = None
+            break x
+        else fresh("no")
+        got.name
+
+    c_view_of_array() -> string
+        var arr = [items[0], fresh("none")]
+        items.clear()
+        val s = arr[..]
+        for x in s
+            arr[0] = fresh("new")
+            return x.name
+        "no"
+
+    c_view_of_array_whole() -> string
+        var arr = [items[0], fresh("none")]
+        items.clear()
+        val other = [fresh("new"), fresh("new")]
+        val s = arr[..]
+        for x in s
+            arr = other
+            return x.name
+        "no"
+
+    run(i: int) -> string = i match
+        1 -> c_assign()
+        2 -> c_assign_ref()
+        3 -> c_assign_field()
+        4 -> c_assign_whole()
+        5 -> c_assign_array()
+        6 -> c_assign_multi()
+        7 -> c_assign_value()
+        8 -> c_scope_end()
+        9 -> c_temporary()
+        10 -> c_clear()
+        11 -> c_pop()
+        12 -> c_element()
+        13 -> c_call()
+        14 -> c_call_makes()
+        15 -> c_call_answers()
+        16 -> c_matched()
+        17 -> c_slice()
+        18 -> c_words()
+        19 -> c_rows()
+        20 -> c_row_part()
+        21 -> c_array()
+        22 -> c_map()
+        23 -> c_map_walk()
+        24 -> c_closure()
+        25 -> c_nested()
+        26 -> c_break()
+        27 -> c_view_of_array()
+        28 -> c_view_of_array_whole()
+        _ -> "none"
+
+    main()
+        var bad = 0
+
+        for i in 1..28
+            val o = "ol" + "d"
+
+            items.clear()
+            words.clear()
+            rows.clear()
+            table = map()
+            items.push(fresh(o))
+            words.push(o + "!")
+            rows.push((1, fresh(o)))
+            table.put(1, fresh(o))
+
+            val got = run(i)
+
+            if got != "old!"
+                println(s"$i reads $got")
+                bad += 1
+
+        items = buf()
+        words = buf()
+        rows = buf()
+        table = map()
+        println(s"wrong: $bad")
+    """
+
+@test("the variable of a for is held where the body runs a destructor that replaces the element")
+cvr_a_destructor_in_a_for() = cvr_reads(cvr_loops())
+
+// A `for` whose body lets go of values too, none of which can reach the element: a type with no
+// destructor; one whose destructor writes only a number; the element itself kept in a `var`.
+private cvr_quiet_loops() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Item
+        n: int
+
+    struct Tick
+        n: int
+
+    var ticks: int = 0
+
+    impl Drop for Tick
+        drop(self)
+            ticks += self.n
+
+    plain(items: Buf[&Item], other: &Item) -> int
+        var n = 0
+        for x in items
+            n += x.n + other.n
+        n
+
+    ticking(items: Buf[&Tick]) -> int
+        var n = 0
+        for x in items
+            n += x.n
+        n
+
+    lets_go(items: Buf[&Item], spare: Option[&Tick]) -> int
+        var cur = spare
+        var n = 0
+        for x in items
+            cur = None
+            n += x.n
+        n
+
+    main()
+        var items: Buf[&Item] = buf()
+        items.push(Item(1))
+        items.push(Item(2))
+        var ts: Buf[&Tick] = buf()
+        ts.push(Tick(3))
+        println(plain(items, Item(4)) + ticking(ts) + lets_go(items, Some(Tick(5))))
+    """
+
+// The text of a body's first `for`, from the label its body begins at.
+private cvr_loop_of(f: string) -> string
+    var b = str_builder()
+    var inside = false
+
+    for line in lines_of(f)
+        if line.starts_with("each.body") then inside = true
+        if inside && line.starts_with("each.step") then return b.finish()
+
+        if inside
+            b.push(line)
+            b.push_char('\n')
+
+    b.finish()
+end cvr_loop_of
+
+@test("a for whose body lets go of nothing that reaches the element takes no count of it")
+cvr_a_quiet_for_is_free()
+    if !cvr_ready() then return
+
+    for name in ["plain", "ticking"]
+        val f = cvr_loop_of(cvr_body(cvr_quiet_loops(), name))
+
+        assert(f != "" && !cvr_counts(f), s"$name:\n$f")
+
+    // The one count here is of the value the body lets go of, never of the element.
+    val f = cvr_loop_of(cvr_body(cvr_quiet_loops(), "lets_go"))
+
+    assert(f != "" && !f.contains("@arc.copy"), f)
+end cvr_a_quiet_for_is_free
+
+// -- a write no name says ----------------------------------------------------------------------------
+
+// The storage a value was read out of, written under another spelling: through a writable view of an
+// array, through a pointer or a `ref` to the local a `for` walks, and by a statement of a block inside a
+// later part, which is a write and no expression.
+private cvr_other_spellings() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Item
+        name: string
+
+    struct Cutter
+        n: int
+
+    struct Pair
+        a: &Item
+        n: int
+
+    struct Held
+        arr: [2]&Item
+
+    struct Around
+        h: Held
+        n: int
+
+    struct Keeper
+        h: Held
+        n: int
+
+    struct Holder
+        xs: []&Item
+
+    struct Opts
+        o: Option[&Item]
+        n: int
+
+    struct Checked
+        n: int
+        invariant steps(n)
+
+    steps(n: int) -> bool
+        one = Some(fresh("new"))
+        true
+
+    fresh(s: string) -> &Item = Item(s + "!")
+
+    var items: Buf[&Item] = buf()
+    var one: Option[&Item] = None
+
+    impl Drop for Cutter
+        drop(self)
+            if items.len() > 0 then items[0] = fresh("new")
+            one = Some(fresh("new"))
+
+    cutter() -> &Cutter = Cutter(1)
+
+    cut_view(v: []&Item) -> int
+        v[0] = fresh("new")
+        1
+
+    list_of(x: &Item) -> []&Item
+        val b: []&Item = [x]
+        b
+
+    both(a: Option[&Item], n: int) -> string = a.unwrap().name
+
+    c_view_part(go: bool) -> string
+        var h = Held([items[0], fresh("other")])
+        items.clear()
+        val a = Around(h, cut_view(h.arr[..]))
+        a.h.arr[0].name
+
+    first_name(h: Held, n: int) -> string = h.arr[0].name
+
+    c_view_arg(go: bool) -> string
+        var h = Held([items[0], fresh("other")])
+        items.clear()
+        first_name(h, cut_view(h.arr[..]))
+
+    views_own(a: [1]&Item) -> int = cut_view(a[..])
+
+    c_view_param(go: bool) -> string
+        val a = [items[0]]
+        items.clear()
+        views_own(a)
+        a[0].name
+
+    keeper() -> &Keeper
+        val a = items[0]
+        items.clear()
+        Keeper(Held([a, fresh("other")]), 1)
+
+    c_view_copy(go: bool) -> string
+        val k = keeper()
+        var h = k.h
+        cut_view(h.arr[..])
+        if h.arr[0].name != "new!" then return "copy"
+        k.h.arr[0].name
+
+    c_multi_part(go: bool) -> string
+        val y = Some(fresh("new"))
+        var k = 0
+        val p = Opts(one, go match
+            true ->
+                one, k = y, 2
+                1
+            false -> 0)
+        p.o.unwrap().name
+
+    c_multi_arg(go: bool) -> string
+        val y = Some(fresh("new"))
+        var k = 0
+        both(one, go match
+            true ->
+                one, k = y, 2
+                1
+            false -> 0)
+
+    c_store_part(go: bool) -> string
+        val y = Some(fresh("new"))
+        val p = Opts(one, go match
+            true ->
+                one = y
+                1
+            false -> 0)
+        p.o.unwrap().name
+
+    c_invariant_part(go: bool) -> string
+        var h = Checked(1)
+        one = Some(fresh("ol" + "d"))
+        val p = Opts(one, go match
+            true ->
+                h.n = 3
+                1
+            false -> 0)
+        p.o.unwrap().name
+
+    c_scope_part(go: bool) -> string
+        val p = Pair(items[0], go match
+            true ->
+                val c = cutter()
+                c.n
+            false -> 0)
+        p.a.name
+
+    c_moved_part(go: bool) -> string
+        val cur = cutter()
+        val p = Opts(one, 1 match
+            _ ->
+                val c = cur
+                c.n)
+        p.o.unwrap().name
+
+    c_matched_part(go: bool) -> string
+        val o: Option[&Item] = Some(items[0])
+        items.clear()
+        val p = Opts(o, o match
+            Some(i) -> 1
+            None -> 0)
+        p.o.unwrap().name
+
+    c_loop_pointer(go: bool) -> string
+        var v = list_of(items[0])
+        items.clear()
+        val p = &v
+        val none: []&Item = list_of(fresh("new"))
+        for x in *p
+            v = none
+            return x.name
+        "no"
+
+    c_loop_pointer_field(go: bool) -> string
+        var h = Holder(list_of(items[0]))
+        items.clear()
+        val p = &h
+        val none: []&Item = list_of(fresh("new"))
+        for x in p.xs
+            h.xs = none
+            return x.name
+        "no"
+
+    c_loop_pointer_whole(go: bool) -> string
+        var h = Holder(list_of(items[0]))
+        items.clear()
+        val p = &h.xs
+        val none = Holder(list_of(fresh("new")))
+        for x in *p
+            h = none
+            return x.name
+        "no"
+
+    c_loop_ref(go: bool) -> string
+        var v = list_of(items[0])
+        items.clear()
+        ref r = v
+        val none: []&Item = list_of(fresh("new"))
+        for x in r
+            v = none
+            return x.name
+        "no"
+
+    c_loop_buf_pointer(go: bool) -> string
+        var b: Buf[&Item] = buf()
+        b.push(items[0])
+        items.clear()
+        val p = &b
+        val none: Buf[&Item] = buf()
+        for x in *p
+            b = none
+            return x.name
+        "no"
+
+    run(i: int) -> string = i match
+        1 -> c_view_part(true)
+        2 -> c_view_arg(true)
+        3 -> c_view_param(true)
+        4 -> c_view_copy(true)
+        5 -> c_multi_part(true)
+        6 -> c_multi_arg(true)
+        7 -> c_store_part(true)
+        8 -> c_invariant_part(true)
+        9 -> c_scope_part(true)
+        10 -> c_moved_part(true)
+        11 -> c_matched_part(true)
+        12 -> c_loop_pointer(true)
+        13 -> c_loop_pointer_field(true)
+        14 -> c_loop_pointer_whole(true)
+        15 -> c_loop_ref(true)
+        16 -> c_loop_buf_pointer(true)
+        _ -> "none"
+
+    main()
+        var bad = 0
+
+        for i in 1..16
+            val o = "ol" + "d"
+
+            items.clear()
+            items.push(fresh(o))
+            one = Some(fresh(o))
+
+            val got = run(i)
+
+            if got != "old!"
+                println(s"$i reads $got")
+                bad += 1
+
+        one = None
+        items = buf()
+        println(s"wrong: $bad")
+    """
+
+@test("a value is held across a write through a view, a pointer, a ref or a block's statement")
+cvr_a_write_no_name_says() = cvr_reads(cvr_other_spellings())
