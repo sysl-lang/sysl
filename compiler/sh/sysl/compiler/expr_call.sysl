@@ -3751,9 +3751,8 @@ argument_values(args: Buf[Expr]) -> Buf[Expr]
     out
 end argument_values
 
-// For each declaration, the type of the parameter each argument fills, argument by argument, and
-// after them the types of the parameters the call left to their defaults. An argument of the variadic
-// tail fills none, and is `Unknown`.
+// For each declaration, the type of the parameter each argument fills, argument by argument. An
+// argument of the variadic tail fills none, and is `Unknown`.
 private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]],
                      args: Buf[Expr]) -> Buf[Buf[Type]]
     var out: Buf[Buf[Type]] = buf()
@@ -3762,25 +3761,15 @@ private types_beside(cx: &Analyzer, fitting: Buf[string], fitted: Buf[Buf[Type]]
         val f = cx.an.tables.funcs.get(fitting[k]).unwrap()
         val params = written_params(f.decl)
         val types = written_types(cx, f, params, fitted[k])
-        var filled: Buf[bool] = buf()
         var row: Buf[Type] = buf()
-
-        for _ in params do filled.push(false)
 
         for i in 0..<args.len()
             val at = *args[i].kind match
                 NamedArg(name, _) -> param_named(params, name)
                 _ -> i
 
-            if at < types.len()
-                filled[at] = true
-                row.push(types[at])
-            else
-                row.push(Unknown)
+            row.push(if at < types.len() then types[at] else Unknown)
         end for
-
-        for j in 0..<types.len()
-            if !filled[j] then row.push(types[j])
 
         out.push(row)
     end for
@@ -3845,7 +3834,7 @@ end narrowed
 
 // The tie-breaks over candidates described rather than named, answering the indices that survive:
 // `declared` is each candidate's parameter count, `generic` whether it was solved for its
-// parameters, `fitted` the types it took the call at, and `natural` each argument's own type. It is
+// parameters, `taken` the types it took the call at, and `natural` each argument's own type. It is
 // the whole of the rule, so a member answered by several implementations of one trait
 // (`member_call.sysl`'s `chosen_member`) is decided by it too.
 //
@@ -3856,12 +3845,31 @@ end narrowed
 // **An untyped constant is the literal it stands for at every step** (`literal_shape`): the steps
 // below read the arguments' shapes, never their values, and they read `K` as `3120` and `K * 2` as
 // `3120 * 2` where `const K = 3120`.
-narrowed_at(cx: &Analyzer, declared: Buf[usize], generic: Buf[bool], fitted: Buf[Buf[Type]],
+//
+// **A parameter the call left to its default is weighed nowhere**: no argument stands at it, so `f(b)`
+// over `f(x: int, k: int = 0)` and `f(x: long, k: int = 0)` is decided by `x` alone.
+narrowed_at(cx: &Analyzer, declared: Buf[usize], generic: Buf[bool], taken: Buf[Buf[Type]],
             written_args: Buf[Expr], natural: Buf[Option[Type]]) -> Buf[usize]
     var args: Buf[Expr] = buf()
 
     for e in written_args
         args.push(literal_shape(cx, e))
+
+    var fitted: Buf[Buf[Type]] = buf()
+
+    for params in taken
+        if params.len() <= args.len()
+            fitted.push(params)
+            continue
+        end if
+
+        var given: Buf[Type] = buf()
+
+        for j in 0..<args.len()
+            given.push(params[j])
+
+        fitted.push(given)
+    end for
 
     var written: Buf[usize] = buf()
 

@@ -2874,6 +2874,9 @@ int
 i64
 ```
 
+A parameter the call leaves to its default takes no part: over `f(x: int, k: int = 0)` and
+`f(x: long, k: int = 0)`, `f(n)` at an `int` `n` is the first.
+
 What is deliberately absent is any ranking *between* conversions. Two candidates each reached by a
 different one are ambiguous, and saying so beats a ladder of precedences nobody could predict from
 the source.
