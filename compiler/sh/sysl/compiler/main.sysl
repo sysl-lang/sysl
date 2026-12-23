@@ -62,6 +62,7 @@ run_cli_reported(args: []const string, say: string -> unit, note: string -> unit
     sweep_c_objects()
     sweep_roots()
     sweep_std_artifacts()
+    release_archives()
     close_explain_sink()
     code
 end run_cli_reported
@@ -1928,16 +1929,18 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
     // `--explain-escapes` or `--explain-borrows` compiles again, as `run` does.
     val replay = !explaining() && stashed.is_none()
 
+    //
+    // It is held for the run (`hold_program`), and one that has gone by then is a miss.
     if replay
-        cached_test_build(keys.0) match
-            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep,
+        held_test_build(keys.0) match
+            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, hit.2, run, note, report, within, keep,
                                           shard)
             None -> ()
     end if
 
     if replay && narrowing
-        cached_test_build(keys.1) match
-            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, false, run, note, report, within, keep,
+        held_test_build(keys.1) match
+            Some(hit) -> return tests_run(file, hit.0, hit.1, opts, seconds, hit.2, run, note, report, within, keep,
                                           shard)
             None -> ()
 
@@ -2007,18 +2010,36 @@ private test_suite(file: string, named: Option[string], cc: Option[string], give
             None -> ()
     end if
 
-    val made = build_test_binary_cached(file, build, cc, level, key) match
-        Err(refusal) ->
-            note(refused(refusal.message))
-            return Failed
-        Ok(built) -> built
+    for _ in 0..<CacheAttempts
+        val made = build_test_binary_cached(file, build, cc, level, key) match
+            Err(refusal) ->
+                note(refused(refusal.message))
+                return Failed
+            Ok(built) -> built
 
-    // The list is written **after** the binary and read back before either is used, so a run that
-    // died between the two leaves a slot the next one rebuilds rather than one it half believes.
-    if made.1 then write_test_list_at(made.0, build.tests)
+        if !made.1
+            return tests_run(file, made.0, build.tests, opts, seconds, true, run, note, report, within, keep, shard)
 
-    tests_run(file, made.0, build.tests, opts, seconds, !made.1, run, note, report, within, keep, shard)
+        // The list is written **after** the binary and read back before either is used, so a run that
+        // died between the two leaves a slot the next one rebuilds rather than one it half believes.
+        write_test_list_at(made.0, build.tests)
+
+        // Held for the run, as a replayed one is; one removed before it could be is linked again.
+        hold_program(made.0) match
+            Some(exe) -> return tests_run(file, exe.0, build.tests, opts, seconds, exe.1, run, note, report, within,
+                                          keep, shard)
+            None -> ()
+
+    note(refused(s"the tests were linked $CacheAttempts times and each time removed from the run cache before " +
+        "they could be started — something is clearing the cache while this runs"))
+    Failed
 end test_suite
+
+// A cached suite held for a run: the binary to start, its tests, and whether the binary's directory is
+// the run's to remove (`hold_program`).
+private held_test_build(key: Option[string]) -> Option[(string, Buf[TTest], bool)] = cached_test_build(key) match
+    None -> None
+    Some(hit) -> hold_program(hit.0).map((exe) -> (exe.0, hit.1, exe.1))
 
 // One run-cache key standing for both of `test_project`'s, where there is no narrowed build.
 private twice(key: Option[string]) -> (Option[string], Option[string]) = (key, key)
@@ -2102,7 +2123,9 @@ private tests_run(file: string, exe: string, all: Buf[TTest], opts: TestOptions,
 
     if shard.is_none()
         nothing_to_run(file, all, run.files, opts.filters, within, note) match
-            Some(code) -> return code
+            Some(code) ->
+                if discard && exe != "" then discard_test_binary(exe)
+                return code
             None -> ()
     end if
 

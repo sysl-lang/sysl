@@ -1,0 +1,323 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.env.get as env_var
+import sysl.fs.{copy_file, entries, exists, is_file, make_dir_all, make_temp_dir, read_text, remove_dir_all, remove_file, write_text}
+import sysl.process.{capture, Var}
+import sysl.text.Search
+
+// **A build goes on where the cache is cleared under it** (`held_files.sysl`). Every case removes what a
+// build is about to use at one named moment: under the link, by a `--cc` script that clears the cache
+// and then runs clang; between finding a kept program and starting it, by the hook called there; or
+// during a suite, by one of its own tests. Each case has a cache of its own.
+
+private hcf_ready() -> bool = std_root().is_ok() && clang_available()
+
+private hcf_dir() -> string = absolute_path(make_temp_dir("sysl-hcf").unwrap())
+
+private hcf_put(dir: string, rel: string, text: string)
+    val at = s"$dir/$rel"
+
+    make_dir_all(parent_of(at).unwrap()).unwrap()
+    write_text(at, text).unwrap()
+end hcf_put
+
+// A C compiler that removes `gone` the first time it is asked to link, before clang runs.
+private hcf_cc(dir: string, gone: string) -> string
+    val file = s"$dir/cc"
+
+    write_text(file, s"#!/bin/sh\ncase \"$$*\" in *-Wl,-t*) if [ ! -e $dir/cleared ]; then : > $dir/cleared; " +
+                     s"rm -rf $gone; fi ;; esac\nexec clang \"$$@\"\n").unwrap()
+    assert(capture("chmod", ["+x", file]).unwrap().status.ok(), "chmod failed")
+    file
+end hcf_cc
+
+private hcf_begin() -> string
+    val dir = hcf_dir()
+
+    use_run_cache_dir(Some(s"$dir/cache"))
+    use_c_object_cache_dir(Some(s"$dir/cache"))
+    use_root_cache_dir(Some(s"$dir/cache"))
+    clear_run_cache_counts()
+    clear_root_artifact_counts()
+    dir
+end hcf_begin
+
+private hcf_end(dir: string)
+    set_program_hook(None)
+    set_std_search(None)
+    use_run_cache_dir(None)
+    use_c_object_cache_dir(None)
+    use_root_cache_dir(None)
+    reset_search_paths()
+    remove_dir_all(dir).unwrap_or(())
+end hcf_end
+
+// The standard module's artifact at a place of this case's own, in its cache.
+private hcf_own_std(dir: string) -> string
+    val at = s"$dir/cache/sysl/own/std.syslib"
+    val real = std_artifact(host_target()).unwrap().archive
+
+    make_dir_all(parent_of(at).unwrap()).unwrap()
+    copy_file(real, at).unwrap()
+    set_std_search(Some(at))
+    at
+end hcf_own_std
+
+private hcf_cli(args: []const string) -> (int, string)
+    var said = ""
+    val sink = &said
+    val code = run_cli(args, piece -> *sink = *sink + piece + "\n")
+
+    (code, said)
+end hcf_cli
+
+// --- under the link ---------------------------------------------------------------------------------
+
+@test("hcf: a standard module removed from the cache as the link starts is linked all the same")
+hcf_std_removed_under_link()
+    if !hcf_ready() then return
+
+    val dir = hcf_begin()
+    val std = hcf_own_std(dir)
+    val cc = hcf_cc(dir, std)
+
+    hcf_put(dir, "a.sysl", "println(\"held\")\n")
+
+    val made = hcf_cli(["sysl", "build", s"$dir/a.sysl", "-o", s"$dir/a", "--cc", cc])
+
+    assert_eq(made.0, 0, made.1)
+    assert(exists(s"$dir/cleared"), "the link was not seen")
+    assert(!is_file(std), "the artifact is still there")
+    assert_eq(capture(s"$dir/a").unwrap().text, "held\n")
+
+    // Nothing is held once the command is answered.
+    assert_eq(held_archive(std), std)
+    hcf_end(dir)
+end hcf_std_removed_under_link
+
+@test("hcf: a standard module removed between the compile and the link is built again")
+hcf_std_removed_before_link()
+    if !hcf_ready() then return
+
+    val dir = hcf_begin()
+    val std = hcf_own_std(dir)
+    val first = std_artifact(host_target()).unwrap()
+
+    remove_dir_all(parent_of(std).unwrap()).unwrap()
+
+    val again = std_for_link(host_target(), DefaultOptimization, false).unwrap().unwrap()
+
+    assert_eq(again.archive, std)
+    assert(is_file(std), "it was not built again")
+    assert_eq(again.precompiled.len(), first.precompiled.len())
+
+    // Held, so removing it once more takes nothing from the link.
+    remove_file(std).unwrap()
+    assert(held_archive(std) != std && is_file(held_archive(std)), "it is not held")
+
+    val at = held_archive(std)
+
+    release_archives()
+    assert(!exists(at), "it is held for ever")
+    hcf_end(dir)
+end hcf_std_removed_before_link
+
+@test("hcf: the whole cache removed as the link starts -- standard module, --lib root, objects, the program's place")
+hcf_everything_removed_under_link()
+    if !hcf_ready() then return
+
+    // The root's half made by this build, and found by it.
+    for warm in [false, true]
+        val dir = hcf_begin()
+
+        _ = hcf_own_std(dir)
+        hcf_put(dir, "app/sysl.hocon", "package { name = \"app\", version = \"0.1.0\" }\n")
+        hcf_put(dir, "app/main.sysl", "import cm\n\nexit(cm.value())\n")
+        hcf_put(dir, "app/more.c", "int hcf_more(void) { return 1; }\n")
+        hcf_put(dir, "lib/cm/cm.sysl", "module cm\n\nvalue() -> int = 4\n")
+
+        val cc = hcf_cc(dir, s"$dir/cache")
+        val line: []const string = ["sysl", "run", s"$dir/app", "--cc", cc, "--lib", s"$dir/lib"]
+
+        if warm
+            // A build that clears nothing, and then another program over the same root.
+            hcf_put(dir, "cleared", "")
+            assert_eq(hcf_cli(line).0, 4)
+            remove_file(s"$dir/cleared").unwrap()
+            hcf_put(dir, "app/main.sysl", "import cm\n\nexit(cm.value() + 1)\n")
+            clear_root_artifact_counts()
+        end if
+
+        val want = if warm then 5 else 4
+        val said = hcf_cli(line)
+
+        assert_eq(said.0, want, said.1)
+        assert(exists(s"$dir/cleared"), "the link was not seen")
+        assert_eq(root_artifact_counts(), if warm then (1, 0, 0) else (0, 1, 0))
+
+        // What the second link left is a whole entry.
+        clear_run_cache_counts()
+        assert_eq(hcf_cli(line).0, want)
+        assert_eq(run_cache_counts().0, 1)
+        hcf_end(dir)
+end hcf_everything_removed_under_link
+
+@test("hcf: a link that fails for a reason of its own is made once and says so")
+hcf_real_failure_is_not_repeated()
+    if !hcf_ready() then return
+
+    val dir = hcf_begin()
+
+    write_text(s"$dir/cc", s"#!/bin/sh\ncase \"$$*\" in *-Wl,-t*) echo link >> $dir/links; echo no such luck >&2; " +
+                           "exit 1 ;; esac\nexec clang \"$@\"\n").unwrap()
+    assert(capture("chmod", ["+x", s"$dir/cc"]).unwrap().status.ok(), "chmod failed")
+    hcf_put(dir, "a.sysl", "println(\"never\")\n")
+
+    val said = hcf_cli(["sysl", "run", s"$dir/a.sysl", "--cc", s"$dir/cc"])
+
+    assert(said.0 != 0 && said.1.contains("no such luck"), said.1)
+    assert_eq(read_text(s"$dir/links").unwrap(), "link\n")
+
+    // Nor does it leave anything beside the slot.
+    for name in entries(s"$dir/cache/sysl/run").unwrap()
+        assert(!name.contains(".linking"), name)
+
+    hcf_end(dir)
+end hcf_real_failure_is_not_repeated
+
+// --- a kept program ---------------------------------------------------------------------------------
+
+@test("hcf: a program 'sysl run' found or just made is built again where it goes before it is started")
+hcf_program_removed_before_start()
+    if !hcf_ready() then return
+
+    val dir = hcf_begin()
+
+    hcf_put(dir, "a.sysl", "exit(7)\n")
+
+    val line: []const string = ["sysl", "run", s"$dir/a.sysl"]
+    var starts = 0
+    val seen = &starts
+
+    // Just made, then found: the first start of each command finds nothing to start.
+    for kept in [false, true]
+        starts = 0
+        clear_run_cache_counts()
+        set_program_hook(Some((exe) ->
+            *seen += 1
+            if *seen == 1 then remove_file(exe).unwrap()))
+
+        val said = hcf_cli(line)
+
+        assert_eq(said.0, 7, said.1)
+        assert_eq(starts, 2)
+        assert_eq(run_cache_counts().0, if kept then 1 else 0)
+
+    // And one that goes every time is an error that says what is happening, not a loop.
+    set_program_hook(Some((exe) -> remove_file(exe).unwrap()))
+
+    val said = hcf_cli(line)
+
+    assert(said.0 != 7 && said.1.contains("something is clearing the cache"), said.1)
+    hcf_end(dir)
+end hcf_program_removed_before_start
+
+@test("hcf: a suite whose binary goes from the cache before its first test, or while it runs, runs to its end")
+hcf_suite_removed()
+    if !hcf_ready() then return
+
+    val dir = hcf_begin()
+    val runs = s"$dir/cache/sysl/run"
+
+    hcf_put(dir, "p/sysl.hocon", "package { name = \"p\", version = \"0.1.0\" }\n")
+    hcf_put(dir, "p/p/p.sysl", "module p\n\nimport sysl.fs.{exists, remove_dir_all}\n\n@test(\"a clears\")\na()\n" +
+        s"    if exists(\"$dir/go\") then remove_dir_all(\"$runs\").unwrap()\n\n@test(\"b\")\nb() = assert(true)\n\n" +
+        s"@test(\"c\")\nc() = assert(!exists(\"$dir/go\") || !exists(\"$runs\"))\n")
+
+    val line: []const string = ["sysl", "test", s"$dir/p", "--jobs", "1"]
+
+    // Made and removed before it is held, then found and removed before it is held.
+    for _ in 0..<2
+        var held = 0
+        val seen = &held
+
+        set_program_hook(Some((exe) ->
+            *seen += 1
+            if *seen == 1 then remove_file(exe).unwrap()))
+
+        val said = hcf_cli(line)
+
+        assert_eq(said.0, 0, said.1)
+        assert_eq(held, 2)
+
+    set_program_hook(None)
+
+    // Replayed, and the whole directory removed by the first test of three.
+    clear_run_cache_counts()
+    hcf_put(dir, "go", "")
+
+    val replayed = hcf_cli(line)
+
+    assert_eq(replayed.0, 0, replayed.1)
+    assert_eq(run_cache_counts().0, 1)
+    assert(!exists(runs), "nothing was removed")
+
+    // And the same of a binary this run made.
+    val made = hcf_cli(line)
+
+    assert_eq(made.0, 0, made.1)
+    assert_eq(run_cache_counts().0, 1)
+    hcf_end(dir)
+end hcf_suite_removed
+
+// --- two processes ----------------------------------------------------------------------------------
+
+@test("hcf: 'sysl test' in its two children, the whole cache removed as the link starts", timeout: 600)
+hcf_test_children()
+    val sysl = env_var("SYSL").unwrap_or("")
+
+    if !hcf_ready() || sysl == "" then return
+
+    val dir = hcf_dir()
+
+    hcf_put(dir, "p/sysl.hocon", "package { name = \"p\", version = \"0.1.0\" }\n")
+    hcf_put(dir, "p/p/p.sysl", "module p\n\nimport cm\n\n@test(\"four\")\nfour() = assert_eq(cm.value(), 4)\n")
+    hcf_put(dir, "lib/cm/cm.sysl", "module cm\n\nvalue() -> int = 4\n")
+
+    // The cache is under HOME on MacOS and where XDG_CACHE_HOME says elsewhere (`cache_directory`).
+    val caches = s"$dir/Library/Caches"
+    val cc = hcf_cc(dir, caches)
+    val said = capture(sysl, ["test", s"$dir/p", "--cc", cc, "--lib", s"$dir/lib"],
+                       env = [Var("HOME", dir), Var("XDG_CACHE_HOME", caches)], stderr = true).unwrap()
+
+    assert(said.status.ok(), said.text + said.err.unwrap_or(""))
+    assert(exists(s"$dir/cleared"), "the link was not seen")
+    remove_dir_all(dir).unwrap_or(())
+end hcf_test_children
+
+@test("hcf: a second name never writes over a file already under it, which may be the cache's own")
+hcf_name_already_taken()
+    val dir = hcf_dir()
+
+    hcf_put(dir, "std.syslib", "whole")
+
+    val first = archive_beside(s"$dir/std.syslib", s"$dir/plan", 0)
+    val second = archive_beside(s"$dir/std.syslib", s"$dir/plan", 0)
+
+    assert(first != s"$dir/std.syslib", "no second name was made")
+    assert_eq(second, s"$dir/std.syslib")
+    assert_eq(read_text(first).unwrap(), "whole")
+    assert_eq(read_text(second).unwrap(), "whole")
+
+    // Two stashes in one directory, as a suite's shards write, are two names.
+    assert(archive_beside(s"$dir/std.syslib", s"$dir/other", 0) != first, "one name for two stashes")
+
+    // One that is not there is named as it was, for the link to say.
+    assert_eq(archive_beside(s"$dir/none", s"$dir/plan", 1), s"$dir/none")
+    assert(!hold_archive(s"$dir/none"), "a file that is not there was held")
+    assert(hold_program(s"$dir/none").is_none(), "a program that is not there was held")
+    release_archives()
+    remove_dir_all(dir).unwrap_or(())
+end hcf_name_already_taken
