@@ -148,7 +148,7 @@ run_selected(exe: string, tests: Buf[TTest], opts: TestOptions, filtered: usize,
     loop
         // Held to what the memory budget fits as well (`mem_gate.sysl`), learned as tests end.
         // Each test started is handed its share, which its own compiles are held to in turn.
-        val room = mem_room(Tests, most)
+        val room = mem_room(Tests, most, run.held().view())
 
         run.share = mem_share(Tests, most)
         run.start_up_to(room)
@@ -310,17 +310,17 @@ private struct Schedule
     // test costs. A process past its limit is waited for outright, which is what stops it
     // (`Child.wait`).
     //
-    // Under a memory budget each process's resident set is sampled every tenth sweep -- the first
-    // sweep included -- and its peak teaches the estimate the next start is admitted by
-    // (`mem_gate.sysl`). Without one nothing is sampled.
+    // Under a memory budget what each process and everything it started hold is added up from time to
+    // time (`mem_sampling`), and the most of it teaches the estimate the next start is admitted by
+    // (`mem_gate.sysl`), as does the kernel's own peak for one that ended. Without a budget nothing
+    // is sampled.
     land_any(*self)
         val gated = mem_gated()
-        var sweeps: usize = 0
 
         loop
             var still: Buf[Flight] = buf()
             var landed: Buf[(Flight, BoundedRun)] = buf()
-            val sampling = gated && sweeps % 10 == 0
+            val sampling = mem_sampling()
 
             for item in self.flights
                 var f = item
@@ -328,16 +328,22 @@ private struct Schedule
                 f.child match
                     None -> landed.push((f, BoundedRun(NotStarted, "", false)))
                     Some(child) ->
-                        if sampling then f.peak = mem_sampled(child.pid(), f.peak)
+                        if sampling then f.peak = mem_tree_sampled(child.pid(), f.peak)
 
                         val over = f.limit > 0 &&
                             whole_millis(monotonic() - f.began) >= long(f.limit) * 1000
-                        val answer = if over then child.wait().map((o) -> Some(o)) else child.try_wait()
+                        val answer = if over then child.wait_usage().map((o) -> Some(o))
+                                     else child.try_wait_usage()
 
                         answer match
                             Ok(None) -> still.push(f)
-                            Ok(Some(o)) -> landed.push((f, bounded(child, Ok(o))))
+                            Ok(Some(o)) ->
+                                if o.1.peak_resident > f.peak then f.peak = o.1.peak_resident
+
+                                landed.push((f, bounded(child, Ok(o.0))))
                             Err(e) -> landed.push((f, bounded(child, Err(e))))
+
+            if sampling then mem_sampling_done()
 
             self.flights = still
 
@@ -348,9 +354,20 @@ private struct Schedule
 
             if !landed.is_empty() then return
 
-            sweeps += 1
             sleep(millis(1))
     end land_any
+
+    // The peak so far of each process out, for the gate to weigh the next one against; empty without a
+    // memory budget.
+    held(self) -> Buf[u64]
+        var out: Buf[u64] = buf()
+
+        if mem_gated()
+            for f in self.flights
+                out.push(f.peak)
+
+        out
+    end held
 
     // What one process that has ended came to, written into its slot and its lane.
     private take(*self, f: Flight, ran: BoundedRun)
@@ -512,7 +529,8 @@ private struct Flight
     // A test running with nothing beside it.
     alone: bool
 
-    // The most its process has been seen to hold, sampled only under a memory budget (`mem_gate.sysl`).
+    // The most its process and everything it started have been seen to hold together, sampled only
+    // under a memory budget (`mem_gate.sysl`).
     peak: u64
 end Flight
 

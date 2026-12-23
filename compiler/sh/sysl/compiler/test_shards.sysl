@@ -424,8 +424,10 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
     var linking: Buf[bool] = buf()
     var codes: Buf[int] = buf()
     var done: Buf[bool] = buf()
+    var peaks: Buf[u64] = buf()
 
     for _ in 0..<count
+        peaks.push(0)
         children.push(None)
         linking.push(false)
         codes.push(Fine)
@@ -437,7 +439,26 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
 
     loop
         // Held to what the memory budget fits as well, at a shard's learned peak (`mem_gate.sysl`).
-        val room = mem_room(Shards, at_once)
+        // Each child's process tree is added up, its clangs beside it, and one still out is weighed at the
+        // most that has come to.
+        val sampling = mem_sampling()
+        var out_now: Buf[u64] = buf()
+
+        if mem_gated()
+            for k in 0..<next
+                if done[k] then continue
+
+                children[k] match
+                    Some(c) -> if sampling then peaks[k] = mem_tree_sampled(c.pid(), peaks[k])
+                    None -> ()
+
+                out_now.push(peaks[k])
+            end for
+
+            if sampling then mem_sampling_done()
+        end if
+
+        val room = mem_room(Shards, at_once, out_now.view())
 
         if out >= room && next < count then mem_held(Shards, room, at_once)
 
@@ -466,13 +487,15 @@ private shards_built(dir: string, file: string, count: usize, at_once: usize) ->
                 None -> continue
                 Some(c) -> c
 
-            // Reaped with what it cost, so a build child's peak -- `ru_maxrss`, its largest reaped
-            // descendant's where that held more -- teaches the gate. A link child takes the place its
-            // build child held, so the estimate stays the build's, the larger of the two.
+            // Reaped with what it cost, so a build child's peak teaches the gate: its tree's as sampled, or
+            // `ru_maxrss` -- its own, or its largest reaped descendant's -- where that is more. A link
+            // child takes the place its build child held, so the estimate stays the build's, the larger
+            // of the two.
             val ended = child.try_wait_usage() match
                 Ok(None) -> continue
                 Ok(Some(done_with)) ->
-                    if !linking[k] then mem_observed(Shards, done_with.1.peak_resident)
+                    if done_with.1.peak_resident > peaks[k] then peaks[k] = done_with.1.peak_resident
+                    if !linking[k] then mem_observed(Shards, peaks[k])
 
                     shell_status(done_with.0)
                 Err(_) -> Failed

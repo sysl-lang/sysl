@@ -2,8 +2,10 @@ module sh.sysl.compiler
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.process.{capture, pid, resident_bytes}
+import sysl.fs.{make_temp_dir, read_text, remove_dir_all, set_permissions, write_text}
+import sysl.process.{capture, pid, resident_bytes, start}
 import sysl.text.{cstring, Search}
+import sysl.time.{millis, sleep}
 
 // **How many children a build or test run has out at once under a memory budget** (`mem_gate.sysl`).
 // Nothing here depends on the machine's memory or on timing: a case pins the budget and the estimate,
@@ -15,9 +17,10 @@ import sysl.text.{cstring, Search}
 // one child (under, equal, several, more than all); the processor cap against the budget; the estimate
 // before and after children end; what this process holds itself; the share each child is handed
 // (memory-held, processor-held, one child over the budget, none) and how a test child and a shard's
-// child see it; the size's spelling. Not crossed here: the test
-// runner's and the shard builder's pools, which ask the same `mem_room` the clangs' pool asks -- their
-// wiring is the gate suites' (`tests_trn_runner`, `tests_shd_test_shards`) to keep green.
+// child see it; the size's spelling; a child that holds its memory itself against one whose own child
+// holds it, which the test runner's pool is run over; small children ending before large ones. Not
+// crossed here: the shard builder's pool, which asks the same `mem_room` -- its wiring is the gate
+// suite's (`tests_shd_test_shards`) to keep green.
 
 private extern "setenv" mmg_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
 private extern "unsetenv" mmg_c_unsetenv(name: *u8) -> int
@@ -183,7 +186,7 @@ end mmg_held_said_once
 
 @test("mmg: room is the processor cap held to the budget over one child, and never under one")
 mmg_room_arithmetic()
-    val g = MemGate(1024, 0, 0, false)
+    val g = MemGate(1024, 1)
 
     assert_eq(g.room(8, 0, 1024), 8)
     assert_eq(g.room(8, 1024, 1024), 1)
@@ -197,7 +200,7 @@ end mmg_room_arithmetic
 
 @test("mmg: what this process holds comes out of the budget before the children are fitted to it")
 mmg_room_less_held()
-    val g = MemGate(1024, 0, 0, false)
+    val g = MemGate(1024, 1)
 
     assert_eq(g.room(8, 4096, 1024, 0), 4)
     assert_eq(g.room(8, 4096, 1024, 2048), 2)
@@ -232,9 +235,9 @@ mmg_room_takes_own_resident()
     assert_eq(room_left, 8)
 end mmg_room_takes_own_resident
 
-@test("mmg: the estimate is the seed until a peak is seen, then the mean of the peaks; a zero teaches nothing")
+@test("mmg: the estimate is the seed until a peak is seen, then the mean and spread of the peaks; a zero teaches nothing")
 mmg_estimate_mean()
-    var g = MemGate(3000, 0, 0, false)
+    var g = MemGate(3000, 1)
 
     assert_eq(g.estimate(), 3000)
 
@@ -250,13 +253,201 @@ mmg_estimate_mean()
     assert_eq(g.seen, 1)
 
     g.observe(2000)
-    assert_eq(g.estimate(), 1500)
+    assert_eq(g.mean, 1500)
+    assert_eq(g.spread, 500)
+    assert_eq(g.estimate(), 2000)
     assert_eq(g.seen, 2)
 end mmg_estimate_mean
 
+@test("mmg: a few small tests to end first do not bring the estimate down to their size")
+mmg_small_tests_first()
+    var g = MemGate(TestSeedBytes, TestSettle)
+
+    for _ in 0..<4
+        g.observe(1048576)
+
+    assert_eq(g.estimate(), TestSeedBytes / 2)
+
+    for _ in 0..<4
+        g.observe(1048576)
+
+    assert_eq(g.estimate(), 1048576)
+end mmg_small_tests_first
+
+@test("mmg: a peak above what is left of the seed is the estimate at once")
+mmg_peak_over_the_seed()
+    var g = MemGate(TestSeedBytes, TestSettle)
+
+    g.observe(3 * TestSeedBytes)
+    assert_eq(g.estimate(), 3 * TestSeedBytes)
+
+@test("mmg: a large child among small ones lifts the estimate well over the mean, and it stays lifted")
+mmg_spread_is_remembered()
+    var g = MemGate(1000, 1)
+
+    for _ in 0..<20
+        g.observe(1000)
+
+    assert_eq(g.estimate(), 1000)
+
+    g.observe(9000)
+    assert_eq(g.mean, 2000)
+    assert_eq(g.spread, 1000)
+
+    for _ in 0..<8
+        g.observe(1000)
+
+    assert(g.mean < 1400, s"the mean stayed at ${g.mean}")
+    assert(g.estimate() > 1900, s"the estimate fell back to ${g.estimate()}")
+    assert(g.estimate() < 3000, s"the estimate rose to ${g.estimate()}")
+end mmg_spread_is_remembered
+
+@test("mmg: the estimate follows a run whose tests grow, and one whose tests shrink")
+mmg_estimate_follows()
+    var g = MemGate(1000, 1)
+
+    for _ in 0..<200
+        g.observe(1000)
+
+    for _ in 0..<40
+        g.observe(8000)
+
+    assert(g.estimate() > 7800, s"after growth the estimate is ${g.estimate()}")
+
+    for _ in 0..<200
+        g.observe(1000)
+
+    assert(g.estimate() < 1200, s"after shrinking the estimate is ${g.estimate()}")
+end mmg_estimate_follows
+
+@test("mmg: a child out is charged the most it has held, or the estimate where that is more")
+mmg_room_charges_children_out()
+    val g = MemGate(100, 1)
+
+    // Nothing out: the budget over the estimate.
+    assert_eq(g.room(18, 1000, 100), 10)
+    // Out and still small: charged as any child is, so the room does not move.
+    assert_eq(g.room(18, 1000, 100, 0, [0, 5, 100]), 10)
+    // One holds 600: it and four more, not ten.
+    assert_eq(g.room(18, 1000, 100, 0, [600]), 5)
+    // This process's own share comes out first.
+    assert_eq(g.room(18, 1000, 100, 200, [600]), 3)
+    // Past the budget: no more than are out, so nothing starts.
+    assert_eq(g.room(18, 1000, 100, 0, [600, 600]), 2)
+    // One child past the whole budget still counts as the one that runs.
+    assert_eq(g.room(18, 1000, 100, 0, [5000]), 1)
+    // The processors still cap it, and no budget still holds nothing.
+    assert_eq(g.room(3, 1000, 100, 0, [100]), 3)
+    assert_eq(g.room(18, 0, 100, 0, [5000]), 18)
+end mmg_room_charges_children_out
+
+// -- a child's process tree --------------------------------------------------------------------------
+
+// A shell that starts a process holding 50 MB for `seconds` and waits for it, holding next to
+// nothing itself -- what a test that starts a clang looks like from outside.
+private mmg_hungry(seconds: string) -> string =
+    s"perl -e 'my $$x = \"a\" x 50000000; select(undef, undef, undef, $seconds)' & wait"
+
+@test("mmg: a child's tree counts what its own child holds, which its resident set does not")
+mmg_tree_counts_a_grandchild()
+    val child = start("sh", ["-c", mmg_hungry("3")]).unwrap()
+    var peak: u64 = 0
+    var own: u64 = 0
+
+    for _ in 0..<250
+        peak = mem_tree_sampled(child.pid(), peak)
+        own = mem_sampled(child.pid(), own)
+
+        if peak >= 50000000 then break
+
+        sleep(millis(10))
+
+    val after = mem_tree_sampled(child.pid(), 1099511627776)
+
+    child.wait().unwrap()
+    assert(peak >= 50000000, s"the tree was seen to hold $peak")
+    assert(own < 25000000, s"the shell itself was seen to hold $own")
+    assert_eq(after, 1099511627776)
+    assert_eq(mem_tree_bytes(child.pid()), 0)
+end mmg_tree_counts_a_grandchild
+
+@test("mmg: a run's tests are held to the budget by what the processes they start hold")
+mmg_run_counts_grandchildren()
+    val dir = make_temp_dir("sysl-mmg").unwrap()
+    val exe = s"$dir/suite"
+
+    // The suite's binary: four tests that hold nothing, then six that each start a process holding 50 MB,
+    // writing down when each begins and ends.
+    write_text(exe, s"#!/bin/sh\ncase \"$$1\" in\ntiny*) exit 0;;\nesac\necho + >> $dir/log\n" +
+                    s"${mmg_hungry("0.4")}\necho - >> $dir/log\n").unwrap()
+    set_permissions(exe, 0o755).unwrap()
+
+    var tests: Buf[TTest] = buf()
+
+    for i in 0..<10
+        val name = if i < 4 then s"tiny$i" else s"hungry$i"
+
+        tests.push(TTest(name, name, false, None, "m.sysl", int(i) + 1, no_hooks(), None, None))
+
+    reset_mem_gate()
+    force_mem_budget(Some(209715200))
+
+    val ran = run_selected(exe, tests, TestOptions(buf(), false, false, 8, buf()), 0, piece -> ())
+    val estimate = mem_estimate(Tests)
+
+    force_mem_budget(None)
+
+    val log = read_text(s"$dir/log").unwrap()
+
+    remove_dir_all(dir).unwrap_or(())
+
+    var out = 0
+    var most = 0
+    var begun = 0
+
+    for c in log.bytes
+        if c == u8('+')
+            out += 1
+            begun += 1
+
+            if out > most then most = out
+        else if c == u8('-')
+            out -= 1
+        end if
+
+    for item in ran
+        assert(item.passed(), s"${item.test.display}: ${item.detail.unwrap_or("")}")
+
+    assert_eq(ran.len(), 10)
+    assert_eq(begun, 6)
+    assert(estimate >= 40000000, s"each test ended estimated at $estimate")
+    // 200 MiB fits three such tests and a fourth at the least the estimate may be.
+    assert(most <= 4, s"$most of them were out at once")
+end mmg_run_counts_grandchildren
+
+@test("mmg: adding up the children's trees waits its turn, and never happens without a budget")
+mmg_sampling_is_paced()
+    reset_mem_gate()
+    force_mem_budget(Some(0))
+    assert(!mem_sampling(), "sampled with no budget")
+
+    force_mem_budget(Some(1073741824))
+    assert(mem_sampling(), "the first is due at once")
+    sleep(millis(20))
+    mem_sampling_done()
+    // It took 20 ms or more, so the next is 400 ms or more away.
+    assert(!mem_sampling(), "the next came straight after")
+    sleep(millis(50))
+    assert(!mem_sampling(), "the next came after little more than the first took")
+    reset_mem_gate()
+    assert(mem_sampling(), "a command line starts afresh")
+    force_mem_budget(None)
+    reset_mem_gate()
+end mmg_sampling_is_paced
+
 @test("mmg: four shard builds near half the seed run two at once once the first has ended")
 mmg_few_children_leave_the_seed_behind()
-    var g = MemGate(ShardSeedBytes, 0, 0, false)
+    var g = MemGate(ShardSeedBytes, 1)
     val budget: u64 = 8589934592
 
     assert_eq(g.room(18, budget, g.estimate()), 1)
@@ -274,7 +465,7 @@ mmg_pools_apart()
     assert_eq(mem_seen(Clangs), 0)
     assert_eq(mem_seen(Shards), 0)
     assert_eq(mem_estimate(Clangs), ClangSeedBytes)
-    assert_eq(mem_estimate(Tests), 1048576)
+    assert_eq(mem_estimate(Tests), TestSeedBytes / 8 * 7)
     assert_eq(mem_estimate(Shards), ShardSeedBytes)
     reset_mem_gate()
     assert_eq(mem_seen(Tests), 0)
