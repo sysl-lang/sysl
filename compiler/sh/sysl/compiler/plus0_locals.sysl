@@ -333,6 +333,8 @@ plus0_locals(e: *Emit, f: TFunc, owned: Set[string], jumps: bool, rewritten: Set
 
         val extra = if alive[i] then extra_events(e, g, drops, c, aliases, params, tops) else (buf(), 0)
 
+        if alive[i] then late_events(e, g, drops, c, aliases, params, tops, extra.0)
+
         extras.push(extra.0)
         ends.push(if alive[i] then live_ranges(scoped[c.list].unwrap(), c, total, extra.1) else buf())
 
@@ -1184,6 +1186,52 @@ private extra_events(e: *Emit, g: &Gather, drops: &DropMemo, c: Cand, aliases: S
     pzl_events_made += sink.events.len()
     (sink.events, sink.uses.get(c.name).unwrap_or(0))
 end extra_events
+
+// **The events between the read of a part and the value it is part of**, added to a candidate's own:
+// `val (a, n) = (c.item, change(c))` reads `c.item`, then runs `change`, and only then is there a value
+// for the candidate to be. Its live stretch begins at that value (`live_ranges`), so what the later
+// parts do is judged here: one that cuts the chain leaves the candidate a value already let go of.
+private late_events(e: *Emit, g: &Gather, drops: &DropMemo, c: Cand, aliases: Set[string], params: Set[string],
+                    tops: Set[string], out: Buf[Event])
+    var late: Buf[TExpr] = buf()
+
+    for d in c.defs
+        d match
+            DValue(x) -> late_parts(x, &late)
+            DJump(x) -> late_parts(x, &late)
+            DPart(subject, _) -> late_parts(subject, &late)
+            DEntry(_) -> ()
+
+    if late.is_empty() then return
+
+    val sink = event_sink(drops)
+    val walk = event_walk(e, g, sink, aliases, params, tops)
+
+    for x in late
+        walk_texpr(x, walk)
+
+    pzl_events_made += sink.events.len()
+
+    for ev in sink.events
+        out.push(ev)
+end late_events
+
+// The parts of a value built on the spot that are worked out after a counted part of it and may change
+// something, at any depth `backing` follows.
+private late_parts(x: TExpr, out: *Buf[TExpr]) -> () = *x.kind match
+    TEnumNew(_, _, args) -> late_of(args, out)
+    TStructNew(_, args) -> late_of(args, out)
+    TField(r, _, _) -> late_parts(r, out)
+    TDeref(operand, _) -> late_parts(operand, out)
+    _ -> ()
+
+private late_of(args: Buf[TExpr], out: *Buf[TExpr])
+    var read = false
+
+    for item in args
+        if read && !changes_nothing(item) then out.push(item) else late_parts(item, out)
+        if contains_counted(texpr_type(item)) then read = true
+end late_of
 
 // How often the body reads each candidate.
 private loads_of(f: TFunc, g: &Gather, drops: &DropMemo) -> Map[string, usize]
