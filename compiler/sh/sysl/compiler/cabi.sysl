@@ -90,11 +90,132 @@ c_aggregate(l: TargetLayout, t: Type) -> bool = underlying(t) match
     Enum(d) -> !d.simple
     p -> erased(p) || c_erased_weak(p)
 
+// -- an integer with no C type but `_BitInt(N)` -------------------------------------------------------
+
+// **How an integer crosses where its LLVM type alone does not say what clang does.** An `iN` is C's
+// `_BitInt(N)` and a `uN` its `unsigned _BitInt(N)`, except the widths C has a type of its own for:
+// 8, 16, 32, 64, and 128 wherever C has `__int128`.
+private enum CIntForm
+    // System V names every integer in whole eightbytes: one past 32 bits, two past 64.
+    CiWords(count: int)
+
+    // Handed over as the address of storage, `byval` as `CpIndirect` has it, and returned through it.
+    CiStored(byval: bool)
+
+    // `__int128` on Windows x64, which goes by address and comes back in a vector register.
+    CiVector
+end CIntForm
+
+// The bits of a type that crosses as one integer, and whether it is signed.
+c_int_bits(t: Type) -> Option[(int, bool)] = underlying(t) match
+    Integer(bits, signed, _, _) -> Some((bits, signed))
+    Fixed(bits, _, signed) -> Some((bits, signed))
+    Enum(d) -> if d.simple then c_int_bits(d.underlying) else None
+    _ -> None
+
+// The form an integer crosses in, or nothing where it is named as itself -- with `c_extension`'s
+// widening, where the convention has one.
+private c_int_form(t: Type, target: Target) -> Option[CIntForm]
+    val bits = c_int_bits(t)?.0
+
+    target.cpu match
+        X86_64 ->
+            if target.os == Windows
+                if bits == 128 then return Some(CiVector)
+
+                return if bits > 64 then Some(CiStored(false)) else None
+            end if
+
+            if bits > 128 then Some(CiStored(true))
+            elif bits <= 32 || bits == 64 || bits == 128 then None
+            else Some(CiWords(if bits < 64 then 1 else 2))
+        Riscv64 -> if bits > 128 then Some(CiStored(false)) else None
+        Riscv32 -> if bits > 64 then Some(CiStored(false)) else None
+        Thumb -> if bits > 64 then Some(CiStored(true)) else None
+        _ -> None
+end c_int_form
+
+// Whether an integer crosses in more than one register or through storage, which only a thunk or a
+// foreign call can arrange: a variadic export, which has no thunk, takes none of them.
+c_int_spread(t: Type, target: Target) -> bool = c_int_form(t, target) match
+    Some(CiWords(count)) -> count > 1
+    Some(_) -> true
+    None -> false
+
+// The storage C gives a `_BitInt(N)` past 64 bits: whole eightbytes on an eight-byte boundary. It is
+// named as an integer only where LLVM gives that integer exactly those bytes, and as bytes otherwise,
+// which is how clang names it.
+private c_int_storage(bits: int, target: Target) -> LType
+    val size = round_up_int(bits, 64) / 8
+    val native = if target.cpu == Thumb || target.cpu == Riscv32 then 8 else 16
+
+    if size % native == 0 then LInt(size * 8) else LArr(size, LInt(8))
+end c_int_storage
+
+// The boundary of that storage, and of the `__int128` Windows passes by address.
+private const CIntAlign: int = 8
+
+// The widest `_BitInt` the target's clang accepts, or nothing where it accepts every width sysl has.
+// Only x86-64 and RISC-V have a published convention past 128 bits; clang refuses the type elsewhere.
+private c_bitint_limit(target: Target) -> Option[int] = target.cpu match
+    Aarch64 -> Some(128)
+    Thumb -> Some(128)
+    Wasm32 -> Some(128)
+    _ -> None
+
+// The first integer in what crosses by value -- itself, or in a struct, a tuple or an array -- that
+// is wider than any the target's C has a type for.
+c_too_wide(t: Type, target: Target) -> Option[Type]
+    val limit = c_bitint_limit(target)?
+
+    c_int_past(t, limit)
+end c_too_wide
+
+// Why such a type does not cross on `target`, as the tail of a refusal that has named what it is about:
+// "is i256, and C on ...". `wide` is `c_too_wide`'s answer for `t`.
+c_too_wide_reason(t: Type, wide: Type, target: Target) -> string
+    val held = if type_show(wide) == type_show(t) then "" else s", which holds ${type_show(wide)}"
+
+    s"${type_show(t)}$held, and C on '${target.name}' has no integer that wide — clang takes a '_BitInt' " +
+        s"of at most ${c_bitint_limit(target).unwrap()} bits there. Pass a pointer to it"
+end c_too_wide_reason
+
+private c_int_past(t: Type, limit: int) -> Option[Type]
+    c_int_bits(t) match
+        Some(n) -> return if n.0 > limit then Some(t) else None
+        None -> ()
+
+    underlying(t) match
+        Struct(d) ->
+            for item in d.stored()
+                val found = c_int_past(item.1, limit)
+
+                if found.is_some() then return found
+
+            None
+        Array(_, elem, _) -> c_int_past(*elem, limit)
+        Enum(d) ->
+            for v in d.variants
+                for item in v.stored()
+                    val found = c_int_past(item.1, limit)
+
+                    if found.is_some() then return found
+
+            None
+        _ -> None
+end c_int_past
+
 c_result(l: TargetLayout, t: Type, target: Target) -> CResult
     c_hollow(l, t, target) match
         Some(size) -> return c_windows(size) match
             CsRegisters(returned, _) -> CrCoerced(returned)
             _ -> CrSret(LArr(size, LInt(8)), 1)
+        None -> ()
+
+    c_int_form(t, target) match
+        Some(CiWords(count)) -> return CrCoerced(if count == 1 then LInt(64) else LStruct(c_eightbytes(count)))
+        Some(CiStored(_)) -> return CrSret(c_int_storage(c_int_bits(t).unwrap().0, target), CIntAlign)
+        Some(CiVector) -> return CrCoerced(LVec(2, LInt(64)))
         None -> ()
 
     if !c_aggregate(l, t) then return CrPlain
@@ -137,7 +258,7 @@ c_params(l: TargetLayout, ret_ty: Type, params: Buf[Type], target: Target) -> Bu
 
     for t in params
         if !c_crosses(l, t, target) then out.push(CpPlain)
-        elif sysv then out.push(c_sysv_param(l, t, c_param(l, t, target), &left))
+        elif sysv then out.push(c_sysv_param(l, t, c_param(l, t, target), target, &left))
         elif riscv then out.push(c_riscv_param(l, t, c_param(l, t, target), target, &left))
         else out.push(c_param(l, t, target))
 
@@ -150,7 +271,7 @@ private struct Registers
     floats: int
 
 // One parameter of a System V signature, `free` being how it is passed while registers last.
-private c_sysv_param(l: TargetLayout, t: Type, free: CParam, left: *Registers) -> CParam
+private c_sysv_param(l: TargetLayout, t: Type, free: CParam, target: Target, left: *Registers) -> CParam
     var ints = 0
     var floats = 0
 
@@ -169,6 +290,10 @@ private c_sysv_param(l: TargetLayout, t: Type, free: CParam, left: *Registers) -
             CpIndirect(_, _, _) -> ()
             _ -> return free
     end if
+
+    // A `_BitInt` of two eightbytes is kept whole as an aggregate of them is.
+    if c_int_spread(t, target)
+        return CpIndirect(c_int_storage(c_int_bits(t).unwrap().0, target), CIntAlign, true)
 
     // A scalar takes the stack without being told, and C's nullable pointer is one.
     if !c_aggregate(l, t) || option_of_nonnull_pointer(t) then return free
@@ -237,6 +362,19 @@ c_param(l: TargetLayout, t: Type, target: Target) -> CParam
             _ -> CpIndirect(LArr(size, LInt(8)), 1, false)
         None -> ()
 
+    c_int_form(t, target) match
+        Some(CiWords(count)) ->
+            var pieces: Buf[IrParam] = buf()
+
+            for piece in c_eightbytes(count)
+                pieces.push(ir_param(piece))
+
+            return CpCoerced(pieces)
+        Some(CiStored(byval)) ->
+            return CpIndirect(c_int_storage(c_int_bits(t).unwrap().0, target), CIntAlign, byval)
+        Some(CiVector) -> return CpIndirect(LInt(128), 16, false)
+        None -> ()
+
     if !c_aggregate(l, t) then return CpPlain
 
     // C's nullable `T *` crosses as the pointer, on a convention that passes a one-word struct in whole
@@ -255,6 +393,15 @@ c_param(l: TargetLayout, t: Type, target: Target) -> CParam
         CsRegisters(_, passed) -> CpCoerced(passed)
         CsSplit(passed) -> CpCoerced(passed)
 end c_param
+
+private c_eightbytes(count: int) -> Buf[LType]
+    var out: Buf[LType] = buf()
+
+    for _ in 0..<count
+        out.push(LInt(64))
+
+    out
+end c_eightbytes
 
 // Whether an aggregate that goes in memory is a copy the **caller** makes -- LLVM's `byval` -- and
 // at what alignment the convention states the slot, or nothing where the callee is handed an address
@@ -444,6 +591,12 @@ private c_sysv(l: TargetLayout, t: Type, size: int) -> CShape
     var reach: Buf[(int, int)] = buf()
 
     c_bit_reach(l, t, 0, &reach)
+
+    // An integer of two eightbytes on its own is named as the one `i128` its storage is.
+    if ls.len() == 1 && l.size(ls[0].1) == 16
+        c_int_bits(ls[0].1) match
+            Some(_) -> return c_alike(l_one(LInt(128)))
+            None -> ()
 
     // A `__float128` is one SSE register on its own -- the SSE and SSEUP classes of both eightbytes
     // -- so an aggregate that is nothing but one travels as it does, and it fills all sixteen bytes.
@@ -651,7 +804,9 @@ private c_riscv(l: TargetLayout, t: Type, size: int, hard_float: bool, xlen: int
         var pieces: Buf[LType] = buf()
 
         for m in ls
-            pieces.push(if c_floating(m) then c_lty(l, m) else LInt(int(l.size(m)) * 8))
+            pieces.push(if c_floating(m) then c_lty(l, m) else m match
+                Integer(bits, _, _, _) -> LInt(bits)
+                _ -> LInt(int(l.size(m)) * 8))
 
         return c_alike(pieces)
 

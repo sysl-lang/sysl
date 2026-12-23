@@ -4945,16 +4945,25 @@ variadic_extra(cx: &Analyzer, a: Expr, foreign: bool) -> TExpr
     val t = type_expr_bare(cx, a)
     val ty = texpr_type(t)
 
+    if foreign && !mentions_unknown(ty)
+        c_too_wide(ty, cx.an.tables.target) match
+            Some(wide) ->
+                return cx.err(t.span, "an argument for '...' is " +
+                              c_too_wide_reason(ty, wide, cx.an.tables.target))
+            None -> ()
+
     ty match
         Integer(bits, signed, _, _) ->
             if bits < 32 then return TExpr(a.span, TCast(t, Integer(32, signed, false, None)))
 
+            // C passes a `_BitInt(N)` in a tail as it does to a declared parameter, at its own width.
+            if bits > 64 && foreign then return t
             if bits > 64 && bits < 128 then return TExpr(a.span, TCast(t, Integer(128, signed, false, None)))
 
             if bits > 128
-                return cx.err(t.span, s"a ${type_show(ty)} cannot be passed to '...' — C passes an integer " +
-                              "wider than 128 bits by address, and a variadic tail carries nothing wider " +
-                              "than a register pair")
+                return cx.err(t.span, s"a ${type_show(ty)} cannot be passed to a sysl function's '...' — " +
+                              "C passes an integer wider than 128 bits by address, and a walk over the " +
+                              "tail reads back nothing wider than a register pair")
 
             t
         Floating(bits, _, _) -> if bits < 64 then TExpr(a.span, TCast(t, real_type())) else t

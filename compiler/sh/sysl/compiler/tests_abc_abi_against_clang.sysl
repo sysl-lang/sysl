@@ -349,8 +349,90 @@ private abc_kind(name: string) -> (string, string, string, string)
     for item in AbcKinds
         if item.0 == name then return item
 
-    panic(s"no kind '$name'")
+    // `s48` and `u48` are integers of that many bits.
+    val signed = name.starts_with("s")
+    val bits = parse_int_base(name.slice(1, name.bytes.len), 10) match
+        Ok(n) -> n
+        Err(_) -> panic(s"no kind '$name'")
+    val c = if bits == 128 then "Wide128" else s"_BitInt($bits)"
+
+    (name, s"${if signed then "i" else "u"}$bits", (if signed then "" else "unsigned ") + c, "1")
 end abc_kind
+
+// The widths an integer is asked about: C's own names for none of them but 128, on both sides of every
+// width at which some convention changes its answer.
+private val AbcWidths: []const int = [7, 12, 24, 33, 48, 63, 65, 96, 127, 128, 129, 192, 256, 300]
+
+// `__int128` where C has one, which takes `unsigned` in front of it as `_BitInt(128)` does.
+private val AbcWide128: string = "#ifdef __SIZEOF_INT128__\n#define Wide128 __int128\n#else\n" +
+                                 "#define Wide128 _BitInt(128)\n#endif\n"
+
+@test("every machine agrees with clang about an integer of any width, part 1")
+abc_integers_agree_with_clang_1() = abc_ask_integers(0)
+
+@test("every machine agrees with clang about an integer of any width, part 2")
+abc_integers_agree_with_clang_2() = abc_ask_integers(1)
+
+@test("every machine agrees with clang about an integer of any width, part 3")
+abc_integers_agree_with_clang_3() = abc_ask_integers(2)
+
+@test("every machine agrees with clang about an integer of any width, part 4")
+abc_integers_agree_with_clang_4() = abc_ask_integers(3)
+
+@test("every machine agrees with clang about an integer of any width, part 5")
+abc_integers_agree_with_clang_5() = abc_ask_integers(4)
+
+@test("every machine agrees with clang about an integer of any width, part 6")
+abc_integers_agree_with_clang_6() = abc_ask_integers(5)
+
+@test("every machine agrees with clang about an integer of any width, part 7")
+abc_integers_agree_with_clang_7() = abc_ask_integers(6)
+
+// Each width answered and passed, in both signednesses, with registers to spare and with one left. A
+// width the machine's clang refuses is one sysl refuses too, by name.
+private abc_ask_integers(part: usize)
+    val root = std_root() match
+        Err(why) -> skip(s"the standard module's source is not on this machine: $why")
+        Ok(r) -> r
+    val cc = abc_oracle()
+    val backends = clang_backends(cc)
+    val dir = make_temp_dir("sysl-abi-").unwrap()
+    var dealt: usize = 0
+    var asked = 0
+
+    for t in all_targets()
+        if !t.supported() || !t.builds_with_clang() then continue
+
+        dealt += 1
+
+        if (dealt - 1) % AbcParts != part || !abc_has(backends, cpu_backend(t.cpu)) then continue
+
+        asked += 1
+
+        val library = std_units(root, t).unwrap()
+        val refuses = t.cpu == Aarch64 || t.cpu == Thumb || t.cpu == Wasm32
+
+        for bits in AbcWidths
+            val (in_sysl, in_c) = abc_signature(s"s$bits", s"s$bits u$bits l l u$bits l s48 u$bits")
+            val m = abc_sysl_compiles(t, library, in_sysl)
+
+            if bits > 128 && refuses
+                assert(m.contains(s"i$bits, and C on '${t.name}' has no integer that wide"),
+                       s"${t.name}, $bits bits: $m")
+                continue
+            end if
+
+            val c = abc_clang_compiles(cc, t, dir, AbcWide128 + in_c)
+
+            assert(abc_declaring(t, c, "take").is_some(), s"${t.name}: clang declared no 'take' for $bits bits")
+            assert_eq(s"${t.name}, $bits bits: ${abc_declaring(t, m, "take")}",
+                      s"${t.name}, $bits bits: ${abc_declaring(t, c, "take")}")
+    end for
+
+    remove_dir_all(dir).unwrap_or(())
+
+    if asked == 0 then skip(s"'$cc' has none of the back ends these machines need")
+end abc_ask_integers
 
 // The signature in each language: sysl's program calling `take`, and C's.
 private abc_signature(result: string, kinds: string) -> (string, string)
@@ -372,8 +454,8 @@ private abc_signature(result: string, kinds: string) -> (string, string)
         passed.push(s"${comma}g$i")
         i += 1
 
-    val answer = if result == "" then "" else s" -> $result"
-    val c_answer = if result == "" then "void" else s"struct $result"
+    val answer = if result == "" then "" else s" -> ${abc_kind(result).1}"
+    val c_answer = if result == "" then "void" else abc_kind(result).2
 
     (AbcKindsInSysl + s"extern take(${in_sysl.finish()})$answer\ntake(${values.finish()})\n",
      AbcKindsInC + s"extern $c_answer take(${in_c.finish()});\n${globals.finish()}void go(void) { take(${passed.finish()}); }\n")
