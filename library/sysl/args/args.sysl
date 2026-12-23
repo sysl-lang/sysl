@@ -2,6 +2,7 @@ module sysl.args
 
 import sysl.{panic_begin, panic_says, panic_stop, panic_uint}
 import sysl.buf.{Buf, buf}
+import sysl.slices.copy
 import sysl.text.from_utf8
 
 /** How a program's arguments become a `[]string`, written here because every line of it is ordinary
@@ -9,7 +10,8 @@ import sysl.text.from_utf8
  * NUL-terminated byte runs -- and what a sysl program asks for is a slice of strings, so something
  * has to walk the one and build the other. Doing it in the library is what keeps the pair out of
  * every sysl signature: a `main(args: []string)` is called with the result of this, and the two
- * foreign types are named in one place instead of in each program that wants its arguments.
+ * foreign types are named in one place instead of in each program that wants its arguments. A
+ * `main(args: [][]u8)` asks for the bytes instead, and is called with `byte_args_of`'s result.
  *
  * It is a module of its own rather than part of `sysl`, and the reason is what a submodule is for.
  * Almost no program writes a call to this: a `main(args: []string)` is what asks for the conversion,
@@ -40,13 +42,7 @@ args_of(argc: i32, argv: **u8) -> []string
     var i = 0
 
     while i < int(argc)
-        var p = argv[i]
-        var n: usize = 0
-
-        while p[n] != 0
-            n += 1
-
-        from_utf8(p[0..<n]) match
+        from_utf8(run_of(argv[i])) match
             Ok(s) -> out.push(s)
             Err(e) ->
                 panic_begin()
@@ -61,3 +57,33 @@ args_of(argc: i32, argv: **u8) -> []string
 
     out.into_view()
 end args_of
+
+/** The same conversion with nothing refused: each argument's bytes, exactly as the platform handed
+ * them over. A `main(args: [][]u8)` is called with the result of this, so a program told a file name
+ * no `string` holds is told it whole.
+ *
+ * Each run is copied, as `args_of` copies its text, so an argument is the program's own: it outlives
+ * the vector it came from, and writing to one reaches no memory the platform owns.
+ */
+byte_args_of(argc: i32, argv: **u8) -> [][]u8
+    var out: Buf[[]u8] = buf()
+
+    for i in 0..<int(argc)
+        val run = run_of(argv[i])
+        var held: []u8 = [0; run.len]
+
+        copy(held, run)
+        out.push(held)
+
+    out.into_view()
+end byte_args_of
+
+/** The bytes from `p` up to its terminator, still the platform's. */
+private run_of(p: *u8) -> []u8
+    var n: usize = 0
+
+    while p[n] != 0
+        n += 1
+
+    p[0..<n]
+end run_of

@@ -11,7 +11,8 @@ What the platform hands the entry point is C's `argc` and `argv` -- a count and 
 NUL-terminated byte runs -- and what a sysl program asks for is a slice of strings, so something
 has to walk the one and build the other. Doing it in the library is what keeps the pair out of
 every sysl signature: a `main(args: []string)` is called with the result of this, and the two
-foreign types are named in one place instead of in each program that wants its arguments.
+foreign types are named in one place instead of in each program that wants its arguments. A
+`main(args: [][]u8)` asks for the bytes instead, and is called with `byte_args_of`'s result.
 
 It is a module of its own rather than part of `sysl`, and the reason is what a submodule is for.
 Almost no program writes a call to this: a `main(args: []string)` is what asks for the conversion,
@@ -29,7 +30,7 @@ leaf that needs nothing, which is what a platform module should be.
 
 ## Index
 
-[`widest_label`](#widest_label) [`args_of`](#args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
+[`widest_label`](#widest_label) [`args_of`](#args_of) [`byte_args_of`](#byte_args_of) [`dash_flag`](#dash_flag) [`dash_option`](#dash_option) [`flag`](#flag) [`help`](#help) [`long_flag`](#long_flag) [`long_option`](#long_option) [`option`](#option) [`options`](#options) [`parse`](#parse) [`parse_or_exit`](#parse_or_exit) [`prefix_option`](#prefix_option) [`scan`](#scan) [`scan_all`](#scan_all) [`short_flag`](#short_flag) [`short_option`](#short_option) [`usage_line`](#usage_line) [`Arg`](#arg) [`ArgError`](#argerror) [`Item`](#item) [`Opt`](#opt) [`Options`](#options-1) [`Outcome`](#outcome) [`Parsed`](#parsed) [`Scan`](#scan-1) [Display for ArgError](#display-for-argerror) [Display for Scan](#display-for-scan)
 
 ## Constants
 
@@ -61,6 +62,19 @@ validated and copied: a `string` owns what it holds, so an argument outlives the
 from and nothing a program does to it reaches memory the platform still owns. An argument that is
 not UTF-8 stops the program the way `unwrap` does, with the offset of the byte that made it
 ill-formed -- `04` puts that check at the boundary, and this is one.
+
+### `byte_args_of`
+
+```sysl
+byte_args_of(argc: i32, argv: **u8) -> [][]u8
+```
+
+The same conversion with nothing refused: each argument's bytes, exactly as the platform handed
+them over. A `main(args: [][]u8)` is called with the result of this, so a program told a file name
+no `string` holds is told it whole.
+
+Each run is copied, as `args_of` copies its text, so an argument is the program's own: it outlives
+the vector it came from, and writing to one reaches no memory the platform owns.
 
 ### `dash_flag`
 

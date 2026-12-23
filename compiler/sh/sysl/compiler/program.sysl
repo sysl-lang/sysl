@@ -73,24 +73,26 @@ declared_entry(a: &Analysis) -> Option[TEntry]
 
     val reporter = entry_reporter(a, fallible, f)
 
-    if f.decl.params.is_empty() then return Some(TEntry(key, None, reporter, fallible))
+    if f.decl.params.is_empty() then return Some(TEntry(key, None, None, reporter, fallible))
 
     // The one parameter a platform can fill: the program's arguments, which the library reads.
-    // Written either way: the arguments are the platform's and a program that only reads them may
-    // say so, since the two views are one layout.
+    // **Its type says which reading is asked for**: text, which stops the program at an argument
+    // that is not UTF-8, or the bytes exactly as the platform handed them over.
     val first = resolve_type(a, f.scope, f.decl.params[0].typ, no_bindings())
-    val args_fn = a_library_key(a, "args_of")
+    val reader = args_reader(first)
 
-    if f.decl.params.len() == 1 && takes_args(first)
-        if args_fn.is_none() then return Some(TEntry(key, None, reporter, fallible))
+    if f.decl.params.len() == 1 && reader.is_some()
+        val args_fn = a_library_key(a, reader.unwrap())
+
+        if args_fn.is_none() then return Some(TEntry(key, None, None, reporter, fallible))
 
         a.uses(args_fn.unwrap())
 
-        return Some(TEntry(key, args_fn, reporter, fallible))
+        return Some(TEntry(key, args_fn, Some(first), reporter, fallible))
     end if
 
-    a.fault(f.scope, f.span, "'main' takes either nothing or one '[]string' of the program's " +
-            s"arguments, not (${entry_params(a, f)})")
+    a.fault(f.scope, f.span, "'main' takes either nothing or the program's arguments, as one " +
+            s"'[]string' or one '[][]u8', not (${entry_params(a, f)})")
 
     None
 end declared_entry
@@ -107,12 +109,17 @@ private entry_params(a: &Analysis, f: Func) -> string
     out
 end entry_params
 
-// Whether a parameter is the `[]string` a platform fills with the program's arguments.
-private takes_args(t: Type) -> bool = t match
+// The library function that builds what a `main`'s parameter asks for out of the platform's pair,
+// where the parameter is one a platform can fill: a slice of strings, or a slice of byte slices.
+//
+// A `const` view at either level is accepted: the arguments are the platform's and a program that
+// only reads them may say so, since a view and its read-only form are one layout.
+private args_reader(t: Type) -> Option[string] = t match
     Slice(elem, _) -> *elem match
-        Str -> true
-        _ -> false
-    _ -> false
+        Str -> Some("args_of")
+        Slice(byte, _) -> if type_eq(*byte, byte_type()) then Some("byte_args_of") else None
+        _ -> None
+    _ -> None
 
 // The `Result[unit, E]` a fallible entry answers with, where that is what it answers with.
 private result_entry(a: &Analysis, ret: Type) -> Option[Type] = ret match

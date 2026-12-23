@@ -122,8 +122,9 @@ true
 
 `Var` holds two texts or two byte strings; written alone it is the text one. A child written in sysl
 reads such a variable with [`get("SYSL_DOCS_FILE".bytes)`](/library/env/#unset-empty-and-not-text-are-three-different-answers).
-Its `main(args: []string)` holds text, and [stops](/library/args/#what-the-conversion-actually-does) at
-an argument that is not.
+Its arguments are what its `main` asks for: `main(args: [][]u8)` is given their bytes, and
+`main(args: []string)` is given text and [stops](/library/args/#what-the-conversion-actually-does) at an
+argument that is not.
 
 **A zero byte in any of them is refused**, `Other(22)`, before anything is started, as one in a path is. A
 child reads each up to its first zero byte, so it would be told something this program never said:

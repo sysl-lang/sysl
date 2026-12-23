@@ -8,8 +8,9 @@ weight: 90
 
 `sysl.args` is three things, in the order a program meets them:
 
-- **`args_of`** turns what the platform hands an entry point into a `[]string`. Almost no program
-  writes its name — declaring `main(args: []string)` is what calls it.
+- **`args_of`** turns what the platform hands an entry point into a `[]string`, and **`byte_args_of`**
+  into a `[][]u8`. Almost no program writes either name — declaring `main(args: []string)` or
+  `main(args: [][]u8)` is what calls it.
 - **`Scan`** reads a command line one option at a time and leaves what each one *means* to the
   program. This is the layer a small program wants.
 - **`Options`** describes the options in a table and generates the `--help` that documents them.
@@ -22,12 +23,14 @@ better when there are three of them.
 
 ```
 args_of(argc: i32, argv: **u8) -> []string
+byte_args_of(argc: i32, argv: **u8) -> [][]u8
 ```
 
 What the platform hands an entry point is C's pair — a count, and a vector of NUL-terminated byte
-runs. What a sysl program asks for is a slice of strings. Something has to walk the one and build the
-other, and doing it **in the library** is what keeps the pair out of every sysl signature: the two
-foreign types are named in one place instead of in every program that wants its arguments.
+runs. What a sysl program asks for is a slice of strings, or of byte slices. Something has to walk the
+one and build the other, and doing it **in the library** is what keeps the pair out of every sysl
+signature: the two foreign types are named in one place instead of in every program that wants its
+arguments.
 
 ## Where it is actually called
 
@@ -77,9 +80,33 @@ $ sysl run report.sysl -- --verbose report.txt
 The split is made before sysl's own options are parsed, which is why an argument that looks like one
 of sysl's is still the program's.
 
-## The two signatures, and nothing else
+## The three signatures, and nothing else
 
-`main()` and `main(args: []string)`. A `[]const string` is accepted in the same position, because a
+`main()`, `main(args: []string)` and `main(args: [][]u8)`. **The parameter's type says what is asked
+for.** `[]string` is text, and [stops the program](#what-the-conversion-actually-does) at an argument
+that is not UTF-8. `[][]u8` is each argument's bytes exactly as the platform handed them over, for a
+program that must take any file name it is given:
+
+```sysl
+import sysl.fs.exists
+
+main(args: [][]u8)
+    println(args.len)
+
+    for name in args[1..]
+        println(name.len, "bytes", exists(name))
+```
+
+```output
+1
+```
+
+The two hold the same arguments in the same order, the program's own path first, and an empty argument
+is an empty slice as it is an empty string. [`Scan` and `Options`](#reading-options-the-scanner) read
+text, so a program that takes bytes reads its own options. `sysl run` reads its own command line as
+text, so an argument after `--` that is not UTF-8 stops it there; the built program takes one.
+
+A `const` view is accepted in the same position, `[]const string` or `[]const []const u8`, because a
 program that only reads its arguments may say so and it costs the entry point nothing — the two
 views are one layout, and what `args_of` yields may stand in for either:
 
@@ -116,7 +143,7 @@ main(argc: i32, argv: **u8)
 ```
 
 ```error
-'main' takes either nothing or one '[]string' of the program's arguments, not (int, **byte)
+'main' takes either nothing or the program's arguments, as one '[]string' or one '[][]u8', not (int, **byte)
 ```
 
 **Type parameters are refused**, since the caller is the platform and it has none to give:
@@ -674,8 +701,26 @@ on standard error, and aborts, as every [panic](/reference/errors/#what-stopping
 is not a checked program on this page for that reason — a non-zero exit is a failure to the harness
 — but the message is what a real one prints.
 
+**`byte_args_of` refuses nothing.** It finds each run and copies it the same way, so the same vector is
+an answer there:
+
+```sysl
+import sysl.args.byte_args_of
+
+var odd: []u8 = [255, 0]
+var vec = [&odd[0]]
+var made = byte_args_of(1, &vec[0])
+
+println(made.len, made[0].len, made[0][0])
+```
+
+```output
+1 1 255
+```
+
 Putting the check here is deliberate: validation belongs **at the boundary**, so that everything
-above it can treat a `string` as well-formed without asking. An argument vector is a boundary.
+above it can treat a `string` as well-formed without asking. An argument vector is a boundary, and a
+program that asked for bytes made no promise there to check.
 
 ## Why it is a module of its own
 

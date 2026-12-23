@@ -1,0 +1,310 @@
+module sh.sysl.compiler
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.fs.{make_temp_dir, remove_dir_all, write_text}
+import sysl.process.{capture, Exited, Output, Status}
+import sysl.text.{Search, cstring}
+
+// A `main` that takes the program's arguments as bytes (`reference/modules.md § Where a program
+// starts`). Its parameter's type says which reading is asked for: `[]string` is text and stops the
+// program at an argument that is not UTF-8, `[][]u8` is what the platform handed over.
+//
+// The cells: every spelling accepted (`const` at each level, an alias), each given byte 255 by a real
+// parent and echoing it back; an empty argument, no arguments, many; the program's own path; the
+// arguments kept, written to and handed on, under ASan and under the counted heap; a `Result` answer; a
+// `main` in a module; the text form at the same arguments; and what is refused.
+//
+// Skipped cells, and why: Linux and Windows hand over the same pair through the same function, and an
+// `@export("main")` is C's own signature, which this changes nothing of.
+
+private extern "setenv" mby_c_setenv(name: *u8, value: *u8, overwrite: int) -> int
+private extern "unsetenv" mby_c_unsetenv(name: *u8) -> int
+
+private mby_odd() -> []u8 = [255, u8('a'), 0xC3, u8('b')]
+
+// Prints how many arguments there were, then each after the first exactly, between bars.
+private mby_echo(param: string) -> string =
+    s"main(args: $param)\n    print(args.len, \"\")\n    for a in args[1..]\n        putbytes(\"|\".bytes)\n" +
+    "        putbytes(a)\n    putbytes(\"|\".bytes)\n"
+
+// What a program did, built under `flags` and run with each of `runs`, and how many ASan report hooks
+// its binary calls.
+private mby_built(program: string, runs: []const []const []const u8, flags: string = "") -> ([]Output, usize)
+    val root = make_temp_dir("sysl-mby").unwrap()
+
+    write_text(s"$root/main.sysl", forms_imported(program)).unwrap()
+
+    val exe = s"$root/built"
+    val n = cstring("SYSL_EXTRA_CFLAGS")
+    val v = cstring(flags)
+
+    if flags != "" then mby_c_setenv(n.ptr, v.ptr, 1)
+
+    val made = build_native_program(s"$root/main.sysl", None, None, DefaultOptimization, Some(exe))
+
+    if flags != "" then mby_c_unsetenv(n.ptr)
+
+    made match
+        Err(why) ->
+            remove_dir_all(root).unwrap_or(())
+            assert(false, failure_text(why))
+        Ok(_) -> ()
+
+    val hooks = capture("nm", ["-u", exe]).unwrap().text.count_of("__asan_report")
+    var out: []Output = []
+
+    for args in runs do out = out + [capture(exe, args, stderr = true).unwrap()]
+
+    remove_dir_all(root).unwrap_or(())
+    (out, hooks)
+end mby_built
+
+private mby_ran(program: string, args: []const []const u8) -> Output = mby_built(program, [args]).0[0]
+
+// The bytes a run printed, once it is known to have ended well.
+private mby_said(o: Output) -> []u8
+    assert_eq(o.status, Status.Exited(0), o.err.unwrap_or(""))
+    o.bytes
+
+@test("a main that takes bytes is given byte 255 exactly, at every spelling of the parameter")
+mby_every_spelling()
+    if !azd_ready() then return
+
+    val spellings = ["[][]u8", "[]const []u8", "[][]const u8", "[]const []const u8", "[][]byte"]
+
+    for s in spellings
+        val o = mby_ran(mby_echo(s), [mby_odd(), "é".bytes])
+
+        assert(mby_said(o) == b"3 |\xFFa\xC3b|\xC3\xA9|", s"$s: ${o.text}")
+end mby_every_spelling
+
+@test("an alias of the byte form is the byte form, as an alias of the text form is the text form")
+mby_alias()
+    if !azd_ready() then return
+
+    assert(mby_said(mby_ran("type Raw = []u8\n\n" + mby_echo("[]Raw"), [mby_odd()])) == b"2 |\xFFa\xC3b|", "[]Raw")
+    assert(mby_said(mby_ran("type Raws = [][]u8\n\n" + mby_echo("Raws"), [mby_odd()])) == b"2 |\xFFa\xC3b|", "Raws")
+
+@test("an empty argument is an empty slice, and with no arguments there is the program's path alone")
+mby_empty_and_none()
+    if !azd_ready() then return
+
+    val (got, _) = mby_built(mby_echo("[][]u8"), [["".bytes], ["".bytes, "x".bytes, "".bytes], []])
+
+    assert(mby_said(got[0]) == "2 ||".bytes, got[0].text)
+    assert(mby_said(got[1]) == "4 ||x||".bytes, got[1].text)
+    assert(mby_said(got[2]) == "1 |".bytes, got[2].text)
+end mby_empty_and_none
+
+@test("the zeroth argument is the program's own path, the same bytes the text form gives")
+mby_zeroth()
+    if !azd_ready() then return
+
+    val o = mby_ran("import sysl.text.{Search, from_utf8}\n\nmain(args: [][]u8)\n    val text = from_utf8(args[0]).unwrap()\n" +
+                    "    println(text.ends_with(\"/built\"), text.starts_with(\"/\"))\n", [])
+
+    assert_eq(o.text, "true true\n", o.err.unwrap_or(""))
+end mby_zeroth
+
+@test("every byte an argument can hold arrives, and so do many arguments")
+mby_every_byte()
+    if !azd_ready() then return
+
+    var all: []u8 = [0; 255]
+
+    for i in 0..<all.len do all[i] = u8(i + 1)
+
+    assert(mby_said(mby_ran("main(args: [][]u8)\n    putbytes(args[1])\n", [all])) == all, "1 to 255")
+
+    var many: [][]const u8 = []
+
+    for i in 0..<40 do many = many + [mby_odd()]
+
+    assert_eq(mby_ran("main(args: [][]u8)\n    var n = 0usize\n    for a in args[1..] do n += a.len\n    println(args.len, n)\n",
+                      many).text, "41 160\n")
+end mby_every_byte
+
+// The arguments kept past `main`'s own reading of them, written to, and handed to a child in turn.
+private mby_keeper() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+    import sysl.process.capture
+
+    var kept: Buf[[]u8] = buf()
+
+    struct Holder
+        first: []u8
+        rest: [][]u8
+
+    hold(args: [][]u8) -> &Holder = Holder(args[1], args[2..])
+
+    churn() -> usize
+        var n: usize = 0
+
+        for i in 0..<200
+            var b: []u8 = [u8(i % 256); 24]
+
+            n += usize(b[3])
+
+        n
+
+    main(args: [][]u8)
+        val h = hold(args)
+
+        kept.push(args[1][1..])
+        args[1][0] = 254
+        args = []
+        println(churn(), args.len)
+        putbytes(h.first)
+        putbytes(h.rest[0])
+        putbytes(kept[0])
+        println()
+        putbytes(capture("printf", ["%s".bytes, h.first]).unwrap().bytes)
+    """
+
+@test("the arguments are the program's own: kept, written to and handed on, under ASan too")
+mby_lifetime()
+    if !azd_ready() then return
+
+    val want = b"19900 0\n\xFEa\xC3bz\xFFa\xC3b\n\xFEa\xC3b"
+
+    assert(mby_said(mby_ran(mby_keeper(), [mby_odd(), b"z\xFF"])) == want, "plain")
+
+    val (got, hooks) = mby_built(mby_keeper(), [[mby_odd(), b"z\xFF"], [mby_odd(), "".bytes]], "-fsanitize=address -g")
+
+    assert(hooks > 1, s"the binary calls $hooks ASan report hooks, so it is not instrumented")
+    assert(mby_said(got[0]) == want, s"under ASan: ${got[0].text}")
+    assert(mby_said(got[1]) == b"19900 0\n\xFEa\xC3ba\xC3b\n\xFEa\xC3b", s"under ASan, one empty: ${got[1].text}")
+end mby_lifetime
+
+@test("the bytes are given back when main returns, and are not the program's to leak when it exits")
+mby_counted()
+    if !azd_ready() then return
+
+    val endings = ["", "    exit(0)\n"]
+
+    for e in endings
+        force_alloc_counting(true)
+
+        val (got, _) = mby_built("main(args: [][]u8)\n    println(args.len)\n" + e, [[mby_odd(), "".bytes]])
+
+        force_alloc_counting(false)
+        assert_eq(got[0].text, "3\n")
+        assert_eq(got[0].err.unwrap_or(""), "")
+    end for
+end mby_counted
+
+@test("a main that takes bytes may answer a Result, and either ending is the text form's")
+mby_result()
+    if !azd_ready() then return
+
+    val program = "main(args: [][]u8) -> Result[unit, string]\n    if args.len > 2 then return Err(\"too many\")\n" +
+                  "    putbytes(args[1])\n    Ok(())\n"
+    val (got, _) = mby_built(program, [[mby_odd()], [mby_odd(), mby_odd()]])
+
+    assert(mby_said(got[0]) == mby_odd(), got[0].text)
+    assert_eq(got[1].status, Status.Exited(1))
+    assert(got[1].err.unwrap_or("").starts_with("error: too many\n"), got[1].err.unwrap_or(""))
+end mby_result
+
+@test("a main that takes bytes may be called by the program, and names nothing the program must import")
+mby_ordinary_function()
+    if !azd_ready() then return
+
+    val o = mby_ran("byte_args_of(n: int) -> int = n + 1\n\nmain(args: [][]u8)\n    println(byte_args_of(1), args.len)\n" +
+                    "    if args.len > 0 then main([])\n", [mby_odd()])
+
+    assert_eq(o.text, "2 2\n2 0\n", o.err.unwrap_or(""))
+end mby_ordinary_function
+
+@test("the text form still stops at an argument that is not UTF-8, with the message it had")
+mby_text_form()
+    if !azd_ready() then return
+
+    val spellings = ["[]string", "[]const string"]
+
+    for s in spellings
+        val program = s"main(args: $s)\n    println(args.len, args[1])\n"
+        val (got, _) = mby_built(program, [["ok".bytes, b"ab\xFF"], ["é".bytes]])
+
+        assert_eq(got[0].status, Status.Signalled(6))
+        assert_eq(got[0].text, "")
+        assert(got[0].err.unwrap_or("").starts_with("panic: command-line argument 2 is not UTF-8 at byte 2\n"),
+               got[0].err.unwrap_or(""))
+        assert_eq(got[1].text, "2 é\n")
+    end for
+end mby_text_form
+
+@test("each form reaches its own conversion and not the other's")
+mby_one_conversion()
+    if xvr_no_library() then return
+
+    val bytes = xvr_ir([("main.sysl", "main(args: [][]u8)\n    println(args.len)\n")])
+    val text = xvr_ir([("main.sysl", "main(args: []string)\n    println(args.len)\n")])
+
+    assert(bytes.contains("sysl.args$byte_args_of") && !bytes.contains("sysl.args$args_of"), bytes)
+    assert(text.contains("sysl.args$args_of") && !text.contains("byte_args_of"), text)
+end mby_one_conversion
+
+private mby_takes(what: string) -> string =
+    s"'main' takes either nothing or the program's arguments, as one '[]string' or one '[][]u8', not ($what)"
+
+@test("a slice of anything else, a flat slice of bytes, and a parameter beside the arguments are refused")
+mby_refused()
+    if !azd_ready() then return
+
+    val cases = [("[]u8", "[]byte"), ("[][]i8", "[][]i8"), ("[][]u16", "[][]ushort"), ("[][]string", "[][]string"),
+                 ("[][][]u8", "[][][]byte"), ("[]*u8", "[]*byte"), ("[2][]u8", "[2][]byte"),
+                 ("[][4]u8", "[][4]byte"), ("[][]u8, n: int", "[][]byte, int")]
+
+    for (written, shown) in cases
+        val said = azd_err(s"main(args: $written)\n    println(1)\n")
+
+        assert(said.contains(s"error: ${mby_takes(shown)}\n"), said)
+        assert(said.contains("main.sysl:1:1\n"), said)
+end mby_refused
+
+@test("an async main and an exported one are refused at bytes as they are at text")
+mby_other_beginnings()
+    if !azd_ready() then return
+
+    val forms = ["[]string", "[][]u8"]
+
+    for f in forms
+        val task = azd_err(s"async main(args: $f)\n    println(args.len)\n")
+        val exported = azd_err(s"@export(\"main\")\nstart(args: $f) -> i32 = 0\n")
+
+        assert(task.contains("error: 'main' yields nothing or a 'Result[unit, E]', so it may not result in Task[unit]"),
+               task)
+        assert(exported.contains("error: 'args' of the exported 'start' is "), exported)
+end mby_other_beginnings
+
+@test("'run' hands a byte main its arguments")
+mby_through_run()
+    if !azd_ready() then return
+
+    val root = make_temp_dir("sysl-mby").unwrap()
+
+    write_text(s"$root/main.sysl", "main(args: [][]u8)\n    exit(int(args.len * 10 + args[1].len))\n").unwrap()
+
+    var args: Buf[string] = buf()
+
+    args.push("é")
+    args.push("")
+
+    val code = run_native_program(s"$root/main.sysl", None, None, DefaultOptimization, args)
+
+    remove_dir_all(root).unwrap_or(())
+    code match
+        Err(why) -> assert(false, failure_text(why))
+        Ok(n) -> assert_eq(n, 32)
+end mby_through_run
+
+@test("a byte main beside a text one is still a second beginning")
+mby_two_mains()
+    if !azd_ready() then return
+
+    val said = azd_err("main(args: []string)\n    println(1)\n\nmain(args: [][]u8)\n    println(2)\n")
+
+    assert(said.contains("error: 'main' is where a program starts, so there is one"), said)
+end mby_two_mains

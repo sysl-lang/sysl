@@ -1305,7 +1305,7 @@ then the work, with 1 argument
 
 **What `main` gets at that a statement cannot is the arguments.** A statement has nowhere to receive
 them — it is not a call, so it has no parameter list, and a program's arguments are not a module-level
-anything. There are exactly two signatures:
+anything. There are three signatures. `main()` asks for none of them:
 
 ```sysl
 main()
@@ -1316,7 +1316,11 @@ main()
 no arguments wanted
 ```
 
-**`args` is a slice of `string`.** What the platform hands a program is C's pair — a count and a
+The other two take the arguments, and **the parameter's type says what is asked for**:
+`main(args: []string)` asks for text, and `main(args: [][]u8)` for bytes. Either may be a `const` view,
+at either level, since a view and its read-only form are one layout.
+
+**`[]string` is the form most programs want.** What the platform hands a program is C's pair — a count and a
 vector of NUL-terminated byte runs — and neither appears in a sysl signature anywhere. The library
 converts the pair, finding each run's end, validating its bytes, and **copying** them into strings the
 program owns, so an argument outlives the vector it came from and holds no memory the platform is
@@ -1324,8 +1328,39 @@ still responsible for. The zeroth element is the program's own path, because tha
 passes. **An argument that is not UTF-8 stops the program**, with the offset of the byte that made it
 ill-formed.
 
+**`[][]u8` is for a program that must take whatever it is given**, a file name on Linux most often,
+which may be bytes no `string` holds. Each argument is its bytes exactly, copied as the text form's
+are, the program's own path first; nothing is validated, so no argument stops the program:
+
+```sysl
+import sysl.text.from_utf8
+
+main(args: [][]u8)
+    println(args.len)
+
+    for name in args[1..]
+        println(name.len, from_utf8(name).is_ok())
+```
+
+```output
+1
+```
+
+A name read this way goes to [`sysl.fs`](/library/fs/#a-path-is-text-or-it-is-bytes) and to
+[a child](/library/process/#an-argument-that-is-not-text) as it is. Nothing else is a signature of
+`main`, a slice of any other type included:
+
+```sysl
+main(args: []int)
+    println(args.len)
+```
+
+```error
+'main' takes either nothing or the program's arguments, as one '[]string' or one '[][]u8', not ([]int)
+```
+
 **`main` names one function in a program**, wherever it is written — even in two different modules,
-where nothing else would collide, and even at the two signatures above:
+where nothing else would collide, and even at two of the signatures above:
 
 ```sysl
 main()
