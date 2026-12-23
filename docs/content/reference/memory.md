@@ -5259,7 +5259,8 @@ retains never can; a different value's release may sit between unless the stretc
 outside those slots; any other call ends it. Releases split by an `if` or `match` are given back at the
 end of each arm. **A value's last use hands it over**: a fresh box, a call's result, or a local named
 for the last time is taken by its destination with no new count, and a struct or enum built on the
-spot is handed over field by field. A local still read later, named in a `defer`, used in a loop it was
+spot is handed over field by field, with an `invariant` or without; what `?` reads out of a call's
+result is taken the same way. A local still read later, named in a `defer`, used in a loop it was
 declared outside, or reached through an address or a `ref` is copied. Recursive search over `&sync`
 shapes loses three of every four atomic operations.
 

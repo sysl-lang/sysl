@@ -73,7 +73,11 @@ private gen_expr_kind(e: *Emit, x: TExpr) -> Val = *x.kind match
     // all -- the guarantee that was given up is the analyzer's business, not the machine's. Dropping
     // the ability to write is a fact about the type in exactly the same way.
     TBytes(receiver) -> gen_bytes(e, x, receiver)
-    TConstView(arg, _) -> gen_expr(e, arg)
+    TConstView(arg, ty) ->
+        val v = gen_expr(e, arg)
+
+        retype_temp(e, v, texpr_type(arg), v, ty)
+        v
     // The element type changed, and a view's pointer carries none; where the sizes or the boundaries
     // differ, the length is counted again and the address checked (`view_as.sysl`).
     TViewAs(arg, ty) -> gen_view_as(e, arg, ty)
@@ -2558,6 +2562,12 @@ private gen_try(e: *Emit, operand: TExpr, ok: EnumVariant, fail: EnumVariant, re
     emit_label(e, ok_l)
 
     val got = payload_values(e, en, ok, v)
+
+    // Past the failure's edge the operand is known to be its success, whose one payload is all it
+    // holds: the count the statement has of a call's answer is the payload's, for whatever it lands in
+    // to take over.
+    if got.len() == 1 && !value_drops(e, texpr_type(operand)) then
+        retype_temp(e, v, texpr_type(operand), got[0], ok.fields[0].1)
 
     if got.is_empty() then VNothing else got[0]
 end gen_try
