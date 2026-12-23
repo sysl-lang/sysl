@@ -815,7 +815,7 @@ private own_decl(declared: &CallSink, refs: &NameSink, s: TStmt) = s match
 // A statement a body that releases nothing may hold. A local's own storage is the function's, and
 // the count it holds is one the function took, so giving it back at the end of the block gives back
 // nothing the caller was relying on.
-private inert_stmt(s: TStmt) -> bool = s match
+inert_stmt(s: TStmt) -> bool = s match
     TVarDecl(_, _, _, _) -> true
     TRefDecl(_, _, _) -> true
     TExprStmt(_) -> true
@@ -1039,18 +1039,20 @@ lent_element(e: *Emit, name: string, elem_ty: Type, seq: TExpr, body: Buf[TStmt]
     val none: &KindSink = KindSink(buf())
     val b = Body(buf(), locals, set(), none)
 
-    walk_stmts(body, TWalk(true, x -> lent_node(e, v, calls, q, b, roots, elem_ty, x),
-                           w -> lent_write(e, v, calls, locals, elem_ty, w),
-                           s -> lent_stmt(e, v, calls, parts, s)))
-
-    if !v.ok then return None
-
     // The types whose storage could hold the element: its own, and every type the sequence's
     // expression is made of -- the `Buf` a view of it was taken from among them.
     val types = type_sink()
 
     types.add(elem_ty)
     walk_texpr(seq, expr_walk(true, x -> if contains_counted(texpr_type(x)) then types.add(texpr_type(x))))
+
+    val walked = types.types
+
+    walk_stmts(body, TWalk(true, x -> lent_node(e, v, calls, q, b, roots, walked, x),
+                           w -> lent_write(e, v, calls, locals, walked, w),
+                           s -> lent_stmt(e, v, calls, parts, s)))
+
+    if !v.ok then return None
 
     for callee in calls.names
         if e.inert.has(callee) then continue
@@ -1077,12 +1079,12 @@ private note_load(into: &NameSink, x: TExpr) = *x.kind match
 
 // A write a lent loop's body makes: to a `var` of the function's own, through no operator but one the
 // loop can also call, and with no invariant to re-establish.
-private lent_write(e: *Emit, v: &Verdict, calls: &CallSink, locals: Set[string], elem_ty: Type, w: TWrite)
+private lent_write(e: *Emit, v: &Verdict, calls: &CallSink, locals: Set[string], walked: Buf[Type], w: TWrite)
     if !own_place(w.place, locals) || !w.check.is_empty() then v.refuse()
     if w.dispatch.is_some() then calls.add(w.dispatch.unwrap().name)
 
     calls.check(checked_with(w.constraint))
-    lent_store(e, v, calls, elem_ty, w.place)
+    lent_store(e, v, calls, walked, w.place)
 end lent_write
 
 // One node of a lent loop's body: judged as an inert body's is, and by what it lets go of. A store lets
@@ -1090,14 +1092,14 @@ end lent_write
 // and a local matched on may have its count handed to the arm that binds it (`emit_moves.sysl`), which
 // gives it back. Reading a place gives nothing back.
 private lent_node(e: *Emit, v: &Verdict, calls: &CallSink, q: &QuietSink, b: Body, roots: Set[string],
-                  elem_ty: Type, x: TExpr)
+                  walked: Buf[Type], x: TExpr)
     inert_node(v, calls, calls, q, b, x)
 
     *x.kind match
         TLoad(_, _) | TGlobal(_, _, _) | TField(_, _, _) | TIndex(_, _, _) | TDeref(_, _) -> ()
-        TStore(place, _, _, _) -> lent_store(e, v, calls, elem_ty, place)
-        TIncDec(place, _, _, _, _) -> lent_store(e, v, calls, elem_ty, place)
-        TUpdate(place, _, _, _, _, _, _) -> lent_store(e, v, calls, elem_ty, place)
+        TStore(place, _, _, _) -> lent_store(e, v, calls, walked, place)
+        TIncDec(place, _, _, _, _) -> lent_store(e, v, calls, walked, place)
+        TUpdate(place, _, _, _, _, _, _) -> lent_store(e, v, calls, walked, place)
         TMatch(scrutinee, _, ty) ->
             lent_matched(e, v, calls, roots, scrutinee)
             lent_release(e, v, calls, ty)
@@ -1122,18 +1124,42 @@ private lent_matched(e: *Emit, v: &Verdict, calls: &CallSink, roots: Set[string]
 
 // A store a lent loop's body makes to a local of its own: the old value it lets go of, and the array it
 // may be part of. **An array of the element's type may be the very storage the loop walks**, through a
-// view of it or a pointer to it that names no such local, so a write into one refuses the loan.
-private lent_store(e: *Emit, v: &Verdict, calls: &CallSink, elem_ty: Type, place: TExpr)
+// view of it or a pointer to it that names no such local, so a write into one refuses the loan. **So
+// may a local whose address is out be what the sequence is read through** -- `for x in *p` where `p` is
+// `&xs`, `for x in r` where `r` is a `ref` to it -- and then the store lets go of the sequence itself:
+// one that holds a value of a type the sequence is made of refuses too. `walked` is those types, the
+// element's first.
+private lent_store(e: *Emit, v: &Verdict, calls: &CallSink, walked: Buf[Type], place: TExpr)
     lent_release(e, v, calls, place_type(place))
 
-    if holds_array_of(base_type(place), elem_ty) then v.refuse()
+    val base = base_local(place)
+
+    if holds_array_of(texpr_type(base), walked[0]) then v.refuse()
+    if v.ok && address_out(e, base) && holds_any(texpr_type(base), walked) then v.refuse()
 end lent_store
 
-// The type of the whole local a place is part of, reached without a dereference.
-private base_type(place: TExpr) -> Type = *place.kind match
-    TField(r, _, _) -> base_type(r)
-    TIndex(r, _, _) -> base_type(r)
-    _ -> place_type(place)
+// The whole local a place is part of, reached without a dereference.
+private base_local(place: TExpr) -> TExpr = *place.kind match
+    TField(r, _, _) -> base_local(r)
+    TIndex(r, _, _) -> base_local(r)
+    _ -> place
+
+// Whether something may already reach a local by its address (`expose_through`).
+private address_out(e: *Emit, local: TExpr) -> bool = *local.kind match
+    TLoad(name, _) -> e.exposed_now.has(OPAQUE) || e.exposed_now.has(name)
+    _ -> true
+
+// Whether a value of `t` holds one of any of `wanted` by value.
+private holds_any(t: Type, wanted: Buf[Type]) -> bool
+    var parts: Buf[Type] = buf()
+
+    by_value_parts(t, &parts)
+
+    for item in wanted
+        if has_type(parts, underlying(item)) then return true
+
+    false
+end holds_any
 
 // Whether a value of `t` lays out an array whose elements lay out an `elem`.
 private holds_array_of(t: Type, elem: Type) -> bool
@@ -2753,16 +2779,21 @@ read_by_address(e: *Emit, f: TFunc, owned: Set[string]) -> Buf[string]
     out
 end read_by_address
 
-// The local a writable view is taken inside of. A view of a slice or a string reaches storage the
-// local does not hold, so only an array's counts; and a `[]const T` writes nothing, so it lets nothing
-// out.
-private viewed_root(out: &NameSink, x: TExpr) = *x.kind match
+// The array a writable view is taken of, where `x` takes one: the array's address under another
+// spelling. A view of a slice or a string reaches storage its place does not hold, so only an array's
+// counts; and a `[]const T` writes nothing, so it lets nothing out.
+viewed_array(x: TExpr) -> Option[TExpr] = *x.kind match
     TSlice(base, _, _, _, slice_ty) -> repr(slice_ty) match
         Slice(_, false) -> repr(texpr_type(base)) match
-            Array(_, _, _) -> add_root(out, base)
-            _ -> ()
-        _ -> ()
-    _ -> ()
+            Array(_, _, _) -> Some(base)
+            _ -> None
+        _ -> None
+    _ -> None
+
+// The local a writable view is taken inside of.
+private viewed_root(out: &NameSink, x: TExpr) = viewed_array(x) match
+    Some(base) -> add_root(out, base)
+    None -> ()
 
 // -- the callee: which parameters it keeps a count of its own for ------------------------------------
 
@@ -2935,6 +2966,8 @@ private rebound_node(out: &NameSink, x: TExpr) = *x.kind match
     TUpdate(place, _, _, _, _, _, _) -> add_root(out, place)
     TIncDec(place, _, _, _, _) -> add_root(out, place)
     TAddrOf(place, _) -> add_root(out, place)
+    // Through a writable view of an array its elements are written as through its address.
+    TSlice(_, _, _, _, _) -> viewed_root(out, x)
     _ -> ()
 
 private rebound_stmt(out: &NameSink, s: TStmt) = s match

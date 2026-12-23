@@ -540,6 +540,9 @@ private gather_node(e: *Emit, g: &Gather, x: TExpr) = *x.kind match
     TUpdate(place, _, _, _, _, _, _) -> bar_place(g, place)
     TIncDec(place, _, _, _, _) -> bar_place(g, place)
     TAddrOf(place, _) -> bar_place(g, place)
+    TSlice(_, _, _, _, _) -> viewed_array(x) match
+        Some(base) -> bar_place(g, base)
+        None -> ()
 
     // A local asked whether it is the only reference holds a count of its own, so the answer counts
     // it beside the storage it was read out of. **A name a pattern over a place bound is asked as the
@@ -667,7 +670,8 @@ private read_load(out: &NameSink, r: TExpr) = *r.kind match
     TLoad(name, _) -> out.add(name)
     _ -> ()
 
-// The names no root may be: one whose address is taken, or a `ref` is bound to, anywhere in the body.
+// The names no root may be: one whose address is taken, whose own array a writable view is taken of, or
+// a `ref` is bound to, anywhere in the body.
 private unrootable(f: TFunc, aliases: Set[string]) -> Set[string]
     val out = name_sink()
 
@@ -679,16 +683,19 @@ private unrootable(f: TFunc, aliases: Set[string]) -> Set[string]
 end unrootable
 
 private unroot_node(out: &NameSink, x: TExpr) = *x.kind match
-    TAddrOf(place, _) -> place_base(place) match
-        Some(name) -> out.add(name)
+    TAddrOf(place, _) -> unroot_place(out, place)
+    TSlice(_, _, _, _, _) -> viewed_array(x) match
+        Some(base) -> unroot_place(out, base)
         None -> ()
     _ -> ()
 
 private unroot_stmt(out: &NameSink, s: TStmt) = s match
-    TRefDecl(_, _, place) -> place_base(place) match
-        Some(name) -> out.add(name)
-        None -> ()
+    TRefDecl(_, _, place) -> unroot_place(out, place)
     _ -> ()
+
+private unroot_place(out: &NameSink, place: TExpr) = place_base(place) match
+    Some(name) -> out.add(name)
+    None -> ()
 
 // -- what a scope can do to a chain -----------------------------------------------------------------
 
@@ -1223,14 +1230,20 @@ private late_parts(x: TExpr, out: *Buf[TExpr]) -> () = *x.kind match
     TStructNew(_, args) -> late_of(args, out)
     TField(r, _, _) -> late_parts(r, out)
     TDeref(operand, _) -> late_parts(operand, out)
-    _ -> ()
+    TLoad(_, _) -> ()
+    // Nothing else is a value `backing` follows, and what it comes to follow is judged whole here.
+    _ -> out.push(x)
 
 private late_of(args: Buf[TExpr], out: *Buf[TExpr])
     var read = false
 
     for item in args
-        if read && !changes_nothing(item) then out.push(item) else late_parts(item, out)
-        if contains_counted(texpr_type(item)) then read = true
+        val counted = contains_counted(texpr_type(item))
+
+        if read && !changes_nothing(item) then out.push(item)
+        else if counted then late_parts(item, out)
+
+        if counted then read = true
 end late_of
 
 // How often the body reads each candidate.

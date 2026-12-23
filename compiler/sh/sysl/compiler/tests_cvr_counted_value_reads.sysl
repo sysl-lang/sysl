@@ -19,7 +19,9 @@ import sysl.process.capture
 //   in a callee, beside the invariants, which were seen already;
 // - the variable of a `for` whose body lets go of a value with a destructor that writes the slot the
 //   element is in (`borrowing.sysl`'s `lent_release`), and one whose body writes the array a view of it
-//   is being walked through (`holds_array_of`).
+//   is being walked through (`holds_array_of`), or the local a pointer or a `ref` walks (`address_out`);
+// - any of them where the overwrite is spelled as no store to a name: a writable view of the array
+//   (`viewed_array`), or a statement of a block inside a later part (`changes_nothing`, `quiet_after`).
 //
 // Each cell answers the text it read, "old!", so a wrong free is a wrong answer or a report by
 // AddressSanitizer; every program runs on the counted heap at both ends of the optimizer, giving
@@ -485,13 +487,22 @@ private cvr_still_parts() -> string = raw"""
         val p = Pair(c.item, c.n + 1)
         p.a.n + p.n
 
-    main() = println(still(Cell(Item(1), 2)) + first(Cell(Item(1), 2)))
+    cut(c: &Cell) -> int
+        c.item = Item(9)
+        1
+
+    held(c: &Cell) -> int
+        val p = Pair(c.item, cut(c))
+        p.a.n + p.n
+
+    main() = println(still(Cell(Item(1), 2)) + first(Cell(Item(1), 2)) + held(Cell(Item(1), 2)))
     """
 
 @test("a part with nothing after it that writes costs no count")
 cvr_a_still_part_is_free()
     cvr_free(cvr_still_parts(), "still")
     cvr_free(cvr_still_parts(), "first")
+    cvr_counted(cvr_still_parts(), "held")
 end cvr_a_still_part_is_free
 
 // -- a predicate that writes -------------------------------------------------------------------------
@@ -1259,3 +1270,258 @@ cvr_a_quiet_for_is_free()
 
     assert(f != "" && !f.contains("@arc.copy"), f)
 end cvr_a_quiet_for_is_free
+
+// -- a write no name says ----------------------------------------------------------------------------
+
+// The storage a value was read out of, written under another spelling: through a writable view of an
+// array, through a pointer or a `ref` to the local a `for` walks, and by a statement of a block inside a
+// later part, which is a write and no expression.
+private cvr_other_spellings() -> string = raw"""
+    import sysl.buf.{Buf, buf}
+
+    struct Item
+        name: string
+
+    struct Cutter
+        n: int
+
+    struct Pair
+        a: &Item
+        n: int
+
+    struct Held
+        arr: [2]&Item
+
+    struct Around
+        h: Held
+        n: int
+
+    struct Keeper
+        h: Held
+        n: int
+
+    struct Holder
+        xs: []&Item
+
+    struct Opts
+        o: Option[&Item]
+        n: int
+
+    struct Checked
+        n: int
+        invariant steps(n)
+
+    steps(n: int) -> bool
+        one = Some(fresh("new"))
+        true
+
+    fresh(s: string) -> &Item = Item(s + "!")
+
+    var items: Buf[&Item] = buf()
+    var one: Option[&Item] = None
+
+    impl Drop for Cutter
+        drop(self)
+            if items.len() > 0 then items[0] = fresh("new")
+            one = Some(fresh("new"))
+
+    cutter() -> &Cutter = Cutter(1)
+
+    cut_view(v: []&Item) -> int
+        v[0] = fresh("new")
+        1
+
+    list_of(x: &Item) -> []&Item
+        val b: []&Item = [x]
+        b
+
+    both(a: Option[&Item], n: int) -> string = a.unwrap().name
+
+    c_view_part(go: bool) -> string
+        var h = Held([items[0], fresh("other")])
+        items.clear()
+        val a = Around(h, cut_view(h.arr[..]))
+        a.h.arr[0].name
+
+    first_name(h: Held, n: int) -> string = h.arr[0].name
+
+    c_view_arg(go: bool) -> string
+        var h = Held([items[0], fresh("other")])
+        items.clear()
+        first_name(h, cut_view(h.arr[..]))
+
+    views_own(a: [1]&Item) -> int = cut_view(a[..])
+
+    c_view_param(go: bool) -> string
+        val a = [items[0]]
+        items.clear()
+        views_own(a)
+        a[0].name
+
+    keeper() -> &Keeper
+        val a = items[0]
+        items.clear()
+        Keeper(Held([a, fresh("other")]), 1)
+
+    c_view_copy(go: bool) -> string
+        val k = keeper()
+        var h = k.h
+        cut_view(h.arr[..])
+        if h.arr[0].name != "new!" then return "copy"
+        k.h.arr[0].name
+
+    c_multi_part(go: bool) -> string
+        val y = Some(fresh("new"))
+        var k = 0
+        val p = Opts(one, go match
+            true ->
+                one, k = y, 2
+                1
+            false -> 0)
+        p.o.unwrap().name
+
+    c_multi_arg(go: bool) -> string
+        val y = Some(fresh("new"))
+        var k = 0
+        both(one, go match
+            true ->
+                one, k = y, 2
+                1
+            false -> 0)
+
+    c_store_part(go: bool) -> string
+        val y = Some(fresh("new"))
+        val p = Opts(one, go match
+            true ->
+                one = y
+                1
+            false -> 0)
+        p.o.unwrap().name
+
+    c_invariant_part(go: bool) -> string
+        var h = Checked(1)
+        one = Some(fresh("ol" + "d"))
+        val p = Opts(one, go match
+            true ->
+                h.n = 3
+                1
+            false -> 0)
+        p.o.unwrap().name
+
+    c_scope_part(go: bool) -> string
+        val p = Pair(items[0], go match
+            true ->
+                val c = cutter()
+                c.n
+            false -> 0)
+        p.a.name
+
+    c_moved_part(go: bool) -> string
+        val cur = cutter()
+        val p = Opts(one, 1 match
+            _ ->
+                val c = cur
+                c.n)
+        p.o.unwrap().name
+
+    c_matched_part(go: bool) -> string
+        val o: Option[&Item] = Some(items[0])
+        items.clear()
+        val p = Opts(o, o match
+            Some(i) -> 1
+            None -> 0)
+        p.o.unwrap().name
+
+    c_loop_pointer(go: bool) -> string
+        var v = list_of(items[0])
+        items.clear()
+        val p = &v
+        val none: []&Item = list_of(fresh("new"))
+        for x in *p
+            v = none
+            return x.name
+        "no"
+
+    c_loop_pointer_field(go: bool) -> string
+        var h = Holder(list_of(items[0]))
+        items.clear()
+        val p = &h
+        val none: []&Item = list_of(fresh("new"))
+        for x in p.xs
+            h.xs = none
+            return x.name
+        "no"
+
+    c_loop_pointer_whole(go: bool) -> string
+        var h = Holder(list_of(items[0]))
+        items.clear()
+        val p = &h.xs
+        val none = Holder(list_of(fresh("new")))
+        for x in *p
+            h = none
+            return x.name
+        "no"
+
+    c_loop_ref(go: bool) -> string
+        var v = list_of(items[0])
+        items.clear()
+        ref r = v
+        val none: []&Item = list_of(fresh("new"))
+        for x in r
+            v = none
+            return x.name
+        "no"
+
+    c_loop_buf_pointer(go: bool) -> string
+        var b: Buf[&Item] = buf()
+        b.push(items[0])
+        items.clear()
+        val p = &b
+        val none: Buf[&Item] = buf()
+        for x in *p
+            b = none
+            return x.name
+        "no"
+
+    run(i: int) -> string = i match
+        1 -> c_view_part(true)
+        2 -> c_view_arg(true)
+        3 -> c_view_param(true)
+        4 -> c_view_copy(true)
+        5 -> c_multi_part(true)
+        6 -> c_multi_arg(true)
+        7 -> c_store_part(true)
+        8 -> c_invariant_part(true)
+        9 -> c_scope_part(true)
+        10 -> c_moved_part(true)
+        11 -> c_matched_part(true)
+        12 -> c_loop_pointer(true)
+        13 -> c_loop_pointer_field(true)
+        14 -> c_loop_pointer_whole(true)
+        15 -> c_loop_ref(true)
+        16 -> c_loop_buf_pointer(true)
+        _ -> "none"
+
+    main()
+        var bad = 0
+
+        for i in 1..16
+            val o = "ol" + "d"
+
+            items.clear()
+            items.push(fresh(o))
+            one = Some(fresh(o))
+
+            val got = run(i)
+
+            if got != "old!"
+                println(s"$i reads $got")
+                bad += 1
+
+        one = None
+        items = buf()
+        println(s"wrong: $bad")
+    """
+
+@test("a value is held across a write through a view, a pointer, a ref or a block's statement")
+cvr_a_write_no_name_says() = cvr_reads(cvr_other_spellings())
