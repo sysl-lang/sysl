@@ -81,11 +81,11 @@ onr_edited_between_compile_and_link()
     val says = (n: int) -> onr_measured("onr", s"\n@test(\"says\")\nsays() = assert_eq($n, 1)\n")
 
     onr_put(root, "sysl.hocon", "package { name = \"onr\", version = \"0.1.0\" }\n")
-    onr_put(root, "onr.sysl", says(1))
+    onr_put(root, "onr/onr.sysl", says(1))
     onr_put(side, "new", says(2))
     onr_put(side, "include/onr.h", onr_header(7))
 
-    val cc = onr_cc(side, "sysl-cprobe", s"$side/new", s"$root/onr.sysl", true)
+    val cc = onr_cc(side, "sysl-cprobe", s"$side/new", s"$root/onr/onr.sysl", true)
     val line: []const string = ["test", root, "--cc", cc, "--include-path", s"$side/include"]
     val first = capture(sysl, line, stderr = true).unwrap()
     val second = capture(sysl, line, stderr = true).unwrap()
@@ -96,7 +96,7 @@ onr_edited_between_compile_and_link()
     assert(!second.status.ok(), s"the edited suite was answered with the old one:\n${second.text}")
 
     // Putting the text back finds the first build again, or builds it: it passes either way.
-    onr_put(root, "onr.sysl", says(1))
+    onr_put(root, "onr/onr.sysl", says(1))
     assert(capture(sysl, line, stderr = true).unwrap().status.ok(), "the first text put back")
     onr_drop([root, side])
 end onr_edited_between_compile_and_link
@@ -228,6 +228,38 @@ onr_header_under_clang()
         assert_eq(c_object_counts(), (1, 2))
         onr_drop([dir])
 end onr_header_under_clang
+
+@test("onr: a C file whose header is reached past another of its name with '#include_next' is kept")
+onr_include_next_is_kept()
+    if !onr_ready() then return
+
+    val dir = onr_dir()
+
+    onr_caches(dir)
+    onr_put(dir, "first/onr.h", "#include_next <onr.h>\n")
+    onr_put(dir, "second/onr.h", onr_header(1))
+    onr_put(dir, "src/c.c", "#include <stdint.h>\n#include <onr.h>\nint32_t onr(void) { return ONR_H; }\n")
+
+    var args: Buf[string] = buf()
+
+    for a in ["-I", s"$dir/early", "-I", s"$dir/first", "-I", s"$dir/second", "-c"]
+        args.push(a)
+
+    make_dir_all(s"$dir/early").unwrap()
+    clear_c_object_counts()
+
+    val compile = () -> cached_c_compile("clang", s"$dir/src/c.c", s"$dir/c.o", args).unwrap()
+
+    compile()
+    compile()
+    assert_eq(c_object_counts(), (1, 1))
+
+    // One added ahead of them all is still a miss.
+    onr_put(dir, "early/onr.h", onr_header(3))
+    compile()
+    assert_eq(c_object_counts(), (1, 2))
+    onr_drop([dir])
+end onr_include_next_is_kept
 
 @test("onr: a program built while its header was edited is run and not kept, a --lib root's header alike")
 onr_program_moved_under_probe()
