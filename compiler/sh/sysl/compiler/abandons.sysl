@@ -620,7 +620,7 @@ private follow_releases(a: &Analysis, cx: &Abandoning, funcs: Buf[TFunc], graph:
     cx.noting = false
 end follow_releases
 
-private in_library(name: string) -> bool = qualified_name(name).starts_with("sysl.")
+in_library(name: string) -> bool = qualified_name(name).starts_with("sysl.")
 
 // A value of type `t` is let go of at `at`, with `held` still held.
 //
@@ -839,6 +839,9 @@ private scan_body(a: &Analysis, cx: &Abandoning, f: TFunc, held: string)
 
     if f.body.result.is_some()
         scan(a, cx, f.body.result.unwrap(), h)
+
+        if f.ret_ty == Unit then release_unasked(a, cx, f.body.result.unwrap(), h)
+
         leave_with(a, cx, 0, f.body.result, h, true)
     else if !leaves_at_end(f.body.stmts)
         leave_with(a, cx, 0, None, h, true)
@@ -1024,6 +1027,9 @@ private scan_block(a: &Analysis, cx: &Abandoning, b: TBlock, held: string)
 
     if b.result.is_some()
         scan(a, cx, b.result.unwrap(), h)
+
+        if b.ty == Unit then release_unasked(a, cx, b.result.unwrap(), h)
+
         leave_with(a, cx, from, b.result, h, false)
     else if !leaves_at_end(b.stmts)
         leave_with(a, cx, from, None, h, false)
@@ -1076,9 +1082,7 @@ private scan_list(a: &Analysis, cx: &Abandoning, stmts: Buf[TStmt], result: Opti
                     h = s"'${shown_local(name)}'"
             TExprStmt(e) ->
                 scan(a, cx, e, h)
-
-                if made_here(e) && !only_lent(a, cx, e) then
-                    release_at(a, cx, let_go_type(cx, e, texpr_type(e)), e.span, h)
+                release_unasked(a, cx, e, h)
             TInvariant(cond, _) -> scan(a, cx, cond, h)
             TVariantCheck(_, _, e) -> scan(a, cx, e, h)
             TRefDecl(_, _, place) -> scan(a, cx, place, h)
@@ -1151,6 +1155,13 @@ private scan_write(a: &Analysis, cx: &Abandoning, w: TWrite, held: string)
     check_names(a, cx, refs.calls, w.value.span, with_temp(cx, held, w.value))
     release_written(a, cx, w.place, held)
 end scan_write
+
+// A value nobody asked for: a statement's, or the last line's of a block that answers nothing. One made
+// there is let go of there.
+private release_unasked(a: &Analysis, cx: &Abandoning, x: TExpr, held: string)
+    if made_here(x) && !only_lent(a, cx, x) then
+        release_at(a, cx, let_go_type(cx, x, texpr_type(x)), x.span, held)
+end release_unasked
 
 // What a write lets go of: what the place held, unless that was only ever a share of what something
 // else still holds.
