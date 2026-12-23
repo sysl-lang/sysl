@@ -4578,7 +4578,9 @@ for the same reason.
 
 **The CRC-32C `extern`s are such functions.** `llvm.aarch64.crc32cx` and SSE 4.2's `crc32` are
 compiled for `crc` and `sse4.2` ([ffi](/reference/ffi/#a-link-name-in-the-llvm-namespace-names-an-instruction)),
-so a declaration is accepted on its own processor and each call is held to this rule.
+so a declaration is accepted on its own processor and each call is held to this rule. LLVM counts
+x86's `crc32` and `popcnt` as features apart from SSE 4.2; as with clang's own flags, naming `sse4.2`
+or an extension built on it, such as `avx2`, brings both.
 
 **So are the AES, SHA-3 and dot-product instructions**, which take and answer vectors
 ([ffi](/reference/ffi/#a-link-name-in-the-llvm-namespace-names-an-instruction)): AArch64's `aese`,
