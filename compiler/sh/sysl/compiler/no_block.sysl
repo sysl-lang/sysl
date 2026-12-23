@@ -30,7 +30,8 @@ const NoBlockWord: string = "block"
 check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TVtable])
     if !any_no_block(a, funcs) then return
 
-    val graph = with_abstract_callees(a, funcs)
+    val ghosts = ghost_names(a, funcs)
+    val graph = with_clauses(with_abstract_callees(a, funcs), ghosts)
     val seeds = blocking_seeds(a, graph)
 
     val walk = reaches_over(graph, vtables, seeds)
@@ -47,7 +48,9 @@ check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         val scaffolding = is_scaffold(scope) || runner_func(a, f.name)
 
         block_held_to(scope, module_name, scaffolding, a, f) match
-            Some(held) -> blame_block(a, walk, scope, f.body, held)
+            Some(held) ->
+                blame_block(a, walk, scope, f.body, held)
+                blame_clauses(a, walk, scope, f, ghosts, held)
             None -> ()
 
     val from = a.found.len()
@@ -59,12 +62,14 @@ check_no_block(a: &Analysis, funcs: Buf[TFunc], vals: Buf[TVal], vtables: Buf[TV
         named.name = abstract_key(a, f)
 
         block_held_to(scope, scope.module_name, is_scaffold(scope), a, named) match
-            Some(held) -> blame_block(a, walk, scope, f.body, held)
+            Some(held) ->
+                blame_block(a, walk, scope, f.body, held)
+                blame_clauses(a, walk, scope, f, ghosts, held)
             None -> ()
 
     // A generic that promised for itself keeps the promise at every instance, as `no_alloc.sysl`
     // holds it: a call through a bound reaches the waiting only once a type is chosen.
-    check_instances(a, walk, funcs, from, NoBlockWord, buf(), true)
+    check_instances(a, walk, funcs, ghosts, from, NoBlockWord, buf(), true)
 
     // A module's storage is filled by code the module wrote, so an initializer of a module that
     // promised not to block is held to the promise like any of its bodies.

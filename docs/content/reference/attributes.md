@@ -2666,6 +2666,28 @@ println(shown(42))
 the string a value renders as needs an allocator, and 'shown' declared '@no_alloc'
 ```
 
+**What the compiler runs on the body's behalf counts as well.** Making or changing a value of a type
+with a `where` predicate runs the predicate, writing into a struct with an `invariant` runs that, and
+a `require`, an `ensure`, an `old(…)`, a loop's `invariant` and its `variant` are evaluated as the
+function runs. Each is held to the promise as a call written in the body is:
+
+```sysl
+type Code = string where value.to_ascii_upper() == value
+
+@no_alloc
+first(s: string) -> Code = Code(s)
+
+println(first("OK"))
+```
+
+```error
+this runs the 'where' predicate of 'Code', which makes
+```
+
+A value handed in already made has been checked, so taking a `Code` instead of a `string` makes
+nothing. A clause that names a `@ghost` function is never evaluated ([errors](/reference/errors/)),
+and is not asked about.
+
 **A closure handed on as a `&Fn` makes nothing when nothing keeps it past the frame.** Its box is
 built in the frame of the function that writes the closure — the header a heap box has, in a slot of
 the frame — so a callee that only calls it, or takes a share and gives it back, allocates nothing

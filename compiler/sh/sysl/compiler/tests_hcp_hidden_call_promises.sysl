@@ -1,0 +1,331 @@
+module sh.sysl.compiler
+@tests
+
+import sh.sysl.parsing.source_of
+import sysl.buf.{Buf, buf}
+import sysl.text.{join, Search}
+
+// `@no_alloc`, `@no_block` and `@needs` see the calls the compiler writes itself (`hidden_calls.sysl`).
+//
+// Two axes: which hidden call it is -- a `where` predicate on a construction, a compound assignment, a
+// `++` and a write through a pointer; a `require`, an `ensure`, an `old`, a loop's `invariant` and its
+// `variant`; a struct's `invariant` -- and which promise is asked. Then the forms a body comes in: the
+// promise made by the module, a callee whose clause is what arrives, a generic held by its written body
+// and by an instance. Beside each refusal stands a program that keeps the promise and compiles: the
+// same type or function with a condition that reaches nothing, a value handed in already made, a clause
+// naming a `@ghost` function, and `T::Valid` and `T::Succ`, which compare against the range alone.
+
+private var hcp_cache: Buf[Program] = buf()
+private var hcp_read: bool = false
+
+private hcp_std() -> Buf[Program]
+    if hcp_read then return hcp_cache
+
+    hcp_read = true
+
+    std_root() match
+        Err(_) -> ()
+        Ok(root) -> std_units(root, host_target()) match
+            Err(_) -> ()
+            Ok(units) -> hcp_cache = units
+
+    hcp_cache
+end hcp_std
+
+private hcp_skip() -> bool
+    if !hcp_std().is_empty() then return false
+
+    println("skipped: the standard module's source is not on this machine")
+    true
+end hcp_skip
+
+// What the analysis and the whole-program checks said about a program, one message to a line.
+private hcp_said(text: string) -> string
+    var units: Buf[Program] = buf()
+
+    for item in hcp_std()
+        units.push(item)
+
+    units.push(parse(source_of("main.sysl", text)).program)
+
+    val done = analyze_bodies(units, host_target())
+    var out: Buf[string] = buf()
+
+    for item in done.reported
+        if item.src.name == "main.sysl" then out.push(item.diag.message)
+
+    if out.is_empty()
+        val _ = post_analysis_checks(done.an, program_of(done, ""), buf())
+
+        for item in errors_of(done.an.diagnostics())
+            if item.src.name == "main.sysl" then out.push(item.diag.message)
+    end if
+
+    join(out.view(), "\n")
+end hcp_said
+
+private hcp_refused(text: string, parts: []const string)
+    val said = hcp_said(text)
+
+    for part in parts
+        assert(said.contains(part), s"expected '$part' in: $said")
+end hcp_refused
+
+private hcp_fine(text: string) = assert_eq(hcp_said(text), "")
+
+// What every program here calls: `passes` makes a string and `calm` nothing.
+private hcp_heap() -> string = raw"""
+    passes(n: int) -> bool = (n + 1).to_string().len > 0
+    calm(n: int) -> bool = n > -100
+
+    type Name = int where passes(value)
+    type Plain = int where calm(value)
+
+    """
+
+// The same where `passes` waits.
+private hcp_wait() -> string = raw"""
+    @blocks
+    pause()
+        ()
+
+    passes(n: int) -> bool
+        pause()
+        n > 0
+
+    calm(n: int) -> bool = n > -100
+
+    type Name = int where passes(value)
+    type Plain = int where calm(value)
+
+    """
+
+// The same where `passes` needs an operating system, in a module that gave it up.
+private hcp_os() -> string = raw"""
+    @no_os
+
+    @needs(os)
+    fetch(n: int) -> int = n
+
+    @needs(os)
+    passes(n: int) -> bool = fetch(n) > 0
+
+    calm(n: int) -> bool = n > -100
+
+    type Plain = int where calm(value)
+
+    """
+
+@test("a 'where' predicate that allocates is refused where a '@no_alloc' body makes the value")
+hcp_predicate_at_a_construction()
+    if hcp_skip() then return
+
+    hcp_refused(hcp_heap() + "@no_alloc\nf(n: int) -> int = int(Name(n))\n\nprintln(f(1))\n",
+                ["this runs the 'where' predicate of 'Name'",
+                 "'f' → the 'where' predicate of 'Name' → 'passes'", "'f' declared '@no_alloc'",
+                 "be handed one already made"])
+
+    hcp_fine(hcp_heap() + "@no_alloc\nf(n: int) -> int = int(Plain(n))\n\nprintln(f(1))\n")
+end hcp_predicate_at_a_construction
+
+@test("and where it writes over one: '+=', '++' and an assignment through a pointer")
+hcp_predicate_at_a_write()
+    if hcp_skip() then return
+
+    for body in ["p.n += 1", "p.n++", "p.n = Name(3)"]
+        val prog = s"struct Box\n    n: Name\n\n@no_alloc\nf(p: *Box)\n    $body\n\nvar b = Box(Name(1))\nf(&b)\n"
+
+        hcp_refused(hcp_heap() + prog, ["this runs the 'where' predicate of 'Name'"])
+        hcp_fine(hcp_heap() + prog.replace_all("Name", "Plain"))
+    end for
+end hcp_predicate_at_a_write
+
+@test("a value handed in already made runs no predicate, nor do '::Valid' and '::Succ'")
+hcp_predicate_not_run()
+    if hcp_skip() then return
+
+    hcp_fine(hcp_heap() + raw"""
+        type Small = Name within 0..9
+
+        @no_alloc
+        f(n: Name) -> int = int(n) + 1
+
+        @no_alloc
+        g(n: int, s: Small) -> bool = Small::Valid(n) && int(Small::Succ(s)) > 0
+
+        println(f(Name(1)), g(2, Small(Name(3))))
+        """)
+
+@test("a '@no_block' body and a module that gave 'os' up are held to a predicate the same way")
+hcp_predicate_other_promises()
+    if hcp_skip() then return
+
+    hcp_refused(hcp_wait() + "@no_block\nf(n: int) -> int = int(Name(n))\n\nprintln(f(1))\n",
+                ["this runs the 'where' predicate of 'Name', which blocks through 'pause'"])
+    hcp_fine(hcp_wait() + "@no_block\nf(n: int) -> int = int(Plain(n))\n\nprintln(f(1))\n")
+
+    hcp_refused(hcp_os() + "type Name = int where passes(value)\n\nf(n: int) -> int = int(Name(n))\n\nprintln(f(1))\n",
+                ["this runs the 'where' predicate of 'Name', which needs 'os'"])
+    hcp_fine(hcp_os() + "f(n: int) -> int = int(Plain(n))\n\nprintln(f(1))\n")
+end hcp_predicate_other_promises
+
+@test("a struct's 'invariant' that allocates is refused at the write that runs it")
+hcp_invariant_at_a_write()
+    if hcp_skip() then return
+
+    val prog = "struct S\n    n: int\n    invariant passes(n)\n\n@no_alloc\nf(p: *S)\n    p.n = 4\n\nvar s = S(1)\nf(&s)\n"
+
+    hcp_refused(hcp_heap() + prog, ["this runs the 'invariant' of 'S'", "leave both to the caller"])
+    hcp_fine(hcp_heap() + prog.replace_all("passes", "calm"))
+end hcp_invariant_at_a_write
+
+// One function under the promise `mark`, for each clause that calls `check`.
+private hcp_clauses(mark: string, check: string) -> Buf[(string, string)]
+    var out: Buf[(string, string)] = buf()
+
+    out.push(("require", s"$mark\nf(n: int) -> int\n    require $check(n)\n    n\n\nprintln(f(1))\n"))
+    out.push(("ensure", s"$mark\nf(n: int) -> int\n    ensure $check(result)\n    n\n\nprintln(f(1))\n"))
+    out.push(("ensure", s"$mark\nf(n: int) -> int\n    ensure old($check(n))\n    n\n\nprintln(f(1))\n"))
+    out.push(("invariant", s"$mark\nf(n: int) -> int\n    var i = 0\n\n    while i < n\n        invariant $check(i)\n        i += 1\n\n    i\n\nprintln(f(1))\n"))
+    out
+end hcp_clauses
+
+@test("a clause runs, so what a 'require', an 'ensure', an 'old' or a loop's 'invariant' calls is asked about")
+hcp_clauses_run()
+    if hcp_skip() then return
+
+    for item in hcp_clauses("@no_alloc", "passes")
+        hcp_refused(hcp_heap() + item.1, ["this reaches 'passes'", s"a '${item.0}' clause runs with its function"])
+
+    for item in hcp_clauses("@no_block", "passes")
+        hcp_refused(hcp_wait() + item.1, ["this reaches 'passes', which blocks", s"a '${item.0}' clause runs"])
+
+    for item in hcp_clauses("", "passes")
+        hcp_refused(hcp_os() + item.1, ["this reaches 'passes', which needs 'os'", s"a '${item.0}' clause runs"])
+
+    for item in hcp_clauses("@no_alloc", "calm")
+        hcp_fine(hcp_heap() + item.1)
+
+    for item in hcp_clauses("@no_block", "calm")
+        hcp_fine(hcp_wait() + item.1)
+
+    for item in hcp_clauses("", "calm")
+        hcp_fine(hcp_os() + item.1)
+end hcp_clauses_run
+
+@test("a loop's 'variant' is evaluated each turn")
+hcp_variant_runs()
+    if hcp_skip() then return
+
+    val prog = raw"""
+        left(n: int) -> int = n - int(n.to_string().len) * 0
+
+        @no_alloc
+        f(n: int) -> int
+            var i = n
+
+            while i > 0
+                variant left(i)
+                i -= 1
+
+            i
+
+        println(f(3))
+        """
+
+    hcp_refused(prog, ["this reaches 'left'", "a 'variant' clause runs"])
+    hcp_fine(prog.replace_all("n - int(n.to_string().len) * 0", "n"))
+end hcp_variant_runs
+
+@test("what a clause makes on its own line is refused as what a body makes is")
+hcp_clause_makes()
+    if hcp_skip() then return
+
+    hcp_refused("g() = ()\n\n@no_alloc\nf(n: int) -> int\n    require n.to_string().len > 0\n    n\n\nprintln(f(1))\n",
+                ["the string a value renders as needs an allocator", "a 'require' clause runs"])
+
+@test("a clause naming a '@ghost' function is laid down nowhere, so it is not asked about")
+hcp_ghost_clause()
+    if hcp_skip() then return
+
+    hcp_fine(hcp_heap() + raw"""
+        @ghost
+        holds(n: int) -> bool = passes(n)
+
+        @no_alloc
+        f(n: int) -> int
+            require holds(n)
+            n
+
+        println(f(1))
+        """)
+
+@test("a callee's clause is reached through the call")
+hcp_callee_clause()
+    if hcp_skip() then return
+
+    val prog = "part(n: int) -> int\n    require passes(n)\n    n\n\n@no_alloc\nf(n: int) -> int = part(n)\n\nprintln(f(1))\n"
+
+    hcp_refused(hcp_heap() + prog, ["this reaches 'part'", "'f' → 'part' → 'passes'"])
+    hcp_fine(hcp_heap() + prog.replace_all("passes(n)\n    n\n", "calm(n)\n    n\n"))
+end hcp_callee_clause
+
+@test("a generic answers for its clauses by the body it was written as, and by an instance")
+hcp_generic_clause()
+    if hcp_skip() then return
+
+    val written = "@no_alloc\nf[T](n: int, t: T) -> int\n    require passes(n)\n    n\n"
+
+    hcp_refused(hcp_heap() + written, ["this reaches 'passes'", "a 'require' clause runs"])
+    hcp_fine(hcp_heap() + written.replace_all("require passes", "require calm"))
+
+    // The bound's member allocates at one type alone, which only the instance shows.
+    val bound = raw"""
+        trait Checks
+            ok(self) -> bool
+
+        struct A
+            n: int
+
+        impl Checks for A
+            ok(self) -> bool = self.n.to_string().len > 0
+
+        struct B
+            n: int
+
+        impl Checks for B
+            ok(self) -> bool = self.n > 0
+
+        @no_alloc
+        f[T: Checks](t: T) -> int
+            require t.ok()
+            1
+
+        """
+
+    hcp_refused(bound + "println(f(A(1)))\n", ["(instance 'f.A')", "a 'require' clause runs"])
+    hcp_fine(bound + "println(f(B(1)))\n")
+end hcp_generic_clause
+
+@test("a compound assignment's operator is asked for what it needs")
+hcp_needs_at_a_write()
+    if hcp_skip() then return
+
+    val prog = hcp_os() + raw"""
+        struct V
+            n: int
+
+        impl Add for V
+            @needs(os)
+            add(self, o: V) -> V = V(self.n + o.n)
+
+        f(p: *V)
+            *p += V(1)
+
+        var v = V(1)
+        f(&v)
+        """
+
+    hcp_refused(prog, ["which needs 'os'"])
+    hcp_fine(prog.replace_all("    @needs(os)\n    add", "    add"))
+end hcp_needs_at_a_write
